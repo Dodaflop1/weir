@@ -1,12 +1,13 @@
 # Design: order and position layer (#14)
 
-Status: **approved**. Phases 1 (multi-output nodes and signals), 2 (Python reference broker, `@strategy`, `stats()`) and 3 (Rust broker, replay and property tests) are implemented; phases 4–5 are not yet.
+Status: **approved**. Phases 1 (multi-output nodes and signals), 2 (Python reference broker, `@strategy`, `stats()`) 3 (Rust broker, replay and property tests) and 4 (ATR Trend port, `random_entry_control`, case study switched) are implemented; phase 5 waits for timestamps (#3).
 
 Implementation notes from phase 2:
 - The broker node has 12 outputs: `position`, `avg_price`, `cash`, `equity`, `entry_price`, `exit_price`, `exit_reason`, `trade_pnl`, `next_entry`, `next_exit`, `stop`, `target`. The trade list, live intents and expected fills are derived from them in Python.
 - A bar with a NaN open, high, low or close is skipped: no fills, no decisions, NaN equity.
 - Non-frozen levels are replaced together, and only when all configured levels are non-NaN (ATR Trend's rule). A NaN level keeps the old ones.
 - Phase 3: Rust == Python, backtest == live and causality are tested on 84 random strategies, 60 of them with rules from the random program generator. Coarse tick sizes make ties and both-touched bars common. The replay matcher models the intrabar path as a polyline, independently of `tv_exit_fill`. All ten bugs planted in the Rust broker are caught.
+- Phase 4: `Strategy.with_entries()` replaces a strategy's entries with a data column; `random_entry_control` is built on it. The case study's own control (random entries *and* random stop distances) is a small strategy with both as inputs. Run on the same synthetic data files, the old and new case-study scripts print identical reports.
 - Trade P&L is `exit P&L - exit commission - entry commission`. The Momentum simulator computes the same quantity as a cash difference, so it matches only up to rounding (about 1e-12). Equity curves match bit for bit.
 
 ## 1. Problem

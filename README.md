@@ -295,7 +295,7 @@ repos:
 | Composition | calling a `@signal` inside another inlines it, with its units checked |
 | Several outputs | `return {"z": z, "entry": z < -2}`: `backtest` returns a DataFrame and `update` a dict; work shared between outputs is computed once. Annotate with `-> {"z": Ratio, "entry": Bool}` to have the units checked |
 | Strategies | `@strategy` returning `Orders(entry=, exit=, stop=, target=, when_in_position=, frozen=)`; sizing `units`, `contracts`, `notional`, `percent_of_equity`, `risk`; `Costs(...)`; `from_entry(r)` (see below) |
-| Evaluation (may look ahead) | `weir.research.forward_returns`, `weir.research.information_coefficient`, `weir.research.stats` |
+| Evaluation (may look ahead) | `weir.research.forward_returns`, `weir.research.information_coefficient`, `weir.research.stats`, `weir.research.random_entry_control` (does a strategy's timing beat random entries with the same exits and costs?) |
 
 ## Recursive state: `scan`
 
@@ -360,7 +360,7 @@ Weir v0.1 is a working core, not a finished product. The priorities below come f
 - [x] **Multiple outputs** per signal ([#5](https://github.com/Dodaflop1/weir/issues/5)).
 
 **Next**
-- [ ] **Order and position layer** with TradingView-compatible fills ([#14](https://github.com/Dodaflop1/weir/issues/14), [design](docs/design/0014-order-layer.md)): stops, targets, sizing and costs, with live order intents guaranteed to replay the backtest's trades. `@strategy` is in, on both engines; porting the case study's remaining simulators (ATR Trend, then TASC after timestamps) is next. Every case study needed a hand-written simulator, and that's where the real backtest/live gaps came from.
+- [ ] **Order and position layer** with TradingView-compatible fills ([#14](https://github.com/Dodaflop1/weir/issues/14), [design](docs/design/0014-order-layer.md)): stops, targets, sizing and costs, with live order intents guaranteed to replay the backtest's trades. `@strategy` is in, on both engines, and runs three of the four case-study strategies; TASC follows timestamps (#3). Every case study needed a hand-written simulator, and that's where the real backtest/live gaps came from.
 
 **Soon**
 - [ ] **Timestamps and session logic** ([#3](https://github.com/Dodaflop1/weir/issues/3)): opening-range and weekly strategies.

@@ -81,3 +81,40 @@ def stats(equity, trade_pnl, capital: float, periods: int = 252, freq: str | Non
         "profit_factor": wins.sum() / abs(losses.sum()) if losses.sum() else math.inf,
         "halves": (sharpe(first)[0], sharpe(second)[0]),
     }
+
+
+def random_entry_control(strategy, data=None, *, runs: int = 300, seed: int = 0, start: int = 0,
+                         periods: int = 252, freq: str | None = "B", engine: str | None = None, **cols) -> dict:
+    """Is the strategy's *timing* worth anything? Keep its exits, levels, sizing
+    and costs, and give it as many entry signals as it really had (with the
+    same sides) at random bars, ``runs`` times.
+
+    Returns the strategy's Sharpe, the Sharpe of every random run, and the
+    percentage of runs the strategy beats. A strategy whose edge is in its
+    entries should beat most of them; one that sits in the middle is mostly
+    exits, costs and market drift. Random signals that arrive while in a
+    position follow the strategy's ``when_in_position`` policy, as real ones do.
+    ``start`` skips a warm-up period when placing random entries.
+    """
+    res = strategy.backtest(data, engine=engine, **cols)
+    bars = res.bars
+    filled = np.flatnonzero(~np.isnan(bars["entry_price"].to_numpy()))
+    sides = np.sign(bars["position"].to_numpy()[filled])
+    T = len(bars)
+    if len(filled) == 0 or T - 1 - start < len(filled):
+        raise ValueError(f"need at least one entry and room for {len(filled)} random ones")
+    probe = strategy.with_entries()
+    rng = np.random.default_rng(seed)
+    sharpes = np.empty(runs)
+    for k in range(runs):
+        entry = np.zeros(T)
+        entry[rng.choice(np.arange(start, T - 1), size=len(filled), replace=False)] = rng.permutation(sides)
+        r = probe.backtest(data, engine=engine, **{**cols, probe.ENTRY_INPUT: entry})
+        sharpes[k] = r.stats(periods=periods, freq=freq)["sharpe"]
+    own = res.stats(periods=periods, freq=freq)["sharpe"]
+    ok = sharpes[~np.isnan(sharpes)]
+    return {"sharpe": own, "runs": sharpes, "entries": len(filled),
+            "percentile": float((ok < own).mean() * 100) if len(ok) else float("nan"),
+            "median": float(np.median(ok)) if len(ok) else float("nan"),
+            "p5": float(np.percentile(ok, 5)) if len(ok) else float("nan"),
+            "p95": float(np.percentile(ok, 95)) if len(ok) else float("nan")}

@@ -40,7 +40,7 @@ The full output is in [results.txt](results.txt).
 
 ## Method
 
-- **Same order rules as TradingView.** The simulator reproduces TradingView's broker emulator:
+- **Same order rules as TradingView.** The trading runs on Weir's built-in order layer (`@strategy`, issue #14), whose broker reproduces TradingView's broker emulator (TASC, which needs calendar rules, still uses its own loop):
   - Market orders fill at the next bar's open.
   - Exit orders become active on the bar after they are placed.
   - Gaps through a stop or limit fill at the open.
@@ -54,6 +54,7 @@ The full output is in [results.txt](results.txt).
 | Timestamps | TASC's Monday and Friday rules | issue #3 |
 
 - **Recursive state is now in Weir.** When this study was first run, EWO's oversold latch and its one-signal-per-leg rule were a Python loop, fed by four conditions packed into bit flags. They are now a single `scan` (issue #13), and the bit flags are gone. On 40 synthetic series (240,000 bars, 660 signals, the latch firing 814 buys) the Weir version makes exactly the same decisions as the old loop on every bar, so the EWO numbers above still hold. [results.txt](results.txt) is the output of that first run.
+- **The trading is now in Weir too.** ATR Trend, EWO and Momentum Sequence used to run on hand-written simulators. They are now `@strategy` definitions, so their trades, not just their signals, are identical in a backtest and live. The old simulators are kept in [reference_sims.py](reference_sims.py) as test oracles. On synthetic data, the built-in layer reproduces their equity curves bit for bit, and their trades as well. Run on the same synthetic data files, the old and new versions of this script print identical reports, including the 300-run random-entry control. Re-running it on the real data should therefore reproduce [results.txt](results.txt) exactly.
 
 ## UT Bot: ported, not yet re-tested
 
