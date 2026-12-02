@@ -20,6 +20,8 @@ from .diagnostics import WeirError, explain_error
 from .expr import (Expr, bfill, clip, cummax, cummin, cumsum, diff, ema, exp, expanding_mean, expanding_std, ffill,
                    fillna, isnan, lag, lead, log, log_return, maximum, minimum, pct_change, rolling_max, rolling_mean,
                    rolling_min, rolling_std, rolling_sum, rolling_var, rolling_vwap, scan, sign, sqrt, vwap, where, zscore)
+from .orders import (Costs, Orders, Result, Strategy, contracts, from_entry, notional, percent_of_equity, risk,
+                     strategy, units)
 from .units import Bool, Notional, Price, Ratio, Volume
 
 __version__ = "0.1.0"
@@ -38,4 +40,6 @@ __all__ = [
     "rolling_sum", "rolling_mean", "rolling_var", "rolling_std", "rolling_min", "rolling_max", "zscore",
     "ema", "cumsum", "cummax", "cummin", "expanding_mean", "expanding_std", "ffill", "bfill", "fillna", "isnan",
     "where", "minimum", "maximum", "clip", "log", "exp", "sqrt", "sign", "vwap", "rolling_vwap", "scan",
+    "strategy", "Strategy", "Orders", "Costs", "Result", "from_entry",
+    "units", "contracts", "notional", "percent_of_equity", "risk",
 ]

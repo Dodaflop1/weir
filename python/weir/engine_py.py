@@ -465,7 +465,179 @@ def make_multi(node):
     Outputs 1..k-1 land in the ``slot`` nodes that follow the node."""
     if node.op == "scan":
         return Scan(node.body, node.params)
+    if node.op == "broker":
+        return Broker(node.params)
     raise ValueError(f"unknown multi-output op {node.op!r}")
+
+
+# --- the order layer --------------------------------------------------------
+# Broker params, in order (see weir.orders, which builds them):
+#   policy (0 ignore entries while in a position, 1 reverse), size mode
+#   (0 units, 1 notional, 2 fraction of cash, 3 amount at risk to the stop), size value, point value,
+#   capital, adverse price move per fill (slippage + half spread), commission
+#   rate (of notional), commission per unit, commission per order,
+#   stop mode, target mode (0 none, 1 absolute price, 2 relative to the fill:
+#   fill * (1 + side * r)), frozen (1: levels fixed at the signal bar).
+# Args: open, high, low, close, entry, exit, stop, target.
+BROKER_OUTPUTS = ("position", "avg_price", "cash", "equity", "entry_price", "exit_price", "exit_reason",
+                  "trade_pnl", "next_entry", "next_exit", "stop", "target")
+STOP, TARGET, EXIT, REVERSE = 1.0, 2.0, 3.0, 4.0  # exit_reason codes
+
+
+def tv_exit_fill(side, o, h, l, stop, target):
+    """TradingView's broker emulator for one bar with an active stop and/or
+    target: a gap through a level fills at the open; when the bar touches both,
+    the path goes to the extreme nearer the open first. Returns (price, reason)
+    or (None, 0.0)."""
+    has_s, has_t = not (_isnan(stop) or math.isinf(stop)), not (_isnan(target) or math.isinf(target))
+    if side > 0:
+        if has_s and o <= stop:
+            return o, STOP
+        if has_t and o >= target:
+            return o, TARGET
+        hit_s, hit_t = has_s and l <= stop, has_t and h >= target
+    else:
+        if has_s and o >= stop:
+            return o, STOP
+        if has_t and o <= target:
+            return o, TARGET
+        hit_s, hit_t = has_s and h >= stop, has_t and l <= target
+    if hit_s and hit_t:
+        high_first = (h - o) < (o - l)  # open nearer the high: O -> H -> L -> C
+        if side > 0:
+            return (target, TARGET) if high_first else (stop, STOP)
+        return (stop, STOP) if high_first else (target, TARGET)
+    if hit_s:
+        return stop, STOP
+    if hit_t:
+        return target, TARGET
+    return None, 0.0
+
+
+class Broker:
+    """One position, TradingView fill rules. Each bar:
+
+    1. at the open: fill a pending market entry (closing an opposite position
+       first), else a pending market exit, else check the brackets intrabar.
+       Brackets are placed at a close, so they are never active on the bar
+       their entry filled;
+    2. at the close: update non-frozen levels, read this bar's orders for the
+       next bar, and mark equity to market.
+
+    A bar with a NaN open/high/low/close is skipped: no fills, no decisions,
+    NaN equity, state kept.
+
+    The arithmetic order (``gross = (qty * pv) * (px - avg)``, ``pnl = gross -
+    commission``) is part of the specification: the Rust kernel mirrors it."""
+
+    def __init__(self, params):
+        (self.policy, self.size_mode, self.size_value, self.pv, capital, self.adv, self.c_rate, self.c_unit,
+         self.c_order, self.stop_mode, self.target_mode, self.frozen) = params
+        self.cash = capital
+        self.qty = 0.0
+        self.avg = NAN
+        self.entry_comm = 0.0
+        self.pend = 0.0          # side of the market entry waiting for the next open
+        self.pend_exit = False   # a market exit waiting for the next open
+        self.pend_stop = NAN     # stop/target values read at the signal bar (frozen levels)
+        self.pend_target = NAN
+        self.stop = NAN          # active levels
+        self.target = NAN
+
+    def _level(self, mode, v, side):
+        if mode == 1.0:
+            return v
+        if mode == 2.0:
+            return self.avg * (1.0 + side * v)
+        return NAN
+
+    def _comm(self, q, px):
+        a = abs(q)
+        return ((a * self.pv) * px) * self.c_rate + a * self.c_unit + self.c_order
+
+    def _size(self, side, px):
+        m = self.size_mode
+        if m == 0.0:
+            return side * self.size_value
+        if m == 1.0:
+            return side * (self.size_value / (px * self.pv))
+        if m == 2.0:
+            return side * ((self.size_value * self.cash) / (px * self.pv))
+        # risk: a fixed amount lost if the stop is hit
+        level = self._level_at_fill(self.stop_mode, self.pend_stop, side, px)
+        dist = abs(px - level) * self.pv
+        return side * (self.size_value / dist) if dist > 0.0 else NAN
+
+    def _level_at_fill(self, mode, v, side, px):
+        if mode == 1.0:
+            return v
+        if mode == 2.0:
+            return px * (1.0 + side * v)
+        return NAN
+
+    def _close(self, px, reason, out):
+        side = 1.0 if self.qty > 0.0 else -1.0
+        px = px - side * self.adv
+        gross = (self.qty * self.pv) * (px - self.avg)
+        pnl = gross - self._comm(self.qty, px)
+        self.cash = self.cash + pnl
+        out[5], out[6], out[7] = px, reason, pnl - self.entry_comm
+        self.qty, self.avg, self.entry_comm = 0.0, NAN, 0.0
+        self.stop = self.target = NAN
+
+    def step(self, args) -> list:
+        o, h, l, c, entry, exit_, stop_in, target_in = args
+        out = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target]
+        if _isnan(o) or _isnan(h) or _isnan(l) or _isnan(c):
+            out[9] = 1.0 if self.pend_exit else 0.0
+            return out
+
+        # 1. the open, then intrabar
+        if self.pend != 0.0:
+            side = self.pend
+            if self.qty != 0.0:
+                self._close(o, REVERSE, out)
+            px = o + side * self.adv
+            q = self._size(side, px)
+            if not _isnan(q) and q != 0.0:
+                comm = self._comm(q, px)
+                self.cash = self.cash - comm
+                self.qty, self.avg, self.entry_comm = q, px, comm
+                if self.frozen != 0.0:
+                    self.stop = self._level(self.stop_mode, self.pend_stop, side)
+                    self.target = self._level(self.target_mode, self.pend_target, side)
+                out[4] = px
+            self.pend = 0.0
+        elif self.pend_exit and self.qty != 0.0:
+            self._close(o, EXIT, out)
+        elif self.qty != 0.0:  # brackets: never on the bar the entry filled (the branch above)
+            side = 1.0 if self.qty > 0.0 else -1.0
+            fill, why = tv_exit_fill(side, o, h, l, self.stop, self.target)
+            if fill is not None:
+                self._close(fill, why, out)
+        self.pend_exit = False
+
+        # 2. the close
+        if self.qty != 0.0 and self.frozen == 0.0:
+            side = 1.0 if self.qty > 0.0 else -1.0
+            given = [(m, v) for m, v in ((self.stop_mode, stop_in), (self.target_mode, target_in)) if m != 0.0]
+            if given and not any(_isnan(v) for _, v in given):  # levels are replaced together
+                if self.stop_mode != 0.0:
+                    self.stop = self._level(self.stop_mode, stop_in, side)
+                if self.target_mode != 0.0:
+                    self.target = self._level(self.target_mode, target_in, side)
+        if not _isnan(entry) and entry != 0.0:
+            side = 1.0 if entry > 0.0 else -1.0
+            held = 0.0 if self.qty == 0.0 else (1.0 if self.qty > 0.0 else -1.0)
+            if held == 0.0 or (self.policy == 1.0 and held != side):
+                self.pend, self.pend_stop, self.pend_target = side, stop_in, target_in
+        if self.pend == 0.0 and self.qty != 0.0 and not _isnan(exit_) and exit_ != 0.0:
+            self.pend_exit = True
+
+        equity = self.cash + ((self.qty * self.pv) * (c - self.avg) if self.qty != 0.0 else 0.0)
+        out[0], out[1], out[2], out[3] = self.qty, self.avg, self.cash, equity
+        out[8], out[9], out[10], out[11] = self.pend, 1.0 if self.pend_exit else 0.0, self.stop, self.target
+        return out
 
 
 class _Rows:
