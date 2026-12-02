@@ -324,6 +324,8 @@ impl Program {
         }
         let mut ops = self.ops.clone(); // fresh kernel state for this run
         let mut cols: Vec<Vec<f64>> = vec![Vec::new(); ops.len()];
+        // `i` indexes three parallel vectors and splits `cols` at itself, so a range loop is clearest
+        #[allow(clippy::needless_range_loop)]
         for i in 0..ops.len() {
             let (done, rest) = cols.split_at_mut(i);
             let col = |j: usize| -> &[f64] {

@@ -5,6 +5,21 @@ on:
   pull_request:
 
 jobs:
+  lint:
+    name: Rust lint (clippy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy, warnings as errors
+        working-directory: engine
+        run: cargo clippy --release --all-targets -- -D warnings
+      - name: Rust unit tests
+        working-directory: engine
+        run: cargo test --release
+
   test:
     name: ${{ matrix.os }} / Python ${{ matrix.python }}
     runs-on: ${{ matrix.os }}
