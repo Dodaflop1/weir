@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="780" height="234" viewBox="0 0 780 234" role="img" aria-labelledby="ti de">
+<title id="ti">3 · Updating the signal when one new tick arrives</title><desc id="de">pandas 176 µs, Weir 886 ns via Python, 29 ns in the engine</desc>
+<style>
+  .t { font: 600 15px system-ui,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif; fill: #191919; }
+  .s { font: 12.5px system-ui,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif; fill: #666666; }
+  .ax { font: 11px system-ui,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif; fill: #666666; }
+  .lab { font: 12px system-ui,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif; fill: #191919; }
+  .labb { font: 600 12px system-ui,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif; fill: #191919; }
+  .grid { stroke: #e8e8e8; stroke-width: 1; }
+  .base { stroke: #b8b8b8; stroke-width: 1; }
+  .c1 { stroke: #257de0; } .f1 { fill: #257de0; }
+  .c2 { stroke: #f47230; } .f2 { fill: #f47230; }
+  .bg { fill: #ffffff; stroke: #e1e4e8; }
+  @media (prefers-color-scheme: dark) {
+    .bg { fill: #191919; stroke: #30363d; }
+    .t, .lab, .labb { fill: #efefef; }
+    .s, .ax { fill: #9c9c9c; }
+    .grid { stroke: #333333; }
+    .base { stroke: #5a5a5a; }
+    .c1 { stroke: #338ced; } .f1 { fill: #338ced; }
+    .c2 { stroke: #e76624; } .f2 { fill: #e76624; }
+  }
+</style>
+<rect class="bg" x="0.5" y="0.5" width="779" height="233" rx="6"/>
+<text class="t" x="16" y="26">3 · Updating the signal when one new tick arrives</text>
+<text class="s" x="16" y="46">Time per tick (lower is better). Weir is 198× faster from Python, 6,159× inside the engine</text>
+<text class="lab" x="288" y="86.0" text-anchor="end">pandas (recompute on a trailing buffer)</text>
+<path class="f2" d="M300,70 h326.0 a4,4 0 0 1 4,4 v16 a4,4 0 0 1 -4,4 h-326.0 z"/>
+<text class="labb" x="638.0" y="86.0">176 µs</text>
+<text class="lab" x="288" y="126.0" text-anchor="end">Weir, called from Python</text>
+<path class="f1" d="M300,110 h0.0 a1.6639262535160033,1.6639262535160033 0 0 1 1.6639262535160033,1.6639262535160033 v20.672147492967994 a1.6639262535160033,1.6639262535160033 0 0 1 -1.6639262535160033,1.6639262535160033 h-0.0 z"/>
+<text class="labb" x="310.0" y="126.0">886 ns</text>
+<text class="lab" x="288" y="166.0" text-anchor="end">Weir, engine only (Rust)</text>
+<rect class="f1" x="300" y="150" width="2" height="24"/>
+<text class="labb" x="310.0" y="166.0">29 ns</text>
+<line class="base" x1="300" y1="64" x2="300" y2="192"/>
+<text class="ax" x="300" y="222">Microseconds per tick</text>
+</svg>

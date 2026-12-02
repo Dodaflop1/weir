@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="780" height="194" viewBox="0 0 780 194" role="img" aria-labelledby="ti de">
+<title id="ti">2 · Backtest vs live</title><desc id="de">723 differing minutes for the hand-written loop, 0 for Weir</desc>
+<style>
+  .t { font: 600 15px system-ui,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif; fill: #191919; }
+  .s { font: 12.5px system-ui,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif; fill: #666666; }
+  .ax { font: 11px system-ui,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif; fill: #666666; }
+  .lab { font: 12px system-ui,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif; fill: #191919; }
+  .labb { font: 600 12px system-ui,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif; fill: #191919; }
+  .grid { stroke: #e8e8e8; stroke-width: 1; }
+  .base { stroke: #b8b8b8; stroke-width: 1; }
+  .c1 { stroke: #257de0; } .f1 { fill: #257de0; }
+  .c2 { stroke: #f47230; } .f2 { fill: #f47230; }
+  .bg { fill: #ffffff; stroke: #e1e4e8; }
+  @media (prefers-color-scheme: dark) {
+    .bg { fill: #191919; stroke: #30363d; }
+    .t, .lab, .labb { fill: #efefef; }
+    .s, .ax { fill: #9c9c9c; }
+    .grid { stroke: #333333; }
+    .base { stroke: #5a5a5a; }
+    .c1 { stroke: #338ced; } .f1 { fill: #338ced; }
+    .c2 { stroke: #e76624; } .f2 { fill: #e76624; }
+  }
+</style>
+<rect class="bg" x="0.5" y="0.5" width="779" height="193" rx="6"/>
+<text class="t" x="16" y="26">2 · Backtest vs live</text>
+<text class="s" x="16" y="46">Minutes (of 7,800) where the live position differs from the backtest, same signal and same data</text>
+<text class="lab" x="288" y="86.0" text-anchor="end">pandas backtest + hand-written live loop</text>
+<path class="f2" d="M300,70 h326.0 a4,4 0 0 1 4,4 v16 a4,4 0 0 1 -4,4 h-326.0 z"/>
+<text class="labb" x="638.0" y="86.0">723 minutes (9%)</text>
+<text class="lab" x="288" y="126.0" text-anchor="end">Weir backtest + Weir live</text>
+<text class="labb" x="310.0" y="126.0">0, identical bit for bit</text>
+<line class="base" x1="300" y1="64" x2="300" y2="152"/>
+<text class="ax" x="300" y="182">Minutes with a different position (more is worse)</text>
+</svg>

@@ -19,6 +19,48 @@ live.update(close=101.25, vol=300)
 
 Weir is a small compiled language for streaming time-series signals. It is embedded in Python, so you write ordinary Python and need no new syntax, and it runs on a dependency-free Rust engine.
 
+## See it in 30 seconds
+
+`python examples/demo.py` reproduces everything below in about a second, using seeded synthetic data.
+
+### 1. The backtest that lies
+
+The prices are a **pure random walk**, so tomorrow's move is independent of the past and no strategy can have a real edge. A mean-reversion signal built in pandas with a *centred* smoothing window (a common way to smooth a price) still shows a Sharpe ratio of **5.81** and a 750% return, because the window quietly includes the next 10 days.
+
+<img src="docs/demo_lookahead.svg" alt="On a random walk, the pandas backtest with a centred window climbs to +750% (Sharpe 5.81, fake); the causal Weir version stays near zero (Sharpe 0.07)" width="780">
+
+Weir refuses to compile the pandas version:
+
+```text
+error[W0104]: lookahead bias: centred window uses future ticks
+  --> examples/demo.py:61:22
+   |
+61 |         z = (close - close.rolling(20, center=True).mean()) / close.rolling(20, center=True).std()
+   |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ center=True
+   |
+   = help: Weir windows always end at the current tick; drop `center=True`
+```
+
+The causal version the compiler steers you to scores **Sharpe 0.07**, which is the truth: there is nothing there.
+
+### 2. Backtest vs live
+
+Same signal, same 20 days of 1-minute data with a few missing ticks. The research backtest uses pandas defaults; the live loop is what an engineer typically writes to "do the same thing" tick by tick. They hold **different positions on 723 of 7,800 minutes (9%)**, and live P&L comes out at −3.50% against the backtest's −1.56%. With Weir, the backtest and the live updates are the same kernels, and they agree on every minute, bit for bit.
+
+<img src="docs/demo_parity.svg" alt="Minutes where live differs from backtest: 723 for pandas plus a hand-written loop, 0 for Weir" width="780">
+
+### 3. Speed when a new tick arrives
+
+pandas has no incremental mode, so live code recomputes the signal on a trailing buffer every tick. Weir updates O(1) state instead: about **200× faster** through Python and over **6,000× faster** inside the Rust engine.
+
+<img src="docs/demo_speed.svg" alt="Time per tick: pandas about 176 microseconds, Weir about 0.9 microseconds from Python and 29 nanoseconds in the engine" width="780">
+
+| | pandas | Weir |
+|---|---|---|
+| Sharpe ratio on a random walk (the truth is ~0) | 5.81 (lookahead bug) | 0.07, and the buggy version doesn't compile |
+| Minutes where live ≠ backtest | 723 of 7,800 | 0 |
+| Time to update one tick | ~176 µs | ~0.9 µs (Python), ~29 ns (engine) |
+
 ---
 
 ## The problem
