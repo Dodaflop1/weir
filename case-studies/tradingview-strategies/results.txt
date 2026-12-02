@@ -1,0 +1,29 @@
+1. ATR TREND STRATEGY WITH MA  (TradingView: BTC/USD 15m, +9.6%, 53 trades, PF 2.61)
+   Binance BTC/USDT 15m, script's own costs (0.04% commission, 2-tick slippage)
+      Sharpe -1.41 (95% CI -2.82 to +0.01) | return -7.4% over 1.9 yrs | max DD -9.9% | 257 trades, win 30%, PF 0.76 | halves -1.41 / -1.41
+   same, no costs
+      Sharpe -0.85 (95% CI -2.27 to +0.57) | return -4.6% over 1.9 yrs | max DD -7.3% | 257 trades, win 31%, PF 0.84 | halves -1.00 / -0.69
+
+2. EWO/RSI EXHAUSTION FILTER  (TradingView: ASX 200 1h, +12.2%, 91 trades, PF 1.44)
+   SPY 1h (Yahoo has no ASX volume), no costs as published
+      Sharpe +0.06 (95% CI -1.07 to +1.19) | return -1.0% over 2.9 yrs | max DD -21.7% | 54 trades, win 65%, PF 0.95 | halves -0.46 / +0.71
+   SPY 1h, + 1 cent slippage per fill
+      Sharpe +0.06 (95% CI -1.07 to +1.19) | return -1.2% over 2.9 yrs | max DD -21.8% | 54 trades, win 65%, PF 0.94 | halves -0.46 / +0.70
+
+3. MOMENTUM SEQUENCE STRATEGY+  (TradingView: NQ 1m, +23.8%, 84 trades, PF 1.37)
+   NQ futures 5m, last 60 days, script's own costs ($2.50/contract + 1 tick)
+      Sharpe +3.43 (95% CI -1.07 to +7.92) | return +78.2% over 0.2 yrs | max DD -24.9% | 65 trades, win 49%, PF 1.55 | halves +2.51 / +4.94
+   NQ futures 1h, 2.4 years, script's own costs
+      Sharpe +1.04 (95% CI -0.20 to +2.29) | return +166.7% over 2.4 yrs | max DD -52.1% | 84 trades, win 43%, PF 1.38 | halves +1.75 / -0.11
+      control: random entries (300 runs) Sharpe median +0.52, middle 90% -0.66 to +1.15; the strategy beats 92% of them | buy-and-hold NQ Sharpe +0.59
+
+4. TASC ONE PERCENT A WEEK  (TradingView: TQQQ 15m, +13.3%, 250 trades, PF 2.85)
+   TQQQ 1h, no costs as published
+      Sharpe +0.63 (95% CI -0.50 to +1.76) | return +3.6% over 2.9 yrs | max DD -3.7% | 122 trades, win 48%, PF 1.50 | halves +1.54 / -0.05
+   TQQQ 1h, + 1 cent slippage per fill
+      Sharpe +0.56 (95% CI -0.57 to +1.69) | return +3.2% over 2.9 yrs | max DD -3.7% | 122 trades, win 48%, PF 1.43 | halves +1.43 / -0.09
+
+WEIR CHECKS
+   atr_trend: compiled (40 nodes, no lookahead), live == backtest bit for bit: True
+   ewo_parts: compiled (83 nodes, no lookahead), live == backtest bit for bit: True
+   momentum_sequence: compiled (50 nodes, no lookahead), live == backtest bit for bit: True

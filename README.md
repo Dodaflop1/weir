@@ -61,6 +61,10 @@ pandas has no incremental mode, so live code recomputes the signal on a trailing
 | Minutes where live ≠ backtest | 723 of 7,800 | 0 |
 | Time to update one tick | ~176 µs | ~0.9 µs (Python), ~29 ns (engine) |
 
+### Case study: TradingView's most popular strategies
+
+I rebuilt four of TradingView's most-boosted community strategies in Weir and re-tested them with TradingView's own order rules, realistic costs and a random-entry control. Their published reports show profit factors of 1.4–2.9. None held up: the re-tested Sharpe ratios run from −1.41 to +1.04, and none is statistically significant. **[Read the case study →](case-studies/tradingview-strategies/)**
+
 ---
 
 ## The problem
