@@ -45,6 +45,10 @@ def _load():
     lib.weir_stream_update.restype = ctypes.c_double
     lib.weir_stream_feed.argtypes = [ctypes.c_void_p, ctypes.POINTER(_dptr), ctypes.c_size_t, ctypes.c_size_t, _dptr]
     lib.weir_stream_feed.restype = ctypes.c_int
+    lib.weir_program_outputs.argtypes = [ctypes.c_void_p]
+    lib.weir_program_outputs.restype = ctypes.c_size_t
+    lib.weir_stream_update_into.argtypes = [ctypes.c_void_p, _dptr, ctypes.c_size_t, _dptr, ctypes.c_size_t]
+    lib.weir_stream_update_into.restype = ctypes.c_int
     _lib = lib
     return lib
 
@@ -71,6 +75,7 @@ class RustProgram:
         if not h:
             raise RuntimeError(f"engine rejected IR: {err.value.decode()}")
         self._h = h
+        self.n_out = lib.weir_program_outputs(h)
 
     def __del__(self):
         h = getattr(self, "_h", None)
@@ -79,9 +84,10 @@ class RustProgram:
             self._h = None
 
     def batch(self, columns) -> np.ndarray:
+        """Column schedule; returns (n_outputs, T)."""
         cols, ptrs = _col_ptrs(columns)
         T = len(cols[0]) if cols else 0
-        out = np.empty(T, dtype=np.float64)
+        out = np.empty((self.n_out, T), dtype=np.float64)
         err = ctypes.create_string_buffer(512)
         rc = self._lib.weir_batch(self._h, ptrs, len(cols), T, out.ctypes.data_as(_dptr), err, len(err))
         if rc != 0:
@@ -100,6 +106,8 @@ class RustStream:
         self._n = len(program.ir.inputs)
         self._buf = (ctypes.c_double * max(1, self._n))()
         self._update = self._lib.weir_stream_update
+        self._n_out = program.n_out
+        self._out = (ctypes.c_double * self._n_out)()
 
     def __del__(self):
         h = getattr(self, "_h", None)
@@ -113,10 +121,19 @@ class RustStream:
             buf[i] = v
         return self._update(self._h, buf, self._n)
 
+    def update_all(self, values) -> list:
+        buf = self._buf
+        for i, v in enumerate(values):
+            buf[i] = v
+        if self._lib.weir_stream_update_into(self._h, buf, self._n, self._out, self._n_out) != 0:
+            raise RuntimeError("engine error while updating")
+        return list(self._out)
+
     def feed(self, columns) -> np.ndarray:
+        """Ticks through the row schedule; returns (n_outputs, T)."""
         cols, ptrs = _col_ptrs(columns)
         T = len(cols[0]) if cols else 0
-        out = np.empty(T, dtype=np.float64)
+        out = np.empty((self._n_out, T), dtype=np.float64)
         if self._lib.weir_stream_feed(self._h, ptrs, len(cols), T, out.ctypes.data_as(_dptr)) != 0:
             raise RuntimeError("engine error while feeding ticks")
         return out

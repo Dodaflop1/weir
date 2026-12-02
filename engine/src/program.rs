@@ -17,8 +17,18 @@ pub enum Op {
     St(Stateful, usize),
     /// Recursive state; writes its k outputs to its own slot and the k-1 `Slot`s after it.
     Scan(Box<Scan>),
-    /// State variable j of the scan at index `i - j`; written by that scan.
+    /// Output j of the multi-output node at index `i - j`; written by that node.
     Slot(usize),
+}
+
+impl Op {
+    /// Values produced per tick. A node with k > 1 is followed by k-1 `Slot`s.
+    fn n_outputs(&self) -> usize {
+        match self {
+            Op::Scan(s) => s.k,
+            _ => 1,
+        }
+    }
 }
 
 /// Recursive state: a nested program (the body) run once per tick on
@@ -59,7 +69,8 @@ impl Scan {
 pub struct Program {
     pub n_inputs: usize,
     pub ops: Vec<Op>,
-    pub output: usize,
+    /// One node index per signal output.
+    pub outputs: Vec<usize>,
     last_use: Vec<usize>,
 }
 
@@ -77,8 +88,8 @@ fn parse_usize(tok: Option<&str>, what: &str, ln: usize) -> Result<usize, String
     tok.ok_or(format!("line {ln}: missing {what}"))?.parse().map_err(|_| format!("line {ln}: bad {what}"))
 }
 
-/// Parse node lines until `end` ("output" at top level, "yield" in a scan
-/// body). Returns the ops and the indices listed on the end line.
+/// Parse node lines until `end` ("output"/"outputs" at top level, "yield" in
+/// a scan body). Returns the ops and the indices listed on the end line.
 fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize) -> Result<(Vec<Op>, Vec<usize>), String> {
     if depth > MAX_DEPTH {
         return Err(format!("scan bodies nested more than {MAX_DEPTH} deep"));
@@ -89,8 +100,11 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize) -> Res
         let ln = ln + 1;
         let mut tok = line.split_whitespace();
         let head = tok.next().unwrap();
-        if head == end {
-            let count = if end == "output" { 1 } else { parse_usize(tok.next(), "yield count", ln)? };
+        if head == end || (end == "output" && head == "outputs") {
+            let count = if head == "output" { 1 } else { parse_usize(tok.next(), "output count", ln)? };
+            if count == 0 {
+                return Err(format!("line {ln}: `{head}` needs at least one index"));
+            }
             let mut idx = Vec::with_capacity(count);
             for _ in 0..count {
                 let i = parse_usize(tok.next(), "index", ln)?;
@@ -164,26 +178,22 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize) -> Res
     }
 }
 
-/// Every scan with k state variables must be followed by exactly k-1 slots
-/// that point back at it (the engine writes them as one block).
+/// Every node with k outputs must be followed by exactly k-1 slots that
+/// point back at it (the engine writes all k as one block).
 fn check_slots(ops: &[Op]) -> Result<(), String> {
     for (i, op) in ops.iter().enumerate() {
-        match op {
-            Op::Scan(s) => {
-                for j in 1..s.k {
-                    match ops.get(i + j) {
-                        Some(Op::Slot(src)) if *src == i => {}
-                        _ => return Err(format!("scan %{i} must be followed by {} slot nodes", s.k - 1)),
-                    }
-                }
+        if let Op::Slot(src) = op {
+            let ok = matches!(ops.get(*src), Some(m) if i > *src && i - *src < m.n_outputs());
+            if !ok {
+                return Err(format!("slot %{i} does not follow its multi-output node %{src}"));
             }
-            Op::Slot(src) => {
-                let ok = matches!(ops.get(*src), Some(Op::Scan(s)) if i > *src && i - *src < s.k);
-                if !ok {
-                    return Err(format!("slot %{i} does not follow its scan %{src}"));
-                }
+        }
+        for j in 1..op.n_outputs() {
+            match ops.get(i + j) {
+                Some(Op::Slot(src)) if *src == i => {}
+                _ => return Err(format!("node %{i} has {} outputs, so it must be followed by {} slot nodes",
+                                        op.n_outputs(), op.n_outputs() - 1)),
             }
-            _ => {}
         }
     }
     Ok(())
@@ -281,27 +291,31 @@ impl Program {
             Some((_, l)) if l.split_whitespace().next() == Some("nodes") => {}
             _ => return Err("IR has no `nodes` line".into()),
         }
-        let (ops, out) = parse_ops(&mut lines, n_inputs, "output", 0)?;
-        let output = out[0];
+        let (ops, outputs) = parse_ops(&mut lines, n_inputs, "output", 0)?;
         let mut last_use = vec![0usize; ops.len()];
         for (i, op) in ops.iter().enumerate() {
             for a in args_of(op) {
                 last_use[a] = i;
             }
         }
-        last_use[output] = usize::MAX;
-        Ok(Program { n_inputs, ops, output, last_use })
+        for &o in &outputs {
+            last_use[o] = usize::MAX;
+        }
+        Ok(Program { n_inputs, ops, outputs, last_use })
     }
 
     /// Column schedule. Each node runs over its whole input column in a tight
     /// loop; columns are freed as soon as their last consumer has run.
-    pub fn batch(&self, inputs: &[&[f64]], out: &mut [f64]) -> Result<(), String> {
+    /// `out` holds the outputs one after another: `out[j * t + i]` is output j at tick i.
+    pub fn batch(&self, inputs: &[&[f64]], t: usize, out: &mut [f64]) -> Result<(), String> {
         if inputs.len() != self.n_inputs {
             return Err(format!("expected {} input columns, got {}", self.n_inputs, inputs.len()));
         }
-        let t = out.len();
+        if out.len() != t * self.outputs.len() {
+            return Err(format!("output buffer must hold {} x {t} values", self.outputs.len()));
+        }
         if inputs.iter().any(|c| c.len() != t) {
-            return Err("input columns must all have the output's length".into());
+            return Err("input columns must all have the same length".into());
         }
         let mut ops = self.ops.clone(); // fresh kernel state for this run
         let mut cols: Vec<Vec<f64>> = vec![Vec::new(); ops.len()];
@@ -387,15 +401,23 @@ impl Program {
                 }
             }
         }
-        match &self.ops[self.output] {
-            Op::Input(c) => out.copy_from_slice(inputs[*c]),
-            _ => out.copy_from_slice(&cols[self.output]),
+        for (dst, &o) in out.chunks_mut(t.max(1)).zip(&self.outputs) {
+            match &self.ops[o] {
+                Op::Input(c) => dst.copy_from_slice(inputs[*c]),
+                _ => dst.copy_from_slice(&cols[o]),
+            }
         }
         Ok(())
     }
 
     pub fn stream(&self) -> Stream {
-        Stream { ops: self.ops.clone(), vals: vec![NAN; self.ops.len()], output: self.output, n_inputs: self.n_inputs }
+        Stream {
+            ops: self.ops.clone(),
+            vals: vec![NAN; self.ops.len()],
+            first: self.outputs[0],
+            outputs: self.outputs.clone(),
+            n_inputs: self.n_inputs,
+        }
     }
 }
 
@@ -440,14 +462,25 @@ fn run_row(ops: &mut [Op], vals: &mut [f64], inputs: &[f64]) {
 pub struct Stream {
     ops: Vec<Op>,
     vals: Vec<f64>,
-    output: usize,
+    first: usize, // outputs[0], read on every tick of a single-output signal
+    pub outputs: Vec<usize>,
     pub n_inputs: usize,
 }
 
 impl Stream {
+    /// One tick; returns the first output (the only one for most signals).
     #[inline]
     pub fn update(&mut self, inputs: &[f64]) -> f64 {
         run_row(&mut self.ops, &mut self.vals, inputs);
-        self.vals[self.output]
+        self.vals[self.first]
+    }
+
+    /// One tick; writes every output into `out` (which holds one value per output).
+    #[inline]
+    pub fn update_into(&mut self, inputs: &[f64], out: &mut [f64]) {
+        run_row(&mut self.ops, &mut self.vals, inputs);
+        for (o, &i) in out.iter_mut().zip(&self.outputs) {
+            *o = self.vals[i];
+        }
     }
 }

@@ -460,17 +460,26 @@ def _node_fn(op, params):
     return make_stateful(op, params).step
 
 
+def make_multi(node):
+    """A kernel with several outputs: ``step(list_of_args) -> list of n_out values``.
+    Outputs 1..k-1 land in the ``slot`` nodes that follow the node."""
+    if node.op == "scan":
+        return Scan(node.body, node.params)
+    raise ValueError(f"unknown multi-output op {node.op!r}")
+
+
 class _Rows:
     """Row schedule over a list of IR nodes: every node runs once per call."""
 
     def __init__(self, nodes):
         self.nodes = nodes
         self.fns = []
-        for node in nodes:
+        self.multi = [node.n_out > 1 or node.op == "scan" for node in nodes]
+        for node, multi in zip(nodes, self.multi):
             if node.op in ("input", "const", "slot"):
                 self.fns.append(None)
-            elif node.op == "scan":
-                self.fns.append(Scan(node.body, node.params))
+            elif multi:
+                self.fns.append(make_multi(node))
             else:
                 self.fns.append(_node_fn(node.op, node.params))
         self.vals = [NAN] * len(nodes)
@@ -483,11 +492,11 @@ class _Rows:
                 vals[i] = float(inputs[int(node.params[0])])
             elif op == "const":
                 vals[i] = node.params[0]
-            elif op == "scan":
+            elif op == "slot":
+                pass  # written by the multi-output node just before it
+            elif self.multi[i]:
                 out = self.fns[i].step([vals[a] for a in node.args])
                 vals[i:i + len(out)] = out
-            elif op == "slot":
-                pass  # written by its scan, which sits just before it
             else:
                 vals[i] = self.fns[i](*[vals[a] for a in node.args])
         return vals
@@ -533,19 +542,19 @@ class PyProgram:
             if node.op == "const":
                 cols[i] = [node.params[0]] * T
                 continue
-            if node.op == "scan":
-                # a recurrence cannot be computed column-wise: step it row by row
-                sc = Scan(node.body, node.params)
-                caps = [cols[a] for a in node.args]
-                outs = [[NAN] * T for _ in range(sc.k)]
+            if node.n_out > 1 or node.op == "scan":
+                # multi-output kernels (e.g. a scan's recurrence) step row by row
+                k = make_multi(node)
+                args = [cols[a] for a in node.args]
+                outs = [[NAN] * T for _ in range(node.n_out)]
                 for t in range(T):
-                    r = sc.step([c[t] for c in caps])
-                    for j in range(sc.k):
+                    r = k.step([c[t] for c in args])
+                    for j in range(node.n_out):
                         outs[j][t] = r[j]
-                cols[i:i + sc.k] = outs
+                cols[i:i + node.n_out] = outs
                 continue
             if node.op == "slot":
-                continue  # filled in by its scan
+                continue  # filled in by the multi-output node before it
             f = _node_fn(node.op, node.params)
             args = [cols[a] for a in node.args]
             if len(args) == 1:
@@ -557,7 +566,7 @@ class PyProgram:
             else:
                 a0, a1, a2 = args
                 cols[i] = [f(a0[t], a1[t], a2[t]) for t in range(T)]
-        return np.array(cols[ir.output], dtype=np.float64)
+        return np.array([cols[o] for o in ir.outputs], dtype=np.float64).reshape(len(ir.outputs), T)
 
     def stream(self) -> "PyStream":
         return PyStream(self.ir)
@@ -571,11 +580,17 @@ class PyStream:
         self.rows = _Rows(ir.nodes)
 
     def update(self, inputs) -> float:
-        return self.rows.run(inputs)[self.ir.output]
+        """One tick; the first output (the only one for most signals)."""
+        return self.rows.run(inputs)[self.ir.outputs[0]]
+
+    def update_all(self, inputs) -> list:
+        vals = self.rows.run(inputs)
+        return [vals[o] for o in self.ir.outputs]
 
     def feed(self, columns: list[np.ndarray]) -> np.ndarray:
+        """Ticks through the row schedule; returns (n_outputs, T)."""
         T = len(columns[0]) if columns else 0
-        out = np.empty(T)
+        out = np.empty((len(self.ir.outputs), T))
         for t in range(T):
-            out[t] = self.update([c[t] for c in columns])
+            out[:, t] = self.update_all([c[t] for c in columns])
         return out

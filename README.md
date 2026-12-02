@@ -293,6 +293,7 @@ repos:
 | Logic | `> >= < <= == !=`, `&`, `|`, `~` |
 | pandas-style methods | `x.shift(k)`, `x.diff()`, `x.rolling(n).mean()`, `x.ewm(span=n).mean()`, `x.where(c)`, `x.ffill()` |
 | Composition | calling a `@signal` inside another inlines it, with its units checked |
+| Several outputs | `return {"z": z, "entry": z < -2}`: `backtest` returns a DataFrame and `update` a dict; work shared between outputs is computed once. Annotate with `-> {"z": Ratio, "entry": Bool}` to have the units checked |
 | Evaluation (may look ahead) | `weir.research.forward_returns`, `weir.research.information_coefficient` |
 
 ## Recursive state: `scan`
@@ -330,13 +331,13 @@ Weir v0.1 is a working core, not a finished product. The priorities below come f
 
 **Done**
 - [x] **Recursive state**, `scan` ([#13](https://github.com/Dodaflop1/weir/issues/13)): latches, trend states and trailing stops (UT Bot). It was the most common blocker.
+- [x] **Multiple outputs** per signal ([#5](https://github.com/Dodaflop1/weir/issues/5)).
 
 **Next**
-- [ ] **Order and position layer** with TradingView-compatible fills ([#14](https://github.com/Dodaflop1/weir/issues/14)): stops, targets, sizing and costs, with live order intents guaranteed to replay the backtest's trades. Every case study needed a hand-written simulator, and that's where the real backtest/live gaps came from.
+- [ ] **Order and position layer** with TradingView-compatible fills ([#14](https://github.com/Dodaflop1/weir/issues/14), [design](docs/design/0014-order-layer.md)): stops, targets, sizing and costs, with live order intents guaranteed to replay the backtest's trades. Every case study needed a hand-written simulator, and that's where the real backtest/live gaps came from.
 
 **Soon**
 - [ ] **Timestamps and session logic** ([#3](https://github.com/Dodaflop1/weir/issues/3)): opening-range and weekly strategies.
-- [ ] **Multiple outputs** per signal ([#5](https://github.com/Dodaflop1/weir/issues/5)).
 
 **Later**
 - [ ] **JIT compilation** with Cranelift ([#1](https://github.com/Dodaflop1/weir/issues/1)): backtests are already ~1.5× pandas and live updates ~30 ns, so speed is the least-felt limitation.

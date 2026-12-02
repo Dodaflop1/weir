@@ -15,6 +15,7 @@ import sys
 import unittest
 
 import numpy as np
+import pandas as pd
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 
@@ -134,11 +135,30 @@ def gen_scan(rng, leaves, d):
 
 
 def random_signal(seed: int) -> Signal:
+    """One in three random signals has several outputs that share work."""
     def prog(a: Ratio, b: Ratio, c: Ratio):
         rng = random.Random(seed)
-        return gen_num(rng, [a, b, c], rng.randint(3, 8))
+        d = rng.randint(3, 8)
+        if seed % 3 != 2:
+            return gen_num(rng, [a, b, c], d)
+        shared = gen_num(rng, [a, b, c], d - 1)
+        return {f"o{j}": gen_num(rng, [a, b, c, shared], d - 1) for j in range(rng.randint(2, 4))}
 
     return Signal(prog, name=f"random_{seed}")
+
+
+def mat(sig, out) -> np.ndarray:
+    """Any signal result as an (n_outputs, T) array."""
+    if isinstance(out, pd.DataFrame):
+        return out.to_numpy().T
+    return np.asarray(out, dtype=np.float64).reshape(1, -1)
+
+
+def live_mat(sig, rows) -> np.ndarray:
+    """Per-tick `update` results (floats or dicts) as an (n_outputs, T) array."""
+    k = len(sig.ir.outputs)
+    vals = [list(r.values()) if isinstance(r, dict) else [r] for r in rows]
+    return np.array(vals, dtype=np.float64).reshape(len(rows), k).T
 
 
 def random_data(seed: int):
@@ -172,12 +192,12 @@ class Guarantees(unittest.TestCase):
             sig = random_signal(seed)
             a, b, c = random_data(seed)
             for engine in self._engines():
-                hist = sig.backtest(a=a, b=b, c=c, engine=engine)
+                hist = mat(sig, sig.backtest(a=a, b=b, c=c, engine=engine))
                 live = sig.live(engine=engine)
-                ticks = np.array([live.update(x, y, z) for x, y, z in zip(a, b, c)])
+                ticks = live_mat(sig, [live.update(x, y, z) for x, y, z in zip(a, b, c)])
                 with self.subTest(seed=seed, engine=engine):
                     self.assertTrue(same(hist, ticks), f"\n{sig.explain()}")
-                    fed = sig.live(engine=engine).warmup(a=a, b=b, c=c)
+                    fed = mat(sig, sig.live(engine=engine).warmup(a=a, b=b, c=c))
                     self.assertTrue(same(hist, fed))
 
     def test_no_lookahead(self):
@@ -191,10 +211,10 @@ class Guarantees(unittest.TestCase):
             rng = np.random.default_rng(seed)
             a2, b2, c2 = (np.concatenate([col[:k], rng.normal(0, 50, T - k)]) for col in (a, b, c))
             for engine in self._engines():
-                before = sig.backtest(a=a, b=b, c=c, engine=engine)
-                after = sig.backtest(a=a2, b=b2, c=c2, engine=engine)
+                before = mat(sig, sig.backtest(a=a, b=b, c=c, engine=engine))
+                after = mat(sig, sig.backtest(a=a2, b=b2, c=c2, engine=engine))
                 with self.subTest(seed=seed, engine=engine):
-                    self.assertTrue(same(before[:k], after[:k]), "future data changed a past output")
+                    self.assertTrue(same(before[:, :k], after[:, :k]), "future data changed a past output")
 
     @unittest.skipUnless(HAS_RUST, "Rust engine not built")
     def test_rust_matches_python_reference(self):
@@ -204,12 +224,16 @@ class Guarantees(unittest.TestCase):
             if any(n.op in TRANSCENDENTAL for n in sig.ir.walk()):
                 continue
             a, b, c = random_data(seed + 20_000)
-            py = sig.backtest(a=a, b=b, c=c, engine="python")
-            rs = sig.backtest(a=a, b=b, c=c, engine="rust")
+            py = mat(sig, sig.backtest(a=a, b=b, c=c, engine="python"))
+            rs = mat(sig, sig.backtest(a=a, b=b, c=c, engine="rust"))
             with self.subTest(seed=seed):
                 self.assertTrue(same(py, rs), f"\n{sig.explain()}")
             checked += 1
         self.assertGreater(checked, N_PROGRAMS // 2)
+
+    def test_generator_covers_multiple_outputs(self):
+        multi = [len(random_signal(s).ir.outputs) for s in range(N_PROGRAMS)]
+        self.assertGreater(sum(k > 1 for k in multi), N_PROGRAMS // 5)
 
     def test_generator_covers_scans(self):
         """The property tests above only mean something for `scan` if many
