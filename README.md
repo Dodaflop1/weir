@@ -126,7 +126,7 @@ error[W0203]: `log` needs a dimensionless ratio, found `price`
 weir: signal failed to compile (5 errors)
 ```
 
-One broken value never causes a cascade of follow-on errors. `weir.explain_error("W0102")` gives the long-form explanation of any error code.
+One broken value never causes a cascade of follow-on errors. `weir explain W0102` (or `weir.explain_error("W0102")` in Python) gives the long-form explanation of any error code.
 
 | Code | Catches |
 |---|---|
@@ -251,6 +251,30 @@ python bench/bench.py
 ```
 
 Set `WEIR_ENGINE=python` to force the reference engine.
+
+### Command line
+
+After `pip install -e .` you get a `weir` command (`python -m weir` also works without installing):
+
+```bash
+weir explain W0101            # long-form explanation of an error code
+weir check strategy.py        # exit code 1 if any @signal in the file fails to compile
+```
+
+`weir check` makes lookahead a build failure: run it in CI or a pre-commit hook, and a signal that reads the future can't be merged. It works by importing the file, so it **runs the file's top-level code** (everything except the `if __name__ == "__main__":` block). Only check files you trust. Within a file it stops at the first failing signal, and that signal's report lists all of its errors.
+
+Example pre-commit hook (`.pre-commit-config.yaml`):
+
+```yaml
+repos:
+  - repo: local
+    hooks:
+      - id: weir-check
+        name: weir check (no lookahead, units consistent)
+        entry: weir check
+        language: system
+        files: ^signals/.*\.py$
+```
 
 ## API
 

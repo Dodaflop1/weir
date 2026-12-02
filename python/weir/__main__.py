@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import os
 import sys
 from pathlib import Path
 
@@ -41,6 +42,12 @@ def _check_file(path: Path) -> bool:
     except WeirError as exc:
         print(str(exc), file=sys.stderr)
         return False
+    except SystemExit as exc:
+        # A file that exits while being imported never reached its later signals,
+        # so treat it as a failed check rather than letting it set our exit code.
+        print(f"weir: {path} called sys.exit({exc.code!r}) while being imported; "
+              "signals after that point were not checked", file=sys.stderr)
+        return False
     except Exception as exc:
         print(f"weir: error importing {path}: {exc}", file=sys.stderr)
         return False
@@ -63,8 +70,9 @@ def _cmd_check(files: list[str]) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    invoked = os.path.basename(sys.argv[0]).lower()
     parser = argparse.ArgumentParser(
-        prog="python -m weir",
+        prog="weir" if invoked in ("weir", "weir.exe") else "python -m weir",
         description="Weir signal compiler CLI.",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -72,7 +80,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_explain = sub.add_parser("explain", help="Print long-form explanation for an error code.")
     p_explain.add_argument("code", help="Error code (e.g. W0101).")
 
-    p_check = sub.add_parser("check", help="Import Python file(s) and report signal compile errors.")
+    p_check = sub.add_parser(
+        "check",
+        help="Import Python file(s) and report signal compile errors.",
+        description=(
+            "Import each file and report any @signal that fails to compile (exit code 1). "
+            "Signals compile when their file is imported, so this RUNS the file's top-level "
+            "code, like `python FILE` minus its `if __name__ == \"__main__\"` block: only check "
+            "files you trust, and expect any top-level side effects to happen. Within a file, "
+            "checking stops at the first signal that fails; that signal's report lists all "
+            "of its errors."
+        ),
+    )
     p_check.add_argument("files", nargs="+", metavar="FILE", help="Python file(s) to check.")
 
     return parser

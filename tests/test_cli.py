@@ -67,6 +67,27 @@ class CliTests(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("W0101", res.stderr)
 
+    def test_check_file_that_calls_sys_exit_is_a_failed_check(self):
+        code = (
+            "import sys\n"
+            "sys.exit(0)\n"
+            "from weir import signal, Price, lag\n"
+            "@signal\n"
+            "def never_checked(close: Price) -> Price:\n"
+            "    return lag(close, -1)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "exits_early.py"
+            p.write_text(code, encoding="utf-8")
+            res = _run_cli("check", str(p))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("sys.exit(0)", res.stderr)
+
+    def test_check_help_warns_that_it_runs_the_file(self):
+        res = _run_cli("check", "--help")
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("RUNS the file's top-level", " ".join(res.stdout.split()))
+
     def test_check_missing_file_exits_nonzero(self):
         rc = main(["check", "does_not_exist_12345.py"])
         self.assertNotEqual(rc, 0)
