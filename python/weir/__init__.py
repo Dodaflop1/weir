@@ -19,7 +19,7 @@ from .compiler import IR, LiveSignal, Signal, signal
 from .diagnostics import WeirError, explain_error
 from .expr import (Expr, bfill, clip, cummax, cummin, cumsum, diff, ema, exp, expanding_mean, expanding_std, ffill,
                    fillna, isnan, lag, lead, log, log_return, maximum, minimum, pct_change, rolling_max, rolling_mean,
-                   rolling_min, rolling_std, rolling_sum, rolling_var, rolling_vwap, sign, sqrt, vwap, where, zscore)
+                   rolling_min, rolling_std, rolling_sum, rolling_var, rolling_vwap, scan, sign, sqrt, vwap, where, zscore)
 from .units import Bool, Notional, Price, Ratio, Volume
 
 __version__ = "0.1.0"
@@ -37,5 +37,5 @@ __all__ = [
     "lag", "lead", "diff", "pct_change", "log_return",
     "rolling_sum", "rolling_mean", "rolling_var", "rolling_std", "rolling_min", "rolling_max", "zscore",
     "ema", "cumsum", "cummax", "cummin", "expanding_mean", "expanding_std", "ffill", "bfill", "fillna", "isnan",
-    "where", "minimum", "maximum", "clip", "log", "exp", "sqrt", "sign", "vwap", "rolling_vwap",
+    "where", "minimum", "maximum", "clip", "log", "exp", "sqrt", "sign", "vwap", "rolling_vwap", "scan",
 ]

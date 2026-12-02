@@ -16,7 +16,7 @@ TradingView's community publishes thousands of trading strategies with backtest 
 | [Momentum Sequence Strategy+](https://www.tradingview.com/script/mmrInMTp-Momentum-Sequence-Strategy-Herman/) | helmans13 | 1,255 | NQ futures 1m: +23.8%, 84 trades, PF 1.37 |
 | [TASC 2026.03 One Percent A Week](https://www.tradingview.com/script/nVECqIQx-TASC-2026-03-One-Percent-A-Week/) | PineCodersTASC | 1,194 | TQQQ 15m: +13.3%, 250 trades, PF 2.85 |
 
-- **Excluded:** the rest of the top 15 rely on pending-order logic (ICT setups), intrabar volume data or self-referencing trailing stops, none of which Weir has yet.
+- **Excluded:** the rest of the top 15 rely on pending-order logic (ICT setups), intrabar volume data or self-referencing trailing stops, none of which Weir had at the time. Weir now has recursive state (`scan`), and [ut_bot.py](ut_bot.py) ports UT Bot's trailing stop, but it hasn't been re-tested yet (see below).
 
 ## Results
 
@@ -50,10 +50,14 @@ The full output is in [results.txt](results.txt).
 
 | Missing in Weir | Example | Roadmap |
 |---|---|---|
-| Recursive state | EWO's oversold latch | not yet planned |
 | Arrays and percentiles | ATR Trend's adaptive stop and target | not yet planned |
-| Multiple outputs | EWO packs four conditions into bit flags as a workaround | issue #5 |
 | Timestamps | TASC's Monday and Friday rules | issue #3 |
+
+- **Recursive state is now in Weir.** When this study was first run, EWO's oversold latch and its one-signal-per-leg rule were a Python loop, fed by four conditions packed into bit flags. They are now a single `scan` (issue #13), and the bit flags are gone. On 40 synthetic series (240,000 bars, 660 signals, the latch firing 814 buys) the Weir version makes exactly the same decisions as the old loop on every bar, so the EWO numbers above still hold. [results.txt](results.txt) is the output of that first run.
+
+## UT Bot: ported, not yet re-tested
+
+UT Bot's stop is defined in terms of its own previous value (`stop = max(prev_stop, close - k*atr)` while the trend holds), which is why it was left out. [ut_bot.py](ut_bot.py) writes it fully in Weir with `scan`. Its signals match a line-by-line Python transcription of the Pine script on 200,000 bars (29,384 signals), and its live output matches its backtest bit for bit. A performance test against the script's published report is still to do.
 
 ## Caveats
 

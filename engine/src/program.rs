@@ -4,6 +4,9 @@
 use crate::kernels::{binary, select, unary, BinOp, CumExt, CumSum, Ema, ExpStats, FFill, Lag, RollExt, RollSum,
                      RollVar, Stateful, UnOp, NAN};
 
+/// Deepest allowed nesting of `scan` bodies (guards the recursive parser).
+const MAX_DEPTH: usize = 32;
+
 #[derive(Clone, Debug)]
 pub enum Op {
     Input(usize),
@@ -12,6 +15,44 @@ pub enum Op {
     Bin(BinOp, usize, usize),
     Where(usize, usize, usize),
     St(Stateful, usize),
+    /// Recursive state; writes its k outputs to its own slot and the k-1 `Slot`s after it.
+    Scan(Box<Scan>),
+    /// State variable j of the scan at index `i - j`; written by that scan.
+    Slot(usize),
+}
+
+/// Recursive state: a nested program (the body) run once per tick on
+/// `[previous state..., captures...]`, whose outputs become the new state.
+/// If any capture is NaN the outputs are NaN and the state is kept (like `Ema`).
+/// Mirrors `Scan` in `python/weir/engine_py.py`.
+#[derive(Clone, Debug)]
+pub struct Scan {
+    caps: Vec<usize>,
+    k: usize,
+    state: Vec<f64>,
+    out: Vec<f64>,
+    buf: Vec<f64>,
+    ops: Vec<Op>,
+    vals: Vec<f64>,
+    yields: Vec<usize>,
+}
+
+impl Scan {
+    /// One tick. The caller has written the captures into `buf[k..]`.
+    #[inline]
+    fn tick(&mut self) {
+        let k = self.k;
+        if self.buf[k..].iter().any(|v| v.is_nan()) {
+            self.out.fill(NAN);
+            return;
+        }
+        self.buf[..k].copy_from_slice(&self.state);
+        run_row(&mut self.ops, &mut self.vals, &self.buf);
+        for (s, &y) in self.state.iter_mut().zip(&self.yields) {
+            *s = self.vals[y];
+        }
+        self.out.copy_from_slice(&self.state);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -30,59 +71,218 @@ fn window(params: &[f64], line: usize) -> Result<usize, String> {
     Ok(p as usize)
 }
 
+type Lines<'a> = dyn Iterator<Item = (usize, &'a str)> + 'a;
+
+fn parse_usize(tok: Option<&str>, what: &str, ln: usize) -> Result<usize, String> {
+    tok.ok_or(format!("line {ln}: missing {what}"))?.parse().map_err(|_| format!("line {ln}: bad {what}"))
+}
+
+/// Parse node lines until `end` ("output" at top level, "yield" in a scan
+/// body). Returns the ops and the indices listed on the end line.
+fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize) -> Result<(Vec<Op>, Vec<usize>), String> {
+    if depth > MAX_DEPTH {
+        return Err(format!("scan bodies nested more than {MAX_DEPTH} deep"));
+    }
+    let mut ops: Vec<Op> = Vec::new();
+    loop {
+        let (ln, line) = lines.next().ok_or(format!("IR ended before `{end}`"))?;
+        let ln = ln + 1;
+        let mut tok = line.split_whitespace();
+        let head = tok.next().unwrap();
+        if head == end {
+            let count = if end == "output" { 1 } else { parse_usize(tok.next(), "yield count", ln)? };
+            let mut idx = Vec::with_capacity(count);
+            for _ in 0..count {
+                let i = parse_usize(tok.next(), "index", ln)?;
+                if i >= ops.len() {
+                    return Err(format!("line {ln}: `{end}` index %{i} out of range"));
+                }
+                idx.push(i);
+            }
+            check_slots(&ops)?;
+            return Ok((ops, idx));
+        }
+        let nargs = parse_usize(tok.next(), "arg count", ln)?;
+        let mut args = Vec::with_capacity(nargs);
+        for _ in 0..nargs {
+            let a = parse_usize(tok.next(), "arg", ln)?;
+            if a >= ops.len() {
+                return Err(format!("line {ln}: argument %{a} is not defined before use"));
+            }
+            args.push(a);
+        }
+        let np = parse_usize(tok.next(), "param count", ln)?;
+        let mut params = Vec::with_capacity(np);
+        for _ in 0..np {
+            let p: f64 = tok.next().ok_or(format!("line {ln}: missing param"))?.parse().map_err(|_| format!("line {ln}: bad param"))?;
+            params.push(p);
+        }
+        let op = match head {
+            "scan" => {
+                let k = params.len();
+                if k == 0 {
+                    return Err(format!("line {ln}: `scan` needs at least one initial value"));
+                }
+                match lines.next() {
+                    Some((_, l)) if l.trim() == "{" => {}
+                    _ => return Err(format!("line {ln}: `scan` must be followed by `{{`")),
+                }
+                let n_body = k + args.len();
+                let (body, yields) = parse_ops(lines, n_body, "yield", depth + 1)?;
+                if yields.len() != k {
+                    return Err(format!("line {ln}: scan has {k} state variables but its body yields {}", yields.len()));
+                }
+                match lines.next() {
+                    Some((_, l)) if l.trim() == "}" => {}
+                    _ => return Err(format!("line {ln}: scan body must end with `}}`")),
+                }
+                Op::Scan(Box::new(Scan {
+                    caps: args,
+                    k,
+                    state: params.clone(),
+                    out: vec![NAN; k],
+                    buf: vec![NAN; n_body],
+                    vals: vec![NAN; body.len()],
+                    ops: body,
+                    yields,
+                }))
+            }
+            "slot" => {
+                if args.len() != 1 || params.len() != 1 {
+                    return Err(format!("line {ln}: `slot` takes 1 arg and 1 param"));
+                }
+                Op::Slot(args[0])
+            }
+            other => make(other, &args, &params, ln)?,
+        };
+        if let Op::Input(c) = op {
+            if c >= n_inputs {
+                return Err(format!("line {ln}: input column {c} out of range"));
+            }
+        }
+        ops.push(op);
+    }
+}
+
+/// Every scan with k state variables must be followed by exactly k-1 slots
+/// that point back at it (the engine writes them as one block).
+fn check_slots(ops: &[Op]) -> Result<(), String> {
+    for (i, op) in ops.iter().enumerate() {
+        match op {
+            Op::Scan(s) => {
+                for j in 1..s.k {
+                    match ops.get(i + j) {
+                        Some(Op::Slot(src)) if *src == i => {}
+                        _ => return Err(format!("scan %{i} must be followed by {} slot nodes", s.k - 1)),
+                    }
+                }
+            }
+            Op::Slot(src) => {
+                let ok = matches!(ops.get(*src), Some(Op::Scan(s)) if i > *src && i - *src < s.k);
+                if !ok {
+                    return Err(format!("slot %{i} does not follow its scan %{src}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn make(op: &str, a: &[usize], p: &[f64], ln: usize) -> Result<Op, String> {
+    let need = |k: usize| -> Result<(), String> {
+        if a.len() != k {
+            Err(format!("line {ln}: `{op}` takes {k} args, got {}", a.len()))
+        } else {
+            Ok(())
+        }
+    };
+    let un = |u: UnOp| -> Result<Op, String> {
+        need(1)?;
+        Ok(Op::Un(u, a[0]))
+    };
+    let bin = |b: BinOp| -> Result<Op, String> {
+        need(2)?;
+        Ok(Op::Bin(b, a[0], a[1]))
+    };
+    let st = |s: Stateful| -> Result<Op, String> {
+        need(1)?;
+        Ok(Op::St(s, a[0]))
+    };
+    Ok(match op {
+        "input" => Op::Input(window(&[p.first().copied().unwrap_or(-1.0) + 1.0], ln)? - 1),
+        "const" => Op::Const(*p.first().ok_or(format!("line {ln}: const needs a value"))?),
+        "neg" => un(UnOp::Neg)?,
+        "abs" => un(UnOp::Abs)?,
+        "sign" => un(UnOp::Sign)?,
+        "log" => un(UnOp::Log)?,
+        "exp" => un(UnOp::Exp)?,
+        "sqrt" => un(UnOp::Sqrt)?,
+        "not" => un(UnOp::Not)?,
+        "isnan" => un(UnOp::IsNan)?,
+        "pow" => un(UnOp::Pow(*p.first().ok_or(format!("line {ln}: pow needs an exponent"))?))?,
+        "add" => bin(BinOp::Add)?,
+        "sub" => bin(BinOp::Sub)?,
+        "mul" => bin(BinOp::Mul)?,
+        "div" => bin(BinOp::Div)?,
+        "min2" => bin(BinOp::Min2)?,
+        "max2" => bin(BinOp::Max2)?,
+        "gt" => bin(BinOp::Gt)?,
+        "ge" => bin(BinOp::Ge)?,
+        "lt" => bin(BinOp::Lt)?,
+        "le" => bin(BinOp::Le)?,
+        "eq" => bin(BinOp::Eq)?,
+        "ne" => bin(BinOp::Ne)?,
+        "and" => bin(BinOp::And)?,
+        "or" => bin(BinOp::Or)?,
+        "where" => {
+            need(3)?;
+            Op::Where(a[0], a[1], a[2])
+        }
+        "lag" => st(Stateful::Lag(Lag::new(window(p, ln)?)))?,
+        "rsum" => st(Stateful::RollSum(RollSum::new(window(p, ln)?, false)))?,
+        "rmean" => st(Stateful::RollSum(RollSum::new(window(p, ln)?, true)))?,
+        "rvar" | "rstd" => {
+            let n = window(p, ln)?;
+            if n < 2 {
+                return Err(format!("line {ln}: `{op}` needs a window of at least 2"));
+            }
+            st(Stateful::RollVar(RollVar::new(n, op == "rstd")))?
+        }
+        "rmin" => st(Stateful::RollExt(RollExt::new(window(p, ln)?, false)))?,
+        "rmax" => st(Stateful::RollExt(RollExt::new(window(p, ln)?, true)))?,
+        "ema" => st(Stateful::Ema(Ema::new(window(p, ln)? as f64)))?,
+        "cumsum" => st(Stateful::CumSum(CumSum::default()))?,
+        "cummax" => st(Stateful::CumExt(CumExt::new(true)))?,
+        "cummin" => st(Stateful::CumExt(CumExt::new(false)))?,
+        "expmean" => st(Stateful::ExpStats(ExpStats::new(false)))?,
+        "expstd" => st(Stateful::ExpStats(ExpStats::new(true)))?,
+        "ffill" => st(Stateful::FFill(FFill::new()))?,
+        other => return Err(format!("line {ln}: unknown op `{other}`")),
+    })
+}
+
 impl Program {
     /// Parse the text IR produced by `weir.compiler.IR.to_text`.
     pub fn parse(text: &str) -> Result<Program, String> {
         let mut lines = text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty());
         let header = lines.next().ok_or("empty IR")?.1;
-        if header.trim() != "weir-ir 1" {
+        // version 1 is version 2 without scans, so both parse the same way
+        if !matches!(header.trim(), "weir-ir 1" | "weir-ir 2") {
             return Err(format!("unsupported IR header {header:?}"));
         }
-        let mut n_inputs = None;
-        let mut ops: Vec<Op> = Vec::new();
-        let mut output = None;
-        for (ln, line) in lines {
-            let ln = ln + 1;
-            let mut tok = line.split_whitespace();
-            let head = tok.next().unwrap();
-            match head {
-                "inputs" => {
-                    n_inputs = Some(tok.next().ok_or("inputs: missing count")?.parse::<usize>().map_err(|e| e.to_string())?)
-                }
-                "nodes" => {}
-                "output" => output = Some(tok.next().ok_or("output: missing index")?.parse::<usize>().map_err(|e| e.to_string())?),
-                op => {
-                    let nargs: usize = tok.next().ok_or(format!("line {ln}: missing arg count"))?.parse().map_err(|_| format!("line {ln}: bad arg count"))?;
-                    let mut args = Vec::with_capacity(nargs);
-                    for _ in 0..nargs {
-                        let a: usize = tok.next().ok_or(format!("line {ln}: missing arg"))?.parse().map_err(|_| format!("line {ln}: bad arg"))?;
-                        if a >= ops.len() {
-                            return Err(format!("line {ln}: argument %{a} is not defined before use"));
-                        }
-                        args.push(a);
-                    }
-                    let np: usize = tok.next().ok_or(format!("line {ln}: missing param count"))?.parse().map_err(|_| format!("line {ln}: bad param count"))?;
-                    let mut params = Vec::with_capacity(np);
-                    for _ in 0..np {
-                        let p: f64 = tok.next().ok_or(format!("line {ln}: missing param"))?.parse().map_err(|_| format!("line {ln}: bad param"))?;
-                        params.push(p);
-                    }
-                    ops.push(Self::make(op, &args, &params, ln)?);
-                }
-            }
+        let (_, inputs_line) = lines.next().ok_or("IR has no `inputs` line")?;
+        let mut tok = inputs_line.split_whitespace();
+        if tok.next() != Some("inputs") {
+            return Err("IR has no `inputs` line".into());
         }
-        let n_inputs = n_inputs.ok_or("IR has no `inputs` line")?;
-        let output = output.ok_or("IR has no `output` line")?;
-        if output >= ops.len() {
-            return Err("output index out of range".into());
+        let n_inputs = parse_usize(tok.next(), "input count", 2)?;
+        match lines.next() {
+            Some((_, l)) if l.split_whitespace().next() == Some("nodes") => {}
+            _ => return Err("IR has no `nodes` line".into()),
         }
-        for op in &ops {
-            if let Op::Input(c) = op {
-                if *c >= n_inputs {
-                    return Err(format!("input column {c} out of range"));
-                }
-            }
-        }
+        let (ops, out) = parse_ops(&mut lines, n_inputs, "output", 0)?;
+        let output = out[0];
         let mut last_use = vec![0usize; ops.len()];
         for (i, op) in ops.iter().enumerate() {
             for a in args_of(op) {
@@ -91,79 +291,6 @@ impl Program {
         }
         last_use[output] = usize::MAX;
         Ok(Program { n_inputs, ops, output, last_use })
-    }
-
-    fn make(op: &str, a: &[usize], p: &[f64], ln: usize) -> Result<Op, String> {
-        let need = |k: usize| -> Result<(), String> {
-            if a.len() != k {
-                Err(format!("line {ln}: `{op}` takes {k} args, got {}", a.len()))
-            } else {
-                Ok(())
-            }
-        };
-        let un = |u: UnOp| -> Result<Op, String> {
-            need(1)?;
-            Ok(Op::Un(u, a[0]))
-        };
-        let bin = |b: BinOp| -> Result<Op, String> {
-            need(2)?;
-            Ok(Op::Bin(b, a[0], a[1]))
-        };
-        let st = |s: Stateful| -> Result<Op, String> {
-            need(1)?;
-            Ok(Op::St(s, a[0]))
-        };
-        Ok(match op {
-            "input" => Op::Input(window(&[p.first().copied().unwrap_or(-1.0) + 1.0], ln)? - 1),
-            "const" => Op::Const(*p.first().ok_or(format!("line {ln}: const needs a value"))?),
-            "neg" => un(UnOp::Neg)?,
-            "abs" => un(UnOp::Abs)?,
-            "sign" => un(UnOp::Sign)?,
-            "log" => un(UnOp::Log)?,
-            "exp" => un(UnOp::Exp)?,
-            "sqrt" => un(UnOp::Sqrt)?,
-            "not" => un(UnOp::Not)?,
-            "isnan" => un(UnOp::IsNan)?,
-            "pow" => un(UnOp::Pow(*p.first().ok_or(format!("line {ln}: pow needs an exponent"))?))?,
-            "add" => bin(BinOp::Add)?,
-            "sub" => bin(BinOp::Sub)?,
-            "mul" => bin(BinOp::Mul)?,
-            "div" => bin(BinOp::Div)?,
-            "min2" => bin(BinOp::Min2)?,
-            "max2" => bin(BinOp::Max2)?,
-            "gt" => bin(BinOp::Gt)?,
-            "ge" => bin(BinOp::Ge)?,
-            "lt" => bin(BinOp::Lt)?,
-            "le" => bin(BinOp::Le)?,
-            "eq" => bin(BinOp::Eq)?,
-            "ne" => bin(BinOp::Ne)?,
-            "and" => bin(BinOp::And)?,
-            "or" => bin(BinOp::Or)?,
-            "where" => {
-                need(3)?;
-                Op::Where(a[0], a[1], a[2])
-            }
-            "lag" => st(Stateful::Lag(Lag::new(window(p, ln)?)))?,
-            "rsum" => st(Stateful::RollSum(RollSum::new(window(p, ln)?, false)))?,
-            "rmean" => st(Stateful::RollSum(RollSum::new(window(p, ln)?, true)))?,
-            "rvar" | "rstd" => {
-                let n = window(p, ln)?;
-                if n < 2 {
-                    return Err(format!("line {ln}: `{op}` needs a window of at least 2"));
-                }
-                st(Stateful::RollVar(RollVar::new(n, op == "rstd")))?
-            }
-            "rmin" => st(Stateful::RollExt(RollExt::new(window(p, ln)?, false)))?,
-            "rmax" => st(Stateful::RollExt(RollExt::new(window(p, ln)?, true)))?,
-            "ema" => st(Stateful::Ema(Ema::new(window(p, ln)? as f64)))?,
-            "cumsum" => st(Stateful::CumSum(CumSum::default()))?,
-            "cummax" => st(Stateful::CumExt(CumExt::new(true)))?,
-            "cummin" => st(Stateful::CumExt(CumExt::new(false)))?,
-            "expmean" => st(Stateful::ExpStats(ExpStats::new(false)))?,
-            "expstd" => st(Stateful::ExpStats(ExpStats::new(true)))?,
-            "ffill" => st(Stateful::FFill(FFill::new()))?,
-            other => return Err(format!("line {ln}: unknown op `{other}`")),
-        })
     }
 
     /// Column schedule. Each node runs over its whole input column in a tight
@@ -186,51 +313,73 @@ impl Program {
                     _ => &done[j],
                 }
             };
-            let mut v = match &ops[i] {
+            match &mut ops[i] {
                 Op::Input(_) => {
                     rest[0] = Vec::new();
                     continue;
                 }
-                _ => vec![0.0f64; t],
-            };
-            match &mut ops[i] {
-                Op::Input(_) => unreachable!(),
-                Op::Const(c) => v.fill(*c),
-                Op::Un(u, a) => {
-                    let (u, xs) = (*u, col(*a));
-                    macro_rules! map1 {
-                        ($($var:ident),*) => {
-                            match u {
-                                $(UnOp::$var => for (o, &x) in v.iter_mut().zip(xs) { *o = unary(UnOp::$var, x) },)*
-                                UnOp::Pow(k) => for (o, &x) in v.iter_mut().zip(xs) { *o = unary(UnOp::Pow(k), x) },
+                Op::Slot(_) => continue, // filled in by its scan
+                Op::Scan(sc) => {
+                    // A recurrence cannot run column-wise: step it row by row,
+                    // through the very same `tick` that live trading uses.
+                    let k = sc.k;
+                    let caps: Vec<&[f64]> = sc.caps.iter().map(|&c| col(c)).collect();
+                    let mut outs: Vec<Vec<f64>> = (0..k).map(|_| vec![0.0f64; t]).collect();
+                    for ti in 0..t {
+                        for (m, c) in caps.iter().enumerate() {
+                            sc.buf[k + m] = c[ti];
+                        }
+                        sc.tick();
+                        for (o, &y) in outs.iter_mut().zip(&sc.out) {
+                            o[ti] = y;
+                        }
+                    }
+                    for (j, o) in outs.into_iter().enumerate() {
+                        rest[j] = o;
+                    }
+                }
+                op => {
+                    let mut v = vec![0.0f64; t];
+                    match op {
+                        Op::Input(_) | Op::Slot(_) | Op::Scan(_) => unreachable!(),
+                        Op::Const(c) => v.fill(*c),
+                        Op::Un(u, a) => {
+                            let (u, xs) = (*u, col(*a));
+                            macro_rules! map1 {
+                                ($($var:ident),*) => {
+                                    match u {
+                                        $(UnOp::$var => for (o, &x) in v.iter_mut().zip(xs) { *o = unary(UnOp::$var, x) },)*
+                                        UnOp::Pow(k) => for (o, &x) in v.iter_mut().zip(xs) { *o = unary(UnOp::Pow(k), x) },
+                                    }
+                                };
                             }
-                        };
-                    }
-                    map1!(Neg, Abs, Sign, Log, Exp, Sqrt, Not, IsNan);
-                }
-                Op::Bin(bo, a, b2) => {
-                    let (bo, xs, ys) = (*bo, col(*a), col(*b2));
-                    macro_rules! map2 {
-                        ($($var:ident),*) => {
-                            match bo {
-                                $(BinOp::$var => for ((o, &x), &y) in v.iter_mut().zip(xs).zip(ys) { *o = binary(BinOp::$var, x, y) },)*
+                            map1!(Neg, Abs, Sign, Log, Exp, Sqrt, Not, IsNan);
+                        }
+                        Op::Bin(bo, a, b2) => {
+                            let (bo, xs, ys) = (*bo, col(*a), col(*b2));
+                            macro_rules! map2 {
+                                ($($var:ident),*) => {
+                                    match bo {
+                                        $(BinOp::$var => for ((o, &x), &y) in v.iter_mut().zip(xs).zip(ys) { *o = binary(BinOp::$var, x, y) },)*
+                                    }
+                                };
                             }
-                        };
+                            map2!(Add, Sub, Mul, Div, Min2, Max2, Gt, Ge, Lt, Le, Eq, Ne, And, Or);
+                        }
+                        Op::Where(c, a, b2) => {
+                            let (cs, xs, ys) = (col(*c), col(*a), col(*b2));
+                            for (((o, &c), &x), &y) in v.iter_mut().zip(cs).zip(xs).zip(ys) {
+                                *o = select(c, x, y);
+                            }
+                        }
+                        Op::St(k, a) => {
+                            let xs = col(*a);
+                            k.run(xs, &mut v);
+                        }
                     }
-                    map2!(Add, Sub, Mul, Div, Min2, Max2, Gt, Ge, Lt, Le, Eq, Ne, And, Or);
-                }
-                Op::Where(c, a, b2) => {
-                    let (cs, xs, ys) = (col(*c), col(*a), col(*b2));
-                    for (((o, &c), &x), &y) in v.iter_mut().zip(cs).zip(xs).zip(ys) {
-                        *o = select(c, x, y);
-                    }
-                }
-                Op::St(k, a) => {
-                    let xs = col(*a);
-                    k.run(xs, &mut v);
+                    rest[0] = v;
                 }
             }
-            rest[0] = v;
             // free columns whose last consumer was this node
             for a in args_of(&self.ops[i]) {
                 if self.last_use[a] == i {
@@ -253,9 +402,36 @@ impl Program {
 fn args_of(op: &Op) -> Vec<usize> {
     match op {
         Op::Input(_) | Op::Const(_) => vec![],
-        Op::Un(_, a) | Op::St(_, a) => vec![*a],
+        Op::Un(_, a) | Op::St(_, a) | Op::Slot(a) => vec![*a],
         Op::Bin(_, a, b) => vec![*a, *b],
         Op::Where(c, a, b) => vec![*c, *a, *b],
+        Op::Scan(s) => s.caps.clone(),
+    }
+}
+
+/// One tick of the row schedule over `ops`, shared by `Stream` and scan bodies.
+#[inline]
+fn run_row(ops: &mut [Op], vals: &mut [f64], inputs: &[f64]) {
+    for i in 0..ops.len() {
+        let y = match &mut ops[i] {
+            Op::Input(c) => inputs[*c],
+            Op::Const(c) => *c,
+            Op::Un(u, a) => unary(*u, vals[*a]),
+            Op::Bin(b, x, y) => binary(*b, vals[*x], vals[*y]),
+            Op::Where(c, x, y) => select(vals[*c], vals[*x], vals[*y]),
+            Op::St(k, a) => k.step(vals[*a]),
+            Op::Scan(sc) => {
+                let sc: &mut Scan = sc;
+                for (m, &c) in sc.caps.iter().enumerate() {
+                    sc.buf[sc.k + m] = vals[c];
+                }
+                sc.tick();
+                vals[i + 1..i + sc.k].copy_from_slice(&sc.out[1..]);
+                sc.out[0]
+            }
+            Op::Slot(_) => vals[i],
+        };
+        vals[i] = y;
     }
 }
 
@@ -271,18 +447,7 @@ pub struct Stream {
 impl Stream {
     #[inline]
     pub fn update(&mut self, inputs: &[f64]) -> f64 {
-        let vals = &mut self.vals;
-        for (i, op) in self.ops.iter_mut().enumerate() {
-            let y = match op {
-                Op::Input(c) => inputs[*c],
-                Op::Const(c) => *c,
-                Op::Un(u, a) => unary(*u, vals[*a]),
-                Op::Bin(b, x, y) => binary(*b, vals[*x], vals[*y]),
-                Op::Where(c, x, y) => select(vals[*c], vals[*x], vals[*y]),
-                Op::St(k, a) => k.step(vals[*a]),
-            };
-            vals[i] = y;
-        }
-        vals[self.output]
+        run_row(&mut self.ops, &mut self.vals, inputs);
+        self.vals[self.output]
     }
 }

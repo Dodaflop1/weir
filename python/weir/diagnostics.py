@@ -166,6 +166,12 @@ Compare like with like, or compare dimensionless ratios.""",
 log, exp and powers with fractional exponents are only meaningful on pure
 numbers. `log(close)` depends on the currency you quote in; `log(close /
 lag(close, 1))` (the log return) does not.""",
+    "W0204": """The step of a `scan` changes the unit of the state.
+
+A `scan` state keeps one unit for its whole life: the step receives the
+previous state and must return a value with the same unit. The state's unit
+comes from `unit=` (Bool for a True/False initial value, Ratio otherwise), so a
+trailing stop in price needs `scan(0.0, step, unit=Price)`.""",
     "W0301": """Invalid window or lag.
 
 Windows and lags must be whole-number constants known at compile time, so the
@@ -183,6 +189,13 @@ inputs, other expressions, and plain numbers. Pass data when you call
 
 `if`, `and`, `or`, `not` and `while` would need the value of a series at
 compile time. Use `where(cond, a, b)` and the operators `&`, `|`, `~` instead.""",
+    "W0305": """Invalid use of `scan`.
+
+`scan(init, step)` needs a constant initial value (a number or bool, or a tuple
+of them for several state variables) and a step function that takes the
+previous state and returns the new one, with one value per state variable. The
+state placeholder the step receives only exists inside the step: use the value
+that `scan` returns everywhere else.""",
     "W0401": """A signal must return a single series expression.""",
     "W0402": """Every signal input needs a unit annotation (Price, Volume, Notional,
 Ratio or Bool), so the compiler can check how the inputs are combined.""",

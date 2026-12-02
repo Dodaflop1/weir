@@ -25,8 +25,10 @@ from .diagnostics import Diagnostic, Loc, WeirError
 from .expr import _TRACES, Expr
 from .units import ANNOTATION_TYPES, Type
 
-IR_VERSION = 1
+IR_VERSION = 2
 
+# `scan` takes any number of args (its captures) and is followed by k-1 `slot`
+# nodes, one per extra state variable; see `Body` and `IR.to_text`.
 ARITY = {
     "input": 0, "const": 0,
     "neg": 1, "abs": 1, "sign": 1, "log": 1, "exp": 1, "sqrt": 1, "not": 1, "isnan": 1, "pow": 1,
@@ -46,11 +48,52 @@ _STATE = {"lag": lambda p: p[0], "rsum": lambda p: p[0] + 6, "rmean": lambda p: 
 
 
 @dataclass(frozen=True)
+class Body:
+    """The loop body of a ``scan``: a nested program run once per tick.
+
+    Its inputs are the previous state (``input 0`` .. ``input k-1``) followed by
+    the scan's captures (``input k`` ..); ``outputs`` are the new state."""
+    n_state: int
+    n_inputs: int
+    nodes: tuple
+    outputs: tuple
+
+
+@dataclass(frozen=True)
 class Node:
     op: str
     args: tuple
     params: tuple
     ty: Type
+    body: Body | None = None
+
+
+def _state_floats(nodes) -> int:
+    total = 0
+    for n in nodes:
+        if n.op == "scan":
+            total += n.body.n_inputs + _state_floats(n.body.nodes)
+        elif n.op in _STATE:
+            total += int(_STATE[n.op](n.params))
+    return total
+
+
+def _walk(nodes):
+    for n in nodes:
+        yield n
+        if n.body is not None:
+            yield from _walk(n.body.nodes)
+
+
+def _emit(nodes, lines: list, indent: str) -> None:
+    for n in nodes:
+        parts = [n.op, str(len(n.args)), *map(str, n.args), str(len(n.params)), *(repr(float(p)) for p in n.params)]
+        lines.append(indent + " ".join(parts))
+        if n.body is not None:
+            lines.append(indent + "{")
+            _emit(n.body.nodes, lines, indent + "  ")
+            lines.append(indent + "  " + " ".join(["yield", str(len(n.body.outputs)), *map(str, n.body.outputs)]))
+            lines.append(indent + "}")
 
 
 @dataclass
@@ -61,56 +104,107 @@ class IR:
 
     def to_text(self) -> str:
         """Serialised form read by the Rust engine. One node per line:
-        ``<op> <nargs> <args...> <nparams> <params...>``."""
+        ``<op> <nargs> <args...> <nparams> <params...>``. A ``scan`` line is
+        followed by its body in braces, ending with ``yield <k> <outputs...>``."""
         lines = [f"weir-ir {IR_VERSION}", f"inputs {len(self.inputs)}", f"nodes {len(self.nodes)}"]
-        for n in self.nodes:
-            parts = [n.op, str(len(n.args)), *map(str, n.args), str(len(n.params)), *(repr(float(p)) for p in n.params)]
-            lines.append(" ".join(parts))
+        _emit(self.nodes, lines, "")
         lines.append(f"output {self.output}")
         return "\n".join(lines) + "\n"
 
     @property
     def state_floats(self) -> int:
-        return sum(int(_STATE[n.op](n.params)) for n in self.nodes if n.op in _STATE)
+        return _state_floats(self.nodes)
+
+    def walk(self):
+        """Every node, including those inside scan bodies."""
+        return _walk(self.nodes)
+
+
+def _escaped_state(e: Expr) -> WeirError:
+    return WeirError([Diagnostic(
+        "W0305", "the state of a `scan` is used outside its step function", e.loc, "state used here",
+        ["use the value `scan` returns instead; the state placeholder only exists inside the step"])])
+
+
+class _Lowerer:
+    """Topological sort with common-subexpression elimination and constant folding."""
+
+    def __init__(self):
+        self.nodes: list[Node] = []
+        self.memo: dict[int, int] = {}
+        self.cse: dict[tuple, int] = {}
+
+    def intern(self, op, args, params, ty, body=None) -> int:
+        nodes = self.nodes
+        key = (op, args, params, body)
+        if key in self.cse:
+            return self.cse[key]
+        if op in STATELESS and args and all(nodes[a].op == "const" for a in args):
+            fn = engine_py._node_fn(op, params)
+            value = fn(*[nodes[a].params[0] for a in args])
+            return self.intern("const", (), (value,), ty)
+        nodes.append(Node(op, args, params, ty, body))
+        self.cse[key] = len(nodes) - 1
+        return len(nodes) - 1
+
+    def run(self, roots) -> list[int]:
+        memo = self.memo
+        # iterative post-order DFS (deep signals must not hit the recursion limit)
+        stack = [(r, False) for r in reversed(roots)]
+        while stack:
+            e, ready = stack.pop()
+            if id(e) in memo:
+                continue
+            if not ready:
+                stack.append((e, True))
+                for a in reversed(e.args):
+                    if id(a) not in memo:
+                        stack.append((a, False))
+                continue
+            if e.op == "state":
+                raise _escaped_state(e)
+            args = tuple(memo[id(a)] for a in e.args)
+            params = tuple(float(p) for p in e.params)
+            if e.op == "const" and math.isnan(params[0]):
+                params = (float("nan"),)
+            if e.op == "scan":
+                memo[id(e)] = self.scan(e, args, params)
+            else:
+                memo[id(e)] = self.intern(e.op, args, params, e.ty)
+        return [memo[id(r)] for r in roots]
+
+    def scan(self, e, cap_idx, inits) -> int:
+        # Captures that lowered to the same node share one body input;
+        # captures that folded to constants are copied into the body.
+        args: list[int] = []
+        for i in cap_idx:
+            if self.nodes[i].op != "const" and i not in args:
+                args.append(i)
+        states, step_outputs = e.scan
+        k = len(states)
+        sub = _Lowerer()
+        for j, s in enumerate(states):
+            sub.memo[id(s)] = sub.intern("input", (), (float(j),), s.ty)
+        for m, i in enumerate(args):
+            sub.intern("input", (), (float(k + m),), self.nodes[i].ty)
+        for c, i in zip(e.args, cap_idx):
+            n = self.nodes[i]
+            sub.memo[id(c)] = (sub.intern("const", (), n.params, n.ty) if n.op == "const"
+                               else sub.cse[("input", (), (float(k + args.index(i)),), None)])
+        outputs = tuple(sub.run(list(step_outputs)))
+        body = Body(k, k + len(args), tuple(sub.nodes), outputs)
+        idx = self.intern("scan", tuple(args), inits, e.ty, body)
+        for j in range(1, k):  # extra state variables sit right after the scan
+            self.intern("slot", (idx,), (float(j),), states[j].ty)
+        return idx
 
 
 def lower(output: Expr, n_inputs: int) -> IR:
     """Flatten an expression graph into a topologically sorted IR with
     common-subexpression elimination and constant folding."""
-    nodes: list[Node] = []
-    memo: dict[int, int] = {}
-    cse: dict[tuple, int] = {}
-
-    def intern(op, args, params, ty) -> int:
-        key = (op, args, params)
-        if key in cse:
-            return cse[key]
-        if op in STATELESS and args and all(nodes[a].op == "const" for a in args):
-            fn = engine_py._node_fn(op, params)
-            value = fn(*[nodes[a].params[0] for a in args])
-            return intern("const", (), (value,), ty)
-        nodes.append(Node(op, args, params, ty))
-        cse[key] = len(nodes) - 1
-        return len(nodes) - 1
-
-    # iterative post-order DFS (deep signals must not hit the recursion limit)
-    stack = [(output, False)]
-    while stack:
-        e, ready = stack.pop()
-        if id(e) in memo:
-            continue
-        if not ready:
-            stack.append((e, True))
-            for a in reversed(e.args):
-                if id(a) not in memo:
-                    stack.append((a, False))
-            continue
-        args = tuple(memo[id(a)] for a in e.args)
-        params = tuple(float(p) for p in e.params)
-        if e.op == "const" and math.isnan(params[0]):
-            params = (float("nan"),)
-        memo[id(e)] = intern(e.op, args, params, e.ty)
-    return IR([], nodes, memo[id(output)])
+    lw = _Lowerer()
+    (out,) = lw.run([output])
+    return IR([], lw.nodes, out)
 
 
 # ---------------------------------------------------------------------------
@@ -311,19 +405,44 @@ class Signal:
         """Human-readable IR with units and the live state footprint."""
         ins = ", ".join(f"{n}: {t.name}" for n, t in self.inputs)
         out = [f"signal {self.name}({ins}) -> {self.output_type.name}"]
-        for i, n in enumerate(self.ir.nodes):
-            if n.op == "input":
-                rhs = f"input {self.inputs[int(n.params[0])][0]}"
-            elif n.op == "const":
-                rhs = f"const {n.params[0]!r}"
-            else:
-                args = ", ".join(f"%{a}" for a in n.args)
-                ps = ", ".join(str(int(p)) if float(p).is_integer() else repr(p) for p in n.params)
-                rhs = f"{n.op}({args}{', ' + ps if ps else ''})"
-            out.append(f"  %{i:<3} = {rhs:<34} : {n.ty.name}")
+        names = [n for n, _ in self.inputs]
+        self._explain_nodes(self.ir.nodes, out, "  ", lambda j: names[j])
         out.append(f"  return %{self.ir.output}")
         out.append(f"live state: {self.ir.state_floats} floats ({self.ir.state_floats * 8} bytes), O(1) work per tick")
         return "\n".join(out)
+
+    @staticmethod
+    def _explain_nodes(nodes, out: list, indent: str, input_name) -> None:
+        def num(p):
+            return str(int(p)) if float(p).is_integer() else repr(p)
+
+        for i, n in enumerate(nodes):
+            if n.op == "input":
+                rhs = f"input {input_name(int(n.params[0]))}"
+            elif n.op == "const":
+                rhs = f"const {n.params[0]!r}"
+            elif n.op == "scan":
+                args = ", ".join(f"%{a}" for a in n.args)
+                inits = ", ".join(("True" if p else "False") if t.is_bool else num(p)
+                                  for p, t in zip(n.params, [n.body.nodes[j].ty for j in range(n.body.n_state)]))
+                rhs = f"scan({args}; init {inits})"
+            elif n.op == "slot":
+                rhs = f"state {int(n.params[0])} of %{n.args[0]}"
+            else:
+                args = ", ".join(f"%{a}" for a in n.args)
+                ps = ", ".join(num(p) for p in n.params)
+                rhs = f"{n.op}({args}{', ' + ps if ps else ''})"
+            out.append(f"{indent}%{i:<3} = {rhs:<34} : {n.ty.name}")
+            if n.body is not None:
+                k = n.body.n_state
+                caps = n.args
+
+                def body_name(j, k=k, caps=caps):
+                    return f"prev{j}" if j < k else f"outer %{caps[j - k]}"
+
+                inner = indent + "  | "
+                Signal._explain_nodes(n.body.nodes, out, inner, body_name)
+                out.append(f"{inner}yield " + ", ".join(f"%{o}" for o in n.body.outputs))
 
     def __repr__(self) -> str:
         ins = ", ".join(f"{n}: {t.name}" for n, t in self.inputs)

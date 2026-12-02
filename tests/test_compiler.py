@@ -241,7 +241,7 @@ class IRTests(unittest.TestCase):
             return vwap(close, vol)
 
         text = f.ir.to_text()
-        self.assertTrue(text.startswith("weir-ir 1\ninputs 2\n"))
+        self.assertTrue(text.startswith("weir-ir 2\ninputs 2\n"))
         self.assertIn("cumsum 1", text)
         self.assertTrue(text.rstrip().splitlines()[-1].startswith("output "))
 

@@ -460,6 +460,61 @@ def _node_fn(op, params):
     return make_stateful(op, params).step
 
 
+class _Rows:
+    """Row schedule over a list of IR nodes: every node runs once per call."""
+
+    def __init__(self, nodes):
+        self.nodes = nodes
+        self.fns = []
+        for node in nodes:
+            if node.op in ("input", "const", "slot"):
+                self.fns.append(None)
+            elif node.op == "scan":
+                self.fns.append(Scan(node.body, node.params))
+            else:
+                self.fns.append(_node_fn(node.op, node.params))
+        self.vals = [NAN] * len(nodes)
+
+    def run(self, inputs) -> list:
+        vals = self.vals
+        for i, node in enumerate(self.nodes):
+            op = node.op
+            if op == "input":
+                vals[i] = float(inputs[int(node.params[0])])
+            elif op == "const":
+                vals[i] = node.params[0]
+            elif op == "scan":
+                out = self.fns[i].step([vals[a] for a in node.args])
+                vals[i:i + len(out)] = out
+            elif op == "slot":
+                pass  # written by its scan, which sits just before it
+            else:
+                vals[i] = self.fns[i](*[vals[a] for a in node.args])
+        return vals
+
+
+class Scan:
+    """Recursive state. Each tick: if any capture is NaN, output NaN and keep
+    the state (like ``ema``); otherwise run the body once on
+    ``[previous state..., captures...]`` and take its outputs as the new state.
+    Both schedules run this row by row, so they agree bit for bit."""
+
+    def __init__(self, body, inits):
+        self.k = body.n_state
+        self.outputs = body.outputs
+        self.rows = _Rows(body.nodes)
+        self.state = [float(v) for v in inits]
+        self._nan = [NAN] * self.k
+
+    def step(self, caps) -> list:
+        for c in caps:
+            if _isnan(c):
+                return self._nan
+        vals = self.rows.run(self.state + caps)
+        self.state = [vals[o] for o in self.outputs]
+        return self.state
+
+
 class PyProgram:
     """Executes an IR program (see ``compiler.IR``)."""
 
@@ -478,6 +533,19 @@ class PyProgram:
             if node.op == "const":
                 cols[i] = [node.params[0]] * T
                 continue
+            if node.op == "scan":
+                # a recurrence cannot be computed column-wise: step it row by row
+                sc = Scan(node.body, node.params)
+                caps = [cols[a] for a in node.args]
+                outs = [[NAN] * T for _ in range(sc.k)]
+                for t in range(T):
+                    r = sc.step([c[t] for c in caps])
+                    for j in range(sc.k):
+                        outs[j][t] = r[j]
+                cols[i:i + sc.k] = outs
+                continue
+            if node.op == "slot":
+                continue  # filled in by its scan
             f = _node_fn(node.op, node.params)
             args = [cols[a] for a in node.args]
             if len(args) == 1:
@@ -500,25 +568,10 @@ class PyStream:
 
     def __init__(self, ir):
         self.ir = ir
-        self.fns = []
-        for node in ir.nodes:
-            if node.op in ("input", "const"):
-                self.fns.append(None)
-            else:
-                self.fns.append(_node_fn(node.op, node.params))
-        self.vals = [NAN] * len(ir.nodes)
+        self.rows = _Rows(ir.nodes)
 
     def update(self, inputs) -> float:
-        vals = self.vals
-        for i, node in enumerate(self.ir.nodes):
-            op = node.op
-            if op == "input":
-                vals[i] = float(inputs[int(node.params[0])])
-            elif op == "const":
-                vals[i] = node.params[0]
-            else:
-                vals[i] = self.fns[i](*[vals[a] for a in node.args])
-        return vals[self.ir.output]
+        return self.rows.run(inputs)[self.ir.output]
 
     def feed(self, columns: list[np.ndarray]) -> np.ndarray:
         T = len(columns[0]) if columns else 0
