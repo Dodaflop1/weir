@@ -24,8 +24,11 @@ fn write_err(buf: *mut c_char, len: usize, msg: &str) {
 }
 
 /// Compile IR text. Returns a program handle, or null with a message in `err`.
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
 #[no_mangle]
-pub extern "C" fn weir_compile(ir: *const c_char, err: *mut c_char, err_len: usize) -> *mut Program {
+pub unsafe extern "C" fn weir_compile(ir: *const c_char, err: *mut c_char, err_len: usize) -> *mut Program {
     let r = catch_unwind(|| {
         if ir.is_null() {
             return Err("null IR".to_string());
@@ -46,15 +49,21 @@ pub extern "C" fn weir_compile(ir: *const c_char, err: *mut c_char, err_len: usi
     }
 }
 
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
 #[no_mangle]
-pub extern "C" fn weir_program_free(p: *mut Program) {
+pub unsafe extern "C" fn weir_program_free(p: *mut Program) {
     if !p.is_null() {
         unsafe { drop(Box::from_raw(p)) };
     }
 }
 
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
 #[no_mangle]
-pub extern "C" fn weir_program_inputs(p: *const Program) -> usize {
+pub unsafe extern "C" fn weir_program_inputs(p: *const Program) -> usize {
     if p.is_null() {
         return 0;
     }
@@ -62,8 +71,11 @@ pub extern "C" fn weir_program_inputs(p: *const Program) -> usize {
 }
 
 /// Number of outputs the signal produces per tick.
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
 #[no_mangle]
-pub extern "C" fn weir_program_outputs(p: *const Program) -> usize {
+pub unsafe extern "C" fn weir_program_outputs(p: *const Program) -> usize {
     if p.is_null() {
         return 0;
     }
@@ -73,8 +85,11 @@ pub extern "C" fn weir_program_outputs(p: *const Program) -> usize {
 /// Backtest: run over `len` rows. `cols` points to `n_cols` column pointers.
 /// `out` must hold `outputs * len` values: output j occupies `out[j*len .. (j+1)*len]`.
 /// Returns 0 on success, non-zero with a message in `err` on failure.
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
 #[no_mangle]
-pub extern "C" fn weir_batch(
+pub unsafe extern "C" fn weir_batch(
     p: *const Program,
     cols: *const *const f64,
     n_cols: usize,
@@ -113,24 +128,33 @@ pub extern "C" fn weir_batch(
     }
 }
 
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
 #[no_mangle]
-pub extern "C" fn weir_stream_new(p: *const Program) -> *mut Stream {
+pub unsafe extern "C" fn weir_stream_new(p: *const Program) -> *mut Stream {
     if p.is_null() {
         return std::ptr::null_mut();
     }
     Box::into_raw(Box::new(unsafe { &*p }.stream()))
 }
 
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
 #[no_mangle]
-pub extern "C" fn weir_stream_free(s: *mut Stream) {
+pub unsafe extern "C" fn weir_stream_free(s: *mut Stream) {
     if !s.is_null() {
         unsafe { drop(Box::from_raw(s)) };
     }
 }
 
 /// Live: feed one tick of `n` input values; returns the (first) output.
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
 #[no_mangle]
-pub extern "C" fn weir_stream_update(s: *mut Stream, values: *const f64, n: usize) -> f64 {
+pub unsafe extern "C" fn weir_stream_update(s: *mut Stream, values: *const f64, n: usize) -> f64 {
     let r = catch_unwind(AssertUnwindSafe(|| {
         if s.is_null() || (values.is_null() && n > 0) {
             return f64::NAN;
@@ -146,8 +170,11 @@ pub extern "C" fn weir_stream_update(s: *mut Stream, values: *const f64, n: usiz
 }
 
 /// Live: feed one tick; writes all `n_out` outputs to `out`. Returns 0 on success.
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
 #[no_mangle]
-pub extern "C" fn weir_stream_update_into(s: *mut Stream, values: *const f64, n: usize, out: *mut f64, n_out: usize) -> i32 {
+pub unsafe extern "C" fn weir_stream_update_into(s: *mut Stream, values: *const f64, n: usize, out: *mut f64, n_out: usize) -> i32 {
     let r = catch_unwind(AssertUnwindSafe(|| {
         if s.is_null() || (values.is_null() && n > 0) || out.is_null() {
             return 1;
@@ -166,8 +193,11 @@ pub extern "C" fn weir_stream_update_into(s: *mut Stream, values: *const f64, n:
 
 /// Feed `len` ticks through the live (row) schedule. `out` holds `outputs * len`
 /// values, laid out as in `weir_batch`.
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
 #[no_mangle]
-pub extern "C" fn weir_stream_feed(s: *mut Stream, cols: *const *const f64, n_cols: usize, len: usize, out: *mut f64) -> i32 {
+pub unsafe extern "C" fn weir_stream_feed(s: *mut Stream, cols: *const *const f64, n_cols: usize, len: usize, out: *mut f64) -> i32 {
     let r = catch_unwind(AssertUnwindSafe(|| {
         if s.is_null() || (len > 0 && (out.is_null() || (cols.is_null() && n_cols > 0))) {
             return 1;

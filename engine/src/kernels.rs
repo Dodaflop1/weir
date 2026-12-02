@@ -532,6 +532,12 @@ pub struct FFill {
     v: f64,
 }
 
+impl Default for FFill {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl FFill {
     pub fn new() -> Self {
         FFill { v: NAN }
