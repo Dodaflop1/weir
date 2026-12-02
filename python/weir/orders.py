@@ -136,7 +136,11 @@ class Strategy(Signal):
     """A compiled strategy. ``.backtest(...)`` returns a ``Result``; ``.live()``
     gives per-bar intents and expected fills."""
 
-    def __init__(self, fn, name=None, *, fills="tradingview", size=None, costs=None, capital=10_000.0):
+    ENTRY_INPUT = "_entry"
+
+    def __init__(self, fn, name=None, *, fills="tradingview", size=None, costs=None, capital=10_000.0,
+                 _entries_from_data=False):
+        self._entries_from_data = _entries_from_data
         if fills != "tradingview":
             raise ValueError(f"unknown fill model {fills!r}; only 'tradingview' exists so far")
         self.fills = fills
@@ -149,6 +153,9 @@ class Strategy(Signal):
         super().__init__(fn, name)
 
     def _run_fn(self, args):
+        given = None
+        if self._entries_from_data:
+            args, given = args[:-1], args[-1]
         names = list(inspect.signature(self.fn).parameters)
         missing = [n for n in OHLC if n not in names]
         if missing:
@@ -166,6 +173,9 @@ class Strategy(Signal):
             report(_diag(f"strategy `{self.name}` must return `Orders(...)`, not `{type(out).__name__}`", None,
                          "not Orders", ["return Orders(entry=..., stop=..., target=...)"]))
             return None
+        if given is not None:
+            out = Orders(given, exit=out.exit, stop=out.stop, target=out.target,
+                         when_in_position=out.when_in_position, frozen=out.frozen)
         return self._broker(ohlc, out)
 
     def _series(self, v, what, ty, default):
@@ -224,7 +234,16 @@ class Strategy(Signal):
 
     def _signature(self):
         inputs, _ret, diags, where = super()._signature()
+        if self._entries_from_data:
+            inputs = inputs + [(self.ENTRY_INPUT, Ratio)]
         return inputs, None, diags, where  # the return annotation is `Orders`
+
+    def with_entries(self) -> "Strategy":
+        """The same strategy (exits, levels, sizing, costs) with its entries
+        replaced by an extra input column, ``_entry`` (+1, -1, 0). Used by
+        ``weir.research.random_entry_control``."""
+        return Strategy(self.fn, f"{self.name}_entries", fills=self.fills, size=self.size, costs=self.costs,
+                        capital=self.capital, _entries_from_data=True)
 
     def _trace(self, args, ret_ty, where):
         out, diags = super()._trace(args, ret_ty, where)

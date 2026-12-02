@@ -2,7 +2,6 @@
 live, causality, Rust == Python, replay of live intents through an
 independent matcher, and accounting invariants on random strategies and data."""
 
-import importlib.util
 import math
 import os
 import random
@@ -24,17 +23,12 @@ from weir.orders import Strategy  # noqa: E402
 ENGINES = ["python", "rust"] if weir.engine() == "rust" else ["python"]
 
 
-def load_case_study():
-    """The hand-written simulators in the case study are the oracles. They are
-    imported, not copied: that file is MPL-2.0."""
-    path = os.path.join(HERE, "..", "case-studies", "tradingview-strategies", "strategies.py")
-    spec = importlib.util.spec_from_file_location("tv_strategies", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-st = load_case_study()
+# The case study's strategies, and the hand-written simulators they replaced
+# (the oracles). Imported, not copied: those files are MPL-2.0.
+sys.path.insert(0, os.path.join(HERE, "..", "case-studies", "tradingview-strategies"))
+import reference_sims as ref  # noqa: E402
+import strategies as st  # noqa: E402
+from weir.research import random_entry_control  # noqa: E402
 
 
 def same(a, b) -> bool:
@@ -64,18 +58,10 @@ def ohlc(T=20_000, seed=0, nan_rate=0.0, tick=None):
 
 
 def ewo_strategy(slip):
-    @strategy(size=notional(10_000), costs=Costs(slippage=slip), capital=10_000)
-    def ewo(open: Price, high: Price, low: Price, close: Price, volume: st.Volume) -> Orders:
-        return Orders(entry=st.ewo_signal(high, low, close, volume), when_in_position="reverse")
-
-    return ewo
+    return st.ewo_strategy(slip=slip)
 
 
-@strategy(size=contracts(1, point_value=20.0), costs=Costs(commission_per_unit=2.5, slippage=0.25), capital=50_000)
-def momentum(open: Price, high: Price, low: Price, close: Price) -> Orders:
-    stop = lag(low, st.N_SEQ)  # the low of the bearish 'main' candle
-    return Orders(entry=st.momentum_sequence(open, high, low, close),
-                  stop=stop, target=close + (close - stop) * 1.5, frozen=True)
+momentum, momentum_control = st.momentum_strategy()
 
 
 class CaseStudyParity(unittest.TestCase):
@@ -98,7 +84,7 @@ class CaseStudyParity(unittest.TestCase):
             with self.subTest(slip=slip, seed=seed, engine=engine):
                 self.assertGreater(len(res.trades), 20)
                 self.assertEqual(set(res.trades["reason"]), {"reverse"})
-                self.check(res, st.run_ewo(df, slip=slip), pnl_exact=True)
+                self.check(res, ref.run_ewo(df, slip=slip), pnl_exact=True)
 
     def test_momentum(self):
         """Trade P&L: the old loop records ``cash - entry_cash - commission``,
@@ -108,10 +94,83 @@ class CaseStudyParity(unittest.TestCase):
             df = ohlc(T=30_000, seed=seed, tick=0.25)
             res = momentum.backtest(df, engine=engine)
             with self.subTest(seed=seed, engine=engine):
-                self.check(res, st.run_momentum(df), pnl_exact=False)
+                self.check(res, ref.run_momentum(df), pnl_exact=False)
                 self.assertTrue(set(res.trades["reason"]) <= {"stop", "target"})
                 n_trades += len(res.trades)
         self.assertGreater(n_trades, 20)
+
+    def test_momentum_random_entry_control(self):
+        """The case study's control: random entries with random stop distances."""
+        df = ohlc(T=20_000, seed=6, tick=0.25)
+        rng = np.random.default_rng(0)
+        for engine in ENGINES:
+            fake, stops = np.zeros(len(df)), np.full(len(df), np.nan)
+            pick = rng.choice(np.arange(300, len(df) - 1), size=60, replace=False)
+            fake[pick] = 1.0
+            stops[pick] = df["close"].to_numpy()[pick] - rng.uniform(2, 20, size=60)
+            res = momentum_control.backtest(df, setup=fake, stop=stops, engine=engine)
+            with self.subTest(engine=engine):
+                self.assertGreater(len(res.trades), 30)
+                self.check(res, ref.run_momentum(df, override=(fake, stops)), pnl_exact=False)
+
+    def test_atr_trend(self):
+        """Stops and targets relative to the fill, re-read every bar while both
+        are known, sized at 10% of equity, with percentage commission."""
+        n_trades = 0
+        for seed, kw, engine in [(d, k, e) for d in (0, 1, 2) for k in ({}, {"slip": 0.0, "comm": 0.0})
+                                 for e in ENGINES]:
+            df = ohlc(T=30_000, seed=seed)
+            tp, sl = st.trend_targets(df)
+            res = st.atr_trend_strategy(**kw).backtest(df, tp_pct=tp, sl_pct=sl, engine=engine)
+            with self.subTest(seed=seed, costs=kw, engine=engine):
+                self.check(res, ref.run_atr_trend(df, **kw), pnl_exact=False)
+                self.assertEqual(set(res.trades["reason"]), {"stop", "target"})
+                n_trades += len(res.trades)
+        self.assertGreater(n_trades, 500)
+
+    def test_case_study_runners_are_the_built_in_layer(self):
+        df = ohlc(T=5_000, seed=9, tick=0.25)
+        for new, old in [(st.run_ewo, ref.run_ewo), (st.run_momentum, ref.run_momentum),
+                         (st.run_atr_trend, ref.run_atr_trend)]:
+            with self.subTest(new.__name__):
+                self.assertTrue(same(new(df)[0].to_numpy(), old(df)[0].to_numpy()))
+
+
+class RandomEntryControl(unittest.TestCase):
+    def test_own_entries_reproduce_the_strategy(self):
+        df = ohlc(T=5_000, seed=12)
+        for s in (ewo_strategy(0.5), momentum, random_strategy(3)):
+            res = s.backtest(df)
+            entry = np.zeros(len(df))
+            filled = np.flatnonzero(res.bars["entry_price"].notna().to_numpy())
+            entry[filled - 1] = np.sign(res.bars["position"].to_numpy()[filled])  # signals, a bar before the fills
+            probe = s.with_entries().backtest(df, _entry=entry)
+            with self.subTest(s.name):  # (orders the broker refused to size, e.g. risk() with no stop yet, differ)
+                self.assertTrue(same(probe.equity.to_numpy(), res.equity.to_numpy()))
+                self.assertTrue(probe.trades.equals(res.trades))
+                self.assertEqual(len(s.with_entries().backtest(df, _entry=np.zeros(len(df))).trades), 0)
+
+    def test_timing_with_an_edge_beats_random_timing(self):
+        """Entries that know the next 10 bars (fed in as data) must beat nearly all
+        random entries; entries from a coin flip should not."""
+        df = ohlc(T=6_000, seed=13)
+        c = df["close"].to_numpy()
+        ahead = np.r_[np.sign(c[10:] - c[:-10]), np.zeros(10)]
+        every_20 = np.where(np.arange(len(c)) % 20 == 0, ahead, 0.0)
+        coin = np.where(np.arange(len(c)) % 20 == 0, np.random.default_rng(1).choice([-1.0, 1.0], len(c)), 0.0)
+
+        @strategy(size=notional(10_000), capital=10_000)
+        def s(open: Price, high: Price, low: Price, close: Price, sig: Ratio) -> Orders:
+            return Orders(entry=sig, exit=lag(sig, 1) == lag(sig, 1), stop=from_entry(-0.05))
+
+        good = random_entry_control(s, df, sig=every_20, runs=60, seed=2)
+        self.assertGreaterEqual(good["percentile"], 95)
+        self.assertEqual(good["entries"], int(s.backtest(df, sig=every_20).bars["entry_price"].notna().sum()))
+        noise = random_entry_control(s, df, sig=coin, runs=60, seed=2)
+        self.assertLess(noise["percentile"], 95)
+        self.assertEqual(len(noise["runs"]), 60)
+        again = random_entry_control(s, df, sig=coin, runs=60, seed=2)
+        self.assertTrue(same(again["runs"], noise["runs"]))
 
 
 # --- random strategies --------------------------------------------------------------

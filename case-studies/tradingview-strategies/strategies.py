@@ -11,15 +11,18 @@ MPL-2.0 (https://mozilla.org/MPL/2.0/), unlike the MIT-licensed rest of Weir:
   - "Momentum Sequence Strategy+ [Herman]" by helmans13
   - "TASC 2026.03 One Percent A Week" by PineCodersTASC (article by Dion Kurczek)
 
-Signals (everything indicator-based) are Weir programs. Order handling mirrors
-TradingView's broker emulator: market orders fill at the next bar's open,
-exit orders become active the bar after they are placed, gaps fill at the
-open, and when a bar touches both stop and target the path is assumed to go
-to whichever extreme is nearer the open first.
+Signals (everything indicator-based) are Weir programs, and so is the
+trading: each strategy is a Weir `@strategy`, whose built-in broker follows
+TradingView's broker emulator. Market orders fill at the next bar's open, exit
+orders become active the bar after they are placed, gaps fill at the open,
+and when a bar touches both stop and target the path is assumed to go to
+whichever extreme is nearer the open first.
 
 Pieces Weir cannot express yet (calendar logic, and arrays of past trades)
 run in small Python loops and are marked as such. Recursive state such as
-EWO's oversold latch is a Weir `scan`.
+EWO's oversold latch is a Weir `scan`. The hand-written simulators these
+strategies used before the order layer existed are kept in
+`reference_sims.py`, as test oracles.
 """
 
 import math
@@ -34,8 +37,9 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", "python"))
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-from weir import (Notional, Price, Ratio, Volume, ema, ffill, fillna, lag, maximum, rolling_max,  # noqa: E402
-                  rolling_mean, rolling_sum, scan, signal, where)
+from weir import (Costs, Orders, Price, Ratio, Volume, contracts, ema, ffill, fillna, from_entry, lag,  # noqa: E402
+                  maximum, notional, percent_of_equity, rolling_max, rolling_mean, rolling_sum, scan, signal,
+                  strategy, where)
 
 NAN = float("nan")
 
@@ -80,40 +84,6 @@ def atr_trend(high: Price, low: Price, close: Price) -> Ratio:
     return fillna(ffill(event), 0.0)
 
 
-@signal
-def atr_band_atr(high: Price, low: Price, close: Price) -> Price:
-    """ATRval (the previous bar's 7-period ATR), used by the trend analytics."""
-    return lag(rma(true_range(high, low, close), 7), 1)
-
-
-def tv_exit_fill(side, o, h, l, stop, limit):
-    """TradingView broker emulator for one bar with an active stop and/or limit.
-    Returns the fill price or None."""
-    has_s, has_l = stop is not None and math.isfinite(stop), limit is not None and math.isfinite(limit)
-    if side > 0:
-        if has_s and o <= stop:
-            return o
-        if has_l and o >= limit:
-            return o
-        hit_s, hit_l = has_s and l <= stop, has_l and h >= limit
-    else:
-        if has_s and o >= stop:
-            return o
-        if has_l and o <= limit:
-            return o
-        hit_s, hit_l = has_s and h >= stop, has_l and l <= limit
-    if hit_s and hit_l:
-        high_first = (h - o) < (o - l)        # open nearer the high: O -> H -> L -> C
-        if side > 0:
-            return limit if high_first else stop
-        return stop if high_first else limit
-    if hit_s:
-        return stop
-    if hit_l:
-        return limit
-    return None
-
-
 def percentile(sorted_vals, p):
     if not sorted_vals:
         return NAN
@@ -122,13 +92,14 @@ def percentile(sorted_vals, p):
     return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (idx - lo)
 
 
-def run_atr_trend(df, *, slip=2.0, comm=0.0004, capital=10_000.0):
-    c = cols(df, "open", "high", "low", "close")
-    o, h, l, cl = c["open"], c["high"], c["low"], c["close"]
+def trend_targets(df):
+    """The script's take-profit / stop-loss percentages: the 70th percentile of
+    the favourable and adverse excursions of the last 500 trends.
+    Python: Pine arrays and percentiles (Weir has no arrays)."""
+    c = cols(df, "high", "low", "close")
+    h, l, cl = c["high"], c["low"], c["close"]
     trend = atr_trend.backtest(high=h, low=l, close=cl)
-    atrv = atr_band_atr.backtest(high=h, low=l, close=cl)
     n = len(cl)
-    # --- Python: trend analytics (Pine arrays + percentiles; Weir has no arrays) ---
     mfe_arr, mae_arr = [], []
     start = hi_p = lo_p = mfe = mae = NAN
     tbars = 0
@@ -155,37 +126,30 @@ def run_atr_trend(df, *, slip=2.0, comm=0.0004, capital=10_000.0):
                 mfe, mae = start - lo_p, hi_p - start
         tp_pct[i] = percentile(sorted(mfe_arr), 0.7)
         sl_pct[i] = percentile(sorted(mae_arr), 0.7)
-    # --- trading ---
-    cash, pos, avg, eq = capital, 0.0, NAN, np.empty(n)
-    pending, exit_lv, trades = None, None, []
-    for i in range(n):
-        if pending is not None:                                  # market order fills at this open
-            side = pending
-            px = o[i] + side * slip
-            qty = 0.10 * cash / px
-            entry_cash = cash
-            cash -= qty * px * comm
-            pos, avg, pending = side * qty, px, None
-        if pos and exit_lv is not None:
-            side = 1 if pos > 0 else -1
-            fill = tv_exit_fill(side, o[i], h[i], l[i], exit_lv[0], exit_lv[1])
-            if fill is not None:
-                px = fill - side * slip
-                pnl = pos * (px - avg) - abs(pos) * px * comm
-                cash += pnl
-                trades.append(cash - entry_cash)  # net of both commissions
-                pos, avg, exit_lv = 0.0, NAN, None
-        # bar close: decide orders for the next bar
-        bp = trend[i] if (i and trend[i] != trend[i - 1] and trend[i] in (1.0, -1.0)) else 0.0
-        if pos == 0 and pending is None and bp:
-            pending = int(bp)
-        if pos:
-            side = 1 if pos > 0 else -1
-            tpv, slv = tp_pct[i], sl_pct[i]
-            if tpv == tpv and slv == slv:
-                exit_lv = (avg * (1 - side * slv / 100), avg * (1 + side * tpv / 100))  # (stop, limit)
-        eq[i] = cash + (pos * (cl[i] - avg) if pos else 0.0)
-    return pd.Series(eq, index=df.index), np.array(trades), capital
+    return tp_pct, sl_pct
+
+
+def atr_trend_strategy(*, slip=2.0, comm=0.0004, capital=10_000.0):
+    """10% of equity per trade; stop and target at the trend percentiles, measured
+    from the fill and re-read every bar while both are known."""
+    @strategy(size=percent_of_equity(10), costs=Costs(commission_pct=comm * 100, slippage=slip), capital=capital)
+    def atr_trend_trades(open: Price, high: Price, low: Price, close: Price, tp_pct: Ratio, sl_pct: Ratio) -> Orders:
+        trend = atr_trend(high, low, close)
+        flip = (trend != lag(trend, 1)) & (abs(trend) == 1.0)
+        return Orders(entry=where(flip, trend, 0.0), when_in_position="ignore",
+                      stop=from_entry(-sl_pct / 100.0), target=from_entry(tp_pct / 100.0))
+
+    return atr_trend_trades
+
+
+def result(res):
+    """A weir Result as the (equity, trade P&L, capital) triple `show` takes."""
+    return res.equity, res.trades["pnl"].to_numpy(), res.capital
+
+
+def run_atr_trend(df, *, slip=2.0, comm=0.0004, capital=10_000.0):
+    tp_pct, sl_pct = trend_targets(df)
+    return result(atr_trend_strategy(slip=slip, comm=comm, capital=capital).backtest(df, tp_pct=tp_pct, sl_pct=sl_pct))
 
 
 # =============================================================================
@@ -235,26 +199,18 @@ def ewo_signal(high: Price, low: Price, close: Price, volume: Volume) -> Ratio:
     return fillna(action, 0.0)  # NaN while the indicators warm up
 
 
+def ewo_strategy(*, slip=0.0, capital=10_000.0):
+    """Always in the market: an opposite signal reverses at the next open; a
+    fixed $capital notional per entry."""
+    @strategy(size=notional(capital), costs=Costs(slippage=slip), capital=capital)
+    def ewo_trades(open: Price, high: Price, low: Price, close: Price, volume: Volume) -> Orders:
+        return Orders(entry=ewo_signal(high, low, close, volume), when_in_position="reverse")
+
+    return ewo_trades
+
+
 def run_ewo(df, *, slip=0.0, capital=10_000.0):
-    c = cols(df, "open", "high", "low", "close", "volume")
-    o, cl = c["open"], c["close"]
-    desired = ewo_signal.backtest(high=c["high"], low=c["low"], close=cl, volume=c["volume"])
-    n = len(cl)
-    # --- trading: always-in reversal, fills at next open, fixed $capital notional ---
-    cash, pos, avg, pending, eq, trades = capital, 0.0, NAN, 0, np.empty(n), []
-    for i in range(n):
-        if pending:
-            px_in = o[i] + pending * slip
-            if pos:  # close the old position at the same open
-                px_out = o[i] - (1 if pos > 0 else -1) * slip
-                pnl = pos * (px_out - avg)
-                cash += pnl
-                trades.append(pnl)
-            pos, avg, pending = pending * capital / px_in, px_in, 0
-        if desired[i] and (pos == 0 or (pos > 0) != (desired[i] > 0)):
-            pending = int(desired[i])
-        eq[i] = cash + (pos * (cl[i] - avg) if pos else 0.0)
-    return pd.Series(eq, index=df.index), np.array(trades), capital
+    return result(ewo_strategy(slip=slip, capital=capital).backtest(df))
 
 
 # =============================================================================
@@ -277,35 +233,27 @@ def momentum_sequence(open: Price, high: Price, low: Price, close: Price) -> Rat
     return flag(ok)
 
 
-def run_momentum(df, *, point_value=20.0, tick=0.25, comm=2.50, capital=50_000.0, rr=1.5, override=None):
-    c = cols(df, "open", "high", "low", "close")
-    o, h, l, cl = c["open"], c["high"], c["low"], c["close"]
-    setup = momentum_sequence.backtest(open=o, high=h, low=l, close=cl)
-    main_low = np.concatenate([np.full(N_SEQ, NAN), l[:-N_SEQ]])
-    if override is not None:                   # random-entry control: (setup flags, stop levels)
-        setup, main_low = override
-    n = len(cl)
-    cash, pos, avg, pending, levels, eq, trades = capital, 0, NAN, None, None, np.empty(n), []
-    for i in range(n):
-        if pending is not None:
-            avg, levels, pending, pos = o[i] + tick, pending, None, 1
-            cash -= comm
-            entry_cash, levels_active = cash, False
-        elif pos and levels_active:
-            fill = tv_exit_fill(1, o[i], h[i], l[i], levels[0], levels[1])
-            if fill is not None:
-                px = fill - tick
-                pnl = (px - avg) * point_value - comm
-                cash += pnl
-                trades.append(cash - entry_cash - comm)
-                pos, avg = 0, NAN
-        if pos:
-            levels_active = True               # exit order placed at this close, live from next bar
-        elif pending is None and setup[i] == 1.0:
-            sl = main_low[i]
-            pending = (sl, cl[i] + (cl[i] - sl) * rr)
-        eq[i] = cash + ((cl[i] - avg) * point_value if pos else 0.0)
-    return pd.Series(eq, index=df.index), np.array(trades), capital
+def momentum_strategy(*, point_value=20.0, tick=0.25, comm=2.50, capital=50_000.0, rr=1.5):
+    """One contract, long only. The stop is the main candle's low and the target
+    rr times the risk, both fixed at the signal bar; one tick of slippage per fill."""
+    costs = Costs(commission_per_unit=comm, slippage=tick)
+
+    @strategy(size=contracts(1, point_value=point_value), costs=costs, capital=capital)
+    def momentum_trades(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        stop = lag(low, N_SEQ)
+        return Orders(entry=momentum_sequence(open, high, low, close), stop=stop,
+                      target=close + (close - stop) * rr, frozen=True)
+
+    # the random-entry control: the same orders, with entries and stops given as data
+    @strategy(size=contracts(1, point_value=point_value), costs=costs, capital=capital)
+    def momentum_control(open: Price, high: Price, low: Price, close: Price, setup: Ratio, stop: Price) -> Orders:
+        return Orders(entry=setup, stop=stop, target=close + (close - stop) * rr, frozen=True)
+
+    return momentum_trades, momentum_control
+
+
+def run_momentum(df, **kw):
+    return result(momentum_strategy(**kw)[0].backtest(df))
 
 
 # =============================================================================
@@ -419,13 +367,14 @@ def main():
     setup = momentum_sequence.backtest(**{k: c[k] for k in ("open", "high", "low", "close")})
     idx = np.flatnonzero(setup == 1.0)
     risk = c["close"][idx] - np.concatenate([np.full(N_SEQ, NAN), c["low"][:-N_SEQ]])[idx]
+    control = momentum_strategy()[1]
     rng, sims = np.random.default_rng(1), []
     for _ in range(300):
         pick = rng.choice(np.arange(300, len(setup) - 1), size=len(idx), replace=False)
         fake, stops = np.zeros(len(setup)), np.full(len(setup), NAN)
         fake[pick] = 1.0
         stops[pick] = c["close"][pick] - rng.choice(risk, size=len(pick))
-        sims.append(stats(*run_momentum(nq1h, override=(fake, stops)))["sharpe"])
+        sims.append(stats(*result(control.backtest(nq1h, setup=fake, stop=stops)))["sharpe"])
     sims = np.array(sims)
     pct = (sims < out["mom"]["sharpe"]).mean() * 100
     bh = stats(nq1h["close"] / nq1h["close"].iloc[0] * 50_000, np.array([]), 50_000)["sharpe"]
