@@ -60,7 +60,17 @@ pub extern "C" fn weir_program_inputs(p: *const Program) -> usize {
     unsafe { (*p).n_inputs }
 }
 
+/// Number of outputs the signal produces per tick.
+#[no_mangle]
+pub extern "C" fn weir_program_outputs(p: *const Program) -> usize {
+    if p.is_null() {
+        return 0;
+    }
+    unsafe { (*p).outputs.len() }
+}
+
 /// Backtest: run over `len` rows. `cols` points to `n_cols` column pointers.
+/// `out` must hold `outputs * len` values: output j occupies `out[j*len .. (j+1)*len]`.
 /// Returns 0 on success, non-zero with a message in `err` on failure.
 #[no_mangle]
 pub extern "C" fn weir_batch(
@@ -85,8 +95,9 @@ pub extern "C" fn weir_batch(
             }
             inputs.push(if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(c, len) } });
         }
-        let out = if len == 0 { &mut [][..] } else { unsafe { std::slice::from_raw_parts_mut(out, len) } };
-        prog.batch(&inputs, out)
+        let n = len * prog.outputs.len();
+        let out = if n == 0 { &mut [][..] } else { unsafe { std::slice::from_raw_parts_mut(out, n) } };
+        prog.batch(&inputs, len, out)
     }));
     match r {
         Ok(Ok(())) => 0,
@@ -116,7 +127,7 @@ pub extern "C" fn weir_stream_free(s: *mut Stream) {
     }
 }
 
-/// Live: feed one tick of `n` input values; returns the signal value.
+/// Live: feed one tick of `n` input values; returns the (first) output.
 #[no_mangle]
 pub extern "C" fn weir_stream_update(s: *mut Stream, values: *const f64, n: usize) -> f64 {
     let r = catch_unwind(AssertUnwindSafe(|| {
@@ -133,7 +144,27 @@ pub extern "C" fn weir_stream_update(s: *mut Stream, values: *const f64, n: usiz
     r.unwrap_or(f64::NAN)
 }
 
-/// Feed `len` ticks through the live (row) schedule; outputs go to `out`.
+/// Live: feed one tick; writes all `n_out` outputs to `out`. Returns 0 on success.
+#[no_mangle]
+pub extern "C" fn weir_stream_update_into(s: *mut Stream, values: *const f64, n: usize, out: *mut f64, n_out: usize) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() || (values.is_null() && n > 0) || out.is_null() {
+            return 1;
+        }
+        let st = unsafe { &mut *s };
+        if n != st.n_inputs || n_out != st.outputs.len() {
+            return 1;
+        }
+        let vals = if n == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(values, n) } };
+        let out = unsafe { std::slice::from_raw_parts_mut(out, n_out) };
+        st.update_into(vals, out);
+        0
+    }));
+    r.unwrap_or(2)
+}
+
+/// Feed `len` ticks through the live (row) schedule. `out` holds `outputs * len`
+/// values, laid out as in `weir_batch`.
 #[no_mangle]
 pub extern "C" fn weir_stream_feed(s: *mut Stream, cols: *const *const f64, n_cols: usize, len: usize, out: *mut f64) -> i32 {
     let r = catch_unwind(AssertUnwindSafe(|| {
@@ -145,12 +176,27 @@ pub extern "C" fn weir_stream_feed(s: *mut Stream, cols: *const *const f64, n_co
             return 1;
         }
         let ptrs = if n_cols == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(cols, n_cols) } };
+        let k = st.outputs.len();
         let mut row = vec![0.0f64; n_cols];
+        if k == 1 {
+            // the common case, kept as a loop of its own so it stays as tight as before
+            for t in 0..len {
+                for (j, &c) in ptrs.iter().enumerate() {
+                    row[j] = unsafe { *c.add(t) };
+                }
+                unsafe { *out.add(t) = st.update(&row) };
+            }
+            return 0;
+        }
+        let mut vals = vec![0.0f64; k];
         for t in 0..len {
             for (j, &c) in ptrs.iter().enumerate() {
                 row[j] = unsafe { *c.add(t) };
             }
-            unsafe { *out.add(t) = st.update(&row) };
+            st.update_into(&row, &mut vals);
+            for (j, &v) in vals.iter().enumerate() {
+                unsafe { *out.add(j * len + t) = v };
+            }
         }
         0
     }));

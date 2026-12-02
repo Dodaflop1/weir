@@ -67,6 +67,13 @@ class Node:
     ty: Type
     body: Body | None = None
 
+    @property
+    def n_out(self) -> int:
+        """How many values this node produces per tick. A node with k > 1
+        outputs is followed by k-1 ``slot`` nodes holding outputs 1..k-1;
+        the engines write all k in one step."""
+        return self.body.n_state if self.op == "scan" else 1
+
 
 def _state_floats(nodes) -> int:
     total = 0
@@ -98,17 +105,29 @@ def _emit(nodes, lines: list, indent: str) -> None:
 
 @dataclass
 class IR:
-    inputs: list  # [(name, Type)]
-    nodes: list   # [Node], topologically sorted
-    output: int
+    inputs: list   # [(name, Type)]
+    nodes: list    # [Node], topologically sorted
+    outputs: list  # node indices, one per signal output
+
+    @property
+    def output(self) -> int:
+        """The output of a single-output signal."""
+        if len(self.outputs) != 1:
+            raise ValueError("this signal has several outputs; use `outputs`")
+        return self.outputs[0]
 
     def to_text(self) -> str:
         """Serialised form read by the Rust engine. One node per line:
         ``<op> <nargs> <args...> <nparams> <params...>``. A ``scan`` line is
-        followed by its body in braces, ending with ``yield <k> <outputs...>``."""
+        followed by its body in braces, ending with ``yield <k> <outputs...>``.
+        The last line is ``output <i>``, or ``outputs <k> <i...>`` for a
+        signal with several outputs."""
         lines = [f"weir-ir {IR_VERSION}", f"inputs {len(self.inputs)}", f"nodes {len(self.nodes)}"]
         _emit(self.nodes, lines, "")
-        lines.append(f"output {self.output}")
+        if len(self.outputs) == 1:
+            lines.append(f"output {self.outputs[0]}")
+        else:
+            lines.append(" ".join(["outputs", str(len(self.outputs)), *map(str, self.outputs)]))
         return "\n".join(lines) + "\n"
 
     @property
@@ -194,17 +213,22 @@ class _Lowerer:
         outputs = tuple(sub.run(list(step_outputs)))
         body = Body(k, k + len(args), tuple(sub.nodes), outputs)
         idx = self.intern("scan", tuple(args), inits, e.ty, body)
-        for j in range(1, k):  # extra state variables sit right after the scan
-            self.intern("slot", (idx,), (float(j),), states[j].ty)
+        self.slots(idx, [s.ty for s in states])
         return idx
 
+    def slots(self, idx: int, types) -> None:
+        """Outputs 1..k-1 of a multi-output node sit right after it."""
+        for j in range(1, len(types)):
+            self.intern("slot", (idx,), (float(j),), types[j])
 
-def lower(output: Expr, n_inputs: int) -> IR:
+
+def lower(outputs, n_inputs: int) -> IR:
     """Flatten an expression graph into a topologically sorted IR with
-    common-subexpression elimination and constant folding."""
+    common-subexpression elimination and constant folding. ``outputs`` is one
+    expression or a list of them; shared work between outputs is merged."""
+    roots = list(outputs) if isinstance(outputs, (list, tuple)) else [outputs]
     lw = _Lowerer()
-    (out,) = lw.run([output])
-    return IR([], lw.nodes, out)
+    return IR([], lw.nodes, lw.run(roots))
 
 
 # ---------------------------------------------------------------------------
@@ -240,6 +264,14 @@ def _resolve_annotation(ann):
     return None
 
 
+def _resolve_return(ann):
+    """A unit, a dict of output name -> unit (several outputs), or None (unchecked)."""
+    if isinstance(ann, dict):
+        units = {k: _resolve_annotation(v) for k, v in ann.items()}
+        return units if all(isinstance(k, str) and u is not None for k, u in units.items()) else None
+    return _resolve_annotation(ann)
+
+
 # ---------------------------------------------------------------------------
 # Signals
 # ---------------------------------------------------------------------------
@@ -262,6 +294,8 @@ class Signal:
         self.__doc__ = fn.__doc__
         self.__wrapped__ = fn
         self.inputs, self.output_type, self.ir = self._compile()
+        # several outputs: `output_type` is a dict of name -> unit, in return order
+        self.output_names = list(self.output_type) if isinstance(self.output_type, dict) else None
         self._programs = {}
 
     # --- compilation --------------------------------------------------------
@@ -285,7 +319,7 @@ class Signal:
                 diags.append(Diagnostic("W0402", f"input `{p.name}` {what}", loc, "needs a unit",
                                         [f"annotate it, e.g. `{p.name}: Price` (one of Price, Volume, Notional, Ratio, Bool)"]))
             inputs.append((p.name, ty))
-        ret = _resolve_annotation(anns.get("return")) if "return" in anns else None
+        ret = _resolve_return(anns.get("return")) if "return" in anns else None
         return inputs, ret, diags, (fnode, start, indent, filename)
 
     def _trace(self, args: list[Expr], ret_ty, where):
@@ -304,14 +338,22 @@ class Signal:
             rets = [n for n in ast.walk(fnode) if isinstance(n, ast.Return) and n.value is not None]
             if rets:
                 ret_loc = _ast_loc(rets[-1].value, start, indent, filename)
+        if isinstance(out, dict):
+            return self._check_outputs(out, ret_ty, ret_loc, diags)
         if not isinstance(out, Expr):
             if not diags:
                 kind = type(out).__name__
                 diags.append(Diagnostic("W0401", f"`{self.name}` must return a series, but returned `{kind}`",
                                         ret_loc, f"this is a {kind}",
-                                        ["return a single expression built from the inputs"]))
+                                        ["return a single expression built from the inputs, "
+                                         "or a dict of them for several outputs"]))
             return None, diags
         if out.ty.is_error:
+            return out, diags
+        if isinstance(ret_ty, dict):
+            diags.append(Diagnostic("W0403", f"`{self.name}` is declared to return several outputs "
+                                    "but returns one series", ret_loc or out.loc, "one series",
+                                    ["return a dict with the declared names, or fix the annotation"]))
             return out, diags
         if ret_ty is not None and out.ty != ret_ty:
             diags.append(Diagnostic("W0403", f"`{self.name}` is declared to return `{ret_ty.name}` "
@@ -319,6 +361,40 @@ class Signal:
                                     f"this is {out.ty.name}",
                                     ["fix the return annotation, or convert the result "
                                      "(divide by a reference level to get a ratio)"]))
+        return out, diags
+
+    def _check_outputs(self, out: dict, ret_ty, ret_loc, diags):
+        """Several outputs: ``return {"z": z, "entry": z > 2}``."""
+        if not out:
+            diags.append(Diagnostic("W0401", f"`{self.name}` returned an empty dict", ret_loc, "no outputs",
+                                    ["return at least one series"]))
+            return None, diags
+        for name, v in out.items():
+            if not isinstance(name, str) or not name.isidentifier():
+                diags.append(Diagnostic("W0401", f"output names must be identifiers, found `{name!r}`", ret_loc,
+                                        "output name", ['use names like `"z"` or `"entry"`']))
+            elif not isinstance(v, Expr):
+                if not diags:
+                    kind = type(v).__name__
+                    diags.append(Diagnostic("W0401", f"output `{name}` must be a series, but is a `{kind}`",
+                                            ret_loc, f"`{name}` is a {kind}",
+                                            ["build every output from the inputs"]))
+        if diags or any(v.ty.is_error for v in out.values()):
+            return None, diags
+        if isinstance(ret_ty, Type):
+            diags.append(Diagnostic("W0403", f"`{self.name}` is declared to return `{ret_ty.name}` but returns "
+                                    f"{len(out)} outputs", ret_loc, "several outputs",
+                                    ['annotate the outputs, e.g. `-> {"z": Ratio, "entry": Bool}`']))
+        elif isinstance(ret_ty, dict):
+            if list(ret_ty) != list(out):
+                diags.append(Diagnostic("W0403", f"`{self.name}` is declared to return {list(ret_ty)} but returns "
+                                        f"{list(out)}", ret_loc, "output names",
+                                        ["the names (and their order) must match the annotation"]))
+            for name in ret_ty.keys() & out.keys():
+                if out[name].ty != ret_ty[name]:
+                    diags.append(Diagnostic("W0403", f"output `{name}` is declared `{ret_ty[name].name}` but is "
+                                            f"`{out[name].ty.name}`", out[name].loc or ret_loc,
+                                            f"this is {out[name].ty.name}", ["fix the annotation or the output"]))
         return out, diags
 
     def _compile(self):
@@ -329,9 +405,13 @@ class Signal:
         out, trace_diags = self._trace(args, ret_ty, where)
         if trace_diags:
             raise WeirError(trace_diags)
-        ir = lower(out, len(inputs))
+        if isinstance(out, dict):  # several outputs share one program (CSE across outputs)
+            ir = lower(list(out.values()), len(inputs))
+            ty = {name: v.ty for name, v in out.items()}
+        else:
+            ir, ty = lower(out, len(inputs)), out.ty
         ir.inputs = inputs
-        return inputs, out.ty, ir
+        return inputs, ty, ir
 
     # --- composition: calling a signal inside another signal inlines it ------
     def __call__(self, *args):
@@ -389,13 +469,20 @@ class Signal:
 
     def backtest(self, data=None, *, engine: str | None = None, **cols):
         """Run over full history (column schedule). Returns a numpy array, or a
-        pandas Series aligned to the input index when given a DataFrame."""
+        pandas Series aligned to the input index when given a DataFrame. A
+        signal with several outputs returns a DataFrame with one column each."""
         arrays, index = self._columns(data, cols)
-        out = self._program(_engine(engine)).batch(arrays)
-        if index is not None:
-            import pandas as pd
-            return pd.Series(out, index=index, name=self.name)
-        return out
+        return self._shape(self._program(_engine(engine)).batch(arrays), index)
+
+    def _shape(self, out: np.ndarray, index):
+        """(k, T) engine output -> array / Series, or a DataFrame for several outputs."""
+        if self.output_names is None:
+            if index is not None:
+                import pandas as pd
+                return pd.Series(out[0], index=index, name=self.name)
+            return out[0]
+        import pandas as pd
+        return pd.DataFrame(dict(zip(self.output_names, out)), index=index)
 
     def live(self, *, engine: str | None = None) -> "LiveSignal":
         """A streaming instance: call ``.update(...)`` once per tick, O(1) work per call."""
@@ -404,10 +491,13 @@ class Signal:
     def explain(self) -> str:
         """Human-readable IR with units and the live state footprint."""
         ins = ", ".join(f"{n}: {t.name}" for n, t in self.inputs)
-        out = [f"signal {self.name}({ins}) -> {self.output_type.name}"]
+        out = [f"signal {self.name}({ins}) -> {self._ret_name()}"]
         names = [n for n, _ in self.inputs]
         self._explain_nodes(self.ir.nodes, out, "  ", lambda j: names[j])
-        out.append(f"  return %{self.ir.output}")
+        if self.output_names is None:
+            out.append(f"  return %{self.ir.output}")
+        else:
+            out.append("  return " + ", ".join(f"{n}=%{i}" for n, i in zip(self.output_names, self.ir.outputs)))
         out.append(f"live state: {self.ir.state_floats} floats ({self.ir.state_floats * 8} bytes), O(1) work per tick")
         return "\n".join(out)
 
@@ -427,7 +517,7 @@ class Signal:
                                   for p, t in zip(n.params, [n.body.nodes[j].ty for j in range(n.body.n_state)]))
                 rhs = f"scan({args}; init {inits})"
             elif n.op == "slot":
-                rhs = f"state {int(n.params[0])} of %{n.args[0]}"
+                rhs = f"output {int(n.params[0])} of %{n.args[0]}"
             else:
                 args = ", ".join(f"%{a}" for a in n.args)
                 ps = ", ".join(num(p) for p in n.params)
@@ -444,9 +534,14 @@ class Signal:
                 Signal._explain_nodes(n.body.nodes, out, inner, body_name)
                 out.append(f"{inner}yield " + ", ".join(f"%{o}" for o in n.body.outputs))
 
+    def _ret_name(self) -> str:
+        if self.output_names is None:
+            return self.output_type.name
+        return "{" + ", ".join(f"{n}: {t.name}" for n, t in self.output_type.items()) + "}"
+
     def __repr__(self) -> str:
         ins = ", ".join(f"{n}: {t.name}" for n, t in self.inputs)
-        return f"<weir signal {self.name}({ins}) -> {self.output_type.name}, {len(self.ir.nodes)} nodes>"
+        return f"<weir signal {self.name}({ins}) -> {self._ret_name()}, {len(self.ir.nodes)} nodes>"
 
 
 class LiveSignal:
@@ -455,8 +550,9 @@ class LiveSignal:
         self._stream = stream
         self._names = [n for n, _ in signal.inputs]
 
-    def update(self, *values, **named) -> float:
-        """Feed one tick; returns the signal value for that tick."""
+    def update(self, *values, **named):
+        """Feed one tick; returns the signal value for that tick, or a dict
+        of name -> value for a signal with several outputs."""
         if named:
             try:
                 values = tuple(named[n] for n in self._names)
@@ -464,12 +560,17 @@ class LiveSignal:
                 raise KeyError(f"missing input {e.args[0]!r}; `{self.signal.name}` needs {self._names}") from None
         elif len(values) != len(self._names):
             raise TypeError(f"`{self.signal.name}` needs {len(self._names)} values per tick: {self._names}")
-        return self._stream.update(values)
+        outs = self.signal.output_names
+        if outs is None:
+            return self._stream.update(values)
+        return dict(zip(outs, self._stream.update_all(values)))
 
-    def warmup(self, data=None, **cols) -> np.ndarray:
-        """Feed history tick by tick (e.g. at start of day) to fill windows; returns those outputs."""
-        arrays, _ = self.signal._columns(data, cols)
-        return self._stream.feed(arrays)
+    def warmup(self, data=None, **cols):
+        """Feed history tick by tick (e.g. at start of day) to fill windows; returns
+        those outputs (a DataFrame for a signal with several outputs)."""
+        arrays, index = self.signal._columns(data, cols)
+        out = self._stream.feed(arrays)
+        return out[0] if self.signal.output_names is None else self.signal._shape(out, index)
 
 
 def signal(fn=None, *, name: str | None = None):
