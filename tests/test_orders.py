@@ -1,0 +1,360 @@
+"""The order layer (#14): parity with the case-study simulators, backtest ==
+live, causality, and accounting invariants on random strategies and data."""
+
+import importlib.util
+import math
+import os
+import sys
+import unittest
+
+import numpy as np
+import pandas as pd
+
+os.environ["NO_COLOR"] = "1"
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "python"))
+
+from weir import (Costs, Orders, Price, Ratio, WeirError, contracts, ema, from_entry, lag,  # noqa: E402
+                  notional, percent_of_equity, risk, rolling_max, rolling_min, strategy, units, where)
+from weir.orders import Strategy  # noqa: E402
+
+
+def load_case_study():
+    """The hand-written simulators in the case study are the oracles. They are
+    imported, not copied: that file is MPL-2.0."""
+    path = os.path.join(HERE, "..", "case-studies", "tradingview-strategies", "strategies.py")
+    spec = importlib.util.spec_from_file_location("tv_strategies", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+st = load_case_study()
+
+
+def same(a, b) -> bool:
+    a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
+    return a.shape == b.shape and bool(np.all((np.isnan(a) & np.isnan(b)) | (a.view(np.int64) == b.view(np.int64))))
+
+
+def ohlc(T=20_000, seed=0, nan_rate=0.0, tick=None):
+    """Random OHLCV that is internally consistent (low <= open, close <= high),
+    with occasional gaps between one close and the next open."""
+    rng = np.random.default_rng(seed)
+    ret = rng.normal(0, 0.004, T) + 0.002 * np.sin(np.arange(T) / 300.0) * rng.normal(0, 1, T).clip(-1, 1)
+    close = 1000.0 * np.exp(np.cumsum(ret))
+    gap = np.where(rng.random(T) < 0.03, rng.normal(0, 0.006, T), 0.0)
+    open_ = np.r_[close[0], close[:-1]] * np.exp(gap)
+    wick = np.abs(rng.normal(0, 0.002, (2, T)))
+    high = np.maximum(open_, close) * np.exp(wick[0])
+    low = np.minimum(open_, close) * np.exp(-wick[1])
+    vol = rng.lognormal(10, 0.5, T)
+    if tick:
+        open_, high, low, close = (np.round(x / tick) * tick for x in (open_, high, low, close))
+    df = pd.DataFrame({"open": open_, "high": high, "low": low, "close": close, "volume": vol},
+                      index=pd.date_range("2024-01-01", periods=T, freq="15min", tz="UTC"))
+    if nan_rate:
+        df.loc[rng.random(T) < nan_rate, ["open", "high", "low", "close"]] = np.nan
+    return df
+
+
+def ewo_strategy(slip):
+    @strategy(size=notional(10_000), costs=Costs(slippage=slip), capital=10_000)
+    def ewo(open: Price, high: Price, low: Price, close: Price, volume: st.Volume) -> Orders:
+        return Orders(entry=st.ewo_signal(high, low, close, volume), when_in_position="reverse")
+
+    return ewo
+
+
+@strategy(size=contracts(1, point_value=20.0), costs=Costs(commission_per_unit=2.5, slippage=0.25), capital=50_000)
+def momentum(open: Price, high: Price, low: Price, close: Price) -> Orders:
+    stop = lag(low, st.N_SEQ)  # the low of the bearish 'main' candle
+    return Orders(entry=st.momentum_sequence(open, high, low, close),
+                  stop=stop, target=close + (close - stop) * 1.5, frozen=True)
+
+
+class CaseStudyParity(unittest.TestCase):
+    """Same trades and the same equity curve as the case study's simulators."""
+
+    def check(self, res, old, pnl_exact):
+        eq, trades, capital = old
+        self.assertTrue(same(res.equity.to_numpy(), eq.to_numpy()), "equity curves differ")
+        self.assertEqual(len(res.trades), len(trades))
+        if pnl_exact:
+            self.assertTrue(same(res.trades["pnl"], trades))
+        else:  # the old simulator nets commissions in a different order; see the test's docstring
+            np.testing.assert_allclose(res.trades["pnl"], trades, rtol=0, atol=1e-8)
+        self.assertEqual(res.capital, capital)
+
+    def test_ewo(self):
+        for slip in (0.0, 0.5):
+            for seed in (1, 2):
+                df = ohlc(seed=seed)
+                res = ewo_strategy(slip).backtest(df)
+                with self.subTest(slip=slip, seed=seed):
+                    self.assertGreater(len(res.trades), 20)
+                    self.assertEqual(set(res.trades["reason"]), {"reverse"})
+                    self.check(res, st.run_ewo(df, slip=slip), pnl_exact=True)
+
+    def test_momentum(self):
+        """Trade P&L: the old loop records ``cash - entry_cash - commission``,
+        the broker ``pnl - entry_commission``; equal up to rounding."""
+        n_trades = 0
+        for seed in (3, 4, 5):
+            df = ohlc(T=30_000, seed=seed, tick=0.25)
+            res = momentum.backtest(df)
+            with self.subTest(seed=seed):
+                self.check(res, st.run_momentum(df), pnl_exact=False)
+                self.assertTrue(set(res.trades["reason"]) <= {"stop", "target"})
+                n_trades += len(res.trades)
+        self.assertGreater(n_trades, 20)
+
+
+# --- random strategies --------------------------------------------------------------
+def random_strategy(seed):
+    rng = np.random.default_rng(seed)
+    fast, slow = int(rng.integers(2, 10)), int(rng.integers(10, 40))
+    policy = ["ignore", "reverse"][rng.integers(2)]
+    frozen = bool(rng.integers(2))
+    kind = rng.integers(4)  # stop/target: none, absolute, relative, mixed
+    size = [units(3), contracts(2, point_value=5.0), notional(5_000), percent_of_equity(20), risk(50.0)][rng.integers(5)]
+    if size.mode == 3.0 and kind == 0:
+        kind = 1
+    costs = Costs(commission_pct=float(rng.choice([0.0, 0.05])), commission_per_unit=float(rng.choice([0.0, 0.1])),
+                  commission_per_order=float(rng.choice([0.0, 1.0])), slippage=float(rng.choice([0.0, 0.2])),
+                  half_spread=float(rng.choice([0.0, 0.05])))
+    use_exit = bool(rng.integers(2))
+
+    def rules(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        f, s = ema(close, fast), ema(close, slow)
+        entry = where((f > s) & (lag(f, 1) <= lag(s, 1)), 1.0, where((f < s) & (lag(f, 1) >= lag(s, 1)), -1.0, 0.0))
+        stop = target = None
+        if kind == 1:
+            stop, target = rolling_min(low, slow), rolling_max(high, slow) * 1.01
+        elif kind == 2:
+            stop, target = from_entry(-0.01), from_entry(0.015)
+        elif kind == 3:
+            stop, target = from_entry(-0.008), None
+        exit_ = (abs(close - f) / close > 0.01) if use_exit else None
+        return Orders(entry=entry, exit=exit_, stop=stop, target=target, when_in_position=policy, frozen=frozen)
+
+    return Strategy(rules, f"random{seed}", size=size, costs=costs, capital=100_000.0)
+
+
+class Properties(unittest.TestCase):
+    SEEDS = range(24)
+
+    def test_backtest_equals_live(self):
+        for seed in self.SEEDS:
+            s = random_strategy(seed)
+            df = ohlc(T=1500, seed=100 + seed, nan_rate=0.01 * (seed % 3))
+            res = s.backtest(df)
+            live = s.live()
+            steps = [live.update(*row) for row in df[["open", "high", "low", "close"]].to_numpy()]
+            with self.subTest(seed=seed):
+                self.assertTrue(same(pd.DataFrame([x.values for x in steps]).to_numpy(), res.bars.to_numpy()))
+                warm = s.live().warmup(df)
+                self.assertTrue(same(warm.bars.to_numpy(), res.bars.to_numpy()))
+                self.assertTrue(warm.trades.equals(res.trades))
+
+    def test_causality(self):
+        rng = np.random.default_rng(7)
+        for seed in self.SEEDS:
+            s = random_strategy(seed)
+            df = ohlc(T=800, seed=200 + seed)
+            base = s.backtest(df).bars.to_numpy()
+            k = int(rng.integers(50, 750))
+            noisy = df.copy()
+            noisy.iloc[k + 1:, :4] = ohlc(T=800, seed=999 + seed).iloc[k + 1:, :4].to_numpy()
+            other = s.backtest(noisy).bars.to_numpy()
+            with self.subTest(seed=seed, k=k):
+                self.assertTrue(same(base[:k + 1], other[:k + 1]))
+
+    def test_accounting_and_fill_invariants(self):
+        traded = 0
+        for seed in self.SEEDS:
+            s = random_strategy(seed)
+            df = ohlc(T=3000, seed=300 + seed, nan_rate=0.005 * (seed % 2))
+            res = s.backtest(df)
+            b, t = res.bars, res.trades
+            traded += len(t)
+            c = s.costs
+            adv = c.slippage + c.half_spread
+            o, h, l = (df[k].to_numpy() for k in ("open", "high", "low"))
+            with self.subTest(seed=seed):
+                # cash = capital + closed trade P&L - the open trade's entry commission
+                open_comm = 0.0
+                if res.open_trade is not None:
+                    q, px = res.open_trade["qty"], res.open_trade["entry_price"]
+                    open_comm = ((q * s.size.point_value) * px) * (c.commission_pct / 100) + q * c.commission_per_unit \
+                        + c.commission_per_order
+                self.assertAlmostEqual(b["cash"].iloc[-1], s.capital + t["pnl"].sum() - open_comm, delta=1e-6)
+                # entries fill at the open (plus costs); exits inside the bar, or at the open on a gap
+                for r in t.itertuples():
+                    self.assertLess(r.entry_bar, r.exit_bar)
+                    self.assertEqual(r.entry_price, o[r.entry_bar] + r.side * adv)
+                    raw = r.exit_price + r.side * adv
+                    i = r.exit_bar
+                    if r.reason in ("exit", "reverse"):
+                        self.assertEqual(raw, o[i])
+                    else:
+                        self.assertTrue(l[i] - 1e-9 <= raw <= h[i] + 1e-9 or raw == o[i])
+                # one position at a time, never opened on a skipped (NaN) bar
+                self.assertTrue((t["entry_bar"].to_numpy()[1:] >= t["exit_bar"].to_numpy()[:-1]).all())
+                self.assertFalse(np.isnan(o[t["entry_bar"].to_numpy()]).any())
+        self.assertGreater(traded, 200)
+
+    def test_brackets_are_not_active_on_the_fill_bar(self):
+        df = ohlc(T=4000, seed=11)
+        s = random_strategy(5)
+        for r in s.backtest(df).trades.itertuples():
+            if r.reason in ("stop", "target"):
+                self.assertGreater(r.exit_bar, r.entry_bar)
+
+
+class Hand(unittest.TestCase):
+    """Small cases worked out by hand."""
+
+    def bars(self, rows):
+        return pd.DataFrame(rows, columns=["open", "high", "low", "close", "sig"])
+
+    def test_gap_through_the_stop_fills_at_the_open_and_both_touched_goes_nearer_extreme_first(self):
+        @strategy(size=units(1))
+        def s(open: Price, high: Price, low: Price, close: Price, sig: Ratio) -> Orders:
+            return Orders(entry=sig, stop=close - 5.0, target=close + 5.0, frozen=True)
+
+        df = self.bars([[100, 101, 99, 100, 1],     # signal: stop 95, target 105
+                        [100, 102, 98, 101, 0],     # fill at 100
+                        [90, 91, 89, 90, 0]])       # gap below 95: stop fills at 90
+        t = s.backtest(df).trades
+        self.assertEqual((t.entry_price[0], t.exit_price[0], t.reason[0]), (100.0, 90.0, "stop"))
+        df = self.bars([[100, 101, 99, 100, 1],
+                        [100, 102, 98, 101, 0],
+                        [96, 106, 94, 100, 0]])     # touches both; open nearer the low -> stop first
+        t = s.backtest(df).trades
+        self.assertEqual((t.exit_price[0], t.reason[0]), (95.0, "stop"))
+        df.iloc[2] = [104, 106, 94, 100, 0]         # open nearer the high -> target first
+        self.assertEqual(s.backtest(df).trades.reason[0], "target")
+
+    def test_reverse_and_ignore(self):
+        def make(policy):
+            @strategy(size=units(2), costs=Costs(commission_per_order=1.0))
+            def s(open: Price, high: Price, low: Price, close: Price, sig: Ratio) -> Orders:
+                return Orders(entry=sig, when_in_position=policy)
+            return s
+
+        df = self.bars([[10, 10, 10, 10, 1], [11, 11, 11, 11, -1], [12, 12, 12, 12, 0], [13, 13, 13, 13, 0]])
+        rev = make("reverse").backtest(df)
+        self.assertEqual(list(rev.bars.position), [0.0, 2.0, -2.0, -2.0])
+        self.assertEqual(rev.trades.pnl[0], 2.0 * (12 - 11) - 1.0 - 1.0)  # both commissions
+        self.assertEqual(rev.bars.equity.iloc[-1], 10_000 + 2.0 - 2.0 - 1.0 + (-2.0) * (13 - 12))
+        ign = make("ignore").backtest(df)
+        self.assertEqual(list(ign.bars.position), [0.0, 2.0, 2.0, 2.0])
+        self.assertEqual(len(ign.trades), 0)
+        self.assertIsNotNone(ign.open_trade)
+
+    def test_live_intents_and_expected_fills(self):
+        @strategy(size=units(1))
+        def s(open: Price, high: Price, low: Price, close: Price, sig: Ratio) -> Orders:
+            return Orders(entry=sig, stop=from_entry(-0.1))
+
+        live = s.live()
+        a = live.update(100, 100, 100, 100, 1)
+        self.assertEqual(a.intents, [{"type": "market", "side": 1, "reason": "entry"}])
+        b = live.update(100, 101, 99, 100, 0)
+        self.assertEqual(b.expected_fills, [{"kind": "entry", "price": 100.0, "qty": 1.0}])
+        self.assertEqual(b.intents, [{"type": "stop", "side": -1, "price": 90.0, "qty": 1.0, "reason": "stop"}])
+        c = live.update(95, 95, 85, 88, 0)
+        self.assertEqual(c.expected_fills, [{"kind": "stop", "price": 90.0, "pnl": -10.0}])
+        self.assertEqual(c.intents, [])
+
+    def test_trailing_levels_and_a_nan_level_keeps_the_old_ones(self):
+        @strategy(size=units(1))
+        def s(open: Price, high: Price, low: Price, close: Price, sig: Ratio, lv: Price) -> Orders:
+            return Orders(entry=sig, stop=lv, target=lv + 50.0)
+
+        nan = math.nan
+        df = pd.DataFrame([[100, 100, 100, 100, 1, 90], [100, 101, 99, 100, 0, 95], [100, 101, 99, 100, 0, nan],
+                           [100, 101, 99, 100, 0, 97], [100, 101, 96, 100, 0, 98]],
+                          columns=["open", "high", "low", "close", "sig", "lv"])
+        b = s.backtest(df).bars
+        self.assertEqual(list(b.stop[1:4]), [95.0, 95.0, 97.0])   # set at the fill bar's close, kept on NaN
+        self.assertEqual(list(b.target[1:4]), [145.0, 145.0, 147.0])
+        self.assertEqual(b.exit_price[4], 97.0)
+
+    def test_nan_bars_are_skipped(self):
+        @strategy(size=units(1))
+        def s(open: Price, high: Price, low: Price, close: Price, sig: Ratio) -> Orders:
+            return Orders(entry=sig)
+
+        nan = math.nan
+        df = self.bars([[10, 10, 10, 10, 1], [nan, nan, nan, nan, 0], [12, 12, 12, 12, 0]])
+        b = s.backtest(df).bars
+        self.assertTrue(math.isnan(b.equity[1]))
+        self.assertEqual(b.entry_price[2], 12.0)  # the pending order waits for a real bar
+
+    def test_stats(self):
+        res = ewo_strategy(0.0).backtest(ohlc(seed=1))
+        old = st.stats(*st.run_ewo(ohlc(seed=1)))
+        new = res.stats()
+        self.assertAlmostEqual(new["sharpe"], old["sharpe"], places=12)
+        self.assertAlmostEqual(new["max_drawdown_pct"], old["dd"], places=12)
+        self.assertEqual(new["trades"], old["n"])
+        self.assertAlmostEqual(new["profit_factor"], old["pf"], places=12)
+
+
+class Errors(unittest.TestCase):
+    def codes(self, fn, **kw):
+        try:
+            Strategy(fn, **kw)
+        except WeirError as e:
+            return e.codes
+        return []
+
+    def test_bad_strategies(self):
+        def no_ohlc(close: Price) -> Orders:
+            return Orders(entry=close * 0.0)
+
+        def not_orders(open: Price, high: Price, low: Price, close: Price):
+            return close
+
+        def stop_not_a_price(open: Price, high: Price, low: Price, close: Price) -> Orders:
+            return Orders(entry=close / open - 1.0, stop=close / open)
+
+        def entry_a_price(open: Price, high: Price, low: Price, close: Price) -> Orders:
+            return Orders(entry=close)
+
+        def exit_not_bool(open: Price, high: Price, low: Price, close: Price) -> Orders:
+            return Orders(entry=close / open, exit=close)
+
+        def relative_price(open: Price, high: Price, low: Price, close: Price) -> Orders:
+            return Orders(entry=close / open, stop=from_entry(close))
+
+        def bad_policy(open: Price, high: Price, low: Price, close: Price) -> Orders:
+            return Orders(entry=close / open, when_in_position="add")
+
+        def lookahead(open: Price, high: Price, low: Price, close: Price) -> Orders:
+            return Orders(entry=lag(close, -1) / close - 1.0)
+
+        for fn in (no_ohlc, not_orders, stop_not_a_price, entry_a_price, exit_not_bool, relative_price, bad_policy):
+            with self.subTest(fn.__name__):
+                self.assertEqual(self.codes(fn), ["W0405"])
+        self.assertEqual(self.codes(lookahead), ["W0101"])
+
+        def no_stop(open: Price, high: Price, low: Price, close: Price) -> Orders:
+            return Orders(entry=close / open)
+
+        self.assertEqual(self.codes(no_stop, size=risk(100)), ["W0405"])
+
+    def test_bool_entry_and_rust_is_refused_for_now(self):
+        @strategy
+        def s(open: Price, high: Price, low: Price, close: Price) -> Orders:
+            return Orders(entry=close > open, exit=close < open)
+
+        self.assertEqual(len(s.backtest(ohlc(T=50)).bars), 50)
+        with self.assertRaises(NotImplementedError):
+            s.backtest(ohlc(T=50), engine="rust")
+
+
+if __name__ == "__main__":
+    unittest.main()

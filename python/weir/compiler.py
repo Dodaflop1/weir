@@ -28,7 +28,9 @@ from .units import ANNOTATION_TYPES, Type
 IR_VERSION = 2
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
-# nodes, one per extra state variable; see `Body` and `IR.to_text`.
+# nodes, one per extra state variable; see `Body` and `IR.to_text`. Other ops
+# with several outputs are listed in MULTI_OUT and are followed by slots too.
+MULTI_OUT: dict[str, int] = {}  # op -> number of outputs (filled in by weir.orders)
 ARITY = {
     "input": 0, "const": 0,
     "neg": 1, "abs": 1, "sign": 1, "log": 1, "exp": 1, "sqrt": 1, "not": 1, "isnan": 1, "pow": 1,
@@ -72,7 +74,9 @@ class Node:
         """How many values this node produces per tick. A node with k > 1
         outputs is followed by k-1 ``slot`` nodes holding outputs 1..k-1;
         the engines write all k in one step."""
-        return self.body.n_state if self.op == "scan" else 1
+        if self.op == "scan":
+            return self.body.n_state
+        return MULTI_OUT.get(self.op, 1)
 
 
 def _state_floats(nodes) -> int:
@@ -188,6 +192,9 @@ class _Lowerer:
                 params = (float("nan"),)
             if e.op == "scan":
                 memo[id(e)] = self.scan(e, args, params)
+            elif e.op in MULTI_OUT:
+                memo[id(e)] = idx = self.intern(e.op, args, params, e.ty)
+                self.slots(idx, e.out_types)
             else:
                 memo[id(e)] = self.intern(e.op, args, params, e.ty)
         return [memo[id(r)] for r in roots]
@@ -326,7 +333,7 @@ class Signal:
         diags: list[Diagnostic] = []
         _TRACES.append(diags)
         try:
-            out = self.fn(*args)
+            out = self._run_fn(args)
         except WeirError as e:  # a fatal error (e.g. `if series:`) still reports earlier ones
             diags.extend(e.diagnostics)
             return None, diags
@@ -362,6 +369,10 @@ class Signal:
                                     ["fix the return annotation, or convert the result "
                                      "(divide by a reference level to get a ratio)"]))
         return out, diags
+
+    def _run_fn(self, args):
+        """Call the user's function on symbolic inputs (a hook for `Strategy`)."""
+        return self.fn(*args)
 
     def _check_outputs(self, out: dict, ret_ty, ret_loc, diags):
         """Several outputs: ``return {"z": z, "entry": z > 2}``."""

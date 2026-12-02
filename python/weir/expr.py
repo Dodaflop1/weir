@@ -30,7 +30,7 @@ def report(diag: Diagnostic) -> None:
 class Expr:
     """A symbolic time series. Build these with operators and weir functions."""
 
-    __slots__ = ("op", "args", "params", "ty", "loc", "scan")
+    __slots__ = ("op", "args", "params", "ty", "loc", "scan", "out_types")
     __array_priority__ = 1000  # make numpy scalars defer to our operators
     __hash__ = object.__hash__
 
@@ -44,6 +44,7 @@ class Expr:
         # then the captures, the state-free values the step reads, computed
         # outside the scan every tick.
         self.scan = None
+        self.out_types = None  # only on multi-output ops (MULTI_OUT): the unit of each output
 
     def __repr__(self) -> str:
         return f"<weir series {self.op} : {self.ty.name}>"

@@ -201,6 +201,12 @@ that `scan` returns everywhere else.""",
 Ratio or Bool), so the compiler can check how the inputs are combined.""",
     "W0403": """The returned series does not have the declared unit.""",
     "W0404": """A signal was called with an argument of the wrong unit.""",
+    "W0405": """Invalid strategy or orders.
+
+A `@strategy` takes `open`, `high`, `low` and `close` inputs (all `Price`) and
+returns `Orders(...)`. `entry` is a ratio (+1 long, -1 short, 0 nothing), `exit`
+is a condition, and `stop` / `target` are prices or `from_entry(r)` with a
+ratio `r`. `risk()` sizing needs a stop.""",
 }
 
 
