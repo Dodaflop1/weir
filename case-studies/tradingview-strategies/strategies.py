@@ -37,9 +37,9 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", "python"))
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-from weir import (Costs, Orders, Price, Ratio, Volume, contracts, ema, ffill, fillna, from_entry, lag,  # noqa: E402
-                  maximum, notional, percent_of_equity, rolling_max, rolling_mean, rolling_sum, scan, signal,
-                  strategy, where)
+from weir import (Costs, Orders, Price, Ratio, Time, Volume, contracts, ema, ffill, fillna, from_entry,  # noqa: E402
+                  lag, local_date, maximum, notional, percent_of_equity, rolling_max, rolling_mean, rolling_sum, scan,
+                  signal, strategy, weekday, where)
 
 NAN = float("nan")
 
@@ -258,15 +258,26 @@ def run_momentum(df, **kw):
 
 # =============================================================================
 # 4. TASC 2026.03 One Percent A Week (PineCodersTASC) - TQQQ
-#    Calendar rules only: Python (Weir has no timestamps yet - roadmap issue #3)
+#    The calendar is a Weir signal (#3); the orders still run in a Python loop
+#    until resting limits and session closes land (#3 phase 3, #14 phase 5)
 # =============================================================================
+@signal
+def tasc_calendar(t: Time) -> {"first": Ratio, "weekday": Ratio}:
+    """1 on the first bar of each New York day (and on the very first bar), and
+    the New York weekday (0 = Monday)."""
+    ny = "America/New_York"
+    d = local_date(t, ny)
+    return {"first": fillna(where(d != lag(d, 1), 1.0, 0.0), 1.0), "weekday": weekday(t, ny)}
+
+
 def run_tasc(df, *, slip=0.0, capital=1_000.0):
     o, h, l, cl = (df[k].to_numpy(dtype=float) for k in ("open", "high", "low", "close"))
-    ny = df.index.tz_convert("America/New_York")
-    day = ny.normalize()
-    first = np.r_[True, day[1:] != day[:-1]]
+    cal = tasc_calendar.backtest(df)
+    first, dow = cal["first"].to_numpy() == 1.0, cal["weekday"].to_numpy()
+    # Python: "the last bar of the day" means the *next* bar starts a new day. That reads
+    # the future, so Weir rejects it; its clock-based form (bar end >= session close) is #3 phase 3.
+    day = df.index.tz_convert("America/New_York").normalize()
     last = np.r_[day[1:] != day[:-1], True]
-    dow = ny.dayofweek.to_numpy()
     n = len(cl)
     cash, qty, avg, eq, trades = capital, 0.0, NAN, np.empty(n), []
     entry_limit = None          # resting limit buy

@@ -137,6 +137,8 @@ One broken value never causes a cascade of follow-on errors. `weir explain W0102
 | W0201/2 | adding or comparing different units (price + volume, price vs price²) |
 | W0203 | `log`/`exp` of a quantity with a unit (e.g. `log(close)` instead of a log return) |
 | W0204 | a `scan` step that changes the state's unit |
+| W0205 | meaningless timestamp arithmetic (`t + t`, `t * 2`, `rolling_mean(t, 5)`, or a bare `t + 300` instead of `t + minutes(5)`) |
+| W0206 | a calendar field on something other than the timestamp input, or an unknown time zone |
 | W0301 | non-integer, non-constant or too-small windows and lags |
 | W0302 | using a condition as a number, or a number as a condition |
 | W0304 | Python `if`/`and`/`or` on a series (use `where`, `&`, `|`, `~`) |
@@ -285,7 +287,8 @@ repos:
 
 | Category | Functions |
 |---|---|
-| Time | `lag`, `diff`, `pct_change`, `log_return`, `ffill`, `fillna`, `isnan` |
+| Lags and gaps | `lag`, `diff`, `pct_change`, `log_return`, `ffill`, `fillna`, `isnan` |
+| Timestamps | an input annotated `Time` (the index, or a column of that name); `t - lag(t, 1)` is a `Duration`; `seconds`, `minutes`, `hours`, `days`; calendar fields `year`, `month`, `day_of_month`, `weekday`, `hour`, `minute`, `minute_of_day`, `local_date` with an IANA `tz=` (see below) |
 | Rolling (window `n`) | `rolling_sum/mean/var/std/min/max`, `zscore`, `rolling_vwap` |
 | Recursive and cumulative | `ema`, `cumsum`, `cummax`, `cummin`, `expanding_mean`, `expanding_std`, `vwap` |
 | Recursive state | `scan(init, step, unit=...)`: latches, trend states, trailing stops, counters (see below) |
@@ -296,6 +299,31 @@ repos:
 | Several outputs | `return {"z": z, "entry": z < -2}`: `backtest` returns a DataFrame and `update` a dict; work shared between outputs is computed once. Annotate with `-> {"z": Ratio, "entry": Bool}` to have the units checked |
 | Strategies | `@strategy` returning `Orders(entry=, exit=, stop=, target=, when_in_position=, frozen=)`; sizing `units`, `contracts`, `notional`, `percent_of_equity`, `risk`; `Costs(...)`; `from_entry(r)` (see below) |
 | Evaluation (may look ahead) | `weir.research.forward_returns`, `weir.research.information_coefficient`, `weir.research.stats`, `weir.research.random_entry_control` (does a strategy's timing beat random entries with the same exits and costs?) |
+
+## Timestamps and calendar rules
+
+Annotate an input `Time` and Weir reads it from the DataFrame's index (or a column of that name); in live trading, pass it to `update`. Timestamps must be strictly increasing, and an out-of-order tick is rejected before it touches any state.
+
+```python
+from weir import Time, Price, Ratio, Bool, signal, lag, fillna, where, local_date, weekday, minutes
+
+@signal
+def session(t: Time, close: Price) -> {"new_day": Ratio, "monday": Bool, "gap": Bool}:
+    ny = "America/New_York"
+    d = local_date(t, ny)
+    return {
+        "new_day": fillna(where(d != lag(d, 1), 1.0, 0.0), 1.0),  # first bar of each New York day
+        "monday": weekday(t, ny) == 0,
+        "gap": t - lag(t, 1) > minutes(5),                        # a missing bar
+    }
+
+session.backtest(df)                     # t comes from df.index
+session.live().update(t=ts, close=101.5)
+```
+
+- **Calendar fields use real time zones.** They follow daylight saving time through `zoneinfo`, and both engines and the live path agree bit for bit, including on the DST transitions of 20 test zones.
+- **Time has its own type.** `t - t` is a `Duration`, `t + minutes(5)` is a `Time`, and `t + t`, `t * 2` or a bare `t + 300` are compile errors (W0205).
+- **Not yet:** time-based windows (`rolling_mean(x, "5min")`) and session open/close are the next phases of [#3](docs/design/0003-timestamps.md).
 
 ## Recursive state: `scan`
 
@@ -363,7 +391,7 @@ Weir v0.1 is a working core, not a finished product. The priorities below come f
 - [ ] **Order and position layer** with TradingView-compatible fills ([#14](https://github.com/Dodaflop1/weir/issues/14), [design](docs/design/0014-order-layer.md)): stops, targets, sizing and costs, with live order intents guaranteed to replay the backtest's trades. `@strategy` is in, on both engines, and runs three of the four case-study strategies; TASC follows timestamps (#3). Every case study needed a hand-written simulator, and that's where the real backtest/live gaps came from.
 
 **Soon**
-- [ ] **Timestamps and session logic** ([#3](https://github.com/Dodaflop1/weir/issues/3)): opening-range and weekly strategies.
+- [ ] **Timestamps and session logic** ([#3](https://github.com/Dodaflop1/weir/issues/3), [design](docs/design/0003-timestamps.md)): the `Time` type and time-zone-aware calendar fields are in, and TASC's day and weekday rules are now a Weir signal. Next: time windows (`rolling_mean(x, "5min")`), then session open/close for opening-range and weekly strategies.
 
 **Later**
 - [ ] **JIT compilation** with Cranelift ([#1](https://github.com/Dodaflop1/weir/issues/1)): backtests are already ~1.5× pandas and live updates ~30 ns, so speed is the least-felt limitation.

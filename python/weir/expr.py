@@ -9,10 +9,11 @@ signal at once, each pointing at the exact source that caused it.
 
 from __future__ import annotations
 
+import math
 import numbers
 
 from .diagnostics import Diagnostic, Loc, WeirError, caller_loc
-from .units import ERROR, Bool, Ratio, Type
+from .units import ERROR, Bool, Duration, Ratio, Time, Type
 
 # ---------------------------------------------------------------------------
 # Trace context: collects diagnostics while a signal is being compiled.
@@ -298,13 +299,45 @@ def _lift_pair(a, b, loc, literal_adopts_unit: bool):
     if isinstance(a, Expr) and isinstance(b, Expr):
         return a, b
     if isinstance(a, Expr):
-        ty = a.ty if (literal_adopts_unit and a.ty.is_num) else Ratio
-        return a, _const(b, ty, loc)
+        return a, _const(b, _literal_type(a.ty, b, literal_adopts_unit, loc), loc)
     if isinstance(b, Expr):
-        ty = b.ty if (literal_adopts_unit and b.ty.is_num) else Ratio
-        return _const(a, ty, loc), b
+        return _const(a, _literal_type(b.ty, a, literal_adopts_unit, loc), loc), b
     # two bare numbers, e.g. where(cond, 1.0, -1.0): dimensionless constants
     return _const(a, Ratio, loc), _const(b, Ratio, loc)
+
+
+def _literal_type(other: Type, value, adopts: bool, loc) -> Type:
+    """The unit a bare number takes next to a series of unit ``other``."""
+    if not adopts or not _is_number(value):
+        return Ratio
+    if other.is_time:  # only a NaN may stand for a timestamp (e.g. the default branch of `where`)
+        return Time if math.isnan(value) else Ratio
+    if other.has_time and not math.isnan(value):
+        report(Diagnostic("W0205", f"a bare number next to a `{other.name}` is ambiguous", loc,
+                          f"{value!r} of what?", ["write the unit: `minutes(5)`, `seconds(30)`, `hours(1)`, `days(1)`"]))
+        return ERROR
+    return other if other.is_num else Ratio
+
+
+def _time_binary(op: str, a: Expr, b: Expr, loc) -> Expr:
+    """Instants subtract to durations, shift by durations, and compare; nothing else."""
+    ta, tb = a.ty, b.ty
+    if op == "sub" and ta.is_time and tb.is_time:
+        return Expr("sub", (a, b), (), Duration, loc)
+    if op == "sub" and ta.is_time and tb == Duration:
+        return Expr("sub", (a, b), (), Time, loc)
+    if op == "add" and {ta.name, tb.name} == {"time", "duration"}:
+        return Expr("add", (a, b), (), Time, loc)
+    if (op in _COMPARE or op in ("min2", "max2")) and ta.is_time and tb.is_time:
+        return Expr(op, (a, b), (), Bool if op in _COMPARE else Time, loc)
+    sym = _SYMBOL.get(op, op)
+    hints = {"add": ["two instants cannot be added; add a duration: `t + minutes(30)`"],
+             "sub": ["`t - lag(t, 1)` is the elapsed time (a duration); `t - minutes(5)` is an instant"]}
+    report(Diagnostic("W0205", f"cannot use `{sym}` on `{ta.name}` and `{tb.name}`", loc,
+                      f"left is {ta.name}, right is {tb.name}",
+                      hints.get(op, ["timestamps can only be subtracted, shifted by a duration and compared; "
+                                     "use calendar fields such as `hour(t, tz)` for arithmetic"])))
+    return _poison(loc)
 
 
 def _unit_hint(a: Type, b: Type, compare: bool = False) -> list[str]:
@@ -327,6 +360,8 @@ def _binary(op: str, a, b, loc) -> Expr:
     if a is None or b is None or a.ty.is_error or b.ty.is_error:
         return _poison(loc)
     sym = _SYMBOL.get(op, op)
+    if a.ty.is_time or b.ty.is_time:
+        return _time_binary(op, a, b, loc)
     if a.ty.is_bool or b.ty.is_bool:
         side = "left" if a.ty.is_bool else "right"
         report(Diagnostic("W0302", f"cannot use a boolean series with `{sym}`", loc,
@@ -373,8 +408,13 @@ def _logic(op: str, a, b, loc) -> Expr:
     return Expr(op, (a, b), (), Bool, loc)
 
 
-def _need_series(x, fname, loc) -> Expr | None:
+def _need_series(x, fname, loc, allow_time=False) -> Expr | None:
     if isinstance(x, Expr):
+        if x.ty.is_time and not allow_time:
+            report(Diagnostic("W0205", f"`{fname}` cannot take a timestamp", loc, "this is a time",
+                              ["use the elapsed time `t - lag(t, 1)` (a duration), or a calendar field "
+                               "such as `hour(t, tz)`"]))
+            return None
         return None if x.ty.is_error else x
     if _is_number(x):
         return _const(x, Ratio, loc)
@@ -465,7 +505,7 @@ def _full_sample(x: Expr, name: str, alt: str) -> Expr:
 
 
 def _lag(x, k, loc, fname) -> Expr:
-    x = _need_series(x, fname, loc)
+    x = _need_series(x, fname, loc, allow_time=fname == "lag")
     if x is None:
         return _poison(loc)
     if isinstance(k, numbers.Integral) and not isinstance(k, bool) and k < 0:
@@ -592,7 +632,7 @@ def ema(x, span) -> Expr:
 
 
 def _stateful_unary(op, fname, x, loc, out=None) -> Expr:
-    x = _need_series(x, fname, loc)
+    x = _need_series(x, fname, loc, allow_time=op == "ffill")
     if x is None:
         return _poison(loc)
     if x.ty.is_bool:
@@ -636,7 +676,7 @@ def bfill(x) -> Expr:
 
 def isnan(x) -> Expr:
     loc = caller_loc()
-    x = _need_series(x, "isnan", loc)
+    x = _need_series(x, "isnan", loc, allow_time=True)
     if x is None:
         return _poison(loc)
     return Expr("isnan", (x,), (), Bool, loc)
@@ -697,6 +737,109 @@ def rolling_vwap(price, volume, n: int) -> Expr:
     loc = caller_loc()
     return _binary("div", _rolling("rsum", _binary("mul", price, volume, loc), n, loc),
                    _rolling("rsum", volume, n, loc), loc)
+
+
+# ---------------------------------------------------------------------------
+# Time (#3): durations and calendar fields
+# ---------------------------------------------------------------------------
+US = {"us": 1, "ms": 1_000, "s": 1_000_000, "min": 60_000_000, "h": 3_600_000_000, "d": 86_400_000_000}
+
+
+def _duration(n, unit, fname) -> Expr:
+    loc = caller_loc()
+    if not _is_number(n):
+        report(Diagnostic("W0301", f"`{fname}` needs a constant number", loc, "not a number", []))
+        return _poison(loc)
+    return Expr("const", (), (float(round(float(n) * US[unit])),), Duration, loc)
+
+
+def microseconds(n) -> Expr:
+    return _duration(n, "us", "microseconds")
+
+
+def milliseconds(n) -> Expr:
+    return _duration(n, "ms", "milliseconds")
+
+
+def seconds(n) -> Expr:
+    """A duration constant, for timestamp arithmetic: ``t - lag(t, 1) > seconds(30)``."""
+    return _duration(n, "s", "seconds")
+
+
+def minutes(n) -> Expr:
+    return _duration(n, "min", "minutes")
+
+
+def hours(n) -> Expr:
+    return _duration(n, "h", "hours")
+
+
+def days(n) -> Expr:
+    return _duration(n, "d", "days")
+
+
+# Calendar fields are computed from the timestamp *input* in Python (see
+# weir.clock), and reach the engines as extra input columns. The timezone
+# is a string, so it lives in this table and the node keeps its index.
+CALENDAR_FIELDS = ("year", "month", "day_of_month", "weekday", "hour", "minute", "minute_of_day", "local_date")
+TIMEZONES: list[str] = []
+
+
+def _calendar(field, t, tz) -> Expr:
+    loc = caller_loc()
+    from .clock import check_timezone
+    if not isinstance(t, Expr) or t.ty.is_error:
+        if not isinstance(t, Expr):
+            report(Diagnostic("W0206", f"`{field}` needs the timestamp input", loc, "not a series",
+                              ["declare an input `t: Time` and pass it: `" + field + "(t, tz)`"]))
+        return _poison(loc)
+    if not t.ty.is_time or t.op != "input":
+        what = "a timestamp computed from the input" if t.ty.is_time else f"a {t.ty.name} series"
+        report(Diagnostic("W0206", f"`{field}` needs the timestamp input itself, not {what}", loc, "here",
+                          [f"pass the `Time` input directly; for an earlier bar write `lag({field}(t, tz), k)`"]))
+        return _poison(loc)
+    problem = check_timezone(tz)
+    if problem:
+        report(Diagnostic("W0206", problem, loc, "time zone", ['use an IANA name such as "America/New_York" or "UTC"']))
+        return _poison(loc)
+    if tz not in TIMEZONES:
+        TIMEZONES.append(tz)
+    return Expr("cal", (t,), (float(CALENDAR_FIELDS.index(field)), float(TIMEZONES.index(tz))), Ratio, loc)
+
+
+def year(t, tz="UTC") -> Expr:
+    """Calendar fields of the timestamp in a time zone (IANA name), as ratios.
+    ``weekday`` is 0 for Monday; ``local_date`` counts days since 1970-01-01
+    in that zone, so it changes exactly at local midnight."""
+    return _calendar("year", t, tz)
+
+
+def month(t, tz="UTC") -> Expr:
+    return _calendar("month", t, tz)
+
+
+def day_of_month(t, tz="UTC") -> Expr:
+    return _calendar("day_of_month", t, tz)
+
+
+def weekday(t, tz="UTC") -> Expr:
+    return _calendar("weekday", t, tz)
+
+
+def hour(t, tz="UTC") -> Expr:
+    return _calendar("hour", t, tz)
+
+
+def minute(t, tz="UTC") -> Expr:
+    return _calendar("minute", t, tz)
+
+
+def minute_of_day(t, tz="UTC") -> Expr:
+    return _calendar("minute_of_day", t, tz)
+
+
+def local_date(t, tz="UTC") -> Expr:
+    return _calendar("local_date", t, tz)
 
 
 # ---------------------------------------------------------------------------

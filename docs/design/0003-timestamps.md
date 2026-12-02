@@ -1,6 +1,6 @@
 # Design: timestamps, time windows and calendar rules (#3)
 
-Status: **proposal**, waiting for review. Nothing here is implemented yet.
+Status: **approved**. Phase 1 (the `Time` type, validation and calendar fields) is implemented; phases 2 and 3 are next.
 
 ## 1. Problem
 

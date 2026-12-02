@@ -381,4 +381,5 @@ class LiveStrategy(LiveSignal):
     def warmup(self, data=None, **cols) -> Result:
         """Feed history bar by bar; returns the same ``Result`` a backtest would."""
         arrays, index = self.signal._columns(data, cols)
+        self._check_history(arrays)
         return Result(self.signal._shape(self._stream.feed(arrays), index), self.signal)
