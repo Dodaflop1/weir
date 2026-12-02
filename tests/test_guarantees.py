@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 
 import weir  # noqa: E402
 from weir import Ratio  # noqa: E402
-from weir.compiler import Signal  # noqa: E402
+from weir.compiler import Signal, _walk  # noqa: E402
 
 N_PROGRAMS = int(os.environ.get("WEIR_PROPTEST_N", "300"))
 HAS_RUST = weir.engine() == "rust"
@@ -34,7 +34,9 @@ def gen_num(rng: random.Random, leaves, d: int):
             return rng.choice([0.0, 1.0, -2.5, 0.5]) * rng.choice(leaves) + rng.choice([0.0, 1.0])
         return rng.choice(leaves)
     x = lambda: gen_num(rng, leaves, d - 1)  # noqa: E731
-    k = rng.randrange(28)
+    k = rng.randrange(30)
+    if k >= 27:
+        return gen_scan(rng, leaves, d - 1)
     if k == 0:
         return x() + x()
     if k == 1:
@@ -112,6 +114,25 @@ def gen_bool(rng, leaves, d):
     return x() != x()
 
 
+INITS = [0.0, 1.0, -2.5, float("nan")]
+
+
+def gen_scan(rng, leaves, d):
+    """Recursive state. The step is itself a random program over the state and
+    the outer leaves, so bodies contain stateful ops, captures and nested scans."""
+    k = rng.randrange(3)
+    if k == 0:  # one numeric state variable
+        return weir.scan(rng.choice(INITS), lambda s: gen_num(rng, leaves + [s], d))
+    if k == 1:  # two state variables
+        p, q = weir.scan((rng.choice(INITS), rng.choice(INITS)),
+                         lambda s, t: (gen_num(rng, leaves + [s, t], d), gen_num(rng, leaves + [t], d)))
+        return rng.choice([p, q, p - q])
+    # a boolean latch: set on one condition, reset on another
+    z = weir.scan(rng.random() < 0.5, lambda z: weir.where(gen_bool(rng, leaves, d), True,
+                                                           weir.where(gen_bool(rng, leaves, d), False, z)))
+    return weir.where(z, gen_num(rng, leaves, d), gen_num(rng, leaves, d))
+
+
 def random_signal(seed: int) -> Signal:
     def prog(a: Ratio, b: Ratio, c: Ratio):
         rng = random.Random(seed)
@@ -180,7 +201,7 @@ class Guarantees(unittest.TestCase):
         checked = 0
         for seed in range(N_PROGRAMS):
             sig = random_signal(seed)
-            if any(n.op in TRANSCENDENTAL for n in sig.ir.nodes):
+            if any(n.op in TRANSCENDENTAL for n in sig.ir.walk()):
                 continue
             a, b, c = random_data(seed + 20_000)
             py = sig.backtest(a=a, b=b, c=c, engine="python")
@@ -189,6 +210,20 @@ class Guarantees(unittest.TestCase):
                 self.assertTrue(same(py, rs), f"\n{sig.explain()}")
             checked += 1
         self.assertGreater(checked, N_PROGRAMS // 2)
+
+    def test_generator_covers_scans(self):
+        """The property tests above only mean something for `scan` if many
+        random programs contain one, some with several variables or nested."""
+        with_scan = multi = nested = 0
+        for seed in range(N_PROGRAMS):
+            ir = random_signal(seed).ir
+            outer = [n for n in ir.nodes if n.op == "scan"]
+            with_scan += bool(outer)
+            multi += any(n.body.n_state > 1 for n in ir.walk() if n.op == "scan")
+            nested += any(m.op == "scan" for n in outer for m in _walk(n.body.nodes))
+        self.assertGreater(with_scan, N_PROGRAMS // 5)
+        self.assertGreater(multi, N_PROGRAMS // 20)
+        self.assertGreater(nested, N_PROGRAMS // 50)
 
 
 if __name__ == "__main__":

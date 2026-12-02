@@ -17,8 +17,9 @@ exit orders become active the bar after they are placed, gaps fill at the
 open, and when a bar touches both stop and target the path is assumed to go
 to whichever extreme is nearer the open first.
 
-Pieces Weir cannot express yet (recursive state such as latches, and calendar
-logic) run in small Python loops and are marked as such.
+Pieces Weir cannot express yet (calendar logic, and arrays of past trades)
+run in small Python loops and are marked as such. Recursive state such as
+EWO's oversold latch is a Weir `scan`.
 """
 
 import math
@@ -34,7 +35,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 from weir import (Notional, Price, Ratio, Volume, ema, ffill, fillna, lag, maximum, rolling_max,  # noqa: E402
-                  rolling_mean, rolling_sum, signal, where)
+                  rolling_mean, rolling_sum, scan, signal, where)
 
 NAN = float("nan")
 
@@ -191,12 +192,13 @@ def run_atr_trend(df, *, slip=2.0, comm=0.0004, capital=10_000.0):
 # 2. EWO, RSI advanced Signals Strategy - Exhaustion Filter (Pridarasx)
 # =============================================================================
 @signal
-def ewo_parts(high: Price, low: Price, close: Price, volume: Volume) -> Ratio:
-    """Weir has single-output signals, so four conditions are packed into bits:
-    1 = buy core (RSI crosses up 40, MFI > 30, EWO rising, volume OK)
-    2 = close breaks the prior 10-bar high
-    4 = RSI < 30 (sets the 'oversold zone' latch)
-    8 = raw sell (RSI crosses down 60, MFI < 70, EWO falling, volume OK)"""
+def ewo_signal(high: Price, low: Price, close: Price, volume: Volume) -> Ratio:
+    """+1 = go long, -1 = go short, 0 = no new signal this bar.
+
+    Buy: RSI crosses up 40, MFI > 30, EWO rising, volume OK, and either the
+    close breaks the prior 10-bar high or the 'oversold zone' latch is set
+    (armed by RSI < 30, disarmed when a buy fires). Sell: RSI crosses down 60,
+    MFI < 70, EWO falling, volume OK. Only one signal per leg."""
     hl2 = (high + low) / 2.0
     ewo = rolling_mean(hl2, 5) - rolling_mean(hl2, 34)
     move = close - lag(close, 1)
@@ -215,27 +217,29 @@ def ewo_parts(high: Price, low: Price, close: Price, volume: Volume) -> Ratio:
     buy_core = cross_up & (mfi > 30.0) & ewo_up & vol_ok
     breakout = close > lag(rolling_max(high, 10), 1)
     sell = cross_dn & (mfi < 70.0) & ewo_dn & vol_ok
-    return (flag(buy_core) + 2.0 * flag(breakout) + 4.0 * flag(rsi < 30.0) + 8.0 * flag(sell))
+    oversold = rsi < 30.0
+
+    # The latch and the one-signal-per-leg rule are recursive state: a scan.
+    # State: the latch, the side of the last signal, and this bar's action.
+    def step(zone, last, _action):
+        zone = zone | oversold
+        buy = buy_core & (breakout | zone)
+        zone = zone & ~buy                    # a buy uses up the latch
+        go_long = buy & (last != 1.0)
+        last = where(go_long, 1.0, last)
+        go_short = sell & (last != -1.0)      # a sell on the same bar wins
+        last = where(go_short, -1.0, last)
+        return zone, last, where(go_short, -1.0, where(go_long, 1.0, 0.0))
+
+    _zone, _last, action = scan((False, 0.0, 0.0), step)
+    return fillna(action, 0.0)  # NaN while the indicators warm up
 
 
 def run_ewo(df, *, slip=0.0, capital=10_000.0):
     c = cols(df, "open", "high", "low", "close", "volume")
     o, cl = c["open"], c["close"]
-    bits = ewo_parts.backtest(high=c["high"], low=c["low"], close=cl, volume=c["volume"])
+    desired = ewo_signal.backtest(high=c["high"], low=c["low"], close=cl, volume=c["volume"])
     n = len(cl)
-    # --- Python: the oversold latch and one-signal-per-leg rule are recursive state ---
-    zone, last, desired = False, 0, np.zeros(n)
-    for i in range(n):
-        b = 0 if bits[i] != bits[i] else int(bits[i])
-        if b & 4:
-            zone = True
-        raw_buy = bool(b & 1) and (bool(b & 2) or zone)
-        if raw_buy:
-            zone = False
-        if raw_buy and last != 1:
-            desired[i], last = 1, 1
-        if (b & 8) and last != -1:
-            desired[i], last = -1, -1
     # --- trading: always-in reversal, fills at next open, fixed $capital notional ---
     cash, pos, avg, pending, eq, trades = capital, 0.0, NAN, 0, np.empty(n), []
     for i in range(n):
@@ -436,10 +440,10 @@ def main():
 
     print("\nWEIR CHECKS")
     for name, sig, df, need in [("atr_trend", atr_trend, btc, ("high", "low", "close")),
-                                ("ewo_parts", ewo_parts, spy, ("high", "low", "close", "volume")),
+                                ("ewo_signal", ewo_signal, spy, ("high", "low", "close", "volume")),
                                 ("momentum_sequence", momentum_sequence, nq1h, ("open", "high", "low", "close"))]:
         ok = parity(sig, **cols(df, *need))
-        print(f"   {name}: compiled ({len(sig.ir.nodes)} nodes, no lookahead), live == backtest bit for bit: {ok}")
+        print(f"   {name}: compiled ({sum(1 for _ in sig.ir.walk())} nodes, no lookahead), live == backtest bit for bit: {ok}")
     return out
 
 

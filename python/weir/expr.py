@@ -30,7 +30,7 @@ def report(diag: Diagnostic) -> None:
 class Expr:
     """A symbolic time series. Build these with operators and weir functions."""
 
-    __slots__ = ("op", "args", "params", "ty", "loc")
+    __slots__ = ("op", "args", "params", "ty", "loc", "scan")
     __array_priority__ = 1000  # make numpy scalars defer to our operators
     __hash__ = object.__hash__
 
@@ -40,6 +40,10 @@ class Expr:
         self.params = params
         self.ty = ty
         self.loc = loc
+        # Only on `scan` nodes: (state placeholders, step outputs). `args` are
+        # then the captures, the state-free values the step reads, computed
+        # outside the scan every tick.
+        self.scan = None
 
     def __repr__(self) -> str:
         return f"<weir series {self.op} : {self.ty.name}>"
@@ -692,3 +696,152 @@ def rolling_vwap(price, volume, n: int) -> Expr:
     loc = caller_loc()
     return _binary("div", _rolling("rsum", _binary("mul", price, volume, loc), n, loc),
                    _rolling("rsum", volume, n, loc), loc)
+
+
+# ---------------------------------------------------------------------------
+# Recursive state
+# ---------------------------------------------------------------------------
+def _scan_error(loc, message, label, help_) -> Diagnostic:
+    return Diagnostic("W0305", message, loc, label, help_)
+
+
+def _captures(outputs, states) -> tuple:
+    """Split the step's graph: nodes that depend on the state form the loop
+    body; the state-free nodes they read are captures. Constants are never
+    captured (they are copied into the body), so a NaN literal in the step
+    cannot freeze the scan."""
+    phs = {id(s) for s in states}
+    dep: dict[int, bool] = {}
+    stack = [(o, False) for o in outputs]
+    while stack:
+        e, ready = stack.pop()
+        if id(e) in dep:
+            continue
+        if not ready:
+            stack.append((e, True))
+            stack.extend((a, False) for a in e.args if id(a) not in dep)
+            continue
+        dep[id(e)] = id(e) in phs or any(dep[id(a)] for a in e.args)
+    caps, seen = [], set()
+
+    def take(e):
+        if not dep[id(e)] and e.op != "const" and id(e) not in seen:
+            seen.add(id(e))
+            caps.append(e)
+
+    seen_dep = set()
+    stack = list(outputs)
+    for o in outputs:
+        take(o)
+    while stack:
+        e = stack.pop()
+        if not dep[id(e)] or id(e) in seen_dep:
+            continue
+        seen_dep.add(id(e))
+        for a in e.args:
+            take(a)
+            stack.append(a)
+    return tuple(caps)
+
+
+def scan(init, step, *, unit=None):
+    """Recursive state: a value that depends on its own previous value.
+
+    ``s[t] = step(s[t-1])`` with ``s[-1] = init``; returns ``s``. The step can
+    read any series in the signal, so this expresses latches, trend states and
+    trailing stops::
+
+        zone = scan(False, lambda z: where(rsi < 30, True, where(buy, False, z)))
+        stop = scan(0.0, lambda prev: maximum(prev, close - 3 * atr), unit=Price)
+
+    For several state variables pass a tuple: ``init=(a0, b0)``; the step then
+    takes and returns one value per variable, and ``scan`` returns a tuple.
+
+    * ``unit`` is the state's unit (a tuple for several variables). It defaults
+      to ``Bool`` for a ``True``/``False`` initial value and ``Ratio`` otherwise.
+    * The step runs once, at compile time, on symbolic values. Anything in it
+      that does not depend on the state is computed outside the scan, every tick.
+    * If any of those state-free inputs is NaN on a tick (e.g. during warm-up),
+      the scan outputs NaN and keeps its state, like ``ema`` and ``cumsum``.
+    * O(1) work and state per tick, and causal by construction: the step only
+      ever sees the previous state and current values.
+    """
+    loc = caller_loc()
+    multi = isinstance(init, tuple)
+    inits = init if multi else (init,)
+    if not inits:
+        report(_scan_error(loc, "`scan` needs at least one state variable", "empty initial value",
+                           ["pass an initial value, e.g. `scan(0.0, step)`"]))
+        return _poison(loc)
+    units = unit if isinstance(unit, tuple) else (unit,) * len(inits)
+    poison = (lambda: tuple(_poison(loc) for _ in inits) if multi else _poison(loc))
+    if len(units) != len(inits):
+        report(_scan_error(loc, f"`scan` has {len(inits)} state variables but {len(units)} units", "unit=",
+                           ["give one unit per state variable, e.g. `unit=(Price, Ratio)`"]))
+        return poison()
+    if not callable(step):
+        report(_scan_error(loc, "the second argument of `scan` must be a step function", "not callable",
+                           ["e.g. `scan(0.0, lambda prev: prev + 1)`"]))
+        return poison()
+
+    values, types = [], []
+    for v, u in zip(inits, units):
+        if isinstance(v, Expr) or not (_is_number(v) or isinstance(v, bool)):
+            report(_scan_error(loc, "the initial value of `scan` must be a constant number or bool", "initial value",
+                               ["the state starts before any data arrives; to start from data, write the step "
+                                "so it picks the data on the first tick, e.g. "
+                                "`where(isnan(prev), close, ...)` with `init=float('nan')`"]))
+            return poison()
+        if u is not None and not isinstance(u, Type):
+            report(_scan_error(loc, f"`unit` must be a unit such as `Price`, found `{u!r}`", "unit=",
+                               ["one of Price, Volume, Notional, Ratio, Bool"]))
+            return poison()
+        ty = u if u is not None else (Bool if isinstance(v, bool) else Ratio)
+        if isinstance(v, bool) != ty.is_bool:
+            report(_scan_error(loc, f"initial value `{v!r}` does not match the state unit `{ty.name}`", "initial value",
+                               ["use `True`/`False` for a `Bool` state and a number otherwise"]))
+            return poison()
+        values.append(1.0 if v is True else 0.0 if v is False else float(v))
+        types.append(ty)
+
+    states = tuple(Expr("state", (), (float(j),), ty, loc) for j, ty in enumerate(types))
+    out = step(*states)
+    outs = out if isinstance(out, tuple) else (out,)
+    if len(outs) != len(states):
+        report(_scan_error(loc, f"the step of `scan` must return {len(states)} value{'s' if len(states) > 1 else ''}, "
+                                f"one per state variable, but returned {len(outs)}", "step",
+                           ["return a tuple with one new value per state variable"]))
+        return poison()
+    lifted = []
+    for j, (o, ty) in enumerate(zip(outs, types)):
+        if not isinstance(o, Expr):
+            if isinstance(o, bool) and ty.is_bool:
+                o = _const(o, Bool, loc)
+            elif _is_number(o) and ty.is_num:
+                o = _const(o, ty, loc)  # a bare number takes the state's unit, like `close - 1`
+            elif isinstance(o, bool) or _is_number(o):
+                got = "a bool" if isinstance(o, bool) else "a number"
+                report(Diagnostic("W0204", f"`scan` step returns {got} for a `{ty.name}` state", loc, "step",
+                                  ["return the same kind of value as the initial value"]))
+                return poison()
+            else:
+                _const(o, ty, loc)  # reports W0303 for an unsupported value
+                return poison()
+        if o.ty.is_error:
+            return poison()
+        if o.ty != ty:
+            which = f"state variable {j}" if len(types) > 1 else "the state"
+            hint = (f"pass `unit={o.ty.name.capitalize()}`" if o.ty.name in ("price", "volume", "notional", "ratio")
+                    else "pass the state's unit with `unit=`")
+            report(Diagnostic("W0204", f"`scan` step returns `{o.ty.name}` but {which} is `{ty.name}`",
+                              o.loc or loc, f"this is {o.ty.name}",
+                              [f"the state keeps one unit for its whole life; {hint} "
+                               "if that is the unit you meant (the default is ratio, or bool for True/False)"]))
+            return poison()
+        lifted.append(o)
+
+    outputs = tuple(lifted)
+    node = Expr("scan", _captures(outputs, states), tuple(values), types[0], loc)
+    node.scan = (states, outputs)
+    results = (node,) + tuple(Expr("slot", (node,), (float(j),), ty, loc) for j, ty in enumerate(types) if j > 0)
+    return results if multi else node

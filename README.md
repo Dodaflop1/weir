@@ -136,16 +136,18 @@ One broken value never causes a cascade of follow-on errors. `weir explain W0102
 | W0104 | `rolling(n, center=True)`: centred windows |
 | W0201/2 | adding or comparing different units (price + volume, price vs price²) |
 | W0203 | `log`/`exp` of a quantity with a unit (e.g. `log(close)` instead of a log return) |
+| W0204 | a `scan` step that changes the state's unit |
 | W0301 | non-integer, non-constant or too-small windows and lags |
 | W0302 | using a condition as a number, or a number as a condition |
 | W0304 | Python `if`/`and`/`or` on a series (use `where`, `&`, `|`, `~`) |
+| W0305 | misuse of `scan`: non-constant initial value, wrong number of state values, state used outside its step |
 | W040x | missing unit annotations, wrong return unit, calling a signal with the wrong units |
 
 ## Guarantees, and how they are tested
 
 | Guarantee | How it holds | How it is tested |
 |---|---|---|
-| **Backtest = live, bit for bit** | Every stateful operator is one `step(x) -> y` kernel. A backtest runs each kernel over its whole column; live runs every kernel once per tick. Each kernel sees identical inputs in identical order either way. | 300 random programs (median 11 nodes, up to 72) on random data with NaNs and ±inf: outputs compared bitwise across backtest, per-tick `update` and in-engine feeding. |
+| **Backtest = live, bit for bit** | Every stateful operator is one `step(x) -> y` kernel. A backtest runs each kernel over its whole column; live runs every kernel once per tick. Each kernel sees identical inputs in identical order either way. | 300 random programs (median 14 nodes, up to 181; 125 contain a `scan`, some with several state variables or nested) on random data with NaNs and ±inf: outputs compared bitwise across backtest, per-tick `update` and in-engine feeding. |
 | **No lookahead** | The language has no operator that can read the future; the ones that would are compile errors. | For every random program, the data after time *k* is replaced with noise and outputs before *k* must be bitwise unchanged. |
 | **Two independent implementations agree** | A readable pure-Python reference engine mirrors the Rust engine operation for operation. | Rust and Python must match bit for bit on every random program without `log`/`exp`/`pow` (libm may differ by an ulp there). Planted bugs as small as one rounding step are caught. |
 | **Matches pandas semantics** | Same window, warm-up, `ddof` and NaN conventions as `rolling(n)`, `ewm(span, adjust=False)`, `shift` etc. | Every operator against pandas on data with NaNs. |
@@ -216,11 +218,12 @@ live state: 87 floats (696 bytes), O(1) work per tick
 - **Rolling sum/mean**: Neumaier-compensated add/remove, plus an exact recompute each time the ring buffer wraps (amortised O(1)), so drift is bounded instead of growing with series length.
 - **Rolling variance/std**: Welford add/remove on values shifted by a pivot, re-centred at each wrap. This is the step that takes the error from pandas' 5e-3 to 9e-14 on high-priced, low-volatility series.
 - **Rolling min/max**: a monotonic deque, amortised O(1).
+- **`scan`**: the step's state-dependent part compiles to a small nested program (the loop body) with a feedback register per state variable; everything state-free is computed outside it. A recurrence can't be computed a column at a time, so both schedules run the body row by row through the same `tick`, which is why backtest and live still agree bit for bit.
 - **Units**: rational exponents over the base dimensions `price` and `volume`. `sqrt(rolling_var(close, n))` is a price again, `price * volume` is notional, and `price / price` is a ratio. Bare numbers take the unit of the other operand in `+ - < where` and are dimensionless in `* /`.
 
 **NaN semantics.** The rules are the same in both engines and match pandas defaults:
 - Windowed operators return NaN until they are full, and while any NaN is inside the window.
-- `cumsum`/`cummax`/`ema` return NaN at a NaN tick and leave their state unchanged.
+- `cumsum`/`cummax`/`ema` return NaN at a NaN tick and leave their state unchanged. `scan` does the same when any state-free value its step reads is NaN, so warm-up can't poison the state.
 - Comparisons involving NaN return NaN, not `False`, so `where` stays undefined during warm-up instead of silently choosing a branch.
 
 ## Where Weir sits
@@ -285,21 +288,53 @@ repos:
 | Time | `lag`, `diff`, `pct_change`, `log_return`, `ffill`, `fillna`, `isnan` |
 | Rolling (window `n`) | `rolling_sum/mean/var/std/min/max`, `zscore`, `rolling_vwap` |
 | Recursive and cumulative | `ema`, `cumsum`, `cummax`, `cummin`, `expanding_mean`, `expanding_std`, `vwap` |
+| Recursive state | `scan(init, step, unit=...)`: latches, trend states, trailing stops, counters (see below) |
 | Element-wise | `+ - * / ** abs`, `log`, `exp`, `sqrt`, `sign`, `minimum`, `maximum`, `clip`, `where` |
 | Logic | `> >= < <= == !=`, `&`, `|`, `~` |
 | pandas-style methods | `x.shift(k)`, `x.diff()`, `x.rolling(n).mean()`, `x.ewm(span=n).mean()`, `x.where(c)`, `x.ffill()` |
 | Composition | calling a `@signal` inside another inlines it, with its units checked |
 | Evaluation (may look ahead) | `weir.research.forward_returns`, `weir.research.information_coefficient` |
 
+## Recursive state: `scan`
+
+Some rules depend on their own previous value: a latch that stays set until something resets it, a trailing stop that only ratchets one way, a count of bars since an event. `scan(init, step)` expresses them. `step` receives the previous state and returns the new one:
+
+```python
+from weir import scan, where, maximum, minimum, lag
+
+@signal
+def oversold_latch(close: Price) -> Bool:
+    rsi = ...
+    return scan(False, lambda zone: where(rsi < 30, True, where(rsi > 50, False, zone)))
+
+@signal
+def trailing_stop(close: Price, atr: Price) -> Price:
+    up, down = close - 3 * atr, close + 3 * atr
+    def step(stop, trend):                       # two state variables
+        stop = where(trend > 0, maximum(stop, up), minimum(stop, down))
+        flip = where(trend > 0, close < stop, close > stop)
+        return where(flip, where(trend > 0, down, up), stop), where(flip, -trend, trend)
+    stop, trend = scan((0.0, 1.0), step, unit=(Price, Ratio))
+    return stop
+```
+
+- **It is still causal by construction.** The step only ever sees the previous state and current values, so lookahead inside it is a compile error like anywhere else.
+- **The unit is checked.** The state keeps one unit for life (`unit=`, defaulting to `Bool` for `True`/`False` and `Ratio` otherwise). A step that turns a price state into a ratio is error W0204.
+- **O(1) per tick.** `explain()` shows the loop body nested under the `scan` node.
+
+The [TradingView case study](case-studies/tradingview-strategies/) uses it for EWO's oversold latch, and [`ut_bot.py`](case-studies/tradingview-strategies/ut_bot.py) ports UT Bot's self-referencing ATR trailing stop, checked bar for bar against a transcription of the Pine script.
+
 ## Limitations and roadmap
 
 Weir v0.1 is a working core, not a finished product. The priorities below come from porting real strategies (the [TradingView case study](case-studies/tradingview-strategies/) and an audit of a forex bot). Weir's guarantees held every time, but the same missing pieces blocked strategy after strategy. Speed never did.
 
+**Done**
+- [x] **Recursive state**, `scan` ([#13](https://github.com/Dodaflop1/weir/issues/13)): latches, trend states and trailing stops (UT Bot). It was the most common blocker.
+
 **Next**
-- [ ] **Recursive state**, a `scan` / state-machine primitive ([#13](https://github.com/Dodaflop1/weir/issues/13)): latches, trend states and trailing stops (UT Bot) all need it, and it was the most common blocker.
+- [ ] **Order and position layer** with TradingView-compatible fills ([#14](https://github.com/Dodaflop1/weir/issues/14)): stops, targets, sizing and costs, with live order intents guaranteed to replay the backtest's trades. Every case study needed a hand-written simulator, and that's where the real backtest/live gaps came from.
 
 **Soon**
-- [ ] **Order and position layer** with TradingView-compatible fills ([#14](https://github.com/Dodaflop1/weir/issues/14)): stops, targets, sizing and costs, with live order intents guaranteed to replay the backtest's trades. Every case study needed a hand-written simulator, and that's where the real backtest/live gaps came from.
 - [ ] **Timestamps and session logic** ([#3](https://github.com/Dodaflop1/weir/issues/3)): opening-range and weekly strategies.
 - [ ] **Multiple outputs** per signal ([#5](https://github.com/Dodaflop1/weir/issues/5)).
 

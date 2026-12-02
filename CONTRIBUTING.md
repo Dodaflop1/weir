@@ -17,6 +17,7 @@
 
 1. **Front end** (`expr.py`): add the public function. Validate its inputs, decide its output unit, and `report()` a `Diagnostic` for misuse. Export it in `__init__.py`.
 2. **IR** (`compiler.py`): add the op name to `ARITY`, and to `STATELESS` or `_STATE`.
+   (`scan` is the one op with a nested program, its loop body; see `Body` in `compiler.py` and `Scan` in `program.rs`. An op that can run inside a scan body needs no extra work: bodies use the same row schedule.)
 3. **Reference kernel** (`engine_py.py`): write the clearest correct version. For a stateful op, write a class with `step(x) -> y`.
 4. **Rust kernel** (`kernels.rs` + `program.rs`): mirror the Python kernel **operation for operation**, in the same order. The test suite checks the two engines agree bit for bit.
 5. **Tests**: add a pandas comparison to `tests/test_kernels.py`, add the op to the random program generator in `tests/test_guarantees.py`, and add error-code tests to `tests/test_compiler.py`.
