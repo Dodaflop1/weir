@@ -172,6 +172,20 @@ A `scan` state keeps one unit for its whole life: the step receives the
 previous state and must return a value with the same unit. The state's unit
 comes from `unit=` (Bool for a True/False initial value, Ratio otherwise), so a
 trailing stop in price needs `scan(0.0, step, unit=Price)`.""",
+    "W0205": """Invalid arithmetic on a timestamp.
+
+A `Time` input is an instant, not a number. Only these make sense:
+time - time = duration, time +/- duration = time, and comparing two times.
+Adding two times, multiplying a time, or `rolling_mean(t, 5)` has no meaning.
+Write durations with `seconds(30)`, `minutes(5)`, `hours(1)` or `days(1)`: a
+bare `t + 300` is ambiguous (seconds? microseconds?) and is rejected.""",
+    "W0206": """Invalid calendar field.
+
+`weekday`, `hour`, `local_date` and the other calendar fields read the
+timestamp input directly (`weekday(t, "America/New_York")`), not an expression
+built from it, and take an IANA time zone name such as "Europe/London" or
+"UTC". Fixed offsets like "+02:00" ignore daylight saving time, so they are
+rejected.""",
     "W0301": """Invalid window or lag.
 
 Windows and lags must be whole-number constants known at compile time, so the

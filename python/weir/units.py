@@ -8,13 +8,18 @@ a price gives a dimensionless ``ratio``, and price * volume is ``notional``.
 Boolean series (the result of comparisons) are a separate kind, as is the
 internal ``error`` kind used to stop one mistake from producing a cascade of
 follow-on errors.
+
+Timestamps (#3) are the ``time`` kind: instants, in integer microseconds since
+the Unix epoch. Two instants can be subtracted (giving a ``duration``, the base
+dimension ``time``) and compared, but not added or scaled. A duration is an
+ordinary unit, so ``price / duration`` is a speed.
 """
 
 from __future__ import annotations
 
 from fractions import Fraction
 
-_BASE = ("price", "volume")
+_BASE = ("price", "volume", "time")
 
 
 class Type:
@@ -23,7 +28,7 @@ class Type:
     __slots__ = ("kind", "dims")
 
     def __init__(self, kind: str, dims: tuple = ()):
-        self.kind = kind  # "num" | "bool" | "error"
+        self.kind = kind  # "num" | "bool" | "time" | "error"
         self.dims = dims  # tuple of (base, Fraction) with non-zero exponents, sorted
 
     # --- constructors -----------------------------------------------------
@@ -43,6 +48,15 @@ class Type:
     @property
     def is_bool(self) -> bool:
         return self.kind == "bool"
+
+    @property
+    def is_time(self) -> bool:
+        return self.kind == "time"
+
+    @property
+    def has_time(self) -> bool:
+        """A duration, or any unit with a time dimension (e.g. price / duration)."""
+        return any(b == "time" for b, _ in self.dims)
 
     @property
     def is_error(self) -> bool:
@@ -108,6 +122,8 @@ Volume = Type.unit(volume=1)
 Notional = Type.unit(price=1, volume=1)
 Ratio = Type.unit()
 Bool = Type("bool")
+Time = Type("time")
+Duration = Type.unit(time=1)
 ERROR = Type("error")
 
 _NAMES = {
@@ -115,6 +131,8 @@ _NAMES = {
     Volume.dims: "volume",
     Notional.dims: "notional",
     Ratio.dims: "ratio",
+    Duration.dims: "duration",
 }
 
-ANNOTATION_TYPES = {"Price": Price, "Volume": Volume, "Notional": Notional, "Ratio": Ratio, "Bool": Bool}
+ANNOTATION_TYPES = {"Price": Price, "Volume": Volume, "Notional": Notional, "Ratio": Ratio, "Bool": Bool,
+                    "Time": Time, "Duration": Duration}

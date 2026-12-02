@@ -1,0 +1,110 @@
+"""Timestamps at the boundary (#3): conversion, validation and calendar fields.
+
+Inside the engines a timestamp is an integer number of microseconds since the
+Unix epoch, held in an ``f64`` (exact up to 2^53 us, i.e. until 2255), so both
+engines subtract and compare timestamps exactly. Time zones never reach the
+engines: calendar fields (``hour(t, tz)``, ``weekday(t, tz)``, ...) are computed
+here, by one function for both schedules, and fed in as extra input columns.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+
+import numpy as np
+
+MAX_US = 2.0 ** 53
+
+
+def check_timezone(tz) -> str | None:
+    """An error message if ``tz`` is not a known IANA time zone, else None."""
+    if not isinstance(tz, str):
+        return f"the time zone must be a string, got `{type(tz).__name__}`"
+    try:
+        from zoneinfo import ZoneInfo
+        ZoneInfo(tz)
+    except Exception:
+        return f"unknown time zone {tz!r}"
+    return None
+
+
+def to_us(values, name="t") -> np.ndarray:
+    """Timestamps (datetime64, pandas datetimes, tz-aware or naive UTC, or
+    integer microseconds) as float microseconds since the epoch."""
+    import pandas as pd
+
+    if isinstance(values, (pd.DatetimeIndex, pd.Series)) and isinstance(getattr(values, "dtype", None),
+                                                                        pd.DatetimeTZDtype):
+        values = values.tz_convert("UTC").tz_localize(None)
+    arr = np.asarray(values)
+    if arr.dtype.kind == "M":
+        if np.isnat(arr).any():
+            raise ValueError(f"timestamp input `{name}` has missing values (NaT) at row {int(np.argmax(np.isnat(arr)))}")
+        return arr.astype("datetime64[us]").astype(np.int64).astype(np.float64)
+    if arr.dtype == object:  # datetime / Timestamp objects
+        return np.array([scalar_us(v, name) for v in arr.ravel()], dtype=np.float64)
+    arr = arr.astype(np.float64)
+    bad = ~np.isfinite(arr) | (arr != np.floor(arr)) | (np.abs(arr) > MAX_US)
+    if bad.any():
+        i = int(np.argmax(bad))
+        raise ValueError(f"timestamp input `{name}` must be whole microseconds since the epoch; "
+                         f"row {i} is {arr[i]!r}")
+    return arr
+
+
+def scalar_us(v, name="t") -> float:
+    """One timestamp (datetime, pd.Timestamp, np.datetime64 or integer us) as float us."""
+    import pandas as pd
+
+    if isinstance(v, (_dt.datetime, np.datetime64, pd.Timestamp)):
+        ts = pd.Timestamp(v)
+        if ts is pd.NaT:
+            raise ValueError(f"timestamp `{name}` is missing (NaT)")
+        if ts.tzinfo is not None:
+            ts = ts.tz_convert("UTC").tz_localize(None)
+        return float(ts.value // 1000)  # ns -> us, flooring like datetime64[us]
+    return float(to_us(np.array([v], dtype=np.float64), name)[0])
+
+
+def check_order(us: np.ndarray, name="t", after: float | None = None) -> None:
+    """Timestamps must never go backwards (equal values are fine)."""
+    if after is not None and len(us) and us[0] < after:
+        raise ValueError(f"timestamp `{name}` went backwards: {us[0]:.0f} us is before the previous tick "
+                         f"({after:.0f} us)")
+    if len(us) > 1:
+        back = np.flatnonzero(np.diff(us) < 0)
+        if len(back):
+            i = int(back[0]) + 1
+            raise ValueError(f"timestamp input `{name}` goes backwards at row {i} "
+                             f"({us[i]:.0f} us after {us[i - 1]:.0f} us); sort the data by time")
+
+
+def calendar_field(field: str, tz: str, us: np.ndarray) -> np.ndarray:
+    """A calendar field of float-microsecond timestamps in time zone ``tz``.
+    The single implementation behind both backtests and live updates."""
+    import pandas as pd
+
+    from zoneinfo import ZoneInfo
+
+    # always zoneinfo's rules (older pandas would pick pytz for a string), so every install agrees
+    local = pd.to_datetime(np.asarray(us, dtype=np.float64).astype(np.int64), unit="us", utc=True).tz_convert(
+        ZoneInfo(tz))
+    if field == "year":
+        out = local.year
+    elif field == "month":
+        out = local.month
+    elif field == "day_of_month":
+        out = local.day
+    elif field == "weekday":
+        out = local.dayofweek
+    elif field == "hour":
+        out = local.hour
+    elif field == "minute":
+        out = local.minute
+    elif field == "minute_of_day":
+        out = local.hour * 60 + local.minute
+    elif field == "local_date":
+        out = local.tz_localize(None).values.astype("datetime64[D]").astype(np.int64)
+    else:
+        raise ValueError(f"unknown calendar field {field!r}")
+    return np.asarray(out, dtype=np.float64)

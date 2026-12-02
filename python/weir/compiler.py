@@ -16,14 +16,14 @@ import difflib
 import inspect
 import math
 import textwrap
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import engine_py
+from . import clock, engine_py
 from .diagnostics import Diagnostic, Loc, WeirError
-from .expr import _TRACES, Expr
-from .units import ANNOTATION_TYPES, Type
+from .expr import _TRACES, CALENDAR_FIELDS, TIMEZONES, Expr
+from .units import ANNOTATION_TYPES, Ratio, Type
 
 IR_VERSION = 2
 
@@ -109,9 +109,12 @@ def _emit(nodes, lines: list, indent: str) -> None:
 
 @dataclass
 class IR:
-    inputs: list   # [(name, Type)]
+    inputs: list   # [(name, Type)]: the signal's inputs, then one per derived calendar column
     nodes: list    # [Node], topologically sorted
     outputs: list  # node indices, one per signal output
+    # Calendar fields (#3), fed to the engines as extra input columns after the
+    # signal's own: [(field, tz, index of the timestamp input)]
+    derived: list = field(default_factory=list)
 
     @property
     def output(self) -> int:
@@ -152,10 +155,12 @@ def _escaped_state(e: Expr) -> WeirError:
 class _Lowerer:
     """Topological sort with common-subexpression elimination and constant folding."""
 
-    def __init__(self):
+    def __init__(self, n_inputs: int = 0, derived: list | None = None):
         self.nodes: list[Node] = []
         self.memo: dict[int, int] = {}
         self.cse: dict[tuple, int] = {}
+        self.n_inputs = n_inputs
+        self.derived = derived if derived is not None else []
 
     def intern(self, op, args, params, ty, body=None) -> int:
         nodes = self.nodes
@@ -190,7 +195,13 @@ class _Lowerer:
             params = tuple(float(p) for p in e.params)
             if e.op == "const" and math.isnan(params[0]):
                 params = (float("nan"),)
-            if e.op == "scan":
+            if e.op == "cal":  # a calendar field: an extra input column computed in Python
+                fld, tz = CALENDAR_FIELDS[int(params[0])], TIMEZONES[int(params[1])]
+                key = (fld, tz, int(e.args[0].params[0]))
+                if key not in self.derived:
+                    self.derived.append(key)
+                memo[id(e)] = self.intern("input", (), (float(self.n_inputs + self.derived.index(key)),), Ratio)
+            elif e.op == "scan":
                 memo[id(e)] = self.scan(e, args, params)
             elif e.op in MULTI_OUT:
                 memo[id(e)] = idx = self.intern(e.op, args, params, e.ty)
@@ -234,8 +245,9 @@ def lower(outputs, n_inputs: int) -> IR:
     common-subexpression elimination and constant folding. ``outputs`` is one
     expression or a list of them; shared work between outputs is merged."""
     roots = list(outputs) if isinstance(outputs, (list, tuple)) else [outputs]
-    lw = _Lowerer()
-    return IR([], lw.nodes, lw.run(roots))
+    lw = _Lowerer(n_inputs)
+    outs = lw.run(roots)
+    return IR([], lw.nodes, outs, lw.derived)
 
 
 # ---------------------------------------------------------------------------
@@ -421,7 +433,7 @@ class Signal:
             ty = {name: v.ty for name, v in out.items()}
         else:
             ir, ty = lower(out, len(inputs)), out.ty
-        ir.inputs = inputs
+        ir.inputs = inputs + [(f"{f}({inputs[src][0]}, {tz})", Ratio) for f, tz, src in ir.derived]
         return inputs, ty, ir
 
     # --- composition: calling a signal inside another signal inlines it ------
@@ -460,7 +472,18 @@ class Signal:
                 raise TypeError("pass a DataFrame, a dict of arrays, or keyword arrays")
         src.update(cols)
         arrays = []
-        for name, _ in self.inputs:
+        for name, ty in self.inputs:
+            if ty.is_time:  # timestamps: from a column, else from a DatetimeIndex
+                if name not in src and index is not None and hasattr(index, "tz_localize"):
+                    us = clock.to_us(index, name)
+                elif name in src:
+                    us = clock.to_us(src[name], name)
+                else:
+                    raise KeyError(f"`{self.name}` needs timestamp input `{name}`: a column, or a DataFrame "
+                                   "with a DatetimeIndex")
+                clock.check_order(us, name)
+                arrays.append(np.ascontiguousarray(us))
+                continue
             if name not in src:
                 close = difflib.get_close_matches(name, list(src), n=1)
                 hint = f" (did you mean {close[0]!r}?)" if close else ""
@@ -470,7 +493,11 @@ class Signal:
         lengths = {len(a) for a in arrays}
         if len(lengths) > 1:
             raise ValueError(f"inputs have different lengths: { {n: len(a) for (n, _), a in zip(self.inputs, arrays)} }")
-        return arrays, index
+        return arrays + self._derived_columns(arrays), index
+
+    def _derived_columns(self, arrays) -> list:
+        """The calendar fields, computed from the timestamp inputs (already in us)."""
+        return [np.ascontiguousarray(clock.calendar_field(f, tz, arrays[src])) for f, tz, src in self.ir.derived]
 
     def _program(self, engine):
         key = getattr(engine, "__name__", "python")
@@ -503,7 +530,7 @@ class Signal:
         """Human-readable IR with units and the live state footprint."""
         ins = ", ".join(f"{n}: {t.name}" for n, t in self.inputs)
         out = [f"signal {self.name}({ins}) -> {self._ret_name()}"]
-        names = [n for n, _ in self.inputs]
+        names = [n for n, _ in self.ir.inputs]
         self._explain_nodes(self.ir.nodes, out, "  ", lambda j: names[j])
         if self.output_names is None:
             out.append(f"  return %{self.ir.output}")
@@ -560,6 +587,8 @@ class LiveSignal:
         self.signal = signal
         self._stream = stream
         self._names = [n for n, _ in signal.inputs]
+        self._times = [i for i, (_, ty) in enumerate(signal.inputs) if ty.is_time]
+        self._last = {}  # timestamp input -> its latest value, to reject ticks that go back in time
 
     def update(self, *values, **named):
         """Feed one tick; returns the signal value for that tick, or a dict
@@ -571,6 +600,16 @@ class LiveSignal:
                 raise KeyError(f"missing input {e.args[0]!r}; `{self.signal.name}` needs {self._names}") from None
         elif len(values) != len(self._names):
             raise TypeError(f"`{self.signal.name}` needs {len(self._names)} values per tick: {self._names}")
+        if self._times:  # checked before any state changes, so a rejected tick leaves the stream as it was
+            values = list(values)
+            for i in self._times:
+                values[i] = clock.scalar_us(values[i], self._names[i])
+                clock.check_order(np.array([values[i]]), self._names[i], after=self._last.get(i))
+            for i in self._times:
+                self._last[i] = values[i]
+        if self.signal.ir.derived:
+            row = [np.array([float(v)]) for v in values]
+            values = list(values) + [float(c[0]) for c in self.signal._derived_columns(row)]
         outs = self.signal.output_names
         if outs is None:
             return self._stream.update(values)
@@ -580,8 +619,19 @@ class LiveSignal:
         """Feed history tick by tick (e.g. at start of day) to fill windows; returns
         those outputs (a DataFrame for a signal with several outputs)."""
         arrays, index = self.signal._columns(data, cols)
+        self._check_history(arrays)
         out = self._stream.feed(arrays)
         return out[0] if self.signal.output_names is None else self.signal._shape(out, index)
+
+
+    def _check_history(self, arrays) -> None:
+        """Warm-up data must start no earlier than the last tick seen; afterwards it is the last tick."""
+        for i in self._times:
+            if len(arrays[i]):
+                clock.check_order(arrays[i], self._names[i], after=self._last.get(i))
+        for i in self._times:
+            if len(arrays[i]):
+                self._last[i] = float(arrays[i][-1])
 
 
 def signal(fn=None, *, name: str | None = None):
