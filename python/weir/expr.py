@@ -295,8 +295,11 @@ def _lift_pair(a, b, loc, literal_adopts_unit: bool):
     if isinstance(a, Expr):
         ty = a.ty if (literal_adopts_unit and a.ty.is_num) else Ratio
         return a, _const(b, ty, loc)
-    ty = b.ty if (literal_adopts_unit and b.ty.is_num) else Ratio
-    return _const(a, ty, loc), b
+    if isinstance(b, Expr):
+        ty = b.ty if (literal_adopts_unit and b.ty.is_num) else Ratio
+        return _const(a, ty, loc), b
+    # two bare numbers, e.g. where(cond, 1.0, -1.0): dimensionless constants
+    return _const(a, Ratio, loc), _const(b, Ratio, loc)
 
 
 def _unit_hint(a: Type, b: Type, compare: bool = False) -> list[str]:

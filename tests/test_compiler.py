@@ -56,6 +56,16 @@ class Units(unittest.TestCase):
         self.assertEqual(ret.output_type, Ratio)
         self.assertEqual(cond.output_type, Bool)
 
+    def test_where_with_two_number_branches(self):
+        @signal
+        def direction(close: Price) -> Ratio:
+            up = close > ema(close, 10)
+            down = close < ema(close, 10)
+            return where(up, 1.0, where(down, -1.0, 0.0))
+
+        out = direction.backtest(close=np.array([1.0, 2.0, 1.0, 1.0]))
+        np.testing.assert_array_equal(out, [0.0, 1.0, -1.0, -1.0])
+
     def test_literals_take_the_other_sides_unit(self):
         @signal
         def f(close: Price) -> Price:
