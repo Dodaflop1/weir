@@ -15,8 +15,9 @@ same in a backtest and live.
 
 A strategy is a signal whose function returns ``Orders``. The broker is one
 more node in the program (``broker``), so it runs in both schedules like any
-other kernel. Fills follow TradingView's broker emulator; see
-``engine_py.Broker`` for the exact rules.
+other kernel, in Rust (``engine/src/broker.rs``) or the Python reference.
+Fills follow TradingView's broker emulator; see ``engine_py.Broker`` for the
+exact rules.
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from . import engine_py
-from .compiler import _STATE, MULTI_OUT, LiveSignal, Signal
+from .compiler import _STATE, MULTI_OUT, LiveSignal, Signal, _engine
 from .diagnostics import Diagnostic, WeirError
 from .expr import Expr, report
 from .units import Bool, Notional, Price, Ratio, Volume
@@ -234,22 +235,14 @@ class Strategy(Signal):
     def __call__(self, *args):
         raise TypeError(f"`{self.name}` is a strategy; use `{self.name}.backtest(data)` or `{self.name}.live()`")
 
-    def _program(self, engine):
-        # The Rust broker is phase 3 of #14; until then strategies run on the Python engine.
-        return super()._program(None)
-
     def backtest(self, data=None, *, engine: str | None = None, **cols) -> "Result":
         """Run over full history. Returns a ``Result``."""
-        if engine == "rust":
-            raise NotImplementedError("strategies run on the Python engine until the Rust broker lands (#14 phase 3)")
         arrays, index = self._columns(data, cols)
-        bars = self._shape(self._program(None).batch(arrays), index)
+        bars = self._shape(self._program(_engine(engine)).batch(arrays), index)
         return Result(bars, self)
 
     def live(self, *, engine: str | None = None) -> "LiveStrategy":
-        if engine == "rust":
-            raise NotImplementedError("strategies run on the Python engine until the Rust broker lands (#14 phase 3)")
-        return LiveStrategy(self, self._program(None).stream())
+        return LiveStrategy(self, self._program(_engine(engine)).stream())
 
     def __repr__(self) -> str:
         ins = ", ".join(f"{n}: {t.name}" for n, t in self.inputs)

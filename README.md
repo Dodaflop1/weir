@@ -294,7 +294,7 @@ repos:
 | pandas-style methods | `x.shift(k)`, `x.diff()`, `x.rolling(n).mean()`, `x.ewm(span=n).mean()`, `x.where(c)`, `x.ffill()` |
 | Composition | calling a `@signal` inside another inlines it, with its units checked |
 | Several outputs | `return {"z": z, "entry": z < -2}`: `backtest` returns a DataFrame and `update` a dict; work shared between outputs is computed once. Annotate with `-> {"z": Ratio, "entry": Bool}` to have the units checked |
-| Strategies (preview) | `@strategy` returning `Orders(entry=, exit=, stop=, target=, when_in_position=, frozen=)`; sizing `units`, `contracts`, `notional`, `percent_of_equity`, `risk`; `Costs(...)`; `from_entry(r)` (see below) |
+| Strategies | `@strategy` returning `Orders(entry=, exit=, stop=, target=, when_in_position=, frozen=)`; sizing `units`, `contracts`, `notional`, `percent_of_equity`, `risk`; `Costs(...)`; `from_entry(r)` (see below) |
 | Evaluation (may look ahead) | `weir.research.forward_returns`, `weir.research.information_coefficient`, `weir.research.stats` |
 
 ## Recursive state: `scan`
@@ -326,7 +326,7 @@ def trailing_stop(close: Price, atr: Price) -> Price:
 
 The [TradingView case study](case-studies/tradingview-strategies/) uses it for EWO's oversold latch, and [`ut_bot.py`](case-studies/tradingview-strategies/ut_bot.py) ports UT Bot's self-referencing ATR trailing stop, checked bar for bar against a transcription of the Pine script.
 
-## Strategies: orders, fills and costs (preview)
+## Strategies: orders, fills and costs
 
 A `@strategy` is a signal that returns `Orders` instead of a series. The broker that fills them is one more node in the program, so the **trades**, not just the signal, are identical in a backtest and live.
 
@@ -348,7 +348,8 @@ step.expected_fills             # what the backtest filled on this bar
 - **Fills follow TradingView's broker emulator.** Orders are read at a bar's close. Market orders fill at the next open. Stops and targets are active from the bar after the fill. A gap through a level fills at the open. When one bar touches both, the path visits the extreme nearer the open first.
 - **Checked like signals.** Lookahead in the rules is a compile error. A `stop` must be a price or `from_entry(ratio)`, and `entry` a ratio (+1, -1, 0). Error W0405 covers malformed orders.
 - **Tested against the case study.** On synthetic data, the equity curves are bit for bit identical to the hand-written simulators for EWO and Momentum Sequence, and so are the trades.
-- **Preview.** Strategies run on the Python engine for now. The Rust broker is next (phase 3 of [#14](docs/design/0014-order-layer.md)).
+- **Two engines, one result.** The broker runs in Rust (about 20× faster than the Python reference: 200k bars in 0.07 s) and matches the Python reference bit for bit on random strategies, including ones driven by randomly generated programs.
+- **Live replays the backtest.** An independent matcher, written straight from TradingView's rules, executes the live intents bar by bar and must reproduce the backtest's trade list exactly.
 
 ## Limitations and roadmap
 
@@ -359,7 +360,7 @@ Weir v0.1 is a working core, not a finished product. The priorities below come f
 - [x] **Multiple outputs** per signal ([#5](https://github.com/Dodaflop1/weir/issues/5)).
 
 **Next**
-- [ ] **Order and position layer** with TradingView-compatible fills ([#14](https://github.com/Dodaflop1/weir/issues/14), [design](docs/design/0014-order-layer.md)): stops, targets, sizing and costs, with live order intents guaranteed to replay the backtest's trades. A Python preview (`@strategy`) is in; the Rust broker is next. Every case study needed a hand-written simulator, and that's where the real backtest/live gaps came from.
+- [ ] **Order and position layer** with TradingView-compatible fills ([#14](https://github.com/Dodaflop1/weir/issues/14), [design](docs/design/0014-order-layer.md)): stops, targets, sizing and costs, with live order intents guaranteed to replay the backtest's trades. `@strategy` is in, on both engines; porting the case study's remaining simulators (ATR Trend, then TASC after timestamps) is next. Every case study needed a hand-written simulator, and that's where the real backtest/live gaps came from.
 
 **Soon**
 - [ ] **Timestamps and session logic** ([#3](https://github.com/Dodaflop1/weir/issues/3)): opening-range and weekly strategies.

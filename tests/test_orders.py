@@ -1,9 +1,11 @@
 """The order layer (#14): parity with the case-study simulators, backtest ==
-live, causality, and accounting invariants on random strategies and data."""
+live, causality, Rust == Python, replay of live intents through an
+independent matcher, and accounting invariants on random strategies and data."""
 
 import importlib.util
 import math
 import os
+import random
 import sys
 import unittest
 
@@ -16,7 +18,10 @@ sys.path.insert(0, os.path.join(HERE, "..", "python"))
 
 from weir import (Costs, Orders, Price, Ratio, WeirError, contracts, ema, from_entry, lag,  # noqa: E402
                   notional, percent_of_equity, risk, rolling_max, rolling_min, strategy, units, where)
+import weir  # noqa: E402
 from weir.orders import Strategy  # noqa: E402
+
+ENGINES = ["python", "rust"] if weir.engine() == "rust" else ["python"]
 
 
 def load_case_study():
@@ -87,23 +92,22 @@ class CaseStudyParity(unittest.TestCase):
         self.assertEqual(res.capital, capital)
 
     def test_ewo(self):
-        for slip in (0.0, 0.5):
-            for seed in (1, 2):
-                df = ohlc(seed=seed)
-                res = ewo_strategy(slip).backtest(df)
-                with self.subTest(slip=slip, seed=seed):
-                    self.assertGreater(len(res.trades), 20)
-                    self.assertEqual(set(res.trades["reason"]), {"reverse"})
-                    self.check(res, st.run_ewo(df, slip=slip), pnl_exact=True)
+        for slip, seed, engine in [(s, d, e) for s in (0.0, 0.5) for d in (1, 2) for e in ENGINES]:
+            df = ohlc(seed=seed)
+            res = ewo_strategy(slip).backtest(df, engine=engine)
+            with self.subTest(slip=slip, seed=seed, engine=engine):
+                self.assertGreater(len(res.trades), 20)
+                self.assertEqual(set(res.trades["reason"]), {"reverse"})
+                self.check(res, st.run_ewo(df, slip=slip), pnl_exact=True)
 
     def test_momentum(self):
         """Trade P&L: the old loop records ``cash - entry_cash - commission``,
         the broker ``pnl - entry_commission``; equal up to rounding."""
         n_trades = 0
-        for seed in (3, 4, 5):
+        for seed, engine in [(d, e) for d in (3, 4, 5) for e in ENGINES]:
             df = ohlc(T=30_000, seed=seed, tick=0.25)
-            res = momentum.backtest(df)
-            with self.subTest(seed=seed):
+            res = momentum.backtest(df, engine=engine)
+            with self.subTest(seed=seed, engine=engine):
                 self.check(res, st.run_momentum(df), pnl_exact=False)
                 self.assertTrue(set(res.trades["reason"]) <= {"stop", "target"})
                 n_trades += len(res.trades)
@@ -145,29 +149,29 @@ class Properties(unittest.TestCase):
     SEEDS = range(24)
 
     def test_backtest_equals_live(self):
-        for seed in self.SEEDS:
+        for seed, engine in [(d, e) for d in self.SEEDS for e in ENGINES]:
             s = random_strategy(seed)
             df = ohlc(T=1500, seed=100 + seed, nan_rate=0.01 * (seed % 3))
-            res = s.backtest(df)
-            live = s.live()
+            res = s.backtest(df, engine=engine)
+            live = s.live(engine=engine)
             steps = [live.update(*row) for row in df[["open", "high", "low", "close"]].to_numpy()]
-            with self.subTest(seed=seed):
+            with self.subTest(seed=seed, engine=engine):
                 self.assertTrue(same(pd.DataFrame([x.values for x in steps]).to_numpy(), res.bars.to_numpy()))
-                warm = s.live().warmup(df)
+                warm = s.live(engine=engine).warmup(df)
                 self.assertTrue(same(warm.bars.to_numpy(), res.bars.to_numpy()))
                 self.assertTrue(warm.trades.equals(res.trades))
 
     def test_causality(self):
         rng = np.random.default_rng(7)
-        for seed in self.SEEDS:
+        for seed, engine in [(d, e) for d in self.SEEDS for e in ENGINES]:
             s = random_strategy(seed)
             df = ohlc(T=800, seed=200 + seed)
-            base = s.backtest(df).bars.to_numpy()
+            base = s.backtest(df, engine=engine).bars.to_numpy()
             k = int(rng.integers(50, 750))
             noisy = df.copy()
             noisy.iloc[k + 1:, :4] = ohlc(T=800, seed=999 + seed).iloc[k + 1:, :4].to_numpy()
-            other = s.backtest(noisy).bars.to_numpy()
-            with self.subTest(seed=seed, k=k):
+            other = s.backtest(noisy, engine=engine).bars.to_numpy()
+            with self.subTest(seed=seed, k=k, engine=engine):
                 self.assertTrue(same(base[:k + 1], other[:k + 1]))
 
     def test_accounting_and_fill_invariants(self):
@@ -346,14 +350,165 @@ class Errors(unittest.TestCase):
 
         self.assertEqual(self.codes(no_stop, size=risk(100)), ["W0405"])
 
-    def test_bool_entry_and_rust_is_refused_for_now(self):
+    def test_bool_entry(self):
         @strategy
         def s(open: Price, high: Price, low: Price, close: Price) -> Orders:
             return Orders(entry=close > open, exit=close < open)
 
-        self.assertEqual(len(s.backtest(ohlc(T=50)).bars), 50)
-        with self.assertRaises(NotImplementedError):
-            s.backtest(ohlc(T=50), engine="rust")
+        for engine in ENGINES:
+            self.assertGreater(len(s.backtest(ohlc(T=500), engine=engine).trades), 10)
+
+
+# --- random programs as rules, and the Rust engine ------------------------------------
+def program_strategy(seed):
+    """Entries, exits and levels from the random program generator of
+    test_guarantees (arbitrary expressions, scans, NaNs and infinities)."""
+    from test_guarantees import gen_num
+
+    pick = np.random.default_rng(seed)
+    size = [units(2), notional(3_000), percent_of_equity(50), risk(20.0), contracts(3, point_value=12.5)][pick.integers(5)]
+    policy, frozen = ["ignore", "reverse"][pick.integers(2)], bool(pick.integers(2))
+    relative = bool(pick.integers(2))
+
+    def rules(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        rng = random.Random(seed)
+        leaves = [close / open - 1.0, (high - low) / close, close / lag(close, 1) - 1.0]
+        r, e = gen_num(rng, leaves, rng.randint(2, 5)), gen_num(rng, leaves, rng.randint(2, 4))
+        width = abs(e) * 0.01 + 0.002
+        stop = from_entry(-width) if relative else close * (1.0 - width)
+        target = close * (1.0 + 0.002 + abs(gen_num(rng, leaves, 2)) * 0.01)  # NaN independently of the stop
+        return Orders(entry=where(r > 0.0, 1.0, where(r < 0.0, -1.0, 0.0)), exit=e > r, stop=stop,
+                      target=target, when_in_position=policy, frozen=frozen)
+
+    return Strategy(rules, f"program{seed}", size=size, costs=Costs(commission_pct=0.02, slippage=0.1),
+                    capital=50_000.0)
+
+
+@unittest.skipUnless("rust" in ENGINES, "Rust engine not built")
+class RustBroker(unittest.TestCase):
+    def test_rust_matches_python_and_backtest_equals_live(self):
+        strategies = [random_strategy(seed) for seed in range(24)] + [program_strategy(seed) for seed in range(60)]
+        traded = 0
+        for i, s in enumerate(strategies):
+            # coarse ticks make ties (open midway between high and low) and both-touched bars common
+            df = ohlc(T=700, seed=400 + i, nan_rate=0.01 * (i % 3), tick=[None, 0.5, 2.0][i % 3])
+            py = s.backtest(df, engine="python").bars.to_numpy()
+            rs = s.backtest(df, engine="rust").bars.to_numpy()
+            live = s.live(engine="rust")
+            rows = np.array([list(live.update(*r).values.values()) for r in df.iloc[:, :4].to_numpy()])
+            with self.subTest(s.name):
+                self.assertTrue(same(py, rs))
+                self.assertTrue(same(rows, rs))
+                self.assertTrue(same(s.live(engine="rust").warmup(df).bars.to_numpy(), rs))
+            traded += int(np.sum(~np.isnan(rs[:, 4])))
+        self.assertGreater(traded, 2000)
+
+    def test_causality_of_random_programs(self):
+        rng = np.random.default_rng(8)
+        for seed in range(40):
+            s = program_strategy(seed)
+            df = ohlc(T=500, seed=600 + seed)
+            k = int(rng.integers(20, 480))
+            noisy = df.copy()
+            noisy.iloc[k + 1:, :4] = ohlc(T=500, seed=700 + seed).iloc[k + 1:, :4].to_numpy()
+            with self.subTest(seed=seed, k=k):
+                self.assertTrue(same(s.backtest(df).bars.to_numpy()[:k + 1], s.backtest(noisy).bars.to_numpy()[:k + 1]))
+
+    def ir(self, text):
+        from weir import engine_rust
+
+        class FakeIR:
+            def to_text(self):
+                return text
+
+        return engine_rust.RustProgram(FakeIR())
+
+    def test_malformed_broker_ir_is_rejected(self):
+        good = momentum.ir.to_text()
+        self.assertEqual(self.ir(good).n_out, 12)
+        line = next(x for x in good.splitlines() if x.startswith("broker "))
+        toks = line.split()
+        n_params_at = 2 + int(toks[1])
+        bad_mode = toks.copy()
+        bad_mode[n_params_at + 1] = "7"  # policy
+        variants = {
+            "missing arg": " ".join(["broker", "7", *toks[2:9], *toks[10:]]),
+            "missing param": " ".join(toks[:-1]).replace(f" {toks[n_params_at]} ", f" {int(toks[n_params_at]) - 1} ", 1),
+            "bad policy": " ".join(bad_mode),
+        }
+        for what, repl in variants.items():
+            with self.subTest(what), self.assertRaises(RuntimeError):
+                self.ir(good.replace(line, repl))
+        first_slot = next(x for x in good.splitlines() if x.startswith("slot "))
+        with self.assertRaises(RuntimeError):
+            self.ir(good.replace(first_slot + "\n", "", 1))
+
+
+# --- replay: live intents through an independent matcher --------------------------------
+def naive_replay(df, steps, adv):
+    """Execute each bar's live intents on the next bar, written straight from
+    TradingView's rules and sharing no code with the broker. The price path
+    inside a bar is O -> H -> L -> C when the open is nearer the high, else
+    O -> L -> H -> C; a resting order fills at the first point of the path
+    that reaches it (the open itself on a gap)."""
+    o, h, l, c = (df[k].to_numpy() for k in ("open", "high", "low", "close"))
+    working, side, cur, trades = [], 0, None, []
+
+    def close(t, px, why):
+        nonlocal side, cur
+        trades.append((*cur, t, px - side * adv, why))
+        side, cur = 0, None
+
+    for t in range(len(o)):
+        if np.isnan([o[t], h[t], l[t], c[t]]).any():
+            continue  # no trading on a bar without prices; orders stay working
+        market = [x for x in working if x["type"] == "market"]
+        if market and market[0]["reason"] == "entry":
+            if side:
+                close(t, o[t], "reverse")
+            side = market[0]["side"]
+            cur = (t, side, o[t] + side * adv)
+        elif market:
+            close(t, o[t], "exit")
+        elif working and side:
+            path = [o[t], h[t], l[t], c[t]] if (h[t] - o[t]) < (o[t] - l[t]) else [o[t], l[t], h[t], c[t]]
+
+            def reached(x, at):  # a sell stop or buy limit is reached from above, the others from below
+                sells_low = (x["type"] == "stop") == (x["side"] < 0)
+                return at <= x["price"] if sells_low else at >= x["price"]
+
+            hit = next(((path[0], x["reason"]) for x in working if reached(x, path[0])), None)
+            for a, b in zip(path, path[1:]):
+                if hit:
+                    break
+                crossing = [(abs(x["price"] - a), x) for x in working
+                            if min(a, b) <= x["price"] <= max(a, b) and reached(x, b)]
+                if crossing:
+                    x = min(crossing, key=lambda d: d[0])[1]
+                    hit = (x["price"], x["reason"])
+            if hit:
+                close(t, *hit)
+        working = steps[t].intents
+    return trades
+
+
+class Replay(unittest.TestCase):
+    def test_live_intents_replay_the_backtest_trades(self):
+        n = 0
+        for seed, engine in [(d, e) for d in range(24) for e in ENGINES]:
+            s = random_strategy(seed)
+            if s.size.mode == 3.0:  # risk sizing can refuse an entry (zero distance); not modelled here
+                continue
+            df = ohlc(T=2000, seed=800 + seed, nan_rate=0.005 * (seed % 2))
+            live = s.live(engine=engine)
+            steps = [live.update(*r) for r in df.iloc[:, :4].to_numpy()]
+            got = naive_replay(df, steps, s.costs.slippage + s.costs.half_spread)
+            t = s.backtest(df, engine=engine).trades
+            want = list(zip(t.entry_bar, t.side, t.entry_price, t.exit_bar, t.exit_price, t.reason))
+            with self.subTest(seed=seed, engine=engine):
+                self.assertEqual(got, want)
+            n += len(want)
+        self.assertGreater(n, 300)
 
 
 if __name__ == "__main__":

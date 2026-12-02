@@ -3,6 +3,7 @@
 //! No dependencies. Every entry point catches panics so nothing unwinds across
 //! the FFI boundary.
 
+pub mod broker;
 pub mod kernels;
 pub mod program;
 

@@ -1,6 +1,7 @@
 //! IR parsing and the two schedules: `batch` (column at a time, for
 //! backtests) and `Stream` (row at a time, for live trading).
 
+use crate::broker::{self, Broker};
 use crate::kernels::{binary, select, unary, BinOp, CumExt, CumSum, Ema, ExpStats, FFill, Lag, RollExt, RollSum,
                      RollVar, Stateful, UnOp, NAN};
 
@@ -19,6 +20,8 @@ pub enum Op {
     Scan(Box<Scan>),
     /// Output j of the multi-output node at index `i - j`; written by that node.
     Slot(usize),
+    /// The order layer's broker (#14): 12 outputs, like a scan.
+    Broker(Box<Broker>),
 }
 
 impl Op {
@@ -26,6 +29,7 @@ impl Op {
     fn n_outputs(&self) -> usize {
         match self {
             Op::Scan(s) => s.k,
+            Op::Broker(_) => broker::N_OUT,
             _ => 1,
         }
     }
@@ -268,6 +272,7 @@ fn make(op: &str, a: &[usize], p: &[f64], ln: usize) -> Result<Op, String> {
         "expmean" => st(Stateful::ExpStats(ExpStats::new(false)))?,
         "expstd" => st(Stateful::ExpStats(ExpStats::new(true)))?,
         "ffill" => st(Stateful::FFill(FFill::new()))?,
+        "broker" => Op::Broker(Box::new(Broker::new(a, p).map_err(|e| format!("line {ln}: {e}"))?)),
         other => return Err(format!("line {ln}: unknown op `{other}`")),
     })
 }
@@ -332,7 +337,25 @@ impl Program {
                     rest[0] = Vec::new();
                     continue;
                 }
-                Op::Slot(_) => continue, // filled in by its scan
+                Op::Slot(_) => continue, // filled in by its multi-output node
+                Op::Broker(b) => {
+                    // stateful across bars: stepped row by row through the same `step` live uses
+                    let args: Vec<&[f64]> = b.args.iter().map(|&c| col(c)).collect();
+                    let mut outs: Vec<Vec<f64>> = (0..broker::N_OUT).map(|_| vec![0.0f64; t]).collect();
+                    let mut row = [0.0f64; broker::N_ARGS];
+                    for ti in 0..t {
+                        for (r, c) in row.iter_mut().zip(&args) {
+                            *r = c[ti];
+                        }
+                        b.step(&row);
+                        for (o, &y) in outs.iter_mut().zip(&b.out) {
+                            o[ti] = y;
+                        }
+                    }
+                    for (j, o) in outs.into_iter().enumerate() {
+                        rest[j] = o;
+                    }
+                }
                 Op::Scan(sc) => {
                     // A recurrence cannot run column-wise: step it row by row,
                     // through the very same `tick` that live trading uses.
@@ -355,7 +378,7 @@ impl Program {
                 op => {
                     let mut v = vec![0.0f64; t];
                     match op {
-                        Op::Input(_) | Op::Slot(_) | Op::Scan(_) => unreachable!(),
+                        Op::Input(_) | Op::Slot(_) | Op::Scan(_) | Op::Broker(_) => unreachable!(),
                         Op::Const(c) => v.fill(*c),
                         Op::Un(u, a) => {
                             let (u, xs) = (*u, col(*a));
@@ -428,6 +451,7 @@ fn args_of(op: &Op) -> Vec<usize> {
         Op::Bin(_, a, b) => vec![*a, *b],
         Op::Where(c, a, b) => vec![*c, *a, *b],
         Op::Scan(s) => s.caps.clone(),
+        Op::Broker(b) => b.args.to_vec(),
     }
 }
 
@@ -450,6 +474,16 @@ fn run_row(ops: &mut [Op], vals: &mut [f64], inputs: &[f64]) {
                 sc.tick();
                 vals[i + 1..i + sc.k].copy_from_slice(&sc.out[1..]);
                 sc.out[0]
+            }
+            Op::Broker(b) => {
+                let b: &mut Broker = b;
+                let mut row = [0.0f64; broker::N_ARGS];
+                for (r, &c) in row.iter_mut().zip(&b.args) {
+                    *r = vals[c];
+                }
+                b.step(&row);
+                vals[i + 1..i + broker::N_OUT].copy_from_slice(&b.out[1..]);
+                b.out[0]
             }
             Op::Slot(_) => vals[i],
         };
