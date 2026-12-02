@@ -269,16 +269,25 @@ Set `WEIR_ENGINE=python` to force the reference engine.
 
 ## Limitations and roadmap
 
-Weir v0.1 is a working core, not a finished product. These are known gaps, roughly in priority order:
+Weir v0.1 is a working core, not a finished product. The priorities below come from porting real strategies (the [TradingView case study](case-studies/tradingview-strategies/) and an audit of a forex bot). Weir's guarantees held every time, but the same missing pieces blocked strategy after strategy. Speed never did.
 
-- [ ] **JIT compilation** with Cranelift: fuse each signal into one native loop. The backtest speed-up is the main target.
-- [ ] **Fixed-point prices** (`Price[ticks=0.01]`), so price arithmetic is exact.
-- [ ] **Timestamps and time-based windows** (`rolling_mean(x, "5min")`), and irregular ticks.
+**Next**
+- [ ] **Recursive state**, a `scan` / state-machine primitive ([#13](https://github.com/Dodaflop1/weir/issues/13)): latches, trend states and trailing stops (UT Bot) all need it, and it was the most common blocker.
+
+**Soon**
+- [ ] **Order and position layer** with TradingView-compatible fills ([#14](https://github.com/Dodaflop1/weir/issues/14)): stops, targets, sizing and costs, with live order intents guaranteed to replay the backtest's trades. Every case study needed a hand-written simulator, and that's where the real backtest/live gaps came from.
+- [ ] **Timestamps and session logic** ([#3](https://github.com/Dodaflop1/weir/issues/3)): opening-range and weekly strategies.
+- [ ] **Multiple outputs** per signal ([#5](https://github.com/Dodaflop1/weir/issues/5)).
+
+**Later**
+- [ ] **JIT compilation** with Cranelift ([#1](https://github.com/Dodaflop1/weir/issues/1)): backtests are already ~1.5× pandas and live updates ~30 ns, so speed is the least-felt limitation.
+- [ ] **Fixed-point prices** (`Price[tick=0.01]`), so price arithmetic is exact.
 - [ ] **Many instruments at once**: cross-sectional `rank`/`demean` across instruments at each timestamp.
-- [ ] **Multiple outputs** per signal, and stateful order/position logic.
 - [ ] **Polars and Arrow input**, plus a native Rust API without the Python call overhead for live use.
 - [ ] **Wheels on PyPI** with prebuilt engines for Linux, macOS and Windows.
 - [ ] An optional standalone `.weir` syntax for non-Python deployments.
+
+The full list, with acceptance criteria, is on the [project board](https://github.com/users/Dodaflop1/projects/1).
 
 ## License
 
