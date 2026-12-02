@@ -1,0 +1,691 @@
+"""Series expressions and the operators that build them.
+
+Inside a ``@signal`` function the inputs are symbolic ``Expr`` objects, not
+data. Every operator records a node in an expression graph *and* type-checks
+it on the spot: units, booleans, window sizes and lookahead. Errors are
+collected (rather than raised one at a time) so you see every problem in a
+signal at once, each pointing at the exact source that caused it.
+"""
+
+from __future__ import annotations
+
+import numbers
+
+from .diagnostics import Diagnostic, Loc, WeirError, caller_loc
+from .units import ERROR, Bool, Ratio, Type
+
+# ---------------------------------------------------------------------------
+# Trace context: collects diagnostics while a signal is being compiled.
+# ---------------------------------------------------------------------------
+_TRACES: list[list[Diagnostic]] = []
+
+
+def report(diag: Diagnostic) -> None:
+    if _TRACES:
+        _TRACES[-1].append(diag)
+    else:
+        raise WeirError([diag])
+
+
+class Expr:
+    """A symbolic time series. Build these with operators and weir functions."""
+
+    __slots__ = ("op", "args", "params", "ty", "loc")
+    __array_priority__ = 1000  # make numpy scalars defer to our operators
+    __hash__ = object.__hash__
+
+    def __init__(self, op: str, args: tuple, params: tuple, ty: Type, loc: Loc | None):
+        self.op = op
+        self.args = args
+        self.params = params
+        self.ty = ty
+        self.loc = loc
+
+    def __repr__(self) -> str:
+        return f"<weir series {self.op} : {self.ty.name}>"
+
+    # --- arithmetic -------------------------------------------------------
+    def __add__(self, o):
+        return _binary("add", self, o, caller_loc())
+
+    def __radd__(self, o):
+        return _binary("add", o, self, caller_loc())
+
+    def __sub__(self, o):
+        return _binary("sub", self, o, caller_loc())
+
+    def __rsub__(self, o):
+        return _binary("sub", o, self, caller_loc())
+
+    def __mul__(self, o):
+        return _binary("mul", self, o, caller_loc())
+
+    def __rmul__(self, o):
+        return _binary("mul", o, self, caller_loc())
+
+    def __truediv__(self, o):
+        return _binary("div", self, o, caller_loc())
+
+    def __rtruediv__(self, o):
+        return _binary("div", o, self, caller_loc())
+
+    def __neg__(self):
+        return _unary_num("neg", self, caller_loc(), keep_unit=True)
+
+    def __pos__(self):
+        return self
+
+    def __abs__(self):
+        return _unary_num("abs", self, caller_loc(), keep_unit=True)
+
+    def __pow__(self, k):
+        return _pow(self, k, caller_loc())
+
+    # --- comparisons ------------------------------------------------------
+    def __gt__(self, o):
+        return _binary("gt", self, o, caller_loc())
+
+    def __ge__(self, o):
+        return _binary("ge", self, o, caller_loc())
+
+    def __lt__(self, o):
+        return _binary("lt", self, o, caller_loc())
+
+    def __le__(self, o):
+        return _binary("le", self, o, caller_loc())
+
+    def __eq__(self, o):  # type: ignore[override]
+        return _binary("eq", self, o, caller_loc())
+
+    def __ne__(self, o):  # type: ignore[override]
+        return _binary("ne", self, o, caller_loc())
+
+    # --- boolean logic ----------------------------------------------------
+    def __and__(self, o):
+        return _logic("and", self, o, caller_loc())
+
+    def __rand__(self, o):
+        return _logic("and", o, self, caller_loc())
+
+    def __or__(self, o):
+        return _logic("or", self, o, caller_loc())
+
+    def __ror__(self, o):
+        return _logic("or", o, self, caller_loc())
+
+    def __invert__(self):
+        loc = caller_loc()
+        if self.ty.is_error:
+            return _poison(loc)
+        if not self.ty.is_bool:
+            report(Diagnostic("W0302", f"`~` needs a boolean series, found {self.ty.name}", loc,
+                              f"this is {self.ty.name}", ["build a condition first, e.g. `~(x > 0)`"]))
+            return _poison(loc)
+        return Expr("not", (self,), (), Bool, loc)
+
+    def __bool__(self):
+        loc = caller_loc()
+        raise WeirError([Diagnostic(
+            "W0304", "a series has no single truth value at compile time", loc,
+            "Python `if` / `and` / `or` / `not` on a series",
+            ["use `where(cond, a, b)` to choose values, and `&`, `|`, `~` to combine conditions",
+             "e.g. `where(close > open, 1.0, -1.0)` instead of `1.0 if close > open else -1.0`"])])
+
+    def __iter__(self):
+        loc = caller_loc()
+        raise WeirError([Diagnostic("W0303", "a series cannot be iterated inside a signal", loc,
+                                    "loops run before any data exists",
+                                    ["use the built-in rolling functions, which run in O(1) per tick"])])
+
+    def __getitem__(self, key):
+        loc = caller_loc()
+        if isinstance(key, int) and key < 0:
+            report(Diagnostic("W0301", "use `lag(x, k)` to look back, not indexing", loc,
+                              f"`x[{key}]`", [f"write `lag(x, {-key})` for the value {-key} ticks ago"]))
+        elif isinstance(key, int) and key > 0:
+            report(_lookahead_lag(loc, key))
+        else:
+            report(Diagnostic("W0303", "series cannot be indexed or sliced inside a signal", loc,
+                              "indexing", ["use `lag(x, k)` for past values"]))
+        return _poison(loc)
+
+    # --- pandas-style methods (with the lookahead traps turned into errors) --
+    def shift(self, k: int = 1):
+        return _lag(self, k, caller_loc(), "shift")
+
+    def lag(self, k: int = 1):
+        return _lag(self, k, caller_loc(), "lag")
+
+    def diff(self, k: int = 1):
+        loc = caller_loc()
+        return _binary("sub", self, _lag(self, k, loc, "diff"), loc)
+
+    def pct_change(self, k: int = 1):
+        return pct_change(self, k)
+
+    def where(self, cond, other=float("nan")):
+        return _where(cond, self, other, caller_loc())
+
+    def ffill(self):
+        return ffill(self)
+
+    def bfill(self):
+        loc = caller_loc()
+        report(_lookahead_bfill(loc))
+        return _poison(loc)
+
+    def fillna(self, value=None, method: str | None = None):
+        loc = caller_loc()
+        if method in ("bfill", "backfill"):
+            report(_lookahead_bfill(loc))
+            return _poison(loc)
+        if method in ("ffill", "pad"):
+            return ffill(self)
+        return _where(isnan(self), value, self, loc)
+
+    def rolling(self, window, center: bool = False, min_periods=None):
+        return Rolling(self, window, center, caller_loc())
+
+    def ewm(self, span=None, adjust: bool = False, **kw):
+        return _Ewm(self, span, caller_loc())
+
+    # full-sample reductions: always lookahead inside a signal
+    def mean(self):
+        return _full_sample(self, "mean", "rolling_mean(x, n)` or `expanding_mean(x)")
+
+    def std(self):
+        return _full_sample(self, "std", "rolling_std(x, n)` or `expanding_std(x)")
+
+    def var(self):
+        return _full_sample(self, "var", "rolling_var(x, n)")
+
+    def sum(self):
+        return _full_sample(self, "sum", "rolling_sum(x, n)` or `cumsum(x)")
+
+    def max(self):
+        return _full_sample(self, "max", "rolling_max(x, n)` or `cummax(x)")
+
+    def min(self):
+        return _full_sample(self, "min", "rolling_min(x, n)` or `cummin(x)")
+
+    def median(self):
+        return _full_sample(self, "median", "rolling_mean(x, n)")
+
+    def rank(self):
+        return _full_sample(self, "rank", "a rolling statistic")
+
+    def quantile(self, q=0.5):
+        return _full_sample(self, "quantile", "a rolling statistic")
+
+
+class Rolling:
+    """``x.rolling(n).mean()`` etc., for people coming from pandas."""
+
+    def __init__(self, x, window, center, loc):
+        self.x, self.window, self.loc = x, window, loc
+        if center:
+            report(Diagnostic("W0104", "lookahead bias: centred window uses future ticks", loc,
+                              "center=True", ["Weir windows always end at the current tick; drop `center=True`"]))
+
+    def _go(self, op):
+        return _rolling(op, self.x, self.window, caller_loc() or self.loc)
+
+    def sum(self):
+        return self._go("rsum")
+
+    def mean(self):
+        return self._go("rmean")
+
+    def var(self):
+        return self._go("rvar")
+
+    def std(self):
+        return self._go("rstd")
+
+    def min(self):
+        return self._go("rmin")
+
+    def max(self):
+        return self._go("rmax")
+
+
+class _Ewm:
+    def __init__(self, x, span, loc):
+        self.x, self.span, self.loc = x, span, loc
+
+    def mean(self):
+        return ema(self.x, self.span)
+
+
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
+_ADDITIVE = {"add", "sub"}
+_COMPARE = {"gt", "ge", "lt", "le", "eq", "ne"}
+_SYMBOL = {"add": "+", "sub": "-", "mul": "*", "div": "/", "gt": ">", "ge": ">=", "lt": "<", "le": "<=",
+           "eq": "==", "ne": "!=", "min2": "minimum", "max2": "maximum", "and": "&", "or": "|"}
+
+
+def _poison(loc) -> Expr:
+    return Expr("const", (), (float("nan"),), ERROR, loc)
+
+
+def _is_number(x) -> bool:
+    return isinstance(x, numbers.Real) and not isinstance(x, bool)
+
+
+def _const(value, ty: Type, loc) -> Expr | None:
+    if _is_number(value):
+        return Expr("const", (), (float(value),), ty, loc)
+    if isinstance(value, bool):
+        return Expr("const", (), (1.0 if value else 0.0,), Bool, loc)
+    kind = type(value).__name__
+    report(Diagnostic("W0303", f"cannot use a `{kind}` inside a signal", loc,
+                      f"this is a {kind}, not a series or number",
+                      ["signals are compiled before they see data; pass data to `.backtest()` / `.live().update()`"]))
+    return None
+
+
+def _lift_pair(a, b, loc, literal_adopts_unit: bool):
+    """Turn Python numbers into constants. In + - compare min/max a bare number
+    takes the unit of the other side (``close - 1`` is a price); in * and / it
+    is a dimensionless ratio."""
+    if isinstance(a, Expr) and isinstance(b, Expr):
+        return a, b
+    if isinstance(a, Expr):
+        ty = a.ty if (literal_adopts_unit and a.ty.is_num) else Ratio
+        return a, _const(b, ty, loc)
+    ty = b.ty if (literal_adopts_unit and b.ty.is_num) else Ratio
+    return _const(a, ty, loc), b
+
+
+def _unit_hint(a: Type, b: Type, compare: bool = False) -> list[str]:
+    names = {a.name, b.name}
+    if compare:
+        return ["comparing different units is usually the wrong column; compare like with like, "
+                "or normalise both sides to ratios (e.g. `vol / rolling_mean(vol, n) > 1.5`)"]
+    if names == {"price", "volume"}:
+        return ["multiply them to get notional (`price * volume`), or divide for price per unit volume"]
+    if names == {"price", "ratio"}:
+        return ["to apply a return to a price write `close * (1 + r)`; to compare, use `close / ref - 1`"]
+    if "price^2" in names and "price" in names:
+        return ["`rolling_var` is in price²; did you mean `rolling_std` (in price)?"]
+    return ["convert one side so both have the same unit (divide by a reference to get a ratio)"]
+
+
+def _binary(op: str, a, b, loc) -> Expr:
+    is_cmp = op in _COMPARE
+    a, b = _lift_pair(a, b, loc, literal_adopts_unit=op in _ADDITIVE or is_cmp or op in ("min2", "max2"))
+    if a is None or b is None or a.ty.is_error or b.ty.is_error:
+        return _poison(loc)
+    sym = _SYMBOL.get(op, op)
+    if a.ty.is_bool or b.ty.is_bool:
+        side = "left" if a.ty.is_bool else "right"
+        report(Diagnostic("W0302", f"cannot use a boolean series with `{sym}`", loc,
+                          f"{side} side is a condition (bool)",
+                          ["use `where(cond, a, b)` to pick values, or `where(cond, 1.0, 0.0)` for a 0/1 series"]))
+        return _poison(loc)
+    if op in _ADDITIVE or op in ("min2", "max2"):
+        if a.ty != b.ty:
+            verb = {"add": "add", "sub": "subtract", "min2": "take the minimum of", "max2": "take the maximum of"}[op]
+            report(Diagnostic("W0201", f"cannot {verb} `{a.ty.name}` and `{b.ty.name}`", loc,
+                              f"left is {a.ty.name}, right is {b.ty.name}", _unit_hint(a.ty, b.ty)))
+            return _poison(loc)
+        return Expr(op, (a, b), (), a.ty, loc)
+    if is_cmp:
+        if a.ty != b.ty:
+            report(Diagnostic("W0202", f"cannot compare `{a.ty.name}` with `{b.ty.name}`", loc,
+                              f"left is {a.ty.name}, right is {b.ty.name}", _unit_hint(a.ty, b.ty, compare=True)))
+            return _poison(loc)
+        return Expr(op, (a, b), (), Bool, loc)
+    ty = a.ty * b.ty if op == "mul" else a.ty / b.ty
+    return Expr(op, (a, b), (), ty, loc)
+
+
+def _logic(op: str, a, b, loc) -> Expr:
+    if isinstance(a, bool) or isinstance(b, bool):
+        a = _const(a, Bool, loc) if isinstance(a, bool) else a
+        b = _const(b, Bool, loc) if isinstance(b, bool) else b
+    for side, v in (("left", a), ("right", b)):
+        if not isinstance(v, Expr):
+            if v is not None:
+                _const(v, Bool, loc)  # reports W0303 for odd types
+            report(Diagnostic("W0302", f"`{_SYMBOL[op]}` needs two conditions", loc,
+                              f"{side} side is not a condition", ["compare first, e.g. `(x > 0) & (y < 1)`"]))
+            return _poison(loc)
+    if a.ty.is_error or b.ty.is_error:
+        return _poison(loc)
+    for side, v in (("left", a), ("right", b)):
+        if not v.ty.is_bool:
+            report(Diagnostic("W0302", f"`{_SYMBOL[op]}` needs boolean series, found {v.ty.name}", loc,
+                              f"{side} side is {v.ty.name}",
+                              ["compare first, e.g. `(x > 0) & (y < 1)`; mind the parentheses: "
+                               "`&` binds tighter than `>`"]))
+            return _poison(loc)
+    return Expr(op, (a, b), (), Bool, loc)
+
+
+def _need_series(x, fname, loc) -> Expr | None:
+    if isinstance(x, Expr):
+        return None if x.ty.is_error else x
+    if _is_number(x):
+        return _const(x, Ratio, loc)
+    _const(x, Ratio, loc)
+    return None
+
+
+def _unary_num(op: str, x, loc, keep_unit=False, need_ratio=False, out: Type | None = None) -> Expr:
+    x = _need_series(x, op, loc)
+    if x is None:
+        return _poison(loc)
+    if x.ty.is_bool:
+        report(Diagnostic("W0302", f"`{op}` needs a numeric series, found a condition (bool)", loc, "bool",
+                          ["use `where(cond, 1.0, 0.0)` to turn a condition into numbers"]))
+        return _poison(loc)
+    if need_ratio and not x.ty.is_ratio:
+        hint = (f"try `{op}(x / lag(x, 1))` (a log return) or divide by a reference level first"
+                if op == "log" else "divide by a reference level first to make a dimensionless ratio")
+        report(Diagnostic("W0203", f"`{op}` needs a dimensionless ratio, found `{x.ty.name}`", loc,
+                          f"input is {x.ty.name}", [hint]))
+        return _poison(loc)
+    ty = out if out is not None else (x.ty if keep_unit else Ratio)
+    return Expr(op, (x,), (), ty, loc)
+
+
+def _pow(x, k, loc) -> Expr:
+    x = _need_series(x, "pow", loc)
+    if x is None:
+        return _poison(loc)
+    if not _is_number(k):
+        report(Diagnostic("W0301", "the exponent must be a constant number", loc, "series exponent",
+                          ["use `exp(k * log(x))` for a varying exponent on a ratio"]))
+        return _poison(loc)
+    k = float(k)
+    if x.ty.is_bool:
+        report(Diagnostic("W0302", "cannot raise a condition (bool) to a power", loc, "bool", []))
+        return _poison(loc)
+    if k == 2.0:  # x*x is exact and cheaper than pow
+        return Expr("mul", (x, x), (), x.ty.pow(2), loc)
+    if k == 0.5:
+        return Expr("sqrt", (x,), (), x.ty.pow(0.5), loc)
+    return Expr("pow", (x,), (k,), x.ty.pow(k), loc)
+
+
+def _window(n, fname: str, loc, minimum: int = 1, what: str = "window") -> int | None:
+    if isinstance(n, Expr):
+        report(Diagnostic("W0301", f"`{fname}` {what} must be a constant, not a series", loc,
+                          f"variable {what}",
+                          ["windows are fixed at compile time so live state has a fixed size"]))
+        return None
+    if isinstance(n, bool) or not isinstance(n, numbers.Integral):
+        if _is_number(n) and float(n).is_integer():
+            hint = [f"write `{int(n)}` instead of `{n!r}`"]
+        else:
+            hint = [f"{what}s count ticks, so they must be whole numbers"]
+        report(Diagnostic("W0301", f"`{fname}` {what} must be a whole number, found `{n!r}`", loc,
+                          f"{what} = {n!r}", hint))
+        return None
+    n = int(n)
+    if n < minimum:
+        extra = " (sample std/var need at least 2 points)" if minimum == 2 else ""
+        report(Diagnostic("W0301", f"`{fname}` {what} must be at least {minimum}{extra}, found {n}", loc,
+                          f"{what} = {n}", [f"use a {what} of {minimum} or more"]))
+        return None
+    return n
+
+
+def _lookahead_lag(loc, k: int) -> Diagnostic:
+    return Diagnostic(
+        "W0101", "lookahead bias: this reads data from the future", loc,
+        f"value from {k} tick{'s' if k != 1 else ''} in the future",
+        [f"use a positive lag for past data, e.g. `lag(x, {k})`",
+         "to judge a signal against future returns, do it outside the signal: "
+         "`weir.research.forward_returns(prices, k)`"])
+
+
+def _lookahead_bfill(loc) -> Diagnostic:
+    return Diagnostic("W0103", "lookahead bias: back-fill copies future values into the past", loc,
+                      "back-fill", ["use `ffill(x)` (carry the last known value forward) or `fillna(x, value)`"])
+
+
+def _full_sample(x: Expr, name: str, alt: str) -> Expr:
+    loc = caller_loc()
+    report(Diagnostic("W0102", f"lookahead bias: `.{name}()` summarises the whole history, including the future",
+                      loc, "full-sample statistic",
+                      [f"use a causal version: `{alt}`"]))
+    return _poison(loc)
+
+
+def _lag(x, k, loc, fname) -> Expr:
+    x = _need_series(x, fname, loc)
+    if x is None:
+        return _poison(loc)
+    if isinstance(k, numbers.Integral) and not isinstance(k, bool) and k < 0:
+        report(_lookahead_lag(loc, -int(k)))
+        return _poison(loc)
+    k = _window(k, fname, loc, minimum=1, what="lag")
+    if k is None:
+        return _poison(loc)
+    return Expr("lag", (x,), (k,), x.ty, loc)
+
+
+def _rolling(op, x, n, loc) -> Expr:
+    fname = {"rsum": "rolling_sum", "rmean": "rolling_mean", "rvar": "rolling_var", "rstd": "rolling_std",
+             "rmin": "rolling_min", "rmax": "rolling_max"}[op]
+    x = _need_series(x, fname, loc)
+    n = _window(n, fname, loc, minimum=2 if op in ("rvar", "rstd") else 1)
+    if x is None or n is None:
+        return _poison(loc)
+    if x.ty.is_bool:
+        report(Diagnostic("W0302", f"`{fname}` needs a numeric series, found a condition (bool)", loc, "bool",
+                          ["use `where(cond, 1.0, 0.0)` to count how often a condition held"]))
+        return _poison(loc)
+    ty = x.ty.pow(2) if op == "rvar" else x.ty
+    return Expr(op, (x,), (n,), ty, loc)
+
+
+def _where(cond, a, b, loc) -> Expr:
+    if isinstance(cond, bool):
+        cond = _const(cond, Bool, loc)
+    if not isinstance(cond, Expr):
+        report(Diagnostic("W0302", "the condition of `where` must be a boolean series", loc,
+                          "not a condition", ["compare first, e.g. `where(x > 0, a, b)`"]))
+        return _poison(loc)
+    if cond.ty.is_error:
+        return _poison(loc)
+    if not cond.ty.is_bool:
+        report(Diagnostic("W0302", f"the condition of `where` must be boolean, found {cond.ty.name}", loc,
+                          f"condition is {cond.ty.name}", ["compare first, e.g. `where(x > 0, a, b)`"]))
+        return _poison(loc)
+    a, b = _lift_pair(a, b, loc, literal_adopts_unit=True)
+    if a is None or b is None or a.ty.is_error or b.ty.is_error:
+        return _poison(loc)
+    if a.ty != b.ty:
+        report(Diagnostic("W0201", f"`where` branches have different units: `{a.ty.name}` and `{b.ty.name}`", loc,
+                          f"then-branch is {a.ty.name}, else-branch is {b.ty.name}", _unit_hint(a.ty, b.ty)))
+        return _poison(loc)
+    return Expr("where", (cond, a, b), (), a.ty, loc)
+
+
+# ---------------------------------------------------------------------------
+# Public functions
+# ---------------------------------------------------------------------------
+def lag(x, k: int = 1) -> Expr:
+    """Value of ``x`` from ``k`` ticks ago (NaN for the first ``k`` ticks)."""
+    return _lag(x, k, caller_loc(), "lag")
+
+
+def lead(x, k: int = 1) -> Expr:
+    """Always an error: a lead is lookahead by definition."""
+    loc = caller_loc()
+    report(_lookahead_lag(loc, int(k) if isinstance(k, numbers.Integral) else 1))
+    return _poison(loc)
+
+
+def diff(x, k: int = 1) -> Expr:
+    loc = caller_loc()
+    return _binary("sub", x, _lag(x, k, loc, "diff"), loc)
+
+
+def pct_change(x, k: int = 1) -> Expr:
+    """Simple return over ``k`` ticks: ``x / lag(x, k) - 1`` (a ratio)."""
+    loc = caller_loc()
+    return _binary("sub", _binary("div", x, _lag(x, k, loc, "pct_change"), loc), 1.0, loc)
+
+
+def log_return(x, k: int = 1) -> Expr:
+    loc = caller_loc()
+    return _unary_num("log", _binary("div", x, _lag(x, k, loc, "log_return"), loc), loc, need_ratio=True)
+
+
+def rolling_sum(x, n: int) -> Expr:
+    return _rolling("rsum", x, n, caller_loc())
+
+
+def rolling_mean(x, n: int) -> Expr:
+    return _rolling("rmean", x, n, caller_loc())
+
+
+def rolling_var(x, n: int) -> Expr:
+    """Sample variance (ddof=1) over the last ``n`` ticks, in unit²."""
+    return _rolling("rvar", x, n, caller_loc())
+
+
+def rolling_std(x, n: int) -> Expr:
+    """Sample standard deviation (ddof=1) over the last ``n`` ticks."""
+    return _rolling("rstd", x, n, caller_loc())
+
+
+def rolling_min(x, n: int) -> Expr:
+    return _rolling("rmin", x, n, caller_loc())
+
+
+def rolling_max(x, n: int) -> Expr:
+    return _rolling("rmax", x, n, caller_loc())
+
+
+def zscore(x, n: int) -> Expr:
+    """``(x - rolling_mean(x, n)) / rolling_std(x, n)``, a dimensionless ratio."""
+    loc = caller_loc()
+    return _binary("div", _binary("sub", x, _rolling("rmean", x, n, loc), loc), _rolling("rstd", x, n, loc), loc)
+
+
+def ema(x, span) -> Expr:
+    """Exponential moving average, ``alpha = 2 / (span + 1)`` (pandas ``ewm(span, adjust=False)``)."""
+    loc = caller_loc()
+    x = _need_series(x, "ema", loc)
+    span = _window(span, "ema", loc, minimum=1, what="span")
+    if x is None or span is None:
+        return _poison(loc)
+    if x.ty.is_bool:
+        report(Diagnostic("W0302", "`ema` needs a numeric series, found a condition (bool)", loc, "bool", []))
+        return _poison(loc)
+    return Expr("ema", (x,), (span,), x.ty, loc)
+
+
+def _stateful_unary(op, fname, x, loc, out=None) -> Expr:
+    x = _need_series(x, fname, loc)
+    if x is None:
+        return _poison(loc)
+    if x.ty.is_bool:
+        report(Diagnostic("W0302", f"`{fname}` needs a numeric series, found a condition (bool)", loc, "bool", []))
+        return _poison(loc)
+    return Expr(op, (x,), (), out if out is not None else x.ty, loc)
+
+
+def cumsum(x) -> Expr:
+    return _stateful_unary("cumsum", "cumsum", x, caller_loc())
+
+
+def cummax(x) -> Expr:
+    return _stateful_unary("cummax", "cummax", x, caller_loc())
+
+
+def cummin(x) -> Expr:
+    return _stateful_unary("cummin", "cummin", x, caller_loc())
+
+
+def expanding_mean(x) -> Expr:
+    """Mean of everything seen so far: the causal replacement for ``x.mean()``."""
+    return _stateful_unary("expmean", "expanding_mean", x, caller_loc())
+
+
+def expanding_std(x) -> Expr:
+    """Sample std of everything seen so far: the causal replacement for ``x.std()``."""
+    return _stateful_unary("expstd", "expanding_std", x, caller_loc())
+
+
+def ffill(x) -> Expr:
+    """Replace NaN with the last valid value (forward fill)."""
+    return _stateful_unary("ffill", "ffill", x, caller_loc())
+
+
+def bfill(x) -> Expr:
+    loc = caller_loc()
+    report(_lookahead_bfill(loc))
+    return _poison(loc)
+
+
+def isnan(x) -> Expr:
+    loc = caller_loc()
+    x = _need_series(x, "isnan", loc)
+    if x is None:
+        return _poison(loc)
+    return Expr("isnan", (x,), (), Bool, loc)
+
+
+def fillna(x, value) -> Expr:
+    loc = caller_loc()
+    return _where(isnan(x), value, x, loc)
+
+
+def where(cond, a, b=float("nan")) -> Expr:
+    """``a`` where ``cond`` holds, else ``b`` (NaN while ``cond`` is NaN)."""
+    return _where(cond, a, b, caller_loc())
+
+
+def minimum(a, b) -> Expr:
+    return _binary("min2", a, b, caller_loc())
+
+
+def maximum(a, b) -> Expr:
+    return _binary("max2", a, b, caller_loc())
+
+
+def clip(x, lo, hi) -> Expr:
+    loc = caller_loc()
+    return _binary("min2", _binary("max2", x, lo, loc), hi, loc)
+
+
+def log(x) -> Expr:
+    return _unary_num("log", x, caller_loc(), need_ratio=True)
+
+
+def exp(x) -> Expr:
+    return _unary_num("exp", x, caller_loc(), need_ratio=True)
+
+
+def sqrt(x) -> Expr:
+    loc = caller_loc()
+    x = _need_series(x, "sqrt", loc)
+    if x is None:
+        return _poison(loc)
+    return _unary_num("sqrt", x, loc, out=x.ty.pow(0.5) if x.ty.is_num else None)
+
+
+def sign(x) -> Expr:
+    return _unary_num("sign", x, caller_loc(), out=Ratio)
+
+
+def vwap(price, volume) -> Expr:
+    """Cumulative volume-weighted average price."""
+    loc = caller_loc()
+    return _binary("div", _stateful_unary("cumsum", "vwap", _binary("mul", price, volume, loc), loc),
+                   _stateful_unary("cumsum", "vwap", volume, loc), loc)
+
+
+def rolling_vwap(price, volume, n: int) -> Expr:
+    """Volume-weighted average price over the last ``n`` ticks."""
+    loc = caller_loc()
+    return _binary("div", _rolling("rsum", _binary("mul", price, volume, loc), n, loc),
+                   _rolling("rsum", volume, n, loc), loc)

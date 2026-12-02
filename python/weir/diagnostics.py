@@ -1,0 +1,195 @@
+"""Compiler diagnostics: rustc-style error messages that point at your source.
+
+Every error has a stable code (``W0101`` ...), a one-line message, the exact
+span of Python source that caused it (underlined with carets), a short label,
+and ``help`` lines that say how to fix it.  Run ``weir.explain_error("W0101")``
+for the long-form explanation of any code.
+"""
+
+from __future__ import annotations
+
+import inspect
+import linecache
+import os
+import sys
+from dataclasses import dataclass, field
+
+_PKG_DIR = os.path.dirname(os.path.abspath(__file__)) + os.sep
+
+
+@dataclass
+class Loc:
+    filename: str
+    lineno: int
+    end_lineno: int | None = None
+    col: int | None = None
+    end_col: int | None = None
+
+
+@dataclass
+class Diagnostic:
+    code: str
+    message: str
+    loc: Loc | None
+    label: str = ""
+    help: list[str] = field(default_factory=list)
+
+
+class WeirError(Exception):
+    """Raised when a signal fails to compile. ``str(err)`` is the rendered report."""
+
+    def __init__(self, diagnostics: list[Diagnostic]):
+        self.diagnostics = diagnostics
+        super().__init__(render_all(diagnostics))
+
+    @property
+    def codes(self) -> list[str]:
+        return [d.code for d in self.diagnostics]
+
+
+def caller_loc() -> Loc | None:
+    """Source location of the innermost frame outside the weir package.
+
+    On Python 3.11+ this includes the column span of the exact expression
+    being evaluated (``close + vol``, ``lag(close, -1)``), so errors can
+    underline it precisely.
+    """
+    f = sys._getframe(1)
+    while f is not None and os.path.abspath(f.f_code.co_filename).startswith(_PKG_DIR):
+        f = f.f_back
+    if f is None:
+        return None
+    pos = None
+    try:
+        pos = inspect.getframeinfo(f, context=0).positions  # type: ignore[attr-defined]
+    except Exception:
+        pass
+    if pos is not None and pos.lineno is not None:
+        return Loc(f.f_code.co_filename, pos.lineno, pos.end_lineno, pos.col_offset, pos.end_col_offset)
+    return Loc(f.f_code.co_filename, f.f_lineno)
+
+
+def _display_path(filename: str) -> str:
+    try:
+        rel = os.path.relpath(filename)
+        return rel if not rel.startswith("..") else filename
+    except ValueError:  # different drive on Windows
+        return filename
+
+
+def _use_color() -> bool:
+    if os.environ.get("NO_COLOR"):
+        return False
+    if os.environ.get("WEIR_COLOR") or os.environ.get("FORCE_COLOR"):
+        return True
+    return hasattr(sys.stderr, "isatty") and sys.stderr.isatty()
+
+
+def render(d: Diagnostic, color: bool | None = None) -> str:
+    color = _use_color() if color is None else color
+    red, blue, bold, cyan, reset = ("\x1b[31m", "\x1b[34m", "\x1b[1m", "\x1b[36m", "\x1b[0m") if color else ("",) * 5
+
+    out = [f"{bold}{red}error[{d.code}]{reset}{bold}: {d.message}{reset}"]
+    if d.loc is None:
+        for h in d.help:
+            out.append(f"  {blue}={reset} {bold}help{reset}: {h}")
+        return "\n".join(out)
+
+    loc = d.loc
+    src = linecache.getline(loc.filename, loc.lineno).rstrip("\n")
+    gutter = " " * len(str(loc.lineno))
+    col_txt = f":{loc.col + 1}" if loc.col is not None else ""
+    out.append(f"{gutter}{blue}-->{reset} {_display_path(loc.filename)}:{loc.lineno}{col_txt}")
+    out.append(f"{gutter} {blue}|{reset}")
+    if src:
+        out.append(f"{blue}{loc.lineno} |{reset} {src}")
+        if loc.col is not None:
+            end = loc.end_col if (loc.end_lineno in (None, loc.lineno) and loc.end_col) else len(src)
+            width = max(1, end - loc.col)
+            carets = " " * loc.col + "^" * width
+        else:
+            stripped = len(src) - len(src.lstrip())
+            carets = " " * stripped + "^" * max(1, len(src.strip()))
+        label = f" {d.label}" if d.label else ""
+        out.append(f"{gutter} {blue}|{reset} {red}{carets}{label}{reset}")
+    out.append(f"{gutter} {blue}|{reset}")
+    for i, h in enumerate(d.help):
+        prefix = f"{gutter} {blue}={reset} {bold}help{reset}: " if i == 0 else f"{gutter}         "
+        out.append(prefix + h)
+    return "\n".join(out)
+
+
+def render_all(diags: list[Diagnostic], color: bool | None = None) -> str:
+    body = "\n\n".join(render(d, color) for d in diags)
+    n = len(diags)
+    tail = f"\n\nweir: signal failed to compile ({n} error{'s' if n != 1 else ''})"
+    return "\n" + body + tail
+
+
+# --------------------------------------------------------------------------
+# Long-form explanations, like `rustc --explain`.
+# --------------------------------------------------------------------------
+EXPLANATIONS = {
+    "W0101": """Lookahead bias: reading a future value.
+
+A negative lag (or `shift(-k)`, or `lead`) makes the value at time t depend on
+data from time t+k. In a backtest this silently uses information you would not
+have had when trading, so the strategy looks better than it is. In live trading
+the value does not exist yet. Build signals from past data only; compare them to
+future returns only when *evaluating* the signal, outside the signal itself.""",
+    "W0102": """Lookahead bias: a statistic over the whole sample.
+
+`x.mean()`, `x.std()`, `x.max()` etc. summarise the entire history, including
+the future. Normalising by a full-sample mean is one of the most common hidden
+lookahead bugs in pandas research code. Use a causal statistic instead:
+`rolling_mean(x, n)` (last n ticks) or `expanding_mean(x)` (everything so far).""",
+    "W0103": """Lookahead bias: back-filling missing data.
+
+Back-fill copies the *next* valid value backwards in time. Use `ffill(x)`
+(carry the last known value forward) or handle gaps explicitly with
+`fillna(x, value)` / `where(...)`.""",
+    "W0104": """Lookahead bias: a centred window.
+
+A centred rolling window uses n/2 future ticks. Weir windows always end at the
+current tick.""",
+    "W0201": """Unit mismatch in addition, subtraction or min/max.
+
+Only quantities with the same unit can be added. A price plus a volume has no
+meaning. Multiply to combine units (price * volume = notional) or divide to make
+a dimensionless ratio (close / open).""",
+    "W0202": """Unit mismatch in a comparison.
+
+Comparing a price to a volume is almost always a bug (often the wrong column).
+Compare like with like, or compare dimensionless ratios.""",
+    "W0203": """A function that needs a dimensionless input got a unit.
+
+log, exp and powers with fractional exponents are only meaningful on pure
+numbers. `log(close)` depends on the currency you quote in; `log(close /
+lag(close, 1))` (the log return) does not.""",
+    "W0301": """Invalid window or lag.
+
+Windows and lags must be whole-number constants known at compile time, so the
+live engine can allocate a fixed amount of state.""",
+    "W0302": """Boolean used as a number, or number used as a condition.
+
+Comparisons produce boolean series. Use `where(cond, a, b)` to choose between
+values, or `where(cond, 1.0, 0.0)` to turn a condition into a 0/1 series.""",
+    "W0303": """Unsupported value inside a signal.
+
+Signals are compiled before they see any data, so they can only combine their
+inputs, other expressions, and plain numbers. Pass data when you call
+`.backtest()` or `.live().update()`.""",
+    "W0304": """Python control flow on a series.
+
+`if`, `and`, `or`, `not` and `while` would need the value of a series at
+compile time. Use `where(cond, a, b)` and the operators `&`, `|`, `~` instead.""",
+    "W0401": """A signal must return a single series expression.""",
+    "W0402": """Every signal input needs a unit annotation (Price, Volume, Notional,
+Ratio or Bool), so the compiler can check how the inputs are combined.""",
+    "W0403": """The returned series does not have the declared unit.""",
+    "W0404": """A signal was called with an argument of the wrong unit.""",
+}
+
+
+def explain_error(code: str) -> str:
+    return EXPLANATIONS.get(code.upper(), f"no explanation for {code}")

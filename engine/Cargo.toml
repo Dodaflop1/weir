@@ -1,0 +1,18 @@
+[package]
+name = "weir-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Execution engine for Weir signals: one set of kernels, two schedules (backtest and live)."
+license = "MIT"
+
+[lib]
+name = "weir_engine"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "unwind"

@@ -1,0 +1,249 @@
+"""Front end: unit inference, every error code, and the IR."""
+
+import os
+import sys
+import unittest
+
+import numpy as np
+
+os.environ["NO_COLOR"] = "1"  # rendering assertions compare plain text
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
+
+import weir  # noqa: E402
+from weir import (Bool, Notional, Price, Ratio, Volume, WeirError, ema, lag, lead, log, rolling_mean,  # noqa: E402
+                  rolling_std, rolling_var, signal, sqrt, vwap, where)
+from weir.compiler import Signal  # noqa: E402
+
+
+def codes(fn) -> list:
+    try:
+        Signal(fn)
+    except WeirError as e:
+        return e.codes
+    return []
+
+
+class Units(unittest.TestCase):
+    def test_inference(self):
+        @signal
+        def notional(close: Price, vol: Volume):
+            return close * vol
+
+        @signal
+        def var(close: Price):
+            return rolling_var(close, 10)
+
+        @signal
+        def std_from_var(close: Price):
+            return sqrt(rolling_var(close, 10))
+
+        @signal
+        def vw(close: Price, vol: Volume):
+            return vwap(close, vol)
+
+        @signal
+        def ret(close: Price):
+            return weir.pct_change(close, 5)
+
+        @signal
+        def cond(close: Price):
+            return close > ema(close, 10)
+
+        self.assertEqual(notional.output_type, Notional)
+        self.assertEqual(var.output_type.name, "price^2")
+        self.assertEqual(std_from_var.output_type, Price)
+        self.assertEqual(vw.output_type, Price)
+        self.assertEqual(ret.output_type, Ratio)
+        self.assertEqual(cond.output_type, Bool)
+
+    def test_literals_take_the_other_sides_unit(self):
+        @signal
+        def f(close: Price) -> Price:
+            return close - 1  # 1 is a price here
+
+        @signal
+        def g(close: Price) -> Price:
+            return 2 * close  # 2 is dimensionless here
+
+        self.assertEqual(f.output_type, Price)
+        self.assertEqual(g.output_type, Price)
+
+
+class Errors(unittest.TestCase):
+    def test_lookahead(self):
+        def neg_lag(close: Price):
+            return lag(close, -1)
+
+        def shift_neg(close: Price):
+            return close.shift(-3)
+
+        def use_lead(close: Price):
+            return lead(close)
+
+        def full_mean(close: Price):
+            return close / close.mean()
+
+        def full_std(close: Price):
+            return close / close.std()
+
+        def back_fill(close: Price):
+            return close.bfill()
+
+        def fillna_bfill(close: Price):
+            return close.fillna(method="bfill")
+
+        def centred(close: Price):
+            return close.rolling(5, center=True).mean()
+
+        def index_future(close: Price):
+            return close[1]
+
+        self.assertEqual(codes(neg_lag), ["W0101"])
+        self.assertEqual(codes(shift_neg), ["W0101"])
+        self.assertEqual(codes(use_lead), ["W0101"])
+        self.assertEqual(codes(full_mean), ["W0102"])
+        self.assertEqual(codes(full_std), ["W0102"])
+        self.assertEqual(codes(back_fill), ["W0103"])
+        self.assertEqual(codes(fillna_bfill), ["W0103"])
+        self.assertEqual(codes(centred), ["W0104"])
+        self.assertEqual(codes(index_future), ["W0101"])
+
+    def test_units(self):
+        def add(close: Price, vol: Volume):
+            return close + vol
+
+        def cmp(close: Price, vol: Volume):
+            return vol > close
+
+        def logp(close: Price):
+            return log(close)
+
+        def branches(close: Price, vol: Volume):
+            return where(close > 0, close, vol)
+
+        def var_vs_price(close: Price):
+            return close - rolling_var(close, 10)
+
+        self.assertEqual(codes(add), ["W0201"])
+        self.assertEqual(codes(cmp), ["W0202"])
+        self.assertEqual(codes(logp), ["W0203"])
+        self.assertEqual(codes(branches), ["W0201"])
+        self.assertEqual(codes(var_vs_price), ["W0201"])
+
+    def test_windows_and_types(self):
+        def float_window(close: Price):
+            return rolling_mean(close, 20.5)
+
+        def series_window(close: Price):
+            return rolling_mean(close, close)
+
+        def std_of_one(close: Price):
+            return rolling_std(close, 1)
+
+        def bool_math(close: Price):
+            return (close > 1) + 1
+
+        def python_if(close: Price):
+            return close if close > 0 else -close
+
+        def bad_where(close: Price):
+            return where(close, close, 0)
+
+        def data_inside(close: Price):
+            return close + np.arange(3)
+
+        self.assertEqual(codes(float_window), ["W0301"])
+        self.assertEqual(codes(series_window), ["W0301"])
+        self.assertEqual(codes(std_of_one), ["W0301"])
+        self.assertEqual(codes(bool_math), ["W0302"])
+        self.assertEqual(codes(python_if), ["W0304"])
+        self.assertEqual(codes(bad_where), ["W0302"])
+        self.assertEqual(codes(data_inside), ["W0303"])
+
+    def test_signature(self):
+        def no_ann(close):
+            return close
+
+        def returns_number(close: Price):
+            return 1.0
+
+        def wrong_return(close: Price) -> Ratio:
+            return close
+
+        self.assertEqual(codes(no_ann), ["W0402"])
+        self.assertEqual(codes(returns_number), ["W0401"])
+        self.assertEqual(codes(wrong_return), ["W0403"])
+
+    def test_errors_are_collected_not_cascaded(self):
+        def many(close: Price, vol: Volume):
+            a = lag(close, -1)
+            b = close + vol
+            c = a + b  # depends on two broken values: must not add a third error
+            return c / log(close)
+
+        self.assertEqual(codes(many), ["W0101", "W0201", "W0203"])
+
+    def test_rendering_points_at_the_expression(self):
+        def bad(close: Price, vol: Volume):
+            return close + vol
+
+        try:
+            Signal(bad)
+        except WeirError as e:
+            text = str(e)
+        self.assertIn("error[W0201]: cannot add `price` and `volume`", text)
+        self.assertIn("return close + vol", text)
+        self.assertIn("^^^^^^^^^^^ left is price, right is volume", text)
+        self.assertIn("help:", text)
+
+    def test_composition_checks_units(self):
+        @signal
+        def spread(a: Price, b: Price) -> Price:
+            return a - b
+
+        @signal
+        def uses(close: Price):
+            return spread(close, ema(close, 5))
+
+        def misuse(close: Price, vol: Volume):
+            return spread(close, vol)
+
+        self.assertEqual(uses.output_type, Price)
+        self.assertEqual(codes(misuse), ["W0404"])
+
+
+class IRTests(unittest.TestCase):
+    def test_cse_and_const_folding(self):
+        @signal
+        def f(close: Price):
+            m = rolling_mean(close, 20)
+            m2 = rolling_mean(close, 20)  # same expression: merged
+            return (close - m) / (m2 * (2.0 * 3.0 - 5.0))  # constant folded to 1.0
+
+        ops = [n.op for n in f.ir.nodes]
+        self.assertEqual(ops.count("rmean"), 1)
+        consts = [n.params[0] for n in f.ir.nodes if n.op == "const"]
+        self.assertEqual(consts, [1.0])
+
+    def test_text_roundtrip_shape(self):
+        @signal
+        def f(close: Price, vol: Volume):
+            return vwap(close, vol)
+
+        text = f.ir.to_text()
+        self.assertTrue(text.startswith("weir-ir 1\ninputs 2\n"))
+        self.assertIn("cumsum 1", text)
+        self.assertTrue(text.rstrip().splitlines()[-1].startswith("output "))
+
+    def test_missing_column_suggests_name(self):
+        @signal
+        def f(close: Price):
+            return close
+
+        with self.assertRaises(KeyError) as cm:
+            f.backtest({"clsoe": np.ones(3)})
+        self.assertIn("did you mean 'clsoe'", str(cm.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

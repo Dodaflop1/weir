@@ -1,0 +1,120 @@
+"""Unit (dimension) algebra for Weir.
+
+Every numeric series carries a unit built from two base dimensions, ``price``
+and ``volume``, with rational exponents (so ``sqrt(price**2)`` is ``price``
+again). Adding a price to a volume is a compile-time error, dividing a price by
+a price gives a dimensionless ``ratio``, and price * volume is ``notional``.
+
+Boolean series (the result of comparisons) are a separate kind, as is the
+internal ``error`` kind used to stop one mistake from producing a cascade of
+follow-on errors.
+"""
+
+from __future__ import annotations
+
+from fractions import Fraction
+
+_BASE = ("price", "volume")
+
+
+class Type:
+    """The static type of a series: a unit, ``bool``, or the internal error type."""
+
+    __slots__ = ("kind", "dims")
+
+    def __init__(self, kind: str, dims: tuple = ()):
+        self.kind = kind  # "num" | "bool" | "error"
+        self.dims = dims  # tuple of (base, Fraction) with non-zero exponents, sorted
+
+    # --- constructors -----------------------------------------------------
+    @staticmethod
+    def unit(**exps) -> "Type":
+        dims = tuple(sorted((k, Fraction(v)) for k, v in exps.items() if Fraction(v) != 0))
+        for k, _ in dims:
+            if k not in _BASE:
+                raise ValueError(f"unknown base dimension {k!r}")
+        return Type("num", dims)
+
+    # --- predicates -------------------------------------------------------
+    @property
+    def is_num(self) -> bool:
+        return self.kind == "num"
+
+    @property
+    def is_bool(self) -> bool:
+        return self.kind == "bool"
+
+    @property
+    def is_error(self) -> bool:
+        return self.kind == "error"
+
+    @property
+    def is_ratio(self) -> bool:
+        return self.kind == "num" and not self.dims
+
+    # --- algebra ----------------------------------------------------------
+    def _exp(self) -> dict:
+        return dict(self.dims)
+
+    def __mul__(self, other: "Type") -> "Type":
+        e = self._exp()
+        for k, v in other.dims:
+            e[k] = e.get(k, Fraction(0)) + v
+        return Type.unit(**e)
+
+    def __truediv__(self, other: "Type") -> "Type":
+        e = self._exp()
+        for k, v in other.dims:
+            e[k] = e.get(k, Fraction(0)) - v
+        return Type.unit(**e)
+
+    def pow(self, k) -> "Type":
+        k = Fraction(k).limit_denominator(1000)
+        return Type.unit(**{b: v * k for b, v in self.dims})
+
+    # --- identity ---------------------------------------------------------
+    def __eq__(self, other) -> bool:
+        return isinstance(other, Type) and self.kind == other.kind and self.dims == other.dims
+
+    def __hash__(self) -> int:
+        return hash((self.kind, self.dims))
+
+    def __repr__(self) -> str:
+        return self.name
+
+    @property
+    def name(self) -> str:
+        if self.kind != "num":
+            return self.kind
+        named = _NAMES.get(self.dims)
+        if named:
+            return named
+        num = [_fmt(b, v) for b, v in self.dims if v > 0]
+        den = [_fmt(b, -v) for b, v in self.dims if v < 0]
+        if not num:
+            return "1/" + "·".join(den)
+        return "·".join(num) + ("/" + "·".join(den) if den else "")
+
+
+def _fmt(base: str, e: Fraction) -> str:
+    if e == 1:
+        return base
+    sup = str(e) if e.denominator != 1 else str(e.numerator)
+    return f"{base}^{sup}"
+
+
+Price = Type.unit(price=1)
+Volume = Type.unit(volume=1)
+Notional = Type.unit(price=1, volume=1)
+Ratio = Type.unit()
+Bool = Type("bool")
+ERROR = Type("error")
+
+_NAMES = {
+    Price.dims: "price",
+    Volume.dims: "volume",
+    Notional.dims: "notional",
+    Ratio.dims: "ratio",
+}
+
+ANNOTATION_TYPES = {"Price": Price, "Volume": Volume, "Notional": Notional, "Ratio": Ratio, "Bool": Bool}

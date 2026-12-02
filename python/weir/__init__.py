@@ -1,0 +1,41 @@
+"""Weir: write a trading signal once; backtest it and run it live with the same
+kernels, so the two can never disagree. Lookahead bias and unit mistakes are
+compile errors.
+
+    from weir import signal, Price, Volume, Ratio, ema, rolling_std, rolling_mean
+
+    @signal
+    def mean_rev(close: Price, vol: Volume) -> Ratio:
+        z = (close - ema(close, 20)) / rolling_std(close, 20)
+        return z.where(vol > rolling_mean(vol, 50))
+
+    hist = mean_rev.backtest(df)            # full history, column at a time
+    live = mean_rev.live()                  # O(1) per tick
+    live.update(close=101.25, vol=300)
+"""
+
+from . import research
+from .compiler import IR, LiveSignal, Signal, signal
+from .diagnostics import WeirError, explain_error
+from .expr import (Expr, bfill, clip, cummax, cummin, cumsum, diff, ema, exp, expanding_mean, expanding_std, ffill,
+                   fillna, isnan, lag, lead, log, log_return, maximum, minimum, pct_change, rolling_max, rolling_mean,
+                   rolling_min, rolling_std, rolling_sum, rolling_var, rolling_vwap, sign, sqrt, vwap, where, zscore)
+from .units import Bool, Notional, Price, Ratio, Volume
+
+__version__ = "0.1.0"
+
+
+def engine() -> str:
+    """Which engine runs by default: ``"rust"`` if the native library is built, else ``"python"``."""
+    from . import engine_rust
+    return "rust" if engine_rust.available() else "python"
+
+
+__all__ = [
+    "research", "signal", "Signal", "LiveSignal", "IR", "WeirError", "explain_error", "engine", "Expr",
+    "Price", "Volume", "Notional", "Ratio", "Bool",
+    "lag", "lead", "diff", "pct_change", "log_return",
+    "rolling_sum", "rolling_mean", "rolling_var", "rolling_std", "rolling_min", "rolling_max", "zscore",
+    "ema", "cumsum", "cummax", "cummin", "expanding_mean", "expanding_std", "ffill", "bfill", "fillna", "isnan",
+    "where", "minimum", "maximum", "clip", "log", "exp", "sqrt", "sign", "vwap", "rolling_vwap",
+]

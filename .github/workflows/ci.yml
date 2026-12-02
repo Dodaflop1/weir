@@ -1,0 +1,36 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Python dependencies
+        run: python -m pip install numpy pandas
+      - name: Build the Rust engine
+        run: python scripts/build_engine.py
+      - name: Check the Rust engine is the one under test
+        run: python -c "import sys; sys.path.insert(0, 'python'); import weir; assert weir.engine() == 'rust', weir.engine()"
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+      - name: Run examples
+        shell: bash
+        run: |
+          PYTHONPATH=python python examples/quickstart.py
+          # the mistakes example must fail to compile, with 5 errors
+          ! PYTHONPATH=python python examples/mistakes.py 2> err.txt
+          grep -q "failed to compile (5 errors)" err.txt

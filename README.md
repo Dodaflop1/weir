@@ -1,0 +1,239 @@
+# Weir
+
+[![tests](https://github.com/Dodaflop1/weir/actions/workflows/ci.yml/badge.svg)](https://github.com/Dodaflop1/weir/actions/workflows/ci.yml)
+
+**Write a trading signal once. Backtest it and run it live with the same compiled kernels, so the two can never disagree. Lookahead bias and unit mistakes are compile errors.**
+
+```python
+from weir import signal, Price, Volume, Ratio, ema, rolling_mean, rolling_std
+
+@signal
+def mean_rev(close: Price, vol: Volume) -> Ratio:
+    z = (close - ema(close, 20)) / rolling_std(close, 20)
+    return z.where(vol > rolling_mean(vol, 50))
+
+history = mean_rev.backtest(df)        # full history, column at a time
+live = mean_rev.live()                 # one tick at a time, O(1) work
+live.update(close=101.25, vol=300)
+```
+
+Weir is a small compiled language for streaming time-series signals. It is embedded in Python, so you write ordinary Python and need no new syntax, and it runs on a dependency-free Rust engine.
+
+---
+
+## The problem
+
+Quant research usually happens in pandas and production happens in C++, Rust or Java. That split causes three well-known problems:
+
+1. **The backtest and the live code disagree.** Someone rewrites the signal for production, and the rewrite is subtly different: a different warm-up, NaN handling or EMA convention. The backtest you trusted no longer describes what is trading.
+2. **Lookahead bias slips in silently.** `shift(-1)`, normalising by `x.mean()`, `bfill()` and centred windows all leak future data into the past. pandas accepts all of them without complaint, and the backtest looks great.
+3. **Live updates are slow.** pandas has no incremental mode, so "the signal for this new tick" means recomputing over a trailing window on every tick.
+
+Weir solves all three by construction rather than by discipline.
+
+## What a mistake looks like
+
+Weir checks every expression as you build it and reports **all** problems at once, each pointing at the exact code with a suggested fix:
+
+```text
+error[W0101]: lookahead bias: this reads data from the future
+ --> examples/mistakes.py:7:16
+  |
+7 |     tomorrow = lag(close, -1)                 # peeks at the future
+  |                ^^^^^^^^^^^^^^ value from 1 tick in the future
+  |
+  = help: use a positive lag for past data, e.g. `lag(x, 1)`
+          to judge a signal against future returns, do it outside the signal: `weir.research.forward_returns(prices, k)`
+
+error[W0102]: lookahead bias: `.mean()` summarises the whole history, including the future
+ --> examples/mistakes.py:8:20
+  |
+8 |     norm = close / close.mean()               # full-sample mean: lookahead
+  |                    ^^^^^^^^^^^^ full-sample statistic
+  |
+  = help: use a causal version: `rolling_mean(x, n)` or `expanding_mean(x)`
+
+error[W0201]: cannot add `price` and `volume`
+ --> examples/mistakes.py:9:16
+  |
+9 |     pressure = close + vol                    # price + volume
+  |                ^^^^^^^^^^^ left is price, right is volume
+  |
+  = help: multiply them to get notional (`price * volume`), or divide for price per unit volume
+
+error[W0202]: cannot compare `volume` with `price`
+  --> examples/mistakes.py:10:14
+   |
+10 |     vol_ok = vol > close                      # compares volume with price
+   |              ^^^^^^^^^^^ left is volume, right is price
+   |
+   = help: comparing different units is usually the wrong column; compare like with like, or normalise both sides to ratios (e.g. `vol / rolling_mean(vol, n) > 1.5`)
+
+error[W0203]: `log` needs a dimensionless ratio, found `price`
+  --> examples/mistakes.py:11:13
+   |
+11 |     trend = log(close)                        # log of a currency amount
+   |             ^^^^^^^^^^ input is price
+   |
+   = help: try `log(x / lag(x, 1))` (a log return) or divide by a reference level first
+
+weir: signal failed to compile (5 errors)
+```
+
+One broken value never causes a cascade of follow-on errors. `weir.explain_error("W0102")` gives the long-form explanation of any error code.
+
+| Code | Catches |
+|---|---|
+| W0101 | negative lag / `shift(-k)` / `lead` / `x[+k]`: reading the future |
+| W0102 | `x.mean()`, `.std()`, `.max()`, `.rank()`…: full-sample statistics (lookahead) |
+| W0103 | `bfill()`, `fillna(method="bfill")`: back-filling from the future |
+| W0104 | `rolling(n, center=True)`: centred windows |
+| W0201/2 | adding or comparing different units (price + volume, price vs price²) |
+| W0203 | `log`/`exp` of a quantity with a unit (e.g. `log(close)` instead of a log return) |
+| W0301 | non-integer, non-constant or too-small windows and lags |
+| W0302 | using a condition as a number, or a number as a condition |
+| W0304 | Python `if`/`and`/`or` on a series (use `where`, `&`, `|`, `~`) |
+| W040x | missing unit annotations, wrong return unit, calling a signal with the wrong units |
+
+## Guarantees, and how they are tested
+
+| Guarantee | How it holds | How it is tested |
+|---|---|---|
+| **Backtest = live, bit for bit** | Every stateful operator is one `step(x) -> y` kernel. A backtest runs each kernel over its whole column; live runs every kernel once per tick. Each kernel sees identical inputs in identical order either way. | 300 random programs (median 11 nodes, up to 72) on random data with NaNs and ±inf: outputs compared bitwise across backtest, per-tick `update` and in-engine feeding. |
+| **No lookahead** | The language has no operator that can read the future; the ones that would are compile errors. | For every random program, the data after time *k* is replaced with noise and outputs before *k* must be bitwise unchanged. |
+| **Two independent implementations agree** | A readable pure-Python reference engine mirrors the Rust engine operation for operation. | Rust and Python must match bit for bit on every random program without `log`/`exp`/`pow` (libm may differ by an ulp there). Planted bugs as small as one rounding step are caught. |
+| **Matches pandas semantics** | Same window, warm-up, `ddof` and NaN conventions as `rolling(n)`, `ewm(span, adjust=False)`, `shift` etc. | Every operator against pandas on data with NaNs. |
+| **Numerically stable** | See below. | Rolling std at 1e6 ± 1e-3 over 200k ticks vs exact two-pass: **9e-14** relative error (pandas: **5e-3**). |
+
+## Benchmarks
+
+Measured with `python bench/bench.py` (Windows 11, AMD Zen 4 CPU, single thread, best of 5). Every result is checked against **exact two-pass recomputation** before anything is timed. pandas is not used as the reference because it drifts.
+
+**Live: one new tick produces one signal value**
+
+| signal | pandas (recompute trailing buffer) | Weir via Python | Weir engine only |
+|---|---:|---:|---:|
+| `mean_rev` | 441 µs | 1.02 µs | 37 ns |
+| `vwap_dev` | 637 µs | 1.02 µs | 47 ns |
+
+Through the Python binding Weir is about **430× faster** per tick. Inside the engine it is over **10,000× faster**, and the remaining ~1 µs is the cost of a Python function call.
+
+**Backtest: full history**
+
+| signal | ticks | pandas | Weir | speed-up | pandas max rel. error | Weir max rel. error |
+|---|---:|---:|---:|---:|---:|---:|
+| `mean_rev` | 1,000,000 | 40.4 ms | 29.3 ms | 1.4× | 8.0e-08 | 5.9e-15 |
+| `vwap_dev` | 1,000,000 | 58.7 ms | 34.4 ms | 1.7× | 1.9e-10 | 1.8e-10 |
+| `mean_rev` | 10,000,000 | 416 ms | 301 ms | 1.4× | **4.5e-06** | 5.5e-15 |
+| `vwap_dev` | 10,000,000 | 613 ms | 357 ms | 1.7× | 3.6e-10 | 3.3e-10 |
+
+Honest reading: on whole-history backtests Weir is only modestly faster than pandas, whose rolling functions are already compiled C. The large win is **live updates**, plus **accuracy on long series**: pandas' rolling std error grows with series length, while Weir's stays at machine precision. (`vwap_dev` errors are similar for both because they are dominated by the conditioning of the signal itself.) Full results are in [bench/results.md](bench/results.md).
+
+## How it works
+
+```text
+ @signal def f(close: Price, ...)          Python, run once at decoration time
+            │  trace with symbolic inputs
+            ▼
+ expression graph ── type check ──► diagnostics (units, lookahead, windows, bools)
+            │  lower: topological sort, CSE, constant folding
+            ▼
+ flat IR  (text, versioned)  ── e.g.  rmean 1 0 1 50.0
+            │
+            ▼
+ Rust engine (no deps, C ABI via ctypes)
+   ├─ batch():  column schedule, node by node, tight loops, columns freed after last use
+   └─ Stream:   row schedule, one pass over the nodes per tick, no allocation
+            ▲ both call the same kernel `step` functions
+```
+
+`signal.explain()` prints the compiled program with the unit of every node and the size of the live state:
+
+```text
+signal mean_rev(close: price, vol: volume) -> ratio
+  %0   = input vol                          : volume
+  %1   = rmean(%0, 50)                      : volume
+  %2   = gt(%0, %1)                         : bool
+  %3   = input close                        : price
+  %4   = ema(%3, 20)                        : price
+  %5   = sub(%3, %4)                        : price
+  %6   = rstd(%3, 20)                       : price
+  %7   = div(%5, %6)                        : ratio
+  %8   = const nan                          : ratio
+  %9   = where(%2, %7, %8)                  : ratio
+  return %9
+live state: 87 floats (696 bytes), O(1) work per tick
+```
+
+**Kernel details:**
+
+- **Rolling sum/mean**: Neumaier-compensated add/remove, plus an exact recompute each time the ring buffer wraps (amortised O(1)), so drift is bounded instead of growing with series length.
+- **Rolling variance/std**: Welford add/remove on values shifted by a pivot, re-centred at each wrap. This is the step that takes the error from pandas' 5e-3 to 9e-14 on high-priced, low-volatility series.
+- **Rolling min/max**: a monotonic deque, amortised O(1).
+- **Units**: rational exponents over the base dimensions `price` and `volume`. `sqrt(rolling_var(close, n))` is a price again, `price * volume` is notional, and `price / price` is a ratio. Bare numbers take the unit of the other operand in `+ - < where` and are dimensionless in `* /`.
+
+**NaN semantics.** The rules are the same in both engines and match pandas defaults:
+- Windowed operators return NaN until they are full, and while any NaN is inside the window.
+- `cumsum`/`cummax`/`ema` return NaN at a NaN tick and leave their state unchanged.
+- Comparisons involving NaN return NaN, not `False`, so `where` stays undefined during warm-up instead of silently choosing a branch.
+
+## Where Weir sits
+
+| | Open | Same code for backtest and live | Live updates in µs | Catches lookahead at compile time | Units |
+|---|:-:|:-:|:-:|:-:|:-:|
+| pandas / NumPy | ✓ | ✗ | ✗ | ✗ | ✗ |
+| Polars | ✓ | ✗ (batch) | ✗ | ✗ | ✗ |
+| kdb+/q | ✗ | ✓ | ✓ | ✗ | ✗ |
+| DolphinDB reactive engine | ✗ | ✓ | ✓ | ✗ | ✗ |
+| Event processing (StreamBase, Apama, Esper) | mostly ✗ | ✓ | ms | ✗ | ✗ |
+| Beam / Flink / Pathway | ✓ | ✓ | ms–s | ✗ | ✗ |
+| Pine Script / MQL | ✗ (one platform) | n/a | n/a | partial | ✗ |
+| **Weir** | ✓ | ✓ (bit-identical) | ✓ | ✓ | ✓ |
+
+To my knowledge, no other tool combines all five of these.
+
+## Install and run
+
+Requires Python ≥ 3.11 (for precise error spans), numpy, and a Rust toolchain to build the engine. Without the engine, Weir falls back to the pure-Python reference engine, which is correct but slow.
+
+```bash
+python scripts/build_engine.py     # cargo build --release, copies the library into python/weir/_lib
+pip install -e .                   # or: export PYTHONPATH=python
+python examples/quickstart.py
+python -m unittest discover -s tests
+python bench/bench.py
+```
+
+Set `WEIR_ENGINE=python` to force the reference engine.
+
+## API
+
+**Inputs and outputs** are annotated with `Price`, `Volume`, `Notional`, `Ratio` or `Bool`.
+
+| Category | Functions |
+|---|---|
+| Time | `lag`, `diff`, `pct_change`, `log_return`, `ffill`, `fillna`, `isnan` |
+| Rolling (window `n`) | `rolling_sum/mean/var/std/min/max`, `zscore`, `rolling_vwap` |
+| Recursive and cumulative | `ema`, `cumsum`, `cummax`, `cummin`, `expanding_mean`, `expanding_std`, `vwap` |
+| Element-wise | `+ - * / ** abs`, `log`, `exp`, `sqrt`, `sign`, `minimum`, `maximum`, `clip`, `where` |
+| Logic | `> >= < <= == !=`, `&`, `|`, `~` |
+| pandas-style methods | `x.shift(k)`, `x.diff()`, `x.rolling(n).mean()`, `x.ewm(span=n).mean()`, `x.where(c)`, `x.ffill()` |
+| Composition | calling a `@signal` inside another inlines it, with its units checked |
+| Evaluation (may look ahead) | `weir.research.forward_returns`, `weir.research.information_coefficient` |
+
+## Limitations and roadmap
+
+Weir v0.1 is a working core, not a finished product. These are known gaps, roughly in priority order:
+
+- [ ] **JIT compilation** with Cranelift: fuse each signal into one native loop. The backtest speed-up is the main target.
+- [ ] **Fixed-point prices** (`Price[ticks=0.01]`), so price arithmetic is exact.
+- [ ] **Timestamps and time-based windows** (`rolling_mean(x, "5min")`), and irregular ticks.
+- [ ] **Many instruments at once**: cross-sectional `rank`/`demean` across instruments at each timestamp.
+- [ ] **Multiple outputs** per signal, and stateful order/position logic.
+- [ ] **Polars and Arrow input**, plus a native Rust API without the Python call overhead for live use.
+- [ ] **Wheels on PyPI** with prebuilt engines for Linux, macOS and Windows.
+- [ ] An optional standalone `.weir` syntax for non-Python deployments.
+
+## License
+
+MIT
