@@ -424,7 +424,220 @@ class FFill:
         return self.v
 
 
+# --- time windows (#3) --------------------------------------------------------
+# pandas' `rolling("5min")`: the window at tick t holds the ticks in (t - w, t]
+# (closed on the right) and skips NaN values (min_periods=1). Each kernel keeps
+# a deque of (t, x) pairs; a step evicts pairs with t' <= t - w, then pushes
+# (t, x). These mirror the `Time*` kernels in engine/src/kernels.rs.
+_LN2 = 0.6931471805599453  # std::f64::consts::LN_2
+_INF = math.inf
+
+
+def half_pow(y):
+    """``0.5 ** y`` for ``y >= 0`` with ``+ - * /`` only, so both engines agree
+    bit for bit on every platform (libm's ``pow`` may differ by an ulp)."""
+    if _isnan(y) or y <= 0.0:
+        return 1.0
+    if y >= 1000.0:
+        return 0.0
+    n = math.floor(y)
+    z = -(y - n) * _LN2
+    p = 1.0
+    k = 20.0
+    while k >= 1.0:
+        p = 1.0 + z * p / k
+        k -= 1.0
+    return p * math.ldexp(1.0, -n)
+
+
+class TimeSum:
+    """Sum or mean over a time window. Finite values use Neumaier add/remove,
+    infinities are counted; an exact recompute runs whenever as many steps have
+    passed as the window holds values (amortised O(1))."""
+
+    def __init__(self, w, mean=False):
+        self.w = w
+        self.mean = mean
+        self.dq = deque()
+        self.acc = _Neumaier()
+        self.pinf = 0
+        self.ninf = 0
+        self.since = 0
+
+    def step(self, x, t):
+        if _isnan(t):
+            return NAN
+        dq = self.dq
+        edge = t - self.w
+        while dq and dq[0][0] <= edge:
+            v = dq.popleft()[1]
+            if v == _INF:
+                self.pinf -= 1
+            elif v == -_INF:
+                self.ninf -= 1
+            else:
+                self.acc.add(-v)
+        if not _isnan(x):
+            dq.append((t, x))
+            if x == _INF:
+                self.pinf += 1
+            elif x == -_INF:
+                self.ninf += 1
+            else:
+                self.acc.add(x)
+        self.since += 1
+        if self.since >= len(dq):
+            self.since = 0
+            acc = _Neumaier()
+            for _, v in dq:
+                if math.isfinite(v):
+                    acc.add(v)
+            self.acc = acc
+        n = len(dq)
+        if n == 0 or (self.pinf and self.ninf):
+            return NAN
+        s = _INF if self.pinf else (-_INF if self.ninf else self.acc.value())
+        return s / n if self.mean else s
+
+
+class TimeVar:
+    """Sample variance / std (ddof=1) over a time window (see ``RollVar``).
+    NaN with fewer than two values or while an infinity is in the window."""
+
+    def __init__(self, w, std=False):
+        self.w = w
+        self.std = std
+        self.dq = deque()
+        self.inf = 0
+        self.since = 0
+        self.k = 0
+        self.pivot = NAN
+        self.mean = 0.0
+        self.m2 = 0.0
+
+    _add = RollVar._add
+    _remove = RollVar._remove
+
+    def _recompute(self):
+        self.pivot = next((v for _, v in self.dq if math.isfinite(v)), NAN)
+        k = 0
+        s = _Neumaier()
+        for _, v in self.dq:
+            if math.isfinite(v):
+                k += 1
+                s.add(v - self.pivot)
+        self.k = k
+        if k == 0:
+            self.mean = 0.0
+            self.m2 = 0.0
+            return
+        mean = s.value() / k
+        m2 = _Neumaier()
+        for _, v in self.dq:
+            if math.isfinite(v):
+                d = (v - self.pivot) - mean
+                m2.add(d * d)
+        self.mean = mean
+        self.m2 = m2.value()
+
+    def step(self, x, t):
+        if _isnan(t):
+            return NAN
+        dq = self.dq
+        edge = t - self.w
+        while dq and dq[0][0] <= edge:
+            v = dq.popleft()[1]
+            if math.isfinite(v):
+                self._remove(v)
+            else:
+                self.inf -= 1
+        if not _isnan(x):
+            dq.append((t, x))
+            if math.isfinite(x):
+                self._add(x)
+            else:
+                self.inf += 1
+        self.since += 1
+        if self.since >= len(dq):
+            self.since = 0
+            self._recompute()
+        if self.inf or self.k < 2:
+            return NAN
+        v = self.m2 / (self.k - 1)
+        if v < 0.0:
+            v = 0.0
+        return math.sqrt(v) if self.std else v
+
+
+class TimeExt:
+    """Min or max over a time window: a monotonic deque of (t, x)."""
+
+    def __init__(self, w, is_max):
+        self.w = w
+        self.is_max = is_max
+        self.dq = deque()
+
+    def step(self, x, t):
+        if _isnan(t):
+            return NAN
+        dq = self.dq
+        edge = t - self.w
+        while dq and dq[0][0] <= edge:
+            dq.popleft()
+        if not _isnan(x):
+            if self.is_max:
+                while dq and dq[-1][1] <= x:
+                    dq.pop()
+            else:
+                while dq and dq[-1][1] >= x:
+                    dq.pop()
+            dq.append((t, x))
+        return dq[0][1] if dq else NAN
+
+
+class TimeEma:
+    """pandas' ``ewm(halflife=h, times=t).mean()`` (adjust=True, ignore_na=False),
+    step for step: past weight decays by ``0.5 ** (dt / h)`` every tick, and a
+    NaN value leaves the average unchanged and outputs it."""
+
+    def __init__(self, h):
+        self.h = h
+        self.m = NAN
+        self.old = 1.0
+        self.last = NAN
+        self.started = False
+
+    def step(self, x, t):
+        if _isnan(t):
+            return NAN
+        if not self.started:
+            self.started = True
+            self.m = x
+        elif not _isnan(self.m):
+            self.old *= half_pow((t - self.last) / self.h)
+            if not _isnan(x):
+                if self.m != x:
+                    self.m = self.old * self.m + x
+                    self.m /= self.old + 1.0
+                self.old += 1.0
+        elif not _isnan(x):
+            self.m = x
+        self.last = t
+        return self.m
+
+
+TIME_OPS = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax", "tema"}
+
+
 def make_stateful(op, params):
+    if op in ("trsum", "trmean"):
+        return TimeSum(params[0], mean=op == "trmean")
+    if op in ("trvar", "trstd"):
+        return TimeVar(params[0], std=op == "trstd")
+    if op in ("trmin", "trmax"):
+        return TimeExt(params[0], is_max=op == "trmax")
+    if op == "tema":
+        return TimeEma(params[0])
     if op == "lag":
         return Lag(int(params[0]))
     if op in ("rsum", "rmean"):

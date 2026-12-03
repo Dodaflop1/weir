@@ -9,8 +9,10 @@ signal at once, each pointing at the exact source that caused it.
 
 from __future__ import annotations
 
+import datetime as _dt
 import math
 import numbers
+import re
 
 from .diagnostics import Diagnostic, Loc, WeirError, caller_loc
 from .units import ERROR, Bool, Duration, Ratio, Time, Type
@@ -19,6 +21,9 @@ from .units import ERROR, Bool, Duration, Ratio, Time, Type
 # Trace context: collects diagnostics while a signal is being compiled.
 # ---------------------------------------------------------------------------
 _TRACES: list[list[Diagnostic]] = []
+# The `Time` inputs of the signal being traced (innermost call last): a time
+# window written without `t=` reads the only one.
+_TIME_INPUTS: list[list] = []
 
 
 def report(diag: Diagnostic) -> None:
@@ -189,11 +194,11 @@ class Expr:
             return ffill(self)
         return _where(isnan(self), value, self, loc)
 
-    def rolling(self, window, center: bool = False, min_periods=None):
-        return Rolling(self, window, center, caller_loc())
+    def rolling(self, window, center: bool = False, min_periods=None, t=None):
+        return Rolling(self, window, center, caller_loc(), t)
 
-    def ewm(self, span=None, adjust: bool = False, **kw):
-        return _Ewm(self, span, caller_loc())
+    def ewm(self, span=None, adjust: bool = False, halflife=None, times=None, **kw):
+        return _Ewm(self, span, halflife, times, caller_loc())
 
     # full-sample reductions: always lookahead inside a signal
     def mean(self):
@@ -227,14 +232,14 @@ class Expr:
 class Rolling:
     """``x.rolling(n).mean()`` etc., for people coming from pandas."""
 
-    def __init__(self, x, window, center, loc):
-        self.x, self.window, self.loc = x, window, loc
+    def __init__(self, x, window, center, loc, t=None):
+        self.x, self.window, self.loc, self.t = x, window, loc, t
         if center:
             report(Diagnostic("W0104", "lookahead bias: centred window uses future ticks", loc,
                               "center=True", ["Weir windows always end at the current tick; drop `center=True`"]))
 
     def _go(self, op):
-        return _rolling(op, self.x, self.window, caller_loc() or self.loc)
+        return _rolling(op, self.x, self.window, caller_loc() or self.loc, self.t)
 
     def sum(self):
         return self._go("rsum")
@@ -256,11 +261,11 @@ class Rolling:
 
 
 class _Ewm:
-    def __init__(self, x, span, loc):
-        self.x, self.span, self.loc = x, span, loc
+    def __init__(self, x, span, halflife, times, loc):
+        self.x, self.span, self.halflife, self.times, self.loc = x, span, halflife, times, loc
 
     def mean(self):
-        return ema(self.x, self.span)
+        return ema(self.x, self.span, halflife=self.halflife, t=self.times)
 
 
 # ---------------------------------------------------------------------------
@@ -482,6 +487,84 @@ def _window(n, fname: str, loc, minimum: int = 1, what: str = "window") -> int |
     return n
 
 
+_DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d*)?|\.\d+)\s*([a-zA-Zµ]+)\s*$")
+_DURATION_UNITS = {"us": "us", "µs": "us", "ms": "ms", "s": "s", "sec": "s", "min": "min", "h": "h", "d": "d"}
+
+
+def _is_duration(w) -> bool:
+    """A time window or half-life: "5min", minutes(5), or a datetime.timedelta."""
+    return isinstance(w, (str, _dt.timedelta)) or (isinstance(w, Expr) and w.ty.kind == "num" and w.ty.has_time)
+
+
+def _fold(e: Expr):
+    """The value of a constant expression (e.g. `minutes(5) * 2`), else None."""
+    from . import engine_py
+    if e.op == "const":
+        return e.params[0]
+    if e.op not in engine_py.UNARY and e.op not in engine_py.BINARY and e.op not in ("where", "pow"):
+        return None
+    vals = [_fold(a) for a in e.args]
+    if any(v is None for v in vals):
+        return None
+    return engine_py._node_fn(e.op, e.params)(*vals)
+
+
+def _duration_us(w, fname: str, loc, what: str = "window") -> float | None:
+    """A duration as whole microseconds (a float), or None after reporting why not."""
+    example = ['write e.g. `"5min"`, `"30s"`, `"250ms"`, `"1h"` or `minutes(5)`']
+    if isinstance(w, str):
+        m = _DURATION_RE.match(w)
+        unit = _DURATION_UNITS.get(m.group(2).lower()) if m else None
+        if not m or unit is None:
+            report(Diagnostic("W0301", f"`{fname}` {what} {w!r} is not a duration", loc, f"{what} = {w!r}",
+                              example + ["units: us, ms, s, min, h, d"]))
+            return None
+        us = float(m.group(1)) * US[unit]
+    elif isinstance(w, _dt.timedelta):
+        us = w / _dt.timedelta(microseconds=1)
+    else:
+        if w.ty != Duration:
+            report(Diagnostic("W0301", f"`{fname}` {what} must be a duration, found `{w.ty.name}`", loc,
+                              f"{what} is {w.ty.name}", example))
+            return None
+        us = _fold(w)
+        if us is None:
+            report(Diagnostic("W0301", f"`{fname}` {what} must be a constant, not a series", loc, f"variable {what}",
+                              ["windows are fixed at compile time"] + example))
+            return None
+    if not (us >= 1.0 and float(us).is_integer() and us < 2.0 ** 53):
+        report(Diagnostic("W0301", f"`{fname}` {what} must be a whole number of microseconds, at least 1, "
+                                   f"found {us!r} us", loc, f"{what} = {w!r}", example))
+        return None
+    return float(us)
+
+
+def _time_input(t, fname: str, loc):
+    """The timestamp a time window reads: ``t=`` if given, else the signal's only `Time` input."""
+    if t is None:
+        found = _TIME_INPUTS[-1] if _TIME_INPUTS else []
+        if len(found) == 1:
+            return found[0]
+        if not found:
+            report(Diagnostic("W0207", f"`{fname}` with a time window needs a timestamp input", loc,
+                              "no `Time` input in this signal",
+                              ["add an input `t: Time` (a DataFrame's DatetimeIndex fills it) and the window "
+                               "reads it; for a window that counts ticks, give a whole number instead"]))
+        else:
+            report(Diagnostic("W0207", f"`{fname}` has a time window, but the signal has {len(found)} `Time` inputs",
+                              loc, "which timestamp?", [f"pass the one to use: `{fname}(..., t=t)`"]))
+        return None
+    if isinstance(t, Expr) and t.ty.is_error:
+        return None
+    if not isinstance(t, Expr) or not t.ty.is_time or t.op != "input":
+        what = ("a timestamp computed from the input" if isinstance(t, Expr) and t.ty.is_time
+                else f"a {t.ty.name} series" if isinstance(t, Expr) else f"a `{type(t).__name__}`")
+        report(Diagnostic("W0207", f"`t=` of `{fname}` must be the timestamp input itself, not {what}", loc,
+                          "`t=` here", ["pass the signal's `Time` input, e.g. `t=t`"]))
+        return None
+    return t
+
+
 def _lookahead_lag(loc, k: int) -> Diagnostic:
     return Diagnostic(
         "W0101", "lookahead bias: this reads data from the future", loc,
@@ -517,10 +600,25 @@ def _lag(x, k, loc, fname) -> Expr:
     return Expr("lag", (x,), (k,), x.ty, loc)
 
 
-def _rolling(op, x, n, loc) -> Expr:
+def _rolling(op, x, n, loc, t=None) -> Expr:
     fname = {"rsum": "rolling_sum", "rmean": "rolling_mean", "rvar": "rolling_var", "rstd": "rolling_std",
              "rmin": "rolling_min", "rmax": "rolling_max"}[op]
     x = _need_series(x, fname, loc)
+    if _is_duration(n):  # a time window: (t - w, t], like pandas' rolling("5min")
+        w = _duration_us(n, fname, loc)
+        ts = _time_input(t, fname, loc)
+        if x is None or w is None or ts is None:
+            return _poison(loc)
+        if x.ty.is_bool:
+            report(Diagnostic("W0302", f"`{fname}` needs a numeric series, found a condition (bool)", loc, "bool",
+                              ["use `where(cond, 1.0, 0.0)` to count how often a condition held"]))
+            return _poison(loc)
+        return Expr("t" + op, (x, ts), (w,), x.ty.pow(2) if op == "rvar" else x.ty, loc)
+    if t is not None:
+        report(Diagnostic("W0207", f"`t=` only applies to time windows, but this `{fname}` counts ticks", loc,
+                          "`t=` given", [f"write a duration for a time window, e.g. `{fname}(x, \"5min\", t=t)`, "
+                                         "or drop `t=`"]))
+        return _poison(loc)
     n = _window(n, fname, loc, minimum=2 if op in ("rvar", "rstd") else 1)
     if x is None or n is None:
         return _poison(loc)
@@ -586,42 +684,86 @@ def log_return(x, k: int = 1) -> Expr:
     return _unary_num("log", _binary("div", x, _lag(x, k, loc, "log_return"), loc), loc, need_ratio=True)
 
 
-def rolling_sum(x, n: int) -> Expr:
-    return _rolling("rsum", x, n, caller_loc())
+def rolling_sum(x, n, t=None) -> Expr:
+    return _rolling("rsum", x, n, caller_loc(), t)
 
 
-def rolling_mean(x, n: int) -> Expr:
-    return _rolling("rmean", x, n, caller_loc())
+def rolling_mean(x, n, t=None) -> Expr:
+    return _rolling("rmean", x, n, caller_loc(), t)
 
 
-def rolling_var(x, n: int) -> Expr:
-    """Sample variance (ddof=1) over the last ``n`` ticks, in unit²."""
-    return _rolling("rvar", x, n, caller_loc())
+def rolling_var(x, n, t=None) -> Expr:
+    """Sample variance (ddof=1) over the last ``n`` ticks, in unit².
+
+    Every rolling function also takes a time window, a duration such as
+    ``"5min"`` or ``minutes(5)``: it then covers the ticks in ``(t - 5min, t]``
+    and skips NaNs, like pandas' ``rolling("5min")``. The timestamps are the
+    signal's ``Time`` input, or ``t=`` if it has several."""
+    return _rolling("rvar", x, n, caller_loc(), t)
 
 
-def rolling_std(x, n: int) -> Expr:
-    """Sample standard deviation (ddof=1) over the last ``n`` ticks."""
-    return _rolling("rstd", x, n, caller_loc())
+def rolling_std(x, n, t=None) -> Expr:
+    """Sample standard deviation (ddof=1) over the last ``n`` ticks, or a time window."""
+    return _rolling("rstd", x, n, caller_loc(), t)
 
 
-def rolling_min(x, n: int) -> Expr:
-    return _rolling("rmin", x, n, caller_loc())
+def rolling_min(x, n, t=None) -> Expr:
+    return _rolling("rmin", x, n, caller_loc(), t)
 
 
-def rolling_max(x, n: int) -> Expr:
-    return _rolling("rmax", x, n, caller_loc())
+def rolling_max(x, n, t=None) -> Expr:
+    return _rolling("rmax", x, n, caller_loc(), t)
 
 
-def zscore(x, n: int) -> Expr:
-    """``(x - rolling_mean(x, n)) / rolling_std(x, n)``, a dimensionless ratio."""
+def zscore(x, n, t=None) -> Expr:
+    """``(x - rolling_mean(x, n)) / rolling_std(x, n)``, a dimensionless ratio. ``n`` may be a time window."""
     loc = caller_loc()
-    return _binary("div", _binary("sub", x, _rolling("rmean", x, n, loc), loc), _rolling("rstd", x, n, loc), loc)
+    return _binary("div", _binary("sub", x, _rolling("rmean", x, n, loc, t), loc), _rolling("rstd", x, n, loc, t),
+                   loc)
 
 
-def ema(x, span) -> Expr:
-    """Exponential moving average, ``alpha = 2 / (span + 1)`` (pandas ``ewm(span, adjust=False)``)."""
+def ema(x, span=None, *, halflife=None, t=None) -> Expr:
+    """Exponential moving average.
+
+    * ``ema(x, span)``: ``alpha = 2 / (span + 1)`` per tick (pandas ``ewm(span, adjust=False)``).
+    * ``ema(x, halflife="30s")``: weights halve every 30 seconds of elapsed time,
+      exactly pandas' ``ewm(halflife="30s", times=t).mean()``. NaN values are skipped
+      (the average carries on), as in pandas. Reads the signal's ``Time`` input, or ``t=``.
+    """
     loc = caller_loc()
     x = _need_series(x, "ema", loc)
+    if halflife is not None:
+        if span is not None:
+            report(Diagnostic("W0301", "`ema` takes a span or a half-life, not both", loc, "span and halflife",
+                              ["drop one of them"]))
+            return _poison(loc)
+        if not _is_duration(halflife):
+            report(Diagnostic("W0301", f"`ema` half-life must be a duration, found `{halflife!r}`", loc,
+                              f"halflife = {halflife!r}",
+                              ['write e.g. `halflife="30s"` or `halflife=minutes(5)`; '
+                               "for a decay per tick, use `ema(x, span)`"]))
+            return _poison(loc)
+        h = _duration_us(halflife, "ema", loc, what="half-life")
+        ts = _time_input(t, "ema", loc)
+        if x is None or h is None or ts is None:
+            return _poison(loc)
+        if x.ty.is_bool:
+            report(Diagnostic("W0302", "`ema` needs a numeric series, found a condition (bool)", loc, "bool", []))
+            return _poison(loc)
+        return Expr("tema", (x, ts), (h,), x.ty, loc)
+    if span is None:
+        report(Diagnostic("W0301", "`ema` needs a span or a half-life", loc, "no span",
+                          ["e.g. `ema(x, 20)` or `ema(x, halflife=\"30s\")`"]))
+        return _poison(loc)
+    if _is_duration(span):
+        report(Diagnostic("W0301", "`ema` span counts ticks; a duration goes in `halflife=`", loc,
+                          f"span = {span!r}", [f"write `ema(x, halflife={span!r})`" if isinstance(span, str)
+                                               else "write `ema(x, halflife=...)`"]))
+        return _poison(loc)
+    if t is not None:
+        report(Diagnostic("W0207", "`t=` only applies to `ema(x, halflife=...)`", loc, "`t=` given",
+                          ["drop `t=`, or give a half-life"]))
+        return _poison(loc)
     span = _window(span, "ema", loc, minimum=1, what="span")
     if x is None or span is None:
         return _poison(loc)
@@ -732,11 +874,11 @@ def vwap(price, volume) -> Expr:
                    _stateful_unary("cumsum", "vwap", volume, loc), loc)
 
 
-def rolling_vwap(price, volume, n: int) -> Expr:
-    """Volume-weighted average price over the last ``n`` ticks."""
+def rolling_vwap(price, volume, n, t=None) -> Expr:
+    """Volume-weighted average price over the last ``n`` ticks, or a time window."""
     loc = caller_loc()
-    return _binary("div", _rolling("rsum", _binary("mul", price, volume, loc), n, loc),
-                   _rolling("rsum", volume, n, loc), loc)
+    return _binary("div", _rolling("rsum", _binary("mul", price, volume, loc), n, loc, t),
+                   _rolling("rsum", volume, n, loc, t), loc)
 
 
 # ---------------------------------------------------------------------------

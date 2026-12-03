@@ -139,7 +139,8 @@ One broken value never causes a cascade of follow-on errors. `weir explain W0102
 | W0204 | a `scan` step that changes the state's unit |
 | W0205 | meaningless timestamp arithmetic (`t + t`, `t * 2`, `rolling_mean(t, 5)`, or a bare `t + 300` instead of `t + minutes(5)`) |
 | W0206 | a calendar field on something other than the timestamp input, or an unknown time zone |
-| W0301 | non-integer, non-constant or too-small windows and lags |
+| W0207 | a time window (`rolling_mean(x, "5min")`, `ema(x, halflife="30s")`) in a signal with no `Time` input, or with several and no `t=` |
+| W0301 | non-integer, non-constant or too-small windows and lags; a window that is not a duration (`"5 minutes"`, `"0s"`) |
 | W0302 | using a condition as a number, or a number as a condition |
 | W0304 | Python `if`/`and`/`or` on a series (use `where`, `&`, `|`, `~`) |
 | W0305 | misuse of `scan`: non-constant initial value, wrong number of state values, state used outside its step |
@@ -226,7 +227,7 @@ live state: 87 floats (696 bytes), O(1) work per tick
 - **Units**: rational exponents over the base dimensions `price` and `volume`. `sqrt(rolling_var(close, n))` is a price again, `price * volume` is notional, and `price / price` is a ratio. Bare numbers take the unit of the other operand in `+ - < where` and are dimensionless in `* /`.
 
 **NaN semantics.** The rules are the same in both engines and match pandas defaults:
-- Windowed operators return NaN until they are full, and while any NaN is inside the window.
+- Windowed operators return NaN until they are full, and while any NaN is inside the window. Time windows instead skip NaNs, as pandas' `rolling("5min")` does (see [Time windows](#time-windows)).
 - `cumsum`/`cummax`/`ema` return NaN at a NaN tick and leave their state unchanged. `scan` does the same when any state-free value its step reads is NaN, so warm-up can't poison the state.
 - Comparisons involving NaN return NaN, not `False`, so `where` stays undefined during warm-up instead of silently choosing a branch.
 
@@ -292,11 +293,12 @@ repos:
 | Lags and gaps | `lag`, `diff`, `pct_change`, `log_return`, `ffill`, `fillna`, `isnan` |
 | Timestamps | an input annotated `Time` (the index, or a column of that name); `t - lag(t, 1)` is a `Duration`; `seconds`, `minutes`, `hours`, `days`; calendar fields `year`, `month`, `day_of_month`, `weekday`, `hour`, `minute`, `minute_of_day`, `local_date` with an IANA `tz=` (see below) |
 | Rolling (window `n`) | `rolling_sum/mean/var/std/min/max`, `zscore`, `rolling_vwap` |
+| Time windows | the same functions with a duration instead of `n`: `rolling_mean(x, "5min")`, `rolling_max(x, minutes(30))` (`us`, `ms`, `s`, `min`, `h`, `d`, or a `timedelta`); `ema(x, halflife="30s")`. They read the signal's `Time` input, or `t=` if it has several (see below) |
 | Recursive and cumulative | `ema`, `cumsum`, `cummax`, `cummin`, `expanding_mean`, `expanding_std`, `vwap` |
 | Recursive state | `scan(init, step, unit=...)`: latches, trend states, trailing stops, counters (see below) |
 | Element-wise | `+ - * / ** abs`, `log`, `exp`, `sqrt`, `sign`, `minimum`, `maximum`, `clip`, `where` |
 | Logic | `> >= < <= == !=`, `&`, `|`, `~` |
-| pandas-style methods | `x.shift(k)`, `x.diff()`, `x.rolling(n).mean()`, `x.ewm(span=n).mean()`, `x.where(c)`, `x.ffill()` |
+| pandas-style methods | `x.shift(k)`, `x.diff()`, `x.rolling(n).mean()`, `x.rolling("5min").mean()`, `x.ewm(span=n).mean()`, `x.ewm(halflife="30s", times=t).mean()`, `x.where(c)`, `x.ffill()` |
 | Composition | calling a `@signal` inside another inlines it, with its units checked |
 | Several outputs | `return {"z": z, "entry": z < -2}`: `backtest` returns a DataFrame and `update` a dict; work shared between outputs is computed once. Annotate with `-> {"z": Ratio, "entry": Bool}` to have the units checked |
 | Strategies | `@strategy` returning `Orders(entry=, exit=, stop=, target=, when_in_position=, frozen=)`; sizing `units`, `contracts`, `notional`, `percent_of_equity`, `risk`; `Costs(...)`; `from_entry(r)` (see below) |
@@ -304,7 +306,7 @@ repos:
 
 ## Timestamps and calendar rules
 
-Annotate an input `Time` and Weir reads it from the DataFrame's index (or a column of that name); in live trading, pass it to `update`. Timestamps must be strictly increasing, and an out-of-order tick is rejected before it touches any state.
+Annotate an input `Time` and Weir reads it from the DataFrame's index (or a column of that name); in live trading, pass it to `update`. Timestamps must never go backwards (several ticks may share a microsecond), and an out-of-order tick is rejected before it touches any state.
 
 ```python
 from weir import Time, Price, Ratio, Bool, signal, lag, fillna, where, local_date, weekday, minutes
@@ -325,7 +327,25 @@ session.live().update(t=ts, close=101.5)
 
 - **Calendar fields use real time zones.** They follow daylight saving time through `zoneinfo`, and both engines and the live path agree bit for bit, including on the DST transitions of 20 test zones.
 - **Time has its own type.** `t - t` is a `Duration`, `t + minutes(5)` is a `Time`, and `t + t`, `t * 2` or a bare `t + 300` are compile errors (W0205).
-- **Not yet:** time-based windows (`rolling_mean(x, "5min")`) and session open/close are the next phases of [#3](docs/design/0003-timestamps.md).
+- **Not yet:** session open/close is the next phase of [#3](docs/design/0003-timestamps.md).
+
+### Time windows
+
+On irregular data (ticks, or bars with gaps), a window can span a length of time instead of a number of ticks:
+
+```python
+from weir import Time, Price, Volume, Ratio, signal, rolling_mean, rolling_std, rolling_vwap, ema
+
+@signal
+def tick_z(t: Time, price: Price, size: Volume) -> Ratio:
+    fair = rolling_vwap(price, size, "5min")         # the ticks of the last 5 minutes
+    trend = ema(price, halflife="30s")               # weights halve every 30 seconds
+    return (trend - fair) / rolling_std(price, "5min")
+```
+
+- **pandas' semantics.** A window covers `(t - 5min, t]`, closed on the right like `Series.rolling("5min")`, and skips NaNs (`min_periods=1`): it is NaN only when it holds no value (`rolling_var`/`std` need two). `ema(x, halflife=)` is `ewm(halflife=, times=t).mean()` step for step, including NaN ticks, where the average carries on. Tested against pandas on gaps, bursts of ticks in the same microsecond, ticks exactly on the window edge, and empty windows.
+- **Which timestamps.** The window reads the signal's `Time` input. A signal with several passes `t=`: `rolling_mean(x, "5min", t=t_exchange)`. Without a `Time` input it is a compile error (W0207).
+- **Live state** holds the ticks inside each window and evicts them as they leave, so it is bounded by the window, with amortised O(1) work per tick. Both engines and both schedules agree bit for bit.
 
 ## Recursive state: `scan`
 

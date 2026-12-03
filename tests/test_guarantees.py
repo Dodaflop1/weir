@@ -29,15 +29,35 @@ HAS_RUST = weir.engine() == "rust"
 TRANSCENDENTAL = {"log", "exp", "pow"}
 
 
-def gen_num(rng: random.Random, leaves, d: int):
+TIME_WINDOWS = ["1us", "1s", "30s", "5min", "20min", "1h", "1d"]
+
+
+def gen_time(rng, x, t):
+    """A time window (#3) over `x`, reading the timestamp input `t`."""
+    w = rng.choice(TIME_WINDOWS)
+    k = rng.randrange(8)
+    if k == 6:
+        return weir.ema(x, halflife=w, t=t)
+    if k == 7:
+        return weir.zscore(x, w, t=t)
+    return [weir.rolling_sum, weir.rolling_mean, weir.rolling_var, weir.rolling_std, weir.rolling_min,
+            weir.rolling_max][k](x, w, t=t)
+
+
+def gen_num(rng: random.Random, leaves, d: int, t=None):
+    """A random numeric program. With a timestamp input `t`, it also draws time
+    windows; without one it consumes the same random numbers as before, so the
+    programs of a given seed do not change."""
     if d <= 0 or rng.random() < 0.07:
         if rng.random() < 0.1:
             return rng.choice([0.0, 1.0, -2.5, 0.5]) * rng.choice(leaves) + rng.choice([0.0, 1.0])
         return rng.choice(leaves)
-    x = lambda: gen_num(rng, leaves, d - 1)  # noqa: E731
+    x = lambda: gen_num(rng, leaves, d - 1, t)  # noqa: E731
+    if t is not None and rng.random() < 0.2:
+        return gen_time(rng, x(), t)
     k = rng.randrange(30)
     if k >= 27:
-        return gen_scan(rng, leaves, d - 1)
+        return gen_scan(rng, leaves, d - 1, t)
     if k == 0:
         return x() + x()
     if k == 1:
@@ -89,14 +109,14 @@ def gen_num(rng: random.Random, leaves, d: int):
     if k == 24:
         return weir.clip(x(), -1.0, 1.0)
     if k == 25:
-        return weir.where(gen_bool(rng, leaves, d - 1), x(), x())
+        return weir.where(gen_bool(rng, leaves, d - 1, t), x(), x())
     if k == 26:
         return weir.fillna(x(), 0.0)
     return x() ** 2
 
 
-def gen_bool(rng, leaves, d):
-    x = lambda: gen_num(rng, leaves, d - 1)  # noqa: E731
+def gen_bool(rng, leaves, d, t=None):
+    x = lambda: gen_num(rng, leaves, d - 1, t)  # noqa: E731
     k = rng.randrange(8)
     if k == 0:
         return x() > x()
@@ -105,11 +125,11 @@ def gen_bool(rng, leaves, d):
     if k == 2:
         return x() == x()
     if k == 3 and d > 1:
-        return gen_bool(rng, leaves, d - 1) & gen_bool(rng, leaves, d - 1)
+        return gen_bool(rng, leaves, d - 1, t) & gen_bool(rng, leaves, d - 1, t)
     if k == 4 and d > 1:
-        return gen_bool(rng, leaves, d - 1) | gen_bool(rng, leaves, d - 1)
+        return gen_bool(rng, leaves, d - 1, t) | gen_bool(rng, leaves, d - 1, t)
     if k == 5 and d > 1:
-        return ~gen_bool(rng, leaves, d - 1)
+        return ~gen_bool(rng, leaves, d - 1, t)
     if k == 6:
         return weir.isnan(x())
     return x() != x()
@@ -118,20 +138,20 @@ def gen_bool(rng, leaves, d):
 INITS = [0.0, 1.0, -2.5, float("nan")]
 
 
-def gen_scan(rng, leaves, d):
+def gen_scan(rng, leaves, d, t=None):
     """Recursive state. The step is itself a random program over the state and
     the outer leaves, so bodies contain stateful ops, captures and nested scans."""
     k = rng.randrange(3)
     if k == 0:  # one numeric state variable
-        return weir.scan(rng.choice(INITS), lambda s: gen_num(rng, leaves + [s], d))
+        return weir.scan(rng.choice(INITS), lambda s: gen_num(rng, leaves + [s], d, t))
     if k == 1:  # two state variables
         p, q = weir.scan((rng.choice(INITS), rng.choice(INITS)),
-                         lambda s, t: (gen_num(rng, leaves + [s, t], d), gen_num(rng, leaves + [t], d)))
+                         lambda s, u: (gen_num(rng, leaves + [s, u], d, t), gen_num(rng, leaves + [u], d, t)))
         return rng.choice([p, q, p - q])
     # a boolean latch: set on one condition, reset on another
-    z = weir.scan(rng.random() < 0.5, lambda z: weir.where(gen_bool(rng, leaves, d), True,
-                                                           weir.where(gen_bool(rng, leaves, d), False, z)))
-    return weir.where(z, gen_num(rng, leaves, d), gen_num(rng, leaves, d))
+    z = weir.scan(rng.random() < 0.5, lambda z: weir.where(gen_bool(rng, leaves, d, t), True,
+                                                           weir.where(gen_bool(rng, leaves, d, t), False, z)))
+    return weir.where(z, gen_num(rng, leaves, d, t), gen_num(rng, leaves, d, t))
 
 
 def random_signal(seed: int) -> Signal:

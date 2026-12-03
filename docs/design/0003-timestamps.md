@@ -1,6 +1,6 @@
 # Design: timestamps, time windows and calendar rules (#3)
 
-Status: **approved**. Phase 1 (the `Time` type, validation and calendar fields) is implemented; phases 2 and 3 are next.
+Status: **approved**. Phase 1 (the `Time` type, validation and calendar fields) and phase 2 (time windows and `ema(halflife=)`) are implemented; phase 3 is next.
 
 ## 1. Problem
 
@@ -43,7 +43,7 @@ def one_percent_a_week(t: Time, open: Price, high: Price, low: Price, close: Pri
 
 - A signal opts in by taking a `t: Time` input. When given a DataFrame with a `DatetimeIndex` and no `t` column, `backtest` fills `t` from the index. `live().update(t=..., ...)` takes a `datetime`, a `pd.Timestamp` or integer µs.
 - **Validation.** Timestamps must be non-decreasing (equal values are allowed: several ticks in one µs). A backtest with a decreasing timestamp raises with the row number. A live update older than the last one raises and leaves the state untouched.
-- **Time windows** (`rolling_*(x, "5min", t=t)`, `ema(x, halflife="30s", t=t)`) need the timestamp series. Using one without `t` is a compile error (the issue's acceptance criterion).
+- **Time windows** (`rolling_*(x, "5min", t=t)`, `ema(x, halflife="30s", t=t)`) need the timestamp series. `t=` may be left out when the signal has exactly one `Time` input; a time window in a signal without one, or with several and no `t=`, is compile error W0207 (the issue's acceptance criterion). As implemented, NaN values are skipped in both (pandas' `min_periods=1` and `ewm` behaviour), and the EMA computes `0.5^(dt/h)` with `+ - * /` only so the engines agree bit for bit on every platform.
 - Count-based operators (`lag`, `rolling_mean(x, 20)`) are unchanged.
 
 ## 4. Engine design

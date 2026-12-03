@@ -551,6 +551,354 @@ impl FFill {
     }
 }
 
+// ------------------------------------------------------------ time windows
+//
+// Time windows (#3) follow pandas' `rolling("5min")`: the window at tick `t`
+// holds the ticks with timestamps in `(t - w, t]` (closed on the right), and
+// NaN values are skipped (`min_periods=1`): the output is NaN only when the
+// window holds no value. Each kernel keeps a deque of `(t, x)` pairs, so live
+// state is bounded by the ticks inside the window. Each step first evicts
+// the pairs with `t' <= t - w`, then pushes `(t, x)`. Timestamps are integer
+// microseconds in an f64 (exact), so the boundary test is exact.
+//
+// A NaN timestamp never reaches these kernels (the Python layer validates
+// timestamps); if one did, the output is NaN and the state is left as it was.
+
+/// `0.5^y` for `y >= 0`, computed with `+ - * /` only (a Taylor series of
+/// `2^-f` on the fractional part, then an exact power of two), so both engines
+/// agree bit for bit on every platform; libm's `pow` may differ by an ulp
+/// between platforms. Within ~2 ulp of the true value.
+pub fn half_pow(y: f64) -> f64 {
+    if y.is_nan() || y <= 0.0 {
+        return 1.0;
+    }
+    if y >= 1000.0 {
+        return 0.0;
+    }
+    let n = y.floor();
+    let z = -(y - n) * std::f64::consts::LN_2;
+    let mut p = 1.0;
+    let mut k = 20.0;
+    while k >= 1.0 {
+        p = 1.0 + z * p / k;
+        k -= 1.0;
+    }
+    p * f64::from_bits(((1023 - n as u64) & 0x7ff) << 52)
+}
+
+/// Sum or mean over a time window. Finite values go through Neumaier
+/// add/remove; infinities are counted instead (so one leaving the window
+/// cannot leave a NaN behind). The sum is recomputed exactly whenever as many
+/// steps have passed as the window holds values (amortised O(1)), so drift
+/// stays bounded.
+#[derive(Clone, Debug)]
+pub struct TimeSum {
+    w: f64,
+    mean: bool,
+    dq: VecDeque<(f64, f64)>,
+    acc: Neumaier,
+    pinf: usize,
+    ninf: usize,
+    since: usize,
+}
+
+impl TimeSum {
+    pub fn new(w: f64, mean: bool) -> Self {
+        TimeSum { w, mean, dq: VecDeque::new(), acc: Neumaier::default(), pinf: 0, ninf: 0, since: 0 }
+    }
+    #[inline(always)]
+    pub fn step(&mut self, x: f64, t: f64) -> f64 {
+        if t.is_nan() {
+            return NAN;
+        }
+        let edge = t - self.w;
+        while let Some(&(t0, v)) = self.dq.front() {
+            if t0 > edge {
+                break;
+            }
+            self.dq.pop_front();
+            if v == f64::INFINITY {
+                self.pinf -= 1;
+            } else if v == f64::NEG_INFINITY {
+                self.ninf -= 1;
+            } else {
+                self.acc.add(-v);
+            }
+        }
+        if !x.is_nan() {
+            self.dq.push_back((t, x));
+            if x == f64::INFINITY {
+                self.pinf += 1;
+            } else if x == f64::NEG_INFINITY {
+                self.ninf += 1;
+            } else {
+                self.acc.add(x);
+            }
+        }
+        self.since += 1;
+        if self.since >= self.dq.len() {
+            self.since = 0;
+            let mut acc = Neumaier::default();
+            for &(_, v) in &self.dq {
+                if v.is_finite() {
+                    acc.add(v);
+                }
+            }
+            self.acc = acc;
+        }
+        let n = self.dq.len();
+        if n == 0 || (self.pinf > 0 && self.ninf > 0) {
+            return NAN;
+        }
+        let s = if self.pinf > 0 {
+            f64::INFINITY
+        } else if self.ninf > 0 {
+            f64::NEG_INFINITY
+        } else {
+            self.acc.value()
+        };
+        if self.mean {
+            s / n as f64
+        } else {
+            s
+        }
+    }
+}
+
+/// Sample variance / std (ddof = 1) over a time window: Welford add/remove on
+/// values shifted by a pivot, recomputed exactly (two-pass, re-centred) on the
+/// same schedule as `TimeSum`. NaN with fewer than two values, or while an
+/// infinity is in the window.
+#[derive(Clone, Debug)]
+pub struct TimeVar {
+    w: f64,
+    std: bool,
+    dq: VecDeque<(f64, f64)>,
+    inf: usize,
+    since: usize,
+    k: usize,
+    pivot: f64,
+    mean: f64,
+    m2: f64,
+}
+
+impl TimeVar {
+    pub fn new(w: f64, std: bool) -> Self {
+        TimeVar { w, std, dq: VecDeque::new(), inf: 0, since: 0, k: 0, pivot: NAN, mean: 0.0, m2: 0.0 }
+    }
+    #[inline(always)]
+    fn add(&mut self, x: f64) {
+        if self.k == 0 {
+            self.pivot = x;
+        }
+        let x = x - self.pivot;
+        self.k += 1;
+        let d = x - self.mean;
+        self.mean += d / self.k as f64;
+        self.m2 += d * (x - self.mean);
+    }
+    #[inline(always)]
+    fn remove(&mut self, x: f64) {
+        self.k -= 1;
+        if self.k == 0 {
+            self.mean = 0.0;
+            self.m2 = 0.0;
+            return;
+        }
+        let x = x - self.pivot;
+        let d = x - self.mean;
+        self.mean -= d / self.k as f64;
+        self.m2 -= d * (x - self.mean);
+    }
+    fn recompute(&mut self) {
+        self.pivot = self.dq.iter().map(|&(_, v)| v).find(|v| v.is_finite()).unwrap_or(NAN);
+        let mut k = 0usize;
+        let mut s = Neumaier::default();
+        for &(_, v) in &self.dq {
+            if v.is_finite() {
+                k += 1;
+                s.add(v - self.pivot);
+            }
+        }
+        self.k = k;
+        if k == 0 {
+            self.mean = 0.0;
+            self.m2 = 0.0;
+            return;
+        }
+        let mean = s.value() / k as f64;
+        let mut m2 = Neumaier::default();
+        for &(_, v) in &self.dq {
+            if v.is_finite() {
+                let d = (v - self.pivot) - mean;
+                m2.add(d * d);
+            }
+        }
+        self.mean = mean;
+        self.m2 = m2.value();
+    }
+    #[inline(always)]
+    pub fn step(&mut self, x: f64, t: f64) -> f64 {
+        if t.is_nan() {
+            return NAN;
+        }
+        let edge = t - self.w;
+        while let Some(&(t0, v)) = self.dq.front() {
+            if t0 > edge {
+                break;
+            }
+            self.dq.pop_front();
+            if v.is_finite() {
+                self.remove(v);
+            } else {
+                self.inf -= 1;
+            }
+        }
+        if !x.is_nan() {
+            self.dq.push_back((t, x));
+            if x.is_finite() {
+                self.add(x);
+            } else {
+                self.inf += 1;
+            }
+        }
+        self.since += 1;
+        if self.since >= self.dq.len() {
+            self.since = 0;
+            self.recompute();
+        }
+        if self.inf > 0 || self.k < 2 {
+            return NAN;
+        }
+        let mut v = self.m2 / (self.k - 1) as f64;
+        if v < 0.0 {
+            v = 0.0;
+        }
+        if self.std {
+            v.sqrt()
+        } else {
+            v
+        }
+    }
+}
+
+/// Min / max over a time window: a monotonic deque of `(t, x)`, amortised O(1).
+#[derive(Clone, Debug)]
+pub struct TimeExt {
+    w: f64,
+    is_max: bool,
+    dq: VecDeque<(f64, f64)>,
+}
+
+impl TimeExt {
+    pub fn new(w: f64, is_max: bool) -> Self {
+        TimeExt { w, is_max, dq: VecDeque::new() }
+    }
+    #[inline(always)]
+    pub fn step(&mut self, x: f64, t: f64) -> f64 {
+        if t.is_nan() {
+            return NAN;
+        }
+        let edge = t - self.w;
+        while matches!(self.dq.front(), Some(&(t0, _)) if t0 <= edge) {
+            self.dq.pop_front();
+        }
+        if !x.is_nan() {
+            if self.is_max {
+                while matches!(self.dq.back(), Some(&(_, v)) if v <= x) {
+                    self.dq.pop_back();
+                }
+            } else {
+                while matches!(self.dq.back(), Some(&(_, v)) if v >= x) {
+                    self.dq.pop_back();
+                }
+            }
+            self.dq.push_back((t, x));
+        }
+        self.dq.front().map(|&(_, v)| v).unwrap_or(NAN)
+    }
+}
+
+/// EMA with a time half-life: pandas' `ewm(halflife=h, times=t).mean()`
+/// (adjust=True, ignore_na=False), step for step. The weight of past values
+/// decays by `0.5^(dt / h)` per tick, NaN ticks included; a NaN value
+/// leaves the average as it was and outputs it (as pandas does).
+#[derive(Clone, Debug)]
+pub struct TimeEma {
+    h: f64,
+    m: f64,
+    old: f64,
+    last: f64,
+    started: bool,
+}
+
+impl TimeEma {
+    pub fn new(h: f64) -> Self {
+        TimeEma { h, m: NAN, old: 1.0, last: NAN, started: false }
+    }
+    #[inline(always)]
+    pub fn step(&mut self, x: f64, t: f64) -> f64 {
+        if t.is_nan() {
+            return NAN;
+        }
+        if !self.started {
+            self.started = true;
+            self.m = x;
+        } else if !self.m.is_nan() {
+            self.old *= half_pow((t - self.last) / self.h);
+            if !x.is_nan() {
+                if self.m != x {
+                    self.m = self.old * self.m + x;
+                    self.m /= self.old + 1.0;
+                }
+                self.old += 1.0;
+            }
+        } else if !x.is_nan() {
+            self.m = x;
+        }
+        self.last = t;
+        self.m
+    }
+}
+
+/// The time-window kernels: two inputs per tick, the value and its timestamp.
+#[derive(Clone, Debug)]
+pub enum Timed {
+    Sum(TimeSum),
+    Var(TimeVar),
+    Ext(TimeExt),
+    Ema(TimeEma),
+}
+
+impl Timed {
+    #[inline(always)]
+    pub fn step(&mut self, x: f64, t: f64) -> f64 {
+        match self {
+            Timed::Sum(k) => k.step(x, t),
+            Timed::Var(k) => k.step(x, t),
+            Timed::Ext(k) => k.step(x, t),
+            Timed::Ema(k) => k.step(x, t),
+        }
+    }
+
+    /// Column schedule: the same `step`, over the whole history.
+    pub fn run(&mut self, xs: &[f64], ts: &[f64], out: &mut [f64]) {
+        macro_rules! go {
+            ($k:expr) => {
+                for ((o, &x), &t) in out.iter_mut().zip(xs).zip(ts) {
+                    *o = $k.step(x, t);
+                }
+            };
+        }
+        match self {
+            Timed::Sum(k) => go!(k),
+            Timed::Var(k) => go!(k),
+            Timed::Ext(k) => go!(k),
+            Timed::Ema(k) => go!(k),
+        }
+    }
+}
+
 /// All stateful kernels behind one enum (static dispatch, no allocation per tick).
 #[derive(Clone, Debug)]
 pub enum Stateful {
@@ -596,5 +944,50 @@ impl Stateful {
                 *o = k.step(x);
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_pow_is_close_to_pow() {
+        let mut y = 0.0;
+        while y < 60.0 {
+            let (a, b) = (half_pow(y), 0.5f64.powf(y));
+            assert!((a - b).abs() <= 4.0 * f64::EPSILON * b, "y={y}: {a} vs {b}");
+            y += 0.013_7;
+        }
+        assert_eq!(half_pow(0.0), 1.0);
+        assert_eq!(half_pow(1.0), 0.5);
+        assert_eq!(half_pow(3.0), 0.125);
+        assert_eq!(half_pow(5000.0), 0.0);
+    }
+
+    #[test]
+    fn time_window_is_closed_on_the_right() {
+        // window (t - 10, t]: at t = 10 the value at t = 0 has just left
+        let mut s = TimeSum::new(10.0, false);
+        assert_eq!(s.step(1.0, 0.0), 1.0);
+        assert_eq!(s.step(2.0, 5.0), 3.0);
+        assert_eq!(s.step(4.0, 10.0), 6.0);
+        assert_eq!(s.step(8.0, 10.0), 14.0); // same microsecond: both stay
+        assert!(s.step(NAN, 30.0).is_nan()); // empty window
+        assert_eq!(s.step(f64::INFINITY, 31.0), f64::INFINITY);
+        assert_eq!(s.step(1.0, 45.0), 1.0); // the infinity has left
+    }
+
+    #[test]
+    fn time_min_max_and_var() {
+        let mut mx = TimeExt::new(3.0, true);
+        let ys: Vec<f64> = [(5.0, 0.0), (1.0, 1.0), (2.0, 2.0), (NAN, 3.0), (0.0, 5.0)]
+            .iter()
+            .map(|&(x, t)| mx.step(x, t))
+            .collect();
+        assert_eq!(ys, vec![5.0, 5.0, 5.0, 2.0, 0.0]); // at t = 5 the window (2, 5] holds only 0
+        let mut v = TimeVar::new(100.0, false);
+        assert!(v.step(1.0, 0.0).is_nan());
+        assert_eq!(v.step(3.0, 1.0), 2.0);
     }
 }

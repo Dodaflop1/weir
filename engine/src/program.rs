@@ -3,7 +3,7 @@
 
 use crate::broker::{self, Broker};
 use crate::kernels::{binary, select, unary, BinOp, CumExt, CumSum, Ema, ExpStats, FFill, Lag, RollExt, RollSum,
-                     RollVar, Stateful, UnOp, NAN};
+                     RollVar, Stateful, TimeEma, TimeExt, TimeSum, TimeVar, Timed, UnOp, NAN};
 
 /// Deepest allowed nesting of `scan` bodies (guards the recursive parser).
 const MAX_DEPTH: usize = 32;
@@ -16,6 +16,8 @@ pub enum Op {
     Bin(BinOp, usize, usize),
     Where(usize, usize, usize),
     St(Stateful, usize),
+    /// A time window (#3): the value, then the timestamp it was observed at.
+    Tw(Timed, usize, usize),
     /// Recursive state; writes its k outputs to its own slot and the k-1 `Slot`s after it.
     Scan(Box<Scan>),
     /// Output j of the multi-output node at index `i - j`; written by that node.
@@ -84,6 +86,16 @@ fn window(params: &[f64], line: usize) -> Result<usize, String> {
         return Err(format!("line {line}: invalid window {p}"));
     }
     Ok(p as usize)
+}
+
+/// A time window or half-life in microseconds: a whole number, at least 1 us,
+/// small enough that `t - w` is exact.
+fn duration(params: &[f64], line: usize) -> Result<f64, String> {
+    let p = *params.first().ok_or(format!("line {line}: missing duration parameter"))?;
+    if !(p >= 1.0 && p.fract() == 0.0 && p < 9_007_199_254_740_992.0) {
+        return Err(format!("line {line}: invalid duration {p} (whole microseconds, at least 1)"));
+    }
+    Ok(p)
 }
 
 type Lines<'a> = dyn Iterator<Item = (usize, &'a str)> + 'a;
@@ -219,6 +231,10 @@ fn make(op: &str, a: &[usize], p: &[f64], ln: usize) -> Result<Op, String> {
         need(2)?;
         Ok(Op::Bin(b, a[0], a[1]))
     };
+    let tw = |k: Timed| -> Result<Op, String> {
+        need(2)?;
+        Ok(Op::Tw(k, a[0], a[1]))
+    };
     let st = |s: Stateful| -> Result<Op, String> {
         need(1)?;
         Ok(Op::St(s, a[0]))
@@ -272,6 +288,13 @@ fn make(op: &str, a: &[usize], p: &[f64], ln: usize) -> Result<Op, String> {
         "expmean" => st(Stateful::ExpStats(ExpStats::new(false)))?,
         "expstd" => st(Stateful::ExpStats(ExpStats::new(true)))?,
         "ffill" => st(Stateful::FFill(FFill::new()))?,
+        "trsum" => tw(Timed::Sum(TimeSum::new(duration(p, ln)?, false)))?,
+        "trmean" => tw(Timed::Sum(TimeSum::new(duration(p, ln)?, true)))?,
+        "trvar" => tw(Timed::Var(TimeVar::new(duration(p, ln)?, false)))?,
+        "trstd" => tw(Timed::Var(TimeVar::new(duration(p, ln)?, true)))?,
+        "trmin" => tw(Timed::Ext(TimeExt::new(duration(p, ln)?, false)))?,
+        "trmax" => tw(Timed::Ext(TimeExt::new(duration(p, ln)?, true)))?,
+        "tema" => tw(Timed::Ema(TimeEma::new(duration(p, ln)?)))?,
         "broker" => Op::Broker(Box::new(Broker::new(a, p).map_err(|e| format!("line {ln}: {e}"))?)),
         other => return Err(format!("line {ln}: unknown op `{other}`")),
     })
@@ -282,8 +305,8 @@ impl Program {
     pub fn parse(text: &str) -> Result<Program, String> {
         let mut lines = text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty());
         let header = lines.next().ok_or("empty IR")?.1;
-        // version 1 is version 2 without scans, so both parse the same way
-        if !matches!(header.trim(), "weir-ir 1" | "weir-ir 2") {
+        // each version only adds ops (2: scans, 3: time windows), so all parse the same way
+        if !matches!(header.trim(), "weir-ir 1" | "weir-ir 2" | "weir-ir 3") {
             return Err(format!("unsupported IR header {header:?}"));
         }
         let (_, inputs_line) = lines.next().ok_or("IR has no `inputs` line")?;
@@ -415,6 +438,10 @@ impl Program {
                             let xs = col(*a);
                             k.run(xs, &mut v);
                         }
+                        Op::Tw(k, a, ts) => {
+                            let (xs, ts) = (col(*a), col(*ts));
+                            k.run(xs, ts, &mut v);
+                        }
                     }
                     rest[0] = v;
                 }
@@ -450,7 +477,7 @@ fn args_of(op: &Op) -> Vec<usize> {
     match op {
         Op::Input(_) | Op::Const(_) => vec![],
         Op::Un(_, a) | Op::St(_, a) | Op::Slot(a) => vec![*a],
-        Op::Bin(_, a, b) => vec![*a, *b],
+        Op::Bin(_, a, b) | Op::Tw(_, a, b) => vec![*a, *b],
         Op::Where(c, a, b) => vec![*c, *a, *b],
         Op::Scan(s) => s.caps.clone(),
         Op::Broker(b) => b.args.to_vec(),
@@ -468,6 +495,7 @@ fn run_row(ops: &mut [Op], vals: &mut [f64], inputs: &[f64]) {
             Op::Bin(b, x, y) => binary(*b, vals[*x], vals[*y]),
             Op::Where(c, x, y) => select(vals[*c], vals[*x], vals[*y]),
             Op::St(k, a) => k.step(vals[*a]),
+            Op::Tw(k, a, t) => k.step(vals[*a], vals[*t]),
             Op::Scan(sc) => {
                 let sc: &mut Scan = sc;
                 for (m, &c) in sc.caps.iter().enumerate() {
