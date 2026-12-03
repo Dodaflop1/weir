@@ -22,7 +22,7 @@ from functools import cached_property
 
 import numpy as np
 
-from . import clock, engine_py, frames, ticks
+from . import clock, engine_py, frames, panel, ticks
 from .diagnostics import Diagnostic, Loc, WeirError
 from .expr import (_TIME_INPUTS, _TRACES, CALENDAR_FIELDS, TIMEZONES, Expr, _as_float, _poison, _tick_mismatch,
                    _tick_size_error, report)
@@ -523,6 +523,9 @@ class Signal:
 
     # --- execution --------------------------------------------------------------
     def _columns(self, data, cols) -> tuple[list[np.ndarray], object]:
+        if panel.kind(data, cols) is not None:
+            raise TypeError(f"`{self.name}`: panel input (several instruments) is only supported by "
+                            "`Signal.backtest` so far; live panels and strategies on panels are not available yet")
         index = None
         src = {}
         if data is not None:
@@ -580,10 +583,57 @@ class Signal:
         pandas Series aligned to the input index for a pandas DataFrame, a
         polars.Series for a Polars frame, or a pyarrow.Array for an Arrow one.
         A signal with several outputs returns a frame of the same kind (a
-        pandas DataFrame for a dict) with one column each."""
+        pandas DataFrame for a dict) with one column each.
+
+        Several instruments (a *panel*, design 0004): a pandas DataFrame
+        indexed by (timestamp, instrument), or one wide DataFrame per input
+        (timestamps x instruments; a cell is present where any input has a
+        value). Each instrument runs on its own rows with its own state, and
+        the result is indexed by (timestamp, instrument). Panels run on the
+        Python engine for now."""
+        kind = panel.kind(data, cols)
+        if kind is not None:
+            return self._backtest_panel(kind, data, cols, engine)
         program = self._program(_engine(engine))
         arrays, index = self._columns(data, cols)
         return self._shape(program.batch(arrays), index)
+
+    def _backtest_panel(self, kind, data, cols, engine):
+        """Many instruments (design 0004, D1/D2): a long frame indexed by
+        (timestamp, instrument), or one wide frame per input. Each instrument
+        runs on its own rows, with its own state. Returns a Series (a
+        DataFrame for several outputs) indexed by (timestamp, instrument)."""
+        if engine == "rust":
+            raise ValueError("panel input (several instruments) runs on the Python engine for now; Rust lanes "
+                             "come in phase 3 of design 0004. Omit `engine` or pass engine=\"python\".")
+        long = panel.from_long(data, cols) if kind == panel.LONG else panel.from_wide(data, cols)
+        g = panel.grid(long)
+        arrays = []
+        for name, ty in self.inputs:
+            if ty.is_time:  # timestamps: from a column, else the panel's timestamp key
+                if name in long.src:
+                    us = clock.to_us(frames.time_values(long.src[name]), name)
+                    panel.check_per_instrument(us, g.lane, long.instruments, np.asarray(long.src[name]), name)
+                else:
+                    us = long.us
+                arrays.append(np.ascontiguousarray(us, dtype=np.float64))
+                continue
+            if name not in long.src:
+                close = difflib.get_close_matches(name, list(map(str, long.src)), n=1)
+                hint = f" (did you mean {close[0]!r}?)" if close else ""
+                raise KeyError(f"`{self.name}` needs input `{name}`, but the panel has no such column{hint}; "
+                               f"available: {sorted(map(str, long.src))}")
+            arr = frames.as_float64(long.src[name], name)
+            arrays.append(ticks.tick_counts(arr, ty.tick, name) if ty.tick is not None else arr)
+        arrays += self._derived_columns(arrays)
+        grids = [panel.lay_out(g, a) for a in arrays]
+        out = self._program(None).batch_panel(grids, g.presence, g.rows)  # (k, T, N)
+        res = np.empty((out.shape[0], len(long.us)))
+        res[:, g.rows[g.presence]] = out[:, g.presence]
+        import pandas as pd
+        if self.output_names is None:
+            return pd.Series(res[0], index=long.index, name=self.name)
+        return pd.DataFrame(dict(zip(self.output_names, res)), index=long.index)
 
     def _shape(self, out: np.ndarray, index, native: bool = True):
         """(k, T) engine output -> array / Series, or a DataFrame for several outputs.
