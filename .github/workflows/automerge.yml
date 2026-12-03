@@ -6,6 +6,11 @@ name: auto-merge
 #
 # Needs two repo settings: "Allow auto-merge", and a rule on main that
 # requires the CI checks to pass.
+#
+# This calls the enablePullRequestAutoMerge mutation directly rather than
+# `gh pr merge --auto`, which merges at once when nothing is required.
+# The mutation never merges by itself: if the settings are off, or the PR
+# has no required checks, it fails and the PR waits for a manual merge.
 
 on:
   pull_request:
@@ -17,12 +22,14 @@ permissions:
 
 jobs:
   enable:
-    if: contains(github.head_ref, 'luc-') && !github.event.pull_request.draft
+    if: startsWith(github.head_ref, 'luc-') && !github.event.pull_request.draft
     runs-on: ubuntu-latest
     steps:
       - name: Enable auto-merge (merge commit)
-        run: gh pr merge --auto --merge "$PR_URL"
+        run: |
+          gh api graphql \
+            -f query='mutation($id: ID!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: MERGE}) { clientMutationId } }' \
+            -f id="$PR_ID"
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_ID: ${{ github.event.pull_request.node_id }}
