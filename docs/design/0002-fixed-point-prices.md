@@ -1,6 +1,6 @@
 # Design: fixed-point prices, `Price[tick=0.01]` (#2)
 
-Status: **proposal, waiting for review**. Nothing is implemented yet.
+Status: **approved** (D1–D9 as recommended). Nothing is implemented yet; phase 1 is next. Still open: the TradingView check in §4.6, due before phase 3 closes.
 
 ## 1. Problem
 
@@ -107,7 +107,7 @@ reject unless |y - n| <= 1e-6 * max(1, |n|)
 - **No new kernel for most exact operators.** `sub`, `lag`, `min2`, `where`, `rmin`, `cummax` and comparisons on integer-valued `f64`s are already exact. The engines don't need to know a value is ticked.
 - **Checked variants for operators that can grow a value:** `iadd`, `isub`, `imul` (by an integer constant), `icumsum`, `irsum`. Each returns NaN when `|result| > 2^53` (D6) and bumps an overflow counter, a new per-program output read by Python. `irsum` is a plain add/subtract ring buffer: integer sums are exact, so it needs neither Neumaier compensation nor the periodic recompute.
 - **Conversions:** `t2p p q` (ticks to price, `(n * p) / q`) where a ticked value meets a float, or leaves through `as_float` or an output; `p2t p q mode` for `retick(..., rounding="nearest")` and the broker (§4.4).
-- **IR header** goes to `weir-ir 4` for visibility; unknown ops are already rejected.
+- **IR header** goes to `weir-ir 5` for visibility (version 4 was taken by `bars_since` and `rolling_count`, PR #34); unknown ops are already rejected.
 
 None of these call `libm`: they use `+ - * /`, `rint` and `floor`, which IEEE 754 defines exactly. So Rust == Python bit for bit holds by the same argument as for every other kernel, with no exception like the one for `log`/`exp`/`pow`.
 
