@@ -2,7 +2,7 @@
 
 TradingView's community publishes thousands of trading strategies with backtest reports. I took the most-boosted open-source strategies of the past year, rebuilt the four that Weir can express, and re-tested them with TradingView's own order rules, realistic costs, confidence intervals and a random-entry control.
 
-**Result: none of the four shows a statistically reliable edge.**
+**Result: none of them shows a statistically reliable edge.** That includes UT Bot, added later.
 
 ## How the strategies were chosen
 
@@ -16,7 +16,7 @@ TradingView's community publishes thousands of trading strategies with backtest 
 | [Momentum Sequence Strategy+](https://www.tradingview.com/script/mmrInMTp-Momentum-Sequence-Strategy-Herman/) | helmans13 | 1,255 | NQ futures 1m: +23.8%, 84 trades, PF 1.37 |
 | [TASC 2026.03 One Percent A Week](https://www.tradingview.com/script/nVECqIQx-TASC-2026-03-One-Percent-A-Week/) | PineCodersTASC | 1,194 | TQQQ 15m: +13.3%, 250 trades, PF 2.85 |
 
-- **Excluded:** the rest of the top 15 rely on pending-order logic (ICT setups), intrabar volume data or self-referencing trailing stops, none of which Weir had at the time. Weir now has recursive state (`scan`), and [ut_bot.py](ut_bot.py) ports UT Bot's trailing stop. It is now traded as a strategy in the report, but its results on real data aren't in yet (see below).
+- **Excluded:** the rest of the top 15 rely on pending-order logic (ICT setups), intrabar volume data or self-referencing trailing stops, none of which Weir had at the time. Weir now has recursive state (`scan`), and [ut_bot.py](ut_bot.py) ports UT Bot's trailing stop. It is now traded as a strategy, and its results are below.
 
 ## Results
 
@@ -25,17 +25,20 @@ Sharpe ratios are annualised from daily mark-to-market returns, with 95% confide
 | Strategy | Data | Trades | Sharpe (95% CI) | Return | Max DD | Verdict |
 |---|---|---:|---|---:|---:|---|
 | ATR Trend + MA | BTC/USDT 15m, 1.9 yrs | 257 | **−1.41** (−2.82 to +0.01) | −7.4% | −9.9% | Loses money; −0.85 even with zero costs |
-| EWO/RSI Exhaustion | SPY 1h, 2.9 yrs | 54 | **+0.06** (−1.07 to +1.19) | −1.0% | −21.7% | Flat: 65% win rate but profit factor 0.95 |
-| Momentum Sequence | NQ futures 1h, 2.4 yrs | 84 | **+1.04** (−0.20 to +2.29) | +167% | −52.1% | Mostly market exposure (see below) |
-| TASC 1% a Week | TQQQ 1h, 2.9 yrs | 122 | **+0.63** (−0.50 to +1.76) | +3.6% | −3.7% | Small, and gone in the second half (+1.54 → −0.05) |
+| EWO/RSI Exhaustion | SPY 1h, 2.9 yrs | 54 | **+0.06** (−1.07 to +1.19) | −1.1% | −21.7% | Flat: 65% win rate but profit factor 0.95 |
+| Momentum Sequence | NQ futures 1h, 2.4 yrs | 85 | **+0.88** (−0.37 to +2.13) | +122% | −52.1% | Mostly market exposure (see below) |
+| TASC 1% a Week | TQQQ 1h, 2.9 yrs | 122 | **+0.64** (−0.49 to +1.77) | +3.6% | −3.2% | Small, and gone in the second half (+1.33 → +0.04) |
+| UT Bot | BTC/USDT 15m, 1.9 yrs | 8,926 | **−1.02** (−2.43 to +0.40) | −61.8% | −71.3% | Loses with zero costs; with ATR Trend's costs the account goes to zero |
 
-The full output is in [results.txt](results.txt).
+The full output is in [results.txt](results.txt), from a run on 3 December 2026.
+
+The first run was earlier. ATR Trend's data is a fixed Binance archive, and its numbers came out identical. Yahoo's intraday history is a moving window, so by the re-run EWO, Momentum Sequence and TASC covered a later period. Their numbers moved a little, and none of the verdicts changed.
 
 **Momentum Sequence, the only one that looks good.** It is long-only on Nasdaq futures during a rising market, so I ran a control: 300 runs with the same number of trades, the same stop distances and the same 1.5R targets, but random entry times.
 
-- Random entries average a Sharpe of **+0.52**, about the same as simply holding Nasdaq (+0.59).
-- The strategy beats 92% of the random runs. That is suggestive, but not significant at 95%, and with four strategies tested, one landing at the 92nd percentile is unremarkable.
-- Its second half has a Sharpe of −0.11.
+- Random entries have a median Sharpe of **+0.55**, about the same as simply holding Nasdaq (+0.61).
+- The strategy beats 81% of the random runs (92% in the first run, on an earlier window). That is not significant at 95%, and with five strategies tested, one landing there is unremarkable.
+- Its second half has a Sharpe of −0.40.
 - The 52% drawdown comes from the script's default of one full NQ contract on $50,000.
 
 ## Method
@@ -53,15 +56,15 @@ The full output is in [results.txt](results.txt).
 |---|---|---|
 | Arrays and percentiles | ATR Trend's adaptive stop and target | not yet planned |
 
-- **Recursive state is now in Weir.** When this study was first run, EWO's oversold latch and its one-signal-per-leg rule were a Python loop, fed by four conditions packed into bit flags. They are now a single `scan` (issue #13), and the bit flags are gone. On 40 synthetic series (240,000 bars, 660 signals, the latch firing 814 buys) the Weir version makes exactly the same decisions as the old loop on every bar, so the EWO numbers above still hold. [results.txt](results.txt) is the output of that first run.
+- **Recursive state is now in Weir.** When this study was first run, EWO's oversold latch and its one-signal-per-leg rule were a Python loop, fed by four conditions packed into bit flags. They are now a single `scan` (issue #13), and the bit flags are gone. On 40 synthetic series (240,000 bars, 660 signals, the latch firing 814 buys) the Weir version makes exactly the same decisions as the old loop on every bar, so the EWO results did not depend on the change.
 - **TASC's calendar is in Weir.** Its Monday entry and Friday exit are clock-based session rules (`session_open`, `session_close`, issue #3), and its orders a resting limit entry, a break-even target and a market-on-close exit. The old loop found Friday's last bar by checking whether the *next* row starts a new day, which is lookahead (Weir rejects it as W0105). On synthetic data the `@strategy` reproduces the loop's equity bit for bit; the one intended difference is an early-close Friday (the day after Thanksgiving), where the loop exited at 12:30 knowing the session ended early, and the clock-based close does not fire.
-- **The trading is now in Weir too.** ATR Trend, EWO, Momentum Sequence and TASC used to run on hand-written simulators. They are now `@strategy` definitions, so their trades, not just their signals, are identical in a backtest and live. The old simulators are kept in [reference_sims.py](reference_sims.py) as test oracles. On synthetic data, the built-in layer reproduces their equity curves bit for bit, and their trades as well. Run on the same synthetic data files, the old and new versions of this script print identical reports, including the 300-run random-entry control. Re-running it on the real data should therefore reproduce [results.txt](results.txt), except TASC on any early-close Friday it held a position into (see above).
+- **The trading is now in Weir too.** ATR Trend, EWO, Momentum Sequence and TASC used to run on hand-written simulators. They are now `@strategy` definitions, so their trades, not just their signals, are identical in a backtest and live. The old simulators are kept in [reference_sims.py](reference_sims.py) as test oracles. On synthetic data, the built-in layer reproduces their equity curves bit for bit, and their trades as well. Run on the same synthetic data files, the old and new versions of this script print identical reports, including the 300-run random-entry control. The 3 December 2026 re-run bore this out where the data hadn't changed: ATR Trend, on the fixed Binance archive, reproduced the first run exactly.
 
-## UT Bot: ported and traded, results pending
+## UT Bot: ported and traded
 
 UT Bot's stop is defined in terms of its own previous value (`stop = max(prev_stop, close - k*atr)` while the trend holds), which is why it was left out. [ut_bot.py](ut_bot.py) writes it fully in Weir with `scan`. Its signals match a line-by-line Python transcription of the Pine script on 200,000 bars (29,384 signals), and its live output matches its backtest bit for bit.
 
-It now trades as a `@strategy` (section 5 of [strategies.py](strategies.py)), following the script's strategy rules: a buy goes long and a sell goes short at the next open, an opposite signal reverses, and there's no stop or target. The script sets no size and no costs, so the report uses 100% of equity per trade and runs it twice: without costs, and with the ATR Trend script's BTC costs. It also runs a 300-run random-entry control (same number of entries, same sides, same reversal rule). The strategy matches an independent simulator in [reference_sims.py](reference_sims.py), whose signal is the Pine transcription rather than the Weir port, bit for bit on equity and on every trade, on both engines. [results.txt](results.txt) doesn't include it yet: that needs a run on the real data.
+It now trades as a `@strategy` (section 5 of [strategies.py](strategies.py)), following the script's strategy rules: a buy goes long and a sell goes short at the next open, an opposite signal reverses, and there's no stop or target. The script sets no size and no costs, so the report uses 100% of equity per trade and runs it twice: without costs, and with the ATR Trend script's BTC costs. It also runs a 300-run random-entry control (same number of entries, same sides, same reversal rule). The strategy matches an independent simulator in [reference_sims.py](reference_sims.py), whose signal is the Pine transcription rather than the Weir port, bit for bit on equity and on every trade, on both engines. On real data it loses. With no costs it makes 8,926 trades in 1.9 years, returns −61.8% and has a Sharpe of −1.02, beating only 8% of the random-entry runs. With ATR Trend's BTC costs, the account goes to zero.
 
 ## Caveats
 
