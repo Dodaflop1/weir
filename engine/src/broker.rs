@@ -4,7 +4,7 @@
 //! the specification. Every arithmetic expression keeps the Python order of
 //! operations so the two engines agree bit for bit.
 
-use crate::kernels::NAN;
+use crate::kernels::{Overflow, TickScale, NAN, MAX_TICKS};
 
 pub const N_OUT: usize = 15;
 pub const N_ARGS: usize = 11;
@@ -37,6 +37,7 @@ pub struct Broker {
     frozen: f64,
     entry_type: f64,
     be_mode: f64,
+    tick: Option<TickScale>,
     // state
     cash: f64,
     qty: f64,
@@ -54,7 +55,7 @@ pub struct Broker {
 
 /// TradingView's broker emulator for one bar with an active stop and/or
 /// target. Mirrors `tv_exit_fill` in engine_py.py; returns (price, reason).
-fn tv_exit_fill(side: f64, o: f64, h: f64, l: f64, stop: f64, target: f64) -> Option<(f64, f64)> {
+fn tv_exit_fill(side: f64, o: f64, h: f64, l: f64, stop: f64, target: f64, ticked: bool) -> Option<(f64, f64)> {
     let has_s = stop.is_finite();
     let has_t = target.is_finite();
     let (hit_s, hit_t);
@@ -78,7 +79,11 @@ fn tv_exit_fill(side: f64, o: f64, h: f64, l: f64, stop: f64, target: f64) -> Op
         hit_t = has_t && l <= target;
     }
     if hit_s && hit_t {
-        let high_first = (h - o) < (o - l); // open nearer the high: O -> H -> L -> C
+        let high_first = if ticked {
+            h as i64 - (o as i64) < o as i64 - l as i64
+        } else {
+            (h - o) < (o - l)
+        };
         return Some(if (side > 0.0) == high_first { (target, TARGET) } else { (stop, STOP) });
     }
     if hit_s {
@@ -92,6 +97,10 @@ fn tv_exit_fill(side: f64, o: f64, h: f64, l: f64, stop: f64, target: f64) -> Op
 
 impl Broker {
     pub fn new(args: &[usize], p: &[f64]) -> Result<Broker, String> {
+        Self::with_ticks(args, p, None)
+    }
+
+    pub(crate) fn with_ticks(args: &[usize], p: &[f64], tick: Option<TickScale>) -> Result<Broker, String> {
         if args.len() != N_ARGS || p.len() != N_PARAMS {
             return Err(format!("`broker` takes {N_ARGS} args and {N_PARAMS} params"));
         }
@@ -103,10 +112,14 @@ impl Broker {
             }
         };
         let policy = mode(p[0], 1.0, "policy")?;
-        let entry_type = mode(p[12], 1.0, "entry type")?;
+        let level_mode = if tick.is_some() { 3.0 } else { 2.0 };
+        let entry_type = mode(p[12], level_mode - 1.0, "entry type")?;
         let moc = mode(p[14], 1.0, "market-on-close flag")?;
         if policy != 0.0 && (entry_type != 0.0 || moc != 0.0) {
             return Err("`broker`: limit entries and market-on-close need the 'ignore' policy".into());
+        }
+        if tick.is_some() && !(p[5].abs() <= MAX_TICKS as f64 && p[5].fract() == 0.0) {
+            return Err("`broker`: costs must be whole ticks within ±2^53".into());
         }
         Ok(Broker {
             args: args.try_into().unwrap(),
@@ -119,11 +132,12 @@ impl Broker {
             c_rate: p[6],
             c_unit: p[7],
             c_order: p[8],
-            stop_mode: mode(p[9], 2.0, "stop mode")?,
-            target_mode: mode(p[10], 2.0, "target mode")?,
+            stop_mode: mode(p[9], level_mode, "stop mode")?,
+            target_mode: mode(p[10], level_mode, "target mode")?,
             frozen: p[11],
             entry_type,
-            be_mode: mode(p[13], 2.0, "break-even mode")?,
+            be_mode: mode(p[13], level_mode, "break-even mode")?,
+            tick,
             cash: p[4],
             qty: 0.0,
             avg: NAN,
@@ -140,45 +154,70 @@ impl Broker {
     }
 
     #[inline]
-    fn level(&self, mode: f64, v: f64, side: f64) -> f64 {
-        if mode == 1.0 {
+    fn price(&self, px: f64) -> f64 {
+        match &self.tick {
+            Some(tick) if !px.is_nan() => tick.ticks_to_price(px as i64),
+            _ => px,
+        }
+    }
+
+    #[inline]
+    fn round_level(&self, px: f64, overflow: &mut Overflow, row: usize) -> f64 {
+        self.tick.as_ref().map_or(px, |tick| tick.price_to_ticks(px, overflow, row))
+    }
+
+    #[inline]
+    fn level(&self, mode: f64, v: f64, side: f64, px: f64, overflow: &mut Overflow, row: usize) -> f64 {
+        if mode == 3.0 {
             v
+        } else if mode == 1.0 {
+            self.round_level(v, overflow, row)
         } else if mode == 2.0 {
-            self.avg * (1.0 + side * v)
+            self.round_level(self.price(px) * (1.0 + side * v), overflow, row)
         } else {
             NAN
         }
     }
 
     #[inline]
-    fn level_at_fill(mode: f64, v: f64, side: f64, px: f64) -> f64 {
-        if mode == 1.0 {
-            v
-        } else if mode == 2.0 {
-            px * (1.0 + side * v)
+    fn fill_price(&self, raw: f64, offset: f64, overflow: &mut Overflow, row: usize) -> f64 {
+        if self.tick.is_some() {
+            overflow.checked(raw as i64 as i128 + offset as i64 as i128, row)
         } else {
-            NAN
+            raw + offset
+        }
+    }
+
+    #[inline]
+    fn money_move(&self, q: f64, px: f64) -> f64 {
+        let weight = q * self.pv;
+        match &self.tick {
+            Some(tick) => tick.money_move(weight, px as i64 - self.avg as i64),
+            None => weight * (px - self.avg),
         }
     }
 
     #[inline]
     fn comm(&self, q: f64, px: f64) -> f64 {
         let a = q.abs();
-        ((a * self.pv) * px) * self.c_rate + a * self.c_unit + self.c_order
+        ((a * self.pv) * self.price(px)) * self.c_rate + a * self.c_unit + self.c_order
     }
 
     #[inline]
-    fn size(&self, side: f64, px: f64) -> f64 {
+    fn size(&self, side: f64, px: f64, stop: f64) -> f64 {
         let m = self.size_mode;
         if m == 0.0 {
             side * self.size_value
-        } else if m == 1.0 {
-            side * (self.size_value / (px * self.pv))
-        } else if m == 2.0 {
-            side * ((self.size_value * self.cash) / (px * self.pv))
+        } else if m == 1.0 || m == 2.0 {
+            let value = if m == 1.0 { self.size_value } else { self.size_value * self.cash };
+            let denom = self.price(px) * self.pv;
+            if self.tick.is_some() && denom == 0.0 { NAN } else { side * (value / denom) }
         } else {
-            let level = Self::level_at_fill(self.stop_mode, self.pend_stop, side, px);
-            let dist = (px - level).abs() * self.pv;
+            let distance = match &self.tick {
+                Some(tick) if !stop.is_nan() => tick.ticks_to_price((px as i64 - stop as i64).abs()),
+                _ => (px - stop).abs(),
+            };
+            let dist = distance * self.pv;
             if dist > 0.0 {
                 side * (self.size_value / dist)
             } else {
@@ -188,9 +227,15 @@ impl Broker {
     }
 
     /// Fill the pending entry at `raw` (before costs).
-    fn open(&mut self, side: f64, raw: f64) {
-        let px = raw + side * self.adv;
-        let q = self.size(side, px);
+    fn open(&mut self, side: f64, raw: f64, overflow: &mut Overflow, row: usize) {
+        let px = self.fill_price(raw, side * self.adv, overflow, row);
+        let valid = self.tick.is_none() || !px.is_nan();
+        let stop = if valid && self.size_mode == 3.0 {
+            self.level(self.stop_mode, self.pend_stop, side, px, overflow, row)
+        } else {
+            NAN
+        };
+        let q = if valid { self.size(side, px, stop) } else { NAN };
         if !q.is_nan() && q != 0.0 {
             let comm = self.comm(q, px);
             self.cash -= comm;
@@ -199,8 +244,10 @@ impl Broker {
             self.entry_comm = comm;
             self.pinned = false;
             if self.frozen != 0.0 {
-                self.stop = self.level(self.stop_mode, self.pend_stop, side);
-                self.target = self.level(self.target_mode, self.pend_target, side);
+                self.stop = if self.size_mode == 3.0 { stop } else {
+                    self.level(self.stop_mode, self.pend_stop, side, px, overflow, row)
+                };
+                self.target = self.level(self.target_mode, self.pend_target, side, px, overflow, row);
             }
             self.out[4] = px;
             self.out[12] = q;
@@ -209,10 +256,13 @@ impl Broker {
         self.pend_limit = NAN;
     }
 
-    fn close(&mut self, px: f64, reason: f64) {
+    fn close(&mut self, px: f64, reason: f64, overflow: &mut Overflow, row: usize) -> bool {
         let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
-        let px = px - side * self.adv;
-        let gross = (self.qty * self.pv) * (px - self.avg);
+        let px = self.fill_price(px, -side * self.adv, overflow, row);
+        if self.tick.is_some() && px.is_nan() {
+            return false;
+        }
+        let gross = self.money_move(self.qty, px);
         let pnl = gross - self.comm(self.qty, px);
         self.cash += pnl;
         self.out[5] = px;
@@ -224,10 +274,15 @@ impl Broker {
         self.stop = NAN;
         self.target = NAN;
         self.pinned = false;
+        true
     }
 
     /// One bar. `a` holds the args in order; the outputs land in `self.out`.
     pub fn step(&mut self, a: &[f64; N_ARGS]) {
+        self.step_with_overflow(a, &mut Overflow::default(), 0);
+    }
+
+    pub(crate) fn step_with_overflow(&mut self, a: &[f64; N_ARGS], overflow: &mut Overflow, row: usize) {
         let [o, h, l, c, entry, exit, stop_in, target_in, limit_in, on_close, be_in] = *a;
         #[rustfmt::skip]
         let out = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target,
@@ -241,10 +296,11 @@ impl Broker {
         // 1. the open, then intrabar
         if self.pend != 0.0 && self.pend_limit.is_nan() {
             let side = self.pend;
-            if self.qty != 0.0 {
-                self.close(o, REVERSE);
+            if self.qty == 0.0 || self.close(o, REVERSE, overflow, row) {
+                self.open(side, o, overflow, row);
+            } else {
+                self.pend = 0.0;
             }
-            self.open(side, o);
         } else if self.pend != 0.0 && self.qty == 0.0 {
             // a resting limit entry
             let (side, lim) = (self.pend, self.pend_limit);
@@ -258,14 +314,14 @@ impl Broker {
                 NAN
             };
             if !raw.is_nan() {
-                self.open(side, raw);
+                self.open(side, raw, overflow, row);
             }
         } else if self.pend_exit && self.qty != 0.0 {
-            self.close(o, EXIT);
+            self.close(o, EXIT, overflow, row);
         } else if self.qty != 0.0 {
             let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
-            if let Some((fill, why)) = tv_exit_fill(side, o, h, l, self.stop, self.target) {
-                self.close(fill, why);
+            if let Some((fill, why)) = tv_exit_fill(side, o, h, l, self.stop, self.target, self.tick.is_some()) {
+                self.close(fill, why, overflow, row);
             }
         }
         self.pend_exit = false;
@@ -273,7 +329,7 @@ impl Broker {
         // 2. the close
         let moc = !on_close.is_nan() && on_close != 0.0;
         if moc && self.qty != 0.0 {
-            self.close(c, CLOSE);
+            self.close(c, CLOSE, overflow, row);
         }
         if self.qty != 0.0 && self.frozen == 0.0 {
             let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
@@ -281,17 +337,26 @@ impl Broker {
             let t_on = self.target_mode != 0.0;
             let any_nan = (s_on && stop_in.is_nan()) || (t_on && target_in.is_nan());
             if (s_on || t_on) && !any_nan {
-                if s_on {
-                    self.stop = self.level(self.stop_mode, stop_in, side);
-                }
-                if t_on && !self.pinned {
-                    self.target = self.level(self.target_mode, target_in, side);
+                let stop = self.level(self.stop_mode, stop_in, side, self.avg, overflow, row);
+                let target = if !self.pinned {
+                    self.level(self.target_mode, target_in, side, self.avg, overflow, row)
+                } else {
+                    self.target
+                };
+                let invalid = (s_on && stop.is_nan()) || (t_on && !self.pinned && target.is_nan());
+                if self.tick.is_none() || !invalid {
+                    if s_on {
+                        self.stop = stop;
+                    }
+                    if t_on && !self.pinned {
+                        self.target = target;
+                    }
                 }
             }
         }
         if self.qty != 0.0 && self.be_mode != 0.0 && !self.pinned {
             let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
-            let trigger = self.level(self.be_mode, be_in, side);
+            let trigger = self.level(self.be_mode, be_in, side, self.avg, overflow, row);
             if if side > 0.0 { l < trigger } else { h > trigger } {
                 // false for a NaN trigger
                 self.target = self.avg;
@@ -303,9 +368,10 @@ impl Broker {
             let held = if self.qty == 0.0 { 0.0 } else if self.qty > 0.0 { 1.0 } else { -1.0 };
             if self.entry_type != 0.0 {
                 // a limit rests even while in a position, and fills once flat
-                if !limit_in.is_nan() {
+                let lim = if self.entry_type == 2.0 { limit_in } else { self.round_level(limit_in, overflow, row) };
+                if !lim.is_nan() {
                     self.pend = side;
-                    self.pend_limit = limit_in;
+                    self.pend_limit = lim;
                     self.pend_stop = stop_in;
                     self.pend_target = target_in;
                 }
@@ -320,7 +386,7 @@ impl Broker {
             self.pend_exit = true;
         }
 
-        let equity = self.cash + if self.qty != 0.0 { (self.qty * self.pv) * (c - self.avg) } else { 0.0 };
+        let equity = self.cash + if self.qty != 0.0 { self.money_move(self.qty, c) } else { 0.0 };
         self.out[0] = self.qty;
         self.out[1] = self.avg;
         self.out[2] = self.cash;

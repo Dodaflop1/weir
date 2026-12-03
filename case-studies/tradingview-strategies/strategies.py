@@ -223,10 +223,7 @@ def run_ewo(df, *, slip=0.0, capital=10_000.0):
 N_SEQ = 5
 
 
-@signal
-def momentum_sequence(open: Price, high: Price, low: Price, close: Price) -> Ratio:
-    """1 = long setup: a bearish 'main' candle 5 bars ago, then 5 bullish candles,
-    each closing higher than the last and all staying above the main candle's low."""
+def _momentum_sequence(open, low, close):
     main_low = lag(low, N_SEQ)
     ok = lag(close, N_SEQ) < lag(open, N_SEQ)
     for i in range(N_SEQ):
@@ -237,20 +234,29 @@ def momentum_sequence(open: Price, high: Price, low: Price, close: Price) -> Rat
     return flag(ok)
 
 
-def momentum_strategy(*, point_value=20.0, tick=0.25, comm=2.50, capital=50_000.0, rr=1.5):
+@signal
+def momentum_sequence(open: Price, high: Price, low: Price, close: Price) -> Ratio:
+    """1 = long setup: a bearish 'main' candle 5 bars ago, then 5 bullish candles,
+    each closing higher than the last and all staying above the main candle's low."""
+    return _momentum_sequence(open, low, close)
+
+
+def momentum_strategy(*, point_value=20.0, tick=0.25, comm=2.50, capital=50_000.0, rr=1.5, fixed_point=False):
     """One contract, long only. The stop is the main candle's low and the target
     rr times the risk, both fixed at the signal bar; one tick of slippage per fill."""
-    costs = Costs(commission_per_unit=comm, slippage=tick)
+    P = Price(tick=tick) if fixed_point else Price
+    costs = Costs(commission_per_unit=comm, slippage_ticks=1) if fixed_point else Costs(
+        commission_per_unit=comm, slippage=tick)
 
     @strategy(size=contracts(1, point_value=point_value), costs=costs, capital=capital)
-    def momentum_trades(open: Price, high: Price, low: Price, close: Price) -> Orders:
+    def momentum_trades(open: P, high: P, low: P, close: P) -> Orders:
         stop = lag(low, N_SEQ)
-        return Orders(entry=momentum_sequence(open, high, low, close), stop=stop,
+        return Orders(entry=_momentum_sequence(open, low, close), stop=stop,
                       target=close + (close - stop) * rr, frozen=True)
 
     # the random-entry control: the same orders, with entries and stops given as data
     @strategy(size=contracts(1, point_value=point_value), costs=costs, capital=capital)
-    def momentum_control(open: Price, high: Price, low: Price, close: Price, setup: Ratio, stop: Price) -> Orders:
+    def momentum_control(open: P, high: P, low: P, close: P, setup: Ratio, stop: P) -> Orders:
         return Orders(entry=setup, stop=stop, target=close + (close - stop) * rr, frozen=True)
 
     return momentum_trades, momentum_control
