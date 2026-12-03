@@ -6,3 +6,4 @@ dist/
 engine/target/
 python/weir/_lib/
 .venv/
+engine/experiments/jit/target/
