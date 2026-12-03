@@ -2,5 +2,5 @@
 #   pip install -r bench/requirements.txt
 pandas>=2.0
 polars>=1.0
-pyarrow>=14
+pyarrow>=14.0
 numba>=0.60
