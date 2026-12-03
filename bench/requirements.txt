@@ -1,0 +1,5 @@
+# Benchmark-only extras for bench/bench.py. Not dependencies of Weir itself.
+#   pip install -r bench/requirements.txt
+pandas>=2.0
+polars>=1.0
+numba>=0.60
