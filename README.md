@@ -142,6 +142,7 @@ One broken value never causes a cascade of follow-on errors. `weir explain W0102
 | W0205 | meaningless timestamp arithmetic (`t + t`, `t * 2`, `rolling_mean(t, 5)`, or a bare `t + 300` instead of `t + minutes(5)`) |
 | W0206 | a calendar field on something other than the timestamp input, or an unknown time zone |
 | W0207 | a time window (`rolling_mean(x, "5min")`, `ema(x, halflife="30s")`) in a signal with no `Time` input, or with several and no `t=` |
+| W0208 | mixed price ticks, an off-grid literal, or an invalid `retick` conversion |
 | W0301 | non-integer, non-constant or too-small windows and lags; a window that is not a duration (`"5 minutes"`, `"0s"`) |
 | W0302 | using a condition as a number, or a number as a condition |
 | W0304 | Python `if`/`and`/`or` on a series (use `where`, `&`, `|`, `~`) |

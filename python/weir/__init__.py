@@ -17,14 +17,15 @@ compile errors.
 from . import research
 from .compiler import IR, LiveSignal, Signal, signal
 from .diagnostics import WeirError, explain_error
-from .expr import (Expr, bars_since, bfill, clip, cummax, cummin, cumsum, diff, ema, exp, expanding_mean,
+from .expr import (Expr, as_float, bars_since, bfill, clip, cummax, cummin, cumsum, diff, ema, exp, expanding_mean,
                    expanding_std, ffill, fillna, isnan, lag, lead, log, log_return, maximum, minimum, pct_change,
-                   rolling_count, rolling_max, rolling_mean, rolling_min, rolling_std, rolling_sum, rolling_var,
+                   retick, rolling_count, rolling_max, rolling_mean, rolling_min, rolling_std, rolling_sum, rolling_var,
                    rolling_vwap, scan, sign, sqrt, vwap, where, zscore)
 from .expr import (day_of_month, days, hour, hours, local_date, microseconds, milliseconds, minute, minute_of_day,
                    minutes, month, seconds, session_close, session_open, weekday, year)
 from .orders import (Costs, Orders, Result, Strategy, contracts, from_entry, limit, notional, percent_of_equity,
                      risk, strategy, units)
+from .ticks import round_to_tick
 from .units import Bool, Duration, Notional, Price, Ratio, Time, Volume
 
 __version__ = "0.1.0"
@@ -39,6 +40,7 @@ def engine() -> str:
 __all__ = [
     "research", "signal", "Signal", "LiveSignal", "IR", "WeirError", "explain_error", "engine", "Expr",
     "Price", "Volume", "Notional", "Ratio", "Bool",
+    "as_float", "retick", "round_to_tick",
     "lag", "lead", "diff", "pct_change", "log_return",
     "rolling_sum", "rolling_mean", "rolling_var", "rolling_std", "rolling_min", "rolling_max", "zscore",
     "rolling_count", "bars_since",

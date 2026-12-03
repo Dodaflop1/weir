@@ -9,13 +9,16 @@ signal at once, each pointing at the exact source that caused it.
 
 from __future__ import annotations
 
+import ast
 import datetime as _dt
+import linecache
 import math
 import numbers
 import re
 
 from .diagnostics import Diagnostic, Loc, WeirError, caller_loc
-from .units import ERROR, Bool, Duration, Ratio, Time, Type
+from .ticks import MAX_TICKS, NEAREST_TIES_UP, ticks_to_price
+from .units import ERROR, Bool, Duration, Price, Ratio, Time, Type, decimal_fraction, tick_text
 
 # ---------------------------------------------------------------------------
 # Trace context: collects diagnostics while a signal is being compiled.
@@ -285,8 +288,47 @@ def _is_number(x) -> bool:
     return isinstance(x, numbers.Real) and not isinstance(x, bool)
 
 
+def _literal_loc(loc, value):
+    """Find a unique numeric literal inside the caller's expression span."""
+    if loc is None or loc.col is None or loc.end_col is None or loc.lineno != loc.end_lineno:
+        return loc
+    source = linecache.getline(loc.filename, loc.lineno).encode()[loc.col:loc.end_col]
+    try:
+        root = ast.parse(source, mode="eval")
+    except SyntaxError:
+        return loc
+    matches = []
+    for node in ast.walk(root):
+        try:
+            literal = ast.literal_eval(node) if isinstance(node, (ast.Constant, ast.UnaryOp)) else None
+        except (ValueError, TypeError):
+            continue
+        if _is_number(literal) and literal == value:
+            matches.append(node)
+    if len(matches) == 1:
+        node = matches[0]
+        return Loc(loc.filename, loc.lineno, loc.lineno, loc.col + node.col_offset, loc.col + node.end_col_offset)
+    return loc
+
+
 def _const(value, ty: Type, loc) -> Expr | None:
     if _is_number(value):
+        if ty.tick is not None and not math.isnan(value):
+            count = decimal_fraction(value) / ty.tick if math.isfinite(value) else None
+            if count is not None and count.denominator != 1 and not isinstance(value, numbers.Rational):
+                # A non-terminating tick can only be written as a rounded float literal.
+                nearest = round(count)
+                if ticks_to_price(nearest, ty.tick.numerator, ty.tick.denominator) == value:
+                    count = decimal_fraction(nearest)
+            if count is None or count.denominator != 1 or abs(count) > MAX_TICKS:
+                tick = tick_text(ty.tick)
+                report(Diagnostic("W0208", f"`{value}` is not a representable whole number of ticks of `{ty.name}`",
+                                  _literal_loc(loc, value),
+                                  f"{tick_text(count)} ticks" if count is not None else "non-finite price",
+                                  [f"use a multiple of {tick} within ±2^53 ticks, or leave fixed point "
+                                   f"on purpose: `as_float(x) + {value}`"]))
+                return _poison(loc)
+            value = count.numerator
         return Expr("const", (), (float(value),), ty, loc)
     if isinstance(value, bool):
         return Expr("const", (), (1.0 if value else 0.0,), Bool, loc)
@@ -304,8 +346,12 @@ def _lift_pair(a, b, loc, literal_adopts_unit: bool):
     if isinstance(a, Expr) and isinstance(b, Expr):
         return a, b
     if isinstance(a, Expr):
+        if a.ty.is_error:
+            return a, None
         return a, _const(b, _literal_type(a.ty, b, literal_adopts_unit, loc), loc)
     if isinstance(b, Expr):
+        if b.ty.is_error:
+            return None, b
         return _const(a, _literal_type(b.ty, a, literal_adopts_unit, loc), loc), b
     # two bare numbers, e.g. where(cond, 1.0, -1.0): dimensionless constants
     return _const(a, Ratio, loc), _const(b, Ratio, loc)
@@ -359,8 +405,75 @@ def _unit_hint(a: Type, b: Type, compare: bool = False) -> list[str]:
     return ["convert one side so both have the same unit (divide by a reference to get a ratio)"]
 
 
+def _tick_mismatch(a: Type, b: Type, loc, action: str) -> Diagnostic:
+    coarse, fine = max(a.tick, b.tick), min(a.tick, b.tick)
+    target = tick_text(fine)
+    if (coarse / fine).denominator == 1:
+        hint = f"convert the coarser side explicitly: `retick(x, {target})` is exact"
+    else:
+        hint = f'convert one side explicitly: `retick(x, {target}, rounding="nearest")`'
+    return Diagnostic("W0208", f"cannot {action} `{a.name}` and `{b.name}`", loc,
+                      f"one is {a.name}, the other is {b.name}", [hint])
+
+
+def _as_float(x: Expr, loc=None) -> Expr:
+    if x.ty.tick is None:
+        return x
+    tick = x.ty.tick
+    return Expr("t2p", (x,), (tick.numerator, tick.denominator), Price, loc or x.loc)
+
+
+def as_float(x) -> Expr:
+    """Convert a ticked price to an ordinary floating price."""
+    loc = caller_loc()
+    x = _need_series(x, "as_float", loc, allow_time=True)
+    return _poison(loc) if x is None else _as_float(x, loc)
+
+
+def retick(x, tick, rounding=None) -> Expr:
+    """Change the tick size. Non-exact conversions require rounding="nearest"."""
+    loc = caller_loc()
+    x = _need_series(x, "retick", loc)
+    if x is None:
+        return _poison(loc)
+    if x.ty != Price and x.ty.tick is None:
+        report(Diagnostic("W0208", "`retick` needs a price series", loc, f"this is {x.ty.name}",
+                          ["pass a `Price` or a `Price(tick=...)` series"]))
+        return _poison(loc)
+    try:
+        ty = Price(tick=tick)
+    except (TypeError, ValueError) as exc:
+        report(Diagnostic("W0208", str(exc), loc, f"tick={tick!r}", ["use a positive number such as 0.01"]))
+        return _poison(loc)
+    target = ty.tick
+    source = x.ty.tick
+    if rounding is not None and (not isinstance(rounding, str) or rounding != "nearest"):
+        report(Diagnostic("W0208", "unsupported `retick` rounding mode", loc, f"rounding={rounding!r}",
+                          ['use `rounding="nearest"` (ties round up)']))
+        return _poison(loc)
+    if source == target:
+        return x
+    if source is not None:
+        scale = source / target
+        if scale.denominator == 1:
+            return Expr("imul", (x,), (scale.numerator,), ty, loc)
+    if rounding is None:
+        report(Diagnostic("W0208", f"`retick` cannot convert `{x.ty.name}` to `{ty.name}` exactly", loc,
+                          "conversion may be off-grid", ['pass `rounding="nearest"` to round explicitly']))
+        return _poison(loc)
+    params = (target.numerator, target.denominator, NEAREST_TIES_UP)
+    if source is not None:
+        params += (source.numerator, source.denominator)
+    return Expr("p2t", (x,), params, ty, loc)
+
+
 def _binary(op: str, a, b, loc) -> Expr:
     is_cmp = op in _COMPARE
+    multiplier = None
+    if op == "mul":
+        literal = b if isinstance(a, Expr) else a
+        if isinstance(literal, numbers.Integral) and not isinstance(literal, bool):
+            multiplier = int(literal)
     a, b = _lift_pair(a, b, loc, literal_adopts_unit=op in _ADDITIVE or is_cmp or op in ("min2", "max2"))
     if a is None or b is None or a.ty.is_error or b.ty.is_error:
         return _poison(loc)
@@ -373,6 +486,10 @@ def _binary(op: str, a, b, loc) -> Expr:
                           f"{side} side is a condition (bool)",
                           ["use `where(cond, a, b)` to pick values, or `where(cond, 1.0, 0.0)` for a 0/1 series"]))
         return _poison(loc)
+    if a.ty.tick is not None or b.ty.tick is not None:
+        a, b, tick_op = _tick_operands(op, a, b, multiplier, loc)
+        if tick_op is not None:
+            return tick_op
     if op in _ADDITIVE or op in ("min2", "max2"):
         if a.ty != b.ty:
             verb = {"add": "add", "sub": "subtract", "min2": "take the minimum of", "max2": "take the maximum of"}[op]
@@ -388,6 +505,24 @@ def _binary(op: str, a, b, loc) -> Expr:
         return Expr(op, (a, b), (), Bool, loc)
     ty = a.ty * b.ty if op == "mul" else a.ty / b.ty
     return Expr(op, (a, b), (), ty, loc)
+
+
+def _tick_operands(op, a, b, multiplier, loc):
+    same_unit = op in _ADDITIVE or op in _COMPARE or op in ("min2", "max2")
+    ta, tb = a.ty, b.ty
+    if ta.tick is not None and tb.tick is not None and ta != tb:
+        action = {"add": "add", "sub": "subtract", "min2": "take the minimum of",
+                  "max2": "take the maximum of", "mul": "multiply", "div": "divide"}.get(op, "compare")
+        report(_tick_mismatch(ta, tb, loc, action))
+        return a, b, _poison(loc)
+    if same_unit and ta == tb:
+        if op in _ADDITIVE:
+            return a, b, Expr("i" + op, (a, b), (), ta, loc)
+        return a, b, None
+    if op == "mul" and multiplier is not None:
+        fixed = a if ta.tick is not None else b
+        return a, b, Expr("imul", (fixed,), (multiplier,), fixed.ty, loc)
+    return _as_float(a), _as_float(b), None
 
 
 def _logic(op: str, a, b, loc) -> Expr:
@@ -442,7 +577,7 @@ def _unary_num(op: str, x, loc, keep_unit=False, need_ratio=False, out: Type | N
                           f"input is {x.ty.name}", [hint]))
         return _poison(loc)
     ty = out if out is not None else (x.ty if keep_unit else Ratio)
-    return Expr(op, (x,), (), ty, loc)
+    return Expr(op, (x if keep_unit else _as_float(x),), (), ty, loc)
 
 
 def _pow(x, k, loc) -> Expr:
@@ -457,6 +592,7 @@ def _pow(x, k, loc) -> Expr:
     if x.ty.is_bool:
         report(Diagnostic("W0302", "cannot raise a condition (bool) to a power", loc, "bool", []))
         return _poison(loc)
+    x = _as_float(x)
     if k == 2.0:  # x*x is exact and cheaper than pow
         return Expr("mul", (x, x), (), x.ty.pow(2), loc)
     if k == 0.5:
@@ -648,6 +784,8 @@ def _rolling(op, x, n, loc, t=None) -> Expr:
             report(Diagnostic("W0302", f"`{fname}` needs a numeric series, found a condition (bool)", loc, "bool",
                               ["use `where(cond, 1.0, 0.0)` to count how often a condition held"]))
             return _poison(loc)
+        if op not in ("rmin", "rmax"):
+            x = _as_float(x)
         return Expr("t" + op, (x, ts), (w,), x.ty.pow(2) if op == "rvar" else x.ty, loc)
     if t is not None:
         report(Diagnostic("W0207", f"`t=` only applies to time windows, but this `{fname}` counts ticks", loc,
@@ -661,6 +799,11 @@ def _rolling(op, x, n, loc, t=None) -> Expr:
         report(Diagnostic("W0302", f"`{fname}` needs a numeric series, found a condition (bool)", loc, "bool",
                           ["use `where(cond, 1.0, 0.0)` to count how often a condition held"]))
         return _poison(loc)
+    if x.ty.tick is not None:
+        if op == "rsum":
+            op = "irsum"
+        elif op not in ("rmin", "rmax"):
+            x = _as_float(x)
     ty = x.ty.pow(2) if op == "rvar" else x.ty
     return Expr(op, (x,), (n,), ty, loc)
 
@@ -681,6 +824,11 @@ def _where(cond, a, b, loc) -> Expr:
     a, b = _lift_pair(a, b, loc, literal_adopts_unit=True)
     if a is None or b is None or a.ty.is_error or b.ty.is_error:
         return _poison(loc)
+    if a.ty.tick is not None and b.ty.tick is not None and a.ty != b.ty:
+        report(_tick_mismatch(a.ty, b.ty, loc, "choose between"))
+        return _poison(loc)
+    if a.ty != b.ty and (a.ty == Price or b.ty == Price):
+        a, b = _as_float(a), _as_float(b)
     if a.ty != b.ty:
         report(Diagnostic("W0201", f"`where` branches have different units: `{a.ty.name}` and `{b.ty.name}`", loc,
                           f"then-branch is {a.ty.name}, else-branch is {b.ty.name}", _unit_hint(a.ty, b.ty)))
@@ -833,6 +981,7 @@ def ema(x, span=None, *, halflife=None, t=None) -> Expr:
         if x.ty.is_bool:
             report(Diagnostic("W0302", "`ema` needs a numeric series, found a condition (bool)", loc, "bool", []))
             return _poison(loc)
+        x = _as_float(x)
         return Expr("tema", (x, ts), (h,), x.ty, loc)
     if span is None:
         report(Diagnostic("W0301", "`ema` needs a span or a half-life", loc, "no span",
@@ -853,6 +1002,7 @@ def ema(x, span=None, *, halflife=None, t=None) -> Expr:
     if x.ty.is_bool:
         report(Diagnostic("W0302", "`ema` needs a numeric series, found a condition (bool)", loc, "bool", []))
         return _poison(loc)
+    x = _as_float(x)
     return Expr("ema", (x,), (span,), x.ty, loc)
 
 
@@ -863,6 +1013,11 @@ def _stateful_unary(op, fname, x, loc, out=None) -> Expr:
     if x.ty.is_bool:
         report(Diagnostic("W0302", f"`{fname}` needs a numeric series, found a condition (bool)", loc, "bool", []))
         return _poison(loc)
+    if x.ty.tick is not None:
+        if op == "cumsum":
+            op = "icumsum"
+        elif op in ("expmean", "expstd"):
+            x = _as_float(x)
     return Expr(op, (x,), (), out if out is not None else x.ty, loc)
 
 
@@ -927,6 +1082,14 @@ def maximum(a, b) -> Expr:
 
 def clip(x, lo, hi) -> Expr:
     loc = caller_loc()
+    typed = [v.ty for v in (x, lo, hi) if isinstance(v, Expr)]
+    if any(ty.is_error for ty in typed):
+        return _poison(loc)
+    fixed = [ty for ty in typed if ty.tick is not None]
+    if fixed and any(ty != fixed[0] for ty in fixed[1:]):
+        report(_tick_mismatch(min(fixed, key=lambda ty: ty.tick), max(fixed, key=lambda ty: ty.tick),
+                              loc, "clip with mismatched ticks"))
+        return _poison(loc)
     return _binary("min2", _binary("max2", x, lo, loc), hi, loc)
 
 
@@ -1223,7 +1386,10 @@ def scan(init, step, *, unit=None):
             report(_scan_error(loc, f"initial value `{v!r}` does not match the state unit `{ty.name}`", "initial value",
                                ["use `True`/`False` for a `Bool` state and a number otherwise"]))
             return poison()
-        values.append(1.0 if v is True else 0.0 if v is False else float(v))
+        init_expr = _const(v, ty, loc)
+        if init_expr.ty.is_error:
+            return poison()
+        values.append(init_expr.params[0])
         types.append(ty)
 
     states = tuple(Expr("state", (), (float(j),), ty, loc) for j, ty in enumerate(types))
@@ -1253,8 +1419,13 @@ def scan(init, step, *, unit=None):
             return poison()
         if o.ty != ty:
             which = f"state variable {j}" if len(types) > 1 else "the state"
+            if o.ty.tick is not None and ty.tick is not None:
+                report(_tick_mismatch(o.ty, ty, o.loc or loc, f"use the same tick for the step output and {which}"))
+                return poison()
             hint = (f"pass `unit={o.ty.name.capitalize()}`" if o.ty.name in ("price", "volume", "notional", "ratio")
                     else "pass the state's unit with `unit=`")
+            if ty.tick is not None and o.ty == Price:
+                hint = f'convert the step output with `retick(x, {tick_text(ty.tick)}, rounding="nearest")`'
             report(Diagnostic("W0204", f"`scan` step returns `{o.ty.name}` but {which} is `{ty.name}`",
                               o.loc or loc, f"this is {o.ty.name}",
                               [f"the state keeps one unit for its whole life; {hint} "

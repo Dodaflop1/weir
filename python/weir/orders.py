@@ -29,7 +29,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from . import engine_py
-from .compiler import _STATE, MULTI_OUT, LiveSignal, Signal, _engine
+from .compiler import _STATE, MULTI_OUT, LiveSignal, Signal
 from .diagnostics import Diagnostic, WeirError
 from .expr import Expr, report
 from .units import Bool, Notional, Price, Ratio, Volume
@@ -325,8 +325,8 @@ class Strategy(Signal):
         outs = [node] + [Expr("slot", (node,), (float(j),), ty, None) for j, ty in enumerate(BROKER_TYPES) if j]
         return dict(zip(BROKER_OUTPUTS, outs))
 
-    def _signature(self):
-        inputs, _ret, diags, where = super()._signature()
+    def _signature(self, annotation_locals=None):
+        inputs, _ret, diags, where = super()._signature(annotation_locals)
         if self._entries_from_data:
             inputs = inputs + [(self.ENTRY_INPUT, Ratio)]
         return inputs, None, diags, where  # the return annotation is `Orders`
@@ -351,11 +351,11 @@ class Strategy(Signal):
         """Run over full history. ``data`` is a pandas, Polars or Arrow frame, or a dict
         of columns. Returns a ``Result``, whose tables are always pandas."""
         arrays, index = self._columns(data, cols)
-        bars = self._shape(self._program(_engine(engine)).batch(arrays), index, native=False)
+        bars = self._shape(self._program(self._execution_engine(engine)).batch(arrays), index, native=False)
         return Result(bars, self)
 
     def live(self, *, engine: str | None = None) -> "LiveStrategy":
-        return LiveStrategy(self, self._program(_engine(engine)).stream())
+        return LiveStrategy(self, self._program(self._execution_engine(engine)).stream())
 
     def __repr__(self) -> str:
         ins = ", ".join(f"{n}: {t.name}" for n, t in self.inputs)
@@ -495,6 +495,5 @@ class LiveStrategy(LiveSignal):
 
     def warmup(self, data=None, **cols) -> Result:
         """Feed history bar by bar; returns the same ``Result`` a backtest would."""
-        arrays, index = self.signal._columns(data, cols)
-        self._check_history(arrays)
-        return Result(self.signal._shape(self._stream.feed(arrays), index, native=False), self.signal)
+        out, index = self._feed(data, cols)
+        return Result(self.signal._shape(out, index, native=False), self.signal)

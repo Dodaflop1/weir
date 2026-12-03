@@ -22,14 +22,41 @@ from fractions import Fraction
 _BASE = ("price", "volume", "time")
 
 
+def decimal_fraction(value) -> Fraction:
+    """Read decimal floats through their shortest decimal spelling."""
+    return value if isinstance(value, Fraction) else Fraction(str(value))
+
+
+def tick_text(tick: Fraction) -> str:
+    try:
+        decimal = str(float(tick))
+        if Fraction(decimal) == tick:
+            return decimal
+    except (OverflowError, ValueError):
+        pass
+    return str(tick)
+
+
 class Type:
     """The static type of a series: a unit, ``bool``, or the internal error type."""
 
-    __slots__ = ("kind", "dims")
+    __slots__ = ("kind", "dims", "tick")
 
-    def __init__(self, kind: str, dims: tuple = ()):
+    def __init__(self, kind: str, dims: tuple = (), *, tick: Fraction | None = None):
+        if tick is not None and (kind != "num" or dims != (("price", 1),) or tick <= 0):
+            raise ValueError("a positive tick is only valid on Price")
         self.kind = kind  # "num" | "bool" | "time" | "error"
         self.dims = dims  # tuple of (base, Fraction) with non-zero exponents, sorted
+        self.tick = tick
+
+    def __call__(self, *, tick) -> "Type":
+        if self != Price:
+            raise TypeError("tick= is only supported by Price")
+        try:
+            tick = decimal_fraction(tick)
+        except (ValueError, ZeroDivisionError) as exc:
+            raise ValueError("Price tick must be a positive finite number") from exc
+        return Type("num", self.dims, tick=tick)
 
     # --- constructors -----------------------------------------------------
     @staticmethod
@@ -88,10 +115,11 @@ class Type:
 
     # --- identity ---------------------------------------------------------
     def __eq__(self, other) -> bool:
-        return isinstance(other, Type) and self.kind == other.kind and self.dims == other.dims
+        return (isinstance(other, Type) and self.kind == other.kind and self.dims == other.dims
+                and self.tick == other.tick)
 
     def __hash__(self) -> int:
-        return hash((self.kind, self.dims))
+        return hash((self.kind, self.dims, self.tick))
 
     def __repr__(self) -> str:
         return self.name
@@ -100,6 +128,8 @@ class Type:
     def name(self) -> str:
         if self.kind != "num":
             return self.kind
+        if self.tick is not None:
+            return f"price[tick={tick_text(self.tick)}]"
         named = _NAMES.get(self.dims)
         if named:
             return named

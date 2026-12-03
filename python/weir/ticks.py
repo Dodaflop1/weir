@@ -1,0 +1,141 @@
+"""Conversions at the boundary between floating prices and integer ticks."""
+
+from __future__ import annotations
+
+import math
+import sys
+from fractions import Fraction
+
+import numpy as np
+
+from . import frames
+from .units import Price, tick_text
+
+MAX_TICKS = 2**53
+NEAREST_TIES_UP = 0  # p2t IR rounding mode
+
+
+def _scale_scalar(value: float, p: int, q: int) -> float:
+    if max(p, q) <= MAX_TICKS:
+        return (value * q) / p
+    try:
+        return float(Fraction(value) * q / p)
+    except OverflowError:
+        return math.copysign(math.inf, value)
+
+
+def _scaled(values: np.ndarray, tick: Fraction) -> np.ndarray:
+    with np.errstate(over="ignore", invalid="ignore"):
+        p, q = tick.numerator, tick.denominator
+        if max(p, q) <= MAX_TICKS:
+            return (values * q) / p
+    # Large fraction components cannot both be represented exactly as floats.
+    return np.array([_scale_scalar(float(x), p, q) if math.isfinite(x) else x for x in values])
+
+
+def tick_counts(values: np.ndarray, tick: Fraction, name: str, *, start: int = 0) -> np.ndarray:
+    """Validate a column or one live price, allowing NaN and small float noise."""
+    scaled = _scaled(values, tick)
+    counts = np.rint(scaled)
+    with np.errstate(invalid="ignore"):
+        # Permit a few ulps of float noise, but never let the tolerance grow to half a tick.
+        tolerance = np.clip(4 * np.spacing(np.abs(counts)), 1e-6, 0.125)
+        on_grid = np.isfinite(scaled) & (np.abs(scaled - counts) <= tolerance)
+    out_of_range = np.abs(counts) > MAX_TICKS
+    # Near the tick-count limit, the extra rounding in x*q/p can lose a tick or
+    # reject a price that is already the correctly rounded float of a grid point.
+    large = np.flatnonzero(np.isfinite(values) & (np.abs(scaled) >= 2**48))
+    for row in large:
+        value = float(values[row])
+        exact = Fraction(value) / tick
+        nearest = round(exact)
+        out_of_range[row] = abs(nearest) > MAX_TICKS
+        if not out_of_range[row]:
+            counts[row] = nearest
+            on_grid[row] = (value == ticks_to_price(nearest, tick.numerator, tick.denominator)
+                            or abs(exact - nearest) <= tolerance[row])
+    bad = np.flatnonzero(~np.isnan(values) & (~on_grid | out_of_range))
+    if bad.size:
+        row = int(bad[0])
+        reason = ("outside ±2^53 ticks" if np.isfinite(values[row]) and out_of_range[row]
+                  else "off the tick grid")
+        raise ValueError(f"input `{name}` at row {start + row}: {float(values[row])!r} is {reason} "
+                         f"for tick {tick_text(tick)}")
+    return counts
+
+
+def ticks_to_price(count, p: int, q: int) -> float:
+    if math.isnan(count):
+        return math.nan
+    # Multiply as integers, then round once when converting the rational to float.
+    try:
+        return (int(count) * p) / q
+    except OverflowError:
+        return math.copysign(math.inf, count)
+
+
+def _nearest(scaled):
+    floor = np.floor(scaled)
+    with np.errstate(invalid="ignore"):
+        return floor + (scaled - floor >= 0.5)
+
+
+def price_to_ticks(value, p: int, q: int, mode: int, *source_tick: int):
+    """Nearest tick, ties up. For a ticked source, round the rational directly."""
+    if mode != NEAREST_TIES_UP:
+        raise ValueError(f"unknown p2t rounding mode {mode}")
+    if not math.isfinite(value):
+        return value
+    if source_tick:
+        source_p, source_q = source_tick
+        denominator = source_q * p
+        whole, remainder = divmod(int(value) * source_p * q, denominator)
+        return whole + (2 * remainder >= denominator)
+    scaled = _scale_scalar(float(value), p, q)
+    if not math.isfinite(scaled):
+        return scaled
+    whole = math.floor(scaled)
+    return whole + (scaled - whole >= 0.5)
+
+
+def _round_column(column, tick, name):
+    values = frames.as_float64(column, name)
+    counts = _nearest(_scaled(values, tick))
+    bad = np.flatnonzero(~np.isnan(values) & (~np.isfinite(counts) | (np.abs(counts) > MAX_TICKS)))
+    if bad.size:
+        raise ValueError(f"input `{name}` at row {bad[0]} cannot be rounded to a finite price within ±2^53 ticks")
+    return np.array([ticks_to_price(n, tick.numerator, tick.denominator) for n in counts])
+
+
+def round_to_tick(data, ticks):
+    """Return a copy with selected price columns rounded to the nearest tick, ties up.
+
+    `ticks` maps column names to tick sizes. Accepts the same frame types and
+    column dictionaries as a signal backtest.
+    """
+    kind = frames.frame_kind(data)
+    if kind == frames.POLARS:
+        pl = sys.modules["polars"]
+        columns = []
+        for name, tick in ticks.items():
+            source = data.get_column(name)
+            rounded = pl.Series(name, _round_column(source, Price(tick=tick).tick, name))
+            columns.append(rounded.set(source.is_null(), None))
+        return data.with_columns(columns)
+    if kind == frames.ARROW:
+        pa = sys.modules["pyarrow"]
+        result = data
+        for name, tick in ticks.items():
+            index = data.schema.get_field_index(name)
+            if index < 0:
+                raise KeyError(name)
+            source = data.column(index)
+            rounded = pa.array(_round_column(source, Price(tick=tick).tick, name),
+                               mask=source.is_null().to_numpy(zero_copy_only=False))
+            field = data.schema.field(index).with_type(pa.float64())
+            result = result.set_column(index, field, rounded)
+        return result
+    result = data.copy()
+    for name, tick in ticks.items():
+        result[name] = _round_column(data[name], Price(tick=tick).tick, name)
+    return result
