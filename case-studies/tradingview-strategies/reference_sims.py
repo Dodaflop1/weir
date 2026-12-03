@@ -108,6 +108,39 @@ def run_ewo(df, *, slip=0.0, capital=10_000.0):
     return pd.Series(eq, index=df.index), np.array(trades), capital
 
 
+def run_ut_bot(df, *, slip=0.0, comm=0.0, capital=10_000.0, pct=100.0):
+    """UT Bot's strategy rules, written for this oracle (it never had an old
+    simulator). The signal is ut_bot.pine_reference, the line-by-line Pine
+    transcription, not the Weir port. Buy -> be long, sell -> be short, at the
+    next open; an opposite signal closes and reopens at the same open, a
+    same-side one is ignored. `pct` percent of equity (cash) per entry; a
+    commission of `comm` times notional and `slip` against the trader per fill."""
+    from ut_bot import pine_reference
+
+    c = cols(df, "open", "high", "low", "close")
+    o, cl = c["open"], c["close"]
+    sig = pine_reference(c["high"], c["low"], cl)
+    frac = pct / 100.0
+    n = len(cl)
+    cash, pos, avg, entry_comm, pending, eq, trades = capital, 0.0, NAN, 0.0, 0, np.empty(n), []
+    for i in range(n):
+        if pending:                                   # market order at this open
+            if pos:                                   # reverse: close the old position first
+                px_out = o[i] - (1 if pos > 0 else -1) * slip
+                pnl = pos * (px_out - avg) - abs(pos) * px_out * comm
+                cash += pnl
+                trades.append(pnl - entry_comm)       # net of both commissions
+            px_in = o[i] + pending * slip
+            pos = pending * (frac * cash / px_in)
+            entry_comm = abs(pos) * px_in * comm
+            cash -= entry_comm
+            avg, pending = px_in, 0
+        if sig[i] and (pos == 0 or (pos > 0) != (sig[i] > 0)):
+            pending = int(sig[i])
+        eq[i] = cash + (pos * (cl[i] - avg) if pos else 0.0)
+    return pd.Series(eq, index=df.index), np.array(trades), capital
+
+
 def run_momentum(df, *, point_value=20.0, tick=0.25, comm=2.50, capital=50_000.0, rr=1.5, override=None):
     c = cols(df, "open", "high", "low", "close")
     o, h, l, cl = c["open"], c["high"], c["low"], c["close"]
