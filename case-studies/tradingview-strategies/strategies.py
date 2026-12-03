@@ -1,7 +1,7 @@
-"""Four popular TradingView strategies, re-tested with Weir.
+"""Five popular TradingView strategies, re-tested with Weir.
 
     python fetch_data.py      # once: downloads price data into ./data
-    python strategies.py      # ~10 s; prints the results in results.txt
+    python strategies.py      # prints the results in results.txt
 
 The strategy logic is reimplemented from these open-source TradingView scripts,
 published under the Mozilla Public License 2.0; this file is therefore also
@@ -10,6 +10,7 @@ MPL-2.0 (https://mozilla.org/MPL/2.0/), unlike the MIT-licensed rest of Weir:
   - "EWO,RSI advanced Signals Strategy - Exhaustion Filter" by Pridarasx
   - "Momentum Sequence Strategy+ [Herman]" by helmans13
   - "TASC 2026.03 One Percent A Week" by PineCodersTASC (article by Dion Kurczek)
+  - "UT Bot Alerts" by QuantNomad (the signal is in ut_bot.py)
 
 Signals (everything indicator-based) are Weir programs, and so is the
 trading: each strategy is a Weir `@strategy`, whose built-in broker follows
@@ -40,6 +41,7 @@ if hasattr(sys.stdout, "reconfigure"):
 from weir import (Costs, Orders, Price, Ratio, Time, Volume, contracts, ema, ffill, fillna, from_entry,  # noqa: E402
                   lag, local_date, maximum, notional, percent_of_equity, rolling_max, rolling_mean, rolling_sum, scan,
                   signal, strategy, weekday, where)
+from weir.research import random_entry_control  # noqa: E402
 
 NAN = float("nan")
 
@@ -315,6 +317,43 @@ def run_tasc(df, *, slip=0.0, capital=1_000.0):
 
 
 # =============================================================================
+# 5. UT Bot Alerts (QuantNomad), traded as its strategy version - BTC/USD 15m
+#    The signal (the ATR trailing stop, a Weir `scan`) is in ut_bot.py
+# =============================================================================
+def ut_bot_strategy(*, slip=0.0, comm=0.0, capital=10_000.0, pct=100.0):
+    """Always in the market once the first signal fires: a buy enters long and a
+    sell enters short (`strategy.entry`), so an opposite signal reverses at the
+    next open, and a repeated signal on the same side is ignored (Pine's default
+    pyramiding = 0). No stop or target: the trailing stop is only the signal
+    line, not an order.
+
+    Choices the Pine script leaves open, or leaves at TradingView's defaults:
+      - Sizing. The script sets none, so TradingView trades 1 contract on its
+        $1,000,000 default capital. Here: `pct` percent of equity at each fill
+        (100% by default, so returns read as an unleveraged, compounding account).
+      - Costs. The script sets none (the published default); the report also
+        runs it with the ATR Trend script's BTC costs.
+      - Heikin Ashi input. Off by default, so the signal uses the plain close.
+      - Warm-up. As in ut_bot.py, the ATR's Wilder average is seeded with its
+        first value, not Pine's simple average of the first 10 bars, so the first
+        few dozen bars' signals can differ from TradingView's.
+    """
+    from ut_bot import ut_bot  # here, not at the top: ut_bot.py imports this module
+
+    costs = Costs(commission_pct=comm * 100, slippage=slip)
+
+    @strategy(size=percent_of_equity(pct), costs=costs, capital=capital)
+    def ut_bot_trades(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        return Orders(entry=ut_bot(high, low, close), when_in_position="reverse")
+
+    return ut_bot_trades
+
+
+def run_ut_bot(df, **kw):
+    return result(ut_bot_strategy(**kw).backtest(df))
+
+
+# =============================================================================
 # Statistics
 # =============================================================================
 def stats(eq, trades, capital, periods=252, freq="B"):
@@ -398,8 +437,22 @@ def main():
     out["tasc"] = show("TQQQ 1h, no costs as published", run_tasc(tq))
     show("TQQQ 1h, + 1 cent slippage per fill", run_tasc(tq, slip=0.01))
 
+    print("\n5. UT BOT ALERTS, STRATEGY VERSION  (TradingView: no published report; BTC/USD 15m is its usual chart)")
+    out["ut"] = show("Binance BTC/USDT 15m, no costs as published, 100% of equity per trade",
+                     run_ut_bot(btc), periods=365, freq="D")
+    show("same, ATR Trend's BTC costs (0.04% commission, 2-tick slippage)",
+         run_ut_bot(btc, slip=2.0, comm=0.0004), periods=365, freq="D")
+    # Control: as many entries, with the same sides, at random bars; same reversal rule and costs
+    ctl = random_entry_control(ut_bot_strategy(), btc, runs=300, seed=1, start=50, periods=365, freq="D")
+    bh = stats(btc["close"] / btc["close"].iloc[0] * 10_000, np.array([]), 10_000, periods=365, freq="D")["sharpe"]
+    print(f"      control, no costs: random entries (300 runs, {ctl['entries']} each) Sharpe median {ctl['median']:+.2f}, "
+          f"middle 90% {ctl['p5']:+.2f} to {ctl['p95']:+.2f}; the strategy beats {ctl['percentile']:.0f}% of them | "
+          f"buy-and-hold BTC Sharpe {bh:+.2f}")
+
+    from ut_bot import ut_bot
     print("\nWEIR CHECKS")
     for name, sig, df, need in [("atr_trend", atr_trend, btc, ("high", "low", "close")),
+                                ("ut_bot", ut_bot, btc, ("high", "low", "close")),
                                 ("ewo_signal", ewo_signal, spy, ("high", "low", "close", "volume")),
                                 ("momentum_sequence", momentum_sequence, nq1h, ("open", "high", "low", "close"))]:
         ok = parity(sig, **cols(df, *need))
