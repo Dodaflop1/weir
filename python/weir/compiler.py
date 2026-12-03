@@ -25,7 +25,7 @@ from .diagnostics import Diagnostic, Loc, WeirError
 from .expr import _TIME_INPUTS, _TRACES, CALENDAR_FIELDS, TIMEZONES, Expr
 from .units import ANNOTATION_TYPES, Ratio, Type
 
-IR_VERSION = 3  # 2 added `scan`, 3 the time windows (trsum ... tema)
+IR_VERSION = 4  # 2 added `scan`, 3 the time windows (trsum ... tema), 4 `barssince` and `rcount`
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
 # nodes, one per extra state variable; see `Body` and `IR.to_text`. Other ops
@@ -39,6 +39,7 @@ ARITY = {
     "where": 3,
     "lag": 1, "rsum": 1, "rmean": 1, "rvar": 1, "rstd": 1, "rmin": 1, "rmax": 1, "ema": 1,
     "cumsum": 1, "cummax": 1, "cummin": 1, "expmean": 1, "expstd": 1, "ffill": 1,
+    "barssince": 1, "rcount": 1,
     # time windows (#3): (value, timestamp), the window in microseconds as the parameter
     "trsum": 2, "trmean": 2, "trvar": 2, "trstd": 2, "trmin": 2, "trmax": 2, "tema": 2,
 }
@@ -49,6 +50,7 @@ _STATE = {"lag": lambda p: p[0], "rsum": lambda p: p[0] + 6, "rmean": lambda p: 
           "rvar": lambda p: p[0] + 8, "rstd": lambda p: p[0] + 8, "rmin": lambda p: 2 * p[0] + 3,
           "rmax": lambda p: 2 * p[0] + 3, "ema": lambda p: 3, "cumsum": lambda p: 2, "cummax": lambda p: 1,
           "cummin": lambda p: 1, "expmean": lambda p: 3, "expstd": lambda p: 3, "ffill": lambda p: 1,
+          "barssince": lambda p: 2, "rcount": lambda p: p[0] + 4,
           # time windows: the fixed part only; they also keep 2 floats per tick inside the window
           "trsum": lambda p: 6, "trmean": lambda p: 6, "trvar": lambda p: 7, "trstd": lambda p: 7,
           "trmin": lambda p: 1, "trmax": lambda p: 1, "tema": lambda p: 4}

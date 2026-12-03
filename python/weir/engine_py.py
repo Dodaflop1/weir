@@ -424,6 +424,63 @@ class FFill:
         return self.v
 
 
+class BarsSince:
+    """Ticks since the condition was last true (nonzero). NaN until it has been
+    true once, and on a tick where it is NaN; a NaN tick still counts as a tick
+    that passed, so it never resets the count."""
+
+    def __init__(self):
+        self.t = 0
+        self.last = -1  # the tick it was last true on; -1 before the first time
+
+    def step(self, c):
+        t = self.t
+        self.t += 1
+        if _isnan(c):
+            return NAN
+        if c != 0.0:
+            self.last = t
+        if self.last < 0:
+            return NAN
+        return float(t - self.last)
+
+
+class RollCount:
+    """How many of the last n conditions were true (nonzero). Same window rules
+    as ``RollSum``: NaN until n ticks are seen and while a NaN is in the window.
+    Integer counts, so it is exact and never drifts."""
+
+    def __init__(self, n):
+        self.n = n
+        self.buf = [0.0] * n
+        self.head = 0
+        self.count = 0
+        self.trues = 0
+        self.nans = 0
+
+    def step(self, c):
+        n = self.n
+        if self.count == n:
+            old = self.buf[self.head]
+            if _isnan(old):
+                self.nans -= 1
+            elif old != 0.0:
+                self.trues -= 1
+        else:
+            self.count += 1
+        self.buf[self.head] = c
+        if _isnan(c):
+            self.nans += 1
+        elif c != 0.0:
+            self.trues += 1
+        self.head += 1
+        if self.head == n:
+            self.head = 0
+        if self.count < n or self.nans > 0:
+            return NAN
+        return float(self.trues)
+
+
 # --- time windows (#3) --------------------------------------------------------
 # pandas' `rolling("5min")`: the window at tick t holds the ticks in (t - w, t]
 # (closed on the right) and skips NaN values (min_periods=1). Each kernel keeps
@@ -656,6 +713,10 @@ def make_stateful(op, params):
         return ExpStats(std=op == "expstd")
     if op == "ffill":
         return FFill()
+    if op == "barssince":
+        return BarsSince()
+    if op == "rcount":
+        return RollCount(int(params[0]))
     raise ValueError(f"unknown stateful op {op!r}")
 
 

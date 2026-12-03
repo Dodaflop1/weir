@@ -223,11 +223,14 @@ window given as a whole number counts ticks and needs no timestamp.""",
 Windows and lags must be constants known at compile time: a whole number of
 ticks, or for a time window a duration such as "5min", "30s", "250ms" or
 `minutes(5)` (at least one microsecond). A count window's live state then has a
-fixed size; a time window's holds the ticks inside it.""",
+fixed size; a time window's holds the ticks inside it. `rolling_count` takes a
+whole number of ticks only.""",
     "W0302": """Boolean used as a number, or number used as a condition.
 
 Comparisons produce boolean series. Use `where(cond, a, b)` to choose between
-values, or `where(cond, 1.0, 0.0)` to turn a condition into a 0/1 series.""",
+values, or `where(cond, 1.0, 0.0)` to turn a condition into a 0/1 series.
+`where`, `bars_since` and `rolling_count` take a condition, not a number:
+write `rolling_count(close > open, 20)`, not `rolling_count(close, 20)`.""",
     "W0303": """Unsupported value inside a signal.
 
 Signals are compiled before they see any data, so they can only combine their

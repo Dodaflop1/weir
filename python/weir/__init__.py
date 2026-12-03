@@ -17,9 +17,10 @@ compile errors.
 from . import research
 from .compiler import IR, LiveSignal, Signal, signal
 from .diagnostics import WeirError, explain_error
-from .expr import (Expr, bfill, clip, cummax, cummin, cumsum, diff, ema, exp, expanding_mean, expanding_std, ffill,
-                   fillna, isnan, lag, lead, log, log_return, maximum, minimum, pct_change, rolling_max, rolling_mean,
-                   rolling_min, rolling_std, rolling_sum, rolling_var, rolling_vwap, scan, sign, sqrt, vwap, where, zscore)
+from .expr import (Expr, bars_since, bfill, clip, cummax, cummin, cumsum, diff, ema, exp, expanding_mean,
+                   expanding_std, ffill, fillna, isnan, lag, lead, log, log_return, maximum, minimum, pct_change,
+                   rolling_count, rolling_max, rolling_mean, rolling_min, rolling_std, rolling_sum, rolling_var,
+                   rolling_vwap, scan, sign, sqrt, vwap, where, zscore)
 from .expr import (day_of_month, days, hour, hours, local_date, microseconds, milliseconds, minute, minute_of_day,
                    minutes, month, seconds, session_close, session_open, weekday, year)
 from .orders import (Costs, Orders, Result, Strategy, contracts, from_entry, limit, notional, percent_of_equity,
@@ -40,6 +41,7 @@ __all__ = [
     "Price", "Volume", "Notional", "Ratio", "Bool",
     "lag", "lead", "diff", "pct_change", "log_return",
     "rolling_sum", "rolling_mean", "rolling_var", "rolling_std", "rolling_min", "rolling_max", "zscore",
+    "rolling_count", "bars_since",
     "ema", "cumsum", "cummax", "cummin", "expanding_mean", "expanding_std", "ffill", "bfill", "fillna", "isnan",
     "where", "minimum", "maximum", "clip", "log", "exp", "sqrt", "sign", "vwap", "rolling_vwap", "scan",
     "Time", "Duration", "microseconds", "milliseconds", "seconds", "minutes", "hours", "days",

@@ -152,7 +152,7 @@ One broken value never causes a cascade of follow-on errors. `weir explain W0102
 
 | Guarantee | How it holds | How it is tested |
 |---|---|---|
-| **Backtest = live, bit for bit** | Every stateful operator is one `step(x) -> y` kernel. A backtest runs each kernel over its whole column; live runs every kernel once per tick. Each kernel sees identical inputs in identical order either way. | 300 random programs (median 14 nodes, up to 181; 125 contain a `scan`, some with several state variables or nested) on random data with NaNs and ±inf: outputs compared bitwise across backtest, per-tick `update` and in-engine feeding. |
+| **Backtest = live, bit for bit** | Every stateful operator is one `step(x) -> y` kernel. A backtest runs each kernel over its whole column; live runs every kernel once per tick. Each kernel sees identical inputs in identical order either way. | 300 random programs (median 20 nodes, up to 236; 165 contain a `scan`, some with several state variables or nested) on random data with NaNs and ±inf: outputs compared bitwise across backtest, per-tick `update` and in-engine feeding. |
 | **No lookahead** | The language has no operator that can read the future; the ones that would are compile errors. | For every random program, the data after time *k* is replaced with noise and outputs before *k* must be bitwise unchanged. |
 | **Two independent implementations agree** | A readable pure-Python reference engine mirrors the Rust engine operation for operation. | Rust and Python must match bit for bit on every random program without `log`/`exp`/`pow` (libm may differ by an ulp there). Planted bugs as small as one rounding step are caught. |
 | **Matches pandas semantics** | Same window, warm-up, `ddof` and NaN conventions as `rolling(n)`, `ewm(span, adjust=False)`, `shift` etc. | Every operator against pandas on data with NaNs. |
@@ -230,6 +230,8 @@ live state: 87 floats (696 bytes), O(1) work per tick
 
 **NaN semantics.** The rules are the same in both engines and match pandas defaults:
 - Windowed operators return NaN until they are full, and while any NaN is inside the window. Time windows instead skip NaNs, as pandas' `rolling("5min")` does (see [Time windows](#time-windows)).
+- `rolling_count(cond, n)` follows the window rule above: NaN for the first `n - 1` ticks and while a NaN `cond` is in the window.
+- `bars_since(cond)` is NaN until `cond` has been true once, and on a tick where `cond` is NaN. A NaN tick does not reset the count but still counts as a tick that passed: `[True, NaN, False]` gives `[0, NaN, 2]`.
 - `cumsum`/`cummax`/`ema` return NaN at a NaN tick and leave their state unchanged. `scan` does the same when any state-free value its step reads is NaN, so warm-up can't poison the state.
 - Comparisons involving NaN return NaN, not `False`, so `where` stays undefined during warm-up instead of silently choosing a branch.
 
@@ -326,6 +328,7 @@ repos:
 | Lags and gaps | `lag`, `diff`, `pct_change`, `log_return`, `ffill`, `fillna`, `isnan` |
 | Timestamps | an input annotated `Time` (the index, or a column of that name); `t - lag(t, 1)` is a `Duration`; `seconds`, `minutes`, `hours`, `days`; calendar fields `year`, `month`, `day_of_month`, `weekday`, `hour`, `minute`, `minute_of_day`, `local_date` with an IANA `tz=`; sessions `session_open(t, "09:30", tz)`, `session_close(t, "16:00", tz, bar="1h")` (see below) |
 | Rolling (window `n`) | `rolling_sum/mean/var/std/min/max`, `zscore`, `rolling_vwap` |
+| Conditions | `bars_since(cond)`: ticks since `cond` was last true (0 on the tick it holds); `rolling_count(cond, n)`: how many of the last `n` ticks had `cond` true. Both take a `Bool` series and return a `Ratio` (see NaN rules below) |
 | Time windows | the same functions with a duration instead of `n`: `rolling_mean(x, "5min")`, `rolling_max(x, minutes(30))` (`us`, `ms`, `s`, `min`, `h`, `d`, or a `timedelta`); `ema(x, halflife="30s")`. They read the signal's `Time` input, or `t=` if it has several (see below) |
 | Recursive and cumulative | `ema`, `cumsum`, `cummax`, `cummin`, `expanding_mean`, `expanding_std`, `vwap` |
 | Recursive state | `scan(init, step, unit=...)`: latches, trend states, trailing stops, counters (see below) |

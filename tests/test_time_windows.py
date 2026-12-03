@@ -392,7 +392,7 @@ class Language(unittest.TestCase):
 
     def test_explain_and_ir(self):
         text = windows.ir.to_text()
-        self.assertTrue(text.startswith("weir-ir 3\n"))
+        self.assertTrue(text.startswith("weir-ir 4\n"))
         self.assertIn("trmean 2 0 1 1 300000000.0", text)
         self.assertIn("tema 2 0 1 1 120000000.0", text)
         self.assertIn("plus 2 floats per tick inside each of the 6 time windows", windows.explain())

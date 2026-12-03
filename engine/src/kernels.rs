@@ -899,6 +899,87 @@ impl Timed {
     }
 }
 
+/// Ticks since the condition was last true (nonzero). NaN until it has been
+/// true once, and on a NaN tick; a NaN tick still counts as a tick that passed.
+#[derive(Clone, Debug)]
+pub struct BarsSince {
+    t: i64,
+    last: i64,
+}
+
+impl Default for BarsSince {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BarsSince {
+    pub fn new() -> Self {
+        BarsSince { t: 0, last: -1 }
+    }
+    #[inline(always)]
+    pub fn step(&mut self, c: f64) -> f64 {
+        let t = self.t;
+        self.t += 1;
+        if c.is_nan() {
+            return NAN;
+        }
+        if c != 0.0 {
+            self.last = t;
+        }
+        if self.last < 0 {
+            return NAN;
+        }
+        (t - self.last) as f64
+    }
+}
+
+/// How many of the last n conditions were true (nonzero). Same window rules as
+/// `RollSum`: NaN until n ticks are seen and while a NaN is in the window.
+#[derive(Clone, Debug)]
+pub struct RollCount {
+    n: usize,
+    buf: Vec<f64>,
+    head: usize,
+    count: usize,
+    trues: usize,
+    nans: usize,
+}
+
+impl RollCount {
+    pub fn new(n: usize) -> Self {
+        RollCount { n, buf: vec![0.0; n], head: 0, count: 0, trues: 0, nans: 0 }
+    }
+    #[inline(always)]
+    pub fn step(&mut self, c: f64) -> f64 {
+        let n = self.n;
+        if self.count == n {
+            let old = self.buf[self.head];
+            if old.is_nan() {
+                self.nans -= 1;
+            } else if old != 0.0 {
+                self.trues -= 1;
+            }
+        } else {
+            self.count += 1;
+        }
+        self.buf[self.head] = c;
+        if c.is_nan() {
+            self.nans += 1;
+        } else if c != 0.0 {
+            self.trues += 1;
+        }
+        self.head += 1;
+        if self.head == n {
+            self.head = 0;
+        }
+        if self.count < n || self.nans > 0 {
+            return NAN;
+        }
+        self.trues as f64
+    }
+}
+
 /// All stateful kernels behind one enum (static dispatch, no allocation per tick).
 #[derive(Clone, Debug)]
 pub enum Stateful {
@@ -911,6 +992,8 @@ pub enum Stateful {
     CumExt(CumExt),
     ExpStats(ExpStats),
     FFill(FFill),
+    BarsSince(BarsSince),
+    RollCount(RollCount),
 }
 
 macro_rules! dispatch {
@@ -925,6 +1008,8 @@ macro_rules! dispatch {
             Stateful::CumExt($k) => $body,
             Stateful::ExpStats($k) => $body,
             Stateful::FFill($k) => $body,
+            Stateful::BarsSince($k) => $body,
+            Stateful::RollCount($k) => $body,
         }
     };
 }
@@ -963,6 +1048,21 @@ mod tests {
         assert_eq!(half_pow(1.0), 0.5);
         assert_eq!(half_pow(3.0), 0.125);
         assert_eq!(half_pow(5000.0), 0.0);
+    }
+
+    fn same(ys: &[f64], want: &[f64]) -> bool {
+        ys.len() == want.len() && ys.iter().zip(want).all(|(y, w)| y.to_bits() == w.to_bits() || (y.is_nan() && w.is_nan()))
+    }
+
+    #[test]
+    fn bars_since_and_rolling_count() {
+        let cs = [0.0, 1.0, 0.0, NAN, 0.0, 1.0, 1.0, 0.0];
+        let mut b = BarsSince::new();
+        let ys: Vec<f64> = cs.iter().map(|&c| b.step(c)).collect();
+        assert!(same(&ys, &[NAN, 0.0, 1.0, NAN, 3.0, 0.0, 0.0, 1.0]), "{ys:?}");
+        let mut r = RollCount::new(2);
+        let ys: Vec<f64> = cs.iter().map(|&c| r.step(c)).collect();
+        assert!(same(&ys, &[NAN, 1.0, 1.0, NAN, NAN, 1.0, 2.0, 1.0]), "{ys:?}");
     }
 
     #[test]
