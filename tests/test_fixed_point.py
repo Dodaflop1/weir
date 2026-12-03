@@ -18,7 +18,7 @@ from weir import engine_rust
 
 CENT = Price(tick="0.01")
 NICKEL = Price(tick=0.05)
-HUGE = Price(tick=Fraction(1, 10**30))  # out of range: W0209
+HUGE = Price(tick=Fraction(1, 10**30))  # out of range: W0210
 LIMIT = 2**53
 ENGINES = ["python", "rust"] if engine_rust.available() else ["python"]
 
@@ -328,7 +328,7 @@ class TickDiagnostics(unittest.TestCase):
         self.assertIn(hint, " ".join(diagnostic.help))
 
     def test_tick_size_beyond_2_pow_53(self):
-        # W0209: the engines need a tick's numerator and denominator within 2^53
+        # W0210: the engines need a tick's numerator and denominator within 2^53
         def as_input(x: HUGE):
             return x
 
@@ -348,7 +348,7 @@ class TickDiagnostics(unittest.TestCase):
                         (retick_target, 'retick(x, Fraction(1, LIMIT + 1), rounding="nearest")'),
                         (scan_unit, "scan(0, lambda prev: prev, unit=HUGE)")]:
             with self.subTest(case=f.__name__):
-                self.check_diagnostic(f, "W0209", "at most 2^53", span)
+                self.check_diagnostic(f, "W0210", "at most 2^53", span)
 
         # the limit itself is fine, in both directions
         for tick in (Fraction(1, LIMIT), Fraction(LIMIT, 1), Fraction(LIMIT - 1, LIMIT)):

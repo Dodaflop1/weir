@@ -406,10 +406,10 @@ def _unit_hint(a: Type, b: Type, compare: bool = False) -> list[str]:
 
 
 def _tick_size_error(ty, loc, label: str) -> Diagnostic | None:
-    """W0209 if ``ty`` is a ticked price whose tick the engines cannot represent, else None."""
+    """W0210 if ``ty`` is a ticked price whose tick the engines cannot represent, else None."""
     if not isinstance(ty, Type) or ty.tick is None or tick_fits(ty.tick):
         return None
-    return Diagnostic("W0209", f"tick size `{tick_text(ty.tick)}` is out of range for fixed-point prices", loc, label,
+    return Diagnostic("W0210", f"tick size `{tick_text(ty.tick)}` is out of range for fixed-point prices", loc, label,
                       [f"a tick is a fraction p/q in lowest terms with p and q at most 2^53 ({MAX_TICK_PART}), "
                        "e.g. 0.01, 5 or 1/3",
                        "for a finer or coarser grid, use plain `Price` (floating point)"])

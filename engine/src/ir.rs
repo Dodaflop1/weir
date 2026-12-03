@@ -234,7 +234,7 @@ fn int_param(s: &str) -> Option<Result<i64, bool>> {
 
 fn make_fixed(op: &str, args: &[usize], params: &[&str], ln: usize) -> Res<Op> {
     let int = |s: &str| int_param(s).ok_or_else(|| perr(ln, format!("`{op}` needs integer parameters")));
-    // A tick size p/q: both components positive and at most 2^53 (W0209 in the compiler).
+    // A tick size p/q: both components positive and at most 2^53 (W0210 in the compiler).
     let tick = |p: &str, q: &str| -> Res<TickScale> {
         let (p, q) = (int(p)?, int(q)?);
         if matches!(p, Ok(..=0) | Err(true)) || matches!(q, Ok(..=0) | Err(true)) {

@@ -186,7 +186,7 @@ impl Overflow {
 }
 
 /// A positive tick size `p / q` with `p, q <= 2^53`. The IR parser rejects
-/// larger components, as the Python compiler does (W0209), so every
+/// larger components, as the Python compiler does (W0210), so every
 /// conversion runs in fixed-size integers and never allocates.
 #[derive(Clone, Copy, Debug)]
 pub struct TickScale {

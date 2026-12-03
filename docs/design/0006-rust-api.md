@@ -1,6 +1,6 @@
 # Design: native Rust API for live use (#6)
 
-Status: **approved** (D1–D10 as recommended). **Phase 1 is implemented** (LUC-26, §7): the workspace split, `Program` / `Stream` / `LoadError` / `TickError`, and the timestamp check in the engine. Until IR 6 declares timestamp inputs, `Program::with_time_inputs` marks them (Python's binding does this for you). To keep `weir-signals` free of dependencies, a tick size's numerator and denominator must be at most 2^53 (compile error W0209), so fixed-point conversions run in fixed-size integers. At approval the IR version was renumbered: 4 went to `bars_since`/`rolling_count` (#34) and 5 to fixed-point prices (#38), so the saved format is **IR 6** (if 0004 lands first, take the next free number).
+Status: **approved** (D1–D10 as recommended). **Phase 1 is implemented** (LUC-26, §7): the workspace split, `Program` / `Stream` / `LoadError` / `TickError`, and the timestamp check in the engine. Until IR 6 declares timestamp inputs, `Program::with_time_inputs` marks them (Python's binding does this for you). To keep `weir-signals` free of dependencies, a tick size's numerator and denominator must be at most 2^53 (compile error W0210), so fixed-point conversions run in fixed-size integers. At approval the IR version was renumbered: 4 went to `bars_since`/`rolling_count` (#34) and 5 to fixed-point prices (#38), so the saved format is **IR 6** (if 0004 lands first, take the next free number).
 
 ## 1. Problem
 

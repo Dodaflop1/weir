@@ -224,7 +224,7 @@ Different tick sizes cannot be combined implicitly. Use `retick(x, tick)` when
 the new tick divides the old one, or specify `rounding="nearest"` explicitly.
 A literal used as a ticked price must be a whole number of ticks. Use a grid
 multiple or convert with `as_float(x)` before operating on fractional prices.""",
-    "W0209": """A fixed-point tick size out of range.
+    "W0210": """A fixed-point tick size out of range.
 
 `Price(tick=...)` takes a tick that is a fraction p/q in lowest terms with p
 and q at most 2^53 (9007199254740992): 0.01, 0.25, 5 or 1/3, say, but not

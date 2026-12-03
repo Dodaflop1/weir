@@ -23,7 +23,7 @@ def warn_overflow(count: int, first_row: int | None) -> None:
 
 
 def _scale_scalar(value: float, p: int, q: int) -> float:
-    # p and q are at most 2^53 (W0209), so both are exact as floats.
+    # p and q are at most 2^53 (W0210), so both are exact as floats.
     return (value * q) / p
 
 

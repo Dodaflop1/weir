@@ -205,7 +205,7 @@ def gen_ticked(rng, prices, unit, depth):
 
 def random_ticked_signal(seed: int) -> Signal:
     ticks = ("0.01", "0.25", "0.05", "0.03125", "5", "1/3",
-             # numerator and denominator near 2^52: tick * 2 and tick / 2 stay within the 2^53 limit (W0209)
+             # numerator and denominator near 2^52: tick * 2 and tick / 2 stay within the 2^53 limit (W0210)
              "4503599627370495/4503599627370449")
     unit = weir.Price(tick=ticks[seed % len(ticks)])
 
