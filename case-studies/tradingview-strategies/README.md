@@ -16,7 +16,7 @@ TradingView's community publishes thousands of trading strategies with backtest 
 | [Momentum Sequence Strategy+](https://www.tradingview.com/script/mmrInMTp-Momentum-Sequence-Strategy-Herman/) | helmans13 | 1,255 | NQ futures 1m: +23.8%, 84 trades, PF 1.37 |
 | [TASC 2026.03 One Percent A Week](https://www.tradingview.com/script/nVECqIQx-TASC-2026-03-One-Percent-A-Week/) | PineCodersTASC | 1,194 | TQQQ 15m: +13.3%, 250 trades, PF 2.85 |
 
-- **Excluded:** the rest of the top 15 rely on pending-order logic (ICT setups), intrabar volume data or self-referencing trailing stops, none of which Weir had at the time. Weir now has recursive state (`scan`), and [ut_bot.py](ut_bot.py) ports UT Bot's trailing stop, but it hasn't been re-tested yet (see below).
+- **Excluded:** the rest of the top 15 rely on pending-order logic (ICT setups), intrabar volume data or self-referencing trailing stops, none of which Weir had at the time. Weir now has recursive state (`scan`), and [ut_bot.py](ut_bot.py) ports UT Bot's trailing stop. It is now traded as a strategy in the report, but its results on real data aren't in yet (see below).
 
 ## Results
 
@@ -56,9 +56,11 @@ The full output is in [results.txt](results.txt).
 - **Recursive state is now in Weir.** When this study was first run, EWO's oversold latch and its one-signal-per-leg rule were a Python loop, fed by four conditions packed into bit flags. They are now a single `scan` (issue #13), and the bit flags are gone. On 40 synthetic series (240,000 bars, 660 signals, the latch firing 814 buys) the Weir version makes exactly the same decisions as the old loop on every bar, so the EWO numbers above still hold. [results.txt](results.txt) is the output of that first run.
 - **The trading is now in Weir too.** ATR Trend, EWO and Momentum Sequence used to run on hand-written simulators. They are now `@strategy` definitions, so their trades, not just their signals, are identical in a backtest and live. The old simulators are kept in [reference_sims.py](reference_sims.py) as test oracles. On synthetic data, the built-in layer reproduces their equity curves bit for bit, and their trades as well. Run on the same synthetic data files, the old and new versions of this script print identical reports, including the 300-run random-entry control. Re-running it on the real data should therefore reproduce [results.txt](results.txt) exactly.
 
-## UT Bot: ported, not yet re-tested
+## UT Bot: ported and traded, results pending
 
-UT Bot's stop is defined in terms of its own previous value (`stop = max(prev_stop, close - k*atr)` while the trend holds), which is why it was left out. [ut_bot.py](ut_bot.py) writes it fully in Weir with `scan`. Its signals match a line-by-line Python transcription of the Pine script on 200,000 bars (29,384 signals), and its live output matches its backtest bit for bit. A performance test against the script's published report is still to do.
+UT Bot's stop is defined in terms of its own previous value (`stop = max(prev_stop, close - k*atr)` while the trend holds), which is why it was left out. [ut_bot.py](ut_bot.py) writes it fully in Weir with `scan`. Its signals match a line-by-line Python transcription of the Pine script on 200,000 bars (29,384 signals), and its live output matches its backtest bit for bit.
+
+It now trades as a `@strategy` (section 5 of [strategies.py](strategies.py)), following the script's strategy rules: a buy goes long and a sell goes short at the next open, an opposite signal reverses, and there's no stop or target. The script sets no size and no costs, so the report uses 100% of equity per trade and runs it twice: without costs, and with the ATR Trend script's BTC costs. It also runs a 300-run random-entry control (same number of entries, same sides, same reversal rule). The strategy matches an independent simulator in [reference_sims.py](reference_sims.py), whose signal is the Pine transcription rather than the Weir port, bit for bit on equity and on every trade, on both engines. [results.txt](results.txt) doesn't include it yet: that needs a run on the real data.
 
 ## Caveats
 

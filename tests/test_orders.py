@@ -128,10 +128,28 @@ class CaseStudyParity(unittest.TestCase):
                 n_trades += len(res.trades)
         self.assertGreater(n_trades, 500)
 
+    def test_ut_bot(self):
+        """Reversals at 100% (or 40%) of equity, percentage commission and
+        slippage; the oracle's signal is the Pine transcription, not the port."""
+        n_trades = 0
+        for seed, kw, engine in [(d, k, e) for d in (0, 1, 2)
+                                 for k in ({}, {"slip": 0.5, "comm": 0.0004}, {"pct": 40.0, "comm": 0.001})
+                                 for e in ENGINES]:
+            df = ohlc(T=20_000, seed=seed)
+            res = st.ut_bot_strategy(**kw).backtest(df, engine=engine)
+            with self.subTest(seed=seed, costs=kw, engine=engine):
+                self.check(res, ref.run_ut_bot(df, **kw), pnl_exact=True)
+                self.assertEqual(set(res.trades["reason"]), {"reverse"})
+                side = res.trades["side"].to_numpy()
+                self.assertTrue((side[1:] == -side[:-1]).all())  # every trade reverses the last
+                self.assertIsNotNone(res.open_trade)              # always in the market after the first signal
+                n_trades += len(res.trades)
+        self.assertGreater(n_trades, 1000)
+
     def test_case_study_runners_are_the_built_in_layer(self):
         df = ohlc(T=5_000, seed=9, tick=0.25)
         for new, old in [(st.run_ewo, ref.run_ewo), (st.run_momentum, ref.run_momentum),
-                         (st.run_atr_trend, ref.run_atr_trend)]:
+                         (st.run_atr_trend, ref.run_atr_trend), (st.run_ut_bot, ref.run_ut_bot)]:
             with self.subTest(new.__name__):
                 self.assertTrue(same(new(df)[0].to_numpy(), old(df)[0].to_numpy()))
 
@@ -139,7 +157,7 @@ class CaseStudyParity(unittest.TestCase):
 class RandomEntryControl(unittest.TestCase):
     def test_own_entries_reproduce_the_strategy(self):
         df = ohlc(T=5_000, seed=12)
-        for s in (ewo_strategy(0.5), momentum, random_strategy(3)):
+        for s in (ewo_strategy(0.5), momentum, st.ut_bot_strategy(slip=0.5, comm=0.0004), random_strategy(3)):
             res = s.backtest(df)
             entry = np.zeros(len(df))
             filled = np.flatnonzero(res.bars["entry_price"].notna().to_numpy())
