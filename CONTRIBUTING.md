@@ -56,12 +56,12 @@ Publishing to PyPI uses [trusted publishing](https://docs.pypi.org/trusted-publi
 
 ### One-time setup (owner)
 
-1. **Pick the PyPI name.** `weir` is taken on PyPI by an unrelated project (last release 2015), see [#8](https://github.com/Dodaflop1/weir/issues/8). Set `name` in `pyproject.toml` to the chosen name before the first release.
+1. **The PyPI name** is `weir-signals` (`name` in `pyproject.toml`; the import name stays `weir`). `weir` is taken on PyPI by an unrelated project (last release 2015), see [#8](https://github.com/Dodaflop1/weir/issues/8). If you change it, change it in `pyproject.toml`, the README and the table below before the first release.
 2. **On PyPI**, under *Your account → Publishing → Add a new pending publisher → GitHub*, enter exactly:
 
    | Field | Value |
    |---|---|
-   | PyPI Project Name | the name from step 1 (as in `pyproject.toml`) |
+   | PyPI Project Name | `weir-signals` |
    | Owner | `Dodaflop1` |
    | Repository name | `weir` |
    | Workflow name | `wheels.yml` |
@@ -83,6 +83,6 @@ Publishing to PyPI uses [trusted publishing](https://docs.pypi.org/trusted-publi
    ```
 
 3. The `wheels` workflow runs on the tag: it builds and tests every wheel and the sdist, checks the tag matches both version fields, then (after your approval, if you set a reviewer) uploads everything to PyPI.
-4. Check the PyPI page, then `pip install <name>==0.2.0` in a fresh environment. Optionally create a GitHub release from the tag.
+4. Check the PyPI page, then `pip install weir-signals==0.2.0` in a fresh environment. Optionally create a GitHub release from the tag.
 
 PyPI never accepts the same version twice. If a release is broken, fix it and release the next version.

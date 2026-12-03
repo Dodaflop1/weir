@@ -3,7 +3,8 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "weir"
+# Distribution name on PyPI ("weir" is taken there). The import name is still `weir`.
+name = "weir-signals"
 version = "0.1.0"
 description = "Compiled streaming signals: one definition for backtest and live, with lookahead and unit errors caught at compile time."
 readme = "README.md"
