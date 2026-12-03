@@ -18,6 +18,7 @@ from weir import engine_rust
 CENT = Price(tick="0.01")
 NICKEL = Price(tick=0.05)
 LIMIT = 2**53
+ENGINES = ["python", "rust"] if engine_rust.available() else ["python"]
 
 
 def assert_exact(actual, expected):
@@ -151,17 +152,40 @@ class ExactPrices(unittest.TestCase):
         assert_exact(actual["filled"], [-0.15, -0.05, 0.05, 0.15, 0.05, 0.3])
         assert_exact(actual["carried"], [-0.15, -0.05, 0.05, 0.15, 0.15, 0.3])
 
-    def test_reject_explicit_rust(self):
+    @unittest.skipUnless(engine_rust.available(), "Rust engine not built")
+    def test_rust_is_used_by_default(self):
         @signal
         def ticked(x: CENT):
             return x - 0.01
 
-        for method, args in [(ticked.backtest, ({"x": [0.01]},)), (ticked.live, ())]:
-            with self.assertRaisesRegex(RuntimeError, "Rust.*fixed-point.*engine='python'"):
-                method(*args, engine="rust")
-        if engine_rust.available():
-            with self.assertRaisesRegex(RuntimeError, "fixed-point prices .* require the Python engine"):
-                engine_rust.RustProgram(ticked.ir)
+        self.assertIsInstance(ticked.live()._stream, engine_rust.RustStream)
+        assert_exact(ticked.backtest(x=[0.0, 0.01, np.nan], engine="rust"), [-0.01, 0, np.nan])
+        self.assertEqual(ticked.live(engine="rust").update(0.0), -0.01)
+
+    def test_conversions_at_float_precision_boundaries(self):
+        # Exercise double rounding, very wide tick ratios, subnormal output,
+        # and infinity when a valid tick count exceeds the price range of f64.
+        for tick, values in [
+            (Fraction(17, 10), [0, 2337344715585246, -2337344715585246]),
+            (Fraction(10**65 + 1, 10**65 + 3), [0, 1, -1, LIMIT // 3]),
+            (Fraction(1, 2**1074), [0, 1, -1, 5, -5]),
+            (Fraction(10**308, 1), [0, 1, -1]),
+        ]:
+            P = Price(tick=tick)
+            coarse = tick * Fraction(2 * 10**65 + 1, 10**65)
+
+            @signal
+            def converted(x: P):
+                return {"doubled": x * 2, "rounded": retick(x, coarse, rounding="nearest"),
+                        "from_float": retick(as_float(x), tick, rounding="nearest")}
+
+            data = [float(v * tick) for v in values]
+            reference = converted.backtest(x=data, engine="python")
+            with self.subTest(tick=tick):
+                assert_exact(converted.backtest(x=data), reference)
+                live = converted.live()
+                assert_exact(pd.DataFrame(live.update(x) for x in data), reference)
+                assert_exact(converted.live().warmup(x=data), reference)
 
 
 class TickInput(unittest.TestCase):
@@ -238,19 +262,21 @@ class TickOverflow(unittest.TestCase):
             ("irsum", lambda x: rolling_sum(x, 2), [LIMIT, 1, -LIMIT, -1, 2],
              [np.nan, np.nan, -LIMIT+1, np.nan, 1], 2),
             ("retick", lambda x: retick(x, 0.5), [LIMIT//2, LIMIT//2+1], [LIMIT//2, np.nan], 1),
+            ("wide multiplier", lambda x: retick(x, Fraction(1, 10**65)), [0, 1, -1], [0, np.nan, np.nan], 2),
         ]:
             @signal
             def run(x: P):
                 return operation(x)
 
-            with self.subTest(case=case):
-                with self.assertWarnsRegex(RuntimeWarning, rf"{overflowed} result\(s\).*first at row 1"):
-                    assert_exact(run.backtest(x=data), expected)
-                live = run.live()
-                assert_exact(live.warmup(x=data[:2]), expected[:2])
-                assert_exact([live.update(x) for x in data[2:]], expected[2:])
-                self.assertEqual(live.overflowed, overflowed)
-                self.assertEqual(run.live().overflowed, 0)
+            for engine in ENGINES:
+                with self.subTest(case=case, engine=engine):
+                    with self.assertWarnsRegex(RuntimeWarning, rf"{overflowed} result\(s\).*first at row 1"):
+                        assert_exact(run.backtest(x=data, engine=engine), expected)
+                    live = run.live(engine=engine)
+                    assert_exact(live.warmup(x=data[:2]), expected[:2])
+                    assert_exact([live.update(x) for x in data[2:]], expected[2:])
+                    self.assertEqual(live.overflowed, overflowed)
+                    self.assertEqual(run.live(engine=engine).overflowed, 0)
 
     def test_out_of_range_input_and_rounded_result(self):
         @signal
@@ -275,11 +301,13 @@ class TickOverflow(unittest.TestCase):
             return {"later": cumsum(y), "earlier": state}
 
         x, y = [2, 0, 0], [LIMIT, 0, 1]
-        with self.assertWarnsRegex(RuntimeWarning, r"2 result\(s\).*row 0"):
-            batch = combined.backtest(x=x, y=y)
-        live = combined.live()
-        assert_exact(pd.DataFrame(live.update(a, b) for a, b in zip(x, y)), batch)
-        self.assertEqual(live.overflowed, 2)
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                with self.assertWarnsRegex(RuntimeWarning, r"2 result\(s\).*row 0"):
+                    batch = combined.backtest(x=x, y=y, engine=engine)
+                live = combined.live(engine=engine)
+                assert_exact(pd.DataFrame(live.update(a, b) for a, b in zip(x, y)), batch)
+                self.assertEqual(live.overflowed, 2)
 
 
 class TickDiagnostics(unittest.TestCase):

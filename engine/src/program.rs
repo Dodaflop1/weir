@@ -1,9 +1,14 @@
 //! IR parsing and the two schedules: `batch` (column at a time, for
 //! backtests) and `Stream` (row at a time, for live trading).
 
+use num_bigint::BigInt;
+use num_rational::BigRational;
+use num_traits::Signed;
+
 use crate::broker::{self, Broker};
-use crate::kernels::{binary, select, unary, BarsSince, BinOp, CumExt, CumSum, Ema, ExpStats, FFill, Lag, RollCount,
-                     RollExt, RollSum, RollVar, Stateful, TimeEma, TimeExt, TimeSum, TimeVar, Timed, UnOp, NAN};
+use crate::kernels::{binary, select, unary, BarsSince, BinOp, CumExt, CumSum, Ema, ExpStats, FFill, Fixed, IntRollSum,
+                     Lag, Overflow, RollCount, RollExt, RollSum, RollVar, Stateful, TickScale, TimeEma, TimeExt,
+                     TimeSum, TimeVar, Timed, UnOp, NAN};
 
 /// Deepest allowed nesting of `scan` bodies (guards the recursive parser).
 const MAX_DEPTH: usize = 32;
@@ -16,6 +21,7 @@ pub enum Op {
     Bin(BinOp, usize, usize),
     Where(usize, usize, usize),
     St(Stateful, usize),
+    Fixed(Box<Fixed>, usize, Option<usize>),
     /// A time window (#3): the value, then the timestamp it was observed at.
     Tw(Timed, usize, usize),
     /// Recursive state; writes its k outputs to its own slot and the k-1 `Slot`s after it.
@@ -56,14 +62,14 @@ pub struct Scan {
 impl Scan {
     /// One tick. The caller has written the captures into `buf[k..]`.
     #[inline]
-    fn tick(&mut self) {
+    fn tick(&mut self, overflow: &mut Overflow, row: usize) {
         let k = self.k;
         if self.buf[k..].iter().any(|v| v.is_nan()) {
             self.out.fill(NAN);
             return;
         }
         self.buf[..k].copy_from_slice(&self.state);
-        run_row(&mut self.ops, &mut self.vals, &self.buf);
+        run_row(&mut self.ops, &mut self.vals, &self.buf, overflow, row);
         for (s, &y) in self.state.iter_mut().zip(&self.yields) {
             *s = self.vals[y];
         }
@@ -142,11 +148,14 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize) -> Res
             args.push(a);
         }
         let np = parse_usize(tok.next(), "param count", ln)?;
-        let mut params = Vec::with_capacity(np);
-        for _ in 0..np {
-            let p: f64 = tok.next().ok_or(format!("line {ln}: missing param"))?.parse().map_err(|_| format!("line {ln}: bad param"))?;
-            params.push(p);
+        let tokens = (0..np).map(|_| tok.next().ok_or_else(|| format!("line {ln}: missing param")));
+        if matches!(head, "iadd" | "isub" | "imul" | "icumsum" | "irsum" | "t2p" | "p2t") {
+            let tokens = tokens.collect::<Result<Vec<_>, _>>()?;
+            ops.push(make_fixed(head, &args, &tokens, ln)?);
+            continue;
         }
+        let params: Vec<f64> = tokens.map(|p| p?.parse().map_err(|_| format!("line {ln}: bad param")))
+            .collect::<Result<_, _>>()?;
         let op = match head {
             "scan" => {
                 let k = params.len();
@@ -192,6 +201,32 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize) -> Res
         }
         ops.push(op);
     }
+}
+
+fn make_fixed(op: &str, args: &[usize], params: &[&str], ln: usize) -> Result<Op, String> {
+    let parse_int = |s: &str| s.parse::<BigInt>().map_err(|_| format!("line {ln}: `{op}` needs integer parameters"));
+    let ratio = |p: &str, q: &str| {
+        let (p, q) = (parse_int(p)?, parse_int(q)?);
+        if !p.is_positive() || !q.is_positive() {
+            return Err(format!("line {ln}: `{op}` needs positive tick components"));
+        }
+        Ok(BigRational::new_raw(p, q))
+    };
+    let kernel = match (op, args.len(), params) {
+        ("iadd", 2, []) => Fixed::Add,
+        ("isub", 2, []) => Fixed::Sub,
+        ("imul", 1, [factor]) => Fixed::multiplier(parse_int(factor)?),
+        ("icumsum", 1, []) => Fixed::CumSum(0),
+        ("irsum", 1, [n]) => {
+            let n = n.parse().map_err(|_| format!("line {ln}: invalid window {n}"))?;
+            Fixed::RollSum(IntRollSum::new(window(&[n], ln)?))
+        }
+        ("t2p", 1, [p, q]) => Fixed::TickToPrice(TickScale::new(ratio(p, q)?)),
+        ("p2t", 1, [p, q, "0"]) => Fixed::PriceToTick(TickScale::new(ratio(p, q)?)),
+        ("p2t", 1, [p, q, "0", sp, sq]) => Fixed::Retick(TickScale::new(ratio(sp, sq)? / ratio(p, q)?)),
+        _ => return Err(format!("line {ln}: invalid arguments or parameters for `{op}`")),
+    };
+    Ok(Op::Fixed(Box::new(kernel), args[0], args.get(1).copied()))
 }
 
 /// Every node with k outputs must be followed by exactly k-1 slots that
@@ -307,12 +342,9 @@ impl Program {
     pub fn parse(text: &str) -> Result<Program, String> {
         let mut lines = text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty());
         let header = lines.next().ok_or("empty IR")?.1;
-        if header.trim() == "weir-ir 5" {
-            return Err("fixed-point prices (weir-ir 5) require the Python engine".into());
-        }
-        // each version only adds ops (2: scans, 3: time windows, 4: `barssince`, `rcount`),
+        // Each version only adds ops (2: scans, 3: time windows, 4: conditions, 5: fixed point),
         // so all parse the same way
-        if !matches!(header.trim(), "weir-ir 1" | "weir-ir 2" | "weir-ir 3" | "weir-ir 4") {
+        if !matches!(header.trim(), "weir-ir 1" | "weir-ir 2" | "weir-ir 3" | "weir-ir 4" | "weir-ir 5") {
             return Err(format!("unsupported IR header {header:?}"));
         }
         let (_, inputs_line) = lines.next().ok_or("IR has no `inputs` line")?;
@@ -342,6 +374,11 @@ impl Program {
     /// loop; columns are freed as soon as their last consumer has run.
     /// `out` holds the outputs one after another: `out[j * t + i]` is output j at tick i.
     pub fn batch(&self, inputs: &[&[f64]], t: usize, out: &mut [f64]) -> Result<(), String> {
+        self.batch_with_overflow(inputs, t, out).map(|_| ())
+    }
+
+    /// Column schedule with per-run fixed-point overflow metadata.
+    pub fn batch_with_overflow(&self, inputs: &[&[f64]], t: usize, out: &mut [f64]) -> Result<Overflow, String> {
         if inputs.len() != self.n_inputs {
             return Err(format!("expected {} input columns, got {}", self.n_inputs, inputs.len()));
         }
@@ -352,6 +389,7 @@ impl Program {
             return Err("input columns must all have the same length".into());
         }
         let mut ops = self.ops.clone(); // fresh kernel state for this run
+        let mut overflow = Overflow::default();
         let mut cols: Vec<Vec<f64>> = vec![Vec::new(); ops.len()];
         // `i` indexes three parallel vectors and splits `cols` at itself, so a range loop is clearest
         #[allow(clippy::needless_range_loop)]
@@ -397,7 +435,7 @@ impl Program {
                         for (m, c) in caps.iter().enumerate() {
                             sc.buf[k + m] = c[ti];
                         }
-                        sc.tick();
+                        sc.tick(&mut overflow, ti);
                         for (o, &y) in outs.iter_mut().zip(&sc.out) {
                             o[ti] = y;
                         }
@@ -444,6 +482,13 @@ impl Program {
                             let xs = col(*a);
                             k.run(xs, &mut v);
                         }
+                        Op::Fixed(k, a, b) => {
+                            let xs = col(*a);
+                            let ys = b.map(col);
+                            for (row, (o, &x)) in v.iter_mut().zip(xs).enumerate() {
+                                *o = k.step(x, ys.map_or(NAN, |c| c[row]), &mut overflow, row);
+                            }
+                        }
                         Op::Tw(k, a, ts) => {
                             let (xs, ts) = (col(*a), col(*ts));
                             k.run(xs, ts, &mut v);
@@ -465,7 +510,7 @@ impl Program {
                 _ => dst.copy_from_slice(&cols[o]),
             }
         }
-        Ok(())
+        Ok(overflow)
     }
 
     pub fn stream(&self) -> Stream {
@@ -475,6 +520,7 @@ impl Program {
             first: self.outputs[0],
             outputs: self.outputs.clone(),
             n_inputs: self.n_inputs,
+            overflow: Overflow::default(),
         }
     }
 }
@@ -483,6 +529,7 @@ fn args_of(op: &Op) -> Vec<usize> {
     match op {
         Op::Input(_) | Op::Const(_) => vec![],
         Op::Un(_, a) | Op::St(_, a) | Op::Slot(a) => vec![*a],
+        Op::Fixed(_, a, b) => std::iter::once(*a).chain(*b).collect(),
         Op::Bin(_, a, b) | Op::Tw(_, a, b) => vec![*a, *b],
         Op::Where(c, a, b) => vec![*c, *a, *b],
         Op::Scan(s) => s.caps.clone(),
@@ -492,7 +539,7 @@ fn args_of(op: &Op) -> Vec<usize> {
 
 /// One tick of the row schedule over `ops`, shared by `Stream` and scan bodies.
 #[inline]
-fn run_row(ops: &mut [Op], vals: &mut [f64], inputs: &[f64]) {
+fn run_row(ops: &mut [Op], vals: &mut [f64], inputs: &[f64], overflow: &mut Overflow, row: usize) {
     for i in 0..ops.len() {
         let y = match &mut ops[i] {
             Op::Input(c) => inputs[*c],
@@ -501,13 +548,14 @@ fn run_row(ops: &mut [Op], vals: &mut [f64], inputs: &[f64]) {
             Op::Bin(b, x, y) => binary(*b, vals[*x], vals[*y]),
             Op::Where(c, x, y) => select(vals[*c], vals[*x], vals[*y]),
             Op::St(k, a) => k.step(vals[*a]),
+            Op::Fixed(k, a, b) => k.step(vals[*a], b.map_or(NAN, |i| vals[i]), overflow, row),
             Op::Tw(k, a, t) => k.step(vals[*a], vals[*t]),
             Op::Scan(sc) => {
                 let sc: &mut Scan = sc;
                 for (m, &c) in sc.caps.iter().enumerate() {
                     sc.buf[sc.k + m] = vals[c];
                 }
-                sc.tick();
+                sc.tick(overflow, row);
                 vals[i + 1..i + sc.k].copy_from_slice(&sc.out[1..]);
                 sc.out[0]
             }
@@ -527,7 +575,7 @@ fn run_row(ops: &mut [Op], vals: &mut [f64], inputs: &[f64]) {
     }
 }
 
-/// Row schedule: one call per tick, O(1) work and no allocation.
+/// Row schedule: one call per tick, O(1) work in the length of the history.
 #[derive(Clone, Debug)]
 pub struct Stream {
     ops: Vec<Op>,
@@ -535,22 +583,42 @@ pub struct Stream {
     first: usize, // outputs[0], read on every tick of a single-output signal
     pub outputs: Vec<usize>,
     pub n_inputs: usize,
+    overflow: Overflow,
 }
 
 impl Stream {
     /// One tick; returns the first output (the only one for most signals).
     #[inline]
     pub fn update(&mut self, inputs: &[f64]) -> f64 {
-        run_row(&mut self.ops, &mut self.vals, inputs);
+        run_row(&mut self.ops, &mut self.vals, inputs, &mut self.overflow, 0);
         self.vals[self.first]
     }
 
     /// One tick; writes every output into `out` (which holds one value per output).
     #[inline]
     pub fn update_into(&mut self, inputs: &[f64], out: &mut [f64]) {
-        run_row(&mut self.ops, &mut self.vals, inputs);
+        run_row(&mut self.ops, &mut self.vals, inputs, &mut self.overflow, 0);
         for (o, &i) in out.iter_mut().zip(&self.outputs) {
             *o = self.vals[i];
+        }
+    }
+
+    /// Number of fixed-point overflows since the stream was created.
+    pub fn overflowed(&self) -> u64 {
+        self.overflow.count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Program;
+
+    #[test]
+    fn fixed_point_ir_checks_arity_and_parameters() {
+        let ir = |op: &str| format!("weir-ir 5\ninputs 1\nnodes 2\ninput 0 1 0.0\n{op}\noutput 1\n");
+        for op in ["iadd 1 0 0", "imul 1 0 1 1.5", "irsum 1 0 1 0", "t2p 1 0 2 1 0",
+                   "p2t 1 0 3 -1 100 0", "p2t 1 0 3 1 100 1", "p2t 1 0 4 1 100 0 1"] {
+            assert!(Program::parse(&ir(op)).is_err(), "{op}");
         }
     }
 }

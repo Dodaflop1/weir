@@ -564,14 +564,6 @@ class Signal:
             self._programs[key] = engine.RustProgram(self.ir) if engine else engine_py.PyProgram(self.ir)
         return self._programs[key]
 
-    def _execution_engine(self, engine):
-        if self.ir.ticked:
-            if engine == "rust":
-                raise RuntimeError("the Rust engine does not support fixed-point prices (weir-ir 5); "
-                                   "use engine='python'")
-            return None
-        return _engine(engine)
-
     def backtest(self, data=None, *, engine: str | None = None, **cols):
         """Run over full history (column schedule). ``data`` is a pandas, Polars
         or Arrow frame, or a dict of arrays / columns. Returns a numpy array, a
@@ -579,7 +571,7 @@ class Signal:
         polars.Series for a Polars frame, or a pyarrow.Array for an Arrow one.
         A signal with several outputs returns a frame of the same kind (a
         pandas DataFrame for a dict) with one column each."""
-        program = self._program(self._execution_engine(engine))
+        program = self._program(_engine(engine))
         arrays, index = self._columns(data, cols)
         return self._shape(program.batch(arrays), index)
 
@@ -600,7 +592,7 @@ class Signal:
 
     def live(self, *, engine: str | None = None) -> "LiveSignal":
         """A streaming instance: call ``.update(...)`` once per tick, O(1) work per call."""
-        return LiveSignal(self, self._program(self._execution_engine(engine)).stream())
+        return LiveSignal(self, self._program(_engine(engine)).stream())
 
     def explain(self) -> str:
         """Human-readable IR with units and the live state footprint."""
