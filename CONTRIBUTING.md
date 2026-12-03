@@ -37,3 +37,52 @@ python -m unittest discover -s tests
 WEIR_PROPTEST_N=3000 python -m unittest tests.test_guarantees   # longer property run
 python bench/bench.py
 ```
+
+## Packaging
+
+`pip install .` and `python -m build` compile the engine themselves: `setup.py` runs `scripts/build_engine.py` during `build_py` and copies the library into the package's `weir/_lib/`. The wheel is tagged `py3-none-<platform>` because the engine is loaded with ctypes, not as a CPython extension, so one wheel per platform covers every Python ≥ 3.11. The sdist carries the Rust sources and builds the engine with cargo on install. `WEIR_BUILD_ENGINE=0` builds a pure-Python package instead.
+
+`.github/workflows/wheels.yml` builds the wheels with [cibuildwheel](https://cibuildwheel.pypa.io) (configured under `[tool.cibuildwheel]` in `pyproject.toml`), then installs each one in a clean environment and runs the test suite against it with `scripts/run_installed_tests.py`. To test an installed Weir yourself:
+
+```bash
+python -m build                       # dist/*.tar.gz and dist/*.whl
+python -m venv /tmp/w && /tmp/w/bin/pip install dist/*.whl pandas
+/tmp/w/bin/python scripts/run_installed_tests.py .
+```
+
+## Releasing
+
+Publishing to PyPI uses [trusted publishing](https://docs.pypi.org/trusted-publishers/): the workflow proves its identity to PyPI with a short-lived GitHub token, so no PyPI API token is stored anywhere.
+
+### One-time setup (owner)
+
+1. **Pick the PyPI name.** `weir` is taken on PyPI by an unrelated project (last release 2015), see [#8](https://github.com/Dodaflop1/weir/issues/8). Set `name` in `pyproject.toml` to the chosen name before the first release.
+2. **On PyPI**, under *Your account → Publishing → Add a new pending publisher → GitHub*, enter exactly:
+
+   | Field | Value |
+   |---|---|
+   | PyPI Project Name | the name from step 1 (as in `pyproject.toml`) |
+   | Owner | `Dodaflop1` |
+   | Repository name | `weir` |
+   | Workflow name | `wheels.yml` |
+   | Environment name | `pypi` |
+
+   Doing the same on [TestPyPI](https://test.pypi.org) first is optional.
+3. **On GitHub**, in *Settings → Environments*, create an environment named `pypi`. Recommended: add yourself as a required reviewer, and under *Deployment branches and tags* allow only tags matching `v*`.
+4. **Turn publishing on**: in *Settings → Secrets and variables → Actions → Variables*, add a repository variable `PYPI_PUBLISH` with the value `true`. Until it exists, the publish job is skipped on every tag; the wheels are still built and tested.
+
+### Each release
+
+1. Set the same version in `pyproject.toml` (`version`) and `engine/Cargo.toml` (`version`), then run `cargo build` in `engine/` so `Cargo.lock` picks it up (the build uses `--locked`). Commit, open a PR, merge it to `main` with the `wheels` workflow green.
+2. Tag the merge commit and push the tag:
+
+   ```bash
+   git checkout main && git pull
+   git tag -a v0.2.0 -m "Weir 0.2.0"
+   git push origin v0.2.0
+   ```
+
+3. The `wheels` workflow runs on the tag: it builds and tests every wheel and the sdist, checks the tag matches both version fields, then (after your approval, if you set a reviewer) uploads everything to PyPI.
+4. Check the PyPI page, then `pip install <name>==0.2.0` in a fresh environment. Optionally create a GitHub release from the tag.
+
+PyPI never accepts the same version twice. If a release is broken, fix it and release the next version.

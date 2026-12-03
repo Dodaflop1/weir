@@ -1,0 +1,137 @@
+# Builds and tests the PyPI distributions: one wheel per platform with the Rust
+# engine bundled, plus an sdist that builds the engine from source.
+#
+# Publishing runs only on a version tag (v1.2.3), and only once the repository
+# variable PYPI_PUBLISH is "true". Set it after configuring trusted publishing
+# on PyPI; see "Releasing" in CONTRIBUTING.md. PyPI must name this file
+# (wheels.yml) and the environment "pypi".
+name: wheels
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: wheels-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  wheels:
+    name: wheel / ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-latest, arch: x86_64 }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm, arch: aarch64 }
+          - { name: macos-arm64, os: macos-latest, arch: arm64 }
+          # Cross-compiled on the arm64 runner; cibuildwheel tests it under Rosetta.
+          - { name: macos-x86_64, os: macos-latest, arch: x86_64 }
+          - { name: windows-x86_64, os: windows-latest, arch: AMD64 }
+    steps:
+      - uses: actions/checkout@v7
+      # Builds with Python 3.11, repairs the wheel (auditwheel / delocate), then
+      # installs it in a fresh venv and runs scripts/run_installed_tests.py against it.
+      # Configuration: [tool.cibuildwheel] in pyproject.toml.
+      - uses: pypa/cibuildwheel@v4.3.5
+        env:
+          CIBW_ARCHS: ${{ matrix.arch }}
+        with:
+          output-dir: wheelhouse
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.name }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+
+  # The wheels are py3-none, so the same file must also work on the newest Python.
+  newest-python:
+    name: test / ${{ matrix.name }} / Python 3.14
+    needs: wheels
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-latest }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm }
+          - { name: macos-arm64, os: macos-latest }
+          - { name: windows-x86_64, os: windows-latest }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - uses: actions/download-artifact@v8
+        with:
+          name: wheel-${{ matrix.name }}
+          path: dist
+      - name: Install the wheel in a clean venv and run the tests against it
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          if [ -x "$RUNNER_TEMP/venv/Scripts/python" ]; then py="$RUNNER_TEMP/venv/Scripts/python"; else py="$RUNNER_TEMP/venv/bin/python"; fi
+          "$py" -m pip install dist/*.whl pandas
+          "$py" scripts/run_installed_tests.py .
+
+  sdist:
+    name: sdist (builds the engine from source)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the sdist
+        run: |
+          python -m pip install build
+          python -m build --sdist
+      - name: The sdist holds sources only
+        run: |
+          tar tzf dist/*.tar.gz | sort
+          if tar tzf dist/*.tar.gz | grep -E '\.(so|dylib|dll)$'; then echo "::error::binary in sdist"; exit 1; fi
+          tar tzf dist/*.tar.gz | grep -q '/engine/src/lib.rs$'
+      - name: Install from the sdist in a clean venv and run the tests against it
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install dist/*.tar.gz pandas
+          "$RUNNER_TEMP/venv/bin/python" scripts/run_installed_tests.py .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: publish to PyPI
+    needs: [wheels, newest-python, sdist]
+    # Gated: runs only for a v* tag AND once the owner has set the repository
+    # variable PYPI_PUBLISH=true (after setting up trusted publishing on PyPI).
+    if: startsWith(github.ref, 'refs/tags/v') && vars.PYPI_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write   # trusted publishing: no API token is stored anywhere
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag matches the package and engine versions
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          py=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          rs=$(python3 -c "import tomllib; print(tomllib.load(open('engine/Cargo.toml','rb'))['package']['version'])")
+          echo "tag=$tag pyproject=$py Cargo.toml=$rs"
+          [ "$tag" = "$py" ] && [ "$tag" = "$rs" ]
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: ls -l dist
+      - uses: pypa/gh-action-pypi-publish@v1.14.3

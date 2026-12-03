@@ -243,23 +243,50 @@ live state: 87 floats (696 bytes), O(1) work per tick
 
 To my knowledge, no other tool combines all five of these.
 
-## Install and run
+## Installation
 
-Requires Python ≥ 3.11 (for precise error spans), numpy, and a Rust toolchain to build the engine. Without the engine, Weir falls back to the pure-Python reference engine, which is correct but slow.
+Requires Python ≥ 3.11 (for precise error spans) and numpy.
+
+> **Not on PyPI yet** ([#8](https://github.com/Dodaflop1/weir/issues/8)). The name `weir` on PyPI belongs to an unrelated project, so `pip install weir` does **not** install this Weir. Until the first release, install from GitHub (this builds the engine, so it needs Rust; see below):
+>
+> ```bash
+> pip install "git+https://github.com/Dodaflop1/weir"
+> ```
+
+Once released, `pip install <package>` picks a prebuilt wheel with the Rust engine inside, so no Rust toolchain is needed, on:
+
+| OS | Architectures |
+|---|---|
+| Linux (glibc 2.28+, manylinux) | x86_64, aarch64 |
+| macOS | arm64 (Apple silicon), x86_64 (Intel) |
+| Windows | x86_64 |
+
+Each wheel works on every Python ≥ 3.11. On any other platform pip falls back to the source distribution and compiles the engine, which needs a Rust toolchain ([rustup.rs](https://rustup.rs)). To install without Rust, set `WEIR_BUILD_ENGINE=0`: Weir then uses the pure-Python reference engine, which is correct but slow.
+
+Check which engine you got:
 
 ```bash
+python -c "import weir; print(weir.engine())"   # "rust", or "python" for the reference engine
+```
+
+Set `WEIR_ENGINE=python` to force the reference engine.
+
+### From a checkout
+
+```bash
+pip install -e .                   # builds the engine (needs Rust) into python/weir/_lib
+# or, without installing:
 python scripts/build_engine.py     # cargo build --release, copies the library into python/weir/_lib
-pip install -e .                   # or: export PYTHONPATH=python
+export PYTHONPATH=python
+
 python examples/quickstart.py
 python -m unittest discover -s tests
 python bench/bench.py
 ```
 
-Set `WEIR_ENGINE=python` to force the reference engine.
-
 ### Command line
 
-After `pip install -e .` you get a `weir` command (`python -m weir` also works without installing):
+Installing Weir gives you a `weir` command (`python -m weir` also works without installing):
 
 ```bash
 weir explain W0101            # long-form explanation of an error code

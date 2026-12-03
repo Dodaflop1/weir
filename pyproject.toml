@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,8 +8,13 @@ version = "0.1.0"
 description = "Compiled streaming signals: one definition for backtest and live, with lookahead and unit errors caught at compile time."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = ["numpy>=1.24"]
+
+[project.urls]
+Homepage = "https://github.com/Dodaflop1/weir"
+Issues = "https://github.com/Dodaflop1/weir/issues"
 
 [project.scripts]
 weir = "weir.__main__:main"
@@ -20,6 +25,28 @@ dev = ["pandas>=2.0"]
 [tool.setuptools]
 package-dir = { "" = "python" }
 packages = ["weir"]
+# The engine library is built and copied into weir/_lib/ by setup.py.
 
-[tool.setuptools.package-data]
-weir = ["_lib/*.dll", "_lib/*.so", "_lib/*.dylib"]
+# Wheels: see .github/workflows/wheels.yml. The engine is loaded through ctypes,
+# so each platform needs one py3-none wheel, built once with the oldest
+# supported Python and tested on it (newest Python is tested in the workflow).
+[tool.cibuildwheel]
+build = "cp311-*"
+skip = "*-musllinux_*"
+test-requires = ["pandas"]
+test-command = "python {project}/scripts/run_installed_tests.py {project}"
+build-verbosity = 1
+
+[tool.cibuildwheel.linux]
+# manylinux images have no Rust toolchain.
+before-all = "curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"
+environment = { PATH = "$HOME/.cargo/bin:$PATH" }
+
+[tool.cibuildwheel.macos]
+before-all = "rustup target add aarch64-apple-darwin x86_64-apple-darwin"
+
+[[tool.cibuildwheel.overrides]]
+# macOS x86_64 is cross-compiled on an arm64 runner and tested under Rosetta.
+select = "*-macosx_x86_64"
+inherit.environment = "append"
+environment = { CARGO_BUILD_TARGET = "x86_64-apple-darwin" }
