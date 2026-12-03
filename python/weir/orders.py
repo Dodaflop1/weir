@@ -24,15 +24,17 @@ from __future__ import annotations
 
 import inspect
 import math
+import sys
 from dataclasses import dataclass
 
 import numpy as np
 
 from . import engine_py
-from .compiler import _STATE, MULTI_OUT, LiveSignal, Signal, _engine
+from .compiler import _STATE, MULTI_OUT, LiveSignal, Signal, _ast_loc, _engine
 from .diagnostics import Diagnostic, WeirError
 from .expr import Expr, report
-from .units import Bool, Notional, Price, Ratio, Volume
+from .ticks import MAX_TICKS
+from .units import Bool, Notional, Price, Ratio, Volume, decimal_fraction, tick_text
 
 BROKER_OUTPUTS = engine_py.BROKER_OUTPUTS
 BROKER_TYPES = (Volume, Price, Notional, Notional, Price, Price, Ratio, Notional, Ratio, Bool, Price, Price,
@@ -162,12 +164,15 @@ def risk(amount) -> Size:
 class Costs:
     """Every fill moves ``slippage + half_spread`` against the trader. Commission
     per fill: ``commission_pct`` percent of notional, plus ``commission_per_unit``
-    per unit, plus ``commission_per_order``."""
+    per unit, plus ``commission_per_order``. With ticked OHLC, use whole
+    ``slippage_ticks`` and ``half_spread_ticks`` or on-grid price amounts."""
     commission_pct: float = 0.0
     commission_per_unit: float = 0.0
     commission_per_order: float = 0.0
     slippage: float = 0.0
     half_spread: float = 0.0
+    slippage_ticks: int = 0
+    half_spread_ticks: int = 0
 
 
 def _reads_the_bar(e: Expr, open_: Expr, names: dict) -> str | None:
@@ -197,6 +202,34 @@ def _diag(msg, loc, label, hints):
     return Diagnostic("W0405", msg, loc, label, hints)
 
 
+def _adverse_cost(costs, tick, loc):
+    if tick is None:
+        if costs.slippage_ticks or costs.half_spread_ticks:
+            report(_diag("tick-based costs need ticked strategy prices", loc, "costs",
+                         ["annotate OHLC with one `Price(tick=...)`, or give the costs in price units"]))
+            return None
+        return costs.slippage + costs.half_spread
+    total = 0
+    for name in ("slippage", "half_spread"):
+        value, count = getattr(costs, name), getattr(costs, f"{name}_ticks")
+        try:
+            count = decimal_fraction(count)
+            amount = decimal_fraction(value) / tick
+        except (ValueError, ZeroDivisionError):
+            count, amount = None, None
+        if (count is None or count.denominator != 1 or amount.denominator != 1 or (count and amount)):
+            report(_diag(f"`{name}` and `{name}_ticks` must specify one whole-tick cost", loc,
+                         f"tick is {tick_text(tick)}",
+                         [f"use `{name}_ticks=<integer>` or an on-grid `{name}` amount"]))
+            return None
+        total += int(count + amount)
+    if abs(total) > MAX_TICKS:
+        report(_diag("combined slippage and half-spread exceed ±2^53 ticks", loc, "costs",
+                     ["use costs within the representable tick range"]))
+        return None
+    return float(total)
+
+
 class Strategy(Signal):
     """A compiled strategy. ``.backtest(...)`` returns a ``Result``; ``.live()``
     gives per-bar intents and expected fills."""
@@ -204,8 +237,9 @@ class Strategy(Signal):
     ENTRY_INPUT = "_entry"
 
     def __init__(self, fn, name=None, *, fills="tradingview", size=None, costs=None, capital=10_000.0,
-                 _entries_from_data=False):
+                 annotation_locals=None, _entries_from_data=False, _resolved_signature=None):
         self._entries_from_data = _entries_from_data
+        self._resolved_signature = _resolved_signature
         if fills != "tradingview":
             raise ValueError(f"unknown fill model {fills!r}; only 'tradingview' exists so far")
         self.fills = fills
@@ -215,7 +249,15 @@ class Strategy(Signal):
                             "percent_of_equity(p) or risk(amount)")
         self.costs = costs if costs is not None else Costs()
         self.capital = float(capital)
-        super().__init__(fn, name)
+        super().__init__(fn, name, annotation_locals=annotation_locals)
+
+    def _input_loc(self, name):
+        _, _, _, (fnode, start, indent, filename) = self._resolved_signature
+        if fnode is not None:
+            for arg in fnode.args.args:
+                if arg.arg == name:
+                    return _ast_loc(arg.annotation or arg, start, indent, filename)
+        return None
 
     def _run_fn(self, args):
         given = None
@@ -230,10 +272,19 @@ class Strategy(Signal):
             return None
         ohlc = [args[names.index(n)] for n in OHLC]
         self._arg_names = {id(a): n for a, n in zip(args, names)}
+        price = ohlc[0].ty
         for n, a in zip(OHLC, ohlc):
-            if a.ty != Price:
-                report(_diag(f"input `{n}` must be a `Price`, not `{a.ty.name}`", None, "wrong unit", []))
+            if a.ty != Price and a.ty.tick is None:
+                report(_diag(f"input `{n}` must be a `Price`, not `{a.ty.name}`", self._input_loc(n),
+                             "wrong unit", []))
                 return None
+            if a.ty != price:
+                report(_diag(f"input `{n}` is `{a.ty.name}` but `open` is `{price.name}`", self._input_loc(n),
+                             "different price types", ["give open, high, low and close the same price annotation"]))
+                return None
+        adv = _adverse_cost(self.costs, price.tick, self._input_loc("open"))
+        if adv is None:
+            return None
         out = self.fn(*args)
         if not isinstance(out, Orders):
             report(_diag(f"strategy `{self.name}` must return `Orders(...)`, not `{type(out).__name__}`", None,
@@ -241,7 +292,7 @@ class Strategy(Signal):
             return None
         if given is not None:
             out = out.replace(entry=given)
-        return self._broker(ohlc, out)
+        return self._broker(ohlc, out, price, adv)
 
     def _series(self, v, what, ty, default):
         """An order field as a series of the expected unit (numbers become constants)."""
@@ -265,15 +316,25 @@ class Strategy(Signal):
             return None
         return v
 
-    def _level(self, v, what):
-        """(mode, series): 0 none, 1 absolute price, 2 relative to the fill."""
+    def _level(self, v, what, price, *, relative=True):
+        """(mode, series): 0 none, 1 absolute price, 2 relative, 3 already in ticks."""
         if v is None:
             return 0.0, Expr("const", (), (math.nan,), Price, None)
-        if isinstance(v, FromEntry):
+        if relative and isinstance(v, FromEntry):
             return 2.0, self._series(v.r, f"from_entry() in `{what}`", Ratio, math.nan)
+        if isinstance(v, Expr) and v.ty.tick is not None:
+            if v.ty == price:
+                return 3.0, v
+            if price.tick is None:
+                hint = "convert the level explicitly with `as_float(x)`"
+            else:
+                hint = f'convert the level with `retick(x, {str(price.tick)!r}, rounding="nearest")`'
+            report(_diag(f"`{what}` is `{v.ty.name}` but the strategy's prices are `{price.name}`",
+                         v.loc or self._input_loc(self._arg_names.get(id(v))), "different price types", [hint]))
+            return 1.0, None
         return 1.0, self._series(v, what, Price, math.nan)
 
-    def _broker(self, ohlc, o: Orders):
+    def _broker(self, ohlc, o: Orders, price, adv):
         policy = {"ignore": 0.0, "reverse": 1.0}.get(o.when_in_position)
         if policy is None:
             report(_diag(f"unknown when_in_position={o.when_in_position!r}", None, "policy",
@@ -281,11 +342,12 @@ class Strategy(Signal):
             return None
         entry = self._series(o.entry, "entry", Ratio, 0.0)
         exit_ = self._series(o.exit, "exit", Bool, 0.0)
-        stop_mode, stop = self._level(o.stop, "stop")
-        target_mode, target = self._level(o.target, "target")
-        be_mode, be = self._level(o.breakeven, "breakeven")
+        stop_mode, stop = self._level(o.stop, "stop", price)
+        target_mode, target = self._level(o.target, "target", price)
+        be_mode, be = self._level(o.breakeven, "breakeven", price)
         if isinstance(o.entry_type, Limit):
-            entry_type, lim = 1.0, self._series(o.entry_type.price, "limit()", Price, math.nan)
+            mode, lim = self._level(o.entry_type.price, "limit()", price, relative=False)
+            entry_type = 2.0 if mode == 3.0 else 1.0
         elif o.entry_type == "market":
             entry_type, lim = 0.0, Expr("const", (), (math.nan,), Price, None)
         else:
@@ -316,17 +378,22 @@ class Strategy(Signal):
             report(_diag("risk() sizing needs a stop", None, "no stop", ["add `stop=` to the Orders"]))
             return None
         c, s = self.costs, self.size
-        params = (policy, s.mode, s.value, s.point_value, self.capital, c.slippage + c.half_spread,
+        params = (policy, s.mode, s.value, s.point_value, self.capital, adv,
                   c.commission_pct / 100.0, c.commission_per_unit, c.commission_per_order,
                   stop_mode, target_mode, 1.0 if o.frozen else 0.0, entry_type, be_mode,
                   0.0 if o.exit_on_close is None else 1.0)
-        node = Expr("broker", (*ohlc, entry, exit_, stop, target, lim, moc, be), params, BROKER_TYPES[0], None)
-        node.out_types = BROKER_TYPES
-        outs = [node] + [Expr("slot", (node,), (float(j),), ty, None) for j, ty in enumerate(BROKER_TYPES) if j]
+        if price.tick is not None:
+            params += (price.tick.numerator, price.tick.denominator)
+        types = tuple(price if ty == Price else ty for ty in BROKER_TYPES)
+        node = Expr("broker", (*ohlc, entry, exit_, stop, target, lim, moc, be), params, types[0], None)
+        node.out_types = types
+        outs = [node] + [Expr("slot", (node,), (float(j),), ty, None) for j, ty in enumerate(types) if j]
         return dict(zip(BROKER_OUTPUTS, outs))
 
     def _signature(self, annotation_locals=None):
-        inputs, _ret, diags, where = super()._signature(annotation_locals)
+        if self._resolved_signature is None:
+            self._resolved_signature = super()._signature(annotation_locals)
+        inputs, _ret, diags, where = self._resolved_signature
         if self._entries_from_data:
             inputs = inputs + [(self.ENTRY_INPUT, Ratio)]
         return inputs, None, diags, where  # the return annotation is `Orders`
@@ -336,7 +403,7 @@ class Strategy(Signal):
         replaced by an extra input column, ``_entry`` (+1, -1, 0). Used by
         ``weir.research.random_entry_control``."""
         return Strategy(self.fn, f"{self.name}_entries", fills=self.fills, size=self.size, costs=self.costs,
-                        capital=self.capital, _entries_from_data=True)
+                        capital=self.capital, _entries_from_data=True, _resolved_signature=self._resolved_signature)
 
     def _trace(self, args, ret_ty, where):
         out, diags = super()._trace(args, ret_ty, where)
@@ -368,13 +435,16 @@ def strategy(fn=None, *, name=None, fills="tradingview", size=None, costs=None, 
     ``size``: ``units(n)`` (default 1), ``contracts(n, point_value=)``,
     ``notional(x)``, ``percent_of_equity(p)`` or ``risk(amount)``.
     ``costs``: a ``Costs``. ``capital``: starting cash."""
-    def build(f):
+    def build(f, annotation_locals=None):
+        if annotation_locals is None:
+            annotation_locals = sys._getframe(1).f_locals
         try:
-            return Strategy(f, name, fills=fills, size=size, costs=costs, capital=capital)
+            return Strategy(f, name, fills=fills, size=size, costs=costs, capital=capital,
+                            annotation_locals=annotation_locals)
         except WeirError as e:
             raise e.with_traceback(None) from None
 
-    return build if fn is None else build(fn)
+    return build if fn is None else build(fn, sys._getframe(1).f_locals)
 
 
 # --- results ----------------------------------------------------------------------

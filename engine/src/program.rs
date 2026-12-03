@@ -154,6 +154,18 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize) -> Res
             ops.push(make_fixed(head, &args, &tokens, ln)?);
             continue;
         }
+        if head == "broker" && np == broker::N_PARAMS + 2 {
+            let tokens = tokens.collect::<Result<Vec<_>, _>>()?;
+            let (params, tick) = tokens.split_at(broker::N_PARAMS);
+            let params = params.iter().map(|p| p.parse().map_err(|_| format!("line {ln}: bad param")))
+                .collect::<Result<Vec<f64>, _>>()?;
+            let scale = if tick == ["0", "0"] { None } else {
+                Some(TickScale::new(tick_ratio("broker", tick[0], tick[1], ln)?))
+            };
+            let b = Broker::with_ticks(&args, &params, scale).map_err(|e| format!("line {ln}: {e}"))?;
+            ops.push(Op::Broker(Box::new(b)));
+            continue;
+        }
         let params: Vec<f64> = tokens.map(|p| p?.parse().map_err(|_| format!("line {ln}: bad param")))
             .collect::<Result<_, _>>()?;
         let op = match head {
@@ -203,19 +215,24 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize) -> Res
     }
 }
 
+fn tick_int(op: &str, s: &str, ln: usize) -> Result<BigInt, String> {
+    s.parse().map_err(|_| format!("line {ln}: `{op}` needs integer parameters"))
+}
+
+fn tick_ratio(op: &str, p: &str, q: &str, ln: usize) -> Result<BigRational, String> {
+    let (p, q) = (tick_int(op, p, ln)?, tick_int(op, q, ln)?);
+    if !p.is_positive() || !q.is_positive() {
+        return Err(format!("line {ln}: `{op}` needs positive tick components"));
+    }
+    Ok(BigRational::new_raw(p, q))
+}
+
 fn make_fixed(op: &str, args: &[usize], params: &[&str], ln: usize) -> Result<Op, String> {
-    let parse_int = |s: &str| s.parse::<BigInt>().map_err(|_| format!("line {ln}: `{op}` needs integer parameters"));
-    let ratio = |p: &str, q: &str| {
-        let (p, q) = (parse_int(p)?, parse_int(q)?);
-        if !p.is_positive() || !q.is_positive() {
-            return Err(format!("line {ln}: `{op}` needs positive tick components"));
-        }
-        Ok(BigRational::new_raw(p, q))
-    };
+    let ratio = |p, q| tick_ratio(op, p, q, ln);
     let kernel = match (op, args.len(), params) {
         ("iadd", 2, []) => Fixed::Add,
         ("isub", 2, []) => Fixed::Sub,
-        ("imul", 1, [factor]) => Fixed::multiplier(parse_int(factor)?),
+        ("imul", 1, [factor]) => Fixed::multiplier(tick_int(op, factor, ln)?),
         ("icumsum", 1, []) => Fixed::CumSum(0),
         ("irsum", 1, [n]) => {
             let n = n.parse().map_err(|_| format!("line {ln}: invalid window {n}"))?;
@@ -416,7 +433,7 @@ impl Program {
                         for (r, c) in row.iter_mut().zip(&args) {
                             *r = c[ti];
                         }
-                        b.step(&row);
+                        b.step_with_overflow(&row, &mut overflow, ti);
                         for (o, &y) in outs.iter_mut().zip(&b.out) {
                             o[ti] = y;
                         }
@@ -561,11 +578,11 @@ fn run_row(ops: &mut [Op], vals: &mut [f64], inputs: &[f64], overflow: &mut Over
             }
             Op::Broker(b) => {
                 let b: &mut Broker = b;
-                let mut row = [0.0f64; broker::N_ARGS];
-                for (r, &c) in row.iter_mut().zip(&b.args) {
+                let mut args = [0.0f64; broker::N_ARGS];
+                for (r, &c) in args.iter_mut().zip(&b.args) {
                     *r = vals[c];
                 }
-                b.step(&row);
+                b.step_with_overflow(&args, overflow, row);
                 vals[i + 1..i + broker::N_OUT].copy_from_slice(&b.out[1..]);
                 b.out[0]
             }

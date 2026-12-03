@@ -219,7 +219,10 @@ class _Lowerer:
             if e.op == "state":
                 raise _escaped_state(e)
             args = tuple(memo[id(a)] for a in e.args)
-            params = e.params if e.op in _TICK_PARAMS else tuple(float(p) for p in e.params)
+            if e.op == "broker":
+                params = tuple(float(p) for p in e.params[:15]) + e.params[15:]
+            else:
+                params = e.params if e.op in _TICK_PARAMS else tuple(float(p) for p in e.params)
             if e.op == "const" and math.isnan(params[0]):
                 params = (float("nan"),)
             if e.op == "cal":  # a calendar field: an extra input column computed in Python

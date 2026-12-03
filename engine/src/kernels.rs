@@ -181,7 +181,7 @@ impl Overflow {
     }
 
     #[inline]
-    fn checked(&mut self, ticks: i128, row: usize) -> f64 {
+    pub(crate) fn checked(&mut self, ticks: i128, row: usize) -> f64 {
         if (-i128::from(MAX_TICKS)..=i128::from(MAX_TICKS)).contains(&ticks) {
             ticks as f64
         } else {
@@ -206,7 +206,7 @@ impl TickScale {
         }
     }
 
-    fn ticks_to_price(&self, ticks: i64) -> f64 {
+    pub(crate) fn ticks_to_price(&self, ticks: i64) -> f64 {
         match self {
             Self::Small { p, q } => {
                 let numerator = i128::from(ticks) * i128::from(*p);
@@ -222,7 +222,13 @@ impl TickScale {
         }
     }
 
-    fn price_to_ticks(&self, price: f64, overflow: &mut Overflow, row: usize) -> f64 {
+    pub(crate) fn price_to_ticks(&self, price: f64, overflow: &mut Overflow, row: usize) -> f64 {
+        if price.is_nan() {
+            return NAN;
+        }
+        if !price.is_finite() {
+            return overflow.record(row);
+        }
         let scaled = match self {
             // Keep the two roundings, in this order, as in ticks._scale_scalar.
             Self::Small { p, q } => (price * *q as f64) / *p as f64,
@@ -234,6 +240,16 @@ impl TickScale {
         let whole = scaled.floor();
         let ticks = whole as i128 + i128::from(scaled - whole >= 0.5);
         overflow.checked(ticks, row)
+    }
+
+    pub(crate) fn money_move(&self, weight: f64, delta: i64) -> f64 {
+        match self {
+            Self::Small { p, q } => (weight * (i128::from(delta) * i128::from(*p)) as f64) / *q as f64,
+            Self::Exact(scale) => match BigRational::from_float(weight) {
+                Some(weight) => (weight * BigInt::from(delta) * scale).to_f64().unwrap(),
+                None => weight * self.ticks_to_price(delta),
+            },
+        }
     }
 
     fn retick(&self, ticks: i64, overflow: &mut Overflow, row: usize) -> f64 {

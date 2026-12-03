@@ -1,6 +1,6 @@
 # Design: fixed-point prices, `Price[tick=0.01]` (#2)
 
-Status: **approved** (D1–D9 as recommended). Nothing is implemented yet; phase 1 is next. Still open: the TradingView check in §4.6, due before phase 3 closes.
+Status: **approved** (D1–D9 as recommended). The Python and Rust engines and the ticked broker are implemented. The owner's TradingView check in §4.6 is still open.
 
 ## 1. Problem
 

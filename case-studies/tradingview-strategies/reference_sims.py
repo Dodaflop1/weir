@@ -7,8 +7,10 @@ MPL-2.0, like strategies.py (see there for the original scripts' authors).
 """
 
 import math
+import numbers
 import os
 import sys
+from fractions import Fraction
 
 import numpy as np
 import pandas as pd
@@ -142,34 +144,66 @@ def run_ut_bot(df, *, slip=0.0, comm=0.0, capital=10_000.0, pct=100.0):
     return pd.Series(eq, index=df.index), np.array(trades), capital
 
 
-def run_momentum(df, *, point_value=20.0, tick=0.25, comm=2.50, capital=50_000.0, rr=1.5, override=None):
+def run_momentum(df, *, point_value=20.0, tick=0.25, comm=2.50, capital=50_000.0, rr=1.5, override=None,
+                 round_levels=False):
+    """Run the original float simulation, or the independent on-grid order model."""
     c = cols(df, "open", "high", "low", "close")
     o, h, l, cl = c["open"], c["high"], c["low"], c["close"]
     setup = momentum_sequence.backtest(open=o, high=h, low=l, close=cl)
     main_low = np.concatenate([np.full(N_SEQ, NAN), l[:-N_SEQ]])
     if override is not None:                   # random-entry control: (setup flags, stop levels)
         setup, main_low = override
+    slip = tick
+    if round_levels:
+        grid = Fraction(str(tick))
+        p, q = grid.numerator, grid.denominator
+        o, h, l, cl, main_low = (np.rint((np.asarray(col, dtype=float) * q) / p) for col in (o, h, l, cl, main_low))
+        slip = 1
+
+        def price(count):
+            return (int(count) * p) / q if math.isfinite(count) else NAN
+
+        def target(c, stop):
+            if not math.isfinite(stop):
+                return NAN
+            if isinstance(rr, numbers.Integral):
+                return int(c) + (int(c) - int(stop)) * rr
+            y = ((price(c) + price(int(c) - int(stop)) * rr) * q) / p
+            whole = math.floor(y)
+            return whole if y - whole < 0.5 else whole + 1
+
+        def move(a, b):
+            return (point_value * ((int(a) - int(b)) * p)) / q
+    else:
+        def target(c, stop):
+            return c + (c - stop) * rr
+
+        def move(a, b):
+            return (a - b) * point_value
     n = len(cl)
     cash, pos, avg, pending, levels, eq, trades = capital, 0, NAN, None, None, np.empty(n), []
     for i in range(n):
+        if round_levels and np.isnan([o[i], h[i], l[i], cl[i]]).any():
+            eq[i] = NAN
+            continue
         if pending is not None:
-            avg, levels, pending, pos = o[i] + tick, pending, None, 1
+            avg, levels, pending, pos = o[i] + slip, pending, None, 1
             cash -= comm
             entry_cash, levels_active = cash, False
         elif pos and levels_active:
             fill = tv_exit_fill(1, o[i], h[i], l[i], levels[0], levels[1])
             if fill is not None:
-                px = fill - tick
-                pnl = (px - avg) * point_value - comm
+                px = fill - slip
+                pnl = move(px, avg) - comm
                 cash += pnl
-                trades.append(cash - entry_cash - comm)
+                trades.append(pnl - comm if round_levels else cash - entry_cash - comm)
                 pos, avg = 0, NAN
         if pos:
             levels_active = True               # exit order placed at this close, live from next bar
         elif pending is None and setup[i] == 1.0:
             sl = main_low[i]
-            pending = (sl, cl[i] + (cl[i] - sl) * rr)
-        eq[i] = cash + ((cl[i] - avg) * point_value if pos else 0.0)
+            pending = (sl, target(cl[i], sl))
+        eq[i] = cash + (move(cl[i], avg) if pos else 0.0)
     return pd.Series(eq, index=df.index), np.array(trades), capital
 
 
