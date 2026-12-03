@@ -2,8 +2,8 @@
 //! backtests) and `Stream` (row at a time, for live trading).
 
 use crate::broker::{self, Broker};
-use crate::kernels::{binary, select, unary, BinOp, CumExt, CumSum, Ema, ExpStats, FFill, Lag, RollExt, RollSum,
-                     RollVar, Stateful, TimeEma, TimeExt, TimeSum, TimeVar, Timed, UnOp, NAN};
+use crate::kernels::{binary, select, unary, BarsSince, BinOp, CumExt, CumSum, Ema, ExpStats, FFill, Lag, RollCount,
+                     RollExt, RollSum, RollVar, Stateful, TimeEma, TimeExt, TimeSum, TimeVar, Timed, UnOp, NAN};
 
 /// Deepest allowed nesting of `scan` bodies (guards the recursive parser).
 const MAX_DEPTH: usize = 32;
@@ -288,6 +288,8 @@ fn make(op: &str, a: &[usize], p: &[f64], ln: usize) -> Result<Op, String> {
         "expmean" => st(Stateful::ExpStats(ExpStats::new(false)))?,
         "expstd" => st(Stateful::ExpStats(ExpStats::new(true)))?,
         "ffill" => st(Stateful::FFill(FFill::new()))?,
+        "barssince" => st(Stateful::BarsSince(BarsSince::new()))?,
+        "rcount" => st(Stateful::RollCount(RollCount::new(window(p, ln)?)))?,
         "trsum" => tw(Timed::Sum(TimeSum::new(duration(p, ln)?, false)))?,
         "trmean" => tw(Timed::Sum(TimeSum::new(duration(p, ln)?, true)))?,
         "trvar" => tw(Timed::Var(TimeVar::new(duration(p, ln)?, false)))?,
@@ -305,8 +307,9 @@ impl Program {
     pub fn parse(text: &str) -> Result<Program, String> {
         let mut lines = text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty());
         let header = lines.next().ok_or("empty IR")?.1;
-        // each version only adds ops (2: scans, 3: time windows), so all parse the same way
-        if !matches!(header.trim(), "weir-ir 1" | "weir-ir 2" | "weir-ir 3") {
+        // each version only adds ops (2: scans, 3: time windows, 4: `barssince`, `rcount`),
+        // so all parse the same way
+        if !matches!(header.trim(), "weir-ir 1" | "weir-ir 2" | "weir-ir 3" | "weir-ir 4") {
             return Err(format!("unsupported IR header {header:?}"));
         }
         let (_, inputs_line) = lines.next().ok_or("IR has no `inputs` line")?;

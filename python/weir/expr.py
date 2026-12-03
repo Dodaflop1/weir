@@ -750,6 +750,54 @@ def rolling_max(x, n, t=None) -> Expr:
     return _rolling("rmax", x, n, caller_loc(), t)
 
 
+def _need_condition(cond, fname, loc) -> Expr | None:
+    """A boolean series argument (a `True`/`False` literal becomes a constant), else None after a W0302."""
+    if isinstance(cond, bool):
+        return _const(cond, Bool, loc)
+    if isinstance(cond, Expr) and cond.ty.is_error:
+        return None
+    if not isinstance(cond, Expr) or not cond.ty.is_bool:
+        what = cond.ty.name if isinstance(cond, Expr) else ("a number" if _is_number(cond) else type(cond).__name__)
+        example = "close > open, 20" if fname == "rolling_count" else "close > open"
+        report(Diagnostic("W0302", f"`{fname}` needs a condition (bool), found {what}", loc,
+                          f"this is {what}", [f"compare first, e.g. `{fname}({example})`"]))
+        return None
+    return cond
+
+
+def bars_since(cond) -> Expr:
+    """Ticks since ``cond`` was last true: 0 on a tick where it holds, 1 on the next, and so on.
+
+    * NaN until ``cond`` has been true once (the warm-up, as for other kernels).
+    * NaN on a tick where ``cond`` is NaN. That tick still counts as a tick that
+      passed without ``cond`` being true, so ``[True, NaN, False]`` gives
+      ``[0, NaN, 2]``.
+    """
+    loc = caller_loc()
+    cond = _need_condition(cond, "bars_since", loc)
+    if cond is None:
+        return _poison(loc)
+    return Expr("barssince", (cond,), (), Ratio, loc)
+
+
+def rolling_count(cond, n) -> Expr:
+    """How many of the last ``n`` ticks had ``cond`` true (a ratio, 0..n).
+
+    Same window rules as ``rolling_sum``: NaN until ``n`` ticks have been seen,
+    and while a NaN ``cond`` is inside the window. Equal to
+    ``rolling_sum(where(cond, 1.0, 0.0), n)``, computed exactly with integers."""
+    loc = caller_loc()
+    if _is_duration(n):
+        report(Diagnostic("W0301", "`rolling_count` window counts ticks; time windows are not supported", loc,
+                          f"window = {n!r}", ["give a whole number of ticks, e.g. `rolling_count(cond, 20)`"]))
+        return _poison(loc)
+    n = _window(n, "rolling_count", loc)
+    cond = _need_condition(cond, "rolling_count", loc)
+    if cond is None or n is None:
+        return _poison(loc)
+    return Expr("rcount", (cond,), (n,), Ratio, loc)
+
+
 def zscore(x, n, t=None) -> Expr:
     """``(x - rolling_mean(x, n)) / rolling_std(x, n)``, a dimensionless ratio. ``n`` may be a time window."""
     loc = caller_loc()

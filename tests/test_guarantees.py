@@ -55,9 +55,13 @@ def gen_num(rng: random.Random, leaves, d: int, t=None):
     x = lambda: gen_num(rng, leaves, d - 1, t)  # noqa: E731
     if t is not None and rng.random() < 0.2:
         return gen_time(rng, x(), t)
-    k = rng.randrange(30)
-    if k >= 27:
+    k = rng.randrange(32)
+    if k >= 29:
         return gen_scan(rng, leaves, d - 1, t)
+    if k == 27:
+        return weir.bars_since(gen_bool(rng, leaves, d - 1, t))
+    if k == 28:
+        return weir.rolling_count(gen_bool(rng, leaves, d - 1, t), rng.randint(1, 12))
     if k == 0:
         return x() + x()
     if k == 1:
@@ -254,6 +258,20 @@ class Guarantees(unittest.TestCase):
     def test_generator_covers_multiple_outputs(self):
         multi = [len(random_signal(s).ir.outputs) for s in range(N_PROGRAMS)]
         self.assertGreater(sum(k > 1 for k in multi), N_PROGRAMS // 5)
+
+    def test_generator_covers_conditions(self):
+        """`bars_since` and `rolling_count` (#10) appear often enough to be tested,
+        including inside scan bodies."""
+        seen = {"barssince": 0, "rcount": 0}
+        in_body = 0
+        for seed in range(N_PROGRAMS):
+            ir = random_signal(seed).ir
+            for op in seen:
+                seen[op] += any(n.op == op for n in ir.walk())
+            in_body += any(m.op in seen for n in ir.nodes if n.op == "scan" for m in _walk(n.body.nodes))
+        for op, k in seen.items():
+            self.assertGreater(k, N_PROGRAMS // 10, op)
+        self.assertGreater(in_body, N_PROGRAMS // 50)
 
     def test_generator_covers_scans(self):
         """The property tests above only mean something for `scan` if many
