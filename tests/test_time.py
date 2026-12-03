@@ -276,7 +276,8 @@ class TypeRules(unittest.TestCase):
 
 
 def random_time_signal(seed):
-    """Random programs whose leaves include calendar fields and elapsed time."""
+    """Random programs whose leaves include calendar fields and elapsed time, and
+    which draw time windows (phase 2) over random sub-expressions."""
     from test_guarantees import gen_num
 
     def prog(t: Time, x: Ratio):
@@ -284,7 +285,7 @@ def random_time_signal(seed):
         tz = rng.choice(ZONES)
         leaves = [x, hour(t, tz) / 24.0, weekday(t, tz) - 3.0, (t - lag(t, 1)) / minutes(10),
                   where(local_date(t, tz) != lag(local_date(t, tz), 1), 1.0, 0.0), minute(t, tz) / 60.0]
-        return gen_num(rng, leaves, rng.randint(3, 6))
+        return gen_num(rng, leaves, rng.randint(3, 6), t)
 
     return Signal(prog, name=f"time_{seed}")
 

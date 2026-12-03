@@ -186,10 +186,21 @@ timestamp input directly (`weekday(t, "America/New_York")`), not an expression
 built from it, and take an IANA time zone name such as "Europe/London" or
 "UTC". Fixed offsets like "+02:00" ignore daylight saving time, so they are
 rejected.""",
+    "W0207": """A time window without a timestamp.
+
+`rolling_mean(x, "5min")`, the other rolling functions with a duration, and
+`ema(x, halflife="30s")` measure elapsed time, so they need the signal's
+timestamps. Declare an input annotated `Time` (a DataFrame's DatetimeIndex
+fills it): the window reads it. If the signal has several `Time` inputs, say
+which one with `t=`: `rolling_mean(x, "5min", t=t)`. `t=` must be the input
+itself, not an expression built from it, and only applies to time windows; a
+window given as a whole number counts ticks and needs no timestamp.""",
     "W0301": """Invalid window or lag.
 
-Windows and lags must be whole-number constants known at compile time, so the
-live engine can allocate a fixed amount of state.""",
+Windows and lags must be constants known at compile time: a whole number of
+ticks, or for a time window a duration such as "5min", "30s", "250ms" or
+`minutes(5)` (at least one microsecond). A count window's live state then has a
+fixed size; a time window's holds the ticks inside it.""",
     "W0302": """Boolean used as a number, or number used as a condition.
 
 Comparisons produce boolean series. Use `where(cond, a, b)` to choose between

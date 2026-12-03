@@ -22,10 +22,10 @@ import numpy as np
 
 from . import clock, engine_py
 from .diagnostics import Diagnostic, Loc, WeirError
-from .expr import _TRACES, CALENDAR_FIELDS, TIMEZONES, Expr
+from .expr import _TIME_INPUTS, _TRACES, CALENDAR_FIELDS, TIMEZONES, Expr
 from .units import ANNOTATION_TYPES, Ratio, Type
 
-IR_VERSION = 2
+IR_VERSION = 3  # 2 added `scan`, 3 the time windows (trsum ... tema)
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
 # nodes, one per extra state variable; see `Body` and `IR.to_text`. Other ops
@@ -39,6 +39,8 @@ ARITY = {
     "where": 3,
     "lag": 1, "rsum": 1, "rmean": 1, "rvar": 1, "rstd": 1, "rmin": 1, "rmax": 1, "ema": 1,
     "cumsum": 1, "cummax": 1, "cummin": 1, "expmean": 1, "expstd": 1, "ffill": 1,
+    # time windows (#3): (value, timestamp), the window in microseconds as the parameter
+    "trsum": 2, "trmean": 2, "trvar": 2, "trstd": 2, "trmin": 2, "trmax": 2, "tema": 2,
 }
 STATELESS = {"neg", "abs", "sign", "log", "exp", "sqrt", "not", "isnan", "pow", "add", "sub", "mul", "div",
              "min2", "max2", "gt", "ge", "lt", "le", "eq", "ne", "and", "or", "where"}
@@ -46,7 +48,11 @@ STATELESS = {"neg", "abs", "sign", "log", "exp", "sqrt", "not", "isnan", "pow", 
 _STATE = {"lag": lambda p: p[0], "rsum": lambda p: p[0] + 6, "rmean": lambda p: p[0] + 6,
           "rvar": lambda p: p[0] + 8, "rstd": lambda p: p[0] + 8, "rmin": lambda p: 2 * p[0] + 3,
           "rmax": lambda p: 2 * p[0] + 3, "ema": lambda p: 3, "cumsum": lambda p: 2, "cummax": lambda p: 1,
-          "cummin": lambda p: 1, "expmean": lambda p: 3, "expstd": lambda p: 3, "ffill": lambda p: 1}
+          "cummin": lambda p: 1, "expmean": lambda p: 3, "expstd": lambda p: 3, "ffill": lambda p: 1,
+          # time windows: the fixed part only; they also keep 2 floats per tick inside the window
+          "trsum": lambda p: 6, "trmean": lambda p: 6, "trvar": lambda p: 7, "trstd": lambda p: 7,
+          "trmin": lambda p: 1, "trmax": lambda p: 1, "tema": lambda p: 4}
+TIME_WINDOWS = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax"}
 
 
 @dataclass(frozen=True)
@@ -139,7 +145,13 @@ class IR:
 
     @property
     def state_floats(self) -> int:
+        """Floats of live state, not counting what time windows hold (see `time_windows`)."""
         return _state_floats(self.nodes)
+
+    @property
+    def time_windows(self) -> int:
+        """How many time windows the program has: each also holds 2 floats per tick inside it."""
+        return sum(n.op in TIME_WINDOWS for n in self.walk())
 
     def walk(self):
         """Every node, including those inside scan bodies."""
@@ -344,6 +356,7 @@ class Signal:
     def _trace(self, args: list[Expr], ret_ty, where):
         diags: list[Diagnostic] = []
         _TRACES.append(diags)
+        _TIME_INPUTS.append([a for a in args if a.ty.is_time])  # what a time window without `t=` reads
         try:
             out = self._run_fn(args)
         except WeirError as e:  # a fatal error (e.g. `if series:`) still reports earlier ones
@@ -351,6 +364,7 @@ class Signal:
             return None, diags
         finally:
             _TRACES.pop()
+            _TIME_INPUTS.pop()
         fnode, start, indent, filename = where
         ret_loc = None
         if fnode is not None:
@@ -456,7 +470,14 @@ class Signal:
                 report(Diagnostic("W0404", f"`{self.name}` expects `{pname}: {ty.name}`, got `{aty.name}`", loc,
                                   f"argument `{pname}` has the wrong unit", []))
                 ok = False
-        return self.fn(*args) if ok else _poison(loc)
+        if not ok:
+            return _poison(loc)
+        # a time window inside the called signal reads the timestamp passed to it
+        _TIME_INPUTS.append([a for (_, ty), a in zip(self.inputs, args) if ty.is_time and isinstance(a, Expr)])
+        try:
+            return self.fn(*args)
+        finally:
+            _TIME_INPUTS.pop()
 
     # --- execution --------------------------------------------------------------
     def _columns(self, data, cols) -> tuple[list[np.ndarray], object]:
@@ -536,7 +557,14 @@ class Signal:
             out.append(f"  return %{self.ir.output}")
         else:
             out.append("  return " + ", ".join(f"{n}=%{i}" for n, i in zip(self.output_names, self.ir.outputs)))
-        out.append(f"live state: {self.ir.state_floats} floats ({self.ir.state_floats * 8} bytes), O(1) work per tick")
+        floats = self.ir.state_floats
+        if self.ir.time_windows:
+            k = self.ir.time_windows
+            out.append(f"live state: {floats} floats ({floats * 8} bytes), plus 2 floats per tick inside "
+                       f"{'the time window' if k == 1 else f'each of the {k} time windows'}; "
+                       "O(1) amortised work per tick")
+        else:
+            out.append(f"live state: {floats} floats ({floats * 8} bytes), O(1) work per tick")
         return "\n".join(out)
 
     @staticmethod
