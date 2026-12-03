@@ -348,9 +348,10 @@ class Strategy(Signal):
         raise TypeError(f"`{self.name}` is a strategy; use `{self.name}.backtest(data)` or `{self.name}.live()`")
 
     def backtest(self, data=None, *, engine: str | None = None, **cols) -> "Result":
-        """Run over full history. Returns a ``Result``."""
+        """Run over full history. ``data`` is a pandas, Polars or Arrow frame, or a dict
+        of columns. Returns a ``Result``, whose tables are always pandas."""
         arrays, index = self._columns(data, cols)
-        bars = self._shape(self._program(_engine(engine)).batch(arrays), index)
+        bars = self._shape(self._program(_engine(engine)).batch(arrays), index, native=False)
         return Result(bars, self)
 
     def live(self, *, engine: str | None = None) -> "LiveStrategy":
@@ -496,4 +497,4 @@ class LiveStrategy(LiveSignal):
         """Feed history bar by bar; returns the same ``Result`` a backtest would."""
         arrays, index = self.signal._columns(data, cols)
         self._check_history(arrays)
-        return Result(self.signal._shape(self._stream.feed(arrays), index), self.signal)
+        return Result(self.signal._shape(self._stream.feed(arrays), index, native=False), self.signal)

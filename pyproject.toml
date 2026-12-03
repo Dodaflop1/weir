@@ -22,6 +22,9 @@ weir = "weir.__main__:main"
 
 [project.optional-dependencies]
 dev = ["pandas>=2.0"]
+# Polars / Arrow input (#7): never imported by Weir itself, only recognised when passed in.
+polars = ["polars>=1.0"]
+arrow = ["pyarrow>=14"]
 
 [tool.setuptools]
 package-dir = { "" = "python" }

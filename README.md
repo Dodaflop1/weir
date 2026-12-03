@@ -252,7 +252,7 @@ To my knowledge, no other tool combines all five of these.
 
 ## Installation
 
-Requires Python ≥ 3.11 (for precise error spans) and numpy.
+Requires Python ≥ 3.11 (for precise error spans) and numpy. Polars and pyarrow are optional (see [Input data](#input-data-pandas-polars-arrow)).
 
 ```bash
 pip install weir-signals    # then: import weir
@@ -340,9 +340,19 @@ repos:
 | Strategies | `@strategy` returning `Orders(entry=, entry_type=limit(price), exit=, exit_on_close=, stop=, target=, breakeven=, when_in_position=, frozen=)`; sizing `units`, `contracts`, `notional`, `percent_of_equity`, `risk`; `Costs(...)`; `from_entry(r)` (see below) |
 | Evaluation (may look ahead) | `weir.research.forward_returns`, `weir.research.information_coefficient`, `weir.research.stats`, `weir.research.random_entry_control` (does a strategy's timing beat random entries with the same exits and costs?) |
 
+### Input data: pandas, Polars, Arrow
+
+`backtest`, `live().warmup` and strategies take a pandas DataFrame, a **Polars DataFrame**, a **pyarrow Table or RecordBatch**, a dict of columns (numpy arrays, pandas, Polars or Arrow columns), or keyword columns. Inputs are matched to columns by name.
+
+- **No copy when there's nothing to convert.** A column that is already float64, with no nulls, in one chunk is handed to the engine in place (a NaN value is data, not a null, so it doesn't stop this). Anything else (integers, float32, booleans, nulls, several chunks) is converted once, with nulls becoming NaN.
+- **Timestamps** for a `Time` input come from the column of that name: a Polars `Datetime` or Arrow `timestamp` in any unit (`s`, `ms`, `us`, `ns`) and any time zone, read as the instant it denotes (sub-microsecond parts are floored, as for pandas). A naive timestamp is taken as UTC. They are validated exactly as for pandas: a null is an error (like NaT) and they must never go backwards. Polars and Arrow frames have no index, so the timestamp must be a column.
+- **Results come back in the input's own library.** A signal returns a `polars.Series` (or a `polars.DataFrame` for several outputs) for Polars input, and a `pyarrow.Array` (or `pyarrow.Table`) for Arrow input. A strategy's `Result` (`bars`, `trades`, `equity`) is **always pandas**, whatever the input, because its statistics and trade list are built on pandas; its `bars` then have a plain integer index.
+
+Polars and pyarrow are optional: Weir never imports them itself, it only recognises their objects when you pass them. `pip install "weir-signals[polars]"` or `"weir-signals[arrow]"` installs them alongside Weir.
+
 ## Timestamps and calendar rules
 
-Annotate an input `Time` and Weir reads it from the DataFrame's index (or a column of that name); in live trading, pass it to `update`. Timestamps must never go backwards (several ticks may share a microsecond), and an out-of-order tick is rejected before it touches any state.
+Annotate an input `Time` and Weir reads it from the DataFrame's index (or a column of that name; for Polars and Arrow input, see [Input data](#input-data-pandas-polars-arrow)); in live trading, pass it to `update`. Timestamps must never go backwards (several ticks may share a microsecond), and an out-of-order tick is rejected before it touches any state.
 
 ```python
 from weir import Time, Price, Ratio, Bool, signal, lag, fillna, where, local_date, weekday, minutes
@@ -446,13 +456,14 @@ Weir v0.1 is a working core, not a finished product. The priorities below come f
 - [x] **Recursive state**, `scan` ([#13](https://github.com/Dodaflop1/weir/issues/13)): latches, trend states and trailing stops (UT Bot). It was the most common blocker.
 - [x] **Multiple outputs** per signal ([#5](https://github.com/Dodaflop1/weir/issues/5)).
 - [x] **Order and position layer** with TradingView-compatible fills ([#14](https://github.com/Dodaflop1/weir/issues/14), [design](docs/design/0014-order-layer.md)): market and resting limit entries, stops, targets, break-even, market-on-close exits, sizing and costs, with live order intents guaranteed to replay the backtest's trades. All five case-study strategies run on it. Every case study had needed a hand-written simulator, and that's where the real backtest/live gaps came from.
+- [x] **Polars and Arrow input** ([#7](https://github.com/Dodaflop1/weir/issues/7)): zero-copy for float64 columns without nulls, timestamps in any unit and time zone, results in the input's own library (see [Input data](#input-data-pandas-polars-arrow)).
 - [x] **Timestamps and session logic** ([#3](https://github.com/Dodaflop1/weir/issues/3), [design](docs/design/0003-timestamps.md)): the `Time` type, time-zone-aware calendar fields, time windows (`rolling_mean(x, "5min")`) and clock-based sessions (`session_open`, `session_close`).
 
 **Later**
 - [ ] **JIT compilation** with Cranelift ([#1](https://github.com/Dodaflop1/weir/issues/1)): backtests are already ~1.5× pandas and live updates ~30 ns, so speed is the least-felt limitation.
 - [ ] **Fixed-point prices** (`Price[tick=0.01]`), so price arithmetic is exact.
 - [ ] **Many instruments at once**: cross-sectional `rank`/`demean` across instruments at each timestamp.
-- [ ] **Polars and Arrow input**, plus a native Rust API without the Python call overhead for live use.
+- [ ] A native Rust API without the Python call overhead for live use.
 - [ ] **Wheels on PyPI** with prebuilt engines for Linux, macOS and Windows.
 - [ ] An optional standalone `.weir` syntax for non-Python deployments.
 

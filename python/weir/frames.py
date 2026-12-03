@@ -1,0 +1,132 @@
+"""Polars and Arrow input (#7), without making either library a dependency.
+
+Neither library is imported unless the caller passes one of its objects: a
+value is recognised by the module its type comes from, and by then the
+library is already loaded. Columns become the float64 numpy arrays the
+engines read:
+
+* a float64 column with no nulls in one chunk is used in place (zero-copy);
+* anything else is converted, with nulls becoming NaN;
+* a timestamp column (any unit, any time zone) becomes ``datetime64`` in UTC,
+  with nulls as NaT, and then goes through the same validation as pandas.
+"""
+
+from __future__ import annotations
+
+import sys
+
+import numpy as np
+
+POLARS, ARROW = "polars", "arrow"
+
+
+class Native:
+    """Stands in for a pandas index when the input was a Polars / Arrow frame:
+    there is no index, and results are built in that library."""
+    __slots__ = ("kind",)
+
+    def __init__(self, kind: str):
+        self.kind = kind
+
+
+def _lib(obj) -> str | None:
+    mod = type(obj).__module__ or ""
+    if mod == "polars" or mod.startswith("polars."):
+        return POLARS
+    if mod == "pyarrow" or mod.startswith("pyarrow."):
+        return ARROW
+    return None
+
+
+def frame_kind(data) -> str | None:
+    """POLARS for a polars.DataFrame, ARROW for a pyarrow.Table / RecordBatch, else None."""
+    lib = _lib(data)
+    if lib == POLARS:
+        pl = sys.modules["polars"]
+        if isinstance(data, pl.LazyFrame):
+            raise TypeError("pass a polars.DataFrame, not a LazyFrame: call `.collect()` first")
+        return POLARS if isinstance(data, pl.DataFrame) else None
+    if lib == ARROW:
+        pa = sys.modules["pyarrow"]
+        return ARROW if isinstance(data, (pa.Table, pa.RecordBatch)) else None
+    return None
+
+
+def frame_columns(data, kind: str) -> dict:
+    """Column name -> the library's own column object (no data is touched)."""
+    if kind == POLARS:
+        return {name: data.get_column(name) for name in data.columns}
+    return dict(zip(data.schema.names, data.columns))
+
+
+def _arrow_array(col):
+    """One pyarrow.Array from an Array or ChunkedArray (several chunks are joined: a copy)."""
+    pa = sys.modules["pyarrow"]
+    if isinstance(col, pa.ChunkedArray):
+        if col.num_chunks == 1:
+            return col.chunk(0)
+        if col.num_chunks == 0:
+            return pa.array([], type=col.type)
+        return col.combine_chunks()
+    return col
+
+
+def _is_column(col) -> bool:
+    lib = _lib(col)
+    if lib == POLARS:
+        return isinstance(col, sys.modules["polars"].Series)
+    if lib == ARROW:
+        pa = sys.modules["pyarrow"]
+        return isinstance(col, (pa.Array, pa.ChunkedArray))
+    return False
+
+
+def as_float64(col, name: str) -> np.ndarray:
+    """A contiguous float64 array; zero-copy for a null-free float64 column in one chunk."""
+    lib = _lib(col) if _is_column(col) else None
+    if lib == POLARS:
+        pl = sys.modules["polars"]
+        if col.dtype == pl.Float64 and col.null_count() == 0 and col.n_chunks() == 1:
+            return col.to_numpy(allow_copy=False)
+        try:
+            col = col.cast(pl.Float64)
+        except Exception as e:
+            raise TypeError(f"input `{name}` has polars type {col.dtype}, which is not numeric") from e
+        return np.ascontiguousarray(col.to_numpy(), dtype=np.float64)  # nulls -> NaN
+    if lib == ARROW:
+        import pyarrow as pa
+        import pyarrow.compute as pc
+        arr = _arrow_array(col)
+        if pa.types.is_float64(arr.type) and arr.null_count == 0:
+            return arr.to_numpy(zero_copy_only=True)
+        try:
+            arr = pc.cast(arr, pa.float64())
+        except Exception as e:
+            raise TypeError(f"input `{name}` has Arrow type {arr.type}, which is not numeric") from e
+        return np.ascontiguousarray(arr.to_numpy(zero_copy_only=False), dtype=np.float64)  # nulls -> NaN
+    return np.ascontiguousarray(np.asarray(col, dtype=np.float64))
+
+
+def time_values(col):
+    """A Polars / Arrow timestamp column as numpy ``datetime64`` (UTC, nulls as NaT),
+    for ``clock.to_us``; integer microseconds pass through. Other values unchanged."""
+    lib = _lib(col) if _is_column(col) else None
+    if lib == POLARS:
+        return col.to_numpy()  # Datetime(unit, tz) -> datetime64[unit] in UTC, nulls -> NaT
+    if lib == ARROW:
+        return _arrow_array(col).to_numpy(zero_copy_only=False)  # timestamp(unit, tz) -> datetime64[unit] UTC
+    return col
+
+
+def shape(kind: str, out: np.ndarray, name: str, output_names) -> object:
+    """Engine output in the input's own type: a Series / Array for one output,
+    a DataFrame / Table for several."""
+    if kind == POLARS:
+        pl = sys.modules["polars"]
+        if output_names is None:
+            return pl.Series(name, out[0])
+        return pl.DataFrame({n: out[i] for i, n in enumerate(output_names)})
+    pa = sys.modules["pyarrow"]
+    if output_names is None:
+        return pa.array(out[0])
+    return pa.table({n: out[i] for i, n in enumerate(output_names)})

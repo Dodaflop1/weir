@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import clock, engine_py
+from . import clock, engine_py, frames
 from .diagnostics import Diagnostic, Loc, WeirError
 from .expr import _TIME_INPUTS, _TRACES, CALENDAR_FIELDS, TIMEZONES, Expr
 from .units import ANNOTATION_TYPES, Ratio, Type
@@ -486,13 +486,18 @@ class Signal:
         index = None
         src = {}
         if data is not None:
-            if hasattr(data, "columns") and hasattr(data, "index"):  # pandas DataFrame
+            kind = frames.frame_kind(data)
+            if kind is not None:  # Polars / Arrow: no index; results come back in the same library
+                index = frames.Native(kind)
+                src = frames.frame_columns(data, kind)
+            elif hasattr(data, "columns") and hasattr(data, "index"):  # pandas DataFrame
                 index = data.index
                 src = {c: data[c] for c in data.columns}
             elif isinstance(data, dict):
                 src = dict(data)
             else:
-                raise TypeError("pass a DataFrame, a dict of arrays, or keyword arrays")
+                raise TypeError("pass a pandas or Polars DataFrame, a pyarrow Table or RecordBatch, a dict of "
+                                "arrays, or keyword arrays")
         src.update(cols)
         arrays = []
         for name, ty in self.inputs:
@@ -500,7 +505,7 @@ class Signal:
                 if name not in src and index is not None and hasattr(index, "tz_localize"):
                     us = clock.to_us(index, name)
                 elif name in src:
-                    us = clock.to_us(src[name], name)
+                    us = clock.to_us(frames.time_values(src[name]), name)
                 else:
                     raise KeyError(f"`{self.name}` needs timestamp input `{name}`: a column, or a DataFrame "
                                    "with a DatetimeIndex")
@@ -512,7 +517,7 @@ class Signal:
                 hint = f" (did you mean {close[0]!r}?)" if close else ""
                 raise KeyError(f"`{self.name}` needs input `{name}`, but the data has no such column{hint}; "
                                f"available: {sorted(map(str, src))}")
-            arrays.append(np.ascontiguousarray(np.asarray(src[name], dtype=np.float64)))
+            arrays.append(frames.as_float64(src[name], name))
         lengths = {len(a) for a in arrays}
         if len(lengths) > 1:
             raise ValueError(f"inputs have different lengths: { {n: len(a) for (n, _), a in zip(self.inputs, arrays)} }")
@@ -529,14 +534,22 @@ class Signal:
         return self._programs[key]
 
     def backtest(self, data=None, *, engine: str | None = None, **cols):
-        """Run over full history (column schedule). Returns a numpy array, or a
-        pandas Series aligned to the input index when given a DataFrame. A
-        signal with several outputs returns a DataFrame with one column each."""
+        """Run over full history (column schedule). ``data`` is a pandas, Polars
+        or Arrow frame, or a dict of arrays / columns. Returns a numpy array, a
+        pandas Series aligned to the input index for a pandas DataFrame, a
+        polars.Series for a Polars frame, or a pyarrow.Array for an Arrow one.
+        A signal with several outputs returns a frame of the same kind (a
+        pandas DataFrame for a dict) with one column each."""
         arrays, index = self._columns(data, cols)
         return self._shape(self._program(_engine(engine)).batch(arrays), index)
 
-    def _shape(self, out: np.ndarray, index):
-        """(k, T) engine output -> array / Series, or a DataFrame for several outputs."""
+    def _shape(self, out: np.ndarray, index, native: bool = True):
+        """(k, T) engine output -> array / Series, or a DataFrame for several outputs.
+        With ``native`` False (strategies), Polars / Arrow input still gives pandas."""
+        if isinstance(index, frames.Native):
+            if native:
+                return frames.shape(index.kind, out, self.name, self.output_names)
+            index = None
         if self.output_names is None:
             if index is not None:
                 import pandas as pd
