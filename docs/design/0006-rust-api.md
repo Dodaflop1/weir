@@ -1,0 +1,211 @@
+# Design: native Rust API for live use (#6)
+
+Status: **proposal, waiting for review**. No code has been written for it.
+
+## 1. Problem
+
+Through Python, a live `update` costs about 1.02 µs, and almost all of that is the Python call: the engine itself takes 37–47 ns per tick. A production system written in Rust (or C, C++, Java through JNI) should be able to load a compiled signal and run it with no Python in the process.
+
+Today the engine is only reachable through the C ABI in `engine/src/lib.rs`, which was written for ctypes:
+
+- **Errors are lossy.** `weir_stream_update` returns NaN for a wrong input count, which is indistinguishable from a NaN signal value.
+- **Half the live contract lives in Python.** Input names, output names, the check that timestamps never go backwards (#3) and the calendar fields (`weekday(t, tz)`, computed by `clock.py`) are all in `LiveSignal`. The engine only sees positional `f64` columns.
+- **Everything is `pub`.** `kernels`, `program::Op` and `broker` are public modules, so publishing the crate as it is would freeze internals as API.
+- **No way to restart.** A live process that restarts has to replay its history through `warmup`, which needs that history at hand and takes time.
+- **No saved program format.** The IR text exists (`weir-ir 3`), but it has no input or output names, so a file on its own can't be used safely.
+
+The guarantees must keep holding from Rust: **backtest == live bit for bit**, no lookahead (the compiler's job, unchanged here), and **Rust == Python**.
+
+## 2. Decisions to approve
+
+The recommended option is first.
+
+| # | Question | Recommendation | Alternative |
+|---|---|---|---|
+| D1 | How does a Rust user get a program? | **Compile in Python ahead of time and save the IR text: `signal.save("mean_rev.weir-ir")`, then `Program::load` in Rust** (or `Program::from_ir(include_str!(...))` to bake it into the binary). The type checker, unit algebra and lookahead checks stay in one place, in Python. | (a) A Rust builder API (`rolling_mean(close, 20)` in Rust). It needs a second front end with its own type and lookahead checks, which is the duplication Weir exists to remove. (b) Embed Python's compiler in the Rust process: brings Python back into production. |
+| D2 | What is in the saved file, and how is it versioned? | **IR version 4: the same text format plus declaration lines** naming the signal, each input (name, unit, whether it is a timestamp), each output and the writer's version (§5.1). **Versioning rule:** an engine reads a closed range of IR versions and refuses anything outside it with a message naming both; any change to the bits an existing op produces either gets a new op name or raises the minimum version. Golden files of every supported version, with expected output bits, run in CI so a silent semantic change fails a test. | A JSON manifest beside the IR (two files to keep together), or a binary format (unreadable in review and diffs, and needs a parser either way). |
+| D3 | Programs with calendar fields (`hour(t, tz)`, `weekday`, `session_open`) | **`save()` refuses them in v1** with a compile-style error naming the field, and the Rust loader refuses a file with `derived` lines. Calendar fields are computed in Python by design (0003 D3), and a Rust user supplying them by hand could silently disagree, e.g. with an older tz database. | (a) The caller supplies them as extra named inputs. Fast to ship, but nothing checks that the caller's DST handling matches `zoneinfo`. (b) A timezone database in Rust behind an optional feature: reverses 0003 D3. Both are possible later (§7, phase 6). |
+| D4 | How does a tick report a bad call? | **`update` returns `Result<f64, TickError>`.** Wrong input count and a timestamp older than the last one are errors, and a rejected tick leaves the state untouched (as in Python today). A NaN *value* is data, not an error, and flows through as it does now. The check is one comparison per call plus one per timestamp input, a few ns. | (a) NaN on misuse, as the C ABI does: misuse looks like data. (b) Panic: a live process can't afford it (D6). (c) An `update_unchecked` variant: not needed unless the benchmark shows the check matters; it can be added later without breaking anything. |
+| D5 | Where is the "time never goes backwards" check? | **In the engine.** `Stream` remembers the last value of each timestamp input (declared in the file, D2) and checks before any kernel runs. Python's `LiveSignal` then calls the same check through the C ABI, so there is one implementation. | Keep it in Python and ask Rust users to check: the time-window kernels then see out-of-order ticks and produce wrong values silently. |
+| D6 | What does the per-tick path promise? | **No allocation and no panic** for any input values (NaN, ±inf, any bits), on any program that loaded successfully, once the stream exists. One documented exception: a time window allocates when it holds more points than it ever has before; `warmup` on representative history, or `Stream::reserve_time_windows(n)`, moves that to start-up. | Make time windows fixed-capacity and drop points past it: no allocation at all, but values become wrong past the cap, which breaks backtest == live. |
+| D7 | Restarting without replaying history | **Binary state snapshots.** `stream.snapshot()` writes every kernel's state as raw `f64` bits plus the program's fingerprint; `Stream::restore(&program, &bytes)` refuses a snapshot from another program or another snapshot version. A restored stream continues **bit for bit** as if it had never stopped. Python gets the same calls through the C ABI, so state built by `warmup` in a Python research process can be shipped to a Rust process. | (a) Replay only (`warmup` on stored history): already exists, stays as the fallback, but needs the history and the time. (b) `serde`: a dependency, and floats through text formats risk losing NaN payloads or signed zeros. |
+| D8 | Crate layout | **Two crates in a Cargo workspace.** `weir-signals` (an `rlib`, published on crates.io): the parser, kernels, both schedules and the public API, with every internal module private. `weir-capi` (a `cdylib`, not published): the C ABI as a thin layer over `weir-signals`' *public* API only, plus `weir.h`. The Python wheel (#26) bundles `weir-capi`. One implementation, and the C ABI can't reach anything a Rust user can't. | One crate with `crate-type = ["cdylib", "rlib"]` as today: every Rust user also builds a shared library, and the C layer can keep calling private internals, so the two APIs drift. |
+| D9 | Crate name | **`weir-signals`**, the same as the PyPI distribution (#26), imported as `weir_signals`. `weir` is taken on crates.io; `weir-signals` and `weir-engine` were free when this was written. Crate and Python package share one version number. | `weir-engine` (the current package name). Fine too, but a different name on each registry is one more thing to explain. |
+| D10 | The C header | **Hand-written `weir.h`**, checked in CI by compiling and running a small C program against `weir-capi` (§6). The C surface is small (about 15 functions) and changes rarely. | `cbindgen` at build time: a build dependency, and generated headers are harder to document well. |
+
+## 3. API sketch
+
+### 3.1 Python: saving a program
+
+```python
+@signal
+def mean_rev(close: Price) -> Ratio:
+    return (close - rolling_mean(close, 20)) / rolling_std(close, 20)
+
+mean_rev.save("mean_rev.weir-ir")        # IR v4 text; refuses calendar fields (D3)
+
+live = mean_rev.live()
+live.warmup(history)
+live.save_state("mean_rev.weir-state")   # snapshot (D7), readable from Rust
+```
+
+`@strategy` objects save the same way. From Rust they produce the broker's 12 named per-bar outputs (`position`, `equity`, `next_entry`, …); the trade list and intents are derived from those in Python today, and porting that derivation is out of scope (§8).
+
+### 3.2 Rust
+
+```rust
+use weir_signals::{Program, Stream, LoadError, TickError};
+
+let program = Program::load("mean_rev.weir-ir")?;          // or Program::from_ir(include_str!("mean_rev.weir-ir"))?
+assert_eq!(program.inputs()[0].name(), "close");
+let close = program.input_index("close").unwrap();          // resolve names once, at start-up
+
+let mut stream = program.stream();
+stream.warmup(&[&history_close])?;                          // or: Stream::restore(&program, &snapshot_bytes)?
+let z: f64 = stream.update(&[101.5])?;                      // one tick, first output
+
+let mut outs = vec![0.0; program.outputs().len()];
+stream.update_into(&[101.7], &mut outs)?;                   // every output
+
+let bytes: Vec<u8> = stream.snapshot();                     // allocates; never on the tick path
+```
+
+**Public types** (all others private):
+
+| Item | What it is |
+|---|---|
+| `Program` | An immutable, validated program. `Send + Sync`, cheap to share between threads. `from_ir(&str)`, `load(path)`, `inputs()`, `outputs()`, `input_index(name)`, `output_index(name)`, `fingerprint() -> u64`, `ir_version()`, `stream()`, `backtest(&[&[f64]], &mut [f64])` (the column schedule, same layout as `weir_batch`). |
+| `Stream` | Live state for one program. `Send`, not `Sync`; `Clone` makes an independent copy. `update`, `update_into`, `warmup(&[&[f64]])` (returns nothing; `warmup_into` writes the outputs), `snapshot()`, `restore(&Program, &[u8])`, `reserve_time_windows(n)`, `ticks()`. |
+| `InputSpec`, `OutputSpec` | `name()`, `unit()` (the unit's name as text, e.g. `"Price"`), `is_time()`. |
+| `LoadError` | `#[non_exhaustive]` enum: `Io`, `UnsupportedVersion { found, min, max }`, `Parse { line, message }`, `NeedsPython { feature }` (calendar fields, D3). `Display` gives the same text Python shows. |
+| `TickError` | `#[non_exhaustive]` enum: `InputCount { expected, got }`, `OutputCount { expected, got }`, `TimeWentBack { input, last, got }`, and for `warmup` the row number. |
+| `SnapshotError` | `#[non_exhaustive]` enum: `WrongProgram { expected, found }` (fingerprints), `UnsupportedVersion`, `Corrupt { offset }`. |
+
+All error types implement `std::error::Error`. Inputs are positional slices of `f64`, in the order `inputs()` lists them; names are resolved once at start-up, so the tick path does no string work. Timestamps are integer microseconds in an `f64`, as in 0003 D1.
+
+**Stays private:** `Op`, every kernel, `Broker`, the IR parser's internals, the row and column schedules as functions. They can change in any release without a semver break.
+
+### 3.3 C
+
+`weir.h` mirrors the Rust API one to one: `weir_program_load`, `weir_program_from_ir`, `weir_program_input_name`, `weir_stream_new`, `weir_stream_update(s, values, n, &out) -> int` (a status code, never a NaN sentinel), `weir_stream_update_into`, `weir_stream_warmup`, `weir_stream_snapshot` (two-call: ask for the size, then fill a caller buffer), `weir_stream_restore`, and `weir_last_error` for the message. The existing ctypes entry points stay, rewritten on top of the Rust API, until the Python side has moved to the new ones; then the old ones are removed in the same release.
+
+## 4. Guarantees on the tick path
+
+### 4.1 No allocation
+
+What holds today, from reading `kernels.rs` and `program.rs`:
+
+- `Stream` is built once by `Program::stream()`. `run_row` writes into the preallocated `vals`; `Lag`, `RollSum`, `RollVar` use fixed `Vec` buffers sized at construction; `RollExt` reserves `n + 1` up front; the broker and scans use fixed arrays and buffers.
+- **Time windows** (`TimeSum`, `TimeVar`, `TimeExt`) start with `VecDeque::new()` and grow. That is the D6 exception. `reserve_time_windows(n)` reserves `n` points in each; growth after that is still correct, just not allocation-free.
+- `weir_stream_feed` allocates two small row buffers per call (not per tick). It becomes `warmup`, which may allocate: it isn't on the tick path.
+
+To keep it true, the tick path lives in one module (`stream.rs`) with a comment at the top stating the rule, and §6 tests it.
+
+### 4.2 No panic
+
+- **Inputs are checked once per call, not per op.** The public `update` checks the input count (D4) before `run_row`, so `inputs[*c]` can't go out of bounds. The parser already checks every argument index is defined before use and every slot follows its node, so the `vals[i]` indexing is in range by construction.
+- **Arithmetic doesn't panic on floats.** The only integer arithmetic on the tick path is `RollExt`'s `i64` tick counter (wraps after 2^63 ticks: not reachable) and ring-buffer positions, which wrap at a window length the parser has already checked is at least 1.
+- **Clippy lints on the tick-path module:** `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]`, with `debug_assert!` for the invariants the parser guarantees.
+- The C layer keeps `catch_unwind` on every entry point as a last line of defence; it shouldn't ever fire.
+
+## 5. Engine design
+
+### 5.1 IR version 4
+
+The node lines are unchanged. New lines come between the header and `inputs`:
+
+```
+weir-ir 4
+writer weir-signals 0.4.0
+signal mean_rev
+input 0 close Price
+output 0 value Ratio
+inputs 1
+nodes 7
+...
+output 6
+```
+
+- `input <i> <name> <unit> [time]` and `output <j> <name> <unit>` are required in v4, one per input and output; the counts must match `inputs` and the output line. `time` marks a timestamp input for D5.
+- `writer` is for error messages only ("written by weir-signals 0.5.0, which writes IR 5; this engine reads IR 1–4: upgrade weir-signals"). It never changes behaviour.
+- Calendar fields would be `derived <field> <tz> <input>` lines; in v1 the loader returns `NeedsPython` for them (D3).
+- v1–v3 files still load (Python's ctypes path sends them), with inputs named `x0, x1, …` and no timestamp checks. `Program::load` warns about this in the docs; `save()` always writes v4.
+- **Fingerprint:** FNV-1a 64 over the node lines and the input/output declarations, after normalising whitespace. Comments and `writer` don't count, so re-saving the same signal with a newer Python gives the same fingerprint. No dependency is needed.
+
+### 5.2 Version policy (D2)
+
+- `SUPPORTED = 1..=4` lives in one constant in `weir-signals`; Python's `IR_VERSION` is checked against it in a test.
+- A new op is a new version (as `scan` and the time windows were).
+- **A change to the output bits of an existing op**, e.g. a different summation order, is either a new op name (preferred: old files keep their exact meaning) or a version bump that raises the minimum, so old files fail with `UnsupportedVersion` instead of running differently.
+- `tests/golden/`: one saved program per IR version per op family, with input data and expected output bits. They are generated once and never regenerated by a script, so a silent change fails CI.
+
+### 5.3 Snapshots (D7)
+
+```
+"weir-state" 1          magic and snapshot format version (separate from the IR version)
+fingerprint u64         must equal Program::fingerprint()
+ticks u64
+last timestamp per time input, f64 bits
+for each node in order: tag u8, then that kernel's mutable state
+checksum u64            FNV-1a over everything above
+```
+
+- All numbers are little-endian; floats are written as `to_bits()`, so NaN payloads and `-0.0` survive.
+- Each kernel gets `fn save(&self, w: &mut Writer)` and `fn load(&mut self, r: &mut Reader) -> Result<(), SnapshotError>` next to its `step`. Only mutable state is written (ring buffer, position, Neumaier sum and compensation, deque contents, counters); configuration such as the window length comes from the program, and a length mismatch is `Corrupt`.
+- Scans write their nested body recursively; the broker writes its position, cash, pending orders and brackets.
+- `restore` builds a fresh stream and loads into it, so a failed restore never leaves a half-loaded stream.
+- The Python reference engine (`engine_py.py`) gets the same format in phase 5, so Rust == Python covers snapshots too.
+
+**Why this keeps backtest == live bit for bit:** a kernel's output depends only on its state and its input. If the restored state is bit-identical to the state before the snapshot, every later step is too. The tests in §6 check exactly that, not the argument.
+
+### 5.4 Crate layout (D8)
+
+```
+Cargo.toml                    workspace
+engine/                       weir-signals (rlib, published)
+  src/lib.rs                  public API: Program, Stream, errors, re-exports
+  src/ir.rs                   parser, v4 declarations, fingerprint
+  src/stream.rs               row schedule (the tick path)
+  src/batch.rs                column schedule
+  src/kernels.rs, broker.rs   private
+  src/snapshot.rs             Writer, Reader, format
+  benches/tick.rs             p50 / p99 benchmark, no dependencies
+engine-capi/                  weir-capi (cdylib, not published)
+  src/lib.rs                  extern "C" over weir_signals' public API only
+  include/weir.h
+  tests/c/smoke.c
+```
+
+`scripts/build_engine.py` and the wheel build from #26 build `weir-capi` instead of `weir-signals`; the shared library keeps its file name (`libweir_engine.so`) so `engine_rust.py` doesn't change. `weir-signals` keeps zero runtime dependencies.
+
+## 6. Testing
+
+- **The three guarantees, through the new API.** A small example binary, `weir-run`, loads a `.weir-ir` file, reads columns from a binary file and writes every output tick by tick through `Stream::update_into`, as hex bits. The random-program property tests in Python save each program and its data, run `weir-run`, and require its output to equal Python's `backtest` bit for bit. That checks the saved file, the loader, the public tick path and backtest == live in one test.
+- **Save and load round trip:** for random programs, loading the saved file and saving it again gives the same text and the same fingerprint, and the declared inputs and outputs match `sig.inputs` and the output names.
+- **Versioning:** an IR 5 header, a missing `input` line, a `derived` line and every v1–v3 golden file each give the expected result. The golden files in `tests/golden/` run in `cargo test`.
+- **Snapshots:** for random programs (including scans, time windows and the broker) and random split points `k`: stream A runs all `n` ticks; stream B runs `k`, snapshots, is restored into C, and C runs the rest. A's and C's outputs must be bit-identical, and so must A's and C's final snapshots. Also: a snapshot from another program is refused; every single-byte corruption is refused (the checksum) without a panic; truncated snapshots are refused.
+- **No allocation:** an integration test binary installs a counting `#[global_allocator]`, builds streams for the random programs (time windows reserved), and asserts zero allocations across 10,000 ticks of random data including NaN, ±inf and extremes. A second case checks the documented exception: an unreserved time window allocates only when it grows past its previous maximum.
+- **No panic:** `cargo fuzz` targets for `Program::from_ir` (any bytes), `Stream::restore` (any bytes) and `update` (a fixed set of programs, any `f64` bit patterns). Run for a few minutes in a scheduled CI job, not on every push. Ordinary tests also call `update` with wrong input counts and backwards timestamps and check the state is unchanged.
+- **Planted bugs,** as for `scan` and the broker: a kernel that forgets to save its compensation term, a ring buffer restored at the wrong position, a fingerprint that ignores param values, a timestamp check after the kernels run. Each must be caught.
+- **C header:** CI compiles `tests/c/smoke.c` against `weir.h` and `weir-capi` on Linux, macOS and Windows: load, update, snapshot, restore, and each error code.
+- **Benchmark (the issue's checklist):** `benches/tick.rs` times single `update` calls for a few representative programs (a z-score, ATR Trend, a time-window EMA, a strategy), reports p50 / p99 / max with `Instant` around batches, and prints a table that the README quotes. Not a CI gate: shared runners are too noisy.
+
+## 7. Phases
+
+Each phase is a PR that leaves main green.
+
+1. **Public API without new features.** Workspace split (D8), `Program` / `Stream` / typed errors (D4), internals private, timestamp check moved into the engine (D5), C ABI rebuilt on the public API. Python behaviour unchanged. Lands after #26 so the wheel build is changed once.
+2. **IR v4, `save()` and `Program::load`** (D1–D3), golden files, `weir-run` and the parity tests.
+3. **Guarantees and benchmark:** allocation and panic tests, fuzz targets, `reserve_time_windows`, `benches/tick.rs`, `weir.h` and the C smoke test. Completes #6's checklist.
+4. **Snapshots in Rust and C** (D7), with the split-point and corruption tests.
+5. **Snapshots from Python** (`save_state` / `load_state`, both engines), then the first crates.io release of `weir-signals`, in lockstep with the PyPI version.
+6. **Later, if wanted:** calendar fields from Rust (D3's alternatives), and porting the strategy trade-list derivation to Rust.
+
+## 8. Out of scope
+
+- A Rust front end for writing signals (D1). Rust runs signals; Python compiles them.
+- Calendar fields from Rust in v1 (D3).
+- Strategy trade lists, intents and `stats()` in Rust: the broker's per-bar outputs are available, the derivations stay in Python for now.
+- Bindings for other languages beyond the C header (Java, Go, C#): the header is what they'd build on.
+- A stable binary IR, or `no_std`.
+- Polars and Arrow input (the other half of the README's roadmap item): `backtest` takes `&[&[f64]]`, which Arrow arrays can lend without copying, but adapters are a separate issue.
