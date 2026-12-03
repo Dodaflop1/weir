@@ -35,10 +35,12 @@ from .expr import Expr, report
 from .units import Bool, Notional, Price, Ratio, Volume
 
 BROKER_OUTPUTS = engine_py.BROKER_OUTPUTS
-BROKER_TYPES = (Volume, Price, Notional, Notional, Price, Price, Ratio, Notional, Ratio, Bool, Price, Price)
+BROKER_TYPES = (Volume, Price, Notional, Notional, Price, Price, Ratio, Notional, Ratio, Bool, Price, Price,
+                Volume, Price, Bool)
 MULTI_OUT["broker"] = len(BROKER_OUTPUTS)
-_STATE["broker"] = lambda params: 10  # cash, qty, avg, entry commission, pending side/exit/stop/target, stop, target
-EXIT_REASONS = {1.0: "stop", 2.0: "target", 3.0: "exit", 4.0: "reverse"}
+# cash, qty, avg, entry commission, pending side/limit/exit/stop/target, stop, target, pinned
+_STATE["broker"] = lambda params: 12
+EXIT_REASONS = {1.0: "stop", 2.0: "target", 3.0: "exit", 4.0: "reverse", 5.0: "close"}
 OHLC = ("open", "high", "low", "close")
 
 
@@ -47,6 +49,23 @@ OHLC = ("open", "high", "low", "close")
 class FromEntry:
     """A bracket level relative to the fill price: ``fill * (1 + side * r)``."""
     r: object
+
+
+@dataclass(frozen=True)
+class Limit:
+    """A resting limit entry at ``price`` (see ``limit``)."""
+    price: object
+
+
+def limit(price) -> Limit:
+    """``Orders(entry_type=limit(price))``: the entry rests at ``price`` (a price
+    series, read at the signal bar) from the next bar until it fills or a new
+    entry request replaces it. A buy fills at the open if the bar opens at or
+    below the limit, else at the limit if the low reaches it (a sell: the
+    mirror image). A limit placed while in a position waits, and can fill from
+    the bar after the position closes (TradingView keeps an entry order that
+    the pyramiding limit blocks). Needs ``when_in_position="ignore"``."""
+    return Limit(price)
 
 
 def from_entry(r) -> FromEntry:
@@ -60,7 +79,12 @@ class Orders:
     """Order requests, read at each bar's close and acted on from the next bar.
 
     entry
-        +1 (be long), -1 (be short), 0 or NaN (nothing). Fills at the next open.
+        +1 (be long), -1 (be short), 0 or NaN (nothing). Fills at the next open,
+        or rests at a limit price with ``entry_type=limit(price)``.
+    entry_type
+        ``"market"`` (default), or ``limit(price)``: a resting limit entry. A
+        request whose limit price is NaN places nothing. Unlike a market entry,
+        a limit is placed even while in a position; it fills only once flat.
     exit
         Bool: close the position at the next open.
     stop, target
@@ -71,11 +95,30 @@ class Orders:
         opposite entry closes the position and opens the new one at the same open.
     frozen
         Keep the stop and target read at the entry signal's bar for the whole trade.
+    exit_on_close
+        Bool: a market-on-close exit, filled at this bar's close. It must be
+        known before the close, so it may read the clock (``session_close``,
+        ``weekday``, ...), this bar's open and earlier bars, but not this bar's
+        high, low, close or other inputs (W0106). Needs ``when_in_position="ignore"``.
+    breakeven
+        A trigger level (a price, or ``from_entry(r)``): once a bar trades
+        beyond it (the low below it for a long, the high above it for a short;
+        checked at each close from the fill bar on), the target moves to the
+        entry price for the rest of the trade.
     """
 
-    def __init__(self, entry, *, exit=None, stop=None, target=None, when_in_position="ignore", frozen=False):
+    def __init__(self, entry, *, exit=None, stop=None, target=None, when_in_position="ignore", frozen=False,
+                 entry_type="market", exit_on_close=None, breakeven=None):
         self.entry, self.exit, self.stop, self.target = entry, exit, stop, target
         self.when_in_position, self.frozen = when_in_position, frozen
+        self.entry_type, self.exit_on_close, self.breakeven = entry_type, exit_on_close, breakeven
+
+    def replace(self, **kw) -> "Orders":
+        f = dict(exit=self.exit, stop=self.stop, target=self.target, when_in_position=self.when_in_position,
+                 frozen=self.frozen, entry_type=self.entry_type, exit_on_close=self.exit_on_close,
+                 breakeven=self.breakeven)
+        f.update(kw)
+        return Orders(kw.get("entry", self.entry), **{k: v for k, v in f.items() if k != "entry"})
 
     def __repr__(self) -> str:
         return f"Orders(when_in_position={self.when_in_position!r}, frozen={self.frozen})"
@@ -127,6 +170,28 @@ class Costs:
     half_spread: float = 0.0
 
 
+def _reads_the_bar(e: Expr, open_: Expr, names: dict) -> str | None:
+    """The first input whose current value ``e`` reads that is not known before
+    the bar closes, or None. Known before the close: constants, the timestamp
+    and calendar fields, this bar's open, and anything lagged by a bar or more."""
+    memo: dict[int, str | None] = {}
+    stack = [(e, False)]
+    while stack:
+        x, ready = stack.pop()
+        if id(x) in memo:
+            continue
+        if x.op == "lag" or x.op == "cal" or x.op == "const" or x is open_:
+            memo[id(x)] = None
+        elif x.op == "input":
+            memo[id(x)] = None if x.ty.is_time else names.get(id(x), "input")
+        elif not ready:
+            stack.append((x, True))
+            stack.extend((a, False) for a in x.args if id(a) not in memo)
+        else:
+            memo[id(x)] = next((memo[id(a)] for a in x.args if memo[id(a)] is not None), None)
+    return memo[id(e)]
+
+
 # --- the strategy -------------------------------------------------------------------
 def _diag(msg, loc, label, hints):
     return Diagnostic("W0405", msg, loc, label, hints)
@@ -164,6 +229,7 @@ class Strategy(Signal):
                          ["the fill model reads every bar's open, high, low and close"]))
             return None
         ohlc = [args[names.index(n)] for n in OHLC]
+        self._arg_names = {id(a): n for a, n in zip(args, names)}
         for n, a in zip(OHLC, ohlc):
             if a.ty != Price:
                 report(_diag(f"input `{n}` must be a `Price`, not `{a.ty.name}`", None, "wrong unit", []))
@@ -174,8 +240,7 @@ class Strategy(Signal):
                          "not Orders", ["return Orders(entry=..., stop=..., target=...)"]))
             return None
         if given is not None:
-            out = Orders(given, exit=out.exit, stop=out.stop, target=out.target,
-                         when_in_position=out.when_in_position, frozen=out.frozen)
+            out = out.replace(entry=given)
         return self._broker(ohlc, out)
 
     def _series(self, v, what, ty, default):
@@ -218,7 +283,34 @@ class Strategy(Signal):
         exit_ = self._series(o.exit, "exit", Bool, 0.0)
         stop_mode, stop = self._level(o.stop, "stop")
         target_mode, target = self._level(o.target, "target")
-        if any(x is None for x in (entry, exit_, stop, target)):
+        be_mode, be = self._level(o.breakeven, "breakeven")
+        if isinstance(o.entry_type, Limit):
+            entry_type, lim = 1.0, self._series(o.entry_type.price, "limit()", Price, math.nan)
+        elif o.entry_type == "market":
+            entry_type, lim = 0.0, Expr("const", (), (math.nan,), Price, None)
+        else:
+            report(_diag(f"unknown entry_type={o.entry_type!r}", None, "entry type",
+                         ['use "market" (the default) or `limit(price)`']))
+            return None
+        moc = self._series(o.exit_on_close, "exit_on_close", Bool, 0.0)
+        if moc is not None and o.exit_on_close is not None and not isinstance(o.exit_on_close, bool):
+            late = _reads_the_bar(moc, ohlc[0], self._arg_names)
+            if late is not None:
+                report(Diagnostic(
+                    "W0106", "lookahead bias: a market-on-close exit decided from this bar's own data",
+                    moc.loc, f"reads this bar's `{late}`",
+                    ["the order has to reach the broker before the close, when this bar's high, low and close are "
+                     "not known yet",
+                     'decide it from the clock (`session_close(t, "16:00", tz, bar="1h")`, `weekday(t, tz)`), '
+                     "this bar's open, or earlier bars (`lag(x, 1)`)",
+                     "to act on the close itself, use `exit=` (it fills at the next open)"]))
+                return None
+        if any(x is None for x in (entry, exit_, stop, target, be, lim, moc)):
+            return None
+        if policy != 0.0 and (entry_type != 0.0 or o.exit_on_close is not None):
+            what = "limit entries" if entry_type != 0.0 else "exit_on_close"
+            report(_diag(f"{what} need when_in_position=\"ignore\"", None, "policy",
+                         ["with \"reverse\" a bar could hold two exits; this is not supported yet"]))
             return None
         if self.size.mode == 3.0 and stop_mode == 0.0:
             report(_diag("risk() sizing needs a stop", None, "no stop", ["add `stop=` to the Orders"]))
@@ -226,8 +318,9 @@ class Strategy(Signal):
         c, s = self.costs, self.size
         params = (policy, s.mode, s.value, s.point_value, self.capital, c.slippage + c.half_spread,
                   c.commission_pct / 100.0, c.commission_per_unit, c.commission_per_order,
-                  stop_mode, target_mode, 1.0 if o.frozen else 0.0)
-        node = Expr("broker", (*ohlc, entry, exit_, stop, target), params, BROKER_TYPES[0], None)
+                  stop_mode, target_mode, 1.0 if o.frozen else 0.0, entry_type, be_mode,
+                  0.0 if o.exit_on_close is None else 1.0)
+        node = Expr("broker", (*ohlc, entry, exit_, stop, target, lim, moc, be), params, BROKER_TYPES[0], None)
         node.out_types = BROKER_TYPES
         outs = [node] + [Expr("slot", (node,), (float(j),), ty, None) for j, ty in enumerate(BROKER_TYPES) if j]
         return dict(zip(BROKER_OUTPUTS, outs))
@@ -291,14 +384,23 @@ def trades_from_bars(bars) -> tuple:
 
     rows, cur = [], None
     entry_px, exit_px = bars["entry_price"].to_numpy(), bars["exit_price"].to_numpy()
-    pos, reason, pnl = bars["position"].to_numpy(), bars["exit_reason"].to_numpy(), bars["trade_pnl"].to_numpy()
+    qty, reason, pnl = bars["entry_qty"].to_numpy(), bars["exit_reason"].to_numpy(), bars["trade_pnl"].to_numpy()
+
+    def close(t):
+        cur.update(exit_bar=t, exit_price=exit_px[t], reason=EXIT_REASONS.get(reason[t], "?"), pnl=pnl[t])
+        rows.append(cur)
+
     for t in range(len(bars)):
-        if not math.isnan(exit_px[t]) and cur is not None:  # an exit comes first (a reversal does both)
-            cur.update(exit_bar=t, exit_price=exit_px[t], reason=EXIT_REASONS.get(reason[t], "?"), pnl=pnl[t])
-            rows.append(cur)
+        # a reversal exits, then enters, at the open; a market-on-close exits after the bar's entry
+        on_close = reason[t] == engine_py.CLOSE
+        if not math.isnan(exit_px[t]) and cur is not None and not (on_close and not math.isnan(entry_px[t])):
+            close(t)
             cur = None
         if not math.isnan(entry_px[t]):
-            cur = {"entry_bar": t, "side": 1 if pos[t] > 0 else -1, "qty": abs(pos[t]), "entry_price": entry_px[t]}
+            cur = {"entry_bar": t, "side": 1 if qty[t] > 0 else -1, "qty": abs(qty[t]), "entry_price": entry_px[t]}
+            if on_close:
+                close(t)
+                cur = None
     cols = ["entry_bar", "exit_bar", "side", "qty", "entry_price", "exit_price", "reason", "pnl"]
     df = pd.DataFrame(rows, columns=cols).astype({"entry_bar": np.int64, "exit_bar": np.int64, "side": np.int64,
                                                    "qty": float, "entry_price": float, "exit_price": float,
@@ -337,10 +439,13 @@ class Result:
 @dataclass
 class Step:
     """One live bar: the broker's columns, the orders to send now (for the next
-    bar), and the fills the backtest makes on this bar."""
+    bar), the fills the backtest makes on this bar, and the market-on-close
+    order this bar's close needed (``exit_on_close`` is decided from the clock
+    and earlier bars only, so a live trader can compute it before the close)."""
     values: dict
     intents: list
     expected_fills: list
+    on_close: list
 
     def __getitem__(self, k):
         return self.values[k]
@@ -348,35 +453,44 @@ class Step:
 
 def intents(v: dict) -> list:
     """Orders to have working at the broker from the next bar, from one bar's columns."""
+    side = int(v["next_entry"])
+    if side and math.isnan(v["entry_limit"]):
+        return [{"type": "market", "side": side, "reason": "entry"}]
     out = []
-    if v["next_entry"] != 0.0:
-        out.append({"type": "market", "side": int(v["next_entry"]), "reason": "entry"})
-    elif v["next_exit"] == 1.0:
+    if side:  # a resting limit entry: it can fill only while flat
+        out.append({"type": "limit", "side": side, "price": v["entry_limit"], "reason": "entry"})
+    if v["next_exit"] == 1.0:
         out.append({"type": "market", "side": -1 if v["position"] > 0 else 1, "reason": "exit"})
     elif v["position"] != 0.0:
-        side = -1 if v["position"] > 0 else 1
+        close_side = -1 if v["position"] > 0 else 1
         for kind in ("stop", "target"):
             if not math.isnan(v[kind]):
-                out.append({"type": "stop" if kind == "stop" else "limit", "side": side, "price": v[kind],
+                out.append({"type": "stop" if kind == "stop" else "limit", "side": close_side, "price": v[kind],
                             "qty": abs(v["position"]), "reason": kind})
     return out
 
 
+def on_close(v: dict) -> list:
+    """The market-on-close order for this bar's close: flatten any position."""
+    return [{"type": "market_on_close", "reason": "close"}] if v["on_close"] == 1.0 else []
+
+
 def fills(v: dict) -> list:
-    """The fills on this bar, as the backtest makes them."""
-    out = []
+    """The fills on this bar, as the backtest makes them, in order."""
+    exit_ = []
     if not math.isnan(v["exit_price"]):
-        out.append({"kind": EXIT_REASONS.get(v["exit_reason"], "?"), "price": v["exit_price"], "pnl": v["trade_pnl"]})
+        exit_ = [{"kind": EXIT_REASONS.get(v["exit_reason"], "?"), "price": v["exit_price"], "pnl": v["trade_pnl"]}]
+    entry = []
     if not math.isnan(v["entry_price"]):
-        out.append({"kind": "entry", "price": v["entry_price"], "qty": v["position"]})
-    return out
+        entry = [{"kind": "entry", "price": v["entry_price"], "qty": v["entry_qty"]}]
+    return entry + exit_ if v["exit_reason"] == engine_py.CLOSE else exit_ + entry
 
 
 class LiveStrategy(LiveSignal):
     def update(self, *values, **named) -> Step:
         """Feed one finished bar; returns a ``Step``."""
         v = super().update(*values, **named)
-        return Step(v, intents(v), fills(v))
+        return Step(v, intents(v), fills(v), on_close(v))
 
     def warmup(self, data=None, **cols) -> Result:
         """Feed history bar by bar; returns the same ``Result`` a backtest would."""

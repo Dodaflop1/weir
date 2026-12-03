@@ -19,9 +19,11 @@ orders become active the bar after they are placed, gaps fill at the open,
 and when a bar touches both stop and target the path is assumed to go to
 whichever extreme is nearer the open first.
 
-Pieces Weir cannot express yet (calendar logic, and arrays of past trades)
-run in small Python loops and are marked as such. Recursive state such as
-EWO's oversold latch is a Weir `scan`. The hand-written simulators these
+The one piece Weir cannot express yet (ATR Trend's arrays of past trends)
+runs in a small Python loop and is marked as such. Recursive state such as
+EWO's oversold latch is a Weir `scan`; TASC's calendar rules (Monday's first
+bar, Friday's close) are Weir session rules, and its orders a resting limit
+entry, a break-even target and a market-on-close exit. The hand-written simulators these
 strategies used before the order layer existed are kept in
 `reference_sims.py`, as test oracles.
 """
@@ -39,8 +41,8 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 from weir import (Costs, Orders, Price, Ratio, Time, Volume, contracts, ema, ffill, fillna, from_entry,  # noqa: E402
-                  lag, local_date, maximum, notional, percent_of_equity, rolling_max, rolling_mean, rolling_sum, scan,
-                  signal, strategy, weekday, where)
+                  lag, limit, maximum, notional, percent_of_equity, rolling_max, rolling_mean, rolling_sum, scan,
+                  session_close, session_open, signal, strategy, weekday, where)
 from weir.research import random_entry_control  # noqa: E402
 
 NAN = float("nan")
@@ -260,60 +262,33 @@ def run_momentum(df, **kw):
 
 # =============================================================================
 # 4. TASC 2026.03 One Percent A Week (PineCodersTASC) - TQQQ
-#    The calendar is a Weir signal (#3); the orders still run in a Python loop
-#    until resting limits and session closes land (#3 phase 3, #14 phase 5)
+#    Sessions are read from the clock (#3): the Friday exit fires on the bar
+#    that ends at 16:00 New York time, never by peeking at the next row
 # =============================================================================
-@signal
-def tasc_calendar(t: Time) -> {"first": Ratio, "weekday": Ratio}:
-    """1 on the first bar of each New York day (and on the very first bar), and
-    the New York weekday (0 = Monday)."""
-    ny = "America/New_York"
-    d = local_date(t, ny)
-    return {"first": fillna(where(d != lag(d, 1), 1.0, 0.0), 1.0), "weekday": weekday(t, ny)}
+NY = "America/New_York"
+
+
+def tasc_strategy(*, slip=0.0, capital=1_000.0, bar="1h"):
+    """Every Monday at the first bar of the session, a limit buy at 1% below that
+    bar's open, resting until it fills (or next Monday's replaces it); 10% of
+    equity. The profit target, 1% above the fill, is placed at the first bar of
+    the next session. If price trades 0.5% below the fill, the target drops to
+    the fill price (break-even) for the rest of the trade. Flat at Friday's
+    close, at the close: a market-on-close exit, on the bar that ends at 16:00."""
+    @strategy(size=percent_of_equity(10), costs=Costs(slippage=slip), capital=capital)
+    def tasc_trades(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
+        first = session_open(t, "09:30", NY)
+        monday = first & (weekday(t, NY) == 0.0)
+        friday_close = session_close(t, "16:00", NY, bar=bar) & (weekday(t, NY) == 4.0)
+        return Orders(entry=where(monday, 1.0, 0.0), entry_type=limit(open * 0.99),
+                      target=from_entry(where(first, 0.01, NAN)), breakeven=from_entry(-0.005),
+                      exit_on_close=friday_close)
+
+    return tasc_trades
 
 
 def run_tasc(df, *, slip=0.0, capital=1_000.0):
-    o, h, l, cl = (df[k].to_numpy(dtype=float) for k in ("open", "high", "low", "close"))
-    cal = tasc_calendar.backtest(df)
-    first, dow = cal["first"].to_numpy() == 1.0, cal["weekday"].to_numpy()
-    # Python: "the last bar of the day" means the *next* bar starts a new day. That reads
-    # the future, so Weir rejects it; its clock-based form (bar end >= session close) is #3 phase 3.
-    day = df.index.tz_convert("America/New_York").normalize()
-    last = np.r_[day[1:] != day[:-1], True]
-    n = len(cl)
-    cash, qty, avg, eq, trades = capital, 0.0, NAN, np.empty(n), []
-    entry_limit = None          # resting limit buy
-    exit_limit = None           # resting limit sell (profit target or break-even)
-    send_pt = be_sent = False
-    for i in range(n):
-        # --- intrabar fills (orders placed on earlier bars) ---
-        filled_now = False
-        if qty == 0 and entry_limit is not None and l[i] <= entry_limit:
-            px = min(o[i], entry_limit) + slip
-            qty, avg, entry_limit, filled_now = 0.10 * cash / px, px, None, True
-            entry_cash = cash
-        elif qty and exit_limit is not None and h[i] >= exit_limit:
-            px = max(o[i], exit_limit) - slip
-            cash += qty * (px - avg)
-            trades.append(cash - entry_cash)
-            qty, avg, exit_limit = 0.0, NAN, None
-            filled_now = True
-        # --- bar-close logic, in the script's order ---
-        if dow[i] == 0 and first[i]:                       # Monday, first regular bar
-            entry_limit = o[i] * 0.99
-        if qty and filled_now:
-            send_pt, be_sent = True, False
-        if send_pt and first[i] and not be_sent and qty:
-            exit_limit, send_pt = avg * 1.01, False
-        if qty and l[i] < avg * 0.995 and not be_sent:
-            exit_limit, be_sent = avg, True
-        if dow[i] == 4 and qty and last[i]:                # Friday close: flat immediately
-            px = cl[i] - slip
-            cash += qty * (px - avg)
-            trades.append(cash - entry_cash)
-            qty, avg, exit_limit = 0.0, NAN, None
-        eq[i] = cash + (qty * (cl[i] - avg) if qty else 0.0)
-    return pd.Series(eq, index=df.index), np.array(trades), capital
+    return result(tasc_strategy(slip=slip, capital=capital).backtest(df))
 
 
 # =============================================================================

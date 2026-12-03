@@ -152,6 +152,29 @@ Back-fill copies the *next* valid value backwards in time. Use `ffill(x)`
 
 A centred rolling window uses n/2 future ticks. Weir windows always end at the
 current tick.""",
+    "W0105": """Lookahead bias: reading the next row's date or time.
+
+"The last bar of the day is the one where the next row starts a new day" is
+the usual way to find a session's last bar in pandas (`date.shift(-1) !=
+date`). It reads the next row, which live trading never has: when the last
+bar closes you do not know yet that no bar follows today. Ask the clock
+instead, which knows when the session ends:
+
+    session_close(t, "16:00", "America/New_York", bar="1h")
+
+is true on the first bar of each day whose end (its start plus the bar
+length) reaches 16:00, so it is known when that bar opens. Its counterpart
+`session_open(t, "09:30", tz)` marks the first bar at or after the open. A
+day that closes early has no bar reaching 16:00, so its session close does
+not fire: Weir has no exchange calendar, and will not infer one from the
+data's future.""",
+    "W0106": """Lookahead bias: a market-on-close exit decided from the bar's own data.
+
+`Orders(exit_on_close=...)` fills at this bar's close, so the order has to
+reach the broker before the close, when the bar's high, low and close are not
+known yet. The rule may read the timestamp and calendar fields (`session_close`,
+`weekday`, ...), this bar's open, and anything from earlier bars (`lag(x, 1)`).
+To act on the close itself, use `exit=`, which fills at the next open.""",
     "W0201": """Unit mismatch in addition, subtraction or min/max.
 
 Only quantities with the same unit can be added. A price plus a volume has no
@@ -230,8 +253,10 @@ Ratio or Bool), so the compiler can check how the inputs are combined.""",
 
 A `@strategy` takes `open`, `high`, `low` and `close` inputs (all `Price`) and
 returns `Orders(...)`. `entry` is a ratio (+1 long, -1 short, 0 nothing), `exit`
-is a condition, and `stop` / `target` are prices or `from_entry(r)` with a
-ratio `r`. `risk()` sizing needs a stop.""",
+is a condition, and `stop` / `target` / `breakeven` are prices or
+`from_entry(r)` with a ratio `r`. `risk()` sizing needs a stop. `entry_type` is
+"market" or `limit(price)`; limit entries and `exit_on_close` need
+`when_in_position="ignore"` (with "reverse" a bar could hold two exits).""",
 }
 
 

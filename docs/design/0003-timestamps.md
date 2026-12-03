@@ -1,6 +1,12 @@
 # Design: timestamps, time windows and calendar rules (#3)
 
-Status: **approved**. Phase 1 (the `Time` type, validation and calendar fields) and phase 2 (time windows and `ema(halflife=)`) are implemented; phase 3 is next.
+Status: **implemented**. Phase 1 (the `Time` type, validation and calendar fields), phase 2 (time windows and `ema(halflife=)`) and phase 3 (sessions, with #14 phase 5) are on `main`.
+
+Implementation notes from phase 3:
+- `session_open(t, at, tz)` and `session_close(t, at, tz, bar=)` are compositions of existing nodes, so the engines needed no new kernel: a new hidden calendar field, `time_of_day` (wall-clock microseconds since local midnight), plus `local_date`, `lag`, comparisons and logic. Each is true on the first bar of the local day that reaches the time (the bar's start for the open, its start plus `bar` for the close).
+- On regular-hours data, `session_close` equals "the next row starts a new day" except on early-close days, where no bar reaches the close time and nothing fires (no exchange calendar, section 7).
+- W0105 fires for a negative lag, `shift(-k)`, `lead` or `x[+k]` on an expression built only from the timestamp and calendar fields. Mixed with price data, the same is still W0101.
+- Market-on-close exits added a second lookahead check, W0106: `exit_on_close` may read the clock, the bar's open and earlier bars, but not the bar's high, low, close or other inputs.
 
 ## 1. Problem
 
