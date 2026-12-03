@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import unittest
+import warnings
 from fractions import Fraction
 
 import numpy as np
@@ -17,6 +18,7 @@ from weir import engine_rust
 
 CENT = Price(tick="0.01")
 NICKEL = Price(tick=0.05)
+HUGE = Price(tick=Fraction(1, 10**30))  # out of range: W0210
 LIMIT = 2**53
 ENGINES = ["python", "rust"] if engine_rust.available() else ["python"]
 
@@ -163,25 +165,29 @@ class ExactPrices(unittest.TestCase):
         self.assertEqual(ticked.live(engine="rust").update(0.0), -0.01)
 
     def test_conversions_at_float_precision_boundaries(self):
-        # Exercise double rounding, very wide tick ratios, subnormal output,
-        # and infinity when a valid tick count exceeds the price range of f64.
-        for tick, values in [
-            (Fraction(17, 10), [0, 2337344715585246, -2337344715585246]),
-            (Fraction(10**65 + 1, 10**65 + 3), [0, 1, -1, LIMIT // 3]),
-            (Fraction(1, 2**1074), [0, 1, -1, 5, -5]),
-            (Fraction(10**308, 1), [0, 1, -1]),
+        # Exercise double rounding, tick components at the 2^53 limit, tick-to-price
+        # products beyond 2^53 (rounded once), and retick scales whose numerator or
+        # denominator exceeds 2^53 (the engine's 256-bit path), including an
+        # integer scale beyond i64.
+        near_one = Fraction(LIMIT // 2 - 3, LIMIT // 2 - 5)
+        for tick, coarse, values in [
+            (Fraction(17, 10), near_one, [0, 2337344715585246, -2337344715585246]),
+            (Fraction(LIMIT // 2 - 1, LIMIT // 2 - 47), Fraction(LIMIT - 3, LIMIT // 2 - 5), [0, 1, -1, LIMIT // 3]),
+            (Fraction(1, LIMIT), Fraction(3, LIMIT - 1), [0, 1, -1, 5, -5, LIMIT // 7]),
+            (Fraction(LIMIT, 1), Fraction(LIMIT - 1, 3), [0, 1, -1]),
         ]:
             P = Price(tick=tick)
-            coarse = tick * Fraction(2 * 10**65 + 1, 10**65)
 
             @signal
             def converted(x: P):
                 return {"doubled": x * 2, "rounded": retick(x, coarse, rounding="nearest"),
+                        "finest": retick(x, Fraction(1, LIMIT), rounding="nearest"),
                         "from_float": retick(as_float(x), tick, rounding="nearest")}
 
             data = [float(v * tick) for v in values]
-            reference = converted.backtest(x=data, engine="python")
-            with self.subTest(tick=tick):
+            with self.subTest(tick=tick), warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)  # some results overflow ±2^53 ticks on purpose
+                reference = converted.backtest(x=data, engine="python")
                 assert_exact(converted.backtest(x=data), reference)
                 live = converted.live()
                 assert_exact(pd.DataFrame(live.update(x) for x in data), reference)
@@ -262,7 +268,7 @@ class TickOverflow(unittest.TestCase):
             ("irsum", lambda x: rolling_sum(x, 2), [LIMIT, 1, -LIMIT, -1, 2],
              [np.nan, np.nan, -LIMIT+1, np.nan, 1], 2),
             ("retick", lambda x: retick(x, 0.5), [LIMIT//2, LIMIT//2+1], [LIMIT//2, np.nan], 1),
-            ("wide multiplier", lambda x: retick(x, Fraction(1, 10**65)), [0, 1, -1], [0, np.nan, np.nan], 2),
+            ("large multiplier", lambda x: retick(x, Fraction(1, LIMIT)), [0, 2, -2], [0, np.nan, np.nan], 2),
         ]:
             @signal
             def run(x: P):
@@ -320,6 +326,41 @@ class TickDiagnostics(unittest.TestCase):
         loc = diagnostic.loc
         self.assertEqual(source[loc.lineno-first_line][loc.col:loc.end_col], span)
         self.assertIn(hint, " ".join(diagnostic.help))
+
+    def test_tick_size_beyond_2_pow_53(self):
+        # W0210: the engines need a tick's numerator and denominator within 2^53
+        def as_input(x: HUGE):
+            return x
+
+        def as_return(x: Price) -> HUGE:
+            return x
+
+        def as_named_output(x: CENT) -> {"value": HUGE}:
+            return {"value": x}
+
+        def retick_target(x: CENT):
+            return retick(x, Fraction(1, LIMIT + 1), rounding="nearest")
+
+        def scan_unit(x: Price):
+            return scan(0, lambda prev: prev, unit=HUGE)
+
+        for f, span in [(as_input, "x: HUGE"), (as_return, "HUGE"), (as_named_output, '{"value": HUGE}'),
+                        (retick_target, 'retick(x, Fraction(1, LIMIT + 1), rounding="nearest")'),
+                        (scan_unit, "scan(0, lambda prev: prev, unit=HUGE)")]:
+            with self.subTest(case=f.__name__):
+                self.check_diagnostic(f, "W0210", "at most 2^53", span)
+
+        # the limit itself is fine, in both directions
+        for tick in (Fraction(1, LIMIT), Fraction(LIMIT, 1), Fraction(LIMIT - 1, LIMIT)):
+            P = Price(tick=tick)
+
+            @signal
+            def ok(x: P):
+                return x
+
+            self.assertEqual(ok.backtest(x=[float(tick)])[0], float(tick))
+        with self.assertRaisesRegex(ValueError, r"tick 1e-30 for `close` is out of range"):
+            round_to_tick(pd.DataFrame({"close": [1.0]}), {"close": Fraction(1, 10**30)})
 
     def test_mixed_ticks(self):
         def add(x: CENT, y: NICKEL):

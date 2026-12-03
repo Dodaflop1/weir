@@ -1,6 +1,12 @@
 # Throwaway prototype for docs/design/0001-jit.md (LUC-16, GitHub #1).
 # Not a workspace member and not a dependency of the engine: CI never builds it.
 #   cd engine/experiments/jit && cargo run --release
+#
+# It reaches into the engine's internals (kernels, the IR parser), which became
+# private when the engine turned into the `weir-signals` crate (LUC-26, design
+# 0006 D8). It builds against the engine as of commit c1f214e, the last with
+# them public, e.g. from a worktree: `git worktree add /tmp/weir-c1f214e c1f214e`,
+# then run it from /tmp/weir-c1f214e/engine/experiments/jit.
 [package]
 name = "weir-jit-experiment"
 version = "0.0.0"

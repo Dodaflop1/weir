@@ -175,26 +175,35 @@ class Signals(unittest.TestCase):
             session.backtest(close=close)
 
     def test_a_tick_back_in_time_is_rejected_without_touching_state(self):
+        # The engine checks before any kernel runs (0006 D5). `gap` reads only
+        # its single output, so both the one-output and all-outputs paths run.
         t, close = self.data(T=120, seed=3)
-        ref = session.backtest(t=t, close=close).to_numpy()
-        for engine in ENGINES:
-            live = session.live(engine=engine)
-            rows = []
-            for i, (a, b) in enumerate(zip(t, close)):
-                if i == 60:
-                    with self.assertRaises(ValueError):
-                        live.update(t=t[40], close=999.0)
-                rows.append(live.update(t=a, close=b))
-            with self.subTest(engine=engine):
-                self.assertTrue(same(pd.DataFrame(rows).to_numpy(), ref))
-            warm = session.live(engine=engine)
-            warm.warmup(t=t[:60], close=close[:60])
-            with self.assertRaises(ValueError):
-                warm.warmup(t=t[30:40], close=close[30:40])
-            with self.assertRaises(ValueError):
-                warm.update(t=t[10], close=1.0)
-            tail = [warm.update(t=a, close=b) for a, b in zip(t[60:], close[60:])]
-            self.assertTrue(same(pd.DataFrame(tail).to_numpy(), ref[60:]))
+
+        @signal
+        def gap(t: Time, close: Price) -> Price:
+            return weir.rolling_mean(close, "2h") + ema(close, 5)
+
+        for sig in (session, gap):
+            ref = np.asarray(sig.backtest(t=t, close=close))
+            for engine in ENGINES:
+                live = sig.live(engine=engine)
+                rows = []
+                for i, (a, b) in enumerate(zip(t, close)):
+                    if i == 60:
+                        with self.assertRaisesRegex(ValueError, "timestamp `t` went backwards"):
+                            live.update(t=t[40], close=999.0)
+                    rows.append(live.update(t=a, close=b))
+                with self.subTest(sig=sig.name, engine=engine):
+                    self.assertTrue(same(pd.DataFrame(rows).to_numpy().ravel(), ref.ravel()))
+                warm = sig.live(engine=engine)
+                warm.warmup(t=t[:60], close=close[:60])
+                with self.assertRaisesRegex(ValueError, "timestamp `t` went backwards"):
+                    warm.warmup(t=t[30:40], close=close[30:40])
+                with self.assertRaises(ValueError):
+                    warm.update(t=t[10], close=1.0)
+                tail = [warm.update(t=a, close=b) for a, b in zip(t[60:], close[60:])]
+                with self.subTest(sig=sig.name, engine=engine, warm=True):
+                    self.assertTrue(same(pd.DataFrame(tail).to_numpy().ravel(), ref[60:].ravel()))
 
     def test_strategies_take_timestamps(self):
         @strategy(size=units(1))

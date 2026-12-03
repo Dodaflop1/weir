@@ -17,10 +17,10 @@ from __future__ import annotations
 import math
 import operator
 from collections import deque
-from fractions import Fraction
 
 import numpy as np
 
+from . import clock
 from .ticks import MAX_TICKS, NEAREST_TIES_UP, price_to_ticks, ticks_to_price, warn_overflow
 
 NAN = float("nan")
@@ -943,15 +943,8 @@ class Broker:
             return weight * (px - self.avg)
         delta = int(px) - int(self.avg)
         p, denom = self.tick
-        if max(p, denom) <= MAX_TICKS:
-            return (weight * (delta * p)) / denom
-        # Very wide fractions may not fit as individual floats.
-        if math.isfinite(weight):
-            try:
-                return float(Fraction(weight) * delta * p / denom)
-            except OverflowError:
-                return math.inf if (weight > 0) == (delta > 0) else -math.inf
-        return weight * self._price(delta)
+        # p and denom are at most 2^53 (W0210): round the integer product once, as the Rust broker does
+        return (weight * (delta * p)) / denom
 
     def _comm(self, q, px):
         a = abs(q)
@@ -1187,12 +1180,26 @@ class PyProgram:
 
 
 class PyStream:
-    """Row schedule: every node runs once per tick."""
+    """Row schedule: every node runs once per tick.
+
+    Like the Rust engine's stream, it rejects a tick whose timestamp is NaN or
+    older than the last one, before any node runs, so the tick changes nothing."""
 
     def __init__(self, ir):
         self.ir = ir
         self.overflow = _Overflow() if ir.ticked else None
         self.rows = _Rows(ir.nodes, self.overflow)
+        self._times = [(i, name) for i, (name, ty) in enumerate(ir.inputs) if ty.is_time]
+        self._last = [-math.inf] * len(self._times)
+
+    def _accept(self, inputs) -> None:
+        for (i, name), last in zip(self._times, self._last):
+            got = float(inputs[i])
+            if math.isnan(got):
+                raise clock.time_nan_error(name, None)
+            if got < last:
+                raise clock.time_error(name, None, last, got)
+        self._last = [float(inputs[i]) for i, _ in self._times]
 
     @property
     def overflowed(self):
@@ -1206,16 +1213,27 @@ class PyStream:
 
     def update(self, inputs) -> float:
         """One tick; the first output (the only one for most signals)."""
+        self._accept(inputs)
         return self._run(inputs)[self.ir.outputs[0]]
 
     def update_all(self, inputs) -> list:
+        self._accept(inputs)
         vals = self._run(inputs)
         return [vals[o] for o in self.ir.outputs]
 
     def feed(self, columns: list[np.ndarray]) -> np.ndarray:
-        """Ticks through the row schedule; returns (n_outputs, T)."""
+        """Ticks through the row schedule; returns (n_outputs, T). The timestamps
+        are all checked first, so a rejected history changes nothing."""
         T = len(columns[0]) if columns else 0
+        for (i, name), last in zip(self._times, self._last):
+            us = np.asarray(columns[i], dtype=np.float64)
+            if np.isnan(us).any():
+                raise clock.time_nan_error(name, int(np.argmax(np.isnan(us))))
+            clock.check_order(us, name, after=last if last > -math.inf else None)
         out = np.empty((len(self.ir.outputs), T))
         for t in range(T):
-            out[:, t] = self.update_all([c[t] for c in columns])
+            vals = self._run([c[t] for c in columns])
+            out[:, t] = [vals[o] for o in self.ir.outputs]
+        if T:
+            self._last = [float(columns[i][-1]) for i, _ in self._times]
         return out

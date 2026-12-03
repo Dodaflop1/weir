@@ -277,7 +277,8 @@ impl Broker {
         true
     }
 
-    /// One bar. `a` holds the args in order; the outputs land in `self.out`.
+    /// One bar without fixed-point overflow tracking (tests only).
+    #[cfg(test)]
     pub fn step(&mut self, a: &[f64; N_ARGS]) {
         self.step_with_overflow(a, &mut Overflow::default(), 0);
     }

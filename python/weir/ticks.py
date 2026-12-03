@@ -10,7 +10,7 @@ from fractions import Fraction
 import numpy as np
 
 from . import frames
-from .units import Price, tick_text
+from .units import MAX_TICK_PART, Price, tick_fits, tick_text
 
 MAX_TICKS = 2**53
 NEAREST_TIES_UP = 0  # p2t IR rounding mode
@@ -23,21 +23,13 @@ def warn_overflow(count: int, first_row: int | None) -> None:
 
 
 def _scale_scalar(value: float, p: int, q: int) -> float:
-    if max(p, q) <= MAX_TICKS:
-        return (value * q) / p
-    try:
-        return float(Fraction(value) * q / p)
-    except OverflowError:
-        return math.copysign(math.inf, value)
+    # p and q are at most 2^53 (W0210), so both are exact as floats.
+    return (value * q) / p
 
 
 def _scaled(values: np.ndarray, tick: Fraction) -> np.ndarray:
     with np.errstate(over="ignore", invalid="ignore"):
-        p, q = tick.numerator, tick.denominator
-        if max(p, q) <= MAX_TICKS:
-            return (values * q) / p
-    # Large fraction components cannot both be represented exactly as floats.
-    return np.array([_scale_scalar(float(x), p, q) if math.isfinite(x) else x for x in values])
+        return (values * tick.denominator) / tick.numerator
 
 
 def tick_counts(values: np.ndarray, tick: Fraction, name: str, *, start: int = 0) -> np.ndarray:
@@ -120,6 +112,11 @@ def round_to_tick(data, ticks):
     `ticks` maps column names to tick sizes. Accepts the same frame types and
     column dictionaries as a signal backtest.
     """
+    for name, tick in ticks.items():
+        tick = Price(tick=tick).tick
+        if not tick_fits(tick):
+            raise ValueError(f"tick {tick_text(tick)} for `{name}` is out of range: its numerator and "
+                             f"denominator must be at most 2^53 ({MAX_TICK_PART})")
     kind = frames.frame_kind(data)
     if kind == frames.POLARS:
         pl = sys.modules["polars"]

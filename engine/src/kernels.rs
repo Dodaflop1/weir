@@ -9,11 +9,6 @@
 
 use std::collections::VecDeque;
 
-use num_bigint::BigInt;
-use num_integer::Integer;
-use num_rational::BigRational;
-use num_traits::{Signed, ToPrimitive};
-
 pub const NAN: f64 = f64::NAN;
 
 // ---------------------------------------------------------------- stateless
@@ -190,36 +185,30 @@ impl Overflow {
     }
 }
 
-/// Positive exact scale, with a fast path for ordinary tick sizes.
-#[derive(Clone, Debug)]
-pub enum TickScale {
-    Small { p: i64, q: i64 },
-    Exact(BigRational),
+/// A positive tick size `p / q` with `p, q <= 2^53`. The IR parser rejects
+/// larger components, as the Python compiler does (W0210), so every
+/// conversion runs in fixed-size integers and never allocates.
+#[derive(Clone, Copy, Debug)]
+pub struct TickScale {
+    p: i64,
+    q: i64,
 }
 
 impl TickScale {
-    pub(crate) fn new(ratio: BigRational) -> Self {
-        let small = |n: &BigInt| n.to_i64().filter(|&n| n <= MAX_TICKS);
-        match (small(ratio.numer()), small(ratio.denom())) {
-            (Some(p), Some(q)) => Self::Small { p, q },
-            _ => Self::Exact(ratio),
-        }
+    /// `None` unless `0 < p, q <= 2^53`.
+    pub(crate) fn new(p: i64, q: i64) -> Option<Self> {
+        let ok = |n: i64| (1..=MAX_TICKS).contains(&n);
+        (ok(p) && ok(q)).then_some(Self { p, q })
     }
 
     pub(crate) fn ticks_to_price(&self, ticks: i64) -> f64 {
-        match self {
-            Self::Small { p, q } => {
-                let numerator = i128::from(ticks) * i128::from(*p);
-                if (-i128::from(MAX_TICKS)..=i128::from(MAX_TICKS)).contains(&numerator) {
-                    return numerator as f64 / *q as f64;
-                }
-                // Round once, even when the integer product cannot fit in an f64.
-                BigRational::new_raw(numerator.into(), (*q).into()).to_f64().unwrap()
-            }
-            Self::Exact(scale) => {
-                BigRational::new_raw(scale.numer() * ticks, scale.denom().clone()).to_f64().unwrap()
-            }
+        let numerator = i128::from(ticks) * i128::from(self.p);
+        if (-i128::from(MAX_TICKS)..=i128::from(MAX_TICKS)).contains(&numerator) {
+            return numerator as f64 / self.q as f64;
         }
+        // Round once, even when the integer product cannot fit in an f64.
+        let magnitude = ratio_to_f64(numerator.unsigned_abs(), self.q as u128);
+        if numerator < 0 { -magnitude } else { magnitude }
     }
 
     pub(crate) fn price_to_ticks(&self, price: f64, overflow: &mut Overflow, row: usize) -> f64 {
@@ -229,11 +218,8 @@ impl TickScale {
         if !price.is_finite() {
             return overflow.record(row);
         }
-        let scaled = match self {
-            // Keep the two roundings, in this order, as in ticks._scale_scalar.
-            Self::Small { p, q } => (price * *q as f64) / *p as f64,
-            Self::Exact(scale) => (BigRational::from_float(price).unwrap() / scale).to_f64().unwrap(),
-        };
+        // Keep the two roundings, in this order, as in ticks._scale_scalar.
+        let scaled = (price * self.q as f64) / self.p as f64;
         if scaled.abs() > MAX_TICKS as f64 {
             return overflow.record(row);
         }
@@ -242,35 +228,111 @@ impl TickScale {
         overflow.checked(ticks, row)
     }
 
+    /// `weight * (delta ticks as a price)`, rounding the integer product
+    /// `delta * p` once to f64, as the Python broker's `_money_move`.
     pub(crate) fn money_move(&self, weight: f64, delta: i64) -> f64 {
-        match self {
-            Self::Small { p, q } => (weight * (i128::from(delta) * i128::from(*p)) as f64) / *q as f64,
-            Self::Exact(scale) => match BigRational::from_float(weight) {
-                Some(weight) => (weight * BigInt::from(delta) * scale).to_f64().unwrap(),
-                None => weight * self.ticks_to_price(delta),
-            },
-        }
+        (weight * (i128::from(delta) * i128::from(self.p)) as f64) / self.q as f64
+    }
+}
+
+/// The scale of a `retick` from one tick size to another: `source / target`,
+/// in lowest terms. Both ticks have components of at most 2^53, so the scale's
+/// components fit in 106 bits.
+#[derive(Clone, Copy, Debug)]
+pub struct Retick {
+    num: u128,
+    den: u128,
+}
+
+impl Retick {
+    pub(crate) fn new(source: TickScale, target: TickScale) -> Self {
+        let num = source.p as u128 * target.q as u128;
+        let den = source.q as u128 * target.p as u128;
+        let g = gcd(num, den);
+        Self { num: num / g, den: den / g }
     }
 
-    fn retick(&self, ticks: i64, overflow: &mut Overflow, row: usize) -> f64 {
-        match self {
-            Self::Small { p, q } => {
-                let numerator = i128::from(ticks) * i128::from(*p);
-                let divisor = i128::from(*q);
-                let whole = numerator.div_euclid(divisor);
-                let remainder = numerator.rem_euclid(divisor);
-                overflow.checked(whole + i128::from(remainder * 2 >= divisor), row)
-            }
-            Self::Exact(scale) => {
-                let (whole, rem) = (scale.numer() * ticks).div_mod_floor(scale.denom());
-                let rounded: BigInt = if (rem << 1) >= *scale.denom() { whole + 1 } else { whole };
-                match rounded.to_i128() {
-                    Some(value) => overflow.checked(value, row),
-                    None => overflow.record(row),
-                }
-            }
+    /// Nearest tick of the target size, ties up, as `ticks.price_to_ticks`.
+    fn apply(&self, ticks: i64, overflow: &mut Overflow, row: usize) -> f64 {
+        let (num, den) = (self.num, self.den);
+        let (q, r) = if num <= MAX_TICKS as u128 && den <= MAX_TICKS as u128 {
+            // ordinary tick sizes: the product fits in 117 bits
+            let x = u128::from(ticks.unsigned_abs()) * num;
+            (Some(x / den), x % den)
+        } else {
+            let (hi, lo) = mul_wide(u128::from(ticks.unsigned_abs()), num);
+            div_wide(hi, lo, den)
+        };
+        // floor division of a signed numerator, then round half up
+        let Some(q) = q.and_then(|q| i128::try_from(q).ok()) else {
+            return overflow.record(row);
+        };
+        let (whole, rem) = if ticks >= 0 || r == 0 { (if ticks >= 0 { q } else { -q }, r) } else { (-q - 1, den - r) };
+        overflow.checked(whole + i128::from(rem * 2 >= den), row)
+    }
+}
+
+fn gcd(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// The full 256-bit product `a * b`, as `(high, low)` halves.
+fn mul_wide(a: u128, b: u128) -> (u128, u128) {
+    const LO: u128 = u64::MAX as u128;
+    let (a1, a0, b1, b0) = (a >> 64, a & LO, b >> 64, b & LO);
+    let (p00, p01, p10, p11) = (a0 * b0, a0 * b1, a1 * b0, a1 * b1);
+    let mid = (p00 >> 64) + (p01 & LO) + (p10 & LO);
+    let lo = (p00 & LO) | (mid << 64);
+    let hi = p11 + (p01 >> 64) + (p10 >> 64) + (mid >> 64);
+    (hi, lo)
+}
+
+/// `(high * 2^128 + low) / d` and its remainder, for `0 < d < 2^127`. The
+/// quotient is `None` when it does not fit in a `u128`. Long division one bit
+/// at a time: only exotic tick pairs take this path.
+fn div_wide(hi: u128, lo: u128, d: u128) -> (Option<u128>, u128) {
+    let (mut q_hi, mut q_lo, mut r) = (0u128, 0u128, 0u128);
+    for i in (0..256).rev() {
+        let bit = if i >= 128 { (hi >> (i - 128)) & 1 } else { (lo >> i) & 1 };
+        r = (r << 1) | bit; // r < d < 2^127, so this cannot overflow
+        if r >= d {
+            r -= d;
+            if i >= 128 { q_hi |= 1 << (i - 128) } else { q_lo |= 1 << i }
         }
     }
+    ((q_hi == 0).then_some(q_lo), r)
+}
+
+/// `n / d` rounded once to the nearest `f64` (ties to even), as Python's
+/// `int / int`. Needs `0 < n < 2^120` and `0 < d < 2^64`.
+fn ratio_to_f64(n: u128, d: u128) -> f64 {
+    let (bn, bd) = (128 - n.leading_zeros() as i32, 128 - d.leading_zeros() as i32);
+    // scale so the quotient has 55 or 56 bits: 53 for the mantissa, then a guard bit
+    let s = 55 + bd - bn;
+    let (num, den) = if s >= 0 { (n << s, d) } else { (n, d << -s) };
+    let (mut q, rem) = (num / den, num % den);
+    let mut sticky = rem != 0;
+    let mut e = -s;
+    if q >= 1 << 55 {
+        sticky |= q & 1 != 0;
+        q >>= 1;
+        e += 1;
+    }
+    let guard = (q >> 1) & 1 != 0;
+    sticky |= q & 1 != 0;
+    let mut m = q >> 2;
+    e += 2;
+    if guard && (sticky || m & 1 != 0) {
+        m += 1;
+        if m == 1 << 53 {
+            m >>= 1;
+            e += 1;
+        }
+    }
+    m as f64 * f64::from_bits(((1023 + e) as u64) << 52)
 }
 
 #[derive(Clone, Debug)]
@@ -312,14 +374,15 @@ pub enum Fixed {
     RollSum(IntRollSum),
     TickToPrice(TickScale),
     PriceToTick(TickScale),
-    Retick(TickScale),
+    Retick(Retick),
 }
 
 impl Fixed {
-    pub(crate) fn multiplier(factor: BigInt) -> Self {
-        // Beyond this range the result always overflows, except for zero.
+    /// Multiply by an integer factor. `None` stands for a factor outside `i64`,
+    /// with its sign: beyond `±(2^53 + 1)` every result but zero overflows.
+    pub(crate) fn multiplier(factor: Result<i64, bool>) -> Self {
         let bound = MAX_TICKS + 1;
-        Self::Mul(factor.to_i64().unwrap_or_else(|| if factor.is_negative() { -bound } else { bound }))
+        Self::Mul(factor.unwrap_or_else(|negative| if negative { -bound } else { bound }))
     }
 
     #[inline]
@@ -345,7 +408,7 @@ impl Fixed {
             Self::TickToPrice(scale) => scale.ticks_to_price(x as i64),
             Self::PriceToTick(scale) if x.is_finite() => scale.price_to_ticks(x, overflow, row),
             Self::PriceToTick(_) => overflow.record(row),
-            Self::Retick(scale) => scale.retick(x as i64, overflow, row),
+            Self::Retick(scale) => scale.apply(x as i64, overflow, row),
             Self::RollSum(_) => unreachable!(),
         }
     }
@@ -1232,6 +1295,142 @@ impl Stateful {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Expected values from Python's exact integer and Fraction arithmetic
+    // (`n / d` and `ticks.price_to_ticks`), the reference these must match.
+    const RATIOS: &[(u128, u128, u64)] = &[
+        (9007199254740993, 1, 0x4340000000000000),
+        (9007199254740994, 1, 0x4340000000000001),
+        (18014398509481986, 1, 0x4350000000000000),
+        (18014398509481990, 1, 0x4350000000000002),
+        (27021597764222979, 3, 0x4340000000000000),
+        (81129638414606681695789005144063, 9007199254740992, 0x4340000000000000),
+        (81129638414606681695789005144065, 9007199254740991, 0x4340000000000001),
+        (106974083112389995042327638211319, 7790465965704963, 0x4348645286e51aac),
+        (20683047192077732650677246310428, 8597441182986978, 0x432117fb446ec5fe),
+        (101149279493664572274453689350805, 3091584043411221, 0x435d0f2045f40f4e),
+        (39372731092732920851284980691021, 3637896759855376, 0x434339b3cf8b1adf),
+        (138884731088847797457830988693323, 2597734614266908, 0x4367be2100e5b378),
+        (78403988216229893067171967343220, 7001840183448355, 0x4343e4173e491b74),
+        (94822458681431380255744962158375, 547320699676073, 0x43833c0452be5d41),
+        (137008743271708182609303117497327, 8364642115515851, 0x434d1889fc28df4d),
+        (50908937098934942240456665459443, 5749933921652753, 0x433f7482ec603071),
+        (70071245072854762165349554343035, 1012470682690894, 0x436ebc0ee6dd5e9a),
+        (32028027753526101499928826214886, 2810061888987078, 0x43443f0a05833c1b),
+        (20367571232474391451018823281778, 846868958717903, 0x43555c6fddea1d15),
+        (96687670157685386062026040727325, 5886929324155484, 0x434d2cd3effc44a7),
+        (7351085246266385595699674472804, 7574608370016993, 0x430b953f5e5b2838),
+        (12167983329608702734416396127861, 6346261030488086, 0x431b3f445d9c5e63),
+        (128685524951462766555204514263251, 4980400952021732, 0x4356f2f80ae87796),
+        (131036001404061989861323711806757, 7858852551345249, 0x434d9e4ff41abf50),
+        (97883991858953149444406489603491, 2737053998077451, 0x435fc375901b0d04),
+        (18105436837558653199783253889363, 599300308228460, 0x435ad52d3cd4f19c),
+        (99179045609781165483019896549590, 877227440582528, 0x43791ab2be9caed9),
+        (26575351534415676402232726502976, 5255584251318240, 0x4331f6f1d8dc4bcb),
+        (10782830020416961767416318948206, 4984214801852159, 0x431ebe6377d93d50),
+        (52206374179584257854246015711908, 521908943319905, 0x437636072228a01b),
+        (33590031876411069907173197926416, 4285284033019099, 0x433bd909ed0421fc),
+        (135967053288869531812201655858386, 6951103848861980, 0x43515f8ad67de8ff),
+        (51324563216364942365552321416845, 1467855323866889, 0x435f0e46973f50fe),
+        (10747565847415051304233821163801, 2781522750546503, 0x432b746b5c1f6655),
+        (3806448055765136402813876139261, 7153328778809786, 0x42fe3f673c70f2c6),
+        (32488877404603635630385698356596, 5833928300057609, 0x4333c8ef1b5c25a1),
+        (106499951735886411506598175687119, 4314296793896094, 0x4355ecccd31e4497),
+        (158211822012138495556662331027695, 1806234385478662, 0x437373087bfd17dc),
+        (34322674639021718879945772921310, 1794178597176706, 0x4350fda9c9dcba76),
+        (21845913872329733971391388763451, 2976337351991841, 0x433a1391744bf165),
+        (85007033406212360618222067284038, 996591263033137, 0x4372f09e39d07681),
+        (87110142102441215592679144633482, 7513049350353585, 0x43449892dd85e4a9),
+        (55555253914269432718956574205197, 4155076636759191, 0x4347c02d817b1f10),
+        (49281152562960134329341800480527, 7514591868037685, 0x43374c8595e3fece),
+        (71029929717045561537102291404458, 8874144264706025, 0x433c6fba078ba250),
+        (123536988993471228025555904575297, 5260556037235826, 0x4354db8f960ba602),
+        (134654628219100228433887221747550, 7287100336710481, 0x43506985d1ee6a8f),
+    ];
+    /// ticks, source tick p/q, target tick p/q, then the result (`None`: overflow)
+    type RetickCase = (i64, i64, i64, i64, i64, Option<i64>);
+    const RETICKS: &[RetickCase] = &[
+        (0, 3351372892321415, 5343023492321749, 7550126077384712, 5768015275260470, Some(0)),
+        (-4744700391593748, 1793052275588137, 19635894771916, 1793052275588142, 19635894771921, Some(-4744700391594943)),
+        (4288091348703113, 3424248008896120, 7521457427366190, 4705985347706199, 1812174496554455, Some(751755617760603)),
+        (205, 4800249675776362, 5420257786382714, 6330071258616401, 2454805701453601, Some(70)),
+        (1, 1935301385507129, 8690958437522010, 1935301385507125, 8690958437522009, Some(1)),
+        (0, 8282494693411152, 2137458637617174, 8282494693411148, 2137458637617178, Some(0)),
+        (0, 592760972185933, 5452675500140687, 6580897612723391, 291236002841107, Some(0)),
+        (65, 6536605265823923, 6273911981348350, 6536605265823919, 6273911981348347, Some(65)),
+        (9, 8888496970033659, 1899713577751320, 8888496970033658, 1899713577751321, Some(9)),
+        (-1, 1018238838246924, 4934485571628281, 4425013045501655, 6683059955309893, Some(0)),
+        (-1, 8727203421634556, 5203908113378544, 7603491563504065, 7462743255115331, Some(-2)),
+        (1, 4938115184507428, 7005641108409048, 8789373423886006, 7186546974352100, Some(1)),
+        (1, 3835056166124330, 1180524169463379, 8683741806410474, 4582822414510699, Some(2)),
+        (0, 668098886799637, 3636520377476528, 668098886799637, 3636520377476529, Some(0)),
+        (-4715971746510887, 5909508473167720, 6365678007024882, 5909508473167723, 6365678007024887, Some(-4715971746510888)),
+        (0, 5487986206661074, 5429888545627339, 5430442124926588, 5506616901335640, Some(0)),
+        (-6314029627132724, 6294887128054238, 1650478884173728, 6294887128054233, 1650478884173732, Some(-6314029627132744)),
+        (1, 8845460377196913, 8527061826011709, 5169366092701358, 3083863147367125, Some(1)),
+        (1723469562255867, 6081551989234898, 285011015481400, 3819887421003189, 3183870290155299, None),
+        (0, 3603688972929525, 3586123826531567, 5147640965396847, 1278655501820575, Some(0)),
+        (0, 6228537642724928, 4684921054281407, 6228537642724928, 4684921054281410, Some(0)),
+        (0, 8472215211782680, 8123928203988371, 2330179982576554, 4739131241483540, Some(0)),
+        (997, 2308287769751804, 1149614619420930, 2391837788157431, 5625305993732389, Some(4708)),
+        (0, 7283031290709120, 3454115449385170, 7283031290709121, 3454115449385169, Some(0)),
+        (1, 5114431513511261, 792543954838485, 5114431513511261, 792543954838480, Some(1)),
+        (64, 3469750690292305, 6213398145359540, 367090722429423, 5006979995865735, Some(487)),
+        (-1, 6943848727033913, 5497928454549739, 7341264518726638, 1669385009703230, Some(0)),
+        (144, 8603054235190821, 4318021443106432, 8603054235190819, 4318021443106427, Some(144)),
+        (1, 1052713418277799, 8706068001446784, 3883232315545232, 7952579848159358, Some(0)),
+        (-160, 3304039841497677, 3548094215602605, 1778817526377142, 2326571412844323, Some(-195)),
+        (7434183322136124, 7880873634149624, 6666799170974661, 2816665539444903, 1090812016062739, Some(3403336491423957)),
+        (0, 2490848628324542, 3783219254577265, 7192385164827937, 5294706774537053, Some(0)),
+        (-6469015380094104, 4116564946961413, 8102430844950719, 3707258727950788, 2483420132600242, Some(-2201684695801781)),
+        (0, 8132695809520845, 8627759642118845, 8132695809520846, 8627759642118849, Some(0)),
+        (-1, 6924079851696439, 5340625019073426, 6924079851696444, 5340625019073422, Some(-1)),
+        (-1562340099720305, 5243257074544831, 4503882629983299, 5243257074544832, 4503882629983302, Some(-1562340099720306)),
+        (-57, 8244702126922917, 4747147097181697, 8244702126922920, 4747147097181702, Some(-57)),
+        (-1, 7107453370016575, 7885884883281409, 7107453370016576, 7885884883281406, Some(-1)),
+        (0, 7302566344525784, 786137324397305, 7302566344525779, 786137324397307, Some(0)),
+        (0, 598195121928250, 6992071581362973, 598195121928246, 6992071581362978, Some(0)),
+        (0, 2941879733122343, 6706538610765865, 7524804705532855, 1024561234034188, Some(0)),
+        (1, 6305597058611688, 599207796776031, 6305597058611692, 599207796776034, Some(1)),
+        (1, 538416133219952, 5302476498693040, 7274458987036850, 1126337568081790, Some(0)),
+        (535, 134579374232228, 5789955907218352, 134579374232225, 5789955907218351, Some(535)),
+        (-4592158879695267, 5350522637874314, 2383329059821384, 5561270368778350, 8537387311671057, None),
+        (-983, 8390036707797288, 8006375331289635, 8390036707797290, 8006375331289633, Some(-983)),
+        (1, 2907911607745419, 1057215539954903, 375524355964967, 3819114136296023, Some(28)),
+        (-662, 6727512105766613, 5145094083761797, 6727512105766615, 5145094083761793, Some(-662)),
+        (5386477085297381, 3171516671662416, 8452228171341762, 3171516671662418, 8452228171341760, Some(5386477085297376)),
+        (-74, 7791519502246138, 2544788731471175, 1538084752972795, 8982052049596815, Some(-1323)),
+        (0, 6503836577742707, 3710074244755635, 6503836577742707, 3710074244755631, Some(0)),
+        (910, 6875070654967971, 6524580696740421, 6929832111750426, 7521380067757183, Some(1041)),
+        (27, 8950034480840447, 8599600551134405, 7405000074924895, 5101952027216097, Some(19)),
+        (0, 4904587257399087, 5143521890305468, 4904587257399091, 5143521890305473, Some(0)),
+        (-3900436040068620, 6463268507751201, 4796111768224869, 4038689567596882, 8281968220395049, None),
+        (-1, 6207900030895684, 7821151027981906, 6207900030895683, 7821151027981905, Some(-1)),
+        (-1, 4320391338266704, 3244479036211262, 4320391338266702, 3244479036211262, Some(-1)),
+        (-1, 2041023559592697, 962024854203497, 5996444955483762, 8001468196358159, Some(-3)),
+        (6624950719949158, 4717954816302844, 2113191689081829, 4717954816302845, 2113191689081824, Some(6624950719949141)),
+        (0, 7335665569858858, 4882997437116408, 3922570234721530, 1558159562867741, Some(0)),
+    ];
+
+    #[test]
+    fn ratio_to_f64_rounds_once_like_python() {
+        for &(n, d, expected) in RATIOS {
+            assert_eq!(ratio_to_f64(n, d).to_bits(), expected, "{n} / {d}");
+        }
+    }
+
+    #[test]
+    fn retick_matches_exact_rounding() {
+        for &(ticks, sp, sq, p, q, expected) in RETICKS {
+            let scale = Retick::new(TickScale::new(sp, sq).unwrap(), TickScale::new(p, q).unwrap());
+            let mut overflow = Overflow::default();
+            let got = scale.apply(ticks, &mut overflow, 0);
+            match expected {
+                Some(v) => assert_eq!((got, overflow.count), (v as f64, 0), "{ticks} * {sp}/{sq} / ({p}/{q})"),
+                None => assert!(got.is_nan() && overflow.count == 1, "{ticks} * {sp}/{sq} / ({p}/{q})"),
+            }
+        }
+    }
 
     #[test]
     fn half_pow_is_close_to_pow() {

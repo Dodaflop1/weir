@@ -1,0 +1,76 @@
+//! The row schedule (live trading): one call per tick, O(1) work in the
+//! length of the history.
+//!
+//! **The tick path.** Once a stream exists, nothing here allocates or panics
+//! for any input values (NaN, ±inf, any bits), on any program that parsed.
+//! Inputs are checked once per call in `lib.rs`, before `run_row`, and a
+//! rejected tick changes nothing. The one documented exception to "no
+//! allocation" is a time window growing past the most points it has held.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use crate::broker::{self, Broker};
+use crate::ir::{Ir, Op, Scan};
+use crate::kernels::{binary, select, unary, Overflow, NAN};
+
+/// One tick of the row schedule over `ops`, shared by `Stream` and scan bodies.
+#[inline]
+pub(crate) fn run_row(ops: &mut [Op], vals: &mut [f64], inputs: &[f64], overflow: &mut Overflow, row: usize) {
+    for i in 0..ops.len() {
+        let y = match &mut ops[i] {
+            Op::Input(c) => inputs[*c],
+            Op::Const(c) => *c,
+            Op::Un(u, a) => unary(*u, vals[*a]),
+            Op::Bin(b, x, y) => binary(*b, vals[*x], vals[*y]),
+            Op::Where(c, x, y) => select(vals[*c], vals[*x], vals[*y]),
+            Op::St(k, a) => k.step(vals[*a]),
+            Op::Fixed(k, a, b) => k.step(vals[*a], b.map_or(NAN, |i| vals[i]), overflow, row),
+            Op::Tw(k, a, t) => k.step(vals[*a], vals[*t]),
+            Op::Scan(sc) => {
+                let sc: &mut Scan = sc;
+                for (m, &c) in sc.caps.iter().enumerate() {
+                    sc.buf[sc.k + m] = vals[c];
+                }
+                sc.tick(overflow, row);
+                vals[i + 1..i + sc.k].copy_from_slice(&sc.out[1..]);
+                sc.out[0]
+            }
+            Op::Broker(b) => {
+                let b: &mut Broker = b;
+                let mut args = [0.0f64; broker::N_ARGS];
+                for (r, &c) in args.iter_mut().zip(&b.args) {
+                    *r = vals[c];
+                }
+                b.step_with_overflow(&args, overflow, row);
+                vals[i + 1..i + broker::N_OUT].copy_from_slice(&b.out[1..]);
+                b.out[0]
+            }
+            Op::Slot(_) => vals[i],
+        };
+        vals[i] = y;
+    }
+}
+
+/// The mutable state of one live stream.
+#[derive(Clone, Debug)]
+pub(crate) struct Rows {
+    ops: Vec<Op>,
+    vals: Vec<f64>,
+    pub overflow: Overflow,
+}
+
+impl Rows {
+    pub fn new(ir: &Ir) -> Self {
+        Rows { ops: ir.ops.clone(), vals: vec![NAN; ir.ops.len()], overflow: Overflow::default() }
+    }
+
+    /// One tick. `inputs` holds one value per program input (checked by the caller).
+    #[inline]
+    pub fn tick(&mut self, inputs: &[f64]) {
+        run_row(&mut self.ops, &mut self.vals, inputs, &mut self.overflow, 0);
+    }
+
+    #[inline]
+    pub fn value(&self, node: usize) -> f64 {
+        self.vals[node]
+    }
+}

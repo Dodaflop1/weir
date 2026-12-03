@@ -1,0 +1,16 @@
+[package]
+name = "weir-capi"
+version = "0.1.0"
+edition = "2021"
+description = "The C ABI of Weir's engine, over weir-signals' public API. Loaded from Python via ctypes."
+license = "MIT"
+publish = false
+
+[lib]
+# Keeps the shared library's file name (libweir_engine.so, weir_engine.dll, ...),
+# which python/weir/engine_rust.py loads.
+name = "weir_engine"
+crate-type = ["cdylib"]
+
+[dependencies]
+weir-signals = { path = "../engine" }
