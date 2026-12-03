@@ -1,13 +1,13 @@
 //! Weir execution engine with a small C ABI (loaded from Python via ctypes).
 //!
-//! No dependencies. Every entry point catches panics so nothing unwinds across
-//! the FFI boundary.
+//! Execution errors are reported across the FFI boundary.
 
 pub mod broker;
 pub mod kernels;
 pub mod program;
 
 use program::{Program, Stream};
+use kernels::Overflow;
 use std::ffi::{c_char, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -98,6 +98,24 @@ pub unsafe extern "C" fn weir_batch(
     err: *mut c_char,
     err_len: usize,
 ) -> i32 {
+    unsafe { weir_batch_with_overflow(p, cols, n_cols, len, out, err, err_len, std::ptr::null_mut()) }
+}
+
+/// Backtest as in `weir_batch`, also reporting the count and first row of tick overflows.
+///
+/// # Safety
+/// The same requirements as `weir_batch`. If non-null, `overflow` must be valid for writing.
+#[no_mangle]
+pub unsafe extern "C" fn weir_batch_with_overflow(
+    p: *const Program,
+    cols: *const *const f64,
+    n_cols: usize,
+    len: usize,
+    out: *mut f64,
+    err: *mut c_char,
+    err_len: usize,
+    overflow: *mut Overflow,
+) -> i32 {
     let r = catch_unwind(AssertUnwindSafe(|| {
         if p.is_null() || (out.is_null() && len > 0) || (cols.is_null() && n_cols > 0) {
             return Err("null pointer".to_string());
@@ -113,10 +131,15 @@ pub unsafe extern "C" fn weir_batch(
         }
         let n = len * prog.outputs.len();
         let out = if n == 0 { &mut [][..] } else { unsafe { std::slice::from_raw_parts_mut(out, n) } };
-        prog.batch(&inputs, len, out)
+        prog.batch_with_overflow(&inputs, len, out)
     }));
     match r {
-        Ok(Ok(())) => 0,
+        Ok(Ok(report)) => {
+            if !overflow.is_null() {
+                unsafe { overflow.write(report) };
+            }
+            0
+        }
         Ok(Err(e)) => {
             write_err(err, err_len, &e);
             1
@@ -126,6 +149,18 @@ pub unsafe extern "C" fn weir_batch(
             2
         }
     }
+}
+
+/// Number of fixed-point overflows so far, shared by all stream update methods.
+///
+/// # Safety
+/// `s` must be null or point to a live stream handle from this library.
+#[no_mangle]
+pub unsafe extern "C" fn weir_stream_overflowed(s: *const Stream) -> u64 {
+    if s.is_null() {
+        return 0;
+    }
+    unsafe { (*s).overflowed() }
 }
 
 ///

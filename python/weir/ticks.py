@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import sys
+import warnings
 from fractions import Fraction
 
 import numpy as np
@@ -13,6 +14,12 @@ from .units import Price, tick_text
 
 MAX_TICKS = 2**53
 NEAREST_TIES_UP = 0  # p2t IR rounding mode
+
+
+def warn_overflow(count: int, first_row: int | None) -> None:
+    if count:
+        warnings.warn(f"fixed-point overflow: {count} result(s) exceeded ±2^53 ticks "
+                      f"(first at row {first_row})", RuntimeWarning, stacklevel=3)
 
 
 def _scale_scalar(value: float, p: int, q: int) -> float:

@@ -13,6 +13,7 @@ import os
 import random
 import sys
 import unittest
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -171,6 +172,55 @@ def random_signal(seed: int) -> Signal:
     return Signal(prog, name=f"random_{seed}")
 
 
+def gen_ticked(rng, prices, unit, depth):
+    if depth == 0:
+        return rng.choice(prices)
+    a = gen_ticked(rng, prices, unit, depth - 1)
+    kind = rng.randrange(12)
+    if kind == 0:
+        return a + gen_ticked(rng, prices, unit, depth - 1)
+    if kind == 1:
+        return a - gen_ticked(rng, prices, unit, depth - 1)
+    if kind == 2:
+        return a * rng.randint(-5, 5)
+    if kind == 3:
+        return weir.rolling_sum(a, rng.randint(1, 7))
+    if kind == 4:
+        return weir.cumsum(a)
+    if kind == 5:
+        return weir.diff(a, rng.randint(1, 3))
+    if kind == 6:
+        return weir.where(a < 0, -a, gen_ticked(rng, prices, unit, depth - 1))
+    if kind == 7:
+        return weir.scan(0, lambda prev: gen_ticked(rng, [prev, a], unit, depth - 1) + prev, unit=unit)
+    if kind == 8:
+        return weir.ffill(a)
+    if kind == 9:
+        return weir.fillna(a, rng.randint(-3, 3) * unit.tick)
+    if kind == 10:
+        return weir.minimum(a, rng.choice(prices))
+    return weir.rolling_max(a, rng.randint(1, 7))
+
+
+def random_ticked_signal(seed: int) -> Signal:
+    ticks = ("0.01", "0.25", "0.05", "0.03125", "5", "1/3", "100000000000000000001/99999999999999999999")
+    unit = weir.Price(tick=ticks[seed % len(ticks)])
+
+    def prog(a: unit, b: unit, c: unit):
+        rng = random.Random(seed)
+        x = gen_ticked(rng, [a, b, c], unit, rng.randint(3, 6))
+        if seed % 3 == 0:
+            return x
+        if seed % 3 == 1:
+            return {"coarse": weir.retick(x, unit.tick * 2, rounding="nearest"),
+                    "finer": weir.retick(x, unit.tick / 2),
+                    "mixed": a + weir.ema(x, 3)}
+        return {"fixed": x, "float": weir.as_float(x),
+                "rounded": weir.retick(weir.rolling_mean(b, 2), unit.tick, rounding="nearest")}
+
+    return Signal(prog, name=f"random_ticked_{seed}")
+
+
 def mat(sig, out) -> np.ndarray:
     """Any signal result as an (n_outputs, T) array."""
     if isinstance(out, pd.DataFrame):
@@ -198,6 +248,34 @@ def random_data(seed: int):
     return cols
 
 
+def random_tick_data(seed, tick, size=None):
+    rng = np.random.default_rng(seed)
+    if size is None:
+        size = int(rng.choice([0, 1, 3, 17, 60, 150]))
+    bound = 2**50 if seed % 4 == 0 else 10_000
+    cols = []
+    for _ in range(3):
+        values = np.array([float(int(n) * tick) for n in rng.integers(-bound, bound, size)], dtype=np.float64)
+        values[rng.random(size) < 0.1] = np.nan
+        cols.append(values)
+    return cols
+
+
+def program_cases(offset=0):
+    for seed in range(N_PROGRAMS):
+        yield seed, random_signal(seed), random_data(seed + offset)
+    for seed in range(max(1, N_PROGRAMS // 3)):
+        sig = random_ticked_signal(seed)
+        yield seed, sig, random_tick_data(seed + offset, sig.inputs[0][1].tick)
+
+
+def history(sig, cols, engine):
+    a, b, c = cols
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="fixed-point overflow:", category=RuntimeWarning)
+        return mat(sig, sig.backtest(a=a, b=b, c=c, engine=engine))
+
+
 def same(a, b) -> bool:
     """Bitwise equality, treating every NaN as equal."""
     a, b = np.asarray(a), np.asarray(b)
@@ -212,46 +290,53 @@ class Guarantees(unittest.TestCase):
         return ["python", "rust"] if HAS_RUST else ["python"]
 
     def test_backtest_equals_live_bitwise(self):
-        for seed in range(N_PROGRAMS):
-            sig = random_signal(seed)
-            a, b, c = random_data(seed)
+        for _, sig, cols in program_cases():
+            a, b, c = cols
             for engine in self._engines():
-                hist = mat(sig, sig.backtest(a=a, b=b, c=c, engine=engine))
+                hist = history(sig, cols, engine)
                 live = sig.live(engine=engine)
                 ticks = live_mat(sig, [live.update(x, y, z) for x, y, z in zip(a, b, c)])
-                with self.subTest(seed=seed, engine=engine):
+                with self.subTest(program=sig.name, engine=engine):
                     self.assertTrue(same(hist, ticks), f"\n{sig.explain()}")
-                    fed = mat(sig, sig.live(engine=engine).warmup(a=a, b=b, c=c))
+                    warmup = sig.live(engine=engine)
+                    fed = mat(sig, warmup.warmup(a=a, b=b, c=c))
                     self.assertTrue(same(hist, fed))
+                    self.assertEqual(live.overflowed, warmup.overflowed)
 
     def test_no_lookahead(self):
-        for seed in range(N_PROGRAMS):
-            sig = random_signal(seed)
-            a, b, c = random_data(seed + 10_000)
-            T = len(a)
+        for seed, sig, cols in program_cases(10_000):
+            T = len(cols[0])
             if T < 2:
                 continue
             k = T // 2
-            rng = np.random.default_rng(seed)
-            a2, b2, c2 = (np.concatenate([col[:k], rng.normal(0, 50, T - k)]) for col in (a, b, c))
+            tick = sig.inputs[0][1].tick
+            if tick is None:
+                rng = np.random.default_rng(seed)
+                future = [rng.normal(0, 50, T - k) for _ in cols]
+            else:
+                future = random_tick_data(seed + 30_000, tick, T - k)
+            changed = [np.concatenate([col[:k], tail]) for col, tail in zip(cols, future)]
             for engine in self._engines():
-                before = mat(sig, sig.backtest(a=a, b=b, c=c, engine=engine))
-                after = mat(sig, sig.backtest(a=a2, b=b2, c=c2, engine=engine))
-                with self.subTest(seed=seed, engine=engine):
+                before = history(sig, cols, engine)
+                after = history(sig, changed, engine)
+                with self.subTest(program=sig.name, engine=engine):
                     self.assertTrue(same(before[:, :k], after[:, :k]), "future data changed a past output")
 
     @unittest.skipUnless(HAS_RUST, "Rust engine not built")
     def test_rust_matches_python_reference(self):
         checked = 0
-        for seed in range(N_PROGRAMS):
-            sig = random_signal(seed)
+        for _, sig, cols in program_cases(20_000):
             if any(n.op in TRANSCENDENTAL for n in sig.ir.walk()):
                 continue
-            a, b, c = random_data(seed + 20_000)
-            py = mat(sig, sig.backtest(a=a, b=b, c=c, engine="python"))
-            rs = mat(sig, sig.backtest(a=a, b=b, c=c, engine="rust"))
-            with self.subTest(seed=seed):
+            py = history(sig, cols, "python")
+            rs = history(sig, cols, "rust")
+            with self.subTest(program=sig.name):
                 self.assertTrue(same(py, rs), f"\n{sig.explain()}")
+                if sig.ir.ticked:
+                    live_py, live_rs = sig.live(engine="python"), sig.live(engine="rust")
+                    for runner in (live_py, live_rs):
+                        runner.warmup(a=cols[0], b=cols[1], c=cols[2])
+                    self.assertEqual(live_py.overflowed, live_rs.overflowed)
             checked += 1
         self.assertGreater(checked, N_PROGRAMS // 2)
 

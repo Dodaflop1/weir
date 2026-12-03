@@ -9,6 +9,11 @@
 
 use std::collections::VecDeque;
 
+use num_bigint::BigInt;
+use num_integer::Integer;
+use num_rational::BigRational;
+use num_traits::{Signed, ToPrimitive};
+
 pub const NAN: f64 = f64::NAN;
 
 // ---------------------------------------------------------------- stateless
@@ -151,6 +156,182 @@ pub fn select(c: f64, x: f64, y: f64) -> f64 {
         x
     } else {
         y
+    }
+}
+
+// ---------------------------------------------------------------- fixed point
+
+pub(crate) const MAX_TICKS: i64 = 1 << 53;
+
+/// Out-of-range results from one execution, kept outside the signal columns.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Overflow {
+    pub count: u64,
+    /// Zero-based and meaningful when count is nonzero.
+    pub first_row: usize,
+}
+
+impl Overflow {
+    #[inline]
+    fn record(&mut self, row: usize) -> f64 {
+        self.first_row = if self.count == 0 { row } else { self.first_row.min(row) };
+        self.count += 1;
+        NAN
+    }
+
+    #[inline]
+    fn checked(&mut self, ticks: i128, row: usize) -> f64 {
+        if (-i128::from(MAX_TICKS)..=i128::from(MAX_TICKS)).contains(&ticks) {
+            ticks as f64
+        } else {
+            self.record(row)
+        }
+    }
+}
+
+/// Positive exact scale, with a fast path for ordinary tick sizes.
+#[derive(Clone, Debug)]
+pub enum TickScale {
+    Small { p: i64, q: i64 },
+    Exact(BigRational),
+}
+
+impl TickScale {
+    pub(crate) fn new(ratio: BigRational) -> Self {
+        let small = |n: &BigInt| n.to_i64().filter(|&n| n <= MAX_TICKS);
+        match (small(ratio.numer()), small(ratio.denom())) {
+            (Some(p), Some(q)) => Self::Small { p, q },
+            _ => Self::Exact(ratio),
+        }
+    }
+
+    fn ticks_to_price(&self, ticks: i64) -> f64 {
+        match self {
+            Self::Small { p, q } => {
+                let numerator = i128::from(ticks) * i128::from(*p);
+                if (-i128::from(MAX_TICKS)..=i128::from(MAX_TICKS)).contains(&numerator) {
+                    return numerator as f64 / *q as f64;
+                }
+                // Round once, even when the integer product cannot fit in an f64.
+                BigRational::new_raw(numerator.into(), (*q).into()).to_f64().unwrap()
+            }
+            Self::Exact(scale) => {
+                BigRational::new_raw(scale.numer() * ticks, scale.denom().clone()).to_f64().unwrap()
+            }
+        }
+    }
+
+    fn price_to_ticks(&self, price: f64, overflow: &mut Overflow, row: usize) -> f64 {
+        let scaled = match self {
+            // Keep the two roundings, in this order, as in ticks._scale_scalar.
+            Self::Small { p, q } => (price * *q as f64) / *p as f64,
+            Self::Exact(scale) => (BigRational::from_float(price).unwrap() / scale).to_f64().unwrap(),
+        };
+        if scaled.abs() > MAX_TICKS as f64 {
+            return overflow.record(row);
+        }
+        let whole = scaled.floor();
+        let ticks = whole as i128 + i128::from(scaled - whole >= 0.5);
+        overflow.checked(ticks, row)
+    }
+
+    fn retick(&self, ticks: i64, overflow: &mut Overflow, row: usize) -> f64 {
+        match self {
+            Self::Small { p, q } => {
+                let numerator = i128::from(ticks) * i128::from(*p);
+                let divisor = i128::from(*q);
+                let whole = numerator.div_euclid(divisor);
+                let remainder = numerator.rem_euclid(divisor);
+                overflow.checked(whole + i128::from(remainder * 2 >= divisor), row)
+            }
+            Self::Exact(scale) => {
+                let (whole, rem) = (scale.numer() * ticks).div_mod_floor(scale.denom());
+                let rounded: BigInt = if (rem << 1) >= *scale.denom() { whole + 1 } else { whole };
+                match rounded.to_i128() {
+                    Some(value) => overflow.checked(value, row),
+                    None => overflow.record(row),
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct IntRollSum {
+    window: VecDeque<f64>,
+    size: usize,
+    missing: usize,
+    total: i128,
+}
+
+impl IntRollSum {
+    pub(crate) fn new(size: usize) -> Self {
+        Self { window: VecDeque::with_capacity(size), size, missing: 0, total: 0 }
+    }
+
+    fn step(&mut self, x: f64, overflow: &mut Overflow, row: usize) -> f64 {
+        if self.window.len() == self.size {
+            let old = self.window.pop_front().unwrap();
+            self.missing -= usize::from(old.is_nan());
+            self.total -= old as i64 as i128; // NaN casts to zero
+        }
+        self.window.push_back(x);
+        self.missing += usize::from(x.is_nan());
+        self.total += x as i64 as i128;
+        if self.window.len() < self.size || self.missing != 0 {
+            NAN
+        } else {
+            overflow.checked(self.total, row)
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Fixed {
+    Add,
+    Sub,
+    Mul(i64),
+    CumSum(i128),
+    RollSum(IntRollSum),
+    TickToPrice(TickScale),
+    PriceToTick(TickScale),
+    Retick(TickScale),
+}
+
+impl Fixed {
+    pub(crate) fn multiplier(factor: BigInt) -> Self {
+        // Beyond this range the result always overflows, except for zero.
+        let bound = MAX_TICKS + 1;
+        Self::Mul(factor.to_i64().unwrap_or_else(|| if factor.is_negative() { -bound } else { bound }))
+    }
+
+    #[inline]
+    pub(crate) fn step(&mut self, x: f64, y: f64, overflow: &mut Overflow, row: usize) -> f64 {
+        if let Self::RollSum(sum) = self {
+            return sum.step(x, overflow, row);
+        }
+        if x.is_nan() {
+            return NAN;
+        }
+        // Valid tick inputs fit through i64 exactly. i128 also holds the sum of
+        // a full usize-length history of such values, even across overflowing rows.
+        let ticks = || x as i64 as i128;
+        match self {
+            Self::Add if !y.is_nan() => overflow.checked(ticks() + y as i64 as i128, row),
+            Self::Sub if !y.is_nan() => overflow.checked(ticks() - y as i64 as i128, row),
+            Self::Add | Self::Sub => NAN,
+            Self::Mul(factor) => overflow.checked(ticks() * i128::from(*factor), row),
+            Self::CumSum(total) => {
+                *total += ticks();
+                overflow.checked(*total, row)
+            }
+            Self::TickToPrice(scale) => scale.ticks_to_price(x as i64),
+            Self::PriceToTick(scale) if x.is_finite() => scale.price_to_ticks(x, overflow, row),
+            Self::PriceToTick(_) => overflow.record(row),
+            Self::Retick(scale) => scale.retick(x as i64, overflow, row),
+            Self::RollSum(_) => unreachable!(),
+        }
     }
 }
 

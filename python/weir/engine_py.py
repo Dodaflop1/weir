@@ -16,12 +16,11 @@ from __future__ import annotations
 
 import math
 import operator
-import warnings
 from collections import deque
 
 import numpy as np
 
-from .ticks import MAX_TICKS, price_to_ticks, ticks_to_price
+from .ticks import MAX_TICKS, price_to_ticks, ticks_to_price, warn_overflow
 
 NAN = float("nan")
 
@@ -171,12 +170,6 @@ class _Overflow:
     def at(self, row, fn, *args):
         self.row = row
         return fn(*args)
-
-    def warn(self):
-        if self.count:
-            warnings.warn(f"fixed-point overflow: {self.count} result(s) exceeded ±2^53 ticks "
-                          f"(first at row {self.first})", RuntimeWarning, stacklevel=3)
-
 
 class IntSum:
     """Cumulative sum, or a full rolling window when a size is supplied."""
@@ -1148,7 +1141,7 @@ class PyProgram:
                 a0, a1, a2 = args
                 cols[i] = [f(a0[t], a1[t], a2[t]) for t in range(T)]
         if overflow is not None:
-            overflow.warn()
+            warn_overflow(overflow.count, overflow.first)
         return np.array([cols[o] for o in ir.outputs], dtype=np.float64).reshape(len(ir.outputs), T)
 
     def stream(self) -> "PyStream":
