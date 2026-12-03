@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from strategies import (NAN, N_SEQ, atr_trend, cols, ewo_signal, momentum_sequence,  # noqa: E402
                         trend_targets)
+from weir import Ratio, Time, fillna, lag, local_date, signal, weekday, where  # noqa: E402
 
 
 def tv_exit_fill(side, o, h, l, stop, limit):
@@ -169,4 +170,59 @@ def run_momentum(df, *, point_value=20.0, tick=0.25, comm=2.50, capital=50_000.0
             sl = main_low[i]
             pending = (sl, cl[i] + (cl[i] - sl) * rr)
         eq[i] = cash + ((cl[i] - avg) * point_value if pos else 0.0)
+    return pd.Series(eq, index=df.index), np.array(trades), capital
+
+
+@signal
+def tasc_calendar(t: Time) -> {"first": Ratio, "weekday": Ratio}:
+    """1 on the first bar of each New York day (and on the very first bar), and
+    the New York weekday (0 = Monday)."""
+    ny = "America/New_York"
+    d = local_date(t, ny)
+    return {"first": fillna(where(d != lag(d, 1), 1.0, 0.0), 1.0), "weekday": weekday(t, ny)}
+
+
+def run_tasc(df, *, slip=0.0, capital=1_000.0):
+    """TASC's orders as the case study first ran them, in a loop. Its "last bar
+    of the day" reads the next row (lookahead, kept here as the oracle)."""
+    o, h, l, cl = (df[k].to_numpy(dtype=float) for k in ("open", "high", "low", "close"))
+    cal = tasc_calendar.backtest(df)
+    first, dow = cal["first"].to_numpy() == 1.0, cal["weekday"].to_numpy()
+    # Python: "the last bar of the day" means the *next* bar starts a new day. That reads
+    # the future, so Weir rejects it; its clock-based form (bar end >= session close) is #3 phase 3.
+    day = df.index.tz_convert("America/New_York").normalize()
+    last = np.r_[day[1:] != day[:-1], True]
+    n = len(cl)
+    cash, qty, avg, eq, trades = capital, 0.0, NAN, np.empty(n), []
+    entry_limit = None          # resting limit buy
+    exit_limit = None           # resting limit sell (profit target or break-even)
+    send_pt = be_sent = False
+    for i in range(n):
+        # --- intrabar fills (orders placed on earlier bars) ---
+        filled_now = False
+        if qty == 0 and entry_limit is not None and l[i] <= entry_limit:
+            px = min(o[i], entry_limit) + slip
+            qty, avg, entry_limit, filled_now = 0.10 * cash / px, px, None, True
+            entry_cash = cash
+        elif qty and exit_limit is not None and h[i] >= exit_limit:
+            px = max(o[i], exit_limit) - slip
+            cash += qty * (px - avg)
+            trades.append(cash - entry_cash)
+            qty, avg, exit_limit = 0.0, NAN, None
+            filled_now = True
+        # --- bar-close logic, in the script's order ---
+        if dow[i] == 0 and first[i]:                       # Monday, first regular bar
+            entry_limit = o[i] * 0.99
+        if qty and filled_now:
+            send_pt, be_sent = True, False
+        if send_pt and first[i] and not be_sent and qty:
+            exit_limit, send_pt = avg * 1.01, False
+        if qty and l[i] < avg * 0.995 and not be_sent:
+            exit_limit, be_sent = avg, True
+        if dow[i] == 4 and qty and last[i]:                # Friday close: flat immediately
+            px = cl[i] - slip
+            cash += qty * (px - avg)
+            trades.append(cash - entry_cash)
+            qty, avg, exit_limit = 0.0, NAN, None
+        eq[i] = cash + (qty * (cl[i] - avg) if qty else 0.0)
     return pd.Series(eq, index=df.index), np.array(trades), capital

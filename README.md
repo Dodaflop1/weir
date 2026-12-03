@@ -134,6 +134,8 @@ One broken value never causes a cascade of follow-on errors. `weir explain W0102
 | W0102 | `x.mean()`, `.std()`, `.max()`, `.rank()`…: full-sample statistics (lookahead) |
 | W0103 | `bfill()`, `fillna(method="bfill")`: back-filling from the future |
 | W0104 | `rolling(n, center=True)`: centred windows |
+| W0105 | "the next row starts a new day": a negative lag, `shift(-k)` or `lead` on the date, a calendar field or the timestamp; use `session_close(t, "16:00", tz, bar="1h")` |
+| W0106 | `exit_on_close=` reading this bar's high, low, close or other inputs: a market-on-close order must be decided before the close |
 | W0201/2 | adding or comparing different units (price + volume, price vs price²) |
 | W0203 | `log`/`exp` of a quantity with a unit (e.g. `log(close)` instead of a log return) |
 | W0204 | a `scan` step that changes the state's unit |
@@ -246,23 +248,54 @@ live state: 87 floats (696 bytes), O(1) work per tick
 
 To my knowledge, no other tool combines all five of these.
 
-## Install and run
+## Installation
 
-Requires Python ≥ 3.11 (for precise error spans), numpy, and a Rust toolchain to build the engine. Without the engine, Weir falls back to the pure-Python reference engine, which is correct but slow.
+Requires Python ≥ 3.11 (for precise error spans) and numpy.
 
 ```bash
+pip install weir-signals    # then: import weir
+```
+
+> **Not on PyPI yet** ([#8](https://github.com/Dodaflop1/weir/issues/8)). Weir is published as `weir-signals` because the name `weir` on PyPI belongs to an unrelated project: `pip install weir` does **not** install this Weir. Until the first release, install from GitHub (this builds the engine, so it needs Rust; see below):
+>
+> ```bash
+> pip install "git+https://github.com/Dodaflop1/weir"
+> ```
+
+Once released, `pip install weir-signals` picks a prebuilt wheel with the Rust engine inside, so no Rust toolchain is needed, on:
+
+| OS | Architectures |
+|---|---|
+| Linux (glibc 2.28+, manylinux) | x86_64, aarch64 |
+| macOS | arm64 (Apple silicon), x86_64 (Intel) |
+| Windows | x86_64 |
+
+Each wheel works on every Python ≥ 3.11. On any other platform pip falls back to the source distribution and compiles the engine, which needs a Rust toolchain ([rustup.rs](https://rustup.rs)). To install without Rust, set `WEIR_BUILD_ENGINE=0`: Weir then uses the pure-Python reference engine, which is correct but slow.
+
+Check which engine you got:
+
+```bash
+python -c "import weir; print(weir.engine())"   # "rust", or "python" for the reference engine
+```
+
+Set `WEIR_ENGINE=python` to force the reference engine.
+
+### From a checkout
+
+```bash
+pip install -e .                   # builds the engine (needs Rust) into python/weir/_lib
+# or, without installing:
 python scripts/build_engine.py     # cargo build --release, copies the library into python/weir/_lib
-pip install -e .                   # or: export PYTHONPATH=python
+export PYTHONPATH=python
+
 python examples/quickstart.py
 python -m unittest discover -s tests
 python bench/bench.py
 ```
 
-Set `WEIR_ENGINE=python` to force the reference engine.
-
 ### Command line
 
-After `pip install -e .` you get a `weir` command (`python -m weir` also works without installing):
+Installing Weir gives you a `weir` command (`python -m weir` also works without installing):
 
 ```bash
 weir explain W0101            # long-form explanation of an error code
@@ -291,7 +324,7 @@ repos:
 | Category | Functions |
 |---|---|
 | Lags and gaps | `lag`, `diff`, `pct_change`, `log_return`, `ffill`, `fillna`, `isnan` |
-| Timestamps | an input annotated `Time` (the index, or a column of that name); `t - lag(t, 1)` is a `Duration`; `seconds`, `minutes`, `hours`, `days`; calendar fields `year`, `month`, `day_of_month`, `weekday`, `hour`, `minute`, `minute_of_day`, `local_date` with an IANA `tz=` (see below) |
+| Timestamps | an input annotated `Time` (the index, or a column of that name); `t - lag(t, 1)` is a `Duration`; `seconds`, `minutes`, `hours`, `days`; calendar fields `year`, `month`, `day_of_month`, `weekday`, `hour`, `minute`, `minute_of_day`, `local_date` with an IANA `tz=`; sessions `session_open(t, "09:30", tz)`, `session_close(t, "16:00", tz, bar="1h")` (see below) |
 | Rolling (window `n`) | `rolling_sum/mean/var/std/min/max`, `zscore`, `rolling_vwap` |
 | Time windows | the same functions with a duration instead of `n`: `rolling_mean(x, "5min")`, `rolling_max(x, minutes(30))` (`us`, `ms`, `s`, `min`, `h`, `d`, or a `timedelta`); `ema(x, halflife="30s")`. They read the signal's `Time` input, or `t=` if it has several (see below) |
 | Recursive and cumulative | `ema`, `cumsum`, `cummax`, `cummin`, `expanding_mean`, `expanding_std`, `vwap` |
@@ -301,7 +334,7 @@ repos:
 | pandas-style methods | `x.shift(k)`, `x.diff()`, `x.rolling(n).mean()`, `x.rolling("5min").mean()`, `x.ewm(span=n).mean()`, `x.ewm(halflife="30s", times=t).mean()`, `x.where(c)`, `x.ffill()` |
 | Composition | calling a `@signal` inside another inlines it, with its units checked |
 | Several outputs | `return {"z": z, "entry": z < -2}`: `backtest` returns a DataFrame and `update` a dict; work shared between outputs is computed once. Annotate with `-> {"z": Ratio, "entry": Bool}` to have the units checked |
-| Strategies | `@strategy` returning `Orders(entry=, exit=, stop=, target=, when_in_position=, frozen=)`; sizing `units`, `contracts`, `notional`, `percent_of_equity`, `risk`; `Costs(...)`; `from_entry(r)` (see below) |
+| Strategies | `@strategy` returning `Orders(entry=, entry_type=limit(price), exit=, exit_on_close=, stop=, target=, breakeven=, when_in_position=, frozen=)`; sizing `units`, `contracts`, `notional`, `percent_of_equity`, `risk`; `Costs(...)`; `from_entry(r)` (see below) |
 | Evaluation (may look ahead) | `weir.research.forward_returns`, `weir.research.information_coefficient`, `weir.research.stats`, `weir.research.random_entry_control` (does a strategy's timing beat random entries with the same exits and costs?) |
 
 ## Timestamps and calendar rules
@@ -327,7 +360,7 @@ session.live().update(t=ts, close=101.5)
 
 - **Calendar fields use real time zones.** They follow daylight saving time through `zoneinfo`, and both engines and the live path agree bit for bit, including on the DST transitions of 20 test zones.
 - **Time has its own type.** `t - t` is a `Duration`, `t + minutes(5)` is a `Time`, and `t + t`, `t * 2` or a bare `t + 300` are compile errors (W0205).
-- **Not yet:** session open/close is the next phase of [#3](docs/design/0003-timestamps.md).
+- **Sessions come from the clock, never from the next row.** `session_open(t, "09:30", tz)` is true on the first bar of each local day at or after 09:30. `session_close(t, "16:00", tz, bar="1h")` is true on the first bar whose end (start plus the bar length) reaches 16:00, so it is known when that bar opens. The pandas habit, "the last bar is the one where the next row starts a new day", reads the future and is error W0105. A day that closes early has no bar reaching 16:00, so its session close does not fire (Weir has no exchange calendar).
 
 ### Time windows
 
@@ -396,6 +429,7 @@ step.expected_fills             # what the backtest filled on this bar
 ```
 
 - **Fills follow TradingView's broker emulator.** Orders are read at a bar's close. Market orders fill at the next open. Stops and targets are active from the bar after the fill. A gap through a level fills at the open. When one bar touches both, the path visits the extreme nearer the open first.
+- **Resting limits, market-on-close and break-even.** `entry_type=limit(price)` rests from the next bar until it fills or a new entry replaces it: a buy fills at the open if the bar opens at or below the limit, else at the limit when the low reaches it. A limit placed while in a position waits and fills once flat, as TradingView keeps an entry order that pyramiding blocks. `exit_on_close=` closes the position at the bar's close; it may read only the clock, the bar's open and earlier bars (W0106). `breakeven=from_entry(-0.005)` moves the target to the entry price once a bar trades 0.5% against the trade. These three need `when_in_position="ignore"`.
 - **Checked like signals.** Lookahead in the rules is a compile error. A `stop` must be a price or `from_entry(ratio)`, and `entry` a ratio (+1, -1, 0). Error W0405 covers malformed orders.
 - **Tested against the case study.** On synthetic data, the equity curves are bit for bit identical to the hand-written simulators for EWO and Momentum Sequence, and so are the trades.
 - **Two engines, one result.** The broker runs in Rust (about 20× faster than the Python reference: 200k bars in 0.07 s) and matches the Python reference bit for bit on random strategies, including ones driven by randomly generated programs.
@@ -408,12 +442,8 @@ Weir v0.1 is a working core, not a finished product. The priorities below come f
 **Done**
 - [x] **Recursive state**, `scan` ([#13](https://github.com/Dodaflop1/weir/issues/13)): latches, trend states and trailing stops (UT Bot). It was the most common blocker.
 - [x] **Multiple outputs** per signal ([#5](https://github.com/Dodaflop1/weir/issues/5)).
-
-**Next**
-- [ ] **Order and position layer** with TradingView-compatible fills ([#14](https://github.com/Dodaflop1/weir/issues/14), [design](docs/design/0014-order-layer.md)): stops, targets, sizing and costs, with live order intents guaranteed to replay the backtest's trades. `@strategy` is in, on both engines, and runs three of the four case-study strategies; TASC follows timestamps (#3). Every case study needed a hand-written simulator, and that's where the real backtest/live gaps came from.
-
-**Soon**
-- [ ] **Timestamps and session logic** ([#3](https://github.com/Dodaflop1/weir/issues/3), [design](docs/design/0003-timestamps.md)): the `Time` type and time-zone-aware calendar fields are in, and TASC's day and weekday rules are now a Weir signal. Next: time windows (`rolling_mean(x, "5min")`), then session open/close for opening-range and weekly strategies.
+- [x] **Order and position layer** with TradingView-compatible fills ([#14](https://github.com/Dodaflop1/weir/issues/14), [design](docs/design/0014-order-layer.md)): market and resting limit entries, stops, targets, break-even, market-on-close exits, sizing and costs, with live order intents guaranteed to replay the backtest's trades. All five case-study strategies run on it. Every case study had needed a hand-written simulator, and that's where the real backtest/live gaps came from.
+- [x] **Timestamps and session logic** ([#3](https://github.com/Dodaflop1/weir/issues/3), [design](docs/design/0003-timestamps.md)): the `Time` type, time-zone-aware calendar fields, time windows (`rolling_mean(x, "5min")`) and clock-based sessions (`session_open`, `session_close`).
 
 **Later**
 - [ ] **JIT compilation** with Cranelift ([#1](https://github.com/Dodaflop1/weir/issues/1)): backtests are already ~1.5× pandas and live updates ~30 ns, so speed is the least-felt limitation.

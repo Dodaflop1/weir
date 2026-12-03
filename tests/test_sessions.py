@@ -1,0 +1,270 @@
+"""Sessions (#3 phase 3): `session_open` and `session_close` read the clock
+(decision D4), never the next row. They are checked against a per-element
+definition written with `zoneinfo`, on irregular timestamps across DST in
+many zones; they keep the guarantees (backtest == live, Rust == Python,
+causality, including in the timestamps); and the data-peeking form, "the next
+row starts a new day", is compile error W0105."""
+
+import datetime as dt
+import os
+import sys
+import unittest
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+
+os.environ["NO_COLOR"] = "1"
+HERE = os.path.dirname(__file__)
+sys.path.insert(0, os.path.join(HERE, "..", "python"))
+sys.path.insert(0, HERE)
+
+import weir  # noqa: E402
+from weir import (Bool, Price, Ratio, Time, hours, lag, lead, local_date, session_close, session_open,  # noqa: E402
+                  signal, weekday, where)
+from weir.clock import calendar_field  # noqa: E402
+from test_time import EPOCH, ZONES, codes, irregular_times, same, transitions  # noqa: E402
+
+ENGINES = ["python", "rust"] if weir.engine() == "rust" else ["python"]
+NY = "America/New_York"
+
+
+def reference(us, tz, at, bar_us=0):
+    """Per element, from the definition: true on the first bar of each local day
+    whose start plus ``bar_us`` reaches the local time ``at`` ("HH:MM")."""
+    z = ZoneInfo(tz)
+    h, m = map(int, at.split(":"))
+    at_us = (h * 60 + m) * 60_000_000
+    out, day, done = [], None, False
+    for u in us:
+        loc = (EPOCH + dt.timedelta(microseconds=int(u))).astimezone(z)
+        tod = ((loc.hour * 60 + loc.minute) * 60 + loc.second) * 1_000_000 + loc.microsecond
+        if loc.date() != day:
+            day, done = loc.date(), False
+        hit = tod + bar_us >= at_us and not done
+        done = done or tod + bar_us >= at_us
+        out.append(1.0 if hit else 0.0)
+    return np.array(out)
+
+
+def make(tz, open_at, close_at, bar):
+    @signal
+    def sessions(t: Time) -> {"open": Ratio, "close": Ratio}:
+        return {"open": where(session_open(t, open_at, tz), 1.0, 0.0),
+                "close": where(session_close(t, close_at, tz, bar=bar), 1.0, 0.0)}
+    return sessions
+
+
+def regular_hours(days=400, start="2024-01-01", early_close=()):
+    """New York regular-hours bar starts, hourly from 09:30 (Yahoo's bars)."""
+    idx = []
+    for d in pd.bdate_range(start, periods=days):
+        s = d.strftime("%Y-%m-%d")
+        idx += list(pd.date_range(f"{s} 09:30", f"{s} {'13:00' if s in early_close else '16:00'}", freq="1h",
+                                  inclusive="left", tz=NY))
+    return pd.DatetimeIndex(idx)
+
+
+class Definition(unittest.TestCase):
+    def test_time_of_day_matches_zoneinfo(self):
+        rng = np.random.default_rng(1)
+        for tz in ZONES:
+            edges = transitions(tz, years=range(2020, 2027))
+            us = np.sort(np.r_[[e + d for e in edges for d in (-1, 0, 1, 1800e6)],
+                               rng.uniform(1.6e15, 1.8e15, 300).round()])
+            z = ZoneInfo(tz)
+            want = []
+            for u in us:
+                loc = (EPOCH + dt.timedelta(microseconds=int(u))).astimezone(z)
+                want.append(((loc.hour * 60 + loc.minute) * 60 + loc.second) * 1e6 + loc.microsecond)
+            with self.subTest(tz=tz):
+                self.assertTrue(same(calendar_field("time_of_day", tz, us), want))
+
+    def test_matches_the_definition_on_irregular_times_across_dst(self):
+        cases = [(NY, "09:30", "16:00", "1h", 3_600_000_000), ("Europe/London", "08:00", "16:30", "30min", 1_800_000_000),
+                 ("Australia/Lord_Howe", "10:00", "16:00", "15min", 900_000_000),
+                 ("Asia/Kolkata", "09:15", "15:30", "5min", 300_000_000), ("UTC", "00:00", "23:59", "1min", 60_000_000)]
+        n_open = n_close = 0
+        for k, (tz, o, c, bar, bar_us) in enumerate(cases):
+            for seed in range(3):
+                t = irregular_times(4000, seed=10 * k + seed, start="2024-02-20")
+                s = make(tz, o, c, bar)
+                want_o, want_c = reference(t, tz, o), reference(t, tz, c, bar_us)
+                for engine in ENGINES:
+                    got = s.backtest(t=t, engine=engine)
+                    with self.subTest(tz=tz, seed=seed, engine=engine):
+                        self.assertTrue(same(got["open"], want_o))
+                        self.assertTrue(same(got["close"], want_c))
+                    live = s.live(engine=engine)
+                    ticks = np.array([list(live.update(t=u).values()) for u in t[:600]])
+                    self.assertTrue(same(ticks, np.c_[want_o[:600], want_c[:600]]))
+                n_open += int(want_o.sum())
+                n_close += int(want_c.sum())
+        self.assertGreater(min(n_open, n_close), 400)
+
+    def test_regular_hours_last_bar_is_the_one_ending_at_the_close(self):
+        idx = regular_hours(early_close={"2024-07-03", "2024-11-29"})
+        s = make(NY, "09:30", "16:00", "1h")
+        got = s.backtest(t=idx)
+        ny = idx.tz_convert(NY)
+        day = ny.normalize()
+        next_row_new_day = np.r_[day[1:] != day[:-1], True]
+        first = np.r_[True, day[1:] != day[:-1]]
+        self.assertTrue((got["open"].to_numpy() == first).all())
+        # the same as "the next row is a new day", except on the early-close days
+        differ = np.flatnonzero((got["close"].to_numpy() == 1.0) != next_row_new_day)
+        self.assertEqual(list(ny[differ].strftime("%Y-%m-%d %H:%M")), ["2024-07-03 12:30", "2024-11-29 12:30"])
+        self.assertTrue((ny[got["close"].to_numpy() == 1.0].strftime("%H:%M") == "15:30").all())
+
+    def test_bar_length_and_the_first_bar_reaching_the_time(self):
+        idx = pd.DatetimeIndex(pd.to_datetime(["2024-03-04 09:00", "2024-03-04 09:45", "2024-03-04 15:30",
+                                               "2024-03-04 15:45", "2024-03-04 16:00", "2024-03-05 16:15"])
+                               .tz_localize(NY))
+        for bar, want in [("15min", [0, 0, 0, 1, 0, 1]), ("30min", [0, 0, 1, 0, 0, 1]), (hours(1), [0, 0, 1, 0, 0, 1])]:
+            got = make(NY, "09:30", "16:00", bar).backtest(t=idx)
+            with self.subTest(bar=bar):
+                self.assertEqual(list(got["close"]), want)
+                self.assertEqual(list(got["open"]), [0, 1, 0, 0, 0, 1])
+
+
+class Causality(unittest.TestCase):
+    def test_session_close_never_reads_the_next_row(self):
+        """Change everything after row k, timestamps included (the next bar
+        missing, a new day starting, an early close): rows up to k keep their
+        values. "The next row is a new day" changes on the same edits."""
+        base = regular_hours(days=60)
+        s = make(NY, "09:30", "16:00", "1h")
+        want = s.backtest(t=base).to_numpy()
+        rng = np.random.default_rng(4)
+        peeked = 0
+        for _ in range(60):
+            k = int(rng.integers(0, len(base) - 3))
+            kind = rng.integers(3)
+            if kind == 0:   # the next bar is missing
+                tail = base[k + 2:]
+            elif kind == 1:  # the day ends here: the next row is tomorrow
+                tail = base[base > base[k].normalize() + pd.Timedelta("1D")]
+            else:            # different, irregular times
+                tail = base[k] + pd.to_timedelta(np.cumsum(rng.integers(1, 200, 50)), unit="min")
+            t = base[:k + 1].append(pd.DatetimeIndex(tail))
+            for engine in ENGINES:
+                got = s.backtest(t=t, engine=engine).to_numpy()
+                with self.subTest(k=k, kind=int(kind), engine=engine):
+                    self.assertTrue(same(got[:k + 1], want[:k + 1]))
+            day = t.tz_convert(NY).normalize()
+            new_day = np.r_[day[1:] != day[:-1], True]
+            base_day = base.tz_convert(NY).normalize()
+            peeked += new_day[k] != np.r_[base_day[1:] != base_day[:-1], True][k]
+        self.assertGreater(peeked, 5)
+
+    def test_random_session_signals_are_causal_and_agree(self):
+        @signal
+        def rule(t: Time, x: Price) -> {"a": Price, "b": Bool, "c": Ratio}:
+            c = session_close(t, "16:00", NY, bar="30min") & (weekday(t, NY) == 4)
+            o = session_open(t, "09:30", NY)
+            held = where(o, x, lag(x, 3))
+            return {"a": where(c, x, held), "b": c | o, "c": where(o, 1.0, 0.0) + where(c, 2.0, 0.0)}
+
+        rng = np.random.default_rng(5)
+        for seed in range(12):
+            t = irregular_times(1500, seed=50 + seed, start="2024-10-25")
+            x = 100 + np.cumsum(rng.normal(0, 1, len(t)))
+            k = int(rng.integers(10, 1400))
+            t2 = np.r_[t[:k + 1], t[k] + np.cumsum(rng.exponential(3600e6, len(t) - k - 1)).round()]
+            x2 = np.r_[x[:k + 1], rng.normal(100, 5, len(t) - k - 1)]
+            outs = []
+            for engine in ENGINES:
+                a = rule.backtest(t=t, x=x, engine=engine).to_numpy()
+                b = rule.backtest(t=t2, x=x2, engine=engine).to_numpy()
+                live = rule.live(engine=engine)
+                ticks = np.array([list(live.update(t=u, x=v).values()) for u, v in zip(t, x)])
+                with self.subTest(seed=seed, engine=engine):
+                    self.assertTrue(same(a[:k + 1], b[:k + 1]))
+                    self.assertTrue(same(ticks, a))
+                outs.append(a)
+            self.assertTrue(all(same(o, outs[0]) for o in outs))
+
+
+class Errors(unittest.TestCase):
+    def test_the_next_row_is_a_new_day_is_w0105(self):
+        def next_date(t: Time):
+            d = local_date(t, NY)
+            return where(lag(d, -1) != d, 1.0, 0.0)
+
+        def shifted(t: Time):
+            d = local_date(t, NY)
+            return where(d.shift(-1) != d, 1.0, 0.0)
+
+        def lead_weekday(t: Time):
+            return where(lead(weekday(t, NY)) == 0.0, 1.0, 0.0)
+
+        def indexed(t: Time):
+            d = local_date(t, NY)
+            return where(d[1] > d, 1.0, 0.0)
+
+        def next_timestamp(t: Time):
+            return where(t.shift(-1) - t > hours(12), 1.0, 0.0)
+
+        def derived(t: Time):
+            d = local_date(t, NY) * 1.0 + 0.0
+            return where(lag(d, -2) != d, 1.0, 0.0)
+
+        for fn in (next_date, shifted, lead_weekday, indexed, next_timestamp, derived):
+            with self.subTest(fn.__name__):
+                self.assertEqual(codes(fn), ["W0105"])
+
+        def price_ahead(t: Time, x: Price):
+            return lag(x, -1) - x
+
+        def mixed(t: Time, x: Price):
+            return lag(where(weekday(t, NY) == 0.0, x, 2.0 * x), -1)  # reads the price too: W0101
+
+        self.assertEqual(codes(price_ahead), ["W0101"])
+        self.assertEqual(codes(mixed), ["W0101"])
+
+    def test_w0105_names_the_clock_based_form(self):
+        def next_date(t: Time):
+            d = local_date(t, NY)
+            return where(lag(d, -1) != d, 1.0, 0.0)
+
+        try:
+            signal(next_date)
+        except weir.WeirError as e:
+            self.assertIn("session_close", str(e))
+        self.assertIn("session_close", weir.explain_error("W0105"))
+        self.assertIn("exit=", weir.explain_error("W0106"))
+
+    def test_bad_arguments(self):
+        def bad_time(t: Time):
+            return where(session_open(t, "9h30", NY), 1.0, 0.0)
+
+        def bad_hour(t: Time):
+            return where(session_open(t, "25:00", NY), 1.0, 0.0)
+
+        def bad_bar(t: Time):
+            return where(session_close(t, "16:00", NY, bar="1 bar"), 1.0, 0.0)
+
+        def lagged_t(t: Time):
+            return where(session_open(lag(t, 1), "09:30", NY), 1.0, 0.0)
+
+        def bad_zone(t: Time):
+            return where(session_close(t, "16:00", "New York", bar="1h"), 1.0, 0.0)
+
+        for fn, code in [(bad_time, "W0301"), (bad_hour, "W0301"), (bad_bar, "W0301"), (lagged_t, "W0206"),
+                         (bad_zone, "W0206")]:
+            with self.subTest(fn.__name__):
+                self.assertEqual(codes(fn), [code])
+        with self.assertRaises(TypeError):  # the bar length is required
+            def no_bar(t: Time) -> Bool:
+                return session_close(t, "16:00", NY)
+            signal(no_bar)
+
+    def test_explain_lists_the_derived_clock_inputs(self):
+        s = make(NY, "09:30", "16:00", "1h")
+        text = s.explain()
+        self.assertIn("input time_of_day(t, America/New_York)", text)
+        self.assertIn("input local_date(t, America/New_York)", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
