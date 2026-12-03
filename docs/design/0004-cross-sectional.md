@@ -1,6 +1,6 @@
 # Design: cross-sectional operations across many instruments (#4)
 
-Status: **proposal, waiting for review**.
+Status: **approved** (D1–D7 as recommended). Nothing is implemented yet. Open, to settle in phase 2: how `cs_*` ops treat ticked prices from 0002 (a mean of tick counts is usually off the grid, so `cs_mean` and `cs_demean` of a ticked `Price` probably return a plain `Price`).
 
 ## 1. Problem
 
@@ -84,7 +84,7 @@ assert sector_momentum.backtest(live.log).equals(recorded)       # bit for bit
 - **Listings live.** `live.add(inst)` appends a lane with fresh state, which is exactly the backtest's state for an instrument before its first row. A delisted lane just stays absent. Lane order is the order instruments were first seen, and the backtest uses the same order (sorted by first timestamp, then by name), so ties break identically.
 - **`scan` bodies stay per lane.** A scan's state is per instrument, and a `cs_*` op inside the step would need all lanes to step together; W0306 rejects it in v1.
 - **The broker (D7)** becomes per-lane like any other stateful node: `N` `Broker` states, each stepping on its lane's present rows. The account-level outputs (`equity`, `cash`) are summed across lanes in lane order by a `cs_sum` node.
-- **IR:** header `weir-ir 4`, a `lanes 1` line marking a panel program, and new ops `cs_rank`, `cs_mean`, `cs_demean`, `cs_zscore`, `cs_count`, `cs_top`, `cs_sum`, with `by` and `among` as optional arguments (an empty slot is a constant NaN) and `n`, `pct`, `ddof` as parameters. Single-instrument programs keep `weir-ir 3` semantics, which is a panel with one lane always present.
+- **IR:** the next free IR version (4 went to #34, 5 to fixed-point prices in #38 and 6 is planned for 0006's saved format), a `lanes 1` line marking a panel program, and new ops `cs_rank`, `cs_mean`, `cs_demean`, `cs_zscore`, `cs_count`, `cs_top`, `cs_sum`, with `by` and `among` as optional arguments (an empty slot is a constant NaN) and `n`, `pct`, `ddof` as parameters. Single-instrument programs keep their current semantics, which is a panel with one lane always present.
 - **FFI:** `weir_panel_batch(inputs, presence, t, n, out)` with lane-major arrays, and `weir_stream_update_panel(values, presence, out)`. No variable-length data crosses the boundary; the long-frame and assembler bookkeeping are Python.
 - **Assembler (Python only).** It buffers per-instrument ticks by timestamp, closes a timestamp by the D6 rule, calls `update` once per closed cross-section, and appends what it sent (including presence) to `live.log`. The engine never sees time-of-arrival, so its output is a pure function of the log.
 
