@@ -1,0 +1,25 @@
+# Throwaway prototype for docs/design/0001-jit.md (LUC-16, GitHub #1).
+# Not a workspace member and not a dependency of the engine: CI never builds it.
+#   cd engine/experiments/jit && cargo run --release
+[package]
+name = "weir-jit-experiment"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# its own workspace root, so cargo never treats it as part of `engine/`
+[workspace]
+
+[dependencies]
+weir-engine = { path = "../.." }
+cranelift-codegen = "0.138"
+cranelift-frontend = "0.138"
+cranelift-jit = "0.138"
+cranelift-module = "0.138"
+cranelift-native = "0.138"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = 1

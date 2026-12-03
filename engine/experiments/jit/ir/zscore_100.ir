@@ -1,0 +1,9 @@
+weir-ir 3
+inputs 1
+nodes 5
+input 0 1 0.0
+rmean 1 0 1 100.0
+sub 2 0 1 0
+rstd 1 0 1 100.0
+div 2 2 3 0
+output 4

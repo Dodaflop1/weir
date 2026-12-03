@@ -1,0 +1,22 @@
+weir-ir 3
+inputs 1
+nodes 18
+input 0 1 0.0
+ema 1 0 1 12.0
+ema 1 0 1 26.0
+gt 2 1 2 0
+lag 1 1 1 1.0
+lag 1 2 1 1.0
+le 2 4 5 0
+and 2 3 6 0
+const 0 1 1.0
+lt 2 1 2 0
+ge 2 4 5 0
+and 2 9 10 0
+const 0 1 -1.0
+const 0 1 0.0
+where 3 11 12 13 0
+where 3 7 8 14 0
+isnan 1 15 0
+where 3 16 13 15 0
+output 17
