@@ -177,7 +177,9 @@ Through the Python binding Weir is about **430× faster** per tick. Inside the e
 | `mean_rev` | 10,000,000 | 416 ms | 301 ms | 1.4× | **4.5e-06** | 5.5e-15 |
 | `vwap_dev` | 10,000,000 | 613 ms | 357 ms | 1.7× | 3.6e-10 | 3.3e-10 |
 
-Honest reading: on whole-history backtests Weir is only modestly faster than pandas, whose rolling functions are already compiled C. The large win is **live updates**, plus **accuracy on long series**: pandas' rolling std error grows with series length, while Weir's stays at machine precision. (`vwap_dev` errors are similar for both because they are dominated by the conditioning of the signal itself.) Full results are in [bench/results.md](bench/results.md).
+Honest reading: on whole-history backtests Weir is only modestly faster than pandas, whose rolling functions are already compiled C. The large win is **live updates**, plus **accuracy on long series**: pandas' rolling std error grows with series length, while Weir's stays at machine precision. (`vwap_dev` errors are similar for both because they are dominated by the conditioning of the signal itself.)
+
+**Against Polars and Numba** (six signals, including an EMA crossover, UT Bot's `scan` trailing stop and a multi-output signal; measured on a different machine): live, Weir is still about 100–450× faster per tick than recomputing a trailing buffer with pandas or Polars. But **a hand-written Numba streaming loop is faster than Weir**. Called once per tick from Python it is 2–3.5× faster. In a compiled loop it is anywhere from about the same speed to 30× faster, and the gap is largest on simple recursive signals such as `ema_cross` and `ut_bot`. On batch rolling statistics, Weir, Polars and Numba are within about 1.3× of each other. Over Numba, Weir gives you accuracy on long series, one definition for backtest and live, and lookahead and unit checks at compile time, not raw speed. Full results and the write-up are in [bench/results.md](bench/results.md).
 
 ## How it works
 
