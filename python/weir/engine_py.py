@@ -21,7 +21,7 @@ from collections import deque
 import numpy as np
 
 from . import clock
-from .ticks import MAX_TICKS, price_to_ticks, ticks_to_price, warn_overflow
+from .ticks import MAX_TICKS, NEAREST_TIES_UP, price_to_ticks, ticks_to_price, warn_overflow
 
 NAN = float("nan")
 
@@ -814,7 +814,7 @@ def make_multi(node, overflow=None):
     if node.op == "scan":
         return Scan(node.body, node.params, overflow)
     if node.op == "broker":
-        return Broker(node.params)
+        return Broker(node.params, overflow)
     raise ValueError(f"unknown multi-output op {node.op!r}")
 
 
@@ -822,12 +822,12 @@ def make_multi(node, overflow=None):
 # Broker params, in order (see weir.orders, which builds them):
 #   policy (0 ignore entries while in a position, 1 reverse), size mode
 #   (0 units, 1 notional, 2 fraction of cash, 3 amount at risk to the stop), size value, point value,
-#   capital, adverse price move per fill (slippage + half spread), commission
+#   capital, adverse move per fill (price units or ticks), commission
 #   rate (of notional), commission per unit, commission per order,
 #   stop mode, target mode (0 none, 1 absolute price, 2 relative to the fill:
-#   fill * (1 + side * r)), frozen (1: levels fixed at the signal bar),
-#   entry type (0 market, 1 limit), break-even mode (as stop mode),
-#   market-on-close (1: the strategy has an `exit_on_close` rule).
+#   fill * (1 + side * r), 3 already in ticks), frozen (1: fixed at the signal bar),
+#   entry type (0 market, 1 absolute limit, 2 limit in ticks), break-even mode,
+#   market-on-close flag, optional exact tick numerator and denominator.
 # Args: open, high, low, close, entry, exit, stop, target, limit price,
 #   exit on close, break-even trigger.
 BROKER_OUTPUTS = ("position", "avg_price", "cash", "equity", "entry_price", "exit_price", "exit_reason",
@@ -835,7 +835,7 @@ BROKER_OUTPUTS = ("position", "avg_price", "cash", "equity", "entry_price", "exi
 STOP, TARGET, EXIT, REVERSE, CLOSE = 1.0, 2.0, 3.0, 4.0, 5.0  # exit_reason codes
 
 
-def tv_exit_fill(side, o, h, l, stop, target):
+def tv_exit_fill(side, o, h, l, stop, target, ticked=False):
     """TradingView's broker emulator for one bar with an active stop and/or
     target: a gap through a level fills at the open; when the bar touches both,
     the path goes to the extreme nearer the open first. Returns (price, reason)
@@ -854,7 +854,7 @@ def tv_exit_fill(side, o, h, l, stop, target):
             return o, TARGET
         hit_s, hit_t = has_s and h >= stop, has_t and l <= target
     if hit_s and hit_t:
-        high_first = (h - o) < (o - l)  # open nearer the high: O -> H -> L -> C
+        high_first = (int(h) - int(o) < int(o) - int(l)) if ticked else (h - o) < (o - l)
         if side > 0:
             return (target, TARGET) if high_first else (stop, STOP)
         return (stop, STOP) if high_first else (target, TARGET)
@@ -894,10 +894,12 @@ class Broker:
     The arithmetic order (``gross = (qty * pv) * (px - avg)``, ``pnl = gross -
     commission``) is part of the specification: the Rust kernel mirrors it."""
 
-    def __init__(self, params):
+    def __init__(self, params, overflow=None):
         (self.policy, self.size_mode, self.size_value, self.pv, capital, self.adv, self.c_rate, self.c_unit,
          self.c_order, self.stop_mode, self.target_mode, self.frozen, self.entry_type, self.be_mode,
-         self.moc) = params
+         self.moc) = params[:15]
+        self.tick = params[15:]
+        self.overflow = overflow
         if self.policy != 0.0 and (self.entry_type != 0.0 or self.moc != 0.0):
             raise ValueError("limit entries and market-on-close need the 'ignore' policy")
         self.cash = capital
@@ -913,62 +915,84 @@ class Broker:
         self.target = NAN
         self.pinned = False      # the break-even trigger fired: the target stays at the entry price
 
-    def _level(self, mode, v, side):
-        if mode == 1.0:
+    def _price(self, px):
+        return ticks_to_price(px, *self.tick) if self.tick else px
+
+    def _round_level(self, px):
+        if self.tick:
+            return self.overflow.checked(price_to_ticks(px, *self.tick, NEAREST_TIES_UP))
+        return px
+
+    def _level(self, mode, v, side, px):
+        if mode == 3.0:
             return v
+        if mode == 1.0:
+            return self._round_level(v)
         if mode == 2.0:
-            return self.avg * (1.0 + side * v)
+            return self._round_level(self._price(px) * (1.0 + side * v))
         return NAN
+
+    def _fill_price(self, raw, offset):
+        if self.tick:
+            return self.overflow.checked(int(raw) + int(offset))
+        return raw + offset
+
+    def _money_move(self, q, px):
+        weight = q * self.pv
+        if not self.tick:
+            return weight * (px - self.avg)
+        delta = int(px) - int(self.avg)
+        p, denom = self.tick
+        # p and denom are at most 2^53 (W0210): round the integer product once, as the Rust broker does
+        return (weight * (delta * p)) / denom
 
     def _comm(self, q, px):
         a = abs(q)
-        return ((a * self.pv) * px) * self.c_rate + a * self.c_unit + self.c_order
+        return ((a * self.pv) * self._price(px)) * self.c_rate + a * self.c_unit + self.c_order
 
-    def _size(self, side, px):
+    def _size(self, side, px, stop):
         m = self.size_mode
         if m == 0.0:
             return side * self.size_value
-        if m == 1.0:
-            return side * (self.size_value / (px * self.pv))
-        if m == 2.0:
-            return side * ((self.size_value * self.cash) / (px * self.pv))
+        if m == 1.0 or m == 2.0:
+            value = self.size_value if m == 1.0 else self.size_value * self.cash
+            denom = self._price(px) * self.pv
+            return NAN if self.tick and denom == 0.0 else side * (value / denom)
         # risk: a fixed amount lost if the stop is hit
-        level = self._level_at_fill(self.stop_mode, self.pend_stop, side, px)
-        dist = abs(px - level) * self.pv
+        delta = (int(px) - int(stop)) if self.tick and not _isnan(stop) else px - stop
+        dist = self._price(abs(delta)) * self.pv
         return side * (self.size_value / dist) if dist > 0.0 else NAN
-
-    def _level_at_fill(self, mode, v, side, px):
-        if mode == 1.0:
-            return v
-        if mode == 2.0:
-            return px * (1.0 + side * v)
-        return NAN
 
     def _open(self, side, raw, out):
         """Fill the pending entry at ``raw`` (before costs)."""
-        px = raw + side * self.adv
-        q = self._size(side, px)
+        px = self._fill_price(raw, side * self.adv)
+        valid = not (self.tick and _isnan(px))
+        stop = self._level(self.stop_mode, self.pend_stop, side, px) if valid and self.size_mode == 3.0 else NAN
+        q = self._size(side, px, stop) if valid else NAN
         if not _isnan(q) and q != 0.0:
             comm = self._comm(q, px)
             self.cash = self.cash - comm
             self.qty, self.avg, self.entry_comm = q, px, comm
             self.pinned = False
             if self.frozen != 0.0:
-                self.stop = self._level(self.stop_mode, self.pend_stop, side)
-                self.target = self._level(self.target_mode, self.pend_target, side)
+                self.stop = stop if self.size_mode == 3.0 else self._level(self.stop_mode, self.pend_stop, side, px)
+                self.target = self._level(self.target_mode, self.pend_target, side, px)
             out[4], out[12] = px, q
         self.pend, self.pend_limit = 0.0, NAN
 
     def _close(self, px, reason, out):
         side = 1.0 if self.qty > 0.0 else -1.0
-        px = px - side * self.adv
-        gross = (self.qty * self.pv) * (px - self.avg)
+        px = self._fill_price(px, -side * self.adv)
+        if self.tick and _isnan(px):
+            return False
+        gross = self._money_move(self.qty, px)
         pnl = gross - self._comm(self.qty, px)
         self.cash = self.cash + pnl
         out[5], out[6], out[7] = px, reason, pnl - self.entry_comm
         self.qty, self.avg, self.entry_comm = 0.0, NAN, 0.0
         self.stop = self.target = NAN
         self.pinned = False
+        return True
 
     def step(self, args) -> list:
         o, h, l, c, entry, exit_, stop_in, target_in, limit_in, on_close, be_in = args
@@ -981,9 +1005,10 @@ class Broker:
         # 1. the open, then intrabar
         if self.pend != 0.0 and _isnan(self.pend_limit):
             side = self.pend
-            if self.qty != 0.0:
-                self._close(o, REVERSE, out)
-            self._open(side, o, out)
+            if self.qty == 0.0 or self._close(o, REVERSE, out):
+                self._open(side, o, out)
+            else:
+                self.pend = 0.0
         elif self.pend != 0.0 and self.qty == 0.0:  # a resting limit entry
             side, lim = self.pend, self.pend_limit
             if side > 0.0:
@@ -996,7 +1021,7 @@ class Broker:
             self._close(o, EXIT, out)
         elif self.qty != 0.0:  # brackets: never on the bar the entry filled (the branches above)
             side = 1.0 if self.qty > 0.0 else -1.0
-            fill, why = tv_exit_fill(side, o, h, l, self.stop, self.target)
+            fill, why = tv_exit_fill(side, o, h, l, self.stop, self.target, bool(self.tick))
             if fill is not None:
                 self._close(fill, why, out)
         self.pend_exit = False
@@ -1007,30 +1032,35 @@ class Broker:
             self._close(c, CLOSE, out)
         if self.qty != 0.0 and self.frozen == 0.0:
             side = 1.0 if self.qty > 0.0 else -1.0
-            given = [(m, v) for m, v in ((self.stop_mode, stop_in), (self.target_mode, target_in)) if m != 0.0]
-            if given and not any(_isnan(v) for _, v in given):  # levels are replaced together
-                if self.stop_mode != 0.0:
-                    self.stop = self._level(self.stop_mode, stop_in, side)
-                if self.target_mode != 0.0 and not self.pinned:
-                    self.target = self._level(self.target_mode, target_in, side)
+            s_on, t_on = self.stop_mode != 0.0, self.target_mode != 0.0
+            any_nan = (s_on and _isnan(stop_in)) or (t_on and _isnan(target_in))
+            if (s_on or t_on) and not any_nan:  # levels are replaced together
+                stop = self._level(self.stop_mode, stop_in, side, self.avg)
+                target = self._level(self.target_mode, target_in, side, self.avg) if not self.pinned else self.target
+                if not self.tick or not ((s_on and _isnan(stop)) or (t_on and not self.pinned and _isnan(target))):
+                    if s_on:
+                        self.stop = stop
+                    if t_on and not self.pinned:
+                        self.target = target
         if self.qty != 0.0 and self.be_mode != 0.0 and not self.pinned:
             side = 1.0 if self.qty > 0.0 else -1.0
-            trigger = self._level(self.be_mode, be_in, side)
+            trigger = self._level(self.be_mode, be_in, side, self.avg)
             if (l < trigger) if side > 0.0 else (h > trigger):  # False for a NaN trigger
                 self.target, self.pinned = self.avg, True
         if not _isnan(entry) and entry != 0.0:
             side = 1.0 if entry > 0.0 else -1.0
             held = 0.0 if self.qty == 0.0 else (1.0 if self.qty > 0.0 else -1.0)
             if self.entry_type != 0.0:  # a limit rests even while in a position, and fills once flat
-                if not _isnan(limit_in):
-                    self.pend, self.pend_limit, self.pend_stop, self.pend_target = side, limit_in, stop_in, target_in
+                lim = limit_in if self.entry_type == 2.0 else self._round_level(limit_in)
+                if not _isnan(lim):
+                    self.pend, self.pend_limit, self.pend_stop, self.pend_target = side, lim, stop_in, target_in
             elif held == 0.0 or (self.policy == 1.0 and held != side):
                 self.pend, self.pend_stop, self.pend_target = side, stop_in, target_in
         market_entry = self.pend != 0.0 and _isnan(self.pend_limit)
         if not market_entry and self.qty != 0.0 and not _isnan(exit_) and exit_ != 0.0:
             self.pend_exit = True
 
-        equity = self.cash + ((self.qty * self.pv) * (c - self.avg) if self.qty != 0.0 else 0.0)
+        equity = self.cash + (self._money_move(self.qty, c) if self.qty != 0.0 else 0.0)
         out[0], out[1], out[2], out[3] = self.qty, self.avg, self.cash, equity
         out[8], out[9], out[10], out[11] = self.pend, 1.0 if self.pend_exit else 0.0, self.stop, self.target
         out[13], out[14] = self.pend_limit, 1.0 if moc else 0.0

@@ -173,6 +173,17 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize) -> Res
             ops.push(make_fixed(head, &args, &tokens, ln)?);
             continue;
         }
+        if head == "broker" && np == broker::N_PARAMS + 2 {
+            // a broker on the tick grid: the usual params, then the tick's numerator and denominator
+            let tokens = tokens.collect::<Res<Vec<_>>>()?;
+            let (params, tick) = tokens.split_at(broker::N_PARAMS);
+            let params = params.iter().map(|p| p.parse().map_err(|_| perr(ln, "bad param")))
+                .collect::<Res<Vec<f64>>>()?;
+            let scale = if tick == ["0", "0"] { None } else { Some(tick_scale("broker", tick[0], tick[1], ln)?) };
+            let b = Broker::with_ticks(&args, &params, scale).map_err(|e| perr(ln, e))?;
+            ops.push(Op::Broker(Box::new(b)));
+            continue;
+        }
         let params: Vec<f64> = tokens.map(|p| p?.parse().map_err(|_| perr(ln, "bad param")))
             .collect::<Res<_>>()?;
         let op = match head {
@@ -232,17 +243,23 @@ fn int_param(s: &str) -> Option<Result<i64, bool>> {
     (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(Err(s.starts_with('-')))
 }
 
+fn tick_int(op: &str, s: &str, ln: usize) -> Res<Result<i64, bool>> {
+    int_param(s).ok_or_else(|| perr(ln, format!("`{op}` needs integer parameters")))
+}
+
+/// A tick size p/q: both components positive and at most 2^53 (W0210 in the compiler).
+fn tick_scale(op: &str, p: &str, q: &str, ln: usize) -> Res<TickScale> {
+    let (p, q) = (tick_int(op, p, ln)?, tick_int(op, q, ln)?);
+    if matches!(p, Ok(..=0) | Err(true)) || matches!(q, Ok(..=0) | Err(true)) {
+        return Err(perr(ln, format!("`{op}` needs positive tick components")));
+    }
+    p.ok().zip(q.ok()).and_then(|(p, q)| TickScale::new(p, q))
+        .ok_or_else(|| perr(ln, format!("`{op}`: tick components must be at most 2^53")))
+}
+
 fn make_fixed(op: &str, args: &[usize], params: &[&str], ln: usize) -> Res<Op> {
-    let int = |s: &str| int_param(s).ok_or_else(|| perr(ln, format!("`{op}` needs integer parameters")));
-    // A tick size p/q: both components positive and at most 2^53 (W0210 in the compiler).
-    let tick = |p: &str, q: &str| -> Res<TickScale> {
-        let (p, q) = (int(p)?, int(q)?);
-        if matches!(p, Ok(..=0) | Err(true)) || matches!(q, Ok(..=0) | Err(true)) {
-            return Err(perr(ln, format!("`{op}` needs positive tick components")));
-        }
-        p.ok().zip(q.ok()).and_then(|(p, q)| TickScale::new(p, q))
-            .ok_or_else(|| perr(ln, format!("`{op}`: tick components must be at most 2^53")))
-    };
+    let int = |s: &str| tick_int(op, s, ln);
+    let tick = |p: &str, q: &str| tick_scale(op, p, q, ln);
     let kernel = match (op, args.len(), params) {
         ("iadd", 2, []) => Fixed::Add,
         ("isub", 2, []) => Fixed::Sub,

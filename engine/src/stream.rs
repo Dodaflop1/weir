@@ -36,11 +36,11 @@ pub(crate) fn run_row(ops: &mut [Op], vals: &mut [f64], inputs: &[f64], overflow
             }
             Op::Broker(b) => {
                 let b: &mut Broker = b;
-                let mut row = [0.0f64; broker::N_ARGS];
-                for (r, &c) in row.iter_mut().zip(&b.args) {
+                let mut args = [0.0f64; broker::N_ARGS];
+                for (r, &c) in args.iter_mut().zip(&b.args) {
                     *r = vals[c];
                 }
-                b.step(&row);
+                b.step_with_overflow(&args, overflow, row);
                 vals[i + 1..i + broker::N_OUT].copy_from_slice(&b.out[1..]);
                 b.out[0]
             }

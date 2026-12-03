@@ -176,7 +176,7 @@ impl Overflow {
     }
 
     #[inline]
-    fn checked(&mut self, ticks: i128, row: usize) -> f64 {
+    pub(crate) fn checked(&mut self, ticks: i128, row: usize) -> f64 {
         if (-i128::from(MAX_TICKS)..=i128::from(MAX_TICKS)).contains(&ticks) {
             ticks as f64
         } else {
@@ -201,7 +201,7 @@ impl TickScale {
         (ok(p) && ok(q)).then_some(Self { p, q })
     }
 
-    fn ticks_to_price(&self, ticks: i64) -> f64 {
+    pub(crate) fn ticks_to_price(&self, ticks: i64) -> f64 {
         let numerator = i128::from(ticks) * i128::from(self.p);
         if (-i128::from(MAX_TICKS)..=i128::from(MAX_TICKS)).contains(&numerator) {
             return numerator as f64 / self.q as f64;
@@ -211,7 +211,13 @@ impl TickScale {
         if numerator < 0 { -magnitude } else { magnitude }
     }
 
-    fn price_to_ticks(&self, price: f64, overflow: &mut Overflow, row: usize) -> f64 {
+    pub(crate) fn price_to_ticks(&self, price: f64, overflow: &mut Overflow, row: usize) -> f64 {
+        if price.is_nan() {
+            return NAN;
+        }
+        if !price.is_finite() {
+            return overflow.record(row);
+        }
         // Keep the two roundings, in this order, as in ticks._scale_scalar.
         let scaled = (price * self.q as f64) / self.p as f64;
         if scaled.abs() > MAX_TICKS as f64 {
@@ -220,6 +226,12 @@ impl TickScale {
         let whole = scaled.floor();
         let ticks = whole as i128 + i128::from(scaled - whole >= 0.5);
         overflow.checked(ticks, row)
+    }
+
+    /// `weight * (delta ticks as a price)`, rounding the integer product
+    /// `delta * p` once to f64, as the Python broker's `_money_move`.
+    pub(crate) fn money_move(&self, weight: f64, delta: i64) -> f64 {
+        (weight * (i128::from(delta) * i128::from(self.p)) as f64) / self.q as f64
     }
 }
 

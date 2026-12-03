@@ -39,7 +39,7 @@ pub(crate) fn run(ir: &Ir, inputs: &[&[f64]], t: usize, out: &mut [f64]) -> Over
                     for (r, c) in row.iter_mut().zip(&args) {
                         *r = c[ti];
                     }
-                    b.step(&row);
+                    b.step_with_overflow(&row, &mut overflow, ti);
                     for (o, &y) in outs.iter_mut().zip(&b.out) {
                         o[ti] = y;
                     }

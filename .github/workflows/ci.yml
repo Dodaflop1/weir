@@ -1,8 +1,18 @@
 name: tests
 
 on:
+  # Pull requests run once, on the pull_request event. Pushes to branches with
+  # an open PR used to start a second, identical run, which doubled the demand
+  # on GitHub's scarce macOS runners and left cancelled duplicates that block
+  # the required checks on main.
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint:
