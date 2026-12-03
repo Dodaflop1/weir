@@ -1,10 +1,11 @@
 """Benchmarks: Weir vs pandas, Polars and Numba, on backtests and on live per-tick updates.
 
-    pip install -r bench/requirements.txt    # benchmark-only: pandas, polars, numba
+    pip install -r bench/requirements.txt    # benchmark-only: pandas, polars, pyarrow, numba
     python scripts/build_engine.py           # Weir's Rust engine
     python bench/bench.py                    # rewrites the tables in bench/results.md
 
-Polars and Numba are needed only here; they are not dependencies of Weir.
+Polars, pyarrow and Numba are needed only here; they are not dependencies of
+Weir (which reads Polars and Arrow input through its optional extras).
 
 Each competitor is written the way a competent user of that library would
 write it: pandas and Polars use their vectorised rolling / ewm expressions,
@@ -41,6 +42,7 @@ import pandas as pd  # noqa: E402
 try:
     import numba  # noqa: E402
     import polars as pl  # noqa: E402
+    import pyarrow as pa  # noqa: E402
     from numba import njit  # noqa: E402
 except ImportError as e:  # pragma: no cover
     sys.exit(f"{e}\nthe benchmark needs its own extras: pip install -r bench/requirements.txt")
@@ -584,6 +586,72 @@ def run_batch(sizes):
     return rows
 
 
+# =================================================================== input formats
+INPUT_SIG = mean_rev  # two float64 inputs, one output
+INPUT_REPEAT = 7
+
+
+def input_variants(a):
+    """The same `close` / `vol` data in each input format Weir's ``backtest`` takes.
+    Each entry: (label, data, how weir should read it, reference inputs as numpy).
+    The last two need a conversion: one null in `vol` (becomes NaN), and an Arrow
+    table in 16 record batches (each column is chunked, so the chunks are joined)."""
+    cols = {k: a[k] for k, _ in INPUT_SIG.inputs}
+    T = len(cols["close"])
+    hole = T // 2
+    vol_nan = cols["vol"].copy()
+    vol_nan[hole] = NAN
+    chunks = pa.Table.from_pydict(cols).to_batches(max_chunksize=-(-T // 16))
+    return [
+        ("pandas DataFrame", pd.DataFrame(cols), "zero-copy", cols),
+        ("Polars DataFrame", pl.DataFrame(cols), "zero-copy", cols),
+        ("Arrow Table (1 chunk)", pa.table(cols), "zero-copy", cols),
+        ("Polars, one null in `vol`", pl.DataFrame({"close": cols["close"],
+                                                    "vol": pl.Series("vol", cols["vol"]).scatter(hole, None)}),
+         "converted", {"close": cols["close"], "vol": vol_nan}),
+        ("Arrow Table (16 chunks)", pa.Table.from_batches(chunks), "converted", cols),
+    ]
+
+
+def _source_buffers(data):
+    """numpy views of the input's own column memory, to check what Weir reads is that memory."""
+    if isinstance(data, pd.DataFrame):
+        return {k: data[k].to_numpy() for k in data.columns}
+    if isinstance(data, pl.DataFrame):
+        return {k: s.to_numpy(allow_copy=True) for k, s in data.to_dict().items()}
+    return {k: c.chunk(0).to_numpy(zero_copy_only=False) for k, c in zip(data.schema.names, data.columns)}
+
+
+def run_inputs(sizes):
+    """Weir's backtest fed the same data as pandas, Polars and Arrow. `convert` is
+    the step that turns the frame into the float64 arrays the engine reads (the
+    first thing ``backtest`` does); `total` is the whole ``backtest`` call,
+    including building the result in the input's own type."""
+    rows = []
+    names = [n for n, _ in INPUT_SIG.inputs]
+    for T in sizes:
+        a = make_data(T)
+        for label, data, expect, ref_cols in input_variants(a):
+            # ---- correctness, before any timing
+            arrays, _ = INPUT_SIG._columns(data, {})
+            src = _source_buffers(data)
+            copied = [n for n, arr in zip(names, arrays) if not np.shares_memory(arr, src[n])]
+            assert (not copied) == (expect == "zero-copy"), f"inputs {label}: copied {copied}, expected {expect}"
+            for n, arr in zip(names, arrays):
+                assert np.array_equal(arr, ref_cols[n], equal_nan=True), f"inputs {label}: `{n}` differs"
+            want = np.asarray(INPUT_SIG.backtest(ref_cols))
+            got = np.asarray(INPUT_SIG.backtest(data), dtype=np.float64)
+            assert np.array_equal(got, want, equal_nan=True), f"inputs {label}: result differs from numpy input"
+
+            # ---- timing
+            t_conv = median_time(lambda: INPUT_SIG._columns(data, {}), INPUT_REPEAT)
+            t_total = median_time(lambda: INPUT_SIG.backtest(data), INPUT_REPEAT)
+            rows.append((label, T, expect, ", ".join(f"`{c}`" for c in copied) or "none", t_conv, t_total))
+            print(f"input {label:28s} T={T:>10,}  convert {t_conv * 1e3:8.3f} ms  total {t_total * 1e3:8.2f} ms"
+                  f"  copied: {copied or 'none'}")
+    return rows
+
+
 # =================================================================== live
 def run_live():
     a = make_data(200_000, seed=1)
@@ -706,6 +774,7 @@ def machine():
     return (f"{platform.system()} {platform.release()}, {cpu} ({os.cpu_count()} logical CPUs), "
             f"Python {platform.python_version()}, numpy {np.__version__}, pandas {pd.__version__}, "
             f"polars {pl.__version__} (POLARS_MAX_THREADS={os.environ['POLARS_MAX_THREADS']}), "
+            f"pyarrow {pa.__version__}, "
             f"numba {numba.__version__}, weir {weir.__version__} (rustc {rustc})")
 
 
@@ -722,7 +791,11 @@ def fmt_us(t):
     return "—" if t is None else (f"{t * 1e6:,.0f} µs" if t >= 1e-4 else f"{t * 1e6:.2f} µs")
 
 
-def report(batch, live, jit):
+def fmt_conv(t):
+    return f"{t * 1e6:,.0f} µs" if t >= 1e-5 else f"{t * 1e6:.1f} µs"
+
+
+def report(batch, inputs, live, jit):
     L = [
         "<!-- generated by bench/bench.py: everything between these markers is rewritten -->",
         "",
@@ -774,6 +847,23 @@ def report(batch, live, jit):
         L.append(f"| `{name}` | {T:,} | {ce('pandas')} | {ce('polars')} | {ce('numba')} | {ce('weir')} |")
     L += [
         "",
+        f"### Input formats (Weir `backtest` of `{INPUT_SIG.name}`)",
+        "",
+        "The same float64 `close` / `vol` columns passed as each kind of frame. *Convert* is the step that turns "
+        "the frame into the arrays the engine reads; *total* is the whole `backtest` call, including the result "
+        "in the input's own type (a pandas Series, a Polars Series, an Arrow array). *Copied* is checked, not "
+        "assumed: a column counts as not copied only if the engine's array shares memory with the frame's own "
+        "buffer. Every variant's result is checked against the same data passed as numpy arrays. "
+        f"Median of {INPUT_REPEAT} runs.",
+        "",
+        "| input | ticks | columns copied | convert | total | total vs pandas |",
+        "|---|---:|---|---:|---:|---:|",
+    ]
+    base = {T: tot for label, T, _, _, _, tot in inputs if label == "pandas DataFrame"}
+    for label, T, _, copied, conv, tot in inputs:
+        L.append(f"| {label} | {T:,} | {copied} | {fmt_conv(conv)} | {fmt_ms(tot)} | {tot / base[T]:.2f}× |")
+    L += [
+        "",
         "### Live (one new tick → one signal value)",
         "",
         "pandas and Polars have no incremental mode, so they recompute the signal on a trailing buffer each tick. "
@@ -818,9 +908,10 @@ def report(batch, live, jit):
 def main():
     sizes = [int(s.replace("_", "")) for s in sys.argv[1:]] or [100_000, 1_000_000, 10_000_000]
     batch = run_batch(sizes)
+    inputs = run_inputs(sizes)
     live = run_live()
     jit = jit_compile_times()
-    report(batch, live, jit)
+    report(batch, inputs, live, jit)
 
 
 if __name__ == "__main__":

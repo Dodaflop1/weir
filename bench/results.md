@@ -11,7 +11,7 @@ Weir against pandas, Polars and Numba, on six signals:
 | `ut_bot` | UT Bot's ATR trailing stop: a recursive `scan` (from `case-studies/tradingview-strategies/ut_bot.py`) |
 | `bands` | one signal with four outputs (`z`, `entry`, `exit`, `ma`) sharing work |
 
-To reproduce (Polars and Numba are benchmark-only; Weir doesn't depend on them):
+To reproduce (Polars, pyarrow and Numba are benchmark-only; Weir doesn't depend on them):
 
 ```bash
 pip install -r bench/requirements.txt
