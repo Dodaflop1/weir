@@ -15,17 +15,20 @@ import ast
 import difflib
 import inspect
 import math
+import sys
 import textwrap
 from dataclasses import dataclass, field
+from functools import cached_property
 
 import numpy as np
 
-from . import clock, engine_py, frames
+from . import clock, engine_py, frames, ticks
 from .diagnostics import Diagnostic, Loc, WeirError
-from .expr import _TIME_INPUTS, _TRACES, CALENDAR_FIELDS, TIMEZONES, Expr
-from .units import ANNOTATION_TYPES, Ratio, Type
+from .expr import _TIME_INPUTS, _TRACES, CALENDAR_FIELDS, TIMEZONES, Expr, _as_float, _poison, _tick_mismatch, report
+from .units import ANNOTATION_TYPES, Ratio, Type, tick_text
 
-IR_VERSION = 4  # 2 added `scan`, 3 the time windows (trsum ... tema), 4 `barssince` and `rcount`
+IR_VERSION = 5  # fixed-point prices; existing programs still use v4
+_TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
 # nodes, one per extra state variable; see `Body` and `IR.to_text`. Other ops
@@ -39,6 +42,7 @@ ARITY = {
     "where": 3,
     "lag": 1, "rsum": 1, "rmean": 1, "rvar": 1, "rstd": 1, "rmin": 1, "rmax": 1, "ema": 1,
     "cumsum": 1, "cummax": 1, "cummin": 1, "expmean": 1, "expstd": 1, "ffill": 1,
+    "iadd": 2, "isub": 2, "imul": 1, "icumsum": 1, "irsum": 1, "t2p": 1, "p2t": 1,
     "barssince": 1, "rcount": 1,
     # time windows (#3): (value, timestamp), the window in microseconds as the parameter
     "trsum": 2, "trmean": 2, "trvar": 2, "trstd": 2, "trmin": 2, "trmax": 2, "tema": 2,
@@ -51,6 +55,7 @@ _STATE = {"lag": lambda p: p[0], "rsum": lambda p: p[0] + 6, "rmean": lambda p: 
           "rmax": lambda p: 2 * p[0] + 3, "ema": lambda p: 3, "cumsum": lambda p: 2, "cummax": lambda p: 1,
           "cummin": lambda p: 1, "expmean": lambda p: 3, "expstd": lambda p: 3, "ffill": lambda p: 1,
           "barssince": lambda p: 2, "rcount": lambda p: p[0] + 4,
+          "icumsum": lambda p: 1, "irsum": lambda p: p[0] + 2,
           # time windows: the fixed part only; they also keep 2 floats per tick inside the window
           "trsum": lambda p: 6, "trmean": lambda p: 6, "trvar": lambda p: 7, "trstd": lambda p: 7,
           "trmin": lambda p: 1, "trmax": lambda p: 1, "tema": lambda p: 4}
@@ -106,7 +111,7 @@ def _walk(nodes):
 
 def _emit(nodes, lines: list, indent: str) -> None:
     for n in nodes:
-        parts = [n.op, str(len(n.args)), *map(str, n.args), str(len(n.params)), *(repr(float(p)) for p in n.params)]
+        parts = [n.op, str(len(n.args)), *map(str, n.args), str(len(n.params)), *map(repr, n.params)]
         lines.append(indent + " ".join(parts))
         if n.body is not None:
             lines.append(indent + "{")
@@ -137,13 +142,19 @@ class IR:
         followed by its body in braces, ending with ``yield <k> <outputs...>``.
         The last line is ``output <i>``, or ``outputs <k> <i...>`` for a
         signal with several outputs."""
-        lines = [f"weir-ir {IR_VERSION}", f"inputs {len(self.inputs)}", f"nodes {len(self.nodes)}"]
+        version = IR_VERSION if self.ticked else 4
+        lines = [f"weir-ir {version}", f"inputs {len(self.inputs)}", f"nodes {len(self.nodes)}"]
         _emit(self.nodes, lines, "")
         if len(self.outputs) == 1:
             lines.append(f"output {self.outputs[0]}")
         else:
             lines.append(" ".join(["outputs", str(len(self.outputs)), *map(str, self.outputs)]))
         return "\n".join(lines) + "\n"
+
+    @cached_property
+    def ticked(self) -> bool:
+        return (any(ty.tick is not None for _, ty in self.inputs)
+                or any(n.ty.tick is not None or n.op in _TICK_PARAMS for n in self.walk()))
 
     @property
     def state_floats(self) -> int:
@@ -179,6 +190,8 @@ class _Lowerer:
     def intern(self, op, args, params, ty, body=None) -> int:
         nodes = self.nodes
         key = (op, args, params, body)
+        if ty.tick is not None:
+            key += (ty.tick,)
         if key in self.cse:
             return self.cse[key]
         if op in STATELESS and args and all(nodes[a].op == "const" for a in args):
@@ -206,7 +219,7 @@ class _Lowerer:
             if e.op == "state":
                 raise _escaped_state(e)
             args = tuple(memo[id(a)] for a in e.args)
-            params = tuple(float(p) for p in e.params)
+            params = e.params if e.op in _TICK_PARAMS else tuple(float(p) for p in e.params)
             if e.op == "const" and math.isnan(params[0]):
                 params = (float("nan"),)
             if e.op == "cal":  # a calendar field: an extra input column computed in Python
@@ -236,12 +249,12 @@ class _Lowerer:
         sub = _Lowerer()
         for j, s in enumerate(states):
             sub.memo[id(s)] = sub.intern("input", (), (float(j),), s.ty)
-        for m, i in enumerate(args):
-            sub.intern("input", (), (float(k + m),), self.nodes[i].ty)
+        capture_inputs = {i: sub.intern("input", (), (float(k + m),), self.nodes[i].ty)
+                          for m, i in enumerate(args)}
         for c, i in zip(e.args, cap_idx):
             n = self.nodes[i]
             sub.memo[id(c)] = (sub.intern("const", (), n.params, n.ty) if n.op == "const"
-                               else sub.cse[("input", (), (float(k + args.index(i)),), None)])
+                               else capture_inputs[i])
         outputs = tuple(sub.run(list(step_outputs)))
         body = Body(k, k + len(args), tuple(sub.nodes), outputs)
         idx = self.intern("scan", tuple(args), inits, e.ty, body)
@@ -318,27 +331,39 @@ def _engine(engine: str | None):
     return None  # -> python
 
 
+def _return_mismatch(expected, actual, loc, message):
+    if expected.tick is not None and actual.tick is not None:
+        return _tick_mismatch(expected, actual, loc, "match the return annotation and output with")
+    if expected.tick is not None:
+        hint = f'convert the result explicitly: `retick(x, {tick_text(expected.tick)}, rounding="nearest")`'
+    elif actual.tick is not None:
+        hint = "fix the return annotation, or convert the result with `as_float(x)`"
+    else:
+        hint = "fix the return annotation, or convert the result (divide by a reference level to get a ratio)"
+    return Diagnostic("W0403", message, loc, f"this is {actual.name}", [hint])
+
+
 class Signal:
     """A compiled signal. Use ``.backtest(...)`` on history and ``.live()`` per tick."""
 
-    def __init__(self, fn, name=None):
+    def __init__(self, fn, name=None, *, annotation_locals=None):
         self.fn = fn
         self.name = name or fn.__name__
         self.__doc__ = fn.__doc__
         self.__wrapped__ = fn
-        self.inputs, self.output_type, self.ir = self._compile()
+        self.inputs, self.output_type, self.ir = self._compile(annotation_locals)
         # several outputs: `output_type` is a dict of name -> unit, in return order
         self.output_names = list(self.output_type) if isinstance(self.output_type, dict) else None
         self._programs = {}
 
     # --- compilation --------------------------------------------------------
-    def _signature(self):
+    def _signature(self, annotation_locals=None):
         fn = self.fn
         diags = []
         fnode, start, indent, filename = _fn_ast(fn)
         arg_nodes = {a.arg: a for a in fnode.args.args} if fnode else {}
         try:
-            anns = inspect.get_annotations(fn, eval_str=True)
+            anns = inspect.get_annotations(fn, eval_str=True, locals=annotation_locals)
         except Exception:
             anns = dict(getattr(fn, "__annotations__", {}))
         params = list(inspect.signature(fn).parameters.values())
@@ -391,11 +416,9 @@ class Signal:
                                     ["return a dict with the declared names, or fix the annotation"]))
             return out, diags
         if ret_ty is not None and out.ty != ret_ty:
-            diags.append(Diagnostic("W0403", f"`{self.name}` is declared to return `{ret_ty.name}` "
-                                    f"but returns `{out.ty.name}`", ret_loc or out.loc,
-                                    f"this is {out.ty.name}",
-                                    ["fix the return annotation, or convert the result "
-                                     "(divide by a reference level to get a ratio)"]))
+            diags.append(_return_mismatch(ret_ty, out.ty, ret_loc or out.loc,
+                                          f"`{self.name}` is declared to return `{ret_ty.name}` "
+                                          f"but returns `{out.ty.name}`"))
         return out, diags
 
     def _run_fn(self, args):
@@ -431,13 +454,13 @@ class Signal:
                                         ["the names (and their order) must match the annotation"]))
             for name in ret_ty.keys() & out.keys():
                 if out[name].ty != ret_ty[name]:
-                    diags.append(Diagnostic("W0403", f"output `{name}` is declared `{ret_ty[name].name}` but is "
-                                            f"`{out[name].ty.name}`", out[name].loc or ret_loc,
-                                            f"this is {out[name].ty.name}", ["fix the annotation or the output"]))
+                    diags.append(_return_mismatch(ret_ty[name], out[name].ty, out[name].loc or ret_loc,
+                                                  f"output `{name}` is declared `{ret_ty[name].name}` but is "
+                                                  f"`{out[name].ty.name}`"))
         return out, diags
 
-    def _compile(self):
-        inputs, ret_ty, diags, where = self._signature()
+    def _compile(self, annotation_locals=None):
+        inputs, ret_ty, diags, where = self._signature(annotation_locals)
         if diags:
             raise WeirError(diags)
         args = [Expr("input", (), (float(i),), ty, None) for i, (_, ty) in enumerate(inputs)]
@@ -445,10 +468,10 @@ class Signal:
         if trace_diags:
             raise WeirError(trace_diags)
         if isinstance(out, dict):  # several outputs share one program (CSE across outputs)
-            ir = lower(list(out.values()), len(inputs))
+            ir = lower([_as_float(v) for v in out.values()], len(inputs))
             ty = {name: v.ty for name, v in out.items()}
         else:
-            ir, ty = lower(out, len(inputs)), out.ty
+            ir, ty = lower(_as_float(out), len(inputs)), out.ty
         ir.inputs = inputs + [(f"{f}({inputs[src][0]}, {tz})", Ratio) for f, tz, src in ir.derived]
         return inputs, ty, ir
 
@@ -459,21 +482,28 @@ class Signal:
                             f"or `{self.name}.live()` to run it")
         from .diagnostics import caller_loc
         loc = caller_loc()
+
+        def failed():
+            return _poison(loc) if self.output_names is None else {name: _poison(loc) for name in self.output_names}
+
         if len(args) != len(self.inputs):
-            from .expr import _poison, report
             report(Diagnostic("W0404", f"`{self.name}` takes {len(self.inputs)} inputs, got {len(args)}", loc,
                               "wrong number of arguments", []))
-            return _poison(loc)
-        from .expr import _poison, report
+            return failed()
+        if any(isinstance(a, Expr) and a.ty.is_error for a in args):
+            return failed()
         ok = True
         for (pname, ty), a in zip(self.inputs, args):
             aty = a.ty if isinstance(a, Expr) else None
             if aty is not None and not aty.is_error and aty != ty:
-                report(Diagnostic("W0404", f"`{self.name}` expects `{pname}: {ty.name}`, got `{aty.name}`", loc,
-                                  f"argument `{pname}` has the wrong unit", []))
+                if aty.tick is not None and ty.tick is not None:
+                    report(_tick_mismatch(ty, aty, loc, f"match parameter `{pname}` and argument with"))
+                else:
+                    report(Diagnostic("W0404", f"`{self.name}` expects `{pname}: {ty.name}`, got `{aty.name}`", loc,
+                                      f"argument `{pname}` has the wrong unit", []))
                 ok = False
         if not ok:
-            return _poison(loc)
+            return failed()
         # a time window inside the called signal reads the timestamp passed to it
         _TIME_INPUTS.append([a for (_, ty), a in zip(self.inputs, args) if ty.is_time and isinstance(a, Expr)])
         try:
@@ -517,7 +547,8 @@ class Signal:
                 hint = f" (did you mean {close[0]!r}?)" if close else ""
                 raise KeyError(f"`{self.name}` needs input `{name}`, but the data has no such column{hint}; "
                                f"available: {sorted(map(str, src))}")
-            arrays.append(frames.as_float64(src[name], name))
+            arr = frames.as_float64(src[name], name)
+            arrays.append(ticks.tick_counts(arr, ty.tick, name) if ty.tick is not None else arr)
         lengths = {len(a) for a in arrays}
         if len(lengths) > 1:
             raise ValueError(f"inputs have different lengths: { {n: len(a) for (n, _), a in zip(self.inputs, arrays)} }")
@@ -533,6 +564,14 @@ class Signal:
             self._programs[key] = engine.RustProgram(self.ir) if engine else engine_py.PyProgram(self.ir)
         return self._programs[key]
 
+    def _execution_engine(self, engine):
+        if self.ir.ticked:
+            if engine == "rust":
+                raise RuntimeError("the Rust engine does not support fixed-point prices (weir-ir 5); "
+                                   "use engine='python'")
+            return None
+        return _engine(engine)
+
     def backtest(self, data=None, *, engine: str | None = None, **cols):
         """Run over full history (column schedule). ``data`` is a pandas, Polars
         or Arrow frame, or a dict of arrays / columns. Returns a numpy array, a
@@ -540,8 +579,9 @@ class Signal:
         polars.Series for a Polars frame, or a pyarrow.Array for an Arrow one.
         A signal with several outputs returns a frame of the same kind (a
         pandas DataFrame for a dict) with one column each."""
+        program = self._program(self._execution_engine(engine))
         arrays, index = self._columns(data, cols)
-        return self._shape(self._program(_engine(engine)).batch(arrays), index)
+        return self._shape(program.batch(arrays), index)
 
     def _shape(self, out: np.ndarray, index, native: bool = True):
         """(k, T) engine output -> array / Series, or a DataFrame for several outputs.
@@ -560,7 +600,7 @@ class Signal:
 
     def live(self, *, engine: str | None = None) -> "LiveSignal":
         """A streaming instance: call ``.update(...)`` once per tick, O(1) work per call."""
-        return LiveSignal(self, self._program(_engine(engine)).stream())
+        return LiveSignal(self, self._program(self._execution_engine(engine)).stream())
 
     def explain(self) -> str:
         """Human-readable IR with units and the live state footprint."""
@@ -585,7 +625,7 @@ class Signal:
     @staticmethod
     def _explain_nodes(nodes, out: list, indent: str, input_name) -> None:
         def num(p):
-            return str(int(p)) if float(p).is_integer() else repr(p)
+            return str(p) if isinstance(p, int) else (str(int(p)) if p.is_integer() else repr(p))
 
         for i, n in enumerate(nodes):
             if n.op == "input":
@@ -603,7 +643,8 @@ class Signal:
                 args = ", ".join(f"%{a}" for a in n.args)
                 ps = ", ".join(num(p) for p in n.params)
                 rhs = f"{n.op}({args}{', ' + ps if ps else ''})"
-            out.append(f"{indent}%{i:<3} = {rhs:<34} : {n.ty.name}")
+            unit = n.ty.name + (" (ticks)" if n.ty.tick is not None else "")
+            out.append(f"{indent}%{i:<3} = {rhs:<34} : {unit}")
             if n.body is not None:
                 k = n.body.n_state
                 caps = n.args
@@ -631,6 +672,8 @@ class LiveSignal:
         self._stream = stream
         self._names = [n for n, _ in signal.inputs]
         self._times = [i for i, (_, ty) in enumerate(signal.inputs) if ty.is_time]
+        self._ticks = [(i, ty.tick) for i, (_, ty) in enumerate(signal.inputs) if ty.tick is not None]
+        self._row = 0
         self._last = {}  # timestamp input -> its latest value, to reject ticks that go back in time
 
     def update(self, *values, **named):
@@ -643,8 +686,11 @@ class LiveSignal:
                 raise KeyError(f"missing input {e.args[0]!r}; `{self.signal.name}` needs {self._names}") from None
         elif len(values) != len(self._names):
             raise TypeError(f"`{self.signal.name}` needs {len(self._names)} values per tick: {self._names}")
-        if self._times:  # checked before any state changes, so a rejected tick leaves the stream as it was
+        if self._times or self._ticks:  # validate everything before mutating either the clock or the stream
             values = list(values)
+            for i, tick in self._ticks:
+                arr = np.array([values[i]], dtype=np.float64)
+                values[i] = float(ticks.tick_counts(arr, tick, self._names[i], start=self._row)[0])
             for i in self._times:
                 values[i] = clock.scalar_us(values[i], self._names[i])
                 clock.check_order(np.array([values[i]]), self._names[i], after=self._last.get(i))
@@ -654,6 +700,7 @@ class LiveSignal:
             row = [np.array([float(v)]) for v in values]
             values = list(values) + [float(c[0]) for c in self.signal._derived_columns(row)]
         outs = self.signal.output_names
+        self._row += 1
         if outs is None:
             return self._stream.update(values)
         return dict(zip(outs, self._stream.update_all(values)))
@@ -661,10 +708,20 @@ class LiveSignal:
     def warmup(self, data=None, **cols):
         """Feed history tick by tick (e.g. at start of day) to fill windows; returns
         those outputs (a DataFrame for a signal with several outputs)."""
+        out, index = self._feed(data, cols)
+        return out[0] if self.signal.output_names is None else self.signal._shape(out, index)
+
+    @property
+    def overflowed(self) -> int:
+        """Number of fixed-point results that overflowed on this stream so far."""
+        return getattr(self._stream, "overflowed", 0)
+
+    def _feed(self, data, cols):
         arrays, index = self.signal._columns(data, cols)
         self._check_history(arrays)
         out = self._stream.feed(arrays)
-        return out[0] if self.signal.output_names is None else self.signal._shape(out, index)
+        self._row += out.shape[1]
+        return out, index
 
 
     def _check_history(self, arrays) -> None:
@@ -684,11 +741,13 @@ def signal(fn=None, *, name: str | None = None):
     ``Ratio``, ``Bool``). The function runs once at decoration time to build
     and check the expression graph; it never sees data.
     """
-    def build(f):
+    def build(f, annotation_locals=None):
+        if annotation_locals is None:
+            annotation_locals = sys._getframe(1).f_locals
         try:
-            return Signal(f, name)
+            return Signal(f, name, annotation_locals=annotation_locals)
         except WeirError as e:
             # drop the compiler's internal frames: the report already points at user code
             raise e.with_traceback(None) from None
 
-    return build if fn is None else build(fn)
+    return build if fn is None else build(fn, sys._getframe(1).f_locals)

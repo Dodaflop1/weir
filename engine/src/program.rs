@@ -307,6 +307,9 @@ impl Program {
     pub fn parse(text: &str) -> Result<Program, String> {
         let mut lines = text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty());
         let header = lines.next().ok_or("empty IR")?.1;
+        if header.trim() == "weir-ir 5" {
+            return Err("fixed-point prices (weir-ir 5) require the Python engine".into());
+        }
         // each version only adds ops (2: scans, 3: time windows, 4: `barssince`, `rcount`),
         // so all parse the same way
         if !matches!(header.trim(), "weir-ir 1" | "weir-ir 2" | "weir-ir 3" | "weir-ir 4") {

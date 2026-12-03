@@ -218,6 +218,12 @@ fills it): the window reads it. If the signal has several `Time` inputs, say
 which one with `t=`: `rolling_mean(x, "5min", t=t)`. `t=` must be the input
 itself, not an expression built from it, and only applies to time windows; a
 window given as a whole number counts ticks and needs no timestamp.""",
+    "W0208": """Incompatible fixed-point prices or an off-grid value.
+
+Different tick sizes cannot be combined implicitly. Use `retick(x, tick)` when
+the new tick divides the old one, or specify `rounding="nearest"` explicitly.
+A literal used as a ticked price must be a whole number of ticks. Use a grid
+multiple or convert with `as_float(x)` before operating on fractional prices.""",
     "W0301": """Invalid window or lag.
 
 Windows and lags must be constants known at compile time: a whole number of

@@ -15,9 +15,13 @@ modes produce bit-identical results by construction.
 from __future__ import annotations
 
 import math
+import operator
+import warnings
 from collections import deque
 
 import numpy as np
+
+from .ticks import MAX_TICKS, price_to_ticks, ticks_to_price
 
 NAN = float("nan")
 
@@ -143,6 +147,69 @@ BINARY = {
     "and": _and,
     "or": _or,
 }
+
+CHECKED = {"iadd", "isub", "imul", "icumsum", "irsum", "p2t"}
+
+
+class _Overflow:
+    """Per-run overflow accounting, shared with every nested scan."""
+
+    def __init__(self):
+        self.row = 0
+        self.count = 0
+        self.first = None
+
+    def checked(self, value):
+        if abs(value) <= MAX_TICKS:
+            return float(value)
+        if _isnan(value):
+            return NAN
+        self.count += 1
+        self.first = self.row if self.first is None else min(self.first, self.row)
+        return NAN
+
+    def at(self, row, fn, *args):
+        self.row = row
+        return fn(*args)
+
+    def warn(self):
+        if self.count:
+            warnings.warn(f"fixed-point overflow: {self.count} result(s) exceeded ±2^53 ticks "
+                          f"(first at row {self.first})", RuntimeWarning, stacklevel=3)
+
+
+class IntSum:
+    """Cumulative sum, or a full rolling window when a size is supplied."""
+
+    def __init__(self, overflow, size=None):
+        self.overflow = overflow
+        self.size = size
+        self.values = deque()
+        self.total = 0
+        self.nans = 0
+
+    def step(self, value):
+        missing = _isnan(value)
+        item = None if missing else int(value)
+        if self.size is None:
+            if missing:
+                return NAN
+            self.total += item
+        else:
+            if len(self.values) == self.size:
+                old = self.values.popleft()
+                if old is None:
+                    self.nans -= 1
+                else:
+                    self.total -= old
+            self.values.append(item)
+            if missing:
+                self.nans += 1
+            else:
+                self.total += item
+            if len(self.values) < self.size or self.nans:
+                return NAN
+        return self.overflow.checked(self.total)
 
 
 # --- compensated summation (Neumaier) ---------------------------------------
@@ -720,7 +787,7 @@ def make_stateful(op, params):
     raise ValueError(f"unknown stateful op {op!r}")
 
 
-def _node_fn(op, params):
+def _node_fn(op, params, overflow=None):
     """A per-tick function for one IR node: f(*arg_values) -> value."""
     if op in UNARY:
         return UNARY[op]
@@ -731,14 +798,27 @@ def _node_fn(op, params):
     if op == "pow":
         k = params[0]
         return lambda x: _pow(x, k)
+    if op in ("iadd", "isub"):
+        combine = operator.add if op == "iadd" else operator.sub
+        return lambda a, b: NAN if _isnan(a) or _isnan(b) else overflow.checked(combine(int(a), int(b)))
+    if op == "imul":
+        return lambda x: NAN if _isnan(x) else overflow.checked(int(x) * params[0])
+    if op == "irsum":
+        return IntSum(overflow, int(params[0])).step
+    if op == "icumsum":
+        return IntSum(overflow).step
+    if op == "t2p":
+        return lambda x: ticks_to_price(x, *params)
+    if op == "p2t":
+        return lambda x: overflow.checked(price_to_ticks(x, *params))
     return make_stateful(op, params).step
 
 
-def make_multi(node):
+def make_multi(node, overflow=None):
     """A kernel with several outputs: ``step(list_of_args) -> list of n_out values``.
     Outputs 1..k-1 land in the ``slot`` nodes that follow the node."""
     if node.op == "scan":
-        return Scan(node.body, node.params)
+        return Scan(node.body, node.params, overflow)
     if node.op == "broker":
         return Broker(node.params)
     raise ValueError(f"unknown multi-output op {node.op!r}")
@@ -966,7 +1046,7 @@ class Broker:
 class _Rows:
     """Row schedule over a list of IR nodes: every node runs once per call."""
 
-    def __init__(self, nodes):
+    def __init__(self, nodes, overflow=None):
         self.nodes = nodes
         self.fns = []
         self.multi = [node.n_out > 1 or node.op == "scan" for node in nodes]
@@ -974,9 +1054,9 @@ class _Rows:
             if node.op in ("input", "const", "slot"):
                 self.fns.append(None)
             elif multi:
-                self.fns.append(make_multi(node))
+                self.fns.append(make_multi(node, overflow))
             else:
-                self.fns.append(_node_fn(node.op, node.params))
+                self.fns.append(_node_fn(node.op, node.params, overflow))
         self.vals = [NAN] * len(nodes)
 
     def run(self, inputs) -> list:
@@ -1003,10 +1083,10 @@ class Scan:
     ``[previous state..., captures...]`` and take its outputs as the new state.
     Both schedules run this row by row, so they agree bit for bit."""
 
-    def __init__(self, body, inits):
+    def __init__(self, body, inits, overflow=None):
         self.k = body.n_state
         self.outputs = body.outputs
-        self.rows = _Rows(body.nodes)
+        self.rows = _Rows(body.nodes, overflow)
         self.state = [float(v) for v in inits]
         self._nan = [NAN] * self.k
 
@@ -1028,6 +1108,7 @@ class PyProgram:
     def batch(self, columns: list[np.ndarray]) -> np.ndarray:
         """Column schedule: run each node over its full input column."""
         ir = self.ir
+        overflow = _Overflow() if ir.ticked else None
         T = len(columns[0]) if columns else 0
         cols: list = [None] * len(ir.nodes)
         for i, node in enumerate(ir.nodes):
@@ -1039,10 +1120,12 @@ class PyProgram:
                 continue
             if node.n_out > 1 or node.op == "scan":
                 # multi-output kernels (e.g. a scan's recurrence) step row by row
-                k = make_multi(node)
+                k = make_multi(node, overflow)
                 args = [cols[a] for a in node.args]
                 outs = [[NAN] * T for _ in range(node.n_out)]
                 for t in range(T):
+                    if overflow is not None:
+                        overflow.row = t
                     r = k.step([c[t] for c in args])
                     for j in range(node.n_out):
                         outs[j][t] = r[j]
@@ -1050,8 +1133,11 @@ class PyProgram:
                 continue
             if node.op == "slot":
                 continue  # filled in by the multi-output node before it
-            f = _node_fn(node.op, node.params)
+            f = _node_fn(node.op, node.params, overflow)
             args = [cols[a] for a in node.args]
+            if node.op in CHECKED:
+                cols[i] = [overflow.at(t, f, *values) for t, values in enumerate(zip(*args))]
+                continue
             if len(args) == 1:
                 a0 = args[0]
                 cols[i] = [f(a0[t]) for t in range(T)]
@@ -1061,6 +1147,8 @@ class PyProgram:
             else:
                 a0, a1, a2 = args
                 cols[i] = [f(a0[t], a1[t], a2[t]) for t in range(T)]
+        if overflow is not None:
+            overflow.warn()
         return np.array([cols[o] for o in ir.outputs], dtype=np.float64).reshape(len(ir.outputs), T)
 
     def stream(self) -> "PyStream":
@@ -1072,14 +1160,25 @@ class PyStream:
 
     def __init__(self, ir):
         self.ir = ir
-        self.rows = _Rows(ir.nodes)
+        self.overflow = _Overflow() if ir.ticked else None
+        self.rows = _Rows(ir.nodes, self.overflow)
+
+    @property
+    def overflowed(self):
+        return 0 if self.overflow is None else self.overflow.count
+
+    def _run(self, inputs):
+        values = self.rows.run(inputs)
+        if self.overflow is not None:
+            self.overflow.row += 1
+        return values
 
     def update(self, inputs) -> float:
         """One tick; the first output (the only one for most signals)."""
-        return self.rows.run(inputs)[self.ir.outputs[0]]
+        return self._run(inputs)[self.ir.outputs[0]]
 
     def update_all(self, inputs) -> list:
-        vals = self.rows.run(inputs)
+        vals = self._run(inputs)
         return [vals[o] for o in self.ir.outputs]
 
     def feed(self, columns: list[np.ndarray]) -> np.ndarray:
