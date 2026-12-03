@@ -1,4 +1,5 @@
-"""ctypes binding to the Rust engine (``engine/``), built by ``scripts/build_engine.py``."""
+"""ctypes binding to the Rust engine's C ABI (``engine-capi/``, over the ``weir-signals``
+crate in ``engine/``), built by ``scripts/build_engine.py``."""
 
 from __future__ import annotations
 
@@ -8,6 +9,7 @@ import sys
 
 import numpy as np
 
+from . import clock
 from .ticks import warn_overflow
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -24,6 +26,16 @@ class _Overflow(ctypes.Structure):
     _fields_ = [("count", ctypes.c_uint64), ("first_row", ctypes.c_size_t)]
 
 
+class _TickError(ctypes.Structure):
+    """``WeirTickError`` in ``engine-capi/src/lib.rs``: why the engine rejected a tick."""
+    _fields_ = [("kind", ctypes.c_uint32), ("input", ctypes.c_size_t), ("row", ctypes.c_int64),
+                ("expected", ctypes.c_size_t), ("got_count", ctypes.c_size_t),
+                ("last", ctypes.c_double), ("got", ctypes.c_double)]
+
+
+_TIME_WENT_BACK, _TIME_IS_NAN = 4, 5
+
+
 def _load():
     global _lib, _load_error
     if _lib is not None or _load_error is not None:
@@ -38,6 +50,9 @@ def _load():
         return None
     lib.weir_compile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t]
     lib.weir_compile.restype = ctypes.c_void_p
+    lib.weir_compile_with_time_inputs.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t,
+                                                  ctypes.c_char_p, ctypes.c_size_t]
+    lib.weir_compile_with_time_inputs.restype = ctypes.c_void_p
     lib.weir_program_free.argtypes = [ctypes.c_void_p]
     lib.weir_program_free.restype = None
     lib.weir_batch.argtypes = [ctypes.c_void_p, ctypes.POINTER(_dptr), ctypes.c_size_t, ctypes.c_size_t, _dptr,
@@ -54,6 +69,9 @@ def _load():
     lib.weir_stream_free.restype = None
     lib.weir_stream_update.argtypes = [ctypes.c_void_p, _dptr, ctypes.c_size_t]
     lib.weir_stream_update.restype = ctypes.c_double
+    lib.weir_stream_last_error.argtypes = [ctypes.c_void_p, ctypes.POINTER(_TickError), ctypes.c_char_p,
+                                           ctypes.c_size_t]
+    lib.weir_stream_last_error.restype = ctypes.c_int
     lib.weir_stream_feed.argtypes = [ctypes.c_void_p, ctypes.POINTER(_dptr), ctypes.c_size_t, ctypes.c_size_t, _dptr]
     lib.weir_stream_feed.restype = ctypes.c_int
     lib.weir_program_outputs.argtypes = [ctypes.c_void_p]
@@ -83,7 +101,10 @@ class RustProgram:
         self.ir = ir
         self._ticked = getattr(ir, "ticked", False)
         err = ctypes.create_string_buffer(512)
-        h = lib.weir_compile(ir.to_text().encode(), err, len(err))
+        # timestamp inputs: the engine rejects ticks that go back in time
+        times = [i for i, (_, ty) in enumerate(getattr(ir, "inputs", ())) if ty.is_time]
+        h = lib.weir_compile_with_time_inputs(ir.to_text().encode(), (ctypes.c_size_t * max(1, len(times)))(*times),
+                                              len(times), err, len(err))
         if not h:
             raise RuntimeError(f"engine rejected IR: {err.value.decode()}")
         self._h = h
@@ -125,6 +146,7 @@ class RustStream:
         self._n = len(program.ir.inputs)
         self._buf = (ctypes.c_double * max(1, self._n))()
         self._update = self._lib.weir_stream_update
+        self._failed = self._lib.weir_stream_last_error
         self._n_out = program.n_out
         self._out = (ctypes.c_double * self._n_out)()
 
@@ -138,7 +160,25 @@ class RustStream:
         buf = self._buf
         for i, v in enumerate(values):
             buf[i] = v
-        return self._update(self._h, buf, self._n)
+        v = self._update(self._h, buf, self._n)
+        # NaN is also what a rejected tick returns; the engine says which it was
+        if v != v and self._failed(self._h, None, None, 0):
+            raise self._error("updating")
+        return v
+
+    def _error(self, what: str) -> Exception:
+        """The exception for a call the engine rejected; it changed nothing."""
+        detail = _TickError()
+        msg = ctypes.create_string_buffer(512)
+        if not self._lib.weir_stream_last_error(self._h, ctypes.byref(detail), msg, len(msg)):
+            return RuntimeError(f"engine error while {what}")
+        names = [n for n, _ in self._program.ir.inputs]
+        row = None if detail.row < 0 else detail.row
+        if detail.kind == _TIME_WENT_BACK:
+            return clock.time_error(names[detail.input], row, detail.last, detail.got)
+        if detail.kind == _TIME_IS_NAN:
+            return clock.time_nan_error(names[detail.input], row)
+        return ValueError(f"engine rejected the call while {what}: {msg.value.decode()}")
 
     @property
     def overflowed(self) -> int:
@@ -149,7 +189,7 @@ class RustStream:
         for i, v in enumerate(values):
             buf[i] = v
         if self._lib.weir_stream_update_into(self._h, buf, self._n, self._out, self._n_out) != 0:
-            raise RuntimeError("engine error while updating")
+            raise self._error("updating")
         return list(self._out)
 
     def feed(self, columns) -> np.ndarray:
@@ -158,5 +198,5 @@ class RustStream:
         T = len(cols[0]) if cols else 0
         out = np.empty((self._n_out, T), dtype=np.float64)
         if self._lib.weir_stream_feed(self._h, ptrs, len(cols), T, out.ctypes.data_as(_dptr)) != 0:
-            raise RuntimeError("engine error while feeding ticks")
+            raise self._error("feeding ticks")
         return out

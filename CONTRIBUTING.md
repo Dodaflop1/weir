@@ -9,9 +9,11 @@
 | `python/weir/diagnostics.py` | Error codes, source spans, rendering, `explain_error` |
 | `python/weir/compiler.py` | `@signal`: trace → report → lower to IR (CSE, constant folding) → run |
 | `python/weir/engine_py.py` | Reference engine: the readable specification of every kernel |
-| `engine/src/kernels.rs` | Rust kernels, mirroring `engine_py.py` operation for operation |
-| `engine/src/program.rs` | IR parser, `batch` (column schedule) and `Stream` (row schedule) |
-| `engine/src/lib.rs` | C ABI used by `python/weir/engine_rust.py` (ctypes) |
+| `engine/src/lib.rs` | `weir-signals`, the engine's public Rust API: `Program`, `Stream`, `LoadError`, `TickError` (design 0006) |
+| `engine/src/kernels.rs` | Rust kernels, mirroring `engine_py.py` operation for operation (private, like every module below) |
+| `engine/src/ir.rs` | IR parser |
+| `engine/src/batch.rs`, `stream.rs` | the column schedule (backtests) and the row schedule (live ticks) |
+| `engine-capi/src/lib.rs` | `weir-capi`: the C ABI used by `python/weir/engine_rust.py` (ctypes), over the public API only |
 
 ## Adding an operator
 
@@ -73,7 +75,7 @@ Publishing to PyPI uses [trusted publishing](https://docs.pypi.org/trusted-publi
 
 ### Each release
 
-1. Set the same version in `pyproject.toml` (`version`) and `engine/Cargo.toml` (`version`), then run `cargo build` in `engine/` so `Cargo.lock` picks it up (the build uses `--locked`). Commit, open a PR, merge it to `main` with the `wheels` workflow green.
+1. Set the same version in `pyproject.toml` (`version`), `engine/Cargo.toml` and `engine-capi/Cargo.toml` (`version`), then run `cargo build` at the repository root so `Cargo.lock` picks it up (the build uses `--locked`). Commit, open a PR, merge it to `main` with the `wheels` workflow green.
 2. Tag the merge commit and push the tag:
 
    ```bash

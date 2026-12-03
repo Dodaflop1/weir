@@ -18,7 +18,7 @@ import re
 
 from .diagnostics import Diagnostic, Loc, WeirError, caller_loc
 from .ticks import MAX_TICKS, NEAREST_TIES_UP, ticks_to_price
-from .units import ERROR, Bool, Duration, Price, Ratio, Time, Type, decimal_fraction, tick_text
+from .units import ERROR, MAX_TICK_PART, Bool, Duration, Price, Ratio, Time, Type, decimal_fraction, tick_fits, tick_text
 
 # ---------------------------------------------------------------------------
 # Trace context: collects diagnostics while a signal is being compiled.
@@ -405,6 +405,16 @@ def _unit_hint(a: Type, b: Type, compare: bool = False) -> list[str]:
     return ["convert one side so both have the same unit (divide by a reference to get a ratio)"]
 
 
+def _tick_size_error(ty, loc, label: str) -> Diagnostic | None:
+    """W0209 if ``ty`` is a ticked price whose tick the engines cannot represent, else None."""
+    if not isinstance(ty, Type) or ty.tick is None or tick_fits(ty.tick):
+        return None
+    return Diagnostic("W0209", f"tick size `{tick_text(ty.tick)}` is out of range for fixed-point prices", loc, label,
+                      [f"a tick is a fraction p/q in lowest terms with p and q at most 2^53 ({MAX_TICK_PART}), "
+                       "e.g. 0.01, 5 or 1/3",
+                       "for a finer or coarser grid, use plain `Price` (floating point)"])
+
+
 def _tick_mismatch(a: Type, b: Type, loc, action: str) -> Diagnostic:
     coarse, fine = max(a.tick, b.tick), min(a.tick, b.tick)
     target = tick_text(fine)
@@ -444,6 +454,9 @@ def retick(x, tick, rounding=None) -> Expr:
         ty = Price(tick=tick)
     except (TypeError, ValueError) as exc:
         report(Diagnostic("W0208", str(exc), loc, f"tick={tick!r}", ["use a positive number such as 0.01"]))
+        return _poison(loc)
+    if (err := _tick_size_error(ty, loc, f"tick={tick!r}")) is not None:
+        report(err)
         return _poison(loc)
     target = ty.tick
     source = x.ty.tick
@@ -1382,6 +1395,9 @@ def scan(init, step, *, unit=None):
                                ["one of Price, Volume, Notional, Ratio, Bool"]))
             return poison()
         ty = u if u is not None else (Bool if isinstance(v, bool) else Ratio)
+        if (err := _tick_size_error(ty, loc, "unit=")) is not None:
+            report(err)
+            return poison()
         if isinstance(v, bool) != ty.is_bool:
             report(_scan_error(loc, f"initial value `{v!r}` does not match the state unit `{ty.name}`", "initial value",
                                ["use `True`/`False` for a `Bool` state and a number otherwise"]))

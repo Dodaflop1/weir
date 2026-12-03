@@ -14,6 +14,7 @@ import random
 import sys
 import unittest
 import warnings
+from fractions import Fraction
 
 import numpy as np
 import pandas as pd
@@ -203,7 +204,9 @@ def gen_ticked(rng, prices, unit, depth):
 
 
 def random_ticked_signal(seed: int) -> Signal:
-    ticks = ("0.01", "0.25", "0.05", "0.03125", "5", "1/3", "100000000000000000001/99999999999999999999")
+    ticks = ("0.01", "0.25", "0.05", "0.03125", "5", "1/3",
+             # numerator and denominator near 2^52: tick * 2 and tick / 2 stay within the 2^53 limit (W0209)
+             "4503599627370495/4503599627370449")
     unit = weir.Price(tick=ticks[seed % len(ticks)])
 
     def prog(a: unit, b: unit, c: unit):
@@ -214,6 +217,8 @@ def random_ticked_signal(seed: int) -> Signal:
         if seed % 3 == 1:
             return {"coarse": weir.retick(x, unit.tick * 2, rounding="nearest"),
                     "finer": weir.retick(x, unit.tick / 2),
+                    # a scale source/target whose numerator or denominator exceeds 2^53: 256-bit retick
+                    "across": weir.retick(x, Fraction(4503599627370493, 4503599627370491), rounding="nearest"),
                     "mixed": a + weir.ema(x, 3)}
         return {"fixed": x, "float": weir.as_float(x),
                 "rounded": weir.retick(weir.rolling_mean(b, 2), unit.tick, rounding="nearest")}

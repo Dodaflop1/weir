@@ -1,4 +1,4 @@
-"""Build the Rust engine and copy the shared library next to the Python package.
+"""Build the Rust engine's C ABI and copy the shared library next to the Python package.
 
     python scripts/build_engine.py
 
@@ -7,7 +7,12 @@ builds the engine the same way.
 
 Environment variables:
 
-- ``CARGO_TARGET_DIR``: cargo's build directory (default ``engine/target``).
+The Cargo workspace at the repository root holds two crates: ``weir-signals``
+(``engine/``, the engine and its Rust API) and ``weir-capi`` (``engine-capi/``,
+the C ABI over that API). This builds ``weir-capi``, whose library keeps the
+engine's historical file name (``libweir_engine.so`` and so on).
+
+- ``CARGO_TARGET_DIR``: cargo's build directory (default ``target``).
 - ``CARGO_BUILD_TARGET``: a Rust target triple to cross-compile for, e.g.
   ``x86_64-apple-darwin`` on an arm64 Mac. The library name follows the target.
 """
@@ -19,7 +24,7 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ENGINE = os.path.join(ROOT, "engine")
+CAPI_PACKAGE = "weir-capi"
 DEST = os.path.join(ROOT, "python", "weir", "_lib")
 
 
@@ -40,9 +45,9 @@ def target_dir() -> str:
     # The MinGW linker cannot open paths longer than Windows' MAX_PATH (260),
     # and cargo's intermediate paths add ~100 characters, so deep checkouts
     # build in a short directory under %TEMP% instead.
-    if sys.platform == "win32" and len(ENGINE) > 120:
+    if sys.platform == "win32" and len(ROOT) > 120:
         return os.path.join(tempfile.gettempdir(), "weir-target")
-    return os.path.join(ENGINE, "target")
+    return os.path.join(ROOT, "target")
 
 
 def find_cargo() -> str | None:
@@ -64,10 +69,10 @@ def build(dest: str = DEST) -> str:
     target = target_dir()
     triple = os.environ.get("CARGO_BUILD_TARGET") or None
     env = dict(os.environ, CARGO_TARGET_DIR=target)
-    cmd = [cargo, "build", "--release", "--locked"]
+    cmd = [cargo, "build", "--release", "--locked", "--package", CAPI_PACKAGE]
     if triple:
         cmd += ["--target", triple]
-    subprocess.run(cmd, cwd=ENGINE, check=True, env=env)
+    subprocess.run(cmd, cwd=ROOT, check=True, env=env)
     name = lib_name(triple)
     src = os.path.join(target, triple, "release", name) if triple else os.path.join(target, "release", name)
     os.makedirs(dest, exist_ok=True)

@@ -21,6 +21,15 @@ from fractions import Fraction
 
 _BASE = ("price", "volume", "time")
 
+# A tick size p/q must have p and q at most 2^53 (W0209): both engines then
+# convert between prices and ticks in fixed-size integers.
+MAX_TICK_PART = 2**53
+
+
+def tick_fits(tick: Fraction) -> bool:
+    """Whether the engines support this tick size (numerator and denominator at most 2^53)."""
+    return tick.numerator <= MAX_TICK_PART and tick.denominator <= MAX_TICK_PART
+
 
 def decimal_fraction(value) -> Fraction:
     """Read decimal floats through their shortest decimal spelling."""

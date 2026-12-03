@@ -1,8 +1,10 @@
 # The sdist carries the engine's Rust source so `pip install` can build it
 # when no wheel fits the platform. Never ship a prebuilt library in it.
-include engine/Cargo.toml engine/Cargo.lock
+include Cargo.toml Cargo.lock engine/Cargo.toml engine-capi/Cargo.toml
 recursive-include engine/src *.rs
+recursive-include engine-capi/src *.rs
 include scripts/build_engine.py
 include LICENSE README.md
+prune target
 prune engine/target
 prune python/weir/_lib

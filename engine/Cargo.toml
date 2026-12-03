@@ -1,22 +1,13 @@
 [package]
-name = "weir-engine"
+name = "weir-signals"
 version = "0.1.0"
 edition = "2021"
-description = "Execution engine for Weir signals: one set of kernels, two schedules (backtest and live)."
+description = "Run compiled Weir signals: one set of kernels, two schedules (backtest and live), bit for bit."
 license = "MIT"
+repository = "https://github.com/Dodaflop1/weir"
 
 [lib]
-name = "weir_engine"
-crate-type = ["cdylib", "rlib"]
+name = "weir_signals"
 
+# No runtime dependencies, by design (docs/design/0006-rust-api.md).
 [dependencies]
-num-bigint = "0.4"
-num-integer = "0.1"
-num-rational = "0.4"
-num-traits = "0.2"
-
-[profile.release]
-opt-level = 3
-lto = true
-codegen-units = 1
-panic = "unwind"

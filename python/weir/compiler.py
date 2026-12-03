@@ -24,7 +24,8 @@ import numpy as np
 
 from . import clock, engine_py, frames, ticks
 from .diagnostics import Diagnostic, Loc, WeirError
-from .expr import _TIME_INPUTS, _TRACES, CALENDAR_FIELDS, TIMEZONES, Expr, _as_float, _poison, _tick_mismatch, report
+from .expr import (_TIME_INPUTS, _TRACES, CALENDAR_FIELDS, TIMEZONES, Expr, _as_float, _poison, _tick_mismatch,
+                   _tick_size_error, report)
 from .units import ANNOTATION_TYPES, Ratio, Type, tick_text
 
 IR_VERSION = 5  # fixed-point prices; existing programs still use v4
@@ -370,14 +371,20 @@ class Signal:
         inputs = []
         for p in params:
             ty = _resolve_annotation(anns.get(p.name))
+            loc = _ast_loc(arg_nodes[p.name], start, indent, filename) if p.name in arg_nodes else None
             if ty is None:
-                loc = _ast_loc(arg_nodes[p.name], start, indent, filename) if p.name in arg_nodes else None
                 got = anns.get(p.name)
                 what = "has no unit annotation" if got is None else f"has an unknown annotation `{getattr(got, '__name__', got)}`"
                 diags.append(Diagnostic("W0402", f"input `{p.name}` {what}", loc, "needs a unit",
                                         [f"annotate it, e.g. `{p.name}: Price` (one of Price, Volume, Notional, Ratio, Bool)"]))
+            elif (err := _tick_size_error(ty, loc, f"`{p.name}: {ty.name}`")) is not None:
+                diags.append(err)
             inputs.append((p.name, ty))
         ret = _resolve_return(anns.get("return")) if "return" in anns else None
+        ret_loc = _ast_loc(fnode.returns, start, indent, filename) if fnode is not None and fnode.returns else None
+        for ty in (ret.values() if isinstance(ret, dict) else [ret]):
+            if isinstance(ty, Type) and (err := _tick_size_error(ty, ret_loc, f"returns `{ty.name}`")) is not None:
+                diags.append(err)
         return inputs, ret, diags, (fnode, start, indent, filename)
 
     def _trace(self, args: list[Expr], ret_ty, where):
@@ -666,7 +673,6 @@ class LiveSignal:
         self._times = [i for i, (_, ty) in enumerate(signal.inputs) if ty.is_time]
         self._ticks = [(i, ty.tick) for i, (_, ty) in enumerate(signal.inputs) if ty.tick is not None]
         self._row = 0
-        self._last = {}  # timestamp input -> its latest value, to reject ticks that go back in time
 
     def update(self, *values, **named):
         """Feed one tick; returns the signal value for that tick, or a dict
@@ -678,24 +684,24 @@ class LiveSignal:
                 raise KeyError(f"missing input {e.args[0]!r}; `{self.signal.name}` needs {self._names}") from None
         elif len(values) != len(self._names):
             raise TypeError(f"`{self.signal.name}` needs {len(self._names)} values per tick: {self._names}")
-        if self._times or self._ticks:  # validate everything before mutating either the clock or the stream
+        if self._times or self._ticks:  # convert at the boundary; nothing has changed yet
             values = list(values)
             for i, tick in self._ticks:
                 arr = np.array([values[i]], dtype=np.float64)
                 values[i] = float(ticks.tick_counts(arr, tick, self._names[i], start=self._row)[0])
             for i in self._times:
                 values[i] = clock.scalar_us(values[i], self._names[i])
-                clock.check_order(np.array([values[i]]), self._names[i], after=self._last.get(i))
-            for i in self._times:
-                self._last[i] = values[i]
         if self.signal.ir.derived:
             row = [np.array([float(v)]) for v in values]
             values = list(values) + [float(c[0]) for c in self.signal._derived_columns(row)]
+        # The engine rejects a timestamp older than the last one before any kernel runs (#3).
         outs = self.signal.output_names
-        self._row += 1
         if outs is None:
-            return self._stream.update(values)
-        return dict(zip(outs, self._stream.update_all(values)))
+            out = self._stream.update(values)
+        else:
+            out = dict(zip(outs, self._stream.update_all(values)))
+        self._row += 1
+        return out
 
     def warmup(self, data=None, **cols):
         """Feed history tick by tick (e.g. at start of day) to fill windows; returns
@@ -710,20 +716,9 @@ class LiveSignal:
 
     def _feed(self, data, cols):
         arrays, index = self.signal._columns(data, cols)
-        self._check_history(arrays)
-        out = self._stream.feed(arrays)
+        out = self._stream.feed(arrays)  # the engine checks the timestamps continue from the last tick
         self._row += out.shape[1]
         return out, index
-
-
-    def _check_history(self, arrays) -> None:
-        """Warm-up data must start no earlier than the last tick seen; afterwards it is the last tick."""
-        for i in self._times:
-            if len(arrays[i]):
-                clock.check_order(arrays[i], self._names[i], after=self._last.get(i))
-        for i in self._times:
-            if len(arrays[i]):
-                self._last[i] = float(arrays[i][-1])
 
 
 def signal(fn=None, *, name: str | None = None):

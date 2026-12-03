@@ -66,17 +66,30 @@ def scalar_us(v, name="t") -> float:
     return float(to_us(np.array([v], dtype=np.float64), name)[0])
 
 
+def time_error(name: str, row: int | None, last: float, got: float) -> ValueError:
+    """A timestamp that went backwards: ``got`` came after ``last``. ``row`` is the
+    row of history, where row 0 is compared with the previous tick, or None for
+    one live tick. The engines reject such ticks (both report them this way)."""
+    if not row:
+        return ValueError(f"timestamp `{name}` went backwards: {got:.0f} us is before the previous tick "
+                          f"({last:.0f} us)")
+    return ValueError(f"timestamp input `{name}` goes backwards at row {row} "
+                      f"({got:.0f} us after {last:.0f} us); sort the data by time")
+
+
+def time_nan_error(name: str, row: int | None) -> ValueError:
+    return ValueError(f"timestamp `{name}` is missing (NaN)" + ("" if row is None else f" at row {row}"))
+
+
 def check_order(us: np.ndarray, name="t", after: float | None = None) -> None:
     """Timestamps must never go backwards (equal values are fine)."""
     if after is not None and len(us) and us[0] < after:
-        raise ValueError(f"timestamp `{name}` went backwards: {us[0]:.0f} us is before the previous tick "
-                         f"({after:.0f} us)")
+        raise time_error(name, 0, after, us[0])
     if len(us) > 1:
         back = np.flatnonzero(np.diff(us) < 0)
         if len(back):
             i = int(back[0]) + 1
-            raise ValueError(f"timestamp input `{name}` goes backwards at row {i} "
-                             f"({us[i]:.0f} us after {us[i - 1]:.0f} us); sort the data by time")
+            raise time_error(name, i, us[i - 1], us[i])
 
 
 def calendar_field(field: str, tz: str, us: np.ndarray) -> np.ndarray:
