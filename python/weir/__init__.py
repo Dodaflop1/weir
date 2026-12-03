@@ -21,9 +21,9 @@ from .expr import (Expr, bfill, clip, cummax, cummin, cumsum, diff, ema, exp, ex
                    fillna, isnan, lag, lead, log, log_return, maximum, minimum, pct_change, rolling_max, rolling_mean,
                    rolling_min, rolling_std, rolling_sum, rolling_var, rolling_vwap, scan, sign, sqrt, vwap, where, zscore)
 from .expr import (day_of_month, days, hour, hours, local_date, microseconds, milliseconds, minute, minute_of_day,
-                   minutes, month, seconds, weekday, year)
-from .orders import (Costs, Orders, Result, Strategy, contracts, from_entry, notional, percent_of_equity, risk,
-                     strategy, units)
+                   minutes, month, seconds, session_close, session_open, weekday, year)
+from .orders import (Costs, Orders, Result, Strategy, contracts, from_entry, limit, notional, percent_of_equity,
+                     risk, strategy, units)
 from .units import Bool, Duration, Notional, Price, Ratio, Time, Volume
 
 __version__ = "0.1.0"
@@ -44,6 +44,7 @@ __all__ = [
     "where", "minimum", "maximum", "clip", "log", "exp", "sqrt", "sign", "vwap", "rolling_vwap", "scan",
     "Time", "Duration", "microseconds", "milliseconds", "seconds", "minutes", "hours", "days",
     "year", "month", "day_of_month", "weekday", "hour", "minute", "minute_of_day", "local_date",
-    "strategy", "Strategy", "Orders", "Costs", "Result", "from_entry",
+    "session_open", "session_close",
+    "strategy", "Strategy", "Orders", "Costs", "Result", "from_entry", "limit",
     "units", "contracts", "notional", "percent_of_equity", "risk",
 ]
