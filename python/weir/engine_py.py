@@ -690,11 +690,14 @@ def make_multi(node):
 #   capital, adverse price move per fill (slippage + half spread), commission
 #   rate (of notional), commission per unit, commission per order,
 #   stop mode, target mode (0 none, 1 absolute price, 2 relative to the fill:
-#   fill * (1 + side * r)), frozen (1: levels fixed at the signal bar).
-# Args: open, high, low, close, entry, exit, stop, target.
+#   fill * (1 + side * r)), frozen (1: levels fixed at the signal bar),
+#   entry type (0 market, 1 limit), break-even mode (as stop mode),
+#   market-on-close (1: the strategy has an `exit_on_close` rule).
+# Args: open, high, low, close, entry, exit, stop, target, limit price,
+#   exit on close, break-even trigger.
 BROKER_OUTPUTS = ("position", "avg_price", "cash", "equity", "entry_price", "exit_price", "exit_reason",
-                  "trade_pnl", "next_entry", "next_exit", "stop", "target")
-STOP, TARGET, EXIT, REVERSE = 1.0, 2.0, 3.0, 4.0  # exit_reason codes
+                  "trade_pnl", "next_entry", "next_exit", "stop", "target", "entry_qty", "entry_limit", "on_close")
+STOP, TARGET, EXIT, REVERSE, CLOSE = 1.0, 2.0, 3.0, 4.0, 5.0  # exit_reason codes
 
 
 def tv_exit_fill(side, o, h, l, stop, target):
@@ -731,11 +734,24 @@ class Broker:
     """One position, TradingView fill rules. Each bar:
 
     1. at the open: fill a pending market entry (closing an opposite position
-       first), else a pending market exit, else check the brackets intrabar.
-       Brackets are placed at a close, so they are never active on the bar
-       their entry filled;
-    2. at the close: update non-frozen levels, read this bar's orders for the
-       next bar, and mark equity to market.
+       first), else a pending market exit; else, when flat, check a resting
+       limit entry intrabar (a gap through the limit fills at the open, a touch
+       at the limit); else check the brackets intrabar. Brackets are placed at a
+       close, so they are never active on the bar their entry filled;
+    2. at the close: a market-on-close exit fills at the close; then update
+       non-frozen levels, check the break-even trigger, read this bar's orders
+       for the next bar, and mark equity to market.
+
+    A resting limit entry works from the bar after it is placed until it fills
+    or a new entry request replaces it. It is placed even while in a position
+    (where a market entry request is ignored), and can fill only while flat,
+    from the bar after the position closes: TradingView keeps an entry order
+    that the pyramiding limit blocks. Limit entries and market-on-close need
+    the "ignore" policy, so a bar has at most one entry and one exit.
+
+    The break-even trigger: once a bar trades beyond it (the low below it for a
+    long, the high above it for a short; checked at each close from the fill
+    bar on), the target moves to the entry price for the rest of the trade.
 
     A bar with a NaN open/high/low/close is skipped: no fills, no decisions,
     NaN equity, state kept.
@@ -745,17 +761,22 @@ class Broker:
 
     def __init__(self, params):
         (self.policy, self.size_mode, self.size_value, self.pv, capital, self.adv, self.c_rate, self.c_unit,
-         self.c_order, self.stop_mode, self.target_mode, self.frozen) = params
+         self.c_order, self.stop_mode, self.target_mode, self.frozen, self.entry_type, self.be_mode,
+         self.moc) = params
+        if self.policy != 0.0 and (self.entry_type != 0.0 or self.moc != 0.0):
+            raise ValueError("limit entries and market-on-close need the 'ignore' policy")
         self.cash = capital
         self.qty = 0.0
         self.avg = NAN
         self.entry_comm = 0.0
-        self.pend = 0.0          # side of the market entry waiting for the next open
+        self.pend = 0.0          # side of the entry waiting for the next open (market) or resting (limit)
+        self.pend_limit = NAN    # the resting entry's limit price; NaN for a market entry
         self.pend_exit = False   # a market exit waiting for the next open
         self.pend_stop = NAN     # stop/target values read at the signal bar (frozen levels)
         self.pend_target = NAN
         self.stop = NAN          # active levels
         self.target = NAN
+        self.pinned = False      # the break-even trigger fired: the target stays at the entry price
 
     def _level(self, mode, v, side):
         if mode == 1.0:
@@ -788,6 +809,21 @@ class Broker:
             return px * (1.0 + side * v)
         return NAN
 
+    def _open(self, side, raw, out):
+        """Fill the pending entry at ``raw`` (before costs)."""
+        px = raw + side * self.adv
+        q = self._size(side, px)
+        if not _isnan(q) and q != 0.0:
+            comm = self._comm(q, px)
+            self.cash = self.cash - comm
+            self.qty, self.avg, self.entry_comm = q, px, comm
+            self.pinned = False
+            if self.frozen != 0.0:
+                self.stop = self._level(self.stop_mode, self.pend_stop, side)
+                self.target = self._level(self.target_mode, self.pend_target, side)
+            out[4], out[12] = px, q
+        self.pend, self.pend_limit = 0.0, NAN
+
     def _close(self, px, reason, out):
         side = 1.0 if self.qty > 0.0 else -1.0
         px = px - side * self.adv
@@ -797,33 +833,33 @@ class Broker:
         out[5], out[6], out[7] = px, reason, pnl - self.entry_comm
         self.qty, self.avg, self.entry_comm = 0.0, NAN, 0.0
         self.stop = self.target = NAN
+        self.pinned = False
 
     def step(self, args) -> list:
-        o, h, l, c, entry, exit_, stop_in, target_in = args
-        out = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target]
+        o, h, l, c, entry, exit_, stop_in, target_in, limit_in, on_close, be_in = args
+        out = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target,
+               NAN, self.pend_limit, 0.0]
         if _isnan(o) or _isnan(h) or _isnan(l) or _isnan(c):
             out[9] = 1.0 if self.pend_exit else 0.0
             return out
 
         # 1. the open, then intrabar
-        if self.pend != 0.0:
+        if self.pend != 0.0 and _isnan(self.pend_limit):
             side = self.pend
             if self.qty != 0.0:
                 self._close(o, REVERSE, out)
-            px = o + side * self.adv
-            q = self._size(side, px)
-            if not _isnan(q) and q != 0.0:
-                comm = self._comm(q, px)
-                self.cash = self.cash - comm
-                self.qty, self.avg, self.entry_comm = q, px, comm
-                if self.frozen != 0.0:
-                    self.stop = self._level(self.stop_mode, self.pend_stop, side)
-                    self.target = self._level(self.target_mode, self.pend_target, side)
-                out[4] = px
-            self.pend = 0.0
+            self._open(side, o, out)
+        elif self.pend != 0.0 and self.qty == 0.0:  # a resting limit entry
+            side, lim = self.pend, self.pend_limit
+            if side > 0.0:
+                raw = o if o <= lim else (lim if l <= lim else NAN)
+            else:
+                raw = o if o >= lim else (lim if h >= lim else NAN)
+            if not _isnan(raw):
+                self._open(side, raw, out)
         elif self.pend_exit and self.qty != 0.0:
             self._close(o, EXIT, out)
-        elif self.qty != 0.0:  # brackets: never on the bar the entry filled (the branch above)
+        elif self.qty != 0.0:  # brackets: never on the bar the entry filled (the branches above)
             side = 1.0 if self.qty > 0.0 else -1.0
             fill, why = tv_exit_fill(side, o, h, l, self.stop, self.target)
             if fill is not None:
@@ -831,25 +867,38 @@ class Broker:
         self.pend_exit = False
 
         # 2. the close
+        moc = not _isnan(on_close) and on_close != 0.0
+        if moc and self.qty != 0.0:
+            self._close(c, CLOSE, out)
         if self.qty != 0.0 and self.frozen == 0.0:
             side = 1.0 if self.qty > 0.0 else -1.0
             given = [(m, v) for m, v in ((self.stop_mode, stop_in), (self.target_mode, target_in)) if m != 0.0]
             if given and not any(_isnan(v) for _, v in given):  # levels are replaced together
                 if self.stop_mode != 0.0:
                     self.stop = self._level(self.stop_mode, stop_in, side)
-                if self.target_mode != 0.0:
+                if self.target_mode != 0.0 and not self.pinned:
                     self.target = self._level(self.target_mode, target_in, side)
+        if self.qty != 0.0 and self.be_mode != 0.0 and not self.pinned:
+            side = 1.0 if self.qty > 0.0 else -1.0
+            trigger = self._level(self.be_mode, be_in, side)
+            if (l < trigger) if side > 0.0 else (h > trigger):  # False for a NaN trigger
+                self.target, self.pinned = self.avg, True
         if not _isnan(entry) and entry != 0.0:
             side = 1.0 if entry > 0.0 else -1.0
             held = 0.0 if self.qty == 0.0 else (1.0 if self.qty > 0.0 else -1.0)
-            if held == 0.0 or (self.policy == 1.0 and held != side):
+            if self.entry_type != 0.0:  # a limit rests even while in a position, and fills once flat
+                if not _isnan(limit_in):
+                    self.pend, self.pend_limit, self.pend_stop, self.pend_target = side, limit_in, stop_in, target_in
+            elif held == 0.0 or (self.policy == 1.0 and held != side):
                 self.pend, self.pend_stop, self.pend_target = side, stop_in, target_in
-        if self.pend == 0.0 and self.qty != 0.0 and not _isnan(exit_) and exit_ != 0.0:
+        market_entry = self.pend != 0.0 and _isnan(self.pend_limit)
+        if not market_entry and self.qty != 0.0 and not _isnan(exit_) and exit_ != 0.0:
             self.pend_exit = True
 
         equity = self.cash + ((self.qty * self.pv) * (c - self.avg) if self.qty != 0.0 else 0.0)
         out[0], out[1], out[2], out[3] = self.qty, self.avg, self.cash, equity
         out[8], out[9], out[10], out[11] = self.pend, 1.0 if self.pend_exit else 0.0, self.stop, self.target
+        out[13], out[14] = self.pend_limit, 1.0 if moc else 0.0
         return out
 
 

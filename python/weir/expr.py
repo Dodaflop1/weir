@@ -154,7 +154,7 @@ class Expr:
             report(Diagnostic("W0301", "use `lag(x, k)` to look back, not indexing", loc,
                               f"`x[{key}]`", [f"write `lag(x, {-key})` for the value {-key} ticks ago"]))
         elif isinstance(key, int) and key > 0:
-            report(_lookahead_lag(loc, key))
+            report(_lookahead(self, loc, key))
         else:
             report(Diagnostic("W0303", "series cannot be indexed or sliced inside a signal", loc,
                               "indexing", ["use `lag(x, k)` for past values"]))
@@ -574,6 +574,37 @@ def _lookahead_lag(loc, k: int) -> Diagnostic:
          "`weir.research.forward_returns(prices, k)`"])
 
 
+def _reads_only_the_clock(x) -> bool:
+    """True if ``x`` is built from the timestamp input and calendar fields only
+    (and constants): a date, a weekday, a time of day."""
+    clock, stack, seen = False, [x], set()
+    while stack:
+        e = stack.pop()
+        if not isinstance(e, Expr) or id(e) in seen:
+            continue
+        seen.add(id(e))
+        if e.op == "cal" or (e.op == "input" and e.ty.is_time):
+            clock = True
+        elif e.op in ("input", "state"):
+            return False
+        else:
+            stack.extend(e.args)
+    return clock
+
+
+def _lookahead(x, loc, k: int) -> Diagnostic:
+    """W0105 when the future value is the clock's (the next row's date or time), else W0101."""
+    if isinstance(x, Expr) and not x.ty.is_error and _reads_only_the_clock(x):
+        return Diagnostic(
+            "W0105", "lookahead bias: this reads the next row's timestamp", loc,
+            f"the date or time {k} row{'s' if k != 1 else ''} ahead",
+            ["whether the next row starts a new day is only known once it arrives (live, it never has yet)",
+             'ask the clock instead: `session_close(t, "16:00", tz, bar="1h")` is true on the bar that ends '
+             "at the session close",
+             'for the first bar of a session: `session_open(t, "09:30", tz)`'])
+    return _lookahead_lag(loc, k)
+
+
 def _lookahead_bfill(loc) -> Diagnostic:
     return Diagnostic("W0103", "lookahead bias: back-fill copies future values into the past", loc,
                       "back-fill", ["use `ffill(x)` (carry the last known value forward) or `fillna(x, value)`"])
@@ -588,6 +619,10 @@ def _full_sample(x: Expr, name: str, alt: str) -> Expr:
 
 
 def _lag(x, k, loc, fname) -> Expr:
+    if isinstance(k, numbers.Integral) and not isinstance(k, bool) and k < 0 and isinstance(x, Expr) \
+            and not x.ty.is_error and _reads_only_the_clock(x):
+        report(_lookahead(x, loc, -int(k)))
+        return _poison(loc)
     x = _need_series(x, fname, loc, allow_time=fname == "lag")
     if x is None:
         return _poison(loc)
@@ -664,7 +699,7 @@ def lag(x, k: int = 1) -> Expr:
 def lead(x, k: int = 1) -> Expr:
     """Always an error: a lead is lookahead by definition."""
     loc = caller_loc()
-    report(_lookahead_lag(loc, int(k) if isinstance(k, numbers.Integral) else 1))
+    report(_lookahead(x, loc, int(k) if isinstance(k, numbers.Integral) else 1))
     return _poison(loc)
 
 
@@ -923,12 +958,13 @@ def days(n) -> Expr:
 # Calendar fields are computed from the timestamp *input* in Python (see
 # weir.clock), and reach the engines as extra input columns. The timezone
 # is a string, so it lives in this table and the node keeps its index.
-CALENDAR_FIELDS = ("year", "month", "day_of_month", "weekday", "hour", "minute", "minute_of_day", "local_date")
+CALENDAR_FIELDS = ("year", "month", "day_of_month", "weekday", "hour", "minute", "minute_of_day", "local_date",
+                   "time_of_day")
 TIMEZONES: list[str] = []
 
 
-def _calendar(field, t, tz) -> Expr:
-    loc = caller_loc()
+def _calendar(field, t, tz, loc=None) -> Expr:
+    loc = loc or caller_loc()
     from .clock import check_timezone
     if not isinstance(t, Expr) or t.ty.is_error:
         if not isinstance(t, Expr):
@@ -982,6 +1018,58 @@ def minute_of_day(t, tz="UTC") -> Expr:
 
 def local_date(t, tz="UTC") -> Expr:
     return _calendar("local_date", t, tz)
+
+
+# Sessions (#3 phase 3). Both are decided by the clock: the bar's own start
+# time, and its length for the close. Neither ever looks at the next row.
+_HHMM = re.compile(r"^\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*$")
+
+
+def _time_of_day_us(at, fname, loc) -> float | None:
+    m = _HHMM.match(at) if isinstance(at, str) else None
+    if not m or int(m.group(1)) > 24 or int(m.group(2)) > 59 or int(m.group(3) or 0) > 59 \
+            or (int(m.group(1)) == 24 and (int(m.group(2)) or int(m.group(3) or 0))):
+        report(Diagnostic("W0301", f"`{fname}` needs a local time of day such as \"09:30\", not {at!r}", loc,
+                          f"time = {at!r}", ['write "HH:MM" or "HH:MM:SS", e.g. "16:00"']))
+        return None
+    return float(((int(m.group(1)) * 60 + int(m.group(2))) * 60 + int(m.group(3) or 0)) * 1_000_000)
+
+
+def _first_today(t, reached, tz, loc) -> Expr:
+    """``reached``, on the first bar of each local day where it holds: the bar
+    before it was on another day, or had not reached it yet."""
+    d = _calendar("local_date", t, tz, loc)
+    prev_d, prev = _lag(d, 1, loc, "lag"), _lag(reached, 1, loc, "lag")
+    new_day = _where(Expr("isnan", (prev_d,), (), Bool, loc), True, _binary("ne", d, prev_d, loc), loc)
+    before = _where(Expr("isnan", (prev,), (), Bool, loc), False, prev, loc)
+    return _logic("and", reached, _logic("or", new_day, Expr("not", (before,), (), Bool, loc), loc), loc)
+
+
+def session_open(t, at, tz="UTC") -> Expr:
+    """True on the first bar of each local day that starts at or after ``at``
+    (``"09:30"``) in time zone ``tz``. Decided by the bar's own timestamp, so it
+    is known when the bar opens."""
+    loc = caller_loc()
+    at_us = _time_of_day_us(at, "session_open", loc)
+    tod = _calendar("time_of_day", t, tz, loc)
+    if at_us is None or tod.ty.is_error:
+        return _poison(loc)
+    return _first_today(t, _binary("ge", tod, at_us, loc), tz, loc)
+
+
+def session_close(t, at, tz="UTC", *, bar) -> Expr:
+    """True on the last bar of the session: the first bar of each local day whose
+    end (its start plus ``bar``, the bar length: ``"1h"``, ``"15min"``,
+    ``hours(1)``) reaches ``at`` (``"16:00"``) in time zone ``tz``. Decided by
+    the clock, never by the next row, so it is known before the bar closes; a
+    day that closes early (no bar reaches ``at``) has no session close."""
+    loc = caller_loc()
+    at_us = _time_of_day_us(at, "session_close", loc)
+    bar_us = _duration_us(bar, "session_close", loc, "bar length")
+    tod = _calendar("time_of_day", t, tz, loc)
+    if at_us is None or bar_us is None or tod.ty.is_error:
+        return _poison(loc)
+    return _first_today(t, _binary("ge", _binary("add", tod, bar_us, loc), at_us, loc), tz, loc)
 
 
 # ---------------------------------------------------------------------------

@@ -103,6 +103,10 @@ def calendar_field(field: str, tz: str, us: np.ndarray) -> np.ndarray:
         out = local.minute
     elif field == "minute_of_day":
         out = local.hour * 60 + local.minute
+    elif field == "time_of_day":  # microseconds since local midnight, on the wall clock
+        h, m, sec, us_ = (np.asarray(x, dtype=np.int64) for x in (local.hour, local.minute, local.second,
+                                                                   local.microsecond))
+        out = ((h * 3600 + m * 60 + sec) * 1_000_000 + us_)
     elif field == "local_date":
         out = local.tz_localize(None).values.astype("datetime64[D]").astype(np.int64)
     else:
