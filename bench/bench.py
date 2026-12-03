@@ -851,11 +851,13 @@ def report_frame_inputs(rows):
         "",
         f"Machine: {machine()}.",
         "",
-        "| Layout | Input | Input buffer | Input conversion | Total backtest |",
-        "|---|---|---|---:|---:|",
+        "| Layout | Input | Input buffer | Input conversion | Total backtest | Total vs pandas |",
+        "|---|---|---|---:|---:|---:|",
     ]
+    pandas_totals = {layout: total for layout, name, _, _, total in rows if name == "pandas"}
     for layout, name, buffer, conversion, total in rows:
-        lines.append(f"| {layout} | {name} | {buffer} | {fmt_us(conversion)} | {fmt_ms(total)} |")
+        lines.append(f"| {layout} | {name} | {buffer} | {fmt_us(conversion)} | {fmt_ms(total)} "
+                     f"| {total / pandas_totals[layout]:.2f}× |")
     lines += ["", "<!-- end generated -->"]
     write_report(lines)
 
