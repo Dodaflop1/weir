@@ -185,6 +185,12 @@ impl Overflow {
     }
 }
 
+/// A broker level this close to a grid point, relative to its tick count, is
+/// on the grid (`ticks.LEVEL_SNAP`); the window never exceeds `LEVEL_SNAP_MAX`
+/// ticks.
+const LEVEL_SNAP: f64 = 1.0 / (1u64 << 36) as f64;
+const LEVEL_SNAP_MAX: f64 = 1.0 / 16.0;
+
 /// A positive tick size `p / q` with `p, q <= 2^53`. The IR parser rejects
 /// larger components, as the Python compiler does (W0210), so every
 /// conversion runs in fixed-size integers and never allocates.
@@ -226,6 +232,35 @@ impl TickScale {
         let whole = scaled.floor();
         let ticks = whole as i128 + i128::from(scaled - whole >= 0.5);
         overflow.checked(ticks, row)
+    }
+
+    /// A float order level to ticks, against the trader (design 0002, D7), as
+    /// `ticks.level_to_ticks`: up for a level reached by a rise (a buy stop, a
+    /// sell limit), else down, after snapping a level within `LEVEL_SNAP` of a
+    /// grid point (relative to its tick count, at most `LEVEL_SNAP_MAX` ticks)
+    /// to that point.
+    pub(crate) fn level_to_ticks(&self, price: f64, up: bool, overflow: &mut Overflow, row: usize) -> f64 {
+        if price.is_nan() {
+            return NAN;
+        }
+        if !price.is_finite() {
+            return overflow.record(row);
+        }
+        // Keep the two roundings, in this order, as in ticks._scale_scalar.
+        let scaled = (price * self.q as f64) / self.p as f64;
+        if scaled.abs() > MAX_TICKS as f64 {
+            return overflow.record(row);
+        }
+        let whole = scaled.floor();
+        let nearest = whole + if scaled - whole >= 0.5 { 1.0 } else { 0.0 };
+        let ticks = if (scaled - nearest).abs() <= (nearest.abs() * LEVEL_SNAP).min(LEVEL_SNAP_MAX) {
+            nearest
+        } else if up {
+            whole + 1.0
+        } else {
+            whole
+        };
+        overflow.checked(ticks as i128, row)
     }
 
     /// `weight * (delta ticks as a price)`, rounding the integer product

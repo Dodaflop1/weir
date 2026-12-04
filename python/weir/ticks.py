@@ -97,6 +97,33 @@ def price_to_ticks(value, p: int, q: int, mode: int, *source_tick: int):
     return whole + (scaled - whole >= 0.5)
 
 
+# A broker level within this relative distance of a grid point is on the grid
+# (design 0002, D7): float arithmetic such as avg * (1 + r) can land a few ulps
+# off the tick it means. The cap keeps the window far below half a tick.
+LEVEL_SNAP = 2.0 ** -36
+LEVEL_SNAP_MAX = 2.0 ** -4
+
+
+def level_to_ticks(value, p: int, q: int, up: bool):
+    """Place a float order level on the grid, against the trader (D7).
+
+    A level reached by a rise (buy stop, sell limit) rounds up, one reached by
+    a fall (buy limit, sell stop) rounds down, so the rounded order fills only
+    where the unrounded one would have. A level within ``LEVEL_SNAP`` of a grid
+    point, relative to that point's tick count (at most ``LEVEL_SNAP_MAX``
+    ticks), snaps to it instead. The Rust broker mirrors this step for step."""
+    if not math.isfinite(value):
+        return value
+    scaled = _scale_scalar(float(value), p, q)
+    if not math.isfinite(scaled):
+        return scaled
+    whole = math.floor(scaled)
+    nearest = whole + (scaled - whole >= 0.5)
+    if abs(scaled - nearest) <= min(abs(nearest) * LEVEL_SNAP, LEVEL_SNAP_MAX):
+        return nearest
+    return whole + 1 if up else whole
+
+
 def _round_column(column, tick, name):
     values = frames.as_float64(column, name)
     counts = _nearest(_scaled(values, tick))

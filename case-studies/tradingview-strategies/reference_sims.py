@@ -146,7 +146,11 @@ def run_ut_bot(df, *, slip=0.0, comm=0.0, capital=10_000.0, pct=100.0):
 
 def run_momentum(df, *, point_value=20.0, tick=0.25, comm=2.50, capital=50_000.0, rr=1.5, override=None,
                  round_levels=False):
-    """Run the original float simulation, or the independent on-grid order model."""
+    """Run the original float simulation, or the independent on-grid order model.
+
+    With ``round_levels``, prices are tick counts and the target, a sell limit,
+    rounds up as TradingView's broker does (design 0002, D7). The stop is a
+    lagged low, already on the grid."""
     c = cols(df, "open", "high", "low", "close")
     o, h, l, cl = c["open"], c["high"], c["low"], c["close"]
     setup = momentum_sequence.backtest(open=o, high=h, low=l, close=cl)
@@ -168,9 +172,13 @@ def run_momentum(df, *, point_value=20.0, tick=0.25, comm=2.50, capital=50_000.0
                 return NAN
             if isinstance(rr, numbers.Integral):
                 return int(c) + (int(c) - int(stop)) * rr
+            # A long's target is a sell limit, reached by a rise: round up, unless
+            # float noise left it within 2^-36 (relative, at most 1/16 tick) of the grid.
             y = ((price(c) + price(int(c) - int(stop)) * rr) * q) / p
-            whole = math.floor(y)
-            return whole if y - whole < 0.5 else whole + 1
+            nearest = math.floor(y) + (y - math.floor(y) >= 0.5)
+            if abs(y - nearest) <= min(abs(nearest) * 2.0 ** -36, 1 / 16):
+                return nearest
+            return math.ceil(y)
 
         def move(a, b):
             return (point_value * ((int(a) - int(b)) * p)) / q

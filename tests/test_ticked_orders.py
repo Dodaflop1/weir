@@ -14,6 +14,7 @@ import pandas as pd
 from test_orders import ENGINES, naive_replay, ohlc, ref, same, st
 from weir import (Bool, Costs, Orders, Price, Ratio, WeirError, contracts, diff, ema, from_entry,
                   limit, risk, strategy, where)
+from weir.ticks import level_to_ticks
 
 QUARTER = Price(tick="0.25")
 CENT = Price(tick="0.01")
@@ -38,10 +39,12 @@ class TickedOrders(unittest.TestCase):
                    at: Price, stop: Price) -> Orders:
             return Orders(entry=entry, entry_type=limit(at), stop=stop, frozen=True)
 
+        # A buy limit and a sell stop round down, a sell limit and a buy stop up (D7).
         for sign, at, stop, open_, low, high, expected_entry, expected_exit in [
-            (1, 100.125, 99.125, 100.5, 100.25, 101, 100.25, 99.25),
-            (1, -100.375, -101.375, -100, -100.25, -99.75, -100.25, -101.25),
+            (1, 100.125, 99.125, 100.5, 100, 101, 100, 99),
+            (1, -100.375, -101.375, -100, -100.5, -99.75, -100.5, -101.5),
             (-1, 100.125, 101.125, 100, 99.75, 100.25, 100.25, 101.25),
+            (-1, -100.375, -99.375, -100.5, -100.75, -100.25, -100.25, -99.25),
         ]:
             hit = (expected_entry, expected_exit if sign < 0 else expected_entry,
                    expected_exit if sign > 0 else expected_entry, expected_exit)
@@ -60,7 +63,9 @@ class TickedOrders(unittest.TestCase):
         def bracket(open: QUARTER, high: QUARTER, low: QUARTER, close: QUARTER, entry: Ratio) -> Orders:
             return Orders(entry=entry, stop=from_entry(-9/512), target=from_entry(9/512), frozen=True)
 
-        for sign, stop, target in [(1, 63.0, 65.25), (-1, 65.25, 63.0)]:
+        # 64 * (1 -/+ 9/512) = 62.875 and 65.125, half a tick off the grid: a long's
+        # sell stop rounds down and its sell limit up, a short's buy stop up and buy limit down.
+        for sign, stop, target in [(1, 62.75, 65.25), (-1, 65.25, 62.75)]:
             hit = (64, max(64, target), min(64, target), 64)
             df = bars([(64, 64, 64, 64), (64, 64, 64, 64), hit], [sign, 0, 0])
             for engine in ENGINES:
@@ -125,8 +130,8 @@ class TickedOrders(unittest.TestCase):
         df = bars([(100, 100, 100, 100)]*2, [1, 0])
         for engine in ENGINES:
             res = orders.backtest(df, engine=engine)
-            self.assertEqual(res.bars["entry_qty"].iloc[1], 10/0.75)
-            self.assertEqual(res.bars["stop"].iloc[1], 99.25)
+            self.assertEqual(res.bars["entry_qty"].iloc[1], 10/1.0)  # the sell stop rounds down to 99
+            self.assertEqual(res.bars["stop"].iloc[1], 99.0)
 
     def test_cent_move_uses_tick_difference_for_equity_and_pnl(self):
         @strategy(size=contracts(3, point_value=7.25))
@@ -146,7 +151,8 @@ class TickedOrders(unittest.TestCase):
             return Orders(entry=entry, entry_type=limit(close - 1), target=66,
                           breakeven=from_entry(-9/512), frozen=True)
 
-        df = bars([(65, 65, 65, 65), (64.25, 64.25, 62.75, 63.75), (63.75, 64, 63.75, 64)], [1, 0, 0])
+        # the trigger, 64 * (1 - 9/512) = 62.875, is reached by a fall: it rounds down to 62.75
+        df = bars([(65, 65, 65, 65), (64.25, 64.25, 62.5, 63.75), (63.75, 64, 63.75, 64)], [1, 0, 0])
         for engine in ENGINES:
             res = orders.backtest(df, engine=engine)
             self.assertEqual(res.bars["entry_limit"].iloc[0], 64)
@@ -236,6 +242,150 @@ class TickedStrategyParity(unittest.TestCase):
                     np.testing.assert_array_equal(got.trades["pnl"], oracle[1])
         # with_entries recompiles a factory whose postponed price annotation is local.
         self.assertEqual(momentum.with_entries().inputs[0][1], QUARTER)
+
+
+# TradingView's broker, checked on SPY 1h and NDX at tick 0.01 (LUC-28): each level
+# rounds the way price must move to reach it, so it fills only where the unrounded
+# order would have. (kind, asked, filled); the first three are ties or near-ties.
+TRADINGVIEW = [
+    ("buy stop", 718.755, 718.76),
+    ("buy stop", 718.845, 718.85),
+    ("buy stop", 26247.763, 26247.77),
+    ("buy limit", 718.645, 718.64),
+    ("sell limit", 718.843, 718.85),
+    ("sell stop", 718.647, 718.64),
+]
+UP = {"buy stop": True, "sell limit": True, "buy limit": False, "sell stop": False}
+
+
+class DirectionalLevelRounding(unittest.TestCase):
+    """D7: a buy stop or sell limit rounds up, a buy limit or sell stop down."""
+
+    def test_level_to_ticks(self):
+        for kind, asked, filled in TRADINGVIEW:
+            with self.subTest(kind=kind, asked=asked):
+                self.assertEqual(level_to_ticks(asked, 1, 100, UP[kind]), count(filled, CENT.tick))
+        for up in (True, False):
+            # on the grid, or a few ulps off it after float arithmetic: no tick is lost or gained
+            for value, ticks in [(718.65, 71865), (100.22999999999999, 10023), (106.47000000000001, 10647),
+                                 (-0.0, 0), (-100.25, -10025)]:
+                self.assertEqual(level_to_ticks(value, 1, 100, up), ticks)
+        self.assertEqual(level_to_ticks(-718.645, 1, 100, True), -71864)
+        self.assertEqual(level_to_ticks(-718.645, 1, 100, False), -71865)
+        self.assertTrue(math.isnan(level_to_ticks(math.nan, 1, 100, True)))
+        # against exact arithmetic, away from the snap window
+        rng = np.random.default_rng(28)
+        for value, digits in zip(rng.uniform(-1e5, 1e5, 2000), rng.integers(0, 6, 2000)):
+            value = round(float(value), int(digits))
+            exact = Fraction(float(value)) * 100
+            if abs(exact - round(exact)) < Fraction(1, 2**20):
+                continue
+            for up in (True, False):
+                want = math.ceil(exact) if up else math.floor(exact)
+                self.assertEqual(level_to_ticks(float(value), 1, 100, up), want)
+
+    def _check(self, sig, df, expect, columns):
+        for engine in ENGINES:
+            with self.subTest(sig=sig.name, engine=engine):
+                result = sig.backtest(df, engine=engine)
+                for name, row, value in expect:
+                    self.assertEqual(result.bars[name].iloc[row], value, (name, row))
+                self.assertTrue(same(result.bars[columns], sig.live(engine=engine).warmup(df).bars[columns]))
+
+    def test_brackets_and_limit_entries_on_both_sides(self):
+        @strategy
+        def brackets(open: CENT, high: CENT, low: CENT, close: CENT, entry: Ratio,
+                     stop: Price, target: Price) -> Orders:
+            return Orders(entry=entry, stop=stop, target=target, frozen=True)
+
+        @strategy
+        def limits(open: CENT, high: CENT, low: CENT, close: CENT, entry: Ratio, at: Price) -> Orders:
+            return Orders(entry=entry, entry_type=limit(at))
+
+        tv = {(kind, asked): filled for kind, asked, filled in TRADINGVIEW}
+        flat = [(718.70,) * 4] * 2
+        # a long's stop is a sell stop and its target a sell limit; a short's a buy stop and a buy limit
+        for side, stop, target, mid in [
+            (1, ("sell stop", 718.647), ("sell limit", 718.843), 718.70),
+            (1, ("sell stop", 718.645), ("sell limit", 718.755), 718.70),   # ties
+            (1, ("sell stop", 718.60), ("sell limit", 718.80), 718.70),      # on the grid
+            (-1, ("buy stop", 718.755), ("buy limit", 718.645), 718.70),
+            (-1, ("buy stop", 718.845), ("buy limit", 718.653), 718.70),
+            (-1, ("buy stop", 26247.763), ("buy limit", 26200.005), 26230.0),
+        ]:
+            want = []
+            for kind, asked in (stop, target):
+                exact = Fraction(asked) * 100
+                filled = tv.get((kind, asked), float((math.ceil(exact) if UP[kind] else math.floor(exact)) / 100))
+                want.append(filled)
+            df = bars([(mid,) * 4] * 2, [side, 0], stop=stop[1], target=target[1])
+            self._check(brackets, df, [("stop", 1, want[0]), ("target", 1, want[1])], ["stop", "target"])
+        # a long enters with a buy limit, a short with a sell limit
+        for side, asked, filled in [(1, 718.645, 718.64), (-1, 718.843, 718.85), (1, 718.651, 718.65),
+                                    (-1, 718.645, 718.65), (1, 718.65, 718.65), (-1, 718.65, 718.65)]:
+            self._check(limits, bars(flat, [side, 0], at=asked), [("entry_limit", 0, filled)], ["entry_limit"])
+
+    def test_trailing_levels_round_each_bar(self):
+        @strategy
+        def trail(open: CENT, high: CENT, low: CENT, close: CENT, entry: Ratio, stop: Price,
+                  target: Price) -> Orders:
+            return Orders(entry=entry, stop=stop, target=target)
+
+        flat = [(718.70,) * 4] * 4
+        for side, stops, targets, want_stops, want_targets in [
+            (1, [718.647, 718.655, 718.661, 718.669], [718.843, 718.845, 718.851, 718.80],
+             [718.65, 718.66, 718.66], [718.85, 718.86, 718.80]),
+            (-1, [718.755, 718.751, 718.749, 718.742], [718.645, 718.643, 718.639, 718.60],
+             [718.76, 718.75, 718.75], [718.64, 718.63, 718.60]),
+        ]:
+            df = bars(flat, [side, 0, 0, 0], stop=stops, target=targets)
+            # the position opens at bar 1; a trailing level is placed at each close from then on,
+            # from that bar's value
+            expect = [("stop", i, s) for i, s in enumerate(want_stops, 1)]
+            expect += [("target", i, t) for i, t in enumerate(want_targets, 1)]
+            self._check(trail, df, expect, ["stop", "target"])
+
+    def test_break_even_trigger_is_reached_by_a_fall_for_a_long(self):
+        @strategy
+        def be(open: CENT, high: CENT, low: CENT, close: CENT, entry: Ratio, trigger: Price) -> Orders:
+            return Orders(entry=entry, target=from_entry(0.01), breakeven=trigger, frozen=True)
+
+        # long: 718.655 rounds down to 718.65, and a low of 718.65 does not trade below it;
+        # short: 718.741 rounds up to 718.75, and a high of 718.75 does not trade above it.
+        for side, trigger, touch, beyond in [(1, 718.655, 718.65, 718.64), (-1, 718.741, 718.75, 718.76)]:
+            near = (718.70, max(718.70, touch), min(718.70, touch), 718.70)
+            far = (718.70, max(718.70, beyond), min(718.70, beyond), 718.70)
+            df = bars([(718.70,) * 4, near, far], [side, 0, 0], trigger=trigger)
+            target = 725.89 if side > 0 else 711.51  # 718.70 * (1 +/- 0.01) = 725.887 up, 711.513 down
+            self._check(be, df, [("target", 1, target), ("target", 2, 718.70)], ["target"])
+
+    def test_float_noise_from_entry_snaps_to_the_grid(self):
+        @strategy
+        def noisy(open: CENT, high: CENT, low: CENT, close: CENT, entry: Ratio, r_stop: Ratio,
+                  r_target: Ratio) -> Orders:
+            return Orders(entry=entry, stop=from_entry(r_stop), target=from_entry(r_target), frozen=True)
+
+        # 102.80 * (1 - 0.025) is 100.22999999999999 and 101.40 * (1 + 0.05) is 106.47000000000001:
+        # flooring or ceiling the noise would lose or add a whole tick.
+        for side, avg, r_stop, r_target, stop, target in [
+            (1, 102.80, -0.025, 0.25, 100.23, 128.5),
+            (1, 101.40, -0.25, 0.05, 76.05, 106.47),
+            (-1, 101.40, -0.05, 0.25, 106.47, 76.05),
+            (-1, 102.80, -0.25, 0.025, 128.5, 100.23),
+        ]:
+            df = bars([(avg,) * 4] * 2, [side, 0], r_stop=r_stop, r_target=r_target)
+            self._check(noisy, df, [("stop", 1, stop), ("target", 1, target)], ["stop", "target"])
+
+    def test_ticked_levels_are_used_as_they_are(self):
+        @strategy
+        def ticked(open: CENT, high: CENT, low: CENT, close: CENT, entry: Ratio, stop: CENT,
+                   target: CENT, at: CENT) -> Orders:
+            return Orders(entry=entry, stop=stop, target=target, entry_type=limit(at), frozen=True)
+
+        for side in (1, -1):
+            df = bars([(718.70,) * 4] * 2, [side, 0], stop=718.65, target=718.75, at=718.70)
+            self._check(ticked, df, [("entry_limit", 0, 718.70), ("stop", 1, 718.65),
+                                     ("target", 1, 718.75)], ["stop", "target"])
 
 
 class TickedStrategyDiagnostics(unittest.TestCase):

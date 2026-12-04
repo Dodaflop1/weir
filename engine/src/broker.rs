@@ -161,19 +161,22 @@ impl Broker {
         }
     }
 
+    /// A float level to ticks: `up` for a level reached by a rise (a buy
+    /// stop, a sell limit), else down (`TickScale::level_to_ticks`).
     #[inline]
-    fn round_level(&self, px: f64, overflow: &mut Overflow, row: usize) -> f64 {
-        self.tick.as_ref().map_or(px, |tick| tick.price_to_ticks(px, overflow, row))
+    fn round_level(&self, px: f64, up: bool, overflow: &mut Overflow, row: usize) -> f64 {
+        self.tick.as_ref().map_or(px, |tick| tick.level_to_ticks(px, up, overflow, row))
     }
 
     #[inline]
-    fn level(&self, mode: f64, v: f64, side: f64, px: f64, overflow: &mut Overflow, row: usize) -> f64 {
+    #[allow(clippy::too_many_arguments)]
+    fn level(&self, mode: f64, v: f64, side: f64, px: f64, up: bool, overflow: &mut Overflow, row: usize) -> f64 {
         if mode == 3.0 {
             v
         } else if mode == 1.0 {
-            self.round_level(v, overflow, row)
+            self.round_level(v, up, overflow, row)
         } else if mode == 2.0 {
-            self.round_level(self.price(px) * (1.0 + side * v), overflow, row)
+            self.round_level(self.price(px) * (1.0 + side * v), up, overflow, row)
         } else {
             NAN
         }
@@ -231,7 +234,7 @@ impl Broker {
         let px = self.fill_price(raw, side * self.adv, overflow, row);
         let valid = self.tick.is_none() || !px.is_nan();
         let stop = if valid && self.size_mode == 3.0 {
-            self.level(self.stop_mode, self.pend_stop, side, px, overflow, row)
+            self.level(self.stop_mode, self.pend_stop, side, px, stop_up(side), overflow, row)
         } else {
             NAN
         };
@@ -245,9 +248,9 @@ impl Broker {
             self.pinned = false;
             if self.frozen != 0.0 {
                 self.stop = if self.size_mode == 3.0 { stop } else {
-                    self.level(self.stop_mode, self.pend_stop, side, px, overflow, row)
+                    self.level(self.stop_mode, self.pend_stop, side, px, stop_up(side), overflow, row)
                 };
-                self.target = self.level(self.target_mode, self.pend_target, side, px, overflow, row);
+                self.target = self.level(self.target_mode, self.pend_target, side, px, target_up(side), overflow, row);
             }
             self.out[4] = px;
             self.out[12] = q;
@@ -338,9 +341,9 @@ impl Broker {
             let t_on = self.target_mode != 0.0;
             let any_nan = (s_on && stop_in.is_nan()) || (t_on && target_in.is_nan());
             if (s_on || t_on) && !any_nan {
-                let stop = self.level(self.stop_mode, stop_in, side, self.avg, overflow, row);
+                let stop = self.level(self.stop_mode, stop_in, side, self.avg, stop_up(side), overflow, row);
                 let target = if !self.pinned {
-                    self.level(self.target_mode, target_in, side, self.avg, overflow, row)
+                    self.level(self.target_mode, target_in, side, self.avg, target_up(side), overflow, row)
                 } else {
                     self.target
                 };
@@ -357,7 +360,8 @@ impl Broker {
         }
         if self.qty != 0.0 && self.be_mode != 0.0 && !self.pinned {
             let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
-            let trigger = self.level(self.be_mode, be_in, side, self.avg, overflow, row);
+            // reached by a fall for a long
+            let trigger = self.level(self.be_mode, be_in, side, self.avg, stop_up(side), overflow, row);
             if if side > 0.0 { l < trigger } else { h > trigger } {
                 // false for a NaN trigger
                 self.target = self.avg;
@@ -369,7 +373,12 @@ impl Broker {
             let held = if self.qty == 0.0 { 0.0 } else if self.qty > 0.0 { 1.0 } else { -1.0 };
             if self.entry_type != 0.0 {
                 // a limit rests even while in a position, and fills once flat
-                let lim = if self.entry_type == 2.0 { limit_in } else { self.round_level(limit_in, overflow, row) };
+                // a buy limit is reached by a fall, a sell limit by a rise
+                let lim = if self.entry_type == 2.0 {
+                    limit_in
+                } else {
+                    self.round_level(limit_in, stop_up(side), overflow, row)
+                };
                 if !lim.is_nan() {
                     self.pend = side;
                     self.pend_limit = lim;
@@ -399,6 +408,20 @@ impl Broker {
         self.out[13] = self.pend_limit;
         self.out[14] = if moc { 1.0 } else { 0.0 };
     }
+}
+
+// Which way each level rounds, for a position or entry on `side`: the way price
+// must move to reach it. A long's stop (a sell stop), break-even trigger and
+// entry limit (a buy limit) are reached by a fall; its target (a sell limit) by
+// a rise. A short's are the mirror image.
+#[inline]
+fn stop_up(side: f64) -> bool {
+    side < 0.0
+}
+
+#[inline]
+fn target_up(side: f64) -> bool {
+    side > 0.0
 }
 
 #[cfg(test)]
@@ -441,6 +464,31 @@ mod tests {
         assert_eq!(out[11], 99.0);
         let out = bar(&mut e, [98.6, 99.2, 98.5, 99.0], 0.0, NAN, 0.0);
         assert_eq!((out[5], out[6]), (99.0, TARGET));
+    }
+
+    #[test]
+    fn levels_round_the_way_price_must_move_to_reach_them() {
+        // TradingView's broker at tick 0.01 (design 0002, D7): (asked, up, ticks)
+        let cent = TickScale::new(1, 100).unwrap();
+        let mut overflow = Overflow::default();
+        for (asked, up, ticks) in [
+            (718.755, true, 71876.0),       // buy stop, a tie
+            (718.845, true, 71885.0),       // buy stop, a tie
+            (26247.763, true, 2624777.0),   // buy stop
+            (718.645, false, 71864.0),      // buy limit, a tie
+            (718.843, true, 71885.0),       // sell limit
+            (718.647, false, 71864.0),      // sell stop
+            (100.22999999999999, false, 10023.0), // float noise below the grid: snapped, not floored
+            (106.47000000000001, true, 10647.0),  // float noise above the grid: snapped, not ceiled
+            (-718.645, true, -71864.0),
+            (-718.645, false, -71865.0),
+        ] {
+            assert_eq!(cent.level_to_ticks(asked, up, &mut overflow, 0), ticks, "{asked} up={up}");
+        }
+        assert!(cent.level_to_ticks(NAN, true, &mut overflow, 0).is_nan());
+        assert_eq!(overflow.count, 0);
+        assert!(cent.level_to_ticks(1e300, true, &mut overflow, 0).is_nan());
+        assert_eq!(overflow.count, 1);
     }
 
     #[test]

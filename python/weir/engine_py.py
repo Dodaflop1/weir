@@ -21,7 +21,7 @@ from collections import deque
 import numpy as np
 
 from . import clock
-from .ticks import MAX_TICKS, NEAREST_TIES_UP, price_to_ticks, ticks_to_price, warn_overflow
+from .ticks import MAX_TICKS, level_to_ticks, price_to_ticks, ticks_to_price, warn_overflow
 
 NAN = float("nan")
 
@@ -918,19 +918,33 @@ class Broker:
     def _price(self, px):
         return ticks_to_price(px, *self.tick) if self.tick else px
 
-    def _round_level(self, px):
+    def _round_level(self, px, up):
+        """A float level to ticks: ``up`` for a level reached by a rise (a buy
+        stop, a sell limit), else down (``ticks.level_to_ticks``)."""
         if self.tick:
-            return self.overflow.checked(price_to_ticks(px, *self.tick, NEAREST_TIES_UP))
+            return self.overflow.checked(level_to_ticks(px, *self.tick, up))
         return px
 
-    def _level(self, mode, v, side, px):
+    def _level(self, mode, v, side, px, up):
         if mode == 3.0:
             return v
         if mode == 1.0:
-            return self._round_level(v)
+            return self._round_level(v, up)
         if mode == 2.0:
-            return self._round_level(self._price(px) * (1.0 + side * v))
+            return self._round_level(self._price(px) * (1.0 + side * v), up)
         return NAN
+
+    # Which way each level rounds, for a position or entry on `side`: the way
+    # price must move to reach it. A long's stop (a sell stop), break-even
+    # trigger and entry limit (a buy limit) are reached by a fall; its target
+    # (a sell limit) by a rise. A short's are the mirror image.
+    @staticmethod
+    def _stop_up(side):
+        return side < 0.0
+
+    @staticmethod
+    def _target_up(side):
+        return side > 0.0
 
     def _fill_price(self, raw, offset):
         if self.tick:
@@ -967,7 +981,8 @@ class Broker:
         """Fill the pending entry at ``raw`` (before costs)."""
         px = self._fill_price(raw, side * self.adv)
         valid = not (self.tick and _isnan(px))
-        stop = self._level(self.stop_mode, self.pend_stop, side, px) if valid and self.size_mode == 3.0 else NAN
+        stop = (self._level(self.stop_mode, self.pend_stop, side, px, self._stop_up(side))
+                if valid and self.size_mode == 3.0 else NAN)
         q = self._size(side, px, stop) if valid else NAN
         if not _isnan(q) and q != 0.0:
             comm = self._comm(q, px)
@@ -975,8 +990,9 @@ class Broker:
             self.qty, self.avg, self.entry_comm = q, px, comm
             self.pinned = False
             if self.frozen != 0.0:
-                self.stop = stop if self.size_mode == 3.0 else self._level(self.stop_mode, self.pend_stop, side, px)
-                self.target = self._level(self.target_mode, self.pend_target, side, px)
+                self.stop = (stop if self.size_mode == 3.0
+                             else self._level(self.stop_mode, self.pend_stop, side, px, self._stop_up(side)))
+                self.target = self._level(self.target_mode, self.pend_target, side, px, self._target_up(side))
             out[4], out[12] = px, q
         self.pend, self.pend_limit = 0.0, NAN
 
@@ -1035,8 +1051,9 @@ class Broker:
             s_on, t_on = self.stop_mode != 0.0, self.target_mode != 0.0
             any_nan = (s_on and _isnan(stop_in)) or (t_on and _isnan(target_in))
             if (s_on or t_on) and not any_nan:  # levels are replaced together
-                stop = self._level(self.stop_mode, stop_in, side, self.avg)
-                target = self._level(self.target_mode, target_in, side, self.avg) if not self.pinned else self.target
+                stop = self._level(self.stop_mode, stop_in, side, self.avg, self._stop_up(side))
+                target = (self._level(self.target_mode, target_in, side, self.avg, self._target_up(side))
+                          if not self.pinned else self.target)
                 if not self.tick or not ((s_on and _isnan(stop)) or (t_on and not self.pinned and _isnan(target))):
                     if s_on:
                         self.stop = stop
@@ -1044,14 +1061,16 @@ class Broker:
                         self.target = target
         if self.qty != 0.0 and self.be_mode != 0.0 and not self.pinned:
             side = 1.0 if self.qty > 0.0 else -1.0
-            trigger = self._level(self.be_mode, be_in, side, self.avg)
+            # reached by a fall for a long
+            trigger = self._level(self.be_mode, be_in, side, self.avg, self._stop_up(side))
             if (l < trigger) if side > 0.0 else (h > trigger):  # False for a NaN trigger
                 self.target, self.pinned = self.avg, True
         if not _isnan(entry) and entry != 0.0:
             side = 1.0 if entry > 0.0 else -1.0
             held = 0.0 if self.qty == 0.0 else (1.0 if self.qty > 0.0 else -1.0)
             if self.entry_type != 0.0:  # a limit rests even while in a position, and fills once flat
-                lim = limit_in if self.entry_type == 2.0 else self._round_level(limit_in)
+                # a buy limit is reached by a fall, a sell limit by a rise
+                lim = limit_in if self.entry_type == 2.0 else self._round_level(limit_in, self._stop_up(side))
                 if not _isnan(lim):
                     self.pend, self.pend_limit, self.pend_stop, self.pend_target = side, lim, stop_in, target_in
             elif held == 0.0 or (self.policy == 1.0 and held != side):

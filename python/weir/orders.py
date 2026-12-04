@@ -107,6 +107,14 @@ class Orders:
         beyond it (the low below it for a long, the high above it for a short;
         checked at each close from the fill bar on), the target moves to the
         entry price for the rest of the trade.
+
+    With ticked prices (``Price(tick=...)``), a float level goes on the grid
+    when it is placed, as TradingView's broker does: a level reached by a rise
+    (a buy stop, a sell limit, a short's break-even trigger) rounds up, one
+    reached by a fall (a buy limit, a sell stop, a long's trigger) rounds down,
+    so the order fills only where the unrounded one would have. A level a few
+    ulps off the grid snaps to it (``ticks.level_to_ticks``). A ticked level is
+    used as it is.
     """
 
     def __init__(self, entry, *, exit=None, stop=None, target=None, when_in_position="ignore", frozen=False,
