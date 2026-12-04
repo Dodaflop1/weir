@@ -25,26 +25,27 @@ The script refreshes the generated tables and preserves the surrounding notes.
 ## Reading the numbers
 
 **Live updates are where Weir wins, against pandas and Polars.** Neither has an incremental mode, so a live
-system recomputes the signal over a trailing buffer on every tick: 200 µs to 1 ms a tick. Weir's `update()`
-costs 1.6–3.2 µs, so it is roughly 100–450× faster per tick (the lead over Polars is about half the lead over pandas, because Polars recomputes faster).
+system recomputes the signal over a trailing buffer on every tick: 170 µs to 1.5 ms a tick. Weir's `update()`
+costs 2.0–3.9 µs, so it is roughly 80–460× faster per tick (the lead over Polars is about half the lead over pandas, because Polars recomputes faster).
 
-**Numba beats Weir, both live and in batch, if you write the streaming loop by hand.** A jitted O(1)
-step called from Python costs 0.6–1.3 µs a tick, a third to a half of Weir's `update()`. In a compiled loop it costs
-3–85 ns a tick, compared with Weir's 50–125 ns. The gap is largest on simple recursive signals. On `ema_cross`
-and `ut_bot`, Numba compiles a handful of scalar operations into one tight loop, while Weir runs a graph of
-generic kernels:
+**Numba beats Weir on recursive signals if you write the streaming loop by hand.** A jitted O(1)
+step called from Python costs 0.7–2.1 µs a tick, a third to a half of Weir's `update()`. In a compiled loop it costs
+5–95 ns a tick, compared with Weir's 43–195 ns (Weir's live path runs the row schedule, one tick through the whole
+graph at a time). The gap is largest on simple recursive signals. On `ema_cross` and `ut_bot`, Numba compiles a
+handful of scalar operations into one tight loop, while Weir runs a graph of generic kernels:
 
-- `ema_cross` is 6–13× slower in Weir than in Numba, and slower than pandas too (nearly 2× at 10M ticks).
-- `ut_bot` is 17–23× slower than in Numba. It is still 5–8× faster than the plain-Python loop that pandas
+- `ema_cross` is 1.9–2.9× slower in batch in Weir than in Numba, but 2–3× faster than pandas.
+- `ut_bot` is 6–10× slower than in Numba. It is still about 15× faster than the plain-Python loop that pandas
   and Polars users are left with, because the stop has no vectorised form.
 
-Even per tick live, that plain-Python loop (0.57 µs a bar) is faster than Weir's `update()` (1.8 µs), because
+Even per tick live, that plain-Python loop (1.06 µs a bar) is faster than Weir's `update()` (2.7 µs), because
 Weir pays for a Python-to-Rust call each tick.
 
-**Batch rolling statistics are roughly a tie.** On `mean_rev`, `vwap_dev` and `zscore_100`, Weir is up to 1.2×
-faster than the best alternative at 100k ticks, and wins `vwap_dev` at 1M. Otherwise, at 1M and 10M ticks, it is
-1.2–1.3× slower than the best of Polars and Numba. Single-threaded Polars is fast on single-column rolling expressions but slow on `bands`.
-Weir's multi-output signal does its shared work once, but Numba's fused loop is still 1.8× faster at 10M ticks.
+**Batch rolling statistics are where Weir now wins.** On `mean_rev`, `vwap_dev` and `zscore_100`, Weir is
+1.4–2.1× faster than the best of pandas, Polars and Numba at every size. On `bands` it is 1.2× slower than Numba
+at 100k ticks and 1.5–1.7× faster at 1M and 10M: the multi-output signal does its shared work once.
+Single-threaded Polars is fast on single-column rolling expressions but slow on `bands`. The batch numbers improved
+by 1.3–5× with the blocked column schedule (see [the before/after table](#blocked-column-schedule-luc-25)).
 
 **Accuracy is where Weir is clearly ahead of the hand-written loop.** The idiomatic Numba kernels (sliding
 Welford variance, running sums) and pandas drift to 1e-6–1e-5 relative error over 10M ticks. Weir stays at
@@ -58,13 +59,53 @@ assume gap-free input, and handling NaNs would slow them down. Batch and live sh
 structure the code that way. Weir derives the live kernel from the same definition, and checks lookahead and
 units at compile time.
 
-**Caveats.** The machine is a shared 4-vCPU cloud VM, so 10M-tick runs vary by about 10–20% between runs. The
+**Caveats.** The machine is a shared 4-vCPU cloud VM, so 10M-tick runs vary by about 10–20% between runs, and
+hosts differ: Numba's own times on the host above are 30–50% higher than on the one the previous tables came from. The
 README's earlier pandas-only numbers came from a different machine (Windows, AMD Zen 4). Polars is pinned to
 one thread to match the others; with all cores, its multi-expression selects (`bands`) would gain the most.
 
+## Blocked column schedule (LUC-25)
+
+The backtest schedule used to run each node over the whole history before moving on to the next node, so every
+intermediate column (80 MB at 10M ticks) went through main memory. It now runs every node over a block of
+1,024 ticks, then the next block, reusing each block buffer once its last reader has run; kernel state carries
+across blocks exactly as across ticks. Two kernels also gained a specialised column loop: `scan` bodies made only
+of pure operations (most `scan`s, including `ut_bot`'s) run as a flat instruction list without the generic node
+dispatch, and `rstd`/`rvar` run their steady state (full window, no NaN, no recompute due) in a tighter loop. All
+three do the same IEEE operations in the same order, so the outputs are bit for bit those of the previous engine
+(checked on all six signals, with and without NaN and ±inf, NaN signs included).
+
+Weir batch time in ns per tick, median of 3 alternating runs of each engine on one host (5 timings each, through
+`Signal.backtest`, so it includes the Python call and building the result):
+
+| signal | ticks | before | after | speedup |
+|---|---:|---:|---:|---:|
+| `mean_rev` | 1,000,000 | 56.1 | 29.9 | 1.9× |
+| `vwap_dev` | 1,000,000 | 62.5 | 42.8 | 1.5× |
+| `zscore_100` | 1,000,000 | 35.3 | 27.2 | 1.3× |
+| `ema_cross` | 1,000,000 | 46.9 | 13.8 | 3.4× |
+| `ut_bot` | 1,000,000 | 159.6 | 58.8 | 2.7× |
+| `bands` | 1,000,000 | 97.5 | 52.5 | 1.9× |
+| `mean_rev` | 10,000,000 | 70.7 | 32.0 | 2.2× |
+| `vwap_dev` | 10,000,000 | 90.7 | 45.3 | 2.0× |
+| `zscore_100` | 10,000,000 | 47.5 | 29.0 | 1.6× |
+| `ema_cross` | 10,000,000 | 84.8 | 16.4 | 5.2× |
+| `ut_bot` | 10,000,000 | 209.0 | 63.2 | 3.3× |
+| `bands` | 10,000,000 | 106.7 | 53.4 | 2.0× |
+
+Almost all of the gain is the blocking. Measured separately in Rust:
+
+- **Block size** barely matters between 256 and 16,384 ticks (within this VM's noise); 64 is about 30% slower
+  at 1M ticks, from per-block dispatch. One block for the whole history is the old behaviour.
+- **`scan`:** the flat instruction list saves about 8 ns per tick on `ut_bot` (about 15% of what is left).
+  Flattening further (one dispatch per operation instead of two) made no measurable difference, so it was left out.
+- **`rstd`:** the steady-state loop runs `rstd` alone 15–20% faster (about 13 instead of 15 ns per tick). The
+  rest is the latency of the Welford update itself: two dependent divisions per tick, which stay because they
+  are what keeps the result accurate and identical.
+
 <!-- generated by bench/bench.py: everything between these markers is rewritten -->
 
-Machine: Linux 6.18.44-fc-v1157, Intel(R) Xeon(R) Processor @ 2.10GHz (4 logical CPUs), Python 3.13.18, numpy 2.5.3, pandas 3.0.5, polars 2.2.0 (POLARS_MAX_THREADS=1), numba 0.68.1, weir 0.1.0 (rustc 1.97.0).
+Machine: Linux 6.18.44-fc-v1252, Intel(R) Xeon(R) Processor @ 2.10GHz (4 logical CPUs), Python 3.13.18, numpy 2.5.3, pandas 3.0.5, polars 2.2.0 (POLARS_MAX_THREADS=1), pyarrow 26.0.1, numba 0.68.1, weir 0.1.0 (rustc 1.97.0).
 
 Batch timings are the median of 5 runs (3 for the Python loop); per-tick timings are the median of 3 passes. Single thread throughout. Every implementation is checked before it is timed (see [bench.py](bench.py)).
 
@@ -72,24 +113,24 @@ Batch timings are the median of 5 runs (3 for the Python loop); per-tick timings
 
 | signal | ticks | pandas | Polars | Numba | Weir | Weir vs fastest other |
 |---|---:|---:|---:|---:|---:|---:|
-| `mean_rev` | 100,000 | 5.0 ms | 4.5 ms | 3.7 ms | 3.4 ms | 1.09× faster |
-| `vwap_dev` | 100,000 | 6.3 ms | 8.1 ms | 7.0 ms | 5.1 ms | 1.24× faster |
-| `zscore_100` | 100,000 | 3.8 ms | 3.2 ms | 3.0 ms | 3.0 ms | 1.00× faster |
-| `ema_cross` | 100,000 | 3.4 ms | 8.0 ms | 0.38 ms | 2.4 ms | 6.3× slower |
-| `ut_bot` | 100,000 | 59.2 ms¹ | 59.2 ms¹ | 0.44 ms | 7.6 ms | 17.3× slower |
-| `bands` | 100,000 | 6.8 ms | 17.0 ms | 4.9 ms | 6.7 ms | 1.4× slower |
-| `mean_rev` | 1,000,000 | 66.0 ms | 62.6 ms | 44.0 ms | 51.2 ms | 1.2× slower |
-| `vwap_dev` | 1,000,000 | 59.8 ms | 93.0 ms | 65.0 ms | 51.7 ms | 1.16× faster |
-| `zscore_100` | 1,000,000 | 35.4 ms | 25.5 ms | 31.5 ms | 30.3 ms | 1.2× slower |
-| `ema_cross` | 1,000,000 | 32.1 ms | 82.7 ms | 4.1 ms | 42.5 ms | 10.4× slower |
-| `ut_bot` | 1,000,000 | 568.2 ms¹ | 568.2 ms¹ | 4.9 ms | 101.1 ms | 20.6× slower |
-| `bands` | 1,000,000 | 49.0 ms | 198.9 ms | 53.8 ms | 55.6 ms | 1.1× slower |
-| `mean_rev` | 10,000,000 | 784.8 ms | 529.9 ms | 513.7 ms | 646.0 ms | 1.3× slower |
-| `vwap_dev` | 10,000,000 | 1,082 ms | 1,053 ms | 653.7 ms | 852.1 ms | 1.3× slower |
-| `zscore_100` | 10,000,000 | 631.0 ms | 369.2 ms | 356.9 ms | 460.5 ms | 1.3× slower |
-| `ema_cross` | 10,000,000 | 466.7 ms | 660.5 ms | 67.5 ms | 865.6 ms | 12.8× slower |
-| `ut_bot` | 10,000,000 | — | — | 81.6 ms | 1,878 ms | 23.0× slower |
-| `bands` | 10,000,000 | 1,119 ms | 2,194 ms | 599.4 ms | 1,098 ms | 1.8× slower |
+| `mean_rev` | 100,000 | 6.9 ms | 5.2 ms | 7.1 ms | 3.0 ms | 1.71× faster |
+| `vwap_dev` | 100,000 | 6.2 ms | 8.8 ms | 7.9 ms | 4.3 ms | 1.44× faster |
+| `zscore_100` | 100,000 | 4.5 ms | 4.1 ms | 4.3 ms | 2.7 ms | 1.52× faster |
+| `ema_cross` | 100,000 | 3.5 ms | 8.4 ms | 0.51 ms | 1.5 ms | 2.9× slower |
+| `ut_bot` | 100,000 | 93.4 ms¹ | 93.4 ms¹ | 0.61 ms | 5.9 ms | 9.7× slower |
+| `bands` | 100,000 | 8.6 ms | 19.6 ms | 6.6 ms | 8.1 ms | 1.2× slower |
+| `mean_rev` | 1,000,000 | 83.3 ms | 60.1 ms | 62.6 ms | 32.5 ms | 1.85× faster |
+| `vwap_dev` | 1,000,000 | 69.2 ms | 107.1 ms | 91.5 ms | 46.1 ms | 1.50× faster |
+| `zscore_100` | 1,000,000 | 41.8 ms | 38.5 ms | 44.3 ms | 28.1 ms | 1.37× faster |
+| `ema_cross` | 1,000,000 | 32.9 ms | 69.2 ms | 5.4 ms | 14.8 ms | 2.7× slower |
+| `ut_bot` | 1,000,000 | 1,064 ms¹ | 1,064 ms¹ | 8.0 ms | 69.8 ms | 8.7× slower |
+| `bands` | 1,000,000 | 83.7 ms | 234.4 ms | 74.0 ms | 50.1 ms | 1.48× faster |
+| `mean_rev` | 10,000,000 | 907.2 ms | 726.2 ms | 665.7 ms | 312.0 ms | 2.13× faster |
+| `vwap_dev` | 10,000,000 | 1,276 ms | 1,233 ms | 841.0 ms | 471.8 ms | 1.78× faster |
+| `zscore_100` | 10,000,000 | 686.6 ms | 439.1 ms | 453.2 ms | 288.9 ms | 1.52× faster |
+| `ema_cross` | 10,000,000 | 513.2 ms | 793.7 ms | 83.3 ms | 157.8 ms | 1.9× slower |
+| `ut_bot` | 10,000,000 | — | — | 94.5 ms | 600.2 ms | 6.4× slower |
+| `bands` | 10,000,000 | 1,296 ms | 2,589 ms | 868.4 ms | 515.5 ms | 1.68× faster |
 
 ¹ No vectorised form exists, because the stop depends on its own previous value; this is the plain-Python loop a pandas or Polars user falls back to (the Pine transcription in `case-studies/tradingview-strategies/ut_bot.py`). Not timed above 1,000,000 ticks.
 
@@ -118,12 +159,12 @@ pandas and Polars have no incremental mode, so they recompute the signal on a tr
 
 | signal | pandas (recompute) | Polars (recompute) | Numba step via Python | Weir via Python | Numba in-loop | Weir in-loop |
 |---|---:|---:|---:|---:|---:|---:|
-| `mean_rev` | 649 µs | 225 µs | 0.88 µs | 1.76 µs | 47 ns | 51 ns |
-| `vwap_dev` | 1,000 µs | 611 µs | 1.30 µs | 2.22 µs | 84 ns | 104 ns |
-| `zscore_100` | 346 µs | 186 µs | 0.67 µs | 1.95 µs | 38 ns | 60 ns |
-| `ema_cross` | 666 µs | 352 µs | 0.61 µs | 1.55 µs | 3 ns | 49 ns |
-| `ut_bot` | 0.57 µs² | 0.57 µs² | 0.70 µs | 1.78 µs | 4 ns | 126 ns |
-| `bands` | 1,077 µs | 533 µs | 0.94 µs | 3.24 µs | 39 ns | 61 ns |
+| `mean_rev` | 1,089 µs | 276 µs | 1.04 µs | 2.67 µs | 77 ns | 70 ns |
+| `vwap_dev` | 1,069 µs | 482 µs | 1.55 µs | 2.42 µs | 95 ns | 90 ns |
+| `zscore_100` | 581 µs | 173 µs | 0.80 µs | 2.07 µs | 37 ns | 43 ns |
+| `ema_cross` | 909 µs | 354 µs | 0.68 µs | 1.96 µs | 5 ns | 67 ns |
+| `ut_bot` | 1.06 µs² | 1.06 µs² | 1.08 µs | 2.74 µs | 6 ns | 195 ns |
+| `bands` | 1,506 µs | 803 µs | 2.06 µs | 3.94 µs | 63 ns | 107 ns |
 
 ² The plain-Python loop's cost per bar (from the batch run), since that loop is already incremental.
 
@@ -131,7 +172,7 @@ pandas and Polars have no incremental mode, so they recompute the signal on a tr
 
 | `mean_rev` | `vwap_dev` | `zscore_100` | `ema_cross` | `ut_bot` | `bands` |
 |---:|---:|---:|---:|---:|---:|
-| 0.71 s | 0.75 s | 0.57 s | 0.47 s | 0.58 s | 0.69 s |
+| 0.79 s | 0.84 s | 0.59 s | 0.55 s | 0.58 s | 0.75 s |
 
 <!-- end generated -->
 
@@ -154,15 +195,15 @@ Conversion can account for more of the total on lighter signals.
 
 <!-- generated by bench/bench.py --frame-inputs-only: everything between these markers is rewritten -->
 
-Machine: Linux 6.18.64, INTEL(R) XEON(R) PLATINUM 8573C (3 logical CPUs), Python 3.12.14, numpy 2.5.5, pandas 3.1.2, polars 2.2.0 (POLARS_MAX_THREADS=1), pyarrow 26.0.1, numba 0.68.1, weir 0.1.0 (rustc 1.100.1).
+Machine: Linux 6.18.44-fc-v1252, Intel(R) Xeon(R) Processor @ 2.10GHz (4 logical CPUs), Python 3.13.18, numpy 2.5.3, pandas 3.0.5, polars 2.2.0 (POLARS_MAX_THREADS=1), pyarrow 26.0.1, numba 0.68.1, weir 0.1.0 (rustc 1.97.0).
 
 | Layout | Input | Input buffer | Input conversion | Total backtest | Total vs pandas |
 |---|---|---|---:|---:|---:|
-| Single chunk | pandas | Shared | 34.72 µs | 42.8 ms | 1.00× |
-| Single chunk | Polars | Shared | 4.98 µs | 40.4 ms | 0.94× |
-| Single chunk | Arrow | Shared | 6.98 µs | 43.1 ms | 1.01× |
-| Two chunks | pandas | Shared | 50.54 µs | 45.5 ms | 1.00× |
-| Two chunks | Polars | Copied | 664 µs | 47.0 ms | 1.03× |
-| Two chunks | Arrow | Copied | 775 µs | 43.8 ms | 0.96× |
+| Single chunk | pandas | Shared | 52.51 µs | 28.4 ms | 1.00× |
+| Single chunk | Polars | Shared | 6.70 µs | 26.5 ms | 0.93× |
+| Single chunk | Arrow | Shared | 8.17 µs | 26.8 ms | 0.94× |
+| Two chunks | pandas | Shared | 38.38 µs | 28.0 ms | 1.00× |
+| Two chunks | Polars | Copied | 756 µs | 32.6 ms | 1.17× |
+| Two chunks | Arrow | Copied | 666 µs | 28.2 ms | 1.01× |
 
 <!-- end generated -->

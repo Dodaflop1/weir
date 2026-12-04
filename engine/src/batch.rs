@@ -11,7 +11,7 @@ use crate::ir::{args_of, Ir, Op};
 use crate::kernels::{binary, select, unary, BinOp, Overflow, UnOp, NAN};
 
 /// Ticks per block, chosen by measurement (`bench/results.md`): blocks of
-/// 256 to 4,096 ticks all run within noise of each other, and much smaller
+/// 256 to 16,384 ticks all run within noise of each other, and much smaller
 /// blocks pay for the per-node dispatch on each block. Mirrored in
 /// `tests/test_guarantees.py`, which tests lengths around it.
 pub(crate) const BLOCK: usize = 1024;
