@@ -156,8 +156,8 @@ fn program_metadata() {
 #[test]
 fn load_errors() {
     match Program::from_ir("weir-ir 99\ninputs 0\n") {
-        Err(e @ LoadError::UnsupportedVersion { found: 99, min: 1, max: 5 }) => {
-            assert_eq!(e.to_string(), "unsupported IR version 99: this engine reads IR 1 to 5")
+        Err(e @ LoadError::UnsupportedVersion { found: 99, min: 1, max: 6 }) => {
+            assert_eq!(e.to_string(), "unsupported IR version 99: this engine reads IR 1 to 6")
         }
         other => panic!("{other:?}"),
     }
@@ -168,6 +168,27 @@ fn load_errors() {
     assert!(matches!(Program::from_ir(""), Err(LoadError::Parse { line: 0, .. })));
     assert!(matches!(Program::from_ir("hello"), Err(LoadError::Parse { line: 1, .. })));
     assert!(matches!(Program::load("/nonexistent/weir.ir"), Err(LoadError::Io(_))));
+}
+
+/// A panel program (IR 6, design 0004) is refused with the op it needs, never run or panicked on.
+#[test]
+fn panel_programs_are_refused() {
+    let ir = "weir-ir 6\ninputs 2\nlanes 1\nnodes 6\ninput 0 1 0.0\ninput 0 1 1.0\nconst 0 1 nan\n\
+              lag 1 0 1 1.0\ncs_zscore 3 3 1 2 1 1.0\ncs_rank 3 4 2 2 1 0.0\noutputs 2 4 5\n";
+    match Program::from_ir(ir) {
+        Err(e @ LoadError::Unsupported { line: 9, .. }) => {
+            assert!(matches!(&e, LoadError::Unsupported { op, .. } if op == "cs_zscore"));
+            assert!(e.to_string().starts_with("line 9: `cs_zscore` is a cross-sectional"), "{e}");
+        }
+        other => panic!("{other:?}"),
+    }
+    for op in ["cs_rank", "cs_mean", "cs_demean", "cs_count", "cs_top", "cs_bottom", "cs_sum"] {
+        let text = format!("weir-ir 6\ninputs 1\nlanes 1\nnodes 2\ninput 0 1 0.0\n{op} 3 0 0 0 0\noutput 1\n");
+        assert!(matches!(Program::from_ir(&text), Err(LoadError::Unsupported { line: 6, op: o }) if o == op));
+        // even without a `lanes` line, or with malformed arguments, the op is named
+        let text = format!("weir-ir 6\ninputs 1\nnodes 2\ninput 0 1 0.0\n{op} 9\noutput 1\n");
+        assert!(matches!(Program::from_ir(&text), Err(LoadError::Unsupported { line: 5, op: o }) if o == op));
+    }
 }
 
 /// Kernels of every kind, as the Python compiler writes them: rolling std/var

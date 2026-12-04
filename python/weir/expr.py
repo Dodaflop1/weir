@@ -18,7 +18,8 @@ import re
 
 from .diagnostics import Diagnostic, Loc, WeirError, caller_loc
 from .ticks import MAX_TICKS, NEAREST_TIES_UP, ticks_to_price
-from .units import ERROR, MAX_TICK_PART, Bool, Duration, Price, Ratio, Time, Type, decimal_fraction, tick_fits, tick_text
+from .units import (ERROR, MAX_TICK_PART, Bool, Category, Duration, Price, Ratio, Time, Type, decimal_fraction,
+                    tick_fits, tick_text)
 
 # ---------------------------------------------------------------------------
 # Trace context: collects diagnostics while a signal is being compiled.
@@ -231,6 +232,22 @@ class Expr:
     def quantile(self, q=0.5):
         return _full_sample(self, "quantile", "a rolling statistic")
 
+    def count(self):
+        return _full_sample(self, "count", "rolling_count(~isnan(x), n)` or a causal `among=` filter")
+
+    def all(self):
+        return _full_sample(self, "all", "rolling_count(cond, n) == n")
+
+    def any(self):
+        return _full_sample(self, "any", "rolling_count(cond, n) > 0` or `bars_since(cond)")
+
+    def isna(self):
+        return isnan(self)
+
+    def notna(self):
+        loc = caller_loc()
+        return _unary_bool_not(isnan(self), loc)
+
 
 class Rolling:
     """``x.rolling(n).mean()`` etc., for people coming from pandas."""
@@ -278,6 +295,18 @@ _ADDITIVE = {"add", "sub"}
 _COMPARE = {"gt", "ge", "lt", "le", "eq", "ne"}
 _SYMBOL = {"add": "+", "sub": "-", "mul": "*", "div": "/", "gt": ">", "ge": ">=", "lt": "<", "le": "<=",
            "eq": "==", "ne": "!=", "min2": "minimum", "max2": "maximum", "and": "&", "or": "|"}
+
+
+def _unary_bool_not(x: Expr, loc) -> Expr:
+    return x if x.ty.is_error else Expr("not", (x,), (), Bool, loc)
+
+
+def _category_misuse(loc, what: str, label: str = "this is a category") -> Diagnostic:
+    """W0209: a `Category` (group codes such as a sector) used as a number."""
+    return Diagnostic("W0209", f"cannot use a `Category` {what}", loc, label,
+                      ["a Category holds group codes (a sector, a country): it can only be compared with `==` / `!=` "
+                       "and passed as `by=` to a `cs_*` operator",
+                       "if the codes really are numbers, declare the input as `Ratio` instead"])
 
 
 def _poison(loc) -> Expr:
@@ -480,7 +509,36 @@ def retick(x, tick, rounding=None) -> Expr:
     return Expr("p2t", (x,), params, ty, loc)
 
 
+def _category_binary(op: str, a, b, loc) -> Expr:
+    """`==` / `!=` between categories, or a category and a whole-number code; anything else is W0209."""
+    sym = _SYMBOL.get(op, op)
+    if op not in ("eq", "ne"):
+        report(_category_misuse(loc, f"with `{sym}`", "a category is a group code, not a number"))
+        return _poison(loc)
+    sides = []
+    for v in (a, b):
+        if isinstance(v, Expr):
+            if v.ty.is_error:
+                return _poison(loc)
+            if not v.ty.is_category:
+                report(Diagnostic("W0209", f"cannot compare a `Category` with `{v.ty.name}`", loc,
+                                  f"one side is {v.ty.name}",
+                                  ["compare a category with another category or a whole-number code, "
+                                   "e.g. `sector == 3`"]))
+                return _poison(loc)
+            sides.append(v)
+        elif _is_number(v) and (math.isnan(v) or float(v).is_integer()):
+            sides.append(Expr("const", (), (float(v),), Category, loc))
+        else:
+            report(Diagnostic("W0209", f"a `Category` code must be a whole number, found `{v!r}`", loc,
+                              "not a category code", ["categories are integer codes, e.g. `sector == 3`"]))
+            return _poison(loc)
+    return Expr(op, tuple(sides), (), Bool, loc)
+
+
 def _binary(op: str, a, b, loc) -> Expr:
+    if (isinstance(a, Expr) and a.ty.is_category) or (isinstance(b, Expr) and b.ty.is_category):
+        return _category_binary(op, a, b, loc)
     is_cmp = op in _COMPARE
     multiplier = None
     if op == "mul":
@@ -562,6 +620,9 @@ def _logic(op: str, a, b, loc) -> Expr:
 
 
 def _need_series(x, fname, loc, allow_time=False) -> Expr | None:
+    if isinstance(x, Expr) and x.ty.is_category:
+        report(_category_misuse(loc, f"in `{fname}`"))
+        return None
     if isinstance(x, Expr):
         if x.ty.is_time and not allow_time:
             report(Diagnostic("W0205", f"`{fname}` cannot take a timestamp", loc, "this is a time",
@@ -833,6 +894,9 @@ def _where(cond, a, b, loc) -> Expr:
     if not cond.ty.is_bool:
         report(Diagnostic("W0302", f"the condition of `where` must be boolean, found {cond.ty.name}", loc,
                           f"condition is {cond.ty.name}", ["compare first, e.g. `where(x > 0, a, b)`"]))
+        return _poison(loc)
+    if any(isinstance(v, Expr) and v.ty.is_category for v in (a, b)):
+        report(_category_misuse(loc, "as a branch of `where`"))
         return _poison(loc)
     a, b = _lift_pair(a, b, loc, literal_adopts_unit=True)
     if a is None or b is None or a.ty.is_error or b.ty.is_error:
@@ -1395,6 +1459,10 @@ def scan(init, step, *, unit=None):
                                ["one of Price, Volume, Notional, Ratio, Bool"]))
             return poison()
         ty = u if u is not None else (Bool if isinstance(v, bool) else Ratio)
+        if ty.is_category or ty.is_time:
+            report(_scan_error(loc, f"a `scan` state cannot be a `{ty.name}`", "unit=",
+                               ["one of Price, Volume, Notional, Ratio, Bool"]))
+            return poison()
         if (err := _tick_size_error(ty, loc, "unit=")) is not None:
             report(err)
             return poison()
@@ -1450,7 +1518,185 @@ def scan(init, step, *, unit=None):
         lifted.append(o)
 
     outputs = tuple(lifted)
+    inner = _cs_in_step(outputs, states)
+    if inner is not None:
+        report(Diagnostic("W0306", f"`{inner.op}` inside a `scan` step", inner.loc or loc,
+                          "cross-sectional op on the scan's state",
+                          ["a scan runs per instrument, so its step cannot compare instruments with each other "
+                           "(not yet supported)",
+                           "apply the `cs_*` op to the value `scan` returns, outside the step"]))
+        return poison()
     node = Expr("scan", _captures(outputs, states), tuple(values), types[0], loc)
     node.scan = (states, outputs)
     results = (node,) + tuple(Expr("slot", (node,), (float(j),), ty, loc) for j, ty in enumerate(types) if j > 0)
     return results if multi else node
+
+
+# ---------------------------------------------------------------------------
+# Cross-sectional operators (design 0004, phase 2)
+# ---------------------------------------------------------------------------
+# Every cs node has three args: the value, the group key (`by=`) and the
+# filter (`among=`). An empty `by` or `among` slot is a constant NaN.
+CS_OPS = ("cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_top", "cs_bottom", "cs_sum")
+# Ops that only compare values: on a ticked price they read the tick counts,
+# which order exactly like the prices. The others do arithmetic, so they
+# convert to a plain `Price` first (see design 0004, "Ticked prices").
+_CS_ORDER_ONLY = {"cs_rank", "cs_count", "cs_top", "cs_bottom"}
+
+
+def _cs_in_step(outputs, states):
+    """The first `cs_*` node that depends on a scan's state, else None (W0306)."""
+    phs = {id(s) for s in states}
+    dep: dict[int, bool] = {}
+    stack = [(o, False) for o in outputs]
+    found = None
+    while stack:
+        e, ready = stack.pop()
+        if id(e) in dep:
+            continue
+        if not ready:
+            stack.append((e, True))
+            stack.extend((a, False) for a in e.args if id(a) not in dep)
+            continue
+        dep[id(e)] = id(e) in phs or any(dep[id(a)] for a in e.args)
+        if dep[id(e)] and e.op in CS_OPS and found is None:
+            found = e
+    return found
+
+
+def _cs(op: str, x, by, among, params: tuple, loc) -> Expr:
+    fname = op
+    x = _need_series(x, fname, loc)
+    ok = x is not None
+    if ok and x.ty.is_bool and op != "cs_count":
+        report(Diagnostic("W0302", f"`{fname}` needs a numeric series, found a condition (bool)", loc, "bool",
+                          ["use `where(cond, 1.0, 0.0)` to turn a condition into numbers"]))
+        ok = False
+    nan = None
+    if by is not None:
+        if isinstance(by, Expr) and by.ty.is_error:
+            ok = False
+        elif not isinstance(by, Expr) or not by.ty.is_category:
+            what = by.ty.name if isinstance(by, Expr) else type(by).__name__
+            report(Diagnostic("W0209", f"`by=` of `{fname}` must be a `Category` input, found {what}", loc,
+                              f"by= is {what}",
+                              ["declare the group key as an input `sector: Category` (integer codes or labels)"]))
+            ok = False
+    if among is not None:
+        among = _need_condition(among, fname, loc)
+        if among is None:
+            ok = False
+        elif among.op == "const":
+            # a constant filter: True keeps everyone (no filter), False / NaN keeps no one
+            if among.params[0] == 1.0:
+                among = None
+            else:
+                nan = True
+    if not ok:
+        return _poison(loc)
+    if op in _CS_ORDER_ONLY:
+        ty = Bool if op in ("cs_top", "cs_bottom") else Ratio
+    else:
+        x = _as_float(x, loc)
+        ty = Ratio if op == "cs_zscore" else x.ty
+    if nan:
+        return Expr("const", (), (float("nan"),), ty, loc)
+    empty_by = Expr("const", (), (float("nan"),), Category, loc)
+    empty_among = Expr("const", (), (float("nan"),), Bool, loc)
+    return Expr(op, (x, by if by is not None else empty_by, among if among is not None else empty_among),
+                params, ty, loc)
+
+
+def cs_rank(x, *, by=None, among=None, pct: bool = False) -> Expr:
+    """Rank of each instrument's ``x`` among the instruments at the same timestamp
+    (1 = smallest), ties averaged like pandas ``rank(method="average")``.
+    ``pct=True`` gives ``rank / count``. A ratio.
+
+    * ``by=`` (a ``Category`` input such as a sector) ranks within each group.
+    * ``among=`` (a condition) keeps only the instruments where it is true.
+
+    Instruments with NaN ``x``, a NaN group, or ``among`` false or NaN are left
+    out of the cross-section and get NaN."""
+    loc = caller_loc()
+    if not isinstance(pct, bool):
+        report(Diagnostic("W0301", f"`pct=` of `cs_rank` must be True or False, found `{pct!r}`", loc, "pct=", []))
+        return _poison(loc)
+    return _cs("cs_rank", x, by, among, (1.0 if pct else 0.0,), loc)
+
+
+def cs_mean(x, *, by=None, among=None) -> Expr:
+    """Mean of ``x`` over the instruments at the same timestamp (per group with
+    ``by=``), summed in lane order with compensation. Keeps the unit; a ticked
+    price becomes a plain ``Price`` (a mean of ticks is usually off the grid)."""
+    return _cs("cs_mean", x, by, among, (), caller_loc())
+
+
+def cs_demean(x, *, by=None, among=None) -> Expr:
+    """``x - cs_mean(x)`` with the same ``by=`` and ``among=``. Keeps the unit (a plain ``Price`` for a ticked one)."""
+    return _cs("cs_demean", x, by, among, (), caller_loc())
+
+
+def cs_zscore(x, *, by=None, among=None) -> Expr:
+    """``(x - cs_mean(x)) / std`` across instruments, with the sample std
+    (``ddof=1``, like pandas). Fewer than 2 instruments or zero spread gives
+    NaN. A ratio."""
+    return _cs("cs_zscore", x, by, among, (1.0,), caller_loc())
+
+
+def cs_count(x, *, by=None, among=None) -> Expr:
+    """How many instruments are in the cross-section (per group with ``by=``):
+    present, with non-NaN ``x``, and passing ``among=``. A ratio."""
+    return _cs("cs_count", x, by, among, (), caller_loc())
+
+
+def cs_sum(x, *, by=None, among=None) -> Expr:
+    """Sum of ``x`` over the instruments at the same timestamp (per group with
+    ``by=``), in lane order with compensation. Keeps the unit (a plain
+    ``Price`` for a ticked one); NaN for an empty cross-section."""
+    return _cs("cs_sum", x, by, among, (), caller_loc())
+
+
+def _cs_select(op, x, n, by, among, loc) -> Expr:
+    n = _window(n, op, loc, minimum=1, what="count `n`")
+    if n is None:
+        return _poison(loc)
+    return _cs(op, x, by, among, (float(n),), loc)
+
+
+def cs_top(x, n, *, by=None, among=None) -> Expr:
+    """True for the ``n`` instruments with the largest ``x`` at each timestamp
+    (per group with ``by=``), false for the rest of the cross-section. Ties are
+    broken by lane order (the order instruments first appear), so exactly
+    ``min(n, count)`` are selected. NaN outside the cross-section."""
+    return _cs_select("cs_top", x, n, by, among, caller_loc())
+
+
+def cs_bottom(x, n, *, by=None, among=None) -> Expr:
+    """True for the ``n`` instruments with the smallest ``x``; see ``cs_top``."""
+    return _cs_select("cs_bottom", x, n, by, among, caller_loc())
+
+
+# Lookahead along the instrument axis (survivorship): W0107.
+def _survivorship(fname: str) -> Expr:
+    loc = caller_loc()
+    report(Diagnostic(
+        "W0107", "lookahead bias: this knows whether the instrument has a next row (survivorship)", loc,
+        f"`{fname}` reads the instrument's future",
+        ["whether an instrument delists is only known once it has; a universe chosen that way keeps only survivors",
+         "filter with a causal condition instead: `cs_rank(x, among=rolling_count(~isnan(close), 20) == 20)`"]))
+    return _poison(loc)
+
+
+def has_next(x=None) -> Expr:
+    """Always an error (W0107): whether an instrument has a next row is lookahead."""
+    return _survivorship("has_next")
+
+
+def is_last_bar(x=None) -> Expr:
+    """Always an error (W0107): "this is the instrument's last bar" is lookahead."""
+    return _survivorship("is_last_bar")
+
+
+def will_delist(x=None) -> Expr:
+    """Always an error (W0107): selecting instruments by their delisting is survivorship bias."""
+    return _survivorship("will_delist")

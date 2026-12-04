@@ -28,7 +28,7 @@ from .expr import (_TIME_INPUTS, _TRACES, CALENDAR_FIELDS, TIMEZONES, Expr, _as_
                    _tick_size_error, report)
 from .units import ANNOTATION_TYPES, Ratio, Type, tick_text
 
-IR_VERSION = 5  # fixed-point prices; existing programs still use v4
+IR_VERSION = 6  # 6: panel programs (cs_* ops, `lanes 1`); 5: fixed point; other programs still use v4
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -47,7 +47,11 @@ ARITY = {
     "barssince": 1, "rcount": 1,
     # time windows (#3): (value, timestamp), the window in microseconds as the parameter
     "trsum": 2, "trmean": 2, "trvar": 2, "trstd": 2, "trmin": 2, "trmax": 2, "tema": 2,
+    # cross-sectional ops (design 0004): (value, by, among); an empty by / among slot is a constant NaN
+    "cs_rank": 3, "cs_mean": 3, "cs_demean": 3, "cs_zscore": 3, "cs_count": 3, "cs_top": 3, "cs_bottom": 3,
+    "cs_sum": 3,
 }
+CS_OPS = {op for op in ARITY if op.startswith("cs_")}
 STATELESS = {"neg", "abs", "sign", "log", "exp", "sqrt", "not", "isnan", "pow", "add", "sub", "mul", "div",
              "min2", "max2", "gt", "ge", "lt", "le", "eq", "ne", "and", "or", "where"}
 # floats of live state each stateful op keeps
@@ -142,15 +146,24 @@ class IR:
         ``<op> <nargs> <args...> <nparams> <params...>``. A ``scan`` line is
         followed by its body in braces, ending with ``yield <k> <outputs...>``.
         The last line is ``output <i>``, or ``outputs <k> <i...>`` for a
-        signal with several outputs."""
-        version = IR_VERSION if self.ticked else 4
-        lines = [f"weir-ir {version}", f"inputs {len(self.inputs)}", f"nodes {len(self.nodes)}"]
+        signal with several outputs. A panel program (one with ``cs_*`` ops,
+        design 0004) is IR 6 and has a ``lanes 1`` line after ``inputs``."""
+        version = IR_VERSION if self.lanes else 5 if self.ticked else 4
+        lines = [f"weir-ir {version}", f"inputs {len(self.inputs)}"]
+        if self.lanes:
+            lines.append("lanes 1")
+        lines.append(f"nodes {len(self.nodes)}")
         _emit(self.nodes, lines, "")
         if len(self.outputs) == 1:
             lines.append(f"output {self.outputs[0]}")
         else:
             lines.append(" ".join(["outputs", str(len(self.outputs)), *map(str, self.outputs)]))
         return "\n".join(lines) + "\n"
+
+    @cached_property
+    def lanes(self) -> bool:
+        """Whether this is a panel program: it compares instruments with ``cs_*`` ops."""
+        return any(n.op in CS_OPS for n in self.walk())
 
     @cached_property
     def ticked(self) -> bool:
@@ -325,7 +338,14 @@ def _resolve_return(ann):
 # ---------------------------------------------------------------------------
 # Signals
 # ---------------------------------------------------------------------------
-def _engine(engine: str | None):
+def _engine(engine: str | None, ir: IR | None = None):
+    if ir is not None and ir.lanes:
+        # cross-sectional ops run on the Python reference engine until Rust lanes (design 0004, phase 3)
+        if engine == "rust":
+            op = next(n.op for n in ir.walk() if n.op in CS_OPS)
+            raise ValueError(f"`{op}` runs on the Python engine for now: the Rust engine gets cross-sectional "
+                             "ops in phase 3 of design 0004. Omit `engine` or pass engine=\"python\".")
+        return None
     if engine in (None, "auto", "rust"):
         from . import engine_rust
         if engine_rust.available():
@@ -560,6 +580,9 @@ class Signal:
                 hint = f" (did you mean {close[0]!r}?)" if close else ""
                 raise KeyError(f"`{self.name}` needs input `{name}`, but the data has no such column{hint}; "
                                f"available: {sorted(map(str, src))}")
+            if ty.is_category:
+                arrays.append(panel.category_codes(frames.time_values(src[name]), name))
+                continue
             arr = frames.as_float64(src[name], name)
             arrays.append(ticks.tick_counts(arr, ty.tick, name) if ty.tick is not None else arr)
         lengths = {len(a) for a in arrays}
@@ -591,10 +614,11 @@ class Signal:
         value). Each instrument runs on its own rows with its own state, and
         the result is indexed by (timestamp, instrument). Panels run on the
         Python engine for now."""
+        self._reject_universe(cols)
         kind = panel.kind(data, cols)
         if kind is not None:
             return self._backtest_panel(kind, data, cols, engine)
-        program = self._program(_engine(engine))
+        program = self._program(_engine(engine, self.ir))
         arrays, index = self._columns(data, cols)
         return self._shape(program.batch(arrays), index)
 
@@ -608,6 +632,7 @@ class Signal:
                              "come in phase 3 of design 0004. Omit `engine` or pass engine=\"python\".")
         long = panel.from_long(data, cols) if kind == panel.LONG else panel.from_wide(data, cols)
         g = panel.grid(long)
+        self._panel_warnings(g, long.us)
         arrays = []
         for name, ty in self.inputs:
             if ty.is_time:  # timestamps: from a column, else the panel's timestamp key
@@ -623,6 +648,9 @@ class Signal:
                 hint = f" (did you mean {close[0]!r}?)" if close else ""
                 raise KeyError(f"`{self.name}` needs input `{name}`, but the panel has no such column{hint}; "
                                f"available: {sorted(map(str, long.src))}")
+            if ty.is_category:
+                arrays.append(panel.category_codes(long.src[name], name))
+                continue
             arr = frames.as_float64(long.src[name], name)
             arrays.append(ticks.tick_counts(arr, ty.tick, name) if ty.tick is not None else arr)
         arrays += self._derived_columns(arrays)
@@ -634,6 +662,32 @@ class Signal:
         if self.output_names is None:
             return pd.Series(res[0], index=long.index, name=self.name)
         return pd.DataFrame(dict(zip(self.output_names, res)), index=long.index)
+
+    def _panel_warnings(self, g, us) -> None:
+        """W0901 (probably survivor-only data) and, for a program with `cs_*`
+        ops, W0902 (cross-sections of fewer than 2 instruments on average)."""
+        import warnings
+        from .diagnostics import WeirWarning
+        message = panel.survivor_only(g, us)
+        if message:
+            warnings.warn(message, WeirWarning, stacklevel=4)
+        T = g.presence.shape[0]
+        if self.ir.lanes and T and g.presence.sum() / T < 2.0:
+            warnings.warn(f"W0902: `{self.name}` compares instruments, but its cross-sections hold "
+                          f"{g.presence.sum() / T:.2f} instruments on average: `cs_*` ops only see instruments "
+                          "present at exactly the same timestamp, so put the data on a common clock first",
+                          WeirWarning, stacklevel=4)
+
+    def _reject_universe(self, cols) -> None:
+        """D4: a static universe list is how survivor-only universes get in."""
+        u = cols.get("universe")
+        if u is None or ("universe" in dict(self.inputs) and not isinstance(u, (list, tuple, set, frozenset))):
+            return
+        raise ValueError("`backtest` takes no static `universe=` list: a list chosen today (index members, "
+                         "instruments that still trade) is lookahead along the instrument axis (survivorship). "
+                         "Pass every instrument's rows, including those that delisted, and narrow the universe "
+                         "inside the signal with a causal filter, e.g. "
+                         "`cs_rank(x, among=rolling_mean(close * volume, 20) > 1e6)`")
 
     def _shape(self, out: np.ndarray, index, native: bool = True):
         """(k, T) engine output -> array / Series, or a DataFrame for several outputs.
@@ -652,7 +706,7 @@ class Signal:
 
     def live(self, *, engine: str | None = None) -> "LiveSignal":
         """A streaming instance: call ``.update(...)`` once per tick, O(1) work per call."""
-        return LiveSignal(self, self._program(_engine(engine)).stream())
+        return LiveSignal(self, self._program(_engine(engine, self.ir)).stream())
 
     def explain(self) -> str:
         """Human-readable IR with units and the live state footprint."""

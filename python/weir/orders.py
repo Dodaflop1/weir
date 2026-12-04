@@ -426,11 +426,11 @@ class Strategy(Signal):
         """Run over full history. ``data`` is a pandas, Polars or Arrow frame, or a dict
         of columns. Returns a ``Result``, whose tables are always pandas."""
         arrays, index = self._columns(data, cols)
-        bars = self._shape(self._program(_engine(engine)).batch(arrays), index, native=False)
+        bars = self._shape(self._program(_engine(engine, self.ir)).batch(arrays), index, native=False)
         return Result(bars, self)
 
     def live(self, *, engine: str | None = None) -> "LiveStrategy":
-        return LiveStrategy(self, self._program(_engine(engine)).stream())
+        return LiveStrategy(self, self._program(_engine(engine, self.ir)).stream())
 
     def __repr__(self) -> str:
         ins = ", ".join(f"{n}: {t.name}" for n, t in self.inputs)

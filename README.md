@@ -135,6 +135,7 @@ One broken value never causes a cascade of follow-on errors. `weir explain W0102
 | W0103 | `bfill()`, `fillna(method="bfill")`: back-filling from the future |
 | W0104 | `rolling(n, center=True)`: centred windows |
 | W0105 | "the next row starts a new day": a negative lag, `shift(-k)` or `lead` on the date, a calendar field or the timestamp; use `session_close(t, "16:00", tz, bar="1h")` |
+| W0107 | survivorship: `has_next`, `is_last_bar`, `will_delist`, selecting instruments by whether they have a next row |
 | W0106 | `exit_on_close=` reading this bar's high, low, close or other inputs: a market-on-close order must be decided before the close |
 | W0201/2 | adding or comparing different units (price + volume, price vs price²) |
 | W0203 | `log`/`exp` of a quantity with a unit (e.g. `log(close)` instead of a log return) |
@@ -143,12 +144,16 @@ One broken value never causes a cascade of follow-on errors. `weir explain W0102
 | W0206 | a calendar field on something other than the timestamp input, or an unknown time zone |
 | W0207 | a time window (`rolling_mean(x, "5min")`, `ema(x, halflife="30s")`) in a signal with no `Time` input, or with several and no `t=` |
 | W0208 | mixed price ticks, an off-grid literal, or an invalid `retick` conversion |
+| W0209 | arithmetic on a `Category` (`sector + 1`, `lag(sector, 1)`); a `by=` that is not a `Category` |
 | W0210 | a tick size whose numerator or denominator exceeds 2^53 (`Price(tick=1e-30)`) |
 | W0301 | non-integer, non-constant or too-small windows and lags; a window that is not a duration (`"5 minutes"`, `"0s"`) |
 | W0302 | using a condition as a number, or a number as a condition |
 | W0304 | Python `if`/`and`/`or` on a series (use `where`, `&`, `|`, `~`) |
 | W0305 | misuse of `scan`: non-constant initial value, wrong number of state values, state used outside its step |
+| W0306 | a `cs_*` operator on a `scan`'s state, inside its step |
 | W040x | missing unit annotations, wrong return unit, calling a signal with the wrong units; W0405: malformed strategy orders |
+
+Panel backtests also raise two runtime warnings (`weir.WeirWarning`): **W0901** when no instrument delists over a long history (probably survivor-only data), and **W0902** when a signal with `cs_*` ops sees cross-sections of fewer than 2 instruments on average (data on different clocks).
 
 ## Guarantees, and how they are tested
 
@@ -323,7 +328,7 @@ repos:
 
 ## API
 
-**Inputs and outputs** are annotated with `Price`, `Volume`, `Notional`, `Ratio` or `Bool`.
+**Inputs and outputs** are annotated with `Price`, `Volume`, `Notional`, `Ratio` or `Bool`, or `Time` for timestamps and `Category` for group keys such as a sector.
 
 | Category | Functions |
 |---|---|
@@ -337,6 +342,7 @@ repos:
 | Element-wise | `+ - * / ** abs`, `log`, `exp`, `sqrt`, `sign`, `minimum`, `maximum`, `clip`, `where` |
 | Logic | `> >= < <= == !=`, `&`, `|`, `~` |
 | pandas-style methods | `x.shift(k)`, `x.diff()`, `x.rolling(n).mean()`, `x.rolling("5min").mean()`, `x.ewm(span=n).mean()`, `x.ewm(halflife="30s", times=t).mean()`, `x.where(c)`, `x.ffill()` |
+| Many instruments | `cs_rank(x, pct=)`, `cs_demean`, `cs_zscore`, `cs_mean`, `cs_sum`, `cs_count`, `cs_top(x, n)`, `cs_bottom(x, n)`, each with optional `by=` (a `Category`) and `among=` (a `Bool` filter), on a panel of instruments (see below) |
 | Composition | calling a `@signal` inside another inlines it, with its units checked |
 | Several outputs | `return {"z": z, "entry": z < -2}`: `backtest` returns a DataFrame and `update` a dict; work shared between outputs is computed once. Annotate with `-> {"z": Ratio, "entry": Bool}` to have the units checked |
 | Strategies | `@strategy` returning `Orders(entry=, entry_type=limit(price), exit=, exit_on_close=, stop=, target=, breakeven=, when_in_position=, frozen=)`; sizing `units`, `contracts`, `notional`, `percent_of_equity`, `risk`; `Costs(...)`; `from_entry(r)` (see below) |
@@ -424,6 +430,42 @@ def trailing_stop(close: Price, atr: Price) -> Price:
 
 The [TradingView case study](case-studies/tradingview-strategies/) uses it for EWO's oversold latch, and [`ut_bot.py`](case-studies/tradingview-strategies/ut_bot.py) ports UT Bot's self-referencing ATR trailing stop, checked bar for bar against a transcription of the Pine script.
 
+## Many instruments: panels and cross-sections
+
+A backtest takes many instruments at once: a DataFrame indexed by (timestamp, instrument), or one wide DataFrame per input (timestamps × instruments; a Series indexed by instrument is a per-instrument constant). Each instrument runs on its own rows with its own state, so `lag(close, 1)` is that instrument's previous bar, and a signal without `cs_*` operators gives every instrument exactly what it gives on that instrument's own frame. The result is indexed by (timestamp, instrument).
+
+The `cs_*` operators compare instruments with each other at the same timestamp:
+
+```python
+from weir import signal, Price, Volume, Ratio, Category, cs_zscore, cs_demean, cs_top, lag, log, rolling_mean
+
+@signal
+def sector_momentum(close: Price, volume: Volume, sector: Category) -> Ratio:
+    mom = log(lag(close, 21) / lag(close, 252))                 # each instrument, its own bars
+    liquid = rolling_mean(close * volume, 20) > 1e6             # a causal universe filter
+    return cs_zscore(cs_demean(mom, by=sector, among=liquid), among=liquid)
+
+z = sector_momentum.backtest(df_long)                           # df indexed by (timestamp, instrument)
+z = sector_momentum.backtest(close=wide_close, volume=wide_vol, sector=sector_by_ticker)
+```
+
+| Operator | Result | Unit |
+|---|---|---|
+| `cs_rank(x, pct=False)` | rank, 1 = smallest; ties get the average rank (pandas `method="average"`); `pct=True` gives `rank / count` | ratio |
+| `cs_mean(x)`, `cs_sum(x)` | mean and sum over the cross-section | `x`'s unit |
+| `cs_demean(x)` | `x - cs_mean(x)` | `x`'s unit |
+| `cs_zscore(x)` | `(x - mean) / std` with the sample std (`ddof=1`, like pandas); NaN with fewer than 2 values or no spread | ratio |
+| `cs_count(x)` | how many instruments are in the cross-section | ratio |
+| `cs_top(x, n)`, `cs_bottom(x, n)` | true for the `n` largest (smallest) values; ties go to the instrument seen first, so exactly `min(n, count)` are selected | bool |
+
+- **Who is in the cross-section.** The instruments with a row at exactly that timestamp (the same microsecond), a non-NaN `x`, a non-NaN group, and `among=` true. Everyone else gets NaN. Instruments on different clocks have to be put on a common clock first; if the average cross-section holds fewer than 2 instruments, the backtest warns (W0902).
+- **`by=`** takes a `Category` input: integer codes, or labels such as `"tech"` that Weir numbers for you. Each group is its own cross-section. A `Category` can only be compared with `==` / `!=` and passed as `by=`; arithmetic on it is W0209.
+- **`among=`** takes a condition, which must be causal like everything else. The universe is data, not a list: an instrument is in the cross-section only where it has rows, so listings and delistings take care of themselves. `backtest(universe=[...])` is rejected, because a list chosen today (index members, instruments that still trade) is survivorship bias; so are `has_next`, `is_last_bar` and `will_delist` (W0107) and full-sample filters such as `close.count() > 250` (W0102). Data that was already filtered to survivors can't be seen at compile time, so a panel backtest warns (W0901) when none of 50+ instruments delists over 3+ years.
+- **Deterministic arithmetic.** Instruments are ordered by their first timestamp, then by name (the order live trading will use). Every sum runs in that order with the same compensated (Neumaier) summation as the rolling windows, and ranks sort (value, instrument) pairs, so ties and `cs_top`'s tie-break never depend on the data's row order.
+- **Ticked prices.** `cs_mean`, `cs_demean`, `cs_sum` and `cs_zscore` do arithmetic, so a `Price(tick=...)` input gives a plain `Price` (a mean of ticks is usually off the grid). `cs_rank`, `cs_count`, `cs_top` and `cs_bottom` only compare values and read the tick counts directly.
+- **Tested against pandas.** Ranks, counts and `cs_top` / `cs_bottom` match `groupby(...).rank(...)` / `transform("count")` bit for bit on random panels with NaNs, ties, listings and gaps, with and without `by=` and `among=`; sums, means, demeaned values and z-scores match to 1e-12 (relative to the group's largest value) and bit for bit an oracle that sums in instrument order.
+- **For now** panels run on the Python reference engine (the Rust engine refuses a program with `cs_*` ops by name, and `engine="auto"` picks Python), `cs_*` operators can't be used on a `scan`'s state inside its step (W0306), and live panels and strategies on panels are not available yet. See [design 0004](docs/design/0004-cross-sectional.md).
+
 ## Strategies: orders, fills and costs
 
 A `@strategy` is a signal that returns `Orders` instead of a series. The broker that fills them is one more node in the program, so the **trades**, not just the signal, are identical in a backtest and live.
@@ -465,7 +507,7 @@ Weir v0.1 is a working core, not a finished product. The priorities below come f
 **Later**
 - [ ] **JIT compilation** with Cranelift ([#1](https://github.com/Dodaflop1/weir/issues/1)): backtests are already ~1.5× pandas and live updates ~30 ns, so speed is the least-felt limitation.
 - [ ] **Fixed-point prices** (`Price[tick=0.01]`), so price arithmetic is exact.
-- [ ] **Many instruments at once**: cross-sectional `rank`/`demean` across instruments at each timestamp.
+- [ ] **Many instruments at once** ([#4](https://github.com/Dodaflop1/weir/issues/4), [design](docs/design/0004-cross-sectional.md)): panel backtests and the `cs_*` operators run on the Python reference engine (see [Many instruments](#many-instruments-panels-and-cross-sections)); Rust lanes, live panels and per-instrument brokers come next.
 - [ ] A native Rust API without the Python call overhead for live use.
 - [ ] **Wheels on PyPI** with prebuilt engines for Linux, macOS and Windows.
 - [ ] An optional standalone `.weir` syntax for non-Python deployments.

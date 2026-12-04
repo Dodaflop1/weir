@@ -16,17 +16,19 @@ compile errors.
 
 from . import research
 from .compiler import IR, LiveSignal, Signal, signal
-from .diagnostics import WeirError, explain_error
+from .diagnostics import WeirError, WeirWarning, explain_error
 from .expr import (Expr, as_float, bars_since, bfill, clip, cummax, cummin, cumsum, diff, ema, exp, expanding_mean,
                    expanding_std, ffill, fillna, isnan, lag, lead, log, log_return, maximum, minimum, pct_change,
                    retick, rolling_count, rolling_max, rolling_mean, rolling_min, rolling_std, rolling_sum, rolling_var,
                    rolling_vwap, scan, sign, sqrt, vwap, where, zscore)
+from .expr import (cs_bottom, cs_count, cs_demean, cs_mean, cs_rank, cs_sum, cs_top, cs_zscore, has_next, is_last_bar,
+                   will_delist)
 from .expr import (day_of_month, days, hour, hours, local_date, microseconds, milliseconds, minute, minute_of_day,
                    minutes, month, seconds, session_close, session_open, weekday, year)
 from .orders import (Costs, Orders, Result, Strategy, contracts, from_entry, limit, notional, percent_of_equity,
                      risk, strategy, units)
 from .ticks import round_to_tick
-from .units import Bool, Duration, Notional, Price, Ratio, Time, Volume
+from .units import Bool, Category, Duration, Notional, Price, Ratio, Time, Volume
 
 __version__ = "0.1.0"
 
@@ -38,8 +40,8 @@ def engine() -> str:
 
 
 __all__ = [
-    "research", "signal", "Signal", "LiveSignal", "IR", "WeirError", "explain_error", "engine", "Expr",
-    "Price", "Volume", "Notional", "Ratio", "Bool",
+    "research", "signal", "Signal", "LiveSignal", "IR", "WeirError", "WeirWarning", "explain_error", "engine", "Expr",
+    "Price", "Volume", "Notional", "Ratio", "Bool", "Category",
     "as_float", "retick", "round_to_tick",
     "lag", "lead", "diff", "pct_change", "log_return",
     "rolling_sum", "rolling_mean", "rolling_var", "rolling_std", "rolling_min", "rolling_max", "zscore",
@@ -49,6 +51,8 @@ __all__ = [
     "Time", "Duration", "microseconds", "milliseconds", "seconds", "minutes", "hours", "days",
     "year", "month", "day_of_month", "weekday", "hour", "minute", "minute_of_day", "local_date",
     "session_open", "session_close",
+    "cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_sum", "cs_top", "cs_bottom",
+    "has_next", "is_last_bar", "will_delist",
     "strategy", "Strategy", "Orders", "Costs", "Result", "from_entry", "limit",
     "units", "contracts", "notional", "percent_of_equity", "risk",
 ]
