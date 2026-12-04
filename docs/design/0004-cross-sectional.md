@@ -1,6 +1,6 @@
 # Design: cross-sectional operations across many instruments (#4)
 
-Status: **approved** (D1–D7 as recommended). Nothing is implemented yet. Open, to settle in phase 2: how `cs_*` ops treat ticked prices from 0002 (a mean of tick counts is usually off the grid, so `cs_mean` and `cs_demean` of a ticked `Price` probably return a plain `Price`).
+Status: **approved** (D1–D7 as recommended). Phase 1 (panel input and lanes in the Python engine) is implemented; the rest is not yet. Open, to settle in phase 2: how `cs_*` ops treat ticked prices from 0002 (a mean of tick counts is usually off the grid, so `cs_mean` and `cs_demean` of a ticked `Price` probably return a plain `Price`).
 
 ## 1. Problem
 

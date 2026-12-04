@@ -1131,9 +1131,43 @@ class PyProgram:
 
     def batch(self, columns: list[np.ndarray]) -> np.ndarray:
         """Column schedule: run each node over its full input column."""
+        overflow = _Overflow() if self.ir.ticked else None
+        out = self._batch(columns, overflow, None)
+        if overflow is not None:
+            warn_overflow(overflow.count, overflow.first)
+        return out
+
+    def batch_panel(self, columns: list[np.ndarray], presence: np.ndarray, rows: np.ndarray | None = None):
+        """Column schedule over a panel (design 0004, D1/D2).
+
+        ``columns`` are (T, N) grids, one per input: a row per distinct
+        timestamp, a *lane* per instrument. ``presence`` is the (T, N) mask of
+        cells where the instrument has a row. Each lane has its own kernel
+        state and steps only on its present rows: it is gathered, run through
+        the same column schedule as a single instrument, and scattered back.
+        An absent cell's output is NaN and the lane's state is untouched there.
+        ``rows`` (T, N), if given, labels each cell for overflow warnings.
+        Returns (n_outputs, T, N)."""
+        presence = np.asarray(presence, dtype=bool)
+        T, N = presence.shape
+        overflow = _Overflow() if self.ir.ticked else None
+        out = np.full((len(self.ir.outputs), T, N), NAN)
+        for lane in range(N):
+            present = np.flatnonzero(presence[:, lane])
+            lane_cols = [np.ascontiguousarray(np.asarray(c)[present, lane], dtype=np.float64) for c in columns]
+            labels = None if rows is None else [int(r) for r in np.asarray(rows)[present, lane]]
+            out[:, present, lane] = self._batch(lane_cols, overflow, labels, len(present))
+        if overflow is not None:
+            warn_overflow(overflow.count, overflow.first)
+        return out
+
+    def _batch(self, columns, overflow, rows, T=None) -> np.ndarray:
+        """The column schedule proper. ``rows`` maps a position to the row
+        reported in overflow warnings (identity when None)."""
         ir = self.ir
-        overflow = _Overflow() if ir.ticked else None
-        T = len(columns[0]) if columns else 0
+        if T is None:
+            T = len(columns[0]) if columns else 0
+        label = (lambda t: t) if rows is None else rows.__getitem__
         cols: list = [None] * len(ir.nodes)
         for i, node in enumerate(ir.nodes):
             if node.op == "input":
@@ -1149,7 +1183,7 @@ class PyProgram:
                 outs = [[NAN] * T for _ in range(node.n_out)]
                 for t in range(T):
                     if overflow is not None:
-                        overflow.row = t
+                        overflow.row = label(t)
                     r = k.step([c[t] for c in args])
                     for j in range(node.n_out):
                         outs[j][t] = r[j]
@@ -1160,7 +1194,7 @@ class PyProgram:
             f = _node_fn(node.op, node.params, overflow)
             args = [cols[a] for a in node.args]
             if node.op in CHECKED:
-                cols[i] = [overflow.at(t, f, *values) for t, values in enumerate(zip(*args))]
+                cols[i] = [overflow.at(label(t), f, *values) for t, values in enumerate(zip(*args))]
                 continue
             if len(args) == 1:
                 a0 = args[0]
@@ -1171,8 +1205,6 @@ class PyProgram:
             else:
                 a0, a1, a2 = args
                 cols[i] = [f(a0[t], a1[t], a2[t]) for t in range(T)]
-        if overflow is not None:
-            warn_overflow(overflow.count, overflow.first)
         return np.array([cols[o] for o in ir.outputs], dtype=np.float64).reshape(len(ir.outputs), T)
 
     def stream(self) -> "PyStream":
