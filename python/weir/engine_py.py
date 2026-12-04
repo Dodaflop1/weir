@@ -981,7 +981,8 @@ class Broker:
         """Fill the pending entry at ``raw`` (before costs)."""
         px = self._fill_price(raw, side * self.adv)
         valid = not (self.tick and _isnan(px))
-        stop = self._level(self.stop_mode, self.pend_stop, side, px, self._stop_up(side)) if valid and self.size_mode == 3.0 else NAN
+        stop = (self._level(self.stop_mode, self.pend_stop, side, px, self._stop_up(side))
+                if valid and self.size_mode == 3.0 else NAN)
         q = self._size(side, px, stop) if valid else NAN
         if not _isnan(q) and q != 0.0:
             comm = self._comm(q, px)
@@ -989,9 +990,8 @@ class Broker:
             self.qty, self.avg, self.entry_comm = q, px, comm
             self.pinned = False
             if self.frozen != 0.0:
-                if self.size_mode != 3.0:
-                    stop = self._level(self.stop_mode, self.pend_stop, side, px, self._stop_up(side))
-                self.stop = stop
+                self.stop = (stop if self.size_mode == 3.0
+                             else self._level(self.stop_mode, self.pend_stop, side, px, self._stop_up(side)))
                 self.target = self._level(self.target_mode, self.pend_target, side, px, self._target_up(side))
             out[4], out[12] = px, q
         self.pend, self.pend_limit = 0.0, NAN
@@ -1061,7 +1061,8 @@ class Broker:
                         self.target = target
         if self.qty != 0.0 and self.be_mode != 0.0 and not self.pinned:
             side = 1.0 if self.qty > 0.0 else -1.0
-            trigger = self._level(self.be_mode, be_in, side, self.avg, self._stop_up(side))  # reached by a fall for a long
+            # reached by a fall for a long
+            trigger = self._level(self.be_mode, be_in, side, self.avg, self._stop_up(side))
             if (l < trigger) if side > 0.0 else (h > trigger):  # False for a NaN trigger
                 self.target, self.pinned = self.avg, True
         if not _isnan(entry) and entry != 0.0:

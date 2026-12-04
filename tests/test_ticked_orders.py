@@ -281,7 +281,8 @@ class DirectionalLevelRounding(unittest.TestCase):
             if abs(exact - round(exact)) < Fraction(1, 2**20):
                 continue
             for up in (True, False):
-                self.assertEqual(level_to_ticks(float(value), 1, 100, up), math.ceil(exact) if up else math.floor(exact))
+                want = math.ceil(exact) if up else math.floor(exact)
+                self.assertEqual(level_to_ticks(float(value), 1, 100, up), want)
 
     def _check(self, sig, df, expect, columns):
         for engine in ENGINES:

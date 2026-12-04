@@ -25,7 +25,7 @@ The recommended option is first.
 | D4 | Mixing tick sizes | **Two different ticks in one operation is compile error W0208.** `Price(tick=0.01) + Price(tick=0.05)` doesn't silently rescale. A signal with two ticks is almost always two instruments or a wrong annotation, and Weir is single-instrument for now. The hint names the explicit conversion, `retick(x, 0.01)`, which is exact when the new tick divides the old one; going coarser needs `retick(x, 0.05, rounding="nearest")`. A ticked price next to a plain `Price` (a float, e.g. an `ema`) is fine: the result is a plain `Price` (D5). | Rescale to the finer tick (the gcd) automatically. Convenient, but it hides exactly the mistake the unit system exists to catch. |
 | D5 | Which operations stay exact? | **Those whose result is always a whole number of ticks:** `+ -` and unary `-` between equal ticks, `abs`, `* int` (an integer literal), `lag`, `diff`, `minimum`/`maximum`, `clip` with ticked bounds, `where`, `ffill`, `fillna`, `rolling_sum`/`min`/`max`, `cumsum`/`cummax`/`cummin`, comparisons, and `scan` with a ticked state. **Everything else leaves fixed point** and returns a plain float `Price` (or whatever unit it already returns): `/`, `* 1.5`, `rolling_mean`, `ema`, `rolling_std`/`var`, `vwap`, `sqrt`, time windows other than min/max. Leaving is exact too: a tick count *n* becomes `(n * p) / q` for a tick *p/q*, one correctly rounded division, which gives the same `f64` as parsing the decimal price. | Make every operation return a ticked price, rounding the result. Means and EMAs rounded to a tick are wrong signals, not exact ones. |
 | D6 | Overflow | **A result outside ±2^53 ticks is NaN, and the run counts it.** `backtest` warns with the first row and the count; `live().overflowed` is the count so far. Only the operations that can grow a value check (`+ - * int`, `rolling_sum`, `cumsum`); the rest can't overflow. NaN keeps backtest == live: both schedules produce the same NaN on the same tick. | Raise an error. A backtest could, but a live update can't usefully raise mid-session, and the two must behave the same. Checked `i64` would need D3's alternative. |
-| D7 | Where does rounding happen, and how? | **Only at order levels, nearest tick, ties up**, as Pine's `math.round_to_mintick` ("ties rounding up") and TradingView's broker emulator do. Inputs aren't rounded but validated (D8). Fills need no rounding: the open, the high/low and a rounded level are all on the grid, and slippage must be whole ticks (§4.3). A level that is already ticked (e.g. `stop=lag(low, 5)`) is used as it is. | Side-aware rounding against the trader (a long's stop rounded up, its target rounded down). More conservative, but it differs from TradingView by one tick on some bars, and the case study compares with TradingView. Could be a later `Costs` option. |
+| D7 | Where does rounding happen, and how? | **Only at order levels, each rounded the way price must move to reach it**, as TradingView's broker emulator does (checked on a real chart, §4.6): a level reached by a rise (a buy stop, a sell limit) rounds **up**, one reached by a fall (a buy limit, a sell stop) rounds **down**. The rounded order is harder to trigger, so it fills only where the unrounded one would have. Float noise is snapped first (§4.4), so a level meant to sit on the grid never moves a whole tick. Inputs aren't rounded but validated (D8). Fills need no rounding: the open, the high/low and a rounded level are all on the grid, and slippage must be whole ticks (§4.3). A level that is already ticked (e.g. `stop=lag(low, 5)`) is used as it is. `retick(..., rounding="nearest")` and `round_to_tick` keep nearest, ties up, like Pine's `math.round_to_mintick`: only broker levels round by direction. | (1) Nearest tick, ties up, like `math.round_to_mintick`: this was D7 until the TradingView check showed the broker does not do it (one tick off on the cases in §4.6). (2) Rounding against the trader's price (a long's stop rounded up, its target down). That is a different rule, not this one: it moves a long's stop toward the market, so it triggers *sooner*, where TradingView's rule moves it away, so it triggers *later*. Both disagree with TradingView by a tick on some bars. |
 | D8 | Inputs that aren't on the grid | **Rejected, not rounded.** A backtest with an off-grid price raises with the column and row; a live update raises and leaves the state untouched, as `clock.py` does for timestamps. "On the grid" allows for float noise: `x * q / p` within 1e-6 of an integer. `weir.round_to_tick(df, {"close": 0.01})` is the explicit fix, outside the signal. | Round silently. Bad data (a wrong tick annotation, a split-adjusted series, a quote in the wrong currency) would turn into plausible prices. |
 | D9 | Existing signals | **Opt-in. A plain `Price` behaves exactly as today**: no conversion, no rounding, no new nodes. Every existing test, and the case study, run unchanged. | Default all prices to some tick. There is no tick that fits every instrument. |
 
@@ -106,7 +106,7 @@ reject unless |y - n| <= 1e-6 * max(1, |n|)
 
 - **No new kernel for most exact operators.** `sub`, `lag`, `min2`, `where`, `rmin`, `cummax` and comparisons on integer-valued `f64`s are already exact. The engines don't need to know a value is ticked.
 - **Checked variants for operators that can grow a value:** `iadd`, `isub`, `imul` (by an integer constant), `icumsum`, `irsum`. Each returns NaN when `|result| > 2^53` (D6) and bumps an overflow counter, a new per-program output read by Python. `irsum` is a plain add/subtract ring buffer: integer sums are exact, so it needs neither Neumaier compensation nor the periodic recompute.
-- **Conversions:** `t2p p q` (ticks to price, `(n * p) / q`) where a ticked value meets a float, or leaves through `as_float` or an output; `p2t p q mode` for `retick(..., rounding="nearest")` and the broker (§4.4).
+- **Conversions:** `t2p p q` (ticks to price, `(n * p) / q`) where a ticked value meets a float, or leaves through `as_float` or an output; `p2t p q mode` for `retick(..., rounding="nearest")`. The broker rounds its levels itself, by direction (§4.4).
 - **IR header** goes to `weir-ir 5` for visibility (version 4 was taken by `bars_since` and `rolling_count`, PR #34); unknown ops are already rejected.
 
 None of these call `libm`: they use `+ - * /`, `rint` and `floor`, which IEEE 754 defines exactly. So Rust == Python bit for bit holds by the same argument as for every other kernel, with no exception like the one for `log`/`exp`/`pow`.
@@ -116,11 +116,28 @@ None of these call `libm`: they use `+ - * /`, `rint` and `floor`, which IEEE 75
 The broker gains two params, `tick_p` and `tick_q` (0 = untyped: today's float behaviour, unchanged). When set:
 
 - **OHLC arrive in ticks.** `avg_price`, `entry_price` and `exit_price` are tick counts internally and converted at the outputs.
-- **Levels.** A level mode for "already in ticks" joins the existing "absolute price" and "relative to the fill". A float level (absolute, or `from_entry(r)` computed as `avg_px * (1 + side * r)` with `avg_px = (avg * p) / q`) becomes ticks once, when it is placed, with ties up:
+- **Levels.** A level mode for "already in ticks" joins the existing "absolute price" and "relative to the fill". A float level (absolute, or `from_entry(r)` computed as `avg_px * (1 + side * r)` with `avg_px = (avg * p) / q`) becomes ticks once, when it is placed, rounded the way price must move to reach it (D7):
+
+  | level | long | short |
+  |---|---|---|
+  | limit entry | buy limit: down | sell limit: up |
+  | protective stop | sell stop: down | buy stop: up |
+  | target | sell limit: up | buy limit: down |
+  | break-even trigger | reached by a fall: down | reached by a rise: up |
+
+  Trailing levels and `from_entry(r)` levels follow the row of the order they are. The broker has no stop entries; one would round up for a long (a buy stop) and down for a short. A ticked level (mode "already in ticks") is used as it is.
+
+  Float arithmetic can land a level a few ulps off the tick it means: `102.80 * (1 - 0.025)` is `100.22999999999999`, not `100.23`, and flooring it would lose a whole tick. So a level within a small relative distance of a grid point snaps to that point, and only otherwise rounds by direction:
 
   ```text
-  n = floor((level * q) / p + 0.5)
+  y       = (level * q) / p                        # ticks._scale_scalar: two roundings, in this order
+  nearest = floor(y) + (y - floor(y) >= 0.5)
+  n       = nearest              if |y - nearest| <= min(|nearest| * 2^-36, 2^-4)
+          = ceil(y)  (floor + 1) if the level is reached by a rise
+          = floor(y)             if it is reached by a fall
   ```
+
+  The window is relative because the noise is: `2^-36` (about 1.5e-11) is some 2^17 ulps, far more than the few roundings a level goes through, and a real level that close to a tick count can't be told from it in practice. The `2^-4` cap keeps the window well short of half a tick for tick counts beyond 2^32. A level that is exactly 0 snaps to 0. Every step is `+ - * /`, `floor`, `abs` and `min` on `f64`s, so the Rust broker (`TickScale::level_to_ticks`) equals Python (`ticks.level_to_ticks`) bit for bit.
 
   It is rounded when it is placed, so `frozen=True` levels round at entry and trailing levels each bar. `tv_exit_fill` then compares integers, so ties between a level and the high or low are exact, which matters for which of a stop and a target is hit first.
 - **Slippage and spread** are whole ticks: `slippage_ticks`, or `slippage=` that is a multiple of the tick (else W0405). Every fill price is then a tick count.
@@ -137,7 +154,18 @@ The broker gains two params, `tick_p` and `tick_q` (0 = untyped: today's float b
 
 ### 4.6 TradingView
 
-TradingView keeps prices as floats and rounds the prices of strategy orders to `syminfo.mintick`; `strategy.exit(profit=, loss=)` are already in ticks, and slippage is set in ticks. D7 and §4.4 follow that, so a ticked `@strategy` should match TradingView where today it can differ by a fraction of a tick on targets like Momentum's. Two things need checking on a real chart before phase 3 is closed, which needs the owner's TradingView account: that ties round up for both stop and limit orders, and that a level computed exactly on a tie in decimal (e.g. 101.255 at 0.01) rounds the same way after float arithmetic in both. If TradingView turns out to differ, D7's mode changes and nothing else does.
+TradingView keeps prices as floats and puts the prices of strategy orders on `syminfo.mintick`; `strategy.exit(profit=, loss=)` are already in ticks, and slippage is set in ticks. The first version of D7 assumed the broker rounds to the nearest tick, ties up, like `math.round_to_mintick`. A check on a real chart (LUC-28) showed it does not: it rounds each level so the order is harder to trigger. SPY 1h at tick 0.01, plus one NDX run; fills at the bar's open are excluded, since they don't show the level:
+
+| order | asked | nearest | TradingView filled |
+|---|---|---|---|
+| buy stop | 718.755 (tie) | 718.76 | 718.76 (up) |
+| buy stop | 718.845 (tie) | 718.85 | 718.85 (up) |
+| buy stop | 26247.763 | 26247.76 | 26247.77 (up) |
+| buy limit | 718.645 (tie) | 718.65 | 718.64 (down) |
+| sell limit | 718.843 | 718.84 | 718.85 (up) |
+| sell stop | 718.647 | 718.65 | 718.64 (down) |
+
+The three off-tie rows rule out rounding to the nearest tick whatever the tie rule, and the buy limit tie alone rules out ties up; all six fit "up when reached by a rise, down when reached by a fall". D7 and §4.4 now say that. Only broker levels changed: the `p2t` op behind `retick(..., rounding="nearest")` and `round_to_tick` still round to the nearest tick, ties up. These six cases are fixtures in `tests/test_ticked_orders.py`. For Momentum at tick 0.25 with `rr=1.5`, every target is on the grid or exactly on a tie, which both rules round up, so its ticked port's trades did not change.
 
 ## 5. Testing
 
@@ -146,8 +174,8 @@ TradingView keeps prices as floats and rounds the prices of strategy orders to `
 - **Overflow.** Values around ±2^53 for each checked op: NaN in both engines, the same count, and both schedules agreeing.
 - **Input conversion.** Decimal strings round-trip (`float(s)` → ticks → price is `float(s)`) for random prices at each tick; off-grid values raise with the row in a backtest and leave the state untouched live; noise of a few ulps is accepted.
 - **Diagnostics.** One test per W0208 and W0405 case above, with the span and hint, and that one error never causes a cascade.
-- **Broker.** A table of hand cases for level rounding (ties, negative prices for spreads, `from_entry` on both sides), the existing invariants (every fill on the grid, now checked exactly), the replay matcher on ticked strategies, and Rust == Python on random ticked strategies.
-- **Planted bugs,** as for `scan` and the broker: ties to even instead of up, rounding a frozen level each bar, an unrounded `from_entry` level, slippage off by one tick, `irsum` without its overflow check, a missing `t2p` on an output. Each must be caught.
+- **Broker.** A table of hand cases for level rounding (each order kind on both sides, on and off ties, the TradingView cases of §4.6, float noise next to the grid, negative prices for spreads, `from_entry` on both sides), the existing invariants (every fill on the grid, now checked exactly), the replay matcher on ticked strategies, and Rust == Python on random ticked strategies.
+- **Planted bugs,** as for `scan` and the broker: nearest instead of directional rounding of levels, long and short swapped, float noise floored or ceiled instead of snapped, ties to even instead of up in `retick`, rounding a frozen level each bar, an unrounded `from_entry` level, slippage off by one tick, `irsum` without its overflow check, a missing `t2p` on an output. Each must be caught.
 - **Case study.** Untyped strategies must produce identical reports (D9). The Momentum simulator gains a `round_levels=` option as an oracle for the ticked port.
 
 ## 6. Phases

@@ -146,7 +146,11 @@ def run_ut_bot(df, *, slip=0.0, comm=0.0, capital=10_000.0, pct=100.0):
 
 def run_momentum(df, *, point_value=20.0, tick=0.25, comm=2.50, capital=50_000.0, rr=1.5, override=None,
                  round_levels=False):
-    """Run the original float simulation, or the independent on-grid order model."""
+    """Run the original float simulation, or the independent on-grid order model.
+
+    With ``round_levels``, prices are tick counts and the target, a sell limit,
+    rounds up as TradingView's broker does (design 0002, D7). The stop is a
+    lagged low, already on the grid."""
     c = cols(df, "open", "high", "low", "close")
     o, h, l, cl = c["open"], c["high"], c["low"], c["close"]
     setup = momentum_sequence.backtest(open=o, high=h, low=l, close=cl)

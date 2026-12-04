@@ -36,7 +36,7 @@ The first run was earlier. ATR Trend's data is a fixed Binance archive, and its 
 
 **Momentum Sequence, the only one that looks good.** It is long-only on Nasdaq futures during a rising market, so I ran a control: 300 runs with the same number of trades, the same stop distances and the same 1.5R targets, but random entry times.
 
-To run the fixed-point Momentum port on on-grid OHLC data, call `run_momentum(df, fixed_point=True, tick=0.25)`. The broker places targets on the tick grid and applies one tick of slippage per fill. The published report uses the original float strategy. The [design's TradingView half-tick verification](../../docs/design/0002-fixed-point-prices.md#46-tradingview) is still open.
+To run the fixed-point Momentum port on on-grid OHLC data, call `run_momentum(df, fixed_point=True, tick=0.25)`. The broker places targets on the tick grid the way TradingView's broker does, rounding each level so it is harder to reach (a long's sell-limit target rounds up), and applies one tick of slippage per fill. The published report uses the original float strategy. The [design's TradingView check](../../docs/design/0002-fixed-point-prices.md#46-tradingview) found that rule on a real chart (it is not nearest tick, ties up). At tick 0.25 with `rr=1.5` every Momentum target is on the grid or on a half-tick tie, which both rules round up, so the port's trades are the same under either.
 
 - Random entries have a median Sharpe of **+0.55**, about the same as simply holding Nasdaq (+0.61).
 - The strategy beats 81% of the random runs (92% in the first run, on an earlier window). That is not significant at 95%, and with five strategies tested, one landing there is unremarkable.

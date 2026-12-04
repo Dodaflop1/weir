@@ -467,6 +467,31 @@ mod tests {
     }
 
     #[test]
+    fn levels_round_the_way_price_must_move_to_reach_them() {
+        // TradingView's broker at tick 0.01 (design 0002, D7): (asked, up, ticks)
+        let cent = TickScale::new(1, 100).unwrap();
+        let mut overflow = Overflow::default();
+        for (asked, up, ticks) in [
+            (718.755, true, 71876.0),       // buy stop, a tie
+            (718.845, true, 71885.0),       // buy stop, a tie
+            (26247.763, true, 2624777.0),   // buy stop
+            (718.645, false, 71864.0),      // buy limit, a tie
+            (718.843, true, 71885.0),       // sell limit
+            (718.647, false, 71864.0),      // sell stop
+            (100.22999999999999, false, 10023.0), // float noise below the grid: snapped, not floored
+            (106.47000000000001, true, 10647.0),  // float noise above the grid: snapped, not ceiled
+            (-718.645, true, -71864.0),
+            (-718.645, false, -71865.0),
+        ] {
+            assert_eq!(cent.level_to_ticks(asked, up, &mut overflow, 0), ticks, "{asked} up={up}");
+        }
+        assert!(cent.level_to_ticks(NAN, true, &mut overflow, 0).is_nan());
+        assert_eq!(overflow.count, 0);
+        assert!(cent.level_to_ticks(1e300, true, &mut overflow, 0).is_nan());
+        assert_eq!(overflow.count, 1);
+    }
+
+    #[test]
     fn limit_and_market_on_close_need_the_ignore_policy() {
         let mut p = [0.0, 0.0, 1.0, 1.0, 10_000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
         p[0] = 1.0;
