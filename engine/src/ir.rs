@@ -5,6 +5,7 @@ use crate::broker::{self, Broker};
 use crate::kernels::{BarsSince, BinOp, CumExt, CumSum, Ema, ExpStats, FFill, Fixed, IntRollSum, Lag, Overflow,
                      Retick, RollCount, RollExt, RollSum, RollVar, Stateful, TickScale, TimeEma, TimeExt, TimeSum,
                      TimeVar, Timed, UnOp, NAN};
+use crate::kernels::{binary, select, unary};
 use crate::stream::run_row;
 
 /// The IR versions this engine reads. Each version only adds ops
@@ -73,6 +74,39 @@ pub(crate) struct Scan {
     ops: Vec<Op>,
     vals: Vec<f64>,
     yields: Vec<usize>,
+    /// The body as flat instructions, when every node in it is pure (no
+    /// kernel state, no overflow): the column schedule's fast path.
+    pure: Option<Vec<Ins>>,
+}
+
+/// One node of a pure scan body, with its operands resolved: `vals[d] = ...`.
+/// Each computes exactly what `run_row` computes for that node, with the same
+/// `unary` / `binary` / `select`, so the two paths agree bit for bit. Constant
+/// nodes have no instruction: their value is written once per block.
+#[derive(Clone, Copy, Debug)]
+enum Ins {
+    State(usize, usize),
+    Cap(usize, usize),
+    Un(UnOp, usize, usize),
+    Bin(BinOp, usize, usize, usize),
+    Where(usize, usize, usize, usize),
+}
+
+/// `ops` as instructions, or `None` if a node keeps state or can overflow.
+fn pure_body(ops: &[Op], k: usize) -> Option<Vec<Ins>> {
+    let mut prog = Vec::with_capacity(ops.len());
+    for (d, op) in ops.iter().enumerate() {
+        prog.push(match *op {
+            Op::Input(c) if c < k => Ins::State(d, c),
+            Op::Input(c) => Ins::Cap(d, c - k),
+            Op::Const(_) => continue,
+            Op::Un(u, a) => Ins::Un(u, d, a),
+            Op::Bin(b, x, y) => Ins::Bin(b, d, x, y),
+            Op::Where(c, x, y) => Ins::Where(d, c, x, y),
+            Op::St(..) | Op::Fixed(..) | Op::Tw(..) | Op::Scan(_) | Op::Slot(_) | Op::Broker(_) => return None,
+        });
+    }
+    Some(prog)
 }
 
 impl Scan {
@@ -90,6 +124,70 @@ impl Scan {
             *s = self.vals[y];
         }
         self.out.copy_from_slice(&self.state);
+    }
+
+    /// The column schedule: `len` ticks, capture m of tick r at `caps[m][r]`,
+    /// state variable j written to `outs[j][r]`; `start` is the first tick's row.
+    pub fn run(&mut self, caps: &[&[f64]], outs: &mut [Vec<f64>], len: usize, overflow: &mut Overflow, start: usize) {
+        if let Some(prog) = self.pure.take() {
+            self.run_pure(&prog, caps, outs, len);
+            self.pure = Some(prog);
+            return;
+        }
+        let k = self.k;
+        for r in 0..len {
+            for (m, c) in caps.iter().enumerate() {
+                self.buf[k + m] = c[r];
+            }
+            self.tick(overflow, start + r);
+            for (o, &y) in outs.iter_mut().zip(&self.out) {
+                o[r] = y;
+            }
+        }
+    }
+
+    /// `run` for a pure body: the same ticks as `tick`, without the generic
+    /// node dispatch or the copies through `buf`.
+    fn run_pure(&mut self, prog: &[Ins], caps: &[&[f64]], outs: &mut [Vec<f64>], len: usize) {
+        let vals = &mut self.vals[..];
+        for (d, op) in self.ops.iter().enumerate() {
+            if let Op::Const(c) = *op {
+                vals[d] = c;
+            }
+        }
+        let mut last_nan = false;
+        'tick: for r in 0..len {
+            for c in caps {
+                if c[r].is_nan() {
+                    for o in outs.iter_mut() {
+                        o[r] = NAN;
+                    }
+                    last_nan = true;
+                    continue 'tick;
+                }
+            }
+            last_nan = false;
+            for ins in prog {
+                match *ins {
+                    Ins::State(d, j) => vals[d] = self.state[j],
+                    Ins::Cap(d, m) => vals[d] = caps[m][r],
+                    Ins::Un(u, d, a) => vals[d] = unary(u, vals[a]),
+                    Ins::Bin(b, d, x, y) => vals[d] = binary(b, vals[x], vals[y]),
+                    Ins::Where(d, c, x, y) => vals[d] = select(vals[c], vals[x], vals[y]),
+                }
+            }
+            for ((s, &y), o) in self.state.iter_mut().zip(&self.yields).zip(outs.iter_mut()) {
+                *s = vals[y];
+                o[r] = *s;
+            }
+        }
+        if len > 0 {
+            if last_nan {
+                self.out.fill(NAN);
+            } else {
+                self.out.copy_from_slice(&self.state);
+            }
+        }
     }
 }
 
@@ -212,6 +310,7 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize) -> Res
                     out: vec![NAN; k],
                     buf: vec![NAN; n_body],
                     vals: vec![NAN; body.len()],
+                    pure: pure_body(&body, k),
                     ops: body,
                     yields,
                 }))

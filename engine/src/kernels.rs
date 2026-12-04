@@ -637,6 +637,52 @@ impl RollVar {
             v
         }
     }
+
+    /// The column schedule: `step` over each value, with the steady state
+    /// (full window, no NaN in it, no recompute due) in a tighter loop.
+    /// That loop does exactly what `step` does there, in the same order:
+    /// `remove` with k = n - 1 (so never the k = 0 reset), `add` with k = n
+    /// (so never a new pivot), then the same output.
+    pub fn run(&mut self, xs: &[f64], out: &mut [f64]) {
+        let n = self.n;
+        let (kr, ka, dn) = ((n - 1) as f64, n as f64, (n - 1) as f64);
+        let mut i = 0;
+        while i < xs.len() {
+            if n >= 2 && self.count == n && self.nans == 0 {
+                debug_assert_eq!(self.k, n);
+                let (pivot, mut mean, mut m2, mut head) = (self.pivot, self.mean, self.m2, self.head);
+                // stop before the tick that wraps the head (it recomputes) and at a NaN
+                while i < xs.len() && head + 1 < n {
+                    let x = xs[i];
+                    if x.is_nan() {
+                        break;
+                    }
+                    let old = self.buf[head] - pivot;
+                    let d = old - mean;
+                    mean -= d / kr;
+                    m2 -= d * (old - mean);
+                    self.buf[head] = x;
+                    let x = x - pivot;
+                    let d = x - mean;
+                    mean += d / ka;
+                    m2 += d * (x - mean);
+                    head += 1;
+                    let mut v = m2 / dn;
+                    if v < 0.0 {
+                        v = 0.0;
+                    }
+                    out[i] = if self.std { v.sqrt() } else { v };
+                    i += 1;
+                }
+                (self.mean, self.m2, self.head) = (mean, m2, head);
+                if i == xs.len() {
+                    break;
+                }
+            }
+            out[i] = self.step(xs[i]);
+            i += 1;
+        }
+    }
 }
 
 /// Rolling min / max with a monotonic deque: amortised O(1) per tick.
@@ -1282,8 +1328,12 @@ impl Stateful {
     }
 
     /// Column schedule: the whole history. The match is hoisted out of the
-    /// loop, but each element still goes through the very same `step`.
+    /// loop, but each element still goes through the very same `step`, except
+    /// for `RollVar`, whose `run` repeats `step`'s arithmetic in its steady state.
     pub fn run(&mut self, xs: &[f64], out: &mut [f64]) {
+        if let Stateful::RollVar(k) = self {
+            return k.run(xs, out);
+        }
         dispatch!(self, k => {
             for (o, &x) in out.iter_mut().zip(xs) {
                 *o = k.step(x);

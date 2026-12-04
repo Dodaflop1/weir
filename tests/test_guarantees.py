@@ -30,6 +30,10 @@ HAS_RUST = weir.engine() == "rust"
 
 TRANSCENDENTAL = {"log", "exp", "pow"}
 
+# The Rust engine runs a backtest in blocks of this many ticks (`BLOCK` in
+# engine/src/batch.rs); one test runs lengths around it.
+ENGINE_BLOCK = 1024
+
 
 TIME_WINDOWS = ["1us", "1s", "30s", "5min", "20min", "1h", "1d"]
 
@@ -240,9 +244,9 @@ def live_mat(sig, rows) -> np.ndarray:
     return np.array(vals, dtype=np.float64).reshape(len(rows), k).T
 
 
-def random_data(seed: int):
+def random_data(seed: int, size=None):
     rng = np.random.default_rng(seed)
-    T = int(rng.choice([0, 1, 3, 17, 60, 150, 240, 400, 600]))
+    T = int(rng.choice([0, 1, 3, 17, 60, 150, 240, 400, 600])) if size is None else size
     cols = []
     for _ in range(3):
         c = rng.normal(0, 1, T) * rng.choice([1e-3, 1.0, 1e4])
@@ -307,6 +311,24 @@ class Guarantees(unittest.TestCase):
                     fed = mat(sig, warmup.warmup(a=a, b=b, c=c))
                     self.assertTrue(same(hist, fed))
                     self.assertEqual(live.overflowed, warmup.overflowed)
+
+    @unittest.skipUnless(HAS_RUST, "Rust engine not built")
+    def test_backtest_equals_live_across_blocks(self):
+        """Lengths around the Rust engine's block size: kernel state must carry
+        from one block to the next exactly as it does from one tick to the next."""
+        n = max(1, N_PROGRAMS // 6)
+        for T in (ENGINE_BLOCK - 1, ENGINE_BLOCK, ENGINE_BLOCK + 1, 2 * ENGINE_BLOCK + 3):
+            cases = [(random_signal(s), random_data(s + 40_000, T)) for s in range(n)]
+            for s in range(max(1, n // 3)):
+                sig = random_ticked_signal(s)
+                cases.append((sig, random_tick_data(s + 40_000, sig.inputs[0][1].tick, T)))
+            for sig, cols in cases:
+                a, b, c = cols
+                hist = history(sig, cols, "rust")
+                live = sig.live(engine="rust")
+                fed = mat(sig, live.warmup(a=a, b=b, c=c))
+                with self.subTest(program=sig.name, T=T):
+                    self.assertTrue(same(hist, fed), f"\n{sig.explain()}")
 
     def test_no_lookahead(self):
         for seed, sig, cols in program_cases(10_000):

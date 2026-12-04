@@ -169,3 +169,160 @@ fn load_errors() {
     assert!(matches!(Program::from_ir("hello"), Err(LoadError::Parse { line: 1, .. })));
     assert!(matches!(Program::load("/nonexistent/weir.ir"), Err(LoadError::Io(_))));
 }
+
+/// Kernels of every kind, as the Python compiler writes them: rolling std/var
+/// (window 7 and 2), a rolling mean longer than a block and a rolling max one
+/// tick longer, ema, cumsum, ffill, conditions, a pure scan and a scan whose
+/// body keeps state (`barssince`, `rcount`), and time windows.
+const RICH: &str = "weir-ir 4\n\
+inputs 3\n\
+nodes 28\n\
+input 0 1 0.0\n\
+rstd 1 0 1 7.0\n\
+input 0 1 1.0\n\
+rvar 1 2 1 2.0\n\
+rmean 1 2 1 1000.0\n\
+rsum 1 0 1 3.0\n\
+add 2 4 5 0\n\
+rmax 1 0 1 1025.0\n\
+ema 1 0 1 5.0\n\
+cumsum 1 2 0\n\
+add 2 8 9 0\n\
+ffill 1 0 0\n\
+add 2 10 11 0\n\
+gt 2 0 2 0\n\
+rcount 1 13 1 4.0\n\
+lt 2 0 2 0\n\
+barssince 1 15 0\n\
+add 2 14 16 0\n\
+const 0 1 1.0\n\
+add 2 0 18 0\n\
+sub 2 0 1 0\n\
+scan 3 19 20 0 1 0.0\n\
+{\n\
+  input 0 1 0.0\n\
+  input 0 1 1.0\n\
+  input 0 1 2.0\n\
+  input 0 1 3.0\n\
+  gt 2 3 0 0\n\
+  max2 2 0 2 0\n\
+  min2 2 0 1 0\n\
+  where 3 4 5 6 0\n\
+  yield 1 7\n\
+}\n\
+scan 2 2 0 2 0.0 0.0\n\
+{\n\
+  input 0 1 0.0\n\
+  input 0 1 1.0\n\
+  input 0 1 2.0\n\
+  input 0 1 3.0\n\
+  gt 2 0 3 0\n\
+  barssince 1 4 0\n\
+  const 0 1 2.0\n\
+  gt 2 5 6 0\n\
+  where 3 7 3 0 0\n\
+  gt 2 2 0 0\n\
+  rcount 1 9 1 5.0\n\
+  add 2 1 10 0\n\
+  yield 2 8 11\n\
+}\n\
+slot 1 22 1 1.0\n\
+input 0 1 2.0\n\
+trstd 2 0 24 1 3.0\n\
+tema 2 2 24 1 2.0\n\
+add 2 25 26 0\n\
+outputs 10 1 3 6 7 12 17 21 22 23 27\n";
+
+/// Fixed point on a 0.25 tick: overflow is counted per row, so its first row
+/// must not depend on the blocks.
+const TICKED: &str = "weir-ir 5\ninputs 2\nnodes 8\ninput 0 1 0.0\nirsum 1 0 1 3.0\nt2p 1 1 2 1 4\n\
+                      input 0 1 1.0\nicumsum 1 3 0\nt2p 1 4 2 1 4\nisub 2 0 3 0\nt2p 1 6 2 1 4\noutputs 3 2 5 7\n";
+
+/// Deterministic test data: `n` columns of `t` values with NaNs, infinities and
+/// (for `ticked`) whole tick counts, some near 2^53 so sums overflow.
+fn columns(n: usize, t: usize, seed: u64, ticked: bool) -> Vec<Vec<f64>> {
+    let mut s = seed | 1;
+    let mut next = move || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s
+    };
+    (0..n)
+        .map(|j| {
+            let mut clock = 0.0;
+            (0..t)
+                .map(|_| {
+                    let r = next();
+                    let u = (r >> 11) as f64 / (1u64 << 53) as f64;
+                    if j == n - 1 && !ticked {
+                        clock += (r % 3) as f64; // the timestamp column: never goes back
+                        return clock;
+                    }
+                    match r % 100 {
+                        0..=3 => f64::NAN,
+                        4 if !ticked => f64::INFINITY,
+                        5 if ticked => (1i64 << 52) as f64,
+                        _ if ticked => ((r >> 40) % 2001) as f64 - 1000.0,
+                        _ => (u - 0.5) * 10.0,
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The bits, with every NaN the same: as in `tests/test_guarantees.py`, NaN
+/// payloads and signs are not part of the guarantee (x86 makes `inf - inf` a
+/// negative NaN, and the two schedules may pass on either operand's NaN).
+fn bits_nan_eq(v: &[f64]) -> Vec<u64> {
+    v.iter().map(|x| if x.is_nan() { f64::NAN.to_bits() } else { x.to_bits() }).collect()
+}
+
+/// Feed the rows one by one to a fresh stream.
+fn streamed(p: &Program, cols: &[Vec<f64>], t: usize) -> (Vec<f64>, u64) {
+    let k = p.outputs().len();
+    let mut out = vec![0.0; k * t];
+    let mut s = p.stream();
+    let mut row_in = vec![0.0; cols.len()];
+    let mut row_out = vec![0.0; k];
+    for i in 0..t {
+        for (r, c) in row_in.iter_mut().zip(cols) {
+            *r = c[i];
+        }
+        s.update_into(&row_in, &mut row_out).unwrap();
+        for j in 0..k {
+            out[j * t + i] = row_out[j];
+        }
+    }
+    (out, s.overflowed())
+}
+
+#[test]
+fn backtest_blocks_carry_state_bit_for_bit() {
+    use crate::batch::{run_blocked, BLOCK};
+    for (ir, ticked) in [(RICH, false), (TICKED, true)] {
+        let p = Program::from_ir(ir).unwrap();
+        let n = p.inputs().len();
+        // lengths around the block size: one short, exact, one over, two blocks and a bit
+        for (seed, t) in [BLOCK - 1, BLOCK, BLOCK + 1, 2 * BLOCK + 3].into_iter().enumerate() {
+            let cols = columns(n, t, 7 + seed as u64, ticked);
+            let refs: Vec<&[f64]> = cols.iter().map(|c| &c[..]).collect();
+            let (live, live_over) = streamed(&p, &cols, t);
+            let mut out = vec![0.0; p.outputs().len() * t];
+            let over = p.backtest(&refs, &mut out).unwrap();
+            assert_eq!(bits_nan_eq(&out), bits_nan_eq(&live), "t = {t}");
+            assert_eq!(over.count, live_over, "t = {t}");
+            if ticked {
+                assert!(over.count > 0, "the ticked data should overflow");
+            }
+            // any block size gives the same bits and the same first overflow row
+            let whole = run_blocked(&p.inner.ir, &refs, t, &mut out, t);
+            for block in [1, 2, 3, 7, 64, BLOCK + 1] {
+                let o = run_blocked(&p.inner.ir, &refs, t, &mut out, block);
+                assert_eq!(bits_nan_eq(&out), bits_nan_eq(&live), "t = {t}, block = {block}");
+                assert_eq!(o, whole, "t = {t}, block = {block}");
+            }
+        }
+    }
+}
