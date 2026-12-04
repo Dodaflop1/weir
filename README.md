@@ -260,13 +260,13 @@ Requires Python ≥ 3.11 (for precise error spans) and numpy. Polars and pyarrow
 pip install weir-signals    # then: import weir
 ```
 
-> **Not on PyPI yet** ([#8](https://github.com/Dodaflop1/weir/issues/8)). Weir is published as `weir-signals` because the name `weir` on PyPI belongs to an unrelated project: `pip install weir` does **not** install this Weir. Until the first release, install from GitHub (this builds the engine, so it needs Rust; see below):
+> Weir is published on PyPI as [`weir-signals`](https://pypi.org/project/weir-signals/) because the name `weir` belongs to an unrelated project: `pip install weir` does **not** install this Weir. To try unreleased changes from `main`, install from GitHub (this builds the engine, so it needs Rust; see below):
 >
 > ```bash
 > pip install "git+https://github.com/Dodaflop1/weir"
 > ```
 
-Once released, `pip install weir-signals` picks a prebuilt wheel with the Rust engine inside, so no Rust toolchain is needed, on:
+`pip install weir-signals` picks a prebuilt wheel with the Rust engine inside, so no Rust toolchain is needed, on:
 
 | OS | Architectures |
 |---|---|
