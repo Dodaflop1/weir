@@ -1,7 +1,7 @@
 //! The tick path doesn't allocate (design 0006, D6 and §6).
 //!
-//! This test binary installs a counting global allocator. Counting is armed
-//! per thread, only around the calls under test, so the harness's own
+//! This test binary installs a counting global allocator. Counting is armed,
+//! and counted, per thread, only around the calls under test, so the harness's own
 //! allocations (and other tests running on other threads) don't count.
 //!
 //! - Random programs of every kind (scans, time windows, fixed point, the
@@ -20,23 +20,22 @@ mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use common::{golden_files, random_program, random_rows, Rng, KINDS};
 use weir_signals::{PanelStream, Program, Stream, TickError};
 
 struct Counting;
 
-static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
-
 thread_local! {
+    // both per thread, so tests running on other threads never count here
     static ARMED: Cell<bool> = const { Cell::new(false) };
+    static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
 }
 
 fn count() {
     // `try_with`: the allocator can run while thread-locals are torn down
     if ARMED.try_with(Cell::get).unwrap_or(false) {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        let _ = ALLOCATIONS.try_with(|n| n.set(n.get() + 1));
     }
 }
 
@@ -66,12 +65,11 @@ static GLOBAL: Counting = Counting;
 
 /// How many allocations `f` makes on this thread.
 fn allocations<R>(f: impl FnOnce() -> R) -> (R, u64) {
-    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    let before = ALLOCATIONS.with(Cell::get);
     ARMED.with(|a| a.set(true));
     let r = f();
     ARMED.with(|a| a.set(false));
-    // other threads never count, so the difference is ours alone
-    (r, ALLOCATIONS.load(Ordering::Relaxed) - before)
+    (r, ALLOCATIONS.with(Cell::get) - before)
 }
 
 const TICKS: usize = 10_000;

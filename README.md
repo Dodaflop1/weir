@@ -549,6 +549,17 @@ cargo run --release --example weir-run -- --panel momentum.weir-ir data.panel   
 
 Tests save random programs and strategies, run them through `weir-run` and require Python's bits exactly. See [Running signals from Rust](docs/rust.md) for the file format, the version policy and the error types, and [design 0006](docs/design/0006-rust-api.md).
 
+**The tick path doesn't allocate or panic.** Once a stream exists, `update` allocates nothing and never panics, for any input bits, rejected calls included; the one exception, a time window holding more points than it ever has, moves to start-up with `stream.reserve_time_windows(n)`. A counting allocator checks this on random programs of every kind, and `cargo fuzz` targets search for panics and live/backtest mismatches. C and C++ programs use the same engine through [`weir.h`](engine-capi/include/weir.h), which CI compiles and runs against on Linux, macOS and Windows ([guarantees, the C header and fuzzing](docs/rust.md#guarantees-on-the-tick-path)).
+
+**One `update` call**, from Rust, measured by `cargo bench --bench tick` ([`engine/benches/tick.rs`](engine/benches/tick.rs)): batches of 64 calls timed with `Instant`, after 20,000 warm-up ticks of one-second bars, on a cloud VM with 4 vCPUs of an Intel Xeon at 2.30 GHz (Linux, Rust 1.100). Shared machines are noisy: the p50s varied by up to 30% between runs, and the max is an occasional scheduler pause.
+
+| Program | Inputs | Nodes | p50 | p99 | max |
+|---|---:|---:|---:|---:|---:|
+| z-score (20 bars) | 1 | 5 | 30 ns | 35 ns | 0.9 µs |
+| ATR Trend ([case study](case-studies/tradingview-strategies/)) | 3 | 40 | 123 ns | 334 ns | 1.8 µs |
+| time-window EMA (5 min half-life, 10 min std) | 2 | 6 | 102 ns | 291 ns | 3.2 µs |
+| ATR Trend strategy (the broker) | 6 | 70 | 213 ns | 460 ns | 1.5 µs |
+
 ## Limitations and roadmap
 
 Weir v0.1 is a working core, not a finished product. The priorities below come from porting real strategies (the [TradingView case study](case-studies/tradingview-strategies/) and an audit of a forex bot). Weir's guarantees held every time, but the same missing pieces blocked strategy after strategy. Speed never did.
@@ -564,7 +575,7 @@ Weir v0.1 is a working core, not a finished product. The priorities below come f
 - [ ] **JIT compilation** with Cranelift ([#1](https://github.com/Dodaflop1/weir/issues/1)): backtests are already ~1.5× pandas and live updates ~30 ns, so speed is the least-felt limitation.
 - [ ] **Fixed-point prices** (`Price[tick=0.01]`), so price arithmetic is exact.
 - [ ] **Many instruments at once** ([#4](https://github.com/Dodaflop1/weir/issues/4), [design](docs/design/0004-cross-sectional.md)): panel backtests, the `cs_*` operators and strategies with one broker per instrument run on both engines, and from Rust (see [Many instruments](#many-instruments-panels-and-cross-sections)); live panels from Python and a portfolio broker (target weights, shared cash) come next.
-- [ ] **A native Rust API** for live use ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)): `signal.save()` and `weir_signals::Program::load` work (see [Running a signal from Rust](#running-a-signal-from-rust)); allocation and panic guarantees, a C header, state snapshots and the crates.io release come next.
+- [ ] **A native Rust API** for live use ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)): `signal.save()` and `weir_signals::Program::load` work (see [Running a signal from Rust](#running-a-signal-from-rust)), with no allocation and no panic on the tick path, a C header and a benchmark; state snapshots and the crates.io release come next.
 - [ ] **Wheels on PyPI** with prebuilt engines for Linux, macOS and Windows.
 - [ ] An optional standalone `.weir` syntax for non-Python deployments.
 

@@ -18,6 +18,47 @@
 
 #include "weir.h"
 
+/* The type of every function, as engine-capi/src/lib.rs defines it: a
+ * prototype in weir.h with a wrong argument or return type fails to compile
+ * here (C would otherwise convert the arguments silently). engine-capi's
+ * tests/header.rs checks weir.h against lib.rs the same way from Rust. */
+#define ABI(f, T) _Static_assert(_Generic((f), T: 1, default: 0), #f " has the wrong type in weir.h")
+ABI(weir_last_error, const char * (*)(void));
+ABI(weir_program_from_ir, WeirProgram * (*)(const char *));
+ABI(weir_program_load, WeirProgram * (*)(const char *));
+ABI(weir_compile, WeirProgram * (*)(const char *, char *, size_t));
+ABI(weir_compile_with_time_inputs, WeirProgram * (*)(const char *, const size_t *, size_t, char *, size_t));
+ABI(weir_program_free, void (*)(WeirProgram *));
+ABI(weir_program_inputs, size_t (*)(const WeirProgram *));
+ABI(weir_program_outputs, size_t (*)(const WeirProgram *));
+ABI(weir_program_input_name, size_t (*)(const WeirProgram *, size_t, char *, size_t));
+ABI(weir_program_output_name, size_t (*)(const WeirProgram *, size_t, char *, size_t));
+ABI(weir_program_input_is_time, int (*)(const WeirProgram *, size_t));
+ABI(weir_program_fingerprint, uint64_t (*)(const WeirProgram *));
+ABI(weir_program_ir_version, uint32_t (*)(const WeirProgram *));
+ABI(weir_batch, int (*)(const WeirProgram *, const double *const *, size_t, size_t, double *, char *, size_t));
+ABI(weir_batch_with_overflow, int (*)(const WeirProgram *, const double *const *, size_t, size_t, double *, char *, size_t, WeirOverflow *));
+ABI(weir_stream_new, WeirStream * (*)(const WeirProgram *));
+ABI(weir_stream_free, void (*)(WeirStream *));
+ABI(weir_stream_update_checked, int (*)(WeirStream *, const double *, size_t, double *));
+ABI(weir_stream_update, double (*)(WeirStream *, const double *, size_t));
+ABI(weir_stream_update_into, int (*)(WeirStream *, const double *, size_t, double *, size_t));
+ABI(weir_stream_warmup, int (*)(WeirStream *, const double *const *, size_t, size_t));
+ABI(weir_stream_feed, int (*)(WeirStream *, const double *const *, size_t, size_t, double *));
+ABI(weir_stream_reserve_time_windows, int (*)(WeirStream *, size_t));
+ABI(weir_stream_ticks, uint64_t (*)(const WeirStream *));
+ABI(weir_stream_overflowed, uint64_t (*)(const WeirStream *));
+ABI(weir_stream_last_error, int (*)(const WeirStream *, WeirTickError *, char *, size_t));
+ABI(weir_panel_batch, int (*)(const WeirProgram *, const double *const *, size_t, const uint8_t *, size_t, size_t, double *, char *, size_t, WeirPanelOverflow *));
+ABI(weir_panel_stream_new, WeirPanelStream * (*)(const WeirProgram *));
+ABI(weir_panel_stream_free, void (*)(WeirPanelStream *));
+ABI(weir_stream_update_panel, int (*)(WeirPanelStream *, const double *, size_t, const uint8_t *, size_t, double *, size_t));
+ABI(weir_panel_stream_reserve_lanes, int (*)(WeirPanelStream *, size_t));
+ABI(weir_panel_stream_reserve_time_windows, int (*)(WeirPanelStream *, size_t));
+ABI(weir_panel_stream_lanes, size_t (*)(const WeirPanelStream *));
+ABI(weir_panel_stream_overflowed, uint64_t (*)(const WeirPanelStream *));
+ABI(weir_panel_stream_last_error, int (*)(const WeirPanelStream *, WeirTickError *, char *, size_t));
+
 static int failures = 0;
 
 #define CHECK(cond, ...)                                                   \
