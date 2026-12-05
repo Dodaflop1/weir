@@ -60,6 +60,16 @@ extern "C" {
 #define WEIR_TICK_LANE_TIME_IS_NAN 9     /* a present lane's timestamp is NaN */
 #define WEIR_TICK_OTHER 0xFFFFFFFFu      /* a kind added after this header */
 
+/* WeirSnapshotError.kind: why a snapshot was refused (Rust's SnapshotError). */
+#define WEIR_SNAPSHOT_NONE 0                 /* no snapshot error: success, or a NULL pointer or a panic */
+#define WEIR_SNAPSHOT_WRONG_PROGRAM 1        /* the snapshot is of another program (fingerprints differ) */
+#define WEIR_SNAPSHOT_UNSUPPORTED_VERSION 2  /* a snapshot format version this library doesn't read */
+#define WEIR_SNAPSHOT_CORRUPT 3              /* not a snapshot, changed or damaged (checksum), or impossible state */
+#define WEIR_SNAPSHOT_TRUNCATED 4            /* the bytes end before the snapshot does */
+#define WEIR_SNAPSHOT_WRONG_KIND 5           /* a panel stream's snapshot given to weir_stream_restore, or the reverse */
+#define WEIR_SNAPSHOT_BUFFER_TOO_SMALL 6     /* the buffer given to *_snapshot is shorter than the snapshot */
+#define WEIR_SNAPSHOT_OTHER 0xFFFFFFFFu      /* a kind added after this header */
+
 /* ------------------------------------------------------------------ types */
 
 typedef struct WeirProgram WeirProgram;          /* an immutable, validated program */
@@ -90,6 +100,17 @@ typedef struct WeirTickError {
     double got;         /* the rejected timestamp (kinds 4, 8) */
     int64_t lane;       /* the lane (kinds 8, 9), or -1 */
 } WeirTickError;
+
+/* The details of a refused snapshot (weir_stream_restore, weir_panel_stream_restore). */
+typedef struct WeirSnapshotError {
+    uint32_t kind;      /* a WEIR_SNAPSHOT_* value */
+    uint64_t expected;  /* WRONG_PROGRAM: the program's fingerprint; UNSUPPORTED_VERSION: the newest version read */
+    uint64_t found;     /* WRONG_PROGRAM: the snapshot's fingerprint; UNSUPPORTED_VERSION: its version;
+                           WRONG_KIND: 1 if the snapshot is of a panel stream, 0 if of a stream */
+    size_t offset;      /* CORRUPT: the byte offset of the problem */
+    size_t needed;      /* TRUNCATED, BUFFER_TOO_SMALL: the snapshot's length */
+    size_t got;         /* TRUNCATED, BUFFER_TOO_SMALL: the bytes given */
+} WeirSnapshotError;
 
 /* ----------------------------------------------------------------- errors */
 
@@ -250,8 +271,37 @@ uint64_t weir_panel_stream_overflowed(const WeirPanelStream *s);
 /* As weir_stream_last_error, for a panel stream. */
 int weir_panel_stream_last_error(const WeirPanelStream *s, WeirTickError *detail, char *msg, size_t msg_len);
 
-/* State snapshots (weir_stream_snapshot / weir_stream_restore) arrive with
- * phase 4 of design 0006. */
+/* --------------------------------------------------------------- snapshots
+ *
+ * A snapshot is a stream's exact state as bytes (design 0006, D7): every
+ * kernel's state, the last timestamps, the counts and the program's
+ * fingerprint, under a checksum. A stream restored from it continues bit for
+ * bit as the stream that took it would have, so a live process can restart
+ * without replaying its history. The format is in docs/rust.md; it is the
+ * same from Rust, C and (later) Python, on every platform. */
+
+/* Snapshot a stream, in two calls. First with `buf` NULL: writes the
+ * snapshot's size to *len and returns WEIR_OK. Then with a buffer of `cap`
+ * bytes: fills it, writes the snapshot's length to *len and returns WEIR_OK;
+ * a buffer shorter than the snapshot is WEIR_REJECTED, with the size needed
+ * in *len (the size changes as time windows and rolling minima and maxima
+ * hold more or fewer points: allow some room, or ask again). `len` must not be NULL. Doesn't allocate. */
+int weir_stream_snapshot(const WeirStream *s, uint8_t *buf, size_t cap, size_t *len);
+
+/* A new stream with the state in `bytes` (`len` bytes), a snapshot of a
+ * stream of the same program `p`. Returns the stream (free with
+ * weir_stream_free), or NULL: then `err` (may be NULL) says why and
+ * weir_last_error() gives the message. A snapshot of another program, one
+ * with any byte changed, or one cut short is refused; nothing panics on any
+ * bytes. Allocates, and doesn't keep reservations: call
+ * weir_stream_reserve_time_windows again after restoring. */
+WeirStream *weir_stream_restore(const WeirProgram *p, const uint8_t *bytes, size_t len, WeirSnapshotError *err);
+
+/* As weir_stream_snapshot and weir_stream_restore, for a panel stream: every
+ * lane so far (each instrument that has listed), with its state. */
+int weir_panel_stream_snapshot(const WeirPanelStream *s, uint8_t *buf, size_t cap, size_t *len);
+WeirPanelStream *weir_panel_stream_restore(const WeirProgram *p, const uint8_t *bytes, size_t len,
+                                           WeirSnapshotError *err);
 
 #ifdef __cplusplus
 }

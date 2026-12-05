@@ -60,6 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **A NaN value** is data, not an error, and flows through the kernels as in Python.
 - `Program::backtest(&columns, &mut out)` runs whole columns (the backtest schedule) and gives the same bits as feeding the rows one by one; `Stream::warmup` feeds history at start-up.
 - `Program` is immutable, `Send + Sync` and cheap to clone; `Stream` is `Send`, and `Clone` makes an independent copy.
+- `Stream::snapshot()` and `Stream::restore(&program, &bytes)` save and restore the exact state, so a restart needn't replay history (see [Snapshots](#snapshots-restarting-without-a-replay)).
 
 ### Errors
 
@@ -68,12 +69,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `LoadError` | When |
 |---|---|
 | `Io` | The file can't be read. |
-| `UnsupportedVersion { found, min, max, writer }` | The file's IR version is outside what this engine reads (IR 1 to 8). For a newer file the message names the Weir that wrote it and says to upgrade `weir-signals`. |
+| `UnsupportedVersion { found, min, max, writer }` | The file's IR version is outside what this engine reads (IR 1 to 9). For a newer file the message names the Weir that wrote it and says to upgrade `weir-signals`. |
 | `Parse { line, message }` | Malformed text: a bad token, a missing declaration, an argument used before it is defined, bytes that aren't UTF-8, ... |
 | `Unsupported { line, op }` | A feature this engine doesn't run. No file gives it today (panel programs ran into it until design 0004's phase 3); it is kept for features added later. |
 | `NeedsPython { line, feature }` | A `derived` line: a calendar field, which only Python computes (see W0501). |
 
-`Display` gives a one-line message. A `TickError` (`InputCount`, `OutputCount`, `ColumnLength`, `TimeWentBack`, `TimeIsNan`, and for panels `PresenceLength`, `LaneCount`, `LaneTimeWentBack`, `LaneTimeIsNan`) means the call was rejected and nothing changed.
+`Display` gives a one-line message. A `SnapshotError` (see [Snapshots](#snapshots-restarting-without-a-replay)) means a snapshot was refused. A `TickError` (`InputCount`, `OutputCount`, `ColumnLength`, `TimeWentBack`, `TimeIsNan`, and for panels `PresenceLength`, `LaneCount`, `LaneTimeWentBack`, `LaneTimeIsNan`) means the call was rejected and nothing changed.
 
 ## Guarantees on the tick path
 
@@ -96,6 +97,8 @@ How it is checked:
 - `engine/tests/no_alloc.rs` installs a counting global allocator and runs random programs of every kind (scans, time windows, fixed point, brokers, strategies, `cs_*` ops, panel strategies) and every golden program for 10,000 ticks of awkward data each: zero allocations, through `update`, `update_into` and `PanelStream::update`, and for rejected calls (wrong input or output counts, a backwards or NaN timestamp, too few lanes), whose state must equal an untouched clone's afterwards. A second test checks the exception: an unreserved time window allocates only when it grows past its largest size.
 - The tick-path modules deny `unwrap`, `expect`, `panic!` and `unreachable!` in clippy; indexing is in range by the parser's checks. Integer arithmetic on tick counts is done in `i128`, so no input bits can overflow it.
 - The `cargo fuzz` targets below search for panics, and check backtest == live, on any bytes.
+
+Snapshots keep these promises: `snapshot_len` and `snapshot_into` a big-enough buffer allocate nothing (the no-allocation test takes snapshots between ticks), and a restored stream has the same tick path. `snapshot()` and `restore` allocate.
 
 ## Panels: many instruments
 
@@ -130,7 +133,77 @@ live.update(&[101.7, 87.0, 13.1, 40.0], &[true, true, true, true], &mut z)?;   /
 - **Allocation.** Adding a lane allocates (its kernel state; `reserve_lanes(n)` reserves the shared scratch space ahead of time). Otherwise `update` allocates nothing, but for time windows growing past their reserve (see [Guarantees](#guarantees-on-the-tick-path)).
 - **Fixed-point overflows** in a panel backtest are reported as `PanelOverflows { count, first: Some((row, lane)) }`.
 - **Panel strategies** ([design 0004](design/0004-cross-sectional.md), phase 5) save as IR 8 and run the same way. Each lane has its own broker (the #14 kernel), and its own sleeve of `capital / sleeves` as starting cash. The last input is `_delist`, which is 1 on an instrument's last bar when it delists: its position is closed at that bar's close (a market-on-close exit). The outputs are the broker's 15 columns per lane, then `account_equity` and `account_cash`. These are the same on every present lane of a row: each lane's latest equity (or cash), held while the lane is absent, summed in lane order, plus a sleeve of cash for each sleeve no lane has used yet.
+- **Portfolios** ([design 0015](design/0015-portfolio-broker.md)) save as IR 9 and run the same way: one `portfolio` node trades target weights from one shared cash account across the lanes. Its inputs are the portfolio's own (at least `open` and `close`), then `_delist` (as for panel strategies), then `_t` if it charges borrow and has no timestamp input of its own. Its 25 outputs per lane are the lane's `units`, `mark`, `weight` (drifted), `target`, `order` (the order waiting for the next open: the intent to send), the fill of this row (`fill_qty`, `fill_price`, `fill_cost`, `fill_reason`: 1 rebalance, 2 liquidation), a delisting's close (`delist_qty`, `delist_price`, `delist_cost`) and `missed`, then the account's, the same on every present lane: `equity`, `cash`, `gross`, `net`, `turnover`, `costs`, `borrow`, `rebalanced`, and the counters `scaled`, `clipped`, `shortfalls` (W0904 to W0906) and `stopped`. The node's state is the panel's, not a lane's: a row with no lane present still runs (a pending order misses its fill). On one instrument it is a portfolio of one lane, always present.
 - **The C ABI** has the same two calls with lane-major arrays and no variable-length data: `weir_panel_batch(program, columns, n_columns, presence, lanes, rows, out, err, err_len, overflow)` (presence as bytes, nonzero where present) and `weir_stream_update_panel(stream, values, n_values, presence, lanes, out, n_out)` on a handle from `weir_panel_stream_new(program)`.
+
+## Snapshots: restarting without a replay
+
+A live process can save a stream's exact state and restore it after a restart, so it doesn't replay its history through `warmup` ([0006](design/0006-rust-api.md), D7). A restored stream continues **bit for bit** as if it had never stopped: a stream that snapshots at tick *k* and restores gives, from *k* on, the same outputs as one that ran straight through.
+
+```rust
+use weir_signals::{Program, SnapshotError, Stream};
+
+let program = Program::load("mean_rev.weir-ir")?;
+let mut stream = program.stream();
+stream.warmup(&[&history_close, &history_t])?;
+
+// before shutting down (or every so often):
+std::fs::write("mean_rev.weir-state", stream.snapshot())?;
+
+// after the restart:
+let bytes = std::fs::read("mean_rev.weir-state")?;
+let mut stream = match Stream::restore(&program, &bytes) {
+    Ok(s) => s,
+    Err(SnapshotError::WrongProgram { .. }) => {
+        // the signal changed since the snapshot: start fresh and replay instead
+        let mut s = program.stream();
+        s.warmup(&[&history_close, &history_t])?;
+        s
+    }
+    Err(e) => return Err(e.into()),
+};
+stream.reserve_time_windows(4096);      // reservations aren't part of the state
+let z = stream.update(&[101.5, 1.8e15])?;
+```
+
+- **`snapshot()`** returns the bytes in a new `Vec<u8>`. To take snapshots on a hot path without allocating, ask `snapshot_len()` once and call `snapshot_into(&mut buf)` with a buffer of yours: it returns the length written, or `SnapshotError::BufferTooSmall { needed, got }`. The length changes as the windows that keep a varying number of points (time windows, rolling minima and maxima) gain or lose them, 16 bytes a point, so leave some room. Neither allocates.
+- **`Stream::restore(&program, &bytes)`** builds a fresh stream and loads the state into it, so a failed restore never leaves a half-loaded stream. It allocates, and doesn't keep a `reserve_time_windows` reservation: reserve again after restoring. The restored stream remembers the timestamps it last accepted, its tick count and its overflow count.
+- **Panels** work the same way: `PanelStream::snapshot()`, `snapshot_into`, `snapshot_len` and `PanelStream::restore`. The snapshot holds every lane so far (each instrument that has listed, present or not) with its kernels' state, held `cs_account` value and last timestamps, so lanes listing after the restore get the numbers they would have had, and then a portfolio's state (its lane count, each lane's units, mark and pending order, and the account), which spans the lanes. Reserve lanes and time windows again after restoring.
+- **Same program only.** A snapshot names its program by fingerprint, and `restore` refuses one of another program, including one that differs only in a parameter (`ema(x, 20)` and `ema(x, 30)` keep the same state, so only the fingerprint tells them apart). Because the fingerprint ignores comments and the `writer` line, re-saving the same signal from a newer Weir keeps old snapshots valid.
+- **Never a panic.** Any bytes give a stream or a `SnapshotError`:
+
+| `SnapshotError` | When |
+|---|---|
+| `WrongProgram { expected, found }` | The snapshot is of another program (the fingerprints). With equal fingerprints, the programs differ in which inputs are timestamps (`Program::with_time_inputs`, for IR 1 to 6). |
+| `UnsupportedVersion { found, min, max }` | A snapshot format version this engine doesn't read (it reads version 1). |
+| `Corrupt { offset, reason }` | Not a snapshot, any changed byte (the checksum catches every single-byte change), or state no stream can be in (a ring position outside its buffer, counts that don't match a window's contents, ...). |
+| `Truncated { needed, got }` | The bytes end before the snapshot does. |
+| `WrongKind { panel }` | A `PanelStream`'s snapshot given to `Stream::restore`, or the reverse. |
+| `BufferTooSmall { needed, got }` | `snapshot_into` was given a buffer shorter than the snapshot. |
+
+### The snapshot format
+
+Binary, little-endian, the same on every platform. Floats are written as their bits (`f64::to_bits`), so NaN payloads and `-0.0` survive. Only mutable state is written; window lengths and other parameters come from the program, and a buffer whose length differs from the program's is `Corrupt`.
+
+```text
+offset 0   "weir-state"         magic, 10 bytes
+       10  version     u32      1, separate from the IR version
+       14  length      u64      the whole snapshot's length, checksum included
+       22  kind        u8       1: a Stream, 2: a PanelStream
+       23  fingerprint u64      Program::fingerprint()
+       31  time inputs u32      how many, then each one's index as u32
+           ticks       u64      calls accepted
+           overflows   u64 u64  fixed-point overflows so far: the count, the first row
+   a Stream:
+           the last timestamp of each time input, f64
+           for each node in order: a tag (u8), then that kernel's state
+   a PanelStream:
+           lanes       u64      lanes so far
+           for each lane, in lane order: its last timestamps, then its nodes as above
+           checksum    u64      FNV-1a 64 over every byte before it
+```
+
+A node's tag says which kernel's state follows (0 for a node without state); a tag that differs from the program's node is `Corrupt`. Each kernel writes what its `step` changes: a ring buffer with its position and counts, a Neumaier sum with its compensation term, a deque's points, an EMA's value, a scan's state variables followed by its body's nodes, a broker's position, cash, pending orders and brackets, a `cs_account` lane's held value. Node values aren't written: every tick computes each node before any node reads it.
 
 ## The `weir-run` example binary
 
@@ -184,7 +257,19 @@ weir_program_free(p);
 - **Status codes:** `WEIR_OK` (0), `WEIR_REJECTED` (1: nothing changed; `weir_stream_last_error` fills a `WeirTickError` with the kind, `WEIR_TICK_INPUT_COUNT` to `WEIR_TICK_LANE_TIME_IS_NAN`), `WEIR_PANIC` (2: a panic caught at the boundary, which the engine promises never to raise).
 - **`weir_last_error()`** returns the last failure on the calling thread as text (`""` if none), for every function that can fail, loading included. A rejected tick records the error itself and the message is built only when you ask, so the tick path stays allocation-free.
 - **Ownership:** every handle a function returns is the caller's, freed once with the matching `*_free`. Streams keep their own reference to the program, so the program can be freed first.
-- `weir_stream_update` (returning the value, NaN when rejected) is kept for Python's ctypes binding; prefer `weir_stream_update_checked`, where misuse can't look like data. Snapshot functions come with phase 4 of 0006.
+- `weir_stream_update` (returning the value, NaN when rejected) is kept for Python's ctypes binding; prefer `weir_stream_update_checked`, where misuse can't look like data.
+- **Snapshots** take two calls: `weir_stream_snapshot(s, NULL, 0, &len)` gives the size, then `weir_stream_snapshot(s, buf, cap, &len)` fills your buffer (`WEIR_REJECTED` with the size needed in `len` if it is too small; it never allocates). `weir_stream_restore(program, bytes, len, &err)` returns a new stream or NULL, with the reason in a `WeirSnapshotError` (`kind` is one of `WEIR_SNAPSHOT_WRONG_PROGRAM`, `_UNSUPPORTED_VERSION`, `_CORRUPT`, `_TRUNCATED`, `_WRONG_KIND`, with the fingerprints, offset or lengths) and the message in `weir_last_error()`. `weir_panel_stream_snapshot` and `weir_panel_stream_restore` do the same for panels.
+
+```c
+size_t len;
+weir_stream_snapshot(s, NULL, 0, &len);            /* the size */
+uint8_t *buf = malloc(len);
+weir_stream_snapshot(s, buf, len, &len);           /* the bytes: save them */
+/* ... after the restart ... */
+WeirSnapshotError err;
+WeirStream *r = weir_stream_restore(p, buf, len, &err);
+if (!r) fprintf(stderr, "refused (%u): %s\n", err.kind, weir_last_error());
+```
 
 ## Benchmark
 
@@ -206,9 +291,10 @@ cd engine
 cargo +nightly fuzz run from_ir        # any bytes, UTF-8 or not: a program or a LoadError
 cargo +nightly fuzz run update         # golden programs, any f64 bits and timestamps; live == backtest
 cargo +nightly fuzz run panel_update   # the same as panels of 1 to 8 lanes
+cargo +nightly fuzz run restore        # any bytes as a snapshot: a stream or a SnapshotError
 ```
 
-`update` and `panel_update` also check that the ticks a stream accepted give the same bits as a backtest over them. A `restore` target comes with snapshots (0006, phase 4). The [fuzz workflow](../.github/workflows/fuzz.yml) runs each target for five minutes every week and on demand, and uploads any crash as an artifact; reproduce one with `cargo +nightly fuzz run <target> <file>`.
+`update` and `panel_update` also check that the ticks a stream accepted give the same bits as a backtest over them. `restore` feeds `Stream::restore` and `PanelStream::restore` raw bytes, bytes with a valid checksum written over them (so they reach the kernels' checks), and real snapshots with bytes edited and the checksum recomputed; a stream that restores must tick without panicking, and its snapshot must be the bytes it came from. The [fuzz workflow](../.github/workflows/fuzz.yml) runs each target for five minutes every week and on demand, and uploads any crash as an artifact; reproduce one with `cargo +nightly fuzz run <target> <file>`.
 
 ## The file format (IR 7)
 
@@ -245,6 +331,6 @@ output 5
 
 ### Versions
 
-The engine reads a closed range of IR versions, IR 1 to 8, and refuses anything outside it with a message naming both. `save()` writes IR 7, or IR 8 for a panel strategy: IR 8 is IR 7 plus the `cs_account` op (the account total of a strategy with sleeves, design 0004 phase 5). A program with `cs_account` is always written with IR 8's declaration lines, even as `signal.ir.to_text()`. Files of IR 1 to 6 (the text Python's ctypes binding sends the engine) still load, but they carry no names, units or timestamp declarations: their inputs are called `x0`, `x1`, ..., their outputs `y0`, `y1`, ..., and timestamps are only checked if you mark them with `Program::with_time_inputs`. Prefer IR 7 files.
+The engine reads a closed range of IR versions, IR 1 to 9, and refuses anything outside it with a message naming both. `save()` writes IR 7, IR 8 for a panel strategy, or IR 9 for a portfolio: IR 8 is IR 7 plus the `cs_account` op (the account total of a strategy with sleeves, design 0004 phase 5), and IR 9 is IR 8 plus the `portfolio` op (design 0015). A program with `cs_account` is always written with IR 8's declaration lines, and one with `portfolio` with IR 9's, even as `signal.ir.to_text()`. Files of IR 1 to 6 (the text Python's ctypes binding sends the engine) still load, but they carry no names, units or timestamp declarations: their inputs are called `x0`, `x1`, ..., their outputs `y0`, `y1`, ..., and timestamps are only checked if you mark them with `Program::with_time_inputs`. Prefer IR 7 files.
 
 Any change to the bits an existing op produces either gets a new op name or raises the minimum version, so an old file never runs differently. The golden files in [`tests/golden/`](../tests/golden/), saved programs of every version with their expected output bits, are written once and never regenerated; `cargo test` checks them, so a silent change fails CI.

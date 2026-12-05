@@ -42,7 +42,7 @@ fn c_pointee(inner: &str, is_const: bool) -> String {
         "Program" => "WeirProgram".to_string(),
         "CStream" => "WeirStream".to_string(),
         "CPanelStream" => "WeirPanelStream".to_string(),
-        "WeirOverflow" | "WeirPanelOverflow" | "WeirTickError" => inner.to_string(),
+        "WeirOverflow" | "WeirPanelOverflow" | "WeirTickError" | "WeirSnapshotError" => inner.to_string(),
         p => c_type(p),
     };
     // as C spells it, without spaces: `const T *` for a const value, `T *const *` for a const pointer

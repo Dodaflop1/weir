@@ -586,43 +586,71 @@ def trades_from_bars(bars) -> tuple:
     open at the end is left out (``Result.open_trade`` has it)."""
     import pandas as pd
 
-    rows, cur = [], None
-    entry_px, exit_px = bars["entry_price"].to_numpy(), bars["exit_price"].to_numpy()
-    qty, reason, pnl = bars["entry_qty"].to_numpy(), bars["exit_reason"].to_numpy(), bars["trade_pnl"].to_numpy()
-    if "exit2_price" in bars:
-        exit2_px, reason2, pnl2 = (bars[c].to_numpy() for c in ("exit2_price", "exit2_reason", "exit2_pnl"))
-    else:  # bars without the second exit slot (a frame built elsewhere)
-        exit2_px = reason2 = pnl2 = np.full(len(entry_px), math.nan)
+    index = bars.index
+    at = None if index is None or isinstance(index, pd.RangeIndex) else index.__getitem__
+    n = len(bars)
+    # bars without the second exit slot (a frame built elsewhere) have an empty one
+    cols = [bars[c].to_numpy() if c in bars else np.full(n, _EMPTY_EXIT2.get(c, math.nan)) for c in _TRADE_COLUMNS]
+    return _trade_table(*cols, at)
 
-    def close(t, px, why, p):
-        cur.update(exit_bar=t, exit_price=px, reason=EXIT_REASONS.get(why, "?"), pnl=p)
-        rows.append(cur)
 
-    # only bars with a fill can open or close a trade; each bar's fills in time order (design 0016, §3.3):
-    # slot 1 unless it is a market-on-close, the entry, slot 1 if it is one, slot 2. An exit closes the
-    # current trade, an entry opens one.
-    for t in np.flatnonzero(~(np.isnan(entry_px) & np.isnan(exit_px))).tolist():
-        on_close = reason[t] == engine_py.CLOSE
-        if not math.isnan(exit_px[t]) and not on_close and cur is not None:
-            close(t, exit_px[t], reason[t], pnl[t])
-            cur = None
-        if not math.isnan(entry_px[t]):
-            cur = {"entry_bar": t, "side": 1 if qty[t] > 0 else -1, "qty": abs(qty[t]), "entry_price": entry_px[t]}
-        if not math.isnan(exit_px[t]) and on_close and cur is not None:
-            close(t, exit_px[t], reason[t], pnl[t])
-            cur = None
-        if not math.isnan(exit2_px[t]) and cur is not None:
-            close(t, exit2_px[t], reason2[t], pnl2[t])
-            cur = None
-    cols = ["entry_bar", "exit_bar", "side", "qty", "entry_price", "exit_price", "reason", "pnl"]
-    types = {"entry_bar": np.int64, "exit_bar": np.int64, "side": np.int64, "qty": float, "entry_price": float,
-             "exit_price": float, "reason": object, "pnl": float}
-    # built column by column: a frame from a list of dicts, then astype, is slow for many small results (panels)
-    df = pd.DataFrame({c: np.array([r[c] for r in rows], dtype=types[c]) for c in cols})
-    if bars.index is not None and len(df) and not isinstance(bars.index, pd.RangeIndex):
-        df.insert(1, "entry_time", bars.index[df["entry_bar"].to_numpy()])
-        df.insert(3, "exit_time", bars.index[df["exit_bar"].to_numpy()])
-    return df, cur
+_TRADE_COLUMNS = ("entry_price", "exit_price", "entry_qty", "exit_reason", "trade_pnl",
+                  "exit2_price", "exit2_reason", "exit2_pnl")
+_EMPTY_EXIT2 = {"exit2_reason": 0.0}
+
+
+def _trade_table(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2, at=None) -> tuple:
+    """``trades_from_bars`` on the columns themselves; ``at(positions)`` gives the
+    times of bar positions (None: no time columns).
+
+    Each fill bar makes up to four events, in time order (design 0016, §3.3): an
+    exit at the open (a plain exit, or the exit half of a reversal), an entry, a
+    market-on-close exit after that entry, and the second exit slot (a
+    market-on-close after a reversal). An exit closes the open trade, if any; an
+    entry opens a new one (replacing any still open). So an entry's trade closes
+    at the next event if that event is an exit, and is the open trade if it is
+    the last event."""
+    import pandas as pd
+
+    entry_px = np.asarray(entry_px, dtype=float)
+    exit_px = np.asarray(exit_px, dtype=float)
+    exit2_px = np.asarray(exit2_px, dtype=float)
+    has_exit2 = ~np.isnan(exit2_px)
+    fill = np.flatnonzero(~(np.isnan(entry_px) & np.isnan(exit_px)) | has_exit2)
+    has_entry = ~np.isnan(entry_px[fill])
+    on_close = reason[fill] == engine_py.CLOSE
+    # (fill bar, slot) in row-major order is the event order; slot 1 is the entry, slot 3 the second exit
+    present = np.stack([~np.isnan(exit_px[fill]) & ~(on_close & has_entry), has_entry, has_entry & on_close,
+                        has_exit2[fill]], axis=1)
+    slot = np.broadcast_to(np.arange(4), present.shape)[present]
+    bar = np.broadcast_to(fill[:, None], present.shape)[present]
+    is_entry = slot == 1
+    entries = np.flatnonzero(is_entry)
+    nxt = entries + 1
+    closed = nxt < len(slot)
+    closed[closed] = ~is_entry[nxt[closed]]
+    e, x = bar[entries[closed]], bar[nxt[closed]]
+    second = slot[nxt[closed]] == 3
+
+    open_trade = None
+    if len(entries) and entries[-1] == len(slot) - 1:
+        t = int(bar[-1])
+        open_trade = {"entry_bar": t, "side": 1 if qty[t] > 0 else -1, "qty": abs(qty[t]), "entry_price": entry_px[t]}
+
+    codes = np.where(second, np.asarray(reason2, dtype=float)[x], np.asarray(reason, dtype=float)[x])
+    names = np.full(len(x), "?", dtype=object)
+    for code, name in EXIT_REASONS.items():
+        names[codes == code] = name
+    q = np.asarray(qty[e], dtype=float)
+    df = pd.DataFrame({
+        "entry_bar": e.astype(np.int64), "exit_bar": x.astype(np.int64),
+        "side": np.where(q > 0, 1, -1).astype(np.int64), "qty": np.abs(q),
+        "entry_price": entry_px[e], "exit_price": np.where(second, exit2_px[x], exit_px[x]), "reason": names,
+        "pnl": np.where(second, np.asarray(pnl2, dtype=float)[x], np.asarray(pnl, dtype=float)[x])})
+    if at is not None and len(df):
+        df.insert(1, "entry_time", at(e))
+        df.insert(3, "exit_time", at(x))
+    return df, open_trade
 
 
 def _has_column(data, name) -> bool:
@@ -714,12 +742,16 @@ class PanelResult:
         self._times = level0
         self._cache: dict = {}
         frames, self.open_trades = [], {}
+        # each instrument's trades straight from the columns: res[name] (a copy of its bars) is built on demand
+        columns = [bars[c].to_numpy() for c in _TRADE_COLUMNS]
         for name in self.instruments:
-            res = self.instrument(name)
-            if len(res.trades):
-                frames.append(res.trades.assign(instrument=name))
-            if res.open_trade is not None:
-                self.open_trades[name] = res.open_trade
+            rows = self._rows[name]
+            trades, open_trade = _trade_table(*(c[rows] for c in columns),
+                                              lambda p, rows=rows: pd.Index(level0[rows[p]], name=times.name))
+            if len(trades):
+                frames.append(trades.assign(instrument=name))
+            if open_trade is not None:
+                self.open_trades[name] = open_trade
         cols = ["instrument", "entry_bar", "entry_time", "exit_bar", "exit_time", "side", "qty", "entry_price",
                 "exit_price", "reason", "pnl"]
         if frames:
