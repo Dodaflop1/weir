@@ -15,6 +15,9 @@
 //!   unchanged: the next outputs equal an untouched clone's, bit for bit.
 //! - The one documented exception: an unreserved time window allocates only
 //!   on a tick where it holds more points than it ever has before.
+//! - Snapshots: `snapshot_len` and `snapshot_into` a big-enough buffer
+//!   allocate nothing (`restore` may), for streams and panels.
+
 // Not in the published crate, so not bound by its `rust-version` (Cargo.toml).
 #![allow(clippy::incompatible_msrv)]
 
@@ -280,6 +283,83 @@ fn rejected_cross_sections_do_not_allocate_or_change_state() {
             untouched.update(v, p, &mut ob).unwrap();
             assert_eq!(bits(&oa), bits(&ob), "{name}");
         }
+    }
+}
+
+/// Snapshots (design 0006, D7): `snapshot_len` and `snapshot_into` a buffer
+/// big enough allocate nothing, between ticks that allocate nothing either,
+/// and a restored stream with its windows reserved again ticks without
+/// allocating. `restore` itself may allocate.
+#[test]
+fn snapshot_into_does_not_allocate() {
+    let mut rng = Rng::new(8);
+    for (name, program) in programs() {
+        let (n, k) = (program.inputs().len(), program.outputs().len());
+        let rows = random_rows(&mut rng, &program, 2 * WARMUP, 1.7e15);
+        let (warm, live) = rows.split_at(WARMUP * n);
+        let mut stream = program.stream();
+        stream.reserve_time_windows(2 * WARMUP);
+        let mut out = vec![0.0; k];
+        for row in warm.chunks(n.max(1)) {
+            stream.update_into(row, &mut out).unwrap();
+        }
+        // room for the largest snapshot this run can take: every window full
+        let mut buf = vec![0u8; stream.snapshot_len() * 4 + 64 * 2 * WARMUP];
+        let (res, allocs) = allocations(|| {
+            let mut last = 0;
+            for (i, row) in live.chunks(n.max(1)).enumerate() {
+                stream.update_into(row, &mut out).map_err(|e| e.to_string())?;
+                if i % 10 == 0 {
+                    let len = stream.snapshot_len();
+                    last = stream.snapshot_into(&mut buf).map_err(|e| e.to_string())?;
+                    assert_eq!(len, last);
+                }
+            }
+            Ok::<usize, String>(last)
+        });
+        let len = res.unwrap();
+        assert_eq!(allocs, 0, "{allocs} allocations taking snapshots of {name}");
+        // restore may allocate; once its windows are reserved again, ticks don't
+        let mut restored = Stream::restore(&program, &buf[..len]).unwrap();
+        restored.reserve_time_windows(2 * WARMUP);
+        let rows = random_rows(&mut rng, &program, 100, 1.8e15);
+        let (res, allocs) = allocations(|| {
+            for row in rows.chunks(n.max(1)) {
+                restored.update_into(row, &mut out)?;
+            }
+            Ok::<(), TickError>(())
+        });
+        res.unwrap();
+        assert_eq!(allocs, 0, "{allocs} allocations ticking a restored stream of {name}");
+    }
+}
+
+#[test]
+fn panel_snapshot_into_does_not_allocate() {
+    let mut rng = Rng::new(9);
+    for (name, program) in programs().into_iter().step_by(2) {
+        let (n, k) = (program.inputs().len(), program.outputs().len());
+        let lanes = 1 + rng.below(4);
+        let (values, presence) = panel_rows(&mut rng, &program, lanes, 200);
+        let mut panel = program.panel_stream();
+        panel.reserve_time_windows(200);
+        let mut out = vec![0.0; lanes * k];
+        let row = |r: usize| (&values[r * lanes * n..(r + 1) * lanes * n], &presence[r * lanes..(r + 1) * lanes]);
+        for r in 0..100 {
+            let (v, p) = row(r);
+            panel.update(v, p, &mut out).unwrap();
+        }
+        let mut buf = vec![0u8; panel.snapshot_len() * 4 + 64 * 200 * lanes];
+        let (res, allocs) = allocations(|| {
+            for r in 100..200 {
+                let (v, p) = row(r);
+                panel.update(v, p, &mut out).map_err(|e| e.to_string())?;
+                panel.snapshot_into(&mut buf).map_err(|e| e.to_string())?;
+            }
+            Ok::<(), String>(())
+        });
+        res.unwrap();
+        assert_eq!(allocs, 0, "{allocs} allocations taking panel snapshots of {name}");
     }
 }
 

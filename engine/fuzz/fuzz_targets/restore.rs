@@ -1,0 +1,115 @@
+//! `Stream::restore` / `PanelStream::restore` on any bytes: a stream or a
+//! `SnapshotError`, never a panic (design 0006, §6). A restored stream then
+//! ticks without panicking, and its snapshot is the bytes it came from.
+//!
+//! The first byte picks a program and a mode:
+//!
+//! - raw: the bytes as they come (the header and checksum checks);
+//! - resealed: the bytes with a valid length and checksum written over them,
+//!   so they reach the kernels' `load` checks;
+//! - edited: a real snapshot of the program after ticks the fuzzer chooses,
+//!   with bytes the fuzzer chooses written into it, resealed. This keeps the
+//!   fuzzer near valid state, where a missing check would hide.
+#![no_main]
+
+use libfuzzer_sys::fuzz_target;
+use weir_signals::{PanelStream, Program, Stream};
+
+#[allow(dead_code)] // the other targets use the rest
+mod programs;
+use programs::{programs, Bytes};
+
+/// FNV-1a 64: the snapshot's checksum (docs/rust.md, "Snapshots").
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Write a valid length (bytes 14..22) and checksum (the last 8 bytes).
+fn reseal(v: &mut Vec<u8>) {
+    if v.len() < 31 {
+        v.resize(31, 0);
+    }
+    let len = v.len();
+    v[14..22].copy_from_slice(&(len as u64).to_le_bytes());
+    let sum = fnv1a(&v[..len - 8]);
+    v[len - 8..].copy_from_slice(&sum.to_le_bytes());
+}
+
+/// Restore, and if that works, tick and snapshot again.
+fn exercise(program: &Program, bytes: &[u8], panel: bool, b: &mut Bytes) {
+    let (n, k) = (program.inputs().len(), program.outputs().len());
+    if panel {
+        let Ok(mut s) = PanelStream::restore(program, bytes) else { return };
+        assert_eq!(s.snapshot(), bytes, "a restored panel's snapshot is the bytes it came from");
+        let lanes = s.lanes() + 1;
+        let mut out = vec![0.0; lanes * k];
+        for _ in 0..4 {
+            let values: Vec<f64> = (0..lanes * n).map(|_| b.f64()).collect();
+            let presence: Vec<bool> = (0..lanes).map(|_| b.u8() % 2 == 0).collect();
+            let _ = s.update(&values, &presence, &mut out);
+        }
+    } else {
+        let Ok(mut s) = Stream::restore(program, bytes) else { return };
+        assert_eq!(s.snapshot(), bytes, "a restored stream's snapshot is the bytes it came from");
+        let mut out = vec![0.0; k];
+        for _ in 0..8 {
+            let row: Vec<f64> = (0..n).map(|_| b.f64()).collect();
+            let _ = s.update_into(&row, &mut out);
+        }
+        let _ = s.snapshot();
+    }
+}
+
+fuzz_target!(|data: &[u8]| {
+    let mut b = Bytes(data);
+    let all = programs();
+    let control = b.u8();
+    let program = &all[b.u8() as usize % all.len()];
+    let panel = control & 1 == 1;
+    match (control >> 1) % 3 {
+        0 => {
+            let bytes = b.0.to_vec();
+            exercise(program, &bytes, panel, &mut Bytes(&[]));
+        }
+        1 => {
+            let mut bytes = b.0.to_vec();
+            reseal(&mut bytes);
+            exercise(program, &bytes, panel, &mut Bytes(&[]));
+        }
+        _ => {
+            // a real snapshot after a few ticks of fuzzer data
+            let (n, k) = (program.inputs().len(), program.outputs().len());
+            let ticks = b.u8() % 32;
+            let mut snap = if panel {
+                let mut s = program.panel_stream();
+                let lanes = 1 + (b.u8() % 3) as usize;
+                let mut out = vec![0.0; lanes * k];
+                for _ in 0..ticks {
+                    let values: Vec<f64> = (0..lanes * n).map(|_| b.f64()).collect();
+                    let _ = s.update(&values, &vec![true; lanes], &mut out);
+                }
+                s.snapshot()
+            } else {
+                let mut s = program.stream();
+                let mut out = vec![0.0; k];
+                for _ in 0..ticks {
+                    let row: Vec<f64> = (0..n).map(|_| b.f64()).collect();
+                    let _ = s.update_into(&row, &mut out);
+                }
+                s.snapshot()
+            };
+            // then the fuzzer's edits: (offset, value) pairs
+            for _ in 0..b.u8() % 8 {
+                let at = b.u64() as usize % snap.len();
+                snap[at] = b.u8();
+            }
+            reseal(&mut snap);
+            exercise(program, &snap, panel, &mut b);
+        }
+    }
+});

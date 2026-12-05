@@ -45,6 +45,7 @@
 use crate::broker::{any_nan, fill_price, Commission};
 use crate::cs::{planted, Bug};
 use crate::kernels::{Neumaier, Overflow, NAN};
+use crate::snapshot::{Reader, SnapshotError, Writer};
 
 /// Per-lane outputs: `units`, `mark`, `weight`, `target`, `order`,
 /// `fill_qty`, `fill_price`, `fill_cost`, `fill_reason`, `delist_qty`,
@@ -244,6 +245,49 @@ impl Portfolio {
             self.units[j] = u;
             self.mark[j] = 1.0;
         }
+    }
+
+    /// Its state for a snapshot (design 0015, §5.5): the lane count, then
+    /// each lane's `units`, `mark`, `pending`, `pend_comm` and `missed`, then
+    /// the account. The scratch arrays are not state: every row writes them
+    /// before reading them.
+    pub(crate) fn save(&self, w: &mut Writer) {
+        w.usize(self.n);
+        for j in 0..self.n {
+            for v in [self.units[j], self.mark[j], self.pending[j], self.pend_comm[j], self.missed[j]] {
+                w.f64(v);
+            }
+        }
+        for v in [self.cash, self.last_t, self.costs, self.borrowed] {
+            w.f64(v);
+        }
+        w.bool(self.stopped);
+        w.bool(self.liquidating);
+        for v in [self.scaled, self.clipped, self.shortfalls] {
+            w.u64(v);
+        }
+    }
+
+    /// Load what `save` wrote into a portfolio with the same lanes (restoring
+    /// adds the lanes first): another lane count is `Corrupt`.
+    pub(crate) fn load(&mut self, r: &mut Reader) -> Result<(), SnapshotError> {
+        let n = r.usize()?;
+        r.check(n == self.n, "a portfolio's lane count differs from the stream's")?;
+        for j in 0..n {
+            for v in [&mut self.units[j], &mut self.mark[j], &mut self.pending[j], &mut self.pend_comm[j],
+                      &mut self.missed[j]] {
+                *v = r.f64()?;
+            }
+        }
+        for v in [&mut self.cash, &mut self.last_t, &mut self.costs, &mut self.borrowed] {
+            *v = r.f64()?;
+        }
+        self.stopped = r.bool()?;
+        self.liquidating = r.bool()?;
+        for v in [&mut self.scaled, &mut self.clipped, &mut self.shortfalls] {
+            *v = r.u64()?;
+        }
+        Ok(())
     }
 
     // --- pieces ------------------------------------------------------------------

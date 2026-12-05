@@ -34,6 +34,7 @@ use crate::cs::{account_sum, cs_row, planted, Bug, Cs, CsOp};
 use crate::ir::{reserve_time_windows, Ir, Op};
 use crate::kernels::{Overflow, NAN};
 use crate::portfolio::{self, portfolio_row, Portfolio};
+use crate::snapshot::{Reader, SnapshotError, Writer};
 use crate::stream::run_range;
 
 /// Fixed-point overflows of a panel run: how many, and the earliest
@@ -602,6 +603,35 @@ impl Rows {
             }
             lo = hi + 1;
         }
+    }
+
+    /// The state of every portfolio node, in node order (for snapshots,
+    /// after the lanes').
+    pub fn save_cross(&self, w: &mut Writer) {
+        for (_, c) in &self.cross {
+            if let Cross::Portfolio(p) = c {
+                p.state.save(w);
+            }
+        }
+    }
+
+    /// Load what `save_cross` wrote, once every lane has been added.
+    pub fn load_cross(&mut self, r: &mut Reader) -> Result<(), SnapshotError> {
+        for (_, c) in &mut self.cross {
+            if let Cross::Portfolio(p) = c {
+                p.state.load(r)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Lane `lane`'s nodes, whose kernels hold its state (for snapshots).
+    pub fn lane_ops(&self, lane: usize) -> &[Op] {
+        &self.lanes[lane].ops
+    }
+
+    pub fn lane_ops_mut(&mut self, lane: usize) -> &mut [Op] {
+        &mut self.lanes[lane].ops
     }
 
     /// Node `node` of lane `lane` after the last row (NaN where the lane was absent is the caller's job).

@@ -22,8 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [from_ir, update, panel_update]
-        # TODO(design 0006, phase 4): add `restore` once snapshots exist
+        target: [from_ir, update, panel_update, restore]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly

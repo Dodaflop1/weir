@@ -189,7 +189,8 @@ impl Gen<'_> {
     }
 
     /// A scan of 1 or 2 state variables over 1 or 2 captures. Its body is
-    /// pure element-wise ops, or (half the time) also keeps kernel state.
+    /// pure element-wise ops, or (half the time) also keeps kernel state
+    /// (lags, EMAs, rolling sums and maxima).
     fn scan(&mut self) -> usize {
         let caps: Vec<usize> = (0..1 + self.rng.below(2)).map(|_| self.any()).collect();
         let k = 1 + self.rng.below(2);
@@ -200,13 +201,15 @@ impl Gen<'_> {
         for _ in 0..1 + self.rng.below(5) {
             let m = body.len();
             let (a, b, c) = (self.rng.below(m), self.rng.below(m), self.rng.below(m));
-            body.push(match self.rng.below(if stateful { 6 } else { 4 }) {
+            body.push(match self.rng.below(if stateful { 8 } else { 4 }) {
                 0 => format!("  {} 1 {a} 0", self.rng.pick(&UNARY)),
                 1 => format!("  {} 2 {a} {b} 0", self.rng.pick(&BINARY)),
                 2 => format!("  where 3 {a} {b} {c} 0"),
                 3 => format!("  const 0 1 {}", self.rng.pick(&CONSTS)),
                 4 => format!("  lag 1 {a} 1 {}.0", 1 + self.rng.below(3)),
-                _ => format!("  ema 1 {a} 1 {}.0", 1 + self.rng.below(5)),
+                5 => format!("  ema 1 {a} 1 {}.0", 1 + self.rng.below(5)),
+                6 => format!("  rsum 1 {a} 1 {}.0", 1 + self.rng.below(4)),
+                _ => format!("  rmax 1 {a} 1 {}.0", 1 + self.rng.below(4)),
             });
         }
         let m = body.len();

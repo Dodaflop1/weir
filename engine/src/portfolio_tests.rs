@@ -406,3 +406,135 @@ fn golden_portfolio_runs_in_both_schedules() {
     assert_eq!(p.ir_version(), 9);
     assert_same(&batch(&p, &d), &live(&p, &d), "v9_portfolio");
 }
+
+// ------------------------------------------------------------------ snapshots
+
+/// The cross-sections of a panel, one per row, a lane added when it first
+/// appears: (values lane-major, presence).
+fn sections(d: &Panel) -> Vec<(Vec<f64>, Vec<bool>)> {
+    let (n, t) = (d.lanes, d.rows);
+    let mut lanes = 0;
+    (0..t)
+        .map(|r| {
+            if let Some(l) = (0..n).rev().find(|&l| d.presence[l * t + r]) {
+                lanes = lanes.max(l + 1);
+            }
+            let values = (0..lanes).flat_map(|l| d.cols.iter().map(move |c| c[l * t + r])).collect();
+            (values, (0..lanes).map(|l| d.presence[l * t + r]).collect())
+        })
+        .collect()
+}
+
+fn feed(s: &mut crate::PanelStream, rows: &[(Vec<f64>, Vec<bool>)]) -> Vec<u64> {
+    let k = s.program().outputs().len();
+    let mut all = Vec::new();
+    for (values, presence) in rows {
+        let mut out = vec![0.0; presence.len() * k];
+        s.update(values, presence, &mut out).unwrap();
+        all.extend(out.iter().map(|v| v.to_bits()));
+    }
+    all
+}
+
+/// Split points on trading portfolios: A runs every row; B runs `k`,
+/// snapshots, is restored into C, and C runs the rest. A's and C's outputs
+/// are bit-identical, and so are their final snapshots. Returns the first
+/// mismatch, and counts the splits with an order pending, a position held,
+/// and a lane listing after the split.
+fn split_mismatch(seeds: std::ops::Range<u64>) -> (Option<String>, [usize; 4]) {
+    let mut seen = [0usize; 4]; // splits, with a pending order, with a position, with a listing after
+    for (s, p, _, _, d) in cases(seeds) {
+        let rows = sections(&d);
+        let mut a = p.panel_stream();
+        let all = feed(&mut a, &rows);
+        let mut rng = Rng(s | 1);
+        for k in [0, d.rows, rng.below(d.rows as u64 + 1) as usize, rng.below(d.rows as u64 + 1) as usize] {
+            let mut b = p.panel_stream();
+            let before = feed(&mut b, &rows[..k]);
+            let snap = b.snapshot();
+            let mut c = match crate::PanelStream::restore(&p, &snap) {
+                Ok(c) => c,
+                Err(e) => return (Some(format!("seed {s}: restore at row {k}: {e}")), seen),
+            };
+            if c.snapshot() != snap {
+                return (Some(format!("seed {s}: restoring at row {k} changed the state")), seen);
+            }
+            let after = feed(&mut c, &rows[k..]);
+            if before.into_iter().chain(after).collect::<Vec<_>>() != all {
+                return (Some(format!("seed {s}: split at row {k}: the outputs differ")), seen);
+            }
+            if c.snapshot() != a.snapshot() {
+                return (Some(format!("seed {s}: split at row {k}: the final states differ")), seen);
+            }
+            // what the split cut through, from the uninterrupted outputs of row k - 1
+            if k > 0 && k < d.rows {
+                let k_out = p.outputs().len();
+                let width: usize = rows[..k - 1].iter().map(|r| r.1.len() * k_out).sum();
+                let last = &all[width..width + rows[k - 1].1.len() * k_out];
+                let any = |j: usize| last.chunks(k_out).any(|o| { let v = f64::from_bits(o[j]); !v.is_nan() && v != 0.0 });
+                seen[0] += 1;
+                seen[1] += any(4) as usize;
+                seen[2] += any(OUT_UNITS) as usize;
+                seen[3] += (a.lanes() > b.lanes()) as usize;
+            }
+        }
+    }
+    (None, seen)
+}
+
+#[test]
+fn a_restored_portfolio_continues_bit_for_bit() {
+    let (m, [splits, pending, held, listed]) = split_mismatch(0..120);
+    assert_eq!(m, None);
+    // the splits cut through pending orders, open positions and later listings
+    assert!(pending * 5 > splits && held * 2 > splits && listed * 8 > splits,
+            "{splits} splits: {pending} with an order pending, {held} with a position, {listed} listings after");
+}
+
+#[test]
+fn a_restored_single_instrument_portfolio_continues_bit_for_bit() {
+    for (s, p, _, _, d) in cases(0..60) {
+        let t = d.rows;
+        let rows: Vec<Vec<f64>> = (0..t).map(|r| {
+            let mut v: Vec<f64> = d.cols.iter().map(|c| c[r]).collect();
+            v[0] = 1.7e15 + 8.64e10 * r as f64; // lane 0's cells, with the clock where it is absent
+            v
+        }).collect();
+        let run = |st: &mut crate::Stream, rows: &[Vec<f64>]| -> Vec<u64> {
+            let mut out = vec![0.0; st.program().outputs().len()];
+            rows.iter().flat_map(|r| {
+                st.update_into(r, &mut out).unwrap();
+                out.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            }).collect()
+        };
+        let mut a = p.stream();
+        let all = run(&mut a, &rows);
+        let k = Rng(s | 1).below(t as u64 + 1) as usize;
+        let mut b = p.stream();
+        let mut joined = run(&mut b, &rows[..k]);
+        let mut c = crate::Stream::restore(&p, &b.snapshot()).unwrap();
+        joined.extend(run(&mut c, &rows[k..]));
+        assert!(joined == all && c.snapshot() == a.snapshot(), "seed {s}: split at tick {k}");
+    }
+}
+
+#[test]
+fn a_portfolio_snapshot_with_the_wrong_lane_count_is_refused() {
+    let (p, _, _) = random_program(3);
+    let d = portfolio_panel(5);
+    let mut s = p.panel_stream();
+    feed(&mut s, &sections(&d));
+    let snap = s.snapshot();
+    // the portfolio's lane count is the last u64 field before its lanes: find it by its value and position
+    let lanes = s.lanes() as u64;
+    let state_len = 8 + s.lanes() * 5 * 8 + 4 * 8 + 2 + 3 * 8;
+    let at = snap.len() - 8 - state_len;
+    assert_eq!(snap[at..at + 8], lanes.to_le_bytes());
+    let mut bad = snap.clone();
+    bad[at..at + 8].copy_from_slice(&(lanes + 1).to_le_bytes());
+    let n = bad.len();
+    let sum = crate::snapshot::fnv1a(&bad[..n - 8]);
+    bad[n - 8..].copy_from_slice(&sum.to_le_bytes());
+    let e = crate::PanelStream::restore(&p, &bad).unwrap_err();
+    assert!(e.to_string().contains("lane count"), "{e}");
+}
