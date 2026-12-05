@@ -22,6 +22,7 @@ include = [
     "/src/**/*.rs",
     "!/src/tests.rs",
     "!/src/panel_tests.rs",
+    "!/src/portfolio_tests.rs",
     "/README.md",
     "/LICENSE",
 ]

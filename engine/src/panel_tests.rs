@@ -22,28 +22,28 @@ use std::path::{Path, PathBuf};
 use crate::cs::{plant, Bug};
 use crate::{PanelStream, Program, TickError};
 
-fn golden_dir() -> PathBuf {
+pub(crate) fn golden_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("tests").join("golden")
 }
 
-fn same(a: f64, b: f64) -> bool {
+pub(crate) fn same(a: f64, b: f64) -> bool {
     (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits()
 }
 
 /// A panel: `cols[c][l * rows + r]`, `presence[l * rows + r]`.
 #[derive(Clone, Debug)]
-struct Panel {
-    lanes: usize,
-    rows: usize,
-    cols: Vec<Vec<f64>>,
-    presence: Vec<bool>,
+pub(crate) struct Panel {
+    pub lanes: usize,
+    pub rows: usize,
+    pub cols: Vec<Vec<f64>>,
+    pub presence: Vec<bool>,
 }
 
 /// The expected outputs of each present cell: `(row, lane, outputs)`.
 type Cells = Vec<(usize, usize, Vec<f64>)>;
 
 /// A golden panel and the expected outputs of each present cell.
-fn read_golden(name: &str) -> (Program, Panel, Cells) {
+pub(crate) fn read_golden(name: &str) -> (Program, Panel, Cells) {
     let dir = golden_dir();
     let program = Program::load(dir.join(format!("{name}.weir-ir"))).unwrap();
     let text = std::fs::read_to_string(dir.join(format!("{name}.panel-golden"))).unwrap();
@@ -67,10 +67,10 @@ fn read_golden(name: &str) -> (Program, Panel, Cells) {
     (program, p, cells)
 }
 
-const GOLDENS: [&str; 3] = ["v7_panel_cs", "v7_panel_ticked", "v8_panel_strategy"];
+const GOLDENS: [&str; 4] = ["v7_panel_cs", "v7_panel_ticked", "v8_panel_strategy", "v9_portfolio"];
 
 /// The batch schedule: (k, lanes, rows) outputs.
-fn batch(p: &Program, d: &Panel) -> Vec<f64> {
+pub(crate) fn batch(p: &Program, d: &Panel) -> Vec<f64> {
     let refs: Vec<&[f64]> = d.cols.iter().map(Vec::as_slice).collect();
     let mut out = vec![0.0; p.outputs().len() * d.lanes * d.rows];
     p.backtest_panel(&refs, &d.presence, d.lanes, d.rows, &mut out).unwrap();
@@ -79,7 +79,7 @@ fn batch(p: &Program, d: &Panel) -> Vec<f64> {
 
 /// The row schedule, one cross-section per row, a lane added when it first
 /// appears: the same layout as `batch`.
-fn live(p: &Program, d: &Panel) -> Vec<f64> {
+pub(crate) fn live(p: &Program, d: &Panel) -> Vec<f64> {
     let (n, t, k) = (d.lanes, d.rows, p.outputs().len());
     let mut out = vec![f64::NAN; k * n * t];
     let mut s: PanelStream = p.panel_stream();
@@ -116,7 +116,7 @@ fn golden_mismatch(name: &str, d: &Panel, cells: &[(usize, usize, Vec<f64>)], go
 }
 
 /// Every golden panel through both schedules: the first mismatch, if any.
-fn check_goldens() -> Option<String> {
+pub(crate) fn check_goldens() -> Option<String> {
     for name in GOLDENS {
         let (p, d, cells) = read_golden(name);
         if let Some(m) = golden_mismatch(name, &d, &cells, &batch(&p, &d)) {
@@ -131,19 +131,19 @@ fn check_goldens() -> Option<String> {
 
 // --------------------------------------------------------------- random panels
 
-struct Rng(u64);
+pub(crate) struct Rng(pub u64);
 
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0
     }
-    fn below(&mut self, n: u64) -> u64 {
+    pub fn below(&mut self, n: u64) -> u64 {
         self.next() % n.max(1)
     }
-    fn unit(&mut self) -> f64 {
+    pub fn unit(&mut self) -> f64 {
         (self.next() >> 11) as f64 / (1u64 << 53) as f64
     }
 }
@@ -208,7 +208,7 @@ fn random_panel_of(p: &Program, seed: u64, ints: bool) -> Panel {
     Panel { lanes, rows, cols, presence }
 }
 
-fn assert_same(a: &[f64], b: &[f64], what: &str) {
+pub(crate) fn assert_same(a: &[f64], b: &[f64], what: &str) {
     assert_eq!(a.len(), b.len(), "{what}");
     for (i, (x, y)) in a.iter().zip(b).enumerate() {
         assert!(same(*x, *y), "{what}: element {i}: {x} != {y}");
@@ -452,7 +452,7 @@ fn new_lanes_start_fresh() {
 // ------------------------------------------------------------- planted bugs
 
 /// With `bug` planted, `check` must report a failure; once reverted, it must pass.
-fn assert_caught(bug: Bug, check: impl Fn() -> Option<String>) {
+pub(crate) fn assert_caught(bug: Bug, check: impl Fn() -> Option<String>) {
     assert_eq!(check(), None, "{bug:?}: fails before planting");
     plant(Some(bug));
     let caught = check();

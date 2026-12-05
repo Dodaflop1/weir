@@ -1,7 +1,9 @@
-"""The portfolio broker (design 0015, phase 1: the Python reference).
+"""The portfolio broker (design 0015): the Python reference (phase 1) and
+the Rust engine (phase 2).
 
 A ``@portfolio`` returns target weights per instrument; one account with
-shared cash trades toward them (``engine_py.Portfolio``). Checked here:
+shared cash trades toward them (``engine_py.Portfolio``, mirrored by
+``engine/src/portfolio.rs``). Checked here:
 
 * **The crypto study** (§7.1, the acceptance test): the study's own
   ``momentum`` signal and ``simulate`` against the same portfolios as
@@ -19,6 +21,10 @@ shared cash trades toward them (``engine_py.Portfolio``). Checked here:
   the stop rule's two-cycle and its 32-step cap.
 * **Single-lane cases, hand cases** (cash shortfalls and the buffer, the
   caps, absent lanes, delisting, liquidation) and **planted bugs**.
+* **Rust == Python** (phase 2): every output, bit for bit, on the random
+  portfolios and panels, on single frames and on the crypto study's
+  portfolios; Rust's live panel (one cross-section per update, lanes added
+  as they list) equals the batch schedule; ``engine="auto"`` runs Rust.
 """
 
 import math
@@ -372,13 +378,14 @@ def run_captured(pf, df):
     return res, cap
 
 
-def row_schedule_mismatch(pf, cap) -> str | None:
+def row_schedule_mismatch(pf, cap, stream=None) -> str | None:
     """An independent row schedule: one cross-section per update, a lane
     created when its instrument lists (lanes are ordered by first timestamp,
-    so the listed lanes are a prefix)."""
+    so the listed lanes are a prefix). ``stream``: a live panel to feed
+    (default: the Python engine's)."""
     grids, presence, out = cap["grids"], np.asarray(cap["presence"]), cap["out"]
     T, N = presence.shape
-    stream = engine_py.PyPanelStream(pf.ir)
+    stream = stream if stream is not None else engine_py.PyPanelStream(pf.ir)
     listed = 0
     for t in range(T):
         present = np.flatnonzero(presence[t])
@@ -395,6 +402,9 @@ def row_schedule_mismatch(pf, cap) -> str | None:
 
 
 CASES = [(seed, random_portfolio(seed), random_panel(seed)) for seed in range(N_RANDOM)]
+
+
+HAS_RUST = weir.engine() == "rust"
 
 
 class RandomPortfolios(unittest.TestCase):
@@ -444,6 +454,48 @@ class RandomPortfolios(unittest.TestCase):
                 b = quiet(pf.backtest, **wide)
                 self.assertTrue(np.allclose(a.equity.to_numpy(), b.equity.to_numpy(), rtol=0, atol=0,
                                             equal_nan=True))
+
+
+# =============================================================================
+# The Rust engine (phase 2): Rust == Python, and Rust's live panel == batch
+# =============================================================================
+@unittest.skipUnless(HAS_RUST, "Rust engine not built")
+class RustEngine(unittest.TestCase):
+    def test_rust_equals_python_on_random_portfolios(self):
+        for seed, pf, df in CASES:
+            with self.subTest(seed=seed):
+                a = quiet(pf.backtest, df, engine="python")
+                b = quiet(pf.backtest, df, engine="rust")
+                self.assertTrue(same(a.bars.to_numpy(), b.bars.to_numpy()))
+                self.assertEqual(a.counts, b.counts)
+
+    def test_rust_equals_python_on_one_instrument(self):
+        for seed, pf, df in CASES[:20]:
+            names = df.index.get_level_values(1).unique()
+            if not len(names):
+                continue
+            one = df.xs(names[0], level=1)
+            with self.subTest(seed=seed):
+                a = quiet(pf.backtest, one, engine="python")
+                b = quiet(pf.backtest, one, engine="rust")
+                self.assertTrue(same(a.bars.to_numpy(), b.bars.to_numpy()))
+
+    def test_rust_live_panel_equals_the_batch_schedule(self):
+        for seed, pf, df in CASES:
+            with self.subTest(seed=seed):
+                _, cap = run_captured(pf, df)
+                stream = pf._program(weir.engine_rust).panel_stream()
+                self.assertIsNone(row_schedule_mismatch(pf, cap, stream))
+
+    def test_rust_equals_python_on_the_crypto_study(self):
+        long = parity_panel(4, gapped_opens=True)
+        for kind, L in KINDS[1:4]:
+            for kw in (PARITY, {}):
+                pf = study_portfolio(kind, L, 0.001, **kw)
+                with self.subTest(kind=kind, L=L, parity=bool(kw)):
+                    a = quiet(pf.backtest, long, engine="python")
+                    b = quiet(pf.backtest, long, engine="rust")
+                    self.assertTrue(same(a.bars.to_numpy(), b.bars.to_numpy()))
 
 
 # =============================================================================
@@ -553,7 +605,7 @@ def solve_mismatch() -> str | None:
     df = pd.DataFrame({"open": close.ravel(), "close": close.ravel(), "w": w.ravel(), "flag": 1.0}, index=idx)
     rate, adv = 0.005, 0.02
     pf = hand_portfolio(fills="close", cash_buffer=0.0, costs=Costs(commission_pct=rate * 100, slippage=adv))
-    res = quiet(pf.backtest, df)
+    res = quiet(pf.backtest, df, engine="python")
     b = res.bars
     units = np.zeros(n)
     cash = pf.capital
@@ -791,7 +843,7 @@ def absent_fill_mismatch() -> str | None:
     df = hand_panel([(0, "A", 10.0, 10.0, 0.5, 1.0), (0, "B", 10.0, 10.0, 0.5, 1.0),
                      (1, "A", 10.0, 10.0, 0.5, 0.0),
                      (2, "A", 10.0, 10.0, 0.5, 0.0), (2, "B", 10.0, 10.0, 0.5, 0.0)])
-    res = quiet(hand_portfolio().backtest, df)
+    res = quiet(hand_portfolio().backtest, df, engine="python")
     if lane(res, "B", "units")[-1] != 0.0 or lane(res, "B", "missed")[-1] != 1.0:
         return f"B holds {lane(res, 'B', 'units')[-1]} after missing its fill"
     return invariants(hand_portfolio(), df, res)
@@ -802,7 +854,7 @@ def any_lane_mismatch() -> str | None:
     df = hand_panel([(0, "A", 10.0, 10.0, 0.5, 0.0), (0, "B", 20.0, 20.0, 0.5, 1.0),
                      (1, "B", 20.0, 20.0, 0.25, 1.0),
                      (2, "A", 10.0, 10.0, 0.5, 0.0), (2, "B", 20.0, 20.0, 0.5, 0.0)])
-    res = quiet(hand_portfolio().backtest, df)
+    res = quiet(hand_portfolio().backtest, df, engine="python")
     if list(res.turnover.index.day) != [1, 2] or lane(res, "B", "units")[-1] == 0.0:
         return f"rebalanced on days {list(res.turnover.index.day)}"
     return None
@@ -816,7 +868,7 @@ def buy_and_hold_mismatch() -> str | None:
     def once(open: Price, close: Price) -> Weights:
         return Weights(0.6, rebalance=isnan(lag(close, 1)))
 
-    res = quiet(once.backtest, df)
+    res = quiet(once.backtest, df, engine="python")
     u = res.bars["units"].to_numpy()[1:]
     return None if np.all(u == u[0]) else f"units drift back to target: {u[:4]}"
 
@@ -839,15 +891,18 @@ class Api(unittest.TestCase):
     def test_engines(self):
         df = hand_panel([(0, "A", 10.0, 10.0, 0.5, 1.0), (1, "A", 10.0, 10.0, 0.5, 0.0)])
         pf = hand_portfolio()
-        with self.assertRaisesRegex(ValueError, "phase 2"):
-            pf.backtest(df, engine="rust")
         a = quiet(pf.backtest, df, engine="auto")
         b = quiet(pf.backtest, df, engine="python")
         self.assertTrue(same(a.bars.to_numpy(), b.bars.to_numpy()))
+        if HAS_RUST:  # phase 2: "auto" runs portfolios on the Rust engine
+            self.assertIn("weir.engine_rust", pf._programs)
+            c = quiet(pf.backtest, df, engine="rust")
+            self.assertTrue(same(c.bars.to_numpy(), b.bars.to_numpy()))
         with self.assertRaises(NotImplementedError):
             pf.live(universe=["A"])
-        with self.assertRaises(WeirError):
-            pf.saved_ir()
+        text = pf.saved_ir()  # IR 9 (phase 2)
+        self.assertTrue(text.startswith("weir-ir 9\n"))
+        self.assertTrue(pf.ir.to_text().startswith("weir-ir 9\n"))
 
     def test_compile_errors(self):
         def needs(fn, code, **kw):
@@ -1013,7 +1068,7 @@ class PlantedBugs(unittest.TestCase):
             df = hand_panel([(0, "A", 10.0, 10.0, 1.0, 1.0), (0, "B", 20.0, 20.0, 0.0, 1.0),
                              (1, "A", 10.0, 11.0, 0.0, 1.0), (1, "B", 20.0, 20.0, 1.0, 1.0),
                              (2, "A", 11.0, 11.0, 0.0, 0.0), (2, "B", 20.0, 20.0, 1.0, 0.0)])
-            res = quiet(hand_portfolio(cash_buffer=0.0).backtest, df)
+            res = quiet(hand_portfolio(cash_buffer=0.0).backtest, df, engine="python")
             return f"{res.counts['shortfalls']} shortfalls" if res.counts["shortfalls"] else None
         self.assert_caught(mock.patch.object(engine_py.Portfolio, "_fill_orders", _buys_first), check)
 

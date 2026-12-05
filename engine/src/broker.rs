@@ -10,6 +10,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
 
 use crate::kernels::{Overflow, TickScale, NAN, MAX_TICKS};
+use crate::snapshot::{Reader, SnapshotError, Writer};
 
 pub const N_OUT: usize = 15;
 pub const N_ARGS: usize = 11;
@@ -34,9 +35,7 @@ pub struct Broker {
     size_value: f64,
     pv: f64,
     adv: f64,
-    c_rate: f64,
-    c_unit: f64,
-    c_order: f64,
+    comm: Commission,
     stop_mode: f64,
     target_mode: f64,
     frozen: f64,
@@ -65,6 +64,46 @@ pub struct Broker {
 #[inline]
 fn ticks(x: f64) -> i128 {
     i128::from(x as i64)
+}
+
+/// A fill's price: `raw` moved by `offset` against the trader. On a tick grid
+/// both are tick counts and the sum is checked against ±2^53 (NaN and one
+/// overflow counted beyond it); otherwise a float sum. Shared by the broker
+/// and the portfolio (design 0015, §5.2).
+#[inline]
+pub(crate) fn fill_price(raw: f64, offset: f64, ticked: bool, overflow: &mut Overflow, row: usize) -> f64 {
+    if ticked {
+        overflow.checked(raw as i64 as i128 + offset as i64 as i128, row)
+    } else {
+        raw + offset
+    }
+}
+
+/// 0014's commission rates: a fraction of the notional, an amount per unit
+/// and one per order.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Commission {
+    pub rate: f64,
+    pub unit: f64,
+    pub order: f64,
+}
+
+impl Commission {
+    /// The commission on `q` units (either sign) of point value `pv` filled at
+    /// `price` (a price, not ticks): `((|q| * pv) * price) * rate + |q| * unit
+    /// + order`, in that order of operations (the Python engine's).
+    #[inline]
+    pub(crate) fn on(&self, q: f64, pv: f64, price: f64) -> f64 {
+        let a = q.abs();
+        ((a * pv) * price) * self.rate + a * self.unit + self.order
+    }
+}
+
+/// The NaN-bar rule of the #14 broker: a bar with a NaN price is skipped (no
+/// fills, no decisions). The portfolio applies it to the open and the close.
+#[inline]
+pub(crate) fn any_nan(prices: &[f64]) -> bool {
+    prices.iter().any(|p| p.is_nan())
 }
 
 /// TradingView's broker emulator for one bar with an active stop and/or
@@ -146,9 +185,7 @@ impl Broker {
             size_value: p[2],
             pv: p[3],
             adv: p[5],
-            c_rate: p[6],
-            c_unit: p[7],
-            c_order: p[8],
+            comm: Commission { rate: p[6], unit: p[7], order: p[8] },
             stop_mode: mode(p[9], level_mode, "stop mode")?,
             target_mode: mode(p[10], level_mode, "target mode")?,
             frozen: p[11],
@@ -201,11 +238,7 @@ impl Broker {
 
     #[inline]
     fn fill_price(&self, raw: f64, offset: f64, overflow: &mut Overflow, row: usize) -> f64 {
-        if self.tick.is_some() {
-            overflow.checked(raw as i64 as i128 + offset as i64 as i128, row)
-        } else {
-            raw + offset
-        }
+        fill_price(raw, offset, self.tick.is_some(), overflow, row)
     }
 
     #[inline]
@@ -219,8 +252,7 @@ impl Broker {
 
     #[inline]
     fn comm(&self, q: f64, px: f64) -> f64 {
-        let a = q.abs();
-        ((a * self.pv) * self.price(px)) * self.c_rate + a * self.c_unit + self.c_order
+        self.comm.on(q, self.pv, self.price(px))
     }
 
     #[inline]
@@ -297,6 +329,27 @@ impl Broker {
         true
     }
 
+    /// Its position, cash, pending orders and brackets: everything a bar
+    /// changes but `out`, which each bar rewrites before reading it.
+    pub(crate) fn save(&self, w: &mut Writer) {
+        for v in [self.cash, self.qty, self.avg, self.entry_comm, self.pend, self.pend_limit, self.pend_stop,
+                  self.pend_target, self.stop, self.target] {
+            w.f64(v);
+        }
+        w.bool(self.pend_exit);
+        w.bool(self.pinned);
+    }
+
+    pub(crate) fn load(&mut self, r: &mut Reader) -> Result<(), SnapshotError> {
+        for v in [&mut self.cash, &mut self.qty, &mut self.avg, &mut self.entry_comm, &mut self.pend,
+                  &mut self.pend_limit, &mut self.pend_stop, &mut self.pend_target, &mut self.stop, &mut self.target] {
+            *v = r.f64()?;
+        }
+        self.pend_exit = r.bool()?;
+        self.pinned = r.bool()?;
+        Ok(())
+    }
+
     /// One bar without fixed-point overflow tracking (tests only).
     #[cfg(test)]
     pub fn step(&mut self, a: &[f64; N_ARGS]) {
@@ -309,7 +362,7 @@ impl Broker {
         let out = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target,
                    NAN, self.pend_limit, 0.0];
         self.out = out;
-        if o.is_nan() || h.is_nan() || l.is_nan() || c.is_nan() {
+        if any_nan(&[o, h, l, c]) {
             self.out[9] = if self.pend_exit { 1.0 } else { 0.0 };
             return;
         }

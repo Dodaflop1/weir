@@ -7,6 +7,8 @@ use crate::kernels::{BarsSince, BinOp, CumExt, CumSum, Ema, ExpStats, FFill, Fix
                      Retick, RollCount, RollExt, RollSum, RollVar, Stateful, TickScale, TimeEma, TimeExt, TimeSum,
                      TimeVar, Timed, UnOp, NAN};
 use crate::kernels::{binary, select, unary};
+use crate::portfolio::{self, Portfolio};
+use crate::snapshot::{Reader, SnapshotError, Writer};
 use crate::stream::run_row;
 
 /// The IR versions this engine reads. Versions 2 to 6 only add ops
@@ -17,9 +19,10 @@ use crate::stream::run_row;
 /// IR 6's panel programs (a `lanes 1` line and `cs_*` ops, design 0004) run
 /// on one instrument as a panel of one lane, and on many through the panel
 /// schedules in `panel.rs`. IR 8 is IR 7 plus `cs_account`, the account
-/// total of a panel strategy (design 0004, phase 5).
+/// total of a panel strategy (design 0004, phase 5). IR 9 is IR 8 plus
+/// `portfolio`, the portfolio broker (design 0015).
 pub(crate) const MIN_VERSION: u32 = 1;
-pub(crate) const MAX_VERSION: u32 = 8;
+pub(crate) const MAX_VERSION: u32 = 9;
 
 /// The first version with declaration lines (`input`, `output`, `signal`, `writer`, `derived`).
 pub(crate) const DECLS_VERSION: u32 = 7;
@@ -30,6 +33,9 @@ const CS_OPS: [&str; 9] =
 
 /// The first version with `cs_account` (design 0004, phase 5).
 pub(crate) const ACCOUNT_VERSION: u32 = 8;
+
+/// The first version with `portfolio` (design 0015).
+pub(crate) const PORTFOLIO_VERSION: u32 = 9;
 
 /// A parse error: the 1-based line it is on (0 when it is about the whole
 /// text) and a message. `unsupported` names a well-formed feature this engine
@@ -70,15 +76,30 @@ pub(crate) enum Op {
     /// A cross-sectional op (design 0004): one value per lane from every
     /// present lane's value at the same row.
     Cs(Cs),
+    /// The portfolio broker (design 0015): a cross-lane node with one shared
+    /// account, `portfolio::N_OUT` outputs per lane, like a scan.
+    Portfolio(Box<Portfolio>),
 }
 
 impl Op {
     /// Values produced per tick. A node with k > 1 is followed by k-1 `Slot`s.
-    fn n_outputs(&self) -> usize {
+    pub(crate) fn n_outputs(&self) -> usize {
         match self {
             Op::Scan(s) => s.k,
             Op::Broker(_) => broker::N_OUT,
+            Op::Portfolio(_) => portfolio::N_OUT,
             _ => 1,
+        }
+    }
+}
+
+/// Give every portfolio among `ops` its one lane, for a panel program run on
+/// one instrument (always present). Allocates; streams and backtests call it
+/// once, before their first row.
+pub(crate) fn one_lane(ops: &mut [Op]) {
+    for op in ops {
+        if let Op::Portfolio(p) = op {
+            p.add_lanes(1);
         }
     }
 }
@@ -126,7 +147,8 @@ fn pure_body(ops: &[Op], k: usize) -> Option<Vec<Ins>> {
             Op::Un(u, a) => Ins::Un(u, d, a),
             Op::Bin(b, x, y) => Ins::Bin(b, d, x, y),
             Op::Where(c, x, y) => Ins::Where(d, c, x, y),
-            Op::St(..) | Op::Fixed(..) | Op::Tw(..) | Op::Scan(_) | Op::Slot(_) | Op::Broker(_) | Op::Cs(_) => {
+            Op::St(..) | Op::Fixed(..) | Op::Tw(..) | Op::Scan(_) | Op::Slot(_) | Op::Broker(_) | Op::Cs(_)
+            | Op::Portfolio(_) => {
                 return None
             }
         });
@@ -149,6 +171,18 @@ impl Scan {
             *s = self.vals[y];
         }
         self.out.copy_from_slice(&self.state);
+    }
+
+    /// Its state variables, then its body's kernels. `out`, `buf` and the
+    /// body's node values are rewritten by every tick before they are read.
+    fn save(&self, w: &mut Writer) {
+        w.f64s(&self.state);
+        save_ops(&self.ops, w);
+    }
+
+    fn load(&mut self, r: &mut Reader) -> Result<(), SnapshotError> {
+        r.f64s_into(&mut self.state)?;
+        load_ops(&mut self.ops, r)
     }
 
     /// The column schedule: `len` ticks, capture m of tick r at `caps[m][r]`,
@@ -226,6 +260,61 @@ pub(crate) fn reserve_time_windows(ops: &mut [Op], n: usize) {
             _ => {}
         }
     }
+}
+
+/// The snapshot tag of a node: which kernel's state follows it (0: none).
+/// `load_ops` refuses a node whose tag differs from the program's.
+fn tag(op: &Op) -> u8 {
+    match op {
+        Op::St(k, _) => k.tag(),
+        Op::Fixed(k, ..) => k.tag(),
+        Op::Tw(k, ..) => k.tag(),
+        Op::Scan(_) => 40,
+        Op::Broker(_) => 41,
+        Op::Cs(c) if matches!(c.op, CsOp::Account { .. }) => 42,
+        Op::Portfolio(_) => 43,
+        Op::Input(_) | Op::Const(_) | Op::Un(..) | Op::Bin(..) | Op::Where(..) | Op::Slot(_) | Op::Cs(_) => 0,
+    }
+}
+
+/// Every node's state, in order: its tag, then what its kernel's `save`
+/// writes (scan bodies recursively). Node values aren't saved: every tick
+/// computes each node before any node reads it.
+pub(crate) fn save_ops(ops: &[Op], w: &mut Writer) {
+    for op in ops {
+        w.u8(tag(op));
+        match op {
+            Op::St(k, _) => k.save(w),
+            Op::Fixed(k, ..) => k.save(w),
+            Op::Tw(k, ..) => k.save(w),
+            Op::Scan(sc) => sc.save(w),
+            Op::Broker(b) => b.save(w),
+            Op::Cs(c) if matches!(c.op, CsOp::Account { .. }) => w.f64(c.held),
+            // on one instrument, its one lane; in a panel, each lane's copy is
+            // never stepped (0 lanes): the panel's portfolio follows the lanes
+            Op::Portfolio(p) => p.save(w),
+            _ => {}
+        }
+    }
+}
+
+/// Load what `save_ops` wrote into `ops`, a fresh copy of the same program's nodes.
+pub(crate) fn load_ops(ops: &mut [Op], r: &mut Reader) -> Result<(), SnapshotError> {
+    for op in ops {
+        let found = r.u8()?;
+        r.check(found == tag(op), "a node's kernel differs from the program's")?;
+        match op {
+            Op::St(k, _) => k.load(r)?,
+            Op::Fixed(k, ..) => k.load(r)?,
+            Op::Tw(k, ..) => k.load(r)?,
+            Op::Scan(sc) => sc.load(r)?,
+            Op::Broker(b) => b.load(r)?,
+            Op::Cs(c) if matches!(c.op, CsOp::Account { .. }) => c.held = r.f64()?,
+            Op::Portfolio(p) => p.load(r)?,
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// One `input <i> <name> <unit> [time] [tick=p/q]` line of IR 7.
@@ -359,6 +448,19 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize) -> Res
                 return Err(perr(ln, format!("`{head}` inside a scan body: a scan steps per lane (W0306)")));
             }
             ops.push(make_cs(head, &args, &params, &ops, ln)?);
+            continue;
+        }
+        if head == "portfolio" {
+            if depth > 0 {
+                return Err(perr(ln, "`portfolio` inside a scan body: a scan steps per lane"));
+            }
+            let p = Portfolio::new(&args, &params).map_err(|e| perr(ln, e))?;
+            // the lot slot (arg 5): lots arrive in phase 3 of design 0015
+            if !matches!(ops[p.args[5]], Op::Const(c) if c.is_nan()) {
+                return Err(perr(ln, "`portfolio`: lots (arg 5) arrive in phase 3 of design 0015; \
+                                     the slot must be a constant NaN"));
+            }
+            ops.push(Op::Portfolio(Box::new(p)));
             continue;
         }
         let op = match head {
@@ -850,6 +952,14 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
     if version < ACCOUNT_VERSION && ops.iter().any(|op| matches!(op, Op::Cs(c) if matches!(c.op, CsOp::Account { .. }))) {
         return Err(perr(0, format!("`cs_account` needs IR {ACCOUNT_VERSION} or later (this file is IR {version})")));
     }
+    if ops.iter().any(|op| matches!(op, Op::Portfolio(_))) {
+        if version < PORTFOLIO_VERSION {
+            return Err(perr(0, format!("`portfolio` needs IR {PORTFOLIO_VERSION} or later (this file is IR {version})")));
+        }
+        if lanes_line.is_none() {
+            return Err(perr(0, "a program with `portfolio` needs a `lanes 1` line after `inputs`"));
+        }
+    }
     let mut last_use = vec![0usize; ops.len()];
     for (i, op) in ops.iter().enumerate() {
         for a in args_of(op) {
@@ -872,6 +982,7 @@ pub(crate) fn args_of(op: &Op) -> Vec<usize> {
         Op::Scan(s) => s.caps.clone(),
         Op::Broker(b) => b.args.to_vec(),
         Op::Cs(c) => c.args.to_vec(),
+        Op::Portfolio(p) => p.args.to_vec(),
     }
 }
 

@@ -1,6 +1,6 @@
 //! The fixed programs the `update` and `panel_update` targets drive: golden
 //! files of every op family (windows, scans, time windows, conditions, fixed
-//! point, strategies, `cs_*` ops and a panel strategy).
+//! point, strategies, `cs_*` ops, a panel strategy and a portfolio).
 
 use weir_signals::Program;
 
@@ -10,9 +10,9 @@ macro_rules! golden {
     };
 }
 
-const TEXTS: [&str; 13] = golden![
+const TEXTS: [&str; 14] = golden![
     "v1_windows", "v2_scan", "v3_time_windows", "v4_conditions", "v5_fixed_point", "v6_panel", "v7_fixed_point",
-    "v7_mean_rev", "v7_scan", "v7_strategy", "v7_panel_cs", "v7_panel_ticked", "v8_panel_strategy",
+    "v7_mean_rev", "v7_scan", "v7_strategy", "v7_panel_cs", "v7_panel_ticked", "v8_panel_strategy", "v9_portfolio",
 ];
 
 pub fn programs() -> &'static [Program] {
