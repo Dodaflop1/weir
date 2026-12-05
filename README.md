@@ -362,7 +362,7 @@ repos:
 | Several outputs | `return {"z": z, "entry": z < -2}`: `backtest` returns a DataFrame and `update` a dict; work shared between outputs is computed once. Annotate with `-> {"z": Ratio, "entry": Bool}` to have the units checked |
 | Portfolios | `@portfolio(capital=, costs=, fills=, long_only=, max_gross=, cash_buffer=, borrow_pct=)` returning `Weights(w, rebalance=)`; a `PortfolioResult` (see [Portfolios](#portfolios-target-weights-and-shared-cash)) |
 | Strategies | `@strategy` returning `Orders(entry=, entry_type=limit(price), exit=, exit_on_close=, stop=, target=, breakeven=, when_in_position=, frozen=)`; sizing `units`, `contracts`, `notional`, `percent_of_equity`, `risk`; `Costs(...)`; `from_entry(r)`; `sleeves=n` for many instruments (see below) |
-| Evaluation (may look ahead) | `weir.research.forward_returns`, `weir.research.information_coefficient`, `weir.research.stats`, `weir.research.random_entry_control` (does a strategy's timing beat random entries with the same exits and costs?) |
+| Evaluation (may look ahead) | `weir.research.forward_returns`, `weir.research.information_coefficient`, `weir.research.stats`, `weir.research.random_entry_control` (does a strategy's timing beat random entries with the same exits and costs?); overfitting statistics on a returns matrix: `deflated_sharpe`, `effective_trials`, `pbo`, `walk_forward`, `random_settings`, `ic_series` (see [Research](#research-is-the-best-setting-luck)) |
 
 ### Input data: pandas, Polars, Arrow
 
@@ -636,6 +636,31 @@ step.expected_fills             # what the backtest filled on this bar
 - **Two engines, one result.** The broker runs in Rust (about 20× faster than the Python reference: 200k bars in 0.07 s) and matches the Python reference bit for bit on random strategies, including ones driven by randomly generated programs.
 - **Live replays the backtest.** An independent matcher, written straight from TradingView's rules, executes the live intents bar by bar and must reproduce the backtest's trade list exactly.
 
+## Research: is the best setting luck?
+
+Every published default (an EMA length, an ATR multiple) was chosen from many tries, and the best of many backtests is biased upward. A 95% interval that excludes zero means much less after 390 settings were tried. `weir.research` has the standard corrections. They work on a plain **returns matrix**: one row per period, one column per setting, from any search, including one run in pandas.
+
+```python
+from weir.research import deflated_sharpe, pbo, walk_forward, random_settings, uniform, integers
+
+space = {"key": uniform(0.5, 4.0), "atr_period": integers(5, 30)}
+settings = random_settings(space, n=2_000, seed=1)   # a DataFrame; the same seed gives the same table
+# ... run each setting; returns = DataFrame of daily returns, one column per setting
+
+d = deflated_sharpe(returns)      # d["dsr"], d["dsr_eff"], d["p_max"], d["n"], d["n_eff"], d["best"]
+p = pbo(returns)                  # p["pbo"], p["degradation"], p["p_oos_loss"]
+w = walk_forward(returns, train="365D", test="90D")   # w["returns"], w["windows"], w["stats"]
+```
+
+- **`deflated_sharpe`**: the deflated Sharpe ratio of the best setting (Bailey and López de Prado 2014, as published). It is the probability that the best Sharpe ratio beats the maximum expected from N settings with no edge. It is conservative: on simulated settings with no edge, it exceeds 0.95 at most about 5% of the time, and often never. It also returns `p_max`, a max-statistic p-value (White's reality check, Gaussian-multiplier form): the probability that the best of these settings would do this well if none had an edge. `p_max` is computed from the settings' own correlations, and it rejects at its stated rate whether the settings are independent, nearly identical or in clusters. `n_eff` is the effective number of independent tries, and `dsr_eff` the DSR at that count. Pass `block=` for serially correlated returns: `p_max` then reads the dependence, and `dsr_serial` is the DSR with its error widened to match (`dsr` itself stays the published formula). It refuses fewer than 30 periods.
+- **`pbo`**: the probability of backtest overfitting by combinatorially symmetric cross-validation (Bailey et al. 2017). It cuts the periods into 16 blocks and tries all 12,870 ways of choosing half of them as the in-sample set. **It measures whether selection generalises, not significance:** if every setting rode the same lucky path, PBO is low with no edge at all.
+- **`walk_forward`**: picks the setting with the best Sharpe in each training window (anchored, or `anchored=False` for rolling) and splices the picks' own returns over the following test windows. Ties go to the first setting. `min_trades=` with `trades=` excludes settings that barely traded, and `switch_cost=` charges each change of pick. The selection reads the training rows only, which a property test checks.
+- **Identical columns count once** everywhere, and flat columns (never traded) not at all. Sharpe ratios inside these functions are per period, not annualised. Everything is deterministic for a given `seed`.
+- **Fast enough for large searches:** 20,000 settings × 10 years of business days take 4.2 s for `deflated_sharpe` (10,000 draws) and 4.0 s for `pbo` (4 vCPUs).
+- **For signals,** `ic_series(fwd)` turns a panel signal into its cross-sectional IC per timestamp, a series the statistics treat like returns.
+
+These numbers are **not** in `stats()`, whose Sharpe ratio and interval are unadjusted for selection. Running the sweep itself (`weir.sweep`) is the next phase of [design 0017](docs/design/0017-parameter-sweeps.md); the calibration and timings are in its [§12](docs/design/0017-parameter-sweeps.md#12-phase-1-as-built).
+
 ## Running a signal from Rust
 
 A production system written in Rust (or C, C++ or Java through the C ABI) can run a signal with no Python in the process. Compile and check it in Python, then save it:
@@ -710,9 +735,11 @@ Weir 0.4 is a working core, not a finished product. The priorities below come fr
 - [x] **Higher timeframes, phase 1** ([design 0018](docs/design/0018-timeframes.md)): `timeframe("1D", bar="15min")`, completed and `so_far` bars, indicators on the daily clock, for the 24/7 UTC calendar on the Python engine (see [Higher timeframes](#higher-timeframes)).
 - [x] **Two exits in one bar, phase 1** ([design 0016](docs/design/0016-two-exits-per-bar.md)): stop-and-reverse strategies with `exit_on_close=` and with sleeves (delistings), on the Python engine (see [Strategies](#strategies-orders-fills-and-costs)).
 - [x] **A delisting always closes the position** (LUC-64): with sleeves, a position open on an instrument's delisting bar is closed at its close even when the strategy's `exit_on_close` is NaN there (it used to stay open); the same for a portfolio's `Weights(delist=...)`. Programs saved before keep their meaning. **Upgrading a live strategy:** a sleeve strategy with `exit_on_close`, or a portfolio with `delist=`, recompiled from source has a new program fingerprint, so `weir.load_state` refuses a snapshot saved before the upgrade (`WrongProgramError`; Rust's `Stream::restore` refuses it the same way): restart it by replaying its history instead (`live.warmup(log)` for a strategy).
+- [x] **Overfitting statistics**, phase 1 of [design 0017](docs/design/0017-parameter-sweeps.md): `deflated_sharpe` (with the max-statistic p-value and the effective number of trials), `pbo`, `walk_forward`, `random_settings` and `ic_series` in `weir.research`, on a returns matrix from any search (see [Research](#research-is-the-best-setting-luck)).
 
 **Later**
 - [ ] **Higher timeframes'** later phases ([design 0018](docs/design/0018-timeframes.md)): exchange calendars and time zones, the Rust engine and saved programs, `fresh` for panels, and the validation in the TradingView study.
+- [ ] **Parameter sweeps** ([design 0017](docs/design/0017-parameter-sweeps.md), phases 2–6): `weir.sweep` runs thousands of settings across worker processes, with each row bit for bit its setting run alone, and the statistics above as methods.
 - [ ] The **portfolio broker's** later phases ([design 0015](docs/design/0015-portfolio-broker.md)): the Rust engine, lots and minimum orders, live portfolios.
 - [ ] **Two exits in one bar** in Rust and the IR, and the reversing case-study strategies on the panel ([design 0016](docs/design/0016-two-exits-per-bar.md), phases 2–3).
 - [ ] **JIT compilation** with Cranelift ([#1](https://github.com/Dodaflop1/weir/issues/1)): backtests are already ~1.5× pandas and live updates ~30 ns, so speed is the least-felt limitation.

@@ -1,0 +1,770 @@
+"""Overfitting statistics on a returns matrix (design 0017, phase 1).
+
+Every function here takes per-period returns as a matrix, one row per period
+and one column per parameter setting (a pandas DataFrame or a 2-D array), so
+it applies to any search, including one run in pandas. They are re-exported
+from :mod:`weir.research`.
+
+Conventions shared by every function:
+
+- **Sharpe ratios are per period** (mean / sd with ``ddof=1``), not annualised,
+  unless a column says ``annualised``.
+- **NaN is a zero return** (no position), after dropping the rows that are
+  NaN in every column (the first row of a ``pct_change``).
+- **Identical columns count once.** Settings that trade identically are one
+  trial, whatever their parameters; the first in the table represents them.
+- **Flat columns** (zero variance: a setting that never trades) have no Sharpe
+  ratio and are left out of N and V.
+- **Deterministic:** the multiplier draws come from ``numpy.random.default_rng(seed)``
+  in fixed chunks, so a given seed gives the same draws on every run.
+"""
+
+from __future__ import annotations
+
+import itertools
+import math
+import warnings
+from statistics import NormalDist
+
+import numpy as np
+
+__all__ = [
+    "choice",
+    "deflated_sharpe",
+    "effective_trials",
+    "ic_series",
+    "integers",
+    "loguniform",
+    "pbo",
+    "random_settings",
+    "uniform",
+    "walk_forward",
+]
+
+_N = NormalDist()
+_EULER = 0.5772156649015329
+_CHUNK = 500  # multiplier draws per matrix product (fixed: the draws depend on it)
+
+
+# --------------------------------------------------------------------------- inputs
+
+
+def _matrix(returns, *, mask: bool = False):
+    """(R, labels, index): R is T x N float64, NaN read as 0. With ``mask``,
+    also the rows of the input that were kept. R keeps the input's memory
+    layout: converting a large matrix between layouts costs more than the
+    statistics."""
+    import pandas as pd
+
+    if isinstance(returns, pd.Series):
+        returns = returns.to_frame()
+    if isinstance(returns, pd.DataFrame):
+        labels, index = list(returns.columns), returns.index
+        R = np.array(returns.to_numpy(dtype=np.float64), dtype=np.float64, order="K", copy=True)
+    else:
+        R = np.array(returns, dtype=np.float64, order="K", copy=True)
+        if R.ndim == 1:
+            R = R[:, None]
+        labels, index = list(range(R.shape[1])), pd.RangeIndex(R.shape[0])
+    if R.ndim != 2:
+        raise ValueError("returns must be a matrix: one row per period, one column per setting")
+    nan = np.isnan(R)
+    keep = ~nan.all(axis=1)
+    if not keep.all():
+        R, index, nan = R[keep], index[keep], nan[keep]
+    R[nan] = 0.0
+    if not np.isfinite(R).all():
+        raise ValueError("returns contain infinite values")
+    R += 0.0  # -0.0 -> 0.0, so equal columns have equal bits
+    if mask:
+        return R, labels, index, keep
+    return R, labels, index
+
+
+def _fingerprints(R) -> np.ndarray:
+    """One uint64 per column from its exact bits (a weighted sum mod 2**64,
+    so equal columns always get equal fingerprints, whatever the layout)."""
+    T = R.shape[0]
+    w = (np.arange(T, dtype=np.uint64) * np.uint64(0x9E3779B97F4A7C15)) | np.uint64(1)
+    bits = R.view(np.uint64)
+    out = np.zeros(R.shape[1], dtype=np.uint64)
+    step = max(1, (1 << 22) // max(1, R.shape[1]))
+    with np.errstate(over="ignore"):
+        for a in range(0, T, step):
+            out += (bits[a:a + step] * w[a:a + step, None]).sum(axis=0, dtype=np.uint64)
+    return out
+
+
+def _moments(R) -> tuple[np.ndarray, np.ndarray]:
+    """Each column's mean and sd (``ddof=1``), two passes, in row chunks so a
+    large matrix is never copied whole."""
+    T, N = R.shape
+    mean = R.mean(axis=0)
+    ss = np.zeros(N)
+    step = max(1, (1 << 20) // max(1, N))
+    for a in range(0, T, step):
+        d = R[a:a + step] - mean
+        ss += np.einsum("ij,ij->j", d, d)
+    sd = np.sqrt(ss / (T - 1)) if T > 1 else np.zeros(N)
+    sd[sd <= 1e-12 * np.abs(mean)] = 0.0  # a constant column's rounding noise is not variance
+    return mean, sd
+
+
+def _distinct(R, sd=None) -> np.ndarray:
+    """Positions of the distinct, non-flat columns, first occurrence first."""
+    if sd is None:
+        sd = _moments(R)[1]
+    fp = _fingerprints(R)
+    seen: dict[int, list[int]] = {}
+    out = []
+    for j in np.flatnonzero(sd > 0).tolist():
+        group = seen.setdefault(int(fp[j]), [])
+        if any(np.array_equal(R[:, i], R[:, j]) for i in group):
+            continue  # a true duplicate; a fingerprint collision alone never merges
+        group.append(j)
+        out.append(j)
+    return np.asarray(out, dtype=np.int64)
+
+
+def _sharpe(R, moments=None) -> np.ndarray:
+    """Per-period Sharpe ratio of each column (ddof=1); NaN when flat."""
+    mean, sd = _moments(R) if moments is None else moments
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(sd > 0, mean / sd, np.nan)
+
+
+def _prepare(returns):
+    """The matrix, its labels, and the distinct non-flat columns with their moments."""
+    R, labels, _ = _matrix(returns)
+    mean, sd = _moments(R)
+    cols = _distinct(R, sd)
+    if len(cols) == R.shape[1]:
+        X = R  # nothing to drop: no copy
+    else:
+        X, mean, sd = R[:, cols], mean[cols], sd[cols]
+    return X, labels, cols, (mean, sd)
+
+
+# ------------------------------------------------------------------- D7: DSR
+
+
+def _psr(sr: float, sr_star: float, T: int, skew: float, kurt: float, lrv: float = 1.0) -> float:
+    """Probabilistic Sharpe ratio (Bailey and López de Prado 2012/2014).
+
+    ``sr`` and ``sr_star`` are per-period Sharpe ratios; ``kurt`` is the
+    kurtosis, not the excess (3 for a normal distribution). ``lrv`` scales
+    the variance of the estimate for serial dependence (1: i.i.d., as published)."""
+    den = (1.0 - skew * sr + (kurt - 1.0) / 4.0 * sr * sr) * lrv
+    if not den > 0 or T < 2:
+        return math.nan
+    return _N.cdf((sr - sr_star) * math.sqrt(T - 1) / math.sqrt(den))
+
+
+def _lrv_ratio(r, block: int) -> float:
+    """The long-run variance of a mean over its i.i.d. variance, estimated
+    from sums over non-overlapping blocks of ``block`` periods (1 at block=1).
+
+    It is the variance of the multiplier statistic of §4.3 for this column,
+    relative to 1/T, so DSR and the max-statistic test read serial dependence
+    from the same blocks."""
+    if block <= 1:
+        return 1.0
+    z = (r - r.mean()) / r.std(ddof=1)
+    sums = np.add.reduceat(z, np.arange(0, len(z), block))
+    return float(np.sum(sums * sums) / (len(z) - 1))
+
+
+def _expected_max(n: float) -> float:
+    """e(N): the expected maximum of N independent standard normals, as
+    approximated in Bailey and López de Prado (2014). 0 for N <= 1."""
+    if n <= 1:
+        return 0.0
+    return (1 - _EULER) * _N.inv_cdf(1 - 1 / n) + _EULER * _N.inv_cdf(1 - 1 / (n * math.e))
+
+
+def _skew_kurt(r) -> tuple[float, float]:
+    """Skewness and kurtosis (not excess) from population moments."""
+    d = r - r.mean()
+    m2 = float(np.mean(d * d))
+    if not m2 > 0:
+        return math.nan, math.nan
+    return float(np.mean(d ** 3) / m2 ** 1.5), float(np.mean(d ** 4) / m2 ** 2)
+
+
+# ---------------------------------------------------------- D8/D9: draws
+
+
+def _multiplier_sums(R, *, draws: int, block: int, seed: int, moments=None):
+    """Chunks of sum_t g_t Z_tn / sqrt(T (T - 1)): one row per draw, one column per setting.
+
+    Z is each column's returns minus its mean, over its sd: the null (every
+    true Sharpe ratio zero) with the columns' correlations kept, so each
+    column has variance 1/T and the columns have the settings' correlations.
+    The multipliers g are standard normal, equal within blocks of ``block``
+    periods and independent between them, so serial dependence inside a
+    block is kept too. No N x N matrix is formed."""
+    T, N = R.shape
+    if block < 1:
+        raise ValueError("block must be at least 1")
+    if T < 2:
+        raise ValueError("need at least two periods")
+    mean, sd = _moments(R) if moments is None else moments
+    scale = 1.0 / (sd * math.sqrt(T * (T - 1)))
+    Z = np.empty(R.shape, dtype=np.float32)  # float32: the draws' noise dwarfs its rounding
+    step = max(1, (1 << 20) // max(1, N))
+    for a in range(0, T, step):
+        Z[a:a + step] = (R[a:a + step] - mean) * scale
+    if block > 1:
+        Z = np.add.reduceat(Z, np.arange(0, T, block), axis=0)  # block sums: one multiplier each
+    rng = np.random.default_rng(seed)
+    for start in range(0, draws, _CHUNK):
+        g = rng.standard_normal((min(_CHUNK, draws - start), Z.shape[0]), dtype=np.float32)
+        yield g @ Z
+
+
+def _null_maxima(R, *, draws: int, block: int, seed: int, moments=None) -> np.ndarray:
+    """M_b = max_n of the multiplier sums, b = 1 .. draws (design 0017 §4.3)."""
+    if draws < 1:
+        raise ValueError("draws must be at least 1")
+    return np.concatenate([Y.max(axis=1) for Y in
+                           _multiplier_sums(R, draws=draws, block=block, seed=seed, moments=moments)]).astype(np.float64)
+
+
+def _solve_n_eff(target: float, sd_sr: float, n: int) -> float:
+    """N_eff: sqrt(V) * e(N_eff) = target on [2, n]; 1 below e(2), n above e(n)."""
+    if n < 2 or not sd_sr > 0:
+        return float(n)
+    lo, hi = 2.0, float(n)
+    if target <= sd_sr * _expected_max(lo):
+        return 1.0
+    if target >= sd_sr * _expected_max(hi):
+        return hi
+    for _ in range(200):
+        mid = math.sqrt(lo * hi)
+        if sd_sr * _expected_max(mid) < target:
+            lo = mid
+        else:
+            hi = mid
+        if hi / lo < 1 + 1e-12:
+            break
+    return math.sqrt(lo * hi)
+
+
+MIN_PERIODS = 30
+
+
+def _check_length(T: int) -> None:
+    if T < MIN_PERIODS:
+        raise ValueError(f"{T} periods are too few: deflated_sharpe and effective_trials need at least "
+                         f"{MIN_PERIODS} (the Sharpe ratios' moments would be noise)")
+
+
+def effective_trials(returns, *, draws: int = 10_000, block: int = 1, seed: int = 0) -> dict:
+    """The effective number of independent trials (design 0017 D8).
+
+    N_eff is the number of independent trials whose expected maximum Sharpe
+    ratio, scaled by the observed spread of the settings' Sharpe ratios
+    (sqrt(V)), equals the expected maximum of *these* settings' Sharpe
+    ratios when none has an edge. That expectation is estimated from the
+    settings' own return correlations with Gaussian multiplier draws (fixed
+    ``seed``: deterministic). ``block`` > 1 keeps serial dependence within
+    blocks of that many periods.
+
+    N_eff reads low and moves a lot: e(N) grows slowly, so a 1% change in
+    the expected maximum moves N_eff by about 7% at N = 100. On 100
+    independent settings with no edge its median is about 80 (e(N)
+    overstates the exact expected maximum by 0.9%, and the sample V runs
+    about 5% above the null's), with a quartile range of about 70 to 96;
+    on 10 clusters of 10 nearly identical settings, about 12 (design 0017 §12).
+
+    Returns ``n_eff``, ``n`` (distinct non-flat settings), ``expected_max``
+    (per-period Sharpe) and ``draws`` (the null's maxima, one per draw).
+    """
+    X, _, cols, mom = _prepare(returns)
+    _check_length(X.shape[0])
+    if len(cols) == 0:
+        raise ValueError("every setting is flat: no Sharpe ratio to compare")
+    M = _null_maxima(X, draws=draws, block=block, seed=seed, moments=mom)
+    sr = _sharpe(X, mom)
+    sd_sr = float(np.std(sr, ddof=1)) if len(sr) > 1 else 0.0
+    em = float(M.mean())
+    return {"n_eff": _solve_n_eff(em, sd_sr, len(cols)), "n": len(cols),
+            "expected_max": em, "draws": M}
+
+
+def deflated_sharpe(returns, *, draws: int = 10_000, block: int = 1, seed: int = 0) -> dict:
+    """The deflated Sharpe ratio of the best setting (Bailey and López de Prado 2014),
+    with the effective number of trials and the max-statistic p-value (design 0017 D7–D9).
+
+    ``returns``: per-period returns, one column per setting (settings with
+    identical columns are counted once, flat ones not at all).
+
+    - ``dsr``: PSR of the best setting against SR0 = sqrt(V) * e(N), N the
+      distinct settings and V the sample variance of their Sharpe ratios, as
+      published. Conservative: on settings with no edge it is above 0.95 at
+      most about 5% of the time, often far less.
+    - ``dsr_eff``: the same against the expected maximum under the null from
+      the multiplier draws (the formula at N = ``n_eff``).
+    - ``p_max``: the probability that the best Sharpe ratio among these
+      settings, none having an edge, reaches the observed best (White's 2000
+      reality check, Gaussian-multiplier form). Reads at its stated rate.
+
+    Also: ``dsr_serial`` (below), ``sr0``, ``n``, ``n_eff``, ``expected_max``, ``best`` (the column
+    label; ties go to the first in the table), ``sharpe_best`` (per period),
+    ``skew``, ``kurtosis`` (not excess), ``T``, ``V`` and ``draws``.
+
+    ``block`` (default 1: i.i.d. periods) is for serially dependent returns:
+    the multipliers are drawn per block of that many periods, so ``p_max``,
+    ``n_eff`` and ``dsr_eff``'s benchmark read the dependence. ``dsr`` and
+    ``dsr_eff`` stay the published PSR, which assumes i.i.d. periods.
+    ``dsr_serial`` is ``dsr`` with PSR's variance multiplied by the best
+    setting's long-run variance ratio, estimated from the same blocks (Lo
+    2002); it equals ``dsr`` at ``block=1`` (design 0017 §12).
+
+    Needs at least 30 periods: below that, the moments PSR reads are noise.
+    """
+    X, labels, cols, mom = _prepare(returns)
+    T = X.shape[0]
+    _check_length(T)
+    if len(cols) == 0:
+        raise ValueError("every setting is flat: no Sharpe ratio to compare")
+    sr = _sharpe(X, mom)
+    i = int(np.argmax(sr))  # first of ties, in table order
+    best = float(sr[i])
+    skew, kurt = _skew_kurt(X[:, i])
+    n = len(cols)
+    V = float(np.var(sr, ddof=1)) if n > 1 else 0.0
+    sr0 = math.sqrt(V) * _expected_max(n)
+    M = _null_maxima(X, draws=draws, block=block, seed=seed, moments=mom)
+    em = float(M.mean())
+    return {
+        "dsr": _psr(best, sr0, T, skew, kurt), "sr0": sr0, "n": int(n),
+        "n_eff": _solve_n_eff(em, math.sqrt(V), n), "dsr_eff": _psr(best, em, T, skew, kurt),
+        "dsr_serial": _psr(best, sr0, T, skew, kurt, _lrv_ratio(X[:, i], block)),
+        "expected_max": em, "p_max": float((1 + np.count_nonzero(M >= best)) / (len(M) + 1)),
+        "best": labels[int(cols[i])], "sharpe_best": best, "skew": skew, "kurtosis": kurt,
+        "T": int(T), "V": V, "draws": M,
+    }
+
+
+# ------------------------------------------------------------------- D10: PBO
+
+
+def _split_stats(C, s1, s2, cnt, metric):
+    """Per split (rows of C) and setting: the metric over the blocks C selects."""
+    n = (C @ cnt)[:, None]
+    mean = C @ s1
+    mean /= n
+    if metric == "mean":
+        return mean
+    var = C @ s2
+    var -= n * mean * mean
+    var /= n - 1
+    flat = ~(var > 1e-300)
+    np.maximum(var, 1e-300, out=var)
+    np.sqrt(var, out=var)
+    mean /= var
+    mean[flat] = 0.0  # a half with no variance (no trades in it) has a Sharpe ratio of 0, not NaN
+    return mean
+
+
+def _rank_winner(ins, oos, N):
+    """Per split: the in-sample winner (first of ties), its logit, and its metric in and out."""
+    star = np.argmax(ins, axis=1)
+    rows = np.arange(len(ins))
+    x = oos[rows, star]
+    below = np.count_nonzero(oos < x[:, None], axis=1)
+    equal = np.count_nonzero(oos == x[:, None], axis=1)
+    w = (below + (equal + 1) / 2.0) / (N + 1)
+    return np.log(w / (1 - w)), ins[rows, star], x
+
+
+def pbo(returns, *, blocks: int = 16, metric: str = "sharpe") -> dict:
+    """The probability of backtest overfitting by combinatorially symmetric
+    cross-validation (Bailey, Borwein, López de Prado and Zhu 2017; design 0017 D10).
+
+    The periods are cut into ``blocks`` contiguous blocks (``np.array_split``'s
+    rule). For every way of choosing half of them as the in-sample set, the
+    setting with the best in-sample ``metric`` ("sharpe" or "mean"; ties to the
+    first in the table) is ranked among all settings out of sample
+    (1 = worst, ties averaged), giving a relative rank w and its logit.
+
+    Returns ``pbo`` (the share of splits whose in-sample winner is at or below
+    the median out of sample), ``logits``, ``degradation`` (slope and intercept
+    of the winner's out-of-sample metric on its in-sample one), ``p_oos_loss``
+    (the share of splits where the winner loses out of sample), ``is_metric``
+    and ``oos_metric`` (the winner's, per split), ``n`` and ``splits``.
+
+    **A measure of whether selection generalises, not a significance test.**
+    If every setting shared one lucky path, the in-sample winner stays near
+    the top out of sample and PBO is low with no edge at all; use
+    ``deflated_sharpe``'s ``p_max`` for "is the best setting luck?". CSCV is
+    not causal by design: a split may train on blocks after its test blocks.
+    """
+    if metric not in ("sharpe", "mean"):
+        raise ValueError(f"metric must be 'sharpe' or 'mean', not {metric!r}")
+    if blocks < 2 or blocks % 2:
+        raise ValueError("blocks must be an even number, at least 2")
+    X, _, cols, _ = _prepare(returns)
+    T = X.shape[0]
+    if T < 2 * blocks:
+        raise ValueError(f"{T} periods are too few for {blocks} blocks (need at least 2 per block)")
+    N = len(cols)
+    if N < 2:
+        raise ValueError("PBO needs at least two distinct, non-flat settings")
+    parts = np.array_split(np.arange(T), blocks)
+    s1 = np.stack([X[p[0]:p[-1] + 1].sum(axis=0) for p in parts])
+    s2 = np.stack([np.einsum("ij,ij->j", X[p[0]:p[-1] + 1], X[p[0]:p[-1] + 1]) for p in parts])
+    cnt = np.array([len(p) for p in parts], dtype=np.float64)
+    combos = list(itertools.combinations(range(blocks), blocks // 2))
+    S = len(combos)
+    Call = np.zeros((S, blocks))
+    for k, c in enumerate(combos):
+        Call[k, list(c)] = 1.0
+    # Every split's complement is another split: one half-sample's statistics
+    # serve as one split's in-sample set and its mirror's out-of-sample set.
+    where = {c: k for k, c in enumerate(combos)}
+    full = frozenset(range(blocks))
+    first = [k for k, c in enumerate(combos) if k < where[tuple(sorted(full - set(c)))]]
+    mirror = [where[tuple(sorted(full - set(combos[k])))] for k in first]
+    logits = np.empty(S)
+    is_best = np.empty(S)
+    oos_best = np.empty(S)
+    step = max(1, min(1000, (1 << 21) // N))
+    for a in range(0, len(first), step):
+        P, Q = first[a:a + step], mirror[a:a + step]
+        A = _split_stats(Call[P], s1, s2, cnt, metric)
+        B = _split_stats(Call[Q], s1, s2, cnt, metric)
+        logits[P], is_best[P], oos_best[P] = _rank_winner(A, B, N)
+        logits[Q], is_best[Q], oos_best[Q] = _rank_winner(B, A, N)
+    if np.ptp(is_best) > 0:
+        slope, intercept = np.polyfit(is_best, oos_best, 1)
+    else:
+        slope, intercept = math.nan, float(oos_best.mean())
+    return {"pbo": float(np.mean(logits <= 0)), "logits": logits,
+            "degradation": {"slope": float(slope), "intercept": float(intercept)},
+            "p_oos_loss": float(np.mean(oos_best < 0)), "is_metric": is_best, "oos_metric": oos_best,
+            "n": int(N), "splits": int(S)}
+
+
+# ------------------------------------------------------------ D11: walk-forward
+
+
+def _is_duration(x) -> bool:
+    import datetime as dt
+
+    import pandas as pd
+
+    return isinstance(x, (str, pd.Timedelta, dt.timedelta, pd.DateOffset))
+
+
+def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe", min_trades: int = 0,
+                 trades=None, switch_cost=None, first_test=None, reference=None, periods: int = 252) -> dict:
+    """Walk-forward selection on a returns matrix (design 0017 D11).
+
+    ``train`` and ``test`` are durations (``"365D"``, a ``Timedelta``; the
+    index must be a ``DatetimeIndex``) or numbers of periods. Test windows
+    are consecutive from ``first_test`` (default: the end of the first
+    training window) to the end; the last may be shorter. The training
+    window is every earlier period (``anchored=True``) or the ``train``
+    immediately before the test window (rolling). A period is in a window
+    when its timestamp is.
+
+    In each training window the setting with the highest Sharpe ratio is
+    selected, among those with at least ``min_trades`` trades closed in the
+    window (``trades``: a matrix like ``returns`` of trades closed per
+    period); ties go to the first setting in the table. A window where none
+    qualifies stays in cash (return 0). ``select`` may instead be a function
+    of the training rows (a DataFrame of the qualifying settings, those rows
+    only) returning a column label, or None for cash.
+
+    The out-of-sample series is each pick's own returns over its test window.
+    At a boundary where the pick changes (from the second window on; cash
+    counts as a pick), ``switch_cost`` is charged at the boundary close: a
+    fraction of equity (a number, or a function ``(k, old, new, boundary) ->
+    fraction``), so the first test period returns ``(1 - c)(1 + r) - 1``.
+    None charges nothing; phase 3 of the design derives the cost from the
+    settings' holdings.
+
+    Returns ``returns`` (the out-of-sample series), ``windows`` (one row per
+    window: dates, pick, annualised training and test Sharpe, the pick's test
+    rank among the distinct settings (1 = best), the switching cost, and the
+    median setting's and ``reference``'s test Sharpe), ``stats``
+    (:func:`weir.research.stats` of the series, with ``periods`` per year),
+    ``picks`` (distinct picks) and ``cash_windows``.
+
+    No lookahead: the selection for a window reads its training rows only,
+    and window boundaries are set from the first period, never the last, so
+    truncating the data leaves every earlier out-of-sample return unchanged.
+    """
+    import pandas as pd
+
+    from .research import stats as _stats
+
+    R, labels, index, kept = _matrix(returns, mask=True)
+    T, N = R.shape
+    if len(set(map(repr, labels))) != len(labels):
+        raise ValueError("walk_forward needs unique column labels")
+    if T == 0:
+        raise ValueError("no periods")
+    timed = _is_duration(train) or _is_duration(test)
+    if timed and not (_is_duration(train) and _is_duration(test)):
+        raise ValueError(f"train={train!r} and test={test!r}: give both as durations (\"365D\") "
+                         "or both as numbers of periods, not one of each")
+    if timed:
+        if not isinstance(index, pd.DatetimeIndex):
+            raise ValueError("train= and test= as durations need returns with a DatetimeIndex")
+        key = index
+        tr, te = pd.Timedelta(train), pd.Timedelta(test)
+        start = pd.Timestamp(first_test) if first_test is not None else key[0] + tr
+        if start.tzinfo is None and key.tz is not None:
+            start = start.tz_localize(key.tz)
+        if tr <= pd.Timedelta(0) or te <= pd.Timedelta(0):
+            raise ValueError("train and test must be positive durations")
+        if not key.is_monotonic_increasing:
+            raise ValueError("returns' index must be sorted")
+    else:
+        tr, te = int(train), int(test)
+        if tr < 1 or te < 1:
+            raise ValueError("train and test must be at least one period")
+        key = np.arange(T)
+        start = int(first_test) if first_test is not None else tr
+    tc = None
+    if trades is not None:
+        tdf = trades if isinstance(trades, pd.DataFrame) else pd.DataFrame(np.asarray(trades))
+        if tdf.shape[1] != N:
+            raise ValueError("trades must have one column per setting")
+        tc = np.nan_to_num(np.asarray(tdf, dtype=np.float64))
+        if tc.shape[0] != len(kept):
+            raise ValueError("trades must have one row per period of returns")
+        tc = tc[kept]  # the rows _matrix kept
+    elif min_trades > 0:
+        raise ValueError("min_trades needs trades=")
+
+    dist = _distinct(R)
+    ref = None
+    if reference is not None:
+        ref = next((j for j, l in enumerate(labels) if l == reference), None)
+        if ref is None:
+            raise ValueError(f"reference {reference!r} is not a column")
+    ann = math.sqrt(periods)
+
+    def choose(lo: int, hi: int):
+        """The pick for training rows [lo, hi): a position, or None for cash."""
+        if hi <= lo:
+            return None, math.nan
+        ok = np.ones(N, dtype=bool)
+        if min_trades > 0:
+            ok &= tc[lo:hi].sum(axis=0) >= min_trades
+        if callable(select):
+            elig = np.flatnonzero(ok)
+            if len(elig) == 0:
+                return None, math.nan
+            frame = pd.DataFrame(R[lo:hi][:, elig], index=index[lo:hi], columns=[labels[j] for j in elig])
+            got = select(frame)
+            if got is None:
+                return None, math.nan
+            pos = next((j for j in elig if labels[j] == got), None)
+            if pos is None:
+                raise ValueError(f"select returned {got!r}, not a qualifying column")
+            return pos, float(_sharpe(R[lo:hi, pos:pos + 1])[0])
+        if select != "sharpe":
+            raise ValueError(f"select must be 'sharpe' or a function, not {select!r}")
+        sr = _sharpe(R[lo:hi]) if hi - lo > 1 else np.full(N, np.nan)
+        sr = np.where(ok, sr, np.nan)
+        if np.isnan(sr).all():
+            return None, math.nan
+        pos = int(np.nanargmax(sr))  # first of ties
+        return pos, float(sr[pos])
+
+    rows, out_idx, out_ret = [], [], []
+    prev, k = None, 0
+    s = start
+    last = key[-1]
+    while s <= last:
+        e = s + te
+        a, b = int(np.searchsorted(key, s, "left")), int(np.searchsorted(key, e, "left"))
+        if b > a:
+            lo = 0 if anchored else int(np.searchsorted(key, s - tr, "left"))
+            pick, train_sr = choose(lo, a)
+            r = R[a:b, pick].copy() if pick is not None else np.zeros(b - a)
+            cost = 0.0
+            if k > 0 and pick != prev:
+                if callable(switch_cost):
+                    cost = float(switch_cost(k, None if prev is None else labels[prev],
+                                             None if pick is None else labels[pick], index[a]))
+                elif switch_cost is not None:
+                    cost = float(switch_cost)
+                r[0] = (1.0 - cost) * (1.0 + r[0]) - 1.0
+            test_sr = _sharpe(R[a:b][:, dist]) if b - a > 1 else np.full(len(dist), np.nan)
+            own = float(_sharpe(R[a:b, pick:pick + 1])[0]) if (pick is not None and b - a > 1) else math.nan
+            rank = (int(np.sum(test_sr > own)) + 1) if np.isfinite(own) else None
+            rows.append({
+                "train_start": index[lo] if a > lo else None, "train_end": index[a - 1] if a > lo else None,
+                "test_start": index[a], "test_end": index[b - 1], "train_periods": a - lo, "test_periods": b - a,
+                "pick": None if pick is None else labels[pick], "train_sharpe": train_sr * ann,
+                "test_sharpe": own * ann, "test_rank": rank, "settings": len(dist), "switch_cost": cost,
+                "median_test_sharpe": float(np.nanmedian(test_sr)) * ann if np.isfinite(test_sr).any() else math.nan,
+                "reference_test_sharpe": (float(_sharpe(R[a:b, ref:ref + 1])[0]) * ann
+                                          if ref is not None and b - a > 1 else math.nan),
+            })
+            out_idx.append(index[a:b])
+            out_ret.append(r)
+            prev, k = pick, k + 1
+        s = e
+    if not rows:
+        raise ValueError("no test window: the first training window covers all the data")
+    oos = pd.Series(np.concatenate(out_ret), index=out_idx[0].append(out_idx[1:]) if len(out_idx) > 1 else out_idx[0],
+                    name="walk_forward")
+    equity = np.concatenate([[1.0], np.cumprod(1.0 + oos.to_numpy())])
+    windows = pd.DataFrame(rows)
+    picks = windows["pick"].dropna()
+    return {"returns": oos, "windows": windows,
+            "stats": _stats(pd.Series(equity), [], capital=1.0, periods=periods, freq=None),
+            "picks": int(picks.map(repr).nunique()), "cash_windows": int(windows["pick"].isna().sum())}
+
+
+# ------------------------------------------------------- random search (D5)
+
+
+class _Dist:
+    def sample(self, rng, n):  # pragma: no cover - abstract
+        raise NotImplementedError
+
+
+class uniform(_Dist):
+    """A float drawn uniformly from [low, high)."""
+
+    def __init__(self, low: float, high: float):
+        if not high > low:
+            raise ValueError("uniform needs high > low")
+        self.low, self.high = float(low), float(high)
+
+    def sample(self, rng, n):
+        return rng.uniform(self.low, self.high, n)
+
+    def __repr__(self):
+        return f"uniform({self.low}, {self.high})"
+
+
+class loguniform(_Dist):
+    """A float whose logarithm is uniform on [log(low), log(high)): for scales such as windows or costs."""
+
+    def __init__(self, low: float, high: float):
+        if not (high > low > 0):
+            raise ValueError("loguniform needs high > low > 0")
+        self.low, self.high = float(low), float(high)
+
+    def sample(self, rng, n):
+        return np.exp(rng.uniform(math.log(self.low), math.log(self.high), n))
+
+    def __repr__(self):
+        return f"loguniform({self.low}, {self.high})"
+
+
+class integers(_Dist):
+    """An integer drawn uniformly from low to high, both included."""
+
+    def __init__(self, low: int, high: int):
+        if int(high) < int(low):
+            raise ValueError("integers needs high >= low")
+        self.low, self.high = int(low), int(high)
+
+    def sample(self, rng, n):
+        return rng.integers(self.low, self.high, n, endpoint=True)
+
+    def __repr__(self):
+        return f"integers({self.low}, {self.high})"
+
+
+class choice(_Dist):
+    """One of ``options``, each equally likely."""
+
+    def __init__(self, options):
+        self.options = list(options)
+        if not self.options:
+            raise ValueError("choice needs at least one option")
+
+    def sample(self, rng, n):
+        picks = rng.integers(0, len(self.options), n)
+        return [self.options[i] for i in picks]
+
+    def __repr__(self):
+        return f"choice({self.options!r})"
+
+
+def random_settings(space: dict, n: int, seed: int = 0):
+    """``n`` settings drawn from ``space`` with a seeded generator: a DataFrame,
+    one row per setting, one column per key (in the dict's order).
+
+    Values are distributions (``uniform``, ``loguniform``, ``integers``,
+    ``choice``) or constants. The draws are column by column in key order
+    from ``numpy.random.default_rng(seed)``, so the same seed and space give
+    the same table.
+    """
+    import pandas as pd
+
+    if n < 0:
+        raise ValueError("n must be non-negative")
+    rng = np.random.default_rng(seed)
+    cols = {}
+    for name, dist in space.items():
+        if isinstance(dist, _Dist):
+            cols[name] = dist.sample(rng, n)
+        elif isinstance(dist, (list, tuple, set, dict)):
+            raise TypeError(f"{name!r}: use choice([...]) for a list of options")
+        else:
+            cols[name] = [dist] * n
+    return pd.DataFrame(cols, index=pd.RangeIndex(n))
+
+
+# --------------------------------------------------------------- ic_series (D5)
+
+
+def _wide(x):
+    import pandas as pd
+
+    if isinstance(x, pd.Series) and isinstance(x.index, pd.MultiIndex):
+        return x.unstack(level=1)
+    if isinstance(x, pd.DataFrame):
+        return x
+    return pd.DataFrame(np.asarray(x, dtype=np.float64))
+
+
+def ic_series(fwd, method: str = "spearman"):
+    """A score for signal sweeps: returns a function from a panel signal's
+    values to its cross-sectional information coefficient per timestamp.
+
+    ``fwd``: forward returns aligned with the signal, long (a Series indexed
+    by (timestamp, instrument)) or wide (a DataFrame, timestamps by
+    instruments); the signal may be either too. ``method``: "spearman"
+    (ranks, ties averaged) or "pearson". A timestamp with fewer than three
+    instruments where both are finite has a NaN IC. The statistics treat the
+    IC series as a return series, so its Sharpe ratio is the information ratio.
+    """
+    import pandas as pd
+
+    if method not in ("spearman", "pearson"):
+        raise ValueError(f"method must be 'spearman' or 'pearson', not {method!r}")
+    f_wide = _wide(fwd).astype(float)
+
+    def score(signal_values):
+        s = _wide(signal_values).astype(float)
+        f = f_wide.reindex(index=s.index, columns=s.columns)
+        ok = np.isfinite(s.to_numpy()) & np.isfinite(f.to_numpy())
+        a = s.where(ok)
+        b = f.where(ok)
+        if method == "spearman":
+            a, b = a.rank(axis=1), b.rank(axis=1)
+        a, b = a.to_numpy(), b.to_numpy()
+        cnt = ok.sum(axis=1)
+        with np.errstate(invalid="ignore", divide="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN rows: NaN IC
+            a = a - np.nanmean(a, axis=1, keepdims=True)
+            b = b - np.nanmean(b, axis=1, keepdims=True)
+            num = np.nansum(a * b, axis=1)
+            den = np.sqrt(np.nansum(a * a, axis=1) * np.nansum(b * b, axis=1))
+            ic = np.where((cnt >= 3) & (den > 0), num / den, np.nan)
+        return pd.Series(ic, index=s.index, name="ic")
+
+    return score

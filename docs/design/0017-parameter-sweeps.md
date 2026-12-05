@@ -1,6 +1,6 @@
 # Design: parameter sweeps and overfitting statistics
 
-Status: **approved** (LUC-58, 5 December 2026), D1–D16 as proposed. Nothing here is implemented yet. Revised after the owner's answer on scale (thousands to tens of thousands of settings, all market types): D2 (processes), D4, D12 (sampled best-vs-best), D16 (what is kept per setting), and the estimates in §5. The measurements quoted in §5.1 and §7.2 come from throwaway scripts run on the current `main` (Rust engine, a 4-vCPU cloud VM); the scripts are described where they are used and are not committed.
+Status: **approved** (LUC-58, 5 December 2026), D1–D16 as proposed. **Phase 1 built** (LUC-62): the statistics of §4.2–§4.5 in `weir.research`; see [§12](#12-phase-1-as-built). Phases 2–6 are not built. Revised after the owner's answer on scale (thousands to tens of thousands of settings, all market types): D2 (processes), D4, D12 (sampled best-vs-best), D16 (what is kept per setting), and the estimates in §5. The measurements quoted in §5.1 and §7.2 come from throwaway scripts run on the current `main` (Rust engine, a 4-vCPU cloud VM); the scripts are described where they are used and are not committed.
 
 ## 1. Problem
 
@@ -361,3 +361,69 @@ Each phase is a PR that leaves main green.
 - D. R. Nyholt (2004), "A Simple Correction for Multiple Testing for Single-Nucleotide Polymorphisms in Linkage Disequilibrium with Each Other", *American Journal of Human Genetics* 74(4); J. Li and L. Ji (2005), "Adjusting Multiple Testing in Multilocus Analyses Using the Eigenvalues of a Correlation Matrix", *Heredity* 95.
 - M. López de Prado (2019), "A Data Science Solution to the Multiple-Testing Crisis in Financial Research", *Journal of Financial Data Science* 1(1).
 - R. Pardo (2008), *The Evaluation and Optimization of Trading Strategies*, 2nd ed., Wiley (walk-forward analysis).
+
+## 12. Phase 1 as built
+
+LUC-62. The statistics live in `python/weir/overfitting.py` and are re-exported from `weir.research`: `deflated_sharpe`, `effective_trials`, `pbo`, `walk_forward`, `random_settings` with `uniform`, `loguniform`, `integers` and `choice`, and `ic_series`. They take a returns matrix (a DataFrame or a 2-D array, periods × settings). Nothing in the engine changed. The tests are `tests/test_overfitting.py`. By default they run a reduced calibration, about 18 s in all. `WEIR_SLOW=1` runs §6's sizes and the timings and prints what it measured (2 min 53 s).
+
+**As specified:** §4.2's DSR as published, with N the distinct non-flat columns and V their sample variance (`ddof=1`). §4.3's multiplier draws, with the null's expected maximum, N_eff and p_max. §4.4's CSCV with S = 16 and all 12,870 splits. §4.5's walk-forward without holdings: `switch_cost=` is a fraction of equity or a function `(k, old, new, boundary)`, or None.
+
+**Choices the design left open, or that differ from it:**
+
+- **Inputs.** A NaN is a zero return (no position). Rows that are NaN in every column are dropped, such as the first row of a `pct_change`. Identical columns are detected by an exact integer fingerprint of their bits. Fingerprint matches are then compared value by value, so a collision never merges two columns (tested by forcing every fingerprint equal). They count once in `deflated_sharpe`, `effective_trials` and `pbo`. In `walk_forward`, ties go to the first column anyway, and the test rank is among the distinct columns.
+- **`dsr` and `dsr_eff` are exactly the published PSR at any `block`.** `block` changes only the multiplier draws, and so `p_max`, `n_eff` and `dsr_eff`'s benchmark. **As-built addition: `dsr_serial`.** It is `dsr` with PSR's variance multiplied by the best setting's long-run variance ratio, estimated from the same block sums the multipliers use (Lo 2002). At `block=1` it equals `dsr`. The published PSR assumes i.i.d. periods. On AR(1) equicorrelated settings with no edge (φ = 0.2, ρ = 0.9), `dsr` was "significant" 6.6% of the time at a nominal 5%: inside §6's limit (5% + 3 se = 7.1%), but above 5%. `dsr_serial` was 3.6% (1,000 repetitions each). p_max needed no change: the Gaussian multiplier as specified, with a block multiplier for serial dependence, passes every case below. Studentisation was not needed.
+- **Minimum length.** `deflated_sharpe` and `effective_trials` refuse fewer than 30 periods: below that, the skewness and kurtosis PSR reads are noise (2 periods gave a DSR of 0.89). A column whose sd is at most 10⁻¹² of its mean is flat: a constant return's rounding noise is not variance.
+- **N_eff reads lower than §7.1.** Its median over 20 seeds (T = 1,000, N = 100, no edge) is about 80 for independent settings (quartiles 69 to 96), 81 equicorrelated, and 12 for 10 blocks of 10. §7.1 reported about 95, 99 and 23 from a throwaway script, and those figures don't reproduce. The code is right by the definition in D8. N_eff matches √V · e(N) to the null's expected maximum, and e(N) grows slowly, so a 1% change in the expected maximum moves N_eff by about 7% at N = 100. For independent settings, the expected maximum over √V comes out at 2.453, against e(100) = 2.531. Two effects add up to that gap. e(N) overstates the exact expected maximum of 100 normals (2.508) by 0.9%. The sample V runs about 5% above the null's 1/T (median V·T = 1.05), so √V is about 2.4% high. For the blocks, 10 clusters with a little spread inside each give about 12, and a rough calculation gives 13. A loose test holds the three medians (55–100, 55–100, 7–25).
+- **`walk_forward` refuses `train` and `test` given one as a duration and the other as a number of periods.**
+- **float32 draws.** The multiplier products run in float32, which doubles their speed. Their rounding (about 10⁻⁷ relative) is far below the draws' own noise. They are deterministic for a given seed, input layout and BLAS build. The matrix's layout is kept as given: converting a 20,000-column matrix between C and Fortran order cost more than the draws.
+- **CSCV symmetry.** Every split's complement is another split. So each half-sample's statistics are computed once and serve as one split's in-sample set and its mirror's out-of-sample set, which halves the work. A half with zero variance (no trades in it) has a Sharpe ratio of 0, not NaN. `metric="mean"` is also accepted.
+- **The switching cost compounds:** the first period of a window returns (1 − c)(1 + r) − 1, the cost being paid at the boundary close. It is charged from the second window on, whenever the pick changes, and cash counts as a pick.
+- **Walk-forward also takes** `first_test=`, `reference=` (a column label), `periods=` (for annualising the windows' Sharpe ratios and the `stats()` of the series), and `select=` as a function of the training rows. Window boundaries are set from the first period and the window lengths, never from the last period, so truncating the data can't move them. Empty test windows are skipped.
+- **The published DSR example** (Bailey and López de Prado 2014: 100 trials, annualised SR 2.5, V = ½, 1,250 days, skewness −3, kurtosis 10) gives SR₀ = 0.1132 and DSR = 0.9004, as printed. No printed CSCV example exists in a form that can be reproduced. Instead, `pbo` is checked against a plain loop-per-split reference implementation, split by split.
+- **e(N)'s error,** against the expected maximum of N normals by numerical integration: −7.9% at N = 2, at most 2.6% for 3 ≤ N < 100, under 1% from N = 100 and 0.15% at 10⁵. The tests hold these bounds.
+
+**Calibration** (`WEIR_SLOW=1`; no edge, T = 1,000, N = 100, 1,000 repetitions per case, 2,000 draws; the binomial tolerance at 5% is ±2.1 points):
+
+| Structure | `block` | DSR > 0.95 | `dsr_eff` > 0.95 | `dsr_serial` > 0.95 | p_max < 0.05 |
+|---|---:|---:|---:|---:|---:|
+| Independent | 1 | 0.0% | 0.1% | 0.0% | 5.0% |
+| Equicorrelated, ρ = 0.9 | 1 | 3.6% | 3.7% | 3.6% | 4.4% |
+| 10 blocks of 10, ρ = 0.98 inside | 1 | 0.0% | 0.9% | 0.0% | 4.3% |
+| Independent, AR(1) φ = 0.2 | 10 | 0.3% | 0.7% | 0.1% | 6.7% |
+| Equicorrelated, AR(1) | 10 | 6.6% | 6.8% | 3.6% | 3.9% |
+| Blocks, AR(1) | 10 | 0.0% | 2.4% | 0.0% | 6.5% |
+
+With AR(1) returns and `block=1`, p_max rejects well above 5%. A test keeps that so: it is why `block=` exists. The AR(1) rates at `block=10` sit above 5%, though within tolerance. The non-overlapping block sums slightly understate the long-run variance, about 1.44 against 1.5 at φ = 0.2, and a longer block reduces this. Other calibration results:
+
+- **PBO** averaged within 0.12 of 0.5 over independent no-edge matrices (20 by default, 40 slow).
+- **Walk-forward's** out-of-sample interval excluded zero 3.7% of the time (400 repetitions).
+- **Power:** one setting with a per-period Sharpe of 0.1 among 100 was found by p_max at 5% in 47.2% of 400 repetitions (§7.1: 41%). With a strong edge (0.3 per period), DSR > 0.95, p_max < 0.01 and PBO < 0.05.
+
+**Timings** (a 4-vCPU cloud VM, numpy with OpenBLAS, 2,520 periods, 10,000 draws):
+
+| Settings | Multiplier draws | `deflated_sharpe` in all | `pbo` (12,870 splits) |
+|---:|---:|---:|---:|
+| 5,000 | 0.9 s (design: 1.5 s) | 1.4 s | 0.9 s (design: 2.3 s) |
+| 20,000 | 3.5 s (design: 5.0 s) | 4.2 s | 4.0 s (design: 8.8 s) |
+
+**Planted bugs, each caught and then reverted** (§6's list, then mutants a review found surviving):
+
+| Planted bug | Caught by |
+|---|---|
+| The training window includes the first test period | the no-lookahead tests (picks unchanged by later returns; the selection sees training rows only) |
+| Ties broken by the last setting | the hand case with tied Sharpe ratios |
+| CSCV's halves swapped | the reference implementation, split by split. PBO itself doesn't move: by symmetry, swapping the halves only permutes the splits. So §6's expectation (PBO rising to about 1) belongs to the next bug. |
+| The out-of-sample rank inverted (1 = best) | the reference implementation, and the planted edge (PBO rises to about 1) |
+| Annualised Sharpe ratios put into PSR | the comparison with `stats()`'s Lo interval, the known-answer DSR test and the calibration |
+| Excess kurtosis in place of kurtosis | the normal-moments test and the known-answer DSR test |
+| Duplicates counted in N | the dedupe tests and the known-answer DSR test |
+| The switching cost charged at the end of the test window | the hand case with two settings holding opposite positions |
+| e(N − 1) or e(N + 1) in SR₀ | the known-answer DSR test, through `deflated_sharpe` with duplicate and flat columns |
+| p_max without the +1 | the known-answer DSR test, and a strong edge whose p_max must be exactly 1/(B + 1) |
+| `np.polyfit`'s axes swapped in the degradation fit | the reference implementation's slope and intercept |
+| `walk_forward`'s `stats` ignoring `periods=` | the reported Sharpe against the series' own, annualised |
+| √(T·T) in place of √(T(T − 1)) in the draws | the first chunk of draws recomputed from the generator |
+| The serial correction applied to `dsr` | the known-answer DSR test (`dsr` doesn't change with `block`) |
+| A duration mixed with a number of periods accepted | the refusal test |
+
+§6's other planted bugs (rows in completion order, a layout shared between settings) belong to phase 2's sweep.
