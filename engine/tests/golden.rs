@@ -11,6 +11,8 @@
 //! schedules (`Program::backtest_panel` and `PanelStream::update`, which
 //! adds each lane when it first appears).
 //! `NAME.weir-ir` with `NAME.error` must be refused with that error.
+// Not in the published crate, so not bound by its `rust-version` (Cargo.toml).
+#![allow(clippy::incompatible_msrv)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

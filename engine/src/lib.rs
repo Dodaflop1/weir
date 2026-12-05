@@ -45,7 +45,17 @@
 //! representative history. A [`PanelStream`] also allocates when it adds a
 //! lane. Rejected calls ([`TickError`]) don't allocate either: the error
 //! holds numbers only, and its message is built by `Display`.
+//!
+//! The [crate README](https://github.com/Dodaflop1/weir/blob/main/engine/README.md)
+//! walks through all of this with runnable examples, and
+//! [`docs/rust.md`](https://github.com/Dodaflop1/weir/blob/main/docs/rust.md)
+//! is the full guide, with the file format and the C header.
 #![warn(missing_docs)]
+
+// The README's examples run as doctests, so the crates.io page can't go stale.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;
 
 mod batch;
 mod broker;
@@ -304,6 +314,22 @@ impl Program {
     ///
     /// Gives the same bits as feeding the rows one by one to a fresh
     /// [`Stream`]. Timestamp inputs must not go backwards.
+    ///
+    /// ```
+    /// use weir_signals::Program;
+    ///
+    /// // `close - lag(close, 1)`
+    /// let ir = "weir-ir 7\nsignal change\ninput 0 close Price\noutput 0 value Price\n\
+    ///           inputs 1\nnodes 3\ninput 0 1 0.0\nlag 1 0 1 1.0\nsub 2 0 1 0\noutput 2\n";
+    /// let program = Program::from_ir(ir)?;
+    /// let close = [100.0, 101.5, 101.0];
+    /// let mut out = [0.0; 3];
+    /// let overflows = program.backtest(&[&close], &mut out)?;
+    /// assert!(out[0].is_nan());
+    /// assert_eq!(&out[1..], &[1.5, -0.5]);
+    /// assert_eq!(overflows.count, 0);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn backtest(&self, inputs: &[&[f64]], out: &mut [f64]) -> Result<Overflows, TickError> {
         let t = self.rows_of(inputs, out.len())?;
         check_columns(&self.inner.time_inputs, inputs, &[])?;
@@ -337,6 +363,24 @@ impl Program {
     ///
     /// Gives the same bits as feeding the rows one by one to a fresh
     /// [`PanelStream`]. Each lane's timestamps must not go backwards.
+    ///
+    /// ```
+    /// use weir_signals::Program;
+    ///
+    /// // `cs_demean(close)`: each lane's close minus the mean of the lanes present
+    /// let ir = "weir-ir 7\nsignal demeaned\ninput 0 close Price\noutput 0 value Price\n\
+    ///           inputs 1\nlanes 1\nnodes 4\ninput 0 1 0.0\nconst 0 1 nan\nconst 0 1 nan\n\
+    ///           cs_demean 3 0 1 2 0\noutput 3\n";
+    /// let program = Program::from_ir(ir)?;
+    /// let (lanes, rows) = (2, 2);
+    /// let close = [10.0, 11.0, /* lane 1: */ 20.0, 0.0];
+    /// let presence = [true, true, /* lane 1: */ true, false];
+    /// let mut out = [0.0; 4];
+    /// program.backtest_panel(&[&close], &presence, lanes, rows, &mut out)?;
+    /// assert_eq!(&out[..3], &[-5.0, 0.0, 5.0]); // row 1 has lane 0 alone
+    /// assert!(out[3].is_nan()); // lane 1 is absent at row 1
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn backtest_panel(&self, inputs: &[&[f64]], presence: &[bool], lanes: usize, rows: usize, out: &mut [f64])
                           -> Result<PanelOverflows, TickError> {
         let (n, k) = (self.inner.inputs.len(), self.inner.outputs.len());
@@ -477,6 +521,19 @@ impl Stream {
     /// Feed history tick by tick, e.g. at start-up to fill the windows.
     /// `columns` holds one column per input, all the same length. Everything
     /// is checked before the first tick runs, so an error changes nothing.
+    ///
+    /// ```
+    /// use weir_signals::Program;
+    ///
+    /// // `close - lag(close, 1)`
+    /// let ir = "weir-ir 7\nsignal change\ninput 0 close Price\noutput 0 value Price\n\
+    ///           inputs 1\nnodes 3\ninput 0 1 0.0\nlag 1 0 1 1.0\nsub 2 0 1 0\noutput 2\n";
+    /// let mut stream = Program::from_ir(ir)?.stream();
+    /// stream.warmup(&[&[99.0, 100.0]])?;
+    /// assert_eq!(stream.ticks(), 2);
+    /// assert_eq!(stream.update(&[101.5])?, 1.5); // the first live tick already has history
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn warmup(&mut self, columns: &[&[f64]]) -> Result<(), TickError> {
         let t = self.rows_of_history(columns, None)?;
         self.feed(columns, t, |_, _| {});
@@ -615,6 +672,33 @@ impl PanelStream {
     /// allocates (see [`PanelStream::reserve_lanes`]); otherwise the call
     /// allocates no more than [`Stream::update`] does: nothing, unless a time
     /// window grows past the most points it has held.
+    ///
+    /// ```
+    /// use weir_signals::{Program, TickError};
+    ///
+    /// // `cs_demean(close)`: each lane's close minus the mean of the lanes present
+    /// let ir = "weir-ir 7\nsignal demeaned\ninput 0 close Price\noutput 0 value Price\n\
+    ///           inputs 1\nlanes 1\nnodes 4\ninput 0 1 0.0\nconst 0 1 nan\nconst 0 1 nan\n\
+    ///           cs_demean 3 0 1 2 0\noutput 3\n";
+    /// let mut live = Program::from_ir(ir)?.panel_stream();
+    ///
+    /// let mut out = [0.0; 2];
+    /// live.update(&[10.0, 20.0], &[true, true], &mut out)?;
+    /// assert_eq!(out, [-5.0, 5.0]);
+    ///
+    /// // A third instrument lists; lane 0 is absent from this cross-section.
+    /// let mut out = [0.0; 3];
+    /// live.update(&[0.0, 21.0, 31.0], &[false, true, true], &mut out)?;
+    /// assert!(out[0].is_nan());
+    /// assert_eq!(&out[1..], &[-5.0, 5.0]);
+    /// assert_eq!(live.lanes(), 3);
+    ///
+    /// // Lanes are never removed: fewer than before is rejected, and nothing changes.
+    /// let err = live.update(&[1.0, 2.0], &[true, true], &mut [0.0; 2]).unwrap_err();
+    /// assert_eq!(err, TickError::LaneCount { lanes: 3, got: 2 });
+    /// assert_eq!(live.ticks(), 2);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn update(&mut self, values: &[f64], presence: &[bool], out: &mut [f64]) -> Result<(), TickError> {
         let inner = &self.program.inner;
         let (n_in, k, lanes) = (inner.inputs.len(), inner.outputs.len(), presence.len());

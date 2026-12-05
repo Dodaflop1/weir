@@ -15,6 +15,8 @@
 //!   unchanged: the next outputs equal an untouched clone's, bit for bit.
 //! - The one documented exception: an unreserved time window allocates only
 //!   on a tick where it holds more points than it ever has before.
+// Not in the published crate, so not bound by its `rust-version` (Cargo.toml).
+#![allow(clippy::incompatible_msrv)]
 
 mod common;
 

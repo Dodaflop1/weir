@@ -35,6 +35,8 @@
 //! 4 if the data file is unreadable or malformed.
 //!
 //! Build it with `cargo build --release --example weir-run`.
+// Not in the published crate, so not bound by its `rust-version` (Cargo.toml).
+#![allow(clippy::incompatible_msrv)]
 
 use std::io::{BufWriter, Write};
 use std::process::ExitCode;
