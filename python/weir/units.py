@@ -13,6 +13,10 @@ Timestamps (#3) are the ``time`` kind: instants, in integer microseconds since
 the Unix epoch. Two instants can be subtracted (giving a ``duration``, the base
 dimension ``time``) and compared, but not added or scaled. A duration is an
 ordinary unit, so ``price / duration`` is a speed.
+
+Group keys for cross-sectional operators (design 0004), such as a sector, are
+the ``category`` kind: integer codes that can only be compared for equality and
+passed as ``by=``. Arithmetic on them is a compile-time error (W0209).
 """
 
 from __future__ import annotations
@@ -54,7 +58,7 @@ class Type:
     def __init__(self, kind: str, dims: tuple = (), *, tick: Fraction | None = None):
         if tick is not None and (kind != "num" or dims != (("price", 1),) or tick <= 0):
             raise ValueError("a positive tick is only valid on Price")
-        self.kind = kind  # "num" | "bool" | "time" | "error"
+        self.kind = kind  # "num" | "bool" | "time" | "category" | "error"
         self.dims = dims  # tuple of (base, Fraction) with non-zero exponents, sorted
         self.tick = tick
 
@@ -88,6 +92,10 @@ class Type:
     @property
     def is_time(self) -> bool:
         return self.kind == "time"
+
+    @property
+    def is_category(self) -> bool:
+        return self.kind == "category"
 
     @property
     def has_time(self) -> bool:
@@ -163,6 +171,7 @@ Ratio = Type.unit()
 Bool = Type("bool")
 Time = Type("time")
 Duration = Type.unit(time=1)
+Category = Type("category")
 ERROR = Type("error")
 
 _NAMES = {
@@ -174,4 +183,4 @@ _NAMES = {
 }
 
 ANNOTATION_TYPES = {"Price": Price, "Volume": Volume, "Notional": Notional, "Ratio": Ratio, "Bool": Bool,
-                    "Time": Time, "Duration": Duration}
+                    "Time": Time, "Duration": Duration, "Category": Category}

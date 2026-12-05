@@ -1,6 +1,6 @@
 # Design: native Rust API for live use (#6)
 
-Status: **approved** (D1–D10 as recommended). **Phase 1 is implemented** (LUC-26, §7): the workspace split, `Program` / `Stream` / `LoadError` / `TickError`, and the timestamp check in the engine. Until IR 6 declares timestamp inputs, `Program::with_time_inputs` marks them (Python's binding does this for you). To keep `weir-signals` free of dependencies, a tick size's numerator and denominator must be at most 2^53 (compile error W0210), so fixed-point conversions run in fixed-size integers. At approval the IR version was renumbered: 4 went to `bars_since`/`rolling_count` (#34) and 5 to fixed-point prices (#38), so the saved format is **IR 6** (if 0004 lands first, take the next free number).
+Status: **approved** (D1–D10 as recommended). **Phase 1 is implemented** (LUC-26, §7): the workspace split, `Program` / `Stream` / `LoadError` / `TickError`, and the timestamp check in the engine. Until IR 7 declares timestamp inputs, `Program::with_time_inputs` marks them (Python's binding does this for you). To keep `weir-signals` free of dependencies, a tick size's numerator and denominator must be at most 2^53 (compile error W0210), so fixed-point conversions run in fixed-size integers. At approval the IR version was renumbered: 4 went to `bars_since`/`rolling_count` (#34) and 5 to fixed-point prices (#38), and 0004's panel programs (LUC-29) then took 6, so the saved format is **IR 7**.
 
 ## 1. Problem
 
@@ -23,7 +23,7 @@ The recommended option is first.
 | # | Question | Recommendation | Alternative |
 |---|---|---|---|
 | D1 | How does a Rust user get a program? | **Compile in Python ahead of time and save the IR text: `signal.save("mean_rev.weir-ir")`, then `Program::load` in Rust** (or `Program::from_ir(include_str!(...))` to bake it into the binary). The type checker, unit algebra and lookahead checks stay in one place, in Python. | (a) A Rust builder API (`rolling_mean(close, 20)` in Rust). It needs a second front end with its own type and lookahead checks, which is the duplication Weir exists to remove. (b) Embed Python's compiler in the Rust process: brings Python back into production. |
-| D2 | What is in the saved file, and how is it versioned? | **IR version 6: the same text format plus declaration lines** naming the signal, each input (name, unit, whether it is a timestamp), each output and the writer's version (§5.1). **Versioning rule:** an engine reads a closed range of IR versions and refuses anything outside it with a message naming both; any change to the bits an existing op produces either gets a new op name or raises the minimum version. Golden files of every supported version, with expected output bits, run in CI so a silent semantic change fails a test. | A JSON manifest beside the IR (two files to keep together), or a binary format (unreadable in review and diffs, and needs a parser either way). |
+| D2 | What is in the saved file, and how is it versioned? | **IR version 7: the same text format plus declaration lines** naming the signal, each input (name, unit, whether it is a timestamp), each output and the writer's version (§5.1). **Versioning rule:** an engine reads a closed range of IR versions and refuses anything outside it with a message naming both; any change to the bits an existing op produces either gets a new op name or raises the minimum version. Golden files of every supported version, with expected output bits, run in CI so a silent semantic change fails a test. | A JSON manifest beside the IR (two files to keep together), or a binary format (unreadable in review and diffs, and needs a parser either way). |
 | D3 | Programs with calendar fields (`hour(t, tz)`, `weekday`, `session_open`) | **`save()` refuses them in v1** with a compile-style error naming the field, and the Rust loader refuses a file with `derived` lines. Calendar fields are computed in Python by design (0003 D3), and a Rust user supplying them by hand could silently disagree, e.g. with an older tz database. | (a) The caller supplies them as extra named inputs. Fast to ship, but nothing checks that the caller's DST handling matches `zoneinfo`. (b) A timezone database in Rust behind an optional feature: reverses 0003 D3. Both are possible later (§7, phase 6). |
 | D4 | How does a tick report a bad call? | **`update` returns `Result<f64, TickError>`.** Wrong input count and a timestamp older than the last one are errors, and a rejected tick leaves the state untouched (as in Python today). A NaN *value* is data, not an error, and flows through as it does now. The check is one comparison per call plus one per timestamp input, a few ns. | (a) NaN on misuse, as the C ABI does: misuse looks like data. (b) Panic: a live process can't afford it (D6). (c) An `update_unchecked` variant: not needed unless the benchmark shows the check matters; it can be added later without breaking anything. |
 | D5 | Where is the "time never goes backwards" check? | **In the engine.** `Stream` remembers the last value of each timestamp input (declared in the file, D2) and checks before any kernel runs. Python's `LiveSignal` then calls the same check through the C ABI, so there is one implementation. | Keep it in Python and ask Rust users to check: the time-window kernels then see out-of-order ticks and produce wrong values silently. |
@@ -42,7 +42,7 @@ The recommended option is first.
 def mean_rev(close: Price) -> Ratio:
     return (close - rolling_mean(close, 20)) / rolling_std(close, 20)
 
-mean_rev.save("mean_rev.weir-ir")        # IR v6 text; refuses calendar fields (D3)
+mean_rev.save("mean_rev.weir-ir")        # IR v7 text; refuses calendar fields (D3)
 
 live = mean_rev.live()
 live.warmup(history)
@@ -110,12 +110,12 @@ To keep it true, the tick path lives in one module (`stream.rs`) with a comment 
 
 ## 5. Engine design
 
-### 5.1 IR version 6
+### 5.1 IR version 7
 
 The node lines are unchanged. New lines come between the header and `inputs`:
 
 ```
-weir-ir 6
+weir-ir 7
 writer weir-signals 0.4.0
 signal mean_rev
 input 0 close Price
@@ -126,16 +126,16 @@ nodes 7
 output 6
 ```
 
-- `input <i> <name> <unit> [time]` and `output <j> <name> <unit>` are required in v6, one per input and output; the counts must match `inputs` and the output line. `time` marks a timestamp input for D5.
-- `writer` is for error messages only ("written by weir-signals 0.5.0, which writes IR 7; this engine reads IR 1–6: upgrade weir-signals"). It never changes behaviour.
+- `input <i> <name> <unit> [time]` and `output <j> <name> <unit>` are required in v7, one per input and output; the counts must match `inputs` and the output line. `time` marks a timestamp input for D5.
+- `writer` is for error messages only ("written by weir-signals 0.5.0, which writes IR 8; this engine reads IR 1–7: upgrade weir-signals"). It never changes behaviour.
 - Calendar fields would be `derived <field> <tz> <input>` lines; in v1 the loader returns `NeedsPython` for them (D3).
-- v1–v5 files still load (Python's ctypes path sends them), with inputs named `x0, x1, …` and no timestamp checks. `Program::load` warns about this in the docs; `save()` always writes v6.
+- v1–v6 files still load (Python's ctypes path sends them), with inputs named `x0, x1, …` and no timestamp checks. `Program::load` warns about this in the docs; `save()` always writes v7. (v6 is 0004's panel programs, which the Rust engine refuses until 0004's phase 3.)
 - A ticked price input (0002) declares its tick: `input 0 close Price tick=1/100`. The v5 tick lines are otherwise unchanged.
 - **Fingerprint:** FNV-1a 64 over the node lines and the input/output declarations, after normalising whitespace. Comments and `writer` don't count, so re-saving the same signal with a newer Python gives the same fingerprint. No dependency is needed.
 
 ### 5.2 Version policy (D2)
 
-- `SUPPORTED = 1..=6` lives in one constant in `weir-signals`; Python's `IR_VERSION` is checked against it in a test.
+- `SUPPORTED = 1..=7` lives in one constant in `weir-signals`; Python's `IR_VERSION` is checked against it in a test.
 - A new op is a new version (as `scan` and the time windows were).
 - **A change to the output bits of an existing op**, e.g. a different summation order, is either a new op name (preferred: old files keep their exact meaning) or a version bump that raises the minimum, so old files fail with `UnsupportedVersion` instead of running differently.
 - `tests/golden/`: one saved program per IR version per op family, with input data and expected output bits. They are generated once and never regenerated by a script, so a silent change fails CI.
@@ -165,7 +165,7 @@ checksum u64            FNV-1a over everything above
 Cargo.toml                    workspace
 engine/                       weir-signals (rlib, published)
   src/lib.rs                  public API: Program, Stream, errors, re-exports
-  src/ir.rs                   parser, v6 declarations, fingerprint
+  src/ir.rs                   parser, v7 declarations, fingerprint
   src/stream.rs               row schedule (the tick path)
   src/batch.rs                column schedule
   src/kernels.rs, broker.rs   private
@@ -183,7 +183,7 @@ engine-capi/                  weir-capi (cdylib, not published)
 
 - **The three guarantees, through the new API.** A small example binary, `weir-run`, loads a `.weir-ir` file, reads columns from a binary file and writes every output tick by tick through `Stream::update_into`, as hex bits. The random-program property tests in Python save each program and its data, run `weir-run`, and require its output to equal Python's `backtest` bit for bit. That checks the saved file, the loader, the public tick path and backtest == live in one test.
 - **Save and load round trip:** for random programs, loading the saved file and saving it again gives the same text and the same fingerprint, and the declared inputs and outputs match `sig.inputs` and the output names.
-- **Versioning:** an IR 7 header, a missing `input` line, a `derived` line and every v1–v5 golden file each give the expected result. The golden files in `tests/golden/` run in `cargo test`.
+- **Versioning:** an IR 8 header, a missing `input` line, a `derived` line and every v1–v6 golden file each give the expected result. The golden files in `tests/golden/` run in `cargo test`.
 - **Snapshots:** for random programs (including scans, time windows and the broker) and random split points `k`: stream A runs all `n` ticks; stream B runs `k`, snapshots, is restored into C, and C runs the rest. A's and C's outputs must be bit-identical, and so must A's and C's final snapshots. Also: a snapshot from another program is refused; every single-byte corruption is refused (the checksum) without a panic; truncated snapshots are refused.
 - **No allocation:** an integration test binary installs a counting `#[global_allocator]`, builds streams for the random programs (time windows reserved), and asserts zero allocations across 10,000 ticks of random data including NaN, ±inf and extremes. A second case checks the documented exception: an unreserved time window allocates only when it grows past its previous maximum.
 - **No panic:** `cargo fuzz` targets for `Program::from_ir` (any bytes), `Stream::restore` (any bytes) and `update` (a fixed set of programs, any `f64` bit patterns). Run for a few minutes in a scheduled CI job, not on every push. Ordinary tests also call `update` with wrong input counts and backwards timestamps and check the state is unchanged.
@@ -196,7 +196,7 @@ engine-capi/                  weir-capi (cdylib, not published)
 Each phase is a PR that leaves main green.
 
 1. **Public API without new features.** Workspace split (D8), `Program` / `Stream` / typed errors (D4), internals private, timestamp check moved into the engine (D5), C ABI rebuilt on the public API. Python behaviour unchanged. The wheel workflow from #26 must keep passing on all five targets.
-2. **IR v6, `save()` and `Program::load`** (D1–D3), golden files, `weir-run` and the parity tests.
+2. **IR v7, `save()` and `Program::load`** (D1–D3), golden files, `weir-run` and the parity tests.
 3. **Guarantees and benchmark:** allocation and panic tests, fuzz targets, `reserve_time_windows`, `benches/tick.rs`, `weir.h` and the C smoke test. Completes #6's checklist.
 4. **Snapshots in Rust and C** (D7), with the split-point and corruption tests.
 5. **Snapshots from Python** (`save_state` / `load_state`, both engines), then the first crates.io release of `weir-signals`, in lockstep with the PyPI version.

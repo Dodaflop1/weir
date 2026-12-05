@@ -59,12 +59,12 @@ pub struct InputSpec {
 }
 
 impl InputSpec {
-    /// The input's name. IR 1–5 files don't name inputs, so they are `x0`, `x1`, ….
+    /// The input's name. IR 1–6 files don't name inputs, so they are `x0`, `x1`, ….
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// The unit's name as text, e.g. `"Price"`; empty when the IR doesn't declare it (IR 1–5).
+    /// The unit's name as text, e.g. `"Price"`; empty when the IR doesn't declare it (IR 1–6).
     pub fn unit(&self) -> &str {
         &self.unit
     }
@@ -83,17 +83,17 @@ pub struct OutputSpec {
 }
 
 impl OutputSpec {
-    /// The output's name. IR 1–5 files don't name outputs, so they are `y0`, `y1`, ….
+    /// The output's name. IR 1–6 files don't name outputs, so they are `y0`, `y1`, ….
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// The unit's name as text; empty when the IR doesn't declare it (IR 1–5).
+    /// The unit's name as text; empty when the IR doesn't declare it (IR 1–6).
     pub fn unit(&self) -> &str {
         &self.unit
     }
 
-    /// Whether this output is a timestamp. Always false for IR 1–5.
+    /// Whether this output is a timestamp. Always false for IR 1–6.
     pub fn is_time(&self) -> bool {
         false
     }
@@ -116,7 +116,10 @@ impl Program {
             ir::ParseOutcome::Version(found) => {
                 LoadError::UnsupportedVersion { found, min: ir::MIN_VERSION, max: ir::MAX_VERSION }
             }
-            ir::ParseOutcome::Parse(e) => LoadError::Parse { line: e.line, message: e.message },
+            ir::ParseOutcome::Parse(e) => match e.unsupported {
+                Some(op) => LoadError::Unsupported { line: e.line, op },
+                None => LoadError::Parse { line: e.line, message: e.message },
+            },
         })?;
         let inputs = (0..ir.n_inputs)
             .map(|i| InputSpec { name: format!("x{i}"), unit: String::new(), is_time: false })
@@ -134,7 +137,7 @@ impl Program {
     /// any earlier marks. A stream then rejects a tick whose timestamp is
     /// older than the last one it accepted, before any kernel runs.
     ///
-    /// IR 1–5 files don't say which inputs are timestamps, so a caller that
+    /// IR 1–6 files don't say which inputs are timestamps, so a caller that
     /// knows declares them here; Weir's Python package does this for you.
     pub fn with_time_inputs(&self, inputs: &[usize]) -> Result<Program, LoadError> {
         let n = self.inner.inputs.len();
@@ -395,6 +398,15 @@ pub enum LoadError {
         /// What is wrong.
         message: String,
     },
+    /// The IR is well formed but uses a feature this engine does not run yet:
+    /// a cross-sectional (panel) program from design 0004, whose `cs_*` ops
+    /// and `lanes` line only the Python reference engine runs for now.
+    Unsupported {
+        /// The 1-based line of the first unsupported op.
+        line: usize,
+        /// The op, e.g. `"cs_rank"`, or `"lanes"` for a panel program's `lanes` line.
+        op: String,
+    },
     /// [`Program::with_time_inputs`] named an input the program doesn't have.
     NoSuchInput {
         /// The index given.
@@ -413,6 +425,11 @@ impl fmt::Display for LoadError {
             }
             LoadError::Parse { line: 0, message } => f.write_str(message),
             LoadError::Parse { line, message } => write!(f, "line {line}: {message}"),
+            LoadError::Unsupported { line, op } => write!(
+                f,
+                "line {line}: `{op}` is a cross-sectional (panel) op that this engine does not run yet; \
+                 use the Python engine"
+            ),
             LoadError::NoSuchInput { index, inputs } => {
                 write!(f, "input {index} does not exist: the program has {inputs} inputs")
             }

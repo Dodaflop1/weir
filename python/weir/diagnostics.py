@@ -175,6 +175,21 @@ reach the broker before the close, when the bar's high, low and close are not
 known yet. The rule may read the timestamp and calendar fields (`session_close`,
 `weekday`, ...), this bar's open, and anything from earlier bars (`lag(x, 1)`).
 To act on the close itself, use `exit=`, which fills at the next open.""",
+    "W0107": """Lookahead bias along the instrument axis: survivorship.
+
+"Keep the instruments that are still trading at the end" (or that have a
+next row, or that never delist) selects the universe with knowledge of the
+future. The instruments that went bust are exactly the ones such a filter
+drops, so the backtest looks better than any live run could. It is the
+instrument-axis twin of W0105: whether an instrument has a next row is only
+known once that row arrives.
+
+In Weir the universe is data. An instrument is in a cross-section only at the
+timestamps where it has a row, so listings and delistings take care of
+themselves. To narrow the universe, pass a causal condition as `among=`:
+
+    liquid = rolling_mean(close * volume, 20) > 1e6
+    cs_rank(momentum, among=liquid)""",
     "W0201": """Unit mismatch in addition, subtraction or min/max.
 
 Only quantities with the same unit can be added. A price plus a volume has no
@@ -224,6 +239,14 @@ Different tick sizes cannot be combined implicitly. Use `retick(x, tick)` when
 the new tick divides the old one, or specify `rounding="nearest"` explicitly.
 A literal used as a ticked price must be a whole number of ticks. Use a grid
 multiple or convert with `as_float(x)` before operating on fractional prices.""",
+    "W0209": """A `Category` used as a number.
+
+A `Category` input holds group codes, such as a sector or a country, as
+integer codes or labels. The codes are names, not quantities: adding,
+averaging or lagging them has no meaning. A Category can be compared with
+`==` and `!=` (with another Category or a whole-number code) and passed as
+`by=` to a cross-sectional operator, e.g. `cs_demean(x, by=sector)`. If the
+values really are numbers, declare the input as `Ratio`.""",
     "W0210": """A fixed-point tick size out of range.
 
 `Price(tick=...)` takes a tick that is a fraction p/q in lowest terms with p
@@ -261,6 +284,13 @@ of them for several state variables) and a step function that takes the
 previous state and returns the new one, with one value per state variable. The
 state placeholder the step receives only exists inside the step: use the value
 that `scan` returns everywhere else.""",
+    "W0306": """A cross-sectional operator inside a `scan` step.
+
+A `scan` keeps its state per instrument, and each instrument steps on its own
+rows. A `cs_*` operator on the state would need every instrument to step
+together, which is not supported yet. Apply the `cs_*` operator to the value
+`scan` returns, outside the step; a `cs_*` value computed outside the step can
+be read inside it.""",
     "W0401": """A signal must return a single series expression.""",
     "W0402": """Every signal input needs a unit annotation (Price, Volume, Notional,
 Ratio or Bool), so the compiler can check how the inputs are combined.""",
@@ -275,6 +305,28 @@ is a condition, and `stop` / `target` / `breakeven` are prices or
 "market" or `limit(price)`; limit entries and `exit_on_close` need
 `when_in_position="ignore"` (with "reverse" a bar could hold two exits).""",
 }
+
+
+EXPLANATIONS["W0901"] = """Runtime warning: probably survivor-only data.
+
+A panel backtest checks, cheaply, whether any instrument delists. With at least
+50 instruments over at least 3 years and none whose last row comes before the
+final 1% of the timestamps, the data was most likely filtered to today's
+survivors (today's index members, or instruments with a complete history).
+That is lookahead along the instrument axis and cannot be caught at compile
+time. Include the delisted instruments; an instrument then simply leaves the
+cross-section when its rows end."""
+EXPLANATIONS["W0902"] = """Runtime warning: cross-sections with fewer than 2 instruments.
+
+`cs_*` operators compare the instruments present at exactly the same
+timestamp (same microsecond). If the instruments are on different clocks
+(ticks, or bars stamped at different times), most cross-sections hold a single
+instrument: ranks are all 1 and z-scores NaN. Put the data on a common clock
+first (resampling is a data step outside the signal)."""
+
+
+class WeirWarning(UserWarning):
+    """A runtime warning from a backtest, e.g. W0901 (probably survivor-only data)."""
 
 
 def explain_error(code: str) -> str:

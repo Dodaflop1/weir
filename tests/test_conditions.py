@@ -247,14 +247,14 @@ class Errors(unittest.TestCase):
         if "rust" not in ENGINES:
             self.skipTest("Rust engine not built")
         good = "weir-ir {v}\ninputs 1\nnodes 2\ninput 0 1 0.0\nrcount 1 0 1 {n}\noutput 1\n"
-        for v in (1, 2, 3, 4, 5):  # every version parses the same way
+        for v in (1, 2, 3, 4, 5, 6):  # every version parses the same way
             _compile_text(good.format(v=v, n="3.0"))
         _compile_text("weir-ir 4\ninputs 1\nnodes 2\ninput 0 1 0.0\nbarssince 1 0 0\noutput 1\n")
         for bad in ("0.0", "-1.0", "1.5", "nan"):
             with self.subTest(bad=bad), self.assertRaises(Exception):
                 _compile_text(good.format(v=4, n=bad))
         with self.assertRaises(Exception):
-            _compile_text(good.format(v=6, n="3.0"))
+            _compile_text(good.format(v=7, n="3.0"))
 
 
 if __name__ == "__main__":

@@ -1086,6 +1086,110 @@ class Broker:
         return out
 
 
+# --- cross-sectional ops (design 0004, phase 2) -------------------------------
+CS_OPS = {"cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_top", "cs_bottom", "cs_sum"}
+
+
+def cs_slots(nodes, node) -> tuple[bool, bool]:
+    """Whether a cs node has a ``by`` and an ``among`` series (an empty slot is a constant NaN)."""
+    def given(a):
+        n = nodes[a]
+        return not (n.op == "const" and _isnan(n.params[0]))
+    return given(node.args[1]), given(node.args[2])
+
+
+def _lane_sum(x, lanes):
+    """Neumaier sum of ``x`` over ``lanes``, in lane order (the windows' compensation)."""
+    acc = _Neumaier()
+    for j in lanes:
+        acc.add(x[j])
+    return acc.value()
+
+
+def _cs_group(op, params, x, lanes, out) -> None:
+    """One group of the cross-section: ``lanes`` (in lane order) are its members."""
+    n = len(lanes)
+    if op == "cs_count":
+        for j in lanes:
+            out[j] = float(n)
+    elif op in ("cs_sum", "cs_mean", "cs_demean", "cs_zscore"):
+        total = _lane_sum(x, lanes)
+        if op == "cs_sum":
+            for j in lanes:
+                out[j] = total
+            return
+        mean = total / n
+        if op == "cs_mean":
+            for j in lanes:
+                out[j] = mean
+        elif op == "cs_demean":
+            for j in lanes:
+                out[j] = x[j] - mean
+        else:  # cs_zscore: two-pass sample std, squares summed in lane order
+            ddof = int(params[0])
+            if n <= ddof or all(x[j] == x[lanes[0]] for j in lanes):
+                return  # too few values, or zero spread (exactly: a mean of equal values may round off them)
+            acc = _Neumaier()
+            for j in lanes:
+                d = x[j] - mean
+                acc.add(d * d)
+            sd = _sqrt(acc.value() / (n - ddof))
+            if not (sd > 0.0):
+                return  # the squares underflowed
+            for j in lanes:
+                out[j] = (x[j] - mean) / sd
+    elif op == "cs_rank":
+        order = sorted(lanes, key=lambda j: (x[j], j))  # (value, lane) pairs
+        pct = params[0] != 0.0
+        i = 0
+        while i < n:
+            k = i + 1
+            while k < n and x[order[k]] == x[order[i]]:
+                k += 1
+            # positions i..k-1 (0-based) share the average of ranks i+1..k
+            r = (i + 1 + k) / 2.0
+            if pct:
+                r = r / n
+            for m in range(i, k):
+                out[order[m]] = r
+            i = k
+    elif op in ("cs_top", "cs_bottom"):
+        top = op == "cs_top"
+        order = sorted(lanes, key=(lambda j: (-x[j], j)) if top else (lambda j: (x[j], j)))
+        take = min(int(params[0]), n)
+        for m, j in enumerate(order):
+            out[j] = 1.0 if m < take else 0.0
+    else:
+        raise ValueError(f"unknown cross-sectional op {op!r}")
+
+
+def cs_row(op, params, x, by, among, present) -> list:
+    """One timestamp of a cross-sectional op over N lanes (lists of length N;
+    ``by`` / ``among`` are None when not given). A lane is in the cross-section
+    if it is present, its value is not NaN, its group is not NaN and ``among``
+    is true; it is grouped by ``by``. Lanes outside get NaN. Members are always
+    visited in lane order, so sums add the same numbers in the same order in
+    every engine and schedule."""
+    N = len(x)
+    out = [NAN] * N
+    groups: dict = {}
+    for j in range(N):
+        if not present[j] or _isnan(x[j]):
+            continue
+        if among is not None and (_isnan(among[j]) or among[j] == 0.0):
+            continue
+        g = None
+        if by is not None:
+            g = by[j]
+            if _isnan(g):
+                continue
+            g = g + 0.0  # -0.0 and 0.0 are one group
+        groups.setdefault(g, []).append(j)
+    for lanes in groups.values():
+        _cs_group(op, params, x, lanes, out)
+    return out
+
+
 class _Rows:
     """Row schedule over a list of IR nodes: every node runs once per call."""
 
@@ -1094,7 +1198,12 @@ class _Rows:
         self.fns = []
         self.multi = [node.n_out > 1 or node.op == "scan" for node in nodes]
         for node, multi in zip(nodes, self.multi):
-            if node.op in ("input", "const", "slot"):
+            if node.op in CS_OPS:  # one instrument: a cross-section of one lane
+                has_by, has_among = cs_slots(nodes, node)
+                op, params = node.op, node.params
+                self.fns.append(lambda x, b, a, op=op, params=params, hb=has_by, ha=has_among:
+                                cs_row(op, params, [x], [b] if hb else None, [a] if ha else None, [True])[0])
+            elif node.op in ("input", "const", "slot"):
                 self.fns.append(None)
             elif multi:
                 self.fns.append(make_multi(node, overflow))
@@ -1149,82 +1258,130 @@ class PyProgram:
         self.ir = ir
 
     def batch(self, columns: list[np.ndarray]) -> np.ndarray:
-        """Column schedule: run each node over its full input column."""
+        """Column schedule: run each node over its full input column. A
+        program with ``cs_*`` ops sees one instrument, always present."""
         overflow = _Overflow() if self.ir.ticked else None
-        out = self._batch(columns, overflow, None)
+        T = len(columns[0]) if columns else 0
+        cols = [[float(v) for v in c] for c in columns]
+        row_lanes = [[(0, t)] for t in range(T)] if self.ir.lanes else None
+        out = self._run([cols], [T], [None], overflow, row_lanes)[0]
         if overflow is not None:
             warn_overflow(overflow.count, overflow.first)
         return out
 
     def batch_panel(self, columns: list[np.ndarray], presence: np.ndarray, rows: np.ndarray | None = None):
-        """Column schedule over a panel (design 0004, D1/D2).
+        """Column schedule over a panel (design 0004).
 
         ``columns`` are (T, N) grids, one per input: a row per distinct
         timestamp, a *lane* per instrument. ``presence`` is the (T, N) mask of
         cells where the instrument has a row. Each lane has its own kernel
-        state and steps only on its present rows: it is gathered, run through
-        the same column schedule as a single instrument, and scattered back.
-        An absent cell's output is NaN and the lane's state is untouched there.
-        ``rows`` (T, N), if given, labels each cell for overflow warnings.
+        state and steps only on its present rows (D2): for every per-lane
+        node, each lane's present rows are run through the same column code as
+        a single instrument. A ``cs_*`` node runs row by row over the grid,
+        reading each present lane's value at that row (D3). An absent cell's
+        output is NaN and the lane's state is untouched there. ``rows`` (T, N),
+        if given, labels each cell for overflow warnings.
         Returns (n_outputs, T, N)."""
         presence = np.asarray(presence, dtype=bool)
         T, N = presence.shape
         overflow = _Overflow() if self.ir.ticked else None
+        present = [np.flatnonzero(presence[:, lane]) for lane in range(N)]
+        lane_cols = [[[float(v) for v in np.asarray(c)[p, lane]] for c in columns] for lane, p in enumerate(present)]
+        labels = [None if rows is None else [int(r) for r in np.asarray(rows)[p, lane]]
+                  for lane, p in enumerate(present)]
+        row_lanes = None
+        if self.ir.lanes:
+            pos = np.cumsum(presence, axis=0) - 1  # position of each present cell within its lane
+            row_lanes = [[(int(j), int(pos[t, j])) for j in np.flatnonzero(presence[t])] for t in range(T)]
+        outs = self._run(lane_cols, [len(p) for p in present], labels, overflow, row_lanes)
         out = np.full((len(self.ir.outputs), T, N), NAN)
-        for lane in range(N):
-            present = np.flatnonzero(presence[:, lane])
-            lane_cols = [np.ascontiguousarray(np.asarray(c)[present, lane], dtype=np.float64) for c in columns]
-            labels = None if rows is None else [int(r) for r in np.asarray(rows)[present, lane]]
-            out[:, present, lane] = self._batch(lane_cols, overflow, labels, len(present))
+        for lane, p in enumerate(present):
+            out[:, p, lane] = outs[lane]
         if overflow is not None:
             warn_overflow(overflow.count, overflow.first)
         return out
 
-    def _batch(self, columns, overflow, rows, T=None) -> np.ndarray:
-        """The column schedule proper. ``rows`` maps a position to the row
-        reported in overflow warnings (identity when None)."""
+    def _run(self, lane_cols, Ts, labels, overflow, row_lanes) -> list:
+        """The column schedule proper, node by node over every lane.
+        ``lane_cols[l]`` are lane l's input columns (its present rows only),
+        ``Ts[l]`` their length, ``labels[l]`` maps a position to the row
+        reported in overflow warnings (identity when None). ``row_lanes[t]``
+        lists the (lane, position) pairs present at grid row t, in lane order;
+        only cs nodes read it. Returns one (n_outputs, T_l) array per lane."""
         ir = self.ir
-        if T is None:
-            T = len(columns[0]) if columns else 0
-        label = (lambda t: t) if rows is None else rows.__getitem__
-        cols: list = [None] * len(ir.nodes)
+        N = len(lane_cols)
+        cols = [[None] * len(ir.nodes) for _ in range(N)]
         for i, node in enumerate(ir.nodes):
-            if node.op == "input":
-                cols[i] = [float(v) for v in columns[int(node.params[0])]]
+            if node.op in CS_OPS:
+                self._cs_column(i, node, cols, Ts, row_lanes)
                 continue
-            if node.op == "const":
-                cols[i] = [node.params[0]] * T
-                continue
-            if node.n_out > 1 or node.op == "scan":
-                # multi-output kernels (e.g. a scan's recurrence) step row by row
-                k = make_multi(node, overflow)
-                args = [cols[a] for a in node.args]
-                outs = [[NAN] * T for _ in range(node.n_out)]
-                for t in range(T):
-                    if overflow is not None:
-                        overflow.row = label(t)
-                    r = k.step([c[t] for c in args])
-                    for j in range(node.n_out):
-                        outs[j][t] = r[j]
-                cols[i:i + node.n_out] = outs
-                continue
-            if node.op == "slot":
-                continue  # filled in by the multi-output node before it
-            f = _node_fn(node.op, node.params, overflow)
+            for lane in range(N):
+                self._column(i, node, cols[lane], lane_cols[lane], Ts[lane], overflow, labels[lane])
+        return [np.array([c[o] for o in ir.outputs], dtype=np.float64).reshape(len(ir.outputs), T)
+                for c, T in zip(cols, Ts)]
+
+    def _cs_column(self, i, node, cols, Ts, row_lanes) -> None:
+        """A cs node: each grid row gathers the present lanes, runs ``cs_row``
+        and scatters one value back to each lane."""
+        N = len(cols)
+        has_by, has_among = cs_slots(self.ir.nodes, node)
+        xa, ba, aa = node.args
+        res = [[NAN] * T for T in Ts]
+        x, by, among, present = [NAN] * N, [NAN] * N, [NAN] * N, [False] * N
+        for pairs in row_lanes:
+            for j, p in pairs:
+                c = cols[j]
+                x[j], present[j] = c[xa][p], True
+                if has_by:
+                    by[j] = c[ba][p]
+                if has_among:
+                    among[j] = c[aa][p]
+            r = cs_row(node.op, node.params, x, by if has_by else None, among if has_among else None, present)
+            for j, p in pairs:
+                res[j][p] = r[j]
+                present[j] = False
+        for lane in range(N):
+            cols[lane][i] = res[lane]
+
+    @staticmethod
+    def _column(i, node, cols, columns, T, overflow, rows) -> None:
+        """Node ``i`` over one lane's full column (the single-instrument column schedule)."""
+        label = (lambda t: t) if rows is None else rows.__getitem__
+        if node.op == "input":
+            cols[i] = columns[int(node.params[0])]
+            return
+        if node.op == "const":
+            cols[i] = [node.params[0]] * T
+            return
+        if node.n_out > 1 or node.op == "scan":
+            # multi-output kernels (e.g. a scan's recurrence) step row by row
+            k = make_multi(node, overflow)
             args = [cols[a] for a in node.args]
-            if node.op in CHECKED:
-                cols[i] = [overflow.at(label(t), f, *values) for t, values in enumerate(zip(*args))]
-                continue
-            if len(args) == 1:
-                a0 = args[0]
-                cols[i] = [f(a0[t]) for t in range(T)]
-            elif len(args) == 2:
-                a0, a1 = args
-                cols[i] = [f(a0[t], a1[t]) for t in range(T)]
-            else:
-                a0, a1, a2 = args
-                cols[i] = [f(a0[t], a1[t], a2[t]) for t in range(T)]
-        return np.array([cols[o] for o in ir.outputs], dtype=np.float64).reshape(len(ir.outputs), T)
+            outs = [[NAN] * T for _ in range(node.n_out)]
+            for t in range(T):
+                if overflow is not None:
+                    overflow.row = label(t)
+                r = k.step([c[t] for c in args])
+                for j in range(node.n_out):
+                    outs[j][t] = r[j]
+            cols[i:i + node.n_out] = outs
+            return
+        if node.op == "slot":
+            return  # filled in by the multi-output node before it
+        f = _node_fn(node.op, node.params, overflow)
+        args = [cols[a] for a in node.args]
+        if node.op in CHECKED:
+            cols[i] = [overflow.at(label(t), f, *values) for t, values in enumerate(zip(*args))]
+            return
+        if len(args) == 1:
+            a0 = args[0]
+            cols[i] = [f(a0[t]) for t in range(T)]
+        elif len(args) == 2:
+            a0, a1 = args
+            cols[i] = [f(a0[t], a1[t]) for t in range(T)]
+        else:
+            a0, a1, a2 = args
+            cols[i] = [f(a0[t], a1[t], a2[t]) for t in range(T)]
 
     def stream(self) -> "PyStream":
         return PyStream(self.ir)

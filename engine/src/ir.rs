@@ -9,20 +9,36 @@ use crate::kernels::{binary, select, unary};
 use crate::stream::run_row;
 
 /// The IR versions this engine reads. Each version only adds ops
-/// (2: scans, 3: time windows, 4: conditions, 5: fixed point), so all parse the same way.
+/// (2: scans, 3: time windows, 4: conditions, 5: fixed point, 6: panels), so all parse the same way.
+/// IR 6's panel programs (a `lanes` line and `cs_*` ops, design 0004) are
+/// recognised but not run yet: loading one fails with `LoadError::Unsupported`.
 pub(crate) const MIN_VERSION: u32 = 1;
-pub(crate) const MAX_VERSION: u32 = 5;
+pub(crate) const MAX_VERSION: u32 = 6;
+
+/// The cross-sectional ops of IR 6 (design 0004). The Rust engine gets them in phase 3.
+const CS_OPS: [&str; 8] = ["cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_top", "cs_bottom", "cs_sum"];
 
 /// A parse error: the 1-based line it is on (0 when it is about the whole
-/// text) and a message.
+/// text) and a message. `unsupported` names a well-formed feature this engine
+/// does not run yet (a `cs_*` op, or `lanes`).
 #[derive(Debug)]
 pub(crate) struct ParseError {
     pub line: usize,
     pub message: String,
+    pub unsupported: Option<String>,
 }
 
 fn perr(line: usize, message: impl Into<String>) -> ParseError {
-    ParseError { line, message: message.into() }
+    ParseError { line, message: message.into(), unsupported: None }
+}
+
+fn unsupported(line: usize, op: &str) -> ParseError {
+    ParseError {
+        line,
+        message: format!("`{op}` is a cross-sectional (panel) feature that this engine does not run yet; \
+                          use the Python engine"),
+        unsupported: Some(op.to_string()),
+    }
 }
 
 type Res<T> = Result<T, ParseError>;
@@ -254,6 +270,9 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize) -> Res
             }
             check_slots(&ops)?;
             return Ok((ops, idx));
+        }
+        if CS_OPS.contains(&head) {
+            return Err(unsupported(ln, head));
         }
         let nargs = parse_usize(tok.next(), "arg count", ln)?;
         let mut args = Vec::with_capacity(nargs);
@@ -509,12 +528,30 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
         return Err(perr(il + 1, "IR has no `inputs` line"));
     }
     let n_inputs = parse_usize(tok.next(), "input count", il + 1)?;
-    match lines.next() {
+    let mut next = lines.next();
+    // IR 6: `lanes 1` marks a panel program. Name the first `cs_*` op it uses, else `lanes` itself.
+    let mut lanes_line = None;
+    if version >= 6 {
+        if let Some((ll, l)) = next {
+            let mut tok = l.split_whitespace();
+            if tok.next() == Some("lanes") {
+                if tok.next() != Some("1") || tok.next().is_some() {
+                    return Err(perr(ll + 1, "expected `lanes 1`"));
+                }
+                lanes_line = Some(ll + 1);
+                next = lines.next();
+            }
+        }
+    }
+    match next {
         Some((_, l)) if l.split_whitespace().next() == Some("nodes") => {}
         Some((nl, _)) => return Err(perr(nl + 1, "IR has no `nodes` line")),
         None => return Err(perr(0, "IR has no `nodes` line")),
     }
     let (ops, outputs) = parse_ops(lines, n_inputs, "output", 0)?;
+    if let Some(line) = lanes_line {
+        return Err(unsupported(line, "lanes"));
+    }
     let mut last_use = vec![0usize; ops.len()];
     for (i, op) in ops.iter().enumerate() {
         for a in args_of(op) {
@@ -551,6 +588,34 @@ mod tests {
                    "p2t 1 0 3 -1 100 0", "p2t 1 0 3 1 100 1", "p2t 1 0 4 1 100 0 1"] {
             assert!(parse(&ir(op)).is_err(), "{op}");
         }
+    }
+
+    #[test]
+    fn panel_programs_are_refused_by_name() {
+        let cs = "weir-ir 6\ninputs 1\nlanes 1\nnodes 4\ninput 0 1 0.0\nconst 0 1 nan\nconst 0 1 nan\n\
+                  cs_rank 3 0 1 2 1 0.0\noutput 3\n";
+        match parse(cs) {
+            Err(ParseOutcome::Parse(e)) => {
+                assert_eq!((e.line, e.unsupported.as_deref()), (8, Some("cs_rank")), "{}", e.message)
+            }
+            _ => panic!("a cs op was accepted"),
+        }
+        // a `lanes` line with no cs op is still a panel program
+        let lanes = "weir-ir 6\ninputs 1\nlanes 1\nnodes 1\ninput 0 1 0.0\noutput 0\n";
+        match parse(lanes) {
+            Err(ParseOutcome::Parse(e)) => assert_eq!((e.line, e.unsupported.as_deref()), (3, Some("lanes"))),
+            _ => panic!("lanes was accepted"),
+        }
+        // malformed or misplaced `lanes` lines are ordinary parse errors
+        for bad in ["weir-ir 6\ninputs 1\nlanes 2\nnodes 1\ninput 0 1 0.0\noutput 0\n",
+                    "weir-ir 5\ninputs 1\nlanes 1\nnodes 1\ninput 0 1 0.0\noutput 0\n"] {
+            match parse(bad) {
+                Err(ParseOutcome::Parse(e)) => assert!(e.unsupported.is_none(), "{bad}"),
+                _ => panic!("{bad} was accepted"),
+            }
+        }
+        // IR 6 without lanes is an ordinary program
+        assert!(parse("weir-ir 6\ninputs 1\nnodes 1\ninput 0 1 0.0\noutput 0\n").is_ok());
     }
 
     #[test]

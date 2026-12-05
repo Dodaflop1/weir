@@ -121,10 +121,10 @@ def from_wide(data, cols: dict) -> Long:
         g = f.reindex(index=times, columns=insts)
         try:
             arr = g.to_numpy(dtype=np.float64)
-        except (TypeError, ValueError) as e:
-            raise TypeError(f"wide input `{name}` is not numeric") from e
+        except (TypeError, ValueError):
+            arr = g.to_numpy(dtype=object)  # labels, e.g. a `Category` such as a sector name
         grids[name] = arr
-        present |= ~np.isnan(arr)
+        present |= ~np.asarray(pd.isna(arr), dtype=bool)
     for name, v in src.items():
         if name in frames:
             continue
@@ -132,7 +132,11 @@ def from_wide(data, cols: dict) -> Long:
             missing = [i for i in insts if i not in v.index]
             if missing:
                 raise KeyError(f"per-instrument input `{name}` has no value for instrument {missing[0]!r}")
-            row = v.reindex(insts).to_numpy(dtype=np.float64)
+            row = v.reindex(insts)
+            try:
+                row = row.to_numpy(dtype=np.float64)
+            except (TypeError, ValueError):
+                row = row.to_numpy(dtype=object)  # labels, e.g. a `Category`
             grids[name] = np.broadcast_to(row, present.shape)
         else:
             raise TypeError(f"input `{name}` of a wide panel must be a DataFrame (timestamps x instruments) or a "
@@ -217,3 +221,52 @@ def lay_out(g: Grid, values: np.ndarray) -> np.ndarray:
     out = np.full(g.presence.shape, np.nan)
     out[g.t, g.lane] = values
     return out
+
+
+def category_codes(values, name: str) -> np.ndarray:
+    """A `Category` input as float codes: whole numbers as given, or labels
+    (strings and other objects) numbered in sorted order. Missing is NaN."""
+    arr = np.asarray(values.to_numpy() if hasattr(values, "to_numpy") else values)
+    if arr.dtype.kind in "biuf":
+        out = arr.astype(np.float64)
+        bad = np.flatnonzero(np.isfinite(out) & (out != np.round(out)) | np.isinf(out))
+        if len(bad):
+            raise ValueError(f"Category input `{name}` must hold whole-number codes or labels; row {int(bad[0])} "
+                             f"is {out[bad[0]]!r}")
+        return out
+    import pandas as pd
+    try:
+        codes, _ = pd.factorize(pd.Series(arr, dtype=object), sort=True)
+    except TypeError:  # labels of mixed types: number them by their text
+        codes, _ = pd.factorize(pd.Series([None if pd.isna(v) else str(v) for v in arr], dtype=object), sort=True)
+    out = codes.astype(np.float64)
+    out[codes < 0] = np.nan
+    return out
+
+
+# W0901: a long history in which no instrument ever delists is probably survivor-only data.
+SURVIVOR_MIN_INSTRUMENTS = 50
+SURVIVOR_MIN_YEARS = 3.0
+_YEAR_US = 365.25 * 86_400_000_000
+
+
+def survivor_only(g: Grid, us: np.ndarray) -> str | None:
+    """The W0901 message if the panel looks survivor-only, else None.
+
+    The check is cheap and deliberately coarse: at least 50 instruments, at
+    least 3 years between the first and last timestamp, and no instrument
+    whose last row comes before the final 1% of the panel's timestamps (a
+    missing last bar or two is not a delisting)."""
+    T, N = g.presence.shape
+    if N < SURVIVOR_MIN_INSTRUMENTS or T == 0:
+        return None
+    years = (float(us.max()) - float(us.min())) / _YEAR_US
+    if years < SURVIVOR_MIN_YEARS:
+        return None
+    last = T - 1 - np.argmax(g.presence[::-1], axis=0)  # each lane's last present grid row
+    if np.any(last < T - 1 - max(1, T // 100)):
+        return None
+    return (f"W0901: probably survivor-only data: none of the {N} instruments delists over {years:.1f} years. "
+            "A universe chosen with knowledge of the future (today's index members, instruments with a complete "
+            "history) is lookahead along the instrument axis and inflates backtests. Include the instruments that "
+            "delisted, and select the universe with a causal `among=` filter.")
