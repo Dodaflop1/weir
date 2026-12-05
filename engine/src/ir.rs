@@ -16,15 +16,20 @@ use crate::stream::run_row;
 /// with its name and unit, which inputs are timestamps, and the writer.
 /// IR 6's panel programs (a `lanes 1` line and `cs_*` ops, design 0004) run
 /// on one instrument as a panel of one lane, and on many through the panel
-/// schedules in `panel.rs`.
+/// schedules in `panel.rs`. IR 8 is IR 7 plus `cs_account`, the account
+/// total of a panel strategy (design 0004, phase 5).
 pub(crate) const MIN_VERSION: u32 = 1;
-pub(crate) const MAX_VERSION: u32 = 7;
+pub(crate) const MAX_VERSION: u32 = 8;
 
 /// The first version with declaration lines (`input`, `output`, `signal`, `writer`, `derived`).
 pub(crate) const DECLS_VERSION: u32 = 7;
 
 /// The cross-sectional ops of IR 6 (design 0004).
-const CS_OPS: [&str; 8] = ["cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_top", "cs_bottom", "cs_sum"];
+const CS_OPS: [&str; 9] =
+    ["cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_top", "cs_bottom", "cs_sum", "cs_account"];
+
+/// The first version with `cs_account` (design 0004, phase 5).
+pub(crate) const ACCOUNT_VERSION: u32 = 8;
 
 /// A parse error: the 1-based line it is on (0 when it is about the whole
 /// text) and a message. `unsupported` names a well-formed feature this engine
@@ -421,9 +426,20 @@ fn make_cs(op: &str, args: &[usize], params: &[f64], ops: &[Op], ln: usize) -> R
         "cs_zscore" => CsOp::Zscore { ddof: whole(0.0)? },
         "cs_top" => CsOp::Top(whole(1.0)?),
         "cs_bottom" => CsOp::Bottom(whole(1.0)?),
+        "cs_account" => match params {
+            [n, sleeve] if *n >= 1.0 && n.fract() == 0.0 && *n < 1e9 && sleeve.is_finite() => {
+                if slot(args[1]).is_some() || slot(args[2]).is_some() {
+                    return Err(perr(ln, "`cs_account` takes no `by` or `among` (both slots must be a constant NaN)"));
+                }
+                CsOp::Account { n: *n as usize, sleeve: sleeve.to_bits() }
+            }
+            _ => return Err(perr(ln, "`cs_account` takes two parameters: a whole number of sleeves of at least 1, \
+                                     and a finite sleeve")),
+        },
         other => return Err(perr(ln, format!("unknown op `{other}`"))),
     };
-    Ok(Op::Cs(Cs { op: cs_op, x: args[0], by: slot(args[1]), among: slot(args[2]), args: [args[0], args[1], args[2]] }))
+    Ok(Op::Cs(Cs { op: cs_op, x: args[0], by: slot(args[1]), among: slot(args[2]), args: [args[0], args[1], args[2]],
+                   held: NAN }))
 }
 
 /// An integer IR parameter: `Ok` if it fits in an `i64`, `Err(negative)` if
@@ -818,6 +834,9 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
     }
     if lanes_line.is_none() && ops.iter().any(|op| matches!(op, Op::Cs(_))) {
         return Err(perr(0, "a program with `cs_*` ops needs a `lanes 1` line after `inputs` (IR 6 or later)"));
+    }
+    if version < ACCOUNT_VERSION && ops.iter().any(|op| matches!(op, Op::Cs(c) if matches!(c.op, CsOp::Account { .. }))) {
+        return Err(perr(0, format!("`cs_account` needs IR {ACCOUNT_VERSION} or later (this file is IR {version})")));
     }
     let mut last_use = vec![0usize; ops.len()];
     for (i, op) in ops.iter().enumerate() {

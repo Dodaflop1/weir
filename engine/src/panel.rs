@@ -19,7 +19,7 @@
 //! which is the argument for backtest == live; the tests check the bits.
 
 use crate::batch::{eval_node, plan, take_outputs};
-use crate::cs::{cs_row, planted, Bug, Cs};
+use crate::cs::{account_sum, cs_row, planted, Bug, Cs, CsOp};
 use crate::ir::{Ir, Op};
 use crate::kernels::{Overflow, NAN};
 use crate::stream::run_range;
@@ -58,6 +58,14 @@ impl Scratch {
         self.present.resize(n, false);
         self.out.resize(n, NAN);
         self.members.resize(n, 0);
+    }
+
+    /// `cs_account` over `held` (one value per lane): the total, written to every present lane.
+    fn account(&mut self, held: &[f64], n_sleeves: usize, sleeve: f64) {
+        let total = account_sum(held, n_sleeves, sleeve, &mut self.members);
+        for (o, &here) in self.out.iter_mut().zip(&self.present) {
+            *o = if here { total } else { NAN };
+        }
     }
 
     /// `cs_row` over the values gathered so far (absent lanes keep stale values).
@@ -197,6 +205,12 @@ impl CsBlock {
            off: &[usize], presence: &[bool], t: usize, scratch: &mut Scratch) {
         let (x, by, among) = args;
         let n = self.n;
+        // `cs_account`: each lane's latest non-NaN value, from fresh (NaN) at the first row
+        let account = match c.op {
+            CsOp::Account { n, sleeve } => Some((n, f64::from_bits(sleeve))),
+            _ => None,
+        };
+        let mut held = vec![NAN; if account.is_some() { n } else { 0 }];
         let mut cursor: Vec<usize> = off[..n].to_vec();
         let mut r0 = 0;
         while r0 < t {
@@ -240,7 +254,16 @@ impl CsBlock {
                 if !any {
                     continue;
                 }
-                scratch.row(c);
+                if let Some((n_sleeves, sleeve)) = account {
+                    for l in 0..n {
+                        if scratch.present[l] && !scratch.x[l].is_nan() {
+                            held[l] = scratch.x[l];
+                        }
+                    }
+                    scratch.account(&held, n_sleeves, sleeve);
+                } else {
+                    scratch.row(c);
+                }
                 for l in 0..n {
                     self.out[l * BLOCK_ROWS + rr] = scratch.out[l];
                 }
@@ -333,6 +356,14 @@ impl Rows {
                 } else if step_all {
                     &self.nan_row[..]
                 } else {
+                    if planted(Bug::AbsentBrokerStepped) {
+                        // the broker steps again on the lane's last bar, still in its node values
+                        for i in lo..hi {
+                            if matches!(lane.ops[i], Op::Broker(_)) {
+                                run_range(&mut lane.ops, &mut lane.vals, &self.nan_row, &mut self.overflow, 0, i, i + 1);
+                            }
+                        }
+                    }
                     continue;
                 };
                 run_range(&mut lane.ops, &mut lane.vals, inputs, &mut self.overflow, 0, lo, hi);
@@ -341,6 +372,30 @@ impl Rows {
                 break;
             }
             let Op::Cs(c) = &self.fresh[hi] else { unreachable!() };
+            if let CsOp::Account { n, sleeve } = c.op {
+                // each lane's held value lives in its own copy of the node
+                for (l, lane) in self.lanes.iter_mut().enumerate() {
+                    let x = lane.vals[c.x];
+                    if let Op::Cs(mine) = &mut lane.ops[hi] {
+                        if presence[l] && !x.is_nan() {
+                            mine.held = x;
+                        }
+                        self.scratch.x[l] = mine.held;
+                    }
+                    self.scratch.present[l] = presence[l];
+                }
+                let lanes = self.lanes.len();
+                let held = std::mem::take(&mut self.scratch.x);
+                self.scratch.account(&held[..lanes], n, f64::from_bits(sleeve));
+                self.scratch.x = held;
+                for (l, lane) in self.lanes.iter_mut().enumerate() {
+                    if presence[l] {
+                        lane.vals[hi] = self.scratch.out[l];
+                    }
+                }
+                lo = hi + 1;
+                continue;
+            }
             for (l, lane) in self.lanes.iter().enumerate() {
                 if presence[l] {
                     self.scratch.x[l] = lane.vals[c.x];

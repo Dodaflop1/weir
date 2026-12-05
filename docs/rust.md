@@ -68,7 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `LoadError` | When |
 |---|---|
 | `Io` | The file can't be read. |
-| `UnsupportedVersion { found, min, max, writer }` | The file's IR version is outside what this engine reads (IR 1 to 7). For a newer file the message names the Weir that wrote it and says to upgrade `weir-signals`. |
+| `UnsupportedVersion { found, min, max, writer }` | The file's IR version is outside what this engine reads (IR 1 to 8). For a newer file the message names the Weir that wrote it and says to upgrade `weir-signals`. |
 | `Parse { line, message }` | Malformed text: a bad token, a missing declaration, an argument used before it is defined, bytes that aren't UTF-8, ... |
 | `Unsupported { line, op }` | A feature this engine doesn't run. No file gives it today (panel programs ran into it until design 0004's phase 3); it is kept for features added later. |
 | `NeedsPython { line, feature }` | A `derived` line: a calendar field, which only Python computes (see W0501). |
@@ -107,6 +107,7 @@ live.update(&[101.7, 87.0, 13.1, 40.0], &[true, true, true, true], &mut z)?;   /
 - **Bits.** `backtest_panel` gives the same bits as feeding the rows one by one to a fresh `PanelStream`, adding each lane at its first row, and both give the Python engines' bits.
 - **Allocation.** Adding a lane allocates (its kernel state; `reserve_lanes(n)` reserves the shared scratch space ahead of time). Otherwise `update` allocates no more than `Stream::update` does.
 - **Fixed-point overflows** in a panel backtest are reported as `PanelOverflows { count, first: Some((row, lane)) }`.
+- **Panel strategies** ([design 0004](design/0004-cross-sectional.md), phase 5) save as IR 8 and run the same way. Each lane has its own broker (the #14 kernel), and its own sleeve of `capital / sleeves` as starting cash. The last input is `_delist`, which is 1 on an instrument's last bar when it delists: its position is closed at that bar's close (a market-on-close exit). The outputs are the broker's 15 columns per lane, then `account_equity` and `account_cash`. These are the same on every present lane of a row: each lane's latest equity (or cash), held while the lane is absent, summed in lane order, plus a sleeve of cash for each sleeve no lane has used yet.
 - **The C ABI** has the same two calls with lane-major arrays and no variable-length data: `weir_panel_batch(program, columns, n_columns, presence, lanes, rows, out, err, err_len, overflow)` (presence as bytes, nonzero where present) and `weir_stream_update_panel(stream, values, n_values, presence, lanes, out, n_out)` on a handle from `weir_panel_stream_new(program)`.
 
 ## The `weir-run` example binary
@@ -173,6 +174,6 @@ output 5
 
 ### Versions
 
-The engine reads a closed range of IR versions, IR 1 to 7, and refuses anything outside it with a message naming both. `save()` always writes IR 7. Files of IR 1 to 6 (the text Python's ctypes binding sends the engine) still load, but they carry no names, units or timestamp declarations: their inputs are called `x0`, `x1`, ..., their outputs `y0`, `y1`, ..., and timestamps are only checked if you mark them with `Program::with_time_inputs`. Prefer IR 7 files.
+The engine reads a closed range of IR versions, IR 1 to 8, and refuses anything outside it with a message naming both. `save()` writes IR 7, or IR 8 for a panel strategy: IR 8 is IR 7 plus the `cs_account` op (the account total of a strategy with sleeves, design 0004 phase 5). A program with `cs_account` is always written with IR 8's declaration lines, even as `signal.ir.to_text()`. Files of IR 1 to 6 (the text Python's ctypes binding sends the engine) still load, but they carry no names, units or timestamp declarations: their inputs are called `x0`, `x1`, ..., their outputs `y0`, `y1`, ..., and timestamps are only checked if you mark them with `Program::with_time_inputs`. Prefer IR 7 files.
 
 Any change to the bits an existing op produces either gets a new op name or raises the minimum version, so an old file never runs differently. The golden files in [`tests/golden/`](../tests/golden/), saved programs of every version with their expected output bits, are written once and never regenerated; `cargo test` checks them, so a silent change fails CI.

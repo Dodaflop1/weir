@@ -196,10 +196,10 @@ pub(crate) fn eval_node<'a>(op: &mut Op, col: &impl Fn(usize) -> &'a [f64], mine
                 Op::Tw(k, a, ts) => k.run(col(*a), col(*ts), v),
                 Op::Cs(c) => {
                     // one instrument: a cross-section of one lane, always present
-                    let (op, xs) = (c.op, col(c.x));
+                    let xs = col(c.x);
                     let (by, among) = (c.by.map(col), c.among.map(col));
                     for (r, (o, &x)) in v.iter_mut().zip(xs).enumerate() {
-                        *o = cs_one(op, x, by.map(|b| b[r]), among.map(|a| a[r]));
+                        *o = cs_one(c, x, by.map(|b| b[r]), among.map(|a| a[r]));
                     }
                 }
             }
