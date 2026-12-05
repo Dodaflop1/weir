@@ -357,6 +357,7 @@ repos:
 | Many instruments | `cs_rank(x, pct=)`, `cs_demean`, `cs_zscore`, `cs_mean`, `cs_sum`, `cs_count`, `cs_top(x, n)`, `cs_bottom(x, n)`, each with optional `by=` (a `Category`) and `among=` (a `Bool` filter), on a panel of instruments (see below) |
 | Composition | calling a `@signal` inside another inlines it, with its units checked |
 | Several outputs | `return {"z": z, "entry": z < -2}`: `backtest` returns a DataFrame and `update` a dict; work shared between outputs is computed once. Annotate with `-> {"z": Ratio, "entry": Bool}` to have the units checked |
+| Portfolios | `@portfolio(capital=, costs=, fills=, long_only=, max_gross=, cash_buffer=, borrow_pct=)` returning `Weights(w, rebalance=)`; a `PortfolioResult` (see [Portfolios](#portfolios-target-weights-and-shared-cash)) |
 | Strategies | `@strategy` returning `Orders(entry=, entry_type=limit(price), exit=, exit_on_close=, stop=, target=, breakeven=, when_in_position=, frozen=)`; sizing `units`, `contracts`, `notional`, `percent_of_equity`, `risk`; `Costs(...)`; `from_entry(r)`; `sleeves=n` for many instruments (see below) |
 | Evaluation (may look ahead) | `weir.research.forward_returns`, `weir.research.information_coefficient`, `weir.research.stats`, `weir.research.random_entry_control` (does a strategy's timing beat random entries with the same exits and costs?) |
 
@@ -531,6 +532,32 @@ res["BTC"].trades, res["BTC"].equity    # one instrument's sleeve
 - **Delisting.** When an instrument's last row comes before the panel's end, a position still open on that row is closed at its close, with costs (exit reason `"close"`). Pass a `_delist` column to mark delistings yourself; live, pass `_delist=True` on the last bar. Strategies with sleeves need `when_in_position="ignore"`.
 - **Tested** like single-instrument strategies: Rust == Python, backtest == live (the cross-sections fed one at a time), and a one-instrument panel equals the plain strategy, bit for bit, on random strategies and random panels with listings, delistings and gaps. `random_entry_control` works on panels, and a panel strategy saves and runs from Rust. See [`examples/panel_momentum.py`](examples/panel_momentum.py) and [design 0004, §10](docs/design/0004-cross-sectional.md#10-phase-5-as-built).
 
+### Portfolios: target weights and shared cash
+
+A `@portfolio` returns `Weights`: the target fraction of the account's equity in each instrument. One account with shared cash trades toward them, so an instrument entering the top quintile can use the money its neighbour just freed. This is phase 1 of [design 0015](docs/design/0015-portfolio-broker.md): it runs on the Python reference engine (`engine="auto"` picks it; `engine="rust"` raises until phase 2).
+
+```python
+from weir import portfolio, Weights, Costs, Price, Time, cs_rank, cs_sum, lag, log, where, weekday
+
+@portfolio(capital=100_000.0, costs=Costs(commission_pct=0.1))   # long only, max_gross=1, cash_buffer=0.01
+def top_quintile(t: Time, open: Price, close: Price) -> Weights:
+    mom = log(lag(close, 1) / lag(close, 8))
+    top = where(cs_rank(mom, pct=True) > 0.8, 1.0, 0.0)
+    return Weights(top / cs_sum(top),                    # equal weights on the top quintile
+                   rebalance=weekday(t, "UTC") == 0)     # every Monday's close
+
+res = top_quintile.backtest(df_long)    # or wide frames, as for signals
+res.equity, res.cash                    # the account, per timestamp
+res.weights                             # the drifted weight per (timestamp, instrument)
+res.fills                               # one row per fill: time, instrument, qty, price, cost, reason
+res.turnover, res.trades, res.stats(periods=365, freq="D")
+```
+
+- **Decided at the close, filled at the next open.** At a close where `rebalance` is true in any instrument, the broker marks the account, solves for the equity left after this rebalance's own costs, and sizes each order as `w * equity / close - units`. The orders fill at the next open: sells first, then buys. Between rebalances the portfolio holds its units, and the weights drift.
+- **A cash account by default.** Negative weights are clipped to 0 (W0905), weights summing above `max_gross` are scaled down to it (W0904), and `cash_buffer=0.01` keeps 1% of equity in cash for the move from the close to the next open. When the buys still cost more than the cash after the sells, every buy is scaled down by one factor (W0906). `long_only=False, max_gross=2` runs a 100/100 long/short book; `borrow_pct` charges interest on shorts and negative cash, and an account whose equity reaches 0 is liquidated.
+- **Missing bars and delistings.** An instrument with no bar at a decision keeps its units and is left out of the sizing; one with no bar at the fill loses its order (`missed`). A position open on an instrument's last bar is closed at that close, as with sleeves.
+- **Reproduces the [crypto study](case-studies/crypto-momentum/)'s own portfolio simulation** to relative 1e-10 on every equity row (observed: below 1e-14), with its five switches: `fills="close"` (an optimistic baseline: W0907), `cost_basis="pre_trade"`, `absent="last_close"`, no delisting closes and `cash_buffer=0`. Tested against invariants recomputed with exact fractions, an independent row schedule and causality on random portfolios. Lots, minimum orders and ticked prices are phase 3, live trading phase 4.
+
 ## Strategies: orders, fills and costs
 
 A `@strategy` is a signal that returns `Orders` instead of a series. The broker that fills them is one more node in the program, so the **trades**, not just the signal, are identical in a backtest and live.
@@ -617,10 +644,11 @@ Weir 0.2 is a working core, not a finished product. The priorities below come fr
 - [x] **Strategies on many instruments**: `@strategy(sleeves=n)` gives each instrument its own broker and sleeve (see [Strategies on many instruments](#strategies-on-many-instruments)).
 - [x] **Case study: [momentum in crypto](case-studies/crypto-momentum/)**, delisted coins included.
 - [x] **Live panels from Python**: `live(universe=...)` for signals and strategies, and the assembler that decides when a timestamp is complete (see [Live on many instruments](#live-on-many-instruments)).
+- [x] **A portfolio broker, phase 1** ([design 0015](docs/design/0015-portfolio-broker.md)): `@portfolio` with target weights and shared cash, on the Python engine (see [Portfolios](#portfolios-target-weights-and-shared-cash)).
 - [x] **Rust guarantees** ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)): no allocation and no panic on the tick path, tested with a counting allocator and fuzz targets (run weekly in CI), the `benches/tick.rs` benchmark, and a C header, [`weir.h`](engine-capi/include/weir.h), with a C smoke test in CI (see [Running a signal from Rust](#running-a-signal-from-rust)).
 
 **Later**
-- [ ] A **portfolio broker** (target weights, shared cash) ([#4](https://github.com/Dodaflop1/weir/issues/4), [design](docs/design/0004-cross-sectional.md)).
+- [ ] The **portfolio broker's** later phases ([design 0015](docs/design/0015-portfolio-broker.md)): the Rust engine, lots and minimum orders, live portfolios.
 - [ ] **Snapshots of live state** and the **crates.io release** ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)).
 - [ ] **JIT compilation** with Cranelift ([#1](https://github.com/Dodaflop1/weir/issues/1)): backtests are already ~1.5× pandas and live updates ~30 ns, so speed is the least-felt limitation.
 - [ ] An optional standalone `.weir` syntax for non-Python deployments.

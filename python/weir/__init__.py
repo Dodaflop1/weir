@@ -27,6 +27,7 @@ from .expr import (day_of_month, days, hour, hours, local_date, microseconds, mi
                    minutes, month, seconds, session_close, session_open, weekday, year)
 from .orders import (Costs, Orders, PanelResult, Result, Strategy, contracts, from_entry, limit, notional,
                      percent_of_equity, risk, strategy, units)
+from .portfolio import Portfolio, PortfolioResult, Weights, portfolio
 from .ticks import round_to_tick
 from .units import Bool, Category, Duration, Notional, Price, Ratio, Time, Volume
 
@@ -55,4 +56,5 @@ __all__ = [
     "has_next", "is_last_bar", "will_delist",
     "strategy", "Strategy", "Orders", "Costs", "Result", "PanelResult", "from_entry", "limit",
     "units", "contracts", "notional", "percent_of_equity", "risk",
+    "portfolio", "Portfolio", "Weights", "PortfolioResult",
 ]

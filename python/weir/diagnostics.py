@@ -360,6 +360,44 @@ feed's clocks: the watermark rule closes a timestamp as soon as any
 instrument reports a later one."""
 
 
+EXPLANATIONS["W0904"] = """Runtime warning: portfolio weights were scaled down to `max_gross`.
+
+At a rebalance, a `@portfolio` (design 0015, D4) caps the sum of absolute
+target weights at `max_gross` (default 1): above it, every weight of that
+rebalance is multiplied by the same factor `max_gross / sum(|w|)`. That is a
+cap, not an error, and a sum below the cap is never scaled up (cash is a
+position). The warning gives the first timestamp and how many rebalances were
+scaled. Normalise the weights in the signal (`x / cs_sum(abs(x))`), or allow
+leverage with `max_gross=2` (a 100/100 long/short book)."""
+
+EXPLANATIONS["W0905"] = """Runtime warning: negative weights in a long-only portfolio were clipped to 0.
+
+A `@portfolio` is a cash account by default (`long_only=True`, design 0015,
+D6): it can't sell what it doesn't hold, so a negative target weight is
+treated as 0. Use `long_only=False` (with `max_gross=2` for a 100/100 book)
+to allow shorts, or produce non-negative weights."""
+
+EXPLANATIONS["W0906"] = """Runtime warning: a cash shortfall scaled a portfolio's buys.
+
+A portfolio's quantities are fixed at the decision's close and filled at the
+next open (design 0015, D3, D5). In a cash account (long only, `max_gross` at
+most 1), when the buys open higher, relative to the close, than the sells, the
+cash after the sells may not pay for every buy: every buy of that fill is then
+scaled by one factor, `available / needed`, and the event is counted. Sells
+are never scaled. The default `cash_buffer=0.01` keeps 1% of equity in cash at
+each rebalance to absorb that move (D15); raise it if the warning is frequent,
+or set it to 0 for a fully invested book that accepts the scaling."""
+
+EXPLANATIONS["W0907"] = """Runtime warning: a portfolio filled at the close its weights read.
+
+`@portfolio(fills="close")` fills each rebalance at the same close the weights
+were computed from (design 0015, D3). No live process can do that: the close is
+known only once the market has closed (the lookahead W0106 catches in orders).
+It is a deliberately optimistic baseline, kept for comparisons such as the
+crypto study's parity test; the default, `fills="tradingview"`, decides at the
+close and fills at the next open. Live portfolios refuse it."""
+
+
 class WeirWarning(UserWarning):
     """A runtime warning from a backtest, e.g. W0901 (probably survivor-only data)."""
 
