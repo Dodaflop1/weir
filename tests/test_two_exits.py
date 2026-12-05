@@ -604,8 +604,11 @@ class Compatibility(unittest.TestCase):
         now = two_exits_compat.digests()
         self.assertEqual(sorted(now), sorted(before))
         for name, d in now.items():
-            with self.subTest(name):
-                self.assertEqual({k: v for k, v in d.items() if k in before[name]}, before[name])
+            for key, want in before[name].items():  # bars_rust / trades_rust only where the engine is built
+                if key in d or not key.endswith("_rust"):
+                    with self.subTest(name=name, key=key):
+                        self.assertEqual(d.get(key), want, f"{name}: `{key}` differs from main before LUC-54")
+        self.assertGreater(sum("bars_python" in d for d in before.values()), 80)  # outputs, not only text
 
 
 # --- planted bugs (design 0016, §6), each caught and then reverted ---------------------------
