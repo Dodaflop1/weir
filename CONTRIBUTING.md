@@ -77,15 +77,16 @@ Publishing to PyPI uses [trusted publishing](https://docs.pypi.org/trusted-publi
 
 ### One-time setup for crates.io (owner)
 
-The Rust crate `weir-signals` (`engine/`) is published from `.github/workflows/crates.yml`, with an API token. Its first release goes out with the next PyPI release, in lockstep (phase 5 of [design 0006](docs/design/0006-rust-api.md), now that snapshots run from Python too): see [The first lockstep release](#the-first-lockstep-release-pypi-and-cratesio) below. Until then, keep publishing off. `weir-capi` is never published (`publish = false`).
+The Rust crate `weir-signals` (`engine/`) is published from `.github/workflows/crates.yml` by [trusted publishing](https://crates.io/docs/trusted-publishing), as PyPI is: the publish job swaps its GitHub OIDC token for a short-lived crates.io token (`rust-lang/crates-io-auth-action`), so no crates.io token is stored anywhere. It is released in lockstep with PyPI, from 0.4.0 (phase 5 of [design 0006](docs/design/0006-rust-api.md)). `weir-capi` is never published (`publish = false`).
 
-1. **The token.** On crates.io, under *Account Settings → API Tokens*, create a token with the scopes `publish-new` and `publish-update`, limited to the crate `weir-signals`, expiring in 90 days. Save it in GitHub as the repository secret `CARGO_REGISTRY_TOKEN` (*Settings → Secrets and variables → Actions → Secrets*). It is only read by the publish job, which runs in the `crates-io` environment.
-   The crates.io account must also have a **verified email address** (*Account Settings → Profile*): without one, crates.io accepts the token but refuses the upload (`400 Bad Request: A verified email address is required to publish crates`). That happened on the first release, 0.4.0; nothing is published, so verify the address and re-run the failed job.
-2. **The token expires after 90 days.** Note the date. Before a release after that, create a new token the same way and replace the secret's value; an expired token makes the publish job fail with a 403, and nothing is published. After the first release, `publish-update` alone is enough. (crates.io also offers trusted publishing, as PyPI does, which needs no token at all; it can only be set up once the crate exists.)
+1. **The trusted publisher** (set up after 0.4.0, the first release, which used an API token: trusted publishing can only be configured once the crate exists). On crates.io, under the crate's *Settings → Trusted Publishing*, a GitHub publisher with owner `Dodaflop1`, repository `weir`, workflow `crates.yml` and environment `crates-io`. The publish job needs `id-token: write`, which it has. Once a release has published this way, delete the old API token on crates.io (*Account Settings → API Tokens*) and the repository secret `CARGO_REGISTRY_TOKEN`; nothing reads them any more.
+2. **A verified email address** on the crates.io account (*Account Settings → Profile*): without one, crates.io refuses the upload (`400 Bad Request: A verified email address is required to publish crates`). That happened on 0.4.0; nothing is published, so verify the address and re-run the failed job.
 3. **The environment.** In *Settings → Environments*, create an environment named `crates-io`, add yourself as a required reviewer, and under *Deployment branches and tags* allow only tags matching `v*`.
 4. **Turn publishing on** (phase 5): add a repository variable `CRATES_PUBLISH` with the value `true`. Until it exists, the publish job is skipped on every tag; the package is still built, documented and checked with a dry run on every PR.
 
 ### The first lockstep release (PyPI and crates.io)
+
+Done for 0.4.0; kept as a record. It used an API token (the `CARGO_REGISTRY_TOKEN` secret), since trusted publishing needs the crate to exist first.
 
 The first release of the crate shares its version with a PyPI release (design 0006, D9). Nothing is published until you tag. In order:
 
@@ -110,7 +111,7 @@ From then on, every release is [Each release](#each-release) with `CRATES_PUBLIS
    ```
 
 3. The `wheels` workflow runs on the tag: it builds and tests every wheel and the sdist, checks the tag matches both version fields, then (after your approval, if you set a reviewer) uploads everything to PyPI.
-4. Once `CRATES_PUBLISH` is `true`, the `crates` workflow also runs on the tag: it checks the docs, the tests, the package and the oldest supported Rust, checks the tag matches the version in `engine/Cargo.toml`, then waits for your approval of the `crates-io` environment and runs `cargo publish -p weir-signals`. Approve it once the PyPI upload has succeeded, so the two registries stay in lockstep. If the token has expired (step 2 of the setup above), replace the secret and re-run the failed job.
+4. Once `CRATES_PUBLISH` is `true`, the `crates` workflow also runs on the tag: it checks the docs, the tests, the package and the oldest supported Rust, checks the tag matches the version in `engine/Cargo.toml`, then waits for your approval of the `crates-io` environment, gets a short-lived token by trusted publishing and runs `cargo publish -p weir-signals`. Approve it once the PyPI upload has succeeded, so the two registries stay in lockstep. If crates.io refuses the token, check the trusted publisher's settings against the workflow file name and environment (setup step 1), then re-run the failed job.
 5. Check the PyPI page, then `pip install weir-signals==0.2.0` in a fresh environment; check the crates.io page and that [docs.rs](https://docs.rs/weir-signals) built the docs. Optionally create a GitHub release from the tag.
 
 Neither PyPI nor crates.io accepts the same version twice. If a release is broken, fix it and release the next version (on crates.io, also `cargo yank` the broken one).
