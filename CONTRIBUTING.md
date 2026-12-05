@@ -9,6 +9,7 @@
 | `python/weir/diagnostics.py` | Error codes, source spans, rendering, `explain_error` |
 | `python/weir/compiler.py` | `@signal`: trace → report → lower to IR (CSE, constant folding) → run |
 | `python/weir/engine_py.py` | Reference engine: the readable specification of every kernel |
+| `python/weir/timeframes.py` | Higher timeframes (design 0018): `timeframe()`, its accessors and clocks |
 | `engine/src/lib.rs` | `weir-signals`, the engine's public Rust API: `Program`, `Stream`, `LoadError`, `TickError` (design 0006) |
 | `engine/src/kernels.rs` | Rust kernels, mirroring `engine_py.py` operation for operation (private, like every module below) |
 | `engine/src/ir.rs` | IR parser |
@@ -19,7 +20,7 @@
 ## Adding an operator
 
 1. **Front end** (`expr.py`): add the public function. Validate its inputs, decide its output unit, and `report()` a `Diagnostic` for misuse. Export it in `__init__.py`.
-2. **IR** (`compiler.py`): add the op name to `ARITY`, and to `STATELESS` or `_STATE`.
+2. **IR** (`compiler.py`): add the op name to `ARITY`, and to `STATELESS` or `_STATE`. A stateful op also goes in `expr.STATEFUL`, so that on a higher timeframe (design 0018) it steps only where its clock ticks, and its public function takes `on=` (decorate it with `_takes_on`).
    (`scan` is the one op with a nested program, its loop body; see `Body` in `compiler.py` and `Scan` in `program.rs`. An op that can run inside a scan body needs no extra work: bodies use the same row schedule.)
    An op with several outputs (like `scan`) is followed in the IR by one `slot` node per extra output. Give it `Node.n_out` and `make_multi` in Python and `Op::n_outputs` in Rust; both schedules then write all its outputs in one step.
 3. **Reference kernel** (`engine_py.py`): write the clearest correct version. For a stateful op, write a class with `step(x) -> y`.
