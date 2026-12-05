@@ -11,6 +11,8 @@
 //! schedules (`Program::backtest_panel` and `PanelStream::update`, which
 //! adds each lane when it first appears).
 //! `NAME.weir-ir` with `NAME.error` must be refused with that error.
+// Not in the published crate, so not bound by its `rust-version` (Cargo.toml).
+#![allow(clippy::incompatible_msrv)]
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -217,10 +219,10 @@ fn refused_golden_files_give_their_error() {
         };
         assert_eq!(got, want.join(" "), "{name}: {err}");
     }
-    let future = Program::load(golden_dir().join("v9_future.weir-ir")).unwrap_err();
+    let future = Program::load(golden_dir().join("v10_future.weir-ir")).unwrap_err();
     assert_eq!(
         future.to_string(),
-        "unsupported IR version 9: this engine reads IR 1 to 8; the file was written by weir-signals 9.0.0; \
+        "unsupported IR version 10: this engine reads IR 1 to 9; the file was written by weir-signals 10.0.0; \
          upgrade weir-signals"
     );
 }

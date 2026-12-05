@@ -32,11 +32,28 @@ the Python engine (the program file is unchanged but for a comment).
 became `v9_future` when IR 8 was added, as `v6_panel` did before it: it pins
 the refusal of a version this engine does not read yet.
 
+`v9_portfolio` is a portfolio (design 0015, phase 2): IR 9, whose `portfolio`
+op trades target weights from one shared cash account. It has a
+`.panel-golden` (six instruments that list, delist with positions open, miss
+a rebalance and a fill, a NaN open, cash shortfalls, weights scaled and
+clipped, borrow) and a `.golden` (the same program on one instrument, a lane
+of one, delisting on its last bar). `v9_future` became `v10_future` when IR 9
+was added.
+
 `v1_` to `v6_` files are the node format of IR 1 to 6 (what
-`signal.ir.to_text()` writes, with the header set to the version); `v7_`
-and `v8_` files were written by `signal.save()`.
+`signal.ir.to_text()` writes, with the header set to the version); `v7_`,
+`v8_` and `v9_` files were written by `signal.save()`.
 
 **Never regenerate these files.** They pin what existing programs compute: if
 a change makes one fail, the change alters the output of a saved program,
 which needs a new op name or a higher minimum IR version instead (0006, D2).
 Add new files for new ops or versions.
+
+`snapshots/` pins the snapshot format (design 0006, D7) across languages:
+`golden_state.weir-ir` (saved by `signal.save()`), `golden_state.ticks` (its
+input and output bits, tick by tick, with a `snapshot` line where the snapshot
+was taken) and `golden_state.weir-state`, the snapshot Python's reference
+engine wrote there (the Rust engine wrote the same bytes). The Rust test
+`a_snapshot_written_by_python_restores_and_continues` (`engine/tests/snapshot.rs`)
+and `tests/test_snapshots.py` restore it and require the recorded bits after
+it, and that the same ticks still give the same bytes.

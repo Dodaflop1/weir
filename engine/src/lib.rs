@@ -28,7 +28,15 @@
 //! state and steps only on its own rows; the `cs_*` ops (`cs_rank`,
 //! `cs_zscore`, ...) compare the lanes present at the same row. A panel
 //! strategy (IR 8) runs one broker per lane, each with its own sleeve of the
-//! capital, and sums the sleeves into the account with `cs_account`.
+//! capital, and sums the sleeves into the account with `cs_account`. A
+//! portfolio (IR 9, design 0015) trades target weights across the lanes from
+//! one shared cash account, with one `portfolio` node.
+//!
+//! **Restarts** (design 0006, D7): [`Stream::snapshot`] saves a stream's
+//! exact state as bytes and [`Stream::restore`] brings it back, continuing
+//! bit for bit as if it had never stopped, so a live process needn't replay
+//! its history. [`PanelStream`] has the same pair. Bytes of another program,
+//! changed or cut short are a [`SnapshotError`], never a panic.
 //!
 //! Inputs are positional slices of `f64`, in the order [`Program::inputs`]
 //! lists them. Timestamps are integer microseconds since the Unix epoch, held
@@ -45,7 +53,17 @@
 //! representative history. A [`PanelStream`] also allocates when it adds a
 //! lane. Rejected calls ([`TickError`]) don't allocate either: the error
 //! holds numbers only, and its message is built by `Display`.
+//!
+//! The [crate README](https://github.com/Dodaflop1/weir/blob/main/engine/README.md)
+//! walks through all of this with runnable examples, and
+//! [`docs/rust.md`](https://github.com/Dodaflop1/weir/blob/main/docs/rust.md)
+//! is the full guide, with the file format and the C header.
 #![warn(missing_docs)]
+
+// The README's examples run as doctests, so the crates.io page can't go stale.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;
 
 mod batch;
 mod broker;
@@ -53,7 +71,11 @@ mod cs;
 mod ir;
 mod kernels;
 mod panel;
+mod portfolio;
+mod snapshot;
 mod stream;
+
+pub use snapshot::SnapshotError;
 
 use std::fmt;
 use std::path::Path;
@@ -153,8 +175,8 @@ pub struct PanelOverflows {
 }
 
 impl Program {
-    /// Parse IR text: a file saved by Python's `signal.save(path)` (IR 7, or
-    /// IR 8 for a panel strategy), or the text of `signal.ir.to_text()` (IR 1–6).
+    /// Parse IR text: a file saved by Python's `signal.save(path)` (IR 7,
+    /// IR 8 for a panel strategy, IR 9 for a portfolio), or the text of `signal.ir.to_text()` (IR 1–6).
     ///
     /// IR 7 names every input and output and declares which inputs are
     /// timestamps. IR 1–6 has none of that: its inputs are called `x0`, `x1`,
@@ -304,6 +326,22 @@ impl Program {
     ///
     /// Gives the same bits as feeding the rows one by one to a fresh
     /// [`Stream`]. Timestamp inputs must not go backwards.
+    ///
+    /// ```
+    /// use weir_signals::Program;
+    ///
+    /// // `close - lag(close, 1)`
+    /// let ir = "weir-ir 7\nsignal change\ninput 0 close Price\noutput 0 value Price\n\
+    ///           inputs 1\nnodes 3\ninput 0 1 0.0\nlag 1 0 1 1.0\nsub 2 0 1 0\noutput 2\n";
+    /// let program = Program::from_ir(ir)?;
+    /// let close = [100.0, 101.5, 101.0];
+    /// let mut out = [0.0; 3];
+    /// let overflows = program.backtest(&[&close], &mut out)?;
+    /// assert!(out[0].is_nan());
+    /// assert_eq!(&out[1..], &[1.5, -0.5]);
+    /// assert_eq!(overflows.count, 0);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn backtest(&self, inputs: &[&[f64]], out: &mut [f64]) -> Result<Overflows, TickError> {
         let t = self.rows_of(inputs, out.len())?;
         check_columns(&self.inner.time_inputs, inputs, &[])?;
@@ -337,6 +375,24 @@ impl Program {
     ///
     /// Gives the same bits as feeding the rows one by one to a fresh
     /// [`PanelStream`]. Each lane's timestamps must not go backwards.
+    ///
+    /// ```
+    /// use weir_signals::Program;
+    ///
+    /// // `cs_demean(close)`: each lane's close minus the mean of the lanes present
+    /// let ir = "weir-ir 7\nsignal demeaned\ninput 0 close Price\noutput 0 value Price\n\
+    ///           inputs 1\nlanes 1\nnodes 4\ninput 0 1 0.0\nconst 0 1 nan\nconst 0 1 nan\n\
+    ///           cs_demean 3 0 1 2 0\noutput 3\n";
+    /// let program = Program::from_ir(ir)?;
+    /// let (lanes, rows) = (2, 2);
+    /// let close = [10.0, 11.0, /* lane 1: */ 20.0, 0.0];
+    /// let presence = [true, true, /* lane 1: */ true, false];
+    /// let mut out = [0.0; 4];
+    /// program.backtest_panel(&[&close], &presence, lanes, rows, &mut out)?;
+    /// assert_eq!(&out[..3], &[-5.0, 0.0, 5.0]); // row 1 has lane 0 alone
+    /// assert!(out[3].is_nan()); // lane 1 is absent at row 1
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn backtest_panel(&self, inputs: &[&[f64]], presence: &[bool], lanes: usize, rows: usize, out: &mut [f64])
                           -> Result<PanelOverflows, TickError> {
         let (n, k) = (self.inner.inputs.len(), self.inner.outputs.len());
@@ -477,6 +533,19 @@ impl Stream {
     /// Feed history tick by tick, e.g. at start-up to fill the windows.
     /// `columns` holds one column per input, all the same length. Everything
     /// is checked before the first tick runs, so an error changes nothing.
+    ///
+    /// ```
+    /// use weir_signals::Program;
+    ///
+    /// // `close - lag(close, 1)`
+    /// let ir = "weir-ir 7\nsignal change\ninput 0 close Price\noutput 0 value Price\n\
+    ///           inputs 1\nnodes 3\ninput 0 1 0.0\nlag 1 0 1 1.0\nsub 2 0 1 0\noutput 2\n";
+    /// let mut stream = Program::from_ir(ir)?.stream();
+    /// stream.warmup(&[&[99.0, 100.0]])?;
+    /// assert_eq!(stream.ticks(), 2);
+    /// assert_eq!(stream.update(&[101.5])?, 1.5); // the first live tick already has history
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn warmup(&mut self, columns: &[&[f64]]) -> Result<(), TickError> {
         let t = self.rows_of_history(columns, None)?;
         self.feed(columns, t, |_, _| {});
@@ -522,6 +591,84 @@ impl Stream {
     /// The program this stream runs.
     pub fn program(&self) -> &Program {
         &self.program
+    }
+
+    /// The stream's exact state as bytes: a snapshot (design 0006, D7).
+    /// [`Stream::restore`] turns it back into a stream that continues bit
+    /// for bit as this one would, so a live process can restart without
+    /// replaying its history. The bytes hold every kernel's state, the
+    /// timestamps last seen, the tick and overflow counts, and the program's
+    /// fingerprint, under a checksum; the format is in `docs/rust.md`.
+    ///
+    /// Allocates the returned vector; [`Stream::snapshot_into`] writes into
+    /// a buffer of yours instead. Never on the tick path.
+    pub fn snapshot(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.snapshot_len()];
+        let n = self.write_snapshot(&mut out);
+        out.truncate(n);
+        out
+    }
+
+    /// The length in bytes of the snapshot [`Stream::snapshot`] would give
+    /// now. It changes as the windows that keep a varying number of points
+    /// (time windows, rolling minima and maxima) gain or lose them, by 16
+    /// bytes a point. Doesn't allocate.
+    pub fn snapshot_len(&self) -> usize {
+        self.write_snapshot(&mut [])
+    }
+
+    /// Write the snapshot into `out` and return its length; the bytes after
+    /// it are left as they were. A buffer shorter than the snapshot is
+    /// [`SnapshotError::BufferTooSmall`], with the length needed (its
+    /// contents are then unspecified). Never allocates.
+    pub fn snapshot_into(&self, out: &mut [u8]) -> Result<usize, SnapshotError> {
+        let got = out.len();
+        let needed = self.write_snapshot(out);
+        if needed > got {
+            return Err(SnapshotError::BufferTooSmall { needed, got });
+        }
+        Ok(needed)
+    }
+
+    /// A stream with the state in `bytes`, a snapshot taken by
+    /// [`Stream::snapshot`] from a stream of `program` (the same program:
+    /// the fingerprints must match). It continues bit for bit as the stream
+    /// that took the snapshot would have.
+    ///
+    /// Any bytes give a stream or a [`SnapshotError`], never a panic: a
+    /// snapshot of another program is [`SnapshotError::WrongProgram`], any
+    /// changed byte (the checksum) or impossible state is
+    /// [`SnapshotError::Corrupt`], and cut-short bytes are
+    /// [`SnapshotError::Truncated`]. Restoring allocates, and doesn't keep a
+    /// reservation made with [`Stream::reserve_time_windows`]: reserve again
+    /// after restoring.
+    pub fn restore(program: &Program, bytes: &[u8]) -> Result<Stream, SnapshotError> {
+        let inner = &program.inner;
+        let (mut r, header) =
+            snapshot::open(bytes, snapshot::Kind::Stream, inner.ir.fingerprint, &inner.time_inputs)?;
+        let mut stream = program.stream();
+        stream.ticks = header.ticks;
+        stream.rows.overflow = kernels::Overflow { count: header.overflow.0, first_row: header.overflow.1 };
+        for last in &mut stream.last_time {
+            *last = r.f64()?;
+            r.check(!last.is_nan(), "a NaN timestamp")?;
+        }
+        ir::load_ops(&mut stream.rows.ops, &mut r)?;
+        r.finish()?;
+        Ok(stream)
+    }
+
+    /// Write the snapshot into `out`, as far as it fits; returns its full length.
+    fn write_snapshot(&self, out: &mut [u8]) -> usize {
+        let inner = &self.program.inner;
+        let mut w = snapshot::Writer::new(out);
+        let o = &self.rows.overflow;
+        w.header(snapshot::Kind::Stream, inner.ir.fingerprint, &inner.time_inputs, self.ticks, (o.count, o.first_row));
+        for &t in &self.last_time {
+            w.f64(t);
+        }
+        ir::save_ops(&self.rows.ops, &mut w);
+        w.seal()
     }
 
     /// Check one tick and, if it is accepted, record its timestamps. Nothing
@@ -615,6 +762,33 @@ impl PanelStream {
     /// allocates (see [`PanelStream::reserve_lanes`]); otherwise the call
     /// allocates no more than [`Stream::update`] does: nothing, unless a time
     /// window grows past the most points it has held.
+    ///
+    /// ```
+    /// use weir_signals::{Program, TickError};
+    ///
+    /// // `cs_demean(close)`: each lane's close minus the mean of the lanes present
+    /// let ir = "weir-ir 7\nsignal demeaned\ninput 0 close Price\noutput 0 value Price\n\
+    ///           inputs 1\nlanes 1\nnodes 4\ninput 0 1 0.0\nconst 0 1 nan\nconst 0 1 nan\n\
+    ///           cs_demean 3 0 1 2 0\noutput 3\n";
+    /// let mut live = Program::from_ir(ir)?.panel_stream();
+    ///
+    /// let mut out = [0.0; 2];
+    /// live.update(&[10.0, 20.0], &[true, true], &mut out)?;
+    /// assert_eq!(out, [-5.0, 5.0]);
+    ///
+    /// // A third instrument lists; lane 0 is absent from this cross-section.
+    /// let mut out = [0.0; 3];
+    /// live.update(&[0.0, 21.0, 31.0], &[false, true, true], &mut out)?;
+    /// assert!(out[0].is_nan());
+    /// assert_eq!(&out[1..], &[-5.0, 5.0]);
+    /// assert_eq!(live.lanes(), 3);
+    ///
+    /// // Lanes are never removed: fewer than before is rejected, and nothing changes.
+    /// let err = live.update(&[1.0, 2.0], &[true, true], &mut [0.0; 2]).unwrap_err();
+    /// assert_eq!(err, TickError::LaneCount { lanes: 3, got: 2 });
+    /// assert_eq!(live.ticks(), 2);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn update(&mut self, values: &[f64], presence: &[bool], out: &mut [f64]) -> Result<(), TickError> {
         let inner = &self.program.inner;
         let (n_in, k, lanes) = (inner.inputs.len(), inner.outputs.len(), presence.len());
@@ -679,6 +853,75 @@ impl PanelStream {
     /// every lane added later (see [`Stream::reserve_time_windows`]).
     pub fn reserve_time_windows(&mut self, n: usize) {
         self.rows.reserve_time_windows(n);
+    }
+
+    /// The panel's exact state as bytes: a snapshot, as [`Stream::snapshot`].
+    /// It holds every lane (every instrument that has listed, present now or
+    /// not) with its kernels' state and last timestamps, so lanes listing
+    /// after a restore get the numbers they would have had.
+    pub fn snapshot(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.snapshot_len()];
+        let n = self.write_snapshot(&mut out);
+        out.truncate(n);
+        out
+    }
+
+    /// The length of [`PanelStream::snapshot`]'s bytes now. Doesn't allocate.
+    pub fn snapshot_len(&self) -> usize {
+        self.write_snapshot(&mut [])
+    }
+
+    /// Write the snapshot into `out`, as [`Stream::snapshot_into`]. Never allocates.
+    pub fn snapshot_into(&self, out: &mut [u8]) -> Result<usize, SnapshotError> {
+        let got = out.len();
+        let needed = self.write_snapshot(out);
+        if needed > got {
+            return Err(SnapshotError::BufferTooSmall { needed, got });
+        }
+        Ok(needed)
+    }
+
+    /// A panel stream with the state in `bytes`, a snapshot taken by
+    /// [`PanelStream::snapshot`] from a panel stream of `program`. As
+    /// [`Stream::restore`]: never panics, allocates, and doesn't keep
+    /// reservations ([`PanelStream::reserve_lanes`],
+    /// [`PanelStream::reserve_time_windows`]).
+    pub fn restore(program: &Program, bytes: &[u8]) -> Result<PanelStream, SnapshotError> {
+        let inner = &program.inner;
+        let (mut r, header) = snapshot::open(bytes, snapshot::Kind::Panel, inner.ir.fingerprint, &inner.time_inputs)?;
+        let mut panel = program.panel_stream();
+        panel.ticks = header.ticks;
+        panel.rows.overflow = kernels::Overflow { count: header.overflow.0, first_row: header.overflow.1 };
+        // each lane takes at least a tag per node, so the count can't ask for more than the bytes hold
+        let lanes = r.len(inner.ir.ops.len())?;
+        panel.reserve_lanes(lanes);
+        for lane in 0..lanes {
+            panel.add_lane();
+            for last in &mut panel.last_time[lane] {
+                *last = r.f64()?;
+                r.check(!last.is_nan(), "a NaN timestamp")?;
+            }
+            ir::load_ops(panel.rows.lane_ops_mut(lane), &mut r)?;
+        }
+        panel.rows.load_cross(&mut r)?;
+        r.finish()?;
+        Ok(panel)
+    }
+
+    fn write_snapshot(&self, out: &mut [u8]) -> usize {
+        let inner = &self.program.inner;
+        let mut w = snapshot::Writer::new(out);
+        let o = &self.rows.overflow;
+        w.header(snapshot::Kind::Panel, inner.ir.fingerprint, &inner.time_inputs, self.ticks, (o.count, o.first_row));
+        w.usize(self.rows.lanes());
+        for (lane, last) in self.last_time.iter().enumerate() {
+            for &t in last {
+                w.f64(t);
+            }
+            ir::save_ops(self.rows.lane_ops(lane), &mut w);
+        }
+        self.rows.save_cross(&mut w);
+        w.seal()
     }
 
     /// The number of lanes (instruments) so far.
@@ -933,3 +1176,5 @@ impl std::error::Error for TickError {}
 mod tests;
 #[cfg(test)]
 mod panel_tests;
+#[cfg(test)]
+mod portfolio_tests;

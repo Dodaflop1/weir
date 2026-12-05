@@ -255,6 +255,44 @@ and q at most 2^53 (9007199254740992): 0.01, 0.25, 5 or 1/3, say, but not
 fixed-size integers, with no allocation per tick. The check applies wherever
 a tick appears: input and return annotations, `retick(x, tick)` and a
 `scan`'s `unit=`. For a grid outside this range, use plain `Price`.""",
+    "W0211": """Mixed clocks: a stateful operator reads a higher timeframe and other clocks.
+
+Every value has a clock (design 0018, D7): the base rows, or a timeframe such
+as `day = timeframe("1D", bar="15min")`. `day.last(close)` ticks once per
+completed day, and a stateful operator (`lag`, `rolling_*`, `ema`, `scan`,
+`bars_since`, time windows ...) whose inputs all tick on `day` steps only when
+`day` ticks: `rolling_mean(day.last(close), 20)` is a 20-day SMA.
+
+When the inputs mix `day` with the base rows (or another timeframe), "20 of
+what?" has no safe default, so it is an error. Say which clock it steps on:
+`on=day` steps once per day, reading the base values at the day's closing row;
+`on="bar"` steps on every base row, reading the held daily value. Also raised
+for a timeframe accessor whose input is already on a higher timeframe
+(`week.last(day.last(close))`: aggregate the base rows instead) or that reads a
+`scan`'s state inside its step, and for an `on=` that is not a timeframe or
+"bar".""",
+    "W0212": """An invalid or unsupported timeframe.
+
+`timeframe(spec, bar=...)` takes a duration that divides a day evenly
+("1min" to "12h"), "1D" (UTC days, 00:00 to 00:00) or "1W" (weeks from Monday
+00:00 UTC), and `bar=`, the base bars' length: a bucket closes on the first
+row whose end reaches the bucket's end, which needs the bar length (it can't be
+inferred without reading ahead). The spec must be longer than `bar` and a
+whole number of bars.
+
+Multi-day periods ("3D") are refused: they need an origin that pandas,
+exchanges and charting tools all choose differently. In this release only the
+default calendar, "24/7" in UTC, is built; time zones, months, "FX" and
+exchange calendars come with phase 2 of design 0018.""",
+    "W0213": """A developing bar (`so_far`) where a completed bar is meant.
+
+`day.so_far.last(close)` is today's close so far, including the current row:
+causal, but the bar is still open. A stateful operator on the daily clock
+(`rolling_mean(x, 20, on=day)`, or one whose inputs tick on `day`) steps on the
+rows where a day closes. On such a row the `so_far` value equals the completed
+one, but after a gap (the day's last bar missing) it is already the next day's,
+so the operator would read the wrong bar. Use the completed accessor,
+`day.last(close)`.""",
     "W0301": """Invalid window or lag.
 
 Windows and lags must be constants known at compile time: a whole number of
@@ -302,8 +340,15 @@ A `@strategy` takes `open`, `high`, `low` and `close` inputs (all `Price`) and
 returns `Orders(...)`. `entry` is a ratio (+1 long, -1 short, 0 nothing), `exit`
 is a condition, and `stop` / `target` / `breakeven` are prices or
 `from_entry(r)` with a ratio `r`. `risk()` sizing needs a stop. `entry_type` is
-"market" or `limit(price)`; limit entries and `exit_on_close` need
-`when_in_position="ignore"` (with "reverse" a bar could hold two exits).""",
+"market" or `limit(price)`; limit entries need `when_in_position="ignore"`: a
+reversing limit would close the position and open the other side intrabar,
+which needs a fill rule for the bracket and the limit in one bar (design 0016,
+§3.4). Use a market entry to reverse.
+
+`when_in_position="reverse"` works with `exit_on_close=` and with sleeves (a
+delisting is a market-on-close exit): a bar can then reverse at the open and
+close the new position at the close, and the second exit is reported in
+`exit2_price`, `exit2_reason` and `exit2_pnl` (design 0016).""",
 }
 
 
@@ -318,6 +363,13 @@ silently disagree, e.g. with an older tz database (design 0006, D3).
 
 Compute the field before the signal and pass it in as an ordinary input
 (`is_open: Bool`, `hour_of_day: Ratio`), or run the signal from Python."""
+
+EXPLANATIONS["W0503"] = """A signal with a timeframe can't be saved for the Rust engine yet.
+
+Higher timeframes (design 0018) run on the Python engine only in this release:
+`backtest` and `live` work, and `engine="auto"` picks Python for them. The
+`tf` operator, its gates and calendar tables join the IR, and so the Rust
+engine and `save()`, in phase 3. `engine="rust"` raises until then."""
 
 EXPLANATIONS["W0502"] = """No longer raised: cross-sectional (panel) signals save like any other.
 
@@ -343,6 +395,71 @@ timestamp (same microsecond). If the instruments are on different clocks
 (ticks, or bars stamped at different times), most cross-sections hold a single
 instrument: ranks are all 1 and z-scores NaN. Put the data on a common clock
 first (resampling is a data step outside the signal)."""
+
+
+EXPLANATIONS["W0903"] = """Runtime warning: a late tick was dropped.
+
+A live panel's Assembler (design 0004, D6) closes a timestamp when every
+expected instrument has reported it, when any instrument reports a later
+timestamp, or when its deadline passes. A tick that arrives after its
+timestamp closed is late: it is dropped, so its instrument is absent at that
+timestamp, for its own state (`lag`, windows, its broker) too, exactly as the
+log records it. `backtest(live.log)` therefore still equals live.
+
+Each late tick is in `Assembler.late`, in the next closed step's `late`, and
+passed to `on_late`. If ticks are often late, raise the deadline, or check the
+feed's clocks: the watermark rule closes a timestamp as soon as any
+instrument reports a later one."""
+
+
+EXPLANATIONS["W0904"] = """Runtime warning: portfolio weights were scaled down to `max_gross`.
+
+At a rebalance, a `@portfolio` (design 0015, D4) caps the sum of absolute
+target weights at `max_gross` (default 1): above it, every weight of that
+rebalance is multiplied by the same factor `max_gross / sum(|w|)`. That is a
+cap, not an error, and a sum below the cap is never scaled up (cash is a
+position). The warning gives the first timestamp and how many rebalances were
+scaled. Normalise the weights in the signal (`x / cs_sum(abs(x))`), or allow
+leverage with `max_gross=2` (a 100/100 long/short book)."""
+
+EXPLANATIONS["W0905"] = """Runtime warning: negative weights in a long-only portfolio were clipped to 0.
+
+A `@portfolio` is a cash account by default (`long_only=True`, design 0015,
+D6): it can't sell what it doesn't hold, so a negative target weight is
+treated as 0. Use `long_only=False` (with `max_gross=2` for a 100/100 book)
+to allow shorts, or produce non-negative weights."""
+
+EXPLANATIONS["W0906"] = """Runtime warning: a cash shortfall scaled a portfolio's buys.
+
+A portfolio's quantities are fixed at the decision's close and filled at the
+next open (design 0015, D3, D5). In a cash account (long only, `max_gross` at
+most 1), when the buys open higher, relative to the close, than the sells, the
+cash after the sells may not pay for every buy: every buy of that fill is then
+scaled by one factor, `available / needed`, and the event is counted. Sells
+are never scaled. The default `cash_buffer=0.01` keeps 1% of equity in cash at
+each rebalance to absorb that move (D15); raise it if the warning is frequent,
+or set it to 0 for a fully invested book that accepts the scaling."""
+
+EXPLANATIONS["W0907"] = """Runtime warning: a portfolio filled at the close its weights read.
+
+`@portfolio(fills="close")` fills each rebalance at the same close the weights
+were computed from (design 0015, D3). No live process can do that: the close is
+known only once the market has closed (the lookahead W0106 catches in orders).
+It is a deliberately optimistic baseline, kept for comparisons such as the
+crypto study's parity test; the default, `fills="tradingview"`, decides at the
+close and fills at the next open. Live portfolios refuse it."""
+
+
+EXPLANATIONS["W0909"] = """Runtime warning: base bars straddle a timeframe's bucket boundary.
+
+A timeframe (design 0018) puts each base row in the bucket containing its
+start, and closes a bucket on the first row whose end (`t + bar`) reaches the
+bucket's end. A row with `t < end < t + bar` starts in one bucket and ends in
+the next: it counts in the first and closes it, though part of it lies after
+the boundary. On "24/7" data this means the bars aren't aligned with the
+buckets (15-minute bars stamped at :07), or `bar=` is wrong. Align the bars
+(resample them so they start on the bar grid) or fix `bar=`. The warning names
+the first such row."""
 
 
 class WeirWarning(UserWarning):

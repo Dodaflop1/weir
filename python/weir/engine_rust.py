@@ -10,6 +10,7 @@ import sys
 import numpy as np
 
 from . import clock
+from . import snapshot as _snap
 from .ticks import warn_overflow
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -37,6 +38,12 @@ class _PanelOverflow(ctypes.Structure):
     _fields_ = [("count", ctypes.c_uint64), ("first_row", ctypes.c_size_t), ("first_lane", ctypes.c_size_t)]
 
 
+class _SnapshotError(ctypes.Structure):
+    """``WeirSnapshotError`` in ``engine-capi/include/weir.h``: why a snapshot was refused."""
+    _fields_ = [("kind", ctypes.c_uint32), ("expected", ctypes.c_uint64), ("found", ctypes.c_uint64),
+                ("offset", ctypes.c_size_t), ("needed", ctypes.c_size_t), ("got", ctypes.c_size_t)]
+
+
 _TIME_WENT_BACK, _TIME_IS_NAN = 4, 5
 _bptr = ctypes.POINTER(ctypes.c_uint8)
 
@@ -58,6 +65,9 @@ def _load():
     lib.weir_compile_with_time_inputs.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t,
                                                   ctypes.c_char_p, ctypes.c_size_t]
     lib.weir_compile_with_time_inputs.restype = ctypes.c_void_p
+    # Pointer results must be declared: ctypes' default restype (c_int) truncates them to 32 bits.
+    lib.weir_program_from_ir.argtypes = [ctypes.c_char_p]
+    lib.weir_program_from_ir.restype = ctypes.c_void_p
     lib.weir_program_free.argtypes = [ctypes.c_void_p]
     lib.weir_program_free.restype = None
     lib.weir_batch.argtypes = [ctypes.c_void_p, ctypes.POINTER(_dptr), ctypes.c_size_t, ctypes.c_size_t, _dptr,
@@ -100,6 +110,23 @@ def _load():
     lib.weir_panel_stream_last_error.restype = ctypes.c_int
     lib.weir_panel_stream_overflowed.argtypes = [ctypes.c_void_p]
     lib.weir_panel_stream_overflowed.restype = ctypes.c_uint64
+    lib.weir_panel_stream_reserve_lanes.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    lib.weir_panel_stream_reserve_lanes.restype = ctypes.c_int
+    lib.weir_panel_stream_lanes.argtypes = [ctypes.c_void_p]
+    lib.weir_panel_stream_lanes.restype = ctypes.c_size_t
+    # snapshots (design 0006, D7)
+    lib.weir_last_error.argtypes = []
+    lib.weir_last_error.restype = ctypes.c_char_p
+    lib.weir_program_fingerprint.argtypes = [ctypes.c_void_p]
+    lib.weir_program_fingerprint.restype = ctypes.c_uint64
+    lib.weir_stream_ticks.argtypes = [ctypes.c_void_p]
+    lib.weir_stream_ticks.restype = ctypes.c_uint64
+    for kind in ("stream", "panel_stream"):
+        snap, restore = getattr(lib, f"weir_{kind}_snapshot"), getattr(lib, f"weir_{kind}_restore")
+        snap.argtypes = [ctypes.c_void_p, _bptr, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+        snap.restype = ctypes.c_int
+        restore.argtypes = [ctypes.c_void_p, _bptr, ctypes.c_size_t, ctypes.POINTER(_SnapshotError)]
+        restore.restype = ctypes.c_void_p
     _lib = lib
     return lib
 
@@ -114,8 +141,35 @@ def _col_ptrs(columns):
     return cols, arr
 
 
+def _snapshot(fn, h) -> bytes:
+    """A stream's snapshot through the C ABI's two calls: the size, then the bytes."""
+    n = ctypes.c_size_t()
+    if fn(h, None, 0, ctypes.byref(n)) != 0:
+        raise RuntimeError("engine error while sizing a snapshot")
+    buf = (ctypes.c_uint8 * max(1, n.value))()
+    if fn(h, buf, n.value, ctypes.byref(n)) != 0:
+        raise RuntimeError("engine error while writing a snapshot")
+    return bytes(buf[:n.value])
+
+
+def _restore(lib, fn, program_h, data):
+    """A new stream handle restored from ``data``, or the snapshot error as a Python exception."""
+    data = bytes(data)
+    buf = (ctypes.c_uint8 * max(1, len(data))).from_buffer_copy(data or b"\0")
+    err = _SnapshotError()
+    h = fn(program_h, buf, len(data), ctypes.byref(err))
+    if not h:
+        msg = (lib.weir_last_error() or b"").decode()
+        raise _snap.from_c(err.kind, err.expected, err.found, err.offset, err.needed, err.got, msg)
+    return h
+
+
 class RustProgram:
-    def __init__(self, ir):
+    """A program in the Rust engine. ``text`` is the program's text as a Rust
+    process loads it (a saved signal's IR 7 / 8, so that snapshots name the
+    same fingerprint as ``Program::load`` of the saved file), else ``ir.to_text()``."""
+
+    def __init__(self, ir, text: str | None = None):
         lib = _load()
         if lib is None:
             raise RuntimeError(f"Rust engine unavailable: {_load_error}")
@@ -125,7 +179,8 @@ class RustProgram:
         err = ctypes.create_string_buffer(512)
         # timestamp inputs: the engine rejects ticks that go back in time
         times = [i for i, (_, ty) in enumerate(getattr(ir, "inputs", ())) if ty.is_time]
-        h = lib.weir_compile_with_time_inputs(ir.to_text().encode(), (ctypes.c_size_t * max(1, len(times)))(*times),
+        text = ir.to_text() if text is None else text
+        h = lib.weir_compile_with_time_inputs(text.encode(), (ctypes.c_size_t * max(1, len(times)))(*times),
                                               len(times), err, len(err))
         if not h:
             raise RuntimeError(f"engine rejected IR: {err.value.decode()}")
@@ -178,18 +233,30 @@ class RustProgram:
             warn_overflow(overflow.count, int(rows[r, lane]) if rows is not None else r)
         return out.transpose(0, 2, 1)
 
+    @property
+    def fingerprint(self) -> int:
+        return self._lib.weir_program_fingerprint(self._h)
+
     def stream(self) -> "RustStream":
         return RustStream(self)
 
     def panel_stream(self) -> "RustPanelStream":
         return RustPanelStream(self)
 
+    def restore(self, data) -> "RustStream":
+        """A stream restored from ``data`` (``Stream::restore``); raises a ``weir.snapshot.SnapshotError``."""
+        return RustStream(self, _restore(self._lib, self._lib.weir_stream_restore, self._h, data))
+
+    def restore_panel(self, data) -> "RustPanelStream":
+        """A panel stream restored from ``data`` (``PanelStream::restore``)."""
+        return RustPanelStream(self, _restore(self._lib, self._lib.weir_panel_stream_restore, self._h, data))
+
 
 class RustStream:
-    def __init__(self, program: RustProgram):
+    def __init__(self, program: RustProgram, handle=None):
         self._program = program  # keep the program alive
         self._lib = program._lib
-        self._h = self._lib.weir_stream_new(program._h)
+        self._h = handle if handle is not None else self._lib.weir_stream_new(program._h)
         self._n = len(program.ir.inputs)
         self._buf = (ctypes.c_double * max(1, self._n))()
         self._update = self._lib.weir_stream_update
@@ -229,7 +296,15 @@ class RustStream:
 
     @property
     def overflowed(self) -> int:
-        return self._lib.weir_stream_overflowed(self._h) if self._program._ticked else 0
+        return self._lib.weir_stream_overflowed(self._h)
+
+    @property
+    def ticks(self) -> int:
+        return self._lib.weir_stream_ticks(self._h)
+
+    def snapshot(self) -> bytes:
+        """The stream's exact state (``Stream::snapshot``)."""
+        return _snapshot(self._lib.weir_stream_snapshot, self._h)
 
     def update_all(self, values) -> list:
         buf = self._buf
@@ -252,10 +327,10 @@ class RustStream:
 class RustPanelStream:
     """A live panel (design 0004): one cross-section per ``update``."""
 
-    def __init__(self, program: RustProgram):
+    def __init__(self, program: RustProgram, handle=None):
         self._program = program  # keep the program alive
         self._lib = program._lib
-        self._h = self._lib.weir_panel_stream_new(program._h)
+        self._h = handle if handle is not None else self._lib.weir_panel_stream_new(program._h)
         self._n = len(program.ir.inputs)
         self._n_out = program.n_out
 
@@ -268,6 +343,23 @@ class RustPanelStream:
     @property
     def overflowed(self) -> int:
         return self._lib.weir_panel_stream_overflowed(self._h)
+
+    @property
+    def lanes(self) -> int:
+        return self._lib.weir_panel_stream_lanes(self._h)
+
+    def snapshot(self) -> bytes:
+        """The panel's exact state, every lane so far (``PanelStream::snapshot``)."""
+        return _snapshot(self._lib.weir_panel_stream_snapshot, self._h)
+
+    @property
+    def ticks(self) -> int:
+        """Cross-sections accepted (the C ABI has no getter: read from the snapshot's header)."""
+        return _snap.header_of(self.snapshot())["ticks"]
+
+    def reserve_lanes(self, lanes: int) -> None:
+        """Room for ``lanes`` lanes in total, so adding them later doesn't grow the shared scratch space."""
+        self._lib.weir_panel_stream_reserve_lanes(self._h, lanes)
 
     def update(self, values, presence) -> np.ndarray:
         """``values`` (N, inputs), ``presence`` (N,) -> outputs (N, n_outputs), NaN where absent.

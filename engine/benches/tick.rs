@@ -9,6 +9,8 @@
 //! resolution); a batch's time divided by `BATCH` is one sample. The table
 //! gives the p50, p99 and max of the samples, in nanoseconds per update.
 //! Not a CI gate: shared runners are too noisy.
+// Not in the published crate, so not bound by its `rust-version` (Cargo.toml).
+#![allow(clippy::incompatible_msrv)]
 
 use std::hint::black_box;
 use std::time::Instant;

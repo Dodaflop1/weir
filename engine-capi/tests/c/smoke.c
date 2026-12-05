@@ -8,6 +8,9 @@
  * weir_stream_update_checked, weir_stream_update_into and weir_stream_warmup,
  * then triggers every status code and tick-error kind the C interface can
  * report and checks weir_last_error() and weir_stream_last_error() for each.
+ * Snapshots: a stream snapshotted part way through the golden rows and
+ * restored still gives the golden bits, a panel stream round-trips, and
+ * every snapshot error kind is reported with its details.
  * Exits 0 on success; prints the first failure and exits 1 otherwise.
  */
 #include <math.h>
@@ -58,6 +61,10 @@ ABI(weir_panel_stream_reserve_time_windows, int (*)(WeirPanelStream *, size_t));
 ABI(weir_panel_stream_lanes, size_t (*)(const WeirPanelStream *));
 ABI(weir_panel_stream_overflowed, uint64_t (*)(const WeirPanelStream *));
 ABI(weir_panel_stream_last_error, int (*)(const WeirPanelStream *, WeirTickError *, char *, size_t));
+ABI(weir_stream_snapshot, int (*)(const WeirStream *, uint8_t *, size_t, size_t *));
+ABI(weir_stream_restore, WeirStream * (*)(const WeirProgram *, const uint8_t *, size_t, WeirSnapshotError *));
+ABI(weir_panel_stream_snapshot, int (*)(const WeirPanelStream *, uint8_t *, size_t, size_t *));
+ABI(weir_panel_stream_restore, WeirPanelStream * (*)(const WeirProgram *, const uint8_t *, size_t, WeirSnapshotError *));
 
 static int failures = 0;
 
@@ -164,8 +171,8 @@ static void load_errors(void) {
     char buf[64];
     CHECK(weir_program_load(path_of("no-such-file.weir-ir")) == NULL, "a missing file loaded");
     CHECK(contains(weir_last_error(), "cannot read"), "missing file");
-    CHECK(weir_program_load(path_of("v9_future.weir-ir")) == NULL, "IR 9 loaded");
-    CHECK(contains(weir_last_error(), "unsupported IR version 9"), "future version");
+    CHECK(weir_program_load(path_of("v10_future.weir-ir")) == NULL, "IR 10 loaded");
+    CHECK(contains(weir_last_error(), "unsupported IR version 10"), "future version");
     CHECK(weir_program_load(path_of("v7_derived.weir-ir")) == NULL, "a calendar field loaded");
     CHECK(contains(weir_last_error(), "calendar field"), "derived line");
     CHECK(weir_program_from_ir("weir-ir 7\ninputs 1\n") == NULL, "a truncated file loaded");
@@ -174,6 +181,138 @@ static void load_errors(void) {
     CHECK(contains(weir_last_error(), "null pointer"), "null text");
     CHECK(weir_compile("weir-ir 99\n", buf, sizeof buf) == NULL && contains(buf, "unsupported"),
           "weir_compile's message: %s", buf);
+}
+
+/* Take a stream's snapshot in the two calls weir.h describes; NULL on failure. */
+static uint8_t *take_snapshot(const WeirStream *s, size_t *len) {
+    uint8_t *buf;
+    CHECK(weir_stream_snapshot(s, NULL, 0, len) == WEIR_OK && *len > 0, "asking the size");
+    buf = malloc(*len);
+    if (!buf) {
+        return NULL;
+    }
+    CHECK(weir_stream_snapshot(s, buf, *len, len) == WEIR_OK, "filling the buffer");
+    return buf;
+}
+
+static void check_refused(WeirStream *restored, const WeirSnapshotError *e, uint32_t kind, const char *needle) {
+    CHECK(restored == NULL, "a bad snapshot (kind %u) was restored", kind);
+    CHECK(e->kind == kind, "snapshot error kind %u, expected %u", e->kind, kind);
+    CHECK(contains(weir_last_error(), needle), "weir_last_error lacks \"%s\"", needle);
+    weir_stream_free(restored);
+}
+
+/* Snapshots: restoring part way through the golden rows still gives the
+ * golden bits, and every WEIR_SNAPSHOT_* kind is reported. */
+static void snapshots(void) {
+    WeirProgram *p = weir_program_load(path_of("v7_mean_rev.weir-ir"));
+    WeirProgram *other = weir_program_load(path_of("v7_scan.weir-ir"));
+    WeirStream *s, *c;
+    WeirPanelStream *ps, *pc;
+    WeirSnapshotError e;
+    size_t rows, r, len, len2, split;
+    uint8_t *snap, *again, small[8];
+    double row[2], out, pvals[4], pout[2], pout2[2];
+    uint8_t present[2] = {1, 1};
+
+    CHECK(p != NULL && other != NULL, "programs for the snapshots");
+    if (!p || !other) {
+        return;
+    }
+    rows = read_golden("v7_mean_rev.golden", 2, 1);
+    split = rows / 2;
+    s = weir_stream_new(p);
+    CHECK(weir_stream_reserve_time_windows(s, 256) == WEIR_OK, "reserve");
+    for (r = 0; r < split; r++) {
+        row[0] = g_in[0][r];
+        row[1] = g_in[1][r];
+        CHECK(weir_stream_update_checked(s, row, 2, &out) == WEIR_OK, "tick %zu", r);
+    }
+    snap = take_snapshot(s, &len);
+    CHECK(snap != NULL, "a snapshot");
+    if (!snap) {
+        return;
+    }
+    memset(&e, 0xAB, sizeof e);
+    c = weir_stream_restore(p, snap, len, &e);
+    CHECK(c != NULL && e.kind == WEIR_SNAPSHOT_NONE, "restore: %s", weir_last_error());
+    weir_stream_free(s); /* the restored stream carries on alone */
+    CHECK(weir_stream_ticks(c) == split, "%llu ticks after restoring", (unsigned long long)weir_stream_ticks(c));
+    again = take_snapshot(c, &len2);
+    CHECK(again && len2 == len && memcmp(again, snap, len) == 0, "the restored stream's snapshot is the same bytes");
+    free(again);
+    for (r = split; r < rows; r++) {
+        row[0] = g_in[0][r];
+        row[1] = g_in[1][r];
+        CHECK(weir_stream_update_checked(c, row, 2, &out) == WEIR_OK, "tick %zu after restoring", r);
+        CHECK(same(out, g_out[0][r]), "tick %zu after restoring: %016llx, golden %016llx", r,
+              (unsigned long long)bits(out), (unsigned long long)bits(g_out[0][r]));
+    }
+    /* the restored stream checks timestamps from where the snapshot left off */
+    row[1] = g_in[1][0];
+    CHECK(weir_stream_update_checked(c, row, 2, &out) == WEIR_REJECTED, "an old timestamp after restoring");
+    check_tick_error(c, WEIR_TICK_TIME_WENT_BACK, "went backwards");
+
+    /* a buffer too small: rejected, with the size needed */
+    len2 = 0;
+    CHECK(weir_stream_snapshot(c, small, sizeof small, &len2) == WEIR_REJECTED, "an 8-byte buffer");
+    CHECK(len2 > sizeof small, "the size needed: %zu", len2);
+    CHECK(contains(weir_last_error(), "buffer holds 8 bytes"), "buffer too small message");
+    CHECK(weir_stream_snapshot(c, NULL, 0, NULL) == WEIR_REJECTED, "NULL len");
+    CHECK(weir_stream_snapshot(NULL, NULL, 0, &len2) == WEIR_REJECTED, "NULL stream");
+    weir_stream_free(c);
+
+    /* every refusal, with its details */
+    check_refused(weir_stream_restore(other, snap, len, &e), &e, WEIR_SNAPSHOT_WRONG_PROGRAM, "another program");
+    CHECK(e.expected == weir_program_fingerprint(other) && e.found == weir_program_fingerprint(p), "fingerprints");
+    snap[len / 2] ^= 0x01;
+    check_refused(weir_stream_restore(p, snap, len, &e), &e, WEIR_SNAPSHOT_CORRUPT, "checksum");
+    CHECK(e.offset == len - 8, "the checksum's offset: %zu", e.offset);
+    snap[len / 2] ^= 0x01;
+    check_refused(weir_stream_restore(p, snap, len - 1, &e), &e, WEIR_SNAPSHOT_TRUNCATED, "truncated");
+    CHECK(e.needed == len && e.got == len - 1, "needed %zu, got %zu", e.needed, e.got);
+    check_refused(weir_stream_restore(p, (const uint8_t *)"weir-statf", 10, &e), &e, WEIR_SNAPSHOT_CORRUPT,
+                  "not a Weir snapshot");
+    CHECK(e.offset == 0, "offset %zu", e.offset);
+    snap[10] = 2; /* the format version, little-endian */
+    check_refused(weir_stream_restore(p, snap, len, &e), &e, WEIR_SNAPSHOT_UNSUPPORTED_VERSION, "version 2");
+    CHECK(e.found == 2 && e.expected == 1, "versions %llu, %llu", (unsigned long long)e.found,
+          (unsigned long long)e.expected);
+    snap[10] = 1;
+    check_refused(weir_stream_restore(NULL, snap, len, &e), &e, WEIR_SNAPSHOT_NONE, "null pointer");
+    check_refused(weir_stream_restore(p, NULL, 5, NULL), &e, WEIR_SNAPSHOT_NONE, "null pointer");
+    CHECK(weir_panel_stream_restore(p, snap, len, &e) == NULL && e.kind == WEIR_SNAPSHOT_WRONG_KIND && e.found == 0,
+          "a stream's snapshot into a panel stream");
+    CHECK(contains(weir_last_error(), "Stream::restore"), "wrong kind message");
+
+    /* panels: two lanes, then a third listing after the restore */
+    ps = weir_panel_stream_new(p);
+    pvals[0] = 100.0; pvals[1] = 1e6; pvals[2] = 50.0; pvals[3] = 1e6;
+    CHECK(weir_stream_update_panel(ps, pvals, 4, present, 2, pout, 2) == WEIR_OK, "two lanes");
+    free(snap);
+    CHECK(weir_panel_stream_snapshot(ps, NULL, 0, &len) == WEIR_OK, "panel size");
+    snap = malloc(len);
+    CHECK(snap && weir_panel_stream_snapshot(ps, snap, len, &len) == WEIR_OK, "panel snapshot");
+    pc = weir_panel_stream_restore(p, snap, len, &e);
+    CHECK(pc != NULL && weir_panel_stream_lanes(pc) == 2, "panel restore: %s", weir_last_error());
+    pvals[0] = 101.0; pvals[1] = 2e6; pvals[2] = 49.0; pvals[3] = 2e6;
+    CHECK(weir_stream_update_panel(ps, pvals, 4, present, 2, pout, 2) == WEIR_OK, "original");
+    CHECK(weir_stream_update_panel(pc, pvals, 4, present, 2, pout2, 2) == WEIR_OK, "restored");
+    CHECK(bits(pout[0]) == bits(pout2[0]) && bits(pout[1]) == bits(pout2[1]), "the restored panel differs");
+    CHECK(weir_stream_restore(p, snap, len, &e) == NULL && e.kind == WEIR_SNAPSHOT_WRONG_KIND && e.found == 1,
+          "a panel's snapshot into a stream");
+    len2 = 0;
+    CHECK(weir_panel_stream_snapshot(pc, NULL, 0, &split) == WEIR_OK, "panel size after a row");
+    CHECK(weir_panel_stream_snapshot(pc, small, sizeof small, &len2) == WEIR_REJECTED && len2 == split,
+          "panel buffer too small: %zu, size %zu", len2, split);
+    CHECK(weir_panel_stream_restore(other, snap, len, &e) == NULL && e.kind == WEIR_SNAPSHOT_WRONG_PROGRAM,
+          "a panel snapshot of another program");
+    CHECK(weir_panel_stream_snapshot(NULL, NULL, 0, &len2) == WEIR_REJECTED, "NULL panel stream");
+    free(snap);
+    weir_panel_stream_free(ps);
+    weir_panel_stream_free(pc);
+    weir_program_free(p);
+    weir_program_free(other);
 }
 
 int main(int argc, char **argv) {
@@ -332,6 +471,7 @@ int main(int argc, char **argv) {
     }
 
     weir_program_free(p);
+    snapshots();
     /* NULL handles are tolerated */
     weir_program_free(NULL);
     weir_stream_free(NULL);

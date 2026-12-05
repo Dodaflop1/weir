@@ -1,0 +1,101 @@
+# Packages the Rust crate weir-signals (engine/) for crates.io and checks the
+# package on every pull request: its documentation, a publish dry run, and
+# that it builds on the oldest Rust its manifest claims (`rust-version`).
+#
+# Publishing runs only on a version tag (v1.2.3), only once the repository
+# variable CRATES_PUBLISH is "true", and only after a reviewer approves the
+# `crates-io` environment. It uses the repository secret CARGO_REGISTRY_TOKEN.
+# See "Releasing" in CONTRIBUTING.md. weir-capi is never published
+# (`publish = false` in engine-capi/Cargo.toml).
+name: crates
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: crates-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: package (docs, tests, publish dry run)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Docs, warnings as errors (every public item documented, no broken links)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --locked -p weir-signals
+      # The tests workflow runs these on PRs too; here they also gate a tag's publish.
+      - name: Tests and doctests (the README's examples included)
+        run: cargo test --locked --release -p weir-signals
+      - name: Publish dry run
+        run: cargo publish --dry-run --locked -p weir-signals
+      - name: The package holds the library, README and license only
+        run: |
+          cargo package --list --locked -p weir-signals | tee files.txt
+          if grep -vE '^(src/.+\.rs|README\.md|LICENSE|Cargo\.(toml|toml\.orig|lock)|\.cargo_vcs_info\.json)$' files.txt; then
+            echo "::error::unexpected files in the package (see include in engine/Cargo.toml)"; exit 1
+          fi
+          cargo package --locked --no-verify -p weir-signals
+          ls -l target/package/weir-signals-*.crate
+      - uses: actions/upload-artifact@v7
+        with:
+          name: crate
+          path: target/package/weir-signals-*.crate
+          if-no-files-found: error
+
+  msrv:
+    name: package / oldest Rust (rust-version)
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: crate
+          path: crate
+      # Builds the .crate exactly as crates.io will serve it, not the checkout.
+      - name: Build the packaged crate and run its doctests on rust-version
+        run: |
+          msrv=$(python3 -c "import tomllib; print(tomllib.load(open('engine/Cargo.toml','rb'))['package']['rust-version'])")
+          echo "rust-version = $msrv"
+          rustup toolchain install "$msrv" --profile minimal
+          # Unpacked outside the checkout: inside it, cargo would treat the crate as a member of the repository's workspace.
+          mkdir "$RUNNER_TEMP/unpacked" && tar xzf crate/weir-signals-*.crate -C "$RUNNER_TEMP/unpacked"
+          cd "$RUNNER_TEMP"/unpacked/weir-signals-*
+          # The packaged Cargo.lock is format v4, which cargo reads from 1.78; the crate has no dependencies.
+          rm Cargo.lock
+          cargo "+$msrv" build
+          cargo "+$msrv" test --doc
+
+  publish:
+    name: publish to crates.io
+    needs: [package, msrv]
+    # Gated: runs only for a v* tag AND once the owner has set the repository
+    # variable CRATES_PUBLISH=true (design 0006, phase 5), then waits for a
+    # reviewer to approve the crates-io environment.
+    if: startsWith(github.ref, 'refs/tags/v') && vars.CRATES_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    environment: crates-io
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Tag matches the crate version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          rs=$(python3 -c "import tomllib; print(tomllib.load(open('engine/Cargo.toml','rb'))['package']['version'])")
+          echo "tag=$tag engine/Cargo.toml=$rs"
+          [ "$tag" = "$rs" ]
+      - name: Publish weir-signals
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --locked -p weir-signals

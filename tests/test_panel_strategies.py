@@ -101,12 +101,14 @@ def ohlc_panel(seed: int, n: int | None = None, T: int | None = None) -> pd.Data
 
 
 def with_sleeves(s: Strategy, sleeves: int, capital=None) -> Strategy | None:
-    """The same rules as a panel strategy; None if it reverses (panel strategies need "ignore")."""
+    """The same rules as a panel strategy; None if it reverses. A reversing panel strategy has two exit
+    slots (design 0016), which only the Python engine runs until phase 2; tests/test_two_exits.py covers them."""
     try:
-        return Strategy(s.fn, f"{s.name}_x{sleeves}", size=s.size, costs=s.costs,
-                        capital=s.capital if capital is None else capital, sleeves=sleeves)
+        out = Strategy(s.fn, f"{s.name}_x{sleeves}", size=s.size, costs=s.costs,
+                       capital=s.capital if capital is None else capital, sleeves=sleeves)
     except WeirError:
         return None
+    return None if out.ir.two_exits else out
 
 
 def panel_case(seed: int):
@@ -132,7 +134,9 @@ def grids_of(s: Strategy, df: pd.DataFrame):
 
 
 def bars_matrix(res) -> np.ndarray:
-    return res.bars.to_numpy().T  # (k, R) in the panel's row order
+    """The engine's outputs, (k, R) in the panel's row order (``bars`` also has a 15-output broker's
+    empty second exit slot, design 0016, D3)."""
+    return res.bars[list(res.strategy.output_names)].to_numpy().T
 
 
 def to_long(out: np.ndarray, g) -> np.ndarray:
@@ -535,13 +539,15 @@ class Errors(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "3 sleeves, but the panel has 5 instruments"):
             quiet(momentum.backtest, df)
 
-    def test_reverse_is_refused(self):
+    def test_reverse_has_two_exit_slots(self):
+        """Design 0016: a reversing panel strategy has a second exit slot, and runs on the Python engine
+        until phase 2 (tests/test_two_exits.py checks it)."""
         def rules(open: Price, high: Price, low: Price, close: Price) -> Orders:
             return Orders(entry=where(close > lag(close, 1), 1.0, -1.0), when_in_position="reverse")
-        with self.assertRaises(WeirError) as e:
-            Strategy(rules, "rev", sleeves=2)
-        self.assertIn("needs when_in_position=\"ignore\"", str(e.exception))
-        Strategy(rules, "rev")  # fine without sleeves
+        s = Strategy(rules, "rev", sleeves=2)
+        self.assertTrue(s.ir.two_exits)
+        self.assertEqual(list(s.output_names), list(BROKER_OUTPUTS) + list(orders.ACCOUNT_OUTPUTS))
+        self.assertFalse(Strategy(rules, "rev").ir.two_exits)  # no market-on-close without sleeves
 
     def test_bad_sleeves(self):
         for bad in (0, -1, 2.5, True, "3"):

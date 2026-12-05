@@ -1,6 +1,6 @@
 # Getting started with Weir
 
-This guide takes about 15 minutes. You will write a signal, backtest it, run it live, see Weir reject a lookahead bug, and turn the signal into a strategy with orders and statistics.
+This guide takes about 15 minutes. You will write a signal, backtest it, run it live, see Weir reject a lookahead bug, and turn the signal into a strategy with orders and statistics. Chapter 9 then does the same on many instruments at once, in another 15 minutes.
 
 Every code block below runs as written, in order, in one Python file or one notebook. The data is synthetic and seeded, so you get the same numbers each time and need no network access.
 
@@ -254,7 +254,378 @@ except ValueError as e:
 
 Use ticked prices when your orders must match what a real broker would accept and fill. For research signals that only compute ratios, a plain `Price` is enough.
 
-## 9. Where to go next
+## 9. Many instruments
+
+So far every example used one instrument. Weir also runs many instruments at once, as a **panel**. This chapter takes six synthetic stocks through the same steps: a backtest, a signal that compares the stocks with each other, a strategy that trades them, and a live run.
+
+### A panel
+
+A panel is a long DataFrame indexed by (timestamp, instrument), one row per instrument per bar. Here, `CCC` delists after 90 days, `DDD` lists on day 30, and `FFF` trades thinly:
+
+```python
+rng = np.random.default_rng(7)
+days = pd.bdate_range("2024-01-01", periods=120)
+spans = {"AAA": (0, 120), "BBB": (0, 120), "CCC": (0, 90),       # (first day, end) of each stock's rows
+         "DDD": (30, 120), "EEE": (0, 120), "FFF": (0, 120)}
+sectors = {"AAA": "tech", "BBB": "tech", "CCC": "tech", "DDD": "energy", "EEE": "energy", "FFF": "energy"}
+frames = []
+for name, (start, end) in spans.items():
+    n = end - start
+    drift = 0.004 if name == "CCC" else 0.0                         # CCC drifts up a little
+    close = 50 * np.exp(np.cumsum(rng.normal(drift, 0.02, n)))
+    open_ = np.r_[close[0], close[:-1]]
+    frames.append(pd.DataFrame({
+        "timestamp": days[start:end],
+        "instrument": name,
+        "open": open_,
+        "high": np.maximum(open_, close) * 1.005,
+        "low": np.minimum(open_, close) * 0.995,
+        "close": close,
+        "volume": rng.lognormal(8 if name == "FFF" else 11, 0.3, n),
+        "sector": sectors[name],
+    }))
+panel = pd.concat(frames).set_index(["timestamp", "instrument"]).sort_index()
+print(panel.reset_index().groupby("instrument")["timestamp"].agg(["first", "last", "count"]))
+```
+
+```text
+                first       last  count
+instrument
+AAA        2024-01-01 2024-06-14    120
+BBB        2024-01-01 2024-06-14    120
+CCC        2024-01-01 2024-05-03     90
+DDD        2024-02-12 2024-06-14     90
+EEE        2024-01-01 2024-06-14    120
+FFF        2024-01-01 2024-06-14    120
+```
+
+An instrument is **present** at a timestamp when it has a row there. Weir reads listings, delistings and gaps from presence alone: the universe is data, not a list.
+
+The same panel can also be one wide DataFrame per input, timestamps × instruments. In a wide frame, a cell is present where any input has a value, so the missing rows become NaN:
+
+```python
+wide = {col: panel[col].unstack("instrument") for col in ["open", "high", "low", "close", "volume"]}
+print(wide["close"].iloc[[29, 30, 89, 90]].round(2))
+```
+
+```text
+instrument    AAA    BBB    CCC    DDD    EEE    FFF
+timestamp
+2024-02-09  39.00  43.57  46.23    NaN  48.58  51.73
+2024-02-12  37.83  43.56  46.34  50.92  48.59  51.28
+2024-05-03  37.37  48.03  47.42  58.36  62.91  47.86
+2024-05-06  37.35  47.79    NaN  57.65  64.43  47.89
+```
+
+Any signal runs on a panel. Each instrument runs on its own rows, with its own state: `lag(close, 1)` is that instrument's previous bar, and `DDD`'s windows start filling on its first day. A signal without `cs_*` operators gives each instrument exactly what it gives on that instrument's own frame:
+
+```python
+z_long = mean_rev.backtest(panel)                     # extra columns are ignored, as before
+z_wide = mean_rev.backtest(wide)                      # a dict of wide frames
+assert z_long.equals(z_wide)
+
+alone = mean_rev.backtest(panel.xs("DDD", level="instrument"))
+assert np.array_equal(z_long.xs("DDD", level="instrument"), alone, equal_nan=True)
+print(z_long.index.names)
+```
+
+```text
+['timestamp', 'instrument']
+```
+
+### Comparing instruments: the `cs_*` operators
+
+The `cs_*` operators compare instruments with each other at the same timestamp. That set of instruments is the **cross-section**. This signal ranks 20-day momentum, relative to each stock's sector:
+
+```python
+from weir import Category, cs_count, cs_demean, cs_rank, cs_zscore, log
+
+@signal
+def momentum(close: Price, volume: Volume, sector: Category) -> {"z": Ratio, "rank": Ratio, "n": Ratio}:
+    mom = log(close / lag(close, 20))                         # each stock, its own bars
+    liquid = rolling_mean(close * volume, 20) > 1_000_000     # traded value: a causal filter
+    z = cs_zscore(cs_demean(mom, by=sector, among=liquid), among=liquid)
+    return {"z": z, "rank": cs_rank(z), "n": cs_count(z)}
+
+out = momentum.backtest(panel)
+print(out.xs(days[60], level="timestamp").round(3))
+```
+
+```text
+                z  rank    n
+instrument
+AAA         0.611   3.0  5.0
+BBB         0.853   5.0  5.0
+CCC        -1.464   1.0  5.0
+DDD        -0.614   2.0  5.0
+EEE         0.614   4.0  5.0
+FFF           NaN   NaN  NaN
+```
+
+- **`cs_demean(mom, by=sector)`** subtracts the sector's mean momentum. `by=` takes a `Category` input. Here it holds labels, which Weir numbers for you; each sector is its own cross-section.
+- **`cs_zscore`** turns the result into a z-score across the whole market, and **`cs_rank`** ranks it (1 = smallest). `cs_count` says how many stocks were ranked.
+- **`among=liquid`** narrows the cross-section. `FFF` trades too little, so it is never in it and gets NaN. `among=` must be causal, like everything else.
+
+An instrument is in a cross-section only where it is present, with a non-NaN value, a non-NaN group, and `among=` true. `CCC` drops out after it delists, and `DDD` joins once its 20-day windows fill.
+
+### Survivorship: keep the delisted instruments
+
+Survivorship bias is lookahead along the instrument axis. A universe chosen today, such as today's index members or the stocks that still trade, leaves out the ones that failed. A backtest on it looks better than it should.
+
+So the data must include the instruments that delisted, and the universe must be chosen inside the signal, with a causal `among=`. Operators that know whether an instrument delists are compile errors (W0107):
+
+```python
+from weir import will_delist
+
+try:
+    @signal
+    def survivors(close: Price) -> Ratio:
+        return cs_rank(close, among=~will_delist(close))
+except WeirError as e:
+    print(e)
+```
+
+```text
+error[W0107]: lookahead bias: this knows whether the instrument has a next row (survivorship)
+ --> universe.py:6:38
+  |
+6 |         return cs_rank(close, among=~will_delist(close))
+  |                                      ^^^^^^^^^^^^^^^^^^ `will_delist` reads the instrument's future
+  |
+  = help: whether an instrument delists is only known once it has; a universe chosen that way keeps only survivors
+          filter with a causal condition instead: `cs_rank(x, among=rolling_count(~isnan(close), 20) == 20)`
+
+weir: signal failed to compile (1 error)
+```
+
+`backtest(universe=[...])` is rejected for the same reason. Data that was already filtered to survivors can't be seen at compile time, so a panel backtest warns instead (W0901) when none of 50 or more instruments delists over 3 years or more. Here are 50 stocks over 800 days, none of which delists:
+
+```python
+import warnings
+from weir import WeirWarning
+
+big = pd.DataFrame(100 * np.exp(np.cumsum(rng.normal(0, 0.01, (800, 50)), axis=0)),
+                   index=pd.bdate_range("2020-01-01", periods=800),
+                   columns=[f"S{i:02d}" for i in range(50)])
+
+@signal
+def ranked(close: Price) -> Ratio:
+    return cs_rank(close / lag(close, 20))
+
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    ranked.backtest(close=big)
+print(str(caught[0].message).split(". ")[0])
+```
+
+```text
+W0901: probably survivor-only data: none of the 50 instruments delists over 3.1 years
+```
+
+The full message says what to do: include the instruments that delisted. Once five of them stop trading after day 500 (NaN in a wide frame: absent), the warning goes away:
+
+```python
+big.iloc[500:, :5] = np.nan
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    ranked.backtest(close=big)
+print("warnings:", len(caught))
+```
+
+```text
+warnings: 0
+```
+
+### A strategy on many instruments
+
+A `@strategy` with `sleeves=n` trades a panel. Each instrument gets its own broker and a fixed **sleeve** of `capital / n`. The **account** is the sum of the sleeves. This strategy holds the two stocks with the strongest 20-day momentum:
+
+```python
+from weir import cs_top, percent_of_equity
+
+@strategy(size=percent_of_equity(95), costs=Costs(commission_pct=0.1), capital=60_000, sleeves=6)
+def leaders(open: Price, high: Price, low: Price, close: Price) -> Orders:
+    top = cs_top(close / lag(close, 20), 2)          # the 2 strongest at this close
+    return Orders(entry=where(top, 1.0, 0.0), exit=~top)
+
+res = leaders.backtest(panel)
+print(res)
+print(res.trades.groupby("instrument")["pnl"].agg(["count", "sum"]).round(2))
+```
+
+```text
+<weir panel result leaders: 6 instruments, 24 trades, final equity 61,368.50>
+            count      sum
+instrument
+AAA             2  -648.97
+BBB             4   383.45
+CCC             4  -208.36
+DDD             4  -863.03
+EEE             5  1205.80
+FFF             5  -104.80
+```
+
+- **`sleeves=6`** is fixed when the strategy is defined, not read from the panel: the panel's count includes stocks that list later, which a live process can't know. A panel may hold at most `n` instruments. A sleeve no instrument has used yet counts as cash.
+- **`res.equity`** is the account per timestamp, and `res.stats()` its statistics. **`res.trades`** has every instrument's trades, with an `instrument` column. **`res["CCC"]`** is one instrument's sleeve: a `Result`, as in chapter 7.
+- **Each instrument trades on its own bars.** A sleeve gives exactly what the strategy gives alone on that instrument, with `capital / n`.
+
+When an instrument's last row comes before the panel's end, it has delisted. A position still open on that row is closed at its close, with costs, and the exit reason is `"close"`. This happens whatever the strategy's `exit_on_close` says on that bar, even when the rule is NaN there. `CCC` was a leader on its last day:
+
+```python
+columns = ["entry_time", "exit_time", "entry_price", "exit_price", "reason"]
+print(res["CCC"].trades[columns].tail(2).round({"entry_price": 2, "exit_price": 2}))
+assert res["CCC"].trades["exit_price"].iloc[-1] == panel.loc[(days[89], "CCC"), "close"]
+```
+
+```text
+  entry_time  exit_time  entry_price  exit_price reason
+2 2024-03-15 2024-03-18        47.61       46.52   exit
+3 2024-05-02 2024-05-03        45.89       47.42  close
+```
+
+To mark delistings yourself, add a boolean `_delist` column, true on an instrument's last bar.
+
+### Live on many instruments
+
+`live(universe=[...])` runs a panel signal live. Each `update(t, rows)` takes one cross-section: a dict of rows for the instruments present at `t`. An instrument left out is absent there and keeps its state. `add` lists a new instrument, and `remove` takes one out after it delists.
+
+A `Category` takes whole-number codes live, because live can't number labels over the whole history as a backtest does. The backtest numbers the sorted labels, so map them the same way:
+
+```python
+codes = {"energy": 0.0, "tech": 1.0}
+
+def row(bar):
+    return dict(close=bar.close, volume=bar.volume, sector=codes[bar.sector])
+
+live = momentum.live(universe=["AAA", "BBB", "CCC", "EEE", "FFF"])    # DDD has not listed yet
+for day, today in panel.groupby(level="timestamp"):
+    today = today.droplevel("timestamp")
+    if day == days[30]:
+        live.add("DDD")                       # a listing, announced before its first bar
+    values = live.update(day, {inst: row(bar) for inst, bar in today.iterrows()})
+    if day == days[89]:
+        live.remove("CCC")                    # delisted after today's bar
+
+print(values["EEE"])                          # {output: value} per instrument
+print(out.loc[(days[-1], "EEE")].to_dict())   # the backtest's last row for EEE
+```
+
+```text
+{'z': 1.19061528186142, 'rank': 4.0, 'n': 4.0}
+{'z': 1.19061528186142, 'rank': 4.0, 'n': 4.0}
+```
+
+A real feed sends one tick per instrument, in any order, and some arrive late. The **Assembler** collects ticks into cross-sections. It closes a timestamp by an explicit rule: every expected instrument has reported (`"complete"`), an instrument reports a later timestamp (`"watermark"`), or `deadline` has passed since the timestamp's first tick (`"deadline"`). The deadline reads `clock=`, so a fake clock tests it without sleeping.
+
+A tick for a timestamp that has closed is **late**. It is dropped, so that instrument is absent there, for its own state too, and reported (W0903). Here `BBB`'s tick for day 50 arrives after the 2-second deadline:
+
+```python
+class FakeClock:
+    """Seconds, moved by hand."""
+    now = 0.0
+
+    def __call__(self):
+        return self.now
+
+clock = FakeClock()
+live = momentum.live(universe=["AAA", "BBB", "CCC", "EEE", "FFF"])
+asm = live.assembler(expect="universe", deadline="2s", clock=clock)
+steps = []
+for i, (day, today) in enumerate(panel.groupby(level="timestamp")):
+    today = today.droplevel("timestamp")
+    clock.now = 60.0 * i                      # a new day every minute
+    if i == 30:
+        live.add("DDD")
+    for inst, bar in today.iterrows():
+        if (i, inst) != (50, "BBB"):          # BBB's day-50 tick is delayed
+            steps += asm.push(inst, day, **row(bar))
+    if i == 50:
+        clock.now += 3                        # 3 seconds pass
+        steps += asm.poll()                   # from a timer: the deadline closes day 50
+        print(steps[-1].t.date(), steps[-1].reason, "missing:", steps[-1].missing)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            asm.push("BBB", day, **row(today.loc["BBB"]))     # too late
+        print(caught[0].message)
+    if i == 89:
+        live.remove("CCC")
+steps += asm.flush()                          # the end of the feed
+print(asm)
+print(pd.Series([reason for _, reason, _, _ in asm.closes]).value_counts().to_dict())
+```
+
+```text
+2024-03-11 deadline missing: ['BBB']
+W0903: late tick dropped: 'BBB' at Timestamp('2024-03-11 00:00:00') arrived after that timestamp closed, so 'BBB' is absent there (its own state too); see `Assembler.late`
+<weir assembler: 120 timestamps closed, 1 late ticks, deadline 2.0>
+{'complete': 119, 'deadline': 1}
+```
+
+Each step has the closed timestamp `t`, the `reason`, the `values` that `update` returned, and the `late` and `missing` instruments.
+
+**`live.log`** records every cross-section live received: a long frame with one row per present instrument. `backtest(live.log)` reproduces every live value, bit for bit. Because the late tick was dropped, the log is the panel without that one row:
+
+```python
+replay = momentum.backtest(live.log)
+for step in steps:
+    for inst, v in step.values.items():
+        assert np.array_equal(list(v.values()), replay.loc[(step.t, inst)].to_numpy(), equal_nan=True)
+
+without = momentum.backtest(panel.drop((days[50], "BBB")))
+print(len(panel), "rows in the panel,", len(live.log), "in the log")
+print("backtest(live.log) == backtest(panel without the late tick):", replay.reindex(without.index).equals(without))
+```
+
+```text
+660 rows in the panel, 659 in the log
+backtest(live.log) == backtest(panel without the late tick): True
+```
+
+Strategies run live the same way. `update` returns a `PanelStep`: `step["AAA"]` is that instrument's `Step`, and `step.equity` is the account. Pass `_delist=True` in an instrument's last bar to close its position at that close; it then leaves the universe:
+
+```python
+live = leaders.live(universe=["AAA", "BBB", "CCC", "EEE", "FFF"])
+for day, today in panel.groupby(level="timestamp"):
+    today = today.droplevel("timestamp")
+    if day == days[30]:
+        live.add("DDD")
+    step = live.update(day, {inst: dict(open=b.open, high=b.high, low=b.low, close=b.close,
+                                        _delist=(inst == "CCC" and day == days[89]))
+                             for inst, b in today.iterrows()})
+
+print("live account:    ", round(step.equity, 2))
+print("backtest account:", round(res.equity.iloc[-1], 2))
+assert step.equity == res.equity.iloc[-1]
+```
+
+```text
+live account:     61368.5
+backtest account: 61368.5
+```
+
+### Rust and Python give the same bits
+
+Panels run on the Rust engine by default. `engine="python"` runs the Python reference engine instead. The two agree bit for bit, for signals and strategies:
+
+```python
+def same_bits(a, b):
+    return np.array_equal(np.asarray(a, dtype=np.float64).view(np.uint64),
+                          np.asarray(b, dtype=np.float64).view(np.uint64))
+
+ref = momentum.backtest(panel, engine="python")
+print("signal:  ", same_bits(ref, out))
+ref_res = leaders.backtest(panel, engine="python")
+print("strategy:", same_bits(ref_res.equity, res.equity) and ref_res.trades.equals(res.trades))
+```
+
+```text
+signal:   True
+strategy: True
+```
+
+[`examples/cross_sectional.py`](../examples/cross_sectional.py) and [`examples/panel_momentum.py`](../examples/panel_momentum.py) do the same on larger panels.
+
+## 10. Where to go next
 
 The [README](../README.md) is the full reference. Useful sections:
 
@@ -278,4 +649,5 @@ Runnable examples, in [`examples/`](../examples/):
 | `mistakes.py` | five common research bugs, all reported at once |
 | `demo.py` | the README's comparison with pandas: lookahead, backtest vs live, speed |
 | `cross_sectional.py` | ranking 40 stocks within sectors, with a liquidity filter, listings and delistings |
+| `panel_momentum.py` | a top-3 momentum strategy on 12 instruments, with sleeves and delistings |
 | `save_and_run.py` | saving a signal and running it from Rust with `weir-run` |

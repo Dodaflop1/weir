@@ -1,10 +1,31 @@
 [package]
 name = "weir-signals"
-version = "0.2.0"
+version = "0.4.0"
 edition = "2021"
+# The oldest Rust that builds the library and runs its doctests. The `msrv`
+# job in .github/workflows/crates.yml proves it on the packaged crate; raise
+# both together. (The repository's own tests and `weir-run` need newer Rust.)
+rust-version = "1.66"
 description = "Run compiled Weir signals: one set of kernels, two schedules (backtest and live), bit for bit."
 license = "MIT"
+readme = "README.md"
 repository = "https://github.com/Dodaflop1/weir"
+homepage = "https://github.com/Dodaflop1/weir"
+documentation = "https://docs.rs/weir-signals"
+keywords = ["trading", "signals", "backtesting", "streaming", "quant"]
+categories = ["finance", "algorithms"]
+# The published crate holds what builds and documents the library, nothing
+# else: the tests, benchmark and `weir-run` read data from the repository
+# (tests/golden/, benches/programs/), and fuzz/ and experiments/ are separate
+# crates. `cargo package --list -p weir-signals` shows the result.
+include = [
+    "/src/**/*.rs",
+    "!/src/tests.rs",
+    "!/src/panel_tests.rs",
+    "!/src/portfolio_tests.rs",
+    "/README.md",
+    "/LICENSE",
+]
 
 [lib]
 name = "weir_signals"
@@ -13,7 +34,8 @@ name = "weir_signals"
 [dependencies]
 
 # `cargo bench --bench tick`: p50 / p99 / max of single `update` calls
-# (design 0006, §6). No dependencies; not a CI gate.
+# (design 0006, §6). No dependencies; not a CI gate. Not in the published
+# crate (see `include`), so cargo leaves it out of the published manifest.
 [[bench]]
 name = "tick"
 harness = false

@@ -21,6 +21,7 @@ from collections import deque
 import numpy as np
 
 from . import clock
+from . import snapshot as _snap
 from .ticks import MAX_TICKS, level_to_ticks, price_to_ticks, ticks_to_price, warn_overflow
 
 NAN = float("nan")
@@ -150,6 +151,9 @@ BINARY = {
 
 CHECKED = {"iadd", "isub", "imul", "icumsum", "irsum", "p2t"}
 
+# The largest tick counter a snapshot may hold (`MAX_COUNTER` in kernels.rs).
+_MAX_COUNTER = 1 << 62
+
 
 class _Overflow:
     """Per-run overflow accounting, shared with every nested scan."""
@@ -164,9 +168,16 @@ class _Overflow:
             return float(value)
         if _isnan(value):
             return NAN
+        self.first = self.row if self.count == 0 else min(self.first, self.row)
         self.count += 1
-        self.first = self.row if self.first is None else min(self.first, self.row)
         return NAN
+
+    def header(self) -> tuple:
+        """The snapshot header's (count, first row)."""
+        return self.count, 0 if self.first is None else self.first
+
+    def restore(self, count, first) -> None:
+        self.count, self.first = count, (first if count or first else None)
 
     def at(self, row, fn, *args):
         self.row = row
@@ -191,12 +202,12 @@ class IntSum:
             self.total += item
         else:
             if len(self.values) == self.size:
-                old = self.values.popleft()
-                if old is None:
+                old = self.values.popleft()  # the value as it came, NaN payload and all (Rust keeps the f64)
+                if _isnan(old):
                     self.nans -= 1
                 else:
-                    self.total -= old
-            self.values.append(item)
+                    self.total -= int(old)
+            self.values.append(value)
             if missing:
                 self.nans += 1
             else:
@@ -204,6 +215,31 @@ class IntSum:
             if len(self.values) < self.size or self.nans:
                 return NAN
         return self.overflow.checked(self.total)
+
+    # Snapshots: Rust's `Fixed::CumSum` (an i128) or `IntRollSum` (the window, its NaN count, the total).
+    def save(self, w) -> None:
+        if self.size is None:
+            w.i128(self.total)
+            return
+        w.u64(len(self.values))
+        for x in self.values:
+            w.f64(x)
+        w.u64(self.nans)
+        w.i128(self.total)
+
+    def load(self, r) -> None:
+        if self.size is None:
+            self.total = r.i128()
+            r.check(abs(self.total) <= 1 << 126, "a cumulative sum out of range")
+            return
+        n = r.len(8)
+        r.check(n <= self.size, "a window holds more points than it can")
+        self.values = deque(r.f64() for _ in range(n))
+        self.nans = r.u64()
+        self.total = r.i128()
+        nans = sum(1 for x in self.values if _isnan(x))
+        total = sum(int(x) for x in self.values if not _isnan(x))
+        r.check(self.nans == nans and self.total == total, "a rolling sum that doesn't match its window")
 
 
 # --- compensated summation (Neumaier) ---------------------------------------
@@ -225,6 +261,15 @@ class _Neumaier:
     def value(self):
         return self.s + self.c
 
+    def save(self, w) -> None:
+        """The sum and its compensation term, both."""
+        w.f64(self.s)
+        w.f64(self.c)
+
+    def load(self, r) -> None:
+        self.s = r.f64()
+        self.c = r.f64()
+
 
 # --- stateful kernels -------------------------------------------------------
 class Lag:
@@ -240,6 +285,26 @@ class Lag:
         if self.i == self.k:
             self.i = 0
         return y
+
+    def save(self, w) -> None:
+        w.f64s(self.buf)
+        w.u64(self.i)
+
+    def load(self, r) -> None:
+        self.buf = r.f64s(self.k)
+        self.i = r.u64()
+        r.check(self.i < self.k, "a ring position outside its buffer")
+
+
+def _check_ring(r, buf, head, count, nans) -> list:
+    """A ring buffer read from a snapshot: ``head`` inside it, ``count`` values
+    seen, written from slot 0 until it is full, ``nans`` NaN among them.
+    Returns the window's values."""
+    n = len(buf)
+    r.check(head < n and count <= n and (count == n or head == count), "a ring position outside its buffer")
+    window = buf[:count]
+    r.check(nans == sum(1 for v in window if _isnan(v)), "a NaN count that doesn't match the window")
+    return window
 
 
 class RollSum:
@@ -284,6 +349,19 @@ class RollSum:
             return NAN
         s = self.acc.value()
         return s / n if self.mean else s
+
+    def save(self, w) -> None:
+        w.f64s(self.buf)
+        w.u64(self.head)
+        w.u64(self.count)
+        w.u64(self.nans)
+        self.acc.save(w)
+
+    def load(self, r) -> None:
+        self.buf = r.f64s(self.n)
+        self.head, self.count, self.nans = r.u64(), r.u64(), r.u64()
+        _check_ring(r, self.buf, self.head, self.count, self.nans)
+        self.acc.load(r)
 
 
 class RollVar:
@@ -371,6 +449,20 @@ class RollVar:
         self.mean = mean
         self.m2 = m2.value()
 
+    def save(self, w) -> None:
+        w.f64s(self.buf)
+        for v in (self.head, self.count, self.nans, self.k):
+            w.u64(v)
+        for v in (self.pivot, self.mean, self.m2):
+            w.f64(v)
+
+    def load(self, r) -> None:
+        self.buf = r.f64s(self.n)
+        self.head, self.count, self.nans, self.k = r.u64(), r.u64(), r.u64(), r.u64()
+        self.pivot, self.mean, self.m2 = r.f64(), r.f64(), r.f64()
+        window = _check_ring(r, self.buf, self.head, self.count, self.nans)
+        r.check(self.k == len(window) - self.nans, "a value count that doesn't match the window")
+
 
 class RollExt:
     """Rolling min or max via a monotonic deque: amortised O(1) per tick."""
@@ -403,6 +495,33 @@ class RollExt:
             return NAN
         return self.dq[0][1]
 
+    def save(self, w) -> None:
+        w.u64(len(self.dq))
+        for i, x in self.dq:
+            w.i64(i)
+            w.f64(x)
+        w.i64(self.t)
+        w.i64(self.last_nan)
+
+    def load(self, r) -> None:
+        n = self.n
+        k = r.len(16)
+        r.check(k <= n, "a window holds more points than it can")
+        dq = deque()
+        for _ in range(k):
+            p = (r.i64(), r.f64())
+            r.check(not _isnan(p[1]), "a window point that can't be there")
+            dq.append(p)
+        self.dq = dq
+        self.t, self.last_nan = r.i64(), r.i64()
+        t = self.t
+        r.check(0 <= t <= _MAX_COUNTER and -1 <= self.last_nan < t, "a rolling extreme's tick counter out of range")
+        prev = None
+        for i, x in dq:  # the points still in the window, oldest first, strictly monotonic
+            ordered = prev is None or (prev[0] < i and (prev[1] > x if self.is_max else prev[1] < x))
+            r.check(ordered and t - 1 - n < i < t, "a rolling extreme's deque out of order")
+            prev = (i, x)
+
 
 class Ema:
     def __init__(self, span):
@@ -420,6 +539,14 @@ class Ema:
             self.m = (1.0 - self.alpha) * self.m + self.alpha * x
         return self.m
 
+    def save(self, w) -> None:
+        w.f64(self.m)
+        w.bool(self.has)
+
+    def load(self, r) -> None:
+        self.m = r.f64()
+        self.has = r.bool()
+
 
 class CumSum:
     def __init__(self):
@@ -430,6 +557,12 @@ class CumSum:
             return NAN
         self.acc.add(x)
         return self.acc.value()
+
+    def save(self, w) -> None:
+        self.acc.save(w)
+
+    def load(self, r) -> None:
+        self.acc.load(r)
 
 
 class CumExt:
@@ -443,6 +576,12 @@ class CumExt:
         if _isnan(self.v) or (x > self.v if self.is_max else x < self.v):
             self.v = x
         return self.v
+
+    def save(self, w) -> None:
+        w.f64(self.v)
+
+    def load(self, r) -> None:
+        self.v = r.f64()
 
 
 class ExpStats:
@@ -474,6 +613,16 @@ class ExpStats:
             v = 0.0
         return math.sqrt(v)
 
+    def save(self, w) -> None:
+        w.u64(self.k)
+        for v in (self.pivot, self.mean, self.m2):
+            w.f64(v)
+
+    def load(self, r) -> None:
+        self.k = r.u64()
+        self.pivot, self.mean, self.m2 = r.f64(), r.f64(), r.f64()
+        r.check(self.k <= _MAX_COUNTER, "an expanding count out of range")
+
 
 class FFill:
     def __init__(self):
@@ -483,6 +632,12 @@ class FFill:
         if not _isnan(x):
             self.v = x
         return self.v
+
+    def save(self, w) -> None:
+        w.f64(self.v)
+
+    def load(self, r) -> None:
+        self.v = r.f64()
 
 
 class BarsSince:
@@ -504,6 +659,14 @@ class BarsSince:
         if self.last < 0:
             return NAN
         return float(t - self.last)
+
+    def save(self, w) -> None:
+        w.i64(self.t)
+        w.i64(self.last)
+
+    def load(self, r) -> None:
+        self.t, self.last = r.i64(), r.i64()
+        r.check(0 <= self.t <= _MAX_COUNTER and -1 <= self.last < self.t, "a bar counter out of range")
 
 
 class RollCount:
@@ -541,6 +704,18 @@ class RollCount:
             return NAN
         return float(self.trues)
 
+    def save(self, w) -> None:
+        w.f64s(self.buf)
+        for v in (self.head, self.count, self.trues, self.nans):
+            w.u64(v)
+
+    def load(self, r) -> None:
+        self.buf = r.f64s(self.n)
+        self.head, self.count, self.trues, self.nans = r.u64(), r.u64(), r.u64(), r.u64()
+        window = _check_ring(r, self.buf, self.head, self.count, self.nans)
+        trues = sum(1 for c in window if not _isnan(c) and c != 0.0)
+        r.check(self.trues == trues, "a true count that doesn't match the window")
+
 
 # --- time windows (#3) --------------------------------------------------------
 # pandas' `rolling("5min")`: the window at tick t holds the ticks in (t - w, t]
@@ -549,6 +724,23 @@ class RollCount:
 # (t, x). These mirror the `Time*` kernels in engine/src/kernels.rs.
 _LN2 = 0.6931471805599453  # std::f64::consts::LN_2
 _INF = math.inf
+
+
+def _save_pairs(dq, w) -> None:
+    w.u64(len(dq))
+    for t, x in dq:
+        w.f64(t)
+        w.f64(x)
+
+
+def _load_time_pairs(r) -> deque:
+    """A time window's points: non-NaN values at non-NaN timestamps."""
+    dq = deque()
+    for _ in range(r.len(16)):
+        p = (r.f64(), r.f64())
+        r.check(not _isnan(p[0]) and not _isnan(p[1]), "a window point that can't be there")
+        dq.append(p)
+    return dq
 
 
 def half_pow(y):
@@ -616,6 +808,20 @@ class TimeSum:
             return NAN
         s = _INF if self.pinf else (-_INF if self.ninf else self.acc.value())
         return s / n if self.mean else s
+
+    def save(self, w) -> None:
+        _save_pairs(self.dq, w)
+        self.acc.save(w)
+        for v in (self.pinf, self.ninf, self.since):
+            w.u64(v)
+
+    def load(self, r) -> None:
+        self.dq = _load_time_pairs(r)
+        self.acc.load(r)
+        self.pinf, self.ninf, self.since = r.u64(), r.u64(), r.u64()
+        r.check(self.pinf == sum(1 for _, v in self.dq if v == _INF)
+                and self.ninf == sum(1 for _, v in self.dq if v == -_INF), "infinity counts that don't match the window")
+        r.check(self.since < max(len(self.dq), 1), "a recompute counter out of range")
 
 
 class TimeVar:
@@ -686,6 +892,21 @@ class TimeVar:
             v = 0.0
         return math.sqrt(v) if self.std else v
 
+    def save(self, w) -> None:
+        _save_pairs(self.dq, w)
+        for v in (self.inf, self.since, self.k):
+            w.u64(v)
+        for v in (self.pivot, self.mean, self.m2):
+            w.f64(v)
+
+    def load(self, r) -> None:
+        self.dq = _load_time_pairs(r)
+        self.inf, self.since, self.k = r.u64(), r.u64(), r.u64()
+        self.pivot, self.mean, self.m2 = r.f64(), r.f64(), r.f64()
+        finite = sum(1 for _, v in self.dq if math.isfinite(v))
+        r.check(self.k == finite and self.inf == len(self.dq) - finite, "value counts that don't match the window")
+        r.check(self.since < max(len(self.dq), 1), "a recompute counter out of range")
+
 
 class TimeExt:
     """Min or max over a time window: a monotonic deque of (t, x)."""
@@ -711,6 +932,12 @@ class TimeExt:
                     dq.pop()
             dq.append((t, x))
         return dq[0][1] if dq else NAN
+
+    def save(self, w) -> None:
+        _save_pairs(self.dq, w)
+
+    def load(self, r) -> None:
+        self.dq = _load_time_pairs(r)
 
 
 class TimeEma:
@@ -743,8 +970,234 @@ class TimeEma:
         self.last = t
         return self.m
 
+    def save(self, w) -> None:
+        for v in (self.m, self.old, self.last):
+            w.f64(v)
+        w.bool(self.started)
+
+    def load(self, r) -> None:
+        self.m, self.old, self.last = r.f64(), r.f64(), r.f64()
+        self.started = r.bool()
+
 
 TIME_OPS = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax", "tema"}
+
+
+# --- higher timeframes (design 0018) --------------------------------------------
+# A `tf` node's params: kind, mode (0 completed, 1 so far), period and origin
+# in us, the base bar length in us, and a calendar table id (-1: none; tables
+# come with phase 2). Its args: (x, t).
+TF_FIRST, TF_LAST, TF_MAX, TF_MIN, TF_SUM, TF_COUNT, TF_CLOSED, TF_FRESH, TF_START, TF_END, TF_DATE = range(11)
+DAY_US = 86_400_000_000.0
+
+
+def tf_bucket(t, period, origin):
+    """The fixed-period bucket ``[start, end)`` containing ``t``: ``fmod`` is exact
+    in IEEE 754, so are the subtraction and the addition (whole µs below 2^53);
+    a division could round across a boundary (design 0018, §3.2)."""
+    r = math.fmod(t - origin, period)
+    if r < 0.0:
+        r += period  # times before the origin
+    start = t - r
+    return start, start + period
+
+
+def tf_date(start):
+    """Days since 1970-01-01 (UTC) of the instant ``start``, exactly."""
+    r = math.fmod(start, DAY_US)
+    if r < 0.0:
+        r += DAY_US
+    return (start - r) / DAY_US
+
+
+class Tf:
+    """One accessor of a higher timeframe, stepped once per base row (§3.3).
+
+    Each row ``t``: (1) find its bucket; on the stream's first row, the bucket
+    counts only if ``t`` is its start (D5: a day seen from 13:00 has the wrong
+    high); (2) finish an open bucket whose end ``t`` has reached (its last bar
+    never came), before this row counts; (3) open the row's bucket if none is
+    open; (4) accumulate the value, skipping NaN; (5) the clock rule: finish
+    the bucket if ``t + bar >= end``; (6) output.
+
+    Finishing a counted bucket makes its value the completed one (NaN if it
+    holds no value; ``count`` is 0), with its bounds and date, and marks the
+    row ``closed``. A completed accessor outputs the last completed value (NaN
+    before the first); a ``so_far`` accessor the accumulator of the row's own
+    bucket, including the row (NaN in the partial first bucket). Fixed-size
+    state, O(1) per row."""
+
+    def __init__(self, params):
+        kind, mode, period, origin, bar = params[:5]
+        self.kind = int(kind)
+        self.so_far = mode != 0.0
+        self.period, self.origin, self.bar = period, origin, bar
+        self.started = False
+        self.counting = True   # False while in the partial first bucket
+        self.open = False
+        self.start = NAN
+        self.end = NAN
+        self._reset()
+        self.done = NAN        # the last completed bucket: value, bounds and date
+        self.done_start = NAN
+        self.done_end = NAN
+        self.done_date = NAN
+        self.closed = False
+
+    def _reset(self):
+        self.n = 0
+        self.first = NAN
+        self.last = NAN
+        self.hi = NAN
+        self.lo = NAN
+        self.acc = _Neumaier()
+
+    def _add(self, x):
+        if self.n == 0:
+            self.first = x
+            self.hi = x
+            self.lo = x
+        else:
+            if x > self.hi:
+                self.hi = x
+            if x < self.lo:
+                self.lo = x
+        self.last = x
+        self.acc.add(x)
+        self.n += 1
+
+    def _value(self):
+        k = self.kind
+        if k == TF_FIRST:
+            return self.first
+        if k == TF_LAST:
+            return self.last
+        if k == TF_MAX:
+            return self.hi
+        if k == TF_MIN:
+            return self.lo
+        if k == TF_SUM:
+            return self.acc.value() if self.n else NAN
+        if k == TF_COUNT:
+            return float(self.n)
+        return NAN
+
+    def _reaches(self, t, end):
+        """D4: the bucket closes on the first row whose bar ends at or after its end."""
+        return t + self.bar >= end
+
+    def _finish(self):
+        if self.counting:
+            self.done = self._value()
+            self.done_start = self.start
+            self.done_end = self.end
+            self.done_date = tf_date(self.start)
+            self.closed = True
+        self.counting = True
+        self.open = False
+
+    def step(self, x, t):
+        if _isnan(t):
+            return NAN
+        self.closed = False
+        start, end = tf_bucket(t, self.period, self.origin)
+        if not self.started:                      # 1. the first row: a partial first bucket doesn't count
+            self.started = True
+            self.counting = t == start
+        if self.open and t >= self.end:           # 2. a bucket whose last bar never came
+            self._finish()
+        if not self.open:                         # 3. open the row's bucket
+            self.open = True
+            self.start, self.end = start, end
+            self._reset()
+        if not _isnan(x):                         # 4. accumulate
+            self._add(x)
+        developing = self._value() if self.counting else NAN
+        if self._reaches(t, self.end):            # 5. the clock rule
+            self._finish()
+        if self.so_far:                           # 6. output
+            return developing
+        k = self.kind
+        if k == TF_CLOSED:
+            return 1.0 if self.closed else 0.0
+        if k == TF_START:
+            return self.done_start
+        if k == TF_END:
+            return self.done_end
+        if k == TF_DATE:
+            return self.done_date
+        return self.done
+
+
+def gate_open(g) -> bool:
+    """Whether a gated node steps on this row: its gate is true (non-zero, not NaN)."""
+    return g == g and g != 0.0
+
+
+def tf_spacing(ir) -> list:
+    """``[(input index, bar)]``: for each timestamp input a timeframe reads, the
+    longest ``bar=`` declared on it. Rows closer together than that would make
+    the clock rule fire early (design 0018, §3.6)."""
+    bars: dict = {}
+    for n in ir.nodes:
+        if n.op == "tf":
+            i = int(ir.nodes[n.args[1]].params[0])
+            bars[i] = max(bars.get(i, 0.0), n.params[4])
+    return sorted(bars.items())
+
+
+def spacing_error(name, row, bar, gap) -> ValueError:
+    """``row`` None: a live update, checked against the previous update."""
+    where = "this update" if row is None else f"row {row}"
+    return ValueError(f"timestamp `{name}`: {where} comes {gap:.0f} us after the previous one, closer than the "
+                      f"timeframe's bar ({bar:.0f} us): `bar=` declares the base bars' length, and a shorter gap "
+                      "would close higher-timeframe bars early (design 0018, §3.6)")
+
+
+def check_spacing(us, bar, name, after=None) -> None:
+    """Raise if two consecutive timestamps (``after`` first, if given) are closer than ``bar``."""
+    us = np.asarray(us, dtype=np.float64)
+    if after is not None and len(us) and us[0] - after < bar:
+        raise spacing_error(name, 0, bar, us[0] - after)
+    if len(us) > 1:
+        gaps = np.diff(us)
+        bad = np.flatnonzero(gaps < bar)
+        if len(bad):
+            raise spacing_error(name, int(bad[0]) + 1, bar, gaps[bad[0]])
+
+
+def warn_straddling(ir, columns, presence=None, rows=None) -> None:
+    """W0909 (runtime, once): a base bar that straddles a bucket boundary,
+    ``t < end < t + bar`` (bars not aligned with the buckets). It belongs to
+    the bucket of its start and closes it (design 0018, §3.1). For a panel,
+    ``columns`` are (T, N) grids and only the ``presence`` cells are rows;
+    ``rows`` (T, N), if given, labels them as the long frame's rows."""
+    seen = set()
+    for n in ir.nodes:
+        if n.op != "tf":
+            continue
+        _, _, period, origin, bar = n.params[:5]
+        i = int(ir.nodes[n.args[1]].params[0])
+        if (i, period, origin, bar) in seen:
+            continue
+        seen.add((i, period, origin, bar))
+        us = np.asarray(columns[i], dtype=np.float64)
+        labels = None
+        if presence is not None:
+            us = us[presence]
+            labels = None if rows is None else np.asarray(rows)[presence]
+        r = np.fmod(us - origin, period)
+        r = np.where(r < 0.0, r + period, r)
+        bad = np.flatnonzero(period - r < bar)
+        if len(bad):
+            import warnings
+            from .diagnostics import WeirWarning
+            from .timeframes import period_label
+            warnings.warn(f"W0909: {len(bad)} base bar(s) straddle a {period_label(period, origin)} boundary "
+                          f"(first at row {int(bad[0] if labels is None else labels[bad[0]])}): a bar of `bar=` {bar:.0f} us starting there ends after "
+                          "the bucket's end. It counts in the bucket of its start and closes it; align the bars "
+                          "with the buckets, or check `bar=`", WeirWarning, stacklevel=5)
+            return
 
 
 def make_stateful(op, params):
@@ -778,6 +1231,8 @@ def make_stateful(op, params):
         return BarsSince()
     if op == "rcount":
         return RollCount(int(params[0]))
+    if op == "tf":
+        return Tf(params)
     raise ValueError(f"unknown stateful op {op!r}")
 
 
@@ -815,6 +1270,8 @@ def make_multi(node, overflow=None):
         return Scan(node.body, node.params, overflow)
     if node.op == "broker":
         return Broker(node.params, overflow)
+    if node.op == PORTFOLIO:
+        return PortfolioOne(node.params)
     raise ValueError(f"unknown multi-output op {node.op!r}")
 
 
@@ -830,9 +1287,27 @@ def make_multi(node, overflow=None):
 #   market-on-close flag, optional exact tick numerator and denominator.
 # Args: open, high, low, close, entry, exit, stop, target, limit price,
 #   exit on close, break-even trigger.
+# A broker that can have two exits in one bar (design 0016: "reverse" with a
+# market-on-close argument) has three more outputs, the second exit slot.
 BROKER_OUTPUTS = ("position", "avg_price", "cash", "equity", "entry_price", "exit_price", "exit_reason",
-                  "trade_pnl", "next_entry", "next_exit", "stop", "target", "entry_qty", "entry_limit", "on_close")
+                  "trade_pnl", "next_entry", "next_exit", "stop", "target", "entry_qty", "entry_limit", "on_close",
+                  "exit2_price", "exit2_reason", "exit2_pnl")
+ONE_EXIT_OUTPUTS, TWO_EXIT_OUTPUTS = 15, 18
 STOP, TARGET, EXIT, REVERSE, CLOSE = 1.0, 2.0, 3.0, 4.0, 5.0  # exit_reason codes
+REVERSING_LIMIT = ("a reversing limit entry is not supported: use when_in_position=\"ignore\", or a market entry "
+                   "(design 0016, §3.4)")
+
+
+def broker_two_exits(params) -> bool:
+    """Whether a broker with these params can have two exits in one bar (design
+    0016, D3): the "reverse" policy (param 0) with a market-on-close argument
+    (param 14: ``exit_on_close=`` given, or sleeves, whose ``_delist`` is ORed in)."""
+    return float(params[0]) == 1.0 and float(params[14]) != 0.0
+
+
+def broker_outputs(params) -> int:
+    """The broker's output count: 18 with two exit slots, else 15."""
+    return TWO_EXIT_OUTPUTS if broker_two_exits(params) else ONE_EXIT_OUTPUTS
 
 
 def tv_exit_fill(side, o, h, l, stop, target, ticked=False):
@@ -881,8 +1356,16 @@ class Broker:
     or a new entry request replaces it. It is placed even while in a position
     (where a market entry request is ignored), and can fill only while flat,
     from the bar after the position closes: TradingView keeps an entry order
-    that the pyramiding limit blocks. Limit entries and market-on-close need
-    the "ignore" policy, so a bar has at most one entry and one exit.
+    that the pyramiding limit blocks. Limit entries need the "ignore" policy.
+
+    A bar has at most one entry and two exits (design 0016): only a reversal
+    at the open followed by a market-on-close of the new position at the close
+    exits twice. The first exit of a bar goes in ``exit_price``,
+    ``exit_reason``, ``trade_pnl`` (slot 1), a second in ``exit2_price``,
+    ``exit2_reason``, ``exit2_pnl`` (slot 2), chosen by a per-step exit
+    counter. Only a broker with the "reverse" policy and a market-on-close
+    argument can exit twice; it has those three extra outputs (18), every other
+    broker 15.
 
     The break-even trigger: once a bar trades beyond it (the low below it for a
     long, the high above it for a short; checked at each close from the fill
@@ -900,8 +1383,10 @@ class Broker:
          self.moc) = params[:15]
         self.tick = params[15:]
         self.overflow = overflow
-        if self.policy != 0.0 and (self.entry_type != 0.0 or self.moc != 0.0):
-            raise ValueError("limit entries and market-on-close need the 'ignore' policy")
+        if self.policy != 0.0 and self.entry_type != 0.0:
+            raise ValueError(REVERSING_LIMIT)
+        self.n_out = broker_outputs(params)
+        self.exits = 0           # exits filled in the current step (0, 1 or 2): picks the slot
         self.cash = capital
         self.qty = 0.0
         self.avg = NAN
@@ -1004,7 +1489,9 @@ class Broker:
         gross = self._money_move(self.qty, px)
         pnl = gross - self._comm(self.qty, px)
         self.cash = self.cash + pnl
-        out[5], out[6], out[7] = px, reason, pnl - self.entry_comm
+        slot = 5 if self.exits == 0 else 15  # the first empty slot (design 0016, §3.1)
+        out[slot], out[slot + 1], out[slot + 2] = px, reason, pnl - self.entry_comm
+        self.exits += 1
         self.qty, self.avg, self.entry_comm = 0.0, NAN, 0.0
         self.stop = self.target = NAN
         self.pinned = False
@@ -1014,6 +1501,9 @@ class Broker:
         o, h, l, c, entry, exit_, stop_in, target_in, limit_in, on_close, be_in = args
         out = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target,
                NAN, self.pend_limit, 0.0]
+        if self.n_out == TWO_EXIT_OUTPUTS:
+            out += [NAN, 0.0, NAN]
+        self.exits = 0
         if _isnan(o) or _isnan(h) or _isnan(l) or _isnan(c):
             out[9] = 1.0 if self.pend_exit else 0.0
             return out
@@ -1084,6 +1574,495 @@ class Broker:
         out[8], out[9], out[10], out[11] = self.pend, 1.0 if self.pend_exit else 0.0, self.stop, self.target
         out[13], out[14] = self.pend_limit, 1.0 if moc else 0.0
         return out
+
+    _STATE = ("cash", "qty", "avg", "entry_comm", "pend", "pend_limit", "pend_stop", "pend_target", "stop", "target")
+
+    def save(self, w) -> None:
+        """Snapshots (Rust's `Broker::save`): the position, cash, pending order and brackets, then the two flags."""
+        for name in self._STATE:
+            w.f64(getattr(self, name))
+        w.bool(self.pend_exit)
+        w.bool(self.pinned)
+
+    def load(self, r) -> None:
+        for name in self._STATE:
+            setattr(self, name, r.f64())
+        self.pend_exit = r.bool()
+        self.pinned = r.bool()
+
+
+# --- the portfolio broker (design 0015) ----------------------------------------
+# One cross-lane node, `portfolio`: target weights per instrument, one shared
+# cash account. Args per lane: open, close, weight, rebalance, delist, lot, t
+# (an empty slot is a constant NaN). Params, in order: capital, fill model
+# (0 next open, 1 the decision's close), adverse move per fill (slippage + half
+# spread, price units), commission rate (of notional), commission per unit,
+# commission per order, long only (0/1), max gross, cash buffer, borrow rate
+# per year (a fraction), minimum notional (phase 3: always 0), cost basis
+# (0 solve, 1 pre-trade), absent lanes (0 hold, 1 trade at the last close).
+PORTFOLIO = "portfolio"
+PORTFOLIO_LANE_OUTPUTS = ("units", "mark", "weight", "target", "order", "fill_qty", "fill_price", "fill_cost",
+                          "fill_reason", "delist_qty", "delist_price", "delist_cost", "missed")
+PORTFOLIO_ACCOUNT_OUTPUTS = ("equity", "cash", "gross", "net", "turnover", "costs", "borrow", "rebalanced",
+                             "scaled", "clipped", "shortfalls", "stopped")
+PORTFOLIO_OUTPUTS = PORTFOLIO_LANE_OUTPUTS + PORTFOLIO_ACCOUNT_OUTPUTS
+PORTFOLIO_ARGS = ("open", "close", "weight", "rebalance", "delist", "lot", "t")
+FILL_REBALANCE, FILL_LIQUIDATION, FILL_DELIST = 1.0, 2.0, 3.0  # fill_reason codes (a delisting is in delist_*)
+FILL_REASONS = {FILL_REBALANCE: "rebalance", FILL_LIQUIDATION: "liquidation", FILL_DELIST: "delist"}
+SOLVE_MAX_STEPS = 32
+YEAR_US = 365.25 * 86_400_000_000.0  # borrow accrues per year of 365.25 days
+SHORTFALL_TOL = 1e-12  # a cash shortfall smaller than this fraction of the buys is rounding, not a shortfall
+
+
+def solve_equity(T, w, c, idx, k, cost) -> float:
+    """The equity left after a rebalance's costs (design 0015, §5.3): the fixed
+    point of ``f(x) = T - sum_i cost(i, w_i * x - c_i)`` over the lanes
+    ``idx[:k]``, summed in lane order with Neumaier compensation. Iterates
+    ``x0 = T, x_{n+1} = f(x_n)`` and stops when ``x_{n+1} == x_n``; on a
+    two-cycle of adjacent floats (``x_{n+1} == x_{n-1}``) it takes
+    ``min(x_n, x_{n+1})``; after ``SOLVE_MAX_STEPS`` steps the minimum of the
+    last two. The result depends on the inputs only, so every engine and
+    schedule gets the same bits."""
+    def f(x):
+        acc = _Neumaier()
+        for m in range(k):
+            i = idx[m]
+            acc.add(cost(i, w[i] * x - c[i]))
+        return T - acc.value()
+
+    prev, x = NAN, T
+    for _ in range(SOLVE_MAX_STEPS):
+        nxt = f(x)
+        if nxt == x:
+            return nxt
+        if nxt == prev:
+            return two_cycle(x, nxt)
+        prev, x = x, nxt
+    return two_cycle(prev, x)
+
+
+def two_cycle(a, b) -> float:
+    """The solve's tie-break between its last two iterates: the smaller, the
+    more conservative equity (fewer units bought)."""
+    return a if a <= b else b
+
+
+class Portfolio:
+    """Target weights and one shared cash account over N lanes (design 0015).
+
+    The specification the Rust kernel mirrors (phase 2): every array below has
+    one slot per lane and grows only in ``add_lanes``; ``row`` is the one row
+    function both schedules run (``portfolio_row`` in §5.1), and nothing in it
+    depends on how many lanes exist beyond those that hold units, have a mark
+    or are present. Each row:
+
+    At the open (``fills="tradingview"``):
+      1. a liquidation flagged at the previous close closes every position;
+         otherwise the pending orders fill, every sell (lane order), then
+         every buy (lane order), at ``open +- adv``. A lane with an order that
+         isn't tradable loses the order (``missed``). In a cash account
+         (long only, ``max_gross <= 1``) the buys are scaled by one factor
+         when the cash after the sells can't pay for them (W0906):
+         ``k = (cash - F) / (needed - F)``, with ``F`` the buys' per-order
+         commissions, which don't shrink with the quantity.
+    At the close:
+      2. a delisting lane holding units closes at the close (``delist_*``);
+      3. each present lane with a non-NaN close marks to it; equity is cash
+         plus the lanes' ``units * mark``, in lane order with compensation;
+      4. borrow interest on short notional and negative cash, if any;
+      5. with ``fills="close"``, a pending liquidation closes everything here;
+         else, if ``rebalance`` is true in any present lane, the targets:
+         weights (NaN is 0; clipped at 0 when long only, W0905), scaled down
+         to ``max_gross`` (W0904), times ``1 - cash_buffer``; the absent
+         lanes' value is held aside; the equity after costs is solved for
+         (``solve_equity``); orders are ``w * V' / close - units``. They wait
+         for the next open, or fill now at the close with ``fills="close"``;
+      6. equity at or below zero flags a liquidation and stops the portfolio.
+
+    A lane is *tradable* on a row when it is present with a non-NaN open and
+    close. With ``absent="last_close"`` a lane that isn't tradable but has a
+    mark trades at its mark instead (weight 0 at a decision)."""
+
+    def __init__(self, params):
+        (capital, fills, self.adv, self.c_rate, self.c_unit, self.c_order, long_only, self.max_gross,
+         self.buffer, self.borrow_rate, self.min_notional, cost_basis, absent) = params[:13]
+        self.at_close = fills == 1.0
+        self.long_only = long_only != 0.0
+        self.pre_trade = cost_basis == 1.0
+        self.last_close = absent == 1.0
+        self.cash_account = self.long_only and self.max_gross <= 1.0
+        self.n = 0
+        # per-lane state
+        self.units: list = []
+        self.mark: list = []      # the last non-NaN close; NaN before the first
+        self.pending: list = []   # the order waiting for the next open (units, signed)
+        self.pend_comm: list = []  # its commission, with cost_basis="pre_trade"
+        self.missed: list = []
+        # per-lane scratch, sized with the lanes
+        self._w: list = []
+        self._c: list = []
+        self._px: list = []
+        self._q: list = []
+        self._comm: list = []
+        self._idx: list = []
+        # account
+        self.cash = float(capital)
+        self.last_t = NAN
+        self.stopped = False
+        self.liquidating = False
+        self.costs = 0.0
+        self.borrowed = 0.0
+        self.scaled = 0
+        self.clipped = 0
+        self.shortfalls = 0
+
+    def add_lanes(self, n: int) -> None:
+        """Grow to ``n`` lanes; each new lane holds nothing and has no mark."""
+        while self.n < n:
+            for arr, v in ((self.units, 0.0), (self.mark, NAN), (self.pending, 0.0), (self.pend_comm, 0.0),
+                           (self.missed, 0.0), (self._w, 0.0), (self._c, 0.0), (self._px, NAN), (self._q, 0.0),
+                           (self._comm, 0.0), (self._idx, 0)):
+                arr.append(v)
+            self.n += 1
+
+    # --- snapshots (design 0015 §12, 0006 D7): Rust's `Portfolio::save` --------------
+    # The state: the lane count, then lane by lane its units, mark (NaN: no mark
+    # yet), pending order, the pending order's commission and missed count, then
+    # the account: cash, the last timestamp, the costs and borrow so far, the
+    # stopped and liquidating flags, and the scaled, clipped and shortfall
+    # counters. The scratch arrays (`_w` ... `_idx`) are rewritten before they
+    # are read on every row, so they are not state.
+    _LANE = ("units", "mark", "pending", "pend_comm", "missed")
+
+    def save(self, w) -> None:
+        w.u64(self.n)
+        for j in range(self.n):
+            for name in self._LANE:
+                w.f64(getattr(self, name)[j])
+        for v in (self.cash, self.last_t, self.costs, self.borrowed):
+            w.f64(v)
+        w.bool(self.stopped)
+        w.bool(self.liquidating)
+        for v in (self.scaled, self.clipped, self.shortfalls):
+            w.u64(v)
+
+    def load(self, r, lanes: int) -> None:
+        """Load into a fresh portfolio of ``lanes`` lanes (the stream's); another count is corrupt."""
+        n = r.u64()
+        r.check(n == lanes and n == self.n, "a portfolio's lane count differs from the stream's")
+        for j in range(n):
+            for name in self._LANE:
+                getattr(self, name)[j] = r.f64()
+        self.cash, self.last_t, self.costs, self.borrowed = r.f64(), r.f64(), r.f64(), r.f64()
+        self.stopped, self.liquidating = r.bool(), r.bool()
+        self.scaled, self.clipped, self.shortfalls = r.u64(), r.u64(), r.u64()
+
+    # --- pieces --------------------------------------------------------------------
+    def _comm_at(self, q, px) -> float:
+        """0014's commission on ``q`` units filled at ``px`` (the broker's ``_comm``, point value 1)."""
+        a = abs(q)
+        return ((a * 1.0) * px) * self.c_rate + a * self.c_unit + self.c_order
+
+    def _cost(self, i, d) -> float:
+        """The cost of trading notional ``d`` (signed) in lane ``i`` at ``_px[i]``:
+        commission at the fill price plus the adverse move on every unit."""
+        if d == 0.0:
+            return 0.0
+        px = self._px[i]
+        q = abs(d) / px
+        side = 1.0 if d > 0.0 else -1.0
+        return self._comm_at(q, px + side * self.adv) + q * self.adv
+
+    def _commission(self, i, d) -> float:
+        """The commission part of ``_cost`` (the pre-trade basis books it on each fill)."""
+        if d == 0.0:
+            return 0.0
+        px = self._px[i]
+        side = 1.0 if d > 0.0 else -1.0
+        return self._comm_at(abs(d) / px, px + side * self.adv)
+
+    def _account(self) -> float:
+        """cash + sum(units * mark) over lanes holding units, in lane order (Neumaier)."""
+        acc = _Neumaier()
+        acc.add(self.cash)
+        for j in range(self.n):
+            if self.units[j] != 0.0:
+                acc.add(self.units[j] * self.mark[j])
+        return acc.value()
+
+    def _fill(self, j, q, raw, comm, reason, out, slot) -> None:
+        """Fill ``q`` units of lane ``j`` at ``raw`` moved by ``adv`` against the
+        trader; ``comm`` NaN means 0014's commission on this fill."""
+        side = 1.0 if q > 0.0 else -1.0
+        px = raw + side * self.adv
+        if _isnan(comm):
+            comm = self._comm_at(q, px)
+        self.cash = (self.cash - q * px) - comm
+        self.units[j] = self.units[j] + q
+        self.costs += comm
+        o = out[j]
+        o[slot], o[slot + 1], o[slot + 2] = q, px, comm
+        if slot == 5:
+            o[8] = reason
+
+    def _fill_orders(self, q, comm, reason, out) -> None:
+        """Fill ``q[j]`` units of each lane at ``_px[j]`` (``comm[j]`` NaN: 0014's
+        commission): every sell, then every buy, each in lane order (§5.4). In a cash account, buys the
+        cash after the sells can't pay for are scaled by one common factor."""
+        self._fill_sells(q, comm, reason, out)
+        self._fill_buys(q, comm, reason, out)
+
+    def _fill_sells(self, q, comm, reason, out) -> None:
+        for j in range(self.n):
+            if q[j] < 0.0:
+                self._fill(j, q[j], self._px[j], comm[j], reason, out, 5)
+
+    def _fill_buys(self, q, comm, reason, out) -> None:
+        n = self.n
+        k = 1.0
+        if self.cash_account and reason == FILL_REBALANCE:
+            needed = _Neumaier()
+            fixed = _Neumaier()  # per-order commissions: they don't shrink with the quantity
+            any_buy = False
+            for j in range(n):
+                if q[j] > 0.0:
+                    any_buy = True
+                    px = self._px[j] + self.adv
+                    if _isnan(comm[j]):
+                        c = self._comm_at(q[j], px)
+                        fixed.add(self.c_order)
+                    else:
+                        c = comm[j]  # a pre-trade commission scales with the fill
+                    needed.add(q[j] * px + c)
+            need = needed.value()
+            if any_buy and need - self.cash > SHORTFALL_TOL * need:
+                f = fixed.value()
+                k = (self.cash - f) / (need - f) if self.cash > f else 0.0
+                self.shortfalls += 1
+        for j in range(n):
+            if q[j] > 0.0:
+                qj, cj = q[j], comm[j]
+                if k != 1.0:
+                    qj = qj * k
+                    cj = cj * k  # NaN stays NaN: 0014's commission on the scaled fill
+                if qj > 0.0:
+                    self._fill(j, qj, self._px[j], cj, reason, out, 5)
+
+    def _price(self, j, present, o, c) -> float:
+        """The raw price lane ``j`` trades at on this row, or NaN if it can't trade."""
+        if present[j] and not _isnan(o[j]) and not _isnan(c[j]):
+            return c[j] if self.at_close else o[j]
+        if self.last_close and not _isnan(self.mark[j]):
+            return self.mark[j]
+        return NAN
+
+    def _liquidate(self, present, o, c, out) -> None:
+        q, comm = self._q, self._comm
+        for j in range(self.n):
+            q[j], comm[j] = 0.0, NAN
+            if self.units[j] != 0.0:
+                px = self._price(j, present, o, c)
+                self._px[j] = px
+                if not _isnan(px):
+                    q[j] = -self.units[j]
+        self._fill_orders(q, comm, FILL_LIQUIDATION, out)
+        if all(u == 0.0 for u in self.units):
+            self.liquidating = False
+
+    # --- the row ---------------------------------------------------------------------
+    def row(self, present, o, c, w, reb, dl, lot, t, out) -> None:
+        """One row over the lanes: ``present`` and the args are per-lane lists
+        (only present lanes' values are read; ``lot`` is phase 3's and unused
+        yet); ``out[j]`` is lane j's output
+        list (``PORTFOLIO_OUTPUTS``), written for present lanes only."""
+        n = self.n
+        nl = len(PORTFOLIO_LANE_OUTPUTS)
+        for j in range(n):
+            if present[j]:
+                oj = out[j]
+                for m in range(nl):
+                    oj[m] = NAN
+                oj[8] = 0.0
+        q, comm, px = self._q, self._comm, self._px
+
+        # 1. the open
+        if not self.at_close:
+            if self.liquidating:
+                self._liquidate(present, o, c, out)
+            else:
+                for j in range(n):
+                    q[j], comm[j] = 0.0, NAN
+                    if self.pending[j] != 0.0:
+                        px[j] = self._price(j, present, o, c)
+                        if _isnan(px[j]):
+                            self.missed[j] += 1.0
+                        else:
+                            q[j] = self.pending[j]
+                            if self.pre_trade:
+                                comm[j] = self.pend_comm[j]
+                        self.pending[j], self.pend_comm[j] = 0.0, 0.0
+                self._fill_orders(q, comm, FILL_REBALANCE, out)
+
+        # 2. delistings: close at the close
+        for j in range(n):
+            if present[j] and not _isnan(dl[j]) and dl[j] != 0.0 and self.units[j] != 0.0:
+                if not _isnan(o[j]) and not _isnan(c[j]):
+                    self._fill(j, -self.units[j], c[j], NAN, FILL_DELIST, out, 9)
+
+        # 3. mark to market
+        for j in range(n):
+            if present[j] and not _isnan(c[j]):
+                self.mark[j] = c[j]
+        # 4. borrow
+        if self.borrow_rate > 0.0:
+            tt = next((t[j] for j in range(n) if present[j]), NAN)
+            if not _isnan(tt) and not _isnan(self.last_t):
+                short = _Neumaier()
+                for j in range(n):
+                    v = self.units[j] * self.mark[j] if self.units[j] != 0.0 else 0.0
+                    if v < 0.0:
+                        short.add(-v)
+                if self.cash < 0.0:
+                    short.add(-self.cash)
+                interest = self.borrow_rate * ((tt - self.last_t) / YEAR_US) * short.value()
+                self.cash -= interest
+                self.borrowed += interest
+            if not _isnan(tt):
+                self.last_t = tt
+        equity = self._account()
+
+        # 5. a liquidation at the close, or the rebalance decision
+        turnover, rebalanced = NAN, 0.0
+        if self.at_close and self.liquidating:
+            self._liquidate(present, o, c, out)
+        elif not self.stopped and self._rebalancing(present, reb):
+            rebalanced = 1.0
+            turnover = self._decide(present, o, c, w, dl, equity, out)
+            if self.at_close:
+                self._fill_orders(q, comm, FILL_REBALANCE, out)
+
+        # 6. the account, and the bust check
+        equity = self._account()
+        if equity <= 0.0 and not self.stopped:
+            self.stopped = True
+            for j in range(n):
+                self.pending[j], self.pend_comm[j] = 0.0, 0.0
+            self.liquidating = any(u != 0.0 for u in self.units)
+        gross, net = _Neumaier(), _Neumaier()
+        for j in range(n):
+            if self.units[j] != 0.0:
+                v = self.units[j] * self.mark[j]
+                gross.add(abs(v))
+                net.add(v)
+        acct = (equity, self.cash, gross.value(), net.value(), turnover, self.costs, self.borrowed, rebalanced,
+                float(self.scaled), float(self.clipped), float(self.shortfalls), 1.0 if self.stopped else 0.0)
+        for j in range(n):
+            if not present[j]:
+                continue
+            oj = out[j]
+            u = self.units[j]
+            oj[0], oj[1] = u, self.mark[j]
+            oj[2] = 0.0 if u == 0.0 else (u * self.mark[j]) / equity
+            oj[4] = self.pending[j]
+            oj[12] = self.missed[j]
+            oj[nl:] = acct
+
+    def _rebalancing(self, present, reb) -> bool:
+        """D2: the row rebalances when ``rebalance`` is true in any present lane."""
+        return any(present[j] and not _isnan(reb[j]) and reb[j] != 0.0 for j in range(self.n))
+
+    def _decide(self, present, o, c, w, dl, equity, out) -> float:
+        """Step 5: set the orders (``_q`` and ``_comm``, or ``pending``), write
+        each lane's ``target``, and return the turnover (NaN if no trade)."""
+        n = self.n
+        ww, cv, px, q, comm, idx = self._w, self._c, self._px, self._q, self._comm, self._idx
+        part = 0  # participating lanes, in lane order, go to idx[:part]
+        clipped = False
+        gross = _Neumaier()
+        for j in range(n):
+            q[j], comm[j], ww[j] = 0.0, NAN, 0.0
+            if present[j] and not _isnan(o[j]) and not _isnan(c[j]):
+                x = w[j]
+                if _isnan(x) or (not _isnan(dl[j]) and dl[j] != 0.0):
+                    x = 0.0
+                if self.long_only and x < 0.0:
+                    x, clipped = 0.0, True
+                px[j] = c[j]
+            elif self.last_close and not _isnan(self.mark[j]):
+                x, px[j] = 0.0, self.mark[j]
+            else:
+                continue
+            ww[j] = x
+            idx[part] = j
+            part += 1
+            if x != 0.0:
+                gross.add(abs(x))
+        if clipped:
+            self.clipped += 1
+        g = gross.value()
+        scale = 1.0
+        if g > self.max_gross:
+            scale = self.max_gross / g
+            self.scaled += 1
+        keep = 1.0 - self.buffer
+        held = _Neumaier()  # the value of lanes that don't take part (absent), held aside
+        m = 0
+        k = 0
+        for j in range(n):
+            if m < part and idx[m] == j:
+                m += 1
+                if scale != 1.0:
+                    ww[j] = ww[j] * scale
+                ww[j] = ww[j] * keep
+                cv[j] = self.units[j] * px[j]
+                out[j][3] = ww[j]
+                if ww[j] != 0.0 or self.units[j] != 0.0:
+                    idx[k] = j  # the solve's lanes: idx[:k] (k <= m, so participants not yet read stay intact)
+                    k += 1
+            elif self.units[j] != 0.0:
+                held.add(self.units[j] * self.mark[j])
+        T = equity - held.value()
+        if equity <= 0.0 or T <= 0.0:
+            return NAN  # a bust account doesn't rebalance (step 6 liquidates it)
+        if self.pre_trade:
+            x_cost = T
+            acc = _Neumaier()
+            for m in range(k):
+                i = idx[m]
+                acc.add(self._cost(i, ww[i] * T - cv[i]))
+            v_after = T - acc.value()
+        else:
+            v_after = solve_equity(T, ww, cv, idx, k, self._cost)
+            x_cost = v_after
+        if not v_after > 0.0:
+            return NAN
+        traded = _Neumaier()
+        for m in range(k):
+            i = idx[m]
+            traded.add(abs(ww[i] * x_cost - cv[i]))
+            d = (ww[i] * v_after) / px[i] - self.units[i]
+            if self.pre_trade:
+                comm[i] = self._commission(i, ww[i] * T - cv[i])
+            if self.at_close:
+                q[i] = d
+            else:
+                self.pending[i] = d
+                self.pend_comm[i] = comm[i] if self.pre_trade else 0.0
+        return traded.value() / equity
+
+
+class PortfolioOne:
+    """The portfolio on one instrument, always present (a lane of one)."""
+
+    def __init__(self, params):
+        self.k = Portfolio(params)
+        self.k.add_lanes(1)
+        self.out = [[NAN] * len(PORTFOLIO_OUTPUTS)]
+
+    def step(self, args) -> list:
+        o, c, w, reb, dl, lot, t = args
+        self.k.row([True], [o], [c], [w], [reb], [dl], [lot], [t], self.out)
+        return list(self.out[0])
 
 
 # --- cross-sectional ops (design 0004, phase 2) -------------------------------
@@ -1234,6 +2213,27 @@ def cs_row(op, params, x, by, among, present) -> list:
     return out
 
 
+# --- snapshots (design 0006, D7): which kernel's state follows each node --------
+# The tags of `engine/src/kernels.rs` and `ir.rs` (0 for a node without state).
+TAG_SCAN, TAG_BROKER, TAG_ACCOUNT, TAG_PORTFOLIO = 40, 41, 42, 43
+_TAGS = {
+    "lag": 1, "rsum": 2, "rmean": 2, "rvar": 3, "rstd": 3, "rmin": 4, "rmax": 4, "ema": 5, "cumsum": 6,
+    "cummax": 7, "cummin": 7, "expmean": 8, "expstd": 8, "ffill": 9, "barssince": 10, "rcount": 11,
+    "icumsum": 20, "irsum": 21,
+    "trsum": 30, "trmean": 30, "trvar": 31, "trstd": 31, "trmin": 32, "trmax": 32, "tema": 33,
+    "scan": TAG_SCAN, "broker": TAG_BROKER, ACCOUNT: TAG_ACCOUNT, PORTFOLIO: TAG_PORTFOLIO,
+}
+
+
+def node_tag(op: str) -> int:
+    return _TAGS.get(op, 0)
+
+
+def _kernel(fn):
+    """The kernel object behind a node's function: a bound ``step`` method's object, or the object itself."""
+    return getattr(fn, "__self__", fn)
+
+
 class _Rows:
     """Row schedule over a list of IR nodes: every node runs once per call."""
 
@@ -1267,12 +2267,38 @@ class _Rows:
                 vals[i] = node.params[0]
             elif op == "slot":
                 pass  # written by the multi-output node just before it
+            elif node.gate is not None and not gate_open(vals[node.gate]):
+                pass  # a node on a higher timeframe holds its value between ticks (design 0018, D7)
             elif self.multi[i]:
                 out = self.fns[i].step([vals[a] for a in node.args])
                 vals[i:i + len(out)] = out
             else:
                 vals[i] = self.fns[i](*[vals[a] for a in node.args])
         return vals
+
+    def save(self, w) -> None:
+        """Every node's state, in order: its tag, then its kernel's (Rust's `save_ops`)."""
+        for node, fn in zip(self.nodes, self.fns):
+            tag = node_tag(node.op)
+            w.u8(tag)
+            if tag == TAG_ACCOUNT:
+                w.f64(fn.held[0])
+            elif tag == TAG_PORTFOLIO:
+                fn.k.save(w)
+            elif tag:
+                _kernel(fn).save(w)
+
+    def load(self, r) -> None:
+        """Load what ``save`` wrote into these nodes, fresh ones of the same program."""
+        for node, fn in zip(self.nodes, self.fns):
+            tag = node_tag(node.op)
+            r.check(r.u8() == tag, "a node's kernel differs from the program's")
+            if tag == TAG_ACCOUNT:
+                fn.held[0] = r.f64()
+            elif tag == TAG_PORTFOLIO:
+                fn.k.load(r, 1)
+            elif tag:
+                _kernel(fn).load(r)
 
 
 class Scan:
@@ -1296,18 +2322,47 @@ class Scan:
         self.state = [vals[o] for o in self.outputs]
         return self.state
 
+    def save(self, w) -> None:
+        """Its state variables, then its body's nodes (Rust's `Scan::save`)."""
+        w.f64s(self.state)
+        self.rows.save(w)
+
+    def load(self, r) -> None:
+        self.state = r.f64s(self.k)
+        self.rows.load(r)
+
 
 class PyProgram:
-    """Executes an IR program (see ``compiler.IR``)."""
+    """Executes an IR program (see ``compiler.IR``). ``text`` is the program's
+    text as the Rust engine loads it (a saved signal's IR 7 / 8, else
+    ``ir.to_text()``): its fingerprint identifies the program in snapshots."""
 
-    def __init__(self, ir):
+    def __init__(self, ir, text: str | None = None):
         self.ir = ir
+        self.text = text
+        self._fingerprint = None
+
+    @property
+    def fingerprint(self) -> int:
+        """``Program::fingerprint()`` of the program's text (design 0006, §5.1)."""
+        if self._fingerprint is None:
+            if self.text is None and self.ir.timeframes:
+                raise ValueError("snapshots of a signal with a timeframe aren't supported yet: a snapshot names its "
+                                 "program by the fingerprint of its IR text, and timeframes join the IR (with the "
+                                 "Rust engine) in phase 3 of design 0018; restart by replaying history with "
+                                 "`warmup` instead")
+            self._fingerprint = _snap.fingerprint(self.text if self.text is not None else self.ir.to_text())
+        return self._fingerprint
 
     def batch(self, columns: list[np.ndarray]) -> np.ndarray:
         """Column schedule: run each node over its full input column. A
         program with ``cs_*`` ops sees one instrument, always present."""
         overflow = _Overflow() if self.ir.ticked else None
         T = len(columns[0]) if columns else 0
+        if self.ir.timeframes:
+            for i, bar in tf_spacing(self.ir):
+                check_spacing(columns[i], bar, self.ir.inputs[i][0])
+            warn_straddling(self.ir, columns)
         cols = [[float(v) for v in c] for c in columns]
         row_lanes = [[(0, t)] for t in range(T)] if self.ir.lanes else None
         out = self._run([cols], [T], [None], overflow, row_lanes)[0]
@@ -1332,6 +2387,11 @@ class PyProgram:
         T, N = presence.shape
         overflow = _Overflow() if self.ir.ticked else None
         present = [np.flatnonzero(presence[:, lane]) for lane in range(N)]
+        if self.ir.timeframes:  # each lane's own rows (D8)
+            for i, bar in tf_spacing(self.ir):
+                for lane, p in enumerate(present):
+                    check_spacing(np.asarray(columns[i])[p, lane], bar, f"{self.ir.inputs[i][0]}` of lane `{lane}")
+            warn_straddling(self.ir, columns, presence, rows)
         lane_cols = [[[float(v) for v in np.asarray(c)[p, lane]] for c in columns] for lane, p in enumerate(present)]
         labels = [None if rows is None else [int(r) for r in np.asarray(rows)[p, lane]]
                   for lane, p in enumerate(present)]
@@ -1360,6 +2420,9 @@ class PyProgram:
         for i, node in enumerate(ir.nodes):
             if node.op in CS_OPS:
                 self._cs_column(i, node, cols, Ts, row_lanes)
+                continue
+            if node.op == PORTFOLIO:
+                self._portfolio_column(i, node, cols, Ts, row_lanes)
                 continue
             for lane in range(N):
                 self._column(i, node, cols[lane], lane_cols[lane], Ts[lane], overflow, labels[lane])
@@ -1393,6 +2456,33 @@ class PyProgram:
         for lane in range(N):
             cols[lane][i] = res[lane]
 
+    def _portfolio_column(self, i, node, cols, Ts, row_lanes) -> None:
+        """The portfolio node (design 0015): every grid row runs ``Portfolio.row``
+        over all lanes, reading the present lanes' args, and scatters each
+        present lane's outputs into the node and its slots."""
+        N = len(cols)
+        k = Portfolio(node.params)
+        k.add_lanes(N)
+        n_out = node.n_out
+        res = [[[NAN] * T for _ in range(n_out)] for T in Ts]
+        args = [[NAN] * N for _ in node.args]
+        present = [False] * N
+        out = [[NAN] * n_out for _ in range(N)]
+        for pairs in row_lanes:
+            for j, p in pairs:
+                c = cols[j]
+                present[j] = True
+                for a, src in enumerate(node.args):
+                    args[a][j] = c[src][p]
+            k.row(present, *args, out)
+            for j, p in pairs:
+                r, oj = res[j], out[j]
+                for m in range(n_out):
+                    r[m][p] = oj[m]
+                present[j] = False
+        for lane in range(N):
+            cols[lane][i:i + n_out] = res[lane]
+
     @staticmethod
     def _column(i, node, cols, columns, T, overflow, rows) -> None:
         """Node ``i`` over one lane's full column (the single-instrument column schedule)."""
@@ -1402,6 +2492,9 @@ class PyProgram:
             return
         if node.op == "const":
             cols[i] = [node.params[0]] * T
+            return
+        if node.gate is not None:
+            PyProgram._gated_column(i, node, cols, T, overflow, label)
             return
         if node.n_out > 1 or node.op == "scan":
             # multi-output kernels (e.g. a scan's recurrence) step row by row
@@ -1433,8 +2526,47 @@ class PyProgram:
             a0, a1, a2 = args
             cols[i] = [f(a0[t], a1[t], a2[t]) for t in range(T)]
 
+    @staticmethod
+    def _gated_column(i, node, cols, T, overflow, label) -> None:
+        """A node on a higher timeframe (design 0018, D7): it steps only on the
+        rows where its gate is true, with the same kernel as every other
+        schedule, and holds its output (NaN before its first step) in between."""
+        gate = cols[node.gate]
+        args = [cols[a] for a in node.args]
+        n_out = node.n_out
+        multi = n_out > 1 or node.op == "scan"
+        k = make_multi(node, overflow) if multi else _node_fn(node.op, node.params, overflow)
+        checked = node.op in CHECKED
+        outs = [[NAN] * T for _ in range(n_out)]
+        held = [NAN] * n_out
+        for t in range(T):
+            if gate_open(gate[t]):
+                if overflow is not None:
+                    overflow.row = label(t)
+                values = [c[t] for c in args]
+                if multi:
+                    held = list(k.step(values))
+                elif checked:
+                    held = [overflow.at(label(t), k, *values)]
+                else:
+                    held = [k(*values)]
+            for j in range(n_out):
+                outs[j][t] = held[j]
+        cols[i:i + n_out] = outs
+
     def stream(self) -> "PyStream":
-        return PyStream(self.ir)
+        return PyStream(self.ir, self)
+
+    def panel_stream(self) -> "PyPanelStream":
+        return PyPanelStream(self.ir, self)
+
+    def restore(self, data) -> "PyStream":
+        """A stream with the state in ``data``, a snapshot of a stream of this program."""
+        return PyStream.restore(self, data)
+
+    def restore_panel(self, data) -> "PyPanelStream":
+        """A live panel with the state in ``data``, a snapshot of a panel stream of this program."""
+        return PyPanelStream.restore(self, data)
 
 
 class PyStream:
@@ -1443,12 +2575,18 @@ class PyStream:
     Like the Rust engine's stream, it rejects a tick whose timestamp is NaN or
     older than the last one, before any node runs, so the tick changes nothing."""
 
-    def __init__(self, ir):
+    def __init__(self, ir, program: PyProgram | None = None):
         self.ir = ir
-        self.overflow = _Overflow() if ir.ticked else None
-        self.rows = _Rows(ir.nodes, self.overflow)
+        self.program = program if program is not None else PyProgram(ir)
+        # Overflows are counted only in a ticked program; the count lives here
+        # either way, so a snapshot's header round-trips. Live, the overflow
+        # row stays 0, as in Rust's row schedule.
+        self.overflow = _Overflow()
+        self.rows = _Rows(ir.nodes, self.overflow if ir.ticked else None)
         self._times = [(i, name) for i, (name, ty) in enumerate(ir.inputs) if ty.is_time]
         self._last = [-math.inf] * len(self._times)
+        self._spacing = [(k, bar) for k, (i, _) in enumerate(self._times) for j, bar in tf_spacing(ir) if j == i]
+        self.ticks = 0
 
     def _accept(self, inputs) -> None:
         for (i, name), last in zip(self._times, self._last):
@@ -1457,17 +2595,44 @@ class PyStream:
                 raise clock.time_nan_error(name, None)
             if got < last:
                 raise clock.time_error(name, None, last, got)
+        for k, bar in self._spacing:  # design 0018, §3.6: live checks each update against the one before
+            i, name = self._times[k]
+            if float(inputs[i]) - self._last[k] < bar:
+                raise spacing_error(name, None, bar, float(inputs[i]) - self._last[k])
         self._last = [float(inputs[i]) for i, _ in self._times]
 
     @property
     def overflowed(self):
-        return 0 if self.overflow is None else self.overflow.count
+        return self.overflow.count
 
     def _run(self, inputs):
-        values = self.rows.run(inputs)
-        if self.overflow is not None:
-            self.overflow.row += 1
-        return values
+        self.ticks += 1
+        return self.rows.run(inputs)
+
+    # --- snapshots (design 0006, D7) ---------------------------------------------
+    def snapshot(self) -> bytes:
+        """The stream's exact state, in the Rust engine's snapshot format (version 1)."""
+        w = _snap.Writer()
+        w.header(_snap.KIND_STREAM, self.program.fingerprint, [i for i, _ in self._times], self.ticks,
+                 self.overflow.header())
+        for t in self._last:
+            w.f64(t)
+        self.rows.save(w)
+        return w.seal()
+
+    @classmethod
+    def restore(cls, program: PyProgram, data) -> "PyStream":
+        """A fresh stream of ``program`` loaded with ``data``; raises a
+        ``weir.snapshot.SnapshotError`` (and builds nothing) if it is refused."""
+        s = cls(program.ir, program)
+        r, ticks, overflow = _snap.open_snapshot(data, _snap.KIND_STREAM, program.fingerprint,
+                                                 [i for i, _ in s._times])
+        s.ticks = ticks
+        s.overflow.restore(*overflow)
+        s._last = [_load_time(r) for _ in s._times]
+        s.rows.load(r)
+        r.finish()
+        return s
 
     def update(self, inputs) -> float:
         """One tick; the first output (the only one for most signals)."""
@@ -1488,10 +2653,230 @@ class PyStream:
             if np.isnan(us).any():
                 raise clock.time_nan_error(name, int(np.argmax(np.isnan(us))))
             clock.check_order(us, name, after=last if last > -math.inf else None)
+        for k, bar in self._spacing:
+            (i, name), last = self._times[k], self._last[k]
+            check_spacing(columns[i], bar, name, after=last if last > -math.inf else None)
         out = np.empty((len(self.ir.outputs), T))
         for t in range(T):
             vals = self._run([c[t] for c in columns])
             out[:, t] = [vals[o] for o in self.ir.outputs]
         if T:
             self._last = [float(columns[i][-1]) for i, _ in self._times]
+        return out
+
+
+def _load_time(r) -> float:
+    t = r.f64()
+    r.check(not _isnan(t), "a NaN timestamp")
+    return t
+
+
+class _Lane:
+    """One instrument of a live panel: its kernels, node values and last timestamps."""
+
+    __slots__ = ("kernels", "vals", "last")
+
+    def __init__(self, kernels, vals, last):
+        self.kernels, self.vals, self.last = kernels, vals, last
+
+
+class PyPanelStream:
+    """Row schedule over a panel (design 0004, D6): one cross-section per call.
+
+    The Python twin of Rust's ``PanelStream``. Each lane (instrument) has its
+    own kernels and steps only when it is present (D2); a ``cs_*`` node reads
+    every present lane, in lane order; ``cs_account`` keeps each lane's
+    latest value. More lanes than before is a listing: each new lane gets
+    fresh kernels, exactly the state a backtest gives an instrument before its
+    first row. Fewer lanes, a NaN timestamp or a timestamp going back within a
+    lane is rejected before anything changes."""
+
+    def __init__(self, ir, program: PyProgram | None = None):
+        self.ir = ir
+        self.program = program if program is not None else PyProgram(ir)
+        self.overflow = _Overflow()  # as PyStream's
+        self._kov = self.overflow if ir.ticked else None  # what the kernels count into
+        self.ticks = 0
+        self._times = [(i, name) for i, (name, ty) in enumerate(ir.inputs) if ty.is_time]
+        self._spacing = [(k, bar) for k, (i, _) in enumerate(self._times) for j, bar in tf_spacing(ir) if j == i]
+        self._lanes: list = []
+        nodes = ir.nodes
+        self._kind = []  # per node: "input", "const", "slot", "cs", "account", "multi" or "fn"
+        self._cs = {}
+        for i, node in enumerate(nodes):
+            if node.op in ("input", "const", "slot"):
+                self._kind.append(node.op)
+            elif node.op == ACCOUNT:
+                self._kind.append("account")
+            elif node.op in CS_OPS:
+                self._kind.append("cs")
+                self._cs[i] = cs_slots(nodes, node)
+            elif node.op == PORTFOLIO:
+                self._kind.append("portfolio")
+            elif node.n_out > 1 or node.op == "scan":
+                self._kind.append("multi")
+            else:
+                self._kind.append("fn")
+        self._held = {i: [] for i, k in enumerate(self._kind) if k == "account"}
+        self._portfolios = {i: Portfolio(nodes[i].params) for i, k in enumerate(self._kind) if k == "portfolio"}
+
+    @property
+    def lanes(self) -> int:
+        return len(self._lanes)
+
+    @property
+    def overflowed(self) -> int:
+        return self.overflow.count
+
+    def reserve_lanes(self, lanes: int) -> None:
+        """Nothing to reserve in Python (Rust's ``PanelStream::reserve_lanes``)."""
+
+    def _fresh_lane(self) -> _Lane:
+        """A lane with fresh kernels (a listing)."""
+        kernels = []
+        for node, kind in zip(self.ir.nodes, self._kind):
+            if kind == "multi":
+                kernels.append(make_multi(node, self._kov))
+            elif kind == "portfolio":
+                kernels.append(Portfolio(node.params))  # the lane's copy: never stepped, written as an empty state
+            elif kind == "fn":
+                kernels.append(_node_fn(node.op, node.params, self._kov))
+            else:
+                kernels.append(None)
+        return _Lane(kernels, [NAN] * len(self.ir.nodes), [-math.inf] * len(self._times))
+
+    def _add_lanes(self, n: int) -> None:
+        """Grow to ``n`` lanes, each with fresh state (a listing)."""
+        while len(self._lanes) < n:
+            self._lanes.append(self._fresh_lane())
+            for held in self._held.values():
+                held.append(NAN)
+        for k in self._portfolios.values():
+            k.add_lanes(n)  # fresh lanes, holding nothing
+
+    # --- snapshots (design 0006, D7 and §10's panel extension) -------------------
+    def snapshot(self) -> bytes:
+        """The panel's exact state in the snapshot format: every lane so far
+        (present now or not), each with its last timestamps and its nodes; a
+        ``cs_account`` lane's held value with its lane. A portfolio node is
+        cross-lane: each lane's copy of it (never stepped) writes an empty
+        state after its tag, as Rust's lanes do, and the portfolio's state
+        (design 0015 §12) follows the last lane, one portfolio after another
+        in node order."""
+        w = _snap.Writer()
+        w.header(_snap.KIND_PANEL, self.program.fingerprint, [i for i, _ in self._times], self.ticks,
+                 self.overflow.header())
+        w.u64(len(self._lanes))
+        nodes = self.ir.nodes
+        for j, lane in enumerate(self._lanes):
+            for t in lane.last:
+                w.f64(t)
+            for i, (node, kind) in enumerate(zip(nodes, self._kind)):
+                tag = node_tag(node.op)
+                w.u8(tag)
+                if kind == "account":
+                    w.f64(self._held[i][j])
+                elif tag:
+                    _kernel(lane.kernels[i]).save(w)
+        for i in sorted(self._portfolios):
+            self._portfolios[i].save(w)
+        return w.seal()
+
+    @classmethod
+    def restore(cls, program: PyProgram, data) -> "PyPanelStream":
+        """A fresh panel stream of ``program`` loaded with ``data``: its lanes
+        are added first, then loaded. Raises a ``weir.snapshot.SnapshotError``."""
+        s = cls(program.ir, program)
+        r, ticks, overflow = _snap.open_snapshot(data, _snap.KIND_PANEL, program.fingerprint,
+                                                 [i for i, _ in s._times])
+        s.ticks = ticks
+        s.overflow.restore(*overflow)
+        nodes = program.ir.nodes
+        lanes = r.len(len(nodes))  # each lane takes at least a tag per node
+        s._add_lanes(lanes)
+        for j, lane in enumerate(s._lanes):
+            lane.last = [_load_time(r) for _ in s._times]
+            for i, (node, kind) in enumerate(zip(nodes, s._kind)):
+                tag = node_tag(node.op)
+                r.check(r.u8() == tag, "a node's kernel differs from the program's")
+                if kind == "account":
+                    s._held[i][j] = r.f64()
+                elif kind == "portfolio":
+                    lane.kernels[i].load(r, 0)
+                elif tag:
+                    _kernel(lane.kernels[i]).load(r)
+        for i in sorted(s._portfolios):
+            s._portfolios[i].load(r, lanes)
+        r.finish()
+        return s
+
+    def update(self, values, presence) -> np.ndarray:
+        """``values`` (N, inputs), ``presence`` (N,) -> outputs (N, n_outputs), NaN where absent."""
+        presence = [bool(p) for p in presence]
+        N = len(presence)
+        if N < len(self._lanes):
+            raise ValueError(f"engine rejected the cross-section: {N} lanes given, but the panel has "
+                             f"{len(self._lanes)}")
+        rows = [[float(v) for v in row] for row in np.asarray(values, dtype=np.float64).reshape(N, -1)] if N else []
+        present = [j for j in range(N) if presence[j]]
+        for j in present:  # timestamps, checked before anything changes
+            for k, (i, name) in enumerate(self._times):
+                got = rows[j][i]
+                last = self._lanes[j].last[k] if j < len(self._lanes) else -math.inf
+                if _isnan(got):
+                    raise ValueError(f"engine rejected the cross-section: timestamp `{name}` of lane {j} is NaN")
+                if got < last:
+                    raise ValueError(f"engine rejected the cross-section: timestamp `{name}` of lane {j} went "
+                                     f"backwards ({got:.0f} us after {last:.0f} us)")
+            for k, bar in self._spacing:
+                (i, name), last = self._times[k], (self._lanes[j].last[k] if j < len(self._lanes) else -math.inf)
+                if rows[j][i] - last < bar:
+                    err = spacing_error(name, None, bar, rows[j][i] - last)
+                    raise ValueError(f"engine rejected the cross-section: {err}")
+        self._add_lanes(N)
+        lanes = self._lanes
+        for j in present:
+            lanes[j].last = [rows[j][i] for i, _ in self._times]
+        nodes = self.ir.nodes
+        for i, (node, kind) in enumerate(zip(nodes, self._kind)):
+            if kind == "portfolio":
+                args = [[lanes[j].vals[a] if presence[j] else NAN for j in range(N)] for a in node.args]
+                out = [[NAN] * node.n_out for _ in range(N)]
+                self._portfolios[i].row(presence, *args, out)
+                for j in present:
+                    lanes[j].vals[i:i + node.n_out] = out[j]
+                continue
+            if kind == "cs" or kind == "account":
+                x = [lanes[j].vals[node.args[0]] if presence[j] else NAN for j in range(N)]
+                if kind == "account":
+                    r = account_row(node.params, x, presence, self._held[i])
+                else:
+                    has_by, has_among = self._cs[i]
+                    by = [lanes[j].vals[node.args[1]] if presence[j] else NAN for j in range(N)] if has_by else None
+                    among = ([lanes[j].vals[node.args[2]] if presence[j] else NAN for j in range(N)]
+                             if has_among else None)
+                    r = cs_row(node.op, node.params, x, by, among, presence)
+                for j in present:
+                    lanes[j].vals[i] = r[j]
+                continue
+            gate = node.gate
+            for j in present:
+                v = lanes[j].vals
+                if gate is not None and not gate_open(v[gate]):
+                    continue  # a node on a higher timeframe holds its value (design 0018, D7)
+                if kind == "input":
+                    v[i] = rows[j][int(node.params[0])]
+                elif kind == "const":
+                    v[i] = node.params[0]
+                elif kind == "slot":
+                    pass  # written by the multi-output node just before it
+                elif kind == "multi":
+                    out = lanes[j].kernels[i].step([v[a] for a in node.args])
+                    v[i:i + len(out)] = out
+                else:
+                    v[i] = lanes[j].kernels[i](*[v[a] for a in node.args])
+        self.ticks += 1  # live, the overflow row stays 0, as in Rust's row schedule
+        out = np.full((N, len(self.ir.outputs)), NAN)
+        for j in present:
+            out[j] = [lanes[j].vals[o] for o in self.ir.outputs]
         return out

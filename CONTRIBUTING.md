@@ -9,16 +9,18 @@
 | `python/weir/diagnostics.py` | Error codes, source spans, rendering, `explain_error` |
 | `python/weir/compiler.py` | `@signal`: trace → report → lower to IR (CSE, constant folding) → run |
 | `python/weir/engine_py.py` | Reference engine: the readable specification of every kernel |
+| `python/weir/timeframes.py` | Higher timeframes (design 0018): `timeframe()`, its accessors and clocks |
 | `engine/src/lib.rs` | `weir-signals`, the engine's public Rust API: `Program`, `Stream`, `LoadError`, `TickError` (design 0006) |
 | `engine/src/kernels.rs` | Rust kernels, mirroring `engine_py.py` operation for operation (private, like every module below) |
 | `engine/src/ir.rs` | IR parser |
 | `engine/src/batch.rs`, `stream.rs` | the column schedule (backtests) and the row schedule (live ticks) |
+| `engine/README.md` | The crate's page on crates.io and docs.rs; its examples run as doctests |
 | `engine-capi/src/lib.rs` | `weir-capi`: the C ABI used by `python/weir/engine_rust.py` (ctypes), over the public API only |
 
 ## Adding an operator
 
 1. **Front end** (`expr.py`): add the public function. Validate its inputs, decide its output unit, and `report()` a `Diagnostic` for misuse. Export it in `__init__.py`.
-2. **IR** (`compiler.py`): add the op name to `ARITY`, and to `STATELESS` or `_STATE`.
+2. **IR** (`compiler.py`): add the op name to `ARITY`, and to `STATELESS` or `_STATE`. A stateful op also goes in `expr.STATEFUL`, so that on a higher timeframe (design 0018) it steps only where its clock ticks, and its public function takes `on=` (decorate it with `_takes_on`).
    (`scan` is the one op with a nested program, its loop body; see `Body` in `compiler.py` and `Scan` in `program.rs`. An op that can run inside a scan body needs no extra work: bodies use the same row schedule.)
    An op with several outputs (like `scan`) is followed in the IR by one `slot` node per extra output. Give it `Node.n_out` and `make_multi` in Python and `Op::n_outputs` in Rust; both schedules then write all its outputs in one step.
 3. **Reference kernel** (`engine_py.py`): write the clearest correct version. For a stateful op, write a class with `step(x) -> y`.
@@ -73,9 +75,31 @@ Publishing to PyPI uses [trusted publishing](https://docs.pypi.org/trusted-publi
 3. **On GitHub**, in *Settings → Environments*, create an environment named `pypi`. Recommended: add yourself as a required reviewer, and under *Deployment branches and tags* allow only tags matching `v*`.
 4. **Turn publishing on**: in *Settings → Secrets and variables → Actions → Variables*, add a repository variable `PYPI_PUBLISH` with the value `true`. Until it exists, the publish job is skipped on every tag; the wheels are still built and tested.
 
+### One-time setup for crates.io (owner)
+
+The Rust crate `weir-signals` (`engine/`) is published from `.github/workflows/crates.yml`, with an API token. Its first release goes out with the next PyPI release, in lockstep (phase 5 of [design 0006](docs/design/0006-rust-api.md), now that snapshots run from Python too): see [The first lockstep release](#the-first-lockstep-release-pypi-and-cratesio) below. Until then, keep publishing off. `weir-capi` is never published (`publish = false`).
+
+1. **The token.** On crates.io, under *Account Settings → API Tokens*, create a token with the scopes `publish-new` and `publish-update`, limited to the crate `weir-signals`, expiring in 90 days. Save it in GitHub as the repository secret `CARGO_REGISTRY_TOKEN` (*Settings → Secrets and variables → Actions → Secrets*). It is only read by the publish job, which runs in the `crates-io` environment.
+2. **The token expires after 90 days.** Note the date. Before a release after that, create a new token the same way and replace the secret's value; an expired token makes the publish job fail with a 403, and nothing is published. After the first release, `publish-update` alone is enough. (crates.io also offers trusted publishing, as PyPI does, which needs no token at all; it can only be set up once the crate exists.)
+3. **The environment.** In *Settings → Environments*, create an environment named `crates-io`, add yourself as a required reviewer, and under *Deployment branches and tags* allow only tags matching `v*`.
+4. **Turn publishing on** (phase 5): add a repository variable `CRATES_PUBLISH` with the value `true`. Until it exists, the publish job is skipped on every tag; the package is still built, documented and checked with a dry run on every PR.
+
+### The first lockstep release (PyPI and crates.io)
+
+The first release of the crate shares its version with a PyPI release (design 0006, D9). Nothing is published until you tag. In order:
+
+1. **Before the release PR:** do the one-time crates.io setup above (the token, created close to the release because it expires in 90 days, the `CARGO_REGISTRY_TOKEN` secret and the `crates-io` environment), but don't set `CRATES_PUBLISH` yet.
+2. **Bump both versions** to the release's, e.g. `0.4.0`: `version` in `pyproject.toml`, `engine/Cargo.toml` and `engine-capi/Cargo.toml`, and `__version__` in `python/weir/__init__.py`; run `cargo build` so `Cargo.lock` follows. Move the README roadmap's "On `main`, not yet released" items to "Done" with the version. Open the PR and merge it with the `wheels` and `crates` workflows green (the `crates` workflow's dry run and `msrv` job check the package exactly as crates.io will get it).
+3. **Set `CRATES_PUBLISH` to `true`** (*Settings → Secrets and variables → Actions → Variables*) **before tagging**: the `crates` workflow reads it when the tag's run starts, so a tag pushed first publishes to PyPI only. (`PYPI_PUBLISH` is already `true`.)
+4. **Tag** the merge commit and push the tag, as in step 2 of [Each release](#each-release).
+5. **Approve the `pypi` deployment** in the `wheels` run. Once PyPI has the release, **approve the `crates-io` deployment** in the `crates` run. If the PyPI upload fails, reject `crates-io`, fix, and release the next version on both.
+6. Check both pages: `pip install weir-signals==0.4.0` in a fresh environment, and a new Cargo project with `weir-signals = "0.4.0"` that loads a saved program and restores a snapshot from Python (`Stream::restore`); check that [docs.rs](https://docs.rs/weir-signals) built the docs.
+
+From then on, every release is [Each release](#each-release) with `CRATES_PUBLISH` left on.
+
 ### Each release
 
-1. Set the same version in `pyproject.toml` (`version`), `engine/Cargo.toml` and `engine-capi/Cargo.toml` (`version`), then run `cargo build` at the repository root so `Cargo.lock` picks it up (the build uses `--locked`). Commit, open a PR, merge it to `main` with the `wheels` workflow green.
+1. Set the same version in `pyproject.toml` (`version`), `engine/Cargo.toml` and `engine-capi/Cargo.toml` (`version`) and `python/weir/__init__.py` (`__version__`), then run `cargo build` at the repository root so `Cargo.lock` picks it up (the build uses `--locked`). Commit, open a PR, merge it to `main` with the `wheels` workflow green.
 2. Tag the merge commit and push the tag:
 
    ```bash
@@ -85,6 +109,9 @@ Publishing to PyPI uses [trusted publishing](https://docs.pypi.org/trusted-publi
    ```
 
 3. The `wheels` workflow runs on the tag: it builds and tests every wheel and the sdist, checks the tag matches both version fields, then (after your approval, if you set a reviewer) uploads everything to PyPI.
-4. Check the PyPI page, then `pip install weir-signals==0.2.0` in a fresh environment. Optionally create a GitHub release from the tag.
+4. Once `CRATES_PUBLISH` is `true`, the `crates` workflow also runs on the tag: it checks the docs, the tests, the package and the oldest supported Rust, checks the tag matches the version in `engine/Cargo.toml`, then waits for your approval of the `crates-io` environment and runs `cargo publish -p weir-signals`. Approve it once the PyPI upload has succeeded, so the two registries stay in lockstep. If the token has expired (step 2 of the setup above), replace the secret and re-run the failed job.
+5. Check the PyPI page, then `pip install weir-signals==0.2.0` in a fresh environment; check the crates.io page and that [docs.rs](https://docs.rs/weir-signals) built the docs. Optionally create a GitHub release from the tag.
 
-PyPI never accepts the same version twice. If a release is broken, fix it and release the next version.
+Neither PyPI nor crates.io accepts the same version twice. If a release is broken, fix it and release the next version (on crates.io, also `cargo yank` the broken one).
+
+The crate's `rust-version` in `engine/Cargo.toml` is the oldest Rust that builds the library; the `msrv` job in `crates.yml` builds the packaged crate with it on every PR. If a change needs newer Rust, raise `rust-version` (and the line at the end of `engine/README.md`) in the same PR. The package's contents are set by `include` in the same file: `cargo package --list -p weir-signals` shows them.

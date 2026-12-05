@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 import datetime as _dt
+import functools
 import linecache
 import math
 import numbers
@@ -40,7 +41,7 @@ def report(diag: Diagnostic) -> None:
 class Expr:
     """A symbolic time series. Build these with operators and weir functions."""
 
-    __slots__ = ("op", "args", "params", "ty", "loc", "scan", "out_types")
+    __slots__ = ("op", "args", "params", "ty", "loc", "scan", "out_types", "clocks", "dev", "gate", "in_step")
     __array_priority__ = 1000  # make numpy scalars defer to our operators
     __hash__ = object.__hash__
 
@@ -55,6 +56,12 @@ class Expr:
         # outside the scan every tick.
         self.scan = None
         self.out_types = None  # only on multi-output ops (MULTI_OUT): the unit of each output
+        # Clocks (design 0018, §3.5): `clocks` is the set of clocks the value
+        # reads (`BAR` for the base rows, a timeframe's `Clock`); `dev` marks a
+        # value derived from a developing bar (`so_far`); `gate` is the `tf
+        # closed` node a stateful op on a timeframe steps on; `in_step` marks a
+        # node inside a scan step that reads the state (it steps with its scan).
+        _infer_clock(self)
 
     def __repr__(self) -> str:
         return f"<weir series {self.op} : {self.ty.name}>"
@@ -286,6 +293,126 @@ class _Ewm:
 
     def mean(self):
         return ema(self.x, self.span, halflife=self.halflife, t=self.times)
+
+
+# ---------------------------------------------------------------------------
+# Clocks (design 0018, §3.5)
+# ---------------------------------------------------------------------------
+BAR = "bar"  # the base clock: the signal's own rows
+_BAR_SET = frozenset((BAR,))
+_NO_CLOCK = frozenset()
+# The `on=` clock of the stateful op being built, innermost last (None: inferred).
+_ON: list = []
+# Ops that keep state from row to row: on a timeframe they step only where it ticks.
+STATEFUL = {"lag", "rsum", "rmean", "rvar", "rstd", "rmin", "rmax", "ema", "cumsum", "cummax", "cummin",
+            "expmean", "expstd", "ffill", "barssince", "rcount", "icumsum", "irsum",
+            "trsum", "trmean", "trvar", "trstd", "trmin", "trmax", "tema", "scan"}
+_TIMED = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax", "tema"}  # args (x, timestamp)
+# Ops that always run on the base rows, whatever clocks their inputs read.
+_BASE_ONLY = {"input", "cal", "broker", "portfolio", "cs_account", "cs_rank", "cs_mean", "cs_demean", "cs_zscore",
+              "cs_count", "cs_top", "cs_bottom", "cs_sum"}
+_PUBLIC = {"lag": "lag", "rsum": "rolling_sum", "rmean": "rolling_mean", "rvar": "rolling_var", "rstd": "rolling_std",
+           "rmin": "rolling_min", "rmax": "rolling_max", "ema": "ema", "cumsum": "cumsum", "cummax": "cummax",
+           "cummin": "cummin", "expmean": "expanding_mean", "expstd": "expanding_std", "ffill": "ffill",
+           "barssince": "bars_since", "rcount": "rolling_count", "icumsum": "cumsum", "irsum": "rolling_sum",
+           "trsum": "rolling_sum", "trmean": "rolling_mean", "trvar": "rolling_var", "trstd": "rolling_std",
+           "trmin": "rolling_min", "trmax": "rolling_max", "tema": "ema", "scan": "scan"}
+
+
+def _clock_names(clocks) -> str:
+    names = sorted("the base bars" if c == BAR else f"the {c.label} clock" for c in clocks)
+    return " and ".join(names)
+
+
+def _report_once(diag: Diagnostic) -> None:
+    """Report ``diag`` unless the same code was already reported at the same place
+    (one call such as `zscore` builds several stateful nodes)."""
+    if _TRACES and any(d.code == diag.code and d.loc == diag.loc for d in _TRACES[-1]):
+        return
+    report(diag)
+
+
+def _infer_clock(e: Expr) -> None:
+    """Set ``e``'s clocks, developing flag and gate (design 0018, D7 and §3.5)."""
+    op, args = e.op, e.args
+    e.gate = None
+    e.in_step = op == "state" or any(a.in_step for a in args)
+    e.dev = any(a.dev for a in args)
+    if op in ("const", "state"):
+        e.clocks = _NO_CLOCK  # adopts any clock
+        return
+    if op in _BASE_ONLY or op == "tf":  # `tf` nodes get their clock from `Clock.node`
+        e.clocks = _BAR_SET
+        return
+    if op == "slot":
+        e.clocks = args[0].clocks
+        return
+    read = args[:1] if op in _TIMED else args  # a time window's timestamps follow its clock
+    union = frozenset().union(*(a.clocks for a in read))
+    if op not in STATEFUL or e.in_step:
+        e.clocks = union
+        return
+    on = _ON[-1] if _ON else None
+    name = _PUBLIC.get(op, op)
+    if on is None:
+        if len(union) > 1:
+            frames = sorted((c for c in union if c != BAR), key=lambda c: c.label)
+            hints = [f"say which clock it steps on: `on={'day' if frames[0].label == '1D' else 'tf'}` "
+                     f"(once per {frames[0].label} bar, reading the others' held values) or `on=\"bar\"` "
+                     "(every base bar, reading the held higher-timeframe value)"]
+            _report_once(Diagnostic("W0211", f"`{name}` mixes clocks: its input reads {_clock_names(union)}", e.loc,
+                                    "20 of what?" if op in ("rmean", "rsum", "rstd", "rvar") else "which clock?",
+                                    hints))
+            e.clocks = _BAR_SET
+            return
+        step = next(iter(union)) if union else BAR
+    else:
+        step = on
+    if step == BAR:
+        e.clocks = _BAR_SET
+        return
+    if e.dev:
+        _report_once(Diagnostic(
+            "W0213", f"`{name}` on the {step.label} clock reads a developing bar (`so_far`)", e.loc,
+            "a `so_far` value where a completed bar is meant",
+            [f"`so_far[{step.label}]` is the bar still open; on a closing row it equals the completed value, but "
+             "after a gap it is already the next bar's",
+             "use the completed accessor instead, e.g. `day.last(close)` rather than `day.so_far.last(close)`"]))
+    e.gate = step.node("closed", loc=e.loc)
+    if op in _TIMED:
+        e.args = (args[0], step.node("start", loc=e.loc))  # windows on a timeframe span its bars' labels
+    e.clocks = frozenset((step,))
+    e.dev = False
+
+
+def _on_clock(on, loc):
+    """The clock an ``on=`` argument names, or None after reporting why it is not one."""
+    if isinstance(on, str) and on == "bar":
+        return BAR
+    if getattr(on, "_is_timeframe", False):  # a `Timeframe`; None if its declaration failed (already reported)
+        return on._clock
+    report(Diagnostic("W0211", f"`on=` must be a timeframe or \"bar\", found `{on!r}`", loc, "on=",
+                      ['e.g. `day = timeframe("1D", bar="15min")`, then `rolling_mean(x, 20, on=day)`, '
+                       'or `on="bar"` for the base rows']))
+    return None
+
+
+def _takes_on(fn):
+    """Give a stateful public function the ``on=`` keyword (design 0018, D7):
+    every stateful node it builds steps on that clock."""
+    @functools.wraps(fn)
+    def wrapped(*args, on=None, **kwargs):
+        if on is None:
+            return fn(*args, **kwargs)
+        clock = _on_clock(on, caller_loc())
+        if clock is None:
+            return _poison(caller_loc())
+        _ON.append(clock)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _ON.pop()
+    return wrapped
 
 
 # ---------------------------------------------------------------------------
@@ -916,6 +1043,7 @@ def _where(cond, a, b, loc) -> Expr:
 # ---------------------------------------------------------------------------
 # Public functions
 # ---------------------------------------------------------------------------
+@_takes_on
 def lag(x, k: int = 1) -> Expr:
     """Value of ``x`` from ``k`` ticks ago (NaN for the first ``k`` ticks)."""
     return _lag(x, k, caller_loc(), "lag")
@@ -928,30 +1056,36 @@ def lead(x, k: int = 1) -> Expr:
     return _poison(loc)
 
 
+@_takes_on
 def diff(x, k: int = 1) -> Expr:
     loc = caller_loc()
     return _binary("sub", x, _lag(x, k, loc, "diff"), loc)
 
 
+@_takes_on
 def pct_change(x, k: int = 1) -> Expr:
     """Simple return over ``k`` ticks: ``x / lag(x, k) - 1`` (a ratio)."""
     loc = caller_loc()
     return _binary("sub", _binary("div", x, _lag(x, k, loc, "pct_change"), loc), 1.0, loc)
 
 
+@_takes_on
 def log_return(x, k: int = 1) -> Expr:
     loc = caller_loc()
     return _unary_num("log", _binary("div", x, _lag(x, k, loc, "log_return"), loc), loc, need_ratio=True)
 
 
+@_takes_on
 def rolling_sum(x, n, t=None) -> Expr:
     return _rolling("rsum", x, n, caller_loc(), t)
 
 
+@_takes_on
 def rolling_mean(x, n, t=None) -> Expr:
     return _rolling("rmean", x, n, caller_loc(), t)
 
 
+@_takes_on
 def rolling_var(x, n, t=None) -> Expr:
     """Sample variance (ddof=1) over the last ``n`` ticks, in unit².
 
@@ -962,15 +1096,18 @@ def rolling_var(x, n, t=None) -> Expr:
     return _rolling("rvar", x, n, caller_loc(), t)
 
 
+@_takes_on
 def rolling_std(x, n, t=None) -> Expr:
     """Sample standard deviation (ddof=1) over the last ``n`` ticks, or a time window."""
     return _rolling("rstd", x, n, caller_loc(), t)
 
 
+@_takes_on
 def rolling_min(x, n, t=None) -> Expr:
     return _rolling("rmin", x, n, caller_loc(), t)
 
 
+@_takes_on
 def rolling_max(x, n, t=None) -> Expr:
     return _rolling("rmax", x, n, caller_loc(), t)
 
@@ -990,6 +1127,7 @@ def _need_condition(cond, fname, loc) -> Expr | None:
     return cond
 
 
+@_takes_on
 def bars_since(cond) -> Expr:
     """Ticks since ``cond`` was last true: 0 on a tick where it holds, 1 on the next, and so on.
 
@@ -1005,6 +1143,7 @@ def bars_since(cond) -> Expr:
     return Expr("barssince", (cond,), (), Ratio, loc)
 
 
+@_takes_on
 def rolling_count(cond, n) -> Expr:
     """How many of the last ``n`` ticks had ``cond`` true (a ratio, 0..n).
 
@@ -1023,6 +1162,7 @@ def rolling_count(cond, n) -> Expr:
     return Expr("rcount", (cond,), (n,), Ratio, loc)
 
 
+@_takes_on
 def zscore(x, n, t=None) -> Expr:
     """``(x - rolling_mean(x, n)) / rolling_std(x, n)``, a dimensionless ratio. ``n`` may be a time window."""
     loc = caller_loc()
@@ -1030,6 +1170,7 @@ def zscore(x, n, t=None) -> Expr:
                    loc)
 
 
+@_takes_on
 def ema(x, span=None, *, halflife=None, t=None) -> Expr:
     """Exponential moving average.
 
@@ -1098,28 +1239,34 @@ def _stateful_unary(op, fname, x, loc, out=None) -> Expr:
     return Expr(op, (x,), (), out if out is not None else x.ty, loc)
 
 
+@_takes_on
 def cumsum(x) -> Expr:
     return _stateful_unary("cumsum", "cumsum", x, caller_loc())
 
 
+@_takes_on
 def cummax(x) -> Expr:
     return _stateful_unary("cummax", "cummax", x, caller_loc())
 
 
+@_takes_on
 def cummin(x) -> Expr:
     return _stateful_unary("cummin", "cummin", x, caller_loc())
 
 
+@_takes_on
 def expanding_mean(x) -> Expr:
     """Mean of everything seen so far: the causal replacement for ``x.mean()``."""
     return _stateful_unary("expmean", "expanding_mean", x, caller_loc())
 
 
+@_takes_on
 def expanding_std(x) -> Expr:
     """Sample std of everything seen so far: the causal replacement for ``x.std()``."""
     return _stateful_unary("expstd", "expanding_std", x, caller_loc())
 
 
+@_takes_on
 def ffill(x) -> Expr:
     """Replace NaN with the last valid value (forward fill)."""
     return _stateful_unary("ffill", "ffill", x, caller_loc())
@@ -1190,6 +1337,7 @@ def sign(x) -> Expr:
     return _unary_num("sign", x, caller_loc(), out=Ratio)
 
 
+@_takes_on
 def vwap(price, volume) -> Expr:
     """Cumulative volume-weighted average price."""
     loc = caller_loc()
@@ -1197,6 +1345,7 @@ def vwap(price, volume) -> Expr:
                    _stateful_unary("cumsum", "vwap", volume, loc), loc)
 
 
+@_takes_on
 def rolling_vwap(price, volume, n, t=None) -> Expr:
     """Volume-weighted average price over the last ``n`` ticks, or a time window."""
     loc = caller_loc()
@@ -1406,7 +1555,7 @@ def _captures(outputs, states) -> tuple:
     return tuple(caps)
 
 
-def scan(init, step, *, unit=None):
+def scan(init, step, *, unit=None, on=None):
     """Recursive state: a value that depends on its own previous value.
 
     ``s[t] = step(s[t-1])`` with ``s[-1] = init``; returns ``s``. The step can
@@ -1427,8 +1576,16 @@ def scan(init, step, *, unit=None):
       the scan outputs NaN and keeps its state, like ``ema`` and ``cumsum``.
     * O(1) work and state per tick, and causal by construction: the step only
       ever sees the previous state and current values.
+    * On a higher timeframe (design 0018): a scan whose captures all tick on
+      ``day`` steps once per completed day; ``on=`` says which clock it steps
+      on when they mix (``on=day`` or ``on="bar"``).
     """
     loc = caller_loc()
+    clock = None
+    if on is not None:
+        clock = _on_clock(on, loc)
+        if clock is None:
+            return _poison(loc)
     multi = isinstance(init, tuple)
     inits = init if multi else (init,)
     if not inits:
@@ -1526,7 +1683,20 @@ def scan(init, step, *, unit=None):
                            "(not yet supported)",
                            "apply the `cs_*` op to the value `scan` returns, outside the step"]))
         return poison()
-    node = Expr("scan", _captures(outputs, states), tuple(values), types[0], loc)
+    inner = _tf_in_step(outputs, states)
+    if inner is not None:
+        report(Diagnostic("W0211", "a timeframe accessor inside a `scan` step", inner.loc or loc,
+                          "aggregates the scan's state",
+                          ["a timeframe aggregates the base bars on every row, but a scan's step runs only when "
+                           "the scan steps", "aggregate outside the scan and read the result inside the step"]))
+        return poison()
+    if clock is not None:
+        _ON.append(clock)
+    try:
+        node = Expr("scan", _captures(outputs, states), tuple(values), types[0], loc)
+    finally:
+        if clock is not None:
+            _ON.pop()
     node.scan = (states, outputs)
     results = (node,) + tuple(Expr("slot", (node,), (float(j),), ty, loc) for j, ty in enumerate(types) if j > 0)
     return results if multi else node
@@ -1542,6 +1712,20 @@ CS_OPS = ("cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_top", 
 # which order exactly like the prices. The others do arithmetic, so they
 # convert to a plain `Price` first (see design 0004, "Ticked prices").
 _CS_ORDER_ONLY = {"cs_rank", "cs_count", "cs_top", "cs_bottom"}
+
+
+def _tf_in_step(outputs, states):
+    """The first `tf` node that depends on a scan's state, else None."""
+    stack, seen = list(outputs), set()
+    while stack:
+        e = stack.pop()
+        if id(e) in seen or not e.in_step:
+            continue
+        seen.add(id(e))
+        if e.op == "tf":
+            return e
+        stack.extend(e.args)
+    return None
 
 
 def _cs_in_step(outputs, states):

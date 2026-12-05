@@ -26,8 +26,9 @@ The strategies, with their published default settings, on daily bars:
    priced at $0.001, so it is left out.
 2. **UT Bot** (QuantNomad) and 3. **EWO/RSI Exhaustion** (Pridarasx). Both
    are stop-and-reverse strategies (always in the market, long or short), and
-   Weir refuses `when_in_position="reverse"` with sleeves (W0405: a reversal
-   and a delisting close could fall on the same bar). On the panel they run
+   Weir refused `when_in_position="reverse"` with sleeves (W0405: a reversal
+   and a delisting close could fall on the same bar) until design 0016, whose
+   phase 3 runs the published versions on the panel. On the panel they run
    as their long-only spot version: a buy signal goes long, a sell signal
    goes flat. That is also the only version Binance spot can trade. The
    reversing originals are run one coin at a time as well (section D), where
@@ -156,7 +157,8 @@ def buy_and_hold_panel(n, comm_pct=BINANCE_FEE_PCT):
     return buy_and_hold
 
 
-# The reversing originals, as published: one instrument at a time (Weir refuses reversals with sleeves).
+# The reversing originals, as published: one instrument at a time. (Weir refused reversals with sleeves until
+# design 0016; its phase 3 runs these on the panel too.)
 # An opposite signal reverses; while the coin is illiquid it only closes the position (exits always run).
 # Both scripts' signals alternate (a buy is never followed by another buy), so a signal while illiquid is
 # always an exit.
@@ -327,7 +329,7 @@ def same_bits(a, b) -> bool:
 
 def originals_per_coin(make, long, comm_pct=0.0) -> pd.DataFrame:
     """The reversing original on each coin alone, $10,000 each. A position still open at a delisting is
-    valued at the coin's last close (Weir refuses a market-on-close exit with reversals)."""
+    valued at the coin's last close (no market-on-close: a plain frame has no delisting)."""
     strat = make(comm_pct)
     rows = []
     for name, pos in long.groupby(level="instrument", sort=False).indices.items():
@@ -489,7 +491,8 @@ def checks(long: pd.DataFrame, full: dict, say=print) -> None:
 
 def originals(long: pd.DataFrame, full: dict, say=print) -> None:
     say("\nD. THE REVERSING ORIGINALS, ONE COIN AT A TIME (as published: an opposite signal reverses; no sleeves, "
-        "because Weir refuses reversals with them; a position open at a delisting is valued at its last close)")
+        "because Weir refused reversals with them before design 0016; a position open at a delisting is valued at "
+        "its last close)")
     n = full["n"]
     for key, make in ORIGINALS.items():
         title = STRATEGIES[key]["title"].split(",")[0]

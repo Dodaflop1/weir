@@ -17,6 +17,9 @@ compile errors.
 from . import research
 from .compiler import IR, LiveSignal, Signal, signal
 from .diagnostics import WeirError, WeirWarning, explain_error
+from .live import load_state
+from .snapshot import (CorruptSnapshotError, SnapshotError, TruncatedSnapshotError, UnsupportedVersionError,
+                       WrongKindError, WrongProgramError)
 from .expr import (Expr, as_float, bars_since, bfill, clip, cummax, cummin, cumsum, diff, ema, exp, expanding_mean,
                    expanding_std, ffill, fillna, isnan, lag, lead, log, log_return, maximum, minimum, pct_change,
                    retick, rolling_count, rolling_max, rolling_mean, rolling_min, rolling_std, rolling_sum, rolling_var,
@@ -27,10 +30,12 @@ from .expr import (day_of_month, days, hour, hours, local_date, microseconds, mi
                    minutes, month, seconds, session_close, session_open, weekday, year)
 from .orders import (Costs, Orders, PanelResult, Result, Strategy, contracts, from_entry, limit, notional,
                      percent_of_equity, risk, strategy, units)
+from .portfolio import Portfolio, PortfolioResult, Weights, portfolio
 from .ticks import round_to_tick
+from .timeframes import Timeframe, timeframe
 from .units import Bool, Category, Duration, Notional, Price, Ratio, Time, Volume
 
-__version__ = "0.2.0"
+__version__ = "0.4.0"
 
 
 def engine() -> str:
@@ -40,7 +45,9 @@ def engine() -> str:
 
 
 __all__ = [
-    "research", "signal", "Signal", "LiveSignal", "IR", "WeirError", "WeirWarning", "explain_error", "engine", "Expr",
+    "research", "signal", "Signal", "LiveSignal", "IR", "load_state",
+    "SnapshotError", "WrongProgramError", "WrongKindError", "UnsupportedVersionError", "CorruptSnapshotError",
+    "TruncatedSnapshotError", "WeirError", "WeirWarning", "explain_error", "engine", "Expr",
     "Price", "Volume", "Notional", "Ratio", "Bool", "Category",
     "as_float", "retick", "round_to_tick",
     "lag", "lead", "diff", "pct_change", "log_return",
@@ -50,9 +57,10 @@ __all__ = [
     "where", "minimum", "maximum", "clip", "log", "exp", "sqrt", "sign", "vwap", "rolling_vwap", "scan",
     "Time", "Duration", "microseconds", "milliseconds", "seconds", "minutes", "hours", "days",
     "year", "month", "day_of_month", "weekday", "hour", "minute", "minute_of_day", "local_date",
-    "session_open", "session_close",
+    "session_open", "session_close", "timeframe", "Timeframe",
     "cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_sum", "cs_top", "cs_bottom",
     "has_next", "is_last_bar", "will_delist",
     "strategy", "Strategy", "Orders", "Costs", "Result", "PanelResult", "from_entry", "limit",
     "units", "contracts", "notional", "percent_of_equity", "risk",
+    "portfolio", "Portfolio", "Weights", "PortfolioResult",
 ]

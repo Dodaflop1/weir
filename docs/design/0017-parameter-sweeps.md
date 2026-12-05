@@ -1,0 +1,429 @@
+# Design: parameter sweeps and overfitting statistics
+
+Status: **approved** (LUC-58, 5 December 2026), D1–D16 as proposed. **Phase 1 built** (LUC-62): the statistics of §4.2–§4.5 in `weir.research`; see [§12](#12-phase-1-as-built). Phases 2–6 are not built. Revised after the owner's answer on scale (thousands to tens of thousands of settings, all market types): D2 (processes), D4, D12 (sampled best-vs-best), D16 (what is kept per setting), and the estimates in §5. The measurements quoted in §5.1 and §7.2 come from throwaway scripts run on the current `main` (Rust engine, a 4-vCPU cloud VM); the scripts are described where they are used and are not committed.
+
+## 1. Problem
+
+Weir tests one idea honestly: rules that can't read the future (W0101 and friends), universes that keep their dead instruments (0004 D4), the order rules a live broker will follow (0014), Sharpe ratios with Lo's (2002) confidence interval, and a random-entry control (`weir.research.random_entry_control`). Every case study reports those.
+
+But nobody tests one setting. ATR Trend's 100-bar EMA and 3-ATR band, UT Bot's key value 1 and ATR period 10, TASC's 1% limit and 0.5% break-even: each published default is the survivor of someone's search, and the next user will run their own. **The best of many backtests is biased upward**, and none of Weir's controls knows how many were run. A 95% interval that excludes zero after 390 settings were tried means much less than it says (§7.2 shows one on a random walk).
+
+Two things are missing:
+
+- **Sweeps:** many parameter settings of a signal, strategy or portfolio, run in one call, on both engines, fast enough for a grid of hundreds over a panel, with every setting's result bit for bit what that setting gives alone.
+- **Overfitting statistics** reported next to the existing controls: walk-forward testing, the deflated Sharpe ratio (Bailey and López de Prado 2014), the probability of backtest overfitting by combinatorially symmetric cross-validation (Bailey, Borwein, López de Prado and Zhu 2017), and the effective number of independent trials when settings are correlated.
+
+**Scale.** The owner's searches are large random searches of **thousands to tens of thousands of settings**, on crypto, stocks, futures and FX. So the sizes this design is built and measured for are 5,000 settings × 200 instruments × 10 years of daily bars, 2,000 settings × one instrument × several years of 15-minute bars, and 20,000 settings for the statistics. At that count, nothing proportional to settings × bars may be held in memory, the per-setting overhead around the engine matters more than the engine, and every statistic must cost seconds, not hours.
+
+**Goal:** both, with every guarantee kept and tested: **Rust == Python**, **backtest == live bit for bit** for every setting, **no lookahead** (including in walk-forward selection), **no allocation or panic on the tick path** (0006 D6), and **old saved programs keep their exact outputs** (0006 D2).
+
+## 2. Decisions to approve
+
+The recommended option is first.
+
+| # | Question | Recommendation | Alternative, and why not |
+|---|---|---|---|
+| D1 | What is a parameter? | **An argument of a factory function.** `make(**setting)` returns a `@signal`, `@strategy` or `@portfolio`; the sweep calls it once per setting, and each setting compiles to its own ordinary program, the exact program that setting would be deployed as. Anything Python can vary is a parameter: a multiplier, a window length, a choice between two indicators, `when_in_position`, the sizing, the costs. Parameters that change the program's structure need no special handling, because no two settings are assumed to share a structure. Compiling costs 2.0 ms per setting (UT Bot, measured: 500 settings in 1.0 s), under 1% of running them. The case studies already build strategies this way (`atr_trend_strategy(slip=, comm=)`, `ut_bot_panel(n, comm_pct=)`). | (a) **A `Param` input, a per-lane constant.** It reaches only values used in arithmetic: a window length is a kernel's buffer size and an `ema` span a kernel parameter, so both would need per-lane kernel configuration, and decorator arguments (`Costs`, `percent_of_equity`, `when_in_position`) can't be inputs at all. It needs a new input kind and IR, and what it buys, work shared between settings, is small (D2). (b) **Marking sweepable literals** (`param("key", 1.0)`): the same reach problem, plus a change to the user's code to optimise something §5.1 measures as cheap. |
+| D2 | How does a sweep run? | **Settings are an outer axis, run by worker processes.** Each distinct program runs through the existing batch entry points (the blocked single-instrument schedule, or the panel schedule), on input columns laid out once per worker process and shared by every setting it runs (with `fork`, the parent's layout is shared copy-on-write). Each setting's outputs are reduced at once to its per-period returns, its trade P&L and its `stats()` row, then dropped (D16). Settings that compile to the same program (the same fingerprint, 0006 §5.1) run once. **Processes, not threads:** measured on 200 settings × 140,000 bars (§5.1), 4 processes ran 3.6× faster than one, while 4 threads were slower than 2, because the engine is only 16 ms of a 60 ms setting and the rest is Python holding the GIL. The `"threads"` option stays for the Python engine's tests and for small sweeps. | (a) **Settings as lanes of one panel** (the issue's first idea). Measured on UT Bot, 100 settings × 66,000 bars (§5.1): 5.3 s and 2.3 GB as one 100-lane panel against 0.98 s as 100 runs. The engine alone is 2.7× slower per bar (the panel schedule is not blocked in time, 0004 §9), the inputs are copied per setting, and every `cs_*` op and account would have to be partitioned by setting. (b) **A third lane axis with shared parameter-invariant nodes** (compute the ATR once, vary only the multiplier): it saves only the invariant share, 5% of UT Bot's time (the ATR) and at most a third for a strategy whose whole signal is invariant, for a new IR op, a new FFI and a new schedule to prove equal. Kept as a later phase, gated on a profile (§9, phase 6). |
+| D3 | A sweep over a panel | **A setting runs the whole panel.** Instruments are lanes as today; settings stay outside them. A cross-section, a sleeve account or a portfolio's shared cash is always one setting's instruments, so `cs_*` ops, `cs_account` and `portfolio` need nothing new. | Lanes as (instrument, setting) pairs: every cross-lane op needs a `by=setting` partition with the standalone lane order inside it, and 500 settings × 200 instruments × 10 years is 252 M cells, with 12 GB of copied inputs and 34 GB of outputs. |
+| D4 | Memory, and LUC-57 (sparse panels) | **Daily sweeps fit today; intraday panel sweeps wait for LUC-57.** Peak memory is the shared inputs plus one setting's outputs per worker, independent of the number of settings, plus the kept per-period returns (D16), which grow with settings × periods only (§5.2): about 1.1 GB for 5,000 settings × 200 instruments × 10 years of daily bars on 4 workers. A 15-minute panel shaped like case study 3b (240,000 timestamps × 208 coins, 15% present) needs 6.8 GB of dense outputs per setting per worker; LUC-57's long layout brings that to 1.0 GB, and an output selection (only the columns the reduction reads) to about 0.25 GB. Phases 1–4 don't depend on LUC-57; phase 5 does. | Wait for LUC-57 before any sweep: single-instrument and daily panel sweeps, the common case, don't need it. |
+| D5 | API | **`weir.sweep(make, data, grid=... or settings=..., reference=...)` returns a `SweepResult`**: `table` (one row per setting: its parameters, the `stats()` columns, the trade count, its program's fingerprint and `same_as` for duplicates), `returns` (per-period returns, periods × settings), `result(i)` (setting *i* rerun alone, a full `Result` on demand), `program(i)` (to `save()` or run `live()`), `best()`, and the statistics of D7–D12 as methods. **Grid search** is a dict of lists (the Cartesian product); **random search** is `weir.research.random_settings(space, n, seed)`. `reference=` names the published setting, reported with its percentile among the settings. Signals need `score=` (a per-period performance series, e.g. `ic_series`). | `signal.sweep(grid=...)` as a method: a decorated signal has already been traced with its values, so it can't vary a window or a decorator argument without a factory anyway. Bayesian and other optimisers: out of scope (§10). |
+| D6 | The performance measure | **The per-period return of each setting's equity (the account's for panels), resampled to `freq` exactly as `stats()` resamples it.** It is the input of every statistic below. `periods` and `freq` are `stats()`'s own and follow the market: `365, "D"` for crypto, `252, "B"` for stocks, `260, "B"` for 24/5 futures and FX. Each row's Sharpe and interval are `stats()`'s own numbers, labelled in the table and the README as **not adjusted for selection**. | Per-bar returns: 15-minute bars make the statistics' cost grow 96-fold for no gain, and every existing report is on daily returns. |
+| D7 | The deflated Sharpe ratio | **Bailey and López de Prado (2014), as published:** the probabilistic Sharpe ratio of the best setting against the expected maximum Sharpe of N trials, with N the number of distinct return series and V the observed variance of the settings' Sharpe ratios (§4.2). It is the headline overfitting number, because it is the standard one and it errs on the safe side: on simulated settings with no edge, its rate of "significant at 95%" was 0% (independent settings), 5.5% (equicorrelated, ρ = 0.9) and 0% (correlated blocks), each at most the nominal 5% (§7.1). Reported with `dsr_eff`, the same formula at the effective number of trials (D8). | A re-derived or "improved" deflation as the headline: not citable, and the published formula's conservatism is the right default for a tool whose purpose is not to fool its user. |
+| D8 | The effective number of independent trials | **N_eff is defined to be consistent with D7's formula:** the number of independent trials whose expected maximum, scaled by the observed √V, equals the expected maximum of these settings' Sharpe ratios under the null. That expectation is computed from the settings' own return correlations by Gaussian multiplier draws with a fixed seed (§4.3), so it is deterministic. Reported as a diagnostic and used for `dsr_eff`. | (a) **An eigenvalue count** (Nyholt 2004; Li and Ji 2005) **paired with the observed V:** it double-counts the correlation, because V already shrinks as settings become correlated. Measured with ρ = 0.9 (§7.1): Li–Ji gives N_eff ≈ 11 of 100, and the resulting DSR is "significant" 7.0% of the time at a nominal 5%. (b) **Clustering the trials** (López de Prado 2019, ONC): k-means with random restarts and a silhouette rule, harder to make deterministic and to test. A later option. |
+| D9 | A calibrated test for "the best setting is not luck" | **Add the max-statistic p-value** from the same multiplier draws: the probability that the best of the settings' Sharpe ratios under the null reaches the observed best (White's 2000 reality check, in the Gaussian-multiplier form; Hansen 2005 and Romano and Wolf 2005 refine it). It reads correctly at its stated rate, which DSR doesn't: on no-edge settings it rejected 5.5%, 7.5% and 5.8% of the time at a nominal 5% (§7.1). The phase that builds it must get all three structures within binomial tolerance (a block multiplier for serially dependent returns, studentisation if needed). | DSR alone: it can't be read as a probability of error, only as an upper bound on one. |
+| D10 | The probability of backtest overfitting | **CSCV as published** (Bailey et al. 2017): the period grid cut into S = 16 blocks, all 12,870 half/half splits, the in-sample best's relative out-of-sample rank, PBO = the share of splits where it falls at or below the median, plus the degradation slope and the probability of an out-of-sample loss (§4.4). Documented as **a measure of whether selection generalises, not a significance test**: on a random walk with a lucky path it reported 0.10 (§7.2). | PBO as a verdict on its own: a low PBO only says the in-sample winner stays near the top out of sample, which a path-wide fluke also does. |
+| D11 | Walk-forward | **Anchored by default, rolling as an option, windows in calendar time on D6's period grid.** In each training window the setting with the highest Sharpe is selected (ties to the first setting in the table; settings below `min_trades` excluded). The out-of-sample series is the selected settings' own returns over their test windows, taken from their full-history runs, minus a **switching cost** wherever the selection changes: the strategy's own costs on the notional traded from the old setting's holdings to the new one's at the boundary close. By Weir's guarantees that is exactly what deploying the selected setting at the boundary, after `warmup` on the history before it, would trade. Reported: the out-of-sample `stats()` with its interval, and per window the pick, its training and test Sharpe and its test rank among all settings, next to the same windows for the median setting and the `reference=` setting. | (a) **Restart each selected setting cold at the test window:** the indicators are warming up during the test, and the result depends on where windows start; it isn't what a deployment does. (b) **Splice with no switching cost:** free switching flatters strategies whose settings hold different positions. (c) **Simulate the switch as a portfolio of settings** (0015's broker with settings as instruments): exact fills at the next open, but a second simulation to validate. A later refinement. |
+| D12 | Composition with `random_entry_control` | **Compare the best with the best, on a sample of settings when the sweep is large:** `SweepResult.random_entry_control(runs=100, sample=200)` draws (seeded) a sample of *m* settings (all of them when there are fewer than `sample`). In each run every sampled setting gets random entries with its own count and sides (as `random_entry_control` does for one strategy), and the run records the best Sharpe among the *m*. The real best **among the same *m*** is ranked against those maxima, so both sides are a maximum over the same *m* settings. At 5,000 settings, the full comparison would be 500,000 panel backtests, about 5 hours of engine time on 4 processes; a sample of 200 costs 20,000. The whole search's luck is answered by D9's p-value, which costs seconds. `random_entry_control` on one setting picked from a sweep warns, **W0908**: "this setting was selected among N; its percentile is biased upward". | (a) The existing control on the best setting: it compares a maximum with single draws, the bias this design exists to remove. (b) The full best-vs-best over every setting: right, but infeasible at the owner's scale; allowed with `sample=None`. (c) The real best of all N against random bests of a sample: compares a maximum over N with maxima over *m* < N, which flatters the strategy. |
+| D13 | Guarantees | **Each row is its setting run alone**, bit for bit: the sweep calls the same compiled program through the same batch entry point as `make(**s).backtest(data)` and reduces the outputs with the same `stats()` code, so its returns, trades and statistics are the standalone ones, on both engines, whatever the number of workers. Batch == live then follows from the existing guarantee for that program, and is tested directly on sampled rows. **No lookahead in walk-forward:** the selection function receives only the training rows, and a property test truncates the data (§6). CSCV is not causal by design and is documented so. | A sweep-specific schedule (D2a, D2b): the equality would become a theorem to prove for a new schedule instead of an identity. |
+| D14 | IR and compatibility | **No new IR version, op, input kind or FFI function in phases 1–4.** The sweep is Python orchestration over today's entry points. A chosen setting saves as the ordinary program it is (`sw.program(i).save(path)`), at whatever version it needs (7, 8, 9 for 0015's portfolio, or 10 for 0016's two-exit broker). Old saved programs are untouched. Phase 5 adds an output selection to LUC-57's long entry point (additive, no bit changes). Phase 6, if it happens, would take the next free version (11 at the earliest) for internal templates that `save()` refuses. | An IR version now for templates or parameter tables: nothing in phases 1–5 needs one, and it would collide with 9 and 10, which are being taken. |
+| D16 | What is kept per setting | **Only what the statistics need, streamed as each setting finishes:** its parameters and `stats()` row (about 15 numbers), its per-period returns on D6's grid (2,520 floats for 10 years of business days, 20 KB), and its closed trades' exit periods and P&L (for walk-forward's `min_trades`, in compact arrays). The per-bar outputs, the per-instrument columns and the equity curve at bar resolution are dropped as soon as they are reduced. **The per-bar equity of the top `keep=20` settings by Sharpe** is kept as the sweep runs (a bounded heap per worker, merged in the parent), because those are the curves people look at; any other setting's full `Result` is `result(i)`, a rerun that gives the same bits (D13). Memory for 5,000 daily settings: 100 MB of returns; for 20,000 settings on 4 years of daily periods, 230 MB. | (a) Keep every setting's per-bar equity: 5,000 settings × 140,000 15-minute bars is 5.6 GB, for curves nobody reads. (b) Keep only the stats rows: the overfitting statistics need the per-period returns (D7–D11), and a sweep that can't compute them is the unadjusted kind this design replaces. |
+| D15 | Validation | **The TradingView case study gets a sweep section:** UT Bot and ATR Trend on BTC 15-minute (the fixed Binance archive, so it reproduces), and EWO, TASC and Momentum Sequence on their Yahoo data, each on a grid around its published defaults (§7.3), reporting the published setting's percentile, the best setting, DSR and `dsr_eff`, the max-statistic p-value, PBO, walk-forward and the best-vs-best random-entry control. The real-data run needs the owner's machine; the tests and the synthetic preview (§7.2) need no data. | Validate on synthetic data only: the point of the case studies is to show what these numbers say about strategies people actually use. |
+
+## 3. API sketch
+
+```python
+import weir
+from weir import strategy, Orders, Costs, Price, percent_of_equity
+from weir.research import random_settings, uniform, integers, choice
+
+def make(key=1.0, atr_period=10, comm_pct=0.0):          # the parameters are the factory's arguments (D1)
+    @strategy(size=percent_of_equity(100), costs=Costs(commission_pct=comm_pct), capital=10_000.0)
+    def ut_bot_trades(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        return Orders(entry=ut_bot(high, low, close, key=key, atr_period=atr_period),   # ut_bot: plain Weir ops
+                      when_in_position="reverse")
+    return ut_bot_trades
+
+sw = weir.sweep(make, btc_15m,
+                grid={"key": [0.5, 0.75, ..., 4.0], "atr_period": range(5, 31)},   # 15 × 26 = 390 settings
+                reference={"key": 1.0, "atr_period": 10},                         # the published setting
+                periods=365, freq="D",
+                workers=4,                  # processes (D2); workers="threads:4" for small sweeps
+                keep=20)                    # per-bar equity kept for the top 20 by Sharpe (D16)
+
+sw.table            # one row per setting: key, atr_period, sharpe, sharpe_lo, sharpe_hi, return_pct,
+                    # max_drawdown_pct, trades, win_rate_pct, profit_factor, halves, fingerprint, same_as
+sw.returns          # DataFrame: one row per day, one column per setting
+sw.best()           # the row with the highest Sharpe (ties: the first in the table)
+sw.result(17)       # setting 17 rerun alone: a full Result (bars, trades, equity), the sweep's bits
+sw.program(17)      # its compiled strategy: .save(path), .live(), .backtest(other_data)
+
+sw.report()         # one table: N, distinct, N_eff, best, reference percentile, DSR, dsr_eff,
+                    # max-statistic p, PBO, walk-forward OOS Sharpe (CI), best-vs-best control
+sw.deflated_sharpe()                                       # D7–D9
+sw.pbo(blocks=16)                                          # D10
+sw.walk_forward(train="365D", test="90D", anchored=True, min_trades=10)   # D11
+sw.random_entry_control(runs=100, sample=200, seed=0)      # D12: best vs best over a seeded sample of 200
+sw.curve(3)         # per-bar equity of a kept top setting; others: sw.result(i).equity
+```
+
+**Random search** draws settings from a seeded generator; the table records the exact values drawn:
+
+```python
+space = {"key": uniform(0.5, 4.0), "atr_period": integers(5, 30), "comm_pct": choice([0.0, 0.1])}
+sw = weir.sweep(make, btc_15m, settings=random_settings(space, n=5_000, seed=1))
+```
+
+In a random search over continuous ranges almost every setting is distinct, so N is close to the number drawn; N_eff (D8) is what says how many of them were really different tries.
+
+`settings=` also takes a list of dicts or a DataFrame, for any other search the user runs themselves.
+
+**Panels** need nothing new: `data` is a long or wide panel, `make` returns a strategy with `sleeves=n` or a `@portfolio`, and each row is the account (D3).
+
+**Signals** need a score, a function from the signal's output to a per-period performance series:
+
+```python
+from weir.research import ic_series
+
+def make(n=14):
+    @signal
+    def mom(close: Price, quote_volume: Notional) -> Ratio:
+        return cs_rank(log(lag(close, 1) / lag(close, 1 + n)), pct=True, among=liquid(close, quote_volume))
+    return mom
+
+sw = weir.sweep(make, panel, grid={"n": [7, 14, 21, 28, 42, 56]}, score=ic_series(fwd_7d, method="spearman"))
+```
+
+`ic_series` returns one cross-sectional IC per timestamp; the statistics treat it as a return series (the IC's Sharpe is its information ratio).
+
+**Per-setting inputs.** `make` may return `(program, columns)` when a setting needs columns computed in Python, as ATR Trend's percentile levels are today (`trend_targets`). The columns are added to that setting's data; they are inputs like any other, so the user is responsible for their causality, as today.
+
+**Errors.** A setting whose factory raises or whose program fails to compile (a window of 0, say) gets an `error` column instead of statistics, and is excluded from N; `errors="raise"` stops at the first one. A setting whose equity never moves (it never trades) has a NaN Sharpe; it is reported and excluded from N and V.
+
+**`weir.research`** gets the statistics as plain functions on a returns matrix (periods × settings), so they apply to any sweep, including one run in pandas:
+
+| Function | Inputs | Output |
+|---|---|---|
+| `deflated_sharpe(returns, *, draws=10_000, block=1, seed=0)` | per-period returns; settings with identical columns are counted once | `dsr`, `sr0`, `n`, `n_eff`, `dsr_eff`, `p_max`, `best` (column), `sharpe_best`, `skew`, `kurtosis` |
+| `effective_trials(returns, *, draws, block, seed)` | the same | `n_eff`, the null's expected maximum, its draws |
+| `pbo(returns, *, blocks=16, metric="sharpe")` | the same | `pbo`, `logits` (one per split), `degradation` (slope, intercept), `p_oos_loss` |
+| `walk_forward(returns, *, train, test, anchored=True, select="sharpe", min_trades=0, trades=None, switch_cost=None)` | the same, with a `DatetimeIndex`; optional trades per period per setting; an optional cost per boundary | `returns` (the out-of-sample series), `windows` (a DataFrame, one row per window), `stats` |
+| `random_settings(space, n, seed)` | a dict of `uniform`, `loguniform`, `integers`, `choice` | a DataFrame of settings |
+| `ic_series(fwd, method="spearman")` | forward returns, aligned with a panel signal | a function: signal values → per-timestamp IC |
+
+## 4. Semantics
+
+### 4.1 What a sweep computes
+
+1. **Settings.** The grid's Cartesian product in the dict's key order (the last key varies fastest), or `settings=` as given. Row *i* is setting *i*, whatever order the workers finish in.
+2. **Programs.** `make(**setting)` for each; programs with the same fingerprint (0006 §5.1: FNV-1a over the node lines and declarations) are run once, and the later rows get `same_as`. Equal fingerprints mean equal text, so equal outputs; the sweep also compares the texts, so a hash collision can't merge two programs.
+3. **Runs.** Each distinct program runs on the shared layout through the batch entry point that `backtest` uses for it: single-instrument `batch`, `batch_panel` for panels, the portfolio's path for `@portfolio`.
+4. **Reduction.** From the raw output arrays, without building a `Result` or `PanelResult`: the equity per timestamp (the broker's `equity`, or `account_equity` with sleeves, or the portfolio's `equity`), each closed trade's P&L (the exit columns, including 0016's `exit2_pnl` when present; a portfolio's episodes), and the `stats()` row computed by `weir.research.stats` with the same `capital`, `periods` and `freq` that `Result.stats()` passes. The per-period returns are `equity.resample(freq).last().ffill().pct_change()`, the series `stats()` takes its Sharpe from.
+5. **Distinct trials.** N counts distinct return columns: two programs can differ and still trade identically (a parameter that only feeds a branch never taken). Identical columns are counted once in every statistic, and the table says which.
+
+### 4.2 The deflated Sharpe ratio (D7)
+
+Per-period Sharpe ratios, not annualised: for setting *n* with returns *r₁ … r_T*, ŜRₙ = mean(r) / sd(r) (`ddof=1`). With the best setting's skewness γ̂₃ and kurtosis γ̂₄ (not excess: 3 for a normal distribution), the probabilistic Sharpe ratio against a benchmark SR\* is
+
+```text
+PSR(SR*) = Φ( (ŜR − SR*) · √(T − 1) / √(1 − γ̂₃·ŜR + (γ̂₄ − 1)/4 · ŜR²) )
+```
+
+With γ̂₃ = 0 and γ̂₄ = 3 the denominator is √(1 + ŜR²/2), Lo's standard error, which `stats()` already uses for its interval, so PSR(0) and `stats()`'s interval agree on normal returns (a test).
+
+The expected maximum of N independent estimates under the null, with V the variance of the N estimated Sharpe ratios and γ ≈ 0.5772 the Euler–Mascheroni constant:
+
+```text
+SR₀ = √V · e(N),     e(N) = (1 − γ)·Φ⁻¹(1 − 1/N) + γ·Φ⁻¹(1 − 1/(N·e))
+DSR = PSR(SR₀)
+```
+
+`dsr` uses N = the distinct non-flat settings and V their sample variance (`ddof=1`). `dsr_eff` uses SR₀ = the null's expected maximum from §4.3, which is the same formula at N_eff.
+
+**Why the observed V matters.** Settings that share a common component have Sharpe ratios that move together; their spread V is smaller than the spread of independent ones. For N settings with pairwise correlation ρ, V ≈ (1 − ρ)/T and the expected maximum is ≈ √((1 − ρ)/T) · e(N), so the formula with the raw N is right as it stands. For clusters of nearly identical settings it over-counts the trials and is conservative. That is why a count of "independent" trials must not be combined with the observed V (D8a).
+
+### 4.3 The null's maximum, N_eff and the max-statistic p-value (D8, D9)
+
+Standardise each distinct setting's returns after removing its mean, Zₜₙ = (rₜₙ − r̄ₙ)/sₙ, which imposes the null (every true Sharpe ratio zero) while keeping the settings' correlations. For draw *b* = 1 … B (B = 10,000, `seed` fixed), with multipliers gₜ ~ N(0, 1), equal within blocks of `block` periods and independent between blocks:
+
+```text
+Mᵦ = maxₙ  Σₜ gₜ·Zₜₙ / √(T·(T − 1))
+```
+
+Each component has variance 1/T, the null variance of an estimated Sharpe ratio, and the components have the settings' correlation. Then:
+
+- the null's expected maximum is mean(Mᵦ), and `dsr_eff` = PSR(mean(Mᵦ));
+- **N_eff** solves √V · e(N_eff) = mean(Mᵦ) on [2, N] (reported as 1 when mean(Mᵦ) is below √V · e(2));
+- **p_max** = (1 + #{Mᵦ ≥ ŜR_best}) / (B + 1).
+
+The draws cost O(B · T · N), computed as a matrix product in chunks of 500 draws, so no N × N correlation matrix is ever formed. Measured with numpy on 4 vCPUs: 0.5 s for 2,000 settings × 1,460 periods, 1.5 s for 5,000 × 2,520, and 5.0 s for 20,000 × 2,520 (§5.1). `deflated_sharpe` returns the draws so the report doesn't redraw. The default `block=1` suits daily returns of most strategies; `block=` takes a length for serially dependent ones (§6 tests both).
+
+### 4.4 The probability of backtest overfitting (D10)
+
+On the period grid (D6), cut the T periods into S contiguous blocks of nearly equal length (S even, default 16; `np.array_split`'s rule). For each of the C(S, S/2) subsets J of S/2 blocks:
+
+1. ŜR in-sample on the periods of J, ŜR out-of-sample on the rest, for every setting.
+2. n\* = the setting with the highest in-sample ŜR (ties: the first in the table).
+3. ω̄ = the rank of n\*'s out-of-sample ŜR among all settings' (1 = the worst; ties take the average rank), divided by N + 1.
+4. λ = ln(ω̄ / (1 − ω̄)).
+
+**PBO** = #{λ ≤ 0} / C(S, S/2): how often the in-sample winner is at or below the median out of sample. Also reported: the least-squares slope and intercept of n\*'s out-of-sample ŜR on its in-sample ŜR across splits (performance degradation), and the share of splits where n\*'s out-of-sample ŜR is negative. The sums of r and r² per block and setting are computed once, and the splits are a 0/1 matrix (12,870 × 16) multiplied into them in chunks of 1,000 splits, so the cost is O(C(S, S/2) · S · N) and nothing per period is touched again. Measured: 0.6 s for 2,000 settings, 2.3 s for 5,000, and 8.8 s for 20,000 (§5.1). The cost does not grow with the number of periods, so `blocks=16` stays the default at any scale.
+
+**CSCV is not a causal simulation.** A split trains on blocks that come after its test blocks, by design: it measures the stability of the selection rule, not the performance of a tradable process. The returns themselves come from causal runs. Walk-forward (§4.5) is the causal counterpart.
+
+### 4.5 Walk-forward (D11)
+
+On the period grid, with `train` and `test` as durations (`"365D"`, `"90D"`) or numbers of periods:
+
+- **Test windows** are consecutive and cover the grid from `first_test` (default: the end of the first training window) to the end; the last may be shorter.
+- **Training windows:** anchored, every period before the test window; rolling, the `train` periods immediately before it. A period belongs to a window if its end (the resampled timestamp) falls in it, so a period never straddles a boundary.
+- **Selection:** n_k = the setting with the highest training-window ŜR among settings with at least `min_trades` trades closed in the window (from the trade list's exit times; ties to the first in the table). A window where no setting qualifies stays in cash (return 0) and is reported.
+- **Out-of-sample returns:** rₜ,n_k for every period *t* of test window *k*, from setting n_k's full-history run. At the first period of window *k*, if n_k ≠ n_{k−1}, the switching cost is subtracted: Σᵢ cost(|uᵢ(n_k) − uᵢ(n_{k−1})| · closeᵢ) / equity, over instruments *i*, with *u* the units each setting holds at the boundary close and `cost` the strategy's own `Costs` (commission, slippage and half spread on the traded notional, 0014). The holdings come from rerunning the selected settings, at most one per window, so the sweep doesn't keep holdings for every setting.
+- **Reported:** the out-of-sample series and its `stats()` (Sharpe, interval, return, drawdown), the number of distinct picks, and per window: dates, pick, training ŜR, test ŜR, the pick's test rank among all settings, and the switching cost. The same windows are reported for the median setting and for `reference=`.
+
+**Why the splice is the deployment.** Deploying setting n_k at the boundary means `live()`, `warmup` on every bar before it, then trading. By the existing guarantees, the warmed-up state equals n_k's full run at that bar, and every later bar gives n_k's bits. The only difference is the position: the warmed-up strategy believes it holds n_k's position, which the account must first trade into from n_{k−1}'s. The switching cost charges that trade at the boundary close.
+
+**Causality.** The selection at window *k* reads the returns and trade counts of training periods only (the function receives that slice, not the matrix), and each of those returns is causal by the engine's guarantee. So the out-of-sample return at period *t* depends on data up to *t* only.
+
+### 4.6 The best-vs-best random-entry control (D12)
+
+First the sample: *m* = min(`sample`, N) distinct settings drawn with `seed` (all of them with `sample=None`), and the real best among them. Then for run *j* = 1 … `runs` and each sampled setting *n* that has entries: draw as many random entries as *n* really had, with the same sides, at random bars after `start` and never the last (on panels, per instrument, as `_random_entry_control_panel` does), from a generator seeded by (`seed`, *j*, *n*), so the draws don't depend on the number of workers. Run `n.with_entries()` on them and take its Sharpe. The run's statistic is the maximum over settings. The report is the real best Sharpe's percentile among the `runs` maxima, with their median and 5th/95th percentiles, as `random_entry_control` reports for one strategy. `@portfolio` settings have no entries to replace (they have no `with_entries`, so `random_entry_control` doesn't apply to them today either); the sweep refuses them with an error that says so.
+
+**Cost.** A run is a sweep of the *m* sampled settings: 100 runs × 200 is 20,000 backtests, about 5 minutes for single-instrument 15-minute strategies on 4 processes (14 ms per setting, §5.1), and about 13 minutes for 200-instrument daily panels (0.15 s of engine time each). The full comparison over 5,000 panel settings would be 500,000 backtests, about 5 hours; it stays available as `sample=None`. The docstring prints the estimate before starting. The default is 100 runs, and the docstring prints the estimate.
+
+## 5. Engine plan
+
+### 5.1 Measurements (throwaway scripts, not committed)
+
+UT Bot's strategy (a `scan` trailing stop, reversals, 0.04% commission) on synthetic OHLC random walks, Rust engine, best of three:
+
+| What | Size | Time | Note |
+|---|---|---:|---|
+| Compiling one setting (`make(**s)`) | 500 settings | 1.02 s | 2.0 ms each; 50 nodes |
+| One `backtest` per setting | 100 settings × 66,000 bars | 0.98 s | 148 ns per bar, `Result` included |
+| The same 100 settings as lanes of one panel (`k` a per-lane constant column, `sleeves=100`) | 6.6 M lane-bars | 5.27 s, 2.33 GB | engine 2.68 s (406 ns per lane-bar), pandas layout and `PanelResult` the rest; every lane equal to its run alone, bit for bit |
+| Strategy, one instrument | 2 M bars | 146 ns per bar | engine ≈ 145 ns of it |
+| Its parameter-invariant part (the ATR) | 2 M bars | 7 ns per bar | what a shared-node template could save (D2b) |
+| Its whole signal (ATR and the `scan`) | 2 M bars | 47 ns per bar | the most a template could save when only exit parameters vary |
+| Panel with sleeves | 200 instruments × 2,520 days | 1.2 s, 178 MB peak | engine 0.15 s (302 ns per bar); most of the rest builds `PanelResult` |
+| One setting, stage by stage | 140,000 bars (4 years of 15-minute) | compile 2–17 ms, `backtest` 60 ms | of the 60 ms, the engine is 16 ms; the rest builds the `Result` |
+| 200 settings, today's `backtest` per setting, **threads** | 140,000 bars each | 1 / 2 / 4 workers: 61 / 35 / 44 ms per setting | the GIL: 4 threads are slower than 2 |
+| The same, **processes** (`fork`) | 140,000 bars each | 1 / 2 / 4 workers: 50 / 26 / 14 ms per setting | 3.6× on 4 vCPUs |
+| D8–D9's multiplier draws (B = 10,000) | 2,000 / 5,000 / 20,000 settings | 0.5 / 1.5 / 5.0 s | 1,460, 2,520 and 2,520 periods |
+| CSCV, S = 16 (12,870 splits) | 2,000 / 5,000 / 20,000 settings | 0.6 / 2.3 / 8.8 s | independent of the number of periods |
+
+Four conclusions: interleaving settings as lanes is slower, not faster; the shareable work is small; parallelism must be processes; and the cost of a large sweep is set by the Python around the engine, which is why the reduction (§4.1 step 4) reads the raw arrays and keeps only D16's per-setting data. The statistics are not a bottleneck at any count the owner runs.
+
+### 5.2 Time and memory at realistic sizes
+
+Times are §5.1's measured costs per bar or per setting, scaled; "4 workers" is 4 processes at §5.1's measured 3.6× (the engine part is independent per setting and scales the same way). Per-setting Python overhead is taken as today's (the `Result` built), which is an upper bound: phase 2's raw reduction removes most of it, and phase 2 must measure and record the real numbers.
+
+| Sweep | Bars per setting | Time, 1 worker / 4 | Memory (4 workers) |
+|---|---:|---|---|
+| **2,000 settings × 1 instrument × 4 years of 15-minute bars** | 140,000 | 100 s / **28 s** with today's per-setting cost (measured 50 and 14 ms per setting); about 40 s / 11 s with the engine's 16 ms and a lean reduction | each worker: inputs 4.5 MB, one setting's outputs 19 MB; kept returns 2,000 × 1,460 days = 23 MB; 20 kept curves 22 MB. **Under 200 MB** |
+| 100 settings × BTC 15-minute, 1.9 years | 66,000 | about 1 s (measured, 0.98 s) | under 100 MB |
+| **5,000 settings × 200 instruments × 10 years daily**, sleeves | 504,000 | 13 min / **about 3.5 min** of engine time (0.15 s per setting); today's `PanelResult` would add about 1 s per setting, which is why D16 reduces from the raw arrays | inputs 504,000 × 6 columns = 24 MB, shared; per worker about 70 MB of outputs (17 columns) plus the engine's buffers (one backtest peaks at 178 MB, frames included); kept returns 5,000 × 2,520 = 100 MB. **About 1.1 GB** |
+| 20,000 settings, the same panel | 504,000 | 50 min / about 14 min | as above, with 400 MB of kept returns. **About 1.4 GB** |
+| 100 settings × 208 coins × 15-minute (case study 3b's shape: 240,000 timestamps, 15% present) | 7.5 M | 230 s / about 65 s | **today:** dense inputs 240,000 × 208 × 6 = 2.4 GB shared, dense outputs 6.8 GB per worker: doesn't fit. **With LUC-57:** inputs 0.36 GB, outputs 1.0 GB per worker; **with phase 5's output selection** (equity, the trade P&L columns and position: 4 columns), 0.24 GB per worker |
+
+Add the statistics (§5.1: under 15 s at 20,000 settings) and the sampled control (§4.6). Memory never holds settings × bars: only settings × periods (D16), and the bars of one setting per worker.
+
+For comparison, the 5,000 × 200 × 10-year sweep as (instrument, setting) lanes (D3's alternative) would hold 2.5 billion cells: 121 GB of copied inputs and 343 GB of outputs.
+
+### 5.3 What is built where
+
+- **`python/weir/sweep.py`** (new): `sweep`, `SweepResult`, settings expansion, fingerprint dedupe, the worker pool, the shared layout, the reduction, the top-`keep` heap, `result(i)` and `program(i)`.
+- **The worker pool** is a `ProcessPoolExecutor`. With the `fork` start method (Linux, and macOS when asked for), the parent lays the data out once and the children share it copy-on-write; with `spawn` (Windows, and macOS's default), each worker lays it out once from arrays the parent writes to shared memory (`multiprocessing.shared_memory`). Settings go to workers in chunks (about 10 per task, so the per-task overhead stays small), each worker compiles its settings (`make` must be importable, or picklable under `spawn`; the error says so), runs and reduces them, and returns D16's compact data. The parent writes each result into row *i*, so the table doesn't depend on which worker finished first. `workers="threads:n"` is a `ThreadPoolExecutor` for small sweeps and for the Python engine's tests.
+- **Shared layout.** Today `backtest` lays out its data on every call (`panel.grid()` for panels, column conversion for frames). The sweep lays out once per worker and distinct input set and passes the prepared arrays to the engine call. This is an internal refactor of `Signal.backtest` / `Strategy.backtest` into "prepare" and "run" steps, with `backtest` = prepare + run, so a plain backtest runs the code it runs today.
+- **Reduction** (`sweep.reduce_outputs`): from the raw output array to the equity series, trade P&L and the `stats()` row, without `Result` or `PanelResult`. It is the same arithmetic `Result.stats()` performs, on the same arrays, and §6 tests it bit for bit against `Result.stats()`.
+- **`python/weir/research.py`:** §4.2–§4.5's functions, `random_settings` and its distributions, `ic_series`.
+- **Diagnostics:** W0908 (D12) in `diagnostics.py`, with an explanation for `weir explain`.
+- **Rust and the C ABI: nothing in phases 1–4.** Each setting is an ordinary program through `weir_batch` / `weir_panel_batch`. `Program` is `Send + Sync` (0006), so workers share nothing mutable. **Phase 5** adds an output selection to LUC-57's long entry point (a list of output indices to write; the others are computed but not stored), additive in `weir-signals`, `weir-capi` and `weir.h`, changing no bits.
+- **The tick path** is untouched: sweeps are batch only. Live, a chosen setting runs as the ordinary program it is.
+
+## 6. Testing
+
+- **Each row is its setting alone (D13).** On random factories built from the existing generators (random signals and strategies from the 0014 phase 3 and 0004 phase 5 generators, portfolios from 0015's, two-exit brokers from 0016's once built), with random numbers substituted into windows, multipliers, costs and sizing, on single instruments and random panels (listings, delistings, gaps, NaN bars, coarse ticks): every row's returns, trade P&L and `stats()` row equal `make(**s).backtest(data)` and its `stats()`, bit for bit, on both engines. Rust's table equals Python's, bit for bit. The table is identical with 1, 2 and 7 worker processes, with threads, under both `fork` and `spawn`, and with the settings shuffled (then unshuffled by row). The kept top curves equal `result(i).equity` for their settings, bit for bit.
+- **Batch == live for sampled rows:** for a few rows per run, `sw.program(i).live()` fed bar by bar (or cross-section by cross-section) reproduces the row's equity, bit for bit.
+- **Dedupe:** settings compiling to the same program run once and get `same_as`; programs that differ but trade identically are counted once in N; a planted fingerprint collision (two texts forced to one hash) is not merged.
+- **Statistics on known distributions:**
+  - PSR with normal moments against Lo's interval from `stats()`; e(N) against the expected maximum of N independent normals by numerical integration, for N from 2 to 10⁵, to the tolerance the phase measures and records;
+  - a published worked example of DSR and of PBO reproduced to its printed precision;
+  - the multiplier draws' covariance against corr / T on a fixed matrix.
+- **No edge must come out not significant at the stated rate.** Simulated settings with zero true Sharpe, T = 1,000 periods, N = 100, in three structures (independent; equicorrelated ρ = 0.9; 10 blocks of 10 nearly identical settings), at least 1,000 repetitions each, and again with AR(1) returns (φ = 0.2) and `block=` set:
+  - DSR > 0.95 at most 5% of the time plus three binomial standard errors (it may be far below: §7.1 measured 0%, 5.5% and 0% on 200 repetitions);
+  - p_max < 0.05 within three binomial standard errors of 5% (§7.1: 5.5%, 7.5% and 5.8% on 400; the phase adjusts the method until all six cases pass);
+  - PBO's mean within a tolerance of 0.5 on independent settings (§7.1: 0.46 over 20);
+  - walk-forward's out-of-sample Sharpe interval excludes zero at most 5% (plus tolerance) of the time.
+- **Power,** so the tests can't pass by never rejecting: one setting with a per-period Sharpe of 0.1 among 99 with none is detected by p_max at 5% in at least 40% of repetitions (§7.1 measured 41%), and with a strong edge DSR > 0.95 and PBO below 0.05 (§7.1: 0.996 and 0.004).
+- **No lookahead in walk-forward:** for random sweeps and random window choices, changing every return after the end of training window *k* leaves picks 1 … *k* unchanged, and truncating the data at any period leaves every out-of-sample return before it unchanged. The selection function is also called through a wrapper that fails if it is handed a row outside its training window.
+- **Random search and seeds:** `random_settings` with the same seed gives the same table on every platform; the best-vs-best control gives the same result with any number of workers.
+- **Planted bugs,** each caught and then reverted:
+  - the training window including the first test period (off by one at the boundary): the no-lookahead tests;
+  - ties in the selection broken by the larger value instead of the first setting: a hand case with tied Sharpes;
+  - CSCV's training and test halves swapped: PBO with a planted edge rises to about 1;
+  - annualised Sharpe ratios put into PSR: the comparison with Lo's interval;
+  - excess kurtosis (γ₄ − 3) in place of kurtosis: the normal-moments test;
+  - duplicates counted in N: the dedupe test;
+  - rows assembled in completion order: the shuffled-workers test;
+  - a layout shared between settings with different inputs: the equality test with factories whose settings add a column;
+  - the switching cost charged at the end of the test window instead of the start: a hand case with two settings holding opposite positions.
+
+## 7. Validation
+
+### 7.1 The statistics on simulated settings (throwaway, not committed)
+
+Settings with no edge, normal returns, T = 1,000 periods, N = 100, the rate of a "significant" result at a nominal 5%:
+
+| Structure | DSR (raw N, observed V) > 0.95 | DSR at an eigenvalue N_eff (Li–Ji) > 0.95 | p_max < 0.05 | Matched N_eff (D8) |
+|---|---:|---:|---:|---:|
+| Independent | 0.0% | 0.0% (N_eff ≈ 100) | 5.5% | ≈ 95 |
+| Equicorrelated, ρ = 0.9 | 5.5% | **7.0%** (N_eff ≈ 11) | 7.5% | ≈ 99 |
+| 10 blocks of 10, ρ = 0.98 inside | 0.0% | | 5.8% | ≈ 23 (Li–Ji: 18) |
+
+200 repetitions per cell for DSR, 400 for p_max. PBO (S = 10) averaged 0.46 over 20 independent no-edge panels of 50 settings, and was 0.004 with one setting given a strong edge (DSR 0.996). With one edge of a per-period Sharpe of 0.1 among 99 noise settings, p_max detected it 41% of the time.
+
+### 7.2 A preview on synthetic data with no edge (throwaway, not committed)
+
+UT Bot as published (reversing, 0.04% commission, 100% of equity), on a driftless 15-minute random walk of 66,000 bars (1.9 years, the BTC study's length), 390 settings (key 0.5 to 4.0 in steps of 0.25, ATR period 5 to 30), daily returns, 365 periods a year. 7 to 9 s per sweep, one `backtest` per setting.
+
+| | Path 1 | Path 2 |
+|---|---|---|
+| Published setting (1, 10): Sharpe, percentile among settings | −0.38, 18% | −1.93, 12% |
+| Median setting | +0.28 | −1.43 |
+| **Best setting: Sharpe (naive 95% interval)** | **+1.92 (+0.49 to +3.35)** | −0.06 (−1.48 to +1.37) |
+| DSR (raw N) / at N_eff | 0.02 / 0.88 | 0.00 / 0.06 |
+| Max-statistic p | 0.08 | 0.99 |
+| PBO (S = 16) | 0.10 | 0.36 |
+| Walk-forward, anchored, 180-day training, 60-day tests (9 windows) | +1.66 (−0.01 to +3.33), 5 distinct picks | −0.86 (−2.52 to +0.81) |
+
+On path 1 the best of 390 settings has an interval that excludes zero, which on a random walk is exactly the selection bias of §1. DSR and the max-statistic test both decline to call it significant. The low PBO and the strong walk-forward show what D10 warns about: all settings shared one lucky path (the walk-forward interval only just reaches zero), so the in-sample winner stayed near the top out of sample. Selection generalising and an edge existing are different questions. The raw-N DSR (0.02) is far below `dsr_eff` (0.88) here because the settings' Sharpe ratios differ systematically (their trade counts, hence their commissions, differ), which inflates V; that is the conservatism D7 accepts.
+
+### 7.3 The case-study rerun (phase 4)
+
+In `case-studies/tradingview-strategies/`, a new section of `strategies.py` and the README, each grid centred on the published defaults:
+
+| Strategy | Data | Grid | Settings |
+|---|---|---|---:|
+| UT Bot | BTC/USDT 15m (Binance archive) | key 0.5–4.0 by 0.25 × ATR period 5–30 | 390 |
+| ATR Trend + MA | BTC/USDT 15m | EMA 50–200 by 25 × ATR band 2.0–4.0 by 0.5 × ATR length 5–14 | 350 |
+| EWO/RSI Exhaustion | SPY 1h | RSI cross levels (35/65, 40/60, 45/55) × fast/slow EWO (3/21, 5/34, 8/55) × volume factor 0.6–1.0 | 45 |
+| Momentum Sequence | NQ 1h | sequence length 3–7 × reward/risk 1.0–3.0 by 0.5 | 25 |
+| TASC 1% a Week | TQQQ 1h | limit offset 0.5–2% × target 0.5–2% × break-even 0.25–1% | 64 |
+
+Reported per strategy: the published setting's Sharpe and percentile, the best setting and its naive interval, N, N_eff, DSR, `dsr_eff`, the max-statistic p, PBO, walk-forward (anchored, one year of training, quarterly tests, with switching costs), and the best-vs-best random-entry control (100 runs). Grids and step sizes are fixed in the code before the first run, and the README states them, so the search itself can't be tuned to the result. The study's verdicts on the published settings don't change; what the section adds is whether *any* setting nearby shows an edge once the search is counted. The Binance-archive rows reproduce exactly; the Yahoo rows move with Yahoo's window, as the study already notes. The run needs the owner's machine.
+
+Case studies 2 and 3 can follow the same pattern (momentum lookbacks and quintiles; the three strategies on every coin) once their sizes fit: case study 3's 709-coin daily panel does today (§5.2), its 15-minute version after LUC-57.
+
+## 8. Live
+
+Nothing new. A sweep is research. The deployment path is `sw.program(i).live()`, the ordinary live strategy of that setting, whose bits the sweep's row already equals (D13). Running many settings live side by side (paper-trading a grid) is out of scope (§10).
+
+## 9. Phases
+
+Each phase is a PR that leaves main green.
+
+1. **`weir.research` statistics** on plain returns matrices: `deflated_sharpe`, `effective_trials`, `pbo`, `walk_forward` (without holdings: `switch_cost=` given or zero), `random_settings`, `ic_series`; the known-distribution, calibration, power and no-lookahead tests; their planted bugs. No engine involvement.
+2. **`weir.sweep`:** factories, grids and random settings, fingerprint dedupe, the prepare/run split of `backtest`, the shared layout, the process pool, the raw-array reduction, D16's kept data and the top-`keep` curves, `SweepResult` with `table`, `returns`, `result(i)`, `program(i)`, `curve(i)`, `best()`, `report()`; the equality tests on both engines; the time and memory of §5.2's first, third and fourth rows (2,000 × 15-minute, 5,000 and 20,000 × the daily panel) measured and recorded in `bench/results.md`.
+3. **Composition:** walk-forward switching costs from the selected settings' holdings, the best-vs-best `random_entry_control`, W0908, the README section on sweeps.
+4. **Case study:** §7.3 on the TradingView strategies (the real-data run on the owner's machine).
+5. **After LUC-57:** intraday panel sweeps: the output selection on the long entry point (Rust, C, `weir.h`), §5.2's third row measured, and case study 3b's strategies swept.
+6. **Later, only if a profile of real sweeps shows the shared work matters:** templates with per-lane parameter tables and parameter-invariant nodes computed once per instrument (D2b), on the next free IR version, never saved.
+
+## 10. Out of scope
+
+- **Optimisers beyond grid and random search:** Bayesian optimisation, genetic algorithms, successive halving. `settings=` takes any list, so an external optimiser can drive the sweep; built-in ones are later, and each would need its own account of how many trials it effectively made.
+- **Distributed runs** across machines. Worker processes on one machine only. (`settings=` takes any slice of a table, so a user can split a search across machines by hand and concatenate the `returns`; the statistics then need the whole matrix in one place.)
+- **Live sweeps:** running many settings live at once.
+- **Multiple-testing corrections across strategies or across studies** (the five TradingView strategies are themselves five trials): the statistics count the settings of one sweep. The README's caveats say so.
+- **Romano–Wolf stepdown** for "which settings beat zero", rather than "does the best": a later addition on the same multiplier draws.
+- **Combinatorial purged cross-validation** for machine-learned signals (purging and embargo around labels with horizons): Weir's signals don't train on labels.
+- **Clustering-based trial counts** (ONC, D8b) and other estimates of N_eff.
+
+## 11. References
+
+- D. H. Bailey and M. López de Prado (2014), "The Deflated Sharpe Ratio: Correcting for Selection Bias, Backtest Overfitting and Non-Normality", *Journal of Portfolio Management* 40(5).
+- D. H. Bailey, J. M. Borwein, M. López de Prado and Q. J. Zhu (2017), "The Probability of Backtest Overfitting", *Journal of Computational Finance* 20(4).
+- A. W. Lo (2002), "The Statistics of Sharpe Ratios", *Financial Analysts Journal* 58(4).
+- H. White (2000), "A Reality Check for Data Snooping", *Econometrica* 68(5).
+- P. R. Hansen (2005), "A Test for Superior Predictive Ability", *Journal of Business & Economic Statistics* 23(4).
+- J. P. Romano and M. Wolf (2005), "Stepwise Multiple Testing as Formalized Data Snooping", *Econometrica* 73(4).
+- D. R. Nyholt (2004), "A Simple Correction for Multiple Testing for Single-Nucleotide Polymorphisms in Linkage Disequilibrium with Each Other", *American Journal of Human Genetics* 74(4); J. Li and L. Ji (2005), "Adjusting Multiple Testing in Multilocus Analyses Using the Eigenvalues of a Correlation Matrix", *Heredity* 95.
+- M. López de Prado (2019), "A Data Science Solution to the Multiple-Testing Crisis in Financial Research", *Journal of Financial Data Science* 1(1).
+- R. Pardo (2008), *The Evaluation and Optimization of Trading Strategies*, 2nd ed., Wiley (walk-forward analysis).
+
+## 12. Phase 1 as built
+
+LUC-62. The statistics live in `python/weir/overfitting.py` and are re-exported from `weir.research`: `deflated_sharpe`, `effective_trials`, `pbo`, `walk_forward`, `random_settings` with `uniform`, `loguniform`, `integers` and `choice`, and `ic_series`. They take a returns matrix (a DataFrame or a 2-D array, periods × settings). Nothing in the engine changed. The tests are `tests/test_overfitting.py`. By default they run a reduced calibration, about 18 s in all. `WEIR_SLOW=1` runs §6's sizes and the timings and prints what it measured (2 min 53 s).
+
+**As specified:** §4.2's DSR as published, with N the distinct non-flat columns and V their sample variance (`ddof=1`). §4.3's multiplier draws, with the null's expected maximum, N_eff and p_max. §4.4's CSCV with S = 16 and all 12,870 splits. §4.5's walk-forward without holdings: `switch_cost=` is a fraction of equity or a function `(k, old, new, boundary)`, or None.
+
+**Choices the design left open, or that differ from it:**
+
+- **Inputs.** A NaN is a zero return (no position). Rows that are NaN in every column are dropped, such as the first row of a `pct_change`. Identical columns are detected by an exact integer fingerprint of their bits. Fingerprint matches are then compared value by value, so a collision never merges two columns (tested by forcing every fingerprint equal). They count once in `deflated_sharpe`, `effective_trials` and `pbo`. In `walk_forward`, ties go to the first column anyway, and the test rank is among the distinct columns.
+- **`dsr` and `dsr_eff` are exactly the published PSR at any `block`.** `block` changes only the multiplier draws, and so `p_max`, `n_eff` and `dsr_eff`'s benchmark. **As-built addition: `dsr_serial`.** It is `dsr` with PSR's variance multiplied by the best setting's long-run variance ratio, estimated from the same block sums the multipliers use (Lo 2002). At `block=1` it equals `dsr`. The published PSR assumes i.i.d. periods. On AR(1) equicorrelated settings with no edge (φ = 0.2, ρ = 0.9), `dsr` was "significant" 6.6% of the time at a nominal 5%: inside §6's limit (5% + 3 se = 7.1%), but above 5%. `dsr_serial` was 3.6% (1,000 repetitions each). p_max needed no change: the Gaussian multiplier as specified, with a block multiplier for serial dependence, passes every case below. Studentisation was not needed.
+- **Minimum length.** `deflated_sharpe` and `effective_trials` refuse fewer than 30 periods: below that, the skewness and kurtosis PSR reads are noise (2 periods gave a DSR of 0.89). A column whose sd is at most 10⁻¹² of its mean is flat: a constant return's rounding noise is not variance.
+- **N_eff reads lower than §7.1.** Its median over 20 seeds (T = 1,000, N = 100, no edge) is about 80 for independent settings (quartiles 69 to 96), 81 equicorrelated, and 12 for 10 blocks of 10. §7.1 reported about 95, 99 and 23 from a throwaway script, and those figures don't reproduce. The code is right by the definition in D8. N_eff matches √V · e(N) to the null's expected maximum, and e(N) grows slowly, so a 1% change in the expected maximum moves N_eff by about 7% at N = 100. For independent settings, the expected maximum over √V comes out at 2.453, against e(100) = 2.531. Two effects add up to that gap. e(N) overstates the exact expected maximum of 100 normals (2.508) by 0.9%. The sample V runs about 5% above the null's 1/T (median V·T = 1.05), so √V is about 2.4% high. For the blocks, 10 clusters with a little spread inside each give about 12, and a rough calculation gives 13. A loose test holds the three medians (55–100, 55–100, 7–25).
+- **`walk_forward` refuses `train` and `test` given one as a duration and the other as a number of periods.**
+- **float32 draws.** The multiplier products run in float32, which doubles their speed. Their rounding (about 10⁻⁷ relative) is far below the draws' own noise. They are deterministic for a given seed, input layout and BLAS build. The matrix's layout is kept as given: converting a 20,000-column matrix between C and Fortran order cost more than the draws.
+- **CSCV symmetry.** Every split's complement is another split. So each half-sample's statistics are computed once and serve as one split's in-sample set and its mirror's out-of-sample set, which halves the work. A half with zero variance (no trades in it) has a Sharpe ratio of 0, not NaN. `metric="mean"` is also accepted.
+- **The switching cost compounds:** the first period of a window returns (1 − c)(1 + r) − 1, the cost being paid at the boundary close. It is charged from the second window on, whenever the pick changes, and cash counts as a pick.
+- **Walk-forward also takes** `first_test=`, `reference=` (a column label), `periods=` (for annualising the windows' Sharpe ratios and the `stats()` of the series), and `select=` as a function of the training rows. Window boundaries are set from the first period and the window lengths, never from the last period, so truncating the data can't move them. Empty test windows are skipped.
+- **The published DSR example** (Bailey and López de Prado 2014: 100 trials, annualised SR 2.5, V = ½, 1,250 days, skewness −3, kurtosis 10) gives SR₀ = 0.1132 and DSR = 0.9004, as printed. No printed CSCV example exists in a form that can be reproduced. Instead, `pbo` is checked against a plain loop-per-split reference implementation, split by split.
+- **e(N)'s error,** against the expected maximum of N normals by numerical integration: −7.9% at N = 2, at most 2.6% for 3 ≤ N < 100, under 1% from N = 100 and 0.15% at 10⁵. The tests hold these bounds.
+
+**Calibration** (`WEIR_SLOW=1`; no edge, T = 1,000, N = 100, 1,000 repetitions per case, 2,000 draws; the binomial tolerance at 5% is ±2.1 points):
+
+| Structure | `block` | DSR > 0.95 | `dsr_eff` > 0.95 | `dsr_serial` > 0.95 | p_max < 0.05 |
+|---|---:|---:|---:|---:|---:|
+| Independent | 1 | 0.0% | 0.1% | 0.0% | 5.0% |
+| Equicorrelated, ρ = 0.9 | 1 | 3.6% | 3.7% | 3.6% | 4.4% |
+| 10 blocks of 10, ρ = 0.98 inside | 1 | 0.0% | 0.9% | 0.0% | 4.3% |
+| Independent, AR(1) φ = 0.2 | 10 | 0.3% | 0.7% | 0.1% | 6.7% |
+| Equicorrelated, AR(1) | 10 | 6.6% | 6.8% | 3.6% | 3.9% |
+| Blocks, AR(1) | 10 | 0.0% | 2.4% | 0.0% | 6.5% |
+
+With AR(1) returns and `block=1`, p_max rejects well above 5%. A test keeps that so: it is why `block=` exists. The AR(1) rates at `block=10` sit above 5%, though within tolerance. The non-overlapping block sums slightly understate the long-run variance, about 1.44 against 1.5 at φ = 0.2, and a longer block reduces this. Other calibration results:
+
+- **PBO** averaged within 0.12 of 0.5 over independent no-edge matrices (20 by default, 40 slow).
+- **Walk-forward's** out-of-sample interval excluded zero 3.7% of the time (400 repetitions).
+- **Power:** one setting with a per-period Sharpe of 0.1 among 100 was found by p_max at 5% in 47.2% of 400 repetitions (§7.1: 41%). With a strong edge (0.3 per period), DSR > 0.95, p_max < 0.01 and PBO < 0.05.
+
+**Timings** (a 4-vCPU cloud VM, numpy with OpenBLAS, 2,520 periods, 10,000 draws):
+
+| Settings | Multiplier draws | `deflated_sharpe` in all | `pbo` (12,870 splits) |
+|---:|---:|---:|---:|
+| 5,000 | 0.9 s (design: 1.5 s) | 1.4 s | 0.9 s (design: 2.3 s) |
+| 20,000 | 3.5 s (design: 5.0 s) | 4.2 s | 4.0 s (design: 8.8 s) |
+
+**Planted bugs, each caught and then reverted** (§6's list, then mutants a review found surviving):
+
+| Planted bug | Caught by |
+|---|---|
+| The training window includes the first test period | the no-lookahead tests (picks unchanged by later returns; the selection sees training rows only) |
+| Ties broken by the last setting | the hand case with tied Sharpe ratios |
+| CSCV's halves swapped | the reference implementation, split by split. PBO itself doesn't move: by symmetry, swapping the halves only permutes the splits. So §6's expectation (PBO rising to about 1) belongs to the next bug. |
+| The out-of-sample rank inverted (1 = best) | the reference implementation, and the planted edge (PBO rises to about 1) |
+| Annualised Sharpe ratios put into PSR | the comparison with `stats()`'s Lo interval, the known-answer DSR test and the calibration |
+| Excess kurtosis in place of kurtosis | the normal-moments test and the known-answer DSR test |
+| Duplicates counted in N | the dedupe tests and the known-answer DSR test |
+| The switching cost charged at the end of the test window | the hand case with two settings holding opposite positions |
+| e(N − 1) or e(N + 1) in SR₀ | the known-answer DSR test, through `deflated_sharpe` with duplicate and flat columns |
+| p_max without the +1 | the known-answer DSR test, and a strong edge whose p_max must be exactly 1/(B + 1) |
+| `np.polyfit`'s axes swapped in the degradation fit | the reference implementation's slope and intercept |
+| `walk_forward`'s `stats` ignoring `periods=` | the reported Sharpe against the series' own, annualised |
+| √(T·T) in place of √(T(T − 1)) in the draws | the first chunk of draws recomputed from the generator |
+| The serial correction applied to `dsr` | the known-answer DSR test (`dsr` doesn't change with `block`) |
+| A duration mixed with a number of periods accepted | the refusal test |
+
+§6's other planted bugs (rows in completion order, a layout shared between settings) belong to phase 2's sweep.

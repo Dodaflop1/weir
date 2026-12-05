@@ -1,0 +1,528 @@
+"""The portfolio broker (design 0015): target weights per instrument, one
+shared cash account.
+
+    from weir import portfolio, Weights, Costs, Price, Time, cs_rank, cs_sum, lag, log, where, weekday
+
+    @portfolio(capital=100_000.0, costs=Costs(commission_pct=0.1))
+    def top_quintile(t: Time, open: Price, close: Price) -> Weights:
+        mom = log(lag(close, 1) / lag(close, 8))
+        top = where(cs_rank(mom, pct=True) > 0.8, 1.0, 0.0)
+        return Weights(top / cs_sum(top), rebalance=weekday(t, "UTC") == 0)
+
+    res = top_quintile.backtest(panel)    # PortfolioResult: .equity, .weights, .fills, .turnover, .stats()
+
+A portfolio is a signal whose function returns ``Weights``: a signed fraction
+of the account's equity per instrument. At each rebalancing close the broker
+works out the orders that bring the (drifted) holdings back to the targets,
+after costs, and fills them at the next open (or, as a deliberately optimistic
+baseline, at the same close). The broker is one cross-lane node of the
+program (``portfolio``); ``engine_py.Portfolio`` is its specification.
+
+Phases 1 and 2 of design 0015: the Python reference engine and the Rust
+engine (``engine/src/portfolio.rs``), bit for bit; ``engine="auto"`` runs
+portfolios in Rust, and ``save()`` writes them as IR 9. Lots, minimum orders
+and ticked prices are phase 3, live trading phase 4.
+"""
+
+from __future__ import annotations
+
+import inspect
+import math
+import sys
+import warnings
+
+import numpy as np
+
+from . import engine_py, frames, orders, panel
+from .compiler import _STATE, MULTI_OUT, PORTFOLIO_OP, Signal, _ast_loc, _engine
+from .diagnostics import Diagnostic, WeirError, WeirWarning
+from .expr import Expr, report
+from .orders import Costs, delist_flags
+from .units import Bool, Notional, Price, Ratio, Time, Volume
+
+OUTPUTS = engine_py.PORTFOLIO_OUTPUTS
+LANE_OUTPUTS = engine_py.PORTFOLIO_LANE_OUTPUTS
+_TYPES = {"units": Volume, "mark": Price, "weight": Ratio, "target": Ratio, "order": Volume, "fill_qty": Volume,
+          "fill_price": Price, "fill_cost": Notional, "fill_reason": Ratio, "delist_qty": Volume,
+          "delist_price": Price, "delist_cost": Notional, "missed": Ratio, "equity": Notional, "cash": Notional,
+          "gross": Notional, "net": Notional, "turnover": Ratio, "costs": Notional, "borrow": Notional,
+          "rebalanced": Bool, "scaled": Ratio, "clipped": Ratio, "shortfalls": Ratio, "stopped": Bool}
+TYPES = tuple(_TYPES[n] for n in OUTPUTS)
+MULTI_OUT[PORTFOLIO_OP] = len(OUTPUTS)
+# account state (cash, last timestamp, flags, totals, counters); each lane adds 5 floats more
+_STATE[PORTFOLIO_OP] = lambda params: 11
+FILLS = {"tradingview": 0.0, "close": 1.0}
+COST_BASIS = {"solve": 0.0, "pre_trade": 1.0}
+ABSENT = {"hold": 0.0, "last_close": 1.0}
+
+
+class Weights:
+    """What a portfolio returns: the target weight of each instrument.
+
+    w
+        A ``Ratio`` series: a signed fraction of the account's equity. NaN
+        means 0 (flat). Composes with ``cs_*`` ops, e.g. ``top / cs_sum(top)``.
+    rebalance
+        A ``Bool`` series (default: every bar). The portfolio trades to the
+        targets at a close where it is true in any present instrument;
+        between rebalances it holds its units and the weights drift.
+    lot
+        Lot sizes (design 0015, D8) arrive in phase 3; only the default
+        (fractional units) is accepted now.
+    delist
+        A ``Bool`` series: more delistings, where the derived ``_delist`` input
+        (an instrument's last row in a backtest) is false. Where ``_delist`` is
+        true the instrument delists whatever this says, NaN included.
+    """
+
+    def __init__(self, w, *, rebalance=True, lot=None, delist=None):
+        self.w, self.rebalance, self.lot, self.delist = w, rebalance, lot, delist
+
+    def __repr__(self) -> str:
+        return "Weights(...)"
+
+
+def _diag(msg, loc, label, hints):
+    return Diagnostic("W0405", msg, loc, label, hints)
+
+
+def _choice(name, value, options) -> float:
+    if value not in options:
+        raise ValueError(f"{name}={value!r}: use one of {', '.join(repr(o) for o in options)}")
+    return options[value]
+
+
+def _number(name, value, *, low, low_ok=True, high=None) -> float:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a number, not {value!r}") from None
+    if isinstance(value, bool) or not math.isfinite(v) or (v < low if low_ok else v <= low) or (
+            high is not None and v >= high):
+        bound = f"{'at least' if low_ok else 'above'} {low:g}" + (f" and below {high:g}" if high is not None else "")
+        raise ValueError(f"{name} must be a finite number {bound}, not {value!r}")
+    return v
+
+
+class Portfolio(Signal):
+    """A compiled portfolio. ``.backtest(panel)`` returns a ``PortfolioResult``."""
+
+    DELIST_INPUT = "_delist"
+    TIME_INPUT = "_t"
+
+    def __init__(self, fn, name=None, *, capital=100_000.0, costs=None, fills="tradingview", long_only=True,
+                 max_gross=1.0, cash_buffer=0.01, borrow_pct=0.0, min_notional=0.0, cost_basis="solve",
+                 absent="hold", annotation_locals=None):
+        self.capital = _number("capital", capital, low=0.0, low_ok=False)
+        self.costs = costs if costs is not None else Costs()
+        if not isinstance(self.costs, Costs):
+            raise TypeError("costs must be a weir.Costs(...)")
+        if self.costs.slippage_ticks or self.costs.half_spread_ticks:
+            raise NotImplementedError("tick-based costs in a portfolio come with ticked prices, in phase 3 of "
+                                      "design 0015; give slippage and half_spread in price units")
+        self.fills = fills
+        self._fills = _choice("fills", fills, FILLS)
+        if not isinstance(long_only, bool):
+            raise ValueError(f"long_only must be True or False, not {long_only!r}")
+        self.long_only = long_only
+        self.max_gross = _number("max_gross", max_gross, low=0.0, low_ok=False)
+        self.cash_buffer = _number("cash_buffer", cash_buffer, low=0.0, high=1.0)
+        self.borrow_pct = _number("borrow_pct", borrow_pct, low=0.0)
+        if _number("min_notional", min_notional, low=0.0) != 0.0:
+            raise NotImplementedError("min_notional arrives with lots in phase 3 of design 0015")
+        self.min_notional = 0.0
+        self.cost_basis = cost_basis
+        self._cost_basis = _choice("cost_basis", cost_basis, COST_BASIS)
+        self.absent = absent
+        self._absent = _choice("absent", absent, ABSENT)
+        self._time_name = None  # the Time input the borrow accrues on
+        super().__init__(fn, name, annotation_locals=annotation_locals)
+
+    # --- compilation ------------------------------------------------------------------
+    def _signature(self, annotation_locals=None):
+        inputs, _ret, diags, where = super()._signature(annotation_locals)
+        inputs = inputs + [(self.DELIST_INPUT, Bool)]
+        if self.borrow_pct > 0.0:
+            own = [n for n, ty in inputs if ty is not None and ty.is_time]
+            if own:
+                self._time_name = own[0]
+            else:  # the borrow needs the clock: the panel's timestamps, or a frame's DatetimeIndex
+                inputs = inputs + [(self.TIME_INPUT, Time)]
+                self._time_name = self.TIME_INPUT
+        self._where = where
+        return inputs, None, diags, where  # the return annotation is `Weights`
+
+    def _input_loc(self, name):
+        fnode, start, indent, filename = self._where
+        if fnode is not None:
+            for arg in fnode.args.args:
+                if arg.arg == name:
+                    return _ast_loc(arg.annotation or arg, start, indent, filename)
+        return None
+
+    def _run_fn(self, args):
+        names = list(inspect.signature(self.fn).parameters)
+        hidden = args[len(names):]
+        args = args[:len(names)]
+        delist = hidden[0]
+        missing = [n for n in ("open", "close") if n not in names]
+        if missing:
+            report(_diag(f"portfolio `{self.name}` needs `open` and `close` inputs (missing {', '.join(missing)})",
+                         None, "missing inputs",
+                         ["orders are decided at a close and fill at the next open (or at the close with "
+                          "fills=\"close\")"]))
+            return None
+        by_name = dict(zip(names, args))
+        for n in ("open", "close"):
+            ty = by_name[n].ty
+            if ty.tick is not None:
+                report(_diag(f"input `{n}` is a ticked price: portfolios on a tick grid arrive in phase 3 of "
+                             "design 0015", self._input_loc(n), "ticked price", ["annotate it as a plain `Price`"]))
+                return None
+            if ty != Price:
+                report(_diag(f"input `{n}` must be a `Price`, not `{ty.name}`", self._input_loc(n), "wrong unit",
+                             []))
+                return None
+        t = by_name.get(self._time_name) if self._time_name in by_name else (
+            hidden[1] if self._time_name == self.TIME_INPUT else None)
+        out = self.fn(*args)
+        if not isinstance(out, Weights):
+            report(_diag(f"portfolio `{self.name}` must return `Weights(...)`, not `{type(out).__name__}`", None,
+                         "not Weights", ["return Weights(w, rebalance=...), with `w` a ratio per instrument"]))
+            return None
+        return self._node(by_name["open"], by_name["close"], out, delist, t)
+
+    def _series(self, v, what, ty, default):
+        if v is None:
+            return Expr("const", (), (default,), ty, None)
+        if isinstance(v, bool):
+            return Expr("const", (), (1.0 if v else 0.0,), Bool, None) if ty == Bool else None
+        if isinstance(v, (int, float)) and ty != Bool:
+            return Expr("const", (), (float(v),), ty, None)
+        if not isinstance(v, Expr):
+            report(_diag(f"`{what}` of Weights must be a series, not `{type(v).__name__}`", None, what, []))
+            return None
+        if v.ty.is_error:
+            return None
+        if v.ty != ty:
+            hint = {"w": ["a weight is a fraction of the account's equity, a `Ratio`: divide a price or a notional "
+                          "by a reference in the same unit, e.g. `x / cs_sum(x)`"],
+                    "rebalance": ["use a condition, e.g. `weekday(t, \"UTC\") == 0`"],
+                    "delist": ["use a condition"]}[what]
+            report(Diagnostic("W0403", f"`{what}` of Weights must be {ty.name}, but is {v.ty.name}", v.loc,
+                              f"this is {v.ty.name}", hint))
+            return None
+        return v
+
+    def _node(self, open_, close, wts: Weights, delist, t):
+        w = self._series(wts.w, "w", Ratio, math.nan)
+        reb = self._series(wts.rebalance, "rebalance", Bool, 1.0)
+        if wts.lot is not None and not (isinstance(wts.lot, (int, float)) and not isinstance(wts.lot, bool)
+                                        and wts.lot == 0):
+            report(_diag("lots (`Weights(lot=...)`) arrive in phase 3 of design 0015", getattr(wts.lot, "loc", None),
+                         "lot", ["leave `lot` out: units are fractional"]))
+            return None
+        if wts.delist is not None:
+            extra = self._series(wts.delist, "delist", Bool, 0.0)
+            if extra is None:
+                return None
+            # the instrument's own delisting wins over the strategy's flag, NaN included (LUC-64)
+            delist = orders.delisting_wins(delist, extra)
+        if w is None or reb is None:
+            return None
+        nan = Expr("const", (), (math.nan,), Volume, None)
+        t = t if t is not None else Expr("const", (), (math.nan,), Time, None)
+        c = self.costs
+        params = (self.capital, self._fills, c.slippage + c.half_spread, c.commission_pct / 100.0,
+                  c.commission_per_unit, c.commission_per_order, 1.0 if self.long_only else 0.0, self.max_gross,
+                  self.cash_buffer, self.borrow_pct / 100.0, self.min_notional, self._cost_basis, self._absent)
+        node = Expr(PORTFOLIO_OP, (open_, close, w, reb, delist, nan, t), params, TYPES[0], None)
+        node.out_types = TYPES
+        outs = [node] + [Expr("slot", (node,), (float(j),), ty, None) for j, ty in enumerate(TYPES) if j]
+        return dict(zip(OUTPUTS, outs))
+
+    def _trace(self, args, ret_ty, where):
+        out, diags = super()._trace(args, ret_ty, where)
+        if out is None and not diags:
+            diags.append(_diag(f"portfolio `{self.name}` could not be compiled", None, "", []))
+        return out, diags
+
+    def __call__(self, *args):
+        raise TypeError(f"`{self.name}` is a portfolio; use `{self.name}.backtest(data)`")
+
+    # --- running -------------------------------------------------------------------------
+    def _panel_defaults(self, long, g) -> None:
+        """The delisting flags, unless given: an instrument whose last row comes
+        before the panel's last timestamp delists on that row (design 0004, §10)."""
+        if self.DELIST_INPUT not in long.src:
+            long.src[self.DELIST_INPUT] = delist_flags(g)
+
+    def backtest(self, data=None, *, engine: str | None = None, **cols) -> "PortfolioResult":
+        """Run over full history. ``data`` is a panel (a long frame indexed by
+        (timestamp, instrument), or one wide frame per input, as for signals),
+        or one instrument's frame. Returns a ``PortfolioResult``.
+
+        Runtime warnings: W0907 for ``fills="close"`` (every time), and W0904
+        (weights scaled to ``max_gross``), W0905 (negative weights clipped in a
+        long-only portfolio) and W0906 (buys scaled for a cash shortfall), each
+        once with the first timestamp and the count."""
+        self._reject_universe(cols)
+        if self.fills == "close":
+            warnings.warn(f"W0907: `{self.name}` fills at the close its weights read (fills=\"close\"): an "
+                          "optimistic baseline no live process can trade; the default fills at the next open",
+                          WeirWarning, stacklevel=2)
+        kind = panel.kind(data, cols)
+        if kind is not None:
+            res, long, g = self._run_panel(kind, data, cols, engine)
+            import pandas as pd
+            bars = pd.DataFrame(res.T, columns=list(self.output_names), index=long.index, copy=False)
+            out = PortfolioResult(bars, self, g.t, g.lane, list(g.lanes), long.level0)
+        else:
+            out = self._backtest_one(data, cols, engine)
+        out._warn()
+        return out
+
+    def _backtest_one(self, data, cols, engine) -> "PortfolioResult":
+        import pandas as pd
+        if self.DELIST_INPUT not in cols and not _has(data, self.DELIST_INPUT):
+            cols = {**cols, self.DELIST_INPUT: np.zeros(_length(data, cols))}  # one instrument: it never delists
+        arrays, index = self._columns(data, cols)
+        out = self._program(_engine(engine, self.ir)).batch(arrays)
+        T = out.shape[1]
+        times = index if index is not None and not isinstance(index, frames.Native) else pd.RangeIndex(T)
+        bars = pd.DataFrame(out.T, columns=list(self.output_names),
+                            index=pd.MultiIndex.from_arrays([times, [self.name] * T]), copy=False)
+        return PortfolioResult(bars, self, np.arange(T), np.zeros(T, dtype=np.int64), [self.name], times)
+
+    def live(self, *args, **kwargs):
+        raise NotImplementedError(f"`{self.name}`: live portfolios (intents and expected fills per instrument) "
+                                  "arrive in phase 4 of design 0015; backtest it for now")
+
+    def __repr__(self) -> str:
+        ins = ", ".join(f"{n}: {t.name}" for n, t in self.inputs)
+        return f"<weir portfolio {self.name}({ins}), {len(self.ir.nodes)} nodes>"
+
+
+def portfolio(fn=None, *, name=None, capital=100_000.0, costs=None, fills="tradingview", long_only=True,
+              max_gross=1.0, cash_buffer=0.01, borrow_pct=0.0, min_notional=0.0, cost_basis="solve",
+              absent="hold"):
+    """Compile a function returning ``Weights`` into a portfolio (design 0015).
+
+    ``capital``: starting cash. ``costs``: 0014's ``Costs`` (commission,
+    slippage, half spread) on every fill.
+    ``fills``: ``"tradingview"`` (default): decided at the close, filled at
+    the next open; ``"close"``: filled at the decision's own close, an
+    optimistic baseline (W0907).
+    ``long_only`` (default True): a cash account; negative weights are
+    clipped to 0 (W0905). ``max_gross`` (default 1): the cap on the sum of
+    absolute weights; above it every weight of that rebalance is scaled down
+    by one factor (W0904). ``cash_buffer`` (default 0.01): every weight is
+    multiplied by ``1 - cash_buffer``, so that share of equity stays in cash
+    for the move from the decision's close to the fill's open.
+    ``borrow_pct``: interest per year on short notional and negative cash.
+    ``cost_basis``: ``"solve"`` (default): orders are sized from the equity
+    left after this rebalance's own costs; ``"pre_trade"``: the costs are
+    estimated on the pre-trade equity (the crypto study's rule).
+    ``absent``: ``"hold"`` (default): an instrument with no bar at a
+    decision or fill doesn't trade; ``"last_close"``: it trades at its last
+    close, as a forward-filled frame does (backtests only).
+    ``min_notional``: phase 3."""
+    def build(f, annotation_locals=None):
+        if annotation_locals is None:
+            annotation_locals = sys._getframe(1).f_locals
+        try:
+            return Portfolio(f, name, capital=capital, costs=costs, fills=fills, long_only=long_only,
+                             max_gross=max_gross, cash_buffer=cash_buffer, borrow_pct=borrow_pct,
+                             min_notional=min_notional, cost_basis=cost_basis, absent=absent,
+                             annotation_locals=annotation_locals)
+        except WeirError as e:
+            raise e.with_traceback(None) from None
+
+    return build if fn is None else build(fn, sys._getframe(1).f_locals)
+
+
+def _has(data, name) -> bool:
+    if isinstance(data, dict):
+        return name in data
+    names = getattr(data, "column_names", None) or getattr(data, "columns", None)
+    return names is not None and name in list(names)
+
+
+def _length(data, cols) -> int:
+    from .orders import _length as length
+    return length(data, cols)
+
+
+# --- results -------------------------------------------------------------------------------
+class PortfolioResult:
+    """A portfolio backtest (design 0015).
+
+    ``bars``: every output per (timestamp, instrument) row, in the input's row
+    order: per instrument ``units``, ``mark``, ``weight`` (drifted:
+    ``units * mark / equity``), ``target`` (the target weight at a rebalance,
+    after the cap, the long-only clip and the cash buffer; NaN between
+    rebalances), ``order`` (the order waiting for the next open), the fill of
+    this row's order (``fill_qty``, ``fill_price``, ``fill_cost``,
+    ``fill_reason``), a delisting's close (``delist_qty``, ``delist_price``,
+    ``delist_cost``) and ``missed`` (orders dropped because the instrument
+    had no bar to fill on); and the account, the same in every instrument of
+    a row: ``equity``, ``cash``, ``gross``, ``net``, ``turnover``, ``costs``,
+    ``borrow``, ``rebalanced``, the counters ``scaled``, ``clipped``,
+    ``shortfalls``, and ``stopped``.
+
+    ``equity`` / ``cash``: the account per timestamp. ``weights``: the drifted
+    weight per (timestamp, instrument). ``fills``: one row per fill, in the
+    order they happened. ``turnover``: per rebalance, the traded notional the
+    costs were computed on over the equity before it. ``trades``: each
+    instrument's closed *episodes*, from leaving flat to returning to flat,
+    with their P&L (cash in minus cash out, costs included); ``open_trades``
+    the episodes still open. ``stats()``: the account's statistics."""
+
+    def __init__(self, bars, pf: Portfolio, t, lane, instruments, level0):
+        import pandas as pd
+
+        self.portfolio = pf
+        self.bars = bars
+        self.capital = pf.capital
+        self.instruments = list(instruments)
+        t = np.asarray(t, dtype=np.int64)
+        lane = np.asarray(lane, dtype=np.int64)
+        self._t, self._lane = t, lane
+        T = int(t.max()) + 1 if len(t) else 0
+        _, first = np.unique(t, return_index=True)  # a long row of each grid row
+        level0 = level0 if isinstance(level0, pd.Index) else pd.Index(np.asarray(level0))
+        name = bars.index.names[0] if isinstance(bars.index, pd.MultiIndex) else None
+        self._times = pd.Index(level0[first], name=name)
+        self._first = first
+        col = {c: bars[c].to_numpy() for c in ("equity", "cash", "turnover", "rebalanced", "scaled", "clipped",
+                                                "shortfalls")}
+        self.equity = pd.Series(col["equity"][first], index=self._times, name="equity")
+        self.cash = pd.Series(col["cash"][first], index=self._times, name="cash")
+        reb = col["rebalanced"][first] == 1.0
+        self.turnover = pd.Series(col["turnover"][first][reb], index=self._times[reb], name="turnover")
+        self.weights = bars["weight"].rename("weight")
+        self.counts = {k: int(col[k][first][-1]) if T else 0 for k in ("scaled", "clipped", "shortfalls")}
+        self._first_rows = {}
+        for k in ("scaled", "clipped", "shortfalls"):
+            series = col[k][first]
+            hit = np.flatnonzero(np.diff(np.concatenate([[0.0], series])) > 0)
+            self._first_rows[k] = self._times[hit[0]] if len(hit) else None
+        self.fills = self._fills()
+        self.trades, self.open_trades = self._episodes()
+
+    def _fills(self):
+        """One row per fill, ordered as they happened: by timestamp; at the open
+        (``fills="tradingview"``) the rebalance or liquidation fills, sells
+        before buys, each in lane order, then the delisting closes; at the
+        close (``fills="close"``) the delisting closes, then the fills."""
+        import pandas as pd
+
+        b = self.bars
+        at_close = self.portfolio.fills == "close"
+        rows = []
+        for kind, (q, p, c) in (("order", ("fill_qty", "fill_price", "fill_cost")),
+                                ("delist", ("delist_qty", "delist_price", "delist_cost"))):
+            qty = b[q].to_numpy()
+            r = np.flatnonzero(~np.isnan(qty))
+            if not len(r):
+                continue
+            phase = (0 if kind == "order" else 1) if not at_close else (1 if kind == "order" else 0)
+            reason = (np.vectorize(lambda x: engine_py.FILL_REASONS.get(x, "?"), otypes=[object])(
+                b["fill_reason"].to_numpy()[r]) if kind == "order" else np.full(len(r), "delist", dtype=object))
+            rows.append(pd.DataFrame({
+                "_t": self._t[r], "_phase": phase, "_side": np.where(qty[r] < 0, 0, 1), "_lane": self._lane[r],
+                "time": b.index.get_level_values(0)[r] if isinstance(b.index, pd.MultiIndex) else r,
+                "instrument": np.asarray(self.instruments, dtype=object)[self._lane[r]],
+                "qty": qty[r], "price": b[p].to_numpy()[r], "cost": b[c].to_numpy()[r], "reason": reason}))
+        cols = ["time", "instrument", "qty", "price", "cost", "reason"]
+        if not rows:
+            return pd.DataFrame({c: pd.Series(dtype=object if c in ("instrument", "reason") else float)
+                                 for c in cols})
+        df = pd.concat(rows, ignore_index=True)
+        # delistings and liquidations: the sell/buy split only orders the fills of one phase
+        df = df.sort_values(["_t", "_phase", "_side", "_lane"], kind="stable")
+        return df[cols].reset_index(drop=True)
+
+    def _episodes(self):
+        """Each instrument's episodes, from leaving flat to returning to flat.
+        A fill that flips the side closes one episode and opens the next; its
+        quantity and cost are split between them in proportion."""
+        import pandas as pd
+
+        rows, open_ = [], {}
+        cur: dict = {}
+        for f in self.fills.itertuples(index=False):
+            e = cur.get(f.instrument)
+            q, px, cost = f.qty, f.price, f.cost
+            if e is not None and (e["units"] + q == 0.0 or (e["units"] > 0) != (e["units"] + q > 0)):
+                close_q = -e["units"]
+                part = close_q / q
+                e["pnl"] += -close_q * px - cost * part
+                e.update(exit_time=f.time, exit_price=px, reason=f.reason, n_fills=e["n_fills"] + 1)
+                rows.append(e)
+                cur.pop(f.instrument)
+                q, cost = q - close_q, cost * (1.0 - part)
+                e = None
+                if q == 0.0:
+                    continue
+            if e is None:
+                e = cur[f.instrument] = {"instrument": f.instrument, "entry_time": f.time, "side": 1 if q > 0 else -1,
+                                         "entry_price": px, "units": 0.0, "pnl": 0.0, "n_fills": 0}
+            e["units"] += q
+            e["pnl"] += -q * px - cost
+            e["n_fills"] += 1
+        cols = ["instrument", "entry_time", "exit_time", "side", "entry_price", "exit_price", "reason", "n_fills",
+                "pnl"]
+        if rows:
+            trades = pd.DataFrame([{c: r[c] for c in cols} for r in rows])
+        else:
+            trades = pd.DataFrame({c: pd.Series(dtype=object if c in ("instrument", "reason") else float)
+                                   for c in cols})
+        for name, e in cur.items():
+            open_[name] = {k: e[k] for k in ("entry_time", "side", "entry_price", "units", "pnl", "n_fills")}
+        return trades, open_
+
+    def instrument(self, name):
+        """One instrument's rows, indexed by timestamp."""
+        import pandas as pd
+        if name not in self.instruments:
+            raise KeyError(f"no instrument {name!r}; the portfolio traded {self.instruments}")
+        j = self.instruments.index(name)
+        r = np.flatnonzero(self._lane == j)
+        r = r[np.argsort(self._t[r], kind="stable")]
+        out = self.bars.iloc[r][list(LANE_OUTPUTS)]
+        out.index = pd.Index(self.bars.index.get_level_values(0)[r], name=self._times.name)
+        return out
+
+    def __getitem__(self, name):
+        return self.instrument(name)
+
+    def stats(self, periods=252, freq="B") -> dict:
+        """``weir.research.stats`` for the account: its equity, the closed
+        episodes' P&L (trade count, win rate, profit factor) and ``capital``."""
+        from .research import stats
+        return stats(self.equity, self.trades["pnl"].to_numpy(dtype=float), self.capital, periods=periods,
+                     freq=freq)
+
+    def _warn(self) -> None:
+        name = self.portfolio.name
+        texts = {
+            "scaled": ("W0904", "weights summing above max_gross={g:g} were scaled down to it at {n} rebalance{s}, "
+                       "first at {t}"),
+            "clipped": ("W0905", "negative weights in a long-only portfolio were clipped to 0 at {n} rebalance{s}, "
+                        "first at {t}; use long_only=False to allow shorts"),
+            "shortfalls": ("W0906", "the cash couldn't pay for every buy at {n} fill{s}, first at {t}: the buys "
+                           "were scaled down (cash_buffer={b:g})"),
+        }
+        for key, (code, text) in texts.items():
+            n = self.counts[key]
+            if n:
+                msg = text.format(g=self.portfolio.max_gross, n=n, s="" if n == 1 else "s", t=self._first_rows[key],
+                                  b=self.portfolio.cash_buffer)
+                warnings.warn(f"{code}: `{name}`: {msg}", WeirWarning, stacklevel=3)
+
+    def __repr__(self) -> str:
+        eq = self.equity.to_numpy()
+        last = eq[~np.isnan(eq)][-1] if np.any(~np.isnan(eq)) else math.nan
+        return (f"<weir portfolio result {self.portfolio.name}: {len(self.instruments)} instruments, "
+                f"{len(self.fills)} fills, final equity {last:,.2f}>")

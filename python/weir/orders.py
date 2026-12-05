@@ -29,7 +29,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from . import engine_py, panel
+from . import engine_py, frames, panel
 from .compiler import _STATE, MULTI_OUT, LiveSignal, Signal, _ast_loc, _engine
 from .diagnostics import Diagnostic, WeirError
 from .expr import Expr, report
@@ -38,8 +38,12 @@ from .units import Bool, Category, Notional, Price, Ratio, Volume, decimal_fract
 
 BROKER_OUTPUTS = engine_py.BROKER_OUTPUTS
 BROKER_TYPES = (Volume, Price, Notional, Notional, Price, Price, Ratio, Notional, Ratio, Bool, Price, Price,
-                Volume, Price, Bool)
-MULTI_OUT["broker"] = len(BROKER_OUTPUTS)
+                Volume, Price, Bool, Price, Ratio, Notional)
+# 15 outputs, or 18 for a broker with a second exit slot (design 0016, D3)
+MULTI_OUT["broker"] = engine_py.broker_outputs
+ONE_EXIT = engine_py.ONE_EXIT_OUTPUTS
+# the second exit slot's values on a bar without a second exit, and on every bar of a 15-output broker
+EXIT2_EMPTY = {"exit2_price": math.nan, "exit2_reason": 0.0, "exit2_pnl": math.nan}
 # a strategy with sleeves (design 0004, phase 5) adds the account's totals: output -> broker output summed
 ACCOUNT_OUTPUTS = {"account_equity": "equity", "account_cash": "cash"}
 # cash, qty, avg, entry commission, pending side/limit/exit/stop/target, stop, target, pinned
@@ -103,7 +107,11 @@ class Orders:
         Bool: a market-on-close exit, filled at this bar's close. It must be
         known before the close, so it may read the clock (``session_close``,
         ``weekday``, ...), this bar's open and earlier bars, but not this bar's
-        high, low, close or other inputs (W0106). Needs ``when_in_position="ignore"``.
+        high, low, close or other inputs (W0106). With ``"reverse"``, a bar can
+        then reverse at the open and close the new position at the close: its
+        second exit is in ``exit2_price``, ``exit2_reason``, ``exit2_pnl``
+        (design 0016). With sleeves, an instrument's delisting bar closes the
+        position whatever this says there, NaN included.
     breakeven
         A trigger level (a price, or ``from_entry(r)``): once a bar trades
         beyond it (the low below it for a long, the high above it for a short;
@@ -267,6 +275,40 @@ class Strategy(Signal):
         self.capital = float(capital)
         super().__init__(fn, name, annotation_locals=annotation_locals)
 
+    @property
+    def bar_columns(self) -> list:
+        """The columns of ``Result.bars``, ``PanelResult.bars`` and ``Step.values``:
+        the broker's 18, then the account's (with sleeves). A broker that can't
+        exit twice in a bar has 15 outputs; its second exit slot is filled in
+        empty (NaN, reason 0), so every strategy has one schema (design 0016, D3)."""
+        return list(BROKER_OUTPUTS) + list(self.output_names[self._broker_outputs:])
+
+    @property
+    def _broker_outputs(self) -> int:
+        return len(BROKER_OUTPUTS) if self.ir.two_exits else ONE_EXIT
+
+    def _pad(self, out: np.ndarray) -> np.ndarray:
+        """Engine outputs (k, ...) -> the rows of ``bar_columns``."""
+        if self.ir.two_exits:
+            return out
+        empty = np.empty((len(EXIT2_EMPTY),) + out.shape[1:])
+        empty[:] = np.array(list(EXIT2_EMPTY.values())).reshape((-1,) + (1,) * (out.ndim - 1))
+        return np.concatenate([out[:ONE_EXIT], empty, out[ONE_EXIT:]])
+
+    def _pad_values(self, v: dict) -> dict:
+        """One bar's outputs by name -> ``bar_columns`` order."""
+        if self.ir.two_exits:
+            return v
+        items = list(v.items())
+        return dict(items[:ONE_EXIT] + list(EXIT2_EMPTY.items()) + items[ONE_EXIT:])
+
+    def _shape(self, out: np.ndarray, index, native: bool = False):
+        """(k, T) engine output -> the ``bars`` frame (always pandas)."""
+        import pandas as pd
+        if isinstance(index, frames.Native):
+            index = None
+        return pd.DataFrame(dict(zip(self.bar_columns, self._pad(out))), index=index)
+
     def _input_loc(self, name):
         _, _, _, (fnode, start, indent, filename) = self._resolved_signature
         if fnode is not None:
@@ -363,13 +405,6 @@ class Strategy(Signal):
             report(_diag(f"unknown when_in_position={o.when_in_position!r}", None, "policy",
                          ['use "ignore" or "reverse"']))
             return None
-        if delist is not None and policy != 0.0:
-            report(_diag("a strategy with sleeves (many instruments) needs when_in_position=\"ignore\"", None,
-                         "policy",
-                         ["a delisting closes the instrument's position at its last close, a market-on-close "
-                          "exit; with \"reverse\" that bar could hold two exits (design 0004, phase 5)",
-                          "run a reversing strategy on one instrument at a time, without `sleeves=`"]))
-            return None
         entry = self._series(o.entry, "entry", Ratio, 0.0)
         exit_ = self._series(o.exit, "exit", Bool, 0.0)
         stop_mode, stop = self._level(o.stop, "stop", price)
@@ -400,17 +435,19 @@ class Strategy(Signal):
                 return None
         if any(x is None for x in (entry, exit_, stop, target, be, lim, moc)):
             return None
-        if policy != 0.0 and (entry_type != 0.0 or o.exit_on_close is not None):
-            what = "limit entries" if entry_type != 0.0 else "exit_on_close"
-            report(_diag(f"{what} need when_in_position=\"ignore\"", None, "policy",
-                         ["with \"reverse\" a bar could hold two exits; this is not supported yet"]))
+        if policy != 0.0 and entry_type != 0.0:
+            report(_diag("a reversing limit entry is not supported", None, "policy",
+                         ["use when_in_position=\"ignore\", or a market entry",
+                          "a reversing limit would close the position and open the other side intrabar, which needs "
+                          "a fill rule for the bracket and the limit in one bar (design 0016, §3.4)"]))
             return None
         if self.size.mode == 3.0 and stop_mode == 0.0:
             report(_diag("risk() sizing needs a stop", None, "no stop", ["add `stop=` to the Orders"]))
             return None
         if delist is not None:
-            # a delisting (the instrument's last bar) closes the position at that bar's close
-            moc = delist if not moc_given else Expr("or", (moc, delist), (), Bool, None)
+            # a delisting (the instrument's last bar) closes the position at that bar's close, whatever the
+            # rule says, NaN included (LUC-64)
+            moc = delist if not moc_given else delisting_wins(delist, moc)
             moc_given = True
         c, s = self.costs, self.size
         params = (policy, s.mode, s.value, s.point_value, self.sleeve, adv,
@@ -419,7 +456,8 @@ class Strategy(Signal):
                   1.0 if moc_given else 0.0)
         if price.tick is not None:
             params += (price.tick.numerator, price.tick.denominator)
-        types = tuple(price if ty == Price else ty for ty in BROKER_TYPES)
+        # "reverse" with a market-on-close argument: a second exit slot (design 0016, D3)
+        types = tuple(price if ty == Price else ty for ty in BROKER_TYPES[:engine_py.broker_outputs(params)])
         node = Expr("broker", (*ohlc, entry, exit_, stop, target, lim, moc, be), params, types[0], None)
         node.out_types = types
         outs = [node] + [Expr("slot", (node,), (float(j),), ty, None) for j, ty in enumerate(types) if j]
@@ -496,11 +534,25 @@ class Strategy(Signal):
             raise ValueError(f"`{self.name}` has {self.sleeves} sleeves, but the panel has {len(g.lanes)} instruments; "
                              f"each instrument needs a sleeve of its own: use `sleeves={len(g.lanes)}` or more")
         import pandas as pd
-        bars = pd.DataFrame(res.T, columns=list(self.output_names), index=long.index, copy=False)
+        bars = pd.DataFrame(self._pad(res).T, columns=self.bar_columns, index=long.index, copy=False)
         return PanelResult(bars, self, long, g)
 
-    def live(self, *, engine: str | None = None) -> "LiveStrategy":
-        return LiveStrategy(self, self._program(_engine(engine, self.ir)).stream())
+    def live(self, *, universe=None, engine: str | None = None):
+        """Per-bar intents and expected fills, one bar per ``update``.
+
+        With ``universe=[...]`` (a strategy with ``sleeves=``), a live panel:
+        ``update(t, {instrument: bar})`` takes one cross-section of finished
+        bars and returns a ``PanelStep`` (a ``Step`` per instrument, and the
+        account). See :class:`weir.live.LivePanelStrategy`."""
+        program = self._program(_engine(engine, self.ir))
+        if universe is not None:
+            if not self.sleeves:
+                raise ValueError(f"`{self.name}` has no sleeves: a live panel (several instruments) needs "
+                                 f"`@strategy(..., sleeves=n)`; each instrument trades capital / n with its own "
+                                 "broker (design 0004, D7)")
+            from .live import LivePanelStrategy
+            return LivePanelStrategy(self, program.panel_stream(), universe)
+        return LiveStrategy(self, program.stream())
 
     def __repr__(self) -> str:
         ins = ", ".join(f"{n}: {t.name}" for n, t in self.inputs)
@@ -536,35 +588,71 @@ def trades_from_bars(bars) -> tuple:
     open at the end is left out (``Result.open_trade`` has it)."""
     import pandas as pd
 
-    rows, cur = [], None
-    entry_px, exit_px = bars["entry_price"].to_numpy(), bars["exit_price"].to_numpy()
-    qty, reason, pnl = bars["entry_qty"].to_numpy(), bars["exit_reason"].to_numpy(), bars["trade_pnl"].to_numpy()
+    index = bars.index
+    at = None if index is None or isinstance(index, pd.RangeIndex) else index.__getitem__
+    n = len(bars)
+    # bars without the second exit slot (a frame built elsewhere) have an empty one
+    cols = [bars[c].to_numpy() if c in bars else np.full(n, _EMPTY_EXIT2.get(c, math.nan)) for c in _TRADE_COLUMNS]
+    return _trade_table(*cols, at)
 
-    def close(t):
-        cur.update(exit_bar=t, exit_price=exit_px[t], reason=EXIT_REASONS.get(reason[t], "?"), pnl=pnl[t])
-        rows.append(cur)
 
-    # only bars with a fill can open or close a trade
-    for t in np.flatnonzero(~(np.isnan(entry_px) & np.isnan(exit_px))).tolist():
-        # a reversal exits, then enters, at the open; a market-on-close exits after the bar's entry
-        on_close = reason[t] == engine_py.CLOSE
-        if not math.isnan(exit_px[t]) and cur is not None and not (on_close and not math.isnan(entry_px[t])):
-            close(t)
-            cur = None
-        if not math.isnan(entry_px[t]):
-            cur = {"entry_bar": t, "side": 1 if qty[t] > 0 else -1, "qty": abs(qty[t]), "entry_price": entry_px[t]}
-            if on_close:
-                close(t)
-                cur = None
-    cols = ["entry_bar", "exit_bar", "side", "qty", "entry_price", "exit_price", "reason", "pnl"]
-    types = {"entry_bar": np.int64, "exit_bar": np.int64, "side": np.int64, "qty": float, "entry_price": float,
-             "exit_price": float, "reason": object, "pnl": float}
-    # built column by column: a frame from a list of dicts, then astype, is slow for many small results (panels)
-    df = pd.DataFrame({c: np.array([r[c] for r in rows], dtype=types[c]) for c in cols})
-    if bars.index is not None and len(df) and not isinstance(bars.index, pd.RangeIndex):
-        df.insert(1, "entry_time", bars.index[df["entry_bar"].to_numpy()])
-        df.insert(3, "exit_time", bars.index[df["exit_bar"].to_numpy()])
-    return df, cur
+_TRADE_COLUMNS = ("entry_price", "exit_price", "entry_qty", "exit_reason", "trade_pnl",
+                  "exit2_price", "exit2_reason", "exit2_pnl")
+_EMPTY_EXIT2 = {"exit2_reason": 0.0}
+
+
+def _trade_table(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2, at=None) -> tuple:
+    """``trades_from_bars`` on the columns themselves; ``at(positions)`` gives the
+    times of bar positions (None: no time columns).
+
+    Each fill bar makes up to four events, in time order (design 0016, §3.3): an
+    exit at the open (a plain exit, or the exit half of a reversal), an entry, a
+    market-on-close exit after that entry, and the second exit slot (a
+    market-on-close after a reversal). An exit closes the open trade, if any; an
+    entry opens a new one (replacing any still open). So an entry's trade closes
+    at the next event if that event is an exit, and is the open trade if it is
+    the last event."""
+    import pandas as pd
+
+    entry_px = np.asarray(entry_px, dtype=float)
+    exit_px = np.asarray(exit_px, dtype=float)
+    exit2_px = np.asarray(exit2_px, dtype=float)
+    has_exit2 = ~np.isnan(exit2_px)
+    fill = np.flatnonzero(~(np.isnan(entry_px) & np.isnan(exit_px)) | has_exit2)
+    has_entry = ~np.isnan(entry_px[fill])
+    on_close = reason[fill] == engine_py.CLOSE
+    # (fill bar, slot) in row-major order is the event order; slot 1 is the entry, slot 3 the second exit
+    present = np.stack([~np.isnan(exit_px[fill]) & ~(on_close & has_entry), has_entry, has_entry & on_close,
+                        has_exit2[fill]], axis=1)
+    slot = np.broadcast_to(np.arange(4), present.shape)[present]
+    bar = np.broadcast_to(fill[:, None], present.shape)[present]
+    is_entry = slot == 1
+    entries = np.flatnonzero(is_entry)
+    nxt = entries + 1
+    closed = nxt < len(slot)
+    closed[closed] = ~is_entry[nxt[closed]]
+    e, x = bar[entries[closed]], bar[nxt[closed]]
+    second = slot[nxt[closed]] == 3
+
+    open_trade = None
+    if len(entries) and entries[-1] == len(slot) - 1:
+        t = int(bar[-1])
+        open_trade = {"entry_bar": t, "side": 1 if qty[t] > 0 else -1, "qty": abs(qty[t]), "entry_price": entry_px[t]}
+
+    codes = np.where(second, np.asarray(reason2, dtype=float)[x], np.asarray(reason, dtype=float)[x])
+    names = np.full(len(x), "?", dtype=object)
+    for code, name in EXIT_REASONS.items():
+        names[codes == code] = name
+    q = np.asarray(qty[e], dtype=float)
+    df = pd.DataFrame({
+        "entry_bar": e.astype(np.int64), "exit_bar": x.astype(np.int64),
+        "side": np.where(q > 0, 1, -1).astype(np.int64), "qty": np.abs(q),
+        "entry_price": entry_px[e], "exit_price": np.where(second, exit2_px[x], exit_px[x]), "reason": names,
+        "pnl": np.where(second, np.asarray(pnl2, dtype=float)[x], np.asarray(pnl, dtype=float)[x])})
+    if at is not None and len(df):
+        df.insert(1, "entry_time", at(e))
+        df.insert(3, "exit_time", at(x))
+    return df, open_trade
 
 
 def _has_column(data, name) -> bool:
@@ -583,6 +671,14 @@ def _length(data, cols) -> int:
                 return int(v.num_rows)
             return len(v)
     return 0
+
+
+def delisting_wins(delist: Expr, rule: Expr) -> Expr:
+    """``delist``, or else ``rule``: true where the instrument delists, whatever
+    the rule says there (NaN included), the rule elsewhere. Not ``rule | delist``,
+    which is NaN wherever the rule is, a delisting bar included (LUC-64). Built
+    from existing ops (``where``, a constant), so no IR version changes."""
+    return Expr("where", (delist, Expr("const", (), (1.0,), Bool, None), rule), (), Bool, None)
 
 
 def delist_flags(g) -> np.ndarray:
@@ -656,12 +752,16 @@ class PanelResult:
         self._times = level0
         self._cache: dict = {}
         frames, self.open_trades = [], {}
+        # each instrument's trades straight from the columns: res[name] (a copy of its bars) is built on demand
+        columns = [bars[c].to_numpy() for c in _TRADE_COLUMNS]
         for name in self.instruments:
-            res = self.instrument(name)
-            if len(res.trades):
-                frames.append(res.trades.assign(instrument=name))
-            if res.open_trade is not None:
-                self.open_trades[name] = res.open_trade
+            rows = self._rows[name]
+            trades, open_trade = _trade_table(*(c[rows] for c in columns),
+                                              lambda p, rows=rows: pd.Index(level0[rows[p]], name=times.name))
+            if len(trades):
+                frames.append(trades.assign(instrument=name))
+            if open_trade is not None:
+                self.open_trades[name] = open_trade
         cols = ["instrument", "entry_bar", "entry_time", "exit_bar", "exit_time", "side", "qty", "entry_price",
                 "exit_price", "reason", "pnl"]
         if frames:
@@ -742,14 +842,18 @@ def on_close(v: dict) -> list:
 
 
 def fills(v: dict) -> list:
-    """The fills on this bar, as the backtest makes them, in order."""
+    """The fills on this bar, as the backtest makes them, in time order (design
+    0016, §3.3): up to three, a reversal, the entry and a market-on-close."""
     exit_ = []
     if not math.isnan(v["exit_price"]):
         exit_ = [{"kind": EXIT_REASONS.get(v["exit_reason"], "?"), "price": v["exit_price"], "pnl": v["trade_pnl"]}]
     entry = []
     if not math.isnan(v["entry_price"]):
         entry = [{"kind": "entry", "price": v["entry_price"], "qty": v["entry_qty"]}]
-    return entry + exit_ if v["exit_reason"] == engine_py.CLOSE else exit_ + entry
+    exit2 = []
+    if not math.isnan(v.get("exit2_price", math.nan)):
+        exit2 = [{"kind": EXIT_REASONS.get(v["exit2_reason"], "?"), "price": v["exit2_price"], "pnl": v["exit2_pnl"]}]
+    return (entry + exit_ if v["exit_reason"] == engine_py.CLOSE else exit_ + entry) + exit2
 
 
 class LiveStrategy(LiveSignal):
@@ -758,7 +862,7 @@ class LiveStrategy(LiveSignal):
         takes ``_delist=True`` on the instrument's last bar (default False)."""
         if named and self.signal.sleeves and Strategy.DELIST_INPUT not in named:
             named = {**named, Strategy.DELIST_INPUT: 0.0}
-        v = super().update(*values, **named)
+        v = self.signal._pad_values(super().update(*values, **named))
         return Step(v, intents(v), fills(v), on_close(v))
 
     def warmup(self, data=None, **cols) -> Result:
