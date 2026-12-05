@@ -1,0 +1,95 @@
+CROSS-SECTIONAL MOMENTUM IN CRYPTO: BINANCE USDT SPOT PAIRS, DELISTED PAIRS INCLUDED
+   data: Binance archive, downloaded 2026-12-05, 2020-01 to 2026-10; 697 symbols, 709 instruments (203 delisted), 26148 monthly files
+   split into a new instrument (symbol reused after a gap of more than 7 days, or a token swap: a 10x price change across a trading halt): BNXUSDT#2, COCOSUSDT#2, CVCUSDT#2, DREPUSDT#2, FTTUSDT#2, KEYUSDT#2, LUNAUSDT#2, NBTUSDT#2, QUICKUSDT#2, STRAXUSDT#2, SUNUSDT#2, VIDTUSDT#2
+   LUNAUSDT (Terra) last close 2022-05-13: $0.000050 (peak $116.42)
+   liquid = 30-day mean quote volume > $1M and >= 60 days of history; rebalanced at the close every Monday (UTC); quintiles of cs_rank(pct=True); costs 0.1% per side
+
+A. FULL UNIVERSE (survivorship-free)
+   709 instruments, 784,024 pair-days; Weir engine: python
+   Weir runtime warnings: none (W0901 quiet)
+   348 weekly rebalances, 2020-03-02 to 2026-10-26; liquid pairs per rebalance: median 254 (min 34, max 366)
+   LOOKBACK 7 DAYS (skipping the latest day)
+      long/short Q5-Q1 (theoretical: spot can't short)
+         0.1%/side: Sharpe -0.52 (95% CI -1.28 to +0.24) | return -91% (-30%/yr) | max DD -92% | turnover 324%/wk | halves -0.77 / -0.19 | beats 54% of random rankings
+         no costs:  Sharpe -0.16 (95% CI -0.92 to +0.60) | return -71% (-17%/yr) | max DD -81% | turnover 324%/wk | halves -0.46 / +0.25
+         holdings that delisted during the week: 138
+      long-only top quintile (tradable)
+         0.1%/side: Sharpe +0.12 (95% CI -0.64 to +0.88) | return -84% (-24%/yr) | max DD -99% | turnover 156%/wk | halves +0.63 / -0.63 | beats 0% of random rankings
+         no costs:  Sharpe +0.22 (95% CI -0.54 to +0.98) | return -73% (-18%/yr) | max DD -99% | turnover 156%/wk | halves +0.71 / -0.51
+         holdings that delisted during the week: 33
+   LOOKBACK 14 DAYS (skipping the latest day)
+      long/short Q5-Q1 (theoretical: spot can't short)
+         0.1%/side: Sharpe -0.43 (95% CI -1.19 to +0.33) | return -88% (-27%/yr) | max DD -92% | turnover 242%/wk | halves -0.71 / -0.07 | beats 64% of random rankings
+         no costs:  Sharpe -0.16 (95% CI -0.92 to +0.59) | return -72% (-17%/yr) | max DD -86% | turnover 242%/wk | halves -0.47 / +0.23
+         holdings that delisted during the week: 141
+      long-only top quintile (tradable)
+         0.1%/side: Sharpe +0.19 (95% CI -0.56 to +0.95) | return -75% (-19%/yr) | max DD -99% | turnover 111%/wk | halves +0.69 / -0.51 | beats 2% of random rankings
+         no costs:  Sharpe +0.26 (95% CI -0.50 to +1.02) | return -64% (-14%/yr) | max DD -98% | turnover 111%/wk | halves +0.74 / -0.43
+         holdings that delisted during the week: 36
+   LOOKBACK 28 DAYS (skipping the latest day)
+      long/short Q5-Q1 (theoretical: spot can't short)
+         0.1%/side: Sharpe -0.09 (95% CI -0.85 to +0.66) | return -66% (-15%/yr) | max DD -86% | turnover 184%/wk | halves -0.07 / -0.15 | beats 91% of random rankings
+         no costs:  Sharpe +0.10 (95% CI -0.65 to +0.86) | return -36% (-6%/yr) | max DD -79% | turnover 184%/wk | halves +0.11 / +0.08
+         holdings that delisted during the week: 132
+      long-only top quintile (tradable)
+         0.1%/side: Sharpe +0.23 (95% CI -0.53 to +0.99) | return -69% (-16%/yr) | max DD -99% | turnover 81%/wk | halves +0.78 / -0.58 | beats 6% of random rankings
+         no costs:  Sharpe +0.28 (95% CI -0.48 to +1.04) | return -59% (-12%/yr) | max DD -98% | turnover 81%/wk | halves +0.83 / -0.52
+         holdings that delisted during the week: 30
+   BENCHMARKS
+      equal-weight liquid universe
+         0.1%/side: Sharpe +0.45 (95% CI -0.31 to +1.21) | return +5% (+1%/yr) | max DD -95% | turnover 15%/wk | halves +0.94 / -0.22
+         no costs:  Sharpe +0.46 (95% CI -0.30 to +1.21) | return +11% (+2%/yr) | max DD -95% | turnover 15%/wk | halves +0.94 / -0.20
+      buy-and-hold BTC
+         0.1%/side: Sharpe +0.85 (95% CI +0.09 to +1.61) | return +769% (+38%/yr) | max DD -77% | halves +0.89 / +0.84
+   random-ranking control, long/short Q5-Q1, 0.1%/side (300 runs): Sharpe median -0.56, middle 90% -1.20 to +0.03
+   random-ranking control, long-only top quintile, 0.1%/side (300 runs): Sharpe median +0.36, middle 90% +0.23 to +0.46
+
+B. SURVIVORS ONLY (pairs still trading at the end: the biased universe)
+   503 instruments, 545,871 pair-days; Weir engine: python
+   Weir runtime warnings: W0901: probably survivor-only data: none of the 503 instruments delists over 6.8 years. A universe chosen with knowledge...
+   348 weekly rebalances, 2020-03-02 to 2026-10-26; liquid pairs per rebalance: median 166 (min 27, max 302)
+   LOOKBACK 7 DAYS (skipping the latest day)
+      long/short Q5-Q1 (theoretical: spot can't short)
+         0.1%/side: Sharpe -0.58 (95% CI -1.34 to +0.18) | return -94% (-34%/yr) | max DD -95% | turnover 323%/wk | halves -0.40 / -0.99 | beats 43% of random rankings
+         no costs:  Sharpe -0.25 (95% CI -1.01 to +0.51) | return -81% (-22%/yr) | max DD -85% | turnover 323%/wk | halves -0.12 / -0.51
+         holdings that delisted during the week: 0
+      long-only top quintile (tradable)
+         0.1%/side: Sharpe +0.23 (95% CI -0.53 to +0.98) | return -73% (-18%/yr) | max DD -99% | turnover 155%/wk | halves +0.78 / -0.59 | beats 0% of random rankings
+         no costs:  Sharpe +0.32 (95% CI -0.44 to +1.08) | return -54% (-11%/yr) | max DD -98% | turnover 155%/wk | halves +0.86 / -0.47
+         holdings that delisted during the week: 0
+   LOOKBACK 14 DAYS (skipping the latest day)
+      long/short Q5-Q1 (theoretical: spot can't short)
+         0.1%/side: Sharpe -0.54 (95% CI -1.30 to +0.22) | return -94% (-35%/yr) | max DD -95% | turnover 242%/wk | halves -0.47 / -0.74 | beats 45% of random rankings
+         no costs:  Sharpe -0.30 (95% CI -1.06 to +0.45) | return -86% (-26%/yr) | max DD -90% | turnover 242%/wk | halves -0.27 / -0.41
+         holdings that delisted during the week: 0
+      long-only top quintile (tradable)
+         0.1%/side: Sharpe +0.31 (95% CI -0.45 to +1.07) | return -57% (-12%/yr) | max DD -98% | turnover 110%/wk | halves +0.85 / -0.46 | beats 6% of random rankings
+         no costs:  Sharpe +0.38 (95% CI -0.38 to +1.13) | return -36% (-7%/yr) | max DD -98% | turnover 110%/wk | halves +0.90 / -0.38
+         holdings that delisted during the week: 0
+   LOOKBACK 28 DAYS (skipping the latest day)
+      long/short Q5-Q1 (theoretical: spot can't short)
+         0.1%/side: Sharpe -0.07 (95% CI -0.83 to +0.69) | return -67% (-15%/yr) | max DD -84% | turnover 182%/wk | halves +0.17 / -0.45 | beats 88% of random rankings
+         no costs:  Sharpe +0.12 (95% CI -0.64 to +0.88) | return -38% (-7%/yr) | max DD -73% | turnover 182%/wk | halves +0.33 / -0.22
+         holdings that delisted during the week: 0
+      long-only top quintile (tradable)
+         0.1%/side: Sharpe +0.39 (95% CI -0.37 to +1.15) | return -32% (-6%/yr) | max DD -97% | turnover 81%/wk | halves +0.91 / -0.39 | beats 26% of random rankings
+         no costs:  Sharpe +0.43 (95% CI -0.32 to +1.19) | return -10% (-2%/yr) | max DD -96% | turnover 81%/wk | halves +0.95 / -0.33
+         holdings that delisted during the week: 0
+   BENCHMARKS
+      equal-weight liquid universe
+         0.1%/side: Sharpe +0.55 (95% CI -0.21 to +1.30) | return +83% (+9%/yr) | max DD -94% | turnover 14%/wk | halves +1.00 / -0.06
+         no costs:  Sharpe +0.55 (95% CI -0.21 to +1.31) | return +92% (+10%/yr) | max DD -93% | turnover 14%/wk | halves +1.01 / -0.05
+      buy-and-hold BTC
+         0.1%/side: Sharpe +0.85 (95% CI +0.09 to +1.61) | return +769% (+38%/yr) | max DD -77% | halves +0.89 / +0.84
+   random-ranking control, long/short Q5-Q1, 0.1%/side (300 runs): Sharpe median -0.51, middle 90% -1.25 to +0.10
+   random-ranking control, long-only top quintile, 0.1%/side (300 runs): Sharpe median +0.44, middle 90% +0.30 to +0.60
+
+SURVIVORSHIP BIAS: Sharpe with 0.1%/side costs, full universe -> survivors only (CAGR in brackets)
+   long/short Q5-Q1, L=7                    -0.52 -> -0.58  (-30%/yr -> -34%/yr)
+   long-only top quintile, L=7              +0.12 -> +0.23  (-24%/yr -> -18%/yr)
+   long/short Q5-Q1, L=14                   -0.43 -> -0.54  (-27%/yr -> -35%/yr)
+   long-only top quintile, L=14             +0.19 -> +0.31  (-19%/yr -> -12%/yr)
+   long/short Q5-Q1, L=28                   -0.09 -> -0.07  (-15%/yr -> -15%/yr)
+   long-only top quintile, L=28             +0.23 -> +0.39  (-16%/yr -> -6%/yr)
+   equal-weight liquid universe             +0.45 -> +0.55  (+1%/yr -> +9%/yr)
+   buy-and-hold BTC                         +0.85 -> +0.85  (+38%/yr -> +38%/yr)
