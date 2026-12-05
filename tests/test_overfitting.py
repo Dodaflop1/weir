@@ -118,6 +118,88 @@ class KnownDistributions(unittest.TestCase):
         self.assertEqual(round(sr0, 4), 0.1132)
         self.assertEqual(round(ov._psr(2.5 / math.sqrt(250), sr0, 1250, -3.0, 10.0), 4), 0.9004)
 
+    def test_dsr_known_answer_through_the_public_function(self):
+        # Recomputed here from the formulas of §4.2, independently of the module,
+        # with duplicate and flat columns that must not count.
+        rng = np.random.default_rng(17)
+        T = 400
+        base = rng.standard_normal((T, 7)) * 0.01 + rng.normal(0.0005, 0.0005, 7)
+        R = np.column_stack([base, base[:, [2, 2, 5]], np.zeros(T), np.full(T, 0.001)])
+        df = pd.DataFrame(R, columns=[f"c{i}" for i in range(R.shape[1])])
+        d = deflated_sharpe(df, draws=3000, seed=4)
+
+        sr = [float(np.mean(base[:, j]) / np.std(base[:, j], ddof=1)) for j in range(7)]
+        n = 7
+        mean_sr = sum(sr) / n
+        V = sum((x - mean_sr) ** 2 for x in sr) / (n - 1)
+        g = 0.5772156649015329
+        e_n = (1 - g) * _N.inv_cdf(1 - 1 / n) + g * _N.inv_cdf(1 - 1 / (n * math.e))
+        sr0 = math.sqrt(V) * e_n
+        b = int(np.argmax(sr))
+        r = base[:, b]
+        m = r.mean()
+        m2 = sum((x - m) ** 2 for x in r) / T
+        skew = sum((x - m) ** 3 for x in r) / T / m2 ** 1.5
+        kurt = sum((x - m) ** 4 for x in r) / T / m2 ** 2
+
+        def psr(star, scale=1.0):
+            den = (1 - skew * sr[b] + (kurt - 1) / 4 * sr[b] ** 2) * scale
+            return _N.cdf((sr[b] - star) * math.sqrt(T - 1) / math.sqrt(den))
+
+        self.assertEqual(d["n"], 7)
+        self.assertEqual(d["best"], f"c{b}")
+        self.assertAlmostEqual(d["V"], V, delta=1e-12 * V)
+        self.assertAlmostEqual(d["sr0"], sr0, delta=1e-10 * sr0)
+        self.assertAlmostEqual(d["dsr"], psr(sr0), places=10)
+        self.assertAlmostEqual(d["dsr_eff"], psr(d["expected_max"]), places=10)
+        self.assertEqual(d["p_max"], (1 + int(np.sum(d["draws"] >= sr[b]))) / (3000 + 1))
+        self.assertEqual(d["dsr_serial"], d["dsr"])  # block=1: no correction
+
+        # block > 1 changes the draws and dsr_serial, never the published dsr.
+        z = (r - r.mean()) / r.std(ddof=1)
+        sums = [float(np.sum(z[a:a + 10])) for a in range(0, T, 10)]
+        lrv = sum(x * x for x in sums) / (T - 1)
+        d10 = deflated_sharpe(df, draws=3000, seed=4, block=10)
+        self.assertEqual(d10["dsr"], d["dsr"])
+        self.assertAlmostEqual(d10["dsr_serial"], psr(sr0, lrv), places=10)
+        self.assertAlmostEqual(d10["dsr_eff"], psr(d10["expected_max"]), places=10)
+
+    def test_p_max_counts_the_observed_statistic(self):
+        # (1 + #{M_b >= best}) / (B + 1): never 0, even when no draw reaches the best.
+        X = np.random.default_rng(3).standard_normal((300, 10)) * 0.01
+        X[:, 4] += 0.01
+        d = deflated_sharpe(X, draws=250)
+        self.assertEqual(d["p_max"], 1 / 251)
+
+    def test_too_few_periods_are_refused(self):
+        X = np.random.default_rng(0).standard_normal((29, 3))
+        with self.assertRaisesRegex(ValueError, "at least 30"):
+            deflated_sharpe(X)
+        with self.assertRaisesRegex(ValueError, "at least 30"):
+            effective_trials(X)
+        deflated_sharpe(X[:30][:, :2].repeat(2, axis=0)[:30], draws=100)
+
+    def test_multiplier_scale_is_exact(self):
+        # The draws are g @ Z / sqrt(T (T - 1)), with g the generator's first chunk.
+        R = np.random.default_rng(12).standard_normal((400, 5)) * 0.01
+        T = len(R)
+        Y = next(ov._multiplier_sums(R, draws=200, block=1, seed=9)).astype(np.float64)
+        g = np.random.default_rng(9).standard_normal((200, T), dtype=np.float32).astype(np.float64)
+        Z = (R - R.mean(axis=0)) / R.std(axis=0, ddof=1) / math.sqrt(T * (T - 1))
+        np.testing.assert_allclose(Y, g @ Z, rtol=1e-4, atol=1e-6)  # a sqrt(T * T) would be off by 0.125%
+
+    def test_effective_trials_on_known_structures(self):
+        # Measured medians over 20 seeds (design 0017 §12): about 80 for 100
+        # independent settings, 81 equicorrelated, 12 for 10 clusters of 10.
+        meds = {}
+        for structure in ("independent", "equicorrelated", "blocks"):
+            vals = [effective_trials(no_edge(np.random.default_rng(seed), structure, 1000, 100), draws=2000)["n_eff"]
+                    for seed in range(8)]
+            meds[structure] = float(np.median(vals))
+        self.assertTrue(55 <= meds["independent"] <= 100, meds)
+        self.assertTrue(55 <= meds["equicorrelated"] <= 100, meds)
+        self.assertTrue(7 <= meds["blocks"] <= 25, meds)
+
     def test_multiplier_covariance_is_correlation_over_T(self):
         rng = np.random.default_rng(11)
         T = 400
@@ -235,6 +317,9 @@ class ProbabilityOfOverfitting(unittest.TestCase):
             self.assertEqual(got["pbo"], float(np.mean(logits <= 0)))
             self.assertEqual(got["splits"], math.comb(S, S // 2))
             self.assertEqual(got["p_oos_loss"], float(np.mean(ob < 0)))
+            slope = float(np.sum((ib - ib.mean()) * (ob - ob.mean())) / np.sum((ib - ib.mean()) ** 2))
+            self.assertAlmostEqual(got["degradation"]["slope"], slope, places=9)
+            self.assertAlmostEqual(got["degradation"]["intercept"], float(ob.mean() - slope * ib.mean()), places=9)
 
     def test_default_has_all_12870_splits(self):
         X = np.random.default_rng(0).standard_normal((320, 10))
@@ -281,13 +366,14 @@ class ProbabilityOfOverfitting(unittest.TestCase):
 
 def calibrate(structure, *, T, N, reps, draws, phi=0.0, block=1, seed=0):
     rng = np.random.default_rng(seed)
-    dsr = dsr_eff = pmax = 0
+    dsr = dsr_eff = dsr_serial = pmax = 0
     for k in range(reps):
         d = deflated_sharpe(no_edge(rng, structure, T, N, phi), draws=draws, block=block, seed=k)
         dsr += d["dsr"] > 0.95
         dsr_eff += d["dsr_eff"] > 0.95
+        dsr_serial += d["dsr_serial"] > 0.95
         pmax += d["p_max"] < 0.05
-    return dsr / reps, dsr_eff / reps, pmax / reps
+    return dsr / reps, dsr_eff / reps, dsr_serial / reps, pmax / reps
 
 
 class Calibration(unittest.TestCase):
@@ -299,13 +385,15 @@ class Calibration(unittest.TestCase):
         T, N, REPS, DRAWS = 400, 40, 300, 500
 
     def check(self, structure, phi=0.0, block=1, seed=0):
-        dsr, dsr_eff, pmax = calibrate(structure, T=self.T, N=self.N, reps=self.REPS, draws=self.DRAWS,
-                                       phi=phi, block=block, seed=seed)
+        dsr, dsr_eff, dsr_serial, pmax = calibrate(structure, T=self.T, N=self.N, reps=self.REPS,
+                                                   draws=self.DRAWS, phi=phi, block=block, seed=seed)
         tol = binomial_tolerance(0.05, self.REPS)
         if SLOW:
             print(f"\n  {structure}, phi={phi}, block={block}, {self.REPS} reps: DSR>0.95 {dsr:.3f}, "
-                  f"dsr_eff>0.95 {dsr_eff:.3f}, p_max<0.05 {pmax:.3f} (tolerance ±{tol:.3f})", end="")
+                  f"dsr_eff>0.95 {dsr_eff:.3f}, dsr_serial>0.95 {dsr_serial:.3f}, p_max<0.05 {pmax:.3f} "
+                  f"(tolerance ±{tol:.3f})", end="")
         self.assertLessEqual(dsr, 0.05 + tol)
+        self.assertLessEqual(dsr_serial, 0.05 + tol)
         self.assertLess(abs(pmax - 0.05), tol)
 
     def test_independent(self):
@@ -329,7 +417,7 @@ class Calibration(unittest.TestCase):
     def test_block_one_on_ar1_over_rejects(self):
         # Why block= exists: i.i.d. multipliers on autocorrelated returns
         # understate the null's spread.
-        _, _, pmax = calibrate("independent", T=self.T, N=self.N, reps=150, draws=self.DRAWS, phi=0.2, seed=8)
+        _, _, _, pmax = calibrate("independent", T=self.T, N=self.N, reps=150, draws=self.DRAWS, phi=0.2, seed=8)
         self.assertGreater(pmax, 0.08)
 
     def test_walk_forward_interval_excludes_zero_at_the_stated_rate(self):
@@ -447,8 +535,18 @@ class WalkForward(unittest.TestCase):
         pick = int(row["pick"][1:])
         self.assertEqual(row["test_rank"], int(np.sum(sr > sr[pick])) + 1)
         self.assertAlmostEqual(row["test_sharpe"], float(sr[pick]), places=10)
+        oos = w["returns"].to_numpy()
+        self.assertAlmostEqual(w["stats"]["sharpe"], oos.mean() / oos.std(ddof=1) * math.sqrt(365), places=6)
+        self.assertNotAlmostEqual(walk_forward(df, train=100, test=50, periods=252)["stats"]["sharpe"],
+                                  w["stats"]["sharpe"], places=3)
         self.assertEqual(w["stats"]["trades"], 0)
         self.assertGreaterEqual(w["picks"], 1)
+
+    def test_duration_and_number_mixed_are_refused(self):
+        df = frame(np.random.default_rng(0).standard_normal((200, 3)) * 0.01)
+        for kw in ({"train": "100D", "test": 30}, {"train": 100, "test": "30D"}):
+            with self.assertRaisesRegex(ValueError, "both as durations"):
+                walk_forward(df, **kw)
 
     def test_select_function(self):
         R = np.random.default_rng(8).standard_normal((100, 4)) * 0.01

@@ -105,7 +105,9 @@ def _moments(R) -> tuple[np.ndarray, np.ndarray]:
     for a in range(0, T, step):
         d = R[a:a + step] - mean
         ss += np.einsum("ij,ij->j", d, d)
-    return mean, np.sqrt(ss / (T - 1)) if T > 1 else np.zeros(N)
+    sd = np.sqrt(ss / (T - 1)) if T > 1 else np.zeros(N)
+    sd[sd <= 1e-12 * np.abs(mean)] = 0.0  # a constant column's rounding noise is not variance
+    return mean, sd
 
 
 def _distinct(R, sd=None) -> np.ndarray:
@@ -248,6 +250,15 @@ def _solve_n_eff(target: float, sd_sr: float, n: int) -> float:
     return math.sqrt(lo * hi)
 
 
+MIN_PERIODS = 30
+
+
+def _check_length(T: int) -> None:
+    if T < MIN_PERIODS:
+        raise ValueError(f"{T} periods are too few: deflated_sharpe and effective_trials need at least "
+                         f"{MIN_PERIODS} (the Sharpe ratios' moments would be noise)")
+
+
 def effective_trials(returns, *, draws: int = 10_000, block: int = 1, seed: int = 0) -> dict:
     """The effective number of independent trials (design 0017 D8).
 
@@ -259,10 +270,18 @@ def effective_trials(returns, *, draws: int = 10_000, block: int = 1, seed: int 
     ``seed``: deterministic). ``block`` > 1 keeps serial dependence within
     blocks of that many periods.
 
+    N_eff reads low and moves a lot: e(N) grows slowly, so a 1% change in
+    the expected maximum moves N_eff by about 7% at N = 100. On 100
+    independent settings with no edge its median is about 80 (e(N)
+    overstates the exact expected maximum by 0.9%, and the sample V runs
+    about 5% above the null's), with a quartile range of about 70 to 96;
+    on 10 clusters of 10 nearly identical settings, about 12 (design 0017 §12).
+
     Returns ``n_eff``, ``n`` (distinct non-flat settings), ``expected_max``
     (per-period Sharpe) and ``draws`` (the null's maxima, one per draw).
     """
     X, _, cols, mom = _prepare(returns)
+    _check_length(X.shape[0])
     if len(cols) == 0:
         raise ValueError("every setting is flat: no Sharpe ratio to compare")
     M = _null_maxima(X, draws=draws, block=block, seed=seed, moments=mom)
@@ -290,19 +309,23 @@ def deflated_sharpe(returns, *, draws: int = 10_000, block: int = 1, seed: int =
       settings, none having an edge, reaches the observed best (White's 2000
       reality check, Gaussian-multiplier form). Reads at its stated rate.
 
-    Also: ``sr0``, ``n``, ``n_eff``, ``expected_max``, ``best`` (the column
+    Also: ``dsr_serial`` (below), ``sr0``, ``n``, ``n_eff``, ``expected_max``, ``best`` (the column
     label; ties go to the first in the table), ``sharpe_best`` (per period),
     ``skew``, ``kurtosis`` (not excess), ``T``, ``V`` and ``draws``.
 
-    ``block`` (default 1: i.i.d. periods, the published formula) is for
-    serially dependent returns: the multipliers are drawn per block of that
-    many periods, and PSR's variance is multiplied by the best setting's
-    long-run variance ratio estimated from the same blocks (Lo 2002), so
-    both read the dependence the same way. Without it, DSR over-rejects on
-    autocorrelated, highly correlated settings (design 0017 §7.1, as built).
+    ``block`` (default 1: i.i.d. periods) is for serially dependent returns:
+    the multipliers are drawn per block of that many periods, so ``p_max``,
+    ``n_eff`` and ``dsr_eff``'s benchmark read the dependence. ``dsr`` and
+    ``dsr_eff`` stay the published PSR, which assumes i.i.d. periods.
+    ``dsr_serial`` is ``dsr`` with PSR's variance multiplied by the best
+    setting's long-run variance ratio, estimated from the same blocks (Lo
+    2002); it equals ``dsr`` at ``block=1`` (design 0017 §12).
+
+    Needs at least 30 periods: below that, the moments PSR reads are noise.
     """
     X, labels, cols, mom = _prepare(returns)
     T = X.shape[0]
+    _check_length(T)
     if len(cols) == 0:
         raise ValueError("every setting is flat: no Sharpe ratio to compare")
     sr = _sharpe(X, mom)
@@ -314,10 +337,10 @@ def deflated_sharpe(returns, *, draws: int = 10_000, block: int = 1, seed: int =
     sr0 = math.sqrt(V) * _expected_max(n)
     M = _null_maxima(X, draws=draws, block=block, seed=seed, moments=mom)
     em = float(M.mean())
-    lrv = _lrv_ratio(X[:, i], block)
     return {
-        "dsr": _psr(best, sr0, T, skew, kurt, lrv), "sr0": sr0, "n": int(n),
-        "n_eff": _solve_n_eff(em, math.sqrt(V), n), "dsr_eff": _psr(best, em, T, skew, kurt, lrv),
+        "dsr": _psr(best, sr0, T, skew, kurt), "sr0": sr0, "n": int(n),
+        "n_eff": _solve_n_eff(em, math.sqrt(V), n), "dsr_eff": _psr(best, em, T, skew, kurt),
+        "dsr_serial": _psr(best, sr0, T, skew, kurt, _lrv_ratio(X[:, i], block)),
         "expected_max": em, "p_max": float((1 + np.count_nonzero(M >= best)) / (len(M) + 1)),
         "best": labels[int(cols[i])], "sharpe_best": best, "skew": skew, "kurtosis": kurt,
         "T": int(T), "V": V, "draws": M,
@@ -485,6 +508,9 @@ def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe"
     if T == 0:
         raise ValueError("no periods")
     timed = _is_duration(train) or _is_duration(test)
+    if timed and not (_is_duration(train) and _is_duration(test)):
+        raise ValueError(f"train={train!r} and test={test!r}: give both as durations (\"365D\") "
+                         "or both as numbers of periods, not one of each")
     if timed:
         if not isinstance(index, pd.DatetimeIndex):
             raise ValueError("train= and test= as durations need returns with a DatetimeIndex")
