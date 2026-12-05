@@ -17,6 +17,9 @@
 //!   an error or a stream that runs without panicking, and whose snapshot is
 //!   the bytes it was restored from.
 
+// Not in the published crate, so not bound by its `rust-version` (Cargo.toml).
+#![allow(clippy::incompatible_msrv)]
+
 mod common;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};

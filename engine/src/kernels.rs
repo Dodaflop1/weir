@@ -985,7 +985,7 @@ impl RollExt {
         // the points still in the window, oldest first, in strictly monotonic order
         let mut prev: Option<(i64, f64)> = None;
         for &(i, x) in &self.dq {
-            let ordered = prev.is_none_or(|(pi, px)| pi < i && if self.is_max { px > x } else { px < x });
+            let ordered = prev.map_or(true, |(pi, px)| pi < i && if self.is_max { px > x } else { px < x });
             r.check(ordered && i < t && i > t - 1 - n, "a rolling extreme's deque out of order")?;
             prev = Some((i, x));
         }

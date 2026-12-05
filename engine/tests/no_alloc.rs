@@ -18,6 +18,9 @@
 //! - Snapshots: `snapshot_len` and `snapshot_into` a big-enough buffer
 //!   allocate nothing (`restore` may), for streams and panels.
 
+// Not in the published crate, so not bound by its `rust-version` (Cargo.toml).
+#![allow(clippy::incompatible_msrv)]
+
 mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};

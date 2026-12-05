@@ -13,6 +13,7 @@
 | `engine/src/kernels.rs` | Rust kernels, mirroring `engine_py.py` operation for operation (private, like every module below) |
 | `engine/src/ir.rs` | IR parser |
 | `engine/src/batch.rs`, `stream.rs` | the column schedule (backtests) and the row schedule (live ticks) |
+| `engine/README.md` | The crate's page on crates.io and docs.rs; its examples run as doctests |
 | `engine-capi/src/lib.rs` | `weir-capi`: the C ABI used by `python/weir/engine_rust.py` (ctypes), over the public API only |
 
 ## Adding an operator
@@ -73,6 +74,15 @@ Publishing to PyPI uses [trusted publishing](https://docs.pypi.org/trusted-publi
 3. **On GitHub**, in *Settings → Environments*, create an environment named `pypi`. Recommended: add yourself as a required reviewer, and under *Deployment branches and tags* allow only tags matching `v*`.
 4. **Turn publishing on**: in *Settings → Secrets and variables → Actions → Variables*, add a repository variable `PYPI_PUBLISH` with the value `true`. Until it exists, the publish job is skipped on every tag; the wheels are still built and tested.
 
+### One-time setup for crates.io (owner)
+
+The Rust crate `weir-signals` (`engine/`) is published from `.github/workflows/crates.yml`, with an API token. Its first release is planned for phase 5 of [design 0006](docs/design/0006-rust-api.md), after snapshots, in lockstep with the PyPI version; until then, keep publishing off. `weir-capi` is never published (`publish = false`).
+
+1. **The token.** On crates.io, under *Account Settings → API Tokens*, create a token with the scopes `publish-new` and `publish-update`, limited to the crate `weir-signals`, expiring in 90 days. Save it in GitHub as the repository secret `CARGO_REGISTRY_TOKEN` (*Settings → Secrets and variables → Actions → Secrets*). It is only read by the publish job, which runs in the `crates-io` environment.
+2. **The token expires after 90 days.** Note the date. Before a release after that, create a new token the same way and replace the secret's value; an expired token makes the publish job fail with a 403, and nothing is published. After the first release, `publish-update` alone is enough. (crates.io also offers trusted publishing, as PyPI does, which needs no token at all; it can only be set up once the crate exists.)
+3. **The environment.** In *Settings → Environments*, create an environment named `crates-io`, add yourself as a required reviewer, and under *Deployment branches and tags* allow only tags matching `v*`.
+4. **Turn publishing on** (phase 5): add a repository variable `CRATES_PUBLISH` with the value `true`. Until it exists, the publish job is skipped on every tag; the package is still built, documented and checked with a dry run on every PR.
+
 ### Each release
 
 1. Set the same version in `pyproject.toml` (`version`), `engine/Cargo.toml` and `engine-capi/Cargo.toml` (`version`), then run `cargo build` at the repository root so `Cargo.lock` picks it up (the build uses `--locked`). Commit, open a PR, merge it to `main` with the `wheels` workflow green.
@@ -85,6 +95,9 @@ Publishing to PyPI uses [trusted publishing](https://docs.pypi.org/trusted-publi
    ```
 
 3. The `wheels` workflow runs on the tag: it builds and tests every wheel and the sdist, checks the tag matches both version fields, then (after your approval, if you set a reviewer) uploads everything to PyPI.
-4. Check the PyPI page, then `pip install weir-signals==0.2.0` in a fresh environment. Optionally create a GitHub release from the tag.
+4. Once `CRATES_PUBLISH` is `true`, the `crates` workflow also runs on the tag: it checks the docs, the tests, the package and the oldest supported Rust, checks the tag matches the version in `engine/Cargo.toml`, then waits for your approval of the `crates-io` environment and runs `cargo publish -p weir-signals`. Approve it once the PyPI upload has succeeded, so the two registries stay in lockstep. If the token has expired (step 2 of the setup above), replace the secret and re-run the failed job.
+5. Check the PyPI page, then `pip install weir-signals==0.2.0` in a fresh environment; check the crates.io page and that [docs.rs](https://docs.rs/weir-signals) built the docs. Optionally create a GitHub release from the tag.
 
-PyPI never accepts the same version twice. If a release is broken, fix it and release the next version.
+Neither PyPI nor crates.io accepts the same version twice. If a release is broken, fix it and release the next version (on crates.io, also `cargo yank` the broken one).
+
+The crate's `rust-version` in `engine/Cargo.toml` is the oldest Rust that builds the library; the `msrv` job in `crates.yml` builds the packaged crate with it on every PR. If a change needs newer Rust, raise `rust-version` (and the line at the end of `engine/README.md`) in the same PR. The package's contents are set by `include` in the same file: `cargo package --list -p weir-signals` shows them.

@@ -347,7 +347,7 @@ impl<'a> Reader<'a> {
     pub fn len(&mut self, item: usize) -> Res<usize> {
         let n = self.usize()?;
         let left = self.bytes.len() - self.pos;
-        self.check(n.checked_mul(item.max(1)).is_some_and(|b| b <= left), "a length longer than the snapshot")?;
+        self.check(n.checked_mul(item.max(1)).map_or(false, |b| b <= left), "a length longer than the snapshot")?;
         Ok(n)
     }
 
@@ -422,7 +422,7 @@ pub(crate) fn open<'a>(bytes: &'a [u8], kind: Kind, fingerprint: u64, time_input
     let mut same = n == time_inputs.len();
     for k in 0..n {
         let i = r.u32()?;
-        same &= time_inputs.get(k).is_some_and(|&t| t as u64 == u64::from(i));
+        same &= time_inputs.get(k).map_or(false, |&t| t as u64 == u64::from(i));
     }
     if !same {
         return Err(SnapshotError::WrongProgram { expected: fingerprint, found: fingerprint });

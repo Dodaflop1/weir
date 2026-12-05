@@ -2,6 +2,8 @@
 //! random files give a `LoadError`, and any file that does load runs without
 //! panicking. Deterministic and dependency-free, so it runs on every
 //! `cargo test`; the `cargo fuzz` targets in `engine/fuzz/` search further.
+// Not in the published crate, so not bound by its `rust-version` (Cargo.toml).
+#![allow(clippy::incompatible_msrv)]
 
 mod common;
 
