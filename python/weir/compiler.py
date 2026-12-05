@@ -676,11 +676,16 @@ class Signal:
             self._programs[key] = engine.RustProgram(self.ir, text) if engine else engine_py.PyProgram(self.ir, text)
         return self._programs[key]
 
-    def program_text(self) -> str:
+    def program_text(self) -> str | None:
         """The program as both engines load it: :meth:`saved_ir` (what
         ``save`` writes, so a snapshot's fingerprint is the one
         ``Program::load`` gives the saved file in Rust), or, for a program
-        that can't be saved (calendar fields, portfolios), the engine's IR text."""
+        that can't be saved (calendar fields, portfolios), the engine's IR text.
+        None for a broker with two exit slots (design 0016, phase 1): it has no
+        IR text until phase 2, so it runs on the Python engine and can't be
+        snapshotted (its fingerprint, from that text, refuses)."""
+        if self.ir.two_exits:
+            return None
         try:
             return self.saved_ir()
         except WeirError:

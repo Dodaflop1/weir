@@ -27,6 +27,7 @@ second exit slot, ``exit2_price``, ``exit2_reason``, ``exit2_pnl``.
 """
 
 import functools
+import io
 import json
 import math
 import os
@@ -551,6 +552,12 @@ class Refusals(unittest.TestCase):
         self.assertIn("phase 2 of design 0016", str(e.exception))
         with self.assertRaisesRegex(ValueError, "phase 2 of design 0016"):
             flip_on_close.ir.to_text()
+        # snapshots (LUC-60) fingerprint the program's IR text, which this program doesn't have yet
+        live = flip_on_close.live()
+        for row in Hand.rows:
+            live.update(*row)
+        with self.assertRaisesRegex(ValueError, "phase 2 of design 0016"):
+            live.save_state(io.BytesIO())
 
     def test_which_brokers_have_two_exit_slots(self):
         def make(policy, moc):
