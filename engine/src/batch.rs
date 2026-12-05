@@ -7,6 +7,7 @@
 //! `step` as the row schedule in `stream.rs`, so the two agree bit for bit.
 
 use crate::broker;
+use crate::cs::cs_one;
 use crate::ir::{args_of, Ir, Op};
 use crate::kernels::{binary, select, unary, BinOp, Overflow, UnOp, NAN};
 
@@ -16,12 +17,12 @@ use crate::kernels::{binary, select, unary, BinOp, Overflow, UnOp, NAN};
 /// `tests/test_guarantees.py`, which tests lengths around it.
 pub(crate) const BLOCK: usize = 1024;
 
-const NONE: usize = usize::MAX;
+pub(crate) const NONE: usize = usize::MAX;
 
 /// Which block buffer holds each node's column (`NONE` for inputs, whose
 /// columns are read in place), and how many buffers there are. A buffer is
 /// handed back for reuse once the last consumer of its node has run.
-fn plan(ir: &Ir) -> (Vec<usize>, usize) {
+pub(crate) fn plan(ir: &Ir) -> (Vec<usize>, usize) {
     let n = ir.ops.len();
     let mut slot = vec![NONE; n];
     let mut free: Vec<usize> = Vec::new();
@@ -81,96 +82,21 @@ pub(crate) fn run_blocked(ir: &Ir, inputs: &[&[f64]], t: usize, out: &mut [f64],
             if matches!(ops[i], Op::Input(_) | Op::Slot(_)) {
                 continue; // read in place / filled in by its multi-output node
             }
-            let n_out = match &ops[i] {
-                Op::Scan(s) => s.k,
-                Op::Broker(_) => broker::N_OUT,
-                _ => 1,
-            };
             // Move this node's output buffers out of `bufs`, so the argument
             // columns can be borrowed from it (they are never the same buffer).
-            let mut outs: [Vec<f64>; broker::N_OUT] = Default::default();
-            let mut many: Vec<Vec<f64>> = Vec::new();
-            let mine: &mut [Vec<f64>] = if n_out <= broker::N_OUT { &mut outs[..n_out] } else {
-                many.resize_with(n_out, Vec::new);
-                &mut many
-            };
-            for (j, o) in mine.iter_mut().enumerate() {
-                *o = std::mem::take(&mut bufs[slot[i + j]]);
-            }
-            let col = |j: usize| -> &[f64] {
-                match &ir.ops[j] {
-                    Op::Input(c) => &inputs[*c][start..end],
-                    _ => &bufs[slot[j]][..len],
-                }
-            };
-            match &mut ops[i] {
-                Op::Input(_) | Op::Slot(_) => unreachable!(),
-                Op::Broker(b) => {
-                    // stateful across bars: stepped row by row through the same `step` live uses
-                    let args: Vec<&[f64]> = b.args.iter().map(|&c| col(c)).collect();
-                    let mut row = [0.0f64; broker::N_ARGS];
-                    for r in 0..len {
-                        for (x, c) in row.iter_mut().zip(&args) {
-                            *x = c[r];
-                        }
-                        b.step_with_overflow(&row, &mut overflow, start + r);
-                        for (o, &y) in mine.iter_mut().zip(&b.out) {
-                            o[r] = y;
-                        }
+            let mut mine = take_outputs(&ops[i], i, &slot, &mut bufs);
+            {
+                let col = |j: usize| -> &[f64] {
+                    match &ir.ops[j] {
+                        Op::Input(c) => &inputs[*c][start..end],
+                        _ => &bufs[slot[j]][..len],
                     }
-                }
-                Op::Scan(sc) => {
-                    let caps: Vec<&[f64]> = sc.caps.iter().map(|&c| col(c)).collect();
-                    sc.run(&caps, mine, len, &mut overflow, start);
-                }
-                op => {
-                    let v = &mut mine[0][..len];
-                    match op {
-                        Op::Input(_) | Op::Slot(_) | Op::Scan(_) | Op::Broker(_) => unreachable!(),
-                        Op::Const(c) => v.fill(*c),
-                        Op::Un(u, a) => {
-                            let (u, xs) = (*u, col(*a));
-                            macro_rules! map1 {
-                                ($($var:ident),*) => {
-                                    match u {
-                                        $(UnOp::$var => for (o, &x) in v.iter_mut().zip(xs) { *o = unary(UnOp::$var, x) },)*
-                                        UnOp::Pow(k) => for (o, &x) in v.iter_mut().zip(xs) { *o = unary(UnOp::Pow(k), x) },
-                                    }
-                                };
-                            }
-                            map1!(Neg, Abs, Sign, Log, Exp, Sqrt, Not, IsNan);
-                        }
-                        Op::Bin(bo, a, b2) => {
-                            let (bo, xs, ys) = (*bo, col(*a), col(*b2));
-                            macro_rules! map2 {
-                                ($($var:ident),*) => {
-                                    match bo {
-                                        $(BinOp::$var => for ((o, &x), &y) in v.iter_mut().zip(xs).zip(ys) { *o = binary(BinOp::$var, x, y) },)*
-                                    }
-                                };
-                            }
-                            map2!(Add, Sub, Mul, Div, Min2, Max2, Gt, Ge, Lt, Le, Eq, Ne, And, Or);
-                        }
-                        Op::Where(c, a, b2) => {
-                            let (cs, xs, ys) = (col(*c), col(*a), col(*b2));
-                            for (((o, &c), &x), &y) in v.iter_mut().zip(cs).zip(xs).zip(ys) {
-                                *o = select(c, x, y);
-                            }
-                        }
-                        Op::St(k, a) => k.run(col(*a), v),
-                        Op::Fixed(k, a, b) => {
-                            let xs = col(*a);
-                            let ys = b.map(col);
-                            for (r, (o, &x)) in v.iter_mut().zip(xs).enumerate() {
-                                *o = k.step(x, ys.map_or(NAN, |c| c[r]), &mut overflow, start + r);
-                            }
-                        }
-                        Op::Tw(k, a, ts) => k.run(col(*a), col(*ts), v),
-                    }
-                }
+                };
+                let mut outs: Vec<&mut [f64]> = mine.iter_mut().map(|o| &mut o[..len]).collect();
+                eval_node(&mut ops[i], &col, &mut outs, len, &mut overflow, start);
             }
-            for (j, o) in mine.iter_mut().enumerate() {
-                bufs[slot[i + j]] = std::mem::take(o);
+            for (j, o) in mine.into_iter().enumerate() {
+                bufs[slot[i + j]] = o;
             }
         }
         for (j, &o) in ir.outputs.iter().enumerate() {
@@ -183,4 +109,100 @@ pub(crate) fn run_blocked(ir: &Ir, inputs: &[&[f64]], t: usize, out: &mut [f64],
         start = end;
     }
     overflow
+}
+
+/// How many columns node `op` writes: k for a scan or the broker, else 1.
+pub(crate) fn n_out(op: &Op) -> usize {
+    match op {
+        Op::Scan(s) => s.k,
+        Op::Broker(_) => broker::N_OUT,
+        _ => 1,
+    }
+}
+
+/// Take node `i`'s output buffers out of `bufs` (put them back after).
+pub(crate) fn take_outputs(op: &Op, i: usize, slot: &[usize], bufs: &mut [Vec<f64>]) -> Vec<Vec<f64>> {
+    (0..n_out(op)).map(|j| std::mem::take(&mut bufs[slot[i + j]])).collect()
+}
+
+/// Run one node over `len` rows: `col(j)` is node j's column over the same
+/// rows, and `mine` this node's output columns (one per output). `start` is
+/// the first row's number, for overflow reports. Stateful kernels go through
+/// the very same `step` as the row schedule. Every node but `Input` / `Slot`.
+pub(crate) fn eval_node<'a>(op: &mut Op, col: &impl Fn(usize) -> &'a [f64], mine: &mut [&mut [f64]], len: usize,
+                            overflow: &mut Overflow, start: usize) {
+    match op {
+        Op::Input(_) | Op::Slot(_) => unreachable!(),
+        Op::Broker(b) => {
+            // stateful across bars: stepped row by row through the same `step` live uses
+            let args: Vec<&[f64]> = b.args.iter().map(|&c| col(c)).collect();
+            let mut row = [0.0f64; broker::N_ARGS];
+            for r in 0..len {
+                for (x, c) in row.iter_mut().zip(&args) {
+                    *x = c[r];
+                }
+                b.step_with_overflow(&row, overflow, start + r);
+                for (o, &y) in mine.iter_mut().zip(&b.out) {
+                    o[r] = y;
+                }
+            }
+        }
+        Op::Scan(sc) => {
+            let caps: Vec<&[f64]> = sc.caps.iter().map(|&c| col(c)).collect();
+            sc.run(&caps, mine, len, overflow, start);
+        }
+        op => {
+            let v = &mut mine[0][..len];
+            match op {
+                Op::Input(_) | Op::Slot(_) | Op::Scan(_) | Op::Broker(_) => unreachable!(),
+                Op::Const(c) => v.fill(*c),
+                Op::Un(u, a) => {
+                    let (u, xs) = (*u, col(*a));
+                    macro_rules! map1 {
+                        ($($var:ident),*) => {
+                            match u {
+                                $(UnOp::$var => for (o, &x) in v.iter_mut().zip(xs) { *o = unary(UnOp::$var, x) },)*
+                                UnOp::Pow(k) => for (o, &x) in v.iter_mut().zip(xs) { *o = unary(UnOp::Pow(k), x) },
+                            }
+                        };
+                    }
+                    map1!(Neg, Abs, Sign, Log, Exp, Sqrt, Not, IsNan);
+                }
+                Op::Bin(bo, a, b2) => {
+                    let (bo, xs, ys) = (*bo, col(*a), col(*b2));
+                    macro_rules! map2 {
+                        ($($var:ident),*) => {
+                            match bo {
+                                $(BinOp::$var => for ((o, &x), &y) in v.iter_mut().zip(xs).zip(ys) { *o = binary(BinOp::$var, x, y) },)*
+                            }
+                        };
+                    }
+                    map2!(Add, Sub, Mul, Div, Min2, Max2, Gt, Ge, Lt, Le, Eq, Ne, And, Or);
+                }
+                Op::Where(c, a, b2) => {
+                    let (cs, xs, ys) = (col(*c), col(*a), col(*b2));
+                    for (((o, &c), &x), &y) in v.iter_mut().zip(cs).zip(xs).zip(ys) {
+                        *o = select(c, x, y);
+                    }
+                }
+                Op::St(k, a) => k.run(col(*a), v),
+                Op::Fixed(k, a, b) => {
+                    let xs = col(*a);
+                    let ys = b.map(col);
+                    for (r, (o, &x)) in v.iter_mut().zip(xs).enumerate() {
+                        *o = k.step(x, ys.map_or(NAN, |c| c[r]), overflow, start + r);
+                    }
+                }
+                Op::Tw(k, a, ts) => k.run(col(*a), col(*ts), v),
+                Op::Cs(c) => {
+                    // one instrument: a cross-section of one lane, always present
+                    let (op, xs) = (c.op, col(c.x));
+                    let (by, among) = (c.by.map(col), c.among.map(col));
+                    for (r, (o, &x)) in v.iter_mut().zip(xs).enumerate() {
+                        *o = cs_one(op, x, by.map(|b| b[r]), among.map(|a| a[r]));
+                    }
+                }
+            }
+        }
+    }
 }

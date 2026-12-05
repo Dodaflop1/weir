@@ -319,12 +319,13 @@ silently disagree, e.g. with an older tz database (design 0006, D3).
 Compute the field before the signal and pass it in as an ordinary input
 (`is_open: Bool`, `hour_of_day: Ratio`), or run the signal from Python."""
 
-EXPLANATIONS["W0502"] = """A cross-sectional (panel) signal can't be saved for the Rust engine yet.
+EXPLANATIONS["W0502"] = """No longer raised: cross-sectional (panel) signals save like any other.
 
-Signals that compare instruments (`cs_rank`, `cs_demean`, ... and `Category`
-inputs for `by=`) run on the Python reference engine only: the Rust engine
-gets them in phase 3 of design 0004. `save()` refuses them rather than write a
-file that nothing can load."""
+Before phase 3 of design 0004, `save()` refused signals that compare
+instruments (`cs_rank`, `cs_demean`, ... and `Category` inputs for `by=`),
+because only the Python engine ran them. The Rust engine runs them now
+(`Program::backtest_panel` and `PanelStream` in `weir-signals`), so they save
+as IR 7 with IR 6's `lanes 1` line."""
 
 EXPLANATIONS["W0901"] = """Runtime warning: probably survivor-only data.
 

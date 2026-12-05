@@ -30,10 +30,15 @@ class _TickError(ctypes.Structure):
     """``WeirTickError`` in ``engine-capi/src/lib.rs``: why the engine rejected a tick."""
     _fields_ = [("kind", ctypes.c_uint32), ("input", ctypes.c_size_t), ("row", ctypes.c_int64),
                 ("expected", ctypes.c_size_t), ("got_count", ctypes.c_size_t),
-                ("last", ctypes.c_double), ("got", ctypes.c_double)]
+                ("last", ctypes.c_double), ("got", ctypes.c_double), ("lane", ctypes.c_int64)]
+
+
+class _PanelOverflow(ctypes.Structure):
+    _fields_ = [("count", ctypes.c_uint64), ("first_row", ctypes.c_size_t), ("first_lane", ctypes.c_size_t)]
 
 
 _TIME_WENT_BACK, _TIME_IS_NAN = 4, 5
+_bptr = ctypes.POINTER(ctypes.c_uint8)
 
 
 def _load():
@@ -78,6 +83,23 @@ def _load():
     lib.weir_program_outputs.restype = ctypes.c_size_t
     lib.weir_stream_update_into.argtypes = [ctypes.c_void_p, _dptr, ctypes.c_size_t, _dptr, ctypes.c_size_t]
     lib.weir_stream_update_into.restype = ctypes.c_int
+    # panels (design 0004): lane-major arrays
+    lib.weir_panel_batch.argtypes = [ctypes.c_void_p, ctypes.POINTER(_dptr), ctypes.c_size_t, _bptr, ctypes.c_size_t,
+                                     ctypes.c_size_t, _dptr, ctypes.c_char_p, ctypes.c_size_t,
+                                     ctypes.POINTER(_PanelOverflow)]
+    lib.weir_panel_batch.restype = ctypes.c_int
+    lib.weir_panel_stream_new.argtypes = [ctypes.c_void_p]
+    lib.weir_panel_stream_new.restype = ctypes.c_void_p
+    lib.weir_panel_stream_free.argtypes = [ctypes.c_void_p]
+    lib.weir_panel_stream_free.restype = None
+    lib.weir_stream_update_panel.argtypes = [ctypes.c_void_p, _dptr, ctypes.c_size_t, _bptr, ctypes.c_size_t, _dptr,
+                                             ctypes.c_size_t]
+    lib.weir_stream_update_panel.restype = ctypes.c_int
+    lib.weir_panel_stream_last_error.argtypes = [ctypes.c_void_p, ctypes.POINTER(_TickError), ctypes.c_char_p,
+                                                 ctypes.c_size_t]
+    lib.weir_panel_stream_last_error.restype = ctypes.c_int
+    lib.weir_panel_stream_overflowed.argtypes = [ctypes.c_void_p]
+    lib.weir_panel_stream_overflowed.restype = ctypes.c_uint64
     _lib = lib
     return lib
 
@@ -134,8 +156,33 @@ class RustProgram:
             warn_overflow(overflow.count, overflow.first_row)
         return out
 
+    def batch_panel(self, columns, presence, rows=None) -> np.ndarray:
+        """Column schedule over a panel (design 0004), as ``PyProgram.batch_panel``:
+        ``columns`` are (T, N) grids, one per input, ``presence`` the (T, N)
+        mask, ``rows`` (T, N), if given, the long row of each cell for the
+        overflow warning. Returns (n_outputs, T, N)."""
+        presence = np.asarray(presence, dtype=bool)
+        T, N = presence.shape
+        # the engine takes lane-major arrays: lane l's rows are contiguous
+        cols, ptrs = _col_ptrs([np.asarray(c, dtype=np.float64).T for c in columns])
+        mask = np.ascontiguousarray(presence.T, dtype=np.uint8)
+        out = np.empty((self.n_out, N, T), dtype=np.float64)
+        err = ctypes.create_string_buffer(512)
+        overflow = _PanelOverflow()
+        rc = self._lib.weir_panel_batch(self._h, ptrs, len(cols), mask.ctypes.data_as(_bptr), N, T,
+                                        out.ctypes.data_as(_dptr), err, len(err), ctypes.byref(overflow))
+        if rc != 0:
+            raise RuntimeError(f"engine error: {err.value.decode()}")
+        if self._ticked and overflow.count:
+            r, lane = overflow.first_row, overflow.first_lane
+            warn_overflow(overflow.count, int(rows[r, lane]) if rows is not None else r)
+        return out.transpose(0, 2, 1)
+
     def stream(self) -> "RustStream":
         return RustStream(self)
+
+    def panel_stream(self) -> "RustPanelStream":
+        return RustPanelStream(self)
 
 
 class RustStream:
@@ -199,4 +246,42 @@ class RustStream:
         out = np.empty((self._n_out, T), dtype=np.float64)
         if self._lib.weir_stream_feed(self._h, ptrs, len(cols), T, out.ctypes.data_as(_dptr)) != 0:
             raise self._error("feeding ticks")
+        return out
+
+
+class RustPanelStream:
+    """A live panel (design 0004): one cross-section per ``update``."""
+
+    def __init__(self, program: RustProgram):
+        self._program = program  # keep the program alive
+        self._lib = program._lib
+        self._h = self._lib.weir_panel_stream_new(program._h)
+        self._n = len(program.ir.inputs)
+        self._n_out = program.n_out
+
+    def __del__(self):
+        h = getattr(self, "_h", None)
+        if h:
+            self._lib.weir_panel_stream_free(h)
+            self._h = None
+
+    @property
+    def overflowed(self) -> int:
+        return self._lib.weir_panel_stream_overflowed(self._h)
+
+    def update(self, values, presence) -> np.ndarray:
+        """``values`` (N, inputs), ``presence`` (N,) -> outputs (N, n_outputs), NaN where absent.
+        More lanes than before adds lanes with fresh state."""
+        presence = np.ascontiguousarray(presence, dtype=np.uint8)
+        N = len(presence)
+        vals = np.ascontiguousarray(values, dtype=np.float64).reshape(N * self._n)
+        out = np.empty((N, self._n_out), dtype=np.float64)
+        rc = self._lib.weir_stream_update_panel(self._h, vals.ctypes.data_as(_dptr), vals.size,
+                                                presence.ctypes.data_as(_bptr), N, out.ctypes.data_as(_dptr), out.size)
+        if rc != 0:
+            detail = _TickError()
+            msg = ctypes.create_string_buffer(512)
+            if self._lib.weir_panel_stream_last_error(self._h, ctypes.byref(detail), msg, len(msg)):
+                raise ValueError(f"engine rejected the cross-section: {msg.value.decode()}")
+            raise RuntimeError("engine error while updating a panel")
         return out

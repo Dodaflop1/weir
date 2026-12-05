@@ -1,0 +1,272 @@
+//! Cross-sectional ops (design 0004): one row of a `cs_*` node over N lanes.
+//!
+//! This mirrors `cs_row` / `_cs_group` in `python/weir/engine_py.py`
+//! operation for operation, so the two engines give the same bits:
+//!
+//! - A lane is in the cross-section if it is present, its value is not NaN,
+//!   its group (`by`) is not NaN and its filter (`among`) is neither NaN nor
+//!   zero. Every other lane gets NaN.
+//! - Groups are the distinct `by` values (`-0.0` and `0.0` are one group).
+//! - Sums run over a group's members **in lane order**, with the same
+//!   Neumaier compensation as the windows.
+//! - Ranks and `cs_top` / `cs_bottom` sort `(value, lane)` pairs, so ties are
+//!   deterministic; ranks average over ties (pandas `method="average"`).
+//! - `cs_zscore` is the two-pass sample z-score (`ddof`), NaN for fewer than
+//!   `ddof + 1` members or when every member is exactly equal.
+//!
+//! The functions never allocate: the caller passes a scratch slice of at
+//! least N lane indices.
+
+use std::cmp::Ordering;
+
+use crate::kernels::{Neumaier, NAN};
+
+/// Which cross-sectional op, with its parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CsOp {
+    Rank { pct: bool },
+    Mean,
+    Demean,
+    Zscore { ddof: usize },
+    Count,
+    Sum,
+    Top(usize),
+    Bottom(usize),
+}
+
+/// A `cs_*` node: the op, its value argument, and its optional group and
+/// filter arguments (an empty slot in the IR is a constant NaN, read here as
+/// `None`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Cs {
+    pub op: CsOp,
+    pub x: usize,
+    pub by: Option<usize>,
+    pub among: Option<usize>,
+    /// The three argument nodes as written, empty slots included.
+    pub args: [usize; 3],
+}
+
+/// Bugs the unit tests plant in the panel kernels to check that the tests
+/// catch them (design 0004, §5). Outside `cfg(test)` nothing is ever planted
+/// and every check compiles to `false`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum Bug {
+    /// An absent lane steps its per-lane kernels with NaN inputs.
+    AbsentStepsNan,
+    /// A cross-sectional sum adds the members smallest first, not in lane order.
+    ValueOrderSum,
+    /// `cs_rank` ranks ties one after another by value instead of averaging them.
+    TiesByValue,
+    /// `cs_count` counts absent lanes (with whatever value they held last).
+    AbsentCounted,
+    /// A lane added to a live panel copies lane 0's state instead of starting fresh.
+    StaleNewLane,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PLANTED: std::cell::Cell<Option<Bug>> = const { std::cell::Cell::new(None) };
+}
+
+/// Plant `bug` on this thread (`None` reverts).
+#[cfg(test)]
+pub(crate) fn plant(bug: Option<Bug>) {
+    PLANTED.with(|p| p.set(bug));
+}
+
+/// Whether `bug` is planted on this thread. Always false outside the unit tests.
+#[inline(always)]
+pub(crate) fn planted(bug: Bug) -> bool {
+    #[cfg(test)]
+    {
+        PLANTED.with(|p| p.get() == Some(bug))
+    }
+    #[cfg(not(test))]
+    {
+        let _ = bug;
+        false
+    }
+}
+
+/// `a` before `b` for non-NaN values, the way Python orders them: `-0.0` and
+/// `0.0` are equal.
+#[inline]
+fn cmp_values(a: f64, b: f64) -> Ordering {
+    a.partial_cmp(&b).unwrap_or(Ordering::Equal)
+}
+
+/// One row of a cs op over N lanes: `x`, `by`, `among` and `present` hold one
+/// value per lane (`by` / `among` are `None` when not given) and `out` gets
+/// one value per lane. `members` is scratch space for at least N indices.
+pub(crate) fn cs_row(
+    op: CsOp,
+    x: &[f64],
+    by: Option<&[f64]>,
+    among: Option<&[f64]>,
+    present: &[bool],
+    out: &mut [f64],
+    members: &mut [usize],
+) {
+    let n = x.len();
+    debug_assert!(present.len() == n && out.len() == n && members.len() >= n);
+    out.fill(NAN);
+    let count_absent = op == CsOp::Count && planted(Bug::AbsentCounted);
+    let mut m = 0;
+    for j in 0..n {
+        if (!present[j] && !count_absent) || x[j].is_nan() {
+            continue;
+        }
+        if let Some(a) = among {
+            if a[j].is_nan() || a[j] == 0.0 {
+                continue;
+            }
+        }
+        if let Some(b) = by {
+            if b[j].is_nan() {
+                continue;
+            }
+        }
+        members[m] = j;
+        m += 1;
+    }
+    if m == 0 {
+        return; // an empty cross-section: NaN everywhere
+    }
+    let members = &mut members[..m];
+    match by {
+        None => group(op, x, members, out),
+        Some(b) => {
+            // group members by key, keeping lane order inside each group
+            members.sort_unstable_by(|&i, &j| cmp_values(b[i], b[j]).then(i.cmp(&j)));
+            let mut start = 0;
+            while start < m {
+                let key = b[members[start]];
+                let mut end = start + 1;
+                while end < m && b[members[end]] == key {
+                    end += 1;
+                }
+                group(op, x, &mut members[start..end], out);
+                start = end;
+            }
+        }
+    }
+}
+
+/// Neumaier sum of `x` over `lanes`, in lane order.
+fn lane_sum(x: &[f64], lanes: &mut [usize]) -> f64 {
+    if planted(Bug::ValueOrderSum) {
+        lanes.sort_by(|&i, &j| cmp_values(x[i], x[j]));
+    }
+    let mut acc = Neumaier::default();
+    for &j in lanes.iter() {
+        acc.add(x[j]);
+    }
+    acc.value()
+}
+
+/// One group of the cross-section: `lanes` (in lane order, may be reordered
+/// here) are its members, never empty.
+fn group(op: CsOp, x: &[f64], lanes: &mut [usize], out: &mut [f64]) {
+    let n = lanes.len();
+    match op {
+        CsOp::Count => {
+            for &j in lanes.iter() {
+                out[j] = n as f64;
+            }
+        }
+        CsOp::Sum | CsOp::Mean | CsOp::Demean | CsOp::Zscore { .. } => {
+            let total = lane_sum(x, lanes);
+            if op == CsOp::Sum {
+                for &j in lanes.iter() {
+                    out[j] = total;
+                }
+                return;
+            }
+            let mean = total / n as f64;
+            match op {
+                CsOp::Mean => {
+                    for &j in lanes.iter() {
+                        out[j] = mean;
+                    }
+                }
+                CsOp::Demean => {
+                    for &j in lanes.iter() {
+                        out[j] = x[j] - mean;
+                    }
+                }
+                CsOp::Zscore { ddof } => {
+                    // two-pass sample std, squares summed in lane order;
+                    // zero spread means every member is exactly equal
+                    let first = x[lanes[0]];
+                    if n <= ddof || lanes.iter().all(|&j| x[j] == first) {
+                        return;
+                    }
+                    let mut acc = Neumaier::default();
+                    for &j in lanes.iter() {
+                        let d = x[j] - mean;
+                        acc.add(d * d);
+                    }
+                    let var = acc.value() / (n - ddof) as f64;
+                    let sd = if var.is_nan() || var < 0.0 { NAN } else { var.sqrt() };
+                    if sd.is_nan() || sd <= 0.0 {
+                        return; // the squares underflowed
+                    }
+                    for &j in lanes.iter() {
+                        out[j] = (x[j] - mean) / sd;
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        CsOp::Rank { pct } => {
+            if planted(Bug::TiesByValue) {
+                lanes.sort_by(|&i, &j| cmp_values(x[i], x[j]));
+                for (k, &j) in lanes.iter().enumerate() {
+                    let r = (k + 1) as f64;
+                    out[j] = if pct { r / n as f64 } else { r };
+                }
+                return;
+            }
+            lanes.sort_unstable_by(|&i, &j| cmp_values(x[i], x[j]).then(i.cmp(&j)));
+            let mut i = 0;
+            while i < n {
+                let mut k = i + 1;
+                while k < n && x[lanes[k]] == x[lanes[i]] {
+                    k += 1;
+                }
+                // positions i..k-1 (0-based) share the average of ranks i+1..k
+                let mut r = (i + 1 + k) as f64 / 2.0;
+                if pct {
+                    r /= n as f64;
+                }
+                for &j in &lanes[i..k] {
+                    out[j] = r;
+                }
+                i = k;
+            }
+        }
+        CsOp::Top(take) | CsOp::Bottom(take) => {
+            if matches!(op, CsOp::Top(_)) {
+                lanes.sort_unstable_by(|&i, &j| cmp_values(x[j], x[i]).then(i.cmp(&j)));
+            } else {
+                lanes.sort_unstable_by(|&i, &j| cmp_values(x[i], x[j]).then(i.cmp(&j)));
+            }
+            let take = take.min(n);
+            for (k, &j) in lanes.iter().enumerate() {
+                out[j] = if k < take { 1.0 } else { 0.0 };
+            }
+        }
+    }
+}
+
+/// The op on a single lane, always present: what a panel program computes
+/// on one instrument.
+#[inline]
+pub(crate) fn cs_one(op: CsOp, x: f64, by: Option<f64>, among: Option<f64>) -> f64 {
+    let (by, among) = (by.map(|b| [b]), among.map(|a| [a]));
+    let mut out = [NAN];
+    cs_row(op, &[x], by.as_ref().map(|b| &b[..]), among.as_ref().map(|a| &a[..]), &[true], &mut out, &mut [0]);
+    out[0]
+}

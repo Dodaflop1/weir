@@ -9,13 +9,23 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use crate::broker::{self, Broker};
+use crate::cs::cs_one;
 use crate::ir::{Ir, Op, Scan};
 use crate::kernels::{binary, select, unary, Overflow, NAN};
 
 /// One tick of the row schedule over `ops`, shared by `Stream` and scan bodies.
 #[inline]
 pub(crate) fn run_row(ops: &mut [Op], vals: &mut [f64], inputs: &[f64], overflow: &mut Overflow, row: usize) {
-    for i in 0..ops.len() {
+    run_range(ops, vals, inputs, overflow, row, 0, ops.len());
+}
+
+/// One tick of nodes `lo..hi` (the panel row schedule runs a lane's nodes
+/// between two `cs` nodes this way). A `cs` node here sees a single lane,
+/// always present: a panel program run on one instrument.
+#[inline]
+pub(crate) fn run_range(ops: &mut [Op], vals: &mut [f64], inputs: &[f64], overflow: &mut Overflow, row: usize,
+                        lo: usize, hi: usize) {
+    for i in lo..hi {
         let y = match &mut ops[i] {
             Op::Input(c) => inputs[*c],
             Op::Const(c) => *c,
@@ -45,6 +55,7 @@ pub(crate) fn run_row(ops: &mut [Op], vals: &mut [f64], inputs: &[f64], overflow
                 b.out[0]
             }
             Op::Slot(_) => vals[i],
+            Op::Cs(c) => cs_one(c.op, vals[c.x], c.by.map(|b| vals[b]), c.among.map(|a| vals[a])),
         };
         vals[i] = y;
     }
@@ -53,8 +64,8 @@ pub(crate) fn run_row(ops: &mut [Op], vals: &mut [f64], inputs: &[f64], overflow
 /// The mutable state of one live stream.
 #[derive(Clone, Debug)]
 pub(crate) struct Rows {
-    ops: Vec<Op>,
-    vals: Vec<f64>,
+    pub ops: Vec<Op>,
+    pub vals: Vec<f64>,
     pub overflow: Overflow,
 }
 

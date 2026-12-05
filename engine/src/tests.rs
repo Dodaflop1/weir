@@ -170,32 +170,31 @@ fn load_errors() {
     assert!(matches!(Program::load("/nonexistent/weir.ir"), Err(LoadError::Io(_))));
 }
 
-/// A panel program (IR 6, design 0004) is refused with the op it needs, never run or panicked on.
+/// A panel program (IR 6, design 0004) loads, and on one instrument is a
+/// cross-section of one lane, always present.
 #[test]
-fn panel_programs_are_refused() {
+fn panel_programs_run_on_one_instrument() {
+    // {"z": cs_zscore(lag(x, 1), by=s), "r": cs_rank(cs_zscore(...))} over (x, s)
     let ir = "weir-ir 6\ninputs 2\nlanes 1\nnodes 6\ninput 0 1 0.0\ninput 0 1 1.0\nconst 0 1 nan\n\
-              lag 1 0 1 1.0\ncs_zscore 3 3 1 2 1 1.0\ncs_rank 3 4 2 2 1 0.0\noutputs 2 4 5\n";
-    match Program::from_ir(ir) {
-        Err(e @ LoadError::Unsupported { line: 9, .. }) => {
-            assert!(matches!(&e, LoadError::Unsupported { op, .. } if op == "cs_zscore"));
-            assert!(e.to_string().starts_with("line 9: `cs_zscore` is a cross-sectional"), "{e}");
-        }
-        other => panic!("{other:?}"),
+              lag 1 0 1 1.0\ncs_zscore 3 3 1 2 1 1.0\ncs_rank 3 0 1 2 1 0.0\noutputs 2 4 5\n";
+    let p = Program::from_ir(ir).unwrap();
+    assert!(p.is_panel());
+    let mut s = p.stream();
+    let mut out = [0.0; 2];
+    for (x, g) in [(1.0, 0.0), (2.0, 0.0), (f64::NAN, 0.0), (3.0, f64::NAN)] {
+        s.update_into(&[x, g], &mut out).unwrap();
+        // a z-score of one value is NaN; a rank of one present, non-NaN value with a group is 1
+        assert!(out[0].is_nan());
+        assert_eq!(out[1].to_bits(), if x.is_nan() || g.is_nan() { f64::NAN.to_bits() } else { 1.0f64.to_bits() });
     }
-    for op in ["cs_rank", "cs_mean", "cs_demean", "cs_count", "cs_top", "cs_bottom", "cs_sum"] {
-        let text = format!("weir-ir 6\ninputs 1\nlanes 1\nnodes 2\ninput 0 1 0.0\n{op} 3 0 0 0 0\noutput 1\n");
-        assert!(matches!(Program::from_ir(&text), Err(LoadError::Unsupported { line: 6, op: o }) if o == op));
-        // even without a `lanes` line, or with malformed arguments, the op is named
-        let text = format!("weir-ir 6\ninputs 1\nnodes 2\ninput 0 1 0.0\n{op} 9\noutput 1\n");
-        assert!(matches!(Program::from_ir(&text), Err(LoadError::Unsupported { line: 5, op: o }) if o == op));
-    }
+    assert!(!Program::from_ir(WINDOWS).unwrap().is_panel());
 }
 
 /// Kernels of every kind, as the Python compiler writes them: rolling std/var
 /// (window 7 and 2), a rolling mean longer than a block and a rolling max one
 /// tick longer, ema, cumsum, ffill, conditions, a pure scan and a scan whose
 /// body keeps state (`barssince`, `rcount`), and time windows.
-const RICH: &str = "weir-ir 4\n\
+pub(crate) const RICH: &str = "weir-ir 4\n\
 inputs 3\n\
 nodes 28\n\
 input 0 1 0.0\n\
@@ -256,7 +255,7 @@ outputs 10 1 3 6 7 12 17 21 22 23 27\n";
 
 /// Fixed point on a 0.25 tick: overflow is counted per row, so its first row
 /// must not depend on the blocks.
-const TICKED: &str = "weir-ir 5\ninputs 2\nnodes 8\ninput 0 1 0.0\nirsum 1 0 1 3.0\nt2p 1 1 2 1 4\n\
+pub(crate) const TICKED: &str = "weir-ir 5\ninputs 2\nnodes 8\ninput 0 1 0.0\nirsum 1 0 1 3.0\nt2p 1 1 2 1 4\n\
                       input 0 1 1.0\nicumsum 1 3 0\nt2p 1 4 2 1 4\nisub 2 0 3 0\nt2p 1 6 2 1 4\noutputs 3 2 5 7\n";
 
 /// Deterministic test data: `n` columns of `t` values with NaNs, infinities and

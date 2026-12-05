@@ -4,6 +4,9 @@
 //! ```text
 //! weir-run PROGRAM DATA              run tick by tick (Stream::update_into)
 //! weir-run --backtest PROGRAM DATA   run over whole columns (Program::backtest)
+//! weir-run --panel PROGRAM PANEL     run a panel row by row (PanelStream::update)
+//! weir-run --panel --backtest PROGRAM PANEL
+//!                                    run a whole panel (Program::backtest_panel)
 //! weir-run --describe PROGRAM        print the program's inputs and outputs
 //! weir-run --version                 print the IR versions this engine reads
 //! ```
@@ -19,6 +22,14 @@
 //! The output is one line per tick, each output's `f64` bits as 16 hex
 //! digits, separated by spaces, so results compare bit for bit.
 //!
+//! `PANEL` holds many instruments (design 0004): the 8 bytes `weirpanl`, the
+//! number of input columns, lanes and rows as little-endian `u64`s, then the
+//! presence mask (`lanes * rows` little-endian `f64`s, nonzero where lane l
+//! has row r, at `l * rows + r`), then each input column laid out the same
+//! way, lane after lane. The output is one line per present cell, by row and
+//! then lane: the row, the lane, then each output's bits. Live, a lane is
+//! added (with fresh state) at the first row where it is present.
+//!
 //! Exit status: 0 on success, 1 for a usage error, 2 if the program does not
 //! load, 3 if the engine rejects the data (e.g. a timestamp goes backwards),
 //! 4 if the data file is unreadable or malformed.
@@ -31,7 +42,9 @@ use std::process::ExitCode;
 use weir_signals::Program;
 
 const MAGIC: &[u8; 8] = b"weircols";
-const USAGE: &str = "usage: weir-run [--backtest] PROGRAM DATA | weir-run --describe PROGRAM | weir-run --version";
+const PANEL_MAGIC: &[u8; 8] = b"weirpanl";
+const USAGE: &str = "usage: weir-run [--backtest] PROGRAM DATA | weir-run --panel [--backtest] PROGRAM PANEL | \
+                     weir-run --describe PROGRAM | weir-run --version";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -50,6 +63,10 @@ fn main() -> ExitCode {
             Err(code) => code,
         },
         ["--backtest", program, data] => run(program, data, true),
+        ["--panel", program, data] => run_panel(program, data, false),
+        ["--panel", "--backtest", program, data] | ["--backtest", "--panel", program, data] => {
+            run_panel(program, data, true)
+        }
         [program, data] if !program.starts_with("--") => run(program, data, false),
         _ => {
             eprintln!("{USAGE}");
@@ -93,6 +110,9 @@ fn describe(p: &Program) {
 fn read_columns(path: &str) -> Result<Vec<Vec<f64>>, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let (magic, rest) = bytes.split_at_checked(8).ok_or("too short for the header")?;
+    if magic == PANEL_MAGIC {
+        return Err("a weirpanl file holds a panel: run it with --panel".into());
+    }
     if magic != MAGIC {
         return Err("not a weircols file (bad magic)".into());
     }
@@ -173,6 +193,108 @@ fn run(program: &str, data: &str, backtest: bool) -> ExitCode {
         }
         result
     };
+    match written.and_then(|()| w.flush()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("weir-run: writing the output: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// A panel from a `weirpanl` file: lanes, rows, presence, lane-major input columns.
+type PanelData = (usize, usize, Vec<bool>, Vec<Vec<f64>>);
+
+fn read_panel(path: &str) -> Result<PanelData, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let (magic, rest) = bytes.split_at_checked(8).ok_or("too short for the header")?;
+    if magic != PANEL_MAGIC {
+        return Err("not a weirpanl file (bad magic)".into());
+    }
+    let word = |b: &[u8]| -> u64 { u64::from_le_bytes(b.try_into().unwrap_or([0; 8])) };
+    let (head, body) = rest.split_at_checked(24).ok_or("too short for the header")?;
+    let (n, lanes, rows) = (word(&head[..8]), word(&head[8..16]), word(&head[16..]));
+    if n > 1 << 16 {
+        return Err(format!("{n} columns is more than any program takes"));
+    }
+    let cells = lanes.checked_mul(rows).ok_or("the panel's size overflows")?;
+    let expected = (n + 1).checked_mul(cells).and_then(|c| c.checked_mul(8)).ok_or("the panel's size overflows")?;
+    if body.len() as u64 != expected {
+        return Err(format!("{n} columns of {lanes} lanes x {rows} rows need {expected} bytes of data, found {}",
+                           body.len()));
+    }
+    let cells = cells as usize;
+    let (words, _) = body.as_chunks::<8>();
+    let values: Vec<f64> = words.iter().map(|b| f64::from_bits(u64::from_le_bytes(*b))).collect();
+    let (mask, cols) = values.split_at(cells);
+    let presence = mask.iter().map(|&p| p != 0.0).collect();
+    let columns = if cells == 0 { vec![Vec::new(); n as usize] } else { cols.chunks(cells).map(<[f64]>::to_vec).collect() };
+    Ok((lanes as usize, rows as usize, presence, columns))
+}
+
+fn run_panel(program: &str, data: &str, backtest: bool) -> ExitCode {
+    let p = match load(program) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    let (lanes, rows, presence, columns) = match read_panel(data) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("weir-run: {data}: {e}");
+            return ExitCode::from(4);
+        }
+    };
+    let k = p.outputs().len();
+    let mut out = std::io::stdout().lock();
+    let mut w = BufWriter::new(&mut out);
+    let emit = |w: &mut BufWriter<_>, r: usize, l: usize, values: &mut dyn Iterator<Item = f64>| {
+        let mut line = format!("{r} {l}");
+        for v in values {
+            line.push_str(&format!(" {:016x}", v.to_bits()));
+        }
+        line.push('\n');
+        w.write_all(line.as_bytes())
+    };
+    let mut written = Ok(());
+    if backtest {
+        let cols: Vec<&[f64]> = columns.iter().map(Vec::as_slice).collect();
+        let mut outs = vec![0.0; k * lanes * rows];
+        if let Err(e) = p.backtest_panel(&cols, &presence, lanes, rows, &mut outs) {
+            eprintln!("weir-run: {e}");
+            return ExitCode::from(3);
+        }
+        'rows: for r in 0..rows {
+            for l in (0..lanes).filter(|&l| presence[l * rows + r]) {
+                written = emit(&mut w, r, l, &mut (0..k).map(|j| outs[(j * lanes + l) * rows + r]));
+                if written.is_err() {
+                    break 'rows;
+                }
+            }
+        }
+    } else {
+        let mut stream = p.panel_stream();
+        stream.reserve_lanes(lanes);
+        let mut live = 0;
+        'live: for r in 0..rows {
+            if let Some(l) = (0..lanes).rev().find(|&l| presence[l * rows + r]) {
+                live = live.max(l + 1);
+            }
+            let values: Vec<f64> = (0..live).flat_map(|l| columns.iter().map(move |c| c[l * rows + r])).collect();
+            let mask: Vec<bool> = (0..live).map(|l| presence[l * rows + r]).collect();
+            let mut outs = vec![0.0; live * k];
+            if let Err(e) = stream.update(&values, &mask, &mut outs) {
+                let _ = w.flush();
+                eprintln!("weir-run: row {r}: {e}");
+                return ExitCode::from(3);
+            }
+            for l in (0..live).filter(|&l| mask[l]) {
+                written = emit(&mut w, r, l, &mut outs[l * k..(l + 1) * k].iter().copied());
+                if written.is_err() {
+                    break 'live;
+                }
+            }
+        }
+    }
     match written.and_then(|()| w.flush()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

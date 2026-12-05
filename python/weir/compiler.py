@@ -351,13 +351,6 @@ def _resolve_return(ann):
 # Signals
 # ---------------------------------------------------------------------------
 def _engine(engine: str | None, ir: IR | None = None):
-    if ir is not None and ir.lanes:
-        # cross-sectional ops run on the Python reference engine until Rust lanes (design 0004, phase 3)
-        if engine == "rust":
-            op = next(n.op for n in ir.walk() if n.op in CS_OPS)
-            raise ValueError(f"`{op}` runs on the Python engine for now: the Rust engine gets cross-sectional "
-                             "ops in phase 3 of design 0004. Omit `engine` or pass engine=\"python\".")
-        return None
     if engine in (None, "auto", "rust"):
         from . import engine_rust
         if engine_rust.available():
@@ -624,8 +617,7 @@ class Signal:
         indexed by (timestamp, instrument), or one wide DataFrame per input
         (timestamps x instruments; a cell is present where any input has a
         value). Each instrument runs on its own rows with its own state, and
-        the result is indexed by (timestamp, instrument). Panels run on the
-        Python engine for now."""
+        the result is indexed by (timestamp, instrument)."""
         self._reject_universe(cols)
         kind = panel.kind(data, cols)
         if kind is not None:
@@ -639,9 +631,7 @@ class Signal:
         (timestamp, instrument), or one wide frame per input. Each instrument
         runs on its own rows, with its own state. Returns a Series (a
         DataFrame for several outputs) indexed by (timestamp, instrument)."""
-        if engine == "rust":
-            raise ValueError("panel input (several instruments) runs on the Python engine for now; Rust lanes "
-                             "come in phase 3 of design 0004. Omit `engine` or pass engine=\"python\".")
+        program = self._program(_engine(engine, self.ir))
         long = panel.from_long(data, cols) if kind == panel.LONG else panel.from_wide(data, cols)
         g = panel.grid(long)
         self._panel_warnings(g, long.us)
@@ -667,9 +657,8 @@ class Signal:
             arrays.append(ticks.tick_counts(arr, ty.tick, name) if ty.tick is not None else arr)
         arrays += self._derived_columns(arrays)
         grids = [panel.lay_out(g, a) for a in arrays]
-        out = self._program(None).batch_panel(grids, g.presence, g.rows)  # (k, T, N)
-        res = np.empty((out.shape[0], len(long.us)))
-        res[:, g.rows[g.presence]] = out[:, g.presence]
+        out = program.batch_panel(grids, g.presence, g.rows)  # (k, T, N)
+        res = out[:, g.t, g.lane]  # (k, R): each long row's cell
         import pandas as pd
         if self.output_names is None:
             return pd.Series(res[0], index=long.index, name=self.name)
@@ -732,7 +721,9 @@ class Signal:
 
         Raises :class:`WeirError` for what the Rust engine can't run yet:
         calendar fields such as ``hour(t, tz)`` or ``session_open`` (W0501;
-        design 0006, D3) and cross-sectional (panel) programs (W0502)."""
+        design 0006, D3). Cross-sectional (panel) programs save like any
+        other; their node lines include IR 6's ``lanes 1``, and Rust runs them
+        with ``Program::backtest_panel`` and ``PanelStream``."""
         self._check_saveable()
         from . import __version__
         lines = [f"weir-ir {SAVED_IR_VERSION}", f"writer weir-signals {__version__}",
@@ -778,13 +769,6 @@ class Signal:
                  "doesn't compute them yet (design 0006, D3)",
                  "compute the field before the signal and pass it in as an input (e.g. `is_open: Bool`), "
                  "or run this signal from Python"]))
-        if self.ir.lanes or any(ty.is_category for _, ty in self.inputs):
-            op = next((n.op for n in self.ir.walk() if n.op in CS_OPS), None)
-            what = f"the cross-sectional op `{op}`" if op else "a `Category` input"
-            diags.append(Diagnostic(
-                "W0502", f"`{self.name}` can't be saved: it uses {what}", self.ir.cs_loc, "panel program",
-                ["the Rust engine runs cross-sectional (panel) programs from phase 3 of design 0004; "
-                 "until then they run on the Python engine only"]))
         if diags:
             raise WeirError(diags)
 
