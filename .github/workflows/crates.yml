@@ -69,8 +69,9 @@ jobs:
           msrv=$(python3 -c "import tomllib; print(tomllib.load(open('engine/Cargo.toml','rb'))['package']['rust-version'])")
           echo "rust-version = $msrv"
           rustup toolchain install "$msrv" --profile minimal
-          mkdir unpacked && tar xzf crate/weir-signals-*.crate -C unpacked
-          cd unpacked/weir-signals-*
+          # Unpacked outside the checkout: inside it, cargo would treat the crate as a member of the repository's workspace.
+          mkdir "$RUNNER_TEMP/unpacked" && tar xzf crate/weir-signals-*.crate -C "$RUNNER_TEMP/unpacked"
+          cd "$RUNNER_TEMP"/unpacked/weir-signals-*
           # The packaged Cargo.lock is format v4, which cargo reads from 1.78; the crate has no dependencies.
           rm Cargo.lock
           cargo "+$msrv" build
