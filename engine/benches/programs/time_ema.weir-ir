@@ -1,0 +1,15 @@
+weir-ir 7
+writer weir-signals 0.2.0
+signal time_ema
+input 0 close Price
+input 1 t Time time
+output 0 value Ratio
+inputs 2
+nodes 6
+input 0 1 0.0
+input 0 1 1.0
+tema 2 0 1 1 300000000.0
+sub 2 0 2 0
+trstd 2 0 1 1 600000000.0
+div 2 3 4 0
+output 5

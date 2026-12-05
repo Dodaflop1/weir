@@ -216,6 +216,18 @@ impl Scan {
     }
 }
 
+/// Reserve room for `n` points in every time window among `ops`, scan bodies
+/// included (`Stream::reserve_time_windows`).
+pub(crate) fn reserve_time_windows(ops: &mut [Op], n: usize) {
+    for op in ops {
+        match op {
+            Op::Tw(k, ..) => k.reserve(n),
+            Op::Scan(sc) => reserve_time_windows(&mut sc.ops, n),
+            _ => {}
+        }
+    }
+}
+
 /// One `input <i> <name> <unit> [time] [tick=p/q]` line of IR 7.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct InputDecl {

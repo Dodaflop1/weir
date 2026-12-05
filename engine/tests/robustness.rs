@@ -1,53 +1,14 @@
 //! Loading never panics (design 0006, §4.2 and §6): truncated, corrupted and
 //! random files give a `LoadError`, and any file that does load runs without
 //! panicking. Deterministic and dependency-free, so it runs on every
-//! `cargo test`; the `cargo fuzz` targets of phase 3 search further.
+//! `cargo test`; the `cargo fuzz` targets in `engine/fuzz/` search further.
 
-use std::fs;
+mod common;
+
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::Path;
 
+use common::{golden_files, random_program, random_rows, Rng, KINDS};
 use weir_signals::{LoadError, Program};
-
-fn golden_files() -> Vec<(String, Vec<u8>)> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("tests").join("golden");
-    let mut v: Vec<(String, Vec<u8>)> = fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|e| e == "weir-ir"))
-        .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), fs::read(&p).unwrap()))
-        .collect();
-    v.sort();
-    assert!(v.len() >= 10);
-    v
-}
-
-/// xorshift64*: deterministic random numbers without a dependency.
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
-    }
-
-    fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
-    }
-
-    fn value(&mut self) -> f64 {
-        match self.below(10) {
-            0 => f64::NAN,
-            1 => f64::INFINITY,
-            2 => f64::NEG_INFINITY,
-            3 => f64::from_bits(self.next()),
-            4 => 0.0,
-            _ => (self.next() % 2_000_000) as f64 / 1000.0 - 1000.0,
-        }
-    }
-}
 
 /// Load `bytes`; if that succeeds, run the program a little through both
 /// schedules. Panics (fails the test) only if the engine panics.
@@ -193,5 +154,25 @@ fn non_utf8_bytes_name_their_line() {
     match Program::from_bytes(b"weir-ir 7\nsignal \xff\n") {
         Err(LoadError::Parse { line: 2, message }) => assert!(message.contains("UTF-8"), "{message}"),
         other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn generated_programs_load_and_run() {
+    // the generator the allocation test and the benchmark share must produce
+    // valid programs of every kind, and running them must not panic
+    let mut rng = Rng::new(4);
+    for i in 0..400 {
+        let kind = KINDS[i % KINDS.len()];
+        let text = random_program(&mut rng, kind);
+        let program = Program::from_ir(&text).unwrap_or_else(|e| panic!("{kind:?} program {i}: {e}\n{text}"));
+        let rows = random_rows(&mut rng, &program, 50, 0.0);
+        let n = program.inputs().len();
+        let mut out = vec![0.0; program.outputs().len()];
+        let mut stream = program.stream();
+        for row in rows.chunks(n) {
+            stream.update_into(row, &mut out).unwrap();
+        }
+        exercise(text.as_bytes(), "a generated program", &mut rng).unwrap();
     }
 }

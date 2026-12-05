@@ -1,0 +1,260 @@
+/*
+ * weir.h: the C interface of Weir's engine (weir-capi), for running compiled
+ * Weir signals from C, C++ or anything with a C FFI. Hand-written to mirror
+ * engine-capi/src/lib.rs one to one (design 0006, D10); CI compiles
+ * engine-capi/tests/c/smoke.c against it on Linux, macOS and Windows.
+ *
+ * Signals are compiled and checked in Python and saved with
+ * signal.save("name.weir-ir"); this interface loads and runs them. See
+ * docs/rust.md for the semantics, which are those of the Rust crate
+ * weir-signals: same bits as Python's backtest() and live().
+ *
+ * Conventions
+ * - Handles (WeirProgram, WeirStream, WeirPanelStream) are opaque. Every
+ *   handle a function returns is owned by the caller and freed with the
+ *   matching *_free function, exactly once. A stream keeps its own reference
+ *   to the program's data, so the program may be freed before its streams.
+ * - Values are double; timestamps are integer microseconds since the Unix
+ *   epoch held in a double; a fixed-point price input takes whole tick counts.
+ * - Pointer arguments may be null only where a size argument says there is
+ *   nothing to read (a count of 0), or where stated. Null handles are
+ *   tolerated everywhere: the call fails (or returns 0) instead of crashing.
+ * - Status codes are the WEIR_* values below. A rejected call changes nothing.
+ * - Every failure records a message for weir_last_error(), per thread.
+ * - Handles are not thread-safe: use a stream from one thread at a time. A
+ *   program may be shared between threads for reading and making streams.
+ * - The tick functions (weir_stream_update*, weir_stream_update_panel) don't
+ *   allocate once the stream has warmed up and its time windows are reserved,
+ *   rejected calls included (design 0006, D6).
+ */
+#ifndef WEIR_H
+#define WEIR_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ------------------------------------------------------------ status codes */
+
+/* Success. */
+#define WEIR_OK 0
+/* The call was rejected and changed nothing: a TickError (see
+ * weir_stream_last_error), a bad shape, or a null pointer. */
+#define WEIR_REJECTED 1
+/* The engine panicked. The engine promises never to; this is the last line
+ * of defence at the boundary. The handle should not be used further. */
+#define WEIR_PANIC 2
+
+/* WeirTickError.kind: why a stream call was rejected (Rust's TickError). */
+#define WEIR_TICK_INPUT_COUNT 1          /* wrong number of input values or columns */
+#define WEIR_TICK_OUTPUT_COUNT 2         /* the output buffer has the wrong length */
+#define WEIR_TICK_COLUMN_LENGTH 3        /* columns of different lengths (Rust only: C passes one length) */
+#define WEIR_TICK_TIME_WENT_BACK 4       /* a timestamp is older than the previous one */
+#define WEIR_TICK_TIME_IS_NAN 5          /* a timestamp is NaN */
+#define WEIR_TICK_PRESENCE_LENGTH 6      /* a presence mask of the wrong length (Rust only, as 3) */
+#define WEIR_TICK_LANE_COUNT 7           /* a panel call gave fewer lanes than the stream has */
+#define WEIR_TICK_LANE_TIME_WENT_BACK 8  /* a lane's timestamp is older than its previous one */
+#define WEIR_TICK_LANE_TIME_IS_NAN 9     /* a present lane's timestamp is NaN */
+#define WEIR_TICK_OTHER 0xFFFFFFFFu      /* a kind added after this header */
+
+/* ------------------------------------------------------------------ types */
+
+typedef struct WeirProgram WeirProgram;          /* an immutable, validated program */
+typedef struct WeirStream WeirStream;            /* live state of one instrument */
+typedef struct WeirPanelStream WeirPanelStream;  /* live state of many instruments */
+
+/* Fixed-point results that fell outside +-2^53 ticks in a backtest. */
+typedef struct WeirOverflow {
+    uint64_t count;
+    size_t first_row;   /* zero-based; meaningful when count is nonzero */
+} WeirOverflow;
+
+/* The same for a panel backtest: the earliest row, and the lowest lane on it. */
+typedef struct WeirPanelOverflow {
+    uint64_t count;
+    size_t first_row;   /* meaningful when count is nonzero */
+    size_t first_lane;
+} WeirPanelOverflow;
+
+/* The details of a rejected stream call. */
+typedef struct WeirTickError {
+    uint32_t kind;      /* a WEIR_TICK_* value */
+    size_t input;       /* the input concerned (kinds 3, 4, 5, 8, 9) */
+    int64_t row;        /* the row of history, or -1 for a single tick (kinds 4, 5, 8, 9) */
+    size_t expected;    /* the expected count (kinds 1, 2, 3, 6; kind 7: the stream's lanes) */
+    size_t got_count;   /* the count given (kinds 1, 2, 3, 6, 7) */
+    double last;        /* the previous timestamp (kinds 4, 8) */
+    double got;         /* the rejected timestamp (kinds 4, 8) */
+    int64_t lane;       /* the lane (kinds 8, 9), or -1 */
+} WeirTickError;
+
+/* ----------------------------------------------------------------- errors */
+
+/* The last failure on the calling thread, as text: "" if there was none.
+ * Never null. The text belongs to the library and stays valid until the next
+ * call to weir_last_error on the same thread; copy it to keep it. */
+const char *weir_last_error(void);
+
+/* ---------------------------------------------------------------- programs */
+
+/* Load a program from IR text: the contents of a file saved by Python's
+ * signal.save() (IR 7 or 8), or signal.ir.to_text() (IR 1 to 6). `ir` is a
+ * NUL-terminated UTF-8 string. Returns a new program, which the caller frees
+ * with weir_program_free, or NULL: then weir_last_error() says why (a parse
+ * error with its line, an unsupported IR version, a calendar field). */
+WeirProgram *weir_program_from_ir(const char *ir);
+
+/* Read and load an IR file. `path` is a NUL-terminated UTF-8 path. Returns a
+ * new program (free with weir_program_free) or NULL with weir_last_error()
+ * set, also when the file can't be read. */
+WeirProgram *weir_program_load(const char *path);
+
+/* Load IR text, writing the message for a failure into `err` (at most
+ * `err_len` bytes including the NUL; `err` may be NULL when err_len is 0).
+ * Returns a new program or NULL. The older form of weir_program_from_ir,
+ * kept for Python's ctypes binding. */
+WeirProgram *weir_compile(const char *ir, char *err, size_t err_len);
+
+/* weir_compile, also marking the `n_time` inputs listed in `time` as
+ * timestamps (for IR 1 to 6, which doesn't declare them). An index out of
+ * range fails. `time` may be NULL when n_time is 0. */
+WeirProgram *weir_compile_with_time_inputs(const char *ir, const size_t *time, size_t n_time,
+                                           char *err, size_t err_len);
+
+/* Free a program. NULL is a no-op. Streams made from it stay valid. */
+void weir_program_free(WeirProgram *p);
+
+/* How many inputs a tick takes, and how many outputs it gives (0 for NULL). */
+size_t weir_program_inputs(const WeirProgram *p);
+size_t weir_program_outputs(const WeirProgram *p);
+
+/* The name of input / output `i`, copied into `buf` like snprintf: at most
+ * len - 1 bytes, then a NUL (nothing is written when len is 0, and buf may
+ * then be NULL). Returns the name's full length in bytes, so a result >= len
+ * means it was cut short; SIZE_MAX if `p` is NULL or there is no such input.
+ * IR 1 to 6 programs name their inputs x0, x1, ... and outputs y0, y1, ... */
+size_t weir_program_input_name(const WeirProgram *p, size_t i, char *buf, size_t len);
+size_t weir_program_output_name(const WeirProgram *p, size_t i, char *buf, size_t len);
+
+/* 1 if input `i` is a timestamp (checked never to go backwards), 0 if not,
+ * -1 if `p` is NULL or there is no input `i`. */
+int weir_program_input_is_time(const WeirProgram *p, size_t i);
+
+/* The program's 64-bit fingerprint, and its IR version (0 for NULL). */
+uint64_t weir_program_fingerprint(const WeirProgram *p);
+uint32_t weir_program_ir_version(const WeirProgram *p);
+
+/* ---------------------------------------------------------------- backtest */
+
+/* Run over whole columns. `cols` points to `n_cols` column pointers of `len`
+ * values each; `out` holds outputs * len values, output j at
+ * out[j * len .. (j + 1) * len]. Returns WEIR_OK, or WEIR_REJECTED with a
+ * message in `err` (err_len bytes, may be NULL when err_len is 0), or
+ * WEIR_PANIC. Gives the same bits as feeding the rows to a fresh stream. */
+int weir_batch(const WeirProgram *p, const double *const *cols, size_t n_cols, size_t len,
+               double *out, char *err, size_t err_len);
+
+/* weir_batch, also writing the fixed-point overflows to `overflow` (may be
+ * NULL; written only on success). */
+int weir_batch_with_overflow(const WeirProgram *p, const double *const *cols, size_t n_cols, size_t len,
+                             double *out, char *err, size_t err_len, WeirOverflow *overflow);
+
+/* ----------------------------------------------------------------- streams */
+
+/* A new live stream (no ticks yet), freed with weir_stream_free; NULL if `p`
+ * is NULL. */
+WeirStream *weir_stream_new(const WeirProgram *p);
+
+/* Free a stream. NULL is a no-op. */
+void weir_stream_free(WeirStream *s);
+
+/* One tick of `n` input values; writes the first output to *out. Returns
+ * WEIR_OK, WEIR_REJECTED (nothing changed: see weir_stream_last_error), or
+ * WEIR_PANIC. This is the status-code form of weir_stream_update. */
+int weir_stream_update_checked(WeirStream *s, const double *values, size_t n, double *out);
+
+/* One tick, returning the first output, or NaN if the tick was rejected
+ * (then weir_stream_last_error returns 1). Kept for Python's ctypes binding;
+ * prefer weir_stream_update_checked, where misuse can't look like data. */
+double weir_stream_update(WeirStream *s, const double *values, size_t n);
+
+/* One tick, writing all `n_out` outputs to `out` (n_out must equal the
+ * program's output count). Returns WEIR_OK, WEIR_REJECTED or WEIR_PANIC. */
+int weir_stream_update_into(WeirStream *s, const double *values, size_t n, double *out, size_t n_out);
+
+/* Feed `len` ticks of history (`n_cols` columns of `len` values), e.g. at
+ * start-up. Everything is checked first, so WEIR_REJECTED changes nothing.
+ * May allocate. */
+int weir_stream_warmup(WeirStream *s, const double *const *cols, size_t n_cols, size_t len);
+
+/* weir_stream_warmup, also writing every output: `out` holds outputs * len
+ * values, laid out as in weir_batch. */
+int weir_stream_feed(WeirStream *s, const double *const *cols, size_t n_cols, size_t len, double *out);
+
+/* Reserve room for `n` points in every time window, so updates don't
+ * allocate until a window holds more. Returns WEIR_OK, or WEIR_REJECTED for
+ * a NULL handle. Allocates; call it at start-up. */
+int weir_stream_reserve_time_windows(WeirStream *s, size_t n);
+
+/* Ticks accepted so far, and fixed-point overflows so far (0 for NULL). */
+uint64_t weir_stream_ticks(const WeirStream *s);
+uint64_t weir_stream_overflowed(const WeirStream *s);
+
+/* If the stream's last call was rejected by the engine, returns 1 and fills
+ * `detail` (may be NULL) and `msg` (msg_len bytes including the NUL; may be
+ * NULL) with the reason; otherwise returns 0. */
+int weir_stream_last_error(const WeirStream *s, WeirTickError *detail, char *msg, size_t msg_len);
+
+/* ------------------------------------------------------------------ panels */
+
+/* Backtest a panel of `lanes` instruments over `rows` timestamps.
+ * Lane-major: input c of lane l at row r is cols[c][l * rows + r];
+ * presence[l * rows + r] is nonzero where lane l has row r; output j of lane
+ * l at row r goes to out[(j * lanes + l) * rows + r], NaN where absent.
+ * Returns WEIR_OK, WEIR_REJECTED with a message in `err`, or WEIR_PANIC.
+ * `overflow` may be NULL. */
+int weir_panel_batch(const WeirProgram *p, const double *const *cols, size_t n_cols, const uint8_t *presence,
+                     size_t lanes, size_t rows, double *out, char *err, size_t err_len,
+                     WeirPanelOverflow *overflow);
+
+/* A new live panel (no lanes yet), freed with weir_panel_stream_free; NULL if
+ * `p` is NULL. */
+WeirPanelStream *weir_panel_stream_new(const WeirProgram *p);
+
+/* Free a panel stream. NULL is a no-op. */
+void weir_panel_stream_free(WeirPanelStream *s);
+
+/* One cross-section over `lanes` lanes: `values` holds lanes * inputs values
+ * (input c of lane l at values[l * inputs + c]), `presence` `lanes` bytes
+ * (nonzero where present), `out` gets lanes * outputs values (output j of
+ * lane l at out[l * outputs + j], NaN where absent). More lanes than the
+ * stream has adds lanes with fresh state (this allocates); fewer is
+ * rejected. Returns WEIR_OK, WEIR_REJECTED (see
+ * weir_panel_stream_last_error) or WEIR_PANIC. */
+int weir_stream_update_panel(WeirPanelStream *s, const double *values, size_t n_values, const uint8_t *presence,
+                             size_t lanes, double *out, size_t n_out);
+
+/* Reserve room for `lanes` lanes, and for `n` points in every time window of
+ * every lane (lanes added later included). WEIR_OK, or WEIR_REJECTED for a
+ * NULL handle. Allocate; call them at start-up. */
+int weir_panel_stream_reserve_lanes(WeirPanelStream *s, size_t lanes);
+int weir_panel_stream_reserve_time_windows(WeirPanelStream *s, size_t n);
+
+/* Lanes so far, and fixed-point overflows so far (0 for NULL). */
+size_t weir_panel_stream_lanes(const WeirPanelStream *s);
+uint64_t weir_panel_stream_overflowed(const WeirPanelStream *s);
+
+/* As weir_stream_last_error, for a panel stream. */
+int weir_panel_stream_last_error(const WeirPanelStream *s, WeirTickError *detail, char *msg, size_t msg_len);
+
+/* State snapshots (weir_stream_snapshot / weir_stream_restore) arrive with
+ * phase 4 of design 0006. */
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* WEIR_H */

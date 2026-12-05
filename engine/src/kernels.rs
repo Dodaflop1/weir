@@ -6,6 +6,11 @@
 //! order*, the two modes agree bit for bit.
 //!
 //! These mirror `python/weir/engine_py.py` operation for operation.
+//!
+//! On the tick path (design 0006, §4.2): no `unwrap`, `expect`, `panic!` or
+//! `unreachable!` (denied below); indexing is in range by construction (the
+//! parser's checks, noted where it matters).
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
 
 use std::collections::VecDeque;
 
@@ -154,6 +159,17 @@ pub fn select(c: f64, x: f64, y: f64) -> f64 {
     }
 }
 
+/// A copy of `d` with room for `cap` points (at least its own length).
+/// `VecDeque::clone` keeps only `len` slots, and every stream starts as a
+/// clone of the parsed program, so the kernels with a deque clone through
+/// this to keep the room they reserved: the tick path then never grows it
+/// (design 0006, D6).
+fn clone_deque<T: Copy>(d: &VecDeque<T>, cap: usize) -> VecDeque<T> {
+    let mut c = VecDeque::with_capacity(cap.max(d.len()));
+    c.extend(d.iter().copied());
+    c
+}
+
 // ---------------------------------------------------------------- fixed point
 
 pub(crate) const MAX_TICKS: i64 = 1 << 53;
@@ -207,8 +223,10 @@ impl TickScale {
         (ok(p) && ok(q)).then_some(Self { p, q })
     }
 
-    pub(crate) fn ticks_to_price(&self, ticks: i64) -> f64 {
-        let numerator = i128::from(ticks) * i128::from(self.p);
+    /// `ticks * p / q`, rounded once. `ticks` is at most 2^64 in magnitude
+    /// (a difference of two `i64` tick counts), so the product fits in 117 bits.
+    pub(crate) fn ticks_to_price(&self, ticks: i128) -> f64 {
+        let numerator = ticks * i128::from(self.p);
         if (-i128::from(MAX_TICKS)..=i128::from(MAX_TICKS)).contains(&numerator) {
             return numerator as f64 / self.q as f64;
         }
@@ -265,8 +283,10 @@ impl TickScale {
 
     /// `weight * (delta ticks as a price)`, rounding the integer product
     /// `delta * p` once to f64, as the Python broker's `_money_move`.
-    pub(crate) fn money_move(&self, weight: f64, delta: i64) -> f64 {
-        (weight * (i128::from(delta) * i128::from(self.p)) as f64) / self.q as f64
+    /// `delta` is a difference of two `i64` tick counts, so it is held in an
+    /// `i128` (no overflow for any input bits) and the product fits in 117 bits.
+    pub(crate) fn money_move(&self, weight: f64, delta: i128) -> f64 {
+        (weight * (delta * i128::from(self.p)) as f64) / self.q as f64
     }
 }
 
@@ -370,12 +390,19 @@ fn ratio_to_f64(n: u128, d: u128) -> f64 {
     m as f64 * f64::from_bits(((1023 + e) as u64) << 52)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct IntRollSum {
     window: VecDeque<f64>,
     size: usize,
     missing: usize,
     total: i128,
+}
+
+impl Clone for IntRollSum {
+    fn clone(&self) -> Self {
+        let window = clone_deque(&self.window, self.size);
+        Self { window, size: self.size, missing: self.missing, total: self.total }
+    }
 }
 
 impl IntRollSum {
@@ -385,9 +412,10 @@ impl IntRollSum {
 
     fn step(&mut self, x: f64, overflow: &mut Overflow, row: usize) -> f64 {
         if self.window.len() == self.size {
-            let old = self.window.pop_front().unwrap();
-            self.missing -= usize::from(old.is_nan());
-            self.total -= old as i64 as i128; // NaN casts to zero
+            if let Some(old) = self.window.pop_front() {
+                self.missing -= usize::from(old.is_nan());
+                self.total -= old as i64 as i128; // NaN casts to zero
+            }
         }
         self.window.push_back(x);
         self.missing += usize::from(x.is_nan());
@@ -422,16 +450,12 @@ impl Fixed {
 
     #[inline]
     pub(crate) fn step(&mut self, x: f64, y: f64, overflow: &mut Overflow, row: usize) -> f64 {
-        if let Self::RollSum(sum) = self {
-            return sum.step(x, overflow, row);
-        }
-        if x.is_nan() {
-            return NAN;
-        }
         // Valid tick inputs fit through i64 exactly. i128 also holds the sum of
         // a full usize-length history of such values, even across overflowing rows.
         let ticks = || x as i64 as i128;
         match self {
+            Self::RollSum(sum) => sum.step(x, overflow, row),
+            _ if x.is_nan() => NAN,
             Self::Add if !y.is_nan() => overflow.checked(ticks() + y as i64 as i128, row),
             Self::Sub if !y.is_nan() => overflow.checked(ticks() - y as i64 as i128, row),
             Self::Add | Self::Sub => NAN,
@@ -440,11 +464,10 @@ impl Fixed {
                 *total += ticks();
                 overflow.checked(*total, row)
             }
-            Self::TickToPrice(scale) => scale.ticks_to_price(x as i64),
+            Self::TickToPrice(scale) => scale.ticks_to_price(i128::from(x as i64)),
             Self::PriceToTick(scale) if x.is_finite() => scale.price_to_ticks(x, overflow, row),
             Self::PriceToTick(_) => overflow.record(row),
             Self::Retick(scale) => scale.apply(x as i64, overflow, row),
-            Self::RollSum(_) => unreachable!(),
         }
     }
 }
@@ -720,14 +743,22 @@ impl RollVar {
     }
 }
 
-/// Rolling min / max with a monotonic deque: amortised O(1) per tick.
-#[derive(Clone, Debug)]
+/// Rolling min / max with a monotonic deque: amortised O(1) per tick. The
+/// deque holds at most `n + 1` points, reserved up front.
+#[derive(Debug)]
 pub struct RollExt {
     n: usize,
     is_max: bool,
     dq: VecDeque<(i64, f64)>,
     t: i64,
     last_nan: i64,
+}
+
+impl Clone for RollExt {
+    fn clone(&self) -> Self {
+        let dq = clone_deque(&self.dq, self.n + 1);
+        RollExt { n: self.n, is_max: self.is_max, dq, t: self.t, last_nan: self.last_nan }
+    }
 }
 
 impl RollExt {
@@ -932,7 +963,7 @@ pub fn half_pow(y: f64) -> f64 {
 /// cannot leave a NaN behind). The sum is recomputed exactly whenever as many
 /// steps have passed as the window holds values (amortised O(1)), so drift
 /// stays bounded.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct TimeSum {
     w: f64,
     mean: bool,
@@ -943,7 +974,19 @@ pub struct TimeSum {
     since: usize,
 }
 
+/// The time windows clone with the room they had (`reserve`), so a cloned
+/// stream or a new panel lane keeps its reservation.
+impl Clone for TimeSum {
+    fn clone(&self) -> Self {
+        TimeSum { dq: clone_deque(&self.dq, self.dq.capacity()), ..*self }
+    }
+}
+
 impl TimeSum {
+    /// Room for `n` points without allocating (`Stream::reserve_time_windows`).
+    pub fn reserve(&mut self, n: usize) {
+        self.dq.reserve(n.saturating_sub(self.dq.len()));
+    }
     pub fn new(w: f64, mean: bool) -> Self {
         TimeSum { w, mean, dq: VecDeque::new(), acc: Neumaier::default(), pinf: 0, ninf: 0, since: 0 }
     }
@@ -1010,7 +1053,7 @@ impl TimeSum {
 /// values shifted by a pivot, recomputed exactly (two-pass, re-centred) on the
 /// same schedule as `TimeSum`. NaN with fewer than two values, or while an
 /// infinity is in the window.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct TimeVar {
     w: f64,
     std: bool,
@@ -1023,7 +1066,17 @@ pub struct TimeVar {
     m2: f64,
 }
 
+impl Clone for TimeVar {
+    fn clone(&self) -> Self {
+        TimeVar { dq: clone_deque(&self.dq, self.dq.capacity()), ..*self }
+    }
+}
+
 impl TimeVar {
+    /// Room for `n` points without allocating (`Stream::reserve_time_windows`).
+    pub fn reserve(&mut self, n: usize) {
+        self.dq.reserve(n.saturating_sub(self.dq.len()));
+    }
     pub fn new(w: f64, std: bool) -> Self {
         TimeVar { w, std, dq: VecDeque::new(), inf: 0, since: 0, k: 0, pivot: NAN, mean: 0.0, m2: 0.0 }
     }
@@ -1124,14 +1177,24 @@ impl TimeVar {
 }
 
 /// Min / max over a time window: a monotonic deque of `(t, x)`, amortised O(1).
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct TimeExt {
     w: f64,
     is_max: bool,
     dq: VecDeque<(f64, f64)>,
 }
 
+impl Clone for TimeExt {
+    fn clone(&self) -> Self {
+        TimeExt { dq: clone_deque(&self.dq, self.dq.capacity()), ..*self }
+    }
+}
+
 impl TimeExt {
+    /// Room for `n` points without allocating (`Stream::reserve_time_windows`).
+    pub fn reserve(&mut self, n: usize) {
+        self.dq.reserve(n.saturating_sub(self.dq.len()));
+    }
     pub fn new(w: f64, is_max: bool) -> Self {
         TimeExt { w, is_max, dq: VecDeque::new() }
     }
@@ -1212,6 +1275,16 @@ pub enum Timed {
 }
 
 impl Timed {
+    /// Room for `n` points in the window's deque, if it has one (an EMA keeps no points).
+    pub fn reserve(&mut self, n: usize) {
+        match self {
+            Timed::Sum(k) => k.reserve(n),
+            Timed::Var(k) => k.reserve(n),
+            Timed::Ext(k) => k.reserve(n),
+            Timed::Ema(_) => {}
+        }
+    }
+
     #[inline(always)]
     pub fn step(&mut self, x: f64, t: f64) -> f64 {
         match self {
@@ -1378,6 +1451,7 @@ impl Stateful {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
 mod tests {
     use super::*;
 
