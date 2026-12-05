@@ -71,6 +71,10 @@ I rebuilt four of TradingView's most-boosted community strategies in Weir and re
 
 Does buying last week's best-performing coins work? I tested it on every Binance USDT pair since 2020, including the 203 that were delisted, using Weir's cross-sectional operators. After costs it doesn't beat random picks or buy-and-hold BTC. Leaving out the delisted coins makes every long-only version look better, and Weir's W0901 warning flags that survivors-only universe. **[Read the case study →](case-studies/crypto-momentum/)**
 
+### Case study: the TradingView strategies on every Binance coin
+
+Do the audited crypto strategies work beyond BTC? I ran ATR Trend, UT Bot and EWO/RSI on every Binance USDT pair since 2020, the 203 delisted ones included. Each coin traded its own sleeve of one account, using Weir's panel strategies. None of them beats random entry times significantly. The median coin makes little or nothing with any of them, and buy-and-hold BTC beats all three. Survivorship bias cut both ways: dropping the dead coins flattered two strategies and hurt the other two. **[Read the case study →](case-studies/crypto-universe/)**
+
 ---
 
 ## The problem

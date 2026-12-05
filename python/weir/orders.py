@@ -544,7 +544,8 @@ def trades_from_bars(bars) -> tuple:
         cur.update(exit_bar=t, exit_price=exit_px[t], reason=EXIT_REASONS.get(reason[t], "?"), pnl=pnl[t])
         rows.append(cur)
 
-    for t in range(len(bars)):
+    # only bars with a fill can open or close a trade
+    for t in np.flatnonzero(~(np.isnan(entry_px) & np.isnan(exit_px))).tolist():
         # a reversal exits, then enters, at the open; a market-on-close exits after the bar's entry
         on_close = reason[t] == engine_py.CLOSE
         if not math.isnan(exit_px[t]) and cur is not None and not (on_close and not math.isnan(entry_px[t])):
@@ -556,9 +557,10 @@ def trades_from_bars(bars) -> tuple:
                 close(t)
                 cur = None
     cols = ["entry_bar", "exit_bar", "side", "qty", "entry_price", "exit_price", "reason", "pnl"]
-    df = pd.DataFrame(rows, columns=cols).astype({"entry_bar": np.int64, "exit_bar": np.int64, "side": np.int64,
-                                                   "qty": float, "entry_price": float, "exit_price": float,
-                                                   "pnl": float})
+    types = {"entry_bar": np.int64, "exit_bar": np.int64, "side": np.int64, "qty": float, "entry_price": float,
+             "exit_price": float, "reason": object, "pnl": float}
+    # built column by column: a frame from a list of dicts, then astype, is slow for many small results (panels)
+    df = pd.DataFrame({c: np.array([r[c] for r in rows], dtype=types[c]) for c in cols})
     if bars.index is not None and len(df) and not isinstance(bars.index, pd.RangeIndex):
         df.insert(1, "entry_time", bars.index[df["entry_bar"].to_numpy()])
         df.insert(3, "exit_time", bars.index[df["exit_bar"].to_numpy()])
@@ -645,11 +647,13 @@ class PanelResult:
         T = g.presence.shape[0]
         first = np.argmax(g.presence, axis=1)  # a present lane of each grid row (every row has one)
         r = g.rows[np.arange(T), first] if T else np.zeros(0, dtype=np.int64)
-        times = pd.Index(np.asarray(long.level0)[r], name=getattr(long.index, "names", [None])[0])
+        # a pandas Index is kept as one: np.asarray of a tz-aware DatetimeIndex builds a Timestamp per row
+        level0 = long.level0 if isinstance(long.level0, pd.Index) else np.asarray(long.level0)
+        times = pd.Index(level0[r], name=getattr(long.index, "names", [None])[0])
         self.equity = pd.Series(bars["account_equity"].to_numpy()[r], index=times, name="equity")
         self.cash = pd.Series(bars["account_cash"].to_numpy()[r], index=times, name="cash")
         self._rows = {name: g.rows[g.presence[:, j], j] for j, name in enumerate(g.lanes)}
-        self._times = np.asarray(long.level0)
+        self._times = level0
         self._cache: dict = {}
         frames, self.open_trades = [], {}
         for name in self.instruments:
