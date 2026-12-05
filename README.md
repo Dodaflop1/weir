@@ -2,7 +2,7 @@
 
 [![tests](https://github.com/Dodaflop1/weir/actions/workflows/ci.yml/badge.svg)](https://github.com/Dodaflop1/weir/actions/workflows/ci.yml)
 
-**Write a trading signal once. Backtest it and run it live with the same compiled kernels, so the two can never disagree. Lookahead bias and unit mistakes are compile errors.**
+**Write a trading signal once. Backtest it and run it live with the same compiled kernels, so the backtest and the live signal can never disagree. Lookahead bias and unit mistakes in the signal are compile errors.**
 
 ```python
 from weir import signal, Price, Volume, Ratio, ema, rolling_mean, rolling_std
@@ -53,7 +53,7 @@ Same signal, same 20 days of 1-minute data with a few missing ticks. The researc
 
 ### 3. Speed when a new tick arrives
 
-pandas has no incremental mode, so live code recomputes the signal on a trailing buffer every tick. Weir updates O(1) state instead: about **200× faster** through Python and over **6,000× faster** inside the Rust engine.
+pandas has no incremental mode, so live code recomputes the signal on a trailing buffer every tick. Weir updates O(1) state instead: about **200× faster** through Python and over **6,000× faster** inside the Rust engine. These are the demo's own numbers, for its one-input z-score on the machine that drew the chart; `demo.py` re-measures them on yours. The [benchmarks](#benchmarks) time two other signals on another machine (37–47 ns in the engine, about 430× through Python): the size of the gap depends on the signal and the CPU, its direction doesn't.
 
 <img src="docs/demo_speed.svg" alt="Time per tick: pandas about 176 microseconds, Weir about 0.9 microseconds from Python and 29 nanoseconds in the engine" width="780">
 
@@ -172,11 +172,19 @@ Panel backtests also raise two runtime warnings (`weir.WeirWarning`): **W0901** 
 
 | Guarantee | How it holds | How it is tested |
 |---|---|---|
-| **Backtest = live, bit for bit** | Every stateful operator is one `step(x) -> y` kernel. A backtest runs each kernel over its whole column; live runs every kernel once per tick. Each kernel sees identical inputs in identical order either way. | 300 random programs (median 20 nodes, up to 236; 165 contain a `scan`, some with several state variables or nested) on random data with NaNs and ±inf: outputs compared bitwise across backtest, per-tick `update` and in-engine feeding. |
-| **No lookahead** | The language has no operator that can read the future; the ones that would are compile errors. | For every random program, the data after time *k* is replaced with noise and outputs before *k* must be bitwise unchanged. |
-| **Two independent implementations agree** | A readable pure-Python reference engine mirrors the Rust engine operation for operation. | Rust and Python must match bit for bit on every random program without `log`/`exp`/`pow` (libm may differ by an ulp there). Planted bugs as small as one rounding step are caught. |
+| **Backtest = live, bit for bit** | Every stateful operator is one `step(x) -> y` kernel. A backtest runs each kernel over its whole column; live runs every kernel once per tick. Each kernel sees identical inputs in identical order either way. | 300 random signals (median 20 nodes, up to 236; 165 contain a `scan`, some with several state variables or nested) on random data with NaNs and ±inf: outputs compared bitwise across backtest, per-tick `update` and in-engine feeding. The same comparison runs on random strategies (orders, stops, costs), panels and panel strategies, live panels with late and missing ticks, portfolios, two-exit strategies and higher timeframes. |
+| **No lookahead** | The language has no operator that can read the future; the ones that would are compile errors. | For every random signal, the data after time *k* is replaced with noise and outputs before *k* must be bitwise unchanged. Strategies, portfolios, two-exit strategies and higher timeframes have the same test; timeframes also check that the backtest of any prefix of the data equals the start of the full backtest. |
+| **Two independent implementations agree** | A readable pure-Python reference engine mirrors the Rust engine operation for operation. | Rust and Python must match bit for bit on every random signal without `log`/`exp`/`pow` (libm may differ by an ulp there), and on random strategies, panels and portfolios. Planted bugs as small as one rounding step are caught. |
+| **Restarts continue bit for bit** | A snapshot holds every kernel's state, and both engines write the same bytes. | A stream saved at a random tick and restored continues exactly as one that never stopped, on random programs of every kind; each engine restores the other's snapshots; every changed byte and every truncation is refused. |
+| **The tick path doesn't allocate or panic** (Rust) | State is fixed-size, chosen when the program loads. | A counting allocator on random programs of every kind, and `cargo fuzz` targets run weekly. Two documented exceptions: a time window holding more points than it ever has (reserve them at start-up), and a live panel adding an instrument. |
 | **Matches pandas semantics** | Same window, warm-up, `ddof` and NaN conventions as `rolling(n)`, `ewm(span, adjust=False)`, `shift` etc. | Every operator against pandas on data with NaNs. |
 | **Numerically stable** | See below. | Rolling std at 1e6 ± 1e-3 over 200k ticks vs exact two-pass: **9e-14** relative error (pandas: **5e-3**). |
+
+**What the guarantees don't cover:**
+
+- **Your real fills.** "Backtest = live" means the same inputs give the same signal, the same orders and the same simulated fills. Fills on an exchange are another matter: Weir's follow a model (TradingView's order rules plus the costs you set), and real slippage, rejected orders and outages are outside it.
+- **Inputs built outside Weir.** Weir checks what a signal does with its inputs, not how they were made. A column computed in pandas with future information compiles fine: a daily close joined onto intraday bars before the day has ended, a universe chosen with later data, or a price history without its delisted coins. Build such inputs with Weir's own operators where it has them (for daily bars on intraday data, [higher timeframes](#higher-timeframes)), and check the rest yourself.
+- **Logic mistakes.** Units catch adding a price to a volume, not a wrong window length or a flipped sign.
 
 ## Benchmarks
 
