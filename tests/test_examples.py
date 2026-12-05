@@ -81,7 +81,8 @@ class Examples(unittest.TestCase):
 
     def test_every_example_is_tested(self):
         scripts = {f for f in os.listdir(EXAMPLES) if f.endswith(".py")} - HELPERS
-        tested = {"quickstart.py", "demo.py", "mistakes.py", "cross_sectional.py", "save_and_run.py"}
+        tested = {"quickstart.py", "demo.py", "mistakes.py", "cross_sectional.py", "save_and_run.py",
+                  "panel_momentum.py"}
         self.assertEqual(scripts, tested, "add a test for each new example")
 
     def test_quickstart(self):
@@ -118,6 +119,16 @@ class Examples(unittest.TestCase):
         res = run([os.path.join(EXAMPLES, "cross_sectional.py")], self.tmp, WEIR_ENGINE="python")
         self.check(res, "cross_sectional.py (WEIR_ENGINE=python)")
         self.assertEqual(res.stdout, run([os.path.join(EXAMPLES, "cross_sectional.py")], self.tmp).stdout)
+
+    def test_panel_momentum(self):
+        res = run([os.path.join(EXAMPLES, "panel_momentum.py")], self.tmp)
+        self.check(res, "panel_momentum.py")
+        self.assertRegex(res.stdout, r"<weir panel result top_momentum: 12 instruments, \d+ trades")
+        self.assertRegex(res.stdout, r"closed at a delisting: \['COIN\d\d'")
+        # the reference engine prints the same thing
+        ref = run([os.path.join(EXAMPLES, "panel_momentum.py")], self.tmp, WEIR_ENGINE="python")
+        self.check(ref, "panel_momentum.py (WEIR_ENGINE=python)")
+        self.assertEqual(ref.stdout, res.stdout)
 
     def test_save_and_run(self):
         res = run([os.path.join(EXAMPLES, "save_and_run.py")], self.tmp)
