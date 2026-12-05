@@ -1,7 +1,9 @@
 //! Run compiled [Weir](https://github.com/Dodaflop1/weir) signals from Rust.
 //!
 //! Signals are written and compiled in Python, which checks units and
-//! lookahead. The compiler's output, the IR text, loads here as a [`Program`];
+//! lookahead, and saved with `signal.save("name.weir-ir")`. That file (IR 7
+//! text, which names every input and output) loads here with
+//! [`Program::load`] as a [`Program`];
 //! a [`Stream`] runs it one tick at a time for live trading, and
 //! [`Program::backtest`] runs it over whole columns. Both produce the same
 //! bits, and the same bits as Weir's Python reference engine.
@@ -9,9 +11,11 @@
 //! ```
 //! use weir_signals::Program;
 //!
-//! // `x - lag(x, 1)`, as `signal.ir.to_text()` writes it
-//! let ir = "weir-ir 4\ninputs 1\nnodes 3\ninput 0 1 0\nlag 1 0 1 1\nsub 2 0 1 0\noutput 2\n";
-//! let program = Program::from_ir(ir)?;
+//! // `close - lag(close, 1)`, as `change.save(path)` writes it in Python
+//! let ir = "weir-ir 7\nsignal change\ninput 0 close Price\noutput 0 value Price\n\
+//!           inputs 1\nnodes 3\ninput 0 1 0.0\nlag 1 0 1 1.0\nsub 2 0 1 0\noutput 2\n";
+//! let program = Program::from_ir(ir)?;  // or Program::load("change.weir-ir")?
+//! assert_eq!(program.input_index("close"), Some(0));
 //! let mut stream = program.stream();
 //! assert!(stream.update(&[100.0])?.is_nan());
 //! assert_eq!(stream.update(&[101.5])?, 1.5);
@@ -56,6 +60,7 @@ pub struct InputSpec {
     name: String,
     unit: String,
     is_time: bool,
+    tick: Option<(u64, u64)>,
 }
 
 impl InputSpec {
@@ -72,6 +77,14 @@ impl InputSpec {
     /// Whether this input is a timestamp, which must never go backwards.
     pub fn is_time(&self) -> bool {
         self.is_time
+    }
+
+    /// For a fixed-point price input (`Price(tick=...)` in Python), its tick
+    /// size as a fraction `(p, q)`, e.g. `(1, 100)` for 0.01. Such an input
+    /// takes **whole tick counts**, not prices: feed `price * q / p`, rounded
+    /// to the nearest integer. `None` for every other input, and in IR 1–6.
+    pub fn tick(&self) -> Option<(u64, u64)> {
+        self.tick
     }
 }
 
@@ -110,27 +123,61 @@ pub struct Overflows {
 }
 
 impl Program {
-    /// Parse IR text, as written by the Python compiler.
+    /// Parse IR text: a file saved by Python's `signal.save(path)` (IR 7), or
+    /// the text of `signal.ir.to_text()` (IR 1–6).
+    ///
+    /// IR 7 names every input and output and declares which inputs are
+    /// timestamps. IR 1–6 has none of that: its inputs are called `x0`, `x1`,
+    /// …, its outputs `y0`, `y1`, …, and no timestamp is checked unless you
+    /// mark it with [`Program::with_time_inputs`]. Prefer IR 7 files.
+    ///
+    /// Never panics: any text gives either a program or a [`LoadError`].
     pub fn from_ir(text: &str) -> Result<Program, LoadError> {
         let ir = ir::parse(text).map_err(|e| match e {
-            ir::ParseOutcome::Version(found) => {
-                LoadError::UnsupportedVersion { found, min: ir::MIN_VERSION, max: ir::MAX_VERSION }
+            ir::ParseOutcome::Version(found, writer) => {
+                LoadError::UnsupportedVersion { found, min: ir::MIN_VERSION, max: ir::MAX_VERSION, writer }
             }
+            ir::ParseOutcome::NeedsPython(line, feature) => LoadError::NeedsPython { line, feature },
             ir::ParseOutcome::Parse(e) => match e.unsupported {
                 Some(op) => LoadError::Unsupported { line: e.line, op },
                 None => LoadError::Parse { line: e.line, message: e.message },
             },
         })?;
-        let inputs = (0..ir.n_inputs)
-            .map(|i| InputSpec { name: format!("x{i}"), unit: String::new(), is_time: false })
-            .collect();
-        let outputs = (0..ir.outputs.len()).map(|j| OutputSpec { name: format!("y{j}"), unit: String::new() }).collect();
-        Ok(Program { inner: Arc::new(Inner { ir, inputs, outputs, time_inputs: Vec::new() }) })
+        let (inputs, outputs): (Vec<InputSpec>, Vec<OutputSpec>) = match &ir.decls {
+            Some(d) => (
+                d.inputs.iter()
+                    .map(|i| InputSpec { name: i.name.clone(), unit: i.unit.clone(), is_time: i.time, tick: i.tick })
+                    .collect(),
+                d.outputs.iter().map(|o| OutputSpec { name: o.name.clone(), unit: o.unit.clone() }).collect(),
+            ),
+            None => (
+                (0..ir.n_inputs)
+                    .map(|i| InputSpec { name: format!("x{i}"), unit: String::new(), is_time: false, tick: None })
+                    .collect(),
+                (0..ir.outputs.len()).map(|j| OutputSpec { name: format!("y{j}"), unit: String::new() }).collect(),
+            ),
+        };
+        let time_inputs = inputs.iter().enumerate().filter(|(_, s)| s.is_time).map(|(i, _)| i).collect();
+        Ok(Program { inner: Arc::new(Inner { ir, inputs, outputs, time_inputs }) })
     }
 
-    /// Read and parse an IR file.
+    /// Parse IR from bytes, e.g. a file read by the caller. Bytes that are not
+    /// UTF-8 text are a [`LoadError::Parse`] on the line where they occur.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Program, LoadError> {
+        match std::str::from_utf8(bytes) {
+            Ok(text) => Program::from_ir(text),
+            Err(e) => {
+                let at = e.valid_up_to();
+                let line = 1 + bytes[..at].iter().filter(|&&b| b == b'\n').count();
+                Err(LoadError::Parse { line, message: format!("not UTF-8 text (byte {at})") })
+            }
+        }
+    }
+
+    /// Read and parse an IR file, usually one saved by Python's
+    /// `signal.save(path)`. See [`Program::from_ir`].
     pub fn load(path: impl AsRef<Path>) -> Result<Program, LoadError> {
-        Program::from_ir(&std::fs::read_to_string(path).map_err(LoadError::Io)?)
+        Program::from_bytes(&std::fs::read(path).map_err(LoadError::Io)?)
     }
 
     /// The same program with the given inputs marked as timestamps, replacing
@@ -139,6 +186,7 @@ impl Program {
     ///
     /// IR 1–6 files don't say which inputs are timestamps, so a caller that
     /// knows declares them here; Weir's Python package does this for you.
+    /// IR 7 files declare them, so they need no call to this.
     pub fn with_time_inputs(&self, inputs: &[usize]) -> Result<Program, LoadError> {
         let n = self.inner.inputs.len();
         if let Some(&index) = inputs.iter().find(|&&i| i >= n) {
@@ -182,6 +230,30 @@ impl Program {
     /// The IR version the program was written in.
     pub fn ir_version(&self) -> u32 {
         self.inner.ir.version
+    }
+
+    /// The range of IR versions this engine reads: `(min, max)`.
+    pub fn supported_ir_versions() -> (u32, u32) {
+        (ir::MIN_VERSION, ir::MAX_VERSION)
+    }
+
+    /// The signal's name, from an IR 7 file's `signal` line.
+    pub fn name(&self) -> Option<&str> {
+        self.inner.ir.decls.as_ref()?.signal.as_deref()
+    }
+
+    /// What wrote the file, e.g. `"weir-signals 0.1.0"`, from an IR 7 file's
+    /// `writer` line. For messages only: it never changes behaviour.
+    pub fn writer(&self) -> Option<&str> {
+        self.inner.ir.decls.as_ref()?.writer.as_deref()
+    }
+
+    /// A 64-bit fingerprint of the program: FNV-1a over its node lines and
+    /// its input and output declarations, with whitespace normalised. The
+    /// header, comments and the `writer` and `signal` lines don't count, so
+    /// saving the same signal again, from a newer Weir, gives the same value.
+    pub fn fingerprint(&self) -> u64 {
+        self.inner.ir.fingerprint
     }
 
     /// A fresh live stream: no ticks seen yet.
@@ -390,6 +462,8 @@ pub enum LoadError {
         min: u32,
         /// The newest version this engine reads.
         max: u32,
+        /// What wrote the file, from its `writer` line, if it has one.
+        writer: Option<String>,
     },
     /// The IR text is malformed.
     Parse {
@@ -407,6 +481,17 @@ pub enum LoadError {
         /// The op, e.g. `"cs_rank"`, or `"lanes"` for a panel program's `lanes` line.
         op: String,
     },
+    /// The program needs something only Weir's Python package computes: a
+    /// calendar field such as `hour(t, tz)` (a `derived` line). Python
+    /// computes calendar fields with its time-zone database (design 0003,
+    /// D3), so `signal.save()` refuses such signals; a file with a `derived`
+    /// line was written by hand or by a newer Weir.
+    NeedsPython {
+        /// The 1-based line of the `derived` line.
+        line: usize,
+        /// The calendar field, e.g. `"hour"`.
+        feature: String,
+    },
     /// [`Program::with_time_inputs`] named an input the program doesn't have.
     NoSuchInput {
         /// The index given.
@@ -420,9 +505,21 @@ impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LoadError::Io(e) => write!(f, "cannot read the IR file: {e}"),
-            LoadError::UnsupportedVersion { found, min, max } => {
-                write!(f, "unsupported IR version {found}: this engine reads IR {min} to {max}")
+            LoadError::UnsupportedVersion { found, min, max, writer } => {
+                write!(f, "unsupported IR version {found}: this engine reads IR {min} to {max}")?;
+                if let Some(w) = writer {
+                    write!(f, "; the file was written by {w}")?;
+                }
+                if found > max {
+                    f.write_str("; upgrade weir-signals")?;
+                }
+                Ok(())
             }
+            LoadError::NeedsPython { line, feature } => write!(
+                f,
+                "line {line}: the calendar field `{feature}` is computed by Weir's Python package, \
+                 so this engine can't run the program yet; run it from Python"
+            ),
             LoadError::Parse { line: 0, message } => f.write_str(message),
             LoadError::Parse { line, message } => write!(f, "line {line}: {message}"),
             LoadError::Unsupported { line, op } => write!(

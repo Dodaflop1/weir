@@ -1,0 +1,15 @@
+# IR 3: time windows and a time-based ema over a timestamp input
+weir-ir 3
+inputs 2
+nodes 10
+input 0 1 0.0
+input 0 1 1.0
+trmean 2 0 1 1 30000000.0
+trstd 2 0 1 1 120000000.0
+trmax 2 0 1 1 600000000.0
+tema 2 0 1 1 60000000.0
+lag 1 1 1 1.0
+sub 2 1 6 0
+const 0 1 1000000.0
+div 2 7 8 0
+outputs 5 2 3 4 5 9

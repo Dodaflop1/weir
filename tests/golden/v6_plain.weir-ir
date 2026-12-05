@@ -1,0 +1,10 @@
+# IR 6 without `lanes`: an ordinary single-instrument program
+weir-ir 6
+inputs 1
+nodes 5
+input 0 1 0.0
+lag 1 0 1 1.0
+gt 2 0 1 0
+barssince 1 2 0
+rcount 1 2 1 6.0
+outputs 2 3 4

@@ -29,6 +29,9 @@ from .expr import (_TIME_INPUTS, _TRACES, CALENDAR_FIELDS, TIMEZONES, Expr, _as_
 from .units import ANNOTATION_TYPES, Ratio, Type, tick_text
 
 IR_VERSION = 6  # 6: panel programs (cs_* ops, `lanes 1`); 5: fixed point; other programs still use v4
+# `Signal.save` writes IR 7: IR 6's node lines after declaration lines that name
+# the signal, its inputs (unit, timestamp, tick) and outputs (design 0006, §5.1).
+SAVED_IR_VERSION = 7
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -133,6 +136,10 @@ class IR:
     # Calendar fields (#3), fed to the engines as extra input columns after the
     # signal's own: [(field, tz, index of the timestamp input)]
     derived: list = field(default_factory=list)
+    # Source location of each calendar field in `derived`, for errors (e.g. `save`)
+    derived_locs: list = field(default_factory=list)
+    # Source location of the first `cs_*` op, if any
+    cs_loc: Loc | None = None
 
     @property
     def output(self) -> int:
@@ -200,6 +207,8 @@ class _Lowerer:
         self.cse: dict[tuple, int] = {}
         self.n_inputs = n_inputs
         self.derived = derived if derived is not None else []
+        self.derived_locs: list = []
+        self.cs_loc = None
 
     def intern(self, op, args, params, ty, body=None) -> int:
         nodes = self.nodes
@@ -244,6 +253,7 @@ class _Lowerer:
                 key = (fld, tz, int(e.args[0].params[0]))
                 if key not in self.derived:
                     self.derived.append(key)
+                    self.derived_locs.append(e.loc)
                 memo[id(e)] = self.intern("input", (), (float(self.n_inputs + self.derived.index(key)),), Ratio)
             elif e.op == "scan":
                 memo[id(e)] = self.scan(e, args, params)
@@ -251,6 +261,8 @@ class _Lowerer:
                 memo[id(e)] = idx = self.intern(e.op, args, params, e.ty)
                 self.slots(idx, e.out_types)
             else:
+                if e.op in CS_OPS and self.cs_loc is None:
+                    self.cs_loc = e.loc
                 memo[id(e)] = self.intern(e.op, args, params, e.ty)
         return [memo[id(r)] for r in roots]
 
@@ -291,7 +303,7 @@ def lower(outputs, n_inputs: int) -> IR:
     roots = list(outputs) if isinstance(outputs, (list, tuple)) else [outputs]
     lw = _Lowerer(n_inputs)
     outs = lw.run(roots)
-    return IR([], lw.nodes, outs, lw.derived)
+    return IR([], lw.nodes, outs, lw.derived, lw.derived_locs, lw.cs_loc)
 
 
 # ---------------------------------------------------------------------------
@@ -708,6 +720,74 @@ class Signal:
         """A streaming instance: call ``.update(...)`` once per tick, O(1) work per call."""
         return LiveSignal(self, self._program(_engine(engine, self.ir)).stream())
 
+    # --- saving: a file for Rust's `Program::load` (design 0006) ------------
+    def saved_ir(self) -> str:
+        """The program as IR 7 text, exactly what :meth:`save` writes.
+
+        The text is the compiled program (the same node lines the engines
+        run) after declaration lines naming the signal, each input (its unit,
+        ``time`` for a timestamp, ``tick=p/q`` for a fixed-point price) and
+        each output. Rust loads it with ``weir_signals::Program::load`` or
+        ``Program::from_ir``, and the ``weir-run`` example binary runs it.
+
+        Raises :class:`WeirError` for what the Rust engine can't run yet:
+        calendar fields such as ``hour(t, tz)`` or ``session_open`` (W0501;
+        design 0006, D3) and cross-sectional (panel) programs (W0502)."""
+        self._check_saveable()
+        from . import __version__
+        lines = [f"weir-ir {SAVED_IR_VERSION}", f"writer weir-signals {__version__}",
+                 f"signal {'_'.join(self.name.split()) or 'signal'}"]
+        for i, (name, ty) in enumerate(self.inputs):
+            line = f"input {i} {name} {_unit_token(ty)}"
+            if ty.is_time:
+                line += " time"
+            if ty.tick is not None:
+                line += f" tick={ty.tick.numerator}/{ty.tick.denominator}"
+            lines.append(line)
+        if self.output_names is None:
+            outputs = [("value", self.output_type)]
+        else:
+            outputs = list(self.output_type.items())
+        lines += [f"output {j} {name} {_unit_token(ty)}" for j, (name, ty) in enumerate(outputs)]
+        header, body = self.ir.to_text().split("\n", 1)
+        return "\n".join(lines) + "\n" + body
+
+    def save(self, path) -> None:
+        """Save the compiled program to ``path`` (conventionally ``name.weir-ir``)
+        for the Rust engine: ``weir_signals::Program::load(path)`` runs it with no
+        Python in the process, bit for bit the same as ``backtest`` and ``live``
+        here. See :meth:`saved_ir` for the format and what can't be saved."""
+        text = self.saved_ir()
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+
+    def _check_saveable(self) -> None:
+        diags, seen = [], set()
+        for (fld, tz, src), loc in zip(self.ir.derived, self.ir.derived_locs or [None] * len(self.ir.derived)):
+            # `session_open` / `session_close` read two fields (time of day and local date): name them once
+            session = fld == "time_of_day" or (fld == "local_date" and loc is not None and any(
+                f == "time_of_day" and l == loc for (f, _, _), l in zip(self.ir.derived, self.ir.derived_locs)))
+            what = "`session_open` / `session_close`" if session else f"`{fld}({self.inputs[src][0]}, {tz!r})`"
+            if what in seen:
+                continue
+            seen.add(what)
+            diags.append(Diagnostic(
+                "W0501", f"`{self.name}` can't be saved: it uses the calendar field {what}", loc,
+                "calendar field",
+                ["calendar fields are computed in Python with its time-zone database, and the Rust engine "
+                 "doesn't compute them yet (design 0006, D3)",
+                 "compute the field before the signal and pass it in as an input (e.g. `is_open: Bool`), "
+                 "or run this signal from Python"]))
+        if self.ir.lanes or any(ty.is_category for _, ty in self.inputs):
+            op = next((n.op for n in self.ir.walk() if n.op in CS_OPS), None)
+            what = f"the cross-sectional op `{op}`" if op else "a `Category` input"
+            diags.append(Diagnostic(
+                "W0502", f"`{self.name}` can't be saved: it uses {what}", self.ir.cs_loc, "panel program",
+                ["the Rust engine runs cross-sectional (panel) programs from phase 3 of design 0004; "
+                 "until then they run on the Python engine only"]))
+        if diags:
+            raise WeirError(diags)
+
     def explain(self) -> str:
         """Human-readable IR with units and the live state footprint."""
         ins = ", ".join(f"{n}: {t.name}" for n, t in self.inputs)
@@ -770,6 +850,17 @@ class Signal:
     def __repr__(self) -> str:
         ins = ", ".join(f"{n}: {t.name}" for n, t in self.inputs)
         return f"<weir signal {self.name}({ins}) -> {self._ret_name()}, {len(self.ir.nodes)} nodes>"
+
+
+def _unit_token(ty: Type) -> str:
+    """A unit as one token for a saved file: the annotation's name where there
+    is one (``Price``, ``Ratio``, ``Time``, ...), else the unit's algebraic
+    name (``price/volume``). A tick is declared separately."""
+    base = Type(ty.kind, ty.dims) if ty.tick is not None else ty
+    for name, t in ANNOTATION_TYPES.items():
+        if t == base:
+            return name
+    return "".join(base.name.replace("\u00b7", "*").split())
 
 
 class LiveSignal:

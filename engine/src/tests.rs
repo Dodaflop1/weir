@@ -156,8 +156,8 @@ fn program_metadata() {
 #[test]
 fn load_errors() {
     match Program::from_ir("weir-ir 99\ninputs 0\n") {
-        Err(e @ LoadError::UnsupportedVersion { found: 99, min: 1, max: 6 }) => {
-            assert_eq!(e.to_string(), "unsupported IR version 99: this engine reads IR 1 to 6")
+        Err(e @ LoadError::UnsupportedVersion { found: 99, min: 1, max: 7, writer: None }) => {
+            assert_eq!(e.to_string(), "unsupported IR version 99: this engine reads IR 1 to 7; upgrade weir-signals")
         }
         other => panic!("{other:?}"),
     }
@@ -345,5 +345,88 @@ fn backtest_blocks_carry_state_bit_for_bit() {
                 assert_eq!(o, whole, "t = {t}, block = {block}");
             }
         }
+    }
+}
+
+/// `rolling_sum(x, "10us") / lag(x, 1)` over `(x: Price, t: Time)`, as `signal.save()` writes it.
+const SAVED: &str = "weir-ir 7\nwriter weir-signals 0.1.0\nsignal s\ninput 0 x Price\ninput 1 t Time time\n\
+                     output 0 value Ratio\ninputs 2\nnodes 5\ninput 0 1 0.0\ninput 0 1 1.0\ntrsum 2 0 1 1 10.0\n\
+                     lag 1 0 1 1.0\ndiv 2 2 3 0\noutput 4\n";
+
+#[test]
+fn ir7_declares_inputs_outputs_and_timestamps() {
+    let p = Program::from_ir(SAVED).unwrap();
+    assert_eq!((p.ir_version(), p.name(), p.writer()), (7, Some("s"), Some("weir-signals 0.1.0")));
+    assert_eq!(p.input_index("t"), Some(1));
+    assert_eq!(p.output_index("value"), Some(0));
+    assert!(p.inputs()[1].is_time() && !p.inputs()[0].is_time());
+    let mut s = p.stream();
+    s.update(&[1.0, 5.0]).unwrap();
+    assert_eq!(s.update(&[1.0, 4.0]), Err(TickError::TimeWentBack { input: 1, row: None, last: 5.0, got: 4.0 }));
+    // with_time_inputs still replaces the marks
+    let mut s = p.with_time_inputs(&[]).unwrap().stream();
+    s.update(&[1.0, 5.0]).unwrap();
+    s.update(&[1.0, 4.0]).unwrap();
+    // a tick declaration
+    let ticked = SAVED.replace("input 0 x Price", "input 0 x Price tick=1/100");
+    assert_eq!(Program::from_ir(&ticked).unwrap().inputs()[0].tick(), Some((1, 100)));
+}
+
+#[test]
+fn fingerprint_ignores_writer_signal_comments_and_spacing() {
+    let base = Program::from_ir(SAVED).unwrap().fingerprint();
+    for same in [
+        SAVED.replace("writer weir-signals 0.1.0", "writer weir-signals 9.9.9"),
+        SAVED.replace("signal s\n", "signal renamed\n# a comment\n\n"),
+        SAVED.replace("div 2 2 3 0", "div  2 2\t3 0  "),
+        SAVED.replace("weir-ir 7\n", "# saved by hand\nweir-ir 7\n"),
+    ] {
+        assert_eq!(Program::from_ir(&same).unwrap().fingerprint(), base, "{same}");
+    }
+    for different in [
+        SAVED.replace("lag 1 0 1 1.0", "lag 1 0 1 2.0"),
+        SAVED.replace("input 0 x Price", "input 0 close Price"),
+        SAVED.replace("output 0 value Ratio", "output 0 value Price"),
+        SAVED.replace("input 1 t Time time", "input 1 t Time"),
+    ] {
+        assert_ne!(Program::from_ir(&different).unwrap().fingerprint(), base, "{different}");
+    }
+}
+
+#[test]
+fn ir7_declaration_errors() {
+    let parse_line = |text: &str| match Program::from_ir(text) {
+        Err(LoadError::Parse { line, message }) => (line, message),
+        other => panic!("{text}: {other:?}"),
+    };
+    for (bad, line, needle) in [
+        (SAVED.replace("input 1 t Time time", "input 2 t Time time"), 5, "declare them in order"),
+        (SAVED.replace("input 1 t Time time", "input 1 x Time time"), 5, "declared twice"),
+        (SAVED.replace("input 1 t Time time", "input 1 t Time sometimes"), 5, "unknown input flag"),
+        (SAVED.replace("input 1 t Time time", "input 1 t Time time tick=1/100"), 5, "can't have a tick"),
+        (SAVED.replace("input 0 x Price", "input 0 x Price tick=0/1"), 4, "positive tick"),
+        (SAVED.replace("input 1 t Time time\n", ""), 6, "declares 1 `input` lines"),
+        (SAVED.replace("output 0 value Ratio\n", ""), 13, "declares 0 `output` lines"),
+        (SAVED.replace("output 0 value Ratio", "output 0 value"), 6, "missing output unit"),
+        (SAVED.replace("signal s", "signal s t"), 3, "one `signal <name>` line"),
+        (SAVED.replace("signal s", "nodes 3"), 3, "unexpected `nodes` before `inputs`"),
+        (SAVED.replace("weir-ir 7", "weir-ir 6"), 2, "need IR 7"),
+        (format!("{SAVED}output 4\n"), 15, "unexpected line after the output line"),
+    ] {
+        let (l, message) = parse_line(&bad);
+        assert_eq!(l, line, "{bad}: {message}");
+        assert!(message.contains(needle), "{message}");
+    }
+}
+
+#[test]
+fn derived_lines_need_python() {
+    let text = SAVED.replace("output 0 value Ratio", "derived hour America/New_York 1\noutput 0 value Ratio");
+    match Program::from_ir(&text) {
+        Err(e @ LoadError::NeedsPython { line: 6, .. }) => {
+            assert!(matches!(&e, LoadError::NeedsPython { feature, .. } if feature == "hour"));
+            assert!(e.to_string().contains("calendar field `hour`"), "{e}");
+        }
+        other => panic!("{other:?}"),
     }
 }

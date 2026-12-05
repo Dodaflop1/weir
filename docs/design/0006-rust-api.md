@@ -1,6 +1,6 @@
 # Design: native Rust API for live use (#6)
 
-Status: **approved** (D1–D10 as recommended). **Phase 1 is implemented** (LUC-26, §7): the workspace split, `Program` / `Stream` / `LoadError` / `TickError`, and the timestamp check in the engine. Until IR 7 declares timestamp inputs, `Program::with_time_inputs` marks them (Python's binding does this for you). To keep `weir-signals` free of dependencies, a tick size's numerator and denominator must be at most 2^53 (compile error W0210), so fixed-point conversions run in fixed-size integers. At approval the IR version was renumbered: 4 went to `bars_since`/`rolling_count` (#34) and 5 to fixed-point prices (#38), and 0004's panel programs (LUC-29) then took 6, so the saved format is **IR 7**.
+Status: **approved** (D1–D10 as recommended). **Phase 1 is implemented** (LUC-26, §7): the workspace split, `Program` / `Stream` / `LoadError` / `TickError`, and the timestamp check in the engine. To keep `weir-signals` free of dependencies, a tick size's numerator and denominator must be at most 2^53 (compile error W0210), so fixed-point conversions run in fixed-size integers. At approval the IR version was renumbered: 4 went to `bars_since`/`rolling_count` (#34) and 5 to fixed-point prices (#38), and 0004's panel programs (LUC-29) then took 6, so the saved format is **IR 7**. **Phase 2 is implemented** (LUC-30): IR 7 (§5.1), `signal.save()` / `saved_ir()`, `Program::load` / `from_ir` / `from_bytes`, `fingerprint()`, the golden files in `tests/golden/`, the `weir-run` example binary and the parity tests; user guide in [docs/rust.md](../rust.md). As built: IR 7 files declare their timestamp inputs, so `Program::with_time_inputs` is only needed for IR 1–6 (Python's ctypes binding still sends IR 4–6 and marks them). `save()` refuses panel programs (`cs_*` ops, `Category` inputs) with W0502 rather than write a file nothing can load yet, and calendar fields with W0501 (D3). `LoadError::NeedsPython` and `LoadError::UnsupportedVersion` also carry the line and the file's `writer`. IR 7 allows `#` comment lines, and refuses lines after the final output line. The broker now has 15 per-bar outputs, not 12 (§3.1).
 
 ## 1. Problem
 
@@ -49,7 +49,7 @@ live.warmup(history)
 live.save_state("mean_rev.weir-state")   # snapshot (D7), readable from Rust
 ```
 
-`@strategy` objects save the same way. From Rust they produce the broker's 12 named per-bar outputs (`position`, `equity`, `next_entry`, …); the trade list and intents are derived from those in Python today, and porting that derivation is out of scope (§8).
+`@strategy` objects save the same way. From Rust they produce the broker's named per-bar outputs (15 today) (`position`, `equity`, `next_entry`, …); the trade list and intents are derived from those in Python today, and porting that derivation is out of scope (§8).
 
 ### 3.2 Rust
 

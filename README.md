@@ -493,6 +493,34 @@ step.expected_fills             # what the backtest filled on this bar
 - **Two engines, one result.** The broker runs in Rust (about 20× faster than the Python reference: 200k bars in 0.07 s) and matches the Python reference bit for bit on random strategies, including ones driven by randomly generated programs.
 - **Live replays the backtest.** An independent matcher, written straight from TradingView's rules, executes the live intents bar by bar and must reproduce the backtest's trade list exactly.
 
+## Running a signal from Rust
+
+A production system written in Rust (or C, C++ or Java through the C ABI) can run a signal with no Python in the process. Compile and check it in Python, then save it:
+
+```python
+mean_rev.save("mean_rev.weir-ir")   # IR 7 text: the program, its inputs and outputs, with units
+```
+
+and load it with the [`weir-signals`](engine/) crate:
+
+```rust
+use weir_signals::Program;
+
+let program = Program::load("mean_rev.weir-ir")?;   // or Program::from_ir(include_str!("mean_rev.weir-ir"))?
+let close = program.input_index("close").unwrap();   // resolve names once, at start-up
+let mut stream = program.stream();
+let z: f64 = stream.update(&[101.5])?;               // one tick: the same bits as `backtest` and `live` in Python
+```
+
+The type, unit and lookahead checks stay in one place, the Python compiler; Rust only runs the result. Timestamp inputs are declared in the file, so a tick whose time goes backwards is a `TickError`, not a wrong value. `save()` refuses signals with calendar fields (`hour(t, tz)`, `session_open`, ..., error W0501), which are computed in Python, and panel programs with `cs_*` operators (W0502), which the Rust engine doesn't run yet. To try a saved file without writing Rust, the `weir-run` example binary runs it on a file of columns:
+
+```bash
+cargo run --release --example weir-run -- --describe mean_rev.weir-ir   # inputs, outputs, fingerprint
+cargo run --release --example weir-run -- mean_rev.weir-ir data.cols    # one line of output bits per tick
+```
+
+Tests save random programs and strategies, run them through `weir-run` and require Python's bits exactly. See [Running signals from Rust](docs/rust.md) for the file format, the version policy and the error types, and [design 0006](docs/design/0006-rust-api.md).
+
 ## Limitations and roadmap
 
 Weir v0.1 is a working core, not a finished product. The priorities below come from porting real strategies (the [TradingView case study](case-studies/tradingview-strategies/) and an audit of a forex bot). Weir's guarantees held every time, but the same missing pieces blocked strategy after strategy. Speed never did.
@@ -508,7 +536,7 @@ Weir v0.1 is a working core, not a finished product. The priorities below come f
 - [ ] **JIT compilation** with Cranelift ([#1](https://github.com/Dodaflop1/weir/issues/1)): backtests are already ~1.5× pandas and live updates ~30 ns, so speed is the least-felt limitation.
 - [ ] **Fixed-point prices** (`Price[tick=0.01]`), so price arithmetic is exact.
 - [ ] **Many instruments at once** ([#4](https://github.com/Dodaflop1/weir/issues/4), [design](docs/design/0004-cross-sectional.md)): panel backtests and the `cs_*` operators run on the Python reference engine (see [Many instruments](#many-instruments-panels-and-cross-sections)); Rust lanes, live panels and per-instrument brokers come next.
-- [ ] A native Rust API without the Python call overhead for live use.
+- [ ] **A native Rust API** for live use ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)): `signal.save()` and `weir_signals::Program::load` work (see [Running a signal from Rust](#running-a-signal-from-rust)); allocation and panic guarantees, a C header, state snapshots and the crates.io release come next.
 - [ ] **Wheels on PyPI** with prebuilt engines for Linux, macOS and Windows.
 - [ ] An optional standalone `.weir` syntax for non-Python deployments.
 
