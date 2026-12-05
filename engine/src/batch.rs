@@ -8,7 +8,8 @@
 
 use crate::broker;
 use crate::cs::cs_one;
-use crate::ir::{args_of, Ir, Op};
+use crate::ir::{args_of, one_lane, Ir, Op};
+use crate::portfolio::{self, portfolio_row};
 use crate::kernels::{binary, select, unary, BinOp, Overflow, UnOp, NAN};
 
 /// Ticks per block, chosen by measurement (`bench/results.md`): blocks of
@@ -36,17 +37,11 @@ pub(crate) fn plan(ir: &Ir) -> (Vec<usize>, usize) {
     for (i, op) in ir.ops.iter().enumerate() {
         match op {
             Op::Input(_) | Op::Slot(_) => continue, // a slot's buffer comes with its multi-output node
-            Op::Scan(s) => {
-                for j in 0..s.k {
+            _ => {
+                for j in 0..op.n_outputs() {
                     slot[i + j] = alloc(&mut free);
                 }
             }
-            Op::Broker(_) => {
-                for j in 0..broker::N_OUT {
-                    slot[i + j] = alloc(&mut free);
-                }
-            }
-            _ => slot[i] = alloc(&mut free),
         }
         let mut args = args_of(op);
         args.sort_unstable();
@@ -70,6 +65,7 @@ pub(crate) fn run(ir: &Ir, inputs: &[&[f64]], t: usize, out: &mut [f64]) -> Over
 /// `run` with a given block size (the tests vary it; results never depend on it).
 pub(crate) fn run_blocked(ir: &Ir, inputs: &[&[f64]], t: usize, out: &mut [f64], block: usize) -> Overflow {
     let mut ops = ir.ops.clone(); // fresh kernel state for this run
+    one_lane(&mut ops); // one instrument: a portfolio of one lane, always present
     let mut overflow = Overflow::default();
     let block = block.clamp(1, t.max(1));
     let (slot, n_bufs) = plan(ir);
@@ -111,13 +107,9 @@ pub(crate) fn run_blocked(ir: &Ir, inputs: &[&[f64]], t: usize, out: &mut [f64],
     overflow
 }
 
-/// How many columns node `op` writes: k for a scan or the broker, else 1.
+/// How many columns node `op` writes: k for a scan, the broker or the portfolio, else 1.
 pub(crate) fn n_out(op: &Op) -> usize {
-    match op {
-        Op::Scan(s) => s.k,
-        Op::Broker(_) => broker::N_OUT,
-        _ => 1,
-    }
+    op.n_outputs()
 }
 
 /// Take node `i`'s output buffers out of `bufs` (put them back after).
@@ -151,10 +143,25 @@ pub(crate) fn eval_node<'a>(op: &mut Op, col: &impl Fn(usize) -> &'a [f64], mine
             let caps: Vec<&[f64]> = sc.caps.iter().map(|&c| col(c)).collect();
             sc.run(&caps, mine, len, overflow, start);
         }
+        Op::Portfolio(p) => {
+            // one instrument: a lane of one, always present, row by row through `portfolio_row`
+            let args: Vec<&[f64]> = p.args.iter().map(|&c| col(c)).collect();
+            let mut row = [0.0f64; portfolio::N_ARGS];
+            let mut out = [NAN; portfolio::N_OUT];
+            for r in 0..len {
+                for (x, c) in row.iter_mut().zip(&args) {
+                    *x = c[r];
+                }
+                portfolio_row(p, &[true], &row, &mut out, overflow, start + r);
+                for (o, &y) in mine.iter_mut().zip(&out) {
+                    o[r] = y;
+                }
+            }
+        }
         op => {
             let v = &mut mine[0][..len];
             match op {
-                Op::Input(_) | Op::Slot(_) | Op::Scan(_) | Op::Broker(_) => unreachable!(),
+                Op::Input(_) | Op::Slot(_) | Op::Scan(_) | Op::Broker(_) | Op::Portfolio(_) => unreachable!(),
                 Op::Const(c) => v.fill(*c),
                 Op::Un(u, a) => {
                     let (u, xs) = (*u, col(*a));

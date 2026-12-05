@@ -10,7 +10,8 @@
 
 use crate::broker::{self, Broker};
 use crate::cs::cs_one;
-use crate::ir::{Ir, Op, Scan};
+use crate::ir::{one_lane, Ir, Op, Scan};
+use crate::portfolio::{self, portfolio_row};
 use crate::kernels::{binary, select, unary, Overflow, NAN};
 
 /// One tick of the row schedule over `ops`, shared by `Stream` and scan bodies.
@@ -54,6 +55,17 @@ pub(crate) fn run_range(ops: &mut [Op], vals: &mut [f64], inputs: &[f64], overfl
                 vals[i + 1..i + broker::N_OUT].copy_from_slice(&b.out[1..]);
                 b.out[0]
             }
+            Op::Portfolio(p) => {
+                // one instrument: a lane of one, always present (`one_lane` gave it its lane)
+                let mut args = [0.0f64; portfolio::N_ARGS];
+                for (r, &c) in args.iter_mut().zip(&p.args) {
+                    *r = vals[c];
+                }
+                let mut out = [NAN; portfolio::N_OUT];
+                portfolio_row(p, &[true], &args, &mut out, overflow, row);
+                vals[i + 1..i + portfolio::N_OUT].copy_from_slice(&out[1..]);
+                out[0]
+            }
             Op::Slot(_) => vals[i],
             Op::Cs(c) => {
                 let (x, by, among) = (vals[c.x], c.by.map(|b| vals[b]), c.among.map(|a| vals[a]));
@@ -74,7 +86,9 @@ pub(crate) struct Rows {
 
 impl Rows {
     pub fn new(ir: &Ir) -> Self {
-        Rows { ops: ir.ops.clone(), vals: vec![NAN; ir.ops.len()], overflow: Overflow::default() }
+        let mut ops = ir.ops.clone();
+        one_lane(&mut ops);
+        Rows { ops, vals: vec![NAN; ir.ops.len()], overflow: Overflow::default() }
     }
 
     /// One tick. `inputs` holds one value per program input (checked by the caller).

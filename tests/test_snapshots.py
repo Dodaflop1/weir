@@ -10,8 +10,8 @@ both engines, in the snapshot format of the Rust engine (``docs/rust.md``).
   each engine restores the other's and continues as its own uninterrupted run.
 - **Split point**, on both engines: run all n ticks, or run k, save, restore
   and run the rest: outputs (and a strategy's trades) and the final snapshot
-  are bit-identical. Portfolios (design 0015) run on the Python engine only
-  until LUC-45: their split points are checked there.
+  are bit-identical. Portfolios (design 0015) are checked on the panel row
+  schedule and on one instrument, as live portfolios wait for 0015's phase 4.
 - **Across processes:** a Python snapshot restored by ``weir-run --restore``
   (Rust's ``Stream::restore`` on the saved program) continues bit for bit, and
   ``weir-run --save-state``'s snapshot restores in Python. The golden
@@ -255,7 +255,7 @@ def panel_engines_mismatch(cases) -> str | None:
     return None
 
 
-# --- portfolios (the Python engine, until LUC-45) ------------------------------------
+# --- portfolios (design 0015) ----------------------------------------------------------
 def portfolio_rows(cap):
     """The row schedule's cross-sections from a captured backtest: (values, presence) per row."""
     grids, presence = cap["grids"], np.asarray(cap["presence"])
@@ -267,27 +267,62 @@ def portfolio_rows(cap):
         yield values, presence[t, :listed]
 
 
-def portfolio_mismatch(n=N) -> str | None:
-    for seed in range(n):
-        pf, df = random_portfolio(seed), random_panel(seed)
-        _, cap = run_captured(pf, df)
-        rows = list(portfolio_rows(cap))
-        prog = pf._program(None)
-        a = prog.panel_stream()
-        out_a = [a.update(v, p) for v, p in rows]
+PORTFOLIOS = []
+
+
+def portfolio_cases(n=N):
+    """(seed, portfolio, the row schedule's cross-sections) for random portfolios (design 0015)."""
+    if not PORTFOLIOS:
+        for seed in range(n):
+            pf, df = random_portfolio(seed), random_panel(seed)
+            _, cap = run_captured(pf, df)
+            PORTFOLIOS.append((seed, pf, list(portfolio_rows(cap))))
+    return PORTFOLIOS[:n]
+
+
+def program_of(sig, engine):
+    return sig._program(_engine(engine, sig.ir))
+
+
+def portfolio_mismatch(pairs, n=N) -> str | None:
+    """Split points of the portfolio node on the panel row schedule: B runs k
+    rows on ``engine`` and snapshots, C restores on ``cont`` and runs the rest,
+    A runs everything on ``cont``."""
+    for seed, pf, rows in portfolio_cases(n):
+        for engine, cont in pairs:
+            a = program_of(pf, cont).panel_stream()
+            out_a = [a.update(v, p) for v, p in rows]
+            for k in split_points(len(rows), seed):
+                b = program_of(pf, engine).panel_stream()
+                for v, p in rows[:k]:
+                    b.update(v, p)
+                saved = b.snapshot()
+                try:
+                    c = program_of(pf, cont).restore_panel(saved)
+                except snap.SnapshotError as e:
+                    return f"portfolio {seed} k={k} ({engine} -> {cont}): refused: {e}"
+                if c.snapshot() != saved:
+                    return f"portfolio {seed} k={k} ({engine} -> {cont}): the restored snapshot differs"
+                for t, (v, p) in enumerate(rows[k:], start=k):
+                    if not identical(out_a[t], c.update(v, p)):
+                        return f"portfolio {seed} k={k} ({engine} -> {cont}): row {t} differs"
+                if c.snapshot() != a.snapshot():
+                    return f"portfolio {seed} k={k} ({engine} -> {cont}): final snapshots differ"
+    return None
+
+
+def portfolio_engines_mismatch(n=N) -> str | None:
+    for seed, pf, rows in portfolio_cases(n):
         for k in split_points(len(rows), seed):
-            b = prog.panel_stream()
-            for v, p in rows[:k]:
-                b.update(v, p)
-            saved = b.snapshot()
-            c = prog.restore_panel(saved)
-            if c.snapshot() != saved:
-                return f"portfolio {seed} k={k}: the restored snapshot differs"
-            for t, (v, p) in enumerate(rows[k:], start=k):
-                if not identical(out_a[t], c.update(v, p)):
-                    return f"portfolio {seed} k={k}: row {t} differs"
-            if c.snapshot() != a.snapshot():
-                return f"portfolio {seed} k={k}: final snapshots differ"
+            got = []
+            for engine in ("python", "rust"):
+                st = program_of(pf, engine).panel_stream()
+                for v, p in rows[:k]:
+                    st.update(v, p)
+                got.append(st.snapshot())
+            if got[0] != got[1]:
+                at = next((j for j in range(min(map(len, got))) if got[0][j] != got[1][j]), min(map(len, got)))
+                return f"portfolio {seed} k={k}: the snapshots differ from byte {at}"
     return None
 
 
@@ -352,6 +387,15 @@ class RustEqualsPython(unittest.TestCase):
         self.assertIsNone(panel_engines_mismatch(panel_cases()))
 
     @unittest.skipUnless(HAS_RUST, "Rust engine not built")
+    def test_portfolio_snapshots_are_the_same_bytes(self):
+        """The portfolio node (design 0015): Python writes Rust's layout (0015 §12)."""
+        self.assertIsNone(portfolio_engines_mismatch())
+
+    @unittest.skipUnless(HAS_RUST, "Rust engine not built")
+    def test_each_engine_restores_the_others_portfolios(self):
+        self.assertIsNone(portfolio_mismatch([("python", "rust"), ("rust", "python")]))
+
+    @unittest.skipUnless(HAS_RUST, "Rust engine not built")
     def test_each_engine_restores_the_others(self):
         self.assertIsNone(stream_mismatch(single_cases(), [("python", "rust"), ("rust", "python")]))
 
@@ -369,24 +413,33 @@ class SplitPoint(unittest.TestCase):
         self.assertIsNone(panels_mismatch(panel_cases(), [(e, e) for e in ENGINES]))
 
     def test_portfolios(self):
-        self.assertIsNone(portfolio_mismatch())
+        self.assertIsNone(portfolio_mismatch([(e, e) for e in ENGINES]))
 
     def test_a_portfolio_on_one_instrument(self):
-        """A single stream of a portfolio program writes the node's state in place (a lane of one)."""
+        """A single stream of a portfolio program writes the node's state after
+        its tag (a lane of one); both engines write the same bytes."""
         pf, df = random_portfolio(1), random_panel(1)
         _, cap = run_captured(pf, df)
         presence = np.asarray(cap["presence"])
         lane = int(np.argmax(presence.sum(axis=0)))
         rows = [[float(np.asarray(g)[t, lane]) for g in cap["grids"]] for t in np.flatnonzero(presence[:, lane])]
-        prog = pf._program(None)
-        a, b = prog.stream(), prog.stream()
-        out_a = [a.update_all(r) for r in rows]
         k = len(rows) // 2
-        for r in rows[:k]:
-            b.update_all(r)
-        c = prog.restore(b.snapshot())
-        self.assertTrue(identical(out_a[k:], [c.update_all(r) for r in rows[k:]]))
-        self.assertEqual(a.snapshot(), c.snapshot())
+        saved = {}
+        for engine in ENGINES:
+            prog = program_of(pf, engine)
+            a, b = prog.stream(), prog.stream()
+            out_a = [a.update_all(r) for r in rows]
+            for r in rows[:k]:
+                b.update_all(r)
+            saved[engine] = b.snapshot()
+            for src in ENGINES:
+                if src not in saved:
+                    continue
+                c = prog.restore(saved[src])
+                self.assertTrue(identical(out_a[k:], [c.update_all(r) for r in rows[k:]]))
+                self.assertEqual(a.snapshot(), c.snapshot())
+        if len(saved) == 2:
+            self.assertEqual(saved["python"], saved["rust"])
 
     def test_nan_payloads_and_negative_zero_survive(self):
         """The planted float-round-trip bug's witness: a lag holds NaNs with

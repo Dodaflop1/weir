@@ -36,6 +36,10 @@ SAVED_IR_VERSION = 7
 # (design 0004, phase 5). A program with it is always written as IR 8, with
 # declaration lines, by `save()` and by `to_text()` alike.
 ACCOUNT_IR_VERSION = 8
+# IR 9 is IR 8 plus `portfolio`, the portfolio broker (design 0015, phase 2).
+# A program with it is written as IR 9, with declaration lines, by `save()`
+# and by `to_text()` alike; every other program keeps its version.
+PORTFOLIO_IR_VERSION = 9
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -74,7 +78,7 @@ _STATE = {"lag": lambda p: p[0], "rsum": lambda p: p[0] + 6, "rmean": lambda p: 
           "trsum": lambda p: 6, "trmean": lambda p: 6, "trvar": lambda p: 7, "trstd": lambda p: 7,
           "trmin": lambda p: 1, "trmax": lambda p: 1, "tema": lambda p: 4}
 TIME_WINDOWS = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax"}
-# the portfolio broker (design 0015): a cross-lane node with per-lane outputs, run by the Python engine in phase 1
+# the portfolio broker (design 0015): a cross-lane node with per-lane outputs and one shared account; IR 9
 PORTFOLIO_OP = "portfolio"
 
 
@@ -162,8 +166,12 @@ class IR:
         followed by its body in braces, ending with ``yield <k> <outputs...>``.
         The last line is ``output <i>``, or ``outputs <k> <i...>`` for a
         signal with several outputs. A panel program (one with ``cs_*`` ops,
-        design 0004) is IR 6 and has a ``lanes 1`` line after ``inputs``."""
-        if self.account:
+        design 0004) is IR 6 and has a ``lanes 1`` line after ``inputs``.
+        A panel strategy's account total makes it IR 8, and a portfolio IR 9,
+        both with declaration lines."""
+        if self.portfolio:
+            lines = [f"weir-ir {PORTFOLIO_IR_VERSION}", *self.declarations()]
+        elif self.account:
             lines = [f"weir-ir {ACCOUNT_IR_VERSION}", *self.declarations()]
         else:
             version = IR_VERSION if self.lanes else 5 if self.ticked else 4
@@ -211,7 +219,7 @@ class IR:
 
     @cached_property
     def portfolio(self) -> bool:
-        """Whether the program has a portfolio node (design 0015; the Python engine only, until phase 2)."""
+        """Whether the program has a portfolio node (design 0015; IR 9)."""
         return any(n.op == PORTFOLIO_OP for n in self.walk())
 
     @cached_property
@@ -393,13 +401,6 @@ def _resolve_return(ann):
 # Signals
 # ---------------------------------------------------------------------------
 def _engine(engine: str | None, ir: IR | None = None):
-    if ir is not None and ir.portfolio:
-        # design 0015, phase 1: only the Python reference runs portfolios. As for
-        # `cs_*` ops before 0004's phase 3, "auto" runs them in Python and "rust" says why not.
-        if engine == "rust":
-            raise ValueError("the Rust engine doesn't run portfolios yet (`@portfolio`, design 0015: phase 2); "
-                             "use engine=\"python\" or \"auto\", which run it on the Python reference engine")
-        return None
     if engine in (None, "auto", "rust"):
         from . import engine_rust
         if engine_rust.available():
@@ -804,10 +805,13 @@ class Signal:
         calendar fields such as ``hour(t, tz)`` or ``session_open`` (W0501;
         design 0006, D3). Cross-sectional (panel) programs save like any
         other; their node lines include IR 6's ``lanes 1``, and Rust runs them
-        with ``Program::backtest_panel`` and ``PanelStream``."""
+        with ``Program::backtest_panel`` and ``PanelStream``. A panel
+        strategy's account total is IR 8 and a portfolio (design 0015) IR 9;
+        every other program is IR 7."""
         self._check_saveable()
         from . import __version__
-        version = ACCOUNT_IR_VERSION if self.ir.account else SAVED_IR_VERSION
+        version = (PORTFOLIO_IR_VERSION if self.ir.portfolio else ACCOUNT_IR_VERSION if self.ir.account
+                   else SAVED_IR_VERSION)
         lines = [f"weir-ir {version}", f"writer weir-signals {__version__}",
                  f"signal {'_'.join(self.name.split()) or 'signal'}"]
         for i, (name, ty) in enumerate(self.inputs):
@@ -834,11 +838,6 @@ class Signal:
             f.write(text)
 
     def _check_saveable(self) -> None:
-        if self.ir.portfolio:
-            raise WeirError([Diagnostic(
-                "W0501", f"`{self.name}` can't be saved: it is a portfolio (`@portfolio`)", None, "portfolio",
-                ["the Rust engine runs portfolios from phase 2 of design 0015 (IR 9); until then they run "
-                 "from Python only"])])
         diags, seen = [], set()
         for (fld, tz, src), loc in zip(self.ir.derived, self.ir.derived_locs or [None] * len(self.ir.derived)):
             # `session_open` / `session_close` read two fields (time of day and local date): name them once

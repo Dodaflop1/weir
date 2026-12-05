@@ -1,0 +1,766 @@
+//! The portfolio broker (design 0015): target weights per instrument, one
+//! shared cash account, as one cross-lane node, `portfolio`.
+//!
+//! A line-for-line mirror of `Portfolio` in `python/weir/engine_py.py`, which
+//! is the specification. Every arithmetic expression keeps the Python order
+//! of operations, and every cross-lane sum runs in lane order with Neumaier
+//! compensation, so the two engines agree bit for bit (D11).
+//!
+//! [`portfolio_row`] is the one row function both schedules run (§5.1): the
+//! batch schedule (`panel::run`, and `batch.rs` for one instrument) calls it
+//! row by row over the grid, and the row schedule (`panel::Rows`, and
+//! `stream.rs` for one instrument) calls it once per cross-section. That one
+//! function is the argument for backtest == live; the tests check the bits.
+//!
+//! Each row, as the Python kernel documents it:
+//!
+//! 1. At the open (`fills="tradingview"`): a liquidation flagged at the
+//!    previous close closes every position; otherwise the pending orders
+//!    fill, every sell (lane order), then every buy (lane order), at
+//!    `open ± adv`. A lane with an order that isn't tradable loses it
+//!    (`missed`). In a cash account the buys are scaled by one factor when
+//!    the cash after the sells can't pay for them (W0906).
+//! 2. A delisting lane holding units closes at the close (`delist_*`).
+//! 3. Each present lane with a non-NaN close marks to it; the equity is the
+//!    cash plus the lanes' `units * mark`.
+//! 4. Borrow interest on short notional and negative cash, if any.
+//! 5. With `fills="close"` a pending liquidation closes everything here;
+//!    else, if `rebalance` is true in any present lane, the decision: weights
+//!    clipped, capped and buffered, absent lanes held aside, the equity after
+//!    costs solved for ([`solve_equity`]), and the orders, which wait for the
+//!    next open or fill at this close.
+//! 6. Equity at or below zero flags a liquidation and stops the portfolio.
+//!
+//! **State.** Per lane `units`, `mark`, `pending`, `pend_comm` and `missed`,
+//! and scratch for the decision and the fills; they grow only in
+//! [`Portfolio::add_lanes`] (a listing). Nothing allocates per row. A lane
+//! holding nothing is skipped in every sum, so lanes that haven't listed yet
+//! change no bits.
+//!
+//! On the tick path (design 0006, §4.2): no `unwrap`, `expect`, `panic!` or
+//! `unreachable!` (denied below); every index is below the lane count, which
+//! the callers size the argument and output slices with.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
+use crate::broker::{any_nan, fill_price, Commission};
+use crate::cs::{planted, Bug};
+use crate::kernels::{Neumaier, Overflow, NAN};
+use crate::snapshot::{Reader, SnapshotError, Writer};
+
+/// Per-lane outputs: `units`, `mark`, `weight`, `target`, `order`,
+/// `fill_qty`, `fill_price`, `fill_cost`, `fill_reason`, `delist_qty`,
+/// `delist_price`, `delist_cost`, `missed`.
+pub const N_LANE_OUT: usize = 13;
+/// Account outputs, the same in every present lane: `equity`, `cash`,
+/// `gross`, `net`, `turnover`, `costs`, `borrow`, `rebalanced`, `scaled`,
+/// `clipped`, `shortfalls`, `stopped`.
+pub const N_ACCOUNT_OUT: usize = 12;
+/// Every output of the node, per lane: the lane's, then the account's.
+pub const N_OUT: usize = N_LANE_OUT + N_ACCOUNT_OUT;
+/// Args per lane: `open`, `close`, `weight`, `rebalance`, `delist`, `lot`, `t`.
+pub const N_ARGS: usize = 7;
+/// Params: capital, fill model, adverse move, the commission's rate, per
+/// unit and per order, long only, max gross, cash buffer, borrow rate,
+/// minimum notional, cost basis, absent lanes.
+pub const N_PARAMS: usize = 13;
+
+// the args, in order
+const OPEN: usize = 0;
+const CLOSE: usize = 1;
+const WEIGHT: usize = 2;
+const REBALANCE: usize = 3;
+const DELIST: usize = 4;
+const TIME: usize = 6;
+
+// output slots of a fill: the rebalance / liquidation fill, and the delisting close
+const FILL: usize = 5;
+const DELIST_FILL: usize = 9;
+const REASON: usize = 8;
+
+/// `fill_reason` codes (a delisting is in `delist_*`).
+const FILL_REBALANCE: f64 = 1.0;
+const FILL_LIQUIDATION: f64 = 2.0;
+const FILL_DELIST: f64 = 3.0;
+
+/// The cost solve's step cap (§5.3).
+pub(crate) const SOLVE_MAX_STEPS: usize = 32;
+/// Borrow accrues per year of 365.25 days, in microseconds.
+const YEAR_US: f64 = 365.25 * 86_400_000_000.0;
+/// A cash shortfall smaller than this fraction of the buys is rounding, not a shortfall.
+const SHORTFALL_TOL: f64 = 1e-12;
+
+/// The portfolio node: its parameters, per-lane state and the account.
+#[derive(Clone, Debug)]
+pub(crate) struct Portfolio {
+    /// Node indices of the args, in order (`N_ARGS`).
+    pub args: [usize; N_ARGS],
+    // params
+    at_close: bool,
+    adv: f64,
+    comm: Commission,
+    long_only: bool,
+    max_gross: f64,
+    buffer: f64,
+    borrow_rate: f64,
+    pre_trade: bool,
+    last_close: bool,
+    cash_account: bool,
+    // per-lane state
+    n: usize,
+    units: Vec<f64>,
+    /// The last non-NaN close; NaN before the first.
+    mark: Vec<f64>,
+    /// The order waiting for the next open (units, signed).
+    pending: Vec<f64>,
+    /// Its commission, with `cost_basis="pre_trade"`.
+    pend_comm: Vec<f64>,
+    missed: Vec<f64>,
+    // per-lane scratch
+    w: Vec<f64>,
+    c: Vec<f64>,
+    px: Vec<f64>,
+    q: Vec<f64>,
+    q_comm: Vec<f64>,
+    idx: Vec<usize>,
+    // the account
+    cash: f64,
+    last_t: f64,
+    stopped: bool,
+    liquidating: bool,
+    costs: f64,
+    borrowed: f64,
+    scaled: u64,
+    clipped: u64,
+    shortfalls: u64,
+}
+
+/// The parameters' checks: `Ok(v)` for a flag of 0 or 1 (as `bool`).
+fn flag(v: f64, what: &str) -> Result<bool, String> {
+    if v == 0.0 || v == 1.0 {
+        Ok(v == 1.0)
+    } else {
+        Err(format!("`portfolio`: invalid {what} {v} (0 or 1)"))
+    }
+}
+
+impl Portfolio {
+    /// A portfolio with no lanes yet, from the node's args and params (the
+    /// IR's order, `engine_py.Portfolio`'s too).
+    pub(crate) fn new(args: &[usize], p: &[f64]) -> Result<Portfolio, String> {
+        let (Ok(args), [capital, fills, adv, rate, unit, order, long_only, max_gross, buffer, borrow, min_notional,
+                        cost_basis, absent]) = (<[usize; N_ARGS]>::try_from(args), p) else {
+            return Err(format!("`portfolio` takes {N_ARGS} args and {N_PARAMS} params"));
+        };
+        if let Some(bad) = p.iter().find(|v| !v.is_finite()) {
+            return Err(format!("`portfolio`: every parameter must be finite, not {bad}"));
+        }
+        // all finite (above), so the comparisons are total
+        if *capital <= 0.0 || *max_gross <= 0.0 || *buffer < 0.0 || *buffer >= 1.0 || *borrow < 0.0 {
+            return Err("`portfolio`: needs capital > 0, max_gross > 0, 0 <= cash_buffer < 1 and borrow >= 0".into());
+        }
+        if *min_notional != 0.0 {
+            return Err("`portfolio`: a minimum notional arrives with lots in phase 3 of design 0015".into());
+        }
+        let long_only = flag(*long_only, "long-only flag")?;
+        Ok(Portfolio {
+            args,
+            at_close: flag(*fills, "fill model")?,
+            adv: *adv,
+            comm: Commission { rate: *rate, unit: *unit, order: *order },
+            long_only,
+            max_gross: *max_gross,
+            buffer: *buffer,
+            borrow_rate: *borrow,
+            pre_trade: flag(*cost_basis, "cost basis")?,
+            last_close: flag(*absent, "absent rule")?,
+            cash_account: long_only && *max_gross <= 1.0,
+            n: 0,
+            units: Vec::new(),
+            mark: Vec::new(),
+            pending: Vec::new(),
+            pend_comm: Vec::new(),
+            missed: Vec::new(),
+            w: Vec::new(),
+            c: Vec::new(),
+            px: Vec::new(),
+            q: Vec::new(),
+            q_comm: Vec::new(),
+            idx: Vec::new(),
+            cash: *capital,
+            last_t: NAN,
+            stopped: false,
+            liquidating: false,
+            costs: 0.0,
+            borrowed: 0.0,
+            scaled: 0,
+            clipped: 0,
+            shortfalls: 0,
+        })
+    }
+
+    /// The number of lanes.
+    #[inline]
+    pub(crate) fn lanes(&self) -> usize {
+        self.n
+    }
+
+    /// Grow to `n` lanes; each new lane holds nothing and has no mark (a
+    /// listing). Allocates only when the arrays grow past what is reserved.
+    pub(crate) fn add_lanes(&mut self, n: usize) {
+        while self.n < n {
+            let stale = planted(Bug::StaleNewLane) && self.n > 0;
+            let lane0 = |v: &Vec<f64>, fresh: f64| if stale { v[0] } else { fresh };
+            let (u, m, p, pc, mi) = (lane0(&self.units, 0.0), lane0(&self.mark, NAN), lane0(&self.pending, 0.0),
+                                     lane0(&self.pend_comm, 0.0), lane0(&self.missed, 0.0));
+            self.units.push(u);
+            self.mark.push(m);
+            self.pending.push(p);
+            self.pend_comm.push(pc);
+            self.missed.push(mi);
+            self.w.push(0.0);
+            self.c.push(0.0);
+            self.px.push(NAN);
+            self.q.push(0.0);
+            self.q_comm.push(0.0);
+            self.idx.push(0);
+            self.n += 1;
+        }
+    }
+
+    /// Room for `n` lanes in total, so that adding them doesn't allocate.
+    pub(crate) fn reserve(&mut self, n: usize) {
+        let more = n.saturating_sub(self.n);
+        for v in [&mut self.units, &mut self.mark, &mut self.pending, &mut self.pend_comm, &mut self.missed,
+                  &mut self.w, &mut self.c, &mut self.px, &mut self.q, &mut self.q_comm] {
+            v.reserve(more);
+        }
+        self.idx.reserve(more);
+    }
+
+    /// Set the cash, and lane j's units to `units[j]` at a mark of 1 (tests only).
+    #[cfg(test)]
+    pub(crate) fn set_holdings_for_tests(&mut self, cash: f64, units: &[f64]) {
+        self.cash = cash;
+        for (j, &u) in units.iter().enumerate() {
+            self.units[j] = u;
+            self.mark[j] = 1.0;
+        }
+    }
+
+    /// Its state for a snapshot (design 0015, §5.5): the lane count, then
+    /// each lane's `units`, `mark`, `pending`, `pend_comm` and `missed`, then
+    /// the account. The scratch arrays are not state: every row writes them
+    /// before reading them.
+    pub(crate) fn save(&self, w: &mut Writer) {
+        w.usize(self.n);
+        for j in 0..self.n {
+            for v in [self.units[j], self.mark[j], self.pending[j], self.pend_comm[j], self.missed[j]] {
+                w.f64(v);
+            }
+        }
+        for v in [self.cash, self.last_t, self.costs, self.borrowed] {
+            w.f64(v);
+        }
+        w.bool(self.stopped);
+        w.bool(self.liquidating);
+        for v in [self.scaled, self.clipped, self.shortfalls] {
+            w.u64(v);
+        }
+    }
+
+    /// Load what `save` wrote into a portfolio with the same lanes (restoring
+    /// adds the lanes first): another lane count is `Corrupt`.
+    pub(crate) fn load(&mut self, r: &mut Reader) -> Result<(), SnapshotError> {
+        let n = r.usize()?;
+        r.check(n == self.n, "a portfolio's lane count differs from the stream's")?;
+        for j in 0..n {
+            for v in [&mut self.units[j], &mut self.mark[j], &mut self.pending[j], &mut self.pend_comm[j],
+                      &mut self.missed[j]] {
+                *v = r.f64()?;
+            }
+        }
+        for v in [&mut self.cash, &mut self.last_t, &mut self.costs, &mut self.borrowed] {
+            *v = r.f64()?;
+        }
+        self.stopped = r.bool()?;
+        self.liquidating = r.bool()?;
+        for v in [&mut self.scaled, &mut self.clipped, &mut self.shortfalls] {
+            *v = r.u64()?;
+        }
+        Ok(())
+    }
+
+    // --- pieces ------------------------------------------------------------------
+
+    /// 0014's commission on `q` units filled at `px` (point value 1).
+    #[inline]
+    fn comm_at(&self, q: f64, px: f64) -> f64 {
+        self.comm.on(q, 1.0, px)
+    }
+
+    /// The cost of trading notional `d` (signed) in lane `i` at `px[i]`:
+    /// commission at the fill price plus the adverse move on every unit.
+    #[inline]
+    fn cost(&self, i: usize, d: f64) -> f64 {
+        if d == 0.0 {
+            return 0.0;
+        }
+        let px = self.px[i];
+        let q = d.abs() / px;
+        let side = if d > 0.0 { 1.0 } else { -1.0 };
+        self.comm_at(q, px + side * self.adv) + q * self.adv
+    }
+
+    /// The commission part of `cost` (the pre-trade basis books it on each fill).
+    #[inline]
+    fn commission(&self, i: usize, d: f64) -> f64 {
+        if d == 0.0 {
+            return 0.0;
+        }
+        let px = self.px[i];
+        let side = if d > 0.0 { 1.0 } else { -1.0 };
+        self.comm_at(d.abs() / px, px + side * self.adv)
+    }
+
+    /// cash + Σ units * mark over lanes holding units, in lane order (Neumaier).
+    fn account(&self) -> f64 {
+        if planted(Bug::PortfolioValueOrder) {
+            let mut v: Vec<f64> = (0..self.n).filter(|&j| self.units[j] != 0.0).map(|j| self.units[j] * self.mark[j])
+                .collect();
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let mut acc = Neumaier::default();
+            acc.add(self.cash);
+            for x in v {
+                acc.add(x);
+            }
+            return acc.value();
+        }
+        let mut acc = Neumaier::default();
+        acc.add(self.cash);
+        for j in 0..self.n {
+            if self.units[j] != 0.0 {
+                acc.add(self.units[j] * self.mark[j]);
+            }
+        }
+        acc.value()
+    }
+
+    /// Fill `q` units of lane `j` at `raw` moved by `adv` against the trader;
+    /// `comm` NaN means 0014's commission on this fill. Writes the fill to
+    /// the lane's outputs at `slot` (`FILL` or `DELIST_FILL`).
+    #[allow(clippy::too_many_arguments)]
+    fn fill(&mut self, j: usize, q: f64, raw: f64, comm: f64, reason: f64, out: &mut [f64], slot: usize,
+            overflow: &mut Overflow, row: usize) {
+        let side = if q > 0.0 { 1.0 } else { -1.0 };
+        let px = fill_price(raw, side * self.adv, false, overflow, row);
+        let comm = if comm.is_nan() { self.comm_at(q, px) } else { comm };
+        self.cash = (self.cash - q * px) - comm;
+        self.units[j] += q;
+        self.costs += comm;
+        let o = &mut out[j * N_OUT..(j + 1) * N_OUT];
+        o[slot] = q;
+        o[slot + 1] = px;
+        o[slot + 2] = comm;
+        if slot == FILL {
+            o[REASON] = reason;
+        }
+    }
+
+    /// Fill `q[j]` units of each lane at `px[j]` (`q_comm[j]` NaN: 0014's
+    /// commission): every sell, then every buy, each in lane order (§5.4).
+    fn fill_orders(&mut self, reason: f64, out: &mut [f64], overflow: &mut Overflow, row: usize) {
+        if planted(Bug::BuysBeforeSells) {
+            self.fill_buys(reason, out, overflow, row);
+            self.fill_sells(reason, out, overflow, row);
+            return;
+        }
+        self.fill_sells(reason, out, overflow, row);
+        self.fill_buys(reason, out, overflow, row);
+    }
+
+    fn fill_sells(&mut self, reason: f64, out: &mut [f64], overflow: &mut Overflow, row: usize) {
+        for j in 0..self.n {
+            let q = self.q[j];
+            if q < 0.0 {
+                self.fill(j, q, self.px[j], self.q_comm[j], reason, out, FILL, overflow, row);
+            }
+        }
+    }
+
+    /// The buys; in a cash account, those the cash after the sells can't pay
+    /// for are scaled by one common factor `k = (cash - F) / (needed - F)`,
+    /// with `F` the buys' per-order commissions.
+    fn fill_buys(&mut self, reason: f64, out: &mut [f64], overflow: &mut Overflow, row: usize) {
+        let n = self.n;
+        let mut k = 1.0;
+        if self.cash_account && reason == FILL_REBALANCE {
+            let mut needed = Neumaier::default();
+            let mut fixed = Neumaier::default(); // per-order commissions: they don't shrink with the quantity
+            let mut any_buy = false;
+            for j in 0..n {
+                let q = self.q[j];
+                if q > 0.0 {
+                    any_buy = true;
+                    let px = self.px[j] + self.adv;
+                    let c = if self.q_comm[j].is_nan() {
+                        fixed.add(self.comm.order);
+                        self.comm_at(q, px)
+                    } else {
+                        self.q_comm[j] // a pre-trade commission scales with the fill
+                    };
+                    needed.add(q * px + c);
+                }
+            }
+            let need = needed.value();
+            if any_buy && need - self.cash > SHORTFALL_TOL * need {
+                let f = fixed.value();
+                k = if self.cash > f { (self.cash - f) / (need - f) } else { 0.0 };
+                self.shortfalls += 1;
+            }
+        }
+        for j in 0..n {
+            let (mut q, mut c) = (self.q[j], self.q_comm[j]);
+            if q > 0.0 {
+                if k != 1.0 {
+                    q *= k;
+                    c *= k; // NaN stays NaN: 0014's commission on the scaled fill
+                }
+                if q > 0.0 {
+                    self.fill(j, q, self.px[j], c, reason, out, FILL, overflow, row);
+                }
+            }
+        }
+    }
+
+    /// The raw price lane `j` trades at on this row, or NaN if it can't trade.
+    #[inline]
+    fn price(&self, j: usize, present: &[bool], o: f64, c: f64) -> f64 {
+        if present[j] && !any_nan(&[o, c]) {
+            return if self.at_close { c } else { o };
+        }
+        if (self.last_close || planted(Bug::AbsentTradesAtMark)) && !self.mark[j].is_nan() {
+            return self.mark[j];
+        }
+        NAN
+    }
+
+    fn liquidate(&mut self, present: &[bool], args: &[f64], out: &mut [f64], overflow: &mut Overflow, row: usize) {
+        let n = self.n;
+        for j in 0..n {
+            self.q[j] = 0.0;
+            self.q_comm[j] = NAN;
+            if self.units[j] != 0.0 {
+                let px = self.price(j, present, args[OPEN * n + j], args[CLOSE * n + j]);
+                self.px[j] = px;
+                if !px.is_nan() {
+                    self.q[j] = -self.units[j];
+                }
+            }
+        }
+        self.fill_orders(FILL_LIQUIDATION, out, overflow, row);
+        if self.units.iter().all(|&u| u == 0.0) {
+            self.liquidating = false;
+        }
+    }
+
+    /// D2: the row rebalances when `rebalance` is true in any present lane.
+    fn rebalancing(&self, present: &[bool], reb: &[f64]) -> bool {
+        if planted(Bug::RebalanceEveryBar) {
+            return present[..self.n].iter().any(|&p| p);
+        }
+        if planted(Bug::RebalanceLaneZero) {
+            return self.n > 0 && present[0] && !reb[0].is_nan() && reb[0] != 0.0;
+        }
+        (0..self.n).any(|j| present[j] && !reb[j].is_nan() && reb[j] != 0.0)
+    }
+
+    /// Step 5: set the orders (`q` and `q_comm`, or `pending`), write each
+    /// lane's `target`, and return the turnover (NaN if no trade).
+    fn decide(&mut self, present: &[bool], args: &[f64], equity: f64, out: &mut [f64]) -> f64 {
+        let n = self.n;
+        let (o, c, w, dl) = (&args[OPEN * n..(OPEN + 1) * n], &args[CLOSE * n..(CLOSE + 1) * n],
+                             &args[WEIGHT * n..(WEIGHT + 1) * n], &args[DELIST * n..(DELIST + 1) * n]);
+        let mut part = 0; // participating lanes, in lane order, go to idx[..part]
+        let mut clipped = false;
+        let mut gross = Neumaier::default();
+        for j in 0..n {
+            self.q[j] = 0.0;
+            self.q_comm[j] = NAN;
+            self.w[j] = 0.0;
+            let mut x;
+            if present[j] && !any_nan(&[o[j], c[j]]) {
+                x = w[j];
+                if x.is_nan() || (!dl[j].is_nan() && dl[j] != 0.0) {
+                    x = 0.0;
+                }
+                if self.long_only && x < 0.0 {
+                    x = 0.0;
+                    clipped = true;
+                }
+                self.px[j] = c[j];
+            } else if self.last_close && !self.mark[j].is_nan() {
+                x = 0.0;
+                self.px[j] = self.mark[j];
+            } else {
+                continue;
+            }
+            self.w[j] = x;
+            self.idx[part] = j;
+            part += 1;
+            if x != 0.0 {
+                gross.add(x.abs());
+            }
+        }
+        if clipped {
+            self.clipped += 1;
+        }
+        let g = gross.value();
+        let mut scale = 1.0;
+        if g > self.max_gross {
+            scale = self.max_gross / g;
+            self.scaled += 1;
+        }
+        let keep = 1.0 - self.buffer;
+        let mut held = Neumaier::default(); // the value of lanes that don't take part (absent), held aside
+        let mut m = 0;
+        let mut k = 0;
+        for j in 0..n {
+            if m < part && self.idx[m] == j {
+                m += 1;
+                if scale != 1.0 {
+                    self.w[j] *= scale;
+                }
+                self.w[j] *= keep;
+                self.c[j] = self.units[j] * self.px[j];
+                out[j * N_OUT + 3] = self.w[j];
+                if self.w[j] != 0.0 || self.units[j] != 0.0 {
+                    self.idx[k] = j; // the solve's lanes: idx[..k] (k <= m, so participants not yet read stay intact)
+                    k += 1;
+                }
+            } else if self.units[j] != 0.0 {
+                held.add(self.units[j] * self.mark[j]);
+            }
+        }
+        let t_eq = equity - held.value();
+        if equity <= 0.0 || t_eq <= 0.0 {
+            return NAN; // a bust account doesn't rebalance (step 6 liquidates it)
+        }
+        let (x_cost, v_after);
+        if self.pre_trade {
+            x_cost = t_eq;
+            let mut acc = Neumaier::default();
+            for &i in &self.idx[..k] {
+                acc.add(self.cost(i, self.w[i] * t_eq - self.c[i]));
+            }
+            v_after = t_eq - acc.value();
+        } else {
+            v_after = solve_equity(t_eq, &self.idx[..k], |i, x| self.cost(i, self.w[i] * x - self.c[i]));
+            x_cost = v_after;
+        }
+        if v_after.is_nan() || v_after <= 0.0 {
+            return NAN;
+        }
+        let mut traded = Neumaier::default();
+        for m in 0..k {
+            let i = self.idx[m];
+            traded.add((self.w[i] * x_cost - self.c[i]).abs());
+            let d = (self.w[i] * v_after) / self.px[i] - self.units[i];
+            if self.pre_trade {
+                self.q_comm[i] = self.commission(i, self.w[i] * t_eq - self.c[i]);
+            }
+            if self.at_close {
+                self.q[i] = d;
+            } else {
+                self.pending[i] = d;
+                self.pend_comm[i] = if self.pre_trade { self.q_comm[i] } else { 0.0 };
+            }
+        }
+        traded.value() / equity
+    }
+}
+
+/// The equity left after a rebalance's costs (design 0015, §5.3): the fixed
+/// point of `f(x) = t - Σ cost(i, x)` over the lanes `idx`, summed in lane
+/// order with Neumaier compensation. Iterates `x0 = t, x_{n+1} = f(x_n)`
+/// and stops when `x_{n+1} == x_n`; on a two-cycle of adjacent floats
+/// (`x_{n+1} == x_{n-1}`) it takes `min(x_n, x_{n+1})`; after
+/// `SOLVE_MAX_STEPS` steps the minimum of the last two. The result depends on
+/// the inputs only, so every engine and schedule gets the same bits.
+pub(crate) fn solve_equity(t: f64, idx: &[usize], cost: impl Fn(usize, f64) -> f64) -> f64 {
+    let f = |x: f64| {
+        let mut acc = Neumaier::default();
+        for &i in idx {
+            acc.add(cost(i, x));
+        }
+        t - acc.value()
+    };
+    if planted(Bug::SolvePreTrade) {
+        return f(t);
+    }
+    let (mut prev, mut x) = (NAN, t);
+    for _ in 0..SOLVE_MAX_STEPS {
+        let nxt = f(x);
+        if nxt == x {
+            return nxt;
+        }
+        if nxt == prev {
+            return two_cycle(x, nxt);
+        }
+        prev = x;
+        x = nxt;
+    }
+    two_cycle(prev, x)
+}
+
+/// The solve's tie-break between its last two iterates: the smaller, the
+/// more conservative equity (fewer units bought).
+#[inline]
+pub(crate) fn two_cycle(a: f64, b: f64) -> f64 {
+    if planted(Bug::TwoCycleMax) {
+        return if a >= b { a } else { b };
+    }
+    if a <= b {
+        a
+    } else {
+        b
+    }
+}
+
+/// One row of the portfolio over its lanes (§5.1): the function both
+/// schedules run. With `n = state.lanes()`:
+///
+/// - `present[j]` (at least `n` entries) says whether lane j has this row;
+/// - `args[a * n + j]` is arg `a` (`N_ARGS`, in order) of lane j: only
+///   present lanes' values are read;
+/// - `out[j * N_OUT + m]` gets output m of lane j, written for present lanes
+///   (an absent lane's slots may hold a fill with `absent="last_close"`,
+///   and are not outputs).
+pub(crate) fn portfolio_row(state: &mut Portfolio, present: &[bool], args: &[f64], out: &mut [f64],
+                            overflow: &mut Overflow, row: usize) {
+    let s = state;
+    let n = s.n;
+    for j in 0..n {
+        if present[j] {
+            let oj = &mut out[j * N_OUT..j * N_OUT + N_LANE_OUT];
+            oj.fill(NAN);
+            oj[REASON] = 0.0;
+        }
+    }
+
+    // 1. the open
+    if !s.at_close {
+        if s.liquidating {
+            s.liquidate(present, args, out, overflow, row);
+        } else {
+            for j in 0..n {
+                s.q[j] = 0.0;
+                s.q_comm[j] = NAN;
+                if s.pending[j] != 0.0 {
+                    let px = s.price(j, present, args[OPEN * n + j], args[CLOSE * n + j]);
+                    s.px[j] = px;
+                    if px.is_nan() {
+                        s.missed[j] += 1.0;
+                    } else {
+                        s.q[j] = s.pending[j];
+                        if s.pre_trade {
+                            s.q_comm[j] = s.pend_comm[j];
+                        }
+                    }
+                    s.pending[j] = 0.0;
+                    s.pend_comm[j] = 0.0;
+                }
+            }
+            s.fill_orders(FILL_REBALANCE, out, overflow, row);
+        }
+    }
+
+    // 2. delistings: close at the close
+    if !planted(Bug::DelistingLeftOpen) {
+        for j in 0..n {
+            let dl = args[DELIST * n + j];
+            if present[j] && !dl.is_nan() && dl != 0.0 && s.units[j] != 0.0 {
+                let (o, c) = (args[OPEN * n + j], args[CLOSE * n + j]);
+                if !any_nan(&[o, c]) {
+                    let q = -s.units[j];
+                    s.fill(j, q, c, NAN, FILL_DELIST, out, DELIST_FILL, overflow, row);
+                }
+            }
+        }
+    }
+
+    // 3. mark to market
+    for j in 0..n {
+        let c = args[CLOSE * n + j];
+        if present[j] && !c.is_nan() {
+            s.mark[j] = c;
+        }
+    }
+    // 4. borrow
+    if s.borrow_rate > 0.0 {
+        let tt = (0..n).find(|&j| present[j]).map_or(NAN, |j| args[TIME * n + j]);
+        if !tt.is_nan() && !s.last_t.is_nan() {
+            let mut short = Neumaier::default();
+            for j in 0..n {
+                let v = if s.units[j] != 0.0 { s.units[j] * s.mark[j] } else { 0.0 };
+                if v < 0.0 {
+                    short.add(-v);
+                }
+            }
+            if s.cash < 0.0 {
+                short.add(-s.cash);
+            }
+            let interest = s.borrow_rate * ((tt - s.last_t) / YEAR_US) * short.value();
+            s.cash -= interest;
+            s.borrowed += interest;
+        }
+        if !tt.is_nan() {
+            s.last_t = tt;
+        }
+    }
+    let equity = s.account();
+
+    // 5. a liquidation at the close, or the rebalance decision
+    let (mut turnover, mut rebalanced) = (NAN, 0.0);
+    if s.at_close && s.liquidating {
+        s.liquidate(present, args, out, overflow, row);
+    } else if !s.stopped && s.rebalancing(present, &args[REBALANCE * n..(REBALANCE + 1) * n]) {
+        rebalanced = 1.0;
+        turnover = s.decide(present, args, equity, out);
+        if s.at_close {
+            s.fill_orders(FILL_REBALANCE, out, overflow, row);
+        }
+    }
+
+    // 6. the account, and the bust check
+    let equity = s.account();
+    if equity <= 0.0 && !s.stopped {
+        s.stopped = true;
+        s.pending[..n].fill(0.0);
+        s.pend_comm[..n].fill(0.0);
+        s.liquidating = s.units.iter().any(|&u| u != 0.0);
+    }
+    let (mut gross, mut net) = (Neumaier::default(), Neumaier::default());
+    for j in 0..n {
+        if s.units[j] != 0.0 {
+            let v = s.units[j] * s.mark[j];
+            gross.add(v.abs());
+            net.add(v);
+        }
+    }
+    let flag = |b: bool| if b { 1.0 } else { 0.0 };
+    let acct = [equity, s.cash, gross.value(), net.value(), turnover, s.costs, s.borrowed, rebalanced,
+                s.scaled as f64, s.clipped as f64, s.shortfalls as f64, flag(s.stopped)];
+    for j in 0..n {
+        if !present[j] {
+            continue;
+        }
+        let oj = &mut out[j * N_OUT..(j + 1) * N_OUT];
+        let u = s.units[j];
+        oj[0] = u;
+        oj[1] = s.mark[j];
+        oj[2] = if u == 0.0 { 0.0 } else { (u * s.mark[j]) / equity };
+        oj[4] = s.pending[j];
+        oj[12] = s.missed[j];
+        oj[N_LANE_OUT..].copy_from_slice(&acct);
+    }
+}

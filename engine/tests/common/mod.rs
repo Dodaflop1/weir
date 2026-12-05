@@ -85,9 +85,11 @@ pub enum Kind {
     Panel,
     /// A panel strategy (IR 8): a broker per lane and the account totals.
     PanelStrategy,
+    /// A portfolio (IR 9, design 0015): target weights and one shared account.
+    Portfolio,
 }
 
-pub const KINDS: [Kind; 4] = [Kind::Signal, Kind::Strategy, Kind::Panel, Kind::PanelStrategy];
+pub const KINDS: [Kind; 5] = [Kind::Signal, Kind::Strategy, Kind::Panel, Kind::PanelStrategy, Kind::Portfolio];
 
 const UNARY: [&str; 8] = ["neg", "abs", "sign", "log", "exp", "sqrt", "not", "isnan"];
 const BINARY: [&str; 14] = ["add", "sub", "mul", "div", "min2", "max2", "gt", "ge", "lt", "le", "eq", "ne", "and", "or"];
@@ -260,6 +262,37 @@ impl Gen<'_> {
         first
     }
 
+    /// A portfolio on `open` (node 0) and `close` (node 3) with random
+    /// weights, rebalance and delisting flags from what came before, random
+    /// valid parameters, and the clock now and then; then its 24 slots.
+    fn portfolio(&mut self) -> usize {
+        let (w, reb, delist) = (self.any(), self.any(), self.any());
+        let lot = self.nan_const();
+        let t = if self.rng.below(2) == 0 { self.time_node } else { lot };
+        let r = &mut *self.rng;
+        let p: [f64; 13] = [
+            *r.pick(&[1_000.0, 100_000.0]),
+            r.below(2) as f64,
+            *r.pick(&[0.0, 0.05]),
+            *r.pick(&[0.0, 0.001, 0.5]),
+            *r.pick(&[0.0, 0.01]),
+            *r.pick(&[0.0, 1.0]),
+            r.below(2) as f64,
+            *r.pick(&[1.0, 2.0, 1e-300]),
+            *r.pick(&[0.0, 0.01, 0.5]),
+            *r.pick(&[0.0, 0.03, 1e300]),
+            0.0,
+            r.below(2) as f64,
+            r.below(2) as f64,
+        ];
+        let p_s: Vec<String> = p.iter().map(|v| format!("{v:?}")).collect();
+        let first = self.push(format!("portfolio 7 0 3 {w} {reb} {delist} {lot} {t} 13 {}", p_s.join(" ")));
+        for j in 1..25 {
+            self.push(format!("slot 1 {first} 1 {j}.0"));
+        }
+        first
+    }
+
     fn nan_const(&mut self) -> usize {
         self.push("const 0 1 nan".into())
     }
@@ -282,12 +315,12 @@ impl Gen<'_> {
     }
 }
 
-/// A random valid program of `kind` (IR 7, or IR 8 for a panel strategy).
-/// Its inputs are numbered values, then a timestamp `t`; a strategy's are
-/// `open`, `high`, `low`, `close`, then `t`.
+/// A random valid program of `kind` (IR 7, IR 8 for a panel strategy, IR 9
+/// for a portfolio). Its inputs are numbered values, then a timestamp `t`; a
+/// strategy's and a portfolio's are `open`, `high`, `low`, `close`, then `t`.
 pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
-    let strategy = matches!(kind, Kind::Strategy | Kind::PanelStrategy);
-    let panel = matches!(kind, Kind::Panel | Kind::PanelStrategy);
+    let strategy = matches!(kind, Kind::Strategy | Kind::PanelStrategy | Kind::Portfolio);
+    let panel = matches!(kind, Kind::Panel | Kind::PanelStrategy | Kind::Portfolio);
     let n_values = if strategy { 4 } else { 1 + rng.below(3) };
     let mut g = Gen { rng, lines: Vec::new(), n: 0, time_node: n_values, panel };
     for c in 0..=n_values {
@@ -297,7 +330,10 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
     for _ in 0..len {
         g.node();
     }
-    let outputs: Vec<usize> = if strategy {
+    let outputs: Vec<usize> = if kind == Kind::Portfolio {
+        let p = g.portfolio();
+        (p..p + 25).collect()
+    } else if strategy {
         // entries and exits from what came before, then the broker on OHLC
         let entry = g.any();
         let exit = g.any();
@@ -320,7 +356,11 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
         }
         outs
     };
-    let version = if kind == Kind::PanelStrategy { 8 } else { 7 };
+    let version = match kind {
+        Kind::PanelStrategy => 8,
+        Kind::Portfolio => 9,
+        _ => 7,
+    };
     let mut text = format!("weir-ir {version}\nwriter weir-tests 0\nsignal random\n");
     for c in 0..n_values {
         let name = if strategy { ["open", "high", "low", "close"][c].to_string() } else { format!("x{c}") };

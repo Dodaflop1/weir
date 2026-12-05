@@ -32,7 +32,7 @@ sys.path.insert(0, os.path.join(ROOT, "python"))
 import weir  # noqa: E402
 from weir import (Bool, Category, Orders, Price, Ratio, Time, WeirError, cs_demean, cs_rank, cs_zscore,  # noqa: E402
                   ema, hour, lag, minutes, panel, rolling_mean, rolling_std, session_open, signal, strategy, units)
-from weir.compiler import ACCOUNT_IR_VERSION, SAVED_IR_VERSION, CS_OPS  # noqa: E402
+from weir.compiler import ACCOUNT_IR_VERSION, PORTFOLIO_IR_VERSION, SAVED_IR_VERSION, CS_OPS  # noqa: E402
 
 from test_guarantees import (N_PROGRAMS, TRANSCENDENTAL, gen_num, random_data, random_signal,  # noqa: E402
                              random_tick_data, random_ticked_signal, same)
@@ -301,6 +301,44 @@ class PanelParity(_Saved):
         self.assertIn("input 2 sector Category", describe(self.save(mom)))
 
 
+class PortfolioParity(_Saved):
+    """Portfolios (design 0015, phase 2) saved as IR 9, run by weir-run on a
+    panel through `PanelStream` and `Program::backtest_panel`: the same bits
+    as the portfolio's panel backtest on each engine."""
+
+    def test_random_portfolios(self):
+        from test_portfolio import random_panel, random_portfolio
+        from weir.orders import delist_flags
+        checked = 0
+        for seed in range(12):
+            pf = random_portfolio(seed)
+            df = random_panel(seed)
+            if pf.ir.derived or df.empty:
+                continue  # `weekday(t)` is a calendar field, which can't be saved (W0501)
+            long = panel.from_long(df, {})
+            g = panel.grid(long)
+            long.src[pf.DELIST_INPUT] = delist_flags(g)
+            arrays = [long.us if ty.is_time else np.asarray(long.src[name], dtype=float) for name, ty in pf.inputs]
+            grids = [panel.lay_out(g, a) for a in arrays]
+            path = self.save(pf)
+            with open(path, encoding="utf-8") as f:
+                self.assertTrue(f.read().startswith("weir-ir 9\n"))
+            k = len(pf.ir.outputs)
+            live = run_panel(path, k, g.presence, grids)
+            batch = run_panel(path, k, g.presence, grids, "--backtest")
+            self.assertTrue(same(live, batch), pf.name)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                bars = pf.backtest(df).bars.to_numpy().T  # (k, long rows), on the default engine
+                for engine in [None] + ([weir.engine_rust] if HAS_RUST else []):
+                    ref = pf._program(engine).batch_panel(grids, g.presence, g.rows)
+                    with self.subTest(seed=seed, engine=getattr(engine, "__name__", "python")):
+                        self.assertTrue(same(live, ref))
+            self.assertTrue(same(live[:, g.t, g.lane], bars))
+            checked += 1
+        self.assertGreaterEqual(checked, 5)
+
+
 def describe(path) -> list[str]:
     res = subprocess.run([weir_run_path(), "--describe", path], capture_output=True, text=True, check=True)
     return res.stdout.splitlines()
@@ -360,7 +398,7 @@ class Format(_Saved):
 
     def test_engine_reads_the_saved_version(self):
         out = subprocess.run([weir_run_path(), "--version"], capture_output=True, text=True, check=True).stdout
-        self.assertIn(f"reads IR 1 to {ACCOUNT_IR_VERSION}", out)  # IR 8: IR 7 plus `cs_account`
+        self.assertIn(f"reads IR 1 to {PORTFOLIO_IR_VERSION}", out)  # IR 9: IR 8 plus `portfolio`
 
     def test_weir_run_reports_errors(self):
         @signal

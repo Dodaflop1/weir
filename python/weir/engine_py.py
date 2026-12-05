@@ -1473,13 +1473,13 @@ class Portfolio:
                 arr.append(v)
             self.n += 1
 
-    # --- snapshots (design 0015 §5.5, 0006 D7) -------------------------------------
+    # --- snapshots (design 0015 §12, 0006 D7): Rust's `Portfolio::save` --------------
     # The state: the lane count, then lane by lane its units, mark (NaN: no mark
     # yet), pending order, the pending order's commission and missed count, then
-    # the account: cash, the last timestamp, the stopped and liquidating flags,
-    # the costs and borrow so far, and the scaled, clipped and shortfall counters.
-    # The scratch arrays (`_w` ... `_idx`) are rewritten before they are read on
-    # every row, so they are not state.
+    # the account: cash, the last timestamp, the costs and borrow so far, the
+    # stopped and liquidating flags, and the scaled, clipped and shortfall
+    # counters. The scratch arrays (`_w` ... `_idx`) are rewritten before they
+    # are read on every row, so they are not state.
     _LANE = ("units", "mark", "pending", "pend_comm", "missed")
 
     def save(self, w) -> None:
@@ -1487,12 +1487,10 @@ class Portfolio:
         for j in range(self.n):
             for name in self._LANE:
                 w.f64(getattr(self, name)[j])
-        w.f64(self.cash)
-        w.f64(self.last_t)
+        for v in (self.cash, self.last_t, self.costs, self.borrowed):
+            w.f64(v)
         w.bool(self.stopped)
         w.bool(self.liquidating)
-        w.f64(self.costs)
-        w.f64(self.borrowed)
         for v in (self.scaled, self.clipped, self.shortfalls):
             w.u64(v)
 
@@ -1503,9 +1501,8 @@ class Portfolio:
         for j in range(n):
             for name in self._LANE:
                 getattr(self, name)[j] = r.f64()
-        self.cash, self.last_t = r.f64(), r.f64()
+        self.cash, self.last_t, self.costs, self.borrowed = r.f64(), r.f64(), r.f64(), r.f64()
         self.stopped, self.liquidating = r.bool(), r.bool()
-        self.costs, self.borrowed = r.f64(), r.f64()
         self.scaled, self.clipped, self.shortfalls = r.u64(), r.u64(), r.u64()
 
     # --- pieces --------------------------------------------------------------------
@@ -2432,6 +2429,8 @@ class PyPanelStream:
         for node, kind in zip(self.ir.nodes, self._kind):
             if kind == "multi":
                 kernels.append(make_multi(node, self._kov))
+            elif kind == "portfolio":
+                kernels.append(Portfolio(node.params))  # the lane's copy: never stepped, written as an empty state
             elif kind == "fn":
                 kernels.append(_node_fn(node.op, node.params, self._kov))
             else:
@@ -2452,8 +2451,10 @@ class PyPanelStream:
         """The panel's exact state in the snapshot format: every lane so far
         (present now or not), each with its last timestamps and its nodes; a
         ``cs_account`` lane's held value with its lane. A portfolio node is
-        cross-lane: each lane writes its tag alone, and its state (design 0015
-        §5.5) follows the last lane, one portfolio after another in node order."""
+        cross-lane: each lane's copy of it (never stepped) writes an empty
+        state after its tag, as Rust's lanes do, and the portfolio's state
+        (design 0015 §12) follows the last lane, one portfolio after another
+        in node order."""
         w = _snap.Writer()
         w.header(_snap.KIND_PANEL, self.program.fingerprint, [i for i, _ in self._times], self.ticks,
                  self.overflow.header())
@@ -2467,7 +2468,7 @@ class PyPanelStream:
                 w.u8(tag)
                 if kind == "account":
                     w.f64(self._held[i][j])
-                elif kind != "portfolio" and tag:
+                elif tag:
                     _kernel(lane.kernels[i]).save(w)
         for i in sorted(self._portfolios):
             self._portfolios[i].save(w)
@@ -2492,7 +2493,9 @@ class PyPanelStream:
                 r.check(r.u8() == tag, "a node's kernel differs from the program's")
                 if kind == "account":
                     s._held[i][j] = r.f64()
-                elif kind != "portfolio" and tag:
+                elif kind == "portfolio":
+                    lane.kernels[i].load(r, 0)
+                elif tag:
                     _kernel(lane.kernels[i]).load(r)
         for i in sorted(s._portfolios):
             s._portfolios[i].load(r, lanes)
