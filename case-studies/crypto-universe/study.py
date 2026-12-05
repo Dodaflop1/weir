@@ -25,15 +25,13 @@ The strategies, with their published default settings, on daily bars:
    units ($2 on a $60,000 coin, about 0.003%) and has no meaning on a coin
    priced at $0.001, so it is left out.
 2. **UT Bot** (QuantNomad) and 3. **EWO/RSI Exhaustion** (Pridarasx). Both
-   are stop-and-reverse strategies (always in the market, long or short), and
-   Weir refused `when_in_position="reverse"` with sleeves (W0405: a reversal
-   and a delisting close could fall on the same bar) until design 0016, whose
-   phase 3 runs the published versions on the panel. On the panel they run
-   as their long-only spot version: a buy signal goes long, a sell signal
-   goes flat. That is also the only version Binance spot can trade. The
-   reversing originals are run one coin at a time as well (section D), where
-   Weir allows them. Sizing as published: UT Bot 100% of equity, EWO a fixed
-   $10,000 per entry. Costs as published: none.
+   are published as stop-and-reverse strategies (always in the market, long
+   or short). Each runs twice on the panel: as published (an opposite signal
+   reverses; design 0016 made `when_in_position="reverse"` legal with
+   sleeves), and as its long-only spot version (a buy signal goes long, a
+   sell signal goes flat), the only version Binance spot can trade. Sizing as
+   published: UT Bot 100% of equity, EWO a fixed $10,000 per entry. Costs as
+   published: none.
 
 Every strategy is also run with Binance's 0.1% taker fee per side.
 
@@ -86,6 +84,7 @@ from strategies import atr_trend, ewo_signal, trend_targets  # noqa: E402
 from ut_bot import ut_bot  # noqa: E402
 from weir import (Costs, Notional, Orders, Price, Ratio, Volume, from_entry, isnan, lag, notional,  # noqa: E402
                   percent_of_equity, rolling_mean, strategy, where)
+from weir.orders import BROKER_OUTPUTS  # noqa: E402
 from weir.research import random_entry_control, stats  # noqa: E402
 
 # --- Parameters (all documented in the README) ---------------------------------------------------------------
@@ -157,13 +156,15 @@ def buy_and_hold_panel(n, comm_pct=BINANCE_FEE_PCT):
     return buy_and_hold
 
 
-# The reversing originals, as published: one instrument at a time. (Weir refused reversals with sleeves until
-# design 0016; its phase 3 runs these on the panel too.)
-# An opposite signal reverses; while the coin is illiquid it only closes the position (exits always run).
-# Both scripts' signals alternate (a buy is never followed by another buy), so a signal while illiquid is
-# always an exit.
-def ut_bot_original(comm_pct=0.0):
-    @strategy(size=percent_of_equity(100), costs=Costs(commission_pct=comm_pct), capital=SLEEVE)
+# The reversing originals, as published (design 0016, phase 3). An opposite signal reverses; while the coin
+# is illiquid it only closes the position (exits always run). Both scripts' signals alternate (a buy is never
+# followed by another buy), so a signal while illiquid is always an exit. With sleeves, a coin that delists
+# on a bar where it reverses has two exits on that bar: the reversal at the open and the delisting close at
+# the close. engine="auto" runs these on the Python engine until the Rust engine supports two exits per bar
+# (LUC-55), and on Rust from then on, with no change here.
+def ut_bot_reversing_panel(n, comm_pct=0.0):
+    """UT Bot as published: stop-and-reverse, 100% of the sleeve's equity."""
+    @strategy(size=percent_of_equity(100), costs=Costs(commission_pct=comm_pct), **_account(n))
     def ut_bot_reversing(open: Price, high: Price, low: Price, close: Price, quote_volume: Notional) -> Orders:
         sig = ut_bot(high, low, close)
         ok = liquid(close, quote_volume)
@@ -172,8 +173,9 @@ def ut_bot_original(comm_pct=0.0):
     return ut_bot_reversing
 
 
-def ewo_original(comm_pct=0.0):
-    @strategy(size=notional(SLEEVE), costs=Costs(commission_pct=comm_pct), capital=SLEEVE)
+def ewo_reversing_panel(n, comm_pct=0.0):
+    """EWO/RSI Exhaustion as published: stop-and-reverse, a fixed $10,000 per entry."""
+    @strategy(size=notional(SLEEVE), costs=Costs(commission_pct=comm_pct), **_account(n))
     def ewo_reversing(open: Price, high: Price, low: Price, close: Price, volume: Volume,
                       quote_volume: Notional) -> Orders:
         sig = ewo_signal(high, low, close, volume)
@@ -184,14 +186,24 @@ def ewo_original(comm_pct=0.0):
 
 
 STRATEGIES = {
-    "atr": {"title": "ATR TREND + MA (long and short, as published; 10% of the sleeve per trade)",
+    "atr": {"short": "ATR TREND + MA",
+            "title": "ATR TREND + MA (long and short, as published; 10% of the sleeve per trade)",
             "build": atr_trend_panel, "costs": (0.04, BINANCE_FEE_PCT), "audit": "the script's 0.04% commission"},
-    "ut": {"title": "UT BOT, long-only spot version (100% of the sleeve per trade)",
+    "ut_rev": {"short": "UT BOT, REVERSING",
+               "title": "UT BOT, reversing as published (long and short; 100% of the sleeve per trade)",
+               "build": ut_bot_reversing_panel, "costs": (0.0, BINANCE_FEE_PCT), "audit": "no costs, as published"},
+    "ut": {"short": "UT BOT, LONG-ONLY",
+           "title": "UT BOT, long-only spot version (100% of the sleeve per trade)",
            "build": ut_bot_panel, "costs": (0.0, BINANCE_FEE_PCT), "audit": "no costs, as published"},
-    "ewo": {"title": "EWO/RSI EXHAUSTION, long-only spot version ($10,000 per entry)",
+    "ewo_rev": {"short": "EWO/RSI, REVERSING",
+                "title": "EWO/RSI EXHAUSTION, reversing as published (long and short; $10,000 per entry)",
+                "build": ewo_reversing_panel, "costs": (0.0, BINANCE_FEE_PCT), "audit": "no costs, as published"},
+    "ewo": {"short": "EWO/RSI, LONG-ONLY",
+            "title": "EWO/RSI EXHAUSTION, long-only spot version ($10,000 per entry)",
             "build": ewo_panel, "costs": (0.0, BINANCE_FEE_PCT), "audit": "no costs, as published"},
 }
-ORIGINALS = {"ut": ut_bot_original, "ewo": ewo_original}
+# the reversing originals and their long-only spot versions
+REVERSING = {"ut_rev": "ut", "ewo_rev": "ewo"}
 
 
 # =============================================================================
@@ -326,20 +338,68 @@ def same_bits(a, b) -> bool:
                     for c in a.bars.columns))
 
 
-def originals_per_coin(make, long, comm_pct=0.0) -> pd.DataFrame:
-    """The reversing original on each coin alone, $10,000 each. A position still open at a delisting is
-    valued at the coin's last close (no market-on-close: a plain frame has no delisting)."""
-    strat = make(comm_pct)
-    rows = []
+def per_coin_runs(build, long, comm_pct=0.0):
+    """(name, the coin's bars, result): the strategy run on each coin alone, without sleeves, with $10,000.
+    A position still open at a delisting stays open (a plain frame has no delisting) and is valued at the
+    coin's last close."""
+    strat = build(None, comm_pct)
     for name, pos in long.groupby(level="instrument", sort=False).indices.items():
         sub = long.iloc[pos].droplevel("instrument")
-        r = strat.backtest(sub)
+        yield name, sub, strat.backtest(sub)
+
+
+def originals_per_coin(build, long, comm_pct=0.0) -> pd.DataFrame:
+    """Per coin, the strategy run on that coin alone (`per_coin_runs`): entries, Sharpe and total return."""
+    rows = []
+    for name, _, r in per_coin_runs(build, long, comm_pct):
         entries = int(r.bars["entry_price"].notna().sum())
         eq = r.equity.dropna()
         rows.append({"instrument": name, "entries": entries,
                      "sharpe": r.stats(periods=PERIODS, freq=FREQ)["sharpe"] if entries else math.nan,
                      "ret": (eq.iloc[-1] / SLEEVE - 1) * 100 if len(eq) else math.nan})
     return pd.DataFrame(rows).set_index("instrument")
+
+
+def sleeves_match_per_coin(build, long, res) -> dict:
+    """Design 0016, §7's cross-check, for a panel result `res` of `build` with a $10,000 sleeve and no costs:
+    each sleeve equals the strategy run on its coin alone (`per_coin_runs`), bit for bit, equity included.
+    A delisting close at the last close with no costs books exactly the amount the per-coin run marks there,
+    so only two things may differ, both on a delisted coin's last bar:
+
+    - the broker's columns on that bar, where the panel books the close (position, cash, the exit slot);
+    - the trade list: the per-coin run's trade still open at the end is, on the panel, a closed `close` trade
+      at the coin's last close and bar, with the same entry. Every other trade is the same.
+
+    Returns the number of coins checked, the coins that differ in any other way (`bad`), and the number of
+    open trades that became `close` trades (`closed`), of which `two_exits` on a bar that also reversed."""
+    end = long.index.get_level_values(0).max()
+    cols = list(BROKER_OUTPUTS)
+    out = {"coins": 0, "closed": 0, "two_exits": 0, "bad": []}
+    for name, sub, alone in per_coin_runs(build, long, 0.0):
+        mine = res[name]
+        out["coins"] += 1
+        gone = sub.index[-1] < end
+        a, b = mine.bars[cols].to_numpy(dtype=float), alone.bars[cols].to_numpy(dtype=float)
+        keep = len(a) - int(gone)
+        ok = (mine.bars.index.equals(alone.bars.index) and a.shape == b.shape
+              and np.array_equal(a[:keep], b[:keep], equal_nan=True)
+              and np.array_equal(mine.equity.to_numpy(dtype=float), alone.equity.to_numpy(dtype=float),
+                                 equal_nan=True))
+        got, want = mine.trades, alone.trades
+        if ok and gone and alone.open_trade is not None:
+            last, o = got.iloc[-1], alone.open_trade
+            ok = (mine.open_trade is None and last["reason"] == "close" and last["exit_bar"] == len(sub) - 1
+                  and last["exit_price"] == sub["close"].iloc[-1] and last["entry_bar"] == o["entry_bar"]
+                  and last["side"] == o["side"] and last["qty"] == o["qty"] and last["entry_price"] == o["entry_price"])
+            got = got.iloc[:-1].reset_index(drop=True)
+            out["closed"] += 1
+            out["two_exits"] += int(mine.bars["exit2_reason"].iloc[-1] == 5.0)
+        elif ok and (mine.open_trade is None) != (alone.open_trade is None):
+            ok = False
+        # an empty trade table has no time columns: two empty ones are the same list
+        if not (ok and ((len(got) == 0 and len(want) == 0) or got.equals(want))):
+            out["bad"].append(name)
+    return out
 
 
 # =============================================================================
@@ -405,7 +465,7 @@ def run_universe(long: pd.DataFrame, label: str, *, control: bool = True, runs: 
             strat = spec["build"](n, comm)
             res, msgs, engine, secs = backtest(strat, long)
             summ = summarize(res, long)
-            summ["res"] = res
+            summ["res"], summ["engine"], summ["seconds"] = res, engine, secs
             out["strategies"][key][comm] = summ
             cost = spec["audit"] if comm == spec["costs"][0] else f"Binance taker fee, {comm:.1f}% per side"
             a = summ["account"]
@@ -463,7 +523,7 @@ SURVIVOR_ROWS = [("account Sharpe", lambda s: s["account"]["sharpe"], "{:+.2f}")
 
 def survivorship(full: dict, surv: dict, say=print) -> None:
     say("\nSURVIVORSHIP BIAS: full universe -> survivors only (each strategy at its published costs)")
-    blocks = [(STRATEGIES[k]["title"].split(" (")[0].split(",")[0], full["strategies"][k][STRATEGIES[k]["costs"][0]],
+    blocks = [(STRATEGIES[k]["short"], full["strategies"][k][STRATEGIES[k]["costs"][0]],
                surv["strategies"][k][STRATEGIES[k]["costs"][0]]) for k in STRATEGIES]
     blocks.append(("BUY-AND-HOLD EACH COIN", full["buy_and_hold"], surv["buy_and_hold"]))
     for title, a, b in blocks:
@@ -479,34 +539,49 @@ def checks(long: pd.DataFrame, full: dict, say=print) -> None:
     for key, spec in STRATEGIES.items():
         comm = spec["costs"][0]
         ok = btc_sleeve_matches(spec["build"], comm, long, full["strategies"][key][comm]["res"])
-        say(f"   {spec['title'].split(' (')[0].split(',')[0]}: the panel's BTC sleeve == the strategy alone on BTC's "
-            f"daily bars with capital / n = ${SLEEVE:,.0f}, bit for bit: {ok}")
-    t0 = time.time()
-    py, _, _, _ = backtest(ut_bot_panel(n, 0.0), long, engine="python")
-    ok = same_bits(py, full["strategies"]["ut"][0.0]["res"])
-    say(f"   UT Bot panel on engine=\"python\" == engine=\"auto\" (Rust), every broker and account column of every "
-        f"row, bit for bit: {ok} [python engine {time.time() - t0:.0f} s]")
-
-
-def originals(long: pd.DataFrame, full: dict, say=print) -> None:
-    say("\nD. THE REVERSING ORIGINALS, ONE COIN AT A TIME (as published: an opposite signal reverses; no sleeves, "
-        "because Weir refused reversals with them before design 0016; a position open at a delisting is valued at "
-        "its last close)")
-    n = full["n"]
-    for key, make in ORIGINALS.items():
-        title = STRATEGIES[key]["title"].split(",")[0]
+        say(f"   {spec['short']}: the panel's BTC sleeve == the strategy alone on BTC's daily bars with capital / n = "
+            f"${SLEEVE:,.0f}, bit for bit: {ok}")
+    for key in REVERSING:
+        spec = STRATEGIES[key]
         t0 = time.time()
-        c = originals_per_coin(make, long)
-        say(f"   {title}, long and short, no costs as published  [{time.time() - t0:.0f} s]")
-        for line in fmt_coins(c, n):
-            say(f"      {line}")
-        lo = full["strategies"][key][0.0]["coins"]
-        both = c.join(lo, rsuffix="_lo").dropna(subset=["sharpe", "sharpe_lo"])
-        say(f"      vs the long-only version on the same coins: median Sharpe {both['sharpe'].median():+.2f} "
-            f"(reversing) vs {both['sharpe_lo'].median():+.2f} (long-only), {len(both)} coins")
-        if BTC in c.index:
-            say(f"      BTC alone: reversing Sharpe {c.loc[BTC, 'sharpe']:+.2f}, return {c.loc[BTC, 'ret']:+.0f}%; "
-                f"long-only Sharpe {lo.loc[BTC, 'sharpe']:+.2f}, return {lo.loc[BTC, 'ret']:+.0f}%")
+        m = sleeves_match_per_coin(spec["build"], long, full["strategies"][key][0.0]["res"])
+        bad = f"; differ: {', '.join(m['bad'][:10])}" if m["bad"] else ""
+        say(f"   {spec['short']}, no costs (design 0016, §7): each of the {m['coins']} sleeves == the strategy alone on "
+            f"its coin with ${SLEEVE:,.0f}, bit for bit, equity included: {not m['bad']}{bad}. The one difference: "
+            f"{m['closed']} trades still open at a delisting in the per-coin runs are closed `close` trades on the "
+            f"panel, {m['two_exits']} of them on a bar that also reversed (two exits in one bar) "
+            f"[{time.time() - t0:.0f} s]")
+    for key in ("ut", "ut_rev"):
+        spec = STRATEGIES[key]
+        auto = full["strategies"][key][0.0]
+        if auto["engine"] != "rust":
+            say(f"   {spec['short']} panel on engine=\"python\" == engine=\"auto\": not checked, engine=\"auto\" ran "
+                f"it on Python (two exits per bar run on Rust once LUC-55 lands)")
+            continue
+        t0 = time.time()
+        py, _, _, _ = backtest(spec["build"](n, 0.0), long, engine="python")
+        ok = same_bits(py, auto["res"])
+        say(f"   {spec['short']} panel on engine=\"python\" == engine=\"auto\" (Rust), every broker and account "
+            f"column of every row, bit for bit: {ok} [python engine {time.time() - t0:.0f} s]")
+
+
+def reversing_vs_long_only(full: dict, say=print) -> None:
+    say("\nC. REVERSING (as published) vs LONG-ONLY (spot), no costs")
+    for rev, lo in REVERSING.items():
+        a, b = full["strategies"][rev][0.0], full["strategies"][lo][0.0]
+        both = a["coins"].join(b["coins"], rsuffix="_lo").dropna(subset=["sharpe", "sharpe_lo"])
+        say(f"   {STRATEGIES[rev]['short'].split(',')[0]}")
+        say(f"      account Sharpe {a['account']['sharpe']:+.2f} (reversing) vs {b['account']['sharpe']:+.2f} "
+            f"(long-only); positions open at a delisting {a['delist']['n']} "
+            f"({a['delist']['n'] - a['delist']['long']} short) vs {b['delist']['n']}")
+        if len(both):
+            say(f"      on the {len(both)} coins both traded: median coin Sharpe {both['sharpe'].median():+.2f} "
+                f"(reversing) vs {both['sharpe_lo'].median():+.2f} (long-only); reversing higher on "
+                f"{(both['sharpe'] > both['sharpe_lo']).mean() * 100:.0f}% of them")
+        if BTC in a["coins"].index:
+            say(f"      BTC sleeve: reversing Sharpe {a['coins'].loc[BTC, 'sharpe']:+.2f}, return "
+                f"{a['coins'].loc[BTC, 'ret']:+.0f}%; long-only Sharpe {b['coins'].loc[BTC, 'sharpe']:+.2f}, return "
+                f"{b['coins'].loc[BTC, 'ret']:+.0f}%")
 
 
 def main() -> None:
@@ -525,9 +600,9 @@ def main() -> None:
     surv_long = survivors_only(long)
     surv = run_universe(surv_long, "B. SURVIVORS ONLY (coins still trading at the end: the biased universe)",
                         control=False, say=say)
+    reversing_vs_long_only(full, say=say)
     survivorship(full, surv, say=say)
     checks(long, full, say=say)
-    originals(long, full, say=say)
     say(f"\n(total run time {(time.time() - t0) / 60:.0f} min)")
     with open(os.path.join(HERE, "results.txt"), "w", encoding="utf-8") as f:
         f.write(tee.buf.getvalue())

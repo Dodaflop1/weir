@@ -159,27 +159,27 @@ class Plumbing(unittest.TestCase):
 
     def test_reversing_originals_run_on_the_panel(self):
         """Design 0016, §7: the published, reversing UT Bot and EWO/RSI run as panel strategies. With a
-        $10,000 sleeve and the published zero costs, each sleeve equals `originals_per_coin`'s run on its
-        coin bit for bit, equity included; only the trade list differs, where a position open at a
-        delisting becomes a closed `close` trade. One coin delists on a bar where it reverses: a bar with
-        two exits."""
-        from weir.orders import BROKER_OUTPUTS, Strategy
-
+        $10,000 sleeve and the published zero costs, each sleeve equals the strategy run on its coin alone
+        (`originals_per_coin`'s runs) bit for bit, equity included; only the trade list differs, where a
+        position open at a delisting becomes a closed `close` trade. One coin delists on a bar where it
+        reverses: a bar with two exits."""
         base = synth(N=6, D=300, seed=8)
-        for make in (st.ut_bot_original, st.ewo_original):
-            plain = make(0.0)
+        end = base.index.get_level_values(0)[-1]
+        for build in (st.ut_bot_reversing_panel, st.ewo_reversing_panel):
+            alone_strat = build(None, 0.0)
             # cut a coin that trades to the end at a bar where it reverses: it delists there, mid-flip
             name = next(n for n in st.instruments(base)[1:]
-                        if (base.xs(n, level="instrument").index[-1] == base.index.get_level_values(0)[-1])
-                        and (plain.backtest(base.xs(n, level="instrument")).bars["exit_reason"].iloc[:-1] == 4.0).any())
-            alone = plain.backtest(base.xs(name, level="instrument")).bars
+                        if base.xs(n, level="instrument").index[-1] == end
+                        and (alone_strat.backtest(base.xs(n, level="instrument")).bars["exit_reason"].iloc[:-1]
+                             == 4.0).any())
+            alone = alone_strat.backtest(base.xs(name, level="instrument")).bars
             cut = alone.index[np.flatnonzero(alone["exit_reason"].iloc[:-1].to_numpy() == 4.0)[-1]]
             long = base[~((base.index.get_level_values("instrument") == name)
                           & (base.index.get_level_values("date") > cut))]
             n = n_of(long)
-            s = Strategy(plain.fn, f"{plain.name}_panel", size=plain.size, costs=plain.costs,
-                         capital=st.SLEEVE * n, sleeves=n)
-            with self.subTest(plain.name):
+            s = build(n, 0.0)
+            with self.subTest(s.name):
+                self.assertEqual((s.capital, s.sleeves), (st.SLEEVE * n, n))
                 self.assertTrue(s.ir.two_exits)
                 res = s.backtest(long)
                 # the account is the sum of the sleeves
@@ -188,35 +188,51 @@ class Plumbing(unittest.TestCase):
                 # a reversal on the delisting bar: reverse, entry, close
                 last = res[name].bars.iloc[-1]
                 self.assertEqual((last["exit_reason"], last["exit2_reason"], last["position"]), (4.0, 5.0, 0.0))
-                self.assertGreaterEqual(int(res.bars["exit2_price"].notna().sum()), 1)
-                per_coin = st.originals_per_coin(make, long)
+                # the cross-check: every sleeve == its coin alone, bit for bit, but for the delisting closes
+                m = st.sleeves_match_per_coin(build, long, res)
+                self.assertEqual(m["bad"], [])
+                self.assertEqual(m["coins"], n)
+                self.assertGreaterEqual(m["two_exits"], 1)
+                self.assertGreaterEqual(m["closed"], m["two_exits"])
+                self.assertEqual(m["closed"], int((res.trades["reason"] == "close").sum()))
+                # ... and each coin's return in originals_per_coin is its sleeve's
+                per_coin = st.originals_per_coin(build, long)
                 for coin in res.instruments:
-                    mine, other = res[coin], plain.backtest(long.xs(coin, level="instrument"))
-                    cols = list(BROKER_OUTPUTS)
-                    a, b = mine.bars[cols].to_numpy(), other.bars[cols].to_numpy()
-                    gone = bool(len(a)) and coin != st.BTC and long.xs(coin, level="instrument").index[-1] \
-                        < long.index.get_level_values(0)[-1]
-                    keep = len(a) - int(gone)
-                    self.assertTrue(np.array_equal(a[:keep], b[:keep], equal_nan=True), coin)
-                    self.assertTrue(np.array_equal(mine.equity.to_numpy(), other.equity.to_numpy(), equal_nan=True),
-                                    coin)
-                    eq_ = mine.equity.dropna()
-                    if len(eq_):
-                        self.assertEqual((eq_.iloc[-1] / st.SLEEVE - 1) * 100, per_coin.loc[coin, "ret"], coin)
-                    want = other.trades
-                    if gone and other.open_trade is not None:  # the per-coin run's open trade, closed at the close
-                        self.assertEqual(mine.trades.iloc[-1]["reason"], "close", coin)
-                        self.assertIsNone(mine.open_trade)
-                        pd.testing.assert_frame_equal(mine.trades.iloc[:-1].reset_index(drop=True), want)
-                    else:
-                        pd.testing.assert_frame_equal(mine.trades, want)
+                    eq_ = res[coin].equity.dropna()
+                    self.assertEqual((eq_.iloc[-1] / st.SLEEVE - 1) * 100, per_coin.loc[coin, "ret"], coin)
+                # the check fails where it should: with costs, a delisting close pays a commission the per-coin
+                # run doesn't, so the delisted coins' last equity differs
+                costly = build(n, 0.1).backtest(long)
+                bad = st.sleeves_match_per_coin(build, long, costly)["bad"]
+                self.assertIn(name, bad)
 
     def test_reversing_original_runs_one_coin_at_a_time(self):
         long = synth(N=4, D=300, seed=7)
-        c = st.originals_per_coin(st.ut_bot_original, long)
+        c = st.originals_per_coin(st.ut_bot_reversing_panel, long)
         self.assertEqual(len(c), 4)
         self.assertTrue((c["entries"] > 0).all())
 
+    def test_random_entry_control_on_a_reversing_panel(self):
+        long = synth(N=6, D=300, seed=6)
+        ctl = st.random_entry_control(st.ut_bot_reversing_panel(n_of(long)), long, runs=3, seed=0,
+                                      start=st.MIN_HISTORY, periods=365, freq="D")
+        self.assertEqual(len(ctl["runs"]), 3)
+        self.assertGreater(ctl["entries"], 0)
+        self.assertFalse(np.isnan(ctl["runs"]).any())
+
+    def test_the_report_runs(self):
+        """run_universe (with a small control), the comparison and the checks, on a small panel."""
+        long = synth(N=6, D=300, seed=9)
+        lines = []
+        full = st.run_universe(long, "full", runs=2, say=lines.append)
+        st.reversing_vs_long_only(full, say=lines.append)
+        st.checks(long, full, say=lines.append)
+        text = "\n".join(lines)
+        for spec in st.STRATEGIES.values():
+            self.assertIn(spec["title"], text)
+        self.assertNotIn(": False", text)
+        self.assertEqual(text.count("(design 0016, §7)"), 2)
+        self.assertIn("bit for bit, equity included: True", text)
 
 if __name__ == "__main__":
     unittest.main()
