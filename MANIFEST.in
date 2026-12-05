@@ -2,6 +2,8 @@
 # when no wheel fits the platform. Never ship a prebuilt library in it.
 include Cargo.toml Cargo.lock engine/Cargo.toml engine-capi/Cargo.toml
 recursive-include engine/src *.rs
+# engine/Cargo.toml declares this bench target, so cargo can't parse the manifest without it
+include engine/benches/tick.rs
 recursive-include engine-capi/src *.rs
 include scripts/build_engine.py
 include LICENSE README.md

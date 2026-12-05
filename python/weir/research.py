@@ -73,13 +73,14 @@ def stats(equity, trade_pnl, capital: float, periods: int = 252, freq: str | Non
         first, second = eq[eq.index < cut], eq[eq.index >= cut]
     else:
         first, second = eq.iloc[:mid], eq.iloc[mid:]
+    # Plain Python numbers, not numpy scalars, so the dict prints and serialises cleanly.
     return {
-        "sharpe": sr, "sharpe_lo": sr - 1.96 * se, "sharpe_hi": sr + 1.96 * se,
-        "return_pct": (final / capital - 1) * 100,
+        "sharpe": float(sr), "sharpe_lo": float(sr - 1.96 * se), "sharpe_hi": float(sr + 1.96 * se),
+        "return_pct": float((final / capital - 1) * 100),
         "max_drawdown_pct": float((sampled / sampled.cummax() - 1).min() * 100) if len(sampled) else math.nan,
-        "trades": len(pnl), "win_rate_pct": len(wins) / max(1, len(pnl)) * 100,
-        "profit_factor": wins.sum() / abs(losses.sum()) if losses.sum() else math.inf,
-        "halves": (sharpe(first)[0], sharpe(second)[0]),
+        "trades": int(len(pnl)), "win_rate_pct": float(len(wins) / max(1, len(pnl)) * 100),
+        "profit_factor": float(wins.sum() / abs(losses.sum())) if losses.sum() else math.inf,
+        "halves": (float(sharpe(first)[0]), float(sharpe(second)[0])),
     }
 
 

@@ -17,10 +17,15 @@
 //!
 //! Both call the same kernel `step`s on the same values in the same order,
 //! which is the argument for backtest == live; the tests check the bits.
+//!
+//! On the tick path (design 0006, §4.2): no `unwrap`, `expect`, `panic!` or
+//! `unreachable!` (denied below); indexing is in range by construction (the
+//! parser's checks, noted where it matters).
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
 
 use crate::batch::{eval_node, plan, take_outputs};
 use crate::cs::{account_sum, cs_row, planted, Bug, Cs, CsOp};
-use crate::ir::{Ir, Op};
+use crate::ir::{reserve_time_windows, Ir, Op};
 use crate::kernels::{Overflow, NAN};
 use crate::stream::run_range;
 
@@ -295,11 +300,13 @@ pub(crate) struct Rows {
     /// Fresh kernel state, copied for each new lane.
     fresh: Vec<Op>,
     lanes: Vec<Lane>,
-    /// The `cs` nodes, in order: a lane's other nodes run in the gaps between them.
-    cs_nodes: Vec<usize>,
+    /// The `cs` nodes and their index, in order: a lane's other nodes run in the gaps between them.
+    cs_nodes: Vec<(usize, Cs)>,
     scratch: Scratch,
     /// A row of NaN inputs (only for the planted bug that steps absent lanes).
     nan_row: Vec<f64>,
+    /// The points reserved in each lane's time windows, lanes added later included.
+    reserved: usize,
     pub overflow: Overflow,
 }
 
@@ -308,9 +315,13 @@ impl Rows {
         Rows {
             fresh: ir.ops.clone(),
             lanes: Vec::new(),
-            cs_nodes: ir.ops.iter().enumerate().filter(|(_, op)| matches!(op, Op::Cs(_))).map(|(i, _)| i).collect(),
+            cs_nodes: ir.ops.iter().enumerate().filter_map(|(i, op)| match op {
+                Op::Cs(c) => Some((i, *c)),
+                _ => None,
+            }).collect(),
             scratch: Scratch::default(),
             nan_row: vec![NAN; ir.n_inputs],
+            reserved: 0,
             overflow: Overflow::default(),
         }
     }
@@ -322,12 +333,24 @@ impl Rows {
     /// Append a lane with fresh state: exactly the state a backtest gives an
     /// instrument before its first row. Allocates.
     pub fn add_lane(&mut self) {
-        let lane = match self.lanes.first() {
+        let mut lane = match self.lanes.first() {
             Some(first) if planted(Bug::StaleNewLane) => first.clone(),
             _ => Lane { ops: self.fresh.clone(), vals: vec![NAN; self.fresh.len()] },
         };
+        if self.reserved > 0 {
+            reserve_time_windows(&mut lane.ops, self.reserved);
+        }
         self.lanes.push(lane);
         self.scratch.resize(self.lanes.len());
+    }
+
+    /// Room for `n` points in every time window of every lane, including
+    /// lanes added later.
+    pub fn reserve_time_windows(&mut self, n: usize) {
+        self.reserved = self.reserved.max(n);
+        for lane in &mut self.lanes {
+            reserve_time_windows(&mut lane.ops, n);
+        }
     }
 
     /// Reserve room for `n` lanes in total, so adding them later doesn't grow the scratch space.
@@ -349,7 +372,10 @@ impl Rows {
         let n_ops = self.fresh.len();
         let mut lo = 0;
         for seg in 0..=self.cs_nodes.len() {
-            let hi = self.cs_nodes.get(seg).copied().unwrap_or(n_ops);
+            let (hi, c) = match self.cs_nodes.get(seg) {
+                Some(&(i, c)) => (i, Some(c)),
+                None => (n_ops, None),
+            };
             for (l, lane) in self.lanes.iter_mut().enumerate() {
                 let inputs = if presence[l] {
                     &values[l * n_in..(l + 1) * n_in]
@@ -368,10 +394,7 @@ impl Rows {
                 };
                 run_range(&mut lane.ops, &mut lane.vals, inputs, &mut self.overflow, 0, lo, hi);
             }
-            if hi == n_ops {
-                break;
-            }
-            let Op::Cs(c) = &self.fresh[hi] else { unreachable!() };
+            let Some(c) = c else { break };
             if let CsOp::Account { n, sleeve } = c.op {
                 // each lane's held value lives in its own copy of the node
                 for (l, lane) in self.lanes.iter_mut().enumerate() {
@@ -408,7 +431,7 @@ impl Rows {
                 }
                 self.scratch.present[l] = presence[l];
             }
-            self.scratch.row(c);
+            self.scratch.row(&c);
             for (l, lane) in self.lanes.iter_mut().enumerate() {
                 if presence[l] {
                     lane.vals[hi] = self.scratch.out[l];

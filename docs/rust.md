@@ -75,6 +75,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `Display` gives a one-line message. A `TickError` (`InputCount`, `OutputCount`, `ColumnLength`, `TimeWentBack`, `TimeIsNan`, and for panels `PresenceLength`, `LaneCount`, `LaneTimeWentBack`, `LaneTimeIsNan`) means the call was rejected and nothing changed.
 
+## Guarantees on the tick path
+
+Once a stream exists, `Stream::update`, `Stream::update_into` and `PanelStream::update` **never allocate and never panic**, for any input values (NaN, ±inf, ±0, subnormals, `f64::MAX`, any bit pattern) on any program that loaded ([0006](design/0006-rust-api.md), D6). That includes rejected calls: a `TickError` holds numbers only, and its message is built when you format it (`Display`), not on the tick path.
+
+The one exception is **time windows** (`rolling_mean(x, "5min", t=t)` and the other duration-based `rolling_*`): such a window keeps the points inside it, so it allocates on a tick where it holds more points than it ever has before. Move that to start-up:
+
+```rust
+let mut stream = program.stream();
+stream.reserve_time_windows(4096);   // room for 4,096 points in every time window
+stream.warmup(&[&history_close, &history_t])?;   // or warm up on representative history
+```
+
+`reserve_time_windows(n)` reserves `n` points in every `TimeSum`, `TimeVar` and `TimeExt` window (sums, means, variances, standard deviations, minima and maxima over a duration), scan bodies included. A window over `w` microseconds holds at most as many points as ticks arrive within `w`, so reserve for your busiest stretch. Growth past `n` stays correct, just not allocation-free. Time-weighted EMAs (`ema(x, halflife="5min")`) keep no points and need nothing. A clone of a stream keeps the room reserved.
+
+A `PanelStream` also allocates when it **adds a lane** (the new instrument's kernel state). `reserve_lanes(n)` reserves the shared scratch space; `PanelStream::reserve_time_windows(n)` reserves the time windows of every lane, including lanes added later. Steady-state cross-sections allocate nothing.
+
+How it is checked:
+
+- `engine/tests/no_alloc.rs` installs a counting global allocator and runs random programs of every kind (scans, time windows, fixed point, brokers, strategies, `cs_*` ops, panel strategies) and every golden program for 10,000 ticks of awkward data each: zero allocations, through `update`, `update_into` and `PanelStream::update`, and for rejected calls (wrong input or output counts, a backwards or NaN timestamp, too few lanes), whose state must equal an untouched clone's afterwards. A second test checks the exception: an unreserved time window allocates only when it grows past its largest size.
+- The tick-path modules deny `unwrap`, `expect`, `panic!` and `unreachable!` in clippy; indexing is in range by the parser's checks. Integer arithmetic on tick counts is done in `i128`, so no input bits can overflow it.
+- The `cargo fuzz` targets below search for panics, and check backtest == live, on any bytes.
+
 ## Panels: many instruments
 
 A signal runs over many instruments at once ([design 0004](design/0004-cross-sectional.md)). Each instrument is a *lane* with its own kernel state, which steps only on the rows where that instrument is present, so `lag(close, 1)` is its own previous bar. The `cs_*` operators (`cs_rank`, `cs_zscore`, `cs_demean`, `cs_mean`, `cs_sum`, `cs_count`, `cs_top`, `cs_bottom`, with `by=` and `among=`) compare the lanes present at the same row. Any program runs on a panel; one without `cs_*` ops gives each lane exactly what `backtest` gives on that instrument alone. `Program::is_panel()` says whether a program has `cs_*` ops. Run on a single instrument (`backtest`, `Stream`), such a program sees a cross-section of one lane, always present.
@@ -105,7 +127,7 @@ live.update(&[101.7, 87.0, 13.1, 40.0], &[true, true, true, true], &mut z)?;   /
 - **`PanelStream::update`** takes `presence` with one entry per lane, `values` with one row of inputs per lane (input c of lane l at `values[l * inputs + c]`) and fills `out` with one row of outputs per lane (output j of lane l at `out[l * outputs + j]`). Giving more lanes than the stream has adds lanes with fresh state, the state a backtest gives an instrument before its first row (`add_lane()` does it explicitly); a delisted instrument simply stays absent, and fewer lanes than before is a `TickError::LaneCount`. Absent lanes' values are ignored, and their outputs are NaN.
 - **Timestamps** are checked per lane: a present lane's timestamp must not be NaN or older than that lane's previous one (`LaneTimeWentBack`, `LaneTimeIsNan`). Absent cells are not checked.
 - **Bits.** `backtest_panel` gives the same bits as feeding the rows one by one to a fresh `PanelStream`, adding each lane at its first row, and both give the Python engines' bits.
-- **Allocation.** Adding a lane allocates (its kernel state; `reserve_lanes(n)` reserves the shared scratch space ahead of time). Otherwise `update` allocates no more than `Stream::update` does.
+- **Allocation.** Adding a lane allocates (its kernel state; `reserve_lanes(n)` reserves the shared scratch space ahead of time). Otherwise `update` allocates nothing, but for time windows growing past their reserve (see [Guarantees](#guarantees-on-the-tick-path)).
 - **Fixed-point overflows** in a panel backtest are reported as `PanelOverflows { count, first: Some((row, lane)) }`.
 - **Panel strategies** ([design 0004](design/0004-cross-sectional.md), phase 5) save as IR 8 and run the same way. Each lane has its own broker (the #14 kernel), and its own sleeve of `capital / sleeves` as starting cash. The last input is `_delist`, which is 1 on an instrument's last bar when it delists: its position is closed at that bar's close (a market-on-close exit). The outputs are the broker's 15 columns per lane, then `account_equity` and `account_cash`. These are the same on every present lane of a row: each lane's latest equity (or cash), held while the lane is absent, summed in lane order, plus a sleeve of cash for each sleeve no lane has used yet.
 - **The C ABI** has the same two calls with lane-major arrays and no variable-length data: `weir_panel_batch(program, columns, n_columns, presence, lanes, rows, out, err, err_len, overflow)` (presence as bytes, nonzero where present) and `weir_stream_update_panel(stream, values, n_values, presence, lanes, out, n_out)` on a handle from `weir_panel_stream_new(program)`.
@@ -138,6 +160,55 @@ with open("data.cols", "wb") as f:
 The output is one line per tick: each output's `f64` bits as 16 hex digits, so results compare bit for bit.
 
 `PANEL` is the same idea for many instruments: the 8 bytes `weirpanl`, the number of input columns, lanes and rows as little-endian `u64`s, then the presence mask (`lanes * rows` `f64`s, nonzero where lane l has row r, at `l * rows + r`), then each input column laid out the same way. The output is one line per present cell, by row and then lane: the row, the lane, then each output's bits. Run live, a lane is added at the first row where it is present. The exit status is 0 on success, 1 for a usage error, 2 if the program doesn't load, 3 if the engine rejects the data (e.g. a timestamp goes backwards) and 4 for a malformed data file.
+
+## From C: `weir.h`
+
+[`engine-capi/include/weir.h`](../engine-capi/include/weir.h) declares the C interface of the `weir-capi` shared library (`libweir_engine.so`, `libweir_engine.dylib`, `weir_engine.dll`), which is what Weir's Python package loads. It is hand-written to mirror [`engine-capi/src/lib.rs`](../engine-capi/src/lib.rs) one to one, with a comment per function on ownership and status codes. A test reads both files and compares every prototype, and CI compiles and runs [`engine-capi/tests/c/smoke.c`](../engine-capi/tests/c/smoke.c) against them on Linux, macOS and Windows (MSVC).
+
+```c
+#include "weir.h"
+
+WeirProgram *p = weir_program_load("mean_rev.weir-ir");
+if (!p) { fprintf(stderr, "%s\n", weir_last_error()); return 1; }
+WeirStream *s = weir_stream_new(p);
+weir_stream_reserve_time_windows(s, 4096);
+double tick[2] = {101.5, 1.7e15}, z;
+if (weir_stream_update_checked(s, tick, 2, &z) != WEIR_OK) {
+    fprintf(stderr, "rejected: %s\n", weir_last_error());   /* nothing changed */
+}
+weir_stream_free(s);
+weir_program_free(p);
+```
+
+- Build the library with `cargo build --release -p weir-capi`; it lands in `target/release/` (on Windows, link against the import library `weir_engine.dll.lib`).
+- **Status codes:** `WEIR_OK` (0), `WEIR_REJECTED` (1: nothing changed; `weir_stream_last_error` fills a `WeirTickError` with the kind, `WEIR_TICK_INPUT_COUNT` to `WEIR_TICK_LANE_TIME_IS_NAN`), `WEIR_PANIC` (2: a panic caught at the boundary, which the engine promises never to raise).
+- **`weir_last_error()`** returns the last failure on the calling thread as text (`""` if none), for every function that can fail, loading included. A rejected tick records the error itself and the message is built only when you ask, so the tick path stays allocation-free.
+- **Ownership:** every handle a function returns is the caller's, freed once with the matching `*_free`. Streams keep their own reference to the program, so the program can be freed first.
+- `weir_stream_update` (returning the value, NaN when rejected) is kept for Python's ctypes binding; prefer `weir_stream_update_checked`, where misuse can't look like data. Snapshot functions come with phase 4 of 0006.
+
+## Benchmark
+
+`engine/benches/tick.rs` times single `update` calls on four saved programs (a z-score, ATR Trend, a time-window EMA and the ATR Trend strategy, in `engine/benches/programs/`, written by `make.py` there) and prints p50 / p99 / max per program:
+
+```text
+cargo bench --bench tick
+```
+
+It needs no dependencies. Results on one machine are in the [README](../README.md#running-a-signal-from-rust). It is not a CI gate: shared runners are too noisy.
+
+## Fuzzing
+
+`engine/fuzz/` is a [`cargo fuzz`](https://rust-fuzz.github.io/book/cargo-fuzz.html) crate, outside the workspace so that `cargo test` and the wheels don't need nightly Rust:
+
+```text
+cargo install cargo-fuzz
+cd engine
+cargo +nightly fuzz run from_ir        # any bytes, UTF-8 or not: a program or a LoadError
+cargo +nightly fuzz run update         # golden programs, any f64 bits and timestamps; live == backtest
+cargo +nightly fuzz run panel_update   # the same as panels of 1 to 8 lanes
+```
+
+`update` and `panel_update` also check that the ticks a stream accepted give the same bits as a backtest over them. A `restore` target comes with snapshots (0006, phase 4). The [fuzz workflow](../.github/workflows/fuzz.yml) runs each target for five minutes every week and on demand, and uploads any crash as an artifact; reproduce one with `cargo +nightly fuzz run <target> <file>`.
 
 ## The file format (IR 7)
 

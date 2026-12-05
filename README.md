@@ -35,9 +35,9 @@ Weir refuses to compile the pandas version:
 
 ```text
 error[W0104]: lookahead bias: centred window uses future ticks
-  --> examples/demo.py:61:22
+  --> examples/demo.py:74:22
    |
-61 |         z = (close - close.rolling(20, center=True).mean()) / close.rolling(20, center=True).std()
+74 |         z = (close - close.rolling(20, center=True).mean()) / close.rolling(20, center=True).std()
    |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ center=True
    |
    = help: Weir windows always end at the current tick; drop `center=True`
@@ -201,7 +201,7 @@ Honest reading: on whole-history backtests Weir is only modestly faster than pan
 
 **Against Polars and Numba** (six signals, including an EMA crossover, UT Bot's `scan` trailing stop and a multi-output signal; measured on a different machine): live, Weir is still about 100–450× faster per tick than recomputing a trailing buffer with pandas or Polars. But **a hand-written Numba streaming loop is faster than Weir**. Called once per tick from Python it is 2–3.5× faster. In a compiled loop it is anywhere from about the same speed to 30× faster, and the gap is largest on simple recursive signals such as `ema_cross` and `ut_bot`. On batch rolling statistics, Weir, Polars and Numba are within about 1.3× of each other. Over Numba, Weir gives you accuracy on long series, one definition for backtest and live, and lookahead and unit checks at compile time, not raw speed. Full results and the write-up are in [bench/results.md](bench/results.md).
 
-**Panels** (a `cs_zscore` momentum signal over 100–500 instruments and up to 2,520 days, `python bench/panel_bench.py`): the Rust engine is 7–8× faster than Weir's Python engine, and on its own 1.3–5× faster than the equivalent pandas `groupby` code. End to end from a long DataFrame, Weir is currently up to 2.2× *slower* than pandas, because it spends most of its time validating and laying out the long frame (duplicate pairs, per-instrument time order, lane order) before the engine runs. See [bench/results.md](bench/results.md#panels-a-cross-sectional-momentum-signal-design-0004-phase-3).
+**Panels** (a `cs_zscore` momentum signal over 100–500 instruments and up to 2,520 days, `python bench/panel_bench.py`): the Rust engine is 15–25× faster than Weir's Python engine, and on its own 2–5× faster than the equivalent pandas `groupby` code. End to end from a long DataFrame, with its checks for duplicate pairs and per-instrument time order, Weir is 1.1–2× faster than pandas. See [bench/results.md](bench/results.md#panels-a-cross-sectional-momentum-signal-design-0004-phase-3).
 
 ## How it works
 
@@ -559,9 +559,20 @@ cargo run --release --example weir-run -- --panel momentum.weir-ir data.panel   
 
 Tests save random programs and strategies, run them through `weir-run` and require Python's bits exactly. See [Running signals from Rust](docs/rust.md) for the file format, the version policy and the error types, and [design 0006](docs/design/0006-rust-api.md).
 
+**The tick path doesn't allocate or panic.** Once a stream exists, `update` allocates nothing and never panics, for any input bits, rejected calls included; the one exception, a time window holding more points than it ever has, moves to start-up with `stream.reserve_time_windows(n)`. A counting allocator checks this on random programs of every kind, and `cargo fuzz` targets search for panics and live/backtest mismatches. C and C++ programs use the same engine through [`weir.h`](engine-capi/include/weir.h), which CI compiles and runs against on Linux, macOS and Windows ([guarantees, the C header and fuzzing](docs/rust.md#guarantees-on-the-tick-path)).
+
+**One `update` call**, from Rust, measured by `cargo bench --bench tick` ([`engine/benches/tick.rs`](engine/benches/tick.rs)): batches of 64 calls timed with `Instant`, after 20,000 warm-up ticks of one-second bars, on a cloud VM with 4 vCPUs of an Intel Xeon at 2.30 GHz (Linux, Rust 1.100). Shared machines are noisy: the p50s varied by up to 30% between runs, and the max is an occasional scheduler pause.
+
+| Program | Inputs | Nodes | p50 | p99 | max |
+|---|---:|---:|---:|---:|---:|
+| z-score (20 bars) | 1 | 5 | 30 ns | 35 ns | 0.9 µs |
+| ATR Trend ([case study](case-studies/tradingview-strategies/)) | 3 | 40 | 123 ns | 334 ns | 1.8 µs |
+| time-window EMA (5 min half-life, 10 min std) | 2 | 6 | 102 ns | 291 ns | 3.2 µs |
+| ATR Trend strategy (the broker) | 6 | 70 | 213 ns | 460 ns | 1.5 µs |
+
 ## Limitations and roadmap
 
-Weir v0.1 is a working core, not a finished product. The priorities below come from porting real strategies (the [TradingView case study](case-studies/tradingview-strategies/) and an audit of a forex bot). Weir's guarantees held every time, but the same missing pieces blocked strategy after strategy. Speed never did.
+Weir 0.2 is a working core, not a finished product. The priorities below come from porting real strategies (the [TradingView case study](case-studies/tradingview-strategies/) and an audit of a forex bot). Weir's guarantees held every time, but the same missing pieces blocked strategy after strategy. Speed never did.
 
 **Done**
 - [x] **Recursive state**, `scan` ([#13](https://github.com/Dodaflop1/weir/issues/13)): latches, trend states and trailing stops (UT Bot). It was the most common blocker.
@@ -569,13 +580,20 @@ Weir v0.1 is a working core, not a finished product. The priorities below come f
 - [x] **Order and position layer** with TradingView-compatible fills ([#14](https://github.com/Dodaflop1/weir/issues/14), [design](docs/design/0014-order-layer.md)): market and resting limit entries, stops, targets, break-even, market-on-close exits, sizing and costs, with live order intents guaranteed to replay the backtest's trades. All five case-study strategies run on it. Every case study had needed a hand-written simulator, and that's where the real backtest/live gaps came from.
 - [x] **Polars and Arrow input** ([#7](https://github.com/Dodaflop1/weir/issues/7)): zero-copy for float64 columns without nulls, timestamps in any unit and time zone, results in the input's own library (see [Input data](#input-data-pandas-polars-arrow)).
 - [x] **Timestamps and session logic** ([#3](https://github.com/Dodaflop1/weir/issues/3), [design](docs/design/0003-timestamps.md)): the `Time` type, time-zone-aware calendar fields, time windows (`rolling_mean(x, "5min")`) and clock-based sessions (`session_open`, `session_close`).
+- [x] **Fixed-point prices** ([#2](https://github.com/Dodaflop1/weir/issues/2), [design](docs/design/0002-fixed-point-prices.md)): `Price(tick=0.01)`, so price arithmetic and the broker's levels are exact on both engines.
+- [x] **Wheels on PyPI** as [`weir-signals`](https://pypi.org/project/weir-signals/), with prebuilt engines for Linux, macOS and Windows: 0.1.0, then 0.2.0.
+- [x] **Many instruments at once**, released in 0.2.0 ([#4](https://github.com/Dodaflop1/weir/issues/4), [design](docs/design/0004-cross-sectional.md)): panel backtests and the `cs_*` operators run on both engines, and from Rust (see [Many instruments](#many-instruments-panels-and-cross-sections)).
+- [x] **A native Rust API**, released in 0.2.0 ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)): `signal.save()`, `weir_signals::Program::load` and the `weir-run` example binary (see [Running a signal from Rust](#running-a-signal-from-rust)).
+
+**On `main`, not yet released** (install from GitHub, see [Installation](#installation))
+- [x] **Strategies on many instruments**: `@strategy(sleeves=n)` gives each instrument its own broker and sleeve (see [Strategies on many instruments](#strategies-on-many-instruments)).
+- [x] **Case study: [momentum in crypto](case-studies/crypto-momentum/)**, delisted coins included.
+- [x] **Rust guarantees** ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)): no allocation and no panic on the tick path, tested with a counting allocator and fuzz targets (run weekly in CI), the `benches/tick.rs` benchmark, and a C header, [`weir.h`](engine-capi/include/weir.h), with a C smoke test in CI (see [Running a signal from Rust](#running-a-signal-from-rust)).
 
 **Later**
+- [ ] **Live panels from Python** (`live(universe=...)`) and a **portfolio broker** (target weights, shared cash) ([#4](https://github.com/Dodaflop1/weir/issues/4), [design](docs/design/0004-cross-sectional.md)).
+- [ ] **Snapshots of live state** and the **crates.io release** ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)).
 - [ ] **JIT compilation** with Cranelift ([#1](https://github.com/Dodaflop1/weir/issues/1)): backtests are already ~1.5× pandas and live updates ~30 ns, so speed is the least-felt limitation.
-- [ ] **Fixed-point prices** (`Price[tick=0.01]`), so price arithmetic is exact.
-- [ ] **Many instruments at once** ([#4](https://github.com/Dodaflop1/weir/issues/4), [design](docs/design/0004-cross-sectional.md)): panel backtests, the `cs_*` operators and strategies with one broker per instrument run on both engines, and from Rust (see [Many instruments](#many-instruments-panels-and-cross-sections)); live panels from Python and a portfolio broker (target weights, shared cash) come next.
-- [ ] **A native Rust API** for live use ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)): `signal.save()` and `weir_signals::Program::load` work (see [Running a signal from Rust](#running-a-signal-from-rust)); allocation and panic guarantees, a C header, state snapshots and the crates.io release come next.
-- [ ] **Wheels on PyPI** with prebuilt engines for Linux, macOS and Windows.
 - [ ] An optional standalone `.weir` syntax for non-Python deployments.
 
 The full list, with acceptance criteria, is on the [project board](https://github.com/users/Dodaflop1/projects/1).

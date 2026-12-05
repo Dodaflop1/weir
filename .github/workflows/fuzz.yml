@@ -1,0 +1,41 @@
+name: fuzz
+
+# The cargo-fuzz targets in engine/fuzz (design 0006, §6): no input makes the
+# engine panic, and streams agree with backtests bit for bit. Weekly and on
+# demand, a few minutes per target; never on pushes and never a required
+# check. A crash is uploaded as an artifact: reproduce it locally with
+# `cargo +nightly fuzz run <target> <file>` in engine/.
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"   # Mondays, 03:17 UTC
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds per target
+        default: "300"
+
+jobs:
+  fuzz:
+    name: fuzz / ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [from_ir, update, panel_update]
+        # TODO(design 0006, phase 4): add `restore` once snapshots exist
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Fuzz ${{ matrix.target }}
+        working-directory: engine
+        run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=${{ github.event.inputs.seconds || '300' }} -rss_limit_mb=2048
+      - name: Upload the crash
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: engine/fuzz/artifacts/${{ matrix.target }}/
+          if-no-files-found: ignore
