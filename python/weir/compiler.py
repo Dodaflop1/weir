@@ -32,6 +32,10 @@ IR_VERSION = 6  # 6: panel programs (cs_* ops, `lanes 1`); 5: fixed point; other
 # `Signal.save` writes IR 7: IR 6's node lines after declaration lines that name
 # the signal, its inputs (unit, timestamp, tick) and outputs (design 0006, §5.1).
 SAVED_IR_VERSION = 7
+# IR 8 is IR 7 plus `cs_account`, the account total of a panel strategy
+# (design 0004, phase 5). A program with it is always written as IR 8, with
+# declaration lines, by `save()` and by `to_text()` alike.
+ACCOUNT_IR_VERSION = 8
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -53,6 +57,8 @@ ARITY = {
     # cross-sectional ops (design 0004): (value, by, among); an empty by / among slot is a constant NaN
     "cs_rank": 3, "cs_mean": 3, "cs_demean": 3, "cs_zscore": 3, "cs_count": 3, "cs_top": 3, "cs_bottom": 3,
     "cs_sum": 3,
+    # a panel strategy's account total (design 0004, phase 5): (x, -, -), params (n_sleeves, sleeve); IR 8
+    "cs_account": 3,
 }
 CS_OPS = {op for op in ARITY if op.startswith("cs_")}
 STATELESS = {"neg", "abs", "sign", "log", "exp", "sqrt", "not", "isnan", "pow", "add", "sub", "mul", "div",
@@ -63,7 +69,7 @@ _STATE = {"lag": lambda p: p[0], "rsum": lambda p: p[0] + 6, "rmean": lambda p: 
           "rmax": lambda p: 2 * p[0] + 3, "ema": lambda p: 3, "cumsum": lambda p: 2, "cummax": lambda p: 1,
           "cummin": lambda p: 1, "expmean": lambda p: 3, "expstd": lambda p: 3, "ffill": lambda p: 1,
           "barssince": lambda p: 2, "rcount": lambda p: p[0] + 4,
-          "icumsum": lambda p: 1, "irsum": lambda p: p[0] + 2,
+          "icumsum": lambda p: 1, "irsum": lambda p: p[0] + 2, "cs_account": lambda p: 1,
           # time windows: the fixed part only; they also keep 2 floats per tick inside the window
           "trsum": lambda p: 6, "trmean": lambda p: 6, "trvar": lambda p: 7, "trstd": lambda p: 7,
           "trmin": lambda p: 1, "trmax": lambda p: 1, "tema": lambda p: 4}
@@ -155,8 +161,16 @@ class IR:
         The last line is ``output <i>``, or ``outputs <k> <i...>`` for a
         signal with several outputs. A panel program (one with ``cs_*`` ops,
         design 0004) is IR 6 and has a ``lanes 1`` line after ``inputs``."""
-        version = IR_VERSION if self.lanes else 5 if self.ticked else 4
-        lines = [f"weir-ir {version}", f"inputs {len(self.inputs)}"]
+        if self.account:
+            lines = [f"weir-ir {ACCOUNT_IR_VERSION}", *self.declarations()]
+        else:
+            version = IR_VERSION if self.lanes else 5 if self.ticked else 4
+            lines = [f"weir-ir {version}"]
+        return "\n".join(lines + self.node_lines()) + "\n"
+
+    def node_lines(self) -> list:
+        """The lines from ``inputs`` to the output line."""
+        lines = [f"inputs {len(self.inputs)}"]
         if self.lanes:
             lines.append("lanes 1")
         lines.append(f"nodes {len(self.nodes)}")
@@ -165,7 +179,27 @@ class IR:
             lines.append(f"output {self.outputs[0]}")
         else:
             lines.append(" ".join(["outputs", str(len(self.outputs)), *map(str, self.outputs)]))
-        return "\n".join(lines) + "\n"
+        return lines
+
+    def declarations(self, names=None) -> list:
+        """IR 7's declaration lines for these inputs and outputs (``names``:
+        the output names, else ``out0``, ``out1``, ...)."""
+        lines = []
+        for i, (name, ty) in enumerate(self.inputs):
+            line = f"input {i} {'_'.join(name.split())} {_unit_token(ty)}"  # a calendar field's name has spaces
+            if ty.is_time:
+                line += " time"
+            if ty.tick is not None:
+                line += f" tick={ty.tick.numerator}/{ty.tick.denominator}"
+            lines.append(line)
+        names = names or [f"out{j}" for j in range(len(self.outputs))]
+        return lines + [f"output {j} {n} {_unit_token(self.nodes[o].ty)}"
+                        for j, (n, o) in enumerate(zip(names, self.outputs))]
+
+    @cached_property
+    def account(self) -> bool:
+        """Whether the program has a panel strategy's account total (IR 8)."""
+        return any(n.op == "cs_account" for n in self.walk())
 
     @cached_property
     def lanes(self) -> bool:
@@ -351,13 +385,6 @@ def _resolve_return(ann):
 # Signals
 # ---------------------------------------------------------------------------
 def _engine(engine: str | None, ir: IR | None = None):
-    if ir is not None and ir.lanes:
-        # cross-sectional ops run on the Python reference engine until Rust lanes (design 0004, phase 3)
-        if engine == "rust":
-            op = next(n.op for n in ir.walk() if n.op in CS_OPS)
-            raise ValueError(f"`{op}` runs on the Python engine for now: the Rust engine gets cross-sectional "
-                             "ops in phase 3 of design 0004. Omit `engine` or pass engine=\"python\".")
-        return None
     if engine in (None, "auto", "rust"):
         from . import engine_rust
         if engine_rust.available():
@@ -624,8 +651,7 @@ class Signal:
         indexed by (timestamp, instrument), or one wide DataFrame per input
         (timestamps x instruments; a cell is present where any input has a
         value). Each instrument runs on its own rows with its own state, and
-        the result is indexed by (timestamp, instrument). Panels run on the
-        Python engine for now."""
+        the result is indexed by (timestamp, instrument)."""
         self._reject_universe(cols)
         kind = panel.kind(data, cols)
         if kind is not None:
@@ -639,12 +665,22 @@ class Signal:
         (timestamp, instrument), or one wide frame per input. Each instrument
         runs on its own rows, with its own state. Returns a Series (a
         DataFrame for several outputs) indexed by (timestamp, instrument)."""
-        if engine == "rust":
-            raise ValueError("panel input (several instruments) runs on the Python engine for now; Rust lanes "
-                             "come in phase 3 of design 0004. Omit `engine` or pass engine=\"python\".")
+        res, long, _g = self._run_panel(kind, data, cols, engine)
+        import pandas as pd
+        if self.output_names is None:
+            return pd.Series(res[0], index=long.index, name=self.name)
+        return pd.DataFrame(dict(zip(self.output_names, res)), index=long.index)
+
+    def _panel_defaults(self, long, g) -> None:
+        """Inputs a panel may leave out, added to ``long.src`` (strategies: the delisting flags)."""
+
+    def _run_panel(self, kind, data, cols, engine):
+        """The panel backtest proper: ``(outputs (k, R) per long row, long table, grid)``."""
+        program = self._program(_engine(engine, self.ir))
         long = panel.from_long(data, cols) if kind == panel.LONG else panel.from_wide(data, cols)
         g = panel.grid(long)
         self._panel_warnings(g, long.us)
+        self._panel_defaults(long, g)
         arrays = []
         for name, ty in self.inputs:
             if ty.is_time:  # timestamps: from a column, else the panel's timestamp key
@@ -667,13 +703,8 @@ class Signal:
             arrays.append(ticks.tick_counts(arr, ty.tick, name) if ty.tick is not None else arr)
         arrays += self._derived_columns(arrays)
         grids = [panel.lay_out(g, a) for a in arrays]
-        out = self._program(None).batch_panel(grids, g.presence, g.rows)  # (k, T, N)
-        res = np.empty((out.shape[0], len(long.us)))
-        res[:, g.rows[g.presence]] = out[:, g.presence]
-        import pandas as pd
-        if self.output_names is None:
-            return pd.Series(res[0], index=long.index, name=self.name)
-        return pd.DataFrame(dict(zip(self.output_names, res)), index=long.index)
+        out = program.batch_panel(grids, g.presence, g.rows)  # (k, T, N)
+        return out[:, g.t, g.lane], long, g  # (k, R): each long row's cell
 
     def _panel_warnings(self, g, us) -> None:
         """W0901 (probably survivor-only data) and, for a program with `cs_*`
@@ -684,7 +715,8 @@ class Signal:
         if message:
             warnings.warn(message, WeirWarning, stacklevel=4)
         T = g.presence.shape[0]
-        if self.ir.lanes and T and g.presence.sum() / T < 2.0:
+        compares = any(n.op in CS_OPS and n.op != "cs_account" for n in self.ir.walk())  # not just an account sum
+        if compares and T and g.presence.sum() / T < 2.0:
             warnings.warn(f"W0902: `{self.name}` compares instruments, but its cross-sections hold "
                           f"{g.presence.sum() / T:.2f} instruments on average: `cs_*` ops only see instruments "
                           "present at exactly the same timestamp, so put the data on a common clock first",
@@ -732,10 +764,13 @@ class Signal:
 
         Raises :class:`WeirError` for what the Rust engine can't run yet:
         calendar fields such as ``hour(t, tz)`` or ``session_open`` (W0501;
-        design 0006, D3) and cross-sectional (panel) programs (W0502)."""
+        design 0006, D3). Cross-sectional (panel) programs save like any
+        other; their node lines include IR 6's ``lanes 1``, and Rust runs them
+        with ``Program::backtest_panel`` and ``PanelStream``."""
         self._check_saveable()
         from . import __version__
-        lines = [f"weir-ir {SAVED_IR_VERSION}", f"writer weir-signals {__version__}",
+        version = ACCOUNT_IR_VERSION if self.ir.account else SAVED_IR_VERSION
+        lines = [f"weir-ir {version}", f"writer weir-signals {__version__}",
                  f"signal {'_'.join(self.name.split()) or 'signal'}"]
         for i, (name, ty) in enumerate(self.inputs):
             line = f"input {i} {name} {_unit_token(ty)}"
@@ -749,8 +784,7 @@ class Signal:
         else:
             outputs = list(self.output_type.items())
         lines += [f"output {j} {name} {_unit_token(ty)}" for j, (name, ty) in enumerate(outputs)]
-        header, body = self.ir.to_text().split("\n", 1)
-        return "\n".join(lines) + "\n" + body
+        return "\n".join(lines + self.ir.node_lines()) + "\n"
 
     def save(self, path) -> None:
         """Save the compiled program to ``path`` (conventionally ``name.weir-ir``)
@@ -778,13 +812,6 @@ class Signal:
                  "doesn't compute them yet (design 0006, D3)",
                  "compute the field before the signal and pass it in as an input (e.g. `is_open: Bool`), "
                  "or run this signal from Python"]))
-        if self.ir.lanes or any(ty.is_category for _, ty in self.inputs):
-            op = next((n.op for n in self.ir.walk() if n.op in CS_OPS), None)
-            what = f"the cross-sectional op `{op}`" if op else "a `Category` input"
-            diags.append(Diagnostic(
-                "W0502", f"`{self.name}` can't be saved: it uses {what}", self.ir.cs_loc, "panel program",
-                ["the Rust engine runs cross-sectional (panel) programs from phase 3 of design 0004; "
-                 "until then they run on the Python engine only"]))
         if diags:
             raise WeirError(diags)
 

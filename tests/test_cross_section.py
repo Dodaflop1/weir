@@ -10,6 +10,10 @@
 * **Two schedules.** The engine's column schedule (per-lane kernels run over
   each lane's rows, cs nodes row by row) equals a row-at-a-time reference
   schedule bit for bit on random panel programs.
+* **Rust == Python** (design 0004, phase 3): the Rust engine's panel backtest
+  equals the Python engine's bit for bit on random panel programs and random
+  panels, and its live panel, fed one cross-section at a time with lanes
+  added as instruments list, equals its backtest (backtest == live).
 * **Causality along both axes**, and single-instrument behaviour.
 * **Diagnostics**: W0107, W0209, W0306, W0901, W0902 and the static universe list.
 * **Planted bugs**, each caught by the checks above and reverted.
@@ -30,7 +34,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 import weir  # noqa: E402
-from test_guarantees import N_PROGRAMS, gen_bool, gen_num, same  # noqa: E402
+from test_guarantees import N_PROGRAMS, TRANSCENDENTAL, gen_bool, gen_num, same  # noqa: E402
 from test_panel import random_panel  # noqa: E402
 from weir import (Bool, Category, Price, Ratio, WeirError, WeirWarning, cs_bottom, cs_count, cs_demean,  # noqa: E402
                   cs_mean, cs_rank, cs_sum, cs_top, cs_zscore, engine_py, panel)
@@ -165,13 +169,16 @@ def reference(df: pd.DataFrame, by: bool, among: bool):
     return align(pd_out), align(orc), align(scale)
 
 
-def check_parity(seeds=range(N_PANELS)) -> list:
+ENGINES = ["python"] + (["rust"] if HAS_RUST else [])
+
+
+def check_parity(seeds=range(N_PANELS), engine="python") -> list:
     """Every op, with and without by= / among=, against pandas and the lane-order oracle. Returns the failures."""
     failures = []
     for seed in seeds:
         df = cs_panel(seed)
         for (by, among), sig in SIGNALS.items():
-            got = quiet(sig.backtest, df)
+            got = quiet(sig.backtest, df, engine=engine)
             pd_out, orc, scale = reference(df, by, among)
             for op in sig.output_names:
                 g = got[op].to_numpy()
@@ -309,16 +316,49 @@ def check_schedules(seeds=range(N_RANDOM)) -> list:
     for seed in seeds:
         sig = random_panel_signal(seed)
         df = program_panel(seed)
-        if not same(mat(quiet(sig.backtest, df)), quiet(row_schedule, sig, df)):
+        if not same(mat(quiet(sig.backtest, df, engine="python")), quiet(row_schedule, sig, df)):
             failures.append(seed)
     return failures
+
+
+def rust_live(sig: Signal, df: pd.DataFrame) -> np.ndarray:
+    """The Rust engine's live panel (`PanelStream`), fed one cross-section
+    per grid row; a lane is added, with fresh state, at the row where its
+    instrument first appears. Returns (k, R) in `df`'s row order."""
+    from weir import engine_rust
+    long = panel.from_long(df, {})
+    g = panel.grid(long)
+    T, N = g.presence.shape
+    arrays = [np.asarray(long.src[name], dtype=float) for name, _ in sig.inputs]
+    arrays = [a if ty.tick is None else weir.ticks.tick_counts(a, ty.tick, name)  # a ticked price takes tick counts
+              for a, (name, ty) in zip(arrays, sig.inputs)]
+    grids = [panel.lay_out(g, a) for a in arrays]
+    stream = sig._program(engine_rust).panel_stream()
+    out = np.full((len(sig.ir.outputs), T, N), np.nan)
+    lanes = 0
+    for t in range(T):
+        present = np.flatnonzero(g.presence[t])
+        if len(present):
+            lanes = max(lanes, int(present[-1]) + 1)
+        values = np.stack([gr[t, :lanes] for gr in grids], axis=1) if grids else np.zeros((lanes, 0))
+        out[:, t, :lanes] = stream.update(values, g.presence[t, :lanes]).T
+    res = np.empty((out.shape[0], len(long.us)))
+    res[:, g.rows[g.presence]] = out[:, g.presence]
+    return res
+
+
+def transcendental(sig: Signal) -> bool:
+    """libm's log / exp / pow may differ from Python's by an ulp, so the engines are compared without them."""
+    return any(n.op in TRANSCENDENTAL for n in sig.ir.walk())
 
 
 # --- tests ---------------------------------------------------------------------
 class PandasParity(unittest.TestCase):
     def test_every_op_matches_pandas(self):
-        """The acceptance criterion of #4, on the reference engine."""
-        self.assertEqual(check_parity(), [])
+        """The acceptance criterion of #4, on both engines."""
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                self.assertEqual(check_parity(engine=engine), [])
 
     def test_panels_cover_ties_nans_and_groups(self):
         ties = nans = groups = 0
@@ -472,13 +512,13 @@ class SingleInstrument(unittest.TestCase):
             df = program_panel(seed)
             one = df.xs(df.index.get_level_values(1)[0], level=1) if len(df) else df.droplevel(1)
             cols = {c: one[c].to_numpy() for c in "abcsf"}
-            batch = mat(quiet(sig.backtest, **cols))
+            batch = mat(quiet(sig.backtest, engine="python", **cols))
             live = sig.live(engine="python")
             rows = np.array([list(live.update(**{c: cols[c][t] for c in cols}).values()) for t in range(len(one))]).T
             as_panel = one.set_index(pd.MultiIndex.from_arrays([one.index, ["X"] * len(one)]))
             with self.subTest(seed=seed):
                 self.assertTrue(same(batch, rows.reshape(batch.shape)))
-                self.assertTrue(same(batch, mat(quiet(sig.backtest, as_panel))))
+                self.assertTrue(same(batch, mat(quiet(sig.backtest, as_panel, engine="python"))))
 
     def test_one_instrument_values(self):
         out = SIGNALS[(False, False)].backtest(a=np.array([2.0, np.nan, -1.0]), s=np.zeros(3), f=np.ones(3))
@@ -706,20 +746,121 @@ class Engines(unittest.TestCase):
         self.assertFalse(plain.ir.lanes)
         self.assertTrue(plain.ir.to_text().startswith("weir-ir 4\ninputs 1\nnodes "))
 
-    def test_auto_routes_to_python_and_rust_is_refused(self):
+    def test_every_engine_runs_cs_ops(self):
         sig = SIGNALS[(False, False)]
-        out = sig.backtest(a=np.array([1.0, 2.0]), s=np.zeros(2), f=np.ones(2))  # auto: the Python engine
-        np.testing.assert_array_equal(out["rank"], [1.0, 1.0])
-        with self.assertRaisesRegex(ValueError, "`cs_rank` runs on the Python engine"):
-            sig.backtest(a=np.array([1.0]), s=np.zeros(1), f=np.ones(1), engine="rust")
-        with self.assertRaisesRegex(ValueError, "Python engine"):
-            sig.live(engine="rust")
+        for engine in ["auto"] + ENGINES:
+            out = sig.backtest(a=np.array([1.0, 2.0]), s=np.zeros(2), f=np.ones(2), engine=engine)
+            np.testing.assert_array_equal(out["rank"], [1.0, 1.0])
+            live = sig.live(engine=engine)
+            self.assertEqual(live.update(a=3.0, s=0.0, f=1.0)["count"], 1.0)
+        auto = sig._program(weir.compiler._engine("auto", sig.ir))
+        self.assertEqual(type(auto).__name__, "RustProgram" if HAS_RUST else "PyProgram")
 
-    @unittest.skipUnless(HAS_RUST, "Rust engine not built")
-    def test_rust_refuses_cs_ops_by_name(self):
+
+@unittest.skipUnless(HAS_RUST, "Rust engine not built")
+class RustPanels(unittest.TestCase):
+    """Design 0004, phase 3: the Rust engine's lanes and `Cs` kernels."""
+
+    def test_rust_equals_python_bit_for_bit(self):
+        compared = 0
+        for seed in range(2 * N_RANDOM):
+            sig = random_panel_signal(seed)
+            if transcendental(sig):
+                continue
+            df = program_panel(seed)
+            py = mat(quiet(sig.backtest, df, engine="python"))
+            rs = mat(quiet(sig.backtest, df, engine="rust"))
+            with self.subTest(seed=seed):
+                self.assertTrue(same(py, rs), f"\n{sig.explain()}")
+            compared += 1
+        self.assertGreater(compared, N_RANDOM // 2)
+
+    def test_every_op_with_by_and_among_bit_for_bit(self):
+        for seed in range(N_PANELS):
+            df = cs_panel(seed)
+            for key, sig in SIGNALS.items():
+                with self.subTest(seed=seed, by_among=key):
+                    self.assertTrue(same(mat(quiet(sig.backtest, df, engine="python")),
+                                         mat(quiet(sig.backtest, df, engine="rust"))))
+
+    def test_backtest_equals_live_feeding_cross_sections(self):
+        """Both Rust schedules, and the Python row schedule, on the same random panels."""
+        for seed in range(2 * N_RANDOM):
+            sig = random_panel_signal(seed)
+            df = program_panel(seed)
+            batch = mat(quiet(sig.backtest, df, engine="rust"))
+            live = quiet(rust_live, sig, df)
+            with self.subTest(seed=seed):
+                self.assertTrue(same(batch, live), f"\n{sig.explain()}")
+                if not transcendental(sig):
+                    self.assertTrue(same(live, quiet(row_schedule, sig, df)))
+
+    def test_panels_cover_listings_gaps_ties_and_many_lanes(self):
+        lanes, late, gaps, ties = set(), 0, 0, 0
+        for seed in range(2 * N_RANDOM):
+            df = program_panel(seed)
+            if df.empty:
+                continue
+            g = panel.grid(panel.from_long(df, {}))
+            lanes.add(g.presence.shape[1])
+            first = g.presence.argmax(axis=0)
+            late += int((first > 0).sum())
+            spans = [(np.flatnonzero(c)[0], np.flatnonzero(c)[-1]) for c in g.presence.T]
+            gaps += sum(int(e - s + 1 - g.presence[s:e + 1, j].sum() > 0) for j, (s, e) in enumerate(spans))
+            ties += int(df.groupby(level=0)["a"].transform(lambda v: v.duplicated(keep=False) & v.notna()).sum())
+        self.assertGreaterEqual(max(lanes), 10)
+        self.assertIn(1, lanes)
+        self.assertGreater(late, N_RANDOM)
+        self.assertGreater(gaps, N_RANDOM // 2)
+        self.assertGreater(ties, 50)
+
+    def test_single_instrument_live_equals_backtest(self):
+        for seed in range(N_RANDOM):
+            sig = random_panel_signal(seed)
+            df = program_panel(seed)
+            one = df.xs(df.index.get_level_values(1)[0], level=1) if len(df) else df.droplevel(1)
+            cols = {c: one[c].to_numpy() for c in "abcsf"}
+            batch = mat(quiet(sig.backtest, engine="rust", **cols))
+            live = sig.live(engine="rust")
+            rows = np.array([list(live.update(**{c: cols[c][t] for c in cols}).values())
+                             for t in range(len(one))]).T
+            with self.subTest(seed=seed):
+                self.assertTrue(same(batch, rows.reshape(batch.shape)))
+
+    def test_ticked_prices(self):
+        """Arithmetic cs ops of a ticked price take plain prices; order-only ones read tick counts."""
+        tick = Price(tick=0.25)
+
+        @weir.signal
+        def f(close: tick):
+            mom = close - weir.lag(close, 2)
+            return {"mean": cs_mean(close), "z": cs_zscore(mom), "rank": cs_rank(close), "top": cs_top(mom, 2),
+                    "sum": cs_sum(close, among=mom > 0)}
+
+        for seed in range(6):
+            df = cs_panel(seed)[["a"]].rename(columns={"a": "close"})
+            df["close"] = np.round(df["close"].clip(-1e6, 1e6) * 4) / 4
+            with self.subTest(seed=seed):
+                self.assertTrue(same(mat(f.backtest(df, engine="python")), mat(f.backtest(df, engine="rust"))))
+                self.assertTrue(same(mat(f.backtest(df, engine="rust")), quiet(rust_live, f, df)))
+
+    def test_rejected_cross_sections(self):
         from weir import engine_rust
-        with self.assertRaisesRegex(RuntimeError, r"engine rejected IR: line \d+: `cs_rank` is a cross-sectional"):
-            engine_rust.RustProgram(SIGNALS[(False, False)].ir)
+
+        @weir.signal
+        def f(a: Ratio, t: weir.Time) -> Ratio:
+            return cs_demean(weir.rolling_mean(a, "1min", t=t))
+
+        stream = f._program(engine_rust).panel_stream()
+        out = stream.update([[1.0, 5e6], [2.0, 5e6]], [True, True])
+        np.testing.assert_array_equal(out[:, 0], [-0.5, 0.5])
+        with self.assertRaisesRegex(ValueError, "lane 1 went backwards"):
+            stream.update([[1.0, 6e6], [2.0, 4e6]], [True, True])
+        with self.assertRaisesRegex(ValueError, "has 2 lanes, but the call gave 1"):
+            stream.update([[1.0, 6e6]], [True])
+        out = stream.update([[1.0, 6e6], [2.0, 4e6], [7.0, 1.0]], [True, False, True])  # lane 1 absent: not checked
+        self.assertTrue(np.isnan(out[1]).all())
+        np.testing.assert_array_equal(out[[0, 2], 0], [-3.0, 3.0])  # window means 1 and 7
 
 
 # --- planted bugs ----------------------------------------------------------------
@@ -762,12 +903,15 @@ def _absent_counted(op, params, x, by, among, present):
 
 
 class PlantedBugs(unittest.TestCase):
+    """Bugs planted in the Python engine (the Rust engine's are planted in its
+    unit tests, `engine/src/panel_tests.rs`)."""
+
     def assert_caught(self, patch, ops):
         with patch:
-            failures = check_parity()
+            failures = check_parity(engine="python")
         self.assertNotEqual(failures, [], "the planted bug went unnoticed")
         self.assertTrue({f[3] for f in failures} <= set(ops), failures)
-        self.assertEqual(check_parity(range(3)), [])  # reverted
+        self.assertEqual(check_parity(range(3), engine="python"), [])  # reverted
 
     def test_reduction_in_value_order(self):
         self.assert_caught(mock.patch.object(engine_py, "_lane_sum", _value_order_sum),

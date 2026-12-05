@@ -29,17 +29,19 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from . import engine_py
+from . import engine_py, panel
 from .compiler import _STATE, MULTI_OUT, LiveSignal, Signal, _ast_loc, _engine
 from .diagnostics import Diagnostic, WeirError
 from .expr import Expr, report
 from .ticks import MAX_TICKS
-from .units import Bool, Notional, Price, Ratio, Volume, decimal_fraction, tick_text
+from .units import Bool, Category, Notional, Price, Ratio, Volume, decimal_fraction, tick_text
 
 BROKER_OUTPUTS = engine_py.BROKER_OUTPUTS
 BROKER_TYPES = (Volume, Price, Notional, Notional, Price, Price, Ratio, Notional, Ratio, Bool, Price, Price,
                 Volume, Price, Bool)
 MULTI_OUT["broker"] = len(BROKER_OUTPUTS)
+# a strategy with sleeves (design 0004, phase 5) adds the account's totals: output -> broker output summed
+ACCOUNT_OUTPUTS = {"account_equity": "equity", "account_cash": "cash"}
 # cash, qty, avg, entry commission, pending side/limit/exit/stop/target, stop, target, pinned
 _STATE["broker"] = lambda params: 12
 EXIT_REASONS = {1.0: "stop", 2.0: "target", 3.0: "exit", 4.0: "reverse", 5.0: "close"}
@@ -243,11 +245,17 @@ class Strategy(Signal):
     gives per-bar intents and expected fills."""
 
     ENTRY_INPUT = "_entry"
+    DELIST_INPUT = "_delist"
 
     def __init__(self, fn, name=None, *, fills="tradingview", size=None, costs=None, capital=10_000.0,
-                 annotation_locals=None, _entries_from_data=False, _resolved_signature=None):
+                 sleeves=None, annotation_locals=None, _entries_from_data=False, _resolved_signature=None):
         self._entries_from_data = _entries_from_data
         self._resolved_signature = _resolved_signature
+        if sleeves is not None:
+            if isinstance(sleeves, bool) or not isinstance(sleeves, (int, np.integer)) or not 1 <= sleeves < 10**9:
+                raise ValueError(f"sleeves must be a whole number of at least 1, not {sleeves!r}")
+            sleeves = int(sleeves)
+        self.sleeves = sleeves
         if fills != "tradingview":
             raise ValueError(f"unknown fill model {fills!r}; only 'tradingview' exists so far")
         self.fills = fills
@@ -267,8 +275,15 @@ class Strategy(Signal):
                     return _ast_loc(arg.annotation or arg, start, indent, filename)
         return None
 
+    @property
+    def sleeve(self) -> float:
+        """Each instrument's starting capital: ``capital / sleeves`` (``capital`` without sleeves)."""
+        return self.capital / self.sleeves if self.sleeves else self.capital
+
     def _run_fn(self, args):
-        given = None
+        given = delist = None
+        if self.sleeves:
+            args, delist = args[:-1], args[-1]
         if self._entries_from_data:
             args, given = args[:-1], args[-1]
         names = list(inspect.signature(self.fn).parameters)
@@ -300,7 +315,7 @@ class Strategy(Signal):
             return None
         if given is not None:
             out = out.replace(entry=given)
-        return self._broker(ohlc, out, price, adv)
+        return self._broker(ohlc, out, price, adv, delist)
 
     def _series(self, v, what, ty, default):
         """An order field as a series of the expected unit (numbers become constants)."""
@@ -342,11 +357,18 @@ class Strategy(Signal):
             return 1.0, None
         return 1.0, self._series(v, what, Price, math.nan)
 
-    def _broker(self, ohlc, o: Orders, price, adv):
+    def _broker(self, ohlc, o: Orders, price, adv, delist=None):
         policy = {"ignore": 0.0, "reverse": 1.0}.get(o.when_in_position)
         if policy is None:
             report(_diag(f"unknown when_in_position={o.when_in_position!r}", None, "policy",
                          ['use "ignore" or "reverse"']))
+            return None
+        if delist is not None and policy != 0.0:
+            report(_diag("a strategy with sleeves (many instruments) needs when_in_position=\"ignore\"", None,
+                         "policy",
+                         ["a delisting closes the instrument's position at its last close, a market-on-close "
+                          "exit; with \"reverse\" that bar could hold two exits (design 0004, phase 5)",
+                          "run a reversing strategy on one instrument at a time, without `sleeves=`"]))
             return None
         entry = self._series(o.entry, "entry", Ratio, 0.0)
         exit_ = self._series(o.exit, "exit", Bool, 0.0)
@@ -363,6 +385,7 @@ class Strategy(Signal):
                          ['use "market" (the default) or `limit(price)`']))
             return None
         moc = self._series(o.exit_on_close, "exit_on_close", Bool, 0.0)
+        moc_given = o.exit_on_close is not None
         if moc is not None and o.exit_on_close is not None and not isinstance(o.exit_on_close, bool):
             late = _reads_the_bar(moc, ohlc[0], self._arg_names)
             if late is not None:
@@ -385,18 +408,28 @@ class Strategy(Signal):
         if self.size.mode == 3.0 and stop_mode == 0.0:
             report(_diag("risk() sizing needs a stop", None, "no stop", ["add `stop=` to the Orders"]))
             return None
+        if delist is not None:
+            # a delisting (the instrument's last bar) closes the position at that bar's close
+            moc = delist if not moc_given else Expr("or", (moc, delist), (), Bool, None)
+            moc_given = True
         c, s = self.costs, self.size
-        params = (policy, s.mode, s.value, s.point_value, self.capital, adv,
+        params = (policy, s.mode, s.value, s.point_value, self.sleeve, adv,
                   c.commission_pct / 100.0, c.commission_per_unit, c.commission_per_order,
                   stop_mode, target_mode, 1.0 if o.frozen else 0.0, entry_type, be_mode,
-                  0.0 if o.exit_on_close is None else 1.0)
+                  1.0 if moc_given else 0.0)
         if price.tick is not None:
             params += (price.tick.numerator, price.tick.denominator)
         types = tuple(price if ty == Price else ty for ty in BROKER_TYPES)
         node = Expr("broker", (*ohlc, entry, exit_, stop, target, lim, moc, be), params, types[0], None)
         node.out_types = types
         outs = [node] + [Expr("slot", (node,), (float(j),), ty, None) for j, ty in enumerate(types) if j]
-        return dict(zip(BROKER_OUTPUTS, outs))
+        out = dict(zip(BROKER_OUTPUTS, outs))
+        if delist is not None:
+            # the account: every sleeve's latest equity / cash, summed in lane order (design 0004, D7)
+            nan = (Expr("const", (), (math.nan,), Category, None), Expr("const", (), (math.nan,), Bool, None))
+            for name, src in ACCOUNT_OUTPUTS.items():
+                out[name] = Expr("cs_account", (out[src], *nan), (float(self.sleeves), self.sleeve), Notional, None)
+        return out
 
     def _signature(self, annotation_locals=None):
         if self._resolved_signature is None:
@@ -404,6 +437,8 @@ class Strategy(Signal):
         inputs, _ret, diags, where = self._resolved_signature
         if self._entries_from_data:
             inputs = inputs + [(self.ENTRY_INPUT, Ratio)]
+        if self.sleeves:
+            inputs = inputs + [(self.DELIST_INPUT, Bool)]
         return inputs, None, diags, where  # the return annotation is `Orders`
 
     def with_entries(self) -> "Strategy":
@@ -411,7 +446,8 @@ class Strategy(Signal):
         replaced by an extra input column, ``_entry`` (+1, -1, 0). Used by
         ``weir.research.random_entry_control``."""
         return Strategy(self.fn, f"{self.name}_entries", fills=self.fills, size=self.size, costs=self.costs,
-                        capital=self.capital, _entries_from_data=True, _resolved_signature=self._resolved_signature)
+                        capital=self.capital, sleeves=self.sleeves, _entries_from_data=True,
+                        _resolved_signature=self._resolved_signature)
 
     def _trace(self, args, ret_ty, where):
         out, diags = super()._trace(args, ret_ty, where)
@@ -424,10 +460,44 @@ class Strategy(Signal):
 
     def backtest(self, data=None, *, engine: str | None = None, **cols) -> "Result":
         """Run over full history. ``data`` is a pandas, Polars or Arrow frame, or a dict
-        of columns. Returns a ``Result``, whose tables are always pandas."""
+        of columns. Returns a ``Result``, whose tables are always pandas.
+
+        Several instruments (a *panel*: a long frame indexed by (timestamp,
+        instrument), or one wide frame per input, as for signals) need
+        ``sleeves=``. Each instrument trades its own sleeve with its own broker
+        on its own bars, and the result is a ``PanelResult``."""
+        self._reject_universe(cols)
+        kind = panel.kind(data, cols)
+        if kind is not None:
+            return self._backtest_strategy_panel(kind, data, cols, engine)
         arrays, index = self._columns(data, cols)
         bars = self._shape(self._program(_engine(engine, self.ir)).batch(arrays), index, native=False)
         return Result(bars, self)
+
+    def _columns(self, data, cols):
+        if self.sleeves and self.DELIST_INPUT not in cols and not _has_column(data, self.DELIST_INPUT):
+            cols = {**cols, self.DELIST_INPUT: np.zeros(_length(data, cols))}  # one instrument: it never delists
+        return super()._columns(data, cols)
+
+    def _panel_defaults(self, long, g) -> None:
+        """The delisting flags, unless given: an instrument whose last row comes
+        before the panel's last timestamp delists on that row."""
+        if not self.sleeves or self.DELIST_INPUT in long.src:
+            return
+        long.src[self.DELIST_INPUT] = delist_flags(g)
+
+    def _backtest_strategy_panel(self, kind, data, cols, engine) -> "PanelResult":
+        if not self.sleeves:
+            raise ValueError(f"`{self.name}` got several instruments (a panel), but has no sleeves: give the "
+                             f"strategy `sleeves=n` (each instrument trades capital / n with its own broker; "
+                             f"design 0004, D7), e.g. `@strategy(..., sleeves=<number of instruments>)`")
+        res, long, g = self._run_panel(kind, data, cols, engine)
+        if len(g.lanes) > self.sleeves:
+            raise ValueError(f"`{self.name}` has {self.sleeves} sleeves, but the panel has {len(g.lanes)} instruments; "
+                             f"each instrument needs a sleeve of its own: use `sleeves={len(g.lanes)}` or more")
+        import pandas as pd
+        bars = pd.DataFrame(dict(zip(self.output_names, res)), index=long.index)
+        return PanelResult(bars, self, long, g)
 
     def live(self, *, engine: str | None = None) -> "LiveStrategy":
         return LiveStrategy(self, self._program(_engine(engine, self.ir)).stream())
@@ -437,17 +507,22 @@ class Strategy(Signal):
         return f"<weir strategy {self.name}({ins}), {len(self.ir.nodes)} nodes>"
 
 
-def strategy(fn=None, *, name=None, fills="tradingview", size=None, costs=None, capital=10_000.0):
+def strategy(fn=None, *, name=None, fills="tradingview", size=None, costs=None, capital=10_000.0, sleeves=None):
     """Compile a function returning ``Orders`` into a strategy.
 
     ``size``: ``units(n)`` (default 1), ``contracts(n, point_value=)``,
     ``notional(x)``, ``percent_of_equity(p)`` or ``risk(amount)``.
-    ``costs``: a ``Costs``. ``capital``: starting cash."""
+    ``costs``: a ``Costs``. ``capital``: starting cash.
+
+    ``sleeves``: run on many instruments (design 0004, D7). Each instrument
+    gets its own broker and a fixed sleeve of ``capital / sleeves``; the
+    account is the sum of the sleeves. Needed for a panel (several
+    instruments); at most ``sleeves`` instruments may appear."""
     def build(f, annotation_locals=None):
         if annotation_locals is None:
             annotation_locals = sys._getframe(1).f_locals
         try:
-            return Strategy(f, name, fills=fills, size=size, costs=costs, capital=capital,
+            return Strategy(f, name, fills=fills, size=size, costs=costs, capital=capital, sleeves=sleeves,
                             annotation_locals=annotation_locals)
         except WeirError as e:
             raise e.with_traceback(None) from None
@@ -490,13 +565,42 @@ def trades_from_bars(bars) -> tuple:
     return df, cur
 
 
+def _has_column(data, name) -> bool:
+    if isinstance(data, dict):
+        return name in data
+    names = getattr(data, "column_names", None) or getattr(data, "columns", None)
+    return names is not None and name in list(names)
+
+
+def _length(data, cols) -> int:
+    for v in list(cols.values()) + ([] if data is None else [data]):
+        if hasattr(v, "__len__") and not isinstance(v, (str, bytes)):
+            if isinstance(v, dict):
+                return _length(None, v)
+            if hasattr(v, "num_rows"):
+                return int(v.num_rows)
+            return len(v)
+    return 0
+
+
+def delist_flags(g) -> np.ndarray:
+    """(R,) 1.0 on each instrument's last row when it comes before the
+    panel's last timestamp (the instrument delisted there), else 0.0."""
+    T = g.presence.shape[0]
+    last = T - 1 - np.argmax(g.presence[::-1], axis=0) if T else np.zeros(0, dtype=np.int64)
+    flags = np.zeros(len(g.t))
+    if len(g.t):
+        flags[(g.t == last[g.lane]) & (last[g.lane] < T - 1)] = 1.0
+    return flags
+
+
 class Result:
     """A backtest: ``bars`` (every broker column per bar), ``equity``, ``trades``."""
 
-    def __init__(self, bars, strategy: Strategy):
+    def __init__(self, bars, strategy: Strategy, capital: float | None = None):
         self.bars = bars
         self.strategy = strategy
-        self.capital = strategy.capital
+        self.capital = strategy.sleeve if capital is None else capital
         self.trades, self.open_trade = trades_from_bars(bars)
 
     @property
@@ -513,6 +617,85 @@ class Result:
         eq = self.equity.to_numpy()
         last = eq[~np.isnan(eq)][-1] if np.any(~np.isnan(eq)) else math.nan
         return f"<weir result {self.strategy.name}: {len(self.trades)} trades, final equity {last:,.2f}>"
+
+
+class PanelResult:
+    """A backtest on many instruments (design 0004, D7): one broker and one
+    sleeve (``capital / sleeves``) per instrument, the account summed.
+
+    ``bars``: every broker column per (timestamp, instrument) row, in the
+    input's row order, plus ``account_equity`` / ``account_cash``.
+    ``equity`` / ``cash``: the account per timestamp: each sleeve's latest
+    value (a sleeve no instrument has used yet counts as its cash), summed in
+    lane order. ``instruments``: in lane order (first timestamp, then name).
+    ``res[name]`` (or ``res.instrument(name)``): that instrument's ``Result``,
+    its bars indexed by timestamp, with its sleeve as capital. ``trades``:
+    every instrument's closed trades, with an ``instrument`` column; their
+    ``entry_bar`` / ``exit_bar`` count that instrument's own bars.
+    ``open_trades``: the trades still open at the end, by instrument."""
+
+    def __init__(self, bars, strategy: Strategy, long, g):
+        import pandas as pd
+
+        self.strategy = strategy
+        self.capital = strategy.capital
+        self.sleeve = strategy.sleeve
+        self.instruments = list(g.lanes)
+        self.bars = bars
+        T = g.presence.shape[0]
+        first = np.argmax(g.presence, axis=1)  # a present lane of each grid row (every row has one)
+        r = g.rows[np.arange(T), first] if T else np.zeros(0, dtype=np.int64)
+        times = pd.Index(np.asarray(long.level0)[r], name=getattr(long.index, "names", [None])[0])
+        self.equity = pd.Series(bars["account_equity"].to_numpy()[r], index=times, name="equity")
+        self.cash = pd.Series(bars["account_cash"].to_numpy()[r], index=times, name="cash")
+        self._rows = {name: g.rows[g.presence[:, j], j] for j, name in enumerate(g.lanes)}
+        self._times = np.asarray(long.level0)
+        self._cache: dict = {}
+        frames, self.open_trades = [], {}
+        for name in self.instruments:
+            res = self.instrument(name)
+            if len(res.trades):
+                frames.append(res.trades.assign(instrument=name))
+            if res.open_trade is not None:
+                self.open_trades[name] = res.open_trade
+        cols = ["instrument", "entry_bar", "entry_time", "exit_bar", "exit_time", "side", "qty", "entry_price",
+                "exit_price", "reason", "pnl"]
+        if frames:
+            trades = pd.concat(frames, ignore_index=True)
+            lane = {n: j for j, n in enumerate(self.instruments)}
+            trades["_lane"] = trades["instrument"].map(lane)
+            trades = trades.sort_values(["entry_time", "_lane", "entry_bar"], kind="stable").drop(columns="_lane")
+            self.trades = trades[[c for c in cols if c in trades.columns]].reset_index(drop=True)
+        else:
+            self.trades = pd.DataFrame({c: pd.Series(dtype=object if c in ("instrument", "reason") else float)
+                                        for c in cols})
+
+    def instrument(self, name) -> Result:
+        """One instrument's sleeve: its bars (indexed by timestamp) and trades."""
+        if name not in self._cache:
+            if name not in self._rows:
+                raise KeyError(f"no instrument {name!r}; the panel has {self.instruments}")
+            import pandas as pd
+            rows = self._rows[name]
+            bars = self.bars.iloc[rows].drop(columns=list(ACCOUNT_OUTPUTS))
+            bars.index = pd.Index(self._times[rows], name=self.equity.index.name)
+            self._cache[name] = Result(bars, self.strategy, capital=self.sleeve)
+        return self._cache[name]
+
+    def __getitem__(self, name) -> Result:
+        return self.instrument(name)
+
+    def stats(self, periods=252, freq="B") -> dict:
+        """``Result.stats`` for the whole account: the account's equity, every
+        instrument's closed trades, and ``capital``."""
+        from .research import stats
+        return stats(self.equity, self.trades["pnl"].to_numpy(dtype=float), self.capital, periods=periods, freq=freq)
+
+    def __repr__(self) -> str:
+        eq = self.equity.to_numpy()
+        last = eq[~np.isnan(eq)][-1] if np.any(~np.isnan(eq)) else math.nan
+        return (f"<weir panel result {self.strategy.name}: {len(self.instruments)} instruments, {len(self.trades)} "
+                f"trades, final equity {last:,.2f}>")
 
 
 @dataclass
@@ -567,7 +750,10 @@ def fills(v: dict) -> list:
 
 class LiveStrategy(LiveSignal):
     def update(self, *values, **named) -> Step:
-        """Feed one finished bar; returns a ``Step``."""
+        """Feed one finished bar; returns a ``Step``. A strategy with sleeves
+        takes ``_delist=True`` on the instrument's last bar (default False)."""
+        if named and self.signal.sleeves and Strategy.DELIST_INPUT not in named:
+            named = {**named, Strategy.DELIST_INPUT: 0.0}
         v = super().update(*values, **named)
         return Step(v, intents(v), fills(v), on_close(v))
 

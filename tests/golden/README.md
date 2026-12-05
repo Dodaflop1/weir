@@ -10,13 +10,31 @@ truncates them to check loading never panics.
   `NAME.golden`. A row is each input's `f64` bits, `->`, each output's `f64`
   bits (16 hex digits); any NaN matches any NaN. The expected bits were
   written by Weir's Python reference engine, and the Rust engine agreed.
+- `NAME.weir-ir` with `NAME.panel-golden`: a panel program (design 0004)
+  and a panel of data, `lanes N rows T` and then one line per present cell,
+  by row then lane: `row lane: input bits -> output bits`. Both panel
+  schedules (`Program::backtest_panel`, and `PanelStream::update` adding each
+  lane at its first row) must reproduce every cell. The unit tests in
+  `engine/src/panel_tests.rs` also plant bugs in the panel kernels and
+  require these files to catch them.
 - `NAME.weir-ir` with `NAME.error`: the program must be refused with that
   error (`Unsupported <op>`, `NeedsPython <field>`, `UnsupportedVersion <n>`
   or `Parse`).
 
+`v6_panel` was refused (`Unsupported cs_rank`) until design 0004's phase 3;
+since then it runs, so its `.error` file became a `.golden` file written by
+the Python engine (the program file is unchanged but for a comment).
+
+`v8_panel_strategy` is a panel strategy (design 0004, phase 5): IR 8, whose
+`cs_account` op sums the sleeves into the account. It has a `.panel-golden`
+(five instruments that list, delist with a position open and miss bars) and a
+`.golden` (the same program on one instrument, a lane of one). `v8_future`
+became `v9_future` when IR 8 was added, as `v6_panel` did before it: it pins
+the refusal of a version this engine does not read yet.
+
 `v1_` to `v6_` files are the node format of IR 1 to 6 (what
 `signal.ir.to_text()` writes, with the header set to the version); `v7_`
-files were written by `signal.save()`.
+and `v8_` files were written by `signal.save()`.
 
 **Never regenerate these files.** They pin what existing programs compute: if
 a change makes one fail, the change alters the output of a saved program,

@@ -97,6 +97,9 @@ def random_entry_control(strategy, data=None, *, runs: int = 300, seed: int = 0,
     ``start`` skips a warm-up period when placing random entries.
     """
     res = strategy.backtest(data, engine=engine, **cols)
+    if hasattr(res, "instruments"):  # a panel (design 0004, phase 5)
+        return _random_entry_control_panel(strategy, res, data, cols, runs=runs, seed=seed, start=start,
+                                           periods=periods, freq=freq, engine=engine)
     bars = res.bars
     filled = np.flatnonzero(~np.isnan(bars["entry_price"].to_numpy()))
     sides = np.sign(bars["position"].to_numpy()[filled])
@@ -114,6 +117,53 @@ def random_entry_control(strategy, data=None, *, runs: int = 300, seed: int = 0,
     own = res.stats(periods=periods, freq=freq)["sharpe"]
     ok = sharpes[~np.isnan(sharpes)]
     return {"sharpe": own, "runs": sharpes, "entries": len(filled),
+            "percentile": float((ok < own).mean() * 100) if len(ok) else float("nan"),
+            "median": float(np.median(ok)) if len(ok) else float("nan"),
+            "p5": float(np.percentile(ok, 5)) if len(ok) else float("nan"),
+            "p95": float(np.percentile(ok, 95)) if len(ok) else float("nan")}
+
+
+def _random_entry_control_panel(strategy, res, data, cols, *, runs, seed, start, periods, freq, engine) -> dict:
+    """``random_entry_control`` on a panel: each instrument gets as many
+    random entries as it really had, with the same sides, at random bars of
+    its own (after its first ``start`` bars, never its last); the account's
+    Sharpe is compared."""
+    import pandas as pd
+
+    from . import panel
+
+    pos = res.bars["position"].to_numpy()
+    filled = ~np.isnan(res.bars["entry_price"].to_numpy())
+    plan = []  # (rows of the instrument in time order that may take an entry, sides)
+    total = 0
+    for name in res.instruments:
+        rows = res._rows[name]
+        own = rows[filled[rows]]
+        if len(own) == 0:
+            continue
+        room = rows[start:len(rows) - 1]
+        if len(room) < len(own):
+            raise ValueError(f"instrument {name!r} needs room for {len(own)} random entries after bar {start}")
+        plan.append((room, np.sign(pos[own])))
+        total += len(own)
+    if total == 0:
+        raise ValueError("need at least one entry")
+    probe = strategy.with_entries()
+    kind = panel.kind(data, cols)
+    rng = np.random.default_rng(seed)
+    sharpes = np.empty(runs)
+    for k in range(runs):
+        entry = np.zeros(len(res.bars))
+        for room, sides in plan:
+            entry[rng.choice(room, size=len(sides), replace=False)] = rng.permutation(sides)
+        column = pd.Series(entry, index=res.bars.index)
+        if kind == panel.WIDE:
+            column = column.unstack(level=1).sort_index()
+        r = probe.backtest(data, engine=engine, **{**cols, probe.ENTRY_INPUT: column})
+        sharpes[k] = r.stats(periods=periods, freq=freq)["sharpe"]
+    own = res.stats(periods=periods, freq=freq)["sharpe"]
+    ok = sharpes[~np.isnan(sharpes)]
+    return {"sharpe": own, "runs": sharpes, "entries": total,
             "percentile": float((ok < own).mean() * 100) if len(ok) else float("nan"),
             "median": float(np.median(ok)) if len(ok) else float("nan"),
             "p5": float(np.percentile(ok, 5)) if len(ok) else float("nan"),

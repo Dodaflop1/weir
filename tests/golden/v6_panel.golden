@@ -1,0 +1,15 @@
+# Expected output of v6_panel.weir-ir on one instrument, written once by Weir's Python reference engine.
+# A panel program on one instrument is a cross-section of one lane, always present.
+# Never regenerate it: a change to these bits is a change to what saved programs compute.
+# One row per tick: each input's f64 bits, `->`, each output's f64 bits (16 hex digits).
+# Any NaN matches any NaN.
+400c000000000000 -> 3ff0000000000000
+7ff8000000000000 -> 7ff8000000000000
+bff0000000000000 -> 3ff0000000000000
+0000000000000000 -> 3ff0000000000000
+8000000000000000 -> 3ff0000000000000
+7ff0000000000000 -> 3ff0000000000000
+4000000000000000 -> 3ff0000000000000
+7ff8000000000000 -> 7ff8000000000000
+401d000000000000 -> 3ff0000000000000
+fff0000000000000 -> 3ff0000000000000

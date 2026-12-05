@@ -1,5 +1,5 @@
 # a version newer than this engine reads
-weir-ir 8
+weir-ir 9
 writer weir-signals 9.0.0
 signal later
 inputs 0
