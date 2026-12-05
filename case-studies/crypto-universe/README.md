@@ -42,7 +42,7 @@ The data is the [momentum study's](../crypto-momentum/) panel, built by its [fet
 | UT Bot | **Long-only:** a buy goes long, a sell goes flat | 100% of the sleeve's equity | none |
 | EWO/RSI Exhaustion | **Long-only:** a buy goes long, a sell goes flat | a fixed $10,000 per entry | none |
 
-- **Why UT Bot and EWO are long-only.** Both are published as stop-and-reverse strategies: always in the market, and an opposite signal flips the position. Weir refuses `when_in_position="reverse"` with sleeves (W0405), because a reversal at the open and a delisting close at the close could fall on the same bar. So on the panel they trade their long-only version. That is also the only version Binance spot can trade.
+- **Why UT Bot and EWO are long-only.** Both are published as stop-and-reverse strategies: always in the market, and an opposite signal flips the position. Weir refuses `when_in_position="reverse"` with sleeves (W0405), because a reversal at the open and a delisting close at the close could fall on the same bar. So on the panel they trade their long-only version. That is also the only version Binance spot can trade. ([Design 0016](../../docs/design/0016-two-exits-per-bar.md) has since lifted the refusal; its phase 3 re-runs the published, reversing versions on the panel.)
 - **The reversing originals** are run one coin at a time, where Weir allows them. Their per-coin results are below.
 - **ATR Trend's slippage** of 2 points is in BTC price units. On BTC that is about 0.003% per fill, and it has no meaning on a coin priced at $0.001, so it is left out.
 - **Binance's fee:** every strategy is also run with Binance's 0.1% spot taker fee per side.
@@ -160,7 +160,7 @@ The general lesson is the momentum study's: survivorship bias doesn't point the 
 - **No lookahead:** every strategy compiled, so none of their rules reads a future bar.
 
 **Problems found in Weir:**
-- **Reversals aren't supported with sleeves** (W0405), so UT Bot and EWO can't run as published on a panel. Design 0004 §10 already lists this as a follow-up.
+- **Reversals weren't supported with sleeves** (W0405) when these results were run, so UT Bot and EWO didn't run as published on a panel. [Design 0016](../../docs/design/0016-two-exits-per-bar.md) lifts this; its phase 3 re-runs the study with them.
 - **Panel results were slow to build.** About 80% of a 709-coin backtest went into building the `PanelResult` in Python. That was fixed with this study, taking a 700-instrument panel backtest from 12.5 s to 4.6 s.
 
 ## Caveats

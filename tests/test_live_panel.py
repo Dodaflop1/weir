@@ -106,7 +106,7 @@ def feed(s, df, engine):
     Returns (outputs (k, R) in df's row order, outputs (k, R_log) in log order, live)."""
     sections, long, g = panel_rows(s, df)
     live = s.live(universe=first_universe(sections), engine=engine)
-    k = len(s.ir.outputs)
+    k = len(s.bar_columns) if is_strategy(s) else len(s.ir.outputs)  # a strategy's bars: design 0016, D3
     by_row = np.full((k, len(long)), np.nan)
     in_log = []
     pos = {}
@@ -159,7 +159,8 @@ def signal_cases(seeds):
 
 
 def strategy_cases(seeds):
-    """The first ``len(seeds)`` random panel strategies that don't reverse (those need one instrument)."""
+    """The first ``len(seeds)`` random panel strategies that don't reverse (reversing ones run on the Python
+    engine only until design 0016's phase 2; tests/test_two_exits.py covers them)."""
     out = []
     seed = seeds.start if isinstance(seeds, range) else min(seeds)
     while len(out) < len(seeds):
@@ -226,7 +227,7 @@ def assemble(s, df, seed, engine, *, jitter, late_p, deadline, poll_every=0.25):
         else:
             take(asm.push(inst, t, row))
     take(asm.flush())
-    k = len(s.ir.outputs)
+    k = len(s.bar_columns) if is_strategy(s) else len(s.ir.outputs)
     return np.array(got, dtype=float).reshape(-1, k).T, live, asm
 
 

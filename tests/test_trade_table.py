@@ -1,4 +1,5 @@
-"""``trades_from_bars`` (vectorized) against the per-bar loop it replaced.
+"""``trades_from_bars`` (vectorized) against the per-bar loop it replaced, with
+design 0016's second exit slot.
 
     python -m pytest -q tests/test_trade_table.py
 """
@@ -18,16 +19,22 @@ from weir.orders import EXIT_REASONS, trades_from_bars  # noqa: E402
 
 
 def reference_trades_from_bars(bars) -> tuple:
-    """The loop ``trades_from_bars`` used to be, kept verbatim as the reference."""
+    """The loop ``trades_from_bars`` used to be, kept as the reference, with design
+    0016's second exit slot walked last on each bar (§3.3: slot 1 unless it is a
+    market-on-close, the entry, slot 1 if it is one, slot 2)."""
     rows, cur = [], None
     entry_px, exit_px = bars["entry_price"].to_numpy(), bars["exit_price"].to_numpy()
     qty, reason, pnl = bars["entry_qty"].to_numpy(), bars["exit_reason"].to_numpy(), bars["trade_pnl"].to_numpy()
+    n = len(entry_px)
+    exit2_px = bars["exit2_price"].to_numpy() if "exit2_price" in bars else np.full(n, math.nan)
+    reason2 = bars["exit2_reason"].to_numpy() if "exit2_reason" in bars else np.zeros(n)
+    pnl2 = bars["exit2_pnl"].to_numpy() if "exit2_pnl" in bars else np.full(n, math.nan)
 
     def close(t):
         cur.update(exit_bar=t, exit_price=exit_px[t], reason=EXIT_REASONS.get(reason[t], "?"), pnl=pnl[t])
         rows.append(cur)
 
-    for t in np.flatnonzero(~(np.isnan(entry_px) & np.isnan(exit_px))).tolist():
+    for t in np.flatnonzero(~(np.isnan(entry_px) & np.isnan(exit_px)) | ~np.isnan(exit2_px)).tolist():
         on_close = reason[t] == engine_py.CLOSE
         if not math.isnan(exit_px[t]) and cur is not None and not (on_close and not math.isnan(entry_px[t])):
             close(t)
@@ -37,6 +44,10 @@ def reference_trades_from_bars(bars) -> tuple:
             if on_close:
                 close(t)
                 cur = None
+        if not math.isnan(exit2_px[t]) and cur is not None:  # the second exit slot: after everything else
+            cur.update(exit_bar=t, exit_price=exit2_px[t], reason=EXIT_REASONS.get(reason2[t], "?"), pnl=pnl2[t])
+            rows.append(cur)
+            cur = None
     cols = ["entry_bar", "exit_bar", "side", "qty", "entry_price", "exit_price", "reason", "pnl"]
     types = {"entry_bar": np.int64, "exit_bar": np.int64, "side": np.int64, "qty": float, "entry_price": float,
              "exit_price": float, "reason": object, "pnl": float}
@@ -47,19 +58,25 @@ def reference_trades_from_bars(bars) -> tuple:
     return df, cur
 
 
-# bar kinds: (entry?, exit?, exit_reason); a NaN reason maps to "?"
+# bar kinds: (entry?, exit?, exit_reason, exit2_reason or None); a NaN reason maps to "?"
 KINDS = [
-    (False, False, math.nan),                # no fill
-    (True, False, math.nan),                 # entry
-    (False, True, engine_py.STOP),           # exits at the open / intrabar
-    (False, True, engine_py.TARGET),
-    (False, True, engine_py.EXIT),
-    (True, True, engine_py.REVERSE),         # reversal: exit, then enter, at the open
-    (True, True, engine_py.CLOSE),           # entry, then market-on-close exit
-    (False, True, engine_py.CLOSE),          # market-on-close exit of an earlier trade
-    (True, False, engine_py.CLOSE),          # on-close flag without an exit price
-    (False, True, math.nan),                 # an exit without a reason code
-    (True, True, engine_py.STOP),            # entry with an exit at the open (not market-on-close)
+    (False, False, math.nan, None),                # no fill
+    (True, False, math.nan, None),                 # entry
+    (False, True, engine_py.STOP, None),           # exits at the open / intrabar
+    (False, True, engine_py.TARGET, None),
+    (False, True, engine_py.EXIT, None),
+    (True, True, engine_py.REVERSE, None),         # reversal: exit, then enter, at the open
+    (True, True, engine_py.CLOSE, None),           # entry, then market-on-close exit
+    (False, True, engine_py.CLOSE, None),          # market-on-close exit of an earlier trade
+    (True, False, engine_py.CLOSE, None),          # on-close flag without an exit price
+    (False, True, math.nan, None),                 # an exit without a reason code
+    (True, True, engine_py.STOP, None),            # entry with an exit at the open (not market-on-close)
+    # design 0016: a second exit slot (the broker only makes the first; the rest stress the ordering)
+    (True, True, engine_py.REVERSE, engine_py.CLOSE),  # reverse at the open, market-on-close of the new position
+    (True, True, engine_py.CLOSE, engine_py.CLOSE),    # a round trip, then a second exit with no trade left
+    (False, True, engine_py.STOP, engine_py.CLOSE),    # two exits, no entry
+    (True, False, math.nan, engine_py.CLOSE),          # an entry closed by the second slot
+    (False, False, math.nan, math.nan),                # a second exit alone, without a reason code
 ]
 
 
@@ -70,6 +87,8 @@ def random_bars(rng, n, index_kind):
     has_e = np.array([KINDS[i][0] for i in k], dtype=bool)
     has_x = np.array([KINDS[i][1] for i in k], dtype=bool)
     reason = np.array([KINDS[i][2] for i in k], dtype=float)
+    has_x2 = np.array([KINDS[i][3] is not None for i in k], dtype=bool)
+    reason2 = np.array([0.0 if KINDS[i][3] is None else KINDS[i][3] for i in k], dtype=float)
     qty = rng.choice([-1, 1], size=n) * rng.uniform(0.5, 5, size=n)
     qty[rng.random(n) < 0.05] = 0.0  # a zero quantity counts as short, as before
     bars = pd.DataFrame({
@@ -80,6 +99,10 @@ def random_bars(rng, n, index_kind):
         "trade_pnl": np.where(has_x, rng.normal(0, 10, n), np.nan),
         "equity": rng.uniform(9_000, 11_000, n),
     })
+    if has_x2.any() or rng.random() < 0.5:  # bars without the second exit slot's columns too
+        bars["exit2_price"] = np.where(has_x2, rng.uniform(90, 110, n), np.nan)
+        bars["exit2_reason"] = reason2
+        bars["exit2_pnl"] = np.where(has_x2, rng.normal(0, 10, n), np.nan)
     if index_kind == "time":
         bars.index = pd.date_range("2024-01-01", periods=n, freq="15min", tz="UTC", name="ts")
     elif index_kind == "int":
@@ -96,7 +119,7 @@ def same_open(a, b) -> bool:
 class TradeTable(unittest.TestCase):
     def test_matches_the_loop_on_random_fills(self):
         rng = np.random.default_rng(20261205)
-        seen = {"reverse": 0, "close_same_bar": 0, "open": 0, "empty": 0}
+        seen = {"reverse": 0, "close_same_bar": 0, "open": 0, "empty": 0, "second_exit": 0, "no_slot_2": 0}
         for case in range(600):
             n = int(rng.choice([0, 1, 2, 3, 5, 20, 200]))
             bars = random_bars(rng, n, ["range", "time", "int"][case % 3])
@@ -109,6 +132,11 @@ class TradeTable(unittest.TestCase):
             seen["close_same_bar"] += int(((want["reason"] == "close") & (want["entry_bar"] == want["exit_bar"])).sum())
             seen["open"] += want_open is not None
             seen["empty"] += len(want) == 0
+            if "exit2_price" in bars:
+                x2 = bars["exit2_price"].to_numpy()  # trades closed by the second slot
+                seen["second_exit"] += int((want["exit_price"].to_numpy() == x2[want["exit_bar"].to_numpy()]).sum())
+            else:
+                seen["no_slot_2"] += 1
         self.assertTrue(all(v > 20 for v in seen.values()), seen)  # the patterns the loop's branches handle
 
     def test_same_bar_entry_and_close_then_reversal(self):
@@ -130,6 +158,54 @@ class TradeTable(unittest.TestCase):
         self.assertEqual(got[["entry_bar", "exit_bar", "side", "reason"]].values.tolist(),
                          [[0, 1, 1, "reverse"], [2, 2, 1, "close"]])
         self.assertEqual((got_open["entry_bar"], got_open["side"], got_open["qty"]), (4, -1, 1.0))
+
+    def test_a_two_exit_bar(self):
+        """Design 0016: a reversal at the open, then a market-on-close of the new position, on one bar."""
+        nan = math.nan
+        bars = pd.DataFrame({
+            # 0 long entry; 1 reverse to short, which closes at 1's close; 2 entry; 3 reverse, closed at 3's close
+            "entry_price": [100, 101, 102, 103],
+            "exit_price": [nan, 101, nan, 103],
+            "entry_qty": [2, -3, 1, -1],
+            "exit_reason": [nan, engine_py.REVERSE, nan, engine_py.REVERSE],
+            "trade_pnl": [nan, 2.0, nan, 1.0],
+            "exit2_price": [nan, 100.5, nan, 102.5],
+            "exit2_reason": [0.0, engine_py.CLOSE, 0.0, engine_py.CLOSE],
+            "exit2_pnl": [nan, 1.5, nan, 0.5],
+        })
+        got, got_open = trades_from_bars(bars)
+        want, want_open = reference_trades_from_bars(bars)
+        pd.testing.assert_frame_equal(got, want, check_exact=True)
+        self.assertIsNone(got_open)
+        self.assertEqual(got[["entry_bar", "exit_bar", "side", "exit_price", "reason", "pnl"]].values.tolist(),
+                         [[0, 1, 1, 101.0, "reverse", 2.0], [1, 1, -1, 100.5, "close", 1.5],
+                          [2, 3, 1, 103.0, "reverse", 1.0], [3, 3, -1, 102.5, "close", 0.5]])
+
+    def test_panel_trades_of_reversing_strategies(self):
+        """Design 0016: reversing panel strategies (two exit slots, the Python engine until phase 2)."""
+        from test_two_exits import panel_data, reversing_strategy
+
+        from test_panel_strategies import quiet
+
+        seconds = 0
+        for seed in range(12):
+            df = panel_data(seed)
+            n = df.index.get_level_values(1).nunique()
+            if not n:
+                continue
+            s = reversing_strategy(seed, sleeves=n, capital=25_000.0 * n)
+            res = quiet(s.backtest, df)
+            for name in res.instruments:
+                with self.subTest(seed=seed, instrument=name):
+                    one = quiet(res.instrument, name)
+                    want, want_open = reference_trades_from_bars(one.bars)
+                    pd.testing.assert_frame_equal(one.trades, want, check_exact=True)
+                    mine = res.trades[res.trades["instrument"] == name].drop(columns="instrument")
+                    if len(want):
+                        pd.testing.assert_frame_equal(mine.reset_index(drop=True), want, check_exact=True)
+                    self.assertTrue(same_open(res.open_trades.get(name), want_open))
+                    seconds += int(one.bars["exit2_price"].notna().sum())
+        self.assertGreater(seconds, 20)
 
     def test_panel_trades_match_each_instruments_result(self):
         """``PanelResult`` builds its trades from the columns, not from ``res[name]``: they still agree."""
