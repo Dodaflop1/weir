@@ -10,6 +10,11 @@ Weir is a small language for trading signals, embedded in Python. You write a si
 
 The Python package, where signals are written and compiled, is [`weir-signals` on PyPI](https://pypi.org/project/weir-signals/) (imported as `weir`). The crate and the Python package share one version number.
 
+```toml
+[dependencies]
+weir-signals = "0.4"
+```
+
 ## Saving a signal (Python)
 
 ```python
