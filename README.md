@@ -616,7 +616,12 @@ A production system written in Rust (or C, C++ or Java through the C ABI) can ru
 mean_rev.save("mean_rev.weir-ir")   # IR 7 text (IR 8 for sleeves, IR 9 for a portfolio): the program, its inputs and outputs, with units
 ```
 
-and load it with the [`weir-signals`](engine/) crate:
+and load it with the [`weir-signals`](https://crates.io/crates/weir-signals) crate ([source](engine/)), which has the same version as the Python package:
+
+```toml
+[dependencies]
+weir-signals = "0.4"
+```
 
 ```rust
 use weir_signals::Program;
@@ -652,7 +657,7 @@ Tests save random programs and strategies, run them through `weir-run` and requi
 
 ## Limitations and roadmap
 
-Weir 0.3 is a working core, not a finished product. The priorities below come from porting real strategies (the [TradingView case study](case-studies/tradingview-strategies/) and an audit of a forex bot). Weir's guarantees held every time, but the same missing pieces blocked strategy after strategy. Speed never did.
+Weir 0.4 is a working core, not a finished product. The priorities below come from porting real strategies (the [TradingView case study](case-studies/tradingview-strategies/) and an audit of a forex bot). Weir's guarantees held every time, but the same missing pieces blocked strategy after strategy. Speed never did.
 
 **Done**
 - [x] **Recursive state**, `scan` ([#13](https://github.com/Dodaflop1/weir/issues/13)): latches, trend states and trailing stops (UT Bot). It was the most common blocker.
@@ -661,22 +666,20 @@ Weir 0.3 is a working core, not a finished product. The priorities below come fr
 - [x] **Polars and Arrow input** ([#7](https://github.com/Dodaflop1/weir/issues/7)): zero-copy for float64 columns without nulls, timestamps in any unit and time zone, results in the input's own library (see [Input data](#input-data-pandas-polars-arrow)).
 - [x] **Timestamps and session logic** ([#3](https://github.com/Dodaflop1/weir/issues/3), [design](docs/design/0003-timestamps.md)): the `Time` type, time-zone-aware calendar fields, time windows (`rolling_mean(x, "5min")`) and clock-based sessions (`session_open`, `session_close`).
 - [x] **Fixed-point prices** ([#2](https://github.com/Dodaflop1/weir/issues/2), [design](docs/design/0002-fixed-point-prices.md)): `Price(tick=0.01)`, so price arithmetic and the broker's levels are exact on both engines.
-- [x] **Wheels on PyPI** as [`weir-signals`](https://pypi.org/project/weir-signals/), with prebuilt engines for Linux, macOS and Windows: 0.1.0, 0.2.0, then 0.3.0.
+- [x] **Wheels on PyPI** as [`weir-signals`](https://pypi.org/project/weir-signals/), with prebuilt engines for Linux, macOS and Windows: 0.1.0, 0.2.0, 0.3.0, then 0.4.0.
 - [x] **Many instruments at once**, released in 0.2.0 ([#4](https://github.com/Dodaflop1/weir/issues/4), [design](docs/design/0004-cross-sectional.md)): panel backtests and the `cs_*` operators run on both engines, and from Rust (see [Many instruments](#many-instruments-panels-and-cross-sections)).
 - [x] **A native Rust API**, released in 0.2.0 ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)): `signal.save()`, `weir_signals::Program::load` and the `weir-run` example binary (see [Running a signal from Rust](#running-a-signal-from-rust)).
 - [x] **Strategies on many instruments**, released in 0.3.0: `@strategy(sleeves=n)` gives each instrument its own broker and sleeve (see [Strategies on many instruments](#strategies-on-many-instruments)).
 - [x] **Case studies on every Binance coin**, delisted ones included: [momentum in crypto](case-studies/crypto-momentum/) and [the TradingView strategies](case-studies/crypto-universe/).
 - [x] **Live panels from Python**, released in 0.3.0: `live(universe=...)` for signals and strategies, and the assembler that decides when a timestamp is complete (see [Live on many instruments](#live-on-many-instruments)).
 - [x] **Rust guarantees**, released in 0.3.0 ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)): no allocation and no panic on the tick path, tested with a counting allocator and fuzz targets (run weekly in CI), the `benches/tick.rs` benchmark, and a C header, [`weir.h`](engine-capi/include/weir.h), with a C smoke test in CI (see [Running a signal from Rust](#running-a-signal-from-rust)).
-
-**On `main`, not yet released** (install from GitHub, see [Installation](#installation))
-- [x] **Snapshots of live state from Rust and C** ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)): `Stream::snapshot` / `Stream::restore`, the same for panel streams, and `weir_stream_snapshot` / `weir_stream_restore` in C; a restored stream continues bit for bit (see [Running a signal from Rust](#running-a-signal-from-rust)).
-- [x] **A portfolio broker, phase 1** ([design 0015](docs/design/0015-portfolio-broker.md)): `@portfolio` with target weights and shared cash, on the Python engine (see [Portfolios](#portfolios-target-weights-and-shared-cash)).
-- [x] **Snapshots from Python** ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)): `live.save_state(path)` and `weir.load_state(signal, path)` for live signals, strategies and live panels, on both engines, in the same bytes as Rust's snapshots: state warmed up in Python restores in a Rust process, and the reverse (see [Restarting without replaying history](#restarting-without-replaying-history)).
+- [x] **Snapshots of live state from Rust and C**, released in 0.4.0 ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)): `Stream::snapshot` / `Stream::restore`, the same for panel streams, and `weir_stream_snapshot` / `weir_stream_restore` in C; a restored stream continues bit for bit (see [Running a signal from Rust](#running-a-signal-from-rust)).
+- [x] **A portfolio broker, phase 1**, released in 0.4.0 ([design 0015](docs/design/0015-portfolio-broker.md)): `@portfolio` with target weights and shared cash, on the Python engine (see [Portfolios](#portfolios-target-weights-and-shared-cash)).
+- [x] **Snapshots from Python**, released in 0.4.0 ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)): `live.save_state(path)` and `weir.load_state(signal, path)` for live signals, strategies and live panels, on both engines, in the same bytes as Rust's snapshots: state warmed up in Python restores in a Rust process, and the reverse (see [Restarting without replaying history](#restarting-without-replaying-history)).
+- [x] **On crates.io** as [`weir-signals`](https://crates.io/crates/weir-signals), from 0.4.0, released together with PyPI under the same version ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)).
 
 **Later**
 - [ ] The **portfolio broker's** later phases ([design 0015](docs/design/0015-portfolio-broker.md)): the Rust engine, lots and minimum orders, live portfolios.
-- [ ] The **first crates.io release** of `weir-signals`, with the next PyPI release and the same version ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)); the steps are in [CONTRIBUTING.md](CONTRIBUTING.md#the-first-lockstep-release-pypi-and-cratesio).
 - [ ] **JIT compilation** with Cranelift ([#1](https://github.com/Dodaflop1/weir/issues/1)): backtests are already ~1.5× pandas and live updates ~30 ns, so speed is the least-felt limitation.
 - [ ] An optional standalone `.weir` syntax for non-Python deployments.
 

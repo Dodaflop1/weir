@@ -1,6 +1,6 @@
 [package]
 name = "weir-signals"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 # The oldest Rust that builds the library and runs its doctests. The `msrv`
 # job in .github/workflows/crates.yml proves it on the packaged crate; raise
