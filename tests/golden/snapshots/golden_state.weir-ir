@@ -1,0 +1,38 @@
+weir-ir 7
+writer weir-signals 0.3.0
+signal golden_state
+input 0 x Price
+input 1 t Time time
+output 0 z Ratio
+output 1 ema Price
+output 2 lagged Price
+output 3 hi Price
+output 4 tmean Price
+output 5 trail Price
+output 6 since Ratio
+inputs 2
+nodes 14
+input 0 1 0.0
+rmean 1 0 1 5.0
+sub 2 0 1 0
+rstd 1 0 1 5.0
+div 2 2 3 0
+ema 1 0 1 4.0
+lag 1 0 1 2.0
+rmax 1 0 1 3.0
+input 0 1 1.0
+trmean 2 0 8 1 3000000.0
+scan 1 0 1 0.0
+{
+  input 0 1 0.0
+  input 0 1 1.0
+  gt 2 1 0 0
+  const 0 1 0.99
+  mul 2 0 3 0
+  where 3 2 1 4 0
+  yield 1 5
+}
+const 0 1 101.0
+gt 2 0 11 0
+barssince 1 12 0
+outputs 7 4 5 6 7 9 10 13

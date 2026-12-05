@@ -681,8 +681,24 @@ class Signal:
     def _program(self, engine):
         key = getattr(engine, "__name__", "python")
         if key not in self._programs:
-            self._programs[key] = engine.RustProgram(self.ir) if engine else engine_py.PyProgram(self.ir)
+            text = self.program_text()
+            self._programs[key] = engine.RustProgram(self.ir, text) if engine else engine_py.PyProgram(self.ir, text)
         return self._programs[key]
+
+    def program_text(self) -> str | None:
+        """The program as both engines load it: :meth:`saved_ir` (what
+        ``save`` writes, so a snapshot's fingerprint is the one
+        ``Program::load`` gives the saved file in Rust), or, for a program
+        that can't be saved (calendar fields, portfolios), the engine's IR text.
+        None for a program with a timeframe (design 0018, phase 1): it has no
+        IR text until phase 3, so it runs on the Python engine and can't be
+        snapshotted (its fingerprint refuses)."""
+        if self.ir.timeframes:
+            return None
+        try:
+            return self.saved_ir()
+        except WeirError:
+            return self.ir.to_text()
 
     def backtest(self, data=None, *, engine: str | None = None, **cols):
         """Run over full history (column schedule). ``data`` is a pandas, Polars
@@ -1019,6 +1035,23 @@ class LiveSignal:
     def overflowed(self) -> int:
         """Number of fixed-point results that overflowed on this stream so far."""
         return getattr(self._stream, "overflowed", 0)
+
+    # --- restarts (design 0006, D7) ---------------------------------------------
+    def state_bytes(self) -> bytes:
+        """The live state as bytes: a snapshot. :func:`weir.load_state` turns it
+        back into a live signal that continues bit for bit as this one would,
+        so a process can restart without replaying history. The bytes are the
+        same from either engine and from Rust's ``Stream::snapshot``, and
+        Rust's ``Stream::restore`` reads them (with the program from
+        :meth:`Signal.save`); the format is in ``docs/rust.md``."""
+        return self._stream.snapshot()
+
+    def save_state(self, file) -> None:
+        """Write :meth:`state_bytes` to ``file``: a path (written to a
+        temporary file first, then renamed, so a crash never leaves half a
+        snapshot) or a binary file object."""
+        from .live import write_state
+        write_state(file, self.state_bytes())
 
     def _feed(self, data, cols):
         arrays, index = self.signal._columns(data, cols)

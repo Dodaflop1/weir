@@ -169,6 +169,7 @@ let z = stream.update(&[101.5, 1.8e15])?;
 - **`snapshot()`** returns the bytes in a new `Vec<u8>`. To take snapshots on a hot path without allocating, ask `snapshot_len()` once and call `snapshot_into(&mut buf)` with a buffer of yours: it returns the length written, or `SnapshotError::BufferTooSmall { needed, got }`. The length changes as the windows that keep a varying number of points (time windows, rolling minima and maxima) gain or lose them, 16 bytes a point, so leave some room. Neither allocates.
 - **`Stream::restore(&program, &bytes)`** builds a fresh stream and loads the state into it, so a failed restore never leaves a half-loaded stream. It allocates, and doesn't keep a `reserve_time_windows` reservation: reserve again after restoring. The restored stream remembers the timestamps it last accepted, its tick count and its overflow count.
 - **Panels** work the same way: `PanelStream::snapshot()`, `snapshot_into`, `snapshot_len` and `PanelStream::restore`. The snapshot holds every lane so far (each instrument that has listed, present or not) with its kernels' state, held `cs_account` value and last timestamps, so lanes listing after the restore get the numbers they would have had, and then a portfolio's state (its lane count, each lane's units, mark and pending order, and the account), which spans the lanes. Reserve lanes and time windows again after restoring.
+- **From Python.** `live.save_state("mean_rev.weir-state")` in Python writes these bytes (from either of Python's engines), and `weir.load_state(mean_rev, path)` reads the ones `snapshot()` writes here, so a stream warmed up in a research process can be shipped to a Rust process and back. Python's snapshots name the fingerprint of the program as `save()` writes it, which is what `Program::load` of the saved file gives. A Python live panel also needs its instruments' names when it restores (`instruments=`): the snapshot numbers lanes, as `PanelStream` does.
 - **Same program only.** A snapshot names its program by fingerprint, and `restore` refuses one of another program, including one that differs only in a parameter (`ema(x, 20)` and `ema(x, 30)` keep the same state, so only the fingerprint tells them apart). Because the fingerprint ignores comments and the `writer` line, re-saving the same signal from a newer Weir keeps old snapshots valid.
 - **Never a panic.** Any bytes give a stream or a `SnapshotError`:
 
@@ -203,7 +204,11 @@ offset 0   "weir-state"         magic, 10 bytes
            checksum    u64      FNV-1a 64 over every byte before it
 ```
 
-A node's tag says which kernel's state follows (0 for a node without state); a tag that differs from the program's node is `Corrupt`. Each kernel writes what its `step` changes: a ring buffer with its position and counts, a Neumaier sum with its compensation term, a deque's points, an EMA's value, a scan's state variables followed by its body's nodes, a broker's position, cash, pending orders and brackets, a `cs_account` lane's held value. Node values aren't written: every tick computes each node before any node reads it.
+Python's reference engine writes and reads the same format (`python/weir/snapshot.py`, with each kernel's `save` / `load` in `engine_py.py`), and a test requires both engines to give the same bytes for the same state.
+
+A node's tag says which kernel's state follows (0 for a node without state); a tag that differs from the program's node is `Corrupt`. The tags: 1 `lag`, 2 `rsum` / `rmean`, 3 `rvar` / `rstd`, 4 `rmin` / `rmax`, 5 `ema`, 6 `cumsum`, 7 `cummax` / `cummin`, 8 `expmean` / `expstd`, 9 `ffill`, 10 `barssince`, 11 `rcount`, 20 `icumsum`, 21 `irsum`, 30 `trsum` / `trmean`, 31 `trvar` / `trstd`, 32 `trmin` / `trmax`, 33 `tema`, 40 `scan`, 41 `broker`, 42 `cs_account`, 43 `portfolio`. Each kernel writes what its `step` changes: a ring buffer with its position and counts, a Neumaier sum with its compensation term, a deque's points, an EMA's value, a scan's state variables followed by its body's nodes, a broker's position, cash, pending orders and brackets, a `cs_account` lane's held value. Node values aren't written: every tick computes each node before any node reads it.
+
+**The portfolio node** (tag 43) is cross-lane: one state for every lane, laid out byte by byte in [design 0015](design/0015-portfolio-broker.md#12-phase-2-as-built) (the lane count, five `f64`s per lane, then the account). In a `Stream` it follows the node's tag, with one lane. In a `PanelStream` each lane's copy of the node writes an empty state (no lanes, a fresh account) after its tag, and the portfolio's state across the lanes follows the last lane (one per portfolio node, in node order), before the checksum; its lane count must equal the stream's. Python's engine writes the same bytes.
 
 ## The `weir-run` example binary
 
@@ -302,7 +307,7 @@ A saved file is text, so it reads well in review and diffs:
 
 ```text
 weir-ir 7
-writer weir-signals 0.3.0
+writer weir-signals 0.4.0
 signal mean_rev
 input 0 close Price
 input 1 t Time time

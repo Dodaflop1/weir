@@ -530,10 +530,33 @@ assert sector_momentum.backtest(live.log).equals(recorded)   # bit for bit
 
 - **When is a timestamp complete?** The assembler closes *t* by an explicit rule, recorded in `asm.closes`: every expected instrument has reported *t* (`"complete"`), any instrument reports a later timestamp (`"watermark"`), or `deadline` has passed since *t*'s first tick (`"deadline"`; `poll()` checks, and so does every `push`). `flush()` closes the last one. `expect` is the live universe (so `add` and `remove` count) or a set of instruments. The deadline reads `clock=` (default `time.monotonic`), which tests replace with a fake one.
 - **Late ticks are dropped and reported.** A tick for a timestamp that has closed is dropped: its instrument is absent there, for its own state (`lag`, windows, its broker) too. It is listed in `asm.late` and in the next step's `late`, passed to `on_late=`, and warned about (W0903). Nothing is silently merged into a later cross-section.
-- **The log replays live.** `live.log` is a long frame indexed by (timestamp, instrument) with one row per instrument in each cross-section (a present row of NaNs is still a row), so `backtest(live.log)` reproduces every live output, and a strategy's trades, bit for bit. The engine never sees arrival times. Lanes are numbered as a backtest numbers them, by first timestamp, then name, whatever the order of `universe`. `warmup(frame)` feeds a long frame through `update`; fed an old process's log, it rebuilds that live panel's state, which is how to restart one today (state snapshots come later).
+- **The log replays live.** `live.log` is a long frame indexed by (timestamp, instrument) with one row per instrument in each cross-section (a present row of NaNs is still a row), so `backtest(live.log)` reproduces every live output, and a strategy's trades, bit for bit. The engine never sees arrival times. Lanes are numbered as a backtest numbers them, by first timestamp, then name, whatever the order of `universe`. `warmup(frame)` feeds a long frame through `update`; fed an old process's log, it rebuilds that live panel's state, a restart by replay; a snapshot ([below](#restarting-without-replaying-history)) restarts without one.
 - **Strategies** with `sleeves=n` run live the same way. `update` returns a `PanelStep`: `step["AAPL"]` is that instrument's `Step` (`intents`, `expected_fills`, `on_close`), `step.intents` maps each instrument to its orders, and `step.equity` / `step.cash` are the account. Pass `_delist=True` in an instrument's last bar to close its position at that close; it then leaves the universe.
 - **Inputs.** A `Time` input left out of a row takes *t*. Timestamps must increase from one cross-section to the next. A `Category` takes whole-number codes live (a backtest numbers labels over the whole history, which live can't know), so map labels to fixed codes, as [`examples/cross_sectional.py`](examples/cross_sectional.py) does.
 - **Tested** on both engines: live equals the backtest of the original panel and of `live.log`, bit for bit, for random panel programs and random panel strategies with listings and delistings mid-stream; random arrival orders and delays through the assembler give logs that replay their live outputs exactly, equal the panel when nothing is late, and differ from it by exactly the reported late ticks otherwise. Planted bugs (a late tick included, a deadline closing early, a log without presence, a new lane with non-fresh state) are each caught. See [design 0004, §11](docs/design/0004-cross-sectional.md#11-phase-4-as-built).
+
+### Restarting without replaying history
+
+A live signal, strategy or panel saves its exact state, and a new process picks it up from there, bit for bit, with no history to replay:
+
+```python
+live = mean_rev.live()
+live.warmup(history)                                  # hours of history, once
+live.save_state("mean_rev.weir-state")                # or live.state_bytes()
+
+# ... after a restart (or in another process)
+live = weir.load_state(mean_rev, "mean_rev.weir-state")   # continues exactly where it stopped
+live.update(close=101.7)
+
+panel.save_state("momentum.weir-state")               # a live panel: keep its lane order too
+lanes = panel.instruments
+panel = weir.load_state(momentum, "momentum.weir-state", universe=universe, instruments=lanes, t=last_t)
+```
+
+- **The same bytes everywhere.** A snapshot is the Rust engine's format ([docs/rust.md](docs/rust.md#the-snapshot-format)), and both engines write the same bytes for the same state: a stream warmed up in a Python research process restores in Python on either engine (`engine=`), or in a Rust process with `Stream::restore` on the program `signal.save()` wrote, and a Rust process's snapshot restores in Python. Floats are stored as their bits, so NaN payloads and `-0.0` come back too.
+- **Refusals, never a wrong stream.** A snapshot of another program (the same signal with another parameter included) raises `weir.WrongProgramError`; a live panel's state given without `universe=`, or the reverse, `WrongKindError`; a changed byte `CorruptSnapshotError` (a checksum covers every byte); a cut-short file `TruncatedSnapshotError`; a newer format `UnsupportedVersionError`. All are `weir.SnapshotError`s, and a refused restore builds nothing.
+- **Live panels** number their lanes; `instruments=` names them, in the order `live.instruments` gave when the state was saved. `t=` is the last cross-section's timestamp, so later updates must come after it. Not in the snapshot: the `log` (a restored panel's log starts empty) and an assembler's open timestamp, whose rows haven't reached the engine (`flush()` before saving). `save_state` writes a path through a temporary file and a rename, so a crash never leaves half a snapshot.
+- **Tested** on both engines, for random programs of every kind (signals, ticked signals, strategies, panels with listings and delistings, portfolios): a stream saved at a random tick and restored continues with the same outputs, trades and final state as one that never stopped; both engines' snapshots are byte-identical and each restores the other's; `weir-run` continues Python's snapshots in a Rust process and Python continues its; every changed byte and every truncation is refused with the same error from both engines. Planted bugs (a lost compensation term, a ring buffer restored one slot off, a lane count not restored, a NaN payload lost in a float round trip) are each caught. See [design 0006, §11](docs/design/0006-rust-api.md#11-phase-5-as-built).
 
 ### Strategies on many instruments
 
@@ -620,7 +643,12 @@ A production system written in Rust (or C, C++ or Java through the C ABI) can ru
 mean_rev.save("mean_rev.weir-ir")   # IR 7 text (IR 8 for sleeves, IR 9 for a portfolio): the program, its inputs and outputs, with units
 ```
 
-and load it with the [`weir-signals`](engine/) crate:
+and load it with the [`weir-signals`](https://crates.io/crates/weir-signals) crate ([source](engine/)), which has the same version as the Python package:
+
+```toml
+[dependencies]
+weir-signals = "0.4"
+```
 
 ```rust
 use weir_signals::Program;
@@ -643,7 +671,7 @@ Tests save random programs and strategies, run them through `weir-run` and requi
 
 **The tick path doesn't allocate or panic.** Once a stream exists, `update` allocates nothing and never panics, for any input bits, rejected calls included; the one exception, a time window holding more points than it ever has, moves to start-up with `stream.reserve_time_windows(n)`. A counting allocator checks this on random programs of every kind, and `cargo fuzz` targets search for panics and live/backtest mismatches. C and C++ programs use the same engine through [`weir.h`](engine-capi/include/weir.h), which CI compiles and runs against on Linux, macOS and Windows ([guarantees, the C header and fuzzing](docs/rust.md#guarantees-on-the-tick-path)).
 
-**Restart without a replay.** `stream.snapshot()` saves a stream's exact state as bytes, and `Stream::restore(&program, &bytes)` brings it back after a restart: the restored stream continues bit for bit as if it had never stopped, so a live process needn't replay its history through `warmup`. Panel streams too, lanes included, and from C with `weir_stream_snapshot` / `weir_stream_restore`. A snapshot of another program, a changed byte or a cut-short file is refused with a `SnapshotError`, never a panic ([snapshots](docs/rust.md#snapshots-restarting-without-a-replay)).
+**Restart without a replay.** `stream.snapshot()` saves a stream's exact state as bytes, and `Stream::restore(&program, &bytes)` brings it back after a restart: the restored stream continues bit for bit as if it had never stopped, so a live process needn't replay its history through `warmup`. Panel streams too, lanes included, and from C with `weir_stream_snapshot` / `weir_stream_restore`. The bytes are the ones Python's `live.save_state(path)` writes, so state warmed up in Python restores here, and the reverse ([from Python](#restarting-without-replaying-history)). A snapshot of another program, a changed byte or a cut-short file is refused with a `SnapshotError`, never a panic ([snapshots](docs/rust.md#snapshots-restarting-without-a-replay)).
 
 **One `update` call**, from Rust, measured by `cargo bench --bench tick` ([`engine/benches/tick.rs`](engine/benches/tick.rs)): batches of 64 calls timed with `Instant`, after 20,000 warm-up ticks of one-second bars, on a cloud VM with 4 vCPUs of an Intel Xeon at 2.30 GHz (Linux, Rust 1.100). Shared machines are noisy: the p50s varied by up to 30% between runs, and the max is an occasional scheduler pause.
 
@@ -656,7 +684,7 @@ Tests save random programs and strategies, run them through `weir-run` and requi
 
 ## Limitations and roadmap
 
-Weir 0.3 is a working core, not a finished product. The priorities below come from porting real strategies (the [TradingView case study](case-studies/tradingview-strategies/) and an audit of a forex bot). Weir's guarantees held every time, but the same missing pieces blocked strategy after strategy. Speed never did.
+Weir 0.4 is a working core, not a finished product. The priorities below come from porting real strategies (the [TradingView case study](case-studies/tradingview-strategies/) and an audit of a forex bot). Weir's guarantees held every time, but the same missing pieces blocked strategy after strategy. Speed never did.
 
 **Done**
 - [x] **Recursive state**, `scan` ([#13](https://github.com/Dodaflop1/weir/issues/13)): latches, trend states and trailing stops (UT Bot). It was the most common blocker.
@@ -665,23 +693,24 @@ Weir 0.3 is a working core, not a finished product. The priorities below come fr
 - [x] **Polars and Arrow input** ([#7](https://github.com/Dodaflop1/weir/issues/7)): zero-copy for float64 columns without nulls, timestamps in any unit and time zone, results in the input's own library (see [Input data](#input-data-pandas-polars-arrow)).
 - [x] **Timestamps and session logic** ([#3](https://github.com/Dodaflop1/weir/issues/3), [design](docs/design/0003-timestamps.md)): the `Time` type, time-zone-aware calendar fields, time windows (`rolling_mean(x, "5min")`) and clock-based sessions (`session_open`, `session_close`).
 - [x] **Fixed-point prices** ([#2](https://github.com/Dodaflop1/weir/issues/2), [design](docs/design/0002-fixed-point-prices.md)): `Price(tick=0.01)`, so price arithmetic and the broker's levels are exact on both engines.
-- [x] **Wheels on PyPI** as [`weir-signals`](https://pypi.org/project/weir-signals/), with prebuilt engines for Linux, macOS and Windows: 0.1.0, 0.2.0, then 0.3.0.
+- [x] **Wheels on PyPI** as [`weir-signals`](https://pypi.org/project/weir-signals/), with prebuilt engines for Linux, macOS and Windows: 0.1.0, 0.2.0, 0.3.0, then 0.4.0.
 - [x] **Many instruments at once**, released in 0.2.0 ([#4](https://github.com/Dodaflop1/weir/issues/4), [design](docs/design/0004-cross-sectional.md)): panel backtests and the `cs_*` operators run on both engines, and from Rust (see [Many instruments](#many-instruments-panels-and-cross-sections)).
 - [x] **A native Rust API**, released in 0.2.0 ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)): `signal.save()`, `weir_signals::Program::load` and the `weir-run` example binary (see [Running a signal from Rust](#running-a-signal-from-rust)).
 - [x] **Strategies on many instruments**, released in 0.3.0: `@strategy(sleeves=n)` gives each instrument its own broker and sleeve (see [Strategies on many instruments](#strategies-on-many-instruments)).
 - [x] **Case studies on every Binance coin**, delisted ones included: [momentum in crypto](case-studies/crypto-momentum/) and [the TradingView strategies](case-studies/crypto-universe/).
 - [x] **Live panels from Python**, released in 0.3.0: `live(universe=...)` for signals and strategies, and the assembler that decides when a timestamp is complete (see [Live on many instruments](#live-on-many-instruments)).
 - [x] **Rust guarantees**, released in 0.3.0 ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)): no allocation and no panic on the tick path, tested with a counting allocator and fuzz targets (run weekly in CI), the `benches/tick.rs` benchmark, and a C header, [`weir.h`](engine-capi/include/weir.h), with a C smoke test in CI (see [Running a signal from Rust](#running-a-signal-from-rust)).
+- [x] **Snapshots of live state from Rust and C**, released in 0.4.0 ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)): `Stream::snapshot` / `Stream::restore`, the same for panel streams, and `weir_stream_snapshot` / `weir_stream_restore` in C; a restored stream continues bit for bit (see [Running a signal from Rust](#running-a-signal-from-rust)).
+- [x] **A portfolio broker, phase 1**, released in 0.4.0 ([design 0015](docs/design/0015-portfolio-broker.md)): `@portfolio` with target weights and shared cash, on the Python engine (see [Portfolios](#portfolios-target-weights-and-shared-cash)).
+- [x] **Snapshots from Python**, released in 0.4.0 ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)): `live.save_state(path)` and `weir.load_state(signal, path)` for live signals, strategies and live panels, on both engines, in the same bytes as Rust's snapshots: state warmed up in Python restores in a Rust process, and the reverse (see [Restarting without replaying history](#restarting-without-replaying-history)).
+- [x] **On crates.io** as [`weir-signals`](https://crates.io/crates/weir-signals), from 0.4.0, released together with PyPI under the same version ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)).
 
 **On `main`, not yet released** (install from GitHub, see [Installation](#installation))
-- [x] **Snapshots of live state from Rust and C** ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)): `Stream::snapshot` / `Stream::restore`, the same for panel streams, and `weir_stream_snapshot` / `weir_stream_restore` in C; a restored stream continues bit for bit (see [Running a signal from Rust](#running-a-signal-from-rust)).
-- [x] **A portfolio broker, phase 1** ([design 0015](docs/design/0015-portfolio-broker.md)): `@portfolio` with target weights and shared cash, on the Python engine (see [Portfolios](#portfolios-target-weights-and-shared-cash)).
 - [x] **Higher timeframes, phase 1** ([design 0018](docs/design/0018-timeframes.md)): `timeframe("1D", bar="15min")`, completed and `so_far` bars, indicators on the daily clock, for the 24/7 UTC calendar on the Python engine (see [Higher timeframes](#higher-timeframes)).
 
 **Later**
 - [ ] **Higher timeframes'** later phases ([design 0018](docs/design/0018-timeframes.md)): exchange calendars and time zones, the Rust engine and saved programs, `fresh` for panels, and the validation in the TradingView study.
 - [ ] The **portfolio broker's** later phases ([design 0015](docs/design/0015-portfolio-broker.md)): the Rust engine, lots and minimum orders, live portfolios.
-- [ ] **Snapshots from Python** (`save_state` / `load_state`, on both engines) and the **crates.io release** ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)).
 - [ ] **JIT compilation** with Cranelift ([#1](https://github.com/Dodaflop1/weir/issues/1)): backtests are already ~1.5× pandas and live updates ~30 ns, so speed is the least-felt limitation.
 - [ ] An optional standalone `.weir` syntax for non-Python deployments.
 

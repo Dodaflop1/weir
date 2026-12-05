@@ -340,7 +340,7 @@ Four throwaway scripts, about 350 lines in all, kept outside the repository:
 
 ## 11. Phase 1 as built
 
-LUC-63 built §8's phase 1: `timeframe`, the completed and `so_far` accessors, `closed` / `start` / `end` / `date`, inferred clocks with `on=`, gating in both Python schedules (and per lane in Python panels), W0211–W0213, the `bar=` spacing check and W0909, for the `"24/7"` calendar in UTC. `engine="auto"` sends a program with a timeframe to the Python engine; `engine="rust"` raises a `RuntimeError`, `save()` / `saved_ir()` raise **W0503** (new: "can't be saved yet: it uses a timeframe"), and `IR.to_text()` raises, so there is no IR text and no IR version in this phase. Programs without a timeframe are unchanged: no gate, same IR text.
+LUC-63 built §8's phase 1: `timeframe`, the completed and `so_far` accessors, `closed` / `start` / `end` / `date`, inferred clocks with `on=`, gating in both Python schedules (and per lane in Python panels), W0211–W0213, the `bar=` spacing check and W0909, for the `"24/7"` calendar in UTC. `engine="auto"` sends a program with a timeframe to the Python engine; `engine="rust"` raises a `RuntimeError`, `save()` / `saved_ir()` raise **W0503** (new: "can't be saved yet: it uses a timeframe"), and `IR.to_text()` raises, so there is no IR text and no IR version in this phase. For the same reason `Signal.program_text()` is None for such a program (as for 0016's two-exit brokers), and a snapshot (`state_bytes` / `save_state`, 0006 phase 5) raises a `ValueError` that names snapshots: its fingerprint comes from the IR text. Restart by replaying history with `warmup`. Programs without a timeframe are unchanged: no gate, same IR text.
 
 Code:
 
@@ -357,7 +357,7 @@ Decisions made while building, each one where the design left a choice:
 - **`day.date`** is the UTC date of the bucket's start (days since 1970-01-01), also for hourly and weekly buckets. Exchange trading dates come with calendars.
 - **`count`** of a bucket with rows but no value is 0, not NaN (pandas' `count`); every other accessor is NaN there. **`sum`** of a ticked price converts to a plain `Price` first, as `cs_sum` does; `first`, `last`, `max` and `min` keep the tick, and `first` / `last` also take a `Bool`.
 - **W0212 also refuses** `tz=` other than UTC, `"month"`, `hours="extended"` and any calendar other than `"24/7"`, with a hint naming phase 2.
-- **W0909 is built now.** On `"24/7"` data a bar straddles a boundary when the bars aren't aligned with the buckets (15-minute bars stamped at :07), so the warning is needed already. It is a `WeirWarning` from `backtest`, once per call, naming the first row.
+- **W0909 is built now.** On `"24/7"` data a bar straddles a boundary when the bars aren't aligned with the buckets (15-minute bars stamped at :07), so the warning is needed already. It is a `WeirWarning` from `backtest`, single-instrument or panel, once per call, naming the first row.
 - **The spacing check** (§3.6) treats an equal timestamp as too close. When several timeframes read one timestamp input with different `bar=`, the longest is checked. Live rejects the update before any state changes, `warmup` checks the whole history first, and panels check each lane's own rows.
 - **`day.fresh`** raises `NotImplementedError` until phase 4.
 

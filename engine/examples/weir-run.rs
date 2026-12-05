@@ -11,6 +11,13 @@
 //! weir-run --version                 print the IR versions this engine reads
 //! ```
 //!
+//! Live runs (without `--backtest`) also take `--restore STATE`, to start
+//! from a snapshot (`Stream::restore` / `PanelStream::restore`, e.g. one
+//! Python's `live.save_state(path)` wrote) instead of a fresh stream, and
+//! `--save-state OUT`, to write the stream's snapshot to `OUT` after the run.
+//! A restored panel keeps its lanes: the panel file's lanes are numbered as
+//! the snapshot's, and a lane past them is added at its first present row.
+//!
 //! `PROGRAM` is a `.weir-ir` file, e.g. from Python's `signal.save(path)`.
 //! `DATA` is a binary file of input columns: the 8 bytes `weircols`, then the
 //! number of columns and the number of rows as little-endian `u64`s, then
@@ -32,7 +39,8 @@
 //!
 //! Exit status: 0 on success, 1 for a usage error, 2 if the program does not
 //! load, 3 if the engine rejects the data (e.g. a timestamp goes backwards),
-//! 4 if the data file is unreadable or malformed.
+//! 4 if the data file is unreadable or malformed, 5 if the snapshot given to
+//! `--restore` is refused (or `--save-state` can't be written).
 //!
 //! Build it with `cargo build --release --example weir-run`.
 // Not in the published crate, so not bound by its `rust-version` (Cargo.toml).
@@ -41,12 +49,22 @@
 use std::io::{BufWriter, Write};
 use std::process::ExitCode;
 
-use weir_signals::Program;
+use weir_signals::{PanelStream, Program, Stream};
 
 const MAGIC: &[u8; 8] = b"weircols";
 const PANEL_MAGIC: &[u8; 8] = b"weirpanl";
 const USAGE: &str = "usage: weir-run [--backtest] PROGRAM DATA | weir-run --panel [--backtest] PROGRAM PANEL | \
-                     weir-run --describe PROGRAM | weir-run --version";
+                     weir-run --describe PROGRAM | weir-run --version; live runs also take --restore STATE and \
+                     --save-state OUT";
+
+/// What a run does besides reading the program and the data.
+#[derive(Default)]
+struct Opts<'a> {
+    backtest: bool,
+    panel: bool,
+    restore: Option<&'a str>,
+    save_state: Option<&'a str>,
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -55,26 +73,67 @@ fn main() -> ExitCode {
         ["--version"] => {
             let (min, max) = Program::supported_ir_versions();
             println!("weir-run (weir-signals {}): reads IR {min} to {max}", env!("CARGO_PKG_VERSION"));
-            ExitCode::SUCCESS
+            return ExitCode::SUCCESS;
         }
-        ["--describe", program] => match load(program) {
-            Ok(p) => {
-                describe(&p);
-                ExitCode::SUCCESS
+        ["--describe", program] => {
+            return match load(program) {
+                Ok(p) => {
+                    describe(&p);
+                    ExitCode::SUCCESS
+                }
+                Err(code) => code,
             }
-            Err(code) => code,
-        },
-        ["--backtest", program, data] => run(program, data, true),
-        ["--panel", program, data] => run_panel(program, data, false),
-        ["--panel", "--backtest", program, data] | ["--backtest", "--panel", program, data] => {
-            run_panel(program, data, true)
         }
-        [program, data] if !program.starts_with("--") => run(program, data, false),
-        _ => {
+        _ => {}
+    }
+    match parse(&strs) {
+        Some((opts, program, data)) if opts.panel => run_panel(program, data, &opts),
+        Some((opts, program, data)) => run(program, data, &opts),
+        None => {
             eprintln!("{USAGE}");
             ExitCode::from(1)
         }
     }
+}
+
+/// The options, the program and the data, or `None` for a usage error.
+fn parse<'a>(args: &[&'a str]) -> Option<(Opts<'a>, &'a str, &'a str)> {
+    let mut opts = Opts::default();
+    let mut paths = Vec::new();
+    let mut it = args.iter().copied();
+    while let Some(a) = it.next() {
+        match a {
+            "--backtest" => opts.backtest = true,
+            "--panel" => opts.panel = true,
+            "--restore" => opts.restore = Some(it.next()?),
+            "--save-state" => opts.save_state = Some(it.next()?),
+            _ if a.starts_with("--") => return None,
+            _ => paths.push(a),
+        }
+    }
+    if opts.backtest && (opts.restore.is_some() || opts.save_state.is_some()) {
+        return None; // snapshots are of live streams
+    }
+    match paths.as_slice() {
+        [program, data] => Some((opts, program, data)),
+        _ => None,
+    }
+}
+
+/// The snapshot in `path`, or exit status 5.
+fn read_state(path: &str) -> Result<Vec<u8>, ExitCode> {
+    std::fs::read(path).map_err(|e| {
+        eprintln!("weir-run: {path}: {e}");
+        ExitCode::from(5)
+    })
+}
+
+/// Write a snapshot to `path`: exit status 5 if it can't be written.
+fn write_state(path: &str, bytes: &[u8]) -> Result<(), ExitCode> {
+    std::fs::write(path, bytes).map_err(|e| {
+        eprintln!("weir-run: {path}: {e}");
+        ExitCode::from(5)
+    })
 }
 
 fn load(path: &str) -> Result<Program, ExitCode> {
@@ -138,7 +197,8 @@ fn read_columns(path: &str) -> Result<Vec<Vec<f64>>, String> {
         .chunks(t).map(<[f64]>::to_vec).collect())
 }
 
-fn run(program: &str, data: &str, backtest: bool) -> ExitCode {
+fn run(program: &str, data: &str, opts: &Opts) -> ExitCode {
+    let backtest = opts.backtest;
     let p = match load(program) {
         Ok(p) => p,
         Err(code) => return code,
@@ -175,7 +235,17 @@ fn run(program: &str, data: &str, backtest: bool) -> ExitCode {
         }
         (0..t).try_for_each(|i| emit(&mut w, &mut (0..k).map(|j| outs[j * t + i])))
     } else {
-        let mut stream = p.stream();
+        let mut stream = match opts.restore.map(read_state) {
+            None => p.stream(),
+            Some(Err(code)) => return code,
+            Some(Ok(bytes)) => match Stream::restore(&p, &bytes) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("weir-run: {}: {e}", opts.restore.unwrap_or_default());
+                    return ExitCode::from(5);
+                }
+            },
+        };
         let mut row = vec![0.0; cols.len()];
         let mut outs = vec![0.0; k];
         let mut result = Ok(());
@@ -191,6 +261,11 @@ fn run(program: &str, data: &str, backtest: bool) -> ExitCode {
             result = emit(&mut w, &mut outs.iter().copied());
             if result.is_err() {
                 break;
+            }
+        }
+        if let Some(path) = opts.save_state {
+            if let Err(code) = write_state(path, &stream.snapshot()) {
+                return code;
             }
         }
         result
@@ -234,7 +309,8 @@ fn read_panel(path: &str) -> Result<PanelData, String> {
     Ok((lanes as usize, rows as usize, presence, columns))
 }
 
-fn run_panel(program: &str, data: &str, backtest: bool) -> ExitCode {
+fn run_panel(program: &str, data: &str, opts: &Opts) -> ExitCode {
+    let backtest = opts.backtest;
     let p = match load(program) {
         Ok(p) => p,
         Err(code) => return code,
@@ -274,9 +350,23 @@ fn run_panel(program: &str, data: &str, backtest: bool) -> ExitCode {
             }
         }
     } else {
-        let mut stream = p.panel_stream();
+        let mut stream = match opts.restore.map(read_state) {
+            None => p.panel_stream(),
+            Some(Err(code)) => return code,
+            Some(Ok(bytes)) => match PanelStream::restore(&p, &bytes) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("weir-run: {}: {e}", opts.restore.unwrap_or_default());
+                    return ExitCode::from(5);
+                }
+            },
+        };
+        if stream.lanes() > lanes {
+            eprintln!("weir-run: {data}: the panel has {lanes} lanes, but the snapshot has {}", stream.lanes());
+            return ExitCode::from(4);
+        }
         stream.reserve_lanes(lanes);
-        let mut live = 0;
+        let mut live = stream.lanes();
         'live: for r in 0..rows {
             if let Some(l) = (0..lanes).rev().find(|&l| presence[l * rows + r]) {
                 live = live.max(l + 1);
@@ -294,6 +384,11 @@ fn run_panel(program: &str, data: &str, backtest: bool) -> ExitCode {
                 if written.is_err() {
                     break 'live;
                 }
+            }
+        }
+        if let Some(path) = opts.save_state {
+            if let Err(code) = write_state(path, &stream.snapshot()) {
+                return code;
             }
         }
     }

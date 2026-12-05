@@ -370,6 +370,39 @@ class HandCases(unittest.TestCase):
             warnings.simplefilter("error")
             daily.backtest(*[], **dict(zip(("t", "x"), bars(96, 15 * MIN))))  # aligned bars: no warning
 
+    def test_straddling_bars_warn_w0909_in_a_panel(self):
+        rows = []
+        for name, offset in (("A", 0.0), ("B", 7 * MIN)):  # B's 15-minute bars are stamped at :07
+            us, x = bars(96 * 2, 15 * MIN, start=T0 + offset, seed=len(rows))
+            rows += [(pd.Timestamp(int(u), unit="us"), name, v) for u, v in zip(us, x)]
+        df = pd.DataFrame(rows, columns=["t", "instrument", "x"]).set_index(["t", "instrument"]).sort_index()
+        with self.assertWarns(WeirWarning) as w:
+            daily.backtest(df)
+        self.assertIn("W0909", str(w.warning))
+        aligned = df.xs("A", level=1, drop_level=False)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            daily.backtest(aligned)
+
+    def test_snapshots_are_refused_clearly(self):
+        us, x = bars(96, 15 * MIN)
+        live = daily.live()
+        live.warmup(t=us, x=x)
+        with self.assertRaisesRegex(ValueError, "snapshots of a signal with a timeframe"):
+            live.state_bytes()
+        self.assertIsNone(daily.program_text())
+        panel = daily.live(universe=["A"])
+        panel.update(pd.Timestamp(int(us[0]), unit="us"), {"A": {"x": 1.0}})
+        with self.assertRaisesRegex(ValueError, "snapshots of a signal with a timeframe"):
+            panel.state_bytes()
+
+    def test_spacing_message_names_the_update(self):
+        live = daily.live()
+        live.update(t=T0, x=1.0)
+        live.update(t=T0 + 15 * MIN, x=1.0)
+        with self.assertRaisesRegex(ValueError, "this update comes 60000000 us after the previous one"):
+            live.update(t=T0 + 16 * MIN, x=1.0)
+
     def test_live_closes_the_day_on_the_2345_update(self):
         us, x = bars(96 * 2, 15 * MIN)
         live = daily.live()
@@ -831,9 +864,9 @@ class PlantedBugs(unittest.TestCase):
         check_batch_equals_live(sig, *data)
         real = engine_py.PyStream.__init__
 
-        def init(self, ir):
+        def init(self, ir, *args, **kwargs):
             with tf_kernel_completed_as_so_far():
-                real(self, ir)
+                real(self, ir, *args, **kwargs)
         with mock.patch.object(engine_py.PyStream, "__init__", init):
             self.assert_caught(check_batch_equals_live, sig, *data)
 
