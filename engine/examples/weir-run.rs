@@ -110,7 +110,9 @@ fn read_columns(path: &str) -> Result<Vec<Vec<f64>>, String> {
     if t == 0 {
         return Ok(vec![Vec::new(); n as usize]);
     }
-    Ok(body.chunks_exact(8).map(|b| f64::from_bits(word(b))).collect::<Vec<_>>()
+    // `body.len()` is a multiple of 8 (checked above), so nothing is left over
+    let (words, _) = body.as_chunks::<8>();
+    Ok(words.iter().map(|b| f64::from_bits(u64::from_le_bytes(*b))).collect::<Vec<_>>()
         .chunks(t).map(<[f64]>::to_vec).collect())
 }
 
