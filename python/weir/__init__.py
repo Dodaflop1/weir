@@ -30,7 +30,7 @@ from .orders import (Costs, Orders, Result, Strategy, contracts, from_entry, lim
 from .ticks import round_to_tick
 from .units import Bool, Category, Duration, Notional, Price, Ratio, Time, Volume
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 
 def engine() -> str:

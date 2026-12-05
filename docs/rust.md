@@ -105,7 +105,7 @@ A saved file is text, so it reads well in review and diffs:
 
 ```text
 weir-ir 7
-writer weir-signals 0.1.0
+writer weir-signals 0.2.0
 signal mean_rev
 input 0 close Price
 input 1 t Time time
