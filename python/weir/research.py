@@ -85,8 +85,7 @@ def stats(equity, trade_pnl, capital: float, periods: int = 252, freq: str | Non
 
 
 def random_entry_control(strategy, data=None, *, runs: int = 300, seed: int = 0, start: int = 0,
-                         periods: int = 252, freq: str | None = "B", engine: str | None = None,
-                         eligible=None, **cols) -> dict:
+                         periods: int = 252, freq: str | None = "B", engine: str | None = None, **cols) -> dict:
     """Is the strategy's *timing* worth anything? Keep its exits, levels, sizing
     and costs, and give it as many entry signals as it really had (with the
     same sides) at random bars, ``runs`` times.
@@ -97,32 +96,23 @@ def random_entry_control(strategy, data=None, *, runs: int = 300, seed: int = 0,
     exits, costs and market drift. Random signals that arrive while in a
     position follow the strategy's ``when_in_position`` policy, as real ones do.
     ``start`` skips a warm-up period when placing random entries.
-    ``eligible`` (optional) restricts them further to the bars where it is
-    true: a boolean array with one value per bar (per row of the result's
-    ``bars`` for a panel; a pandas Series is aligned to them by index). Use it
-    when the strategy may only enter on some bars, e.g. while an instrument
-    is in a universe, so the random entries face the same restriction.
     """
     res = strategy.backtest(data, engine=engine, **cols)
-    ok_bar = None if eligible is None else _eligible(eligible, res.bars)
     if hasattr(res, "instruments"):  # a panel (design 0004, phase 5)
         return _random_entry_control_panel(strategy, res, data, cols, runs=runs, seed=seed, start=start,
-                                           periods=periods, freq=freq, engine=engine, eligible=ok_bar)
+                                           periods=periods, freq=freq, engine=engine)
     bars = res.bars
     filled = np.flatnonzero(~np.isnan(bars["entry_price"].to_numpy()))
     sides = np.sign(bars["position"].to_numpy()[filled])
     T = len(bars)
-    room = np.arange(start, T - 1)
-    if ok_bar is not None:
-        room = room[ok_bar[room]]
-    if len(filled) == 0 or len(room) < len(filled):
+    if len(filled) == 0 or T - 1 - start < len(filled):
         raise ValueError(f"need at least one entry and room for {len(filled)} random ones")
     probe = strategy.with_entries()
     rng = np.random.default_rng(seed)
     sharpes = np.empty(runs)
     for k in range(runs):
         entry = np.zeros(T)
-        entry[rng.choice(room, size=len(filled), replace=False)] = rng.permutation(sides)
+        entry[rng.choice(np.arange(start, T - 1), size=len(filled), replace=False)] = rng.permutation(sides)
         r = probe.backtest(data, engine=engine, **{**cols, probe.ENTRY_INPUT: entry})
         sharpes[k] = r.stats(periods=periods, freq=freq)["sharpe"]
     own = res.stats(periods=periods, freq=freq)["sharpe"]
@@ -134,22 +124,11 @@ def random_entry_control(strategy, data=None, *, runs: int = 300, seed: int = 0,
             "p95": float(np.percentile(ok, 95)) if len(ok) else float("nan")}
 
 
-def _eligible(eligible, bars) -> np.ndarray:
-    """``eligible`` as a boolean array with one value per row of ``bars``."""
-    if hasattr(eligible, "reindex") and hasattr(eligible, "index"):
-        eligible = eligible.reindex(bars.index)
-    ok = np.asarray(eligible)
-    if ok.shape != (len(bars),):
-        raise ValueError(f"`eligible` has shape {ok.shape}; it needs one value per bar ({len(bars)})")
-    return np.where(np.isnan(ok.astype(float)), False, ok.astype(float) != 0.0)
-
-
-def _random_entry_control_panel(strategy, res, data, cols, *, runs, seed, start, periods, freq, engine,
-                                eligible=None) -> dict:
+def _random_entry_control_panel(strategy, res, data, cols, *, runs, seed, start, periods, freq, engine) -> dict:
     """``random_entry_control`` on a panel: each instrument gets as many
     random entries as it really had, with the same sides, at random bars of
-    its own (after its first ``start`` bars, never its last, and only where
-    ``eligible``); the account's Sharpe is compared."""
+    its own (after its first ``start`` bars, never its last); the account's
+    Sharpe is compared."""
     import pandas as pd
 
     from . import panel
@@ -164,8 +143,6 @@ def _random_entry_control_panel(strategy, res, data, cols, *, runs, seed, start,
         if len(own) == 0:
             continue
         room = rows[start:len(rows) - 1]
-        if eligible is not None:
-            room = room[eligible[room]]
         if len(room) < len(own):
             raise ValueError(f"instrument {name!r} needs room for {len(own)} random entries after bar {start}")
         plan.append((room, np.sign(pos[own])))

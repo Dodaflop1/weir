@@ -17,6 +17,12 @@ on 15-minute bars, on the largest coins:
 - **Sleeves.** `@strategy(sleeves=n)`, n = every coin that was ever a member,
   with `capital = n * $10,000`, so each sleeve is the scripts' own $10,000
   account. Most sleeves are idle (cash) at any time.
+- **Groups.** Weir lays a panel out on a dense timestamps x instruments
+  grid (240,000 x 208 here, 15% filled), which needs about 12 GB per
+  backtest. So each backtest runs in 4 groups of coins, each with all
+  `sleeves=n` (so every sleeve is the same $10,000 broker), and the account
+  is rebuilt as the sum of every sleeve (`Account`). Sleeves never interact,
+  so this is the same backtest: the tests check it against one panel run.
 - **Gaps.** A coin's bars cover its membership episodes, each with 60 days
   of warm-up and a one-month tail. Where the data stops and starts again
   months later, `seg_exit` closes any position at the market first, so none
@@ -48,9 +54,11 @@ import gc
 import importlib.util
 import json
 import math
+import multiprocessing as mp
 import os
 import sys
 import time
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -82,7 +90,7 @@ import strategies as tv  # noqa: E402
 from strategies import atr_trend  # noqa: E402
 from ut_bot import ut_bot  # noqa: E402
 from weir import Costs, Orders, Price, Ratio, from_entry, lag, percent_of_equity, strategy, where  # noqa: E402
-from weir.research import random_entry_control, stats  # noqa: E402
+from weir.research import stats  # noqa: E402
 
 # --- Parameters (all documented in the README) ---------------------------------------------------------------
 SLEEVE = cu.SLEEVE          # each coin's sleeve: the scripts' own $10,000 account
@@ -92,6 +100,8 @@ SEED = 50
 PERIODS, FREQ = 365, "D"    # Sharpe from daily equity, 365 days a year, as in case studies 1 and 3
 BARS_PER_YEAR = 365 * 96    # 15-minute bars
 BTC = "BTCUSDT"
+GROUPS = 4                  # the panel runs in 4 groups of coins, each with every sleeve (memory: see Split)
+WORKERS = 2                 # random-entry control runs in parallel processes
 # The audit's BTC run: Binance BTCUSDT 15m, December 2024 to October 2026 (../tradingview-strategies/results.txt)
 AUDIT_WINDOW = ("2024-12-01", "2026-11-01")
 AUDIT = {"atr": {"sharpe": -1.41, "return_pct": -7.4, "trades": 257},
@@ -174,6 +184,137 @@ def load_panel(data_dir: str | None = None) -> pd.DataFrame:
 def member_years(long: pd.DataFrame) -> pd.Series:
     """Years each instrument was a member: member bars / bars in a year."""
     return long["member"].groupby(level="instrument").sum() / BARS_PER_YEAR
+
+
+# =============================================================================
+# Running a panel in groups of coins
+# =============================================================================
+class Split:
+    """The panel cut into `groups` groups of coins (every `groups`-th name), with the whole panel's delisting
+    flags: an instrument's last row, if it comes before the panel's last bar. Given explicitly, because a group's
+    own last bar can come before the panel's."""
+
+    def __init__(self, long: pd.DataFrame, groups: int = GROUPS):
+        self.long = long
+        inst = long.index.get_level_values("instrument")
+        t = long.index.get_level_values(0)
+        last = pd.Series(t, index=inst).groupby(level=0).max().reindex(inst).to_numpy()
+        self.delist = ((t.to_numpy() == last) & (last < t.max())).astype(float)
+        names = sorted(inst.unique())
+        self.groups = [names[k::groups] for k in range(groups)]
+        self.pos = [np.flatnonzero(inst.isin(g)) for g in self.groups]
+
+    def frame(self, k: int, delist_input: str, extra: dict | None = None) -> pd.DataFrame:
+        cols = {delist_input: self.delist[self.pos[k]]}
+        cols.update({name: v[self.pos[k]] for name, v in (extra or {}).items()})
+        return self.long.iloc[self.pos[k]].assign(**cols)
+
+
+def combine_equity(parts: list, capital: float) -> pd.Series:
+    """The account from the groups' accounts: each group's account counts the other groups' sleeves as cash,
+    so the account is the sum of the groups' accounts less that cash, (groups - 1) x capital."""
+    idx = parts[0].index
+    for e in parts[1:]:
+        idx = idx.union(e.index)
+    total = sum(e.reindex(idx).ffill().fillna(capital) for e in parts)
+    return (total - (len(parts) - 1) * capital).rename("equity")
+
+
+class Account:
+    """What the report reads from a PanelResult, for a panel run in groups: every sleeve's bars (in the long
+    frame's row order) and trades, `res[name]`, and the account rebuilt from all the sleeves."""
+
+    def __init__(self, parts: list, strat):
+        self.parts, self.strategy = parts, strat
+        self.sleeve, self.capital = strat.sleeve, strat.capital
+        acct = ["account_equity", "account_cash"]
+        self.bars = pd.concat([p.bars.drop(columns=acct) for p in parts]).sort_index()
+        traded = [p.trades for p in parts if len(p.trades)]
+        self.trades = (pd.concat(traded, ignore_index=True).sort_values(["entry_time", "instrument"], kind="stable")
+                       .reset_index(drop=True) if traded else parts[0].trades)
+        self.open_trades = {k: v for p in parts for k, v in p.open_trades.items()}
+        self.equity = combine_equity([p.equity for p in parts], self.capital)
+        self.instruments = sorted(i for p in parts for i in p.instruments)
+
+    def __getitem__(self, name):
+        for p in self.parts:
+            if name in p.instruments:
+                return p[name]
+        raise KeyError(name)
+
+    def stats(self, periods=PERIODS, freq=FREQ) -> dict:
+        return stats(self.equity, self.trades["pnl"].to_numpy(dtype=float), self.capital, periods=periods, freq=freq)
+
+
+def run(strat, split: Split, engine: str = "auto", extra: dict | None = None, equity_only: bool = False):
+    """The strategy over every group. Returns an Account, or with equity_only just the account's equity.
+    Weir's runtime warnings are collected in `run.warnings` (W0901 can fire on a group that has no delisting)."""
+    parts, eqs = [], []
+    for k in range(len(split.groups)):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            r = strat.backtest(split.frame(k, strat.DELIST_INPUT, extra), engine=engine)
+        run.warnings.update(str(w.message) for w in caught if str(w.message)[:1] == "W")
+        if equity_only:
+            eqs.append(r.equity)
+            del r
+        else:
+            parts.append(r)
+    return combine_equity(eqs, strat.capital) if equity_only else Account(parts, strat)
+
+
+run.warnings = set()
+
+
+# =============================================================================
+# The random-entry control, on the groups
+# =============================================================================
+def control_plan(res: Account, long: pd.DataFrame) -> list:
+    """Per coin: (rows of the long frame where a random entry may go, the sides of its real entries). As
+    weir.research.random_entry_control does on a panel, each coin gets as many entries as it really had, with
+    the same sides, at random bars of its own, never its last; here also only in its member months, where the
+    strategy itself may enter."""
+    assert res.bars.index.equals(long.index)
+    filled = res.bars["entry_price"].notna().to_numpy()
+    pos = res.bars["position"].to_numpy()
+    member = long["member"].to_numpy() > 0.5
+    plan = []
+    for _, rows in long.groupby(level="instrument", sort=True).indices.items():
+        own = rows[filled[rows]]
+        if len(own):
+            room = rows[:-1][member[rows[:-1]]]
+            plan.append((room, np.sign(pos[own])))
+    return plan
+
+
+_CTL: dict = {}
+
+
+def _control_run(k: int) -> float:
+    c = _CTL
+    rng = np.random.default_rng([c["seed"], k])
+    entry = np.zeros(len(c["split"].long))
+    for room, sides in c["plan"]:
+        entry[rng.choice(room, size=len(sides), replace=False)] = rng.permutation(sides)
+    eq = run(c["probe"], c["split"], extra={c["probe"].ENTRY_INPUT: entry}, equity_only=True)
+    return stats(eq, [], c["probe"].capital, periods=PERIODS, freq=FREQ)["sharpe"]
+
+
+def random_entry_control(strat, split: Split, plan: list, own_sharpe: float, runs: int = RUNS, seed: int = SEED,
+                         workers: int = WORKERS) -> dict:
+    """The strategy's exits, sizing and costs with random entries (`strat.with_entries()`), `runs` times; the
+    account's Sharpe of each run against the strategy's. Runs are spread over `workers` forked processes."""
+    _CTL.update(probe=strat.with_entries(), split=split, plan=plan, seed=seed)
+    if workers > 1:
+        with mp.get_context("fork").Pool(workers) as pool:
+            sharpes = np.array(pool.map(_control_run, range(runs), chunksize=1))
+    else:
+        sharpes = np.array([_control_run(k) for k in range(runs)])
+    _CTL.clear()
+    ok = sharpes[~np.isnan(sharpes)]
+    return {"sharpe": own_sharpe, "runs": sharpes, "entries": int(sum(len(s) for _, s in plan)),
+            "percentile": float((ok < own_sharpe).mean() * 100), "median": float(np.median(ok)),
+            "p5": float(np.percentile(ok, 5)), "p95": float(np.percentile(ok, 95))}
 
 
 # =============================================================================
@@ -321,25 +462,31 @@ def main() -> None:
     say(f"   (ATR Trend's stop/target percentiles: {atr_secs:.0f} s of Python over all bars)")
 
     say("\nA. THE ACCOUNT")
+    split = Split(long)
     full, checks, python_check = {}, [], None
     for key, spec in STRATEGIES.items():
         say(f"   {spec['title']}")
         full[key] = {}
         for comm in spec["costs"]:
-            res, msgs, engine, secs = cu.backtest(spec["build"](n, comm), long)
+            t1 = time.time()
+            res = run(spec["build"](n, comm), split)
+            secs = time.time() - t1
             s = summarize(res, long, coins)
             full[key][comm] = s
-            if comm in spec["costs"][:2]:   # checked now: a result of 7.5M rows is too large to keep them all
+            # checked now: results of 7.5M rows are too large to keep them all
+            if comm in spec["costs"][:2]:
                 checks.append((spec["short"], cost_label(spec, comm), cu.btc_sleeve_matches(spec["build"], comm, long, res)))
+            if comm == spec["costs"][0]:
+                plan = control_plan(res, long)
             if key == "ut" and comm == 0.0:
                 t1 = time.time()
-                py, _, _, _ = cu.backtest(ut_bot_panel(n, 0.0), long, engine="python")
-                python_check = (cu.same_bits(py, res), time.time() - t1)
+                py = run(ut_bot_panel(n, 0.0), split, engine="python")
+                python_check = (all(cu.same_bits(a, b) for a, b in zip(py.parts, res.parts)), time.time() - t1)
                 del py
             del res
             gc.collect()
             a = s["account"]
-            say(f"      costs: {cost_label(spec, comm)}  [{engine} engine, {secs:.0f} s]")
+            say(f"      costs: {cost_label(spec, comm)}  [rust engine, {secs:.0f} s]")
             say(f"         account: {cu.fmt_account(a)}")
             say(f"         {cu.fmt_exposure(a)}")
             for line in cu.fmt_coins(s["coins"], n):
@@ -347,21 +494,20 @@ def main() -> None:
             say(f"         {fmt_trades(s['trades'])}")
             say(f"         {fmt_ends(s['ends'])}")
             say(f"         coins later delisted that traded: {s['dead_n']}, their sleeves' P&L ${s['dead_pnl']:+,.0f}")
-            if msgs:
-                say("         Weir runtime warnings: " + "; ".join(m[:160] for m in sorted(set(msgs))))
         gross = full[key][0.0]["account"]
         drag = ", ".join(f"{cost_label(spec, c)}: {full[key][c]['account']['cagr'] - gross['cagr']:+.1f} pts/yr, Sharpe "
                          f"{full[key][c]['account']['sharpe'] - gross['sharpe']:+.2f}" for c in spec["costs"] if c)
         say(f"      cost drag against no costs: {drag}")
         comm = spec["costs"][0]
         t1 = time.time()
-        ctl = random_entry_control(spec["build"](n, comm), long, runs=RUNS, seed=SEED, periods=PERIODS, freq=FREQ,
-                                   eligible=long["member"] > 0.5)
+        ctl = random_entry_control(spec["build"](n, comm), split, plan, full[key][comm]["account"]["sharpe"])
         full[key]["control"] = ctl
         say(f"      random-entry control, {spec['audit']} ({RUNS} runs, {ctl['entries']:,} entries each, same number "
             f"and sides per coin, at random bars of its member months): Sharpe median {ctl['median']:+.2f}, middle 90% "
             f"{ctl['p5']:+.2f} to {ctl['p95']:+.2f}; the strategy beats {ctl['percentile']:.0f}% of them "
             f"[{(time.time() - t1) / 60:.0f} min]")
+    w = sorted(run.warnings)
+    say("   Weir runtime warnings: " + ("; ".join(m[:200] for m in w) if w else "none"))
 
     say("\nB. BENCHMARK")
     b = btc_buy_and_hold(long)
@@ -409,7 +555,8 @@ def main() -> None:
         say(f"   {short} ({label}): the panel's BTC sleeve == the strategy alone on BTC's 15-minute bars with "
             f"capital / n = ${SLEEVE:,.0f}, bit for bit: {ok}")
     say(f"   UT Bot panel (no costs) on engine=\"python\" == engine=\"auto\" (Rust), every broker and account column "
-        f"of all {len(long):,} rows, bit for bit: {python_check[0]} [python engine {python_check[1]:.0f} s]")
+        f"of all {len(long):,} rows (each of the {GROUPS} groups), bit for bit: {python_check[0]} "
+        f"[python engine {python_check[1]:.0f} s]")
     say(f"\n(total run time {(time.time() - t0) / 60:.0f} min)")
     with open(os.path.join(HERE, "results.txt"), "w", encoding="utf-8") as f:
         f.write(tee.buf.getvalue())
