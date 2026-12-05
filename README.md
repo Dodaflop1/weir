@@ -156,6 +156,9 @@ One broken value never causes a cascade of follow-on errors. `weir explain W0102
 | W0208 | mixed price ticks, an off-grid literal, or an invalid `retick` conversion |
 | W0209 | arithmetic on a `Category` (`sector + 1`, `lag(sector, 1)`); a `by=` that is not a `Category` |
 | W0210 | a tick size whose numerator or denominator exceeds 2^53 (`Price(tick=1e-30)`) |
+| W0211 | a stateful op whose input mixes a higher timeframe with other clocks (`rolling_mean(day.last(close) - close, 20)`) without `on=` |
+| W0212 | an invalid timeframe: `"3D"`, no `bar=`, a period that isn't a whole number of bars, or a calendar not built yet |
+| W0213 | a developing bar (`day.so_far.*`) read by an indicator on the higher timeframe, where a completed bar is meant |
 | W0301 | non-integer, non-constant or too-small windows and lags; a window that is not a duration (`"5 minutes"`, `"0s"`) |
 | W0302 | using a condition as a number, or a number as a condition |
 | W0304 | Python `if`/`and`/`or` on a series (use `where`, `&`, `|`, `~`) |
@@ -163,7 +166,7 @@ One broken value never causes a cascade of follow-on errors. `weir explain W0102
 | W0306 | a `cs_*` operator on a `scan`'s state, inside its step |
 | W040x | missing unit annotations, wrong return unit, calling a signal with the wrong units; W0405: malformed strategy orders |
 
-Panel backtests also raise two runtime warnings (`weir.WeirWarning`): **W0901** when no instrument delists over a long history (probably survivor-only data), and **W0902** when a signal with `cs_*` ops sees cross-sections of fewer than 2 instruments on average (data on different clocks). A live panel's assembler warns **W0903** for each tick it drops as late.
+Panel backtests also raise two runtime warnings (`weir.WeirWarning`): **W0901** when no instrument delists over a long history (probably survivor-only data), and **W0902** when a signal with `cs_*` ops sees cross-sections of fewer than 2 instruments on average (data on different clocks). A live panel's assembler warns **W0903** for each tick it drops as late. A backtest with a timeframe warns **W0909** when base bars straddle a bucket boundary.
 
 ## Guarantees, and how they are tested
 
@@ -413,6 +416,30 @@ def tick_z(t: Time, price: Price, size: Volume) -> Ratio:
 - **pandas' semantics.** A window covers `(t - 5min, t]`, closed on the right like `Series.rolling("5min")`, and skips NaNs (`min_periods=1`): it is NaN only when it holds no value (`rolling_var`/`std` need two). `ema(x, halflife=)` is `ewm(halflife=, times=t).mean()` step for step, including NaN ticks, where the average carries on. Tested against pandas on gaps, bursts of ticks in the same microsecond, ticks exactly on the window edge, and empty windows.
 - **Which timestamps.** The window reads the signal's `Time` input. A signal with several passes `t=`: `rolling_mean(x, "5min", t=t_exchange)`. Without a `Time` input it is a compile error (W0207).
 - **Live state** holds the ticks inside each window and evicts them as they leave, so it is bounded by the window, with amortised O(1) work per tick. Both engines and both schedules agree bit for bit.
+
+### Higher timeframes
+
+A 15-minute strategy filtered by the daily trend is the classic way a backtest cheats. In pandas, `df.close.resample("1D").last()` labels each day by its start, so once joined back onto the 15-minute rows the day's close appears at 00:00, a whole day before it is known. In design 0018's prototype, on BTC/USDT 15-minute bars for 2023–2025, a "daily close above its 20-day SMA" filter had a Sharpe of **+4.59** (+8,635%) with that join, and **+0.81** (+90%, below buy-and-hold's +1.43) done correctly. (These are the prototype's numbers, computed outside Weir; the case study's own run comes in a later phase.)
+
+`timeframe` makes the correct version the only one you can write:
+
+```python
+from weir import Time, Price, Bool, signal, timeframe, rolling_mean
+
+@signal
+def daily_trend(t: Time, close: Price) -> Bool:
+    day = timeframe("1D", bar="15min")          # UTC days, 00:00 to 00:00
+    d_close = day.last(close)                   # the last *completed* day's close
+    return d_close > rolling_mean(d_close, 20)  # a 20-day SMA: it steps once per day
+```
+
+- **A higher bar is visible only once it has closed.** A row's timestamp is its bar's start, and a day closes on the first row whose end reaches midnight (`t + bar >= end`). That is the 23:45 bar, so the day's values are in that bar's outputs, computed at 00:00, and an order decided there fills at the 00:00 open. If the 23:45 bar is missing, the day closes on the next row that arrives, before that row counts. Live works the same way: it knows from the bar's own timestamp, never by waiting for the next row.
+- **Accessors:** `first`, `last`, `max`, `min`, `sum`, `count`, `ohlc(open, high, low, close)`, plus `closed` (true on the closing rows), `start`, `end` and `date`. NaNs are skipped as in pandas, a day with no rows makes no bar, and a stream that starts mid-day drops that partial first day.
+- **The developing bar has its own name.** `day.so_far.max(high)` is today's high so far, including this bar. It can't pass for a completed bar: an indicator on the daily clock that reads it is error W0213.
+- **Indicators on the daily clock.** Every value has a clock. `lag`, `rolling_*`, `ema`, `scan`, `bars_since` and time windows whose inputs tick on `day` step once per day: `lag(day.last(close), 1)` is the day before yesterday's close, and `rolling_mean(d_close, "30d")` spans 30 days by label. Stateless combinations (`close > d_close`) run on every bar and read the held value. A stateful op whose input mixes clocks (`rolling_mean(day.last(close) - close, 20)`: 20 of what?) is error W0211 until you write `on=day` or `on="bar"`.
+- **`bar=` is a declaration about the data.** A backtest checks that no two rows are closer than `bar` and raises otherwise, and live rejects such an update. Bars that straddle a boundary (15-minute bars stamped at :07) warn W0909.
+- **What's built:** the `"24/7"` calendar in UTC (periods that divide a day, `"1D"`, and `"1W"` from Monday 00:00 UTC) on the Python engine, for single instruments and panels. `engine="auto"` picks Python for these signals; `engine="rust"` and `save()` refuse them until the Rust phase. Exchange calendars (NYSE sessions and holidays, CME and FX days), time zones and months come next ([design 0018](docs/design/0018-timeframes.md)).
+- **Tested** against `pandas.resample(label="left", closed="left")` shifted to each closing row, and against cumulative group ops for `so_far`, with causality, prefix and backtest == live checks on random programs and data with gaps and NaNs. Planted bugs (the developing bar used as the completed one, a close one bar late, a schedule that repaints, a batch path that resamples and forward-fills) are each caught.
 
 ## Recursive state: `scan`
 
@@ -680,10 +707,12 @@ Weir 0.4 is a working core, not a finished product. The priorities below come fr
 - [x] **On crates.io** as [`weir-signals`](https://crates.io/crates/weir-signals), from 0.4.0, released together with PyPI under the same version ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)).
 
 **On `main`, not yet released** (install from GitHub, see [Installation](#installation))
+- [x] **Higher timeframes, phase 1** ([design 0018](docs/design/0018-timeframes.md)): `timeframe("1D", bar="15min")`, completed and `so_far` bars, indicators on the daily clock, for the 24/7 UTC calendar on the Python engine (see [Higher timeframes](#higher-timeframes)).
 - [x] **Two exits in one bar, phase 1** ([design 0016](docs/design/0016-two-exits-per-bar.md)): stop-and-reverse strategies with `exit_on_close=` and with sleeves (delistings), on the Python engine (see [Strategies](#strategies-orders-fills-and-costs)).
 - [x] **A delisting always closes the position** (LUC-64): with sleeves, a position open on an instrument's delisting bar is closed at its close even when the strategy's `exit_on_close` is NaN there (it used to stay open); the same for a portfolio's `Weights(delist=...)`. Programs saved before keep their meaning. **Upgrading a live strategy:** a sleeve strategy with `exit_on_close`, or a portfolio with `delist=`, recompiled from source has a new program fingerprint, so `weir.load_state` refuses a snapshot saved before the upgrade (`WrongProgramError`; Rust's `Stream::restore` refuses it the same way): restart it by replaying its history instead (`live.warmup(log)` for a strategy).
 
 **Later**
+- [ ] **Higher timeframes'** later phases ([design 0018](docs/design/0018-timeframes.md)): exchange calendars and time zones, the Rust engine and saved programs, `fresh` for panels, and the validation in the TradingView study.
 - [ ] The **portfolio broker's** later phases ([design 0015](docs/design/0015-portfolio-broker.md)): the Rust engine, lots and minimum orders, live portfolios.
 - [ ] **Two exits in one bar** in Rust and the IR, and the reversing case-study strategies on the panel ([design 0016](docs/design/0016-two-exits-per-bar.md), phases 2–3).
 - [ ] **JIT compilation** with Cranelift ([#1](https://github.com/Dodaflop1/weir/issues/1)): backtests are already ~1.5× pandas and live updates ~30 ns, so speed is the least-felt limitation.
