@@ -63,6 +63,7 @@ mod cs;
 mod ir;
 mod kernels;
 mod panel;
+mod portfolio;
 mod stream;
 
 use std::fmt;
@@ -1017,3 +1018,5 @@ impl std::error::Error for TickError {}
 mod tests;
 #[cfg(test)]
 mod panel_tests;
+#[cfg(test)]
+mod portfolio_tests;

@@ -5,7 +5,7 @@
 //! allocations (and other tests running on other threads) don't count.
 //!
 //! - Random programs of every kind (scans, time windows, fixed point, the
-//!   broker, strategies, `cs_*` ops, panel strategies) and every golden
+//!   broker, strategies, `cs_*` ops, panel strategies, portfolios) and every golden
 //!   program: build the stream, reserve the time windows, warm up, then
 //!   10,000 `update_into` / `update` calls on awkward data (NaN, ±inf, ±0,
 //!   subnormals, `f64::MAX`, any bits) allocate nothing. Panels too, through
@@ -345,7 +345,7 @@ fn each_kind_is_covered() {
             }
         }
     }
-    for op in ["scan", "trsum", "trstd", "trmax", "tema", "broker", "cs_rank", "cs_account", "irsum", "p2t", "lag",
+    for op in ["scan", "trsum", "trstd", "trmax", "tema", "broker", "cs_rank", "cs_account", "portfolio", "irsum", "p2t", "lag",
                "rstd", "rmin"] {
         assert!(seen.contains(op), "no generated program uses `{op}`");
     }

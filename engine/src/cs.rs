@@ -84,6 +84,23 @@ pub(crate) enum Bug {
     AbsentBrokerStepped,
     /// `cs_account` adds the sleeves smallest first instead of in lane order.
     SleevesInValueOrder,
+    // the portfolio (design 0015, §8); `StaleNewLane` covers its new lanes too
+    /// The portfolio's account sums the holdings smallest first, not in lane order.
+    PortfolioValueOrder,
+    /// The portfolio fills its buys before its sells.
+    BuysBeforeSells,
+    /// The cost solve stops after its first step (fees on the pre-trade equity) in `"solve"` mode.
+    SolvePreTrade,
+    /// The solve's two-cycle resolves to the larger iterate.
+    TwoCycleMax,
+    /// An absent lane trades at its stale mark in `"hold"` mode.
+    AbsentTradesAtMark,
+    /// A delisting lane's position is left open.
+    DelistingLeftOpen,
+    /// The rebalance flag is read from lane 0 only.
+    RebalanceLaneZero,
+    /// The portfolio rebalances on every bar (drifted weights reset to target).
+    RebalanceEveryBar,
 }
 
 #[cfg(test)]
