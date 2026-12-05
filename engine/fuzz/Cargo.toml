@@ -46,5 +46,9 @@ test = false
 doc = false
 bench = false
 
-# TODO(design 0006, phase 4): a `restore` target, once `Stream::restore` exists:
-# any bytes give a stream or a SnapshotError, never a panic.
+[[bin]]
+name = "restore"
+path = "fuzz_targets/restore.rs"
+test = false
+doc = false
+bench = false

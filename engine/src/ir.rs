@@ -7,6 +7,7 @@ use crate::kernels::{BarsSince, BinOp, CumExt, CumSum, Ema, ExpStats, FFill, Fix
                      Retick, RollCount, RollExt, RollSum, RollVar, Stateful, TickScale, TimeEma, TimeExt, TimeSum,
                      TimeVar, Timed, UnOp, NAN};
 use crate::kernels::{binary, select, unary};
+use crate::snapshot::{Reader, SnapshotError, Writer};
 use crate::stream::run_row;
 
 /// The IR versions this engine reads. Versions 2 to 6 only add ops
@@ -151,6 +152,18 @@ impl Scan {
         self.out.copy_from_slice(&self.state);
     }
 
+    /// Its state variables, then its body's kernels. `out`, `buf` and the
+    /// body's node values are rewritten by every tick before they are read.
+    fn save(&self, w: &mut Writer) {
+        w.f64s(&self.state);
+        save_ops(&self.ops, w);
+    }
+
+    fn load(&mut self, r: &mut Reader) -> Result<(), SnapshotError> {
+        r.f64s_into(&mut self.state)?;
+        load_ops(&mut self.ops, r)
+    }
+
     /// The column schedule: `len` ticks, capture m of tick r at `caps[m][r]`,
     /// state variable j written to `outs[j][r]`; `start` is the first tick's row.
     pub fn run(&mut self, caps: &[&[f64]], outs: &mut [&mut [f64]], len: usize, overflow: &mut Overflow, start: usize) {
@@ -226,6 +239,56 @@ pub(crate) fn reserve_time_windows(ops: &mut [Op], n: usize) {
             _ => {}
         }
     }
+}
+
+/// The snapshot tag of a node: which kernel's state follows it (0: none).
+/// `load_ops` refuses a node whose tag differs from the program's.
+fn tag(op: &Op) -> u8 {
+    match op {
+        Op::St(k, _) => k.tag(),
+        Op::Fixed(k, ..) => k.tag(),
+        Op::Tw(k, ..) => k.tag(),
+        Op::Scan(_) => 40,
+        Op::Broker(_) => 41,
+        Op::Cs(c) if matches!(c.op, CsOp::Account { .. }) => 42,
+        Op::Input(_) | Op::Const(_) | Op::Un(..) | Op::Bin(..) | Op::Where(..) | Op::Slot(_) | Op::Cs(_) => 0,
+    }
+}
+
+/// Every node's state, in order: its tag, then what its kernel's `save`
+/// writes (scan bodies recursively). Node values aren't saved: every tick
+/// computes each node before any node reads it.
+pub(crate) fn save_ops(ops: &[Op], w: &mut Writer) {
+    for op in ops {
+        w.u8(tag(op));
+        match op {
+            Op::St(k, _) => k.save(w),
+            Op::Fixed(k, ..) => k.save(w),
+            Op::Tw(k, ..) => k.save(w),
+            Op::Scan(sc) => sc.save(w),
+            Op::Broker(b) => b.save(w),
+            Op::Cs(c) if matches!(c.op, CsOp::Account { .. }) => w.f64(c.held),
+            _ => {}
+        }
+    }
+}
+
+/// Load what `save_ops` wrote into `ops`, a fresh copy of the same program's nodes.
+pub(crate) fn load_ops(ops: &mut [Op], r: &mut Reader) -> Result<(), SnapshotError> {
+    for op in ops {
+        let found = r.u8()?;
+        r.check(found == tag(op), "a node's kernel differs from the program's")?;
+        match op {
+            Op::St(k, _) => k.load(r)?,
+            Op::Fixed(k, ..) => k.load(r)?,
+            Op::Tw(k, ..) => k.load(r)?,
+            Op::Scan(sc) => sc.load(r)?,
+            Op::Broker(b) => b.load(r)?,
+            Op::Cs(c) if matches!(c.op, CsOp::Account { .. }) => c.held = r.f64()?,
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// One `input <i> <name> <unit> [time] [tick=p/q]` line of IR 7.

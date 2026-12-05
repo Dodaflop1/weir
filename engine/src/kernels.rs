@@ -14,6 +14,48 @@
 
 use std::collections::VecDeque;
 
+use crate::snapshot::{Reader, SnapshotError, Writer};
+
+type Loaded = Result<(), SnapshotError>;
+
+/// The largest tick counter a snapshot may hold (`RollExt`, `BarsSince`,
+/// `ExpStats`): far beyond any history, and far enough from the integer
+/// limits that stepping on never overflows.
+const MAX_COUNTER: i64 = 1 << 62;
+
+/// How many of `v` are NaN.
+fn nans_in(v: &[f64]) -> usize {
+    v.iter().filter(|x| x.is_nan()).count()
+}
+
+/// Load a deque of pairs written as a length and then `2 * len` floats
+/// (`save_pairs`); each pair must pass `ok`, and there may be at most `max`.
+fn load_pairs<T: Copy>(dq: &mut VecDeque<T>, r: &mut Reader, max: usize, item: impl Fn(&mut Reader) -> Result<T, SnapshotError>,
+                       ok: impl Fn(&T) -> bool) -> Loaded {
+    let n = r.len(16)?;
+    r.check(n <= max, "a window holds more points than it can")?;
+    dq.clear();
+    for _ in 0..n {
+        let p = item(r)?;
+        r.check(ok(&p), "a window point that can't be there")?;
+        dq.push_back(p);
+    }
+    Ok(())
+}
+
+fn save_pairs(dq: &VecDeque<(f64, f64)>, w: &mut Writer) {
+    w.usize(dq.len());
+    for &(t, x) in dq {
+        w.f64(t);
+        w.f64(x);
+    }
+}
+
+fn load_time_pairs(dq: &mut VecDeque<(f64, f64)>, r: &mut Reader) -> Loaded {
+    // a time window holds non-NaN values at non-NaN timestamps
+    load_pairs(dq, r, usize::MAX, |r| Ok((r.f64()?, r.f64()?)), |&(t, x)| !t.is_nan() && !x.is_nan())
+}
+
 pub const NAN: f64 = f64::NAN;
 
 // ---------------------------------------------------------------- stateless
@@ -426,6 +468,30 @@ impl IntRollSum {
             overflow.checked(self.total, row)
         }
     }
+
+    fn save(&self, w: &mut Writer) {
+        w.usize(self.window.len());
+        for &x in &self.window {
+            w.f64(x);
+        }
+        w.usize(self.missing);
+        w.i128(self.total);
+    }
+
+    fn load(&mut self, r: &mut Reader) -> Loaded {
+        let n = r.len(8)?;
+        r.check(n <= self.size, "a window holds more points than it can")?;
+        self.window.clear();
+        for _ in 0..n {
+            let x = r.f64()?;
+            self.window.push_back(x);
+        }
+        self.missing = r.usize()?;
+        self.total = r.i128()?;
+        let (missing, total) =
+            self.window.iter().fold((0, 0i128), |(m, t), &x| (m + usize::from(x.is_nan()), t + x as i64 as i128));
+        r.check(self.missing == missing && self.total == total, "a rolling sum that doesn't match its window")
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -470,6 +536,36 @@ impl Fixed {
             Self::Retick(scale) => scale.apply(x as i64, overflow, row),
         }
     }
+
+    /// The snapshot tag of a fixed-point kernel: only the cumulative and
+    /// rolling sums keep state.
+    pub(crate) fn tag(&self) -> u8 {
+        match self {
+            Self::CumSum(_) => 20,
+            Self::RollSum(_) => 21,
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn save(&self, w: &mut Writer) {
+        match self {
+            Self::CumSum(total) => w.i128(*total),
+            Self::RollSum(sum) => sum.save(w),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn load(&mut self, r: &mut Reader) -> Loaded {
+        match self {
+            Self::CumSum(total) => {
+                *total = r.i128()?;
+                // a history of i64 tick counts sums to well within 2^126; stepping on can't overflow
+                r.check(total.unsigned_abs() <= 1 << 126, "a cumulative sum out of range")
+            }
+            Self::RollSum(sum) => sum.load(r),
+            _ => Ok(()),
+        }
+    }
 }
 
 // ------------------------------------------------- compensated summation
@@ -495,6 +591,18 @@ impl Neumaier {
     pub fn value(&self) -> f64 {
         self.s + self.c
     }
+
+    /// The sum and its compensation term, both.
+    pub fn save(&self, w: &mut Writer) {
+        w.f64(self.s);
+        w.f64(self.c);
+    }
+
+    pub fn load(&mut self, r: &mut Reader) -> Loaded {
+        self.s = r.f64()?;
+        self.c = r.f64()?;
+        Ok(())
+    }
 }
 
 // -------------------------------------------------------------- stateful
@@ -519,6 +627,28 @@ impl Lag {
         }
         y
     }
+
+    fn save(&self, w: &mut Writer) {
+        w.f64s(&self.buf);
+        w.usize(self.i);
+    }
+
+    fn load(&mut self, r: &mut Reader) -> Loaded {
+        r.f64s_into(&mut self.buf)?;
+        self.i = r.usize()?;
+        r.check(self.i < self.buf.len(), "a ring position outside its buffer")
+    }
+}
+
+/// Check a ring buffer of `n` slots read from a snapshot: `head` inside it,
+/// `count <= n` values seen, written from slot 0 until it is full, and
+/// `nans` NaN among them. Returns the window's values.
+fn check_ring<'a>(r: &Reader, buf: &'a [f64], head: usize, count: usize, nans: usize) -> Result<&'a [f64], SnapshotError> {
+    let n = buf.len();
+    r.check(head < n && count <= n && (count == n || head == count), "a ring position outside its buffer")?;
+    let window = &buf[..count];
+    r.check(nans == nans_in(window), "a NaN count that doesn't match the window")?;
+    Ok(window)
 }
 
 /// Rolling sum / mean. NaN until `n` values have been seen or while a NaN is
@@ -580,6 +710,23 @@ impl RollSum {
         } else {
             s
         }
+    }
+
+    fn save(&self, w: &mut Writer) {
+        w.f64s(&self.buf);
+        w.usize(self.head);
+        w.usize(self.count);
+        w.usize(self.nans);
+        self.acc.save(w);
+    }
+
+    fn load(&mut self, r: &mut Reader) -> Loaded {
+        r.f64s_into(&mut self.buf)?;
+        self.head = r.usize()?;
+        self.count = r.usize()?;
+        self.nans = r.usize()?;
+        check_ring(r, &self.buf, self.head, self.count, self.nans)?;
+        self.acc.load(r)
     }
 }
 
@@ -696,6 +843,30 @@ impl RollVar {
         }
     }
 
+    fn save(&self, w: &mut Writer) {
+        w.f64s(&self.buf);
+        w.usize(self.head);
+        w.usize(self.count);
+        w.usize(self.nans);
+        w.usize(self.k);
+        w.f64(self.pivot);
+        w.f64(self.mean);
+        w.f64(self.m2);
+    }
+
+    fn load(&mut self, r: &mut Reader) -> Loaded {
+        r.f64s_into(&mut self.buf)?;
+        self.head = r.usize()?;
+        self.count = r.usize()?;
+        self.nans = r.usize()?;
+        self.k = r.usize()?;
+        self.pivot = r.f64()?;
+        self.mean = r.f64()?;
+        self.m2 = r.f64()?;
+        let window = check_ring(r, &self.buf, self.head, self.count, self.nans)?;
+        r.check(self.k == window.len() - self.nans, "a value count that doesn't match the window")
+    }
+
     /// The column schedule: `step` over each value, with the steady state
     /// (full window, no NaN in it, no recompute due) in a tighter loop.
     /// That loop does exactly what `step` does there, in the same order:
@@ -792,6 +963,34 @@ impl RollExt {
         }
         self.dq.front().map(|&(_, v)| v).unwrap_or(NAN)
     }
+
+    fn save(&self, w: &mut Writer) {
+        w.usize(self.dq.len());
+        for &(i, x) in &self.dq {
+            w.i64(i);
+            w.f64(x);
+        }
+        w.i64(self.t);
+        w.i64(self.last_nan);
+    }
+
+    fn load(&mut self, r: &mut Reader) -> Loaded {
+        let n = self.n;
+        load_pairs(&mut self.dq, r, n, |r| Ok((r.i64()?, r.f64()?)), |&(_, x)| !x.is_nan())?;
+        self.t = r.i64()?;
+        self.last_nan = r.i64()?;
+        let (t, n) = (self.t, n as i64);
+        r.check((0..=MAX_COUNTER).contains(&t) && (-1..t).contains(&self.last_nan),
+                "a rolling extreme's tick counter out of range")?;
+        // the points still in the window, oldest first, in strictly monotonic order
+        let mut prev: Option<(i64, f64)> = None;
+        for &(i, x) in &self.dq {
+            let ordered = prev.is_none_or(|(pi, px)| pi < i && if self.is_max { px > x } else { px < x });
+            r.check(ordered && i < t && i > t - 1 - n, "a rolling extreme's deque out of order")?;
+            prev = Some((i, x));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -818,6 +1017,17 @@ impl Ema {
         }
         self.m
     }
+
+    fn save(&self, w: &mut Writer) {
+        w.f64(self.m);
+        w.bool(self.has);
+    }
+
+    fn load(&mut self, r: &mut Reader) -> Loaded {
+        self.m = r.f64()?;
+        self.has = r.bool()?;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -833,6 +1043,14 @@ impl CumSum {
         }
         self.acc.add(x);
         self.acc.value()
+    }
+
+    fn save(&self, w: &mut Writer) {
+        self.acc.save(w);
+    }
+
+    fn load(&mut self, r: &mut Reader) -> Loaded {
+        self.acc.load(r)
     }
 }
 
@@ -855,6 +1073,15 @@ impl CumExt {
             self.v = x;
         }
         self.v
+    }
+
+    fn save(&self, w: &mut Writer) {
+        w.f64(self.v);
+    }
+
+    fn load(&mut self, r: &mut Reader) -> Loaded {
+        self.v = r.f64()?;
+        Ok(())
     }
 }
 
@@ -897,6 +1124,21 @@ impl ExpStats {
         }
         v.sqrt()
     }
+
+    fn save(&self, w: &mut Writer) {
+        w.usize(self.k);
+        w.f64(self.pivot);
+        w.f64(self.mean);
+        w.f64(self.m2);
+    }
+
+    fn load(&mut self, r: &mut Reader) -> Loaded {
+        self.k = r.usize()?;
+        self.pivot = r.f64()?;
+        self.mean = r.f64()?;
+        self.m2 = r.f64()?;
+        r.check(self.k as u64 <= MAX_COUNTER as u64, "an expanding count out of range")
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -920,6 +1162,15 @@ impl FFill {
             self.v = x;
         }
         self.v
+    }
+
+    fn save(&self, w: &mut Writer) {
+        w.f64(self.v);
+    }
+
+    fn load(&mut self, r: &mut Reader) -> Loaded {
+        self.v = r.f64()?;
+        Ok(())
     }
 }
 
@@ -1046,6 +1297,26 @@ impl TimeSum {
         } else {
             s
         }
+    }
+
+    fn save(&self, w: &mut Writer) {
+        save_pairs(&self.dq, w);
+        self.acc.save(w);
+        w.usize(self.pinf);
+        w.usize(self.ninf);
+        w.usize(self.since);
+    }
+
+    fn load(&mut self, r: &mut Reader) -> Loaded {
+        load_time_pairs(&mut self.dq, r)?;
+        self.acc.load(r)?;
+        self.pinf = r.usize()?;
+        self.ninf = r.usize()?;
+        self.since = r.usize()?;
+        let count = |v: f64| self.dq.iter().filter(|p| p.1 == v).count();
+        r.check(self.pinf == count(f64::INFINITY) && self.ninf == count(f64::NEG_INFINITY),
+                "infinity counts that don't match the window")?;
+        r.check(self.since < self.dq.len().max(1), "a recompute counter out of range")
     }
 }
 
@@ -1174,6 +1445,29 @@ impl TimeVar {
             v
         }
     }
+
+    fn save(&self, w: &mut Writer) {
+        save_pairs(&self.dq, w);
+        w.usize(self.inf);
+        w.usize(self.since);
+        w.usize(self.k);
+        w.f64(self.pivot);
+        w.f64(self.mean);
+        w.f64(self.m2);
+    }
+
+    fn load(&mut self, r: &mut Reader) -> Loaded {
+        load_time_pairs(&mut self.dq, r)?;
+        self.inf = r.usize()?;
+        self.since = r.usize()?;
+        self.k = r.usize()?;
+        self.pivot = r.f64()?;
+        self.mean = r.f64()?;
+        self.m2 = r.f64()?;
+        let finite = self.dq.iter().filter(|p| p.1.is_finite()).count();
+        r.check(self.k == finite && self.inf == self.dq.len() - finite, "value counts that don't match the window")?;
+        r.check(self.since < self.dq.len().max(1), "a recompute counter out of range")
+    }
 }
 
 /// Min / max over a time window: a monotonic deque of `(t, x)`, amortised O(1).
@@ -1221,6 +1515,14 @@ impl TimeExt {
         }
         self.dq.front().map(|&(_, v)| v).unwrap_or(NAN)
     }
+
+    fn save(&self, w: &mut Writer) {
+        save_pairs(&self.dq, w);
+    }
+
+    fn load(&mut self, r: &mut Reader) -> Loaded {
+        load_time_pairs(&mut self.dq, r)
+    }
 }
 
 /// EMA with a time half-life: pandas' `ewm(halflife=h, times=t).mean()`
@@ -1263,6 +1565,21 @@ impl TimeEma {
         self.last = t;
         self.m
     }
+
+    fn save(&self, w: &mut Writer) {
+        w.f64(self.m);
+        w.f64(self.old);
+        w.f64(self.last);
+        w.bool(self.started);
+    }
+
+    fn load(&mut self, r: &mut Reader) -> Loaded {
+        self.m = r.f64()?;
+        self.old = r.f64()?;
+        self.last = r.f64()?;
+        self.started = r.bool()?;
+        Ok(())
+    }
 }
 
 /// The time-window kernels: two inputs per tick, the value and its timestamp.
@@ -1292,6 +1609,34 @@ impl Timed {
             Timed::Var(k) => k.step(x, t),
             Timed::Ext(k) => k.step(x, t),
             Timed::Ema(k) => k.step(x, t),
+        }
+    }
+
+    /// The snapshot tag of each time window.
+    pub fn tag(&self) -> u8 {
+        match self {
+            Timed::Sum(_) => 30,
+            Timed::Var(_) => 31,
+            Timed::Ext(_) => 32,
+            Timed::Ema(_) => 33,
+        }
+    }
+
+    pub fn save(&self, w: &mut Writer) {
+        match self {
+            Timed::Sum(k) => k.save(w),
+            Timed::Var(k) => k.save(w),
+            Timed::Ext(k) => k.save(w),
+            Timed::Ema(k) => k.save(w),
+        }
+    }
+
+    pub fn load(&mut self, r: &mut Reader) -> Loaded {
+        match self {
+            Timed::Sum(k) => k.load(r),
+            Timed::Var(k) => k.load(r),
+            Timed::Ext(k) => k.load(r),
+            Timed::Ema(k) => k.load(r),
         }
     }
 
@@ -1346,6 +1691,17 @@ impl BarsSince {
         }
         (t - self.last) as f64
     }
+
+    fn save(&self, w: &mut Writer) {
+        w.i64(self.t);
+        w.i64(self.last);
+    }
+
+    fn load(&mut self, r: &mut Reader) -> Loaded {
+        self.t = r.i64()?;
+        self.last = r.i64()?;
+        r.check((0..=MAX_COUNTER).contains(&self.t) && (-1..self.t).contains(&self.last), "a bar counter out of range")
+    }
 }
 
 /// How many of the last n conditions were true (nonzero). Same window rules as
@@ -1392,6 +1748,25 @@ impl RollCount {
         }
         self.trues as f64
     }
+
+    fn save(&self, w: &mut Writer) {
+        w.f64s(&self.buf);
+        w.usize(self.head);
+        w.usize(self.count);
+        w.usize(self.trues);
+        w.usize(self.nans);
+    }
+
+    fn load(&mut self, r: &mut Reader) -> Loaded {
+        r.f64s_into(&mut self.buf)?;
+        self.head = r.usize()?;
+        self.count = r.usize()?;
+        self.trues = r.usize()?;
+        self.nans = r.usize()?;
+        let window = check_ring(r, &self.buf, self.head, self.count, self.nans)?;
+        let trues = window.iter().filter(|&&c| !c.is_nan() && c != 0.0).count();
+        r.check(self.trues == trues, "a true count that doesn't match the window")
+    }
 }
 
 /// All stateful kernels behind one enum (static dispatch, no allocation per tick).
@@ -1433,6 +1808,31 @@ impl Stateful {
     #[inline(always)]
     pub fn step(&mut self, x: f64) -> f64 {
         dispatch!(self, k => k.step(x))
+    }
+
+    /// The snapshot tag of each kernel.
+    pub fn tag(&self) -> u8 {
+        match self {
+            Stateful::Lag(_) => 1,
+            Stateful::RollSum(_) => 2,
+            Stateful::RollVar(_) => 3,
+            Stateful::RollExt(_) => 4,
+            Stateful::Ema(_) => 5,
+            Stateful::CumSum(_) => 6,
+            Stateful::CumExt(_) => 7,
+            Stateful::ExpStats(_) => 8,
+            Stateful::FFill(_) => 9,
+            Stateful::BarsSince(_) => 10,
+            Stateful::RollCount(_) => 11,
+        }
+    }
+
+    pub fn save(&self, w: &mut Writer) {
+        dispatch!(self, k => k.save(w))
+    }
+
+    pub fn load(&mut self, r: &mut Reader) -> Loaded {
+        dispatch!(self, k => k.load(r))
     }
 
     /// Column schedule: the whole history. The match is hoisted out of the

@@ -10,6 +10,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
 
 use crate::kernels::{Overflow, TickScale, NAN, MAX_TICKS};
+use crate::snapshot::{Reader, SnapshotError, Writer};
 
 pub const N_OUT: usize = 15;
 pub const N_ARGS: usize = 11;
@@ -295,6 +296,27 @@ impl Broker {
         self.target = NAN;
         self.pinned = false;
         true
+    }
+
+    /// Its position, cash, pending orders and brackets: everything a bar
+    /// changes but `out`, which each bar rewrites before reading it.
+    pub(crate) fn save(&self, w: &mut Writer) {
+        for v in [self.cash, self.qty, self.avg, self.entry_comm, self.pend, self.pend_limit, self.pend_stop,
+                  self.pend_target, self.stop, self.target] {
+            w.f64(v);
+        }
+        w.bool(self.pend_exit);
+        w.bool(self.pinned);
+    }
+
+    pub(crate) fn load(&mut self, r: &mut Reader) -> Result<(), SnapshotError> {
+        for v in [&mut self.cash, &mut self.qty, &mut self.avg, &mut self.entry_comm, &mut self.pend,
+                  &mut self.pend_limit, &mut self.pend_stop, &mut self.pend_target, &mut self.stop, &mut self.target] {
+            *v = r.f64()?;
+        }
+        self.pend_exit = r.bool()?;
+        self.pinned = r.bool()?;
+        Ok(())
     }
 
     /// One bar without fixed-point overflow tracking (tests only).
