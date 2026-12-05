@@ -4,7 +4,7 @@
 ``digests()`` uses only what existed before the second exit slot (``saved_ir``,
 ``ir.to_text``, the engine's own output columns, the trade list), so the same
 code runs on the old and the new version. Every digest must be the same on any
-machine: the data are made with exact IEEE arithmetic only (see ``bars``), and a
+machine: the data are integer random walks over 1024 (see ``bars``), and a
 program with ``log`` / ``exp`` / ``pow`` (libm, which differs between platforms)
 records only its saved text. ``tests/fixtures/two_exits_compat.json`` holds the
 result on main before LUC-54 (generated once, never regenerated):
@@ -46,24 +46,25 @@ def _trades(t) -> str:
     return _sha(json.dumps([t[c].to_numpy(dtype=float).tolist() for c in cols] + [list(map(str, t["reason"]))]))
 
 
-# Data from +, -, *, / and round only: IEEE arithmetic gives the same bits on every
-# machine. np.exp / math.exp (and the normal draws built on them) don't: numpy's
-# SIMD exp differs with the CPU's features (AVX-512 or not, ARM), so data made with
-# them, and every output computed from it, differ between CI runners.
+# Data that are the same bits on every machine: integer random walks (numpy's
+# integer draws and int64 sums are exact everywhere), divided by 1024 (exact).
+# Earlier versions made floats with np.exp, normal draws, uniform draws and a
+# float random walk; their bits differed between CI runners (numpy's SIMD exp
+# with and without AVX-512, and the unticked data on macOS arm64), and with
+# them every output digest.
+SCALE = 1024.0
+
+
 def bars(T, seed, nan_rate=0.0, tick=None):
     """Random OHLC with low <= open, close <= high, and gaps between a close and the next open."""
     rng = np.random.default_rng(seed)
-    step = rng.uniform(-0.006, 0.006, T) + np.where(rng.random(T) < 0.5, 0.0004, -0.0004)
-    close = np.empty(T)
-    px = 1000.0
-    for i in range(T):
-        px = px * (1.0 + step[i])
-        close[i] = px
-    gap = np.where(rng.random(T) < 0.03, rng.uniform(-0.006, 0.006, T), 0.0)
-    open_ = np.r_[close[:1], close[:-1]] * (1.0 + gap)
-    wick = rng.uniform(0.0, 0.003, (2, T))
-    high = np.maximum(open_, close) * (1.0 + wick[0])
-    low = np.minimum(open_, close) * (1.0 - wick[1])
+    drift = np.where(rng.random(T) < 0.5, 400, -400)
+    close = np.maximum(np.cumsum(rng.integers(-6000, 6001, T) + drift) + 1_024_000, 102_400)
+    gap = np.where(rng.random(T) < 0.03, rng.integers(-6000, 6001, T), 0)
+    open_ = np.maximum(np.r_[close[:1], close[:-1]] + gap, 102_400)
+    high = np.maximum(open_, close) + rng.integers(0, 3001, T)
+    low = np.minimum(open_, close) - rng.integers(0, 3001, T)
+    open_, high, low, close = (x / SCALE for x in (open_, high, low, close))
     if tick:
         open_, high, low, close = (np.round(x / tick) * tick for x in (open_, high, low, close))
     df = pd.DataFrame({"open": open_, "high": high, "low": low, "close": close},
@@ -75,7 +76,7 @@ def bars(T, seed, nan_rate=0.0, tick=None):
 
 def panel_bars(seed):
     """A long OHLC panel: 1 to 8 instruments listing and delisting at random rows, missing bars, a few
-    NaN bars, coarse prices half the time."""
+    NaN bars, coarse prices (whole halves) half the time."""
     rng = np.random.default_rng(seed)
     n, T = int(rng.integers(1, 9)), int(rng.choice([30, 90, 200]))
     coarse = bool(rng.integers(2))
@@ -86,20 +87,21 @@ def panel_bars(seed):
         a = 0 if rng.random() < 0.35 else a
         b = T if rng.random() < 0.35 else max(b, a + 1)
         miss = rng.random(T) < rng.choice([0.0, 0.1, 0.3])
-        px = 50.0 + 100.0 * rng.random()
+        px = int(rng.integers(50 * 1024, 150 * 1024))  # in 1/1024ths
         for t in range(a, min(b, T)):
-            px = max(1.0, px * (1.0 + rng.uniform(-0.03, 0.03)))
+            px = max(1024, px + int(rng.integers(-2 * px // 100, 2 * px // 100 + 1)))
             if miss[t] and t != a:
                 continue
-            c, o = px, px * (1.0 + rng.uniform(-0.01, 0.01))
-            h, lo = max(o, c) * (1.0 + rng.uniform(0, 0.01)), min(o, c) * (1.0 - rng.uniform(0, 0.01))
-            if coarse:
-                o, h, lo, c = (round(x * 2) / 2 for x in (o, h, lo, c))
+            c, o = px, px + int(rng.integers(-px // 100, px // 100 + 1))
+            h, lo = max(o, c) + int(rng.integers(0, px // 100 + 1)), min(o, c) - int(rng.integers(0, px // 100 + 1))
+            if coarse:  # whole halves: multiples of 512/1024
+                o, h, lo, c = (round(x / 512) * 512 for x in (o, h, lo, c))
                 h, lo = max(h, o, c), min(lo, o, c)
+            row = tuple(x / SCALE for x in (o, h, lo, c))
             if rng.random() < 0.01:
-                o = h = lo = c = math.nan
+                row = (math.nan,) * 4
             keys.append((times[t], f"X{j}"))
-            vals.append((o, h, lo, c))
+            vals.append(row)
     order = sorted(range(len(keys)), key=lambda i: keys[i][0])
     idx = pd.MultiIndex.from_tuples([keys[i] for i in order], names=["t", "inst"])
     return pd.DataFrame(np.array([vals[i] for i in order], dtype=float).reshape(-1, 4), index=idx,
