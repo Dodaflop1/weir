@@ -87,7 +87,10 @@ def quiet(fn, *args, **kwargs):
         return fn(*args, **kwargs)
 
 
-def per_instrument(sig, df) -> np.ndarray:
+ENGINES = ["python"] + (["rust"] if weir.engine() == "rust" else [])
+
+
+def per_instrument(sig, df, engine="python") -> np.ndarray:
     """The single-instrument signal run on each instrument's own frame, put back in the panel's row order."""
     k = len(sig.ir.outputs)
     out = np.full((k, len(df)), np.nan)
@@ -98,7 +101,7 @@ def per_instrument(sig, df) -> np.ndarray:
         cols = {c: df[c].to_numpy()[rows] for c in "abc"}
         if any(n == "t" for n, _ in sig.inputs):
             cols["t"] = times[rows].to_numpy()
-        out[:, rows] = as_mat(quiet(sig.backtest, engine="python", **cols))
+        out[:, rows] = as_mat(quiet(sig.backtest, engine=engine, **cols))
     return out
 
 
@@ -114,12 +117,14 @@ def cases():
 
 class SingleInstrumentEquivalence(unittest.TestCase):
     def test_panel_equals_each_instrument_alone(self):
-        """D2, bit for bit, on random programs and random panels."""
+        """D2, bit for bit, on random programs and random panels, on each engine."""
         for sig, df in cases():
-            got = quiet(sig.backtest, df)
-            with self.subTest(program=sig.name, instruments=df.index.get_level_values(1).nunique(), rows=len(df)):
-                self.assertTrue(got.index.equals(df.index))
-                self.assertTrue(same(as_mat(got), per_instrument(sig, df)), f"\n{sig.explain()}")
+            for engine in ENGINES:
+                got = quiet(sig.backtest, df, engine=engine)
+                with self.subTest(program=sig.name, engine=engine, instruments=df.index.get_level_values(1).nunique(),
+                                  rows=len(df)):
+                    self.assertTrue(got.index.equals(df.index))
+                    self.assertTrue(same(as_mat(got), per_instrument(sig, df, engine)), f"\n{sig.explain()}")
 
     def test_cases_cover_listings_and_gaps(self):
         """The property above only means something if panels list, delist and miss bars."""
@@ -277,12 +282,11 @@ class Validation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "goes backwards"):
             sig.backtest(a=w, b=w, c=w)
 
-    def test_rust_is_phase_3(self):
-        df = self.frame(["2024-01-01"], ["X"])
-        with self.assertRaisesRegex(ValueError, "Python engine.*phase 3"):
-            random_signal(0).backtest(df, engine="rust")
-        random_signal(0).backtest(df, engine="python")
-        random_signal(0).backtest(df, engine="auto")
+    def test_every_engine_runs_panels(self):
+        df = self.frame(["2024-01-01", "2024-01-02"], ["X", "Y"])
+        outs = [random_signal(0).backtest(df, engine=e) for e in ["auto"] + ENGINES]
+        for out in outs[1:]:
+            self.assertTrue(out.index.equals(outs[0].index))
 
     def test_live_rejects_a_panel(self):
         df = self.frame(["2024-01-01"], ["X"])

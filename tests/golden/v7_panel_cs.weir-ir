@@ -1,0 +1,60 @@
+weir-ir 7
+writer weir-signals 0.1.0
+signal panel_cs
+input 0 a Ratio
+input 1 s Category
+input 2 f Bool
+input 3 t Time time
+output 0 rank Ratio
+output 1 pct Ratio
+output 2 mean Ratio
+output 3 demean Ratio
+output 4 z Ratio
+output 5 count Ratio
+output 6 sum Ratio
+output 7 top Bool
+output 8 bottom Bool
+output 9 chg_rank Ratio
+output 10 smooth Ratio
+output 11 window Ratio
+inputs 4
+lanes 1
+nodes 37
+input 0 1 0.0
+input 0 1 1.0
+input 0 1 2.0
+cs_rank 3 0 1 2 1 0.0
+const 0 1 nan
+const 0 1 nan
+cs_rank 3 0 4 5 1 1.0
+const 0 1 nan
+cs_mean 3 0 1 7 0
+const 0 1 nan
+cs_demean 3 0 9 2 0
+const 0 1 nan
+const 0 1 nan
+cs_zscore 3 0 11 12 1 1.0
+const 0 1 nan
+cs_count 3 0 14 2 0
+const 0 1 nan
+const 0 1 nan
+cs_sum 3 0 16 17 0
+const 0 1 nan
+const 0 1 nan
+cs_top 3 0 19 20 1 2.0
+const 0 1 nan
+cs_bottom 3 0 1 22 1 2.0
+lag 1 0 1 1.0
+sub 2 0 24 0
+const 0 1 nan
+cs_rank 3 25 1 26 1 0.0
+const 0 1 nan
+const 0 1 nan
+cs_zscore 3 25 28 29 1 1.0
+rmean 1 30 1 3.0
+input 0 1 3.0
+trmean 2 0 32 1 180000000.0
+const 0 1 nan
+const 0 1 nan
+cs_demean 3 33 34 35 0
+outputs 12 3 6 8 10 13 15 18 21 23 27 31 36

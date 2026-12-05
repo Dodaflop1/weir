@@ -1,4 +1,4 @@
-# IR 6 panel program: the Rust engine refuses cs_* ops until design 0004's phase 3
+# IR 6 panel program (design 0004): on one instrument, a cross-section of one lane
 weir-ir 6
 inputs 1
 lanes 1

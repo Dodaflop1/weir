@@ -24,12 +24,13 @@ text = mean_rev.saved_ir()          # the same text, as a string
 
 `@strategy` objects save the same way. From Rust they produce the broker's 15 named per-bar outputs (`position`, `avg_price`, `cash`, `equity`, ..., `next_entry`, `stop`, `target`); the trade list, intents and `stats()` are derived from those in Python and aren't available from Rust yet.
 
-`save()` refuses two kinds of program, with a compile-style error that points at your source:
+`save()` refuses one kind of program, with a compile-style error that points at your source:
 
 | Code | What | Why |
 |---|---|---|
 | W0501 | Calendar fields: `year`, `month`, `day_of_month`, `weekday`, `hour`, `minute`, `minute_of_day`, `local_date`, `session_open`, `session_close` | Python computes them with its time-zone database. A Rust process computing them on its own could silently disagree (an older tz database, say), so the engine doesn't compute them yet (0006, D3). Compute the field before the signal and pass it in as an ordinary input, or run the signal from Python. |
-| W0502 | Cross-sectional (panel) programs: `cs_*` operators and `Category` inputs | The Rust engine runs them from phase 3 of [design 0004](design/0004-cross-sectional.md). `save()` refuses them rather than write a file nothing can load. |
+
+Cross-sectional (panel) programs, with `cs_*` operators and `Category` inputs, save like any other (W0502, which refused them before phase 3 of [design 0004](design/0004-cross-sectional.md), is no longer raised). See [Panels](#panels-many-instruments) for running them over many instruments.
 
 ## Loading and running (Rust)
 
@@ -69,10 +70,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `Io` | The file can't be read. |
 | `UnsupportedVersion { found, min, max, writer }` | The file's IR version is outside what this engine reads (IR 1 to 7). For a newer file the message names the Weir that wrote it and says to upgrade `weir-signals`. |
 | `Parse { line, message }` | Malformed text: a bad token, a missing declaration, an argument used before it is defined, bytes that aren't UTF-8, ... |
-| `Unsupported { line, op }` | A panel program (IR 6's `lanes` and `cs_*` ops), which this engine doesn't run yet. |
+| `Unsupported { line, op }` | A feature this engine doesn't run. No file gives it today (panel programs ran into it until design 0004's phase 3); it is kept for features added later. |
 | `NeedsPython { line, feature }` | A `derived` line: a calendar field, which only Python computes (see W0501). |
 
-`Display` gives a one-line message. A `TickError` (`InputCount`, `OutputCount`, `ColumnLength`, `TimeWentBack`, `TimeIsNan`) means the call was rejected and nothing changed.
+`Display` gives a one-line message. A `TickError` (`InputCount`, `OutputCount`, `ColumnLength`, `TimeWentBack`, `TimeIsNan`, and for panels `PresenceLength`, `LaneCount`, `LaneTimeWentBack`, `LaneTimeIsNan`) means the call was rejected and nothing changed.
+
+## Panels: many instruments
+
+A signal runs over many instruments at once ([design 0004](design/0004-cross-sectional.md)). Each instrument is a *lane* with its own kernel state, which steps only on the rows where that instrument is present, so `lag(close, 1)` is its own previous bar. The `cs_*` operators (`cs_rank`, `cs_zscore`, `cs_demean`, `cs_mean`, `cs_sum`, `cs_count`, `cs_top`, `cs_bottom`, with `by=` and `among=`) compare the lanes present at the same row. Any program runs on a panel; one without `cs_*` ops gives each lane exactly what `backtest` gives on that instrument alone. `Program::is_panel()` says whether a program has `cs_*` ops. Run on a single instrument (`backtest`, `Stream`), such a program sees a cross-section of one lane, always present.
+
+```rust
+use weir_signals::Program;
+
+let program = Program::load("momentum.weir-ir")?;     // e.g. cs_zscore(close / lag(close, 20) - 1)
+assert!(program.is_panel());
+
+// Backtest: `lanes` instruments on a grid of `rows` timestamps, everything lane-major.
+let (lanes, rows) = (500, 2520);
+let close: Vec<f64> = load_closes();                  // close of lane l at row r: close[l * rows + r]
+let presence: Vec<bool> = load_presence();            // whether lane l has row r: presence[l * rows + r]
+let mut out = vec![0.0; program.outputs().len() * lanes * rows];
+program.backtest_panel(&[&close], &presence, lanes, rows, &mut out)?;
+// output j of lane l at row r is out[(j * lanes + l) * rows + r]; NaN where the lane is absent
+
+// Live: one cross-section per call.
+let mut live = program.panel_stream();
+let mut z = vec![0.0; 3];
+live.update(&[101.5, 87.2, 12.9], &[true, true, false], &mut z)?;   // 3 lanes; lane 2 absent (NaN)
+let mut z = vec![0.0; 4];
+live.update(&[101.7, 87.0, 13.1, 40.0], &[true, true, true, true], &mut z)?;   // a 4th lane lists
+```
+
+- **Lane order matters, and is yours to keep.** Sums run over the lanes in lane order, and `cs_top` / `cs_bottom` and ranks break ties by lane, so a backtest and a live process must number instruments the same way. Weir's Python package numbers them by first timestamp, then by name, which is also the order in which a live process first sees them.
+- **`PanelStream::update`** takes `presence` with one entry per lane, `values` with one row of inputs per lane (input c of lane l at `values[l * inputs + c]`) and fills `out` with one row of outputs per lane (output j of lane l at `out[l * outputs + j]`). Giving more lanes than the stream has adds lanes with fresh state, the state a backtest gives an instrument before its first row (`add_lane()` does it explicitly); a delisted instrument simply stays absent, and fewer lanes than before is a `TickError::LaneCount`. Absent lanes' values are ignored, and their outputs are NaN.
+- **Timestamps** are checked per lane: a present lane's timestamp must not be NaN or older than that lane's previous one (`LaneTimeWentBack`, `LaneTimeIsNan`). Absent cells are not checked.
+- **Bits.** `backtest_panel` gives the same bits as feeding the rows one by one to a fresh `PanelStream`, adding each lane at its first row, and both give the Python engines' bits.
+- **Allocation.** Adding a lane allocates (its kernel state; `reserve_lanes(n)` reserves the shared scratch space ahead of time). Otherwise `update` allocates no more than `Stream::update` does.
+- **Fixed-point overflows** in a panel backtest are reported as `PanelOverflows { count, first: Some((row, lane)) }`.
+- **The C ABI** has the same two calls with lane-major arrays and no variable-length data: `weir_panel_batch(program, columns, n_columns, presence, lanes, rows, out, err, err_len, overflow)` (presence as bytes, nonzero where present) and `weir_stream_update_panel(stream, values, n_values, presence, lanes, out, n_out)` on a handle from `weir_panel_stream_new(program)`.
 
 ## The `weir-run` example binary
 
@@ -81,6 +116,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```text
 weir-run PROGRAM DATA              run tick by tick (Stream::update_into)
 weir-run --backtest PROGRAM DATA   run over whole columns (Program::backtest)
+weir-run --panel PROGRAM PANEL     run a panel, one cross-section at a time (PanelStream::update)
+weir-run --panel --backtest PROGRAM PANEL   run a whole panel (Program::backtest_panel)
 weir-run --describe PROGRAM        print the IR version, fingerprint, inputs and outputs
 weir-run --version                 print the IR versions this engine reads
 ```
@@ -97,7 +134,9 @@ with open("data.cols", "wb") as f:
         f.write(np.ascontiguousarray(a, dtype="<f8").tobytes())
 ```
 
-The output is one line per tick: each output's `f64` bits as 16 hex digits, so results compare bit for bit. The exit status is 0 on success, 1 for a usage error, 2 if the program doesn't load, 3 if the engine rejects the data (e.g. a timestamp goes backwards) and 4 for a malformed data file.
+The output is one line per tick: each output's `f64` bits as 16 hex digits, so results compare bit for bit.
+
+`PANEL` is the same idea for many instruments: the 8 bytes `weirpanl`, the number of input columns, lanes and rows as little-endian `u64`s, then the presence mask (`lanes * rows` `f64`s, nonzero where lane l has row r, at `l * rows + r`), then each input column laid out the same way. The output is one line per present cell, by row and then lane: the row, the lane, then each output's bits. Run live, a lane is added at the first row where it is present. The exit status is 0 on success, 1 for a usage error, 2 if the program doesn't load, 3 if the engine rejects the data (e.g. a timestamp goes backwards) and 4 for a malformed data file.
 
 ## The file format (IR 7)
 
@@ -128,7 +167,7 @@ output 5
   - `input <i> <name> <unit> [time] [tick=p/q]`, one per input, in order. `time` marks a timestamp input; `tick=p/q` a fixed-point price input that takes tick counts.
   - `output <j> <name> <unit>`, one per output, in order. A signal with one output names it `value`.
   - `derived <field> <tz> <input>` would declare a calendar field; the engine refuses it (`NeedsPython`).
-- The rest is the same node format as IR 1 to 6 (`signal.ir.to_text()`), with one node per line: `<op> <nargs> <args...> <nparams> <params...>`, and the output line last.
+- The rest is the same node format as IR 1 to 6 (`signal.ir.to_text()`), with one node per line: `<op> <nargs> <args...> <nparams> <params...>`, and the output line last. A panel program has IR 6's `lanes 1` line after `inputs`, and its `cs_*` nodes take three args, `x`, `by` and `among`, where an empty slot is a constant NaN.
 - Units are the annotation's name (`Price`, `Volume`, `Notional`, `Ratio`, `Bool`, `Time`, `Duration`) or, for a derived unit, its algebraic name (`price/volume`). The engine doesn't interpret them; `InputSpec::unit()` and `OutputSpec::unit()` return them as text.
 - **Fingerprint:** `Program::fingerprint()` is FNV-1a 64 over the normalised lines, leaving out the header, comments, `writer` and `signal`. Saving the same signal again, even from a newer Weir, gives the same fingerprint.
 

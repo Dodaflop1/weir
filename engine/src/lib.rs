@@ -22,6 +22,12 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! **Many instruments** (a *panel*, design 0004): [`Program::backtest_panel`]
+//! runs lane-major grids with a presence mask, and a [`PanelStream`] takes
+//! one cross-section per call. Each instrument (*lane*) has its own kernel
+//! state and steps only on its own rows; the `cs_*` ops (`cs_rank`,
+//! `cs_zscore`, ...) compare the lanes present at the same row.
+//!
 //! Inputs are positional slices of `f64`, in the order [`Program::inputs`]
 //! lists them. Timestamps are integer microseconds since the Unix epoch, held
 //! in an `f64`. A NaN *value* is data and flows through the kernels; a call
@@ -31,8 +37,10 @@
 
 mod batch;
 mod broker;
+mod cs;
 mod ir;
 mod kernels;
+mod panel;
 mod stream;
 
 use std::fmt;
@@ -120,6 +128,16 @@ pub struct Overflows {
     pub count: u64,
     /// The first row with an overflow, if any.
     pub first_row: Option<usize>,
+}
+
+/// Fixed-point results that fell outside ±2^53 ticks during a panel run.
+/// Each one is NaN in the output; the run itself succeeds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PanelOverflows {
+    /// How many results overflowed.
+    pub count: u64,
+    /// The earliest `(row, lane)` with an overflow (the lowest lane on a tie), if any.
+    pub first: Option<(usize, usize)>,
 }
 
 impl Program {
@@ -279,6 +297,81 @@ impl Program {
         check_columns(&self.inner.time_inputs, inputs, &[])?;
         let o = batch::run(&self.inner.ir, inputs, t, out);
         Ok(Overflows { count: o.count, first_row: (o.count > 0).then_some(o.first_row) })
+    }
+
+    /// Whether this is a panel program: it compares instruments with `cs_*`
+    /// ops (IR 6's `lanes 1` line). Any program runs on a panel, each
+    /// instrument independently; a panel program run on one instrument
+    /// ([`Program::backtest`], [`Stream`]) sees a cross-section of one.
+    pub fn is_panel(&self) -> bool {
+        self.inner.ir.lanes
+    }
+
+    /// Run over a whole panel (the backtest schedule): `lanes` instruments on
+    /// a grid of `rows` timestamps. Each lane has its own kernel state and
+    /// steps only on the rows where it is present, so a lane gives exactly
+    /// what [`Program::backtest`] gives on that instrument's present rows
+    /// alone, except where `cs_*` ops compare it with the other lanes.
+    ///
+    /// Everything is lane-major, one lane's rows after another:
+    ///
+    /// - `inputs` holds one slice of `lanes * rows` values per input: input
+    ///   c of lane l at row r is `inputs[c][l * rows + r]`.
+    /// - `presence[l * rows + r]` says whether lane l has row r. Values in
+    ///   absent cells are ignored.
+    /// - `out` holds `outputs().len() * lanes * rows` values: output j of
+    ///   lane l at row r is `out[(j * lanes + l) * rows + r]`, NaN where the
+    ///   lane is absent.
+    ///
+    /// Gives the same bits as feeding the rows one by one to a fresh
+    /// [`PanelStream`]. Each lane's timestamps must not go backwards.
+    pub fn backtest_panel(&self, inputs: &[&[f64]], presence: &[bool], lanes: usize, rows: usize, out: &mut [f64])
+                          -> Result<PanelOverflows, TickError> {
+        let (n, k) = (self.inner.inputs.len(), self.inner.outputs.len());
+        let cells = lanes.checked_mul(rows).ok_or(TickError::PresenceLength { expected: usize::MAX, got: presence.len() })?;
+        if inputs.len() != n {
+            return Err(TickError::InputCount { expected: n, got: inputs.len() });
+        }
+        if let Some((input, c)) = inputs.iter().enumerate().find(|(_, c)| c.len() != cells) {
+            return Err(TickError::ColumnLength { input, expected: cells, got: c.len() });
+        }
+        if presence.len() != cells {
+            return Err(TickError::PresenceLength { expected: cells, got: presence.len() });
+        }
+        if out.len() != cells.saturating_mul(k) {
+            return Err(TickError::OutputCount { expected: cells.saturating_mul(k), got: out.len() });
+        }
+        for &input in &self.inner.time_inputs {
+            for lane in 0..lanes {
+                let mut last = f64::NEG_INFINITY;
+                for row in 0..rows {
+                    let cell = lane * rows + row;
+                    if !presence[cell] {
+                        continue;
+                    }
+                    let got = inputs[input][cell];
+                    if got.is_nan() {
+                        return Err(TickError::LaneTimeIsNan { input, lane, row: Some(row) });
+                    }
+                    if got < last {
+                        return Err(TickError::LaneTimeWentBack { input, lane, row: Some(row), last, got });
+                    }
+                    last = got;
+                }
+            }
+        }
+        let o = panel::run(&self.inner.ir, inputs, presence, lanes, rows, out);
+        Ok(PanelOverflows { count: o.count, first: o.first })
+    }
+
+    /// A fresh live panel: no lanes and no rows yet. See [`PanelStream`].
+    pub fn panel_stream(&self) -> PanelStream {
+        PanelStream {
+            rows: panel::Rows::new(&self.inner.ir),
+            last_time: Vec::new(),
+            ticks: 0,
+            program: self.clone(),
+        }
     }
 
     /// The number of rows in `columns`, after checking their shapes and that
@@ -448,6 +541,118 @@ impl Stream {
     }
 }
 
+/// Live state for a panel (design 0004): one call per timestamp, with the
+/// cross-section of instruments present at it.
+///
+/// Each instrument is a *lane*, numbered in the order it was first seen; that
+/// order breaks ties in `cs_top` / `cs_bottom` and orders the sums, so a
+/// backtest must number its lanes the same way (Weir's Python package does:
+/// by first timestamp, then by name). A lane has its own kernel state and
+/// steps only when it is present. A new lane starts with fresh state, exactly
+/// the state a backtest gives an instrument before its first row; a delisted
+/// lane simply stays absent.
+///
+/// `Clone` makes an independent copy.
+#[derive(Clone, Debug)]
+pub struct PanelStream {
+    program: Program,
+    rows: panel::Rows,
+    /// The latest accepted value of each timestamp input, per lane.
+    last_time: Vec<Vec<f64>>,
+    ticks: u64,
+}
+
+impl PanelStream {
+    /// One timestamp's cross-section. `presence` has one entry per lane and
+    /// says which lanes are in it; giving more lanes than the stream has adds
+    /// lanes with fresh state (a listing), fewer is a [`TickError::LaneCount`].
+    /// With N lanes, `values` holds N rows of inputs, lane-major (input c of
+    /// lane l is `values[l * inputs + c]`; absent lanes' values are ignored),
+    /// and `out` gets N rows of outputs (output j of lane l is
+    /// `out[l * outputs + j]`, NaN for an absent lane).
+    ///
+    /// A [`TickError`] leaves the stream exactly as it was. Adding a lane
+    /// allocates (see [`PanelStream::reserve_lanes`]); otherwise the call
+    /// allocates no more than [`Stream::update`] does.
+    pub fn update(&mut self, values: &[f64], presence: &[bool], out: &mut [f64]) -> Result<(), TickError> {
+        let inner = &self.program.inner;
+        let (n_in, k, lanes) = (inner.inputs.len(), inner.outputs.len(), presence.len());
+        if lanes < self.rows.lanes() {
+            return Err(TickError::LaneCount { lanes: self.rows.lanes(), got: lanes });
+        }
+        if values.len() != lanes * n_in {
+            return Err(TickError::InputCount { expected: lanes * n_in, got: values.len() });
+        }
+        if out.len() != lanes * k {
+            return Err(TickError::OutputCount { expected: lanes * k, got: out.len() });
+        }
+        for (lane, _) in presence.iter().enumerate().filter(|(_, &p)| p) {
+            for (t, &input) in inner.time_inputs.iter().enumerate() {
+                let got = values[lane * n_in + input];
+                let last = self.last_time.get(lane).map_or(f64::NEG_INFINITY, |v| v[t]);
+                if got.is_nan() {
+                    return Err(TickError::LaneTimeIsNan { input, lane, row: None });
+                }
+                if got < last {
+                    return Err(TickError::LaneTimeWentBack { input, lane, row: None, last, got });
+                }
+            }
+        }
+        while self.rows.lanes() < lanes {
+            self.rows.add_lane();
+            self.last_time.push(vec![f64::NEG_INFINITY; inner.time_inputs.len()]);
+        }
+        for (lane, _) in presence.iter().enumerate().filter(|(_, &p)| p) {
+            for (t, &input) in inner.time_inputs.iter().enumerate() {
+                self.last_time[lane][t] = values[lane * n_in + input];
+            }
+        }
+        self.rows.tick(values, presence);
+        self.ticks += 1;
+        for (lane, &p) in presence.iter().enumerate() {
+            for (j, &node) in inner.ir.outputs.iter().enumerate() {
+                out[lane * k + j] = if p { self.rows.value(lane, node) } else { f64::NAN };
+            }
+        }
+        Ok(())
+    }
+
+    /// Add a lane with fresh state (a listing) and return its number. Allocates.
+    pub fn add_lane(&mut self) -> usize {
+        self.rows.add_lane();
+        self.last_time.push(vec![f64::NEG_INFINITY; self.program.inner.time_inputs.len()]);
+        self.rows.lanes() - 1
+    }
+
+    /// Reserve room for `lanes` lanes in total, so that the scratch space
+    /// doesn't grow when they are added. Each new lane still allocates its
+    /// own kernel state.
+    pub fn reserve_lanes(&mut self, lanes: usize) {
+        self.rows.reserve(lanes);
+        self.last_time.reserve(lanes.saturating_sub(self.last_time.len()));
+    }
+
+    /// The number of lanes (instruments) so far.
+    pub fn lanes(&self) -> usize {
+        self.rows.lanes()
+    }
+
+    /// The number of cross-sections this stream has accepted.
+    pub fn ticks(&self) -> u64 {
+        self.ticks
+    }
+
+    /// The number of fixed-point results that overflowed ±2^53 ticks so far.
+    pub fn overflowed(&self) -> u64 {
+        self.rows.overflow.count
+    }
+
+    /// The program this stream runs.
+    pub fn program(&self) -> &Program {
+        &self.program
+    }
+}
+
 /// Why a program could not be loaded.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -472,13 +677,14 @@ pub enum LoadError {
         /// What is wrong.
         message: String,
     },
-    /// The IR is well formed but uses a feature this engine does not run yet:
-    /// a cross-sectional (panel) program from design 0004, whose `cs_*` ops
-    /// and `lanes` line only the Python reference engine runs for now.
+    /// The IR is well formed but uses a feature this engine does not run.
+    /// No program this engine reads gives it today (cross-sectional `cs_*`
+    /// ops, the last such feature, run since design 0004's phase 3); it is
+    /// kept for features added later.
     Unsupported {
         /// The 1-based line of the first unsupported op.
         line: usize,
-        /// The op, e.g. `"cs_rank"`, or `"lanes"` for a panel program's `lanes` line.
+        /// The op.
         op: String,
     },
     /// The program needs something only Weir's Python package computes: a
@@ -522,11 +728,9 @@ impl fmt::Display for LoadError {
             ),
             LoadError::Parse { line: 0, message } => f.write_str(message),
             LoadError::Parse { line, message } => write!(f, "line {line}: {message}"),
-            LoadError::Unsupported { line, op } => write!(
-                f,
-                "line {line}: `{op}` is a cross-sectional (panel) op that this engine does not run yet; \
-                 use the Python engine"
-            ),
+            LoadError::Unsupported { line, op } => {
+                write!(f, "line {line}: `{op}` is not supported by this engine; use the Python engine")
+            }
             LoadError::NoSuchInput { index, inputs } => {
                 write!(f, "input {index} does not exist: the program has {inputs} inputs")
             }
@@ -590,6 +794,43 @@ pub enum TickError {
         /// For history, the row; `None` for a single tick.
         row: Option<usize>,
     },
+    /// A panel's presence mask has the wrong length (it must hold `lanes * rows` values).
+    PresenceLength {
+        /// The length it must have.
+        expected: usize,
+        /// Its length.
+        got: usize,
+    },
+    /// A [`PanelStream`] call gave fewer lanes than the stream already has.
+    /// Lanes are never removed: a delisted instrument stays, absent.
+    LaneCount {
+        /// The stream's lanes.
+        lanes: usize,
+        /// The lanes the call gave.
+        got: usize,
+    },
+    /// One lane's timestamp is older than that lane's previous one.
+    LaneTimeWentBack {
+        /// The timestamp input.
+        input: usize,
+        /// The lane.
+        lane: usize,
+        /// For a backtest, the grid row; `None` for a single cross-section.
+        row: Option<usize>,
+        /// The lane's previous timestamp, in microseconds.
+        last: f64,
+        /// The rejected timestamp.
+        got: f64,
+    },
+    /// A present lane's timestamp is NaN.
+    LaneTimeIsNan {
+        /// The timestamp input.
+        input: usize,
+        /// The lane.
+        lane: usize,
+        /// For a backtest, the grid row; `None` for a single cross-section.
+        row: Option<usize>,
+    },
 }
 
 impl fmt::Display for TickError {
@@ -612,6 +853,27 @@ impl fmt::Display for TickError {
             ),
             TickError::TimeIsNan { input, row: None } => write!(f, "timestamp input {input} is NaN"),
             TickError::TimeIsNan { input, row: Some(row) } => write!(f, "timestamp input {input} is NaN at row {row}"),
+            TickError::PresenceLength { expected, got } => {
+                write!(f, "the presence mask must hold {expected} values (lanes x rows), but holds {got}")
+            }
+            TickError::LaneCount { lanes, got } => write!(
+                f,
+                "the panel stream has {lanes} lanes, but the call gave {got}; lanes are never removed \
+                 (a delisted instrument stays absent)"
+            ),
+            TickError::LaneTimeWentBack { input, lane, row, last, got } => {
+                write!(f, "timestamp input {input} of lane {lane} went backwards")?;
+                if let Some(row) = row {
+                    write!(f, " at row {row}")?;
+                }
+                write!(f, ": {got:.0} us is before that lane's previous row ({last:.0} us)")
+            }
+            TickError::LaneTimeIsNan { input, lane, row: None } => {
+                write!(f, "timestamp input {input} of lane {lane} is NaN")
+            }
+            TickError::LaneTimeIsNan { input, lane, row: Some(row) } => {
+                write!(f, "timestamp input {input} of lane {lane} is NaN at row {row}")
+            }
         }
     }
 }
@@ -620,3 +882,5 @@ impl std::error::Error for TickError {}
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod panel_tests;

@@ -168,16 +168,15 @@ def grid(long: Long) -> Grid:
 
     us, R = long.us, len(long.us)
     codes, uniques = pd.factorize(pd.Index(long.instruments, dtype=object), sort=False)
-    # duplicate (timestamp, instrument) pairs: report the first, in row order
-    pairs = pd.MultiIndex.from_arrays([us, codes])
-    dup = np.flatnonzero(pairs.duplicated())
-    if len(dup):
+    times, t = np.unique(us, return_inverse=True)
+    t = np.asarray(t, dtype=np.int64).reshape(-1)
+    n = len(uniques)
+    # duplicate (timestamp, instrument) pairs: counted on the grid; the first, in row order, is reported
+    if R and np.bincount(t * n + codes, minlength=len(times) * n).max() > 1:
+        dup = np.flatnonzero(pd.MultiIndex.from_arrays([us, codes]).duplicated())
         r = int(dup[0])
         raise ValueError(f"duplicate (timestamp, instrument) pair ({long.labels[r]}, {long.instruments[r]!r}) "
                          f"at row {r}; each instrument may have one row per timestamp")
-    check_per_instrument(us, codes, long.instruments, long.labels)
-    times, t = np.unique(us, return_inverse=True)
-    n = len(uniques)
     first = np.full(n, np.inf)
     np.minimum.at(first, codes, us)
 
@@ -191,11 +190,17 @@ def grid(long: Long) -> Grid:
     lane_of = np.empty(n, dtype=np.int64)
     lane_of[order] = np.arange(n)
     lane = lane_of[codes] if R else np.zeros(0, dtype=np.int64)
-    t = np.asarray(t, dtype=np.int64).reshape(-1)
     presence = np.zeros((len(times), n), dtype=bool)
     rows = np.full((len(times), n), -1, dtype=np.int64)
     presence[t, lane] = True
     rows[t, lane] = np.arange(R)
+    # each instrument's timestamps must not go backwards in row order: on the
+    # grid, each lane's long rows must increase with time (an O(cells) check;
+    # the exact error comes from check_per_instrument)
+    if R > 1:
+        later = np.maximum.accumulate(rows, axis=0)
+        if (presence[1:] & (rows[1:] < later[:-1])).any():
+            check_per_instrument(us, codes, long.instruments, long.labels)
     return Grid(presence, rows, t, lane, [uniques[j] for j in order])
 
 

@@ -2,6 +2,7 @@
 //! `lib.rs` wraps the result in `Program`.
 
 use crate::broker::{self, Broker};
+use crate::cs::{Cs, CsOp};
 use crate::kernels::{BarsSince, BinOp, CumExt, CumSum, Ema, ExpStats, FFill, Fixed, IntRollSum, Lag, Overflow,
                      Retick, RollCount, RollExt, RollSum, RollVar, Stateful, TickScale, TimeEma, TimeExt, TimeSum,
                      TimeVar, Timed, UnOp, NAN};
@@ -13,20 +14,21 @@ use crate::stream::run_row;
 /// their node lines all parse the same way. IR 7 (design 0006, §5.1) adds
 /// declaration lines before `inputs`: the signal's name, each input and output
 /// with its name and unit, which inputs are timestamps, and the writer.
-/// IR 6's panel programs (a `lanes` line and `cs_*` ops, design 0004) are
-/// recognised but not run yet: loading one fails with `LoadError::Unsupported`.
+/// IR 6's panel programs (a `lanes 1` line and `cs_*` ops, design 0004) run
+/// on one instrument as a panel of one lane, and on many through the panel
+/// schedules in `panel.rs`.
 pub(crate) const MIN_VERSION: u32 = 1;
 pub(crate) const MAX_VERSION: u32 = 7;
 
 /// The first version with declaration lines (`input`, `output`, `signal`, `writer`, `derived`).
 pub(crate) const DECLS_VERSION: u32 = 7;
 
-/// The cross-sectional ops of IR 6 (design 0004). The Rust engine gets them in phase 3.
+/// The cross-sectional ops of IR 6 (design 0004).
 const CS_OPS: [&str; 8] = ["cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_top", "cs_bottom", "cs_sum"];
 
 /// A parse error: the 1-based line it is on (0 when it is about the whole
 /// text) and a message. `unsupported` names a well-formed feature this engine
-/// does not run yet (a `cs_*` op, or `lanes`).
+/// does not run (none today; kept for features added later).
 #[derive(Debug)]
 pub(crate) struct ParseError {
     pub line: usize,
@@ -36,15 +38,6 @@ pub(crate) struct ParseError {
 
 fn perr(line: usize, message: impl Into<String>) -> ParseError {
     ParseError { line, message: message.into(), unsupported: None }
-}
-
-fn unsupported(line: usize, op: &str) -> ParseError {
-    ParseError {
-        line,
-        message: format!("`{op}` is a cross-sectional (panel) feature that this engine does not run yet; \
-                          use the Python engine"),
-        unsupported: Some(op.to_string()),
-    }
 }
 
 type Res<T> = Result<T, ParseError>;
@@ -67,8 +60,11 @@ pub(crate) enum Op {
     Scan(Box<Scan>),
     /// Output j of the multi-output node at index `i - j`; written by that node.
     Slot(usize),
-    /// The order layer's broker (#14): 12 outputs, like a scan.
+    /// The order layer's broker (#14): 15 outputs, like a scan.
     Broker(Box<Broker>),
+    /// A cross-sectional op (design 0004): one value per lane from every
+    /// present lane's value at the same row.
+    Cs(Cs),
 }
 
 impl Op {
@@ -125,7 +121,9 @@ fn pure_body(ops: &[Op], k: usize) -> Option<Vec<Ins>> {
             Op::Un(u, a) => Ins::Un(u, d, a),
             Op::Bin(b, x, y) => Ins::Bin(b, d, x, y),
             Op::Where(c, x, y) => Ins::Where(d, c, x, y),
-            Op::St(..) | Op::Fixed(..) | Op::Tw(..) | Op::Scan(_) | Op::Slot(_) | Op::Broker(_) => return None,
+            Op::St(..) | Op::Fixed(..) | Op::Tw(..) | Op::Scan(_) | Op::Slot(_) | Op::Broker(_) | Op::Cs(_) => {
+                return None
+            }
         });
     }
     Some(prog)
@@ -150,7 +148,7 @@ impl Scan {
 
     /// The column schedule: `len` ticks, capture m of tick r at `caps[m][r]`,
     /// state variable j written to `outs[j][r]`; `start` is the first tick's row.
-    pub fn run(&mut self, caps: &[&[f64]], outs: &mut [Vec<f64>], len: usize, overflow: &mut Overflow, start: usize) {
+    pub fn run(&mut self, caps: &[&[f64]], outs: &mut [&mut [f64]], len: usize, overflow: &mut Overflow, start: usize) {
         if let Some(prog) = self.pure.take() {
             self.run_pure(&prog, caps, outs, len);
             self.pure = Some(prog);
@@ -170,7 +168,7 @@ impl Scan {
 
     /// `run` for a pure body: the same ticks as `tick`, without the generic
     /// node dispatch or the copies through `buf`.
-    fn run_pure(&mut self, prog: &[Ins], caps: &[&[f64]], outs: &mut [Vec<f64>], len: usize) {
+    fn run_pure(&mut self, prog: &[Ins], caps: &[&[f64]], outs: &mut [&mut [f64]], len: usize) {
         let vals = &mut self.vals[..];
         for (d, op) in self.ops.iter().enumerate() {
             if let Op::Const(c) = *op {
@@ -254,6 +252,8 @@ pub(crate) struct Ir {
     pub outputs: Vec<usize>,
     /// For each node, the last node that reads it (`usize::MAX` for outputs).
     pub last_use: Vec<usize>,
+    /// A panel program (IR 6's `lanes 1` line, design 0004).
+    pub lanes: bool,
 }
 
 fn window(params: &[f64], line: usize) -> Res<usize> {
@@ -308,9 +308,6 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize) -> Res
             check_slots(&ops)?;
             return Ok((ops, idx));
         }
-        if CS_OPS.contains(&head) {
-            return Err(unsupported(ln, head));
-        }
         let nargs = parse_usize(tok.next(), "arg count", ln)?;
         let mut args = Vec::with_capacity(nargs);
         for _ in 0..nargs {
@@ -340,6 +337,13 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize) -> Res
         }
         let params: Vec<f64> = tokens.map(|p| p?.parse().map_err(|_| perr(ln, "bad param")))
             .collect::<Res<_>>()?;
+        if CS_OPS.contains(&head) {
+            if depth > 0 {
+                return Err(perr(ln, format!("`{head}` inside a scan body: a scan steps per lane (W0306)")));
+            }
+            ops.push(make_cs(head, &args, &params, &ops, ln)?);
+            continue;
+        }
         let op = match head {
             "scan" => {
                 let k = params.len();
@@ -386,6 +390,40 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize) -> Res
         }
         ops.push(op);
     }
+}
+
+/// A `cs_*` node: three args `(x, by, among)`, where an empty slot is a
+/// constant NaN, and its parameters: `pct` (0 or 1) for `cs_rank`, `n` for
+/// `cs_top` / `cs_bottom`, `ddof` for `cs_zscore`, none for the others.
+fn make_cs(op: &str, args: &[usize], params: &[f64], ops: &[Op], ln: usize) -> Res<Op> {
+    if args.len() != 3 {
+        return Err(perr(ln, format!("`{op}` takes 3 args (x, by, among), got {}", args.len())));
+    }
+    let slot = |a: usize| -> Option<usize> { (!matches!(ops[a], Op::Const(c) if c.is_nan())).then_some(a) };
+    let whole = |min: f64| -> Res<usize> {
+        match params {
+            [p] if *p >= min && p.fract() == 0.0 && *p < 1e9 => Ok(*p as usize),
+            _ => Err(perr(ln, format!("`{op}` takes one whole-number parameter of at least {min}"))),
+        }
+    };
+    let none = || -> Res<()> {
+        if params.is_empty() { Ok(()) } else { Err(perr(ln, format!("`{op}` takes no parameters"))) }
+    };
+    let cs_op = match op {
+        "cs_rank" => match params {
+            [p] if *p == 0.0 || *p == 1.0 => CsOp::Rank { pct: *p == 1.0 },
+            _ => return Err(perr(ln, "`cs_rank` takes one parameter, `pct` (0 or 1)")),
+        },
+        "cs_mean" => none().map(|()| CsOp::Mean)?,
+        "cs_demean" => none().map(|()| CsOp::Demean)?,
+        "cs_count" => none().map(|()| CsOp::Count)?,
+        "cs_sum" => none().map(|()| CsOp::Sum)?,
+        "cs_zscore" => CsOp::Zscore { ddof: whole(0.0)? },
+        "cs_top" => CsOp::Top(whole(1.0)?),
+        "cs_bottom" => CsOp::Bottom(whole(1.0)?),
+        other => return Err(perr(ln, format!("unknown op `{other}`"))),
+    };
+    Ok(Op::Cs(Cs { op: cs_op, x: args[0], by: slot(args[1]), among: slot(args[2]), args: [args[0], args[1], args[2]] }))
 }
 
 /// An integer IR parameter: `Ok` if it fits in an `i64`, `Err(negative)` if
@@ -778,8 +816,8 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
     if let Some((ln, l)) = lines.next() {
         return Err(perr(ln + 1, format!("unexpected line after the output line: {:?}", l.trim())));
     }
-    if let Some(line) = lanes_line {
-        return Err(unsupported(line, "lanes"));
+    if lanes_line.is_none() && ops.iter().any(|op| matches!(op, Op::Cs(_))) {
+        return Err(perr(0, "a program with `cs_*` ops needs a `lanes 1` line after `inputs` (IR 6 or later)"));
     }
     let mut last_use = vec![0usize; ops.len()];
     for (i, op) in ops.iter().enumerate() {
@@ -790,7 +828,7 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
     for &o in &outputs {
         last_use[o] = usize::MAX;
     }
-    Ok(Ir { version, decls: None, fingerprint: 0, n_inputs, ops, outputs, last_use })
+    Ok(Ir { version, decls: None, fingerprint: 0, n_inputs, ops, outputs, last_use, lanes: lanes_line.is_some() })
 }
 
 pub(crate) fn args_of(op: &Op) -> Vec<usize> {
@@ -802,6 +840,7 @@ pub(crate) fn args_of(op: &Op) -> Vec<usize> {
         Op::Where(c, a, b) => vec![*c, *a, *b],
         Op::Scan(s) => s.caps.clone(),
         Op::Broker(b) => b.args.to_vec(),
+        Op::Cs(c) => c.args.to_vec(),
     }
 }
 
@@ -820,31 +859,38 @@ mod tests {
     }
 
     #[test]
-    fn panel_programs_are_refused_by_name() {
+    fn panel_programs_parse_and_check_their_cs_nodes() {
         let cs = "weir-ir 6\ninputs 1\nlanes 1\nnodes 4\ninput 0 1 0.0\nconst 0 1 nan\nconst 0 1 nan\n\
                   cs_rank 3 0 1 2 1 0.0\noutput 3\n";
-        match parse(cs) {
+        let ir = parse(cs).ok().expect("a cs op parses");
+        assert!(ir.lanes);
+        // a `lanes` line with no cs op is a panel program too; IR 6 without one is not
+        assert!(parse("weir-ir 6\ninputs 1\nlanes 1\nnodes 1\ninput 0 1 0.0\noutput 0\n").ok().expect("lanes").lanes);
+        assert!(!parse("weir-ir 6\ninputs 1\nnodes 1\ninput 0 1 0.0\noutput 0\n").ok().expect("plain").lanes);
+        let bad = |text: &str, needle: &str| match parse(text) {
             Err(ParseOutcome::Parse(e)) => {
-                assert_eq!((e.line, e.unsupported.as_deref()), (8, Some("cs_rank")), "{}", e.message)
+                assert!(e.unsupported.is_none() && e.message.contains(needle), "{text}: {}", e.message)
             }
-            _ => panic!("a cs op was accepted"),
+            _ => panic!("{text} was accepted"),
+        };
+        bad("weir-ir 6\ninputs 1\nlanes 2\nnodes 1\ninput 0 1 0.0\noutput 0\n", "expected `lanes 1`");
+        bad("weir-ir 5\ninputs 1\nlanes 1\nnodes 1\ninput 0 1 0.0\noutput 0\n", "no `nodes` line");
+        let node = |line: &str| format!("weir-ir 6\ninputs 1\nlanes 1\nnodes 2\ninput 0 1 0.0\n{line}\noutput 1\n");
+        bad(&node("cs_rank 1 0 1 0.0"), "takes 3 args");
+        bad(&node("cs_rank 3 0 0 0 1 0.5"), "`pct` (0 or 1)");
+        bad(&node("cs_rank 3 0 0 0 0"), "`pct` (0 or 1)");
+        bad(&node("cs_top 3 0 0 0 1 0.0"), "at least 1");
+        bad(&node("cs_bottom 3 0 0 0 1 1.5"), "whole-number");
+        bad(&node("cs_zscore 3 0 0 0 0"), "whole-number");
+        bad(&node("cs_mean 3 0 0 0 1 1.0"), "takes no parameters");
+        bad(&node("cs_sum 3 0 0 9 0"), "not defined before use");
+        for op in ["cs_mean", "cs_demean", "cs_count", "cs_sum"] {
+            assert!(parse(&node(&format!("{op} 3 0 0 0 0"))).is_ok(), "{op}");
         }
-        // a `lanes` line with no cs op is still a panel program
-        let lanes = "weir-ir 6\ninputs 1\nlanes 1\nnodes 1\ninput 0 1 0.0\noutput 0\n";
-        match parse(lanes) {
-            Err(ParseOutcome::Parse(e)) => assert_eq!((e.line, e.unsupported.as_deref()), (3, Some("lanes"))),
-            _ => panic!("lanes was accepted"),
-        }
-        // malformed or misplaced `lanes` lines are ordinary parse errors
-        for bad in ["weir-ir 6\ninputs 1\nlanes 2\nnodes 1\ninput 0 1 0.0\noutput 0\n",
-                    "weir-ir 5\ninputs 1\nlanes 1\nnodes 1\ninput 0 1 0.0\noutput 0\n"] {
-            match parse(bad) {
-                Err(ParseOutcome::Parse(e)) => assert!(e.unsupported.is_none(), "{bad}"),
-                _ => panic!("{bad} was accepted"),
-            }
-        }
-        // IR 6 without lanes is an ordinary program
-        assert!(parse("weir-ir 6\ninputs 1\nnodes 1\ninput 0 1 0.0\noutput 0\n").is_ok());
+        // cs ops need the `lanes` line, and can't be inside a scan body (W0306)
+        bad("weir-ir 6\ninputs 1\nnodes 2\ninput 0 1 0.0\ncs_sum 3 0 0 0 0\noutput 1\n", "`lanes 1` line");
+        bad("weir-ir 6\ninputs 1\nlanes 1\nnodes 2\ninput 0 1 0.0\nscan 1 0 1 0.0\n{\ninput 0 1 0.0\n\
+             input 0 1 1.0\ncs_sum 3 1 1 1 0\nyield 1 2\n}\noutput 1\n", "inside a scan body");
     }
 
     #[test]

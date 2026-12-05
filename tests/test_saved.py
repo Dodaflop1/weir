@@ -30,8 +30,8 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "python"))
 
 import weir  # noqa: E402
-from weir import (Bool, Category, Orders, Price, Ratio, Time, WeirError, cs_demean, ema, hour, lag,  # noqa: E402
-                  minutes, rolling_mean, rolling_std, session_open, signal, strategy, units)
+from weir import (Bool, Category, Orders, Price, Ratio, Time, WeirError, cs_demean, cs_rank, cs_zscore,  # noqa: E402
+                  ema, hour, lag, minutes, panel, rolling_mean, rolling_std, session_open, signal, strategy, units)
 from weir.compiler import SAVED_IR_VERSION, CS_OPS  # noqa: E402
 
 from test_guarantees import (N_PROGRAMS, TRANSCENDENTAL, gen_num, random_data, random_signal,  # noqa: E402
@@ -90,6 +90,36 @@ def run(program_path, arrays=None, *flags, check=True):
     bits = np.array([[int(h, 16) for h in r] for r in rows], dtype=np.uint64)
     T = len(arrays[0]) if arrays else 0
     return bits.view(np.float64).reshape(T, -1).T if T else np.empty((0, 0))
+
+
+def write_panel(path, presence, grids) -> None:
+    """The `weirpanl` format `weir-run --panel` reads: magic, column, lane and
+    row counts, the presence mask, then each input, all lane-major."""
+    T, N = presence.shape
+    with open(path, "wb") as f:
+        f.write(b"weirpanl" + struct.pack("<QQQ", len(grids), N, T))
+        f.write(np.ascontiguousarray(presence.T, dtype="<f8").tobytes())
+        for g in grids:
+            f.write(np.ascontiguousarray(np.asarray(g, dtype=np.float64).T, dtype="<f8").tobytes())
+
+
+def run_panel(program_path, k, presence, grids, *flags):
+    """weir-run --panel's output as a (k, T, N) array, NaN where absent."""
+    data = program_path + ".panel"
+    write_panel(data, presence, grids)
+    res = subprocess.run([weir_run_path(), "--panel", *flags, program_path, data], capture_output=True, text=True)
+    if res.returncode != 0:
+        raise AssertionError(f"weir-run failed ({res.returncode}): {res.stderr}")
+    lines = [ln.split() for ln in res.stdout.splitlines()]
+    T, N = presence.shape
+    out = np.full((k, T, N), np.nan)
+    seen = np.zeros((T, N), dtype=bool)
+    for ln in lines:
+        r, lane = int(ln[0]), int(ln[1])
+        out[:, r, lane] = np.array([int(h, 16) for h in ln[2:]], dtype=np.uint64).view(np.float64)
+        seen[r, lane] = True
+    assert (seen == presence).all(), "weir-run --panel must print exactly the present cells"
+    return out
 
 
 def random_time_signal(seed):
@@ -215,6 +245,62 @@ class Parity(_Saved):
         self.check(sig, {"a": a, "b": b, "c": c}, ir_text=True)
 
 
+class PanelParity(_Saved):
+    """Panel programs (design 0004, phase 3) saved in Python, run by weir-run
+    on a panel through `PanelStream` and `Program::backtest_panel`: the same
+    bits as Python's panel backtest on each engine."""
+
+    def check(self, sig, df):
+        long = panel.from_long(df, {})
+        g = panel.grid(long)
+        arrays = []
+        for name, ty in sig.inputs:
+            if ty.is_time:
+                arrays.append(long.us)
+            elif ty.tick is not None:
+                arrays.append(weir.ticks.tick_counts(np.asarray(long.src[name], dtype=float), ty.tick, name))
+            else:
+                arrays.append(np.asarray(long.src[name], dtype=float))
+        grids = [panel.lay_out(g, a) for a in arrays]
+        path = self.save(sig)
+        k = len(sig.ir.outputs)
+        live = run_panel(path, k, g.presence, grids)
+        batch = run_panel(path, k, g.presence, grids, "--backtest")
+        self.assertTrue(same(live, batch), sig.name)
+        transcendental = any(n.op in TRANSCENDENTAL for n in sig.ir.walk())
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            for engine in [None] + ([weir.engine_rust] if HAS_RUST else []):
+                if engine is None and transcendental:
+                    continue  # libm's log / exp / pow may differ from Python's by an ulp
+                ref = sig._program(engine).batch_panel(grids, g.presence, g.rows)
+                with self.subTest(program=sig.name, engine=getattr(engine, "__name__", "python")):
+                    self.assertTrue(same(live, ref), f"\n{sig.explain()}")
+
+    def test_random_panel_programs(self):
+        from test_cross_section import program_panel, random_panel_signal
+        for seed in range(max(4, N_PROGRAMS // 8)):
+            self.check(random_panel_signal(seed), program_panel(seed))
+
+    def test_ticked_and_timed_panel_program(self):
+        from test_panel import random_panel
+        tick = Price(tick="0.25")
+
+        @signal
+        def mom(close: tick, t: Time, sector: Category):
+            chg = close - lag(close, 1)
+            return {"z": cs_zscore(chg, by=sector), "rank": cs_rank(close),
+                    "smooth": rolling_mean(cs_zscore(chg), "3min", t=t)}
+
+        df = random_panel(11, tick=0.25).rename(columns={"a": "close"})
+        df["sector"] = np.random.default_rng(0).integers(0, 3, len(df)).astype(float)
+        self.check(mom, df[["close", "sector"]])
+        text = mom.saved_ir()
+        self.assertIn("\ninputs 3\nlanes 1\nnodes ", text)
+        self.assertIn("\ninput 2 sector Category\n", text)
+        self.assertIn("input 2 sector Category", describe(self.save(mom)))
+
+
 def describe(path) -> list[str]:
     res = subprocess.run([weir_run_path(), "--describe", path], capture_output=True, text=True, check=True)
     return res.stdout.splitlines()
@@ -333,22 +419,24 @@ class Refusals(unittest.TestCase):
 
         self.assertIn("`session_open` / `session_close`", str(self.refused(opening, "W0501")))
         self.assertIn("calendar fields", weir.explain_error("W0501"))
-        self.assertIn("phase 3 of design 0004", weir.explain_error("W0502"))
+        self.assertIn("No longer raised", weir.explain_error("W0502"))
 
-    def test_panel_programs_are_refused(self):
+    def test_panel_programs_save(self):
+        """Phase 3 of design 0004: no more W0502."""
         @signal
         def demeaned(x: Ratio) -> Ratio:
             return cs_demean(x)
-
-        err = self.refused(demeaned, "W0502")
-        self.assertIn("`cs_demean`", str(err))
-        self.assertTrue(any(n.op in CS_OPS for n in demeaned.ir.walk()))
 
         @signal
         def by_sector(x: Ratio, sector: Category) -> Ratio:
             return cs_demean(x, by=sector)
 
-        self.refused(by_sector, "W0502")
+        self.assertTrue(any(n.op in CS_OPS for n in demeaned.ir.walk()))
+        for sig in (demeaned, by_sector):
+            text = sig.saved_ir()
+            self.assertTrue(text.startswith(f"weir-ir {SAVED_IR_VERSION}\n"))
+            self.assertIn("\nlanes 1\n", text)
+            self.assertIn("\ncs_demean 3 ", text)
 
     def test_ordinary_signals_and_strategies_save(self):
         @signal
