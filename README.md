@@ -19,6 +19,8 @@ live.update(close=101.25, vol=300)
 
 Weir is a small compiled language for streaming time-series signals. It is embedded in Python, so you write ordinary Python and need no new syntax, and it runs on a Rust engine bundled in the wheel.
 
+**New to Weir?** Start with [docs/getting-started.md](docs/getting-started.md): a 15-minute guide from `pip install weir-signals` to a backtested strategy.
+
 ## See it in 30 seconds
 
 `python examples/demo.py` reproduces everything below in about a second, using seeded synthetic data.
