@@ -101,7 +101,7 @@ PERIODS, FREQ = 365, "D"    # Sharpe from daily equity, 365 days a year, as in c
 BARS_PER_YEAR = 365 * 96    # 15-minute bars
 BTC = "BTCUSDT"
 GROUPS = 4                  # the panel runs in 4 groups of coins, each with every sleeve (memory: see Split)
-WORKERS = 1             # one process: a run needs ~3 GB per group and the account ~12 GB; forked workers thrash
+WORKERS = 2             # random-entry control in two forked processes (peak ~15 GB with the account; ~35 min per 300 runs)
 # The audit's BTC run: Binance BTCUSDT 15m, December 2024 to October 2026 (../tradingview-strategies/results.txt)
 AUDIT_WINDOW = ("2024-12-01", "2026-11-01")
 AUDIT = {"atr": {"sharpe": -1.41, "return_pct": -7.4, "trades": 257},

@@ -91,10 +91,10 @@ The full output is in [results.txt](results.txt), from a run on 5 December 2026.
 
 | Strategy | Costs | Sharpe (95% CI) | Return (per year) | Max DD | Avg exposure | Return on deployed | Halves | Beats random |
 |---|---|---|---:|---:|---:|---:|---|---:|
-| ATR Trend + MA | 0.04% | **−0.74** (−1.49 to +0.01) | −1.3% (−0.2%) | −1.3% | 0.5% | −39.4%/yr | −0.58 / −0.93 | CTL_ATR |
+| ATR Trend + MA | 0.04% | **−0.74** (−1.49 to +0.01) | −1.3% (−0.2%) | −1.3% | 0.5% | −39.4%/yr | −0.58 / −0.93 | 25% |
 | | 0.1% | −1.25 (−2.00 to −0.50) | −2.2% (−0.3%) | −2.2% | 0.5% | −67.1%/yr | −1.06 / −1.48 | |
 | | none | −0.40 (−1.15 to +0.35) | −0.7% (−0.1%) | −1.0% | 0.5% | −21.0%/yr | −0.26 / −0.56 | |
-| UT Bot, long-only | none | **−0.07** (−0.82 to +0.68) | −5.3% (−0.8%) | −14.5% | 8.5% | −9.5%/yr | −0.43 / +0.18 | CTL_UT |
+| UT Bot, long-only | none | **−0.07** (−0.82 to +0.68) | −5.3% (−0.8%) | −14.5% | 8.5% | −9.5%/yr | −0.43 / +0.18 | 90% |
 | | 0.1% | −7.84 (−8.62 to −7.06) | −65.3% (−14.3%) | −65.3% | 1.4% | see below | −7.23 / −8.43 | |
 | Buy-and-hold BTC | | **+0.89** (+0.14 to +1.64) | +980% (+41.7%) | −77% | 100% | | +0.91 / +0.90 | |
 
@@ -120,7 +120,9 @@ The full output is in [results.txt](results.txt), from a run on 5 December 2026.
 - **The typical coin loses.**
   - With UT Bot, three quarters of coins have a negative Sharpe and the median coin loses 29% before costs.
   - The account does better than the median coin because a few coins carry it: ETH (+2,578%), RUNE (+881%), TRX (+593%), BNB (+468%).
-- **Timing adds nothing significant.** RANDOM_SUMMARY
+- **Timing adds nothing significant.**
+  - ATR Trend's entries beat only 25% of 300 random-entry runs. Random entries with its exits have a median Sharpe of −0.46 (middle 90%: −1.16 to +0.18), so its −0.74 is ordinary.
+  - UT Bot's entries beat 90% of random runs, short of the 95% needed for significance. Random entries with its exits have a median Sharpe of −0.30 (middle 90%: −0.61 to −0.01), so its entries do help a little. But they still don't make the account positive.
 - **Costs decide UT Bot.**
   - At 2,200 round trips per coin per year, 0.1% per side is about 440% of a sleeve a year in fees.
   - The account ends 65% down, with a Sharpe of −7.84.
@@ -206,7 +208,7 @@ python scripts/build_engine.py                  # the Rust engine (from the repo
 cd case-studies/crypto-intraday
 python ../crypto-momentum/fetch_data.py         # the daily panel for the ranking: ~26,000 small files, about an hour
 python fetch_data.py                            # membership and 2,649 monthly 15m files (350 MB), about 8 minutes
-python study.py                                 # about RUNTIME (most of it the two 300-run controls); writes results.txt
+python study.py                                 # about 75 minutes (most of it the two 300-run controls); writes results.txt
 ```
 
 The tests run on synthetic data and need no download (`python -m pytest tests/test_crypto_intraday.py`). They check that:
