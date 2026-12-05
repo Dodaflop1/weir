@@ -1287,9 +1287,27 @@ def make_multi(node, overflow=None):
 #   market-on-close flag, optional exact tick numerator and denominator.
 # Args: open, high, low, close, entry, exit, stop, target, limit price,
 #   exit on close, break-even trigger.
+# A broker that can have two exits in one bar (design 0016: "reverse" with a
+# market-on-close argument) has three more outputs, the second exit slot.
 BROKER_OUTPUTS = ("position", "avg_price", "cash", "equity", "entry_price", "exit_price", "exit_reason",
-                  "trade_pnl", "next_entry", "next_exit", "stop", "target", "entry_qty", "entry_limit", "on_close")
+                  "trade_pnl", "next_entry", "next_exit", "stop", "target", "entry_qty", "entry_limit", "on_close",
+                  "exit2_price", "exit2_reason", "exit2_pnl")
+ONE_EXIT_OUTPUTS, TWO_EXIT_OUTPUTS = 15, 18
 STOP, TARGET, EXIT, REVERSE, CLOSE = 1.0, 2.0, 3.0, 4.0, 5.0  # exit_reason codes
+REVERSING_LIMIT = ("a reversing limit entry is not supported: use when_in_position=\"ignore\", or a market entry "
+                   "(design 0016, §3.4)")
+
+
+def broker_two_exits(params) -> bool:
+    """Whether a broker with these params can have two exits in one bar (design
+    0016, D3): the "reverse" policy (param 0) with a market-on-close argument
+    (param 14: ``exit_on_close=`` given, or sleeves, whose ``_delist`` is ORed in)."""
+    return float(params[0]) == 1.0 and float(params[14]) != 0.0
+
+
+def broker_outputs(params) -> int:
+    """The broker's output count: 18 with two exit slots, else 15."""
+    return TWO_EXIT_OUTPUTS if broker_two_exits(params) else ONE_EXIT_OUTPUTS
 
 
 def tv_exit_fill(side, o, h, l, stop, target, ticked=False):
@@ -1338,8 +1356,16 @@ class Broker:
     or a new entry request replaces it. It is placed even while in a position
     (where a market entry request is ignored), and can fill only while flat,
     from the bar after the position closes: TradingView keeps an entry order
-    that the pyramiding limit blocks. Limit entries and market-on-close need
-    the "ignore" policy, so a bar has at most one entry and one exit.
+    that the pyramiding limit blocks. Limit entries need the "ignore" policy.
+
+    A bar has at most one entry and two exits (design 0016): only a reversal
+    at the open followed by a market-on-close of the new position at the close
+    exits twice. The first exit of a bar goes in ``exit_price``,
+    ``exit_reason``, ``trade_pnl`` (slot 1), a second in ``exit2_price``,
+    ``exit2_reason``, ``exit2_pnl`` (slot 2), chosen by a per-step exit
+    counter. Only a broker with the "reverse" policy and a market-on-close
+    argument can exit twice; it has those three extra outputs (18), every other
+    broker 15.
 
     The break-even trigger: once a bar trades beyond it (the low below it for a
     long, the high above it for a short; checked at each close from the fill
@@ -1357,8 +1383,10 @@ class Broker:
          self.moc) = params[:15]
         self.tick = params[15:]
         self.overflow = overflow
-        if self.policy != 0.0 and (self.entry_type != 0.0 or self.moc != 0.0):
-            raise ValueError("limit entries and market-on-close need the 'ignore' policy")
+        if self.policy != 0.0 and self.entry_type != 0.0:
+            raise ValueError(REVERSING_LIMIT)
+        self.n_out = broker_outputs(params)
+        self.exits = 0           # exits filled in the current step (0, 1 or 2): picks the slot
         self.cash = capital
         self.qty = 0.0
         self.avg = NAN
@@ -1461,7 +1489,9 @@ class Broker:
         gross = self._money_move(self.qty, px)
         pnl = gross - self._comm(self.qty, px)
         self.cash = self.cash + pnl
-        out[5], out[6], out[7] = px, reason, pnl - self.entry_comm
+        slot = 5 if self.exits == 0 else 15  # the first empty slot (design 0016, §3.1)
+        out[slot], out[slot + 1], out[slot + 2] = px, reason, pnl - self.entry_comm
+        self.exits += 1
         self.qty, self.avg, self.entry_comm = 0.0, NAN, 0.0
         self.stop = self.target = NAN
         self.pinned = False
@@ -1471,6 +1501,9 @@ class Broker:
         o, h, l, c, entry, exit_, stop_in, target_in, limit_in, on_close, be_in = args
         out = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target,
                NAN, self.pend_limit, 0.0]
+        if self.n_out == TWO_EXIT_OUTPUTS:
+            out += [NAN, 0.0, NAN]
+        self.exits = 0
         if _isnan(o) or _isnan(h) or _isnan(l) or _isnan(c):
             out[9] = 1.0 if self.pend_exit else 0.0
             return out
