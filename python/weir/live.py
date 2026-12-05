@@ -362,6 +362,52 @@ class LivePanel:
         """Fixed-point results that overflowed so far."""
         return int(getattr(self._stream, "overflowed", 0))
 
+    # --- restarts (design 0006, D7) ---------------------------------------------
+    def state_bytes(self) -> bytes:
+        """Every lane's state as bytes: a panel snapshot, the same from either
+        engine and from Rust's ``PanelStream::snapshot``, which Rust's
+        ``PanelStream::restore`` reads. :func:`weir.load_state` restores it,
+        given the lane order (:attr:`instruments`): the snapshot numbers lanes,
+        it doesn't name them, so keep ``instruments`` with the bytes.
+
+        Not in the snapshot: the ``log`` (a restored panel's log starts empty),
+        and an :class:`Assembler`'s open timestamp and late ticks. Rows still
+        in an Assembler haven't reached the engine: they are input, not
+        state, and its deadline runs on this process's clock. ``flush()`` the
+        Assembler before saving, or send those ticks again after restoring."""
+        return self._stream.snapshot()
+
+    def save_state(self, file) -> None:
+        """Write :meth:`state_bytes` to ``file`` (a path, written atomically, or a binary file object)."""
+        write_state(file, self.state_bytes())
+
+    def _restored(self, instruments, t) -> None:
+        """Take over a restored stream's lanes (``load_state``): ``instruments``
+        names them in lane order; ``t``, if given, is the last cross-section's timestamp."""
+        lanes = self._stream.lanes
+        instruments = [] if instruments is None else list(instruments)
+        if len(instruments) != lanes:
+            raise ValueError(f"the snapshot has {lanes} lanes, but {len(instruments)} instruments were given to "
+                             "name them: pass `instruments=` the saved panel's `instruments`, in lane order")
+        for inst in instruments:
+            self._check_name(inst)
+        if len(set(instruments)) != len(instruments):
+            raise ValueError("an instrument appears twice in `instruments`")
+        ever = self._ever
+        self._ever = ever | set(instruments)
+        try:
+            self._check_sleeves()
+        except ValueError:
+            self._ever = ever
+            raise
+        self._lanes = instruments
+        self._lane = {inst: j for j, inst in enumerate(instruments)}
+        self._ticks = int(self._stream.ticks)
+        if t is not None:
+            self._last_us, self._last_t = _us(t, "t"), t
+        if hasattr(self._stream, "reserve_lanes"):
+            self._stream.reserve_lanes(max(lanes, len(self._universe)))
+
     def assembler(self, expect="universe", deadline=None, *, clock=None, on_late=None) -> "Assembler":
         """Per-instrument ticks in, closed cross-sections out (D6); see :class:`Assembler`."""
         return Assembler(self, expect=expect, deadline=deadline, clock=clock, on_late=on_late)
@@ -649,3 +695,69 @@ class Assembler:
 def _warning():
     from .diagnostics import WeirWarning
     return WeirWarning
+
+
+# --- restarts (design 0006, D7) ------------------------------------------------------
+def write_state(file, data: bytes) -> None:
+    """Write a snapshot to a binary file object, or to a path through a
+    temporary file and a rename, so a crash never leaves half a snapshot."""
+    if hasattr(file, "write"):
+        file.write(data)
+        return
+    import os
+    path = os.fspath(file)
+    tmp = f"{path}.tmp{os.getpid()}"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def _read_state(state) -> bytes:
+    if isinstance(state, (bytes, bytearray, memoryview)):
+        return bytes(state)
+    if hasattr(state, "read"):
+        return bytes(state.read())
+    with open(state, "rb") as f:
+        return f.read()
+
+
+def load_state(signal, state, *, universe=None, instruments=None, t=None, engine: str | None = None):
+    """A live signal or strategy restored from a snapshot (design 0006, D7):
+    the counterpart of ``live.save_state(...)``. It continues bit for bit as
+    the live object that saved the state would have, without replaying history.
+
+    ``state`` is the snapshot: bytes (``live.state_bytes()``), a path or a
+    binary file object. It may come from either engine, or from Rust's
+    ``Stream::snapshot`` on the program ``signal.save()`` wrote. ``engine``
+    picks the engine that runs on, as for ``signal.live()``.
+
+    A live panel's state (from ``signal.live(universe=...)``) needs
+    ``universe=``, as ``live`` does, and ``instruments=``: the saved panel's
+    ``instruments``, which name its lanes in order (a snapshot numbers lanes,
+    it doesn't name them). ``t``, if given, is the timestamp of the last
+    cross-section before the snapshot: later updates must come after it.
+
+    Raises a :class:`weir.snapshot.SnapshotError` (and builds nothing) for a
+    snapshot of another program, including the same signal with another
+    parameter (``WrongProgramError``), of the other kind of stream
+    (``WrongKindError``), of a format version this Weir doesn't read
+    (``UnsupportedVersionError``), changed or damaged bytes
+    (``CorruptSnapshotError``) and cut-short bytes (``TruncatedSnapshotError``)."""
+    from .compiler import _engine
+    data = _read_state(state)
+    program = signal._program(_engine(engine, signal.ir))
+    if universe is None:
+        if instruments is not None or t is not None:
+            raise TypeError("`instruments=` and `t=` are for a live panel's state: pass `universe=` too")
+        live = signal.live(engine=engine)
+        live._stream = program.restore(data)
+        live._row = int(live._stream.ticks)
+        return live
+    live = signal.live(universe=universe, engine=engine)
+    live._stream = program.restore_panel(data)
+    live._restored(instruments, t)
+    return live

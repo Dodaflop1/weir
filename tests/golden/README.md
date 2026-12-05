@@ -48,3 +48,12 @@ was added.
 a change makes one fail, the change alters the output of a saved program,
 which needs a new op name or a higher minimum IR version instead (0006, D2).
 Add new files for new ops or versions.
+
+`snapshots/` pins the snapshot format (design 0006, D7) across languages:
+`golden_state.weir-ir` (saved by `signal.save()`), `golden_state.ticks` (its
+input and output bits, tick by tick, with a `snapshot` line where the snapshot
+was taken) and `golden_state.weir-state`, the snapshot Python's reference
+engine wrote there (the Rust engine wrote the same bytes). The Rust test
+`a_snapshot_written_by_python_restores_and_continues` (`engine/tests/snapshot.rs`)
+and `tests/test_snapshots.py` restore it and require the recorded bits after
+it, and that the same ticks still give the same bytes.
