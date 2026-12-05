@@ -26,10 +26,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Enable auto-merge (merge commit)
+        # GitHub refuses auto-merge for a PR it could merge right now ("is in
+        # clean status" / "is in unstable status": every required check has
+        # already passed). That isn't a failure: the PR is simply ready for a
+        # manual merge, so say so instead of failing the run.
         run: |
-          gh api graphql \
-            -f query='mutation($id: ID!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: MERGE}) { clientMutationId } }' \
-            -f id="$PR_ID"
+          if out=$(gh api graphql \
+                -f query='mutation($id: ID!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: MERGE}) { clientMutationId } }' \
+                -f id="$PR_ID" 2>&1); then
+            echo "auto-merge enabled"
+          elif echo "$out" | grep -qE 'is in (clean|unstable) status'; then
+            echo "::notice::not enabled: the required checks have already passed, so the PR can be merged now"
+          else
+            echo "$out"; exit 1
+          fi
         env:
           GH_TOKEN: ${{ github.token }}
           PR_ID: ${{ github.event.pull_request.node_id }}
