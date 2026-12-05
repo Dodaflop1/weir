@@ -1,6 +1,6 @@
 # Design: two exits in one bar (reversals with sleeves and with market-on-close)
 
-Status: **proposed** (LUC-51). Nothing here is implemented yet. It lifts the refusals in [0014](0014-order-layer.md) (phase 5 notes: limit entries and market-on-close need `when_in_position="ignore"`) and [0004 §10](0004-cross-sectional.md) (`when_in_position="reverse"` is refused with sleeves, W0405).
+Status: **approved** (LUC-51, 5 December 2026), D1–D10 as proposed. Nothing here is implemented yet. D9's fix is already in the portfolio broker's phase 1 (LUC-44: a delisting close has its own `delist_*` columns, and a delisting lane gets no target at that close's rebalance). It lifts the refusals in [0014](0014-order-layer.md) (phase 5 notes: limit entries and market-on-close need `when_in_position="ignore"`) and [0004 §10](0004-cross-sectional.md) (`when_in_position="reverse"` is refused with sleeves, W0405).
 
 ## 1. Problem
 
