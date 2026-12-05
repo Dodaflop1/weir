@@ -583,8 +583,8 @@ class Signal:
     # --- execution --------------------------------------------------------------
     def _columns(self, data, cols) -> tuple[list[np.ndarray], object]:
         if panel.kind(data, cols) is not None:
-            raise TypeError(f"`{self.name}`: panel input (several instruments) is only supported by "
-                            "`Signal.backtest` so far; live panels and strategies on panels are not available yet")
+            raise TypeError(f"`{self.name}`: panel input (several instruments) goes to `backtest(panel)`, or "
+                            "to a live panel: `live(universe=[...])` and its `warmup(panel)`")
         index = None
         src = {}
         if data is not None:
@@ -750,9 +750,19 @@ class Signal:
         import pandas as pd
         return pd.DataFrame(dict(zip(self.output_names, out)), index=index)
 
-    def live(self, *, engine: str | None = None) -> "LiveSignal":
-        """A streaming instance: call ``.update(...)`` once per tick, O(1) work per call."""
-        return LiveSignal(self, self._program(_engine(engine, self.ir)).stream())
+    def live(self, *, universe=None, engine: str | None = None):
+        """A streaming instance: call ``.update(...)`` once per tick, O(1) work per call.
+
+        With ``universe=[...]``, a live panel on many instruments (design
+        0004, D6): ``update(t, {instrument: row})`` takes one cross-section,
+        ``add`` lists an instrument, ``log`` records what each cross-section
+        contained, and ``assembler(...)`` takes per-instrument ticks. See
+        :class:`weir.live.LivePanel`."""
+        program = self._program(_engine(engine, self.ir))
+        if universe is not None:
+            from .live import LivePanel
+            return LivePanel(self, program.panel_stream(), universe)
+        return LiveSignal(self, program.stream())
 
     # --- saving: a file for Rust's `Program::load` (design 0006) ------------
     def saved_ir(self) -> str:
