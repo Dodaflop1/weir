@@ -34,7 +34,7 @@ from .portfolio import Portfolio, PortfolioResult, Weights, portfolio
 from .ticks import round_to_tick
 from .units import Bool, Category, Duration, Notional, Price, Ratio, Time, Volume
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 
 def engine() -> str:
