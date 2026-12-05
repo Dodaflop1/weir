@@ -747,6 +747,216 @@ class TimeEma:
 TIME_OPS = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax", "tema"}
 
 
+# --- higher timeframes (design 0018) --------------------------------------------
+# A `tf` node's params: kind, mode (0 completed, 1 so far), period and origin
+# in us, the base bar length in us, and a calendar table id (-1: none; tables
+# come with phase 2). Its args: (x, t).
+TF_FIRST, TF_LAST, TF_MAX, TF_MIN, TF_SUM, TF_COUNT, TF_CLOSED, TF_FRESH, TF_START, TF_END, TF_DATE = range(11)
+DAY_US = 86_400_000_000.0
+
+
+def tf_bucket(t, period, origin):
+    """The fixed-period bucket ``[start, end)`` containing ``t``: ``fmod`` is exact
+    in IEEE 754, so are the subtraction and the addition (whole µs below 2^53);
+    a division could round across a boundary (design 0018, §3.2)."""
+    r = math.fmod(t - origin, period)
+    if r < 0.0:
+        r += period  # times before the origin
+    start = t - r
+    return start, start + period
+
+
+def tf_date(start):
+    """Days since 1970-01-01 (UTC) of the instant ``start``, exactly."""
+    r = math.fmod(start, DAY_US)
+    if r < 0.0:
+        r += DAY_US
+    return (start - r) / DAY_US
+
+
+class Tf:
+    """One accessor of a higher timeframe, stepped once per base row (§3.3).
+
+    Each row ``t``: (1) find its bucket; on the stream's first row, the bucket
+    counts only if ``t`` is its start (D5: a day seen from 13:00 has the wrong
+    high); (2) finish an open bucket whose end ``t`` has reached (its last bar
+    never came), before this row counts; (3) open the row's bucket if none is
+    open; (4) accumulate the value, skipping NaN; (5) the clock rule: finish
+    the bucket if ``t + bar >= end``; (6) output.
+
+    Finishing a counted bucket makes its value the completed one (NaN if it
+    holds no value; ``count`` is 0), with its bounds and date, and marks the
+    row ``closed``. A completed accessor outputs the last completed value (NaN
+    before the first); a ``so_far`` accessor the accumulator of the row's own
+    bucket, including the row (NaN in the partial first bucket). Fixed-size
+    state, O(1) per row."""
+
+    def __init__(self, params):
+        kind, mode, period, origin, bar = params[:5]
+        self.kind = int(kind)
+        self.so_far = mode != 0.0
+        self.period, self.origin, self.bar = period, origin, bar
+        self.started = False
+        self.counting = True   # False while in the partial first bucket
+        self.open = False
+        self.start = NAN
+        self.end = NAN
+        self._reset()
+        self.done = NAN        # the last completed bucket: value, bounds and date
+        self.done_start = NAN
+        self.done_end = NAN
+        self.done_date = NAN
+        self.closed = False
+
+    def _reset(self):
+        self.n = 0
+        self.first = NAN
+        self.last = NAN
+        self.hi = NAN
+        self.lo = NAN
+        self.acc = _Neumaier()
+
+    def _add(self, x):
+        if self.n == 0:
+            self.first = x
+            self.hi = x
+            self.lo = x
+        else:
+            if x > self.hi:
+                self.hi = x
+            if x < self.lo:
+                self.lo = x
+        self.last = x
+        self.acc.add(x)
+        self.n += 1
+
+    def _value(self):
+        k = self.kind
+        if k == TF_FIRST:
+            return self.first
+        if k == TF_LAST:
+            return self.last
+        if k == TF_MAX:
+            return self.hi
+        if k == TF_MIN:
+            return self.lo
+        if k == TF_SUM:
+            return self.acc.value() if self.n else NAN
+        if k == TF_COUNT:
+            return float(self.n)
+        return NAN
+
+    def _reaches(self, t, end):
+        """D4: the bucket closes on the first row whose bar ends at or after its end."""
+        return t + self.bar >= end
+
+    def _finish(self):
+        if self.counting:
+            self.done = self._value()
+            self.done_start = self.start
+            self.done_end = self.end
+            self.done_date = tf_date(self.start)
+            self.closed = True
+        self.counting = True
+        self.open = False
+
+    def step(self, x, t):
+        if _isnan(t):
+            return NAN
+        self.closed = False
+        start, end = tf_bucket(t, self.period, self.origin)
+        if not self.started:                      # 1. the first row: a partial first bucket doesn't count
+            self.started = True
+            self.counting = t == start
+        if self.open and t >= self.end:           # 2. a bucket whose last bar never came
+            self._finish()
+        if not self.open:                         # 3. open the row's bucket
+            self.open = True
+            self.start, self.end = start, end
+            self._reset()
+        if not _isnan(x):                         # 4. accumulate
+            self._add(x)
+        developing = self._value() if self.counting else NAN
+        if self._reaches(t, self.end):            # 5. the clock rule
+            self._finish()
+        if self.so_far:                           # 6. output
+            return developing
+        k = self.kind
+        if k == TF_CLOSED:
+            return 1.0 if self.closed else 0.0
+        if k == TF_START:
+            return self.done_start
+        if k == TF_END:
+            return self.done_end
+        if k == TF_DATE:
+            return self.done_date
+        return self.done
+
+
+def gate_open(g) -> bool:
+    """Whether a gated node steps on this row: its gate is true (non-zero, not NaN)."""
+    return g == g and g != 0.0
+
+
+def tf_spacing(ir) -> list:
+    """``[(input index, bar)]``: for each timestamp input a timeframe reads, the
+    longest ``bar=`` declared on it. Rows closer together than that would make
+    the clock rule fire early (design 0018, §3.6)."""
+    bars: dict = {}
+    for n in ir.nodes:
+        if n.op == "tf":
+            i = int(ir.nodes[n.args[1]].params[0])
+            bars[i] = max(bars.get(i, 0.0), n.params[4])
+    return sorted(bars.items())
+
+
+def spacing_error(name, row, bar, gap) -> ValueError:
+    where = "the first update" if row is None else f"row {row}"
+    return ValueError(f"timestamp `{name}`: {where} comes {gap:.0f} us after the one before, closer than the "
+                      f"timeframe's bar ({bar:.0f} us): `bar=` declares the base bars' length, and a shorter gap "
+                      "would close higher-timeframe bars early (design 0018, §3.6)")
+
+
+def check_spacing(us, bar, name, after=None) -> None:
+    """Raise if two consecutive timestamps (``after`` first, if given) are closer than ``bar``."""
+    us = np.asarray(us, dtype=np.float64)
+    if after is not None and len(us) and us[0] - after < bar:
+        raise spacing_error(name, 0, bar, us[0] - after)
+    if len(us) > 1:
+        gaps = np.diff(us)
+        bad = np.flatnonzero(gaps < bar)
+        if len(bad):
+            raise spacing_error(name, int(bad[0]) + 1, bar, gaps[bad[0]])
+
+
+def warn_straddling(ir, columns) -> None:
+    """W0909 (runtime, once): a base bar that straddles a bucket boundary,
+    ``t < end < t + bar`` (bars not aligned with the buckets). It belongs to
+    the bucket of its start and closes it (design 0018, §3.1)."""
+    seen = set()
+    for n in ir.nodes:
+        if n.op != "tf":
+            continue
+        _, _, period, origin, bar = n.params[:5]
+        i = int(ir.nodes[n.args[1]].params[0])
+        if (i, period, origin, bar) in seen:
+            continue
+        seen.add((i, period, origin, bar))
+        us = np.asarray(columns[i], dtype=np.float64)
+        r = np.fmod(us - origin, period)
+        r = np.where(r < 0.0, r + period, r)
+        bad = np.flatnonzero(period - r < bar)
+        if len(bad):
+            import warnings
+            from .diagnostics import WeirWarning
+            from .timeframes import period_label
+            warnings.warn(f"W0909: {len(bad)} base bar(s) straddle a {period_label(period, origin)} boundary "
+                          f"(first at row {int(bad[0])}): a bar of `bar=` {bar:.0f} us starting there ends after "
+                          "the bucket's end. It counts in the bucket of its start and closes it; align the bars "
+                          "with the buckets, or check `bar=`", WeirWarning, stacklevel=5)
+            return
+
+
 def make_stateful(op, params):
     if op in ("trsum", "trmean"):
         return TimeSum(params[0], mean=op == "trmean")
@@ -778,6 +988,8 @@ def make_stateful(op, params):
         return BarsSince()
     if op == "rcount":
         return RollCount(int(params[0]))
+    if op == "tf":
+        return Tf(params)
     raise ValueError(f"unknown stateful op {op!r}")
 
 
@@ -1711,6 +1923,8 @@ class _Rows:
                 vals[i] = node.params[0]
             elif op == "slot":
                 pass  # written by the multi-output node just before it
+            elif node.gate is not None and not gate_open(vals[node.gate]):
+                pass  # a node on a higher timeframe holds its value between ticks (design 0018, D7)
             elif self.multi[i]:
                 out = self.fns[i].step([vals[a] for a in node.args])
                 vals[i:i + len(out)] = out
@@ -1752,6 +1966,10 @@ class PyProgram:
         program with ``cs_*`` ops sees one instrument, always present."""
         overflow = _Overflow() if self.ir.ticked else None
         T = len(columns[0]) if columns else 0
+        if self.ir.timeframes:
+            for i, bar in tf_spacing(self.ir):
+                check_spacing(columns[i], bar, self.ir.inputs[i][0])
+            warn_straddling(self.ir, columns)
         cols = [[float(v) for v in c] for c in columns]
         row_lanes = [[(0, t)] for t in range(T)] if self.ir.lanes else None
         out = self._run([cols], [T], [None], overflow, row_lanes)[0]
@@ -1776,6 +1994,10 @@ class PyProgram:
         T, N = presence.shape
         overflow = _Overflow() if self.ir.ticked else None
         present = [np.flatnonzero(presence[:, lane]) for lane in range(N)]
+        if self.ir.timeframes:  # each lane's own rows (D8)
+            for i, bar in tf_spacing(self.ir):
+                for lane, p in enumerate(present):
+                    check_spacing(np.asarray(columns[i])[p, lane], bar, f"{self.ir.inputs[i][0]}` of lane `{lane}")
         lane_cols = [[[float(v) for v in np.asarray(c)[p, lane]] for c in columns] for lane, p in enumerate(present)]
         labels = [None if rows is None else [int(r) for r in np.asarray(rows)[p, lane]]
                   for lane, p in enumerate(present)]
@@ -1877,6 +2099,9 @@ class PyProgram:
         if node.op == "const":
             cols[i] = [node.params[0]] * T
             return
+        if node.gate is not None:
+            PyProgram._gated_column(i, node, cols, T, overflow, label)
+            return
         if node.n_out > 1 or node.op == "scan":
             # multi-output kernels (e.g. a scan's recurrence) step row by row
             k = make_multi(node, overflow)
@@ -1907,6 +2132,34 @@ class PyProgram:
             a0, a1, a2 = args
             cols[i] = [f(a0[t], a1[t], a2[t]) for t in range(T)]
 
+    @staticmethod
+    def _gated_column(i, node, cols, T, overflow, label) -> None:
+        """A node on a higher timeframe (design 0018, D7): it steps only on the
+        rows where its gate is true, with the same kernel as every other
+        schedule, and holds its output (NaN before its first step) in between."""
+        gate = cols[node.gate]
+        args = [cols[a] for a in node.args]
+        n_out = node.n_out
+        multi = n_out > 1 or node.op == "scan"
+        k = make_multi(node, overflow) if multi else _node_fn(node.op, node.params, overflow)
+        checked = node.op in CHECKED
+        outs = [[NAN] * T for _ in range(n_out)]
+        held = [NAN] * n_out
+        for t in range(T):
+            if gate_open(gate[t]):
+                if overflow is not None:
+                    overflow.row = label(t)
+                values = [c[t] for c in args]
+                if multi:
+                    held = list(k.step(values))
+                elif checked:
+                    held = [overflow.at(label(t), k, *values)]
+                else:
+                    held = [k(*values)]
+            for j in range(n_out):
+                outs[j][t] = held[j]
+        cols[i:i + n_out] = outs
+
     def stream(self) -> "PyStream":
         return PyStream(self.ir)
 
@@ -1926,6 +2179,7 @@ class PyStream:
         self.rows = _Rows(ir.nodes, self.overflow)
         self._times = [(i, name) for i, (name, ty) in enumerate(ir.inputs) if ty.is_time]
         self._last = [-math.inf] * len(self._times)
+        self._spacing = [(k, bar) for k, (i, _) in enumerate(self._times) for j, bar in tf_spacing(ir) if j == i]
 
     def _accept(self, inputs) -> None:
         for (i, name), last in zip(self._times, self._last):
@@ -1934,6 +2188,10 @@ class PyStream:
                 raise clock.time_nan_error(name, None)
             if got < last:
                 raise clock.time_error(name, None, last, got)
+        for k, bar in self._spacing:  # design 0018, §3.6: live checks each update against the one before
+            i, name = self._times[k]
+            if float(inputs[i]) - self._last[k] < bar:
+                raise spacing_error(name, None, bar, float(inputs[i]) - self._last[k])
         self._last = [float(inputs[i]) for i, _ in self._times]
 
     @property
@@ -1965,6 +2223,9 @@ class PyStream:
             if np.isnan(us).any():
                 raise clock.time_nan_error(name, int(np.argmax(np.isnan(us))))
             clock.check_order(us, name, after=last if last > -math.inf else None)
+        for k, bar in self._spacing:
+            (i, name), last = self._times[k], self._last[k]
+            check_spacing(columns[i], bar, name, after=last if last > -math.inf else None)
         out = np.empty((len(self.ir.outputs), T))
         for t in range(T):
             vals = self._run([c[t] for c in columns])
@@ -1998,6 +2259,7 @@ class PyPanelStream:
         self.ir = ir
         self.overflow = _Overflow() if ir.ticked else None
         self._times = [(i, name) for i, (name, ty) in enumerate(ir.inputs) if ty.is_time]
+        self._spacing = [(k, bar) for k, (i, _) in enumerate(self._times) for j, bar in tf_spacing(ir) if j == i]
         self._lanes: list = []
         nodes = ir.nodes
         self._kind = []  # per node: "input", "const", "slot", "cs", "account", "multi" or "fn"
@@ -2060,6 +2322,11 @@ class PyPanelStream:
                 if got < last:
                     raise ValueError(f"engine rejected the cross-section: timestamp `{name}` of lane {j} went "
                                      f"backwards ({got:.0f} us after {last:.0f} us)")
+            for k, bar in self._spacing:
+                (i, name), last = self._times[k], (self._lanes[j].last[k] if j < len(self._lanes) else -math.inf)
+                if rows[j][i] - last < bar:
+                    err = spacing_error(name, None, bar, rows[j][i] - last)
+                    raise ValueError(f"engine rejected the cross-section: {err}")
         while len(self._lanes) < N:
             self._lanes.append(self._fresh_lane())
             for held in self._held.values():
@@ -2091,8 +2358,11 @@ class PyPanelStream:
                 for j in present:
                     lanes[j].vals[i] = r[j]
                 continue
+            gate = node.gate
             for j in present:
                 v = lanes[j].vals
+                if gate is not None and not gate_open(v[gate]):
+                    continue  # a node on a higher timeframe holds its value (design 0018, D7)
                 if kind == "input":
                     v[i] = rows[j][int(node.params[0])]
                 elif kind == "const":
