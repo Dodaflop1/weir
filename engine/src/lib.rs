@@ -30,6 +30,12 @@
 //! strategy (IR 8) runs one broker per lane, each with its own sleeve of the
 //! capital, and sums the sleeves into the account with `cs_account`.
 //!
+//! **Restarts** (design 0006, D7): [`Stream::snapshot`] saves a stream's
+//! exact state as bytes and [`Stream::restore`] brings it back, continuing
+//! bit for bit as if it had never stopped, so a live process needn't replay
+//! its history. [`PanelStream`] has the same pair. Bytes of another program,
+//! changed or cut short are a [`SnapshotError`], never a panic.
+//!
 //! Inputs are positional slices of `f64`, in the order [`Program::inputs`]
 //! lists them. Timestamps are integer microseconds since the Unix epoch, held
 //! in an `f64`. A NaN *value* is data and flows through the kernels; a call
@@ -63,7 +69,10 @@ mod cs;
 mod ir;
 mod kernels;
 mod panel;
+mod snapshot;
 mod stream;
+
+pub use snapshot::SnapshotError;
 
 use std::fmt;
 use std::path::Path;
@@ -581,6 +590,84 @@ impl Stream {
         &self.program
     }
 
+    /// The stream's exact state as bytes: a snapshot (design 0006, D7).
+    /// [`Stream::restore`] turns it back into a stream that continues bit
+    /// for bit as this one would, so a live process can restart without
+    /// replaying its history. The bytes hold every kernel's state, the
+    /// timestamps last seen, the tick and overflow counts, and the program's
+    /// fingerprint, under a checksum; the format is in `docs/rust.md`.
+    ///
+    /// Allocates the returned vector; [`Stream::snapshot_into`] writes into
+    /// a buffer of yours instead. Never on the tick path.
+    pub fn snapshot(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.snapshot_len()];
+        let n = self.write_snapshot(&mut out);
+        out.truncate(n);
+        out
+    }
+
+    /// The length in bytes of the snapshot [`Stream::snapshot`] would give
+    /// now. It changes as the windows that keep a varying number of points
+    /// (time windows, rolling minima and maxima) gain or lose them, by 16
+    /// bytes a point. Doesn't allocate.
+    pub fn snapshot_len(&self) -> usize {
+        self.write_snapshot(&mut [])
+    }
+
+    /// Write the snapshot into `out` and return its length; the bytes after
+    /// it are left as they were. A buffer shorter than the snapshot is
+    /// [`SnapshotError::BufferTooSmall`], with the length needed (its
+    /// contents are then unspecified). Never allocates.
+    pub fn snapshot_into(&self, out: &mut [u8]) -> Result<usize, SnapshotError> {
+        let got = out.len();
+        let needed = self.write_snapshot(out);
+        if needed > got {
+            return Err(SnapshotError::BufferTooSmall { needed, got });
+        }
+        Ok(needed)
+    }
+
+    /// A stream with the state in `bytes`, a snapshot taken by
+    /// [`Stream::snapshot`] from a stream of `program` (the same program:
+    /// the fingerprints must match). It continues bit for bit as the stream
+    /// that took the snapshot would have.
+    ///
+    /// Any bytes give a stream or a [`SnapshotError`], never a panic: a
+    /// snapshot of another program is [`SnapshotError::WrongProgram`], any
+    /// changed byte (the checksum) or impossible state is
+    /// [`SnapshotError::Corrupt`], and cut-short bytes are
+    /// [`SnapshotError::Truncated`]. Restoring allocates, and doesn't keep a
+    /// reservation made with [`Stream::reserve_time_windows`]: reserve again
+    /// after restoring.
+    pub fn restore(program: &Program, bytes: &[u8]) -> Result<Stream, SnapshotError> {
+        let inner = &program.inner;
+        let (mut r, header) =
+            snapshot::open(bytes, snapshot::Kind::Stream, inner.ir.fingerprint, &inner.time_inputs)?;
+        let mut stream = program.stream();
+        stream.ticks = header.ticks;
+        stream.rows.overflow = kernels::Overflow { count: header.overflow.0, first_row: header.overflow.1 };
+        for last in &mut stream.last_time {
+            *last = r.f64()?;
+            r.check(!last.is_nan(), "a NaN timestamp")?;
+        }
+        ir::load_ops(&mut stream.rows.ops, &mut r)?;
+        r.finish()?;
+        Ok(stream)
+    }
+
+    /// Write the snapshot into `out`, as far as it fits; returns its full length.
+    fn write_snapshot(&self, out: &mut [u8]) -> usize {
+        let inner = &self.program.inner;
+        let mut w = snapshot::Writer::new(out);
+        let o = &self.rows.overflow;
+        w.header(snapshot::Kind::Stream, inner.ir.fingerprint, &inner.time_inputs, self.ticks, (o.count, o.first_row));
+        for &t in &self.last_time {
+            w.f64(t);
+        }
+        ir::save_ops(&self.rows.ops, &mut w);
+        w.seal()
+    }
+
     /// Check one tick and, if it is accepted, record its timestamps. Nothing
     /// changes on an error, and no kernel has run yet.
     #[inline]
@@ -763,6 +850,73 @@ impl PanelStream {
     /// every lane added later (see [`Stream::reserve_time_windows`]).
     pub fn reserve_time_windows(&mut self, n: usize) {
         self.rows.reserve_time_windows(n);
+    }
+
+    /// The panel's exact state as bytes: a snapshot, as [`Stream::snapshot`].
+    /// It holds every lane (every instrument that has listed, present now or
+    /// not) with its kernels' state and last timestamps, so lanes listing
+    /// after a restore get the numbers they would have had.
+    pub fn snapshot(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.snapshot_len()];
+        let n = self.write_snapshot(&mut out);
+        out.truncate(n);
+        out
+    }
+
+    /// The length of [`PanelStream::snapshot`]'s bytes now. Doesn't allocate.
+    pub fn snapshot_len(&self) -> usize {
+        self.write_snapshot(&mut [])
+    }
+
+    /// Write the snapshot into `out`, as [`Stream::snapshot_into`]. Never allocates.
+    pub fn snapshot_into(&self, out: &mut [u8]) -> Result<usize, SnapshotError> {
+        let got = out.len();
+        let needed = self.write_snapshot(out);
+        if needed > got {
+            return Err(SnapshotError::BufferTooSmall { needed, got });
+        }
+        Ok(needed)
+    }
+
+    /// A panel stream with the state in `bytes`, a snapshot taken by
+    /// [`PanelStream::snapshot`] from a panel stream of `program`. As
+    /// [`Stream::restore`]: never panics, allocates, and doesn't keep
+    /// reservations ([`PanelStream::reserve_lanes`],
+    /// [`PanelStream::reserve_time_windows`]).
+    pub fn restore(program: &Program, bytes: &[u8]) -> Result<PanelStream, SnapshotError> {
+        let inner = &program.inner;
+        let (mut r, header) = snapshot::open(bytes, snapshot::Kind::Panel, inner.ir.fingerprint, &inner.time_inputs)?;
+        let mut panel = program.panel_stream();
+        panel.ticks = header.ticks;
+        panel.rows.overflow = kernels::Overflow { count: header.overflow.0, first_row: header.overflow.1 };
+        // each lane takes at least a tag per node, so the count can't ask for more than the bytes hold
+        let lanes = r.len(inner.ir.ops.len())?;
+        panel.reserve_lanes(lanes);
+        for lane in 0..lanes {
+            panel.add_lane();
+            for last in &mut panel.last_time[lane] {
+                *last = r.f64()?;
+                r.check(!last.is_nan(), "a NaN timestamp")?;
+            }
+            ir::load_ops(panel.rows.lane_ops_mut(lane), &mut r)?;
+        }
+        r.finish()?;
+        Ok(panel)
+    }
+
+    fn write_snapshot(&self, out: &mut [u8]) -> usize {
+        let inner = &self.program.inner;
+        let mut w = snapshot::Writer::new(out);
+        let o = &self.rows.overflow;
+        w.header(snapshot::Kind::Panel, inner.ir.fingerprint, &inner.time_inputs, self.ticks, (o.count, o.first_row));
+        w.usize(self.rows.lanes());
+        for (lane, last) in self.last_time.iter().enumerate() {
+            for &t in last {
+                w.f64(t);
+            }
+            ir::save_ops(self.rows.lane_ops(lane), &mut w);
+        }
+        w.seal()
     }
 
     /// The number of lanes (instruments) so far.

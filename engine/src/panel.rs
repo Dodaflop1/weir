@@ -441,6 +441,15 @@ impl Rows {
         }
     }
 
+    /// Lane `lane`'s nodes, whose kernels hold its state (for snapshots).
+    pub fn lane_ops(&self, lane: usize) -> &[Op] {
+        &self.lanes[lane].ops
+    }
+
+    pub fn lane_ops_mut(&mut self, lane: usize) -> &mut [Op] {
+        &mut self.lanes[lane].ops
+    }
+
     /// Node `node` of lane `lane` after the last row (NaN where the lane was absent is the caller's job).
     #[inline]
     pub fn value(&self, lane: usize, node: usize) -> f64 {

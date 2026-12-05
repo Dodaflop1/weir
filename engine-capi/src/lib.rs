@@ -6,6 +6,8 @@
 //!
 //! Status codes: 0 is success; 1 is a rejected call, whose details
 //! `weir_stream_last_error` gives when it was a [`TickError`]; 2 is a panic.
+//! Snapshots (`weir_stream_snapshot`, `weir_stream_restore` and the panel
+//! equivalents) report a [`SnapshotError`] as a `WeirSnapshotError`.
 //! Every failure also records a message for `weir_last_error`, per thread.
 //!
 //! `include/weir.h` declares every function here, one to one, for C callers;
@@ -15,7 +17,7 @@ use std::cell::RefCell;
 use std::ffi::{c_char, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use weir_signals::{PanelStream, Program, Stream, TickError};
+use weir_signals::{PanelStream, Program, SnapshotError, Stream, TickError};
 
 /// The last failure on this thread, for `weir_last_error`. A rejected tick is
 /// kept as the `TickError` itself (numbers only), so rejecting a tick doesn't
@@ -25,6 +27,7 @@ enum Last {
     Static(&'static str),
     Message(String),
     Tick(TickError),
+    Snapshot(SnapshotError),
 }
 
 thread_local! {
@@ -244,6 +247,7 @@ pub extern "C" fn weir_last_error() -> *const c_char {
             Last::Static(m) => (*m).to_string(),
             Last::Message(m) => m.clone(),
             Last::Tick(e) => e.to_string(),
+            Last::Snapshot(e) => e.to_string(),
         });
         LAST_TEXT.with(|t| {
             let mut t = t.borrow_mut();
@@ -856,4 +860,190 @@ pub unsafe extern "C" fn weir_panel_stream_last_error(s: *const CPanelStream, de
         1
     }));
     r.unwrap_or(0)
+}
+
+// --------------------------------------------------------------- snapshots
+
+/// Why a snapshot couldn't be restored or written (see `weir_signals::SnapshotError`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WeirSnapshotError {
+    /// 0: none, or a null pointer or a panic (see `weir_last_error`); 1: the
+    /// snapshot is of another program; 2: an unsupported format version; 3:
+    /// corrupt; 4: truncated; 5: of the other kind of stream; 6: the buffer
+    /// is too small.
+    pub kind: u32,
+    /// Kind 1: the program's fingerprint; kind 2: the newest version read.
+    pub expected: u64,
+    /// Kind 1: the snapshot's fingerprint; kind 2: its version; kind 5: 1 if
+    /// the snapshot is of a panel stream, 0 if of a stream.
+    pub found: u64,
+    /// Kind 3: the byte offset of the problem.
+    pub offset: usize,
+    /// Kinds 4 and 6: the bytes needed, and the bytes given.
+    pub needed: usize,
+    pub got: usize,
+}
+
+impl WeirSnapshotError {
+    fn from(e: &SnapshotError) -> Self {
+        let mut d = WeirSnapshotError::default();
+        match e {
+            SnapshotError::WrongProgram { expected, found } => (d.kind, d.expected, d.found) = (1, *expected, *found),
+            SnapshotError::UnsupportedVersion { found, max, .. } => {
+                (d.kind, d.expected, d.found) = (2, u64::from(*max), u64::from(*found))
+            }
+            SnapshotError::Corrupt { offset, .. } => (d.kind, d.offset) = (3, *offset),
+            SnapshotError::Truncated { needed, got } => (d.kind, d.needed, d.got) = (4, *needed, *got),
+            SnapshotError::WrongKind { panel } => (d.kind, d.found) = (5, u64::from(*panel)),
+            SnapshotError::BufferTooSmall { needed, got } => (d.kind, d.needed, d.got) = (6, *needed, *got),
+            _ => d.kind = u32::MAX,
+        }
+        d
+    }
+}
+
+/// The two-call snapshot protocol over `snapshot_into`: with `buf` null,
+/// write the size to `len`; otherwise fill `buf` (`cap` bytes) and write the
+/// length, or reject with the size needed in `len`.
+///
+/// # Safety
+/// `buf` null or valid for `cap` writes; `len` null or valid for writing.
+unsafe fn snapshot_to(snapshot_into: impl FnOnce(&mut [u8]) -> Result<usize, SnapshotError>, buf: *mut u8,
+                      cap: usize, len: *mut usize) -> i32 {
+    if len.is_null() {
+        return null_pointer();
+    }
+    let out = if buf.is_null() { &mut [][..] } else { unsafe { slice_mut(buf, cap) } };
+    match snapshot_into(out) {
+        Ok(n) => {
+            unsafe { len.write(n) };
+            0
+        }
+        Err(SnapshotError::BufferTooSmall { needed, .. }) if buf.is_null() => {
+            unsafe { len.write(needed) };
+            0
+        }
+        Err(e) => {
+            if let SnapshotError::BufferTooSmall { needed, .. } = e {
+                unsafe { len.write(needed) };
+            }
+            set_last(Last::Snapshot(e));
+            1
+        }
+    }
+}
+
+/// Record a failed restore in `err` (if non-null) and for `weir_last_error`.
+///
+/// # Safety
+/// `err` null or valid for writing.
+unsafe fn restore_failed<T>(e: Option<SnapshotError>, err: *mut WeirSnapshotError) -> *mut T {
+    let detail = e.as_ref().map(WeirSnapshotError::from).unwrap_or_default();
+    if !err.is_null() {
+        unsafe { err.write(detail) };
+    }
+    match e {
+        Some(e) => set_last(Last::Snapshot(e)),
+        None => set_last(Last::Static("null pointer")),
+    }
+    std::ptr::null_mut()
+}
+
+/// Snapshot a stream's state (`Stream::snapshot_into`), in two calls: with
+/// `buf` null, writes the snapshot's size to `len` and returns 0; then, with
+/// a buffer of `cap` bytes, fills it and writes the length to `len`. A
+/// buffer too small is rejected (1) with the size needed in `len`. Doesn't
+/// allocate.
+///
+/// # Safety
+/// `s` null or a live stream handle; `buf` null or valid for `cap` bytes; `len` null or valid for writing.
+#[no_mangle]
+pub unsafe extern "C" fn weir_stream_snapshot(s: *const CStream, buf: *mut u8, cap: usize, len: *mut usize) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() {
+            return null_pointer();
+        }
+        let stream = unsafe { &(*s).stream };
+        unsafe { snapshot_to(|out| stream.snapshot_into(out), buf, cap, len) }
+    }));
+    r.unwrap_or_else(|_| panicked())
+}
+
+/// A stream restored from `len` bytes of a snapshot of a stream of `p`
+/// (`Stream::restore`): it continues bit for bit as the stream that took it
+/// would have. Returns a new stream (free with `weir_stream_free`), or null
+/// with the reason in `err` (may be null) and `weir_last_error`.
+///
+/// # Safety
+/// `p` null or a live program handle; `bytes` null or valid for `len` reads; `err` null or valid for writing.
+#[no_mangle]
+pub unsafe extern "C" fn weir_stream_restore(p: *const Program, bytes: *const u8, len: usize,
+                                             err: *mut WeirSnapshotError) -> *mut CStream {
+    if p.is_null() || (bytes.is_null() && len > 0) {
+        return unsafe { restore_failed(None, err) };
+    }
+    let r = catch_unwind(|| Stream::restore(unsafe { &*p }, unsafe { slice(bytes, len) }));
+    match r {
+        Ok(Ok(stream)) => {
+            if !err.is_null() {
+                unsafe { err.write(WeirSnapshotError::default()) };
+            }
+            Box::into_raw(Box::new(CStream { stream, error: None }))
+        }
+        Ok(Err(e)) => unsafe { restore_failed(Some(e), err) },
+        Err(_) => {
+            panicked();
+            if !err.is_null() {
+                unsafe { err.write(WeirSnapshotError::default()) };
+            }
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// As `weir_stream_snapshot`, for a panel stream (every lane so far).
+///
+/// # Safety
+/// `s` null or a live panel stream handle; `buf` null or valid for `cap` bytes; `len` null or valid for writing.
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_stream_snapshot(s: *const CPanelStream, buf: *mut u8, cap: usize,
+                                                    len: *mut usize) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() {
+            return null_pointer();
+        }
+        let stream = unsafe { &(*s).stream };
+        unsafe { snapshot_to(|out| stream.snapshot_into(out), buf, cap, len) }
+    }));
+    r.unwrap_or_else(|_| panicked())
+}
+
+/// As `weir_stream_restore`, for a panel stream (free with `weir_panel_stream_free`).
+///
+/// # Safety
+/// `p` null or a live program handle; `bytes` null or valid for `len` reads; `err` null or valid for writing.
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_stream_restore(p: *const Program, bytes: *const u8, len: usize,
+                                                   err: *mut WeirSnapshotError) -> *mut CPanelStream {
+    if p.is_null() || (bytes.is_null() && len > 0) {
+        return unsafe { restore_failed(None, err) };
+    }
+    let r = catch_unwind(|| PanelStream::restore(unsafe { &*p }, unsafe { slice(bytes, len) }));
+    match r {
+        Ok(Ok(stream)) => {
+            if !err.is_null() {
+                unsafe { err.write(WeirSnapshotError::default()) };
+            }
+            Box::into_raw(Box::new(CPanelStream { stream, error: None, mask: Vec::new() }))
+        }
+        Ok(Err(e)) => unsafe { restore_failed(Some(e), err) },
+        Err(_) => {
+            panicked();
+            if !err.is_null() {
+                unsafe { err.write(WeirSnapshotError::default()) };
+            }
+            std::ptr::null_mut()
+        }
+    }
 }
