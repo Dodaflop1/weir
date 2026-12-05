@@ -332,6 +332,25 @@ Decisions taken while implementing phase 2 (LUC-45), within D11, D12 and §5. Th
 - **IR 9** is IR 8 plus `portfolio`, with 7 args and 13 params (§11's list) and 24 slots. A portfolio needs IR 9 and the `lanes 1` line, and can't be inside a scan body. The engine checks the params when it loads: every one finite; the fill model, long-only flag, cost basis and absent rule 0 or 1; capital and `max_gross` positive; `0 <= cash_buffer < 1`; borrow at least 0. Phase 3's features are refused at load with a message naming phase 3: a non-zero minimum notional, and a `lot` slot (arg 5) that isn't a constant NaN. So phase 3 can add lots to IR 9 without a new version: an engine older than phase 3 refuses such a file with that message rather than running it wrongly. (By 0006's rule a new *op* is a new version; lots and `min_notional` are values of the op phase 2 already reads.)
 - **Python.** `save()` and `ir.to_text()` write a portfolio program as IR 9 with declaration lines (the ctypes binding sends the same text); every other program keeps its version. `engine="auto"` runs portfolios on the Rust engine and `engine="rust"` is allowed. Calendar fields still can't be saved (W0501), so a portfolio rebalancing on `weekday(t)` runs in Rust from Python but not from a saved file; pass the flag as an input to save it. Phase 1's planted bugs patch the Python engine, so their checks now ask for `engine="python"` explicitly.
 - **Snapshots** (LUC-42 merged during this phase). A `Stream` writes the one-lane portfolio as its node's state (tag 43): the lane count, each lane's `units`, `mark`, `pending`, `pend_comm` and `missed`, then the account (`cash`, the last timestamp, `costs`, `borrow`, `stopped`, `liquidating` and the three counters). A `PanelStream` writes each lane's copy of the node as an empty state (0 lanes; it is never stepped), and after every lane, each portfolio node's state across the lanes; restoring adds the lanes first, then loads it, and a lane count that differs is `Corrupt`. The scratch arrays are not state: a row writes them before reading them. No other program's snapshot changes, so the format stays at version 1.
+- **Snapshot layout, byte by byte** (snapshot format version 1, 0006 §10; every number little-endian, `f64` as its raw IEEE bits, so NaN payloads and `-0.0` survive). The portfolio's state, as `Portfolio::save` writes it:
+
+  ```text
+  lanes        u64        n, the portfolio's lane count
+  per lane j = 0..n, in lane order, five f64:
+               units[j]   held units (signed)
+               mark[j]    the last non-NaN close; NaN before the first
+               pending[j] the order waiting for the next open (signed units; 0 if none)
+               pend_comm[j]  its commission with cost_basis="pre_trade", else 0
+               missed[j]  orders dropped so far (a count, held as f64)
+  account, four f64:
+               cash, last_t (the borrow clock's last timestamp; NaN before the first), costs, borrow
+  two u8 flags (0 or 1; any other value is Corrupt):
+               stopped, liquidating
+  three u64 counters:
+               scaled (W0904), clipped (W0905), shortfalls (W0906)
+  ```
+
+  That is `8 + 40·n + 32 + 2 + 24` bytes. Where it goes: in a `Stream` (one instrument), as the payload of the portfolio node's entry, tag `43`, with `n = 1`. In a `PanelStream`, each lane's node list has the portfolio node with tag `43` and an empty state (`n = 0`, then a fresh account: the capital as `cash`, NaN `last_t`, zeros and false flags), because a lane's copy of the node is never stepped; after the last lane, each portfolio node's state across the lanes follows, in node order, with `n` equal to the panel's lane count, before the checksum. Restoring adds the lanes first, then loads it; an `n` that differs from the lanes is `Corrupt` ("a portfolio's lane count differs from the stream's"). The scratch arrays (`w`, `c`, `px`, `q`, `q_comm`, `idx`) are not written: a row writes them before reading them.
 - **Zero and negative prices.** The Python engine raises `ZeroDivisionError` where the Rust engine follows IEEE (a close of 0 at a decision, or an equity of exactly 0 with units held); Rust never panics on any input, which the robustness, fuzz and no-allocation tests drive with any bits. Rust == Python is checked where Python runs.
 - **Goldens.** `v9_portfolio.panel-golden` has six instruments: listings, two delistings with positions open (one with an order filled at its last open, a round trip), a gap at a rebalance and one at the fill (a missed order), a NaN open, five cash shortfalls after opening gaps (`cash_buffer=0`), weights scaled to `max_gross` and clipped, borrow on negative cash, and the rebalance flag in lanes other than lane 0. `v9_portfolio.golden` is the same program on one instrument, delisting on its last bar. Lots and `min_notional` (§5.5) wait for phase 3, which needs a golden of its own (goldens are never regenerated).
 
