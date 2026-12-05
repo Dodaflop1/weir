@@ -33,7 +33,7 @@ import warnings
 
 import numpy as np
 
-from . import engine_py, frames, panel
+from . import engine_py, frames, orders, panel
 from .compiler import _STATE, MULTI_OUT, PORTFOLIO_OP, Signal, _ast_loc, _engine
 from .diagnostics import Diagnostic, WeirError, WeirWarning
 from .expr import Expr, report
@@ -70,8 +70,9 @@ class Weights:
         Lot sizes (design 0015, D8) arrive in phase 3; only the default
         (fractional units) is accepted now.
     delist
-        A ``Bool`` series ORed into the delisting flag (normally left to the
-        derived ``_delist`` input: an instrument's last row in a backtest).
+        A ``Bool`` series: more delistings, where the derived ``_delist`` input
+        (an instrument's last row in a backtest) is false. Where ``_delist`` is
+        true the instrument delists whatever this says, NaN included.
     """
 
     def __init__(self, w, *, rebalance=True, lot=None, delist=None):
@@ -225,7 +226,8 @@ class Portfolio(Signal):
             extra = self._series(wts.delist, "delist", Bool, 0.0)
             if extra is None:
                 return None
-            delist = Expr("or", (delist, extra), (), Bool, None)
+            # the instrument's own delisting wins over the strategy's flag, NaN included (LUC-64)
+            delist = orders.delisting_wins(delist, extra)
         if w is None or reb is None:
             return None
         nan = Expr("const", (), (math.nan,), Volume, None)
