@@ -1,6 +1,6 @@
 # Design: parameter sweeps and overfitting statistics
 
-Status: **proposed** (LUC-58). Nothing here is implemented. The owner approves or changes D1–D16 before anyone builds it. Revised after the owner's answer on scale (thousands to tens of thousands of settings, all market types): D2 (processes), D4, D12 (sampled best-vs-best), D16 (what is kept per setting), and the estimates in §5. The measurements quoted in §5.1 and §7.2 come from throwaway scripts run on the current `main` (Rust engine, a 4-vCPU cloud VM); the scripts are described where they are used and are not committed.
+Status: **approved** (LUC-58, 5 December 2026), D1–D16 as proposed. Nothing here is implemented yet. Revised after the owner's answer on scale (thousands to tens of thousands of settings, all market types): D2 (processes), D4, D12 (sampled best-vs-best), D16 (what is kept per setting), and the estimates in §5. The measurements quoted in §5.1 and §7.2 come from throwaway scripts run on the current `main` (Rust engine, a 4-vCPU cloud VM); the scripts are described where they are used and are not committed.
 
 ## 1. Problem
 
