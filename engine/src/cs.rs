@@ -14,6 +14,12 @@
 //! - `cs_zscore` is the two-pass sample z-score (`ddof`), NaN for fewer than
 //!   `ddof + 1` members or when every member is exactly equal.
 //!
+//! - `cs_account` (design 0004, phase 5) is the account total of a panel
+//!   strategy: each lane's *latest* non-NaN value, held while the lane is
+//!   absent, summed in lane order, plus `sleeve` for each of the `n_sleeves`
+//!   sleeves no lane has filled yet. It is the one `cs` op with state (the
+//!   held value, one per lane, in `Cs::held`); see `account_sum`.
+//!
 //! The functions never allocate: the caller passes a scratch slice of at
 //! least N lane indices.
 
@@ -32,6 +38,8 @@ pub(crate) enum CsOp {
     Sum,
     Top(usize),
     Bottom(usize),
+    /// `cs_account`: `n` sleeves of `sleeve` each (the bits of an `f64`, so the enum stays `Eq`).
+    Account { n: usize, sleeve: u64 },
 }
 
 /// A `cs_*` node: the op, its value argument, and its optional group and
@@ -45,6 +53,9 @@ pub(crate) struct Cs {
     pub among: Option<usize>,
     /// The three argument nodes as written, empty slots included.
     pub args: [usize; 3],
+    /// `cs_account` only: this lane's latest non-NaN value, NaN until it has
+    /// one. Each lane keeps its own copy of the node, so this is per lane.
+    pub held: f64,
 }
 
 /// Bugs the unit tests plant in the panel kernels to check that the tests
@@ -63,6 +74,11 @@ pub(crate) enum Bug {
     AbsentCounted,
     /// A lane added to a live panel copies lane 0's state instead of starting fresh.
     StaleNewLane,
+    /// An absent lane's broker steps again on the lane's last present bar (a
+    /// forward-filled gap), in the live schedule only.
+    AbsentBrokerStepped,
+    /// `cs_account` adds the sleeves smallest first instead of in lane order.
+    SleevesInValueOrder,
 }
 
 #[cfg(test)]
@@ -247,6 +263,7 @@ fn group(op: CsOp, x: &[f64], lanes: &mut [usize], out: &mut [f64]) {
                 i = k;
             }
         }
+        CsOp::Account { .. } => {} // it has state: the schedules run it through `account_sum`
         CsOp::Top(take) | CsOp::Bottom(take) => {
             if matches!(op, CsOp::Top(_)) {
                 lanes.sort_unstable_by(|&i, &j| cmp_values(x[j], x[i]).then(i.cmp(&j)));
@@ -261,10 +278,48 @@ fn group(op: CsOp, x: &[f64], lanes: &mut [usize], out: &mut [f64]) {
     }
 }
 
+/// The account total of `cs_account` over the lanes' held values (`held[l]`
+/// NaN for a lane with no value yet): the non-NaN ones summed in lane order
+/// with Neumaier compensation, then `(n_sleeves - m) * sleeve` for the
+/// sleeves not yet held by a lane, when `m` lanes hold one and `m < n_sleeves`.
+/// Summing only the lanes that hold a value makes the total independent of
+/// how many not-yet-listed lanes a panel has, so a backtest's grid and a live
+/// panel that adds lanes as they list add the same numbers in the same order.
+/// `members` is scratch space for at least `held.len()` indices.
+pub(crate) fn account_sum(held: &[f64], n_sleeves: usize, sleeve: f64, members: &mut [usize]) -> f64 {
+    let mut m = 0;
+    for (j, v) in held.iter().enumerate() {
+        if !v.is_nan() {
+            members[m] = j;
+            m += 1;
+        }
+    }
+    let lanes = &mut members[..m];
+    if planted(Bug::SleevesInValueOrder) {
+        lanes.sort_by(|&i, &j| cmp_values(held[i], held[j]));
+    }
+    let mut acc = Neumaier::default();
+    for &j in lanes.iter() {
+        acc.add(held[j]);
+    }
+    if n_sleeves > m {
+        acc.add((n_sleeves - m) as f64 * sleeve);
+    }
+    acc.value()
+}
+
 /// The op on a single lane, always present: what a panel program computes
 /// on one instrument.
+/// `cs_account` updates the node's held value first.
 #[inline]
-pub(crate) fn cs_one(op: CsOp, x: f64, by: Option<f64>, among: Option<f64>) -> f64 {
+pub(crate) fn cs_one(c: &mut Cs, x: f64, by: Option<f64>, among: Option<f64>) -> f64 {
+    let op = c.op;
+    if let CsOp::Account { n, sleeve } = op {
+        if !x.is_nan() {
+            c.held = x;
+        }
+        return account_sum(&[c.held], n, f64::from_bits(sleeve), &mut [0]);
+    }
     let (by, among) = (by.map(|b| [b]), among.map(|a| [a]));
     let mut out = [NAN];
     cs_row(op, &[x], by.as_ref().map(|b| &b[..]), among.as_ref().map(|a| &a[..]), &[true], &mut out, &mut [0]);

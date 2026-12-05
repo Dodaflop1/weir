@@ -11,7 +11,11 @@
 //!   cross-section at a time, lanes added as they list (backtest == live);
 //! - **single instrument** (D2): a program without `cs_*` ops gives each lane
 //!   what `Program::backtest` gives on that lane's own rows, and a `cs_*`
-//!   program on one always-present lane equals the single-instrument run.
+//!   program on one always-present lane equals the single-instrument run;
+//! - **panel strategies** (phase 5): each lane's broker is the strategy run
+//!   alone on that instrument's rows with its sleeve, the account outputs are
+//!   the sleeves' latest values summed in lane order, and both schedules
+//!   agree on random OHLC panels with gaps, listings and delistings.
 
 use std::path::{Path, PathBuf};
 
@@ -63,7 +67,7 @@ fn read_golden(name: &str) -> (Program, Panel, Cells) {
     (program, p, cells)
 }
 
-const GOLDENS: [&str; 2] = ["v7_panel_cs", "v7_panel_ticked"];
+const GOLDENS: [&str; 3] = ["v7_panel_cs", "v7_panel_ticked", "v8_panel_strategy"];
 
 /// The batch schedule: (k, lanes, rows) outputs.
 fn batch(p: &Program, d: &Panel) -> Vec<f64> {
@@ -328,7 +332,8 @@ fn absent_cells_are_nan_and_their_values_ignored() {
 
 #[test]
 fn panel_shapes_are_checked() {
-    let p = &cs_programs()[2]; // two inputs, two outputs
+    let p = cs_programs().pop().unwrap(); // two inputs, two outputs
+    let p = &p;
     let col = [1.0; 6];
     let mut out = [0.0; 12];
     let run = |cols: &[&[f64]], presence: &[bool], out: &mut [f64]| p.backtest_panel(cols, presence, 3, 2, out);
@@ -496,4 +501,233 @@ fn planted_stale_new_lane_is_caught() {
             })
         })
     });
+}
+
+// ------------------------------------------------------- panel strategies
+
+/// The golden panel strategy: inputs (open, high, low, close, _delist); the
+/// broker's 15 outputs, then the account's equity (15) and cash (16).
+fn strategy_program() -> Program {
+    read_golden("v8_panel_strategy").0
+}
+
+const BROKER_OUT: usize = 15;
+const ACCOUNT_EQUITY: usize = 15;
+const N_SLEEVES: usize = 6;
+
+/// A random OHLC panel for the strategy: up to 6 lanes listing and delisting
+/// at random rows (a delisting row has `_delist` set), random gaps, random
+/// walks with consistent bars, a few NaN opens.
+fn strategy_panel(seed: u64) -> Panel {
+    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let lanes = 1 + rng.below(N_SLEEVES as u64) as usize;
+    let rows = [1, 12, 50, 90][rng.below(4) as usize];
+    let mut d = Panel { lanes, rows, cols: vec![vec![f64::NAN; lanes * rows]; 5], presence: vec![false; lanes * rows] };
+    for l in 0..lanes {
+        let a = if rng.below(2) == 0 { 0 } else { rng.below(rows as u64) as usize };
+        let b = if rng.below(2) == 0 { rows } else { a + 1 + rng.below((rows - a) as u64) as usize };
+        let gaps = [0, 10, 30][rng.below(3) as usize];
+        let mut px = 20.0 + 80.0 * rng.unit();
+        let mut last = None;
+        for r in a..b {
+            px = (px + (rng.unit() - 0.5) * 3.0).max(1.0);
+            if r != a && rng.below(100) < gaps {
+                continue;
+            }
+            let cell = l * rows + r;
+            let c = px;
+            let o = if rng.below(100) < 3 { f64::NAN } else { c + (rng.unit() - 0.5) * 2.0 };
+            let (hi, lo) = (o.max(c), o.min(c));
+            d.cols[0][cell] = o;
+            d.cols[1][cell] = if o.is_nan() { c } else { hi } + rng.unit();
+            d.cols[2][cell] = if o.is_nan() { c } else { lo } - rng.unit();
+            d.cols[3][cell] = c;
+            d.cols[4][cell] = 0.0;
+            d.presence[cell] = true;
+            last = Some(r);
+        }
+        if let Some(r) = last {
+            if r + 1 < rows {
+                d.cols[4][l * rows + r] = 1.0; // the instrument delists on its last row
+            }
+        }
+    }
+    d
+}
+
+/// Each lane's broker outputs equal the strategy run alone on that lane's rows.
+fn sleeve_mismatch(p: &Program, d: &Panel) -> Option<String> {
+    let (n, t, k) = (d.lanes, d.rows, p.outputs().len());
+    let got = batch(p, d);
+    for l in 0..n {
+        let rows: Vec<usize> = (0..t).filter(|&r| d.presence[l * t + r]).collect();
+        let cols: Vec<Vec<f64>> = d.cols.iter().map(|c| rows.iter().map(|&r| c[l * t + r]).collect()).collect();
+        let refs: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
+        let mut alone = vec![0.0; k * rows.len()];
+        p.backtest(&refs, &mut alone).unwrap();
+        for j in 0..BROKER_OUT {
+            for (m, &r) in rows.iter().enumerate() {
+                let (g, a) = (got[(j * n + l) * t + r], alone[j * rows.len() + m]);
+                if !same(g, a) {
+                    return Some(format!("lane {l}, output {j}, row {r}: {g} != {a}"));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The account outputs, recomputed from the lanes' own equity and cash: each
+/// lane's latest non-NaN value, summed in lane order with Neumaier
+/// compensation, plus a sleeve for each sleeve no lane holds yet.
+fn account_mismatch(p: &Program, d: &Panel, sleeve: f64) -> Option<String> {
+    let (n, t) = (d.lanes, d.rows);
+    let got = batch(p, d);
+    for (acct, src) in [(ACCOUNT_EQUITY, 3), (ACCOUNT_EQUITY + 1, 2)] {
+        let mut held = vec![f64::NAN; n];
+        for r in 0..t {
+            for (l, h) in held.iter_mut().enumerate() {
+                let v = got[(src * n + l) * t + r];
+                if d.presence[l * t + r] && !v.is_nan() {
+                    *h = v;
+                }
+            }
+            let mut acc = crate::kernels::Neumaier::default();
+            let mut m = 0;
+            for &v in held.iter().filter(|v| !v.is_nan()) {
+                acc.add(v);
+                m += 1;
+            }
+            if N_SLEEVES > m {
+                acc.add((N_SLEEVES - m) as f64 * sleeve);
+            }
+            for l in 0..n {
+                let g = got[(acct * n + l) * t + r];
+                let want = if d.presence[l * t + r] { acc.value() } else { f64::NAN };
+                if !same(g, want) {
+                    return Some(format!("output {acct}, row {r}, lane {l}: {g} != {want}"));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn strategy_schedules_mismatch(p: &Program, seeds: std::ops::Range<u64>) -> Option<String> {
+    seeds.into_iter().find_map(|s| {
+        let d = strategy_panel(s);
+        let (a, b) = (batch(p, &d), live(p, &d));
+        a.iter().zip(&b).position(|(x, y)| !same(*x, *y)).map(|i| format!("seed {s}, element {i}"))
+    })
+}
+
+#[test]
+fn panel_strategy_backtest_equals_live() {
+    assert_eq!(strategy_schedules_mismatch(&strategy_program(), 0..60), None);
+}
+
+#[test]
+fn each_sleeve_is_the_strategy_alone_on_its_instrument() {
+    let p = strategy_program();
+    for seed in 0..60 {
+        assert_eq!(sleeve_mismatch(&p, &strategy_panel(seed)), None, "seed {seed}");
+    }
+}
+
+#[test]
+fn the_account_is_the_sum_of_the_sleeves() {
+    let p = strategy_program();
+    let mut filled = 0;
+    for seed in 0..60 {
+        let d = strategy_panel(seed);
+        assert_eq!(account_mismatch(&p, &d, 10_000.0), None, "seed {seed}");
+        filled += usize::from(d.lanes < N_SLEEVES);
+    }
+    assert!(filled > 10); // most panels leave some sleeves to cash
+}
+
+#[test]
+fn strategy_panels_cover_delistings_gaps_and_pending_orders() {
+    let p = strategy_program();
+    let (mut delist_closes, mut gaps_pending) = (0, 0);
+    for seed in 0..60 {
+        let d = strategy_panel(seed);
+        let out = batch(&p, &d);
+        let (n, t) = (d.lanes, d.rows);
+        for l in 0..n {
+            let rows: Vec<usize> = (0..t).filter(|&r| d.presence[l * t + r]).collect();
+            for w in rows.windows(2) {
+                let pending = out[(8 * n + l) * t + w[0]];
+                if w[1] > w[0] + 1 && pending != 0.0 && !pending.is_nan() {
+                    gaps_pending += 1; // an entry waits across absent rows
+                }
+            }
+            if let Some(&last) = rows.last() {
+                if d.cols[4][l * t + last] == 1.0 && out[(6 * n + l) * t + last] == 5.0 {
+                    delist_closes += 1;
+                    assert_eq!(out[l * t + last], 0.0, "a delisted lane must be flat");
+                }
+            }
+        }
+    }
+    assert!(delist_closes >= 3, "{delist_closes}");
+    assert!(gaps_pending >= 3, "{gaps_pending}");
+}
+
+/// `cs_account` over an input, on a cross-section whose compensated sum
+/// depends on the order of the terms (in lane order it is 2^106, smallest
+/// first 2^106 + 2^54), so a sum in value order is caught.
+fn account_order_mismatch() -> Option<String> {
+    let p = Program::from_ir("weir-ir 8\nsignal acct\ninput 0 x Notional\noutput 0 total Notional\ninputs 1\n\
+        lanes 1\nnodes 3\ninput 0 1 0.0\nconst 0 1 nan\ncs_account 3 0 1 1 2 6.0 1.5\noutput 2\n").unwrap();
+    let values = [2f64.powi(106), 2f64.powi(53), 2f64.powi(-55), 2f64.powi(-60), 0.5, 1.0];
+    let d = Panel { lanes: 6, rows: 1, cols: vec![values.to_vec()], presence: vec![true; 6] };
+    let mut acc = crate::kernels::Neumaier::default();
+    for v in values {
+        acc.add(v);
+    }
+    let want = acc.value(); // six lanes fill the six sleeves: no remainder term
+    [batch(&p, &d), live(&p, &d)].iter().find_map(|got| {
+        got.iter().find(|g| !same(**g, want)).map(|g| format!("{g} != {want}"))
+    })
+}
+
+#[test]
+fn the_account_sums_in_lane_order() {
+    assert_eq!(account_order_mismatch(), None);
+}
+
+#[test]
+fn cs_account_needs_ir_8_and_its_parameters() {
+    let ir = |v: u32, params: &str| {
+        format!("weir-ir {v}\nsignal acct\ninput 0 x Notional\noutput 0 total Notional\ninputs 1\nlanes 1\nnodes 3\n\
+                 input 0 1 0.0\nconst 0 1 nan\ncs_account 3 0 1 1 {params}\noutput 2\n")
+    };
+    assert!(Program::from_ir(&ir(8, "2 3.0 100.0")).is_ok());
+    let err = |text: &str| Program::from_ir(text).unwrap_err().to_string();
+    assert!(err(&ir(7, "2 3.0 100.0")).contains("needs IR 8"));
+    assert!(err(&ir(8, "2 0.0 100.0")).contains("two parameters"));
+    assert!(err(&ir(8, "2 2.5 100.0")).contains("two parameters"));
+    assert!(err(&ir(8, "2 3.0 inf")).contains("two parameters"));
+    assert!(err(&ir(8, "1 3.0")).contains("two parameters"));
+    let with_by = ir(8, "2 3.0 100.0").replace("cs_account 3 0 1 1", "cs_account 3 0 0 1");
+    assert!(err(&with_by).contains("no `by` or `among`"));
+}
+
+#[test]
+fn planted_absent_broker_stepped_is_caught() {
+    // only the live schedule steps the absent broker, so batch == live catches it (the golden panel
+    // has no order pending across a gap, so it can't)
+    assert_caught(Bug::AbsentBrokerStepped, || strategy_schedules_mismatch(&strategy_program(), 0..30));
+}
+
+#[test]
+fn planted_sleeves_in_value_order_are_caught() {
+    assert_caught(Bug::SleevesInValueOrder, account_order_mismatch);
+}
+
+#[test]
+fn planted_stale_new_lane_is_caught_on_strategies() {
+    // a lane that lists late must start with a fresh broker and its own sleeve
+    assert_caught(Bug::StaleNewLane, || strategy_schedules_mismatch(&strategy_program(), 0..30));
 }

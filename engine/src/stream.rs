@@ -55,7 +55,10 @@ pub(crate) fn run_range(ops: &mut [Op], vals: &mut [f64], inputs: &[f64], overfl
                 b.out[0]
             }
             Op::Slot(_) => vals[i],
-            Op::Cs(c) => cs_one(c.op, vals[c.x], c.by.map(|b| vals[b]), c.among.map(|a| vals[a])),
+            Op::Cs(c) => {
+                let (x, by, among) = (vals[c.x], c.by.map(|b| vals[b]), c.among.map(|a| vals[a]));
+                cs_one(c, x, by, among)
+            }
         };
         vals[i] = y;
     }

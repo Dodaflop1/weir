@@ -25,9 +25,16 @@ truncates them to check loading never panics.
 since then it runs, so its `.error` file became a `.golden` file written by
 the Python engine (the program file is unchanged but for a comment).
 
+`v8_panel_strategy` is a panel strategy (design 0004, phase 5): IR 8, whose
+`cs_account` op sums the sleeves into the account. It has a `.panel-golden`
+(five instruments that list, delist with a position open and miss bars) and a
+`.golden` (the same program on one instrument, a lane of one). `v8_future`
+became `v9_future` when IR 8 was added, as `v6_panel` did before it: it pins
+the refusal of a version this engine does not read yet.
+
 `v1_` to `v6_` files are the node format of IR 1 to 6 (what
 `signal.ir.to_text()` writes, with the header set to the version); `v7_`
-files were written by `signal.save()`.
+and `v8_` files were written by `signal.save()`.
 
 **Never regenerate these files.** They pin what existing programs compute: if
 a change makes one fail, the change alters the output of a saved program,

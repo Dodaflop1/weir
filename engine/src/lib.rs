@@ -26,7 +26,9 @@
 //! runs lane-major grids with a presence mask, and a [`PanelStream`] takes
 //! one cross-section per call. Each instrument (*lane*) has its own kernel
 //! state and steps only on its own rows; the `cs_*` ops (`cs_rank`,
-//! `cs_zscore`, ...) compare the lanes present at the same row.
+//! `cs_zscore`, ...) compare the lanes present at the same row. A panel
+//! strategy (IR 8) runs one broker per lane, each with its own sleeve of the
+//! capital, and sums the sleeves into the account with `cs_account`.
 //!
 //! Inputs are positional slices of `f64`, in the order [`Program::inputs`]
 //! lists them. Timestamps are integer microseconds since the Unix epoch, held
@@ -141,8 +143,8 @@ pub struct PanelOverflows {
 }
 
 impl Program {
-    /// Parse IR text: a file saved by Python's `signal.save(path)` (IR 7), or
-    /// the text of `signal.ir.to_text()` (IR 1–6).
+    /// Parse IR text: a file saved by Python's `signal.save(path)` (IR 7, or
+    /// IR 8 for a panel strategy), or the text of `signal.ir.to_text()` (IR 1–6).
     ///
     /// IR 7 names every input and output and declares which inputs are
     /// timestamps. IR 1–6 has none of that: its inputs are called `x0`, `x1`,

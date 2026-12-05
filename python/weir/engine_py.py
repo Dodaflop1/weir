@@ -1087,7 +1087,51 @@ class Broker:
 
 
 # --- cross-sectional ops (design 0004, phase 2) -------------------------------
-CS_OPS = {"cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_top", "cs_bottom", "cs_sum"}
+CS_OPS = {"cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_top", "cs_bottom", "cs_sum", "cs_account"}
+ACCOUNT = "cs_account"
+
+
+def account_sum(held, n_sleeves, sleeve) -> float:
+    """The account total of ``cs_account`` (design 0004, phase 5) over the
+    lanes' held values (each lane's latest non-NaN value, NaN until it has
+    one): the non-NaN ones summed in lane order with Neumaier compensation,
+    then ``(n_sleeves - m) * sleeve`` for the sleeves no lane holds yet, when
+    ``m`` lanes hold one and ``m < n_sleeves``. Only lanes holding a value are
+    summed, so the total doesn't depend on how many not-yet-listed lanes the
+    panel has: a backtest's grid and a live panel adding lanes as they list
+    add the same numbers in the same order."""
+    acc = _Neumaier()
+    m = 0
+    for v in held:
+        if not _isnan(v):
+            acc.add(v)
+            m += 1
+    n = int(n_sleeves)
+    if n > m:
+        acc.add(float(n - m) * sleeve)
+    return acc.value()
+
+
+def account_row(params, x, present, held) -> list:
+    """One row of ``cs_account`` over N lanes: updates ``held`` (one value per
+    lane) from the present lanes' non-NaN values, and returns the total for
+    each present lane (NaN for absent ones)."""
+    for j in range(len(x)):
+        if present[j] and not _isnan(x[j]):
+            held[j] = x[j]
+    total = account_sum(held, params[0], params[1])
+    return [total if p else NAN for p in present]
+
+
+class AccountOne:
+    """``cs_account`` on one instrument, always present (a lane of one)."""
+
+    def __init__(self, params):
+        self.params = params
+        self.held = [NAN]
+
+    def __call__(self, x, _by=NAN, _among=NAN):
+        return account_row(self.params, [x], [True], self.held)[0]
 
 
 def cs_slots(nodes, node) -> tuple[bool, bool]:
@@ -1198,7 +1242,9 @@ class _Rows:
         self.fns = []
         self.multi = [node.n_out > 1 or node.op == "scan" for node in nodes]
         for node, multi in zip(nodes, self.multi):
-            if node.op in CS_OPS:  # one instrument: a cross-section of one lane
+            if node.op == ACCOUNT:
+                self.fns.append(AccountOne(node.params))
+            elif node.op in CS_OPS:  # one instrument: a cross-section of one lane
                 has_by, has_among = cs_slots(nodes, node)
                 op, params = node.op, node.params
                 self.fns.append(lambda x, b, a, op=op, params=params, hb=has_by, ha=has_among:
@@ -1328,6 +1374,7 @@ class PyProgram:
         xa, ba, aa = node.args
         res = [[NAN] * T for T in Ts]
         x, by, among, present = [NAN] * N, [NAN] * N, [NAN] * N, [False] * N
+        held = [NAN] * N  # cs_account: each lane's latest non-NaN value
         for pairs in row_lanes:
             for j, p in pairs:
                 c = cols[j]
@@ -1336,7 +1383,10 @@ class PyProgram:
                     by[j] = c[ba][p]
                 if has_among:
                     among[j] = c[aa][p]
-            r = cs_row(node.op, node.params, x, by if has_by else None, among if has_among else None, present)
+            if node.op == ACCOUNT:
+                r = account_row(node.params, x, present, held)
+            else:
+                r = cs_row(node.op, node.params, x, by if has_by else None, among if has_among else None, present)
             for j, p in pairs:
                 res[j][p] = r[j]
                 present[j] = False
