@@ -67,6 +67,10 @@ pandas has no incremental mode, so live code recomputes the signal on a trailing
 
 I rebuilt four of TradingView's most-boosted community strategies in Weir and re-tested them with TradingView's own order rules, realistic costs and a random-entry control. Their published reports show profit factors of 1.4–2.9. None held up: the re-tested Sharpe ratios run from −1.41 to +1.04, and none is statistically significant. **[Read the case study →](case-studies/tradingview-strategies/)**
 
+### Case study: momentum in crypto, delisted coins included
+
+Does buying last week's best-performing coins work? I tested it on every Binance USDT pair since 2020, including the 203 that were delisted, using Weir's cross-sectional operators. After costs it doesn't beat random picks or buy-and-hold BTC. Leaving out the delisted coins makes every long-only version look better, and Weir's W0901 warning flags that survivors-only universe. **[Read the case study →](case-studies/crypto-momentum/)**
+
 ---
 
 ## The problem
