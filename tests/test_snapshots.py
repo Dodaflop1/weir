@@ -5,7 +5,9 @@ both engines, in the snapshot format of the Rust engine (``docs/rust.md``).
 
 - **Rust == Python:** for random programs of every kind (the shared
   generators' signals and ticked signals, strategies with every broker
-  feature, panel signals and panel strategies with listings and delistings)
+  feature, reversing strategies with two exit slots (design 0016), panel
+  signals and panel strategies with listings and delistings, reversing ones
+  included)
   at random split points, both engines' snapshots are byte-identical, and
   each engine restores the other's and continues as its own uninterrupted run.
 - **Split point**, on both engines: run all n ticks, or run k, save, restore
@@ -53,6 +55,7 @@ from test_live_panel import first_universe, panel_rows, signal_cases, strategy_c
 from test_orders import ohlc, random_strategy  # noqa: E402
 from test_portfolio import random_panel, random_portfolio, run_captured  # noqa: E402
 from test_saved import weir_run_path, write_columns, write_panel  # noqa: E402
+from test_two_exits import reversing_strategy, single_data  # noqa: E402
 
 HAS_RUST = weir.engine() == "rust"
 ENGINES = ["python", "rust"] if HAS_RUST else ["python"]
@@ -92,6 +95,9 @@ def single_cases(n=N):
     for seed in range(max(3, n // 2)):
         s = random_strategy(seed)
         df = ohlc(260, seed, nan_rate=0.02 if seed % 3 == 0 else 0.0)
+        out.append((s, {name: df[name].to_numpy() for name, _ in s.inputs}))
+    for seed in range(max(3, n // 2)):  # design 0016: reversing, with a market-on-close (two exit slots)
+        s, df = reversing_strategy(seed, clock=False), single_data(seed).iloc[:300]
         out.append((s, {name: df[name].to_numpy() for name, _ in s.inputs}))
     return out
 
@@ -405,6 +411,11 @@ class RustEqualsPython(unittest.TestCase):
 
 
 class SplitPoint(unittest.TestCase):
+    def test_the_cases_have_two_exit_brokers(self):
+        """Design 0016: the cases above include brokers with two exit slots, single and panel."""
+        self.assertGreaterEqual(sum(getattr(s.ir, "two_exits", False) for s, _ in single_cases()), 2)
+        self.assertGreaterEqual(sum(getattr(s.ir, "two_exits", False) for _, s, _ in panel_cases()), 1)
+
     def test_streams(self):
         self.assertIsNone(stream_mismatch(single_cases(), [(e, e) for e in ENGINES]))
 

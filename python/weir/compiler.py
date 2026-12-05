@@ -40,6 +40,11 @@ ACCOUNT_IR_VERSION = 8
 # A program with it is written as IR 9, with declaration lines, by `save()`
 # and by `to_text()` alike; every other program keeps its version.
 PORTFOLIO_IR_VERSION = 9
+# IR 10 is IR 9 plus brokers with two exit slots: "reverse" with a market-on-close
+# argument, 18 outputs (design 0016, phase 2). A program with one is written as
+# IR 10, with declaration lines, by `save()` and by `to_text()` alike; every
+# other program keeps its version.
+TWO_EXITS_IR_VERSION = 10
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -81,10 +86,6 @@ _STATE = {"lag": lambda p: p[0], "rsum": lambda p: p[0] + 6, "rmean": lambda p: 
 TIME_WINDOWS = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax"}
 # the portfolio broker (design 0015): a cross-lane node with per-lane outputs and one shared account; IR 9
 PORTFOLIO_OP = "portfolio"
-# design 0016, phase 1: a broker with two exit slots ("reverse" with a market-on-close argument) has no IR text yet
-TWO_EXITS_NOT_YET = ("a reversing strategy with a market-on-close argument (`exit_on_close=` or sleeves) has two "
-                     "exit slots per bar, which the Rust engine and the IR support from phase 2 of design 0016; "
-                     "until then it runs from Python only (engine=\"python\" or \"auto\")")
 
 
 @dataclass(frozen=True)
@@ -173,17 +174,18 @@ class IR:
         The last line is ``output <i>``, or ``outputs <k> <i...>`` for a
         signal with several outputs. A panel program (one with ``cs_*`` ops,
         design 0004) is IR 6 and has a ``lanes 1`` line after ``inputs``.
-        A panel strategy's account total makes it IR 8, and a portfolio IR 9,
-        both with declaration lines."""
-        if self.portfolio:
+        A panel strategy's account total makes it IR 8, a portfolio IR 9, and
+        a broker with two exit slots (design 0016) IR 10, all with declaration
+        lines."""
+        if self.two_exits:
+            lines = [f"weir-ir {TWO_EXITS_IR_VERSION}", *self.declarations()]
+        elif self.portfolio:
             lines = [f"weir-ir {PORTFOLIO_IR_VERSION}", *self.declarations()]
         elif self.account:
             lines = [f"weir-ir {ACCOUNT_IR_VERSION}", *self.declarations()]
         else:
             version = IR_VERSION if self.lanes else 5 if self.ticked else 4
             lines = [f"weir-ir {version}"]
-        if self.two_exits:
-            raise ValueError(TWO_EXITS_NOT_YET)
         return "\n".join(lines + self.node_lines()) + "\n"
 
     def node_lines(self) -> list:
@@ -232,8 +234,7 @@ class IR:
 
     @cached_property
     def two_exits(self) -> bool:
-        """Whether the program has a broker with two exit slots (design 0016; the Python engine only, until
-        phase 2)."""
+        """Whether the program has a broker with two exit slots (design 0016; IR 10)."""
         return any(n.op == "broker" and engine_py.broker_two_exits(n.params) for n in self.walk())
 
     @cached_property
@@ -415,12 +416,8 @@ def _resolve_return(ann):
 # Signals
 # ---------------------------------------------------------------------------
 def _engine(engine: str | None, ir: IR | None = None):
-    if ir is not None and ir.two_exits:
-        # design 0016, phase 1: only the Python reference runs a broker with two exit slots. As for portfolios
-        # before 0015's phase 2, "auto" runs them in Python and "rust" says why not.
-        if engine == "rust":
-            raise ValueError(f"the Rust engine doesn't run this strategy yet: {TWO_EXITS_NOT_YET}")
-        return None
+    """The engine module for ``engine`` (None: Python). ``ir`` is the program to run, for a program only one
+    engine runs; there is none since design 0016's phase 2 (two exit slots, now on Rust too)."""
     if engine in (None, "auto", "rust"):
         from . import engine_rust
         if engine_rust.available():
@@ -680,12 +677,7 @@ class Signal:
         """The program as both engines load it: :meth:`saved_ir` (what
         ``save`` writes, so a snapshot's fingerprint is the one
         ``Program::load`` gives the saved file in Rust), or, for a program
-        that can't be saved (calendar fields, portfolios), the engine's IR text.
-        None for a broker with two exit slots (design 0016, phase 1): it has no
-        IR text until phase 2, so it runs on the Python engine and can't be
-        snapshotted (its fingerprint, from that text, refuses)."""
-        if self.ir.two_exits:
-            return None
+        that can't be saved (calendar fields, portfolios), the engine's IR text."""
         try:
             return self.saved_ir()
         except WeirError:
@@ -831,12 +823,13 @@ class Signal:
         design 0006, D3). Cross-sectional (panel) programs save like any
         other; their node lines include IR 6's ``lanes 1``, and Rust runs them
         with ``Program::backtest_panel`` and ``PanelStream``. A panel
-        strategy's account total is IR 8 and a portfolio (design 0015) IR 9;
-        every other program is IR 7."""
+        strategy's account total is IR 8, a portfolio (design 0015) IR 9 and
+        a broker with two exit slots (design 0016) IR 10; every other program
+        is IR 7."""
         self._check_saveable()
         from . import __version__
-        version = (PORTFOLIO_IR_VERSION if self.ir.portfolio else ACCOUNT_IR_VERSION if self.ir.account
-                   else SAVED_IR_VERSION)
+        version = (TWO_EXITS_IR_VERSION if self.ir.two_exits else PORTFOLIO_IR_VERSION if self.ir.portfolio
+                   else ACCOUNT_IR_VERSION if self.ir.account else SAVED_IR_VERSION)
         lines = [f"weir-ir {version}", f"writer weir-signals {__version__}",
                  f"signal {'_'.join(self.name.split()) or 'signal'}"]
         for i, (name, ty) in enumerate(self.inputs):
@@ -863,10 +856,6 @@ class Signal:
             f.write(text)
 
     def _check_saveable(self) -> None:
-        if self.ir.two_exits:
-            raise WeirError([Diagnostic(
-                "W0501", f"`{self.name}` can't be saved: it reverses with a market-on-close argument", None,
-                "two exits per bar", [TWO_EXITS_NOT_YET])])
         diags, seen = [], set()
         for (fld, tz, src), loc in zip(self.ir.derived, self.ir.derived_locs or [None] * len(self.ir.derived)):
             # `session_open` / `session_close` read two fields (time of day and local date): name them once

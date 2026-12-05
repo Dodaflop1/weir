@@ -159,8 +159,7 @@ def signal_cases(seeds):
 
 
 def strategy_cases(seeds):
-    """The first ``len(seeds)`` random panel strategies that don't reverse (reversing ones run on the Python
-    engine only until design 0016's phase 2; tests/test_two_exits.py covers them)."""
+    """The first ``len(seeds)`` random panel strategies (reversing ones included: design 0016)."""
     out = []
     seed = seeds.start if isinstance(seeds, range) else min(seeds)
     while len(out) < len(seeds):
