@@ -110,7 +110,8 @@ class Orders:
         high, low, close or other inputs (W0106). With ``"reverse"``, a bar can
         then reverse at the open and close the new position at the close: its
         second exit is in ``exit2_price``, ``exit2_reason``, ``exit2_pnl``
-        (design 0016).
+        (design 0016). With sleeves, an instrument's delisting bar closes the
+        position whatever this says there, NaN included.
     breakeven
         A trigger level (a price, or ``from_entry(r)``): once a bar trades
         beyond it (the low below it for a long, the high above it for a short;
@@ -444,8 +445,9 @@ class Strategy(Signal):
             report(_diag("risk() sizing needs a stop", None, "no stop", ["add `stop=` to the Orders"]))
             return None
         if delist is not None:
-            # a delisting (the instrument's last bar) closes the position at that bar's close
-            moc = delist if not moc_given else Expr("or", (moc, delist), (), Bool, None)
+            # a delisting (the instrument's last bar) closes the position at that bar's close, whatever the
+            # rule says, NaN included (LUC-64)
+            moc = delist if not moc_given else delisting_wins(delist, moc)
             moc_given = True
         c, s = self.costs, self.size
         params = (policy, s.mode, s.value, s.point_value, self.sleeve, adv,
@@ -669,6 +671,14 @@ def _length(data, cols) -> int:
                 return int(v.num_rows)
             return len(v)
     return 0
+
+
+def delisting_wins(delist: Expr, rule: Expr) -> Expr:
+    """``delist``, or else ``rule``: true where the instrument delists, whatever
+    the rule says there (NaN included), the rule elsewhere. Not ``rule | delist``,
+    which is NaN wherever the rule is, a delisting bar included (LUC-64). Built
+    from existing ops (``where``, a constant), so no IR version changes."""
+    return Expr("where", (delist, Expr("const", (), (1.0,), Bool, None), rule), (), Bool, None)
 
 
 def delist_flags(g) -> np.ndarray:

@@ -469,7 +469,7 @@ FFF             5  -104.80
 - **`res.equity`** is the account per timestamp, and `res.stats()` its statistics. **`res.trades`** has every instrument's trades, with an `instrument` column. **`res["CCC"]`** is one instrument's sleeve: a `Result`, as in chapter 7.
 - **Each instrument trades on its own bars.** A sleeve gives exactly what the strategy gives alone on that instrument, with `capital / n`.
 
-When an instrument's last row comes before the panel's end, it has delisted. A position still open on that row is closed at its close, with costs, and the exit reason is `"close"`. `CCC` was a leader on its last day:
+When an instrument's last row comes before the panel's end, it has delisted. A position still open on that row is closed at its close, with costs, and the exit reason is `"close"`. This happens whatever the strategy's `exit_on_close` says on that bar, even when the rule is NaN there. `CCC` was a leader on its last day:
 
 ```python
 columns = ["entry_time", "exit_time", "entry_price", "exit_price", "reason"]
