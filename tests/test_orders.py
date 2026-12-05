@@ -32,6 +32,19 @@ import strategies as st  # noqa: E402
 from weir.research import random_entry_control  # noqa: E402
 
 
+def assert_plain_stats(test, stats):
+    """Every value of a stats() dict is a plain Python float or int (halves: a tuple of floats)."""
+    for key, value in stats.items():
+        if key == "halves":
+            test.assertIs(type(value), tuple, key)
+            test.assertEqual([type(v) for v in value], [float, float], key)
+        elif key == "trades":
+            test.assertIs(type(value), int, key)
+        else:
+            test.assertIs(type(value), float, key)
+    test.assertNotIn("np.", repr(stats))
+
+
 def same(a, b) -> bool:
     a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
     return a.shape == b.shape and bool(np.all((np.isnan(a) & np.isnan(b)) | (a.view(np.int64) == b.view(np.int64))))
@@ -533,6 +546,17 @@ class Hand(unittest.TestCase):
         self.assertAlmostEqual(new["max_drawdown_pct"], old["dd"], places=12)
         self.assertEqual(new["trades"], old["n"])
         self.assertAlmostEqual(new["profit_factor"], old["pf"], places=12)
+
+    def test_stats_are_plain_python_numbers(self):
+        # numpy 2 prints numpy scalars as np.float64(...), so stats() returns plain floats and ints.
+        df = ohlc(T=2_000, seed=1)
+        dated = df.set_index(pd.date_range("2020-01-01", periods=len(df), freq="h"))
+        quiet = ewo_strategy(0.0).backtest(df.iloc[:3])            # too short to trade: nan and inf values
+        for engine in ENGINES:
+            for name, res in [("bars", ewo_strategy(0.0).backtest(df, engine=engine)),
+                              ("dated", ewo_strategy(0.0).backtest(dated, engine=engine)), ("no trades", quiet)]:
+                with self.subTest(engine=engine, data=name):
+                    assert_plain_stats(self, res.stats())
 
 
 class Errors(unittest.TestCase):

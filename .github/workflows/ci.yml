@@ -54,7 +54,7 @@ jobs:
         shell: bash
         run: |
           PYTHONPATH=python python examples/quickstart.py
-          python examples/demo.py   # asserts Weir backtest == live; regenerates docs/*.svg
+          python examples/demo.py   # asserts Weir backtest == live; charts go to a temporary directory
           # the mistakes example must fail to compile, with 5 errors
           ! PYTHONPATH=python python examples/mistakes.py 2> err.txt
           grep -q "failed to compile (5 errors)" err.txt

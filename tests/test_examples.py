@@ -91,16 +91,12 @@ class Examples(unittest.TestCase):
         self.assertIn("identical: True", res.stdout)
 
     def test_demo(self):
-        # demo.py writes its charts to ../docs; run a copy so the repository's charts stay as committed.
-        examples = os.path.join(self.tmp, "examples")
-        os.makedirs(os.path.join(self.tmp, "docs"))
-        os.makedirs(examples)
-        for f in ("demo.py", "svgplot.py"):
-            shutil.copy(os.path.join(EXAMPLES, f), examples)
-        res = run([os.path.join(examples, "demo.py")], self.tmp)
+        # --out keeps the charts away from docs/, so the repository's charts stay as committed.
+        out = os.path.join(self.tmp, "charts")
+        res = run([os.path.join(EXAMPLES, "demo.py"), "--out", out], self.tmp)
         self.check(res, "demo.py")
-        self.assertEqual(sorted(os.listdir(os.path.join(self.tmp, "docs"))),
-                         ["demo_lookahead.svg", "demo_parity.svg", "demo_speed.svg"])
+        self.assertEqual(sorted(os.listdir(out)), ["demo_lookahead.svg", "demo_parity.svg", "demo_speed.svg"])
+        self.assertIn(f"to {out}", res.stdout)
 
     def test_mistakes_fails_to_compile(self):
         res = run([os.path.join(EXAMPLES, "mistakes.py")], self.tmp)
