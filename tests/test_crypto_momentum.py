@@ -15,6 +15,7 @@ import pandas as pd
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "case-studies", "crypto-momentum"))
+import fetch_data  # noqa: E402
 import study as st  # noqa: E402
 
 
@@ -113,6 +114,19 @@ class Survivorship(unittest.TestCase):
         eq, _ = st.simulate(w["price"], np.array([0, 7]), W, 0.0)
         self.assertAlmostEqual(eq[7], 0.01)
         self.assertEqual(st.delist_events(np.array([0, 7]), W, w["last_row"], len(dates)), 1)
+
+
+class Segments(unittest.TestCase):
+    def test_reuse_and_token_swaps_start_new_instruments(self):
+        d = pd.to_datetime(["2021-01-01", "2021-01-02", "2021-01-06", "2021-01-07", "2021-01-20", "2021-01-21"],
+                           utc=True)
+        swap = pd.DataFrame({"symbol": "X", "date": d, "close": [1.0, 1.1, 1100.0, 1000.0, 900.0, 950.0]})
+        crash = pd.DataFrame({"symbol": "Y", "date": d, "close": [1.0, 0.0002, 0.0001, 0.0001, 0.0001, 0.0001]})
+        out = fetch_data.split_segments(pd.concat([swap, crash]), gap_days=7)
+        # X: a 1000x jump after a 4-day halt (swap), then a 13-day gap (reuse)
+        self.assertEqual(list(out[out.symbol == "X"].instrument), ["X", "X", "X#2", "X#2", "X#3", "X#3"])
+        # Y: a -99.98% day with no halt is a real crash, kept in one instrument
+        self.assertEqual(list(out[out.symbol == "Y"].instrument), ["Y", "Y", "Y", "Y", "Y#2", "Y#2"])
 
 
 class PortfolioStep(unittest.TestCase):

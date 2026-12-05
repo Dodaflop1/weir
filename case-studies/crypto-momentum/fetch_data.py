@@ -53,6 +53,7 @@ FILE_URL = "https://data.binance.vision/data/spot/monthly/klines/{sym}/1d/{sym}-
 PREFIX = "data/spot/monthly/klines/"
 FIRST_MONTH = "2020-01"
 WORKERS = 4                    # at most 4 concurrent requests
+REDENOMINATION = 10.0       # a price ratio across a trading halt that marks a token swap
 USER_AGENT = "weir-case-study/1.0 (research; polite downloader)"
 
 # --- The universe -------------------------------------------------------------------------------------------
@@ -159,7 +160,7 @@ def download(sym: str, month: str) -> str:
         return "cached"
     os.makedirs(os.path.dirname(path), exist_ok=True)
     try:
-        raw = get(FILE_URL.format(sym=sym, month=month))
+        raw = get(urllib.parse.quote(FILE_URL.format(sym=sym, month=month), safe=":/"))  # some symbols are not ASCII
     except urllib.error.HTTPError as e:
         if e.code == 404:
             return "missing"
@@ -212,20 +213,29 @@ def build(files: dict[str, list[str]], last_month: str, gap_days: int) -> None:
         "archive_end": str(end.date()), "symbols": int(panel["symbol"].nunique()),
         "instruments": int(uni.shape[0]), "delisted": int(uni["delisted"].sum()),
         "monthly_files": int(sum(len(v) for v in files.values())), "rows": int(len(panel)),
-        "gap_days_for_new_instrument": gap_days,
+        "gap_days_for_new_instrument": gap_days, "redenomination_ratio": REDENOMINATION,
     }
     json.dump(meta, open(os.path.join(DATA, "meta.json"), "w"), indent=1)
     print(json.dumps(meta, indent=1))
 
 
 def split_segments(panel: pd.DataFrame, gap_days: int) -> pd.DataFrame:
-    """A symbol whose data stops for more than `gap_days` and then resumes is split into separate
-    instruments: LUNAUSDT is Terra's LUNA until May 2022 and the relaunched LUNA 2.0 after it. Joining them
-    would book the jump from $0.0001 to $5 as a return. Each later segment gets a '#2', '#3' suffix, so the
-    first segment delists and the next one lists as a new coin, with no history."""
+    """Split a symbol into separate instruments where its prices stop being one coin's:
+
+    - **Reuse:** data stops for more than `gap_days` and then resumes. LUNAUSDT is Terra's LUNA until
+      May 2022 and the relaunched LUNA 2.0 after it; joined, the jump from $0.00005 to $5 is a "return".
+    - **Redenomination:** trading halts for 2+ days and the price comes back more than REDENOMINATION
+      times higher or lower (a token swap: COCOS 1:1000 and DREP 1:100 up, SUN, QUICK and BNX down). The
+      largest move across a halt that is not a swap is BTCST's -87%, and LUNA's -99.97% day had no halt.
+
+    Each later segment gets a '#2', '#3' suffix. The earlier one then ends ("delists") at its last close,
+    which for a swap is also what a holder kept: tokens are exchanged at the swap ratio."""
     out = []
     for sym, g in panel.groupby("symbol", sort=True):
-        seg = (g["date"].diff() > pd.Timedelta(days=gap_days)).cumsum().to_numpy()
+        gap = g["date"].diff()
+        jump = np.abs(np.log(g["close"] / g["close"].shift())) > np.log(REDENOMINATION)
+        new = (gap > pd.Timedelta(days=gap_days)) | ((gap >= pd.Timedelta(days=2)) & jump)
+        seg = new.cumsum().to_numpy()
         name = np.where(seg == 0, sym, sym + "#" + (seg + 1).astype(str))
         out.append(g.assign(instrument=name))
     return pd.concat(out, ignore_index=True)

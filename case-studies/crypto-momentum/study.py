@@ -321,8 +321,9 @@ def main() -> None:
           f"{meta['symbols']} symbols, {meta['instruments']} instruments ({meta['delisted']} delisted), "
           f"{meta['monthly_files']} monthly files")
     split = uni[uni["instrument"].str.contains("#")]
-    print(f"   symbols reused after a gap of more than {meta['gap_days_for_new_instrument']} days, split into new "
-          f"instruments: {', '.join(split['instrument'])}" if len(split) else "   no symbol reuse found")
+    print(f"   split into a new instrument (symbol reused after a gap of more than {meta['gap_days_for_new_instrument']} "
+          f"days, or a token swap: a {meta['redenomination_ratio']:.0f}x price change across a trading halt): "
+          f"{', '.join(split['instrument'])}" if len(split) else "   no symbol reuse or token swap found")
     luna = long.xs("LUNAUSDT", level="instrument") if "LUNAUSDT" in long.index.get_level_values(1) else None
     if luna is not None:
         print(f"   LUNAUSDT (Terra) last close {luna.index[-1]:%Y-%m-%d}: ${luna['close'].iloc[-1]:.6f} "
