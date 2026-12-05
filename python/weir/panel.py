@@ -54,7 +54,7 @@ def kind(data, cols) -> str | None:
 class Long:
     """One row per (timestamp, instrument) pair, in the order the result is returned."""
     us: np.ndarray        # (R,) float microseconds: the timestamp key
-    labels: object        # (R,) timestamp labels as given (for error messages)
+    labels: object        # (R,) timestamp labels as given, an array or a pandas Index (for error messages)
     instruments: object   # (R,) instrument labels
     src: dict             # input name -> (R,) values
     index: object         # the result's pandas index
@@ -81,7 +81,7 @@ def from_long(df, cols: dict) -> Long:
             raise ValueError(f"input `{name}` has {len(v)} rows, but the panel has {len(idx)}")
         src[name] = v
     us = _time_us(times, "the timestamp level of the index")
-    return Long(us, np.asarray(times), np.asarray(insts, dtype=object), src, idx, times)
+    return Long(us, times, np.asarray(insts, dtype=object), src, idx, times)  # labels: only for messages
 
 
 def from_wide(data, cols: dict) -> Long:
