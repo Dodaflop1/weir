@@ -12,6 +12,18 @@ result on main before LUC-54 (generated once, never regenerated):
     git worktree add /tmp/before d67e734   # main before LUC-54
     cp tests/two_exits_compat.py /tmp/before/tests/
     cd /tmp/before && python scripts/build_engine.py && python tests/two_exits_compat.py > two_exits_compat.json
+
+LUC-64 (a delisting wins over a NaN ``exit_on_close``) changed some of these
+digests on purpose. ``tests/fixtures/two_exits_compat_luc64.json`` holds only
+those, recorded the same way on ``d67e734`` with the old
+``Expr("or", (moc, delist), ...)`` in ``Strategy._broker`` replaced by
+``where(delist, true, moc)``, and kept only where they differ from the first
+fixture. They are 23 sleeve strategies with ``exit_on_close``: all change their
+saved text and ``to_text()`` (``or`` became ``const`` and ``where``), and 5
+change their outputs, on one delisting bar each, where ``on_close`` goes from 0
+to 1 with the sleeve flat (no trade changes). The branch gives the same 23
+digests. With the old ``or`` patched back in (``test_delisting_rule.ored``),
+every digest still equals the first fixture; ``Compatibility`` checks both.
 """
 
 import hashlib

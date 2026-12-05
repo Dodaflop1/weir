@@ -52,6 +52,7 @@ from test_guarantees import same  # noqa: E402
 from test_live_panel import check_live, feed  # noqa: E402
 from test_orders import naive_replay, ohlc  # noqa: E402
 from test_panel_strategies import bars_matrix, ohlc_panel, row_schedule  # noqa: E402
+import weir  # noqa: E402
 from weir import (Bool, Costs, Orders, Price, Ratio, Time, WeirError, WeirWarning, contracts, ema,  # noqa: E402
                   engine_py, from_entry, hour, lag, limit, load_state, notional, orders, panel,
                   percent_of_equity, risk, rolling_max, rolling_min, strategy, units, where)
@@ -76,9 +77,10 @@ def reversing_strategy(seed, *, sleeves=None, capital=None, alone=False, clock=N
     from constants, ``lag(flag, 1)``, rules on this bar's open, a clock rule
     (``clock=True``, single instruments: needs a ``t`` input) or nothing.
     ``alone=True``: the same rules without sleeves, with the market-on-close
-    ORed with ``lag(dn, 1) > 0.5``, where ``dn`` is the delisting flag moved
-    one bar earlier: the instrument's delisting as a market-on-close known
-    before the close (D6's single-instrument rule)."""
+    ``where(lag(dn, 1) > 0.5, True, rule)``, where ``dn`` is the delisting
+    flag moved one bar earlier: the instrument's delisting as a market-on-close
+    known before the close, winning over the rule as with sleeves (D6's
+    single-instrument rule; LUC-64)."""
     rng = np.random.default_rng(seed)
     entry_kind = int(rng.integers(3))      # sig, sig as a side on every bar, an EMA cross
     moc_kind = int(rng.integers(7))        # True, False, lag(flag), open rule, both, clock, none
@@ -110,7 +112,7 @@ def reversing_strategy(seed, *, sleeves=None, capital=None, alone=False, clock=N
                6: None}[moc_kind]
         if dn is not None:
             known = lag(dn, 1) > 0.5
-            moc = known if moc is None else (known if moc is False else (moc | known if moc is not True else True))
+            moc = known if moc is None else (known if moc is False else (where(known, True, moc) if moc is not True else True))
         stop = target = None
         if level_kind == 1:
             stop, target = rolling_min(low, slow), rolling_max(high, slow) * 1.01
@@ -289,20 +291,15 @@ def live_steps(s, df, engine="python"):
 def delisting_failures(s: Strategy, df, res) -> list:
     """No sleeve keeps a position after its delisting bar (unless that bar has no prices).
 
-    Also skipped: a delisting right after a bar with no prices. There the
+    Delistings right after a bar with no prices are checked too: there the
     strategy's own ``exit_on_close`` rule can be NaN (it reads the last bar),
-    and the delisting flag is ORed into it, so NaN wins and the position stays
-    open. That predates design 0016 (0004, phase 5; reproduced on main with a
-    non-reversing strategy) and changing it would change existing outputs, so
-    it is reported separately rather than fixed here."""
+    and the delisting wins over it (LUC-64)."""
     g = panel.grid(panel.from_long(df, {}))
     flags = delist_flags(g)
     c, o = df["close"].to_numpy(), df["open"].to_numpy()
     bad = []
     for name in res.instruments:
         rows = res._rows[name]
-        if len(rows) >= 2 and np.isnan(c[rows[-2]]):
-            continue
         if flags[rows[-1]] and not np.isnan(c[rows[-1]]) and not np.isnan(o[rows[-1]]):
             if res[name].bars["position"].iloc[-1] != 0.0 or name in res.open_trades:
                 bad.append(f"{name} delisted with a position open")
@@ -588,6 +585,39 @@ class Hand(unittest.TestCase):
         pd.testing.assert_frame_equal(rev.backtest(live.log, engine=engine).trades, res.trades)
 
 
+    def test_a_reversal_pending_on_a_delisting_bar_with_a_nan_exit_on_close(self):
+        """LUC-64 with design 0016: the reversal is signalled two bars before A's delisting, waits through a
+        bar with no prices, and fills at the delisting bar's open. ``exit_on_close`` reads the bar with no
+        prices, so it is NaN there, but the delisting closes the new position anyway: two exits, the same
+        bits on both engines."""
+        @strategy(size=percent_of_equity(40), costs=Costs(commission_pct=0.1, commission_per_order=1.0,
+                                                          slippage=0.05), capital=20_000.0, sleeves=2)
+        def rev_nan(open: Price, high: Price, low: Price, close: Price, sig: Ratio) -> Orders:
+            return Orders(entry=sig, exit_on_close=open < lag(close, 1), when_in_position="reverse")
+
+        nan = math.nan
+        t = pd.date_range("2024-01-01", periods=5, freq="D")
+        rows = [(t[0], "A", 10, 11, 9, 10.5, 1), (t[1], "A", 10.75, 12, 10, 11.5, -1),
+                (t[2], "A", nan, nan, nan, nan, 0), (t[3], "A", 12.5, 13, 11, 11.75, 0),
+                *[(t[i], "B", 5, 5.5, 4.5, 5 + i / 8, 0) for i in range(5)]]
+        df = pd.DataFrame([r[2:] for r in rows], columns=["open", "high", "low", "close", "sig"],
+                          index=pd.MultiIndex.from_tuples([r[:2] for r in rows], names=["t", "inst"])).astype(float)
+        results = {engine: quiet(rev_nan.backtest, df, engine=engine) for engine in engines()}
+        for engine, res in results.items():
+            a = res["A"].bars
+            with self.subTest(engine=engine):
+                self.assertTrue(np.isnan(a["on_close"].iloc[-1]) or a["on_close"].iloc[-1] == 1.0)
+                self.assertEqual((a["exit_reason"].iloc[-1], a["exit2_reason"].iloc[-1], a["position"].iloc[-1]),
+                                 (REVERSE, CLOSE, 0.0))
+                self.assertEqual(list(res["A"].trades.reason), ["reverse", "close"])
+                self.assertEqual(res.open_trades, {})
+        if "rust" in results:
+            py, rs = results["python"], results["rust"]
+            self.assertTrue(same(bars_matrix(rs), bars_matrix(py)))
+            self.assertTrue(same(rs.equity.to_numpy(), py.equity.to_numpy()))
+            pd.testing.assert_frame_equal(rs.trades, py.trades)
+
+
 class BothEngines(unittest.TestCase):
     """Phase 2: two-exit programs have IR 10 text, run on Rust ("auto" picks it) and snapshot."""
 
@@ -683,18 +713,73 @@ class Refusals(unittest.TestCase):
         self.assertNotIn("could hold two exits", text)
 
 
+def compat_fixture(luc64=True) -> dict:
+    """The digests on main before LUC-54, with LUC-64's deliberate changes laid over them (``luc64``)."""
+    with open(os.path.join(HERE, "fixtures", "two_exits_compat.json")) as f:
+        before = json.load(f)
+    if luc64:
+        with open(os.path.join(HERE, "fixtures", "two_exits_compat_luc64.json")) as f:
+            for name, d in json.load(f).items():
+                before[name] = {**before[name], **d}
+    return before
+
+
 class Compatibility(unittest.TestCase):
-    def test_programs_without_a_second_exit_slot_are_unchanged(self):
+    def test_with_the_old_delisting_rule_nothing_changed(self):
+        """With LUC-64 reverted (the delisting ORed into the rule), every digest is the first fixture's: the
+        overlay holds only what LUC-64 changes."""
         import two_exits_compat
-        with open(os.path.join(HERE, "fixtures", "two_exits_compat.json")) as f:
-            before = json.load(f)
+        from test_delisting_rule import PLANTED
+        before = compat_fixture(luc64=False)
+        with PLANTED:
+            now = two_exits_compat.digests()
+        for name, d in now.items():
+            for key, want in before[name].items():
+                if key in d or not key.endswith("_rust"):
+                    with self.subTest(name=name, key=key):
+                        self.assertEqual(d.get(key), want)
+
+    def test_luc64_changes_only_on_close_on_flat_delisting_bars(self):
+        """Each program whose outputs LUC-64 changes differs from its run under the old rule only in
+        ``on_close``, 0 -> 1, on delisting bars where the sleeve is flat, on both engines."""
+        import two_exits_compat
+        from test_delisting_rule import PLANTED
+        with open(os.path.join(HERE, "fixtures", "two_exits_compat_luc64.json")) as f:
+            luc64 = json.load(f)
+        self.assertEqual(len(luc64), 23)
+        changed = {n for n, d in luc64.items() if "bars_python" in d}
+        self.assertEqual(len(changed), 5)
+        with PLANTED:
+            old = {n: s for n, s, _ in two_exits_compat.cases() if n in changed}
+        for name, s, df in two_exits_compat.cases():
+            if name not in changed:
+                continue
+            flags = delist_flags(panel.grid(panel.from_long(df, {})))
+            for engine in (["python", "rust"] if weir.engine() == "rust" else ["python"]):
+                with self.subTest(name=name, engine=engine):
+                    a = quiet(old[name].backtest, df, engine=engine)
+                    b = quiet(s.backtest, df, engine=engine)
+                    x, y = (r.bars[list(s.output_names)].to_numpy() for r in (a, b))
+                    diff = ~((x == y) | (np.isnan(x) & np.isnan(y)))
+                    rows, cols = np.nonzero(diff)
+                    self.assertGreater(len(rows), 0)
+                    self.assertEqual({s.output_names[c] for c in cols}, {"on_close"})
+                    self.assertTrue(flags[rows].all())
+                    self.assertTrue((x[rows, cols] == 0.0).all() and (y[rows, cols] == 1.0).all())
+                    self.assertTrue((b.bars["position"].to_numpy()[rows] == 0.0).all())
+                    self.assertTrue(a.trades.equals(b.trades))
+
+    def test_programs_without_a_second_exit_slot_are_unchanged(self):
+        """Unchanged since main before LUC-54, but for LUC-64's deliberate changes (the overlay)."""
+        import two_exits_compat
+        before = compat_fixture()
         now = two_exits_compat.digests()
         self.assertEqual(sorted(now), sorted(before))
         for name, d in now.items():
             for key, want in before[name].items():  # bars_rust / trades_rust only where the engine is built
                 if key in d or not key.endswith("_rust"):
                     with self.subTest(name=name, key=key):
-                        self.assertEqual(d.get(key), want, f"{name}: `{key}` differs from main before LUC-54")
+                        self.assertEqual(d.get(key), want, f"{name}: `{key}` differs from main before LUC-54 (+ LUC-64)")
         self.assertGreater(sum("bars_python" in d for d in before.values()), 80)  # outputs, not only text
 
 

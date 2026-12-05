@@ -169,3 +169,18 @@ def _random_entry_control_panel(strategy, res, data, cols, *, runs, seed, start,
             "median": float(np.median(ok)) if len(ok) else float("nan"),
             "p5": float(np.percentile(ok, 5)) if len(ok) else float("nan"),
             "p95": float(np.percentile(ok, 95)) if len(ok) else float("nan")}
+
+
+# Overfitting statistics on a returns matrix (design 0017, phase 1).
+from .overfitting import (
+    choice,
+    deflated_sharpe,
+    effective_trials,
+    ic_series,
+    integers,
+    loguniform,
+    pbo,
+    random_settings,
+    uniform,
+    walk_forward,
+)

@@ -69,6 +69,8 @@ ARITY = {
     "cs_sum": 3,
     # a panel strategy's account total (design 0004, phase 5): (x, -, -), params (n_sleeves, sleeve); IR 8
     "cs_account": 3,
+    # a higher timeframe's accessor (design 0018): (x, t), params (kind, mode, period, origin, bar, table)
+    "tf": 2,
 }
 CS_OPS = {op for op in ARITY if op.startswith("cs_")}
 STATELESS = {"neg", "abs", "sign", "log", "exp", "sqrt", "not", "isnan", "pow", "add", "sub", "mul", "div",
@@ -82,7 +84,9 @@ _STATE = {"lag": lambda p: p[0], "rsum": lambda p: p[0] + 6, "rmean": lambda p: 
           "icumsum": lambda p: 1, "irsum": lambda p: p[0] + 2, "cs_account": lambda p: 1,
           # time windows: the fixed part only; they also keep 2 floats per tick inside the window
           "trsum": lambda p: 6, "trmean": lambda p: 6, "trvar": lambda p: 7, "trstd": lambda p: 7,
-          "trmin": lambda p: 1, "trmax": lambda p: 1, "tema": lambda p: 4}
+          "trmin": lambda p: 1, "trmax": lambda p: 1, "tema": lambda p: 4,
+          # bucket bounds, accumulators (with compensation), count, flags, the completed value with its bounds
+          "tf": lambda p: 16}
 TIME_WINDOWS = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax"}
 # the portfolio broker (design 0015): a cross-lane node with per-lane outputs and one shared account; IR 9
 PORTFOLIO_OP = "portfolio"
@@ -107,6 +111,10 @@ class Node:
     params: tuple
     ty: Type
     body: Body | None = None
+    # A stateful node on a higher timeframe (design 0018, D7) steps only on
+    # rows where this node (a `tf ... closed` node before it) is true, and
+    # holds its output in between.
+    gate: int | None = None
 
     @property
     def n_out(self) -> int:
@@ -126,6 +134,8 @@ def _state_floats(nodes) -> int:
             total += n.body.n_inputs + _state_floats(n.body.nodes)
         elif n.op in _STATE:
             total += int(_STATE[n.op](n.params))
+        if n.gate is not None:
+            total += n.n_out  # the held output
     return total
 
 
@@ -159,6 +169,8 @@ class IR:
     derived_locs: list = field(default_factory=list)
     # Source location of the first `cs_*` op, if any
     cs_loc: Loc | None = None
+    # Source location of the first timeframe accessor, if any (design 0018)
+    tf_loc: Loc | None = None
 
     @property
     def output(self) -> int:
@@ -190,6 +202,9 @@ class IR:
 
     def node_lines(self) -> list:
         """The lines from ``inputs`` to the output line."""
+        if self.timeframes:
+            raise ValueError("a program with a timeframe has no IR text yet: the Rust engine and the IR come with "
+                             "phase 3 of design 0018")
         lines = [f"inputs {len(self.inputs)}"]
         if self.lanes:
             lines.append("lanes 1")
@@ -233,6 +248,11 @@ class IR:
         return any(n.op == PORTFOLIO_OP for n in self.walk())
 
     @cached_property
+    def timeframes(self) -> bool:
+        """Whether the program has a higher timeframe (design 0018); only the Python engine runs it yet."""
+        return any(n.op == "tf" for n in self.walk())
+
+    @cached_property
     def two_exits(self) -> bool:
         """Whether the program has a broker with two exit slots (design 0016; IR 10)."""
         return any(n.op == "broker" and engine_py.broker_two_exits(n.params) for n in self.walk())
@@ -274,10 +294,11 @@ class _Lowerer:
         self.derived = derived if derived is not None else []
         self.derived_locs: list = []
         self.cs_loc = None
+        self.tf_loc = None
 
-    def intern(self, op, args, params, ty, body=None) -> int:
+    def intern(self, op, args, params, ty, body=None, gate=None) -> int:
         nodes = self.nodes
-        key = (op, args, params, body)
+        key = (op, args, params, body, gate)
         if ty.tick is not None:
             key += (ty.tick,)
         if key in self.cse:
@@ -286,7 +307,7 @@ class _Lowerer:
             fn = engine_py._node_fn(op, params)
             value = fn(*[nodes[a].params[0] for a in args])
             return self.intern("const", (), (value,), ty)
-        nodes.append(Node(op, args, params, ty, body))
+        nodes.append(Node(op, args, params, ty, body, gate))
         self.cse[key] = len(nodes) - 1
         return len(nodes) - 1
 
@@ -300,7 +321,7 @@ class _Lowerer:
                 continue
             if not ready:
                 stack.append((e, True))
-                for a in reversed(e.args):
+                for a in reversed(e.args if e.gate is None else (*e.args, e.gate)):
                     if id(a) not in memo:
                         stack.append((a, False))
                 continue
@@ -321,17 +342,19 @@ class _Lowerer:
                     self.derived_locs.append(e.loc)
                 memo[id(e)] = self.intern("input", (), (float(self.n_inputs + self.derived.index(key)),), Ratio)
             elif e.op == "scan":
-                memo[id(e)] = self.scan(e, args, params)
+                memo[id(e)] = self.scan(e, args, params, None if e.gate is None else memo[id(e.gate)])
             elif e.op in MULTI_OUT:
                 memo[id(e)] = idx = self.intern(e.op, args, params, e.ty)
                 self.slots(idx, e.out_types)
             else:
                 if e.op in CS_OPS and self.cs_loc is None:
                     self.cs_loc = e.loc
-                memo[id(e)] = self.intern(e.op, args, params, e.ty)
+                if e.op == "tf" and self.tf_loc is None:
+                    self.tf_loc = e.loc
+                memo[id(e)] = self.intern(e.op, args, params, e.ty, gate=None if e.gate is None else memo[id(e.gate)])
         return [memo[id(r)] for r in roots]
 
-    def scan(self, e, cap_idx, inits) -> int:
+    def scan(self, e, cap_idx, inits, gate=None) -> int:
         # Captures that lowered to the same node share one body input;
         # captures that folded to constants are copied into the body.
         args: list[int] = []
@@ -351,7 +374,7 @@ class _Lowerer:
                                else capture_inputs[i])
         outputs = tuple(sub.run(list(step_outputs)))
         body = Body(k, k + len(args), tuple(sub.nodes), outputs)
-        idx = self.intern("scan", tuple(args), inits, e.ty, body)
+        idx = self.intern("scan", tuple(args), inits, e.ty, body, gate)
         self.slots(idx, [s.ty for s in states])
         return idx
 
@@ -368,7 +391,7 @@ def lower(outputs, n_inputs: int) -> IR:
     roots = list(outputs) if isinstance(outputs, (list, tuple)) else [outputs]
     lw = _Lowerer(n_inputs)
     outs = lw.run(roots)
-    return IR([], lw.nodes, outs, lw.derived, lw.derived_locs, lw.cs_loc)
+    return IR([], lw.nodes, outs, lw.derived, lw.derived_locs, lw.cs_loc, lw.tf_loc)
 
 
 # ---------------------------------------------------------------------------
@@ -417,7 +440,14 @@ def _resolve_return(ann):
 # ---------------------------------------------------------------------------
 def _engine(engine: str | None, ir: IR | None = None):
     """The engine module for ``engine`` (None: Python). ``ir`` is the program to run, for a program only one
-    engine runs; there is none since design 0016's phase 2 (two exit slots, now on Rust too)."""
+    engine runs: a timeframe (design 0018, until its phase 3). A broker with two exit slots runs on both
+    (design 0016, phase 2)."""
+    if ir is not None and ir.timeframes:
+        # design 0018, phase 1: only the Python reference engine runs timeframes (as 0004 phase 2 did with cs_*)
+        if engine == "rust":
+            raise RuntimeError("this signal uses a timeframe, which only the Python engine runs yet (the Rust "
+                               "engine comes with phase 3 of design 0018); use engine=\"auto\" or \"python\"")
+        return None
     if engine in (None, "auto", "rust"):
         from . import engine_rust
         if engine_rust.available():
@@ -677,7 +707,12 @@ class Signal:
         """The program as both engines load it: :meth:`saved_ir` (what
         ``save`` writes, so a snapshot's fingerprint is the one
         ``Program::load`` gives the saved file in Rust), or, for a program
-        that can't be saved (calendar fields, portfolios), the engine's IR text."""
+        that can't be saved (calendar fields, portfolios), the engine's IR text.
+        None for a program with a timeframe (design 0018, phase 1, until phase
+        3): it has no IR text yet, so it runs on the Python engine and can't be
+        snapshotted (its fingerprint refuses)."""
+        if self.ir.timeframes:
+            return None
         try:
             return self.saved_ir()
         except WeirError:
@@ -857,6 +892,12 @@ class Signal:
 
     def _check_saveable(self) -> None:
         diags, seen = [], set()
+        if self.ir.timeframes:
+            diags.append(Diagnostic(
+                "W0503", f"`{self.name}` can't be saved yet: it uses a timeframe", self.ir.tf_loc, "timeframe",
+                ["only the Python engine runs timeframes in this release; the Rust engine and the saved form "
+                 "(IR text) come with phase 3 of design 0018",
+                 "run this signal from Python: `backtest` and `live` work as usual"]))
         for (fld, tz, src), loc in zip(self.ir.derived, self.ir.derived_locs or [None] * len(self.ir.derived)):
             # `session_open` / `session_close` read two fields (time of day and local date): name them once
             session = fld == "time_of_day" or (fld == "local_date" and loc is not None and any(
@@ -909,13 +950,28 @@ class Signal:
                 args = ", ".join(f"%{a}" for a in n.args)
                 inits = ", ".join(("True" if p else "False") if t.is_bool else num(p)
                                   for p, t in zip(n.params, [n.body.nodes[j].ty for j in range(n.body.n_state)]))
-                rhs = f"scan({args}; init {inits})"
+                clock = ""
+                if n.gate is not None:
+                    from .timeframes import period_label
+                    g = nodes[n.gate]
+                    clock = f"[{period_label(g.params[2], g.params[3])}]"
+                rhs = f"scan{clock}({args}; init {inits})"
             elif n.op == "slot":
                 rhs = f"output {int(n.params[0])} of %{n.args[0]}"
+            elif n.op == "tf":
+                from .timeframes import KINDS, SO_FAR, VALUE_KINDS, period_label
+                kind, label = KINDS[int(n.params[0])], period_label(n.params[2], n.params[3])
+                head = f"so_far[{label}]" if n.params[1] == SO_FAR else f"tf[{label}]"
+                rhs = f"{head}.{kind}(%{n.args[0]})" if kind in VALUE_KINDS else f"{head}.{kind}"
             else:
                 args = ", ".join(f"%{a}" for a in n.args)
                 ps = ", ".join(num(p) for p in n.params)
-                rhs = f"{n.op}({args}{', ' + ps if ps else ''})"
+                clock = ""
+                if n.gate is not None:
+                    from .timeframes import period_label
+                    g = nodes[n.gate]
+                    clock = f"[{period_label(g.params[2], g.params[3])}]"
+                rhs = f"{n.op}{clock}({args}{', ' + ps if ps else ''})"
             unit = n.ty.name + (" (ticks)" if n.ty.tick is not None else "")
             out.append(f"{indent}%{i:<3} = {rhs:<34} : {unit}")
             if n.body is not None:

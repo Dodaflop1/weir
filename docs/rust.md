@@ -1,6 +1,6 @@
 # Running signals from Rust
 
-Weir compiles signals in Python, where the unit, type and lookahead checks live, and runs them on a Rust engine. The engine is also a Rust crate, [`weir-signals`](../engine/) (imported as `weir_signals`), so a production process can load a compiled signal and run it with no Python at all. The design is [0006](design/0006-rust-api.md).
+Weir compiles signals in Python, where the unit, type and lookahead checks live, and runs them on a Rust engine. The engine is also a Rust crate, [`weir-signals`](https://crates.io/crates/weir-signals) ([source](../engine/), imported as `weir_signals`), so a production process can load a compiled signal and run it with no Python at all. The design is [0006](design/0006-rust-api.md).
 
 The workflow has two steps:
 
@@ -8,6 +8,15 @@ The workflow has two steps:
 2. **In Rust**, load the file with `Program::load` and feed it ticks through a `Stream`.
 
 The results are the same bits as `backtest()` and `live()` in Python.
+
+The crate is [on crates.io](https://crates.io/crates/weir-signals) with the same version as the Python package, from 0.4.0:
+
+```toml
+[dependencies]
+weir-signals = "0.4"
+```
+
+Its API documentation is on [docs.rs](https://docs.rs/weir-signals).
 
 ## Saving a program (Python)
 
