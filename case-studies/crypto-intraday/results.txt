@@ -1,0 +1,339 @@
+ATR TREND AND UT BOT ON 15-MINUTE BARS OF THE 20 LARGEST BINANCE COINS, CHOSEN MONTH BY MONTH
+   data: Binance archive, daily panel downloaded 2026-12-05 (for the ranking), 15-minute klines of every member
+   81 months (2020-02 to 2026-10), top 20 by the previous month's quote volume: 208 distinct coins were ever members
+   15-minute panel: 7,527,026 bars; 2,649 monthly files (350 MB zipped), downloaded in 7 min
+   members every month: BNB, BTC, ETH, XRP
+   member months per coin: median 2, 91 coins were members for one month only
+   later delisted (their Binance USDT pair stopped trading before the archive's last month): 36
+      BEARUSDT       member  1 months (2020-04 to 2020-04), last traded 2020-03-31
+      BULLUSDT       member  1 months (2020-04 to 2020-04), last traded 2020-03-31
+      ERDUSDT        member  1 months (2020-08 to 2020-08), last traded 2020-08-31
+      BTTUSDT        member  4 months (2020-02 to 2021-06), last traded 2022-01-17
+      GXSUSDT        member  1 months (2022-01 to 2022-01), last traded 2022-04-25
+      LUNAUSDT       member 11 months (2021-04 to 2022-06), last traded 2022-05-13
+      FTTUSDT        member  2 months (2021-10 to 2022-12), last traded 2022-11-15
+      YFIIUSDT       member  3 months (2020-10 to 2020-12), last traded 2023-08-22
+      XMRUSDT        member  3 months (2020-02 to 2020-11), last traded 2024-02-20
+      WAVESUSDT      member  3 months (2022-04 to 2022-07), last traded 2024-06-17
+      OMGUSDT        member  4 months (2020-06 to 2021-12), last traded 2024-06-17
+      AGIXUSDT       member  1 months (2023-04 to 2023-04), last traded 2024-07-01
+      GALUSDT        member  1 months (2022-06 to 2022-06), last traded 2024-07-15
+      BONDUSDT       member  1 months (2023-11 to 2023-11), last traded 2024-07-22
+      RNDRUSDT       member  4 months (2023-05 to 2024-06), last traded 2024-07-22
+      LOOMUSDT       member  2 months (2023-10 to 2023-11), last traded 2024-08-26
+      FRONTUSDT      member  1 months (2023-10 to 2023-10), last traded 2024-08-27
+      MATICUSDT      member 37 months (2020-02 to 2024-03), last traded 2024-09-10
+      UNFIUSDT       member  1 months (2022-07 to 2022-07), last traded 2024-11-06
+      WRXUSDT        member  2 months (2020-04 to 2020-05), last traded 2024-12-25
+      BLZUSDT        member  2 months (2023-09 to 2023-10), last traded 2024-12-25
+      FTMUSDT        member 19 months (2021-10 to 2024-10), last traded 2025-01-13
+      BNXUSDT#2      member  1 months (2025-03 to 2025-03), last traded 2025-03-18
+      LINAUSDT       member  2 months (2023-06 to 2023-07), last traded 2025-03-28
+      EOSUSDT        member 19 months (2020-02 to 2025-05), last traded 2025-05-26
+      BSWUSDT        member  1 months (2022-05 to 2022-05), last traded 2025-07-04
+      HIFIUSDT       member  1 months (2023-10 to 2023-10), last traded 2025-09-17
+      PERPUSDT       member  1 months (2023-10 to 2023-10), last traded 2025-11-12
+      FLMUSDT        member  1 months (2023-10 to 2023-10), last traded 2025-11-12
+      OMUSDT         member  1 months (2025-05 to 2025-05), last traded 2026-03-02
+      SXPUSDT        member  9 months (2020-09 to 2023-05), last traded 2026-04-01
+      LRCUSDT        member  1 months (2021-12 to 2021-12), last traded 2026-04-01
+      HOOKUSDT       member  3 months (2023-01 to 2023-03), last traded 2026-04-01
+      DENTUSDT       member  1 months (2021-05 to 2021-05), last traded 2026-04-28
+      TONUSDT        member  4 months (2024-09 to 2026-07), last traded 2026-06-30
+      ICXUSDT        member  1 months (2020-03 to 2020-03), last traded 2026-09-03
+   entries only in a member month, exits always; sleeves=208, capital $2,080,000 ($10,000 a coin); Sharpe annualised from daily equity (365 days), Lo (2002) 95% interval; exposure and return on deployed capital from 15-minute bars
+   (ATR Trend's stop/target percentiles: 16 s of Python over all bars)
+
+A. THE ACCOUNT
+   ATR TREND + MA (long and short, as published; 10% of the sleeve per trade)
+      costs: the script's 0.04% commission  [rust engine, 20 s]
+         account: Sharpe -0.74 (95% CI -1.49 to +0.01) | return -1.3% (-0.2%/yr) | max DD -1.3% | 16,555 trades | halves -0.58 / -0.93
+         exposure: average 0.5% of equity (max 1.1%); return on capital deployed -39.4%/yr
+         coins that traded: 206 of 208
+         per-coin Sharpe:  median -0.16 (quartiles -0.82 to +0.71), 44% positive
+         per-coin return:  median -0.5% (quartiles -3.1% to +1.7%), 42% positive
+         trades: 16,555; 123 per coin per year of membership (median coin 118, most 256)
+         closed at a coin's last bar: 2 at a delisting (P&L $-21), 0 at the end of a coin's data (P&L $+0)
+         coins later delisted that traded: 34, their sleeves' P&L $-4,708
+      costs: Binance taker fee, 0.1% per side  [rust engine, 16 s]
+         account: Sharpe -1.25 (95% CI -2.00 to -0.50) | return -2.2% (-0.3%/yr) | max DD -2.2% | 16,555 trades | halves -1.06 / -1.48
+         exposure: average 0.5% of equity (max 1.1%); return on capital deployed -67.1%/yr
+         coins that traded: 206 of 208
+         per-coin Sharpe:  median -0.25 (quartiles -0.97 to +0.59), 40% positive
+         per-coin return:  median -0.9% (quartiles -3.5% to +1.3%), 39% positive
+         trades: 16,555; 123 per coin per year of membership (median coin 118, most 256)
+         closed at a coin's last bar: 2 at a delisting (P&L $-23), 0 at the end of a coin's data (P&L $+0)
+         coins later delisted that traded: 34, their sleeves' P&L $-6,387
+      costs: no costs  [rust engine, 17 s]
+         account: Sharpe -0.40 (95% CI -1.15 to +0.35) | return -0.7% (-0.1%/yr) | max DD -1.0% | 16,555 trades | halves -0.26 / -0.56
+         exposure: average 0.5% of equity (max 1.1%); return on capital deployed -21.0%/yr
+         coins that traded: 206 of 208
+         per-coin Sharpe:  median -0.07 (quartiles -0.77 to +0.79), 47% positive
+         per-coin return:  median -0.3% (quartiles -2.5% to +2.0%), 46% positive
+         trades: 16,555; 123 per coin per year of membership (median coin 118, most 256)
+         closed at a coin's last bar: 2 at a delisting (P&L $-19), 0 at the end of a coin's data (P&L $+0)
+         coins later delisted that traded: 34, their sleeves' P&L $-3,570
+      cost drag against no costs: the script's 0.04% commission: -0.1 pts/yr, Sharpe -0.35, Binance taker fee, 0.1% per side: -0.2 pts/yr, Sharpe -0.86
+      random-entry control, the script's 0.04% commission (4 runs, 16,569 entries each, same number and sides per coin, at random bars of its member months): Sharpe median -0.46, middle 90% -1.16 to +0.18; the strategy beats 25% of them [33 min]
+   UT BOT, long-only spot version (100% of the sleeve per trade)
+      costs: no costs, as published  [rust engine, 19 s]
+         account: Sharpe -0.07 (95% CI -0.82 to +0.68) | return -5.3% (-0.8%/yr) | max DD -14.5% | 296,336 trades | halves -0.43 / +0.18
+         exposure: average 8.5% of equity (max 28.2%); return on capital deployed -9.5%/yr
+         coins that traded: 206 of 208
+         per-coin Sharpe:  median -0.89 (quartiles -1.85 to -0.05), 25% positive
+         per-coin return:  median -28.6% (quartiles -48.0% to -8.7%), 18% positive
+         trades: 296,336; 2,204 per coin per year of membership (median coin 2,231, most 2,579)
+         closed at a coin's last bar: 2 at a delisting (P&L $+161), 0 at the end of a coin's data (P&L $+0)
+         coins later delisted that traded: 34, their sleeves' P&L $-75,200
+      costs: Binance taker fee, 0.1% per side  [rust engine, 15 s]
+         account: Sharpe -7.84 (95% CI -8.62 to -7.06) | return -65.3% (-14.3%/yr) | max DD -65.3% | 296,336 trades | halves -7.23 / -8.43
+         exposure: average 1.4% of equity (max 9.7%); return on capital deployed -1087.2%/yr
+         coins that traded: 206 of 208
+         per-coin Sharpe:  median -4.10 (quartiles -5.37 to -2.55), 2% positive
+         per-coin return:  median -67.6% (quartiles -93.4% to -46.2%), 2% positive
+         trades: 296,336; 2,204 per coin per year of membership (median coin 2,231, most 2,579)
+         closed at a coin's last bar: 2 at a delisting (P&L $+103), 0 at the end of a coin's data (P&L $+0)
+         coins later delisted that traded: 34, their sleeves' P&L $-201,135
+      cost drag against no costs: Binance taker fee, 0.1% per side: -13.5 pts/yr, Sharpe -7.76
+      random-entry control, no costs, as published (4 runs, 296,338 entries each, same number and sides per coin, at random bars of its member months): Sharpe median -0.30, middle 90% -0.61 to -0.01; the strategy beats 90% of them [34 min]
+   Weir runtime warnings: none
+
+B. BENCHMARK
+   buy-and-hold BTC on the same 15-minute grid (2020-01-01 to 2026-10-31): Sharpe +0.89 (95% CI +0.14 to +1.64) | return +980% (+41.7%/yr) | max DD -77% | halves +0.91 / +0.90
+
+D. UT BOT AS PUBLISHED (reversing), ONE COIN AT A TIME, no costs  [8 s]
+   coins that traded: 206 of 208
+   per-coin Sharpe:  median -0.90 (quartiles -2.07 to +0.03), 26% positive
+   per-coin return:  median -40.2% (quartiles -75.4% to -14.5%), 19% positive
+   trades per coin per year of membership: median 4,462; all coins 4,408
+   vs the long-only version on the same coins: median Sharpe -0.90 (reversing) vs -0.89 (long-only), 206 coins
+   BTC alone: reversing Sharpe -0.55, return -94%, 29,189 trades; long-only Sharpe +0.26, return +19%
+
+C. PER COIN, at the published costs (Sharpe and return over the coin's bars in the panel; trades per year of membership)
+   coin           member           ATR Trend                  UT Bot long-only              UT Bot reversing      
+                  months    Sharpe    return     tr/yr    Sharpe    return     tr/yr    Sharpe    return     tr/yr
+   BTCUSDT            81     -0.57    -12.6%       130     +0.26    +19.1%      2163     -0.55    -94.4%      4325
+   ETHUSDT            81     -0.81    -22.1%       135     +1.12  +2578.2%      2118     +0.78   +744.7%      4236
+   BNBUSDT            81     -0.58    -15.2%       125     +0.72   +467.6%      2242     -0.10    -88.1%      4485
+   XRPUSDT            81     -0.54    -16.2%       124     -0.16    -90.1%      2207     -1.02   -100.0%      4414
+   DOGEUSDT           68     -0.44    -14.3%       121     -0.86    -99.3%      2189     -1.50   -100.0%      4377
+   ADAUSDT            68     -0.45    -15.2%       140     -0.65    -98.3%      2234     -1.43   -100.0%      4467
+   SOLUSDT            65     +0.04     +0.5%       111     +0.14    -51.1%      2172     -0.49    -99.4%      4343
+   LINKUSDT           54     +0.30     +9.9%       127     -0.12    -81.7%      2230     -0.88   -100.0%      4460
+   TRXUSDT            50     +0.45    +10.5%       114     +0.88   +593.0%      2203     +0.59   +176.7%      4406
+   AVAXUSDT           45     -0.69    -18.9%       124     -0.17    -74.3%      2211     -0.32    -95.3%      4423
+   LTCUSDT            45     -0.28     -7.3%       122     -1.61    -99.5%      2266     -2.49   -100.0%      4531
+   MATICUSDT          37     -0.51    -12.2%       119     +0.22    -18.3%      2227     -0.17    -87.3%      4453 (delisted)
+   PEPEUSDT           33     -0.54    -13.8%        82     -0.67    -95.7%      1939     -1.58   -100.0%      3877
+   SHIBUSDT           32     +0.19     +3.7%       106     -1.12    -96.6%      2104     -1.15    -99.3%      4207
+   SUIUSDT            30     -1.23    -21.1%       132     -0.21    -66.7%      2219     -0.67    -95.7%      4437
+   DOTUSDT            29     +0.17     +2.4%       110     -1.66    -98.5%      2208     -3.01   -100.0%      4415
+   BCHUSDT            25     +0.09     +1.5%       122     -0.82    -91.5%      2222     -1.34    -99.5%      4443
+   NEARUSDT           24     -0.20     -4.9%       125     -0.96    -94.4%      2231     -0.58    -96.3%      4463
+   ZECUSDT            22     +0.21     +4.4%       138     +0.15    -19.9%      2204     -0.34    -94.4%      4408
+   EOSUSDT            19     -0.26     -4.6%       148     -0.05    -47.6%      2184     -0.54    -91.2%      4368 (delisted)
+   VETUSDT            19     -0.32     -4.7%       180     -1.01    -92.4%      2291     -3.24   -100.0%      4583
+   ENAUSDT            19     -0.43     -8.4%       126     -1.18    -93.7%      2242     -1.53    -99.6%      4481
+   FTMUSDT            19     -1.34    -23.4%       121     -1.01    -92.8%      2228     -1.03    -99.0%      4457 (delisted)
+   XLMUSDT            18     -0.82    -14.0%       153     -0.77    -91.0%      2265     -1.02    -99.0%      4531
+   ETCUSDT            17     -0.98    -11.7%       124     -1.52    -91.8%      2197     -1.45    -97.0%      4396
+   FILUSDT            17     +0.02     +0.1%       119     -1.10    -94.3%      2204     -0.89    -96.8%      4408
+   ARBUSDT            17     +0.22     +2.7%       151     -0.60    -64.6%      2300     -0.57    -82.0%      4598
+   WIFUSDT            16     +0.04     -0.2%       116     -0.49    -75.7%      2155     -0.82    -95.0%      4310
+   WLDUSDT            15     -0.53     -8.3%       124     -0.73    -83.7%      2160     -0.27    -84.3%      4320
+   UNIUSDT            13     -0.02     -1.0%       105     +0.00    -32.7%      2275     -0.79    -94.5%      4546
+   ATOMUSDT           13     +0.56     +6.9%       128     -0.89    -82.2%      2307     -1.19    -98.1%      4612
+   GALAUSDT           12     -0.23     -3.3%       113     -1.21    -86.8%      2234     -0.72    -87.4%      4468
+   OPUSDT             11     +0.69     +7.1%       106     -0.71    -71.4%      2277     -1.88    -97.3%      4554
+   LUNAUSDT           11     -0.15     -1.7%       117     +0.65    +14.4%      2137     +1.84  +2315.6%      4272 (delisted)
+   APTUSDT            10     -0.54     -5.2%       123     +1.02   +159.1%      2093     +0.97   +170.6%      4183
+   RUNEUSDT           10     -0.31     -3.6%       163     +2.20   +881.3%      2150     +2.98  +5670.1%      4298
+   SXPUSDT             9     -0.18     -2.9%       117     -1.20    -92.9%      2200     -1.58    -99.0%      4397 (delisted)
+   APEUSDT             9     -0.45     -3.7%       106     -0.31    -41.8%      2181     -0.64    -67.0%      4360
+   SANDUSDT            9     +0.23     +1.9%       105     -1.10    -74.4%      2165     -0.98    -83.5%      4330
+   TAOUSDT             9     -0.03     -0.5%       103     -1.11    -65.2%      2265     -1.34    -84.0%      4528
+   ORDIUSDT            8     +0.31     +3.8%        96     +1.10   +235.8%      2077     +0.76   +120.3%      4153
+   TRUMPUSDT           8     +0.75     +7.0%        91     -0.39    -42.8%      2061     +0.16    -15.6%      4120
+   CHZUSDT             8     +0.16     +1.4%        98     -0.15    -38.7%      2212     +0.05    -54.0%      4424
+   BOMEUSDT            7     -0.44     -2.5%       122     -0.52    -40.7%      2185     -0.67    -66.9%      4371
+   BONKUSDT            7     -0.74     -7.1%       140     -0.64    -57.8%      2282     -0.10    -45.3%      4562
+   XTZUSDT             7     -1.45     -6.3%       135     -2.85    -82.4%      2344     -4.02    -97.8%      4686
+   SEIUSDT             7     -0.12     -1.3%       120     -0.28    -38.2%      2308     -1.33    -86.3%      4611
+   NEOUSDT             7     -2.23     -8.5%       153     -0.56    -29.1%      2284     -1.17    -59.4%      4568
+   NEIROUSDT           6     -1.76    -13.2%       119     +1.20    +98.1%      2051     +1.75   +294.1%      4102
+   FLOKIUSDT           6     +0.32     +1.7%       114     -0.67    -39.6%      2202     +0.15    -20.9%      4408
+   YFIUSDT             6     -1.27     -9.0%       123     +0.23    -19.3%      2214     -0.46    -66.3%      4429
+   GMTUSDT             6     -1.07     -7.4%       102     +1.18    +58.7%      1949     +2.41   +353.2%      3895
+   DASHUSDT            6     -0.58     -7.3%       122     -0.20    -37.3%      2285     -0.13    -39.7%      4570
+   FETUSDT             6     -1.19     -8.7%       112     -1.38    -69.0%      2235     -1.91    -90.6%      4467
+   PNUTUSDT            5     +1.99    +12.2%       119     +0.49     -0.5%      2163     +1.78   +206.4%      4326
+   ICPUSDT             5     -0.34     -4.9%       104     -0.86    -71.3%      2264     -1.35    -92.4%      4523
+   AAVEUSDT            5     -0.81    -10.6%       142     +0.13     -2.0%      2358     -0.91    -86.4%      4719
+   ASTERUSDT           5     -1.79     -5.6%        77     -3.74    -74.3%      2120     -4.43    -92.6%      4240
+   CFXUSDT             5     +1.33     +5.6%       105     +0.48     +4.7%      2081     +0.48     -1.9%      4162
+   THETAUSDT           5     -0.26     -1.7%       108     -2.33    -87.2%      2347     -3.11    -98.6%      4693
+   BTTUSDT             4     +0.34     +1.9%       138     -0.05    -24.4%      2252     +0.04    -31.8%      4505 (delisted)
+   DYDXUSDT            4     -0.92     -8.2%       125     -1.96    -82.5%      2250     -2.11    -94.4%      4498
+   PEOPLEUSDT          4     -0.86     -4.2%       160     +0.30     -2.6%      2178     -0.57    -47.4%      4359
+   1000SATSUSDT        4     +0.26     +1.3%       104     -0.86    -45.9%      2169     -0.92    -59.8%      4335
+   RNDRUSDT            4     -0.39     -1.9%        99     -1.58    -60.5%      2346     -1.77    -76.1%      4694 (delisted)
+   HBARUSDT            4     -0.25     -1.2%       113     +0.18     -1.2%      2272     +0.38     +3.3%      4547
+   LUNAUSDT#2          4     -0.07     -0.7%        98     -0.24    -29.2%      2137     +0.02    -23.6%      4276
+   PUMPUSDT            4     +0.82     +5.1%       120     -1.36    -58.8%      2196     -1.27    -73.3%      4392
+   XPLUSDT             4     -0.11     -1.1%       132     -1.02    -58.3%      2145     -0.15    -38.4%      4287
+   ZILUSDT             4     -0.02     -0.3%       148     -0.64    -50.3%      2119     -0.07    -35.5%      4241
+   TONUSDT             4     -1.06     -3.0%       174     -1.68    -59.1%      2345     -2.57    -88.4%      4690 (delisted)
+   SUSHIUSDT           4     +1.01     +6.1%       109     -0.36    -39.3%      2334     -2.52    -90.8%      4665
+   OMGUSDT             4     +1.39     +7.6%       154     -1.64    -79.9%      2443     -2.09    -91.2%      4890 (delisted)
+   INJUSDT             4     +1.09     +6.1%       147     -0.61    -33.4%      2262     -1.07    -60.5%      4518
+   NOTUSDT             4     +1.20     +4.8%       102     +1.56    +68.3%      2070     +2.35   +174.2%      4141
+   LUNCUSDT            4     -0.54     -4.5%       104     -0.61    -42.1%      2169     +0.04    -17.5%      4338
+   MANAUSDT            4     +0.46     +1.7%       137     -1.22    -50.8%      2229     -2.15    -80.7%      4460
+   XMRUSDT             3     -1.16     -3.1%       142     -1.39    -32.4%      2401     -2.09    -56.9%      4799 (delisted)
+   AXSUSDT             3     +0.41     +1.5%        93     -1.18    -36.7%      2152     -3.23    -81.9%      4301
+   GRTUSDT             3     -0.17     -1.0%        93     -1.58    -56.5%      2449     -6.31    -97.6%      4897
+   JASMYUSDT           3     +0.14     +1.2%        91     -0.81    -49.9%      2154     -0.45    -54.2%      4305
+   TIAUSDT             3     +0.02     -0.1%       124     +1.78    +54.8%      2234     -0.25    -27.6%      4468
+   TRBUSDT             3     +1.02     +3.9%        93     -0.33    -24.3%      2080     -1.65    -69.8%      4161
+   REUSDT              3     -1.50     -4.5%       103     -1.35    -37.0%      2297     -1.59    -56.4%      4590
+   YFIIUSDT            3     -0.38     -1.8%        76     +0.35     -8.5%      2136     +0.91    +13.9%      4272 (delisted)
+   WAVESUSDT           3     +1.34     +4.5%       115     -0.30    -35.6%      2039     +1.27    +67.8%      4078 (delisted)
+   PENGUUSDT           3     +0.39     +1.6%       107     -0.51    -26.8%      2252     +0.07    -13.3%      4499
+   MASKUSDT            3     -2.63     -7.5%       111     -1.66    -42.8%      2170     -1.71    -65.0%      4340
+   LDOUSDT             3     +1.45     +4.5%       164     -2.09    -47.0%      2290     -2.96    -74.6%      4584
+   HOOKUSDT            3     -1.47     -5.5%       146     +0.33     -2.3%      2244     -0.85    -52.8%      4492 (delisted)
+   TWTUSDT             2     -0.02     -0.1%       130     -3.26    -43.6%      2202     -3.80    -65.2%      4404
+   SNDKBUSDT           2     +0.21     +0.3%       108     +1.72    +29.0%      2178     +0.71     +9.9%      4356
+   CAKEUSDT            2     -0.74     -2.0%       132     +0.57    +24.0%      2316     -0.02    -10.4%      4637
+   CHIPUSDT            2     +2.57     +6.5%        84     -1.72    -34.1%      2268     -0.37    -23.6%      4536
+   CYBERUSDT           2     +0.27     +0.5%        78     -1.24    -28.6%      2202     -3.30    -52.5%      4404
+   DOGSUSDT            2     -3.21     -5.8%       132     -2.37    -37.2%      2136     -0.70    -24.4%      4266
+   ALICEUSDT           2     -3.36    -11.6%       180     -1.91    -47.6%      2176     -2.62    -75.5%      4345
+   币安人生USDT            2     -0.31     -1.0%        87     +2.07    +68.3%      2054     +2.36   +138.2%      4114
+   WLFIUSDT            2     -0.31     -0.8%       106     -0.63    -18.2%      2143     +0.25     -1.6%      4274
+   WRXUSDT             2     -0.22     -0.5%        36     -0.25    -11.6%      2416     -1.91    -47.8%      4831 (delisted)
+   TLMUSDT             2     -0.04     -0.3%        96     -3.05    -54.9%      2164     -2.49    -71.2%      4321
+   TFUELUSDT           2     +0.86     +3.3%       150     -0.11    -22.4%      2093     -0.19    -32.2%      4193
+   SUSDT               2     +0.26     +0.5%       126     -1.38    -30.0%      2358     -1.84    -44.9%      4721
+   VIRTUALUSDT         2     -0.98     -2.4%       126     -3.18    -49.2%      2310     -3.67    -63.8%      4619
+   MANTAUSDT           2     +1.37     +2.3%        79     -1.50    -21.7%      2257     -2.34    -45.2%      4508
+   LOOMUSDT            2     -0.19     -0.3%       126     +0.59     +7.2%      2112     +0.39     -7.7%      4224 (delisted)
+   ONTUSDT             2     +0.73     +1.2%       212     -1.71    -28.5%      2490     -4.58    -69.6%      4980
+   OPNUSDT             2     +1.70     +4.7%       138     -2.25    -46.3%      2519     -4.60    -75.2%      5038
+   MAGICUSDT           2     -3.28     -7.0%       144     -0.92    -23.0%      2300     -0.64    -28.3%      4605
+   KITEUSDT            2     +0.33     +0.9%       132     -1.26    -30.0%      2358     -2.80    -62.0%      4721
+   HOTUSDT             2     -0.62     -2.7%       126     -2.66    -69.6%      2255     -3.53    -88.1%      4509
+   LINAUSDT            2     +0.30     +0.5%       102     -1.17    -31.8%      2220     -0.75    -30.7%      4440 (delisted)
+   FTTUSDT             2     -1.08     -2.2%       118     +0.13     +1.1%      2025     -0.28    -14.2%      4062 (delisted)
+   BANDUSDT            2     +0.68     +1.7%       114     -1.07    -43.0%      2154     +0.17    -21.9%      4302
+   BLZUSDT             2     -0.08     -0.2%       138     +0.87    +16.7%      2166     -1.60    -56.6%      4332 (delisted)
+   C98USDT             2     +1.70     +4.6%       108     -1.34    -44.9%      2320     -6.11    -90.6%      4640
+   CRVUSDT             2     -0.66     -2.6%       124     -1.71    -62.5%      2198     -1.64    -67.4%      4390
+   ALTUSDT             1     -2.19     -3.8%       118     -0.98    -16.6%      2096     -2.89    -49.4%      4192
+   ARPAUSDT            1     +1.71     +1.7%       256     +1.60    +18.6%      2154     +2.29    +54.8%      4319
+   AGIXUSDT            1     -0.60     -0.7%        49     -3.49    -25.4%      2360     -3.53    -29.7%      4721 (delisted)
+   2ZUSDT              1     +0.72     +1.0%       158     +1.03    +13.2%      2093     +3.05    +95.8%      4198
+   ALGOUSDT            1     +3.72     +5.7%        71     -1.80    -22.0%      2296     -3.51    -49.0%      4604
+   AEROUSDT            1     -0.52     -0.3%       141     +2.35    +14.4%      2343     +1.70    +12.6%      4686
+   ACTUSDT             1     -0.02     -0.1%        82     -3.58    -40.7%      2166     -1.54    -35.1%      4333
+   EIGENUSDT           1     -0.69     -1.2%       219     +0.26     -1.3%      2141     -1.36    -32.6%      4283
+   ENJUSDT             1     -1.59     -3.2%       123     +0.93    +14.8%      2322     +0.57     +4.3%      4656
+   ERAUSDT             1     +4.13     +4.3%        82     -3.62    -27.0%      2272     -2.02    -25.8%      4545
+   ERDUSDT             1     +1.77     +2.3%       109     -0.10     -4.7%      2060     -0.08     -9.9%      4095 (delisted)
+   BNXUSDT#2           1     +3.07     +3.0%       128     +1.39    +24.4%      2089     +0.33     -5.2%      4156 (delisted)
+   BEARUSDT            1               +0.0%                         +0.0%                         +0.0%           (delisted)
+   BERAUSDT            1     +0.09     +0.1%       106     +0.64     +4.7%      2249     +1.69    +26.8%      4498
+   BIOUSDT             1     -0.05     -0.1%       134     -0.07     -4.5%      2129     +0.34     +0.1%      4246
+   AVNTUSDT            1     -2.87     -5.0%       130     +0.06     -9.4%      2155     +1.24    +19.4%      4321
+   BANKUSDT            1     +0.26     +0.4%       118     -0.86    -26.0%      2060     -0.09    -18.9%      4121
+   BARDUSDT            1     -0.81     -0.7%        82     -1.39     -9.2%      2343     +1.22    +11.3%      4686
+   BBUSDT              1     -0.19     -0.3%        94     -2.22    -33.2%      2331     -3.86    -49.1%      4663
+   ATUSDT              1     -1.70     -1.2%       106     -3.60    -25.4%      2331     -4.08    -40.7%      4651
+   BONDUSDT            1     -2.66     -3.7%       170     -1.54    -17.1%      2433     -1.97    -28.5%      4854 (delisted)
+   BREVUSDT            1     +0.88     +1.1%        91     -1.51    -23.3%      2333     -1.99    -37.3%      4680
+   BSWUSDT             1     +0.03     -0.0%       106     +2.47    +31.5%      2119     +3.54   +160.3%      4239 (delisted)
+   BULLUSDT            1               +0.0%                         +0.0%                         +0.0%           (delisted)
+   CATIUSDT            1     +1.42     +1.6%        94     -3.21    -25.7%      2190     -0.83    -17.9%      4380
+   CHRUSDT             1     +1.18     +2.3%       111     -0.07    -12.7%      2359     -0.23    -27.7%      4730
+   COMPUSDT            1     -0.58     -0.4%       130     -2.79    -22.2%      2402     -0.69    -12.1%      4804
+   GASUSDT             1     +2.27     +2.6%        59     -2.62    -18.7%      2367     -1.86    -24.5%      4721
+   GALUSDT             1     -3.12     -5.6%       122     -3.07    -34.3%      2251     -1.71    -36.5%      4502 (delisted)
+   FTTUSDT#2           1     +0.32     +0.5%        94     -2.90    -41.8%      1978     -2.62    -58.4%      3956
+   FOGOUSDT            1     -2.10     -2.5%        91     -0.12     -4.8%      2242     +1.00    +10.5%      4497
+   FRONTUSDT           1     +1.59     +1.8%       188     -0.90    -17.8%      2249     -0.85    -25.5%      4498 (delisted)
+   ETHFIUSDT           1     -0.50     -0.9%       141     -1.35    -24.6%      2225     -3.28    -58.5%      4451
+   FFUSDT              1     -1.81     -2.5%        97     +0.65     +5.4%      2044     +1.32    +20.9%      4100
+   FLMUSDT             1     -0.79     -0.6%        82     -2.14    -16.5%      2414     -2.70    -32.0%      4839 (delisted)
+   DENTUSDT            1     +0.19     +0.4%       118     -3.89    -62.3%      2237     -3.26    -72.0%      4474 (delisted)
+   DEXEUSDT            1     +0.92     +0.9%        47     -1.07    -16.5%      2249     -0.90    -16.5%      4510
+   EGLDUSDT            1     +1.69     +2.2%        94     -3.44    -37.2%      2289     -5.20    -62.7%      4578
+   EDUUSDT             1     -0.81     -1.2%       122     -5.40    -36.4%      2324     -1.83    -33.9%      4648
+   MMTUSDT             1     -1.54     -2.1%        24     -0.92    -13.2%      2096     -1.58    -29.7%      4180
+   MIRAUSDT            1     -1.16     -1.4%       134     -4.59    -44.3%      2421     -3.16    -49.8%      4842
+   MEMEUSDT            1     +0.36     +0.7%       118     -0.82    -10.0%      2272     -0.67    -28.3%      4557
+   MEGAUSDT            1     -0.56     -0.5%        94     -2.62    -20.6%      2296     -1.99    -25.7%      4580
+   GRAMUSDT            1     -2.28     -1.3%       130     -1.99    -10.5%      2037     -2.58    -21.1%      4086
+   IOTXUSDT            1     -1.01     -1.4%       118     -4.78    -43.3%      2320     -4.45    -61.9%      4627
+   IOUSDT              1     +0.92     +1.6%       165     -2.39    -30.1%      2249     -2.17    -38.5%      4498
+   IDUSDT              1     -1.14     -1.3%        94     -3.25    -32.8%      2308     -2.61    -42.5%      4604
+   ICXUSDT             1     +1.78     +2.6%       213     +0.21     -1.7%      2491     +0.47     +2.1%      4982 (delisted)
+   GIGGLEUSDT          1     +0.07     +0.1%       106     -3.65    -32.8%      2084     -1.23    -25.7%      4168
+   GXSUSDT             1     -1.02     -2.1%       177     -4.08    -48.2%      2249     -3.66    -70.0%      4498 (delisted)
+   HIFIUSDT            1     +2.73     +2.1%       106     -3.96    -28.6%      2249     -3.16    -43.8%      4486 (delisted)
+   LINEAUSDT           1     -1.78     -2.0%        94     -2.93    -22.2%      2131     +0.95    +11.3%      4262
+   JTOUSDT             1     +3.82     +7.4%       118     +1.28    +17.1%      2178     +1.33    +20.6%      4368
+   IOSTUSDT            1     +0.89     +0.7%       118     -3.89    -36.7%      2461     -6.04    -63.7%      4933
+   KAVAUSDT            1     -0.44     -1.0%       177     +2.88    +53.6%      2355     +1.81    +35.0%      4721
+   OGUSDT              1     +1.32     +3.4%       106     -2.80    -36.7%      2296     -1.29    -26.1%      4604
+   NIGHTUSDT           1     +0.81     +0.5%        97     -5.65    -31.7%      2579     -3.20    -32.5%      5159
+   KAITOUSDT           1     -0.96     -1.4%        94     -6.14    -51.7%      2284     -4.02    -59.6%      4557
+   LRCUSDT             1     +0.04     +0.0%       177     -0.36    -13.0%      2331     +0.25     -7.7%      4663 (delisted)
+   RADUSDT             1     -0.52     -0.6%       195     +0.86     +6.4%      2397     +1.90    +25.8%      4806
+   QTUMUSDT            1     -1.68     -2.2%       182     -3.07    -37.5%      2409     -3.10    -50.7%      4806
+   PROVEUSDT           1     +1.89     +2.1%        97     -0.42     -5.1%      2226     +1.64    +19.3%      4441
+   PERPUSDT            1     -0.15     -0.1%       177     -0.32     -2.9%      2425     -0.11     -3.2%      4839 (delisted)
+   ONDOUSDT            1     -2.19     -2.3%       195     -3.16    -28.6%      2372     -2.43    -42.2%      4757
+   OPENUSDT            1     +3.14     +5.6%       130     -0.38    -11.2%      2202     +0.00    -24.0%      4404
+   ONEUSDT             1     +0.18     +0.3%       160     -1.23    -26.1%      2359     -1.20    -46.0%      4718
+   OMUSDT              1     -4.43     -5.8%       177     -2.43    -41.3%      2108     -1.85    -51.1%      4227 (delisted)
+   SAGAUSDT            1     -4.12     -5.4%       141     -1.47    -16.5%      2225     -0.88    -21.3%      4451
+   RVNUSDT             1     -2.33     -2.1%       118     -1.86    -13.4%      2355     -1.28    -16.6%      4710
+   ROSEUSDT            1     -1.04     -1.4%       169     -1.16    -17.4%      2268     -0.82    -22.3%      4536
+   ROBOUSDT            1     -0.20     -0.3%       170     +0.58     +3.7%      2251     +1.22    +16.5%      4502
+   RAREUSDT            1     +3.65     +4.6%       158     -2.66    -26.8%      2385     -2.19    -37.7%      4769
+   SENTUSDT            1     +3.57     +3.6%        94     -1.91    -19.7%      2343     -1.48    -24.1%      4674
+   SLPUSDT             1     +0.87     +1.1%        47     -0.74    -13.8%      2119     -1.45    -25.7%      4239
+   SOMIUSDT            1     -1.51     -1.9%        82     -1.59    -24.1%      2037     -0.01    -29.2%      4086
+   STXUSDT             1     -1.43     -1.8%        97     -0.38     -4.9%      2190     +1.09    +11.6%      4392
+   STOUSDT             1     -1.42     -1.4%        82     -5.10    -28.9%      2473     -2.59    -29.1%      4945
+   SPKUSDT             1     +2.47     +2.1%       158     -2.74    -22.4%      2300     -1.39    -21.0%      4587
+   SPCXBUSDT           1     +1.33     +0.8%        97     +1.18     +6.5%      2117     +0.93     +6.4%      4234
+   TUTUSDT             1     -2.54     -3.4%        85     -2.99    -40.0%      2433     -4.04    -57.0%      4854
+   TSTUSDT             1     -1.23     -2.0%        71     -1.85    -24.4%      2084     -1.45    -30.0%      4168
+   UNFIUSDT            1     +4.05     +8.3%       106     +1.96    +64.4%      1896     +1.79    +46.3%      3803 (delisted)
+   USUALUSDT           1     +1.38     +3.2%        94     +2.14    +42.6%      1978     +5.13   +272.1%      3968
+   WINUSDT             1     +3.37     +8.6%       118     -3.20    -48.1%      2202     -1.35    -44.5%      4404
+   WALUSDT             1     +1.53     +1.4%       122     -1.75    -22.5%      2567     -0.63    -16.1%      5134
+   XVGUSDT             1     +2.01     +2.8%       130     -1.93    -23.7%      2449     -0.61    -18.9%      4898
+   XAIUSDT             1     +1.42     +1.8%       126     +2.73    +37.9%      2089     +0.70     +5.5%      4166
+   ZAMAUSDT            1     -2.20     -2.4%       130     -3.62    -24.2%      2555     -3.82    -43.5%      5110
+   YGGUSDT             1     -0.85     -1.0%       146     -0.24     -4.8%      2360     -0.76     -9.3%      4733
+   ZENUSDT             1     +1.28     +1.7%        71     +1.39    +17.7%      2108     +2.50    +45.6%      4215
+   ZROUSDT             1     +1.51     +1.9%       118     +0.91    +10.1%      2108     +1.74    +27.8%      4227
+
+E. COMPARISONS
+   the audit's BTC-only runs, re-run with the audit's code on this panel's BTC bars over its window (2024-12-01 to 2026-10-31, 67,200 bars):
+      ATR Trend, 0.04% + 2-point slippage: Sharpe -1.41 (95% CI -2.82 to +0.01), return -7.4%, 257 trades (audit: -1.41, -7.4%, 257)
+      UT Bot reversing, no costs: Sharpe -1.02 (95% CI -2.43 to +0.40), return -61.8%, 8,926 trades (audit: -1.02, -61.8%, 8,926)
+   case study 3 (daily bars, every coin, liquidity filter) against this study (15-minute bars, top 20), at the published costs:
+      ATR Trend + MA   Sharpe +0.18 -> -0.74 | return/yr +0.1% -> -0.2% | exposure 1.3% -> 0.5% | return on deployed +8.4% -> -39.4%/yr
+      UT Bot           Sharpe +0.40 -> -0.07 | return/yr +6.3% -> -0.8% | exposure 19.2% -> 8.5% | return on deployed +23.7% -> -9.5%/yr
+
+F. WEIR CHECKS
+   ATR Trend + MA (the script's 0.04% commission): the panel's BTC sleeve == the strategy alone on BTC's 15-minute bars with capital / n = $10,000, bit for bit: True
+   ATR Trend + MA (Binance taker fee, 0.1% per side): the panel's BTC sleeve == the strategy alone on BTC's 15-minute bars with capital / n = $10,000, bit for bit: True
+   UT Bot (no costs, as published): the panel's BTC sleeve == the strategy alone on BTC's 15-minute bars with capital / n = $10,000, bit for bit: True
+   UT Bot (Binance taker fee, 0.1% per side): the panel's BTC sleeve == the strategy alone on BTC's 15-minute bars with capital / n = $10,000, bit for bit: True
+   UT Bot panel (no costs) on engine="python" == engine="auto" (Rust), every broker and account column of all 7,527,026 rows (each of the 4 groups), bit for bit: True [python engine 174 s]
+
+(total run time 73 min)
