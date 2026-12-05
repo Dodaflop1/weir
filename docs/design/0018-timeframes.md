@@ -1,6 +1,6 @@
 # Design: higher timeframes inside a signal (LUC-59)
 
-Status: **approved** (LUC-59, 5 December 2026), D1–D12 as proposed, with the straddling-bar warning numbered W0909 (W0908 is design 0017's). Nothing here is built yet. The owner's answers to three questions are folded in: every market is covered (24/7 crypto, stocks on exchange hours, futures and FX on near-24-hour sessions), a 24/7 market's daily bar closes at 00:00 UTC, and the developing bar is a separate, explicitly named operator. A throwaway prototype (§9, not committed) checked the closing rule against pandas on crypto, New York days and futures-style sessions, and measured the bias on real data.
+Status: **approved** (LUC-59, 5 December 2026), D1–D12 as proposed, with the straddling-bar warning numbered W0909 (W0908 is design 0017's). **Phase 1 is built** (LUC-63): `"24/7"` UTC timeframes in the Python reference engine; see §11 for what was decided while building it. Phases 2–5 are next. The owner's answers to three questions are folded in: every market is covered (24/7 crypto, stocks on exchange hours, futures and FX on near-24-hour sessions), a 24/7 market's daily bar closes at 00:00 UTC, and the developing bar is a separate, explicitly named operator. A throwaway prototype (§9, not committed) checked the closing rule against pandas on crypto, New York days and futures-style sessions, and measured the bias on real data.
 
 ## 1. Problem
 
@@ -337,3 +337,41 @@ Four throwaway scripts, about 350 lines in all, kept outside the repository:
 - **Developing bars combined with history** ("a 20-day SMA that includes today's developing close"). It is expressible by hand from `rolling_sum(d_close, 19)` and `day.so_far.last(close)`, and could become a helper later.
 - **A compact table encoding** (run-length rules plus exceptions) for very long calendars (§5.2).
 - **A lint for daily columns joined in pandas:** Weir can't see how an input was built. The README documents the bug instead.
+
+## 11. Phase 1 as built
+
+LUC-63 built §8's phase 1: `timeframe`, the completed and `so_far` accessors, `closed` / `start` / `end` / `date`, inferred clocks with `on=`, gating in both Python schedules (and per lane in Python panels), W0211–W0213, the `bar=` spacing check and W0909, for the `"24/7"` calendar in UTC. `engine="auto"` sends a program with a timeframe to the Python engine; `engine="rust"` raises a `RuntimeError`, `save()` / `saved_ir()` raise **W0503** (new: "can't be saved yet: it uses a timeframe"), and `IR.to_text()` raises, so there is no IR text and no IR version in this phase. For the same reason `Signal.program_text()` is None for such a program (as for 0016's two-exit brokers), and a snapshot (`state_bytes` / `save_state`, 0006 phase 5) raises a `ValueError` that names snapshots: its fingerprint comes from the IR text. Restart by replaying history with `warmup`. Programs without a timeframe are unchanged: no gate, same IR text.
+
+Code:
+
+- **`timeframes.py`** (new): `timeframe()`, the `Timeframe` handle, `so_far`, and `Clock`, the clock key (period, origin, `bar`, timestamp input). `Clock.node` builds a `tf` node with args `(x, t)` and §5.2's params `(kind, mode, period, origin, bar, table)`, with `table` always −1. `"1D"` is the period 86,400,000,000 µs from origin 0, and `"1W"` a 7-day period from 1970-01-05.
+- **`expr.py`:** every `Expr` gets its clocks (the set it reads), a developing flag and, for a stateful node on a timeframe, a gate, all inferred in the constructor (`_infer_clock`), so every existing operator follows §3.5 without changes. `on=` is a keyword on `lag`, `diff`, `pct_change`, `log_return`, the `rolling_*` functions, `rolling_count`, `bars_since`, `zscore`, `ema`, `cumsum`, `cummax`, `cummin`, `expanding_mean`, `expanding_std`, `ffill`, `vwap`, `rolling_vwap` and `scan`.
+- **`compiler.py`:** `Node.gate` (the index of the `tf … closed` node), part of the CSE key; `explain()` prints `tf[1D].last(%0)`, `so_far[1D].max(%0)` and `rmean[1D](%2, 20)`.
+- **`engine_py.py`:** the `Tf` kernel, line by line from §3.3 with the bucket from `fmod`. Row schedule: a gated node is skipped when its gate is false and keeps its value. Column schedule: a gated node steps the same kernel on the gate's rows and holds its output in between (a loop over the column rather than a gather and a scatter; the two are equivalent, and this one has no code path the row schedule lacks).
+
+Decisions made while building, each one where the design left a choice:
+
+- **A row that finishes two buckets ticks once.** After a gap, a row can finish the open bucket (step 2) and then its own (step 5), when it is the only row of its bucket and that bucket's last bar. `day.closed` is true once, and the completed value is the later bucket's, so a gated op steps once and never sees the earlier bucket. This agrees with §3.3's rule ("the latest counted bucket with `end <= t + bar`"), which never shows the earlier one on any row. The oracle for stateful ops runs pandas on the buckets some row sees.
+- **A stateless mix of clocks is "mixed".** `day.last(close) - close` runs on the base rows, but it still reads the daily clock, so a stateful op on it without `on=` is W0211, as §3.7's table says. The developing flag (W0213) propagates through every op on the base clock, so `rolling_mean(2 * day.so_far.last(close), 20, on=day)` is refused too.
+- **A timeframe aggregates base values only.** `week.last(day.last(close))`, and a timeframe accessor on a `scan`'s state inside its step, are W0211: a `tf` node must step on every base row, and those inputs don't.
+- **`day.date`** is the UTC date of the bucket's start (days since 1970-01-01), also for hourly and weekly buckets. Exchange trading dates come with calendars.
+- **`count`** of a bucket with rows but no value is 0, not NaN (pandas' `count`); every other accessor is NaN there. **`sum`** of a ticked price converts to a plain `Price` first, as `cs_sum` does; `first`, `last`, `max` and `min` keep the tick, and `first` / `last` also take a `Bool`.
+- **W0212 also refuses** `tz=` other than UTC, `"month"`, `hours="extended"` and any calendar other than `"24/7"`, with a hint naming phase 2.
+- **W0909 is built now.** On `"24/7"` data a bar straddles a boundary when the bars aren't aligned with the buckets (15-minute bars stamped at :07), so the warning is needed already. It is a `WeirWarning` from `backtest`, single-instrument or panel, once per call, naming the first row.
+- **The spacing check** (§3.6) treats an equal timestamp as too close. When several timeframes read one timestamp input with different `bar=`, the longest is checked. Live rejects the update before any state changes, `warmup` checks the whole history first, and panels check each lane's own rows.
+- **`day.fresh`** raises `NotImplementedError` until phase 4.
+
+Tests (`tests/test_timeframes.py`): the completed-bar oracle (`resample(label="left", closed="left")`, the partial first bucket dropped, `merge_asof` on `t + bar`) and the `so_far` oracle (cumulative group ops, forward-filled within the bucket), bit for bit (`sum` to 1e-12, and bit for bit against a row-order Neumaier sum), on UTC days, hours, 4-hour buckets and weeks with gaps (single bars, last bars, whole buckets), NaNs, ties, mid-bucket starts and times before 1970; §6's crypto hand cases; composition on the daily clock (`rolling_mean`, `lag`, `ema`, `rolling_max`, `rolling_std`, a `scan`, a time window, `on=day`, `on="bar"`, `bars_since(day.closed)`) against pandas on the bucket series; a strategy whose daily filter, decided on the 23:45 bar, fills at the 00:00 open; W0106 on `exit_on_close` reading a daily value; each row of §3.7's table. On 60 random programs (`WEIR_TF_N`): backtest == live (`update` and `warmup`), prefix equality and causality (later values changed, later rows dropped, later timestamps moved); and a live panel equals `backtest(live.log)` and each lane run alone.
+
+Planted bugs, each caught by the test named, then reverted (kept as `PlantedBugs`, which patch the engine and assert that the check fails):
+
+| Planted bug | Caught by |
+|---|---|
+| the developing bar used as the completed one (`day.last` computed as `so_far`) | the completed-bar oracle |
+| an off-by-one close (`t + bar > end`, one bar late) | the completed-bar oracle |
+| no gap rule (a bucket whose last bar is missing stays open) | the completed-bar oracle |
+| the first partial bucket counted | the completed-bar oracle |
+| a repainting schedule (live emits the developing bar, the backtest the completed one) | backtest == live |
+| a batch path that resamples and forward-fills (the 00:00 bug, column schedule only) | prefix equality, and backtest == live |
+| a gated node stepping on every row | the stateful-op oracle (`rolling_mean` of the daily close) |
+| `so_far` passed to an `on=day` op | W0213 |

@@ -156,6 +156,9 @@ One broken value never causes a cascade of follow-on errors. `weir explain W0102
 | W0208 | mixed price ticks, an off-grid literal, or an invalid `retick` conversion |
 | W0209 | arithmetic on a `Category` (`sector + 1`, `lag(sector, 1)`); a `by=` that is not a `Category` |
 | W0210 | a tick size whose numerator or denominator exceeds 2^53 (`Price(tick=1e-30)`) |
+| W0211 | a stateful op whose input mixes a higher timeframe with other clocks (`rolling_mean(day.last(close) - close, 20)`) without `on=` |
+| W0212 | an invalid timeframe: `"3D"`, no `bar=`, a period that isn't a whole number of bars, or a calendar not built yet |
+| W0213 | a developing bar (`day.so_far.*`) read by an indicator on the higher timeframe, where a completed bar is meant |
 | W0301 | non-integer, non-constant or too-small windows and lags; a window that is not a duration (`"5 minutes"`, `"0s"`) |
 | W0302 | using a condition as a number, or a number as a condition |
 | W0304 | Python `if`/`and`/`or` on a series (use `where`, `&`, `|`, `~`) |
@@ -163,7 +166,7 @@ One broken value never causes a cascade of follow-on errors. `weir explain W0102
 | W0306 | a `cs_*` operator on a `scan`'s state, inside its step |
 | W040x | missing unit annotations, wrong return unit, calling a signal with the wrong units; W0405: malformed strategy orders |
 
-Panel backtests also raise two runtime warnings (`weir.WeirWarning`): **W0901** when no instrument delists over a long history (probably survivor-only data), and **W0902** when a signal with `cs_*` ops sees cross-sections of fewer than 2 instruments on average (data on different clocks). A live panel's assembler warns **W0903** for each tick it drops as late.
+Panel backtests also raise two runtime warnings (`weir.WeirWarning`): **W0901** when no instrument delists over a long history (probably survivor-only data), and **W0902** when a signal with `cs_*` ops sees cross-sections of fewer than 2 instruments on average (data on different clocks). A live panel's assembler warns **W0903** for each tick it drops as late. A backtest with a timeframe warns **W0909** when base bars straddle a bucket boundary.
 
 ## Guarantees, and how they are tested
 
@@ -359,7 +362,7 @@ repos:
 | Several outputs | `return {"z": z, "entry": z < -2}`: `backtest` returns a DataFrame and `update` a dict; work shared between outputs is computed once. Annotate with `-> {"z": Ratio, "entry": Bool}` to have the units checked |
 | Portfolios | `@portfolio(capital=, costs=, fills=, long_only=, max_gross=, cash_buffer=, borrow_pct=)` returning `Weights(w, rebalance=)`; a `PortfolioResult` (see [Portfolios](#portfolios-target-weights-and-shared-cash)) |
 | Strategies | `@strategy` returning `Orders(entry=, entry_type=limit(price), exit=, exit_on_close=, stop=, target=, breakeven=, when_in_position=, frozen=)`; sizing `units`, `contracts`, `notional`, `percent_of_equity`, `risk`; `Costs(...)`; `from_entry(r)`; `sleeves=n` for many instruments (see below) |
-| Evaluation (may look ahead) | `weir.research.forward_returns`, `weir.research.information_coefficient`, `weir.research.stats`, `weir.research.random_entry_control` (does a strategy's timing beat random entries with the same exits and costs?) |
+| Evaluation (may look ahead) | `weir.research.forward_returns`, `weir.research.information_coefficient`, `weir.research.stats`, `weir.research.random_entry_control` (does a strategy's timing beat random entries with the same exits and costs?); overfitting statistics on a returns matrix: `deflated_sharpe`, `effective_trials`, `pbo`, `walk_forward`, `random_settings`, `ic_series` (see [Research](#research-is-the-best-setting-luck)) |
 
 ### Input data: pandas, Polars, Arrow
 
@@ -413,6 +416,30 @@ def tick_z(t: Time, price: Price, size: Volume) -> Ratio:
 - **pandas' semantics.** A window covers `(t - 5min, t]`, closed on the right like `Series.rolling("5min")`, and skips NaNs (`min_periods=1`): it is NaN only when it holds no value (`rolling_var`/`std` need two). `ema(x, halflife=)` is `ewm(halflife=, times=t).mean()` step for step, including NaN ticks, where the average carries on. Tested against pandas on gaps, bursts of ticks in the same microsecond, ticks exactly on the window edge, and empty windows.
 - **Which timestamps.** The window reads the signal's `Time` input. A signal with several passes `t=`: `rolling_mean(x, "5min", t=t_exchange)`. Without a `Time` input it is a compile error (W0207).
 - **Live state** holds the ticks inside each window and evicts them as they leave, so it is bounded by the window, with amortised O(1) work per tick. Both engines and both schedules agree bit for bit.
+
+### Higher timeframes
+
+A 15-minute strategy filtered by the daily trend is the classic way a backtest cheats. In pandas, `df.close.resample("1D").last()` labels each day by its start, so once joined back onto the 15-minute rows the day's close appears at 00:00, a whole day before it is known. In design 0018's prototype, on BTC/USDT 15-minute bars for 2023–2025, a "daily close above its 20-day SMA" filter had a Sharpe of **+4.59** (+8,635%) with that join, and **+0.81** (+90%, below buy-and-hold's +1.43) done correctly. (These are the prototype's numbers, computed outside Weir; the case study's own run comes in a later phase.)
+
+`timeframe` makes the correct version the only one you can write:
+
+```python
+from weir import Time, Price, Bool, signal, timeframe, rolling_mean
+
+@signal
+def daily_trend(t: Time, close: Price) -> Bool:
+    day = timeframe("1D", bar="15min")          # UTC days, 00:00 to 00:00
+    d_close = day.last(close)                   # the last *completed* day's close
+    return d_close > rolling_mean(d_close, 20)  # a 20-day SMA: it steps once per day
+```
+
+- **A higher bar is visible only once it has closed.** A row's timestamp is its bar's start, and a day closes on the first row whose end reaches midnight (`t + bar >= end`). That is the 23:45 bar, so the day's values are in that bar's outputs, computed at 00:00, and an order decided there fills at the 00:00 open. If the 23:45 bar is missing, the day closes on the next row that arrives, before that row counts. Live works the same way: it knows from the bar's own timestamp, never by waiting for the next row.
+- **Accessors:** `first`, `last`, `max`, `min`, `sum`, `count`, `ohlc(open, high, low, close)`, plus `closed` (true on the closing rows), `start`, `end` and `date`. NaNs are skipped as in pandas, a day with no rows makes no bar, and a stream that starts mid-day drops that partial first day.
+- **The developing bar has its own name.** `day.so_far.max(high)` is today's high so far, including this bar. It can't pass for a completed bar: an indicator on the daily clock that reads it is error W0213.
+- **Indicators on the daily clock.** Every value has a clock. `lag`, `rolling_*`, `ema`, `scan`, `bars_since` and time windows whose inputs tick on `day` step once per day: `lag(day.last(close), 1)` is the day before yesterday's close, and `rolling_mean(d_close, "30d")` spans 30 days by label. Stateless combinations (`close > d_close`) run on every bar and read the held value. A stateful op whose input mixes clocks (`rolling_mean(day.last(close) - close, 20)`: 20 of what?) is error W0211 until you write `on=day` or `on="bar"`.
+- **`bar=` is a declaration about the data.** A backtest checks that no two rows are closer than `bar` and raises otherwise, and live rejects such an update. Bars that straddle a boundary (15-minute bars stamped at :07) warn W0909.
+- **What's built:** the `"24/7"` calendar in UTC (periods that divide a day, `"1D"`, and `"1W"` from Monday 00:00 UTC) on the Python engine, for single instruments and panels. `engine="auto"` picks Python for these signals; `engine="rust"` and `save()` refuse them until the Rust phase. Exchange calendars (NYSE sessions and holidays, CME and FX days), time zones and months come next ([design 0018](docs/design/0018-timeframes.md)).
+- **Tested** against `pandas.resample(label="left", closed="left")` shifted to each closing row, and against cumulative group ops for `so_far`, with causality, prefix and backtest == live checks on random programs and data with gaps and NaNs. Planted bugs (the developing bar used as the completed one, a close one bar late, a schedule that repaints, a batch path that resamples and forward-fills) are each caught.
 
 ## Recursive state: `scan`
 
@@ -552,7 +579,7 @@ res["BTC"].trades, res["BTC"].equity    # one instrument's sleeve
 - **Sleeves are fixed at the start.** `sleeves=n` is a parameter rather than the panel's instrument count, which would read instruments that only list later. A panel may hold at most `n` instruments. A sleeve that no instrument has used yet counts as cash.
 - **Each instrument trades on its own bars.** An absent bar leaves its broker untouched, so an order placed at a close waits for the instrument's next bar, however many timestamps it misses. Each sleeve gives exactly what the strategy gives alone on that instrument with `capital / n`. An instrument that lists late starts fresh, with its own sleeve.
 - **The account** at each timestamp sums every sleeve's latest equity in instrument order, with the same compensated summation as the `cs_*` operators, so it is the same bits in both engines and live.
-- **Delisting.** When an instrument's last row comes before the panel's end, a position still open on that row is closed at its close, with costs (exit reason `"close"`). Pass a `_delist` column to mark delistings yourself; live, pass `_delist=True` on the last bar. A reversing strategy (`when_in_position="reverse"`) can reverse at the delisting bar's open and be closed at its close: that bar's second exit is in `exit2_price`, `exit2_reason` and `exit2_pnl` ([design 0016](docs/design/0016-two-exits-per-bar.md); the Python engine runs these until its phase 2).
+- **Delisting.** When an instrument's last row comes before the panel's end, a position still open on that row is closed at its close, with costs (exit reason `"close"`). The delisting wins over the strategy's own `exit_on_close`: the position closes whatever the rule says on that bar, NaN included. Pass a `_delist` column to mark delistings yourself; live, pass `_delist=True` on the last bar. A reversing strategy (`when_in_position="reverse"`) can reverse at the delisting bar's open and be closed at its close: that bar's second exit is in `exit2_price`, `exit2_reason` and `exit2_pnl` ([design 0016](docs/design/0016-two-exits-per-bar.md); the Python engine runs these until its phase 2).
 - **Tested** like single-instrument strategies: Rust == Python, backtest == live (the cross-sections fed one at a time), and a one-instrument panel equals the plain strategy, bit for bit, on random strategies and random panels with listings, delistings and gaps. `random_entry_control` works on panels, and a panel strategy saves and runs from Rust. See [`examples/panel_momentum.py`](examples/panel_momentum.py) and [design 0004, §10](docs/design/0004-cross-sectional.md#10-phase-5-as-built).
 
 ### Portfolios: target weights and shared cash
@@ -578,7 +605,7 @@ res.turnover, res.trades, res.stats(periods=365, freq="D")
 
 - **Decided at the close, filled at the next open.** At a close where `rebalance` is true in any instrument, the broker marks the account, solves for the equity left after this rebalance's own costs, and sizes each order as `w * equity / close - units`. The orders fill at the next open: sells first, then buys. Between rebalances the portfolio holds its units, and the weights drift.
 - **A cash account by default.** Negative weights are clipped to 0 (W0905), weights summing above `max_gross` are scaled down to it (W0904), and `cash_buffer=0.01` keeps 1% of equity in cash for the move from the close to the next open. When the buys still cost more than the cash after the sells, every buy is scaled down by one factor (W0906). `long_only=False, max_gross=2` runs a 100/100 long/short book; `borrow_pct` charges interest on shorts and negative cash, and an account whose equity reaches 0 is liquidated.
-- **Missing bars and delistings.** An instrument with no bar at a decision keeps its units and is left out of the sizing; one with no bar at the fill loses its order (`missed`). A position open on an instrument's last bar is closed at that close, as with sleeves.
+- **Missing bars and delistings.** An instrument with no bar at a decision keeps its units and is left out of the sizing; one with no bar at the fill loses its order (`missed`). A position open on an instrument's last bar is closed at that close, as with sleeves, whatever `Weights(delist=...)` says there (NaN included).
 - **Reproduces the [crypto study](case-studies/crypto-momentum/)'s own portfolio simulation** to relative 1e-10 on every equity row (observed: below 1e-14), with its five switches: `fills="close"` (an optimistic baseline: W0907), `cost_basis="pre_trade"`, `absent="last_close"`, no delisting closes and `cash_buffer=0`. Tested against invariants recomputed with exact fractions, an independent row schedule and causality on random portfolios; Rust == Python and backtest == live, bit for bit, on random portfolios and panels. A portfolio saves as IR 9 and runs from Rust (`PanelStream`, snapshots included). Lots, minimum orders and ticked prices are phase 3, live trading from Python phase 4.
 
 ## Strategies: orders, fills and costs
@@ -608,6 +635,31 @@ step.expected_fills             # what the backtest filled on this bar
 - **Tested against the case study.** On synthetic data, the equity curves are bit for bit identical to the hand-written simulators for EWO and Momentum Sequence, and so are the trades.
 - **Two engines, one result.** The broker runs in Rust (about 20× faster than the Python reference: 200k bars in 0.07 s) and matches the Python reference bit for bit on random strategies, including ones driven by randomly generated programs.
 - **Live replays the backtest.** An independent matcher, written straight from TradingView's rules, executes the live intents bar by bar and must reproduce the backtest's trade list exactly.
+
+## Research: is the best setting luck?
+
+Every published default (an EMA length, an ATR multiple) was chosen from many tries, and the best of many backtests is biased upward. A 95% interval that excludes zero means much less after 390 settings were tried. `weir.research` has the standard corrections. They work on a plain **returns matrix**: one row per period, one column per setting, from any search, including one run in pandas.
+
+```python
+from weir.research import deflated_sharpe, pbo, walk_forward, random_settings, uniform, integers
+
+space = {"key": uniform(0.5, 4.0), "atr_period": integers(5, 30)}
+settings = random_settings(space, n=2_000, seed=1)   # a DataFrame; the same seed gives the same table
+# ... run each setting; returns = DataFrame of daily returns, one column per setting
+
+d = deflated_sharpe(returns)      # d["dsr"], d["dsr_eff"], d["p_max"], d["n"], d["n_eff"], d["best"]
+p = pbo(returns)                  # p["pbo"], p["degradation"], p["p_oos_loss"]
+w = walk_forward(returns, train="365D", test="90D")   # w["returns"], w["windows"], w["stats"]
+```
+
+- **`deflated_sharpe`**: the deflated Sharpe ratio of the best setting (Bailey and López de Prado 2014, as published). It is the probability that the best Sharpe ratio beats the maximum expected from N settings with no edge. It is conservative: on simulated settings with no edge, it exceeds 0.95 at most about 5% of the time, and often never. It also returns `p_max`, a max-statistic p-value (White's reality check, Gaussian-multiplier form): the probability that the best of these settings would do this well if none had an edge. `p_max` is computed from the settings' own correlations, and it rejects at its stated rate whether the settings are independent, nearly identical or in clusters. `n_eff` is the effective number of independent tries, and `dsr_eff` the DSR at that count. Pass `block=` for serially correlated returns: `p_max` then reads the dependence, and `dsr_serial` is the DSR with its error widened to match (`dsr` itself stays the published formula). It refuses fewer than 30 periods.
+- **`pbo`**: the probability of backtest overfitting by combinatorially symmetric cross-validation (Bailey et al. 2017). It cuts the periods into 16 blocks and tries all 12,870 ways of choosing half of them as the in-sample set. **It measures whether selection generalises, not significance:** if every setting rode the same lucky path, PBO is low with no edge at all.
+- **`walk_forward`**: picks the setting with the best Sharpe in each training window (anchored, or `anchored=False` for rolling) and splices the picks' own returns over the following test windows. Ties go to the first setting. `min_trades=` with `trades=` excludes settings that barely traded, and `switch_cost=` charges each change of pick. The selection reads the training rows only, which a property test checks.
+- **Identical columns count once** everywhere, and flat columns (never traded) not at all. Sharpe ratios inside these functions are per period, not annualised. Everything is deterministic for a given `seed`.
+- **Fast enough for large searches:** 20,000 settings × 10 years of business days take 4.2 s for `deflated_sharpe` (10,000 draws) and 4.0 s for `pbo` (4 vCPUs).
+- **For signals,** `ic_series(fwd)` turns a panel signal into its cross-sectional IC per timestamp, a series the statistics treat like returns.
+
+These numbers are **not** in `stats()`, whose Sharpe ratio and interval are unadjusted for selection. Running the sweep itself (`weir.sweep`) is the next phase of [design 0017](docs/design/0017-parameter-sweeps.md); the calibration and timings are in its [§12](docs/design/0017-parameter-sweeps.md#12-phase-1-as-built).
 
 ## Running a signal from Rust
 
@@ -680,9 +732,14 @@ Weir 0.4 is a working core, not a finished product. The priorities below come fr
 - [x] **On crates.io** as [`weir-signals`](https://crates.io/crates/weir-signals), from 0.4.0, released together with PyPI under the same version ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)).
 
 **On `main`, not yet released** (install from GitHub, see [Installation](#installation))
+- [x] **Higher timeframes, phase 1** ([design 0018](docs/design/0018-timeframes.md)): `timeframe("1D", bar="15min")`, completed and `so_far` bars, indicators on the daily clock, for the 24/7 UTC calendar on the Python engine (see [Higher timeframes](#higher-timeframes)).
 - [x] **Two exits in one bar, phase 1** ([design 0016](docs/design/0016-two-exits-per-bar.md)): stop-and-reverse strategies with `exit_on_close=` and with sleeves (delistings), on the Python engine (see [Strategies](#strategies-orders-fills-and-costs)).
+- [x] **A delisting always closes the position** (LUC-64): with sleeves, a position open on an instrument's delisting bar is closed at its close even when the strategy's `exit_on_close` is NaN there (it used to stay open); the same for a portfolio's `Weights(delist=...)`. Programs saved before keep their meaning. **Upgrading a live strategy:** a sleeve strategy with `exit_on_close`, or a portfolio with `delist=`, recompiled from source has a new program fingerprint, so `weir.load_state` refuses a snapshot saved before the upgrade (`WrongProgramError`; Rust's `Stream::restore` refuses it the same way): restart it by replaying its history instead (`live.warmup(log)` for a strategy).
+- [x] **Overfitting statistics**, phase 1 of [design 0017](docs/design/0017-parameter-sweeps.md): `deflated_sharpe` (with the max-statistic p-value and the effective number of trials), `pbo`, `walk_forward`, `random_settings` and `ic_series` in `weir.research`, on a returns matrix from any search (see [Research](#research-is-the-best-setting-luck)).
 
 **Later**
+- [ ] **Higher timeframes'** later phases ([design 0018](docs/design/0018-timeframes.md)): exchange calendars and time zones, the Rust engine and saved programs, `fresh` for panels, and the validation in the TradingView study.
+- [ ] **Parameter sweeps** ([design 0017](docs/design/0017-parameter-sweeps.md), phases 2–6): `weir.sweep` runs thousands of settings across worker processes, with each row bit for bit its setting run alone, and the statistics above as methods.
 - [ ] The **portfolio broker's** later phases ([design 0015](docs/design/0015-portfolio-broker.md)): the Rust engine, lots and minimum orders, live portfolios.
 - [ ] **Two exits in one bar** in Rust and the IR, and the reversing case-study strategies on the panel ([design 0016](docs/design/0016-two-exits-per-bar.md), phases 2–3).
 - [ ] **JIT compilation** with Cranelift ([#1](https://github.com/Dodaflop1/weir/issues/1)): backtests are already ~1.5× pandas and live updates ~30 ns, so speed is the least-felt limitation.

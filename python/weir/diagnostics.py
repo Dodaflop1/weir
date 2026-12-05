@@ -255,6 +255,44 @@ and q at most 2^53 (9007199254740992): 0.01, 0.25, 5 or 1/3, say, but not
 fixed-size integers, with no allocation per tick. The check applies wherever
 a tick appears: input and return annotations, `retick(x, tick)` and a
 `scan`'s `unit=`. For a grid outside this range, use plain `Price`.""",
+    "W0211": """Mixed clocks: a stateful operator reads a higher timeframe and other clocks.
+
+Every value has a clock (design 0018, D7): the base rows, or a timeframe such
+as `day = timeframe("1D", bar="15min")`. `day.last(close)` ticks once per
+completed day, and a stateful operator (`lag`, `rolling_*`, `ema`, `scan`,
+`bars_since`, time windows ...) whose inputs all tick on `day` steps only when
+`day` ticks: `rolling_mean(day.last(close), 20)` is a 20-day SMA.
+
+When the inputs mix `day` with the base rows (or another timeframe), "20 of
+what?" has no safe default, so it is an error. Say which clock it steps on:
+`on=day` steps once per day, reading the base values at the day's closing row;
+`on="bar"` steps on every base row, reading the held daily value. Also raised
+for a timeframe accessor whose input is already on a higher timeframe
+(`week.last(day.last(close))`: aggregate the base rows instead) or that reads a
+`scan`'s state inside its step, and for an `on=` that is not a timeframe or
+"bar".""",
+    "W0212": """An invalid or unsupported timeframe.
+
+`timeframe(spec, bar=...)` takes a duration that divides a day evenly
+("1min" to "12h"), "1D" (UTC days, 00:00 to 00:00) or "1W" (weeks from Monday
+00:00 UTC), and `bar=`, the base bars' length: a bucket closes on the first
+row whose end reaches the bucket's end, which needs the bar length (it can't be
+inferred without reading ahead). The spec must be longer than `bar` and a
+whole number of bars.
+
+Multi-day periods ("3D") are refused: they need an origin that pandas,
+exchanges and charting tools all choose differently. In this release only the
+default calendar, "24/7" in UTC, is built; time zones, months, "FX" and
+exchange calendars come with phase 2 of design 0018.""",
+    "W0213": """A developing bar (`so_far`) where a completed bar is meant.
+
+`day.so_far.last(close)` is today's close so far, including the current row:
+causal, but the bar is still open. A stateful operator on the daily clock
+(`rolling_mean(x, 20, on=day)`, or one whose inputs tick on `day`) steps on the
+rows where a day closes. On such a row the `so_far` value equals the completed
+one, but after a gap (the day's last bar missing) it is already the next day's,
+so the operator would read the wrong bar. Use the completed accessor,
+`day.last(close)`.""",
     "W0301": """Invalid window or lag.
 
 Windows and lags must be constants known at compile time: a whole number of
@@ -325,6 +363,13 @@ silently disagree, e.g. with an older tz database (design 0006, D3).
 
 Compute the field before the signal and pass it in as an ordinary input
 (`is_open: Bool`, `hour_of_day: Ratio`), or run the signal from Python."""
+
+EXPLANATIONS["W0503"] = """A signal with a timeframe can't be saved for the Rust engine yet.
+
+Higher timeframes (design 0018) run on the Python engine only in this release:
+`backtest` and `live` work, and `engine="auto"` picks Python for them. The
+`tf` operator, its gates and calendar tables join the IR, and so the Rust
+engine and `save()`, in phase 3. `engine="rust"` raises until then."""
 
 EXPLANATIONS["W0502"] = """No longer raised: cross-sectional (panel) signals save like any other.
 
@@ -403,6 +448,18 @@ known only once the market has closed (the lookahead W0106 catches in orders).
 It is a deliberately optimistic baseline, kept for comparisons such as the
 crypto study's parity test; the default, `fills="tradingview"`, decides at the
 close and fills at the next open. Live portfolios refuse it."""
+
+
+EXPLANATIONS["W0909"] = """Runtime warning: base bars straddle a timeframe's bucket boundary.
+
+A timeframe (design 0018) puts each base row in the bucket containing its
+start, and closes a bucket on the first row whose end (`t + bar`) reaches the
+bucket's end. A row with `t < end < t + bar` starts in one bucket and ends in
+the next: it counts in the first and closes it, though part of it lies after
+the boundary. On "24/7" data this means the bars aren't aligned with the
+buckets (15-minute bars stamped at :07), or `bar=` is wrong. Align the bars
+(resample them so they start on the bar grid) or fix `bar=`. The warning names
+the first such row."""
 
 
 class WeirWarning(UserWarning):
