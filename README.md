@@ -195,6 +195,8 @@ Honest reading: on whole-history backtests Weir is only modestly faster than pan
 
 **Against Polars and Numba** (six signals, including an EMA crossover, UT Bot's `scan` trailing stop and a multi-output signal; measured on a different machine): live, Weir is still about 100–450× faster per tick than recomputing a trailing buffer with pandas or Polars. But **a hand-written Numba streaming loop is faster than Weir**. Called once per tick from Python it is 2–3.5× faster. In a compiled loop it is anywhere from about the same speed to 30× faster, and the gap is largest on simple recursive signals such as `ema_cross` and `ut_bot`. On batch rolling statistics, Weir, Polars and Numba are within about 1.3× of each other. Over Numba, Weir gives you accuracy on long series, one definition for backtest and live, and lookahead and unit checks at compile time, not raw speed. Full results and the write-up are in [bench/results.md](bench/results.md).
 
+**Panels** (a `cs_zscore` momentum signal over 100–500 instruments and up to 2,520 days, `python bench/panel_bench.py`): the Rust engine is 7–8× faster than Weir's Python engine, and on its own 1.3–5× faster than the equivalent pandas `groupby` code. End to end from a long DataFrame, Weir is currently up to 2.2× *slower* than pandas, because it spends most of its time validating and laying out the long frame (duplicate pairs, per-instrument time order, lane order) before the engine runs. See [bench/results.md](bench/results.md#panels-a-cross-sectional-momentum-signal-design-0004-phase-3).
+
 ## How it works
 
 ```text
@@ -349,7 +351,7 @@ repos:
 | Many instruments | `cs_rank(x, pct=)`, `cs_demean`, `cs_zscore`, `cs_mean`, `cs_sum`, `cs_count`, `cs_top(x, n)`, `cs_bottom(x, n)`, each with optional `by=` (a `Category`) and `among=` (a `Bool` filter), on a panel of instruments (see below) |
 | Composition | calling a `@signal` inside another inlines it, with its units checked |
 | Several outputs | `return {"z": z, "entry": z < -2}`: `backtest` returns a DataFrame and `update` a dict; work shared between outputs is computed once. Annotate with `-> {"z": Ratio, "entry": Bool}` to have the units checked |
-| Strategies | `@strategy` returning `Orders(entry=, entry_type=limit(price), exit=, exit_on_close=, stop=, target=, breakeven=, when_in_position=, frozen=)`; sizing `units`, `contracts`, `notional`, `percent_of_equity`, `risk`; `Costs(...)`; `from_entry(r)` (see below) |
+| Strategies | `@strategy` returning `Orders(entry=, entry_type=limit(price), exit=, exit_on_close=, stop=, target=, breakeven=, when_in_position=, frozen=)`; sizing `units`, `contracts`, `notional`, `percent_of_equity`, `risk`; `Costs(...)`; `from_entry(r)`; `sleeves=n` for many instruments (see below) |
 | Evaluation (may look ahead) | `weir.research.forward_returns`, `weir.research.information_coefficient`, `weir.research.stats`, `weir.research.random_entry_control` (does a strategy's timing beat random entries with the same exits and costs?) |
 
 ### Input data: pandas, Polars, Arrow
@@ -468,7 +470,32 @@ z = sector_momentum.backtest(close=wide_close, volume=wide_vol, sector=sector_by
 - **Deterministic arithmetic.** Instruments are ordered by their first timestamp, then by name (the order live trading will use). Every sum runs in that order with the same compensated (Neumaier) summation as the rolling windows, and ranks sort (value, instrument) pairs, so ties and `cs_top`'s tie-break never depend on the data's row order.
 - **Ticked prices.** `cs_mean`, `cs_demean`, `cs_sum` and `cs_zscore` do arithmetic, so a `Price(tick=...)` input gives a plain `Price` (a mean of ticks is usually off the grid). `cs_rank`, `cs_count`, `cs_top` and `cs_bottom` only compare values and read the tick counts directly.
 - **Tested against pandas.** Ranks, counts and `cs_top` / `cs_bottom` match `groupby(...).rank(...)` / `transform("count")` bit for bit on random panels with NaNs, ties, listings and gaps, with and without `by=` and `among=`; sums, means, demeaned values and z-scores match to 1e-12 (relative to the group's largest value) and bit for bit an oracle that sums in instrument order.
-- **For now** panels run on the Python reference engine (the Rust engine refuses a program with `cs_*` ops by name, and `engine="auto"` picks Python), `cs_*` operators can't be used on a `scan`'s state inside its step (W0306), and live panels and strategies on panels are not available yet. See [design 0004](docs/design/0004-cross-sectional.md).
+- **Both engines run panels.** `engine="auto"` runs a panel (and any program with `cs_*` operators) on the Rust engine, which gives the Python reference engine's bits exactly: each instrument is a *lane* with its own kernel state, stepped only on its own rows, and the `cs_*` kernels follow the same lane order, sort keys and NaN rules. Tests check this, and that feeding the cross-sections one at a time (Rust's `PanelStream`, lanes added as instruments list) gives the backtest's bits, on random panel programs and random panels of 1 to 12 instruments. A panel signal saves like any other (`signal.save(path)`), and runs from Rust with `Program::backtest_panel` and `PanelStream` ([Running signals from Rust](docs/rust.md#panels-many-instruments)).
+- **For now** `cs_*` operators can't be used on a `scan`'s state inside its step (W0306), and live panels from Python (`live(universe=...)` and the assembler that decides when a timestamp is complete) are not available yet. See [design 0004](docs/design/0004-cross-sectional.md).
+
+### Strategies on many instruments
+
+A `@strategy` with `sleeves=n` trades a panel. Each instrument gets its own broker and a fixed sleeve of `capital / n`, and the account is the sum of the sleeves. The fills are the single-instrument broker's, so they follow the same TradingView rules, tick rounding and guarantees.
+
+```python
+from weir import strategy, Orders, Costs, Price, cs_top, lag, percent_of_equity, where
+
+@strategy(size=percent_of_equity(95), costs=Costs(commission_pct=0.1), capital=120_000, sleeves=12)
+def top_momentum(open: Price, high: Price, low: Price, close: Price) -> Orders:
+    leader = cs_top(close / lag(close, 20) - 1.0, 3)        # the 3 strongest at this close
+    return Orders(entry=where(leader, 1.0, 0.0), exit=~leader)
+
+res = top_momentum.backtest(df_long)    # or wide frames: backtest(open=..., high=..., low=..., close=...)
+res.equity, res.stats()                 # the account: every sleeve summed, per timestamp
+res.trades                              # every instrument's trades, with an `instrument` column
+res["BTC"].trades, res["BTC"].equity    # one instrument's sleeve
+```
+
+- **Sleeves are fixed at the start.** `sleeves=n` is a parameter rather than the panel's instrument count, which would read instruments that only list later. A panel may hold at most `n` instruments. A sleeve that no instrument has used yet counts as cash.
+- **Each instrument trades on its own bars.** An absent bar leaves its broker untouched, so an order placed at a close waits for the instrument's next bar, however many timestamps it misses. Each sleeve gives exactly what the strategy gives alone on that instrument with `capital / n`. An instrument that lists late starts fresh, with its own sleeve.
+- **The account** at each timestamp sums every sleeve's latest equity in instrument order, with the same compensated summation as the `cs_*` operators, so it is the same bits in both engines and live.
+- **Delisting.** When an instrument's last row comes before the panel's end, a position still open on that row is closed at its close, with costs (exit reason `"close"`). Pass a `_delist` column to mark delistings yourself; live, pass `_delist=True` on the last bar. Strategies with sleeves need `when_in_position="ignore"`.
+- **Tested** like single-instrument strategies: Rust == Python, backtest == live (the cross-sections fed one at a time), and a one-instrument panel equals the plain strategy, bit for bit, on random strategies and random panels with listings, delistings and gaps. `random_entry_control` works on panels, and a panel strategy saves and runs from Rust. See [`examples/panel_momentum.py`](examples/panel_momentum.py) and [design 0004, §10](docs/design/0004-cross-sectional.md#10-phase-5-as-built).
 
 ## Strategies: orders, fills and costs
 
@@ -502,7 +529,7 @@ step.expected_fills             # what the backtest filled on this bar
 A production system written in Rust (or C, C++ or Java through the C ABI) can run a signal with no Python in the process. Compile and check it in Python, then save it:
 
 ```python
-mean_rev.save("mean_rev.weir-ir")   # IR 7 text: the program, its inputs and outputs, with units
+mean_rev.save("mean_rev.weir-ir")   # IR 7 text (IR 8 for a strategy with sleeves): the program, its inputs and outputs, with units
 ```
 
 and load it with the [`weir-signals`](engine/) crate:
@@ -516,11 +543,12 @@ let mut stream = program.stream();
 let z: f64 = stream.update(&[101.5])?;               // one tick: the same bits as `backtest` and `live` in Python
 ```
 
-The type, unit and lookahead checks stay in one place, the Python compiler; Rust only runs the result. Timestamp inputs are declared in the file, so a tick whose time goes backwards is a `TickError`, not a wrong value. `save()` refuses signals with calendar fields (`hour(t, tz)`, `session_open`, ..., error W0501), which are computed in Python, and panel programs with `cs_*` operators (W0502), which the Rust engine doesn't run yet. To try a saved file without writing Rust, the `weir-run` example binary runs it on a file of columns:
+The type, unit and lookahead checks stay in one place, the Python compiler; Rust only runs the result. Timestamp inputs are declared in the file, so a tick whose time goes backwards is a `TickError`, not a wrong value. `save()` refuses signals with calendar fields (`hour(t, tz)`, `session_open`, ..., error W0501), which are computed in Python. Panel signals with `cs_*` operators save like any other; Rust runs them over many instruments with `Program::backtest_panel` and `PanelStream`. To try a saved file without writing Rust, the `weir-run` example binary runs it on a file of columns:
 
 ```bash
 cargo run --release --example weir-run -- --describe mean_rev.weir-ir   # inputs, outputs, fingerprint
 cargo run --release --example weir-run -- mean_rev.weir-ir data.cols    # one line of output bits per tick
+cargo run --release --example weir-run -- --panel momentum.weir-ir data.panel   # many instruments
 ```
 
 Tests save random programs and strategies, run them through `weir-run` and require Python's bits exactly. See [Running signals from Rust](docs/rust.md) for the file format, the version policy and the error types, and [design 0006](docs/design/0006-rust-api.md).
@@ -539,7 +567,7 @@ Weir v0.1 is a working core, not a finished product. The priorities below come f
 **Later**
 - [ ] **JIT compilation** with Cranelift ([#1](https://github.com/Dodaflop1/weir/issues/1)): backtests are already ~1.5× pandas and live updates ~30 ns, so speed is the least-felt limitation.
 - [ ] **Fixed-point prices** (`Price[tick=0.01]`), so price arithmetic is exact.
-- [ ] **Many instruments at once** ([#4](https://github.com/Dodaflop1/weir/issues/4), [design](docs/design/0004-cross-sectional.md)): panel backtests and the `cs_*` operators run on the Python reference engine (see [Many instruments](#many-instruments-panels-and-cross-sections)); Rust lanes, live panels and per-instrument brokers come next.
+- [ ] **Many instruments at once** ([#4](https://github.com/Dodaflop1/weir/issues/4), [design](docs/design/0004-cross-sectional.md)): panel backtests, the `cs_*` operators and strategies with one broker per instrument run on both engines, and from Rust (see [Many instruments](#many-instruments-panels-and-cross-sections)); live panels from Python and a portfolio broker (target weights, shared cash) come next.
 - [ ] **A native Rust API** for live use ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)): `signal.save()` and `weir_signals::Program::load` work (see [Running a signal from Rust](#running-a-signal-from-rust)); allocation and panic guarantees, a C header, state snapshots and the crates.io release come next.
 - [ ] **Wheels on PyPI** with prebuilt engines for Linux, macOS and Windows.
 - [ ] An optional standalone `.weir` syntax for non-Python deployments.

@@ -6,6 +6,10 @@
 //!
 //! `NAME.weir-ir` with `NAME.golden` must load and reproduce the bits through
 //! both schedules (`Program::backtest` and `Stream::update_into`);
+//! `NAME.weir-ir` with `NAME.panel-golden` is a panel program (design 0004)
+//! with a panel of data: it must reproduce the bits through both panel
+//! schedules (`Program::backtest_panel` and `PanelStream::update`, which
+//! adds each lane when it first appears).
 //! `NAME.weir-ir` with `NAME.error` must be refused with that error.
 
 use std::fs;
@@ -85,9 +89,90 @@ fn golden_programs_reproduce_their_bits() {
     versions.sort_unstable();
     versions.dedup();
     let (min, max) = Program::supported_ir_versions();
-    // every version has a golden file that runs, except 6's panel programs, which are refused
+    // every version has a golden file that runs
     for v in min..=max {
-        assert!(versions.contains(&v) || v == 6, "no golden file runs IR {v}");
+        assert!(versions.contains(&v), "no golden file runs IR {v}");
+    }
+}
+
+/// A panel golden file: lanes, rows, lane-major input columns and presence,
+/// and the expected outputs of each present cell, by row then lane.
+struct PanelGolden {
+    lanes: usize,
+    rows: usize,
+    cols: Vec<Vec<f64>>,
+    presence: Vec<bool>,
+    cells: Vec<(usize, usize, Vec<f64>)>,
+}
+
+fn read_panel_golden(path: &Path) -> PanelGolden {
+    let text = fs::read_to_string(path).unwrap();
+    let mut lines = text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty());
+    let head: Vec<usize> = lines.next().unwrap().split_whitespace().skip(1).step_by(2)
+        .map(|v| v.parse().unwrap()).collect();
+    let (lanes, rows) = (head[0], head[1]);
+    let mut g = PanelGolden { lanes, rows, cols: Vec::new(), presence: vec![false; lanes * rows], cells: Vec::new() };
+    for line in lines {
+        let (at, rest) = line.split_once(':').expect("`row lane:` on every line");
+        let at: Vec<usize> = at.split_whitespace().map(|v| v.parse().unwrap()).collect();
+        let (r, l) = (at[0], at[1]);
+        let (ins, outs) = rest.split_once("->").expect("a `->` on every line");
+        let ins: Vec<f64> = ins.split_whitespace().map(parse_hex).collect();
+        if g.cols.is_empty() {
+            g.cols = vec![vec![f64::NAN; lanes * rows]; ins.len()];
+        }
+        for (c, v) in g.cols.iter_mut().zip(ins) {
+            c[l * rows + r] = v;
+        }
+        g.presence[l * rows + r] = true;
+        g.cells.push((r, l, outs.split_whitespace().map(parse_hex).collect()));
+    }
+    g
+}
+
+#[test]
+fn panel_golden_programs_reproduce_their_bits() {
+    let files = cases("panel-golden");
+    assert!(files.len() >= 2, "panel golden files missing: {files:?}");
+    for golden in files {
+        let name = golden.file_stem().unwrap().to_string_lossy().into_owned();
+        let program = Program::load(golden.with_extension("weir-ir")).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(program.is_panel(), "{name}");
+        let g = read_panel_golden(&golden);
+        let (n, t, k) = (g.lanes, g.rows, program.outputs().len());
+        let refs: Vec<&[f64]> = g.cols.iter().map(Vec::as_slice).collect();
+        let mut batch = vec![0.0; k * n * t];
+        program.backtest_panel(&refs, &g.presence, n, t, &mut batch).unwrap_or_else(|e| panic!("{name}: {e}"));
+        for (r, l, want) in &g.cells {
+            for (j, &w) in want.iter().enumerate() {
+                let got = batch[(j * n + l) * t + r];
+                assert!(same(got, w), "{name}: backtest output {j} at row {r}, lane {l}: {got} != {w}");
+            }
+        }
+        // live: one cross-section per row; a lane is added when it first appears
+        let mut stream = program.panel_stream();
+        let mut lanes = 0;
+        let n_in = program.inputs().len();
+        for r in 0..t {
+            if let Some(l) = (0..n).rev().find(|&l| g.presence[l * t + r]) {
+                lanes = lanes.max(l + 1);
+            }
+            let values: Vec<f64> = (0..lanes).flat_map(|l| g.cols.iter().map(move |c| c[l * t + r])).collect();
+            let presence: Vec<bool> = (0..lanes).map(|l| g.presence[l * t + r]).collect();
+            let mut out = vec![0.0; lanes * k];
+            stream.update(&values, &presence, &mut out).unwrap_or_else(|e| panic!("{name} row {r}: {e}"));
+            assert_eq!(values.len(), lanes * n_in);
+            for (rr, l, want) in g.cells.iter().filter(|c| c.0 == r) {
+                for (j, &w) in want.iter().enumerate() {
+                    let got = out[l * k + j];
+                    assert!(same(got, w), "{name}: live output {j} at row {rr}, lane {l}: {got} != {w}");
+                }
+            }
+            for l in (0..lanes).filter(|&l| !presence[l]) {
+                assert!(out[l * k..(l + 1) * k].iter().all(|v| v.is_nan()), "{name}: absent lane {l} at row {r}");
+            }
+        }
+        assert_eq!(stream.lanes(), n, "{name}");
     }
 }
 
@@ -117,7 +202,7 @@ fn saved_programs_declare_names_units_and_timestamps() {
 #[test]
 fn refused_golden_files_give_their_error() {
     let files = cases("error");
-    assert!(files.len() >= 3);
+    assert!(files.len() >= 2);
     for expected in files {
         let name = expected.file_stem().unwrap().to_string_lossy().into_owned();
         let want = fs::read_to_string(&expected).unwrap();
@@ -132,10 +217,10 @@ fn refused_golden_files_give_their_error() {
         };
         assert_eq!(got, want.join(" "), "{name}: {err}");
     }
-    let future = Program::load(golden_dir().join("v8_future.weir-ir")).unwrap_err();
+    let future = Program::load(golden_dir().join("v9_future.weir-ir")).unwrap_err();
     assert_eq!(
         future.to_string(),
-        "unsupported IR version 8: this engine reads IR 1 to 7; the file was written by weir-signals 9.0.0; \
+        "unsupported IR version 9: this engine reads IR 1 to 8; the file was written by weir-signals 9.0.0; \
          upgrade weir-signals"
     );
 }

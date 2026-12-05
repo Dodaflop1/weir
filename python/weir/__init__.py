@@ -25,8 +25,8 @@ from .expr import (cs_bottom, cs_count, cs_demean, cs_mean, cs_rank, cs_sum, cs_
                    will_delist)
 from .expr import (day_of_month, days, hour, hours, local_date, microseconds, milliseconds, minute, minute_of_day,
                    minutes, month, seconds, session_close, session_open, weekday, year)
-from .orders import (Costs, Orders, Result, Strategy, contracts, from_entry, limit, notional, percent_of_equity,
-                     risk, strategy, units)
+from .orders import (Costs, Orders, PanelResult, Result, Strategy, contracts, from_entry, limit, notional,
+                     percent_of_equity, risk, strategy, units)
 from .ticks import round_to_tick
 from .units import Bool, Category, Duration, Notional, Price, Ratio, Time, Volume
 
@@ -53,6 +53,6 @@ __all__ = [
     "session_open", "session_close",
     "cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_sum", "cs_top", "cs_bottom",
     "has_next", "is_last_bar", "will_delist",
-    "strategy", "Strategy", "Orders", "Costs", "Result", "from_entry", "limit",
+    "strategy", "Strategy", "Orders", "Costs", "Result", "PanelResult", "from_entry", "limit",
     "units", "contracts", "notional", "percent_of_equity", "risk",
 ]

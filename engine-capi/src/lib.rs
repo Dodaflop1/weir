@@ -10,7 +10,7 @@
 use std::ffi::{c_char, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use weir_signals::{Program, Stream, TickError};
+use weir_signals::{PanelStream, Program, Stream, TickError};
 
 /// A stream handle: the stream, plus the error its last call was rejected with.
 pub struct CStream {
@@ -32,7 +32,9 @@ pub struct WeirOverflow {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WeirTickError {
     /// 1: input count, 2: output count, 3: column length, 4: a timestamp went
-    /// backwards, 5: a timestamp is NaN.
+    /// backwards, 5: a timestamp is NaN, 6: a panel's presence mask has the
+    /// wrong length, 7: a panel stream call gave fewer lanes than it has, 8:
+    /// a lane's timestamp went backwards, 9: a lane's timestamp is NaN.
     pub kind: u32,
     /// The input concerned (kinds 3 to 5).
     pub input: usize,
@@ -41,15 +43,17 @@ pub struct WeirTickError {
     /// The expected count and the count given (kinds 1 to 3).
     pub expected: usize,
     pub got_count: usize,
-    /// The previous timestamp and the rejected one (kind 4).
+    /// The previous timestamp and the rejected one (kinds 4 and 8).
     pub last: f64,
     pub got: f64,
+    /// The lane concerned (kinds 8 and 9), or -1.
+    pub lane: i64,
 }
 
 impl WeirTickError {
     fn from(e: &TickError) -> Self {
         let row = |r: &Option<usize>| r.map_or(-1, |r| r as i64);
-        let mut d = WeirTickError { row: -1, ..Default::default() };
+        let mut d = WeirTickError { row: -1, lane: -1, ..Default::default() };
         match e {
             TickError::InputCount { expected, got } => (d.kind, d.expected, d.got_count) = (1, *expected, *got),
             TickError::OutputCount { expected, got } => (d.kind, d.expected, d.got_count) = (2, *expected, *got),
@@ -60,6 +64,14 @@ impl WeirTickError {
                 (d.kind, d.input, d.row, d.last, d.got) = (4, *input, row(r), *last, *got)
             }
             TickError::TimeIsNan { input, row: r } => (d.kind, d.input, d.row) = (5, *input, row(r)),
+            TickError::PresenceLength { expected, got } => (d.kind, d.expected, d.got_count) = (6, *expected, *got),
+            TickError::LaneCount { lanes, got } => (d.kind, d.expected, d.got_count) = (7, *lanes, *got),
+            TickError::LaneTimeWentBack { input, lane, row: r, last, got } => {
+                (d.kind, d.input, d.lane, d.row, d.last, d.got) = (8, *input, *lane as i64, row(r), *last, *got)
+            }
+            TickError::LaneTimeIsNan { input, lane, row: r } => {
+                (d.kind, d.input, d.lane, d.row) = (9, *input, *lane as i64, row(r))
+            }
             _ => d.kind = u32::MAX,
         }
         d
@@ -380,6 +392,197 @@ pub unsafe extern "C" fn weir_stream_feed(s: *mut CStream, cols: *const *const f
 /// `s` must be null or a live stream handle; `detail` null or valid for writing; `msg` null or valid for `msg_len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn weir_stream_last_error(s: *const CStream, detail: *mut WeirTickError, msg: *mut c_char, msg_len: usize) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        let Some(e) = (if s.is_null() { None } else { unsafe { (*s).error.as_ref() } }) else {
+            return 0;
+        };
+        if !detail.is_null() {
+            unsafe { detail.write(WeirTickError::from(e)) };
+        }
+        write_err(msg, msg_len, &e.to_string());
+        1
+    }));
+    r.unwrap_or(0)
+}
+
+// ------------------------------------------------------------------ panels
+
+/// Fixed-point overflows of a panel run, as `weir_panel_batch` reports them.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WeirPanelOverflow {
+    pub count: u64,
+    /// The earliest grid row and, on it, the lowest lane with an overflow;
+    /// meaningful when `count` is nonzero.
+    pub first_row: usize,
+    pub first_lane: usize,
+}
+
+/// Backtest over a panel of `lanes` instruments and `rows` timestamps (design
+/// 0004). Everything is lane-major: `cols` points to `n_cols` input columns of
+/// `lanes * rows` values each, input c of lane l at row r being
+/// `cols[c][l * rows + r]`; `presence` holds `lanes * rows` bytes, nonzero
+/// where lane l has row r; `out` holds `outputs * lanes * rows` values, output
+/// j of lane l at row r at `out[(j * lanes + l) * rows + r]`, NaN where the
+/// lane is absent. Returns 0, or 1 with a message in `err` (nothing written
+/// to `overflow`), or 2 for a panic. `overflow` may be null.
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_batch(
+    p: *const Program,
+    cols: *const *const f64,
+    n_cols: usize,
+    presence: *const u8,
+    lanes: usize,
+    rows: usize,
+    out: *mut f64,
+    err: *mut c_char,
+    err_len: usize,
+    overflow: *mut WeirPanelOverflow,
+) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        let cells = lanes.checked_mul(rows).ok_or("lanes x rows overflows")?;
+        if p.is_null() || (presence.is_null() && cells > 0) {
+            return Err("null pointer".to_string());
+        }
+        let prog = unsafe { &*p };
+        let n_out = cells.checked_mul(prog.outputs().len()).ok_or("the output size overflows")?;
+        if out.is_null() && n_out > 0 {
+            return Err("null pointer".to_string());
+        }
+        let inputs = unsafe { columns(cols, n_cols, cells) }.ok_or("null column")?;
+        let mask: Vec<bool> = unsafe { slice(presence, cells) }.iter().map(|&b| b != 0).collect();
+        let out = unsafe { slice_mut(out, n_out) };
+        prog.backtest_panel(&inputs, &mask, lanes, rows, out).map_err(|e| e.to_string())
+    }));
+    match r {
+        Ok(Ok(report)) => {
+            if !overflow.is_null() {
+                let (first_row, first_lane) = report.first.unwrap_or((0, 0));
+                unsafe { overflow.write(WeirPanelOverflow { count: report.count, first_row, first_lane }) };
+            }
+            0
+        }
+        Ok(Err(e)) => {
+            write_err(err, err_len, &e);
+            1
+        }
+        Err(_) => {
+            write_err(err, err_len, "panic during panel batch run");
+            2
+        }
+    }
+}
+
+/// A panel stream handle: the stream, the error its last call was rejected
+/// with, and a reusable presence buffer.
+pub struct CPanelStream {
+    stream: PanelStream,
+    error: Option<TickError>,
+    mask: Vec<bool>,
+}
+
+/// A new panel stream over the program (no lanes yet), or null.
+///
+/// # Safety
+/// `p` must be null or a live program handle from this library.
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_stream_new(p: *const Program) -> *mut CPanelStream {
+    if p.is_null() {
+        return std::ptr::null_mut();
+    }
+    match catch_unwind(|| unsafe { &*p }.panel_stream()) {
+        Ok(stream) => Box::into_raw(Box::new(CPanelStream { stream, error: None, mask: Vec::new() })),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// # Safety
+/// `s` must be null or a panel stream handle from this library, not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_stream_free(s: *mut CPanelStream) {
+    if !s.is_null() {
+        unsafe { drop(Box::from_raw(s)) };
+    }
+}
+
+/// Live: one timestamp's cross-section over `lanes` lanes. `values` holds
+/// `lanes * inputs` values (input c of lane l at `values[l * inputs + c]`),
+/// `presence` `lanes` bytes (nonzero where the lane is in the cross-section),
+/// and `out` gets `lanes * outputs` values (output j of lane l at
+/// `out[l * outputs + j]`, NaN where absent). More lanes than the stream has
+/// adds lanes with fresh state; fewer is rejected. Returns 0, 1 if the call
+/// was rejected (nothing changed; see `weir_panel_stream_last_error`), 2 for
+/// a panic.
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
+#[no_mangle]
+pub unsafe extern "C" fn weir_stream_update_panel(
+    s: *mut CPanelStream,
+    values: *const f64,
+    n_values: usize,
+    presence: *const u8,
+    lanes: usize,
+    out: *mut f64,
+    n_out: usize,
+) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() || (values.is_null() && n_values > 0) || (presence.is_null() && lanes > 0)
+            || (out.is_null() && n_out > 0) {
+            return 1;
+        }
+        let cs = unsafe { &mut *s };
+        cs.mask.clear();
+        cs.mask.extend(unsafe { slice(presence, lanes) }.iter().map(|&b| b != 0));
+        let r = cs.stream.update(unsafe { slice(values, n_values) }, &cs.mask, unsafe { slice_mut(out, n_out) });
+        match r {
+            Ok(()) => {
+                cs.error = None;
+                0
+            }
+            Err(e) => {
+                cs.error = Some(e);
+                1
+            }
+        }
+    }));
+    r.unwrap_or(2)
+}
+
+/// The number of lanes a panel stream has.
+///
+/// # Safety
+/// `s` must be null or a live panel stream handle from this library.
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_stream_lanes(s: *const CPanelStream) -> usize {
+    if s.is_null() {
+        return 0;
+    }
+    unsafe { (*s).stream.lanes() }
+}
+
+/// Fixed-point overflows so far in a panel stream.
+///
+/// # Safety
+/// `s` must be null or a live panel stream handle from this library.
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_stream_overflowed(s: *const CPanelStream) -> u64 {
+    if s.is_null() {
+        return 0;
+    }
+    unsafe { (*s).stream.overflowed() }
+}
+
+/// As `weir_stream_last_error`, for a panel stream.
+///
+/// # Safety
+/// `s` must be null or a live panel stream handle; `detail` null or valid for writing; `msg` null or valid for `msg_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_stream_last_error(s: *const CPanelStream, detail: *mut WeirTickError, msg: *mut c_char,
+                                                      msg_len: usize) -> i32 {
     let r = catch_unwind(AssertUnwindSafe(|| {
         let Some(e) = (if s.is_null() { None } else { unsafe { (*s).error.as_ref() } }) else {
             return 0;

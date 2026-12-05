@@ -139,7 +139,7 @@ Each phase is a PR that leaves main green.
 ## 9. Out of scope for v1
 
 - Pyramiding and partial exits.
-- Several instruments, or portfolio-level sizing.
+- Several instruments, or portfolio-level sizing. (Several instruments, one broker and one sleeve each, came with design 0004, phase 5; portfolio-level sizing is its phase 6.)
 - Real broker connectivity.
 - Intrabar data or tick-level fills.
 - Funding and borrow costs.

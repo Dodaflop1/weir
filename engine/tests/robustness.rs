@@ -80,6 +80,25 @@ fn exercise(bytes: &[u8], what: &str, rng: &mut Rng) -> Result<(), LoadError> {
             let _ = stream.update_into(&row, &mut row_out);
             let _ = stream.update(&row[..n.saturating_sub(r % 2)]); // also wrong input counts
         }
+        // as a panel: lanes listing and delisting at random, wrong shapes now and then
+        let lanes = 1 + rng.below(5);
+        let pcols: Vec<Vec<f64>> = (0..n)
+            .map(|i| (0..lanes * t).map(|c| if program.inputs()[i].is_time() { (c % t) as f64 } else { rng.value() })
+                .collect())
+            .collect();
+        let presence: Vec<bool> = (0..lanes * t).map(|_| rng.below(3) > 0).collect();
+        let refs: Vec<&[f64]> = pcols.iter().map(Vec::as_slice).collect();
+        let mut pout = vec![0.0; lanes * t * k];
+        let _ = program.backtest_panel(&refs, &presence, lanes, t, &mut pout);
+        let _ = program.backtest_panel(&refs, &presence[1..], lanes, t, &mut pout);
+        let mut panel = program.panel_stream();
+        for r in 0..t {
+            let live = 1 + r * lanes / t;
+            let values: Vec<f64> = (0..live).flat_map(|l| pcols.iter().map(move |c| c[l * t + r])).collect();
+            let mask: Vec<bool> = (0..live).map(|l| presence[l * t + r]).collect();
+            let _ = panel.update(&values, &mask, &mut vec![0.0; live * k]);
+            let _ = panel.update(&values[..values.len().saturating_sub(r % 2)], &mask, &mut vec![0.0; live * k]);
+        }
         Ok(())
     }));
     match res {
