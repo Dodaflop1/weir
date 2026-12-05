@@ -1,0 +1,11 @@
+# IR 7 must declare every input
+weir-ir 7
+signal s
+input 0 a Ratio
+output 0 value Ratio
+inputs 2
+nodes 3
+input 0 1 0.0
+input 0 1 1.0
+add 2 0 1 0
+output 2

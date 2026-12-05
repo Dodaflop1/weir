@@ -1,0 +1,10 @@
+# IR 6 panel program: the Rust engine refuses cs_* ops until design 0004's phase 3
+weir-ir 6
+inputs 1
+lanes 1
+nodes 4
+input 0 1 0.0
+const 0 1 nan
+const 0 1 nan
+cs_rank 3 0 1 2 1 0.0
+output 3

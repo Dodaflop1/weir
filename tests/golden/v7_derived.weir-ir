@@ -1,0 +1,14 @@
+# IR 7 with a calendar field (a `derived` line): refused, design 0006 D3
+weir-ir 7
+writer weir-signals 0.1.0
+signal by_hour
+input 0 t Time time
+input 1 x Ratio
+derived hour America/New_York 0
+output 0 value Ratio
+inputs 3
+nodes 3
+input 0 1 1.0
+input 0 1 2.0
+mul 2 0 1 0
+output 2

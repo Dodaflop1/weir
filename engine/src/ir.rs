@@ -8,12 +8,18 @@ use crate::kernels::{BarsSince, BinOp, CumExt, CumSum, Ema, ExpStats, FFill, Fix
 use crate::kernels::{binary, select, unary};
 use crate::stream::run_row;
 
-/// The IR versions this engine reads. Each version only adds ops
-/// (2: scans, 3: time windows, 4: conditions, 5: fixed point, 6: panels), so all parse the same way.
+/// The IR versions this engine reads. Versions 2 to 6 only add ops
+/// (2: scans, 3: time windows, 4: conditions, 5: fixed point, 6: panels), so
+/// their node lines all parse the same way. IR 7 (design 0006, §5.1) adds
+/// declaration lines before `inputs`: the signal's name, each input and output
+/// with its name and unit, which inputs are timestamps, and the writer.
 /// IR 6's panel programs (a `lanes` line and `cs_*` ops, design 0004) are
 /// recognised but not run yet: loading one fails with `LoadError::Unsupported`.
 pub(crate) const MIN_VERSION: u32 = 1;
-pub(crate) const MAX_VERSION: u32 = 6;
+pub(crate) const MAX_VERSION: u32 = 7;
+
+/// The first version with declaration lines (`input`, `output`, `signal`, `writer`, `derived`).
+pub(crate) const DECLS_VERSION: u32 = 7;
 
 /// The cross-sectional ops of IR 6 (design 0004). The Rust engine gets them in phase 3.
 const CS_OPS: [&str; 8] = ["cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_top", "cs_bottom", "cs_sum"];
@@ -207,10 +213,41 @@ impl Scan {
     }
 }
 
+/// One `input <i> <name> <unit> [time] [tick=p/q]` line of IR 7.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InputDecl {
+    pub name: String,
+    pub unit: String,
+    pub time: bool,
+    /// A ticked price input's tick size p/q: its values are whole tick counts.
+    pub tick: Option<(u64, u64)>,
+}
+
+/// One `output <j> <name> <unit>` line of IR 7.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OutputDecl {
+    pub name: String,
+    pub unit: String,
+}
+
+/// The declaration lines of an IR 7 file.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Decls {
+    pub writer: Option<String>,
+    pub signal: Option<String>,
+    pub inputs: Vec<InputDecl>,
+    pub outputs: Vec<OutputDecl>,
+}
+
 /// A parsed, validated program.
 #[derive(Clone, Debug)]
 pub(crate) struct Ir {
     pub version: u32,
+    /// IR 7's declarations; `None` for IR 1–6.
+    pub decls: Option<Decls>,
+    /// FNV-1a 64 over the normalised lines, without the header, `writer`,
+    /// `signal` and comments (§5.1).
+    pub fingerprint: u64,
     pub n_inputs: usize,
     pub ops: Vec<Op>,
     /// One node index per signal output.
@@ -503,29 +540,218 @@ fn make(op: &str, a: &[usize], p: &[f64], ln: usize) -> Res<Op> {
     })
 }
 
-/// Parse the text IR produced by `weir.compiler.IR.to_text`.
+/// Whether a line carries nothing: blank, or a comment (`#` first).
+fn is_filler(line: &str) -> bool {
+    let t = line.trim_start();
+    t.is_empty() || t.starts_with('#')
+}
+
+/// Parse the IR text written by `weir.compiler.IR.to_text` (IR 1–6) or by
+/// `Signal.save` (IR 7). Blank lines and comment lines (starting with `#`)
+/// are ignored everywhere.
 pub(crate) fn parse(text: &str) -> Result<Ir, ParseOutcome> {
-    let mut lines = text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty());
-    let (hl, header) = lines.next().ok_or(ParseOutcome::Parse(perr(0, "empty IR")))?;
+    let lines: Vec<(usize, &str)> = text.lines().enumerate().filter(|(_, l)| !is_filler(l)).collect();
+    let (hl, header) = *lines.first().ok_or(ParseOutcome::Parse(perr(0, "empty IR")))?;
     let version = header.trim().strip_prefix("weir-ir ").and_then(|v| v.trim().parse::<u32>().ok())
         .ok_or_else(|| ParseOutcome::Parse(perr(hl + 1, format!("expected a `weir-ir <version>` header, found {header:?}"))))?;
     if !(MIN_VERSION..=MAX_VERSION).contains(&version) {
-        return Err(ParseOutcome::Version(version));
+        return Err(ParseOutcome::Version(version, writer_of(&lines[1..])));
     }
-    parse_body(&mut lines, version).map_err(ParseOutcome::Parse)
+    let fingerprint = fingerprint(&lines[1..]);
+    let mut rest = lines[1..].iter().copied().peekable();
+    let decls = if version >= DECLS_VERSION { Some(parse_decls(&mut rest)?) } else { None };
+    let mut ir = parse_body(&mut rest, version).map_err(ParseOutcome::Parse)?;
+    if let Some(d) = &decls {
+        check_decls(d, &ir, &lines).map_err(ParseOutcome::Parse)?;
+    }
+    ir.decls = decls;
+    ir.fingerprint = fingerprint;
+    Ok(ir)
+}
+
+/// The text of a `writer` line among the lines before `inputs`, for the
+/// message about a version this engine does not read.
+fn writer_of(lines: &[(usize, &str)]) -> Option<String> {
+    for (_, l) in lines {
+        let mut tok = l.split_whitespace();
+        match tok.next() {
+            Some("writer") => return Some(tok.collect::<Vec<_>>().join(" ")).filter(|w| !w.is_empty()),
+            Some("inputs" | "nodes") => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// FNV-1a 64 over every line but `writer` and `signal` (the caller drops the
+/// header, blank lines and comments), with whitespace normalised: tokens
+/// joined by one space, lines ended by `\n`.
+fn fingerprint(lines: &[(usize, &str)]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for (_, l) in lines {
+        let mut tok = l.split_whitespace().peekable();
+        if matches!(tok.peek(), Some(&("writer" | "signal"))) {
+            continue;
+        }
+        let mut first = true;
+        for t in tok {
+            if !first {
+                eat(b" ");
+            }
+            eat(t.as_bytes());
+            first = false;
+        }
+        eat(b"\n");
+    }
+    h
 }
 
 /// Why `parse` failed.
 pub(crate) enum ParseOutcome {
-    Version(u32),
+    /// A version outside `MIN_VERSION..=MAX_VERSION`, and the file's `writer`, if it names one.
+    Version(u32, Option<String>),
     Parse(ParseError),
+    /// A `derived` line (a calendar field, design 0003 D3): its line and field.
+    NeedsPython(usize, String),
+}
+
+impl From<ParseError> for ParseOutcome {
+    fn from(e: ParseError) -> Self {
+        ParseOutcome::Parse(e)
+    }
+}
+
+/// A name or unit token: printable, with no control characters.
+fn token<'a>(tok: Option<&'a str>, what: &str, ln: usize) -> Res<&'a str> {
+    let t = tok.ok_or_else(|| perr(ln, format!("missing {what}")))?;
+    if t.chars().any(char::is_control) {
+        return Err(perr(ln, format!("bad {what} {t:?}")));
+    }
+    Ok(t)
+}
+
+/// A tick size `p/q` in an `input` declaration.
+fn decl_tick(s: &str, ln: usize) -> Res<(u64, u64)> {
+    let (p, q) = s.split_once('/').unwrap_or((s, "1"));
+    tick_scale("input", p, q, ln)?;
+    // tick_scale accepted both as positive integers of at most 2^53
+    match (p.parse::<u64>(), q.parse::<u64>()) {
+        (Ok(p), Ok(q)) => Ok((p, q)),
+        _ => Err(perr(ln, format!("bad tick {s:?}"))),
+    }
+}
+
+/// IR 7's declaration lines, up to (not including) the `inputs` line.
+fn parse_decls<'a, I: Iterator<Item = (usize, &'a str)>>(lines: &mut std::iter::Peekable<I>)
+                                                          -> Result<Decls, ParseOutcome> {
+    let mut d = Decls::default();
+    while let Some(&(ln, line)) = lines.peek() {
+        let ln = ln + 1;
+        let mut tok = line.split_whitespace();
+        let head = tok.next().unwrap_or("");
+        let index = |tok: Option<&str>, expected: usize, what: &str| -> Res<()> {
+            let i = parse_usize(tok, &format!("{what} index"), ln)?;
+            if i != expected {
+                return Err(perr(ln, format!("expected `{what} {expected}`, found `{what} {i}`: declare them in order")));
+            }
+            Ok(())
+        };
+        match head {
+            "inputs" => break,
+            "writer" => {
+                let w = tok.collect::<Vec<_>>().join(" ");
+                if w.is_empty() || d.writer.is_some() {
+                    return Err(perr(ln, "expected one `writer <name> <version>` line").into());
+                }
+                d.writer = Some(w);
+            }
+            "signal" => {
+                let name = token(tok.next(), "signal name", ln)?;
+                if tok.next().is_some() || d.signal.is_some() {
+                    return Err(perr(ln, "expected one `signal <name>` line").into());
+                }
+                d.signal = Some(name.to_string());
+            }
+            "input" => {
+                index(tok.next(), d.inputs.len(), "input")?;
+                let name = token(tok.next(), "input name", ln)?;
+                let unit = token(tok.next(), "input unit", ln)?;
+                let (mut time, mut tick) = (false, None);
+                for flag in tok {
+                    match flag {
+                        "time" if !time => time = true,
+                        _ if flag.starts_with("tick=") && tick.is_none() => tick = Some(decl_tick(&flag[5..], ln)?),
+                        _ => return Err(perr(ln, format!("unknown input flag `{flag}` (expected `time` or `tick=p/q`)")).into()),
+                    }
+                }
+                if time && tick.is_some() {
+                    return Err(perr(ln, "a timestamp input can't have a tick").into());
+                }
+                if d.inputs.iter().any(|i| i.name == name) {
+                    return Err(perr(ln, format!("input `{name}` is declared twice")).into());
+                }
+                d.inputs.push(InputDecl { name: name.to_string(), unit: unit.to_string(), time, tick });
+            }
+            "output" => {
+                index(tok.next(), d.outputs.len(), "output")?;
+                let name = token(tok.next(), "output name", ln)?;
+                let unit = token(tok.next(), "output unit", ln)?;
+                if tok.next().is_some() {
+                    return Err(perr(ln, "expected `output <j> <name> <unit>`").into());
+                }
+                if d.outputs.iter().any(|o| o.name == name) {
+                    return Err(perr(ln, format!("output `{name}` is declared twice")).into());
+                }
+                d.outputs.push(OutputDecl { name: name.to_string(), unit: unit.to_string() });
+            }
+            "derived" => {
+                // `derived <field> <tz> <input>`: a calendar field, computed in Python (D3)
+                let field = token(tok.next(), "calendar field", ln)?;
+                token(tok.next(), "time zone", ln)?;
+                parse_usize(tok.next(), "input index", ln)?;
+                return Err(ParseOutcome::NeedsPython(ln, field.to_string()));
+            }
+            other => return Err(perr(ln, format!("unexpected `{other}` before `inputs` \
+                                                  (expected `writer`, `signal`, `input` or `output`)")).into()),
+        }
+        lines.next();
+    }
+    Ok(d)
+}
+
+/// IR 7 declares every input and every output.
+fn check_decls(d: &Decls, ir: &Ir, lines: &[(usize, &str)]) -> Res<()> {
+    let line_of = |head: &str| {
+        lines.iter().find(|(_, l)| l.split_whitespace().next() == Some(head)).map_or(0, |(ln, _)| ln + 1)
+    };
+    if d.inputs.len() != ir.n_inputs {
+        return Err(perr(line_of("inputs"), format!("the program has {} inputs but declares {} `input` lines",
+                                                   ir.n_inputs, d.inputs.len())));
+    }
+    if d.outputs.len() != ir.outputs.len() {
+        let line = lines.last().map_or(0, |(ln, _)| ln + 1);
+        return Err(perr(line, format!("the program has {} outputs but declares {} `output` lines",
+                                      ir.outputs.len(), d.outputs.len())));
+    }
+    Ok(())
 }
 
 fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
     let (il, inputs_line) = lines.next().ok_or(perr(0, "IR has no `inputs` line"))?;
     let mut tok = inputs_line.split_whitespace();
-    if tok.next() != Some("inputs") {
-        return Err(perr(il + 1, "IR has no `inputs` line"));
+    match tok.next() {
+        Some("inputs") => {}
+        Some(head @ ("writer" | "signal" | "input" | "output" | "derived")) => {
+            return Err(perr(il + 1, format!("`{head}` declarations need IR {DECLS_VERSION} or later \
+                                             (this file is IR {version})")))
+        }
+        _ => return Err(perr(il + 1, "IR has no `inputs` line")),
     }
     let n_inputs = parse_usize(tok.next(), "input count", il + 1)?;
     let mut next = lines.next();
@@ -549,6 +775,9 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
         None => return Err(perr(0, "IR has no `nodes` line")),
     }
     let (ops, outputs) = parse_ops(lines, n_inputs, "output", 0)?;
+    if let Some((ln, l)) = lines.next() {
+        return Err(perr(ln + 1, format!("unexpected line after the output line: {:?}", l.trim())));
+    }
     if let Some(line) = lanes_line {
         return Err(unsupported(line, "lanes"));
     }
@@ -561,7 +790,7 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
     for &o in &outputs {
         last_use[o] = usize::MAX;
     }
-    Ok(Ir { version, n_inputs, ops, outputs, last_use })
+    Ok(Ir { version, decls: None, fingerprint: 0, n_inputs, ops, outputs, last_use })
 }
 
 pub(crate) fn args_of(op: &Op) -> Vec<usize> {

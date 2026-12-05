@@ -307,6 +307,25 @@ is a condition, and `stop` / `target` / `breakeven` are prices or
 }
 
 
+EXPLANATIONS["W0501"] = """A signal with calendar fields can't be saved for the Rust engine.
+
+`signal.save(path)` writes a file that Rust's `weir_signals::Program::load`
+runs with no Python in the process. Calendar fields (`hour(t, tz)`,
+`weekday`, `local_date`, `session_open`, `session_close`, ...) are computed in
+Python with its time-zone database (design 0003, D3), and the Rust engine
+doesn't compute them yet: a Rust process computing them on its own could
+silently disagree, e.g. with an older tz database (design 0006, D3).
+
+Compute the field before the signal and pass it in as an ordinary input
+(`is_open: Bool`, `hour_of_day: Ratio`), or run the signal from Python."""
+
+EXPLANATIONS["W0502"] = """A cross-sectional (panel) signal can't be saved for the Rust engine yet.
+
+Signals that compare instruments (`cs_rank`, `cs_demean`, ... and `Category`
+inputs for `by=`) run on the Python reference engine only: the Rust engine
+gets them in phase 3 of design 0004. `save()` refuses them rather than write a
+file that nothing can load."""
+
 EXPLANATIONS["W0901"] = """Runtime warning: probably survivor-only data.
 
 A panel backtest checks, cheaply, whether any instrument delists. With at least

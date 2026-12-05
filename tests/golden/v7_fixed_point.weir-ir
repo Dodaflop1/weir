@@ -1,0 +1,26 @@
+# IR 7, saved: fixed-point inputs declare their tick
+weir-ir 7
+writer weir-signals 0.1.0
+signal fixed
+input 0 bid Price tick=1/100
+input 1 ask Price tick=1/100
+output 0 spread Price
+output 1 mid Price
+output 2 sum Price
+output 3 coarse Price
+inputs 2
+nodes 13
+input 0 1 1.0
+input 0 1 0.0
+isub 2 0 1 0
+t2p 1 2 2 1 100
+iadd 2 1 0 0
+t2p 1 4 2 1 100
+const 0 1 2.0
+div 2 5 6 0
+irsum 1 2 1 3.0
+imul 1 8 1 2
+t2p 1 9 2 1 100
+p2t 1 1 5 1 20 0 1 100
+t2p 1 11 2 1 20
+outputs 4 3 7 10 12
