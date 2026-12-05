@@ -44,6 +44,7 @@ restates, this file is MPL-2.0 (https://mozilla.org/MPL/2.0/).
 
 from __future__ import annotations
 
+import gc
 import importlib.util
 import json
 import math
@@ -320,15 +321,23 @@ def main() -> None:
     say(f"   (ATR Trend's stop/target percentiles: {atr_secs:.0f} s of Python over all bars)")
 
     say("\nA. THE ACCOUNT")
-    full = {}
+    full, checks, python_check = {}, [], None
     for key, spec in STRATEGIES.items():
         say(f"   {spec['title']}")
         full[key] = {}
         for comm in spec["costs"]:
             res, msgs, engine, secs = cu.backtest(spec["build"](n, comm), long)
             s = summarize(res, long, coins)
-            s["res"] = res
             full[key][comm] = s
+            if comm in spec["costs"][:2]:   # checked now: a result of 7.5M rows is too large to keep them all
+                checks.append((spec["short"], cost_label(spec, comm), cu.btc_sleeve_matches(spec["build"], comm, long, res)))
+            if key == "ut" and comm == 0.0:
+                t1 = time.time()
+                py, _, _, _ = cu.backtest(ut_bot_panel(n, 0.0), long, engine="python")
+                python_check = (cu.same_bits(py, res), time.time() - t1)
+                del py
+            del res
+            gc.collect()
             a = s["account"]
             say(f"      costs: {cost_label(spec, comm)}  [{engine} engine, {secs:.0f} s]")
             say(f"         account: {cu.fmt_account(a)}")
@@ -396,16 +405,11 @@ def main() -> None:
             f"return on deployed {d['rodc']:+.1f}% -> {a['rodc']:+.1f}%/yr")
 
     say("\nF. WEIR CHECKS")
-    for key, spec in STRATEGIES.items():
-        for comm in spec["costs"][:2]:
-            ok = cu.btc_sleeve_matches(spec["build"], comm, long, full[key][comm]["res"])
-            say(f"   {spec['short']} ({cost_label(spec, comm)}): the panel's BTC sleeve == the strategy alone on BTC's "
-                f"15-minute bars with capital / n = ${SLEEVE:,.0f}, bit for bit: {ok}")
-    t1 = time.time()
-    py, _, _, _ = cu.backtest(ut_bot_panel(n, 0.0), long, engine="python")
-    ok = cu.same_bits(py, full["ut"][0.0]["res"])
-    say(f"   UT Bot panel on engine=\"python\" == engine=\"auto\" (Rust), every broker and account column of all "
-        f"{len(long):,} rows, bit for bit: {ok} [python engine {time.time() - t1:.0f} s]")
+    for short, label, ok in checks:
+        say(f"   {short} ({label}): the panel's BTC sleeve == the strategy alone on BTC's 15-minute bars with "
+            f"capital / n = ${SLEEVE:,.0f}, bit for bit: {ok}")
+    say(f"   UT Bot panel (no costs) on engine=\"python\" == engine=\"auto\" (Rust), every broker and account column "
+        f"of all {len(long):,} rows, bit for bit: {python_check[0]} [python engine {python_check[1]:.0f} s]")
     say(f"\n(total run time {(time.time() - t0) / 60:.0f} min)")
     with open(os.path.join(HERE, "results.txt"), "w", encoding="utf-8") as f:
         f.write(tee.buf.getvalue())
