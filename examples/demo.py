@@ -1,6 +1,12 @@
 """Why Weir exists, in three charts.
 
-    python examples/demo.py        # ~10 seconds; writes docs/*.svg and prints a summary
+    python examples/demo.py                 # ~10 seconds; writes three SVG charts to a temporary
+                                            # directory, prints where, and prints a summary
+    python examples/demo.py --out charts/   # writes them to charts/ instead
+
+The charts in the README are committed as docs/demo_*.svg. To regenerate them,
+run ``python examples/demo.py --out docs``. Timings differ between runs, so
+docs/demo_speed.svg changes every time: commit it only when you mean to.
 
 1. The backtest that lies. On a pure random walk, which no strategy can
    predict, one common pandas bug makes a strategy look like a money machine.
@@ -10,8 +16,10 @@
 3. Speed. The cost of updating the signal when one new tick arrives.
 """
 
+import argparse
 import os
 import sys
+import tempfile
 import time
 from collections import deque
 
@@ -26,10 +34,15 @@ import weir  # noqa: E402
 from weir import Price, Ratio, WeirError, clip, ema, rolling_std, sign, signal, zscore  # noqa: E402
 from svgplot import hbar_chart, line_chart  # noqa: E402
 
-DOCS = os.path.join(HERE, "..", "docs")
+parser = argparse.ArgumentParser(description="Why Weir exists, in three charts.")
+parser.add_argument("--out", metavar="DIR",
+                    help="where to write the SVG charts (default: a new temporary directory; "
+                         "--out docs regenerates the README's charts)")
+OUT = parser.parse_args().out or tempfile.mkdtemp(prefix="weir-demo-")
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")  # µ and × on Windows consoles
-os.makedirs(DOCS, exist_ok=True)
+os.makedirs(OUT, exist_ok=True)
+CHARTS = ("demo_lookahead.svg", "demo_parity.svg", "demo_speed.svg")
 
 
 def sharpe(pnl, periods_per_year):
@@ -76,7 +89,7 @@ sr_pd, sr_w = sharpe(pnl_pd, 252), sharpe(pnl_w, 252)
 eq_pd, eq_w = np.nancumsum(pnl_pd) * 100, np.nancumsum(pnl_w) * 100
 
 line_chart(
-    os.path.join(DOCS, "demo_lookahead.svg"),
+    os.path.join(OUT, "demo_lookahead.svg"),
     "1 · The backtest that lies",
     "The same mean-reversion idea on a pure random walk, where no strategy can have a real edge",
     np.arange(T) / 252,
@@ -136,7 +149,7 @@ ret1 = np.append(px[1:] / px[:-1] - 1, np.nan)
 pnl_research, pnl_live = np.nansum(research_pos * ret1) * 100, np.nansum(live_pos * ret1) * 100
 
 hbar_chart(
-    os.path.join(DOCS, "demo_parity.svg"),
+    os.path.join(OUT, "demo_parity.svg"),
     "2 · Backtest vs live",
     f"Minutes (of {N:,}) where the live position differs from the backtest, same signal and same data",
     [("pandas backtest + hand-written live loop", diff_hand, f"{diff_hand:,} minutes ({diff_hand / N:.0%})", 2),
@@ -171,7 +184,7 @@ t_weir_core = (time.perf_counter() - t0) / len(long)
 
 us = lambda t: f"{t * 1e6:,.0f} µs" if t >= 1e-5 else (f"{t * 1e6:.1f} µs" if t >= 1e-6 else f"{t * 1e9:.0f} ns")  # noqa: E731
 hbar_chart(
-    os.path.join(DOCS, "demo_speed.svg"),
+    os.path.join(OUT, "demo_speed.svg"),
     "3 · Updating the signal when one new tick arrives",
     f"Time per tick (lower is better). Weir is {t_pandas / t_weir_py:,.0f}× faster from Python, "
     f"{t_pandas / t_weir_core:,.0f}× inside the engine",
@@ -196,4 +209,4 @@ print(f"   Weir backtest vs Weir live:                {diff_weir} minutes differ
 print()
 print("3. ONE NEW TICK -> ONE SIGNAL VALUE")
 print(f"   pandas recompute: {us(t_pandas)}   Weir via Python: {us(t_weir_py)}   Weir engine: {us(t_weir_core)}")
-print(f"\nwrote docs/demo_lookahead.svg, docs/demo_parity.svg, docs/demo_speed.svg  (engine: {weir.engine()})")
+print(f"\nwrote {', '.join(CHARTS)} to {OUT}  (engine: {weir.engine()})")

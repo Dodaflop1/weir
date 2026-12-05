@@ -35,9 +35,9 @@ Weir refuses to compile the pandas version:
 
 ```text
 error[W0104]: lookahead bias: centred window uses future ticks
-  --> examples/demo.py:61:22
+  --> examples/demo.py:74:22
    |
-61 |         z = (close - close.rolling(20, center=True).mean()) / close.rolling(20, center=True).std()
+74 |         z = (close - close.rolling(20, center=True).mean()) / close.rolling(20, center=True).std()
    |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ center=True
    |
    = help: Weir windows always end at the current tick; drop `center=True`
@@ -568,7 +568,7 @@ Tests save random programs and strategies, run them through `weir-run` and requi
 
 ## Limitations and roadmap
 
-Weir v0.1 is a working core, not a finished product. The priorities below come from porting real strategies (the [TradingView case study](case-studies/tradingview-strategies/) and an audit of a forex bot). Weir's guarantees held every time, but the same missing pieces blocked strategy after strategy. Speed never did.
+Weir 0.2 is a working core, not a finished product. The priorities below come from porting real strategies (the [TradingView case study](case-studies/tradingview-strategies/) and an audit of a forex bot). Weir's guarantees held every time, but the same missing pieces blocked strategy after strategy. Speed never did.
 
 **Done**
 - [x] **Recursive state**, `scan` ([#13](https://github.com/Dodaflop1/weir/issues/13)): latches, trend states and trailing stops (UT Bot). It was the most common blocker.
@@ -576,13 +576,20 @@ Weir v0.1 is a working core, not a finished product. The priorities below come f
 - [x] **Order and position layer** with TradingView-compatible fills ([#14](https://github.com/Dodaflop1/weir/issues/14), [design](docs/design/0014-order-layer.md)): market and resting limit entries, stops, targets, break-even, market-on-close exits, sizing and costs, with live order intents guaranteed to replay the backtest's trades. All five case-study strategies run on it. Every case study had needed a hand-written simulator, and that's where the real backtest/live gaps came from.
 - [x] **Polars and Arrow input** ([#7](https://github.com/Dodaflop1/weir/issues/7)): zero-copy for float64 columns without nulls, timestamps in any unit and time zone, results in the input's own library (see [Input data](#input-data-pandas-polars-arrow)).
 - [x] **Timestamps and session logic** ([#3](https://github.com/Dodaflop1/weir/issues/3), [design](docs/design/0003-timestamps.md)): the `Time` type, time-zone-aware calendar fields, time windows (`rolling_mean(x, "5min")`) and clock-based sessions (`session_open`, `session_close`).
+- [x] **Fixed-point prices** ([#2](https://github.com/Dodaflop1/weir/issues/2), [design](docs/design/0002-fixed-point-prices.md)): `Price(tick=0.01)`, so price arithmetic and the broker's levels are exact on both engines.
+- [x] **Wheels on PyPI** as [`weir-signals`](https://pypi.org/project/weir-signals/), with prebuilt engines for Linux, macOS and Windows: 0.1.0, then 0.2.0.
+- [x] **Many instruments at once**, released in 0.2.0 ([#4](https://github.com/Dodaflop1/weir/issues/4), [design](docs/design/0004-cross-sectional.md)): panel backtests and the `cs_*` operators run on both engines, and from Rust (see [Many instruments](#many-instruments-panels-and-cross-sections)).
+- [x] **A native Rust API**, released in 0.2.0 ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)): `signal.save()`, `weir_signals::Program::load` and the `weir-run` example binary (see [Running a signal from Rust](#running-a-signal-from-rust)).
+
+**On `main`, not yet released** (install from GitHub, see [Installation](#installation))
+- [x] **Strategies on many instruments**: `@strategy(sleeves=n)` gives each instrument its own broker and sleeve (see [Strategies on many instruments](#strategies-on-many-instruments)).
+- [x] **Case study: [momentum in crypto](case-studies/crypto-momentum/)**, delisted coins included.
+- [x] **Rust guarantees** ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)): no allocation and no panic on the tick path, tested with a counting allocator and fuzz targets (run weekly in CI), the `benches/tick.rs` benchmark, and a C header, [`weir.h`](engine-capi/include/weir.h), with a C smoke test in CI (see [Running a signal from Rust](#running-a-signal-from-rust)).
 
 **Later**
+- [ ] **Live panels from Python** (`live(universe=...)`) and a **portfolio broker** (target weights, shared cash) ([#4](https://github.com/Dodaflop1/weir/issues/4), [design](docs/design/0004-cross-sectional.md)).
+- [ ] **Snapshots of live state** and the **crates.io release** ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)).
 - [ ] **JIT compilation** with Cranelift ([#1](https://github.com/Dodaflop1/weir/issues/1)): backtests are already ~1.5× pandas and live updates ~30 ns, so speed is the least-felt limitation.
-- [ ] **Fixed-point prices** (`Price[tick=0.01]`), so price arithmetic is exact.
-- [ ] **Many instruments at once** ([#4](https://github.com/Dodaflop1/weir/issues/4), [design](docs/design/0004-cross-sectional.md)): panel backtests, the `cs_*` operators and strategies with one broker per instrument run on both engines, and from Rust (see [Many instruments](#many-instruments-panels-and-cross-sections)); live panels from Python and a portfolio broker (target weights, shared cash) come next.
-- [ ] **A native Rust API** for live use ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)): `signal.save()` and `weir_signals::Program::load` work (see [Running a signal from Rust](#running-a-signal-from-rust)), with no allocation and no panic on the tick path, a C header and a benchmark; state snapshots and the crates.io release come next.
-- [ ] **Wheels on PyPI** with prebuilt engines for Linux, macOS and Windows.
 - [ ] An optional standalone `.weir` syntax for non-Python deployments.
 
 The full list, with acceptance criteria, is on the [project board](https://github.com/users/Dodaflop1/projects/1).
