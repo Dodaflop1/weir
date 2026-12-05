@@ -480,7 +480,7 @@ class LivePanelStrategy(LivePanel):
         names = self.signal.output_names
         steps, equity, cash = {}, NAN, NAN
         for inst, v in out.items():
-            vals = dict(zip(names, map(float, v)))
+            vals = self.signal._pad_values(dict(zip(names, map(float, v))))
             equity, cash = vals.pop("account_equity"), vals.pop("account_cash")
             steps[inst] = Step(vals, intents(vals), fills(vals), on_close(vals))
         return PanelStep(t, steps, equity, cash)
@@ -503,7 +503,7 @@ class LivePanelStrategy(LivePanel):
         from .orders import PanelResult
         res, long = self._feed(data)
         pd = _pandas()
-        bars = pd.DataFrame(res.T, columns=list(self.signal.output_names), index=long.index, copy=False)
+        bars = pd.DataFrame(self.signal._pad(res).T, columns=self.signal.bar_columns, index=long.index, copy=False)
         return PanelResult(bars, self.signal, long, panel.grid(long))
 
     def __repr__(self) -> str:

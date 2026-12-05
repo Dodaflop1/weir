@@ -103,8 +103,8 @@ def run_ticks(sig, live, data, lo, hi) -> np.ndarray:
         return np.empty((k, 0))
     cols = {name: data[name][lo:hi] for name in data}
     res = quiet(live.warmup, **cols)
-    if isinstance(sig, Strategy):
-        return res.bars.to_numpy().T
+    if isinstance(sig, Strategy):  # the engine's own outputs (bars also has an empty second exit slot: 0016, D3)
+        return res.bars[list(sig.output_names)].to_numpy().T
     return mat(sig, res)
 
 
