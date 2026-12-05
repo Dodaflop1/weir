@@ -32,6 +32,7 @@ from .orders import (Costs, Orders, PanelResult, Result, Strategy, contracts, fr
                      percent_of_equity, risk, strategy, units)
 from .portfolio import Portfolio, PortfolioResult, Weights, portfolio
 from .ticks import round_to_tick
+from .calendars import Calendar
 from .timeframes import Timeframe, timeframe
 from .units import Bool, Category, Duration, Notional, Price, Ratio, Time, Volume
 
@@ -57,7 +58,7 @@ __all__ = [
     "where", "minimum", "maximum", "clip", "log", "exp", "sqrt", "sign", "vwap", "rolling_vwap", "scan",
     "Time", "Duration", "microseconds", "milliseconds", "seconds", "minutes", "hours", "days",
     "year", "month", "day_of_month", "weekday", "hour", "minute", "minute_of_day", "local_date",
-    "session_open", "session_close", "timeframe", "Timeframe",
+    "session_open", "session_close", "timeframe", "Timeframe", "Calendar",
     "cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_sum", "cs_top", "cs_bottom",
     "has_next", "is_last_bar", "will_delist",
     "strategy", "Strategy", "Orders", "Costs", "Result", "PanelResult", "from_entry", "limit",

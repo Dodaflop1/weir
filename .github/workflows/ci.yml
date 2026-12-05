@@ -43,7 +43,8 @@ jobs:
           python-version: ${{ matrix.python }}
       - uses: dtolnay/rust-toolchain@stable
       - name: Install Python dependencies
-        run: python -m pip install numpy pandas polars pyarrow   # the wheels workflow tests without polars/pyarrow
+        # the wheels workflow tests without polars, pyarrow and exchange_calendars (their tests skip)
+        run: python -m pip install numpy pandas polars pyarrow exchange_calendars
       - name: Build the Rust engine
         run: python scripts/build_engine.py
       - name: Check the Rust engine is the one under test

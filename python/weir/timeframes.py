@@ -1,4 +1,4 @@
-"""Higher timeframes inside a signal (design 0018, phase 1).
+"""Higher timeframes inside a signal (design 0018, phases 1 and 2).
 
 ``day = timeframe("1D", bar="15min")`` declares a timeframe: buckets of the
 base rows, here UTC days. ``day.last(close)`` is the last *completed* day's
@@ -8,11 +8,13 @@ op whose inputs tick on ``day`` steps once per completed day, so
 ``rolling_mean(day.last(close), 20)`` is a 20-day SMA.
 
 A row's timestamp is its bar's start, and a bucket ``[start, end)`` closes on
-the first row whose end reaches it: ``t + bar >= end`` (D4). Phase 1 covers
-the default calendar, ``"24/7"`` in UTC: fixed periods that divide a day, UTC
-days (00:00 to 00:00) and weeks (Monday 00:00 UTC), all computed with
-``fmod`` in the engine, with no calendar data. Exchange calendars, time zones
-and months come with phase 2; the Rust engine with phase 3.
+the first row whose end reaches it: ``t + bar >= end`` (D4). The default
+calendar, ``"24/7"`` in UTC, has fixed periods that divide a day, UTC days
+(00:00 to 00:00) and weeks (Monday 00:00 UTC), all computed with ``fmod`` in
+the engine, with no calendar data. Every other calendar (``"24/7"`` in a time
+zone, ``"FX"``, exchange calendars, ``Calendar`` objects, and months) compiles
+into a table of bucket bounds (``calendars.py``), which the engine reads with a
+forward cursor. The Rust engine comes with phase 3.
 """
 
 from __future__ import annotations
@@ -33,6 +35,14 @@ VALUE_KINDS = ("first", "last", "max", "min", "sum", "count")
 COMPLETED, SO_FAR = 0.0, 1.0  # the `mode` parameter
 
 
+def clock_label(params) -> str:
+    """How `explain()` and messages name the clock of a `tf` node, from its params."""
+    if len(params) > 5 and params[5] >= 0.0:
+        from .calendars import get_table
+        return get_table(int(params[5])).label
+    return period_label(params[2], params[3])
+
+
 def period_label(period: float, origin: float = 0.0) -> str:
     """``"1D"``, ``"1W"``, ``"4h"``, ``"15min"``: how `explain()` names a clock."""
     if period == WEEK_US and origin == WEEK_ORIGIN_US:
@@ -50,11 +60,12 @@ class Clock:
     length and the timestamp input it reads. Two timeframes with equal
     arguments are the same clock (§3.1)."""
 
-    __slots__ = ("label", "period", "origin", "bar", "t", "key")
+    __slots__ = ("label", "period", "origin", "bar", "t", "table", "key")
 
-    def __init__(self, label, period, origin, bar, t: Expr):
+    def __init__(self, label, period, origin, bar, t: Expr, table: float = -1.0):
         self.label, self.period, self.origin, self.bar, self.t = label, period, origin, bar, t
-        self.key = (period, origin, bar, int(t.params[0]))
+        self.table = table  # a calendar table's id (`calendars.get_table`), or -1 for `fmod` buckets
+        self.key = (period, origin, bar, int(t.params[0]), table)
 
     def __eq__(self, other):
         return isinstance(other, Clock) and other.key == self.key
@@ -70,7 +81,7 @@ class Clock:
         if ty is None:
             ty = {"closed": Bool, "fresh": Bool, "start": Time, "end": Time, "date": Ratio}[kind]
         e = Expr("tf", (self.t if x is None else x, self.t),
-                 (float(KINDS.index(kind)), mode, self.period, self.origin, self.bar, -1.0), ty, loc)
+                 (float(KINDS.index(kind)), mode, self.period, self.origin, self.bar, self.table), ty, loc)
         if mode == COMPLETED and kind not in ("closed", "fresh"):
             e.clocks = frozenset((self,))
         else:
@@ -179,7 +190,8 @@ class Timeframe(_Accessors):
 
     @property
     def date(self) -> Expr:
-        """The last completed bucket's date: days since 1970-01-01 of its start, in UTC."""
+        """The last completed bucket's date, in days since 1970-01-01: on ``"24/7"`` UTC the date of its
+        start; on a calendar its trading date (for futures and FX, the date the session ends)."""
         return self._field("date")
 
     @property
@@ -201,36 +213,46 @@ def timeframe(spec, *, bar=None, calendar="24/7", tz="UTC", hours="regular", t=N
     """Declare a higher timeframe (design 0018): buckets of the base rows.
 
     * ``spec``: a duration that divides a day (``"1min"`` to ``"12h"``),
-      ``"1D"`` (UTC days, 00:00 to 00:00) or ``"1W"`` (weeks from Monday 00:00
-      UTC).
+      ``"1D"``, ``"1W"`` or ``"month"``.
     * ``bar``: the base bar length (``"15min"``, ``minutes(15)``), a
       declaration about the data. A bucket closes on the first row whose end
       reaches the bucket's end, ``t + bar >= end``, so its value is known at
       that row's close. A backtest checks that no two rows are closer than
       ``bar``; live checks each update.
-    * ``calendar`` / ``tz`` / ``hours``: ``"24/7"`` in UTC in this release.
+    * ``calendar``: ``"24/7"`` (the default: days close at 00:00 UTC, weeks
+      start on Monday 00:00 UTC), ``"FX"`` (Sunday 17:00 to Friday 17:00 New
+      York time, rolling at 17:00), an exchange code read through the optional
+      ``exchange_calendars`` package (``"XNYS"``, ``"CMES"``, ``"XLON"``, ...)
+      or a :class:`weir.Calendar`. On a calendar with sessions a ``"1D"`` bar
+      is a session, labelled by its trading date; a fixed period cuts each
+      session from its open; ``"1W"`` and ``"month"`` span the sessions of an
+      ISO week or month. Rows outside every session belong to no bar.
+    * ``tz``: for ``"24/7"`` only: local hours, days, weeks and months, e.g.
+      days from New York midnight to midnight (23, 24 or 25 hours long).
+    * ``hours``: ``"regular"`` or ``"extended"``, for calendars that define both.
     * ``t``: the signal's ``Time`` input, optional when it has exactly one.
 
     Accessors: ``first``, ``last``, ``max``, ``min``, ``sum``, ``count``,
     ``ohlc`` (the last *completed* bucket's value, held until the next one
     completes), the same on ``so_far`` (the developing bucket), and
     ``closed``, ``start``, ``end``, ``date``."""
+    from . import calendars as cals
+
     loc = caller_loc()
     ok = True
-    if not (isinstance(calendar, str) and calendar == "24/7"):
-        _w0212(f"calendar {calendar!r} is not supported yet", loc, "calendar=",
-               ['only the default `calendar="24/7"` (UTC) is built; exchange calendars, "FX" and `Calendar` '
-                "objects come with phase 2 of design 0018"])
+    if not (isinstance(hours, str) and hours in ("regular", "extended")):
+        _w0212(f"hours={hours!r}: expected \"regular\" or \"extended\"", loc, "hours=",
+               ['`hours="extended"` takes the pre- and post-market sessions of a calendar that defines them'])
         ok = False
-    if not (isinstance(tz, str) and tz == "UTC"):
-        _w0212(f"tz={tz!r}: timeframes are in UTC in this release", loc, "tz=",
-               ["local days and weeks (and their DST) come with calendars, in phase 2 of design 0018",
-                "for now, buckets are UTC: days close at 00:00 UTC"])
-        ok = False
-    if not (isinstance(hours, str) and hours == "regular"):
-        _w0212(f"hours={hours!r} needs a calendar with extended hours", loc, "hours=",
-               ['"24/7" has no out-of-hours rows; leave `hours` out'])
-        ok = False
+    cal = None
+    if ok:
+        try:
+            cal = cals.resolve(calendar, tz)
+        except cals.CalendarError as e:
+            _w0212(str(e), loc, "calendar=" if not str(e).startswith("unknown time zone") else "tz=", e.hints or
+                   ['e.g. `calendar="XNYS"`, `calendar="FX"`, `calendar="24/7", tz="America/New_York"`, or a '
+                    "`Calendar` object"])
+            ok = False
     if bar is None:
         _w0212("`timeframe` needs `bar=`, the base bar length", loc, "no bar=",
                ['e.g. `timeframe("1D", bar="15min")`: a bucket closes on the bar whose end reaches it, which needs '
@@ -240,35 +262,38 @@ def timeframe(spec, *, bar=None, calendar="24/7", tz="UTC", hours="regular", t=N
         _w0212(f"`bar=` must be a duration, found {bar!r}", loc, "bar=", ['e.g. `bar="15min"` or `bar=minutes(15)`'])
         return Timeframe(None)
     bar_us = _duration_us(bar, "timeframe", loc, "bar length")
-    period, origin, label = None, 0.0, None
+    kind, period, origin, label = None, None, 0.0, None
     m = _DAYS.match(spec) if isinstance(spec, str) else None
-    if isinstance(spec, str) and spec.strip() in ("month", "1M", "M"):
-        _w0212(f"{spec!r}: months come with calendars", loc, "spec", ["phase 2 of design 0018 builds month buckets"])
+    if isinstance(spec, str) and spec.strip() == "month":
+        kind, period, label = "month", 28 * DAY_US, "month"   # the shortest month, for the `bar=` check
+    elif isinstance(spec, str) and spec.strip() in ("1M", "M"):
+        _w0212(f"{spec!r} is ambiguous: write \"month\" for calendar months", loc, "spec",
+               ['`timeframe("month", bar="1h")`; for minutes, `"1min"`'])
     elif m and m.group(2) in "Ww":
         if int(m.group(1)) == 1:
-            period, origin, label = WEEK_US, WEEK_ORIGIN_US, "1W"
+            kind, period, origin, label = "1W", WEEK_US, WEEK_ORIGIN_US, "1W"
         else:
             _w0212(f"{spec!r}: multi-week periods are not supported", loc, "spec", ['use `"1W"`'])
     elif m:
         if int(m.group(1)) == 1:
-            period, label = DAY_US, "1D"
+            kind, period, label = "1D", DAY_US, "1D"
         else:
             _w0212(f"{spec!r}: multi-day periods are not supported", loc, "spec",
                    ['they need an origin that pandas, exchanges and charting tools choose differently; '
-                    'use `"1D"` or `"1W"`'])
+                    'use `"1D"`, `"1W"` or `"month"`'])
     elif _is_duration(spec):
         period = _duration_us(spec, "timeframe", loc, "period")
         if period is not None:
             if period > DAY_US or DAY_US % period != 0.0:
                 _w0212(f"timeframe {spec!r} doesn't divide a day evenly", loc, "spec",
-                       ['use a duration that divides 24 hours ("1min" to "12h"), "1D" or "1W"'])
+                       ['use a duration that divides 24 hours ("1min" to "12h"), "1D", "1W" or "month"'])
                 period = None
             elif period == DAY_US:
-                label = "1D"
+                kind, label = "1D", "1D"
             else:
-                label = period_label(period)
+                kind, label = "fixed", period_label(period)
     else:
-        _w0212(f"timeframe spec must be a duration, \"1D\" or \"1W\", found {spec!r}", loc, "spec",
+        _w0212(f"timeframe spec must be a duration, \"1D\", \"1W\" or \"month\", found {spec!r}", loc, "spec",
                ['e.g. `timeframe("1D", bar="15min")` or `timeframe("4h", bar="1h")`'])
     if period is None or bar_us is None:
         return Timeframe(None)
@@ -276,14 +301,22 @@ def timeframe(spec, *, bar=None, calendar="24/7", tz="UTC", hours="regular", t=N
         _w0212(f"timeframe {label} must be longer than `bar=` ({period_label(bar_us)})", loc, "bar=",
                ["a higher timeframe aggregates several base bars"])
         ok = False
-    elif period % bar_us != 0.0:
+    elif kind == "fixed" and (cal is None or cal.kind == "24/7") and period % bar_us != 0.0:
         _w0212(f"timeframe {label} is not a whole number of {period_label(bar_us)} bars", loc, "bar=",
                ['on "24/7", a bucket must hold a whole number of base bars, e.g. `timeframe("1h", bar="15min")`'])
         ok = False
     ts = _time_input(t, "timeframe", loc)
-    if ts is None or not ok:
+    if ts is None or not ok or cal is None:
         return Timeframe(None)
-    return Timeframe(Clock(label, period, origin, bar_us, ts))
+    if cal.kind == "24/7" and cal.tz == "UTC" and kind != "month" and hours == "regular":
+        return Timeframe(Clock(label, period, origin, bar_us, ts))   # `fmod` buckets, no table (phase 1)
+    try:
+        tab = cals.table_for(cal, kind, 0.0 if kind == "month" else period, hours)
+        tab.bounds()                                                  # builds the ends of the range: errors now
+    except cals.CalendarError as e:
+        _w0212(str(e), loc, "calendar=", e.hints or ["check the calendar's sessions and range"])
+        return Timeframe(None)
+    return Timeframe(Clock(tab.label, 0.0, 0.0, bar_us, ts, float(tab.id)))
 
 
 __all__ = ["timeframe", "Timeframe", "BAR"]

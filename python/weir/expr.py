@@ -357,7 +357,7 @@ def _infer_clock(e: Expr) -> None:
     if on is None:
         if len(union) > 1:
             frames = sorted((c for c in union if c != BAR), key=lambda c: c.label)
-            hints = [f"say which clock it steps on: `on={'day' if frames[0].label == '1D' else 'tf'}` "
+            hints = [f"say which clock it steps on: `on={'day' if frames[0].label.startswith('1D') else 'tf'}` "
                      f"(once per {frames[0].label} bar, reading the others' held values) or `on=\"bar\"` "
                      "(every base bar, reading the held higher-timeframe value)"]
             _report_once(Diagnostic("W0211", f"`{name}` mixes clocks: its input reads {_clock_names(union)}", e.loc,
