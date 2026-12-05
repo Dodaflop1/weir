@@ -815,6 +815,8 @@ def make_multi(node, overflow=None):
         return Scan(node.body, node.params, overflow)
     if node.op == "broker":
         return Broker(node.params, overflow)
+    if node.op == PORTFOLIO:
+        return PortfolioOne(node.params)
     raise ValueError(f"unknown multi-output op {node.op!r}")
 
 
@@ -1084,6 +1086,448 @@ class Broker:
         out[8], out[9], out[10], out[11] = self.pend, 1.0 if self.pend_exit else 0.0, self.stop, self.target
         out[13], out[14] = self.pend_limit, 1.0 if moc else 0.0
         return out
+
+
+# --- the portfolio broker (design 0015) ----------------------------------------
+# One cross-lane node, `portfolio`: target weights per instrument, one shared
+# cash account. Args per lane: open, close, weight, rebalance, delist, lot, t
+# (an empty slot is a constant NaN). Params, in order: capital, fill model
+# (0 next open, 1 the decision's close), adverse move per fill (slippage + half
+# spread, price units), commission rate (of notional), commission per unit,
+# commission per order, long only (0/1), max gross, cash buffer, borrow rate
+# per year (a fraction), minimum notional (phase 3: always 0), cost basis
+# (0 solve, 1 pre-trade), absent lanes (0 hold, 1 trade at the last close).
+PORTFOLIO = "portfolio"
+PORTFOLIO_LANE_OUTPUTS = ("units", "mark", "weight", "target", "order", "fill_qty", "fill_price", "fill_cost",
+                          "fill_reason", "delist_qty", "delist_price", "delist_cost", "missed")
+PORTFOLIO_ACCOUNT_OUTPUTS = ("equity", "cash", "gross", "net", "turnover", "costs", "borrow", "rebalanced",
+                             "scaled", "clipped", "shortfalls", "stopped")
+PORTFOLIO_OUTPUTS = PORTFOLIO_LANE_OUTPUTS + PORTFOLIO_ACCOUNT_OUTPUTS
+PORTFOLIO_ARGS = ("open", "close", "weight", "rebalance", "delist", "lot", "t")
+FILL_REBALANCE, FILL_LIQUIDATION, FILL_DELIST = 1.0, 2.0, 3.0  # fill_reason codes (a delisting is in delist_*)
+FILL_REASONS = {FILL_REBALANCE: "rebalance", FILL_LIQUIDATION: "liquidation", FILL_DELIST: "delist"}
+SOLVE_MAX_STEPS = 32
+YEAR_US = 365.25 * 86_400_000_000.0  # borrow accrues per year of 365.25 days
+SHORTFALL_TOL = 1e-12  # a cash shortfall smaller than this fraction of the buys is rounding, not a shortfall
+
+
+def solve_equity(T, w, c, idx, k, cost) -> float:
+    """The equity left after a rebalance's costs (design 0015, §5.3): the fixed
+    point of ``f(x) = T - sum_i cost(i, w_i * x - c_i)`` over the lanes
+    ``idx[:k]``, summed in lane order with Neumaier compensation. Iterates
+    ``x0 = T, x_{n+1} = f(x_n)`` and stops when ``x_{n+1} == x_n``; on a
+    two-cycle of adjacent floats (``x_{n+1} == x_{n-1}``) it takes
+    ``min(x_n, x_{n+1})``; after ``SOLVE_MAX_STEPS`` steps the minimum of the
+    last two. The result depends on the inputs only, so every engine and
+    schedule gets the same bits."""
+    def f(x):
+        acc = _Neumaier()
+        for m in range(k):
+            i = idx[m]
+            acc.add(cost(i, w[i] * x - c[i]))
+        return T - acc.value()
+
+    prev, x = NAN, T
+    for _ in range(SOLVE_MAX_STEPS):
+        nxt = f(x)
+        if nxt == x:
+            return nxt
+        if nxt == prev:
+            return two_cycle(x, nxt)
+        prev, x = x, nxt
+    return two_cycle(prev, x)
+
+
+def two_cycle(a, b) -> float:
+    """The solve's tie-break between its last two iterates: the smaller, the
+    more conservative equity (fewer units bought)."""
+    return a if a <= b else b
+
+
+class Portfolio:
+    """Target weights and one shared cash account over N lanes (design 0015).
+
+    The specification the Rust kernel mirrors (phase 2): every array below has
+    one slot per lane and grows only in ``add_lanes``; ``row`` is the one row
+    function both schedules run (``portfolio_row`` in §5.1), and nothing in it
+    depends on how many lanes exist beyond those that hold units, have a mark
+    or are present. Each row:
+
+    At the open (``fills="tradingview"``):
+      1. a liquidation flagged at the previous close closes every position;
+         otherwise the pending orders fill, every sell (lane order), then
+         every buy (lane order), at ``open +- adv``. A lane with an order that
+         isn't tradable loses the order (``missed``). In a cash account
+         (long only, ``max_gross <= 1``) the buys are scaled by one factor
+         when the cash after the sells can't pay for them (W0906):
+         ``k = (cash - F) / (needed - F)``, with ``F`` the buys' per-order
+         commissions, which don't shrink with the quantity.
+    At the close:
+      2. a delisting lane holding units closes at the close (``delist_*``);
+      3. each present lane with a non-NaN close marks to it; equity is cash
+         plus the lanes' ``units * mark``, in lane order with compensation;
+      4. borrow interest on short notional and negative cash, if any;
+      5. with ``fills="close"``, a pending liquidation closes everything here;
+         else, if ``rebalance`` is true in any present lane, the targets:
+         weights (NaN is 0; clipped at 0 when long only, W0905), scaled down
+         to ``max_gross`` (W0904), times ``1 - cash_buffer``; the absent
+         lanes' value is held aside; the equity after costs is solved for
+         (``solve_equity``); orders are ``w * V' / close - units``. They wait
+         for the next open, or fill now at the close with ``fills="close"``;
+      6. equity at or below zero flags a liquidation and stops the portfolio.
+
+    A lane is *tradable* on a row when it is present with a non-NaN open and
+    close. With ``absent="last_close"`` a lane that isn't tradable but has a
+    mark trades at its mark instead (weight 0 at a decision)."""
+
+    def __init__(self, params):
+        (capital, fills, self.adv, self.c_rate, self.c_unit, self.c_order, long_only, self.max_gross,
+         self.buffer, self.borrow_rate, self.min_notional, cost_basis, absent) = params[:13]
+        self.at_close = fills == 1.0
+        self.long_only = long_only != 0.0
+        self.pre_trade = cost_basis == 1.0
+        self.last_close = absent == 1.0
+        self.cash_account = self.long_only and self.max_gross <= 1.0
+        self.n = 0
+        # per-lane state
+        self.units: list = []
+        self.mark: list = []      # the last non-NaN close; NaN before the first
+        self.pending: list = []   # the order waiting for the next open (units, signed)
+        self.pend_comm: list = []  # its commission, with cost_basis="pre_trade"
+        self.missed: list = []
+        # per-lane scratch, sized with the lanes
+        self._w: list = []
+        self._c: list = []
+        self._px: list = []
+        self._q: list = []
+        self._comm: list = []
+        self._idx: list = []
+        # account
+        self.cash = float(capital)
+        self.last_t = NAN
+        self.stopped = False
+        self.liquidating = False
+        self.costs = 0.0
+        self.borrowed = 0.0
+        self.scaled = 0
+        self.clipped = 0
+        self.shortfalls = 0
+
+    def add_lanes(self, n: int) -> None:
+        """Grow to ``n`` lanes; each new lane holds nothing and has no mark."""
+        while self.n < n:
+            for arr, v in ((self.units, 0.0), (self.mark, NAN), (self.pending, 0.0), (self.pend_comm, 0.0),
+                           (self.missed, 0.0), (self._w, 0.0), (self._c, 0.0), (self._px, NAN), (self._q, 0.0),
+                           (self._comm, 0.0), (self._idx, 0)):
+                arr.append(v)
+            self.n += 1
+
+    # --- pieces --------------------------------------------------------------------
+    def _comm_at(self, q, px) -> float:
+        """0014's commission on ``q`` units filled at ``px`` (the broker's ``_comm``, point value 1)."""
+        a = abs(q)
+        return ((a * 1.0) * px) * self.c_rate + a * self.c_unit + self.c_order
+
+    def _cost(self, i, d) -> float:
+        """The cost of trading notional ``d`` (signed) in lane ``i`` at ``_px[i]``:
+        commission at the fill price plus the adverse move on every unit."""
+        if d == 0.0:
+            return 0.0
+        px = self._px[i]
+        q = abs(d) / px
+        side = 1.0 if d > 0.0 else -1.0
+        return self._comm_at(q, px + side * self.adv) + q * self.adv
+
+    def _commission(self, i, d) -> float:
+        """The commission part of ``_cost`` (the pre-trade basis books it on each fill)."""
+        if d == 0.0:
+            return 0.0
+        px = self._px[i]
+        side = 1.0 if d > 0.0 else -1.0
+        return self._comm_at(abs(d) / px, px + side * self.adv)
+
+    def _account(self) -> float:
+        """cash + sum(units * mark) over lanes holding units, in lane order (Neumaier)."""
+        acc = _Neumaier()
+        acc.add(self.cash)
+        for j in range(self.n):
+            if self.units[j] != 0.0:
+                acc.add(self.units[j] * self.mark[j])
+        return acc.value()
+
+    def _fill(self, j, q, raw, comm, reason, out, slot) -> None:
+        """Fill ``q`` units of lane ``j`` at ``raw`` moved by ``adv`` against the
+        trader; ``comm`` NaN means 0014's commission on this fill."""
+        side = 1.0 if q > 0.0 else -1.0
+        px = raw + side * self.adv
+        if _isnan(comm):
+            comm = self._comm_at(q, px)
+        self.cash = (self.cash - q * px) - comm
+        self.units[j] = self.units[j] + q
+        self.costs += comm
+        o = out[j]
+        o[slot], o[slot + 1], o[slot + 2] = q, px, comm
+        if slot == 5:
+            o[8] = reason
+
+    def _fill_orders(self, q, comm, reason, out) -> None:
+        """Fill ``q[j]`` units of each lane at ``_px[j]`` (``comm[j]`` NaN: 0014's
+        commission): every sell, then every buy, each in lane order (§5.4). In a cash account, buys the
+        cash after the sells can't pay for are scaled by one common factor."""
+        self._fill_sells(q, comm, reason, out)
+        self._fill_buys(q, comm, reason, out)
+
+    def _fill_sells(self, q, comm, reason, out) -> None:
+        for j in range(self.n):
+            if q[j] < 0.0:
+                self._fill(j, q[j], self._px[j], comm[j], reason, out, 5)
+
+    def _fill_buys(self, q, comm, reason, out) -> None:
+        n = self.n
+        k = 1.0
+        if self.cash_account and reason == FILL_REBALANCE:
+            needed = _Neumaier()
+            fixed = _Neumaier()  # per-order commissions: they don't shrink with the quantity
+            any_buy = False
+            for j in range(n):
+                if q[j] > 0.0:
+                    any_buy = True
+                    px = self._px[j] + self.adv
+                    if _isnan(comm[j]):
+                        c = self._comm_at(q[j], px)
+                        fixed.add(self.c_order)
+                    else:
+                        c = comm[j]  # a pre-trade commission scales with the fill
+                    needed.add(q[j] * px + c)
+            need = needed.value()
+            if any_buy and need - self.cash > SHORTFALL_TOL * need:
+                f = fixed.value()
+                k = (self.cash - f) / (need - f) if self.cash > f else 0.0
+                self.shortfalls += 1
+        for j in range(n):
+            if q[j] > 0.0:
+                qj, cj = q[j], comm[j]
+                if k != 1.0:
+                    qj = qj * k
+                    cj = cj * k  # NaN stays NaN: 0014's commission on the scaled fill
+                if qj > 0.0:
+                    self._fill(j, qj, self._px[j], cj, reason, out, 5)
+
+    def _price(self, j, present, o, c) -> float:
+        """The raw price lane ``j`` trades at on this row, or NaN if it can't trade."""
+        if present[j] and not _isnan(o[j]) and not _isnan(c[j]):
+            return c[j] if self.at_close else o[j]
+        if self.last_close and not _isnan(self.mark[j]):
+            return self.mark[j]
+        return NAN
+
+    def _liquidate(self, present, o, c, out) -> None:
+        q, comm = self._q, self._comm
+        for j in range(self.n):
+            q[j], comm[j] = 0.0, NAN
+            if self.units[j] != 0.0:
+                px = self._price(j, present, o, c)
+                self._px[j] = px
+                if not _isnan(px):
+                    q[j] = -self.units[j]
+        self._fill_orders(q, comm, FILL_LIQUIDATION, out)
+        if all(u == 0.0 for u in self.units):
+            self.liquidating = False
+
+    # --- the row ---------------------------------------------------------------------
+    def row(self, present, o, c, w, reb, dl, lot, t, out) -> None:
+        """One row over the lanes: ``present`` and the args are per-lane lists
+        (only present lanes' values are read; ``lot`` is phase 3's and unused
+        yet); ``out[j]`` is lane j's output
+        list (``PORTFOLIO_OUTPUTS``), written for present lanes only."""
+        n = self.n
+        nl = len(PORTFOLIO_LANE_OUTPUTS)
+        for j in range(n):
+            if present[j]:
+                oj = out[j]
+                for m in range(nl):
+                    oj[m] = NAN
+                oj[8] = 0.0
+        q, comm, px = self._q, self._comm, self._px
+
+        # 1. the open
+        if not self.at_close:
+            if self.liquidating:
+                self._liquidate(present, o, c, out)
+            else:
+                for j in range(n):
+                    q[j], comm[j] = 0.0, NAN
+                    if self.pending[j] != 0.0:
+                        px[j] = self._price(j, present, o, c)
+                        if _isnan(px[j]):
+                            self.missed[j] += 1.0
+                        else:
+                            q[j] = self.pending[j]
+                            if self.pre_trade:
+                                comm[j] = self.pend_comm[j]
+                        self.pending[j], self.pend_comm[j] = 0.0, 0.0
+                self._fill_orders(q, comm, FILL_REBALANCE, out)
+
+        # 2. delistings: close at the close
+        for j in range(n):
+            if present[j] and not _isnan(dl[j]) and dl[j] != 0.0 and self.units[j] != 0.0:
+                if not _isnan(o[j]) and not _isnan(c[j]):
+                    self._fill(j, -self.units[j], c[j], NAN, FILL_DELIST, out, 9)
+
+        # 3. mark to market
+        for j in range(n):
+            if present[j] and not _isnan(c[j]):
+                self.mark[j] = c[j]
+        # 4. borrow
+        if self.borrow_rate > 0.0:
+            tt = next((t[j] for j in range(n) if present[j]), NAN)
+            if not _isnan(tt) and not _isnan(self.last_t):
+                short = _Neumaier()
+                for j in range(n):
+                    v = self.units[j] * self.mark[j] if self.units[j] != 0.0 else 0.0
+                    if v < 0.0:
+                        short.add(-v)
+                if self.cash < 0.0:
+                    short.add(-self.cash)
+                interest = self.borrow_rate * ((tt - self.last_t) / YEAR_US) * short.value()
+                self.cash -= interest
+                self.borrowed += interest
+            if not _isnan(tt):
+                self.last_t = tt
+        equity = self._account()
+
+        # 5. a liquidation at the close, or the rebalance decision
+        turnover, rebalanced = NAN, 0.0
+        if self.at_close and self.liquidating:
+            self._liquidate(present, o, c, out)
+        elif not self.stopped and self._rebalancing(present, reb):
+            rebalanced = 1.0
+            turnover = self._decide(present, o, c, w, dl, equity, out)
+            if self.at_close:
+                self._fill_orders(q, comm, FILL_REBALANCE, out)
+
+        # 6. the account, and the bust check
+        equity = self._account()
+        if equity <= 0.0 and not self.stopped:
+            self.stopped = True
+            for j in range(n):
+                self.pending[j], self.pend_comm[j] = 0.0, 0.0
+            self.liquidating = any(u != 0.0 for u in self.units)
+        gross, net = _Neumaier(), _Neumaier()
+        for j in range(n):
+            if self.units[j] != 0.0:
+                v = self.units[j] * self.mark[j]
+                gross.add(abs(v))
+                net.add(v)
+        acct = (equity, self.cash, gross.value(), net.value(), turnover, self.costs, self.borrowed, rebalanced,
+                float(self.scaled), float(self.clipped), float(self.shortfalls), 1.0 if self.stopped else 0.0)
+        for j in range(n):
+            if not present[j]:
+                continue
+            oj = out[j]
+            u = self.units[j]
+            oj[0], oj[1] = u, self.mark[j]
+            oj[2] = 0.0 if u == 0.0 else (u * self.mark[j]) / equity
+            oj[4] = self.pending[j]
+            oj[12] = self.missed[j]
+            oj[nl:] = acct
+
+    def _rebalancing(self, present, reb) -> bool:
+        """D2: the row rebalances when ``rebalance`` is true in any present lane."""
+        return any(present[j] and not _isnan(reb[j]) and reb[j] != 0.0 for j in range(self.n))
+
+    def _decide(self, present, o, c, w, dl, equity, out) -> float:
+        """Step 5: set the orders (``_q`` and ``_comm``, or ``pending``), write
+        each lane's ``target``, and return the turnover (NaN if no trade)."""
+        n = self.n
+        ww, cv, px, q, comm, idx = self._w, self._c, self._px, self._q, self._comm, self._idx
+        part = 0  # participating lanes, in lane order, go to idx[:part]
+        clipped = False
+        gross = _Neumaier()
+        for j in range(n):
+            q[j], comm[j], ww[j] = 0.0, NAN, 0.0
+            if present[j] and not _isnan(o[j]) and not _isnan(c[j]):
+                x = w[j]
+                if _isnan(x) or (not _isnan(dl[j]) and dl[j] != 0.0):
+                    x = 0.0
+                if self.long_only and x < 0.0:
+                    x, clipped = 0.0, True
+                px[j] = c[j]
+            elif self.last_close and not _isnan(self.mark[j]):
+                x, px[j] = 0.0, self.mark[j]
+            else:
+                continue
+            ww[j] = x
+            idx[part] = j
+            part += 1
+            if x != 0.0:
+                gross.add(abs(x))
+        if clipped:
+            self.clipped += 1
+        g = gross.value()
+        scale = 1.0
+        if g > self.max_gross:
+            scale = self.max_gross / g
+            self.scaled += 1
+        keep = 1.0 - self.buffer
+        held = _Neumaier()  # the value of lanes that don't take part (absent), held aside
+        m = 0
+        k = 0
+        for j in range(n):
+            if m < part and idx[m] == j:
+                m += 1
+                if scale != 1.0:
+                    ww[j] = ww[j] * scale
+                ww[j] = ww[j] * keep
+                cv[j] = self.units[j] * px[j]
+                out[j][3] = ww[j]
+                if ww[j] != 0.0 or self.units[j] != 0.0:
+                    idx[k] = j  # the solve's lanes: idx[:k] (k <= m, so participants not yet read stay intact)
+                    k += 1
+            elif self.units[j] != 0.0:
+                held.add(self.units[j] * self.mark[j])
+        T = equity - held.value()
+        if equity <= 0.0 or T <= 0.0:
+            return NAN  # a bust account doesn't rebalance (step 6 liquidates it)
+        if self.pre_trade:
+            x_cost = T
+            acc = _Neumaier()
+            for m in range(k):
+                i = idx[m]
+                acc.add(self._cost(i, ww[i] * T - cv[i]))
+            v_after = T - acc.value()
+        else:
+            v_after = solve_equity(T, ww, cv, idx, k, self._cost)
+            x_cost = v_after
+        if not v_after > 0.0:
+            return NAN
+        traded = _Neumaier()
+        for m in range(k):
+            i = idx[m]
+            traded.add(abs(ww[i] * x_cost - cv[i]))
+            d = (ww[i] * v_after) / px[i] - self.units[i]
+            if self.pre_trade:
+                comm[i] = self._commission(i, ww[i] * T - cv[i])
+            if self.at_close:
+                q[i] = d
+            else:
+                self.pending[i] = d
+                self.pend_comm[i] = comm[i] if self.pre_trade else 0.0
+        return traded.value() / equity
+
+
+class PortfolioOne:
+    """The portfolio on one instrument, always present (a lane of one)."""
+
+    def __init__(self, params):
+        self.k = Portfolio(params)
+        self.k.add_lanes(1)
+        self.out = [[NAN] * len(PORTFOLIO_OUTPUTS)]
+
+    def step(self, args) -> list:
+        o, c, w, reb, dl, lot, t = args
+        self.k.row([True], [o], [c], [w], [reb], [dl], [lot], [t], self.out)
+        return list(self.out[0])
 
 
 # --- cross-sectional ops (design 0004, phase 2) -------------------------------
@@ -1361,6 +1805,9 @@ class PyProgram:
             if node.op in CS_OPS:
                 self._cs_column(i, node, cols, Ts, row_lanes)
                 continue
+            if node.op == PORTFOLIO:
+                self._portfolio_column(i, node, cols, Ts, row_lanes)
+                continue
             for lane in range(N):
                 self._column(i, node, cols[lane], lane_cols[lane], Ts[lane], overflow, labels[lane])
         return [np.array([c[o] for o in ir.outputs], dtype=np.float64).reshape(len(ir.outputs), T)
@@ -1392,6 +1839,33 @@ class PyProgram:
                 present[j] = False
         for lane in range(N):
             cols[lane][i] = res[lane]
+
+    def _portfolio_column(self, i, node, cols, Ts, row_lanes) -> None:
+        """The portfolio node (design 0015): every grid row runs ``Portfolio.row``
+        over all lanes, reading the present lanes' args, and scatters each
+        present lane's outputs into the node and its slots."""
+        N = len(cols)
+        k = Portfolio(node.params)
+        k.add_lanes(N)
+        n_out = node.n_out
+        res = [[[NAN] * T for _ in range(n_out)] for T in Ts]
+        args = [[NAN] * N for _ in node.args]
+        present = [False] * N
+        out = [[NAN] * n_out for _ in range(N)]
+        for pairs in row_lanes:
+            for j, p in pairs:
+                c = cols[j]
+                present[j] = True
+                for a, src in enumerate(node.args):
+                    args[a][j] = c[src][p]
+            k.row(present, *args, out)
+            for j, p in pairs:
+                r, oj = res[j], out[j]
+                for m in range(n_out):
+                    r[m][p] = oj[m]
+                present[j] = False
+        for lane in range(N):
+            cols[lane][i:i + n_out] = res[lane]
 
     @staticmethod
     def _column(i, node, cols, columns, T, overflow, rows) -> None:
@@ -1536,11 +2010,14 @@ class PyPanelStream:
             elif node.op in CS_OPS:
                 self._kind.append("cs")
                 self._cs[i] = cs_slots(nodes, node)
+            elif node.op == PORTFOLIO:
+                self._kind.append("portfolio")
             elif node.n_out > 1 or node.op == "scan":
                 self._kind.append("multi")
             else:
                 self._kind.append("fn")
         self._held = {i: [] for i, k in enumerate(self._kind) if k == "account"}
+        self._portfolios = {i: Portfolio(nodes[i].params) for i, k in enumerate(self._kind) if k == "portfolio"}
 
     @property
     def lanes(self) -> int:
@@ -1587,11 +2064,20 @@ class PyPanelStream:
             self._lanes.append(self._fresh_lane())
             for held in self._held.values():
                 held.append(NAN)
+        for k in self._portfolios.values():
+            k.add_lanes(N)  # a listing: fresh lanes, holding nothing
         lanes = self._lanes
         for j in present:
             lanes[j].last = [rows[j][i] for i, _ in self._times]
         nodes = self.ir.nodes
         for i, (node, kind) in enumerate(zip(nodes, self._kind)):
+            if kind == "portfolio":
+                args = [[lanes[j].vals[a] if presence[j] else NAN for j in range(N)] for a in node.args]
+                out = [[NAN] * node.n_out for _ in range(N)]
+                self._portfolios[i].row(presence, *args, out)
+                for j in present:
+                    lanes[j].vals[i:i + node.n_out] = out[j]
+                continue
             if kind == "cs" or kind == "account":
                 x = [lanes[j].vals[node.args[0]] if presence[j] else NAN for j in range(N)]
                 if kind == "account":

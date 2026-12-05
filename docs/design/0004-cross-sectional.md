@@ -1,6 +1,6 @@
 # Design: cross-sectional operations across many instruments (#4)
 
-Status: **approved** (D1–D7 as recommended). Phase 1 (panel input and lanes in the Python engine), phase 2 (`cs_*` operators in the Python engine, LUC-29), phase 3 (Rust lanes and `Cs` kernels, the panel FFI, LUC-32, §9), **phase 4 (live panels from Python and the `Assembler`, LUC-41, §11)** and **phase 5 (per-instrument brokers with sleeves, LUC-36, §10) are implemented**; phase 6 (portfolio broker) is not yet. The phase 2 question on ticked prices is settled: `cs_mean`, `cs_demean`, `cs_sum` and `cs_zscore` of a ticked `Price` convert to a plain `Price` first, and the order-only ops read tick counts (§8). Panel programs are IR 6; 0006's saved format moves to IR 7.
+Status: **approved** (D1–D7 as recommended). Phase 1 (panel input and lanes in the Python engine), phase 2 (`cs_*` operators in the Python engine, LUC-29), phase 3 (Rust lanes and `Cs` kernels, the panel FFI, LUC-32, §9), **phase 4 (live panels from Python and the `Assembler`, LUC-41, §11)** and **phase 5 (per-instrument brokers with sleeves, LUC-36, §10) are implemented**; phase 6 (portfolio broker) has its own design, [0015](0015-portfolio-broker.md), whose phase 1 (the Python reference) is built. The phase 2 question on ticked prices is settled: `cs_mean`, `cs_demean`, `cs_sum` and `cs_zscore` of a ticked `Price` convert to a plain `Price` first, and the order-only ops read tick counts (§8). Panel programs are IR 6; 0006's saved format moves to IR 7.
 
 ## 1. Problem
 

@@ -74,6 +74,8 @@ _STATE = {"lag": lambda p: p[0], "rsum": lambda p: p[0] + 6, "rmean": lambda p: 
           "trsum": lambda p: 6, "trmean": lambda p: 6, "trvar": lambda p: 7, "trstd": lambda p: 7,
           "trmin": lambda p: 1, "trmax": lambda p: 1, "tema": lambda p: 4}
 TIME_WINDOWS = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax"}
+# the portfolio broker (design 0015): a cross-lane node with per-lane outputs, run by the Python engine in phase 1
+PORTFOLIO_OP = "portfolio"
 
 
 @dataclass(frozen=True)
@@ -203,8 +205,14 @@ class IR:
 
     @cached_property
     def lanes(self) -> bool:
-        """Whether this is a panel program: it compares instruments with ``cs_*`` ops."""
-        return any(n.op in CS_OPS for n in self.walk())
+        """Whether this is a panel program: it compares instruments with ``cs_*``
+        ops, or trades them from one account (a ``portfolio``, design 0015)."""
+        return any(n.op in CS_OPS or n.op == PORTFOLIO_OP for n in self.walk())
+
+    @cached_property
+    def portfolio(self) -> bool:
+        """Whether the program has a portfolio node (design 0015; the Python engine only, until phase 2)."""
+        return any(n.op == PORTFOLIO_OP for n in self.walk())
 
     @cached_property
     def ticked(self) -> bool:
@@ -385,6 +393,13 @@ def _resolve_return(ann):
 # Signals
 # ---------------------------------------------------------------------------
 def _engine(engine: str | None, ir: IR | None = None):
+    if ir is not None and ir.portfolio:
+        # design 0015, phase 1: only the Python reference runs portfolios. As for
+        # `cs_*` ops before 0004's phase 3, "auto" runs them in Python and "rust" says why not.
+        if engine == "rust":
+            raise ValueError("the Rust engine doesn't run portfolios yet (`@portfolio`, design 0015: phase 2); "
+                             "use engine=\"python\" or \"auto\", which run it on the Python reference engine")
+        return None
     if engine in (None, "auto", "rust"):
         from . import engine_rust
         if engine_rust.available():
@@ -808,6 +823,11 @@ class Signal:
             f.write(text)
 
     def _check_saveable(self) -> None:
+        if self.ir.portfolio:
+            raise WeirError([Diagnostic(
+                "W0501", f"`{self.name}` can't be saved: it is a portfolio (`@portfolio`)", None, "portfolio",
+                ["the Rust engine runs portfolios from phase 2 of design 0015 (IR 9); until then they run "
+                 "from Python only"])])
         diags, seen = [], set()
         for (fld, tz, src), loc in zip(self.ir.derived, self.ir.derived_locs or [None] * len(self.ir.derived)):
             # `session_open` / `session_close` read two fields (time of day and local date): name them once
