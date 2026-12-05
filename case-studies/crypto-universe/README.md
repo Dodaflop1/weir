@@ -22,7 +22,7 @@ The data is the [momentum study's](../crypto-momentum/) panel, built by its [fet
 - **Splits:** a reused symbol (LUNA) and token swaps (COCOS, DREP and others) are split into separate instruments.
 - **Delistings:** 203 instruments delisted before the archive's last month. The panel counts 206: three more (EPIC, QUICK#2, STG) stop trading during October 2026, before its last day. Weir closes those at their last close too.
 
-**Daily bars, not 15-minute.** The audit ran ATR Trend and UT Bot on 15-minute BTC bars, and here they run on daily bars. The archive's daily files cover every pair in one download, while 15-minute bars for 709 pairs would be about 96 times as many rows. Each strategy's settings are its published defaults, so on daily bars every indicator looks back over days instead of hours. These are the same rules on a slower clock, not the audited setup. I didn't add an intraday section for the largest coins: it would need a second large download and a different universe filter. That is left as a follow-up.
+**Daily bars, not 15-minute.** The audit ran ATR Trend and UT Bot on 15-minute BTC bars, and here they run on daily bars. The archive's daily files cover every pair in one download, while 15-minute bars for 709 pairs would be about 96 times as many rows. Each strategy's settings are its published defaults, so on daily bars every indicator looks back over days instead of hours. These are the same rules on a slower clock, not the audited setup. I didn't add an intraday section for the largest coins: it would need a second large download and a different universe filter. That is done in a [follow-up study](../crypto-intraday/).
 
 ## Method
 
