@@ -1,6 +1,6 @@
 # Design: a portfolio broker with target weights and shared cash (0004, phase 6)
 
-Status: **proposed** (LUC-43). Nothing here is implemented. It is phase 6 of [design 0004](0004-cross-sectional.md), which left the portfolio broker to its own document (D7, §6, §7). D1–D14 below await the owner's approval or changes.
+Status: **approved** (LUC-43, 5 December 2026). Nothing here is implemented yet. It is phase 6 of [design 0004](0004-cross-sectional.md), which left the portfolio broker to its own document (D7, §6, §7). The owner approved D1–D14 as proposed and added D15, a cash buffer.
 
 ## 1. Problem
 
@@ -34,7 +34,8 @@ The recommended option is first.
 | D11 | Determinism across instruments | **One row function, `portfolio_row`, run by both schedules, with every cross-lane step specified:** sums in lane order with Neumaier compensation (as `cs_*` and `cs_account`); the cost solve's stop rule (§5.3); fills in lane order, sells before buys (§5.4); one common scale factor for a cash shortfall. A lane holding nothing is skipped in every sum, so lanes not yet listed don't change any bits (the `cs_account` argument). | Leave the order to the implementation: sums of hundreds of positions differ in the last bits between orders, and a rebalance that rounds a lot the other way changes every later bar. |
 | D12 | Engine: reuse the per-lane broker? | **A new cross-lane node, `portfolio`, with per-lane state arrays and one shared cash.** It reuses the #14 kernel's pieces, factored out as functions: `fill_price` (slippage, half spread, tick overflow), `comm`, `TickScale` (money and level conversion), the NaN-bar rule and the market-on-close step. It does not reuse `Broker` itself: a broker owns its cash, and here the cash is shared. | N brokers plus a coordinator node that passes cash between them: every broker step would depend on the others' fills in the same row, which breaks the per-lane schedule's independence and makes the order of lanes leak into each fill. |
 | D13 | Live | **`live(universe=...)` from 0004's phase 4 (LUC-41), with the Assembler unchanged.** Each closed cross-section is one `update`. At a rebalancing close the step returns **intents per instrument**: the signed quantity to trade at the next open, already in lots and checked against `min_notional`, plus the target weight it came from. The next step returns the **expected fills** (0014 D2's paper mirror). The portfolio's state joins 0006's snapshots (D7 there, LUC-42) as one more node kind. | Intents as target weights only, sized by the execution layer: the backtest's quantities and live's would come from two pieces of code, which is what Weir exists to prevent. |
-| D14 | Validation | **The first acceptance test reproduces the crypto study's long-only and long/short portfolios**, at 0.1% per side, rebalanced at the close, to within float noise (relative 1e-10 on every equity row; observed differences should be about 1e-13), with four switches (§7.1). The same test with the defaults shows and documents the differences. | Parity with a new reference simulator written for the test: it would check the code against itself. The study's `simulate` was written before this design and is independent of it. |
+| D14 | Validation | **The first acceptance test reproduces the crypto study's long-only and long/short portfolios**, at 0.1% per side, rebalanced at the close, to within float noise (relative 1e-10 on every equity row; observed differences should be about 1e-13), with five switches (§7.1). The same test with the defaults shows and documents the differences. | Parity with a new reference simulator written for the test: it would check the code against itself. The study's `simulate` was written before this design and is independent of it. |
+| D15 | Cash buffer: what absorbs the price move between the decision close and the fill open? | **`cash_buffer=0.01` by default.** At each rebalance, after D4's cap, every weight is multiplied by `1 − cash_buffer`, so 1% of the equity stays in cash. Quantities are fixed at the close (D5) and filled at the next open (D3), so a fully invested cash account runs short whenever its buys open higher, relative to the close, than its sells: without a buffer, about half of all rebalances. The buffer absorbs a net rise of the buys up to 1% of equity, so §4.1's shortfall scaling (W0905) becomes the exception it is meant to be. `cash_buffer=0` gives a fully invested book, as the parity test needs (§7.1). The buffer applies in every mode (`fills="close"`, shorts allowed), so a rule's weights mean the same exposure everywhere. Its cost is 1% less exposure; on 24/7 markets, where the next open is the previous close, it buys little, and `cash_buffer=0` is reasonable there. Phase 1 reports how often W0905 still fires at the default on the test panels and on the crypto panel, as the evidence for keeping 1% or changing it. | (a) No buffer, with W0905 counted silently: every buy is still scaled on half the rebalances, and the warning that would point at a real problem is lost. (b) Size at the fill's open: the live process wouldn't know its quantities until the open, so the intents (D13) couldn't be sent ahead. (c) A buffer only for cash accounts: the same weights would mean different exposures in different modes. |
 
 ## 3. API sketch
 
@@ -46,6 +47,7 @@ from weir import (portfolio, Weights, Costs, Price, Notional, Volume, Time, Rati
            costs=Costs(commission_pct=0.1),       # 0014's Costs: commission, slippage, half spread
            fills="tradingview",                    # default: decided at the close, filled at the next open
            long_only=True, max_gross=1.0,          # defaults: a cash account (D4, D6)
+           cash_buffer=0.01,                       # default: 1% of equity kept in cash at each rebalance (D15)
            min_notional=10.0)                      # Binance's minimum order (D8)
 def top_quintile(t: Time, open: Price, close: Price, quote_volume: Notional, lot: Volume) -> Weights:
     liquid = (rolling_mean(quote_volume, 30) > 1e6) & ~isnan(lag(close, 59))
@@ -71,7 +73,7 @@ step.expected_fills   # what the backtest filled at this row's open
 - **`@portfolio` is a `@signal` that returns `Weights`,** so it gets the same compile-time checks: lookahead along both axes, units (`w` must be a `Ratio`, `rebalance` a `Bool`, `lot` a `Volume`), W0107 for survivorship patterns. It must take `open` and `close` as `Price` inputs, because the fills need them. It needs no `high` or `low`: it places no stops or limits (§10).
 - **`Weights` fields:** `w` (required), `rebalance=True`, `lot=0` (fractional), `delist` (normally left to the derived `_delist` input, as in 0004 §10).
 - **NaN weight means 0.** A present lane with a NaN weight (outside the cross-section, for instance) is targeted flat. "Keep whatever I hold" would need rules that read their own position, which 0014 D1 leaves out.
-- **Decorator parameters:** `capital`, `costs`, `fills` (`"tradingview"` or `"close"`), `long_only`, `max_gross`, `borrow_pct`, `min_notional`, and the two parity switches `cost_basis` (`"solve"` or `"pre_trade"`) and `absent` (`"hold"` or `"last_close"`).
+- **Decorator parameters:** `capital`, `costs`, `fills` (`"tradingview"` or `"close"`), `long_only`, `max_gross`, `cash_buffer`, `borrow_pct`, `min_notional`, and the two parity switches `cost_basis` (`"solve"` or `"pre_trade"`) and `absent` (`"hold"` or `"last_close"`).
 - **Units.** A weight is a `Ratio`. `top / cs_sum(top)` is a ratio over a ratio. A weight in another unit (a price, a notional) is W0403 with the hint to divide by the equity's unit. Equity and cash are `Notional`.
 
 ### Examples
@@ -102,7 +104,7 @@ One row *t* of the grid, in this order. "Present" is 0004's presence: the lane h
 ### 4.1 At the open of *t* (`fills="tradingview"`)
 
 1. **Pending orders fill** for tradable lanes, at `open ± (slippage + half spread)` against the trader, in the order of §5.4 (sells, then buys, each in lane order). Each fill pays 0014's commission on its own notional. A lane with a pending order that isn't tradable at *t* loses the order (`missed += 1`, D10).
-2. **Cash shortfall** (only possible with `fills="tradingview"`, since the quantities were fixed at the previous close and the opens moved): if the account may not borrow (a cash account: `long_only=True` and `max_gross ≤ 1`) and the cash after the sells can't pay for every buy and its costs, every buy is scaled by one factor `k = available / needed` (then rounded toward zero to its lot) and the event is counted (**W0905**). Sells are never scaled.
+2. **Cash shortfall** (only possible with `fills="tradingview"`, since the quantities were fixed at the previous close and the opens moved): if the account may not borrow (a cash account: `long_only=True` and `max_gross ≤ 1`) and the cash after the sells can't pay for every buy and its costs, every buy is scaled by one factor `k = available / needed` (then rounded toward zero to its lot) and the event is counted (**W0905**). Sells are never scaled. D15's cash buffer makes this rare: it happens only when the buys' net rise from the decision close exceeds the buffer.
 3. **Liquidation** (D6): if the previous close flagged it, every position is closed here instead, and the portfolio stops.
 
 ### 4.2 At the close of *t*
@@ -112,7 +114,7 @@ One row *t* of the grid, in this order. "Present" is 0004's presence: the lane h
 6. **Borrow** (D6): if `borrow_pct > 0`, interest on `Σ max(0, −units·mark)` plus `max(0, −cash)` accrues over the time since the previous row, and is taken from cash.
 7. **Rebalance decision**, if `rebalance` is true in any present lane:
    1. Read each tradable lane's weight (NaN → 0). With `long_only`, clip negatives to 0 (W0904).
-   2. If `Σ|w| > max_gross` (lane order), scale every weight by `max_gross / Σ|w|` (W0903).
+   2. If `Σ|w| > max_gross` (lane order), scale every weight by `max_gross / Σ|w|` (W0903). Then multiply every weight by `1 − cash_buffer` (D15).
    3. Hold aside the absent lanes' value `H` (D10).
    4. Solve for `V′` (§5.3) on the tradable equity `equity − H`.
    5. Target units `u*_i = w_i · V′ / close_i`, rounded toward zero to the lot. The order is `Δ_i = u*_i − units_i`, dropped if `|Δ_i · close_i| < min_notional`.
@@ -123,7 +125,7 @@ With `fills="close"`, step 7 marks and fills at the same close, which is exactly
 
 ### 4.3 Outputs
 
-Per lane: `units`, `mark`, `weight` (`units·mark / equity`, the drifted weight), `target` (the target weight after D4 and D6), `order` (the pending Δ, i.e. the intent), `fill_qty`, `fill_price`, `fill_cost`, `fill_reason` (rebalance, delist, liquidation), `missed`. Account, the same in every present lane as for `cs_account`: `equity`, `cash`, `gross`, `net`, `turnover` (this rebalance's traded notional over the equity before it), `costs`, and the counters for W0903–W0905. `res.fills`, `res.turnover` and `stats()` are derived from these per-row columns in Python, as 0014 §5 does, so nothing variable-length crosses the FFI.
+Per lane: `units`, `mark`, `weight` (`units·mark / equity`, the drifted weight), `target` (the target weight after D4, D6 and D15), `order` (the pending Δ, i.e. the intent), `fill_qty`, `fill_price`, `fill_cost`, `fill_reason` (rebalance, delist, liquidation), `missed`. Account, the same in every present lane as for `cs_account`: `equity`, `cash`, `gross`, `net`, `turnover` (this rebalance's traded notional over the equity before it), `costs`, and the counters for W0903–W0905. `res.fills`, `res.turnover` and `stats()` are derived from these per-row columns in Python, as 0014 §5 does, so nothing variable-length crosses the FFI.
 
 **Round-trip trades.** With resizing, a "trade" is ambiguous. `res.fills` is the primary record. `res.trades` lists each lane's *episodes*, from leaving flat to returning to flat, with their P&L, so `stats()` can still report a trade count and win rate.
 
@@ -172,7 +174,7 @@ summed in lane order with Neumaier compensation over lanes whose weight or holdi
 
 `f` is a contraction with factor `rate · Σ|w|`, at most about 0.03 for 1% costs and gross 3, so it gains about 1.5 decimal digits per step. On 2,000 random rebalances (250 lanes, costs 0.1–1%, gross 1–3, a throwaway script, not committed) it reached a fixed point in at most 11 steps, and 23 of them ended in a one-ulp two-cycle; none reached the cap. The stop rule makes the result a function of the inputs only, so both engines return the same bits. `cost_basis="pre_trade"` stops after the first step: `V′ = T − fee·Σ|w·T − c|`, the crypto study's formula.
 
-With `V′` the fixed point, the cash after the trades is `V′ · (1 − Σw)` up to rounding: zero for a fully invested long-only book. Rounding toward zero to lots (D8) only raises it. Tests allow cash down to `−1e-12 · equity` in a no-borrow account, and check that bound.
+With `V′` the fixed point, the cash after the trades is `V′ · (1 − Σw)` up to rounding, with `w` the weights after D15's buffer: `cash_buffer · V′` for a long-only book whose weights sum to 1, and zero with `cash_buffer=0`. Rounding toward zero to lots (D8) only raises it. Tests allow cash down to `−1e-12 · equity` in a no-borrow account, and check that bound.
 
 ### 5.4 Fill order
 
@@ -204,7 +206,7 @@ Within a row, fills run in two passes: every sell (Δ < 0 on a long, or a short 
 - 0.1% per side (`Costs(commission_pct=0.1)`) and no costs;
 - the study's schedule: `rebalance = (weekday(t, "UTC") == 0) & (cs_count(where(liquid, 1.0, NAN)) >= 20)`. The study rebalances on every Monday after the first with 20 liquid pairs; the count never falls below 20 again on its data (the minimum was 34) or on the test panels, and the test asserts it.
 
-The four switches that turn off the intended differences:
+The five switches that turn off the intended differences:
 
 | Switch | Default behaviour | The study's behaviour |
 |---|---|---|
@@ -212,8 +214,9 @@ The four switches that turn off the intended differences:
 | `cost_basis="pre_trade"` | fees on the fills' notional, with the solved `V′` (D5) | fee on the turnover measured at the pre-trade equity |
 | `absent="last_close"` | an absent lane doesn't trade (D10) | prices are forward-filled, so it trades at its last close |
 | `_delist` column all false | close a delisting position at its last close (D9) | hold it at its last close until the next Monday, then sell it there |
+| `cash_buffer=0` | keep 1% of equity in cash at each rebalance (D15) | invest the whole equity |
 
-With all four, every equity row from the first rebalance on must agree to relative 1e-10, and every rebalance's turnover to 1e-12 absolute. The bits differ because the study sums with `np.sum` (pairwise) and `path @ units` (BLAS order) while Weir sums in lane order with compensation; the expected size is about 1e-13. Before the first rebalance the study's equity is NaN and Weir's is the capital; the test compares from the first rebalance. The study clamps a busted long/short book at 0 (`value <= 0`) where Weir liquidates; neither test panel nor the real data comes close (worst drawdown −92%), and the test asserts that equity stays positive.
+With all five, every equity row from the first rebalance on must agree to relative 1e-10, and every rebalance's turnover to 1e-12 absolute. The bits differ because the study sums with `np.sum` (pairwise) and `path @ units` (BLAS order) while Weir sums in lane order with compensation; the expected size is about 1e-13. Before the first rebalance the study's equity is NaN and Weir's is the capital; the test compares from the first rebalance. The study clamps a busted long/short book at 0 (`value <= 0`) where Weir liquidates; neither test panel nor the real data comes close (worst drawdown −92%), and the test asserts that equity stays positive.
 
 On the owner's machine (the data isn't in CI), the same comparison on the real panel must reproduce every line of `results.txt` for these portfolios to its printed precision.
 
@@ -224,6 +227,7 @@ The same test runs the defaults and reports each switch's effect alone, which al
 - **Next-open fills** change the results the most: the study's Monday-close weights then earn from Tuesday's open. For weekly crypto momentum, where the study found next-day reversal, the sign of the effect isn't obvious; that is exactly why it should be measured rather than assumed.
 - **Fees on the fills' notional** instead of the pre-trade estimate: on a synthetic panel of 250 random walks with random quintiles, weekly, 6.7 years at 0.1% per side, final equity moved by +0.04% (long-only) and +0.18% (long/short), using a throwaway copy of `simulate` with the solve. That's far above float noise, so the switch is needed for parity, and small enough not to change any conclusion of the study.
 - **Absent lanes held** instead of traded at a stale close: zero on the test panels' Mondays unless a gap is planted; the count of affected (rebalance, instrument) cells is reported.
+- **The cash buffer:** the book holds 99% of its equity at each rebalance, so its returns scale by about 0.99, and the count of W0905 events with and without the buffer shows what it buys.
 - **Delisting closes at the last close** instead of at the next Monday: the same price, so only the fee's timing moves (the cash is in the account a few days earlier, and the next rebalance's `V′` differs at second order).
 
 ## 8. Testing
@@ -241,10 +245,10 @@ The same test runs the defaults and reports each switch's effect alone, which al
   - every position is a whole number of lots; every non-forced trade is at least `min_notional`;
   - no delisted lane holds a position after its last bar; an absent lane never fills.
 - **The cost solve:** its result against an exact piecewise-linear solve in `Fraction`s, to one ulp; the stop rule on hand-built two-cycles; the 32-step cap reached by a planted slowly contracting case.
-- **Single-lane cases:** one lane with weight 1 equals the #14 broker with `percent_of_equity(100)` and the same costs, to 1e-12 (different accounting, §5.1); weight 0 never trades; a constant weight with `rebalance=False` after the first bar equals buy-and-hold.
+- **Single-lane cases:** one lane with weight 1 and `cash_buffer=0` equals the #14 broker with `percent_of_equity(100)` and the same costs, to 1e-12 (different accounting, §5.1); weight 0 never trades; a constant weight with `rebalance=False` after the first bar equals buy-and-hold.
 - **Replay:** a naive matcher, written from §4 alone, takes the intents of a live run and the next rows' opens and reproduces `expected_fills` exactly.
 - **The crypto study** (§7), as the acceptance test.
-- **Hand cases:** a cash shortfall after an opening gap; weights summing to 1.3 (scaled, W0903); a negative weight in a long-only portfolio (W0904); a lane absent at the decision, and one absent at the fill; a delisting with an order pending for its last open; lots that round a target to zero; liquidation of a busted long/short book.
+- **Hand cases:** a cash shortfall after an opening gap, with `cash_buffer=0` and with a gap larger than the buffer; a gap smaller than the buffer, which needs no scaling; weights summing to 1.3 (scaled, W0903); a negative weight in a long-only portfolio (W0904); a lane absent at the decision, and one absent at the fill; a delisting with an order pending for its last open; lots that round a target to zero; liquidation of a busted long/short book.
 - **Planted bugs,** each caught and then reverted, in Rust behind `cfg(test)` as in 0004 §9:
   - the account summed in value order instead of lane order;
   - buys filled before sells (caught by the shortfall hand case and the cash invariant);
@@ -261,7 +265,7 @@ The same test runs the defaults and reports each switch's effect alone, which al
 
 Each phase is a PR that leaves main green.
 
-1. **Python reference** (D1–D7, D9–D11): `@portfolio`, `Weights`, the `portfolio` node in `engine_py.py`, both fill models, the cost solve and `cost_basis`, `long_only` / `max_gross` / `borrow_pct`, delisting, absent lanes, `PanelResult` for portfolios (`weights`, `fills`, `turnover`, episodes, `stats()`), W0903–W0906, the invariants, and **the crypto-study parity test**.
+1. **Python reference** (D1–D7, D9–D11, D15): `@portfolio`, `Weights`, the `portfolio` node in `engine_py.py`, both fill models, the cost solve and `cost_basis`, `long_only` / `max_gross` / `cash_buffer` / `borrow_pct`, delisting, absent lanes, `PanelResult` for portfolios (`weights`, `fills`, `turnover`, episodes, `stats()`), W0903–W0906, the invariants, **the crypto-study parity test**, and the count of W0905 events at the default buffer (D15).
 2. **Rust** (D11, D12): factor the #14 kernel's pieces out (no bit changes), `portfolio.rs` in both schedules, IR 9, goldens, `weir-run --panel`, Rust == Python and batch == live on random portfolios, the no-allocation test and the fuzz target extended, the planted bugs.
 3. **Lots, minimum orders and ticks** (D8), with their hand cases and the replay matcher.
 4. **Live** (D13), after LUC-41: `live(universe=...)`, intents, expected fills, the Assembler's log replay with portfolios. Snapshots of the portfolio node with LUC-42 (0006 phase 4), or in this phase if that has landed.
