@@ -41,7 +41,8 @@ _TICK_PARAMS = {"imul", "t2p", "p2t"}
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
 # nodes, one per extra state variable; see `Body` and `IR.to_text`. Other ops
 # with several outputs are listed in MULTI_OUT and are followed by slots too.
-MULTI_OUT: dict[str, int] = {}  # op -> number of outputs (filled in by weir.orders)
+# op -> number of outputs, or a function of the node's params (filled in by weir.orders)
+MULTI_OUT: dict = {}
 ARITY = {
     "input": 0, "const": 0,
     "neg": 1, "abs": 1, "sign": 1, "log": 1, "exp": 1, "sqrt": 1, "not": 1, "isnan": 1, "pow": 1,
@@ -76,6 +77,10 @@ _STATE = {"lag": lambda p: p[0], "rsum": lambda p: p[0] + 6, "rmean": lambda p: 
 TIME_WINDOWS = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax"}
 # the portfolio broker (design 0015): a cross-lane node with per-lane outputs, run by the Python engine in phase 1
 PORTFOLIO_OP = "portfolio"
+# design 0016, phase 1: a broker with two exit slots ("reverse" with a market-on-close argument) has no IR text yet
+TWO_EXITS_NOT_YET = ("a reversing strategy with a market-on-close argument (`exit_on_close=` or sleeves) has two "
+                     "exit slots per bar, which the Rust engine and the IR support from phase 2 of design 0016; "
+                     "until then it runs from Python only (engine=\"python\" or \"auto\")")
 
 
 @dataclass(frozen=True)
@@ -105,7 +110,8 @@ class Node:
         the engines write all k in one step."""
         if self.op == "scan":
             return self.body.n_state
-        return MULTI_OUT.get(self.op, 1)
+        k = MULTI_OUT.get(self.op, 1)
+        return k(self.params) if callable(k) else k
 
 
 def _state_floats(nodes) -> int:
@@ -168,6 +174,8 @@ class IR:
         else:
             version = IR_VERSION if self.lanes else 5 if self.ticked else 4
             lines = [f"weir-ir {version}"]
+        if self.two_exits:
+            raise ValueError(TWO_EXITS_NOT_YET)
         return "\n".join(lines + self.node_lines()) + "\n"
 
     def node_lines(self) -> list:
@@ -213,6 +221,12 @@ class IR:
     def portfolio(self) -> bool:
         """Whether the program has a portfolio node (design 0015; the Python engine only, until phase 2)."""
         return any(n.op == PORTFOLIO_OP for n in self.walk())
+
+    @cached_property
+    def two_exits(self) -> bool:
+        """Whether the program has a broker with two exit slots (design 0016; the Python engine only, until
+        phase 2)."""
+        return any(n.op == "broker" and engine_py.broker_two_exits(n.params) for n in self.walk())
 
     @cached_property
     def ticked(self) -> bool:
@@ -399,6 +413,10 @@ def _engine(engine: str | None, ir: IR | None = None):
         if engine == "rust":
             raise ValueError("the Rust engine doesn't run portfolios yet (`@portfolio`, design 0015: phase 2); "
                              "use engine=\"python\" or \"auto\", which run it on the Python reference engine")
+        return None
+    if ir is not None and ir.two_exits:  # design 0016, phase 1: as portfolios above
+        if engine == "rust":
+            raise ValueError(f"the Rust engine doesn't run this strategy yet: {TWO_EXITS_NOT_YET}")
         return None
     if engine in (None, "auto", "rust"):
         from . import engine_rust
@@ -828,6 +846,10 @@ class Signal:
                 "W0501", f"`{self.name}` can't be saved: it is a portfolio (`@portfolio`)", None, "portfolio",
                 ["the Rust engine runs portfolios from phase 2 of design 0015 (IR 9); until then they run "
                  "from Python only"])])
+        if self.ir.two_exits:
+            raise WeirError([Diagnostic(
+                "W0501", f"`{self.name}` can't be saved: it reverses with a market-on-close argument", None,
+                "two exits per bar", [TWO_EXITS_NOT_YET])])
         diags, seen = [], set()
         for (fld, tz, src), loc in zip(self.ir.derived, self.ir.derived_locs or [None] * len(self.ir.derived)):
             # `session_open` / `session_close` read two fields (time of day and local date): name them once

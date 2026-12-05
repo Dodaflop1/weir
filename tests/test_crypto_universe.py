@@ -3,7 +3,8 @@
 No real data is needed. The tests check the study's plumbing: the liquidity
 gate, delisting closes, the BTC sleeve against the strategy run alone, the
 two engines against each other, the exposure arithmetic, the survivors-only
-universe, and the per-coin tables.
+universe, the per-coin tables, and the reversing originals as panel
+strategies (design 0016, §7).
 """
 
 import importlib.util
@@ -21,8 +22,6 @@ _spec = importlib.util.spec_from_file_location("crypto_universe_study", PATH)
 st = importlib.util.module_from_spec(_spec)
 sys.modules["crypto_universe_study"] = st
 _spec.loader.exec_module(st)
-
-from weir import WeirError  # noqa: E402
 
 
 def synth(N=12, D=500, seed=0, delist_every=4, illiquid=(), drift=0.0):
@@ -158,17 +157,59 @@ class Plumbing(unittest.TestCase):
         self.assertEqual(len(ctl["runs"]), 5)
         self.assertGreater(ctl["entries"], 0)
 
-    def test_reversing_originals_still_refused_with_sleeves(self):
-        # W0405: why UT Bot and EWO run long-only on the panel. When reversals with sleeves land, this test
-        # fails, and the study should switch to the published reversing versions.
-        from weir import Costs, Notional, Orders, Price, percent_of_equity, strategy, where
+    def test_reversing_originals_run_on_the_panel(self):
+        """Design 0016, §7: the published, reversing UT Bot and EWO/RSI run as panel strategies. With a
+        $10,000 sleeve and the published zero costs, each sleeve equals `originals_per_coin`'s run on its
+        coin bit for bit, equity included; only the trade list differs, where a position open at a
+        delisting becomes a closed `close` trade. One coin delists on a bar where it reverses: a bar with
+        two exits."""
+        from weir.orders import BROKER_OUTPUTS, Strategy
 
-        with self.assertRaises(WeirError) as e:
-            @strategy(size=percent_of_equity(100), costs=Costs(), capital=20_000.0, sleeves=2)
-            def reversing(open: Price, high: Price, low: Price, close: Price, quote_volume: Notional) -> Orders:
-                sig = st.ut_bot(high, low, close)
-                return Orders(entry=where(st.liquid(close, quote_volume), sig, 0.0), when_in_position="reverse")
-        self.assertIn("W0405", str(e.exception))
+        base = synth(N=6, D=300, seed=8)
+        for make in (st.ut_bot_original, st.ewo_original):
+            plain = make(0.0)
+            # cut a coin that trades to the end at a bar where it reverses: it delists there, mid-flip
+            name = next(n for n in st.instruments(base)[1:]
+                        if (base.xs(n, level="instrument").index[-1] == base.index.get_level_values(0)[-1])
+                        and (plain.backtest(base.xs(n, level="instrument")).bars["exit_reason"].iloc[:-1] == 4.0).any())
+            alone = plain.backtest(base.xs(name, level="instrument")).bars
+            cut = alone.index[np.flatnonzero(alone["exit_reason"].iloc[:-1].to_numpy() == 4.0)[-1]]
+            long = base[~((base.index.get_level_values("instrument") == name)
+                          & (base.index.get_level_values("date") > cut))]
+            n = n_of(long)
+            s = Strategy(plain.fn, f"{plain.name}_panel", size=plain.size, costs=plain.costs,
+                         capital=st.SLEEVE * n, sleeves=n)
+            with self.subTest(plain.name):
+                self.assertTrue(s.ir.two_exits)
+                res = s.backtest(long)
+                # the account is the sum of the sleeves
+                eq = res.bars["equity"].unstack("instrument").ffill().fillna(st.SLEEVE)
+                np.testing.assert_allclose(res.equity.to_numpy(), eq.sum(axis=1).to_numpy(), rtol=1e-12)
+                # a reversal on the delisting bar: reverse, entry, close
+                last = res[name].bars.iloc[-1]
+                self.assertEqual((last["exit_reason"], last["exit2_reason"], last["position"]), (4.0, 5.0, 0.0))
+                self.assertGreaterEqual(int(res.bars["exit2_price"].notna().sum()), 1)
+                per_coin = st.originals_per_coin(make, long)
+                for coin in res.instruments:
+                    mine, other = res[coin], plain.backtest(long.xs(coin, level="instrument"))
+                    cols = list(BROKER_OUTPUTS)
+                    a, b = mine.bars[cols].to_numpy(), other.bars[cols].to_numpy()
+                    gone = bool(len(a)) and coin != st.BTC and long.xs(coin, level="instrument").index[-1] \
+                        < long.index.get_level_values(0)[-1]
+                    keep = len(a) - int(gone)
+                    self.assertTrue(np.array_equal(a[:keep], b[:keep], equal_nan=True), coin)
+                    self.assertTrue(np.array_equal(mine.equity.to_numpy(), other.equity.to_numpy(), equal_nan=True),
+                                    coin)
+                    eq_ = mine.equity.dropna()
+                    if len(eq_):
+                        self.assertEqual((eq_.iloc[-1] / st.SLEEVE - 1) * 100, per_coin.loc[coin, "ret"], coin)
+                    want = other.trades
+                    if gone and other.open_trade is not None:  # the per-coin run's open trade, closed at the close
+                        self.assertEqual(mine.trades.iloc[-1]["reason"], "close", coin)
+                        self.assertIsNone(mine.open_trade)
+                        pd.testing.assert_frame_equal(mine.trades.iloc[:-1].reset_index(drop=True), want)
+                    else:
+                        pd.testing.assert_frame_equal(mine.trades, want)
 
     def test_reversing_original_runs_one_coin_at_a_time(self):
         long = synth(N=4, D=300, seed=7)
