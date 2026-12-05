@@ -1,28 +1,28 @@
 # Design: higher timeframes inside a signal (LUC-59)
 
-Status: **proposed**, for the owner to approve or change. Nothing here is built. A throwaway prototype (§9, not committed) checked the closing rule against pandas and measured the bias on real data.
+Status: **proposed**, for the owner to approve or change. Nothing here is built. The owner's answers to three questions are folded in: every market is covered (24/7 crypto, stocks on exchange hours, futures and FX on near-24-hour sessions), a 24/7 market's daily bar closes at 00:00 UTC, and the developing bar is a separate, explicitly named operator. A throwaway prototype (§9, not committed) checked the closing rule against pandas on crypto, New York days and futures-style sessions, and measured the bias on real data.
 
 ## 1. Problem
 
-Many strategies mix timeframes: a 15-minute entry filtered by the daily trend, a weekly volatility estimate sizing an hourly signal, the previous day's high as a breakout level. Mixing timeframes is also the classic way a backtest cheats, in two ways:
+Many strategies mix timeframes: a 15-minute entry filtered by the daily trend, a weekly volatility estimate sizing an hourly signal, the previous session's high as a breakout level. Mixing timeframes is also the classic way a backtest cheats, in two ways:
 
 - **A higher bar is used before it has closed.** In pandas, `df.close.resample("1D").last()` labels each day by its start, 00:00. Reindexed onto 15-minute rows and forward-filled, day D's close then appears on the 00:00 row of day D, a whole day before it is known. Charting platforms have the live twin of this bug: a higher-timeframe request returns completed bars on historical bars and the developing bar on real-time bars, so the chart "repaints" and the backtest never matches live.
-- **Labels are read as availability.** A daily bar labelled 00:00 holds the whole day. Treating the label as the moment the value is known is the same bug at the join.
+- **Labels are read as availability.** A daily bar labelled 00:00 holds the whole day. Treating the label as the moment the value is known is the same bug at the join. On exchange data the label is often worse: a futures session labelled Monday opened on Sunday evening.
 
 Weir can't express either safely today:
 
 - **No case study mixes timeframes.** The crypto studies run on daily klines throughout. The TradingView study runs ATR Trend and UT Bot on 15-minute BTC with no daily feature. TASC uses clock rules (`session_open`, `weekday`), not daily values.
-- **Yesterday's close can be built by hand** (`ffill(where(local_date(t) != lag(local_date(t), 1), lag(close, 1), NAN))`), but anything with state on the daily series can't. `rolling_mean` over that column counts 15-minute rows, so `rolling_mean(…, 20 * 96)` is a time-weighted average, not a 20-day SMA, and it breaks on gaps, DST days and exchange hours.
+- **Yesterday's close can be built by hand** (`ffill(where(local_date(t) != lag(local_date(t), 1), lag(close, 1), NAN))`), but anything with state on the daily series can't. `rolling_mean` over that column counts 15-minute rows, so `rolling_mean(…, 20 * 96)` is a time-weighted average, not a 20-day SMA, and it breaks on gaps, DST days, holidays and exchange hours.
 - **The usual workaround is a column precomputed in pandas** and passed as an input, which is exactly where the 00:00 bug lives, outside every check Weir has.
 
-**Goal:** a way to write higher-timeframe values inside a signal so that the mistake can't be written: a daily value becomes visible only once its bar has closed, on the same tick in the backtest as in live. Every guarantee holds and is tested: **backtest == live bit for bit**, **Rust == Python**, **no lookahead**, **no allocation or panic on the tick path** (0006 D6), and **old saved programs keep their exact outputs** (0006 D2).
+**Goal:** a way to write higher-timeframe values inside a signal so that the mistake can't be written, in every market: 24/7 crypto, stocks with exchange hours (sessions, holidays, half days, overnight gaps), and futures and FX (near-24-hour sessions with a daily break and a weekly close). A higher bar becomes visible only once it has closed, on the same tick in the backtest as in live. Every guarantee holds and is tested: **backtest == live bit for bit**, **Rust == Python**, **no lookahead**, **no allocation or panic on the tick path** (0006 D6), and **old saved programs keep their exact outputs** (0006 D2).
 
 ### 1.1 Conventions this builds on
 
 - **A row's timestamp is its bar's start** (0003): integer µs in an `f64`. Binance klines and Yahoo's intraday bars are labelled this way. `session_close(t, "16:00", tz, bar="1h")` already relies on it: a bar ends at `t + bar`.
 - **A row's outputs are computed at its bar's close**, at `t + bar`, from that row and earlier ones. Orders decided then fill at the next bar's open (0014 §4), and market-on-close exits may read only the clock, the open and earlier bars (W0106).
 - **Sessions come from the clock, never from the next row** (0003 D4, W0105). This design applies the same rule to higher bars.
-- **Calendar logic is computed in Python** (0003 D3) and fed to the engines as hidden inputs. The engines stay timezone-free.
+- **The engines stay timezone-free** (0003 D3, 0006 D3). Time zones and calendars are resolved in Python.
 - **A panel lane steps only on its own rows** (0004 D2). Higher timeframes reuse that idea: a node steps only on the rows where its clock ticks.
 
 ## 2. Decisions to approve
@@ -31,63 +31,75 @@ The recommended option is first.
 
 | # | Question | Recommendation | Alternative, and why not |
 |---|---|---|---|
-| D1 | The model | **An operator that aggregates the base stream inside the program.** `day = timeframe("1D", bar="15min")` declares a timeframe. `day.last(close)`, `day.max(high)`, `day.first(open)`, `day.sum(volume)` return the last completed day's value, held on every base row until the next day completes. A new kernel steps once per base row with fixed-size state (an accumulator and the last completed value), so the tick path doesn't allocate. Live needs nothing new: the same bars go into `update`. The IR gains one op family and a gate (D9). | (a) **A second input stream at its own timeframe, joined as-of.** Live then needs two feeds and a rule for when the daily bar for D counts as arrived relative to the 15-minute bars of D+1: an Assembler-style completeness problem (0004 D6) whose answer depends on arrival times, which the engine never sees. The backtest needs the daily file's label convention, which is the bug itself. It also needs a second clock in the IR, the FFI and `live.log`. (b) **Both:** the joined stream is useful when the higher bar isn't an aggregate of the base bars (an official settlement price, a closing auction, a fundamentals series), but that is a different feature, "inputs at their own times", with its own design (§10). |
-| D2 | Buckets and labels | **A base bar belongs to the bucket that contains its start. A bucket is labelled by its start, and `[start, end)` is closed on the left,** as pandas' `resample(label="left", closed="left")`. Fixed periods that divide a day (`"15min"`, `"1h"`, `"4h"`), `"1D"` and `"1W"` are aligned to UTC midnight (weeks start on Monday) and need no calendar. With `tz=`, buckets follow local wall-clock time: local days, weeks and `"month"`, and local hours. `"session"` with `session=("09:30", "16:00")` gives one bucket per local date, holding only the bars that start inside the session. The label is never the moment the value is known: that is D3. | (a) **Close labels** (`label="right"`): the day's bar would carry D+1 00:00, which reads like "known at midnight". That is right for a 24/7 market and wrong for a session, so no single label can answer "when is it known". D3 answers that directly. (b) **Time zones in the engine:** reverses 0003 D3. |
-| D3 | When a higher bar counts as closed | **On the first base row whose end reaches the bucket's end: `t + bar >= end`.** With no gaps this is the bucket's last base bar, so the daily value is in the outputs of the 23:45 bar, computed at 00:00, and an order decided then fills at the 00:00 open. Live knows it from the bar's own timestamp, without waiting for the next row, as `session_close` does. If that bar is missing (a gap, an early close, a halt), the same inequality holds on the next row that arrives, and the bucket closes there, before that row is added to the new bucket. One rule covers both cases. `bar=` is required, because the bar length is a property of the data that neither the program nor live can infer without reading ahead. | (a) **On the first base bar after the bucket:** always one bar late. In the prototype this was 0.13% of rows (all at 23:45) and a Sharpe of +0.72 against +0.81, and the order fills a bar later than it could. (b) **On a clock time, by a timer:** the engine is driven by ticks. A timer `update` with no data would make outputs depend on when the timer fired, which the backtest can't replay. (c) **Inferring `bar` from the data:** the median spacing of a whole file is a full-sample statistic (W0102's family), and live doesn't have it at the first tick. |
-| D4 | The first partial bucket, gaps, NaN | **The first bucket counts only if the stream's first row starts exactly at the bucket's start; otherwise it is dropped,** because a day seen from 13:00 has the wrong high. Live, `warmup` and a restored snapshot see the same first row, so they agree. **A bucket with no rows doesn't exist:** a weekend or an outage makes no daily bar, and a 20-day SMA counts 20 days that have bars, like a lane counting its own rows (0004 D2). **NaN values are skipped** as pandas does (`first`/`last` are the first/last non-NaN, `max`/`min`/`sum` ignore NaN); a bucket with rows but no non-NaN value closes with NaN. `sum` of nothing is NaN, not 0 (pandas' `min_count=1`). | (a) **Always drop the first bucket:** loses the first day of every aligned file for no benefit. (b) **Emit missing buckets as NaN:** a 20-day SMA would turn NaN for 20 days after every weekend on exchange data. (c) **`sum` of nothing = 0** (pandas' default): turns a missing day into a day of zero volume. |
-| D5 | What the signal sees | **Completed bars only, by default and always the same way in backtest and live.** A developing bar is exposed only through a separate, explicitly named accessor, `day.partial.max(high)` ("today's high so far, including this bar"). It is a different op, never a mode that switches with the schedule, and it is causal by construction: each row's value is computed from rows up to it, so the causality test covers it. The compiler won't let a partial value feed a stateful op on the higher clock (W0213, D6), where "today's partial value" and "today's bar" would be confused. | (a) **No partial bars at all:** "today's open" and "today's high so far" are common, legitimate features (opening-range and breakout rules), and users would rebuild them with `scan` and `local_date`. (b) **Partial bars live, completed bars in backtests** (what repainting charts do): the bug this design exists to prevent. |
-| D6 | Composition: indicators on a higher timeframe | **Every value has a clock, inferred.** `day.last(close)` ticks once per completed day. A stateful op (`lag`, `rolling_*`, `ema`, `scan`, `bars_since`, time windows) whose inputs all tick on `day` steps only when `day` ticks, so `rolling_mean(day.last(close), 20)` is a 20-day SMA and `lag(day.last(close), 1)` is the day before yesterday's close. Between ticks its value is held. Stateless ops keep their inputs' common clock. Combining clocks (`close > sma20`) gives the base clock, reading the held value. `on=` overrides the inference: `rolling_mean(x, 20, on=day)`, `on="bar"`. A stateful op whose inputs mix a timeframe with other clocks and has no `on=` is a compile error (**W0211**), because "20 of what?" has no safe default. | (a) **Everything steps on the base clock, with `day.rolling_mean(x, 20)` methods for daily indicators:** every indicator would need a second spelling, `scan` couldn't be used on daily values, and a plain `rolling_mean(day.last(close), 20)` would silently be a 20-row mean of a held value. (b) **No inference, `on=` always required:** safe but noisy, and the inferred clock is what users mean in every example we found. |
-| D7 | Panels and `cs_*` | **Each lane has its own higher-timeframe state and steps on its own rows** (0004 D2). Bucket boundaries are absolute, so lanes present on the closing row close together. A lane missing that row closes at its next row (D3). `cs_*` ops run on the base clock over the held values. **`day.fresh`** is true where a lane's latest completed bucket is the latest one that has ended by the row's end, so `cs_rank(day.last(mom), among=day.fresh)` never ranks yesterday against the day before. | Close a lane's bucket on another lane's row: a lane's values would depend on other instruments' clocks, which 0004 D2 rejected for the same reason. |
-| D8 | Strategies and brokers | **Nothing changes: orders still fill on the base timeframe.** A daily filter computed on the 23:45 bar gates an order that fills at the 00:00 open. `exit_on_close=` that reads a daily value is checked by W0106 as today: on the closing row `day.last(close)` depends on that row's close, so it is refused there, which is correct. A portfolio (0015) rebalances daily with `rebalance=day.closed`. | A broker on the higher timeframe: no use case needs fills on daily bars inside a 15-minute strategy, and it would be a second fill model. |
-| D9 | IR and compatibility | **A new IR version, the next free one at merge: 11 if 0015's IR 9 (`portfolio`) and 0016's reserved IR 10 land first.** It is cumulative. It adds one op, `tf`, and one node modifier, `on <node>` (a gated stateful node). A program is written at this version only if it uses a timeframe; every other program keeps its version, text, fingerprint and outputs. No existing op changes. **UTC timeframes need no calendar and save for Rust.** That covers 24/7 crypto and every fixed period. Timeframes with `tz=` or `session=` read hidden calendar inputs (`derived` lines), which `save()` refuses with W0501 until calendar fields run in Rust (0006 D3, phase 6), as for `weekday(t, tz)` today. | (a) **No version bump** (an older engine refuses the unknown op anyway): the error would be a parse error naming `tf`, not 0006 D2's "upgrade" message. (b) **Bucket boundaries computed in Rust for every calendar:** a timezone database in the engine, which 0003 D3 and 0006 D3 rejected. |
-| D10 | Snapshots and the tick path | **All state is fixed-size:** the current bucket's start and end, the accumulator and its Neumaier compensation (for `sum`), a count, the first-bucket flag, and the last completed value with its start and end. A gated node's held output is part of its state, so 0006's snapshots (LUC-42) write it. The gate is one comparison per row. No allocation, no panic: `fmod` and comparisons on exact integers in `f64`. | Keep a history of completed bars (a ring of daily values) to serve any later indicator: needs a capacity, and the gated stateful ops already hold exactly the history each indicator needs. |
-| D11 | Validation | **A daily trend filter on the TradingView study's 15-minute BTC data**, correct against the naive pandas join, in the study's report and as a test on synthetic data (§7). The prototype's numbers: the naive version has a Sharpe of +4.59 and +8,635% over three years; the correct one +0.81 and +90%, below buy-and-hold (+1.43). | A synthetic-only example: it shows the mechanism but not how big the bias is on data people trade. |
+| D1 | The model | **An operator that aggregates the base stream inside the program.** `day = timeframe("1D", bar="15min")` declares a timeframe. `day.last(close)`, `day.max(high)`, `day.first(open)`, `day.sum(volume)` return the last completed day's value, held on every base row until the next day completes. A new kernel steps once per base row with fixed-size state (an accumulator and the last completed value), so the tick path doesn't allocate. Live needs nothing new: the same bars go into `update`. The IR gains one op family and a gate (D10). | (a) **A second input stream at its own timeframe, joined as-of.** Live then needs two feeds and a rule for when the daily bar for D counts as arrived relative to the 15-minute bars of D+1: an Assembler-style completeness problem (0004 D6) whose answer depends on arrival times, which the engine never sees. The backtest needs the daily file's label convention, which is the bug itself. It also needs a second clock in the IR, the FFI and `live.log`. (b) **Both:** the joined stream is useful when the higher bar isn't an aggregate of the base bars (an official settlement price, a closing auction, a fundamentals series), but that is a different feature, "inputs at their own times", with its own design (§10). |
+| D2 | Buckets and labels | **A base bar belongs to the bucket that contains its start. A bucket is `[start, end)`, closed on the left,** as pandas' `resample(label="left", closed="left")`. Its label is its `start` instant, and for a calendar its **trading date** (`day.date`) too, which for futures and FX is the date the session ends, as the exchanges label it. Neither is the moment the value is known: that is D4. Bars outside every bucket (a daily break, a weekend, a holiday, pre-market hours when only regular hours are wanted) belong to no bar, but they still move the clock. | (a) **Close labels** (`label="right"`): the day's bar would carry D+1 00:00, which reads like "known at midnight". That is right for a 24/7 market and wrong for a session that ends at 16:00, so no single label can answer "when is it known". D4 answers that directly. (b) **Calendar-date labels for futures** (Sunday's evening session labelled Sunday): differs from the exchange's trade date, which the settlement data and every futures vendor use. |
+| D3 | Markets and calendars | **Every timeframe has a calendar, which defines its buckets.** The default is **`"24/7"` in UTC**: days close at **00:00 UTC** (Binance's daily candle and the case-study data), weeks on Monday 00:00 UTC. Fixed periods and UTC days and weeks are computed in the engine (`fmod`), so they need no calendar data. Any other calendar is a `Calendar` object in Python, with a time zone, regular sessions per weekday (which may cross midnight, with breaks), holidays, early closes and late opens. Weir ships `"24/7"` (any `tz=`) and **`"FX"`** (Sunday 17:00 to Friday 17:00 New York time, rolling at 17:00). Exchange calendars come from the optional `exchange_calendars` package through an adapter: `"XNYS"` for NYSE (09:30–16:00, holidays, 13:00 half days), `"CMES"` for CME Globex (17:00 to 16:00 Chicago time, trade date = the day the session ends), and so on. `Calendar.session(tz, "09:30", "16:00")` is a quick one without holidays. **A calendar compiles into a table of bucket bounds in UTC µs** over a stated date range, stored in the program. Both engines look rows up in the same table, so they stay timezone-free and agree bit for bit, and Rust can run stocks and futures. | (a) **Hidden calendar inputs computed per row by `clock.py`** (how `weekday(t, tz)` works today): Rust would refuse every non-UTC timeframe (W0501, 0006 D3), so stocks, futures and FX couldn't run from Rust. (b) **A timezone and holiday database in the engine:** reverses 0003 D3, and holiday rules change every year. (c) **Weir maintains its own holiday tables:** a maintenance burden `exchange_calendars` already carries for about 50 exchanges, and the core package stays dependency-free (`pip install weir-signals[calendars]`). (d) **Sessions without holidays only** (the earlier draft): a half day then closes on the next morning's first bar, and a week with a Friday holiday closes on Sunday evening. Correct, but late, and the owner wants exchange calendars. |
+| D4 | When a higher bar counts as closed | **On the first base row whose end reaches the bucket's end: `t + bar >= end`.** With no gaps this is the bucket's last base bar. A UTC daily value is in the outputs of the 23:45 bar, computed at 00:00, so an order decided then fills at the 00:00 open. An NYSE half day closes on the bar ending at 13:00, because the calendar says the session ends then. A CME day closes on the bar ending at 16:00 Chicago time, and its week on Friday's. Live knows it from the bar's own timestamp and the calendar, without waiting for the next row, as `session_close` does. If that bar is missing (a gap, a halt, an unscheduled early close), the same inequality holds on the next row that arrives, and the bucket closes there, before that row is added to the new bucket. One rule covers both cases. `bar=` is required, because the bar length is a property of the data that neither the program nor live can infer without reading ahead. | (a) **On the first base bar after the bucket:** always one bar late, and for a session it is the next morning. On 24/7 data in the prototype this was 0.13% of rows (all at 23:45) and a Sharpe of +0.72 against +0.81. (b) **On a clock time, by a timer:** the engine is driven by ticks. A timer `update` with no data would make outputs depend on when the timer fired, which the backtest can't replay. (c) **Inferring `bar` from the data:** the median spacing of a whole file is a full-sample statistic (W0102's family), and live doesn't have it at the first tick. |
+| D5 | The first partial bucket, gaps, NaN | **The first bucket counts only if the stream's first row starts exactly at the bucket's start; otherwise it is dropped,** because a day seen from 13:00 has the wrong high. Live, `warmup` and a restored snapshot see the same first row, so they agree. **A bucket with no rows makes no bar:** a holiday the calendar doesn't know, or an outage, simply has no daily bar, and a 20-day SMA counts 20 days that have bars, like a lane counting its own rows (0004 D2). **NaN values are skipped** as pandas does (`first`/`last` are the first/last non-NaN, `max`/`min`/`sum` ignore NaN); a bucket with rows but no non-NaN value closes with NaN. `sum` of nothing is NaN, not 0 (pandas' `min_count=1`). | (a) **Always drop the first bucket:** loses the first day of every aligned file for no benefit. (b) **Emit missing buckets as NaN:** a 20-day SMA would turn NaN for 20 days after every outage. (c) **`sum` of nothing = 0** (pandas' default): turns a missing day into a day of zero volume. |
+| D6 | What the signal sees: completed bars, and "so far" | **Completed bars only, by default, the same way in backtest and live.** The developing bar has its own, explicitly named operator: **`day.so_far`**, with the same accessors (`day.so_far.max(high)` is "today's high so far, including this bar"). It is a separate op with its own IR mode, never a switch that depends on the schedule, so it is identical in backtest and live, and causal by construction: each row's value is computed from rows up to it. It is marked wherever it can be confused with a completed bar: `explain()` prints `so_far[1D]`, it runs on the base clock, and the compiler refuses it where a completed bar is meant, as the input of a stateful op on the higher clock (**W0213**). Its value is NaN in the partial first bucket and outside every bucket. On a row that closes the bucket it equals the completed value. | (a) **No developing bars at all:** "today's open" and "today's high so far" are common, legitimate features (opening ranges, breakouts, the gap from yesterday's close), and users would rebuild them with `scan` and `local_date`. (b) **A `developing=True` flag on the normal accessors:** one keyword away from the completed bar, which makes the mix-up easy to write and hard to see in review. (c) **Developing bars live, completed bars in backtests** (what repainting charts do): the bug this design exists to prevent. |
+| D7 | Composition: indicators on a higher timeframe | **Every value has a clock, inferred.** `day.last(close)` ticks once per completed day. A stateful op (`lag`, `rolling_*`, `ema`, `scan`, `bars_since`, time windows) whose inputs all tick on `day` steps only when `day` ticks, so `rolling_mean(day.last(close), 20)` is a 20-day SMA and `lag(day.last(close), 1)` is the day before yesterday's close. Between ticks its value is held. Stateless ops keep their inputs' common clock. Combining clocks (`close > sma20`) gives the base clock, reading the held value. `on=` overrides the inference: `rolling_mean(x, 20, on=day)`, `on="bar"`. A stateful op whose inputs mix a timeframe with other clocks and has no `on=` is a compile error (**W0211**), because "20 of what?" has no safe default. | (a) **Everything steps on the base clock, with `day.rolling_mean(x, 20)` methods for daily indicators:** every indicator would need a second spelling, `scan` couldn't be used on daily values, and a plain `rolling_mean(day.last(close), 20)` would silently be a 20-row mean of a held value. (b) **No inference, `on=` always required:** safe but noisy, and the inferred clock is what users mean in every example we found. |
+| D8 | Panels and `cs_*` | **Each lane has its own higher-timeframe state and steps on its own rows** (0004 D2). Bucket bounds are absolute, so lanes present on the closing row close together. A lane missing that row closes at its next row (D4). `cs_*` ops run on the base clock over the held values. **`day.fresh`** is true where a lane's latest completed bucket is the latest one that has ended by the row's end, so `cs_rank(day.last(mom), among=day.fresh)` never ranks yesterday against the day before. A panel shares one calendar per timeframe; instruments on different exchanges each need their own timeframe. | Close a lane's bucket on another lane's row: a lane's values would depend on other instruments' clocks, which 0004 D2 rejected for the same reason. |
+| D9 | Strategies and brokers | **Nothing changes: orders still fill on the base timeframe.** A daily filter computed on the 23:45 bar gates an order that fills at the 00:00 open. On a stock, one computed on the 15:00–16:00 bar gates an order that fills at the next session's open. `exit_on_close=` that reads a daily value is checked by W0106 as today: on the closing row `day.last(close)` depends on that row's close, so it is refused there, which is correct. A portfolio (0015) rebalances daily with `rebalance=day.closed`. | A broker on the higher timeframe: no use case needs fills on daily bars inside a 15-minute strategy, and it would be a second fill model. |
+| D10 | IR and compatibility | **A new IR version, the next free one at merge: 11 if 0015's IR 9 (`portfolio`) and 0016's reserved IR 10 land first.** It is cumulative. It adds one op, `tf`, one node modifier, `on <node>` (a gated stateful node), and `calendar` tables (D3). A program is written at this version only if it uses a timeframe; every other program keeps its version, text, fingerprint and outputs. No existing op changes. **Every timeframe saves for Rust**, because calendars arrive as tables, not as derived inputs. The table is part of the fingerprint, so a program with a revised calendar is a different program. A row outside the table's date range is an error in both engines (a backtest raises naming the row; live returns a `TickError` before touching state), never a silent fallback. | (a) **No version bump** (an older engine refuses the unknown op anyway): the error would be a parse error naming `tf`, not 0006 D2's "upgrade" message. (b) **Calendar rules in the IR** (weekly session times plus exceptions) instead of tables: smaller files, but the engine would have to expand local times into instants, which needs the timezone database D3 keeps out. |
+| D11 | Snapshots and the tick path | **All state is fixed-size:** the current bucket's start and end, the table cursor, the accumulator and its Neumaier compensation (for `sum`), a count, the first-bucket flag, and the last completed value with its bounds and date. A gated node's held output is part of its state, so 0006's snapshots (LUC-42) write it. The table is part of the program, not the state, and it is built at load time. The tick path finds a row's bucket with a cursor that only moves forward (amortised O(1)); the first row of a stream uses a binary search. The gate is one comparison per row. No allocation, no panic: `fmod`, comparisons on exact integers in `f64`, and bounds-checked indexing. | Keep a history of completed bars (a ring of daily values) to serve any later indicator: needs a capacity, and the gated stateful ops already hold exactly the history each indicator needs. |
+| D12 | Validation | **A daily trend filter in every market family:** on the TradingView study's 15-minute BTC (24/7), its SPY 1-hour data (NYSE) and its NQ 1-hour data (CME). Each is compared against the naive pandas join, in the study's report and as a test on synthetic data (§7). The prototype's BTC numbers: the naive version has a Sharpe of +4.59 and +8,635% over three years; the correct one +0.81 and +90%, below buy-and-hold (+1.43). | Crypto only: it shows the size of the bias but never exercises holidays, half days or sessions crossing midnight, where the label and close times differ most. |
 
 ## 3. Semantics
 
 ### 3.1 Declaring a timeframe
 
 ```python
-timeframe(spec, *, bar, tz="UTC", session=None, t=None)
+timeframe(spec, *, bar, calendar="24/7", tz="UTC", hours="regular", t=None)
 ```
 
-- **`spec`**: a duration that divides a day evenly (`"1min"` to `"12h"`), `"1D"`, `"1W"`, `"month"`, or `"session"`. Multi-day durations (`"3D"`) are refused in v1 (**W0212**): they need an origin that pandas, exchanges and charting tools all choose differently.
-- **`bar`**: the base bar length, as in `session_close`. The spec must be longer than `bar`, and a fixed spec must be a whole multiple of it (W0212). `bar` is a declaration about the data. A row whose bar straddles a bucket boundary (`t < end < t + bar`, e.g. 1-hour bars on a half-hour time zone) belongs to the bucket of its start and closes it. Backtests warn about such rows once (**W0908**, runtime).
-- **`tz`**: `"UTC"` is engine-only (no calendar input). Any other zone uses local wall-clock buckets from `clock.py`.
-- **`session=("09:30", "16:00")`** with `"session"`: rows whose local start time is outside `[open, close)` belong to no bucket. They still advance the clock: a post-market row past 16:00 closes the day's session.
+- **`spec`**: a duration that divides a day evenly (`"1min"` to `"12h"`), `"1D"`, `"1W"` or `"month"`. Multi-day durations (`"3D"`) are refused in v1 (**W0212**): they need an origin that pandas, exchanges and charting tools all choose differently.
+- **`bar`**: the base bar length, as in `session_close`. The spec must be longer than `bar`, and on `"24/7"` a fixed spec must be a whole multiple of it (W0212). `bar` is a declaration about the data. A row whose bar straddles a bucket boundary (`t < end < t + bar`, e.g. 1-hour bars on a half-hour time zone, or hourly bars at :00 on a 09:30 session) belongs to the bucket of its start and closes it. Backtests warn about such rows once (**W0908**, runtime).
+- **`calendar`**: `"24/7"` (the default), `"FX"`, an exchange code resolved through `exchange_calendars` (`"XNYS"`, `"CMES"`, `"XLON"`, …), or a `Calendar` object. **`tz`** applies to `"24/7"` only, e.g. days at New York midnight. Exchange calendars carry their own zone.
+- **`hours`**: `"regular"` (the default) or `"extended"`, for calendars that define both. Bars outside the chosen hours belong to no bucket.
 - **`t`**: the signal's `Time` input, optional when it has exactly one (W0207's rule, as for time windows).
+- **The table's range** is the calendar's own (an `exchange_calendars` calendar has a start and an end), or `Calendar(..., start=, end=)`. Live past the end needs a program saved with a newer calendar (D10).
 - Two `timeframe` calls with equal arguments are the same clock.
 
 ### 3.2 Buckets exactly
 
-| Spec | Bucket of a row starting at *t* | Start, end |
+| Calendar and spec | Buckets | Where computed |
 |---|---|---|
-| fixed *p*, UTC | `start = t − r`, with `r = fmod(t − origin, p)`, plus *p* if `r < 0` (times before 1970) | `[start, start + p)` |
-| `"1D"`, UTC | as fixed, *p* = 1 day, origin 0 | UTC midnight to midnight |
-| `"1W"`, UTC | as fixed, *p* = 7 days, origin 1970-01-05 (a Monday) | Monday 00:00 UTC to the next |
-| fixed *p*, `tz` | the local wall-clock key `(local date, floor(time of day / p))` | the first and last instants with that key |
-| `"1D"` / `"1W"` / `"month"`, `tz` | the local date / ISO week / month | local midnight to local midnight |
-| `"session"`, `tz` | the local date, if the local start time is in `[open, close)` | open to close on that date |
+| `"24/7"` UTC, fixed *p* | `[t − r, t − r + p)`, with `r = fmod(t, p)`, plus *p* if `r < 0` (times before 1970) | engine |
+| `"24/7"` UTC, `"1D"` | 00:00 to 00:00 UTC (Binance's daily candle) | engine |
+| `"24/7"` UTC, `"1W"` | Monday 00:00 UTC to the next (origin 1970-01-05, a Monday) | engine |
+| `"24/7"` with `tz`, `"month"` | local wall-clock buckets: local hours, days, ISO weeks, months | table |
+| exchange or FX, `"1D"` | one bucket per session: `[open, close)` from the calendar, with its trading date. A session with a break is one bucket, and its break has no rows | table |
+| exchange or FX, fixed *p* | sub-buckets of each session aligned to the open (09:30, 10:30, …), the last one cut at the close (15:30–16:00, or 12:30–13:00 on a half day) | table |
+| exchange or FX, `"1W"` / `"month"` | the sessions whose trading dates fall in one ISO week / month: from the first session's open to the last session's close | table |
 
-- **Exactness.** Every timestamp, origin and period is a whole number of µs below 2^53, so `t − origin`, `fmod` (exact in IEEE 754) and the comparisons are exact and identical in both engines. A division (`floor(t / p)`) is not used: it can round across a boundary.
-- **DST.** Local days are 23, 24 or 25 hours long. A local 4-hour bucket that contains the repeated hour is 5 hours long, and one that contains the skipped hour is 3 hours long. A local 1-hour bucket for the skipped hour doesn't exist. A session time that doesn't exist on a date (02:30 on a spring-forward day) is the first instant after the gap, as `zoneinfo` resolves it (`fold=0`). The prototype checked New York days across both 2024 transitions.
-- **Calendar inputs.** For a `tz` or session timeframe, `clock.py` computes two hidden inputs per row, the bucket's `start` and `end` in µs (NaN for a row outside the session), in the one function that serves backtests and live (0003 D3). `explain()` lists them, e.g. `input tf_end(1D, America/New_York, t)`.
-- **No exchange calendar.** A holiday has no rows and so no bucket. An early close has no row reaching 16:00, so the session closes on the next row (D3): the day's bar is right but becomes visible one row later. Exchange calendars are §10.
+Examples:
+
+- **NYSE:** `"1D"` is 09:30 to 16:00 New York time, or 09:30 to 13:00 on a half day. A holiday has no bucket, and 16:00 to 09:30 has no rows in regular hours. With `hours="extended"`, the calendar's pre- and post-market are inside.
+- **CME Globex:** the trading date Monday is Sunday 17:00 to Monday 16:00 Chicago time, and 16:00 to 17:00 is the daily break. The week runs from Sunday 17:00 to Friday 16:00 (Thursday's close if Friday is a holiday). A holiday session that the exchange folds into the next trading date is one bucket, because that is what the calendar says.
+- **FX:** a day is 17:00 to 17:00 New York time, labelled by the date it ends. The week runs from Sunday 17:00 to Friday 17:00.
+- **Crypto:** 00:00 to 00:00 UTC; with `tz="America/New_York"`, New York midnight to midnight (23-, 24- or 25-hour days).
+
+Details:
+
+- **Exactness.** Every timestamp, period and table entry is a whole number of µs below 2^53, so `fmod` (exact in IEEE 754), the subtraction and the comparisons are exact and identical in both engines. A division (`floor(t / p)`) is not used: it can round across a boundary.
+- **DST** is resolved when the table is built, with `zoneinfo` (0003 D3). Local days are 23, 24 or 25 hours long. A local 4-hour bucket that contains the repeated hour is 5 hours long, and one that contains the skipped hour is 3 hours long. A local 1-hour bucket for the skipped hour doesn't exist. A session time that doesn't exist on a date is the first instant after the gap (`fold=0`).
+- **Calendars are data, and revisions matter.** A table built today includes unscheduled closures announced after the fact (a storm, a national day of mourning). Where the market simply didn't trade, nothing changes: there are no rows. An unscheduled early close is different. Live closes that day on the next morning's first bar (D4's fallback), but a backtest with the revised table closes it on the halt's last bar. That is a small piece of hindsight. It is documented, and `backtest(live.log)` always uses the program that ran live, whose fingerprint includes its table, so replays stay exact.
+- **Vendor daily bars differ.** A session's `last(close)` is the last base bar's close, not the exchange's official close or settlement price. Those are "inputs at their own times" (§10).
 
 ### 3.3 One base row, exactly
 
 For each `tf` node, on each row *t* (in both schedules):
 
-1. **Bucket.** Compute `(start, end)` for *t* (§3.2). On the stream's first row, set `partial_first = (t != start)`.
+1. **Bucket.** Find the bucket containing *t*: by `fmod`, or by moving the table cursor forward past buckets with `end <= t`. A row in no bucket (a break, a weekend, out of hours) has none. On the stream's first row, set `partial_first = (t != start)`.
 2. **Finish a bucket whose last bar never came.** If a bucket is open and `t >= its end`, finish it (step 5) before anything else, so the new row doesn't count in it.
-3. **Open.** If no bucket is open, open `(start, end)` with an empty accumulator. Rows outside a session skip steps 3 and 4.
-4. **Accumulate** the row's value, skipping NaN (D4).
-5. **The clock rule.** If `t + bar >= end`, finish the bucket. **Finish:** unless it is the partial first bucket, the completed value becomes the accumulator (NaN if it holds nothing), with its `start` and `end`; then close the bucket.
-6. **Output** the completed value (NaN before the first). A partial accessor outputs the open bucket's accumulator instead (NaN if no bucket is open).
+3. **Open.** If no bucket is open and the row has one, open it with an empty accumulator. Rows in no bucket skip steps 3 and 4.
+4. **Accumulate** the row's value, skipping NaN (D5).
+5. **The clock rule.** If a bucket is open and `t + bar >= its end`, finish it. **Finish:** unless it is the partial first bucket, the completed value becomes the accumulator (NaN if it holds nothing), with its `start`, `end` and `date`; then close the bucket.
+6. **Output.** A completed accessor outputs the completed value (NaN before the first). A `so_far` accessor outputs the accumulator of the bucket this row belongs to: the open bucket's, or the one this row just finished at step 5 (equal to the completed value). It outputs NaN in the partial first bucket and for a row in no bucket.
 
-`day.closed` is true on rows where step 2 or step 5 finished a counted bucket. `day.start` and `day.end` are the completed bucket's label and end, as `Time` values.
+`day.closed` is true on rows where step 2 or step 5 finished a counted bucket. `day.start`, `day.end` and `day.date` describe the last completed bucket.
 
-The single condition behind steps 2 and 5 gives a rule that can be checked without the engine: **row *t* sees the latest counted bucket with `end <= t + bar`.** That is how the oracle in §6 is built (pandas `resample` then `merge_asof`), and the prototype's kernel matched it on 105,211 real bars.
+The single condition behind steps 2 and 5 gives a rule that can be checked without the engine: **row *t* sees the latest counted bucket with `end <= t + bar`.** That is how the oracle in §6 is built (group by bucket, then `merge_asof` on `t + bar`). The prototype's kernel matched it on 105,211 real BTC bars, on New York days across DST, and on CME-style sessions with a holiday and a half day.
 
 ### 3.4 Aggregations
 
@@ -98,24 +110,32 @@ The single condition behind steps 2 and 5 gives a rule that can be checked witho
 | `sum` | Neumaier sum in row order, as the count windows do; NaN if no value | the input's |
 | `count` | number of non-NaN values | `Ratio` |
 | `ohlc(open, high, low, close)` | the four above, as a dict | prices |
-| `closed`, `fresh` | Bool (§3.3, D7) | `Bool` |
+| `closed`, `fresh` | Bool (§3.3, D8) | `Bool` |
 | `start`, `end` | the completed bucket's bounds | `Time` |
+| `date` | its trading date (days since the epoch, like `local_date`) | `Ratio` |
 
-`mean`, `vwap` and the like are compositions (`day.sum(px * vol) / day.sum(vol)`), and they tick on `day`.
+`day.so_far` has the same value accessors (`first` to `ohlc`). `mean`, `vwap` and the like are compositions (`day.sum(px * vol) / day.sum(vol)`), and they tick on `day`.
 
 ### 3.5 Clocks
 
-- Each value has a clock: **`bar`** (the base rows) or a timeframe. Inputs, calendar fields, `day.closed`, `day.fresh` and partial accessors are on `bar`. Completed accessors, `day.start` and `day.end` are on `day`. Constants adopt any clock.
+- Each value has a clock: **`bar`** (the base rows) or a timeframe. Inputs, calendar fields, `day.closed`, `day.fresh` and every `so_far` accessor are on `bar`. Completed accessors, `day.start`, `day.end` and `day.date` are on `day`. Constants adopt any clock.
 - **Stateless ops:** if every clocked argument is on `day`, the result is on `day`; otherwise on `bar`.
 - **Stateful ops:** they step on `on=` if given, else on their arguments' common clock. Mixing a timeframe with `bar` or another timeframe without `on=` is W0211. On a timeframe they step on the rows where it ticks (`day.closed`), reading their arguments there, and hold their output between ticks. Their result is on that clock.
 - **`scan`:** its clock is the common clock of its captures, by the same rule. Its body steps on it.
 - **Time windows on a timeframe** (`rolling_mean(d, "30D")`) read `day.start` as their timestamps, so the window spans days by label, not by the irregular times of the closing rows.
-- **A partial value into a stateful op on a timeframe** is W0213. On a closing row the partial value isn't always the completed one: after a gap it is already the new bucket's.
-- `explain()` prints each node's clock, e.g. `rolling_mean[1D](…)`.
+- **A `so_far` value into a stateful op on a timeframe** (with `on=day`, or mixed into one that is) is W0213. On a closing row the `so_far` value equals the completed one, but after a gap it is already the new bucket's, so the op would read the wrong bar.
+- `explain()` prints each node's clock, e.g. `rolling_mean[1D](…)` and `so_far[1D].max(high)`.
 
 ### 3.6 Why this can't look ahead
 
-Every `tf` value at row *t* is a function of rows up to *t*, computed by stepping through them in order. The bucket bounds of row *t* come from *t* alone. A gated node reads values that are themselves causal. So the 00:00 bug can't be written: the 00:00 row has not seen the rest of day D, and no accessor can give it the day's close. What remains possible is *misdeclaring the data*: a `bar=` longer than the real bars makes the clock rule fire early, which is lookahead by up to one base bar. In a program with a timeframe, `backtest` therefore checks that no two consecutive rows are closer than `bar` and raises otherwise (live checks each update against the previous one). Bars labelled by their close instead of their start can't create lookahead (rows still arrive in order); they move one base bar into the wrong bucket, and the README says to shift them.
+Every `tf` value at row *t* is a function of rows up to *t*, computed by stepping through them in order. The bucket of row *t* depends on *t* and the calendar, which is fixed before the data starts. A gated node reads values that are themselves causal. So the 00:00 bug can't be written: the 00:00 row has not seen the rest of day D, and no accessor can give it the day's close. The `so_far` accessors are causal by the same argument; what they can't do is pass for a completed bar (D6).
+
+Two ways to look ahead remain, both about declaring the data:
+
+- **A `bar=` longer than the real bars** makes the clock rule fire early, by up to one base bar. In a program with a timeframe, `backtest` therefore checks that no two consecutive rows are closer than `bar` and raises otherwise; live checks each update against the previous one.
+- **A calendar revised after the fact** (§3.2): bounded to unscheduled early closes, and documented.
+
+Bars labelled by their close instead of their start can't create lookahead (rows still arrive in order); they move one base bar into the wrong bucket, and the README says to shift them.
 
 ### 3.7 Mistakes and what happens
 
@@ -125,11 +145,13 @@ Every `tf` value at row *t* is a function of rows up to *t*, computed by steppin
 | `rolling_mean(day.last(close), 20)` | a 20-day SMA, stepping on daily closes |
 | `rolling_mean(close, 20)` next to it | 20 base bars, as today |
 | `rolling_mean(day.last(close) - close, 20)` | **W0211**: mixed clocks; the hint offers `on=day` and `on="bar"` |
-| `day.partial.max(high)` | today's high so far, including this bar: causal, explicit |
-| `rolling_mean(day.partial.last(close), 20, on=day)` | **W0213** |
+| `day.so_far.max(high)` | today's high so far, including this bar: causal, explicit |
+| `rolling_mean(day.so_far.last(close), 20, on=day)` | **W0213**, with a hint naming `day.last(close)` |
 | `lag(day.last(close), -1)` | W0101, as today |
 | `timeframe("3D", bar="15min")`, `timeframe("1h", bar="45min")`, no `bar=` | **W0212** |
+| an unknown exchange code, or `exchange_calendars` not installed | **W0212**, naming the code or the extra to install |
 | rows closer together than `bar` | `ValueError` in `backtest` naming the row; live rejects the update |
+| a row outside the calendar table's range | `ValueError` in `backtest` naming the row; `TickError` live |
 | a base bar straddling a bucket boundary | **W0908** runtime warning, once |
 | a daily column joined in pandas and passed as an input | outside Weir; the README shows the 00:00 bug and the `timeframe` version |
 
@@ -140,7 +162,7 @@ from weir import signal, strategy, Orders, Time, Price, Ratio, Bool, timeframe, 
 
 @signal
 def daily_trend(t: Time, close: Price) -> Bool:
-    day = timeframe("1D", bar="15min")                 # UTC days: 24/7 crypto
+    day = timeframe("1D", bar="15min")                 # 24/7, days close at 00:00 UTC
     d_close = day.last(close)                          # last completed day's close
     return d_close > rolling_mean(d_close, 20)         # 20-day SMA, steps once per day
 
@@ -152,16 +174,20 @@ def atr_trend_filtered(t: Time, open: Price, high: Price, low: Price, close: Pri
     return Orders(entry=where(flip & up, 1.0, 0.0), stop=..., target=...)   # fills at the next 15m open
 
 @signal
-def opening_range(t: Time, high: Price, close: Price) -> {"or_high": Price, "prev_high": Price, "wk_vol": Ratio}:
-    ny = "America/New_York"
-    rth = timeframe("session", tz=ny, session=("09:30", "16:00"), bar="5min")
-    week = timeframe("1W", tz=ny, bar="5min")
-    ret = log(week.last(close) / lag(week.last(close), 1))   # on the weekly clock
+def stock_levels(t: Time, high: Price, close: Price) -> {"or_high": Price, "prev_high": Price, "wk_vol": Ratio}:
+    rth = timeframe("1D", calendar="XNYS", bar="5min")         # NYSE sessions: holidays, 13:00 half days
+    week = timeframe("1W", calendar="XNYS", bar="5min")        # Monday open to the week's last close
+    ret = log(week.last(close) / lag(week.last(close), 1))    # on the weekly clock
     return {
-        "or_high": rth.partial.max(high),             # developing: today's high so far
-        "prev_high": rth.max(high),                   # yesterday's session high
+        "or_high": rth.so_far.max(high),              # today's high so far: explicit
+        "prev_high": rth.max(high),                   # the last completed session's high
         "wk_vol": rolling_std(ret, 26),               # 26-week volatility
     }
+
+@signal
+def nq_gap(t: Time, open: Price, close: Price) -> Ratio:
+    day = timeframe("1D", calendar="CMES", bar="1h")         # 17:00-16:00 Chicago, trade-date labels
+    return day.so_far.first(open) / day.last(close) - 1       # this session's open vs the last completed session's close
 
 daily_trend.backtest(df)                               # df indexed by bar start, as today
 live = daily_trend.live(); live.update(t=ts, close=101.5)   # the 23:45 bar's update returns the new day
@@ -169,62 +195,98 @@ live = daily_trend.live(); live.update(t=ts, close=101.5)   # the 23:45 bar's up
 
 - **Nothing new in `backtest` or `live`.** The data is the base bars, as today. `backtest` adds the `bar=` spacing check (§3.6).
 - **Results:** `day.closed` makes it easy to look at one row per day: `res[res.closed]`.
-- **Panels:** the same code, per lane; `among=day.fresh` for cross-sections (D7).
-- **Rust:** a UTC timeframe program saves and runs with no change to the API. A `tz`/session one is refused by `save()` (W0501), with a message naming the timeframe.
+- **Panels:** the same code, per lane; `among=day.fresh` for cross-sections (D8).
+- **Rust:** every timeframe program saves and runs, calendars included (D10). Nothing in the Rust API changes.
 
 ## 5. Engine plan
 
-### 5.1 Python (`expr.py`, `compiler.py`, `clock.py`, `engine_py.py`)
+### 5.1 Python (`expr.py`, `compiler.py`, `calendars.py`, `engine_py.py`)
 
-- `timeframe()` returns a `Timeframe` handle (spec, `bar`, `tz`, session, the `Time` input). Its accessors build `tf` nodes. Each `Expr` gets a `clock` field, set by §3.5's rules when it is built. `on=` is a keyword on every stateful op. W0211, W0212 and W0213 come with `weir explain` texts.
-- `clock.py`: `calendar_field` gains `tf_start` and `tf_end` for a spec, zone and session, vectorised for backtests and per tick for live, the single implementation (0003 D3).
+- `timeframe()` returns a `Timeframe` handle (spec, `bar`, calendar, the `Time` input). Its accessors and its `so_far` accessors build `tf` nodes. Each `Expr` gets a `clock` field, set by §3.5's rules when it is built. `on=` is a keyword on every stateful op. W0211, W0212 and W0213 come with `weir explain` texts.
+- **A new module, `calendars.py`:**
+  - The `Calendar` class (tz, weekly sessions with breaks, holidays, early closes, late opens, `start`/`end`, `hours`).
+  - The built-ins `"24/7"` and `"FX"`.
+  - `Calendar.session(...)`.
+  - The `exchange_calendars` adapter, imported only when used.
+  - `table(spec)`: the sorted, non-overlapping `[start, end)` instants and trading dates, built with `zoneinfo`.
+
+  It is the single implementation for both engines, as `clock.py` is for calendar fields.
 - `engine_py.py`: a `Tf` kernel (§3.3), and gating in both schedules. **Row schedule:** a gated node steps only when its gate is true, else keeps its value. **Column schedule:** a gated node runs over the rows where its gate is true (gathered, run with the existing column code, scattered back and forward-filled), the gather/scatter that 0004's per-lane nodes use. Both call the same `step`.
-- The `bar=` spacing check in `backtest` and `LiveSignal.update`, and the W0908 warning.
+- The `bar=` spacing check in `backtest` and `LiveSignal.update`, the range check, and the W0908 warning.
 
 ### 5.2 IR
 
-- **`tf`**: args `(x, t, start, end)`; `start`/`end` are the hidden calendar inputs, or constant NaN for UTC timeframes, where the kernel computes them from *t*. Params: `kind` (first, last, max, min, sum, count, closed, fresh, start, end), `mode` (0 completed, 1 partial), `period` and `origin` in µs (0 for calendar timeframes), `bar` in µs, and `session` (0/1). A ticked input keeps its tick, as `rolling_max` does.
-- **`on <node>`** at the end of a stateful node's line: the node steps only on rows where `<node>` is true (non-zero, not NaN). Scan bodies inherit their scan's gate. The parser checks that the gate is defined before the node and is a `tf … closed` node.
+- **`calendar <id> <n>`** followed by *n* lines `start end date` (integers, µs and days): one table per distinct calendar and spec, before `nodes`. An NYSE daily table for 1990–2030 is about 10,000 lines, and its hourly table about 70,000. That makes files of hundreds of kilobytes. It is acceptable for a format that is read once at start-up, and a run-length form can come later without changing the semantics.
+- **`tf`**: args `(x, t)`. Params: `kind` (first, last, max, min, sum, count, closed, fresh, start, end, date), `mode` (0 completed, 1 so far), `period` and `origin` in µs (0 with a table), `bar` in µs, and `table` (the id, or −1). A ticked input keeps its tick, as `rolling_max` does.
+- **`on <node>`** at the end of a stateful node's line: the node steps only on rows where `<node>` is true (non-zero, not NaN). Scan bodies inherit their scan's gate. The parser checks that the gate is defined before the node and is a `tf … closed` node, and that tables are sorted, non-overlapping and within 2^53.
 - `ohlc` is four `tf` nodes, not a multi-output node, so nothing else changes.
-- The version: the next free one at merge (D9), with `vN_future` moving up one. `derived tf_start <spec> <tz> <session> <input>` / `tf_end` lines for calendar timeframes, refused by Rust's loader with `NeedsPython` (0006 D3).
-- **Fingerprint:** unchanged for programs without `tf`. The `on` modifier is part of the node line, so it is fingerprinted.
+- The version: the next free one at merge (D10), with `vN_future` moving up one.
+- **Fingerprint:** unchanged for programs without `tf`. Tables and the `on` modifier are fingerprinted.
 
 ### 5.3 Rust (`kernels.rs`, `stream.rs`, `batch.rs`, `panel.rs`, `ir.rs`)
 
-- A `Tf` kernel in `kernels.rs`, line by line from Python, with fixed state (D10). Under the module's lints, it has no `unwrap` or `panic`.
+- A `Tf` kernel in `kernels.rs`, line by line from Python, with fixed state (D11). Tables are `Arc<[Bucket]>` in the `Program`, shared by every stream and lane, and built at load time; the kernel holds a cursor. Under the module's lints, it has no `unwrap` or `panic`. A row past the table is `TickError::CalendarRange`, checked before any kernel steps, as the timestamp check is (0006 D5).
 - **Gating:** `Node` gets an `Option<usize>` gate. `stream::run_range` skips a gated node's `step` when the gate is false, leaving its value in `vals`. That is the hold, at the cost of a branch. `batch::eval_node` gathers the gated rows, runs the kernel and scatters with forward fill, reusing `panel.rs`'s per-lane gather. Panels need nothing more: each lane's gated nodes follow the lane's own rows.
-- **Snapshots:** each `Tf` kernel writes its state, and a gated node's held value is written with the node's state. If LUC-42 lands first, this is a new kernel tag under the same snapshot version (new kernels only add tags).
-- The no-allocation test, the shared valid-program generator and the fuzz targets learn `tf` and gates.
+- **Snapshots:** each `Tf` kernel writes its state (the cursor included), and a gated node's held value is written with the node's state. If LUC-42 lands first, this is a new kernel tag under the same snapshot version (new kernels only add tags).
+- The no-allocation test, the shared valid-program generator and the fuzz targets learn `tf`, tables and gates. The `from_ir` fuzz target covers malformed tables.
 
 ## 6. Testing
 
-- **The guarantees, extended.** The random program generator draws timeframes (UTC fixed periods, days and weeks; local days, hours, weeks, months and sessions in random zones), accessors (completed and partial), stateful ops on timeframe clocks with and without `on=`, and mixes. The random data gains a `bar` length with regular timestamps, then random gaps (single bars, the last bar of a bucket, whole buckets, weekends), duplicated values, NaNs, a start in the middle of a bucket, and stretches around DST transitions. On every program:
+- **The guarantees, extended.** The random program generator draws timeframes on random calendars: `"24/7"` in UTC and random zones, `"FX"`, `Calendar.session`, random synthetic exchange calendars (sessions crossing midnight, breaks, holidays, early closes, late opens), and in a slower job the real `XNYS`, `CMES` and `XLON`. It draws accessors (completed and `so_far`), stateful ops on timeframe clocks with and without `on=`, and mixes. The random data gains a `bar` length with regular timestamps inside the calendar's hours, then random gaps (single bars, the last bar of a bucket, whole buckets), out-of-hours rows, duplicated values, NaNs, a start in the middle of a bucket, and stretches around DST transitions. On every program:
   - **Rust == Python**, bit for bit;
   - **batch == live:** `Stream` and `PanelStream` fed one row or cross-section at a time, Python's row schedule, and `live.warmup` then `update`;
   - **causality:** changing any value after *t*, deleting or inserting rows after *t*, or moving later timestamps leaves every output at or before *t* unchanged; and **prefix equality:** the backtest of rows `[0, k]` equals the first `k + 1` outputs of the full backtest, for random *k*. The prefix test is the one that catches a batch path built the pandas way.
-- **An independent oracle (pandas).** For each aggregation: group rows by bucket (computed by `pandas` and `zoneinfo`, not `clock.py`), aggregate (`first`, `last`, `max`, `min`, `sum(min_count=1)`, `count`), drop the first bucket if the data starts inside it, then `merge_asof` each row's end `t + bar` onto the buckets' ends. Bit for bit, except `sum` to 1e-12 relative (pandas adds in its own order), and bit for bit against a lane-order Neumaier oracle as 0004 §8 does. Stateful ops on a timeframe are checked against the same op run in pandas on the bucket series, then joined the same way.
-- **Calendars:** local buckets against `DatetimeIndex.tz_convert(...).floor/normalize` in the 20 zones of 0003's tests, densely around both DST transitions (Lord Howe's 30-minute shift, southern-hemisphere zones), weeks across year ends, months of 28 to 31 days, sessions with early closes and with pre- and post-market rows. The vectorised and per-tick `tf_start` / `tf_end` agree bit for bit.
-- **Hand cases:** the 23:45 bar closes the day and its order fills at 00:00; a missing 23:45 bar closes the day on the 00:00 row without counting it; a stream starting at 00:00 counts its first day and one starting at 00:15 doesn't; a weekend makes no daily bar for exchange data; an all-NaN day closes with NaN; straddling bars warn; `bar=` too long is rejected.
-- **Compatibility:** every golden file runs unchanged; for random programs without timeframes, the saved text, fingerprint and outputs are identical before and after (a fixture saved with the old code). New goldens, generated once and never regenerated: `vN_timeframes.golden` (UTC days and weeks, gaps, a mid-day start, stateful ops on the daily clock, partial accessors, a ticked price) and `vN_timeframes.panel-golden` (lanes listing mid-day, a lane missing a closing row, `fresh`).
+- **An independent oracle (pandas).** For each aggregation:
+  1. Group rows by bucket, computed by pandas and `zoneinfo` (and `exchange_calendars`' own schedule for real exchanges), not by `calendars.py`.
+  2. Aggregate (`first`, `last`, `max`, `min`, `sum(min_count=1)`, `count`).
+  3. Drop the first bucket if the data starts inside it.
+  4. `merge_asof` each row's end `t + bar` onto the buckets' ends.
+
+  Results match bit for bit, except `sum`, which matches to 1e-12 relative (pandas adds in its own order) and bit for bit against a lane-order Neumaier oracle, as 0004 §8 does. Stateful ops on a timeframe are checked against the same op run in pandas on the bucket series, then joined the same way.
+- **`so_far` has its own oracle:** pandas' cumulative group ops within each bucket (`cummax`, `cummin`, `cumsum`, `cumcount`, the first and last non-NaN so far, forward-filled within the bucket over NaN rows), NaN for the partial first bucket and for rows in no bucket. The prototype matched `so_far.max` against `groupby(...).cummax()` on BTC with gaps and NaNs. On every random program, `so_far` and completed accessors also go through batch == live, so a schedule-dependent switch between them (repainting) can't pass.
+- **Calendars:** `calendars.py`'s tables against `exchange_calendars`' schedules (open, close, break, trading date) for every session of `XNYS`, `CMES` and `XLON` in their range, and the built-ins against hand-written expectations. Local buckets against `DatetimeIndex.tz_convert(...).floor/normalize` in the 20 zones of 0003's tests, densely around both DST transitions (Lord Howe's 30-minute shift, southern-hemisphere zones). Weeks across year ends and across Friday holidays, months of 28 to 31 days.
+- **Hand cases, one per market:**
+  - **Crypto:** the 23:45 bar closes the day and its order fills at 00:00; a missing 23:45 bar closes the day on the 00:00 row without counting it; a stream starting at 00:00 counts its first day and one starting at 00:15 doesn't.
+  - **NYSE:** a half day closes on the 12:00–13:00 bar; a holiday makes no bar; pre-market rows are outside in regular hours and inside in extended; a week with a Friday holiday closes on Thursday's last bar.
+  - **CME:** Sunday 17:00 rows belong to Monday's trading date; the 16:00–17:00 break has no rows and doesn't close anything early; the week closes on Friday at 16:00.
+  - **FX:** the 17:00 New York roll; Sunday's open.
+  - **Everywhere:** an all-NaN day closes with NaN; straddling bars warn; `bar=` too long is rejected; a row past the table's range is rejected in both engines.
+- **Compatibility:** every golden file runs unchanged; for random programs without timeframes, the saved text, fingerprint and outputs are identical before and after (a fixture saved with the old code). New goldens, generated once and never regenerated:
+  - `vN_timeframes.golden`: UTC days and weeks, gaps, a mid-day start, stateful ops on the daily clock, `so_far` accessors, a ticked price.
+  - `vN_sessions.golden`: an NYSE-style and a CME-style table with a holiday, a half day and a DST change.
+  - `vN_timeframes.panel-golden`: lanes listing mid-day, a lane missing a closing row, `fresh`.
 - **Diagnostics:** each row of §3.7.
-- **Planted bugs,** each caught and then reverted (Rust behind `cfg(test)` as in 0004 §9, Python by patching). The prototype planted the first four in a reference kernel. All four are causal, and the prefix test can't see them; the oracle caught each:
+- **Planted bugs,** each caught and then reverted (Rust behind `cfg(test)` as in 0004 §9, Python by patching). The prototype planted the first five in a reference kernel. All five are causal, so the prefix test can't see them, and the oracle caught each:
+  - **`so_far` used where a completed bar was meant:** `day.last` compiled with the `so_far` mode. The oracle catches it (the values differ on 99% of rows in the prototype). The user-facing twin, `so_far` passed to an `on=day` op, must give W0213;
   - **an off-by-one close** (`t + bar > end`, one bar late): the oracle;
-  - **the developing bar emitted as the completed one:** the oracle;
+  - **the developing value emitted as the completed one inside the kernel:** the oracle;
   - **no gap rule** (a bucket whose last bar is missing is dropped): the oracle;
   - **the first partial bucket counted:** the oracle, on data starting mid-day;
+  - **a repainting schedule** (the row schedule emits `so_far` on the bar that is still open, the column schedule the completed value): batch == live;
   - **a batch path that resamples and forward-fills** (the 00:00 bug, in the column schedule only): prefix equality (198 of 200 random prefixes differed in the prototype) and batch == live;
   - **a gated node stepping on every row:** the oracle for stateful ops, and Rust == Python;
+  - **a futures session assigned to its calendar date** (Sunday evening counted as Sunday, not Monday): the calendar tests and the CME hand case;
+  - **a half day closed at the regular 16:00:** the oracle on calendars with early closes;
   - **DST with a fixed offset:** the calendar tests;
-  - **a held value left out of a snapshot:** the snapshot split-point test (0006 §6).
+  - **the table cursor not restored from a snapshot:** the snapshot split-point test (0006 §6);
+  - **a held value left out of a snapshot:** the same test.
 
-## 7. Validation: a daily trend filter on 15-minute BTC
+## 7. Validation: a daily trend filter in each market
 
-**In the TradingView study** (`case-studies/tradingview-strategies/`), a new section on the 15-minute BTC/USDT data:
+**In the TradingView study** (`case-studies/tradingview-strategies/`), a new section, one row group per market, all on data the study already fetches:
 
-1. **The filter alone:** long when the last completed day's close is above its 20-day SMA, from the next 15-minute open. Three versions: the correct one (`timeframe`), the same filter one bar late (pandas `shift(1)` before the join), and the naive join (pandas `resample("1D").last()` reindexed with `ffill`). Sharpe with its 95% interval, return, entries, exposure, with and without the study's 0.04% commission.
-2. **ATR Trend and UT Bot with the daily filter** on long entries, correct against naive, with the random-entry control. This shows how much a published "trend-filtered" variant gains from the bias alone.
+| Market | Data | Calendar | Daily bar |
+|---|---|---|---|
+| Crypto, 24/7 | BTC/USDT 15m | `"24/7"` | 00:00–00:00 UTC |
+| Stocks, exchange hours | SPY 1h | `"XNYS"` | 09:30–16:00 New York time, half days to 13:00 |
+| Futures, near 24h | NQ 1h | `"CMES"` | 17:00–16:00 Chicago time, trade-date labels |
 
-**The prototype's numbers** (BTC/USDT 15m from Binance's archive, 1 January 2023 to 31 December 2025, 105,211 bars; plain pandas and a reference kernel, open-to-open returns, Sharpe from daily equity):
+For each:
+
+1. **The filter alone:** long when the last completed day's close is above its 20-day SMA, from the next base-bar open. Three versions: the correct one (`timeframe`), the same filter one bar late (closing on the first bar after the day), and the naive join (pandas `resample("1D").last()` reindexed with `ffill`, which on SPY and NQ also gets the day boundaries wrong). Sharpe with its 95% interval, return, entries, exposure, with and without the study's costs.
+2. **On BTC, ATR Trend and UT Bot with the daily filter** on long entries, correct against naive, with the random-entry control. This shows how much a published "trend-filtered" variant gains from the bias alone.
+
+**The prototype's BTC numbers** (BTC/USDT 15m from Binance's archive, 1 January 2023 to 31 December 2025, 105,211 bars; plain pandas and a reference kernel, open-to-open returns, Sharpe from daily equity):
 
 | Version | Sharpe (95% CI) | Return | Sharpe at 0.04%/side | Entries | In market |
 |---|---|---:|---:|---:|---:|
@@ -233,38 +295,45 @@ live = daily_trend.live(); live.update(t=ts, close=101.5)   # the 23:45 bar's up
 | Correct, one bar late | +0.72 (−0.41 to +1.86) | +74% | +0.67 | 66 | 54% |
 | **Naive pandas join** | **+4.59** (+3.45 to +5.74) | **+8,635%** | +4.55 | 66 | 54% |
 
-The naive filter differs from the correct one on only 12% of days, the days the trend flips, but on those days it acts at 00:00 on the close of the day just starting. That turns a filter that loses to buy-and-hold into a Sharpe of 4.6 with an interval far from zero. The correct and one-bar-late versions differ on 0.13% of rows, all at 23:45, which is D3's choice.
+The naive filter differs from the correct one on only 12% of days, the days the trend flips, but on those days it acts at 00:00 on the close of the day just starting. That turns a filter that loses to buy-and-hold into a Sharpe of 4.6 with an interval far from zero. The correct and one-bar-late versions differ on 0.13% of rows, all at 23:45, which is D4's choice. The SPY and NQ rows aren't prototyped: they need the calendar adapter, and they come with phase 5.
 
-- **The case study's report** gets these rows from Weir's engines, with the naive version computed in pandas and labelled as the bug. Its README explains the 00:00 label.
-- **A test** on synthetic data: the correct filter from `timeframe` equals the pandas oracle bit for bit; the naive join differs and fails the prefix test.
-- **Real data:** the Binance archive is public, and the prototype fetched it from this environment. The study's existing fetch script covers it.
+- **The case study's report** gets these rows from Weir's engines, with the naive version computed in pandas and labelled as the bug. Its README explains the 00:00 label and, for NQ, why Sunday evening belongs to Monday.
+- **A test** on synthetic data in each market: the correct filter from `timeframe` equals the pandas oracle bit for bit; the naive join differs and fails the prefix test.
+- **Real data:** the Binance archive is public, and the prototype fetched it from this environment. The study's fetch script already gets the Yahoo data for SPY and NQ.
 
 ## 8. Phases
 
 Each phase is a PR that leaves main green.
 
-1. **Python reference, UTC timeframes:** `timeframe`, the accessors, clocks, `on=`, gating in both Python schedules, W0211–W0213, the spacing check, the oracle, causality and prefix tests, and Python's planted bugs. `engine="auto"` routes `tf` programs to Python, as 0004 phase 2 did with `cs_*`.
-2. **Calendar timeframes:** `tz` buckets, weeks, months and sessions in `clock.py`, W0908, and the DST and calendar tests.
-3. **Rust and the IR:** the `Tf` kernel, gates in `stream.rs` / `batch.rs` / `panel.rs`, the IR version (numbered at merge), goldens, the compatibility fixture, Rust == Python and batch == live, no-allocation and fuzz generators, Rust's planted bugs. `engine="auto"` sends them to Rust. UTC timeframe programs save for Rust.
-4. **Panels and partial bars:** `fresh`, panel tests and goldens, `partial` accessors with W0213, strategy and portfolio examples, README.
-5. **Validation:** §7 in the TradingView study, with the real-data run.
+1. **Python reference, `"24/7"` UTC timeframes:** `timeframe`, completed and `so_far` accessors, clocks, `on=`, gating in both Python schedules, W0211–W0213, the spacing check, both oracles, causality and prefix tests, and Python's planted bugs. `engine="auto"` routes `tf` programs to Python, as 0004 phase 2 did with `cs_*`.
+2. **Calendars:** `calendars.py`, tables, `"24/7"` with `tz`, `"FX"`, `Calendar.session`, the `exchange_calendars` adapter (an optional extra), the range check, W0908, and the calendar and DST tests.
+3. **Rust and the IR:** the `Tf` kernel with tables, gates in `stream.rs` / `batch.rs` / `panel.rs`, the IR version (numbered at merge), goldens, the compatibility fixture, Rust == Python and batch == live, no-allocation and fuzz generators, Rust's planted bugs. `engine="auto"` sends them to Rust.
+4. **Panels:** `fresh`, panel tests and goldens, strategy and portfolio examples, README.
+5. **Validation:** §7 in the TradingView study, with the real-data runs.
 
 ## 9. The prototype (not committed)
 
-Two throwaway scripts, about 300 lines in all, kept outside the repository:
+Four throwaway scripts, about 400 lines in all, kept outside the repository:
 
-- **A reference kernel** of §3.3 in plain Python, for UTC fixed periods (computed with `fmod`) and for calendar buckets given as `start`/`end` inputs.
-- **Against the pandas oracle** of §6 (group, aggregate, drop a partial first bucket, `merge_asof` on `t + bar`), it matched bit for bit, `sum` to 1e-12, on: Binance BTC/USDT 15m for 2023–2025 (105,211 bars) with 1% NaN values, for `first`, `last`, `max`, `min` and `sum`; the same with 3% of bars removed at random; the same starting at 09:15 on the first day; and synthetic hourly bars in New York days from March to November 2024 (23-, 24- and 25-hour days) with 5% of bars removed.
+- **A reference kernel** of §3.3 in plain Python, for UTC fixed periods (computed with `fmod`) and for buckets given as `start`/`end` per row (a table lookup).
+- **Against the pandas oracle** of §6 (group, aggregate, drop a partial first bucket, `merge_asof` on `t + bar`), it matched bit for bit, `sum` to 1e-12, on:
+  - Binance BTC/USDT 15m for 2023–2025 (105,211 bars) with 1% NaN values, for `first`, `last`, `max`, `min` and `sum`;
+  - the same with 3% of bars removed at random;
+  - the same starting at 09:15 on the first day;
+  - synthetic hourly bars in New York days from March to November 2024 (23-, 24- and 25-hour days) with 5% of bars removed;
+  - CME-style sessions for 2024: 17:00 to 16:00 Chicago time with trade-date labels (Monday's session opens on Sunday evening), a holiday with no session, a half day ending at 12:00, both DST changes, 3% of bars removed, with buckets from a table found by a forward cursor.
+- **`so_far`:** `so_far.max` matched pandas' `groupby(...).cummax()` (forward-filled within the bucket) on BTC with gaps, NaNs and a mid-day start, and passed the prefix test. Compiling `day.max` as `so_far` was caught by the completed oracle.
 - **Causality:** 200 random prefixes and 50 runs with the future's values changed and 30% of its rows dropped. No output at or before the cut changed.
-- **Planted bugs:** the four kernel bugs in §6 were each caught by the oracle and none by the causality test, which is why the test plan needs both. The pandas resample-and-ffill path failed 198 of 200 prefixes and differed from the stepped kernel on 99% of rows.
-- **The bias study** of §7.
+- **Planted bugs:** the kernel bugs in §6 were each caught by the oracle and none by the causality test, which is why the test plan needs both. The pandas resample-and-ffill path failed 198 of 200 prefixes and differed from the stepped kernel on 99% of rows.
+- **The bias study** of §7, for BTC.
 
 ## 10. Out of scope
 
-- **Inputs at their own times** (D1's alternative): a second stream joined as-of, for higher bars that aren't aggregates of the base bars (settlement prices, auctions, fundamentals, economic releases). It needs an availability time per value and an Assembler-style rule for live; a design of its own.
+- **Inputs at their own times** (D1's alternative): a second stream joined as-of, for higher bars that aren't aggregates of the base bars (official closes, settlement prices, auctions, fundamentals, economic releases). It needs an availability time per value and an Assembler-style rule for live; a design of its own.
 - **Instruments at different native timeframes in one panel** (an hourly and a daily instrument): each lane would need its own `bar`. With per-lane `bar` this design extends to it, but 0004 D3 still requires one clock per cross-section.
-- **Exchange calendars** (holidays, early closes): a session closes on the next row after an early close (§3.2). An optional calendar of session ends, fed as data like `_delist`, is the natural extension.
-- **Tick and order-book data:** `bar=` assumes bars. On ticks, D3's fallback (close on the first tick at or after the end) still works, but nothing here is tested on ticks.
+- **Maintaining holiday data:** Weir reads calendars, it doesn't curate them. Unscheduled closures are only as good as the calendar's revision (§3.2).
+- **Tick and order-book data:** `bar=` assumes bars. On ticks, D4's fallback (close on the first tick at or after the end) still works, but nothing here is tested on ticks.
 - **Multi-day periods** (`"3D"`), **quarters and years**, and **custom origins** (W0212).
-- **Partial bars combined with history** ("a 20-day SMA that includes today's developing close"). It is expressible by hand from `rolling_sum(d_close, 19)` and `day.partial.last(close)`, and could become a helper later.
+- **Developing bars combined with history** ("a 20-day SMA that includes today's developing close"). It is expressible by hand from `rolling_sum(d_close, 19)` and `day.so_far.last(close)`, and could become a helper later.
+- **A compact table encoding** (run-length rules plus exceptions) for very long calendars (§5.2).
 - **A lint for daily columns joined in pandas:** Weir can't see how an input was built. The README documents the bug instead.
