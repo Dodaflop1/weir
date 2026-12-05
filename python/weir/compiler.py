@@ -669,7 +669,7 @@ class Signal:
         import pandas as pd
         if self.output_names is None:
             return pd.Series(res[0], index=long.index, name=self.name)
-        return pd.DataFrame(dict(zip(self.output_names, res)), index=long.index)
+        return pd.DataFrame(res.T, columns=list(self.output_names), index=long.index, copy=False)
 
     def _panel_defaults(self, long, g) -> None:
         """Inputs a panel may leave out, added to ``long.src`` (strategies: the delisting flags)."""
@@ -679,14 +679,14 @@ class Signal:
         program = self._program(_engine(engine, self.ir))
         long = panel.from_long(data, cols) if kind == panel.LONG else panel.from_wide(data, cols)
         g = panel.grid(long)
-        self._panel_warnings(g, long.us)
+        self._panel_warnings(g)
         self._panel_defaults(long, g)
         arrays = []
         for name, ty in self.inputs:
             if ty.is_time:  # timestamps: from a column, else the panel's timestamp key
                 if name in long.src:
                     us = clock.to_us(frames.time_values(long.src[name]), name)
-                    panel.check_per_instrument(us, g.lane, long.instruments, np.asarray(long.src[name]), name)
+                    panel.check_time_input(g, us, lambda: long.instruments, lambda: np.asarray(long.src[name]), name)
                 else:
                     us = long.us
                 arrays.append(np.ascontiguousarray(us, dtype=np.float64))
@@ -703,15 +703,17 @@ class Signal:
             arrays.append(ticks.tick_counts(arr, ty.tick, name) if ty.tick is not None else arr)
         arrays += self._derived_columns(arrays)
         grids = [panel.lay_out(g, a) for a in arrays]
-        out = program.batch_panel(grids, g.presence, g.rows)  # (k, T, N)
-        return out[:, g.t, g.lane], long, g  # (k, R): each long row's cell
+        # the long rows label an overflow warning; the Rust engine needs them only for a ticked program
+        rows = g.rows if getattr(program, "_ticked", True) else None
+        out = program.batch_panel(grids, g.presence, rows)  # (k, T, N)
+        return panel.gather(g, out), long, g  # (k, R): each long row's cell
 
-    def _panel_warnings(self, g, us) -> None:
+    def _panel_warnings(self, g) -> None:
         """W0901 (probably survivor-only data) and, for a program with `cs_*`
         ops, W0902 (cross-sections of fewer than 2 instruments on average)."""
         import warnings
         from .diagnostics import WeirWarning
-        message = panel.survivor_only(g, us)
+        message = panel.survivor_only(g)
         if message:
             warnings.warn(message, WeirWarning, stacklevel=4)
         T = g.presence.shape[0]

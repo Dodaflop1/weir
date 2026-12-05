@@ -496,7 +496,7 @@ class Strategy(Signal):
             raise ValueError(f"`{self.name}` has {self.sleeves} sleeves, but the panel has {len(g.lanes)} instruments; "
                              f"each instrument needs a sleeve of its own: use `sleeves={len(g.lanes)}` or more")
         import pandas as pd
-        bars = pd.DataFrame(dict(zip(self.output_names, res)), index=long.index)
+        bars = pd.DataFrame(res.T, columns=list(self.output_names), index=long.index, copy=False)
         return PanelResult(bars, self, long, g)
 
     def live(self, *, engine: str | None = None) -> "LiveStrategy":
