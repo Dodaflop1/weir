@@ -1,6 +1,6 @@
 [package]
 name = "weir-signals"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Run compiled Weir signals: one set of kernels, two schedules (backtest and live), bit for bit."
 license = "MIT"
