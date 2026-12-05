@@ -42,11 +42,11 @@ ATR TREND AND UT BOT ON 15-MINUTE BARS OF THE 20 LARGEST BINANCE COINS, CHOSEN M
       TONUSDT        member  4 months (2024-09 to 2026-07), last traded 2026-06-30
       ICXUSDT        member  1 months (2020-03 to 2020-03), last traded 2026-09-03
    entries only in a member month, exits always; sleeves=208, capital $2,080,000 ($10,000 a coin); Sharpe annualised from daily equity (365 days), Lo (2002) 95% interval; exposure and return on deployed capital from 15-minute bars
-   (ATR Trend's stop/target percentiles: 16 s of Python over all bars)
+   (ATR Trend's stop/target percentiles: 15 s of Python over all bars)
 
 A. THE ACCOUNT
    ATR TREND + MA (long and short, as published; 10% of the sleeve per trade)
-      costs: the script's 0.04% commission  [rust engine, 20 s]
+      costs: the script's 0.04% commission  [rust engine, 24 s]
          account: Sharpe -0.74 (95% CI -1.49 to +0.01) | return -1.3% (-0.2%/yr) | max DD -1.3% | 16,555 trades | halves -0.58 / -0.93
          exposure: average 0.5% of equity (max 1.1%); return on capital deployed -39.4%/yr
          coins that traded: 206 of 208
@@ -55,7 +55,7 @@ A. THE ACCOUNT
          trades: 16,555; 123 per coin per year of membership (median coin 118, most 256)
          closed at a coin's last bar: 2 at a delisting (P&L $-21), 0 at the end of a coin's data (P&L $+0)
          coins later delisted that traded: 34, their sleeves' P&L $-4,708
-      costs: Binance taker fee, 0.1% per side  [rust engine, 16 s]
+      costs: Binance taker fee, 0.1% per side  [rust engine, 14 s]
          account: Sharpe -1.25 (95% CI -2.00 to -0.50) | return -2.2% (-0.3%/yr) | max DD -2.2% | 16,555 trades | halves -1.06 / -1.48
          exposure: average 0.5% of equity (max 1.1%); return on capital deployed -67.1%/yr
          coins that traded: 206 of 208
@@ -74,9 +74,9 @@ A. THE ACCOUNT
          closed at a coin's last bar: 2 at a delisting (P&L $-19), 0 at the end of a coin's data (P&L $+0)
          coins later delisted that traded: 34, their sleeves' P&L $-3,570
       cost drag against no costs: the script's 0.04% commission: -0.1 pts/yr, Sharpe -0.35, Binance taker fee, 0.1% per side: -0.2 pts/yr, Sharpe -0.86
-      random-entry control, the script's 0.04% commission (4 runs, 16,569 entries each, same number and sides per coin, at random bars of its member months): Sharpe median -0.46, middle 90% -1.16 to +0.18; the strategy beats 25% of them [33 min]
+      random-entry control, the script's 0.04% commission (300 runs, 16,569 entries each, same number and sides per coin, at random bars of its member months): Sharpe median -0.46, middle 90% -1.16 to +0.18; the strategy beats 25% of them [31 min]
    UT BOT, long-only spot version (100% of the sleeve per trade)
-      costs: no costs, as published  [rust engine, 19 s]
+      costs: no costs, as published  [rust engine, 22 s]
          account: Sharpe -0.07 (95% CI -0.82 to +0.68) | return -5.3% (-0.8%/yr) | max DD -14.5% | 296,336 trades | halves -0.43 / +0.18
          exposure: average 8.5% of equity (max 28.2%); return on capital deployed -9.5%/yr
          coins that traded: 206 of 208
@@ -85,7 +85,7 @@ A. THE ACCOUNT
          trades: 296,336; 2,204 per coin per year of membership (median coin 2,231, most 2,579)
          closed at a coin's last bar: 2 at a delisting (P&L $+161), 0 at the end of a coin's data (P&L $+0)
          coins later delisted that traded: 34, their sleeves' P&L $-75,200
-      costs: Binance taker fee, 0.1% per side  [rust engine, 15 s]
+      costs: Binance taker fee, 0.1% per side  [rust engine, 14 s]
          account: Sharpe -7.84 (95% CI -8.62 to -7.06) | return -65.3% (-14.3%/yr) | max DD -65.3% | 296,336 trades | halves -7.23 / -8.43
          exposure: average 1.4% of equity (max 9.7%); return on capital deployed -1087.2%/yr
          coins that traded: 206 of 208
@@ -95,13 +95,13 @@ A. THE ACCOUNT
          closed at a coin's last bar: 2 at a delisting (P&L $+103), 0 at the end of a coin's data (P&L $+0)
          coins later delisted that traded: 34, their sleeves' P&L $-201,135
       cost drag against no costs: Binance taker fee, 0.1% per side: -13.5 pts/yr, Sharpe -7.76
-      random-entry control, no costs, as published (4 runs, 296,338 entries each, same number and sides per coin, at random bars of its member months): Sharpe median -0.30, middle 90% -0.61 to -0.01; the strategy beats 90% of them [34 min]
+      random-entry control, no costs, as published (300 runs, 296,338 entries each, same number and sides per coin, at random bars of its member months): Sharpe median -0.30, middle 90% -0.61 to -0.01; the strategy beats 90% of them [33 min]
    Weir runtime warnings: none
 
 B. BENCHMARK
    buy-and-hold BTC on the same 15-minute grid (2020-01-01 to 2026-10-31): Sharpe +0.89 (95% CI +0.14 to +1.64) | return +980% (+41.7%/yr) | max DD -77% | halves +0.91 / +0.90
 
-D. UT BOT AS PUBLISHED (reversing), ONE COIN AT A TIME, no costs  [8 s]
+D. UT BOT AS PUBLISHED (reversing), ONE COIN AT A TIME, no costs  [7 s]
    coins that traded: 206 of 208
    per-coin Sharpe:  median -0.90 (quartiles -2.07 to +0.03), 26% positive
    per-coin return:  median -40.2% (quartiles -75.4% to -14.5%), 19% positive
@@ -334,6 +334,6 @@ F. WEIR CHECKS
    ATR Trend + MA (Binance taker fee, 0.1% per side): the panel's BTC sleeve == the strategy alone on BTC's 15-minute bars with capital / n = $10,000, bit for bit: True
    UT Bot (no costs, as published): the panel's BTC sleeve == the strategy alone on BTC's 15-minute bars with capital / n = $10,000, bit for bit: True
    UT Bot (Binance taker fee, 0.1% per side): the panel's BTC sleeve == the strategy alone on BTC's 15-minute bars with capital / n = $10,000, bit for bit: True
-   UT Bot panel (no costs) on engine="python" == engine="auto" (Rust), every broker and account column of all 7,527,026 rows (each of the 4 groups), bit for bit: True [python engine 174 s]
+   UT Bot panel (no costs) on engine="python" == engine="auto" (Rust), every broker and account column of all 7,527,026 rows (each of the 4 groups), bit for bit: True [python engine 164 s]
 
-(total run time 73 min)
+(total run time 69 min)
