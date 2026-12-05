@@ -225,6 +225,7 @@ class Control(unittest.TestCase):
             own = long.xs(name, level="instrument")["member"].to_numpy()
             self.assertTrue((own[fills - 1] == 1.0).all(), name)   # the signal bar before each fill
         self.assertAlmostEqual(ctl["runs"][0], r.stats()["sharpe"], places=12)
+        # two forked workers where the platform can fork; elsewhere workers=2 falls back to the serial loop
         two = st.random_entry_control(strat, split, plan, 0.0, runs=2, seed=1, workers=2)
         one = st.random_entry_control(strat, split, plan, 0.0, runs=2, seed=1, workers=1)
         np.testing.assert_array_equal(one["runs"], two["runs"])

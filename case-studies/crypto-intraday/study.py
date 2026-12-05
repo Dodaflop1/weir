@@ -303,9 +303,10 @@ def _control_run(k: int) -> float:
 def random_entry_control(strat, split: Split, plan: list, own_sharpe: float, runs: int = RUNS, seed: int = SEED,
                          workers: int = WORKERS) -> dict:
     """The strategy's exits, sizing and costs with random entries (`strat.with_entries()`), `runs` times; the
-    account's Sharpe of each run against the strategy's. Runs are spread over `workers` forked processes."""
+    account's Sharpe of each run against the strategy's. Runs are spread over `workers` forked processes, or run
+    serially where the platform can't fork (Windows); each run seeds its own generator, so the result is the same."""
     _CTL.update(probe=strat.with_entries(), split=split, plan=plan, seed=seed)
-    if workers > 1:
+    if workers > 1 and "fork" in mp.get_all_start_methods():
         with mp.get_context("fork").Pool(workers) as pool:
             sharpes = np.array(pool.map(_control_run, range(runs), chunksize=1))
     else:
