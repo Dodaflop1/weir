@@ -21,6 +21,7 @@ from collections import deque
 import numpy as np
 
 from . import clock
+from . import snapshot as _snap
 from .ticks import MAX_TICKS, level_to_ticks, price_to_ticks, ticks_to_price, warn_overflow
 
 NAN = float("nan")
@@ -150,6 +151,9 @@ BINARY = {
 
 CHECKED = {"iadd", "isub", "imul", "icumsum", "irsum", "p2t"}
 
+# The largest tick counter a snapshot may hold (`MAX_COUNTER` in kernels.rs).
+_MAX_COUNTER = 1 << 62
+
 
 class _Overflow:
     """Per-run overflow accounting, shared with every nested scan."""
@@ -164,9 +168,16 @@ class _Overflow:
             return float(value)
         if _isnan(value):
             return NAN
+        self.first = self.row if self.count == 0 else min(self.first, self.row)
         self.count += 1
-        self.first = self.row if self.first is None else min(self.first, self.row)
         return NAN
+
+    def header(self) -> tuple:
+        """The snapshot header's (count, first row)."""
+        return self.count, 0 if self.first is None else self.first
+
+    def restore(self, count, first) -> None:
+        self.count, self.first = count, (first if count or first else None)
 
     def at(self, row, fn, *args):
         self.row = row
@@ -191,12 +202,12 @@ class IntSum:
             self.total += item
         else:
             if len(self.values) == self.size:
-                old = self.values.popleft()
-                if old is None:
+                old = self.values.popleft()  # the value as it came, NaN payload and all (Rust keeps the f64)
+                if _isnan(old):
                     self.nans -= 1
                 else:
-                    self.total -= old
-            self.values.append(item)
+                    self.total -= int(old)
+            self.values.append(value)
             if missing:
                 self.nans += 1
             else:
@@ -204,6 +215,31 @@ class IntSum:
             if len(self.values) < self.size or self.nans:
                 return NAN
         return self.overflow.checked(self.total)
+
+    # Snapshots: Rust's `Fixed::CumSum` (an i128) or `IntRollSum` (the window, its NaN count, the total).
+    def save(self, w) -> None:
+        if self.size is None:
+            w.i128(self.total)
+            return
+        w.u64(len(self.values))
+        for x in self.values:
+            w.f64(x)
+        w.u64(self.nans)
+        w.i128(self.total)
+
+    def load(self, r) -> None:
+        if self.size is None:
+            self.total = r.i128()
+            r.check(abs(self.total) <= 1 << 126, "a cumulative sum out of range")
+            return
+        n = r.len(8)
+        r.check(n <= self.size, "a window holds more points than it can")
+        self.values = deque(r.f64() for _ in range(n))
+        self.nans = r.u64()
+        self.total = r.i128()
+        nans = sum(1 for x in self.values if _isnan(x))
+        total = sum(int(x) for x in self.values if not _isnan(x))
+        r.check(self.nans == nans and self.total == total, "a rolling sum that doesn't match its window")
 
 
 # --- compensated summation (Neumaier) ---------------------------------------
@@ -225,6 +261,15 @@ class _Neumaier:
     def value(self):
         return self.s + self.c
 
+    def save(self, w) -> None:
+        """The sum and its compensation term, both."""
+        w.f64(self.s)
+        w.f64(self.c)
+
+    def load(self, r) -> None:
+        self.s = r.f64()
+        self.c = r.f64()
+
 
 # --- stateful kernels -------------------------------------------------------
 class Lag:
@@ -240,6 +285,26 @@ class Lag:
         if self.i == self.k:
             self.i = 0
         return y
+
+    def save(self, w) -> None:
+        w.f64s(self.buf)
+        w.u64(self.i)
+
+    def load(self, r) -> None:
+        self.buf = r.f64s(self.k)
+        self.i = r.u64()
+        r.check(self.i < self.k, "a ring position outside its buffer")
+
+
+def _check_ring(r, buf, head, count, nans) -> list:
+    """A ring buffer read from a snapshot: ``head`` inside it, ``count`` values
+    seen, written from slot 0 until it is full, ``nans`` NaN among them.
+    Returns the window's values."""
+    n = len(buf)
+    r.check(head < n and count <= n and (count == n or head == count), "a ring position outside its buffer")
+    window = buf[:count]
+    r.check(nans == sum(1 for v in window if _isnan(v)), "a NaN count that doesn't match the window")
+    return window
 
 
 class RollSum:
@@ -284,6 +349,19 @@ class RollSum:
             return NAN
         s = self.acc.value()
         return s / n if self.mean else s
+
+    def save(self, w) -> None:
+        w.f64s(self.buf)
+        w.u64(self.head)
+        w.u64(self.count)
+        w.u64(self.nans)
+        self.acc.save(w)
+
+    def load(self, r) -> None:
+        self.buf = r.f64s(self.n)
+        self.head, self.count, self.nans = r.u64(), r.u64(), r.u64()
+        _check_ring(r, self.buf, self.head, self.count, self.nans)
+        self.acc.load(r)
 
 
 class RollVar:
@@ -371,6 +449,20 @@ class RollVar:
         self.mean = mean
         self.m2 = m2.value()
 
+    def save(self, w) -> None:
+        w.f64s(self.buf)
+        for v in (self.head, self.count, self.nans, self.k):
+            w.u64(v)
+        for v in (self.pivot, self.mean, self.m2):
+            w.f64(v)
+
+    def load(self, r) -> None:
+        self.buf = r.f64s(self.n)
+        self.head, self.count, self.nans, self.k = r.u64(), r.u64(), r.u64(), r.u64()
+        self.pivot, self.mean, self.m2 = r.f64(), r.f64(), r.f64()
+        window = _check_ring(r, self.buf, self.head, self.count, self.nans)
+        r.check(self.k == len(window) - self.nans, "a value count that doesn't match the window")
+
 
 class RollExt:
     """Rolling min or max via a monotonic deque: amortised O(1) per tick."""
@@ -403,6 +495,33 @@ class RollExt:
             return NAN
         return self.dq[0][1]
 
+    def save(self, w) -> None:
+        w.u64(len(self.dq))
+        for i, x in self.dq:
+            w.i64(i)
+            w.f64(x)
+        w.i64(self.t)
+        w.i64(self.last_nan)
+
+    def load(self, r) -> None:
+        n = self.n
+        k = r.len(16)
+        r.check(k <= n, "a window holds more points than it can")
+        dq = deque()
+        for _ in range(k):
+            p = (r.i64(), r.f64())
+            r.check(not _isnan(p[1]), "a window point that can't be there")
+            dq.append(p)
+        self.dq = dq
+        self.t, self.last_nan = r.i64(), r.i64()
+        t = self.t
+        r.check(0 <= t <= _MAX_COUNTER and -1 <= self.last_nan < t, "a rolling extreme's tick counter out of range")
+        prev = None
+        for i, x in dq:  # the points still in the window, oldest first, strictly monotonic
+            ordered = prev is None or (prev[0] < i and (prev[1] > x if self.is_max else prev[1] < x))
+            r.check(ordered and t - 1 - n < i < t, "a rolling extreme's deque out of order")
+            prev = (i, x)
+
 
 class Ema:
     def __init__(self, span):
@@ -420,6 +539,14 @@ class Ema:
             self.m = (1.0 - self.alpha) * self.m + self.alpha * x
         return self.m
 
+    def save(self, w) -> None:
+        w.f64(self.m)
+        w.bool(self.has)
+
+    def load(self, r) -> None:
+        self.m = r.f64()
+        self.has = r.bool()
+
 
 class CumSum:
     def __init__(self):
@@ -430,6 +557,12 @@ class CumSum:
             return NAN
         self.acc.add(x)
         return self.acc.value()
+
+    def save(self, w) -> None:
+        self.acc.save(w)
+
+    def load(self, r) -> None:
+        self.acc.load(r)
 
 
 class CumExt:
@@ -443,6 +576,12 @@ class CumExt:
         if _isnan(self.v) or (x > self.v if self.is_max else x < self.v):
             self.v = x
         return self.v
+
+    def save(self, w) -> None:
+        w.f64(self.v)
+
+    def load(self, r) -> None:
+        self.v = r.f64()
 
 
 class ExpStats:
@@ -474,6 +613,16 @@ class ExpStats:
             v = 0.0
         return math.sqrt(v)
 
+    def save(self, w) -> None:
+        w.u64(self.k)
+        for v in (self.pivot, self.mean, self.m2):
+            w.f64(v)
+
+    def load(self, r) -> None:
+        self.k = r.u64()
+        self.pivot, self.mean, self.m2 = r.f64(), r.f64(), r.f64()
+        r.check(self.k <= _MAX_COUNTER, "an expanding count out of range")
+
 
 class FFill:
     def __init__(self):
@@ -483,6 +632,12 @@ class FFill:
         if not _isnan(x):
             self.v = x
         return self.v
+
+    def save(self, w) -> None:
+        w.f64(self.v)
+
+    def load(self, r) -> None:
+        self.v = r.f64()
 
 
 class BarsSince:
@@ -504,6 +659,14 @@ class BarsSince:
         if self.last < 0:
             return NAN
         return float(t - self.last)
+
+    def save(self, w) -> None:
+        w.i64(self.t)
+        w.i64(self.last)
+
+    def load(self, r) -> None:
+        self.t, self.last = r.i64(), r.i64()
+        r.check(0 <= self.t <= _MAX_COUNTER and -1 <= self.last < self.t, "a bar counter out of range")
 
 
 class RollCount:
@@ -541,6 +704,18 @@ class RollCount:
             return NAN
         return float(self.trues)
 
+    def save(self, w) -> None:
+        w.f64s(self.buf)
+        for v in (self.head, self.count, self.trues, self.nans):
+            w.u64(v)
+
+    def load(self, r) -> None:
+        self.buf = r.f64s(self.n)
+        self.head, self.count, self.trues, self.nans = r.u64(), r.u64(), r.u64(), r.u64()
+        window = _check_ring(r, self.buf, self.head, self.count, self.nans)
+        trues = sum(1 for c in window if not _isnan(c) and c != 0.0)
+        r.check(self.trues == trues, "a true count that doesn't match the window")
+
 
 # --- time windows (#3) --------------------------------------------------------
 # pandas' `rolling("5min")`: the window at tick t holds the ticks in (t - w, t]
@@ -549,6 +724,23 @@ class RollCount:
 # (t, x). These mirror the `Time*` kernels in engine/src/kernels.rs.
 _LN2 = 0.6931471805599453  # std::f64::consts::LN_2
 _INF = math.inf
+
+
+def _save_pairs(dq, w) -> None:
+    w.u64(len(dq))
+    for t, x in dq:
+        w.f64(t)
+        w.f64(x)
+
+
+def _load_time_pairs(r) -> deque:
+    """A time window's points: non-NaN values at non-NaN timestamps."""
+    dq = deque()
+    for _ in range(r.len(16)):
+        p = (r.f64(), r.f64())
+        r.check(not _isnan(p[0]) and not _isnan(p[1]), "a window point that can't be there")
+        dq.append(p)
+    return dq
 
 
 def half_pow(y):
@@ -616,6 +808,20 @@ class TimeSum:
             return NAN
         s = _INF if self.pinf else (-_INF if self.ninf else self.acc.value())
         return s / n if self.mean else s
+
+    def save(self, w) -> None:
+        _save_pairs(self.dq, w)
+        self.acc.save(w)
+        for v in (self.pinf, self.ninf, self.since):
+            w.u64(v)
+
+    def load(self, r) -> None:
+        self.dq = _load_time_pairs(r)
+        self.acc.load(r)
+        self.pinf, self.ninf, self.since = r.u64(), r.u64(), r.u64()
+        r.check(self.pinf == sum(1 for _, v in self.dq if v == _INF)
+                and self.ninf == sum(1 for _, v in self.dq if v == -_INF), "infinity counts that don't match the window")
+        r.check(self.since < max(len(self.dq), 1), "a recompute counter out of range")
 
 
 class TimeVar:
@@ -686,6 +892,21 @@ class TimeVar:
             v = 0.0
         return math.sqrt(v) if self.std else v
 
+    def save(self, w) -> None:
+        _save_pairs(self.dq, w)
+        for v in (self.inf, self.since, self.k):
+            w.u64(v)
+        for v in (self.pivot, self.mean, self.m2):
+            w.f64(v)
+
+    def load(self, r) -> None:
+        self.dq = _load_time_pairs(r)
+        self.inf, self.since, self.k = r.u64(), r.u64(), r.u64()
+        self.pivot, self.mean, self.m2 = r.f64(), r.f64(), r.f64()
+        finite = sum(1 for _, v in self.dq if math.isfinite(v))
+        r.check(self.k == finite and self.inf == len(self.dq) - finite, "value counts that don't match the window")
+        r.check(self.since < max(len(self.dq), 1), "a recompute counter out of range")
+
 
 class TimeExt:
     """Min or max over a time window: a monotonic deque of (t, x)."""
@@ -711,6 +932,12 @@ class TimeExt:
                     dq.pop()
             dq.append((t, x))
         return dq[0][1] if dq else NAN
+
+    def save(self, w) -> None:
+        _save_pairs(self.dq, w)
+
+    def load(self, r) -> None:
+        self.dq = _load_time_pairs(r)
 
 
 class TimeEma:
@@ -742,6 +969,15 @@ class TimeEma:
             self.m = x
         self.last = t
         return self.m
+
+    def save(self, w) -> None:
+        for v in (self.m, self.old, self.last):
+            w.f64(v)
+        w.bool(self.started)
+
+    def load(self, r) -> None:
+        self.m, self.old, self.last = r.f64(), r.f64(), r.f64()
+        self.started = r.bool()
 
 
 TIME_OPS = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax", "tema"}
@@ -1087,6 +1323,21 @@ class Broker:
         out[13], out[14] = self.pend_limit, 1.0 if moc else 0.0
         return out
 
+    _STATE = ("cash", "qty", "avg", "entry_comm", "pend", "pend_limit", "pend_stop", "pend_target", "stop", "target")
+
+    def save(self, w) -> None:
+        """Snapshots (Rust's `Broker::save`): the position, cash, pending order and brackets, then the two flags."""
+        for name in self._STATE:
+            w.f64(getattr(self, name))
+        w.bool(self.pend_exit)
+        w.bool(self.pinned)
+
+    def load(self, r) -> None:
+        for name in self._STATE:
+            setattr(self, name, r.f64())
+        self.pend_exit = r.bool()
+        self.pinned = r.bool()
+
 
 # --- the portfolio broker (design 0015) ----------------------------------------
 # One cross-lane node, `portfolio`: target weights per instrument, one shared
@@ -1221,6 +1472,38 @@ class Portfolio:
                            (self._comm, 0.0), (self._idx, 0)):
                 arr.append(v)
             self.n += 1
+
+    # --- snapshots (design 0015 §12, 0006 D7): Rust's `Portfolio::save` --------------
+    # The state: the lane count, then lane by lane its units, mark (NaN: no mark
+    # yet), pending order, the pending order's commission and missed count, then
+    # the account: cash, the last timestamp, the costs and borrow so far, the
+    # stopped and liquidating flags, and the scaled, clipped and shortfall
+    # counters. The scratch arrays (`_w` ... `_idx`) are rewritten before they
+    # are read on every row, so they are not state.
+    _LANE = ("units", "mark", "pending", "pend_comm", "missed")
+
+    def save(self, w) -> None:
+        w.u64(self.n)
+        for j in range(self.n):
+            for name in self._LANE:
+                w.f64(getattr(self, name)[j])
+        for v in (self.cash, self.last_t, self.costs, self.borrowed):
+            w.f64(v)
+        w.bool(self.stopped)
+        w.bool(self.liquidating)
+        for v in (self.scaled, self.clipped, self.shortfalls):
+            w.u64(v)
+
+    def load(self, r, lanes: int) -> None:
+        """Load into a fresh portfolio of ``lanes`` lanes (the stream's); another count is corrupt."""
+        n = r.u64()
+        r.check(n == lanes and n == self.n, "a portfolio's lane count differs from the stream's")
+        for j in range(n):
+            for name in self._LANE:
+                getattr(self, name)[j] = r.f64()
+        self.cash, self.last_t, self.costs, self.borrowed = r.f64(), r.f64(), r.f64(), r.f64()
+        self.stopped, self.liquidating = r.bool(), r.bool()
+        self.scaled, self.clipped, self.shortfalls = r.u64(), r.u64(), r.u64()
 
     # --- pieces --------------------------------------------------------------------
     def _comm_at(self, q, px) -> float:
@@ -1678,6 +1961,27 @@ def cs_row(op, params, x, by, among, present) -> list:
     return out
 
 
+# --- snapshots (design 0006, D7): which kernel's state follows each node --------
+# The tags of `engine/src/kernels.rs` and `ir.rs` (0 for a node without state).
+TAG_SCAN, TAG_BROKER, TAG_ACCOUNT, TAG_PORTFOLIO = 40, 41, 42, 43
+_TAGS = {
+    "lag": 1, "rsum": 2, "rmean": 2, "rvar": 3, "rstd": 3, "rmin": 4, "rmax": 4, "ema": 5, "cumsum": 6,
+    "cummax": 7, "cummin": 7, "expmean": 8, "expstd": 8, "ffill": 9, "barssince": 10, "rcount": 11,
+    "icumsum": 20, "irsum": 21,
+    "trsum": 30, "trmean": 30, "trvar": 31, "trstd": 31, "trmin": 32, "trmax": 32, "tema": 33,
+    "scan": TAG_SCAN, "broker": TAG_BROKER, ACCOUNT: TAG_ACCOUNT, PORTFOLIO: TAG_PORTFOLIO,
+}
+
+
+def node_tag(op: str) -> int:
+    return _TAGS.get(op, 0)
+
+
+def _kernel(fn):
+    """The kernel object behind a node's function: a bound ``step`` method's object, or the object itself."""
+    return getattr(fn, "__self__", fn)
+
+
 class _Rows:
     """Row schedule over a list of IR nodes: every node runs once per call."""
 
@@ -1718,6 +2022,30 @@ class _Rows:
                 vals[i] = self.fns[i](*[vals[a] for a in node.args])
         return vals
 
+    def save(self, w) -> None:
+        """Every node's state, in order: its tag, then its kernel's (Rust's `save_ops`)."""
+        for node, fn in zip(self.nodes, self.fns):
+            tag = node_tag(node.op)
+            w.u8(tag)
+            if tag == TAG_ACCOUNT:
+                w.f64(fn.held[0])
+            elif tag == TAG_PORTFOLIO:
+                fn.k.save(w)
+            elif tag:
+                _kernel(fn).save(w)
+
+    def load(self, r) -> None:
+        """Load what ``save`` wrote into these nodes, fresh ones of the same program."""
+        for node, fn in zip(self.nodes, self.fns):
+            tag = node_tag(node.op)
+            r.check(r.u8() == tag, "a node's kernel differs from the program's")
+            if tag == TAG_ACCOUNT:
+                fn.held[0] = r.f64()
+            elif tag == TAG_PORTFOLIO:
+                fn.k.load(r, 1)
+            elif tag:
+                _kernel(fn).load(r)
+
 
 class Scan:
     """Recursive state. Each tick: if any capture is NaN, output NaN and keep
@@ -1740,12 +2068,32 @@ class Scan:
         self.state = [vals[o] for o in self.outputs]
         return self.state
 
+    def save(self, w) -> None:
+        """Its state variables, then its body's nodes (Rust's `Scan::save`)."""
+        w.f64s(self.state)
+        self.rows.save(w)
+
+    def load(self, r) -> None:
+        self.state = r.f64s(self.k)
+        self.rows.load(r)
+
 
 class PyProgram:
-    """Executes an IR program (see ``compiler.IR``)."""
+    """Executes an IR program (see ``compiler.IR``). ``text`` is the program's
+    text as the Rust engine loads it (a saved signal's IR 7 / 8, else
+    ``ir.to_text()``): its fingerprint identifies the program in snapshots."""
 
-    def __init__(self, ir):
+    def __init__(self, ir, text: str | None = None):
         self.ir = ir
+        self.text = text
+        self._fingerprint = None
+
+    @property
+    def fingerprint(self) -> int:
+        """``Program::fingerprint()`` of the program's text (design 0006, §5.1)."""
+        if self._fingerprint is None:
+            self._fingerprint = _snap.fingerprint(self.text if self.text is not None else self.ir.to_text())
+        return self._fingerprint
 
     def batch(self, columns: list[np.ndarray]) -> np.ndarray:
         """Column schedule: run each node over its full input column. A
@@ -1908,10 +2256,18 @@ class PyProgram:
             cols[i] = [f(a0[t], a1[t], a2[t]) for t in range(T)]
 
     def stream(self) -> "PyStream":
-        return PyStream(self.ir)
+        return PyStream(self.ir, self)
 
     def panel_stream(self) -> "PyPanelStream":
-        return PyPanelStream(self.ir)
+        return PyPanelStream(self.ir, self)
+
+    def restore(self, data) -> "PyStream":
+        """A stream with the state in ``data``, a snapshot of a stream of this program."""
+        return PyStream.restore(self, data)
+
+    def restore_panel(self, data) -> "PyPanelStream":
+        """A live panel with the state in ``data``, a snapshot of a panel stream of this program."""
+        return PyPanelStream.restore(self, data)
 
 
 class PyStream:
@@ -1920,12 +2276,17 @@ class PyStream:
     Like the Rust engine's stream, it rejects a tick whose timestamp is NaN or
     older than the last one, before any node runs, so the tick changes nothing."""
 
-    def __init__(self, ir):
+    def __init__(self, ir, program: PyProgram | None = None):
         self.ir = ir
-        self.overflow = _Overflow() if ir.ticked else None
-        self.rows = _Rows(ir.nodes, self.overflow)
+        self.program = program if program is not None else PyProgram(ir)
+        # Overflows are counted only in a ticked program; the count lives here
+        # either way, so a snapshot's header round-trips. Live, the overflow
+        # row stays 0, as in Rust's row schedule.
+        self.overflow = _Overflow()
+        self.rows = _Rows(ir.nodes, self.overflow if ir.ticked else None)
         self._times = [(i, name) for i, (name, ty) in enumerate(ir.inputs) if ty.is_time]
         self._last = [-math.inf] * len(self._times)
+        self.ticks = 0
 
     def _accept(self, inputs) -> None:
         for (i, name), last in zip(self._times, self._last):
@@ -1938,13 +2299,36 @@ class PyStream:
 
     @property
     def overflowed(self):
-        return 0 if self.overflow is None else self.overflow.count
+        return self.overflow.count
 
     def _run(self, inputs):
-        values = self.rows.run(inputs)
-        if self.overflow is not None:
-            self.overflow.row += 1
-        return values
+        self.ticks += 1
+        return self.rows.run(inputs)
+
+    # --- snapshots (design 0006, D7) ---------------------------------------------
+    def snapshot(self) -> bytes:
+        """The stream's exact state, in the Rust engine's snapshot format (version 1)."""
+        w = _snap.Writer()
+        w.header(_snap.KIND_STREAM, self.program.fingerprint, [i for i, _ in self._times], self.ticks,
+                 self.overflow.header())
+        for t in self._last:
+            w.f64(t)
+        self.rows.save(w)
+        return w.seal()
+
+    @classmethod
+    def restore(cls, program: PyProgram, data) -> "PyStream":
+        """A fresh stream of ``program`` loaded with ``data``; raises a
+        ``weir.snapshot.SnapshotError`` (and builds nothing) if it is refused."""
+        s = cls(program.ir, program)
+        r, ticks, overflow = _snap.open_snapshot(data, _snap.KIND_STREAM, program.fingerprint,
+                                                 [i for i, _ in s._times])
+        s.ticks = ticks
+        s.overflow.restore(*overflow)
+        s._last = [_load_time(r) for _ in s._times]
+        s.rows.load(r)
+        r.finish()
+        return s
 
     def update(self, inputs) -> float:
         """One tick; the first output (the only one for most signals)."""
@@ -1974,6 +2358,12 @@ class PyStream:
         return out
 
 
+def _load_time(r) -> float:
+    t = r.f64()
+    r.check(not _isnan(t), "a NaN timestamp")
+    return t
+
+
 class _Lane:
     """One instrument of a live panel: its kernels, node values and last timestamps."""
 
@@ -1994,9 +2384,12 @@ class PyPanelStream:
     first row. Fewer lanes, a NaN timestamp or a timestamp going back within a
     lane is rejected before anything changes."""
 
-    def __init__(self, ir):
+    def __init__(self, ir, program: PyProgram | None = None):
         self.ir = ir
-        self.overflow = _Overflow() if ir.ticked else None
+        self.program = program if program is not None else PyProgram(ir)
+        self.overflow = _Overflow()  # as PyStream's
+        self._kov = self.overflow if ir.ticked else None  # what the kernels count into
+        self.ticks = 0
         self._times = [(i, name) for i, (name, ty) in enumerate(ir.inputs) if ty.is_time]
         self._lanes: list = []
         nodes = ir.nodes
@@ -2025,7 +2418,7 @@ class PyPanelStream:
 
     @property
     def overflowed(self) -> int:
-        return 0 if self.overflow is None else self.overflow.count
+        return self.overflow.count
 
     def reserve_lanes(self, lanes: int) -> None:
         """Nothing to reserve in Python (Rust's ``PanelStream::reserve_lanes``)."""
@@ -2035,12 +2428,79 @@ class PyPanelStream:
         kernels = []
         for node, kind in zip(self.ir.nodes, self._kind):
             if kind == "multi":
-                kernels.append(make_multi(node, self.overflow))
+                kernels.append(make_multi(node, self._kov))
+            elif kind == "portfolio":
+                kernels.append(Portfolio(node.params))  # the lane's copy: never stepped, written as an empty state
             elif kind == "fn":
-                kernels.append(_node_fn(node.op, node.params, self.overflow))
+                kernels.append(_node_fn(node.op, node.params, self._kov))
             else:
                 kernels.append(None)
         return _Lane(kernels, [NAN] * len(self.ir.nodes), [-math.inf] * len(self._times))
+
+    def _add_lanes(self, n: int) -> None:
+        """Grow to ``n`` lanes, each with fresh state (a listing)."""
+        while len(self._lanes) < n:
+            self._lanes.append(self._fresh_lane())
+            for held in self._held.values():
+                held.append(NAN)
+        for k in self._portfolios.values():
+            k.add_lanes(n)  # fresh lanes, holding nothing
+
+    # --- snapshots (design 0006, D7 and §10's panel extension) -------------------
+    def snapshot(self) -> bytes:
+        """The panel's exact state in the snapshot format: every lane so far
+        (present now or not), each with its last timestamps and its nodes; a
+        ``cs_account`` lane's held value with its lane. A portfolio node is
+        cross-lane: each lane's copy of it (never stepped) writes an empty
+        state after its tag, as Rust's lanes do, and the portfolio's state
+        (design 0015 §12) follows the last lane, one portfolio after another
+        in node order."""
+        w = _snap.Writer()
+        w.header(_snap.KIND_PANEL, self.program.fingerprint, [i for i, _ in self._times], self.ticks,
+                 self.overflow.header())
+        w.u64(len(self._lanes))
+        nodes = self.ir.nodes
+        for j, lane in enumerate(self._lanes):
+            for t in lane.last:
+                w.f64(t)
+            for i, (node, kind) in enumerate(zip(nodes, self._kind)):
+                tag = node_tag(node.op)
+                w.u8(tag)
+                if kind == "account":
+                    w.f64(self._held[i][j])
+                elif tag:
+                    _kernel(lane.kernels[i]).save(w)
+        for i in sorted(self._portfolios):
+            self._portfolios[i].save(w)
+        return w.seal()
+
+    @classmethod
+    def restore(cls, program: PyProgram, data) -> "PyPanelStream":
+        """A fresh panel stream of ``program`` loaded with ``data``: its lanes
+        are added first, then loaded. Raises a ``weir.snapshot.SnapshotError``."""
+        s = cls(program.ir, program)
+        r, ticks, overflow = _snap.open_snapshot(data, _snap.KIND_PANEL, program.fingerprint,
+                                                 [i for i, _ in s._times])
+        s.ticks = ticks
+        s.overflow.restore(*overflow)
+        nodes = program.ir.nodes
+        lanes = r.len(len(nodes))  # each lane takes at least a tag per node
+        s._add_lanes(lanes)
+        for j, lane in enumerate(s._lanes):
+            lane.last = [_load_time(r) for _ in s._times]
+            for i, (node, kind) in enumerate(zip(nodes, s._kind)):
+                tag = node_tag(node.op)
+                r.check(r.u8() == tag, "a node's kernel differs from the program's")
+                if kind == "account":
+                    s._held[i][j] = r.f64()
+                elif kind == "portfolio":
+                    lane.kernels[i].load(r, 0)
+                elif tag:
+                    _kernel(lane.kernels[i]).load(r)
+        for i in sorted(s._portfolios):
+            s._portfolios[i].load(r, lanes)
+        r.finish()
+        return s
 
     def update(self, values, presence) -> np.ndarray:
         """``values`` (N, inputs), ``presence`` (N,) -> outputs (N, n_outputs), NaN where absent."""
@@ -2060,12 +2520,7 @@ class PyPanelStream:
                 if got < last:
                     raise ValueError(f"engine rejected the cross-section: timestamp `{name}` of lane {j} went "
                                      f"backwards ({got:.0f} us after {last:.0f} us)")
-        while len(self._lanes) < N:
-            self._lanes.append(self._fresh_lane())
-            for held in self._held.values():
-                held.append(NAN)
-        for k in self._portfolios.values():
-            k.add_lanes(N)  # a listing: fresh lanes, holding nothing
+        self._add_lanes(N)
         lanes = self._lanes
         for j in present:
             lanes[j].last = [rows[j][i] for i, _ in self._times]
@@ -2104,8 +2559,7 @@ class PyPanelStream:
                     v[i:i + len(out)] = out
                 else:
                     v[i] = lanes[j].kernels[i](*[v[a] for a in node.args])
-        if self.overflow is not None:
-            self.overflow.row += 1
+        self.ticks += 1  # live, the overflow row stays 0, as in Rust's row schedule
         out = np.full((N, len(self.ir.outputs)), NAN)
         for j in present:
             out[j] = [lanes[j].vals[o] for o in self.ir.outputs]

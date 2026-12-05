@@ -184,7 +184,7 @@ Within a row, fills run in two passes: every sell (Δ < 0 on a long, or a short 
 
 - **IR 9** is IR 8 plus `portfolio` (0006's rule: a new op is a new version). The refused-version golden `v9_future` becomes `v10_future`. New goldens: `v9_portfolio.panel-golden` (listings, delistings with positions open, a gap at a rebalance, a NaN open, a cash shortfall, lots and `min_notional`) and `v9_portfolio.golden` (one instrument).
 - **`save()`** writes portfolio programs like any panel program; `weir-run --panel` runs them.
-- **Snapshots (0006 D7, LUC-42):** the portfolio node writes its lane count, then each lane's state and the account's, as raw `f64` bits; a lane count that doesn't match the stream is `Corrupt`. Restoring adds lanes first, then loads.
+- **Snapshots (0006 D7, LUC-42):** the portfolio node writes its lane count, then each lane's state and the account's, as raw `f64` bits; a lane count that doesn't match the stream is `Corrupt`. Restoring adds lanes first, then loads. The layout, byte by byte, is in §12 (phase 2 as built); the Python engine writes the same bytes (LUC-60), and `tests/test_snapshots.py` checks that both engines' snapshots of random portfolios are byte-identical and that each restores the other's.
 - **C ABI:** nothing new. The node's outputs are ordinary panel outputs, so `weir_panel_batch` and `weir_stream_update_panel` carry them.
 
 ## 6. Live (D13)
@@ -193,7 +193,7 @@ Within a row, fills run in two passes: every sell (Δ < 0 on a long, or a short 
 - **What a step returns:** `step.intents`, one per instrument with a non-zero order at a rebalancing close: the signed quantity, already in lots and above `min_notional`, and the target weight. `step.expected_fills` at the next step: quantity, price and cost per instrument, after any shortfall scaling. Comparing them with the real fills measures slippage, as 0014 D2 intends. `step.delist_closes` lists the forced closes.
 - **Delisting live** is the caller's `_delist` flag on the last bar, as in 0004 §10. `live()` refuses `fills="close"` and `absent="last_close"` with a `ValueError` naming the parameter.
 - **Late ticks** (0004 D6): a late instrument is absent at *t*. If *t* is a rebalancing close, it gets no target and the rest are sized on the tradable equity (D10); if *t* is a fill row, its order is dropped and counted. Both are in the log, so the backtest of the log does the same.
-- **Restarts:** a snapshot (LUC-42) taken after any `update` restores the portfolio, pending intents included. The restored stream continues bit for bit, as 0006 §5.3 requires of every node.
+- **Restarts:** a snapshot (LUC-42; from Python with LUC-60's `save_state` / `weir.load_state`) taken after any `update` restores the portfolio, pending intents included. The restored stream continues bit for bit, as 0006 §5.3 requires of every node.
 - **Rust:** `PanelStream::update` runs the portfolio with no Python in the process. The intents are the `order` output column; turning them into named orders is the caller's job, as for the broker's columns (0006 §8).
 
 ## 7. Validation against the crypto study (D14)
