@@ -76,16 +76,29 @@ Publishing to PyPI uses [trusted publishing](https://docs.pypi.org/trusted-publi
 
 ### One-time setup for crates.io (owner)
 
-The Rust crate `weir-signals` (`engine/`) is published from `.github/workflows/crates.yml`, with an API token. Its first release is planned for phase 5 of [design 0006](docs/design/0006-rust-api.md), after snapshots, in lockstep with the PyPI version; until then, keep publishing off. `weir-capi` is never published (`publish = false`).
+The Rust crate `weir-signals` (`engine/`) is published from `.github/workflows/crates.yml`, with an API token. Its first release goes out with the next PyPI release, in lockstep (phase 5 of [design 0006](docs/design/0006-rust-api.md), now that snapshots run from Python too): see [The first lockstep release](#the-first-lockstep-release-pypi-and-cratesio) below. Until then, keep publishing off. `weir-capi` is never published (`publish = false`).
 
 1. **The token.** On crates.io, under *Account Settings → API Tokens*, create a token with the scopes `publish-new` and `publish-update`, limited to the crate `weir-signals`, expiring in 90 days. Save it in GitHub as the repository secret `CARGO_REGISTRY_TOKEN` (*Settings → Secrets and variables → Actions → Secrets*). It is only read by the publish job, which runs in the `crates-io` environment.
 2. **The token expires after 90 days.** Note the date. Before a release after that, create a new token the same way and replace the secret's value; an expired token makes the publish job fail with a 403, and nothing is published. After the first release, `publish-update` alone is enough. (crates.io also offers trusted publishing, as PyPI does, which needs no token at all; it can only be set up once the crate exists.)
 3. **The environment.** In *Settings → Environments*, create an environment named `crates-io`, add yourself as a required reviewer, and under *Deployment branches and tags* allow only tags matching `v*`.
 4. **Turn publishing on** (phase 5): add a repository variable `CRATES_PUBLISH` with the value `true`. Until it exists, the publish job is skipped on every tag; the package is still built, documented and checked with a dry run on every PR.
 
+### The first lockstep release (PyPI and crates.io)
+
+The first release of the crate shares its version with a PyPI release (design 0006, D9). Nothing is published until you tag. In order:
+
+1. **Before the release PR:** do the one-time crates.io setup above (the token, created close to the release because it expires in 90 days, the `CARGO_REGISTRY_TOKEN` secret and the `crates-io` environment), but don't set `CRATES_PUBLISH` yet.
+2. **Bump both versions** to the release's, e.g. `0.4.0`: `version` in `pyproject.toml`, `engine/Cargo.toml` and `engine-capi/Cargo.toml`, and `__version__` in `python/weir/__init__.py`; run `cargo build` so `Cargo.lock` follows. Move the README roadmap's "On `main`, not yet released" items to "Done" with the version. Open the PR and merge it with the `wheels` and `crates` workflows green (the `crates` workflow's dry run and `msrv` job check the package exactly as crates.io will get it).
+3. **Set `CRATES_PUBLISH` to `true`** (*Settings → Secrets and variables → Actions → Variables*) **before tagging**: the `crates` workflow reads it when the tag's run starts, so a tag pushed first publishes to PyPI only. (`PYPI_PUBLISH` is already `true`.)
+4. **Tag** the merge commit and push the tag, as in step 2 of [Each release](#each-release).
+5. **Approve the `pypi` deployment** in the `wheels` run. Once PyPI has the release, **approve the `crates-io` deployment** in the `crates` run. If the PyPI upload fails, reject `crates-io`, fix, and release the next version on both.
+6. Check both pages: `pip install weir-signals==0.4.0` in a fresh environment, and a new Cargo project with `weir-signals = "0.4.0"` that loads a saved program and restores a snapshot from Python (`Stream::restore`); check that [docs.rs](https://docs.rs/weir-signals) built the docs.
+
+From then on, every release is [Each release](#each-release) with `CRATES_PUBLISH` left on.
+
 ### Each release
 
-1. Set the same version in `pyproject.toml` (`version`), `engine/Cargo.toml` and `engine-capi/Cargo.toml` (`version`), then run `cargo build` at the repository root so `Cargo.lock` picks it up (the build uses `--locked`). Commit, open a PR, merge it to `main` with the `wheels` workflow green.
+1. Set the same version in `pyproject.toml` (`version`), `engine/Cargo.toml` and `engine-capi/Cargo.toml` (`version`) and `python/weir/__init__.py` (`__version__`), then run `cargo build` at the repository root so `Cargo.lock` picks it up (the build uses `--locked`). Commit, open a PR, merge it to `main` with the `wheels` workflow green.
 2. Tag the merge commit and push the tag:
 
    ```bash
