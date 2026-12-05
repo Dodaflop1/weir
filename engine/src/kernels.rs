@@ -593,12 +593,12 @@ impl Neumaier {
     }
 
     /// The sum and its compensation term, both.
-    pub fn save(&self, w: &mut Writer) {
+    pub(crate) fn save(&self, w: &mut Writer) {
         w.f64(self.s);
         w.f64(self.c);
     }
 
-    pub fn load(&mut self, r: &mut Reader) -> Loaded {
+    pub(crate) fn load(&mut self, r: &mut Reader) -> Loaded {
         self.s = r.f64()?;
         self.c = r.f64()?;
         Ok(())
@@ -1622,7 +1622,7 @@ impl Timed {
         }
     }
 
-    pub fn save(&self, w: &mut Writer) {
+    pub(crate) fn save(&self, w: &mut Writer) {
         match self {
             Timed::Sum(k) => k.save(w),
             Timed::Var(k) => k.save(w),
@@ -1631,7 +1631,7 @@ impl Timed {
         }
     }
 
-    pub fn load(&mut self, r: &mut Reader) -> Loaded {
+    pub(crate) fn load(&mut self, r: &mut Reader) -> Loaded {
         match self {
             Timed::Sum(k) => k.load(r),
             Timed::Var(k) => k.load(r),
@@ -1827,11 +1827,11 @@ impl Stateful {
         }
     }
 
-    pub fn save(&self, w: &mut Writer) {
+    pub(crate) fn save(&self, w: &mut Writer) {
         dispatch!(self, k => k.save(w))
     }
 
-    pub fn load(&mut self, r: &mut Reader) -> Loaded {
+    pub(crate) fn load(&mut self, r: &mut Reader) -> Loaded {
         dispatch!(self, k => k.load(r))
     }
 
