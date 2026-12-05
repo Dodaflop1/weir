@@ -55,22 +55,43 @@ def momentum(close: Price, quote_volume: Notional) -> {"liquid": Bool, "rank7": 
   - The survivor-only warning **W0901 is quiet on the full universe and fires on the survivors-only one.** Both are shown in [results.txt](results.txt).
   - Weir ran on its **Python reference engine**: `engine="auto"` picks Python for programs with `cs_*` operators until Rust support lands. It took 5 s for 784,024 coin-days.
 
-**Portfolios are a short pandas/numpy step** (`simulate` in study.py). It is the only code that looks forward, and it does so explicitly:
+**Portfolios are Weir `@portfolio` strategies** ([design 0015](../../docs/design/0015-portfolio-broker.md)), also in [study.py](study.py). The `momentum` signal is called inside them, so Weir's compiler checks the whole pipeline, weights and schedule included, for lookahead. The long-only 7-day version, simplified (study.py builds every portfolio from one function):
 
-- **Timing:** ranks computed at the close of Monday *t* set target weights at that close. The positions then earn the price path from that close to the next Monday's close. Bars are Binance's UTC days, so "Monday's close" is 23:59:59 UTC on Monday.
+```python
+@portfolio(capital=1.0, costs=Costs(commission_pct=0.1))   # plus the rules below
+def momentum_portfolio(t: Time, open: Price, close: Price, quote_volume: Notional) -> Weights:
+    m = momentum(close, quote_volume)
+    liquid, rank = m["liquid"], m["rank7"]
+    top = where(rank > 0.8, 1.0, 0.0)
+    return Weights(top / cs_sum(top),                         # equal weights on the top quintile
+                   rebalance=(weekday(t, "UTC") == 0) & (cs_count(where(liquid, 1.0, NAN)) >= 20))
+```
+
+- **Timing:** ranks computed at the close of Monday *t* set target weights at that close. Bars are Binance's UTC days, so "Monday's close" is 23:59:59 UTC on Monday.
+- **Two sets of rules.** The published results use the rules the study was first run with, in pandas: the positions are bought at the same Monday close the ranks read and earn the price path from there to the next Monday's close. Weir's own defaults are more realistic, and [their row](#weirs-default-rules) is shown next to them. The difference is five switches of the `@portfolio` decorator:
+
+  | | Published rules (`PUBLISHED` in study.py) | Weir's defaults (`DEFAULTS`) |
+  |---|---|---|
+  | Fills | at the decision close (`fills="close"`, an optimistic baseline that Weir flags with W0907) | at the next open, Tuesday 00:00 UTC |
+  | Fees | 0.1% of the turnover measured at the pre-trade equity (`cost_basis="pre_trade"`) | 0.1% of each fill's own notional |
+  | A coin with no row on a Monday | traded at its last close, as a forward-filled price would be (`absent="last_close"`) | doesn't trade |
+  | A coin that delists while held | held at its last close until the next Monday, sold there (`_delist` off) | closed at its last close |
+  | Cash | fully invested (`cash_buffer=0`) | 1% of equity kept in cash at each rebalance |
+
+  Under the published rules the `@portfolio` versions reproduce the pandas simulation the study was published with (now `tests/crypto_momentum_oracle.py`) to within float noise (below 1e-14 relative on every equity row on the test panels).
 - **Portfolios:**
-  - **Long/short:** equal-weight top quintile (`rank > 0.8`) minus equal-weight bottom quintile (`rank ≤ 0.2`), with a gross exposure of 2. This is the theoretical factor: Binance spot can't short, and many of these coins couldn't be borrowed anywhere.
+  - **Long/short:** equal-weight top quintile (`rank > 0.8`) minus equal-weight bottom quintile (`rank ≤ 0.2`), with a gross exposure of 2 (`long_only=False, max_gross=2`). This is the theoretical factor: Binance spot can't short, and many of these coins couldn't be borrowed anywhere.
   - **Long-only:** the top quintile, equal-weight. This is the version you can trade.
-  - **Benchmarks:** the equal-weight liquid universe, rebalanced weekly, and buy-and-hold BTC.
-- **Costs:** 0.1% per side (Binance's spot taker fee), charged on turnover, which is the sum of |target − current weight| at each rebalance. The zero-cost results are shown too.
-- **Delisting while held:** the coin is valued at its last available close until the next rebalance, then sold. LUNA's last close was $0.00005, against a peak of $116, and that loss is booked. 25–36 long-only holdings and 127–141 long/short holdings delisted during their week.
+  - **Benchmarks:** the equal-weight liquid universe, rebalanced weekly, and buy-and-hold BTC (bought on the first rebalance).
+- **Costs:** 0.1% per side (Binance's spot taker fee). Under the published rules it is charged on turnover, which is the sum of |target − current weight| at each rebalance. The zero-cost results are shown too.
+- **Delisting while held:** under the published rules the coin is valued at its last available close until the next rebalance, then sold; under Weir's defaults it is sold at that close. Either way LUNA's last close was $0.00005, against a peak of $116, and that loss is booked. 25–36 long-only holdings and 127–141 long/short holdings delisted during their week.
 - **Statistics:** these reuse `weir.research.stats`, the same code as the [TradingView case study](../tradingview-strategies/). It gives:
   - the Sharpe ratio, annualised from daily mark-to-market returns (365 days), with a 95% interval from Lo's (2002) standard error
   - total return and maximum drawdown
   - the Sharpe of each half of the sample
 
   The study adds annual return (CAGR) and weekly turnover.
-- **Random control:** 300 runs that keep everything except the ranking. Each run uses random ranks among the same liquid pairs, on the same Mondays, with the same quintiles and costs.
+- **Random control:** 300 runs that keep everything except the ranking. Each run is the same `@portfolio` on random ranks among the same liquid pairs, on the same Mondays, with the same quintiles, costs and (published) rules.
 - **Survivorship test:** everything is re-run on only the 503 pairs still trading on the archive's last day. That is the universe you get by downloading the pairs an exchange lists today.
 
 ## Results
@@ -121,8 +142,8 @@ Sharpe ratio (and annual return) with costs, on the full universe and on the 503
   - The 28-day long/short factor returned +77% a year (Sharpe +0.40) instead of −15%.
   - A momentum backtest that hasn't looked at its biggest daily returns shouldn't be trusted. The swap rule now in `fetch_data.py` is a heuristic: it catches the swaps in this archive, but it is not a complete corporate-actions record.
 - **Weekly momentum only.** This doesn't test monthly or longer lookbacks, time-series (trend) momentum, or volatility-scaled weights. Those can behave differently, and the 28-day version is the least bad of the three tested here.
-- **Execution is assumed at the daily close,** with no slippage beyond the 0.1% fee. Many of the coins near the $1M liquidity floor would cost more to trade than that.
-- **Shorting is theoretical.** Most of the bottom-quintile coins couldn't be borrowed, and margin-account liquidations are ignored. A short book can lose more than its equity, and the simulation stops at zero.
+- **No slippage beyond the 0.1% fee.** The published results also fill at the daily close; [Weir's default rules](#weirs-default-rules) fill at the next open instead. Many of the coins near the $1M liquidity floor would cost more to trade than either.
+- **Shorting is theoretical.** Most of the bottom-quintile coins couldn't be borrowed, and margin-account liquidations are ignored. A short book can lose more than its equity; Weir liquidates it at zero (no run comes close: the worst drawdown is −92%).
 - **Delisted coins exit at their last archive close.** In reality, trading on a delisting coin often thins out before the last day, and withdrawals can stay open after it. Real exits could be better or worse than that close.
 - **One exchange.** Binance lists coins later and delists them more readily than smaller exchanges, which shapes the universe.
 
@@ -131,10 +152,12 @@ Sharpe ratio (and annual return) with costs, on the full universe and on the 503
 ```bash
 pip install numpy pandas
 python fetch_data.py     # ~26,000 small files into ./dl_binance, then ./data (both git-ignored); about an hour
-python study.py          # about 40 s
+python study.py          # about STUDY_MINUTES minutes, most of it the 300-run random control on both universes
 ```
 
 Past months in the archive don't change, but `fetch_data.py` always runs to the last published month, so a later run adds newer months and its numbers will differ.
+
+`study.py` needs the Rust engine (`python scripts/build_engine.py` from the repository root); without it Weir falls back to its Python engine, which gives the same bits about ten times slower.
 
 The tests run on synthetic panels and need no data (`python -m pytest tests/test_crypto_momentum.py`). They check that:
 
@@ -143,6 +166,9 @@ The tests run on synthetic panels and need no data (`python -m pytest tests/test
 - dropping delisted coins raises the equal-weight result
 - W0901 fires only on the survivor panel
 - a coin that crashes and delists is booked at its last close
-- the portfolio step matches small examples computed by hand
+- the pandas portfolio step the study was published with (`tests/crypto_momentum_oracle.py`) matches small examples computed by hand
+- the `@portfolio` strategies, under the published rules, reproduce that pandas step on panels with delistings while held, late listings, gaps and a crash: every equity row to 1e-10 relative and every turnover to 1e-12 (observed: about 1e-14), with the same counts of delisted holdings
+- the random control's `@portfolio` runs reproduce the published random draws
+- Weir's default rules keep a cash account's cash above zero and close delisted coins at their last close
 - the latest day is skipped
 - reuse and token swaps are split, while a real crash is not
