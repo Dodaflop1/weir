@@ -65,6 +65,9 @@ def _load():
     lib.weir_compile_with_time_inputs.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t,
                                                   ctypes.c_char_p, ctypes.c_size_t]
     lib.weir_compile_with_time_inputs.restype = ctypes.c_void_p
+    # Pointer results must be declared: ctypes' default restype (c_int) truncates them to 32 bits.
+    lib.weir_program_from_ir.argtypes = [ctypes.c_char_p]
+    lib.weir_program_from_ir.restype = ctypes.c_void_p
     lib.weir_program_free.argtypes = [ctypes.c_void_p]
     lib.weir_program_free.restype = None
     lib.weir_batch.argtypes = [ctypes.c_void_p, ctypes.POINTER(_dptr), ctypes.c_size_t, ctypes.c_size_t, _dptr,
