@@ -499,8 +499,22 @@ class Strategy(Signal):
         bars = pd.DataFrame(res.T, columns=list(self.output_names), index=long.index, copy=False)
         return PanelResult(bars, self, long, g)
 
-    def live(self, *, engine: str | None = None) -> "LiveStrategy":
-        return LiveStrategy(self, self._program(_engine(engine, self.ir)).stream())
+    def live(self, *, universe=None, engine: str | None = None):
+        """Per-bar intents and expected fills, one bar per ``update``.
+
+        With ``universe=[...]`` (a strategy with ``sleeves=``), a live panel:
+        ``update(t, {instrument: bar})`` takes one cross-section of finished
+        bars and returns a ``PanelStep`` (a ``Step`` per instrument, and the
+        account). See :class:`weir.live.LivePanelStrategy`."""
+        program = self._program(_engine(engine, self.ir))
+        if universe is not None:
+            if not self.sleeves:
+                raise ValueError(f"`{self.name}` has no sleeves: a live panel (several instruments) needs "
+                                 f"`@strategy(..., sleeves=n)`; each instrument trades capital / n with its own "
+                                 "broker (design 0004, D7)")
+            from .live import LivePanelStrategy
+            return LivePanelStrategy(self, program.panel_stream(), universe)
+        return LiveStrategy(self, program.stream())
 
     def __repr__(self) -> str:
         ins = ", ".join(f"{n}: {t.name}" for n, t in self.inputs)

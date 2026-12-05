@@ -345,6 +345,21 @@ instrument: ranks are all 1 and z-scores NaN. Put the data on a common clock
 first (resampling is a data step outside the signal)."""
 
 
+EXPLANATIONS["W0903"] = """Runtime warning: a late tick was dropped.
+
+A live panel's Assembler (design 0004, D6) closes a timestamp when every
+expected instrument has reported it, when any instrument reports a later
+timestamp, or when its deadline passes. A tick that arrives after its
+timestamp closed is late: it is dropped, so its instrument is absent at that
+timestamp, for its own state (`lag`, windows, its broker) too, exactly as the
+log records it. `backtest(live.log)` therefore still equals live.
+
+Each late tick is in `Assembler.late`, in the next closed step's `late`, and
+passed to `on_late`. If ticks are often late, raise the deadline, or check the
+feed's clocks: the watermark rule closes a timestamp as soon as any
+instrument reports a later one."""
+
+
 class WeirWarning(UserWarning):
     """A runtime warning from a backtest, e.g. W0901 (probably survivor-only data)."""
 

@@ -1436,6 +1436,9 @@ class PyProgram:
     def stream(self) -> "PyStream":
         return PyStream(self.ir)
 
+    def panel_stream(self) -> "PyPanelStream":
+        return PyPanelStream(self.ir)
+
 
 class PyStream:
     """Row schedule: every node runs once per tick.
@@ -1494,4 +1497,130 @@ class PyStream:
             out[:, t] = [vals[o] for o in self.ir.outputs]
         if T:
             self._last = [float(columns[i][-1]) for i, _ in self._times]
+        return out
+
+
+class _Lane:
+    """One instrument of a live panel: its kernels, node values and last timestamps."""
+
+    __slots__ = ("kernels", "vals", "last")
+
+    def __init__(self, kernels, vals, last):
+        self.kernels, self.vals, self.last = kernels, vals, last
+
+
+class PyPanelStream:
+    """Row schedule over a panel (design 0004, D6): one cross-section per call.
+
+    The Python twin of Rust's ``PanelStream``. Each lane (instrument) has its
+    own kernels and steps only when it is present (D2); a ``cs_*`` node reads
+    every present lane, in lane order; ``cs_account`` keeps each lane's
+    latest value. More lanes than before is a listing: each new lane gets
+    fresh kernels, exactly the state a backtest gives an instrument before its
+    first row. Fewer lanes, a NaN timestamp or a timestamp going back within a
+    lane is rejected before anything changes."""
+
+    def __init__(self, ir):
+        self.ir = ir
+        self.overflow = _Overflow() if ir.ticked else None
+        self._times = [(i, name) for i, (name, ty) in enumerate(ir.inputs) if ty.is_time]
+        self._lanes: list = []
+        nodes = ir.nodes
+        self._kind = []  # per node: "input", "const", "slot", "cs", "account", "multi" or "fn"
+        self._cs = {}
+        for i, node in enumerate(nodes):
+            if node.op in ("input", "const", "slot"):
+                self._kind.append(node.op)
+            elif node.op == ACCOUNT:
+                self._kind.append("account")
+            elif node.op in CS_OPS:
+                self._kind.append("cs")
+                self._cs[i] = cs_slots(nodes, node)
+            elif node.n_out > 1 or node.op == "scan":
+                self._kind.append("multi")
+            else:
+                self._kind.append("fn")
+        self._held = {i: [] for i, k in enumerate(self._kind) if k == "account"}
+
+    @property
+    def lanes(self) -> int:
+        return len(self._lanes)
+
+    @property
+    def overflowed(self) -> int:
+        return 0 if self.overflow is None else self.overflow.count
+
+    def reserve_lanes(self, lanes: int) -> None:
+        """Nothing to reserve in Python (Rust's ``PanelStream::reserve_lanes``)."""
+
+    def _fresh_lane(self) -> _Lane:
+        """A lane with fresh kernels (a listing)."""
+        kernels = []
+        for node, kind in zip(self.ir.nodes, self._kind):
+            if kind == "multi":
+                kernels.append(make_multi(node, self.overflow))
+            elif kind == "fn":
+                kernels.append(_node_fn(node.op, node.params, self.overflow))
+            else:
+                kernels.append(None)
+        return _Lane(kernels, [NAN] * len(self.ir.nodes), [-math.inf] * len(self._times))
+
+    def update(self, values, presence) -> np.ndarray:
+        """``values`` (N, inputs), ``presence`` (N,) -> outputs (N, n_outputs), NaN where absent."""
+        presence = [bool(p) for p in presence]
+        N = len(presence)
+        if N < len(self._lanes):
+            raise ValueError(f"engine rejected the cross-section: {N} lanes given, but the panel has "
+                             f"{len(self._lanes)}")
+        rows = [[float(v) for v in row] for row in np.asarray(values, dtype=np.float64).reshape(N, -1)] if N else []
+        present = [j for j in range(N) if presence[j]]
+        for j in present:  # timestamps, checked before anything changes
+            for k, (i, name) in enumerate(self._times):
+                got = rows[j][i]
+                last = self._lanes[j].last[k] if j < len(self._lanes) else -math.inf
+                if _isnan(got):
+                    raise ValueError(f"engine rejected the cross-section: timestamp `{name}` of lane {j} is NaN")
+                if got < last:
+                    raise ValueError(f"engine rejected the cross-section: timestamp `{name}` of lane {j} went "
+                                     f"backwards ({got:.0f} us after {last:.0f} us)")
+        while len(self._lanes) < N:
+            self._lanes.append(self._fresh_lane())
+            for held in self._held.values():
+                held.append(NAN)
+        lanes = self._lanes
+        for j in present:
+            lanes[j].last = [rows[j][i] for i, _ in self._times]
+        nodes = self.ir.nodes
+        for i, (node, kind) in enumerate(zip(nodes, self._kind)):
+            if kind == "cs" or kind == "account":
+                x = [lanes[j].vals[node.args[0]] if presence[j] else NAN for j in range(N)]
+                if kind == "account":
+                    r = account_row(node.params, x, presence, self._held[i])
+                else:
+                    has_by, has_among = self._cs[i]
+                    by = [lanes[j].vals[node.args[1]] if presence[j] else NAN for j in range(N)] if has_by else None
+                    among = ([lanes[j].vals[node.args[2]] if presence[j] else NAN for j in range(N)]
+                             if has_among else None)
+                    r = cs_row(node.op, node.params, x, by, among, presence)
+                for j in present:
+                    lanes[j].vals[i] = r[j]
+                continue
+            for j in present:
+                v = lanes[j].vals
+                if kind == "input":
+                    v[i] = rows[j][int(node.params[0])]
+                elif kind == "const":
+                    v[i] = node.params[0]
+                elif kind == "slot":
+                    pass  # written by the multi-output node just before it
+                elif kind == "multi":
+                    out = lanes[j].kernels[i].step([v[a] for a in node.args])
+                    v[i:i + len(out)] = out
+                else:
+                    v[i] = lanes[j].kernels[i](*[v[a] for a in node.args])
+        if self.overflow is not None:
+            self.overflow.row += 1
+        out = np.full((N, len(self.ir.outputs)), NAN)
+        for j in present:
+            out[j] = [lanes[j].vals[o] for o in self.ir.outputs]
         return out

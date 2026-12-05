@@ -8,6 +8,11 @@ and delist during the sample, so the universe changes over time. The signal:
 3. z-scores momentum within each sector (`by=sector`), among the liquid stocks,
 4. ranks the result across the whole market and picks the top 5.
 
+It then runs the same signal live: each stock's daily bar arrives as its own
+tick, in a random order, and an Assembler closes each day once every listed
+stock has reported (design 0004, D6). The live log, re-run as a backtest,
+gives the live values bit for bit, and they equal the backtest above.
+
 Run it with `python examples/cross_sectional.py`. The backtest uses the default
 engine choice (`engine="auto"`), so it runs on whichever engine supports panels.
 """
@@ -83,6 +88,37 @@ def main():
     top = last[last["pick"] == 1.0].sort_values("z", ascending=False)
     top = top.join(panel.xs(last_day, level="timestamp")["sector"])
     print(top[["sector", "z", "rank"]].round(3).to_string())
+
+    run_live(panel, out)
+
+
+def run_live(panel, out):
+    """The same signal live: one tick per stock per day, assembled into cross-sections."""
+    codes = {name: float(i) for i, name in enumerate(sorted(SECTORS))}  # live takes Category codes
+    times = panel.index.get_level_values("timestamp")
+    first = panel.index.get_level_values("instrument")[times == times.min()]
+    last_day = panel.reset_index().groupby("instrument")["timestamp"].max()
+    live = sector_momentum.live(universe=list(first))
+    asm = live.assembler(expect="universe", deadline="2s")   # wait for every listed stock, at most 2s
+    rng = np.random.default_rng(1)
+    for day, today in panel.groupby(level="timestamp"):
+        today = today.droplevel("timestamp")
+        for inst in today.index.difference(live.universe):
+            live.add(inst)                                      # a listing, announced before its first bar
+        for inst in rng.permutation(today.index):               # ticks arrive in any order
+            bar = today.loc[inst]
+            for step in asm.push(inst, day, close=bar.close, volume=bar.volume, sector=codes[bar.sector]):
+                pass                                            # step.values: {stock: outputs}; act on them here
+        for inst in last_day.index[last_day == day]:
+            live.remove(inst)                                   # delisted after today's bar
+    asm.flush()
+
+    replayed = sector_momentum.backtest(live.log)
+    reasons = pd.Series([reason for _, reason, _, _ in asm.closes]).value_counts().to_dict()
+    same = np.array_equal(replayed.reindex(out.index).to_numpy(), out.to_numpy(), equal_nan=True)
+    print(f"\nlive: {len(asm.closes)} days closed {reasons}, {len(asm.late)} late ticks; "
+          f"backtest(live.log) == backtest(panel), bit for bit: {same}")
+    assert same
 
 
 if __name__ == "__main__":

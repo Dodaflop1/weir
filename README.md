@@ -163,7 +163,7 @@ One broken value never causes a cascade of follow-on errors. `weir explain W0102
 | W0306 | a `cs_*` operator on a `scan`'s state, inside its step |
 | W040x | missing unit annotations, wrong return unit, calling a signal with the wrong units; W0405: malformed strategy orders |
 
-Panel backtests also raise two runtime warnings (`weir.WeirWarning`): **W0901** when no instrument delists over a long history (probably survivor-only data), and **W0902** when a signal with `cs_*` ops sees cross-sections of fewer than 2 instruments on average (data on different clocks).
+Panel backtests also raise two runtime warnings (`weir.WeirWarning`): **W0901** when no instrument delists over a long history (probably survivor-only data), and **W0902** when a signal with `cs_*` ops sees cross-sections of fewer than 2 instruments on average (data on different clocks). A live panel's assembler warns **W0903** for each tick it drops as late.
 
 ## Guarantees, and how they are tested
 
@@ -477,7 +477,35 @@ z = sector_momentum.backtest(close=wide_close, volume=wide_vol, sector=sector_by
 - **Ticked prices.** `cs_mean`, `cs_demean`, `cs_sum` and `cs_zscore` do arithmetic, so a `Price(tick=...)` input gives a plain `Price` (a mean of ticks is usually off the grid). `cs_rank`, `cs_count`, `cs_top` and `cs_bottom` only compare values and read the tick counts directly.
 - **Tested against pandas.** Ranks, counts and `cs_top` / `cs_bottom` match `groupby(...).rank(...)` / `transform("count")` bit for bit on random panels with NaNs, ties, listings and gaps, with and without `by=` and `among=`; sums, means, demeaned values and z-scores match to 1e-12 (relative to the group's largest value) and bit for bit an oracle that sums in instrument order.
 - **Both engines run panels.** `engine="auto"` runs a panel (and any program with `cs_*` operators) on the Rust engine, which gives the Python reference engine's bits exactly: each instrument is a *lane* with its own kernel state, stepped only on its own rows, and the `cs_*` kernels follow the same lane order, sort keys and NaN rules. Tests check this, and that feeding the cross-sections one at a time (Rust's `PanelStream`, lanes added as instruments list) gives the backtest's bits, on random panel programs and random panels of 1 to 12 instruments. A panel signal saves like any other (`signal.save(path)`), and runs from Rust with `Program::backtest_panel` and `PanelStream` ([Running signals from Rust](docs/rust.md#panels-many-instruments)).
-- **For now** `cs_*` operators can't be used on a `scan`'s state inside its step (W0306), and live panels from Python (`live(universe=...)` and the assembler that decides when a timestamp is complete) are not available yet. See [design 0004](docs/design/0004-cross-sectional.md).
+- **For now** `cs_*` operators can't be used on a `scan`'s state inside its step (W0306). See [design 0004](docs/design/0004-cross-sectional.md).
+
+### Live on many instruments
+
+`live(universe=[...])` runs a panel signal live. Each `update` takes one cross-section, the instruments present at that timestamp:
+
+```python
+live = sector_momentum.live(universe=["AAPL", "MSFT", "XOM"])
+out = live.update(t, {"AAPL": dict(close=189.2, volume=5.1e7, sector=3),
+                      "MSFT": dict(close=402.1, volume=2.2e7, sector=3)})   # XOM absent: keeps its state
+out["AAPL"]                                         # {instrument: value}, a dict per instrument for several outputs
+live.add("NEWCO")                                   # a listing; `live.remove(inst)` after a delisting
+
+# or per-instrument ticks, assembled into cross-sections
+asm = live.assembler(expect="universe", deadline="2s")
+for inst, t, row in feed:
+    for step in asm.push(inst, t, **row):           # zero or more closed timestamps
+        act(step.values, step.late, step.missing)
+asm.poll()                                          # from a timer: closes a timestamp whose deadline passed
+
+assert sector_momentum.backtest(live.log).equals(recorded)   # bit for bit
+```
+
+- **When is a timestamp complete?** The assembler closes *t* by an explicit rule, recorded in `asm.closes`: every expected instrument has reported *t* (`"complete"`), any instrument reports a later timestamp (`"watermark"`), or `deadline` has passed since *t*'s first tick (`"deadline"`; `poll()` checks, and so does every `push`). `flush()` closes the last one. `expect` is the live universe (so `add` and `remove` count) or a set of instruments. The deadline reads `clock=` (default `time.monotonic`), which tests replace with a fake one.
+- **Late ticks are dropped and reported.** A tick for a timestamp that has closed is dropped: its instrument is absent there, for its own state (`lag`, windows, its broker) too. It is listed in `asm.late` and in the next step's `late`, passed to `on_late=`, and warned about (W0903). Nothing is silently merged into a later cross-section.
+- **The log replays live.** `live.log` is a long frame indexed by (timestamp, instrument) with one row per instrument in each cross-section (a present row of NaNs is still a row), so `backtest(live.log)` reproduces every live output, and a strategy's trades, bit for bit. The engine never sees arrival times. Lanes are numbered as a backtest numbers them, by first timestamp, then name, whatever the order of `universe`. `warmup(frame)` feeds a long frame through `update`; fed an old process's log, it rebuilds that live panel's state, which is how to restart one today (state snapshots come later).
+- **Strategies** with `sleeves=n` run live the same way. `update` returns a `PanelStep`: `step["AAPL"]` is that instrument's `Step` (`intents`, `expected_fills`, `on_close`), `step.intents` maps each instrument to its orders, and `step.equity` / `step.cash` are the account. Pass `_delist=True` in an instrument's last bar to close its position at that close; it then leaves the universe.
+- **Inputs.** A `Time` input left out of a row takes *t*. Timestamps must increase from one cross-section to the next. A `Category` takes whole-number codes live (a backtest numbers labels over the whole history, which live can't know), so map labels to fixed codes, as [`examples/cross_sectional.py`](examples/cross_sectional.py) does.
+- **Tested** on both engines: live equals the backtest of the original panel and of `live.log`, bit for bit, for random panel programs and random panel strategies with listings and delistings mid-stream; random arrival orders and delays through the assembler give logs that replay their live outputs exactly, equal the panel when nothing is late, and differ from it by exactly the reported late ticks otherwise. Planted bugs (a late tick included, a deadline closing early, a log without presence, a new lane with non-fresh state) are each caught. See [design 0004, §11](docs/design/0004-cross-sectional.md#11-phase-4-as-built).
 
 ### Strategies on many instruments
 
@@ -588,10 +616,11 @@ Weir 0.2 is a working core, not a finished product. The priorities below come fr
 **On `main`, not yet released** (install from GitHub, see [Installation](#installation))
 - [x] **Strategies on many instruments**: `@strategy(sleeves=n)` gives each instrument its own broker and sleeve (see [Strategies on many instruments](#strategies-on-many-instruments)).
 - [x] **Case study: [momentum in crypto](case-studies/crypto-momentum/)**, delisted coins included.
+- [x] **Live panels from Python**: `live(universe=...)` for signals and strategies, and the assembler that decides when a timestamp is complete (see [Live on many instruments](#live-on-many-instruments)).
 - [x] **Rust guarantees** ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)): no allocation and no panic on the tick path, tested with a counting allocator and fuzz targets (run weekly in CI), the `benches/tick.rs` benchmark, and a C header, [`weir.h`](engine-capi/include/weir.h), with a C smoke test in CI (see [Running a signal from Rust](#running-a-signal-from-rust)).
 
 **Later**
-- [ ] **Live panels from Python** (`live(universe=...)`) and a **portfolio broker** (target weights, shared cash) ([#4](https://github.com/Dodaflop1/weir/issues/4), [design](docs/design/0004-cross-sectional.md)).
+- [ ] A **portfolio broker** (target weights, shared cash) ([#4](https://github.com/Dodaflop1/weir/issues/4), [design](docs/design/0004-cross-sectional.md)).
 - [ ] **Snapshots of live state** and the **crates.io release** ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)).
 - [ ] **JIT compilation** with Cranelift ([#1](https://github.com/Dodaflop1/weir/issues/1)): backtests are already ~1.5× pandas and live updates ~30 ns, so speed is the least-felt limitation.
 - [ ] An optional standalone `.weir` syntax for non-Python deployments.

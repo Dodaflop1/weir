@@ -100,6 +100,10 @@ def _load():
     lib.weir_panel_stream_last_error.restype = ctypes.c_int
     lib.weir_panel_stream_overflowed.argtypes = [ctypes.c_void_p]
     lib.weir_panel_stream_overflowed.restype = ctypes.c_uint64
+    lib.weir_panel_stream_reserve_lanes.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    lib.weir_panel_stream_reserve_lanes.restype = ctypes.c_int
+    lib.weir_panel_stream_lanes.argtypes = [ctypes.c_void_p]
+    lib.weir_panel_stream_lanes.restype = ctypes.c_size_t
     _lib = lib
     return lib
 
@@ -268,6 +272,14 @@ class RustPanelStream:
     @property
     def overflowed(self) -> int:
         return self._lib.weir_panel_stream_overflowed(self._h)
+
+    @property
+    def lanes(self) -> int:
+        return self._lib.weir_panel_stream_lanes(self._h)
+
+    def reserve_lanes(self, lanes: int) -> None:
+        """Room for ``lanes`` lanes in total, so adding them later doesn't grow the shared scratch space."""
+        self._lib.weir_panel_stream_reserve_lanes(self._h, lanes)
 
     def update(self, values, presence) -> np.ndarray:
         """``values`` (N, inputs), ``presence`` (N,) -> outputs (N, n_outputs), NaN where absent.

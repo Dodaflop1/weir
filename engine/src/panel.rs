@@ -260,9 +260,9 @@ impl CsBlock {
                     continue;
                 }
                 if let Some((n_sleeves, sleeve)) = account {
-                    for l in 0..n {
-                        if scratch.present[l] && !scratch.x[l].is_nan() {
-                            held[l] = scratch.x[l];
+                    for ((h, &here), &x) in held.iter_mut().zip(&scratch.present).zip(&scratch.x).take(n) {
+                        if here && !x.is_nan() {
+                            *h = x;
                         }
                     }
                     scratch.account(&held, n_sleeves, sleeve);
