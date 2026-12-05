@@ -313,7 +313,7 @@ Each phase is a PR that leaves main green.
 
 ## 9. The prototype (not committed)
 
-Four throwaway scripts, about 400 lines in all, kept outside the repository:
+Four throwaway scripts, about 350 lines in all, kept outside the repository:
 
 - **A reference kernel** of §3.3 in plain Python, for UTC fixed periods (computed with `fmod`) and for buckets given as `start`/`end` per row (a table lookup).
 - **Against the pandas oracle** of §6 (group, aggregate, drop a partial first bucket, `merge_asof` on `t + bar`), it matched bit for bit, `sum` to 1e-12, on:
