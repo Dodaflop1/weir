@@ -16,6 +16,10 @@ engines, backtest and live:
   where it delists, on every row, the delisting bar included.
 * **Portfolios**: a ``Weights(delist=...)`` that is NaN on the delisting bars
   changes nothing.
+* **Old saved programs keep their meaning**: a program saved with ``|`` still
+  holds the position (Rust runs the file through ``weir-run``, both
+  schedules), and its fingerprint differs from the recompiled program's, so
+  its live snapshots are refused (``WrongProgramError``).
 * **Planted bug**: ``delisting_wins`` reverted to ``|`` is caught by each of
   the above.
 """
@@ -23,6 +27,7 @@ engines, backtest and live:
 import math
 import os
 import sys
+import tempfile
 import unittest
 import warnings
 from unittest import mock
@@ -318,6 +323,62 @@ class Reproduction(unittest.TestCase):
         self.assertNotIn("\nor ", text)
         with PLANTED:
             self.assertIn("\nor ", gap_exit().saved_ir())
+
+
+class OldSavedPrograms(unittest.TestCase):
+    """A program saved before the fix holds `or` in its text and keeps that
+    meaning: no file is reinterpreted (no IR version change). Python has no
+    loader for saved text (only Rust reads it), so on Python the check runs
+    the IR that wrote the file."""
+
+    def old_and_new(self):
+        with PLANTED:
+            old = gap_exit()  # compiled as before the fix
+        return old, gap_exit()
+
+    def test_an_old_saved_program_keeps_its_old_meaning(self):
+        old, new = self.old_and_new()
+        text = old.saved_ir()
+        self.assertTrue(text.startswith("weir-ir 8\n"))
+        self.assertIn("\nor ", text)
+        df = gap_panel()
+        last_a = int(np.flatnonzero(df.index.get_level_values(1) == "A")[-1])
+        py_old = quiet(old.backtest, df, engine="python").bars.to_numpy().T
+        self.assertEqual(py_old[0, last_a], 10.0)  # position: still open after A delisted
+        self.assertTrue(math.isnan(py_old[list(BROKER_OUTPUTS).index("exit_price"), last_a]))
+        self.assertEqual(quiet(new.backtest, df, engine="python").bars["position"].iloc[last_a], 0.0)
+        if not HAS_RUST:
+            return
+        from test_panel_strategies import grids_of, to_long
+        from test_saved import run_panel, weir_run_path
+        if weir_run_path() is None:
+            self.skipTest("weir-run not built")
+        g, grids, _ = grids_of(old, df)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "old.weir-ir")
+            with open(path, "w") as f:
+                f.write(text)
+            k = len(old.ir.outputs)
+            for flags in ((), ("--backtest",)):
+                with self.subTest(schedule=flags or "live"):
+                    rs = to_long(run_panel(path, k, g.presence, grids, *flags), g)
+                    self.assertTrue(same(rs, py_old))
+
+    def test_the_fingerprint_changes_so_old_snapshots_are_refused(self):
+        """A live snapshot of the old program is refused by the recompiled strategy (WrongProgramError)."""
+        from weir.live import load_state
+        from weir.snapshot import WrongProgramError
+        old, new = self.old_and_new()
+        self.assertNotEqual(old._program(None).fingerprint, new._program(None).fingerprint)
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                live = old.live(universe=["A", "B"], engine=engine)
+                bar = {"open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0}
+                live.update(pd.Timestamp("2024-01-01"), {"A": bar, "B": bar})
+                state = live.state_bytes()
+                load_state(old, state, universe=["A", "B"], instruments=["A", "B"], engine=engine)  # its own: fine
+                with self.assertRaises(WrongProgramError):
+                    load_state(new, state, universe=["A", "B"], instruments=["A", "B"], engine=engine)
 
 
 class RandomStrategies(unittest.TestCase):
