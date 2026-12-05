@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import json
 import math
 import os
 import sys
@@ -509,7 +510,7 @@ def main() -> None:
     tee = Tee(sys.stdout)
     say = lambda s="": print(s, file=tee, flush=True)  # noqa: E731
     t0 = time.time()
-    meta = pd.read_json(os.path.join(momentum_data.DATA, "meta.json"), typ="series")
+    meta = json.load(open(os.path.join(momentum_data.DATA, "meta.json")))
     long = add_atr_levels(load_panel())
     say("THE TRADINGVIEW STRATEGIES ON EVERY BINANCE COIN, DELISTED COINS INCLUDED")
     say(f"   data: the momentum study's Binance archive panel, downloaded {meta['downloaded']}, {meta['first_month']} "
