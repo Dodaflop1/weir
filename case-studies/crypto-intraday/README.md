@@ -174,14 +174,13 @@ The faster clock makes both strategies worse, on fewer but much more liquid coin
 ## Weir checks
 
 - **The panel's plumbing:** each strategy's BTC sleeve equals the strategy run alone on BTC's 15-minute bars with `capital / n` = $10,000, bit for bit. This holds at both costs. BTC is a member every month, so every bar counts.
-- **The two engines:** every run used `engine="auto"` (Rust), about 20 s per 7.5M-row backtest over the 4 groups. The UT Bot panel also ran on `engine="python"` over all 4 groups, in 174 s. **Every broker and account column of all 7,527,026 rows matched bit for bit.**
+- **The two engines:** every run used `engine="auto"` (Rust), about 20 s per 7.5M-row backtest over the 4 groups in the recorded run, and about 11 s with Weir's faster trade tables (#73), which leave the results unchanged. The UT Bot panel also ran on `engine="python"` over all 4 groups, in 164 s. **Every broker and account column of all 7,527,026 rows matched bit for bit.**
 - **No lookahead:** every strategy compiled. Membership is an input column known at the month's first bar.
 - **No runtime warnings** from Weir on any run.
 
-**Problems found in Weir** (described, not fixed: other work is changing the engines):
+**A problem found in Weir** (described, not fixed: other work is changing the engines):
 
-- **The dense panel grid.** Weir lays a panel out as (outputs × instruments × timestamps) float64 arrays. A 208-coin 15-minute panel is 239,464 timestamps × 208 instruments, of which 15% hold a bar, and one backtest needed about 12.7 GB. Splitting into groups of coins works, but a sparse or per-instrument layout would let a panel this size run in one piece.
-- **A slow path in building panel results.** `orders.trades_from_bars` loops over fills in Python. It took about 6 of 15 s of a 7M-row backtest before the groups, more than the Rust engine itself. That could be vectorised.
+- **The dense panel grid.** Weir lays a panel out as (outputs × instruments × timestamps) float64 arrays. A 208-coin 15-minute panel is 239,464 timestamps × 208 instruments, of which 15% hold a bar, and one backtest needed about 12.7 GB. Splitting into groups of coins works, but a sparse or per-instrument layout would let a panel this size run in one piece. Sparse panels are tracked as LUC-57.
 
 **Small fixes made with this study**, all in the case-study code, not Weir:
 
