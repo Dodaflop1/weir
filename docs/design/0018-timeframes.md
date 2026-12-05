@@ -1,6 +1,6 @@
 # Design: higher timeframes inside a signal (LUC-59)
 
-Status: **proposed**, for the owner to approve or change. Nothing here is built. The owner's answers to three questions are folded in: every market is covered (24/7 crypto, stocks on exchange hours, futures and FX on near-24-hour sessions), a 24/7 market's daily bar closes at 00:00 UTC, and the developing bar is a separate, explicitly named operator. A throwaway prototype (§9, not committed) checked the closing rule against pandas on crypto, New York days and futures-style sessions, and measured the bias on real data.
+Status: **approved** (LUC-59, 5 December 2026), D1–D12 as proposed, with the straddling-bar warning numbered W0909 (W0908 is design 0017's). Nothing here is built yet. The owner's answers to three questions are folded in: every market is covered (24/7 crypto, stocks on exchange hours, futures and FX on near-24-hour sessions), a 24/7 market's daily bar closes at 00:00 UTC, and the developing bar is a separate, explicitly named operator. A throwaway prototype (§9, not committed) checked the closing rule against pandas on crypto, New York days and futures-style sessions, and measured the bias on real data.
 
 ## 1. Problem
 
@@ -53,7 +53,7 @@ timeframe(spec, *, bar, calendar="24/7", tz="UTC", hours="regular", t=None)
 ```
 
 - **`spec`**: a duration that divides a day evenly (`"1min"` to `"12h"`), `"1D"`, `"1W"` or `"month"`. Multi-day durations (`"3D"`) are refused in v1 (**W0212**): they need an origin that pandas, exchanges and charting tools all choose differently.
-- **`bar`**: the base bar length, as in `session_close`. The spec must be longer than `bar`, and on `"24/7"` a fixed spec must be a whole multiple of it (W0212). `bar` is a declaration about the data. A row whose bar straddles a bucket boundary (`t < end < t + bar`, e.g. 1-hour bars on a half-hour time zone, or hourly bars at :00 on a 09:30 session) belongs to the bucket of its start and closes it. Backtests warn about such rows once (**W0908**, runtime).
+- **`bar`**: the base bar length, as in `session_close`. The spec must be longer than `bar`, and on `"24/7"` a fixed spec must be a whole multiple of it (W0212). `bar` is a declaration about the data. A row whose bar straddles a bucket boundary (`t < end < t + bar`, e.g. 1-hour bars on a half-hour time zone, or hourly bars at :00 on a 09:30 session) belongs to the bucket of its start and closes it. Backtests warn about such rows once (**W0909**, runtime).
 - **`calendar`**: `"24/7"` (the default), `"FX"`, an exchange code resolved through `exchange_calendars` (`"XNYS"`, `"CMES"`, `"XLON"`, …), or a `Calendar` object. **`tz`** applies to `"24/7"` only, e.g. days at New York midnight. Exchange calendars carry their own zone.
 - **`hours`**: `"regular"` (the default) or `"extended"`, for calendars that define both. Bars outside the chosen hours belong to no bucket.
 - **`t`**: the signal's `Time` input, optional when it has exactly one (W0207's rule, as for time windows).
@@ -152,7 +152,7 @@ Bars labelled by their close instead of their start can't create lookahead (rows
 | an unknown exchange code, or `exchange_calendars` not installed | **W0212**, naming the code or the extra to install |
 | rows closer together than `bar` | `ValueError` in `backtest` naming the row; live rejects the update |
 | a row outside the calendar table's range | `ValueError` in `backtest` naming the row; `TickError` live |
-| a base bar straddling a bucket boundary | **W0908** runtime warning, once |
+| a base bar straddling a bucket boundary | **W0909** runtime warning, once |
 | a daily column joined in pandas and passed as an input | outside Weir; the README shows the 00:00 bug and the `timeframe` version |
 
 ## 4. API sketch
@@ -212,7 +212,7 @@ live = daily_trend.live(); live.update(t=ts, close=101.5)   # the 23:45 bar's up
 
   It is the single implementation for both engines, as `clock.py` is for calendar fields.
 - `engine_py.py`: a `Tf` kernel (§3.3), and gating in both schedules. **Row schedule:** a gated node steps only when its gate is true, else keeps its value. **Column schedule:** a gated node runs over the rows where its gate is true (gathered, run with the existing column code, scattered back and forward-filled), the gather/scatter that 0004's per-lane nodes use. Both call the same `step`.
-- The `bar=` spacing check in `backtest` and `LiveSignal.update`, the range check, and the W0908 warning.
+- The `bar=` spacing check in `backtest` and `LiveSignal.update`, the range check, and the W0909 warning.
 
 ### 5.2 IR
 
@@ -306,7 +306,7 @@ The naive filter differs from the correct one on only 12% of days, the days the 
 Each phase is a PR that leaves main green.
 
 1. **Python reference, `"24/7"` UTC timeframes:** `timeframe`, completed and `so_far` accessors, clocks, `on=`, gating in both Python schedules, W0211–W0213, the spacing check, both oracles, causality and prefix tests, and Python's planted bugs. `engine="auto"` routes `tf` programs to Python, as 0004 phase 2 did with `cs_*`.
-2. **Calendars:** `calendars.py`, tables, `"24/7"` with `tz`, `"FX"`, `Calendar.session`, the `exchange_calendars` adapter (an optional extra), the range check, W0908, and the calendar and DST tests.
+2. **Calendars:** `calendars.py`, tables, `"24/7"` with `tz`, `"FX"`, `Calendar.session`, the `exchange_calendars` adapter (an optional extra), the range check, W0909, and the calendar and DST tests.
 3. **Rust and the IR:** the `Tf` kernel with tables, gates in `stream.rs` / `batch.rs` / `panel.rs`, the IR version (numbered at merge), goldens, the compatibility fixture, Rust == Python and batch == live, no-allocation and fuzz generators, Rust's planted bugs. `engine="auto"` sends them to Rust.
 4. **Panels:** `fresh`, panel tests and goldens, strategy and portfolio examples, README.
 5. **Validation:** §7 in the TradingView study, with the real-data runs.
