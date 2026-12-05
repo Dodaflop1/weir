@@ -28,7 +28,9 @@
 //! state and steps only on its own rows; the `cs_*` ops (`cs_rank`,
 //! `cs_zscore`, ...) compare the lanes present at the same row. A panel
 //! strategy (IR 8) runs one broker per lane, each with its own sleeve of the
-//! capital, and sums the sleeves into the account with `cs_account`.
+//! capital, and sums the sleeves into the account with `cs_account`. A
+//! portfolio (IR 9, design 0015) trades target weights across the lanes from
+//! one shared cash account, with one `portfolio` node.
 //!
 //! **Restarts** (design 0006, D7): [`Stream::snapshot`] saves a stream's
 //! exact state as bytes and [`Stream::restore`] brings it back, continuing
@@ -69,6 +71,7 @@ mod cs;
 mod ir;
 mod kernels;
 mod panel;
+mod portfolio;
 mod snapshot;
 mod stream;
 
@@ -172,8 +175,8 @@ pub struct PanelOverflows {
 }
 
 impl Program {
-    /// Parse IR text: a file saved by Python's `signal.save(path)` (IR 7, or
-    /// IR 8 for a panel strategy), or the text of `signal.ir.to_text()` (IR 1–6).
+    /// Parse IR text: a file saved by Python's `signal.save(path)` (IR 7,
+    /// IR 8 for a panel strategy, IR 9 for a portfolio), or the text of `signal.ir.to_text()` (IR 1–6).
     ///
     /// IR 7 names every input and output and declares which inputs are
     /// timestamps. IR 1–6 has none of that: its inputs are called `x0`, `x1`,
@@ -900,6 +903,7 @@ impl PanelStream {
             }
             ir::load_ops(panel.rows.lane_ops_mut(lane), &mut r)?;
         }
+        panel.rows.load_cross(&mut r)?;
         r.finish()?;
         Ok(panel)
     }
@@ -916,6 +920,7 @@ impl PanelStream {
             }
             ir::save_ops(self.rows.lane_ops(lane), &mut w);
         }
+        self.rows.save_cross(&mut w);
         w.seal()
     }
 
@@ -1171,3 +1176,5 @@ impl std::error::Error for TickError {}
 mod tests;
 #[cfg(test)]
 mod panel_tests;
+#[cfg(test)]
+mod portfolio_tests;

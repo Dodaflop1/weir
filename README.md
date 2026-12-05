@@ -534,7 +534,7 @@ res["BTC"].trades, res["BTC"].equity    # one instrument's sleeve
 
 ### Portfolios: target weights and shared cash
 
-A `@portfolio` returns `Weights`: the target fraction of the account's equity in each instrument. One account with shared cash trades toward them, so an instrument entering the top quintile can use the money its neighbour just freed. This is phase 1 of [design 0015](docs/design/0015-portfolio-broker.md): it runs on the Python reference engine (`engine="auto"` picks it; `engine="rust"` raises until phase 2).
+A `@portfolio` returns `Weights`: the target fraction of the account's equity in each instrument. One account with shared cash trades toward them, so an instrument entering the top quintile can use the money its neighbour just freed. It is [design 0015](docs/design/0015-portfolio-broker.md), phases 1 and 2: the Python reference engine and the Rust engine give the same bits, and `engine="auto"` runs portfolios in Rust.
 
 ```python
 from weir import portfolio, Weights, Costs, Price, Time, cs_rank, cs_sum, lag, log, where, weekday
@@ -556,7 +556,7 @@ res.turnover, res.trades, res.stats(periods=365, freq="D")
 - **Decided at the close, filled at the next open.** At a close where `rebalance` is true in any instrument, the broker marks the account, solves for the equity left after this rebalance's own costs, and sizes each order as `w * equity / close - units`. The orders fill at the next open: sells first, then buys. Between rebalances the portfolio holds its units, and the weights drift.
 - **A cash account by default.** Negative weights are clipped to 0 (W0905), weights summing above `max_gross` are scaled down to it (W0904), and `cash_buffer=0.01` keeps 1% of equity in cash for the move from the close to the next open. When the buys still cost more than the cash after the sells, every buy is scaled down by one factor (W0906). `long_only=False, max_gross=2` runs a 100/100 long/short book; `borrow_pct` charges interest on shorts and negative cash, and an account whose equity reaches 0 is liquidated.
 - **Missing bars and delistings.** An instrument with no bar at a decision keeps its units and is left out of the sizing; one with no bar at the fill loses its order (`missed`). A position open on an instrument's last bar is closed at that close, as with sleeves.
-- **Reproduces the [crypto study](case-studies/crypto-momentum/)'s own portfolio simulation** to relative 1e-10 on every equity row (observed: below 1e-14), with its five switches: `fills="close"` (an optimistic baseline: W0907), `cost_basis="pre_trade"`, `absent="last_close"`, no delisting closes and `cash_buffer=0`. Tested against invariants recomputed with exact fractions, an independent row schedule and causality on random portfolios. Lots, minimum orders and ticked prices are phase 3, live trading phase 4.
+- **Reproduces the [crypto study](case-studies/crypto-momentum/)'s own portfolio simulation** to relative 1e-10 on every equity row (observed: below 1e-14), with its five switches: `fills="close"` (an optimistic baseline: W0907), `cost_basis="pre_trade"`, `absent="last_close"`, no delisting closes and `cash_buffer=0`. Tested against invariants recomputed with exact fractions, an independent row schedule and causality on random portfolios; Rust == Python and backtest == live, bit for bit, on random portfolios and panels. A portfolio saves as IR 9 and runs from Rust (`PanelStream`, snapshots included). Lots, minimum orders and ticked prices are phase 3, live trading from Python phase 4.
 
 ## Strategies: orders, fills and costs
 
@@ -590,7 +590,7 @@ step.expected_fills             # what the backtest filled on this bar
 A production system written in Rust (or C, C++ or Java through the C ABI) can run a signal with no Python in the process. Compile and check it in Python, then save it:
 
 ```python
-mean_rev.save("mean_rev.weir-ir")   # IR 7 text (IR 8 for a strategy with sleeves): the program, its inputs and outputs, with units
+mean_rev.save("mean_rev.weir-ir")   # IR 7 text (IR 8 for sleeves, IR 9 for a portfolio): the program, its inputs and outputs, with units
 ```
 
 and load it with the [`weir-signals`](engine/) crate:

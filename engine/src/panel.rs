@@ -15,6 +15,12 @@
 //!   code a single-instrument tick runs; at a `cs` node every present lane's
 //!   value goes through the same `cs_row`.
 //!
+//! The portfolio (design 0015) is a cross-lane node too: both schedules
+//! run its one row function, `portfolio_row`, once per grid row, with the
+//! present lanes' args (row by row over the grid in the batch schedule,
+//! between the lane ranges in the row schedule), and its state is the
+//! panel's, not a lane's.
+//!
 //! Both call the same kernel `step`s on the same values in the same order,
 //! which is the argument for backtest == live; the tests check the bits.
 //!
@@ -27,6 +33,8 @@ use crate::batch::{eval_node, plan, take_outputs};
 use crate::cs::{account_sum, cs_row, planted, Bug, Cs, CsOp};
 use crate::ir::{reserve_time_windows, Ir, Op};
 use crate::kernels::{Overflow, NAN};
+use crate::portfolio::{self, portfolio_row, Portfolio};
+use crate::snapshot::{Reader, SnapshotError, Writer};
 use crate::stream::run_range;
 
 /// Fixed-point overflows of a panel run: how many, and the earliest
@@ -134,6 +142,24 @@ pub(crate) fn run(ir: &Ir, inputs: &[&[f64]], presence: &[bool], lanes: usize, r
                 }
                 bufs[slot[i]] = mine;
             }
+            Op::Portfolio(p) => {
+                let mut mine = take_outputs(&ir.ops[i], i, &slot, &mut bufs);
+                {
+                    let col = |j: usize| -> &[f64] {
+                        match &ir.ops[j] {
+                            Op::Input(k) => &compact[*k],
+                            _ => &bufs[slot[j]],
+                        }
+                    };
+                    let args: Vec<&[f64]> = p.args.iter().map(|&a| col(a)).collect();
+                    let mut state = (**p).clone(); // fresh state for this run
+                    state.add_lanes(n);
+                    run_portfolio(&mut state, &args, &mut mine, &steps, &off, presence, t);
+                }
+                for (j, o) in mine.into_iter().enumerate() {
+                    bufs[slot[i + j]] = o;
+                }
+            }
             op => {
                 let mut mine = take_outputs(op, i, &slot, &mut bufs);
                 for l in 0..n {
@@ -177,6 +203,85 @@ pub(crate) fn run(ir: &Ir, inputs: &[&[f64]], presence: &[bool], lanes: usize, r
     }
     overflow
 }
+
+/// The batch schedule's portfolio node: every grid row goes through
+/// `portfolio_row`, with the present lanes' args gathered from their columns
+/// (lane after lane, lane l's at `off[l]..off[l + 1]`, at rows `steps`) and
+/// each present lane's outputs scattered back to `mine`, one column per
+/// output in the same layout. Every row runs, even one no lane is present
+/// at, as in the row schedule: pending orders miss their fill there.
+///
+/// As for `CsBlock`, the args and outputs are transposed a block of rows at
+/// a time, reading and writing each lane's slice in order, so the gather and
+/// the scatter stay in cache however many lanes there are.
+fn run_portfolio(state: &mut Portfolio, args: &[&[f64]], mine: &mut [Vec<f64>], steps: &[usize], off: &[usize],
+                 presence: &[bool], t: usize) {
+    const B: usize = PORTFOLIO_BLOCK_ROWS;
+    let (n, n_args, n_out) = (state.lanes(), portfolio::N_ARGS, portfolio::N_OUT);
+    let mut cursor: Vec<usize> = off[..n].to_vec();
+    // a block's cells, lane-major: cell (l, rr) at l * B + rr; arg a at (a * n + l) * B + rr, output m likewise
+    let mut pos = vec![ABSENT; n * B];
+    let mut block_args = vec![NAN; n_args * n * B];
+    let mut block_out = vec![NAN; n_out * n * B];
+    let mut present = vec![false; n];
+    let mut row_args = vec![NAN; n_args * n];
+    let mut out = vec![NAN; n * n_out];
+    let mut overflow = Overflow::default(); // nothing overflows without ticks (phase 3)
+    let mut r0 = 0;
+    while r0 < t {
+        let r1 = (r0 + B).min(t);
+        pos.fill(ABSENT);
+        // gather: lane by lane, reading each lane's next rows in order
+        for l in 0..n {
+            let mut k = cursor[l];
+            while k < off[l + 1] && steps[k] < r1 {
+                let r = steps[k];
+                if presence[l * t + r] {
+                    pos[l * B + r - r0] = k;
+                    for (a, c) in args.iter().enumerate() {
+                        block_args[(a * n + l) * B + r - r0] = c[k];
+                    }
+                }
+                k += 1;
+            }
+            cursor[l] = k;
+        }
+        // each row of the block through `portfolio_row`; an absent lane's args are stale (not read)
+        for rr in 0..r1 - r0 {
+            for l in 0..n {
+                present[l] = pos[l * B + rr] != ABSENT;
+                if present[l] {
+                    for a in 0..n_args {
+                        row_args[a * n + l] = block_args[(a * n + l) * B + rr];
+                    }
+                }
+            }
+            portfolio_row(state, &present, &row_args, &mut out, &mut overflow, r0 + rr);
+            for l in 0..n {
+                if present[l] {
+                    for m in 0..n_out {
+                        block_out[(m * n + l) * B + rr] = out[l * n_out + m];
+                    }
+                }
+            }
+        }
+        // scatter: output by output, lane by lane, in order
+        for (m, o) in mine.iter_mut().enumerate() {
+            for l in 0..n {
+                for rr in 0..r1 - r0 {
+                    let k = pos[l * B + rr];
+                    if k != ABSENT {
+                        o[k] = block_out[(m * n + l) * B + rr];
+                    }
+                }
+            }
+        }
+        r0 = r1;
+    }
+}
+
+/// Rows per block of the portfolio's batch schedule (`run_portfolio`).
+const PORTFOLIO_BLOCK_ROWS: usize = 16;
 
 /// The batch schedule's `cs` node: rows go through `cs_row` one by one, but
 /// the lanes' values are transposed into row order a block of rows at a
@@ -294,14 +399,39 @@ struct Lane {
     vals: Vec<f64>,
 }
 
+/// A cross-lane node of the row schedule: a `cs` node, or a portfolio with
+/// the panel's state and its scratch space.
+#[derive(Clone, Debug)]
+enum Cross {
+    Cs(Cs),
+    Portfolio(Box<LivePortfolio>),
+}
+
+/// The portfolio of a live panel: its state, and its args (`N_ARGS * lanes`,
+/// arg-major) and outputs (`lanes * N_OUT`) for one row, sized with the lanes.
+#[derive(Clone, Debug)]
+struct LivePortfolio {
+    state: Portfolio,
+    args: Vec<f64>,
+    out: Vec<f64>,
+}
+
+impl LivePortfolio {
+    fn resize(&mut self, n: usize) {
+        self.state.add_lanes(n);
+        self.args.resize(portfolio::N_ARGS * n, NAN);
+        self.out.resize(portfolio::N_OUT * n, NAN);
+    }
+}
+
 /// The mutable state of a live panel (the row schedule): one call per grid row.
 #[derive(Clone, Debug)]
 pub(crate) struct Rows {
     /// Fresh kernel state, copied for each new lane.
     fresh: Vec<Op>,
     lanes: Vec<Lane>,
-    /// The `cs` nodes and their index, in order: a lane's other nodes run in the gaps between them.
-    cs_nodes: Vec<(usize, Cs)>,
+    /// The cross-lane nodes and their index, in order: a lane's other nodes run in the gaps between them.
+    cross: Vec<(usize, Cross)>,
     scratch: Scratch,
     /// A row of NaN inputs (only for the planted bug that steps absent lanes).
     nan_row: Vec<f64>,
@@ -315,8 +445,12 @@ impl Rows {
         Rows {
             fresh: ir.ops.clone(),
             lanes: Vec::new(),
-            cs_nodes: ir.ops.iter().enumerate().filter_map(|(i, op)| match op {
-                Op::Cs(c) => Some((i, *c)),
+            cross: ir.ops.iter().enumerate().filter_map(|(i, op)| match op {
+                Op::Cs(c) => Some((i, Cross::Cs(*c))),
+                Op::Portfolio(p) => {
+                    Some((i, Cross::Portfolio(Box::new(LivePortfolio { state: (**p).clone(), args: Vec::new(),
+                                                                       out: Vec::new() }))))
+                }
                 _ => None,
             }).collect(),
             scratch: Scratch::default(),
@@ -341,7 +475,13 @@ impl Rows {
             reserve_time_windows(&mut lane.ops, self.reserved);
         }
         self.lanes.push(lane);
-        self.scratch.resize(self.lanes.len());
+        let n = self.lanes.len();
+        self.scratch.resize(n);
+        for (_, c) in &mut self.cross {
+            if let Cross::Portfolio(p) = c {
+                p.resize(n);
+            }
+        }
     }
 
     /// Room for `n` points in every time window of every lane, including
@@ -362,6 +502,13 @@ impl Rows {
         }
         self.scratch.present.reserve(more);
         self.scratch.members.reserve(more);
+        for (_, c) in &mut self.cross {
+            if let Cross::Portfolio(p) = c {
+                p.state.reserve(n);
+                p.args.reserve(portfolio::N_ARGS * more);
+                p.out.reserve(portfolio::N_OUT * more);
+            }
+        }
     }
 
     /// One grid row: `values[l * n_in + c]` is input c of lane l, `presence[l]`
@@ -371,11 +518,8 @@ impl Rows {
         let step_all = planted(Bug::AbsentStepsNan);
         let n_ops = self.fresh.len();
         let mut lo = 0;
-        for seg in 0..=self.cs_nodes.len() {
-            let (hi, c) = match self.cs_nodes.get(seg) {
-                Some(&(i, c)) => (i, Some(c)),
-                None => (n_ops, None),
-            };
+        for seg in 0..=self.cross.len() {
+            let hi = self.cross.get(seg).map_or(n_ops, |&(i, _)| i);
             for (l, lane) in self.lanes.iter_mut().enumerate() {
                 let inputs = if presence[l] {
                     &values[l * n_in..(l + 1) * n_in]
@@ -394,7 +538,27 @@ impl Rows {
                 };
                 run_range(&mut lane.ops, &mut lane.vals, inputs, &mut self.overflow, 0, lo, hi);
             }
-            let Some(c) = c else { break };
+            let c = match self.cross.get_mut(seg) {
+                None => break,
+                Some((_, Cross::Cs(c))) => *c,
+                Some((_, Cross::Portfolio(p))) => {
+                    let n = self.lanes.len(); // the portfolio has as many lanes (`add_lane`)
+                    for (l, lane) in self.lanes.iter().enumerate() {
+                        for (a, &src) in p.state.args.iter().enumerate() {
+                            p.args[a * n + l] = if presence[l] { lane.vals[src] } else { NAN };
+                        }
+                    }
+                    portfolio_row(&mut p.state, presence, &p.args, &mut p.out, &mut self.overflow, 0);
+                    for (l, lane) in self.lanes.iter_mut().enumerate() {
+                        if presence[l] {
+                            let o = &p.out[l * portfolio::N_OUT..(l + 1) * portfolio::N_OUT];
+                            lane.vals[hi..hi + portfolio::N_OUT].copy_from_slice(o);
+                        }
+                    }
+                    lo = hi + 1;
+                    continue;
+                }
+            };
             if let CsOp::Account { n, sleeve } = c.op {
                 // each lane's held value lives in its own copy of the node
                 for (l, lane) in self.lanes.iter_mut().enumerate() {
@@ -439,6 +603,26 @@ impl Rows {
             }
             lo = hi + 1;
         }
+    }
+
+    /// The state of every portfolio node, in node order (for snapshots,
+    /// after the lanes').
+    pub fn save_cross(&self, w: &mut Writer) {
+        for (_, c) in &self.cross {
+            if let Cross::Portfolio(p) = c {
+                p.state.save(w);
+            }
+        }
+    }
+
+    /// Load what `save_cross` wrote, once every lane has been added.
+    pub fn load_cross(&mut self, r: &mut Reader) -> Result<(), SnapshotError> {
+        for (_, c) in &mut self.cross {
+            if let Cross::Portfolio(p) = c {
+                p.state.load(r)?;
+            }
+        }
+        Ok(())
     }
 
     /// Lane `lane`'s nodes, whose kernels hold its state (for snapshots).

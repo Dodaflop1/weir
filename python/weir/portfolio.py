@@ -18,8 +18,10 @@ after costs, and fills them at the next open (or, as a deliberately optimistic
 baseline, at the same close). The broker is one cross-lane node of the
 program (``portfolio``); ``engine_py.Portfolio`` is its specification.
 
-Phase 1 of design 0015: the Python reference engine. Lots, minimum orders and
-ticked prices are phase 3, live trading phase 4.
+Phases 1 and 2 of design 0015: the Python reference engine and the Rust
+engine (``engine/src/portfolio.rs``), bit for bit; ``engine="auto"`` runs
+portfolios in Rust, and ``save()`` writes them as IR 9. Lots, minimum orders
+and ticked prices are phase 3, live trading phase 4.
 """
 
 from __future__ import annotations

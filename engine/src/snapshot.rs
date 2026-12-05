@@ -25,6 +25,8 @@
 //!   a PanelStream:
 //!            lanes       u64      lanes so far (every instrument that has listed)
 //!            for each lane, in lane order: its last timestamps, then its nodes as above
+//!            for each portfolio node (design 0015), in node order: its state, which
+//!            spans the lanes: their count, each lane's, then the account's
 //!            checksum    u64      FNV-1a 64 over every byte before it
 //! ```
 //!

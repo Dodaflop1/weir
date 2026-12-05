@@ -3,7 +3,7 @@
 //!
 //! - **Split point.** For random programs of every kind (scans with stateful
 //!   bodies, time windows, fixed point, the broker, strategies, `cs_*` ops,
-//!   panel strategies) and every golden program, and random split points
+//!   panel strategies, portfolios) and every golden program, and random split points
 //!   `k`: stream A runs all `n` ticks; stream B runs `k`, snapshots, is
 //!   restored into C, and C runs the rest. A's and C's outputs are
 //!   bit-identical, and so are their final snapshots. Panels too, with lanes
