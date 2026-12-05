@@ -184,7 +184,13 @@ Within a row, fills run in two passes: every sell (Δ < 0 on a long, or a short 
 
 - **IR 9** is IR 8 plus `portfolio` (0006's rule: a new op is a new version). The refused-version golden `v9_future` becomes `v10_future`. New goldens: `v9_portfolio.panel-golden` (listings, delistings with positions open, a gap at a rebalance, a NaN open, a cash shortfall, lots and `min_notional`) and `v9_portfolio.golden` (one instrument).
 - **`save()`** writes portfolio programs like any panel program; `weir-run --panel` runs them.
-- **Snapshots (0006 D7, LUC-42):** the portfolio node writes its lane count, then each lane's state and the account's, as raw `f64` bits; a lane count that doesn't match the stream is `Corrupt`. Restoring adds lanes first, then loads.
+- **Snapshots (0006 D7, LUC-42):** the portfolio node writes its lane count, then each lane's state and the account's, as raw `f64` bits; a lane count that doesn't match the stream is `Corrupt`. Restoring adds lanes first, then loads. **The layout, as the Python engine writes it (LUC-60), which the Rust node must match byte for byte** (tag 43; [docs/rust.md](../rust.md#the-snapshot-format)):
+  - the lane count, `u64`;
+  - lane by lane: `units`, `mark` (NaN until the lane's first non-NaN close: the has-mark flag of §5.3's state is `!mark.is_nan()`, not a separate field), `pending` (the order waiting for the next open, signed units), `pend_comm` (its commission with `cost_basis="pre_trade"`, else 0) and `missed`, each `f64`;
+  - the account: `cash` and the last timestamp (`f64`, NaN before the first), `stopped` and `liquidating` (`u8`, 0 or 1), `costs` and the borrow interest so far (`f64`), then the `scaled`, `clipped` and `shortfalls` counters (`u64`).
+  - Where: in a `Stream` (a portfolio program on one instrument) the state follows the node's tag 43, with a lane count of 1. In a `PanelStream`, whose lanes each hold a copy of every node, each lane writes the tag 43 alone (no state: the node isn't per lane), and the portfolio's state follows the last lane, one per portfolio node in node order, before the checksum. The lane count must equal the panel's.
+  - Not state: the scratch arrays (weights, current values, prices, quantities, commissions, the solve's lane list), which every row rewrites before it reads them. Node values aren't saved either, as for every node.
+  - Until the Rust node lands, `tests/test_snapshots.py` checks the layout on the Python engine (split points on random portfolios, a portfolio on one instrument); once it lands, the Rust == Python byte test there should include portfolios.
 - **C ABI:** nothing new. The node's outputs are ordinary panel outputs, so `weir_panel_batch` and `weir_stream_update_panel` carry them.
 
 ## 6. Live (D13)
@@ -193,7 +199,7 @@ Within a row, fills run in two passes: every sell (Δ < 0 on a long, or a short 
 - **What a step returns:** `step.intents`, one per instrument with a non-zero order at a rebalancing close: the signed quantity, already in lots and above `min_notional`, and the target weight. `step.expected_fills` at the next step: quantity, price and cost per instrument, after any shortfall scaling. Comparing them with the real fills measures slippage, as 0014 D2 intends. `step.delist_closes` lists the forced closes.
 - **Delisting live** is the caller's `_delist` flag on the last bar, as in 0004 §10. `live()` refuses `fills="close"` and `absent="last_close"` with a `ValueError` naming the parameter.
 - **Late ticks** (0004 D6): a late instrument is absent at *t*. If *t* is a rebalancing close, it gets no target and the rest are sized on the tradable equity (D10); if *t* is a fill row, its order is dropped and counted. Both are in the log, so the backtest of the log does the same.
-- **Restarts:** a snapshot (LUC-42) taken after any `update` restores the portfolio, pending intents included. The restored stream continues bit for bit, as 0006 §5.3 requires of every node.
+- **Restarts:** a snapshot (LUC-42; from Python with LUC-60's `save_state` / `weir.load_state`) taken after any `update` restores the portfolio, pending intents included. The restored stream continues bit for bit, as 0006 §5.3 requires of every node.
 - **Rust:** `PanelStream::update` runs the portfolio with no Python in the process. The intents are the `order` output column; turning them into named orders is the caller's job, as for the broker's columns (0006 §8).
 
 ## 7. Validation against the crypto study (D14)

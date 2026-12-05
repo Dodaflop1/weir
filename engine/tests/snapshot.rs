@@ -438,9 +438,13 @@ fn restoring_keeps_the_counts_and_the_timestamp_check() {
     let _ = Kind::Signal;
 }
 
+/// The golden snapshot's program, its input rows, their output bits, the
+/// row the snapshot was taken before, and the snapshot.
+type PythonGolden = (Program, Vec<Vec<f64>>, Vec<Vec<u64>>, usize, Vec<u8>);
+
 /// `tests/golden/snapshots/golden_state.*`: the program, the ticks with their
 /// output bits and a `snapshot` line, and the snapshot Python wrote there.
-fn python_golden() -> (Program, Vec<Vec<f64>>, Vec<Vec<u64>>, usize, Vec<u8>) {
+fn python_golden() -> PythonGolden {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/golden/snapshots");
     let program = Program::load(dir.join("golden_state.weir-ir")).unwrap();
     let state = std::fs::read(dir.join("golden_state.weir-state")).unwrap();
