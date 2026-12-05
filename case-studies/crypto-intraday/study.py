@@ -1,0 +1,415 @@
+"""ATR Trend and UT Bot on 15-minute bars of the largest Binance coins, chosen month by month.
+
+    python ../crypto-momentum/fetch_data.py   # the daily panel of every USDT pair (the ranking's input)
+    python fetch_data.py                      # membership, and the 15-minute bars of every member
+    python study.py                           # prints the report and writes results.txt
+
+Case study 3 (../crypto-universe) ran the audited TradingView strategies on
+daily bars of every Binance coin. The audit (../tradingview-strategies) ran
+ATR Trend and UT Bot on 15-minute BTC bars. This runs them the audited way,
+on 15-minute bars, on the largest coins:
+
+- **The universe** each calendar month is the 20 USDT pairs with the highest
+  quote volume over the previous month (fetch_data.py), from the daily panel
+  that includes delisted coins. It is an input column, `member`, so the
+  signal can't see the future. A coin may be entered only while it is a
+  member; exits always run.
+- **Sleeves.** `@strategy(sleeves=n)`, n = every coin that was ever a member,
+  with `capital = n * $10,000`, so each sleeve is the scripts' own $10,000
+  account. Most sleeves are idle (cash) at any time.
+- **Gaps.** A coin's bars cover its membership episodes, each with 60 days
+  of warm-up and a one-month tail. Where the data stops and starts again
+  months later, `seg_exit` closes any position at the market first, so none
+  is carried across a gap. A coin whose data ends for good before the
+  panel's last bar (a delisting, or the end of its last tail) is closed at
+  its last close.
+
+The strategies, with the audit's published settings, on 15-minute bars:
+
+1. **ATR Trend + MA** (lahonglam): long and short, 10% of equity per trade,
+   stop and target at the 70th percentiles of past trends' excursions, the
+   script's 0.04% commission. Its 2-point slippage is in BTC price units and
+   is left out, as in case study 3.
+2. **UT Bot** (QuantNomad), 100% of equity, no costs as published. On the
+   panel it runs long-only (a buy goes long, a sell goes flat), because Weir
+   refuses reversals with sleeves (W0405); the reversing original runs one
+   coin at a time.
+
+Both are also run with Binance's 0.1% spot taker fee per side, and without
+costs, to measure the cost drag.
+
+Like strategies.py, whose signals this file imports and whose order rules it
+restates, this file is MPL-2.0 (https://mozilla.org/MPL/2.0/).
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import math
+import os
+import sys
+import time
+
+import numpy as np
+import pandas as pd
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CS = os.path.join(HERE, "..")
+for p in (os.path.join(CS, "tradingview-strategies"), os.path.join(CS, "..", "python")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+
+def _load(name: str, path: str):
+    """Import a module by path: the case studies share file names (study.py, fetch_data.py)."""
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+cu = _load("crypto_universe_study", os.path.join(CS, "crypto-universe", "study.py"))   # case study 3
+intraday = _load("crypto_intraday_fetch_data", os.path.join(HERE, "fetch_data.py"))
+
+import strategies as tv  # noqa: E402
+from strategies import atr_trend  # noqa: E402
+from ut_bot import ut_bot  # noqa: E402
+from weir import Costs, Orders, Price, Ratio, from_entry, lag, percent_of_equity, strategy, where  # noqa: E402
+from weir.research import random_entry_control, stats  # noqa: E402
+
+# --- Parameters (all documented in the README) ---------------------------------------------------------------
+SLEEVE = cu.SLEEVE          # each coin's sleeve: the scripts' own $10,000 account
+BINANCE_FEE_PCT = 0.1       # Binance spot taker fee, per side
+RUNS = 300                  # random-entry control runs per strategy (each is a full panel backtest)
+SEED = 50
+PERIODS, FREQ = 365, "D"    # Sharpe from daily equity, 365 days a year, as in case studies 1 and 3
+BARS_PER_YEAR = 365 * 96    # 15-minute bars
+BTC = "BTCUSDT"
+# The audit's BTC run: Binance BTCUSDT 15m, December 2024 to October 2026 (../tradingview-strategies/results.txt)
+AUDIT_WINDOW = ("2024-12-01", "2026-11-01")
+AUDIT = {"atr": {"sharpe": -1.41, "return_pct": -7.4, "trades": 257},
+         "ut": {"sharpe": -1.02, "return_pct": -61.8, "trades": 8926}}
+# Case study 3's account at the published costs, on daily bars of every coin (../crypto-universe/results.txt)
+DAILY = {"atr": {"sharpe": 0.18, "cagr": 0.1, "rodc": 8.4, "exposure": 1.3},
+         "ut": {"sharpe": 0.40, "cagr": 6.3, "rodc": 23.7, "exposure": 19.2}}
+
+
+def _account(n):
+    """`sleeves=n` with a $10,000 sleeve each; n=None is the single-instrument strategy with $10,000."""
+    return {"capital": SLEEVE * (n or 1), "sleeves": n}
+
+
+# =============================================================================
+# The strategies. `n` = sleeves (None: one instrument, no sleeves)
+# =============================================================================
+def atr_trend_panel(n, comm_pct=0.04):
+    """ATR Trend + MA as published (strategies.atr_trend_strategy), entries only while a member."""
+    @strategy(size=percent_of_equity(10), costs=Costs(commission_pct=comm_pct), **_account(n))
+    def atr_trend_15m(open: Price, high: Price, low: Price, close: Price, member: Ratio, seg_exit: Ratio,
+                      tp_pct: Ratio, sl_pct: Ratio) -> Orders:
+        trend = atr_trend(high, low, close)
+        flip = (trend != lag(trend, 1)) & (abs(trend) == 1.0)
+        return Orders(entry=where(flip & (member > 0.5), trend, 0.0), exit=seg_exit > 0.5,
+                      when_in_position="ignore", stop=from_entry(-sl_pct / 100.0), target=from_entry(tp_pct / 100.0))
+
+    return atr_trend_15m
+
+
+def ut_bot_panel(n, comm_pct=0.0):
+    """UT Bot, long-only: a buy goes long at the next open, a sell goes flat. 100% of the sleeve's equity."""
+    @strategy(size=percent_of_equity(100), costs=Costs(commission_pct=comm_pct), **_account(n))
+    def ut_bot_15m(open: Price, high: Price, low: Price, close: Price, member: Ratio, seg_exit: Ratio) -> Orders:
+        sig = ut_bot(high, low, close)
+        return Orders(entry=where((sig > 0.0) & (member > 0.5), 1.0, 0.0), exit=(sig < 0.0) | (seg_exit > 0.5))
+
+    return ut_bot_15m
+
+
+def ut_bot_original(comm_pct=0.0):
+    """UT Bot as published, one coin at a time: an opposite signal reverses. Outside membership a signal only
+    closes the position (exits always run; the signals alternate, so a signal then is always an exit)."""
+    @strategy(size=percent_of_equity(100), costs=Costs(commission_pct=comm_pct), capital=SLEEVE)
+    def ut_bot_reversing_15m(open: Price, high: Price, low: Price, close: Price, member: Ratio,
+                             seg_exit: Ratio) -> Orders:
+        sig = ut_bot(high, low, close)
+        ok = member > 0.5
+        return Orders(entry=where(ok, sig, 0.0), exit=((sig != 0.0) & ~ok) | (seg_exit > 0.5),
+                      when_in_position="reverse")
+
+    return ut_bot_reversing_15m
+
+
+STRATEGIES = {
+    "atr": {"title": "ATR TREND + MA (long and short, as published; 10% of the sleeve per trade)",
+            "short": "ATR Trend + MA", "build": atr_trend_panel, "costs": (0.04, BINANCE_FEE_PCT, 0.0),
+            "audit": "the script's 0.04% commission"},
+    "ut": {"title": "UT BOT, long-only spot version (100% of the sleeve per trade)",
+           "short": "UT Bot", "build": ut_bot_panel, "costs": (0.0, BINANCE_FEE_PCT),
+           "audit": "no costs, as published"},
+}
+
+
+def cost_label(spec, comm):
+    if comm == spec["costs"][0]:
+        return spec["audit"]
+    return f"Binance taker fee, {comm:.1f}% per side" if comm else "no costs"
+
+
+# =============================================================================
+# Data
+# =============================================================================
+def load_panel(data_dir: str | None = None) -> pd.DataFrame:
+    """fetch_data.py's 15-minute panel: one row per (bar open time, instrument)."""
+    long = pd.read_pickle(os.path.join(data_dir or intraday.DATA, "panel_15m.pkl"))
+    return long[["open", "high", "low", "close", "volume", "quote_volume", "member", "seg_exit"]]
+
+
+def member_years(long: pd.DataFrame) -> pd.Series:
+    """Years each instrument was a member: member bars / bars in a year."""
+    return long["member"].groupby(level="instrument").sum() / BARS_PER_YEAR
+
+
+# =============================================================================
+# Measuring
+# =============================================================================
+def trade_counts(res, long) -> dict:
+    """Trades per coin per year of membership (entries happen only in member months)."""
+    yrs = member_years(long)
+    per = res.trades.groupby("instrument").size().reindex(yrs.index, fill_value=0) if len(res.trades) else yrs * 0
+    rate = (per / yrs).replace([np.inf, -np.inf], np.nan)
+    return {"trades": int(per.sum()), "per_member_year": float(per.sum() / yrs.sum()),
+            "median_coin": float(rate.median()), "max_coin": float(rate.max()), "rate": rate}
+
+
+def ends(res, long, coins: pd.DataFrame) -> dict:
+    """Positions closed at an instrument's last bar ('close'), split into real delistings (the coin's daily
+    data ends there too) and the end of its last tail (the data simply stops)."""
+    t = res.trades
+    d = t[t["reason"] == "close"] if len(t) else t
+    dead = set(coins.index[coins["delisted"]])
+    real = d[d["instrument"].isin(dead)] if len(d) else d
+    return {"delist": len(real), "delist_pnl": float(real["pnl"].sum()) if len(real) else 0.0,
+            "data_end": len(d) - len(real), "data_end_pnl": float(d["pnl"].sum() - (real["pnl"].sum() if len(real) else 0.0))
+            if len(d) else 0.0}
+
+
+def summarize(res, long, coins) -> dict:
+    tab = cu.coin_table(res)
+    tc = trade_counts(res, long)
+    tab["trades_per_member_year"] = tc["rate"].reindex(tab.index)
+    dead = coins.index[coins["delisted"]]
+    later_dead = tab.loc[tab.index.isin(dead)]
+    return {"account": cu.account(res, long, BARS_PER_YEAR), "coins": tab, "trades": tc, "ends": ends(res, long, coins),
+            "dead_pnl": float(later_dead["ret"].sum() / 100 * res.sleeve), "dead_n": int((later_dead["entries"] > 0).sum())}
+
+
+def btc_buy_and_hold(long) -> dict:
+    """BTC held from the panel's first bar to its last, on the same 15-minute grid."""
+    btc = long.xs(BTC, level="instrument")["close"]
+    s = stats(btc / btc.iloc[0] * SLEEVE, [], SLEEVE, periods=PERIODS, freq=FREQ)
+    years = (btc.index[-1] - btc.index[0]).days / 365.25
+    s["cagr"] = ((btc.iloc[-1] / btc.iloc[0]) ** (1 / years) - 1) * 100
+    s["start"], s["end"] = btc.index[0], btc.index[-1]
+    return s
+
+
+def originals_per_coin(long, comm_pct=0.0) -> pd.DataFrame:
+    """The reversing UT Bot on each coin alone, $10,000 each."""
+    strat = ut_bot_original(comm_pct)
+    yrs = member_years(long)
+    rows = []
+    for name, pos in long.groupby(level="instrument", sort=False).indices.items():
+        r = strat.backtest(long.iloc[pos].droplevel("instrument"))
+        entries = int(r.bars["entry_price"].notna().sum())
+        eq = r.equity.dropna()
+        rows.append({"instrument": name, "entries": entries, "trades": len(r.trades),
+                     "sharpe": r.stats(periods=PERIODS, freq=FREQ)["sharpe"] if entries else math.nan,
+                     "ret": (eq.iloc[-1] / SLEEVE - 1) * 100 if len(eq) else math.nan,
+                     "trades_per_member_year": len(r.trades) / yrs[name] if yrs[name] > 0 else math.nan})
+    return pd.DataFrame(rows).set_index("instrument")
+
+
+def audit_btc(long) -> dict:
+    """The audit's BTC-only runs, on this panel's BTC bars over the audit's window, through the audit's own code
+    (strategies.py): ATR Trend with its 0.04% commission and 2-point slippage, UT Bot reversing without costs."""
+    btc = long.xs(BTC, level="instrument")
+    btc = btc[(btc.index >= pd.Timestamp(AUDIT_WINDOW[0], tz="UTC")) & (btc.index < pd.Timestamp(AUDIT_WINDOW[1], tz="UTC"))]
+    btc = btc[["open", "high", "low", "close", "volume"]]
+    out = {}
+    for key, run in (("atr", tv.run_atr_trend), ("ut", tv.run_ut_bot)):
+        eq, pnl, cap = run(btc)
+        out[key] = stats(eq, pnl, cap, periods=PERIODS, freq=FREQ)
+    out["bars"], out["start"], out["end"] = len(btc), btc.index[0], btc.index[-1]
+    return out
+
+
+# =============================================================================
+# Report
+# =============================================================================
+def fmt_trades(tc: dict) -> str:
+    return (f"trades: {tc['trades']:,}; {tc['per_member_year']:,.0f} per coin per year of membership "
+            f"(median coin {tc['median_coin']:,.0f}, most {tc['max_coin']:,.0f})")
+
+
+def fmt_ends(e: dict) -> str:
+    return (f"closed at a coin's last bar: {e['delist']} at a delisting (P&L ${e['delist_pnl']:+,.0f}), "
+            f"{e['data_end']} at the end of a coin's data (P&L ${e['data_end_pnl']:+,.0f})")
+
+
+def describe_universe(long, coins, mem, meta, say) -> None:
+    n = len(coins)
+    say(f"   {meta['member_months']} months ({meta['first_member_month']} to {meta['last_month']}), top {meta['top_n']} "
+        f"by the previous month's quote volume: {n} distinct coins were ever members")
+    say(f"   15-minute panel: {len(long):,} bars; {meta['files']:,} monthly files ({meta['zip_mb']:,.0f} MB zipped), "
+        f"downloaded in {meta['download_minutes']:.0f} min")
+    always = coins.index[coins["member_months"] == meta["member_months"]]
+    say(f"   members every month: {', '.join(i.replace('USDT', '') for i in always)}")
+    say(f"   member months per coin: median {coins['member_months'].median():.0f}, "
+        f"{int((coins['member_months'] == 1).sum())} coins were members for one month only")
+    dead = coins[coins["delisted"]].sort_values("daily_last")
+    say(f"   later delisted (their Binance USDT pair stopped trading before the archive's last month): {len(dead)}")
+    for inst, c in dead.iterrows():
+        say(f"      {inst:<14} member {c['member_months']:>2} months ({c['first_member']} to {c['last_member']}), "
+            f"last traded {c['daily_last']}")
+
+
+def per_coin_table(full, coins, origs, say) -> None:
+    say("\nC. PER COIN, at the published costs (Sharpe and return over the coin's bars in the panel; trades per "
+        "year of membership)")
+    a, u = full["atr"][STRATEGIES["atr"]["costs"][0]]["coins"], full["ut"][0.0]["coins"]
+    say(f"   {'coin':<14}{'member':>7}  {'ATR Trend':^28}  {'UT Bot long-only':^28}  {'UT Bot reversing':^28}")
+    say(f"   {'':<14}{'months':>7}  {'Sharpe':>8}{'return':>10}{'tr/yr':>10}  {'Sharpe':>8}{'return':>10}{'tr/yr':>10}"
+        f"  {'Sharpe':>8}{'return':>10}{'tr/yr':>10}")
+    for inst in coins.sort_values("member_months", ascending=False).index:
+        cells = []
+        for t in (a, u, origs):
+            r = t.loc[inst] if inst in t.index else None
+            cells.append("{:>8}{:>10}{:>10}".format(
+                "" if r is None or math.isnan(r["sharpe"]) else f"{r['sharpe']:+.2f}",
+                "" if r is None or math.isnan(r["ret"]) else f"{r['ret']:+.1f}%",
+                "" if r is None or math.isnan(r["trades_per_member_year"]) else f"{r['trades_per_member_year']:.0f}"))
+        flag = " (delisted)" if coins.loc[inst, "delisted"] else ""
+        say(f"   {inst:<14}{coins.loc[inst, 'member_months']:>7}  {cells[0]}  {cells[1]}  {cells[2]}{flag}")
+
+
+def main() -> None:
+    tee = cu.Tee(sys.stdout)
+    say = lambda s="": print(s, file=tee, flush=True)  # noqa: E731
+    t0 = time.time()
+    meta = json.load(open(os.path.join(intraday.DATA, "meta.json")))
+    coins = pd.read_csv(os.path.join(intraday.DATA, "coins.csv")).set_index("instrument")
+    mem = pd.read_csv(os.path.join(intraday.DATA, "membership.csv"))
+    long = load_panel()
+    t1 = time.time()
+    long = cu.add_atr_levels(long)
+    atr_secs = time.time() - t1
+    n = len(coins)
+    say("ATR TREND AND UT BOT ON 15-MINUTE BARS OF THE 20 LARGEST BINANCE COINS, CHOSEN MONTH BY MONTH")
+    say(f"   data: Binance archive, daily panel downloaded {meta['daily_panel_downloaded']} (for the ranking), "
+        f"15-minute klines of every member")
+    describe_universe(long, coins, mem, meta, say)
+    say(f"   entries only in a member month, exits always; sleeves={n}, capital ${SLEEVE * n:,.0f} (${SLEEVE:,.0f} a "
+        f"coin); Sharpe annualised from daily equity (365 days), Lo (2002) 95% interval; exposure and return on "
+        f"deployed capital from 15-minute bars")
+    say(f"   (ATR Trend's stop/target percentiles: {atr_secs:.0f} s of Python over all bars)")
+
+    say("\nA. THE ACCOUNT")
+    full = {}
+    for key, spec in STRATEGIES.items():
+        say(f"   {spec['title']}")
+        full[key] = {}
+        for comm in spec["costs"]:
+            res, msgs, engine, secs = cu.backtest(spec["build"](n, comm), long)
+            s = summarize(res, long, coins)
+            s["res"] = res
+            full[key][comm] = s
+            a = s["account"]
+            say(f"      costs: {cost_label(spec, comm)}  [{engine} engine, {secs:.0f} s]")
+            say(f"         account: {cu.fmt_account(a)}")
+            say(f"         {cu.fmt_exposure(a)}")
+            for line in cu.fmt_coins(s["coins"], n):
+                say(f"         {line}")
+            say(f"         {fmt_trades(s['trades'])}")
+            say(f"         {fmt_ends(s['ends'])}")
+            say(f"         coins later delisted that traded: {s['dead_n']}, their sleeves' P&L ${s['dead_pnl']:+,.0f}")
+            if msgs:
+                say("         Weir runtime warnings: " + "; ".join(m[:160] for m in sorted(set(msgs))))
+        gross = full[key][0.0]["account"]
+        drag = ", ".join(f"{cost_label(spec, c)}: {full[key][c]['account']['cagr'] - gross['cagr']:+.1f} pts/yr, Sharpe "
+                         f"{full[key][c]['account']['sharpe'] - gross['sharpe']:+.2f}" for c in spec["costs"] if c)
+        say(f"      cost drag against no costs: {drag}")
+        comm = spec["costs"][0]
+        t1 = time.time()
+        ctl = random_entry_control(spec["build"](n, comm), long, runs=RUNS, seed=SEED, periods=PERIODS, freq=FREQ,
+                                   eligible=long["member"] > 0.5)
+        full[key]["control"] = ctl
+        say(f"      random-entry control, {spec['audit']} ({RUNS} runs, {ctl['entries']:,} entries each, same number "
+            f"and sides per coin, at random bars of its member months): Sharpe median {ctl['median']:+.2f}, middle 90% "
+            f"{ctl['p5']:+.2f} to {ctl['p95']:+.2f}; the strategy beats {ctl['percentile']:.0f}% of them "
+            f"[{(time.time() - t1) / 60:.0f} min]")
+
+    say("\nB. BENCHMARK")
+    b = btc_buy_and_hold(long)
+    full["btc"] = b
+    say(f"   buy-and-hold BTC on the same 15-minute grid ({b['start']:%Y-%m-%d} to {b['end']:%Y-%m-%d}): Sharpe "
+        f"{b['sharpe']:+.2f} (95% CI {b['sharpe_lo']:+.2f} to {b['sharpe_hi']:+.2f}) | return {b['return_pct']:+.0f}% "
+        f"({b['cagr']:+.1f}%/yr) | max DD {b['max_drawdown_pct']:.0f}% | halves {b['halves'][0]:+.2f} / "
+        f"{b['halves'][1]:+.2f}")
+
+    t1 = time.time()
+    origs = originals_per_coin(long)
+    say(f"\nD. UT BOT AS PUBLISHED (reversing), ONE COIN AT A TIME, no costs  [{time.time() - t1:.0f} s]")
+    for line in cu.fmt_coins(origs, n):
+        say(f"   {line}")
+    say(f"   trades per coin per year of membership: median {origs['trades_per_member_year'].median():,.0f}; "
+        f"all coins {origs['trades'].sum() / member_years(long).sum():,.0f}")
+    lo = full["ut"][0.0]["coins"]
+    both = origs.join(lo, rsuffix="_lo").dropna(subset=["sharpe", "sharpe_lo"])
+    say(f"   vs the long-only version on the same coins: median Sharpe {both['sharpe'].median():+.2f} (reversing) vs "
+        f"{both['sharpe_lo'].median():+.2f} (long-only), {len(both)} coins")
+    say(f"   BTC alone: reversing Sharpe {origs.loc[BTC, 'sharpe']:+.2f}, return {origs.loc[BTC, 'ret']:+.0f}%, "
+        f"{origs.loc[BTC, 'trades']:,} trades; long-only Sharpe {lo.loc[BTC, 'sharpe']:+.2f}, return "
+        f"{lo.loc[BTC, 'ret']:+.0f}%")
+    per_coin_table(full, coins, origs, say)
+
+    say("\nE. COMPARISONS")
+    au = audit_btc(long)
+    say(f"   the audit's BTC-only runs, re-run with the audit's code on this panel's BTC bars over its window "
+        f"({au['start']:%Y-%m-%d} to {au['end']:%Y-%m-%d}, {au['bars']:,} bars):")
+    for key, label in (("atr", "ATR Trend, 0.04% + 2-point slippage"), ("ut", "UT Bot reversing, no costs")):
+        s, ref = au[key], AUDIT[key]
+        say(f"      {label}: Sharpe {s['sharpe']:+.2f} (95% CI {s['sharpe_lo']:+.2f} to {s['sharpe_hi']:+.2f}), return "
+            f"{s['return_pct']:+.1f}%, {s['trades']:,} trades (audit: {ref['sharpe']:+.2f}, {ref['return_pct']:+.1f}%, "
+            f"{ref['trades']:,})")
+    say("   case study 3 (daily bars, every coin, liquidity filter) against this study (15-minute bars, top 20), "
+        "at the published costs:")
+    for key in STRATEGIES:
+        d, a = DAILY[key], full[key][STRATEGIES[key]["costs"][0]]["account"]
+        say(f"      {STRATEGIES[key]['short']:<16} Sharpe {d['sharpe']:+.2f} -> {a['sharpe']:+.2f} | return/yr "
+            f"{d['cagr']:+.1f}% -> {a['cagr']:+.1f}% | exposure {d['exposure']:.1f}% -> {a['exposure']:.1f}% | "
+            f"return on deployed {d['rodc']:+.1f}% -> {a['rodc']:+.1f}%/yr")
+
+    say("\nF. WEIR CHECKS")
+    for key, spec in STRATEGIES.items():
+        for comm in spec["costs"][:2]:
+            ok = cu.btc_sleeve_matches(spec["build"], comm, long, full[key][comm]["res"])
+            say(f"   {spec['short']} ({cost_label(spec, comm)}): the panel's BTC sleeve == the strategy alone on BTC's "
+                f"15-minute bars with capital / n = ${SLEEVE:,.0f}, bit for bit: {ok}")
+    t1 = time.time()
+    py, _, _, _ = cu.backtest(ut_bot_panel(n, 0.0), long, engine="python")
+    ok = cu.same_bits(py, full["ut"][0.0]["res"])
+    say(f"   UT Bot panel on engine=\"python\" == engine=\"auto\" (Rust), every broker and account column of all "
+        f"{len(long):,} rows, bit for bit: {ok} [python engine {time.time() - t1:.0f} s]")
+    say(f"\n(total run time {(time.time() - t0) / 60:.0f} min)")
+    with open(os.path.join(HERE, "results.txt"), "w", encoding="utf-8") as f:
+        f.write(tee.buf.getvalue())
+
+
+if __name__ == "__main__":
+    main()
