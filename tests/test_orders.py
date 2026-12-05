@@ -631,7 +631,8 @@ class Errors(unittest.TestCase):
         self.assertEqual(self.codes(moc_reads_the_close), ["W0106"])
         self.assertEqual(self.codes(moc_reads_another_input), ["W0106"])
         self.assertEqual(self.codes(moc_ok), [])
-        for fn in (limit_reverse, moc_reverse, limit_not_a_price, bad_entry_type, breakeven_not_a_level):
+        self.assertEqual(self.codes(moc_reverse), [])  # two exit slots per bar (design 0016)
+        for fn in (limit_reverse, limit_not_a_price, bad_entry_type, breakeven_not_a_level):
             with self.subTest(fn.__name__):
                 self.assertEqual(self.codes(fn), ["W0405"])
 

@@ -302,8 +302,15 @@ A `@strategy` takes `open`, `high`, `low` and `close` inputs (all `Price`) and
 returns `Orders(...)`. `entry` is a ratio (+1 long, -1 short, 0 nothing), `exit`
 is a condition, and `stop` / `target` / `breakeven` are prices or
 `from_entry(r)` with a ratio `r`. `risk()` sizing needs a stop. `entry_type` is
-"market" or `limit(price)`; limit entries and `exit_on_close` need
-`when_in_position="ignore"` (with "reverse" a bar could hold two exits).""",
+"market" or `limit(price)`; limit entries need `when_in_position="ignore"`: a
+reversing limit would close the position and open the other side intrabar,
+which needs a fill rule for the bracket and the limit in one bar (design 0016,
+§3.4). Use a market entry to reverse.
+
+`when_in_position="reverse"` works with `exit_on_close=` and with sleeves (a
+delisting is a market-on-close exit): a bar can then reverse at the open and
+close the new position at the close, and the second exit is reported in
+`exit2_price`, `exit2_reason` and `exit2_pnl` (design 0016).""",
 }
 
 

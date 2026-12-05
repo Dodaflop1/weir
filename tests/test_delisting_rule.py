@@ -113,13 +113,13 @@ def reproduction_mismatch() -> str | None:
             return f"{engine}: A's trade is still open"
         if res.equity.iloc[-1] != 20_000.0 - 2.0 + 10 * (13 - 11):
             return f"{engine}: account {res.equity.iloc[-1]}"
-        batch = res.bars.to_numpy().T
+        batch = res.bars.to_numpy().T  # every bar column (design 0016, D3), as live gives them
         live, _, lp = quiet(feed, s, df, engine)
         if not same(live, batch):
             return f"{engine}: the live panel differs from the backtest"
         if lp.universe != ["B"]:
             return f"{engine}: A did not leave the live universe"
-        if engine == "rust" and not same(quiet(rust_live, s, df), batch):
+        if engine == "rust" and not same(quiet(rust_live, s, df), res.bars[list(s.output_names)].to_numpy().T):
             return "rust: the panel stream differs from the backtest"
     return None
 
@@ -202,7 +202,9 @@ def strategy_case(seed: int):
                      sleeves=n)
         ref = Strategy(reference_rules(base), f"ref{seed}", size=base.size, costs=base.costs,
                        capital=base.capital / n)
-    except WeirError:  # reversing rules: not allowed with sleeves, nor with exit_on_close
+    except WeirError:
+        return None
+    if s.ir.two_exits:  # reversing with sleeves: design 0016, Python only until its phase 2 (test_two_exits.py)
         return None
     return s, ref, df, flags
 
@@ -228,7 +230,7 @@ def sleeve_mismatch(s, ref, df, flags, engine) -> str | None:
         if len(rows) < 2 and flags[rows].any():
             continue
         alone = quiet(ref.backtest, df.iloc[rows].droplevel(1), engine=engine)
-        if not same(res[name].bars.to_numpy(), alone.bars[list(BROKER_OUTPUTS)].to_numpy()):
+        if not same(res[name].bars[list(BROKER_OUTPUTS)].to_numpy(), alone.bars[list(BROKER_OUTPUTS)].to_numpy()):
             return f"{name}: differs from the plain strategy alone with exit_on_close set where it delists"
         if flags[rows[-1]] and res[name].bars["position"].iloc[-1] != 0.0 and not np.isnan(df["close"].iloc[rows[-1]]):
             return f"{name}: delisted with a position open"
@@ -343,7 +345,7 @@ class OldSavedPrograms(unittest.TestCase):
         self.assertIn("\nor ", text)
         df = gap_panel()
         last_a = int(np.flatnonzero(df.index.get_level_values(1) == "A")[-1])
-        py_old = quiet(old.backtest, df, engine="python").bars.to_numpy().T
+        py_old = quiet(old.backtest, df, engine="python").bars[list(old.output_names)].to_numpy().T
         self.assertEqual(py_old[0, last_a], 10.0)  # position: still open after A delisted
         self.assertTrue(math.isnan(py_old[list(BROKER_OUTPUTS).index("exit_price"), last_a]))
         self.assertEqual(quiet(new.backtest, df, engine="python").bars["position"].iloc[last_a], 0.0)
@@ -392,12 +394,13 @@ class RandomStrategies(unittest.TestCase):
     def test_rust_equals_python_and_live_equals_backtest(self):
         for seed, s, _, df, _ in CASES:
             d = df[["open", "high", "low", "close", "gate"]]
-            rs = quiet(s.backtest, d, engine="rust").bars.to_numpy().T
+            rs = quiet(s.backtest, d, engine="rust").bars[list(s.output_names)].to_numpy().T
             with self.subTest(seed=seed):
                 if not transcendental(s):
-                    self.assertTrue(same(quiet(s.backtest, d, engine="python").bars.to_numpy().T, rs))
+                    self.assertTrue(same(quiet(s.backtest, d, engine="python").bars[list(s.output_names)].to_numpy().T, rs))
                 self.assertTrue(same(quiet(rust_live, s, d), rs))
-                self.assertTrue(same(quiet(feed, s, d, "rust")[0], rs))
+                self.assertTrue(same(quiet(feed, s, d, "rust")[0],
+                                     quiet(s.backtest, d, engine="rust").bars.to_numpy().T))
 
     def test_python_live_equals_backtest(self):
         for seed, s, _, df, _ in CASES[:8]:
@@ -464,6 +467,27 @@ class PlantedBug(unittest.TestCase):
 
     def test_portfolios(self):
         self.assert_caught(lambda: portfolio_mismatch(range(12)))
+
+    def test_luc54_delisting_check(self):
+        """Design 0016's delisting check, which skipped delistings after a bar with no prices until this fix,
+        catches the bug on its reversing panel corpus."""
+        import test_two_exits as t
+
+        def check():
+            clear = getattr(t.panel_corpus, "cache_clear", None)
+            if clear:
+                clear()  # recompile under the current rule
+            try:
+                for _, s, df, res in t.panel_corpus():
+                    bad = t.delisting_failures(s, df, res)
+                    if bad:
+                        return bad[0]
+                return None
+            finally:
+                if clear:
+                    clear()
+
+        self.assert_caught(check)
 
 
 if __name__ == "__main__":
