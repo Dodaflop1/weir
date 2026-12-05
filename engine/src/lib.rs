@@ -35,6 +35,16 @@
 //! in an `f64`. A NaN *value* is data and flows through the kernels; a call
 //! the program can't accept (a wrong input count, a timestamp older than the
 //! last one) is a [`TickError`] and leaves the stream untouched.
+//!
+//! **The tick path** ([`Stream::update`], [`Stream::update_into`],
+//! [`PanelStream::update`]) never allocates and never panics, for any input
+//! values (NaN, ±inf, any bits), on any program that loaded (design 0006,
+//! D6). One exception: a time window (`rolling_*(x, "5min", t=t)`) allocates
+//! when it holds more points than it ever has before; reserve them at
+//! start-up with [`Stream::reserve_time_windows`] or by warming up on
+//! representative history. A [`PanelStream`] also allocates when it adds a
+//! lane. Rejected calls ([`TickError`]) don't allocate either: the error
+//! holds numbers only, and its message is built by `Display`.
 #![warn(missing_docs)]
 
 mod batch;
@@ -415,7 +425,14 @@ fn check_columns(time_inputs: &[usize], columns: &[&[f64]], last: &[f64]) -> Res
 /// Live state for one program: call [`Stream::update`] once per tick.
 ///
 /// `Clone` makes an independent copy, which continues exactly as the
-/// original would.
+/// original would, and keeps the room reserved by
+/// [`Stream::reserve_time_windows`].
+///
+/// **Allocation and panics.** `update` and `update_into` never allocate and
+/// never panic, including when they reject a call, except that a time window
+/// allocates when it holds more points than it ever has (see
+/// [`Stream::reserve_time_windows`]). `warmup`, `warmup_into` and `clone`
+/// may allocate.
 #[derive(Clone, Debug)]
 pub struct Stream {
     program: Program,
@@ -427,6 +444,7 @@ pub struct Stream {
     first: usize,
 }
 
+#[deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
 impl Stream {
     /// One tick: `inputs` holds one value per input. Returns the first output
     /// (the only one for most signals).
@@ -476,6 +494,19 @@ impl Stream {
             }
         });
         Ok(())
+    }
+
+    /// Reserve room for `n` points in every time window (`TimeSum`,
+    /// `TimeVar`, `TimeExt`: the rolling sums, means, variances, minima and
+    /// maxima over a duration), so that `update` doesn't allocate until a
+    /// window holds more than `n` points. A window over `w` microseconds
+    /// holds at most as many points as ticks arrive within `w`.
+    ///
+    /// Growth past `n` stays correct, just not allocation-free. Programs
+    /// without time windows have nothing to reserve. Call it once, at
+    /// start-up; it allocates.
+    pub fn reserve_time_windows(&mut self, n: usize) {
+        self.rows.reserve_time_windows(n);
     }
 
     /// The number of ticks this stream has accepted.
@@ -555,6 +586,12 @@ impl Stream {
 /// lane simply stays absent.
 ///
 /// `Clone` makes an independent copy.
+///
+/// **Allocation and panics.** `update` never panics. It allocates only when
+/// it adds lanes (each new lane's kernel state; [`PanelStream::reserve_lanes`]
+/// reserves the shared scratch space) and when a time window grows past the
+/// most points it has held ([`PanelStream::reserve_time_windows`]). Steady
+/// state cross-sections, and rejected calls, allocate nothing.
 #[derive(Clone, Debug)]
 pub struct PanelStream {
     program: Program,
@@ -564,6 +601,7 @@ pub struct PanelStream {
     ticks: u64,
 }
 
+#[deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
 impl PanelStream {
     /// One timestamp's cross-section. `presence` has one entry per lane and
     /// says which lanes are in it; giving more lanes than the stream has adds
@@ -575,18 +613,21 @@ impl PanelStream {
     ///
     /// A [`TickError`] leaves the stream exactly as it was. Adding a lane
     /// allocates (see [`PanelStream::reserve_lanes`]); otherwise the call
-    /// allocates no more than [`Stream::update`] does.
+    /// allocates no more than [`Stream::update`] does: nothing, unless a time
+    /// window grows past the most points it has held.
     pub fn update(&mut self, values: &[f64], presence: &[bool], out: &mut [f64]) -> Result<(), TickError> {
         let inner = &self.program.inner;
         let (n_in, k, lanes) = (inner.inputs.len(), inner.outputs.len(), presence.len());
         if lanes < self.rows.lanes() {
             return Err(TickError::LaneCount { lanes: self.rows.lanes(), got: lanes });
         }
-        if values.len() != lanes * n_in {
-            return Err(TickError::InputCount { expected: lanes * n_in, got: values.len() });
+        let n_values = lanes.saturating_mul(n_in);
+        if values.len() != n_values {
+            return Err(TickError::InputCount { expected: n_values, got: values.len() });
         }
-        if out.len() != lanes * k {
-            return Err(TickError::OutputCount { expected: lanes * k, got: out.len() });
+        let n_out = lanes.saturating_mul(k);
+        if out.len() != n_out {
+            return Err(TickError::OutputCount { expected: n_out, got: out.len() });
         }
         for (lane, _) in presence.iter().enumerate().filter(|(_, &p)| p) {
             for (t, &input) in inner.time_inputs.iter().enumerate() {
@@ -632,6 +673,12 @@ impl PanelStream {
     pub fn reserve_lanes(&mut self, lanes: usize) {
         self.rows.reserve(lanes);
         self.last_time.reserve(lanes.saturating_sub(self.last_time.len()));
+    }
+
+    /// Reserve room for `n` points in every time window of every lane, and of
+    /// every lane added later (see [`Stream::reserve_time_windows`]).
+    pub fn reserve_time_windows(&mut self, n: usize) {
+        self.rows.reserve_time_windows(n);
     }
 
     /// The number of lanes (instruments) so far.

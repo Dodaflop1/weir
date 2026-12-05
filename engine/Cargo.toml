@@ -11,3 +11,9 @@ name = "weir_signals"
 
 # No runtime dependencies, by design (docs/design/0006-rust-api.md).
 [dependencies]
+
+# `cargo bench --bench tick`: p50 / p99 / max of single `update` calls
+# (design 0006, §6). No dependencies; not a CI gate.
+[[bench]]
+name = "tick"
+harness = false

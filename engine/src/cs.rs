@@ -22,6 +22,11 @@
 //!
 //! The functions never allocate: the caller passes a scratch slice of at
 //! least N lane indices.
+//!
+//! On the tick path (design 0006, §4.2): no `unwrap`, `expect`, `panic!` or
+//! `unreachable!` (denied below); indexing is in range by construction (the
+//! parser's checks, noted where it matters).
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
 
 use std::cmp::Ordering;
 
@@ -233,7 +238,7 @@ fn group(op: CsOp, x: &[f64], lanes: &mut [usize], out: &mut [f64]) {
                         out[j] = (x[j] - mean) / sd;
                     }
                 }
-                _ => unreachable!(),
+                _ => {} // Sum returned above; the other ops are matched outside
             }
         }
         CsOp::Rank { pct } => {

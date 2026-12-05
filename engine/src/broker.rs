@@ -3,6 +3,11 @@
 //! A line-for-line mirror of `Broker` in `python/weir/engine_py.py`, which is
 //! the specification. Every arithmetic expression keeps the Python order of
 //! operations so the two engines agree bit for bit.
+//!
+//! On the tick path (design 0006, §4.2): no `unwrap`, `expect`, `panic!` or
+//! `unreachable!` (denied below); indexing is in range by construction (the
+//! parser's checks, noted where it matters).
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
 
 use crate::kernels::{Overflow, TickScale, NAN, MAX_TICKS};
 
@@ -53,6 +58,15 @@ pub struct Broker {
     pinned: bool,
 }
 
+/// A tick count as an integer, as Python's `int(x)` for the values the
+/// engine is given (whole numbers within ±2^53), and saturating beyond `i64`
+/// (NaN is 0). Held in an `i128`, so differences of two never overflow, for
+/// any input bits.
+#[inline]
+fn ticks(x: f64) -> i128 {
+    i128::from(x as i64)
+}
+
 /// TradingView's broker emulator for one bar with an active stop and/or
 /// target. Mirrors `tv_exit_fill` in engine_py.py; returns (price, reason).
 fn tv_exit_fill(side: f64, o: f64, h: f64, l: f64, stop: f64, target: f64, ticked: bool) -> Option<(f64, f64)> {
@@ -80,7 +94,7 @@ fn tv_exit_fill(side: f64, o: f64, h: f64, l: f64, stop: f64, target: f64, ticke
     }
     if hit_s && hit_t {
         let high_first = if ticked {
-            h as i64 - (o as i64) < o as i64 - l as i64
+            ticks(h) - ticks(o) < ticks(o) - ticks(l)
         } else {
             (h - o) < (o - l)
         };
@@ -121,8 +135,11 @@ impl Broker {
         if tick.is_some() && !(p[5].abs() <= MAX_TICKS as f64 && p[5].fract() == 0.0) {
             return Err("`broker`: costs must be whole ticks within ±2^53".into());
         }
+        let Ok(args) = <[usize; N_ARGS]>::try_from(args) else {
+            return Err(format!("`broker` takes {N_ARGS} args"));
+        };
         Ok(Broker {
-            args: args.try_into().unwrap(),
+            args,
             out: [NAN; N_OUT],
             policy,
             size_mode: mode(p[1], 3.0, "size mode")?,
@@ -156,7 +173,7 @@ impl Broker {
     #[inline]
     fn price(&self, px: f64) -> f64 {
         match &self.tick {
-            Some(tick) if !px.is_nan() => tick.ticks_to_price(px as i64),
+            Some(tick) if !px.is_nan() => tick.ticks_to_price(ticks(px)),
             _ => px,
         }
     }
@@ -195,7 +212,7 @@ impl Broker {
     fn money_move(&self, q: f64, px: f64) -> f64 {
         let weight = q * self.pv;
         match &self.tick {
-            Some(tick) => tick.money_move(weight, px as i64 - self.avg as i64),
+            Some(tick) => tick.money_move(weight, ticks(px) - ticks(self.avg)),
             None => weight * (px - self.avg),
         }
     }
@@ -217,7 +234,7 @@ impl Broker {
             if self.tick.is_some() && denom == 0.0 { NAN } else { side * (value / denom) }
         } else {
             let distance = match &self.tick {
-                Some(tick) if !stop.is_nan() => tick.ticks_to_price((px as i64 - stop as i64).abs()),
+                Some(tick) if !stop.is_nan() => tick.ticks_to_price((ticks(px) - ticks(stop)).abs()),
                 _ => (px - stop).abs(),
             };
             let dist = distance * self.pv;
@@ -425,6 +442,7 @@ fn target_up(side: f64) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
 mod tests {
     use super::*;
 
@@ -489,6 +507,25 @@ mod tests {
         assert_eq!(overflow.count, 0);
         assert!(cent.level_to_ticks(1e300, true, &mut overflow, 0).is_nan());
         assert_eq!(overflow.count, 1);
+    }
+
+    #[test]
+    fn extreme_tick_counts_do_not_overflow() {
+        // on a tick grid, a raw stop level (mode 3) and the close are tick
+        // counts fed as given: any bits must not overflow the integer maths
+        // (design 0006, D6; in a debug build an overflow is a panic)
+        let p = [0.0, 3.0, 1.0, 1.0, 10_000.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        for extreme in [-1e300, 1e300, f64::MIN, f64::MAX, -9.3e18, 9.3e18] {
+            let mut b = Broker::with_ticks(&[0; N_ARGS], &p, TickScale::new(1, 100)).unwrap();
+            let bar = |b: &mut Broker, px: f64, entry: f64, stop: f64| {
+                b.step(&[px, px, px, px, entry, 0.0, stop, NAN, NAN, 0.0, NAN]);
+                b.out
+            };
+            bar(&mut b, -100.0, 1.0, extreme); // enter long, risk sized against the stop
+            bar(&mut b, -100.0, 0.0, extreme);
+            let out = bar(&mut b, extreme, 0.0, extreme); // marked to an extreme close
+            assert!(!out[3].is_nan() || out[0] == 0.0, "{extreme}: {out:?}");
+        }
     }
 
     #[test]

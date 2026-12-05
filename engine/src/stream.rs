@@ -6,7 +6,7 @@
 //! Inputs are checked once per call in `lib.rs`, before `run_row`, and a
 //! rejected tick changes nothing. The one documented exception to "no
 //! allocation" is a time window growing past the most points it has held.
-#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
 
 use crate::broker::{self, Broker};
 use crate::cs::cs_one;
@@ -81,6 +81,11 @@ impl Rows {
     #[inline]
     pub fn tick(&mut self, inputs: &[f64]) {
         run_row(&mut self.ops, &mut self.vals, inputs, &mut self.overflow, 0);
+    }
+
+    /// Room for `n` points in every time window (scan bodies included).
+    pub fn reserve_time_windows(&mut self, n: usize) {
+        crate::ir::reserve_time_windows(&mut self.ops, n);
     }
 
     #[inline]

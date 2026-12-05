@@ -1,0 +1,47 @@
+name: C header
+
+# Compiles engine-capi/tests/c/smoke.c against engine-capi/include/weir.h and
+# the weir-capi shared library, and runs it (design 0006, D10 and §6). Not a
+# required check: a separate workflow, so it can't block merges while it
+# proves itself reliable on all three platforms.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: c-header-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  smoke:
+    name: C smoke test / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build weir-capi
+        run: cargo build --release -p weir-capi
+      - name: Compile and run smoke.c (cc)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -pedantic -I engine-capi/include engine-capi/tests/c/smoke.c \
+             -L target/release -lweir_engine -lm -Wl,-rpath,"$PWD/target/release" -o smoke
+          ./smoke tests/golden
+      - name: Set up MSVC
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Compile and run smoke.c (MSVC cl, against the import library)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          cl /nologo /std:c11 /W3 /WX /D_CRT_SECURE_NO_WARNINGS /I engine-capi\include engine-capi\tests\c\smoke.c /Fe:smoke.exe /link target\release\weir_engine.dll.lib || exit /b 1
+          set PATH=%CD%\target\release;%PATH%
+          smoke.exe tests\golden

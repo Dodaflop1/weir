@@ -1,0 +1,352 @@
+//! The tick path doesn't allocate (design 0006, D6 and §6).
+//!
+//! This test binary installs a counting global allocator. Counting is armed
+//! per thread, only around the calls under test, so the harness's own
+//! allocations (and other tests running on other threads) don't count.
+//!
+//! - Random programs of every kind (scans, time windows, fixed point, the
+//!   broker, strategies, `cs_*` ops, panel strategies) and every golden
+//!   program: build the stream, reserve the time windows, warm up, then
+//!   10,000 `update_into` / `update` calls on awkward data (NaN, ±inf, ±0,
+//!   subnormals, `f64::MAX`, any bits) allocate nothing. Panels too, through
+//!   `PanelStream::update` once every lane exists.
+//! - Rejected calls (wrong input or output counts, a backwards or NaN
+//!   timestamp, too few lanes) allocate nothing and leave the state
+//!   unchanged: the next outputs equal an untouched clone's, bit for bit.
+//! - The one documented exception: an unreserved time window allocates only
+//!   on a tick where it holds more points than it ever has before.
+
+mod common;
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use common::{golden_files, random_program, random_rows, Rng, KINDS};
+use weir_signals::{PanelStream, Program, Stream, TickError};
+
+struct Counting;
+
+static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static ARMED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn count() {
+    // `try_with`: the allocator can run while thread-locals are torn down
+    if ARMED.try_with(Cell::get).unwrap_or(false) {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count();
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        count();
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        count();
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+/// How many allocations `f` makes on this thread.
+fn allocations<R>(f: impl FnOnce() -> R) -> (R, u64) {
+    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    ARMED.with(|a| a.set(true));
+    let r = f();
+    ARMED.with(|a| a.set(false));
+    // other threads never count, so the difference is ours alone
+    (r, ALLOCATIONS.load(Ordering::Relaxed) - before)
+}
+
+const TICKS: usize = 10_000;
+const WARMUP: usize = 300;
+
+/// The programs under test: every golden file that loads, and random
+/// programs of every kind.
+fn programs() -> Vec<(String, Program)> {
+    let mut v: Vec<(String, Program)> = golden_files()
+        .into_iter()
+        .filter_map(|(name, bytes)| Program::from_bytes(&bytes).ok().map(|p| (name, p)))
+        .collect();
+    let mut rng = Rng::new(37);
+    for i in 0..160 {
+        let kind = KINDS[i % KINDS.len()];
+        let text = random_program(&mut rng, kind);
+        let p = Program::from_ir(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        v.push((format!("random {kind:?} #{i}:\n{text}"), p));
+    }
+    v
+}
+
+fn bits(v: &[f64]) -> Vec<u64> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+#[test]
+fn ticks_do_not_allocate() {
+    let mut rng = Rng::new(1);
+    for (name, program) in programs() {
+        let (n, k) = (program.inputs().len(), program.outputs().len());
+        let rows = random_rows(&mut rng, &program, WARMUP + TICKS, 1.7e15);
+        let mut stream = program.stream();
+        // enough for every point a window could hold over the whole run
+        stream.reserve_time_windows(WARMUP + TICKS);
+        let (warm, live) = rows.split_at(WARMUP * n);
+        let mut out = vec![0.0; k];
+        for row in warm.chunks(n.max(1)) {
+            stream.update_into(row, &mut out).unwrap();
+        }
+        let (res, allocs) = allocations(|| {
+            for (i, row) in live.chunks(n.max(1)).enumerate() {
+                if i % 2 == 0 {
+                    stream.update_into(row, &mut out)?;
+                } else {
+                    out[0] = stream.update(row)?;
+                }
+            }
+            Ok::<(), TickError>(())
+        });
+        res.unwrap();
+        assert_eq!(allocs, 0, "{allocs} allocations in {TICKS} ticks of {name}");
+    }
+}
+
+/// `lanes` lanes of rows for a panel stream: one flat row of `lanes * inputs`
+/// values and a presence mask per row, each lane's timestamps rising.
+fn panel_rows(rng: &mut Rng, program: &Program, lanes: usize, rows: usize) -> (Vec<f64>, Vec<bool>) {
+    let n = program.inputs().len();
+    let per_lane: Vec<Vec<f64>> = (0..lanes).map(|_| random_rows(rng, program, rows, 1.7e15)).collect();
+    let mut values = Vec::with_capacity(rows * lanes * n);
+    let mut presence = Vec::with_capacity(rows * lanes);
+    for r in 0..rows {
+        for lane in &per_lane {
+            values.extend_from_slice(&lane[r * n..(r + 1) * n]);
+            presence.push(r == 0 || rng.below(5) > 0); // every lane lists on the first row
+        }
+    }
+    (values, presence)
+}
+
+#[test]
+fn panel_cross_sections_do_not_allocate() {
+    let mut rng = Rng::new(2);
+    for (name, program) in programs() {
+        let (n, k) = (program.inputs().len(), program.outputs().len());
+        let lanes = 1 + rng.below(6);
+        let rows = WARMUP + TICKS / 4;
+        let (values, presence) = panel_rows(&mut rng, &program, lanes, rows);
+        let mut panel = program.panel_stream();
+        panel.reserve_time_windows(rows);
+        let mut out = vec![0.0; lanes * k];
+        let row = |r: usize| (&values[r * lanes * n..(r + 1) * lanes * n], &presence[r * lanes..(r + 1) * lanes]);
+        for r in 0..WARMUP {
+            let (v, p) = row(r);
+            panel.update(v, p, &mut out).unwrap();
+        }
+        let (res, allocs) = allocations(|| {
+            for r in WARMUP..rows {
+                let (v, p) = row(r);
+                panel.update(v, p, &mut out)?;
+            }
+            Ok::<(), TickError>(())
+        });
+        res.unwrap();
+        assert_eq!(allocs, 0, "{allocs} allocations in {} cross-sections of {lanes} lanes of {name}", rows - WARMUP);
+    }
+}
+
+/// Feed `rows` (flattened) to both streams and require the same output bits.
+fn assert_same_future(a: &mut Stream, b: &mut Stream, rows: &[f64], what: &str) {
+    let (n, k) = (a.program().inputs().len(), a.program().outputs().len());
+    let (mut oa, mut ob) = (vec![0.0; k], vec![0.0; k]);
+    for row in rows.chunks(n.max(1)) {
+        a.update_into(row, &mut oa).unwrap();
+        b.update_into(row, &mut ob).unwrap();
+        assert_eq!(bits(&oa), bits(&ob), "{what}");
+    }
+    assert_eq!(a.ticks(), b.ticks(), "{what}");
+}
+
+#[test]
+fn rejected_ticks_do_not_allocate_or_change_state() {
+    let mut rng = Rng::new(3);
+    for (name, program) in programs() {
+        let (n, k) = (program.inputs().len(), program.outputs().len());
+        let time = program.inputs().iter().position(|s| s.is_time());
+        let rows = random_rows(&mut rng, &program, 400, 1.7e15);
+        let (warm, future) = rows.split_at(200 * n);
+        let mut stream = program.stream();
+        stream.reserve_time_windows(400);
+        let mut out = vec![0.0; k];
+        for row in warm.chunks(n.max(1)) {
+            stream.update_into(row, &mut out).unwrap();
+        }
+        let mut untouched = stream.clone();
+        let last = &warm[warm.len() - n..];
+        let mut too_long = last.to_vec();
+        too_long.push(1.0);
+        let mut back = last.to_vec();
+        let mut nan_time = last.to_vec();
+        if let Some(t) = time {
+            back[t] -= 1.0;
+            nan_time[t] = f64::NAN;
+        }
+        let mut wrong_out = vec![0.0; k + 1];
+        let mut errors: Vec<TickError> = Vec::with_capacity(8); // room made before counting
+        let ((), allocs) = allocations(|| {
+            let mut note = |r: Result<(), TickError>| {
+                if let Err(e) = r {
+                    errors.push(e);
+                }
+            };
+            note(stream.update(&last[..n - 1]).map(drop));
+            note(stream.update(&too_long).map(drop));
+            note(stream.update_into(&too_long, &mut out));
+            note(stream.update_into(last, &mut wrong_out));
+            if time.is_some() {
+                note(stream.update(&back).map(drop));
+                note(stream.update_into(&back, &mut out));
+                note(stream.update(&nan_time).map(drop));
+                note(stream.update_into(&nan_time, &mut out));
+            }
+        });
+        let expected = if time.is_some() { 8 } else { 4 };
+        assert_eq!(errors.len(), expected, "{name}: {errors:?}");
+        assert_eq!(allocs, 0, "{allocs} allocations while rejecting ticks of {name}");
+        assert_same_future(&mut stream, &mut untouched, future, &name);
+    }
+}
+
+#[test]
+fn rejected_cross_sections_do_not_allocate_or_change_state() {
+    let mut rng = Rng::new(4);
+    for (name, program) in programs().into_iter().step_by(3) {
+        let (n, k) = (program.inputs().len(), program.outputs().len());
+        let time = program.inputs().iter().position(|s| s.is_time());
+        let lanes = 2 + rng.below(4);
+        let (values, presence) = panel_rows(&mut rng, &program, lanes, 300);
+        let mut panel = program.panel_stream();
+        panel.reserve_time_windows(300);
+        let mut out = vec![0.0; lanes * k];
+        let row = |r: usize| (&values[r * lanes * n..(r + 1) * lanes * n], &presence[r * lanes..(r + 1) * lanes]);
+        for r in 0..150 {
+            let (v, p) = row(r);
+            panel.update(v, p, &mut out).unwrap();
+        }
+        let mut untouched: PanelStream = panel.clone();
+        let (v, _) = row(149);
+        let all = vec![true; lanes];
+        let mut back = v.to_vec();
+        let mut nan_time = v.to_vec();
+        if let Some(t) = time {
+            back[(lanes - 1) * n + t] = -1e300; // before anything that lane has seen
+            nan_time[t] = f64::NAN;
+        }
+        let mut wrong_out = vec![0.0; lanes * k + 1];
+        let (rejected, allocs) = allocations(|| {
+            let mut rejected = 0;
+            rejected += panel.update(&v[..v.len() - 1], &all, &mut out).is_err() as usize;
+            rejected += panel.update(v, &all, &mut wrong_out).is_err() as usize;
+            rejected += panel.update(&v[..(lanes - 1) * n], &all[..lanes - 1], &mut out[..(lanes - 1) * k]).is_err()
+                as usize;
+            if time.is_some() {
+                rejected += panel.update(&back, &all, &mut out).is_err() as usize;
+                rejected += panel.update(&nan_time, &all, &mut out).is_err() as usize;
+            }
+            rejected
+        });
+        assert_eq!(rejected, if time.is_some() { 5 } else { 3 }, "{name}");
+        assert_eq!(allocs, 0, "{allocs} allocations while rejecting cross-sections of {name}");
+        let (mut oa, mut ob) = (vec![0.0; lanes * k], vec![0.0; lanes * k]);
+        for r in 150..300 {
+            let (v, p) = row(r);
+            panel.update(v, p, &mut oa).unwrap();
+            untouched.update(v, p, &mut ob).unwrap();
+            assert_eq!(bits(&oa), bits(&ob), "{name}");
+        }
+    }
+}
+
+/// A rolling sum over 10 seconds, and the timestamp.
+const WINDOW: &str = "weir-ir 7\nsignal window\ninput 0 x Ratio\ninput 1 t Time time\noutput 0 value Ratio\n\
+                      inputs 2\nnodes 3\ninput 0 1 0.0\ninput 0 1 1.0\ntrsum 2 0 1 1 10000000.0\noutput 2\n";
+
+const RESERVE: usize = 16;
+
+#[test]
+fn an_unreserved_time_window_allocates_only_past_its_largest_size() {
+    let program = Program::from_ir(WINDOW).unwrap();
+    let mut rng = Rng::new(5);
+    // bursts of ticks in the same second, then quiet spells: the window's
+    // size goes up and down, setting a new record now and then
+    let mut times = Vec::new();
+    let mut t = 0.0;
+    for _ in 0..4000 {
+        t += [0.0, 0.0, 0.0, 1e5, 1e6, 4e6][rng.below(6)];
+        times.push(t);
+    }
+    let mut stream = program.stream();
+    let mut reserved = program.stream();
+    reserved.reserve_time_windows(RESERVE);
+    let (mut record, mut grew, mut allocated_at_record) = (0usize, 0, 0);
+    let mut beyond_reserve = 0;
+    for (i, &t) in times.iter().enumerate() {
+        let x = 1.0 + (i % 7) as f64;
+        // the points in the window (t - 10 s, t] after this tick
+        let size = times[..=i].iter().filter(|&&s| s > t - 1e7).count();
+        let (y, allocs) = allocations(|| stream.update(&[x, t]).unwrap());
+        let (z, allocs_reserved) = allocations(|| reserved.update(&[x, t]).unwrap());
+        assert_eq!(y.to_bits(), z.to_bits(), "reserving changes nothing but allocation");
+        if size > record {
+            record = size;
+            grew += 1;
+            allocated_at_record += usize::from(allocs > 0);
+        } else {
+            assert_eq!(allocs, 0, "tick {i}: allocated at size {size}, below the record {record}");
+        }
+        if size <= RESERVE {
+            assert_eq!(allocs_reserved, 0, "tick {i}: allocated at size {size}, within the {RESERVE} reserved");
+        } else {
+            beyond_reserve += usize::from(allocs_reserved > 0);
+        }
+    }
+    // the test means something: records were set, some of them allocated,
+    // and the reserved stream did grow past its reserve (correctly)
+    assert!(grew > 5 && allocated_at_record > 1, "{grew} records, {allocated_at_record} allocated");
+    assert!(record > RESERVE && beyond_reserve > 0, "record {record}, {beyond_reserve} allocations past the reserve");
+}
+
+#[test]
+fn each_kind_is_covered() {
+    // the generator reaches every op family the tick path has
+    let mut rng = Rng::new(6);
+    let mut seen = std::collections::BTreeSet::new();
+    for i in 0..160 {
+        let text = random_program(&mut rng, KINDS[i % KINDS.len()]);
+        for line in text.lines() {
+            if let Some(op) = line.split_whitespace().next() {
+                seen.insert(op.to_string());
+            }
+        }
+    }
+    for op in ["scan", "trsum", "trstd", "trmax", "tema", "broker", "cs_rank", "cs_account", "irsum", "p2t", "lag",
+               "rstd", "rmin"] {
+        assert!(seen.contains(op), "no generated program uses `{op}`");
+    }
+}

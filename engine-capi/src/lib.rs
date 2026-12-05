@@ -6,11 +6,40 @@
 //!
 //! Status codes: 0 is success; 1 is a rejected call, whose details
 //! `weir_stream_last_error` gives when it was a [`TickError`]; 2 is a panic.
+//! Every failure also records a message for `weir_last_error`, per thread.
+//!
+//! `include/weir.h` declares every function here, one to one, for C callers;
+//! `tests/c/smoke.c` compiles against it in CI.
 
+use std::cell::RefCell;
 use std::ffi::{c_char, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use weir_signals::{PanelStream, Program, Stream, TickError};
+
+/// The last failure on this thread, for `weir_last_error`. A rejected tick is
+/// kept as the `TickError` itself (numbers only), so rejecting a tick doesn't
+/// allocate; its message is built when `weir_last_error` asks for it.
+enum Last {
+    None,
+    Static(&'static str),
+    Message(String),
+    Tick(TickError),
+}
+
+thread_local! {
+    static LAST: RefCell<Last> = const { RefCell::new(Last::None) };
+    /// The text `weir_last_error` last returned, NUL-terminated.
+    static LAST_TEXT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn set_last(last: Last) {
+    let _ = LAST.try_with(|l| {
+        if let Ok(mut l) = l.try_borrow_mut() {
+            *l = last;
+        }
+    });
+}
 
 /// A stream handle: the stream, plus the error its last call was rejected with.
 pub struct CStream {
@@ -154,13 +183,141 @@ pub unsafe extern "C" fn weir_compile_with_time_inputs(
         Ok(Ok(p)) => Box::into_raw(Box::new(p)),
         Ok(Err(e)) => {
             write_err(err, err_len, &e);
+            set_last(Last::Message(e));
             std::ptr::null_mut()
         }
         Err(_) => {
             write_err(err, err_len, "panic while compiling IR");
+            set_last(Last::Static("panic while compiling IR"));
             std::ptr::null_mut()
         }
     }
+}
+
+/// Load a program from IR text (`signal.save()`'s file contents, or
+/// `signal.ir.to_text()`). Returns a program handle, or null: then
+/// `weir_last_error` says why.
+///
+/// # Safety
+/// `ir` must be null or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn weir_program_from_ir(ir: *const c_char) -> *mut Program {
+    unsafe { weir_compile_with_time_inputs(ir, std::ptr::null(), 0, std::ptr::null_mut(), 0) }
+}
+
+/// Read and load an IR file, usually one saved by Python's `signal.save(path)`.
+/// Returns a program handle, or null: then `weir_last_error` says why.
+///
+/// # Safety
+/// `path` must be null or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn weir_program_load(path: *const c_char) -> *mut Program {
+    let r = catch_unwind(|| {
+        if path.is_null() {
+            return Err("null pointer".to_string());
+        }
+        let path = unsafe { CStr::from_ptr(path) }.to_str().map_err(|_| "the path is not UTF-8".to_string())?;
+        Program::load(path).map_err(|e| e.to_string())
+    });
+    match r {
+        Ok(Ok(p)) => Box::into_raw(Box::new(p)),
+        Ok(Err(e)) => {
+            set_last(Last::Message(e));
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last(Last::Static("panic while loading IR"));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// The last failure on this thread, as text: `""` if there was none. The
+/// pointer stays valid until the next call to `weir_last_error` on the same
+/// thread; copy the text to keep it. Never null.
+#[no_mangle]
+pub extern "C" fn weir_last_error() -> *const c_char {
+    static EMPTY: &[u8] = b"\0";
+    let r = catch_unwind(|| {
+        let text = LAST.with(|l| match &*l.borrow() {
+            Last::None => String::new(),
+            Last::Static(m) => (*m).to_string(),
+            Last::Message(m) => m.clone(),
+            Last::Tick(e) => e.to_string(),
+        });
+        LAST_TEXT.with(|t| {
+            let mut t = t.borrow_mut();
+            t.clear();
+            t.extend(text.bytes().filter(|&b| b != 0));
+            t.push(0);
+            t.as_ptr() as *const c_char
+        })
+    });
+    r.unwrap_or(EMPTY.as_ptr() as *const c_char)
+}
+
+/// Copy `name` into `buf` as `snprintf` does: at most `len - 1` bytes and a
+/// NUL. Returns the name's full length in bytes.
+fn copy_name(name: &str, buf: *mut c_char, len: usize) -> usize {
+    write_err(buf, len, name);
+    name.len()
+}
+
+/// The name of input `i`, copied into `buf` (at most `len - 1` bytes, then a
+/// NUL, as `snprintf`). Returns the name's full length in bytes, so a
+/// return value of `len` or more means it was cut short; `SIZE_MAX` if `p` is
+/// null or there is no input `i`. `buf` may be null when `len` is 0.
+///
+/// # Safety
+/// `p` must be null or a live program handle; `buf` null or valid for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn weir_program_input_name(p: *const Program, i: usize, buf: *mut c_char, len: usize) -> usize {
+    match (!p.is_null()).then(|| unsafe { &*p }).and_then(|p| p.inputs().get(i)) {
+        Some(spec) => copy_name(spec.name(), buf, len),
+        None => usize::MAX,
+    }
+}
+
+/// As `weir_program_input_name`, for output `i`.
+///
+/// # Safety
+/// `p` must be null or a live program handle; `buf` null or valid for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn weir_program_output_name(p: *const Program, i: usize, buf: *mut c_char, len: usize) -> usize {
+    match (!p.is_null()).then(|| unsafe { &*p }).and_then(|p| p.outputs().get(i)) {
+        Some(spec) => copy_name(spec.name(), buf, len),
+        None => usize::MAX,
+    }
+}
+
+/// 1 if input `i` is a timestamp, 0 if not, -1 if `p` is null or there is no input `i`.
+///
+/// # Safety
+/// `p` must be null or a live program handle.
+#[no_mangle]
+pub unsafe extern "C" fn weir_program_input_is_time(p: *const Program, i: usize) -> i32 {
+    match (!p.is_null()).then(|| unsafe { &*p }).and_then(|p| p.inputs().get(i)) {
+        Some(spec) => i32::from(spec.is_time()),
+        None => -1,
+    }
+}
+
+/// The program's fingerprint (`Program::fingerprint`), or 0 for a null handle.
+///
+/// # Safety
+/// `p` must be null or a live program handle.
+#[no_mangle]
+pub unsafe extern "C" fn weir_program_fingerprint(p: *const Program) -> u64 {
+    if p.is_null() { 0 } else { unsafe { (*p).fingerprint() } }
+}
+
+/// The IR version the program was written in, or 0 for a null handle.
+///
+/// # Safety
+/// `p` must be null or a live program handle.
+#[no_mangle]
+pub unsafe extern "C" fn weir_program_ir_version(p: *const Program) -> u32 {
+    if p.is_null() { 0 } else { unsafe { (*p).ir_version() } }
 }
 
 /// # Safety
@@ -240,6 +397,11 @@ pub unsafe extern "C" fn weir_batch_with_overflow(
         prog.backtest(&inputs, out).map_err(|e| e.to_string())
     }));
     match r {
+        Ok(Err(ref e)) => set_last(Last::Message(e.clone())),
+        Err(_) => set_last(Last::Static("panic during batch run")),
+        Ok(Ok(_)) => {}
+    }
+    match r {
         Ok(Ok(report)) => {
             if !overflow.is_null() {
                 let o = WeirOverflow { count: report.count, first_row: report.first_row.unwrap_or(0) };
@@ -295,7 +457,7 @@ pub unsafe extern "C" fn weir_stream_overflowed(s: *const CStream) -> u64 {
 }
 
 /// Record the outcome of a stream call: 0, or 1 with the error kept for
-/// `weir_stream_last_error`.
+/// `weir_stream_last_error` and `weir_last_error`. Doesn't allocate.
 fn status(cs: &mut CStream, r: Result<(), TickError>) -> i32 {
     match r {
         Ok(()) => {
@@ -303,10 +465,23 @@ fn status(cs: &mut CStream, r: Result<(), TickError>) -> i32 {
             0
         }
         Err(e) => {
+            set_last(Last::Tick(e.clone()));
             cs.error = Some(e);
             1
         }
     }
+}
+
+/// A rejected call that never reached the engine (a null pointer).
+fn null_pointer() -> i32 {
+    set_last(Last::Static("null pointer"));
+    1
+}
+
+/// A panic caught at the boundary (it shouldn't ever happen).
+fn panicked() -> i32 {
+    set_last(Last::Static("panic in the engine"));
+    2
 }
 
 /// Live: feed one tick of `n` input values; returns the (first) output, or
@@ -334,13 +509,13 @@ pub unsafe extern "C" fn weir_stream_update(s: *mut CStream, values: *const f64,
 pub unsafe extern "C" fn weir_stream_update_checked(s: *mut CStream, values: *const f64, n: usize, out: *mut f64) -> i32 {
     let r = catch_unwind(AssertUnwindSafe(|| {
         if s.is_null() || (values.is_null() && n > 0) || out.is_null() {
-            return 1;
+            return null_pointer();
         }
         let cs = unsafe { &mut *s };
         let r = cs.stream.update(unsafe { slice(values, n) }).map(|v| unsafe { out.write(v) });
         status(cs, r)
     }));
-    r.unwrap_or(2)
+    r.unwrap_or_else(|_| panicked())
 }
 
 /// Live: feed one tick; writes all `n_out` outputs to `out`. Returns 0 on
@@ -352,13 +527,13 @@ pub unsafe extern "C" fn weir_stream_update_checked(s: *mut CStream, values: *co
 pub unsafe extern "C" fn weir_stream_update_into(s: *mut CStream, values: *const f64, n: usize, out: *mut f64, n_out: usize) -> i32 {
     let r = catch_unwind(AssertUnwindSafe(|| {
         if s.is_null() || (values.is_null() && n > 0) || (out.is_null() && n_out > 0) {
-            return 1;
+            return null_pointer();
         }
         let cs = unsafe { &mut *s };
         let r = cs.stream.update_into(unsafe { slice(values, n) }, unsafe { slice_mut(out, n_out) });
         status(cs, r)
     }));
-    r.unwrap_or(2)
+    r.unwrap_or_else(|_| panicked())
 }
 
 /// Feed `len` ticks through the live (row) schedule. `out` holds `outputs * len`
@@ -371,17 +546,64 @@ pub unsafe extern "C" fn weir_stream_update_into(s: *mut CStream, values: *const
 pub unsafe extern "C" fn weir_stream_feed(s: *mut CStream, cols: *const *const f64, n_cols: usize, len: usize, out: *mut f64) -> i32 {
     let r = catch_unwind(AssertUnwindSafe(|| {
         if s.is_null() || (out.is_null() && len > 0) {
-            return 1;
+            return null_pointer();
         }
         let cs = unsafe { &mut *s };
         let Some(inputs) = (unsafe { columns(cols, n_cols, len) }) else {
-            return 1;
+            return null_pointer();
         };
         let out = unsafe { slice_mut(out, len * cs.stream.program().outputs().len()) };
         let r = cs.stream.warmup_into(&inputs, out);
         status(cs, r)
     }));
-    r.unwrap_or(2)
+    r.unwrap_or_else(|_| panicked())
+}
+
+/// Feed `len` ticks of history through the live schedule, e.g. at start-up,
+/// without writing the outputs (`Stream::warmup`). `cols` points to `n_cols`
+/// columns of `len` values. Everything is checked first, so a rejected call
+/// (1) changes nothing.
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
+#[no_mangle]
+pub unsafe extern "C" fn weir_stream_warmup(s: *mut CStream, cols: *const *const f64, n_cols: usize, len: usize) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() {
+            return null_pointer();
+        }
+        let cs = unsafe { &mut *s };
+        let Some(inputs) = (unsafe { columns(cols, n_cols, len) }) else {
+            return null_pointer();
+        };
+        let r = cs.stream.warmup(&inputs);
+        status(cs, r)
+    }));
+    r.unwrap_or_else(|_| panicked())
+}
+
+/// Reserve room for `n` points in every time window, so that updates don't
+/// allocate until a window holds more (`Stream::reserve_time_windows`).
+/// Returns 0, or 1 for a null handle.
+///
+/// # Safety
+/// `s` must be null or a live stream handle from this library.
+#[no_mangle]
+pub unsafe extern "C" fn weir_stream_reserve_time_windows(s: *mut CStream, n: usize) -> i32 {
+    if s.is_null() {
+        return null_pointer();
+    }
+    let r = catch_unwind(AssertUnwindSafe(|| unsafe { (*s).stream.reserve_time_windows(n) }));
+    r.map_or_else(|_| panicked(), |()| 0)
+}
+
+/// The number of ticks the stream has accepted, or 0 for a null handle.
+///
+/// # Safety
+/// `s` must be null or a live stream handle from this library.
+#[no_mangle]
+pub unsafe extern "C" fn weir_stream_ticks(s: *const CStream) -> u64 {
+    if s.is_null() { 0 } else { unsafe { (*s).stream.ticks() } }
 }
 
 /// The error the stream's last call was rejected with: returns 1 and fills
@@ -458,6 +680,11 @@ pub unsafe extern "C" fn weir_panel_batch(
         prog.backtest_panel(&inputs, &mask, lanes, rows, out).map_err(|e| e.to_string())
     }));
     match r {
+        Ok(Err(ref e)) => set_last(Last::Message(e.clone())),
+        Err(_) => set_last(Last::Static("panic during panel batch run")),
+        Ok(Ok(_)) => {}
+    }
+    match r {
         Ok(Ok(report)) => {
             if !overflow.is_null() {
                 let (first_row, first_lane) = report.first.unwrap_or((0, 0));
@@ -532,9 +759,10 @@ pub unsafe extern "C" fn weir_stream_update_panel(
     let r = catch_unwind(AssertUnwindSafe(|| {
         if s.is_null() || (values.is_null() && n_values > 0) || (presence.is_null() && lanes > 0)
             || (out.is_null() && n_out > 0) {
-            return 1;
+            return null_pointer();
         }
         let cs = unsafe { &mut *s };
+        // `mask` keeps its room between calls: it allocates only when the lanes grow
         cs.mask.clear();
         cs.mask.extend(unsafe { slice(presence, lanes) }.iter().map(|&b| b != 0));
         let r = cs.stream.update(unsafe { slice(values, n_values) }, &cs.mask, unsafe { slice_mut(out, n_out) });
@@ -544,12 +772,46 @@ pub unsafe extern "C" fn weir_stream_update_panel(
                 0
             }
             Err(e) => {
+                set_last(Last::Tick(e.clone()));
                 cs.error = Some(e);
                 1
             }
         }
     }));
-    r.unwrap_or(2)
+    r.unwrap_or_else(|_| panicked())
+}
+
+/// Reserve room for `lanes` lanes in total (`PanelStream::reserve_lanes`).
+/// Returns 0, or 1 for a null handle.
+///
+/// # Safety
+/// `s` must be null or a live panel stream handle from this library.
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_stream_reserve_lanes(s: *mut CPanelStream, lanes: usize) -> i32 {
+    if s.is_null() {
+        return null_pointer();
+    }
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        let cs = unsafe { &mut *s };
+        cs.stream.reserve_lanes(lanes);
+        cs.mask.reserve(lanes.saturating_sub(cs.mask.len()));
+    }));
+    r.map_or_else(|_| panicked(), |()| 0)
+}
+
+/// Reserve room for `n` points in every time window of every lane, and of
+/// lanes added later (`PanelStream::reserve_time_windows`). Returns 0, or 1
+/// for a null handle.
+///
+/// # Safety
+/// `s` must be null or a live panel stream handle from this library.
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_stream_reserve_time_windows(s: *mut CPanelStream, n: usize) -> i32 {
+    if s.is_null() {
+        return null_pointer();
+    }
+    let r = catch_unwind(AssertUnwindSafe(|| unsafe { (*s).stream.reserve_time_windows(n) }));
+    r.map_or_else(|_| panicked(), |()| 0)
 }
 
 /// The number of lanes a panel stream has.

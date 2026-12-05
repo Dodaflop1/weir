@@ -1,0 +1,50 @@
+# Fuzz targets for weir-signals (design 0006, §6): no input makes the
+# engine panic. Not part of the main workspace (the root Cargo.toml excludes
+# it), so `cargo test` and the wheels never need a nightly toolchain.
+#
+#     cargo +nightly fuzz run from_ir      # in engine/
+#
+# See docs/rust.md ("Fuzzing") and .github/workflows/fuzz.yml.
+[package]
+name = "weir-signals-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+weir-signals = { path = ".." }
+
+# its own workspace: cargo-fuzz builds it on its own
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "from_ir"
+path = "fuzz_targets/from_ir.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "update"
+path = "fuzz_targets/update.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "panel_update"
+path = "fuzz_targets/panel_update.rs"
+test = false
+doc = false
+bench = false
+
+# TODO(design 0006, phase 4): a `restore` target, once `Stream::restore` exists:
+# any bytes give a stream or a SnapshotError, never a panic.
