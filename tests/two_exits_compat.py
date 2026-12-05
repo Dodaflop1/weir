@@ -156,7 +156,8 @@ def digests() -> dict:
         warnings.simplefilter("ignore", WeirWarning)
         warnings.filterwarnings("ignore", category=RuntimeWarning)
         for name, s, df in cases():
-            d = {"saved": _sha(s.saved_ir()), "text": _sha(s.ir.to_text())}
+            saved = "".join(line for line in s.saved_ir().splitlines(True) if not line.startswith("writer "))
+            d = {"saved": _sha(saved), "text": _sha(s.ir.to_text())}  # the writer line names the package version
             if any(n.op in TRANSCENDENTAL for n in s.ir.walk()):
                 out[name] = d  # log / exp / pow come from each platform's libm: their bits differ
                 continue
