@@ -17,6 +17,9 @@ compile errors.
 from . import research
 from .compiler import IR, LiveSignal, Signal, signal
 from .diagnostics import WeirError, WeirWarning, explain_error
+from .live import load_state
+from .snapshot import (CorruptSnapshotError, SnapshotError, TruncatedSnapshotError, UnsupportedVersionError,
+                       WrongKindError, WrongProgramError)
 from .expr import (Expr, as_float, bars_since, bfill, clip, cummax, cummin, cumsum, diff, ema, exp, expanding_mean,
                    expanding_std, ffill, fillna, isnan, lag, lead, log, log_return, maximum, minimum, pct_change,
                    retick, rolling_count, rolling_max, rolling_mean, rolling_min, rolling_std, rolling_sum, rolling_var,
@@ -41,7 +44,9 @@ def engine() -> str:
 
 
 __all__ = [
-    "research", "signal", "Signal", "LiveSignal", "IR", "WeirError", "WeirWarning", "explain_error", "engine", "Expr",
+    "research", "signal", "Signal", "LiveSignal", "IR", "load_state",
+    "SnapshotError", "WrongProgramError", "WrongKindError", "UnsupportedVersionError", "CorruptSnapshotError",
+    "TruncatedSnapshotError", "WeirError", "WeirWarning", "explain_error", "engine", "Expr",
     "Price", "Volume", "Notional", "Ratio", "Bool", "Category",
     "as_float", "retick", "round_to_tick",
     "lag", "lead", "diff", "pct_change", "log_return",

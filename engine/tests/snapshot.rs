@@ -16,6 +16,10 @@
 //!   checksum recomputed so the bytes reach the kernels' `load`: each gives
 //!   an error or a stream that runs without panicking, and whose snapshot is
 //!   the bytes it was restored from.
+//! - **From Python.** `tests/golden/snapshots/`: a snapshot Weir's Python
+//!   reference engine wrote (phase 5), restored here and run on with the
+//!   output bits Python recorded; a stream fed the same ticks writes the
+//!   same bytes. `tests/test_snapshots.py` does the reverse with `weir-run`.
 
 // Not in the published crate, so not bound by its `rust-version` (Cargo.toml).
 #![allow(clippy::incompatible_msrv)]
@@ -432,4 +436,56 @@ fn restoring_keeps_the_counts_and_the_timestamp_check() {
     assert_eq!(fresh.ticks(), 0);
     assert_eq!(fresh.snapshot(), p.stream().snapshot());
     let _ = Kind::Signal;
+}
+
+/// `tests/golden/snapshots/golden_state.*`: the program, the ticks with their
+/// output bits and a `snapshot` line, and the snapshot Python wrote there.
+fn python_golden() -> (Program, Vec<Vec<f64>>, Vec<Vec<u64>>, usize, Vec<u8>) {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/golden/snapshots");
+    let program = Program::load(dir.join("golden_state.weir-ir")).unwrap();
+    let state = std::fs::read(dir.join("golden_state.weir-state")).unwrap();
+    let text = std::fs::read_to_string(dir.join("golden_state.ticks")).unwrap();
+    let hex = |h: &str| u64::from_str_radix(h, 16).unwrap();
+    let (mut rows, mut outs, mut split) = (Vec::new(), Vec::new(), None);
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        if line == "snapshot" {
+            split = Some(rows.len());
+            continue;
+        }
+        let (ins, out) = line.split_once("->").unwrap();
+        rows.push(ins.split_whitespace().map(|h| f64::from_bits(hex(h))).collect());
+        outs.push(out.split_whitespace().map(hex).collect());
+    }
+    (program, rows, outs, split.unwrap(), state)
+}
+
+#[test]
+fn a_snapshot_written_by_python_restores_and_continues() {
+    let (program, rows, outs, k, state) = python_golden();
+    // the same ticks give the same bytes here
+    let mut fresh = program.stream();
+    let mut out = vec![0.0; program.outputs().len()];
+    for (row, want) in rows.iter().zip(&outs).take(k) {
+        fresh.update_into(row, &mut out).unwrap();
+        assert_eq!(&bits(&out), want);
+    }
+    assert_eq!(fresh.snapshot(), state);
+    // and Python's bytes restore to a stream that continues with Python's output bits
+    let mut restored = Stream::restore(&program, &state).unwrap();
+    assert_eq!(restored.ticks(), k as u64);
+    assert_eq!(restored.snapshot(), state);
+    for (row, want) in rows.iter().zip(&outs).skip(k) {
+        restored.update_into(row, &mut out).unwrap();
+        assert_eq!(&bits(&out), want, "NaN payloads included");
+    }
+    assert_eq!(restored.snapshot(), fresh_after(&program, &rows));
+}
+
+/// A fresh stream's snapshot after every row.
+fn fresh_after(program: &Program, rows: &[Vec<f64>]) -> Vec<u8> {
+    let mut s = program.stream();
+    for row in rows {
+        s.update(row).unwrap();
+    }
+    s.snapshot()
 }
