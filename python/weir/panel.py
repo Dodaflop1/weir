@@ -18,8 +18,6 @@ instrument exactly what it gives on that instrument's own frame.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 import numpy as np
 
 from . import clock
@@ -50,15 +48,54 @@ def kind(data, cols) -> str | None:
     return WIDE if any(isinstance(v, pd.DataFrame) for v in values) else None
 
 
-@dataclass
 class Long:
-    """One row per (timestamp, instrument) pair, in the order the result is returned."""
-    us: np.ndarray        # (R,) float microseconds: the timestamp key
-    labels: object        # (R,) timestamp labels as given (for error messages)
-    instruments: object   # (R,) instrument labels
-    src: dict             # input name -> (R,) values
-    index: object         # the result's pandas index
-    level0: object        # the timestamp level / index values, for time inputs read from the index
+    """One row per (timestamp, instrument) pair, in the order the result is returned.
+
+    ``us`` (R,) float microseconds, the timestamp key; ``labels`` (R,) the
+    timestamp labels as given (for error messages); ``instruments`` (R,) the
+    instrument labels; ``src`` input name -> (R,) values; ``index`` the
+    result's pandas index; ``level0`` the timestamp level / index values, for
+    time inputs read from the index.
+
+    ``codes``, if known, is ``(time codes (R,), the microseconds of each time
+    code, instrument codes (R,), the label of each instrument code)``: a long
+    frame's MultiIndex already holds them, so the grid is laid out from the
+    codes and the per-row arrays above are only built when something asks for
+    them (an error message, a time input read from the index)."""
+
+    def __init__(self, us, labels, instruments, src, index, level0, codes=None):
+        self._us, self._labels, self._instruments, self._level0 = us, labels, instruments, level0
+        self.src = src
+        self.index = index
+        self.codes = codes
+
+    @property
+    def us(self) -> np.ndarray:
+        if self._us is None:
+            tc, level_us, _, _ = self.codes
+            self._us = level_us[tc]
+        return self._us
+
+    @property
+    def level0(self):
+        if self._level0 is None:
+            self._level0 = self.index.get_level_values(0)
+        return self._level0
+
+    @property
+    def labels(self):
+        if self._labels is None:
+            self._labels = np.asarray(self.level0)
+        return self._labels
+
+    @property
+    def instruments(self):
+        if self._instruments is None:
+            self._instruments = np.asarray(self.index.get_level_values(1), dtype=object)
+        return self._instruments
+
+    def __len__(self) -> int:
+        return len(self.index)
 
 
 def _time_us(values, what) -> np.ndarray:
@@ -68,11 +105,12 @@ def _time_us(values, what) -> np.ndarray:
 def from_long(df, cols: dict) -> Long:
     pd = _pandas()
     idx = df.index
-    times = idx.get_level_values(0)
-    insts = idx.get_level_values(1)
-    if insts.hasnans:
-        raise ValueError(f"the instrument level of the index has a missing value at row "
-                         f"{int(np.argmax(np.asarray(insts.isna())))}")
+    tc, ic = idx.codes[0], idx.codes[1]
+    if len(ic) and ic.min() < 0:  # a missing instrument (only these are coded -1); the message needs the row
+        insts = idx.get_level_values(1)
+        if insts.hasnans:
+            raise ValueError(f"the instrument level of the index has a missing value at row "
+                             f"{int(np.argmax(np.asarray(insts.isna())))}")
     src = {c: df[c] for c in df.columns}
     for name, v in cols.items():
         if isinstance(v, pd.Series) and not v.index.equals(idx):
@@ -80,8 +118,22 @@ def from_long(df, cols: dict) -> Long:
         if len(v) != len(idx):
             raise ValueError(f"input `{name}` has {len(v)} rows, but the panel has {len(idx)}")
         src[name] = v
-    us = _time_us(times, "the timestamp level of the index")
-    return Long(us, np.asarray(times), np.asarray(insts, dtype=object), src, idx, times)
+    what = "the timestamp level of the index"
+    # Convert each distinct timestamp once (the level), not every row. Any
+    # trouble (a missing timestamp, a bad value) goes the row-by-row way,
+    # which reports the exact row.
+    level_us = None
+    if not len(tc) or tc.min() >= 0:
+        try:
+            level_us = _time_us(idx.levels[0], what)
+        except ValueError:
+            level_us = None
+    if level_us is None:
+        times = idx.get_level_values(0)
+        us = _time_us(times, what)
+        return Long(us, None, None, src, idx, times)
+    return Long(None, None, None, src, idx, None,
+                codes=(tc, level_us, ic, np.asarray(idx.levels[1], dtype=object)))
 
 
 def from_wide(data, cols: dict) -> Long:
@@ -143,27 +195,127 @@ def from_wide(data, cols: dict) -> Long:
                             "Series indexed by instrument")
     # long rows: present cells, timestamp-major, instruments in column order
     ti, li = np.nonzero(present)
-    us = _time_us(times, "timestamp")[ti]
+    times_us = _time_us(times, "timestamp")
+    us = times_us[ti]
     tlabels = np.asarray(times)[ti]
     ilabels = np.empty(len(li), dtype=object)
     ilabels[:] = [insts[j] for j in li]
     index = pd.MultiIndex.from_arrays([times[ti], pd.Index(ilabels, dtype=object)],
                                       names=[times.name, None])
     long_src = {n: g[ti, li] for n, g in grids.items()}
-    return Long(us, tlabels, ilabels, long_src, index, times[ti])
+    inst_labels = np.empty(len(insts), dtype=object)
+    inst_labels[:] = insts
+    return Long(us, tlabels, ilabels, long_src, index, times[ti],
+                codes=(ti, times_us, li, inst_labels))
 
 
-@dataclass
 class Grid:
-    presence: np.ndarray  # (T, N) bool
-    rows: np.ndarray      # (T, N) long row of each present cell, -1 where absent
-    t: np.ndarray         # (R,) grid row of each long row
-    lane: np.ndarray      # (R,) lane of each long row
-    lanes: list           # instrument label of each lane
+    """The dense grid: one row per distinct timestamp, one lane per instrument.
+
+    ``presence`` (T, N) bool; ``rows`` (T, N) the long row of each present
+    cell, -1 where absent; ``t`` / ``lane`` (R,) each long row's grid row and
+    lane; ``lanes`` the instrument label of each lane; ``times`` (T,) the
+    float microseconds of each grid row; ``flat`` (R,), if set, each long
+    row's cell ``lane * T + t`` in the lane-major (N, T) arrays behind
+    ``presence`` and ``rows`` (the engine's own layout). ``rows`` is built
+    on first use when ``flat`` is set."""
+
+    def __init__(self, presence, rows, t, lane, lanes, times=None, flat=None):
+        self.presence, self._rows, self.t, self.lane, self.lanes = presence, rows, t, lane, lanes
+        self.times, self.flat = times, flat
+
+    @property
+    def rows(self) -> np.ndarray:
+        if self._rows is None:
+            T, N = self.presence.shape
+            rows = np.full(N * T, -1, dtype=np.int64)
+            rows[self.flat] = np.arange(len(self.flat))
+            self._rows = rows.reshape(N, T).T
+        return self._rows
+
+    @rows.setter
+    def rows(self, value) -> None:
+        self._rows = value
 
 
 def grid(long: Long) -> Grid:
-    """Validate the long table and lay it out on the dense grid."""
+    """Validate the long table and lay it out on the dense grid.
+
+    The fast path works from the index's codes and checks everything on the
+    grid; whenever a check fails (or the codes cannot be used), the reference
+    path below runs instead, and it raises the precise error."""
+    g = _grid_fast(long) if long.codes is not None else None
+    return g if g is not None else _grid_reference(long)
+
+
+def _grid_fast(long: Long) -> Grid | None:
+    """The grid from the codes, or None if anything needs the reference path:
+    a duplicate pair, an instrument's rows out of time order, labels that do
+    not sort, or an empty panel.
+
+    The grid is built lane-major ((N, T), each lane's cells contiguous, the
+    engine's own layout); ``presence`` and ``rows`` are (T, N) views of it."""
+    tc, level_us, ic, level_names = long.codes
+    R = len(tc)
+    if R == 0:
+        return None
+    # timestamps: the distinct microseconds of the time codes in use
+    used = np.zeros(len(level_us), dtype=bool)
+    used[tc] = True
+    times, inv = np.unique(level_us[used], return_inverse=True)
+    T = len(times)
+    to_row = np.zeros(len(level_us), dtype=np.intp)
+    to_row[used] = np.asarray(inv, dtype=np.intp).reshape(-1)
+    t = to_row[tc]
+    # lanes: instrument codes in use, ordered by first grid row, then label
+    first = np.full(len(level_names), T, dtype=np.intp)
+    np.minimum.at(first, ic, t)
+    codes_used = np.flatnonzero(first < T)
+    names = level_names[codes_used]
+    firsts = first[codes_used]
+    n = len(codes_used)
+    try:
+        order = sorted(range(n), key=lambda j: (firsts[j], names[j]))
+        keys = [(firsts[j], names[j]) for j in order]
+        if any(not (a < b) for a, b in zip(keys, keys[1:])):
+            return None  # labels that tie or do not order totally: the reference path decides
+    except TypeError:
+        return None
+    lane_of = np.full(len(level_names), -1, dtype=np.intp)
+    lane_of[codes_used[order]] = np.arange(n)
+    lane = lane_of[ic]
+    flat = lane * T + t
+    present = np.zeros(n * T, dtype=bool)
+    present[flat] = True
+    if not _no_duplicates(present, R):
+        return None
+    g = Grid(present.reshape(n, T).T, None, t, lane, [names[j] for j in order], times, flat)
+    if not _lanes_in_order(g):
+        return None
+    return g
+
+
+def _no_duplicates(present: np.ndarray, R: int) -> bool:
+    """No (timestamp, instrument) pair twice: the R rows fill R distinct cells."""
+    return np.count_nonzero(present) == R
+
+
+def _lanes_in_order(g: Grid) -> bool:
+    """Each instrument's rows come in time order. Rows sorted by time (the
+    usual layout) do. Otherwise, lane by lane in time order, the long rows
+    must increase, except from one lane to the next."""
+    t = g.t
+    if (t[1:] >= t[:-1]).all():
+        return True
+    seq = g.rows.T[g.presence.T]  # lane-major: each lane's long rows in time order
+    bad = seq[1:] < seq[:-1]
+    ends = np.cumsum(np.bincount(g.lane, minlength=len(g.lanes)))[:-1] - 1  # each lane's last position in `seq`
+    bad[ends] = False
+    return not bad.any()
+
+
+def _grid_reference(long: Long) -> Grid:
+    """The reference grid: every check row by row, with the precise errors."""
     import pandas as pd
 
     us, R = long.us, len(long.us)
@@ -201,7 +353,23 @@ def grid(long: Long) -> Grid:
         later = np.maximum.accumulate(rows, axis=0)
         if (presence[1:] & (rows[1:] < later[:-1])).any():
             check_per_instrument(us, codes, long.instruments, long.labels)
-    return Grid(presence, rows, t, lane, [uniques[j] for j in order])
+    return Grid(presence, rows, t, lane, [uniques[j] for j in order], times)
+
+
+def check_time_input(g: Grid, values, instruments, labels, name: str) -> None:
+    """A timestamp input must not go backwards within an instrument. Checked on
+    the grid (each lane's rows are already in row order); on a failure,
+    ``check_per_instrument`` finds the precise error. ``instruments`` and
+    ``labels`` are called only then."""
+    lm = lay_out(g, values).T  # (N, T)
+    seq = lm[g.presence.T]  # lane by lane, in time (= row) order
+    if len(seq) < 2:
+        return
+    bad = seq[1:] < seq[:-1]
+    ends = np.cumsum(g.presence.sum(axis=0))[:-1] - 1
+    bad[ends[ends < len(bad)]] = False
+    if bad.any():
+        check_per_instrument(values, g.lane, instruments(), labels(), name)
 
 
 def check_per_instrument(values, codes, instruments, labels, name: str | None = None) -> None:
@@ -222,10 +390,25 @@ def check_per_instrument(values, codes, instruments, labels, name: str | None = 
 
 
 def lay_out(g: Grid, values: np.ndarray) -> np.ndarray:
-    """(R,) long values -> (T, N) grid, NaN where absent."""
+    """(R,) long values -> (T, N) grid, NaN where absent. With the fast grid
+    the result is a (T, N) view of a lane-major (N, T) array, the layout the
+    Rust engine reads without a copy."""
+    if g.flat is not None:
+        T, N = g.presence.shape
+        out = np.full(N * T, np.nan)
+        out[g.flat] = values
+        return out.reshape(N, T).T
     out = np.full(g.presence.shape, np.nan)
     out[g.t, g.lane] = values
     return out
+
+
+def gather(g: Grid, out: np.ndarray) -> np.ndarray:
+    """(k, T, N) engine outputs -> (k, R): each long row's cell."""
+    lm = out.transpose(0, 2, 1)
+    if g.flat is not None and lm.flags.c_contiguous and lm.shape[1:] == (len(g.lanes), g.presence.shape[0]):
+        return np.take(lm.reshape(len(lm), -1), g.flat, axis=1)
+    return out[:, g.t, g.lane]
 
 
 def category_codes(values, name: str) -> np.ndarray:
@@ -255,7 +438,7 @@ SURVIVOR_MIN_YEARS = 3.0
 _YEAR_US = 365.25 * 86_400_000_000
 
 
-def survivor_only(g: Grid, us: np.ndarray) -> str | None:
+def survivor_only(g: Grid, us: np.ndarray | None = None) -> str | None:
     """The W0901 message if the panel looks survivor-only, else None.
 
     The check is cheap and deliberately coarse: at least 50 instruments, at
@@ -265,7 +448,10 @@ def survivor_only(g: Grid, us: np.ndarray) -> str | None:
     T, N = g.presence.shape
     if N < SURVIVOR_MIN_INSTRUMENTS or T == 0:
         return None
-    years = (float(us.max()) - float(us.min())) / _YEAR_US
+    if us is None:  # the grid's timestamps, sorted: the same span
+        years = (float(g.times[-1]) - float(g.times[0])) / _YEAR_US
+    else:
+        years = (float(us.max()) - float(us.min())) / _YEAR_US
     if years < SURVIVOR_MIN_YEARS:
         return None
     last = T - 1 - np.argmax(g.presence[::-1], axis=0)  # each lane's last present grid row
