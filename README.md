@@ -77,6 +77,16 @@ Do the audited crypto strategies work beyond BTC? I ran ATR Trend, UT Bot and EW
 
 ---
 
+## Why I built this
+
+I watched a video about the end of Moore's Law: new processors no longer get much faster from one generation to the next, so speed has to come from better software again. It set today's high-level languages against RollerCoaster Tycoon, a game written almost entirely in assembly, and it made me want to build a language that fixes a problem like that in a field I care about.
+
+That field is trading. I'd been building trading bots for fun, trying to find an edge, and none of them worked. One, a forex bot on OANDA, had a positive Sharpe ratio in its backtest and failed when it ran live. That kept happening with every strategy I wrote: the backtest said yes and live said no. I wanted to know why, and my best guess for that bot is lookahead bias: the backtest quietly used information it couldn't have had at the time.
+
+Being more careful in pandas wouldn't have fixed that, and pandas is slow on live data. So Weir is the tool I wanted: faster than pandas where it matters, with a backtest and a live signal that can't disagree and lookahead that doesn't compile, so that someone without years of experience can trust what their backtest says. It was also a way to learn by building something real. The case studies above are what I found when I used it to re-test popular strategies honestly.
+
+---
+
 ## The problem
 
 Quant research usually happens in pandas and production happens in C++, Rust or Java. That split causes three well-known problems:
