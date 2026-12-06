@@ -6,7 +6,8 @@
 //! `cs_*` ops and panel strategies (`cs_account`), and higher timeframes
 //! (design 0018): `tf` accessors on `fmod` buckets and on calendar tables
 //! (sessions with a lunch break, sub-buckets, a holiday, a shift of an hour),
-//! and stateful nodes gated with `on`.
+//! stateful nodes gated with `on`, and `fresh` (IR 13), also as a `cs_*`
+//! op's `among`.
 #![allow(dead_code)]
 
 use std::fs;
@@ -90,7 +91,8 @@ pub enum Kind {
     PanelStrategy,
     /// A portfolio (IR 9, design 0015): target weights and one shared account.
     Portfolio,
-    /// A signal with higher timeframes (IR 12, design 0018): `tf` nodes, calendar tables and gates.
+    /// A signal with higher timeframes (IR 12, design 0018): `tf` nodes, calendar tables and gates;
+    /// IR 13 when it reads `fresh`.
     Timeframe,
     /// A panel signal with higher timeframes: each lane gates on its own rows.
     PanelTimeframe,
@@ -130,6 +132,8 @@ struct Gen<'a> {
     ticked: bool,
     /// Higher timeframes may be drawn (IR 12): their tables' lines, the line of each node.
     tf: bool,
+    /// A `fresh` accessor was drawn (IR 13, design 0018 phase 4).
+    fresh: bool,
     tables: Vec<String>,
     n_tables: usize,
     node_line: Vec<usize>,
@@ -436,8 +440,9 @@ impl Gen<'_> {
         let t = self.time_node;
         let clock = self.clock();
         if self.rng.below(2) == 0 {
-            let kind = *self.rng.pick(&[0, 1, 2, 3, 4, 5, 6, 8, 9, 10]);
+            let kind = *self.rng.pick(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
             let mode = if kind <= 5 && self.rng.below(3) == 0 { 1 } else { 0 };
+            self.fresh |= kind == 7;
             let x = self.any();
             return self.push(format!("tf 2 {x} {t} 6 {kind}.0 {mode}.0 {clock}"));
         }
@@ -473,7 +478,16 @@ impl Gen<'_> {
     fn cs(&mut self) -> usize {
         let x = self.any();
         let by = if self.rng.below(3) == 0 { self.any() } else { self.nan_const() };
-        let among = if self.rng.below(3) == 0 { self.any() } else { self.nan_const() };
+        let among = match self.rng.below(3) {
+            0 => self.any(),
+            // `among=day.fresh` (design 0018, D8)
+            1 if self.tf => {
+                let (t, clock) = (self.time_node, self.clock());
+                self.fresh = true;
+                self.push(format!("tf 2 {t} {t} 6 7.0 0.0 {clock}"))
+            }
+            _ => self.nan_const(),
+        };
         let (op, params) = match self.rng.below(8) {
             0 => ("cs_rank", format!("1 {}.0", self.rng.below(2))),
             1 => ("cs_mean", "0".into()),
@@ -497,7 +511,7 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
     let tf = matches!(kind, Kind::Timeframe | Kind::PanelTimeframe);
     let n_values = if strategy { 4 } else { 1 + rng.below(3) };
     let mut g = Gen { rng, lines: Vec::new(), n: 0, time_node: n_values, panel, two_exits: false, ticked: false, tf,
-                      tables: Vec::new(), n_tables: 0, node_line: Vec::new() };
+                      fresh: false, tables: Vec::new(), n_tables: 0, node_line: Vec::new() };
     for c in 0..=n_values {
         g.push(format!("input 0 1 {c}.0"));
     }
@@ -532,6 +546,7 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
         outs
     };
     let version = match kind {
+        Kind::Timeframe | Kind::PanelTimeframe if g.fresh => 13,
         Kind::Timeframe | Kind::PanelTimeframe => 12,
         _ if g.ticked => 11,
         _ if g.two_exits => 10,

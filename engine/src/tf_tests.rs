@@ -1,8 +1,10 @@
-//! Higher timeframes in the Rust engine (design 0018, phase 3): the IR 12
-//! goldens in every schedule (batch in blocks of any size, tick by tick,
-//! restarted from a snapshot at every row, per lane in both panel schedules),
-//! the calendar tables (the cursor against the expanded table, the parser's
-//! checks), and the planted bugs of §6, each caught and then reverted.
+//! Higher timeframes in the Rust engine (design 0018, phases 3 and 4): the
+//! IR 12 and 13 goldens in every schedule (batch in blocks of any size, tick
+//! by tick, restarted from a snapshot at every row, per lane in both panel
+//! schedules), `fresh` on the panel golden (dense and long layouts, the live
+//! panel, restarts, each lane alone), the calendar tables (the cursor against
+//! the expanded table, the parser's checks), and the planted bugs of §6 and
+//! of phase 4, each caught and then reverted.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use crate::calendar::{Builder, Table};
@@ -11,8 +13,9 @@ use crate::panel_tests::{assert_caught, golden_dir, same};
 use crate::{batch, LoadError, Program, Stream, TickError};
 
 /// The IR 12 goldens (design 0018, §6): `"24/7"` UTC, New York across DST,
-/// XNYS with a half day, CMES across Sunday evening, XHKG's lunch breaks.
-const GOLDENS: [&str; 5] = ["v12_utc", "v12_dst", "v12_xnys", "v12_cmes", "v12_xhkg"];
+/// XNYS with a half day, CMES across Sunday evening, XHKG's lunch breaks; and
+/// IR 13's `fresh` program on one instrument (lane 0 of its panel golden).
+const GOLDENS: [&str; 6] = ["v12_utc", "v12_dst", "v12_xnys", "v12_cmes", "v12_xhkg", "v13_timeframes"];
 
 /// A single-instrument golden: the program, its input columns, its expected output rows.
 fn read_golden(name: &str) -> (Program, Vec<Vec<f64>>, Vec<Vec<f64>>) {
@@ -116,7 +119,8 @@ fn restarts_at_every_row_continue_bit_for_bit() {
 /// alone; the panel's batch, its long layout and its live schedule agree.
 #[test]
 fn each_lane_gates_on_its_own_rows() {
-    for name in GOLDENS {
+    // `v13_timeframes` ranks across lanes: `check_panel_golden` runs its lanes alone, on its per-lane outputs
+    for name in GOLDENS.iter().filter(|&&n| n != "v13_timeframes") {
         let (p, cols, rows) = read_golden(name);
         let t = rows.len();
         let keep: Vec<bool> = (0..t).map(|i| i > t / 5 && (i * 7919) % 3 != 0).collect();
@@ -426,6 +430,149 @@ fn planted_run_off_by_one_period_is_caught() {
 #[test]
 fn planted_so_far_reset_on_the_wrong_row_is_caught() {
     assert_caught(Bug::SoFarResetWrongRow, check_goldens);
+}
+
+// ------------------------------------------------------------- `fresh` on a panel (phase 4)
+
+/// The outputs of `v13_timeframes` that read no other lane (no `cs_*` op):
+/// `fresh`, `closed`, `last`, `mom`, `s_fresh`, `s_last`, `s_date`.
+const PER_LANE: [usize; 7] = [0, 1, 2, 3, 7, 8, 11];
+
+/// The live panel, one cross-section per row; at `split`, a snapshot
+/// restored into a new panel stream takes over. The layout of `batch`.
+fn live_panel(p: &Program, d: &crate::panel_tests::Panel, split: Option<usize>) -> Vec<f64> {
+    let (n, t, k) = (d.lanes, d.rows, p.outputs().len());
+    let mut out = vec![f64::NAN; k * n * t];
+    let mut s = p.panel_stream();
+    let mut lanes = 0;
+    for r in 0..t {
+        if split == Some(r) {
+            s = crate::PanelStream::restore(p, &s.snapshot()).unwrap();
+        }
+        if let Some(l) = (0..n).rev().find(|&l| d.presence[l * t + r]) {
+            lanes = lanes.max(l + 1);
+        }
+        let values: Vec<f64> = (0..lanes).flat_map(|l| d.cols.iter().map(move |c| c[l * t + r])).collect();
+        let presence: Vec<bool> = (0..lanes).map(|l| d.presence[l * t + r]).collect();
+        let mut row = vec![0.0; lanes * k];
+        s.update(&values, &presence, &mut row).unwrap();
+        for l in 0..lanes {
+            for j in 0..k {
+                out[(j * n + l) * t + r] = row[l * k + j];
+            }
+        }
+    }
+    out
+}
+
+/// Where `got` (k, lanes, rows) differs from the panel golden's cells.
+fn panel_mismatch(what: &str, d: &crate::panel_tests::Panel, cells: &[(usize, usize, Vec<f64>)], got: &[f64])
+    -> Option<String> {
+    let (n, t) = (d.lanes, d.rows);
+    cells.iter().find_map(|(r, l, want)| {
+        want.iter().enumerate().find_map(|(j, &w)| {
+            let g = got[(j * n + l) * t + r];
+            (!same(g, w)).then(|| format!("v13_timeframes ({what}): output {j} at row {r}, lane {l}: {g} != {w}"))
+        })
+    })
+}
+
+/// Reset the state a planted `FreshAcrossLanes` shares between kernels.
+fn reset_shared() {
+    crate::kernels::FRESH_NEWEST.with(|c| c.set(f64::NAN));
+}
+
+/// The panel golden (design 0018, phase 4: `fresh`, lanes listing mid-day
+/// and mid-session, a lane missing closing rows, one missing a whole day) in
+/// the batch schedule on the dense and the long layout and in the live
+/// panel, restarted from a snapshot every `every` rows; and each lane's
+/// per-lane outputs equal to the lane run alone (0004 D2).
+fn check_panel_golden(every: usize) -> Option<String> {
+    let (p, d, cells) = crate::panel_tests::read_golden("v13_timeframes");
+    reset_shared();
+    if let Some(m) = panel_mismatch("batch", &d, &cells, &crate::panel_tests::batch(&p, &d)) {
+        return Some(m);
+    }
+    for seed in [0, 1] {
+        reset_shared();
+        if let Some(m) = panel_mismatch("long", &d, &cells, &crate::panel_tests::batch_long(&p, &d, seed)) {
+            return Some(m);
+        }
+    }
+    for split in (0..d.rows).step_by(every).map(Some).chain([None]) {
+        reset_shared();
+        if let Some(m) = panel_mismatch(&format!("live, restored at row {split:?}"), &d, &cells, &live_panel(&p, &d, split)) {
+            return Some(m);
+        }
+    }
+    let (n, t, k) = (d.lanes, d.rows, p.outputs().len());
+    for l in 0..n {
+        let rows: Vec<usize> = (0..t).filter(|&r| d.presence[l * t + r]).collect();
+        let cols: Vec<Vec<f64>> = d.cols.iter().map(|c| rows.iter().map(|&r| c[l * t + r]).collect()).collect();
+        reset_shared();
+        let alone = backtest(&p, &cols, batch::BLOCK);
+        for &j in &PER_LANE {
+            for (i, &r) in rows.iter().enumerate() {
+                let want = cells.iter().find(|c| c.0 == r && c.1 == l).map(|c| c.2[j]);
+                let got = alone[j * rows.len() + i];
+                if want.map_or(true, |w| !same(got, w)) {
+                    return Some(format!("lane {l} alone: output {j} at row {r}: {got} != {want:?}"));
+                }
+            }
+        }
+        debug_assert!(k > *PER_LANE.last().unwrap_or(&0));
+    }
+    None
+}
+
+#[test]
+fn fresh_on_the_panel_golden_in_every_schedule() {
+    assert_eq!(check_panel_golden(1), None);
+}
+
+/// `fresh` is what the golden's story says: lane 3 has no row on Thursday
+/// (UTC), so on Friday it is the one lane whose completed day is stale; lane 1
+/// misses Tuesday's closing row and is fresh again on its next row.
+#[test]
+fn fresh_marks_the_stale_lane() {
+    let (p, d, cells) = crate::panel_tests::read_golden("v13_timeframes");
+    let t = d.rows;
+    let day = |r: usize| (r / 48) as i64; // 30-minute rows from Monday 00:00 UTC
+    let out = crate::panel_tests::batch(&p, &d);
+    let fresh = |l: usize, r: usize| out[l * t + r]; // output 0
+    let friday: Vec<usize> = (0..t).filter(|&r| day(r) == 4 && d.presence[3 * t + r]).collect();
+    assert!(!friday.is_empty());
+    for &r in &friday[..friday.len() - 1] {
+        assert_eq!(fresh(3, r), 0.0, "lane 3 at row {r}: its Thursday never completed");
+    }
+    assert_eq!(fresh(3, *friday.last().unwrap()), 1.0, "Friday's 23:30 row completes the day");
+    // lane 1's first row on Wednesday closes Tuesday by the gap rule, and is fresh
+    let r = (0..t).find(|&r| day(r) == 2 && d.presence[t + r]).unwrap();
+    assert_eq!((out[(d.lanes + 1) * t + r], fresh(1, r)), (1.0, 1.0), "row {r}"); // `closed`, `fresh`
+    assert_eq!(cells.len(), d.presence.iter().filter(|&&b| b).count());
+}
+
+#[test]
+fn planted_fresh_across_lanes_is_caught() {
+    assert_caught(Bug::FreshAcrossLanes, || check_panel_golden(97));
+}
+
+#[test]
+fn planted_fresh_only_on_the_closing_row_is_caught() {
+    // lane 0 has every closing row, so the single-instrument golden can't see it: lane 1 of the panel does
+    assert_caught(Bug::FreshOnlyOnClosingRow, || check_panel_golden(97));
+}
+
+#[test]
+fn planted_fresh_not_restored_is_caught() {
+    // the batch and an unbroken live run don't restore anything: only a restart sees it
+    assert_caught(Bug::FreshNotRestored, || check_panel_golden(5));
+}
+
+#[test]
+fn planted_fresh_by_bucket_length_is_caught() {
+    // the same on `fmod` buckets; on the session calendar, wrong across nights, the weekend and Thanksgiving
+    assert_caught(Bug::FreshByBucketLength, || check_panel_golden(97));
 }
 
 /// A panel's first row outside the table is reported in time order, the
