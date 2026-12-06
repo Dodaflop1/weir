@@ -7,7 +7,7 @@
 use libfuzzer_sys::fuzz_target;
 
 mod programs;
-use programs::{programs, same, Bytes};
+use programs::{programs, same, tick_time, Bytes};
 
 fuzz_target!(|data: &[u8]| {
     let mut b = Bytes(data);
@@ -27,7 +27,7 @@ fuzz_target!(|data: &[u8]| {
         let mut values = Vec::with_capacity(lanes * n);
         for &lt in &last {
             for c in 0..n {
-                values.push(if Some(c) == time { b.time(lt) } else { b.f64() });
+                values.push(if Some(c) == time { tick_time(&mut b, program, lt) } else { b.f64() });
             }
         }
         if mask == 0xff && lanes > 1 && panel.lanes() == lanes {

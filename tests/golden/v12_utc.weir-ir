@@ -1,0 +1,81 @@
+# Higher timeframes (design 0018, phase 3) on "24/7" UTC: fmod buckets; IR 12.
+weir-ir 12
+writer weir-signals 0.4.0
+signal v12_utc
+input 0 t Time time
+input 1 x Ratio
+input 2 px Price tick=1/4
+output 0 d_first Ratio
+output 1 d_last Ratio
+output 2 d_max Ratio
+output 3 d_min Ratio
+output 4 d_sum Ratio
+output 5 d_count Ratio
+output 6 closed Bool
+output 7 start Time
+output 8 end Time
+output 9 date Ratio
+output 10 sf_first Ratio
+output 11 sf_last Ratio
+output 12 sf_max Ratio
+output 13 sf_sum Ratio
+output 14 sf_count Ratio
+output 15 w_last Ratio
+output 16 h4_max Ratio
+output 17 px_high Price
+output 18 px_so_far Price
+output 19 sma3 Ratio
+output 20 prev Ratio
+output 21 ema2 Ratio
+output 22 vol3 Ratio
+output 23 streak Ratio
+output 24 window Ratio
+output 25 per_bar Ratio
+output 26 since Ratio
+output 27 cum Ratio
+inputs 3
+nodes 34
+input 0 1 1.0
+input 0 1 0.0
+tf 2 0 1 6 0.0 0.0 86400000000.0 0.0 3600000000.0 -1.0
+tf 2 0 1 6 1.0 0.0 86400000000.0 0.0 3600000000.0 -1.0
+tf 2 0 1 6 2.0 0.0 86400000000.0 0.0 3600000000.0 -1.0
+tf 2 0 1 6 3.0 0.0 86400000000.0 0.0 3600000000.0 -1.0
+tf 2 0 1 6 4.0 0.0 86400000000.0 0.0 3600000000.0 -1.0
+tf 2 0 1 6 5.0 0.0 86400000000.0 0.0 3600000000.0 -1.0
+tf 2 1 1 6 6.0 0.0 86400000000.0 0.0 3600000000.0 -1.0
+tf 2 1 1 6 8.0 0.0 86400000000.0 0.0 3600000000.0 -1.0
+tf 2 1 1 6 9.0 0.0 86400000000.0 0.0 3600000000.0 -1.0
+tf 2 1 1 6 10.0 0.0 86400000000.0 0.0 3600000000.0 -1.0
+tf 2 0 1 6 0.0 1.0 86400000000.0 0.0 3600000000.0 -1.0
+tf 2 0 1 6 1.0 1.0 86400000000.0 0.0 3600000000.0 -1.0
+tf 2 0 1 6 2.0 1.0 86400000000.0 0.0 3600000000.0 -1.0
+tf 2 0 1 6 4.0 1.0 86400000000.0 0.0 3600000000.0 -1.0
+tf 2 0 1 6 5.0 1.0 86400000000.0 0.0 3600000000.0 -1.0
+tf 2 0 1 6 1.0 0.0 604800000000.0 345600000000.0 3600000000.0 -1.0
+tf 2 0 1 6 2.0 0.0 14400000000.0 0.0 3600000000.0 -1.0
+input 0 1 2.0
+tf 2 19 1 6 2.0 0.0 86400000000.0 0.0 3600000000.0 -1.0
+t2p 1 20 2 1 4
+tf 2 19 1 6 2.0 1.0 86400000000.0 0.0 3600000000.0 -1.0
+t2p 1 22 2 1 4
+rmean 1 3 1 3.0 on 8
+lag 1 3 1 1.0 on 8
+ema 1 3 1 2.0 on 8
+rstd 1 3 1 3.0 on 8
+gt 2 3 25 0
+scan 1 28 1 0.0 on 8
+{
+  input 0 1 0.0
+  input 0 1 1.0
+  const 0 1 1.0
+  add 2 0 2 0
+  const 0 1 0.0
+  where 3 1 3 4 0
+  yield 1 5
+}
+trmax 2 3 9 1 259200000000.0 on 8
+rmean 1 3 1 5.0
+barssince 1 8 0
+cumsum 1 7 0 on 8
+outputs 28 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 21 23 24 25 26 27 29 30 31 32 33

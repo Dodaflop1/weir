@@ -8,9 +8,10 @@
 
 use crate::broker;
 use crate::cs::cs_one;
-use crate::ir::{args_of, one_lane, Ir, Op};
+use crate::cs::{planted, Bug};
+use crate::ir::{args_of, one_lane, Gated, Ir, Op};
 use crate::portfolio::{self, portfolio_row};
-use crate::kernels::{binary, select, unary, BinOp, Overflow, UnOp, NAN};
+use crate::kernels::{binary, gate_open, select, unary, BinOp, Overflow, UnOp, NAN};
 
 /// Ticks per block, chosen by measurement (`bench/results.md`): blocks of
 /// 256 to 16,384 ticks all run within noise of each other, and much smaller
@@ -121,10 +122,11 @@ pub(crate) fn take_outputs(op: &Op, i: usize, slot: &[usize], bufs: &mut [Vec<f6
 /// rows, and `mine` this node's output columns (one per output). `start` is
 /// the first row's number, for overflow reports. Stateful kernels go through
 /// the very same `step` as the row schedule. Every node but `Input` / `Slot`.
-pub(crate) fn eval_node<'a>(op: &mut Op, col: &impl Fn(usize) -> &'a [f64], mine: &mut [&mut [f64]], len: usize,
+pub(crate) fn eval_node<'a>(op: &mut Op, col: &dyn Fn(usize) -> &'a [f64], mine: &mut [&mut [f64]], len: usize,
                             overflow: &mut Overflow, start: usize) {
     match op {
         Op::Input(_) | Op::Slot(_) => unreachable!(),
+        Op::Gated(g) => eval_gated(g, col, mine, len, overflow, start),
         Op::Broker(b) => {
             // stateful across bars: stepped row by row through the same `step` live uses
             let args: Vec<&[f64]> = b.args.iter().map(|&c| col(c)).collect();
@@ -161,7 +163,9 @@ pub(crate) fn eval_node<'a>(op: &mut Op, col: &impl Fn(usize) -> &'a [f64], mine
         op => {
             let v = &mut mine[0][..len];
             match op {
-                Op::Input(_) | Op::Slot(_) | Op::Scan(_) | Op::Broker(_) | Op::Portfolio(_) => unreachable!(),
+                Op::Input(_) | Op::Slot(_) | Op::Scan(_) | Op::Broker(_) | Op::Portfolio(_) | Op::Gated(_) => {
+                    unreachable!()
+                }
                 Op::Const(c) => v.fill(*c),
                 Op::Un(u, a) => {
                     let (u, xs) = (*u, col(*a));
@@ -201,6 +205,11 @@ pub(crate) fn eval_node<'a>(op: &mut Op, col: &impl Fn(usize) -> &'a [f64], mine
                     }
                 }
                 Op::Tw(k, a, ts) => k.run(col(*a), col(*ts), v),
+                Op::Tf(k, x, ts) => {
+                    for ((o, &x), &t) in v.iter_mut().zip(col(*x)).zip(col(*ts)) {
+                        *o = k.step(x, t);
+                    }
+                }
                 Op::Cs(c) => {
                     // one instrument: a cross-section of one lane, always present
                     let xs = col(c.x);
@@ -210,6 +219,54 @@ pub(crate) fn eval_node<'a>(op: &mut Op, col: &impl Fn(usize) -> &'a [f64], mine
                     }
                 }
             }
+        }
+    }
+}
+
+/// A gated node over `len` rows (design 0018, D7): the rows where its gate is
+/// true are gathered into contiguous columns and run through the node's own
+/// `eval_node`, the same kernel as every other schedule, and its outputs are
+/// scattered back, held (NaN before its first step) on the rows in between.
+/// The held outputs carry from one block to the next. The panel schedule runs
+/// this per lane, on the lane's own rows.
+fn eval_gated<'a>(g: &mut Gated, col: &dyn Fn(usize) -> &'a [f64], mine: &mut [&mut [f64]], len: usize,
+                  overflow: &mut Overflow, start: usize) {
+    let gate = col(g.gate);
+    let step_all = planted(Bug::GateStepsOnFalse);
+    let rows: Vec<usize> = (0..len).filter(|&r| step_all || gate_open(gate[r])).collect();
+    let k = g.held.len();
+    let mut outs: Vec<Vec<f64>> = vec![vec![NAN; rows.len()]; k];
+    if !rows.is_empty() {
+        let args = args_of(&g.op);
+        let gathered: Vec<Vec<f64>> = args.iter().map(|&a| {
+            let c = col(a);
+            rows.iter().map(|&r| c[r]).collect()
+        }).collect();
+        let gcol = |j: usize| -> &[f64] {
+            match args.iter().position(|&a| a == j) {
+                Some(m) => &gathered[m],
+                None => &[], // every argument is gathered
+            }
+        };
+        let mut refs: Vec<&mut [f64]> = outs.iter_mut().map(|o| &mut o[..]).collect();
+        let mut local = Overflow::default();
+        eval_node(&mut g.op, &gcol, &mut refs, rows.len(), &mut local, 0);
+        if local.count > 0 {
+            let row = start + rows[local.first_row];
+            overflow.first_row = if overflow.count == 0 { row } else { overflow.first_row.min(row) };
+            overflow.count += local.count;
+        }
+    }
+    let mut next = 0;
+    for r in 0..len {
+        if next < rows.len() && rows[next] == r {
+            for (h, o) in g.held.iter_mut().zip(&outs) {
+                *h = o[next];
+            }
+            next += 1;
+        }
+        for (m, &h) in mine.iter_mut().zip(&g.held) {
+            m[r] = h;
         }
     }
 }

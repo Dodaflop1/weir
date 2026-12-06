@@ -8,7 +8,7 @@
 use libfuzzer_sys::fuzz_target;
 
 mod programs;
-use programs::{programs, same, Bytes};
+use programs::{programs, same, tick_time, Bytes};
 
 fuzz_target!(|data: &[u8]| {
     let mut b = Bytes(data);
@@ -27,7 +27,7 @@ fuzz_target!(|data: &[u8]| {
         let control = b.u8();
         let mut row: Vec<f64> = Vec::with_capacity(n + 1);
         for spec in program.inputs() {
-            row.push(if spec.is_time() { b.time(last) } else { b.f64() });
+            row.push(if spec.is_time() { tick_time(&mut b, program, last) } else { b.f64() });
         }
         match control % 16 {
             0 => {

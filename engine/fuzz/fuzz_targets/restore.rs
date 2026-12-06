@@ -17,7 +17,7 @@ use weir_signals::{PanelStream, Program, Stream};
 
 #[allow(dead_code)] // the other targets use the rest
 mod programs;
-use programs::{programs, Bytes};
+use programs::{programs, tick_time, Bytes};
 
 /// FNV-1a 64: the snapshot's checksum (docs/rust.md, "Snapshots").
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -89,17 +89,28 @@ fuzz_target!(|data: &[u8]| {
                 let mut s = program.panel_stream();
                 let lanes = 1 + (b.u8() % 3) as usize;
                 let mut out = vec![0.0; lanes * k];
+                let mut last = 0.0;
                 for _ in 0..ticks {
-                    let values: Vec<f64> = (0..lanes * n).map(|_| b.f64()).collect();
-                    let _ = s.update(&values, &vec![true; lanes], &mut out);
+                    let t = tick_time(&mut b, program, last);
+                    let values: Vec<f64> =
+                        (0..lanes * n).map(|i| if program.inputs()[i % n].is_time() { t } else { b.f64() }).collect();
+                    if s.update(&values, &vec![true; lanes], &mut out).is_ok() {
+                        last = t;
+                    }
                 }
                 s.snapshot()
             } else {
                 let mut s = program.stream();
                 let mut out = vec![0.0; k];
+                let mut last = 0.0;
                 for _ in 0..ticks {
-                    let row: Vec<f64> = (0..n).map(|_| b.f64()).collect();
-                    let _ = s.update_into(&row, &mut out);
+                    // timestamps that move on, so a timeframe's state is mid-bucket now and then
+                    let t = tick_time(&mut b, program, last);
+                    let row: Vec<f64> =
+                        program.inputs().iter().map(|s| if s.is_time() { t } else { b.f64() }).collect();
+                    if s.update_into(&row, &mut out).is_ok() {
+                        last = t;
+                    }
                 }
                 s.snapshot()
             };

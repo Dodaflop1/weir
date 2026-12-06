@@ -369,12 +369,15 @@ silently disagree, e.g. with an older tz database (design 0006, D3).
 Compute the field before the signal and pass it in as an ordinary input
 (`is_open: Bool`, `hour_of_day: Ratio`), or run the signal from Python."""
 
-EXPLANATIONS["W0503"] = """A signal with a timeframe can't be saved for the Rust engine yet.
+EXPLANATIONS["W0503"] = """No longer raised: signals with a timeframe save like any other.
 
-Higher timeframes (design 0018) run on the Python engine only in this release:
-`backtest` and `live` work, and `engine="auto"` picks Python for them. The
-`tf` operator, its gates and calendar tables join the IR, and so the Rust
-engine and `save()`, in phase 3. `engine="rust"` raises until then."""
+In phases 1 and 2 of design 0018, higher timeframes ran on the Python engine
+only, and `save()` refused them. Since phase 3 the `tf` operator, its gates
+(`on <node>`) and the calendar tables are part of the IR (IR 12): `save()`
+writes the calendar over its whole stated range, compressed into runs of
+evenly spaced buckets, the Rust engine runs the program, and `engine="auto"`
+picks Rust for it. A row outside the calendar's range is an error in both
+engines (a `ValueError` in a backtest, a rejected update live)."""
 
 EXPLANATIONS["W0502"] = """No longer raised: cross-sectional (panel) signals save like any other.
 
