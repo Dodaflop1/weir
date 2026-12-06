@@ -334,8 +334,9 @@ def _panel_frame(layout: Layout):
         r = g.first_rows
         level0 = long.level0 if isinstance(long.level0, pd.Index) else np.asarray(long.level0)
         times = pd.Index(level0[r], name=getattr(long.index, "names", [None])[0])
-        by_lane = g.by_lane
-        got = layout.cache["panel"] = (r, times, by_lane, g.lane[by_lane], g.t[by_lane])
+        rank = np.empty(len(g.t), dtype=np.intp)  # each long row's position lane by lane, in time order
+        rank[g.by_lane] = np.arange(len(g.t))
+        got = layout.cache["panel"] = (r, times, rank)
     return got
 
 
@@ -438,13 +439,20 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
         if len(g.lanes) > prog.sleeves:
             raise ValueError(f"`{prog.name}` has {prog.sleeves} sleeves, but the panel has {len(g.lanes)} "
                              f"instruments; each instrument needs a sleeve of its own")
-        first, times, by_lane, lane_lm, t_lm = _panel_frame(layout)
+        first, times, rank = _panel_frame(layout)
         equity = pd.Series(out[pos["account_equity"]][first], index=times, name="equity")
-        n = len(lane_lm)
+        # only the rows with a fill make events: those rows, lane by lane in time order (closed_trades pairs
+        # the same events as on every row, and a panel has far fewer fills than rows)
+        fill = ~(np.isnan(out[pos["entry_price"]]) & np.isnan(out[pos["exit_price"]]))
+        if "exit2_price" in pos:
+            fill |= ~np.isnan(out[pos["exit2_price"]])
+        at = np.flatnonzero(fill)
+        at = at[np.argsort(rank[at], kind="stable")]
+        lane_lm, t_lm = g.lane[at], g.t[at]
 
-        def col(name):  # lane by lane, each lane's rows in time order
+        def col(name):
             j = pos.get(name)
-            return out[j][by_lane] if j is not None else np.full(n, EXIT2_EMPTY[name])
+            return out[j][at] if j is not None else np.full(len(at), EXIT2_EMPTY[name])
 
         e, x, pnl = closed_trades(col("entry_price"), col("exit_price"), col("exit_reason"), col("trade_pnl"),
                                   col("exit2_price"), col("exit2_pnl"), group=lane_lm)
