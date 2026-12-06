@@ -2570,7 +2570,7 @@ class _Rows:
 
     def load(self, r) -> None:
         """Load what ``save`` wrote into these nodes, fresh ones of the same program."""
-        for node, fn in zip(self.nodes, self.fns):
+        for i, (node, fn) in enumerate(zip(self.nodes, self.fns)):
             tag = node_tag(node.op)
             r.check(r.u8() == tag, "a node's kernel differs from the program's")
             if tag == TAG_ACCOUNT:

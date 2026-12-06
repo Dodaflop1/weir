@@ -80,12 +80,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `LoadError` | When |
 |---|---|
 | `Io` | The file can't be read. |
-| `UnsupportedVersion { found, min, max, writer }` | The file's IR version is outside what this engine reads (IR 1 to 11). For a newer file the message names the Weir that wrote it and says to upgrade `weir-signals`. |
+| `UnsupportedVersion { found, min, max, writer }` | The file's IR version is outside what this engine reads (IR 1 to 12). For a newer file the message names the Weir that wrote it and says to upgrade `weir-signals`. |
 | `Parse { line, message }` | Malformed text: a bad token, a missing declaration, an argument used before it is defined, bytes that aren't UTF-8, ... |
 | `Unsupported { line, op }` | A feature this engine doesn't run. No file gives it today (panel programs ran into it until design 0004's phase 3); it is kept for features added later. |
 | `NeedsPython { line, feature }` | A `derived` line: a calendar field, which only Python computes (see W0501). |
 
-`Display` gives a one-line message. A `SnapshotError` (see [Snapshots](#snapshots-restarting-without-a-replay)) means a snapshot was refused. A `TickError` (`InputCount`, `OutputCount`, `ColumnLength`, `TimeWentBack`, `TimeIsNan`, and for panels `PresenceLength`, `LaneCount`, `LaneTimeWentBack`, `LaneTimeIsNan`, and `backtest_panel_long`'s `CellsLength`, `CellOutOfRange`, `CellsOutOfOrder`, `DuplicateCell`) means the call was rejected and nothing changed.
+`Display` gives a one-line message. A `SnapshotError` (see [Snapshots](#snapshots-restarting-without-a-replay)) means a snapshot was refused. A `TickError` (`InputCount`, `OutputCount`, `ColumnLength`, `TimeWentBack`, `TimeIsNan`, and for panels `PresenceLength`, `LaneCount`, `LaneTimeWentBack`, `LaneTimeIsNan`, and `backtest_panel_long`'s `CellsLength`, `CellOutOfRange`, `CellsOutOfOrder`, `DuplicateCell`, and for higher timeframes `CalendarRange` and `TooClose`) means the call was rejected and nothing changed.
+
+A program with a higher timeframe (IR 12, [design 0018](design/0018-timeframes.md)) checks two more things before any kernel steps, in `update`, `warmup`, `backtest` and the panel calls alike: `TooClose { input, lane, row, last, got, bar }` when a timestamp comes closer to the previous one than the timeframe's `bar` (a shorter bar than declared would close higher-timeframe bars early, §3.6), and `CalendarRange { input, lane, row, got, lo, hi }` when it is outside a calendar table's range `[lo, hi)` (§3.7): a row there can't be put in a bucket, so it is refused rather than guessed. Save the program with a calendar whose range covers the data (`Calendar.exchange(code, start=, end=)` in Python). The C ABI reports them as `WEIR_TICK_CALENDAR_RANGE` (10) and `WEIR_TICK_TOO_CLOSE` (11).
 
 ## Guarantees on the tick path
 
@@ -105,7 +107,7 @@ A `PanelStream` also allocates when it **adds a lane** (the new instrument's ker
 
 How it is checked:
 
-- `engine/tests/no_alloc.rs` installs a counting global allocator and runs random programs of every kind (scans, time windows, fixed point, brokers with one exit slot or two, strategies, `cs_*` ops, panel strategies) and every golden program for 10,000 ticks of awkward data each: zero allocations, through `update`, `update_into` and `PanelStream::update`, and for rejected calls (wrong input or output counts, a backwards or NaN timestamp, too few lanes), whose state must equal an untouched clone's afterwards. A second test checks the exception: an unreserved time window allocates only when it grows past its largest size.
+- `engine/tests/no_alloc.rs` installs a counting global allocator and runs random programs of every kind (scans, time windows, fixed point, brokers with one exit slot or two, strategies, `cs_*` ops, panel strategies, higher timeframes on `fmod` buckets and calendar tables with gated nodes, on one instrument and on panels) and every golden program for 10,000 ticks of awkward data each: zero allocations, through `update`, `update_into` and `PanelStream::update`, and for rejected calls (wrong input or output counts, a backwards or NaN timestamp, too few lanes), whose state must equal an untouched clone's afterwards. A second test checks the exception: an unreserved time window allocates only when it grows past its largest size.
 - The tick-path modules deny `unwrap`, `expect`, `panic!` and `unreachable!` in clippy; indexing is in range by the parser's checks. Integer arithmetic on tick counts is done in `i128`, so no input bits can overflow it.
 - The `cargo fuzz` targets below search for panics, and check backtest == live, on any bytes.
 
@@ -228,7 +230,9 @@ offset 0   "weir-state"         magic, 10 bytes
 
 Python's reference engine writes and reads the same format (`python/weir/snapshot.py`, with each kernel's `save` / `load` in `engine_py.py`), and a test requires both engines to give the same bytes for the same state.
 
-A node's tag says which kernel's state follows (0 for a node without state); a tag that differs from the program's node is `Corrupt`. The tags: 1 `lag`, 2 `rsum` / `rmean`, 3 `rvar` / `rstd`, 4 `rmin` / `rmax`, 5 `ema`, 6 `cumsum`, 7 `cummax` / `cummin`, 8 `expmean` / `expstd`, 9 `ffill`, 10 `barssince`, 11 `rcount`, 20 `icumsum`, 21 `irsum`, 30 `trsum` / `trmean`, 31 `trvar` / `trstd`, 32 `trmin` / `trmax`, 33 `tema`, 40 `scan`, 41 `broker`, 42 `cs_account`, 43 `portfolio`. Each kernel writes what its `step` changes: a ring buffer with its position and counts, a Neumaier sum with its compensation term, a deque's points, an EMA's value, a scan's state variables followed by its body's nodes, a broker's position, cash, pending orders and brackets (the same 12 values with one exit slot or two: the slots are per-bar outputs), a `cs_account` lane's held value. Node values aren't written: every tick computes each node before any node reads it.
+A node's tag says which kernel's state follows (0 for a node without state); a tag that differs from the program's node is `Corrupt`. The tags: 1 `lag`, 2 `rsum` / `rmean`, 3 `rvar` / `rstd`, 4 `rmin` / `rmax`, 5 `ema`, 6 `cumsum`, 7 `cummax` / `cummin`, 8 `expmean` / `expstd`, 9 `ffill`, 10 `barssince`, 11 `rcount`, 20 `icumsum`, 21 `irsum`, 30 `trsum` / `trmean`, 31 `trvar` / `trstd`, 32 `trmin` / `trmax`, 33 `tema`, 40 `scan`, 41 `broker`, 42 `cs_account`, 43 `portfolio`, 44 `tf`. Each kernel writes what its `step` changes: a ring buffer with its position and counts, a Neumaier sum with its compensation term, a deque's points, an EMA's value, a scan's state variables followed by its body's nodes, a broker's position, cash, pending orders and brackets (the same 12 values with one exit slot or two: the slots are per-bar outputs), a `cs_account` lane's held value. Node values aren't written: every tick computes each node before any node reads it.
+
+**Higher timeframes** (IR 12, [design 0018](design/0018-timeframes.md)): a `tf` node (tag 44) writes its table cursor as the last timestamp it looked up (`f64`, NaN before the first; the cursor is the first part of the table that ends after it, so `restore` finds it again), the flags `started`, `counting`, `open`, `closed` (`u8` each), the open bucket's start, end and date (`f64`), its value count (`u64`), its first, last, max and min (`f64`), its Neumaier sum and compensation, and the last completed bucket's value, start, end and date (`f64`). A gated node (`on <node>`) holds its outputs between the rows its gate is true: after its kernel's state come its outputs, as a buffer (`u64` count, then the `f64`s). A snapshot taken in the middle of a bucket restores to the same bits; the cursor and the held values are what makes that so.
 
 **The portfolio node** (tag 43) is cross-lane: one state for every lane, laid out byte by byte in [design 0015](design/0015-portfolio-broker.md#12-phase-2-as-built) (the lane count, five `f64`s per lane, then the account). In a `Stream` it follows the node's tag, with one lane. In a `PanelStream` each lane's copy of the node writes an empty state (no lanes, a fresh account) after its tag, and the portfolio's state across the lanes follows the last lane (one per portfolio node, in node order), before the checksum; its lane count must equal the stream's. Python's engine writes the same bytes.
 
@@ -323,7 +327,7 @@ cargo +nightly fuzz run restore        # any bytes as a snapshot: a stream or a 
 
 `update` and `panel_update` also check that the ticks a stream accepted give the same bits as a backtest over them. `restore` feeds `Stream::restore` and `PanelStream::restore` raw bytes, bytes with a valid checksum written over them (so they reach the kernels' checks), and real snapshots with bytes edited and the checksum recomputed; a stream that restores must tick without panicking, and its snapshot must be the bytes it came from. The [fuzz workflow](../.github/workflows/fuzz.yml) runs each target for five minutes every week and on demand, and uploads any crash as an artifact; reproduce one with `cargo +nightly fuzz run <target> <file>`.
 
-## The file format (IR 7)
+## The file format (IR 7 to 12)
 
 A saved file is text, so it reads well in review and diffs:
 
@@ -356,8 +360,55 @@ output 5
 - Units are the annotation's name (`Price`, `Volume`, `Notional`, `Ratio`, `Bool`, `Time`, `Duration`) or, for a derived unit, its algebraic name (`price/volume`). The engine doesn't interpret them; `InputSpec::unit()` and `OutputSpec::unit()` return them as text.
 - **Fingerprint:** `Program::fingerprint()` is FNV-1a 64 over the normalised lines, leaving out the header, comments, `writer` and `signal`. Saving the same signal again, even from a newer Weir, gives the same fingerprint.
 
+### Higher timeframes (IR 12)
+
+A signal with a higher timeframe ([design 0018](design/0018-timeframes.md)) saves as IR 12. Here, a daily close above its 20-day mean on a session calendar for 2024 (09:30 to 16:00 New York time, 4 July a holiday). Three things are new: the `calendar` table, the `tf` nodes, and the gate `on 3`.
+
+```text
+weir-ir 12
+writer weir-signals 0.4.0
+signal daily_trend
+input 0 t Time time
+input 1 close Price
+output 0 value Bool
+inputs 2
+calendar 0 1 8
+shape 1 0 23400000000
+group 10 604800000000 7 1
+run 5 1704119400000000 86400000000 19723 1 0
+group 16 604800000000 7 1
+run 5 1710163800000000 86400000000 19793 1 0
+run 3 1719840600000000 86400000000 19905 1 0
+run 2 1720186200000000 259200000000 19909 3 0
+run 4 1720531800000000 86400000000 19913 1 0
+group 16 604800000000 7 1
+run 5 1721050200000000 86400000000 19919 1 0
+group 8 604800000000 7 1
+run 5 1730730600000000 86400000000 20031 1 0
+run 2 1735569000000000 86400000000 20087 1 0
+nodes 6
+input 0 1 1.0
+input 0 1 0.0
+tf 2 0 1 6 1.0 0.0 0.0 0.0 1800000000.0 0.0
+tf 2 1 1 6 6.0 0.0 0.0 0.0 1800000000.0 0.0
+rmean 1 2 1 20.0 on 3
+gt 2 2 4 0
+output 5
+```
+
+- **`calendar <id> <shapes> <entries>`**, after `inputs` (and `lanes 1`) and before `nodes`, one per calendar table the program reads, numbered from 0 in order of first use. A table is the calendar's whole stated range (an exchange's `exchange_calendars` range, `Calendar(start=, end=)`, or 1970 to 2099), compressed losslessly into runs of evenly spaced buckets:
+  - `shape <n> <off> <len> ...`: a bucket's in-session parts (a session less its lunch break; a week's sessions), offsets and lengths in µs from the bucket's start; the first part starts at 0 and the bucket ends where the last one does. Shapes are numbered in order.
+  - `run <n> <start> <step> <date> <dstep> <shape>`: `n` buckets of one shape; bucket `k` starts at `start + k * step` µs and has the trading date `date + k * dstep` (days since 1970-01-01). A run of one bucket has steps of 0.
+  - `group <count> <period> <dperiod> <runs>`, followed by that many `run` lines: the block of runs repeated `count` times (at least 2), repetition `r` shifted by `r * period` µs and `r * dperiod` days.
+
+  The parser checks that the buckets are sorted and don't overlap, that every part lies inside its bucket, and that every instant and date is a whole number below 2^53; a malformed table is `Parse`. Nothing is expanded: the engine keeps the runs (in `Arc`s, shared by every stream and lane) and its cursor walks them, jumping over gaps. The table's range is from its first bucket's start to its last bucket's end; a row outside it is `TickError::CalendarRange`. One-minute `"FX"` buckets for 1970 to 2099 (49 million) take 1,575 lines (65 kB), 20 years of NYSE sessions 647 lines and of NYSE hours 2,595 (96 kB).
+- **`tf`**: a higher timeframe's accessor, args `(x, t)` with `t` a `time` input, params `(kind, mode, period, origin, bar, table)`: `kind` 0 to 10 (`first`, `last`, `max`, `min`, `sum`, `count`, `closed`, `fresh`, `start`, `end`, `date`; `fresh` comes with panels in a later phase and is refused), `mode` 0 for the completed bar or 1 for the developing one (`so_far`, value kinds only), `period` and `origin` in µs for `"24/7"` UTC buckets computed with `fmod` (0 with a table), the base `bar` in µs, and `table`, the `calendar` id or -1.
+- **`on <node>`** at the end of a stateful node's line (a scan's line, before its `{`): the node steps only on rows where `<node>`, a completed `tf ... closed` node defined before it, is true, and holds its outputs in between. Scan bodies take their scan's gate and have none of their own.
+
+Programs without a timeframe keep their version, text and fingerprint. The table is in the fingerprint like any other line, so a program saved with a revised calendar is a different program; the process-global table id Python uses at run time is never written.
+
 ### Versions
 
-The engine reads a closed range of IR versions, IR 1 to 11, and refuses anything outside it with a message naming both. `save()` writes IR 7, IR 8 for a panel strategy, IR 9 for a portfolio, IR 10 for a broker with two exit slots, or IR 11 for a portfolio on a tick grid: IR 8 is IR 7 plus the `cs_account` op (the account total of a strategy with sleeves, design 0004 phase 5), IR 9 is IR 8 plus the `portfolio` op (design 0015), and IR 10 is IR 9 plus brokers with two exit slots, 18 outputs (the "reverse" policy with a market-on-close argument, design 0016), and IR 11 is IR 10 plus portfolios on a tick grid, whose `portfolio` line has 15 params, the last two the tick's numerator and denominator (design 0015, phase 3; lots and a minimum notional are values IR 9 already carries). A file older than IR 10 with such a broker, or older than IR 11 with such a portfolio, is refused (`Parse`). Every program's fingerprint is unchanged: it covers the node lines, and only a ticked portfolio, which no earlier version could write, has the new line. A program with `cs_account` is always written with IR 8's declaration lines, one with `portfolio` with IR 9's, one with a two-exit broker with IR 10's, and one with a ticked portfolio with IR 11's, even as `signal.ir.to_text()`. Files of IR 1 to 6 (the text Python's ctypes binding sends the engine) still load, but they carry no names, units or timestamp declarations: their inputs are called `x0`, `x1`, ..., their outputs `y0`, `y1`, ..., and timestamps are only checked if you mark them with `Program::with_time_inputs`. Prefer IR 7 files.
+The engine reads a closed range of IR versions, IR 1 to 12, and refuses anything outside it with a message naming both. `save()` writes IR 7, IR 8 for a panel strategy, IR 9 for a portfolio, IR 10 for a broker with two exit slots, IR 11 for a portfolio on a tick grid, or IR 12 for a program with a higher timeframe (IR 11 plus `calendar` tables, `tf` and `on`, design 0018; a file older than IR 12 with them is refused, `Parse`): IR 8 is IR 7 plus the `cs_account` op (the account total of a strategy with sleeves, design 0004 phase 5), IR 9 is IR 8 plus the `portfolio` op (design 0015), and IR 10 is IR 9 plus brokers with two exit slots, 18 outputs (the "reverse" policy with a market-on-close argument, design 0016), and IR 11 is IR 10 plus portfolios on a tick grid, whose `portfolio` line has 15 params, the last two the tick's numerator and denominator (design 0015, phase 3; lots and a minimum notional are values IR 9 already carries). A file older than IR 10 with such a broker, or older than IR 11 with such a portfolio, is refused (`Parse`). Every program's fingerprint is unchanged: it covers the node lines, and only a ticked portfolio, which no earlier version could write, has the new line. A program with `cs_account` is always written with IR 8's declaration lines, one with `portfolio` with IR 9's, one with a two-exit broker with IR 10's, one with a ticked portfolio with IR 11's, and one with a timeframe with IR 12's, even as `signal.ir.to_text()`. Files of IR 1 to 6 (the text Python's ctypes binding sends the engine) still load, but they carry no names, units or timestamp declarations: their inputs are called `x0`, `x1`, ..., their outputs `y0`, `y1`, ..., and timestamps are only checked if you mark them with `Program::with_time_inputs`. Prefer IR 7 files.
 
 Any change to the bits an existing op produces either gets a new op name or raises the minimum version, so an old file never runs differently. The golden files in [`tests/golden/`](../tests/golden/), saved programs of every version with their expected output bits, are written once and never regenerated; `cargo test` checks them, so a silent change fails CI.

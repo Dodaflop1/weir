@@ -41,6 +41,14 @@
 //! close. Its broker has 18 outputs instead of 15: the second exit is in
 //! `exit2_price`, `exit2_reason` and `exit2_pnl`.
 //!
+//! **Higher timeframes** (IR 12, design 0018): `day.last(close)` and its
+//! indicators (`rolling_mean(day.last(close), 20)`, stepping once per day)
+//! run from saved files, calendars included. A file carries each calendar's
+//! table of buckets over its whole range, compressed into runs of evenly
+//! spaced sessions, so the engine needs no time-zone database; a row outside
+//! the table, or closer to the last than the timeframe's bar, is a
+//! [`TickError`] (`CalendarRange`, `TooClose`).
+//!
 //! **Restarts** (design 0006, D7): [`Stream::snapshot`] saves a stream's
 //! exact state as bytes and [`Stream::restore`] brings it back, continuing
 //! bit for bit as if it had never stopped, so a live process needn't replay
@@ -187,8 +195,9 @@ pub struct PanelOverflows {
 impl Program {
     /// Parse IR text: a file saved by Python's `signal.save(path)` (IR 7,
     /// IR 8 for a panel strategy, IR 9 for a portfolio, IR 10 for a broker
-    /// with two exit slots, IR 11 for a portfolio on a tick grid), or the
-    /// text of `signal.ir.to_text()` (IR 1–6).
+    /// with two exit slots, IR 11 for a portfolio on a tick grid, IR 12 for a
+    /// program with a higher timeframe), or the text of `signal.ir.to_text()`
+    /// (IR 1–6).
     ///
     /// IR 7 names every input and output and declares which inputs are
     /// timestamps. IR 1–6 has none of that: its inputs are called `x0`, `x1`,

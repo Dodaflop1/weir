@@ -748,8 +748,9 @@ class Encoding:
 
     The entries, in order, are either a run or a group. The encoder is
     greedy and deterministic: maximal runs from the left, then at each run
-    the group (block of up to ``GROUP_MAX`` runs) that saves the most lines,
-    the shortest block on a tie, or the run alone when no group saves a line.
+    the group (a block of up to ``GROUP_MAX`` runs, repeated as often as it
+    is) that covers the most runs per line it takes, the shortest block on a
+    tie, or the run alone when no group saves a line.
     Decoding (:func:`decode`) gives :meth:`Table.arrays` and
     :meth:`Table.part_arrays` back bit for bit."""
 
@@ -850,13 +851,14 @@ def _groups(runs: list) -> list:
     out = []
     i = 0
     while i < M:
-        best = None  # (saved lines, -L, L, count)
+        best = None  # (runs covered per line, L, count): the densest group, the shortest block on a tie
         for L in range(1, min(GROUP_MAX, (M - i) // 2) + 1):
             s_l, _, _ = stretch[L]
             c = 1 + int(s_l[i]) // L if i < len(s_l) else 1
-            saved = c * L - (1 + L)
-            if c >= 2 and saved > 0 and (best is None or saved > best[0]):
-                best = (saved, L, c)
+            if c >= 2 and c * L > 1 + L:
+                density = (c * L) / (1 + L)
+                if best is None or density > best[0]:
+                    best = (density, L, c)
         if best is None:
             out.append(("run", runs[i]))
             i += 1

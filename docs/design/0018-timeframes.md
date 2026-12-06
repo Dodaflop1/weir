@@ -216,7 +216,14 @@ live = daily_trend.live(); live.update(t=ts, close=101.5)   # the 23:45 bar's up
 
 ### 5.2 IR
 
-- **`calendar <id> <n>`** followed by *n* lines `start end date` (integers, µs and days): one table per distinct calendar and spec, before `nodes`. An NYSE daily table for 1990–2030 is about 10,000 lines, and its hourly table about 70,000. That makes files of hundreds of kilobytes. It is acceptable for a format that is read once at start-up, and a run-length form can come later without changing the semantics.
+- **`calendar <id> <shapes> <entries>`**: one table per distinct calendar and spec the program reads, after `inputs` (and `lanes 1`) and before `nodes`, numbered from 0 in order of first use (as built in phase 3, §13). A table covers its calendar's **stated range** (an exchange's `exchange_calendars` range, `Calendar.exchange(code, start=, end=)`, or `Calendar`'s, 1970–2099 by default), **compressed losslessly** into runs of evenly spaced buckets (owner's decision, 6 December):
+  - `shape <n> <off> <len> ...`: a bucket's in-session parts (§12, "a bucket is a union of in-session parts"), as offsets and lengths in µs from the bucket's start. The first part starts at 0 and the bucket ends where the last part ends; a `"1D"` bucket with a lunch break has two parts, a `"1W"` bucket one per session part. Shapes are numbered in order of first use.
+  - `run <n> <start> <step> <date> <dstep> <shape>`: *n* buckets of one shape, bucket *k* from `start + k·step` to that plus the shape's length, with the trading date `date + k·dstep`. A run of one bucket has `step` and `dstep` 0. Exceptions (a holiday week, a half day, the week of a DST change) are short runs of their own.
+  - `group <count> <period> <dperiod> <r>`, followed by *r* `run` lines: the block of runs repeated `count` (≥ 2) times, repetition *j* shifted by `j·period` µs and `j·dperiod` days. A week of sessions repeated until the next holiday or offset change is one group.
+
+  The encoder (`calendars.encode`) is greedy and deterministic: maximal runs from the left (a run carried across the yearly pieces, so the result is the same as in one pass), then at each run the group of a block of up to 64 runs that covers the most runs per line, the shortest block on a tie, or the run alone. The same table always gives the same text, and so the same fingerprint, whatever order its pieces were built in. Decoding gives `Table.arrays()` and `part_arrays()` bit for bit. One-minute `"FX"` buckets for 1970–2099 (48.8 million) take 1,575 lines (65 kB); 20 years of NYSE sessions 647 lines (26 kB) and of NYSE hours 2,595 lines (96 kB).
+
+  The engine keeps the runs as they are (`Arc<[Run]>` with their shapes and groups, built in O(lines) at load time and shared by every stream and lane) and the `Tf` kernel's cursor walks them: forward only, jumping over whole repetitions and buckets that a gap skips (exact comparisons correct the estimate), with no allocation on the tick path. The parser checks every table: sorted and non-overlapping buckets (within a run, a block and between entries), parts sorted inside their bucket, every instant and date a whole number below 2^53 in magnitude, and the canonical form. A malformed table is a parse error naming its line.
 - **`tf`**: args `(x, t)`. Params: `kind` (first, last, max, min, sum, count, closed, fresh, start, end, date), `mode` (0 completed, 1 so far), `period` and `origin` in µs (0 with a table), `bar` in µs, and `table` (the id, or −1). A ticked input keeps its tick, as `rolling_max` does.
 - **`on <node>`** at the end of a stateful node's line: the node steps only on rows where `<node>` is true (non-zero, not NaN). Scan bodies inherit their scan's gate. The parser checks that the gate is defined before the node and is a `tf … closed` node, and that tables are sorted, non-overlapping and within 2^53.
 - `ohlc` is four `tf` nodes, not a multi-output node, so nothing else changes.
@@ -428,3 +435,55 @@ Planted bugs, each caught by the test named, then reverted (kept as `PlantedBugs
 | a stream starting out of hours treats the next bucket as partial | the completed-bar oracle on random calendars whose streams start out of hours |
 
 Open for phase 3: how the IR writes a table. The lazy tables cover a calendar's whole range, which is too big to write out for short periods (§10's compact encoding); writing only the years a program needs would make the fingerprint depend on the data, so phase 3 has to choose between a stated range, the compact encoding, or both.
+
+## 13. Phase 3 as built
+
+LUC-72 built §8's phase 3: the `Tf` kernel and gated nodes in the Rust engine, IR 12 with the calendar tables, and `engine="auto"` sending timeframe programs to Rust. `save()`, `saved_ir()`, `program_text()` and snapshots (`state_bytes`, `save_state`) work for them, and W0503 is retired (its `weir explain` text says so). Programs without a timeframe are unchanged: same version, IR text, saved text, fingerprint and outputs, checked against digests recorded on main before the change (`tests/fixtures/timeframes_compat.json`: 305 programs, signals plain, ticked and with time windows, and every strategy of design 0016's compatibility check).
+
+Code:
+
+- **`calendars.py`**: `encode(table)` and `Table.encoding()` (cached), the encoding of §5.2; `decode(encoding)` for the tests. Pieces are built a year at a time and not kept while encoding (a one-minute `"FX"` table would be gigabytes), and the run still open at the end of a piece carries into the next.
+- **`compiler.py`**: IR 12 (`TIMEFRAMES_IR_VERSION`), written with declaration lines by `save()` and `to_text()` alike; the `calendar` sections before `nodes`; a `tf` node's `table` parameter is the file's table number, not the process's; `on <gate>` after a gated node's params. `v12_future` became `v13_future`.
+- **`engine/src/calendar.rs`** (new): the table (`Arc<[Run]>`, its shapes, parts and groups), the parser's builder and its checks, and the cursor: `locate` (a binary search over the groups on a stream's first row) and `seek` (forward only; a repetition or bucket that ends before the row is skipped arithmetically, then exact comparisons settle it).
+- **`kernels.rs`**: `Tf`, line by line from Python's, and `gate_open`. **`ir.rs`**: `Op::Tf` and `Op::Gated` (the gated node, its gate and its held outputs), the `calendar`, `tf` and `on` parsing, `TfCheck` (per timestamp input, the longest bar and the tables). **`stream.rs`**: a gated node steps where its gate is open and otherwise writes its held outputs back. **`batch.rs`**: a gated node gathers the open rows into contiguous columns, runs its own `eval_node` on them and scatters the outputs back, held in between and from one block to the next. **`panel.rs`** needed nothing: both panel schedules call `eval_node` / `run_range` per lane, on the lane's own rows, so each lane gates on its own rows.
+- **`lib.rs`**: `TickError::CalendarRange` and `TickError::TooClose`, checked before any kernel steps in `update`, `warmup`, `backtest` and the panel calls. The C ABI gains `WEIR_TICK_CALENDAR_RANGE` (10) and `WEIR_TICK_TOO_CLOSE` (11); nothing else changed there.
+- **`engine_rust.py`**: a backtest's checks (spacing, range, W0909) run in Python for either engine, with the same messages; a live stream rejected by Rust gets the Python engine's exception.
+
+Decisions made while building, each one where the design or the issue left a choice:
+
+- **Runs, and groups of runs.** Runs alone (the issue's example) leave one run per week for daily sessions and one per day for intraday buckets (a one-minute `"FX"` table would be 34,000 lines). A group repeats a block of runs with a fixed shift, so a week of sessions repeated until the next holiday, half day or change of offset is two lines plus one per run in the week. Exceptions stay explicit: they are the runs between groups. The greedy rule picks, at each run, the group that covers the most runs per line written; the first version picked the one saving the most lines, which on a session calendar chose a ten-week block repeated twice across a DST change over two one-week blocks repeated ten times each (11 lines against 4).
+- **A shape is the bucket's parts.** Parts are encoded with their bucket, as offsets from its start, so a `"1D"` bucket with a lunch break and a `"1W"` bucket with its sessions are one shape each; the bucket's bounds are its first part's start and its last part's end (true of every table `calendars.py` builds; the encoder refuses one that isn't).
+- **The canonical form is checked.** A run of one bucket must have steps of 0 and a group at least two repetitions, so a table has one text: a hand-edited file with another spelling of the same table is refused rather than given another fingerprint.
+- **The stated range.** A table is written over its whole range, never only the years the data needs (which would make the fingerprint depend on the data, §12). The cost is the first save or Rust run of a program in a process, which builds every piece once: about 10 s for one-minute `"FX"` buckets over 1970–2099, under a second for an exchange's 20 years.
+- **The spacing check in Rust too.** The issue names `TickError::CalendarRange`; a Rust process with no Python in front also needs §3.6's spacing check, or a `bar=` longer than the real bars would close bars early there. `TickError::TooClose` is it, with the same rule as Python's (an equal timestamp is too close).
+- **Snapshots.** A `Tf` node writes its cursor as the last timestamp it looked up: the cursor is the first part that ends after it, a function of that timestamp, so both engines write the same bytes whatever their cursors look like inside (Python's is a year and an index, Rust's a group, repetition, run, bucket and part). A gated node writes its held outputs after its kernel's state. Tag 44 is `tf`.
+- **The parser.** A `tf` node is refused in a scan body, and its timestamp must be an input declared `time` (§5.2 said "an input"; the declaration is what the range and spacing checks read). `fresh` (kind 7) is refused until phase 4. An IR 12 line may end with `on <node>` and nothing else; files of IR 11 and earlier still ignore trailing tokens, as they always did.
+- **Goldens use stated ranges of two years** (2024–2025), so each file is under 20 kB; the encoding of whole default ranges is tested in Python against the tables, and its sizes are below.
+
+Sizes (lines and bytes of the `calendar` section; buckets in brackets):
+
+| Table | Range | Lines | Bytes |
+|---|---|---:|---:|
+| XNYS `"1D"` (5,033) | 2005–2024 | 647 | 25,727 |
+| XNYS `"1h"` (35,105) | 2005–2024 | 2,595 | 95,777 |
+| CMES `"1D"` (5,158) | 2005–2024 | 705 | 27,877 |
+| `"FX"` `"1min"` (48,839,040) | 1970–2099 | 1,575 | 65,098 |
+
+Monthly tables compress least: every month is a shape of its own (XHKG's 251 months, lunch breaks included, are 150 kB).
+
+Tests (`tests/test_timeframes_rust.py`, `engine/src/tf_tests.rs`, and the shared generator in `engine/tests/common`):
+
+- **The encoding:** decoding equals `Table.arrays()` and `part_arrays()` bit for bit on XNYS, CMES, XLON and XHKG for `"1D"`, `"1W"`, `"month"`, `"1h"`, `"30min"` and `"1min"`, on `"FX"` for the same specs (one-minute buckets compared piece by piece), on local calendars in four zones (Lord Howe's half-hour shift included), and on 40 random calendars for six specs; determinism (a table rebuilt in another order gives the same lines; a fresh process that built other tables first gives the same saved text); the table and its range in the fingerprint.
+- **Rust == Python**, bit for bit, on phase 1's and phase 2's random programs (120 by default): the backtests, both engines' tick-by-tick schedules and warm-ups; panels of two lanes, the second missing rows, against the lane run alone; snapshots after random rows (mid-bucket ones included) are the same bytes from both engines, and each engine's restores the other's. Phases 1 and 2's own suites (oracles, hand cases, backtest == live, prefixes, causality) now run on the Rust engine through `engine="auto"`.
+- **Goldens** (`tests/golden/v12_*`, written once by the Python engine, which Rust agreed with): `"24/7"` UTC days, weeks and 4-hour buckets with gaps, a day with no rows, an all-NaN day, a partial first day, a ticked price, `so_far` accessors and gated stateful ops (`rolling_mean`, `lag`, `ema`, `rolling_std`, a `scan`, a time window, `cumsum`); New York local days and 4-hour buckets across both DST changes; XNYS with Thanksgiving, the 13:00 half day and rows out of hours; CMES across Sunday evening, the 16:00–17:00 break and Chicago's DST change; XHKG's lunch breaks. In Rust each runs in batch blocks of 1, 7 and 1,024 rows, tick by tick, restored from a snapshot at every row, and on panels (per-lane gating, dense and long layouts, the live panel).
+- **The no-allocation test, robustness, snapshot and fuzz targets** draw programs with `tf` nodes on `fmod` buckets and on random calendar tables (lunch breaks, sub-buckets, a holiday week, an hour's shift) with gated windows, cumulative ops, time windows on the bucket starts, `icumsum` and scans, on one instrument and on panels; the goldens join the fixed programs of the `update`, `panel_update` and `restore` targets, and `from_ir` also splices its bytes into a program as its calendar table, so it reaches the table checks directly.
+- **Rejections:** a row outside the table or closer than `bar` is refused by both engines, with the same message, before anything changes (the snapshot before and after is the same bytes).
+
+Rust's planted bugs, each caught by the test named, then reverted (`engine/src/tf_tests.rs`, behind `cfg(test)` as in 0004 §9):
+
+| Planted bug | Caught by |
+|---|---|
+| the cursor not advancing past a gap (one bucket per row) | the goldens |
+| a gated node stepping on rows where its gate is false | the goldens |
+| the last bucket of every run decoded one period late | the goldens, and the cursor's walk over a hand-expanded table |
+| `so_far` (the accumulators) reset after a bucket's opening row instead of before it | the goldens |

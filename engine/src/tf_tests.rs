@@ -218,9 +218,12 @@ fn walk(tab: &Table, ts: &[f64]) -> Vec<Option<(f64, f64, f64, f64)>> {
         .collect()
 }
 
+/// A part as the tests expand it: `(start, end, date, part start, part end)`.
+type Expanded = (f64, f64, f64, f64, f64);
+
 /// A table of shapes with breaks, standalone runs and a group of a block of
-/// two runs, and its parts expanded by hand: `(start, end, date, part start, part end)`.
-fn hand_table() -> (Table, Vec<(f64, f64, f64, f64, f64)>) {
+/// two runs, and its parts expanded by hand.
+fn hand_table() -> (Table, Vec<Expanded>) {
     let tab = table(
         &["shape 2 0 3 4 2", "shape 1 0 1"],
         &["run 1 -10 0 7 0 1", "group 3 40 7 2", "run 2 0 10 1 1 0", "run 1 25 0 3 0 1", "run 3 200 5 50 1 1"],
@@ -345,7 +348,7 @@ fn tf_nodes_and_gates_are_checked() {
         (tf(1, "1.0 0.0 86400000000.0 0.0 0.5 -1.0"), 3, "invalid bar"),
         (tf(1, "1.0 0.0 0.0 0.0 60000000.0 0.0"), 3, "not defined"),
         ("tf 2 1 1 6 1.0 0.0 86400000000.0 0.0 60000000.0 -1.0\n".to_string(), 3, "declared `time`"),
-        (format!("const 0 1 1.0\ntf 2 1 2 6 1.0 0.0 86400000000.0 0.0 60000000.0 -1.0\n"), 4, "must be an input"),
+        ("const 0 1 1.0\ntf 2 1 2 6 1.0 0.0 86400000000.0 0.0 60000000.0 -1.0\n".to_string(), 4, "must be an input"),
         (format!("{}rmean 1 1 1 3.0 on 1\n", tf(0, "1.0 0.0 86400000000.0 0.0 60000000.0 -1.0")), 4, "not a completed"),
         (format!("{}rmean 1 1 1 3.0 on 2\n", tf(0, "1.0 0.0 86400000000.0 0.0 60000000.0 -1.0")), 4, "not a completed"),
         (format!("{}add 2 1 1 0 on 2\n", tf(0, "6.0 0.0 86400000000.0 0.0 60000000.0 -1.0")), 4, "stateful"),

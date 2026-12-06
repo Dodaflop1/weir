@@ -99,6 +99,9 @@ pub enum Kind {
 pub const KINDS: [Kind; 7] = [Kind::Signal, Kind::Strategy, Kind::Panel, Kind::PanelStrategy, Kind::Portfolio,
                               Kind::Timeframe, Kind::PanelTimeframe];
 
+/// Where `random_rows` starts an IR 12 golden (15 January 2024): inside every golden's calendar.
+const GOLDEN_TF_T0: f64 = 1.7052768e15;
+
 /// The timestamp input of a program with timeframes, which `random_rows`
 /// steps by whole bars (`TF_BAR`, one minute) with gaps of hours and days.
 pub const TF_CLOCK: &str = "clock";
@@ -568,11 +571,11 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
 /// one to three bars, and now and then by hours or days.
 pub fn random_rows(rng: &mut Rng, program: &weir_signals::Program, ticks: usize, t0: f64) -> Vec<f64> {
     let specs = program.inputs();
-    let clock = specs.iter().any(|s| s.name() == TF_CLOCK);
-    let mut t = t0;
+    let steps = Steps::of(program);
+    let mut t = steps.first(t0);
     let mut v = Vec::with_capacity(ticks * specs.len());
     for _ in 0..ticks {
-        t += time_step(rng, clock);
+        t += steps.step(rng);
         for s in specs {
             v.push(if s.is_time() {
                 t
@@ -586,14 +589,49 @@ pub fn random_rows(rng: &mut Rng, program: &weir_signals::Program, ticks: usize,
     v
 }
 
-/// How far the next timestamp is from the last: 0 to 3 seconds, or on a
-/// timeframe's clock (`TF_CLOCK`) one to three bars, and now and then up to
-/// 59 hours more.
-pub fn time_step(rng: &mut Rng, clock: bool) -> f64 {
-    if clock {
-        TF_BAR * (1 + rng.below(3)) as f64 + if rng.below(10) == 0 { (rng.below(60) as i64 * H) as f64 } else { 0.0 }
-    } else {
-        (rng.below(4) * 1_000_000) as f64
+/// How a program's timestamps move on (`random_rows`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Steps {
+    /// 0 to 3 seconds.
+    Seconds,
+    /// A generated program's timeframe clock (`TF_CLOCK`): one to three bars,
+    /// and now and then up to 59 hours more.
+    Clock,
+    /// An IR 12 golden: whole hours (its bars are at most an hour long), now
+    /// and then up to a day more, inside its calendars (2024 and 2025).
+    Hours,
+}
+
+impl Steps {
+    pub fn of(program: &weir_signals::Program) -> Steps {
+        if has_clock(program) {
+            Steps::Clock
+        } else if program.ir_version() >= 12 {
+            Steps::Hours
+        } else {
+            Steps::Seconds
+        }
+    }
+
+    /// The first timestamp for a run asked to start at `t0` (1.7e15 or later):
+    /// an IR 12 golden starts on 15 January 2024, and a later `t0` a little later.
+    pub fn first(self, t0: f64) -> f64 {
+        match self {
+            Steps::Hours => GOLDEN_TF_T0 + (t0 - 1.7e15).max(0.0) / 4.0,
+            _ => t0,
+        }
+    }
+
+    /// How far the next timestamp is from the last.
+    pub fn step(self, rng: &mut Rng) -> f64 {
+        match self {
+            Steps::Seconds => (rng.below(4) * 1_000_000) as f64,
+            Steps::Clock => {
+                TF_BAR * (1 + rng.below(3)) as f64
+                    + if rng.below(10) == 0 { (rng.below(60) as i64 * H) as f64 } else { 0.0 }
+            }
+            Steps::Hours => (H + if rng.below(50) == 0 { rng.below(24) as i64 * H } else { 0 }) as f64,
+        }
     }
 }
 

@@ -231,8 +231,8 @@ impl Builder {
     }
 
     /// The group's runs, parsed: check the block and its repetitions and add them.
-    pub(crate) fn finish_group<'a>(&mut self, head: (i64, i64, i64, usize),
-                                   lines: &mut dyn Iterator<Item = (usize, &'a str)>) -> Result<(), (usize, String)> {
+    pub(crate) fn finish_group(&mut self, head: (i64, i64, i64, usize), lines: &mut dyn Iterator<Item = (usize, &str)>)
+                               -> Result<(), (usize, String)> {
         let (count, period, dperiod, n) = head;
         let first = self.runs.len();
         let mut prev = self.last_end;
