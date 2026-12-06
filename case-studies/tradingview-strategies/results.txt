@@ -31,6 +31,8 @@
       control, no costs: random entries (300 runs, 8927 each) Sharpe median -0.04, middle 90% -1.11 to +1.12; the strategy beats 8% of them | buy-and-hold BTC Sharpe -0.06
 
 6. A DAILY TREND FILTER IN EACH MARKET  (design 0018: higher timeframes inside a signal)
+   [This section and the last three check lines are from a run on 6 December 2026, on the data fetched that day;
+    sections 1-5 are from the run on 3 December 2026.]
    The filter alone: long while the last completed day's close is above its 20-day SMA, entering
    and exiting at the next bar's open, 100% of equity. Correct: Weir's `timeframe`. One bar late: the
    same, acting a bar after the day closes. Naive: the pandas join (resample("1D").last(), an SMA,

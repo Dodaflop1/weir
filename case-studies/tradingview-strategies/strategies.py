@@ -407,7 +407,7 @@ def run_daily_filter(market, df, version, *, costs=True):
 
 def straddling_bars(market, df):
     """W0909: bars that straddle a session's close (Yahoo's last SPY bar, 15:30-16:00, is a half bar
-    stamped like the others, and so are NQ's 11:30 bars on half days that close at 12:15). Each still
+    stamped like the others, and so are NQ's 11:30 bars on half days that close at 12:00). Each still
     closes its session, as it should; the warning says the declared bar runs past the close."""
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter("always", WeirWarning)
