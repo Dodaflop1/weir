@@ -543,7 +543,9 @@ class PortfolioResult:
 
     def stats(self, periods=252, freq="B") -> dict:
         """``weir.research.stats`` for the account: its equity, the closed
-        episodes' P&L (trade count, win rate, profit factor) and ``capital``."""
+        episodes' P&L (trade count, win rate, profit factor) and ``capital``.
+        ``ruined``: the bar the account's equity reached zero, where it is
+        liquidated (None if it never does)."""
         from .research import stats
         return stats(self.equity, self.trades["pnl"].to_numpy(dtype=float), self.capital, periods=periods,
                      freq=freq)
