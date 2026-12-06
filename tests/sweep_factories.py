@@ -210,3 +210,37 @@ def random_grid(_seed, n, **ranges):
     """n random settings: each parameter drawn from its list of values."""
     rng = random.Random(_seed)
     return [{k: rng.choice(v) for k, v in ranges.items()} for _ in range(n)]
+
+
+def ruin_factory(n=0.1):
+    """Always short ``n`` units on a small account: with a large ``n`` a rise ruins it (equity <= 0)."""
+
+    @strategy(size=units(n), capital=1_000.0)
+    def short_always(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        return Orders(entry=where(close > 0.0, -1.0, 0.0))
+
+    return short_always
+
+
+def order_factory(swap=False, only_a=False, k=1.0):
+    """The same columns read in a different order (``swap``), or fewer of them (``only_a``): a layout is
+    per input set, so none of these may share one."""
+    if only_a:
+        def rules(open: Price, high: Price, low: Price, close: Price, a: Ratio) -> Orders:
+            return Orders(entry=where(a * k > 0.0, 1.0, -1.0), when_in_position="reverse")
+    elif swap:
+        def rules(open: Price, high: Price, low: Price, close: Price, b: Ratio, a: Ratio) -> Orders:
+            return Orders(entry=where(a * k > b, 1.0, -1.0), when_in_position="reverse")
+    else:
+        def rules(open: Price, high: Price, low: Price, close: Price, a: Ratio, b: Ratio) -> Orders:
+            return Orders(entry=where(a * k > b, 1.0, -1.0), when_in_position="reverse")
+    return Strategy(rules, "ordered", size=units(1), costs=Costs(commission_pct=0.02), capital=10_000.0)
+
+
+@functools.lru_cache(maxsize=None)
+def order_data(T=600, seed=21):
+    df = ohlc(T=T, seed=seed)
+    rng = np.random.default_rng(seed)
+    df["a"] = rng.normal(0, 1, T).cumsum()
+    df["b"] = rng.normal(0, 1, T).cumsum() * 0.5
+    return df

@@ -53,6 +53,8 @@ def quiet(fn, *args, **kwargs):
 
 
 def same_value(a, b) -> bool:
+    if a is None or b is None or isinstance(a, (pd.Timestamp, str)):
+        return a is None and b is None or a == b
     if isinstance(a, tuple):
         return isinstance(b, tuple) and len(a) == len(b) and all(same_value(x, y) for x, y in zip(a, b))
     if isinstance(a, (int, np.integer)) and not isinstance(a, bool):
@@ -61,20 +63,35 @@ def same_value(a, b) -> bool:
 
 
 def expected_returns(equity, freq):
-    """§4.1's per-period returns, computed here with pandas alone."""
+    """§4.1's per-period returns, computed here with pandas alone; a ruined
+    account (equity at or below zero) returns -100% in the ruin's period and
+    nothing after it."""
     e = equity
     if isinstance(e.index, pd.DatetimeIndex) and freq:
         e = e.resample(freq).last()
-    return e.ffill().pct_change()
+    r = e.ffill().pct_change()
+    below = np.flatnonzero(equity.to_numpy() <= 0.0)
+    if len(below):
+        at = equity.index[below[0]]
+        p = int(r.index.searchsorted(at, side="right")) - 1 if isinstance(r.index, pd.DatetimeIndex) and freq \
+            else int(below[0])
+        r.iloc[p] = -1.0
+        r.iloc[p + 1:] = 0.0
+    return r
 
 
 def row_mismatch(sw, data, engine, cols=None, rows=None, score=None) -> str | None:
     """None if every row (or ``rows``) is bit for bit its setting run alone."""
     for i in (range(len(sw)) if rows is None else rows):
-        if sw.table.at[i, "error"] is not None:
+        try:
+            prog, extra = S._build(sw._make, sw.settings[i])
+            res = quiet(prog.backtest, data, engine=engine, **{**(cols or {}), **extra})
+        except Exception as e:  # noqa: BLE001 - must have failed in the sweep too
+            if sw.table.at[i, "error"] is None:
+                return f"row {i}: alone it raises {type(e).__name__}: {e}, but the sweep ran it"
             continue
-        prog, extra = S._build(sw._make, sw.settings[i])
-        res = quiet(prog.backtest, data, engine=engine, **{**(cols or {}), **extra})
+        if sw.table.at[i, "error"] is not None:
+            return f"row {i}: the sweep reports {sw.table.at[i, 'error']!r}, but alone it runs"
         col = sw.returns[i].dropna()
         if sw.kind == "signal":
             series = pd.Series(score(res)).astype(float)
@@ -241,6 +258,36 @@ class Rows(unittest.TestCase):
                 # six programs from two texts: only the columns differ, so nothing is merged
                 self.assertEqual(sw.table["fingerprint"].nunique(), 1)
                 self.assertTrue(sw.table["same_as"].isna().all())
+
+    def test_layouts_per_input_set(self):
+        """The same columns in another order, or fewer of them: each input set has its own layout."""
+        df = F.order_data()
+        for engine in ENGINES:
+            sw = run(F.order_factory, df, grid={"swap": [False, True], "only_a": [False, True], "k": [1.0, 2.0]},
+                     engine=engine, freq="h", workers=1)
+            with self.subTest(engine=engine):
+                self.check(sw, df, engine)
+                self.assertGreater(sw.table["sharpe"].astype(float).nunique(), 2)
+        other = run(F.order_factory, df, grid={"swap": [False, True], "only_a": [False, True], "k": [1.0, 2.0]},
+                    freq="h", workers=2)
+        self.assertIsNone(table_mismatch(sw.table, other.table))
+
+    def test_ruined_settings(self):
+        df = F.single(T=1_500, seed=1, nan_rate=0.0)
+        for engine in ENGINES:
+            sw = run(F.ruin_factory, df, grid={"n": [0.1, 2.0, 50.0, 400.0]}, engine=engine, freq="h",
+                     periods=24 * 365, workers=1, keep=4)
+            with self.subTest(engine=engine):
+                self.check(sw, df, engine)
+                ruined = [i for i in range(len(sw)) if sw.table.at[i, "ruined"] is not None]
+                self.assertTrue(ruined and 0 not in ruined, ruined)
+                for i in ruined:
+                    r = sw.returns[i]
+                    p = int(np.flatnonzero(r.to_numpy() == -1.0)[0])
+                    self.assertTrue((r.iloc[p + 1:] == 0.0).all())  # the account is gone: no returns after
+                    self.assertEqual(sw.table.at[i, "max_drawdown_pct"], -100.0)
+                    if i in sw.kept:  # equity curves stay as they are
+                        self.assertTrue(same(sw.curve(i), sw.result(i).equity))
 
     @unittest.skipUnless(HAS_RUST, "Rust engine not built")
     def test_rust_table_equals_python(self):
@@ -529,6 +576,61 @@ class Api(unittest.TestCase):
             weir.sweep(F.momentum_signal, p, grid={"n": [1, 2, 3]}, score=F.NextReturnScore(p["close"]), workers=1)
         codes = [str(x.message)[:5] for x in w if issubclass(x.category, WeirWarning)]
         self.assertEqual(codes.count("W0902"), 1)  # three programs warn alike; the sweep says it once
+        self.assertIn("2 more of the sweep's settings", next(str(x.message) for x in w if "W0902" in str(x.message)))
+
+    def test_warnings_once_per_code(self):
+        df = F.single(T=1_500, seed=1, nan_rate=0.0)
+        for workers in (1, 2):
+            with warnings.catch_warnings(record=True) as w:
+                warnings.simplefilter("always")
+                weir.sweep(F.ruin_factory, df, grid={"n": [0.1, 200.0, 400.0, 800.0]}, freq="h", workers=workers)
+            ruin = [str(x.message) for x in w if str(x.message).startswith("W0910")]
+            self.assertEqual(len(ruin), 1, workers)  # different texts (each its own bar), one code
+            self.assertIn("setting 1, and 2 more", ruin[0])
+        p = F.portfolio_panel(4)
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            weir.sweep(F.portfolio_factory, p, grid={"kind": ["top", "z"], "fills": ["close"]}, workers=1, freq="D")
+        texts = [str(x.message) for x in w if issubclass(x.category, WeirWarning)]
+        self.assertEqual(sum(t.startswith("W0907") for t in texts), 1)
+        self.assertIn("1 more", next(t for t in texts if t.startswith("W0907")))
+
+    def test_odd_grid_trade_counts(self):
+        """A row on a grid of its own: its returns and its trades' periods land on the union of the grids."""
+        a = S._Assembly(2, 0)
+        i1 = pd.date_range("2024-01-01", periods=3, freq="D")
+        i2 = pd.date_range("2024-01-02", periods=3, freq="D")
+        r0 = {"stats": {"sharpe": 1.0}, "ret_index": i1, "ret": np.array([0.1, 0.2, 0.3]),
+              "exits": (np.array([2], np.int32), np.array([1], np.int32))}
+        r1 = {"stats": {"sharpe": 1.0}, "ret_index": i2, "ret": np.array([1.0, 2.0, 3.0]),
+              "exits": (np.array([2], np.int32), np.array([5], np.int32))}
+        a.place(0, r0)
+        a.place(1, r1)
+        sw = S.SweepResult._assemble(F.orders_factory, None, {}, None, None, 252, "D", "strategy",
+                                     [{"fast": 3}, {"fast": 4}], ["fast"], None, [r0, r1], [None, None],
+                                     [None, None], [None, None], a)
+        self.assertEqual(len(sw.returns), 4)
+        self.assertTrue(same(sw.returns[1], [np.nan, 1.0, 2.0, 3.0]))
+        counts = sw.trade_counts()
+        self.assertEqual(counts[0].tolist(), [0, 0, 1, 0])
+        self.assertEqual(counts[1].tolist(), [0, 0, 0, 5])  # its third period is the union's fourth
+
+    def test_spawn_without_a_main_guard(self):
+        """A script that starts a spawn sweep at its top level: the error says how to fix it."""
+        import subprocess
+        import tempfile
+        here = os.path.dirname(os.path.abspath(__file__))
+        code = (f"import sys\nsys.path[:0] = [{here!r}, {os.path.join(here, '..', 'python')!r}]\n"
+                "import weir, sweep_factories as F\n"
+                "weir.sweep(F.orders_factory, F.single(T=300), grid={'fast': [2, 3, 4, 5]}, workers=2, "
+                "start_method='spawn')\n")
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "unguarded.py")
+            with open(path, "w") as f:
+                f.write(code)
+            out = subprocess.run([sys.executable, path], capture_output=True, text=True, timeout=300)
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn('if __name__ == "__main__":', out.stderr)
 
 
 # ============================================================================================

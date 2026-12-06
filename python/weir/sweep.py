@@ -34,17 +34,19 @@ import uuid
 import warnings
 from collections import OrderedDict
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
+from concurrent.futures.process import BrokenProcessPool
 
 import numpy as np
 
 from . import engine_py, frames, panel
 from .compiler import Layout, Signal, _engine
+from .diagnostics import WeirWarning
 from .orders import EXIT2_EMPTY, Strategy
 from .portfolio import Portfolio, PortfolioResult
 from .snapshot import fingerprint as _ir_fingerprint
 
 STATS = ("sharpe", "sharpe_lo", "sharpe_hi", "return_pct", "max_drawdown_pct", "trades", "win_rate_pct",
-         "profit_factor", "halves")
+         "profit_factor", "halves", "ruined")
 SCORE_STATS = ("sharpe", "sharpe_lo", "sharpe_hi", "score_mean", "periods")
 META = ("fingerprint", "same_as", "error")
 # the portfolio outputs `PortfolioResult` reads (its account, its fills and its episodes)
@@ -167,7 +169,10 @@ def _layout(ctx, prog, extra: dict, digest: bytes) -> Layout:
         layout = _LAYOUTS.get(key)
         if layout is not None:
             _LAYOUTS.move_to_end(key)
-            return layout
+    if layout is not None:
+        if layout.kind is not None:  # W0901 / W0902 read the program too: each program checks, as alone
+            prog._panel_warnings(layout.g)
+        return layout
     layout = prog._prepare(ctx.data, {**ctx.cols, **extra})
     with _LAYOUT_LOCK:
         _LAYOUTS[key] = layout
@@ -244,7 +249,7 @@ class _Last:
 
     def __init__(self, freq):
         self.freq = freq
-        self.bins: dict = {}
+        self.bins: OrderedDict = OrderedDict()
 
     def __call__(self, e):
         import pandas as pd
@@ -255,12 +260,16 @@ class _Last:
             return e.resample(self.freq).last()
         key = (n, idx.asi8[0], idx.asi8[-1])
         got = self.bins.get(key)
-        if got is None:
+        if got is not None:
+            self.bins.move_to_end(key)
+        else:
             pos = pd.Series(np.arange(n, dtype=np.float64), index=idx).resample(self.freq)
             first, last = pos.min(), pos.max()
             ok = np.flatnonzero(first.notna().to_numpy())
             got = self.bins[key] = (first.index, ok, first.to_numpy()[ok].astype(np.int64),
                                     last.to_numpy()[ok].astype(np.int64))
+            while len(self.bins) > 16:  # a ruined setting's equity stops early: an index of its own
+                self.bins.popitem(last=False)
         labels, ok, starts, ends = got
         v = e.to_numpy(dtype=np.float64)
         latest = np.maximum.accumulate(np.where(np.isnan(v), -1, np.arange(n)))
@@ -269,6 +278,20 @@ class _Last:
         out = np.full(len(labels), np.nan)
         out[ok[hit]] = v[p[hit]]
         return pd.Series(out, index=labels, name=e.name)
+
+
+def _ruin_returns(r, equity, pm):
+    """A ruined account's returns (``stats()``'s ``ruined``): -100% in the
+    period of the first bar whose equity is zero or below, and 0 in every
+    later period (the account is gone and earns nothing)."""
+    k = np.flatnonzero(equity.to_numpy() <= 0.0)
+    if not len(k):
+        return r
+    p = int(pm[k[0]])
+    r = r.copy()
+    r.iloc[p] = -1.0
+    r.iloc[p + 1:] = 0.0
+    return r
 
 
 def period_returns(equity, freq, last=None):
@@ -371,11 +394,18 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
         pnl = res.trades["pnl"].to_numpy(dtype=float)
         rows = res._times.get_indexer(pd.Index(res.trades["exit_time"])) if len(pnl) else np.zeros(0, np.int64)
         last = _sampler(layout, freq)
+        if prog.fills == "close":  # Portfolio.backtest's warning (its text, kept in step by hand)
+            warnings.warn(f"W0907: `{prog.name}` fills at the close its weights read (fills=\"close\"): an "
+                          "optimistic baseline no live process can trade; the default fills at the next open",
+                          WeirWarning, stacklevel=2)
+        res._warn()  # W0904-W0906
         # PortfolioResult.stats(), with the bins cached
         st = _stats(equity, pnl, res.capital, periods=periods, freq=freq, last=last)
         pm = _pmap(layout, equity.index, freq)
-        return {"stats": st, "returns": period_returns(equity, freq, last), "exit_period": pm[rows].astype(np.int32),
-                "equity": equity}
+        r = period_returns(equity, freq, last)
+        if st.get("ruined") is not None:
+            r = _ruin_returns(r, equity, pm)
+        return {"stats": st, "returns": r, "exit_period": pm[rows].astype(np.int32), "equity": equity}
 
     if not isinstance(prog, Strategy):  # a signal: the score is its performance series
         if layout.kind is None:
@@ -429,8 +459,10 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
     last = _sampler(layout, freq)
     st = _stats(equity, pnl, capital, periods=periods, freq=freq, last=last)
     pm = _pmap(layout, equity.index, freq)
-    return {"stats": st, "returns": period_returns(equity, freq, last), "exit_period": pm[rows].astype(np.int32),
-            "equity": equity}
+    r = period_returns(equity, freq, last)
+    if st.get("ruined") is not None:
+        r = _ruin_returns(r, equity, pm)
+    return {"stats": st, "returns": r, "exit_period": pm[rows].astype(np.int32), "equity": equity}
 
 
 # ----------------------------------------------------------------------------- workers
@@ -491,7 +523,7 @@ def _counts(exit_period) -> tuple:
 
 
 def _run_chunk(token, items, threshold, capture):
-    """A worker's task: a few settings, with their warnings collected once each."""
+    """A worker's task: a few settings, with each setting's warnings as (row, category, message)."""
     ctx = _CONTEXTS[token]
     out = []
     seen = {}
@@ -501,10 +533,39 @@ def _run_chunk(token, items, threshold, capture):
                 warnings.simplefilter("always")
                 out.append(_run_one(ctx, row, setting, built, threshold))
             for w in caught:
-                seen.setdefault((w.category, str(w.message)), None)
+                seen.setdefault((row, w.category, str(w.message)), None)
         else:
             out.append(_run_one(ctx, row, setting, built, threshold))
     return out, list(seen)
+
+
+class _Warnings:
+    """The settings' warnings, shown once per code at the end of the sweep
+    (a message without a code: once per text), with the first setting that
+    gave it and how many did."""
+
+    def __init__(self):
+        self.by_code: dict = {}
+
+    def update(self, warned) -> None:
+        import re
+
+        for row, category, message in warned:
+            m = re.match(r"(W\d{4})\b", message)
+            key = (category, m.group(1) if m else message)
+            got = self.by_code.get(key)
+            if got is None:
+                self.by_code[key] = [row, message, {row}]
+            else:
+                got[2].add(row)
+                if row < got[0]:
+                    got[0], got[1] = row, message
+
+    def emit(self, stacklevel: int) -> None:
+        for (category, _), (row, message, rows) in self.by_code.items():
+            n = len(rows)
+            where = f"setting {row}" if n == 1 else f"setting {row}, and {n - 1} more of the sweep's settings"
+            warnings.warn(f"{message} [{where}]", category, stacklevel=stacklevel + 1)
 
 
 def _workers(workers) -> tuple[str, int]:
@@ -608,7 +669,7 @@ def sweep(make, data=None, *, grid=None, settings=None, reference=None, score=No
     results: list = [None] * n
     kind = None
     assembly = _Assembly(n, keep)
-    msgs: dict = {}
+    msgs = _Warnings()
 
     def failed(i, e):
         if errors == "raise":
@@ -648,8 +709,7 @@ def sweep(make, data=None, *, grid=None, settings=None, reference=None, score=No
         _CONTEXTS.pop(token, None)
         _LOCAL_TOP.pop(token, None)
         _forget(token)
-    for (category, message) in msgs:
-        warnings.warn(message, category, stacklevel=2)
+    msgs.emit(stacklevel=2)
     return SweepResult._assemble(make, data, cols, engine, score, periods, freq, kind or "strategy", rows, names,
                                  ref_row, results, errs, same_as, fps, assembly)
 
@@ -754,11 +814,19 @@ class _Dispatcher:
         done, _ = wait(self.pending, timeout=None if block else 0, return_when=FIRST_COMPLETED)
         for f in sorted(done, key=self.pending.get):
             del self.pending[f]
-            self._take(f.result())
+            try:
+                result = f.result()
+            except BrokenProcessPool as e:
+                hint = ("Under start_method=\"spawn\" (the default on Windows and macOS) each worker imports "
+                        "the main script, so a script that starts the sweep at its top level must guard it with "
+                        "`if __name__ == \"__main__\":`. Otherwise the worker may have run out of memory."
+                        if self.method != "fork" else "The worker may have run out of memory.")
+                raise RuntimeError(f"a sweep worker process died ({e}). {hint}") from e
+            self._take(result)
 
     def _take(self, result) -> None:
         got, warned = result
-        self.msgs.update(dict.fromkeys(warned))
+        self.msgs.update(warned)
         _take(self.ctx, got, self.assembly, self.results, self.errs, self.errors, self.rows)
 
 
@@ -774,6 +842,7 @@ class _Assembly:
         self.index = None  # the period grid
         self.M = None  # periods x settings, column-major: one setting's returns are contiguous
         self.odd: dict = {}  # rows on another grid (a setting's own columns changed the timestamps)
+        self.remap: dict = {}  # row -> each of its periods' position on the final grid (odd rows only)
 
     def place(self, i, res) -> None:
         ri, r = res.pop("ret_index"), res.pop("ret")
@@ -801,7 +870,8 @@ class _Assembly:
             M[pos] = self.M
             for i, (ri, r) in self.odd.items():
                 M[:, i] = np.nan
-                M[index.get_indexer(ri), i] = r
+                self.remap[i] = index.get_indexer(ri)
+                M[self.remap[i], i] = r
         for i, j in enumerate(same_as):
             if j is not None:
                 M[:, i] = M[:, j]
@@ -832,7 +902,11 @@ class SweepResult:
     ``stats()``'s columns (labelled as they are: not adjusted for selection),
     its program's ``fingerprint``, ``same_as`` (the row whose program it
     repeats, which ran in its place) and ``error``. ``returns``: per-period
-    returns, one column per setting. ``result(i)``: setting *i* rerun alone,
+    returns, one column per setting (§4.1). A ruined setting (``stats()``'s
+    ``ruined``: equity at or below zero) returns -100% in the period of its
+    ruin and 0 in every later one, since the account is gone; a Sharpe ratio
+    computed from that column can differ from the table's, which stops at the
+    ruin. ``result(i)``: setting *i* rerun alone,
     a full result. ``program(i)``: its compiled program. ``curve(i)``: the
     per-bar equity of a kept setting. ``best()``, ``report()``, and the
     statistics of ``weir.research`` as methods."""
@@ -850,6 +924,10 @@ class SweepResult:
         self.periods, self.freq, self.kind, self.settings, self.parameters = periods, freq, kind, rows, names
         self.reference = ref_row
         n = len(rows)
+        self.returns = assembly.returns(same_as)
+        for i, pos in assembly.remap.items():  # a row on its own grid: its trades' periods on the final one
+            p, c = results[i]["exits"]
+            results[i]["exits"] = (pos[p].astype(np.int32), c)
         for i in range(n):  # a repeated program's row is its original's
             if same_as[i] is not None:
                 j = same_as[i]
@@ -862,8 +940,8 @@ class SweepResult:
         table = {p: [s.get(p, math.nan) for s in rows] for p in names}
         for c in stat_names:
             col = [math.nan if r is None else r["stats"][c] for r in results]
-            if isinstance(col[0] if col else None, bool) or c == "ruined":
-                col = pd.array([None if r is None else r["stats"][c] for r in results], dtype="boolean")
+            if c == "ruined":  # the ruin bar's label (a timestamp or a position), or None
+                col = pd.Series([None if r is None else r["stats"][c] for r in results], dtype=object)
             elif c == "trades" or c == "periods":
                 col = pd.array([None if r is None else r["stats"][c] for r in results], dtype="Int64")
             elif c == "halves":
@@ -873,7 +951,6 @@ class SweepResult:
         table["same_as"] = pd.array(same_as, dtype="Int64")
         table["error"] = pd.Series(errs, dtype=object)
         self.table = pd.DataFrame(table, index=pd.RangeIndex(n, name="setting"))
-        self.returns = assembly.returns(same_as)
         self._exits = [None if r is None else r["exits"] for r in results]
         self._same_as = same_as
         self._curves = assembly.curves
