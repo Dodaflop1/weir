@@ -856,11 +856,15 @@ class SweepResult:
                 results[i] = results[j]
                 if results[j] is None and errs[j] is not None:
                     errs[i] = errs[j]
-        stat_names = SCORE_STATS if kind == "signal" else STATS
+        # stats()'s own keys, in its order, so a key it gains appears here too
+        first = next((r for r in results if r is not None), None)
+        stat_names = tuple(first["stats"]) if first is not None else SCORE_STATS if kind == "signal" else STATS
         table = {p: [s.get(p, math.nan) for s in rows] for p in names}
         for c in stat_names:
             col = [math.nan if r is None else r["stats"][c] for r in results]
-            if c == "trades" or c == "periods":
+            if isinstance(col[0] if col else None, bool) or c == "ruined":
+                col = pd.array([None if r is None else r["stats"][c] for r in results], dtype="boolean")
+            elif c == "trades" or c == "periods":
                 col = pd.array([None if r is None else r["stats"][c] for r in results], dtype="Int64")
             elif c == "halves":
                 col = pd.Series([(math.nan, math.nan) if r is None else r["stats"][c] for r in results], dtype=object)
