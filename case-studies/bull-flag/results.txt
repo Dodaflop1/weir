@@ -2,8 +2,9 @@ ROSS CAMERON'S BULL FLAG ON SMALL-CAP GAPPERS (Yahoo Finance intraday bars)
    data fetched 2026-12-06T00:54+00:00 UTC: universe 4,635 stocks (Yahoo screener, Nasdaq/NYSE/NYSE American, $0.5-$50 today); 5-minute bars for 4,614, 1-minute bars for 997 candidates
    stock filter at each bar: $2-$20, >= 10% over the previous close, relative volume >= 5x (vs the previous 10 sessions to the same time); entries 09:30-15:30 New York, flat at the last bar before 16:00; $10,000 per stock-day, 100% of the sleeve per trade
    survivorship: 126 of 4,614 stocks with 5-minute bars began trading after 2026-09-18 (listed during the window); about as many were probably delisted in it, and those are missing (today's universe)
-   splits: Yahoo reports 188 in the data's window, in 176 stocks, the largest 1-for-200; prices are un-adjusted to what traded each day
+   splits: Yahoo reports 188 in the data's window, in 176 stocks, the largest 1-for-200 (AXG on 2026-10-29); prices are un-adjusted to what traded each day
    stocks with more than one split: 10: GMEX 2026-09-28 1-for-9, 2026-11-27 1-for-19; HUBC 2026-09-14 1-for-25, 2026-11-13 1-for-20; JAGX 2026-09-17 1-for-15, 2026-11-24 1-for-25; NCT 2026-09-17 1-for-25, 2026-11-16 1-for-8; NIVF 2026-10-12 1-for-4, 2026-10-23 1-for-8, 2026-11-30 1-for-100; PARA 2026-10-27 1-for-10, 2026-11-23 1-for-100; SOS 2026-11-19 1-for-20, 2026-11-20 1-for-20; TRUG 2026-09-29 1-for-10, 2026-12-01 1-for-5; VIVK 2026-10-05 1-for-15, 2026-12-01 1-for-15; WHLR 2026-09-22 1-for-9, 2026-10-30 1-for-6, 2026-11-30 1-for-4
+   SOS: splits on 2026-11-19 and 2026-11-20; Yahoo's prices before 2026-11-19 are 400x what traded; undoing every split gives regular-session closes $0.21 on 2026-11-18, $0.21 on 2026-11-19
    are Yahoo's intraday volumes split-adjusted? Before each of 169 splits, (5-minute volume / daily volume) x (5-minute close / daily close) x the day's price factor has median 0.95: 1 if intraday volumes are raw shares, the price factor if adjusted; within 0.5-2 for 99% of splits. So they are raw, and the volume baseline is converted to each day's shares
 
 === 1m bars: 2026-11-09 to 2026-12-04, 19 trading days ===
@@ -54,7 +55,7 @@ ROSS CAMERON'S BULL FLAG ON SMALL-CAP GAPPERS (Yahoo Finance intraday bars)
       pole 14,855/6,591 -> flag starts after it 12,211/5,334 -> 2+ red 6,976/3,127 -> no new high inside 3,531/1,512 -> no false breakout 2,163/868 -> retrace <= 50% 336/149 -> lighter volume 225/133 -> breakout candle 92/56 -> room for the stop and target 45/45
    pattern          costs none      setups 45: Sharpe +2.57 (95% CI -1.86 to +6.99; bootstrap over days -1.06 to +5.11) | P&L $+22,837 on K=$450,000 (+5.1%) | max DD -0.5% | without the best trade $+2,794 | trades 45 | win 40% | median stop distance 1.3% of price | avg R +0.43 (median -1.00, before costs +0.43)  [0 s]
       entry at the next open vs the video's buy-stop: median +0.08 R (mean -0.28 R), median +0.07% of price; exits: {'stop': 26, 'target': 15, 'close': 4}
-      random-entry control (300 runs, 45 entries each at random eligible bars of the same stock-days, stops at the real trades' distances): Sharpe median +0.40 (middle 90% -5.44 to +2.58), beaten by 95%; avg R median -0.01 (-2.16 to +4.40), beaten by 63%  [0.6 min]
+      random-entry control (300 runs, 45 entries each at random eligible bars of the same stock-days, stops at the real trades' distances): Sharpe median +0.40 (middle 90% -5.44 to +2.58), beaten by 95%; avg R median -0.01 (-2.16 to +4.40), beaten by 63%  [0.5 min]
       engine="python" == Rust on every broker and account column of all 93,100 rows, bit for bit: True  [python 4 s]
       best trade SXTC 2026-10-07: entry $2.33, stop $2.10, exit $7.00 (target), P&L $+20,043, +20.3 R; without it P&L $+2,794, avg R -0.03, win 39%
       its stock-day: previous close $1.23, regular session $1.87 to $9.59; split factor 0.01 (Yahoo shows $187 to $959; splits after 2026-10-07: 2026-10-26 1-for-100)

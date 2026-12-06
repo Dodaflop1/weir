@@ -633,12 +633,24 @@ def main() -> None:
         f"{li['start'] + pd.Timedelta(days=7):%Y-%m-%d} (listed during the window); about as many were probably "
         f"delisted in it, and those are missing (today's universe)")
     n_sp, n_sp_stocks = splits.count()
-    largest = min(r for v in splits.by.values() for _, r in v)
+    largest = min((r, sym, d) for sym, v in splits.by.items() for d, r in v)
     say(f"   splits: Yahoo reports {n_sp} in the data's window, in {n_sp_stocks} stocks, the largest "
-        f"{splits.ratio_text(largest)}; prices are un-adjusted to what traded each day")
+        f"{splits.ratio_text(largest[0])} ({largest[1]} on {largest[2]}); prices are un-adjusted to what traded each day")
     twice = {k: v for k, v in splits.by.items() if len(v) > 1}
     say(f"   stocks with more than one split: {len(twice)}: " + "; ".join(
         f"{k} " + ", ".join(f"{d} {splits.ratio_text(r)}" for d, r in sorted(v)) for k, v in sorted(twice.items())))
+    for sym, v in sorted(twice.items()):
+        ds = sorted(d for d, _ in v)
+        for a, b in zip(ds, ds[1:]):
+            if (b - a).days <= 3:   # splits on neighbouring days: show what undoing both gives
+                x = b5.xs(sym, level="symbol")
+                _, mod, day = ny(x.index)
+                reg = (mod >= OPEN) & (mod < CLOSE)
+                c = pd.Series(x["close"].to_numpy()[reg], index=day[reg]).groupby(level=0).last()
+                around = c[(c.index < b)].tail(2)
+                say(f"   {sym}: splits on {a} and {b}; Yahoo's prices before {a} are {1 / splits.factor(sym, around.index[0]):.0f}x "
+                    f"what traded; undoing every split gives regular-session closes " + ", ".join(
+                        f"${p * splits.factor(sym, d):.2f} on {d}" for d, p in around.items()))
     dpath = os.path.join(DATA, "daily_splits.pkl")
     if os.path.exists(dpath):
         vc = volume_check(b5, splits, pd.read_pickle(dpath))
