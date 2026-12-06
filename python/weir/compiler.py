@@ -56,6 +56,10 @@ TICKED_PORTFOLIO_IR_VERSION = 11
 # with a timeframe is written as IR 12, with declaration lines, by `save()` and
 # by `to_text()` alike; every other program keeps its version and its text.
 TIMEFRAMES_IR_VERSION = 12
+# IR 13 is IR 12 plus `fresh`, the `tf` kind 7 that IR 12 reserved and its
+# parser refuses (design 0018, phase 4). Only a program that reads `fresh` is
+# written as IR 13; every other timeframe program stays IR 12, with its text.
+FRESH_IR_VERSION = 13
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -205,9 +209,9 @@ class IR:
         A panel strategy's account total makes it IR 8, a portfolio IR 9, and
         a broker with two exit slots (design 0016) IR 10, all with declaration
         lines; a portfolio on a tick grid is IR 11, and a program with a
-        timeframe (design 0018) IR 12."""
+        timeframe (design 0018) IR 12 (IR 13 if it reads ``fresh``)."""
         if self.timeframes:
-            lines = [f"weir-ir {TIMEFRAMES_IR_VERSION}", *self.declarations()]
+            lines = [f"weir-ir {self.timeframes_version}", *self.declarations()]
         elif self.ticked_portfolio:
             lines = [f"weir-ir {TICKED_PORTFOLIO_IR_VERSION}", *self.declarations()]
         elif self.two_exits:
@@ -297,6 +301,12 @@ class IR:
     def timeframes(self) -> bool:
         """Whether the program has a higher timeframe (design 0018; IR 12)."""
         return any(n.op == "tf" for n in self.walk())
+
+    @cached_property
+    def timeframes_version(self) -> int:
+        """IR 13 for a program that reads ``fresh`` (`tf` kind 7), IR 12 for every other timeframe program."""
+        fresh = any(n.op == "tf" and n.params[0] == 7.0 for n in self.walk())
+        return FRESH_IR_VERSION if fresh else TIMEFRAMES_IR_VERSION
 
     @cached_property
     def two_exits(self) -> bool:
@@ -947,11 +957,11 @@ class Signal:
         strategy's account total is IR 8, a portfolio (design 0015) IR 9 and
         a broker with two exit slots (design 0016) IR 10, a portfolio on a tick
         grid IR 11, and a program with a timeframe (design 0018) IR 12, with
-        its calendar tables over their whole stated range; every other program
-        is IR 7."""
+        its calendar tables over their whole stated range (IR 13 if it reads
+        ``fresh``); every other program is IR 7."""
         self._check_saveable()
         from . import __version__
-        version = (TIMEFRAMES_IR_VERSION if self.ir.timeframes
+        version = (self.ir.timeframes_version if self.ir.timeframes
                    else TICKED_PORTFOLIO_IR_VERSION if self.ir.ticked_portfolio
                    else TWO_EXITS_IR_VERSION if self.ir.two_exits else PORTFOLIO_IR_VERSION if self.ir.portfolio
                    else ACCOUNT_IR_VERSION if self.ir.account else SAVED_IR_VERSION)

@@ -47,7 +47,9 @@
 //! table of buckets over its whole range, compressed into runs of evenly
 //! spaced sessions, so the engine needs no time-zone database; a row outside
 //! the table, or closer to the last than the timeframe's bar, is a
-//! [`TickError`] (`CalendarRange`, `TooClose`).
+//! [`TickError`] (`CalendarRange`, `TooClose`). On a panel each lane steps on
+//! its own rows; `day.fresh` (IR 13) marks the lanes whose last completed
+//! bucket is the calendar's latest ended one, for a cross-section's `among`.
 //!
 //! **Restarts** (design 0006, D7): [`Stream::snapshot`] saves a stream's
 //! exact state as bytes and [`Stream::restore`] brings it back, continuing
@@ -196,7 +198,8 @@ impl Program {
     /// Parse IR text: a file saved by Python's `signal.save(path)` (IR 7,
     /// IR 8 for a panel strategy, IR 9 for a portfolio, IR 10 for a broker
     /// with two exit slots, IR 11 for a portfolio on a tick grid, IR 12 for a
-    /// program with a higher timeframe), or the text of `signal.ir.to_text()`
+    /// program with a higher timeframe, IR 13 for one that reads `fresh`), or
+    /// the text of `signal.ir.to_text()`
     /// (IR 1–6).
     ///
     /// IR 7 names every input and output and declares which inputs are

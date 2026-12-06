@@ -82,7 +82,7 @@ class Examples(unittest.TestCase):
     def test_every_example_is_tested(self):
         scripts = {f for f in os.listdir(EXAMPLES) if f.endswith(".py")} - HELPERS
         tested = {"quickstart.py", "demo.py", "mistakes.py", "cross_sectional.py", "save_and_run.py",
-                  "panel_momentum.py"}
+                  "panel_momentum.py", "daily_filter.py", "daily_portfolio.py"}
         self.assertEqual(scripts, tested, "add a test for each new example")
 
     def test_quickstart(self):
@@ -124,6 +124,29 @@ class Examples(unittest.TestCase):
         # the reference engine prints the same thing
         ref = run([os.path.join(EXAMPLES, "panel_momentum.py")], self.tmp, WEIR_ENGINE="python")
         self.check(ref, "panel_momentum.py (WEIR_ENGINE=python)")
+        self.assertEqual(ref.stdout, res.stdout)
+
+    def test_daily_filter(self):
+        # design 0018, phase 4: a daily momentum filter on hourly bars, ranked among the coins that are `fresh`
+        res = run([os.path.join(EXAMPLES, "daily_filter.py")], self.tmp)
+        self.check(res, "daily_filter.py")
+        self.assertRegex(res.stdout, r"<weir panel result daily_leaders: 6 instruments, \d+ trades")
+        stale = re.search(r"with a stale daily value: (\d+), left out by among=day.fresh", res.stdout)
+        self.assertIsNotNone(stale, res.stdout)
+        self.assertGreater(int(stale.group(1)), 0)     # the outage leaves one coin stale for a day
+        ref = run([os.path.join(EXAMPLES, "daily_filter.py")], self.tmp, WEIR_ENGINE="python")
+        self.check(ref, "daily_filter.py (WEIR_ENGINE=python)")
+        self.assertEqual(ref.stdout, res.stdout)
+
+    def test_daily_portfolio(self):
+        res = run([os.path.join(EXAMPLES, "daily_portfolio.py")], self.tmp)
+        self.check(res, "daily_portfolio.py")
+        self.assertRegex(res.stdout, r"<weir portfolio result daily_rotation: 6 instruments, \d+ fills")
+        late = re.search(r"fills: \d+ on \d+ days, (\d+) of them after a late coin's day", res.stdout)
+        self.assertIsNotNone(late, res.stdout)
+        self.assertGreater(int(late.group(1)), 0)       # a 00:00 bar that completes a late coin's day rebalances
+        ref = run([os.path.join(EXAMPLES, "daily_portfolio.py")], self.tmp, WEIR_ENGINE="python")
+        self.check(ref, "daily_portfolio.py (WEIR_ENGINE=python)")
         self.assertEqual(ref.stdout, res.stdout)
 
     def test_save_and_run(self):

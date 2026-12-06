@@ -1031,7 +1031,17 @@ class Tf:
     row ``closed``. A completed accessor outputs the last completed value (NaN
     before the first); a ``so_far`` accessor the accumulator of the row's own
     bucket, including the row (NaN in the partial first bucket). Fixed-size
-    state, O(1) per row."""
+    state, O(1) per row.
+
+    ``fresh`` (D8) is true where the last completed bucket is the latest one
+    that has ended by the row's end ``t + bar``: no bucket of the calendar ends
+    in ``(done_end, t + bar]``. Buckets are sorted and don't overlap, so that
+    is ``t + bar < next_end``, the end of the bucket after the completed one
+    (the calendar's, whether or not this stream had a row in it): found when a
+    bucket completes, ``done_end + period`` on ``fmod`` buckets, or a second
+    forward cursor on a table. It reads only this stream's rows and the
+    calendar, and is a function of ``done_end``, so a snapshot needs nothing
+    more."""
 
     def __init__(self, params):
         kind, mode, period, origin, bar = params[:5]
@@ -1058,6 +1068,10 @@ class Tf:
         self.done_end = NAN
         self.done_date = NAN
         self.closed = False
+        self.fresh = self.kind == TF_FRESH and not self.so_far
+        self.next_cur = None   # `fresh`: the table cursor at `done_end` (its first part ending after it)
+        self.next_end = NAN    # `fresh`: the end of the calendar's bucket after the completed one
+        self.row_end = NAN     # `fresh`: this row's end, t + bar
 
     def _reset(self):
         self.n = 0
@@ -1108,13 +1122,29 @@ class Tf:
             self.done_end = self.end
             self.done_date = tf_date(self.start) if self.table is None else self.date
             self.closed = True
+            if self.fresh:
+                self._find_next()
         self.counting = True
         self.open = False
+
+    def _find_next(self):
+        """``next_end``: the end of the calendar's bucket after the completed one (infinite past the table)."""
+        if self.table is None:
+            self.next_end = self.done_end + self.period
+            return
+        tab = self.table
+        cur = tab.locate(self.done_end) if self.next_cur is None else tab.advance(self.next_cur, self.done_end)
+        if cur is None:
+            self.next_end = math.inf
+        else:
+            self.next_cur = cur
+            self.next_end = tab.bucket(cur)[1]
 
     def step(self, x, t):
         if _isnan(t):
             return NAN
         self.closed = False
+        self.row_end = t + self.bar
         if self.table is None:
             start, end = tf_bucket(t, self.period, self.origin)
             inside = True
@@ -1188,6 +1218,12 @@ class Tf:
         self.first, self.last, self.hi, self.lo = r.f64(), r.f64(), r.f64(), r.f64()
         self.acc.load(r)
         self.done, self.done_start, self.done_end, self.done_date = r.f64(), r.f64(), r.f64(), r.f64()
+        self.next_cur, self.next_end = None, NAN
+        if self.fresh and not _isnan(self.done_end):
+            if self.table is not None:
+                lo, hi = self.table.bounds()
+                r.check(lo < self.done_end <= hi, "a completed bucket outside its calendar table")
+            self._find_next()                     # a function of `done_end`: nothing more in the snapshot
 
     def _output(self, developing):
         if self.so_far:                           # 6. output
@@ -1195,6 +1231,8 @@ class Tf:
         k = self.kind
         if k == TF_CLOSED:
             return 1.0 if self.closed else 0.0
+        if k == TF_FRESH:
+            return 1.0 if self.row_end < self.next_end else 0.0
         if k == TF_START:
             return self.done_start
         if k == TF_END:
