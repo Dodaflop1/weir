@@ -1,6 +1,6 @@
 # Design: a portfolio broker with target weights and shared cash (0004, phase 6)
 
-Status: **approved** (LUC-43, 5 December 2026); **phase 1 built** (the Python reference, LUC-44, §11); **phase 2 built** (the Rust engine, LUC-45, §12); **phase 4 built** (live portfolios, LUC-47, §13). Phases 3 and 5 are not yet. It is phase 6 of [design 0004](0004-cross-sectional.md), which left the portfolio broker to its own document (D7, §6, §7). The owner approved D1–D14 as proposed and added D15, a cash buffer.
+Status: **approved** (LUC-43, 5 December 2026); **phase 1 built** (the Python reference, LUC-44, §11); **phase 2 built** (the Rust engine, LUC-45, §12); **phase 4 built** (live portfolios, LUC-47, §13); phase 5's case study (LUC-48) is merged (its evidence is in §11 and the [case study](../../case-studies/crypto-momentum/)). Phase 3 is not built yet. It is phase 6 of [design 0004](0004-cross-sectional.md), which left the portfolio broker to its own document (D7, §6, §7). The owner approved D1–D14 as proposed and added D15, a cash buffer.
 
 ## 1. Problem
 

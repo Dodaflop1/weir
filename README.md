@@ -808,7 +808,7 @@ Weir 0.4 is a working core, not a finished product. The priorities below come fr
 **Later**
 - [ ] **Higher timeframes'** later phases ([design 0018](docs/design/0018-timeframes.md)): the Rust engine and saved programs (calendars included), `fresh` for panels, and the validation in the TradingView study.
 - [ ] **Parameter sweeps** ([design 0017](docs/design/0017-parameter-sweeps.md), phases 2–6): `weir.sweep` runs thousands of settings across worker processes, with each row bit for bit its setting run alone, and the statistics above as methods.
-- [ ] The **portfolio broker's** later phases ([design 0015](docs/design/0015-portfolio-broker.md)): lots and minimum orders (phase 3), and the crypto case study rerun as `@portfolio` strategies (phase 5).
+- [ ] The **portfolio broker's** later phases ([design 0015](docs/design/0015-portfolio-broker.md)): lots and minimum orders (phase 3).
 - [ ] The **reversing case-study strategies on the panel**: UT Bot and EWO/RSI as published, on case study 3's 709 coins ([design 0016](docs/design/0016-two-exits-per-bar.md), phase 3).
 - [ ] **JIT compilation** with Cranelift ([#1](https://github.com/Dodaflop1/weir/issues/1)): backtests are already ~1.5× pandas and live updates ~30 ns, so speed is the least-felt limitation.
 - [ ] An optional standalone `.weir` syntax for non-Python deployments.
