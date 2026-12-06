@@ -988,7 +988,10 @@ def _cost_spec(prog) -> dict:
         pv, adv, rate, unit, order, tick = p[3], p[5], p[6], p[7], p[8], p[15:17]
     scale = (tick[0] / tick[1]) if tick else None
     return {"pv": float(pv), "adv": float(adv) * scale if scale else float(adv), "rate": float(rate),
-            "unit": float(unit), "order": float(order), "tick": scale}
+            "unit": float(unit), "order": float(order), "tick": scale,
+            # a sign change: the strategy broker fills a reversal as a close and an open; the portfolio broker
+            # fills each instrument once per row (engine_py's _fill_orders), whatever the sign
+            "reversal_orders": 1 if isinstance(prog, Portfolio) else 2}
 
 
 class _Holdings:
@@ -1079,8 +1082,9 @@ class _SwitchCost:
     holding the new pick's units per unit of equity. From cash, the account is
     the new pick's own; to cash, the old pick's units are sold. An account at
     or below zero equity (ruined) holds nothing. Each instrument whose units
-    change is one order, or two when the position crosses zero (a close and
-    an open, as the broker fills a reversal). The costs are the new pick's
+    change is one order; when the position crosses zero, a strategy's is two
+    (a close and an open, as its broker fills a reversal) and a portfolio's
+    one (its broker fills each instrument once per row). The costs are the new pick's
     (the strategy deployed at the boundary), the old one's when switching to
     cash: commission at the fill price (the close moved by the adverse move
     against the trade), plus the adverse move on every unit."""
@@ -1135,7 +1139,7 @@ class _SwitchCost:
         sgn = np.sign(d)
         fill = px + sgn * spec["adv"]
         orders = np.where(trade, np.where((x_old != 0.0) & (x_new != 0.0) & (np.sign(x_old) != np.sign(x_new)),
-                                          2, 1), 0)
+                                          spec["reversal_orders"], 1), 0)
         money = np.where(trade, q * spec["pv"] * fill * spec["rate"] + q * spec["unit"] + orders * spec["order"]
                          + q * spec["pv"] * spec["adv"], 0.0)
         cost = float(money.sum()) / acct
@@ -1148,34 +1152,45 @@ _DEFAULT = object()  # walk_forward's switch_cost: holdings, or none for a signa
 
 
 # ----------------------------------------------------------------------------- phase 3: best vs best
-def _control_one(token, row, setting, runs, seed, start):
+def _control_one(token, row, setting, runs, seed, start, capture=True):
     """One sampled setting's random-entry runs (§4.6): its Sharpe in each run
     ``j``, drawn from a generator seeded by (seed, j, row), so the draws don't
-    depend on which worker runs it. None when the setting has no entries."""
+    depend on which worker runs it. None when the setting has no entries.
+
+    ``capture``: gather the setting's warnings as (row, category, message).
+    Never on threads: ``warnings.catch_warnings`` changes process-wide state,
+    and threads entering and leaving it at once leave a filter behind and
+    the warning machinery pointing at a dead list. Threads leave warnings to
+    Python's filters, as the sweep's own threads do."""
+    if not capture:
+        return (*_control_runs(token, row, setting, runs, seed, start), [])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        row, out = _control_runs(token, row, setting, runs, seed, start)
+    return row, out, list(dict.fromkeys((row, w.category, str(w.message)) for w in caught))
+
+
+def _control_runs(token, row, setting, runs, seed, start):
     from .research import _entry_column, _entry_plan
 
     ctx = _CONTEXTS[token]
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        prog, extra = _build(ctx.make, setting)
-        cols = {**ctx.cols, **extra}
-        res = prog.backtest(ctx.data, engine=ctx.engine, **cols)
-        if not np.isfinite(res.bars["entry_price"].to_numpy(dtype=float)).any():
-            out = None
-        else:
-            try:
-                plan, _ = _entry_plan(res, start)
-            except ValueError as e:
-                raise ValueError(f"setting {row} {setting}: {e}") from None
-            probe = prog.with_entries()
-            out = np.empty(runs)
-            for j in range(runs):
-                rng = np.random.default_rng([seed, j, row])
-                column = _entry_column(plan, rng, res, ctx.data, cols)
-                r = probe.backtest(ctx.data, engine=ctx.engine, **{**cols, probe.ENTRY_INPUT: column})
-                out[j] = r.stats(periods=ctx.periods, freq=ctx.freq)["sharpe"]
-    warned = list(dict.fromkeys((row, w.category, str(w.message)) for w in caught))
-    return row, out, warned
+    prog, extra = _build(ctx.make, setting)
+    cols = {**ctx.cols, **extra}
+    res = prog.backtest(ctx.data, engine=ctx.engine, **cols)
+    if not np.isfinite(res.bars["entry_price"].to_numpy(dtype=float)).any():
+        return row, None
+    try:
+        plan, _ = _entry_plan(res, start)
+    except ValueError as e:
+        raise ValueError(f"setting {row} {setting}: {e}") from None
+    probe = prog.with_entries()
+    out = np.empty(runs)
+    for j in range(runs):
+        rng = np.random.default_rng([seed, j, row])
+        column = _entry_column(plan, rng, res, ctx.data, cols)
+        r = probe.backtest(ctx.data, engine=ctx.engine, **{**cols, probe.ENTRY_INPUT: column})
+        out[j] = r.stats(periods=ctx.periods, freq=ctx.freq)["sharpe"]
+    return row, out
 
 
 def _check_picklable(ctx, method) -> None:
@@ -1192,18 +1207,28 @@ def _check_picklable(ctx, method) -> None:
 
 def _control_map(ctx, mode, n, method, tasks) -> list:
     """``_control_one`` over the tasks: here, on threads, or on worker
-    processes (as the sweep's: forked, or spawned with the context in a file)."""
+    processes (as the sweep's: forked, or spawned with the context in a file).
+    The first failure stops the rest: queued tasks are cancelled and worker
+    processes still running are ended, as the sweep's dispatcher does."""
     if mode == "inline":
         return [_control_one(ctx.token, *t) for t in tasks]
     if mode == "threads":
-        with ThreadPoolExecutor(n) as pool:
-            return list(pool.map(lambda t: _control_one(ctx.token, *t), tasks))
+        pool = ThreadPoolExecutor(n)
+        try:
+            futures = [pool.submit(_control_one, ctx.token, *t, False) for t in tasks]
+            out = [f.result() for f in futures]
+        except BaseException:
+            pool.shutdown(wait=False, cancel_futures=True)  # a running task finishes its setting; no new one starts
+            raise
+        pool.shutdown(wait=True)
+        return out
     import multiprocessing as mp
 
     if getattr(mp.current_process(), "_inheriting", False):
         raise RuntimeError(f"a random-entry control was started while a worker process was importing the main "
                            f"script. {_MAIN_GUARD}")
     path = None
+    pool = None
     try:
         if method == "fork":
             pool = ProcessPoolExecutor(n, mp_context=mp.get_context(method), initializer=_init_worker,
@@ -1217,14 +1242,27 @@ def _control_map(ctx, mode, n, method, tasks) -> list:
                 pickle.dump(ctx, f, protocol=pickle.HIGHEST_PROTOCOL)
             pool = ProcessPoolExecutor(n, mp_context=mp.get_context(method), initializer=_init_worker_from_file,
                                        initargs=(path,))
-        with pool:
+        try:
             futures = [pool.submit(_control_one, ctx.token, *t) for t in tasks]
-            try:
-                return [f.result() for f in futures]
-            except BrokenProcessPool as e:
-                raise RuntimeError(f"a random-entry control worker process died ({e}). "
-                                   + (_MAIN_GUARD if method != "fork" else "It may have run out of memory.")) from e
+            out = [f.result() for f in futures]
+        except BrokenProcessPool as e:
+            raise RuntimeError(f"a random-entry control worker process died ({e}). "
+                               + (_MAIN_GUARD if method != "fork" else "It may have run out of memory.")) from e
+        pool.shutdown(wait=True)
+        pool = None
+        return out
     finally:
+        if pool is not None:  # a failure: don't wait for the other tasks
+            processes = list((getattr(pool, "_processes", None) or {}).values())
+            pool.shutdown(wait=False, cancel_futures=True)
+            for p in processes:
+                try:
+                    if p.is_alive():
+                        p.terminate()
+                except Exception:  # noqa: BLE001 - already gone
+                    pass
+            for p in processes:
+                p.join(timeout=5)
         if path is not None:
             _remove_file(path)
 

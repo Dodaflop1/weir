@@ -126,12 +126,13 @@ def expected_cost(sw, results, old, new, label, data):
         if not e > 0:
             units = {n: 0.0 for n in units}
         prog = sw.program(row)
-        return e, units, price, prog.costs, getattr(getattr(prog, "size", None), "point_value", 1.0)
+        return (e, units, price, prog.costs, getattr(getattr(prog, "size", None), "point_value", 1.0),
+                2 if hasattr(prog, "with_entries") else 1)  # a reversal: a strategy's close and open, a portfolio's one fill
 
     o = held(old) if old is not None else None
     n = held(new) if new is not None else None
     acct = o[0] if o is not None else n[0]
-    c, pv = (n if n is not None else o)[3:5]
+    c, pv, reversal = (n if n is not None else o)[3:6]
     adv = c.slippage + c.half_spread
     names = set((o or n)[1]) | set((n or o)[1])
     money = 0.0
@@ -145,7 +146,7 @@ def expected_cost(sw, results, old, new, label, data):
         if math.isnan(px) and o is not None:
             px = o[2][name]
         q = abs(d) / pv
-        orders = 2 if x_old != 0.0 and x_new != 0.0 and (x_old > 0) != (x_new > 0) else 1
+        orders = reversal if x_old != 0.0 and x_new != 0.0 and (x_old > 0) != (x_new > 0) else 1
         money += (q * pv * (px + math.copysign(adv, d)) * c.commission_pct / 100.0 + q * c.commission_per_unit
                   + orders * c.commission_per_order + q * pv * adv)
     return money / acct
@@ -257,6 +258,61 @@ class SwitchCosts(unittest.TestCase):
                 pd.testing.assert_series_equal(got["python"]["returns"], got["rust"]["returns"], check_exact=True)
                 pd.testing.assert_frame_equal(got["python"]["windows"], got["rust"]["windows"], check_exact=True)
 
+    def test_portfolio_reversal_is_one_order(self):
+        """A portfolio switching an instrument from long to short pays one per-order commission for it (its
+        broker fills each instrument once per row), not two as a strategy's reversal does. Written out here
+        from the results: the units, marks and equity at the boundary, the deployed portfolio's costs."""
+        data = F.portfolio_panel()
+        settings = [{"kind": "const", "scale": 0.3, "long_only": False, "per_order": 5.0, "fee": 0.0},
+                    {"kind": "const", "scale": -0.3, "long_only": False, "per_order": 5.0, "fee": 0.0}]
+        for engine in ENGINES:
+            sw = run(F.portfolio_factory, data, settings=settings, workers=1, periods=24 * 365, freq="h",
+                     engine=engine)
+            wf = sw.walk_forward(train=40, test=20, select=ForcedPicks([0, 1], 40, 20))
+            row = wf["windows"].iloc[1]
+            label = row["test_start"]
+            held = []
+            for i in (0, 1):
+                res = quiet(sw.result, i)
+                e = res.equity[res.equity.index < label].dropna().iloc[-1]
+                units, marks = {}, {}
+                for name in res.bars.index.get_level_values(1).unique():
+                    b = res.bars.xs(name, level=1)
+                    b = b[b.index < label]
+                    units[name] = b["units"].iloc[-1] if len(b) else 0.0
+                    m = b["mark"].dropna()
+                    marks[name] = m.iloc[-1] if len(m) else math.nan
+                held.append((e, units, marks))
+            (e_old, u_old, _), (e_new, u_new, marks) = held
+            flips = [n for n in u_old if u_old[n] > 0 and u_new[n] * e_old / e_new < 0]
+            self.assertGreater(len(flips), 1)  # instruments that go from long to short
+            changed = [n for n in u_old if u_new[n] * e_old / e_new != u_old[n]]
+            want = 5.0 * len(changed) / e_old  # no rate, no adverse move: the per-order commissions alone
+            self.assertAlmostEqual(row["switch_cost"], want, delta=1e-15)
+            self.assertEqual(row["switch_orders"], len(changed))
+
+    def test_ruined_accounts_hold_nothing(self):
+        """A setting whose account is ruined (equity at or below zero, LUC-69) holds nothing at a switch: from
+        it, the switch only buys the new pick's units on the new account; to it, the old pick's units are
+        sold. Its broker still reports a position, which must not be traded."""
+        data = F.hand_data()
+        settings = [{"side": 1.0, "n": 2.0}, {"side": -1.0, "n": 20.0, "capital": 150.0}]
+        sw = run(F.hold_factory, data, settings=settings, workers=1, periods=365, freq="D")
+        close = data["close"].to_numpy()
+        eq = sw.result(1).equity.to_numpy()
+        self.assertLessEqual(eq[25], 0.0)  # short 20 from 100.43 on 150: ruined by day 25
+        self.assertEqual(sw.result(1).bars["position"].iloc[25], -20.0)  # and still holding, per its broker
+        wf = sw.walk_forward(train=25, test=10, select=ForcedPicks([1, 0, 1], 25, 10))
+        w = wf["windows"]
+        b1 = data.index.get_loc(w.at[1, "test_start"]) - 1  # ruined short -> long 2: buy 2 on the long's account
+        e_long, _ = hand_equity(settings[0], close, b1)
+        want = (2 * (close[b1] + 0.07) * RATE + 2 * UNIT + ORDER + 2 * 0.07) / e_long
+        self.assertAlmostEqual(w.at[1, "switch_cost"], want, delta=1e-15)
+        b2 = data.index.get_loc(w.at[2, "test_start"]) - 1  # long 2 -> ruined short: sell the 2
+        e_long, _ = hand_equity(settings[0], close, b2)
+        want = (2 * (close[b2] - 0.07) * RATE + 2 * UNIT + ORDER + 2 * 0.07) / e_long
+        self.assertAlmostEqual(w.at[2, "switch_cost"], want, delta=1e-15)
+
     def test_engines_agree(self):
         if not HAS_RUST:
             self.skipTest("the Rust engine is not built")
@@ -287,7 +343,7 @@ class SwitchCosts(unittest.TestCase):
         no_slip = run(F.hold_factory, F.hand_data(), settings=[{"side": 1.0, "n": 2.0}, {"side": -1.0}],
                       workers=1, periods=365, freq="D")
         with mock.patch.object(S, "_cost_spec", lambda prog: {"pv": 1.0, "adv": 0.0, "rate": 0.0, "unit": 0.0,
-                                                             "order": 0.0, "tick": None}):
+                                                             "order": 0.0, "tick": None, "reversal_orders": 2}):
             zero = no_slip.walk_forward(train=5, test=5, select=ForcedPicks([0, 1, 0, 1], 5, 5))
         base = no_slip.walk_forward(train=5, test=5, select=ForcedPicks([0, 1, 0, 1], 5, 5), switch_cost=None)
         pd.testing.assert_series_equal(zero["returns"], base["returns"], check_exact=True)
@@ -352,25 +408,27 @@ class NoLookahead(unittest.TestCase):
     def test_single_instrument(self):
         df = F.single(T=700, seed=3)
         settings = F.random_grid(2, 12, seed=list(range(8)), fast=[2, 3, 5, 8], slow=[10, 20], comm=[0.05, 0.2])
-        switches = 0
-        for m in (450, 523, 611):
-            with self.subTest(cut=m):
-                switches += _truncated_equal(self, F.orders_factory, df, df.iloc[:m], settings, 12, 4, "h",
-                                             24 * 365)
-                switches += _truncated_equal(self, F.orders_factory, df, perturbed(df, df.index[m]), settings, 12,
-                                             4, "h", 24 * 365, cut=df.index[m])
-        self.assertGreater(switches, 3)  # the comparisons covered real switches
+        for engine in ENGINES:
+            switches = 0
+            for m in (450, 523, 611):
+                with self.subTest(engine=engine, cut=m):
+                    switches += _truncated_equal(self, F.orders_factory, df, df.iloc[:m], settings, 12, 4, "h",
+                                                 24 * 365, engine=engine)
+                    switches += _truncated_equal(self, F.orders_factory, df, perturbed(df, df.index[m]), settings,
+                                                 12, 4, "h", 24 * 365, engine=engine, cut=df.index[m])
+            self.assertGreater(switches, 3)  # the comparisons covered real switches
 
     def test_panel(self):
         p = F.a_panel(3, n=5, T=200)
         times = p.index.get_level_values(0).unique()
         settings = F.random_grid(5, 8, seed=list(range(6)), fast=[2, 4, 8], sleeves=[5])
-        switches = 0
-        for m in (100, 140, 171):  # truncating a panel would delist an instrument with a later gap: perturb
-            with self.subTest(cut=m):
-                switches += _truncated_equal(self, F.orders_factory, p, perturbed(p, times[m]), settings, 40, 15,
-                                             "h", 24 * 365, cut=times[m])
-        self.assertGreater(switches, 0)
+        for engine in ENGINES:
+            switches = 0
+            for m in (100, 140, 171):  # truncating a panel would delist an instrument with a later gap: perturb
+                with self.subTest(engine=engine, cut=m):
+                    switches += _truncated_equal(self, F.orders_factory, p, perturbed(p, times[m]), settings, 40,
+                                                 15, "h", 24 * 365, engine=engine, cut=times[m])
+            self.assertGreater(switches, 0)
 
     def test_holdings_are_the_full_runs(self):
         """The holdings a switch reads equal the full ``Result``'s at the boundary bar: the position after
@@ -456,7 +514,9 @@ class Control(unittest.TestCase):
         cls.df = F.single(T=500, seed=8)
         settings = F.random_grid(7, 14, seed=list(range(10)), fast=[2, 3, 5, 8], slow=[10, 20, 30])
         settings += [dict(settings[0]), dict(settings[3])]  # repeated programs: never sampled
-        cls.sw = run(F.orders_factory, cls.df, settings=settings, workers=1, periods=24 * 365, freq="h")
+        cls.sws = {engine: run(F.orders_factory, cls.df, settings=settings, workers=1, periods=24 * 365, freq="h",
+                               engine=engine) for engine in ENGINES}
+        cls.sw = cls.sws[ENGINES[0]]
 
     def distinct(self):
         t = self.sw.table
@@ -478,22 +538,92 @@ class Control(unittest.TestCase):
     def test_best_vs_best(self):
         """Each run's statistic is the maximum over the sampled settings of their own random runs, recomputed
         here; the real best is the best among the same sample, not of the whole sweep."""
-        sw = self.sw
+        runs = {}
+        for engine, sw in self.sws.items():
+            for seed in (0, 3):
+                with self.subTest(engine=engine, seed=seed):
+                    runs[engine, seed] = self.check_best_vs_best(sw, seed)
         for seed in (0, 3):
-            c = quiet(sw.random_entry_control, runs=4, sample=4, seed=seed, workers=1)
-            want, k = independent_runs(sw, c["sample"], 4, seed)
-            np.testing.assert_array_equal(c["runs"], want)
-            self.assertEqual(c["with_entries"], k)
-            self.assertEqual(c["backtests"], 4 * k)
-            sr = sw.table["sharpe"].astype(float)
-            self.assertEqual(c["best"], int(sr[c["sample"]].idxmax()))
-            self.assertEqual(c["sharpe"], sr[c["best"]])
-            self.assertEqual(c["percentile"], float((c["runs"] < c["sharpe"]).mean() * 100))
+            if HAS_RUST:  # Rust == Python, bit for bit
+                np.testing.assert_array_equal(runs["python", seed], runs["rust", seed])
+        sw = self.sw
         overall = int(sw.table["sharpe"].astype(float).idxmax())
         outside = next(s for s in range(20) if overall not in
                        quiet(sw.random_entry_control, runs=1, sample=3, seed=s, workers=1)["sample"])
         c = quiet(sw.random_entry_control, runs=1, sample=3, seed=outside, workers=1)
         self.assertNotEqual(c["best"], overall)
+
+    def check_best_vs_best(self, sw, seed):
+        c = quiet(sw.random_entry_control, runs=4, sample=4, seed=seed, workers=1)
+        want, k = independent_runs(sw, c["sample"], 4, seed)
+        np.testing.assert_array_equal(c["runs"], want)
+        self.assertEqual(c["with_entries"], k)
+        self.assertEqual(c["backtests"], 4 * k)
+        sr = sw.table["sharpe"].astype(float)
+        self.assertEqual(c["best"], int(sr[c["sample"]].idxmax()))
+        self.assertEqual(c["sharpe"], sr[c["best"]])
+        self.assertEqual(c["percentile"], float((c["runs"] < c["sharpe"]).mean() * 100))
+        return c["runs"]
+
+    def test_threads_leave_warnings_alone(self):
+        """``warnings.catch_warnings`` is process-wide: threads must not enter it. After a threaded control the
+        filters are unchanged and a warning still reaches a fresh ``catch_warnings`` and the default display."""
+        before = list(warnings.filters)
+        show = warnings.showwarning
+        impl = getattr(warnings, "_showwarnmsg_impl", None)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", WeirWarning)
+            warnings.filterwarnings("ignore", category=RuntimeWarning)
+            inner = list(warnings.filters)
+            self.sw.random_entry_control(runs=3, sample=None, workers="threads:8")
+            self.assertEqual(warnings.filters, inner)
+        self.assertEqual(warnings.filters, before)
+        self.assertIs(warnings.showwarning, show)
+        self.assertIs(getattr(warnings, "_showwarnmsg_impl", None), impl)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            warnings.warn("W0999: still shown", WeirWarning)
+        self.assertEqual([str(w.message) for w in caught], ["W0999: still shown"])
+        shown = []
+        with warnings.catch_warnings():  # the display path: what a script without pytest prints
+            warnings.simplefilter("always")
+            warnings.showwarning = lambda message, *a, **k: shown.append(str(message))
+            warnings.warn("W0999: shown", WeirWarning)
+        self.assertEqual(shown, ["W0999: shown"])
+
+    def test_a_failure_stops_the_workers(self):
+        """A failing setting raises at once, and no task or worker process is left running."""
+        import time
+        modes = [dict(workers=1), dict(workers="threads:2")]
+        if HAS_FORK:
+            modes.append(dict(workers=2, start_method="fork"))
+        for kw in modes:
+            with self.subTest(**kw):
+                t0 = time.perf_counter()
+                with self.assertRaisesRegex(ValueError, "room"):
+                    quiet(self.sw.random_entry_control, runs=50, sample=None, start=10_000, **kw)
+                self.assertLess(time.perf_counter() - t0, 60)
+                self.assertEqual(mp.active_children(), [])
+
+    def test_a_failure_cancels_queued_tasks(self):
+        """On one thread, the first sampled setting fails: the tasks still queued never start (at most the one
+        the thread had already taken)."""
+        import time
+        started = []
+        real = S._control_runs
+
+        def runs(token, row, *a):
+            started.append(row)
+            if len(started) == 1:
+                raise ValueError("planted failure")
+            time.sleep(0.3)
+            return real(token, row, *a)
+
+        with mock.patch.object(S, "_control_runs", runs):
+            with self.assertRaisesRegex(ValueError, "planted"):
+                quiet(self.sw.random_entry_control, runs=1, sample=None, workers="threads:1")
+        self.assertLessEqual(len(started), 2)
+        self.assertGreater(len(self.distinct()), 4)
 
     def test_workers_dont_matter(self):
         base = quiet(self.sw.random_entry_control, runs=3, sample=6, seed=1, workers=1)

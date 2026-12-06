@@ -126,10 +126,11 @@ def column_factory(shift=1, scale=1.0):
 
 # --- portfolios and signals ------------------------------------------------------------------
 def portfolio_factory(kind="top", k=1, scale=0.5, day=2, fee=0.1, long_only=True, fills="tradingview", lot=None,
-                      min_notional=0.0):
+                      min_notional=0.0, per_order=0.0):
     """A portfolio from test_portfolio's random structures, with its numbers as parameters."""
 
-    @portfolio(name=f"pf_{kind}", costs=Costs(commission_pct=fee), long_only=long_only, fills=fills,
+    @portfolio(name=f"pf_{kind}", costs=Costs(commission_pct=fee, commission_per_order=per_order),
+               long_only=long_only, fills=fills,
                max_gross=1.5, capital=100_000.0, min_notional=min_notional)
     def pf(t: Time, open: Price, close: Price, x: Ratio, flag: Bool) -> Weights:
         if kind == "top":
