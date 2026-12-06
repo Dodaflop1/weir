@@ -708,6 +708,9 @@ def sweep(make, data=None, *, grid=None, settings=None, reference=None, score=No
                 seen[key] = i
             runner.add(i, s, built)
         runner.finish()
+    except BaseException:
+        runner.close(failed=True)  # don't wait on workers that may be dead or half started
+        raise
     finally:
         runner.close()
         _CONTEXTS.pop(token, None)
@@ -779,10 +782,25 @@ class _Dispatcher:
         while self.queue or self.pending:
             self._pump(block=True)
 
-    def close(self) -> None:
-        if self.pool is not None:
-            self.pool.shutdown(wait=True, cancel_futures=True)
-            self.pool = None
+    def close(self, failed: bool = False) -> None:
+        """Shut the pool down: waiting for the workers normally; on a failure,
+        without waiting, and ending any worker still alive (a worker that died
+        while starting can leave ``shutdown(wait=True)`` waiting for ever on
+        Windows)."""
+        pool, self.pool = self.pool, None
+        if pool is None:
+            return
+        if not failed:
+            pool.shutdown(wait=True, cancel_futures=True)
+            return
+        processes = list((getattr(pool, "_processes", None) or {}).values())
+        pool.shutdown(wait=False, cancel_futures=True)
+        for p in processes:
+            try:
+                if p.is_alive():
+                    p.terminate()
+            except Exception:  # noqa: BLE001 - already gone
+                pass
 
     def _flush(self) -> None:
         if self.buffer:
@@ -825,7 +843,7 @@ class _Dispatcher:
             task = self.queue.pop(0)
             try:
                 f = self.pool.submit(_run_chunk, self.ctx.token, task, self.assembly.threshold(), self.capture)
-            except BrokenProcessPool as e:
+            except (BrokenProcessPool, OSError) as e:  # Windows: a pipe to a worker that died while starting
                 raise self._died(e) from e
             self.pending[f] = next(self.seq)
         if not self.pending:

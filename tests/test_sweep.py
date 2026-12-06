@@ -622,17 +622,24 @@ class Api(unittest.TestCase):
         here = os.path.dirname(os.path.abspath(__file__))
         code = (f"import sys\nsys.path[:0] = [{here!r}, {os.path.join(here, '..', 'python')!r}]\n"
                 "import weir, sweep_factories as F\n"
-                "weir.sweep(F.orders_factory, F.single(T=300), grid={'fast': [2, 3, 4, 5]}, workers=2, "
+                "weir.sweep(F.orders_factory, F.single(T=20_000), grid={'fast': [2, 3, 4, 5]}, workers=2, "
                 "start_method='spawn')\n")
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "unguarded.py")
             with open(path, "w") as f:
                 f.write(code)
-            out = subprocess.run([sys.executable, path], capture_output=True, text=True, timeout=60)
+            try:
+                out = subprocess.run([sys.executable, path], capture_output=True, text=True, timeout=60)
+            except subprocess.TimeoutExpired as e:  # say what the script printed before it hung
+                err = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+                self.fail(f"the unguarded script still runs after 60 s; its stderr:\n{err[-4000:]}")
         self.assertNotEqual(out.returncode, 0)
         self.assertIn('if __name__ == "__main__":', out.stderr)
         # the worker refused before making a pool of its own (a pool there hangs on Windows)
         self.assertIn("while a worker process was importing the main script", out.stderr)
+        # and the parent says so too. The data is larger than a pipe's buffer, so starting the worker blocks
+        # on writing it until the worker dies: the broken pipe Windows hit, which used to hang the parent
+        self.assertIn("RuntimeError: a sweep worker process died", out.stderr)
 
 
 # ============================================================================================
