@@ -605,6 +605,21 @@ impl Rows {
         }
     }
 
+    /// The first portfolio node's order for the next open, per lane, into
+    /// `out` (one entry per lane): see `Portfolio::next_order`. False, and
+    /// nothing written, for a program without a portfolio.
+    pub fn portfolio_orders(&self, out: &mut [f64]) -> bool {
+        for (_, c) in &self.cross {
+            if let Cross::Portfolio(p) = c {
+                for (j, o) in out.iter_mut().enumerate() {
+                    *o = p.state.next_order(j);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
     /// The state of every portfolio node, in node order (for snapshots,
     /// after the lanes').
     pub fn save_cross(&self, w: &mut Writer) {

@@ -432,6 +432,37 @@ class Snapshots(unittest.TestCase):
                 break
         self.assertGreater(n, 5)
 
+    def test_snapshot_state_reads_what_portfolio_save_writes(self):
+        """``snapshot_state`` reads §12's layout from the end of a snapshot: the
+        bytes there are exactly ``Portfolio.save``'s, Rust's are the same, and
+        the values it reads are the kernel's state. A layout change breaks this
+        test instead of being misread."""
+        from weir.portfolio import snapshot_state
+        from weir.snapshot import Writer
+        n = 0
+        for seed, pf, df in self.cases[:8]:
+            secs = sections(df)
+            live = pf.live(universe=first_universe(secs), engine="python")
+            for t, rows in secs[:max(1, len(secs) // 2)]:
+                quiet(feed, live, [(t, rows)])
+            data = live.state_bytes()
+            (kernel,) = live._stream._portfolios.values()
+            w = Writer()
+            kernel.save(w)
+            self.assertEqual(data[len(data) - 8 - len(w.out):len(data) - 8], bytes(w.out))
+            st = snapshot_state(data, kernel.n)
+            self.assertEqual([bits(x) for x in st["units"]], [bits(x) for x in kernel.units])
+            self.assertEqual([bits(x) for x in st["pending"]], [bits(x) for x in kernel.pending])
+            self.assertEqual((st["stopped"], st["liquidating"]), (kernel.stopped, kernel.liquidating))
+            if HAS_RUST:
+                rust = pf.live(universe=first_universe(secs), engine="rust")
+                quiet(feed, rust, secs[:max(1, len(secs) // 2)])
+                self.assertEqual(rust.state_bytes(), data)
+            n += any(kernel.pending)
+            with self.assertRaises(ValueError):
+                snapshot_state(data, kernel.n + 1)  # another lane count: not at the end
+        self.assertGreater(n, 0)
+
     def test_a_snapshot_of_another_portfolio_is_refused(self):
         seed, pf, df = live_cases([1])[0]
         other = random_portfolio(1, cash_buffer=0.5, **LIVE)
@@ -465,8 +496,10 @@ class Replay(unittest.TestCase):
                                  f"seed {seed} at {nxt.t}")
                 checked += bool(s.intents)
                 shortfalls += nxt.account["shortfalls"] > s.account["shortfalls"]
-        self.assertGreater(checked, 50)
-        self.assertGreater(shortfalls, 0)
+        self.assertGreater(checked, 0)
+        if N_SEEDS >= 24:  # the default cases include cash shortfalls; fewer seeds may not
+            self.assertGreater(checked, 50)
+            self.assertGreater(shortfalls, 0)
 
 
 class Refusals(unittest.TestCase):

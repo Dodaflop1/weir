@@ -524,6 +524,89 @@ fn planted_portfolio_missing_from_the_snapshot_is_caught() {
     assert_caught(Bug::PortfolioNotSaved, || split_mismatch(0..60).0);
 }
 
+// ------------------------------------------------------------ live (phase 4)
+
+/// `tests/fixtures/portfolio_long_short.weir-ir`: weights `w` at closes where `flag` is 1, long/short, gross 2.
+pub(crate) fn long_short() -> Program {
+    Program::load(crate::panel_tests::golden_dir().join("..").join("fixtures").join("portfolio_long_short.weir-ir"))
+        .unwrap()
+}
+
+/// The bust case of `tests/test_portfolio_live.py`: A long and B short at
+/// day 0's close; B triples at day 2's close and the account busts; B has
+/// no bar at day 3, so its liquidation waits for day 4. Each row is (values
+/// lane-major: open, close, w, flag, _delist per lane; presence).
+pub(crate) fn bust_rows() -> Vec<(Vec<f64>, Vec<bool>)> {
+    let (t, n) = (true, f64::NAN);
+    vec![
+        (vec![10.0, 10.0, 1.0, 1.0, 0.0, 10.0, 10.0, -1.0, 1.0, 0.0], vec![t, t]),
+        (vec![10.0, 10.0, 1.0, 0.0, 0.0, 10.0, 10.0, -1.0, 0.0, 0.0], vec![t, t]),
+        (vec![10.0, 9.0, 1.0, 1.0, 0.0, 10.0, 22.0, -1.0, 1.0, 0.0], vec![t, t]),
+        (vec![9.0, 9.0, 1.0, 1.0, 0.0, n, n, n, n, n], vec![t, false]),
+        (vec![9.0, 9.0, 1.0, 1.0, 0.0, 22.0, 22.0, -1.0, 1.0, 0.0], vec![t, t]),
+    ]
+}
+
+#[test]
+fn portfolio_orders_include_the_liquidation_of_a_bust_account() {
+    let p = long_short();
+    let k = p.outputs().len();
+    let (units, order, stopped) = (OUT_UNITS, 4, portfolio::N_LANE_OUT + 11);
+    let mut s = p.panel_stream();
+    let mut out = vec![0.0; 2 * k];
+    let mut orders = [0.0; 2];
+    let mut got = Vec::new();
+    for (values, presence) in bust_rows() {
+        s.update(&values, &presence, &mut out).unwrap();
+        assert!(s.portfolio_orders(&mut orders).unwrap());
+        got.push((orders, out[order], out[k + order], out[units], out[k + units], out[stopped]));
+    }
+    let (o0, o1, o2, o3, o4) = (got[0], got[1], got[2], got[3], got[4]);
+    assert_eq!((o0.0, o0.5), ([o0.1, o0.2], 0.0)); // a rebalance: the `order` outputs
+    assert!(o0.1 > 0.0 && o0.2 < 0.0);
+    assert_eq!(o1.0, [0.0, 0.0]); // no rebalance
+    assert_eq!((o2.0, o2.1, o2.2, o2.5), ([-o2.3, -o2.4], 0.0, 0.0, 1.0)); // bust: every holding, not in `order`
+    assert_eq!(o3.0, [0.0, -o2.4]); // A filled; B was absent and still has to close
+    assert_eq!(o4.0, [0.0, 0.0]);
+    assert_eq!(o4.4, 0.0);
+    // the wrong length is refused; a program without a portfolio says so
+    assert!(s.portfolio_orders(&mut [0.0; 3]).is_err());
+    let (g, _, _) = read_golden("v8_panel_strategy");
+    assert!(!g.panel_stream().portfolio_orders(&mut []).unwrap());
+}
+
+#[test]
+fn portfolio_orders_are_the_order_outputs_until_a_bust() {
+    let mut checked = 0;
+    // `absent="last_close"` (refused live) gives absent lanes orders too: left out
+    for (s, p, _, _, d) in cases(0..120).filter(|c| !c.3) {
+        let k = p.outputs().len();
+        let mut st = p.panel_stream();
+        for (values, presence) in sections(&d) {
+            let mut out = vec![0.0; presence.len() * k];
+            st.update(&values, &presence, &mut out).unwrap();
+            let mut orders = vec![0.0; presence.len()];
+            assert!(st.portfolio_orders(&mut orders).unwrap());
+            let row = out.chunks(k).zip(&presence).find(|(_, &p)| p).map(|(o, _)| o);
+            if row.map_or(true, |o| o[portfolio::N_LANE_OUT + 11] != 0.0) {
+                break; // no lane present to read `stopped` from, or bust: the hand case covers the liquidation
+            }
+            for (l, &here) in presence.iter().enumerate() {
+                let want = if here { out[l * k + 4] } else { 0.0 };
+                assert_eq!(orders[l].to_bits(), want.to_bits(), "seed {s}, lane {l}");
+                checked += usize::from(want != 0.0);
+            }
+        }
+    }
+    assert!(checked > 500, "{checked} orders checked");
+}
+
+#[test]
+fn planted_orders_from_post_fill_positions_are_caught() {
+    // the goldens rebalance on rows whose open filled the previous orders
+    assert_caught(Bug::OrdersFromPostFillPositions, check_goldens);
+}
+
 #[test]
 fn a_portfolio_snapshot_with_the_wrong_lane_count_is_refused() {
     let (p, _, _) = random_program(3);

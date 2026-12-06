@@ -370,15 +370,17 @@ def snapshot_state(data: bytes, lanes: int) -> dict:
     last portfolio node's bytes, just before the checksum, for a stream of
     ``lanes`` lanes. Returns ``units`` and ``pending`` per lane (lists), and
     the ``stopped`` and ``liquidating`` flags. The snapshot is read as
-    written, so check it (``load_state``) before calling this."""
+    written, so check it (``load_state``) before calling this. The layout is
+    ``engine_py.Portfolio.save``'s (and Rust's ``Portfolio::save``, the same
+    bytes); ``tests/test_portfolio_live.py`` ties the two together."""
     import struct
     size = 8 + 40 * lanes + 32 + 2 + 24
     end = len(data) - 8  # the checksum
     start = end - size
-    if start < 0 or struct.unpack_from("<Q", data, start)[0] != lanes:
+    flags = start + 8 + 40 * lanes + 32
+    if start < 0 or struct.unpack_from("<Q", data, start)[0] != lanes or data[flags] > 1 or data[flags + 1] > 1:
         raise ValueError("not a live portfolio's snapshot: the portfolio's state isn't at its end")
     per = [struct.unpack_from("<5d", data, start + 8 + 40 * j) for j in range(lanes)]
-    flags = start + 8 + 40 * lanes + 32
     return {"units": [p[0] for p in per], "pending": [p[2] for p in per],
             "stopped": data[flags] == 1, "liquidating": data[flags + 1] == 1}
 
