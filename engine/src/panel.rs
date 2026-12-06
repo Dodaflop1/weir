@@ -125,23 +125,26 @@ impl Layout {
     /// The layout of a long panel: cell i at grid row `row[i]` of lane
     /// `lane[i]`, timestamp-major (checked by the caller: `row` never
     /// decreases, every cell in range and at most once). A counting sort by
-    /// lane keeps each lane's cells in row order. Also returns, for each step,
-    /// its cell (`ABSENT` for a step with none).
+    /// lane keeps each lane's cells in row order. Also returns each cell's
+    /// step, `pos[i]`, so that `run_long` gathers the inputs and scatters
+    /// the outputs in cell order: the timestamp-major side is read and
+    /// written in order, and only the lane-major side jumps (LUC-71).
     fn long(row: &[usize], lane: &[usize], n: usize, t: usize) -> (Layout, Vec<usize>) {
         let off_by_one = planted(Bug::LongLaneOffByOne);
         let lane_of = |i: usize| if off_by_one { lane[i.saturating_sub(1)] } else { lane[i] };
         if planted(Bug::AbsentStepsNan) {
             // every lane steps on every grid row: dense, but only ever planted in the tests
-            let mut cell = vec![ABSENT; n * t];
-            for i in 0..row.len() {
-                cell[lane_of(i) * t + row[i]] = i;
+            let pos: Vec<usize> = (0..row.len()).map(|i| lane_of(i) * t + row[i]).collect();
+            let mut present = vec![false; n * t];
+            for &k in &pos {
+                present[k] = true;
             }
             let layout = Layout {
                 steps: (0..n).flat_map(|_| 0..t).collect(),
                 off: (0..=n).map(|l| l * t).collect(),
-                present: Some(cell.iter().map(|&c| c != ABSENT).collect()),
+                present: Some(present),
             };
-            return (layout, cell);
+            return (layout, pos);
         }
         let mut off = vec![0usize; n + 1];
         for i in 0..row.len() {
@@ -152,14 +155,14 @@ impl Layout {
         }
         let mut cursor: Vec<usize> = off[..n].to_vec();
         let mut steps = vec![0usize; row.len()];
-        let mut cell = vec![0usize; row.len()];
+        let mut pos = vec![0usize; row.len()];
         for i in 0..row.len() {
             let k = &mut cursor[lane_of(i)];
             steps[*k] = row[i];
-            cell[*k] = i;
+            pos[i] = *k;
             *k += 1;
         }
-        (Layout { steps, off, present: None }, cell)
+        (Layout { steps, off, present: None }, pos)
     }
 }
 
@@ -208,17 +211,30 @@ pub(crate) fn run(ir: &Ir, inputs: &[&[f64]], presence: &[bool], lanes: usize, r
 pub(crate) fn run_long(ir: &Ir, inputs: &[&[f64]], row: &[usize], lane: &[usize], lanes: usize, rows: usize,
                        out: &mut [f64]) -> PanelOverflow {
     let (n, t, cells) = (lanes, rows, row.len());
-    let (layout, cell) = Layout::long(row, lane, n, t);
-    let compact: Vec<Vec<f64>> =
-        inputs.iter().map(|c| cell.iter().map(|&i| if i == ABSENT { NAN } else { c[i] }).collect()).collect();
+    let (layout, pos) = Layout::long(row, lane, n, t);
+    // input columns gathered lane after lane, in cell order (NaN where a lane steps while absent)
+    let compact: Vec<Vec<f64>> = inputs
+        .iter()
+        .map(|c| {
+            let mut v = vec![NAN; layout.steps.len()];
+            for (&k, &x) in pos.iter().zip(c.iter()) {
+                v[k] = x;
+            }
+            v
+        })
+        .collect();
     let (bufs, slot, overflow) = execute(ir, &layout, &compact, n, t);
     for (j, &o) in ir.outputs.iter().enumerate() {
         let src = column(ir, o, &compact, &bufs, &slot);
         let dst = &mut out[j * cells..(j + 1) * cells];
-        for (&i, &v) in cell.iter().zip(src) {
-            if i != ABSENT {
-                dst[i] = v;
+        if planted(Bug::LongScatterNextStep) {
+            for (d, &k) in dst.iter_mut().zip(&pos) {
+                *d = src[(k + 1) % src.len()];
             }
+            continue;
+        }
+        for (d, &k) in dst.iter_mut().zip(&pos) {
+            *d = src[k];
         }
     }
     overflow
