@@ -17,6 +17,10 @@
 //!   on a tick where it holds more points than it ever has before.
 //! - Snapshots: `snapshot_len` and `snapshot_into` a big-enough buffer
 //!   allocate nothing (`restore` may), for streams and panels.
+//! - A live portfolio (design 0015, D13) that trades, on the golden panel
+//!   `v9_portfolio`: with its lanes reserved, only a cross-section where an
+//!   instrument lists allocates (that lane's kernel state, the documented
+//!   exception), and snapshots and a restored stream allocate nothing.
 
 // Not in the published crate, so not bound by its `rust-version` (Cargo.toml).
 #![allow(clippy::incompatible_msrv)]
@@ -432,4 +436,86 @@ fn each_kind_is_covered() {
                "rstd", "rmin"] {
         assert!(seen.contains(op), "no generated program uses `{op}`");
     }
+}
+
+/// One cross-section of a panel: the values lane-major, and the presence of each lane.
+type Section = (Vec<f64>, Vec<bool>);
+
+/// The cross-sections of `v9_portfolio.panel-golden` (design 0015's golden
+/// panel), as `(values lane-major, presence)`, a lane added when it first
+/// appears, and the number of lanes.
+fn golden_portfolio_sections() -> (Program, Vec<Section>, usize) {
+    let dir = common::golden_dir();
+    let program = Program::load(dir.join("v9_portfolio.weir-ir")).unwrap();
+    let text = std::fs::read_to_string(dir.join("v9_portfolio.panel-golden")).unwrap();
+    let mut lines = text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty());
+    let head: Vec<usize> = lines.next().unwrap().split_whitespace().skip(1).step_by(2)
+        .map(|v| v.parse().unwrap()).collect();
+    let (lanes, rows, n) = (head[0], head[1], program.inputs().len());
+    let mut values = vec![f64::NAN; rows * lanes * n];
+    let mut presence = vec![false; rows * lanes];
+    for line in lines {
+        let (at, rest) = line.split_once(':').unwrap();
+        let at: Vec<usize> = at.split_whitespace().map(|v| v.parse().unwrap()).collect();
+        let ins = rest.split_once("->").unwrap().0;
+        for (c, v) in ins.split_whitespace().enumerate() {
+            values[(at[0] * lanes + at[1]) * n + c] = f64::from_bits(u64::from_str_radix(v, 16).unwrap());
+        }
+        presence[at[0] * lanes + at[1]] = true;
+    }
+    let mut listed = 0;
+    let sections = (0..rows)
+        .map(|r| {
+            if let Some(l) = (0..lanes).rev().find(|&l| presence[r * lanes + l]) {
+                listed = listed.max(l + 1);
+            }
+            (values[r * lanes * n..(r * lanes + listed) * n].to_vec(), presence[r * lanes..r * lanes + listed].to_vec())
+        })
+        .collect();
+    (program, sections, lanes)
+}
+
+#[test]
+fn a_live_portfolio_allocates_only_when_an_instrument_lists() {
+    let (program, sections, lanes) = golden_portfolio_sections();
+    let k = program.outputs().len();
+    let order = program.output_index("order").unwrap();
+    let mut panel = program.panel_stream();
+    panel.reserve_lanes(lanes);
+    let mut outs: Vec<Vec<f64>> = sections.iter().map(|(_, p)| vec![0.0; p.len() * k]).collect();
+    let (mut listings, mut intents, mut steady) = (0, 0, 0);
+    let mut buf = vec![0u8; 1 << 16];
+    for (r, ((values, presence), out)) in sections.iter().zip(&mut outs).enumerate() {
+        let lists = presence.len() > panel.lanes();
+        let (res, allocs) = allocations(|| {
+            panel.update(values, presence, out).map_err(|e| e.to_string())?;
+            panel.snapshot_into(&mut buf).map(drop).map_err(|e| e.to_string())
+        });
+        res.unwrap();
+        if lists {
+            listings += 1; // the documented exception: the new lane's kernel state
+        } else {
+            assert_eq!(allocs, 0, "row {r}: {allocs} allocations in a cross-section where no instrument lists");
+            steady += 1;
+        }
+        intents += out.chunks(k).filter(|o| o[order] != 0.0 && !o[order].is_nan()).count();
+    }
+    assert!(listings >= 3 && steady > 30 && intents > 20, "{listings} listings, {steady} rows, {intents} intents");
+
+    // restored mid-stream, with its lanes reserved again, it continues without allocating
+    let half = sections.len() / 2;
+    let mut b = program.panel_stream();
+    for (values, presence) in &sections[..half] {
+        b.update(values, presence, &mut vec![0.0; presence.len() * k]).unwrap();
+    }
+    let mut c = PanelStream::restore(&program, &b.snapshot()).unwrap();
+    c.reserve_lanes(lanes);
+    for (r, (values, presence)) in sections.iter().enumerate().skip(half) {
+        let mut out = vec![0.0; presence.len() * k];
+        let lists = presence.len() > c.lanes();
+        let (res, allocs) = allocations(|| c.update(values, presence, &mut out));
+        res.unwrap();
+        assert!(lists || allocs == 0, "row {r}: {allocs} allocations in a restored live portfolio");
+    }
+    assert_eq!(c.snapshot(), panel.snapshot(), "the restored portfolio ends in the same state");
 }

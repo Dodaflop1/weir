@@ -326,7 +326,9 @@ def random_panel(seed: int) -> pd.DataFrame:
     return df
 
 
-def random_portfolio(seed: int):
+def random_portfolio(seed: int, **override):
+    """A random portfolio; ``override`` replaces decorator parameters after the
+    draws (so the rest of the portfolio stays the same)."""
     rng = np.random.default_rng(seed)
     wk = ["top", "z", "const", "rank", "ew"][seed % 5]
     rk = ["always", "flag", "weekday", "up"][int(rng.integers(4))]
@@ -343,6 +345,7 @@ def random_portfolio(seed: int):
                           commission_per_unit=float(rng.choice([0.0, 0.01])),
                           commission_per_order=float(rng.choice([0.0, 0.5]))),
               capital=float(rng.choice([1_000.0, 100_000.0])))
+    kw.update(override)
 
     @portfolio(name=f"random{seed}", **kw)
     def rand_pf(t: Time, open: Price, close: Price, x: Ratio, flag: Bool) -> Weights:
@@ -898,8 +901,7 @@ class Api(unittest.TestCase):
             self.assertIn("weir.engine_rust", pf._programs)
             c = quiet(pf.backtest, df, engine="rust")
             self.assertTrue(same(c.bars.to_numpy(), b.bars.to_numpy()))
-        with self.assertRaises(NotImplementedError):
-            pf.live(universe=["A"])
+        self.assertEqual(type(pf.live(universe=["A"])).__name__, "LivePortfolio")  # phase 4 (test_portfolio_live.py)
         text = pf.saved_ir()  # IR 9 (phase 2)
         self.assertTrue(text.startswith("weir-ir 9\n"))
         self.assertTrue(pf.ir.to_text().startswith("weir-ir 9\n"))

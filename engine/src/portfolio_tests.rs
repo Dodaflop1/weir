@@ -519,6 +519,12 @@ fn a_restored_single_instrument_portfolio_continues_bit_for_bit() {
 }
 
 #[test]
+fn planted_portfolio_missing_from_the_snapshot_is_caught() {
+    // design 0015 §9 phase 4: a restored live portfolio that starts afresh (no cash spent, nothing held or pending)
+    assert_caught(Bug::PortfolioNotSaved, || split_mismatch(0..60).0);
+}
+
+#[test]
 fn a_portfolio_snapshot_with_the_wrong_lane_count_is_refused() {
     let (p, _, _) = random_program(3);
     let d = portfolio_panel(5);

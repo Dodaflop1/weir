@@ -101,6 +101,8 @@ pub(crate) enum Bug {
     RebalanceLaneZero,
     /// The portfolio rebalances on every bar (drifted weights reset to target).
     RebalanceEveryBar,
+    /// A live panel's snapshot leaves the portfolio's state out (and its restore reads none).
+    PortfolioNotSaved,
     // the broker's two exit slots (design 0016, §6)
     /// A bar's second exit is written over slot 1 (the overwrite before 0016).
     SecondExitOverSlot1,
