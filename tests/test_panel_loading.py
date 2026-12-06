@@ -18,7 +18,9 @@ raises the precise error. Checked here:
 """
 
 import datetime as dt
+import copy
 import os
+import subprocess
 import sys
 import unittest
 import warnings
@@ -195,13 +197,97 @@ def outcome(fn):
     return ("ok", value, [str(w.message) for w in caught])
 
 
-def same_frame(a, b) -> bool:
+def show(v) -> str:
+    """A value as a mismatch reports it: a float with its bits in hex, so a one-ulp or NaN-payload difference shows."""
+    if isinstance(v, (float, np.floating)):
+        return f"{float(v)!r} (0x{int(np.float64(v).view(np.uint64)):016x})"
+    return repr(v)
+
+
+def same_value(p, q) -> bool:
+    try:
+        return bool(p == q) or (p != p and q != q)  # NaN / NaT on both sides
+    except (TypeError, ValueError):
+        return False
+
+
+def index_diff(a, b) -> str:
+    if len(a) != len(b):
+        return f"{len(a)} vs {len(b)} rows"
+    for i in range(len(a)):
+        if not a[i:i + 1].equals(b[i:i + 1]):
+            return f"row {i}: {a[i]!r} vs {b[i]!r}"
+    return f"{a.dtype} / {a.names} vs {b.dtype} / {b.names}"
+
+
+def frame_diff(a, b, part="result") -> str | None:
+    """Where ``same_frame`` fails (None if it doesn't): the first differing column and row, and both values."""
     if isinstance(a, pd.Series):
         a, b = a.to_frame(), b.to_frame()
-    if list(a.columns) != list(b.columns) or not a.index.equals(b.index):
-        return False
-    return all(np.array_equal(a[c].to_numpy().view(np.uint64), b[c].to_numpy().view(np.uint64)) for c in a.columns
-               if a[c].dtype == np.float64) and all(a[c].dtype == b[c].dtype for c in a.columns)
+    if list(a.columns) != list(b.columns):
+        return f"{part}: columns differ: {list(a.columns)} vs {list(b.columns)}"
+    if not a.index.equals(b.index):
+        return f"{part}: index differs at {index_diff(a.index, b.index)}"
+    for c in a.columns:
+        if a[c].dtype != b[c].dtype:
+            return f"{part}: column `{c}` is {a[c].dtype} vs {b[c].dtype}"
+        if a[c].dtype == np.float64:
+            rows = np.flatnonzero(a[c].to_numpy().view(np.uint64) != b[c].to_numpy().view(np.uint64))
+            if len(rows):
+                i = int(rows[0])
+                return (f"{part}: column `{c}`, row {i} {a.index[i]!r} ({len(rows)} row(s) differ): "
+                        f"{show(a[c].iat[i])} vs {show(b[c].iat[i])}")
+    return None
+
+
+def same_frame(a, b) -> bool:
+    """The same columns, index, dtypes and float bits."""
+    return frame_diff(a, b) is None
+
+
+def value_diff(part, a, b) -> str | None:
+    """The first differing column and row of two frames of the same shape (None if none differs by value)."""
+    if isinstance(a, pd.Series):
+        a, b = a.to_frame(), b.to_frame()
+    if a.shape != b.shape or list(a.columns) != list(b.columns):
+        return None
+    for j, c in enumerate(a.columns):
+        u, v = a.iloc[:, j].to_numpy(), b.iloc[:, j].to_numpy()
+        for i in range(len(u)):
+            if not same_value(u[i], v[i]):
+                return f"{part}: column `{c}`, row {i} {a.index[i]!r}: {show(u[i])} vs {show(v[i])}"
+    return None
+
+
+def panel_result_diff(a: PanelResult, b: PanelResult) -> str | None:
+    """Where ``same_panel_result`` fails (None if it doesn't): bars, instruments, trades, equity or open trades."""
+    d = frame_diff(a.bars, b.bars, "bars")
+    if d:
+        return d
+    if a.instruments != b.instruments:
+        return f"instruments: {a.instruments} vs {b.instruments}"
+    for part, x, y, check in (("trades", a.trades, b.trades, pd.testing.assert_frame_equal),
+                              ("equity", a.equity, b.equity, pd.testing.assert_series_equal)):
+        try:
+            check(x, y, check_exact=True)
+        except AssertionError as e:
+            return value_diff(part, x, y) or f"{part}: {' '.join(str(e).split())[:400]}"
+    if a.open_trades != b.open_trades:
+        x, y = a.open_trades, b.open_trades
+        if x.keys() != y.keys():
+            return f"open trades: instruments {sorted(map(repr, x.keys() ^ y.keys()))} on one side only"
+        for k in x:
+            if x[k] != y[k]:
+                fields = [f for f in {**x[k], **y[k]} if not same_value(x[k].get(f), y[k].get(f))]
+                if not fields:
+                    return f"open trades: {k!r}: {x[k]} vs {y[k]}"
+                f = fields[0]
+                return f"open trades: {k!r}, `{f}`: {show(x[k].get(f))} vs {show(y[k].get(f))}"
+    return None
+
+
+def same_panel_result(a: PanelResult, b: PanelResult) -> bool:
+    return panel_result_diff(a, b) is None
 
 
 def grid_mismatch(df) -> str | None:
@@ -219,7 +305,8 @@ def grid_mismatch(df) -> str | None:
     return None
 
 
-def run_mismatch(df, fn, compare) -> str | None:
+def run_mismatch(df, fn, diff) -> str | None:
+    """The fast path against the reference path on one frame; ``diff(fast, ref)`` says where results differ."""
     fast = outcome(lambda: fn(df))
     with reference():
         ref = outcome(lambda: fn(df))
@@ -229,48 +316,76 @@ def run_mismatch(df, fn, compare) -> str | None:
         return None if fast == ref else f"errors differ: {fast[2]!r} vs {ref[2]!r}"
     if fast[2] != ref[2]:
         return f"warnings differ: {fast[2]} vs {ref[2]}"
-    return None if compare(fast[1], ref[1]) else "results differ"
+    d = diff(fast[1], ref[1])
+    return None if d is None else f"results differ: {d}"
 
 
-def same_panel_result(a: PanelResult, b: PanelResult) -> bool:
-    if not same_frame(a.bars, b.bars) or a.instruments != b.instruments:
-        return False
-    try:
-        pd.testing.assert_frame_equal(a.trades, b.trades, check_exact=True)
-        pd.testing.assert_series_equal(a.equity, b.equity, check_exact=True)
-    except AssertionError:
-        return False
-    return {k: v for k, v in a.open_trades.items()} == {k: v for k, v in b.open_trades.items()}
+def checks(df, engines) -> list:
+    """``(name, check)`` for one frame; a check returns None, or how the fast and reference paths differ."""
+    out = [("grid", lambda: grid_mismatch(df))]
+    for e in engines:
+        if e not in ENGINES:
+            continue
+        out += [
+            (f"xs/{e}", lambda e=e: run_mismatch(df, lambda d: xs.backtest(d, engine=e), frame_diff)),
+            (f"ts/{e}", lambda e=e: run_mismatch(df, lambda d: with_time_column.backtest(d, engine=e), frame_diff)),
+            (f"strategy/{e}", lambda e=e: run_mismatch(df, lambda d: xs_strategy.backtest(d, engine=e),
+                                                       panel_result_diff)),
+        ]
+    return out
 
 
-def mismatches(seeds, engines=("rust",)) -> list:
+RECHECKS = 3
+
+
+def mismatches(seeds, engines=("rust",), recheck=False) -> list:
+    """``(seed, check, how)`` for every check that fails. With ``recheck``, ``how`` also says whether the
+    mismatch repeats: the same check again ``RECHECKS`` times in this process, and once in a fresh Python
+    process (LUC-73: a mismatch seen once, on one CI runner, and nowhere else)."""
     out = []
     for seed in seeds:
-        df = random_long(seed)
-        checks = [("grid", lambda: grid_mismatch(df))]
-        for e in engines:
-            if e not in ENGINES:
-                continue
-            checks += [
-                (f"xs/{e}", lambda e=e: run_mismatch(df, lambda d: xs.backtest(d, engine=e), same_frame)),
-                (f"ts/{e}", lambda e=e: run_mismatch(df, lambda d: with_time_column.backtest(d, engine=e),
-                                                     same_frame)),
-                (f"strategy/{e}", lambda e=e: run_mismatch(df, lambda d: xs_strategy.backtest(d, engine=e),
-                                                           same_panel_result)),
-            ]
-        for what, check in checks:
+        for what, check in checks(random_long(seed), engines):
             m = check()
             if m:
+                if recheck:
+                    again = sum(check() is not None for _ in range(RECHECKS))
+                    m += (f"; again in this process: {again}/{RECHECKS} differ"
+                          f"; in a fresh process: {fresh_process_check(seed, what)}")
                 out.append((seed, what, m))
     return out
 
 
+def check_one(seed: int, what: str) -> str | None:
+    """Check ``what`` (e.g. ``"strategy/rust"``) on frame ``seed``, as ``mismatches`` does."""
+    for name, check in checks(random_long(seed), ENGINES):
+        if name == what:
+            return check()
+    raise KeyError(f"no check {what!r} (engines: {ENGINES})")
+
+
+def fresh_process_check(seed: int, what: str) -> str:
+    """``check_one`` in a new Python process: "agrees", "differs too: ...", or why it couldn't run."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    code = ("import sys, warnings\nwarnings.simplefilter('ignore')\nsys.path.insert(0, sys.argv[1])\n"
+            "import test_panel_loading as m\nr = m.check_one(int(sys.argv[2]), sys.argv[3])\n"
+            "print('agrees' if r is None else 'differs too: ' + r)\n")
+    try:
+        run = subprocess.run([sys.executable, "-c", code, here, str(seed), what], cwd=here, capture_output=True,
+                             text=True, timeout=600)
+    except subprocess.TimeoutExpired:
+        return "timed out"
+    lines = run.stdout.strip().splitlines()
+    if run.returncode or not lines:
+        return f"could not run (exit {run.returncode}): {run.stderr.strip()[-400:]}"
+    return lines[-1]
+
+
 class FastEqualsReference(unittest.TestCase):
     def test_random_long_frames(self):
-        self.assertEqual(mismatches(range(N_FRAMES)), [])
+        self.assertEqual(mismatches(range(N_FRAMES), recheck=True), [])
 
     def test_python_engine(self):
-        self.assertEqual(mismatches(range(40), engines=("python",)), [])
+        self.assertEqual(mismatches(range(40), engines=("python",), recheck=True), [])
 
     def test_frames_cover_the_cases(self):
         """The generator reaches every kind of frame the fast path must hand to the reference path."""
@@ -365,6 +480,90 @@ class PlantedBugs(unittest.TestCase):
         with mock.patch.object(sys.modules[__name__], "mismatches", order_mismatches):
             caught = self.assert_caught(mock.patch.object(panel, "from_engine", time_major_results))
         self.assertTrue(any(m == "results differ" for _, _, m in caught), caught)
+
+
+def nudged(v: float) -> float:
+    """``v`` one ulp up: the smallest difference a bit-for-bit check must catch."""
+    return float(np.nextafter(v, np.inf))
+
+
+class Diagnostics(unittest.TestCase):
+    """A mismatch says which part of the result differs, where, with both values' bits, and whether it
+    repeats (LUC-73)."""
+
+    def test_a_one_off_difference_is_located_and_does_not_repeat(self):
+        """One engine output nudged one ulp, once: as a flake would. The report names the output, the row
+        and both bit patterns; the check passes when run again, here and in a fresh process."""
+        e = ENGINES[-1]
+        seed = next(s for s in range(50) if grid_mismatch(random_long(s)) is None
+                    and outcome(lambda: xs.backtest(random_long(s), engine=e))[0] == "ok"
+                    and np.isfinite(xs.backtest(random_long(s), engine=e)["z"].to_numpy()).any())
+        real, calls, nudge = panel.from_engine, [], {}
+
+        def nudge_the_first_run(out, cells):
+            res = real(out, cells)
+            calls.append(1)
+            if len(calls) == 1:  # the fast path's xs: the reference path and every recheck get the true bits
+                k = int(np.flatnonzero(np.isfinite(res[0]))[0])
+                nudge.update(row=k, was=res[0, k], now=nudged(res[0, k]))
+                res[0, k] = nudge["now"]
+            return res
+
+        with mock.patch.object(panel, "from_engine", nudge_the_first_run):
+            found = mismatches([seed], engines=(e,), recheck=True)
+        self.assertEqual([(s, w) for s, w, _ in found], [(seed, f"xs/{e}")], found)
+        msg = found[0][2]
+        self.assertIn(f"results differ: result: column `z`, row {nudge['row']} ", msg)
+        self.assertIn(f"{show(nudge['now'])} vs {show(nudge['was'])}", msg)
+        self.assertIn("0x", msg)
+        self.assertIn(f"again in this process: 0/{RECHECKS} differ", msg)
+        self.assertIn("in a fresh process: agrees", msg)
+
+    def test_a_repeating_difference_repeats(self):
+        """The same nudge on every run of the fast path: every recheck in this process differs too."""
+        e = ENGINES[-1]
+        real = panel.from_engine
+
+        def nudge_unless_reference(out, cells):
+            res = real(out, cells)
+            if panel.from_long is not reference_from_long:  # the fast path only
+                res[0] = [nudged(v) if np.isfinite(v) else v for v in res[0]]
+            return res
+
+        with mock.patch.object(panel, "from_engine", nudge_unless_reference), \
+                mock.patch.object(sys.modules[__name__], "fresh_process_check", lambda seed, what: "(skipped)"):
+            found = [m for m in mismatches(range(10), engines=(e,), recheck=True) if m[1] == f"xs/{e}"]
+        self.assertTrue(found)
+        self.assertTrue(all(f"again in this process: {RECHECKS}/{RECHECKS} differ" in m for _, _, m in found), found)
+
+    def test_each_part_of_a_panel_result_is_named(self):
+        """Bars, trades, equity and open trades: each changed alone is found and named, with its bits."""
+        res = next(r for r in (outcome(lambda: xs_strategy.backtest(random_long(s), engine=ENGINES[-1]))
+                               for s in range(300))
+                   if r[0] == "ok" and len(r[1].trades) and r[1].open_trades)[1]
+        self.assertIsNone(panel_result_diff(res, res))
+
+        def changed(**parts):
+            other = copy.copy(res)
+            for k, v in parts.items():
+                setattr(other, k, v)
+            return panel_result_diff(res, other)
+
+        bars = res.bars.copy()
+        bars.iloc[3, bars.columns.get_loc("account_equity")] = nudged(bars["account_equity"].iat[3])
+        self.assertRegex(changed(bars=bars), r"^bars: column `account_equity`, row 3 .*0x[0-9a-f]{16}\) vs ")
+        trades = res.trades.copy()
+        trades.loc[0, "pnl"] = nudged(trades["pnl"].iat[0])
+        self.assertRegex(changed(trades=trades), r"^trades: column `pnl`, row 0 .*0x[0-9a-f]{16}\) vs ")
+        equity = res.equity.copy()
+        k = int(np.flatnonzero(np.isfinite(equity.to_numpy()))[-1])
+        equity.iloc[k] = nudged(equity.iat[k])
+        self.assertRegex(changed(equity=equity), rf"^equity: column `equity`, row {k} .*0x")
+        name = next(iter(res.open_trades))
+        open_trades = {**res.open_trades, name: {**res.open_trades[name],
+                                                 "entry_price": nudged(res.open_trades[name]["entry_price"])}}
+        self.assertRegex(changed(open_trades=open_trades), rf"^open trades: {name!r}, `entry_price`: .*0x")
+        self.assertRegex(changed(instruments=res.instruments[::-1] + ["X"]), r"^instruments: ")
 
 
 if __name__ == "__main__":
