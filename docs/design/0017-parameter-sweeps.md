@@ -62,7 +62,8 @@ sw = weir.sweep(make, btc_15m,
                 keep=20)                    # per-bar equity kept for the top 20 by Sharpe (D16)
 
 sw.table            # one row per setting: key, atr_period, sharpe, sharpe_lo, sharpe_hi, return_pct,
-                    # max_drawdown_pct, trades, win_rate_pct, profit_factor, halves, fingerprint, same_as
+                    # max_drawdown_pct, trades, win_rate_pct, profit_factor, halves, ruined (LUC-69: the bar a
+                    # setting's equity reached zero or below, or None), fingerprint, same_as
 sw.returns          # DataFrame: one row per day, one column per setting
 sw.best()           # the row with the highest Sharpe (ties: the first in the table)
 sw.result(17)       # setting 17 rerun alone: a full Result (bars, trades, equity), the sweep's bits
