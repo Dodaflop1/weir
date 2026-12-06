@@ -124,6 +124,15 @@ class LiveEqualsBacktest(unittest.TestCase):
             self.assertEqual(flags[-1], 1.0)
             self.assertEqual(sum(flags), 1.0)
 
+    def test_the_control_puts_random_entries_on_the_traded_stock_days(self):
+        st = SH.study_backtest(self.cands["5m"], "pattern")
+        runs = SH.control(st, "5m pattern", self.day, 20)
+        self.assertEqual(len(runs), 20)
+        n = len(st["trades"])
+        self.assertTrue(all(r[3] == n for r in runs))                 # as many entries as the day really had
+        self.assertGreater(len({r[1] for r in runs}), 1)              # and they differ from run to run
+        self.assertEqual(runs, SH.control(st, "5m pattern", self.day, 20))   # seeded by the day
+
     def test_a_difference_is_caught(self):
         run_ = SH.live_run(SH.real_clock(self.cands["5m"]), "pattern")
         run_.trades.loc[0, "pnl"] = np.nextafter(run_.trades.loc[0, "pnl"], np.inf)    # one bit

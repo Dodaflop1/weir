@@ -14,8 +14,8 @@ copied) from study.py and pattern.py:
    (5%) over Yahoo's previous close, with a day's range touching $1-$25. The study's filter needs a close in
    the entry window at least 10% over the previous close at $2-$20, so this keeps every stock that can pass it.
    That is ~30 requests instead of the full scan's ~4,600. The screener only knows the latest session, so an
-   earlier day falls back to the full scan (`--full-scan`, about 45 minutes).
-2. **Bars.** 1-minute bars of the day and 5-minute bars of the previous ~5 weeks, pre-market included, per
+   earlier day falls back to the full scan (`--full-scan`, about 40 minutes).
+2. **Bars.** 1-minute bars of the day and 5-minute bars of the last 59 days (as the study), pre-market included, per
    candidate: the 5-minute bars give the previous close and the 10-session relative-volume baseline, exactly as
    in the study (`Sessions`), and the splits Yahoo reports through today undo its split adjustment (`Splits`).
 3. **Stock-days.** `study.stock_days`: the candidates whose price and gain pass on some bar, each one sleeve.
@@ -78,6 +78,7 @@ P = S.P
 from weir.research import stats  # noqa: E402
 
 LEDGER_DIR = os.path.join(HERE, "shadow")
+REFERENCE = os.path.join(LEDGER_DIR, "backtest_R.csv")   # the backtest's trades at COST (--backtest-reference)
 TZ = S.TZ
 
 # --- the frozen strategy (pre-registered: README, "Phase 2") -------------------------------------------------
@@ -91,7 +92,8 @@ COUNT_FROM = None            # the first session that counts: set (as "YYYY-MM-D
                              # pre-registration; until then the ledger fills, and the report marks it as not counted
 QUICK_GAIN = 0.05            # universe: regular-session high at least 5% over Yahoo's previous close ...
 QUICK_PRICE = (1.0, 25.0)    # ... and the day's range touching $1-$25 (the filter: a close 10% up at $2-$20)
-HISTORY_DAYS = 35            # calendar days of 5-minute bars before the day (>= RVOL_DAYS + 1 sessions)
+HISTORY_DAYS = 59            # 5-minute bars from this many days before now, as far back as Yahoo serves them (the
+                             # study's range=60d): a thinly traded stock needs them for RVOL_DAYS sessions with bars
 EMPTY_MAX = 0.25             # more candidates than this without bars: a network failure, not a quiet market
 BOOT = 10_000
 
@@ -328,8 +330,8 @@ class Yahoo:
 
     # --- bars --------------------------------------------------------------------------------------------
     def bars_5m(self, sym, day):
-        """5-minute bars from HISTORY_DAYS before `day` until now (Yahoo keeps 60 days), and the splits through now."""
-        start = max(pd.Timestamp(day, tz=TZ) - pd.Timedelta(days=HISTORY_DAYS), self.now - pd.Timedelta(days=59))
+        """5-minute bars from HISTORY_DAYS before now (Yahoo keeps 60 days) until now, and the splits through now."""
+        start = self.now - pd.Timedelta(days=HISTORY_DAYS)
         return self.F.chart(self.s, sym, "5m", period1=int(start.timestamp()), period2=int(self.now.timestamp()))
 
     def bars_1m(self, sym, day):
@@ -464,6 +466,8 @@ def _same_trades(a: pd.DataFrame, b: pd.DataFrame) -> list:
     """Columns where two trade tables differ (floats bit for bit)."""
     if len(a) != len(b):
         return [f"{len(a)} trades against {len(b)}"]
+    if not len(a):
+        return []
     key = ["instrument", "entry_time"]
     a, b = a.sort_values(key).reset_index(drop=True), b.sort_values(key).reset_index(drop=True)
     bad = []
@@ -510,12 +514,13 @@ def study_backtest(cands: pd.DataFrame, variant: str, costs: str = COST) -> dict
     sc = S.make_scanner(variant).backtest(long[S.INPUTS])
     res = S.backtest(long, variant, costs)
     tr = S.trade_table(res, long)
+    stacked = tr.copy()                 # on the stacked clock, for the control's stop distances
     real = long["real_time"]
     if len(tr):
         for c in ("entry_time", "exit_time"):
             tr[c] = real.reindex(pd.MultiIndex.from_arrays([tr[c], tr["instrument"]])).to_numpy()
             tr[c] = pd.DatetimeIndex(tr[c]).tz_convert("UTC")
-    return {"long": long, "res": res, "setups": int(sc["setup"].fillna(0).sum()), "trades": tr,
+    return {"long": long, "res": res, "setups": int(sc["setup"].fillna(0).sum()), "trades": tr, "stacked": stacked,
             "eligible": sc["eligible"].fillna(0).to_numpy().astype(bool)}
 
 
@@ -525,7 +530,7 @@ def control(study: dict, variant: str, day: dt.date, runs: int, costs: str = COS
     [(run, P&L, sum of R, trades with an R)]."""
     long, res = study["long"], study["res"]
     plan = S.control_plan(res, study["eligible"]) if res is not None else []
-    dists = S.stop_distances(study["trades"], long) if plan else np.zeros(0)
+    dists = S.stop_distances(study["stacked"], long) if plan else np.zeros(0)
     dists = dists[np.isfinite(dists) & (dists > 0)]
     if not plan or not len(dists):
         return [(k, 0.0, 0.0, 0) for k in range(runs)]
@@ -713,7 +718,7 @@ def report(ledger_dir: str = LEDGER_DIR, say=print) -> dict:
     days = _read(p["days"], DAY_COLS)
     led = _read(p["ledger"], LEDGER_COLS)
     ctl = _read(p["control"], CONTROL_COLS)
-    ref = reference_R(os.path.join(ledger_dir, "backtest_R.csv"))
+    ref = reference_R(REFERENCE)
     fp = fingerprint()
     say(f"BULL FLAG SHADOW RUN: the ledger in {_show(ledger_dir)}/ (rules fingerprint now {fp})")
     if not len(days):
@@ -818,11 +823,22 @@ def backtest_reference(out: str, say=print) -> None:
         if tf == "1m":
             first = sorted(set(S.ny(bars.index.get_level_values(0))[2]))[1]
         long, _ = S.eligible_panel(S.stock_days(bars, S.TIMEFRAMES[tf], ses, first_day=first))
+        # a day with far fewer bars than usual is incomplete (Yahoo can cut the first request of its window
+        # short): its missing bars would make flags that never traded, so it is left out
+        per_day = pd.Series(S.ny(bars.index.get_level_values(0))[2]).value_counts()
+        full = lambda d: session(d)[1].tz_convert(TZ).hour == 16    # noqa: E731  not an early close
+        short = sorted(d for d, n in per_day.items()
+                       if n < 0.75 * per_day.median() and (first is None or d >= first) and full(d))
+        if short:
+            day = S.day_of(long.index.get_level_values("instrument").unique())
+            long = long[long.index.get_level_values("instrument").isin(day.index[~day.dt.date.isin(short)])]
+            say(f"   {variant}: left out {len(short)} days with incomplete bars: {', '.join(map(str, short))}")
         tr = S.trade_table(S.backtest(long, sv, COST), long)
         for _, r in tr.iterrows():
             sym, day = r["instrument"].split(" ")
             rows.append((variant, day, sym, r["R"], r["pnl"]))
-        say(f"   {variant}: {len(tr)} backtest trades, avg R {np.nanmean(tr['R']):+.2f} ({COST})")
+        say(f"   {variant}: {len(tr)} backtest trades on {S.day_of(long.index.get_level_values('instrument').unique()).nunique()} "
+            f"days, avg R {np.nanmean(tr['R']):+.2f} (median {np.nanmedian(tr['R']):+.2f}, {COST})")
     pd.DataFrame(rows, columns=["variant", "date", "symbol", "R", "pnl"]).to_csv(out, index=False)
     say(f"   written to {out}")
 
@@ -846,7 +862,7 @@ def main(argv=None) -> int:
         say(fingerprint())
         return 0
     if a.backtest_reference:
-        backtest_reference(os.path.join(a.ledger, "backtest_R.csv"), say)
+        backtest_reference(REFERENCE, say)
         return 0
     if a.report:
         report(a.ledger, say)
