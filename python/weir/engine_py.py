@@ -1044,7 +1044,8 @@ class Tf:
             self.table = get_table(int(tid))
         else:
             self.table = None
-        self.cursor = None     # the table cursor: the first bucket that ends after the last row
+        self.cursor = None     # the table cursor: the first part that ends after the last row looked up,
+        self.cursor_t = NAN    # `cursor_t` (NaN before the first): a snapshot holds `cursor_t`
         self.date = NAN        # the open bucket's trading date (a table's)
         self.started = False
         self.counting = True   # False while in the partial first bucket
@@ -1144,12 +1145,49 @@ class Tf:
         buckets that end at or before ``t`` (a binary search on the first row)."""
         tab = self.table
         cur = tab.locate(t) if self.cursor is None else tab.advance(self.cursor, t)
+        self.cursor_t = t
         if cur is None:
             from .calendars import range_error
             raise range_error("t", None, t, tab)
         self.cursor = cur
         start, end, date, part = tab.bucket(cur)
         return start, end, date, part <= t
+
+    def save(self, w) -> None:
+        """The kernel's state (Rust's ``Tf::save``): the cursor as the last row
+        looked up (the cursor is a function of it), the flags, the open bucket
+        and its accumulators, and the last completed bucket."""
+        w.f64(self.cursor_t)
+        for b in (self.started, self.counting, self.open, self.closed):
+            w.bool(b)
+        for v in (self.start, self.end, self.date):
+            w.f64(v)
+        w.u64(self.n)
+        for v in (self.first, self.last, self.hi, self.lo):
+            w.f64(v)
+        self.acc.save(w)
+        for v in (self.done, self.done_start, self.done_end, self.done_date):
+            w.f64(v)
+
+    def load(self, r) -> None:
+        t = r.f64()
+        if self.table is None:
+            r.check(_isnan(t), "a cursor on a timeframe without a table")
+            self.cursor = None
+        elif _isnan(t):
+            self.cursor = None
+        else:
+            r.check(self.table.contains(t), "a timeframe's cursor outside its calendar table")
+            self.cursor = self.table.locate(t)
+        self.cursor_t = t
+        self.started, self.counting, self.open, self.closed = r.bool(), r.bool(), r.bool(), r.bool()
+        self.start, self.end, self.date = r.f64(), r.f64(), r.f64()
+        n = r.u64()
+        r.check(n <= 1 << 62, "a count beyond any history")
+        self.n = n
+        self.first, self.last, self.hi, self.lo = r.f64(), r.f64(), r.f64(), r.f64()
+        self.acc.load(r)
+        self.done, self.done_start, self.done_end, self.done_date = r.f64(), r.f64(), r.f64(), r.f64()
 
     def _output(self, developing):
         if self.so_far:                           # 6. output
@@ -1215,6 +1253,44 @@ def check_tf_range(ir, columns, presence=None, rows=None, cells=None, key=None) 
             us = us[order]
             labels = np.asarray(cells)[order]
         tab.check(us, ir.inputs[i][0], labels)
+
+
+def tf_checks(ir, columns) -> None:
+    """A backtest's checks on a program with a timeframe, before anything runs
+    (either engine): the `bar=` spacing (§3.6), the calendar range (§3.7), and
+    W0909 for straddling bars."""
+    if ir.timeframes:
+        for i, bar in tf_spacing(ir):
+            check_spacing(columns[i], bar, ir.inputs[i][0])
+        check_tf_range(ir, columns)
+        warn_straddling(ir, columns)
+
+
+def tf_panel_checks(ir, columns, presence, rows=None, present=None) -> None:
+    """`tf_checks` on a panel's (T, N) grids, each lane on its own rows (D8)."""
+    if ir.timeframes:
+        if present is None:
+            present = [np.flatnonzero(presence[:, lane]) for lane in range(presence.shape[1])]
+        for i, bar in tf_spacing(ir):
+            for lane, p in enumerate(present):
+                check_spacing(np.asarray(columns[i])[p, lane], bar, f"{ir.inputs[i][0]}` of lane `{lane}")
+        check_tf_range(ir, columns, presence, rows)
+        warn_straddling(ir, columns, presence, rows)
+
+
+def tf_long_checks(ir, columns, t, lane, N, cells=None, present=None) -> None:
+    """`tf_checks` on a long panel's present cells (LUC-57), each lane on its own cells."""
+    if ir.timeframes:
+        t, lane = np.asarray(t, dtype=np.intp), np.asarray(lane, dtype=np.intp)
+        if present is None:
+            present = lane_cells(lane, N)
+        for i, bar in tf_spacing(ir):
+            for j, p in enumerate(present):
+                check_spacing(np.asarray(columns[i])[p], bar, f"{ir.inputs[i][0]}` of lane `{j}")
+        key = t.astype(np.int64) * max(N, 1) + lane
+        long_rows = np.arange(len(t)) if cells is None else cells
+        check_tf_range(ir, columns, cells=long_rows, key=key)
+        warn_straddling(ir, columns, labels=long_rows, key=key)
 
 
 def spacing_error(name, row, bar, gap) -> ValueError:
@@ -2416,13 +2492,13 @@ def cs_row(op, params, x, by, among, present) -> list:
 
 # --- snapshots (design 0006, D7): which kernel's state follows each node --------
 # The tags of `engine/src/kernels.rs` and `ir.rs` (0 for a node without state).
-TAG_SCAN, TAG_BROKER, TAG_ACCOUNT, TAG_PORTFOLIO = 40, 41, 42, 43
+TAG_SCAN, TAG_BROKER, TAG_ACCOUNT, TAG_PORTFOLIO, TAG_TF = 40, 41, 42, 43, 44
 _TAGS = {
     "lag": 1, "rsum": 2, "rmean": 2, "rvar": 3, "rstd": 3, "rmin": 4, "rmax": 4, "ema": 5, "cumsum": 6,
     "cummax": 7, "cummin": 7, "expmean": 8, "expstd": 8, "ffill": 9, "barssince": 10, "rcount": 11,
     "icumsum": 20, "irsum": 21,
     "trsum": 30, "trmean": 30, "trvar": 31, "trstd": 31, "trmin": 32, "trmax": 32, "tema": 33,
-    "scan": TAG_SCAN, "broker": TAG_BROKER, ACCOUNT: TAG_ACCOUNT, PORTFOLIO: TAG_PORTFOLIO,
+    "scan": TAG_SCAN, "broker": TAG_BROKER, ACCOUNT: TAG_ACCOUNT, PORTFOLIO: TAG_PORTFOLIO, "tf": TAG_TF,
 }
 
 
@@ -2478,8 +2554,9 @@ class _Rows:
         return vals
 
     def save(self, w) -> None:
-        """Every node's state, in order: its tag, then its kernel's (Rust's `save_ops`)."""
-        for node, fn in zip(self.nodes, self.fns):
+        """Every node's state, in order: its tag, then its kernel's (Rust's `save_ops`); a gated node's held
+        outputs follow its kernel's state (design 0018)."""
+        for i, (node, fn) in enumerate(zip(self.nodes, self.fns)):
             tag = node_tag(node.op)
             w.u8(tag)
             if tag == TAG_ACCOUNT:
@@ -2488,6 +2565,8 @@ class _Rows:
                 fn.k.save(w)
             elif tag:
                 _kernel(fn).save(w)
+            if node.gate is not None:
+                w.f64s(self.vals[i:i + node.n_out])
 
     def load(self, r) -> None:
         """Load what ``save`` wrote into these nodes, fresh ones of the same program."""
@@ -2500,6 +2579,8 @@ class _Rows:
                 fn.k.load(r, 1)
             elif tag:
                 _kernel(fn).load(r)
+            if node.gate is not None:
+                self.vals[i:i + node.n_out] = r.f64s(node.n_out)
 
 
 class Scan:
@@ -2571,11 +2652,6 @@ class PyProgram:
     def fingerprint(self) -> int:
         """``Program::fingerprint()`` of the program's text (design 0006, §5.1)."""
         if self._fingerprint is None:
-            if self.text is None and self.ir.timeframes:
-                raise ValueError("snapshots of a signal with a timeframe aren't supported yet: a snapshot names its "
-                                 "program by the fingerprint of its IR text, and timeframes join the IR (with the "
-                                 "Rust engine) in phase 3 of design 0018; restart by replaying history with "
-                                 "`warmup` instead")
             self._fingerprint = _snap.fingerprint(self.text if self.text is not None else self.ir.to_text())
         return self._fingerprint
 
@@ -2584,11 +2660,7 @@ class PyProgram:
         program with ``cs_*`` ops sees one instrument, always present."""
         overflow = _Overflow() if self.ir.counts_overflow else None
         T = len(columns[0]) if columns else 0
-        if self.ir.timeframes:
-            for i, bar in tf_spacing(self.ir):
-                check_spacing(columns[i], bar, self.ir.inputs[i][0])
-            check_tf_range(self.ir, columns)
-            warn_straddling(self.ir, columns)
+        tf_checks(self.ir, columns)
         cols = [[float(v) for v in c] for c in columns]
         row_lanes = [[(0, t)] for t in range(T)] if self.ir.lanes else None
         out = self._run([cols], [T], [None], overflow, row_lanes)[0]
@@ -2613,12 +2685,7 @@ class PyProgram:
         T, N = presence.shape
         overflow = _Overflow() if self.ir.counts_overflow else None
         present = [np.flatnonzero(presence[:, lane]) for lane in range(N)]
-        if self.ir.timeframes:  # each lane's own rows (D8)
-            for i, bar in tf_spacing(self.ir):
-                for lane, p in enumerate(present):
-                    check_spacing(np.asarray(columns[i])[p, lane], bar, f"{self.ir.inputs[i][0]}` of lane `{lane}")
-            check_tf_range(self.ir, columns, presence, rows)
-            warn_straddling(self.ir, columns, presence, rows)
+        tf_panel_checks(self.ir, columns, presence, rows, present)
         lane_cols = [[[float(v) for v in np.asarray(c)[p, lane]] for c in columns] for lane, p in enumerate(present)]
         labels = [None if rows is None else [int(r) for r in np.asarray(rows)[p, lane]]
                   for lane, p in enumerate(present)]
@@ -2649,14 +2716,7 @@ class PyProgram:
         R, N, T = len(t), lanes, rows
         overflow = _Overflow() if self.ir.counts_overflow else None
         present = lane_cells(lane, N)  # each lane's cells, in row (= time) order
-        if self.ir.timeframes:  # each lane's own rows (D8)
-            for i, bar in tf_spacing(self.ir):
-                for j, p in enumerate(present):
-                    check_spacing(np.asarray(columns[i])[p], bar, f"{self.ir.inputs[i][0]}` of lane `{j}")
-            key = t.astype(np.int64) * max(N, 1) + lane
-            long_rows = np.arange(R) if cells is None else cells
-            check_tf_range(self.ir, columns, cells=long_rows, key=key)
-            warn_straddling(self.ir, columns, labels=long_rows, key=key)
+        tf_long_checks(self.ir, columns, t, lane, N, cells, present)
         lane_cols = [[[float(v) for v in np.asarray(c)[p]] for c in columns] for p in present]
         label = np.arange(R) if cells is None else np.asarray(cells)
         labels = [[int(r) for r in label[p]] for p in present]
@@ -3054,6 +3114,8 @@ class PyPanelStream:
                     w.f64(self._held[i][j])
                 elif tag:
                     _kernel(lane.kernels[i]).save(w)
+                if node.gate is not None:
+                    w.f64s(lane.vals[i:i + node.n_out])
         for i in sorted(self._portfolios):
             self._portfolios[i].save(w)
         return w.seal()
@@ -3081,6 +3143,8 @@ class PyPanelStream:
                     lane.kernels[i].load(r, 0)
                 elif tag:
                     _kernel(lane.kernels[i]).load(r)
+                if node.gate is not None:
+                    lane.vals[i:i + node.n_out] = r.f64s(node.n_out)
         for i in sorted(s._portfolios):
             s._portfolios[i].load(r, lanes)
         r.finish()

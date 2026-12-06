@@ -34,7 +34,19 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 import weir  # noqa: E402
 from weir import (Bool, Orders, Price, Ratio, Time, WeirError, WeirWarning, bars_since, cummax, ema, engine_py,  # noqa: E402
                   lag, rolling_max, rolling_mean, rolling_std, scan, signal, strategy, timeframe, where, zscore)
+from weir import compiler, engine_rust  # noqa: E402
 from weir.compiler import Signal  # noqa: E402
+
+HAS_RUST = weir.engine() == "rust"
+ENGINES = ["python", "rust"] if HAS_RUST else ["python"]
+
+
+def python_only(test) -> None:
+    """Run ``test`` on the Python reference engine (for bugs planted there): `engine="auto"` picks Python while
+    the Rust engine reads as unavailable."""
+    p = mock.patch.object(engine_rust, "available", lambda: False)
+    p.start()
+    test.addCleanup(p.stop)
 
 MIN = 60_000_000.0
 H = 60 * MIN
@@ -384,17 +396,16 @@ class HandCases(unittest.TestCase):
             warnings.simplefilter("error")
             daily.backtest(aligned)
 
-    def test_snapshots_are_refused_clearly(self):
+    def test_snapshots_work_since_phase_3(self):
+        # phases 1 and 2 refused them (no IR text, so no fingerprint); design 0018's phase 3 saves them
         us, x = bars(96, 15 * MIN)
-        live = daily.live()
-        live.warmup(t=us, x=x)
-        with self.assertRaisesRegex(ValueError, "snapshots of a signal with a timeframe"):
-            live.state_bytes()
-        self.assertIsNone(daily.program_text())
-        panel = daily.live(universe=["A"])
-        panel.update(pd.Timestamp(int(us[0]), unit="us"), {"A": {"x": 1.0}})
-        with self.assertRaisesRegex(ValueError, "snapshots of a signal with a timeframe"):
-            panel.state_bytes()
+        for engine in ENGINES:
+            live = daily.live(engine=engine)
+            live.warmup(t=us[:50], x=x[:50])
+            again = weir.load_state(daily, live.state_bytes(), engine=engine)
+            self.assertEqual(again.warmup(t=us[50:], x=x[50:]).to_numpy().tobytes(),
+                             live.warmup(t=us[50:], x=x[50:]).to_numpy().tobytes())
+        self.assertTrue(daily.program_text().startswith("weir-ir 12\n"))
 
     def test_spacing_message_names_the_update(self):
         live = daily.live()
@@ -596,17 +607,15 @@ class Diagnostics(unittest.TestCase):
         for code in ("W0211", "W0212", "W0213", "W0503", "W0909"):
             self.assertNotIn("no explanation", weir.explain_error(code))
 
-    def test_rust_and_save_are_refused_until_phase_3(self):
-        with self.assertRaises(WeirError) as e:
-            daily.saved_ir()
-        self.assertEqual(e.exception.codes, ["W0503"])
+    def test_rust_and_save_work_since_phase_3(self):
+        # phases 1 and 2 refused them (W0503, a RuntimeError for engine="rust"); phase 3 saves IR 12
+        self.assertTrue(daily.saved_ir().startswith("weir-ir 12\n"))
+        self.assertTrue(daily.ir.to_text().startswith("weir-ir 12\n"))
         us, x = bars(96, 15 * MIN)
-        with self.assertRaisesRegex(RuntimeError, "phase 3"):
-            daily.backtest(t=us, x=x, engine="rust")
-        with self.assertRaisesRegex(ValueError, "phase 3"):
-            daily.ir.to_text()
-        daily.backtest(t=us, x=x, engine="auto")        # routed to Python
-        daily.backtest(t=us, x=x)
+        outs = [daily.backtest(t=us, x=x, engine=e).to_numpy() for e in ENGINES]
+        self.assertTrue(all(same(o, outs[0]) for o in outs))
+        if HAS_RUST:
+            self.assertIs(compiler._engine("auto", daily.ir), weir.engine_rust)  # routed to Rust
 
     def test_programs_without_timeframes_are_unchanged(self):
         @signal
@@ -824,7 +833,12 @@ def tf_kernel_completed_as_so_far():
 
 
 class PlantedBugs(unittest.TestCase):
+    """Planted in the Python reference engine, so they run there (Rust's own planted bugs are in
+    `engine/src/tests.rs`)."""
     us, x = dataset(*DATASETS[1][:2], DATASETS[1][2])
+
+    def setUp(self):
+        python_only(self)
 
     def assert_caught(self, check, *args):
         with self.assertRaises(AssertionError):

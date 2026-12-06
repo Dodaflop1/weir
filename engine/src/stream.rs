@@ -9,10 +9,10 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
 
 use crate::broker::{self, Broker};
-use crate::cs::cs_one;
-use crate::ir::{one_lane, Ir, Op, Scan};
+use crate::cs::{cs_one, planted, Bug};
+use crate::ir::{one_lane, Gated, Ir, Op, Scan};
 use crate::portfolio::{self, portfolio_row};
-use crate::kernels::{binary, select, unary, Overflow, NAN};
+use crate::kernels::{binary, gate_open, select, unary, Overflow, NAN};
 
 /// One tick of the row schedule over `ops`, shared by `Stream` and scan bodies.
 #[inline]
@@ -27,53 +27,74 @@ pub(crate) fn run_row(ops: &mut [Op], vals: &mut [f64], inputs: &[f64], overflow
 pub(crate) fn run_range(ops: &mut [Op], vals: &mut [f64], inputs: &[f64], overflow: &mut Overflow, row: usize,
                         lo: usize, hi: usize) {
     for i in lo..hi {
-        let y = match &mut ops[i] {
-            Op::Input(c) => inputs[*c],
-            Op::Const(c) => *c,
-            Op::Un(u, a) => unary(*u, vals[*a]),
-            Op::Bin(b, x, y) => binary(*b, vals[*x], vals[*y]),
-            Op::Where(c, x, y) => select(vals[*c], vals[*x], vals[*y]),
-            Op::St(k, a) => k.step(vals[*a]),
-            Op::Fixed(k, a, b) => k.step(vals[*a], b.map_or(NAN, |i| vals[i]), overflow, row),
-            Op::Tw(k, a, t) => k.step(vals[*a], vals[*t]),
-            Op::Scan(sc) => {
-                let sc: &mut Scan = sc;
-                for (m, &c) in sc.caps.iter().enumerate() {
-                    sc.buf[sc.k + m] = vals[c];
-                }
-                sc.tick(overflow, row);
-                vals[i + 1..i + sc.k].copy_from_slice(&sc.out[1..]);
-                sc.out[0]
-            }
-            Op::Broker(b) => {
-                let b: &mut Broker = b;
-                let mut args = [0.0f64; broker::N_ARGS];
-                for (r, &c) in args.iter_mut().zip(&b.args) {
-                    *r = vals[c];
-                }
-                b.step_with_overflow(&args, overflow, row);
-                let k = b.n_out();
-                vals[i + 1..i + k].copy_from_slice(&b.out[1..k]);
-                b.out[0]
-            }
-            Op::Portfolio(p) => {
-                // one instrument: a lane of one, always present (`one_lane` gave it its lane)
-                let mut args = [0.0f64; portfolio::N_ARGS];
-                for (r, &c) in args.iter_mut().zip(&p.args) {
-                    *r = vals[c];
-                }
-                let mut out = [NAN; portfolio::N_OUT];
-                portfolio_row(p, &[true], &args, &mut out, overflow, row);
-                vals[i + 1..i + portfolio::N_OUT].copy_from_slice(&out[1..]);
-                out[0]
-            }
-            Op::Slot(_) => vals[i],
-            Op::Cs(c) => {
-                let (x, by, among) = (vals[c.x], c.by.map(|b| vals[b]), c.among.map(|a| vals[a]));
-                cs_one(c, x, by, among)
-            }
-        };
+        let y = step_op(&mut ops[i], i, vals, inputs, overflow, row);
         vals[i] = y;
+    }
+}
+
+/// One tick of node `i`: its first output (a multi-output node also writes
+/// its other outputs to `vals[i + 1..]`).
+#[inline(always)]
+fn step_op(op: &mut Op, i: usize, vals: &mut [f64], inputs: &[f64], overflow: &mut Overflow, row: usize) -> f64 {
+    match op {
+        Op::Input(c) => inputs[*c],
+        Op::Const(c) => *c,
+        Op::Un(u, a) => unary(*u, vals[*a]),
+        Op::Bin(b, x, y) => binary(*b, vals[*x], vals[*y]),
+        Op::Where(c, x, y) => select(vals[*c], vals[*x], vals[*y]),
+        Op::St(k, a) => k.step(vals[*a]),
+        Op::Fixed(k, a, b) => k.step(vals[*a], b.map_or(NAN, |i| vals[i]), overflow, row),
+        Op::Tw(k, a, t) => k.step(vals[*a], vals[*t]),
+        Op::Tf(k, x, t) => k.step(vals[*x], vals[*t]),
+        Op::Gated(g) => {
+            // a node on a higher timeframe (design 0018, D7): it steps where its gate is true and holds otherwise
+            let g: &mut Gated = g;
+            let k = g.held.len();
+            if gate_open(vals[g.gate]) || planted(Bug::GateStepsOnFalse) {
+                let y = step_op(&mut g.op, i, vals, inputs, overflow, row);
+                g.held[0] = y;
+                g.held[1..].copy_from_slice(&vals[i + 1..i + k]);
+            } else {
+                vals[i + 1..i + k].copy_from_slice(&g.held[1..]);
+            }
+            g.held[0]
+        }
+        Op::Scan(sc) => {
+            let sc: &mut Scan = sc;
+            for (m, &c) in sc.caps.iter().enumerate() {
+                sc.buf[sc.k + m] = vals[c];
+            }
+            sc.tick(overflow, row);
+            vals[i + 1..i + sc.k].copy_from_slice(&sc.out[1..]);
+            sc.out[0]
+        }
+        Op::Broker(b) => {
+            let b: &mut Broker = b;
+            let mut args = [0.0f64; broker::N_ARGS];
+            for (r, &c) in args.iter_mut().zip(&b.args) {
+                *r = vals[c];
+            }
+            b.step_with_overflow(&args, overflow, row);
+            let k = b.n_out();
+            vals[i + 1..i + k].copy_from_slice(&b.out[1..k]);
+            b.out[0]
+        }
+        Op::Portfolio(p) => {
+            // one instrument: a lane of one, always present (`one_lane` gave it its lane)
+            let mut args = [0.0f64; portfolio::N_ARGS];
+            for (r, &c) in args.iter_mut().zip(&p.args) {
+                *r = vals[c];
+            }
+            let mut out = [NAN; portfolio::N_OUT];
+            portfolio_row(p, &[true], &args, &mut out, overflow, row);
+            vals[i + 1..i + portfolio::N_OUT].copy_from_slice(&out[1..]);
+            out[0]
+        }
+        Op::Slot(_) => vals[i],
+        Op::Cs(c) => {
+            let (x, by, among) = (vals[c.x], c.by.map(|b| vals[b]), c.among.map(|a| vals[a]));
+            cs_one(c, x, by, among)
+        }
     }
 }
 

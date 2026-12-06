@@ -507,7 +507,7 @@ class Table:
         index in the piece of the bucket each belongs to."""
         return self._piece(k)[3:]
 
-    def _piece(self, k: int):
+    def _piece(self, k: int, cache: bool = True):
         p = self._pieces.get(k)
         if p is None:
             if self.first_year <= k <= self.last_year:
@@ -530,7 +530,8 @@ class Table:
                 raise CalendarError(f"calendar {self.calendar.name!r}: inconsistent sessions near "
                                     f"{_iso(ps[np.argmin(ok)]) if len(ps) else '?'}")
             p = tuple(a.astype(np.float64) for a in rows[:5]) + (rows[5],)
-            self._pieces[k] = p
+            if cache:
+                self._pieces[k] = p
         return p
 
     def _build(self, k: int):
@@ -720,6 +721,209 @@ class Table:
         lo, hi = self.bounds()
         return lo <= t < hi
 
+    # -- the IR's encoding (design 0018, §5.2 and §13) ---------------------------------
+    def encoding(self) -> "Encoding":
+        """The whole table, over the calendar's stated range, compressed
+        losslessly into runs of evenly spaced buckets (and repeated groups of
+        runs): see :class:`Encoding`. Deterministic, and cached."""
+        enc = getattr(self, "_encoding", None)
+        if enc is None:
+            enc = self._encoding = encode(self)
+        return enc
+
+
+class Encoding:
+    """A table as the IR writes it (design 0018, §5.2): ``shapes``, then
+    ``entries``.
+
+    * A **shape** is a bucket's parts relative to its start, ``((off, len),
+      ...)``: sorted, non-overlapping, the first at 0; the bucket's length is
+      the last part's end. Shapes are numbered in order of first use.
+    * A **run** ``(n, start, step, date, dstep, shape)`` is ``n`` buckets of
+      one shape: bucket ``k`` starts at ``start + k * step`` and has the date
+      ``date + k * dstep`` (``step`` and ``dstep`` are 0 when ``n`` is 1).
+    * A **group** ``(count, period, dperiod, runs)`` repeats a block of runs
+      ``count`` times, repetition ``r`` shifted by ``r * period`` µs and
+      ``r * dperiod`` days.
+
+    The entries, in order, are either a run or a group. The encoder is
+    greedy and deterministic: maximal runs from the left, then at each run
+    the group (block of up to ``GROUP_MAX`` runs) that saves the most lines,
+    the shortest block on a tie, or the run alone when no group saves a line.
+    Decoding (:func:`decode`) gives :meth:`Table.arrays` and
+    :meth:`Table.part_arrays` back bit for bit."""
+
+    __slots__ = ("shapes", "entries", "buckets")
+
+    def __init__(self, shapes, entries, buckets):
+        self.shapes, self.entries, self.buckets = shapes, entries, buckets
+
+    def lines(self, local_id: int) -> list:
+        """The IR lines: ``calendar <id> <shapes> <entries>``, the shape lines,
+        then each entry (a group line is followed by its runs' lines)."""
+        out = [f"calendar {local_id} {len(self.shapes)} {len(self.entries)}"]
+        for sh in self.shapes:
+            out.append(" ".join(["shape", str(len(sh)), *(f"{o} {n}" for o, n in sh)]))
+        for ent in self.entries:
+            if ent[0] == "run":
+                out.append("run " + " ".join(map(str, ent[1])))
+            else:
+                count, period, dperiod, runs = ent[1]
+                out.append(f"group {count} {period} {dperiod} {len(runs)}")
+                out.extend("run " + " ".join(map(str, r)) for r in runs)
+        return out
+
+
+GROUP_MAX = 64  # the longest block of runs a group repeats
+
+
+def _shape_ids(s, e, ps, pe, pb, shapes: dict) -> np.ndarray:
+    """Each bucket's shape id, interning new shapes in order of first use."""
+    n = len(s)
+    if len(ps) == n and np.array_equal(ps, s) and np.array_equal(pe, e):    # each bucket is its own single part
+        lens = e - s
+        uniq, first, inv = np.unique(lens, return_index=True, return_inverse=True)
+        ids = np.empty(len(uniq), np.int64)
+        for j in np.argsort(first, kind="stable"):
+            ids[j] = shapes.setdefault(((0, int(uniq[j])),), len(shapes))
+        return ids[inv]
+    out = np.empty(n, np.int64)
+    bounds = np.searchsorted(pb, np.arange(n + 1), side="left")
+    for j in range(n):
+        a, b = bounds[j], bounds[j + 1]
+        sh = tuple((int(x) - int(s[j]), int(y) - int(x)) for x, y in zip(ps[a:b], pe[a:b]))
+        if not sh or sh[0][0] != 0 or sh[-1][0] + sh[-1][1] != int(e[j]) - int(s[j]):
+            raise CalendarError(f"calendar table {s[j]}: a bucket must run from its first part's start to its "
+                                "last part's end")
+        out[j] = shapes.setdefault(sh, len(shapes))
+    return out
+
+
+def _runs(s, d, sid, final: bool, out: list) -> int:
+    """Append the maximal runs of buckets ``(s, d, sid)`` to ``out``, from the
+    left; returns where the last, still open run starts (``len(s)`` if
+    ``final``): its buckets are carried into the next chunk."""
+    N = len(s)
+    if N == 0:
+        return 0
+    ds, dd = np.diff(s), np.diff(d)
+    same = sid[1:] == sid[:-1]
+    stretch = np.zeros(max(N - 1, 0), np.int64)
+    if N > 1:
+        change = np.r_[True, (ds[1:] != ds[:-1]) | (dd[1:] != dd[:-1]) | (same[1:] != same[:-1])]
+        starts = np.flatnonzero(change)
+        ends = np.r_[starts[1:], N - 1]
+        seg = np.cumsum(change) - 1
+        stretch = np.where(same, ends[seg] - np.arange(N - 1), 0)
+    i = 0
+    while i < N:
+        n = 1 + int(stretch[i]) if i < N - 1 else 1
+        if i + n == N and not final:
+            return i
+        if n == 1:
+            out.append((1, int(s[i]), 0, int(d[i]), 0, int(sid[i])))
+        else:
+            out.append((n, int(s[i]), int(ds[i]), int(d[i]), int(dd[i]), int(sid[i])))
+        i += n
+    return N
+
+
+def _groups(runs: list) -> list:
+    """The entries: runs, and groups of repeated blocks of runs (see `Encoding`)."""
+    M = len(runs)
+    if M == 0:
+        return []
+    keys: dict = {}
+    key = np.array([keys.setdefault((r[0], r[2], r[4], r[5]), len(keys)) for r in runs], np.int64)
+    st = np.array([r[1] for r in runs], np.int64)
+    dt = np.array([r[3] for r in runs], np.int64)
+    stretch = {}  # L -> for each run i, how many runs from i repeat the run L before them, by one shift
+    for L in range(1, min(GROUP_MAX, M // 2) + 1):
+        ok = key[L:] == key[:-L]
+        P, D = st[L:] - st[:-L], dt[L:] - dt[:-L]
+        m = len(ok)
+        change = np.r_[True, (P[1:] != P[:-1]) | (D[1:] != D[:-1]) | (ok[1:] != ok[:-1])]
+        starts = np.flatnonzero(change)
+        ends = np.r_[starts[1:], m]
+        seg = np.cumsum(change) - 1
+        stretch[L] = (np.where(ok, ends[seg] - np.arange(m), 0), P, D)
+    out = []
+    i = 0
+    while i < M:
+        best = None  # (saved lines, -L, L, count)
+        for L in range(1, min(GROUP_MAX, (M - i) // 2) + 1):
+            s_l, _, _ = stretch[L]
+            c = 1 + int(s_l[i]) // L if i < len(s_l) else 1
+            saved = c * L - (1 + L)
+            if c >= 2 and saved > 0 and (best is None or saved > best[0]):
+                best = (saved, L, c)
+        if best is None:
+            out.append(("run", runs[i]))
+            i += 1
+            continue
+        _, L, c = best
+        _, P, D = stretch[L]
+        out.append(("group", (c, int(P[i]), int(D[i]), runs[i:i + L])))
+        i += c * L
+    return out
+
+
+def encode(table: Table) -> Encoding:
+    """The table over its whole range as an :class:`Encoding`. Pieces are
+    built a year at a time and not kept (a one-minute ``"FX"`` table is about
+    49 million buckets); the run still open at the end of a piece carries into
+    the next, so the runs are the same as from one pass over the whole table."""
+    table.bounds()                                  # raises for a table with no buckets
+    shapes: dict = {}
+    runs: list = []
+    carry = (np.zeros(0, np.int64),) * 3
+    count = 0
+    for k in range(table.first_year, table.last_year + 1):
+        s, e, d, ps, pe, pb = table._piece(k, cache=False)
+        s, e, d, ps, pe = (a.astype(np.int64) for a in (s, e, d, ps, pe))
+        count += len(s)
+        sid = _shape_ids(s, e, ps, pe, pb, shapes)
+        cs, cd, cid = (np.concatenate([c, x]) for c, x in zip(carry, (s, d, sid)))
+        at = _runs(cs, cd, cid, k == table.last_year, runs)
+        carry = (cs[at:], cd[at:], cid[at:])
+    if len(carry[0]):
+        _runs(*carry, True, runs)
+    order = sorted(shapes, key=shapes.get)
+    return Encoding(order, _groups(runs), count)
+
+
+def decode(enc: Encoding):
+    """``(starts, ends, dates, part starts, part ends, part bucket)`` of an
+    encoding, as int64 arrays: the inverse of :func:`encode` (for tests)."""
+    bs, bd, bsh = [], [], []
+    for kind, ent in enc.entries:
+        if kind == "run":
+            reps, period, dperiod, block = 1, 0, 0, [ent]
+        else:
+            reps, period, dperiod, block = ent
+        for r in range(reps):
+            for n, start, step, date, dstep, sh in block:
+                k = np.arange(n, dtype=np.int64)
+                bs.append(start + r * period + k * step)
+                bd.append(date + r * dperiod + k * dstep)
+                bsh.append(np.full(n, sh, np.int64))
+    s = np.concatenate(bs) if bs else np.zeros(0, np.int64)
+    d = np.concatenate(bd) if bd else np.zeros(0, np.int64)
+    sh = np.concatenate(bsh) if bsh else np.zeros(0, np.int64)
+    lens = np.array([o + n for o, n in (shp[-1] for shp in enc.shapes)], np.int64)
+    e = s + lens[sh]
+    width = np.array([len(shp) for shp in enc.shapes], np.int64)
+    first = np.r_[0, np.cumsum(width)[:-1]]
+    po_all = np.array([o for shp in enc.shapes for o, _ in shp], np.int64)
+    pl_all = np.array([n for shp in enc.shapes for _, n in shp], np.int64)
+    nparts = width[sh]
+    pb = np.repeat(np.arange(len(s), dtype=np.int64), nparts)
+    within = np.arange(len(pb), dtype=np.int64) - np.repeat(np.cumsum(nparts) - nparts, nparts)
+    j = first[sh][pb] + within
+    po, pl = po_all[j], pl_all[j]
+    ps = s[pb] + po
+    return s, e, d, ps, ps + pl, pb
+
 
 def session_parts(o, c, b0, b1) -> list:
     """A session's in-session stretches: its open to its close, less its break."""
@@ -847,6 +1051,7 @@ def clear_cache() -> None:
     for t in _TABLES:
         t._pieces.clear()
         t._bounds = None
+        t._encoding = None
 
 
 def table(spec, calendar="24/7", *, tz="UTC", hours="regular") -> Table:

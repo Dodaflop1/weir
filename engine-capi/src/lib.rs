@@ -68,17 +68,17 @@ pub struct WeirTickError {
     /// wrong length, 7: a panel stream call gave fewer lanes than it has, 8:
     /// a lane's timestamp went backwards, 9: a lane's timestamp is NaN.
     pub kind: u32,
-    /// The input concerned (kinds 3 to 5).
+    /// The input concerned (kinds 3 to 5, 8 to 11).
     pub input: usize,
-    /// The row of history, or -1 for a single tick (kinds 4 and 5).
+    /// The row of history, or -1 for a single tick (kinds 4, 5, 8 to 11).
     pub row: i64,
     /// The expected count and the count given (kinds 1 to 3).
     pub expected: usize,
     pub got_count: usize,
-    /// The previous timestamp and the rejected one (kinds 4 and 8).
+    /// The previous timestamp and the rejected one (kinds 4, 8 and 11; kind 10: the rejected one).
     pub last: f64,
     pub got: f64,
-    /// The lane concerned (kinds 8 and 9), or -1.
+    /// The lane concerned (kinds 8 and 9; 10 and 11 in a panel), or -1.
     pub lane: i64,
 }
 
@@ -103,6 +103,13 @@ impl WeirTickError {
             }
             TickError::LaneTimeIsNan { input, lane, row: r } => {
                 (d.kind, d.input, d.lane, d.row) = (9, *input, *lane as i64, row(r))
+            }
+            TickError::CalendarRange { input, lane, row: r, got, .. } => {
+                (d.kind, d.input, d.lane, d.row, d.got) = (10, *input, lane.map_or(-1, |l| l as i64), row(r), *got)
+            }
+            TickError::TooClose { input, lane, row: r, last, got, .. } => {
+                (d.kind, d.input, d.lane, d.row, d.last, d.got) =
+                    (11, *input, lane.map_or(-1, |l| l as i64), row(r), *last, *got)
             }
             _ => d.kind = u32::MAX,
         }

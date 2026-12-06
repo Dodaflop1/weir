@@ -45,6 +45,23 @@ class _SnapshotError(ctypes.Structure):
 
 
 _TIME_WENT_BACK, _TIME_IS_NAN = 4, 5
+_CALENDAR_RANGE, _TOO_CLOSE = 10, 11  # design 0018: a timeframe's calendar range and `bar=` spacing
+
+
+def _tf_error(ir, detail, row):
+    """The Python engine's exception for a timeframe check the Rust engine
+    failed (`TickError::CalendarRange` / `TooClose`), or None."""
+    from .engine_py import spacing_error, tf_spacing, tf_tables
+    name = ir.inputs[detail.input][0]
+    if detail.kind == _TOO_CLOSE:
+        bar = dict(tf_spacing(ir)).get(detail.input, 0.0)
+        return spacing_error(name, row, bar, detail.got - detail.last)
+    if detail.kind == _CALENDAR_RANGE:
+        from .calendars import range_error
+        for i, tab in tf_tables(ir):
+            if i == detail.input and not tab.contains(detail.got):
+                return range_error(name, row, detail.got, tab)
+    return None
 _bptr = ctypes.POINTER(ctypes.c_uint8)
 
 
@@ -136,6 +153,11 @@ def _load():
     return lib
 
 
+def _tf():
+    from . import engine_py
+    return engine_py
+
+
 def available() -> bool:
     return _load() is not None
 
@@ -202,6 +224,7 @@ class RustProgram:
 
     def batch(self, columns) -> np.ndarray:
         """Column schedule; returns (n_outputs, T)."""
+        _tf().tf_checks(self.ir, columns)  # a timeframe's checks, with the Python engine's messages
         cols, ptrs = _col_ptrs(columns)
         T = len(cols[0]) if cols else 0
         out = np.empty((self.n_out, T), dtype=np.float64)
@@ -225,6 +248,7 @@ class RustProgram:
         overflow warning. Returns (n_outputs, T, N)."""
         presence = np.asarray(presence, dtype=bool)
         T, N = presence.shape
+        _tf().tf_panel_checks(self.ir, columns, presence, rows)
         # the engine takes lane-major arrays: lane l's rows are contiguous
         cols, ptrs = _col_ptrs([np.asarray(c, dtype=np.float64).T for c in columns])
         mask = np.ascontiguousarray(presence.T, dtype=np.uint8)
@@ -249,6 +273,7 @@ class RustProgram:
         overflow warning. Returns (n_outputs, R), the bits ``batch_panel``
         gives those cells, in memory proportional to R."""
         R = len(t)
+        _tf().tf_long_checks(self.ir, columns, t, lane, lanes, cells)
         cols, ptrs = _col_ptrs(columns)
         row_ix = np.ascontiguousarray(t, dtype=np.uintp)
         lane_ix = np.ascontiguousarray(lane, dtype=np.uintp)
@@ -325,6 +350,9 @@ class RustStream:
             return clock.time_error(names[detail.input], row, detail.last, detail.got)
         if detail.kind == _TIME_IS_NAN:
             return clock.time_nan_error(names[detail.input], row)
+        err = _tf_error(self._program.ir, detail, row)
+        if err is not None:
+            return err
         return ValueError(f"engine rejected the call while {what}: {msg.value.decode()}")
 
     @property
@@ -407,6 +435,7 @@ class RustPanelStream:
             detail = _TickError()
             msg = ctypes.create_string_buffer(512)
             if self._lib.weir_panel_stream_last_error(self._h, ctypes.byref(detail), msg, len(msg)):
-                raise ValueError(f"engine rejected the cross-section: {msg.value.decode()}")
+                err = _tf_error(self._program.ir, detail, None)
+                raise ValueError(f"engine rejected the cross-section: {err if err is not None else msg.value.decode()}")
             raise RuntimeError("engine error while updating a panel")
         return out

@@ -45,7 +45,7 @@ from weir.calendars import CalendarError  # noqa: E402
 from weir.compiler import Signal  # noqa: E402
 
 from test_time import ZONES, transitions  # noqa: E402
-from test_timeframes import (HOW, check_batch_equals_live, check_causality, check_prefixes, close_enough,  # noqa: E402
+from test_timeframes import (ENGINES, HOW, python_only, check_batch_equals_live, check_causality, check_prefixes, close_enough,  # noqa: E402
                              codes, join, random_program, same)
 
 try:
@@ -744,16 +744,9 @@ class FX(unittest.TestCase):
 
 
 # --- everywhere -----------------------------------------------------------------------------------
-def kernel_state(live) -> str:
-    """Every value and kernel state of a live signal's Python stream, to compare before and after."""
-    stream = live._stream
-    rows = stream.rows
-    parts = [repr(rows.vals), repr(stream._last), repr(stream.ticks)]
-    for fn in rows.fns:
-        k = getattr(fn, "__self__", None)
-        if k is not None and hasattr(k, "__dict__"):
-            parts.append(repr(sorted((n, repr(v)) for n, v in vars(k).items() if n != "table")))
-    return "\n".join(parts)
+def kernel_state(live) -> bytes:
+    """Every kernel's state of a live signal, to compare before and after: its snapshot (either engine)."""
+    return live.state_bytes()
 
 
 class Everywhere(unittest.TestCase):
@@ -848,16 +841,15 @@ class Everywhere(unittest.TestCase):
             with self.subTest(spec=spec, kw=kw):
                 self.assertEqual(codes(bad(kw, spec)), [])
 
-    def test_rust_and_save_are_still_refused(self):
+    def test_rust_and_save_work_since_phase_3(self):
+        # phase 2 refused them (W0503); phase 3 saves the calendar over its whole range in IR 12
         sig = per_calendar("1D", "30min", calendar=NYSE_2024)
-        with self.assertRaises(WeirError) as e:
-            sig.saved_ir()
-        self.assertEqual(e.exception.codes, ["W0503"])
-        self.assertIsNone(sig.program_text())
+        text = sig.saved_ir()
+        self.assertTrue(text.startswith("weir-ir 12\n") and "\ncalendar 0 " in text)
+        self.assertEqual(sig.program_text(), text)
         t = grid("2024-11-25 09:30", "2024-11-25 16:00", "30min", NY)
-        with self.assertRaisesRegex(RuntimeError, "phase 3"):
-            sig.backtest(t=t, x=np.ones(len(t)), engine="rust")
-        sig.backtest(t=t, x=np.ones(len(t)), engine="auto")
+        outs = [sig.backtest(t=t, x=np.arange(len(t), dtype=float), engine=e).to_numpy() for e in ENGINES]
+        self.assertTrue(all(np.array_equal(o, outs[0], equal_nan=True) for o in outs))
 
 
 # --- the oracles on random calendars -------------------------------------------------------------
@@ -1145,6 +1137,12 @@ class Guarantees(unittest.TestCase):
 
 # --- planted bugs (§6), each caught by the test meant to catch it ---------------------------------
 class PlantedBugs(unittest.TestCase):
+    """Planted in ``calendars.py`` and checked on the Python reference engine (a saved table is the same
+    table, so Rust would see the same bug: see `test_timeframes_rust`)."""
+
+    def setUp(self):
+        python_only(self)
+
     def assert_caught(self, check, *args):
         with self.assertRaises(AssertionError):
             check(*args)
