@@ -14,8 +14,12 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+# Pull requests share a group per branch, so a new push cancels the outdated run.
+# Every other run (pushes to main, tags) gets its own group: otherwise a third
+# merge in quick succession replaces the pending run of the second, which ends
+# as "cancelled" and turns the README badge red.
 concurrency:
-  group: wheels-${{ github.ref }}
+  group: wheels-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
