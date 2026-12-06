@@ -246,6 +246,18 @@ int weir_panel_batch(const WeirProgram *p, const double *const *cols, size_t n_c
                      size_t lanes, size_t rows, double *out, char *err, size_t err_len,
                      WeirPanelOverflow *overflow);
 
+/* The same backtest from the present cells only, with memory proportional to
+ * the cells, not lanes * rows (for sparse panels). Cell i is at grid row
+ * row[i] of lane lane[i], timestamp-major: row never decreases, and within a
+ * row each lane appears at most once, in any order. Input c of cell i is
+ * cols[c][i]; output j of cell i goes to out[j * cells + i], the bits
+ * weir_panel_batch writes to that cell. `overflow` (may be NULL) names a grid
+ * row and lane, as for weir_panel_batch. Returns WEIR_OK, WEIR_REJECTED with
+ * a message in `err`, or WEIR_PANIC. */
+int weir_panel_batch_long(const WeirProgram *p, const double *const *cols, size_t n_cols, const size_t *row,
+                          const size_t *lane, size_t cells, size_t lanes, size_t rows, double *out, char *err,
+                          size_t err_len, WeirPanelOverflow *overflow);
+
 /* A new live panel (no lanes yet), freed with weir_panel_stream_free; NULL if
  * `p` is NULL. */
 WeirPanelStream *weir_panel_stream_new(const WeirProgram *p);

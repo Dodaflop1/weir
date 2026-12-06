@@ -684,8 +684,8 @@ def delisting_wins(delist: Expr, rule: Expr) -> Expr:
 def delist_flags(g) -> np.ndarray:
     """(R,) 1.0 on each instrument's last row when it comes before the
     panel's last timestamp (the instrument delisted there), else 0.0."""
-    T = g.presence.shape[0]
-    last = T - 1 - np.argmax(g.presence[::-1], axis=0) if T else np.zeros(0, dtype=np.int64)
+    T = g.shape[0]
+    last = g.last
     flags = np.zeros(len(g.t))
     if len(g.t):
         flags[(g.t == last[g.lane]) & (last[g.lane] < T - 1)] = 1.0
@@ -740,15 +740,13 @@ class PanelResult:
         self.sleeve = strategy.sleeve
         self.instruments = list(g.lanes)
         self.bars = bars
-        T = g.presence.shape[0]
-        first = np.argmax(g.presence, axis=1)  # a present lane of each grid row (every row has one)
-        r = g.rows[np.arange(T), first] if T else np.zeros(0, dtype=np.int64)
+        r = g.first_rows  # the long row of each grid row's lowest present lane (every row has one)
         # a pandas Index is kept as one: np.asarray of a tz-aware DatetimeIndex builds a Timestamp per row
         level0 = long.level0 if isinstance(long.level0, pd.Index) else np.asarray(long.level0)
         times = pd.Index(level0[r], name=getattr(long.index, "names", [None])[0])
         self.equity = pd.Series(bars["account_equity"].to_numpy()[r], index=times, name="equity")
         self.cash = pd.Series(bars["account_cash"].to_numpy()[r], index=times, name="cash")
-        self._rows = {name: g.rows[g.presence[:, j], j] for j, name in enumerate(g.lanes)}
+        self._rows = {name: g.lane_rows(j) for j, name in enumerate(g.lanes)}  # each one's long rows, in time order
         self._times = level0
         self._cache: dict = {}
         frames, self.open_trades = [], {}

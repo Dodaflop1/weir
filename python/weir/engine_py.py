@@ -1166,12 +1166,15 @@ def check_spacing(us, bar, name, after=None) -> None:
             raise spacing_error(name, int(bad[0]) + 1, bar, gaps[bad[0]])
 
 
-def warn_straddling(ir, columns, presence=None, rows=None) -> None:
+def warn_straddling(ir, columns, presence=None, rows=None, labels=None, key=None) -> None:
     """W0909 (runtime, once): a base bar that straddles a bucket boundary,
     ``t < end < t + bar`` (bars not aligned with the buckets). It belongs to
     the bucket of its start and closes it (design 0018, §3.1). For a panel,
     ``columns`` are (T, N) grids and only the ``presence`` cells are rows;
-    ``rows`` (T, N), if given, labels them as the long frame's rows."""
+    ``rows`` (T, N), if given, labels them as the long frame's rows. For a
+    long panel, ``columns`` are (R,) cells, ``labels`` (R,) their long rows
+    and ``key`` (R,) their grid order (row, then lane): the first straddling
+    cell in that order is reported, as on the grid."""
     seen = set()
     for n in ir.nodes:
         if n.op != "tf":
@@ -1182,19 +1185,21 @@ def warn_straddling(ir, columns, presence=None, rows=None) -> None:
             continue
         seen.add((i, period, origin, bar))
         us = np.asarray(columns[i], dtype=np.float64)
-        labels = None
+        names = None if labels is None else np.asarray(labels)  # a long panel's cells
         if presence is not None:
             us = us[presence]
-            labels = None if rows is None else np.asarray(rows)[presence]
+            names = None if rows is None else np.asarray(rows)[presence]
         r = np.fmod(us - origin, period)
         r = np.where(r < 0.0, r + period, r)
         bad = np.flatnonzero(period - r < bar)
+        if key is not None and len(bad):
+            bad = bad[np.argsort(np.asarray(key)[bad], kind="stable")]
         if len(bad):
             import warnings
             from .diagnostics import WeirWarning
             from .timeframes import period_label
             warnings.warn(f"W0909: {len(bad)} base bar(s) straddle a {period_label(period, origin)} boundary "
-                          f"(first at row {int(bad[0] if labels is None else labels[bad[0]])}): a bar of `bar=` {bar:.0f} us starting there ends after "
+                          f"(first at row {int(bad[0] if names is None else names[bad[0]])}): a bar of `bar=` {bar:.0f} us starting there ends after "
                           "the bucket's end. It counts in the bucket of its start and closes it; align the bars "
                           "with the buckets, or check `bar=`", WeirWarning, stacklevel=5)
             return
@@ -2332,6 +2337,30 @@ class Scan:
         self.rows.load(r)
 
 
+def lane_cells(lane, N: int) -> list:
+    """The long layout's row-to-lane map (LUC-57): for each of the N lanes,
+    the indices of its cells, in cell order (timestamp-major, so time order)."""
+    lane = np.asarray(lane, dtype=np.intp)
+    by_lane = np.argsort(lane, kind="stable")
+    starts = np.concatenate([[0], np.cumsum(np.bincount(lane, minlength=N))]).astype(np.intp)
+    return [by_lane[starts[j]:starts[j + 1]] for j in range(N)]
+
+
+def row_cells(t, lane, present: list, T: int) -> list:
+    """For each of the T grid rows, the ``(lane, position within the lane)``
+    pairs of the cells at that row, in lane order: what a ``cs_*`` node or
+    the portfolio reads there (a row with no cell gets an empty list)."""
+    t = np.asarray(t, dtype=np.intp)
+    lane = np.asarray(lane, dtype=np.intp)
+    pos = np.empty(len(t), dtype=np.intp)
+    for p in present:
+        pos[p] = np.arange(len(p))
+    at = np.lexsort((lane, t))  # grid row by grid row, lanes in lane order
+    counts = np.bincount(t, minlength=T)
+    ends = np.cumsum(counts)
+    return [[(int(lane[k]), int(pos[k])) for k in at[e - c:e]] for e, c in zip(ends, counts)]
+
+
 class PyProgram:
     """Executes an IR program (see ``compiler.IR``). ``text`` is the program's
     text as the Rust engine loads it (a saved signal's IR 7 / 8, else
@@ -2403,6 +2432,39 @@ class PyProgram:
         out = np.full((len(self.ir.outputs), T, N), NAN)
         for lane, p in enumerate(present):
             out[:, p, lane] = outs[lane]
+        if overflow is not None:
+            warn_overflow(overflow.count, overflow.first)
+        return out
+
+    def batch_panel_long(self, columns: list[np.ndarray], t, lane, lanes: int, rows: int, cells=None):
+        """Column schedule over a panel given as its present cells (LUC-57):
+        ``columns`` (R,) each, one per input, ``t`` / ``lane`` (R,) each
+        cell's grid row and lane, timestamp-major (``t`` never decreases);
+        ``lanes`` and ``rows`` the grid's shape. The same run as
+        ``batch_panel`` on the dense grid of these cells: each lane steps on
+        its own cells, a ``cs_*`` node reads at each grid row the cells there
+        (D3). ``cells`` (R,), if given, labels each cell with its long row for
+        overflow warnings (else the cell's own index). Returns
+        (n_outputs, R)."""
+        t = np.asarray(t, dtype=np.intp)
+        lane = np.asarray(lane, dtype=np.intp)
+        R, N, T = len(t), lanes, rows
+        overflow = _Overflow() if self.ir.ticked else None
+        present = lane_cells(lane, N)  # each lane's cells, in row (= time) order
+        if self.ir.timeframes:  # each lane's own rows (D8)
+            for i, bar in tf_spacing(self.ir):
+                for j, p in enumerate(present):
+                    check_spacing(np.asarray(columns[i])[p], bar, f"{self.ir.inputs[i][0]}` of lane `{j}")
+            warn_straddling(self.ir, columns, labels=np.arange(R) if cells is None else cells,
+                            key=t.astype(np.int64) * max(N, 1) + lane)
+        lane_cols = [[[float(v) for v in np.asarray(c)[p]] for c in columns] for p in present]
+        label = np.arange(R) if cells is None else np.asarray(cells)
+        labels = [[int(r) for r in label[p]] for p in present]
+        row_lanes = row_cells(t, lane, present, T) if self.ir.lanes else None
+        outs = self._run(lane_cols, [len(p) for p in present], labels, overflow, row_lanes)
+        out = np.full((len(self.ir.outputs), R), NAN)
+        for j, p in enumerate(present):
+            out[:, p] = outs[j]
         if overflow is not None:
             warn_overflow(overflow.count, overflow.first)
         return out

@@ -199,6 +199,13 @@ fn account_mismatch(seeds: std::ops::Range<u64>) -> Option<String> {
 }
 
 #[test]
+fn the_long_layout_equals_the_dense_grid_on_portfolios() {
+    for (seed, p, _, _, d) in cases(0..40) {
+        assert_eq!(crate::panel_tests::long_mismatch(&p, &d, seed), None);
+    }
+}
+
+#[test]
 fn portfolio_backtest_equals_live() {
     assert_eq!(schedules_mismatch(0..120), None);
 }
