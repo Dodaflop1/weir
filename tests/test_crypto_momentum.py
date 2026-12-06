@@ -288,18 +288,25 @@ class PortfolioParity(unittest.TestCase):
             self.assertGreater(delisted, 0, "the panel must delist coins while they are held")
 
     def test_random_control_reproduces_the_published_draws(self):
-        long = self.panels[4]
-        liquid, out = liquid_flags(long)
-        w = oracle.to_wide(long, out)
-        reb = oracle.rebalance_rows(w["dates"], w["liquid"])
-        ctl = st.random_control(long, liquid, w["dates"][reb], st.FEE, runs=4, seed=st.SEED)
-        rng = np.random.default_rng(st.SEED)
-        for k in range(4):
-            R = oracle.random_ranks(w["liquid"][reb], rng)
-            for kind in ("ls", "lo"):
-                eq, _ = oracle.simulate(w["price"], reb, oracle.quintile_weights(R, kind), st.FEE)
-                sharpe = st.stats(pd.Series(eq, index=w["dates"]).dropna(), [], 1.0, periods=365, freq="D")["sharpe"]
-                self.assertAlmostEqual(ctl[kind][k], sharpe, delta=1e-9)
+        # the published draws follow the wide frame's column order, which on a filtered panel (survivors only)
+        # pandas doesn't always lay out alphabetically: the rank column must follow the same order
+        full = self.panels[4]
+        surv = st.survivors_only(full)
+        shuffled = surv.rename(index={"C02": "Z02", "C35": "A35"}, level="instrument")   # level order != sorted
+        for name, long in (("full", full), ("survivors", surv), ("renamed", shuffled)):
+            with self.subTest(panel=name):
+                liquid, out = liquid_flags(long)
+                w = oracle.to_wide(long, out)
+                reb = oracle.rebalance_rows(w["dates"], w["liquid"])
+                ctl = st.random_control(long, liquid, w["dates"][reb], st.FEE, runs=3, seed=st.SEED)
+                rng = np.random.default_rng(st.SEED)
+                for k in range(3):
+                    R = oracle.random_ranks(w["liquid"][reb], rng)
+                    for kind in ("ls", "lo"):
+                        eq, _ = oracle.simulate(w["price"], reb, oracle.quintile_weights(R, kind), st.FEE)
+                        s = pd.Series(eq, index=w["dates"]).dropna()
+                        sharpe = st.stats(s, [], 1.0, periods=365, freq="D")["sharpe"]
+                        self.assertAlmostEqual(ctl[kind][k], sharpe, delta=1e-9)
 
     def test_rules(self):
         lo = st.momentum_portfolio("lo", 7, st.FEE, **st.DEFAULTS.params)
@@ -309,10 +316,14 @@ class PortfolioParity(unittest.TestCase):
         self.assertEqual((pub.fills, pub.cost_basis, pub.absent, pub.cash_buffer, pub.long_only, pub.max_gross),
                          ("close", "pre_trade", "last_close", 0.0, False, 2.0))
         self.assertFalse(st.PUBLISHED.delist)
-        # each switch is one default on top of the published rules
+        # each switch is one default on top of the published rules, except that holding absent coins comes with
+        # the delisting closes (alone it would never sell a delisted coin)
         for r in st.SWITCHES:
             changed = {k for k in st.PUBLISHED.params if r.params[k] != st.PUBLISHED.params[k]}
-            self.assertEqual(len(changed) + (r.delist != st.PUBLISHED.delist), 1, r.name)
+            if changed == {"absent"}:
+                self.assertTrue(r.delist, r.name)
+            else:
+                self.assertEqual(len(changed) + (r.delist != st.PUBLISHED.delist), 1, r.name)
 
     def test_default_rules_section(self):
         long = rough_panel(4, gap=0.01)

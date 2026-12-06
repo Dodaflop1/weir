@@ -109,11 +109,13 @@ PUBLISHED = Rules("published", dict(fills="close", cost_basis="pre_trade", absen
 # notional; a coin with no bar doesn't trade; a delisting closes the position at its last close; 1% of the
 # equity stays in cash at each rebalance.
 DEFAULTS = Rules("Weir's defaults", {}, delist=True)
-# Each default alone, on top of the published rules (design 0015, §7.2).
+# Each default alone, on top of the published rules (design 0015, §7.2); one comes with the delisting closes.
 SWITCHES = (
     Rules("next-open fills", {**PUBLISHED.params, "fills": "tradingview"}, delist=False),
     Rules("fees on the fills", {**PUBLISHED.params, "cost_basis": "solve"}, delist=False),
-    Rules("absent coins held", {**PUBLISHED.params, "absent": "hold"}, delist=False),
+    # Holding absent coins alone would never sell a delisted one (it has no row to trade on again), so this
+    # switch is measured with the delisting closes; its own part is the difference from "delisting closes".
+    Rules("absent coins held, with delisting closes", {**PUBLISHED.params, "absent": "hold"}, delist=True),
     Rules("delisting closes", PUBLISHED.params, delist=True),
     Rules("1% cash buffer", {**PUBLISHED.params, "cash_buffer": 0.01}, delist=False),
 )
@@ -277,10 +279,12 @@ def portfolios(long: pd.DataFrame, fee: float, rules: Rules = PUBLISHED) -> dict
 
 def random_rank_column(long: pd.DataFrame, liquid: np.ndarray, reb: pd.DatetimeIndex, rng: np.random.Generator):
     """Random percentile ranks (1..n)/n among the liquid pairs at each rebalance, NaN elsewhere, as a long
-    column. Per rebalance the liquid pairs are taken in instrument order and given `rng.permutation`, so the
-    draws are those of the published runs."""
+    column. Per rebalance the liquid pairs are given `rng.permutation` in the column order of the panel's wide
+    (date x instrument) frame, as pandas' `unstack` lays it out, so the draws are those of the published runs.
+    That order is not always alphabetical: on the survivors-only panel `unstack` puts OGNUSDT last."""
     t = pd.DatetimeIndex(long.index.get_level_values(0))
-    inst, _ = pd.factorize(long.index.get_level_values("instrument"), sort=True)
+    columns = long["close"].unstack("instrument").columns
+    inst = columns.get_indexer(long.index.get_level_values("instrument"))
     out = np.full(len(long), np.nan)
     rows = np.flatnonzero(t.isin(reb) & liquid)
     rows = rows[np.lexsort((inst[rows], t.asi8[rows]))]              # by date, then instrument
