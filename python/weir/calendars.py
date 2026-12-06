@@ -1,0 +1,857 @@
+"""Trading calendars for higher timeframes (design 0018, phase 2).
+
+A timeframe's buckets come from its calendar. ``"24/7"`` in UTC is computed in
+the engine with ``fmod`` (phase 1); every other calendar compiles into a
+**table**: sorted, non-overlapping ``[start, end)`` instants in UTC
+microseconds, each with its trading date (days since 1970-01-01). The engines
+look rows up in that table with a cursor that only moves forward, so they stay
+timezone-free (0003 D3): time zones, DST, holidays and half days are resolved
+here, once, with ``zoneinfo``. This module is the single implementation for
+both engines, as ``clock.py`` is for calendar fields.
+
+Calendars:
+
+* ``Calendar(tz)``: ``"24/7"`` in a time zone. Local wall-clock buckets: local
+  hours, days (23, 24 or 25 hours long), ISO weeks from Monday 00:00 and
+  months. A local 4-hour bucket holding the repeated hour of a DST change is 5
+  hours long, one holding the skipped hour 3 hours; a local 1-hour bucket for
+  the skipped hour doesn't exist.
+* ``Calendar(tz, sessions, holidays=..., early_closes=..., late_opens=...,
+  extended=...)``: weekly sessions, keyed by the weekday of their **trading
+  date**. A session whose open is not before its close (``"17:00"`` to
+  ``"16:00"``) opens on the day before: its trading date is the date it ends,
+  as futures and FX label it (D2). ``Calendar.session(tz, "09:30", "16:00")``
+  is the quick form.
+* ``"FX"``: Sunday 17:00 to Friday 17:00 New York time, rolling at 17:00.
+* Exchange calendars from the optional ``exchange_calendars`` package
+  (``pip install weir-signals[calendars]``), imported only when used:
+  ``Calendar.exchange("XNYS")``, or ``timeframe(..., calendar="XNYS")``.
+
+Buckets for a spec (§3.2): ``"1D"`` is one bucket per session ``[open,
+close)`` (a break inside it has no rows); a fixed period cuts each session
+into sub-buckets aligned to its open, the last one cut at the close (a break
+starts a new run of sub-buckets at its end); ``"1W"`` and ``"month"`` span
+the sessions whose trading dates fall in one ISO week or month, from the
+first open to the last close.
+
+A local time that occurs twice (the repeated hour) is its first occurrence; a
+local time that doesn't exist (the skipped hour) is the first instant after the
+gap. Tables are built lazily, one calendar year of trading dates at a time,
+and cached: a table equals the one built in a single pass over the whole
+range, which :meth:`Table.arrays` returns.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import re
+
+import numpy as np
+
+UTC = _dt.timezone.utc
+EPOCH = _dt.datetime(1970, 1, 1, tzinfo=UTC)
+EPOCH_DATE = _dt.date(1970, 1, 1)
+DAY_US = 86_400_000_000
+_US = _dt.timedelta(microseconds=1)
+_ONE_DAY = _dt.timedelta(days=1)
+WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+# The default range of Weir's own calendars ("24/7" with a zone, "FX", `Calendar(...)`).
+DEFAULT_START = _dt.date(1970, 1, 1)
+DEFAULT_END = _dt.date(2099, 12, 31)
+KINDS = ("fixed", "1D", "1W", "month")
+EXTRA = "weir-signals[calendars]"
+
+
+class CalendarError(ValueError):
+    """A calendar or table that can't be built; ``timeframe`` reports it as W0212."""
+
+    def __init__(self, message, hints=()):
+        super().__init__(message)
+        self.hints = list(hints)
+
+
+# --- time ------------------------------------------------------------------------
+_ZONES: dict = {}
+
+
+def zone(tz: str):
+    z = _ZONES.get(tz)
+    if z is None:
+        from zoneinfo import ZoneInfo
+        try:
+            z = ZoneInfo(tz)
+        except Exception:
+            raise CalendarError(f"unknown time zone {tz!r}", ["use an IANA name, e.g. \"America/New_York\""]) from None
+        _ZONES[tz] = z
+    return z
+
+
+def _us(aware: _dt.datetime) -> int:
+    return (aware - EPOCH) // _US
+
+
+def local(us: int, z) -> _dt.datetime:
+    """The wall-clock time in zone ``z`` at the instant ``us``."""
+    return (EPOCH + _dt.timedelta(microseconds=int(us))).astimezone(z)
+
+
+def _offset(us: int, z) -> _dt.timedelta:
+    return local(us, z).utcoffset()
+
+
+def instant(day: _dt.date, tod: _dt.timedelta, z) -> int:
+    """The UTC instant (µs) at which the wall clock in ``z`` reads ``day`` +
+    ``tod``. A time that occurs twice is its first occurrence (``fold=0``); a
+    time that doesn't exist (in a DST gap) is the first instant after the gap
+    (design 0018, §3.2)."""
+    naive = _dt.datetime(day.year, day.month, day.day) + tod
+    u0 = _us(naive.replace(tzinfo=z, fold=0))
+    if local(u0, z).replace(tzinfo=None) == naive:
+        return u0
+    # In a gap: fold=0 reads it with the offset before the change (u0), fold=1
+    # with the one after (u1 < u0). The change itself is in (u1, u0].
+    after = _offset(u0, z)
+    lo, hi = _us(naive.replace(tzinfo=z, fold=1)), u0
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if _offset(mid, z) == after:
+            hi = mid
+        else:
+            lo = mid
+    return hi
+
+
+def days(d: _dt.date) -> int:
+    """Days since 1970-01-01."""
+    return (d - EPOCH_DATE).days
+
+
+def _date(v, what) -> _dt.date:
+    if isinstance(v, _dt.datetime):
+        return v.date()
+    if isinstance(v, _dt.date):
+        return v
+    if hasattr(v, "date") and callable(v.date):  # pandas.Timestamp
+        return v.date()
+    if isinstance(v, str):
+        try:
+            return _dt.date.fromisoformat(v.strip())
+        except ValueError:
+            pass
+    raise CalendarError(f"{what}: expected a date such as \"2024-11-29\", found {v!r}")
+
+
+_TOD = re.compile(r"^\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*$")
+
+
+def _tod(v, what) -> _dt.timedelta:
+    """A time of day as a duration since midnight; ``"24:00"`` is the end of the day."""
+    if isinstance(v, _dt.time):
+        return _dt.timedelta(hours=v.hour, minutes=v.minute, seconds=v.second, microseconds=v.microsecond)
+    m = _TOD.match(v) if isinstance(v, str) else None
+    if m:
+        h, mi, s = int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
+        td = _dt.timedelta(hours=h, minutes=mi, seconds=s)
+        if mi < 60 and s < 60 and td <= _dt.timedelta(hours=24):
+            return td
+    raise CalendarError(f"{what}: expected a time of day such as \"09:30\", found {v!r}")
+
+
+def _weekday(k) -> int:
+    if isinstance(k, int) and 0 <= k <= 6:
+        return k
+    if isinstance(k, str) and k[:3].title() in WEEKDAYS:
+        return WEEKDAYS.index(k[:3].title())
+    raise CalendarError(f"sessions: {k!r} is not a weekday", ["use 0 (Monday) to 6, or \"Mon\" to \"Sun\""])
+
+
+def _weekdays(spec) -> list:
+    """``"Mon-Fri"``, ``"Sun-Thu"``, ``("Mon", "Wed")`` or ``[0, 2]``."""
+    if isinstance(spec, str):
+        out = []
+        for part in spec.split(","):
+            if "-" in part:
+                a, b = (_weekday(p.strip()) for p in part.split("-", 1))
+                out += [(a + i) % 7 for i in range((b - a) % 7 + 1)]
+            else:
+                out.append(_weekday(part.strip()))
+        return out
+    return [_weekday(k) for k in spec]
+
+
+# --- the trading date of a session ------------------------------------------------
+def trading_date(open_day: _dt.date, close_day: _dt.date) -> _dt.date:
+    """A session's trading date is the date it ends: a CME session from Sunday
+    17:00 to Monday 16:00 is Monday's, as the exchange labels it (D2)."""
+    return close_day
+
+
+# --- calendars -------------------------------------------------------------------------
+class Calendar:
+    """A trading calendar: the buckets of a timeframe (design 0018, D3).
+
+    ``Calendar(tz)`` is ``"24/7"`` in the zone ``tz``. With ``sessions`` it is
+    an exchange-style calendar:
+
+    * ``sessions``: ``{weekday: (open, close)}`` or ``(open, close,
+      break_start, break_end)``, local times such as ``"09:30"``, keyed by the
+      weekday of the **trading date** (0 or ``"Mon"`` to 6 or ``"Sun"``). If
+      ``open`` is not before ``close`` the session opens the day before
+      (``"17:00"`` to ``"16:00"``, or ``"17:00"`` to ``"17:00"`` for FX), and
+      its trading date is the day it ends.
+    * ``holidays``: trading dates with no session.
+    * ``early_closes`` / ``late_opens``: ``{date: "13:00"}``; a pair
+      ``("13:00", "17:00")`` also moves the extended session's close (open).
+    * ``extended``: the extended-hours sessions, in the same form, used by
+      ``timeframe(..., hours="extended")``; the regular sessions' breaks don't
+      apply to them.
+    * ``start`` / ``end``: the range of trading dates the tables cover
+      (default 1970-01-01 to 2099-12-31). A row outside it is an error, never
+      a silent fallback (D10).
+    * ``name``: how ``explain()`` names it.
+    """
+
+    def __init__(self, tz="UTC", sessions=None, *, holidays=(), early_closes=None, late_opens=None,
+                 extended=None, start=None, end=None, name=None):
+        zone(tz)
+        self.tz = tz
+        self.start = DEFAULT_START if start is None else _date(start, "start")
+        self.end = DEFAULT_END if end is None else _date(end, "end")
+        if self.end < self.start:
+            raise CalendarError(f"the calendar ends ({self.end}) before it starts ({self.start})")
+        self.kind = "24/7" if sessions is None else "sessions"
+        if sessions is None and (holidays or early_closes or late_opens or extended):
+            raise CalendarError("a \"24/7\" calendar has no sessions, so no holidays, early closes, late opens "
+                                "or extended hours", ["pass `sessions=` too, or use `Calendar.session(...)`"])
+        self._regular = self._rules(sessions or {}, "sessions")
+        self._extended = None if extended is None else self._rules(extended, "extended")
+        if self._extended is not None and any(r[2] is not None for r in self._extended.values()):
+            raise CalendarError("extended sessions have no breaks")
+        self._holidays = frozenset(_date(d, "holidays") for d in holidays)
+        self._early = self._exceptions(early_closes, "early_closes")
+        self._late = self._exceptions(late_opens, "late_opens")
+        self.name = name or (tz if self.kind == "24/7" else f"Calendar({tz})")
+        self._source = None  # an exchange_calendars schedule (Calendar.exchange)
+
+    @staticmethod
+    def _rules(sessions, what) -> dict:
+        if not isinstance(sessions, dict):
+            raise CalendarError(f"{what}: expected {{weekday: (open, close)}}, found {type(sessions).__name__}")
+        out = {}
+        for k, v in sessions.items():
+            v = tuple(v)
+            if len(v) not in (2, 4):
+                raise CalendarError(f"{what}: a session is (open, close) or (open, close, break_start, "
+                                    f"break_end), found {v!r}")
+            o, c = _tod(v[0], what), _tod(v[1], what)
+            br = (None, None) if len(v) == 2 else (_tod(v[2], what), _tod(v[3], what))
+            if br[0] is not None and not br[0] < br[1]:
+                raise CalendarError(f"{what}: a break must start before it ends, found {v[2]!r} to {v[3]!r}")
+            out[_weekday(k)] = (o, c) + br
+        return out
+
+    @staticmethod
+    def _exceptions(spec, what) -> dict:
+        out = {}
+        for d, v in (spec or {}).items():
+            pair = tuple(v) if isinstance(v, (tuple, list)) else (v, None)
+            out[_date(d, what)] = tuple(None if x is None else _tod(x, what) for x in pair)
+        return out
+
+    # -- constructors ------------------------------------------------------------
+    @classmethod
+    def session(cls, tz, open, close, *, days="Mon-Fri", breaks=None, holidays=(), early_closes=None,
+                late_opens=None, extended=None, start=None, end=None, name=None) -> "Calendar":
+        """The same session on each of ``days``: ``Calendar.session("America/New_York", "09:30", "16:00")``.
+        ``breaks`` is ``(start, end)``; ``extended`` is ``(open, close)``."""
+        rule = (open, close) + (tuple(breaks) if breaks else ())
+        wd = _weekdays(days)
+        ext = None if extended is None else {d: tuple(extended) for d in wd}
+        return cls(tz, {d: rule for d in wd}, holidays=holidays, early_closes=early_closes, late_opens=late_opens,
+                   extended=ext, start=start, end=end, name=name)
+
+    @classmethod
+    def exchange(cls, code: str, *, start=None, end=None) -> "Calendar":
+        """An exchange calendar from ``exchange_calendars`` (``"XNYS"``, ``"CMES"``, ``"XLON"``, ...),
+        over its own range unless ``start`` / ``end`` are given."""
+        try:
+            import exchange_calendars as xc
+        except ImportError:
+            raise CalendarError(f"calendar {code!r} needs the `exchange_calendars` package, which isn't installed",
+                                [f"install it with `pip install {EXTRA}` (or `pip install exchange_calendars`)",
+                                 "or describe the sessions yourself with `Calendar(...)` / `Calendar.session(...)`"]
+                                ) from None
+        kw = {}
+        if start is not None:
+            kw["start"] = str(_date(start, "start"))
+        if end is not None:
+            kw["end"] = str(_date(end, "end"))
+        try:
+            xcal = xc.get_calendar(code, **kw)
+        except Exception as e:  # InvalidCalendarName, or a range the package refuses
+            raise CalendarError(f"exchange calendar {code!r}: {e}",
+                                ["see `exchange_calendars.get_calendar_names()` for the codes"]) from None
+        sched = xcal.schedule
+
+        def us_of(col):
+            s = sched[col]
+            v = s.dt.tz_convert("UTC").dt.tz_localize(None).to_numpy().astype("datetime64[us]").astype(np.int64)
+            return np.where(s.isna().to_numpy(), np.iinfo(np.int64).min, v)
+
+        labels = np.array([days(d) for d in sched.index.date], dtype=np.int64)
+        self = cls.__new__(cls)
+        self.tz = str(xcal.tz)
+        self.kind = "sessions"
+        self._regular, self._extended = {}, None
+        self._holidays, self._early, self._late = frozenset(), {}, {}
+        self.start = sched.index[0].date()
+        self.end = sched.index[-1].date()
+        self.name = code
+        self._source = (labels, us_of("open"), us_of("close"), us_of("break_start"), us_of("break_end"))
+        return self
+
+    # -- identity --------------------------------------------------------------------
+    @property
+    def key(self) -> tuple:
+        """Equal calendars build equal tables (and are one clock, §3.1)."""
+        k = getattr(self, "_key", None)
+        if k is None:
+            if self._source is not None:
+                import hashlib
+                h = hashlib.sha256(b"".join(np.ascontiguousarray(a).tobytes() for a in self._source)).hexdigest()
+                k = ("exchange", self.name, self.tz, self.start, self.end, h)
+            else:
+                k = (self.kind, self.name, self.tz, self.start, self.end, tuple(sorted(self._regular.items())),
+                     None if self._extended is None else tuple(sorted(self._extended.items())),
+                     tuple(sorted(self._holidays)), tuple(sorted(self._early.items())),
+                     tuple(sorted(self._late.items())))
+            self._key = k
+        return k
+
+    def __eq__(self, other):
+        return isinstance(other, Calendar) and other.key == self.key
+
+    def __hash__(self):
+        return hash(self.key)
+
+    def __repr__(self):
+        return f"<Calendar {self.name} {self.start}..{self.end}>"
+
+    @property
+    def has_extended(self) -> bool:
+        return self._extended is not None
+
+    # -- sessions ----------------------------------------------------------------------
+    def sessions(self, d0: _dt.date, d1: _dt.date, extended: bool = False) -> list:
+        """The sessions whose trading dates are in ``[d0, d1]`` (clipped to the
+        calendar's range): ``(open, close, break_start, break_end, date)``,
+        instants in µs (``None`` for no break), the date in days since 1970."""
+        if self.kind != "sessions":
+            raise CalendarError("a \"24/7\" calendar has no sessions")
+        d0, d1 = max(d0, self.start), min(d1, self.end)
+        if d1 < d0:
+            return []
+        if self._source is not None:
+            if extended:
+                raise CalendarError(f"exchange calendar {self.name!r} has no extended hours")
+            labels, op, cl, b0, b1 = self._source
+            i = int(np.searchsorted(labels, days(d0), side="left"))
+            j = int(np.searchsorted(labels, days(d1), side="right"))
+            nat = np.iinfo(np.int64).min
+            out = []
+            for k in range(i, j):
+                o, c, bs, be = int(op[k]), int(cl[k]), int(b0[k]), int(b1[k])
+                brk = bs != nat and be != nat and o < bs < be < c   # a break outside the session doesn't count
+                out.append((o, c, bs if brk else None, be if brk else None, int(labels[k])))
+            return out
+        out = []
+        d = d0
+        while d <= d1:
+            s = self._session(d, extended)
+            if s is not None:
+                out.append(s)
+            d += _ONE_DAY
+        return out
+
+    def _session(self, d: _dt.date, extended: bool):
+        if d in self._holidays:
+            return None
+        rules = self._extended if extended else self._regular
+        if rules is None:
+            raise CalendarError(f"calendar {self.name!r} has no extended hours", ["pass `extended=` to the Calendar"])
+        rule = rules.get(d.weekday())
+        if rule is None:
+            return None
+        o, c, bs, be = rule
+        o, c = self._moved(d, o, c, extended)
+        z = zone(self.tz)
+        open_day = d - _ONE_DAY if o >= c else d
+        op, cl = instant(open_day, o, z), instant(d, c, z)
+        b0 = b1 = None
+        if bs is not None and not extended:
+            bday = open_day if (o >= c and bs >= o) else d
+            b0, b1 = instant(bday, bs, z), instant(bday, be, z)
+            if not (op < b0 and b1 < cl):
+                b0 = b1 = None  # a late open or an early close takes the break away
+        if not op < cl:
+            return None
+        return op, cl, b0, b1, days(trading_date(open_day, d))
+
+    def _moved(self, d, o, c, extended):
+        """The session's open and close on ``d``, after a late open or an early close."""
+        k = 1 if extended else 0
+        late, early = self._late.get(d), self._early.get(d)
+        if late is not None and late[k] is not None:
+            o = late[k]
+        if early is not None and early[k] is not None:
+            c = self.early_close(early[k], c)
+        return o, c
+
+    @staticmethod
+    def early_close(early, regular):
+        """The close on a half day: the early one."""
+        return early
+
+    # -- tables ----------------------------------------------------------------------
+    def table(self, spec, *, hours: str = "regular") -> "Table":
+        """The table of buckets of ``spec`` (``"1D"``, ``"1W"``, ``"month"`` or a
+        duration that divides a day, e.g. ``"1h"``) on this calendar: interned,
+        so equal calendars and specs share one table."""
+        kind, period = parse_spec(spec)
+        return table_for(self, kind, period, hours)
+
+
+# --- specs -------------------------------------------------------------------------------
+_PERIOD = re.compile(r"^\s*(\d+)\s*(min|h|s|ms)\s*$")
+
+
+def parse_spec(spec):
+    """``"1D"`` / ``"1W"`` / ``"month"`` / a duration (``"1h"``, ``"15min"``, µs)."""
+    if isinstance(spec, str):
+        s = spec.strip()
+        if s in ("1D", "1d", "D"):
+            return "1D", float(DAY_US)
+        if s in ("1W", "1w", "W"):
+            return "1W", 7.0 * DAY_US
+        if s == "month":
+            return "month", 0.0
+        m = _PERIOD.match(s)
+        if m:
+            us = int(m.group(1)) * {"h": 3_600_000_000, "min": 60_000_000, "s": 1_000_000, "ms": 1_000}[m.group(2)]
+            return _fixed(us)
+    if isinstance(spec, (int, float)) and not isinstance(spec, bool):
+        return _fixed(spec)
+    raise CalendarError(f"timeframe spec {spec!r}: expected \"1D\", \"1W\", \"month\" or a duration such as \"1h\"")
+
+
+def _fixed(us):
+    if us != int(us) or us <= 0 or DAY_US % int(us) != 0:
+        raise CalendarError(f"a period of {us} us doesn't divide a day evenly")
+    if us == DAY_US:
+        return "1D", float(DAY_US)
+    return "fixed", float(us)
+
+
+def spec_label(kind, period) -> str:
+    if kind != "fixed":
+        return kind
+    for unit, us in (("h", 3_600_000_000), ("min", 60_000_000), ("s", 1_000_000), ("ms", 1_000)):
+        if period % us == 0:
+            return f"{int(period // us)}{unit}"
+    return f"{int(period)}us"
+
+
+# --- tables -------------------------------------------------------------------------------
+class Table:
+    """The buckets of one spec on one calendar: sorted, non-overlapping
+    ``[start, end)`` instants (µs) with trading dates (days), as the engines
+    read them. Built lazily: piece ``k`` holds the buckets whose trading dates
+    (for ``"1W"``, whose Mondays) fall in calendar year ``k``; pieces are in
+    time order, so a cursor ``(k, i)`` only moves forward. The range is
+    ``[lo, hi)``: from the first bucket's start to the last one's end. Only
+    whole weeks and months inside the calendar's range are buckets.
+
+    Each bucket is a union of **parts**, the in-session stretches it covers: a
+    session's ``"1D"`` bucket is its open to its close less its break, a
+    ``"1W"`` or ``"month"`` bucket the parts of its sessions. A row counts in
+    a bucket only inside one of its parts; a row between them (a break, the
+    night, a weekend) belongs to no bar, on every timeframe. On ``"24/7"`` and
+    for fixed sub-buckets a bucket is its own single part. The cursor walks
+    the parts."""
+
+    def __init__(self, calendar: Calendar, kind: str, period: float, hours: str):
+        if kind not in KINDS:
+            raise CalendarError(f"unknown table kind {kind!r}")
+        if hours not in ("regular", "extended"):
+            raise CalendarError(f"hours={hours!r}: expected \"regular\" or \"extended\"")
+        if hours == "extended" and not calendar.has_extended:
+            raise CalendarError(f"calendar {calendar.name!r} has no extended hours",
+                                ["leave `hours` out, or pass `extended=` to a `Calendar`"])
+        self.calendar, self.kind, self.period, self.hours = calendar, kind, float(period), hours
+        self.label = f"{spec_label(kind, period)} {calendar.name}" + (" extended" if hours == "extended" else "")
+        self.first_year, self.last_year = calendar.start.year, calendar.end.year
+        self.id = -1
+        self._pieces: dict = {}
+        self._bounds = None
+
+    def __repr__(self):
+        return f"<table {self.label}>"
+
+    # -- pieces ------------------------------------------------------------------------
+    def piece(self, k: int):
+        """``(starts, ends, dates)`` of piece ``k``'s buckets, as float64 arrays."""
+        return self._piece(k)[:3]
+
+    def parts(self, k: int):
+        """``(starts, ends, bucket)`` of piece ``k``'s parts: in-session stretches, and the
+        index in the piece of the bucket each belongs to."""
+        return self._piece(k)[3:]
+
+    def _piece(self, k: int):
+        p = self._pieces.get(k)
+        if p is None:
+            if self.first_year <= k <= self.last_year:
+                rows = [np.asarray(a, dtype=np.int64).reshape(-1) for a in self._build(k)]
+            else:
+                rows = [np.zeros(0, np.int64)] * 3
+            if len(rows) == 3:                    # each bucket is its own single part
+                rows += [rows[0], rows[1], np.arange(len(rows[0]), dtype=np.int64)]
+            s, e, d, ps, pe, pb = rows
+            bad = np.flatnonzero(~(s < e) | np.r_[False, s[1:] < e[:-1]])
+            if len(bad):
+                raise CalendarError(f"calendar {self.calendar.name!r}: its {spec_label(self.kind, self.period)} "
+                                    f"buckets overlap or are empty near {_iso(s[bad[0]])}",
+                                    ["sessions must not overlap: check the open and close times"])
+            if len(s) and (np.abs(s).max() >= 2 ** 53 or np.abs(e).max() >= 2 ** 53):
+                raise CalendarError("a calendar table entry is beyond 2^53 us")
+            ok = (ps < pe) & np.r_[True, ps[1:] >= pe[:-1]] & np.r_[True, pb[1:] >= pb[:-1]]
+            ok &= (ps >= s[pb]) & (pe <= e[pb]) if len(pb) else ok
+            if not ok.all() or (len(s) and set(pb.tolist()) != set(range(len(s)))):
+                raise CalendarError(f"calendar {self.calendar.name!r}: inconsistent sessions near "
+                                    f"{_iso(ps[np.argmin(ok)]) if len(ps) else '?'}")
+            p = tuple(a.astype(np.float64) for a in rows[:5]) + (rows[5],)
+            self._pieces[k] = p
+        return p
+
+    def _build(self, k: int):
+        cal = self.calendar
+        y0, y1 = _dt.date(k, 1, 1), _dt.date(k, 12, 31)
+        if cal.kind == "24/7":
+            return self._build_continuous(k, y0, y1)
+        ext = self.hours == "extended"
+        if self.kind == "1D":
+            sess = cal.sessions(y0, y1, ext)
+            parts = [(a, z, j) for j, (o, c, b0, b1, _) in enumerate(sess) for a, z in session_parts(o, c, b0, b1)]
+            return _columns([(o, c, lab) for o, c, _, _, lab in sess]) + _columns(parts)
+        if self.kind == "fixed":
+            p = int(self.period)
+            chunks = []
+            for o, c, b0, b1, lab in cal.sessions(y0, y1, ext):
+                for a, z in ([(o, b0), (b1, c)] if b0 is not None else [(o, c)]):
+                    s = np.arange(a, z, p, dtype=np.int64)
+                    chunks.append((s, np.minimum(s + p, z), np.full(len(s), lab, np.int64)))
+            return _concat(chunks)
+        if self.kind == "1W":
+            m0 = y0 + _dt.timedelta(days=(7 - y0.weekday()) % 7)     # the first Monday of year k
+            m1 = y1 - _dt.timedelta(days=y1.weekday())                # the last
+            sess = cal.sessions(m0, m1 + _dt.timedelta(days=6), ext)
+            group = lambda lab: lab - (lab + 3) % 7                    # noqa: E731 (1970-01-01 was a Thursday)
+            first, last = days(max(m0, _monday_on_or_after(cal.start))), days(min(m1, _monday_before(cal.end)))
+        else:  # month
+            sess = cal.sessions(y0, y1, ext)
+
+            def group(lab):
+                d = EPOCH_DATE + _dt.timedelta(days=lab)
+                return days(d.replace(day=1))
+            first = days(_first_month_on_or_after(cal.start))
+            last = days(_last_month_ending_by(cal.end))
+        out, members = [], []
+        for o, c, b0, b1, lab in sess:
+            g = group(lab)
+            if not first <= g <= last:
+                continue  # a week or month not wholly inside the calendar's range
+            if out and out[-1][3] == g:
+                out[-1] = (out[-1][0], c, out[-1][2], g)
+                members[-1] += session_parts(o, c, b0, b1)
+            else:
+                out.append((o, c, lab, g))
+                members.append(session_parts(o, c, b0, b1))
+        parts = [(a, z, j) for j, m in enumerate(members) for a, z in group_parts(m)]
+        return _columns([(o, c, lab) for o, c, lab, _ in out]) + _columns(parts)
+
+    def _build_continuous(self, k, y0, y1):
+        cal, z = self.calendar, zone(self.calendar.tz)
+        zero = _dt.timedelta(0)
+        if self.kind == "1W":
+            d = max(y0 + _dt.timedelta(days=(7 - y0.weekday()) % 7), _monday_on_or_after(cal.start))
+            last = min(y1, _monday_before(cal.end))
+            out = []
+            while d <= last:
+                out.append((instant(d, zero, z), instant(d + _dt.timedelta(days=7), zero, z), days(d)))
+                d += _dt.timedelta(days=7)
+            return _columns(out)
+        if self.kind == "month":
+            out = []
+            first, last = _first_month_on_or_after(cal.start), _last_month_ending_by(cal.end)
+            for m in range(1, 13):
+                d = _dt.date(k, m, 1)
+                if first <= d <= last:
+                    nxt = _dt.date(k + (m == 12), m % 12 + 1, 1)
+                    out.append((instant(d, zero, z), instant(nxt, zero, z), days(d)))
+            return _columns(out)
+        d, last = max(y0, cal.start), min(y1, cal.end)
+        p = int(self.period)
+        days_out, chunks = [], []
+        a = instant(d, zero, z) if d <= last else 0
+        while d <= last:
+            b = instant(d + _ONE_DAY, zero, z)
+            lab = days(d)
+            if self.kind == "1D":
+                days_out.append((a, b, lab))
+            elif b - a == DAY_US and _offset(a, z) == _offset(b - 1, z):
+                s = np.arange(a, b, p, dtype=np.int64)              # no change of offset today: whole periods
+                chunks.append((s, s + p, np.full(len(s), lab, np.int64)))
+            else:
+                bounds = np.array([instant(d, _dt.timedelta(microseconds=s), z) for s in range(0, DAY_US, p)] + [b],
+                                  dtype=np.int64)
+                keep = bounds[:-1] < bounds[1:]                     # a skipped local hour has no bucket
+                chunks.append((bounds[:-1][keep], bounds[1:][keep], np.full(int(keep.sum()), lab, np.int64)))
+            d += _ONE_DAY
+            a = b
+        return _columns(days_out) if self.kind == "1D" else _concat(chunks)
+
+    # -- range and lookup ------------------------------------------------------------
+    def bounds(self):
+        """``(lo, hi)``: the table covers ``lo <= t < hi``."""
+        if self._bounds is None:
+            lo = hi = None
+            for k in range(self.first_year, self.last_year + 1):
+                s, _, _ = self.piece(k)
+                if len(s):
+                    lo = float(s[0])
+                    break
+            for k in range(self.last_year, self.first_year - 1, -1):
+                _, e, _ = self.piece(k)
+                if len(e):
+                    hi = float(e[-1])
+                    break
+            if lo is None:
+                raise CalendarError(f"calendar {self.calendar.name!r} has no {spec_label(self.kind, self.period)} "
+                                    f"buckets between {self.calendar.start} and {self.calendar.end}")
+            self._bounds = (lo, hi)
+        return self._bounds
+
+    def _years_near(self, t: float):
+        """Candidate pieces for the bucket at or after ``t``: a bucket's trading
+        date (or Monday, or first of the month) is at most ~5 weeks before it ends."""
+        a = (EPOCH + _dt.timedelta(microseconds=int(t) - 40 * DAY_US)).year
+        return max(a, self.first_year)
+
+    def locate(self, t: float):
+        """The cursor of the first part with ``end > t``, or None past the table."""
+        lo, hi = self.bounds()
+        if t >= hi:
+            return None
+        for k in range(self._years_near(t), self.last_year + 1):
+            _, ends, _ = self.parts(k)
+            i = int(np.searchsorted(ends, t, side="right"))
+            if i < len(ends):
+                return (k, i)
+        return None
+
+    def advance(self, cur, t: float):
+        """Move ``cur`` forward past the parts that end at or before ``t``."""
+        k, i = cur
+        _, ends, _ = self.parts(k)
+        while True:
+            if i < len(ends):
+                if ends[i] > t:
+                    return (k, i)
+                i += 1
+                continue
+            k += 1
+            if k > self.last_year:
+                return None
+            i = 0
+            _, ends, _ = self.parts(k)
+
+    def bucket(self, cur):
+        """``(start, end, date, part_start)`` at the cursor: the part's bucket, and where the part begins
+        (a row before it is between sessions: in no bucket)."""
+        k, i = cur
+        s, e, d, ps, _, pb = self._piece(k)
+        j = pb[i]
+        return float(s[j]), float(e[j]), float(d[j]), float(ps[i])
+
+    def arrays(self, lo: float | None = None, hi: float | None = None):
+        """``(starts, ends, dates)`` as float64 arrays, for the whole table or
+        for the pieces around ``[lo, hi]``: the eager table that the lazy pieces
+        are equal to."""
+        k0 = self.first_year if lo is None else self._years_near(lo)
+        k1 = self.last_year if hi is None else min(self.last_year,
+                                                    (EPOCH + _dt.timedelta(microseconds=int(hi) + 3 * DAY_US)).year)
+        parts = [self.piece(k) for k in range(k0, k1 + 1)]
+        if not parts:
+            return tuple(np.zeros(0) for _ in range(3))
+        return tuple(np.concatenate([p[j] for p in parts]) for j in range(3))
+
+    def part_arrays(self, lo: float | None = None, hi: float | None = None):
+        """``(part starts, part ends)`` as float64 arrays, as :meth:`arrays`."""
+        k0 = self.first_year if lo is None else self._years_near(lo)
+        k1 = self.last_year if hi is None else min(self.last_year,
+                                                    (EPOCH + _dt.timedelta(microseconds=int(hi) + 3 * DAY_US)).year)
+        parts = [self.parts(k) for k in range(k0, k1 + 1)]
+        if not parts:
+            return np.zeros(0), np.zeros(0)
+        return tuple(np.concatenate([p[j] for p in parts]) for j in range(2))
+
+    def check(self, us, name: str, labels=None) -> None:
+        """Raise ``ValueError`` naming the first timestamp outside ``[lo, hi)`` (§3.7)."""
+        us = np.asarray(us, dtype=np.float64)
+        if not len(us):
+            return
+        lo, hi = self.bounds()
+        bad = np.flatnonzero((us < lo) | (us >= hi))
+        if len(bad):
+            j = int(bad[0])
+            raise range_error(name, j if labels is None else int(labels[j]), us[j], self)
+
+    def contains(self, t: float) -> bool:
+        lo, hi = self.bounds()
+        return lo <= t < hi
+
+
+def session_parts(o, c, b0, b1) -> list:
+    """A session's in-session stretches: its open to its close, less its break."""
+    return [(o, b0), (b1, c)] if b0 is not None else [(o, c)]
+
+
+def group_parts(parts: list) -> list:
+    """The parts of a week or month: the union of its sessions' parts, so a row
+    between two sessions counts in no bar, on the weekly clock as on the daily."""
+    return parts
+
+
+def _columns(rows):
+    if not rows:
+        return [np.zeros(0, np.int64)] * 3
+    return [np.array(c, dtype=np.int64) for c in zip(*rows)]
+
+
+def _concat(chunks):
+    if not chunks:
+        return [np.zeros(0, np.int64)] * 3
+    return [np.concatenate([c[j] for c in chunks]) for j in range(3)]
+
+
+def range_error(name, row, t, table: Table) -> ValueError:
+    lo, hi = table.bounds()
+    where = "this update" if row is None else f"row {row}"
+    return ValueError(f"timestamp `{name}`: {where} ({_iso(t)}) is outside the calendar of timeframe "
+                      f"{table.label}, which covers {_iso(lo)} to {_iso(hi)}: a row there can't be put in a "
+                      "bucket. Use a calendar whose range covers the data (`Calendar(..., start=, end=)`, or "
+                      "`Calendar.exchange(code, start=, end=)`) (design 0018, §3.7)")
+
+
+def _iso(us) -> str:
+    try:
+        return (EPOCH + _dt.timedelta(microseconds=int(us))).strftime("%Y-%m-%d %H:%M UTC")
+    except (OverflowError, ValueError):
+        return f"{us:.0f} us"
+
+
+def _monday_on_or_after(d):
+    return d + _dt.timedelta(days=(7 - d.weekday()) % 7)
+
+
+def _monday_before(d):
+    """The Monday of the last ISO week that ends on or before ``d``."""
+    return d - _dt.timedelta(days=(d.weekday() + 1) % 7) - _dt.timedelta(days=6)
+
+
+def _first_month_on_or_after(d):
+    if d.day == 1:
+        return d
+    return _dt.date(d.year + (d.month == 12), d.month % 12 + 1, 1)
+
+
+def _last_month_ending_by(d):
+    nxt = d + _ONE_DAY
+    if nxt.day == 1:
+        return d.replace(day=1)
+    first = d.replace(day=1)
+    return _dt.date(first.year - (first.month == 1), (first.month - 2) % 12 + 1, 1)
+
+
+# --- built-ins and the registry -------------------------------------------------------
+_TABLES: list = []
+_TABLE_IDS: dict = {}
+_EXCHANGES: dict = {}
+_CONTINUOUS: dict = {}
+
+
+def fx() -> Calendar:
+    """``"FX"``: Sunday 17:00 to Friday 17:00 New York time, a day rolling at
+    17:00 and labelled by the date it ends; no holidays."""
+    return Calendar("America/New_York", {d: ("17:00", "17:00") for d in range(5)}, name="FX")
+
+
+def continuous(tz="UTC") -> Calendar:
+    """``"24/7"`` in ``tz``."""
+    c = _CONTINUOUS.get(tz)
+    if c is None:
+        c = _CONTINUOUS[tz] = Calendar(tz, name="24/7" if tz == "UTC" else tz)
+    return c
+
+
+def resolve(calendar, tz="UTC") -> Calendar:
+    """A timeframe's ``calendar=`` / ``tz=`` arguments as a ``Calendar``."""
+    if isinstance(calendar, Calendar):
+        if tz != "UTC":
+            raise CalendarError("`tz=` applies to the \"24/7\" calendar only: a `Calendar` carries its own zone")
+        return calendar
+    if not isinstance(calendar, str):
+        raise CalendarError(f"calendar must be \"24/7\", \"FX\", an exchange code or a `Calendar`, found "
+                            f"{type(calendar).__name__}")
+    if calendar == "24/7":
+        return continuous(tz)
+    if tz != "UTC":
+        raise CalendarError(f"`tz=` applies to the \"24/7\" calendar only: {calendar!r} carries its own zone",
+                            ["leave `tz` out"])
+    if calendar == "FX":
+        return fx()
+    c = _EXCHANGES.get(calendar)
+    if c is None:
+        c = _EXCHANGES[calendar] = Calendar.exchange(calendar)
+    return c
+
+
+def table_for(calendar: Calendar, kind: str, period: float, hours: str = "regular") -> Table:
+    key = (calendar.key, kind, float(period), hours)
+    i = _TABLE_IDS.get(key)
+    if i is None:
+        tab = Table(calendar, kind, period, hours)
+        tab.id = i = len(_TABLES)
+        _TABLES.append(tab)
+        _TABLE_IDS[key] = i
+    return _TABLES[i]
+
+
+def get_table(i: int) -> Table:
+    """The table a `tf` node names by its ``table`` parameter."""
+    return _TABLES[int(i)]
+
+
+def clear_cache() -> None:
+    """Forget every built piece (tables are rebuilt on use); for tests."""
+    for t in _TABLES:
+        t._pieces.clear()
+        t._bounds = None
+
+
+def table(spec, calendar="24/7", *, tz="UTC", hours="regular") -> Table:
+    """The table of ``spec`` on a calendar given as ``timeframe`` takes it."""
+    return resolve(calendar, tz).table(spec, hours=hours)
+
+
+__all__ = ["Calendar", "CalendarError", "Table", "table", "fx", "continuous", "resolve"]
