@@ -18,6 +18,7 @@ from . import research
 from .compiler import IR, LiveSignal, Signal, signal
 from .diagnostics import WeirError, WeirWarning, explain_error
 from .live import load_state
+from .sweep import SweepResult, sweep
 from .snapshot import (CorruptSnapshotError, SnapshotError, TruncatedSnapshotError, UnsupportedVersionError,
                        WrongKindError, WrongProgramError)
 from .expr import (Expr, as_float, bars_since, bfill, clip, cummax, cummin, cumsum, diff, ema, exp, expanding_mean,
@@ -64,4 +65,5 @@ __all__ = [
     "strategy", "Strategy", "Orders", "Costs", "Result", "PanelResult", "from_entry", "limit",
     "units", "contracts", "notional", "percent_of_equity", "risk",
     "portfolio", "Portfolio", "Weights", "PortfolioResult",
+    "sweep", "SweepResult",
 ]

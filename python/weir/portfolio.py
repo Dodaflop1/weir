@@ -316,6 +316,12 @@ class Portfolio(Signal):
         out._warn()
         return out
 
+    def _columns(self, data, cols):
+        """One instrument never delists, unless the data says so (as ``_backtest_one``)."""
+        if self.DELIST_INPUT not in cols and not _has(data, self.DELIST_INPUT):
+            cols = {**cols, self.DELIST_INPUT: np.zeros(_length(data, cols))}
+        return super()._columns(data, cols)
+
     def _backtest_one(self, data, cols, engine) -> "PortfolioResult":
         import pandas as pd
         if self.DELIST_INPUT not in cols and not _has(data, self.DELIST_INPUT):

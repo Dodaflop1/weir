@@ -392,7 +392,7 @@ repos:
 | Several outputs | `return {"z": z, "entry": z < -2}`: `backtest` returns a DataFrame and `update` a dict; work shared between outputs is computed once. Annotate with `-> {"z": Ratio, "entry": Bool}` to have the units checked |
 | Portfolios | `@portfolio(capital=, costs=, fills=, long_only=, max_gross=, cash_buffer=, borrow_pct=, min_notional=)` returning `Weights(w, rebalance=, lot=)`; a `PortfolioResult`; `.live(universe=)` steps with `intents`, `expected_fills`, `delist_closes` (see [Portfolios](#portfolios-target-weights-and-shared-cash)) |
 | Strategies | `@strategy` returning `Orders(entry=, entry_type=limit(price), exit=, exit_on_close=, stop=, target=, breakeven=, when_in_position=, frozen=)`; sizing `units`, `contracts`, `notional`, `percent_of_equity`, `risk`; `Costs(...)`; `from_entry(r)`; `sleeves=n` for many instruments (see below) |
-| Evaluation (may look ahead) | `weir.research.forward_returns`, `weir.research.information_coefficient`, `weir.research.stats`, `weir.research.random_entry_control` (does a strategy's timing beat random entries with the same exits and costs?); overfitting statistics on a returns matrix: `deflated_sharpe`, `effective_trials`, `pbo`, `walk_forward`, `random_settings`, `ic_series` (see [Research](#research-is-the-best-setting-luck)) |
+| Evaluation (may look ahead) | `weir.research.forward_returns`, `weir.research.information_coefficient`, `weir.research.stats`, `weir.research.random_entry_control` (does a strategy's timing beat random entries with the same exits and costs?); overfitting statistics on a returns matrix: `deflated_sharpe`, `effective_trials`, `pbo`, `walk_forward`, `random_settings`, `ic_series`; `weir.sweep` to run the search (see [Research](#research-is-the-best-setting-luck)) |
 
 ### Input data: pandas, Polars, Arrow
 
@@ -732,7 +732,33 @@ w = walk_forward(returns, train="365D", test="90D")   # w["returns"], w["windows
 - **Fast enough for large searches:** 20,000 settings × 10 years of business days take 4.2 s for `deflated_sharpe` (10,000 draws) and 4.0 s for `pbo` (4 vCPUs).
 - **For signals,** `ic_series(fwd)` turns a panel signal into its cross-sectional IC per timestamp, a series the statistics treat like returns.
 
-These numbers are **not** in `stats()`, whose Sharpe ratio and interval are unadjusted for selection. Running the sweep itself (`weir.sweep`) is the next phase of [design 0017](docs/design/0017-parameter-sweeps.md); the calibration and timings are in its [§12](docs/design/0017-parameter-sweeps.md#12-phase-1-as-built).
+These numbers are **not** in `stats()`, whose Sharpe ratio and interval are unadjusted for selection. The calibration and timings are in [design 0017 §12](docs/design/0017-parameter-sweeps.md#12-phase-1-as-built).
+
+### Running the search: `weir.sweep`
+
+A parameter is an argument of a factory: `make(**setting)` returns a `@strategy`, `@portfolio` or `@signal`, so anything Python can vary (a window, a multiplier, the costs, the sizing, which indicator) is a parameter, and each setting compiles to the exact program it would be deployed as.
+
+```python
+def make(key=1.0, atr_period=10):          # must be a top-level function on Windows and macOS (spawn)
+    @strategy(size=percent_of_equity(100), costs=Costs(commission_pct=0.04), capital=10_000.0)
+    def ut_bot_trades(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        return Orders(entry=ut_bot(high, low, close, key, atr_period), when_in_position="reverse")
+    return ut_bot_trades
+
+sw = weir.sweep(make, btc_15m, settings=random_settings(space, n=2_000, seed=1),   # or grid={"key": [...], ...}
+                reference={"key": 1.0, "atr_period": 10}, periods=365, freq="D", workers=4, keep=20)
+sw.table          # one row per setting: its parameters, stats() (not adjusted for selection), fingerprint, same_as, error
+sw.returns        # per-period returns, one column per setting: the input of the statistics above
+sw.best(); sw.result(17); sw.program(17).save("best.weir-ir"); sw.curve(17)
+sw.report(train="365D", test="90D")   # N, distinct programs and trials, N_eff, best, reference percentile,
+                                      # DSR, dsr_eff, p_max, PBO, walk-forward
+```
+
+- **Each row is its setting run alone**, bit for bit: `stats()`, the returns, the trades' P&L and the kept curves equal `make(**s).backtest(data)`'s on both engines, whatever the number of workers or the order they finish in. Settings that compile to the same program run once (`same_as`).
+- **Processes, not threads:** most of a setting's time is Python around the engine. Workers fork on Linux (sharing the laid-out data) and spawn on Windows and macOS; `workers="threads:n"` and `workers=1` take any function.
+- **Memory doesn't grow with settings × bars:** each setting is reduced at once to its `stats()` row, its per-period returns and its closed trades; only the `keep` best per-bar curves are kept, and any other is `sw.result(i).equity`.
+- **Speed** (4 vCPUs, 4 workers; [bench/results.md](bench/results.md#parameter-sweeps-design-0017-phase-2)): 2,000 settings of UT Bot on 4 years of 15-minute bars in 12 s, with a parent process peaking at 193 MB; 5,000 settings on a 200-instrument, 10-year daily panel with sleeves in 4.3 minutes (359 MB), and 20,000 in 17 minutes (1.0 GB, 0.4 GB of it the returns).
+- `settings=` also takes a list of dicts or a DataFrame; `make` may return `(program, columns)` for a setting with columns computed in Python; a signal needs `score=` (e.g. `ic_series(fwd)`). Settings whose factory or program fails get an `error` instead of statistics (`errors="raise"` stops). See [design 0017 §13](docs/design/0017-parameter-sweeps.md#13-phase-2-as-built).
 
 ## Running a signal from Rust
 
@@ -814,10 +840,11 @@ Weir 0.4 is a working core, not a finished product. The priorities below come fr
 - [x] **A delisting always closes the position** (LUC-64): with sleeves, a position open on an instrument's delisting bar is closed at its close even when the strategy's `exit_on_close` is NaN there (it used to stay open); the same for a portfolio's `Weights(delist=...)`. Programs saved before keep their meaning. **Upgrading a live strategy:** a sleeve strategy with `exit_on_close`, or a portfolio with `delist=`, recompiled from source has a new program fingerprint, so `weir.load_state` refuses a snapshot saved before the upgrade (`WrongProgramError`; Rust's `Stream::restore` refuses it the same way): restart it by replaying its history instead (`live.warmup(log)` for a strategy).
 - [x] **Live portfolios**, phase 4 of [design 0015](docs/design/0015-portfolio-broker.md): `@portfolio(...).live(universe=...)` with intents, expected fills and delisting closes per step, the assembler, and snapshots on both engines (see [Live portfolios](#live-portfolios)).
 - [x] **Overfitting statistics**, phase 1 of [design 0017](docs/design/0017-parameter-sweeps.md): `deflated_sharpe` (with the max-statistic p-value and the effective number of trials), `pbo`, `walk_forward`, `random_settings` and `ic_series` in `weir.research`, on a returns matrix from any search (see [Research](#research-is-the-best-setting-luck)).
+- [x] **Parameter sweeps**, phase 2 of [design 0017](docs/design/0017-parameter-sweeps.md): `weir.sweep` runs thousands of settings across worker processes (fork or spawn, so Windows too), each row bit for bit its setting run alone, with the statistics above as methods and `report()` (see [Running the search](#running-the-search-weirsweep)).
 
 **Later**
 - [ ] **Higher timeframes'** later phases ([design 0018](docs/design/0018-timeframes.md)): `fresh` for panels, and the validation in the TradingView study.
-- [ ] **Parameter sweeps** ([design 0017](docs/design/0017-parameter-sweeps.md), phases 2–6): `weir.sweep` runs thousands of settings across worker processes, with each row bit for bit its setting run alone, and the statistics above as methods.
+- [ ] **Parameter sweeps'** later phases ([design 0017](docs/design/0017-parameter-sweeps.md), phases 3–6): walk-forward switching costs from the settings' holdings and the best-vs-best random-entry control, the TradingView case-study rerun, and intraday panel sweeps (phase 5, now that panels are sparse).
 - [x] The **portfolio broker's** lots and minimum orders, phase 3 of [design 0015](docs/design/0015-portfolio-broker.md): `Weights(lot=...)` rounds targets toward zero to whole lots, `min_notional=` keeps back small orders, and open and close may be on a tick grid (IR 11), on both engines and live (see [Portfolios](#portfolios-target-weights-and-shared-cash)).
 - [ ] **JIT compilation** with Cranelift ([#1](https://github.com/Dodaflop1/weir/issues/1)): backtests are already ~1.5× pandas and live updates ~30 ns, so speed is the least-felt limitation.
 - [ ] An optional standalone `.weir` syntax for non-Python deployments.
