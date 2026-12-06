@@ -339,6 +339,63 @@ class RustEqualsPython(unittest.TestCase):
                 self.assertTrue(same(rs.xs("B", level=1).to_numpy(), alone.to_numpy()), "lane B gates on its rows")
 
 
+def sparse_rows(sessions, bar, rng, every):
+    """A few consecutive bars of one session in every ``every`` sessions: rows months or years apart, so the
+    cursor jumps over long stretches of the table."""
+    t = []
+    for o, c, _, _, _ in sessions[::every]:
+        n = int(rng.integers(1, 6))
+        start = o + bar * int(rng.integers(0, max(1, (c - o) // bar - n)))
+        t += [start + bar * k for k in range(n) if start + bar * k < c]
+    return np.array(sorted(set(t)), dtype=np.float64)
+
+
+@unittest.skipUnless(HAS_RUST, "the Rust engine is not built")
+class LongJumps(unittest.TestCase):
+    """Rust == Python where the cursor jumps a long way: a few bars every few months over a whole exchange range
+    (2000 to 2035), and over decades of a local "24/7" calendar (review of LUC-72)."""
+
+    def check(self, cal, spec, bar, sessions, every, seed):
+        @signal
+        def sparse(t: Time, x: Ratio) -> {"last": Ratio, "sf": Ratio, "date": Ratio, "start": Time, "mean": Ratio}:
+            tf = timeframe(spec, bar=bar, calendar=cal)
+            return {"last": tf.last(x), "sf": tf.so_far.max(x), "date": tf.date, "start": tf.start,
+                    "mean": rolling_mean(tf.last(x), 2)}
+
+        rng = np.random.default_rng(seed)
+        bar_us = {"30min": 30 * MIN, "1h": H}[bar]
+        t = sparse_rows(sessions, bar_us, rng, every)
+        x = np.round(rng.normal(100, 5, len(t)), 2)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", WeirWarning)
+            py = outputs(sparse.backtest(t=t, x=x, engine="python"))
+            rs = outputs(sparse.backtest(t=t, x=x, engine="rust"))
+            live = outputs(sparse.live(engine="rust").warmup(t=t, x=x))
+        self.assertGreater(len(t), 50)
+        self.assertTrue(same(py, rs), f"{spec}: Rust != Python")
+        self.assertTrue(same(live, rs), f"{spec}: live != backtest")
+        self.assertGreater(np.isfinite(rs[0]).sum(), 10)
+
+    @unittest.skipIf(xc is None, "exchange_calendars is not installed")
+    def test_a_whole_exchange_range(self):
+        import datetime as dt
+        cal = Calendar.exchange("XNYS")
+        sessions = cal.sessions(dt.date(2000, 2, 1), dt.date(2035, 11, 30))  # whole months and weeks
+        for k, spec in enumerate(("1D", "1h", "1W", "month")):
+            with self.subTest(spec=spec):
+                self.check("XNYS", spec, "30min", sessions, 47 + 13 * k, k)
+
+    def test_decades_of_a_local_calendar(self):
+        import datetime as dt
+        cal = Calendar("America/New_York", start="1971-01-01", end="2090-12-31")
+        days = [(calendars.instant(d, dt.timedelta(hours=9), calendars.zone(cal.tz)),
+                 calendars.instant(d, dt.timedelta(hours=17), calendars.zone(cal.tz)), None, None, 0)
+                for d in (dt.date(1971, 1, 4) + dt.timedelta(days=i) for i in range(0, 43000, 97))]
+        for k, spec in enumerate(("1D", "4h", "1W", "month")):
+            with self.subTest(spec=spec):
+                self.check(cal, spec, "1h", days, 1, 10 + k)
+
+
 # --- errors -----------------------------------------------------------------------------------------------
 @unittest.skipUnless(HAS_RUST, "the Rust engine is not built")
 class Errors(unittest.TestCase):
@@ -367,6 +424,25 @@ class Errors(unittest.TestCase):
         ]:
             with self.subTest(what):
                 self.assertEqual(self.message(lambda: fn("rust")), self.message(lambda: fn("python")))
+
+    def test_a_panels_first_row_outside_the_range_in_rust_is_pythons(self):
+        """Rust's own check, through the C ABI (the Python checks skipped), names the row Python names: the
+        earliest in time, the lowest lane on a tie."""
+        from unittest import mock
+        from weir import engine_py
+        t = pd.date_range("2024-12-30 14:30", "2024-12-31 20:30", freq="30min", tz="UTC").as_unit("ns").asi8 / 1e3
+        T = len(t)
+        for bad0, bad1, want in [(10, 5, (5, 1)), (5, 10, (5, 0)), (7, 7, (7, 0))]:
+            grid = np.stack([t, t], axis=1)
+            grid[bad0:, 0] += 4e15
+            grid[bad1:, 1] += 4e15
+            x = np.ones((T, 2))
+            with self.assertRaisesRegex(ValueError, f"row {want[0]} .*outside the calendar"):
+                engine_py.tf_panel_checks(per_session.ir, [grid, x], np.ones((T, 2), bool))
+            prog = weir.engine_rust.RustProgram(per_session.ir, per_session.program_text())
+            with mock.patch.object(engine_py, "tf_panel_checks", lambda *a, **k: None):
+                with self.assertRaisesRegex(RuntimeError, f"of lane {want[1]} at row {want[0]} "):
+                    prog.batch_panel([grid, x], np.ones((T, 2), bool))
 
     def test_a_rejected_update_changes_nothing(self):
         t = pd.date_range("2024-12-30 14:30", "2024-12-31 20:30", freq="30min", tz="UTC").as_unit("ns").asi8 / 1e3

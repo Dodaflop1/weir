@@ -571,6 +571,23 @@ class Diagnostics(unittest.TestCase):
             return scan(0.0, lambda p: day.last(p + 1.0))
         self.assertEqual(codes(tf_in_step), ["W0211"])
 
+    def test_w0211_on_inside_a_scan_step(self):
+        # it used to compile with `on=` silently dropped (review of LUC-72): the op stepped with the scan
+        def in_step(t: Time, close: Price):
+            day = timeframe("1D", bar="15min")
+            return scan(0.0, lambda p: lag(p, 1, on=day) + close / close)
+        self.assertEqual(codes(in_step), ["W0211"])
+
+        def bar_in_step(t: Time, close: Price):
+            return scan(0.0, lambda p: rolling_mean(p, 2, on="bar") + close / close)
+        self.assertEqual(codes(bar_in_step), ["W0211"])
+
+        def on_the_scan(t: Time, close: Price):  # the way to write it: the scan steps on the daily clock
+            day = timeframe("1D", bar="15min")
+            return scan(0.0, lambda p: lag(p, 1) + day.last(close) / day.last(close), on=day)
+        self.assertEqual(codes(on_the_scan), [])
+        self.assertIsNotNone(Signal(on_the_scan).ir.nodes[-1].gate)
+
     def test_w0212_invalid_timeframes(self):
         # phase 2 builds calendars, time zones and months; these stay invalid
         for spec, kw in [("3D", dict(bar="1h")), ("1h", dict(bar="45min")), ("1D", dict()),

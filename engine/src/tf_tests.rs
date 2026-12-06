@@ -413,3 +413,40 @@ fn planted_run_off_by_one_period_is_caught() {
 fn planted_so_far_reset_on_the_wrong_row_is_caught() {
     assert_caught(Bug::SoFarResetWrongRow, check_goldens);
 }
+
+/// A panel's first row outside the table is reported in time order, the
+/// lowest lane on a tie, as Python reports it: in the dense and the long
+/// layout alike (review of LUC-72).
+#[test]
+fn a_panels_row_outside_the_table_is_the_earliest_in_time() {
+    let (p, cols, _) = read_golden("v12_xnys");
+    let t = cols[0].len();
+    let past = 4.0e15; // far past the table
+    for (bad0, bad1, want) in [(10, 5, (5, 1)), (5, 10, (5, 0)), (7, 7, (7, 0))] {
+        let mut lanes = [cols.clone(), cols.clone()];
+        for (l, bad) in [(0, bad0), (1, bad1)] {
+            for v in &mut lanes[l][0][bad..] {
+                *v += past; // this row and the later ones: a lane's timestamps still rise
+            }
+        }
+        let d = crate::panel_tests::Panel {
+            lanes: 2,
+            rows: t,
+            cols: (0..cols.len()).map(|c| lanes[0][c].iter().chain(&lanes[1][c]).copied().collect()).collect(),
+            presence: vec![true; 2 * t],
+        };
+        let refs: Vec<&[f64]> = d.cols.iter().map(Vec::as_slice).collect();
+        let mut out = vec![0.0; p.outputs().len() * 2 * t];
+        match p.backtest_panel(&refs, &d.presence, 2, t, &mut out) {
+            Err(TickError::CalendarRange { row: Some(r), lane: Some(l), .. }) => assert_eq!((r, l), want, "dense"),
+            other => panic!("dense: {other:?}"),
+        }
+        let (row, lane, long) = crate::panel_tests::long_cells(&d, 3);
+        let refs: Vec<&[f64]> = long.iter().map(Vec::as_slice).collect();
+        let mut out = vec![0.0; p.outputs().len() * row.len()];
+        match p.backtest_panel_long(&refs, &row, &lane, 2, t, &mut out) {
+            Err(TickError::CalendarRange { row: Some(r), lane: Some(l), .. }) => assert_eq!((r, l), want, "long"),
+            other => panic!("long: {other:?}"),
+        }
+    }
+}

@@ -608,8 +608,10 @@ impl Program {
         Ok(())
     }
 
-    /// The same checks on a panel, lane by lane: `lane_rows(l)` lists lane
-    /// l's present cells in time order as `(grid row, index in the columns)`.
+    /// The same checks on a panel: `lane_rows(l)` lists lane l's present
+    /// cells in time order as `(grid row, index in the columns)`. The spacing
+    /// is checked lane by lane, the range in time order, as the Python engine
+    /// reports them.
     fn check_panel_timeframes<I: Iterator<Item = (usize, usize)>>(&self, columns: &[&[f64]], lanes: usize,
                                                                    lane_rows: impl Fn(usize) -> I)
                                                                    -> Result<(), TickError> {
@@ -630,16 +632,28 @@ impl Program {
                 }
             }
         }
+        // the range: the earliest row outside it, in time order (the lowest lane on a tie), as Python reports it
         for c in &inner.ir.tf {
             for tab in &c.tables {
+                let mut first: Option<(usize, usize, f64)> = None;
                 for lane in 0..lanes {
                     for (row, i) in lane_rows(lane) {
                         let got = columns[c.input][i];
                         if !tab.contains(got) {
-                            return Err(TickError::CalendarRange { input: c.input, lane: Some(lane), row: Some(row),
-                                                                  got, lo: tab.lo, hi: tab.hi });
+                            let earlier = match first {
+                                Some((r, l, _)) => (row, lane) < (r, l),
+                                None => true,
+                            };
+                            if earlier {
+                                first = Some((row, lane, got));
+                            }
+                            break; // later rows of this lane come later in time
                         }
                     }
+                }
+                if let Some((row, lane, got)) = first {
+                    return Err(TickError::CalendarRange { input: c.input, lane: Some(lane), row: Some(row), got,
+                                                          lo: tab.lo, hi: tab.hi });
                 }
             }
         }

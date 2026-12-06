@@ -756,8 +756,10 @@ class Signal:
     def _program(self, engine):
         key = getattr(engine, "__name__", "python")
         if key not in self._programs:
-            text = self.program_text()
-            self._programs[key] = engine.RustProgram(self.ir, text) if engine else engine_py.PyProgram(self.ir, text)
+            # The Python engine needs the program's text only for a snapshot's fingerprint: it gets it then, so
+            # a backtest of a timeframe doesn't encode its calendar's whole range first (design 0018, §13).
+            self._programs[key] = (engine.RustProgram(self.ir, self.program_text()) if engine
+                                   else engine_py.PyProgram(self.ir, self.program_text))
         return self._programs[key]
 
     def program_text(self) -> str | None:

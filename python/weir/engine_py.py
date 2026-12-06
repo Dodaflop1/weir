@@ -2641,12 +2641,20 @@ def row_cells(t, lane, present: list, T: int) -> list:
 class PyProgram:
     """Executes an IR program (see ``compiler.IR``). ``text`` is the program's
     text as the Rust engine loads it (a saved signal's IR 7 / 8, else
-    ``ir.to_text()``): its fingerprint identifies the program in snapshots."""
+    ``ir.to_text()``), or a function that returns it, called only when a
+    snapshot needs the fingerprint: its fingerprint identifies the program in
+    snapshots. Running never needs it."""
 
-    def __init__(self, ir, text: str | None = None):
+    def __init__(self, ir, text=None):
         self.ir = ir
-        self.text = text
+        self._text = text
         self._fingerprint = None
+
+    @property
+    def text(self) -> str | None:
+        if callable(self._text):
+            self._text = self._text()
+        return self._text
 
     @property
     def fingerprint(self) -> int:

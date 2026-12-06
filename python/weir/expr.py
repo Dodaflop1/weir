@@ -349,6 +349,15 @@ def _infer_clock(e: Expr) -> None:
         return
     read = args[:1] if op in _TIMED else args  # a time window's timestamps follow its clock
     union = frozenset().union(*(a.clocks for a in read))
+    if op in STATEFUL and e.in_step and _ON and _ON[-1] is not None:
+        # a scan's step runs when the scan steps: an op in it can't step on a clock of its own
+        _report_once(Diagnostic(
+            "W0211", f"`{_PUBLIC.get(op, op)}(..., on=...)` inside a `scan` step", e.loc, "on= inside the step",
+            ["the step runs once each time the scan steps, and every op in it steps with it: `on=` can't give "
+             "one of them another clock",
+             "give the scan itself the clock, `scan(init, step, on=day)`, or compute the op outside the step"]))
+        e.clocks = union
+        return
     if op not in STATEFUL or e.in_step:
         e.clocks = union
         return
