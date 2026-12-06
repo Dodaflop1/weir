@@ -283,6 +283,7 @@ def panel_result_diff(a: PanelResult, b: PanelResult) -> str | None:
                     return f"open trades: {k!r}: {x[k]} vs {y[k]}"
                 f = fields[0]
                 return f"open trades: {k!r}, `{f}`: {show(x[k].get(f))} vs {show(y[k].get(f))}"
+        return f"open trades: {x} vs {y}"  # unequal, though no single instrument explains it: still a mismatch
     return None
 
 
@@ -335,23 +336,38 @@ def checks(df, engines) -> list:
     return out
 
 
-RECHECKS = 3
+RECHECKS = 3  # runs of a failing check again in this process
+RECHECKED = 3  # mismatches rechecked: a regression on every frame must not start a process per frame
+
+
+def recheck_note(seed: int, what: str, check, first: str) -> str:
+    """Whether a mismatch repeats: ``check`` again ``RECHECKS`` times here, and once in a fresh process.
+    A rerun that differs somewhere else than ``first`` is quoted too."""
+    again = [check() for _ in range(RECHECKS)]
+    note = f"; again in this process: {sum(m is not None for m in again)}/{RECHECKS} differ"
+    other = next((m for m in again if m is not None and m != first), None)
+    if other is not None:
+        note += f" (one of them elsewhere: {other})"
+    return note + f"; in a fresh process: {fresh_process_check(seed, what)}"
 
 
 def mismatches(seeds, engines=("rust",), recheck=False) -> list:
     """``(seed, check, how)`` for every check that fails. With ``recheck``, ``how`` also says whether the
-    mismatch repeats: the same check again ``RECHECKS`` times in this process, and once in a fresh Python
-    process (LUC-73: a mismatch seen once, on one CI runner, and nowhere else)."""
-    out = []
+    first ``RECHECKED`` mismatches repeat (``recheck_note``; LUC-73: a mismatch seen once, on one CI
+    runner, and nowhere else), and the last of those how many more weren't rechecked."""
+    out, skipped = [], 0
     for seed in seeds:
         for what, check in checks(random_long(seed), engines):
             m = check()
             if m:
-                if recheck:
-                    again = sum(check() is not None for _ in range(RECHECKS))
-                    m += (f"; again in this process: {again}/{RECHECKS} differ"
-                          f"; in a fresh process: {fresh_process_check(seed, what)}")
+                if recheck and len(out) < RECHECKED:
+                    m += recheck_note(seed, what, check, m)
+                elif recheck:
+                    skipped += 1
                 out.append((seed, what, m))
+    if skipped:
+        seed, what, m = out[RECHECKED - 1]
+        out[RECHECKED - 1] = (seed, what, f"{m}; {skipped} more mismatches not rechecked")
     return out
 
 
@@ -530,11 +546,64 @@ class Diagnostics(unittest.TestCase):
                 res[0] = [nudged(v) if np.isfinite(v) else v for v in res[0]]
             return res
 
+        fresh = []
         with mock.patch.object(panel, "from_engine", nudge_unless_reference), \
-                mock.patch.object(sys.modules[__name__], "fresh_process_check", lambda seed, what: "(skipped)"):
-            found = [m for m in mismatches(range(10), engines=(e,), recheck=True) if m[1] == f"xs/{e}"]
-        self.assertTrue(found)
-        self.assertTrue(all(f"again in this process: {RECHECKS}/{RECHECKS} differ" in m for _, _, m in found), found)
+                mock.patch.object(sys.modules[__name__], "fresh_process_check",
+                                  lambda seed, what: fresh.append((seed, what)) or "(skipped)"):
+            found = mismatches(range(10), engines=(e,), recheck=True)
+        self.assertGreater(len(found), RECHECKED, found)
+        rechecked, rest = found[:RECHECKED], found[RECHECKED:]
+        self.assertTrue(all(f"again in this process: {RECHECKS}/{RECHECKS} differ" in m for _, _, m in rechecked),
+                        rechecked)
+        self.assertTrue(rechecked[-1][2].endswith(f"; {len(rest)} more mismatches not rechecked"), rechecked[-1])
+        self.assertFalse(any("again in this process" in m for _, _, m in rest), rest)
+        self.assertEqual(fresh, [(s, w) for s, w, _ in rechecked])  # one fresh process per rechecked mismatch
+
+    def test_a_rerun_that_differs_elsewhere_is_quoted(self):
+        runs = iter(["results differ: bars: column `b`", None, "results differ: bars: column `a`"])
+        with mock.patch.object(sys.modules[__name__], "fresh_process_check", lambda seed, what: "agrees"):
+            note = recheck_note(0, "x", lambda: next(runs), "results differ: bars: column `a`")
+        self.assertEqual(note, f"; again in this process: 2/{RECHECKS} differ (one of them elsewhere: results "
+                               "differ: bars: column `b`); in a fresh process: agrees")
+
+    def test_differences_only_bits_show_are_caught(self):
+        """-0.0 against 0.0, and NaNs with different payloads, compare equal with ``==``: a bit-for-bit check
+        must still catch them, and say so in hex."""
+        index = pd.Index(["a", "b", "c"], name="k")
+        base = pd.DataFrame({"x": [1.0, 0.0, np.nan]}, index=index)
+        for row, v, bits in ((1, -0.0, "0x8000000000000000"),
+                             (2, np.uint64(0x7ff8000000000001).view(np.float64), "0x7ff8000000000001")):
+            x = base["x"].to_numpy().copy()
+            x[row] = v  # through numpy: pandas' own assignment would make the NaN canonical again
+            other = pd.DataFrame({"x": x}, index=index)
+            self.assertEqual(hex(int(other["x"].to_numpy().view(np.uint64)[row])), bits)
+            pd.testing.assert_frame_equal(other, base, check_exact=True)  # equal by value
+            self.assertFalse(same_frame(other, base))
+            self.assertRegex(frame_diff(other, base), rf"^result: column `x`, row {row} .*\({bits}\) vs ")
+            self.assertFalse(same_frame(other["x"], base["x"]))
+
+    def test_open_trades_unequal_without_a_differing_field(self):
+        """Open trades that differ although no field does by value (a NaN object on each side) still differ."""
+        res = next(r for r in (outcome(lambda: xs_strategy.backtest(random_long(s), engine=ENGINES[-1]))
+                               for s in range(300)) if r[0] == "ok" and r[1].open_trades)[1]
+        name = next(iter(res.open_trades))
+        a, b = copy.copy(res), copy.copy(res)
+        a.open_trades = {**res.open_trades, name: {**res.open_trades[name], "extra": float("nan")}}
+        b.open_trades = {**res.open_trades, name: {**res.open_trades[name], "extra": float("nan")}}
+        self.assertNotEqual(a.open_trades, b.open_trades)  # two NaN objects: unequal, yet no field differs by value
+        self.assertRegex(panel_result_diff(a, b), rf"^open trades: {name!r}: ")
+
+        class Neither:  # neither equal nor unequal: no instrument explains why the dicts differ
+            def __eq__(self, other):
+                return False
+
+            def __ne__(self, other):
+                return False
+
+        a.open_trades, b.open_trades = {name: Neither()}, {name: Neither()}
+        self.assertNotEqual(a.open_trades, b.open_trades)
+        self.assertRegex(panel_result_diff(a, b), r"^open trades: \{.* vs \{")
+        self.assertFalse(same_panel_result(a, b))
 
     def test_each_part_of_a_panel_result_is_named(self):
         """Bars, trades, equity and open trades: each changed alone is found and named, with its bits."""
