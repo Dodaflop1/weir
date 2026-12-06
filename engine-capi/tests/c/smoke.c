@@ -53,6 +53,7 @@ ABI(weir_stream_ticks, uint64_t (*)(const WeirStream *));
 ABI(weir_stream_overflowed, uint64_t (*)(const WeirStream *));
 ABI(weir_stream_last_error, int (*)(const WeirStream *, WeirTickError *, char *, size_t));
 ABI(weir_panel_batch, int (*)(const WeirProgram *, const double *const *, size_t, const uint8_t *, size_t, size_t, double *, char *, size_t, WeirPanelOverflow *));
+ABI(weir_panel_batch_long, int (*)(const WeirProgram *, const double *const *, size_t, const size_t *, const size_t *, size_t, size_t, size_t, double *, char *, size_t, WeirPanelOverflow *));
 ABI(weir_panel_stream_new, WeirPanelStream * (*)(const WeirProgram *));
 ABI(weir_panel_stream_free, void (*)(WeirPanelStream *));
 ABI(weir_stream_update_panel, int (*)(WeirPanelStream *, const double *, size_t, const uint8_t *, size_t, double *, size_t));
@@ -463,11 +464,28 @@ int main(int argc, char **argv) {
     weir_panel_stream_free(ps);
     {
         double grid_x[4] = {1.0, 2.0, 3.0, 4.0}, grid_t[4] = {0.0, 1.0, 0.0, 1.0}, gout[4];
-        uint8_t mask[3] = {1, 1, 1};
+        uint8_t mask[4] = {1, 1, 1, 1};
+        /* the same panel as present cells, timestamp-major, lanes in any order within a row */
+        double long_x[4] = {3.0, 1.0, 2.0, 4.0}, long_t[4] = {0.0, 0.0, 1.0, 1.0}, lout[4];
+        size_t lrow[4] = {0, 0, 1, 1}, llane[4] = {1, 0, 0, 1}, k;
+        WeirPanelOverflow ov;
         char err[256];
         cols[0] = grid_x;
         cols[1] = grid_t;
         CHECK(weir_panel_batch(p, cols, 2, mask, 2, 2, gout, err, sizeof err, NULL) == WEIR_OK, "%s", err);
+        cols[0] = long_x;
+        cols[1] = long_t;
+        CHECK(weir_panel_batch_long(p, cols, 2, lrow, llane, 4, 2, 2, lout, err, sizeof err, &ov) == WEIR_OK, "%s", err);
+        CHECK(ov.count == 0, "no overflow");
+        for (k = 0; k < 4; k++) {
+            CHECK(same(lout[k], gout[llane[k] * 2 + lrow[k]]), "long cell %zu differs from the grid", k);
+        }
+        lrow[2] = 0; lrow[1] = 1; /* rows 0, 1, 0, 1: not timestamp-major */
+        CHECK(weir_panel_batch_long(p, cols, 2, lrow, llane, 4, 2, 2, lout, err, sizeof err, NULL) == WEIR_REJECTED,
+              "cells out of order");
+        CHECK(contains(err, "timestamp-major") && contains(weir_last_error(), "timestamp-major"), "%s", err);
+        CHECK(weir_panel_batch_long(p, cols, 2, NULL, llane, 4, 2, 2, lout, err, sizeof err, NULL) == WEIR_REJECTED,
+              "NULL rows");
     }
 
     weir_program_free(p);

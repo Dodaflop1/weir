@@ -795,11 +795,11 @@ class Signal:
             arr = frames.as_float64(long.src[name], name)
             arrays.append(ticks.tick_counts(arr, ty.tick, name) if ty.tick is not None else arr)
         arrays += self._derived_columns(arrays)
-        grids = [panel.lay_out(g, a) for a in arrays]
-        # the long rows label an overflow warning; the Rust engine needs them only for a ticked program
-        rows = g.rows if getattr(program, "_ticked", True) else None
-        out = program.batch_panel(grids, g.presence, rows)  # (k, T, N)
-        return panel.gather(g, out), long, g  # (k, R): each long row's cell
+        # the long layout (LUC-57): the present cells only, timestamp-major, never a timestamps x instruments grid
+        columns, t, lane, cells = panel.to_engine(g, arrays)
+        T, N = g.shape
+        out = program.batch_panel_long(columns, t, lane, N, T, cells)  # (k, R), timestamp-major
+        return panel.from_engine(out, cells), long, g  # (k, R): in the long rows' order
 
     def _panel_warnings(self, g) -> None:
         """W0901 (probably survivor-only data) and, for a program with `cs_*`
@@ -809,11 +809,11 @@ class Signal:
         message = panel.survivor_only(g)
         if message:
             warnings.warn(message, WeirWarning, stacklevel=4)
-        T = g.presence.shape[0]
+        T, R = g.shape[0], len(g.t)
         compares = any(n.op in CS_OPS and n.op != "cs_account" for n in self.ir.walk())  # not just an account sum
-        if compares and T and g.presence.sum() / T < 2.0:
+        if compares and T and R / T < 2.0:
             warnings.warn(f"W0902: `{self.name}` compares instruments, but its cross-sections hold "
-                          f"{g.presence.sum() / T:.2f} instruments on average: `cs_*` ops only see instruments "
+                          f"{R / T:.2f} instruments on average: `cs_*` ops only see instruments "
                           "present at exactly the same timestamp, so put the data on a common clock first",
                           WeirWarning, stacklevel=4)
 

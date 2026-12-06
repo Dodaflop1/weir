@@ -15,7 +15,10 @@
 //! - **panel strategies** (phase 5): each lane's broker is the strategy run
 //!   alone on that instrument's rows with its sleeve, the account outputs are
 //!   the sleeves' latest values summed in lane order, and both schedules
-//!   agree on random OHLC panels with gaps, listings and delistings.
+//!   agree on random OHLC panels with gaps, listings and delistings;
+//! - **the long layout** (LUC-57): `backtest_panel_long` on a panel's
+//!   present cells, timestamp-major with the lanes of each row shuffled,
+//!   gives every cell the bits `backtest_panel` gives it on the grid.
 
 use std::path::{Path, PathBuf};
 
@@ -78,6 +81,66 @@ pub(crate) fn batch(p: &Program, d: &Panel) -> Vec<f64> {
     out
 }
 
+/// A panel's present cells in the long layout, timestamp-major: `(row, lane,
+/// columns)`. An odd `seed` shuffles the lanes within each row (any order is
+/// allowed there); an even one keeps them in lane order.
+pub(crate) fn long_cells(d: &Panel, seed: u64) -> (Vec<usize>, Vec<usize>, Vec<Vec<f64>>) {
+    let (n, t) = (d.lanes, d.rows);
+    let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1);
+    let (mut row, mut lane) = (Vec::new(), Vec::new());
+    for r in 0..t {
+        let mut here: Vec<usize> = (0..n).filter(|&l| d.presence[l * t + r]).collect();
+        if seed % 2 == 1 {
+            for i in (1..here.len()).rev() {
+                here.swap(i, rng.below(i as u64 + 1) as usize);
+            }
+        }
+        for l in here {
+            row.push(r);
+            lane.push(l);
+        }
+    }
+    let cols = d.cols.iter().map(|c| row.iter().zip(&lane).map(|(&r, &l)| c[l * t + r]).collect()).collect();
+    (row, lane, cols)
+}
+
+/// The batch schedule on the long layout (`long_cells`), laid back onto
+/// `batch`'s (k, lanes, rows) layout with NaN where absent.
+pub(crate) fn batch_long(p: &Program, d: &Panel, seed: u64) -> Vec<f64> {
+    let (n, t, k) = (d.lanes, d.rows, p.outputs().len());
+    let (row, lane, cols) = long_cells(d, seed);
+    let refs: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
+    let cells = row.len();
+    let mut out = vec![0.0; k * cells];
+    p.backtest_panel_long(&refs, &row, &lane, n, t, &mut out).unwrap();
+    let mut dense = vec![f64::NAN; k * n * t];
+    for j in 0..k {
+        for i in 0..cells {
+            dense[(j * n + lane[i]) * t + row[i]] = out[j * cells + i];
+        }
+    }
+    dense
+}
+
+/// Where the long layout differs from the dense grid, if anywhere: every
+/// output of every cell, bit for bit, and the overflow reports.
+pub(crate) fn long_mismatch(p: &Program, d: &Panel, seed: u64) -> Option<String> {
+    let (n, t) = (d.lanes, d.rows);
+    let refs: Vec<&[f64]> = d.cols.iter().map(Vec::as_slice).collect();
+    let mut dense = vec![0.0; p.outputs().len() * n * t];
+    let a = p.backtest_panel(&refs, &d.presence, n, t, &mut dense).unwrap();
+    let long = batch_long(p, d, seed);
+    if let Some(i) = dense.iter().zip(&long).position(|(x, y)| !same(*x, *y)) {
+        let (j, l, r) = (i / (n * t), i / t % n, i % t);
+        return Some(format!("seed {seed}: output {j}, lane {l}, row {r}: {} (dense) != {} (long)", dense[i], long[i]));
+    }
+    let (row, lane, cols) = long_cells(d, seed);
+    let refs: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
+    let mut out = vec![0.0; p.outputs().len() * row.len()];
+    let b = p.backtest_panel_long(&refs, &row, &lane, n, t, &mut out).unwrap();
+    (a != b).then(|| format!("seed {seed}: overflows {a:?} (dense) != {b:?} (long)"))
+}
+
 /// The row schedule, one cross-section per row, a lane added when it first
 /// appears: the same layout as `batch`.
 pub(crate) fn live(p: &Program, d: &Panel) -> Vec<f64> {
@@ -116,12 +179,16 @@ fn golden_mismatch(name: &str, d: &Panel, cells: &[(usize, usize, Vec<f64>)], go
     None
 }
 
-/// Every golden panel through both schedules: the first mismatch, if any.
+/// Every golden panel through both schedules, and the batch schedule on
+/// both layouts: the first mismatch, if any.
 pub(crate) fn check_goldens() -> Option<String> {
     for name in GOLDENS {
         let (p, d, cells) = read_golden(name);
         if let Some(m) = golden_mismatch(name, &d, &cells, &batch(&p, &d)) {
             return Some(format!("backtest: {m}"));
+        }
+        if let Some(m) = golden_mismatch(name, &d, &cells, &batch_long(&p, &d, 1)) {
+            return Some(format!("backtest_panel_long: {m}"));
         }
         if let Some(m) = golden_mismatch(name, &d, &cells, &live(&p, &d)) {
             return Some(format!("live: {m}"));
@@ -731,4 +798,100 @@ fn planted_sleeves_in_value_order_are_caught() {
 fn planted_stale_new_lane_is_caught_on_strategies() {
     // a lane that lists late must start with a fresh broker and its own sleeve
     assert_caught(Bug::StaleNewLane, || strategy_schedules_mismatch(&strategy_program(), 0..30));
+}
+
+// ------------------------------------------------------------ the long layout
+
+/// Programs and panels of every kind: the goldens, `cs` programs and plain
+/// programs on random panels, and panel strategies (delistings, gaps, NaN
+/// bars) on random OHLC panels. The portfolio's are in `portfolio_tests.rs`.
+fn long_layout_mismatch(seeds: std::ops::Range<u64>) -> Option<String> {
+    for name in GOLDENS {
+        let (p, d, _) = read_golden(name);
+        for seed in 0..2 {
+            if let Some(m) = long_mismatch(&p, &d, seed) {
+                return Some(format!("{name}: {m}"));
+            }
+        }
+    }
+    let programs = cs_programs().into_iter().map(|p| (p, false)).chain(plain_programs());
+    for (i, (p, ints)) in programs.enumerate() {
+        for seed in seeds.clone() {
+            let d = random_panel_of(&p, seed * 31 + i as u64, ints);
+            if let Some(m) = long_mismatch(&p, &d, seed) {
+                return Some(format!("program {i}: {m}"));
+            }
+        }
+    }
+    let p = strategy_program();
+    seeds.clone().find_map(|seed| long_mismatch(&p, &strategy_panel(seed), seed).map(|m| format!("strategy: {m}")))
+}
+
+#[test]
+fn the_long_layout_equals_the_dense_grid() {
+    assert_eq!(long_layout_mismatch(0..40), None);
+}
+
+#[test]
+fn backtest_panel_long_checks_its_cells() {
+    let p = cs_programs().pop().unwrap(); // two inputs, two outputs
+    let col = [1.0; 4];
+    let mut out = [0.0; 8];
+    let run = |cols: &[&[f64]], row: &[usize], lane: &[usize], out: &mut [f64]| {
+        p.backtest_panel_long(cols, row, lane, 3, 2, out)
+    };
+    let (row, lane) = ([0, 0, 1, 1], [2, 0, 0, 1]);
+    assert!(run(&[&col, &col], &row, &lane, &mut out).is_ok());
+    assert_eq!(run(&[&col], &row, &lane, &mut out), Err(TickError::InputCount { expected: 2, got: 1 }));
+    assert_eq!(run(&[&col, &col], &row, &lane[..3], &mut out), Err(TickError::CellsLength { expected: 4, got: 3 }));
+    assert_eq!(run(&[&col, &col[..3]], &row, &lane, &mut out),
+               Err(TickError::ColumnLength { input: 1, expected: 4, got: 3 }));
+    assert_eq!(run(&[&col, &col], &row, &lane, &mut out[..7]), Err(TickError::OutputCount { expected: 8, got: 7 }));
+    assert_eq!(run(&[&col, &col], &[0, 0, 2, 2], &lane, &mut out),
+               Err(TickError::CellOutOfRange { cell: 2, row: 2, lane: 0, rows: 2, lanes: 3 }));
+    assert_eq!(run(&[&col, &col], &row, &[2, 0, 3, 1], &mut out),
+               Err(TickError::CellOutOfRange { cell: 2, row: 1, lane: 3, rows: 2, lanes: 3 }));
+    assert_eq!(run(&[&col, &col], &[0, 1, 0, 1], &lane, &mut out),
+               Err(TickError::CellsOutOfOrder { cell: 2, row: 0, previous: 1 }));
+    assert_eq!(run(&[&col, &col], &row, &[2, 0, 0, 0], &mut out), Err(TickError::DuplicateCell { cell: 3, row: 1, lane: 0 }));
+    let e = run(&[&col, &col], &[0, 1, 0, 1], &lane, &mut out).unwrap_err().to_string();
+    assert!(e.contains("timestamp-major"), "{e}");
+    // no cells, and rows with no cell
+    assert!(p.backtest_panel_long(&[&[], &[]], &[], &[], 0, 5, &mut []).is_ok());
+    assert!(p.backtest_panel_long(&[&col[..1], &col[..1]], &[4], &[0], 1, 5, &mut out[..2]).is_ok());
+}
+
+#[test]
+fn backtest_panel_long_checks_each_lanes_timestamps_as_the_grid_does() {
+    let (p, d, _) = read_golden("v7_panel_cs");
+    let (n, t) = (d.lanes, d.rows);
+    let long_err = |d: &Panel| {
+        let (row, lane, cols) = long_cells(d, 1);
+        let refs: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
+        p.backtest_panel_long(&refs, &row, &lane, n, t, &mut vec![0.0; p.outputs().len() * row.len()]).err()
+    };
+    let dense_err = |d: &Panel| {
+        let refs: Vec<&[f64]> = d.cols.iter().map(Vec::as_slice).collect();
+        p.backtest_panel(&refs, &d.presence, n, t, &mut vec![0.0; p.outputs().len() * n * t]).err()
+    };
+    let mut bad = d.clone();
+    for (lane, value) in [(5, 0.0), (3, 0.0), (6, f64::NAN)] {
+        let rows: Vec<usize> = (0..t).filter(|&r| d.presence[lane * t + r]).collect();
+        bad.cols[3][lane * t + rows[2]] = value;
+        let e = dense_err(&bad);
+        assert!(e.is_some());
+        assert_eq!(long_err(&bad), e, "lane {lane}");
+    }
+}
+
+#[test]
+fn planted_off_by_one_lane_map_is_caught() {
+    assert_caught(Bug::LongLaneOffByOne, || long_layout_mismatch(0..10));
+    assert_caught(Bug::LongLaneOffByOne, check_goldens);
+}
+
+#[test]
+fn planted_cs_reading_another_row_is_caught() {
+    // shared by both layouts, so they still agree with each other: the goldens (Rust == Python) catch it
+    assert_caught(Bug::CsReadsOtherRow, check_goldens);
 }

@@ -701,21 +701,20 @@ class PlantedBugs(unittest.TestCase):
         forward-filled gap), planted by filling the panel's gaps before the
         engine sees them: the pending-order hand case catches it. (The Rust
         engine's version, in its live schedule only, is in panel_tests.rs.)"""
-        real = panel.grid
-
-        def ffilled(long):
-            g = real(long)
+        def ffilled(g, arrays):  # the engine's cells: every lane's gaps filled with its last bar
             first = np.argmax(g.presence, axis=0)
             last = g.presence.shape[0] - 1 - np.argmax(g.presence[::-1], axis=0)
             rows = np.arange(g.presence.shape[0])[:, None]
-            g.presence = (rows >= first) & (rows <= last)  # every lane steps through its gaps
-            g.rows = np.maximum.accumulate(np.where(g.rows >= 0, g.rows, -1), axis=0)
-            return g
+            fill = (rows >= first) & (rows <= last)  # every lane steps through its gaps
+            src = np.maximum.accumulate(np.where(g.rows >= 0, g.rows, -1), axis=0)
+            ti, li = np.nonzero(fill)  # timestamp-major
+            return [np.asarray(a)[src[ti, li]] for a in arrays], ti, li, g.rows[ti, li]
 
-        def lay_out(g, values):
-            out = np.full(g.presence.shape, np.nan)
-            out[g.presence] = np.asarray(values)[g.rows[g.presence]]
-            return out
+        def from_engine(out, cells):  # the real cells back to the long rows; the filled ones dropped
+            keep = cells >= 0
+            res = np.empty((out.shape[0], int(keep.sum())))
+            res[:, cells[keep]] = out[:, keep]
+            return res
 
         def check():
             try:
@@ -724,7 +723,7 @@ class PlantedBugs(unittest.TestCase):
                 return str(e)
             return None
 
-        self.assert_caught(mock.patch.multiple(panel, grid=ffilled, lay_out=lay_out), check)
+        self.assert_caught(mock.patch.multiple(panel, to_engine=ffilled, from_engine=from_engine), check)
 
 
 if __name__ == "__main__":

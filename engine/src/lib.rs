@@ -23,8 +23,10 @@
 //! ```
 //!
 //! **Many instruments** (a *panel*, design 0004): [`Program::backtest_panel`]
-//! runs lane-major grids with a presence mask, and a [`PanelStream`] takes
-//! one cross-section per call. Each instrument (*lane*) has its own kernel
+//! runs lane-major grids with a presence mask, [`Program::backtest_panel_long`]
+//! the same run from the present cells only (memory proportional to the
+//! bars, for sparse panels), and a [`PanelStream`] takes one cross-section
+//! per call. Each instrument (*lane*) has its own kernel
 //! state and steps only on its own rows; the `cs_*` ops (`cs_rank`,
 //! `cs_zscore`, ...) compare the lanes present at the same row. A panel
 //! strategy (IR 8) runs one broker per lane, each with its own sleeve of the
@@ -438,6 +440,111 @@ impl Program {
             }
         }
         let o = panel::run(&self.inner.ir, inputs, presence, lanes, rows, out);
+        Ok(PanelOverflows { count: o.count, first: o.first })
+    }
+
+    /// Run over a whole panel given as its present cells only (the
+    /// backtest schedule, LUC-57): the same run as
+    /// [`Program::backtest_panel`], with memory proportional to the cells
+    /// rather than to `lanes * rows`. For sparse panels (instruments that
+    /// list and delist over a long history) the dense grid is mostly absent
+    /// cells; this layout never builds it.
+    ///
+    /// Cell i sits at grid row `row[i]` of lane `lane[i]`, and the cells are
+    /// **timestamp-major**: `row` never decreases. Within a row the lanes may
+    /// come in any order, each at most once. Grid rows with no cell are
+    /// allowed: they are rows where no lane is present.
+    ///
+    /// - `inputs` holds one slice of `row.len()` values per input: input c
+    ///   of cell i is `inputs[c][i]`.
+    /// - `out` holds `outputs().len() * row.len()` values: output j of cell i
+    ///   is `out[j * row.len() + i]`, the same bits [`Program::backtest_panel`]
+    ///   writes to that cell.
+    ///
+    /// Each lane's timestamps must not go backwards. Overflows are reported
+    /// by grid row and lane, as [`Program::backtest_panel`] reports them.
+    ///
+    /// ```
+    /// use weir_signals::Program;
+    ///
+    /// // `cs_demean(close)`, on the panel of `backtest_panel`'s example, cell by cell
+    /// let ir = "weir-ir 7\nsignal demeaned\ninput 0 close Price\noutput 0 value Price\n\
+    ///           inputs 1\nlanes 1\nnodes 4\ninput 0 1 0.0\nconst 0 1 nan\nconst 0 1 nan\n\
+    ///           cs_demean 3 0 1 2 0\noutput 3\n";
+    /// let program = Program::from_ir(ir)?;
+    /// let (lanes, rows) = (2, 2);
+    /// let row = [0, 0, 1];  // grid row 0 holds lanes 1 and 0, row 1 lane 0 alone
+    /// let lane = [1, 0, 0];
+    /// let close = [20.0, 10.0, 11.0];
+    /// let mut out = [0.0; 3];
+    /// program.backtest_panel_long(&[&close], &row, &lane, lanes, rows, &mut out)?;
+    /// assert_eq!(out, [5.0, -5.0, 0.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn backtest_panel_long(&self, inputs: &[&[f64]], row: &[usize], lane: &[usize], lanes: usize, rows: usize,
+                               out: &mut [f64]) -> Result<PanelOverflows, TickError> {
+        let (n, k, cells) = (self.inner.inputs.len(), self.inner.outputs.len(), row.len());
+        if inputs.len() != n {
+            return Err(TickError::InputCount { expected: n, got: inputs.len() });
+        }
+        if lane.len() != cells {
+            return Err(TickError::CellsLength { expected: cells, got: lane.len() });
+        }
+        if let Some((input, c)) = inputs.iter().enumerate().find(|(_, c)| c.len() != cells) {
+            return Err(TickError::ColumnLength { input, expected: cells, got: c.len() });
+        }
+        if out.len() != cells.saturating_mul(k) {
+            return Err(TickError::OutputCount { expected: cells.saturating_mul(k), got: out.len() });
+        }
+        // each lane's last row so far: a repeat at the same row is a duplicate (rows never decrease)
+        let mut seen = vec![usize::MAX; lanes];
+        let mut previous = 0;
+        for (cell, (&r, &l)) in row.iter().zip(lane).enumerate() {
+            if r >= rows || l >= lanes {
+                return Err(TickError::CellOutOfRange { cell, row: r, lane: l, rows, lanes });
+            }
+            if r < previous {
+                return Err(TickError::CellsOutOfOrder { cell, row: r, previous });
+            }
+            if seen[l] == r {
+                return Err(TickError::DuplicateCell { cell, row: r, lane: l });
+            }
+            seen[l] = r;
+            previous = r;
+        }
+        drop(seen);
+        // timestamps lane by lane, in row order: the same checks, in the same order, as `backtest_panel`
+        if !self.inner.time_inputs.is_empty() {
+            let mut first = vec![0usize; lanes + 1];
+            for &l in lane {
+                first[l + 1] += 1;
+            }
+            for l in 0..lanes {
+                first[l + 1] += first[l];
+            }
+            let mut by_lane = vec![0usize; cells];
+            let mut cursor = first[..lanes].to_vec();
+            for (i, &l) in lane.iter().enumerate() {
+                by_lane[cursor[l]] = i;
+                cursor[l] += 1;
+            }
+            for &input in &self.inner.time_inputs {
+                for l in 0..lanes {
+                    let mut last = f64::NEG_INFINITY;
+                    for &i in &by_lane[first[l]..first[l + 1]] {
+                        let got = inputs[input][i];
+                        if got.is_nan() {
+                            return Err(TickError::LaneTimeIsNan { input, lane: l, row: Some(row[i]) });
+                        }
+                        if got < last {
+                            return Err(TickError::LaneTimeWentBack { input, lane: l, row: Some(row[i]), last, got });
+                        }
+                        last = got;
+                    }
+                }
+            }
+        }
+        let o = panel::run_long(&self.inner.ir, inputs, row, lane, lanes, rows, out);
         Ok(PanelOverflows { count: o.count, first: o.first })
     }
 
@@ -1160,6 +1267,45 @@ pub enum TickError {
         /// For a backtest, the grid row; `None` for a single cross-section.
         row: Option<usize>,
     },
+    /// [`Program::backtest_panel_long`]: the lane list's length differs from the row list's.
+    CellsLength {
+        /// The row list's length (the number of cells).
+        expected: usize,
+        /// The lane list's length.
+        got: usize,
+    },
+    /// [`Program::backtest_panel_long`]: a cell's row or lane is outside the grid.
+    CellOutOfRange {
+        /// The cell.
+        cell: usize,
+        /// Its grid row.
+        row: usize,
+        /// Its lane.
+        lane: usize,
+        /// The grid's rows.
+        rows: usize,
+        /// The grid's lanes.
+        lanes: usize,
+    },
+    /// [`Program::backtest_panel_long`]: the cells are not timestamp-major (a
+    /// cell's row is before the previous cell's).
+    CellsOutOfOrder {
+        /// The cell.
+        cell: usize,
+        /// Its grid row.
+        row: usize,
+        /// The previous cell's grid row.
+        previous: usize,
+    },
+    /// [`Program::backtest_panel_long`]: two cells at the same row and lane.
+    DuplicateCell {
+        /// The second of the two cells.
+        cell: usize,
+        /// Their grid row.
+        row: usize,
+        /// Their lane.
+        lane: usize,
+    },
 }
 
 impl fmt::Display for TickError {
@@ -1202,6 +1348,21 @@ impl fmt::Display for TickError {
             }
             TickError::LaneTimeIsNan { input, lane, row: Some(row) } => {
                 write!(f, "timestamp input {input} of lane {lane} is NaN at row {row}")
+            }
+            TickError::CellsLength { expected, got } => {
+                write!(f, "the lane list must hold one lane per cell ({expected}), but holds {got}")
+            }
+            TickError::CellOutOfRange { cell, row, lane, rows, lanes } => write!(
+                f,
+                "cell {cell} is at row {row} of lane {lane}, outside the grid of {rows} rows and {lanes} lanes"
+            ),
+            TickError::CellsOutOfOrder { cell, row, previous } => write!(
+                f,
+                "cell {cell} is at row {row}, before the previous cell's row {previous}: cells must be \
+                 timestamp-major (sorted by row)"
+            ),
+            TickError::DuplicateCell { cell, row, lane } => {
+                write!(f, "cell {cell} repeats row {row} of lane {lane}: each lane has at most one cell per row")
             }
         }
     }

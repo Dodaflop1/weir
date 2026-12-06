@@ -3,9 +3,10 @@
 No real data is needed. The tests check the study's plumbing: membership is
 chosen from the previous month only, entries happen only while a coin is a
 member, no position is carried across a gap in a coin's data, the BTC sleeve
-equals the strategy run alone, the engines agree, the panel run in groups
-of coins is the same backtest as one panel run, and the random-entry
-control's entries fall in member months.
+equals the strategy run alone, the engines agree, one panel run is the same
+backtest as the panel run in groups of coins (the study's workaround before
+LUC-57, kept here as a regression check), and the random-entry control's
+entries fall in member months.
 """
 
 import importlib.util
@@ -172,29 +173,60 @@ class Strategies(unittest.TestCase):
         self.assertAlmostEqual(tc["per_member_year"], len(res.trades) / yrs.sum())
 
 
-class Groups(unittest.TestCase):
-    def test_groups_equal_one_panel_run(self):
-        # sleeves never interact: the panel run in groups is the same backtest as one panel run
+# --- the panel in groups of coins: how the study ran before LUC-57, now the check on one panel run -------------
+class Split:
+    """The panel cut into `groups` groups of coins (every `groups`-th name), with the whole panel's delisting
+    flags (a group's own last bar can come before the panel's)."""
+
+    def __init__(self, long: pd.DataFrame, groups: int):
+        self.long = long
+        inst = long.index.get_level_values("instrument")
+        t = long.index.get_level_values(0)
+        last = pd.Series(t, index=inst).groupby(level=0).max().reindex(inst).to_numpy()
+        self.delist = ((t.to_numpy() == last) & (last < t.max())).astype(float)
+        names = sorted(inst.unique())
+        self.groups = [names[k::groups] for k in range(groups)]
+        self.pos = [np.flatnonzero(inst.isin(g)) for g in self.groups]
+
+    def frame(self, k: int, delist_input: str) -> pd.DataFrame:
+        return self.long.iloc[self.pos[k]].assign(**{delist_input: self.delist[self.pos[k]]})
+
+
+def grouped_run(strat, split: Split):
+    """Every group with every sleeve: (bars of every sleeve in the long frame's order, trades, the account as the
+    sum of the groups' accounts less the other groups' idle sleeves, (groups - 1) x capital)."""
+    parts = [strat.backtest(split.frame(k, strat.DELIST_INPUT)) for k in range(len(split.groups))]
+    bars = pd.concat([p.bars.drop(columns=["account_equity", "account_cash"]) for p in parts]).sort_index()
+    trades = pd.concat([p.trades for p in parts if len(p.trades)], ignore_index=True)
+    idx = parts[0].equity.index
+    for p in parts[1:]:
+        idx = idx.union(p.equity.index)
+    total = sum(p.equity.reindex(idx).ffill().fillna(strat.capital) for p in parts)
+    return bars, trades, (total - (len(parts) - 1) * strat.capital).rename("equity")
+
+
+class OnePanel(unittest.TestCase):
+    def test_one_panel_run_equals_the_groups(self):
+        # sleeves never interact: one panel run is the same backtest as the panel run in groups
         long = bars_15m(N=7, days=90, seed=6)
         # one coin ends early (a delisting); in its group no other coin reaches the panel's last bar
         rows = (long.index.get_level_values("instrument") == "C03USDT") & \
                (long.index.get_level_values(0) >= pd.Timestamp("2021-03-01", tz="UTC"))
         long = long[~rows]
-        split = st.Split(long, groups=3)
+        split = Split(long, groups=3)
         for key, spec in st.STRATEGIES.items():
             strat = spec["build"](n_of(long), spec["costs"][1])
-            one = strat.backtest(long)
-            grouped = st.run(strat, split)
-            self.assertTrue(one.bars.index.equals(grouped.bars.index))
-            for c in grouped.bars.columns:
-                np.testing.assert_array_equal(one.bars[c].to_numpy(dtype=float), grouped.bars[c].to_numpy(dtype=float),
+            one = st.run(strat, long)
+            bars, trades, equity = grouped_run(strat, split)
+            self.assertTrue(one.bars.index.equals(bars.index))
+            for c in bars.columns:
+                np.testing.assert_array_equal(one.bars[c].to_numpy(dtype=float), bars[c].to_numpy(dtype=float),
                                               err_msg=f"{key} {c}")
-            np.testing.assert_allclose(one.equity.to_numpy(), grouped.equity.to_numpy(), rtol=1e-12)
-            self.assertTrue(one.equity.index.equals(grouped.equity.index))
+            np.testing.assert_allclose(one.equity.to_numpy(), equity.to_numpy(), rtol=1e-12)
+            self.assertTrue(one.equity.index.equals(equity.index))
             pd.testing.assert_frame_equal(one.trades.sort_values(["instrument", "entry_bar"]).reset_index(drop=True),
-                                          grouped.trades.sort_values(["instrument", "entry_bar"]).reset_index(drop=True))
-            eq = st.run(strat, split, equity_only=True)
-            pd.testing.assert_series_equal(eq, grouped.equity)
+                                          trades.sort_values(["instrument", "entry_bar"]).reset_index(drop=True))
+            pd.testing.assert_series_equal(st.run(strat, long, equity_only=True), one.equity)
         self.assertGreater((one.trades["reason"] == "close").sum() + len(one.open_trades), 0)
 
 
@@ -202,8 +234,7 @@ class Control(unittest.TestCase):
     def test_random_entries_only_in_member_months(self):
         long = bars_15m(N=3, days=60, seed=5)
         strat = st.ut_bot_panel(n_of(long))
-        split = st.Split(long, groups=2)
-        res = st.run(strat, split)
+        res = st.run(strat, long)
         plan = st.control_plan(res, long)
         member = long["member"].to_numpy() > 0.5
         self.assertEqual(sum(len(s) for _, s in plan), int(res.bars["entry_price"].notna().sum()))
@@ -212,22 +243,22 @@ class Control(unittest.TestCase):
             self.assertTrue((sides == 1.0).all())
         # with exactly as many member bars as entries, every run places them on the same bars
         tight = [(room[:len(sides)], sides) for room, sides in plan]
-        ctl = st.random_entry_control(strat, split, tight, 0.0, runs=3, seed=0, workers=1)
+        ctl = st.random_entry_control(strat, long, tight, 0.0, runs=3, seed=0, workers=1)
         self.assertEqual(len(set(np.round(ctl["runs"], 12))), 1)
         # ... and those entries are where the random run trades
         entry = np.zeros(len(long))
         for room, sides in tight:
             entry[room] = sides
         probe = strat.with_entries()
-        r = st.run(probe, split, extra={probe.ENTRY_INPUT: entry})
+        r = st.run(probe, long, extra={probe.ENTRY_INPUT: entry})
         for name in st.cu.instruments(long):
             fills = np.flatnonzero(r[name].bars["entry_price"].notna().to_numpy())
             own = long.xs(name, level="instrument")["member"].to_numpy()
             self.assertTrue((own[fills - 1] == 1.0).all(), name)   # the signal bar before each fill
-        self.assertAlmostEqual(ctl["runs"][0], r.stats()["sharpe"], places=12)
+        self.assertAlmostEqual(ctl["runs"][0], r.stats(periods=st.PERIODS, freq=st.FREQ)["sharpe"], places=12)
         # two forked workers where the platform can fork; elsewhere workers=2 falls back to the serial loop
-        two = st.random_entry_control(strat, split, plan, 0.0, runs=2, seed=1, workers=2)
-        one = st.random_entry_control(strat, split, plan, 0.0, runs=2, seed=1, workers=1)
+        two = st.random_entry_control(strat, long, plan, 0.0, runs=2, seed=1, workers=2)
+        one = st.random_entry_control(strat, long, plan, 0.0, runs=2, seed=1, workers=1)
         np.testing.assert_array_equal(one["runs"], two["runs"])
 
 
