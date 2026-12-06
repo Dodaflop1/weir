@@ -1,0 +1,1026 @@
+"""Parameter sweeps (design 0017, phase 2): ``weir.sweep``.
+
+A parameter is an argument of a factory (D1): ``make(**setting)`` returns a
+``@strategy``, ``@portfolio`` or ``@signal``, and each setting compiles to
+the ordinary program it would be deployed as. The sweep runs every distinct
+program through the same prepare and run steps as ``backtest``, reduces the
+engine's raw outputs at once to what the statistics need (D16: the
+``stats()`` row, the per-period returns, the closed trades' exit periods and
+P&L), and drops the rest. So each row is bit for bit its setting run alone
+(D13), whatever the number of workers or the order they finish in.
+
+    sw = weir.sweep(make, data, grid={"key": [0.5, 1.0, 2.0], "atr_period": [10, 14]},
+                    reference={"key": 1.0, "atr_period": 10}, periods=365, freq="D")
+    sw.table, sw.returns, sw.best(), sw.result(3), sw.program(3), sw.curve(3), sw.report()
+
+Settings run in worker processes (D2): forked where ``fork`` is the
+platform's safe default (Linux), spawned elsewhere (Windows, macOS), where
+``make`` and ``score`` must be importable functions. ``workers="threads:n"``
+runs threads instead, for small sweeps and the Python engine's tests;
+``workers=1`` runs in this process.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import heapq
+import itertools
+import math
+import os
+import pickle
+import sys
+import threading
+import uuid
+import warnings
+from collections import OrderedDict
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
+
+import numpy as np
+
+from . import engine_py, frames, panel
+from .compiler import Layout, Signal, _engine
+from .orders import EXIT2_EMPTY, Strategy
+from .portfolio import Portfolio, PortfolioResult
+from .snapshot import fingerprint as _ir_fingerprint
+
+STATS = ("sharpe", "sharpe_lo", "sharpe_hi", "return_pct", "max_drawdown_pct", "trades", "win_rate_pct",
+         "profit_factor", "halves")
+SCORE_STATS = ("sharpe", "sharpe_lo", "sharpe_hi", "score_mean", "periods")
+META = ("fingerprint", "same_as", "error")
+# the portfolio outputs `PortfolioResult` reads (its account, its fills and its episodes)
+_PORTFOLIO_COLUMNS = ("equity", "cash", "turnover", "rebalanced", "scaled", "clipped", "shortfalls", "weight",
+                      "fill_qty", "fill_price", "fill_cost", "fill_reason", "delist_qty", "delist_price",
+                      "delist_cost")
+_LAYOUT_CAP = 4  # layouts kept per process: settings with their own columns each have one
+
+
+# ----------------------------------------------------------------------------- settings
+def _expand(grid, settings) -> tuple[list[dict], list]:
+    """(settings in row order, parameter names). A grid is the Cartesian
+    product in the dict's key order, the last key varying fastest (§4.1)."""
+    if (grid is None) == (settings is None):
+        raise TypeError("give the settings as grid={name: [values]} or settings=[{...}, ...] (or a DataFrame), "
+                        "one of the two")
+    if grid is not None:
+        if not isinstance(grid, dict) or not grid:
+            raise TypeError("grid= must be a non-empty dict of parameter name -> list of values")
+        names = list(grid)
+        values = []
+        for name, v in grid.items():
+            if isinstance(v, (str, bytes)) or not hasattr(v, "__iter__"):
+                raise TypeError(f"grid[{name!r}] must be a list of values, not {type(v).__name__}")
+            values.append(list(v))
+        return [dict(zip(names, combo)) for combo in itertools.product(*values)], names
+    if hasattr(settings, "to_dict") and hasattr(settings, "columns"):  # a DataFrame, e.g. random_settings(...)
+        return [dict(r) for r in settings.to_dict("records")], list(settings.columns)
+    rows, names = [], []
+    for s in settings:
+        if not isinstance(s, dict):
+            raise TypeError(f"settings= must hold dicts of parameter name -> value, not {type(s).__name__}")
+        rows.append(dict(s))
+        names += [k for k in s if k not in names]
+    return rows, names
+
+
+def _same_setting(a: dict, b: dict) -> bool:
+    if a.keys() != b.keys():
+        return False
+    for k in a:
+        x, y = a[k], b[k]
+        if x is y:
+            continue
+        try:
+            if bool(x == y):
+                continue
+        except Exception:  # noqa: BLE001 - values that don't compare (arrays): different
+            return False
+        return False
+    return True
+
+
+def _build(make, setting) -> tuple:
+    """``make(**setting)`` as (program, extra columns)."""
+    out = make(**setting)
+    extra = {}
+    if isinstance(out, tuple):
+        if len(out) != 2 or not isinstance(out[1], dict):
+            raise TypeError("make(**setting) must return a program, or (program, {column name: values})")
+        out, extra = out
+    if not isinstance(out, Signal):
+        raise TypeError(f"make(**setting) must return a @strategy, @portfolio or @signal (or (program, columns)), "
+                        f"not {type(out).__name__}")
+    return out, extra
+
+
+def _kind(prog) -> str:
+    return "portfolio" if isinstance(prog, Portfolio) else "strategy" if isinstance(prog, Strategy) else "signal"
+
+
+def _digest(extra: dict) -> bytes:
+    """The identity of a setting's own columns (§3, per-setting inputs)."""
+    if not extra:
+        return b""
+    h = hashlib.sha256()
+    try:
+        for k in sorted(extra, key=str):
+            h.update(repr(k).encode())
+            h.update(pickle.dumps(extra[k], protocol=4))
+    except Exception:  # noqa: BLE001 - unpicklable columns: never shared with another setting
+        return os.urandom(16)
+    return h.digest()
+
+
+def _program_key(prog, extra) -> tuple:
+    """(dedupe key or None, fingerprint or None). Equal keys mean the same
+    program text (compared through its SHA-256, so a collision of the 64-bit
+    fingerprint never merges two programs), the same settings outside the
+    text that the results read, and the same per-setting columns."""
+    text = prog.program_text()
+    if text is None:  # a timeframe (design 0018, phase 1): no IR text, no fingerprint; never merged
+        return None, None
+    fp = _ir_fingerprint(text)
+    meta = (_kind(prog), getattr(prog, "capital", None), getattr(prog, "sleeves", None), getattr(prog, "fills", None))
+    h = hashlib.sha256(text.encode())
+    h.update(repr(meta).encode())
+    h.update(_digest(extra))
+    return (fp, h.digest()), fp
+
+
+# ----------------------------------------------------------------------------- the layout
+_LAYOUTS: OrderedDict = OrderedDict()
+_LAYOUT_LOCK = threading.Lock()
+
+
+def _input_key(prog) -> tuple:
+    """What a layout depends on besides the data: the inputs' names, kinds and
+    ticks, the calendar fields, and the class (its defaults: a strategy's or
+    portfolio's delisting flags)."""
+    return (type(prog).__name__, tuple((n, ty.kind, ty.tick) for n, ty in prog.inputs),
+            tuple(map(repr, prog.ir.derived)))
+
+
+def _layout(ctx, prog, extra: dict, digest: bytes) -> Layout:
+    """The layout for this program's inputs and this setting's columns, laid
+    out once per process and shared by every setting with the same ones."""
+    key = (ctx.token, _input_key(prog), digest)
+    with _LAYOUT_LOCK:
+        layout = _LAYOUTS.get(key)
+        if layout is not None:
+            _LAYOUTS.move_to_end(key)
+            return layout
+    layout = prog._prepare(ctx.data, {**ctx.cols, **extra})
+    with _LAYOUT_LOCK:
+        _LAYOUTS[key] = layout
+        while len(_LAYOUTS) > _LAYOUT_CAP:
+            _LAYOUTS.popitem(last=False)
+    return layout
+
+
+def _forget(token) -> None:
+    with _LAYOUT_LOCK:
+        for key in [k for k in _LAYOUTS if k[0] == token]:
+            del _LAYOUTS[key]
+
+
+# ----------------------------------------------------------------------------- the reduction
+def closed_trades(entry_px, exit_px, reason, pnl, exit2_px, pnl2, group=None) -> tuple:
+    """(entry positions, exit positions, P&L) of the closed trades, in the
+    order ``trades_from_bars`` lists them: the same events, paired the same
+    way (an entry's trade closes at the next event if that is an exit), from
+    the raw columns. ``group`` (one label per position) keeps events of
+    different instruments apart: the columns are then every instrument's rows
+    one after the other, and a trade closes only within its instrument."""
+    entry_px = np.asarray(entry_px, dtype=float)
+    exit_px = np.asarray(exit_px, dtype=float)
+    exit2_px = np.asarray(exit2_px, dtype=float)
+    has_exit2 = ~np.isnan(exit2_px)
+    fill = np.flatnonzero(~(np.isnan(entry_px) & np.isnan(exit_px)) | has_exit2)
+    has_entry = ~np.isnan(entry_px[fill])
+    on_close = np.asarray(reason)[fill] == engine_py.CLOSE
+    present = np.stack([~np.isnan(exit_px[fill]) & ~(on_close & has_entry), has_entry, has_entry & on_close,
+                        has_exit2[fill]], axis=1)
+    slot = np.broadcast_to(np.arange(4), present.shape)[present]
+    bar = np.broadcast_to(fill[:, None], present.shape)[present]
+    is_entry = slot == 1
+    entries = np.flatnonzero(is_entry)
+    nxt = entries + 1
+    closed = nxt < len(slot)
+    at = np.flatnonzero(closed)
+    ok = ~is_entry[nxt[at]]
+    if group is not None:
+        ok &= group[bar[nxt[at]]] == group[bar[entries[at]]]
+    closed[at] = ok
+    e, x = bar[entries[closed]], bar[nxt[closed]]
+    second = slot[nxt[closed]] == 3
+    p = np.where(second, np.asarray(pnl2, dtype=float)[x], np.asarray(pnl, dtype=float)[x])
+    return e, x, p
+
+
+def _period_map(index, freq) -> np.ndarray:
+    """Each bar's period: its position on the grid ``resample(freq)`` makes."""
+    import pandas as pd
+
+    T = len(index)
+    if not (isinstance(index, pd.DatetimeIndex) and freq):
+        return np.arange(T, dtype=np.int64)
+    order = np.argsort(index.asi8, kind="stable")
+    first = pd.Series(np.arange(T, dtype=float), index=index[order]).resample(freq).min().to_numpy()
+    ok = ~np.isnan(first)
+    pos, starts = np.flatnonzero(ok), first[ok].astype(np.int64)
+    out = np.empty(T, dtype=np.int64)
+    out[order] = pos[np.searchsorted(starts, np.arange(T), side="right") - 1]
+    return out
+
+
+class _Last:
+    """``e.resample(freq).last()`` with the bins worked out once per index.
+
+    Every setting's equity has the same index, and pandas spends most of a
+    resample building its bins (for business days, one date at a time). The
+    bins of each index seen (the whole history, and ``stats()``'s two halves)
+    come from pandas once; after that, each bin's value is the same element
+    ``last()`` picks, its last non-NaN value, so the result is the same series
+    bit for bit. An index out of time order goes to pandas every time."""
+
+    def __init__(self, freq):
+        self.freq = freq
+        self.bins: dict = {}
+
+    def __call__(self, e):
+        import pandas as pd
+
+        idx = e.index
+        n = len(idx)
+        if n == 0 or not idx.is_monotonic_increasing:
+            return e.resample(self.freq).last()
+        key = (n, idx.asi8[0], idx.asi8[-1])
+        got = self.bins.get(key)
+        if got is None:
+            pos = pd.Series(np.arange(n, dtype=np.float64), index=idx).resample(self.freq)
+            first, last = pos.min(), pos.max()
+            ok = np.flatnonzero(first.notna().to_numpy())
+            got = self.bins[key] = (first.index, ok, first.to_numpy()[ok].astype(np.int64),
+                                    last.to_numpy()[ok].astype(np.int64))
+        labels, ok, starts, ends = got
+        v = e.to_numpy(dtype=np.float64)
+        latest = np.maximum.accumulate(np.where(np.isnan(v), -1, np.arange(n)))
+        p = latest[ends]
+        hit = p >= starts
+        out = np.full(len(labels), np.nan)
+        out[ok[hit]] = v[p[hit]]
+        return pd.Series(out, index=labels, name=e.name)
+
+
+def period_returns(equity, freq, last=None):
+    """§4.1: ``equity.resample(freq).last().ffill().pct_change()``, the series
+    ``stats()`` takes its Sharpe ratio from (per bar without a DatetimeIndex)."""
+    import pandas as pd
+
+    e = equity
+    if isinstance(e.index, pd.DatetimeIndex) and freq:
+        e = e.resample(freq).last() if last is None else last(e)
+    return e.ffill().pct_change()
+
+
+def _score_stats(series, periods: int) -> dict:
+    """A signal's row: its score treated as a return series (§3)."""
+    import pandas as pd
+
+    r = pd.Series(series).astype(float)
+    r = r[np.isfinite(r)]
+    n = len(r)
+    sd = r.std(ddof=1) if n > 1 else 0.0
+    sr = r.mean() / sd if sd > 0 else math.nan
+    se = math.sqrt((1 + 0.5 * sr ** 2) / max(1, n))
+    k = math.sqrt(periods)
+    return {"sharpe": float(sr * k), "sharpe_lo": float((sr - 1.96 * se) * k),
+            "sharpe_hi": float((sr + 1.96 * se) * k), "score_mean": float(r.mean()) if n else math.nan,
+            "periods": int(n)}
+
+
+def _panel_frame(layout: Layout):
+    """What every panel strategy's reduction reads from the grid, once per layout:
+    a present lane of each timestamp, the account's time index (as
+    ``PanelResult.equity`` has it), and each present cell's lane and grid row,
+    lane by lane in time order."""
+    import pandas as pd
+
+    got = layout.cache.get("panel")
+    if got is None:
+        g, long = layout.g, layout.long
+        T = g.presence.shape[0]
+        first = np.argmax(g.presence, axis=1)
+        r = g.rows[np.arange(T), first] if T else np.zeros(0, dtype=np.int64)
+        level0 = long.level0 if isinstance(long.level0, pd.Index) else np.asarray(long.level0)
+        times = pd.Index(level0[r], name=getattr(long.index, "names", [None])[0])
+        pT = np.ascontiguousarray(g.presence.T)
+        lane_lm, t_lm = np.nonzero(pT)
+        got = layout.cache["panel"] = (first, times, pT, lane_lm, t_lm)
+    return got
+
+
+def _single_index(layout: Layout, T: int):
+    import pandas as pd
+
+    idx = layout.index
+    return pd.RangeIndex(T) if idx is None or isinstance(idx, frames.Native) else idx
+
+
+def _sampler(layout: Layout, freq) -> _Last:
+    got = layout.cache.get(("last", freq))
+    if got is None:
+        got = layout.cache[("last", freq)] = _Last(freq)
+    return got
+
+
+def _pmap(layout: Layout, index, freq):
+    pm = layout.cache.get(("pmap", freq))
+    if pm is None or len(pm) != len(index):
+        pm = layout.cache[("pmap", freq)] = _period_map(index, freq)
+    return pm
+
+
+def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="B", score=None) -> dict:
+    """§4.1 step 4: from the engine's raw outputs to the setting's row,
+    without a ``Result`` or ``PanelResult``: ``stats`` (``stats()``'s own dict,
+    by ``weir.research.stats`` on the same equity and trade P&L), ``returns``
+    (per period), ``exit_period`` and ``pnl`` of the closed trades, and
+    ``equity`` (the per-bar curve)."""
+    import pandas as pd
+
+    from .research import _stats
+
+    if isinstance(prog, Portfolio):
+        pos = {n: j for j, n in enumerate(prog.output_names)}
+        sel = [pos[n] for n in _PORTFOLIO_COLUMNS]
+        if layout.kind is None:
+            T = out.shape[1]
+            times = _single_index(layout, T)
+            mi = layout.cache.get("pf_index")
+            if mi is None:
+                mi = layout.cache["pf_index"] = pd.MultiIndex.from_arrays([times, [prog.name] * T])
+            bars = pd.DataFrame(out[sel].T, columns=list(_PORTFOLIO_COLUMNS), index=mi, copy=False)
+            res = PortfolioResult(bars, prog, np.arange(T), np.zeros(T, dtype=np.int64), [prog.name], times)
+        else:
+            g, long = layout.g, layout.long
+            bars = pd.DataFrame(panel.gather(g, out[sel]).T, columns=list(_PORTFOLIO_COLUMNS), index=long.index,
+                                copy=False)
+            res = PortfolioResult(bars, prog, g.t, g.lane, list(g.lanes), long.level0)
+        equity = res.equity
+        pnl = res.trades["pnl"].to_numpy(dtype=float)
+        rows = res._times.get_indexer(pd.Index(res.trades["exit_time"])) if len(pnl) else np.zeros(0, np.int64)
+        last = _sampler(layout, freq)
+        # PortfolioResult.stats(), with the bins cached
+        st = _stats(equity, pnl, res.capital, periods=periods, freq=freq, last=last)
+        pm = _pmap(layout, equity.index, freq)
+        return {"stats": st, "returns": period_returns(equity, freq, last), "exit_period": pm[rows].astype(np.int32),
+                "pnl": pnl, "equity": equity}
+
+    if not isinstance(prog, Strategy):  # a signal: the score is its performance series
+        if layout.kind is None:
+            value = prog._shape(out, layout.index)
+        else:
+            res = panel.gather(layout.g, out)
+            if prog.output_names is None:
+                value = pd.Series(res[0], index=layout.long.index, name=prog.name)
+            else:
+                value = pd.DataFrame(res.T, columns=list(prog.output_names), index=layout.long.index, copy=False)
+        series = pd.Series(score(value))
+        return {"stats": _score_stats(series, periods), "returns": series.astype(float),
+                "exit_period": np.zeros(0, np.int32), "pnl": np.zeros(0), "equity": None}
+
+    pos = {n: j for j, n in enumerate(prog.output_names)}
+    if layout.kind is None:
+        T = out.shape[1]
+
+        def col(n):
+            j = pos.get(n)
+            return out[j] if j is not None else np.full(T, EXIT2_EMPTY[n])
+
+        index = _single_index(layout, T)
+        equity = pd.Series(out[pos["equity"]], index=index, name="equity")
+        _, x, pnl = closed_trades(col("entry_price"), col("exit_price"), col("exit_reason"), col("trade_pnl"),
+                                  col("exit2_price"), col("exit2_pnl"))
+        capital = prog.sleeve
+        rows = x
+    else:
+        if not prog.sleeves:
+            raise ValueError(f"`{prog.name}` got several instruments (a panel), but has no sleeves")
+        g = layout.g
+        if len(g.lanes) > prog.sleeves:
+            raise ValueError(f"`{prog.name}` has {prog.sleeves} sleeves, but the panel has {len(g.lanes)} "
+                             f"instruments; each instrument needs a sleeve of its own")
+        first, times, pT, lane_lm, t_lm = _panel_frame(layout)
+        T = pT.shape[1]
+        equity = pd.Series(out[pos["account_equity"]][np.arange(T), first], index=times, name="equity")
+        n = len(lane_lm)
+
+        def col(name):  # lane by lane, each lane's present rows in time order
+            j = pos.get(name)
+            return out[j].T[pT] if j is not None else np.full(n, EXIT2_EMPTY[name])
+
+        e, x, pnl = closed_trades(col("entry_price"), col("exit_price"), col("exit_reason"), col("trade_pnl"),
+                                  col("exit2_price"), col("exit2_pnl"), group=lane_lm)
+        order = np.lexsort((e, lane_lm[e], t_lm[e]))  # PanelResult.trades: by entry time, then lane
+        pnl, x = pnl[order], x[order]
+        capital = prog.capital
+        rows = t_lm[x]
+    last = _sampler(layout, freq)
+    st = _stats(equity, pnl, capital, periods=periods, freq=freq, last=last)
+    pm = _pmap(layout, equity.index, freq)
+    return {"stats": st, "returns": period_returns(equity, freq, last), "exit_period": pm[rows].astype(np.int32),
+            "pnl": pnl, "equity": equity}
+
+
+# ----------------------------------------------------------------------------- workers
+class _Context:
+    """What every worker needs for one sweep. Under ``spawn`` it is pickled
+    once per worker process (the pool's initializer), not once per task."""
+
+    def __init__(self, token, make, data, cols, engine, score, periods, freq, keep, local_top):
+        self.token, self.make, self.data, self.cols, self.engine = token, make, data, cols, engine
+        self.score, self.periods, self.freq, self.keep, self.local_top = score, periods, freq, keep, local_top
+
+
+_CONTEXTS: dict = {}
+_LOCAL_TOP: dict = {}  # token -> min-heap of the best (sharpe, -row) keys this process has run
+
+
+def _init_worker(ctx) -> None:
+    _CONTEXTS[ctx.token] = ctx
+
+
+def _key(sharpe, row):
+    return None if sharpe is None or math.isnan(sharpe) else (float(sharpe), -row)
+
+
+def _run_one(ctx, row, setting, built, threshold) -> dict:
+    """One setting: build (unless given), lay out (shared), run, reduce."""
+    try:
+        prog, extra = built if built is not None else _build(ctx.make, setting)
+        layout = _layout(ctx, prog, extra, _digest(extra))
+        out = prog._run(layout, _engine(ctx.engine, prog.ir))
+        red = reduce_outputs(prog, layout, out, periods=ctx.periods, freq=ctx.freq, score=ctx.score)
+    except Exception as e:  # noqa: BLE001 - reported in the row's `error` column
+        return {"row": row, "error": f"{type(e).__name__}: {e}"}
+    r = red["returns"]
+    res = {"row": row, "stats": red["stats"], "ret_index": r.index, "ret": r.to_numpy(dtype=np.float64),
+           "exit_period": red["exit_period"], "pnl": red["pnl"]}
+    key = _key(red["stats"]["sharpe"], row)
+    eq = red["equity"]
+    if ctx.keep and eq is not None and key is not None and (threshold is None or key > threshold):
+        send = True
+        if ctx.local_top:  # a bounded heap per worker process: only a curve in its own top `keep` can be kept
+            heap = _LOCAL_TOP.setdefault(ctx.token, [])
+            if len(heap) < ctx.keep:
+                heapq.heappush(heap, key)
+            else:
+                send = heapq.heappushpop(heap, key) != key
+        if send:
+            res["curve"] = (eq.to_numpy(dtype=np.float64), eq.index)
+    return res
+
+
+def _run_chunk(token, items, threshold, capture):
+    """A worker's task: a few settings, with their warnings collected once each."""
+    ctx = _CONTEXTS[token]
+    out = []
+    seen = {}
+    for row, setting, built in items:
+        if capture:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                out.append(_run_one(ctx, row, setting, built, threshold))
+            for w in caught:
+                seen.setdefault((w.category, str(w.message)), None)
+        else:
+            out.append(_run_one(ctx, row, setting, built, threshold))
+    return out, list(seen)
+
+
+def _workers(workers) -> tuple[str, int]:
+    """("inline" | "threads" | "processes", n)."""
+    if workers is None:
+        return "processes", max(1, os.cpu_count() or 1)
+    if isinstance(workers, str):
+        name, _, n = workers.partition(":")
+        if name != "threads":
+            raise ValueError(f"workers={workers!r}: give a number of processes, or \"threads:n\"")
+        n = int(n) if n else max(1, os.cpu_count() or 1)
+        if n < 1:
+            raise ValueError("workers= needs at least one worker")
+        return "threads", n
+    if isinstance(workers, bool) or not isinstance(workers, (int, np.integer)) or workers < 1:
+        raise ValueError(f"workers= must be a whole number of at least 1, or \"threads:n\", not {workers!r}")
+    return ("inline", 1) if workers == 1 else ("processes", int(workers))
+
+
+def _start_method(method) -> str:
+    import multiprocessing as mp
+
+    if method is None:
+        # fork shares the parent's layout copy-on-write; it is the safe default only on Linux
+        # (macOS's system libraries are not fork-safe, and Windows has no fork)
+        return "fork" if sys.platform.startswith("linux") and "fork" in mp.get_all_start_methods() else "spawn"
+    if method not in mp.get_all_start_methods():
+        raise ValueError(f"start_method={method!r} is not available here; use one of {mp.get_all_start_methods()}")
+    return method
+
+
+# ----------------------------------------------------------------------------- the sweep
+def sweep(make, data=None, *, grid=None, settings=None, reference=None, score=None, periods: int = 252,
+          freq: str | None = "B", workers=None, start_method: str | None = None, chunk: int | None = None,
+          keep: int = 20, engine: str | None = None, errors: str = "record", columns: dict | None = None
+          ) -> "SweepResult":
+    """Run ``make(**setting)`` for every setting on ``data`` (design 0017, D1–D6, D13, D16).
+
+    ``make``: a function whose arguments are the parameters, returning a
+    ``@strategy``, a ``@portfolio`` or a ``@signal``, or ``(program,
+    columns)`` when a setting needs columns computed in Python (added to that
+    setting's data). ``data``: what ``backtest`` takes (one instrument's
+    frame, or a long or wide panel); ``columns``: extra columns for every
+    setting, as ``backtest``'s keywords.
+
+    ``grid``: a dict of lists, run as their Cartesian product (the last key
+    varies fastest); or ``settings``: a list of dicts or a DataFrame (e.g.
+    ``weir.research.random_settings(space, n, seed)``). ``reference``: the
+    published setting, reported with its percentile; a reference that is not
+    among the settings is added as the last row.
+
+    ``periods`` and ``freq`` are ``stats()``'s: each row is the setting's
+    ``stats(periods, freq)``, and ``returns`` its equity resampled to
+    ``freq`` (D6). A signal needs ``score``: a function from its
+    ``backtest`` output to a per-period series (e.g. ``ic_series(fwd)``).
+
+    ``workers``: a number of processes (default: one per CPU; 1 runs in this
+    process), or ``"threads:n"``. ``start_method``: ``"fork"`` (default on
+    Linux) or ``"spawn"`` (default elsewhere, where ``make`` and ``score``
+    must be importable module-level functions). ``chunk``: settings per task
+    (default: up to 10). ``keep``: the per-bar equity curves kept, of the
+    best settings by Sharpe (D16). ``errors``: ``"record"`` (a failing
+    setting gets an ``error`` and no statistics) or ``"raise"``.
+
+    Returns a :class:`SweepResult`. Every row equals its setting run alone,
+    ``make(**s).backtest(data).stats(periods, freq)``, bit for bit (D13)."""
+    import pandas as pd
+
+    if errors not in ("record", "raise"):
+        raise ValueError(f"errors= must be \"record\" or \"raise\", not {errors!r}")
+    if not callable(make):
+        raise TypeError("make must be a function of the parameters returning a program")
+    if keep is None or isinstance(keep, bool) or not isinstance(keep, (int, np.integer)) or keep < 0:
+        raise ValueError(f"keep= must be a whole number of at least 0, not {keep!r}")
+    if chunk is not None and (isinstance(chunk, bool) or not isinstance(chunk, (int, np.integer)) or chunk < 1):
+        raise ValueError(f"chunk= must be a whole number of at least 1, not {chunk!r}")
+    rows, names = _expand(grid, settings)
+    ref_row = None
+    if reference is not None:
+        if not isinstance(reference, dict):
+            raise TypeError("reference= must be a dict of parameter name -> value")
+        ref_row = next((i for i, s in enumerate(rows) if _same_setting(s, reference)), None)
+        if ref_row is None:
+            rows.append(dict(reference))
+            ref_row = len(rows) - 1
+            names += [k for k in reference if k not in names]
+    if not rows:
+        raise ValueError("no settings to run")
+    clash = [n for n in names if n in STATS + SCORE_STATS + META]
+    if clash:
+        raise ValueError(f"parameter name {clash[0]!r} is also a column of the sweep's table; rename the argument")
+    mode, n_workers = _workers(workers)
+    method = _start_method(start_method) if mode == "processes" else None
+    cols = dict(columns or {})
+    token = uuid.uuid4().hex
+    ctx = _Context(token, make, data, cols, engine, score, periods, freq, keep, mode == "processes")
+    n = len(rows)
+    errs: list = [None] * n
+    same_as: list = [None] * n
+    fps: list = [None] * n
+    results: list = [None] * n
+    kind = None
+    assembly = _Assembly(n, keep)
+    msgs: dict = {}
+
+    def failed(i, e):
+        if errors == "raise":
+            raise e
+        errs[i] = f"{type(e).__name__}: {e}"
+
+    # each setting is built here (D1), so equal programs run once (§4.1 step 2); the distinct ones go to
+    # the workers as they are found, so building overlaps running
+    seen: dict = {}
+    _CONTEXTS[token] = ctx
+    runner = _Dispatcher(ctx, mode, n_workers, method, chunk, n, assembly, results, errs, errors, rows, msgs)
+    try:
+        for i, s in enumerate(rows):
+            try:
+                built = _build(make, s)
+                k = _kind(built[0])
+                if kind is not None and k != kind:
+                    raise TypeError(f"setting {i} gives a {k}, but the sweep's first setting a {kind}")
+                key, fps[i] = _program_key(*built)
+            except Exception as e:  # noqa: BLE001
+                failed(i, e)
+                continue
+            if kind is None:
+                kind = k
+                if k == "signal" and score is None:  # the sweep's own arguments, not this setting: raised
+                    raise TypeError("a sweep of a signal needs score=: a function from the signal's values to a "
+                                    "per-period series, e.g. weir.research.ic_series(forward_returns)")
+            if key is not None and key in seen:
+                same_as[i] = seen[key]
+                continue
+            if key is not None:
+                seen[key] = i
+            runner.add(i, s, built)
+        runner.finish()
+    finally:
+        runner.close()
+        _CONTEXTS.pop(token, None)
+        _LOCAL_TOP.pop(token, None)
+        _forget(token)
+    for (category, message) in msgs:
+        warnings.warn(message, category, stacklevel=2)
+    return SweepResult._assemble(make, data, cols, engine, score, periods, freq, kind or "strategy", rows, names,
+                                 ref_row, results, errs, same_as, fps, assembly)
+
+
+def _take(ctx, got, assembly, results, errs, errors, rows):
+    for res in got:
+        i = res["row"]
+        if "error" in res:
+            if errors == "raise":  # the setting alone, here, raises the real exception
+                prog, extra = _build(ctx.make, rows[i])
+                prog.backtest(ctx.data, engine=ctx.engine, **{**ctx.cols, **extra})
+                raise RuntimeError(f"setting {i} {rows[i]} failed: {res['error']}")
+            errs[i] = res["error"]
+            continue
+        curve = res.pop("curve", None)
+        assembly.place(i, res)  # row i is setting i, whatever order the workers finish in
+        results[i] = res
+        assembly.offer(i, res["stats"]["sharpe"], curve)
+
+
+class _Dispatcher:
+    """Runs the distinct settings as the parent finds them.
+
+    ``workers=1``: each setting runs here at once. A pool: settings are
+    buffered into windows of a few tasks per worker, and each window is cut
+    into tasks strided over it (task k holds the window's k-th, (k + m)-th,
+    ... settings), so slow and fast regions of a grid spread over the
+    workers. At most two tasks per worker are in flight; each carries the
+    current threshold for a kept curve. The pool starts with the first task:
+    under ``fork``, after the first layout is made here, so every worker
+    shares it copy-on-write."""
+
+    def __init__(self, ctx, mode, n, method, chunk, total, assembly, results, errs, errors, rows, msgs):
+        self.ctx, self.mode, self.n, self.method = ctx, mode, n, method
+        self.size = chunk or max(1, min(10, total // (4 * n) or 1))
+        self.window = self.size * n * 4
+        self.assembly, self.results, self.errs, self.errors, self.rows, self.msgs = (
+            assembly, results, errs, errors, rows, msgs)
+        self.buffer: list = []
+        self.queue: list = []
+        self.pending: dict = {}
+        self.seq = itertools.count()
+        self.pool = None
+
+    def add(self, i, setting, built) -> None:
+        if self.mode == "inline":  # build, run and drop, one setting at a time
+            self._take(_run_chunk(self.ctx.token, [(i, setting, built)], self.assembly.threshold(), True))
+            return
+        if self.pool is None and self.mode == "processes" and self.method == "fork" and not self.buffer:
+            _layout(self.ctx, built[0], built[1], _digest(built[1]))
+        self.buffer.append((i, setting, built if self.mode == "threads" else None))
+        if len(self.buffer) >= self.window:
+            self._flush()
+        self._pump(block=False)
+
+    def finish(self) -> None:
+        self._flush()
+        while self.queue or self.pending:
+            self._pump(block=True)
+
+    def close(self) -> None:
+        if self.pool is not None:
+            self.pool.shutdown(wait=True, cancel_futures=True)
+            self.pool = None
+
+    def _flush(self) -> None:
+        if self.buffer:
+            m = math.ceil(len(self.buffer) / self.size)
+            self.queue += [self.buffer[k::m] for k in range(m)]
+            self.buffer = []
+
+    def _start(self):
+        import multiprocessing as mp
+
+        ctx = self.ctx
+        if self.mode == "threads":
+            self.capture = False  # warnings.catch_warnings is process-wide: threads leave them to the filters
+            return ThreadPoolExecutor(self.n)
+        if self.method != "fork":
+            for what, obj in (("make", ctx.make), ("score", ctx.score), ("data", ctx.data), ("columns", ctx.cols)):
+                try:
+                    pickle.dumps(obj)
+                except Exception as e:  # noqa: BLE001
+                    raise TypeError(f"with start_method={self.method!r} (the default on {sys.platform}), `{what}` "
+                                    f"is sent to the worker processes, so it must be picklable, and a function "
+                                    f"importable: defined at the top level of a module, not inside another "
+                                    f"function or a notebook cell. Or run workers=\"threads:n\" or workers=1 "
+                                    f"({type(e).__name__}: {e})") from None
+        self.capture = True
+        return ProcessPoolExecutor(self.n, mp_context=mp.get_context(self.method), initializer=_init_worker,
+                                   initargs=(ctx,))
+
+    def _pump(self, block: bool) -> None:
+        while self.queue and len(self.pending) < 2 * self.n:
+            if self.pool is None:
+                self.pool = self._start()
+            task = self.queue.pop(0)
+            f = self.pool.submit(_run_chunk, self.ctx.token, task, self.assembly.threshold(), self.capture)
+            self.pending[f] = next(self.seq)
+        if not self.pending:
+            return
+        done, _ = wait(self.pending, timeout=None if block else 0, return_when=FIRST_COMPLETED)
+        for f in sorted(done, key=self.pending.get):
+            del self.pending[f]
+            self._take(f.result())
+
+    def _take(self, result) -> None:
+        got, warned = result
+        self.msgs.update(dict.fromkeys(warned))
+        _take(self.ctx, got, self.assembly, self.results, self.errs, self.errors, self.rows)
+
+
+class _Assembly:
+    """The parent's side of D16: each row's returns written into the returns
+    matrix as it arrives, and the top-``keep`` curves by Sharpe (ties to the
+    first row), merged from the workers' offers."""
+
+    def __init__(self, n, keep):
+        self.n, self.keep = n, keep
+        self.heap: list = []  # min-heap of (sharpe, -row)
+        self.curves: dict = {}
+        self.index = None  # the period grid
+        self.M = None  # periods x settings, column-major: one setting's returns are contiguous
+        self.odd: dict = {}  # rows on another grid (a setting's own columns changed the timestamps)
+
+    def place(self, i, res) -> None:
+        ri, r = res.pop("ret_index"), res.pop("ret")
+        if self.index is None:
+            self.index = ri
+            self.M = np.full((len(ri), self.n), np.nan, order="F")
+        if ri is self.index or ri.equals(self.index):
+            self.M[:, i] = r
+        else:
+            self.odd[i] = (ri, r)
+
+    def returns(self, same_as):
+        """The returns frame, a repeated program's column copied from its original's."""
+        import pandas as pd
+
+        cols = pd.RangeIndex(self.n, name="setting")
+        if self.index is None:
+            return pd.DataFrame(np.full((0, self.n), np.nan), columns=cols)
+        index, M = self.index, self.M
+        if self.odd:
+            for ri, _ in self.odd.values():
+                index = index.union(ri)
+            M = np.full((len(index), self.n), np.nan, order="F")
+            pos = index.get_indexer(self.index)
+            M[pos] = self.M
+            for i, (ri, r) in self.odd.items():
+                M[:, i] = np.nan
+                M[index.get_indexer(ri), i] = r
+        for i, j in enumerate(same_as):
+            if j is not None:
+                M[:, i] = M[:, j]
+        return pd.DataFrame(M, index=index, columns=cols, copy=False)
+
+    def threshold(self):
+        return self.heap[0] if self.keep and len(self.heap) >= self.keep else None
+
+    def offer(self, row, sharpe, curve) -> None:
+        key = _key(sharpe, row)
+        if not self.keep or key is None or curve is None:
+            return
+        if len(self.heap) < self.keep:
+            heapq.heappush(self.heap, key)
+        elif key > self.heap[0]:
+            out = heapq.heappushpop(self.heap, key)
+            self.curves.pop(-out[1], None)
+        else:
+            return
+        self.curves[row] = curve
+
+
+# ----------------------------------------------------------------------------- the result
+class SweepResult:
+    """A sweep's results (design 0017, §3).
+
+    ``table``: one row per setting, in the order given: its parameters,
+    ``stats()``'s columns (labelled as they are: not adjusted for selection),
+    its program's ``fingerprint``, ``same_as`` (the row whose program it
+    repeats, which ran in its place) and ``error``. ``returns``: per-period
+    returns, one column per setting. ``result(i)``: setting *i* rerun alone,
+    a full result. ``program(i)``: its compiled program. ``curve(i)``: the
+    per-bar equity of a kept setting. ``best()``, ``report()``, and the
+    statistics of ``weir.research`` as methods."""
+
+    def __init__(self):
+        raise TypeError("SweepResult is made by weir.sweep(...)")
+
+    @classmethod
+    def _assemble(cls, make, data, cols, engine, score, periods, freq, kind, rows, names, ref_row, results, errs,
+                  same_as, fps, assembly) -> "SweepResult":
+        import pandas as pd
+
+        self = object.__new__(cls)
+        self._make, self._data, self._cols, self._engine, self._score = make, data, cols, engine, score
+        self.periods, self.freq, self.kind, self.settings, self.parameters = periods, freq, kind, rows, names
+        self.reference = ref_row
+        n = len(rows)
+        for i in range(n):  # a repeated program's row is its original's
+            if same_as[i] is not None:
+                j = same_as[i]
+                results[i] = results[j]
+                if results[j] is None and errs[j] is not None:
+                    errs[i] = errs[j]
+        stat_names = SCORE_STATS if kind == "signal" else STATS
+        table = {p: [s.get(p, math.nan) for s in rows] for p in names}
+        for c in stat_names:
+            col = [math.nan if r is None else r["stats"][c] for r in results]
+            if c == "trades" or c == "periods":
+                col = pd.array([None if r is None else r["stats"][c] for r in results], dtype="Int64")
+            elif c == "halves":
+                col = pd.Series([(math.nan, math.nan) if r is None else r["stats"][c] for r in results], dtype=object)
+            table[c] = col
+        table["fingerprint"] = pd.Series([None if f is None else f"{f:016x}" for f in fps], dtype=object)
+        table["same_as"] = pd.array(same_as, dtype="Int64")
+        table["error"] = pd.Series(errs, dtype=object)
+        self.table = pd.DataFrame(table, index=pd.RangeIndex(n, name="setting"))
+        self.returns = assembly.returns(same_as)
+        self._exits = [None if r is None else (r["exit_period"], r["pnl"]) for r in results]
+        self._same_as = same_as
+        self._curves = assembly.curves
+        self.keep = assembly.keep
+        return self
+
+    # --- rows -------------------------------------------------------------------------------
+    def _built(self, i):
+        if not 0 <= i < len(self.settings):
+            raise IndexError(f"no setting {i}; the sweep has {len(self.settings)}")
+        return _build(self._make, self.settings[i])
+
+    def program(self, i):
+        """Setting *i*'s compiled program: ``.save(path)``, ``.live()``, ``.backtest(other_data)``."""
+        return self._built(i)[0]
+
+    def result(self, i):
+        """Setting *i* rerun alone: ``make(**setting).backtest(data)``, the
+        sweep's bits (D13). A strategy gives a ``Result`` or ``PanelResult``, a
+        portfolio a ``PortfolioResult``, a signal its ``backtest`` output."""
+        prog, extra = self._built(i)
+        return prog.backtest(self._data, engine=self._engine, **{**self._cols, **extra})
+
+    def curve(self, i):
+        """The per-bar equity of setting *i*, if it is among the ``keep``
+        best by Sharpe (D16); equal to ``result(i).equity``. Any other
+        setting's curve is ``result(i).equity``."""
+        import pandas as pd
+
+        j = self._same_as[i] if 0 <= i < len(self._same_as) and self._same_as[i] is not None else i
+        if j not in self._curves:
+            raise KeyError(f"setting {i}'s equity was not kept (the sweep keeps the {self.keep} best by Sharpe: "
+                           f"{sorted(self.kept)}); rerun it with sw.result({i}).equity")
+        values, index = self._curves[j]
+        return pd.Series(values, index=index, name="equity")
+
+    @property
+    def kept(self) -> list:
+        """The rows whose per-bar equity is kept, best first."""
+        rows = sorted(self._curves, key=lambda r: (-self.table.at[r, "sharpe"], r))
+        return rows + [i for i, j in enumerate(self._same_as) if j is not None and j in self._curves]
+
+    def best(self):
+        """The row with the highest Sharpe ratio (ties: the first in the table)."""
+        s = self.table["sharpe"].astype(float)
+        if s.notna().sum() == 0:
+            raise ValueError("no setting has a Sharpe ratio")
+        return self.table.loc[s.idxmax()]
+
+    def trade_counts(self):
+        """Trades closed per period, one column per setting (``walk_forward``'s ``trades=``)."""
+        import pandas as pd
+
+        out = np.zeros(self.returns.shape, dtype=np.int64)
+        P = len(self.returns.index)
+        for j, ex in enumerate(self._exits):
+            if ex is not None and len(ex[0]):
+                out[:, j] = np.bincount(ex[0], minlength=P)[:P]
+        return pd.DataFrame(out, index=self.returns.index, columns=self.returns.columns)
+
+    def trades(self, i) -> dict:
+        """Setting *i*'s closed trades as kept (D16): ``exit_period`` (a position on ``returns``'s index) and ``pnl``."""
+        ex = self._exits[i]
+        if ex is None:
+            raise ValueError(f"setting {i} has no results: {self.table.at[i, 'error']}")
+        return {"exit_period": ex[0], "pnl": ex[1]}
+
+    # --- statistics ---------------------------------------------------------------------------
+    def _valid(self):
+        ok = [i for i in range(len(self.settings)) if self._exits[i] is not None]
+        return self.returns[ok]
+
+    def deflated_sharpe(self, **kw) -> dict:
+        """``weir.research.deflated_sharpe`` on the settings' returns (D7–D9)."""
+        from .overfitting import deflated_sharpe
+        return deflated_sharpe(self._valid(), **kw)
+
+    def pbo(self, **kw) -> dict:
+        """``weir.research.pbo`` on the settings' returns (D10)."""
+        from .overfitting import pbo
+        return pbo(self._valid(), **kw)
+
+    def walk_forward(self, *, train, test, min_trades: int = 0, **kw) -> dict:
+        """``weir.research.walk_forward`` on the settings' returns (D11), with
+        the trade counts for ``min_trades`` and the reference setting. The
+        switching cost is ``switch_cost=`` as given (default none); phase 3
+        derives it from the settings' holdings."""
+        from .overfitting import walk_forward
+        R = self._valid()
+        if min_trades:
+            kw.setdefault("trades", self.trade_counts()[list(R.columns)])
+        if self.reference is not None and self.reference in R.columns:
+            kw.setdefault("reference", self.reference)
+        kw.setdefault("periods", self.periods)
+        return walk_forward(R, train=train, test=test, min_trades=min_trades, **kw)
+
+    def percentile(self, i) -> float:
+        """The share of the other settings (with a Sharpe ratio) that setting *i* beats, in percent."""
+        s = self.table["sharpe"].astype(float)
+        own = s.iloc[i]
+        others = s.drop(index=i).dropna()
+        return float((others < own).mean() * 100) if len(others) and not math.isnan(own) else math.nan
+
+    def report(self, *, train=None, test=None, min_trades: int = 0, draws: int = 10_000, block: int = 1,
+               blocks: int = 16, seed: int = 0):
+        """One table (D5): the number of settings, distinct programs and trials,
+        N_eff, the best setting and its naive interval, the reference's
+        percentile, DSR, ``dsr_eff``, the max-statistic p, PBO, and, given
+        ``train`` and ``test``, walk-forward's out-of-sample Sharpe. A statistic
+        that can't be computed (too few periods, every setting flat) is NaN,
+        with the reason under ``notes``."""
+        import pandas as pd
+
+        out: dict = {}
+        notes = []
+        t = self.table
+        out["settings"] = len(t)
+        out["errors"] = int(t["error"].notna().sum())
+        out["programs"] = int((t["error"].isna() & t["same_as"].isna()).sum())
+        try:
+            b = self.best()
+            out["best"] = int(b.name)
+            out["best_setting"] = {p: b[p] for p in self.parameters}
+            out["best_sharpe"] = float(b["sharpe"])
+            out["best_sharpe_ci"] = (float(b["sharpe_lo"]), float(b["sharpe_hi"]))
+        except ValueError as e:
+            notes.append(f"best: {e}")
+        if self.reference is not None:
+            out["reference"] = int(self.reference)
+            out["reference_sharpe"] = float(t.at[self.reference, "sharpe"])
+            out["reference_percentile"] = self.percentile(self.reference)
+        out["median_sharpe"] = float(t["sharpe"].astype(float).median())
+        try:
+            d = self.deflated_sharpe(draws=draws, block=block, seed=seed)
+            out.update(trials=d["n"], n_eff=d["n_eff"], dsr=d["dsr"], dsr_eff=d["dsr_eff"], p_max=d["p_max"])
+        except ValueError as e:
+            out.update(trials=math.nan, n_eff=math.nan, dsr=math.nan, dsr_eff=math.nan, p_max=math.nan)
+            notes.append(f"deflated_sharpe: {e}")
+        try:
+            out["pbo"] = self.pbo(blocks=blocks)["pbo"]
+        except ValueError as e:
+            out["pbo"] = math.nan
+            notes.append(f"pbo: {e}")
+        if train is not None and test is not None:
+            try:
+                wf = self.walk_forward(train=train, test=test, min_trades=min_trades)
+                st = wf["stats"]
+                out["walk_forward_sharpe"] = st["sharpe"]
+                out["walk_forward_ci"] = (st["sharpe_lo"], st["sharpe_hi"])
+                out["walk_forward_picks"] = wf["picks"]
+            except ValueError as e:
+                notes.append(f"walk_forward: {e}")
+        out["notes"] = notes
+        return pd.Series(out, dtype=object, name="sweep")
+
+    def __len__(self) -> int:
+        return len(self.settings)
+
+    def __repr__(self) -> str:
+        ok = int(self.table["error"].isna().sum())
+        return (f"<weir sweep: {len(self.settings)} settings of a {self.kind}, {ok} run, "
+                f"{int(self.table['same_as'].notna().sum())} repeated programs, "
+                f"{len(self.returns.index)} periods>")

@@ -45,6 +45,12 @@ def stats(equity, trade_pnl, capital: float, periods: int = 252, freq: str | Non
     95% interval. ``halves`` is the Sharpe of the first and second half of the
     sample: a strategy that only worked once shows up there.
     """
+    return _stats(equity, trade_pnl, capital, periods, freq)
+
+
+def _stats(equity, trade_pnl, capital: float, periods: int = 252, freq: str | None = "B", last=None) -> dict:
+    """``stats``; ``last``, if given, stands in for ``e.resample(freq).last()``
+    and must return the same series (a sweep's cached bins, design 0017 §5.3)."""
     import math
 
     import pandas as pd
@@ -54,7 +60,7 @@ def stats(equity, trade_pnl, capital: float, periods: int = 252, freq: str | Non
 
     def sharpe(e):
         if isinstance(e.index, pd.DatetimeIndex) and freq:
-            e = e.resample(freq).last()
+            e = e.resample(freq).last() if last is None else last(e)
         e = e.ffill().dropna()
         r = e.pct_change().dropna()
         r = r[np.isfinite(r)]

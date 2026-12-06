@@ -469,6 +469,20 @@ def _return_mismatch(expected, actual, loc, message):
     return Diagnostic("W0403", message, loc, f"this is {actual.name}", [hint])
 
 
+class Layout:
+    """The data laid out for the engine: what ``backtest`` prepares before it
+    runs (design 0017, §5.3). ``kind`` is None for one instrument, with
+    ``arrays`` (one column per input) and ``index`` (the frame's, or None);
+    for a panel it is ``panel.LONG`` or ``panel.WIDE``, with ``arrays`` the
+    (T, N) grids, ``long`` the long table and ``g`` the grid."""
+
+    __slots__ = ("kind", "arrays", "index", "long", "g", "cache")
+
+    def __init__(self, kind, arrays, index, long=None, g=None):
+        self.kind, self.arrays, self.index, self.long, self.g = kind, arrays, index, long, g
+        self.cache: dict = {}  # what a sweep derives from the layout once (the equity's index, the period map)
+
+
 class Signal:
     """A compiled signal. Use ``.backtest(...)`` on history and ``.live()`` per tick."""
 
@@ -735,30 +749,31 @@ class Signal:
         kind = panel.kind(data, cols)
         if kind is not None:
             return self._backtest_panel(kind, data, cols, engine)
-        program = self._program(_engine(engine, self.ir))
+        eng = _engine(engine, self.ir)
+        self._program(eng)  # the program first, as before: an engine that rejects it says so before the data is read
+        layout = self._prepare_single(data, cols)
+        return self._shape(self._run(layout, eng), layout.index)
+
+    # --- backtest = prepare + run (design 0017, §5.3): a sweep prepares once and runs many programs --------
+    def _prepare(self, data=None, cols=None) -> "Layout":
+        """``backtest``'s first step: the data laid out for the engine, for this
+        program's inputs. A sweep shares one layout between every setting whose
+        program reads the same inputs (the same names, units and ticks)."""
+        cols = {} if cols is None else cols
+        kind = panel.kind(data, cols)
+        if kind is not None:
+            return self._prepare_panel(kind, data, cols)
+        return self._prepare_single(data, cols)
+
+    def _prepare_single(self, data, cols) -> "Layout":
         arrays, index = self._columns(data, cols)
-        return self._shape(program.batch(arrays), index)
+        return Layout(None, arrays, index)
 
-    def _backtest_panel(self, kind, data, cols, engine):
-        """Many instruments (design 0004, D1/D2): a long frame indexed by
-        (timestamp, instrument), or one wide frame per input. Each instrument
-        runs on its own rows, with its own state. Returns a Series (a
-        DataFrame for several outputs) indexed by (timestamp, instrument)."""
-        res, long, _g = self._run_panel(kind, data, cols, engine)
-        import pandas as pd
-        if self.output_names is None:
-            return pd.Series(res[0], index=long.index, name=self.name)
-        return pd.DataFrame(res.T, columns=list(self.output_names), index=long.index, copy=False)
-
-    def _panel_defaults(self, long, g) -> None:
-        """Inputs a panel may leave out, added to ``long.src`` (strategies: the delisting flags)."""
-
-    def _run_panel(self, kind, data, cols, engine):
-        """The panel backtest proper: ``(outputs (k, R) per long row, long table, grid)``."""
-        program = self._program(_engine(engine, self.ir))
+    def _prepare_panel(self, kind, data, cols, warn_level: int = 4) -> "Layout":
+        """A panel's layout; ``warn_level`` is the stack level W0901 / W0902 are reported at."""
         long = panel.from_long(data, cols) if kind == panel.LONG else panel.from_wide(data, cols)
         g = panel.grid(long)
-        self._panel_warnings(g)
+        self._panel_warnings(g, warn_level)
         self._panel_defaults(long, g)
         arrays = []
         for name, ty in self.inputs:
@@ -781,27 +796,55 @@ class Signal:
             arr = frames.as_float64(long.src[name], name)
             arrays.append(ticks.tick_counts(arr, ty.tick, name) if ty.tick is not None else arr)
         arrays += self._derived_columns(arrays)
-        grids = [panel.lay_out(g, a) for a in arrays]
+        return Layout(kind, [panel.lay_out(g, a) for a in arrays], None, long, g)
+
+    def _run(self, layout: "Layout", eng) -> np.ndarray:
+        """``backtest``'s second step: the engine's raw outputs, (k, T) for one
+        instrument, (k, T, N) for a panel. ``eng`` is ``_engine(...)``'s module."""
+        program = self._program(eng)
+        if layout.kind is None:
+            return program.batch(layout.arrays)
+        g = layout.g
         # the long rows label an overflow warning; the Rust engine needs them only for a ticked program
         rows = g.rows if getattr(program, "_ticked", True) else None
-        out = program.batch_panel(grids, g.presence, rows)  # (k, T, N)
-        return panel.gather(g, out), long, g  # (k, R): each long row's cell
+        return program.batch_panel(layout.arrays, g.presence, rows)  # (k, T, N)
 
-    def _panel_warnings(self, g) -> None:
+    def _backtest_panel(self, kind, data, cols, engine):
+        """Many instruments (design 0004, D1/D2): a long frame indexed by
+        (timestamp, instrument), or one wide frame per input. Each instrument
+        runs on its own rows, with its own state. Returns a Series (a
+        DataFrame for several outputs) indexed by (timestamp, instrument)."""
+        res, long, _g = self._run_panel(kind, data, cols, engine)
+        import pandas as pd
+        if self.output_names is None:
+            return pd.Series(res[0], index=long.index, name=self.name)
+        return pd.DataFrame(res.T, columns=list(self.output_names), index=long.index, copy=False)
+
+    def _panel_defaults(self, long, g) -> None:
+        """Inputs a panel may leave out, added to ``long.src`` (strategies: the delisting flags)."""
+
+    def _run_panel(self, kind, data, cols, engine):
+        """The panel backtest proper: ``(outputs (k, R) per long row, long table, grid)``."""
+        eng = _engine(engine, self.ir)
+        self._program(eng)
+        layout = self._prepare_panel(kind, data, cols, warn_level=5)
+        return panel.gather(layout.g, self._run(layout, eng)), layout.long, layout.g  # (k, R): each long row's cell
+
+    def _panel_warnings(self, g, stacklevel: int = 4) -> None:
         """W0901 (probably survivor-only data) and, for a program with `cs_*`
         ops, W0902 (cross-sections of fewer than 2 instruments on average)."""
         import warnings
         from .diagnostics import WeirWarning
         message = panel.survivor_only(g)
         if message:
-            warnings.warn(message, WeirWarning, stacklevel=4)
+            warnings.warn(message, WeirWarning, stacklevel=stacklevel)
         T = g.presence.shape[0]
         compares = any(n.op in CS_OPS and n.op != "cs_account" for n in self.ir.walk())  # not just an account sum
         if compares and T and g.presence.sum() / T < 2.0:
             warnings.warn(f"W0902: `{self.name}` compares instruments, but its cross-sections hold "
                           f"{g.presence.sum() / T:.2f} instruments on average: `cs_*` ops only see instruments "
                           "present at exactly the same timestamp, so put the data on a common clock first",
-                          WeirWarning, stacklevel=4)
+                          WeirWarning, stacklevel=stacklevel)
 
     def _reject_universe(self, cols) -> None:
         """D4: a static universe list is how survivor-only universes get in."""

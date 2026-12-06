@@ -1,6 +1,6 @@
 # Design: parameter sweeps and overfitting statistics
 
-Status: **approved** (LUC-58, 5 December 2026), D1–D16 as proposed. **Phase 1 built** (LUC-62): the statistics of §4.2–§4.5 in `weir.research`; see [§12](#12-phase-1-as-built). Phases 2–6 are not built. Revised after the owner's answer on scale (thousands to tens of thousands of settings, all market types): D2 (processes), D4, D12 (sampled best-vs-best), D16 (what is kept per setting), and the estimates in §5. The measurements quoted in §5.1 and §7.2 come from throwaway scripts run on the current `main` (Rust engine, a 4-vCPU cloud VM); the scripts are described where they are used and are not committed.
+Status: **approved** (LUC-58, 5 December 2026), D1–D16 as proposed. **Phase 1 built** (LUC-62): the statistics of §4.2–§4.5 in `weir.research`; see [§12](#12-phase-1-as-built). **Phase 2 built** (LUC-68): `weir.sweep` and `SweepResult`; see [§13](#13-phase-2-as-built). Phases 3–6 are not built. Revised after the owner's answer on scale (thousands to tens of thousands of settings, all market types): D2 (processes), D4, D12 (sampled best-vs-best), D16 (what is kept per setting), and the estimates in §5. The measurements quoted in §5.1 and §7.2 come from throwaway scripts run on the current `main` (Rust engine, a 4-vCPU cloud VM); the scripts are described where they are used and are not committed.
 
 ## 1. Problem
 
@@ -427,3 +427,68 @@ With AR(1) returns and `block=1`, p_max rejects well above 5%. A test keeps that
 | A duration mixed with a number of periods accepted | the refusal test |
 
 §6's other planted bugs (rows in completion order, a layout shared between settings) belong to phase 2's sweep.
+
+## 13. Phase 2 as built
+
+LUC-68. `weir.sweep` and `SweepResult` live in `python/weir/sweep.py`, exported as `weir.sweep` and `weir.SweepResult`. Nothing in the IR, the Rust engine or the C ABI changed (D14). The tests are `tests/test_sweep.py`, with the factories in `tests/sweep_factories.py` (a module of their own so that `spawn` workers can import them); they run in about 10 s. The benchmark is `bench/sweep_bench.py`, its results in [`bench/results.md`](../../bench/results.md#parameter-sweeps-design-0017-phase-2).
+
+**As specified:** D1's factories, §4.1's grid order (the last key varies fastest) and row order, the fingerprint dedupe with `same_as`, D2's worker processes with `"threads:n"` for small sweeps, D6's per-period returns, D13's equality, D16's kept data with the top-`keep` curves, and `table`, `returns`, `result(i)`, `program(i)`, `curve(i)`, `best()` and `report()`.
+
+```python
+weir.sweep(make, data=None, *, grid=None, settings=None, reference=None, score=None, periods=252, freq="B",
+           workers=None, start_method=None, chunk=None, keep=20, engine=None, errors="record", columns=None)
+```
+
+**Choices the design left open, or that differ from it:**
+
+- **The prepare/run split.** `compiler.Layout` holds the data as the engine reads it. `Signal._prepare(data, cols)` lays it out, and `Signal._run(layout, engine)` returns the engine's raw outputs. `Signal.backtest`, `Strategy.backtest` and every panel backtest are now prepare + run, with the same checks in the same order (the program is still compiled before the data is read) and the same warning stack levels. `Portfolio.backtest` is untouched, to stay out of LUC-47's way. It only gained a `_columns` override that adds the single-instrument delisting default, which `_backtest_one` already added.
+- **Extra columns** for every setting go in `columns=` (a dict), not as keyword arguments, because a column named `keep` or `freq` would collide with the sweep's own arguments.
+- **Workers.** The default is one process per CPU. `workers=1` runs every setting in this process, with no pool. **The start method is `fork` only on Linux.** macOS and Windows use `spawn`: macOS's system libraries are not fork-safe, which is why Python made spawn its default there, and Windows has no fork. Under `spawn`, `make`, `score`, the data and `columns` are pickled. They are checked before the pool starts, and the error says the factory must be a top-level function or the sweep should use threads or `workers=1`. Under `fork` any function works.
+- **The data under `spawn` is pickled once per worker** (the pool's initializer), not written to `multiprocessing.shared_memory`. Each worker then lays it out once. So under spawn the data is held once per worker: 4.5 MB for §5.2's 15-minute row and 24 MB for the daily panel, small next to one setting's outputs. Shared memory buys little until phase 5's intraday panels (2.4 GB of dense inputs today), and its segments behave differently on Windows (a segment disappears when its last handle closes). Phase 5 revisits it with LUC-57's long layout. Under `fork` the parent lays out the first setting's data before the pool starts, and the workers share it copy-on-write.
+- **Each setting is compiled twice:** in the parent, because the dedupe needs the program text before anything runs, and again in the worker, because a compiled program holds the user's function (usually a closure) and can't be sent to a process. This costs 2–4 ms per setting, and the parent's compiling overlaps with the workers' running: distinct settings are dispatched as they are found. With threads, and with `workers=1`, the parent's compiled program is used and nothing is compiled twice.
+- **The dedupe key** is the program's fingerprint, the SHA-256 of its text, the fields the results read from outside the text (the kind, `capital`, `sleeves`, `fills`), and the digest of the setting's own columns (a SHA-256 of their pickle). So a collision of the 64-bit fingerprint can't merge two programs. This is tested by forcing every fingerprint equal. Two settings with equal programs but different columns are not merged. A program with a timeframe has no IR text yet (design 0018, phase 1) and is never merged. `same_as` names the first row with the program. That row's results, returns and kept curve are copied to the later rows.
+- **The shared layout** is cached per process, at most 4 at a time (least recently used). The cache key is the sweep, the program's input names, kinds and ticks, its calendar fields, its class (whose defaults, such as the delisting flags, the layout includes), and the digest of the setting's own columns. Every setting whose program reads the same inputs shares one layout. A setting with columns of its own gets its own layout.
+- **Dispatch.** Distinct settings are buffered into windows of 4 tasks per worker, and each window is cut into tasks strided over it, so slow and fast regions of a grid spread over the workers. Tasks hold up to 10 settings (`chunk=`; fewer for a small sweep). At most 2 tasks per worker are in flight. Each result is written into row *i*, never in arrival order, and the strided tasks make arrival order differ from row order even with a single worker process, so the shuffled-workers test catches that bug deterministically.
+- **The reduction.**
+  - A strategy is reduced from the raw output arrays. `sweep.closed_trades` pairs the broker's events exactly as `trades_from_bars` does. For a panel, it reads every lane's cells lane by lane and orders the trades by entry time, then lane, as `PanelResult.trades` does. The order matters: `stats()`'s profit factor sums the P&L, and floating-point sums depend on order. The check that a trade closes within its own instrument can never fire, because each lane's first event is an entry. It stays as a guard, and the mutant that removes it is equivalent.
+  - A portfolio is reduced through `PortfolioResult` itself, built on only the 15 columns it reads. Its episodes depend on its fill ordering, and one implementation of that is better than two. Its runtime warnings (W0904–W0906) are not repeated per setting; `result(i)` gives them.
+  - A signal's row comes from its score: `score(backtest output)` is the setting's return column, as given (not resampled), and the table has `sharpe`, `sharpe_lo`, `sharpe_hi` (Lo's interval, annualised with `periods`), `score_mean` and `periods`.
+- **`stats()` is called as is, with a faster resample.** Profiling the daily panel showed pandas spending 10 ms per `resample("B")` building business-day bins one date at a time. `stats()` resamples three times per setting and the returns once more, so the bins cost more than the rest of the reduction. `weir.research.stats` is now a wrapper around `research._stats`, which takes an optional `last=` in place of `e.resample(freq).last()`. The sweep passes `sweep._Last`, which gets each index's bins from pandas once and then picks the same element `last()` picks (the bin's last non-NaN value). The resampled series is therefore the same, bit for bit, and so is everything `stats()` computes from it. An index out of time order goes to pandas every time. The public `stats()` didn't change, and the row tests compare against the plain `Result.stats()`.
+- **Kept data (D16).**
+  - Each setting's `stats()` row is kept.
+  - Its per-period returns are written into one periods × settings float64 matrix (column-major) as results arrive, so returns are never held twice. A setting whose own columns change the timestamps is aligned on the union of the grids.
+  - Each closed trade's exit period (int32, a position on `returns`' index) and P&L are kept. `trade_counts()` builds `walk_forward`'s `trades=` matrix from them, and `trades(i)` returns one setting's.
+- **The top `keep` curves** are ranked by Sharpe, ties to the first row. A NaN Sharpe is never kept. Each task carries the parent's current threshold, and each worker process keeps its own bounded heap of keys, so a curve is sent only if it can still make the top. The parent merges them and drops the curves that fall out. A duplicate's `curve(i)` is its original's. `kept` lists the rows, best first.
+- **Errors.**
+  - A factory that raises, a program that fails to compile, or a setting whose kind differs from the first is recorded in the parent.
+  - A run-time error, such as more instruments than sleeves, is recorded in the worker as text.
+  - With `errors="raise"`, the parent reruns the failing setting alone to raise its own exception.
+  - A signal sweep without `score=` and a parameter named like a table column are the sweep's own mistakes, and raise at once.
+- **Warnings** are collected in worker processes and in `workers=1`, and each distinct message is shown once at the end. Threads leave warnings to Python's filters, because `warnings.catch_warnings` is process-wide.
+- **`reference=`** is a dict matched by equality against the settings. A reference that is not among them is appended as the last row: it was tried, so it counts as a trial. `percentile(i)` is the share of the other settings with a lower Sharpe, as `random_entry_control` reports.
+- **The table** has the parameters, `stats()`'s keys (`halves` as a tuple, `trades` as nullable integers), `fingerprint` as 16 hex digits, `same_as` (nullable integers) and `error` (text or None).
+- **`report()`** returns a pandas Series. Walk-forward is included when `train=` and `test=` are given, with no switching cost yet; phase 3 derives it from the settings' holdings. The best-vs-best random-entry control is phase 3's too. A statistic that can't be computed, such as one with fewer than 30 periods, is NaN, with the reason under `notes`. `deflated_sharpe()`, `pbo()` and `walk_forward()` are the `weir.research` functions on the rows that ran. `walk_forward` gets `trade_counts()` for `min_trades` and the reference as its `reference=`.
+
+**Measurements** (bench/sweep_bench.py, Rust engine, a 4-vCPU cloud VM, 4 workers forked; synthetic random walks shaped like §5.2's rows; UT Bot's strategy, reversing, 0.04% commission, 100% of equity, over a random search of its key and ATR period):
+
+MEASUREMENTS_TABLE
+
+§5.2's last row, 100 settings on the 15-minute panel of case study 3b, needs LUC-57's sparse panels (phase 5) and was not run. Per setting, profiled on one process:
+- **15-minute bars:** the engine takes 10 ms, the reduction 12 ms before the cached bins and 4 ms after, and compiling 3.5 ms (twice under processes).
+- **Daily panel:** the engine takes 130 ms, and the reduction 66 ms before the cached bins and 20 ms after.
+
+**Planted bugs, each caught and then reverted** (planted in `sweep.py`, then run against `tests/test_sweep.py`):
+
+| Planted bug | Caught by |
+|---|---|
+| Rows assembled in completion order (§6) | the shuffled-workers test (2 processes; also the inline row tests, where duplicates shift the arrival order) |
+| A layout shared between settings with different inputs (§6) | the row test of settings with their own columns |
+| Panel trades in lane order instead of entry-time order | the panel row tests (trade P&L, profit factor) |
+| A bin's first value instead of its last in the cached resample | the panel row tests |
+| A single instrument with sleeves reduced with `capital` instead of `capital / sleeves` | the single-instrument sleeves row test |
+| A duplicate's returns not copied from its original | the panel row tests |
+| The dedupe ignoring the setting's own columns | the row test of settings with their own columns |
+| The dedupe by fingerprint alone | the row test of settings with their own columns (same text, different columns); the forced-collision test |
+| A trade closing across instruments (the lane check removed) | not caught: an equivalent mutant, since each lane's first event is an entry |
+
+The first two are also kept as tests (`PlantedBugs`), planted with `mock`.
