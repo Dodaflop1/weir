@@ -88,9 +88,19 @@ def row_mismatch(sw, data, engine, cols=None, rows=None, score=None) -> str | No
         r = expected_returns(res.equity, sw.freq)
         if not (r.index.equals(sw.returns.index) and same(r, sw.returns[i])):
             return f"row {i}: the per-period returns differ"
-        pnl = res.trades["pnl"].to_numpy(dtype=float)
-        if not same(pnl, sw.trades(i)["pnl"]):
-            return f"row {i}: the trade P&L differs ({len(pnl)} trades alone, {len(sw.trades(i)['pnl'])} kept)"
+        counts = sw.trade_counts()[i]
+        if int(counts.sum()) != len(res.trades):
+            return f"row {i}: {int(counts.sum())} trades counted, {len(res.trades)} alone"
+        if not len(res.trades):
+            exits = pd.Series(0, index=sw.returns.index)
+        elif sw.freq and isinstance(sw.returns.index, pd.DatetimeIndex):
+            exits = pd.Series(1, index=pd.DatetimeIndex(res.trades["exit_time"])).resample(sw.freq).sum()
+            exits = exits.reindex(sw.returns.index, fill_value=0)
+        else:
+            exits = pd.Series(np.bincount(res.trades["exit_bar"].to_numpy(dtype=np.int64), minlength=len(counts)),
+                              index=sw.returns.index)
+        if not (exits.to_numpy() == counts.to_numpy()).all():
+            return f"row {i}: the trades closed per period differ"
         if i in sw.kept:
             c = sw.curve(i)
             if not (c.index.equals(res.equity.index) and same(c, res.equity)):
@@ -253,7 +263,7 @@ class Rows(unittest.TestCase):
         for i in (0, 3, 5):
             live = quiet(sw.program(i).live().warmup, df)  # bar by bar: the row schedule
             self.assertTrue(same(live.equity, sw.curve(i)), i)
-            self.assertTrue(same(live.trades["pnl"], sw.trades(i)["pnl"]), i)
+            self.assertEqual(len(live.trades), sw.table.at[i, "trades"])
 
 
 # ============================================================================================

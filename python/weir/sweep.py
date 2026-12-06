@@ -344,7 +344,8 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
     """§4.1 step 4: from the engine's raw outputs to the setting's row,
     without a ``Result`` or ``PanelResult``: ``stats`` (``stats()``'s own dict,
     by ``weir.research.stats`` on the same equity and trade P&L), ``returns``
-    (per period), ``exit_period`` and ``pnl`` of the closed trades, and
+    (per period), ``exit_period`` of the closed trades (a position on the
+    returns' grid; their P&L goes into ``stats`` and is not kept), and
     ``equity`` (the per-bar curve)."""
     import pandas as pd
 
@@ -374,7 +375,7 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
         st = _stats(equity, pnl, res.capital, periods=periods, freq=freq, last=last)
         pm = _pmap(layout, equity.index, freq)
         return {"stats": st, "returns": period_returns(equity, freq, last), "exit_period": pm[rows].astype(np.int32),
-                "pnl": pnl, "equity": equity}
+                "equity": equity}
 
     if not isinstance(prog, Strategy):  # a signal: the score is its performance series
         if layout.kind is None:
@@ -387,7 +388,7 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
                 value = pd.DataFrame(res.T, columns=list(prog.output_names), index=layout.long.index, copy=False)
         series = pd.Series(score(value))
         return {"stats": _score_stats(series, periods), "returns": series.astype(float),
-                "exit_period": np.zeros(0, np.int32), "pnl": np.zeros(0), "equity": None}
+                "exit_period": np.zeros(0, np.int32), "equity": None}
 
     pos = {n: j for j, n in enumerate(prog.output_names)}
     if layout.kind is None:
@@ -429,7 +430,7 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
     st = _stats(equity, pnl, capital, periods=periods, freq=freq, last=last)
     pm = _pmap(layout, equity.index, freq)
     return {"stats": st, "returns": period_returns(equity, freq, last), "exit_period": pm[rows].astype(np.int32),
-            "pnl": pnl, "equity": equity}
+            "equity": equity}
 
 
 # ----------------------------------------------------------------------------- workers
@@ -465,7 +466,7 @@ def _run_one(ctx, row, setting, built, threshold) -> dict:
         return {"row": row, "error": f"{type(e).__name__}: {e}"}
     r = red["returns"]
     res = {"row": row, "stats": red["stats"], "ret_index": r.index, "ret": r.to_numpy(dtype=np.float64),
-           "exit_period": red["exit_period"], "pnl": red["pnl"]}
+           "exits": _counts(red["exit_period"])}
     key = _key(red["stats"]["sharpe"], row)
     eq = red["equity"]
     if ctx.keep and eq is not None and key is not None and (threshold is None or key > threshold):
@@ -479,6 +480,14 @@ def _run_one(ctx, row, setting, built, threshold) -> dict:
         if send:
             res["curve"] = (eq.to_numpy(dtype=np.float64), eq.index)
     return res
+
+
+def _counts(exit_period) -> tuple:
+    """The trades closed per period, sparse: (periods, counts), int32 each.
+    Walk-forward's ``min_trades`` reads nothing else, and a setting can close
+    tens of thousands of trades, so the trades themselves are not kept."""
+    p, c = np.unique(exit_period, return_counts=True)
+    return p.astype(np.int32), c.astype(np.int32)
 
 
 def _run_chunk(token, items, threshold, capture):
@@ -861,7 +870,7 @@ class SweepResult:
         table["error"] = pd.Series(errs, dtype=object)
         self.table = pd.DataFrame(table, index=pd.RangeIndex(n, name="setting"))
         self.returns = assembly.returns(same_as)
-        self._exits = [None if r is None else (r["exit_period"], r["pnl"]) for r in results]
+        self._exits = [None if r is None else r["exits"] for r in results]
         self._same_as = same_as
         self._curves = assembly.curves
         self.keep = assembly.keep
@@ -911,27 +920,20 @@ class SweepResult:
         return self.table.loc[s.idxmax()]
 
     def trade_counts(self):
-        """Trades closed per period, one column per setting (``walk_forward``'s ``trades=``)."""
+        """Trades closed per period, one column per setting (``walk_forward``'s
+        ``trades=``). The trades themselves are ``result(i).trades``."""
         import pandas as pd
 
         out = np.zeros(self.returns.shape, dtype=np.int64)
-        P = len(self.returns.index)
         for j, ex in enumerate(self._exits):
-            if ex is not None and len(ex[0]):
-                out[:, j] = np.bincount(ex[0], minlength=P)[:P]
+            if ex is not None:
+                out[ex[0], j] = ex[1]
         return pd.DataFrame(out, index=self.returns.index, columns=self.returns.columns)
-
-    def trades(self, i) -> dict:
-        """Setting *i*'s closed trades as kept (D16): ``exit_period`` (a position on ``returns``'s index) and ``pnl``."""
-        ex = self._exits[i]
-        if ex is None:
-            raise ValueError(f"setting {i} has no results: {self.table.at[i, 'error']}")
-        return {"exit_period": ex[0], "pnl": ex[1]}
 
     # --- statistics ---------------------------------------------------------------------------
     def _valid(self):
         ok = [i for i in range(len(self.settings)) if self._exits[i] is not None]
-        return self.returns[ok]
+        return self.returns if len(ok) == len(self.settings) else self.returns[ok]  # no copy when every row ran
 
     def deflated_sharpe(self, **kw) -> dict:
         """``weir.research.deflated_sharpe`` on the settings' returns (D7–D9)."""

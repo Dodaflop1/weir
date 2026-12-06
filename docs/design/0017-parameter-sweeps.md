@@ -457,7 +457,7 @@ weir.sweep(make, data=None, *, grid=None, settings=None, reference=None, score=N
 - **Kept data (D16).**
   - Each setting's `stats()` row is kept.
   - Its per-period returns are written into one periods × settings float64 matrix (column-major) as results arrive, so returns are never held twice. A setting whose own columns change the timestamps is aligned on the union of the grids.
-  - Each closed trade's exit period (int32, a position on `returns`' index) and P&L are kept. `trade_counts()` builds `walk_forward`'s `trades=` matrix from them, and `trades(i)` returns one setting's.
+  - **Differs from D16: the closed trades themselves are not kept, only how many closed in each period.** They are stored sparse, as int32 pairs of (period, count), and `trade_counts()` builds `walk_forward`'s `trades=` matrix from them. The first full measurement kept each trade's exit period and P&L as D16 says. On the daily panel, UT Bot closes tens of thousands of trades per setting over 200 instruments, about 0.5 MB, and the parent reached 3.7 GB at 5,000 settings (20,000 would have needed about 10 GB). Nothing in phases 2 and 3 reads a trade's P&L after `stats()` (D11's `min_trades` reads counts per window), and `result(i).trades` reruns any setting's trades bit for bit.
 - **The top `keep` curves** are ranked by Sharpe, ties to the first row. A NaN Sharpe is never kept. Each task carries the parent's current threshold, and each worker process keeps its own bounded heap of keys, so a curve is sent only if it can still make the top. The parent merges them and drops the curves that fall out. A duplicate's `curve(i)` is its original's. `kept` lists the rows, best first.
 - **Errors.**
   - A factory that raises, a program that fails to compile, or a setting whose kind differs from the first is recorded in the parent.
@@ -471,11 +471,17 @@ weir.sweep(make, data=None, *, grid=None, settings=None, reference=None, score=N
 
 **Measurements** (bench/sweep_bench.py, Rust engine, a 4-vCPU cloud VM, 4 workers forked; synthetic random walks shaped like §5.2's rows; UT Bot's strategy, reversing, 0.04% commission, 100% of equity, over a random search of its key and ATR period):
 
-MEASUREMENTS_TABLE
+| Sweep (§5.2's row) | Time, 4 workers | Per setting | Design's estimate | Parent's peak: sweep / with `report()` | Largest worker |
+|---|---:|---:|---|---:|---:|
+| 2,000 settings × 1 instrument × 4 years of 15-minute bars (140,256 bars) | **11.9 s** | 6.0 ms | 11 s with a lean reduction | **193 MB** / 282 MB | 110 MB |
+| 5,000 settings × 200 instruments × 10 years daily, sleeves (484,375 rows) | **213 s** | 42.5 ms | about 3.5 min | **375 MB** / 583 MB | 340 MB |
+| 20,000 settings, the same panel | **834 s** | 41.7 ms | about 14 min | **1,060 MB** / 1,966 MB | 347 MB |
+
+The design estimated memory for the whole machine: under 200 MB, about 1.1 GB and about 1.4 GB. The parent's 1,060 MB at 20,000 settings includes 398 MB of returns. The four forked workers share the parent's pages copy-on-write, so each worker's resident set (340 MB on the panel) overstates what it adds. `report()` adds about two copies of the returns matrix, because the phase-1 statistics copy it (NaN read as zero, duplicate columns dropped). `SweepResult` itself no longer copies it when every row ran.
 
 §5.2's last row, 100 settings on the 15-minute panel of case study 3b, needs LUC-57's sparse panels (phase 5) and was not run. Per setting, profiled on one process:
-- **15-minute bars:** the engine takes 10 ms, the reduction 12 ms before the cached bins and 4 ms after, and compiling 3.5 ms (twice under processes).
-- **Daily panel:** the engine takes 130 ms, and the reduction 66 ms before the cached bins and 20 ms after.
+- **15-minute bars:** the engine takes 10 ms, the reduction 12 ms (8.5 ms of it `stats()`'s three resamples, before the cached bins), and compiling 3.5 ms (twice under processes).
+- **Daily panel:** the engine takes 130 ms, and the reduction 66 ms before the cached bins, 40 ms of which was pandas building business-day bins.
 
 **Planted bugs, each caught and then reverted** (planted in `sweep.py`, then run against `tests/test_sweep.py`):
 

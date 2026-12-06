@@ -126,6 +126,7 @@ def run(name, settings=None, workers=4, start_method=None):
     sw = weir.sweep(make, data, settings=grid, periods=periods, freq=freq, workers=workers,
                     start_method=start_method, keep=20)
     wall = time.perf_counter() - t0
+    swept = _maxrss_mb(resource.RUSAGE_SELF)
     t1 = time.perf_counter()
     rep = sw.report()
     stats_s = time.perf_counter() - t1
@@ -138,11 +139,12 @@ def run(name, settings=None, workers=4, start_method=None):
           f"({sw.returns.to_numpy().nbytes / 2**20:.0f} MB)")
     print(f"  sweep: {wall:.1f} s on {workers} workers ({wall / n * 1000:.1f} ms per setting); "
           f"report (DSR, N_eff, p_max, PBO): {stats_s:.1f} s")
-    print(f"  peak memory: parent {parent:.0f} MB (after loading the data: {base:.0f} MB), "
-          f"largest worker {child:.0f} MB")
+    print(f"  peak memory: parent {swept:.0f} MB during the sweep, {parent:.0f} MB with the report "
+          f"(after loading the data: {base:.0f} MB); largest worker {child:.0f} MB")
     print(f"  best Sharpe {rep['best_sharpe']:.2f}, trials {rep['trials']}, DSR {rep['dsr']:.3f}, "
           f"p_max {rep['p_max']:.3f}, PBO {rep['pbo']:.2f}")
-    return {"name": name, "wall": wall, "per_setting_ms": wall / n * 1000, "parent_mb": parent, "child_mb": child,
+    return {"name": name, "wall": wall, "per_setting_ms": wall / n * 1000, "parent_mb": parent, "swept_mb": swept,
+            "child_mb": child,
             "report_s": stats_s}
 
 
