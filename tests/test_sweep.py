@@ -234,6 +234,13 @@ class Rows(unittest.TestCase):
             with self.subTest(engine=engine):
                 self.check(sw, df, engine)
                 self.assertGreater(sw.table["trades"].sum(), 0)
+            # lots and a minimum order (design 0015, phase 3)
+            sw = run(F.portfolio_factory, df, grid={"kind": ["top", "rank"], "lot": [None, 1, 5],
+                                                     "min_notional": [0.0, 2_000.0]},
+                     engine=engine, freq="D", workers=1)
+            with self.subTest(engine=engine, lots=True):
+                self.check(sw, df, engine)
+                self.assertGreater(sw.table["sharpe"].astype(float).nunique(), 4)
 
     def test_signals_with_a_score(self):
         df = F.a_panel(6, n=6, T=150)
