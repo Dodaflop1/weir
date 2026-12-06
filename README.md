@@ -75,6 +75,10 @@ Does buying last week's best-performing coins work? I tested it on every Binance
 
 Do the audited crypto strategies work beyond BTC? I ran ATR Trend, UT Bot and EWO/RSI on every Binance USDT pair since 2020, the 203 delisted ones included. Each coin traded its own sleeve of one account, using Weir's panel strategies. None of them beats random entry times significantly. The median coin makes little or nothing with any of them, and buy-and-hold BTC beats all three. Survivorship bias cut both ways: dropping the dead coins flattered two strategies and hurt the other two. **[Read the case study →](case-studies/crypto-universe/)**
 
+### Case study: the TradingView strategies on 15-minute bars of the largest coins
+
+The same strategies at the audited speed: 15-minute bars of the 20 most-traded Binance coins, chosen again each month from the previous month's volume, so the 36 that were later delisted are in it. Neither ATR Trend nor UT Bot makes money on the account, even before costs, and neither beats random entry times significantly. UT Bot trades about 2,200 times per coin per year, so Binance's 0.1% fee takes 65% of the account. Buy-and-hold BTC beats both. **[Read the case study →](case-studies/crypto-intraday/)**
+
 ---
 
 ## The problem

@@ -108,6 +108,7 @@ def trend_targets(df):
     start = hi_p = lo_p = mfe = mae = NAN
     tbars = 0
     tp_pct, sl_pct = np.full(n, NAN), np.full(n, NAN)
+    tp_now = sl_now = NAN        # the percentiles change only when a trend ends, so they are computed then
     for i in range(n):
         t, tp = trend[i], (trend[i - 1] if i else 0.0)
         if (tp == 1 and t != 1) or (tp == -1 and t != -1):          # trend ended
@@ -117,6 +118,7 @@ def trend_targets(df):
                 if mae / start > 0:
                     mae_arr.append(mae / start * 100)
                 mfe_arr, mae_arr = mfe_arr[-500:], mae_arr[-500:]
+                tp_now, sl_now = percentile(sorted(mfe_arr), 0.7), percentile(sorted(mae_arr), 0.7)
         if (t == 1 and tp != 1) or (t == -1 and tp != -1):          # trend started
             start = hi_p = lo_p = cl[i]
             mfe = mae = 0.0
@@ -128,8 +130,7 @@ def trend_targets(df):
                 mfe, mae = hi_p - start, start - lo_p
             elif t == -1:
                 mfe, mae = start - lo_p, hi_p - start
-        tp_pct[i] = percentile(sorted(mfe_arr), 0.7)
-        sl_pct[i] = percentile(sorted(mae_arr), 0.7)
+        tp_pct[i], sl_pct[i] = tp_now, sl_now
     return tp_pct, sl_pct
 
 
