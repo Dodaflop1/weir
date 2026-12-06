@@ -61,6 +61,12 @@ def stats(equity, trade_pnl, capital: float, periods: int = 252, freq: str | Non
     equity against ``capital``, so the size of the loss is still visible. A
     ruined account warns W0910.
     """
+    return _stats(equity, trade_pnl, capital, periods, freq)
+
+
+def _stats(equity, trade_pnl, capital: float, periods: int = 252, freq: str | None = "B", last=None) -> dict:
+    """``stats``; ``last``, if given, stands in for ``e.resample(freq).last()``
+    and must return the same series (a sweep's cached bins, design 0017 §5.3)."""
     import math
     import os
     import sys
@@ -93,7 +99,7 @@ def stats(equity, trade_pnl, capital: float, periods: int = 252, freq: str | Non
 
     def sharpe(e):
         if isinstance(e.index, pd.DatetimeIndex) and freq:
-            e = e.resample(freq).last()
+            e = e.resample(freq).last() if last is None else last(e)
         e = e.ffill().dropna()
         r = e.pct_change().dropna()
         r = r[np.isfinite(r)]

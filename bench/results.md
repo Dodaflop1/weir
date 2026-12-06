@@ -254,3 +254,23 @@ Machine: Linux 6.18.44-fc-v1252, Intel(R) Xeon(R) Processor @ 2.30GHz (4 logical
 | 500 × 2,520 | 1,080,755 | 81.2 ms | 45.2 ms | 1,415 ms | 92.7 ms | 1.1× faster | 2.1× faster | 17.4× faster | 29 µs | 2,425 ms |
 
 <!-- end generated -->
+
+## Parameter sweeps (design 0017, phase 2)
+
+`weir.sweep`, on LUC-57's long panel layout, at the sizes of [design 0017 §5.2](../docs/design/0017-parameter-sweeps.md#52-time-and-memory-at-realistic-sizes), on synthetic random walks shaped like its rows: UT Bot (the TradingView case study's ATR trailing stop, a `scan`; reversing, 0.04% commission, 100% of equity) over a random search of its key value (0.5 to 4.0) and ATR period (5 to 30). Rust engine, a 4-vCPU cloud VM, 4 worker processes (forked). One process per row, so each row's peak memory is its own.
+
+```bash
+python bench/sweep_bench.py                      # all three rows (about 18 minutes)
+python bench/sweep_bench.py intraday             # or one row: intraday, daily5000, daily20000
+```
+
+| Sweep | Data | Time, 4 workers | Per setting | Parent's peak: sweep / with `report()` | Largest worker | `report()` |
+|---|---|---:|---:|---:|---:|---:|
+| 2,000 settings × 1 instrument × 4 years of 15-minute bars | 140,256 bars | **11.9 s** | 6.0 ms | **193 MB** / 282 MB | 110 MB | 0.7 s |
+| 5,000 settings × 200 instruments × 10 years daily, sleeves | 484,375 rows (2,610 dates; some instruments list late or delist early) | **257 s** (4.3 min) | 51.5 ms | **359 MB** / 584 MB | 325 MB | 2.2 s |
+| 20,000 settings, the same panel | the same | **1,042 s** (17.4 min) | 52.1 ms | **1,046 MB** / 1,967 MB | 332 MB | 6.3 s |
+
+- **Time:** the first row matches the design's 11 s. The daily panel is about 20% over the design's 3.5 and 14 minutes: its time is the engine's, about 165 ms of a setting's 205 ms of CPU on one worker, and the long entry point (LUC-57) costs this 92%-present panel more than the dense one did (213 s and 834 s on the dense layout).
+- **Memory** never holds settings × bars. The parent holds the data, the returns (22, 100 and 398 MB: periods × settings float64) and the trades closed per period. Each worker holds the laid-out data and one setting's outputs. Forked workers share the parent's pages copy-on-write, so the machine's peak is below the parent's plus four workers'. `report()` adds about two copies of the returns matrix: the phase-1 statistics copy it to read NaN as zero and to drop duplicate columns.
+- **The baseline** ("after loading the data") is Python, pandas, Weir and the data: 86 MB and 140 MB.
+- §5.2's last row, 100 settings × 208 coins × 15-minute bars (case study 3b's shape), is the design's phase 5: the long layout is in, the output selection on it is not. It isn't run here.
