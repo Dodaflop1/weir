@@ -384,7 +384,7 @@ repos:
 | Many instruments | `cs_rank(x, pct=)`, `cs_demean`, `cs_zscore`, `cs_mean`, `cs_sum`, `cs_count`, `cs_top(x, n)`, `cs_bottom(x, n)`, each with optional `by=` (a `Category`) and `among=` (a `Bool` filter), on a panel of instruments (see below) |
 | Composition | calling a `@signal` inside another inlines it, with its units checked |
 | Several outputs | `return {"z": z, "entry": z < -2}`: `backtest` returns a DataFrame and `update` a dict; work shared between outputs is computed once. Annotate with `-> {"z": Ratio, "entry": Bool}` to have the units checked |
-| Portfolios | `@portfolio(capital=, costs=, fills=, long_only=, max_gross=, cash_buffer=, borrow_pct=)` returning `Weights(w, rebalance=)`; a `PortfolioResult` (see [Portfolios](#portfolios-target-weights-and-shared-cash)) |
+| Portfolios | `@portfolio(capital=, costs=, fills=, long_only=, max_gross=, cash_buffer=, borrow_pct=)` returning `Weights(w, rebalance=)`; a `PortfolioResult`; `.live(universe=)` steps with `intents`, `expected_fills`, `delist_closes` (see [Portfolios](#portfolios-target-weights-and-shared-cash)) |
 | Strategies | `@strategy` returning `Orders(entry=, entry_type=limit(price), exit=, exit_on_close=, stop=, target=, breakeven=, when_in_position=, frozen=)`; sizing `units`, `contracts`, `notional`, `percent_of_equity`, `risk`; `Costs(...)`; `from_entry(r)`; `sleeves=n` for many instruments (see below) |
 | Evaluation (may look ahead) | `weir.research.forward_returns`, `weir.research.information_coefficient`, `weir.research.stats`, `weir.research.random_entry_control` (does a strategy's timing beat random entries with the same exits and costs?); overfitting statistics on a returns matrix: `deflated_sharpe`, `effective_trials`, `pbo`, `walk_forward`, `random_settings`, `ic_series` (see [Research](#research-is-the-best-setting-luck)) |
 
@@ -623,7 +623,7 @@ res["BTC"].trades, res["BTC"].equity    # one instrument's sleeve
 
 ### Portfolios: target weights and shared cash
 
-A `@portfolio` returns `Weights`: the target fraction of the account's equity in each instrument. One account with shared cash trades toward them, so an instrument entering the top quintile can use the money its neighbour just freed. It is [design 0015](docs/design/0015-portfolio-broker.md), phases 1 and 2: the Python reference engine and the Rust engine give the same bits, and `engine="auto"` runs portfolios in Rust.
+A `@portfolio` returns `Weights`: the target fraction of the account's equity in each instrument. One account with shared cash trades toward them, so an instrument entering the top quintile can use the money its neighbour just freed. It is [design 0015](docs/design/0015-portfolio-broker.md), phases 1, 2 and 4: the Python reference engine and the Rust engine give the same bits, `engine="auto"` runs portfolios in Rust, and a portfolio runs live ([below](#live-portfolios)).
 
 ```python
 from weir import portfolio, Weights, Costs, Price, Time, cs_rank, cs_sum, lag, log, where, weekday
@@ -645,7 +645,33 @@ res.turnover, res.trades, res.stats(periods=365, freq="D")
 - **Decided at the close, filled at the next open.** At a close where `rebalance` is true in any instrument, the broker marks the account, solves for the equity left after this rebalance's own costs, and sizes each order as `w * equity / close - units`. The orders fill at the next open: sells first, then buys. Between rebalances the portfolio holds its units, and the weights drift.
 - **A cash account by default.** Negative weights are clipped to 0 (W0905), weights summing above `max_gross` are scaled down to it (W0904), and `cash_buffer=0.01` keeps 1% of equity in cash for the move from the close to the next open. When the buys still cost more than the cash after the sells, every buy is scaled down by one factor (W0906). `long_only=False, max_gross=2` runs a 100/100 long/short book; `borrow_pct` charges interest on shorts and negative cash, and an account whose equity reaches 0 is liquidated.
 - **Missing bars and delistings.** An instrument with no bar at a decision keeps its units and is left out of the sizing; one with no bar at the fill loses its order (`missed`). A position open on an instrument's last bar is closed at that close, as with sleeves, whatever `Weights(delist=...)` says there (NaN included).
-- **Reproduces the [crypto study](case-studies/crypto-momentum/)'s own portfolio simulation** to relative 1e-10 on every equity row (observed: below 1e-14), with its five switches: `fills="close"` (an optimistic baseline: W0907), `cost_basis="pre_trade"`, `absent="last_close"`, no delisting closes and `cash_buffer=0`. Tested against invariants recomputed with exact fractions, an independent row schedule and causality on random portfolios; Rust == Python and backtest == live, bit for bit, on random portfolios and panels. A portfolio saves as IR 9 and runs from Rust (`PanelStream`, snapshots included). Lots, minimum orders and ticked prices are phase 3, live trading from Python phase 4.
+- **Reproduces the [crypto study](case-studies/crypto-momentum/)'s own portfolio simulation** to relative 1e-10 on every equity row (observed: below 1e-14), with its five switches: `fills="close"` (an optimistic baseline: W0907), `cost_basis="pre_trade"`, `absent="last_close"`, no delisting closes and `cash_buffer=0`. Tested against invariants recomputed with exact fractions, an independent row schedule and causality on random portfolios; Rust == Python and backtest == live, bit for bit, on random portfolios and panels. A portfolio saves as IR 9 and runs from Rust (`PanelStream`, snapshots included). Lots, minimum orders and ticked prices are phase 3.
+
+#### Live portfolios
+
+`live(universe=[...])` runs a portfolio one closed cross-section at a time, through `update` or the [assembler](#live-on-many-instruments). At a rebalancing close each step returns the quantity to send per instrument; the next step returns the fills the backtest books for them:
+
+```python
+live = top_quintile.live(universe=["BTCUSDT", "ETHUSDT", "SOLUSDT"])
+step = live.update(t, {"BTCUSDT": dict(open=..., close=...), "ETHUSDT": dict(open=..., close=...)})
+step.intents          # {"BTCUSDT": Intent(qty=+0.31, weight=0.0198, reason="rebalance"), ...}: send for the next open
+step = live.update(t_next, {...})
+step.expected_fills   # {"BTCUSDT": Fill(qty, price, cost, reason)}: what the backtest filled at this open
+step.missed           # instruments whose intents got no fill (no bar at this open)
+step.delist_closes    # positions closed at this close: pass _delist=True on an instrument's last bar
+step.equity, step.cash, step.account, step["BTCUSDT"]   # the account, and every per-instrument output
+
+live.save_state("top_quintile.weir-state")              # pending intents included
+live = weir.load_state(top_quintile, "top_quintile.weir-state", universe=universe,
+                       instruments=lanes, t=last_t)     # the next step reports their fills
+top_quintile.backtest(live.log)                         # reproduces every step bit for bit, intents included
+```
+
+- **The quantities come from the backtest's code.** An intent is the portfolio node's `order` output (signed units, sized at the close from the solved equity) and the target weight it came from, so `backtest(live.log)` reproduces every intent bit for bit. A bust account's liquidation is an intent too (`reason="liquidation"`), for every instrument still held, absent ones included; one that can't fill is sent again. Comparing `expected_fills` with the exchange's fills measures slippage.
+- **Late ticks** are absent instruments: one late at a rebalancing close gets no target (the others are sized on the tradable equity), one late at a fill loses its order (`step.missed`). Both are in the log, so its backtest does the same.
+- **Refused live:** `fills="close"` and `absent="last_close"` raise a `ValueError` naming the parameter: they read a close no live process can trade at. They stay backtest switches.
+- **Restarts.** The portfolio's state (units, marks, pending orders, cash, counters) is in the snapshot, the same bytes from both engines, in the format version every snapshot has used; older snapshots still restore. From Rust, `PanelStream::update` runs the portfolio with no Python, and `PanelStream::portfolio_orders` gives the same quantities as `step.intents`, liquidations included ([docs/rust.md](docs/rust.md)).
+- **Tested** on both engines: the backtest of the log reproduces every step (outputs, intents, expected fills, delisting closes, missed intents), read independently from the backtest's bars, with random arrivals and late ticks through the assembler; Rust's and Python's live portfolios give the same steps and the same snapshot bytes; a portfolio saved at a random step and restored on the same engine, Python to Rust or Rust to Python continues bit for bit; a naive matcher written from the design reproduces every expected fill from the intents and the next opens, cash shortfalls included. The tick path allocates nothing once the lanes are reserved, except on a cross-section where an instrument lists (the documented exception for live panels). Planted bugs (intents from post-fill positions, in the live layer and in the engine's sizing; the portfolio missing from the snapshot) are each caught. See [design 0015, §13](docs/design/0015-portfolio-broker.md#13-phase-4-as-built).
 
 ## Strategies: orders, fills and costs
 
@@ -778,12 +804,13 @@ Weir 0.4 is a working core, not a finished product. The priorities below come fr
 - [x] **Two exits in one bar in Rust**, phase 2 ([design 0016](docs/design/0016-two-exits-per-bar.md)): the Rust engine runs them bit for bit with Python, from Python (`engine="auto"` picks Rust) and from saved files (IR 10, 18 broker outputs), with snapshots.
 - [x] **The reversing case-study strategies on the panel**, phase 3 of [design 0016](docs/design/0016-two-exits-per-bar.md): UT Bot and EWO/RSI as published, on [case study 3](case-studies/crypto-universe/)'s 709 coins, with each sleeve bit for bit its coin run alone.
 - [x] **A delisting always closes the position** (LUC-64): with sleeves, a position open on an instrument's delisting bar is closed at its close even when the strategy's `exit_on_close` is NaN there (it used to stay open); the same for a portfolio's `Weights(delist=...)`. Programs saved before keep their meaning. **Upgrading a live strategy:** a sleeve strategy with `exit_on_close`, or a portfolio with `delist=`, recompiled from source has a new program fingerprint, so `weir.load_state` refuses a snapshot saved before the upgrade (`WrongProgramError`; Rust's `Stream::restore` refuses it the same way): restart it by replaying its history instead (`live.warmup(log)` for a strategy).
+- [x] **Live portfolios**, phase 4 of [design 0015](docs/design/0015-portfolio-broker.md): `@portfolio(...).live(universe=...)` with intents, expected fills and delisting closes per step, the assembler, and snapshots on both engines (see [Live portfolios](#live-portfolios)).
 - [x] **Overfitting statistics**, phase 1 of [design 0017](docs/design/0017-parameter-sweeps.md): `deflated_sharpe` (with the max-statistic p-value and the effective number of trials), `pbo`, `walk_forward`, `random_settings` and `ic_series` in `weir.research`, on a returns matrix from any search (see [Research](#research-is-the-best-setting-luck)).
 
 **Later**
 - [ ] **Higher timeframes'** later phases ([design 0018](docs/design/0018-timeframes.md)): the Rust engine and saved programs (calendars included), `fresh` for panels, and the validation in the TradingView study.
 - [ ] **Parameter sweeps** ([design 0017](docs/design/0017-parameter-sweeps.md), phases 2–6): `weir.sweep` runs thousands of settings across worker processes, with each row bit for bit its setting run alone, and the statistics above as methods.
-- [ ] The **portfolio broker's** later phases ([design 0015](docs/design/0015-portfolio-broker.md)): lots and minimum orders, live portfolios.
+- [ ] The **portfolio broker's** later phases ([design 0015](docs/design/0015-portfolio-broker.md)): lots and minimum orders (phase 3).
 - [ ] **JIT compilation** with Cranelift ([#1](https://github.com/Dodaflop1/weir/issues/1)): backtests are already ~1.5× pandas and live updates ~30 ns, so speed is the least-felt limitation.
 - [ ] An optional standalone `.weir` syntax for non-Python deployments.
 
