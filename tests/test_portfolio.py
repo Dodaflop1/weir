@@ -43,12 +43,13 @@ sys.path.insert(0, os.path.join(HERE, "..", "python"))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "case-studies", "crypto-momentum"))
 
+import crypto_momentum_oracle as oracle  # noqa: E402
 import study as st  # noqa: E402
 import weir  # noqa: E402
 from test_crypto_momentum import synth  # noqa: E402
 from test_panel_strategies import ohlc_panel  # noqa: E402
-from weir import (Bool, Costs, Notional, Orders, Price, Ratio, Time, WeirError, WeirWarning, Weights,  # noqa: E402
-                  cs_count, cs_rank, cs_sum, cs_top, cs_zscore, engine_py, isnan, lag, percent_of_equity,
+from weir import (Bool, Costs, Orders, Price, Ratio, Time, WeirError, WeirWarning, Weights,  # noqa: E402
+                  cs_count, cs_rank, cs_top, cs_zscore, engine_py, isnan, lag, percent_of_equity,
                   portfolio, strategy, weekday, where)
 
 pf_mod = sys.modules["weir.portfolio"]
@@ -80,32 +81,15 @@ def same(a, b) -> bool:
 # =============================================================================
 # The crypto study (design 0015, §7)
 # =============================================================================
-PARITY = dict(fills="close", cost_basis="pre_trade", absent="last_close", cash_buffer=0.0)
+PARITY = dict(st.PUBLISHED.params)  # fills="close", cost_basis="pre_trade", absent="last_close", cash_buffer=0
 KINDS = (("lo", 7), ("lo", 28), ("ls", 14), ("ls", 28), ("ew", None))
 
 
 def study_portfolio(kind, L, fee, **kw):
-    """The study's portfolio as a `@portfolio`: its own `momentum` signal, its
-    quintiles, its schedule (Mondays, once 20 pairs are liquid)."""
-    lo = kind != "ls"
-
-    @portfolio(name=f"{kind}{L or ''}", capital=1.0, costs=Costs(commission_pct=fee * 100), long_only=lo,
-               max_gross=1.0 if lo else 2.0, **kw)
-    def study_pf(t: Time, open: Price, close: Price, quote_volume: Notional) -> Weights:
-        m = st.momentum(close, quote_volume)
-        liquid = m["liquid"]
-        reb = (weekday(t, "UTC") == 0) & (cs_count(where(liquid, 1.0, NAN)) >= st.MIN_PAIRS)
-        if kind == "ew":
-            return Weights(where(liquid, 1.0, 0.0) / cs_count(where(liquid, 1.0, NAN)), rebalance=reb)
-        rank = m[f"rank{L}"]
-        top = where(rank > 1 - st.QUINTILE, 1.0, 0.0)
-        w = top / cs_sum(top)
-        if kind == "ls":
-            bottom = where(rank <= st.QUINTILE, 1.0, 0.0)
-            w = w - bottom / cs_sum(bottom)
-        return Weights(w, rebalance=reb)
-
-    return study_pf
+    """The study's portfolio as a `@portfolio`, as the study itself defines it
+    (`study.momentum_portfolio`): its own `momentum` signal, its quintiles, its
+    schedule (Mondays, once 20 pairs are liquid)."""
+    return st.momentum_portfolio(kind, L, fee, **kw)
 
 
 def parity_panel(seed: int, gapped_opens: bool = False) -> pd.DataFrame:
@@ -137,16 +121,17 @@ def parity_panel(seed: int, gapped_opens: bool = False) -> pd.DataFrame:
 
 
 def study_reference(long):
-    """The study's own pipeline on a panel: (wide data, rebalance rows)."""
+    """The study's original pipeline on a panel (`crypto_momentum_oracle`, the
+    pandas step it published with): (wide data, rebalance rows)."""
     out = quiet(st.momentum.backtest, long[["close", "quote_volume"]], engine="python")
-    w = st.to_wide(long, out)
-    return w, st.rebalance_rows(w["dates"], w["liquid"])
+    w = oracle.to_wide(long, out)
+    return w, oracle.rebalance_rows(w["dates"], w["liquid"])
 
 
 def study_weights(w, reb, kind, L):
     if kind == "ew":
-        return st.quintile_weights(np.where(w["liquid"][reb], 1.0, np.nan), "ew")
-    return st.quintile_weights(w["ranks"][L][reb], kind)
+        return oracle.quintile_weights(np.where(w["liquid"][reb], 1.0, np.nan), "ew")
+    return oracle.quintile_weights(w["ranks"][L][reb], kind)
 
 
 class CryptoStudy(unittest.TestCase):
@@ -168,10 +153,10 @@ class CryptoStudy(unittest.TestCase):
             delisted_held = 0
             for kind, L in KINDS:
                 W = study_weights(w, reb, kind, L)
-                delisted_held += st.delist_events(reb, W, w["last_row"], len(w["dates"]))
+                delisted_held += oracle.delist_events(reb, W, w["last_row"], len(w["dates"]))
                 for fee in (st.FEE, 0.0):
                     with self.subTest(seed=seed, kind=kind, L=L, fee=fee):
-                        eq, to = st.simulate(w["price"], reb, W, fee)
+                        eq, to = oracle.simulate(w["price"], reb, W, fee)
                         res = quiet(study_portfolio(kind, L, fee, **PARITY).backtest, data)
                         got = res.equity.to_numpy()
                         self.assertTrue(np.all(np.isfinite(eq[reb[0]:])) and np.all(eq[reb[0]:] > 0),

@@ -40,6 +40,11 @@ ACCOUNT_IR_VERSION = 8
 # A program with it is written as IR 9, with declaration lines, by `save()`
 # and by `to_text()` alike; every other program keeps its version.
 PORTFOLIO_IR_VERSION = 9
+# IR 10 is IR 9 plus brokers with two exit slots: "reverse" with a market-on-close
+# argument, 18 outputs (design 0016, phase 2). A program with one is written as
+# IR 10, with declaration lines, by `save()` and by `to_text()` alike; every
+# other program keeps its version.
+TWO_EXITS_IR_VERSION = 10
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -85,10 +90,6 @@ _STATE = {"lag": lambda p: p[0], "rsum": lambda p: p[0] + 6, "rmean": lambda p: 
 TIME_WINDOWS = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax"}
 # the portfolio broker (design 0015): a cross-lane node with per-lane outputs and one shared account; IR 9
 PORTFOLIO_OP = "portfolio"
-# design 0016, phase 1: a broker with two exit slots ("reverse" with a market-on-close argument) has no IR text yet
-TWO_EXITS_NOT_YET = ("a reversing strategy with a market-on-close argument (`exit_on_close=` or sleeves) has two "
-                     "exit slots per bar, which the Rust engine and the IR support from phase 2 of design 0016; "
-                     "until then it runs from Python only (engine=\"python\" or \"auto\")")
 
 
 @dataclass(frozen=True)
@@ -185,17 +186,18 @@ class IR:
         The last line is ``output <i>``, or ``outputs <k> <i...>`` for a
         signal with several outputs. A panel program (one with ``cs_*`` ops,
         design 0004) is IR 6 and has a ``lanes 1`` line after ``inputs``.
-        A panel strategy's account total makes it IR 8, and a portfolio IR 9,
-        both with declaration lines."""
-        if self.portfolio:
+        A panel strategy's account total makes it IR 8, a portfolio IR 9, and
+        a broker with two exit slots (design 0016) IR 10, all with declaration
+        lines."""
+        if self.two_exits:
+            lines = [f"weir-ir {TWO_EXITS_IR_VERSION}", *self.declarations()]
+        elif self.portfolio:
             lines = [f"weir-ir {PORTFOLIO_IR_VERSION}", *self.declarations()]
         elif self.account:
             lines = [f"weir-ir {ACCOUNT_IR_VERSION}", *self.declarations()]
         else:
             version = IR_VERSION if self.lanes else 5 if self.ticked else 4
             lines = [f"weir-ir {version}"]
-        if self.two_exits:
-            raise ValueError(TWO_EXITS_NOT_YET)
         return "\n".join(lines + self.node_lines()) + "\n"
 
     def node_lines(self) -> list:
@@ -252,8 +254,7 @@ class IR:
 
     @cached_property
     def two_exits(self) -> bool:
-        """Whether the program has a broker with two exit slots (design 0016; the Python engine only, until
-        phase 2)."""
+        """Whether the program has a broker with two exit slots (design 0016; IR 10)."""
         return any(n.op == "broker" and engine_py.broker_two_exits(n.params) for n in self.walk())
 
     @cached_property
@@ -438,17 +439,14 @@ def _resolve_return(ann):
 # Signals
 # ---------------------------------------------------------------------------
 def _engine(engine: str | None, ir: IR | None = None):
+    """The engine module for ``engine`` (None: Python). ``ir`` is the program to run, for a program only one
+    engine runs: a timeframe (design 0018, until its phase 3). A broker with two exit slots runs on both
+    (design 0016, phase 2)."""
     if ir is not None and ir.timeframes:
         # design 0018, phase 1: only the Python reference engine runs timeframes (as 0004 phase 2 did with cs_*)
         if engine == "rust":
             raise RuntimeError("this signal uses a timeframe, which only the Python engine runs yet (the Rust "
                                "engine comes with phase 3 of design 0018); use engine=\"auto\" or \"python\"")
-        return None
-    if ir is not None and ir.two_exits:
-        # design 0016, phase 1: only the Python reference runs a broker with two exit slots. As for portfolios
-        # before 0015's phase 2, "auto" runs them in Python and "rust" says why not.
-        if engine == "rust":
-            raise ValueError(f"the Rust engine doesn't run this strategy yet: {TWO_EXITS_NOT_YET}")
         return None
     if engine in (None, "auto", "rust"):
         from . import engine_rust
@@ -711,10 +709,9 @@ class Signal:
         ``Program::load`` gives the saved file in Rust), or, for a program
         that can't be saved (calendar fields, portfolios), the engine's IR text.
         None for a program with a timeframe (design 0018, phase 1, until phase
-        3) or a broker with two exit slots (design 0016, phase 1, until phase
-        2): neither has IR text yet, so it runs on the Python engine and can't
-        be snapshotted (its fingerprint refuses)."""
-        if self.ir.timeframes or self.ir.two_exits:
+        3): it has no IR text yet, so it runs on the Python engine and can't be
+        snapshotted (its fingerprint refuses)."""
+        if self.ir.timeframes:
             return None
         try:
             return self.saved_ir()
@@ -861,12 +858,13 @@ class Signal:
         design 0006, D3). Cross-sectional (panel) programs save like any
         other; their node lines include IR 6's ``lanes 1``, and Rust runs them
         with ``Program::backtest_panel`` and ``PanelStream``. A panel
-        strategy's account total is IR 8 and a portfolio (design 0015) IR 9;
-        every other program is IR 7."""
+        strategy's account total is IR 8, a portfolio (design 0015) IR 9 and
+        a broker with two exit slots (design 0016) IR 10; every other program
+        is IR 7."""
         self._check_saveable()
         from . import __version__
-        version = (PORTFOLIO_IR_VERSION if self.ir.portfolio else ACCOUNT_IR_VERSION if self.ir.account
-                   else SAVED_IR_VERSION)
+        version = (TWO_EXITS_IR_VERSION if self.ir.two_exits else PORTFOLIO_IR_VERSION if self.ir.portfolio
+                   else ACCOUNT_IR_VERSION if self.ir.account else SAVED_IR_VERSION)
         lines = [f"weir-ir {version}", f"writer weir-signals {__version__}",
                  f"signal {'_'.join(self.name.split()) or 'signal'}"]
         for i, (name, ty) in enumerate(self.inputs):
@@ -893,10 +891,6 @@ class Signal:
             f.write(text)
 
     def _check_saveable(self) -> None:
-        if self.ir.two_exits:
-            raise WeirError([Diagnostic(
-                "W0501", f"`{self.name}` can't be saved: it reverses with a market-on-close argument", None,
-                "two exits per bar", [TWO_EXITS_NOT_YET])])
         diags, seen = [], set()
         if self.ir.timeframes:
             diags.append(Diagnostic(
@@ -958,15 +952,15 @@ class Signal:
                                   for p, t in zip(n.params, [n.body.nodes[j].ty for j in range(n.body.n_state)]))
                 clock = ""
                 if n.gate is not None:
-                    from .timeframes import period_label
+                    from .timeframes import clock_label
                     g = nodes[n.gate]
-                    clock = f"[{period_label(g.params[2], g.params[3])}]"
+                    clock = f"[{clock_label(g.params)}]"
                 rhs = f"scan{clock}({args}; init {inits})"
             elif n.op == "slot":
                 rhs = f"output {int(n.params[0])} of %{n.args[0]}"
             elif n.op == "tf":
-                from .timeframes import KINDS, SO_FAR, VALUE_KINDS, period_label
-                kind, label = KINDS[int(n.params[0])], period_label(n.params[2], n.params[3])
+                from .timeframes import KINDS, SO_FAR, VALUE_KINDS, clock_label
+                kind, label = KINDS[int(n.params[0])], clock_label(n.params)
                 head = f"so_far[{label}]" if n.params[1] == SO_FAR else f"tf[{label}]"
                 rhs = f"{head}.{kind}(%{n.args[0]})" if kind in VALUE_KINDS else f"{head}.{kind}"
             else:
@@ -974,9 +968,9 @@ class Signal:
                 ps = ", ".join(num(p) for p in n.params)
                 clock = ""
                 if n.gate is not None:
-                    from .timeframes import period_label
+                    from .timeframes import clock_label
                     g = nodes[n.gate]
-                    clock = f"[{period_label(g.params[2], g.params[3])}]"
+                    clock = f"[{clock_label(g.params)}]"
                 rhs = f"{n.op}{clock}({args}{', ' + ps if ps else ''})"
             unit = n.ty.name + (" (ticks)" if n.ty.tick is not None else "")
             out.append(f"{indent}%{i:<3} = {rhs:<34} : {unit}")

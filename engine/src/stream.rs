@@ -52,7 +52,8 @@ pub(crate) fn run_range(ops: &mut [Op], vals: &mut [f64], inputs: &[f64], overfl
                     *r = vals[c];
                 }
                 b.step_with_overflow(&args, overflow, row);
-                vals[i + 1..i + broker::N_OUT].copy_from_slice(&b.out[1..]);
+                let k = b.n_out();
+                vals[i + 1..i + k].copy_from_slice(&b.out[1..k]);
                 b.out[0]
             }
             Op::Portfolio(p) => {

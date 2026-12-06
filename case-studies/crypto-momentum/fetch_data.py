@@ -49,7 +49,7 @@ DATA = os.path.join(HERE, "data")
 CACHE = os.path.join(HERE, "dl_binance")
 
 LIST_URL = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
-FILE_URL = "https://data.binance.vision/data/spot/monthly/klines/{sym}/1d/{sym}-1d-{month}.zip"
+FILE_URL = "https://data.binance.vision/data/spot/monthly/klines/{sym}/{interval}/{sym}-{interval}-{month}.zip"
 PREFIX = "data/spot/monthly/klines/"
 FIRST_MONTH = "2020-01"
 WORKERS = 4                    # at most 4 concurrent requests
@@ -149,18 +149,19 @@ def list_files(symbols: list[str], last_month: str) -> dict[str, list[str]]:
     return files
 
 
-def cache_path(sym: str, month: str) -> str:
-    return os.path.join(CACHE, sym, f"{sym}-1d-{month}.zip")
+def cache_path(sym: str, month: str, interval: str = "1d") -> str:
+    return os.path.join(CACHE, sym, f"{sym}-{interval}-{month}.zip")
 
 
-def download(sym: str, month: str) -> str:
-    """'cached', 'downloaded' or 'missing'. Writes to a .part file and renames it once the zip opens."""
-    path = cache_path(sym, month)
+def download(sym: str, month: str, interval: str = "1d") -> str:
+    """'cached', 'downloaded' or 'missing'. Writes to a .part file and renames it once the zip opens.
+    `interval` is the kline interval ('1d' here; the intraday study fetches '15m' through this too)."""
+    path = cache_path(sym, month, interval)
     if os.path.exists(path):
         return "cached"
     os.makedirs(os.path.dirname(path), exist_ok=True)
     try:
-        raw = get(urllib.parse.quote(FILE_URL.format(sym=sym, month=month), safe=":/"))  # some symbols are not ASCII
+        raw = get(urllib.parse.quote(FILE_URL.format(sym=sym, month=month, interval=interval), safe=":/"))  # some symbols are not ASCII
     except urllib.error.HTTPError as e:
         if e.code == 404:
             return "missing"
@@ -176,7 +177,9 @@ def download(sym: str, month: str) -> str:
 KLINE_COLS = ["open_time", "open", "high", "low", "close", "volume", "close_time", "quote_volume", "trades"]
 
 
-def read_month(path: str) -> pd.DataFrame:
+def read_month(path: str, normalize: bool = True) -> pd.DataFrame:
+    """One monthly kline file. `date` is each bar's open time, normalized to midnight for daily bars;
+    intraday bars pass normalize=False and keep the time."""
     with zipfile.ZipFile(path) as zf:
         raw = zf.read(zf.namelist()[0])
     df = pd.read_csv(io.BytesIO(raw), header=None, usecols=range(9), names=KLINE_COLS)
@@ -185,7 +188,8 @@ def read_month(path: str) -> pd.DataFrame:
     # Binance switched kline timestamps from milliseconds to microseconds in 2025, for some files only, so the
     # unit is decided per value: a microsecond timestamp for 2017+ is > 1e15, a millisecond one is < 1e13.
     us = np.where(t > 10 ** 14, t, t * 1000)
-    out = pd.DataFrame({"date": pd.to_datetime(us, unit="us", utc=True).normalize()})
+    date = pd.to_datetime(us, unit="us", utc=True)
+    out = pd.DataFrame({"date": date.normalize() if normalize else date})
     for c in ["open", "high", "low", "close", "volume", "quote_volume"]:
         out[c] = df[c].astype(float).to_numpy()
     return out

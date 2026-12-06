@@ -25,6 +25,9 @@ dev = ["pandas>=2.0"]
 # Polars / Arrow input (#7): never imported by Weir itself, only recognised when passed in.
 polars = ["polars>=1.0"]
 arrow = ["pyarrow>=14"]
+# Exchange calendars for higher timeframes (design 0018): `timeframe(..., calendar="XNYS")`.
+# Imported only when an exchange code is used.
+calendars = ["exchange_calendars>=4.5"]
 
 [tool.setuptools]
 package-dir = { "" = "python" }

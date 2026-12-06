@@ -1,4 +1,5 @@
-"""Two exits in one bar (design 0016, phase 1: the Python reference engine).
+"""Two exits in one bar (design 0016: phase 1, the Python reference engine;
+phase 2, the Rust engine and IR 10).
 
 A stop-and-reverse strategy with a market-on-close argument (``exit_on_close=``
 or sleeves, whose delisting closes are market-on-close exits) can reverse at a
@@ -11,7 +12,8 @@ second exit slot, ``exit2_price``, ``exit2_reason``, ``exit2_pnl``.
   random panels (listings, delistings right after flips, gaps, NaN bars,
   coarse prices), every sizing and cost. The corpus must hold a few hundred
   two-exit bars of each kind, so nothing below is checked vacuously.
-* On every run: **batch == live** (``LiveStrategy``, ``LivePanelStrategy`` and
+* On every run: **Rust == Python** bit for bit (bars and trades), **batch ==
+  live** on both engines (``LiveStrategy``, ``LivePanelStrategy`` and
   ``backtest(live.log)``, and the independent row schedule), **causality**,
   §3.2's invariants, §3.3's P&L identity, no delisted sleeve with a position,
   and **each sleeve equals its instrument run alone with ``exit_on_close=``
@@ -22,8 +24,10 @@ second exit slot, ``exit2_price``, ``exit2_reason``, ``exit2_pnl``.
 * **Compatibility**: every strategy without a second exit slot saves the same
   text and gives the same outputs and trades as before
   (``tests/fixtures/two_exits_compat.json``, written by main before LUC-54).
-* Hand cases worked out by hand, the refusals, and §6's planted bugs, each
-  caught and then reverted.
+* Hand cases worked out by hand on both engines, saved IR 10, snapshots, the
+  refusals, and §6's planted bugs in the Python reference, each caught and then
+  reverted (the Rust ones are planted behind ``cfg(test)`` in
+  ``engine/src/broker.rs``'s unit tests).
 """
 
 import functools
@@ -50,8 +54,8 @@ from test_orders import naive_replay, ohlc  # noqa: E402
 from test_panel_strategies import bars_matrix, ohlc_panel, row_schedule  # noqa: E402
 import weir  # noqa: E402
 from weir import (Bool, Costs, Orders, Price, Ratio, Time, WeirError, WeirWarning, contracts, ema,  # noqa: E402
-                  engine_py, from_entry, hour, lag, limit, notional, orders, panel, percent_of_equity, risk,
-                  rolling_max, rolling_min, strategy, units, where)
+                  engine_py, from_entry, hour, lag, limit, load_state, notional, orders, panel,
+                  percent_of_equity, risk, rolling_max, rolling_min, strategy, units, where)
 from weir.orders import BROKER_OUTPUTS, PanelResult, Strategy, delist_flags  # noqa: E402
 
 REVERSE, CLOSE = engine_py.REVERSE, engine_py.CLOSE
@@ -186,10 +190,11 @@ def two_exit_bars(bars) -> int:
 
 @functools.lru_cache(maxsize=None)
 def single_corpus():
+    """(seed, strategy, data, result on the Python reference engine)."""
     out = []
     for seed in range(N_SINGLE):
         s, df = reversing_strategy(seed), single_data(seed)
-        out.append((seed, s, df, quiet(s.backtest, df)))
+        out.append((seed, s, df, quiet(s.backtest, df, engine="python")))
     return out
 
 
@@ -202,9 +207,15 @@ def panel_corpus():
         n = df.index.get_level_values(1).nunique()
         if n:
             s = reversing_strategy(seed, sleeves=n, capital=25_000.0 * n)
-            out.append((seed, s, df, quiet(s.backtest, df)))
+            out.append((seed, s, df, quiet(s.backtest, df, engine="python")))
         seed += 1
     return out
+
+
+def engines():
+    """The engines to check: the Python reference, and Rust where it is built."""
+    from weir import engine_rust
+    return ["python", "rust"] if engine_rust.available() else ["python"]
 
 
 # --- checks shared by the tests and the planted bugs ------------------------------------
@@ -271,8 +282,8 @@ def replay_failures(s: Strategy, df, steps, res) -> list:
     return []
 
 
-def live_steps(s, df):
-    live = s.live()
+def live_steps(s, df, engine="python"):
+    live = s.live(engine=engine)
     names = [n for n, _ in s.inputs]
     return [live.update(**{n: row[n] for n in names}) for row in df[names].to_dict("records")]
 
@@ -308,7 +319,7 @@ def sleeve_alone_failures(seed, s: Strategy, df, res) -> list:
             continue
         one = df.iloc[rows].droplevel(1).copy()
         one["dn"] = np.r_[flags[rows][1:], 0.0]  # the delisting flag one bar earlier
-        mine, other = res[name], quiet(alone.backtest, one)
+        mine, other = res[name], quiet(alone.backtest, one, engine="python")
         cols = list(BROKER_OUTPUTS)
         if not same(mine.bars[cols].to_numpy(), other.bars[cols].to_numpy()):
             bad.append(f"{name}: the sleeve differs from the instrument alone")
@@ -335,17 +346,28 @@ class Corpus(unittest.TestCase):
 
 
 class SingleInstrument(unittest.TestCase):
-    def test_batch_equals_live(self):
+    def test_rust_equals_python(self):
+        if "rust" not in engines():
+            self.skipTest("the Rust engine is not built")
         for seed, s, df, res in single_corpus():
-            steps = live_steps(s, df)
+            rust = quiet(s.backtest, df, engine="rust")
             with self.subTest(seed=seed):
-                self.assertEqual(list(res.bars.columns), list(BROKER_OUTPUTS))
-                self.assertTrue(same(pd.DataFrame([x.values for x in steps]).to_numpy(), res.bars.to_numpy()))
-                self.assertEqual([x.expected_fills for x in steps],
-                                 [orders.fills(v) for v in res.bars.to_dict("records")])
-                warm = s.live().warmup(df)
-                self.assertTrue(same(warm.bars.to_numpy(), res.bars.to_numpy()))
-                self.assertTrue(warm.trades.equals(res.trades))
+                self.assertTrue(same(rust.bars.to_numpy(), res.bars.to_numpy()))
+                pd.testing.assert_frame_equal(rust.trades, res.trades)
+                self.assertTrue(same(quiet(s.backtest, df).bars.to_numpy(), res.bars.to_numpy()))  # "auto"
+
+    def test_batch_equals_live(self):
+        for engine in engines():
+            for seed, s, df, res in single_corpus():
+                steps = live_steps(s, df, engine)
+                with self.subTest(engine=engine, seed=seed):
+                    self.assertEqual(list(res.bars.columns), list(BROKER_OUTPUTS))
+                    self.assertTrue(same(pd.DataFrame([x.values for x in steps]).to_numpy(), res.bars.to_numpy()))
+                    self.assertEqual([x.expected_fills for x in steps],
+                                     [orders.fills(v) for v in res.bars.to_dict("records")])
+                    warm = s.live(engine=engine).warmup(df)
+                    self.assertTrue(same(warm.bars.to_numpy(), res.bars.to_numpy()))
+                    self.assertTrue(warm.trades.equals(res.trades))
 
     def test_causality(self):
         rng = np.random.default_rng(3)
@@ -357,8 +379,10 @@ class SingleInstrument(unittest.TestCase):
             other["flag"] = (rng.random(len(df)) < 0.5).astype(float)
             cols = ["open", "high", "low", "close", "sig", "flag"]
             noisy.iloc[k + 1:, [df.columns.get_loc(c) for c in cols]] = other[cols].to_numpy()[k + 1:]
-            with self.subTest(seed=seed, k=k):
-                self.assertTrue(same(res.bars.to_numpy()[:k + 1], quiet(s.backtest, noisy).bars.to_numpy()[:k + 1]))
+            for engine in engines():
+                with self.subTest(seed=seed, k=k, engine=engine):
+                    self.assertTrue(same(res.bars.to_numpy()[:k + 1],
+                                         quiet(s.backtest, noisy, engine=engine).bars.to_numpy()[:k + 1]))
 
     def test_invariants_and_pnl_identity(self):
         for seed, s, df, res in single_corpus():
@@ -375,16 +399,29 @@ class SingleInstrument(unittest.TestCase):
 
 
 class Panels(unittest.TestCase):
+    def test_rust_equals_python(self):
+        if "rust" not in engines():
+            self.skipTest("the Rust engine is not built")
+        for seed, s, df, res in panel_corpus():
+            rust = quiet(s.backtest, df, engine="rust")
+            with self.subTest(seed=seed):
+                self.assertTrue(same(bars_matrix(rust), bars_matrix(res)))
+                self.assertTrue(same(rust.equity.to_numpy(), res.equity.to_numpy()))
+                pd.testing.assert_frame_equal(rust.trades, res.trades)
+
     def test_batch_equals_live_and_backtest_of_the_log(self):
         cases = [(seed, s, df) for seed, s, df, _ in panel_corpus()]
-        self.assertEqual(quiet(check_live, cases, "python"), [])
+        for engine in engines():
+            with self.subTest(engine=engine):
+                self.assertEqual(quiet(check_live, cases, engine), [])
 
     def test_live_trades_and_fills(self):
-        for seed, s, df, res in panel_corpus()[:12]:
-            _, _, live = quiet(feed, s, df, "python")
-            with self.subTest(seed=seed):
-                again = quiet(s.backtest, live.log)
-                pd.testing.assert_frame_equal(again.trades, res.trades)
+        for engine in engines():
+            for seed, s, df, res in panel_corpus()[:12]:
+                _, _, live = quiet(feed, s, df, engine)
+                with self.subTest(seed=seed, engine=engine):
+                    again = quiet(s.backtest, live.log, engine=engine)
+                    pd.testing.assert_frame_equal(again.trades, res.trades)
 
     def test_the_row_schedule(self):
         for seed, s, df, res in panel_corpus()[:16]:
@@ -403,8 +440,10 @@ class Panels(unittest.TestCase):
             noisy.loc[later, ["open", "high", "low", "close"]] *= 1.0 + 0.05 * other.random((int(later.sum()), 1))
             noisy.loc[later, "low"] = noisy.loc[later, ["open", "high", "low", "close"]].min(axis=1)
             noisy.loc[later, "high"] = noisy.loc[later, ["open", "high", "low", "close"]].max(axis=1)
-            with self.subTest(seed=seed):
-                self.assertTrue(same(res.bars.to_numpy()[~later], quiet(s.backtest, noisy).bars.to_numpy()[~later]))
+            for engine in engines():
+                with self.subTest(seed=seed, engine=engine):
+                    self.assertTrue(same(res.bars.to_numpy()[~later],
+                                         quiet(s.backtest, noisy, engine=engine).bars.to_numpy()[~later]))
 
     def test_invariants_delistings_and_each_sleeve_alone(self):
         for seed, s, df, res in panel_corpus():
@@ -466,9 +505,14 @@ class Hand(unittest.TestCase):
                     other_order=other_order)
 
     def test_a_reversal_then_a_market_on_close(self):
+        for engine in engines():
+            with self.subTest(engine=engine):
+                self.check(engine)
+
+    def check(self, engine):
         x = self.expected()
         self.assertNotEqual(x["cash2"], x["other_order"])  # so the order of the operations is tested
-        res = flip_on_close.backtest(self.frame())
+        res = flip_on_close.backtest(self.frame(), engine=engine)
         b = res.bars
         self.assertTrue(flip_on_close.ir.two_exits)
         self.assertEqual(b["cash"].iloc[1], x["cash1"])
@@ -484,7 +528,7 @@ class Hand(unittest.TestCase):
         t = res.trades
         self.assertEqual(list(zip(t.entry_bar, t.exit_bar, t.side, t.reason)), [(1, 2, 1, "reverse"), (2, 2, -1, "close")])
         self.assertEqual(list(t.pnl), [x["t1"], x["t2"]])
-        live = flip_on_close.live()
+        live = flip_on_close.live(engine=engine)
         steps = [live.update(*r) for r in self.rows]
         self.assertEqual(steps[2].expected_fills, [
             {"kind": "reverse", "price": x["x1"], "pnl": x["t1"]},
@@ -497,10 +541,12 @@ class Hand(unittest.TestCase):
         rows = [r[:] for r in self.rows]
         rows.insert(2, [math.nan] * 4 + [0.0, 1.0])  # the reversal waits; the MOC flag is read on the next bar
         df = pd.DataFrame(rows, columns=["open", "high", "low", "close", "sig", "flag"])
-        b = flip_on_close.backtest(df).bars
-        self.assertTrue(np.isnan(b["exit_price"].iloc[2]) and b["exit2_reason"].iloc[2] == 0.0)
-        self.assertEqual((b["exit_reason"].iloc[3], b["exit2_reason"].iloc[3], b["position"].iloc[3]),
-                         (REVERSE, CLOSE, 0.0))
+        for engine in engines():
+            b = flip_on_close.backtest(df, engine=engine).bars
+            with self.subTest(engine=engine):
+                self.assertTrue(np.isnan(b["exit_price"].iloc[2]) and b["exit2_reason"].iloc[2] == 0.0)
+                self.assertEqual((b["exit_reason"].iloc[3], b["exit2_reason"].iloc[3], b["position"].iloc[3]),
+                                 (REVERSE, CLOSE, 0.0))
 
     def test_a_reversal_on_a_delisting_bar(self):
         """A delisting closes the position just reversed into: a round trip with two commissions (D6)."""
@@ -514,7 +560,12 @@ class Hand(unittest.TestCase):
                 (t[3], "B", 5, 5, 5, 5, 0)]
         df = pd.DataFrame([r[2:] for r in rows], columns=["open", "high", "low", "close", "sig"],
                           index=pd.MultiIndex.from_tuples([r[:2] for r in rows], names=["t", "inst"])).astype(float)
-        res = rev.backtest(df)
+        for engine in engines():
+            with self.subTest(engine=engine):
+                self.delisting_case(rev, df, t, engine)
+
+    def delisting_case(self, rev, df, t, engine):
+        res = rev.backtest(df, engine=engine)
         self.assertIsInstance(res, PanelResult)
         a = res["A"]
         self.assertEqual(list(a.trades.reason), ["reverse", "close"])
@@ -523,7 +574,7 @@ class Hand(unittest.TestCase):
         self.assertEqual(res.open_trades, {})
         # A: long at 10 (commission 1), reversed at 12 (+2 - 1), short at 12 (commission 1), closed at 11 (+1 - 1)
         self.assertEqual(res.equity.iloc[-1], 20_000.0 - 1.0)
-        live = rev.live(universe=["A", "B"])
+        live = rev.live(universe=["A", "B"], engine=engine)
         for when, group in df.groupby(level=0):
             rows_ = {inst: {**r, "_delist": inst == "A" and when == t[2]} for inst, r in
                      group.droplevel(0).to_dict("index").items()}
@@ -531,31 +582,93 @@ class Hand(unittest.TestCase):
             if when == t[2]:
                 self.assertEqual([f["kind"] for f in step["A"].expected_fills], ["reverse", "entry", "close"])
                 self.assertEqual(step["A"].on_close, [{"type": "market_on_close", "reason": "close"}])
-        pd.testing.assert_frame_equal(rev.backtest(live.log).trades, res.trades)
+        pd.testing.assert_frame_equal(rev.backtest(live.log, engine=engine).trades, res.trades)
+
+
+    def test_a_reversal_pending_on_a_delisting_bar_with_a_nan_exit_on_close(self):
+        """LUC-64 with design 0016: the reversal is signalled two bars before A's delisting, waits through a
+        bar with no prices, and fills at the delisting bar's open. ``exit_on_close`` reads the bar with no
+        prices, so it is NaN there, but the delisting closes the new position anyway: two exits, the same
+        bits on both engines."""
+        @strategy(size=percent_of_equity(40), costs=Costs(commission_pct=0.1, commission_per_order=1.0,
+                                                          slippage=0.05), capital=20_000.0, sleeves=2)
+        def rev_nan(open: Price, high: Price, low: Price, close: Price, sig: Ratio) -> Orders:
+            return Orders(entry=sig, exit_on_close=open < lag(close, 1), when_in_position="reverse")
+
+        nan = math.nan
+        t = pd.date_range("2024-01-01", periods=5, freq="D")
+        rows = [(t[0], "A", 10, 11, 9, 10.5, 1), (t[1], "A", 10.75, 12, 10, 11.5, -1),
+                (t[2], "A", nan, nan, nan, nan, 0), (t[3], "A", 12.5, 13, 11, 11.75, 0),
+                *[(t[i], "B", 5, 5.5, 4.5, 5 + i / 8, 0) for i in range(5)]]
+        df = pd.DataFrame([r[2:] for r in rows], columns=["open", "high", "low", "close", "sig"],
+                          index=pd.MultiIndex.from_tuples([r[:2] for r in rows], names=["t", "inst"])).astype(float)
+        results = {engine: quiet(rev_nan.backtest, df, engine=engine) for engine in engines()}
+        for engine, res in results.items():
+            a = res["A"].bars
+            with self.subTest(engine=engine):
+                self.assertTrue(np.isnan(a["on_close"].iloc[-1]) or a["on_close"].iloc[-1] == 1.0)
+                self.assertEqual((a["exit_reason"].iloc[-1], a["exit2_reason"].iloc[-1], a["position"].iloc[-1]),
+                                 (REVERSE, CLOSE, 0.0))
+                self.assertEqual(list(res["A"].trades.reason), ["reverse", "close"])
+                self.assertEqual(res.open_trades, {})
+        if "rust" in results:
+            py, rs = results["python"], results["rust"]
+            self.assertTrue(same(bars_matrix(rs), bars_matrix(py)))
+            self.assertTrue(same(rs.equity.to_numpy(), py.equity.to_numpy()))
+            pd.testing.assert_frame_equal(rs.trades, py.trades)
+
+
+class BothEngines(unittest.TestCase):
+    """Phase 2: two-exit programs have IR 10 text, run on Rust ("auto" picks it) and snapshot."""
+
+    def test_auto_runs_them_on_rust(self):
+        df = Hand().frame()
+        want = flip_on_close.backtest(df, engine="python").bars.to_numpy()
+        for engine in ["auto", *engines()]:
+            with self.subTest(engine=engine):
+                self.assertTrue(same(flip_on_close.backtest(df, engine=engine).bars.to_numpy(), want))
+        if "rust" in engines():
+            from weir import engine_rust
+            from weir.compiler import _engine
+            self.assertIs(_engine("auto", flip_on_close.ir), engine_rust)
+
+    def test_saved_as_ir_10(self):
+        text = flip_on_close.saved_ir()
+        self.assertTrue(text.startswith("weir-ir 10\n"))
+        self.assertIn("output 17 exit2_pnl Notional", text)
+        self.assertTrue(flip_on_close.ir.to_text().startswith("weir-ir 10\n"))
+        self.assertEqual(flip_on_close.program_text(), text)
+
+    def test_ir_10_only_for_two_exit_brokers(self):
+        def make(policy, moc):
+            def rules(open: Price, high: Price, low: Price, close: Price) -> Orders:
+                kw = {} if moc is None else {"exit_on_close": moc}
+                return Orders(entry=where(close > open, 1.0, -1.0), when_in_position=policy, **kw)
+            return Strategy(rules, f"{policy}_{moc}")
+
+        for policy, moc, version in [("reverse", None, 7), ("reverse", True, 10), ("ignore", True, 7)]:
+            with self.subTest(policy=policy, moc=moc):
+                self.assertTrue(make(policy, moc).saved_ir().startswith(f"weir-ir {version}\n"))
+
+    def test_snapshots(self):
+        """A two-exit program's live state round-trips, and continues bit for bit on either engine."""
+        for engine in engines():
+            live = flip_on_close.live(engine=engine)
+            steps = [live.update(*row) for row in Hand.rows[:2]]
+            buf = io.BytesIO()
+            live.save_state(buf)
+            for other in engines():
+                again = load_state(flip_on_close, buf.getvalue(), engine=other)
+                with self.subTest(saved=engine, restored=other):
+                    rest = [again.update(*row) for row in Hand.rows[2:]]
+                    whole = flip_on_close.live(engine="python")
+                    want = [whole.update(*row) for row in Hand.rows]
+                    self.assertEqual([x.expected_fills for x in steps + rest], [x.expected_fills for x in want])
+                    self.assertTrue(same(pd.DataFrame([x.values for x in steps + rest]).to_numpy(),
+                                         pd.DataFrame([x.values for x in want]).to_numpy()))
 
 
 class Refusals(unittest.TestCase):
-    def test_python_only_until_phase_2(self):
-        df = Hand().frame()
-        self.assertTrue(same(flip_on_close.backtest(df, engine="auto").bars.to_numpy(),
-                             flip_on_close.backtest(df, engine="python").bars.to_numpy()))
-        with self.assertRaisesRegex(ValueError, "Rust engine doesn't run this strategy yet.*phase 2 of design 0016"):
-            flip_on_close.backtest(df, engine="rust")
-        with self.assertRaisesRegex(ValueError, "phase 2 of design 0016"):
-            flip_on_close.live(engine="rust")
-        with self.assertRaises(WeirError) as e:
-            flip_on_close.saved_ir()
-        self.assertEqual(e.exception.codes, ["W0501"])
-        self.assertIn("phase 2 of design 0016", str(e.exception))
-        with self.assertRaisesRegex(ValueError, "phase 2 of design 0016"):
-            flip_on_close.ir.to_text()
-        # snapshots (LUC-60) fingerprint the program's IR text, which this program doesn't have yet
-        live = flip_on_close.live()
-        for row in Hand.rows:
-            live.update(*row)
-        with self.assertRaisesRegex(ValueError, "phase 2 of design 0016"):
-            live.save_state(io.BytesIO())
-
     def test_which_brokers_have_two_exit_slots(self):
         def make(policy, moc):
             def rules(open: Price, high: Price, low: Price, close: Price) -> Orders:
@@ -671,6 +784,7 @@ class Compatibility(unittest.TestCase):
 
 
 # --- planted bugs (design 0016, §6), each caught and then reverted ---------------------------
+# In the Python reference engine, so every check here runs on it. Rust's are in engine/src/broker.rs.
 def buggy_close(bug):
     """``engine_py.Broker._close`` with one of §6's bugs planted."""
     def _close(self, raw, reason, out):
@@ -742,7 +856,7 @@ def all_failures(n_single=12, n_panel=10) -> dict:
     out = {"invariants": [], "replay": [], "delisting": [], "sleeve alone": [], "hand": []}
     for seed in range(n_single):
         s, df = reversing_strategy(seed), single_data(seed)
-        res = quiet(s.backtest, df)
+        res = quiet(s.backtest, df, engine="python")
         out["invariants"] += invariant_failures(s, res)
         out["replay"] += replay_failures(s, df, live_steps(s, df), res)
     seed, done = 0, 0
@@ -751,7 +865,7 @@ def all_failures(n_single=12, n_panel=10) -> dict:
         n = df.index.get_level_values(1).nunique()
         if n:
             s = reversing_strategy(seed, sleeves=n, capital=25_000.0 * n)
-            res = quiet(s.backtest, df)
+            res = quiet(s.backtest, df, engine="python")
             for name in res.instruments:
                 out["invariants"] += invariant_failures(s, res[name])
             out["delisting"] += delisting_failures(s, df, res)
@@ -760,7 +874,7 @@ def all_failures(n_single=12, n_panel=10) -> dict:
     hand = Hand()
     hand.failureException = AssertionError
     try:
-        hand.test_a_reversal_then_a_market_on_close()
+        hand.check("python")
     except AssertionError as e:
         out["hand"].append(str(e)[:200])
     return {k: v for k, v in out.items() if v}

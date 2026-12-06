@@ -2,8 +2,9 @@
 //! bit, and bad bytes are refused without a panic.
 //!
 //! - **Split point.** For random programs of every kind (scans with stateful
-//!   bodies, time windows, fixed point, the broker, strategies, `cs_*` ops,
-//!   panel strategies, portfolios) and every golden program, and random split points
+//!   bodies, time windows, fixed point, the broker with one exit slot or two
+//!   (design 0016), strategies, `cs_*` ops, panel strategies, portfolios) and
+//!   every golden program, and random split points
 //!   `k`: stream A runs all `n` ticks; stream B runs `k`, snapshots, is
 //!   restored into C, and C runs the rest. A's and C's outputs are
 //!   bit-identical, and so are their final snapshots. Panels too, with lanes
@@ -128,6 +129,13 @@ fn streams_mismatch(count: usize, seed: u64) -> Option<String> {
         }
     }
     None
+}
+
+#[test]
+fn the_programs_include_two_exit_brokers() {
+    // IR 10 is IR 9 plus brokers with two exit slots: the generator writes it only for them
+    let n = programs(240, 42).iter().filter(|(_, p)| p.ir_version() == 10).count();
+    assert!(n >= 15, "only {n} programs with a broker with two exit slots");
 }
 
 #[test]
