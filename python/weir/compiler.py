@@ -952,15 +952,15 @@ class Signal:
                                   for p, t in zip(n.params, [n.body.nodes[j].ty for j in range(n.body.n_state)]))
                 clock = ""
                 if n.gate is not None:
-                    from .timeframes import period_label
+                    from .timeframes import clock_label
                     g = nodes[n.gate]
-                    clock = f"[{period_label(g.params[2], g.params[3])}]"
+                    clock = f"[{clock_label(g.params)}]"
                 rhs = f"scan{clock}({args}; init {inits})"
             elif n.op == "slot":
                 rhs = f"output {int(n.params[0])} of %{n.args[0]}"
             elif n.op == "tf":
-                from .timeframes import KINDS, SO_FAR, VALUE_KINDS, period_label
-                kind, label = KINDS[int(n.params[0])], period_label(n.params[2], n.params[3])
+                from .timeframes import KINDS, SO_FAR, VALUE_KINDS, clock_label
+                kind, label = KINDS[int(n.params[0])], clock_label(n.params)
                 head = f"so_far[{label}]" if n.params[1] == SO_FAR else f"tf[{label}]"
                 rhs = f"{head}.{kind}(%{n.args[0]})" if kind in VALUE_KINDS else f"{head}.{kind}"
             else:
@@ -968,9 +968,9 @@ class Signal:
                 ps = ", ".join(num(p) for p in n.params)
                 clock = ""
                 if n.gate is not None:
-                    from .timeframes import period_label
+                    from .timeframes import clock_label
                     g = nodes[n.gate]
-                    clock = f"[{period_label(g.params[2], g.params[3])}]"
+                    clock = f"[{clock_label(g.params)}]"
                 rhs = f"{n.op}{clock}({args}{', ' + ps if ps else ''})"
             unit = n.ty.name + (" (ticks)" if n.ty.tick is not None else "")
             out.append(f"{indent}%{i:<3} = {rhs:<34} : {unit}")

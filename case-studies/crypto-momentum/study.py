@@ -11,12 +11,15 @@ Three steps, each with one job:
    `cs_rank(pct=True)` among the liquid pairs. Weir's compiler checks it for
    lookahead, so nothing in it can read a future close.
 
-2. **Portfolios, in pandas/numpy** (`simulate`). This is the only place that
-   looks forward, and it does so explicitly: ranks computed at the close of a
-   Monday set target weights at that close, and the positions earn the price
-   path from that close to the next Monday's close. A coin that delists while
-   held is valued at its last available close until the next rebalance, when
-   it is sold (LUNA's collapse is booked, not dropped).
+2. **Portfolios, in Weir** (`@portfolio`, design 0015). The signal's ranks
+   set target weights per instrument; Weir's portfolio broker trades one
+   shared account toward them each Monday and holds the units in between.
+   Two sets of rules: `PUBLISHED`, the rules the results were published
+   with (fills at Monday's close, a delisted coin held at its last close
+   until the next rebalance; the original pandas simulation is now the
+   tests' oracle, tests/crypto_momentum_oracle.py), and `DEFAULTS`, Weir's
+   own (filled at Tuesday's open, delistings closed at their last close,
+   1% of equity kept in cash). LUNA's collapse is booked either way.
 
 3. **Statistics** (`weir.research.stats`, the same Sharpe, Lo (2002) 95%
    interval, drawdown and half-sample code the TradingView case study uses),
@@ -26,11 +29,14 @@ Three steps, each with one job:
 
 from __future__ import annotations
 
+import functools
 import json
 import math
+import multiprocessing as mp
 import os
 import sys
 import warnings
+from typing import NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -40,7 +46,8 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", "python"))
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-from weir import Bool, Notional, Price, Ratio, cs_rank, isnan, lag, log, rolling_mean, signal  # noqa: E402
+from weir import (Bool, Costs, Notional, Price, Ratio, Time, WeirWarning, Weights, cs_count, cs_rank,  # noqa: E402
+                  cs_sum, isnan, lag, log, portfolio, rolling_mean, signal, weekday, where)
 from weir.research import stats  # noqa: E402
 
 # --- Parameters (all documented in the README) ---------------------------------------------------------------
@@ -54,6 +61,8 @@ FEE = 0.001                 # 0.1% per side on turnover (Binance spot taker fee)
 MIN_PAIRS = 20              # start trading on the first Monday with at least this many liquid pairs
 RUNS = 300                  # random-ranking control
 SEED = 35
+WORKERS = min(4, os.cpu_count() or 1)   # random control in forked processes where the platform can fork
+NAN = float("nan")
 
 
 # =============================================================================
@@ -86,162 +95,266 @@ def run_signal(long: pd.DataFrame):
 
 
 # =============================================================================
-# 2. Portfolios (pandas / numpy). The only step that looks forward.
+# 2. Portfolios, in Weir (`@portfolio`, design 0015)
 # =============================================================================
-def to_wide(long: pd.DataFrame, out: pd.DataFrame) -> dict:
-    """Wide (date x instrument) arrays. `price` is forward-filled after an instrument's last row, so a coin
-    that delists keeps its last close: holding it after that earns 0, and selling it at the next rebalance
-    gets the last close. Before its first row it is NaN."""
-    df = long[["close"]].join(out)
-    wide = {c: df[c].unstack("instrument") for c in df.columns}
-    dates = wide["close"].index
-    insts = wide["close"].columns
-    first = wide["close"].notna().idxmax()
-    price = wide["close"].ffill()
-    mask = np.arange(len(dates))[:, None] >= dates.get_indexer(first)[None, :]
-    price = price.where(mask)
-    present = wide["close"].notna().to_numpy()
-    last_row = len(dates) - 1 - np.argmax(present[::-1], axis=0)
-    return {"dates": dates, "insts": insts, "price": price.to_numpy(),
-            "liquid": wide["liquid"].fillna(0).to_numpy() > 0,
-            "ranks": {n: wide[f"rank{n}"].to_numpy() for n in LOOKBACKS}, "last_row": last_row}
+class Rules(NamedTuple):
+    """How a portfolio trades: the `@portfolio` parameters, and whether a coin that delists while held is
+    closed at its last close (`delist=True`, Weir's rule) or held at that close until the next rebalance."""
+    name: str
+    params: dict
+    delist: bool
 
 
-def rebalance_rows(dates: pd.DatetimeIndex, liquid: np.ndarray) -> np.ndarray:
-    """Every Monday (UTC) from the first one with at least MIN_PAIRS liquid pairs."""
-    n = liquid.sum(axis=1)
-    rows = np.flatnonzero((dates.dayofweek == 0) & (n >= MIN_PAIRS))
-    if len(rows) == 0:
-        return rows
-    mondays = np.flatnonzero(dates.dayofweek == 0)
-    return mondays[mondays >= rows[0]]
+# The rules the published results were computed with (design 0015, §7.1): fills at the decision close, the
+# fee on the turnover measured at the pre-trade equity, a coin with no row traded at its last close (prices
+# forward-filled), a delisted coin held to the next Monday, the whole equity invested.
+PUBLISHED = Rules("published", dict(fills="close", cost_basis="pre_trade", absent="last_close", cash_buffer=0.0),
+                  delist=False)
+# Weir's defaults: decided at Monday's close, filled at Tuesday's open; each fill pays the fee on its own
+# notional; a coin with no bar doesn't trade; a delisting closes the position at its last close; 1% of the
+# equity stays in cash at each rebalance.
+DEFAULTS = Rules("Weir's defaults", {}, delist=True)
+# Each default alone, on top of the published rules (design 0015, §7.2); one comes with the delisting closes.
+SWITCHES = (
+    Rules("next-open fills", {**PUBLISHED.params, "fills": "tradingview"}, delist=False),
+    Rules("fees on the fills", {**PUBLISHED.params, "cost_basis": "solve"}, delist=False),
+    # Holding absent coins alone would never sell a delisted one (it has no row to trade on again), so this
+    # switch is measured with the delisting closes; its own part is the difference from "delisting closes".
+    Rules("absent coins held, with delisting closes", {**PUBLISHED.params, "absent": "hold"}, delist=True),
+    Rules("delisting closes", PUBLISHED.params, delist=True),
+    Rules("1% cash buffer", {**PUBLISHED.params, "cash_buffer": 0.01}, delist=False),
+)
 
 
-def quintile_weights(ranks: np.ndarray, kind: str) -> np.ndarray:
-    """Target weights from percentile ranks (rank / count, NaN outside the liquid cross-section).
-    kind: 'ls' = +1/n_top on the top quintile and -1/n_bottom on the bottom quintile (gross 2, net 0);
-    'lo' = 1/n_top on the top quintile; 'ew' = 1/n on every ranked pair."""
-    w = np.zeros_like(ranks)
-    ok = np.isfinite(ranks)
-    top, bottom = ok & (ranks > 1 - QUINTILE), ok & (ranks <= QUINTILE)
+def schedule(t, liquid):
+    """Every Monday (UTC) with at least MIN_PAIRS liquid pairs. The published runs rebalanced on every Monday
+    from the first such one; the count never fell below 20 again (the minimum was 34), and `study` prints a
+    NOTE with the number of Mondays after the first that this schedule skips."""
+    return (weekday(t, "UTC") == 0) & (cs_count(where(liquid, 1.0, NAN)) >= MIN_PAIRS)
+
+
+def quintile_weights(kind: str, rank, liquid):
+    """Target weights from percentile ranks (NaN outside the liquid cross-section). 'lo': 1/n on the top
+    quintile; 'ls': that minus 1/n on the bottom quintile (gross 2, net 0); 'ew': 1/n on every liquid pair.
+    An empty quintile divides 0 by 0, and a NaN weight is flat: the book holds cash."""
     if kind == "ew":
-        n = ok.sum(axis=1, keepdims=True)
-        return np.where(ok, 1.0 / np.maximum(n, 1), 0.0)
-    nt = top.sum(axis=1, keepdims=True)
-    w = np.where(top, 1.0 / np.maximum(nt, 1), 0.0)
+        return where(liquid, 1.0, 0.0) / cs_count(where(liquid, 1.0, NAN))
+    top = where(rank > 1 - QUINTILE, 1.0, 0.0)
+    w = top / cs_sum(top)
     if kind == "ls":
-        nb = bottom.sum(axis=1, keepdims=True)
-        w = w - np.where(bottom, 1.0 / np.maximum(nb, 1), 0.0)
+        bottom = where(rank <= QUINTILE, 1.0, 0.0)
+        w = w - bottom / cs_sum(bottom)
     return w
 
 
-def simulate(price: np.ndarray, reb: np.ndarray, weights: np.ndarray, fee: float):
-    """Mark-to-market equity (starting at 1) of a portfolio rebalanced at the close of each row in `reb`.
-
-    At the close of rebalance row r, the current (drifted) weights are compared with the targets
-    `weights[k]`, `fee` is paid on the turnover sum |target - current|, and positions are set in units at
-    the close of r. Between rebalances the units are held: equity on day d is cash + sum(units * price[d]).
-    Ranks that set `weights[k]` are known at the close of r (they use data up to r), and the returns they
-    earn are those from r to the next rebalance, so the lookahead is explicit and only here.
-    Returns (equity per row, NaN before the first rebalance; turnover per rebalance)."""
-    D, N = price.shape
-    eq = np.full(D, np.nan)
-    turnover = np.zeros(len(reb))
-    units, cash = np.zeros(N), 1.0
-    for k, r in enumerate(reb):
-        px = price[r]
-        held = units != 0
-        value = cash + float(np.sum(units[held] * px[held]))
-        if value <= 0:                                  # a short book can wipe the account out
-            eq[r:] = 0.0
-            break
-        current = np.zeros(N)
-        current[held] = units[held] * px[held] / value
-        target = weights[k]
-        if np.any((target != 0) & ~np.isfinite(px)):
-            raise ValueError("target weight on an instrument with no price")
-        turnover[k] = float(np.abs(target - current).sum())
-        value -= fee * turnover[k] * value
-        units = np.zeros(N)
-        tgt = target != 0
-        units[tgt] = target[tgt] * value / px[tgt]
-        cash = value - float(np.sum(units[tgt] * px[tgt]))
-        end = reb[k + 1] if k + 1 < len(reb) else D - 1
-        path = price[r:end + 1][:, tgt]
-        eq[r:end + 1] = cash + path @ units[tgt]
-        eq[r] = value
-    return eq, turnover
+def _decorator(name: str, kind: str, fee: float, params: dict):
+    long_only = kind != "ls"
+    # The long/short factor is the theoretical one: shorts allowed, gross 2. The others are a cash account.
+    return portfolio(name=name, capital=1.0, costs=Costs(commission_pct=fee * 100), long_only=long_only,
+                     max_gross=1.0 if long_only else 2.0, **params)
 
 
-def delist_events(reb: np.ndarray, weights: np.ndarray, last_row: np.ndarray, D: int) -> int:
-    """How many (rebalance, coin) holdings had the coin's data end before the next rebalance."""
-    n = 0
-    for k, r in enumerate(reb):
-        end = reb[k + 1] if k + 1 < len(reb) else D - 1
-        held = weights[k] != 0
-        n += int(np.sum(held & (last_row >= r) & (last_row < end)))
-    return n
+@functools.lru_cache(maxsize=None)
+def _momentum_portfolio(kind: str, n: int | None, fee: float, params: tuple):
+    @_decorator(f"{kind}{n or ''}", kind, fee, dict(params))
+    def momentum_portfolio(t: Time, open: Price, close: Price, quote_volume: Notional) -> Weights:
+        m = momentum(close, quote_volume)
+        liquid = m["liquid"]
+        rank = m[f"rank{n}"] if n else None
+        return Weights(quintile_weights(kind, rank, liquid), rebalance=schedule(t, liquid))
+
+    return momentum_portfolio
 
 
-def summary(eq: np.ndarray, dates: pd.DatetimeIndex, turnover: np.ndarray) -> dict:
-    s = pd.Series(eq, index=dates).dropna()
+def momentum_portfolio(kind: str, n: int | None, fee: float, **params):
+    """The study's portfolio as a `@portfolio`: the `momentum` signal, its quintiles (or the equal-weight
+    liquid universe for kind 'ew'), the Monday schedule. Weir checks the whole of it for lookahead."""
+    return _momentum_portfolio(kind, n, fee, tuple(sorted(params.items())))
+
+
+@functools.lru_cache(maxsize=None)
+def _ranked_portfolio(kind: str, fee: float, params: tuple):
+    @_decorator(f"random_{kind}", kind, fee, dict(params))
+    def ranked_portfolio(t: Time, open: Price, close: Price, rank: Ratio, liquid: Bool) -> Weights:
+        return Weights(quintile_weights(kind, rank, liquid), rebalance=schedule(t, liquid))
+
+    return ranked_portfolio
+
+
+def ranked_portfolio(kind: str, fee: float, **params):
+    """The same portfolio on given ranks (an input column): the random-ranking control."""
+    return _ranked_portfolio(kind, fee, tuple(sorted(params.items())))
+
+
+@functools.lru_cache(maxsize=None)
+def _hold_portfolio(fee: float, params: tuple):
+    @_decorator("hold", "lo", fee, dict(params))
+    def hold(open: Price, close: Price, buy: Bool) -> Weights:
+        return Weights(1.0, rebalance=buy)
+
+    return hold
+
+
+def hold_portfolio(fee: float, **params):
+    """Buy-and-hold one coin: all in at the close where `buy` is true (the first rebalance), then held."""
+    return _hold_portfolio(fee, tuple(sorted(params.items())))
+
+
+def backtest(pf, data: pd.DataFrame, rules: Rules):
+    """Run a portfolio under `rules`. Weir's warnings are left to the caller's counts (`res.counts`): W0907
+    fires on every `fills="close"` run by design."""
+    if not rules.delist:
+        data = data.assign(_delist=0.0)  # no delisting closes: a delisted coin is held until the next rebalance
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", WeirWarning)
+        return pf.backtest(data)
+
+
+def rebalances(res) -> pd.DatetimeIndex:
+    return pd.DatetimeIndex(res.turnover.index)
+
+
+def delisted_holdings(res, last: pd.Series) -> int:
+    """How many (rebalance, coin) holdings had the coin's data end before the next rebalance. `last` is each
+    instrument's last date."""
+    reb = rebalances(res)
+    if len(reb) == 0:
+        return 0
+    target = res.bars["target"]
+    held = target[(target != 0) & target.notna()]
+    t = held.index.get_level_values(0)
+    k = reb.get_indexer(t)
+    ends = reb[1:].append(pd.DatetimeIndex([res.equity.index[-1]]))
+    end = ends[k]
+    last_t = last.reindex(held.index.get_level_values("instrument")).to_numpy()
+    return int(np.sum((last_t >= t.to_numpy()) & (last_t < end.to_numpy())))
+
+
+def summary(res) -> dict:
+    """The account from the first rebalance on (before it the book is all cash)."""
+    reb = rebalances(res)
+    s = res.equity[res.equity.index >= reb[0]]
     st = stats(s, [], 1.0, periods=365, freq="D")
     years = (s.index[-1] - s.index[0]).days / 365.25
-    final = s.iloc[-1]
+    final = s.iloc[-1]                                     # capital 1: the equity is the growth of 1
+    turnover = res.turnover.to_numpy()
     return {"sharpe": st["sharpe"], "lo": st["sharpe_lo"], "hi": st["sharpe_hi"], "ret": st["return_pct"],
-            "cagr": (final ** (1 / years) - 1) * 100 if final > 0 else -100.0, "dd": st["max_drawdown_pct"],
+            "cagr": (final ** (1 / years) - 1) * 100 if final > 0 else -100.0,
+            "dd": st["max_drawdown_pct"],
             "turnover": float(turnover[1:].mean() * 100) if len(turnover) > 1 else math.nan,
-            "h1": st["halves"][0], "h2": st["halves"][1], "years": years}
+            "h1": st["halves"][0], "h2": st["halves"][1], "years": years, "final": final,
+            "shortfalls": res.counts["shortfalls"], "rebalances": len(reb)}
 
 
-def btc_column(insts) -> int | None:
-    return next((i for i, s in enumerate(insts) if s == "BTCUSDT"), None)
+def last_dates(long: pd.DataFrame) -> pd.Series:
+    t = long.index.get_level_values(0)
+    return pd.Series(t, index=long.index.get_level_values("instrument")).groupby(level=0).max()
 
 
-def portfolios(w: dict, fee: float) -> dict:
-    """Every portfolio on one universe: {(name, L or None): (summary, equity, delist events)}."""
-    reb = rebalance_rows(w["dates"], w["liquid"])
-    price, D = w["price"], len(w["dates"])
+def run_portfolio(long: pd.DataFrame, kind: str, n: int | None, fee: float, rules: Rules,
+                  first: pd.Timestamp | None = None):
+    """(summary, delisted holdings, result) of one portfolio. kind 'btc' is buy-and-hold BTC from `first`,
+    the first rebalance of the other portfolios (None if the universe has no BTCUSDT)."""
+    if kind == "btc":
+        insts = long.index.get_level_values("instrument")
+        if "BTCUSDT" not in set(insts) or first is None:
+            return None
+        btc = long.xs("BTCUSDT", level="instrument")[["open", "close"]]
+        btc = btc.assign(buy=(btc.index == first).astype(float))
+        res = backtest(hold_portfolio(fee, **rules.params), btc, rules)
+        return summary(res), 0, res
+    pf = momentum_portfolio(kind, n, fee, **rules.params)
+    res = backtest(pf, long[["open", "close", "quote_volume"]], rules)
+    return summary(res), delisted_holdings(res, last_dates(long)), res
+
+
+KEYS = tuple((kind, n) for n in LOOKBACKS for kind in ("ls", "lo")) + (("ew", None), ("btc", None))
+
+
+def portfolios(long: pd.DataFrame, fee: float, rules: Rules = PUBLISHED) -> dict:
+    """Every portfolio on one universe: {(kind, L or None): (summary, delisted holdings, result)}."""
     res = {}
-    for n in LOOKBACKS:
-        R = w["ranks"][n][reb]
-        for kind in ("ls", "lo"):
-            W = quintile_weights(R, kind)
-            eq, to = simulate(price, reb, W, fee)
-            res[(kind, n)] = (summary(eq, w["dates"], to), eq, delist_events(reb, W, w["last_row"], D))
-    Wew = quintile_weights(np.where(w["liquid"][reb], 1.0, np.nan), "ew")
-    eq, to = simulate(price, reb, Wew, fee)
-    res[("ew", None)] = (summary(eq, w["dates"], to), eq, delist_events(reb, Wew, w["last_row"], D))
-    b = btc_column(w["insts"])
-    if b is not None:
-        Wb = np.zeros((1, price.shape[1]))
-        Wb[0, b] = 1.0
-        eq, to = simulate(price, reb[:1], Wb, fee)
-        res[("btc", None)] = (summary(eq, w["dates"], np.zeros(1)), eq, 0)
+    for key in KEYS[:-1]:
+        res[key] = run_portfolio(long, *key, fee, rules)
+    first = rebalances(res[("ew", None)][2])
+    btc = run_portfolio(long, "btc", None, fee, rules, first[0] if len(first) else None)
+    if btc is not None:
+        res[("btc", None)] = btc
     return res
 
 
-def random_ranks(liquid: np.ndarray, rng: np.random.Generator) -> np.ndarray:
-    """Random percentile ranks (1..n)/n among each row's liquid pairs, NaN elsewhere."""
-    out = np.full(liquid.shape, np.nan)
-    for i, row in enumerate(liquid):
-        idx = np.flatnonzero(row)
-        out[i, idx] = (rng.permutation(len(idx)) + 1) / len(idx)
+class RankLayout(NamedTuple):
+    """Where the random control's ranks go: the rows of the liquid pairs at each rebalance, grouped by
+    rebalance (`bounds[i]:bounds[i + 1]`) and, within one, in the column order of the panel's wide
+    (date x instrument) frame as pandas' `unstack` lays it out. That is the order the published runs drew in;
+    it is not always alphabetical (on the survivors-only panel `unstack` puts OGNUSDT last)."""
+    n: int                 # rows of the panel
+    rows: np.ndarray
+    bounds: np.ndarray
+    size: np.ndarray       # per row in `rows`, the number of liquid pairs at its rebalance
+
+
+def rank_layout(long: pd.DataFrame, liquid: np.ndarray, reb: pd.DatetimeIndex) -> RankLayout:
+    t = pd.DatetimeIndex(long.index.get_level_values(0))
+    columns = long["close"].unstack("instrument").columns
+    inst = columns.get_indexer(long.index.get_level_values("instrument"))
+    rows = np.flatnonzero(t.isin(reb) & liquid)
+    rows = rows[np.lexsort((inst[rows], t.asi8[rows]))]              # by date, then instrument
+    bounds = np.searchsorted(t.asi8[rows], reb.asi8, side="left")
+    bounds = np.append(bounds, len(rows))
+    size = np.repeat(np.diff(bounds), np.diff(bounds))
+    return RankLayout(len(long), rows, bounds, size)
+
+
+def draw_ranks(layout: RankLayout, rng: np.random.Generator) -> np.ndarray:
+    """One run's draws: per rebalance, `rng.permutation` of its liquid pairs (0-based, as int32)."""
+    b = layout.bounds
+    return np.concatenate([rng.permutation(b[i + 1] - b[i]) for i in range(len(b) - 1)]).astype(np.int32)
+
+
+def rank_column(layout: RankLayout, draws: np.ndarray) -> np.ndarray:
+    """The long column of percentile ranks (1..n)/n of one run's draws, NaN outside the liquid rebalance rows."""
+    out = np.full(layout.n, np.nan)
+    out[layout.rows] = (draws + 1) / layout.size
     return out
 
 
-def random_control(w: dict, fee: float, runs: int = RUNS, seed: int = SEED) -> dict:
-    """Sharpe of `runs` portfolios built from random ranks among the same liquid pairs on the same Mondays."""
-    reb = rebalance_rows(w["dates"], w["liquid"])
+_CTL: dict = {}   # the random control's shared inputs, set before the workers fork
+
+
+def _control_run(draws: np.ndarray) -> tuple:
+    c = _CTL
+    data = c["data"].assign(rank=rank_column(c["layout"], draws))
+    out = []
+    for kind in ("ls", "lo"):
+        res = backtest(ranked_portfolio(kind, c["fee"], **c["rules"].params), data, c["rules"])
+        if not rebalances(res).equals(c["reb"]):
+            raise AssertionError("the random control must rebalance on the study's Mondays")
+        out.append(summary(res)["sharpe"])
+    return tuple(out)
+
+
+def random_control(long: pd.DataFrame, liquid: np.ndarray, reb: pd.DatetimeIndex, fee: float, runs: int = RUNS,
+                   seed: int = SEED, rules: Rules = PUBLISHED, workers: int = WORKERS) -> dict:
+    """Sharpe of `runs` portfolios built from random ranks among the same liquid pairs on the same Mondays.
+    `liquid` is the signal's liquid flag per row of `long`. One generator draws every run in order, in this
+    process, so the draws are the published ones; the backtests are spread over `workers` forked processes,
+    or run here where the platform can't fork (Windows). Either way the result is the same, bit for bit."""
     rng = np.random.default_rng(seed)
-    out = {"ls": np.empty(runs), "lo": np.empty(runs)}
-    for k in range(runs):
-        R = random_ranks(w["liquid"][reb], rng)
-        for kind in out:
-            eq, _ = simulate(w["price"], reb, quintile_weights(R, kind), fee)
-            s = pd.Series(eq, index=w["dates"]).dropna()
-            out[kind][k] = stats(s, [], 1.0, periods=365, freq="D")["sharpe"]
-    return out
+    layout = rank_layout(long, liquid, reb)
+    draws = (draw_ranks(layout, rng) for _ in range(runs))
+    _CTL.update(data=long[["open", "close"]].assign(liquid=liquid.astype(float)), layout=layout, fee=fee,
+                rules=rules, reb=reb)
+    try:
+        if workers > 1 and runs > 1 and "fork" in mp.get_all_start_methods():
+            with mp.get_context("fork").Pool(workers) as pool:
+                sharpes = list(pool.imap(_control_run, draws, chunksize=1))
+        else:
+            sharpes = [_control_run(d) for d in draws]
+    finally:
+        _CTL.clear()
+    sharpes = np.array(sharpes, dtype=float).reshape(runs, 2)
+    return {"ls": sharpes[:, 0], "lo": sharpes[:, 1]}
 
 
 def survivors_only(long: pd.DataFrame) -> pd.DataFrame:
@@ -266,23 +379,36 @@ def line(s: dict, extra: str = "") -> str:
             f"({s['cagr']:+.0f}%/yr) | max DD {s['dd']:.0f}%{to} | halves {s['h1']:+.2f} / {s['h2']:+.2f}{extra}")
 
 
+def engine_of(obj) -> str:
+    """Which engine ran: `engine="auto"` picks Rust where it supports the program, else the Python reference."""
+    keys = list(getattr(obj, "_programs", {}))
+    return "rust" if any("rust" in str(k) for k in keys) else "python"
+
+
 def study(long: pd.DataFrame, label: str, control: bool = True) -> dict:
     out, engine, msgs = run_signal(long)
-    w = to_wide(long, out)
-    reb = rebalance_rows(w["dates"], w["liquid"])
-    n_liq = w["liquid"][reb].sum(axis=1)
+    liquid = (out["liquid"].reindex(long.index).fillna(0) > 0).to_numpy()
+    res = {fee: portfolios(long, fee) for fee in (FEE, 0.0)}
+    reb = rebalances(res[FEE][("ew", None)][2])
+    t = pd.DatetimeIndex(long.index.get_level_values(0))
+    n_liq = pd.Series(liquid, index=t).groupby(level=0).sum().reindex(reb).to_numpy()
+    dates = t.unique()
+    mondays = dates[(dates.dayofweek == 0) & (dates >= reb[0])]
+    pf_engine = engine_of(momentum_portfolio("lo", LOOKBACKS[0], FEE, **PUBLISHED.params))
     print(f"\n{label}")
     print(f"   {long.index.get_level_values('instrument').nunique()} instruments, {len(long):,} pair-days; "
-          f"Weir engine: {engine}")
+          f"Weir engine: {engine} (signal), {pf_engine} (portfolios)")
     print("   Weir runtime warnings: " + ("; ".join(m[:120] + "..." for m in msgs) if msgs else "none (W0901 quiet)"))
-    print(f"   {len(reb)} weekly rebalances, {w['dates'][reb[0]]:%Y-%m-%d} to {w['dates'][reb[-1]]:%Y-%m-%d}; "
+    print(f"   {len(reb)} weekly rebalances, {reb[0]:%Y-%m-%d} to {reb[-1]:%Y-%m-%d}; "
           f"liquid pairs per rebalance: median {np.median(n_liq):.0f} (min {n_liq.min()}, max {n_liq.max()})")
-    res = {fee: portfolios(w, fee) for fee in (FEE, 0.0)}
-    ctl = random_control(w, FEE) if control else None
+    if not reb.equals(mondays):
+        print(f"   NOTE: {len(mondays) - len(reb)} Mondays after the first rebalance had fewer than {MIN_PAIRS} "
+              "liquid pairs and were skipped")
+    ctl = random_control(long, liquid, reb, FEE) if control else None
     for n in LOOKBACKS:
         print(f"   LOOKBACK {n} DAYS (skipping the latest day)")
         for kind in ("ls", "lo"):
-            s, _, dl = res[FEE][(kind, n)]
+            s, dl, _ = res[FEE][(kind, n)]
             extra = ""
             if ctl is not None:
                 pct = (ctl[kind] < s["sharpe"]).mean() * 100
@@ -303,13 +429,54 @@ def study(long: pd.DataFrame, label: str, control: bool = True) -> dict:
             c = ctl[kind]
             print(f"   random-ranking control, {NAMES[kind].split(' (')[0]}, 0.1%/side ({RUNS} runs): Sharpe median "
                   f"{np.median(c):+.2f}, middle 90% {np.percentile(c, 5):+.2f} to {np.percentile(c, 95):+.2f}")
-    return {"res": res, "ctl": ctl, "engine": engine, "warnings": msgs}
+    return {"res": res, "ctl": ctl, "engine": engine, "warnings": msgs, "rebalances": reb}
+
+
+def key_name(key) -> str:
+    return NAMES[key[0]].split(" (")[0] + (f", L={key[1]}" if key[1] else "")
+
+
+def default_rules(long: pd.DataFrame, published: dict) -> dict:
+    """Section C: every portfolio at 0.1%/side under Weir's default rules, and each default alone on top of the
+    published rules (design 0015, §7.2), with the W0906 counts of the cash accounts at a 1% buffer and at 0.
+    `published` is `study(...)["res"][FEE]`, the same portfolios under the published rules."""
+    first = rebalances(published[("ew", None)][2])[0]
+    out = {}
+    print("\nC. WEIR'S DEFAULT RULES (full universe, 0.1%/side)")
+    print("   published rules: fills at Monday's close, fee on the pre-trade turnover, a coin with no row traded at "
+          "its last close, a delisted coin held to the next Monday, fully invested")
+    print("   Weir's defaults: filled at Tuesday's open (00:00 UTC), each fill pays the fee on its own notional, a coin "
+          "with no bar doesn't trade, a delisting closes at its last close, 1% of equity kept in cash")
+    for key in KEYS:
+        if key not in published:
+            continue
+        base = published[key][0]
+        runs = {r.name: run_portfolio(long, *key, FEE, r, first) for r in (DEFAULTS,) + SWITCHES}
+        s = runs[DEFAULTS.name][0]
+        print(f"   {key_name(key)}")
+        print(f"      published rules: {line(base)}")
+        closes = int((runs[DEFAULTS.name][2].fills["reason"] == "delist").sum())
+        print(f"      Weir's defaults: {line(s)} | positions closed at a delisting: {closes}")
+        effects = []
+        for r in SWITCHES + (DEFAULTS,):
+            e = runs[r.name][0]
+            effects.append(f"{r.name} {e['sharpe'] - base['sharpe']:+.3f} Sharpe, "
+                           f"{(e['final'] / base['final'] - 1) * 100:+.2f}% final equity")
+        print("      each default alone: " + "; ".join(effects[:-1]))
+        print(f"      all together: {effects[-1]}")
+        if key[0] != "ls":   # a cash account: W0906 counts the rebalances whose buys the cash couldn't cover
+            zero = Rules("defaults, no buffer", {"cash_buffer": 0.0}, delist=True)
+            z = run_portfolio(long, *key, FEE, zero, first)[0]
+            print(f"      W0906 (buys scaled for a cash shortfall): {s['shortfalls']} of {s['rebalances']} rebalances "
+                  f"at the 1% buffer, {z['shortfalls']} with no buffer")
+        out[key] = runs
+    return out
 
 
 def load_panel() -> pd.DataFrame:
     df = pd.read_csv(os.path.join(HERE, "data", "panel.csv.gz"), parse_dates=["date"])
     df["date"] = pd.to_datetime(df["date"], utc=True)
-    return df.set_index(["date", "instrument"]).sort_index()[["close", "quote_volume"]]
+    return df.set_index(["date", "instrument"]).sort_index()[["open", "close", "quote_volume"]]
 
 
 def main() -> None:
@@ -335,13 +502,14 @@ def main() -> None:
     surv_long = survivors_only(long)
     surv = study(surv_long, "B. SURVIVORS ONLY (pairs still trading at the end: the biased universe)")
 
+    default_rules(long, full["res"][FEE])
+
     print("\nSURVIVORSHIP BIAS: Sharpe with 0.1%/side costs, full universe -> survivors only (CAGR in brackets)")
-    keys = [(k, n) for n in LOOKBACKS for k in ("ls", "lo")] + [("ew", None), ("btc", None)]
-    for key in keys:
+    for key in KEYS:
         a, b = full["res"][FEE].get(key), surv["res"][FEE].get(key)
         if a is None or b is None:
             continue
-        name = NAMES[key[0]].split(" (")[0] + (f", L={key[1]}" if key[1] else "")
+        name = key_name(key)
         a, b = a[0], b[0]
         print(f"   {name:<40} {a['sharpe']:+.2f} -> {b['sharpe']:+.2f}  ({a['cagr']:+.0f}%/yr -> {b['cagr']:+.0f}%/yr)")
 

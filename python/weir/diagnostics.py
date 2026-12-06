@@ -273,17 +273,22 @@ for a timeframe accessor whose input is already on a higher timeframe
 "bar".""",
     "W0212": """An invalid or unsupported timeframe.
 
-`timeframe(spec, bar=...)` takes a duration that divides a day evenly
-("1min" to "12h"), "1D" (UTC days, 00:00 to 00:00) or "1W" (weeks from Monday
-00:00 UTC), and `bar=`, the base bars' length: a bucket closes on the first
-row whose end reaches the bucket's end, which needs the bar length (it can't be
-inferred without reading ahead). The spec must be longer than `bar` and a
-whole number of bars.
+`timeframe(spec, bar=..., calendar=..., tz=..., hours=...)` takes a duration
+that divides a day evenly ("1min" to "12h"), "1D", "1W" or "month", and
+`bar=`, the base bars' length: a bucket closes on the first row whose end
+reaches the bucket's end, which needs the bar length (it can't be inferred
+without reading ahead). The spec must be longer than `bar`; on "24/7" a fixed
+spec must also be a whole number of bars.
 
-Multi-day periods ("3D") are refused: they need an origin that pandas,
-exchanges and charting tools all choose differently. In this release only the
-default calendar, "24/7" in UTC, is built; time zones, months, "FX" and
-exchange calendars come with phase 2 of design 0018.""",
+The calendar is "24/7" (the default; `tz=` sets its zone, UTC by default),
+"FX", an exchange code read through the optional `exchange_calendars` package
+(`pip install weir-signals[calendars]`), or a `weir.Calendar`. `tz=` applies to
+"24/7" only: other calendars carry their own zone. `hours="extended"` needs a
+calendar that defines extended hours (`Calendar(..., extended=...)`).
+
+Refused: multi-day periods ("3D"), which need an origin that pandas, exchanges
+and charting tools all choose differently; "1M" (write "month"); an unknown
+time zone or exchange code; a calendar whose sessions overlap.""",
     "W0213": """A developing bar (`so_far`) where a completed bar is meant.
 
 `day.so_far.last(close)` is today's close so far, including the current row:
@@ -457,9 +462,12 @@ start, and closes a bucket on the first row whose end (`t + bar`) reaches the
 bucket's end. A row with `t < end < t + bar` starts in one bucket and ends in
 the next: it counts in the first and closes it, though part of it lies after
 the boundary. On "24/7" data this means the bars aren't aligned with the
-buckets (15-minute bars stamped at :07), or `bar=` is wrong. Align the bars
-(resample them so they start on the bar grid) or fix `bar=`. The warning names
-the first such row."""
+buckets (15-minute bars stamped at :07), or `bar=` is wrong. On a calendar it
+also catches a bar that starts out of hours and ends inside a session (hourly
+bars at :00 on a 09:30 open: the 09:00 bar is in no bucket), and one that runs
+past a close (1-hour bars from 09:30 cut by a 16:00 close are fine; from 09:00
+they aren't). Align the bars (resample them so they start on the bar grid) or
+fix `bar=`. The warning names the first such row."""
 
 
 class WeirWarning(UserWarning):

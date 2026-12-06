@@ -985,8 +985,8 @@ TIME_OPS = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax", "tema"}
 
 # --- higher timeframes (design 0018) --------------------------------------------
 # A `tf` node's params: kind, mode (0 completed, 1 so far), period and origin
-# in us, the base bar length in us, and a calendar table id (-1: none; tables
-# come with phase 2). Its args: (x, t).
+# in us (0 with a table), the base bar length in us, and a calendar table id
+# (`calendars.get_table`; -1: buckets by `fmod`). Its args: (x, t).
 TF_FIRST, TF_LAST, TF_MAX, TF_MIN, TF_SUM, TF_COUNT, TF_CLOSED, TF_FRESH, TF_START, TF_END, TF_DATE = range(11)
 DAY_US = 86_400_000_000.0
 
@@ -1032,6 +1032,14 @@ class Tf:
         self.kind = int(kind)
         self.so_far = mode != 0.0
         self.period, self.origin, self.bar = period, origin, bar
+        tid = params[5] if len(params) > 5 else -1.0
+        if tid >= 0.0:
+            from .calendars import get_table
+            self.table = get_table(int(tid))
+        else:
+            self.table = None
+        self.cursor = None     # the table cursor: the first bucket that ends after the last row
+        self.date = NAN        # the open bucket's trading date (a table's)
         self.started = False
         self.counting = True   # False while in the partial first bucket
         self.open = False
@@ -1091,7 +1099,7 @@ class Tf:
             self.done = self._value()
             self.done_start = self.start
             self.done_end = self.end
-            self.done_date = tf_date(self.start)
+            self.done_date = tf_date(self.start) if self.table is None else self.date
             self.closed = True
         self.counting = True
         self.open = False
@@ -1100,21 +1108,44 @@ class Tf:
         if _isnan(t):
             return NAN
         self.closed = False
-        start, end = tf_bucket(t, self.period, self.origin)
+        if self.table is None:
+            start, end = tf_bucket(t, self.period, self.origin)
+            inside = True
+        else:
+            start, end, date, inside = self._lookup(t)
         if not self.started:                      # 1. the first row: a partial first bucket doesn't count
             self.started = True
-            self.counting = t == start
+            self.counting = t <= start           # the stream saw the bucket start (out of hours before it opened)
         if self.open and t >= self.end:           # 2. a bucket whose last bar never came
             self._finish()
-        if not self.open:                         # 3. open the row's bucket
+        if not self.open and inside:              # 3. open the row's bucket
             self.open = True
             self.start, self.end = start, end
+            if self.table is not None:
+                self.date = date
             self._reset()
-        if not _isnan(x):                         # 4. accumulate
+        if not self.open:                         # a row in no bucket (a break, a weekend, out of hours)
+            return self._output(NAN)
+        if inside and not _isnan(x):              # 4. accumulate (a row between a bucket's sessions doesn't)
             self._add(x)
-        developing = self._value() if self.counting else NAN
+        developing = self._value() if self.counting and inside else NAN
         if self._reaches(t, self.end):            # 5. the clock rule
             self._finish()
+        return self._output(developing)
+
+    def _lookup(self, t):
+        """The table bucket containing ``t``: the cursor moves forward past the
+        buckets that end at or before ``t`` (a binary search on the first row)."""
+        tab = self.table
+        cur = tab.locate(t) if self.cursor is None else tab.advance(self.cursor, t)
+        if cur is None:
+            from .calendars import range_error
+            raise range_error("t", None, t, tab)
+        self.cursor = cur
+        start, end, date, part = tab.bucket(cur)
+        return start, end, date, part <= t
+
+    def _output(self, developing):
         if self.so_far:                           # 6. output
             return developing
         k = self.kind
@@ -1146,6 +1177,40 @@ def tf_spacing(ir) -> list:
     return sorted(bars.items())
 
 
+def tf_tables(ir) -> list:
+    """``[(input index, table)]``: the calendar tables the timeframes read, per
+    timestamp input. A row outside a table's range is an error (§3.7)."""
+    from .calendars import get_table
+    out, seen = [], set()
+    for n in ir.nodes:
+        if n.op == "tf" and len(n.params) > 5 and n.params[5] >= 0.0:
+            key = (int(ir.nodes[n.args[1]].params[0]), int(n.params[5]))
+            if key not in seen:
+                seen.add(key)
+                out.append((key[0], get_table(key[1])))
+    return out
+
+
+def check_tf_range(ir, columns, presence=None, rows=None, cells=None, key=None) -> None:
+    """Raise ``ValueError`` naming the first row outside a calendar table's
+    range, before anything runs. For a panel, ``columns`` are (T, N) grids and
+    only the ``presence`` cells are rows; ``rows`` labels them. For a long
+    panel, ``columns`` are (R,) cells, ``cells`` (R,) their long rows and
+    ``key`` (R,) their grid order (row, then lane), the order checked in."""
+    for i, tab in tf_tables(ir):
+        us = np.asarray(columns[i], dtype=np.float64)
+        labels = None
+        if presence is not None:
+            order = np.argwhere(presence)              # row-major: in time order
+            us = us[presence]
+            labels = order[:, 0] if rows is None else np.asarray(rows)[presence]
+        elif key is not None:
+            order = np.argsort(np.asarray(key), kind="stable")
+            us = us[order]
+            labels = np.asarray(cells)[order]
+        tab.check(us, ir.inputs[i][0], labels)
+
+
 def spacing_error(name, row, bar, gap) -> ValueError:
     """``row`` None: a live update, checked against the previous update."""
     where = "this update" if row is None else f"row {row}"
@@ -1168,39 +1233,53 @@ def check_spacing(us, bar, name, after=None) -> None:
 
 def warn_straddling(ir, columns, presence=None, rows=None, labels=None, key=None) -> None:
     """W0909 (runtime, once): a base bar that straddles a bucket boundary,
-    ``t < end < t + bar`` (bars not aligned with the buckets). It belongs to
-    the bucket of its start and closes it (design 0018, §3.1). For a panel,
-    ``columns`` are (T, N) grids and only the ``presence`` cells are rows;
-    ``rows`` (T, N), if given, labels them as the long frame's rows. For a
-    long panel, ``columns`` are (R,) cells, ``labels`` (R,) their long rows
-    and ``key`` (R,) their grid order (row, then lane): the first straddling
-    cell in that order is reported, as on the grid."""
+    ``t < boundary < t + bar``: bars not aligned with the buckets, or a bar
+    that starts out of hours and ends inside a session (hourly bars at :00 on
+    a 09:30 open). It belongs to the bucket of its start, and closes it
+    (design 0018, §3.1). For a panel, ``columns`` are (T, N) grids and only
+    the ``presence`` cells are rows; ``rows`` (T, N), if given, labels them as
+    the long frame's rows. For a long panel, ``columns`` are (R,) cells,
+    ``labels`` (R,) their long rows and ``key`` (R,) their grid order (row,
+    then lane): the first straddling cell in that order is reported, as on
+    the grid."""
     seen = set()
     for n in ir.nodes:
         if n.op != "tf":
             continue
         _, _, period, origin, bar = n.params[:5]
+        tid = n.params[5] if len(n.params) > 5 else -1.0
         i = int(ir.nodes[n.args[1]].params[0])
-        if (i, period, origin, bar) in seen:
+        if (i, period, origin, bar, tid) in seen:
             continue
-        seen.add((i, period, origin, bar))
+        seen.add((i, period, origin, bar, tid))
         us = np.asarray(columns[i], dtype=np.float64)
         names = None if labels is None else np.asarray(labels)  # a long panel's cells
         if presence is not None:
             us = us[presence]
             names = None if rows is None else np.asarray(rows)[presence]
-        r = np.fmod(us - origin, period)
-        r = np.where(r < 0.0, r + period, r)
-        bad = np.flatnonzero(period - r < bar)
+        if not len(us):
+            continue
+        if tid < 0.0:
+            r = np.fmod(us - origin, period)
+            r = np.where(r < 0.0, r + period, r)
+            bad = np.flatnonzero(period - r < bar)
+        else:
+            from .calendars import get_table
+            starts, ends = get_table(int(tid)).part_arrays(float(us.min()), float(us.max()) + bar)
+            j = np.searchsorted(ends, us, side="right")           # the first in-session part ending after t
+            inside = j < len(ends)
+            jj = np.minimum(j, len(ends) - 1)
+            nxt = np.where(starts[jj] <= us, ends[jj], starts[jj])  # its end if t is in it, else its start
+            bad = np.flatnonzero(inside & (nxt < us + bar))
         if key is not None and len(bad):
             bad = bad[np.argsort(np.asarray(key)[bad], kind="stable")]
         if len(bad):
             import warnings
             from .diagnostics import WeirWarning
-            from .timeframes import period_label
-            warnings.warn(f"W0909: {len(bad)} base bar(s) straddle a {period_label(period, origin)} boundary "
+            from .timeframes import clock_label
+            warnings.warn(f"W0909: {len(bad)} base bar(s) straddle a {clock_label(n.params)} boundary "
                           f"(first at row {int(bad[0] if names is None else names[bad[0]])}): a bar of `bar=` {bar:.0f} us starting there ends after "
-                          "the bucket's end. It counts in the bucket of its start and closes it; align the bars "
+                          "the bucket's boundary. It counts in the bucket of its start and closes it; align the bars "
                           "with the buckets, or check `bar=`", WeirWarning, stacklevel=5)
             return
 
@@ -2391,6 +2470,7 @@ class PyProgram:
         if self.ir.timeframes:
             for i, bar in tf_spacing(self.ir):
                 check_spacing(columns[i], bar, self.ir.inputs[i][0])
+            check_tf_range(self.ir, columns)
             warn_straddling(self.ir, columns)
         cols = [[float(v) for v in c] for c in columns]
         row_lanes = [[(0, t)] for t in range(T)] if self.ir.lanes else None
@@ -2420,6 +2500,7 @@ class PyProgram:
             for i, bar in tf_spacing(self.ir):
                 for lane, p in enumerate(present):
                     check_spacing(np.asarray(columns[i])[p, lane], bar, f"{self.ir.inputs[i][0]}` of lane `{lane}")
+            check_tf_range(self.ir, columns, presence, rows)
             warn_straddling(self.ir, columns, presence, rows)
         lane_cols = [[[float(v) for v in np.asarray(c)[p, lane]] for c in columns] for lane, p in enumerate(present)]
         labels = [None if rows is None else [int(r) for r in np.asarray(rows)[p, lane]]
@@ -2455,8 +2536,10 @@ class PyProgram:
             for i, bar in tf_spacing(self.ir):
                 for j, p in enumerate(present):
                     check_spacing(np.asarray(columns[i])[p], bar, f"{self.ir.inputs[i][0]}` of lane `{j}")
-            warn_straddling(self.ir, columns, labels=np.arange(R) if cells is None else cells,
-                            key=t.astype(np.int64) * max(N, 1) + lane)
+            key = t.astype(np.int64) * max(N, 1) + lane
+            long_rows = np.arange(R) if cells is None else cells
+            check_tf_range(self.ir, columns, cells=long_rows, key=key)
+            warn_straddling(self.ir, columns, labels=long_rows, key=key)
         lane_cols = [[[float(v) for v in np.asarray(c)[p]] for c in columns] for p in present]
         label = np.arange(R) if cells is None else np.asarray(cells)
         labels = [[int(r) for r in label[p]] for p in present]
@@ -2648,6 +2731,7 @@ class PyStream:
         self._times = [(i, name) for i, (name, ty) in enumerate(ir.inputs) if ty.is_time]
         self._last = [-math.inf] * len(self._times)
         self._spacing = [(k, bar) for k, (i, _) in enumerate(self._times) for j, bar in tf_spacing(ir) if j == i]
+        self._ranges = [(k, tab) for k, (i, _) in enumerate(self._times) for j, tab in tf_tables(ir) if j == i]
         self.ticks = 0
 
     def _accept(self, inputs) -> None:
@@ -2661,6 +2745,11 @@ class PyStream:
             i, name = self._times[k]
             if float(inputs[i]) - self._last[k] < bar:
                 raise spacing_error(name, None, bar, float(inputs[i]) - self._last[k])
+        for k, tab in self._ranges:  # §3.7: a row outside the calendar's table, rejected before any state changes
+            i, name = self._times[k]
+            if not tab.contains(float(inputs[i])):
+                from .calendars import range_error
+                raise range_error(name, None, float(inputs[i]), tab)
         self._last = [float(inputs[i]) for i, _ in self._times]
 
     @property
@@ -2718,6 +2807,9 @@ class PyStream:
         for k, bar in self._spacing:
             (i, name), last = self._times[k], self._last[k]
             check_spacing(columns[i], bar, name, after=last if last > -math.inf else None)
+        for k, tab in self._ranges:
+            i, name = self._times[k]
+            tab.check(columns[i], name)
         out = np.empty((len(self.ir.outputs), T))
         for t in range(T):
             vals = self._run([c[t] for c in columns])
@@ -2761,6 +2853,7 @@ class PyPanelStream:
         self.ticks = 0
         self._times = [(i, name) for i, (name, ty) in enumerate(ir.inputs) if ty.is_time]
         self._spacing = [(k, bar) for k, (i, _) in enumerate(self._times) for j, bar in tf_spacing(ir) if j == i]
+        self._ranges = [(k, tab) for k, (i, _) in enumerate(self._times) for j, tab in tf_tables(ir) if j == i]
         self._lanes: list = []
         nodes = ir.nodes
         self._kind = []  # per node: "input", "const", "slot", "cs", "account", "multi" or "fn"
@@ -2895,6 +2988,11 @@ class PyPanelStream:
                 if rows[j][i] - last < bar:
                     err = spacing_error(name, None, bar, rows[j][i] - last)
                     raise ValueError(f"engine rejected the cross-section: {err}")
+            for k, tab in self._ranges:
+                i, name = self._times[k]
+                if not tab.contains(rows[j][i]):
+                    from .calendars import range_error
+                    raise ValueError(f"engine rejected the cross-section: {range_error(name, None, rows[j][i], tab)}")
         self._add_lanes(N)
         lanes = self._lanes
         for j in present:
