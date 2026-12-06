@@ -474,12 +474,14 @@ class Layout:
     runs (design 0017, §5.3). ``kind`` is None for one instrument, with
     ``arrays`` (one column per input) and ``index`` (the frame's, or None);
     for a panel it is ``panel.LONG`` or ``panel.WIDE``, with ``arrays`` the
-    (T, N) grids, ``long`` the long table and ``g`` the grid."""
+    columns in the long engine layout (LUC-57: present rows only), ``long``
+    the long table and ``g`` the (sparse) grid."""
 
-    __slots__ = ("kind", "arrays", "index", "long", "g", "cache")
+    __slots__ = ("kind", "arrays", "index", "long", "g", "engine", "cache")
 
-    def __init__(self, kind, arrays, index, long=None, g=None):
+    def __init__(self, kind, arrays, index, long=None, g=None, engine=None):
         self.kind, self.arrays, self.index, self.long, self.g = kind, arrays, index, long, g
+        self.engine = engine  # a panel: (t, lane, cells) of panel.to_engine, the rows as the engine reads them
         self.cache: dict = {}  # what a sweep derives from the layout once (the equity's index, the period map)
 
 
@@ -796,18 +798,21 @@ class Signal:
             arr = frames.as_float64(long.src[name], name)
             arrays.append(ticks.tick_counts(arr, ty.tick, name) if ty.tick is not None else arr)
         arrays += self._derived_columns(arrays)
-        return Layout(kind, [panel.lay_out(g, a) for a in arrays], None, long, g)
+        # the long layout (LUC-57): the present cells only, timestamp-major, never a timestamps x instruments grid
+        columns, t, lane, cells = panel.to_engine(g, arrays)
+        return Layout(kind, columns, None, long, g, engine=(t, lane, cells))
 
     def _run(self, layout: "Layout", eng) -> np.ndarray:
         """``backtest``'s second step: the engine's raw outputs, (k, T) for one
-        instrument, (k, T, N) for a panel. ``eng`` is ``_engine(...)``'s module."""
+        instrument, (k, R) for a panel (each long row's, in the long rows'
+        order). ``eng`` is ``_engine(...)``'s module."""
         program = self._program(eng)
         if layout.kind is None:
             return program.batch(layout.arrays)
-        g = layout.g
-        # the long rows label an overflow warning; the Rust engine needs them only for a ticked program
-        rows = g.rows if getattr(program, "_ticked", True) else None
-        return program.batch_panel(layout.arrays, g.presence, rows)  # (k, T, N)
+        t, lane, cells = layout.engine
+        T, N = layout.g.shape
+        out = program.batch_panel_long(layout.arrays, t, lane, N, T, cells)  # (k, R), timestamp-major
+        return panel.from_engine(out, cells)  # (k, R): in the long rows' order
 
     def _backtest_panel(self, kind, data, cols, engine):
         """Many instruments (design 0004, D1/D2): a long frame indexed by
@@ -828,7 +833,7 @@ class Signal:
         eng = _engine(engine, self.ir)
         self._program(eng)
         layout = self._prepare_panel(kind, data, cols, warn_level=5)
-        return panel.gather(layout.g, self._run(layout, eng)), layout.long, layout.g  # (k, R): each long row's cell
+        return self._run(layout, eng), layout.long, layout.g  # (k, R): in the long rows' order
 
     def _panel_warnings(self, g, stacklevel: int = 4) -> None:
         """W0901 (probably survivor-only data) and, for a program with `cs_*`
@@ -838,11 +843,11 @@ class Signal:
         message = panel.survivor_only(g)
         if message:
             warnings.warn(message, WeirWarning, stacklevel=stacklevel)
-        T = g.presence.shape[0]
+        T, R = g.shape[0], len(g.t)
         compares = any(n.op in CS_OPS and n.op != "cs_account" for n in self.ir.walk())  # not just an account sum
-        if compares and T and g.presence.sum() / T < 2.0:
+        if compares and T and R / T < 2.0:
             warnings.warn(f"W0902: `{self.name}` compares instruments, but its cross-sections hold "
-                          f"{g.presence.sum() / T:.2f} instruments on average: `cs_*` ops only see instruments "
+                          f"{R / T:.2f} instruments on average: `cs_*` ops only see instruments "
                           "present at exactly the same timestamp, so put the data on a common clock first",
                           WeirWarning, stacklevel=stacklevel)
 

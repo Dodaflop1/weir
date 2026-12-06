@@ -18,10 +18,12 @@ after costs, and fills them at the next open (or, as a deliberately optimistic
 baseline, at the same close). The broker is one cross-lane node of the
 program (``portfolio``); ``engine_py.Portfolio`` is its specification.
 
-Phases 1 and 2 of design 0015: the Python reference engine and the Rust
+Phases 1, 2 and 4 of design 0015: the Python reference engine and the Rust
 engine (``engine/src/portfolio.rs``), bit for bit; ``engine="auto"`` runs
-portfolios in Rust, and ``save()`` writes them as IR 9. Lots, minimum orders
-and ticked prices are phase 3, live trading phase 4.
+portfolios in Rust, ``save()`` writes them as IR 9, and ``live(universe=...)``
+runs them live (``weir.live.LivePortfolio``: intents, expected fills,
+delisting closes, snapshots). Lots, minimum orders and ticked prices are
+phase 3.
 """
 
 from __future__ import annotations
@@ -300,9 +302,31 @@ class Portfolio(Signal):
                             index=pd.MultiIndex.from_arrays([times, [self.name] * T]), copy=False)
         return PortfolioResult(bars, self, np.arange(T), np.zeros(T, dtype=np.int64), [self.name], times)
 
-    def live(self, *args, **kwargs):
-        raise NotImplementedError(f"`{self.name}`: live portfolios (intents and expected fills per instrument) "
-                                  "arrive in phase 4 of design 0015; backtest it for now")
+    def live(self, *, universe=None, engine: str | None = None):
+        """Run live on many instruments (design 0015, D13): ``update(t,
+        {instrument: bar})`` takes one cross-section of finished bars and
+        returns a ``PortfolioStep`` with the intents to send for the next
+        open, the fills the backtest expects for the previous step's, and the
+        delisting closes. ``backtest(live.log)`` reproduces every step bit for
+        bit. See :class:`weir.live.LivePortfolio`.
+
+        Refused with a ``ValueError``: ``fills="close"`` (it fills at the
+        close its weights read, which no live process can) and
+        ``absent="last_close"`` (it trades an instrument with no bar at its
+        stale close). Both are backtest-only parity switches."""
+        if self.fills == "close":
+            raise ValueError(f"`{self.name}` has fills=\"close\": it fills at the same close its weights read, which "
+                             "no live process can do; live() needs fills=\"tradingview\" (decided at the close, "
+                             "filled at the next open)")
+        if self.absent == "last_close":
+            raise ValueError(f"`{self.name}` has absent=\"last_close\": it trades an instrument with no bar at its "
+                             "last close, a stale price no live process can trade at; live() needs absent=\"hold\"")
+        if universe is None:
+            raise ValueError(f"`{self.name}` is a portfolio: live() needs `universe=[...]`, the instruments it may "
+                             f"trade (one instrument: universe=[\"{self.name}\"])")
+        program = self._program(_engine(engine, self.ir))
+        from .live import LivePortfolio
+        return LivePortfolio(self, program.panel_stream(), universe)
 
     def __repr__(self) -> str:
         ins = ", ".join(f"{n}: {t.name}" for n, t in self.inputs)
@@ -345,6 +369,26 @@ def portfolio(fn=None, *, name=None, capital=100_000.0, costs=None, fills="tradi
             raise e.with_traceback(None) from None
 
     return build if fn is None else build(fn, sys._getframe(1).f_locals)
+
+
+def snapshot_state(data: bytes, lanes: int) -> dict:
+    """The portfolio's state in a live panel's snapshot (design 0015 §12): the
+    last portfolio node's bytes, just before the checksum, for a stream of
+    ``lanes`` lanes. Returns ``units`` and ``pending`` per lane (lists), and
+    the ``stopped`` and ``liquidating`` flags. The snapshot is read as
+    written, so check it (``load_state``) before calling this. The layout is
+    ``engine_py.Portfolio.save``'s (and Rust's ``Portfolio::save``, the same
+    bytes); ``tests/test_portfolio_live.py`` ties the two together."""
+    import struct
+    size = 8 + 40 * lanes + 32 + 2 + 24
+    end = len(data) - 8  # the checksum
+    start = end - size
+    flags = start + 8 + 40 * lanes + 32
+    if start < 0 or struct.unpack_from("<Q", data, start)[0] != lanes or data[flags] > 1 or data[flags + 1] > 1:
+        raise ValueError("not a live portfolio's snapshot: the portfolio's state isn't at its end")
+    per = [struct.unpack_from("<5d", data, start + 8 + 40 * j) for j in range(lanes)]
+    return {"units": [p[0] for p in per], "pending": [p[2] for p in per],
+            "stopped": data[flags] == 1, "liquidating": data[flags + 1] == 1}
 
 
 def _has(data, name) -> bool:

@@ -13,7 +13,8 @@ both engines, in the snapshot format of the Rust engine (``docs/rust.md``).
 - **Split point**, on both engines: run all n ticks, or run k, save, restore
   and run the rest: outputs (and a strategy's trades) and the final snapshot
   are bit-identical. Portfolios (design 0015) are checked on the panel row
-  schedule and on one instrument, as live portfolios wait for 0015's phase 4.
+  schedule and on one instrument here; live portfolios (0015's phase 4, with
+  their intents) in ``tests/test_portfolio_live.py``.
 - **Across processes:** a Python snapshot restored by ``weir-run --restore``
   (Rust's ``Stream::restore`` on the saved program) continues bit for bit, and
   ``weir-run --save-state``'s snapshot restores in Python. The golden

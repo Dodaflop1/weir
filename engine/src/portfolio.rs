@@ -227,6 +227,19 @@ impl Portfolio {
         }
     }
 
+    /// Lane `j`'s order for the next open (design 0015, D13 and §13): the
+    /// pending rebalance order, or, while a bust account liquidates (D6),
+    /// `-units` for every lane still holding units, absent lanes included. 0
+    /// for none. With `fills="close"` nothing waits for an open: 0.
+    #[inline]
+    pub(crate) fn next_order(&self, j: usize) -> f64 {
+        if self.liquidating && !self.at_close {
+            -self.units[j] + 0.0 // a lane holding nothing gives 0.0, not -0.0
+        } else {
+            self.pending[j]
+        }
+    }
+
     /// Room for `n` lanes in total, so that adding them doesn't allocate.
     pub(crate) fn reserve(&mut self, n: usize) {
         let more = n.saturating_sub(self.n);
@@ -564,7 +577,15 @@ impl Portfolio {
         for m in 0..k {
             let i = self.idx[m];
             traded.add((self.w[i] * x_cost - self.c[i]).abs());
-            let d = (self.w[i] * v_after) / self.px[i] - self.units[i];
+            let mut held = self.units[i];
+            if planted(Bug::OrdersFromPostFillPositions) {
+                // this row's open fill counted again on top of the units that already hold it
+                let f = out[i * N_OUT + 5]; // fill_qty
+                if !f.is_nan() {
+                    held += f;
+                }
+            }
+            let d = (self.w[i] * v_after) / self.px[i] - held;
             if self.pre_trade {
                 self.q_comm[i] = self.commission(i, self.w[i] * t_eq - self.c[i]);
             }

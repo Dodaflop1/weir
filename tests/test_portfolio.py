@@ -311,7 +311,9 @@ def random_panel(seed: int) -> pd.DataFrame:
     return df
 
 
-def random_portfolio(seed: int):
+def random_portfolio(seed: int, **override):
+    """A random portfolio; ``override`` replaces decorator parameters after the
+    draws (so the rest of the portfolio stays the same)."""
     rng = np.random.default_rng(seed)
     wk = ["top", "z", "const", "rank", "ew"][seed % 5]
     rk = ["always", "flag", "weekday", "up"][int(rng.integers(4))]
@@ -328,6 +330,7 @@ def random_portfolio(seed: int):
                           commission_per_unit=float(rng.choice([0.0, 0.01])),
                           commission_per_order=float(rng.choice([0.0, 0.5]))),
               capital=float(rng.choice([1_000.0, 100_000.0])))
+    kw.update(override)
 
     @portfolio(name=f"random{seed}", **kw)
     def rand_pf(t: Time, open: Price, close: Price, x: Ratio, flag: Bool) -> Weights:
@@ -348,17 +351,27 @@ def random_portfolio(seed: int):
 
 
 def run_captured(pf, df):
-    """A backtest on the Python engine, and the grids its batch schedule ran on."""
+    """A backtest on the Python engine, and the grids its batch schedule ran
+    on (the engine runs the present cells; they are laid out on the grid here)."""
     prog = pf._program(None)
-    real = prog.batch_panel
+    real = prog.batch_panel_long
     cap = {}
 
-    def spy(grids, presence, rows=None):
-        cap["grids"], cap["presence"] = grids, presence
-        cap["out"] = real(grids, presence, rows)
-        return cap["out"]
+    def spy(columns, t, lane, lanes, rows, cells=None):
+        out = real(columns, t, lane, lanes, rows, cells)
+        grids = []
+        for c in columns:
+            grid = np.full((rows, lanes), np.nan)
+            grid[t, lane] = c
+            grids.append(grid)
+        presence = np.zeros((rows, lanes), dtype=bool)
+        presence[t, lane] = True
+        dense = np.full((len(out), rows, lanes), np.nan)
+        dense[:, t, lane] = out
+        cap["grids"], cap["presence"], cap["out"] = grids, presence, dense
+        return out
 
-    with mock.patch.object(prog, "batch_panel", spy):
+    with mock.patch.object(prog, "batch_panel_long", spy):
         res = quiet(pf.backtest, df, engine="python")
     return res, cap
 
@@ -883,8 +896,7 @@ class Api(unittest.TestCase):
             self.assertIn("weir.engine_rust", pf._programs)
             c = quiet(pf.backtest, df, engine="rust")
             self.assertTrue(same(c.bars.to_numpy(), b.bars.to_numpy()))
-        with self.assertRaises(NotImplementedError):
-            pf.live(universe=["A"])
+        self.assertEqual(type(pf.live(universe=["A"])).__name__, "LivePortfolio")  # phase 4 (test_portfolio_live.py)
         text = pf.saved_ir()  # IR 9 (phase 2)
         self.assertTrue(text.startswith("weir-ir 9\n"))
         self.assertTrue(pf.ir.to_text().startswith("weir-ir 9\n"))

@@ -511,6 +511,172 @@ class LivePanelStrategy(LivePanel):
                 f"{len(self._lanes)} lanes, {self._ticks} cross-sections>")
 
 
+# --- portfolios (design 0015, phase 4: D13) ------------------------------------------
+@dataclass(frozen=True)
+class Intent:
+    """An order to send for the next open: ``qty`` signed units (positive
+    buys), ``weight`` the target weight it came from (after the cap, the
+    long-only clip and the cash buffer; 0 for a liquidation), and ``reason``
+    (``"rebalance"`` or ``"liquidation"``)."""
+    qty: float
+    weight: float
+    reason: str = "rebalance"
+
+
+@dataclass(frozen=True)
+class Fill:
+    """A fill the backtest books: ``qty`` signed units at ``price`` (slippage
+    and half spread included), ``cost`` its commission, and ``reason``
+    (``"rebalance"``, ``"liquidation"`` or ``"delist"``)."""
+    qty: float
+    price: float
+    cost: float
+    reason: str
+
+
+@dataclass
+class PortfolioStep:
+    """One live cross-section of a portfolio (design 0015, §6).
+
+    ``intents``: ``{instrument: Intent}``, the orders to send for the next
+    open, in lane order; empty except at a rebalancing close (or while a
+    bust account liquidates). ``expected_fills``: ``{instrument: Fill}``,
+    what the backtest filled at this row's open for the previous step's
+    intents, after any shortfall scaling. ``delist_closes``: ``{instrument:
+    Fill}``, the positions closed at this row's close because the
+    instrument delisted. ``missed``: the instruments whose intents from the
+    previous step got no fill here (no bar to fill on, or a buy scaled to
+    nothing). ``values``: every per-instrument output (``units``, ``mark``,
+    ``weight``, ``target``, ``order``, ...) for the instruments present;
+    ``account``: the account outputs (``equity``, ``cash``, ``gross``,
+    ``net``, ``turnover``, ``costs``, ``borrow``, ``rebalanced``, the
+    counters and ``stopped``), NaN when no instrument is present."""
+    t: object
+    values: dict
+    account: dict
+    intents: dict
+    expected_fills: dict
+    delist_closes: dict
+    missed: list
+
+    def __getitem__(self, inst):
+        return self.values[inst]
+
+    @property
+    def equity(self) -> float:
+        return self.account["equity"]
+
+    @property
+    def cash(self) -> float:
+        return self.account["cash"]
+
+    @property
+    def rebalanced(self) -> bool:
+        return self.account["rebalanced"] == 1.0
+
+    @property
+    def stopped(self) -> bool:
+        return self.account["stopped"] == 1.0
+
+
+class LivePortfolio(LivePanel):
+    """A portfolio running live (design 0015, D13): one account, one shared
+    cash, target weights per instrument.
+
+    ``update(t, {instrument: bar})`` takes one cross-section of finished bars
+    and returns a :class:`PortfolioStep`. The intents are the portfolio
+    node's ``order`` output, so ``backtest(live.log)`` reproduces them bit
+    for bit with everything else. A row may carry ``_delist=True`` on an
+    instrument's last bar (default False): its position is closed at that
+    bar's close, and the instrument leaves the universe after the update.
+    ``warmup`` returns a ``PortfolioResult``. Snapshots (``save_state``,
+    :func:`load_state`) hold the pending intents: a restored portfolio
+    reports the fills of the intents its predecessor sent."""
+
+    def __init__(self, signal, stream, universe):
+        super().__init__(signal, stream, universe)
+        self._held: dict = {}      # instrument -> units held after the last update (absent ones keep theirs)
+        self._sent: dict = {}      # instrument -> Intent of the last update
+        self._stopped = False
+
+    def _default(self, name):
+        from .portfolio import Portfolio
+        return 0.0 if name == Portfolio.DELIST_INPUT else None
+
+    def _update(self, t, rows: dict) -> dict:
+        from .portfolio import Portfolio
+        out = super()._update(t, rows)
+        delist = Portfolio.DELIST_INPUT
+        for inst, row in rows.items():
+            if delist in row and _number(row[delist], inst, delist) and inst in self._universe:
+                self.remove(inst)  # delisted: its last bar has been sent
+        return out
+
+    def update(self, t, rows: dict) -> PortfolioStep:
+        """One cross-section of finished bars; returns a :class:`PortfolioStep`."""
+        from .engine_py import FILL_REASONS, PORTFOLIO_ACCOUNT_OUTPUTS, PORTFOLIO_LANE_OUTPUTS
+        out = self._update(t, rows)
+        names = self.signal.output_names
+        nl = len(PORTFOLIO_LANE_OUTPUTS)
+        values, fills, delists = {}, {}, {}
+        account = dict.fromkeys(PORTFOLIO_ACCOUNT_OUTPUTS, NAN)
+        for inst, v in out.items():
+            row = dict(zip(names, map(float, v)))
+            values[inst] = {k: row[k] for k in names[:nl]}
+            account = {k: row[k] for k in names[nl:]}
+            self._held[inst] = row["units"]
+            if not math.isnan(row["fill_qty"]):
+                fills[inst] = Fill(row["fill_qty"], row["fill_price"], row["fill_cost"],
+                                   FILL_REASONS.get(row["fill_reason"], "?"))
+            if not math.isnan(row["delist_qty"]):
+                delists[inst] = Fill(row["delist_qty"], row["delist_price"], row["delist_cost"], "delist")
+        if out:
+            self._stopped = account["stopped"] == 1.0
+        missed = [inst for inst in self._sent if inst not in fills]
+        self._sent = self._intents(values)
+        return PortfolioStep(t, values, account, dict(self._sent), fills, delists, missed)
+
+    def _intents(self, values) -> dict:
+        """The orders waiting for the next open: each present lane's ``order``,
+        or, once the account is bust, every holding to close (D6)."""
+        if self._stopped:  # liquidating while anything is held; absent instruments keep their units
+            return {inst: Intent(-self._held[inst], 0.0, "liquidation")
+                    for inst in self._lanes if self._held.get(inst, 0.0) != 0.0}
+        return {inst: Intent(v["order"], v["target"]) for inst, v in values.items() if v["order"] != 0.0}
+
+    def warmup(self, data):
+        """Feed a long frame through ``update`` (as ``LivePanel.warmup``) and
+        return the ``PortfolioResult`` a backtest of it gives. The frame must
+        carry the ``_delist`` column where instruments delist (a live
+        portfolio's ``log`` does)."""
+        from . import panel
+        from .portfolio import PortfolioResult
+        res, long = self._feed(data)
+        pd = _pandas()
+        g = panel.grid(long)
+        bars = pd.DataFrame(res.T, columns=list(self.signal.output_names), index=long.index, copy=False)
+        return PortfolioResult(bars, self.signal, g.t, g.lane, list(g.lanes), long.level0)
+
+    def _restored(self, instruments, t) -> None:
+        """As ``LivePanel._restored``, then the holdings and the pending
+        intents from the portfolio's state at the end of the snapshot (design
+        0015 §12), so the first update after a restart reports the fills of
+        the intents sent before it."""
+        super()._restored(instruments, t)
+        from .portfolio import snapshot_state
+        st = snapshot_state(self._stream.snapshot(), len(self._lanes))
+        self._held = dict(zip(self._lanes, st["units"]))
+        self._stopped = st["stopped"]
+        if self._stopped:
+            self._sent = self._intents({})
+        else:  # the weight a pending order came from isn't state: NaN
+            self._sent = {inst: Intent(q, NAN) for inst, q in zip(self._lanes, st["pending"]) if q != 0.0}
+
+    def __repr__(self) -> str:
+        return (f"<weir live portfolio {self.signal.name}: {len(self._universe)} instruments in the universe, "
+                f"{len(self._lanes)} lanes, {self._ticks} cross-sections>")
+
+
 # --- the Assembler ----------------------------------------------------------------
 @dataclass
 class LateTick:

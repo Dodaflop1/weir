@@ -38,7 +38,7 @@ from concurrent.futures.process import BrokenProcessPool
 
 import numpy as np
 
-from . import engine_py, frames, panel
+from . import engine_py, frames
 from .compiler import Layout, Signal, _engine
 from .diagnostics import WeirWarning
 from .orders import EXIT2_EMPTY, Strategy
@@ -322,23 +322,20 @@ def _score_stats(series, periods: int) -> dict:
 
 
 def _panel_frame(layout: Layout):
-    """What every panel strategy's reduction reads from the grid, once per layout:
-    a present lane of each timestamp, the account's time index (as
-    ``PanelResult.equity`` has it), and each present cell's lane and grid row,
-    lane by lane in time order."""
+    """What every panel strategy's reduction reads from the (sparse) grid, once
+    per layout: the long row of each timestamp's lowest present lane and the
+    account's time index (as ``PanelResult.equity`` has them), and the long
+    rows lane by lane in time order, with each one's lane and grid row."""
     import pandas as pd
 
     got = layout.cache.get("panel")
     if got is None:
         g, long = layout.g, layout.long
-        T = g.presence.shape[0]
-        first = np.argmax(g.presence, axis=1)
-        r = g.rows[np.arange(T), first] if T else np.zeros(0, dtype=np.int64)
+        r = g.first_rows
         level0 = long.level0 if isinstance(long.level0, pd.Index) else np.asarray(long.level0)
         times = pd.Index(level0[r], name=getattr(long.index, "names", [None])[0])
-        pT = np.ascontiguousarray(g.presence.T)
-        lane_lm, t_lm = np.nonzero(pT)
-        got = layout.cache["panel"] = (first, times, pT, lane_lm, t_lm)
+        by_lane = g.by_lane
+        got = layout.cache["panel"] = (r, times, by_lane, g.lane[by_lane], g.t[by_lane])
     return got
 
 
@@ -387,7 +384,7 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
             res = PortfolioResult(bars, prog, np.arange(T), np.zeros(T, dtype=np.int64), [prog.name], times)
         else:
             g, long = layout.g, layout.long
-            bars = pd.DataFrame(panel.gather(g, out[sel]).T, columns=list(_PORTFOLIO_COLUMNS), index=long.index,
+            bars = pd.DataFrame(out[sel].T, columns=list(_PORTFOLIO_COLUMNS), index=long.index,
                                 copy=False)
             res = PortfolioResult(bars, prog, g.t, g.lane, list(g.lanes), long.level0)
         equity = res.equity
@@ -411,7 +408,7 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
         if layout.kind is None:
             value = prog._shape(out, layout.index)
         else:
-            res = panel.gather(layout.g, out)
+            res = out
             if prog.output_names is None:
                 value = pd.Series(res[0], index=layout.long.index, name=prog.name)
             else:
@@ -441,14 +438,13 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
         if len(g.lanes) > prog.sleeves:
             raise ValueError(f"`{prog.name}` has {prog.sleeves} sleeves, but the panel has {len(g.lanes)} "
                              f"instruments; each instrument needs a sleeve of its own")
-        first, times, pT, lane_lm, t_lm = _panel_frame(layout)
-        T = pT.shape[1]
-        equity = pd.Series(out[pos["account_equity"]][np.arange(T), first], index=times, name="equity")
+        first, times, by_lane, lane_lm, t_lm = _panel_frame(layout)
+        equity = pd.Series(out[pos["account_equity"]][first], index=times, name="equity")
         n = len(lane_lm)
 
-        def col(name):  # lane by lane, each lane's present rows in time order
+        def col(name):  # lane by lane, each lane's rows in time order
             j = pos.get(name)
-            return out[j].T[pT] if j is not None else np.full(n, EXIT2_EMPTY[name])
+            return out[j][by_lane] if j is not None else np.full(n, EXIT2_EMPTY[name])
 
         e, x, pnl = closed_trades(col("entry_price"), col("exit_price"), col("exit_reason"), col("trade_pnl"),
                                   col("exit2_price"), col("exit2_pnl"), group=lane_lm)

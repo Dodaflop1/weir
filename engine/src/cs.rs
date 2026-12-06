@@ -101,6 +101,10 @@ pub(crate) enum Bug {
     RebalanceLaneZero,
     /// The portfolio rebalances on every bar (drifted weights reset to target).
     RebalanceEveryBar,
+    /// A live panel's snapshot leaves the portfolio's state out (and its restore reads none).
+    PortfolioNotSaved,
+    /// The portfolio sizes its orders against the units after this row's open fills, counted again.
+    OrdersFromPostFillPositions,
     // the broker's two exit slots (design 0016, §6)
     /// A bar's second exit is written over slot 1 (the overwrite before 0016).
     SecondExitOverSlot1,
@@ -108,6 +112,11 @@ pub(crate) enum Bug {
     CloseSkippedAfterReversal,
     /// The reversal's close is charged the new entry's commission.
     ReversalChargedNewEntry,
+    // the long panel layout (LUC-57)
+    /// A long panel's row-to-lane map is off by one: cell i is put in the lane of cell i - 1.
+    LongLaneOffByOne,
+    /// A `cs` node of the batch schedule reads each lane's previous row (another timestamp) instead of this one.
+    CsReadsOtherRow,
 }
 
 #[cfg(test)]
