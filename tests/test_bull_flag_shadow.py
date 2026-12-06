@@ -508,7 +508,8 @@ def prereg(**changes):
 class Prereg(unittest.TestCase):
     def test_the_fingerprint_is_pinned_in_shadow_py_and_the_readme(self):
         self.assertEqual(SH.fingerprint(), SH.PINNED_FINGERPRINT)
-        self.assertIn(f"`{SH.PINNED_FINGERPRINT}`", open(os.path.join(STUDY, "README.md"), encoding="utf-8").read())
+        with open(os.path.join(STUDY, "README.md"), encoding="utf-8") as f:
+            self.assertIn(f"`{SH.PINNED_FINGERPRINT}`", f.read())
 
     def test_every_pre_registered_number_is_in_the_fingerprint(self):
         fp = SH.fingerprint()

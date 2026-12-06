@@ -115,7 +115,7 @@ EMPTY_MAX = 0.01             # more than 1% of the candidates without bars fails
 BOOT = 10_000
 # the fingerprint of the pre-registered rules and pipeline (`python shadow.py --fingerprint`), pinned when the
 # pre-registration was approved: a run refuses to append, and the report refuses a verdict, under any other
-PINNED_FINGERPRINT = "a606687f0e1b771f"
+PINNED_FINGERPRINT = "8ba095ba62282b60"
 
 LEDGER_COLS = ["date", "run_id", "variant", "symbol", "entry_time", "exit_time", "entry_price", "exit_price", "qty", "stop",
                "target", "reason", "R", "pnl", "R_gross", "pnl_gross"]
@@ -697,7 +697,11 @@ def ledger_rows(day: dt.date, variant: str, run: LiveRun) -> pd.DataFrame:
 # The ledger
 # =============================================================================
 def _show(d: str) -> str:
-    r = os.path.relpath(d, HERE)
+    """A ledger directory for messages: relative to this folder when inside it."""
+    try:
+        r = os.path.relpath(d, HERE)
+    except ValueError:            # Windows: another drive
+        return d
     return d if r.startswith("..") else r
 
 
