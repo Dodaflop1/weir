@@ -81,7 +81,7 @@ The same strategies at the audited speed: 15-minute bars of the 20 most-traded B
 
 ### Case study: Ross Cameron's bull flag on small-cap gappers
 
-I built the bull flag exactly as Ross Cameron's video defines it (pole, 2 to 4 red pullback candles on lighter volume, no false breakout, at most a 50% retrace, entry on the first new high) and tested it on every US small cap gapping up 10% on 5× relative volume, on 1-minute and 5-minute bars from Yahoo Finance. The textbook pattern is rare: about 50 setups per timeframe in 19 and 50 trading days. Neither timeframe beats random entry times on the same stocks, one trade makes most of the profit on each, and a cent a share in costs turns the average trade into a loss of about half an R or more. **[Read the case study →](case-studies/bull-flag/)**
+I built the bull flag exactly as Ross Cameron's video defines it (pole, 2 to 4 red pullback candles on lighter volume, no false breakout, at most a 50% retrace, entry on the first new high) and tested it on every US small cap gapping up 10% on 5× relative volume, on 1-minute and 5-minute bars from Yahoo Finance. The textbook pattern is rare: about 50 setups per timeframe in 19 and 50 trading days. On each timeframe one squeeze makes nearly all the profit, and every Sharpe interval includes zero. The 1-minute version loses without its best trade, or when the high of day ignores the pre-market; the 5-minute version only just beats random entry times on the same stocks, and a cent a share in costs turns its typical trade into a loss. **[Read the case study →](case-studies/bull-flag/)**
 
 ---
 

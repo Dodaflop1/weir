@@ -117,6 +117,18 @@ class Pattern(unittest.TestCase):
         rows = QUIET + POLE + FLAG + [(11.1, 11.3, 11.0, 11.2, 400.0)]     # 11.3 < the previous high 11.35
         self.assertFalse(setups(rows).any())
 
+    def test_target_is_the_high_before_the_breakout_candle(self):
+        @signal
+        def tgt(open: Price, high: Price, low: Price, close: Price, volume: Volume) -> {"setup": Bool,
+                                                                                       "target": Price}:
+            return {"setup": P.bull_flag(open, high, low, close, volume)["setup"],
+                    "target": P.high_of_day_before(high)}
+
+        # the breakout candle trades to 11.7, above the pole's 11.6 (the high of day so far), and closes at 11.4
+        out = tgt.backtest(candles(QUIET + POLE + FLAG + [(11.1, 11.7, 11.05, 11.4, 400.0)])).iloc[-1]
+        self.assertTrue(out["setup"])
+        self.assertEqual(out["target"], 11.6)
+
     def test_funnel_ends_in_the_setup(self):
         @signal
         def fun(open: Price, high: Price, low: Price, close: Price, volume: Volume) -> {"last": Bool, "setup": Bool}:
@@ -230,6 +242,46 @@ class StockFilter(unittest.TestCase):
         self.assertEqual(len(long), 0)
 
 
+class SplitPrices(unittest.TestCase):
+    @staticmethod
+    def data(ratio):
+        """AAA gaps on day 12 and does a reverse split at day 13's open. Yahoo-style: prices adjusted, volumes not."""
+        bars = history(days=15, gappers={("AAA", 12): dict(gap=0.3, vol=20000.0, flag_at=10)})
+        d = st.ny(bars.index.get_level_values(0))[2]
+        days = sorted(set(d))
+        new, old = (float(v) for v in ratio.split(":"))
+        after = (bars.index.get_level_values("symbol") == "AAA") & (d >= days[13])
+        bars.loc[after, "volume"] *= new / old             # fewer shares after the split; prices unchanged
+        splits = st.Splits(pd.DataFrame({"symbol": ["AAA"], "ratio": [ratio],
+                                         "date": [pd.Timestamp(days[13]).tz_localize(st.TZ).tz_convert("UTC")
+                                                  + pd.Timedelta(hours=9, minutes=30)]}))
+        return bars, days, splits
+
+    def test_prices_are_what_traded_and_volume_baseline_is_in_todays_shares(self):
+        bars, days, splits = self.data("1:2")
+        self.assertEqual(splits.factor("AAA", days[12]), 0.5)
+        self.assertEqual(splits.factor("AAA", days[13]), 1.0)
+        ses = st.Sessions(bars, splits)
+        long = st.stock_days(bars, 5, ses)
+        x = long.xs("AAA 2026-03-18", level="instrument")
+        raw = bars.xs("AAA", level="symbol")
+        raw = raw[st.ny(raw.index)[2] == days[12]]
+        raw = raw[[t.hour * 60 + t.minute >= st.DAY_START for t in raw.index.tz_convert(st.TZ)]]
+        self.assertTrue(np.allclose(x["close"].to_numpy(), raw["close"].to_numpy() * 0.5))   # traded prices
+        self.assertAlmostEqual(x["prev_close"].iloc[0], ses.close["AAA"][11] * 0.5)
+        self.assertTrue((x["split_factor"] == 0.5).all())
+        # day 14's baseline: days 4-12 in old shares, converted to day 14's (halved), and day 13 as it is
+        conv = ses.baseline("AAA", days[14])
+        self.assertTrue(np.allclose(conv, np.vstack([ses.cum["AAA"][4:13] * 0.5, ses.cum["AAA"][13:14]]).mean(axis=0)))
+        self.assertTrue(conv[-1] < st.Sessions(bars).baseline("AAA", days[14])[-1])
+
+    def test_a_stock_that_traded_under_two_dollars_is_left_out(self):
+        bars, days, splits = self.data("1:10")             # $6.50 adjusted was $0.65 that day
+        inst = lambda ses: set(st.stock_days(bars, 5, ses).index.get_level_values("instrument"))  # noqa: E731
+        self.assertIn("AAA 2026-03-18", inst(st.Sessions(bars)))
+        self.assertNotIn("AAA 2026-03-18", inst(st.Sessions(bars, splits)))
+
+
 class Entries(unittest.TestCase):
     def setUp(self):
         self.bars = history(gappers={("AAA", 12): dict(gap=0.3, vol=20000.0, flag_at=10),
@@ -291,6 +343,42 @@ class Entries(unittest.TestCase):
         self.assertEqual(acct["K"], st.SLEEVE * 2)                     # two stock-days on 2026-03-18
         self.assertAlmostEqual(acct["equity"].iloc[-1] - acct["K"], res.trades["pnl"].sum(), places=6)
         self.assertEqual(acct["per_day"][pd.Timestamp("2026-03-17")], 0.0)
+
+    def test_one_winning_day_has_a_positive_sharpe_and_return(self):
+        class Res:   # a stock-day that made $500, and one that made nothing, on two dates
+            bars = pd.DataFrame({"equity": [st.SLEEVE, st.SLEEVE + 500.0, st.SLEEVE]},
+                                index=pd.MultiIndex.from_tuples([(0, "AAA 2026-03-18"), (1, "AAA 2026-03-18"),
+                                                                 (0, "BBB 2026-03-19")], names=["t", "instrument"]))
+        days = pd.DatetimeIndex(["2026-03-18", "2026-03-19"])
+        acct = st.account(Res(), None, days)
+        self.assertEqual(acct["equity"].iloc[0], acct["K"])            # the day before the first trading day
+        s = st.stats(acct["equity"], [500.0], acct["K"], periods=st.PERIODS, freq=None)
+        self.assertGreater(s["return_pct"], 0)
+        self.assertGreater(s["sharpe"], 0)
+
+    def test_control_stops_are_drawn_from_the_real_trades(self):
+        res = st.backtest(self.long, "pattern", "none")
+        tr = st.trade_table(res, self.long)
+        d = st.stop_distances(tr, self.long)
+        self.assertTrue((d > 0).all())
+        el = st.make_scanner().backtest(self.long[st.INPUTS])["eligible"].fillna(0).to_numpy().astype(bool)
+        plan = st.control_plan(res, el)
+        entry, ctl = st.control_entries(plan, d, len(self.long), np.random.default_rng(1))
+        probe = st.backtest(self.long, "pattern", "none", entries=entry, ctl_stop=ctl)
+        ptr = st.trade_table(probe, self.long)
+        self.assertGreater(len(ptr), 0)
+        got = st.stop_distances(ptr, self.long.assign(ctl_stop=ctl))
+        self.assertTrue(all(np.isclose(g, d).any() for g in got))     # each random stop is a real trade's distance
+
+    def test_regular_hours_target_ignores_pre_market_highs(self):
+        long = self.long.copy()
+        pre = np.flatnonzero([t.tz_convert(st.TZ).hour < 9 for t in long.index.get_level_values(0)])
+        long.iloc[pre[5], long.columns.get_loc("high")] = 100.0        # a pre-market spike
+        a = st.make_scanner("pattern").backtest(long[st.INPUTS])
+        b = st.make_scanner("regular-hours target").backtest(long[st.INPUTS])
+        inst = long.index.get_level_values("instrument")[pre[5]]
+        self.assertEqual(a.xs(inst, level="instrument")["target"].max(), 100.0)
+        self.assertLess(b.xs(inst, level="instrument")["target"].max(), 100.0)
 
     def test_random_entries_stay_on_eligible_bars_of_traded_stock_days(self):
         res = st.backtest(self.long, "pattern", "none")

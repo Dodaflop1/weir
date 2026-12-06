@@ -39,7 +39,6 @@ RETRACE_MAX = 0.5       # of the pole, "measured from where it started and the t
 EMA_LEN = 9
 DOJI_BODY = 0.1         # doji: body <= 10% of the candle's range
 STAR_WICK = 2.0         # shooting star: upper wick >= 2 x body, and lower wick <= body
-CONTROL_STOP_BARS = 3   # the stop where there is no flag (random entries): the low of the last 3 candles
 
 
 def _f(cond):
@@ -78,8 +77,7 @@ def doji_or_star(open, high, low, close):
 
 def bull_flag(open, high, low, close, volume, *, need_ema: bool = False, no_doji: bool = False) -> dict:
     """The setup at each candle's close. Returns expressions: `setup` (Bool), `flag_low` (the stop: the
-    flag's lowest low; NaN without a setup), `k` (flag length), and `stop` (the flag low on a setup, else the
-    low of the last CONTROL_STOP_BARS candles, for random entries)."""
+    flag's lowest low; NaN without a setup) and `k` (flag length)."""
     up, n, start, top, vol, big = pole_state(open, high, low, close, volume)
     red = _f(close < open)
     newhigh = _f(high > lag(high, 1))
@@ -112,13 +110,16 @@ def bull_flag(open, high, low, close, volume, *, need_ema: bool = False, no_doji
         flag_low = lo_k if flag_low is None else where(isnan(flag_low), lo_k, flag_low)
         k_used = k_k if k_used is None else where(isnan(k_used), k_k, k_used)
     setup = setup & fillna(breakout, False)
-    stop = where(setup, flag_low, lag(rolling_min(low, CONTROL_STOP_BARS), 1))
-    return {"setup": setup, "flag_low": flag_low, "k": k_used, "stop": stop, "pole_n": n, "up": up}
+    return {"setup": setup, "flag_low": flag_low, "k": k_used, "pole_n": n, "up": up}
 
 
-def high_of_day_before(high):
-    """The target: the high of the day before this candle (each instrument is one stock-day)."""
-    return lag(cummax(high), 1)
+def high_of_day_before(high, regular=None):
+    """The target: the high of the day before this candle (each instrument is one stock-day). With `regular`
+    (a Bool, true on regular-session candles), pre-market highs are left out: NaN until the first regular
+    candle has closed."""
+    if regular is None:
+        return lag(cummax(high), 1)
+    return lag(cummax(where(regular, high, math.nan)), 1)
 
 
 FUNNEL = ("pole", "flag starts after it", "2+ red", "no new high inside", "no false breakout", "retrace <= 50%",
