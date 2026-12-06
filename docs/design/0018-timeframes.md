@@ -495,3 +495,67 @@ After review (the owner's reviewer, 6 December):
 - **A panel's range error names the earliest row**, in time order with the lowest lane on a tie, in Rust as in Python; the spacing error stays lane by lane, as in Python.
 - **`on=` inside a `scan` step is W0211.** Phase 1 compiled `scan(0.0, lambda p: lag(p, 1, on=day) + x)` with the `on=` silently dropped (the lag stepped with the scan, in both engines). A step runs when its scan steps, so an op in it can't have another clock: the message says to give the scan `on=day` or move the op out of the step.
 
+
+## 14. Phase 5 as built
+
+LUC-75 built §8's phase 5: §7's validation in the TradingView study (`case-studies/tradingview-strategies/`), on real data in all three markets, and a test on synthetic data in each. Nothing in the engines or the `weir` package changed.
+
+What was run (section 6 of `strategies.py`; the output is in the study's `results.txt`, from a run on 6 December 2026):
+
+- **Data.** BTC/USDT 15m from Binance's public archive, the study's window (December 2024 to October 2026, 67,200 bars) and the prototype's (2023 to 2025, 105,211 bars, the same count as §7's); SPY 1h (January 2024 to December 2026, 5,065 bars) and NQ=F 1h (July 2024 to December 2026, 13,681 bars) from Yahoo, with the study's fetch script. Every source was reachable from this environment.
+- **The filter alone:** long while `day.last(close) > rolling_mean(day.last(close), 20)`, on `timeframe("1D", calendar=..., bar=...)` with `"24/7"` and `bar="15min"`, `"XNYS"` and `"1h"`, `"CMES"` and `"1h"`; orders at the next bar's open, 100% of equity, without costs and with the study's (BTC: ATR Trend's 0.04% and $2; SPY: one cent per fill; NQ: Momentum's $2.50 per contract and one 0.25 tick). The same filter lagged one base bar, and the naive join computed in pandas and passed in as a column.
+- **On BTC:** ATR Trend and UT Bot with the filter on their long entries, correct against naive, each with the study's 300-run random-entry control.
+- **Checks:** on the real data in each market, the filter from `timeframe` equals a pandas oracle bit for bit (§6's construction: days as UTC days or as `exchange_calendars`' own sessions, the partial first day dropped, the SMA over the days some bar sees, `merge_asof` on `t + bar`), and its live output equals its backtest.
+
+The filter alone (Sharpe with its 95% interval, from daily equity; return; with costs; entries; time in the market):
+
+| Market | Version | Sharpe (95% CI) | Return | With costs | Entries | In market |
+|---|---|---|---:|---|---:|---:|
+| BTC, Dec 2024 – Oct 2026 | Buy and hold | −0.06 (−1.48 to +1.36) | −19.7% | | 1 | 100% |
+| | Correct | +0.28 (−1.14 to +1.70) | +7.8% | +0.22, +4.4% | 38 | 46% |
+| | One bar late | +0.28 (−1.13 to +1.70) | +8.0% | +0.22, +4.6% | 38 | 46% |
+| | Naive join | +3.99 (+2.56 to +5.43) | +616.6% | +3.94, +594.4% | 38 | 46% |
+| BTC, 2023 – 2025 | Buy and hold | +1.42 (+0.29 to +2.55) | +430.5% | | 1 | 100% |
+| | Correct | +0.72 (−0.41 to +1.85) | +73.9% | +0.66, +64.0% | 66 | 54% |
+| | One bar late | +0.73 (−0.40 to +1.87) | +76.7% | +0.68, +66.7% | 66 | 54% |
+| | Naive join | +4.54 (+3.39 to +5.68) | +8,362% | +4.49, +7,893% | 66 | 54% |
+| SPY on XNYS | Buy and hold | +0.99 (−0.14 to +2.13) | +53.4% | | 1 | 100% |
+| | Correct | +0.60 (−0.53 to +1.73) | +16.4% | +0.59, +16.2% | 42 | 66% |
+| | One bar late | +0.68 (−0.45 to +1.81) | +19.3% | +0.67, +19.2% | 42 | 66% |
+| | Naive join | +2.18 (+1.04 to +3.31) | +70.1% | +2.17, +69.8% | 42 | 66% |
+| NQ on CMES | Buy and hold | +0.62 (−0.63 to +1.86) | +31.2% | | 1 | 100% |
+| | Correct | +0.14 (−1.10 to +1.39) | +2.6% | +0.14, +2.5% | 42 | 60% |
+| | One bar late | +0.11 (−1.14 to +1.36) | +1.5% | +0.11, +1.3% | 42 | 60% |
+| | Naive join | +4.12 (+2.86 to +5.39) | +331.8% | +4.12, +331.2% | 49 | 60% |
+
+The naive filter differs from the correct one on 11.1% (BTC), 12.0% (BTC, 2023–2025), 10.1% (SPY) and 16.3% (NQ) of bars. One bar late differs on 0.12% and 0.13% of BTC's bars, all at 23:45 as in §7, on 1.69% of SPY's and 0.63% of NQ's.
+
+On BTC (December 2024 to October 2026), with the filter on long entries:
+
+| Strategy | Version | Sharpe (95% CI) | Return | Trades | Beats random entries |
+|---|---|---|---:|---:|---:|
+| ATR Trend, script's costs | Correct | −1.13 (−2.54 to +0.29) | −5.1% | 201 | 11% |
+| | Naive join | −0.62 (−2.03 to +0.80) | −3.1% | 214 | 24% |
+| UT Bot, no costs | Correct | −0.47 (−1.88 to +0.95) | −36.9% | 4,120 | 22% |
+| | Naive join | +1.87 (+0.45 to +3.29) | +221.7% | 4,126 | 100% |
+
+Unfiltered, ATR Trend has −1.41 and UT Bot −1.02 (the study's sections 1 and 5).
+
+Where the real data differ from the prototype and from §7, D4 and D12:
+
+- **The correct filter's prototype numbers are not reproduced.** On the prototype's window, with the same 105,211 bars, 66 entries and 54% in the market, the correct filter has a Sharpe of +0.72 and returns +73.9%, not +0.81 and +90%. An independent computation in plain pandas (open-to-open returns of the oracle's position, compounded) gives the same +0.72 and +73.9%. Buy-and-hold (+1.42, +431%) and the naive join (+4.54, +8,362%; +4.59 with daily Sharpe from summed returns) are close to the prototype's. The prototype's scripts weren't kept, so the cause of its +0.81 can't be checked.
+- **One bar late is not worse.** §7 and D4 quote the late version at +0.72 against +0.81. On the same window it is +0.73 against +0.72, on the study's window both are +0.28, on SPY +0.68 against +0.60, and on NQ +0.11 against +0.14. D4's rule stands on correctness, since it is the first bar at which the day's value is known, but the data show no performance difference between it and one bar late beyond noise.
+- **D12's "below buy-and-hold" is window-dependent.** It holds on 2023–2025, SPY and NQ. On the study's BTC window, where buy-and-hold lost 19.7%, the correct filter (+0.28) is above it. What holds in every market is the size of the bias: the correct filter's intervals all span zero, and the naive join's are all above +1.
+
+Decisions made while building:
+
+- **100% of equity in every market**, so the three markets and buy-and-hold read alike. NQ's costs are the Momentum script's, per index unit: a contract is 20 units, so $2.50 per contract is $0.125 per unit, with a 0.25 slippage per fill. The study's NQ section trades one contract on $50,000 instead.
+- **The naive join runs on the frames as the study loads them, in UTC.** Days with no bars are dropped before the SMA; with them, every 20-day window that contains a weekend would be NaN on SPY and NQ. On SPY the UTC day contains the whole session, so only the 00:00 label is wrong there; on NQ the UTC day also cuts each session at 18:00 Chicago time (19:00 in summer).
+- **One bar late** is `lag(up, 1, on="bar")`: the first base bar after the day closes. That is the 00:00 bar on BTC, the next session's 09:30 bar on SPY, and the 17:00 bar (or a stray bar in the break) on NQ.
+- **`bar="1h"` on SPY and NQ.** Yahoo's last SPY bar, 15:30 to 16:00, is a half bar stamped like the others, and NQ's last bar on a half day runs from 11:30 to the 12:15 close. Each straddles its session's close and raises W0909 (721 SPY bars, 5 NQ bars), and each closes its day, as D4 says. On SPY `bar="30min"` gives the same outputs without the warning. On NQ it would not: the 15:00 bar would no longer reach 16:00, and every day would close one bar late. The study suppresses W0909 in its runs and reports the counts in its checks.
+- **Yahoo's NQ data has eight bars at 16:00 Chicago time**, inside the daily break, with almost no volume. They belong to no day, as D2 says. The study's half days have bars at :30 (08:30 to 11:30), which fall into their sessions.
+- **The filter on long entries only.** ATR Trend's and UT Bot's short entries are unchanged, and ATR Trend's take-profit and stop percentiles are still computed from the unfiltered trends.
+- **`results.txt` keeps sections 1 to 5 from 3 December.** A re-run reproduced sections 1 and 5 (BTC, a fixed archive) exactly. Sections 2 to 4 moved with Yahoo's window, and leaving them unchanged keeps the study's existing numbers and text consistent. Section 6 and its check lines are from 6 December, on that day's Yahoo data.
+- **The fetch script** gets a second BTC file for the prototype's window. Each file now reads only its own months' archives: the old code concatenated every zip in its download folder, which would have mixed the windows.
+
+Tests (`tests/test_timeframes_validation.py`): in each market, on synthetic bars that follow the calendar (BTC every 15 minutes; SPY- and NQ-style hourly bars from each session's open in `exchange_calendars`' XNYS and CMES schedules for 2023–2024, with holidays, half days and DST changes; 3% of bars removed and a start partway through a day), the filter from `timeframe` equals the study's pandas oracle bit for bit on both engines and passes the prefix test, and the naive join differs from it and fails the prefix test. A CME hand case checks that Sunday evening's bars still show Friday's close and Monday's close shows from the bar ending at 16:00 on Monday. The exchange cases skip when `exchange_calendars` isn't installed, as phase 2's do.

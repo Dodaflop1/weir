@@ -1,16 +1,16 @@
-"""Download the price data used by strategies.py into ./data (about 15 MB).
+"""Download the price data used by strategies.py into ./data (about 20 MB).
 
-    pip install yfinance pandas
+    pip install yfinance pandas exchange_calendars
     python fetch_data.py
 
 Sources:
-  - Binance public data archive (data.binance.vision): BTC/USDT 15-minute klines
+  - Binance public data archive (data.binance.vision): BTC/USDT 15-minute klines,
+    for the study's window and for 2023-2025 (the window of design 0018's prototype)
   - Yahoo Finance via yfinance: SPY, NQ=F and TQQQ hourly, NQ=F 5-minute
 Yahoo only serves ~730 days of hourly and ~60 days of 5-minute data, so a later
 run covers a later window and will not reproduce results.txt exactly.
 """
 
-import glob
 import io
 import os
 import urllib.request
@@ -22,21 +22,24 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data")
 ZIPS = os.path.join(HERE, "dl_binance")
 
-# The window used for results.txt; change to refresh.
-BINANCE_MONTHS = pd.period_range("2024-12", "2026-10", freq="M")
+# The windows used for results.txt; change to refresh.
+BINANCE = {"BTCUSDT_15m": pd.period_range("2024-12", "2026-10", freq="M"),
+           "BTCUSDT_15m_2023_2025": pd.period_range("2023-01", "2025-12", freq="M")}
 YAHOO = {"SPY_1h": ("SPY", "729d", "1h"), "NQ_5m": ("NQ=F", "59d", "5m"),
          "NQ_1h": ("NQ=F", "729d", "1h"), "TQQQ_1h": ("TQQQ", "729d", "1h")}
 
 
-def binance():
+def binance(name, months):
     os.makedirs(ZIPS, exist_ok=True)
-    for m in BINANCE_MONTHS:
+    paths = []
+    for m in months:
         path = os.path.join(ZIPS, f"BTCUSDT-15m-{m}.zip")
         if not os.path.exists(path):
             url = f"https://data.binance.vision/data/spot/monthly/klines/BTCUSDT/15m/BTCUSDT-15m-{m}.zip"
             urllib.request.urlretrieve(url, path)
+        paths.append(path)
     frames = []
-    for z in sorted(glob.glob(os.path.join(ZIPS, "*.zip"))):
+    for z in paths:
         with zipfile.ZipFile(z) as zf:
             raw = zf.read(zf.namelist()[0])
         df = pd.read_csv(io.BytesIO(raw), header=None, usecols=range(6),
@@ -47,8 +50,8 @@ def binance():
         frames.append(df)
     out = pd.concat(frames).sort_index()
     out = out[~out.index.duplicated()]
-    out.to_csv(os.path.join(DATA, "BTCUSDT_15m.csv"))
-    print(f"BTCUSDT_15m: {len(out):,} bars {out.index[0]:%Y-%m-%d} -> {out.index[-1]:%Y-%m-%d}")
+    out.to_csv(os.path.join(DATA, f"{name}.csv"))
+    print(f"{name}: {len(out):,} bars {out.index[0]:%Y-%m-%d} -> {out.index[-1]:%Y-%m-%d}")
 
 
 def yahoo():
@@ -65,5 +68,6 @@ def yahoo():
 
 if __name__ == "__main__":
     os.makedirs(DATA, exist_ok=True)
-    binance()
+    for name, months in BINANCE.items():
+        binance(name, months)
     yahoo()
