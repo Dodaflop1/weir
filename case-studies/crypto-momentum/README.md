@@ -53,7 +53,7 @@ def momentum(close: Price, quote_volume: Notional) -> {"liquid": Bool, "rank7": 
 - **Weir's checks:**
   - The signal compiles, so it has no time-axis lookahead.
   - The survivor-only warning **W0901 is quiet on the full universe and fires on the survivors-only one.** Both are shown in [results.txt](results.txt).
-  - Weir ran on its **Python reference engine**: `engine="auto"` picks Python for programs with `cs_*` operators until Rust support lands. It took 5 s for 784,024 coin-days.
+  - Weir runs the signal and the portfolios on its **Rust engine** (`engine="auto"`); the first published run used the Python reference engine, which gives the same results.
 
 **Portfolios are Weir `@portfolio` strategies** ([design 0015](../../docs/design/0015-portfolio-broker.md)), also in [study.py](study.py). The `momentum` signal is called inside them, so Weir's compiler checks the whole pipeline, weights and schedule included, for lookahead. The long-only 7-day version, simplified (study.py builds every portfolio from one function):
 
@@ -118,6 +118,38 @@ A positive Sharpe next to a negative annual return isn't a mistake. These portfo
 - **It doesn't hold up over time.** Every long-only version is positive in the first half (the 2020–21 bull market, when everything rose) and negative in the second.
 - **Buy-and-hold BTC is the only one whose confidence interval excludes zero.**
 
+## Weir's default rules
+
+The table above uses the published rules: fills at Monday's close, the fee on the pre-trade turnover, delisted coins held to the next Monday, fully invested. The same portfolios under Weir's defaults (filled at Tuesday's 00:00 UTC open, each fill paying the fee on its own notional, a coin with no bar left alone, a delisting closed at its last close, 1% of equity kept in cash), at 0.1% per side, on the full universe. The full output is section C of [results.txt](results.txt), from a run on 6 December 2026 on the same data.
+
+| Portfolio | Lookback | Sharpe, published → defaults | Annual return, published → defaults | Delisted holdings closed |
+|---|---:|---|---|---:|
+| Long/short (theoretical) | 7d | −0.52 → **−0.52** | −30% → −30% | 93 |
+| | 14d | −0.43 → **−0.43** | −27% → −27% | 87 |
+| | 28d | −0.09 → **−0.09** | −15% → −14% | 83 |
+| Long-only top quintile | 7d | +0.12 → **+0.12** | −24% → −24% | 17 |
+| | 14d | +0.19 → **+0.20** | −19% → −18% | 12 |
+| | 28d | +0.23 → **+0.24** | −16% → −15% | 10 |
+| Equal-weight liquid universe | | +0.45 → **+0.45** | +1% → +1% | 103 |
+| Buy-and-hold BTC | | +0.85 → **+0.85** | +38% → +38% | |
+
+**Nothing changes the conclusions.** Every Sharpe ratio moves by less than 0.01. The effect of each default alone, on top of the published rules (change in final equity, relative; the Sharpe moves by at most 0.003 for any of them):
+
+| Default | Long/short 7d / 14d / 28d | Long-only 7d / 14d / 28d | Equal weight | BTC |
+|---|---|---|---|---|
+| Next-open fills | +0.49% / +0.93% / +0.59% | +0.47% / +0.91% / +0.44% | −0.02% | +0.01% |
+| Fees on the fills | +0.18% / +0.10% / +0.06% | +0.03% / +0.02% / +0.01% | +0.00% | +0.00% |
+| Delisting closes | +0.14% / +0.14% / +0.11% | +0.05% / +0.05% / +0.04% | +0.02% | 0 |
+| Absent coins held (with delisting closes) | the same as delisting closes alone | | | |
+| 1% cash buffer | +3.40% / +2.94% / +2.00% | +4.46% / +3.89% / +3.61% | +2.51% | −0.88% |
+| **All defaults** | **+4.23% / +4.12% / +5.11%** | **+5.07% / +4.97% / +6.43%** | **+2.97%** | **−0.88%** |
+
+- **Next-open fills barely matter here.** Binance trades 24/7, so Tuesday's 00:00 open is a second after Monday's close. The study's Monday-close weights earn almost the same path either way.
+- **Fees on the fills** instead of the pre-trade estimate: at most 0.18% of final equity over 6.7 years, the size design 0015 predicted (0.04–0.18%).
+- **Delisting closes** book the same last close a few days earlier, so only the fee's timing moves: at most 0.14%. 93 to 103 delisted holdings per book are closed this way.
+- **Absent coins held** adds nothing to the delisting closes on this data: the final equity is identical to the last digit shown, so no traded coin was missing at a rebalance or at its fill except after delisting. On its own (without delisting closes) it would never sell a delisted coin, so it is measured with them.
+- **The 1% cash buffer is the largest effect,** and it helps the losing books: 1% less exposure to a portfolio that loses 15–30% a year. For BTC, which rose, it costs 0.88%. Without it, a fully invested cash account is short of cash at the next open on 155–165 of the 348 rebalances (W0906), because quantities are fixed at Monday's close; with it, on none.
+
 ## Survivorship bias
 
 Sharpe ratio (and annual return) with costs, on the full universe and on the 503 pairs still trading at the end:
@@ -152,7 +184,7 @@ Sharpe ratio (and annual return) with costs, on the full universe and on the 503
 ```bash
 pip install numpy pandas
 python fetch_data.py     # ~26,000 small files into ./dl_binance, then ./data (both git-ignored); about an hour
-python study.py          # about STUDY_MINUTES minutes, most of it the 300-run random control on both universes
+python study.py          # about 15 minutes, most of it the 300-run random control on both universes
 ```
 
 Past months in the archive don't change, but `fetch_data.py` always runs to the last published month, so a later run adds newer months and its numbers will differ.
