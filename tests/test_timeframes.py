@@ -561,9 +561,10 @@ class Diagnostics(unittest.TestCase):
         self.assertEqual(codes(tf_in_step), ["W0211"])
 
     def test_w0212_invalid_timeframes(self):
+        # phase 2 builds calendars, time zones and months; these stay invalid
         for spec, kw in [("3D", dict(bar="1h")), ("1h", dict(bar="45min")), ("1D", dict()),
-                         ("1D", dict(bar="1h", calendar="XNYS")), ("1D", dict(bar="1h", tz="America/New_York")),
-                         ("month", dict(bar="1h")), ("1h", dict(bar="1h")), ("7h", dict(bar="1h")),
+                         ("1D", dict(bar="1h", calendar="NO-SUCH-EXCHANGE")), ("1D", dict(bar="1h", tz="Mars/Olympus")),
+                         ("1M", dict(bar="1h")), ("1h", dict(bar="1h")), ("7h", dict(bar="1h")),
                          ("2W", dict(bar="1h")), ("1D", dict(bar="1h", hours="extended")), (5, dict(bar="1h"))]:
             def make(spec, kw):
                 def f(t: Time, close: Price):
@@ -650,13 +651,19 @@ class Strategies(unittest.TestCase):
 SPECS = [("1h", 15 * MIN), ("4h", H), ("1D", H), ("1D", 4 * H), ("1W", 4 * H)]
 
 
-def random_program(seed: int) -> Signal:
+def random_program(seed: int, draw=None) -> Signal:
+    """A random program on a random timeframe. ``draw(rng)``, if given, returns
+    ``(spec, bar, timeframe kwargs, time window)`` (the calendars' tests draw
+    calendars with it); by default a "24/7" UTC timeframe from ``SPECS``."""
     rng = random.Random(seed)
-    spec, bar = rng.choice(SPECS)
-    window = {"1h": "3h", "4h": "12h", "1D": "3d", "1W": "21d"}[spec]
+    if draw is None:
+        spec, bar = rng.choice(SPECS)
+        tf_kw, window = {}, {"1h": "3h", "4h": "12h", "1D": "3d", "1W": "21d"}[spec]
+    else:
+        spec, bar, tf_kw, window = draw(rng)
 
     def prog(t: Time, a: Ratio, b: Ratio):
-        tf = timeframe(spec, bar=bar_name(bar))
+        tf = timeframe(spec, bar=bar_name(bar), **tf_kw)
         leaves = [a, b]
 
         def completed():

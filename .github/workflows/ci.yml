@@ -10,8 +10,12 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Pull requests share a group per branch, so a new push cancels the outdated run.
+# Every other run (pushes to main, tags) gets its own group: otherwise a third
+# merge in quick succession replaces the pending run of the second, which ends
+# as "cancelled" and turns the README badge red.
 concurrency:
-  group: tests-${{ github.ref }}
+  group: tests-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -43,7 +47,8 @@ jobs:
           python-version: ${{ matrix.python }}
       - uses: dtolnay/rust-toolchain@stable
       - name: Install Python dependencies
-        run: python -m pip install numpy pandas polars pyarrow   # the wheels workflow tests without polars/pyarrow
+        # the wheels workflow tests without polars, pyarrow and exchange_calendars (their tests skip)
+        run: python -m pip install numpy pandas polars pyarrow exchange_calendars
       - name: Build the Rust engine
         run: python scripts/build_engine.py
       - name: Check the Rust engine is the one under test
