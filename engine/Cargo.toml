@@ -23,6 +23,7 @@ include = [
     "!/src/tests.rs",
     "!/src/panel_tests.rs",
     "!/src/portfolio_tests.rs",
+    "!/src/tf_tests.rs",
     "/README.md",
     "/LICENSE",
 ]
