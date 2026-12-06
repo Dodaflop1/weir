@@ -445,6 +445,14 @@ class Dedupe(unittest.TestCase):
         self.assertTrue(sw.table["same_as"].isna().all())
         self.assertIsNone(row_mismatch(sw, df, None))
 
+    def test_outside_the_text_is_not_merged(self):
+        df = F.single(T=600, seed=8)
+        sw = run(F.recapitalised_factory, df, grid={"capital": [10_000.0, 25_000.0]}, workers=1, freq="D")
+        self.assertEqual(sw.table.at[0, "fingerprint"], sw.table.at[1, "fingerprint"])  # one program text
+        self.assertTrue(sw.table["same_as"].isna().all())
+        self.assertNotEqual(sw.table.at[0, "return_pct"], sw.table.at[1, "return_pct"])
+        self.assertIsNone(row_mismatch(sw, df, None))
+
     def test_same_setting_twice(self):
         df = F.single(T=400, seed=10)
         sw = run(F.orders_factory, df, settings=[{"fast": 3}, {"fast": 4}, {"fast": 3}], workers=1, freq="D")
@@ -621,6 +629,66 @@ class Api(unittest.TestCase):
         counts = sw.trade_counts()
         self.assertEqual(counts[0].tolist(), [0, 0, 1, 0])
         self.assertEqual(counts[1].tolist(), [0, 0, 0, 5])  # its third period is the union's fourth
+
+    def test_no_context_file_left_behind(self):
+        """The spawn context file is removed when the sweep ends, fails, or can't start its pool."""
+        import glob
+        import tempfile
+        pattern = os.path.join(tempfile.gettempdir(), "weir-sweep-*.pickle")
+        before = set(glob.glob(pattern))
+        df = F.single(T=300, seed=1)
+        run(F.orders_factory, df, grid={"fast": [2, 3, 4]}, workers=2, start_method="spawn")
+        self.assertEqual(set(glob.glob(pattern)) - before, set())
+
+        def refuse(*args, **kwargs):
+            raise ValueError("planted: the pool can't start")
+
+        held = []  # the dispatcher, kept alive: its finalizer must not be what removes the file
+        real_start = S._Dispatcher._start
+
+        def start(self):
+            held.append(self)
+            return real_start(self)
+
+        with mock.patch.object(S, "ProcessPoolExecutor", refuse), mock.patch.object(S._Dispatcher, "_start", start):
+            with self.assertRaises(ValueError):
+                run(F.orders_factory, df, grid={"fast": [2, 3, 4]}, workers=2, start_method="spawn")
+        self.assertTrue(held)
+        self.assertEqual(set(glob.glob(pattern)) - before, set())
+
+        def dispatcher():
+            return S._Dispatcher(S._Context("t", F.orders_factory, df, {}, None, None, 252, "B", 0, True),
+                                 "processes", 2, "spawn", None, 4, S._Assembly(4, 0), [None] * 4, [None] * 4,
+                                 "record", [{}] * 4, S._Warnings())
+
+        # _start itself removes the file when the pool can't start, before any close()
+        d = dispatcher()
+        made = []
+        real_mkstemp = __import__("tempfile").mkstemp
+
+        def mkstemp(*a, **k):
+            made.append(real_mkstemp(*a, **k))
+            return made[-1]
+
+        with mock.patch.object(S, "ProcessPoolExecutor", refuse), mock.patch("tempfile.mkstemp", mkstemp):
+            with self.assertRaises(ValueError):
+                d._start()
+        self.assertTrue(made)
+        self.assertFalse(os.path.exists(made[0][1]))
+        self.assertIsNone(d.ctx_file)
+
+        # a dispatcher collected without close(): its finalizer removes the file
+        d = S._Dispatcher(S._Context("t", F.orders_factory, df, {}, None, None, 252, "B", 0, True), "processes", 2,
+                          "spawn", None, 4, S._Assembly(4, 0), [None] * 4, [None] * 4, "record", [{}] * 4,
+                          S._Warnings())
+        with mock.patch.object(S, "ProcessPoolExecutor", lambda *a, **k: object()):
+            d._start()
+        path = d.ctx_file
+        self.assertTrue(os.path.exists(path))
+        del d
+        import gc
+        gc.collect()
+        self.assertFalse(os.path.exists(path))
 
     def test_spawn_without_a_main_guard(self):
         """A script that starts a spawn sweep at its top level: the error says how to fix it."""

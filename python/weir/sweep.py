@@ -755,6 +755,13 @@ _MAIN_GUARD = ("Under start_method=\"spawn\" (the default on Windows and macOS) 
                "`if __name__ == \"__main__\":`.")
 
 
+def _remove_file(path) -> None:
+    try:
+        os.remove(path)
+    except OSError:  # still open somewhere (Windows), or already gone: left in the temporary directory
+        pass
+
+
 class _Dispatcher:
     """Runs the distinct settings as the parent finds them.
 
@@ -774,6 +781,7 @@ class _Dispatcher:
         self.assembly, self.results, self.errs, self.errors, self.rows, self.msgs = (
             assembly, results, errs, errors, rows, msgs)
         self.ctx_file = None  # under spawn: the context, pickled once for the workers to read
+        self._file_finalizer = None  # removes ctx_file if the dispatcher is collected without close()
         self.buffer: list = []
         self.queue: list = []
         self.pending: dict = {}
@@ -802,9 +810,9 @@ class _Dispatcher:
         while starting can leave ``shutdown(wait=True)`` waiting for ever on
         Windows)."""
         pool, self.pool = self.pool, None
-        if pool is None:
-            return
         try:
+            if pool is None:
+                return
             if not failed:
                 pool.shutdown(wait=True, cancel_futures=True)
                 return
@@ -817,12 +825,17 @@ class _Dispatcher:
                 except Exception:  # noqa: BLE001 - already gone
                     pass
         finally:
-            path, self.ctx_file = self.ctx_file, None
-            if path is not None:
-                try:
-                    os.remove(path)
-                except OSError:  # a worker on Windows may still hold it; the temporary directory is cleaned
-                    pass
+            self._drop_file()
+
+    def _drop_file(self) -> None:
+        """Remove the context file. Each worker closes it as soon as it has read
+        it (in the pool's initializer), so by now nothing holds it open. If
+        removal still fails (a handle still open on Windows), the file stays in
+        the temporary directory: Windows doesn't clean that directory itself."""
+        finalizer, self._file_finalizer = self._file_finalizer, None
+        self.ctx_file = None
+        if finalizer is not None:
+            finalizer()  # runs _remove_file once, and never again at collection
 
     def _flush(self) -> None:
         if self.buffer:
@@ -859,11 +872,17 @@ class _Dispatcher:
             return ProcessPoolExecutor(self.n, mp_context=mp.get_context(self.method), initializer=_init_worker,
                                        initargs=(ctx,))
         import tempfile
+        import weakref
         fd, self.ctx_file = tempfile.mkstemp(prefix="weir-sweep-", suffix=".pickle")
-        with os.fdopen(fd, "wb") as f:
-            pickle.dump(ctx, f, protocol=pickle.HIGHEST_PROTOCOL)
-        return ProcessPoolExecutor(self.n, mp_context=mp.get_context(self.method),
-                                   initializer=_init_worker_from_file, initargs=(self.ctx_file,))
+        self._file_finalizer = weakref.finalize(self, _remove_file, self.ctx_file)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                pickle.dump(ctx, f, protocol=pickle.HIGHEST_PROTOCOL)
+            return ProcessPoolExecutor(self.n, mp_context=mp.get_context(self.method),
+                                       initializer=_init_worker_from_file, initargs=(self.ctx_file,))
+        except BaseException:  # no pool to close later (e.g. more than 61 workers on Windows): remove it now
+            self._drop_file()
+            raise
 
     def _pump(self, block: bool) -> None:
         while self.queue and len(self.pending) < 2 * self.n:

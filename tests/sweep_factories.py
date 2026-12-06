@@ -245,3 +245,11 @@ def order_data(T=600, seed=21):
     df["a"] = rng.normal(0, 1, T).cumsum()
     df["b"] = rng.normal(0, 1, T).cumsum() * 0.5
     return df
+
+
+def recapitalised_factory(capital=10_000.0):
+    """The same compiled program, its capital changed after compiling: a setting that differs only outside the
+    program's text (the results read ``capital``), so the dedupe must not merge them."""
+    s = orders_factory(2, fast=4)
+    s.capital = float(capital)
+    return s
