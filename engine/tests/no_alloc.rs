@@ -509,7 +509,7 @@ fn live_portfolio_allocates_only_when_an_instrument_lists(name: &str) {
         }
         intents += out.chunks(k).filter(|o| o[order] != 0.0 && !o[order].is_nan()).count();
     }
-    assert!(listings >= 1 && steady > 30 && intents > 20, "{name}: {listings} listings, {steady} rows, {intents} intents");
+    assert!(listings >= 3 && steady > 30 && intents > 20, "{name}: {listings} listings, {steady} rows, {intents} intents");
 
     // restored mid-stream, with its lanes reserved again, it continues without allocating
     let half = sections.len() / 2;

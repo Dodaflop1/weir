@@ -260,6 +260,19 @@ class IR:
         return any(n.op == PORTFOLIO_OP and len(n.params) > 13 for n in self.walk())
 
     @cached_property
+    def lots(self) -> bool:
+        """Whether a portfolio rounds to lots (design 0015, D8): its lot slot isn't the constant NaN."""
+        nodes = self.nodes
+        return any(n.op == PORTFOLIO_OP and not (nodes[n.args[5]].op == "const" and math.isnan(nodes[n.args[5]].params[0]))
+                   for n in nodes)
+
+    @cached_property
+    def counts_overflow(self) -> bool:
+        """Whether a run counts fixed-point overflows (and warns): a ticked program, or one whose
+        portfolio rounds to lots, which counts a lot it can't apply there (design 0015, §14)."""
+        return self.ticked or self.lots
+
+    @cached_property
     def timeframes(self) -> bool:
         """Whether the program has a higher timeframe (design 0018); only the Python engine runs it yet."""
         return any(n.op == "tf" for n in self.walk())

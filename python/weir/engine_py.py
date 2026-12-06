@@ -163,6 +163,12 @@ class _Overflow:
         self.count = 0
         self.first = None
 
+    def record(self) -> float:
+        """Count one result that can't be represented (NaN), at ``row``."""
+        self.first = self.row if self.count == 0 else min(self.first, self.row)
+        self.count += 1
+        return NAN
+
     def checked(self, value):
         if abs(value) <= MAX_TICKS:
             return float(value)
@@ -1820,6 +1826,9 @@ class Portfolio:
          self.buffer, self.borrow_rate, self.min_notional, cost_basis, absent) = params[:13]
         self.tick = tuple(int(v) for v in params[13:15])  # (p, q) on a tick grid (phase 3), else ()
         self.overflow = overflow if overflow is not None else _Overflow()
+        # The batch schedule labels an overflow with the long row of the lane it happens in
+        # (`row_of(j)`); the row schedule leaves the row alone, as Rust's does.
+        self.row_of = None
         self.at_close = fills == 1.0
         self.long_only = long_only != 0.0
         self.pre_trade = cost_basis == 1.0
@@ -1940,10 +1949,24 @@ class Portfolio:
                 acc.add(self._money(self.units[j], self.mark[j]))
         return acc.value()
 
+    def _at(self, j) -> None:
+        """Point the overflow counter at lane ``j``'s row (the batch schedule's label)."""
+        if self.row_of is not None:
+            self.overflow.row = self.row_of(j)
+
+    def _lot_failed(self, j) -> None:
+        """D8: lane ``j``'s lot can't be applied (it isn't a readable decimal, or
+        the position is beyond 2^53 lots), so it gets no order; counted with the
+        fixed-point overflows, so the run warns."""
+        self._at(j)
+        self.overflow.record()
+
     def _fill(self, j, q, raw, comm, reason, out, slot) -> None:
         """Fill ``q`` units of lane ``j`` at ``raw`` moved by ``adv`` against the
         trader; ``comm`` NaN means 0014's commission on this fill."""
         side = 1.0 if q > 0.0 else -1.0
+        if self.tick:
+            self._at(j)
         px = self.overflow.checked(int(raw) + int(side * self.adv)) if self.tick else raw + side * self.adv
         if _isnan(comm):
             comm = self._comm_at(q, self._p(px))
@@ -1996,9 +2019,13 @@ class Portfolio:
                 if k != 1.0:
                     qj = qj * k
                     cj = cj * k  # NaN stays NaN: 0014's commission on the scaled fill
-                    # D8: a scaled buy is rounded toward zero to its lot, and dropped below the minimum
-                    # notional at the close it was sized at (the lane's mark, before this row marks)
-                    qj = lot_units(qj, lot[j])
+                    # D8: the position after a scaled buy is rounded toward zero to the lane's lot
+                    # (the order is that position minus the units held), and the buy is dropped below the
+                    # minimum notional at the close it was sized at (the lane's mark, before this row marks)
+                    if not (_isnan(lot[j]) or lot[j] == 0.0):
+                        qj = lot_units(self.units[j] + qj, lot[j]) - self.units[j]
+                        if _isnan(qj):
+                            self._lot_failed(j)
                     if qj > 0.0 and self.min_notional > 0.0 and abs(self._money(qj, self.mark[j])) < self.min_notional:
                         qj = 0.0
                 if qj > 0.0:
@@ -2208,6 +2235,8 @@ class Portfolio:
             # D8: the target rounded toward zero to the lot; an order below the minimum notional
             # at this close is dropped (the lane keeps its units)
             d = lot_units((ww[i] * v_after) / self._p(px[i]), lot[i]) - self.units[i]
+            if _isnan(d):
+                self._lot_failed(i)
             if _isnan(d) or (d != 0.0 and self.min_notional > 0.0
                              and abs(self._money(d, px[i])) < self.min_notional):
                 d = 0.0
@@ -2551,7 +2580,7 @@ class PyProgram:
     def batch(self, columns: list[np.ndarray]) -> np.ndarray:
         """Column schedule: run each node over its full input column. A
         program with ``cs_*`` ops sees one instrument, always present."""
-        overflow = _Overflow() if self.ir.ticked else None
+        overflow = _Overflow() if self.ir.counts_overflow else None
         T = len(columns[0]) if columns else 0
         if self.ir.timeframes:
             for i, bar in tf_spacing(self.ir):
@@ -2562,7 +2591,7 @@ class PyProgram:
         row_lanes = [[(0, t)] for t in range(T)] if self.ir.lanes else None
         out = self._run([cols], [T], [None], overflow, row_lanes)[0]
         if overflow is not None:
-            warn_overflow(overflow.count, overflow.first)
+            warn_overflow(overflow.count, overflow.first, self.ir.lots)
         return out
 
     def batch_panel(self, columns: list[np.ndarray], presence: np.ndarray, rows: np.ndarray | None = None):
@@ -2580,7 +2609,7 @@ class PyProgram:
         Returns (n_outputs, T, N)."""
         presence = np.asarray(presence, dtype=bool)
         T, N = presence.shape
-        overflow = _Overflow() if self.ir.ticked else None
+        overflow = _Overflow() if self.ir.counts_overflow else None
         present = [np.flatnonzero(presence[:, lane]) for lane in range(N)]
         if self.ir.timeframes:  # each lane's own rows (D8)
             for i, bar in tf_spacing(self.ir):
@@ -2600,7 +2629,7 @@ class PyProgram:
         for lane, p in enumerate(present):
             out[:, p, lane] = outs[lane]
         if overflow is not None:
-            warn_overflow(overflow.count, overflow.first)
+            warn_overflow(overflow.count, overflow.first, self.ir.lots)
         return out
 
     def batch_panel_long(self, columns: list[np.ndarray], t, lane, lanes: int, rows: int, cells=None):
@@ -2616,7 +2645,7 @@ class PyProgram:
         t = np.asarray(t, dtype=np.intp)
         lane = np.asarray(lane, dtype=np.intp)
         R, N, T = len(t), lanes, rows
-        overflow = _Overflow() if self.ir.ticked else None
+        overflow = _Overflow() if self.ir.counts_overflow else None
         present = lane_cells(lane, N)  # each lane's cells, in row (= time) order
         if self.ir.timeframes:  # each lane's own rows (D8)
             for i, bar in tf_spacing(self.ir):
@@ -2635,7 +2664,7 @@ class PyProgram:
         for j, p in enumerate(present):
             out[:, p] = outs[j]
         if overflow is not None:
-            warn_overflow(overflow.count, overflow.first)
+            warn_overflow(overflow.count, overflow.first, self.ir.lots)
         return out
 
     def _run(self, lane_cols, Ts, labels, overflow, row_lanes) -> list:
@@ -2653,7 +2682,7 @@ class PyProgram:
                 self._cs_column(i, node, cols, Ts, row_lanes)
                 continue
             if node.op == PORTFOLIO:
-                self._portfolio_column(i, node, cols, Ts, row_lanes, overflow)
+                self._portfolio_column(i, node, cols, Ts, row_lanes, overflow, labels)
                 continue
             for lane in range(N):
                 self._column(i, node, cols[lane], lane_cols[lane], Ts[lane], overflow, labels[lane])
@@ -2687,7 +2716,7 @@ class PyProgram:
         for lane in range(N):
             cols[lane][i] = res[lane]
 
-    def _portfolio_column(self, i, node, cols, Ts, row_lanes, overflow) -> None:
+    def _portfolio_column(self, i, node, cols, Ts, row_lanes, overflow, labels) -> None:
         """The portfolio node (design 0015): every grid row runs ``Portfolio.row``
         over all lanes, reading the present lanes' args, and scatters each
         present lane's outputs into the node and its slots."""
@@ -2699,11 +2728,13 @@ class PyProgram:
         args = [[NAN] * N for _ in node.args]
         present = [False] * N
         out = [[NAN] * n_out for _ in range(N)]
-        for row, pairs in enumerate(row_lanes):
-            k.overflow.row = row
+        pos = [0] * N  # each present lane's position on this row: an overflow's label
+        k.row_of = lambda j: pos[j] if labels[j] is None else labels[j][pos[j]]
+        for pairs in row_lanes:
             for j, p in pairs:
                 c = cols[j]
                 present[j] = True
+                pos[j] = p
                 for a, src in enumerate(node.args):
                     args[a][j] = c[src][p]
             k.row(present, *args, out)
@@ -2814,7 +2845,7 @@ class PyStream:
         # either way, so a snapshot's header round-trips. Live, the overflow
         # row stays 0, as in Rust's row schedule.
         self.overflow = _Overflow()
-        self.rows = _Rows(ir.nodes, self.overflow if ir.ticked else None)
+        self.rows = _Rows(ir.nodes, self.overflow if ir.counts_overflow else None)
         self._times = [(i, name) for i, (name, ty) in enumerate(ir.inputs) if ty.is_time]
         self._last = [-math.inf] * len(self._times)
         self._spacing = [(k, bar) for k, (i, _) in enumerate(self._times) for j, bar in tf_spacing(ir) if j == i]
@@ -2936,7 +2967,7 @@ class PyPanelStream:
         self.ir = ir
         self.program = program if program is not None else PyProgram(ir)
         self.overflow = _Overflow()  # as PyStream's
-        self._kov = self.overflow if ir.ticked else None  # what the kernels count into
+        self._kov = self.overflow if ir.counts_overflow else None  # what the kernels count into
         self.ticks = 0
         self._times = [(i, name) for i, (name, ty) in enumerate(ir.inputs) if ty.is_time]
         self._spacing = [(k, bar) for k, (i, _) in enumerate(self._times) for j, bar in tf_spacing(ir) if j == i]

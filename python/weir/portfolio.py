@@ -77,7 +77,8 @@ class Weights:
         more and never spends cash it doesn't have. ``None`` or ``0`` (the
         default): fractional units. In a series, NaN or 0 is fractional on
         that row; a value that isn't a positive decimal with at most 15
-        places (negative, infinite) gives that instrument no order there.
+        places (negative, infinite) gives that instrument no order there,
+        counted with the fixed-point overflows (the backtest warns).
     delist
         A ``Bool`` series: more delistings, where the derived ``_delist`` input
         (an instrument's last row in a backtest) is false. Where ``_delist`` is

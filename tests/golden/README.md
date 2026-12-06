@@ -55,7 +55,8 @@ delisting bars, each closed again at that bar's close. The planted bugs in
 
 `v9_portfolio_lots` and `v11_portfolio_ticks` are portfolios with lots and a
 minimum notional (design 0015, phase 3), each a `.panel-golden` (six
-instruments that list, delist with positions open and miss bars, a NaN open)
+instruments, three listing late, two delisting with positions open, gaps, a
+NaN open, a lot that gets finer)
 and a `.golden` (lane 0 alone, delisting on its last bar).
 `v9_portfolio_lots` is IR 9 (lots and `min_notional` are values IR 9 already
 carries): a long/short book with per-instrument lots of 0.01 to 5, NaN and
@@ -63,9 +64,10 @@ zero lots on some rows (fractional units), a minimum of 250, weights scaled to
 `max_gross` and borrow. `v11_portfolio_ticks` is IR 11, whose `portfolio`
 line has the tick's numerator and denominator: a cash account with no buffer
 on a 0.01 grid, one tick of slippage and a commission per order, a minimum of
-300, cash shortfalls whose scaled buys are rounded to lots and dropped below
-the minimum, and lots that round targets to zero. The planted bug "lots
-rounded to the nearest" (`engine/src/portfolio.rs`) must be caught by them.
+300, six cash shortfalls whose scaled buys are rounded to lots, one of them
+dropped below the minimum, and lots that round targets to zero. The planted
+bugs "lots rounded to the nearest" and "a scaled buy not checked against the
+minimum again" (`engine/src/portfolio.rs`) must be caught by them.
 `v11_future` became `v12_future` when IR 11 was added.
 
 `v1_` to `v6_` files are the node format of IR 1 to 6 (what

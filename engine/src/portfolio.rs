@@ -184,6 +184,9 @@ pub(crate) struct Portfolio {
     idx: Vec<usize>,
     /// Each lane's lot on this row (NaN when absent).
     lot: Vec<f64>,
+    /// The lane of the row's first overflow (a tick or a lot), for the batch
+    /// schedule's `(row, lane)` label; scratch, not state.
+    ov_lane: Option<usize>,
     // the account
     cash: f64,
     last_t: f64,
@@ -258,6 +261,7 @@ impl Portfolio {
             q_comm: Vec::new(),
             idx: Vec::new(),
             lot: Vec::new(),
+            ov_lane: None,
             cash: *capital,
             last_t: NAN,
             stopped: false,
@@ -274,6 +278,20 @@ impl Portfolio {
     #[inline]
     pub(crate) fn ticked(&self) -> bool {
         self.tick.is_some()
+    }
+
+    /// The lane of the first overflow since the last call, if any (and clears it).
+    #[inline]
+    pub(crate) fn take_overflow_lane(&mut self) -> Option<usize> {
+        self.ov_lane.take()
+    }
+
+    /// D8: lane `j`'s lot can't be applied (not a readable decimal, or more
+    /// than 2^53 lots), so it gets no order; counted with the overflows.
+    #[inline]
+    fn lot_failed(&mut self, j: usize, overflow: &mut Overflow, row: usize) {
+        overflow.record(row);
+        self.ov_lane.get_or_insert(j);
     }
 
     /// The number of lanes.
@@ -466,6 +484,9 @@ impl Portfolio {
             overflow: &mut Overflow, row: usize) {
         let side = if q > 0.0 { 1.0 } else { -1.0 };
         let px = fill_price(raw, side * self.adv, self.tick.is_some(), overflow, row);
+        if px.is_nan() {
+            self.ov_lane.get_or_insert(j); // a tick overflow (raw is never NaN here)
+        }
         let comm = if comm.is_nan() { self.comm_at(q, self.price_of(px)) } else { comm };
         self.cash = (self.cash - self.money(q, px)) - comm;
         self.units[j] += q;
@@ -537,10 +558,23 @@ impl Portfolio {
                 if k != 1.0 {
                     q *= k;
                     c *= k; // NaN stays NaN: 0014's commission on the scaled fill
-                    // D8: a scaled buy is rounded toward zero to its lot, and dropped below the minimum
-                    // notional at the close it was sized at (the lane's mark, before this row marks)
-                    q = lot_units(q, self.lot[j]);
-                    if q > 0.0 && self.min_notional > 0.0 && self.money(q, self.mark[j]).abs() < self.min_notional {
+                    // D8: the position after a scaled buy is rounded toward zero to the lane's lot, and the
+                    // buy is dropped below the minimum notional at the close it was sized at (the lane's
+                    // mark, before this row marks)
+                    let lot = self.lot[j];
+                    if !(lot.is_nan() || lot == 0.0) {
+                        // the position after the buy, rounded toward zero to the lot; the order is the difference
+                        q = if planted(Bug::ScaledOrderRounded) {
+                            lot_units(q, lot)
+                        } else {
+                            lot_units(self.units[j] + q, lot) - self.units[j]
+                        };
+                        if q.is_nan() {
+                            self.lot_failed(j, overflow, row);
+                        }
+                    }
+                    if q > 0.0 && self.min_notional > 0.0 && self.money(q, self.mark[j]).abs() < self.min_notional
+                        && !planted(Bug::ScaledBuyNotChecked) {
                         q = 0.0;
                     }
                 }
@@ -595,7 +629,8 @@ impl Portfolio {
 
     /// Step 5: set the orders (`q` and `q_comm`, or `pending`), write each
     /// lane's `target`, and return the turnover (NaN if no trade).
-    fn decide(&mut self, present: &[bool], args: &[f64], equity: f64, out: &mut [f64]) -> f64 {
+    fn decide(&mut self, present: &[bool], args: &[f64], equity: f64, out: &mut [f64], overflow: &mut Overflow,
+              row: usize) -> f64 {
         let n = self.n;
         let (o, c, w, dl) = (&args[OPEN * n..(OPEN + 1) * n], &args[CLOSE * n..(CLOSE + 1) * n],
                              &args[WEIGHT * n..(WEIGHT + 1) * n], &args[DELIST * n..(DELIST + 1) * n]);
@@ -694,6 +729,9 @@ impl Portfolio {
             // D8: the target rounded toward zero to the lot; an order below the minimum notional at
             // this close is dropped (the lane keeps its units)
             let mut d = lot_units((self.w[i] * v_after) / self.price_of(self.px[i]), self.lot[i]) - held;
+            if d.is_nan() {
+                self.lot_failed(i, overflow, row);
+            }
             if d.is_nan() || (d != 0.0 && self.min_notional > 0.0 && self.money(d, self.px[i]).abs() < self.min_notional) {
                 d = 0.0;
             }
@@ -859,7 +897,7 @@ pub(crate) fn portfolio_row(state: &mut Portfolio, present: &[bool], args: &[f64
         s.liquidate(present, args, out, overflow, row);
     } else if !s.stopped && s.rebalancing(present, &args[REBALANCE * n..(REBALANCE + 1) * n]) {
         rebalanced = 1.0;
-        turnover = s.decide(present, args, equity, out);
+        turnover = s.decide(present, args, equity, out, overflow, row);
         if s.at_close {
             s.fill_orders(FILL_REBALANCE, out, overflow, row);
         }

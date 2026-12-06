@@ -45,7 +45,7 @@ import weir  # noqa: E402
 from test_portfolio import (hand_panel, invariants, lane, lane_order_sum, random_panel,  # noqa: E402
                             row_schedule_mismatch, run_captured, same)
 from test_portfolio_live import (ENGINES, check_live, feed, first_universe, replay as replay_fractional,  # noqa: E402
-                                 sections, _Sum)
+                                 sections, snapshot_mismatch, _Sum)
 from weir import (Bool, Costs, Price, Ratio, Time, Volume, WeirWarning, Weights, cs_count, cs_rank,  # noqa: E402
                   cs_top, cs_zscore, engine_py, isnan, lag, portfolio, where)
 
@@ -125,8 +125,14 @@ def lot_panel(seed: int, ticked: bool) -> pd.DataFrame:
     df = random_panel(seed)
     rng = np.random.default_rng(seed + 101)
     insts = df.index.get_level_values(1)
+    times = df.index.get_level_values(0)
     per = {i: float(rng.choice(LOTS)) for i in insts.unique()}
-    df["lot"] = [per[i] for i in insts]
+    # some instruments' lots get finer from a random time on (a divisor, so positions stay whole lots);
+    # lots that get coarser are a hand case
+    cut = {i: times.unique()[int(rng.integers(0, times.nunique()))] for i in insts.unique()}
+    finer = {i: float(Fraction(repr(per[i])) / int(rng.choice([2, 5, 10]))) if rng.random() < 0.4 else per[i]
+             for i in insts.unique()}
+    df["lot"] = [finer[i] if t >= cut[i] else per[i] for t, i in zip(times, insts)]
     if ticked:
         df = weir.round_to_tick(df, {"open": 0.01, "close": 0.01})
     return df
@@ -301,6 +307,17 @@ class RustEqualsPython(unittest.TestCase):
                 b = quiet(pf.backtest, df, engine="rust")
                 self.assertTrue(same(a.bars.to_numpy(), b.bars.to_numpy()))
 
+    def test_cash_accounts_with_no_buffer(self):
+        """The cases whose buys are scaled for cash shortfalls, then rounded to lots."""
+        shortfalls = 0
+        for seed, pf, df in CASH_CASES:
+            with self.subTest(seed=seed, ticked=pf._ticked):
+                a = quiet(pf.backtest, df, engine="python")
+                b = quiet(pf.backtest, df, engine="rust")
+                self.assertTrue(same(a.bars.to_numpy(), b.bars.to_numpy()))
+                shortfalls += a.counts["shortfalls"]
+        self.assertGreater(shortfalls, 20)
+
     def test_one_instrument(self):
         for seed, pf, df in CASES[:16]:
             inst = df.index.get_level_values(1)[0]
@@ -352,8 +369,10 @@ def lot_hand(lot=None, **kw):
 
 
 def lot_rows(rows, lots) -> pd.DataFrame:
+    """``lots``: {instrument: lot}, or a function of (day, instrument) for lots that change."""
     df = hand_panel(rows)
-    df["lot"] = [lots[i] for i in df.index.get_level_values(1)]
+    lot_of = lots if callable(lots) else (lambda day, inst: lots[inst])
+    df["lot"] = [lot_of(r[0], r[1]) for r in rows]
     return df
 
 
@@ -410,6 +429,77 @@ class HandCases(unittest.TestCase):
         self.assertTrue(math.isnan(lane(res, "B", "fill_qty")[1]))  # 10 k = 9.09 units, 90.9 at 10: < 95
         self.assertGreater(10.0 * k * 10.0, 90.0)
         self.assertGreaterEqual(res.cash.iloc[-1], 0.0)
+
+    def test_a_scaled_buy_rounds_the_position_not_the_order(self):
+        """D8 rounds positions. A holds 33 (lots of 1); the lot becomes 2 and the
+        target 100, so the order is 67. At an opening gap to 11 the cash pays for
+        670/737 of it, 60.9 units: the position 93.9 rounds toward zero to 92
+        (a buy of 59), not 33 + 60 = 93, an odd number of lots of 2."""
+        rows = [(0, "A", 10.0, 10.0, 0.33, 1.0), (1, "A", 10.0, 10.0, 1.0, 1.0), (2, "A", 11.0, 11.0, 1.0, 0.0)]
+        df = lot_rows(rows, lambda day, inst: 1.0 if day == 0 else 2.0)
+        for engine in ENGINES:
+            res = quiet(lot_hand().backtest, df, engine=engine)
+            self.assertEqual(list(lane(res, "A", "units")), [0.0, 33.0, 92.0], engine)
+            self.assertEqual(lane(res, "A", "fill_qty")[2], 59.0)
+            self.assertEqual(res.counts["shortfalls"], 1)
+
+    def test_a_scaled_buy_takes_the_fill_rows_lot(self):
+        """Decided with lots of 1 (100 units), filled where the lot is 4: the cash
+        pays for 1000/1100 of it, 90.9 units, rounded to the fill row's lot: 88
+        (with the decision's lot it would be 90)."""
+        rows = [(0, "A", 10.0, 10.0, 1.0, 1.0), (1, "A", 11.0, 11.0, 1.0, 0.0)]
+        df = lot_rows(rows, lambda day, inst: 1.0 if day == 0 else 4.0)
+        for engine in ENGINES:
+            res = quiet(lot_hand().backtest, df, engine=engine)
+            self.assertEqual(lane(res, "A", "order")[0], 100.0)
+            self.assertEqual(lane(res, "A", "fill_qty")[1], 88.0, engine)
+
+    def test_a_lot_that_cant_be_applied_warns(self):
+        """A lot that isn't a decimal with at most 15 places gives no order, and
+        is counted with the fixed-point overflows: the backtest warns, on both
+        engines and in both schedules, with the row of the instrument."""
+        rows = [(0, "A", 10.0, 10.0, 0.5, 1.0), (0, "B", 10.0, 10.0, 0.5, 1.0),
+                (1, "A", 10.0, 10.0, 0.5, 0.0), (1, "B", 10.0, 10.0, 0.5, 0.0)]
+        df = lot_rows(rows, {"A": 1.0, "B": 0.1 + 0.2})
+        for engine in ENGINES:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                res = lot_hand().backtest(df, engine=engine)
+            msgs = [str(w.message) for w in caught if "overflow" in str(w.message)]
+            self.assertEqual(len(msgs), 1, engine)
+            self.assertIn("1 result(s) exceeded ±2^53 ticks or lots, or had a lot that isn't a positive decimal", msgs[0])
+            self.assertIn("first at row 1", msgs[0])  # B's row at day 0 in the long frame
+            self.assertEqual(lane(res, "B", "order")[0], 0.0)
+            self.assertEqual(lane(res, "A", "order")[0], 50.0)
+            live = lot_hand().live(universe=["A", "B"], engine=engine)
+            quiet(feed, live, sections(df))
+            self.assertEqual(live.overflowed, 1, engine)
+
+    def test_a_tick_overflow_is_counted_in_both_schedules(self):
+        """A pending buy whose fill-row open is (2^53 - 1) / 100 on a 0.01 grid
+        with 3 ticks of slippage overflows: NaN, and one overflow counted by the
+        backtest and by live, on both engines (the Rust panel backtest used to
+        drop it)."""
+        P = Price(tick=0.01)
+
+        @portfolio(capital=1000.0, cash_buffer=0.0, costs=Costs(slippage_ticks=3))
+        def big(open: P, close: P, w: Ratio, flag: Bool) -> Weights:
+            return Weights(w, rebalance=flag)
+
+        top = (2 ** 53 - 1) / 100
+        df = hand_panel([(0, "A", 10.0, 10.0, 0.5, 1.0), (0, "B", 10.0, 10.0, 0.5, 1.0),
+                         (1, "A", top, top, 0.5, 0.0), (1, "B", 10.0, 10.0, 0.5, 0.0)])
+        bars = {}
+        for engine in ENGINES:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                bars[engine] = big.backtest(df, engine=engine).bars.to_numpy()
+            msgs = [str(w.message) for w in caught if "overflow" in str(w.message)]
+            self.assertEqual(msgs, ["fixed-point overflow: 1 result(s) exceeded ±2^53 ticks (first at row 2)"], engine)
+            live = big.live(universe=["A", "B"], engine=engine)
+            quiet(feed, live, sections(df))
+            self.assertEqual(live.overflowed, 1, engine)
+        self.assertTrue(same(bars["python"], bars[ENGINES[-1]]))
 
     def test_ticked_money(self):
         """On a 0.01 grid with one tick of slippage: the fill is at the open plus
@@ -474,20 +564,24 @@ LIVE = dict(fills="tradingview", absent="hold")
 N_LIVE = int(os.environ.get("WEIR_LIVE_LOT_PORTFOLIOS", "16"))
 
 
-def live_lot_cases(seeds):
+def live_lot_cases(seeds, ticked=None):
+    """Live-eligible portfolios with lots (changing over time on some
+    instruments), half of them on a tick grid unless ``ticked`` says."""
     out = []
     for seed in seeds:
         cash = seed % 3 != 0  # most are cash accounts with no buffer: shortfalls scale buys, then lots round them
-        pf = lot_portfolio(seed, ticked=False, **LIVE, **(dict(long_only=True, max_gross=1.0, cash_buffer=0.0)
-                                                          if cash else {}))
-        out.append((seed, pf, lot_panel(seed, False)))
+        tk = bool(seed % 2) if ticked is None else ticked
+        pf = lot_portfolio(seed, ticked=tk, **LIVE, **(dict(long_only=True, max_gross=1.0, cash_buffer=0.0)
+                                                       if cash else {}))
+        out.append((seed, pf, lot_panel(seed, tk)))
     return out
 
 
 def replay(pf, step, prev, rows, lanes) -> dict:
     """§4.1 with D8, written again: the fractional matcher's sells and buys,
-    then every scaled buy rounded toward zero to its lot (the lot read from
-    its shortest decimal, 0002 D1, with §4.4's snap) and dropped below the
+    then the position after every scaled buy rounded toward zero to its lot
+    (the lot read from its shortest decimal, 0002 D1, with §4.4's snap; the
+    fill row's lot), the buy being the difference, and dropped below the
     minimum notional at the close it was sized at (the previous step's mark)."""
     c = pf.costs
     adv, rate, unit, per_order = c.slippage + c.half_spread, c.commission_pct / 100.0, c.commission_per_unit, \
@@ -526,8 +620,9 @@ def replay(pf, step, prev, rows, lanes) -> dict:
         if k != 1.0:
             q = q * k
             lot = {"input": rows[inst]["lot"], "const": pf._const_lot, "none": 0.0}[pf._lot_kind]
-            if lot and not math.isnan(lot):
-                q = snap_toward_zero(q, Fraction(repr(float(lot))))
+            if lot and not math.isnan(lot):  # the position after the buy, toward zero; the order is the difference
+                held = prev[inst]["units"]
+                q = snap_toward_zero(held + q, Fraction(repr(float(lot)))) - held
             if pf.min_notional > 0.0 and abs(q * prev[inst]["mark"]) < pf.min_notional:
                 q = 0.0
         if q > 0.0:
@@ -560,9 +655,16 @@ class Live(unittest.TestCase):
                     n += 1
         self.assertGreater(n, 100)
 
+    def test_snapshots_restore_on_each_engine(self):
+        """Saved at random steps and restored on the same engine and on the other:
+        every later step and the final state, bit for bit (lots, ticks)."""
+        pairs = [(e, e) for e in ENGINES] + ([("python", "rust"), ("rust", "python")] if HAS_RUST else [])
+        self.assertEqual(snapshot_mismatch(self.cases, pairs, splits=2), [])
+
     def test_a_naive_matcher_reproduces_the_expected_fills(self):
+        """Plain prices (the matcher doesn't do ticks), the "solve" basis."""
         checked = scaled = 0
-        for seed, pf, df in self.cases:
+        for seed, pf, df in live_lot_cases(range(2 * N_LIVE), ticked=False):
             if pf.cost_basis != "solve":
                 continue
             secs = sections(df)

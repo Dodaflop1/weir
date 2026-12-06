@@ -402,6 +402,65 @@ fn lots_cash_mismatch() -> Option<String> {
     })
 }
 
+/// A one-account hand program on `open`, `close`, `w`, `reb` and `lot`
+/// (no delisting, no clock), a cash account with no buffer and no costs, with
+/// minimum notional `min`, run as a batch over `lanes`, each a list of rows
+/// `[open, close, w, reb, lot]`; returns output `m` of lane `l` at row `r`.
+fn hand_lots(min: f64, lanes: &[&[[f64; 5]]]) -> impl Fn(usize, usize, usize) -> f64 {
+    let ins = [("open", "Price"), ("close", "Price"), ("w", "Ratio"), ("reb", "Bool"), ("lot", "Volume")];
+    let mut text = format!("weir-ir 9\n{}inputs 5\nlanes 1\nnodes 31\ninput 0 1 0.0\ninput 0 1 1.0\n\
+                            input 0 1 2.0\ninput 0 1 3.0\ninput 0 1 4.0\nconst 0 1 nan\n", decls(&ins, N_OUT));
+    text.push_str(&format!("portfolio 7 0 1 2 3 5 4 5 13 1000.0 0.0 0.0 0.0 0.0 0.0 1.0 1.0 0.0 0.0 {min:?} 0.0 0.0\n"));
+    for j in 1..N_OUT {
+        text.push_str(&format!("slot 1 6 1 {j}.0\n"));
+    }
+    let outs: Vec<String> = (0..N_OUT).map(|j| (6 + j).to_string()).collect();
+    text.push_str(&format!("outputs {N_OUT} {}\n", outs.join(" ")));
+    let p = Program::from_ir(&text).unwrap();
+    let (n, rows) = (lanes.len(), lanes[0].len());
+    let mut cols = vec![vec![0.0; n * rows]; 5];
+    for (l, lane) in lanes.iter().enumerate() {
+        for (r, v) in lane.iter().enumerate() {
+            for c in 0..5 {
+                cols[c][l * rows + r] = v[c];
+            }
+        }
+    }
+    let out = batch(&p, &Panel { lanes: n, rows, cols, presence: vec![true; n * rows] });
+    move |m, l, r| out[(m * n + l) * rows + r]
+}
+
+/// A shortfall's scaled buys (an opening gap from 10 to 11, so the cash pays
+/// for 1000/1100 of them): A's position is rounded to its lot of 1 (90 k =
+/// 81.8 -> 81), and B's buy, 10 k = 9.09 units, 90.9 at the close of 10, is
+/// below the minimum of 95 and dropped (Python's hand case).
+fn scaled_min_mismatch() -> Option<String> {
+    let o = hand_lots(95.0, &[&[[10.0, 10.0, 0.9, 1.0, 1.0], [11.0, 11.0, 0.9, 0.0, 1.0]],
+                              &[[10.0, 10.0, 0.1, 1.0, 0.0], [11.0, 11.0, 0.1, 0.0, 0.0]]]);
+    let (a, b) = (o(5, 0, 1), o(5, 1, 1)); // fill_qty
+    (a != 81.0 || !b.is_nan()).then(|| format!("fills A {a}, B {b}: want 81 and none"))
+}
+
+/// The position after a scaled buy is rounded, not the order: A holds 33
+/// (lots of 1), the lot becomes 2 and the target 100, the order 67; at an
+/// opening gap to 11, 67 k = 60.9, so the position 93.9 rounds to 92.
+fn scaled_position_mismatch() -> Option<String> {
+    let o = hand_lots(0.0, &[&[[10.0, 10.0, 0.33, 1.0, 1.0], [10.0, 10.0, 1.0, 1.0, 2.0], [11.0, 11.0, 1.0, 0.0, 2.0]]]);
+    let units = o(0, 0, 2);
+    (units != 92.0).then(|| format!("units {units}, want 92"))
+}
+
+#[test]
+fn planted_scaled_buys_not_checked_again_are_caught() {
+    assert_caught(Bug::ScaledBuyNotChecked, scaled_min_mismatch);
+    assert_caught(Bug::ScaledBuyNotChecked, check_goldens);
+}
+
+#[test]
+fn planted_scaled_orders_rounded_instead_of_positions_are_caught() {
+    assert_caught(Bug::ScaledOrderRounded, scaled_position_mismatch);
+}
+
 #[test]
 fn planted_lots_to_the_nearest_are_caught_by_the_cash_invariant() {
     assert_caught(Bug::LotsNearest, lots_cash_mismatch);
