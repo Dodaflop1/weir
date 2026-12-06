@@ -81,6 +81,18 @@ The same strategies at the audited speed: 15-minute bars of the 20 most-traded B
 
 ---
 
+## Why I built this
+
+I watched a video about the end of Moore's Law: new processors no longer get much faster from one generation to the next, so speed has to come from better software again. It set today's high-level languages against RollerCoaster Tycoon, a game written almost entirely in assembly, and it made me want to build a language that fixes a problem like that in a field I care about.
+
+That field is trading. For the past year I've been building automated strategies for fun, trying to find an edge, and none of them has made money. On Topstep, a prop firm, I ran strategies I'd written on Nasdaq-100 futures (NQ and the micro contract, MNQ), and none of them passed an evaluation: each one lost money until it hit the drawdown limit. My forex bots on OANDA did no better. Every time, the backtest said yes and live trading said no, and I wanted to know why.
+
+One of those forex bots won about 56% of its trades in its backtest and about 25% on a practice account. I assumed lookahead bias, but when I rebuilt its entry rule in Weir, the signal was clean: Weir's version matched it on all of the more than 100,000 hourly bars, and deleting later data changed none of the earlier signals. The gap was everything around the signal. The backtest tested a slightly different entry rule from the live bot, filled each trade at the close of the candle that signalled it, which live trading can't do, and ignored the spread. With realistic fills and the spread, over almost three years of hourly data on six currency pairs, its Sharpe ratio was −1.4. It never had an edge, and its backtest couldn't show me that.
+
+Being more careful in pandas doesn't stop that from happening again, and pandas is slow on live data. So Weir is the tool I wanted: one definition of a strategy, so the backtest and the live signal can't disagree; fills and costs modelled the way live trading sees them; lookahead that doesn't compile; and faster than pandas where it matters. That way someone without years of experience can trust what their backtest says. It was also a way to learn by building something real. The case studies above are what I found when I used it to re-test popular strategies honestly.
+
+---
+
 ## The problem
 
 Quant research usually happens in pandas and production happens in C++, Rust or Java. That split causes three well-known problems:
