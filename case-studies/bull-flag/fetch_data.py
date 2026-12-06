@@ -84,13 +84,15 @@ def keep_symbol(sym: str, exchange: str) -> bool:
     return not (len(sym) == 5 and exchange in ("NMS", "NGM", "NCM") and sym[-1] in "UWR")
 
 
-def universe(s: requests.Session) -> pd.DataFrame:
+def universe(s: requests.Session, fields=(), price=UNIVERSE_PRICE) -> pd.DataFrame:
+    """The screener's listings priced inside `price` today (`fields`: extra quote fields to keep, such as the
+    day's high for shadow.py)."""
     s.get("https://fc.yahoo.com", timeout=30)               # sets the cookie the crumb needs (answers 404)
     crumb = _get(s, f"{Q2}/v1/test/getcrumb").text.strip()
     query = {"operator": "AND", "operands": [
         {"operator": "eq", "operands": ["region", "us"]},
         {"operator": "or", "operands": [{"operator": "eq", "operands": ["exchange", e]} for e in EXCHANGES]},
-        {"operator": "btwn", "operands": ["intradayprice", *UNIVERSE_PRICE]}]}
+        {"operator": "btwn", "operands": ["intradayprice", *price]}]}
     rows, offset, total = [], 0, None
     while total is None or offset < total:
         body = {"size": 250, "offset": offset, "sortField": "ticker", "sortType": "ASC", "quoteType": "EQUITY",
@@ -108,7 +110,8 @@ def universe(s: requests.Session) -> pd.DataFrame:
             break
         for q in res["quotes"]:
             rows.append({k: q.get(k) for k in ("symbol", "exchange", "shortName", "regularMarketPrice", "marketCap",
-                                              "sharesOutstanding", "averageDailyVolume3Month", "typeDisp")})
+                                              "sharesOutstanding", "averageDailyVolume3Month", "typeDisp",
+                                              *fields)})
         offset += len(res["quotes"])
         time.sleep(PAUSE)
     u = pd.DataFrame(rows).drop_duplicates("symbol")

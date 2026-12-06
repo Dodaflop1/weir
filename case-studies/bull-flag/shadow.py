@@ -1,0 +1,872 @@
+"""Bull flag, phase 2: a daily shadow run of the frozen strategy, forward and out of sample.
+
+    python shadow.py                     # the latest completed NYSE session
+    python shadow.py --day 2026-12-04    # one session (Yahoo serves 1-minute bars for the last 30 days)
+    python shadow.py --report            # the ledger so far, against the pre-registered judgement
+
+No broker and no keys: after the close, the day's bars come from Yahoo Finance and go through Weir's **live**
+API bar by bar, as they would have arrived during the day. Each step is the study's own code, imported (not
+copied) from study.py and pattern.py:
+
+1. **The universe.** Every stock the causal filter could pass that day, as a documented superset (see
+   `Yahoo.quick_scan`): one pass of Yahoo's screener over every listing on Nasdaq, NYSE and NYSE American with a
+   common-stock symbol (fetch_data.keep_symbol), keeping those whose regular-session high reached QUICK_GAIN
+   (5%) over Yahoo's previous close, with a day's range touching $1-$25. The study's filter needs a close in
+   the entry window at least 10% over the previous close at $2-$20, so this keeps every stock that can pass it.
+   That is ~30 requests instead of the full scan's ~4,600. The screener only knows the latest session, so an
+   earlier day falls back to the full scan (`--full-scan`, about 45 minutes).
+2. **Bars.** 1-minute bars of the day and 5-minute bars of the previous ~5 weeks, pre-market included, per
+   candidate: the 5-minute bars give the previous close and the 10-session relative-volume baseline, exactly as
+   in the study (`Sessions`), and the splits Yahoo reports through today undo its split adjustment (`Splits`).
+3. **Stock-days.** `study.stock_days`: the candidates whose price and gain pass on some bar, each one sleeve.
+4. **Live.** Each headline variant (`HEADLINE`: the base pattern on 1-minute and on 5-minute bars, at COST) runs
+   through `strategy.live(universe=[...])`: one `update` per bar timestamp, with the stock-days present at it, and
+   `_delist` on each stock-day's last bar. The trades are assembled from the fills live reports.
+5. **Equality check.** The same bars through Weir's backtest must give the same broker state on every bar and the
+   same trades, bit for bit, twice: a backtest of the live log, and the study's own pipeline (`eligible_panel`
+   and `backtest` on the stacked clock). A difference is a Weir bug: the run stops with exit code 1, and nothing
+   is written.
+6. **Random-entry control** (study.py's, on the same day): CONTROL_RUNS runs of random entries on the day's
+   traded stock-days; each run's P&L and R are kept so that `--report` can put the shadow run against them.
+7. **Ledger** (append-only, under shadow/): ledger.csv (one row per trade), days.csv (one row per session),
+   control.csv (the control runs). Re-running a day replaces that day's rows and says so. The rules'
+   fingerprint (`fingerprint()`) is stored on every day; when it no longer matches, nothing is appended.
+
+Exit codes: 0 done (or not a session), 1 live != backtest (a Weir bug), 2 refused (the rules changed), 3 network
+or data failure, 4 a missing package.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import datetime as dt
+import hashlib
+import importlib.util
+import inspect
+import io
+import json
+import math
+import os
+import sys
+import time
+import tokenize
+
+import numpy as np
+import pandas as pd
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+for _p in (HERE, os.path.join(HERE, "..", "..", "python")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+
+def _study():
+    """study.py, loaded once under its own name (other case studies have a `study` module too), so the
+    tests and this file share its objects."""
+    mod = sys.modules.get("bull_flag_study")
+    if mod is None:
+        spec = importlib.util.spec_from_file_location("bull_flag_study", os.path.join(HERE, "study.py"))
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["bull_flag_study"] = mod
+        spec.loader.exec_module(mod)
+    return mod
+
+
+S = _study()
+P = S.P
+from weir.research import stats  # noqa: E402
+
+LEDGER_DIR = os.path.join(HERE, "shadow")
+TZ = S.TZ
+
+# --- the frozen strategy (pre-registered: README, "Phase 2") -------------------------------------------------
+HEADLINE = {"1m pattern": ("1m", "pattern"), "5m pattern": ("5m", "pattern")}   # variant: (timeframe, study variant)
+COST = "1c/share"            # study.COSTS: 1 cent a share per side; R and P&L are net of it
+CONTROL_RUNS = 300           # random-entry runs per variant and day
+STOP_SESSIONS = 60           # stopping rule: a variant stops at STOP_SESSIONS sessions or STOP_SETUPS setups,
+STOP_SETUPS = 100            # whichever comes first
+CONTROL_PCT = 97.5           # the judgement: beat this share of random runs (95% split over the two variants)
+COUNT_FROM = None            # the first session that counts: set (as "YYYY-MM-DD") when the owner approves the
+                             # pre-registration; until then the ledger fills, and the report marks it as not counted
+QUICK_GAIN = 0.05            # universe: regular-session high at least 5% over Yahoo's previous close ...
+QUICK_PRICE = (1.0, 25.0)    # ... and the day's range touching $1-$25 (the filter: a close 10% up at $2-$20)
+HISTORY_DAYS = 35            # calendar days of 5-minute bars before the day (>= RVOL_DAYS + 1 sessions)
+EMPTY_MAX = 0.25             # more candidates than this without bars: a network failure, not a quiet market
+BOOT = 10_000
+
+LEDGER_COLS = ["date", "variant", "symbol", "entry_time", "exit_time", "entry_price", "exit_price", "qty", "stop",
+               "target", "reason", "R", "pnl", "R_gross", "pnl_gross"]
+DAY_COLS = ["date", "scan", "symbols_scanned", "candidates", "stock_days_1m", "eligible_1m", "stock_days_5m",
+            "eligible_5m", "setups_1m pattern", "trades_1m pattern", "pnl_1m pattern", "setups_5m pattern",
+            "trades_5m pattern", "pnl_5m pattern", "live_equals_backtest", "control_runs", "fingerprint", "run_utc"]
+CONTROL_COLS = ["date", "variant", "run", "pnl", "sum_R", "n_R"]
+
+
+class FetchError(RuntimeError):
+    """The network or the data source failed: exit code 3."""
+
+
+class Refused(RuntimeError):
+    """The rules changed since the ledger began: exit code 2."""
+
+
+class ParityError(RuntimeError):
+    """Live and backtest disagree on the same bars: a Weir bug, exit code 1."""
+
+
+# =============================================================================
+# The rules' fingerprint
+# =============================================================================
+RULE_FUNCS = (P._f, P.pole_state, P.doji_or_star, P.bull_flag, P.high_of_day_before,
+              S.stock_filter, S._orders, S.make_strategy)
+PATTERN_PARAMS = ("POLE_MIN", "HUGE_BODY", "AVG_BODY_BARS", "FLAG_MIN", "FLAG_MAX", "FLAG_MIN_RED", "RETRACE_MAX",
+                  "EMA_LEN", "DOJI_BODY", "STAR_WICK")
+STUDY_PARAMS = ("PRICE_MIN", "PRICE_MAX", "GAIN_MIN", "RVOL_MIN", "RVOL_DAYS", "OPEN", "CLOSE", "DAY_START",
+                "ENTRY_FROM", "ENTRY_UNTIL", "SLEEVE", "STACK_DATE")
+
+
+def _code(fn) -> str:
+    """A function's source as tokens, without comments or blank lines: an edit to a comment keeps the
+    fingerprint, any change to the code (docstrings included) changes it."""
+    src = inspect.getsource(fn)
+    out = []
+    for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+        if tok.type in (tokenize.COMMENT, tokenize.NL):
+            continue
+        out.append({tokenize.INDENT: "<in>", tokenize.DEDENT: "<de>", tokenize.NEWLINE: "<nl>"}.get(tok.type,
+                                                                                                    tok.string))
+    return " ".join(out)
+
+
+def parameters() -> dict:
+    """Every number the frozen strategy reads, and the headline variants with their settings."""
+    return {"pattern": {k: getattr(P, k) for k in PATTERN_PARAMS},
+            "study": {k: getattr(S, k) for k in STUDY_PARAMS},
+            "timeframes": dict(S.TIMEFRAMES),
+            "variants": {v: {"timeframe": tf, "study_variant": sv, "filters": list(S.VARIANTS[sv])}
+                         for v, (tf, sv) in HEADLINE.items()},
+            "cost": {"label": COST, **dataclasses.asdict(S.COSTS[COST])}}
+
+
+def fingerprint() -> str:
+    """sha256 over the rule functions' code (pattern.py's rules and study.py's filter and strategy) and
+    `parameters()`; its first 16 hex digits."""
+    h = hashlib.sha256()
+    for fn in RULE_FUNCS:
+        h.update(f"{fn.__module__.split('_')[-1]}.{fn.__qualname__}\n{_code(fn)}\n".encode())
+    h.update(json.dumps(parameters(), sort_keys=True).encode())
+    return h.hexdigest()[:16]
+
+
+# =============================================================================
+# Sessions (Weir's exchange calendar)
+# =============================================================================
+_XNYS = None
+
+
+def calendar():
+    global _XNYS
+    if _XNYS is None:
+        from weir import Calendar
+        _XNYS = Calendar.exchange("XNYS")
+    return _XNYS
+
+
+def _sessions(d0: dt.date, d1: dt.date) -> list:
+    """[(date, open UTC, close UTC)] of the NYSE sessions in [d0, d1]."""
+    out = []
+    for o, c, _, _, d in calendar().sessions(d0, d1):
+        out.append((dt.date(1970, 1, 1) + dt.timedelta(days=d), pd.Timestamp(o, unit="us", tz="UTC"),
+                    pd.Timestamp(c, unit="us", tz="UTC")))
+    return out
+
+
+def session(day: dt.date):
+    """(open, close) in UTC, or None when NYSE is closed that day (a weekend or a holiday)."""
+    s = _sessions(day, day)
+    return (s[0][1], s[0][2]) if s else None
+
+
+def latest_session(now: pd.Timestamp) -> dt.date:
+    """The latest NYSE session that has closed by `now`."""
+    today = now.tz_convert(TZ).date()
+    done = [d for d, _, c in _sessions(today - dt.timedelta(days=14), today) if c <= now]
+    return done[-1]
+
+
+# =============================================================================
+# The day's data
+# =============================================================================
+@dataclasses.dataclass
+class DayData:
+    """One session's input. `b1`: 1-minute bars of the day; `b5`: 5-minute bars of the day and the sessions
+    before it (for the previous close and the relative-volume baseline). Both are Yahoo-like long frames indexed
+    by (timestamp UTC, symbol), prices adjusted for later splits and volumes raw, as Yahoo serves them. `splits`:
+    (symbol, date, ratio) through today. `scanned`: stocks the universe step looked at; `candidates`: stocks
+    whose bars were fetched; `scan`: how the universe was found."""
+    day: dt.date
+    b1: pd.DataFrame
+    b5: pd.DataFrame
+    splits: pd.DataFrame
+    scanned: int
+    candidates: int
+    scan: str
+
+
+def _empty_bars() -> pd.DataFrame:
+    idx = pd.MultiIndex.from_arrays([pd.DatetimeIndex([], tz="UTC"), pd.Index([], dtype=object)],
+                                    names=["timestamp", "symbol"])
+    return pd.DataFrame({c: pd.Series(dtype=float) for c in ("open", "high", "low", "close", "volume")}, index=idx)
+
+
+def _long(frames: dict) -> pd.DataFrame:
+    parts = [pd.DataFrame(df).assign(symbol=sym).set_index("symbol", append=True) for sym, df in frames.items()
+             if len(df)]
+    if not parts:
+        return _empty_bars()
+    out = pd.concat(parts).sort_index()
+    out.attrs = {}
+    return out
+
+
+class Yahoo:
+    """The day's data from Yahoo Finance (no account, no key): fetch_data.py's requests."""
+
+    QUICK_FIELDS = ("regularMarketDayHigh", "regularMarketDayLow", "regularMarketPreviousClose", "regularMarketTime")
+
+    def __init__(self, full_scan: bool = False, now: pd.Timestamp | None = None, say=print):
+        import fetch_data as F
+        self.F, self.full, self.say = F, full_scan, say
+        self.now = now if now is not None else pd.Timestamp.now(tz="UTC")
+        self.s = F.session()
+
+    def __call__(self, day: dt.date) -> DayData:
+        import requests
+        try:
+            return self._fetch(day)
+        except (requests.RequestException, RuntimeError, KeyError, ValueError, TypeError) as e:
+            raise FetchError(f"{type(e).__name__}: {e}") from e
+
+    def _fetch(self, day):
+        F = self.F
+        if self.now - pd.Timestamp(day, tz=TZ) > pd.Timedelta(days=29):
+            raise FetchError(f"{day} is more than 29 days ago: Yahoo serves 1-minute bars for the last 30 days only")
+        picked = None if self.full else self.quick_scan(day)
+        if picked is None:
+            syms, scanned, how = self.full_scan(day)
+        else:
+            syms, scanned, how = picked
+        b5, b1, splits, empty = {}, {}, [], []
+        t0 = time.time()
+        for i, sym in enumerate(syms):
+            df5, sp = self.bars_5m(sym, day)
+            df1, sp1 = self.bars_1m(sym, day)
+            splits += sp + sp1
+            if not len(df5) or not len(df1):
+                empty.append(sym)
+            b5[sym], b1[sym] = df5, df1
+            if i % 50 == 49:
+                self.say(f"   bars: {i + 1}/{len(syms)} ({time.time() - t0:.0f} s)")
+        if len(syms) >= 4 and len(empty) > EMPTY_MAX * len(syms):
+            raise FetchError(f"{len(empty)} of {len(syms)} candidates came back without bars (e.g. "
+                             f"{', '.join(empty[:5])}): Yahoo refused or the network failed")
+        sp = pd.DataFrame(splits, columns=["symbol", "date", "ratio"]).drop_duplicates()
+        return DayData(day, _long(b1), _long(b5), sp, scanned, len(syms), how)
+
+    # --- the universe ----------------------------------------------------------------------------------
+    def quick_scan(self, day):
+        """One screener pass over every listing (no price band: a stock that traded at $2-$20 can close
+        anywhere), keeping common stocks whose regular-session high reached QUICK_GAIN over Yahoo's previous
+        close with the day's range touching QUICK_PRICE. None when the screener's quotes are not for `day`
+        (it only knows the latest session)."""
+        F = self.F
+        u = F.universe(self.s, self.QUICK_FIELDS, price=(0.0001, 1e7))
+        t = pd.to_datetime(u["regularMarketTime"], unit="s", utc=True).dt.tz_convert(TZ).dt.date
+        on_day = (t == day).to_numpy()
+        if on_day.mean() < 0.5:
+            self.say(f"   the screener's quotes are for {t.mode().iloc[0]}, not {day}: full scan instead")
+            return None
+        hi, lo, pc = (u[c].astype(float).to_numpy() for c in ("regularMarketDayHigh", "regularMarketDayLow",
+                                                               "regularMarketPreviousClose"))
+        with np.errstate(invalid="ignore"):
+            pick = on_day & (hi >= (1 + QUICK_GAIN) * pc) & (hi >= QUICK_PRICE[0]) & (lo <= QUICK_PRICE[1])
+        syms = sorted(u["symbol"][pick])
+        self.say(f"   universe: {len(u):,} common stocks listed; {len(syms)} with a high {QUICK_GAIN:.0%} over the "
+                 f"previous close and a range touching ${QUICK_PRICE[0]:.0f}-${QUICK_PRICE[1]:.0f}")
+        return syms, int(len(u)), "screener"
+
+    def full_scan(self, day):
+        """fetch_data.py's universe (today's listings at $0.50-$50) and every stock's 5-minute bars: the
+        candidates are the stocks with a regular 5-minute bar in the entry window whose high, in the prices
+        that traded, reached 10% over the previous close inside $1-$25."""
+        F = self.F
+        u = F.universe(self.s)
+        self.say(f"   full scan: 5-minute bars of {len(u):,} stocks (about {len(u) * 0.6 / 60:.0f} minutes)")
+        out, t0 = [], time.time()
+        for i, sym in enumerate(u["symbol"]):
+            df5, sp = self.bars_5m(sym, day)
+            if len(df5) and self._could_pass(sym, df5, sp, day):
+                out.append(sym)
+            if i % 500 == 499:
+                self.say(f"   full scan: {i + 1}/{len(u)} ({(time.time() - t0) / 60:.0f} min), {len(out)} candidates")
+            time.sleep(F.PAUSE)
+        return out, int(len(u)), "full scan"
+
+    @staticmethod
+    def _could_pass(sym, df5, sp, day) -> bool:
+        splits = S.Splits(pd.DataFrame(sp, columns=["symbol", "date", "ratio"]))
+        ses = S.Sessions(df5.assign(symbol=sym).set_index("symbol", append=True), splits)
+        pc = ses.prev_close(sym, day)
+        if not np.isfinite(pc):
+            return False
+        t, mod, d = S.ny(df5.index)
+        f = splits.factor(sym, day)
+        w = (d == day) & (mod >= S.ENTRY_FROM) & (mod < S.ENTRY_UNTIL)
+        hi, lo = df5["high"].to_numpy()[w] * f, df5["low"].to_numpy()[w] * f
+        return bool(np.any((hi >= (1 + S.GAIN_MIN) * pc) & (hi >= QUICK_PRICE[0]) & (lo <= QUICK_PRICE[1])))
+
+    # --- bars --------------------------------------------------------------------------------------------
+    def bars_5m(self, sym, day):
+        """5-minute bars from HISTORY_DAYS before `day` until now (Yahoo keeps 60 days), and the splits through now."""
+        start = max(pd.Timestamp(day, tz=TZ) - pd.Timedelta(days=HISTORY_DAYS), self.now - pd.Timedelta(days=59))
+        return self.F.chart(self.s, sym, "5m", period1=int(start.timestamp()), period2=int(self.now.timestamp()))
+
+    def bars_1m(self, sym, day):
+        d0 = pd.Timestamp(day, tz=TZ)
+        return self.F.chart(self.s, sym, "1m", period1=int((d0 + pd.Timedelta(hours=4)).timestamp()),
+                            period2=int((d0 + pd.Timedelta(hours=20)).timestamp()))
+
+
+class Cached:
+    """The study's cached download (data/, from fetch_data.py) as a fetcher: replays a past day without the
+    network. The day's candidates are the stocks with a candidate stock-day on it, on either timeframe."""
+
+    def __init__(self, data_dir: str = S.DATA):
+        self.b5 = pd.read_pickle(os.path.join(data_dir, "bars_5m.pkl"))
+        self.b1 = pd.read_pickle(os.path.join(data_dir, "bars_1m.pkl"))
+        sp = os.path.join(data_dir, "splits.csv")
+        self.splits = pd.read_csv(sp) if os.path.exists(sp) else pd.DataFrame(columns=["symbol", "date", "ratio"])
+        self.d5 = S.ny(self.b5.index.get_level_values(0))[2]
+        self.d1 = S.ny(self.b1.index.get_level_values(0))[2]
+        self._ses = S.Sessions(self.b5, S.Splits(self.splits))
+        self._cands = {}
+
+    def days(self, tf: str) -> list:
+        """The days the study trades on this timeframe."""
+        if tf == "5m":
+            return sorted(set(self.d5))[S.RVOL_DAYS:]
+        return sorted(set(self.d1))[1:]          # the first 1-minute day is cut short by Yahoo's 30-day limit
+
+    def candidates(self, day) -> list:
+        out = set()
+        for b, d, m in ((self.b5, self.d5, 5), (self.b1, self.d1, 1)):
+            part = b[d == day]
+            if len(part):
+                c = S.stock_days(part, m, self._ses, first_day=day)
+                out |= {i.split(" ")[0] for i in c.index.get_level_values("instrument").unique()}
+        return sorted(out)
+
+    def __call__(self, day: dt.date) -> DayData:
+        syms = self.candidates(day)
+        s5 = self.b5.index.get_level_values("symbol").isin(syms)
+        s1 = self.b1.index.get_level_values("symbol").isin(syms) & (self.d1 == day)
+        sp = self.splits[self.splits["symbol"].isin(syms)] if len(self.splits) else self.splits
+        return DayData(day, self.b1[s1], self.b5[s5 & (self.d5 <= day)], sp,
+                       int(self.b5.index.get_level_values("symbol").nunique()), len(syms), "cache")
+
+
+# =============================================================================
+# One day through the live API
+# =============================================================================
+def stock_days(data: DayData) -> dict:
+    """{timeframe: the day's candidate stock-days}, from study.stock_days (stacked clock, traded prices)."""
+    splits = S.Splits(data.splits if len(data.splits) else None)
+    ses = S.Sessions(data.b5, splits)
+    out = {}
+    for tf, minutes in S.TIMEFRAMES.items():
+        bars = data.b1 if tf == "1m" else data.b5
+        if len(bars):
+            bars = bars[S.ny(bars.index.get_level_values(0))[2] == data.day]
+        out[tf] = S.stock_days(bars, minutes, ses, first_day=data.day) if len(bars) else S.stock_days(
+            _empty_bars(), minutes, ses)
+    return out
+
+
+def real_clock(cands: pd.DataFrame) -> pd.DataFrame:
+    """The stock-days on their real timestamps (live sees the day as it happened), with `_delist` on each
+    stock-day's last bar: the inputs a live process sends."""
+    f = cands[S.INPUTS].copy()
+    f["_delist"] = S.delist_flags(cands)
+    f.index = pd.MultiIndex.from_arrays([pd.DatetimeIndex(cands["real_time"]).tz_convert("UTC"),
+                                         cands.index.get_level_values("instrument")], names=["timestamp", "instrument"])
+    return f.sort_index()
+
+
+@dataclasses.dataclass
+class LiveRun:
+    strategy: object
+    log: pd.DataFrame
+    values: pd.DataFrame       # the broker's columns per (timestamp, instrument), as live returned them
+    equity: pd.Series          # the account after each cross-section
+    trades: pd.DataFrame       # assembled from the fills live reported
+    open: dict                 # trades still open at the end (none: every stock-day closes at its last bar)
+
+
+TRADE_COLS = ["instrument", "entry_time", "exit_time", "qty", "entry_price", "exit_price", "pnl", "reason", "stop",
+              "target"]
+
+
+def live_run(frame: pd.DataFrame, variant: str, costs: str = COST) -> LiveRun:
+    """The study's strategy, `strategy.live(universe=...)`, one `update` per timestamp: each bar as it closes."""
+    insts = sorted(set(frame.index.get_level_values("instrument")))
+    strat = S.make_strategy(max(1, len(insts)), variant, costs)
+    live = strat.live(universe=insts)
+    cols = list(frame.columns)
+    arr = frame.to_numpy()
+    ts = frame.index.get_level_values(0)
+    names = frame.index.get_level_values(1)
+    cuts = np.flatnonzero(np.r_[True, ts[1:] != ts[:-1], True])
+    rec_idx, rec_vals, eq_t, eq_v = [], [], [], []
+    trades, open_ = [], {}
+    broker = None
+    for a, b in zip(cuts[:-1], cuts[1:]):
+        t = ts[a]
+        step = live.update(t, {names[i]: dict(zip(cols, arr[i])) for i in range(a, b)})
+        eq_t.append(t)
+        eq_v.append(step.equity)
+        for inst, st in step.steps.items():
+            v = st.values
+            if broker is None:
+                broker = list(v)
+            rec_idx.append((t, inst))
+            rec_vals.append([v[c] for c in broker])
+            for fill in st.expected_fills:
+                if fill["kind"] == "entry":
+                    open_[inst] = {"instrument": inst, "entry_time": t, "qty": fill["qty"],
+                                   "entry_price": fill["price"], "stop": v["stop"], "target": v["target"]}
+                elif inst in open_:
+                    tr = open_.pop(inst)
+                    tr.update(exit_time=t, exit_price=fill["price"], pnl=fill["pnl"], reason=fill["kind"])
+                    trades.append(tr)
+    idx = pd.MultiIndex.from_tuples(rec_idx, names=["timestamp", "instrument"]) if rec_idx else None
+    values = pd.DataFrame(rec_vals, columns=broker, index=idx) if rec_idx else pd.DataFrame()
+    tr = pd.DataFrame(trades, columns=TRADE_COLS)
+    return LiveRun(strat, live.log, values, pd.Series(eq_v, index=pd.Index(eq_t), dtype=float), tr, open_)
+
+
+def _bits(a, b) -> bool:
+    a, b = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
+    return a.shape == b.shape and np.array_equal(a.view(np.int64), b.view(np.int64))
+
+
+def _same_trades(a: pd.DataFrame, b: pd.DataFrame) -> list:
+    """Columns where two trade tables differ (floats bit for bit)."""
+    if len(a) != len(b):
+        return [f"{len(a)} trades against {len(b)}"]
+    key = ["instrument", "entry_time"]
+    a, b = a.sort_values(key).reset_index(drop=True), b.sort_values(key).reset_index(drop=True)
+    bad = []
+    for c in ("instrument", "entry_time", "exit_time", "reason"):
+        if list(a[c]) != list(b[c]):
+            bad.append(c)
+    for c in ("qty", "entry_price", "exit_price", "pnl", "stop"):
+        if not _bits(np.abs(a[c].to_numpy(dtype=float)) if c == "qty" else a[c],
+                     np.abs(b[c].to_numpy(dtype=float)) if c == "qty" else b[c]):
+            bad.append(c)
+    return bad
+
+
+def check_backtest_of_log(run: LiveRun) -> list:
+    """Weir's backtest of exactly what live received: the broker's columns on every bar, the account after every
+    timestamp and the trades, bit for bit. Returns what differs (empty: equal)."""
+    if not len(run.log):
+        return []
+    bt = run.strategy.backtest(run.log)
+    bad = []
+    if not bt.bars.index.equals(run.values.index):
+        return ["the rows"]
+    for c in run.values.columns:
+        if not _bits(bt.bars[c], run.values[c]):
+            bad.append(f"column {c}")
+    if not _bits(bt.equity.to_numpy(), run.equity.to_numpy()):
+        bad.append("account equity")
+    t = bt.trades.copy()
+    if len(t):
+        t["stop"] = bt.bars["stop"].reindex(pd.MultiIndex.from_arrays([t["entry_time"], t["instrument"]])).to_numpy()
+    else:
+        t["stop"] = pd.Series(dtype=float)
+    bad += [f"trades: {c}" for c in _same_trades(run.trades, t)]
+    return bad
+
+
+def study_backtest(cands: pd.DataFrame, variant: str, costs: str = COST) -> dict:
+    """The study's own pipeline on the day's stock-days: eligible_panel, the setups, backtest on the stacked
+    clock, trade_table; trade times put back on the real clock."""
+    long, scan = S.eligible_panel(cands) if len(cands) else (cands, None)
+    if not len(long):
+        return {"long": long, "res": None, "setups": 0, "trades": pd.DataFrame(columns=TRADE_COLS + ["R", "R_gross"]),
+                "eligible": np.zeros(0, dtype=bool)}
+    sc = S.make_scanner(variant).backtest(long[S.INPUTS])
+    res = S.backtest(long, variant, costs)
+    tr = S.trade_table(res, long)
+    real = long["real_time"]
+    if len(tr):
+        for c in ("entry_time", "exit_time"):
+            tr[c] = real.reindex(pd.MultiIndex.from_arrays([tr[c], tr["instrument"]])).to_numpy()
+            tr[c] = pd.DatetimeIndex(tr[c]).tz_convert("UTC")
+    return {"long": long, "res": res, "setups": int(sc["setup"].fillna(0).sum()), "trades": tr,
+            "eligible": sc["eligible"].fillna(0).to_numpy().astype(bool)}
+
+
+def control(study: dict, variant: str, day: dt.date, runs: int, costs: str = COST) -> list:
+    """study.py's random-entry control on this day: each run puts as many entries as the day really had on each
+    traded stock-day, at random eligible bars of it, with stops at the day's real trades' distances. Returns
+    [(run, P&L, sum of R, trades with an R)]."""
+    long, res = study["long"], study["res"]
+    plan = S.control_plan(res, study["eligible"]) if res is not None else []
+    dists = S.stop_distances(study["trades"], long) if plan else np.zeros(0)
+    dists = dists[np.isfinite(dists) & (dists > 0)]
+    if not plan or not len(dists):
+        return [(k, 0.0, 0.0, 0) for k in range(runs)]
+    vi = list(HEADLINE).index(variant)
+    out = []
+    for k in range(runs):
+        rng = np.random.default_rng([S.SEED, day.toordinal(), vi, k])
+        entry, ctl = S.control_entries(plan, dists, len(long), rng)
+        r = S.backtest(long, HEADLINE[variant][1], costs, entries=entry, ctl_stop=ctl)
+        pnl = float((r.bars["equity"].groupby(level="instrument").last() - S.SLEEVE).sum())
+        tr = S.trade_table(r, long)
+        R = tr["R"].to_numpy(dtype=float) if len(tr) else np.zeros(0)
+        out.append((k, pnl, float(np.nansum(R)), int(np.isfinite(R).sum())))
+    return out
+
+
+def ledger_rows(day: dt.date, variant: str, run: LiveRun) -> pd.DataFrame:
+    t = run.trades
+    if not len(t):
+        return pd.DataFrame(columns=LEDGER_COLS)
+    qty = t["qty"].abs().to_numpy(dtype=float)
+    risk = (t["entry_price"].to_numpy(dtype=float) - t["stop"].to_numpy(dtype=float)) * qty
+    gross = (t["exit_price"].to_numpy(dtype=float) - t["entry_price"].to_numpy(dtype=float)) * qty
+    hm = lambda x: [pd.Timestamp(v).tz_convert(TZ).strftime("%H:%M") for v in x]  # noqa: E731
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return pd.DataFrame({
+            "date": str(day), "variant": variant, "symbol": [i.split(" ")[0] for i in t["instrument"]],
+            "entry_time": hm(t["entry_time"]), "exit_time": hm(t["exit_time"]),
+            "entry_price": t["entry_price"].to_numpy(dtype=float), "exit_price": t["exit_price"].to_numpy(dtype=float),
+            "qty": qty, "stop": t["stop"].to_numpy(dtype=float), "target": t["target"].to_numpy(dtype=float),
+            "reason": t["reason"].to_numpy(), "R": np.where(risk > 0, t["pnl"].to_numpy(dtype=float) / risk, np.nan),
+            "pnl": t["pnl"].to_numpy(dtype=float), "R_gross": np.where(risk > 0, gross / risk, np.nan),
+            "pnl_gross": gross})[LEDGER_COLS]
+
+
+# =============================================================================
+# The ledger
+# =============================================================================
+def _show(d: str) -> str:
+    r = os.path.relpath(d, HERE)
+    return d if r.startswith("..") else r
+
+
+def _paths(d: str) -> dict:
+    return {k: os.path.join(d, f"{k}.csv") for k in ("ledger", "days", "control")}
+
+
+def _read(path, cols) -> pd.DataFrame:
+    if os.path.exists(path):
+        return pd.read_csv(path, dtype={"date": str}, float_precision="round_trip")   # every digit back
+    return pd.DataFrame(columns=cols)
+
+
+def check_fingerprint(ledger_dir: str, fp: str) -> None:
+    days = _read(_paths(ledger_dir)["days"], DAY_COLS)
+    have = sorted(set(days["fingerprint"].astype(str))) if len(days) else []
+    if have and have != [fp]:
+        raise Refused(f"the rules' fingerprint is {fp}, but the ledger was written under {', '.join(have)}: "
+                      "pattern.py's rules, study.py's filter and strategy, or the variants' parameters changed. The "
+                      "shadow run tests the frozen strategy, so nothing is appended. Restore the rules, or start a "
+                      "new ledger (and a new pre-registration) in another directory.")
+
+
+def write_day(ledger_dir: str, day: dt.date, trades: pd.DataFrame, day_row: dict, ctl: pd.DataFrame, say) -> None:
+    """Append the day's rows; a day already in the ledger has its rows replaced (and that is said)."""
+    os.makedirs(ledger_dir, exist_ok=True)
+    p = _paths(ledger_dir)
+    replaced = {}
+    for key, new, cols in (("ledger", trades, LEDGER_COLS), ("days", pd.DataFrame([day_row])[DAY_COLS], DAY_COLS),
+                           ("control", ctl, CONTROL_COLS)):
+        old = _read(p[key], cols)
+        mine = old["date"].astype(str) == str(day)
+        if mine.any():
+            replaced[key] = int(mine.sum())
+        keep = old[~mine]
+        out = pd.concat([x for x in (keep, new) if len(x)], ignore_index=True) if len(keep) or len(new) else new
+        out = out.reindex(columns=cols)
+        out = out.sort_values("date", kind="stable") if len(out) else out
+        tmp = p[key] + ".tmp"
+        out.to_csv(tmp, index=False)
+        os.replace(tmp, p[key])
+    if replaced:
+        say(f"   {day} was already in the ledger: replaced its rows (" + ", ".join(
+            f"{k}.csv {n}" for k, n in replaced.items()) + ")")
+
+
+# =============================================================================
+# A day
+# =============================================================================
+def run_day(day: dt.date | None, fetcher, ledger_dir: str = LEDGER_DIR, *, now: pd.Timestamp | None = None,
+            control_runs: int = CONTROL_RUNS, say=print) -> int:
+    """One session through the live API into the ledger. Returns the exit code."""
+    now = now if now is not None else pd.Timestamp.now(tz="UTC")
+    if day is None:
+        day = latest_session(now)
+    sess = session(day)
+    if sess is None:
+        say(f"{day}: not a session (NYSE is closed); nothing to do")
+        return 0
+    if sess[1] > now:
+        say(f"{day}: the session hasn't closed yet (it closes at {sess[1].tz_convert(TZ):%H:%M} New York)")
+        return 3
+    fp = fingerprint()
+    try:
+        check_fingerprint(ledger_dir, fp)
+    except Refused as e:
+        say(f"REFUSED: {e}")
+        return 2
+    say(f"BULL FLAG SHADOW RUN, {day} (rules fingerprint {fp})")
+    t0 = time.time()
+    try:
+        data = fetcher(day)
+    except FetchError as e:
+        say(f"NETWORK/DATA FAILURE: {e}")
+        return 3
+    say(f"   data: {data.scan}, {data.scanned:,} stocks scanned, {data.candidates} candidates fetched "
+        f"[{time.time() - t0:.0f} s]")
+    cands = stock_days(data)
+    row = {"date": str(day), "scan": data.scan, "symbols_scanned": data.scanned, "candidates": data.candidates,
+           "fingerprint": fp, "run_utc": now.strftime("%Y-%m-%dT%H:%MZ"), "control_runs": control_runs}
+    trades, ctl_rows, problems, summary = [], [], [], []
+    for variant, (tf, sv) in HEADLINE.items():
+        c = cands[tf]
+        n_cand = c.index.get_level_values("instrument").nunique()
+        run = live_run(real_clock(c), sv) if n_cand else None
+        st = study_backtest(c, sv)
+        n_el = st["long"].index.get_level_values("instrument").nunique() if len(st["long"]) else 0
+        row[f"stock_days_{tf}"], row[f"eligible_{tf}"] = n_cand, n_el
+        if run is not None:
+            if run.open:
+                problems.append(f"{variant}: {len(run.open)} trades still open after the last bar")
+            problems += [f"{variant}, live vs backtest of the live log: {p}" for p in check_backtest_of_log(run)]
+            problems += [f"{variant}, live vs study.py's backtest: {p}" for p in _same_trades(run.trades, st["trades"])]
+            tr = ledger_rows(day, variant, run)
+        else:
+            if len(st["trades"]):
+                problems.append(f"{variant}: the study's backtest traded with no live stock-days")
+            tr = ledger_rows(day, variant, LiveRun(None, pd.DataFrame(), pd.DataFrame(), pd.Series(dtype=float),
+                                                   pd.DataFrame(columns=TRADE_COLS), {}))
+        trades.append(tr)
+        row[f"setups_{variant}"], row[f"trades_{variant}"] = st["setups"], len(tr)
+        row[f"pnl_{variant}"] = float(tr["pnl"].sum()) if len(tr) else 0.0
+        summary.append((variant, n_cand, n_el, st["setups"], tr))
+        if not problems and control_runs:
+            ctl_rows += [(str(day), variant, k, p, r, n) for k, p, r, n in control(st, variant, day, control_runs)]
+    if problems:
+        bar = "!" * 100
+        say(f"\n{bar}\nWEIR BUG: LIVE != BACKTEST on the same bars ({day}). The ledger is not written.\n"
+            + "\n".join(f"   {p}" for p in problems) + f"\n{bar}")
+        return 1
+    row["live_equals_backtest"] = True
+    for variant, n_cand, n_el, setups, tr in summary:
+        say(f"   {variant}: {n_cand} candidate stock-days, {n_el} eligible, {setups} setups, {len(tr)} trades, "
+            f"P&L ${tr['pnl'].sum() if len(tr) else 0.0:+,.2f} ({COST})")
+        for _, r in tr.iterrows():
+            say(f"      {r['symbol']:<6} {r['entry_time']} ${r['entry_price']:.4g} (stop ${r['stop']:.4g}, target "
+                f"${r['target']:.4g}) -> {r['exit_time']} ${r['exit_price']:.4g} {r['reason']:<6} {r['R']:+.2f} R "
+                f"${r['pnl']:+,.2f}")
+    say("   live == backtest, bit for bit: every broker column on every bar, the account and the trades (Weir's "
+        "backtest of the live log, and study.py's pipeline)")
+    write_day(ledger_dir, day, pd.concat([t for t in trades if len(t)], ignore_index=True) if any(len(t) for t in trades)
+              else pd.DataFrame(columns=LEDGER_COLS), row, pd.DataFrame(ctl_rows, columns=CONTROL_COLS), say)
+    say(f"   written to {_show(ledger_dir)}/ [{time.time() - t0:.0f} s]")
+    return 0
+
+
+# =============================================================================
+# The report
+# =============================================================================
+def _equity(per_day: pd.Series, K: float) -> pd.Series:
+    start = pd.Series([K], index=[per_day.index[0] - pd.Timedelta(days=1)])
+    return pd.concat([start, K + per_day.cumsum()])
+
+
+def _sharpe(per_day: pd.Series, K: float) -> float:
+    return stats(_equity(per_day, K), [], K, periods=S.PERIODS, freq=None)["sharpe"]
+
+
+def reference_R(path: str) -> pd.DataFrame:
+    return pd.read_csv(path) if os.path.exists(path) else pd.DataFrame(columns=["variant", "date", "symbol", "R"])
+
+
+def report(ledger_dir: str = LEDGER_DIR, say=print) -> dict:
+    p = _paths(ledger_dir)
+    days = _read(p["days"], DAY_COLS)
+    led = _read(p["ledger"], LEDGER_COLS)
+    ctl = _read(p["control"], CONTROL_COLS)
+    ref = reference_R(os.path.join(ledger_dir, "backtest_R.csv"))
+    fp = fingerprint()
+    say(f"BULL FLAG SHADOW RUN: the ledger in {_show(ledger_dir)}/ (rules fingerprint now {fp})")
+    if not len(days):
+        say("   no sessions yet")
+        return {}
+    approved = COUNT_FROM is not None
+    if approved:
+        days = days[days["date"] >= COUNT_FROM]
+        led, ctl = led[led["date"] >= COUNT_FROM], ctl[ctl["date"] >= COUNT_FROM]
+        say(f"   counting sessions from {COUNT_FROM} (the pre-registration's approval)")
+    else:
+        say("   THE PRE-REGISTRATION IS NOT APPROVED YET (shadow.COUNT_FROM is unset): these sessions do not count")
+    fps = sorted(set(days["fingerprint"].astype(str)))
+    say(f"   sessions {len(days)}, {days['date'].min()} to {days['date'].max()}; fingerprints in the ledger: "
+        f"{', '.join(fps)}" + ("" if fps == [fp] else "  <-- NOT the current rules"))
+    out = {}
+    dates = pd.DatetimeIndex(sorted(days["date"]))
+    for variant, (tf, _) in HEADLINE.items():
+        tr = led[led["variant"] == variant]
+        setups = int(days[f"setups_{variant}"].sum())
+        n = len(days)
+        per_day = tr.groupby("date")["pnl"].sum()
+        per_day.index = pd.DatetimeIndex(per_day.index)
+        per_day = per_day.reindex(dates, fill_value=0.0)
+        K = S.SLEEVE * max(1, int(days[f"eligible_{tf}"].max()))
+        s = stats(_equity(per_day, K), tr["pnl"].to_numpy(dtype=float), K, periods=S.PERIODS, freq=None)
+        R = tr["R"].to_numpy(dtype=float)
+        R = R[np.isfinite(R)]
+        o = {"sessions": n, "setups": setups, "trades": len(tr), "win": float((tr["pnl"] > 0).mean() * 100) if len(tr)
+             else math.nan, "avg_R": float(R.mean()) if len(R) else math.nan,
+             "med_R": float(np.median(R)) if len(R) else math.nan, "pnl": float(tr["pnl"].sum()), "K": K,
+             "sharpe": s["sharpe"], "sharpe_lo": s["sharpe_lo"], "sharpe_hi": s["sharpe_hi"]}
+        say(f"\n   {variant} ({COST}): {n} sessions, {setups} setups, {len(tr)} trades, win {o['win']:.0f}%, avg R "
+            f"{o['avg_R']:+.2f} (median {o['med_R']:+.2f}), P&L ${o['pnl']:+,.0f} on K=${K:,.0f}, Sharpe "
+            f"{o['sharpe']:+.2f} (Lo 95% CI {o['sharpe_lo']:+.2f} to {o['sharpe_hi']:+.2f})")
+        # the random-entry control on the same days
+        c = ctl[ctl["variant"] == variant]
+        if len(c) and len(tr):
+            runs = sorted(set(c["run"]))
+            pv = c.pivot_table(index="date", columns="run", values="pnl", aggfunc="sum")
+            pv.index = pd.DatetimeIndex(pv.index)
+            pv = pv.reindex(index=dates, fill_value=0.0).fillna(0.0)
+            sh = np.array([_sharpe(pv[k], K) for k in runs])
+            g = c.groupby("run")[["sum_R", "n_R"]].sum()
+            rr = (g["sum_R"] / g["n_R"].where(g["n_R"] > 0)).to_numpy()
+            ok, okr = sh[np.isfinite(sh)], rr[np.isfinite(rr)]
+            o["beats_sharpe"] = float((ok < o["sharpe"]).mean() * 100) if len(ok) else math.nan
+            o["beats_R"] = float((okr < o["avg_R"]).mean() * 100) if len(okr) else math.nan
+            med = lambda x: float(np.median(x)) if len(x) else math.nan  # noqa: E731
+            say(f"      random-entry control ({len(runs)} runs on the same stock-days): Sharpe median "
+                f"{med(ok):+.2f}, beaten by {o['beats_sharpe']:.0f}%; avg R median {med(okr):+.2f}, beaten "
+                f"by {o['beats_R']:.0f}%" + ("" if len(ok) else " (a Sharpe needs two sessions)"))
+        else:
+            o["beats_sharpe"] = o["beats_R"] = math.nan
+            say("      random-entry control: no trades yet")
+        # against the backtest's R distribution
+        ref_R = ref.loc[ref["variant"] == variant, "R"].to_numpy(dtype=float)
+        ref_R = ref_R[np.isfinite(ref_R)]
+        if len(ref_R) and len(R):
+            rng = np.random.default_rng(S.SEED)
+            means = ref_R[rng.integers(0, len(ref_R), size=(BOOT, len(R)))].mean(axis=1)
+            lo, hi = np.percentile(means, [2.5, 97.5])
+            o["vs_backtest_pct"] = float((means < o["avg_R"]).mean() * 100)
+            o["vs_backtest"] = "below" if o["avg_R"] < lo else "above" if o["avg_R"] > hi else "inside"
+            say(f"      against the backtest ({len(ref_R)} trades, avg R {ref_R.mean():+.2f}): the average of {len(R)} "
+                f"backtest trades drawn at random lies in {lo:+.2f} to {hi:+.2f} (95%); the shadow's {o['avg_R']:+.2f} "
+                f"is {o['vs_backtest']} that range (above {o['vs_backtest_pct']:.0f}% of the draws)")
+        else:
+            o["vs_backtest"] = None
+        o["stopped"] = n >= STOP_SESSIONS or setups >= STOP_SETUPS
+        o["verdict"] = judge(o) if (o["stopped"] and approved) else None
+        say(f"      stopping rule: {n}/{STOP_SESSIONS} sessions, {setups}/{STOP_SETUPS} setups: " + (
+            ("STOPPED. Verdict: " + o["verdict"]) if o["verdict"] else
+            "stopped, but the pre-registration isn't approved, so there is no verdict" if o["stopped"] else
+            "running; these are interim numbers, not a verdict"))
+        out[variant] = o
+    return out
+
+
+def judge(o: dict) -> str:
+    """The pre-registered judgement (README, "Phase 2"), applied once a variant has stopped."""
+    edge = (o["avg_R"] > 0 and o["sharpe_lo"] > 0 and o["beats_sharpe"] >= CONTROL_PCT)
+    v = "EDGE" if edge else "NO EDGE"
+    v += (f" (avg R {o['avg_R']:+.2f} > 0: {o['avg_R'] > 0}; Sharpe's Lo lower bound {o['sharpe_lo']:+.2f} > 0: "
+          f"{o['sharpe_lo'] > 0}; beats {o['beats_sharpe']:.1f}% of random runs >= {CONTROL_PCT}%: "
+          f"{o['beats_sharpe'] >= CONTROL_PCT})")
+    if o.get("vs_backtest"):
+        v += f"; average R {o['vs_backtest']} the backtest's range"
+    return v
+
+
+def backtest_reference(out: str, say=print) -> None:
+    """Every trade of the study's backtest for the headline variants at COST, from the cached data (data/):
+    the R distribution the shadow run is compared with."""
+    b5 = S.load("5m")
+    splits = S.Splits.load(os.path.join(S.DATA, "splits.csv"))
+    ses = S.Sessions(b5, splits)
+    rows = []
+    for variant, (tf, sv) in HEADLINE.items():
+        bars = b5 if tf == "5m" else S.load("1m")
+        first = None
+        if tf == "1m":
+            first = sorted(set(S.ny(bars.index.get_level_values(0))[2]))[1]
+        long, _ = S.eligible_panel(S.stock_days(bars, S.TIMEFRAMES[tf], ses, first_day=first))
+        tr = S.trade_table(S.backtest(long, sv, COST), long)
+        for _, r in tr.iterrows():
+            sym, day = r["instrument"].split(" ")
+            rows.append((variant, day, sym, r["R"], r["pnl"]))
+        say(f"   {variant}: {len(tr)} backtest trades, avg R {np.nanmean(tr['R']):+.2f} ({COST})")
+    pd.DataFrame(rows, columns=["variant", "date", "symbol", "R", "pnl"]).to_csv(out, index=False)
+    say(f"   written to {out}")
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--day", help="the session, YYYY-MM-DD (default: the latest completed NYSE session)")
+    ap.add_argument("--report", action="store_true", help="the ledger so far, against the pre-registered judgement")
+    ap.add_argument("--full-scan", action="store_true", help="scan every stock's 5-minute bars, not the screener")
+    ap.add_argument("--cache", action="store_true", help="replay a day from the study's cached data/ (no network)")
+    ap.add_argument("--ledger", default=LEDGER_DIR, help="the ledger directory (default: shadow/)")
+    ap.add_argument("--control-runs", type=int, default=CONTROL_RUNS)
+    ap.add_argument("--fingerprint", action="store_true", help="print the rules' fingerprint")
+    ap.add_argument("--backtest-reference", action="store_true",
+                    help="write shadow/backtest_R.csv from the study's cached data/")
+    a = ap.parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    say = lambda s="": print(s, flush=True)  # noqa: E731
+    if a.fingerprint:
+        say(fingerprint())
+        return 0
+    if a.backtest_reference:
+        backtest_reference(os.path.join(a.ledger, "backtest_R.csv"), say)
+        return 0
+    if a.report:
+        report(a.ledger, say)
+        return 0
+    try:
+        day = dt.date.fromisoformat(a.day) if a.day else None
+    except ValueError:
+        say(f"--day {a.day!r}: expected YYYY-MM-DD")
+        return 2
+    try:
+        calendar()
+        fetcher = Cached() if a.cache else Yahoo(full_scan=a.full_scan, say=say)
+    except ImportError as e:
+        say(f"MISSING PACKAGE: {e}. Install them with `pip install numpy pandas requests exchange_calendars`")
+        return 4
+    except Exception as e:   # noqa: BLE001  the calendar package missing (CalendarError) or data/ missing
+        say(f"SETUP FAILURE: {type(e).__name__}: {e}")
+        return 4
+    return run_day(day, fetcher, a.ledger, control_runs=a.control_runs, say=say)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
