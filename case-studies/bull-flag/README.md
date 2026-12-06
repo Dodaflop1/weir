@@ -193,23 +193,90 @@ Random entries with the strategy's exits lose a little on average (their median 
 - **One study period.** 19 and 50 trading days in the autumn of 2026. Small-cap momentum comes in waves, and this sample can't say whether it was a good or bad period for it.
 - **The pattern is one reading of the video.** Each rule is a named parameter, and the video leaves room: whether "where it started" is the first pole candle's low (used here) or its open, whether a doji inside the flag counts as a pullback candle (it does here, if it doesn't make a new high), and how big a "huge" candle is.
 
-## Phase 2: the shadow live run
+## Phase 2: the shadow run
 
-The same `@strategy` runs live with `live(universe=[...])`: each eligible stock-day joins the universe when its filter first passes, gets one sleeve, and leaves at 16:00. Left open for it:
+[shadow.py](shadow.py) runs the frozen strategy forward, one session at a time, on days the backtest never saw. There is no broker and no key: after the close it downloads the day's bars from Yahoo and sends them through Weir's **live** API one bar at a time, in the order they happened, and writes every trade to a ledger. Every rule, filter and number comes from study.py and pattern.py, imported, not copied.
 
-- **A live feed.** Yahoo has no streaming API; polling the chart endpoint every minute gives the same 1-minute bars a few seconds late. The relative-volume baseline needs each candidate's previous 10 sessions of 5-minute bars, fetched before the open.
-- **The universe during the day.** Here the stock-days are chosen after the fact from all bars of the day (only for efficiency: entries need the filter at that bar). Live, a stock enters the universe the first time the filter passes, so the scanner must run over the whole market every minute, or over a pre-market watch list.
-- **The buy-stop.** Live intents can be read as a stop order at the previous candle's high, and compared with the next-open fill the backtest uses, if Weir gains a stop entry.
-- **Delistings and new listings** are seen as they happen, which removes the survivorship gap.
+```bash
+python shadow.py                     # today's session, run after the close
+python shadow.py --day 2026-12-04    # one session, within Yahoo's 30 days of 1-minute bars
+python shadow.py --report            # the ledger so far, against the pre-registered judgement
+```
+
+Without `--day`, a run on a weekend or a holiday prints "not a session" and exits 0, and a run on a session day takes the latest session that has closed (today's, after 16:00 New York; the day before, earlier). The calendar is Weir's `Calendar.exchange("XNYS")`, which needs `exchange_calendars`. Each day:
+
+1. **The universe: a superset, with a 5% margin, of the stocks the filter could pass that day.** One pass of Yahoo's screener over every listing on Nasdaq, NYSE and NYSE American (about 30 requests, no price band), with fetch_data.py's symbol filter, keeps the stocks whose regular-session high reached 5% over Yahoo's previous close, with a range touching $1-$25 (`QUICK_GAIN`, `QUICK_PRICE`). The filter needs a close in the entry window 10% over the previous close at $2-$20, and a close is never above the day's high; the 5% margin is for the gap between Yahoo's official previous close and the study's (the last regular 5-minute bar's close), which is not bounded, so this is a superset in practice, not by proof. Checked on 4 December 2026 against the full scan of the study's download (5-minute bars of all 4,617 stocks): its 96 candidate stocks, and every eligible stock-day on both timeframes, are among the screener's 511. A screener answer with fewer listings than it reports fails the run. The screener only knows the latest session: when any of its quotes is from a later session than the day (a run after the next open), or most are from an earlier one, the run falls back to the full scan and says why in `days.csv`'s `scan` column (`--full-scan` forces it). The full scan reads every stock's 5-minute bars, about 40 minutes (the study's download took 38 for them), and starts from today's listing at $0.50-$50, as the study does, so a stock delisted or now outside that band since the day is missing from it (the screener path has no such gap).
+2. **Bars and splits as in the study.** For each candidate: the day's 1-minute bars and 5-minute bars from 59 days before the day (as in the study; never before Yahoo's limit of 60 days back: a thinly traded stock needs that long for 10 sessions with bars), pre-market included. The 5-minute bars give the previous close and the 10-session relative-volume baseline (`Sessions`), and the splits Yahoo reports through today turn its adjusted prices back into the ones that traded, with volumes left raw (`Splits`, the ex-date rule). Then `stock_days` and the stock filter, unchanged.
+3. **Live.** Each headline variant runs through `strategy.live(universe=[...])`, one `update` per bar timestamp with the stock-days that have a bar there, and `_delist` on each stock-day's last bar (the position closes at its close). The trades are assembled from the fills live reports.
+4. **Equality check.** The same bars through Weir's backtest must give the same result **bit for bit**, twice: a backtest of the live log (every broker column on every bar, the account and the trades), and study.py's own pipeline (`eligible_panel`, `backtest` on the stacked clock, `trade_table`). A difference is a Weir bug: the run prints it loudly, exits 2 and writes nothing.
+5. **The random-entry control** of the study, on the same day: 300 runs of random entries on the day's traded stock-days, with stops at the day's real trades' distances. Each run's P&L and R are kept, so the report can compare the whole shadow period with 300 random periods. A random run whose Sharpe or average R is undefined (NaN: no spread, or no trades) counts as not beaten.
+6. **The ledger** in [shadow/](shadow/), append-only: `ledger.csv` (one row per trade: date, variant, symbol, entry and exit times and prices, shares, stop, target, exit reason, R and P&L net of costs, and both before costs), `days.csv` (one row per session: the run's id, the scan and why, stocks scanned, the day's screener quotes without a high, low or previous close (more than 25 send the run to the full scan), candidates, candidates that came back without bars, stock-days and eligible stock-days per timeframe, setups, trades and P&L per variant, the equality check, the rules fingerprint, the run's time and whether it ran late, after the next session's close, and what the fingerprint leaves out: Weir's version, a hash of the Rust engine library, a hash of weir/research.py and Python's version) and `control.csv`.
+   - **One commit per day.** Every row a run writes carries its run id. The three files are written to temporary files first (mode 0644) and then replaced, `days.csv` last: it is the commit record, and a ledger or control row counts only when `days.csv` records its run for that date. So a run killed half-way, a new day or a re-run, leaves the ledger as it was; the next run drops the stray rows and any temporary files.
+   - **One run at a time.** An OS lock on `shadow/.lock` (`flock`; `msvcrt.locking` on Windows) is held for the whole run: a second run stops at once (exit 6), and the lock goes with the process however it dies, so it never goes stale. The file is never committed.
+   - **Re-runs.** Running a day again replaces its rows and says so; the replaced ledger, days and control rows are kept in `revisions.csv` (append-only) with the reason (`--reason`), and `--report` lists the revisions of counted days.
+
+**The daily schedule** runs `bash case-studies/bull-flag/shadow_daily.sh` from the repository root of a fresh checkout of main, after the close (weekdays, 17:17 New York). The script:
+
+1. Installs `numpy pandas requests exchange_calendars` and builds the Rust engine; if the build fails, the Python engine runs, and the summary names the engine.
+2. Restores the ledger from the data branch `bull-flag-shadow-ledger` into a separate git worktree. The first run starts empty, and the ledger never goes to main.
+3. Runs `shadow.py --daily`: the latest completed session, then every session from `COUNT_FROM` without a ledger row that Yahoo still serves, oldest first. Older ones stay lost. A session already in the ledger isn't run again, so a second run is a no-op; `--day D --reason ...` re-runs one as a recorded revision.
+4. Commits the ledger's CSVs and the day's markdown summary (`shadow/summaries/YYYY-MM-DD.md`) to the data branch in one plain commit and pushes, retrying network errors.
+5. Prints the summary, ending with the commit sha. The same text is in `$SHADOW_SUMMARY` (default `/tmp/bull-flag-shadow-summary.md`).
+
+Exit codes are 0 (ok, or not a session), 2 (a Weir bug), 3 (network or data) and anything else for an unexpected error. On a failure the summary still says what failed. `--dry-run` uses the scratch branch `bull-flag-shadow-ledger-dryrun` instead (or `--branch NAME`).
+
+It runs unattended: no prompts, and a failure is a non-zero exit with one clear line: 2 live != backtest (a Weir bug), 3 a network or data failure (Yahoo unreachable, a screener answer cut short, more than 1% of the candidates without bars, the session not closed yet, a day past Yahoo's 30 days), 4 a missing package, 5 refused (the rules differ from the pre-registered fingerprint, or from the ledger's), 6 the ledger is locked. Exit code 1 is left to Python (an unexpected error). The daily schedule is set up separately.
+
+What the shadow run is not: it replays each day after the close, with the bars Yahoo serves then, rather than polling during the day (Yahoo has no streaming API; a process polling every minute would get the same bars a few seconds late, unless Yahoo revises them). Its universe is chosen from the day's own high, which only a replay can know; this doesn't change any trade, because sleeves never interact and a stock that can't pass the filter never trades. Unlike the backtest, the screener path's universe is the day's real listing, so it has no survivorship gap (the full-scan fallback has the study's: it starts from today's listing). The buy-stop is still missing (see Gaps in Weir).
+
+**The first run, Friday 4 December 2026** (before `COUNT_FROM`, so it doesn't count). Runs of the same day earlier on 6 December found 35 and 36 eligible 1-minute stock-days with the same trades: Yahoo's bars for a few thin stocks differ slightly from one request to the next.
+
+```
+BULL FLAG SHADOW RUN, 2026-12-04 (rules fingerprint 8ba095ba62282b60)
+screener: 7283 listings (7283 reported)
+   universe: 6,213 common stocks listed; 510 with a high 5% over the previous close and a range touching $1-$25
+   data: screener, 6,213 stocks scanned, 510 candidates fetched [286 s]
+   1m pattern: 101 candidate stock-days, 34 eligible, 3 setups, 3 trades, P&L $-481.80 (1c/share)
+      CHPT   09:36 $12.09 (stop $11.57, target $12.59) -> 09:38 $12.59 target +0.93 R $+401.08
+      EHGO   11:35 $3.32 (stop $3.23, target $5.29) -> 11:36 $3.23 stop   -1.22 R $-329.82
+      SXTC   12:57 $4.9 (stop $4.649, target $6.44) -> 13:09 $4.649 stop   -1.08 R $-553.06
+   5m pattern: 93 candidate stock-days, 30 eligible, 1 setups, 1 trades, P&L $-324.67 (1c/share)
+      OFAL   13:00 $2.31 (stop $2.3, target $3.89) -> 13:05 $2.255 stop   -7.50 R $-324.67
+   live == backtest, bit for bit: every broker column on every bar, the account and the trades (Weir's backtest of the live log, and study.py's pipeline)
+   written to a scratch ledger, not shadow/ [308 s]
+```
+
+### Pre-registration
+
+**Status: approved by the owner on 6 December 2026; sessions count from Monday 7 December 2026 (`COUNT_FROM`).** Sessions before that, like the first run above, are shown by `--report` and never counted. Every number below is in the fingerprint, so none of them can change once results exist without the run refusing to go on.
+
+- **Variants:** the base pattern (no 9 EMA or doji filter, the target the high of the day before the breakout candle, pre-market included) on **1-minute** and on **5-minute** bars, exactly as in the backtest's headline rows: the $2-$20, 10% gain and 5× relative volume filter, entries from 09:30 to 15:30 at the next candle's open, the stop at the flag's low, $10,000 per stock-day and 100% of it per trade, flat at the stock-day's last bar before 16:00.
+- **Costs:** 1 cent a share per side (`Costs(commission_per_unit=0.01)`). R and P&L are judged after costs; the ledger keeps them before costs too.
+- **Pre-registered fingerprint: `8ba095ba62282b60`** (`python shadow.py --fingerprint`; `PINNED_FINGERPRINT` in shadow.py). It is a sha256 over:
+  - the whole of pattern.py, study.py, fetch_data.py and shadow.py (all but the line that pins it), and the source of `weir.research.stats` (the Sharpe and Lo's interval). Comments, trailing spaces and blank lines are dropped, using the positions of tokenize's comment tokens, which no Python version reads differently: it is the same on Python 3.11, 3.12 and 3.13 (checked);
+  - every number as the running process holds it: pattern.py's, the filter's, the sleeve, the variants, the cost's numbers (not only its label), the seed, `COUNT_FROM`, `STOP_SESSIONS`, `STOP_SETUPS`, `CONTROL_PCT`, `CONTROL_RUNS`, `HISTORY_DAYS`, `QUICK_GAIN`, `QUICK_PRICE`, `QUICK_MISSING_MAX`, `EMPTY_MAX` and the bootstrap's draws.
+  
+  It is stored on every ledger day. A run under any other fingerprint refuses to append, and the report refuses a verdict when the current rules or any counted ledger day differ from it. Weir's engine is left out, so a fix to it doesn't stop the run; but live and backtest share it, so the parity check can't guard it. So every `days.csv` row records Weir's version, a hash of the engine library and of weir/research.py, and Python's version, and `--report` lists any change across counted sessions.
+- **Stopping rule: each variant stops at 60 sessions or 100 setups, whichever comes first**, counted from `COUNT_FROM`. At the backtest's rates (2.8 setups a session on 1-minute bars, 0.9 on 5-minute bars), the 1-minute variant reaches 100 setups after about 35 sessions and the 5-minute one stops at 60 sessions with about 55. There is no early stop and no verdict before a variant stops; `--report` shows interim numbers labelled as such. **A variant is judged on its sessions up to and including the one where its rule is met**; sessions after that are in the ledger (the other variant may still be running) but never in its numbers, its control or its verdict.
+- **Lost sessions.** The report checks every NYSE session from `COUNT_FROM` to the latest one that has closed. A session with no ledger row is listed as lost and counts toward the 60 as a session with no setups and no trades, so a failure can't push the stop back. A lost session may be re-run while Yahoo still serves its 1-minute bars (30 days); it is then marked as run late.
+- **The judgement, per variant, once it stops:** **edge** only if all three hold, otherwise **no edge**:
+  1. the average R after costs is above 0;
+  2. the lower end of Lo's 95% interval for the Sharpe (daily account returns, K = $10,000 × the most eligible stock-days on any one session, as in the backtest) is above 0;
+  3. the Sharpe beats at least 97.5% of the 300 random-entry runs on the same days (5% split between the two variants); a random run with an undefined (NaN) Sharpe counts as not beaten.
+- **Against the backtest** (described, not part of the verdict): the shadow's average R is placed among the averages of as many trades drawn at random from the backtest's trades at the same costs ([shadow/backtest_R.csv](shadow/backtest_R.csv): every trade of the backtest's two headline rows at 1 cent a share, from a fresh download on 6 December 2026. On 5-minute bars, 45 trades on 50 sessions, average R −0.05, the study's numbers. On 1-minute bars, 34 trades on 15 sessions, average R −0.13: Yahoo served only about half the bars of 9-12 November this time (the first request of its 30-day window came back short), so those four days are left out, and the reference has fewer trades than the study's 53). Below that range's 2.5% means the backtest overstated the pattern; inside it, the shadow run agrees with it.
+
+At 1 cent a share the backtest's average R is already negative on both timeframes, so the expected verdict, if nothing has changed, is "no edge"; the shadow run tests that on days chosen by the calendar, not by the study.
 
 ## Reproduce
 
 ```bash
-pip install numpy pandas requests
+pip install numpy pandas requests exchange_calendars
 python scripts/build_engine.py      # the Rust engine (from the repository root)
 cd case-studies/bull-flag
 python fetch_data.py                # about 75 minutes; data/ is git-ignored
 python study.py                     # writes results.txt
+python shadow.py --backtest-reference   # shadow/backtest_R.csv, from data/
+python shadow.py                    # the shadow run's latest session (about 2 minutes)
 ```
 
 Yahoo serves 1-minute bars for the last 30 days and 5-minute bars for about the last 60 trading days, so a later run covers later dates. The tests run on synthetic candles and need no download (`python -m pytest tests/test_bull_flag.py`). They check that:
@@ -225,6 +292,22 @@ Yahoo serves 1-minute bars for the last 30 days and 5-minute bars for about the 
 - every position is closed at the stock-day's last bar
 - the stacked panel equals each day run alone, and the Python and Rust engines agree bit for bit
 - the random entries fall on eligible bars of the traded stock-days, and their stops are at real trades' distances
+
+The shadow run's tests (`python -m pytest tests/test_bull_flag_shadow.py`) use injected fetchers, no network. They check that:
+
+- the live API, bar by bar, equals Weir's backtest of the live log and study.py's pipeline, bit for bit, for every variant and cost on both timeframes, and that a one-bit difference is caught (exit 1, nothing written)
+- a past day replayed through shadow.py gives study.py's trades for that day, to the last digit in the CSV
+- weekends and NYSE holidays (Thanksgiving, Christmas, New Year's Day, 3 July 2026) are skipped without a download; the default day is the latest session that has closed, early closes included
+- re-running a day leaves the ledger byte for byte the same, and says so; the replaced rows, control included, go to revisions.csv
+- a change to a rule's parameter or the costs changes the fingerprint and is refused before any download; comments don't change it
+- a network failure exits 3; a missing package exits 4; a held lock exits 6 without a download, and a lock held by a process killed with SIGKILL doesn't block the next run; files are 0644 and no temporary file is left
+- a run killed before days.csv (a new day, or a re-run) leaves rows the report ignores, because their run id doesn't match, and the next run drops them
+- days.csv records setups, not trades
+- the fingerprint is the pinned one; it covers every line of code in the four files and research.stats, but not comments; the stripped sources are the same on every Python found (3.11 to 3.13); it changes with any change to every pre-registered number; and a run under unpinned rules is refused
+- the universe, with a fake screener and fetcher: the screener keeps highs 5% up inside $1-$25 (by the high, not the low), quotes from a later session send it to the full scan, quotes without a high, low or previous close are counted and more than 25 send it to the full scan, a screener answer cut short fails, the 5-minute history counts back from the day, the full scan finds the gappers from their 5-minute bars, and more than 1% of candidates without bars fails the run
+- a one-bit difference in any broker column, the account, or against study.py's trades exits 2
+- the report's numbers (trades, win rate, R, P&L, K, the Sharpe and Lo's interval recomputed by hand, the control with NaN runs not beaten), no verdict from sessions after the stopping point, the setups limit, lost sessions listed and counted (also the ones after the last run), engine changes and revisions of counted days listed, a verdict refused under other rules, and "edge" only with all three conditions; sessions before `COUNT_FROM` don't count
+- with the study's download in data/, every day of both timeframes runs through the live API with the equality check, and the ledger holds exactly the study's trades at 1 cent a share (skipped without data/)
 
 ## Credit
 
