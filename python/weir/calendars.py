@@ -469,7 +469,15 @@ class Table:
     (for ``"1W"``, whose Mondays) fall in calendar year ``k``; pieces are in
     time order, so a cursor ``(k, i)`` only moves forward. The range is
     ``[lo, hi)``: from the first bucket's start to the last one's end. Only
-    whole weeks and months inside the calendar's range are buckets."""
+    whole weeks and months inside the calendar's range are buckets.
+
+    Each bucket is a union of **parts**, the in-session stretches it covers: a
+    session's ``"1D"`` bucket is its open to its close less its break, a
+    ``"1W"`` or ``"month"`` bucket the parts of its sessions. A row counts in
+    a bucket only inside one of its parts; a row between them (a break, the
+    night, a weekend) belongs to no bar, on every timeframe. On ``"24/7"`` and
+    for fixed sub-buckets a bucket is its own single part. The cursor walks
+    the parts."""
 
     def __init__(self, calendar: Calendar, kind: str, period: float, hours: str):
         if kind not in KINDS:
@@ -491,14 +499,24 @@ class Table:
 
     # -- pieces ------------------------------------------------------------------------
     def piece(self, k: int):
-        """``(starts, ends, dates)`` of piece ``k``, as float64 arrays."""
+        """``(starts, ends, dates)`` of piece ``k``'s buckets, as float64 arrays."""
+        return self._piece(k)[:3]
+
+    def parts(self, k: int):
+        """``(starts, ends, bucket)`` of piece ``k``'s parts: in-session stretches, and the
+        index in the piece of the bucket each belongs to."""
+        return self._piece(k)[3:]
+
+    def _piece(self, k: int):
         p = self._pieces.get(k)
         if p is None:
             if self.first_year <= k <= self.last_year:
                 rows = [np.asarray(a, dtype=np.int64).reshape(-1) for a in self._build(k)]
             else:
                 rows = [np.zeros(0, np.int64)] * 3
-            s, e, d = rows
+            if len(rows) == 3:                    # each bucket is its own single part
+                rows += [rows[0], rows[1], np.arange(len(rows[0]), dtype=np.int64)]
+            s, e, d, ps, pe, pb = rows
             bad = np.flatnonzero(~(s < e) | np.r_[False, s[1:] < e[:-1]])
             if len(bad):
                 raise CalendarError(f"calendar {self.calendar.name!r}: its {spec_label(self.kind, self.period)} "
@@ -506,7 +524,12 @@ class Table:
                                     ["sessions must not overlap: check the open and close times"])
             if len(s) and (np.abs(s).max() >= 2 ** 53 or np.abs(e).max() >= 2 ** 53):
                 raise CalendarError("a calendar table entry is beyond 2^53 us")
-            p = tuple(a.astype(np.float64) for a in rows)
+            ok = (ps < pe) & np.r_[True, ps[1:] >= pe[:-1]] & np.r_[True, pb[1:] >= pb[:-1]]
+            ok &= (ps >= s[pb]) & (pe <= e[pb]) if len(pb) else ok
+            if not ok.all() or (len(s) and set(pb.tolist()) != set(range(len(s)))):
+                raise CalendarError(f"calendar {self.calendar.name!r}: inconsistent sessions near "
+                                    f"{_iso(ps[np.argmin(ok)]) if len(ps) else '?'}")
+            p = tuple(a.astype(np.float64) for a in rows[:5]) + (rows[5],)
             self._pieces[k] = p
         return p
 
@@ -517,7 +540,9 @@ class Table:
             return self._build_continuous(k, y0, y1)
         ext = self.hours == "extended"
         if self.kind == "1D":
-            return _columns([(o, c, lab) for o, c, _, _, lab in cal.sessions(y0, y1, ext)])
+            sess = cal.sessions(y0, y1, ext)
+            parts = [(a, z, j) for j, (o, c, b0, b1, _) in enumerate(sess) for a, z in session_parts(o, c, b0, b1)]
+            return _columns([(o, c, lab) for o, c, _, _, lab in sess]) + _columns(parts)
         if self.kind == "fixed":
             p = int(self.period)
             chunks = []
@@ -540,16 +565,19 @@ class Table:
                 return days(d.replace(day=1))
             first = days(_first_month_on_or_after(cal.start))
             last = days(_last_month_ending_by(cal.end))
-        out = []
-        for o, c, _, _, lab in sess:
+        out, members = [], []
+        for o, c, b0, b1, lab in sess:
             g = group(lab)
             if not first <= g <= last:
                 continue  # a week or month not wholly inside the calendar's range
             if out and out[-1][3] == g:
                 out[-1] = (out[-1][0], c, out[-1][2], g)
+                members[-1] += session_parts(o, c, b0, b1)
             else:
                 out.append((o, c, lab, g))
-        return _columns([(o, c, lab) for o, c, lab, _ in out])
+                members.append(session_parts(o, c, b0, b1))
+        parts = [(a, z, j) for j, m in enumerate(members) for a, z in group_parts(m)]
+        return _columns([(o, c, lab) for o, c, lab, _ in out]) + _columns(parts)
 
     def _build_continuous(self, k, y0, y1):
         cal, z = self.calendar, zone(self.calendar.tz)
@@ -620,21 +648,21 @@ class Table:
         return max(a, self.first_year)
 
     def locate(self, t: float):
-        """The cursor of the first bucket with ``end > t``, or None past the table."""
+        """The cursor of the first part with ``end > t``, or None past the table."""
         lo, hi = self.bounds()
         if t >= hi:
             return None
         for k in range(self._years_near(t), self.last_year + 1):
-            _, ends, _ = self.piece(k)
+            _, ends, _ = self.parts(k)
             i = int(np.searchsorted(ends, t, side="right"))
             if i < len(ends):
                 return (k, i)
         return None
 
     def advance(self, cur, t: float):
-        """Move ``cur`` forward past the buckets that end at or before ``t``."""
+        """Move ``cur`` forward past the parts that end at or before ``t``."""
         k, i = cur
-        _, ends, _ = self.piece(k)
+        _, ends, _ = self.parts(k)
         while True:
             if i < len(ends):
                 if ends[i] > t:
@@ -645,12 +673,15 @@ class Table:
             if k > self.last_year:
                 return None
             i = 0
-            _, ends, _ = self.piece(k)
+            _, ends, _ = self.parts(k)
 
     def bucket(self, cur):
+        """``(start, end, date, part_start)`` at the cursor: the part's bucket, and where the part begins
+        (a row before it is between sessions: in no bucket)."""
         k, i = cur
-        s, e, d = self.piece(k)
-        return float(s[i]), float(e[i]), float(d[i])
+        s, e, d, ps, _, pb = self._piece(k)
+        j = pb[i]
+        return float(s[j]), float(e[j]), float(d[j]), float(ps[i])
 
     def arrays(self, lo: float | None = None, hi: float | None = None):
         """``(starts, ends, dates)`` as float64 arrays, for the whole table or
@@ -663,6 +694,16 @@ class Table:
         if not parts:
             return tuple(np.zeros(0) for _ in range(3))
         return tuple(np.concatenate([p[j] for p in parts]) for j in range(3))
+
+    def part_arrays(self, lo: float | None = None, hi: float | None = None):
+        """``(part starts, part ends)`` as float64 arrays, as :meth:`arrays`."""
+        k0 = self.first_year if lo is None else self._years_near(lo)
+        k1 = self.last_year if hi is None else min(self.last_year,
+                                                    (EPOCH + _dt.timedelta(microseconds=int(hi) + 3 * DAY_US)).year)
+        parts = [self.parts(k) for k in range(k0, k1 + 1)]
+        if not parts:
+            return np.zeros(0), np.zeros(0)
+        return tuple(np.concatenate([p[j] for p in parts]) for j in range(2))
 
     def check(self, us, name: str, labels=None) -> None:
         """Raise ``ValueError`` naming the first timestamp outside ``[lo, hi)`` (§3.7)."""
@@ -678,6 +719,17 @@ class Table:
     def contains(self, t: float) -> bool:
         lo, hi = self.bounds()
         return lo <= t < hi
+
+
+def session_parts(o, c, b0, b1) -> list:
+    """A session's in-session stretches: its open to its close, less its break."""
+    return [(o, b0), (b1, c)] if b0 is not None else [(o, c)]
+
+
+def group_parts(parts: list) -> list:
+    """The parts of a week or month: the union of its sessions' parts, so a row
+    between two sessions counts in no bar, on the weekly clock as on the daily."""
+    return parts
 
 
 def _columns(rows):

@@ -40,6 +40,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from weir import (Bool, Calendar, Ratio, Time, WeirError, WeirWarning, calendars, rolling_mean,  # noqa: E402
                   signal, timeframe)
+from weir import engine_py  # noqa: E402
 from weir.calendars import CalendarError  # noqa: E402
 from weir.compiler import Signal  # noqa: E402
 
@@ -126,24 +127,43 @@ def oracle_sessions(desc, d0, d1):
     return out
 
 
+class Buckets(tuple):
+    """``(starts, ends, dates)``, with ``parts``: ``(starts, ends, bucket)``, the in-session stretches
+    a row must be in to count in a bucket (a row between sessions belongs to no bar, §3.2)."""
+
+    def __new__(cls, starts, ends, dates, parts=None):
+        b = super().__new__(cls, (starts, ends, dates))
+        b.parts = parts if parts is not None else (starts, ends, np.arange(len(starts)))
+        return b
+
+
 def oracle_session_buckets(sessions, spec):
-    """``(starts, ends, dates)`` of ``spec`` ("1D", "1W", "month" or a period in µs) from sessions."""
-    rows = []
+    """The buckets of ``spec`` ("1D", "1W", "month" or a period in µs) from sessions: a day is
+    its session less its break, a week or month the union of its sessions."""
+    rows, parts = [], []
+    pieces = [[(o, b0), (b1, c)] if b0 is not None else [(o, c)] for o, c, b0, b1, _ in sessions]
     if spec == "1D":
         rows = [(o, c, lab) for o, c, _, _, lab in sessions]
+        parts = [(a, z, j) for j, ps in enumerate(pieces) for a, z in ps]
     elif spec in ("1W", "month"):
         df = pd.DataFrame([(o, c, lab) for o, c, _, _, lab in sessions], columns=["o", "c", "lab"])
         dates = pd.to_datetime(df.lab.astype(np.int64), unit="D")
         key = dates.dt.to_period("W-SUN" if spec == "1W" else "M")
         g = df.groupby(key.to_numpy(), sort=True)
         rows = list(zip(g.o.first(), g.c.last(), g.lab.first()))
+        codes_ = pd.factorize(key.to_numpy(), sort=True)[0]
+        parts = [(a, z, int(j)) for j, ps in zip(codes_, pieces) for a, z in ps]
     else:
         for o, c, b0, b1, lab in sessions:
             for a, z in ([(o, b0), (b1, c)] if b0 is not None else [(o, c)]):
                 for s in range(int(a), int(z), int(spec)):
                     rows.append((s, min(s + int(spec), int(z)), lab))
+        parts = None
     arr = np.array(rows, dtype=np.float64).reshape(-1, 3)
-    return arr[:, 0], arr[:, 1], arr[:, 2]
+    if parts is not None:
+        pa = np.array(parts, dtype=np.float64).reshape(-1, 3)
+        parts = (pa[:, 0], pa[:, 1], pa[:, 2].astype(int))
+    return Buckets(arr[:, 0], arr[:, 1], arr[:, 2], parts)
 
 
 def oracle_local_buckets(tz, spec, lo, hi):
@@ -171,21 +191,38 @@ def assign(starts, ends, dates, t):
 
 
 # --- the completed and so_far oracles with arbitrary buckets ----------------------------------
+def rows_in(buckets, t):
+    """Each row's bucket (-1 for none: outside every session part), and the bucket the stream
+    starts partway through (-1 if none): the bucket of the first part not over at the first row,
+    if that row is after the bucket's start (D5)."""
+    if not isinstance(buckets, Buckets):
+        buckets = Buckets(*buckets)
+    starts = buckets[0]
+    ps, pe, pb = buckets.parts
+    j = np.searchsorted(ps, t, side="right") - 1
+    ok = (j >= 0) & (t < pe[np.maximum(j, 0)])
+    k = np.where(ok, pb[np.maximum(j, 0)], -1)
+    nxt = int(np.searchsorted(pe, t[0], side="right"))
+    partial = -1
+    if nxt < len(pe) and t[0] > starts[pb[nxt]]:
+        partial = int(pb[nxt])
+    return k, partial
+
+
 def oracle_completed(t, x, buckets, bar, how):
     starts, ends, _ = buckets
-    k = assign(*buckets, t)
+    k, partial = rows_in(buckets, t)
     df = pd.DataFrame({"k": k, "x": x})[k >= 0]
     g = df.groupby("k").x
     agg = g.sum(min_count=1) if how == "sum" else getattr(g, how)()
-    if k[0] >= 0 and t[0] != starts[k[0]]:
-        agg = agg.drop(k[0])                       # the partial first bucket doesn't count (D5)
+    if partial in agg.index:
+        agg = agg.drop(partial)                    # the partial first bucket doesn't count (D5)
     kk = agg.index.to_numpy()
     return join(t, bar, ends[kk], agg.to_numpy(dtype=np.float64))[0]
 
 
 def oracle_so_far(t, x, buckets, how):
-    starts, _, _ = buckets
-    k = assign(*buckets, t)
+    k, partial = rows_in(buckets, t)
     s = pd.Series(x)
     g = pd.Series(k)
     if how == "max":
@@ -203,8 +240,8 @@ def oracle_so_far(t, x, buckets, how):
         out = firsts.groupby(g).ffill()
     out = out.to_numpy(dtype=np.float64).copy()
     out[k < 0] = np.nan                            # rows in no bucket
-    if k[0] >= 0 and t[0] != starts[k[0]]:
-        out[k == k[0]] = np.nan                    # the partial first bucket
+    if partial >= 0:
+        out[k == partial] = np.nan                 # the partial first bucket
     return out
 
 
@@ -231,7 +268,7 @@ def check_oracles(t, x, buckets, spec, bar, hows=HOW, **kw):
 
 # --- data on a calendar ----------------------------------------------------------------------
 def session_rows(sessions, bar, rng, *, drop=0.05, drop_last=0.3, drop_sessions=0.05, out_of_hours=0.1,
-                 nan=0.05, mid_start=False):
+                 nan=0.05, mid_start=False, start_out_of_hours=False):
     """Bars inside the sessions (aligned to each open, none in breaks), random gaps (single
     bars, a session's last bar, whole sessions), a few out-of-hours bars, NaNs, ties."""
     t = []
@@ -248,6 +285,9 @@ def session_rows(sessions, bar, rng, *, drop=0.05, drop_last=0.3, drop_sessions=
             if rng.random() < out_of_hours:
                 t.append(s)
             s += bar
+    if start_out_of_hours and sessions:              # a few bars before the first open, ending by it
+        o = sessions[0][0]
+        t += [o - k * bar for k in range(1, int(rng.integers(2, 5)))]
     t = np.array(sorted(set(t)), dtype=np.float64)
     if mid_start:
         t = t[int(rng.integers(1, 6)):]
@@ -274,16 +314,20 @@ def random_desc(rng: random.Random, d0, d1):
     """A random exchange-style calendar on a 30-minute grid: day sessions (maybe with a break),
     sessions crossing midnight, or 24-hour rolling days; holidays, early closes, late opens."""
     tz = rng.choice(SESSION_ZONES)
-    shape = rng.choice(["day", "break", "overnight", "rolling"])
+    shape = rng.choice(["day", "break", "overnight", "overnight_break", "rolling"])
+    bs = None
     if shape in ("day", "break"):
         o, c = rng.randrange(14, 22) * 30, rng.randrange(28, 36) * 30
-    elif shape == "overnight":
+    elif shape in ("overnight", "overnight_break"):
         o, c = rng.randrange(33, 40) * 30, rng.randrange(28, 33) * 30
     else:
         o = c = rng.randrange(32, 40) * 30
     rule = (_hhmm(o), _hhmm(c))
     if shape == "break":
         bs = rng.randrange(o // 30 + 2, c // 30 - 3) * 30
+        rule += (_hhmm(bs), _hhmm(bs + 30 * rng.randint(1, 2)))
+    elif shape == "overnight_break":                # in the evening it opens, or the morning it closes
+        bs = rng.choice([rng.randrange(o // 30 + 2, 46), rng.randrange(12, c // 30 - 4)]) * 30
         rule += (_hhmm(bs), _hhmm(bs + 30 * rng.randint(1, 2)))
     days = rng.choice([range(5), range(5), [6, 0, 1, 2, 3], range(6)])
     weekly = {d: rule for d in days}
@@ -295,12 +339,12 @@ def random_desc(rng: random.Random, d0, d1):
     if shape != "rolling":
         for d in picks[6:8]:
             lo = o + 30 * rng.randint(1, 2)
-            if shape == "break" and lo >= bs:
+            if bs is not None and bs >= o and lo >= bs:
                 continue
             if shape in ("day", "break") and lo >= c - 120:
                 continue
             late[d] = _hhmm(lo)
-    if shape == "overnight":
+    if shape in ("overnight", "overnight_break"):
         early = {d: v for d, v in early.items() if v < rule[0]}   # an early close keeps the session crossing
     return dict(tz=tz, weekly=weekly, holidays=holidays, early=early, late=late, shape=shape)
 
@@ -700,6 +744,18 @@ class FX(unittest.TestCase):
 
 
 # --- everywhere -----------------------------------------------------------------------------------
+def kernel_state(live) -> str:
+    """Every value and kernel state of a live signal's Python stream, to compare before and after."""
+    stream = live._stream
+    rows = stream.rows
+    parts = [repr(rows.vals), repr(stream._last), repr(stream.ticks)]
+    for fn in rows.fns:
+        k = getattr(fn, "__self__", None)
+        if k is not None and hasattr(k, "__dict__"):
+            parts.append(repr(sorted((n, repr(v)) for n, v in vars(k).items() if n != "table")))
+    return "\n".join(parts)
+
+
 class Everywhere(unittest.TestCase):
     def test_an_all_nan_session_closes_with_nan(self):
         t = grid("2024-11-25", "2024-11-28", "30min", NY)
@@ -749,8 +805,10 @@ class Everywhere(unittest.TestCase):
         self.assertEqual(first["first"], 5.0)
         for v in t[1:13]:
             live.update(t=v, x=1.0)
+        before = kernel_state(live)
         with self.assertRaisesRegex(ValueError, "outside the calendar"):
-            live.update(t=t[13], x=1.0)
+            live.update(t=t[13], x=1.0)                                 # after the range ends
+        self.assertEqual(kernel_state(live), before)                    # ... changed nothing
         with self.assertRaisesRegex(ValueError, "outside the calendar"):
             sig.live().warmup(t=t, x=np.ones(len(t)))
         panel = sig.live(universe=["A"])
@@ -815,17 +873,29 @@ class Oracles(unittest.TestCase):
         cal = describe(desc)
         sessions = oracle_sessions(desc, d0 - pd.Timedelta(days=3), d1 + pd.Timedelta(days=3))
         bar = rng.choice([15 * MIN, 30 * MIN])
+        start = rng.choice(["open", "mid", "out_of_hours"])   # how the stream starts (D5)
         t, x = session_rows([s for s in sessions if d0 <= pd.Timestamp(EPOCH_DAY) + pd.Timedelta(days=s[4]) <= d1],
-                            bar, nrng, drop=rng.choice([0.0, 0.05]), mid_start=rng.random() < 0.5)
+                            bar, nrng, drop=rng.choice([0.0, 0.05]), mid_start=start == "mid",
+                            start_out_of_hours=start == "out_of_hours")
         return desc, cal, sessions, bar, t, x
 
     def test_completed_and_so_far_bars_on_random_session_calendars(self):
-        for seed in range(12):
+        for seed in range(20):
             desc, cal, sessions, bar, t, x = self.random_case(seed)
             for spec in ("1D", "1W", "2h"):
                 with self.subTest(seed=seed, shape=desc["shape"], tz=desc["tz"], spec=spec):
                     period = 2 * H if spec == "2h" else spec
                     check_oracles(t, x, oracle_session_buckets(sessions, period), spec, bar, calendar=cal)
+
+    def test_random_cases_cover_starts_and_shapes(self):
+        shapes, starts = set(), set()
+        for seed in range(20):
+            desc, cal, sessions, bar, t, x = self.random_case(seed)
+            shapes.add(desc["shape"])
+            k, partial = rows_in(oracle_session_buckets(sessions, "1D"), t)
+            starts.add("out of hours" if k[0] < 0 else ("partial" if partial >= 0 else "at the open"))
+        self.assertEqual(starts, {"out of hours", "partial", "at the open"})
+        self.assertEqual(shapes, {"day", "break", "overnight", "overnight_break", "rolling"})
 
     def test_the_table_matches_the_independent_session_builder(self):
         for seed in range(40):
@@ -877,6 +947,101 @@ class Oracles(unittest.TestCase):
             for spec in ("1D", "1W", "month"):
                 with self.subTest(code=code, spec=spec):
                     check_oracles(t, x, oracle_session_buckets(sessions, spec), spec, bar, calendar=code)
+
+
+# --- invariants between timeframes on one calendar -------------------------------------------------
+def unions_signal(cal, bar):
+    b = f"{bar // MIN}min"
+
+    @signal
+    def unions(t: Time, x: Ratio) -> {"dmax": Ratio, "dclosed": Bool, "ddate": Ratio, "wmax": Ratio, "wclosed": Bool,
+                                      "wdate": Ratio, "mmax": Ratio, "mclosed": Bool, "mdate": Ratio,
+                                      "dcount": Ratio, "hcount": Ratio}:
+        day, week = timeframe("1D", calendar=cal, bar=b), timeframe("1W", calendar=cal, bar=b)
+        month, hour = timeframe("month", calendar=cal, bar=b), timeframe("1h", calendar=cal, bar=b)
+        return {"dmax": day.max(x), "dclosed": day.closed, "ddate": day.date,
+                "wmax": week.max(x), "wclosed": week.closed, "wdate": week.date,
+                "mmax": month.max(x), "mclosed": month.closed, "mdate": month.date,
+                "dcount": day.so_far.count(x), "hcount": hour.so_far.count(x)}
+    return unions
+
+
+def check_unions(cal, t, x, bar):
+    """A week's max is the max of its days' maxes, a month's likewise, and a row counts in a day
+    exactly when it counts in one of the day's hours: weeks and months are unions of sessions,
+    and a day is its session less its break (§3.2)."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", WeirWarning)
+        out = unions_signal(cal, bar).backtest(t=t, x=x)
+    days = out[out.dclosed == 1.0][["ddate", "dmax"]]
+    dates = pd.to_datetime(days.ddate.to_numpy().astype(np.int64), unit="D")
+    for flag, val, key, freq in (("wclosed", "wmax", "wdate", "W-SUN"), ("mclosed", "mmax", "mdate", "M")):
+        closes = out[out[flag] == 1.0]
+        assert len(closes), f"no {val} closed"
+        for _, row in closes.iterrows():
+            per = pd.Timestamp(int(row[key]), unit="D").to_period(freq)
+            want = days.dmax[(dates.to_period(freq) == per)].to_numpy()
+            want = np.nanmax(want) if len(want) and not np.isnan(want).all() else np.nan
+            assert same([row[val]], [want]), f"{val} of {per} is not the max of its days' max"
+    after = np.flatnonzero(out.dclosed.to_numpy() == 1.0)[0] + 1    # past the stream's first, maybe partial, day
+    d, h = out.dcount.to_numpy()[after:], out.hcount.to_numpy()[after:]
+    assert np.array_equal(np.isnan(d), np.isnan(h)), "a row counts in a day but in none of its hours, or back"
+
+
+def union_cases(n=10):
+    for seed in range(n):
+        rng = random.Random(500 + seed)
+        nrng = np.random.default_rng(500 + seed)
+        d0 = pd.Timestamp(f"{rng.choice([2019, 2024])}-{rng.choice(['02-25', '09-20', '10-20'])}")
+        d1 = d0 + pd.Timedelta(days=75)
+        desc = random_desc(rng, d0, d1)
+        cal = describe(desc)
+        sessions = cal.sessions(d0.date(), d1.date())
+        bar = 30 * MIN
+        t, x = session_rows(sessions, bar, nrng, drop=0.0, drop_last=0.3, drop_sessions=0.03, out_of_hours=0.3,
+                            nan=0.0, start_out_of_hours=True)
+        x[np.isnan(lookup(cal.table("1h"), t)[0])] = 999.0          # rows between sessions: count nowhere
+        yield seed, desc, cal, t, x, bar
+
+
+class Unions(unittest.TestCase):
+    def test_weeks_and_months_are_unions_of_sessions(self):
+        for seed, desc, cal, t, x, bar in union_cases():
+            with self.subTest(seed=seed, shape=desc["shape"]):
+                check_unions(cal, t, x, bar)
+
+    @needs_xc
+    def test_on_exchange_calendars(self):
+        for code in ("XNYS", "CMES", "XHKG"):
+            with self.subTest(code=code):
+                cal = calendars.resolve(code)
+                sessions = cal.sessions(dt.date(2024, 2, 26), dt.date(2024, 5, 31))
+                t, x = session_rows(sessions, 30 * MIN, np.random.default_rng(3), drop=0.0, out_of_hours=0.3,
+                                    nan=0.0, start_out_of_hours=True)
+                x[np.isnan(lookup(cal.table("1h"), t)[0])] = 999.0
+                check_unions(code, t, x, 30 * MIN)
+
+    def test_a_row_between_sessions_counts_in_no_bar(self):
+        t = np.r_[grid("2024-03-04 09:30", "2024-03-04 16:00", "30min", NY), us("2024-03-05 18:00", NY),
+                  grid("2024-03-06 09:30", "2024-03-06 16:00", "30min", NY)]
+        x = np.ones(len(t))
+        x[13] = 999.0                                                   # Tuesday 18:00, post-market
+        for spec in ("1D", "1W", "month"):
+            with self.subTest(spec=spec):
+                self.assertTrue(np.isnan(accessor(spec, 30 * MIN, "max", so_far=True, calendar=NYSE_2024)
+                                         .backtest(t=t, x=x)[13]))
+        brk = Calendar.session("Asia/Hong_Kong", "09:30", "16:00", breaks=("12:00", "13:00"), start="2024-01-01",
+                               end="2024-12-31")
+        t = grid("2024-03-04 09:30", "2024-03-04 16:00", "30min", "Asia/Hong_Kong")
+        x = np.where((t >= us("2024-03-04 12:00", "Asia/Hong_Kong")) & (t < us("2024-03-04 13:00", "Asia/Hong_Kong")),
+                     50.0, 1.0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", WeirWarning)
+            for spec in ("1D", "1h", "1W"):
+                with self.subTest(spec=spec):
+                    got = accessor(spec, 30 * MIN, "max", so_far=True, calendar=brk).backtest(t=t, x=x)
+                    self.assertTrue(np.isnan(got[x == 50.0]).all())     # the lunch break counts nowhere
+                    self.assertEqual(np.nanmax(got), 1.0)
 
 
 # --- the guarantees on random programs drawing calendars ------------------------------------------
@@ -1022,6 +1187,40 @@ class PlantedBugs(unittest.TestCase):
         bug = mock.patch.object(calendars.Calendar, "early_close", staticmethod(lambda early, regular: regular))
         with self.planted(bug):
             self.assert_caught(check)                                                    # the oracle
+
+    def test_weeks_as_one_continuous_span(self):
+        cases = list(union_cases(4))
+        for _, _, cal, t, x, bar in cases:
+            check_unions(cal, t, x, bar)
+
+        def check():
+            for _, _, cal, t, x, bar in cases:
+                check_unions(cal, t, x, bar)
+        bug = mock.patch.object(calendars, "group_parts", lambda parts: [(parts[0][0], parts[-1][1])])
+        with self.planted(bug):
+            self.assert_caught(check)                                                    # the union invariant
+
+    def test_a_stream_starting_out_of_hours_drops_the_next_bucket(self):
+        case = Oracles("test_completed_and_so_far_bars_on_random_session_calendars")
+        seeds = [s for s in range(20) if rows_in(oracle_session_buckets(case.random_case(s)[2], "1D"),
+                                                 case.random_case(s)[4])[0][0] < 0]
+        self.assertTrue(seeds)
+
+        def check():
+            for seed in seeds:
+                desc, cal, sessions, bar, t, x = case.random_case(seed)
+                check_oracles(t, x, oracle_session_buckets(sessions, "1D"), "1D", bar, ("first",), calendar=cal)
+        check()
+        real = engine_py.Tf.step
+
+        def step(self, x, t):  # the first row out of hours makes the next bucket partial
+            first = not self.started
+            out = real(self, x, t)
+            if first and self.table is not None and not self.open:
+                self.counting = False
+            return out
+        with mock.patch.object(engine_py.Tf, "step", step):
+            self.assert_caught(check)                                                    # the random oracle
 
     def test_dst_with_a_fixed_offset(self):
         real = calendars.instant

@@ -1115,7 +1115,7 @@ class Tf:
             start, end, date, inside = self._lookup(t)
         if not self.started:                      # 1. the first row: a partial first bucket doesn't count
             self.started = True
-            self.counting = (not inside) or t == start   # a stream that starts out of hours saw the next open
+            self.counting = t <= start           # the stream saw the bucket start (out of hours before it opened)
         if self.open and t >= self.end:           # 2. a bucket whose last bar never came
             self._finish()
         if not self.open and inside:              # 3. open the row's bucket
@@ -1126,9 +1126,9 @@ class Tf:
             self._reset()
         if not self.open:                         # a row in no bucket (a break, a weekend, out of hours)
             return self._output(NAN)
-        if not _isnan(x):                         # 4. accumulate
+        if inside and not _isnan(x):              # 4. accumulate (a row between a bucket's sessions doesn't)
             self._add(x)
-        developing = self._value() if self.counting else NAN
+        developing = self._value() if self.counting and inside else NAN
         if self._reaches(t, self.end):            # 5. the clock rule
             self._finish()
         return self._output(developing)
@@ -1142,8 +1142,8 @@ class Tf:
             from .calendars import range_error
             raise range_error("t", None, t, tab)
         self.cursor = cur
-        start, end, date = tab.bucket(cur)
-        return start, end, date, start <= t
+        start, end, date, part = tab.bucket(cur)
+        return start, end, date, part <= t
 
     def _output(self, developing):
         if self.so_far:                           # 6. output
@@ -1256,8 +1256,8 @@ def warn_straddling(ir, columns, presence=None, rows=None) -> None:
             bad = np.flatnonzero(period - r < bar)
         else:
             from .calendars import get_table
-            starts, ends, _ = get_table(int(tid)).arrays(float(us.min()), float(us.max()) + bar)
-            j = np.searchsorted(ends, us, side="right")           # the first bucket ending after t
+            starts, ends = get_table(int(tid)).part_arrays(float(us.min()), float(us.max()) + bar)
+            j = np.searchsorted(ends, us, side="right")           # the first in-session part ending after t
             inside = j < len(ends)
             jj = np.minimum(j, len(ends) - 1)
             nxt = np.where(starts[jj] <= us, ends[jj], starts[jj])  # its end if t is in it, else its start
