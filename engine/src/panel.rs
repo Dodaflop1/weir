@@ -264,7 +264,7 @@ fn execute(ir: &Ir, layout: &Layout, compact: &[Vec<f64>], n: usize, t: usize)
                     let args: Vec<&[f64]> = p.args.iter().map(|&a| col(a)).collect();
                     let mut state = (**p).clone(); // fresh state for this run
                     state.add_lanes(n);
-                    run_portfolio(&mut state, &args, &mut mine, layout, t);
+                    run_portfolio(&mut state, &args, &mut mine, layout, t, &mut overflow);
                 }
                 for (j, o) in mine.into_iter().enumerate() {
                     bufs[slot[i + j]] = o;
@@ -304,7 +304,10 @@ fn execute(ir: &Ir, layout: &Layout, compact: &[Vec<f64>], n: usize, t: usize)
 /// As for `CsBlock`, the args and outputs are transposed a block of rows at
 /// a time, reading and writing each lane's slice in order, so the gather and
 /// the scatter stay in cache however many lanes there are.
-fn run_portfolio(state: &mut Portfolio, args: &[&[f64]], mine: &mut [Vec<f64>], layout: &Layout, t: usize) {
+/// Overflows (a tick, or a lot the node can't apply, design 0015 §14) go to
+/// `panel_overflow` with the `(row, lane)` they happened at.
+fn run_portfolio(state: &mut Portfolio, args: &[&[f64]], mine: &mut [Vec<f64>], layout: &Layout, t: usize,
+                 panel_overflow: &mut PanelOverflow) {
     const B: usize = PORTFOLIO_BLOCK_ROWS;
     let (steps, off) = (&layout.steps[..], &layout.off[..]);
     let (n, n_args, n_out) = (state.lanes(), portfolio::N_ARGS, portfolio::N_OUT);
@@ -316,7 +319,7 @@ fn run_portfolio(state: &mut Portfolio, args: &[&[f64]], mine: &mut [Vec<f64>], 
     let mut present = vec![false; n];
     let mut row_args = vec![NAN; n_args * n];
     let mut out = vec![NAN; n * n_out];
-    let mut overflow = Overflow::default(); // nothing overflows without ticks (phase 3)
+    let mut overflow = Overflow::default();
     let mut r0 = 0;
     while r0 < t {
         let r1 = (r0 + B).min(t);
@@ -346,7 +349,12 @@ fn run_portfolio(state: &mut Portfolio, args: &[&[f64]], mine: &mut [Vec<f64>], 
                     }
                 }
             }
+            let before = overflow.count;
             portfolio_row(state, &present, &row_args, &mut out, &mut overflow, r0 + rr);
+            if overflow.count > before {
+                let lane = state.take_overflow_lane().unwrap_or(0);
+                panel_overflow.add(overflow.count - before, r0 + rr, lane);
+            }
             for l in 0..n {
                 if present[l] {
                     for m in 0..n_out {

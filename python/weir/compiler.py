@@ -45,6 +45,11 @@ PORTFOLIO_IR_VERSION = 9
 # IR 10, with declaration lines, by `save()` and by `to_text()` alike; every
 # other program keeps its version.
 TWO_EXITS_IR_VERSION = 10
+# IR 11 is IR 10 plus portfolios on a tick grid: a `portfolio` line with two
+# more params, the tick's numerator and denominator (design 0015, phase 3).
+# Only such programs are written as IR 11; lots and `min_notional` are values
+# IR 9 already carries.
+TICKED_PORTFOLIO_IR_VERSION = 11
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -188,8 +193,10 @@ class IR:
         design 0004) is IR 6 and has a ``lanes 1`` line after ``inputs``.
         A panel strategy's account total makes it IR 8, a portfolio IR 9, and
         a broker with two exit slots (design 0016) IR 10, all with declaration
-        lines."""
-        if self.two_exits:
+        lines; a portfolio on a tick grid is IR 11."""
+        if self.ticked_portfolio:
+            lines = [f"weir-ir {TICKED_PORTFOLIO_IR_VERSION}", *self.declarations()]
+        elif self.two_exits:
             lines = [f"weir-ir {TWO_EXITS_IR_VERSION}", *self.declarations()]
         elif self.portfolio:
             lines = [f"weir-ir {PORTFOLIO_IR_VERSION}", *self.declarations()]
@@ -246,6 +253,24 @@ class IR:
     def portfolio(self) -> bool:
         """Whether the program has a portfolio node (design 0015; IR 9)."""
         return any(n.op == PORTFOLIO_OP for n in self.walk())
+
+    @cached_property
+    def ticked_portfolio(self) -> bool:
+        """Whether the program has a portfolio on a tick grid (design 0015, phase 3; IR 11)."""
+        return any(n.op == PORTFOLIO_OP and len(n.params) > 13 for n in self.walk())
+
+    @cached_property
+    def lots(self) -> bool:
+        """Whether a portfolio rounds to lots (design 0015, D8): its lot slot isn't the constant NaN."""
+        nodes = self.nodes
+        return any(n.op == PORTFOLIO_OP and not (nodes[n.args[5]].op == "const" and math.isnan(nodes[n.args[5]].params[0]))
+                   for n in nodes)
+
+    @cached_property
+    def counts_overflow(self) -> bool:
+        """Whether a run counts fixed-point overflows (and warns): a ticked program, or one whose
+        portfolio rounds to lots, which counts a lot it can't apply there (design 0015, §14)."""
+        return self.ticked or self.lots
 
     @cached_property
     def timeframes(self) -> bool:
@@ -330,6 +355,8 @@ class _Lowerer:
             args = tuple(memo[id(a)] for a in e.args)
             if e.op == "broker":
                 params = tuple(float(p) for p in e.params[:15]) + e.params[15:]
+            elif e.op == PORTFOLIO_OP:  # a tick's numerator and denominator stay integers (IR 11)
+                params = tuple(float(p) for p in e.params[:13]) + e.params[13:]
             else:
                 params = e.params if e.op in _TICK_PARAMS else tuple(float(p) for p in e.params)
             if e.op == "const" and math.isnan(params[0]):
@@ -907,11 +934,12 @@ class Signal:
         other; their node lines include IR 6's ``lanes 1``, and Rust runs them
         with ``Program::backtest_panel`` and ``PanelStream``. A panel
         strategy's account total is IR 8, a portfolio (design 0015) IR 9 and
-        a broker with two exit slots (design 0016) IR 10; every other program
-        is IR 7."""
+        a broker with two exit slots (design 0016) IR 10, a portfolio on a tick
+        grid IR 11; every other program is IR 7."""
         self._check_saveable()
         from . import __version__
-        version = (TWO_EXITS_IR_VERSION if self.ir.two_exits else PORTFOLIO_IR_VERSION if self.ir.portfolio
+        version = (TICKED_PORTFOLIO_IR_VERSION if self.ir.ticked_portfolio
+                   else TWO_EXITS_IR_VERSION if self.ir.two_exits else PORTFOLIO_IR_VERSION if self.ir.portfolio
                    else ACCOUNT_IR_VERSION if self.ir.account else SAVED_IR_VERSION)
         lines = [f"weir-ir {version}", f"writer weir-signals {__version__}",
                  f"signal {'_'.join(self.name.split()) or 'signal'}"]

@@ -227,7 +227,7 @@ pub struct Overflow {
 
 impl Overflow {
     #[inline]
-    fn record(&mut self, row: usize) -> f64 {
+    pub(crate) fn record(&mut self, row: usize) -> f64 {
         self.first_row = if self.count == 0 { row } else { self.first_row.min(row) };
         self.count += 1;
         NAN
@@ -369,7 +369,7 @@ impl Retick {
     }
 }
 
-fn gcd(mut a: u128, mut b: u128) -> u128 {
+pub(crate) fn gcd(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
         (a, b) = (b, a % b);
     }

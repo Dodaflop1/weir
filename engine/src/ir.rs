@@ -22,9 +22,11 @@ use crate::stream::run_row;
 /// total of a panel strategy (design 0004, phase 5). IR 9 is IR 8 plus
 /// `portfolio`, the portfolio broker (design 0015). IR 10 is IR 9 plus
 /// brokers with two exit slots: the "reverse" policy with a market-on-close
-/// argument, 18 outputs (design 0016, `broker::TWO_EXITS_VERSION`).
+/// argument, 18 outputs (design 0016, `broker::TWO_EXITS_VERSION`). IR 11
+/// is IR 10 plus portfolios on a tick grid: a `portfolio` line with two more
+/// params, the tick's numerator and denominator (design 0015, phase 3).
 pub(crate) const MIN_VERSION: u32 = 1;
-pub(crate) const MAX_VERSION: u32 = 10;
+pub(crate) const MAX_VERSION: u32 = 11;
 
 /// The first version with declaration lines (`input`, `output`, `signal`, `writer`, `derived`).
 pub(crate) const DECLS_VERSION: u32 = 7;
@@ -38,6 +40,9 @@ pub(crate) const ACCOUNT_VERSION: u32 = 8;
 
 /// The first version with `portfolio` (design 0015).
 pub(crate) const PORTFOLIO_VERSION: u32 = 9;
+
+/// The first version with a `portfolio` on a tick grid (design 0015, phase 3).
+pub(crate) const TICKED_PORTFOLIO_VERSION: u32 = 11;
 
 /// A parse error: the 1-based line it is on (0 when it is about the whole
 /// text) and a message. `unsupported` names a well-formed feature this engine
@@ -433,6 +438,20 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize) -> Res
             ops.push(make_fixed(head, &args, &tokens, ln)?);
             continue;
         }
+        if head == "portfolio" && np == portfolio::N_PARAMS + 2 {
+            // a portfolio on the tick grid (IR 11): the usual params, then the tick's numerator and denominator
+            if depth > 0 {
+                return Err(perr(ln, "`portfolio` inside a scan body: a scan steps per lane"));
+            }
+            let tokens = tokens.collect::<Res<Vec<_>>>()?;
+            let (params, tick) = tokens.split_at(portfolio::N_PARAMS);
+            let params = params.iter().map(|p| p.parse().map_err(|_| perr(ln, "bad param")))
+                .collect::<Res<Vec<f64>>>()?;
+            let scale = tick_scale("portfolio", tick[0], tick[1], ln)?;
+            let p = Portfolio::with_ticks(&args, &params, Some(scale)).map_err(|e| perr(ln, e))?;
+            ops.push(Op::Portfolio(Box::new(p)));
+            continue;
+        }
         if head == "broker" && np == broker::N_PARAMS + 2 {
             // a broker on the tick grid: the usual params, then the tick's numerator and denominator
             let tokens = tokens.collect::<Res<Vec<_>>>()?;
@@ -458,11 +477,6 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize) -> Res
                 return Err(perr(ln, "`portfolio` inside a scan body: a scan steps per lane"));
             }
             let p = Portfolio::new(&args, &params).map_err(|e| perr(ln, e))?;
-            // the lot slot (arg 5): lots arrive in phase 3 of design 0015
-            if !matches!(ops[p.args[5]], Op::Const(c) if c.is_nan()) {
-                return Err(perr(ln, "`portfolio`: lots (arg 5) arrive in phase 3 of design 0015; \
-                                     the slot must be a constant NaN"));
-            }
             ops.push(Op::Portfolio(Box::new(p)));
             continue;
         }
@@ -966,6 +980,10 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
         }
         if lanes_line.is_none() {
             return Err(perr(0, "a program with `portfolio` needs a `lanes 1` line after `inputs`"));
+        }
+        if version < TICKED_PORTFOLIO_VERSION && ops.iter().any(|op| matches!(op, Op::Portfolio(p) if p.ticked())) {
+            return Err(perr(0, format!("a `portfolio` on a tick grid needs IR {TICKED_PORTFOLIO_VERSION} or later \
+                                        (this file is IR {version})")));
         }
     }
     let mut last_use = vec![0usize; ops.len()];
