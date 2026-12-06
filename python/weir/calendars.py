@@ -288,7 +288,9 @@ class Calendar:
                                  "or describe the sessions yourself with `Calendar(...)` / `Calendar.session(...)`"]
                                 ) from None
         try:
-            xcls = type(xc.get_calendar(code, start="2020-01-02", end="2020-12-31"))  # its class, for its bounds
+            # its class, for its bounds: from the package's own default calendar, which every code can build
+            # (a fixed year could fall outside a young exchange's data); only the class's bounds are read from it
+            xcls = type(xc.get_calendar(code))
         except Exception as e:  # InvalidCalendarName
             raise CalendarError(f"exchange calendar {code!r}: {e}",
                                 ["see `exchange_calendars.get_calendar_names()` for the codes"]) from None

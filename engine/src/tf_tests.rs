@@ -289,7 +289,7 @@ fn the_cursor_jumps_over_long_gaps() {
 
 #[test]
 fn malformed_tables_are_refused() {
-    let bad: [(&[&str], &[&str], &str); 25] = [
+    let bad: [(&[&str], &[&str], &str); 27] = [
         (&["shape 1 5 3"], &["run 1 0 0 0 0 0"], "starts at 0"),
         (&["shape 2 0 3 2 2"], &["run 1 0 0 0 0 0"], "with a gap"),
         // the canonical form (review of LUC-72): each of these is the table `run 4 0 10 0 1 0`, spelled otherwise
@@ -303,6 +303,9 @@ fn malformed_tables_are_refused() {
         (&["shape 1 0 3", "shape 1 0 3"], &["run 4 0 10 0 1 0"], "repeats an earlier shape"),
         (&["shape 2 0 2 2 1"], &["run 4 0 10 0 1 0"], "with a gap"),
         (&["shape 1 0 3"], &["group 3 100 7 1", "run 2 0 10 0 1 0", "run 2 300 10 21 1 0"], "once more"),
+        (&["shape 1 0 3"], &["group 2 200 14 2", "run 2 0 10 0 1 0", "run 2 100 10 7 1 0"], "repeats a block of 1"),
+        (&["shape 1 0 3"], &["group 3 210 21 3", "run 2 0 10 0 1 0", "run 2 70 10 7 1 0", "run 2 140 10 14 1 0"],
+         "repeats a block of 1"),
         // a date beyond 2^53 at a corner other than the last bucket of the last repetition
         (&["shape 1 0 5"], &["group 3 20 -100 1", "run 2 0 10 -9007199254740981 200 0"], "beyond 2^53"),
         (&["shape 1 0 0"], &["run 1 0 0 0 0 0"], "at least 1"),
@@ -318,6 +321,8 @@ fn malformed_tables_are_refused() {
         (&["shape 1 0 3"], &["group 3 5000000000000000 0 1", "run 2 0 10 0 1 0"], "beyond 2^53"),
         (&["shape 1 0 3"], &[], "at least one bucket"),
     ];
+    // two weeks a week apart, repeated every two weeks less an hour (a change of offset): not a doubled week
+    assert!(table(&["shape 1 0 3"], &["group 3 1390 14 2", "run 2 0 10 0 1 0", "run 2 700 10 7 1 0"]).is_ok());
     for (shapes, entries, why) in bad {
         match table(shapes, entries) {
             Err(e) => assert!(e.contains(why), "{entries:?}: {e} (expected {why:?})"),

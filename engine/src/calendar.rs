@@ -25,8 +25,9 @@
 //! shapes are distinct, all used and numbered in order of first use, with a
 //! gap between two parts; a run is as long as it goes (no run continues the
 //! one before it, in a block, across a repetition or after a group); a run of
-//! one bucket has steps of 0; a group repeats at least twice, saves lines, and
-//! is followed by no further repetition of its block. Which block length the
+//! one bucket has steps of 0; a group repeats at least twice, saves lines, is
+//! followed by no further repetition of its block, and its block isn't itself
+//! a shorter block repeated. Which block length the
 //! encoder groups at each run (the one covering the most runs per line) is not
 //! checked: a file grouped otherwise has the same buckets and another
 //! fingerprint.
@@ -324,6 +325,23 @@ impl Builder {
         if period < block_end - b0 {
             return Err((0, format!("a group's repetitions overlap: period {period} is shorter than its block \
                                     ({})", block_end - b0)));
+        }
+        // a block that is itself a shorter block repeated is that shorter block's group, repeated more often
+        let block = &self.runs[first..];
+        for d in (1..n).filter(|d| n % d == 0) {
+            let (p, dp) = (block[d].start - block[0].start, block[d].date - block[0].date);
+            let k = (n / d) as i128; // the shorter block, every p, k times a repetition: the same shift as `period`
+            let repeats = i128::from(period) == k * i128::from(p)
+                && i128::from(dperiod) == k * i128::from(dp)
+                && (0..n - d).all(|j| {
+                let (a, b) = (&block[j], &block[j + d]);
+                (a.n, a.step, a.dstep, a.shape) == (b.n, b.step, b.dstep, b.shape)
+                    && b.start - a.start == p
+                    && b.date - a.date == dp
+            });
+            if repeats {
+                return Err((0, format!("a group's block of {n} runs repeats a block of {d}: group that one")));
+            }
         }
         // the block's last run and the next repetition's first may not merge either
         let (head_run, tail_run) = (self.runs[first], self.runs[self.runs.len() - 1]);

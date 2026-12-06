@@ -258,6 +258,30 @@ class ExchangeDefaultRange(unittest.TestCase):
                     out = self.run_shifted(1, "load", other, path).splitlines()
                     self.assertEqual(len(out), 2, out)
 
+    def test_every_exchange_code_resolves_with_its_default_range_clipped_to_its_bounds(self):
+        # XDFM's data starts in 2022 and XSAU's in 2021: the default range is clipped to them (review of LUC-72)
+        import datetime as dt
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            for code in xc.get_calendar_names(include_aliases=False):
+                with self.subTest(code=code):
+                    cls = type(xc.get_calendar(code))
+                    lo, hi = cls.bound_min(), cls.bound_max()
+                    d0 = max(dt.date(2000, 1, 1), lo.date() if lo is not None else dt.date(2000, 1, 1))
+                    d1 = min(dt.date(2035, 12, 31), hi.date() if hi is not None else dt.date(2035, 12, 31))
+                    try:
+                        xc.get_calendar(code, start=str(d0), end=str(d1))
+                    except Exception as e:  # pragma: no cover: a range the package itself can't build
+                        self.skipTest(f"exchange_calendars can't build {code} over {d0}..{d1}: {e}")
+                    cal = Calendar.exchange(code)
+                    self.assertGreaterEqual(cal.start, d0)
+                    self.assertLessEqual(cal.end, d1)
+                    self.assertLessEqual((cal.start - d0).days, 10)   # the first session on or after the start
+                    self.assertLessEqual((d1 - cal.end).days, 10)
+        xdfm = Calendar.exchange("XDFM")
+        self.assertEqual(str(xdfm.start), "2022-01-03")
+        self.assertEqual(str(Calendar.exchange("XDFM", start="2023-01-02", end="2024-12-31").start), "2023-01-02")
+
     def test_start_and_end_still_override(self):
         cal = Calendar.exchange("XNYS", start="2024-01-01", end="2024-12-31")
         self.assertEqual((str(cal.start), str(cal.end)), ("2024-01-02", "2024-12-31"))
