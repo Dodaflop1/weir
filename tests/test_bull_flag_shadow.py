@@ -674,6 +674,66 @@ class Report(unittest.TestCase):
 Prereg_pin = SH.PINNED_FINGERPRINT
 
 
+@needs_calendar
+class Daily(unittest.TestCase):
+    """shadow.py --daily, which shadow_daily.sh runs: the latest session, the backfill, the summary."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.fetch = Fake(*synthetic())
+
+    def daily(self, now, **kw):
+        out = os.path.join(self.dir, "summary.md")
+        code, target, wrote = SH.daily(self.fetch, os.path.join(self.dir, "ledger"), now=pd.Timestamp(now, tz="UTC"),
+                                       summary=out, engine="test", control_runs=0, say=lambda s="": None, **kw)
+        return code, target, wrote, open(out, encoding="utf-8").read()
+
+    def test_the_latest_session_then_a_backfill_oldest_first_and_a_noop_rerun(self):
+        with prereg(COUNT_FROM="2026-02-13"):
+            code, target, wrote, md = self.daily("2026-03-20 21:30")
+            self.assertEqual((code, target, wrote), (0, dt.date(2026, 3, 20), True))
+            # within 29 days of 20 March 21:30 UTC (Yahoo's fetcher has the same limit): from 20 February on is
+            # backfilled; 13, 17, 18 and 19 February are lost (16 February is Presidents' Day)
+            want = [dt.date(2026, 3, 20)] + [d for d, _, _ in SH._sessions(dt.date(2026, 2, 20), dt.date(2026, 3, 19))]
+            self.assertEqual(self.fetch.asked, want)
+            self.assertIn("Lost (beyond Yahoo's 30 days, or failed today): 2026-02-13, 2026-02-17, 2026-02-18, 2026-02-19", md)
+            self.assertIn("### 2026-03-18 (backfill): ok", md)
+            self.assertIn("| 5m pattern | 2 | 2 | 2 | 2 |", md)          # 18 March: AAA and BBB
+            self.assertIn("Engine: **test**", md)
+            before = files(os.path.join(self.dir, "ledger"))
+            code, target, wrote, md = self.daily("2026-03-20 22:30")
+            self.assertEqual((code, wrote), (0, False))
+            self.assertIn("2026-03-20 is already in the ledger: nothing to do", md)
+            self.assertEqual(files(os.path.join(self.dir, "ledger")), before)
+            self.assertEqual(len(self.fetch.asked), len(want))           # nothing fetched again
+
+    def test_a_parity_failure_is_exit_2_and_said_in_the_summary(self):
+        old = SH.check_backtest_of_log
+        SH.check_backtest_of_log = lambda r: ["column position"]
+        try:
+            code, target, wrote, md = self.daily("2026-03-18 21:30")
+        finally:
+            SH.check_backtest_of_log = old
+        self.assertEqual((code, wrote), (SH.EXIT_PARITY, False))
+        self.assertIn("FAILED (exit 2)", md)
+        self.assertIn("WEIR BUG", md)
+
+    def test_a_network_failure_is_exit_3(self):
+        def down(day):
+            raise SH.FetchError("ConnectionError: no route to host")
+
+        self.fetch = down
+        code, target, wrote, md = self.daily("2026-03-18 21:30")
+        self.assertEqual(code, SH.EXIT_DATA)
+        self.assertIn("NETWORK/DATA FAILURE: ConnectionError", md)
+
+    def test_a_weekend_checks_the_last_session(self):
+        code, target, wrote, md = self.daily("2026-03-21 18:00")         # a Saturday
+        self.assertEqual((code, target), (0, dt.date(2026, 3, 20)))
+        self.assertIn("2026-03-21 is not a session", md)
+
+
 @unittest.skipUnless(HAVE_CACHE and HAVE_CALENDAR, "needs the study's download (python fetch_data.py) and "
                                                    "exchange_calendars")
 class StudyDays(unittest.TestCase):

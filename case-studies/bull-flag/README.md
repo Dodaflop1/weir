@@ -214,6 +214,16 @@ Without `--day`, a run on a weekend or a holiday prints "not a session" and exit
    - **One commit per day.** The three files are written to temporary files first and then replaced, `days.csv` last: it is the commit record, and the report ignores ledger and control rows whose date has no `days.csv` row (a run killed half-way); the next run drops them. A lock file (`shadow/.lock`) keeps a second run out; a run that finds it held stops at once.
    - **Re-runs.** Running a day again replaces its rows and says so; the replaced ledger and days rows are kept in `revisions.csv` (append-only) with the reason (`--reason`).
 
+**The daily schedule** runs `bash case-studies/bull-flag/shadow_daily.sh` from the repository root of a fresh checkout of main, after the close (weekdays, 17:17 New York). The script:
+
+1. Installs `numpy pandas requests exchange_calendars` and builds the Rust engine; if the build fails, the Python engine runs, and the summary names the engine.
+2. Restores the ledger from the data branch `bull-flag-shadow-ledger` into a separate git worktree. The first run starts empty, and the ledger never goes to main.
+3. Runs `shadow.py --daily`: the latest completed session, then every session from `COUNT_FROM` without a ledger row that Yahoo still serves, oldest first. Older ones stay lost. A session already in the ledger isn't run again, so a second run is a no-op; `--day D --reason ...` re-runs one as a recorded revision.
+4. Commits the ledger's CSVs and the day's markdown summary (`shadow/summaries/YYYY-MM-DD.md`) to the data branch in one plain commit and pushes, retrying network errors.
+5. Prints the summary, ending with the commit sha. The same text is in `$SHADOW_SUMMARY` (default `/tmp/bull-flag-shadow-summary.md`).
+
+Exit codes are 0 (ok, or not a session), 2 (a Weir bug), 3 (network or data) and anything else for an unexpected error. On a failure the summary still says what failed. `--dry-run` uses the scratch branch `bull-flag-shadow-ledger-dryrun` instead (or `--branch NAME`).
+
 It runs unattended: no prompts, and a failure is a non-zero exit with one clear line: 2 live != backtest (a Weir bug), 3 a network or data failure (Yahoo unreachable, a screener answer cut short, more than 1% of the candidates without bars, the session not closed yet, a day past Yahoo's 30 days), 4 a missing package, 5 refused (the rules differ from the pre-registered fingerprint, or from the ledger's), 6 the ledger is locked. Exit code 1 is left to Python (an unexpected error). The daily schedule is set up separately.
 
 What the shadow run is not: it replays each day after the close, with the bars Yahoo serves then, rather than polling during the day (Yahoo has no streaming API; a process polling every minute would get the same bars a few seconds late, unless Yahoo revises them). Its universe is chosen from the day's own high, which only a replay can know; this doesn't change any trade, because sleeves never interact and a stock that can't pass the filter never trades. Unlike the backtest, its universe is the day's real listing, so there is no survivorship gap. The buy-stop is still missing (see Gaps in Weir).

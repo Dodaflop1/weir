@@ -1012,6 +1012,100 @@ def backtest_reference(out: str, say=print) -> None:
     say(f"   written to {out}")
 
 
+# =============================================================================
+# The daily run (shadow_daily.sh): the latest session, then a backfill, and a markdown summary
+# =============================================================================
+def engine_name() -> str:
+    from weir import engine_rust
+    return "rust" if engine_rust.available() else "python"
+
+
+def _md_day(day: str, days: pd.DataFrame, led: pd.DataFrame) -> list:
+    r = days[days["date"].astype(str) == day]
+    if not len(r):
+        return [f"No ledger row for {day}."]
+    r = r.iloc[0]
+    out = [f"Scan: {r['scan']}, {int(r['symbols_scanned']):,} stocks scanned, {int(r['candidates'])} candidates fetched, "
+           f"{int(r['empty_bars'])} without bars. Parity: live == backtest bit for bit: **{r['live_equals_backtest']}**.",
+           "", "| variant | candidate stock-days | eligible | setups | trades | P&L (1c/share) | avg R |",
+           "|---|---:|---:|---:|---:|---:|---:|"]
+    for variant, (tf, _) in HEADLINE.items():
+        t = led[(led["date"].astype(str) == day) & (led["variant"] == variant)]
+        R = t["R"].to_numpy(dtype=float)
+        avg = f"{np.nanmean(R):+.2f}" if np.isfinite(R).any() else "-"
+        out.append(f"| {variant} | {int(r[f'stock_days_{tf}'])} | {int(r[f'eligible_{tf}'])} | "
+                   f"{int(r[f'setups_{variant}'])} | {len(t)} | ${t['pnl'].sum() if len(t) else 0.0:+,.2f} | {avg} |")
+    t = led[led["date"].astype(str) == day]
+    if len(t):
+        out += ["", "| variant | symbol | entry | exit | exit reason | R | P&L |", "|---|---|---|---|---|---:|---:|"]
+        out += [f"| {x['variant']} | {x['symbol']} | {x['entry_time']} ${x['entry_price']:.4g} | {x['exit_time']} "
+                f"${x['exit_price']:.4g} | {x['reason']} | {x['R']:+.2f} | ${x['pnl']:+,.2f} |" for _, x in t.iterrows()]
+    return out
+
+
+def daily(fetcher, ledger_dir: str, *, day: dt.date | None = None, now: pd.Timestamp | None = None,
+          summary: str | None = None, engine: str | None = None, control_runs: int = CONTROL_RUNS,
+          say=print) -> tuple:
+    """The scheduled run: the latest completed session (or `day`), then every session from COUNT_FROM up to it
+    with no days.csv row that Yahoo still serves (29 days), oldest first; sessions older than that stay lost.
+    A session already in the ledger is not run again, so a second run the same day is a no-op. Returns (exit
+    code, the session the run was for, whether anything was written); writes a markdown summary to `summary`."""
+    now = now if now is not None else pd.Timestamp.now(tz="UTC")
+    engine = engine or engine_name()
+    today = now.tz_convert(TZ).date()
+    target = day if day is not None else latest_session(now)
+    log, results, notes = [], [], []
+    collect = lambda s="": (log.append(s), say(s))  # noqa: E731
+    if session(today) is None and day is None:
+        notes.append(f"{today} is not a session (NYSE closed); checked the ledger for {target} and the backfill.")
+    have = set(load(ledger_dir)[0]["date"].astype(str))
+    todo = []
+    if session(target) is None:
+        notes.append(f"{target} is not a session: nothing to run.")
+    elif str(target) in have:
+        notes.append(f"{target} is already in the ledger: nothing to do (a no-op; `--day {target} --reason ...` "
+                     "re-runs it as a recorded revision).")
+    else:
+        todo.append(target)
+    lost_old, backfill = [], []
+    if session(target) is not None and str(target) > COUNT_FROM:
+        for d, _, _ in _sessions(dt.date.fromisoformat(COUNT_FROM), target - dt.timedelta(days=1)):
+            if str(d) in have:
+                continue
+            (backfill if now - pd.Timestamp(d, tz=TZ) <= pd.Timedelta(days=29) else lost_old).append(d)
+    todo += backfill
+    for d in todo:
+        collect(f"--- {d}{' (backfill)' if d in backfill else ''}")
+        code = run_day(d, fetcher, ledger_dir, now=now, control_runs=control_runs, say=collect)
+        results.append((d, code))
+    codes = [c for _, c in results]
+    code = (EXIT_PARITY if EXIT_PARITY in codes else EXIT_DATA if EXIT_DATA in codes else
+            next((c for c in codes if c), EXIT_OK))
+    days, led, _ = load(ledger_dir)
+    rep = []
+    report(ledger_dir, say=lambda s="": rep.append(s))
+    md = [f"## Bull flag shadow run: {target}", "",
+          f"Engine: **{engine}**. Rules fingerprint {fingerprint()} (pre-registered {PINNED_FINGERPRINT}). "
+          f"Run at {now:%Y-%m-%d %H:%M} UTC. Result: **{'OK' if code == 0 else f'FAILED (exit {code})'}**."]
+    md += [""] + [f"- {n}" for n in notes] if notes else []
+    for d, c in results:
+        md += ["", f"### {d}{' (backfill)' if d in backfill else ''}: "
+               + ("ok" if c == 0 else f"FAILED, exit {c}"), ""]
+        md += _md_day(str(d), days, led) if c == 0 else ["```text"] + [x for x in log if x][-15:] + ["```"]
+    failed = [str(d) for d, c in results if c]
+    lost = [str(d) for d in lost_old] + [x for x in failed if x != str(target)]
+    md += ["", "### Lost and backfilled sessions", "",
+           f"- Backfilled: {', '.join(str(d) for d, c in results if c == 0 and d in backfill) or 'none'}",
+           f"- Lost (beyond Yahoo's 30 days, or failed today): {', '.join(lost) or 'none'}"]
+    md += ["", "### Cumulative report", "", "```text"] + rep + ["```"]
+    text = "\n".join(md) + "\n"
+    if summary:
+        with open(summary, "w", encoding="utf-8") as f:
+            f.write(text)
+    say(text)
+    return code, target, any(c == 0 for c in codes)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--day", help="the session, YYYY-MM-DD (default: the latest completed NYSE session)")
@@ -1019,6 +1113,9 @@ def main(argv=None) -> int:
     ap.add_argument("--full-scan", action="store_true", help="scan every stock's 5-minute bars, not the screener")
     ap.add_argument("--cache", action="store_true", help="replay a day from the study's cached data/ (no network)")
     ap.add_argument("--ledger", default=LEDGER_DIR, help="the ledger directory (default: shadow/)")
+    ap.add_argument("--daily", action="store_true", help="the scheduled run: the latest session, a backfill and a "
+                    "markdown summary (shadow_daily.sh calls it)")
+    ap.add_argument("--summary", help="--daily: write the markdown summary to this file")
     ap.add_argument("--reason", default="re-run", help="why a day already in the ledger is run again (revisions.csv)")
     ap.add_argument("--fingerprint", action="store_true", help="print the rules' fingerprint")
     ap.add_argument("--backtest-reference", action="store_true",
@@ -1050,6 +1147,12 @@ def main(argv=None) -> int:
     except Exception as e:   # noqa: BLE001  the calendar package missing (CalendarError) or data/ missing
         say(f"SETUP FAILURE: {type(e).__name__}: {e}")
         return EXIT_SETUP
+    if a.daily:
+        code, target, wrote = daily(fetcher, a.ledger, day=day, summary=a.summary, say=say)
+        if a.summary:
+            with open(a.summary + ".day", "w") as f:       # for shadow_daily.sh: the session, and if anything changed
+                f.write(f"{target} {int(wrote)}\n")
+        return code
     return run_day(day, fetcher, a.ledger, reason=a.reason, say=say)
 
 
