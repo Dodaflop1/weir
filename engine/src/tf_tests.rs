@@ -552,6 +552,30 @@ fn fresh_marks_the_stale_lane() {
     assert_eq!(cells.len(), d.presence.iter().filter(|&&b| b).count());
 }
 
+/// A bucket shorter than the bar (design 0018, §14): hourly buckets of a
+/// 09:30-16:00 New York session, 45-minute bars from 10:00 on 4 and 5 March
+/// 2024 and a 20:00 row on the 4th. The 15:15 bar (to 16:00) completes
+/// 14:30-15:30, but 15:30-16:00 has ended by its end with no row, so it isn't
+/// fresh, nor at 20:00, until the next session's 10:00 row. This is the case
+/// that tells `t + bar` from `t`: compared at the row's start, 15:15 would be
+/// fresh. Python pins the same values (`ShortBuckets`).
+#[test]
+fn fresh_with_a_bucket_shorter_than_the_bar() {
+    let p = Program::load(golden_dir().join("..").join("fixtures").join("fresh_short_buckets.weir-ir")).unwrap();
+    const MIN: f64 = 60_000_000.0;
+    let day0 = 1_709_510_400_000_000.0; // 2024-03-04 00:00 UTC; New York is UTC-5 until 10 March
+    let mut t: Vec<f64> = (0..8).map(|k| day0 + 15.0 * 60.0 * MIN + 45.0 * MIN * f64::from(k)).collect();
+    t.push(day0 + 25.0 * 60.0 * MIN); // 20:00 New York
+    t.extend((0..8).map(|k| day0 + 39.0 * 60.0 * MIN + 45.0 * MIN * f64::from(k)));
+    let x: Vec<f64> = (0..t.len()).map(|i| i as f64).collect();
+    let want = [0., 1., 1., 1., 1., 1., 1., 0., 0., 1., 1., 1., 1., 1., 1., 1., 0.];
+    let cols = vec![t, x];
+    for (what, got) in [("batch", backtest(&p, &cols, batch::BLOCK)), ("live", live(&p, &cols, None)),
+                        ("restored at row 8", live(&p, &cols, Some(8)))] {
+        assert_eq!(got, want, "{what}");
+    }
+}
+
 #[test]
 fn planted_fresh_across_lanes_is_caught() {
     assert_caught(Bug::FreshAcrossLanes, || check_panel_golden(97));

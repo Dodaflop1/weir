@@ -1,6 +1,6 @@
 """A daily momentum filter on hourly bars, across a panel (design 0018, phase 4).
 
-Hold the 2 coins with the strongest 5-day momentum, decided on hourly bars.
+Buy the 2 coins with the strongest 5-day momentum, decided on hourly bars.
 The momentum is computed on completed UTC days (`timeframe("1D", bar="1h")`),
 so each coin's value changes once a day, on the bar that completes its day.
 
@@ -11,9 +11,16 @@ momentum is yesterday's (or older). `cs_top(mom, 2, among=day.fresh)` ranks
 only the coins whose last completed day is the latest day that has ended, so
 today's momentum is never ranked against a stale one. Orders are decided once
 a day per coin, on the bar that completes its day (`day.closed`), and held in
-between, so a coin that misses an hourly bar doesn't rotate the book. A stale
+between, so a coin that misses an ordinary hourly bar doesn't trade. A stale
 coin is left out of the ranking and keeps its position until it completes a
 day again.
+
+Each coin decides on its own closing bar, so the book can hold 3 coins for a
+day. If a leader misses its 23:00 bar, the others rank without it and the third
+coin enters; the late coin completes its day at 00:00, ranks among all of them
+and stays a leader. On this example's data that happens 4 times, for about a
+day each: 3 coins are held for 94 of the 1,250 hours. Each coin trades its own
+sleeve with its own cash, so the third position doesn't borrow from the others.
 
     python examples/daily_filter.py
 """

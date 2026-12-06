@@ -602,6 +602,17 @@ class ShortBuckets(unittest.TestCase):
     def test_xnys(self):
         self.check("XNYS")
 
+    def test_the_rust_fixture_is_this_program(self):
+        """``tests/fixtures/fresh_short_buckets.weir-ir``, which Rust's
+        ``fresh_with_a_bucket_shorter_than_the_bar`` pins to the same values, is this program on the session."""
+        @signal
+        def fresh_short_buckets(t: Time, x: Ratio) -> Bool:
+            return timeframe("1h", calendar=SESSION_NY, bar="45min").fresh
+        with open(os.path.join(HERE, "fixtures", "fresh_short_buckets.weir-ir")) as f:
+            text = "".join(line for line in f if not line.startswith("#"))
+        drop = lambda s: [ln for ln in s.splitlines() if not ln.startswith("writer ")]  # noqa: E731
+        self.assertEqual(drop(text), drop(fresh_short_buckets.saved_ir()))
+
 
 # --- IR 13, compatibility and the golden ----------------------------------------------------------------
 class Versions(unittest.TestCase):
