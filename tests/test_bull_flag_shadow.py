@@ -398,6 +398,8 @@ class Replay(unittest.TestCase):
         self.assertEqual(fetch.asked, [])
         self.assertTrue(os.path.exists(os.path.join(self.dir, ".lock")))   # the file stays, unlocked
         self.assertEqual(run(dt.date(2026, 3, 18), fetch, self.dir)[0], 0)
+        if os.name == "nt":                                 # below: POSIX flock and file modes
+            return
         # a run killed with SIGKILL while holding the lock: the next run goes ahead
         import subprocess
         k = subprocess.Popen([sys.executable, "-c", "import sys, fcntl, os, time; f = open(sys.argv[1], 'a+'); "
