@@ -168,6 +168,14 @@ def _col_ptrs(columns):
     return cols, arr
 
 
+def _usize(a) -> np.ndarray:
+    """Indices as ``size_t`` for the C ABI: a view of an ``intp`` array (the
+    grid's own dtype, same size), a copy only for another dtype (LUC-71).
+    A negative index wraps as it does in a copy, and the engine rejects it."""
+    a = np.ascontiguousarray(a)
+    return a.view(np.uintp) if a.dtype == np.intp else np.ascontiguousarray(a, dtype=np.uintp)
+
+
 def _snapshot(fn, h) -> bytes:
     """A stream's snapshot through the C ABI's two calls: the size, then the bytes."""
     n = ctypes.c_size_t()
@@ -275,8 +283,7 @@ class RustProgram:
         R = len(t)
         _tf().tf_long_checks(self.ir, columns, t, lane, lanes, cells)
         cols, ptrs = _col_ptrs(columns)
-        row_ix = np.ascontiguousarray(t, dtype=np.uintp)
-        lane_ix = np.ascontiguousarray(lane, dtype=np.uintp)
+        row_ix, lane_ix = _usize(t), _usize(lane)
         sp = ctypes.POINTER(ctypes.c_size_t)
         out = np.empty((self.n_out, R), dtype=np.float64)
         err = ctypes.create_string_buffer(512)

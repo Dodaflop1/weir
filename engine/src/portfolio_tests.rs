@@ -214,6 +214,33 @@ fn the_long_layout_equals_the_dense_grid_on_portfolios() {
     }
 }
 
+/// LUC-71: the same at 100%, 92%, 50% and 15% of the cells present, and
+/// with a lane absent mid-history (rows 12..25 of lane 1, on a panel cut to 3 x 40).
+fn presence_mismatch(seeds: std::ops::Range<u64>) -> Option<String> {
+    use crate::panel_tests::{at_presence, long_mismatch, PRESENCES};
+    for pct in PRESENCES {
+        for (seed, p, _, _, d) in cases(seeds.clone()) {
+            if let Some(m) = long_mismatch(&p, &at_presence(&p, &d, pct, seed, Some(5)), seed) {
+                return Some(format!("{pct}% present: {m}"));
+            }
+        }
+    }
+    for (seed, p, _, _, _) in cases(seeds) {
+        let d = (seed..).map(portfolio_panel).find(|d| d.lanes >= 3 && d.rows >= 40).unwrap();
+        let d = crate::panel_tests::gap_panel(&p, &crate::panel_tests::cut(&d, 3, 40), Some(5));
+        if let Some(m) = long_mismatch(&p, &d, seed) {
+            return Some(format!("lane absent mid-history: {m}"));
+        }
+    }
+    None
+}
+
+#[test]
+fn the_long_layout_equals_the_dense_grid_on_portfolios_at_every_presence() {
+    assert_eq!(presence_mismatch(0..20), None);
+    assert_caught(Bug::LongScatterNextStep, || presence_mismatch(0..4));
+}
+
 #[test]
 fn portfolio_backtest_equals_live() {
     assert_eq!(schedules_mismatch(0..120), None);

@@ -890,6 +890,202 @@ fn planted_off_by_one_lane_map_is_caught() {
     assert_caught(Bug::LongLaneOffByOne, check_goldens);
 }
 
+// ------------------------------------------- the long layout at every presence (LUC-71)
+
+/// The presences the long layout is checked at: full and mostly present
+/// panels (stocks, futures, a fixed coin list) and sparse ones.
+pub(crate) const PRESENCES: [u64; 4] = [100, 92, 50, 15];
+
+/// `d` with a value in every cell, so that any presence can be laid over
+/// it: an absent cell takes its lane's previous present value (its first
+/// one before that), and time inputs get one clock for every lane.
+fn filled(p: &Program, d: &Panel) -> Panel {
+    let (n, t) = (d.lanes, d.rows);
+    let mut out = d.clone();
+    for l in 0..n {
+        let first = (0..t).find(|&r| d.presence[l * t + r]);
+        for (c, col) in out.cols.iter_mut().enumerate() {
+            let mut last = first.map(|r| d.cols[c][l * t + r]);
+            for r in 0..t {
+                let cell = l * t + r;
+                if d.presence[cell] {
+                    last = Some(d.cols[c][cell]);
+                } else if let Some(v) = last {
+                    col[cell] = v;
+                }
+            }
+        }
+    }
+    for (c, spec) in p.inputs().iter().enumerate() {
+        if spec.is_time() {
+            for (cell, v) in out.cols[c].iter_mut().enumerate() {
+                *v = 1.7e15 + 8.64e10 * (cell % t) as f64;
+            }
+        }
+    }
+    out
+}
+
+/// The delisting flags of input `delist`: set on each lane's last present
+/// row, unless that is the panel's last row.
+fn set_delistings(d: &mut Panel, delist: usize) {
+    let (n, t) = (d.lanes, d.rows);
+    for l in 0..n {
+        let last = (0..t).rev().find(|&r| d.presence[l * t + r]);
+        for r in 0..t {
+            d.cols[delist][l * t + r] = if Some(r) == last && r + 1 < t { 1.0 } else { 0.0 };
+        }
+    }
+}
+
+/// `d` laid out at about `pct`% of its cells, like a daily panel with
+/// listings and delistings: each lane present over one span of the rows,
+/// placed at random, with 1% of its bars missing below 100%. `delist`, if
+/// given, is the input holding the delisting flags.
+pub(crate) fn at_presence(p: &Program, d: &Panel, pct: u64, seed: u64, delist: Option<usize>) -> Panel {
+    let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1);
+    let mut out = filled(p, d);
+    let (n, t) = (d.lanes, d.rows);
+    let span = ((t as u64 * pct + 50) / 100).min(t as u64) as usize;
+    for l in 0..n {
+        let start = rng.below((t - span + 1) as u64) as usize;
+        for r in 0..t {
+            out.presence[l * t + r] = (start..start + span).contains(&r) && (pct == 100 || rng.below(100) != 0);
+        }
+    }
+    if let Some(c) = delist {
+        set_delistings(&mut out, c);
+    }
+    out
+}
+
+/// Where the long layout differs from the dense grid at any of `PRESENCES`:
+/// `cs` programs, plain programs (every stateful kernel kind) and the panel
+/// strategy. The portfolio's are in `portfolio_tests.rs`.
+fn presence_mismatch(seeds: std::ops::Range<u64>) -> Option<String> {
+    for pct in PRESENCES {
+        let programs = cs_programs().into_iter().map(|p| (p, false)).chain(plain_programs());
+        for (i, (p, ints)) in programs.enumerate() {
+            for seed in seeds.clone() {
+                let d = at_presence(&p, &random_panel_of(&p, seed * 31 + i as u64, ints), pct, seed, None);
+                if let Some(m) = long_mismatch(&p, &d, seed) {
+                    return Some(format!("{pct}% present, program {i}: {m}"));
+                }
+            }
+        }
+        let p = strategy_program();
+        for seed in seeds.clone() {
+            let d = at_presence(&p, &strategy_panel(seed), pct, seed, Some(4));
+            if let Some(m) = long_mismatch(&p, &d, seed) {
+                return Some(format!("{pct}% present, strategy: {m}"));
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn the_long_layout_equals_the_dense_grid_at_every_presence() {
+    // the panels are what they say: every cell at 100%, about the share asked for below
+    let p = strategy_program();
+    let (mut cells, mut present) = ([0usize; 4], [0usize; 4]);
+    for seed in 0..12 {
+        for (j, pct) in PRESENCES.into_iter().enumerate() {
+            let d = at_presence(&p, &strategy_panel(seed), pct, seed, Some(4));
+            cells[j] += d.presence.len();
+            present[j] += d.presence.iter().filter(|&&x| x).count();
+        }
+    }
+    assert_eq!(present[0], cells[0]);
+    for j in 1..4 {
+        let share = 100.0 * present[j] as f64 / cells[j] as f64;
+        assert!((share - PRESENCES[j] as f64).abs() < 6.0, "{}%: {share:.1}%", PRESENCES[j]);
+    }
+    assert_eq!(presence_mismatch(0..12), None);
+}
+
+/// A hand case: three lanes over 40 rows, every cell present but lane 1's
+/// rows 12..25, a stretch in the middle of its history. Each program's
+/// stateful kernels must pick up on row 25 where they left off on row 11.
+pub(crate) fn gap_panel(p: &Program, d: &Panel, delist: Option<usize>) -> Panel {
+    let mut d = filled(p, d);
+    let t = d.rows;
+    d.presence.iter_mut().for_each(|x| *x = true);
+    for r in 12..25 {
+        d.presence[t + r] = false;
+    }
+    if let Some(c) = delist {
+        set_delistings(&mut d, c);
+    }
+    d
+}
+
+/// A random panel of `p` with at least 3 lanes and 40 rows, cut to exactly that.
+fn panel_of_3x40(p: &Program, ints: bool) -> Panel {
+    let d = (0..).map(|s| random_panel_of(p, 7000 + s, ints)).find(|d| d.lanes >= 3 && d.rows >= 40).unwrap();
+    cut(&d, 3, 40)
+}
+
+pub(crate) fn cut(d: &Panel, lanes: usize, rows: usize) -> Panel {
+    let t = d.rows;
+    let pick = |c: &Vec<f64>| (0..lanes).flat_map(|l| (0..rows).map(move |r| l * t + r)).map(|i| c[i]).collect();
+    Panel {
+        lanes,
+        rows,
+        cols: d.cols.iter().map(pick).collect(),
+        presence: (0..lanes).flat_map(|l| (0..rows).map(move |r| d.presence[l * t + r])).collect(),
+    }
+}
+
+/// Where the hand case fails: dense != long, or (programs without `cs`
+/// ops, and the strategy's brokers) a lane's results != that lane run alone.
+fn gap_mismatch() -> Option<String> {
+    for (i, p) in cs_programs().iter().enumerate() {
+        let d = gap_panel(p, &panel_of_3x40(p, false), None);
+        if let Some(m) = long_mismatch(p, &d, i as u64) {
+            return Some(format!("cs program {i}: {m}"));
+        }
+    }
+    for (i, (p, ints)) in plain_programs().iter().enumerate() {
+        let d = gap_panel(p, &panel_of_3x40(p, *ints), None);
+        if let Some(m) = long_mismatch(p, &d, i as u64).or_else(|| single_instrument_mismatch(p, &d)) {
+            return Some(format!("plain program {i}: {m}"));
+        }
+    }
+    let p = strategy_program();
+    let base = (0..).map(strategy_panel).find(|d| d.lanes >= 3 && d.rows >= 40).unwrap();
+    let d = gap_panel(&p, &cut(&base, 3, 40), Some(4));
+    long_mismatch(&p, &d, 0).or_else(|| sleeve_mismatch(&p, &d)).map(|m| format!("strategy: {m}"))
+}
+
+#[test]
+fn a_lane_absent_mid_history_resumes_where_it_left_off() {
+    assert_eq!(gap_mismatch(), None);
+    // with absent lanes stepped on NaN (a planted bug), both layouts fill the same NaN at the same
+    // steps, so they still agree with each other: the NaN fill is the dense grid's, node kind by node kind
+    plant(Some(Bug::AbsentStepsNan));
+    let both = cs_programs()
+        .into_iter()
+        .map(|p| (p, false))
+        .chain(plain_programs())
+        .enumerate()
+        .find_map(|(i, (p, ints))| long_mismatch(&p, &gap_panel(&p, &panel_of_3x40(&p, ints), None), i as u64))
+        .or_else(|| {
+            let p = strategy_program();
+            let base = (0..).map(strategy_panel).find(|d| d.lanes >= 3 && d.rows >= 40).unwrap();
+            long_mismatch(&p, &gap_panel(&p, &cut(&base, 3, 40), Some(4)), 0)
+        });
+    plant(None);
+    assert_eq!(both, None);
+}
+
+#[test]
+fn planted_scatter_from_the_next_step_is_caught() {
+    assert_caught(Bug::LongScatterNextStep, || long_layout_mismatch(0..10));
+    assert_caught(Bug::LongScatterNextStep, || presence_mismatch(0..4));
+    assert_caught(Bug::LongScatterNextStep, gap_mismatch);
+}
+
 #[test]
 fn planted_cs_reading_another_row_is_caught() {
     // shared by both layouts, so they still agree with each other: the goldens (Rust == Python) catch it

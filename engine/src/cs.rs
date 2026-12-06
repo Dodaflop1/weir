@@ -121,6 +121,8 @@ pub(crate) enum Bug {
     // the long panel layout (LUC-57)
     /// A long panel's row-to-lane map is off by one: cell i is put in the lane of cell i - 1.
     LongLaneOffByOne,
+    /// A long panel's outputs are scattered back from the next step: cell i gets step `pos[i] + 1` (LUC-71).
+    LongScatterNextStep,
     /// A `cs` node of the batch schedule reads each lane's previous row (another timestamp) instead of this one.
     CsReadsOtherRow,
     // higher timeframes (design 0018, §6)
