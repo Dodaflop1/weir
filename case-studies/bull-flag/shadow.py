@@ -1,6 +1,6 @@
 """Bull flag, phase 2: a daily shadow run of the frozen strategy, forward and out of sample.
 
-    python shadow.py                     # the latest completed NYSE session
+    python shadow.py                     # the latest completed NYSE session ("not a session" on a weekend/holiday)
     python shadow.py --day 2026-12-04    # one session (Yahoo serves 1-minute bars for the last 30 days)
     python shadow.py --report            # the ledger so far, against the pre-registered judgement
 
@@ -8,13 +8,13 @@ No broker and no keys: after the close, the day's bars come from Yahoo Finance a
 API bar by bar, as they would have arrived during the day. Each step is the study's own code, imported (not
 copied) from study.py and pattern.py:
 
-1. **The universe.** Every stock the causal filter could pass that day, as a documented superset (see
-   `Yahoo.quick_scan`): one pass of Yahoo's screener over every listing on Nasdaq, NYSE and NYSE American with a
+1. **The universe.** A superset, with a 5% margin, of the stocks the causal filter could pass that day (see
+   `Yahoo.quick_scan`; checked against the full scan on 4 December 2026): one pass of Yahoo's screener over every listing on Nasdaq, NYSE and NYSE American with a
    common-stock symbol (fetch_data.keep_symbol), keeping those whose regular-session high reached QUICK_GAIN
    (5%) over Yahoo's previous close, with a day's range touching $1-$25. The study's filter needs a close in
    the entry window at least 10% over the previous close at $2-$20, so this keeps every stock that can pass it.
-   That is ~30 requests instead of the full scan's ~4,600. The screener only knows the latest session, so an
-   earlier day falls back to the full scan (`--full-scan`, about 40 minutes).
+   That is ~30 requests instead of the full scan's ~4,600. The screener only knows the latest session, so a day
+   it no longer knows (any quote from a later session) falls back to the full scan (`--full-scan`, ~40 minutes).
 2. **Bars.** 1-minute bars of the day and 5-minute bars of the last 59 days (as the study), pre-market included, per
    candidate: the 5-minute bars give the previous close and the 10-session relative-volume baseline, exactly as
    in the study (`Sessions`), and the splits Yahoo reports through today undo its split adjustment (`Splits`).
@@ -24,16 +24,18 @@ copied) from study.py and pattern.py:
    `_delist` on each stock-day's last bar. The trades are assembled from the fills live reports.
 5. **Equality check.** The same bars through Weir's backtest must give the same broker state on every bar and the
    same trades, bit for bit, twice: a backtest of the live log, and the study's own pipeline (`eligible_panel`
-   and `backtest` on the stacked clock). A difference is a Weir bug: the run stops with exit code 1, and nothing
+   and `backtest` on the stacked clock). A difference is a Weir bug: the run stops with exit code 2, and nothing
    is written.
 6. **Random-entry control** (study.py's, on the same day): CONTROL_RUNS runs of random entries on the day's
    traded stock-days; each run's P&L and R are kept so that `--report` can put the shadow run against them.
-7. **Ledger** (append-only, under shadow/): ledger.csv (one row per trade), days.csv (one row per session),
-   control.csv (the control runs). Re-running a day replaces that day's rows and says so. The rules'
-   fingerprint (`fingerprint()`) is stored on every day; when it no longer matches, nothing is appended.
+7. **Ledger** (append-only, under shadow/): ledger.csv (one row per trade), days.csv (one row per session, the
+   commit record, written last), control.csv (the control runs), revisions.csv (rows a re-run replaced). The
+   rules' fingerprint (`fingerprint()`) is stored on every day; under any fingerprint but the pinned
+   pre-registration's (`PINNED_FINGERPRINT`), nothing is appended and the report gives no verdict.
 
-Exit codes: 0 done (or not a session), 1 live != backtest (a Weir bug), 2 refused (the rules changed), 3 network
-or data failure, 4 a missing package.
+Exit codes: 0 done (or not a session), 2 live != backtest (a Weir bug), 3 a network or data failure, 4 a missing
+package or bad argument, 5 refused (the rules differ from the pre-registration), 6 the ledger is locked. 1 is left
+to Python's own errors.
 """
 
 from __future__ import annotations
@@ -88,21 +90,29 @@ CONTROL_RUNS = 300           # random-entry runs per variant and day
 STOP_SESSIONS = 60           # stopping rule: a variant stops at STOP_SESSIONS sessions or STOP_SETUPS setups,
 STOP_SETUPS = 100            # whichever comes first
 CONTROL_PCT = 97.5           # the judgement: beat this share of random runs (95% split over the two variants)
-COUNT_FROM = None            # the first session that counts: set (as "YYYY-MM-DD") when the owner approves the
-                             # pre-registration; until then the ledger fills, and the report marks it as not counted
+COUNT_FROM = "2026-12-07"    # the first session that counts (the owner approved the pre-registration on
+                             # 6 December 2026); earlier ledger days are shown but never counted
 QUICK_GAIN = 0.05            # universe: regular-session high at least 5% over Yahoo's previous close ...
 QUICK_PRICE = (1.0, 25.0)    # ... and the day's range touching $1-$25 (the filter: a close 10% up at $2-$20)
 HISTORY_DAYS = 59            # 5-minute bars from this many days before now, as far back as Yahoo serves them (the
                              # study's range=60d): a thinly traded stock needs them for RVOL_DAYS sessions with bars
-EMPTY_MAX = 0.25             # more candidates than this without bars: a network failure, not a quiet market
+EMPTY_MAX = 0.01             # more than 1% of the candidates without bars fails the run (they all traded that day)
 BOOT = 10_000
+# the fingerprint of the pre-registered rules and pipeline (`python shadow.py --fingerprint`), pinned when the
+# pre-registration was approved: a run refuses to append, and the report refuses a verdict, under any other
+PINNED_FINGERPRINT = "4f9fda3090894367"
 
 LEDGER_COLS = ["date", "variant", "symbol", "entry_time", "exit_time", "entry_price", "exit_price", "qty", "stop",
                "target", "reason", "R", "pnl", "R_gross", "pnl_gross"]
-DAY_COLS = ["date", "scan", "symbols_scanned", "candidates", "stock_days_1m", "eligible_1m", "stock_days_5m",
+DAY_COLS = ["date", "scan", "symbols_scanned", "candidates", "empty_bars", "stock_days_1m", "eligible_1m", "stock_days_5m",
             "eligible_5m", "setups_1m pattern", "trades_1m pattern", "pnl_1m pattern", "setups_5m pattern",
-            "trades_5m pattern", "pnl_5m pattern", "live_equals_backtest", "control_runs", "fingerprint", "run_utc"]
+            "trades_5m pattern", "pnl_5m pattern", "live_equals_backtest", "control_runs", "fingerprint", "run_utc",
+            "late"]
 CONTROL_COLS = ["date", "variant", "run", "pnl", "sum_R", "n_R"]
+REVISION_COLS = ["revised_utc", "date", "file", "reason", "row"]
+
+# exit codes (1 is left to Python: an uncaught error)
+EXIT_OK, EXIT_PARITY, EXIT_DATA, EXIT_SETUP, EXIT_REFUSED, EXIT_LOCKED = 0, 2, 3, 4, 5, 6
 
 
 class FetchError(RuntimeError):
@@ -110,18 +120,31 @@ class FetchError(RuntimeError):
 
 
 class Refused(RuntimeError):
-    """The rules changed since the ledger began: exit code 2."""
+    """The rules differ from the pinned pre-registration or from the ledger's: exit code 5."""
 
 
 class ParityError(RuntimeError):
-    """Live and backtest disagree on the same bars: a Weir bug, exit code 1."""
+    """Live and backtest disagree on the same bars: a Weir bug, exit code 2."""
+
+
+class Locked(RuntimeError):
+    """Another run holds the ledger: exit code 6."""
 
 
 # =============================================================================
 # The rules' fingerprint
 # =============================================================================
-RULE_FUNCS = (P._f, P.pole_state, P.doji_or_star, P.bull_flag, P.high_of_day_before,
-              S.stock_filter, S._orders, S.make_strategy)
+def rule_funcs() -> list:
+    """The code the fingerprint covers: pattern.py's rules, study.py's filter, strategy and data pipeline, and
+    this file's universe, live run, ledger rows, control, stopping rule, report and judgement."""
+    me = sys.modules[__name__]
+    return [P._f, P.pole_state, P.doji_or_star, P.bull_flag, P.high_of_day_before,
+            S.stock_filter, S._orders, S.make_strategy, S.make_scanner, S.stock_days, S.eligible_panel,
+            S.delist_flags, S.Sessions.__init__, S.Sessions.prev_close, S.Sessions.baseline, S.Sessions.at,
+            S.Splits.__init__, S.Splits.factor, S.backtest, S.trade_table, S.control_plan, S.control_entries,
+            S.stop_distances, me.Yahoo.quick_scan, me.Yahoo._could_pass, me.Yahoo.bars_5m, me.Yahoo.bars_1m,
+            me.stock_days, me.real_clock, me.live_run, me.study_backtest, me.ledger_rows, me.control,
+            me.counted_sessions, me.stop_point, me._equity, me._sharpe, me.report, me.judge]
 PATTERN_PARAMS = ("POLE_MIN", "HUGE_BODY", "AVG_BODY_BARS", "FLAG_MIN", "FLAG_MAX", "FLAG_MIN_RED", "RETRACE_MAX",
                   "EMA_LEN", "DOJI_BODY", "STAR_WICK")
 STUDY_PARAMS = ("PRICE_MIN", "PRICE_MAX", "GAIN_MIN", "RVOL_MIN", "RVOL_DAYS", "OPEN", "CLOSE", "DAY_START",
@@ -148,15 +171,19 @@ def parameters() -> dict:
             "timeframes": dict(S.TIMEFRAMES),
             "variants": {v: {"timeframe": tf, "study_variant": sv, "filters": list(S.VARIANTS[sv])}
                          for v, (tf, sv) in HEADLINE.items()},
-            "cost": {"label": COST, **dataclasses.asdict(S.COSTS[COST])}}
+            "cost": {"label": COST, **dataclasses.asdict(S.COSTS[COST])},
+            "seed": S.SEED, "periods": S.PERIODS,
+            "shadow": {"COUNT_FROM": COUNT_FROM, "STOP_SESSIONS": STOP_SESSIONS, "STOP_SETUPS": STOP_SETUPS,
+                       "CONTROL_PCT": CONTROL_PCT, "CONTROL_RUNS": CONTROL_RUNS, "HISTORY_DAYS": HISTORY_DAYS,
+                       "QUICK_GAIN": QUICK_GAIN, "QUICK_PRICE": list(QUICK_PRICE), "EMPTY_MAX": EMPTY_MAX,
+                       "BOOT": BOOT}}
 
 
 def fingerprint() -> str:
-    """sha256 over the rule functions' code (pattern.py's rules and study.py's filter and strategy) and
-    `parameters()`; its first 16 hex digits."""
+    """sha256 over the code of `rule_funcs()` and `parameters()`; its first 16 hex digits."""
     h = hashlib.sha256()
-    for fn in RULE_FUNCS:
-        h.update(f"{fn.__module__.split('_')[-1]}.{fn.__qualname__}\n{_code(fn)}\n".encode())
+    for fn in rule_funcs():
+        h.update(f"{fn.__qualname__}\n{_code(fn)}\n".encode())
     h.update(json.dumps(parameters(), sort_keys=True).encode())
     return h.hexdigest()[:16]
 
@@ -206,7 +233,8 @@ class DayData:
     before it (for the previous close and the relative-volume baseline). Both are Yahoo-like long frames indexed
     by (timestamp UTC, symbol), prices adjusted for later splits and volumes raw, as Yahoo serves them. `splits`:
     (symbol, date, ratio) through today. `scanned`: stocks the universe step looked at; `candidates`: stocks
-    whose bars were fetched; `scan`: how the universe was found."""
+    whose bars were fetched; `scan`: how the universe was found; `empty`: candidates that came back without
+    bars."""
     day: dt.date
     b1: pd.DataFrame
     b5: pd.DataFrame
@@ -214,6 +242,7 @@ class DayData:
     scanned: int
     candidates: int
     scan: str
+    empty: int = 0
 
 
 def _empty_bars() -> pd.DataFrame:
@@ -240,14 +269,19 @@ class Yahoo:
     def __init__(self, full_scan: bool = False, now: pd.Timestamp | None = None, say=print):
         import fetch_data as F
         self.F, self.full, self.say = F, full_scan, say
+        self.why_full = "--full-scan" if full_scan else None
         self.now = now if now is not None else pd.Timestamp.now(tz="UTC")
         self.s = F.session()
 
     def __call__(self, day: dt.date) -> DayData:
-        import requests
+        try:
+            import requests
+            net = (requests.RequestException,)
+        except ImportError:          # a fetch_data stand-in (the tests)
+            net = ()
         try:
             return self._fetch(day)
-        except (requests.RequestException, RuntimeError, KeyError, ValueError, TypeError) as e:
+        except (*net, RuntimeError, KeyError, ValueError, TypeError) as e:
             raise FetchError(f"{type(e).__name__}: {e}") from e
 
     def _fetch(self, day):
@@ -270,24 +304,41 @@ class Yahoo:
             b5[sym], b1[sym] = df5, df1
             if i % 50 == 49:
                 self.say(f"   bars: {i + 1}/{len(syms)} ({time.time() - t0:.0f} s)")
-        if len(syms) >= 4 and len(empty) > EMPTY_MAX * len(syms):
-            raise FetchError(f"{len(empty)} of {len(syms)} candidates came back without bars (e.g. "
-                             f"{', '.join(empty[:5])}): Yahoo refused or the network failed")
+        if len(empty) > EMPTY_MAX * len(syms):
+            raise FetchError(f"{len(empty)} of {len(syms)} candidates came back without bars ({', '.join(empty[:5])}"
+                             f"{', ...' if len(empty) > 5 else ''}), more than {EMPTY_MAX:.0%}: every candidate traded "
+                             "that day, so Yahoo refused or the network failed")
+        if empty:
+            self.say(f"   {len(empty)} candidates without bars: {', '.join(empty)}")
         sp = pd.DataFrame(splits, columns=["symbol", "date", "ratio"]).drop_duplicates()
-        return DayData(day, _long(b1), _long(b5), sp, scanned, len(syms), how)
+        return DayData(day, _long(b1), _long(b5), sp, scanned, len(syms), how, len(empty))
+
+    def _universe(self, **kw):
+        """fetch_data.universe, refusing a screener answer cut short (fewer listings than it reported)."""
+        u = self.F.universe(self.s, **kw)
+        total, listed = u.attrs.get("total", 0), u.attrs.get("listed", 0)
+        if not total or listed < total:
+            raise FetchError(f"the screener returned {listed} listings of the {total} it reported: cut short")
+        return u
 
     # --- the universe ----------------------------------------------------------------------------------
     def quick_scan(self, day):
         """One screener pass over every listing (no price band: a stock that traded at $2-$20 can close
         anywhere), keeping common stocks whose regular-session high reached QUICK_GAIN over Yahoo's previous
-        close with the day's range touching QUICK_PRICE. None when the screener's quotes are not for `day`
-        (it only knows the latest session)."""
-        F = self.F
-        u = F.universe(self.s, self.QUICK_FIELDS, price=(0.0001, 1e7))
+        close with the day's range touching QUICK_PRICE. None when the screener's quotes are not all for `day`:
+        it only knows the latest session, so once any stock has a quote from a later session (the next open has
+        come), the day's highs are gone and the full scan has to be used."""
+        u = self._universe(fields=self.QUICK_FIELDS, price=(0.0001, 1e7))
         t = pd.to_datetime(u["regularMarketTime"], unit="s", utc=True).dt.tz_convert(TZ).dt.date
+        later = t[t > day]
+        if len(later):
+            self.why_full = f"{len(later)} screener quotes are from {later.max()}, after {day}"
+            self.say(f"   {self.why_full}: full scan instead")
+            return None
         on_day = (t == day).to_numpy()
         if on_day.mean() < 0.5:
-            self.say(f"   the screener's quotes are for {t.mode().iloc[0]}, not {day}: full scan instead")
+            self.why_full = f"the screener's quotes are for {t.mode().iloc[0]}, not {day}"
+            self.say(f"   {self.why_full}: full scan instead")
             return None
         hi, lo, pc = (u[c].astype(float).to_numpy() for c in ("regularMarketDayHigh", "regularMarketDayLow",
                                                                "regularMarketPreviousClose"))
@@ -303,8 +354,8 @@ class Yahoo:
         candidates are the stocks with a regular 5-minute bar in the entry window whose high, in the prices
         that traded, reached 10% over the previous close inside $1-$25."""
         F = self.F
-        u = F.universe(self.s)
-        self.say(f"   full scan: 5-minute bars of {len(u):,} stocks (about {len(u) * 0.6 / 60:.0f} minutes)")
+        u = self._universe()
+        self.say(f"   full scan: 5-minute bars of {len(u):,} stocks (about {len(u) * 0.5 / 60:.0f} minutes)")
         out, t0 = [], time.time()
         for i, sym in enumerate(u["symbol"]):
             df5, sp = self.bars_5m(sym, day)
@@ -313,7 +364,7 @@ class Yahoo:
             if i % 500 == 499:
                 self.say(f"   full scan: {i + 1}/{len(u)} ({(time.time() - t0) / 60:.0f} min), {len(out)} candidates")
             time.sleep(F.PAUSE)
-        return out, int(len(u)), "full scan"
+        return out, int(len(u)), f"full scan ({self.why_full})" if self.why_full else "full scan"
 
     @staticmethod
     def _could_pass(sym, df5, sp, day) -> bool:
@@ -575,7 +626,7 @@ def _show(d: str) -> str:
 
 
 def _paths(d: str) -> dict:
-    return {k: os.path.join(d, f"{k}.csv") for k in ("ledger", "days", "control")}
+    return {k: os.path.join(d, f"{k}.csv") for k in ("ledger", "days", "control", "revisions")}
 
 
 def _read(path, cols) -> pd.DataFrame:
@@ -584,73 +635,156 @@ def _read(path, cols) -> pd.DataFrame:
     return pd.DataFrame(columns=cols)
 
 
+def load(ledger_dir: str) -> tuple:
+    """(days, ledger, control) as committed: days.csv is the commit record, so ledger and control rows of a
+    date without a days.csv row (a write cut short) are ignored."""
+    p = _paths(ledger_dir)
+    days = _read(p["days"], DAY_COLS)
+    ok = set(days["date"].astype(str))
+    led, ctl = _read(p["ledger"], LEDGER_COLS), _read(p["control"], CONTROL_COLS)
+    return days, led[led["date"].astype(str).isin(ok)], ctl[ctl["date"].astype(str).isin(ok)]
+
+
 def check_fingerprint(ledger_dir: str, fp: str) -> None:
+    if fp != PINNED_FINGERPRINT:
+        raise Refused(f"the rules' fingerprint is {fp}, not the pre-registered {PINNED_FINGERPRINT}: the strategy, "
+                      "its pipeline or the pre-registration's parameters changed. The shadow run tests the frozen "
+                      "strategy, so nothing is appended. Restore them, or start a new ledger in another directory "
+                      "with a new pre-registration.")
     days = _read(_paths(ledger_dir)["days"], DAY_COLS)
     have = sorted(set(days["fingerprint"].astype(str))) if len(days) else []
     if have and have != [fp]:
-        raise Refused(f"the rules' fingerprint is {fp}, but the ledger was written under {', '.join(have)}: "
-                      "pattern.py's rules, study.py's filter and strategy, or the variants' parameters changed. The "
-                      "shadow run tests the frozen strategy, so nothing is appended. Restore the rules, or start a "
-                      "new ledger (and a new pre-registration) in another directory.")
+        raise Refused(f"the rules' fingerprint is {fp}, but the ledger was written under {', '.join(have)}; "
+                      "nothing is appended")
 
 
-def write_day(ledger_dir: str, day: dt.date, trades: pd.DataFrame, day_row: dict, ctl: pd.DataFrame, say) -> None:
-    """Append the day's rows; a day already in the ledger has its rows replaced (and that is said)."""
+class lock:
+    """The ledger's lock file, taken before a run starts and released at its end; a second run fails fast. A
+    lock left by a killed run names its process: remove shadow/.lock by hand."""
+
+    def __init__(self, ledger_dir: str):
+        self.path = os.path.join(ledger_dir, ".lock")
+
+    def __enter__(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        try:
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            held = open(self.path).read().strip() if os.path.exists(self.path) else "?"
+            raise Locked(f"the ledger is locked ({self.path}: {held}); another run is writing it, or one was "
+                         "killed: then remove the lock file") from None
+        with os.fdopen(fd, "w") as f:
+            f.write(f"pid {os.getpid()} since {pd.Timestamp.now(tz='UTC'):%Y-%m-%dT%H:%M:%SZ}")
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            os.remove(self.path)
+        except FileNotFoundError:
+            pass
+        return False
+
+
+def _write_csv(df: pd.DataFrame, path: str) -> str:
+    """Write to a unique temporary file next to `path`; returns its name (os.replace commits it)."""
+    import tempfile
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".tmp", dir=os.path.dirname(path))
+    with os.fdopen(fd, "w", newline="") as f:
+        df.to_csv(f, index=False)
+    return tmp
+
+
+def write_day(ledger_dir: str, day: dt.date, trades: pd.DataFrame, day_row: dict, ctl: pd.DataFrame, say,
+              reason: str = "re-run", now: pd.Timestamp | None = None) -> None:
+    """Commit the day's rows. A day already in the ledger has its rows replaced, and the replaced rows go to
+    revisions.csv (append-only) with `reason`. All files are written to temporary files first, then replaced
+    with days.csv last: days.csv is the commit record, and readers ignore other rows without a days.csv row."""
     os.makedirs(ledger_dir, exist_ok=True)
     p = _paths(ledger_dir)
-    replaced = {}
-    for key, new, cols in (("ledger", trades, LEDGER_COLS), ("days", pd.DataFrame([day_row])[DAY_COLS], DAY_COLS),
-                           ("control", ctl, CONTROL_COLS)):
-        old = _read(p[key], cols)
-        mine = old["date"].astype(str) == str(day)
+    days_old = _read(p["days"], DAY_COLS)
+    committed = set(days_old["date"].astype(str))
+    stamp = (now if now is not None else pd.Timestamp.now(tz="UTC")).strftime("%Y-%m-%dT%H:%MZ")
+    revised, out, replaced = [], {}, {}
+    for key, new, cols in (("ledger", trades, LEDGER_COLS), ("control", ctl, CONTROL_COLS),
+                           ("days", pd.DataFrame([day_row])[DAY_COLS], DAY_COLS)):
+        old = days_old if key == "days" else _read(p[key], cols)
+        dates = old["date"].astype(str)
+        mine = dates == str(day)
+        orphan = ~dates.isin(committed) & ~mine           # left by a write that was cut short: dropped
         if mine.any():
             replaced[key] = int(mine.sum())
-        keep = old[~mine]
-        out = pd.concat([x for x in (keep, new) if len(x)], ignore_index=True) if len(keep) or len(new) else new
-        out = out.reindex(columns=cols)
-        out = out.sort_values("date", kind="stable") if len(out) else out
-        tmp = p[key] + ".tmp"
-        out.to_csv(tmp, index=False)
-        os.replace(tmp, p[key])
+            if key != "control":                          # the control is reproducible from the seed
+                revised += [(stamp, str(day), f"{key}.csv", reason, json.dumps(r, default=str))
+                            for r in old[mine].to_dict("records")]
+        keep = old[~mine & ~orphan]
+        df = pd.concat([x for x in (keep, new) if len(x)], ignore_index=True) if len(keep) or len(new) else new
+        df = df.reindex(columns=cols)
+        out[key] = df.sort_values("date", kind="stable") if len(df) else df
+    tmps = {k: _write_csv(df, p[k]) for k, df in out.items()}
+    if revised:
+        rev = _read(p["revisions"], REVISION_COLS)
+        new_rev = pd.DataFrame(revised, columns=REVISION_COLS)
+        tmps["revisions"] = _write_csv(pd.concat([x for x in (rev, new_rev) if len(x)], ignore_index=True), p["revisions"])
+    for k in ("revisions", "ledger", "control", "days"):     # days.csv last: the commit
+        if k in tmps:
+            os.replace(tmps[k], p[k])
     if replaced:
         say(f"   {day} was already in the ledger: replaced its rows (" + ", ".join(
-            f"{k}.csv {n}" for k, n in replaced.items()) + ")")
+            f"{k}.csv {n}" for k, n in replaced.items()) + f"); the old rows are in revisions.csv ({reason!r})")
 
 
 # =============================================================================
 # A day
 # =============================================================================
 def run_day(day: dt.date | None, fetcher, ledger_dir: str = LEDGER_DIR, *, now: pd.Timestamp | None = None,
-            control_runs: int = CONTROL_RUNS, say=print) -> int:
+            control_runs: int = CONTROL_RUNS, reason: str = "re-run", say=print) -> int:
     """One session through the live API into the ledger. Returns the exit code."""
     now = now if now is not None else pd.Timestamp.now(tz="UTC")
     if day is None:
+        today = now.tz_convert(TZ).date()
+        if session(today) is None:
+            say(f"{today}: not a session (NYSE is closed); nothing to do (pass --day for an earlier session)")
+            return EXIT_OK
         day = latest_session(now)
     sess = session(day)
     if sess is None:
         say(f"{day}: not a session (NYSE is closed); nothing to do")
-        return 0
+        return EXIT_OK
     if sess[1] > now:
         say(f"{day}: the session hasn't closed yet (it closes at {sess[1].tz_convert(TZ):%H:%M} New York)")
-        return 3
+        return EXIT_DATA
     fp = fingerprint()
     try:
         check_fingerprint(ledger_dir, fp)
     except Refused as e:
         say(f"REFUSED: {e}")
-        return 2
-    say(f"BULL FLAG SHADOW RUN, {day} (rules fingerprint {fp})")
-    t0 = time.time()
+        return EXIT_REFUSED
     try:
-        data = fetcher(day)
+        with lock(ledger_dir):
+            return _run_day(day, fetcher, ledger_dir, now, control_runs, reason, fp, say)
+    except Locked as e:
+        say(f"LOCKED: {e}")
+        return EXIT_LOCKED
     except FetchError as e:
         say(f"NETWORK/DATA FAILURE: {e}")
-        return 3
+        return EXIT_DATA
+    except ParityError as e:
+        bar = "!" * 100
+        say(f"\n{bar}\nWEIR BUG: LIVE != BACKTEST on the same bars ({day}). The ledger is not written.\n{e}\n{bar}")
+        return EXIT_PARITY
+
+
+def _run_day(day, fetcher, ledger_dir, now, control_runs, reason, fp, say) -> int:
+    say(f"BULL FLAG SHADOW RUN, {day} (rules fingerprint {fp})")
+    t0 = time.time()
+    data = fetcher(day)
     say(f"   data: {data.scan}, {data.scanned:,} stocks scanned, {data.candidates} candidates fetched "
         f"[{time.time() - t0:.0f} s]")
     cands = stock_days(data)
+    nxt = [c for d, _, c in _sessions(day + dt.timedelta(days=1), day + dt.timedelta(days=10))]
     row = {"date": str(day), "scan": data.scan, "symbols_scanned": data.scanned, "candidates": data.candidates,
-           "fingerprint": fp, "run_utc": now.strftime("%Y-%m-%dT%H:%MZ"), "control_runs": control_runs}
+           "empty_bars": data.empty, "fingerprint": fp, "run_utc": now.strftime("%Y-%m-%dT%H:%MZ"),
+           "control_runs": control_runs, "late": bool(nxt and now > nxt[0])}
     trades, ctl_rows, problems, summary = [], [], [], []
     for variant, (tf, sv) in HEADLINE.items():
         c = cands[tf]
@@ -668,8 +802,7 @@ def run_day(day: dt.date | None, fetcher, ledger_dir: str = LEDGER_DIR, *, now: 
         else:
             if len(st["trades"]):
                 problems.append(f"{variant}: the study's backtest traded with no live stock-days")
-            tr = ledger_rows(day, variant, LiveRun(None, pd.DataFrame(), pd.DataFrame(), pd.Series(dtype=float),
-                                                   pd.DataFrame(columns=TRADE_COLS), {}))
+            tr = pd.DataFrame(columns=LEDGER_COLS)
         trades.append(tr)
         row[f"setups_{variant}"], row[f"trades_{variant}"] = st["setups"], len(tr)
         row[f"pnl_{variant}"] = float(tr["pnl"].sum()) if len(tr) else 0.0
@@ -677,10 +810,7 @@ def run_day(day: dt.date | None, fetcher, ledger_dir: str = LEDGER_DIR, *, now: 
         if not problems and control_runs:
             ctl_rows += [(str(day), variant, k, p, r, n) for k, p, r, n in control(st, variant, day, control_runs)]
     if problems:
-        bar = "!" * 100
-        say(f"\n{bar}\nWEIR BUG: LIVE != BACKTEST on the same bars ({day}). The ledger is not written.\n"
-            + "\n".join(f"   {p}" for p in problems) + f"\n{bar}")
-        return 1
+        raise ParityError("\n".join(f"   {p}" for p in problems))
     row["live_equals_backtest"] = True
     for variant, n_cand, n_el, setups, tr in summary:
         say(f"   {variant}: {n_cand} candidate stock-days, {n_el} eligible, {setups} setups, {len(tr)} trades, "
@@ -692,9 +822,11 @@ def run_day(day: dt.date | None, fetcher, ledger_dir: str = LEDGER_DIR, *, now: 
     say("   live == backtest, bit for bit: every broker column on every bar, the account and the trades (Weir's "
         "backtest of the live log, and study.py's pipeline)")
     write_day(ledger_dir, day, pd.concat([t for t in trades if len(t)], ignore_index=True) if any(len(t) for t in trades)
-              else pd.DataFrame(columns=LEDGER_COLS), row, pd.DataFrame(ctl_rows, columns=CONTROL_COLS), say)
-    say(f"   written to {_show(ledger_dir)}/ [{time.time() - t0:.0f} s]")
-    return 0
+              else pd.DataFrame(columns=LEDGER_COLS), row, pd.DataFrame(ctl_rows, columns=CONTROL_COLS), say,
+              reason, now)
+    say(f"   written to {_show(ledger_dir)}/ [{time.time() - t0:.0f} s]" + ("  (a late run: after the next session's "
+                                                                          "close)" if row["late"] else ""))
+    return EXIT_OK
 
 
 # =============================================================================
@@ -713,70 +845,107 @@ def reference_R(path: str) -> pd.DataFrame:
     return pd.read_csv(path) if os.path.exists(path) else pd.DataFrame(columns=["variant", "date", "symbol", "R"])
 
 
+def counted_sessions(days: pd.DataFrame) -> tuple:
+    """(the sessions that count, the lost ones): every NYSE session from COUNT_FROM to the ledger's last day,
+    by Weir's calendar. A session with no days.csv row is lost: it counts toward the stopping rule as a
+    session with no setups and no trades, so it can't push the stop back. Re-running it later (while Yahoo still
+    serves its bars) fills it in, marked `late`."""
+    done = sorted(d for d in days["date"].astype(str) if d >= COUNT_FROM)
+    if not done:
+        return [], []
+    cal = [str(d) for d, _, _ in _sessions(dt.date.fromisoformat(COUNT_FROM), dt.date.fromisoformat(done[-1]))]
+    have = set(done)
+    return cal, [d for d in cal if d not in have]
+
+
+def stop_point(sessions: list, setups: dict) -> tuple:
+    """(the sessions up to and including the first one where the stopping rule is met, stopped?)."""
+    n = 0
+    for i, d in enumerate(sessions):
+        n += int(setups.get(d, 0))
+        if i + 1 >= STOP_SESSIONS or n >= STOP_SETUPS:
+            return sessions[:i + 1], True
+    return list(sessions), False
+
+
 def report(ledger_dir: str = LEDGER_DIR, say=print) -> dict:
-    p = _paths(ledger_dir)
-    days = _read(p["days"], DAY_COLS)
-    led = _read(p["ledger"], LEDGER_COLS)
-    ctl = _read(p["control"], CONTROL_COLS)
+    """The counted sessions per variant, cut at its stopping point: trades, win rate, R, P&L, the Sharpe with
+    Lo's interval, the random-entry control on the same sessions and the backtest's R; the verdict once a
+    variant has stopped and only under the pinned fingerprint."""
+    days, led, ctl = load(ledger_dir)
     ref = reference_R(REFERENCE)
     fp = fingerprint()
-    say(f"BULL FLAG SHADOW RUN: the ledger in {_show(ledger_dir)}/ (rules fingerprint now {fp})")
+    say(f"BULL FLAG SHADOW RUN: the ledger in {_show(ledger_dir)}/ (rules fingerprint now {fp}, pre-registered "
+        f"{PINNED_FINGERPRINT})")
     if not len(days):
         say("   no sessions yet")
         return {}
-    approved = COUNT_FROM is not None
-    if approved:
-        days = days[days["date"] >= COUNT_FROM]
-        led, ctl = led[led["date"] >= COUNT_FROM], ctl[ctl["date"] >= COUNT_FROM]
-        say(f"   counting sessions from {COUNT_FROM} (the pre-registration's approval)")
-    else:
-        say("   THE PRE-REGISTRATION IS NOT APPROVED YET (shadow.COUNT_FROM is unset): these sessions do not count")
+    early = sorted(d for d in days["date"].astype(str) if d < COUNT_FROM)
+    if early:
+        say(f"   {len(early)} sessions before {COUNT_FROM} (the pre-registration's start) are not counted: "
+            f"{', '.join(early)}")
+    sessions, lost = counted_sessions(days)
+    days = days[days["date"].astype(str) >= COUNT_FROM]
     fps = sorted(set(days["fingerprint"].astype(str)))
-    say(f"   sessions {len(days)}, {days['date'].min()} to {days['date'].max()}; fingerprints in the ledger: "
-        f"{', '.join(fps)}" + ("" if fps == [fp] else "  <-- NOT the current rules"))
+    refused = [x for x in (f"the current rules' fingerprint is {fp}" if fp != PINNED_FINGERPRINT else None,
+                           f"the ledger holds sessions under {', '.join(f for f in fps if f != PINNED_FINGERPRINT)}"
+                           if any(f != PINNED_FINGERPRINT for f in fps) else None) if x]
+    if refused:
+        say(f"   REFUSED: no verdict, because {' and '.join(refused)}, not the pre-registered {PINNED_FINGERPRINT}")
+    if not sessions:
+        say(f"   no counted sessions yet (counting from {COUNT_FROM})")
+        return {}
+    say(f"   counted sessions {len(sessions)}, {sessions[0]} to {sessions[-1]}" + (
+        f"; LOST (no ledger row, counted as sessions without trades): {', '.join(lost)}" if lost else "; none lost"))
+    late = sorted(days.loc[days["late"].astype(str) == "True", "date"].astype(str)) if "late" in days else []
+    if late:
+        say(f"   run late (after the next session's close): {', '.join(late)}")
     out = {}
-    dates = pd.DatetimeIndex(sorted(days["date"]))
     for variant, (tf, _) in HEADLINE.items():
-        tr = led[led["variant"] == variant]
-        setups = int(days[f"setups_{variant}"].sum())
-        n = len(days)
+        setups_by = dict(zip(days["date"].astype(str), days[f"setups_{variant}"].astype(int)))
+        used, stopped = stop_point(sessions, setups_by)
+        dates = pd.DatetimeIndex(used)
+        tr = led[(led["variant"] == variant) & led["date"].astype(str).isin(used)]
+        c = ctl[(ctl["variant"] == variant) & ctl["date"].astype(str).isin(used)]
+        d_used = days[days["date"].astype(str).isin(used)]
+        setups = int(sum(setups_by.get(d, 0) for d in used))
         per_day = tr.groupby("date")["pnl"].sum()
         per_day.index = pd.DatetimeIndex(per_day.index)
         per_day = per_day.reindex(dates, fill_value=0.0)
-        K = S.SLEEVE * max(1, int(days[f"eligible_{tf}"].max()))
+        K = S.SLEEVE * max(1, int(d_used[f"eligible_{tf}"].max()) if len(d_used) else 1)
         s = stats(_equity(per_day, K), tr["pnl"].to_numpy(dtype=float), K, periods=S.PERIODS, freq=None)
         R = tr["R"].to_numpy(dtype=float)
         R = R[np.isfinite(R)]
-        o = {"sessions": n, "setups": setups, "trades": len(tr), "win": float((tr["pnl"] > 0).mean() * 100) if len(tr)
-             else math.nan, "avg_R": float(R.mean()) if len(R) else math.nan,
-             "med_R": float(np.median(R)) if len(R) else math.nan, "pnl": float(tr["pnl"].sum()), "K": K,
-             "sharpe": s["sharpe"], "sharpe_lo": s["sharpe_lo"], "sharpe_hi": s["sharpe_hi"]}
-        say(f"\n   {variant} ({COST}): {n} sessions, {setups} setups, {len(tr)} trades, win {o['win']:.0f}%, avg R "
-            f"{o['avg_R']:+.2f} (median {o['med_R']:+.2f}), P&L ${o['pnl']:+,.0f} on K=${K:,.0f}, Sharpe "
-            f"{o['sharpe']:+.2f} (Lo 95% CI {o['sharpe_lo']:+.2f} to {o['sharpe_hi']:+.2f})")
-        # the random-entry control on the same days
-        c = ctl[ctl["variant"] == variant]
-        if len(c) and len(tr):
+        o = {"sessions": len(used), "lost": len([d for d in lost if d in used]), "setups": setups, "trades": len(tr),
+             "win": float((tr["pnl"] > 0).mean() * 100) if len(tr) else math.nan,
+             "avg_R": float(R.mean()) if len(R) else math.nan, "med_R": float(np.median(R)) if len(R) else math.nan,
+             "pnl": float(tr["pnl"].sum()), "K": K, "sharpe": s["sharpe"], "sharpe_lo": s["sharpe_lo"],
+             "sharpe_hi": s["sharpe_hi"], "last": used[-1]}
+        say(f"\n   {variant} ({COST}): {len(used)} sessions ({o['lost']} lost), {setups} setups, {len(tr)} trades, win "
+            f"{o['win']:.0f}%, avg R {o['avg_R']:+.2f} (median {o['med_R']:+.2f}), P&L ${o['pnl']:+,.0f} on "
+            f"K=${K:,.0f}, Sharpe {o['sharpe']:+.2f} (Lo 95% CI {o['sharpe_lo']:+.2f} to {o['sharpe_hi']:+.2f})")
+        # the random-entry control on the same sessions; a run whose Sharpe or average R is NaN counts as not beaten
+        if len(c):
             runs = sorted(set(c["run"]))
             pv = c.pivot_table(index="date", columns="run", values="pnl", aggfunc="sum")
             pv.index = pd.DatetimeIndex(pv.index)
             pv = pv.reindex(index=dates, fill_value=0.0).fillna(0.0)
             sh = np.array([_sharpe(pv[k], K) for k in runs])
             g = c.groupby("run")[["sum_R", "n_R"]].sum()
-            rr = (g["sum_R"] / g["n_R"].where(g["n_R"] > 0)).to_numpy()
-            ok, okr = sh[np.isfinite(sh)], rr[np.isfinite(rr)]
-            o["beats_sharpe"] = float((ok < o["sharpe"]).mean() * 100) if len(ok) else math.nan
-            o["beats_R"] = float((okr < o["avg_R"]).mean() * 100) if len(okr) else math.nan
-            med = lambda x: float(np.median(x)) if len(x) else math.nan  # noqa: E731
-            say(f"      random-entry control ({len(runs)} runs on the same stock-days): Sharpe median "
-                f"{med(ok):+.2f}, beaten by {o['beats_sharpe']:.0f}%; avg R median {med(okr):+.2f}, beaten "
-                f"by {o['beats_R']:.0f}%" + ("" if len(ok) else " (a Sharpe needs two sessions)"))
+            rr = (g["sum_R"] / g["n_R"].where(g["n_R"] > 0)).to_numpy(dtype=float)
+            o["beats_sharpe"] = float(np.sum(sh < o["sharpe"]) / len(sh) * 100)
+            o["beats_R"] = float(np.sum(rr < o["avg_R"]) / len(rr) * 100)
+            med = lambda x: float(np.median(x[np.isfinite(x)])) if np.isfinite(x).any() else math.nan  # noqa: E731
+            say(f"      random-entry control ({len(runs)} runs on the same stock-days): Sharpe median {med(sh):+.2f}, "
+                f"beaten by {o['beats_sharpe']:.1f}%; avg R median {med(rr):+.2f}, beaten by {o['beats_R']:.1f}% "
+                f"(a NaN run counts as not beaten: {int(np.isnan(sh).sum())} Sharpes, {int(np.isnan(rr).sum())} R)")
         else:
-            o["beats_sharpe"] = o["beats_R"] = math.nan
-            say("      random-entry control: no trades yet")
+            o["beats_sharpe"] = o["beats_R"] = 0.0
+            say("      random-entry control: no runs (no trades)")
         # against the backtest's R distribution
         ref_R = ref.loc[ref["variant"] == variant, "R"].to_numpy(dtype=float)
         ref_R = ref_R[np.isfinite(ref_R)]
+        o["vs_backtest"] = None
         if len(ref_R) and len(R):
             rng = np.random.default_rng(S.SEED)
             means = ref_R[rng.integers(0, len(ref_R), size=(BOOT, len(R)))].mean(axis=1)
@@ -786,25 +955,25 @@ def report(ledger_dir: str = LEDGER_DIR, say=print) -> dict:
             say(f"      against the backtest ({len(ref_R)} trades, avg R {ref_R.mean():+.2f}): the average of {len(R)} "
                 f"backtest trades drawn at random lies in {lo:+.2f} to {hi:+.2f} (95%); the shadow's {o['avg_R']:+.2f} "
                 f"is {o['vs_backtest']} that range (above {o['vs_backtest_pct']:.0f}% of the draws)")
-        else:
-            o["vs_backtest"] = None
-        o["stopped"] = n >= STOP_SESSIONS or setups >= STOP_SETUPS
-        o["verdict"] = judge(o) if (o["stopped"] and approved) else None
-        say(f"      stopping rule: {n}/{STOP_SESSIONS} sessions, {setups}/{STOP_SETUPS} setups: " + (
-            ("STOPPED. Verdict: " + o["verdict"]) if o["verdict"] else
-            "stopped, but the pre-registration isn't approved, so there is no verdict" if o["stopped"] else
+        o["stopped"] = stopped
+        o["verdict"] = judge(o) if (stopped and not refused) else None
+        say(f"      stopping rule: {len(used)}/{STOP_SESSIONS} sessions, {setups}/{STOP_SETUPS} setups: " + (
+            f"STOPPED at {used[-1]} (later sessions are not used). Verdict: {o['verdict']}" if o["verdict"] else
+            "stopped, but REFUSED: no verdict under other rules" if stopped else
             "running; these are interim numbers, not a verdict"))
         out[variant] = o
     return out
 
 
 def judge(o: dict) -> str:
-    """The pre-registered judgement (README, "Phase 2"), applied once a variant has stopped."""
-    edge = (o["avg_R"] > 0 and o["sharpe_lo"] > 0 and o["beats_sharpe"] >= CONTROL_PCT)
-    v = "EDGE" if edge else "NO EDGE"
-    v += (f" (avg R {o['avg_R']:+.2f} > 0: {o['avg_R'] > 0}; Sharpe's Lo lower bound {o['sharpe_lo']:+.2f} > 0: "
-          f"{o['sharpe_lo'] > 0}; beats {o['beats_sharpe']:.1f}% of random runs >= {CONTROL_PCT}%: "
-          f"{o['beats_sharpe'] >= CONTROL_PCT})")
+    """The pre-registered judgement (README, "Pre-registration"), applied once a variant has stopped: EDGE only
+    if all three hold."""
+    avg_ok = bool(o["avg_R"] > 0)
+    lo_ok = bool(o["sharpe_lo"] > 0)
+    ctl_ok = bool(o["beats_sharpe"] >= CONTROL_PCT)
+    v = "EDGE" if (avg_ok and lo_ok and ctl_ok) else "NO EDGE"
+    v += (f" (avg R {o['avg_R']:+.2f} > 0: {avg_ok}; Sharpe's Lo lower bound {o['sharpe_lo']:+.2f} > 0: {lo_ok}; "
+          f"beats {o['beats_sharpe']:.1f}% of random runs >= {CONTROL_PCT}%: {ctl_ok})")
     if o.get("vs_backtest"):
         v += f"; average R {o['vs_backtest']} the backtest's range"
     return v
@@ -850,7 +1019,7 @@ def main(argv=None) -> int:
     ap.add_argument("--full-scan", action="store_true", help="scan every stock's 5-minute bars, not the screener")
     ap.add_argument("--cache", action="store_true", help="replay a day from the study's cached data/ (no network)")
     ap.add_argument("--ledger", default=LEDGER_DIR, help="the ledger directory (default: shadow/)")
-    ap.add_argument("--control-runs", type=int, default=CONTROL_RUNS)
+    ap.add_argument("--reason", default="re-run", help="why a day already in the ledger is run again (revisions.csv)")
     ap.add_argument("--fingerprint", action="store_true", help="print the rules' fingerprint")
     ap.add_argument("--backtest-reference", action="store_true",
                     help="write shadow/backtest_R.csv from the study's cached data/")
@@ -871,17 +1040,17 @@ def main(argv=None) -> int:
         day = dt.date.fromisoformat(a.day) if a.day else None
     except ValueError:
         say(f"--day {a.day!r}: expected YYYY-MM-DD")
-        return 2
+        return EXIT_SETUP
     try:
         calendar()
         fetcher = Cached() if a.cache else Yahoo(full_scan=a.full_scan, say=say)
     except ImportError as e:
         say(f"MISSING PACKAGE: {e}. Install them with `pip install numpy pandas requests exchange_calendars`")
-        return 4
+        return EXIT_SETUP
     except Exception as e:   # noqa: BLE001  the calendar package missing (CalendarError) or data/ missing
         say(f"SETUP FAILURE: {type(e).__name__}: {e}")
-        return 4
-    return run_day(day, fetcher, a.ledger, control_runs=a.control_runs, say=say)
+        return EXIT_SETUP
+    return run_day(day, fetcher, a.ledger, reason=a.reason, say=say)
 
 
 if __name__ == "__main__":

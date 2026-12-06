@@ -116,8 +116,11 @@ def universe(s: requests.Session, fields=(), price=UNIVERSE_PRICE) -> pd.DataFra
         time.sleep(PAUSE)
     u = pd.DataFrame(rows).drop_duplicates("symbol")
     print(f"screener: {len(u)} listings ({total} reported)")
+    listed = len(u)
     u = u[[keep_symbol(sy, ex) for sy, ex in zip(u["symbol"], u["exchange"])]].sort_values("symbol")
-    return u.reset_index(drop=True)
+    u = u.reset_index(drop=True)
+    u.attrs.update(total=int(total or 0), listed=listed)     # shadow.py checks the screener wasn't cut short
+    return u
 
 
 # --- 2./3. Bars ---------------------------------------------------------------------------------------------------

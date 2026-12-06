@@ -133,6 +133,19 @@ class LiveEqualsBacktest(unittest.TestCase):
         self.assertGreater(len({r[1] for r in runs}), 1)              # and they differ from run to run
         self.assertEqual(runs, SH.control(st, "5m pattern", self.day, 20))   # seeded by the day
 
+    def test_a_one_bit_difference_in_any_broker_column_or_the_account_is_caught(self):
+        run_ = SH.live_run(SH.real_clock(self.cands["5m"]), "pattern")
+        for col in ("position", "equity", "stop"):
+            r = SH.LiveRun(run_.strategy, run_.log, run_.values.copy(), run_.equity, run_.trades, run_.open)
+            j = r.values.columns.get_loc(col)
+            i = int(np.flatnonzero(np.isfinite(r.values[col].to_numpy(dtype=float)))[-1])
+            r.values.iloc[i, j] = np.nextafter(r.values.iloc[i, j], np.inf)
+            self.assertEqual(SH.check_backtest_of_log(r), [f"column {col}"], col)
+        eq = run_.equity.copy()
+        eq.iloc[-1] = np.nextafter(eq.iloc[-1], np.inf)
+        r = SH.LiveRun(run_.strategy, run_.log, run_.values, eq, run_.trades, run_.open)
+        self.assertEqual(SH.check_backtest_of_log(r), ["account equity"])
+
     def test_a_difference_is_caught(self):
         run_ = SH.live_run(SH.real_clock(self.cands["5m"]), "pattern")
         run_.trades.loc[0, "pnl"] = np.nextafter(run_.trades.loc[0, "pnl"], np.inf)    # one bit
@@ -203,7 +216,7 @@ class Replay(unittest.TestCase):
             code, out = run(dt.date(2026, 3, 19), fetch, self.dir)
         finally:
             P.RETRACE_MAX = old
-        self.assertEqual(code, 2)
+        self.assertEqual(code, SH.EXIT_REFUSED)
         self.assertIn("REFUSED", out)
         self.assertEqual(files(self.dir), before)
         self.assertEqual(fetch.asked, [dt.date(2026, 3, 18)])          # refused before any download
@@ -232,8 +245,11 @@ class Replay(unittest.TestCase):
         finally:
             SH.COST = old
         self.assertEqual(SH.fingerprint(), fp)
-        self.assertIn(P.bull_flag, SH.RULE_FUNCS)
-        self.assertIn(S.stock_filter, SH.RULE_FUNCS)
+        funcs = SH.rule_funcs()
+        for f in (P.bull_flag, S.stock_filter, S.stock_days, S.Sessions.baseline, S.Splits.factor, S.eligible_panel,
+                  S.make_scanner, S.delist_flags, SH.live_run, SH.ledger_rows, SH.control, SH.report, SH.judge,
+                  SH.stop_point, SH.Yahoo.quick_scan):
+            self.assertIn(f, funcs)
 
     @needs_calendar
     def test_a_parity_failure_stops_the_run_loudly_and_writes_nothing(self):
@@ -243,7 +259,7 @@ class Replay(unittest.TestCase):
             code, out = run(dt.date(2026, 3, 18), Fake(self.b5, self.b1), self.dir)
         finally:
             SH.check_backtest_of_log = old
-        self.assertEqual(code, 1)
+        self.assertEqual(code, SH.EXIT_PARITY)
         self.assertIn("WEIR BUG: LIVE != BACKTEST", out)
         self.assertEqual(files(self.dir), {"ledger.csv": None, "days.csv": None, "control.csv": None})
 
@@ -253,7 +269,7 @@ class Replay(unittest.TestCase):
             raise SH.FetchError("ConnectionError: no route to host")
 
         code, out = run(dt.date(2026, 3, 18), down, self.dir)
-        self.assertEqual(code, 3)
+        self.assertEqual(code, SH.EXIT_DATA)
         self.assertIn("NETWORK/DATA FAILURE", out)
         self.assertFalse(os.path.exists(os.path.join(self.dir, "days.csv")))
 
@@ -273,25 +289,72 @@ class Replay(unittest.TestCase):
             y(dt.date(2026, 10, 1))
 
     @needs_calendar
-    def test_report_counts_nothing_until_approved(self):
+    def test_sessions_before_count_from_are_not_counted(self):
         fetch = Fake(self.b5, self.b1)
-        for d in (18, 19, 20):
-            run(dt.date(2026, 3, d), fetch, self.dir, control_runs=20)
+        for d in (18, 19):
+            run(dt.date(2026, 3, d), fetch, self.dir)
         buf = io.StringIO()
-        out = SH.report(self.dir, say=lambda s="": buf.write(s + "\n"))
-        self.assertIn("NOT APPROVED", buf.getvalue())
-        self.assertEqual(out["5m pattern"]["sessions"], 3)
-        self.assertEqual(out["5m pattern"]["trades"], 3)
-        self.assertIsNone(out["5m pattern"]["verdict"])
-        old = SH.COUNT_FROM, SH.STOP_SESSIONS
-        SH.COUNT_FROM, SH.STOP_SESSIONS = "2026-03-19", 2
+        self.assertEqual(SH.report(self.dir, say=lambda s="": buf.write(s + "\n")), {})
+        self.assertIn("2 sessions before 2026-12-07", buf.getvalue())
+        self.assertIn("no counted sessions yet", buf.getvalue())
+
+    @needs_calendar
+    def test_a_run_against_the_study_that_differs_by_one_bit_is_caught(self):
+        real = SH.study_backtest
+
+        def off(cands, variant, costs=SH.COST):
+            st = real(cands, variant, costs)
+            if len(st["trades"]):
+                st["trades"].loc[0, "pnl"] = np.nextafter(st["trades"].loc[0, "pnl"], np.inf)
+            return st
+
+        SH.study_backtest = off
+        pin, SH.PINNED_FINGERPRINT = SH.PINNED_FINGERPRINT, None
         try:
-            out = SH.report(self.dir, say=lambda s="": None)
+            SH.PINNED_FINGERPRINT = SH.fingerprint()      # the patched code is fingerprinted too: pin it
+            code, out = run(dt.date(2026, 3, 18), Fake(self.b5, self.b1), self.dir)
         finally:
-            SH.COUNT_FROM, SH.STOP_SESSIONS = old
-        self.assertEqual(out["5m pattern"]["sessions"], 2)              # from the approval on
-        self.assertTrue(out["5m pattern"]["stopped"])
-        self.assertTrue(out["5m pattern"]["verdict"].startswith(("EDGE", "NO EDGE")))
+            SH.study_backtest, SH.PINNED_FINGERPRINT = real, pin
+        self.assertEqual(code, SH.EXIT_PARITY)
+        self.assertIn("live vs study.py's backtest: pnl", out)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "days.csv")))
+
+    @needs_calendar
+    def test_a_rerun_keeps_the_replaced_rows_in_revisions(self):
+        fetch = Fake(self.b5, self.b1)
+        run(dt.date(2026, 3, 18), fetch, self.dir)
+        led = open(os.path.join(self.dir, "ledger.csv")).read()
+        code, out = run(dt.date(2026, 3, 18), fetch, self.dir, reason="data revised")
+        rev = SH._read(os.path.join(self.dir, "revisions.csv"), SH.REVISION_COLS)
+        self.assertEqual(set(rev["reason"]), {"data revised"})
+        self.assertEqual(sorted(rev["file"].unique()), ["days.csv", "ledger.csv"])
+        self.assertEqual((rev["file"] == "ledger.csv").sum(), led.count("2026-03-18,"))
+        run(dt.date(2026, 3, 18), fetch, self.dir)
+        self.assertEqual(len(SH._read(os.path.join(self.dir, "revisions.csv"), SH.REVISION_COLS)), 2 * len(rev))
+
+    @needs_calendar
+    def test_a_held_lock_fails_fast(self):
+        open(os.path.join(self.dir, ".lock"), "w").write("pid 1")
+        fetch = Fake(self.b5, self.b1)
+        code, out = run(dt.date(2026, 3, 18), fetch, self.dir)
+        self.assertEqual(code, SH.EXIT_LOCKED)
+        self.assertEqual(fetch.asked, [])
+        os.remove(os.path.join(self.dir, ".lock"))
+        self.assertEqual(run(dt.date(2026, 3, 18), fetch, self.dir)[0], 0)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, ".lock")))      # released
+
+    @needs_calendar
+    def test_rows_of_a_write_cut_short_are_ignored_and_dropped(self):
+        fetch = Fake(self.b5, self.b1)
+        run(dt.date(2026, 3, 18), fetch, self.dir)
+        p = os.path.join(self.dir, "ledger.csv")
+        led = SH._read(p, SH.LEDGER_COLS)
+        orphan = led.assign(date="2026-03-19")            # trades of a day whose days.csv row never landed
+        pd.concat([led, orphan]).to_csv(p, index=False)
+        days, l2, _ = SH.load(self.dir)
+        self.assertEqual(set(l2["date"]), {"2026-03-18"})
+        run(dt.date(2026, 3, 20), fetch, self.dir)
+        self.assertNotIn("2026-03-19", set(SH._read(p, SH.LEDGER_COLS)["date"]))
 
 
 @needs_calendar
@@ -319,11 +382,296 @@ class Sessions(unittest.TestCase):
         self.assertEqual(at("2026-11-27 13:30"), dt.date(2026, 11, 27))     # the early close after Thanksgiving
         self.assertEqual(at("2026-11-27 09:00"), dt.date(2026, 11, 25))     # Thanksgiving is skipped
 
+    def test_the_default_on_a_weekend_or_holiday_is_not_a_session(self):
+        fetch = Fake(*synthetic())
+        for now in ("2026-12-05 18:00", "2026-12-25 22:00"):        # a Saturday, Christmas
+            code, out = run(None, fetch, self.dir, now=pd.Timestamp(now, tz="UTC"))
+            self.assertEqual(code, 0)
+            self.assertIn("not a session", out)
+        self.assertEqual(fetch.asked, [])
+        code, out = run(None, fetch, self.dir, now=pd.Timestamp("2026-03-18 21:00", tz="UTC"))
+        self.assertEqual((code, fetch.asked), (0, [dt.date(2026, 3, 18)]))   # after the close: that day
+
     def test_a_session_that_has_not_closed_is_not_run(self):
         fetch = Fake(*synthetic())
         code, out = run(dt.date(2026, 3, 18), fetch, self.dir, now=pd.Timestamp("2026-03-18 15:00", tz="UTC"))
         self.assertEqual(code, 3)
         self.assertEqual(fetch.asked, [])
+
+
+@contextlib.contextmanager
+def prereg(**changes):
+    """A pre-registration with some constants changed, pinned to its own fingerprint (as if approved so)."""
+    old = {k: getattr(SH, k) for k in changes}
+    pin = SH.PINNED_FINGERPRINT
+    try:
+        for k, v in changes.items():
+            setattr(SH, k, v)
+        SH.PINNED_FINGERPRINT = SH.fingerprint()
+        yield
+    finally:
+        for k, v in old.items():
+            setattr(SH, k, v)
+        SH.PINNED_FINGERPRINT = pin
+
+
+class Prereg(unittest.TestCase):
+    def test_the_fingerprint_is_pinned_in_shadow_py_and_the_readme(self):
+        self.assertEqual(SH.fingerprint(), SH.PINNED_FINGERPRINT)
+        self.assertIn(f"`{SH.PINNED_FINGERPRINT}`", open(os.path.join(STUDY, "README.md"), encoding="utf-8").read())
+
+    def test_every_pre_registered_number_is_in_the_fingerprint(self):
+        fp = SH.fingerprint()
+        for name, value in (("HISTORY_DAYS", 35), ("COUNT_FROM", "2026-12-14"), ("STOP_SESSIONS", 61),
+                            ("STOP_SETUPS", 99), ("CONTROL_PCT", 95.0), ("CONTROL_RUNS", 100), ("QUICK_GAIN", 0.08),
+                            ("QUICK_PRICE", (2.0, 20.0)), ("EMPTY_MAX", 0.05)):
+            old = getattr(SH, name)
+            setattr(SH, name, value)
+            try:
+                self.assertNotEqual(SH.fingerprint(), fp, name)
+            finally:
+                setattr(SH, name, old)
+        for mod, name, value in ((S, "SEED", 1), (S, "RVOL_MIN", 4.0), (P, "FLAG_MAX", 5)):
+            old = getattr(mod, name)
+            setattr(mod, name, value)
+            try:
+                self.assertNotEqual(SH.fingerprint(), fp, name)
+            finally:
+                setattr(mod, name, old)
+        self.assertEqual(SH.fingerprint(), fp)
+
+    def test_the_cost_numbers_not_only_its_label(self):
+        fp = SH.fingerprint()
+        old = S.COSTS[SH.COST]
+        S.COSTS[SH.COST] = S.Costs(commission_per_unit=0.02)      # the same label, 2 cents a share
+        try:
+            self.assertNotEqual(SH.fingerprint(), fp)
+        finally:
+            S.COSTS[SH.COST] = old
+        self.assertEqual(SH.fingerprint(), fp)
+
+    @needs_calendar
+    def test_a_run_under_unpinned_rules_is_refused_even_on_an_empty_ledger(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        old = SH.STOP_SETUPS
+        SH.STOP_SETUPS = 150
+        try:
+            fetch = Fake(*synthetic())
+            code, out = run(dt.date(2026, 3, 18), fetch, d)
+        finally:
+            SH.STOP_SETUPS = old
+        self.assertEqual(code, SH.EXIT_REFUSED)
+        self.assertIn("not the pre-registered", out)
+        self.assertEqual(fetch.asked, [])
+
+
+# --- the universe, with a fake Yahoo ---------------------------------------------------------------------------
+class FakeYahooF:
+    """Stands in for fetch_data: a screener answer and chart requests served from synthetic bars."""
+    PAUSE = 0.0
+
+    def __init__(self, quotes=None, bars5=None, bars1=None, total=None):
+        self.quotes, self.bars5, self.bars1 = quotes, bars5, bars1
+        self.total = total
+        self.charts = []
+
+    def universe(self, s, fields=(), price=None):
+        u = self.quotes.copy()
+        u.attrs.update(total=self.total if self.total is not None else len(u), listed=len(u))
+        return u
+
+    def chart(self, s, sym, interval, **params):
+        self.charts.append((sym, interval))
+        b = self.bars5 if interval == "5m" else self.bars1
+        if b is None or sym not in set(b.index.get_level_values("symbol")):
+            return T.day_bars(dt.date(2026, 3, 18)).iloc[:0], []
+        return b.xs(sym, level="symbol"), []
+
+
+def yahoo(F, now="2026-03-19 02:00"):
+    y = SH.Yahoo.__new__(SH.Yahoo)
+    y.F, y.s, y.say, y.full, y.why_full = F, None, (lambda s="": None), False, None
+    y.now = pd.Timestamp(now, tz="UTC")
+    return y
+
+
+def quotes(rows, day=dt.date(2026, 3, 18)):
+    """Screener rows: (symbol, high, low, previous close[, quote day])."""
+    t = lambda d: int(pd.Timestamp(d).tz_localize(S.TZ).value // 10**9) + 16 * 3600   # noqa: E731  at 16:00
+    return pd.DataFrame([{"symbol": r[0], "exchange": "NMS", "regularMarketDayHigh": r[1], "regularMarketDayLow": r[2],
+                          "regularMarketPreviousClose": r[3], "regularMarketTime": t(r[4] if len(r) > 4 else day)}
+                         for r in rows])
+
+
+class Universe(unittest.TestCase):
+    DAY = dt.date(2026, 3, 18)
+
+    def test_the_screener_keeps_highs_5pct_up_inside_1_to_25_dollars(self):
+        q = quotes([("UPHI", 10.6, 9.0, 10.0),     # high 6% up, low under the previous close: kept
+                    ("FLAT", 10.4, 10.0, 10.0),    # high 4% up: dropped
+                    ("DEAR", 40.0, 30.0, 30.0),    # range over $25: dropped
+                    ("PENY", 0.9, 0.5, 0.5),       # high under $1: dropped
+                    ("EDGE", 26.0, 25.0, 20.0)])   # low exactly $25, high 30% up: kept
+        syms, n, how = yahoo(FakeYahooF(q)).quick_scan(self.DAY)
+        self.assertEqual(syms, ["EDGE", "UPHI"])
+        self.assertEqual((n, how), (5, "screener"))
+
+    def test_quotes_from_a_later_session_send_it_to_the_full_scan(self):
+        q = quotes([("UPHI", 10.6, 9.0, 10.0), ("NEXT", 12.0, 9.0, 10.0, dt.date(2026, 3, 19))])
+        y = yahoo(FakeYahooF(q), now="2026-03-19 13:31")
+        self.assertIsNone(y.quick_scan(self.DAY))
+        self.assertIn("after 2026-03-18", y.why_full)
+        q = quotes([("UPHI", 10.6, 9.0, 10.0, dt.date(2026, 3, 17))] * 3)     # an earlier session's quotes
+        self.assertIsNone(yahoo(FakeYahooF(q)).quick_scan(self.DAY))
+
+    def test_a_truncated_screener_fails(self):
+        F = FakeYahooF(quotes([("UPHI", 10.6, 9.0, 10.0)]), total=250)
+        with self.assertRaisesRegex(SH.FetchError, "cut short"):
+            yahoo(F).quick_scan(self.DAY)
+
+    def test_the_full_scan_finds_the_gappers_from_their_5_minute_bars(self):
+        b5, b1 = synthetic()
+        F = FakeYahooF(quotes([("AAA", 1, 1, 1), ("BBB", 1, 1, 1)]), bars5=b5, bars1=b1)
+        syms, n, how = yahoo(F).full_scan(self.DAY)
+        self.assertEqual(syms, ["AAA", "BBB"])                  # both gap on 18 March
+        self.assertEqual(yahoo(F).full_scan(dt.date(2026, 3, 17))[0], [])
+        self.assertEqual(yahoo(F).full_scan(dt.date(2026, 3, 19))[0], ["AAA"])
+
+    def test_a_day_through_the_fake_yahoo(self):
+        b5, b1 = synthetic()
+        q = quotes([("AAA", 7.5, 6.0, 5.2), ("BBB", 8.0, 7.0, 6.0), ("QUIET", 5.0, 4.9, 5.0)])
+        F = FakeYahooF(q, bars5=b5, bars1=b1)
+        data = yahoo(F)(self.DAY)
+        self.assertEqual((data.scan, data.candidates, data.empty), ("screener", 2, 0))
+        self.assertEqual(sorted({s for s, _ in F.charts}), ["AAA", "BBB"])
+        cands = SH.stock_days(data)
+        self.assertEqual(sorted(cands["5m"].index.get_level_values("instrument").unique()),
+                         ["AAA 2026-03-18", "BBB 2026-03-18"])
+        F = FakeYahooF(q.assign(regularMarketDayHigh=9.0), bars5=b5, bars1=b1)   # QUIET too: it has no bars
+        with self.assertRaisesRegex(SH.FetchError, "without bars"):
+            yahoo(F)(self.DAY)
+
+
+# --- the report and the judgement, on ledgers built by hand ----------------------------------------------------
+def ledger(d, sessions):
+    """sessions: [(date, eligible 5m, [(R, pnl), ...] 5m trades, [control P&L per run] or None)]. 5-minute only."""
+    days, led, ctl = [], [], []
+    for date, el, trades, runs in sessions:
+        days.append({"date": date, "scan": "test", "symbols_scanned": 1, "candidates": 1, "empty_bars": 0,
+                     "stock_days_1m": 0, "eligible_1m": 0, "stock_days_5m": el, "eligible_5m": el,
+                     "setups_1m pattern": 0, "trades_1m pattern": 0, "pnl_1m pattern": 0.0,
+                     "setups_5m pattern": len(trades), "trades_5m pattern": len(trades),
+                     "pnl_5m pattern": sum(p for _, p in trades), "live_equals_backtest": True, "control_runs": 0,
+                     "fingerprint": SH.fingerprint(), "run_utc": "x", "late": False})
+        for i, (R, pnl) in enumerate(trades):
+            led.append({"date": date, "variant": "5m pattern", "symbol": f"S{i}", "R": R, "pnl": pnl})
+        for k, p in enumerate(runs or []):
+            ctl.append({"date": date, "variant": "5m pattern", "run": k, "pnl": p, "sum_R": p / 100.0,
+                        "n_R": 1 if p else 0})
+    pd.DataFrame(days, columns=SH.DAY_COLS).to_csv(os.path.join(d, "days.csv"), index=False)
+    pd.DataFrame(led, columns=SH.LEDGER_COLS).to_csv(os.path.join(d, "ledger.csv"), index=False)
+    pd.DataFrame(ctl, columns=SH.CONTROL_COLS).to_csv(os.path.join(d, "control.csv"), index=False)
+
+
+def sessions_from(start, n):
+    return [str(x) for x, _, _ in SH._sessions(dt.date.fromisoformat(start), dt.date.fromisoformat(start)
+                                               + dt.timedelta(days=3 * n))][:n]
+
+
+@needs_calendar
+class Report(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+
+    def quiet(self):
+        buf = io.StringIO()
+        return SH.report(self.dir, say=lambda s="": buf.write(s + "\n")), buf
+
+    def test_the_numbers(self):
+        d = sessions_from("2026-12-07", 3)
+        runs = [[0.0, 0.0, 100.0, -100.0]] * 3       # run 0 and 1 make nothing (a NaN Sharpe), 2 wins, 3 loses
+        ledger(self.dir, [(d[0], 2, [(1.5, 150.0), (-1.0, -100.0)], runs[0]), (d[1], 4, [], runs[1]),
+                          (d[2], 1, [(-1.0, -80.0)], runs[2])])
+        out, _ = self.quiet()
+        o = out["5m pattern"]
+        self.assertEqual((o["sessions"], o["setups"], o["trades"], o["lost"]), (3, 3, 3, 0))
+        self.assertAlmostEqual(o["win"], 100 / 3)
+        self.assertAlmostEqual(o["avg_R"], (1.5 - 1.0 - 1.0) / 3)
+        self.assertEqual(o["med_R"], -1.0)
+        self.assertEqual(o["pnl"], -30.0)
+        self.assertEqual(o["K"], 40_000.0)                       # $10,000 x the most eligible stock-days
+        eq = np.cumsum([40_000.0, 50.0, 0.0, -80.0])
+        r = np.diff(eq) / eq[:-1]
+        daily = r.mean() / r.std(ddof=1)                         # Lo (2002): the standard error of the daily
+        sr, se = daily * np.sqrt(252), np.sqrt((1 + daily ** 2 / 2) / 3) * np.sqrt(252)   # Sharpe, annualised
+        self.assertAlmostEqual(o["sharpe"], sr, places=10)
+        self.assertAlmostEqual(o["sharpe_lo"], sr - 1.96 * se, places=10)
+        self.assertAlmostEqual(o["sharpe_hi"], sr + 1.96 * se, places=10)
+        # beaten: run 3 (it loses every day); not runs 0 and 1 (NaN: counted as not beaten), nor run 2
+        self.assertEqual(o["beats_sharpe"], 25.0)
+        self.assertFalse(o["stopped"])
+        self.assertIsNone(o["verdict"])
+
+    def test_no_verdict_from_sessions_after_the_stopping_point(self):
+        d = sessions_from("2026-12-07", 6)
+        rows = [(x, 1, [(-1.0, -100.0)], [0.0]) for x in d[:3]] + [(x, 1, [(9.0, 900.0)], [0.0]) for x in d[3:]]
+        with prereg(STOP_SESSIONS=3):
+            ledger(self.dir, rows)
+            out, buf = self.quiet()
+        o = out["5m pattern"]
+        self.assertTrue(o["stopped"])
+        self.assertEqual((o["sessions"], o["trades"], o["last"]), (3, 3, d[2]))
+        self.assertEqual(o["avg_R"], -1.0)
+        self.assertTrue(o["verdict"].startswith("NO EDGE"))
+        self.assertIn(f"STOPPED at {d[2]}", buf.getvalue())
+
+    def test_the_setups_limit_stops_too(self):
+        d = sessions_from("2026-12-07", 4)
+        with prereg(STOP_SETUPS=3):
+            ledger(self.dir, [(x, 1, [(1.0, 10.0), (1.0, 10.0)], None) for x in d])
+            out, _ = self.quiet()
+        self.assertEqual((out["5m pattern"]["sessions"], out["5m pattern"]["setups"]), (2, 4))
+
+    def test_lost_sessions_are_listed_and_count_toward_the_stop(self):
+        d = sessions_from("2026-12-07", 5)
+        with prereg(STOP_SESSIONS=4):
+            ledger(self.dir, [(d[0], 1, [(1.0, 10.0)], None), (d[3], 1, [(1.0, 10.0)], None),
+                              (d[4], 1, [(1.0, 10.0)], None)])
+            out, buf = self.quiet()
+        self.assertIn(f"LOST (no ledger row, counted as sessions without trades): {d[1]}, {d[2]}", buf.getvalue())
+        o = out["5m pattern"]
+        self.assertEqual((o["sessions"], o["lost"], o["trades"], o["last"]), (4, 2, 2, d[3]))
+
+    def test_a_verdict_is_refused_under_other_rules(self):
+        d = sessions_from("2026-12-07", 2)
+        with prereg(STOP_SESSIONS=2):
+            ledger(self.dir, [(x, 1, [(1.0, 10.0)], [0.0]) for x in d])
+        with prereg(STOP_SESSIONS=2):
+            pin = SH.PINNED_FINGERPRINT
+        try:
+            SH.STOP_SESSIONS, SH.PINNED_FINGERPRINT = 2, pin
+            SH.CONTROL_PCT = 90.0                                 # a rule changed after the ledger was written
+            out, buf = self.quiet()
+        finally:
+            SH.STOP_SESSIONS, SH.CONTROL_PCT = 60, 97.5
+            SH.PINNED_FINGERPRINT = Prereg_pin
+        self.assertIn("REFUSED: no verdict", buf.getvalue())
+        self.assertTrue(out["5m pattern"]["stopped"])
+        self.assertIsNone(out["5m pattern"]["verdict"])
+
+    def test_edge_needs_all_three(self):
+        import itertools
+        for avg, lo, beats in itertools.product((0.5, -0.5), (0.1, -0.1), (98.0, 97.0)):
+            v = SH.judge({"avg_R": avg, "sharpe_lo": lo, "beats_sharpe": beats})
+            want = avg > 0 and lo > 0 and beats >= 97.5
+            self.assertEqual(v.startswith("EDGE"), want, (avg, lo, beats))
+        self.assertTrue(SH.judge({"avg_R": 0.5, "sharpe_lo": 0.1, "beats_sharpe": 97.5}).startswith("EDGE"))
+        self.assertTrue(SH.judge({"avg_R": 0.0, "sharpe_lo": 0.1, "beats_sharpe": 99}).startswith("NO EDGE"))
+
+
+Prereg_pin = SH.PINNED_FINGERPRINT
 
 
 @unittest.skipUnless(HAVE_CACHE and HAVE_CALENDAR, "needs the study's download (python fetch_data.py) and "
