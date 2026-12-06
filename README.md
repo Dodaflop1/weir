@@ -79,13 +79,17 @@ Do the audited crypto strategies work beyond BTC? I ran ATR Trend, UT Bot and EW
 
 The same strategies at the audited speed: 15-minute bars of the 20 most-traded Binance coins, chosen again each month from the previous month's volume, so the 36 that were later delisted are in it. Neither ATR Trend nor UT Bot makes money on the account, even before costs, and neither beats random entry times significantly. UT Bot trades about 2,200 times per coin per year, so Binance's 0.1% fee takes 65% of the account. Buy-and-hold BTC beats both. **[Read the case study →](case-studies/crypto-intraday/)**
 
+### Case study: Ross Cameron's bull flag on small-cap gappers
+
+This is the strategy I tried to run live on Alpaca. I built the bull flag rule for rule from Ross Cameron's video (pole, 2 to 4 red pullback candles on lighter volume, no false breakout, at most a 50% retrace, entry on the first new high) and tested it on every US small cap gapping up 10% on 5× relative volume, on 1-minute and 5-minute bars from Yahoo Finance. The textbook pattern is rare: about 50 setups per timeframe in 19 and 50 trading days. On each timeframe one squeeze makes nearly all the profit, and every positive Sharpe's interval includes zero. The 1-minute version loses without its best trade, or when the high of day ignores the pre-market; the 5-minute version only just beats random entry times on the same stocks, and a cent a share in costs turns its typical trade into a loss. A live shadow test comes next. **[Read the case study →](case-studies/bull-flag/)**
+
 ---
 
 ## Why I built this
 
 I watched a video about the end of Moore's Law: new processors no longer get much faster from one generation to the next, so speed has to come from better software again. It set today's high-level languages against RollerCoaster Tycoon, a game written almost entirely in assembly, and it made me want to build a language that fixes a problem like that in a field I care about.
 
-That field is trading. For the past year I've been building automated strategies for fun, trying to find an edge, and none of them has made money. On Topstep, a prop firm, I ran strategies I'd written on Nasdaq-100 futures (NQ and the micro contract, MNQ), and none of them passed an evaluation: each one lost money until it hit the drawdown limit. My forex bots on OANDA did no better. Every time, the backtest said yes and live trading said no, and I wanted to know why.
+That field is trading. For the past year I've been building automated strategies for fun, trying to find an edge, and none of them has made money. On Topstep, a prop firm, I ran strategies I'd written on Nasdaq-100 futures (NQ and the micro contract, MNQ), and none of them passed an evaluation: each one lost money until it hit the drawdown limit. My forex bots on OANDA did no better. I also tried to automate Ross Cameron's bull flag on small-cap stocks through Alpaca, and it didn't work either. Every time, the backtest said yes and live trading said no, and I wanted to know why.
 
 One of those forex bots won about 56% of its trades in its backtest and about 25% on a practice account. I assumed lookahead bias, but when I rebuilt its entry rule in Weir, the signal was clean: Weir's version matched it on all of the more than 100,000 hourly bars, and deleting later data changed none of the earlier signals. The gap was everything around the signal. The backtest tested a slightly different entry rule from the live bot, filled each trade at the close of the candle that signalled it, which live trading can't do, and ignored the spread. With realistic fills and the spread, over almost three years of hourly data on six currency pairs, its Sharpe ratio was −1.4. It never had an edge, and its backtest couldn't show me that.
 
