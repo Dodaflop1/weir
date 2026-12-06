@@ -1,6 +1,7 @@
 //! The fixed programs the `update` and `panel_update` targets drive: golden
 //! files of every op family (windows, scans, time windows, conditions, fixed
-//! point, strategies, `cs_*` ops, a panel strategy and a portfolio).
+//! point, strategies, `cs_*` ops, a panel strategy, a portfolio, and higher
+//! timeframes on calendar tables with gated nodes).
 
 use weir_signals::Program;
 
@@ -10,11 +11,31 @@ macro_rules! golden {
     };
 }
 
-const TEXTS: [&str; 18] = golden![
+const TEXTS: [&str; 23] = golden![
     "v1_windows", "v2_scan", "v3_time_windows", "v4_conditions", "v5_fixed_point", "v6_panel", "v7_fixed_point",
     "v7_mean_rev", "v7_scan", "v7_strategy", "v7_panel_cs", "v7_panel_ticked", "v8_panel_strategy", "v9_portfolio",
-    "v10_reverse_on_close", "v10_panel_reverse", "v9_portfolio_lots", "v11_portfolio_ticks",
+    "v10_reverse_on_close", "v10_panel_reverse", "v9_portfolio_lots", "v11_portfolio_ticks", "v12_utc", "v12_dst",
+    "v12_xnys", "v12_cmes", "v12_xhkg",
 ];
+
+/// Where a program with timeframes (IR 12) starts its timestamps: inside every
+/// golden's calendar table (29 May 2024).
+const TF_T0: f64 = 1.717e15;
+
+/// A timestamp after `last` for `program`: `Bytes::time`, or for a program
+/// with timeframes steps of 15 minutes to 2 hours (whole bars, or too close,
+/// or past the table now and then), so that most ticks are accepted.
+pub fn tick_time(b: &mut Bytes, program: &Program, last: f64) -> f64 {
+    if program.ir_version() < 12 {
+        return b.time(last);
+    }
+    let base = if last.is_finite() && last >= TF_T0 { last } else { TF_T0 };
+    match b.u8() % 8 {
+        0 => b.f64(),
+        1 => base + f64::from(b.u8()) * 1e6,
+        _ => base + 9e8 * f64::from(1 + b.u8() % 8),
+    }
+}
 
 pub fn programs() -> &'static [Program] {
     static PROGRAMS: std::sync::OnceLock<Vec<Program>> = std::sync::OnceLock::new();

@@ -14,6 +14,8 @@
 
 use std::collections::VecDeque;
 
+use crate::calendar::{Cursor, Table};
+use crate::cs::{planted, Bug};
 use crate::snapshot::{Reader, SnapshotError, Writer};
 
 type Loaded = Result<(), SnapshotError>;
@@ -1847,6 +1849,330 @@ impl Stateful {
                 *o = k.step(x);
             }
         })
+    }
+}
+
+// ------------------------------------------------- higher timeframes (design 0018)
+
+/// The `kind` parameter of a `tf` node (§5.2).
+pub(crate) const TF_SUM: u8 = 4;
+pub(crate) const TF_COUNT: u8 = 5;
+pub(crate) const TF_CLOSED: u8 = 6;
+pub(crate) const TF_FRESH: u8 = 7;
+pub(crate) const TF_START: u8 = 8;
+pub(crate) const TF_END: u8 = 9;
+pub(crate) const TF_DATE: u8 = 10;
+const TF_FIRST: u8 = 0;
+const TF_LAST: u8 = 1;
+const TF_MAX: u8 = 2;
+const TF_MIN: u8 = 3;
+const DAY_US: f64 = 86_400_000_000.0;
+
+/// The fixed-period bucket `[start, end)` containing `t`: `fmod` is exact in
+/// IEEE 754, and so are the subtraction and the addition (whole µs below
+/// 2^53); a division could round across a boundary (design 0018, §3.2).
+#[inline]
+fn tf_bucket(t: f64, period: f64, origin: f64) -> (f64, f64) {
+    let mut r = (t - origin) % period;
+    if r < 0.0 {
+        r += period; // times before the origin
+    }
+    let start = t - r;
+    (start, start + period)
+}
+
+/// Days since 1970-01-01 (UTC) of the instant `start`, exactly.
+#[inline]
+fn tf_date(start: f64) -> f64 {
+    let mut r = start % DAY_US;
+    if r < 0.0 {
+        r += DAY_US;
+    }
+    (start - r) / DAY_US
+}
+
+/// Whether a gated node steps on this row: its gate is true (non-zero, not NaN).
+#[inline(always)]
+pub(crate) fn gate_open(g: f64) -> bool {
+    !g.is_nan() && g != 0.0
+}
+
+/// One accessor of a higher timeframe, stepped once per base row (design
+/// 0018, §3.3), line by line as `Tf` in `python/weir/engine_py.py`.
+///
+/// Each row `t`: (1) find its bucket (`fmod`, or the table's cursor); on the
+/// stream's first row the bucket counts only if the row is at or before its
+/// start (D5); (2) finish an open bucket whose end `t` has reached (its last
+/// bar never came), before this row counts; (3) open the row's bucket if none
+/// is open; (4) accumulate the value, skipping NaN; (5) the clock rule: finish
+/// the bucket if `t + bar >= end`; (6) output. Fixed-size state, no
+/// allocation, O(1) amortised work per row.
+#[derive(Clone, Debug)]
+pub struct Tf {
+    kind: u8,
+    so_far: bool,
+    period: f64,
+    origin: f64,
+    bar: f64,
+    table: Option<Table>,
+    /// The table cursor: the first part that ends after `cursor_t`, the last
+    /// row looked up (NaN before the first). It is a function of `cursor_t`,
+    /// which is what a snapshot holds.
+    cursor: Cursor,
+    cursor_t: f64,
+    /// The open bucket: its trading date (a table's), bounds, accumulators.
+    date: f64,
+    started: bool,
+    counting: bool,
+    open: bool,
+    start: f64,
+    end: f64,
+    n: u64,
+    first: f64,
+    last: f64,
+    hi: f64,
+    lo: f64,
+    acc: Neumaier,
+    /// The last completed bucket: its value, bounds and date.
+    done: f64,
+    done_start: f64,
+    done_end: f64,
+    done_date: f64,
+    closed: bool,
+}
+
+impl Tf {
+    /// A `tf` node's kernel; the parser has checked the parameters.
+    pub(crate) fn new(kind: u8, so_far: bool, period: f64, origin: f64, bar: f64, table: Option<Table>) -> Self {
+        Tf { kind, so_far, period, origin, bar, table, cursor: Cursor::default(), cursor_t: NAN, date: NAN,
+             started: false, counting: true, open: false, start: NAN, end: NAN, n: 0, first: NAN, last: NAN,
+             hi: NAN, lo: NAN, acc: Neumaier::default(), done: NAN, done_start: NAN, done_end: NAN, done_date: NAN,
+             closed: false }
+    }
+
+    /// Whether this is a completed `closed` accessor: what a gate reads.
+    pub(crate) fn is_closed_flag(&self) -> bool {
+        self.kind == TF_CLOSED && !self.so_far
+    }
+
+    /// The base bar length, in µs.
+    pub(crate) fn bar(&self) -> f64 {
+        self.bar
+    }
+
+    /// The calendar table, if the buckets come from one.
+    pub(crate) fn table(&self) -> Option<&Table> {
+        self.table.as_ref()
+    }
+
+    fn reset(&mut self) {
+        self.n = 0;
+        self.first = NAN;
+        self.last = NAN;
+        self.hi = NAN;
+        self.lo = NAN;
+        self.acc = Neumaier::default();
+    }
+
+    fn add(&mut self, x: f64) {
+        if self.n == 0 {
+            self.first = x;
+            self.hi = x;
+            self.lo = x;
+        } else {
+            if x > self.hi {
+                self.hi = x;
+            }
+            if x < self.lo {
+                self.lo = x;
+            }
+        }
+        self.last = x;
+        self.acc.add(x);
+        self.n += 1;
+    }
+
+    fn value(&self) -> f64 {
+        match self.kind {
+            TF_FIRST => self.first,
+            TF_LAST => self.last,
+            TF_MAX => self.hi,
+            TF_MIN => self.lo,
+            TF_SUM => {
+                if self.n > 0 {
+                    self.acc.value()
+                } else {
+                    NAN
+                }
+            }
+            TF_COUNT => self.n as f64,
+            _ => NAN,
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.counting {
+            self.done = self.value();
+            self.done_start = self.start;
+            self.done_end = self.end;
+            self.done_date = if self.table.is_none() { tf_date(self.start) } else { self.date };
+            self.closed = true;
+        }
+        self.counting = true;
+        self.open = false;
+    }
+
+    /// The table bucket containing `t`: `(start, end, date, inside)`. The
+    /// cursor moves forward past the parts that end at or before `t` (from a
+    /// binary search on the first row). A row past the table (which the
+    /// streams and backtests reject before any kernel steps) is in no bucket.
+    fn lookup(&mut self, t: f64) -> (f64, f64, f64, bool) {
+        let tab = match &self.table {
+            Some(tab) => tab,
+            None => return (NAN, NAN, NAN, false),
+        };
+        if self.cursor_t.is_nan() {
+            self.cursor = tab.locate(t);
+        }
+        self.cursor_t = t;
+        if !tab.seek(&mut self.cursor, t) {
+            return (NAN, NAN, NAN, false);
+        }
+        let at = tab.at(&self.cursor);
+        (at.start, at.end, at.date, at.part_start <= t)
+    }
+
+    /// One base row: the value `x` at the timestamp `t`.
+    pub fn step(&mut self, x: f64, t: f64) -> f64 {
+        if t.is_nan() {
+            return NAN;
+        }
+        self.closed = false;
+        let (start, end, date, inside) = if self.table.is_none() {
+            let (s, e) = tf_bucket(t, self.period, self.origin);
+            (s, e, NAN, true)
+        } else {
+            self.lookup(t)
+        };
+        if !self.started {
+            // 1. the first row: a partial first bucket doesn't count
+            self.started = true;
+            self.counting = t <= start;
+        }
+        if self.open && t >= self.end {
+            // 2. a bucket whose last bar never came
+            self.finish();
+        }
+        let mut opened = false;
+        if !self.open && inside {
+            // 3. open the row's bucket
+            self.open = true;
+            self.start = start;
+            self.end = end;
+            if self.table.is_some() {
+                self.date = date;
+            }
+            opened = true;
+            if !planted(Bug::SoFarResetWrongRow) {
+                self.reset();
+            }
+        }
+        if !self.open {
+            // a row in no bucket (a break, a weekend, out of hours)
+            return self.output(NAN);
+        }
+        if inside && !x.is_nan() {
+            // 4. accumulate (a row between a bucket's sessions doesn't)
+            self.add(x);
+        }
+        if opened && planted(Bug::SoFarResetWrongRow) {
+            // a planted bug (design 0018, §6): the bucket reset after its opening row instead of before
+            self.reset();
+        }
+        let developing = if self.counting && inside { self.value() } else { NAN };
+        if t + self.bar >= self.end {
+            // 5. the clock rule
+            self.finish();
+        }
+        self.output(developing)
+    }
+
+    fn output(&self, developing: f64) -> f64 {
+        if self.so_far {
+            return developing;
+        }
+        match self.kind {
+            TF_CLOSED => {
+                if self.closed {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            TF_START => self.done_start,
+            TF_END => self.done_end,
+            TF_DATE => self.done_date,
+            _ => self.done,
+        }
+    }
+
+    /// The snapshot tag.
+    pub(crate) const TAG: u8 = 44;
+
+    /// The kernel's state, as `Tf.save` in Python: the cursor as the last row
+    /// looked up, the flags, the open bucket and its accumulators, and the
+    /// last completed bucket.
+    pub(crate) fn save(&self, w: &mut Writer) {
+        w.f64(self.cursor_t);
+        for b in [self.started, self.counting, self.open, self.closed] {
+            w.bool(b);
+        }
+        for v in [self.start, self.end, self.date] {
+            w.f64(v);
+        }
+        w.u64(self.n);
+        for v in [self.first, self.last, self.hi, self.lo] {
+            w.f64(v);
+        }
+        self.acc.save(w);
+        for v in [self.done, self.done_start, self.done_end, self.done_date] {
+            w.f64(v);
+        }
+    }
+
+    pub(crate) fn load(&mut self, r: &mut Reader) -> Loaded {
+        let cursor_t = r.f64()?;
+        match &self.table {
+            Some(tab) if !cursor_t.is_nan() => {
+                r.check(tab.contains(cursor_t), "a timeframe's cursor outside its calendar table")?;
+                let mut c = tab.locate(cursor_t);
+                r.check(tab.seek(&mut c, cursor_t), "a timeframe's cursor outside its calendar table")?;
+                self.cursor = c;
+            }
+            Some(_) => self.cursor = Cursor::default(),
+            None => r.check(cursor_t.is_nan(), "a cursor on a timeframe without a table")?,
+        }
+        self.cursor_t = cursor_t;
+        self.started = r.bool()?;
+        self.counting = r.bool()?;
+        self.open = r.bool()?;
+        self.closed = r.bool()?;
+        self.start = r.f64()?;
+        self.end = r.f64()?;
+        self.date = r.f64()?;
+        let n = r.u64()?;
+        r.check(n <= MAX_COUNTER as u64, "a count beyond any history")?;
+        self.n = n;
+        self.first = r.f64()?;
+        self.last = r.f64()?;
+        self.hi = r.f64()?;
+        self.lo = r.f64()?;
+        self.acc.load(r)?;
+        self.done = r.f64()?;
+        self.done_start = r.f64()?;
+        self.done_end = r.f64()?;
+        self.done_date = r.f64()?;
+        Ok(())
     }
 }
 

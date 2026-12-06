@@ -3,7 +3,10 @@
 //! golden programs, and a generator of random valid programs covering every
 //! op family: element-wise ops, windows, scans, time windows, fixed point,
 //! the broker (plain and on a tick grid, with one exit slot or two), strategies,
-//! `cs_*` ops and panel strategies (`cs_account`).
+//! `cs_*` ops and panel strategies (`cs_account`), and higher timeframes
+//! (design 0018): `tf` accessors on `fmod` buckets and on calendar tables
+//! (sessions with a lunch break, sub-buckets, a holiday, a shift of an hour),
+//! and stateful nodes gated with `on`.
 #![allow(dead_code)]
 
 use std::fs;
@@ -87,9 +90,24 @@ pub enum Kind {
     PanelStrategy,
     /// A portfolio (IR 9, design 0015): target weights and one shared account.
     Portfolio,
+    /// A signal with higher timeframes (IR 12, design 0018): `tf` nodes, calendar tables and gates.
+    Timeframe,
+    /// A panel signal with higher timeframes: each lane gates on its own rows.
+    PanelTimeframe,
 }
 
-pub const KINDS: [Kind; 5] = [Kind::Signal, Kind::Strategy, Kind::Panel, Kind::PanelStrategy, Kind::Portfolio];
+pub const KINDS: [Kind; 7] = [Kind::Signal, Kind::Strategy, Kind::Panel, Kind::PanelStrategy, Kind::Portfolio,
+                              Kind::Timeframe, Kind::PanelTimeframe];
+
+/// Where `random_rows` starts an IR 12 golden (15 January 2024): inside every golden's calendar.
+const GOLDEN_TF_T0: f64 = 1.7052768e15;
+
+/// The timestamp input of a program with timeframes, which `random_rows`
+/// steps by whole bars (`TF_BAR`, one minute) with gaps of hours and days.
+pub const TF_CLOCK: &str = "clock";
+pub const TF_BAR: f64 = 60_000_000.0;
+const H: i64 = 3_600_000_000;
+const DAY: i64 = 24 * H;
 
 const UNARY: [&str; 8] = ["neg", "abs", "sign", "log", "exp", "sqrt", "not", "isnan"];
 const BINARY: [&str; 14] = ["add", "sub", "mul", "div", "min2", "max2", "gt", "ge", "lt", "le", "eq", "ne", "and", "or"];
@@ -110,10 +128,16 @@ struct Gen<'a> {
     two_exits: bool,
     /// A portfolio on a tick grid was drawn (IR 11).
     ticked: bool,
+    /// Higher timeframes may be drawn (IR 12): their tables' lines, the line of each node.
+    tf: bool,
+    tables: Vec<String>,
+    n_tables: usize,
+    node_line: Vec<usize>,
 }
 
 impl Gen<'_> {
     fn push(&mut self, line: String) -> usize {
+        self.node_line.push(self.lines.len());
         self.lines.push(line);
         self.n += 1;
         self.n - 1
@@ -129,8 +153,9 @@ impl Gen<'_> {
 
     /// One random node (or a multi-output node with its slots); returns the first index.
     fn node(&mut self) -> usize {
-        let r = self.rng.below(if self.panel { 100 } else { 90 });
+        let r = self.rng.below(if self.tf { 115 } else if self.panel { 100 } else { 90 });
         match r {
+            90..=114 if self.tf && (r >= 100 || !self.panel) => self.timeframe(),
             0..=7 => {
                 let c = *self.rng.pick(&CONSTS);
                 self.push(format!("const 0 1 {c}"))
@@ -318,6 +343,129 @@ impl Gen<'_> {
         first
     }
 
+    /// A clock's params after `kind` and `mode`: `period origin bar table`.
+    fn clock(&mut self) -> String {
+        let bar = TF_BAR;
+        match self.rng.below(5) {
+            0 => format!("3600000000.0 0.0 {bar:?} -1.0"),
+            1 => format!("86400000000.0 0.0 {bar:?} -1.0"),
+            2 => format!("604800000000.0 345600000000.0 {bar:?} -1.0"),
+            _ => {
+                // a calendar table: a new one now and then, at most two
+                let id = if self.n_tables == 0 || (self.n_tables < 2 && self.rng.below(3) == 0) {
+                    let text = self.table(self.n_tables);
+                    self.tables.push(text);
+                    self.n_tables += 1;
+                    self.n_tables - 1
+                } else {
+                    self.rng.below(self.n_tables)
+                };
+                format!("0.0 0.0 {bar:?} {id}.0")
+            }
+        }
+    }
+
+    /// A random calendar table covering 1970-01-05 to about 2065: weekday
+    /// sessions of 7 hours from 8:00 to 11:30 UTC with a lunch break (one bucket
+    /// a day), or the same sessions cut into hours (the last a half hour); a
+    /// week with a Wednesday holiday, and after it every session an hour
+    /// earlier (a change of offset).
+    fn table(&mut self, id: usize) -> String {
+        let monday = -3 * DAY; // 1969-12-29, a Monday
+        let open = (8 + self.rng.below(4) as i64) * H + self.rng.below(2) as i64 * H / 2;
+        let hourly = self.rng.below(2) == 0;
+        let shapes = if hourly {
+            vec![format!("shape 1 0 {H}"), format!("shape 1 0 {}", H / 2)]
+        } else {
+            vec![format!("shape 2 0 {} {} {}", 3 * H, 4 * H, 3 * H)]
+        };
+        let (wa, wb) = (3 + self.rng.below(2000) as i64, 4000 + self.rng.below(1000) as i64);
+        // the runs of the sessions on days `days` of week `w`, opening `shift` after `open`
+        let week = |w: i64, days: &[i64], shift: i64| -> Vec<String> {
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < days.len() {
+                let mut j = i + 1;
+                while j < days.len() && days[j] == days[j - 1] + 1 {
+                    j += 1;
+                }
+                for d in &days[i..j] {
+                    if !hourly {
+                        break;
+                    }
+                    let s = monday + w * 7 * DAY + d * DAY + open + shift;
+                    let date = -3 + 7 * w + d;
+                    out.push(format!("run 6 {s} {H} {date} 0 0"));
+                    out.push(format!("run 1 {} 0 {date} 0 1", s + 6 * H));
+                }
+                if !hourly {
+                    let s = monday + w * 7 * DAY + days[i] * DAY + open + shift;
+                    let date = -3 + 7 * w + days[i];
+                    let n = (j - i) as i64;
+                    out.push(if n == 1 { format!("run 1 {s} 0 {date} 0 0") } else { format!("run {n} {s} {DAY} {date} 1 0") });
+                }
+                i = j;
+            }
+            out
+        };
+        let full = [0, 1, 2, 3, 4];
+        // in the form the encoder writes (the parser checks it): no run continues another, every group
+        // repeats at least three times, and nothing after a group repeats its block once more
+        let mut top = 0; // top-level entries: standalone runs and groups
+        let mut entries = Vec::new();
+        let block = week(1, &full, 0);
+        entries.push(format!("group {} {} 7 {}", wa, 7 * DAY, block.len()));
+        entries.extend(block);
+        let holiday = week(1 + wa, &[0, 1, 3, 4], 0);
+        top += 1 + holiday.len();
+        entries.extend(holiday);
+        let block = week(2 + wa, &full, -H);
+        entries.push(format!("group {} {} 7 {}", wb - wa, 7 * DAY, block.len()));
+        entries.extend(block);
+        top += 1;
+        let n_entries = top;
+        let mut out = vec![format!("calendar {id} {} {n_entries}", shapes.len())];
+        out.extend(shapes);
+        out.extend(entries);
+        out.join("\n")
+    }
+
+    /// A `tf` node: an accessor, completed or so far, or a stateful node
+    /// gated on a completed `closed` node of the same clock.
+    fn timeframe(&mut self) -> usize {
+        let t = self.time_node;
+        let clock = self.clock();
+        if self.rng.below(2) == 0 {
+            let kind = *self.rng.pick(&[0, 1, 2, 3, 4, 5, 6, 8, 9, 10]);
+            let mode = if kind <= 5 && self.rng.below(3) == 0 { 1 } else { 0 };
+            let x = self.any();
+            return self.push(format!("tf 2 {x} {t} 6 {kind}.0 {mode}.0 {clock}"));
+        }
+        let gate = self.push(format!("tf 2 {t} {t} 6 6.0 0.0 {clock}"));
+        let a = self.any();
+        let node = match self.rng.below(5) {
+            0 => {
+                let (op, w) = (*self.rng.pick(&WINDOWED), self.window());
+                self.push(format!("{op} 1 {a} 1 {}.0", w + 1))
+            }
+            1 => {
+                let op = *self.rng.pick(&CUMULATIVE);
+                self.push(format!("{op} 1 {a} 0"))
+            }
+            2 => {
+                // a time window on the timeframe reads its bars' starts
+                let start = self.push(format!("tf 2 {t} {t} 6 8.0 0.0 {clock}"));
+                let (op, d) = (*self.rng.pick(&TIMED), *self.rng.pick(&[3.6e9, 8.64e10, 6.048e11]));
+                self.push(format!("{op} 2 {a} {start} 1 {d:.1}"))
+            }
+            3 => self.push(format!("icumsum 1 {a} 0")),
+            _ => self.scan(),
+        };
+        let line = self.node_line[node];
+        self.lines[line].push_str(&format!(" on {gate}"));
+        node
+    }
+
     fn nan_const(&mut self) -> usize {
         self.push("const 0 1 nan".into())
     }
@@ -345,9 +493,11 @@ impl Gen<'_> {
 /// strategy's and a portfolio's are `open`, `high`, `low`, `close`, then `t`.
 pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
     let strategy = matches!(kind, Kind::Strategy | Kind::PanelStrategy | Kind::Portfolio);
-    let panel = matches!(kind, Kind::Panel | Kind::PanelStrategy | Kind::Portfolio);
+    let panel = matches!(kind, Kind::Panel | Kind::PanelStrategy | Kind::Portfolio | Kind::PanelTimeframe);
+    let tf = matches!(kind, Kind::Timeframe | Kind::PanelTimeframe);
     let n_values = if strategy { 4 } else { 1 + rng.below(3) };
-    let mut g = Gen { rng, lines: Vec::new(), n: 0, time_node: n_values, panel, two_exits: false, ticked: false };
+    let mut g = Gen { rng, lines: Vec::new(), n: 0, time_node: n_values, panel, two_exits: false, ticked: false, tf,
+                      tables: Vec::new(), n_tables: 0, node_line: Vec::new() };
     for c in 0..=n_values {
         g.push(format!("input 0 1 {c}.0"));
     }
@@ -382,6 +532,7 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
         outs
     };
     let version = match kind {
+        Kind::Timeframe | Kind::PanelTimeframe => 12,
         _ if g.ticked => 11,
         _ if g.two_exits => 10,
         Kind::PanelStrategy => 8,
@@ -393,13 +544,17 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
         let name = if strategy { ["open", "high", "low", "close"][c].to_string() } else { format!("x{c}") };
         text.push_str(&format!("input {c} {name} Price\n"));
     }
-    text.push_str(&format!("input {n_values} t Time time\n"));
+    text.push_str(&format!("input {n_values} {} Time time\n", if tf { TF_CLOCK } else { "t" }));
     for j in 0..outputs.len() {
         text.push_str(&format!("output {j} y{j} Ratio\n"));
     }
     text.push_str(&format!("inputs {}\n", n_values + 1));
     if panel {
         text.push_str("lanes 1\n");
+    }
+    for t in &g.tables {
+        text.push_str(t);
+        text.push('\n');
     }
     text.push_str(&format!("nodes {}\n", g.n));
     for l in &g.lines {
@@ -413,13 +568,15 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
 
 /// `ticks` rows of inputs for a program, flattened row after row: timestamps
 /// (input `is_time`) rise by 0 to 3 seconds, the rest are awkward values
-/// (prices for OHLC-like programs).
+/// (prices for OHLC-like programs). A timeframe's clock (`TF_CLOCK`) rises by
+/// one to three bars, and now and then by hours or days.
 pub fn random_rows(rng: &mut Rng, program: &weir_signals::Program, ticks: usize, t0: f64) -> Vec<f64> {
     let specs = program.inputs();
-    let mut t = t0;
+    let steps = Steps::of(program);
+    let mut t = steps.first(t0);
     let mut v = Vec::with_capacity(ticks * specs.len());
     for _ in 0..ticks {
-        t += (rng.below(4) * 1_000_000) as f64;
+        t += steps.step(rng);
         for s in specs {
             v.push(if s.is_time() {
                 t
@@ -431,4 +588,56 @@ pub fn random_rows(rng: &mut Rng, program: &weir_signals::Program, ticks: usize,
         }
     }
     v
+}
+
+/// How a program's timestamps move on (`random_rows`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Steps {
+    /// 0 to 3 seconds.
+    Seconds,
+    /// A generated program's timeframe clock (`TF_CLOCK`): one to three bars,
+    /// and now and then up to 59 hours more.
+    Clock,
+    /// An IR 12 golden: whole hours (its bars are at most an hour long), now
+    /// and then up to a day more, inside its calendars (2024 and 2025).
+    Hours,
+}
+
+impl Steps {
+    pub fn of(program: &weir_signals::Program) -> Steps {
+        if has_clock(program) {
+            Steps::Clock
+        } else if program.ir_version() >= 12 {
+            Steps::Hours
+        } else {
+            Steps::Seconds
+        }
+    }
+
+    /// The first timestamp for a run asked to start at `t0` (1.7e15 or later):
+    /// an IR 12 golden starts on 15 January 2024, and a later `t0` a little later.
+    pub fn first(self, t0: f64) -> f64 {
+        match self {
+            Steps::Hours => GOLDEN_TF_T0 + (t0 - 1.7e15).max(0.0) / 4.0,
+            Steps::Clock => t0.max((7 * DAY) as f64), // the generated tables start on 5 January 1970
+            Steps::Seconds => t0,
+        }
+    }
+
+    /// How far the next timestamp is from the last.
+    pub fn step(self, rng: &mut Rng) -> f64 {
+        match self {
+            Steps::Seconds => (rng.below(4) * 1_000_000) as f64,
+            Steps::Clock => {
+                TF_BAR * (1 + rng.below(3)) as f64
+                    + if rng.below(10) == 0 { (rng.below(60) as i64 * H) as f64 } else { 0.0 }
+            }
+            Steps::Hours => (H + if rng.below(50) == 0 { rng.below(24) as i64 * H } else { 0 }) as f64,
+        }
+    }
+}
+
+/// Whether a program's inputs include a timeframe's clock (`TF_CLOCK`).
+pub fn has_clock(program: &weir_signals::Program) -> bool {
+    program.inputs().iter().any(|s| s.name() == TF_CLOCK)
 }

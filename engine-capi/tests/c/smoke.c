@@ -172,8 +172,8 @@ static void load_errors(void) {
     char buf[64];
     CHECK(weir_program_load(path_of("no-such-file.weir-ir")) == NULL, "a missing file loaded");
     CHECK(contains(weir_last_error(), "cannot read"), "missing file");
-    CHECK(weir_program_load(path_of("v12_future.weir-ir")) == NULL, "IR 12 loaded");
-    CHECK(contains(weir_last_error(), "unsupported IR version 12"), "future version");
+    CHECK(weir_program_load(path_of("v13_future.weir-ir")) == NULL, "IR 13 loaded");
+    CHECK(contains(weir_last_error(), "unsupported IR version 13"), "future version");
     CHECK(weir_program_load(path_of("v7_derived.weir-ir")) == NULL, "a calendar field loaded");
     CHECK(contains(weir_last_error(), "calendar field"), "derived line");
     CHECK(weir_program_from_ir("weir-ir 7\ninputs 1\n") == NULL, "a truncated file loaded");
@@ -421,6 +421,23 @@ int main(int argc, char **argv) {
     CHECK(weir_stream_last_error(s, NULL, NULL, 0) == 0, "accepted tick clears the stream's error");
     weir_stream_free(s);
     weir_stream_free(w);
+
+    /* ------------------- a higher timeframe's checks (IR 12, design 0018) */
+    p = weir_program_load(path_of("v12_xnys.weir-ir"));
+    CHECK(p != NULL, "v12_xnys: %s", weir_last_error());
+    s = weir_stream_new(p);
+    weir_program_free(p);
+    {
+        double tf_row[2] = {1733150000000000.0, 100.0}, tf_out[12];
+        CHECK(weir_stream_update_into(s, tf_row, 2, tf_out, 12) == WEIR_OK, "a tick inside the calendar");
+        tf_row[0] += 60e6; /* one minute later: the bar is 30 minutes */
+        CHECK(weir_stream_update_into(s, tf_row, 2, tf_out, 12) == WEIR_REJECTED, "closer than the bar");
+        check_tick_error(s, WEIR_TICK_TOO_CLOSE, "closer than a timeframe's bar");
+        tf_row[0] = 4e15; /* 2096: past the table */
+        CHECK(weir_stream_update_into(s, tf_row, 2, tf_out, 12) == WEIR_REJECTED, "past the calendar");
+        check_tick_error(s, WEIR_TICK_CALENDAR_RANGE, "outside the calendar table");
+    }
+    weir_stream_free(s);
 
     /* ---------------------------- backtests (the C calls take one length for
      * every column, so WEIR_TICK_COLUMN_LENGTH and _PRESENCE_LENGTH can't arise) */

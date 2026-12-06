@@ -125,6 +125,15 @@ pub(crate) enum Bug {
     LongScatterNextStep,
     /// A `cs` node of the batch schedule reads each lane's previous row (another timestamp) instead of this one.
     CsReadsOtherRow,
+    // higher timeframes (design 0018, §6)
+    /// The table cursor moves one bucket per row, so it doesn't get past a gap.
+    CursorStuckAtGap,
+    /// A gated node steps on rows where its gate is false.
+    GateStepsOnFalse,
+    /// The last bucket of every run is decoded one period (one step) late.
+    RunOffByOnePeriod,
+    /// A bucket's accumulators are reset after its opening row instead of before it.
+    SoFarResetWrongRow,
 }
 
 #[cfg(test)]

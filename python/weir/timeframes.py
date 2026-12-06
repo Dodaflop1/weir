@@ -1,4 +1,4 @@
-"""Higher timeframes inside a signal (design 0018, phases 1 and 2).
+"""Higher timeframes inside a signal (design 0018, phases 1 to 3).
 
 ``day = timeframe("1D", bar="15min")`` declares a timeframe: buckets of the
 base rows, here UTC days. ``day.last(close)`` is the last *completed* day's
@@ -14,7 +14,8 @@ calendar, ``"24/7"`` in UTC, has fixed periods that divide a day, UTC days
 the engine, with no calendar data. Every other calendar (``"24/7"`` in a time
 zone, ``"FX"``, exchange calendars, ``Calendar`` objects, and months) compiles
 into a table of bucket bounds (``calendars.py``), which the engine reads with a
-forward cursor. The Rust engine comes with phase 3.
+forward cursor. Both engines run them; a saved program (IR 12) carries its
+calendar tables, compressed into runs (``calendars.Encoding``).
 """
 
 from __future__ import annotations

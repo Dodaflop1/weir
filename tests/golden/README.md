@@ -70,9 +70,30 @@ bugs "lots rounded to the nearest" and "a scaled buy not checked against the
 minimum again" (`engine/src/portfolio.rs`) must be caught by them.
 `v11_future` became `v12_future` when IR 11 was added.
 
+`v12_utc`, `v12_dst`, `v12_xnys`, `v12_cmes` and `v12_xhkg` are higher
+timeframes (design 0018, phase 3): IR 12, whose `calendar` tables (each
+calendar over its stated range, compressed into runs of evenly spaced
+buckets), `tf` nodes and `on` gates are new. `v12_utc` is `"24/7"` UTC
+(`fmod` buckets, no table): days, weeks and 4-hour buckets of hourly bars
+from a Monday 13:00 (a partial first day), with gaps, a day with no rows, a
+missing 23:00 bar, an all-NaN day, a ticked price, every accessor completed
+and `so_far`, and gated stateful ops (`rolling_mean`, `lag`, `ema`,
+`rolling_std`, a `scan`, a time window, `cumsum`) on the daily clock.
+`v12_dst` is local days and 4-hour buckets in New York across both DST
+changes of 2024; `v12_xnys` NYSE sessions, hours and weeks around
+Thanksgiving and the 13:00 half day, with pre-market and after-hours rows;
+`v12_cmes` CME sessions across a weekend (Monday's session opens on Sunday at
+17:00 Chicago time), the daily 16:00-17:00 break and Chicago's DST change;
+`v12_xhkg` Hong Kong sessions with their lunch breaks. Their calendars are
+stated for 2024 and 2025. The planted bugs of `engine/src/tf_tests.rs` (a
+cursor that doesn't get past a gap, a gate stepping on false, a run decoded
+one period late, `so_far` reset on the wrong row) must be caught by them.
+Panel goldens for timeframes come with `fresh`, in phase 4. `v12_future`
+became `v13_future` when IR 12 was added.
+
 `v1_` to `v6_` files are the node format of IR 1 to 6 (what
 `signal.ir.to_text()` writes, with the header set to the version); `v7_`,
-`v8_`, `v9_`, `v10_` and `v11_` files were written by `signal.save()` (after a
+`v8_`, `v9_`, `v10_`, `v11_` and `v12_` files were written by `signal.save()` (after a
 comment line).
 
 **Never regenerate these files.** They pin what existing programs compute: if

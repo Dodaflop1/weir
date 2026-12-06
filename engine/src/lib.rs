@@ -41,6 +41,14 @@
 //! close. Its broker has 18 outputs instead of 15: the second exit is in
 //! `exit2_price`, `exit2_reason` and `exit2_pnl`.
 //!
+//! **Higher timeframes** (IR 12, design 0018): `day.last(close)` and its
+//! indicators (`rolling_mean(day.last(close), 20)`, stepping once per day)
+//! run from saved files, calendars included. A file carries each calendar's
+//! table of buckets over its whole range, compressed into runs of evenly
+//! spaced sessions, so the engine needs no time-zone database; a row outside
+//! the table, or closer to the last than the timeframe's bar, is a
+//! [`TickError`] (`CalendarRange`, `TooClose`).
+//!
 //! **Restarts** (design 0006, D7): [`Stream::snapshot`] saves a stream's
 //! exact state as bytes and [`Stream::restore`] brings it back, continuing
 //! bit for bit as if it had never stopped, so a live process needn't replay
@@ -76,6 +84,7 @@ pub struct ReadmeDoctests;
 
 mod batch;
 mod broker;
+mod calendar;
 mod cs;
 mod ir;
 mod kernels;
@@ -186,8 +195,9 @@ pub struct PanelOverflows {
 impl Program {
     /// Parse IR text: a file saved by Python's `signal.save(path)` (IR 7,
     /// IR 8 for a panel strategy, IR 9 for a portfolio, IR 10 for a broker
-    /// with two exit slots, IR 11 for a portfolio on a tick grid), or the
-    /// text of `signal.ir.to_text()` (IR 1–6).
+    /// with two exit slots, IR 11 for a portfolio on a tick grid, IR 12 for a
+    /// program with a higher timeframe), or the text of `signal.ir.to_text()`
+    /// (IR 1–6).
     ///
     /// IR 7 names every input and output and declares which inputs are
     /// timestamps. IR 1–6 has none of that: its inputs are called `x0`, `x1`,
@@ -356,6 +366,7 @@ impl Program {
     pub fn backtest(&self, inputs: &[&[f64]], out: &mut [f64]) -> Result<Overflows, TickError> {
         let t = self.rows_of(inputs, out.len())?;
         check_columns(&self.inner.time_inputs, inputs, &[])?;
+        self.check_timeframes(inputs, &[])?;
         let o = batch::run(&self.inner.ir, inputs, t, out);
         Ok(Overflows { count: o.count, first_row: (o.count > 0).then_some(o.first_row) })
     }
@@ -438,6 +449,10 @@ impl Program {
                     last = got;
                 }
             }
+        }
+        if !self.inner.ir.tf.is_empty() {
+            let lane_rows = |lane: usize| (0..rows).filter(move |&r| presence[lane * rows + r]).map(move |r| (r, lane * rows + r));
+            self.check_panel_timeframes(inputs, lanes, lane_rows)?;
         }
         let o = panel::run(&self.inner.ir, inputs, presence, lanes, rows, out);
         Ok(PanelOverflows { count: o.count, first: o.first })
@@ -543,6 +558,10 @@ impl Program {
                     }
                 }
             }
+            if !self.inner.ir.tf.is_empty() {
+                let lane_rows = |l: usize| by_lane[first[l]..first[l + 1]].iter().map(|&i| (row[i], i));
+                self.check_panel_timeframes(inputs, lanes, lane_rows)?;
+            }
         }
         let o = panel::run_long(&self.inner.ir, inputs, row, lane, lanes, rows, out);
         Ok(PanelOverflows { count: o.count, first: o.first })
@@ -556,6 +575,113 @@ impl Program {
             ticks: 0,
             program: self.clone(),
         }
+    }
+
+    /// The timeframes' checks on whole timestamp columns (design 0018, §3.6
+    /// and §3.7), continuing from `last` (one per time input; empty for a
+    /// backtest): no two rows closer than the timeframe's bar, then every row
+    /// inside each calendar table's range.
+    fn check_timeframes(&self, columns: &[&[f64]], last: &[f64]) -> Result<(), TickError> {
+        let inner = &self.inner;
+        for c in &inner.ir.tf {
+            if let Some(k) = inner.time_inputs.iter().position(|&i| i == c.input) {
+                let mut prev = last.get(k).copied().unwrap_or(f64::NEG_INFINITY);
+                for (row, &got) in columns[c.input].iter().enumerate() {
+                    if got - prev < c.bar {
+                        return Err(TickError::TooClose { input: c.input, lane: None, row: Some(row), last: prev, got,
+                                                         bar: c.bar });
+                    }
+                    prev = got;
+                }
+            }
+        }
+        for c in &inner.ir.tf {
+            for tab in &c.tables {
+                for (row, &got) in columns[c.input].iter().enumerate() {
+                    if !tab.contains(got) {
+                        return Err(TickError::CalendarRange { input: c.input, lane: None, row: Some(row), got,
+                                                              lo: tab.lo, hi: tab.hi });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The same checks on a panel: `lane_rows(l)` lists lane l's present
+    /// cells in time order as `(grid row, index in the columns)`. The spacing
+    /// is checked lane by lane, the range in time order, as the Python engine
+    /// reports them.
+    fn check_panel_timeframes<I: Iterator<Item = (usize, usize)>>(&self, columns: &[&[f64]], lanes: usize,
+                                                                   lane_rows: impl Fn(usize) -> I)
+                                                                   -> Result<(), TickError> {
+        let inner = &self.inner;
+        for c in &inner.ir.tf {
+            if !inner.time_inputs.contains(&c.input) {
+                continue;
+            }
+            for lane in 0..lanes {
+                let mut prev = f64::NEG_INFINITY;
+                for (row, i) in lane_rows(lane) {
+                    let got = columns[c.input][i];
+                    if got - prev < c.bar {
+                        return Err(TickError::TooClose { input: c.input, lane: Some(lane), row: Some(row), last: prev,
+                                                         got, bar: c.bar });
+                    }
+                    prev = got;
+                }
+            }
+        }
+        // the range: the earliest row outside it, in time order (the lowest lane on a tie), as Python reports it
+        for c in &inner.ir.tf {
+            for tab in &c.tables {
+                let mut first: Option<(usize, usize, f64)> = None;
+                for lane in 0..lanes {
+                    for (row, i) in lane_rows(lane) {
+                        let got = columns[c.input][i];
+                        if !tab.contains(got) {
+                            let earlier = match first {
+                                Some((r, l, _)) => (row, lane) < (r, l),
+                                None => true,
+                            };
+                            if earlier {
+                                first = Some((row, lane, got));
+                            }
+                            break; // later rows of this lane come later in time
+                        }
+                    }
+                }
+                if let Some((row, lane, got)) = first {
+                    return Err(TickError::CalendarRange { input: c.input, lane: Some(lane), row: Some(row), got,
+                                                          lo: tab.lo, hi: tab.hi });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The timeframes' checks on one tick (or one lane's row), against the
+    /// last accepted timestamps: nothing has changed yet.
+    #[inline]
+    fn check_tick(&self, values: &[f64], last: &[f64], lane: Option<usize>) -> Result<(), TickError> {
+        let inner = &self.inner;
+        for c in &inner.ir.tf {
+            if let Some(k) = inner.time_inputs.iter().position(|&i| i == c.input) {
+                let (got, prev) = (values[c.input], last.get(k).copied().unwrap_or(f64::NEG_INFINITY));
+                if got - prev < c.bar {
+                    return Err(TickError::TooClose { input: c.input, lane, row: None, last: prev, got, bar: c.bar });
+                }
+            }
+        }
+        for c in &inner.ir.tf {
+            for tab in &c.tables {
+                let got = values[c.input];
+                if !tab.contains(got) {
+                    return Err(TickError::CalendarRange { input: c.input, lane, row: None, got, lo: tab.lo, hi: tab.hi });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The number of rows in `columns`, after checking their shapes and that
@@ -804,6 +930,9 @@ impl Stream {
                 return Err(TickError::TimeWentBack { input, row: None, last, got });
             }
         }
+        if !inner.ir.tf.is_empty() {
+            self.program.check_tick(inputs, &self.last_time, None)?;
+        }
         for (&input, last) in inner.time_inputs.iter().zip(&mut self.last_time) {
             *last = inputs[input];
         }
@@ -815,6 +944,7 @@ impl Stream {
         let k = self.program.inner.outputs.len();
         let t = self.program.rows_of(columns, out_len.unwrap_or(columns.first().map_or(0, |c| c.len()) * k))?;
         check_columns(&self.program.inner.time_inputs, columns, &self.last_time)?;
+        self.program.check_timeframes(columns, &self.last_time)?;
         Ok(t)
     }
 
@@ -929,6 +1059,11 @@ impl PanelStream {
                 if got < last {
                     return Err(TickError::LaneTimeWentBack { input, lane, row: None, last, got });
                 }
+            }
+            if !inner.ir.tf.is_empty() {
+                // a timeframe's checks (design 0018), lane by lane after the lane's timestamps, as Python's
+                let last = self.last_time.get(lane).map_or(&[][..], |v| &v[..]);
+                self.program.check_tick(&values[lane * n_in..(lane + 1) * n_in], last, Some(lane))?;
             }
         }
         while self.rows.lanes() < lanes {
@@ -1306,6 +1441,40 @@ pub enum TickError {
         /// Their lane.
         lane: usize,
     },
+    /// A timestamp outside the range of a timeframe's calendar table
+    /// (design 0018, §3.7): a row there can't be put in a bucket. A program
+    /// saved with a calendar whose range covers the data runs it.
+    CalendarRange {
+        /// The timestamp input.
+        input: usize,
+        /// The lane, for a panel; `None` otherwise.
+        lane: Option<usize>,
+        /// For history, the row (a panel's grid row); `None` for a single tick.
+        row: Option<usize>,
+        /// The rejected timestamp, in microseconds.
+        got: f64,
+        /// The table's range, `lo <= t < hi`.
+        lo: f64,
+        /// The end of the table's range (excluded).
+        hi: f64,
+    },
+    /// A timestamp closer to the previous one than a timeframe's base bar
+    /// (design 0018, §3.6): `bar` declares the base bars' length, and a
+    /// shorter gap would close higher-timeframe bars early.
+    TooClose {
+        /// The timestamp input.
+        input: usize,
+        /// The lane, for a panel; `None` otherwise.
+        lane: Option<usize>,
+        /// For history, the row (a panel's grid row); `None` for a single tick.
+        row: Option<usize>,
+        /// The previous timestamp, in microseconds.
+        last: f64,
+        /// The rejected timestamp.
+        got: f64,
+        /// The bar length, in microseconds.
+        bar: f64,
+    },
 }
 
 impl fmt::Display for TickError {
@@ -1364,6 +1533,28 @@ impl fmt::Display for TickError {
             TickError::DuplicateCell { cell, row, lane } => {
                 write!(f, "cell {cell} repeats row {row} of lane {lane}: each lane has at most one cell per row")
             }
+            TickError::CalendarRange { input, lane, row, got, lo, hi } => {
+                write!(f, "timestamp input {input}")?;
+                if let Some(lane) = lane {
+                    write!(f, " of lane {lane}")?;
+                }
+                if let Some(row) = row {
+                    write!(f, " at row {row}")?;
+                }
+                write!(f, " ({got:.0} us) is outside the calendar table of a timeframe, which covers {lo:.0} to \
+                           {hi:.0} us: save the program with a calendar whose range covers the data")
+            }
+            TickError::TooClose { input, lane, row, last, got, bar } => {
+                write!(f, "timestamp input {input}")?;
+                if let Some(lane) = lane {
+                    write!(f, " of lane {lane}")?;
+                }
+                if let Some(row) = row {
+                    write!(f, " at row {row}")?;
+                }
+                write!(f, " comes {:.0} us after the previous one ({last:.0} us), closer than a timeframe's bar \
+                           ({bar:.0} us), which would close its bars early", got - last)
+            }
         }
     }
 }
@@ -1376,3 +1567,5 @@ mod tests;
 mod panel_tests;
 #[cfg(test)]
 mod portfolio_tests;
+#[cfg(test)]
+mod tf_tests;

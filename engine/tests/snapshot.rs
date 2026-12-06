@@ -29,7 +29,7 @@ mod common;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use common::{golden_files, random_program, random_rows, Kind, Rng, KINDS};
+use common::{golden_files, random_program, random_rows, Kind, Rng, Steps, KINDS};
 use weir_signals::{PanelStream, Program, SnapshotError, Stream};
 
 fn bits(v: &[f64]) -> Vec<u64> {
@@ -155,10 +155,11 @@ fn panel_data(rng: &mut Rng, program: &Program, rows: usize, max_lanes: usize) -
     let specs = program.inputs();
     let mut listed: Vec<usize> = (0..max_lanes).map(|l| if l == 0 { 0 } else { rng.below(rows) }).collect();
     listed.sort_unstable();
-    let mut t = 1.7e15;
+    let steps = Steps::of(program);
+    let mut t = steps.first(1.7e15);
     let mut out = Vec::with_capacity(rows);
     for r in 0..rows {
-        t += (rng.below(4) * 1_000_000) as f64;
+        t += steps.step(rng);
         let lanes = listed.iter().filter(|&&at| at <= r).count();
         let mut values = Vec::with_capacity(lanes * specs.len());
         let mut presence = Vec::with_capacity(lanes);

@@ -58,6 +58,8 @@ extern "C" {
 #define WEIR_TICK_LANE_COUNT 7           /* a panel call gave fewer lanes than the stream has */
 #define WEIR_TICK_LANE_TIME_WENT_BACK 8  /* a lane's timestamp is older than its previous one */
 #define WEIR_TICK_LANE_TIME_IS_NAN 9     /* a present lane's timestamp is NaN */
+#define WEIR_TICK_CALENDAR_RANGE 10      /* a timestamp outside a timeframe's calendar table (design 0018) */
+#define WEIR_TICK_TOO_CLOSE 11           /* a timestamp closer to the previous one than a timeframe's bar */
 #define WEIR_TICK_OTHER 0xFFFFFFFFu      /* a kind added after this header */
 
 /* WeirSnapshotError.kind: why a snapshot was refused (Rust's SnapshotError). */
@@ -92,13 +94,13 @@ typedef struct WeirPanelOverflow {
 /* The details of a rejected stream call. */
 typedef struct WeirTickError {
     uint32_t kind;      /* a WEIR_TICK_* value */
-    size_t input;       /* the input concerned (kinds 3, 4, 5, 8, 9) */
-    int64_t row;        /* the row of history, or -1 for a single tick (kinds 4, 5, 8, 9) */
+    size_t input;       /* the input concerned (kinds 3, 4, 5, 8, 9, 10, 11) */
+    int64_t row;        /* the row of history, or -1 for a single tick (kinds 4, 5, 8, 9, 10, 11) */
     size_t expected;    /* the expected count (kinds 1, 2, 3, 6; kind 7: the stream's lanes) */
     size_t got_count;   /* the count given (kinds 1, 2, 3, 6, 7) */
-    double last;        /* the previous timestamp (kinds 4, 8) */
-    double got;         /* the rejected timestamp (kinds 4, 8) */
-    int64_t lane;       /* the lane (kinds 8, 9), or -1 */
+    double last;        /* the previous timestamp (kinds 4, 8, 11) */
+    double got;         /* the rejected timestamp (kinds 4, 8, 10, 11) */
+    int64_t lane;       /* the lane (kinds 8, 9; 10 and 11 in a panel), or -1 */
 } WeirTickError;
 
 /* The details of a refused snapshot (weir_stream_restore, weir_panel_stream_restore). */

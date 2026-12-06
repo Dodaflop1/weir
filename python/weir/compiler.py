@@ -50,6 +50,12 @@ TWO_EXITS_IR_VERSION = 10
 # Only such programs are written as IR 11; lots and `min_notional` are values
 # IR 9 already carries.
 TICKED_PORTFOLIO_IR_VERSION = 11
+# IR 12 is IR 11 plus higher timeframes (design 0018, phase 3): `calendar`
+# tables before `nodes` (the calendar's whole stated range, compressed into
+# runs: `calendars.Encoding`), the `tf` op and the `on <node>` gate. A program
+# with a timeframe is written as IR 12, with declaration lines, by `save()` and
+# by `to_text()` alike; every other program keeps its version and its text.
+TIMEFRAMES_IR_VERSION = 12
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -151,9 +157,14 @@ def _walk(nodes):
             yield from _walk(n.body.nodes)
 
 
-def _emit(nodes, lines: list, indent: str) -> None:
+def _emit(nodes, lines: list, indent: str, tables=None) -> None:
     for n in nodes:
-        parts = [n.op, str(len(n.args)), *map(str, n.args), str(len(n.params)), *map(repr, n.params)]
+        params = n.params
+        if n.op == "tf" and params[5] >= 0.0:  # the process's table id -> the file's (design 0018, §5.2)
+            params = params[:5] + (float(tables[int(params[5])]),)
+        parts = [n.op, str(len(n.args)), *map(str, n.args), str(len(params)), *map(repr, params)]
+        if n.gate is not None:
+            parts += ["on", str(n.gate)]
         lines.append(indent + " ".join(parts))
         if n.body is not None:
             lines.append(indent + "{")
@@ -193,8 +204,11 @@ class IR:
         design 0004) is IR 6 and has a ``lanes 1`` line after ``inputs``.
         A panel strategy's account total makes it IR 8, a portfolio IR 9, and
         a broker with two exit slots (design 0016) IR 10, all with declaration
-        lines; a portfolio on a tick grid is IR 11."""
-        if self.ticked_portfolio:
+        lines; a portfolio on a tick grid is IR 11, and a program with a
+        timeframe (design 0018) IR 12."""
+        if self.timeframes:
+            lines = [f"weir-ir {TIMEFRAMES_IR_VERSION}", *self.declarations()]
+        elif self.ticked_portfolio:
             lines = [f"weir-ir {TICKED_PORTFOLIO_IR_VERSION}", *self.declarations()]
         elif self.two_exits:
             lines = [f"weir-ir {TWO_EXITS_IR_VERSION}", *self.declarations()]
@@ -208,15 +222,22 @@ class IR:
         return "\n".join(lines + self.node_lines()) + "\n"
 
     def node_lines(self) -> list:
-        """The lines from ``inputs`` to the output line."""
-        if self.timeframes:
-            raise ValueError("a program with a timeframe has no IR text yet: the Rust engine and the IR come with "
-                             "phase 3 of design 0018")
+        """The lines from ``inputs`` to the output line. A program with a
+        timeframe has its calendar tables before ``nodes``, numbered in order of
+        first use, and a `tf` node names its table by that number."""
         lines = [f"inputs {len(self.inputs)}"]
         if self.lanes:
             lines.append("lanes 1")
+        tables = {}
+        if self.timeframes:
+            from .calendars import get_table
+            for n in self.nodes:
+                if n.op == "tf" and n.params[5] >= 0.0 and int(n.params[5]) not in tables:
+                    tables[int(n.params[5])] = len(tables)
+            for gid, local in tables.items():
+                lines += get_table(gid).encoding().lines(local)
         lines.append(f"nodes {len(self.nodes)}")
-        _emit(self.nodes, lines, "")
+        _emit(self.nodes, lines, "", tables)
         if len(self.outputs) == 1:
             lines.append(f"output {self.outputs[0]}")
         else:
@@ -274,7 +295,7 @@ class IR:
 
     @cached_property
     def timeframes(self) -> bool:
-        """Whether the program has a higher timeframe (design 0018); only the Python engine runs it yet."""
+        """Whether the program has a higher timeframe (design 0018; IR 12)."""
         return any(n.op == "tf" for n in self.walk())
 
     @cached_property
@@ -466,15 +487,8 @@ def _resolve_return(ann):
 # Signals
 # ---------------------------------------------------------------------------
 def _engine(engine: str | None, ir: IR | None = None):
-    """The engine module for ``engine`` (None: Python). ``ir`` is the program to run, for a program only one
-    engine runs: a timeframe (design 0018, until its phase 3). A broker with two exit slots runs on both
-    (design 0016, phase 2)."""
-    if ir is not None and ir.timeframes:
-        # design 0018, phase 1: only the Python reference engine runs timeframes (as 0004 phase 2 did with cs_*)
-        if engine == "rust":
-            raise RuntimeError("this signal uses a timeframe, which only the Python engine runs yet (the Rust "
-                               "engine comes with phase 3 of design 0018); use engine=\"auto\" or \"python\"")
-        return None
+    """The engine module for ``engine`` (None: Rust if built, else Python). Every program runs on both
+    engines: timeframes since design 0018's phase 3, brokers with two exit slots since design 0016's phase 2."""
     if engine in (None, "auto", "rust"):
         from . import engine_rust
         if engine_rust.available():
@@ -742,20 +756,17 @@ class Signal:
     def _program(self, engine):
         key = getattr(engine, "__name__", "python")
         if key not in self._programs:
-            text = self.program_text()
-            self._programs[key] = engine.RustProgram(self.ir, text) if engine else engine_py.PyProgram(self.ir, text)
+            # The Python engine needs the program's text only for a snapshot's fingerprint: it gets it then, so
+            # a backtest of a timeframe doesn't encode its calendar's whole range first (design 0018, §13).
+            self._programs[key] = (engine.RustProgram(self.ir, self.program_text()) if engine
+                                   else engine_py.PyProgram(self.ir, self.program_text))
         return self._programs[key]
 
     def program_text(self) -> str | None:
         """The program as both engines load it: :meth:`saved_ir` (what
         ``save`` writes, so a snapshot's fingerprint is the one
         ``Program::load`` gives the saved file in Rust), or, for a program
-        that can't be saved (calendar fields, portfolios), the engine's IR text.
-        None for a program with a timeframe (design 0018, phase 1, until phase
-        3): it has no IR text yet, so it runs on the Python engine and can't be
-        snapshotted (its fingerprint refuses)."""
-        if self.ir.timeframes:
-            return None
+        that can't be saved (calendar fields, portfolios), the engine's IR text."""
         try:
             return self.saved_ir()
         except WeirError:
@@ -935,10 +946,13 @@ class Signal:
         with ``Program::backtest_panel`` and ``PanelStream``. A panel
         strategy's account total is IR 8, a portfolio (design 0015) IR 9 and
         a broker with two exit slots (design 0016) IR 10, a portfolio on a tick
-        grid IR 11; every other program is IR 7."""
+        grid IR 11, and a program with a timeframe (design 0018) IR 12, with
+        its calendar tables over their whole stated range; every other program
+        is IR 7."""
         self._check_saveable()
         from . import __version__
-        version = (TICKED_PORTFOLIO_IR_VERSION if self.ir.ticked_portfolio
+        version = (TIMEFRAMES_IR_VERSION if self.ir.timeframes
+                   else TICKED_PORTFOLIO_IR_VERSION if self.ir.ticked_portfolio
                    else TWO_EXITS_IR_VERSION if self.ir.two_exits else PORTFOLIO_IR_VERSION if self.ir.portfolio
                    else ACCOUNT_IR_VERSION if self.ir.account else SAVED_IR_VERSION)
         lines = [f"weir-ir {version}", f"writer weir-signals {__version__}",
@@ -968,12 +982,6 @@ class Signal:
 
     def _check_saveable(self) -> None:
         diags, seen = [], set()
-        if self.ir.timeframes:
-            diags.append(Diagnostic(
-                "W0503", f"`{self.name}` can't be saved yet: it uses a timeframe", self.ir.tf_loc, "timeframe",
-                ["only the Python engine runs timeframes in this release; the Rust engine and the saved form "
-                 "(IR text) come with phase 3 of design 0018",
-                 "run this signal from Python: `backtest` and `live` work as usual"]))
         for (fld, tz, src), loc in zip(self.ir.derived, self.ir.derived_locs or [None] * len(self.ir.derived)):
             # `session_open` / `session_close` read two fields (time of day and local date): name them once
             session = fld == "time_of_day" or (fld == "local_date" and loc is not None and any(

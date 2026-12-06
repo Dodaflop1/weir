@@ -2,10 +2,11 @@
 //! `lib.rs` wraps the result in `Program`.
 
 use crate::broker::{self, Broker};
+use crate::calendar::{self, Table};
 use crate::cs::{Cs, CsOp};
 use crate::kernels::{BarsSince, BinOp, CumExt, CumSum, Ema, ExpStats, FFill, Fixed, IntRollSum, Lag, Overflow,
-                     Retick, RollCount, RollExt, RollSum, RollVar, Stateful, TickScale, TimeEma, TimeExt, TimeSum,
-                     TimeVar, Timed, UnOp, NAN};
+                     Retick, RollCount, RollExt, RollSum, RollVar, Stateful, Tf, TickScale, TimeEma, TimeExt, TimeSum,
+                     TimeVar, Timed, UnOp, NAN, TF_COUNT, TF_DATE, TF_FRESH};
 use crate::kernels::{binary, select, unary};
 use crate::portfolio::{self, Portfolio};
 use crate::snapshot::{Reader, SnapshotError, Writer};
@@ -25,8 +26,10 @@ use crate::stream::run_row;
 /// argument, 18 outputs (design 0016, `broker::TWO_EXITS_VERSION`). IR 11
 /// is IR 10 plus portfolios on a tick grid: a `portfolio` line with two more
 /// params, the tick's numerator and denominator (design 0015, phase 3).
+/// IR 12 is IR 11 plus higher timeframes (design 0018, phase 3): `calendar`
+/// tables before `nodes`, the `tf` op and the `on <node>` gate.
 pub(crate) const MIN_VERSION: u32 = 1;
-pub(crate) const MAX_VERSION: u32 = 11;
+pub(crate) const MAX_VERSION: u32 = 12;
 
 /// The first version with declaration lines (`input`, `output`, `signal`, `writer`, `derived`).
 pub(crate) const DECLS_VERSION: u32 = 7;
@@ -43,6 +46,9 @@ pub(crate) const PORTFOLIO_VERSION: u32 = 9;
 
 /// The first version with a `portfolio` on a tick grid (design 0015, phase 3).
 pub(crate) const TICKED_PORTFOLIO_VERSION: u32 = 11;
+
+/// The first version with higher timeframes: `calendar`, `tf` and `on` (design 0018, phase 3).
+pub(crate) const TIMEFRAMES_VERSION: u32 = 12;
 
 /// A parse error: the 1-based line it is on (0 when it is about the whole
 /// text) and a message. `unsupported` names a well-formed feature this engine
@@ -87,6 +93,23 @@ pub(crate) enum Op {
     /// The portfolio broker (design 0015): a cross-lane node with one shared
     /// account, `portfolio::N_OUT` outputs per lane, like a scan.
     Portfolio(Box<Portfolio>),
+    /// A higher timeframe's accessor (design 0018): the value, then the timestamp.
+    Tf(Box<Tf>, usize, usize),
+    /// A stateful node on a higher timeframe (design 0018, D7): it steps only
+    /// on the rows where its gate is true, and holds its outputs in between.
+    Gated(Box<Gated>),
+}
+
+/// A gated node: `op` steps on the rows where node `gate` (a completed `tf
+/// ... closed`) is true, and `held` keeps its outputs (NaN before its first
+/// step) for the rows in between. The row schedule keeps them in the node
+/// values too; the column schedule carries them from one block to the next;
+/// a snapshot writes them after the kernel's state.
+#[derive(Clone, Debug)]
+pub(crate) struct Gated {
+    pub gate: usize,
+    pub op: Op,
+    pub held: Vec<f64>,
 }
 
 impl Op {
@@ -96,6 +119,7 @@ impl Op {
             Op::Scan(s) => s.k,
             Op::Broker(b) => b.n_out(),
             Op::Portfolio(_) => portfolio::N_OUT,
+            Op::Gated(g) => g.op.n_outputs(),
             _ => 1,
         }
     }
@@ -156,7 +180,7 @@ fn pure_body(ops: &[Op], k: usize) -> Option<Vec<Ins>> {
             Op::Bin(b, x, y) => Ins::Bin(b, d, x, y),
             Op::Where(c, x, y) => Ins::Where(d, c, x, y),
             Op::St(..) | Op::Fixed(..) | Op::Tw(..) | Op::Scan(_) | Op::Slot(_) | Op::Broker(_) | Op::Cs(_)
-            | Op::Portfolio(_) => {
+            | Op::Portfolio(_) | Op::Tf(..) | Op::Gated(_) => {
                 return None
             }
         });
@@ -262,11 +286,16 @@ impl Scan {
 /// included (`Stream::reserve_time_windows`).
 pub(crate) fn reserve_time_windows(ops: &mut [Op], n: usize) {
     for op in ops {
-        match op {
-            Op::Tw(k, ..) => k.reserve(n),
-            Op::Scan(sc) => reserve_time_windows(&mut sc.ops, n),
-            _ => {}
-        }
+        reserve_one(op, n);
+    }
+}
+
+fn reserve_one(op: &mut Op, n: usize) {
+    match op {
+        Op::Tw(k, ..) => k.reserve(n),
+        Op::Scan(sc) => reserve_time_windows(&mut sc.ops, n),
+        Op::Gated(g) => reserve_one(&mut g.op, n),
+        _ => {}
     }
 }
 
@@ -281,28 +310,40 @@ fn tag(op: &Op) -> u8 {
         Op::Broker(_) => 41,
         Op::Cs(c) if matches!(c.op, CsOp::Account { .. }) => 42,
         Op::Portfolio(_) => 43,
+        Op::Tf(..) => Tf::TAG,
+        Op::Gated(g) => tag(&g.op),
         Op::Input(_) | Op::Const(_) | Op::Un(..) | Op::Bin(..) | Op::Where(..) | Op::Slot(_) | Op::Cs(_) => 0,
     }
 }
 
 /// Every node's state, in order: its tag, then what its kernel's `save`
 /// writes (scan bodies recursively). Node values aren't saved: every tick
-/// computes each node before any node reads it.
+/// computes each node before any node reads it, except a gated node's, which
+/// it holds (design 0018): those follow its kernel's state.
 pub(crate) fn save_ops(ops: &[Op], w: &mut Writer) {
     for op in ops {
         w.u8(tag(op));
-        match op {
-            Op::St(k, _) => k.save(w),
-            Op::Fixed(k, ..) => k.save(w),
-            Op::Tw(k, ..) => k.save(w),
-            Op::Scan(sc) => sc.save(w),
-            Op::Broker(b) => b.save(w),
-            Op::Cs(c) if matches!(c.op, CsOp::Account { .. }) => w.f64(c.held),
-            // on one instrument, its one lane; in a panel, each lane's copy is
-            // never stepped (0 lanes): the panel's portfolio follows the lanes
-            Op::Portfolio(p) => p.save(w),
-            _ => {}
+        save_op(op, w);
+    }
+}
+
+fn save_op(op: &Op, w: &mut Writer) {
+    match op {
+        Op::St(k, _) => k.save(w),
+        Op::Fixed(k, ..) => k.save(w),
+        Op::Tw(k, ..) => k.save(w),
+        Op::Scan(sc) => sc.save(w),
+        Op::Broker(b) => b.save(w),
+        Op::Cs(c) if matches!(c.op, CsOp::Account { .. }) => w.f64(c.held),
+        // on one instrument, its one lane; in a panel, each lane's copy is
+        // never stepped (0 lanes): the panel's portfolio follows the lanes
+        Op::Portfolio(p) => p.save(w),
+        Op::Tf(k, ..) => k.save(w),
+        Op::Gated(g) => {
+            save_op(&g.op, w);
+            w.f64s(&g.held);
         }
+        _ => {}
     }
 }
 
@@ -311,16 +352,26 @@ pub(crate) fn load_ops(ops: &mut [Op], r: &mut Reader) -> Result<(), SnapshotErr
     for op in ops {
         let found = r.u8()?;
         r.check(found == tag(op), "a node's kernel differs from the program's")?;
-        match op {
-            Op::St(k, _) => k.load(r)?,
-            Op::Fixed(k, ..) => k.load(r)?,
-            Op::Tw(k, ..) => k.load(r)?,
-            Op::Scan(sc) => sc.load(r)?,
-            Op::Broker(b) => b.load(r)?,
-            Op::Cs(c) if matches!(c.op, CsOp::Account { .. }) => c.held = r.f64()?,
-            Op::Portfolio(p) => p.load(r)?,
-            _ => {}
+        load_op(op, r)?;
+    }
+    Ok(())
+}
+
+fn load_op(op: &mut Op, r: &mut Reader) -> Result<(), SnapshotError> {
+    match op {
+        Op::St(k, _) => k.load(r)?,
+        Op::Fixed(k, ..) => k.load(r)?,
+        Op::Tw(k, ..) => k.load(r)?,
+        Op::Scan(sc) => sc.load(r)?,
+        Op::Broker(b) => b.load(r)?,
+        Op::Cs(c) if matches!(c.op, CsOp::Account { .. }) => c.held = r.f64()?,
+        Op::Portfolio(p) => p.load(r)?,
+        Op::Tf(k, ..) => k.load(r)?,
+        Op::Gated(g) => {
+            load_op(&mut g.op, r)?;
+            r.f64s_into(&mut g.held)?;
         }
+        _ => {}
     }
     Ok(())
 }
@@ -368,6 +419,8 @@ pub(crate) struct Ir {
     pub last_use: Vec<usize>,
     /// A panel program (IR 6's `lanes 1` line, design 0004).
     pub lanes: bool,
+    /// The timeframes' checks, per timestamp input (design 0018).
+    pub tf: Vec<TfCheck>,
 }
 
 fn window(params: &[f64], line: usize) -> Res<usize> {
@@ -396,7 +449,9 @@ fn parse_usize(tok: Option<&str>, what: &str, ln: usize) -> Res<usize> {
 
 /// Parse node lines until `end` ("output"/"outputs" at top level, "yield" in
 /// a scan body). Returns the ops and the indices listed on the end line.
-fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize) -> Res<(Vec<Op>, Vec<usize>)> {
+/// `tables` are the program's calendar tables (IR 12), which `tf` nodes name.
+fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, version: u32, tables: &[Table])
+             -> Res<(Vec<Op>, Vec<usize>)> {
     if depth > MAX_DEPTH {
         return Err(perr(0, format!("scan bodies nested more than {MAX_DEPTH} deep")));
     }
@@ -405,7 +460,10 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize) -> Res
         let (ln, line) = lines.next().ok_or_else(|| perr(0, format!("IR ended before `{end}`")))?;
         let ln = ln + 1;
         let mut tok = line.split_whitespace();
-        let Some(head) = tok.next() else { continue }; // blank lines are filtered out before this
+        let head = match tok.next() {
+            Some(head) => head,
+            None => continue, // blank lines are filtered out before this
+        };
         if head == end || (end == "output" && head == "outputs") {
             let count = if head == "output" { 1 } else { parse_usize(tok.next(), "output count", ln)? };
             if count == 0 {
@@ -432,100 +490,220 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize) -> Res
             args.push(a);
         }
         let np = parse_usize(tok.next(), "param count", ln)?;
-        let tokens = (0..np).map(|_| tok.next().ok_or_else(|| perr(ln, "missing param")));
-        if matches!(head, "iadd" | "isub" | "imul" | "icumsum" | "irsum" | "t2p" | "p2t") {
-            let tokens = tokens.collect::<Res<Vec<_>>>()?;
-            ops.push(make_fixed(head, &args, &tokens, ln)?);
-            continue;
-        }
-        if head == "portfolio" && np == portfolio::N_PARAMS + 2 {
-            // a portfolio on the tick grid (IR 11): the usual params, then the tick's numerator and denominator
-            if depth > 0 {
-                return Err(perr(ln, "`portfolio` inside a scan body: a scan steps per lane"));
-            }
-            let tokens = tokens.collect::<Res<Vec<_>>>()?;
-            let (params, tick) = tokens.split_at(portfolio::N_PARAMS);
-            let params = params.iter().map(|p| p.parse().map_err(|_| perr(ln, "bad param")))
-                .collect::<Res<Vec<f64>>>()?;
-            let scale = tick_scale("portfolio", tick[0], tick[1], ln)?;
-            let p = Portfolio::with_ticks(&args, &params, Some(scale)).map_err(|e| perr(ln, e))?;
-            ops.push(Op::Portfolio(Box::new(p)));
-            continue;
-        }
-        if head == "broker" && np == broker::N_PARAMS + 2 {
-            // a broker on the tick grid: the usual params, then the tick's numerator and denominator
-            let tokens = tokens.collect::<Res<Vec<_>>>()?;
-            let (params, tick) = tokens.split_at(broker::N_PARAMS);
-            let params = params.iter().map(|p| p.parse().map_err(|_| perr(ln, "bad param")))
-                .collect::<Res<Vec<f64>>>()?;
-            let scale = if tick == ["0", "0"] { None } else { Some(tick_scale("broker", tick[0], tick[1], ln)?) };
-            let b = Broker::with_ticks(&args, &params, scale).map_err(|e| perr(ln, e))?;
-            ops.push(Op::Broker(Box::new(b)));
-            continue;
-        }
-        let params: Vec<f64> = tokens.map(|p| p?.parse().map_err(|_| perr(ln, "bad param")))
-            .collect::<Res<_>>()?;
-        if CS_OPS.contains(&head) {
-            if depth > 0 {
-                return Err(perr(ln, format!("`{head}` inside a scan body: a scan steps per lane (W0306)")));
-            }
-            ops.push(make_cs(head, &args, &params, &ops, ln)?);
-            continue;
-        }
-        if head == "portfolio" {
-            if depth > 0 {
-                return Err(perr(ln, "`portfolio` inside a scan body: a scan steps per lane"));
-            }
-            let p = Portfolio::new(&args, &params).map_err(|e| perr(ln, e))?;
-            ops.push(Op::Portfolio(Box::new(p)));
-            continue;
-        }
-        let op = match head {
-            "scan" => {
-                let k = params.len();
-                if k == 0 {
-                    return Err(perr(ln, "`scan` needs at least one initial value"));
+        let op = {
+            let tokens = (0..np).map(|_| tok.next().ok_or_else(|| perr(ln, "missing param")));
+            if matches!(head, "iadd" | "isub" | "imul" | "icumsum" | "irsum" | "t2p" | "p2t") {
+                let tokens = tokens.collect::<Res<Vec<_>>>()?;
+                make_fixed(head, &args, &tokens, ln)?
+            } else if head == "portfolio" && np == portfolio::N_PARAMS + 2 {
+                // a portfolio on the tick grid (IR 11): the usual params, then the tick's numerator and denominator
+                if depth > 0 {
+                    return Err(perr(ln, "`portfolio` inside a scan body: a scan steps per lane"));
                 }
-                match lines.next() {
-                    Some((_, l)) if l.trim() == "{" => {}
-                    _ => return Err(perr(ln, "`scan` must be followed by `{`")),
+                let tokens = tokens.collect::<Res<Vec<_>>>()?;
+                let (params, tick) = tokens.split_at(portfolio::N_PARAMS);
+                let params = params.iter().map(|p| p.parse().map_err(|_| perr(ln, "bad param")))
+                    .collect::<Res<Vec<f64>>>()?;
+                let scale = tick_scale("portfolio", tick[0], tick[1], ln)?;
+                let p = Portfolio::with_ticks(&args, &params, Some(scale)).map_err(|e| perr(ln, e))?;
+                Op::Portfolio(Box::new(p))
+            } else if head == "broker" && np == broker::N_PARAMS + 2 {
+                // a broker on the tick grid: the usual params, then the tick's numerator and denominator
+                let tokens = tokens.collect::<Res<Vec<_>>>()?;
+                let (params, tick) = tokens.split_at(broker::N_PARAMS);
+                let params = params.iter().map(|p| p.parse().map_err(|_| perr(ln, "bad param")))
+                    .collect::<Res<Vec<f64>>>()?;
+                let scale = if tick == ["0", "0"] { None } else { Some(tick_scale("broker", tick[0], tick[1], ln)?) };
+                let b = Broker::with_ticks(&args, &params, scale).map_err(|e| perr(ln, e))?;
+                Op::Broker(Box::new(b))
+            } else {
+                let params: Vec<f64> = tokens.map(|p| p?.parse().map_err(|_| perr(ln, "bad param")))
+                    .collect::<Res<_>>()?;
+                if CS_OPS.contains(&head) {
+                    if depth > 0 {
+                        return Err(perr(ln, format!("`{head}` inside a scan body: a scan steps per lane (W0306)")));
+                    }
+                    make_cs(head, &args, &params, &ops, ln)?
+                } else if head == "portfolio" {
+                    if depth > 0 {
+                        return Err(perr(ln, "`portfolio` inside a scan body: a scan steps per lane"));
+                    }
+                    Op::Portfolio(Box::new(Portfolio::new(&args, &params).map_err(|e| perr(ln, e))?))
+                } else if head == "tf" {
+                    make_tf(&args, &params, &ops, tables, depth, version, ln)?
+                } else {
+                    match head {
+                        "scan" => {
+                            let k = params.len();
+                            if k == 0 {
+                                return Err(perr(ln, "`scan` needs at least one initial value"));
+                            }
+                            match lines.next() {
+                                Some((_, l)) if l.trim() == "{" => {}
+                                _ => return Err(perr(ln, "`scan` must be followed by `{`")),
+                            }
+                            let n_body = k + args.len();
+                            let (body, yields) = parse_ops(lines, n_body, "yield", depth + 1, version, tables)?;
+                            if yields.len() != k {
+                                return Err(perr(ln, format!("scan has {k} state variables but its body yields {}",
+                                                            yields.len())));
+                            }
+                            match lines.next() {
+                                Some((_, l)) if l.trim() == "}" => {}
+                                _ => return Err(perr(ln, "scan body must end with `}`")),
+                            }
+                            Op::Scan(Box::new(Scan {
+                                caps: args,
+                                k,
+                                state: params.clone(),
+                                out: vec![NAN; k],
+                                buf: vec![NAN; n_body],
+                                vals: vec![NAN; body.len()],
+                                pure: pure_body(&body, k),
+                                ops: body,
+                                yields,
+                            }))
+                        }
+                        "slot" => {
+                            if args.len() != 1 || params.len() != 1 {
+                                return Err(perr(ln, "`slot` takes 1 arg and 1 param"));
+                            }
+                            Op::Slot(args[0])
+                        }
+                        other => make(other, &args, &params, ln)?,
+                    }
                 }
-                let n_body = k + args.len();
-                let (body, yields) = parse_ops(lines, n_body, "yield", depth + 1)?;
-                if yields.len() != k {
-                    return Err(perr(ln, format!("scan has {k} state variables but its body yields {}", yields.len())));
-                }
-                match lines.next() {
-                    Some((_, l)) if l.trim() == "}" => {}
-                    _ => return Err(perr(ln, "scan body must end with `}`")),
-                }
-                Op::Scan(Box::new(Scan {
-                    caps: args,
-                    k,
-                    state: params.clone(),
-                    out: vec![NAN; k],
-                    buf: vec![NAN; n_body],
-                    vals: vec![NAN; body.len()],
-                    pure: pure_body(&body, k),
-                    ops: body,
-                    yields,
-                }))
             }
-            "slot" => {
-                if args.len() != 1 || params.len() != 1 {
-                    return Err(perr(ln, "`slot` takes 1 arg and 1 param"));
-                }
-                Op::Slot(args[0])
-            }
-            other => make(other, &args, &params, ln)?,
         };
         if let Op::Input(c) = op {
             if c >= n_inputs {
                 return Err(perr(ln, format!("input column {c} out of range")));
             }
         }
+        // IR 12: `on <node>` gates a stateful node (design 0018); earlier versions ignore trailing tokens, as they did
+        let op = if version >= TIMEFRAMES_VERSION {
+            match tok.next() {
+                Some("on") => {
+                    let g = parse_usize(tok.next(), "gate", ln)?;
+                    if tok.next().is_some() {
+                        return Err(perr(ln, "unexpected tokens after the gate"));
+                    }
+                    gated(op, g, &ops, depth, ln)?
+                }
+                Some(other) => return Err(perr(ln, format!("unexpected `{other}` after the params (expected `on <node>`)"))),
+                None => op,
+            }
+        } else {
+            op
+        };
         ops.push(op);
     }
+}
+
+/// A `tf` node (design 0018, §5.2): args `(x, t)`, `t` an input; params
+/// `(kind, mode, period, origin, bar, table)`: `kind` 0 to 10 (`first`,
+/// `last`, `max`, `min`, `sum`, `count`, `closed`, `fresh`, `start`, `end`,
+/// `date`), `mode` 0 (completed) or 1 (so far, value kinds only), `period`
+/// and `origin` in µs for `fmod` buckets (0 with a table), the base `bar` in
+/// µs, and `table`, a calendar table's id or -1.
+fn make_tf(a: &[usize], p: &[f64], ops: &[Op], tables: &[Table], depth: usize, version: u32, ln: usize) -> Res<Op> {
+    if version < TIMEFRAMES_VERSION {
+        return Err(perr(ln, format!("`tf` needs IR {TIMEFRAMES_VERSION} or later (this file is IR {version})")));
+    }
+    if depth > 0 {
+        return Err(perr(ln, "`tf` inside a scan body: a timeframe steps on every base row (W0211)"));
+    }
+    if a.len() != 2 || p.len() != 6 {
+        return Err(perr(ln, "`tf` takes 2 args (x, t) and 6 params (kind, mode, period, origin, bar, table)"));
+    }
+    if !matches!(ops[a[1]], Op::Input(_)) {
+        return Err(perr(ln, "a timeframe's timestamp (its second argument) must be an input"));
+    }
+    let whole = |v: f64, lo: f64| v >= lo && v.fract() == 0.0 && v.abs() < calendar::LIMIT as f64;
+    let (kind, mode, period, origin, bar, table) = (p[0], p[1], p[2], p[3], p[4], p[5]);
+    if !(whole(kind, 0.0) && kind <= f64::from(TF_DATE)) {
+        return Err(perr(ln, format!("`tf`: unknown kind {kind}")));
+    }
+    let kind = kind as u8;
+    if kind == TF_FRESH {
+        return Err(perr(ln, "`tf`: `fresh` comes with panels, in phase 4 of design 0018"));
+    }
+    if !(mode == 0.0 || (mode == 1.0 && kind <= TF_COUNT)) {
+        return Err(perr(ln, format!("`tf`: mode {mode} (0: completed; 1: so far, for first to count)")));
+    }
+    if !whole(bar, 1.0) {
+        return Err(perr(ln, format!("`tf`: invalid bar {bar} (whole microseconds, at least 1)")));
+    }
+    let table = if table == -1.0 {
+        if !whole(period, 1.0) || !whole(origin, -(calendar::LIMIT as f64)) || bar >= period {
+            return Err(perr(ln, format!("`tf`: invalid period {period} or origin {origin} \
+                                         (whole microseconds, a period longer than the bar)")));
+        }
+        None
+    } else {
+        if !(whole(table, 0.0) && (table as usize) < tables.len()) {
+            return Err(perr(ln, format!("`tf`: calendar table {table} is not defined")));
+        }
+        if period != 0.0 || origin != 0.0 {
+            return Err(perr(ln, "`tf`: a timeframe on a calendar table has period and origin 0"));
+        }
+        Some(tables[table as usize].clone())
+    };
+    Ok(Op::Tf(Box::new(Tf::new(kind, mode == 1.0, period, origin, bar, table)), a[0], a[1]))
+}
+
+/// `op` gated by node `g` (`on <g>`, design 0018, D7): a stateful node, and a
+/// completed `tf ... closed` node defined before it.
+fn gated(op: Op, g: usize, ops: &[Op], depth: usize, ln: usize) -> Res<Op> {
+    if depth > 0 {
+        return Err(perr(ln, "`on` inside a scan body: a body steps with its scan"));
+    }
+    match ops.get(g) {
+        Some(Op::Tf(k, ..)) if k.is_closed_flag() => {}
+        Some(_) => return Err(perr(ln, format!("gate %{g} is not a completed `tf ... closed` node"))),
+        None => return Err(perr(ln, format!("gate %{g} is not defined before the node"))),
+    }
+    if !matches!(op, Op::St(..) | Op::Fixed(..) | Op::Tw(..) | Op::Scan(_)) {
+        return Err(perr(ln, "only a stateful node can have a gate (`on`)"));
+    }
+    let n = op.n_outputs();
+    Ok(Op::Gated(Box::new(Gated { gate: g, op, held: vec![NAN; n] })))
+}
+
+/// The table after a `calendar <id> <shapes> <entries>` line (design 0018, §5.2).
+fn parse_calendar(ln: usize, line: &str, lines: &mut Lines, id: usize) -> Res<Table> {
+    let mut tok = line.split_whitespace().skip(1);
+    let found = parse_usize(tok.next(), "calendar id", ln)?;
+    if found != id {
+        return Err(perr(ln, format!("expected `calendar {id}`, found `calendar {found}`: number the tables in order")));
+    }
+    let n_shapes = parse_usize(tok.next(), "shape count", ln)?;
+    let n_entries = parse_usize(tok.next(), "entry count", ln)?;
+    if tok.next().is_some() {
+        return Err(perr(ln, "expected `calendar <id> <shapes> <entries>`"));
+    }
+    let mut b = calendar::Builder::new();
+    for _ in 0..n_shapes {
+        let (sl, l) = lines.next().ok_or_else(|| perr(0, "IR ended inside a calendar table"))?;
+        let mut tok = l.split_whitespace();
+        if tok.next() != Some("shape") {
+            return Err(perr(sl + 1, "expected a `shape` line"));
+        }
+        b.shape(tok).map_err(|e| perr(sl + 1, e))?;
+    }
+    for _ in 0..n_entries {
+        let (el, l) = lines.next().ok_or_else(|| perr(0, "IR ended inside a calendar table"))?;
+        let mut tok = l.split_whitespace();
+        match tok.next() {
+            Some("run") => b.single(tok).map_err(|e| perr(el + 1, e))?,
+            Some("group") => {
+                let head = b.group(tok).map_err(|e| perr(el + 1, e))?;
+                b.finish_group(head, lines).map_err(|(l, e)| perr(if l == 0 { el + 1 } else { l + 1 }, e))?;
+            }
+            _ => return Err(perr(el + 1, "expected a `run` or `group` line")),
+        }
+    }
+    b.build().map_err(|e| perr(ln, e))
 }
 
 /// A `cs_*` node: three args `(x, by, among)`, where an empty slot is a
@@ -912,6 +1090,13 @@ fn parse_decls<'a, I: Iterator<Item = (usize, &'a str)>>(lines: &mut std::iter::
 
 /// IR 7 declares every input and every output.
 fn check_decls(d: &Decls, ir: &Ir, lines: &[(usize, &str)]) -> Res<()> {
+    for c in &ir.tf {
+        if let Some(i) = d.inputs.get(c.input) {
+            if !i.time {
+                return Err(perr(0, format!("a timeframe reads input `{}`, which isn't declared `time`", i.name)));
+            }
+        }
+    }
     let line_of = |head: &str| {
         lines.iter().find(|(_, l)| l.split_whitespace().next() == Some(head)).map_or(0, |(ln, _)| ln + 1)
     };
@@ -954,12 +1139,24 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
             }
         }
     }
+    // IR 12: the calendar tables of the program's timeframes (design 0018, §5.2)
+    let mut tables: Vec<Table> = Vec::new();
+    while let Some((cl, l)) = next {
+        if l.split_whitespace().next() != Some("calendar") {
+            break;
+        }
+        if version < TIMEFRAMES_VERSION {
+            return Err(perr(cl + 1, format!("`calendar` needs IR {TIMEFRAMES_VERSION} or later (this file is IR {version})")));
+        }
+        tables.push(parse_calendar(cl + 1, l, lines, tables.len())?);
+        next = lines.next();
+    }
     match next {
         Some((_, l)) if l.split_whitespace().next() == Some("nodes") => {}
         Some((nl, _)) => return Err(perr(nl + 1, "IR has no `nodes` line")),
         None => return Err(perr(0, "IR has no `nodes` line")),
     }
-    let (ops, outputs) = parse_ops(lines, n_inputs, "output", 0)?;
+    let (ops, outputs) = parse_ops(lines, n_inputs, "output", 0, version, &tables)?;
     if let Some((ln, l)) = lines.next() {
         return Err(perr(ln + 1, format!("unexpected line after the output line: {:?}", l.trim())));
     }
@@ -995,7 +1192,47 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
     for &o in &outputs {
         last_use[o] = usize::MAX;
     }
-    Ok(Ir { version, decls: None, fingerprint: 0, n_inputs, ops, outputs, last_use, lanes: lanes_line.is_some() })
+    let tf = tf_checks(&ops);
+    Ok(Ir { version, decls: None, fingerprint: 0, n_inputs, ops, outputs, last_use, lanes: lanes_line.is_some(), tf })
+}
+
+/// What the timeframes of a program need checked before any kernel steps
+/// (design 0018, §3.6 and §3.7), per timestamp input they read, in input
+/// order: the longest `bar` declared on it, and its calendar tables in order
+/// of first use.
+#[derive(Clone, Debug)]
+pub(crate) struct TfCheck {
+    pub input: usize,
+    pub bar: f64,
+    pub tables: Vec<Table>,
+}
+
+fn tf_checks(ops: &[Op]) -> Vec<TfCheck> {
+    let mut out: Vec<TfCheck> = Vec::new();
+    for op in ops {
+        if let Op::Tf(k, _, t) = op {
+            let input = match ops[*t] {
+                Op::Input(c) => c,
+                _ => continue, // checked by the parser
+            };
+            let i = match out.iter().position(|c| c.input == input) {
+                Some(i) => i,
+                None => {
+                    out.push(TfCheck { input, bar: 0.0, tables: Vec::new() });
+                    out.len() - 1
+                }
+            };
+            let check = &mut out[i];
+            check.bar = check.bar.max(k.bar());
+            if let Some(tab) = k.table() {
+                if !check.tables.iter().any(|x| x.same(tab)) {
+                    check.tables.push(tab.clone());
+                }
+            }
+        }
+    }
+    out.sort_by_key(|c| c.input);
+    out
 }
 
 pub(crate) fn args_of(op: &Op) -> Vec<usize> {
@@ -1009,6 +1246,12 @@ pub(crate) fn args_of(op: &Op) -> Vec<usize> {
         Op::Broker(b) => b.args.to_vec(),
         Op::Cs(c) => c.args.to_vec(),
         Op::Portfolio(p) => p.args.to_vec(),
+        Op::Tf(_, x, t) => vec![*x, *t],
+        Op::Gated(g) => {
+            let mut a = args_of(&g.op);
+            a.push(g.gate);
+            a
+        }
     }
 }
 
