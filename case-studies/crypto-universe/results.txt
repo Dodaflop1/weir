@@ -1,57 +1,89 @@
 THE TRADINGVIEW STRATEGIES ON EVERY BINANCE COIN, DELISTED COINS INCLUDED
-   data: the momentum study's Binance archive panel, downloaded 2026-12-05, 2020-01 to 2026-10; 709 instruments (203 delisted)
+   data: the momentum study's Binance archive panel, downloaded 2026-12-06, 2020-01 to 2026-10; 709 instruments (203 delisted)
    daily bars (the audit used 15m BTC); liquid = 30-day mean quote volume > $1M and >= 60 days of history; entries only while liquid, exits always; a delisting closes at the last close; Sharpe annualised from daily equity (365 days), Lo (2002) 95% interval
 
 A. FULL UNIVERSE (survivorship-free)
    709 instruments (206 delist), 784,024 coin-days; sleeves=709, capital $7,090,000 ($10,000 a coin)
    ATR TREND + MA (long and short, as published; 10% of the sleeve per trade)
-      costs: the script's 0.04% commission  [rust engine, 2 s]
+      costs: the script's 0.04% commission  [rust engine, 1 s]
          account: Sharpe +0.18 (95% CI -0.57 to +0.93) | return +0.8% (+0.1%/yr) | max DD -1.4% | 2,247 trades | halves -0.33 / +0.54
          exposure: average 1.3% of equity (max 3.6%); return on capital deployed +8.4%/yr
          coins that traded: 545 of 709
          per-coin Sharpe:  median +0.04 (quartiles -0.36 to +0.45), 53% positive
          per-coin return:  median +0.1% (quartiles -5.6% to +6.9%), 50% positive
          positions open at a delisting: 59 (16 long), closed at the last close; P&L $+19,378 in all, +3.3% of a sleeve on average, worst -6.6%, 11 losers
-      costs: Binance taker fee, 0.1% per side  [rust engine, 2 s]
+      costs: Binance taker fee, 0.1% per side  [rust engine, 1 s]
          account: Sharpe +0.17 (95% CI -0.58 to +0.92) | return +0.7% (+0.1%/yr) | max DD -1.4% | 2,247 trades | halves -0.34 / +0.53
          exposure: average 1.3% of equity (max 3.6%); return on capital deployed +8.0%/yr
          coins that traded: 545 of 709
          per-coin Sharpe:  median +0.04 (quartiles -0.36 to +0.44), 52% positive
          per-coin return:  median +0.0% (quartiles -5.7% to +6.9%), 50% positive
          positions open at a delisting: 59 (16 long), closed at the last close; P&L $+19,311 in all, +3.3% of a sleeve on average, worst -6.6%, 11 losers
-      random-entry control, the script's 0.04% commission (300 runs, 2,404 entries each, same number and sides per coin, at random bars): Sharpe median -0.05, middle 90% -0.55 to +0.47; the strategy beats 71% of them [806 s]
+      random-entry control, the script's 0.04% commission (300 runs, 2,404 entries each, same number and sides per coin, at random bars): Sharpe median -0.05, middle 90% -0.55 to +0.47; the strategy beats 71% of them [261 s]
+   UT BOT, reversing as published (long and short; 100% of the sleeve per trade)
+      costs: no costs, as published  [rust engine, 1 s]
+         account: Sharpe +0.29 (95% CI -0.46 to +1.04) | return +33.1% (+4.3%/yr) | max DD -33.7% | 57,564 trades | halves +0.36 / +0.24
+         exposure: average 39.1% of equity (max 99.6%); return on capital deployed +9.9%/yr
+         coins that traded: 620 of 709
+         per-coin Sharpe:  median +0.08 (quartiles -0.31 to +0.47), 56% positive
+         per-coin return:  median -56.9% (quartiles -89.8% to -1.3%), 25% positive
+         positions open at a delisting: 147 (39 long), closed at the last close; P&L $+999,061 in all, +68.0% of a sleeve on average, worst -79.3%, 28 losers
+      costs: Binance taker fee, 0.1% per side  [rust engine, 1 s]
+         account: Sharpe +0.18 (95% CI -0.56 to +0.93) | return +10.3% (+1.4%/yr) | max DD -35.6% | 57,564 trades | halves +0.27 / +0.13
+         exposure: average 37.9% of equity (max 100.7%); return on capital deployed +3.5%/yr
+         coins that traded: 620 of 709
+         per-coin Sharpe:  median +0.04 (quartiles -0.38 to +0.42), 52% positive
+         per-coin return:  median -63.5% (quartiles -92.0% to -8.7%), 22% positive
+         positions open at a delisting: 147 (39 long), closed at the last close; P&L $+855,672 in all, +58.2% of a sleeve on average, worst -78.1%, 30 losers
+      random-entry control, no costs, as published (300 runs, 57,830 entries each, same number and sides per coin, at random bars): Sharpe median +0.25, middle 90% -0.37 to +0.54; the strategy beats 60% of them [314 s]
    UT BOT, long-only spot version (100% of the sleeve per trade)
-      costs: no costs, as published  [rust engine, 2 s]
+      costs: no costs, as published  [rust engine, 1 s]
          account: Sharpe +0.40 (95% CI -0.35 to +1.15) | return +51.5% (+6.3%/yr) | max DD -44.6% | 28,831 trades | halves +0.63 / +0.18
          exposure: average 19.2% of equity (max 72.7%); return on capital deployed +23.7%/yr
          coins that traded: 615 of 709
          per-coin Sharpe:  median -0.04 (quartiles -0.58 to +0.32), 47% positive
          per-coin return:  median -48.5% (quartiles -75.3% to -4.6%), 22% positive
          positions open at a delisting: 36 (36 long), closed at the last close; P&L $+45,134 in all, +12.5% of a sleeve on average, worst -36.8%, 14 losers
-      costs: Binance taker fee, 0.1% per side  [rust engine, 3 s]
+      costs: Binance taker fee, 0.1% per side  [rust engine, 1 s]
          account: Sharpe +0.31 (95% CI -0.44 to +1.06) | return +33.5% (+4.3%/yr) | max DD -45.1% | 28,831 trades | halves +0.56 / +0.07
          exposure: average 18.7% of equity (max 70.8%); return on capital deployed +16.9%/yr
          coins that traded: 615 of 709
          per-coin Sharpe:  median -0.08 (quartiles -0.62 to +0.27), 45% positive
          per-coin return:  median -51.9% (quartiles -77.8% to -8.8%), 20% positive
          positions open at a delisting: 36 (36 long), closed at the last close; P&L $+41,250 in all, +11.5% of a sleeve on average, worst -36.8%, 14 losers
-      random-entry control, no costs, as published (300 runs, 28,857 entries each, same number and sides per coin, at random bars): Sharpe median +0.26, middle 90% +0.12 to +0.48; the strategy beats 85% of them [876 s]
+      random-entry control, no costs, as published (300 runs, 28,857 entries each, same number and sides per coin, at random bars): Sharpe median +0.26, middle 90% +0.12 to +0.48; the strategy beats 85% of them [304 s]
+   EWO/RSI EXHAUSTION, reversing as published (long and short; $10,000 per entry)
+      costs: no costs, as published  [rust engine, 1 s]
+         account: Sharpe +0.31 (95% CI -0.44 to +1.06) | return -43.6% (-8.1%/yr) | max DD -87.0% | 2,621 trades | halves +0.36 / +0.26
+         exposure: average 72.2% of equity (max 1065.5%); return on capital deployed -17.5%/yr
+         coins that traded: 549 of 709
+         per-coin Sharpe:  median +0.28 (quartiles -0.23 to +0.57), 63% positive
+         per-coin return:  median -28.5% (quartiles -91.1% to +44.3%), 37% positive
+         positions open at a delisting: 145 (121 long), closed at the last close; P&L $-787,997 in all, -54.3% of a sleeve on average, worst -1441.7%, 112 losers
+      costs: Binance taker fee, 0.1% per side  [rust engine, 1 s]
+         account: Sharpe +0.31 (95% CI -0.43 to +1.06) | return -44.4% (-8.2%/yr) | max DD -87.0% | 2,621 trades | halves +0.36 / +0.26
+         exposure: average 72.9% of equity (max 1069.7%); return on capital deployed -17.8%/yr
+         coins that traded: 549 of 709
+         per-coin Sharpe:  median +0.30 (quartiles -0.21 to +0.56), 65% positive
+         per-coin return:  median -29.1% (quartiles -91.4% to +43.2%), 37% positive
+         positions open at a delisting: 145 (121 long), closed at the last close; P&L $-790,375 in all, -54.5% of a sleeve on average, worst -1443.3%, 112 losers
+      random-entry control, no costs, as published (300 runs, 2,871 entries each, same number and sides per coin, at random bars): Sharpe median +0.03, middle 90% -0.34 to +0.43; the strategy beats 87% of them [313 s]
    EWO/RSI EXHAUSTION, long-only spot version ($10,000 per entry)
-      costs: no costs, as published  [rust engine, 3 s]
+      costs: no costs, as published  [rust engine, 1 s]
          account: Sharpe -0.10 (95% CI -0.85 to +0.65) | return -12.1% (-1.9%/yr) | max DD -36.9% | 1,342 trades | halves +0.23 / -0.37
          exposure: average 13.9% of equity (max 33.2%); return on capital deployed -11.8%/yr
          coins that traded: 524 of 709
          per-coin Sharpe:  median +0.12 (quartiles -0.35 to +0.45), 58% positive
          per-coin return:  median -58.7% (quartiles -94.9% to +0.4%), 26% positive
          positions open at a delisting: 121 (121 long), closed at the last close; P&L $-654,524 in all, -54.1% of a sleeve on average, worst -99.4%, 104 losers
-      costs: Binance taker fee, 0.1% per side  [rust engine, 3 s]
+      costs: Binance taker fee, 0.1% per side  [rust engine, 1 s]
          account: Sharpe -0.10 (95% CI -0.85 to +0.65) | return -12.5% (-1.9%/yr) | max DD -37.2% | 1,342 trades | halves +0.22 / -0.38
          exposure: average 14.0% of equity (max 33.3%); return on capital deployed -12.2%/yr
          coins that traded: 524 of 709
          per-coin Sharpe:  median +0.13 (quartiles -0.29 to +0.45), 59% positive
          per-coin return:  median -58.9% (quartiles -95.2% to +0.1%), 25% positive
          positions open at a delisting: 121 (121 long), closed at the last close; P&L $-656,290 in all, -54.2% of a sleeve on average, worst -99.5%, 104 losers
-      random-entry control, no costs, as published (300 runs, 1,497 entries each, same number and sides per coin, at random bars): Sharpe median +0.28, middle 90% +0.14 to +0.52; the strategy beats 0% of them [881 s]
+      random-entry control, no costs, as published (300 runs, 1,497 entries each, same number and sides per coin, at random bars): Sharpe median +0.28, middle 90% +0.14 to +0.52; the strategy beats 0% of them [269 s]
    BENCHMARKS
       buy-and-hold of each coin in its own sleeve (bought the first day it is liquid, 0.1% per side)
          account: Sharpe +0.21 (95% CI -0.54 to +0.96) | return -10.2% (-1.6%/yr) | max DD -81.3% | 201 trades | halves +0.38 / -0.03
@@ -66,44 +98,74 @@ A. FULL UNIVERSE (survivorship-free)
 B. SURVIVORS ONLY (coins still trading at the end: the biased universe)
    503 instruments (0 delist), 545,871 coin-days; sleeves=503, capital $5,030,000 ($10,000 a coin)
    ATR TREND + MA (long and short, as published; 10% of the sleeve per trade)
-      costs: the script's 0.04% commission  [rust engine, 2 s]
+      costs: the script's 0.04% commission  [rust engine, 1 s]
          account: Sharpe +0.31 (95% CI -0.44 to +1.06) | return +1.3% (+0.2%/yr) | max DD -1.4% | 1,503 trades | halves -0.03 / +0.53
          exposure: average 1.3% of equity (max 3.4%); return on capital deployed +14.7%/yr
          coins that traded: 360 of 503
          per-coin Sharpe:  median +0.05 (quartiles -0.32 to +0.46), 53% positive
          per-coin return:  median +0.4% (quartiles -4.2% to +7.5%), 51% positive
          positions open at a delisting: none
-      costs: Binance taker fee, 0.1% per side  [rust engine, 2 s]
+      costs: Binance taker fee, 0.1% per side  [rust engine, 1 s]
          account: Sharpe +0.30 (95% CI -0.45 to +1.05) | return +1.3% (+0.2%/yr) | max DD -1.4% | 1,503 trades | halves -0.04 / +0.52
          exposure: average 1.3% of equity (max 3.4%); return on capital deployed +14.3%/yr
          coins that traded: 360 of 503
          per-coin Sharpe:  median +0.05 (quartiles -0.33 to +0.46), 53% positive
          per-coin return:  median +0.4% (quartiles -4.3% to +7.5%), 51% positive
          positions open at a delisting: none
+   UT BOT, reversing as published (long and short; 100% of the sleeve per trade)
+      costs: no costs, as published  [rust engine, 1 s]
+         account: Sharpe +0.20 (95% CI -0.55 to +0.95) | return +10.8% (+1.5%/yr) | max DD -44.5% | 41,512 trades | halves +0.38 / +0.08
+         exposure: average 43.2% of equity (max 124.0%); return on capital deployed +2.9%/yr
+         coins that traded: 422 of 503
+         per-coin Sharpe:  median +0.07 (quartiles -0.34 to +0.46), 56% positive
+         per-coin return:  median -48.5% (quartiles -86.8% to -1.7%), 24% positive
+         positions open at a delisting: none
+      costs: Binance taker fee, 0.1% per side  [rust engine, 1 s]
+         account: Sharpe +0.09 (95% CI -0.66 to +0.84) | return -10.4% (-1.6%/yr) | max DD -45.0% | 41,512 trades | halves +0.30 / -0.05
+         exposure: average 42.0% of equity (max 126.5%); return on capital deployed -3.2%/yr
+         coins that traded: 422 of 503
+         per-coin Sharpe:  median +0.03 (quartiles -0.40 to +0.39), 52% positive
+         per-coin return:  median -58.6% (quartiles -89.8% to -8.7%), 21% positive
+         positions open at a delisting: none
    UT BOT, long-only spot version (100% of the sleeve per trade)
-      costs: no costs, as published  [rust engine, 2 s]
+      costs: no costs, as published  [rust engine, 1 s]
          account: Sharpe +0.25 (95% CI -0.50 to +1.00) | return +22.9% (+3.1%/yr) | max DD -53.0% | 20,859 trades | halves +0.53 / +0.04
          exposure: average 20.9% of equity (max 73.2%); return on capital deployed +10.6%/yr
          coins that traded: 420 of 503
          per-coin Sharpe:  median -0.08 (quartiles -0.68 to +0.29), 45% positive
          per-coin return:  median -46.2% (quartiles -73.3% to -7.4%), 21% positive
          positions open at a delisting: none
-      costs: Binance taker fee, 0.1% per side  [rust engine, 2 s]
+      costs: Binance taker fee, 0.1% per side  [rust engine, 1 s]
          account: Sharpe +0.15 (95% CI -0.59 to +0.90) | return +7.6% (+1.1%/yr) | max DD -53.8% | 20,859 trades | halves +0.46 / -0.09
          exposure: average 20.1% of equity (max 71.2%); return on capital deployed +3.9%/yr
          coins that traded: 420 of 503
          per-coin Sharpe:  median -0.12 (quartiles -0.73 to +0.25), 42% positive
          per-coin return:  median -49.2% (quartiles -76.3% to -9.0%), 19% positive
          positions open at a delisting: none
+   EWO/RSI EXHAUSTION, reversing as published (long and short; $10,000 per entry)
+      costs: no costs, as published  [rust engine, 1 s]
+         account: Sharpe +0.34 (95% CI -0.41 to +1.09) | return -33.3% (-5.7%/yr) | max DD -94.6% | 1,881 trades | halves +0.48 / +0.07
+         exposure: average 55.6% of equity (max 2716.1%); return on capital deployed -14.3%/yr
+         coins that traded: 369 of 503
+         per-coin Sharpe:  median +0.30 (quartiles -0.21 to +0.58), 66% positive
+         per-coin return:  median -23.9% (quartiles -81.4% to +44.9%), 39% positive
+         positions open at a delisting: none
+      costs: Binance taker fee, 0.1% per side  [rust engine, 1 s]
+         account: Sharpe +0.34 (95% CI -0.41 to +1.09) | return -34.1% (-5.9%/yr) | max DD -94.6% | 1,881 trades | halves +0.48 / +0.06
+         exposure: average 55.9% of equity (max 2739.4%); return on capital deployed -14.6%/yr
+         coins that traded: 369 of 503
+         per-coin Sharpe:  median +0.33 (quartiles -0.14 to +0.57), 69% positive
+         per-coin return:  median -24.4% (quartiles -81.6% to +43.6%), 39% positive
+         positions open at a delisting: none
    EWO/RSI EXHAUSTION, long-only spot version ($10,000 per entry)
-      costs: no costs, as published  [rust engine, 2 s]
+      costs: no costs, as published  [rust engine, 1 s]
          account: Sharpe +0.01 (95% CI -0.74 to +0.76) | return -3.4% (-0.5%/yr) | max DD -34.3% | 942 trades | halves +0.46 / -0.29
          exposure: average 13.4% of equity (max 35.1%); return on capital deployed -3.2%/yr
          coins that traded: 346 of 503
          per-coin Sharpe:  median +0.15 (quartiles -0.35 to +0.45), 60% positive
          per-coin return:  median -54.9% (quartiles -92.6% to +4.0%), 27% positive
          positions open at a delisting: none
-      costs: Binance taker fee, 0.1% per side  [rust engine, 2 s]
+      costs: Binance taker fee, 0.1% per side  [rust engine, 1 s]
          account: Sharpe +0.01 (95% CI -0.74 to +0.76) | return -3.8% (-0.6%/yr) | max DD -34.4% | 942 trades | halves +0.45 / -0.29
          exposure: average 13.4% of equity (max 35.2%); return on capital deployed -3.7%/yr
          coins that traded: 346 of 503
@@ -121,6 +183,16 @@ B. SURVIVORS ONLY (coins still trading at the end: the biased universe)
       buy-and-hold BTC: Sharpe +0.89 (95% CI +0.14 to +1.64) | return +977% | max DD -77% | halves +0.91 / +0.90
    Weir runtime warnings on this universe: W0901: probably survivor-only data: none of the 503 instruments delists over 6.8 years. A universe chosen with knowledge of the future (today's index members, i...
 
+C. REVERSING (as published) vs LONG-ONLY (spot), no costs
+   UT BOT
+      account Sharpe +0.29 (reversing) vs +0.40 (long-only); positions open at a delisting 147 (108 short) vs 36
+      on the 615 coins both traded: median coin Sharpe +0.08 (reversing) vs -0.04 (long-only); reversing higher on 65% of them
+      BTC sleeve: reversing Sharpe +0.46, return +107%; long-only Sharpe +0.84, return +501%
+   EWO/RSI
+      account Sharpe +0.31 (reversing) vs -0.10 (long-only); positions open at a delisting 145 (24 short) vs 121
+      on the 524 coins both traded: median coin Sharpe +0.26 (reversing) vs +0.12 (long-only); reversing higher on 54% of them
+      BTC sleeve: reversing Sharpe +0.29, return -110%; long-only Sharpe +0.88, return +187%
+
 SURVIVORSHIP BIAS: full universe -> survivors only (each strategy at its published costs)
    ATR TREND + MA
       account Sharpe                +0.18 ->    +0.31   (+0.13)
@@ -130,7 +202,15 @@ SURVIVORSHIP BIAS: full universe -> survivors only (each strategy at its publish
       median coin Sharpe            +0.04 ->    +0.05   (+0.01)
       coins with Sharpe > 0 %          53 ->       53   (+0.67)
       median coin return %           +0.1 ->     +0.4   (+0.34)
-   UT BOT
+   UT BOT, REVERSING
+      account Sharpe                +0.29 ->    +0.20   (-0.09)
+      account return %/yr            +4.3 ->     +1.5   (-2.76)
+      account max DD %              -33.7 ->    -44.5   (-10.79)
+      return on deployed %/yr        +9.9 ->     +2.9   (-6.96)
+      median coin Sharpe            +0.08 ->    +0.07   (-0.01)
+      coins with Sharpe > 0 %          56 ->       56   (-0.13)
+      median coin return %          -56.9 ->    -48.5   (+8.36)
+   UT BOT, LONG-ONLY
       account Sharpe                +0.40 ->    +0.25   (-0.15)
       account return %/yr            +6.3 ->     +3.1   (-3.21)
       account max DD %              -44.6 ->    -53.0   (-8.38)
@@ -138,7 +218,15 @@ SURVIVORSHIP BIAS: full universe -> survivors only (each strategy at its publish
       median coin Sharpe            -0.04 ->    -0.08   (-0.04)
       coins with Sharpe > 0 %          47 ->       45   (-1.84)
       median coin return %          -48.5 ->    -46.2   (+2.24)
-   EWO/RSI EXHAUSTION
+   EWO/RSI, REVERSING
+      account Sharpe                +0.31 ->    +0.34   (+0.03)
+      account return %/yr            -8.1 ->     -5.7   (+2.30)
+      account max DD %              -87.0 ->    -94.6   (-7.60)
+      return on deployed %/yr       -17.5 ->    -14.3   (+3.22)
+      median coin Sharpe            +0.28 ->    +0.30   (+0.02)
+      coins with Sharpe > 0 %          63 ->       66   (+3.10)
+      median coin return %          -28.5 ->    -23.9   (+4.57)
+   EWO/RSI, LONG-ONLY
       account Sharpe                -0.10 ->    +0.01   (+0.11)
       account return %/yr            -1.9 ->     -0.5   (+1.37)
       account max DD %              -36.9 ->    -34.3   (+2.65)
@@ -157,22 +245,13 @@ SURVIVORSHIP BIAS: full universe -> survivors only (each strategy at its publish
 
 WEIR CHECKS
    ATR TREND + MA: the panel's BTC sleeve == the strategy alone on BTC's daily bars with capital / n = $10,000, bit for bit: True
-   UT BOT: the panel's BTC sleeve == the strategy alone on BTC's daily bars with capital / n = $10,000, bit for bit: True
-   EWO/RSI EXHAUSTION: the panel's BTC sleeve == the strategy alone on BTC's daily bars with capital / n = $10,000, bit for bit: True
-   UT Bot panel on engine="python" == engine="auto" (Rust), every broker and account column of every row, bit for bit: True [python engine 16 s]
+   UT BOT, REVERSING: the panel's BTC sleeve == the strategy alone on BTC's daily bars with capital / n = $10,000, bit for bit: True
+   UT BOT, LONG-ONLY: the panel's BTC sleeve == the strategy alone on BTC's daily bars with capital / n = $10,000, bit for bit: True
+   EWO/RSI, REVERSING: the panel's BTC sleeve == the strategy alone on BTC's daily bars with capital / n = $10,000, bit for bit: True
+   EWO/RSI, LONG-ONLY: the panel's BTC sleeve == the strategy alone on BTC's daily bars with capital / n = $10,000, bit for bit: True
+   UT BOT, REVERSING, no costs (design 0016, §7): each of the 709 sleeves == the strategy alone on its coin with $10,000, bit for bit, equity included: True. The one difference: 147 trades still open at a delisting in the per-coin runs are closed `close` trades on the panel, 9 of them on a bar that also reversed (two exits in one bar) [2 s]
+   EWO/RSI, REVERSING, no costs (design 0016, §7): each of the 709 sleeves == the strategy alone on its coin with $10,000, bit for bit, equity included: True. The one difference: 145 trades still open at a delisting in the per-coin runs are closed `close` trades on the panel, 0 of them on a bar that also reversed (two exits in one bar) [2 s]
+   UT BOT, LONG-ONLY panel on engine="python" == engine="auto" (Rust), every broker and account column of every row, bit for bit: True [python engine 10 s]
+   UT BOT, REVERSING panel on engine="python" == engine="auto" (Rust), every broker and account column of every row, bit for bit: True [python engine 10 s]
 
-D. THE REVERSING ORIGINALS, ONE COIN AT A TIME (as published: an opposite signal reverses; no sleeves, because Weir refuses reversals with them; a position open at a delisting is valued at its last close)
-   UT BOT, long and short, no costs as published  [5 s]
-      coins that traded: 620 of 709
-      per-coin Sharpe:  median +0.08 (quartiles -0.31 to +0.47), 56% positive
-      per-coin return:  median -56.9% (quartiles -89.8% to -1.3%), 25% positive
-      vs the long-only version on the same coins: median Sharpe +0.08 (reversing) vs -0.04 (long-only), 615 coins
-      BTC alone: reversing Sharpe +0.46, return +107%; long-only Sharpe +0.84, return +501%
-   EWO/RSI EXHAUSTION, long and short, no costs as published  [5 s]
-      coins that traded: 549 of 709
-      per-coin Sharpe:  median +0.28 (quartiles -0.23 to +0.57), 63% positive
-      per-coin return:  median -28.5% (quartiles -91.1% to +44.3%), 37% positive
-      vs the long-only version on the same coins: median Sharpe +0.26 (reversing) vs +0.12 (long-only), 524 coins
-      BTC alone: reversing Sharpe +0.29, return -110%; long-only Sharpe +0.88, return +187%
-
-(total run time 44 min)
+(total run time 26 min)

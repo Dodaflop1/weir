@@ -2,14 +2,14 @@
 
 The [TradingView case study](../tradingview-strategies/) audited five popular strategies, each on one market; the two crypto ones were tested on BTC only. A strategy that has an edge should show it on more than one coin. I ran the three that aren't tied to an index or an ETF on **every Binance USDT spot pair from 2020 to 2026, the 203 delisted ones included**, with each coin trading in its own sleeve of one account.
 
-> **Being updated ([design 0016](../../docs/design/0016-two-exits-per-bar.md), phase 3).** The study now also runs UT Bot and EWO/RSI **as published, stop-and-reverse**, as panel strategies with an account, the random-entry control and the per-coin breakdown. Their numbers are marked **TBD** below: they need a run on the real data, which isn't in the repository (see [Reproduce](#reproduce)). Every other number is from the 5 December 2026 run, which had only the long-only versions on the panel, and so is [results.txt](results.txt) until the re-run. The conclusions below may change with it.
-
-**Result: no. None of the three strategies beats random entry times significantly, the median coin makes little or nothing with any of them, and buy-and-hold BTC beats all of them.**
+**Result: no. None of the three strategies beats random entry times significantly, in either version of UT Bot and EWO. The median coin makes little or nothing with any of them, and buy-and-hold BTC beats all of them.**
 
 - **ATR Trend + MA** breaks even. The account's Sharpe is +0.18 (95% CI −0.57 to +0.93) and the median coin's is +0.04. It beats 71% of random-entry runs.
 - **UT Bot (long-only)** has the best account, with a Sharpe of +0.40 (−0.35 to +1.15) and +6.3% a year before costs. That comes from a few large winners: the median coin lost 48%. It beats 85% of random-entry runs, which isn't significant.
 - **EWO/RSI Exhaustion (long-only)** loses: Sharpe −0.10, −1.9% a year. Its entries did worse than **every one** of 300 random-entry runs. Its buy signal fires on oversold dips and it has no stop, so it held 121 coins into their delisting, losing 54% of a sleeve on average.
-- **UT Bot and EWO/RSI as published** (stop-and-reverse, long and short): **TBD** (account Sharpe with its interval, return, the random-entry control, the median coin).
+- **UT Bot and EWO/RSI as published** (stop-and-reverse, long and short) do no better:
+  - **UT Bot reversing** has a Sharpe of +0.29 (−0.46 to +1.04) and makes +4.3% a year. It beats 60% of random-entry runs. Almost half of its profit is shorts still open when a coin delisted, and one short on HIFI made $647,000 of that.
+  - **EWO/RSI reversing** loses 44% of the account (−8.1% a year), with an 87% drawdown, although its Sharpe is +0.31. Its shorts are a fixed $10,000 with no stop, so a short on a coin that kept rising lost many times its sleeve: 110 of 709 sleeves end below zero. Its entries beat 87% of random ones, which isn't significant.
 - **Buy-and-hold BTC** has a Sharpe of +0.89 (+0.14 to +1.64). It is the only result whose interval excludes zero.
 
 ## The question
@@ -51,7 +51,7 @@ The data is the [momentum study's](../crypto-momentum/) panel, built by its [fet
   - **as published**, `when_in_position="reverse"`. While a coin is illiquid, an opposite signal only closes the position (exits always run). Weir refused reversals with sleeves (W0405) when this study was first run, because a reversal at the open and a delisting close at the close could fall on the same bar; [design 0016](../../docs/design/0016-two-exits-per-bar.md) records that bar's second exit in its own columns (`exit2_price`, `exit2_reason`, `exit2_pnl`) and lifted the refusal;
   - **long-only**, a buy goes long and a sell goes flat. That is the only version Binance spot can trade, so it stays as the tradable version.
 
-  What shorting adds: **TBD** from the owner's run (the reversing account against the long-only one, the median coin's Sharpe on the coins both traded, the BTC sleeve, and the short positions held into a delisting).
+  Shorting helps the typical coin a little and the account not at all. See [Reversing against long-only](#reversing-against-long-only).
 - **ATR Trend's slippage** of 2 points is in BTC price units. On BTC that is about 0.003% per fill, and it has no meaning on a coin priced at $0.001, so it is left out.
 - **Binance's fee:** every strategy is also run with Binance's 0.1% spot taker fee per side.
 - **Left out:** Momentum Sequence is sized in NQ futures contracts, and TASC 1% a Week trades a New York session calendar on TQQQ. Neither carries over to 24/7 spot coins.
@@ -71,7 +71,7 @@ The data is the [momentum study's](../crypto-momentum/) panel, built by its [fet
 
 ## Results
 
-The account runs from January 2020 to October 2026 (6.8 years). No coin can be entered in the first 60 days, so trading starts in March 2020. The full output is in [results.txt](results.txt), from a run on 5 December 2026.
+The account runs from January 2020 to October 2026 (6.8 years). No coin can be entered in the first 60 days, so trading starts in March 2020. The full output is in [results.txt](results.txt), from a run on 6 December 2026 (data downloaded the same day; the long-only numbers are identical to the first run on 5 December).
 
 **The account** (709 sleeves, $7.09M):
 
@@ -79,12 +79,12 @@ The account runs from January 2020 to October 2026 (6.8 years). No coin can be e
 |---|---|---|---:|---:|---:|---:|---|---:|
 | ATR Trend + MA | 0.04% | **+0.18** (−0.57 to +0.93) | +0.8% (+0.1%) | −1.4% | 1.3% | +8.4%/yr | −0.33 / +0.54 | 71% |
 | | 0.1% | +0.17 (−0.58 to +0.92) | +0.7% (+0.1%) | −1.4% | 1.3% | +8.0%/yr | | |
-| UT Bot, reversing (as published) | none | **TBD** | TBD | TBD | TBD | TBD | TBD | TBD |
-| | 0.1% | TBD | TBD | TBD | TBD | TBD | | |
+| UT Bot, reversing (as published) | none | **+0.29** (−0.46 to +1.04) | +33.1% (+4.3%) | −33.7% | 39.1% | +9.9%/yr | +0.36 / +0.24 | 60% |
+| | 0.1% | +0.18 (−0.56 to +0.93) | +10.3% (+1.4%) | −35.6% | 37.9% | +3.5%/yr | | |
 | UT Bot, long-only | none | **+0.40** (−0.35 to +1.15) | +51.5% (+6.3%) | −44.6% | 19.2% | +23.7%/yr | +0.63 / +0.18 | 85% |
 | | 0.1% | +0.31 (−0.44 to +1.06) | +33.5% (+4.3%) | −45.1% | 18.7% | +16.9%/yr | | |
-| EWO/RSI, reversing (as published) | none | **TBD** | TBD | TBD | TBD | TBD | TBD | TBD |
-| | 0.1% | TBD | TBD | TBD | TBD | TBD | | |
+| EWO/RSI, reversing (as published) | none | **+0.31** (−0.44 to +1.06) | −43.6% (−8.1%) | −87.0% | 72.2% | −17.5%/yr | +0.36 / +0.26 | 87% |
+| | 0.1% | +0.31 (−0.43 to +1.06) | −44.4% (−8.2%) | −87.0% | 72.9% | −17.8%/yr | | |
 | EWO/RSI, long-only | none | **−0.10** (−0.85 to +0.65) | −12.1% (−1.9%) | −36.9% | 13.9% | −11.8%/yr | +0.23 / −0.37 | 0% |
 | | 0.1% | −0.10 (−0.85 to +0.65) | −12.5% (−1.9%) | −37.2% | 14.0% | −12.2%/yr | | |
 | Buy-and-hold each coin | 0.1% | +0.21 (−0.54 to +0.96) | −10.2% (−1.6%) | −81.3% | 52.7% | −1.6%/yr | +0.38 / −0.03 | |
@@ -95,9 +95,9 @@ The account runs from January 2020 to October 2026 (6.8 years). No coin can be e
 | Strategy | Coins that traded | Median Sharpe (quartiles) | Sharpe > 0 | Median return (quartiles) | Return > 0 |
 |---|---:|---|---:|---|---:|
 | ATR Trend + MA | 545 of 709 | +0.04 (−0.36 to +0.45) | 53% | +0.1% (−5.6% to +6.9%) | 50% |
-| UT Bot, reversing | TBD | TBD | TBD | TBD | TBD |
+| UT Bot, reversing | 620 | +0.08 (−0.31 to +0.47) | 56% | −56.9% (−89.8% to −1.3%) | 25% |
 | UT Bot, long-only | 615 | −0.04 (−0.58 to +0.32) | 47% | −48.5% (−75.3% to −4.6%) | 22% |
-| EWO/RSI, reversing | TBD | TBD | TBD | TBD | TBD |
+| EWO/RSI, reversing | 549 | +0.28 (−0.23 to +0.57) | 63% | −28.5% (−91.1% to +44.3%) | 37% |
 | EWO/RSI, long-only | 524 | +0.12 (−0.35 to +0.45) | 58% | −58.7% (−94.9% to +0.4%) | 26% |
 | Buy-and-hold each coin | 625 | −0.00 (−0.45 to +0.39) | 50% | −82.9% (−95.4% to −41.9%) | 14% |
 
@@ -114,19 +114,33 @@ A positive median Sharpe next to a negative median return isn't a mistake. These
 - **Costs barely matter on daily bars.** At 0.1% per side, UT Bot's Sharpe drops from +0.40 to +0.31 and the others hardly move. On 15-minute bars, UT Bot's 8,926 BTC trades in 1.9 years made costs fatal. On daily bars it trades about 47 times per coin over six years.
 - **The account mostly sits in cash.** ATR Trend risks 10% of a sleeve per trade and is rarely in a trend, so its average exposure is 1.3%. Its +8.4% a year on deployed capital is a fairer view of the rule, and it is still below what BTC returned.
 - **Every strategy is weaker in the second half than in the first, except ATR Trend.**
+- **EWO reversing's Sharpe of +0.31 doesn't describe an account that lost 44%.** The Sharpe is the mean of daily returns over their spread. As sleeves sink below zero, the account shrinks, and the same dollar moves become larger percentage days, so daily returns can average above zero while the account loses money. Its return and drawdown are the numbers to read.
 - **Buy-and-hold BTC beats them all**, and its interval is the only one that excludes zero.
 
-**Reversing against long-only** (no costs; section C of [results.txt](results.txt) once re-run):
+### Reversing against long-only
+
+No costs; section C of [results.txt](results.txt).
 
 | | UT Bot, reversing | UT Bot, long-only | EWO/RSI, reversing | EWO/RSI, long-only |
 |---|---|---|---|---|
-| Account Sharpe | TBD | +0.40 | TBD | −0.10 |
-| Median coin Sharpe, on the coins both versions traded | TBD | TBD | TBD | TBD |
-| BTC sleeve: Sharpe, return | TBD | +0.84, +501% | TBD | +0.88, +187% |
-| Positions open at a delisting (short) | TBD | 36 (0) | TBD | 121 (0) |
+| Account Sharpe | +0.29 | +0.40 | +0.31 | −0.10 |
+| Account return per year | +4.3% | +6.3% | −8.1% | −1.9% |
+| Median coin Sharpe, on the coins both versions traded | +0.08 | −0.04 | +0.26 | +0.12 |
+| Coins where reversing has the higher Sharpe | 65% of 615 | | 54% of 524 | |
+| BTC sleeve: Sharpe, return | +0.46, +107% | +0.84, +501% | +0.29, −110% | +0.88, +187% |
+| Positions open at a delisting (short) | 147 (108) | 36 (0) | 145 (24) | 121 (0) |
 
-- **TBD** from the owner's run: what shorting does to the account and to the typical coin, and whether either version's entries beat random ones.
-- Before design 0016, the reversing versions could only run one coin at a time, with no account and no control. On 5 December 2026 that gave a median coin Sharpe of +0.08 for UT Bot (−0.04 long-only) and +0.28 for EWO (+0.12), median returns of −56.9% and −28.5%, and on BTC alone +0.46 and +0.29 against the long-only +0.84 and +0.88. Those per-coin runs are now a check on the panel (see [Weir checks](#weir-checks)), so the panel's sleeves give the same per-coin numbers up to the delisting closes.
+- **Shorting lifts the typical coin a little.** The median coin's Sharpe goes up by about 0.1 for both strategies. Their median returns stay deeply negative.
+- **It doesn't lift the account.** UT Bot's account does worse reversing than long-only, and EWO's goes from losing 12% to losing 44%.
+- **UT Bot's shorts earn on the coins that die.**
+  - Its 108 shorts still open at a delisting made $978,000. That is 42% of the account's $2.34M profit.
+  - One short on HIFI, opened in September 2025 when that sleeve had grown large, made $647,000 by itself. UT Bot sizes each entry at 100% of the sleeve's equity, so a sleeve's gains compound into its next position.
+  - Shorting a coin that rises without limit has no floor at zero: 24 UT Bot sleeves end below zero (VTHO at −$267,000).
+- **EWO's shorts lose.**
+  - Its shorts lost $2.14M in all. EWO sizes every entry at a fixed $10,000, has no stop, and holds a short until the next buy signal, which can be a long time on a coin in a long rise.
+  - Two shorts on renamed winners lost the most at their "delisting": NPXS (−$144,000, 14 sleeves) and ERD (−$66,000).
+  - In all, 110 sleeves end below zero, DOGE the worst at −$561,000. A real account would have been closed out long before.
+- **On BTC, shorting a rising coin costs both of them a lot.** EWO's BTC sleeve ends below zero.
 
 ## Survivorship
 
@@ -134,27 +148,29 @@ Each number on the full universe and on the 503 coins still trading at the end, 
 
 | | ATR Trend + MA | UT Bot, reversing | UT Bot, long-only | EWO/RSI, reversing | EWO/RSI, long-only | Buy-and-hold each coin |
 |---|---|---|---|---|---|---|
-| Account Sharpe | +0.18 → +0.31 | TBD | +0.40 → +0.25 | TBD | −0.10 → +0.01 | +0.21 → +0.21 |
-| Account return per year | +0.1% → +0.2% | TBD | +6.3% → +3.1% | TBD | −1.9% → −0.5% | −1.6% → −2.3% |
-| Return on deployed capital | +8.4% → +14.7% | TBD | +23.7% → +10.6% | TBD | −11.8% → −3.2% | −1.6% → −2.2% |
-| Median coin Sharpe | +0.04 → +0.05 | TBD | −0.04 → −0.08 | TBD | +0.12 → +0.15 | −0.00 → −0.02 |
-| Median coin return | +0.1% → +0.4% | TBD | −48.5% → −46.2% | TBD | −58.7% → −54.9% | −82.9% → −80.0% |
+| Account Sharpe | +0.18 → +0.31 | +0.29 → +0.20 | +0.40 → +0.25 | +0.31 → +0.34 | −0.10 → +0.01 | +0.21 → +0.21 |
+| Account return per year | +0.1% → +0.2% | +4.3% → +1.5% | +6.3% → +3.1% | −8.1% → −5.7% | −1.9% → −0.5% | −1.6% → −2.3% |
+| Return on deployed capital | +8.4% → +14.7% | +9.9% → +2.9% | +23.7% → +10.6% | −17.5% → −14.3% | −11.8% → −3.2% | −1.6% → −2.2% |
+| Median coin Sharpe | +0.04 → +0.05 | +0.08 → +0.07 | −0.04 → −0.08 | +0.28 → +0.30 | +0.12 → +0.15 | −0.00 → −0.02 |
+| Median coin return | +0.1% → +0.4% | −56.9% → −48.5% | −48.5% → −46.2% | −28.5% → −23.9% | −58.7% → −54.9% | −82.9% → −80.0% |
 
 **Positions open at a delisting:**
 
 | Strategy | Positions | Average P&L, % of a sleeve | Losers | Total |
 |---|---:|---:|---:|---:|
 | ATR Trend + MA | 59 (43 short) | +3.3% | 11 | +$19,378 |
-| UT Bot, reversing | TBD | TBD | TBD | TBD |
+| UT Bot, reversing | 147 (108 short) | **+68.0%** | 28 | **+$999,061** |
 | UT Bot, long-only | 36 | +12.5% | 14 | +$45,134 |
-| EWO/RSI, reversing | TBD | TBD | TBD | TBD |
+| EWO/RSI, reversing | 145 (24 short) | −54.3% (worst −1,442%) | 112 | −$787,997 |
 | EWO/RSI, long-only | 121 | **−54.1%** | 104 | **−$654,524** |
 | Buy-and-hold | 201 | +0.0% (median −90%) | 167 | +$898 |
 
 - **Dropping the dead coins flatters EWO and ATR Trend.**
   - EWO's account goes from −1.9% to −0.5% a year, and its return on deployed capital from −11.8% to −3.2%. Its biggest losses were coins it held into a delisting.
   - ATR Trend's Sharpe rises from +0.18 to +0.31. Its 43 shorts still open at a delisting made $18,400 as those coins died, but all its trades on coins that later delisted lost $12,700 in total, against +$40,200 on the survivors.
-- **It makes UT Bot and buy-and-hold look worse.** That isn't what you'd expect, and it has two causes:
+- **It flatters reversing EWO too**, from −8.1% to −5.7% a year, for the same reason as long-only EWO: 121 of its positions open at a delisting were longs on dying coins.
+- **It makes UT Bot (both versions) and buy-and-hold look worse.** Reversing UT Bot drops from +4.3% to +1.5% a year: without the dead coins, its shorts have nothing to profit from.
+- **Why long-only UT Bot and buy-and-hold get worse** isn't obvious. There are two causes:
   - **A trend follower gets out of dying coins.** UT Bot's sell signal fires on the way down, so it was mostly flat when coins delisted. The positions it did hold at a delisting made +12.5% on average.
   - **"Delisted" includes renamed winners.** The archive ends a symbol when a token migrates to a new name, and the panel treats that as a delisting at the last close:
     - FTM (to S): +5,389% from its first liquid day
@@ -172,18 +188,19 @@ The general lesson is the momentum study's: survivorship bias doesn't point the 
 ## Weir checks
 
 - **The panel's plumbing:** each strategy's BTC sleeve equals the strategy run alone on BTC's daily bars with `capital / n` = $10,000, bit for bit. BTC never delists, so every bar is covered.
-- **The reversing panels against the per-coin runs** (design 0016, §7). With a $10,000 sleeve and no costs, each sleeve of the reversing UT Bot and EWO/RSI equals the same strategy run on its coin alone, bit for bit, equity included. A delisting close at the last close with no costs books exactly the amount the per-coin run marks there, so the only difference is the trade list: a trade still open at the end of a per-coin run is a closed `close` trade on the panel. The check (`sleeves_match_per_coin`) compares every coin. On the real data: **TBD** (whether all 709 match, how many trades became `close` trades, and how many of those were on a bar that also reversed, two exits in one bar).
-- **The two engines:** the panels without reversals ran on `engine="auto"` (Rust), in about 2 s per backtest. The UT Bot panel also ran on `engine="python"`, and every broker and account column of all 784,024 rows matched bit for bit. The reversing panels run on the Python engine until the Rust engine supports two exits per bar (design 0016, phase 2); `engine="auto"` then runs them on Rust with no change to the study, and the same check compares the reversing UT Bot panel on both engines.
+- **The reversing panels against the per-coin runs** (design 0016, §7). With a $10,000 sleeve and no costs, each sleeve of the reversing UT Bot and EWO/RSI equals the same strategy run on its coin alone, bit for bit, equity included. A delisting close at the last close with no costs books exactly the amount the per-coin run marks there, so the only difference is the trade list: a trade still open at the end of a per-coin run is a closed `close` trade on the panel. The check (`sleeves_match_per_coin`) compares every coin. On the real data all 709 sleeves match for both strategies. 147 (UT Bot) and 145 (EWO) trades still open at a delisting became `close` trades. Nine of UT Bot's were on a bar where it also reversed at the open, so those bars had two exits. EWO had none.
+- **The two engines:** every panel ran on `engine="auto"` (Rust), the reversing ones included ([design 0016](../../docs/design/0016-two-exits-per-bar.md), phase 2), in about 1 s per backtest. Both UT Bot panels, long-only and reversing, also ran on `engine="python"`, and every broker and account column of all 784,024 rows matched bit for bit.
 - **No lookahead:** every strategy compiled, so none of their rules reads a future bar.
 
 **Problems found in Weir:**
-- **Reversals weren't supported with sleeves** (W0405) when this study was first run, so UT Bot and EWO couldn't run as published on a panel. [Design 0016](../../docs/design/0016-two-exits-per-bar.md) lifted that, and the study now runs them. Anything the re-run finds: **TBD**.
+- **Reversals weren't supported with sleeves** (W0405) when this study was first run, so UT Bot and EWO couldn't run as published on a panel. [Design 0016](../../docs/design/0016-two-exits-per-bar.md) lifted that, and the study now runs them. The re-run found nothing new in Weir.
 - **Panel results were slow to build.** About 80% of a 709-coin backtest went into building the `PanelResult` in Python. That was fixed with this study, taking a 700-instrument panel backtest from 12.5 s to 4.6 s.
 
 ## Caveats
 
 - **Daily bars, not the audited 15-minute bars.** The rules and settings are the published ones, but every indicator now spans days. That changes how often they trade (far less) and what they respond to.
-- **Two versions of the stop-and-reverse strategies.** The published, reversing versions short, which Binance spot can't do; the long-only versions are what it can trade. What the difference costs or earns: **TBD**.
+- **Two versions of the stop-and-reverse strategies.** The published, reversing versions short, which Binance spot can't do; the long-only versions are what it can trade. Shorting lifts the median coin a little but not the account.
+- **A sleeve can go below zero.** Nothing stops a short from losing more than its sleeve: no margin call, liquidation or borrow limit. 24 reversing UT Bot sleeves and 110 reversing EWO sleeves end below zero, and the account keeps them. A real broker would have closed those positions much earlier.
 - **Sleeves fix each coin's capital at `capital / n` for the whole period.** A coin that lists in 2025 has its $10,000 in cash for five years, and capital never moves from idle coins to active ones. This is why exposure is low. A portfolio with shared cash would trade differently; that needs Weir's portfolio broker (phase 6).
 - **Execution at the next daily open,** with no slippage beyond the fee. Many coins near the $1M liquidity floor would cost more to trade than that.
 - **Shorting (ATR Trend and the reversing UT Bot and EWO) is theoretical.** Binance spot can't short, and many of these coins couldn't be borrowed anywhere.
@@ -197,10 +214,10 @@ pip install numpy pandas
 python scripts/build_engine.py                  # the Rust engine (from the repository root)
 cd case-studies/crypto-universe
 python ../crypto-momentum/fetch_data.py         # ~26,000 small files into ../crypto-momentum/data (git-ignored); about an hour
-python study.py                                 # about 3 hours (see below); writes results.txt
+python study.py                                 # about 30 minutes; writes results.txt
 ```
 
-Most of the time goes into the five random-entry controls, 300 panel backtests each. The three without reversals run on the Rust engine (about 45 minutes together). The two reversing ones run on the Python engine until the Rust engine supports two exits per bar ([design 0016](../../docs/design/0016-two-exits-per-bar.md), phase 2): about 10 s per UT Bot backtest and 15 s per EWO backtest on 784,024 coin-days, so about 50 and 75 minutes. These estimates are from a synthetic panel of 709 coins and 1.04M coin-days, scaled down. Once phase 2 is in, `engine="auto"` runs them on Rust with no change here, and the whole study should take a little over an hour. The run needs about 6 GB of memory.
+Most of the time goes into the five random-entry controls, 300 panel backtests each, about 5 minutes each on the Rust engine. The run took 26 minutes, with a peak of 4.4 GB of memory.
 
 The tests run on synthetic panels and need no data (`python -m pytest tests/test_crypto_universe.py`). They check that:
 
