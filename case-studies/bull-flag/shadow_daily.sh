@@ -11,7 +11,7 @@
 #    starts empty. The ledger never goes to main.
 # 3. Runs `shadow.py --daily`: the latest completed NYSE session, then every session from COUNT_FROM without a
 #    ledger row that Yahoo still serves, oldest first. A session already in the ledger is not run again, so a
-#    second run is a no-op.
+#    second run is a no-op. A network or data failure (exit 3) is tried again after 2 and 5 minutes.
 # 4. Commits the ledger's CSVs and the day's summary (shadow/summaries/YYYY-MM-DD.md) to the data branch, with a
 #    plain message, and pushes, retrying network errors.
 # 5. Prints a markdown summary (also in $SHADOW_SUMMARY, default /tmp/bull-flag-shadow-summary.md).
@@ -101,21 +101,35 @@ LEDGER="$WT/$STUDY/shadow"
 mkdir -p "$LEDGER/summaries"
 
 # --- 3. the run -------------------------------------------------------------------------------------------------
-rm -f "$SUMMARY" "$SUMMARY.day"
+# A network or data failure (exit 3: Yahoo cut a screener answer short, refused, or timed out) is usually
+# transient, so the run is tried again after a pause, 3 attempts in all. A session already in the ledger is not
+# run again, so a retry only redoes what failed; a session an earlier attempt wrote keeps that attempt's summary.
 ARGS=(--daily --ledger "$LEDGER" --summary "$SUMMARY")
 [ -n "$DAY" ] && ARGS+=(--day "$DAY")
-python "$STUDY/shadow.py" "${ARGS[@]}" >&2
-CODE=$?
-[ -s "$SUMMARY" ] || fail "${CODE/#0/1}" "shadow.py --daily exited $CODE without a summary (see the log above)"
+TARGET=""
+ATTEMPTS=()
+for WAIT in 0 120 300; do
+  if [ "$WAIT" != 0 ]; then
+    echo "== exit 3 (network or data): trying again in $WAIT s" >&2
+    sleep "$WAIT"
+  fi
+  rm -f "$SUMMARY" "$SUMMARY.day"
+  python "$STUDY/shadow.py" "${ARGS[@]}" >&2
+  CODE=$?
+  ATTEMPTS+=("$CODE")
+  [ -s "$SUMMARY" ] || fail "${CODE/#0/1}" "shadow.py --daily exited $CODE without a summary (see the log above)"
+  if [ -s "$SUMMARY.day" ]; then
+    read -r DAYT WROTE < "$SUMMARY.day"
+    TARGET="$DAYT"
+    [ "$WROTE" = 1 ] && cp "$SUMMARY" "$LEDGER/summaries/$DAYT.md"
+  fi
+  [ "$CODE" = 3 ] || break
+done
 
 # --- 4. commit the ledger to the data branch --------------------------------------------------------------------
 SHA=""
 PUSHED="no changes: nothing committed"
-if [ -s "$SUMMARY.day" ]; then
-  read -r TARGET WROTE < "$SUMMARY.day"
-  if [ "$WROTE" = 1 ]; then
-    cp "$SUMMARY" "$LEDGER/summaries/$TARGET.md"
-  fi
+if [ -n "$TARGET" ]; then
   ( shopt -s nullglob; cd "$WT" && files=("$STUDY/shadow/"*.csv "$STUDY/shadow/summaries/"*.md) \
       && { [ ${#files[@]} -eq 0 ] || git add -- "${files[@]}"; } ) || fail 4 "git add (ledger files)"
   if ! git -C "$WT" diff --cached --quiet; then
@@ -136,6 +150,7 @@ fi
 # --- 5. the summary ---------------------------------------------------------------------------------------------
 {
   echo
+  [ ${#ATTEMPTS[@]} -gt 1 ] && echo "Attempts: ${#ATTEMPTS[@]}, exit codes ${ATTEMPTS[*]}."
   echo "Ledger: $PUSHED$( [ "$DRY" = 1 ] && echo ' (dry run)')."
 } >> "$SUMMARY"
 cat "$SUMMARY"
