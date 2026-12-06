@@ -628,9 +628,11 @@ class Api(unittest.TestCase):
             path = os.path.join(d, "unguarded.py")
             with open(path, "w") as f:
                 f.write(code)
-            out = subprocess.run([sys.executable, path], capture_output=True, text=True, timeout=300)
+            out = subprocess.run([sys.executable, path], capture_output=True, text=True, timeout=60)
         self.assertNotEqual(out.returncode, 0)
         self.assertIn('if __name__ == "__main__":', out.stderr)
+        # the worker refused before making a pool of its own (a pool there hangs on Windows)
+        self.assertIn("while a worker process was importing the main script", out.stderr)
 
 
 # ============================================================================================

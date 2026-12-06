@@ -734,6 +734,11 @@ def _take(ctx, got, assembly, results, errs, errors, rows):
         assembly.offer(i, res["stats"]["sharpe"], curve)
 
 
+_MAIN_GUARD = ("Under start_method=\"spawn\" (the default on Windows and macOS) each worker imports the main "
+               "script, so a script that starts the sweep at its top level must guard it with "
+               "`if __name__ == \"__main__\":`.")
+
+
 class _Dispatcher:
     """Runs the distinct settings as the parent finds them.
 
@@ -792,6 +797,13 @@ class _Dispatcher:
         if self.mode == "threads":
             self.capture = False  # warnings.catch_warnings is process-wide: threads leave them to the filters
             return ThreadPoolExecutor(self.n)
+        if getattr(mp.current_process(), "_inheriting", False):
+            # this process is a spawned worker still importing the main script, which started a sweep at its
+            # top level: refuse before making a pool of its own (on Windows that pool's shutdown hangs, and the
+            # parent never learns why). multiprocessing's own check (spawn._check_not_importing_main) reads the
+            # same flag.
+            raise RuntimeError(f"a sweep was started while a worker process was importing the main script. "
+                               f"{_MAIN_GUARD}")
         if self.method != "fork":
             for what, obj in (("make", ctx.make), ("score", ctx.score), ("data", ctx.data), ("columns", ctx.cols)):
                 try:
@@ -811,7 +823,10 @@ class _Dispatcher:
             if self.pool is None:
                 self.pool = self._start()
             task = self.queue.pop(0)
-            f = self.pool.submit(_run_chunk, self.ctx.token, task, self.assembly.threshold(), self.capture)
+            try:
+                f = self.pool.submit(_run_chunk, self.ctx.token, task, self.assembly.threshold(), self.capture)
+            except BrokenProcessPool as e:
+                raise self._died(e) from e
             self.pending[f] = next(self.seq)
         if not self.pending:
             return
@@ -821,12 +836,13 @@ class _Dispatcher:
             try:
                 result = f.result()
             except BrokenProcessPool as e:
-                hint = ("Under start_method=\"spawn\" (the default on Windows and macOS) each worker imports "
-                        "the main script, so a script that starts the sweep at its top level must guard it with "
-                        "`if __name__ == \"__main__\":`. Otherwise the worker may have run out of memory."
-                        if self.method != "fork" else "The worker may have run out of memory.")
-                raise RuntimeError(f"a sweep worker process died ({e}). {hint}") from e
+                raise self._died(e) from e
             self._take(result)
+
+    def _died(self, e) -> RuntimeError:
+        hint = (f"{_MAIN_GUARD} Otherwise the worker may have run out of memory." if self.method != "fork"
+                else "The worker may have run out of memory.")
+        return RuntimeError(f"a sweep worker process died ({e}). {hint}")
 
     def _take(self, result) -> None:
         got, warned = result
