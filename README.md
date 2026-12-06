@@ -75,6 +75,10 @@ Does buying last week's best-performing coins work? I tested it on every Binance
 
 Do the audited crypto strategies work beyond BTC? I ran ATR Trend, UT Bot and EWO/RSI on every Binance USDT pair since 2020, the 203 delisted ones included. Each coin traded its own sleeve of one account, using Weir's panel strategies. None of them beats random entry times significantly. The median coin makes little or nothing with any of them, and buy-and-hold BTC beats all three. Survivorship bias cut both ways: dropping the dead coins flattered two strategies and hurt the other two. **[Read the case study →](case-studies/crypto-universe/)**
 
+### Case study: Ross Cameron's bull flag on small-cap gappers
+
+I built the bull flag exactly as Ross Cameron's video defines it (pole, 2 to 4 red pullback candles on lighter volume, no false breakout, at most a 50% retrace, entry on the first new high) and tested it on every US small cap gapping up 10% on 5× relative volume, on 1-minute and 5-minute bars from Yahoo Finance. The textbook pattern is rare: about 50 setups per timeframe in 19 and 50 trading days. Neither timeframe beats random entry times on the same stocks, one trade makes most of the profit on each, and a cent a share in costs turns the average trade into a loss of about half an R or more. **[Read the case study →](case-studies/bull-flag/)**
+
 ---
 
 ## The problem
