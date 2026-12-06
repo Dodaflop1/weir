@@ -146,6 +146,14 @@ def _col_ptrs(columns):
     return cols, arr
 
 
+def _usize(a) -> np.ndarray:
+    """Indices as ``size_t`` for the C ABI: a view of an ``intp`` array (the
+    grid's own dtype, same size), a copy only for another dtype (LUC-71).
+    A negative index wraps as it does in a copy, and the engine rejects it."""
+    a = np.ascontiguousarray(a)
+    return a.view(np.uintp) if a.dtype == np.intp else np.ascontiguousarray(a, dtype=np.uintp)
+
+
 def _snapshot(fn, h) -> bytes:
     """A stream's snapshot through the C ABI's two calls: the size, then the bytes."""
     n = ctypes.c_size_t()
@@ -180,7 +188,9 @@ class RustProgram:
             raise RuntimeError(f"Rust engine unavailable: {_load_error}")
         self._lib = lib
         self.ir = ir
-        self._ticked = getattr(ir, "ticked", False)
+        # counts and warns about fixed-point overflows: a ticked program, or a portfolio with lots (design 0015)
+        self._ticked = getattr(ir, "counts_overflow", getattr(ir, "ticked", False))
+        self._lots = getattr(ir, "lots", False)
         err = ctypes.create_string_buffer(512)
         # timestamp inputs: the engine rejects ticks that go back in time
         times = [i for i, (_, ty) in enumerate(getattr(ir, "inputs", ())) if ty.is_time]
@@ -213,7 +223,7 @@ class RustProgram:
         if rc != 0:
             raise RuntimeError(f"engine error: {err.value.decode()}")
         if self._ticked:
-            warn_overflow(overflow.count, overflow.first_row)
+            warn_overflow(overflow.count, overflow.first_row, self._lots)
         return out
 
     def batch_panel(self, columns, presence, rows=None) -> np.ndarray:
@@ -235,7 +245,7 @@ class RustProgram:
             raise RuntimeError(f"engine error: {err.value.decode()}")
         if self._ticked and overflow.count:
             r, lane = overflow.first_row, overflow.first_lane
-            warn_overflow(overflow.count, int(rows[r, lane]) if rows is not None else r)
+            warn_overflow(overflow.count, int(rows[r, lane]) if rows is not None else r, self._lots)
         return out.transpose(0, 2, 1)
 
     def batch_panel_long(self, columns, t, lane, lanes: int, rows: int, cells=None) -> np.ndarray:
@@ -248,8 +258,7 @@ class RustProgram:
         gives those cells, in memory proportional to R."""
         R = len(t)
         cols, ptrs = _col_ptrs(columns)
-        row_ix = np.ascontiguousarray(t, dtype=np.uintp)
-        lane_ix = np.ascontiguousarray(lane, dtype=np.uintp)
+        row_ix, lane_ix = _usize(t), _usize(lane)
         sp = ctypes.POINTER(ctypes.c_size_t)
         out = np.empty((self.n_out, R), dtype=np.float64)
         err = ctypes.create_string_buffer(512)
@@ -261,7 +270,7 @@ class RustProgram:
             raise RuntimeError(f"engine error: {err.value.decode()}")
         if self._ticked and overflow.count:
             i = int(np.flatnonzero((row_ix == overflow.first_row) & (lane_ix == overflow.first_lane))[0])
-            warn_overflow(overflow.count, int(cells[i]) if cells is not None else i)
+            warn_overflow(overflow.count, int(cells[i]) if cells is not None else i, self._lots)
         return out
 
     @property

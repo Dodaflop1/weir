@@ -125,23 +125,26 @@ impl Layout {
     /// The layout of a long panel: cell i at grid row `row[i]` of lane
     /// `lane[i]`, timestamp-major (checked by the caller: `row` never
     /// decreases, every cell in range and at most once). A counting sort by
-    /// lane keeps each lane's cells in row order. Also returns, for each step,
-    /// its cell (`ABSENT` for a step with none).
+    /// lane keeps each lane's cells in row order. Also returns each cell's
+    /// step, `pos[i]`, so that `run_long` gathers the inputs and scatters
+    /// the outputs in cell order: the timestamp-major side is read and
+    /// written in order, and only the lane-major side jumps (LUC-71).
     fn long(row: &[usize], lane: &[usize], n: usize, t: usize) -> (Layout, Vec<usize>) {
         let off_by_one = planted(Bug::LongLaneOffByOne);
         let lane_of = |i: usize| if off_by_one { lane[i.saturating_sub(1)] } else { lane[i] };
         if planted(Bug::AbsentStepsNan) {
             // every lane steps on every grid row: dense, but only ever planted in the tests
-            let mut cell = vec![ABSENT; n * t];
-            for i in 0..row.len() {
-                cell[lane_of(i) * t + row[i]] = i;
+            let pos: Vec<usize> = (0..row.len()).map(|i| lane_of(i) * t + row[i]).collect();
+            let mut present = vec![false; n * t];
+            for &k in &pos {
+                present[k] = true;
             }
             let layout = Layout {
                 steps: (0..n).flat_map(|_| 0..t).collect(),
                 off: (0..=n).map(|l| l * t).collect(),
-                present: Some(cell.iter().map(|&c| c != ABSENT).collect()),
+                present: Some(present),
             };
-            return (layout, cell);
+            return (layout, pos);
         }
         let mut off = vec![0usize; n + 1];
         for i in 0..row.len() {
@@ -152,14 +155,14 @@ impl Layout {
         }
         let mut cursor: Vec<usize> = off[..n].to_vec();
         let mut steps = vec![0usize; row.len()];
-        let mut cell = vec![0usize; row.len()];
+        let mut pos = vec![0usize; row.len()];
         for i in 0..row.len() {
             let k = &mut cursor[lane_of(i)];
             steps[*k] = row[i];
-            cell[*k] = i;
+            pos[i] = *k;
             *k += 1;
         }
-        (Layout { steps, off, present: None }, cell)
+        (Layout { steps, off, present: None }, pos)
     }
 }
 
@@ -208,17 +211,30 @@ pub(crate) fn run(ir: &Ir, inputs: &[&[f64]], presence: &[bool], lanes: usize, r
 pub(crate) fn run_long(ir: &Ir, inputs: &[&[f64]], row: &[usize], lane: &[usize], lanes: usize, rows: usize,
                        out: &mut [f64]) -> PanelOverflow {
     let (n, t, cells) = (lanes, rows, row.len());
-    let (layout, cell) = Layout::long(row, lane, n, t);
-    let compact: Vec<Vec<f64>> =
-        inputs.iter().map(|c| cell.iter().map(|&i| if i == ABSENT { NAN } else { c[i] }).collect()).collect();
+    let (layout, pos) = Layout::long(row, lane, n, t);
+    // input columns gathered lane after lane, in cell order (NaN where a lane steps while absent)
+    let compact: Vec<Vec<f64>> = inputs
+        .iter()
+        .map(|c| {
+            let mut v = vec![NAN; layout.steps.len()];
+            for (&k, &x) in pos.iter().zip(c.iter()) {
+                v[k] = x;
+            }
+            v
+        })
+        .collect();
     let (bufs, slot, overflow) = execute(ir, &layout, &compact, n, t);
     for (j, &o) in ir.outputs.iter().enumerate() {
         let src = column(ir, o, &compact, &bufs, &slot);
         let dst = &mut out[j * cells..(j + 1) * cells];
-        for (&i, &v) in cell.iter().zip(src) {
-            if i != ABSENT {
-                dst[i] = v;
+        if planted(Bug::LongScatterNextStep) {
+            for (d, &k) in dst.iter_mut().zip(&pos) {
+                *d = src[(k + 1) % src.len()];
             }
+            continue;
+        }
+        for (d, &k) in dst.iter_mut().zip(&pos) {
+            *d = src[k];
         }
     }
     overflow
@@ -264,7 +280,7 @@ fn execute(ir: &Ir, layout: &Layout, compact: &[Vec<f64>], n: usize, t: usize)
                     let args: Vec<&[f64]> = p.args.iter().map(|&a| col(a)).collect();
                     let mut state = (**p).clone(); // fresh state for this run
                     state.add_lanes(n);
-                    run_portfolio(&mut state, &args, &mut mine, layout, t);
+                    run_portfolio(&mut state, &args, &mut mine, layout, t, &mut overflow);
                 }
                 for (j, o) in mine.into_iter().enumerate() {
                     bufs[slot[i + j]] = o;
@@ -304,7 +320,10 @@ fn execute(ir: &Ir, layout: &Layout, compact: &[Vec<f64>], n: usize, t: usize)
 /// As for `CsBlock`, the args and outputs are transposed a block of rows at
 /// a time, reading and writing each lane's slice in order, so the gather and
 /// the scatter stay in cache however many lanes there are.
-fn run_portfolio(state: &mut Portfolio, args: &[&[f64]], mine: &mut [Vec<f64>], layout: &Layout, t: usize) {
+/// Overflows (a tick, or a lot the node can't apply, design 0015 §14) go to
+/// `panel_overflow` with the `(row, lane)` they happened at.
+fn run_portfolio(state: &mut Portfolio, args: &[&[f64]], mine: &mut [Vec<f64>], layout: &Layout, t: usize,
+                 panel_overflow: &mut PanelOverflow) {
     const B: usize = PORTFOLIO_BLOCK_ROWS;
     let (steps, off) = (&layout.steps[..], &layout.off[..]);
     let (n, n_args, n_out) = (state.lanes(), portfolio::N_ARGS, portfolio::N_OUT);
@@ -316,7 +335,7 @@ fn run_portfolio(state: &mut Portfolio, args: &[&[f64]], mine: &mut [Vec<f64>], 
     let mut present = vec![false; n];
     let mut row_args = vec![NAN; n_args * n];
     let mut out = vec![NAN; n * n_out];
-    let mut overflow = Overflow::default(); // nothing overflows without ticks (phase 3)
+    let mut overflow = Overflow::default();
     let mut r0 = 0;
     while r0 < t {
         let r1 = (r0 + B).min(t);
@@ -346,7 +365,12 @@ fn run_portfolio(state: &mut Portfolio, args: &[&[f64]], mine: &mut [Vec<f64>], 
                     }
                 }
             }
+            let before = overflow.count;
             portfolio_row(state, &present, &row_args, &mut out, &mut overflow, r0 + rr);
+            if overflow.count > before {
+                let lane = state.take_overflow_lane().unwrap_or(0);
+                panel_overflow.add(overflow.count - before, r0 + rr, lane);
+            }
             for l in 0..n {
                 if present[l] {
                     for m in 0..n_out {

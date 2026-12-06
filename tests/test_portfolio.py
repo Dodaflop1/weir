@@ -919,8 +919,14 @@ class Api(unittest.TestCase):
         def bad_rebalance(open: Price, close: Price, w: Ratio) -> Weights:
             return Weights(w, rebalance=w)
 
-        def lots(open: Price, close: Price, lot: weir.Volume) -> Weights:
-            return Weights(1.0, lot=lot)
+        def lots(open: Price, close: Price, lot: Ratio) -> Weights:
+            return Weights(1.0, lot=lot)  # a lot is a Volume
+
+        def bad_lot(open: Price, close: Price) -> Weights:
+            return Weights(1.0, lot=-0.5)
+
+        def mixed_ticks(open: Price(tick=0.01), close: Price) -> Weights:
+            return Weights(1.0)
 
         def lookahead(open: Price, close: Price) -> Weights:
             return Weights(where(weir.lead(close, 1) > close, 1.0, 0.0))
@@ -929,14 +935,16 @@ class Api(unittest.TestCase):
         needs(price_weight, "W0403")
         needs(not_weights, "W0405")
         needs(bad_rebalance, "W0403")
-        needs(lots, "W0405")
+        needs(lots, "W0403")
+        needs(bad_lot, "W0405")
+        needs(mixed_ticks, "W0405")
+        needs(price_weight, "W0405", costs=weir.Costs(slippage_ticks=1))  # ticks need ticked prices
         needs(lookahead, "W0101")
         for kw in (dict(fills="vwap"), dict(cost_basis="x"), dict(absent="ffill"), dict(max_gross=0),
-                   dict(cash_buffer=1.0), dict(borrow_pct=-1), dict(capital=0), dict(long_only=1)):
+                   dict(cash_buffer=1.0), dict(borrow_pct=-1), dict(capital=0), dict(long_only=1),
+                   dict(min_notional=-1.0), dict(min_notional=math.inf)):
             with self.assertRaises(ValueError):
                 portfolio(**kw)(price_weight)
-        with self.assertRaises(NotImplementedError):
-            portfolio(min_notional=10.0)(price_weight)
 
     def test_borrow_accrues_on_shorts(self):
         df = hand_panel([(d, i, 10.0, 10.0, w, 1.0 if d == 0 else 0.0)
@@ -1000,8 +1008,8 @@ def _value_order_account(self):
     return acc.value()
 
 
-def _buys_first(self, q, comm, reason, out):
-    self._fill_buys(q, comm, reason, out)
+def _buys_first(self, q, comm, reason, out, lot):
+    self._fill_buys(q, comm, reason, out, lot)
     self._fill_sells(q, comm, reason, out)
 
 

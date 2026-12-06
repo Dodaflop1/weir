@@ -45,6 +45,11 @@ PORTFOLIO_IR_VERSION = 9
 # IR 10, with declaration lines, by `save()` and by `to_text()` alike; every
 # other program keeps its version.
 TWO_EXITS_IR_VERSION = 10
+# IR 11 is IR 10 plus portfolios on a tick grid: a `portfolio` line with two
+# more params, the tick's numerator and denominator (design 0015, phase 3).
+# Only such programs are written as IR 11; lots and `min_notional` are values
+# IR 9 already carries.
+TICKED_PORTFOLIO_IR_VERSION = 11
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -188,8 +193,10 @@ class IR:
         design 0004) is IR 6 and has a ``lanes 1`` line after ``inputs``.
         A panel strategy's account total makes it IR 8, a portfolio IR 9, and
         a broker with two exit slots (design 0016) IR 10, all with declaration
-        lines."""
-        if self.two_exits:
+        lines; a portfolio on a tick grid is IR 11."""
+        if self.ticked_portfolio:
+            lines = [f"weir-ir {TICKED_PORTFOLIO_IR_VERSION}", *self.declarations()]
+        elif self.two_exits:
             lines = [f"weir-ir {TWO_EXITS_IR_VERSION}", *self.declarations()]
         elif self.portfolio:
             lines = [f"weir-ir {PORTFOLIO_IR_VERSION}", *self.declarations()]
@@ -246,6 +253,24 @@ class IR:
     def portfolio(self) -> bool:
         """Whether the program has a portfolio node (design 0015; IR 9)."""
         return any(n.op == PORTFOLIO_OP for n in self.walk())
+
+    @cached_property
+    def ticked_portfolio(self) -> bool:
+        """Whether the program has a portfolio on a tick grid (design 0015, phase 3; IR 11)."""
+        return any(n.op == PORTFOLIO_OP and len(n.params) > 13 for n in self.walk())
+
+    @cached_property
+    def lots(self) -> bool:
+        """Whether a portfolio rounds to lots (design 0015, D8): its lot slot isn't the constant NaN."""
+        nodes = self.nodes
+        return any(n.op == PORTFOLIO_OP and not (nodes[n.args[5]].op == "const" and math.isnan(nodes[n.args[5]].params[0]))
+                   for n in nodes)
+
+    @cached_property
+    def counts_overflow(self) -> bool:
+        """Whether a run counts fixed-point overflows (and warns): a ticked program, or one whose
+        portfolio rounds to lots, which counts a lot it can't apply there (design 0015, §14)."""
+        return self.ticked or self.lots
 
     @cached_property
     def timeframes(self) -> bool:
@@ -330,6 +355,8 @@ class _Lowerer:
             args = tuple(memo[id(a)] for a in e.args)
             if e.op == "broker":
                 params = tuple(float(p) for p in e.params[:15]) + e.params[15:]
+            elif e.op == PORTFOLIO_OP:  # a tick's numerator and denominator stay integers (IR 11)
+                params = tuple(float(p) for p in e.params[:13]) + e.params[13:]
             else:
                 params = e.params if e.op in _TICK_PARAMS else tuple(float(p) for p in e.params)
             if e.op == "const" and math.isnan(params[0]):
@@ -467,6 +494,22 @@ def _return_mismatch(expected, actual, loc, message):
     else:
         hint = "fix the return annotation, or convert the result (divide by a reference level to get a ratio)"
     return Diagnostic("W0403", message, loc, f"this is {actual.name}", [hint])
+
+
+class Layout:
+    """The data laid out for the engine: what ``backtest`` prepares before it
+    runs (design 0017, §5.3). ``kind`` is None for one instrument, with
+    ``arrays`` (one column per input) and ``index`` (the frame's, or None);
+    for a panel it is ``panel.LONG`` or ``panel.WIDE``, with ``arrays`` the
+    columns in the long engine layout (LUC-57: present rows only), ``long``
+    the long table and ``g`` the (sparse) grid."""
+
+    __slots__ = ("kind", "arrays", "index", "long", "g", "engine", "cache")
+
+    def __init__(self, kind, arrays, index, long=None, g=None, engine=None):
+        self.kind, self.arrays, self.index, self.long, self.g = kind, arrays, index, long, g
+        self.engine = engine  # a panel: (t, lane, cells) of panel.to_engine, the rows as the engine reads them
+        self.cache: dict = {}  # what a sweep derives from the layout once (the equity's index, the period map)
 
 
 class Signal:
@@ -735,30 +778,31 @@ class Signal:
         kind = panel.kind(data, cols)
         if kind is not None:
             return self._backtest_panel(kind, data, cols, engine)
-        program = self._program(_engine(engine, self.ir))
+        eng = _engine(engine, self.ir)
+        self._program(eng)  # the program first, as before: an engine that rejects it says so before the data is read
+        layout = self._prepare_single(data, cols)
+        return self._shape(self._run(layout, eng), layout.index)
+
+    # --- backtest = prepare + run (design 0017, §5.3): a sweep prepares once and runs many programs --------
+    def _prepare(self, data=None, cols=None) -> "Layout":
+        """``backtest``'s first step: the data laid out for the engine, for this
+        program's inputs. A sweep shares one layout between every setting whose
+        program reads the same inputs (the same names, units and ticks)."""
+        cols = {} if cols is None else cols
+        kind = panel.kind(data, cols)
+        if kind is not None:
+            return self._prepare_panel(kind, data, cols)
+        return self._prepare_single(data, cols)
+
+    def _prepare_single(self, data, cols) -> "Layout":
         arrays, index = self._columns(data, cols)
-        return self._shape(program.batch(arrays), index)
+        return Layout(None, arrays, index)
 
-    def _backtest_panel(self, kind, data, cols, engine):
-        """Many instruments (design 0004, D1/D2): a long frame indexed by
-        (timestamp, instrument), or one wide frame per input. Each instrument
-        runs on its own rows, with its own state. Returns a Series (a
-        DataFrame for several outputs) indexed by (timestamp, instrument)."""
-        res, long, _g = self._run_panel(kind, data, cols, engine)
-        import pandas as pd
-        if self.output_names is None:
-            return pd.Series(res[0], index=long.index, name=self.name)
-        return pd.DataFrame(res.T, columns=list(self.output_names), index=long.index, copy=False)
-
-    def _panel_defaults(self, long, g) -> None:
-        """Inputs a panel may leave out, added to ``long.src`` (strategies: the delisting flags)."""
-
-    def _run_panel(self, kind, data, cols, engine):
-        """The panel backtest proper: ``(outputs (k, R) per long row, long table, grid)``."""
-        program = self._program(_engine(engine, self.ir))
+    def _prepare_panel(self, kind, data, cols, warn_level: int = 4) -> "Layout":
+        """A panel's layout; ``warn_level`` is the stack level W0901 / W0902 are reported at."""
         long = panel.from_long(data, cols) if kind == panel.LONG else panel.from_wide(data, cols)
         g = panel.grid(long)
-        self._panel_warnings(g)
+        self._panel_warnings(g, warn_level)
         self._panel_defaults(long, g)
         arrays = []
         for name, ty in self.inputs:
@@ -783,25 +827,56 @@ class Signal:
         arrays += self._derived_columns(arrays)
         # the long layout (LUC-57): the present cells only, timestamp-major, never a timestamps x instruments grid
         columns, t, lane, cells = panel.to_engine(g, arrays)
-        T, N = g.shape
-        out = program.batch_panel_long(columns, t, lane, N, T, cells)  # (k, R), timestamp-major
-        return panel.from_engine(out, cells), long, g  # (k, R): in the long rows' order
+        return Layout(kind, columns, None, long, g, engine=(t, lane, cells))
 
-    def _panel_warnings(self, g) -> None:
+    def _run(self, layout: "Layout", eng) -> np.ndarray:
+        """``backtest``'s second step: the engine's raw outputs, (k, T) for one
+        instrument, (k, R) for a panel (each long row's, in the long rows'
+        order). ``eng`` is ``_engine(...)``'s module."""
+        program = self._program(eng)
+        if layout.kind is None:
+            return program.batch(layout.arrays)
+        t, lane, cells = layout.engine
+        T, N = layout.g.shape
+        out = program.batch_panel_long(layout.arrays, t, lane, N, T, cells)  # (k, R), timestamp-major
+        return panel.from_engine(out, cells)  # (k, R): in the long rows' order
+
+    def _backtest_panel(self, kind, data, cols, engine):
+        """Many instruments (design 0004, D1/D2): a long frame indexed by
+        (timestamp, instrument), or one wide frame per input. Each instrument
+        runs on its own rows, with its own state. Returns a Series (a
+        DataFrame for several outputs) indexed by (timestamp, instrument)."""
+        res, long, _g = self._run_panel(kind, data, cols, engine)
+        import pandas as pd
+        if self.output_names is None:
+            return pd.Series(res[0], index=long.index, name=self.name)
+        return pd.DataFrame(res.T, columns=list(self.output_names), index=long.index, copy=False)
+
+    def _panel_defaults(self, long, g) -> None:
+        """Inputs a panel may leave out, added to ``long.src`` (strategies: the delisting flags)."""
+
+    def _run_panel(self, kind, data, cols, engine):
+        """The panel backtest proper: ``(outputs (k, R) per long row, long table, grid)``."""
+        eng = _engine(engine, self.ir)
+        self._program(eng)
+        layout = self._prepare_panel(kind, data, cols, warn_level=5)
+        return self._run(layout, eng), layout.long, layout.g  # (k, R): in the long rows' order
+
+    def _panel_warnings(self, g, stacklevel: int = 4) -> None:
         """W0901 (probably survivor-only data) and, for a program with `cs_*`
         ops, W0902 (cross-sections of fewer than 2 instruments on average)."""
         import warnings
         from .diagnostics import WeirWarning
         message = panel.survivor_only(g)
         if message:
-            warnings.warn(message, WeirWarning, stacklevel=4)
+            warnings.warn(message, WeirWarning, stacklevel=stacklevel)
         T, R = g.shape[0], len(g.t)
         compares = any(n.op in CS_OPS and n.op != "cs_account" for n in self.ir.walk())  # not just an account sum
         if compares and T and R / T < 2.0:
             warnings.warn(f"W0902: `{self.name}` compares instruments, but its cross-sections hold "
                           f"{R / T:.2f} instruments on average: `cs_*` ops only see instruments "
                           "present at exactly the same timestamp, so put the data on a common clock first",
-                          WeirWarning, stacklevel=4)
+                          WeirWarning, stacklevel=stacklevel)
 
     def _reject_universe(self, cols) -> None:
         """D4: a static universe list is how survivor-only universes get in."""
@@ -859,11 +934,12 @@ class Signal:
         other; their node lines include IR 6's ``lanes 1``, and Rust runs them
         with ``Program::backtest_panel`` and ``PanelStream``. A panel
         strategy's account total is IR 8, a portfolio (design 0015) IR 9 and
-        a broker with two exit slots (design 0016) IR 10; every other program
-        is IR 7."""
+        a broker with two exit slots (design 0016) IR 10, a portfolio on a tick
+        grid IR 11; every other program is IR 7."""
         self._check_saveable()
         from . import __version__
-        version = (TWO_EXITS_IR_VERSION if self.ir.two_exits else PORTFOLIO_IR_VERSION if self.ir.portfolio
+        version = (TICKED_PORTFOLIO_IR_VERSION if self.ir.ticked_portfolio
+                   else TWO_EXITS_IR_VERSION if self.ir.two_exits else PORTFOLIO_IR_VERSION if self.ir.portfolio
                    else ACCOUNT_IR_VERSION if self.ir.account else SAVED_IR_VERSION)
         lines = [f"weir-ir {version}", f"writer weir-signals {__version__}",
                  f"signal {'_'.join(self.name.split()) or 'signal'}"]

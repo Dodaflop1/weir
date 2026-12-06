@@ -508,8 +508,8 @@ class Strategy(Signal):
         kind = panel.kind(data, cols)
         if kind is not None:
             return self._backtest_strategy_panel(kind, data, cols, engine)
-        arrays, index = self._columns(data, cols)
-        bars = self._shape(self._program(_engine(engine, self.ir)).batch(arrays), index, native=False)
+        layout = self._prepare_single(data, cols)
+        bars = self._shape(self._run(layout, _engine(engine, self.ir)), layout.index, native=False)
         return Result(bars, self)
 
     def _columns(self, data, cols):

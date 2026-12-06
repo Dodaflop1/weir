@@ -194,6 +194,87 @@ class LongEqualsDense(unittest.TestCase):
         self.assertEqual(len(set(zip(t.tolist(), lane.tolist()))), len(df))
 
 
+# --- every presence (LUC-71) ------------------------------------------------------
+PRESENCES = (1.0, 0.92, 0.50, 0.15)
+
+
+def presence_frame(presence: float, N: int = 12, T: int = 80, seed: int = 0, gap=None) -> pd.DataFrame:
+    """A daily OHLC long frame holding about ``presence`` of the T x N cells, timestamp-major: each
+    instrument listed over one span, 1% of its bars missing below 100%. ``gap`` = (instrument, rows):
+    that instrument is also absent on those rows (a stretch in the middle of its history)."""
+    rng = np.random.default_rng(seed)
+    days = pd.bdate_range("2020-01-02", periods=T, tz="UTC")
+    span = min(T, int(round(presence * T)))
+    present = np.zeros((T, N), dtype=bool)
+    for j in range(N):
+        start = int(rng.integers(0, T - span + 1))
+        present[start:start + span, j] = True
+        if presence < 1.0:
+            present[:, j] &= rng.random(T) >= 0.01
+    if gap is not None:
+        present[gap[1], gap[0]] = False
+    t, i = np.nonzero(present)  # row-major: timestamp-major
+    close = np.round(100.0 * np.exp(np.cumsum(rng.normal(0, 0.01, (T, N)), axis=0))[t, i], 2)
+    open_ = np.round(close * np.exp(rng.normal(0, 0.002, len(t))), 2)
+    names = np.array([f"S{j:02d}" for j in range(N)], dtype=object)
+    index = pd.MultiIndex.from_arrays([days[t], names[i]], names=["date", "symbol"])
+    return pd.DataFrame({"open": open_, "high": np.maximum(open_, close) + 0.05,
+                         "low": np.minimum(open_, close) - 0.05, "close": close}, index=index)
+
+
+def presence_programs():
+    """A plain signal (stateful kernels of several kinds), a cs_* signal, a strategy with sleeves and a portfolio."""
+    from weir import (Orders, Price, Ratio, Time, Weights, cs_rank, cs_sum, cs_zscore, cumsum, ema, lag,
+                      percent_of_equity, portfolio, rolling_mean, rolling_std, signal, strategy, weekday, where)
+
+    @signal
+    def plain(close: Price) -> Ratio:
+        return (ema(close, 5) - rolling_mean(close, 10)) / rolling_std(close, 7) + cumsum(close / lag(close, 1) - 1.0)
+
+    @signal
+    def xs_sig(close: Price) -> Ratio:
+        return cs_zscore(close / lag(close, 5) - 1.0)
+
+    @strategy(size=percent_of_equity(10), capital=120_000.0, sleeves=12)
+    def trend(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        a = rolling_mean(high - low, 5)
+        return Orders(entry=where(close > ema(close, 10) + a, 1.0, where(close < ema(close, 10) - a, -1.0, 0.0)),
+                      exit=abs(close - ema(close, 5)) < 0.1 * a, when_in_position="ignore")
+
+    @portfolio(capital=1_000_000.0)
+    def top(t: Time, open: Price, close: Price) -> Weights:
+        pick = where(cs_rank(close / lag(close, 5) - 1.0, pct=True) > 0.7, 1.0, 0.0)
+        return Weights(pick / cs_sum(pick), rebalance=weekday(t, "UTC") == 0)
+
+    return [plain, xs_sig, trend, top]
+
+
+class LongEqualsDenseAtEveryPresence(unittest.TestCase):
+    """LUC-71: dense == long, bit for bit, on both engines, at 100%, 92%, 50% and 15% presence, and
+    with an instrument absent for a stretch in the middle of its history."""
+
+    def test_every_presence(self):
+        for presence in PRESENCES:
+            df = presence_frame(presence)
+            share = len(df) / (12 * 80)
+            self.assertLess(abs(share - presence), 0.05, f"{presence:.0%}: {share:.1%}")
+            cases = [(f"{p.name}@{presence:.0%}", p, df) for p in presence_programs()]
+            self.assertEqual(layout_mismatches(cases), [])
+
+    def test_an_instrument_absent_mid_history(self):
+        df = presence_frame(1.0, gap=(3, slice(30, 45)))
+        self.assertFalse(any(s == "S03" for s in df.loc[df.index.levels[0][30]:df.index.levels[0][44]]
+                             .index.get_level_values(1)))
+        cases = [(p.name, p, df) for p in presence_programs()]
+        self.assertEqual(layout_mismatches(cases), [])
+        # and a signal without cs_* ops gives S03 exactly what it gives on S03's own rows
+        plain = presence_programs()[0]
+        for engine in ENGINES:
+            got = quiet(plain.backtest, df, engine=engine).xs("S03", level=1)
+            alone = quiet(plain.backtest, df.xs("S03", level=1), engine=engine)
+            self.assertTrue(bits_equal(got.to_numpy(), np.asarray(alone, dtype=float)), engine)
+
+
 @unittest.skipUnless(HAS_RUST, "Rust engine not built")
 class RustEqualsPython(unittest.TestCase):
     def test_on_the_long_path(self):

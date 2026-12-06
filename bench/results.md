@@ -254,3 +254,144 @@ Machine: Linux 6.18.44-fc-v1252, Intel(R) Xeon(R) Processor @ 2.30GHz (4 logical
 | 500 × 2,520 | 1,080,755 | 81.2 ms | 45.2 ms | 1,415 ms | 92.7 ms | 1.1× faster | 2.1× faster | 17.4× faster | 29 µs | 2,425 ms |
 
 <!-- end generated -->
+
+## Parameter sweeps (design 0017, phase 2)
+
+`weir.sweep`, on LUC-57's long panel layout, at the sizes of [design 0017 §5.2](../docs/design/0017-parameter-sweeps.md#52-time-and-memory-at-realistic-sizes), on synthetic random walks shaped like its rows: UT Bot (the TradingView case study's ATR trailing stop, a `scan`; reversing, 0.04% commission, 100% of equity) over a random search of its key value (0.5 to 4.0) and ATR period (5 to 30). Rust engine, a 4-vCPU cloud VM, 4 worker processes (forked). One process per row, so each row's peak memory is its own.
+
+```bash
+python bench/sweep_bench.py                      # all three rows (about 18 minutes)
+python bench/sweep_bench.py intraday             # or one row: intraday, daily5000, daily20000
+```
+
+| Sweep | Data | Time, 4 workers | Per setting | Parent's peak: sweep / with `report()` | Largest worker | `report()` |
+|---|---|---:|---:|---:|---:|---:|
+| 2,000 settings × 1 instrument × 4 years of 15-minute bars | 140,256 bars | **11.9 s** | 6.0 ms | **193 MB** / 282 MB | 110 MB | 0.7 s |
+| 5,000 settings × 200 instruments × 10 years daily, sleeves | 484,375 rows (2,610 dates; some instruments list late or delist early) | **257 s** (4.3 min) | 51.5 ms | **359 MB** / 584 MB | 325 MB | 2.2 s |
+| 20,000 settings, the same panel | the same | **1,042 s** (17.4 min) | 52.1 ms | **1,046 MB** / 1,967 MB | 332 MB | 6.3 s |
+
+- **Time:** the first row matches the design's 11 s. The daily panel is about 20% over the design's 3.5 and 14 minutes: its time is the engine's, about 165 ms of a setting's 205 ms of CPU on one worker, and the long entry point (LUC-57) costs this 92%-present panel more than the dense one did (213 s and 834 s on the dense layout).
+- **Memory** never holds settings × bars. The parent holds the data, the returns (22, 100 and 398 MB: periods × settings float64) and the trades closed per period. Each worker holds the laid-out data and one setting's outputs. Forked workers share the parent's pages copy-on-write, so the machine's peak is below the parent's plus four workers'. `report()` adds about two copies of the returns matrix: the phase-1 statistics copy it to read NaN as zero and to drop duplicate columns.
+- **The baseline** ("after loading the data") is Python, pandas, Weir and the data: 86 MB and 140 MB.
+- §5.2's last row, 100 settings × 208 coins × 15-minute bars (case study 3b's shape), is the design's phase 5: the long layout is in, the output selection on it is not. It isn't run here.
+
+## Panel layouts: dense against long (LUC-71)
+
+Since LUC-57 every panel backtest runs on the long layout (`batch_panel_long`: the present cells
+only). The dense layout (`batch_panel`: a timestamps × instruments grid) still exists in both
+engines, and the two give the same bits. This table times both on the same panels, at four
+presences, stage by stage:
+
+```bash
+python bench/panel_layout_bench.py           # rewrites the table below
+python bench/panel_layout_bench.py --quick   # smaller panels, prints only
+```
+
+**Layout (Python)** covers the long table, the grid, the input arrays and the layout itself (dense:
+`lay_out` per input). **FFI copies** covers the argument conversions in `RustProgram.batch_panel*`.
+**Engine call** is the C call. **Back to long rows** is dense's `gather`. **Result** builds the
+returned frames. The panels are daily: N instruments, each listed over one span, with 1% of bars
+missing.
+
+What the profile showed before the fix:
+
+- **Python side: long is cheaper.** It skips `lay_out` and `gather`. On a strategy or a portfolio,
+  which have many outputs, that saves 60 to 130 ms.
+- **FFI:** `batch_panel_long` copied the `t` and `lane` indices from `intp` to `uintp` on every
+  call. It now passes a view (about 2 ms per 1.2 M cells).
+- **Engine call: long was slower at high presence.** This is the regression LUC-68 measured. An
+  instrumented build split the call (500 × 2,520 at 92%, ms, dense / long):
+
+  | Program | Layout | Gather inputs | Node loop | Scatter outputs |
+  |---|---:|---:|---:|---:|
+  | plain signal | 1.3 / 7.3 | 2.9 / 5.5 | 14.8 / 17.4 | 1.8 / 5.3 |
+  | portfolio | 1.5 / 9.5 | 23 / 37 | 465 / 410 | 95 / 189 |
+
+  The node loop is the same code in both (`execute`), within noise. The extra time was in
+  `Layout::long` and in the transposition around the loop. `run_long` walked the cells lane after
+  lane (`cell`, step → cell), so it read the timestamp-major inputs and wrote the timestamp-major
+  outputs with a stride of about N cells. Nearly every access missed the cache. The dense path does
+  the same transposition in numpy, in timestamp order.
+
+**The fix (`engine/src/panel.rs`):** `Layout::long` returns each cell's step (`pos`, cell → step)
+instead of `cell`. `run_long` gathers the inputs (`compact[pos[i]] = input[i]`) and scatters the
+outputs (`out[i] = column[pos[i]]`) in cell order, so the timestamp-major side is read and written
+sequentially. The memory is unchanged, since `pos` is the same size as `cell`. The node loop is
+untouched, so the bits are unchanged.
+
+Long / dense on the Rust engine, 500 × 2,520, before (`main`) and after the fix. Both runs use
+this script, with dense and long alternating and the median of 15 pairs' ratios:
+
+| Present | Plain signal | `cs_*` signal | Strategy | Portfolio |
+|---:|---:|---:|---:|---:|
+| 100% | 0.97 → 0.93 | 1.09 → 1.00 | 0.92 → 0.94 | 0.90 → 0.87 |
+| 92% | 1.16 → 0.98 | 1.15 → 1.02 | 0.99 → 0.96 | 1.00 → 0.90 |
+| 50% | 0.99 → 0.86 | 0.96 → 0.90 | 0.89 → 0.91 | 0.83 → 0.81 |
+| 15% | 0.66 → 0.72 | 0.75 → 0.81 | 0.91 → 0.91 | 0.71 → 0.73 |
+
+A separate check with 31 alternating pairs gave long / dense at 92% of 1.20 → 0.99 (plain signal)
+and 1.15 → 1.02 (`cs_*`), and at 100% of 1.10 → 1.01 and 0.98 → 0.94. Noise on this machine is
+about ±15% for one run, less for a median of pairs. The engine call alone is still a few ms slower
+on long for one-output signals at high presence; long saves that much in Python (`lay_out` and
+`gather`).
+
+Memory on the sparse panel of `bench/panel_memory.py` (50,000 × 200, 15% present) is unchanged by
+the fix. The engine's working memory is the same before and after (57, 68, 308 and 411 MB for the
+four programs), and the peak RSS is within ±12 MB, which is allocator noise.
+
+**Why not a dense fallback above a presence threshold:** before the fix, a threshold would have
+helped only signals with few outputs. Strategies and portfolios were already as fast or faster on
+long at every presence, because dense pays `lay_out` and `gather` in Python. Dense also costs memory
+in proportion to timestamps × instruments for every output. After the fix, there is nothing for a
+threshold to win.
+
+**Tests:** dense == long, bit for bit, at 100%, 92%, 50% and 15% presence and with an instrument
+absent for a stretch in the middle of its history. In Rust this covers `cs` programs, programs with
+every stateful kernel kind, the panel strategy and portfolios, and the gap case is also checked
+against each lane run alone and with absent lanes stepped on NaN. In Python
+(`tests/test_sparse_panels.py`) it covers the four programs above on both engines. A planted bug,
+`LongScatterNextStep` (cell i scattered from step `pos[i] + 1`), is caught by every one of these
+checks.
+
+<!-- generated by bench/panel_layout_bench.py: everything between these markers is rewritten -->
+
+Machine: Linux 6.18.44-fc-v1252, Intel(R) Xeon(R) Processor @ 2.30GHz (4 logical CPUs), Python 3.13.18, numpy 2.5.3, pandas 3.0.5, weir 0.4.0 (rustc 1.97.0).
+
+Milliseconds, medians of runs alternating dense and long; long / dense is the median of the pairs' ratios. Each stage cell is dense / long.
+
+| Engine | Panel | Present | Program | Dense | Long | Long / dense | Layout (Python) | FFI copies | Engine call | Back to long rows | Result |
+|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| rust | 500 × 2,520 | 100% | signal | 73.3 | 67.9 | 0.93 | 26.5 / 21.6 | 2.2 / 0.1 | 40.0 / 44.5 | 3.1 / 0.0 | 1.3 / 1.6 |
+| rust | 500 × 2,520 | 100% | cs_signal | 90.0 | 91.7 | 1.00 | 26.6 / 21.4 | 2.1 / 0.1 | 55.0 / 68.4 | 3.3 / 0.0 | 3.0 / 1.6 |
+| rust | 500 × 2,520 | 100% | strategy | 1,036 | 966 | 0.94 | 62.9 / 28.7 | 2.4 / 0.2 | 310 / 339 | 78.6 / 0.0 | 583 / 598 |
+| rust | 500 × 2,520 | 100% | portfolio | 1,213 | 1,052 | 0.87 | 114 / 76.6 | 2.7 / 0.2 | 671 / 689 | 133 / 0.0 | 292 / 284 |
+| rust | 500 × 2,520 | 92% | signal | 57.8 | 56.0 | 0.98 | 27.2 / 20.5 | 1.9 / 0.1 | 24.1 / 33.9 | 3.1 / 0.0 | 1.0 / 1.5 |
+| rust | 500 × 2,520 | 92% | cs_signal | 62.5 | 64.3 | 1.02 | 23.7 / 18.2 | 1.7 / 0.1 | 33.8 / 44.8 | 2.5 / 0.0 | 0.9 / 1.1 |
+| rust | 500 × 2,520 | 92% | strategy | 988 | 927 | 0.96 | 57.0 / 23.8 | 1.9 / 0.2 | 257 / 313 | 74.5 / 0.0 | 598 / 599 |
+| rust | 500 × 2,520 | 92% | portfolio | 1,115 | 998 | 0.90 | 95.0 / 69.9 | 2.0 / 0.2 | 623 / 664 | 127 / 0.0 | 259 / 264 |
+| rust | 500 × 2,520 | 50% | signal | 22.4 | 19.1 | 0.86 | 9.9 / 8.0 | 1.1 / 0.1 | 9.7 / 10.6 | 1.2 / 0.0 | 0.4 / 0.5 |
+| rust | 500 × 2,520 | 50% | cs_signal | 33.3 | 29.1 | 0.90 | 10.5 / 9.0 | 1.2 / 0.1 | 19.4 / 19.8 | 1.6 / 0.0 | 0.5 / 0.5 |
+| rust | 500 × 2,520 | 50% | strategy | 706 | 670 | 0.91 | 35.8 / 13.3 | 1.4 / 0.2 | 160 / 167 | 59.4 / 0.0 | 458 / 487 |
+| rust | 500 × 2,520 | 50% | portfolio | 623 | 511 | 0.81 | 58.0 / 33.9 | 1.6 / 0.2 | 339 / 348 | 88.1 / 0.0 | 133 / 136 |
+| rust | 500 × 2,520 | 15% | signal | 9.0 | 6.1 | 0.72 | 4.1 / 2.8 | 0.4 / 0.0 | 3.8 / 3.0 | 0.3 / 0.0 | 0.2 / 0.2 |
+| rust | 500 × 2,520 | 15% | cs_signal | 13.9 | 11.3 | 0.81 | 4.1 / 2.8 | 0.4 / 0.0 | 8.9 / 8.2 | 0.4 / 0.0 | 0.2 / 0.2 |
+| rust | 500 × 2,520 | 15% | strategy | 476 | 439 | 0.91 | 16.8 / 5.5 | 0.9 / 0.2 | 79.1 / 55.8 | 7.7 / 0.0 | 373 / 377 |
+| rust | 500 × 2,520 | 15% | portfolio | 223 | 163 | 0.73 | 20.8 / 10.7 | 0.7 / 0.2 | 150 / 110 | 10.8 / 0.0 | 41.1 / 41.3 |
+| python | 50 × 250 | 100% | signal | 11.8 | 11.4 | 0.98 | 0.7 / 0.7 | 0.0 / 0.0 | 10.9 / 10.6 | 0.1 / 0.0 | 0.1 / 0.1 |
+| python | 50 × 250 | 100% | cs_signal | 13.0 | 13.1 | 1.03 | 0.7 / 0.7 | 0.0 / 0.0 | 12.1 / 12.3 | 0.1 / 0.0 | 0.1 / 0.1 |
+| python | 50 × 250 | 100% | strategy | 101 | 100 | 0.99 | 1.3 / 1.1 | 0.0 / 0.0 | 64.7 / 64.8 | 0.3 / 0.0 | 34.6 / 33.9 |
+| python | 50 × 250 | 100% | portfolio | 71.0 | 70.6 | 0.99 | 2.0 / 1.8 | 0.0 / 0.0 | 63.2 / 63.7 | 0.5 / 0.0 | 5.4 / 5.1 |
+| python | 50 × 250 | 92% | signal | 11.1 | 11.1 | 1.00 | 0.7 / 0.7 | 0.0 / 0.0 | 10.2 / 10.3 | 0.1 / 0.0 | 0.1 / 0.1 |
+| python | 50 × 250 | 92% | cs_signal | 12.3 | 12.8 | 1.03 | 0.7 / 0.6 | 0.0 / 0.0 | 11.5 / 12.1 | 0.1 / 0.0 | 0.1 / 0.1 |
+| python | 50 × 250 | 92% | strategy | 98.8 | 97.6 | 0.98 | 1.2 / 1.1 | 0.0 / 0.0 | 60.9 / 61.0 | 0.3 / 0.0 | 36.3 / 35.5 |
+| python | 50 × 250 | 92% | portfolio | 68.0 | 67.8 | 1.00 | 1.8 / 1.8 | 0.0 / 0.0 | 59.7 / 60.4 | 0.4 / 0.0 | 5.9 / 5.5 |
+| python | 50 × 250 | 50% | signal | 5.9 | 5.8 | 0.97 | 0.7 / 0.6 | 0.0 / 0.0 | 5.1 / 5.1 | 0.0 / 0.0 | 0.1 / 0.1 |
+| python | 50 × 250 | 50% | cs_signal | 7.2 | 7.3 | 1.02 | 0.7 / 0.6 | 0.0 / 0.0 | 6.5 / 6.6 | 0.0 / 0.0 | 0.1 / 0.1 |
+| python | 50 × 250 | 50% | strategy | 69.5 | 69.1 | 1.00 | 1.1 / 0.9 | 0.0 / 0.0 | 34.3 / 34.4 | 0.2 / 0.0 | 33.8 / 33.5 |
+| python | 50 × 250 | 50% | portfolio | 38.2 | 37.8 | 0.99 | 1.4 / 1.4 | 0.0 / 0.0 | 32.3 / 32.3 | 0.3 / 0.0 | 4.2 / 4.1 |
+| python | 50 × 250 | 15% | signal | 2.2 | 2.2 | 0.97 | 0.5 / 0.5 | 0.0 / 0.0 | 1.7 / 1.6 | 0.0 / 0.0 | 0.1 / 0.1 |
+| python | 50 × 250 | 15% | cs_signal | 3.2 | 3.0 | 0.93 | 0.5 / 0.5 | 0.0 / 0.0 | 2.6 / 2.4 | 0.0 / 0.0 | 0.1 / 0.1 |
+| python | 50 × 250 | 15% | strategy | 45.1 | 44.3 | 0.98 | 0.9 / 0.8 | 0.0 / 0.0 | 13.0 / 12.7 | 0.1 / 0.0 | 31.2 / 30.8 |
+| python | 50 × 250 | 15% | portfolio | 17.6 | 16.9 | 0.95 | 1.3 / 1.1 | 0.0 / 0.0 | 14.2 / 13.7 | 0.1 / 0.0 | 2.0 / 2.0 |
+
+<!-- end generated -->

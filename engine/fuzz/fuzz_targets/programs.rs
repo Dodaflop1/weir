@@ -10,10 +10,10 @@ macro_rules! golden {
     };
 }
 
-const TEXTS: [&str; 16] = golden![
+const TEXTS: [&str; 18] = golden![
     "v1_windows", "v2_scan", "v3_time_windows", "v4_conditions", "v5_fixed_point", "v6_panel", "v7_fixed_point",
     "v7_mean_rev", "v7_scan", "v7_strategy", "v7_panel_cs", "v7_panel_ticked", "v8_panel_strategy", "v9_portfolio",
-    "v10_reverse_on_close", "v10_panel_reverse",
+    "v10_reverse_on_close", "v10_panel_reverse", "v9_portfolio_lots", "v11_portfolio_ticks",
 ];
 
 pub fn programs() -> &'static [Program] {

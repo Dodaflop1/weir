@@ -105,6 +105,12 @@ pub(crate) enum Bug {
     PortfolioNotSaved,
     /// The portfolio sizes its orders against the units after this row's open fills, counted again.
     OrdersFromPostFillPositions,
+    /// Lots are rounded to the nearest instead of toward zero (design 0015, D8).
+    LotsNearest,
+    /// A buy scaled for a cash shortfall isn't checked against the minimum notional again.
+    ScaledBuyNotChecked,
+    /// A scaled buy's order is rounded to the lot instead of the position it leaves.
+    ScaledOrderRounded,
     // the broker's two exit slots (design 0016, §6)
     /// A bar's second exit is written over slot 1 (the overwrite before 0016).
     SecondExitOverSlot1,
@@ -115,6 +121,8 @@ pub(crate) enum Bug {
     // the long panel layout (LUC-57)
     /// A long panel's row-to-lane map is off by one: cell i is put in the lane of cell i - 1.
     LongLaneOffByOne,
+    /// A long panel's outputs are scattered back from the next step: cell i gets step `pos[i] + 1` (LUC-71).
+    LongScatterNextStep,
     /// A `cs` node of the batch schedule reads each lane's previous row (another timestamp) instead of this one.
     CsReadsOtherRow,
 }
