@@ -76,10 +76,10 @@ That gives 81 months (2020-02 to 2026-10) and **208 distinct coins that were eve
 - **Buy-and-hold BTC** on the same 15-minute grid.
 - **Comparisons** with case study 3's daily results, and with the audit's BTC-only 15-minute results, which are re-run here with the audit's own code on this panel's BTC bars.
 
-**One panel.** Each strategy runs as a single 208-coin panel backtest. The grid is 239,464 timestamps × 208 coins, but only 15% of its cells hold a bar, and Weir runs a panel on its bars alone ([design 0004, §12](../../docs/design/0004-cross-sectional.md#12-sparse-panels-as-built-luc-57)), so one backtest of ATR Trend peaks at {PEAK} instead of 12.7 GB.
+**One panel.** Each strategy runs as a single 208-coin panel backtest. The grid is 239,464 timestamps × 208 coins, but only 15% of its cells hold a bar, and Weir runs a panel on its bars alone ([design 0004, §12](../../docs/design/0004-cross-sectional.md#12-sparse-panels-as-built-luc-57)), so one backtest of ATR Trend peaks at 3.7 GB for the whole process (the backtest itself adds 3.0 GB) instead of 12.7 GB, and takes about 8 s.
 
 - Before that change, [study.py](study.py) ran each strategy in 4 groups of 52 coins and rebuilt the account from them (each group with `sleeves=208`, the whole panel's delisting flags, and the account as the sum of the groups' accounts minus 3 × capital).
-- The tests keep that grouped run as a check: one panel run equals it on every bar exactly, and on the account to 1e-12. {CHECK}
+- The tests keep that grouped run as a check: one panel run equals it on every bar exactly, and on the account to 1e-12. On this study's data, both strategies' one-panel runs gave every sleeve's bars bit for bit and the same trades (16,555 and 296,336) as the 4-group runs, and the account to within 1.1e-15.
 
 ## Results
 
@@ -172,13 +172,13 @@ The faster clock makes both strategies worse, on fewer but much more liquid coin
 ## Weir checks
 
 - **The panel's plumbing:** each strategy's BTC sleeve equals the strategy run alone on BTC's 15-minute bars with `capital / n` = $10,000, bit for bit. This holds at both costs. BTC is a member every month, so every bar counts.
-- **The two engines:** every run used `engine="auto"` (Rust), about 20 s per 7.5M-row backtest over the 4 groups in the recorded run, and about 11 s with Weir's faster trade tables (#73), which leave the results unchanged. The UT Bot panel also ran on `engine="python"` over all 4 groups, in 164 s. **Every broker and account column of all 7,527,026 rows matched bit for bit.**
+- **The two engines:** every run used `engine="auto"` (Rust), about 6–8 s per 7.5M-row backtest as one panel. The UT Bot panel also ran on `engine="python"`. **Every broker and account column of all 7,527,026 rows matched bit for bit.**
 - **No lookahead:** every strategy compiled. Membership is an input column known at the month's first bar.
 - **No runtime warnings** from Weir on any run.
 
-**A problem found in Weir** (described, not fixed: other work is changing the engines):
+**A problem found in Weir, since fixed:**
 
-- **The dense panel grid.** Weir lays a panel out as (outputs × instruments × timestamps) float64 arrays. A 208-coin 15-minute panel is 239,464 timestamps × 208 instruments, of which 15% hold a bar, and one backtest needed about 12.7 GB. Splitting into groups of coins works, but a sparse or per-instrument layout would let a panel this size run in one piece. Sparse panels are tracked as LUC-57.
+- **The dense panel grid.** Weir laid a panel out as (outputs × instruments × timestamps) float64 arrays. A 208-coin 15-minute panel is 239,464 timestamps × 208 instruments, of which 15% hold a bar, and one backtest needed about 12.7 GB, so the study first ran in groups of coins. LUC-57 made panel backtests run on the bars alone: one backtest now peaks at 3.7 GB, and the study runs each strategy as one panel.
 
 **Small fixes made with this study**, all in the case-study code, not Weir:
 
@@ -197,7 +197,7 @@ The faster clock makes both strategies worse, on fewer but much more liquid coin
 
 ## Reproduce
 
-Needs about 16 GB of memory (one 52-coin group at a time, plus the panel).
+Needs about 8 GB of memory (one panel backtest peaks at 3.7 GB; the random-entry control runs two at a time).
 
 ```bash
 pip install numpy pandas
@@ -214,7 +214,7 @@ The tests run on synthetic data and need no download (`python -m pytest tests/te
 - warm-up, tails and merged episodes are cut correctly, and the `member` and `seg_exit` flags land on the right bars
 - entries happen only in member months, a coin that is never a member never trades, and no position is held across a gap
 - the BTC sleeve equals BTC run alone, bit for bit, and the Python and Rust engines agree bit for bit
-- a run in groups of coins equals one panel run, with a delisting coin in it
+- one panel run equals the same panel run in groups of coins (how the study ran before LUC-57), with a delisting coin in it
 - the random-entry control enters only in member months, and gives the same result with one or two worker processes
 
 ## Licence
