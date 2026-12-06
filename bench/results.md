@@ -254,3 +254,72 @@ Machine: Linux 6.18.44-fc-v1252, Intel(R) Xeon(R) Processor @ 2.30GHz (4 logical
 | 500 × 2,520 | 1,080,755 | 81.2 ms | 45.2 ms | 1,415 ms | 92.7 ms | 1.1× faster | 2.1× faster | 17.4× faster | 29 µs | 2,425 ms |
 
 <!-- end generated -->
+
+## Long panels: the batch schedule in tiles
+
+LUC-57 moved panel backtests from the dense timestamps × instruments grid (`batch_panel`) to the long
+layout of present cells (`batch_panel_long`). On a sparse panel that saves memory and time; on a nearly
+dense one the long entry point was measurably slower, and parameter sweeps on such a panel spent most of
+their time in it (LUC-68: 834 s for 20,000 settings on the dense layout, 1,042 s on the long one). The
+long batch schedule now runs in *tiles* of about 32,768 cells, and it is faster than the dense grid ever
+was on that panel. Outputs are unchanged bit for bit.
+
+```bash
+python scripts/build_engine.py
+python bench/panel_long_bench.py                 # this build
+python bench/panel_long_bench.py --lib OLD.so    # and another build of the engine library, interleaved
+```
+
+The panel and the strategy are `bench/sweep_bench.py`'s daily row: 200 instruments × 2,610 business
+days, 484,375 present cells (92.8% of the grid), UT Bot with one sleeve per instrument (5 inputs, 20
+outputs), Rust engine. The script runs one backtest, records the arrays it hands the engine, and then
+times the engine calls alone on them, 30 rounds, every build and entry point interleaved in one process
+(this VM's timings drift by ±10% from one process to the next, more than the differences between
+some of the variants tried). Every call's outputs are checked bit for bit against the first's.
+
+| Engine call | Before (the LUC-57 merge) | After |
+|---|---:|---:|
+| `batch_panel_long` (the long layout; what backtests call) | 159.3 ms (min 154.0) | **94.5 ms** (min 84.7) |
+| `batch_panel` (the dense grid, for comparison) | 139.3 ms (min 131.3) | 140.8 ms (min 128.9) |
+
+Medians of 30 rounds, one core of the 4-vCPU cloud VM. End to end, on the sweep (`bench/sweep_bench.py
+daily5000 --settings 2000`, 4 workers, the same VM, the sweep's branch with each engine build):
+
+| Sweep, 2,000 settings | Time, 4 workers | Per setting | Largest worker |
+|---|---:|---:|---:|
+| Before | 104.5 s | 52.2 ms | 325 MB |
+| After | **59.4 s** | **29.7 ms** | 224 MB |
+
+At 29.7 ms per setting, the 20,000-setting row would take about 600 s (projected, not run), against
+834 s on the dense layout and 1,042 s on the long one before.
+
+**Where the time went.** Timed inside the engine, the two entry points spent the same ~95 ms running
+the nodes: both ran every node over every lane's present rows, gathered lane after lane into one column
+per node. The difference was moving data between layouts. The long layout's cells are timestamp-major,
+the nodes' columns lane-major, so the input gather (5 columns) and the output scatter (20 columns)
+were transposes that took a cache miss per value: about 19 ms for the layout and the gather and 47 ms
+for the scatter, against 12 ms and 32 ms for the dense grid's lane-major copies (which `panel.lay_out`
+had already transposed in Python).
+Two cheaper fixes did not help in a real call: walking the cells in their own order (sequential on the
+long side; the lane side is then 200 streams that each advance one value per row) cuts the scatter by a
+third to a half on a warm buffer but not on the freshly allocated output a call writes, where each page fault evicts
+the 200 streams; and blocking the transpose by rows changed nothing measurable.
+
+**What changed** (`engine/src/panel.rs`). The long schedule cuts the grid rows into tiles of about
+32,768 cells (cut between rows, so memory still follows the cells, not the grid) and runs every node
+over a tile before the next tile, lane after lane within it, as the single-instrument schedule runs in
+blocks of rows. Because the cells are timestamp-major, a tile's cells are one contiguous range of the
+long columns, and its lane-after-lane steps a permutation of that range: the gather and the scatter are
+transposes within a few hundred kilobytes, and the scatter writes each output straight into the
+caller's array. Every node's columns are a tile long, so they stay in cache from one node to the next,
+and the engine's buffers are a tile long instead of the whole panel. Kernel state carries from one
+tile to the next exactly as from one row to the next: per-lane kernels as before, a `cs_account`'s
+last value of each lane and a portfolio's state now held across tiles. 16,384 to 65,536 cells per tile
+ran within noise of each other; 131,072 was about 25% slower. With many instruments a tile also holds about
+64 steps of each, so that a node's work on a lane outweighs the call. The dense entry point runs as one
+tile, as before. The tests run the long layout against the dense grid at tile sizes from 1 cell (a
+tile per row) to 61, portfolios and planted bugs included.
+
+`backtest_panel_long` also checks timestamp inputs in one pass in the cells' order, each lane against
+its own last value; the lane-by-lane pass that names the error, as `backtest_panel` would, runs only
+when that finds one. (This panel's program has no timestamp input, so it plays no part above.)

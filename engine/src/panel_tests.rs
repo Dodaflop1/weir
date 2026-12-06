@@ -831,6 +831,31 @@ fn the_long_layout_equals_the_dense_grid() {
     assert_eq!(long_layout_mismatch(0..40), None);
 }
 
+/// `check` with long panels run in tiles of `cells` cells on this thread.
+pub(crate) fn in_tiles_of<T>(cells: usize, check: impl FnOnce() -> T) -> T {
+    crate::panel::set_tile_cells(Some(cells));
+    let result = check();
+    crate::panel::set_tile_cells(None);
+    result
+}
+
+#[test]
+fn the_long_layout_equals_the_dense_grid_in_tiles_of_any_size() {
+    // the test panels fit in one tile of the default size: these cut them at
+    // every row (1 cell), every few rows, and at sizes that fall mid-row
+    for cells in [1, 2, 3, 7, 16, 61] {
+        assert_eq!(in_tiles_of(cells, || long_layout_mismatch(0..8)), None, "tiles of {cells} cells");
+    }
+}
+
+#[test]
+fn planted_long_layout_bugs_are_caught_in_small_tiles() {
+    for bug in [Bug::LongLaneOffByOne, Bug::AbsentStepsNan, Bug::CsReadsOtherRow] {
+        in_tiles_of(3, || assert_caught(bug, check_goldens));
+    }
+    in_tiles_of(3, || assert_caught(Bug::LongLaneOffByOne, || long_layout_mismatch(0..10)));
+}
+
 #[test]
 fn backtest_panel_long_checks_its_cells() {
     let p = cs_programs().pop().unwrap(); // two inputs, two outputs

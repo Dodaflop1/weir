@@ -511,8 +511,21 @@ impl Program {
             previous = r;
         }
         drop(seen);
-        // timestamps lane by lane, in row order: the same checks, in the same order, as `backtest_panel`
-        if !self.inner.time_inputs.is_empty() {
+        // timestamps: one pass in the cells' own order, each lane against its own last value (a lane's
+        // cells come in row order). Only if that finds a bad value does the lane-by-lane pass below run,
+        // to report the error `backtest_panel` reports: the same checks, in the same order.
+        let mut last = vec![f64::NEG_INFINITY; lanes];
+        let bad = self.inner.time_inputs.iter().any(|&input| {
+            last.fill(f64::NEG_INFINITY);
+            inputs[input].iter().zip(lane).any(|(&got, &l)| {
+                // NaN fails `got >= last` too
+                let ok = got >= last[l];
+                last[l] = got;
+                !ok
+            })
+        });
+        drop(last);
+        if bad {
             let mut first = vec![0usize; lanes + 1];
             for &l in lane {
                 first[l + 1] += 1;

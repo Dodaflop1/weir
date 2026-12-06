@@ -206,6 +206,16 @@ fn the_long_layout_equals_the_dense_grid_on_portfolios() {
 }
 
 #[test]
+fn the_long_layout_equals_the_dense_grid_on_portfolios_in_small_tiles() {
+    for cells in [1, 3, 16] {
+        for (seed, p, _, _, d) in cases(0..12) {
+            let m = crate::panel_tests::in_tiles_of(cells, || crate::panel_tests::long_mismatch(&p, &d, seed));
+            assert_eq!(m, None, "tiles of {cells} cells");
+        }
+    }
+}
+
+#[test]
 fn portfolio_backtest_equals_live() {
     assert_eq!(schedules_mismatch(0..120), None);
 }
