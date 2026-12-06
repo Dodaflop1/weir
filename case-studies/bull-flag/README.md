@@ -232,7 +232,7 @@ What the shadow run is not: it replays each day after the close, with the bars Y
 **The first run, Friday 4 December 2026** (before `COUNT_FROM`, so it doesn't count). Runs of the same day earlier on 6 December found 35 and 36 eligible 1-minute stock-days with the same trades: Yahoo's bars for a few thin stocks differ slightly from one request to the next.
 
 ```
-BULL FLAG SHADOW RUN, 2026-12-04 (rules fingerprint fd240828cd64887c)
+BULL FLAG SHADOW RUN, 2026-12-04 (rules fingerprint a606687f0e1b771f)
 screener: 7283 listings (7283 reported)
    universe: 6,213 common stocks listed; 510 with a high 5% over the previous close and a range touching $1-$25
    data: screener, 6,213 stocks scanned, 510 candidates fetched [286 s]
@@ -252,7 +252,7 @@ screener: 7283 listings (7283 reported)
 
 - **Variants:** the base pattern (no 9 EMA or doji filter, the target the high of the day before the breakout candle, pre-market included) on **1-minute** and on **5-minute** bars, exactly as in the backtest's headline rows: the $2-$20, 10% gain and 5× relative volume filter, entries from 09:30 to 15:30 at the next candle's open, the stop at the flag's low, $10,000 per stock-day and 100% of it per trade, flat at the stock-day's last bar before 16:00.
 - **Costs:** 1 cent a share per side (`Costs(commission_per_unit=0.01)`). R and P&L are judged after costs; the ledger keeps them before costs too.
-- **Pre-registered fingerprint: `fd240828cd64887c`** (`python shadow.py --fingerprint`; `PINNED_FINGERPRINT` in shadow.py). It is a sha256 over:
+- **Pre-registered fingerprint: `a606687f0e1b771f`** (`python shadow.py --fingerprint`; `PINNED_FINGERPRINT` in shadow.py). It is a sha256 over:
   - the whole of pattern.py, study.py, fetch_data.py and shadow.py (all but the line that pins it), and the source of `weir.research.stats` (the Sharpe and Lo's interval). Comments, trailing spaces and blank lines are dropped, using the positions of tokenize's comment tokens, which no Python version reads differently: it is the same on Python 3.11, 3.12 and 3.13 (checked);
   - every number as the running process holds it: pattern.py's, the filter's, the sleeve, the variants, the cost's numbers (not only its label), the seed, `COUNT_FROM`, `STOP_SESSIONS`, `STOP_SETUPS`, `CONTROL_PCT`, `CONTROL_RUNS`, `HISTORY_DAYS`, `QUICK_GAIN`, `QUICK_PRICE`, `QUICK_MISSING_MAX`, `EMPTY_MAX` and the bootstrap's draws.
   

@@ -225,15 +225,14 @@ class Replay(unittest.TestCase):
 
     def test_fingerprint_covers_every_source_file_but_not_comments(self):
         texts = SH.source_texts()
-        self.assertEqual(set(texts), {"pattern.py", "study.py", "fetch_data.py", "shadow.py", "weir.research.stats"})
+        self.assertTrue({"pattern.py", "study.py", "fetch_data.py", "shadow.py", "weir.research.stats"} <= set(texts))
         fp = SH.fingerprint(texts)
         self.assertEqual(fp, SH.fingerprint())
         self.assertEqual(len(fp), 16)
         for name, text in texts.items():
             commented = {**texts, name: text + "\n# a new comment\n\n   \n"}
             self.assertEqual(SH.fingerprint(commented), fp, name)
-            code = {**texts, name: text.replace("\n", "\n_EXTRA = 1\n", 1) if name != "weir.research.stats"
-                    else text.replace("import math", "import math\n    _extra = 1", 1)}
+            code = {**texts, name: text.replace("\n", "\n_EXTRA = 1\n", 1)}
             self.assertNotEqual(SH.fingerprint(code), fp, name)
         # the pin's own line is left out, so pinning doesn't change what is pinned
         self.assertNotIn(SH.PINNED_FINGERPRINT, texts["shadow.py"])
@@ -244,6 +243,22 @@ class Replay(unittest.TestCase):
         finally:
             SH.COST = old
         self.assertEqual(SH.fingerprint(), fp)
+
+    def test_every_research_function_the_statistics_call_is_hashed(self):
+        """stats delegates to _stats (since #95): a function it reaches but the fingerprint misses would let the
+        Sharpe or Lo's bound change under the same fingerprint."""
+        import ast
+        import textwrap
+        from weir import research
+        texts = SH.source_texts()
+        self.assertIn("weir.research._stats", texts)
+        for key in [k for k in texts if k.startswith("weir.research.")]:
+            tree = ast.parse(textwrap.dedent(texts[key]))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Name):
+                    fn = getattr(research, node.id, None)
+                    if callable(fn) and getattr(fn, "__module__", None) == research.__name__:
+                        self.assertIn(f"weir.research.{node.id}", texts, f"{key} calls {node.id}")
 
     def test_the_stripped_sources_are_the_same_on_every_python_found(self):
         """Python 3.12 tokenizes f-strings differently: hashing tokens gave 3.11 another fingerprint."""

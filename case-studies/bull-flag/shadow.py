@@ -115,7 +115,7 @@ EMPTY_MAX = 0.01             # more than 1% of the candidates without bars fails
 BOOT = 10_000
 # the fingerprint of the pre-registered rules and pipeline (`python shadow.py --fingerprint`), pinned when the
 # pre-registration was approved: a run refuses to append, and the report refuses a verdict, under any other
-PINNED_FINGERPRINT = "fd240828cd64887c"
+PINNED_FINGERPRINT = "a606687f0e1b771f"
 
 LEDGER_COLS = ["date", "run_id", "variant", "symbol", "entry_time", "exit_time", "entry_price", "exit_price", "qty", "stop",
                "target", "reason", "R", "pnl", "R_gross", "pnl_gross"]
@@ -174,7 +174,7 @@ def _strip(src: str) -> str:
 
 
 def source_texts() -> dict:
-    """{file: its text} for SOURCES, and weir.research.stats (the Sharpe and Lo's interval); shadow.py without
+    """{file: its text} for SOURCES, and `research_sources()` (the Sharpe and Lo's interval); shadow.py without
     the line that pins the fingerprint itself."""
     from weir import research
     paths = {"pattern.py": P.__file__, "study.py": S.__file__, "fetch_data.py": os.path.join(HERE, "fetch_data.py"),
@@ -184,7 +184,28 @@ def source_texts() -> dict:
         with open(paths[name], encoding="utf-8") as f:
             out[name] = f.read()
     out["shadow.py"] = _PIN.sub('PINNED_FINGERPRINT = ""', out["shadow.py"])
-    out["weir.research.stats"] = inspect.getsource(research.stats)
+    out.update(research_sources())
+    return out
+
+
+def research_sources() -> dict:
+    """{"weir.research.NAME": source} for `weir.research.stats` and every function of weir.research it calls,
+    followed transitively (stats delegates to _stats, which may call others): the code of the verdict's Sharpe
+    and Lo's interval, whatever its layout."""
+    import ast
+    import textwrap
+    from weir import research
+    out, todo = {}, ["stats"]
+    while todo:
+        name = todo.pop()
+        if f"weir.research.{name}" in out:
+            continue
+        src = inspect.getsource(getattr(research, name))
+        out[f"weir.research.{name}"] = src
+        for node in ast.walk(ast.parse(textwrap.dedent(src))):
+            fn = getattr(research, node.id, None) if isinstance(node, ast.Name) else None
+            if inspect.isfunction(fn) and fn.__module__ == research.__name__:
+                todo.append(node.id)
     return out
 
 
