@@ -16,17 +16,28 @@
 //! `date + k * dstep` and the run's shape; its end is its start plus the
 //! shape's length (its last part's end). A group repeats its block of runs
 //! `count` times, repetition r shifted by `r * period` µs and `r * dperiod`
-//! days. The parser checks everything the cursor relies on: buckets sorted and
+//! days.
+//!
+//! The parser checks everything the cursor relies on: buckets sorted and
 //! non-overlapping, parts sorted inside their bucket, every instant and date
-//! within 2^53, and the canonical form (a single bucket has steps of 0), so a
-//! table has exactly one text and one fingerprint.
+//! (at every corner of every run and group) within 2^53. It also checks the
+//! form the encoder writes, so the same buckets can't be spelled in many ways:
+//! shapes are distinct, all used and numbered in order of first use, with a
+//! gap between two parts; a run is as long as it goes (no run continues the
+//! one before it, in a block, across a repetition or after a group); a run of
+//! one bucket has steps of 0; a group repeats at least twice, saves lines, and
+//! is followed by no further repetition of its block. Which block length the
+//! encoder groups at each run (the one covering the most runs per line) is not
+//! checked: a file grouped otherwise has the same buckets and another
+//! fingerprint.
 //!
 //! Nothing is expanded: a table is O(lines) in memory however many buckets it
 //! holds (a one-minute `"FX"` table for 1970–2099 is 49 million buckets in
-//! 2,479 lines), shared by every stream and lane through `Arc`s, and the
+//! 1,575 lines), shared by every stream and lane through `Arc`s, and the
 //! cursor finds a row's bucket with O(1) amortised work and no allocation.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::cs::{planted, Bug};
@@ -133,21 +144,49 @@ fn within(v: i128, what: &str) -> Result<i64, String> {
     Ok(v as i64)
 }
 
+/// The last bucket parsed so far: where a run that follows it may not merge with it.
+#[derive(Clone, Copy, Debug)]
+struct Last {
+    run: Run,
+    /// Its start and date (the run's last bucket, shifted to its repetition).
+    start: i64,
+    date: i64,
+}
+
+impl Last {
+    fn of(run: &Run, shift: i64, dshift: i64) -> Last {
+        Last { run: *run, start: run.start + (run.n - 1) * run.step + shift, date: run.date + (run.n - 1) * run.dstep + dshift }
+    }
+
+    /// Whether a run whose first bucket starts at `start` with the date `date`
+    /// could have been written as part of this one: the encoder makes every run
+    /// as long as it goes, so a bucket of the same shape that continues it (or
+    /// follows a run of one bucket) can't start a new run.
+    fn merges(&self, next: &Run, start: i64, date: i64) -> bool {
+        next.shape == self.run.shape
+            && (self.run.n == 1 || (start - self.start == self.run.step && date - self.date == self.run.dstep))
+    }
+}
+
 /// The table builder: `parse` feeds it the lines after a `calendar` header.
 pub(crate) struct Builder {
     parts: Vec<Part>,
     shapes: Vec<Shape>,
     runs: Vec<Run>,
     groups: Vec<Group>,
-    /// The first bucket's start and the last one's end so far.
+    /// The shapes so far, to refuse a repeated one, and how many runs have used (the first so many).
+    shape_keys: HashSet<Vec<(i64, i64)>>,
+    used: usize,
+    /// The first bucket's start, the last one's end, and the last bucket.
     lo: Option<i64>,
     last_end: Option<i64>,
+    last: Option<Last>,
 }
 
 impl Builder {
     pub(crate) fn new() -> Self {
-        Builder { parts: Vec::new(), shapes: Vec::new(), runs: Vec::new(), groups: Vec::new(), lo: None,
-                  last_end: None }
+        Builder { parts: Vec::new(), shapes: Vec::new(), runs: Vec::new(), groups: Vec::new(),
+                  shape_keys: HashSet::new(), used: 0, lo: None, last_end: None, last: None }
     }
 
     /// `shape <n> <off> <len> ...` (the tokens after `shape`).
@@ -155,20 +194,25 @@ impl Builder {
         let n = count(tok.next(), "part count", 1)?;
         let first = self.parts.len();
         let mut end = 0i64;
+        let mut key = Vec::new();
         for i in 0..n {
             let off = int(tok.next(), "part offset")?;
             let len = count(tok.next(), "part length", 1)?;
             if i == 0 && off != 0 {
                 return Err("a shape's first part starts at 0 (the bucket's start)".into());
             }
-            if off < end {
-                return Err("a shape's parts must be sorted and must not overlap".into());
+            if i > 0 && off <= end {
+                return Err("a shape's parts must be sorted, with a gap between two parts (touching parts are one)".into());
             }
             end = within(i128::from(off) + i128::from(len), "part end")?;
             self.parts.push(Part { off, len });
+            key.push((off, len));
         }
         if tok.next().is_some() {
             return Err("unexpected tokens after the shape's parts".into());
+        }
+        if !self.shape_keys.insert(key) {
+            return Err(format!("shape {} repeats an earlier shape", self.shapes.len()));
         }
         self.shapes.push(Shape { first, n: n as usize, len: end });
         Ok(())
@@ -186,6 +230,13 @@ impl Builder {
             return Err("unexpected tokens after the run's shape".into());
         }
         let sh = *self.shapes.get(shape).ok_or_else(|| format!("run shape {shape} is not defined"))?;
+        if shape > self.used {
+            return Err(format!("run shape {shape} is used before shape {}: shapes are numbered in order of first use",
+                               self.used));
+        }
+        if shape == self.used {
+            self.used += 1;
+        }
         if n == 1 && (step != 0 || dstep != 0) {
             return Err("a run of one bucket has steps of 0".into());
         }
@@ -207,12 +258,24 @@ impl Builder {
         r.start + (r.n - 1) * r.step + r.len
     }
 
+    /// Refuse `next` (first bucket at `start`, `date`) if it could continue `last`.
+    fn check_merge(last: Option<Last>, next: &Run, start: i64, date: i64) -> Result<(), String> {
+        match last {
+            Some(l) if l.merges(next, start, date) => {
+                Err(format!("the run at {start} continues the run before it: write them as one run"))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// A standalone `run` line (the tokens after `run`).
     pub(crate) fn single<'a>(&mut self, tok: impl Iterator<Item = &'a str>) -> Result<(), String> {
         let r = self.run(tok, self.last_end)?;
+        Builder::check_merge(self.last, &r, r.start, r.date)?;
         let end = Builder::end_of(&r);
         self.lo.get_or_insert(r.start);
         self.groups.push(Group { count: 1, period: 0, dperiod: 0, first: self.runs.len(), n: 1, block_end: end, end });
+        self.last = Some(Last::of(&r, 0, 0));
         self.runs.push(r);
         self.last_end = Some(end);
         Ok(())
@@ -227,6 +290,9 @@ impl Builder {
         if tok.next().is_some() {
             return Err("unexpected tokens after the group's run count".into());
         }
+        if i128::from(count) * (n as i128) <= 1 + n as i128 {
+            return Err(format!("a group of {count} x {n} runs saves no line: write the runs out"));
+        }
         Ok((count, period, dperiod, n))
     }
 
@@ -237,6 +303,7 @@ impl Builder {
         let first = self.runs.len();
         let mut prev = self.last_end;
         let mut block_start = None;
+        let mut last = self.last;
         for _ in 0..n {
             let (ln, line) = lines.next().ok_or((0, "the table ended inside a group".to_string()))?;
             let mut tok = line.split_whitespace();
@@ -244,6 +311,8 @@ impl Builder {
                 return Err((ln, "expected a `run` line inside the group".into()));
             }
             let r = self.run(tok, prev).map_err(|e| (ln, e))?;
+            Builder::check_merge(last, &r, r.start, r.date).map_err(|e| (ln, e))?;
+            last = Some(Last::of(&r, 0, 0));
             block_start.get_or_insert(r.start);
             prev = Some(Builder::end_of(&r));
             self.runs.push(r);
@@ -256,16 +325,42 @@ impl Builder {
             return Err((0, format!("a group's repetitions overlap: period {period} is shorter than its block \
                                     ({})", block_end - b0)));
         }
+        // the block's last run and the next repetition's first may not merge either
+        let (head_run, tail_run) = (self.runs[first], self.runs[self.runs.len() - 1]);
+        Builder::check_merge(Some(Last::of(&tail_run, 0, 0)), &head_run, head_run.start + period, head_run.date + dperiod)
+            .map_err(|e| (0, e))?;
         let reps = i128::from(count - 1);
         let end = within(i128::from(block_end) + reps * i128::from(period), "bucket end").map_err(|e| (0, e))?;
         for r in &self.runs[first..] {
-            within(i128::from(r.date) + i128::from(r.n - 1) * i128::from(r.dstep) + reps * i128::from(dperiod), "date")
-                .map_err(|e| (0, e))?;
+            // every date of the run, in every repetition: the extremes are at the four corners
+            for k in [0, i128::from(r.n - 1)] {
+                for j in [0, reps] {
+                    within(i128::from(r.date) + k * i128::from(r.dstep) + j * i128::from(dperiod), "date")
+                        .map_err(|e| (0, e))?;
+                }
+            }
         }
         self.lo.get_or_insert(b0);
         self.groups.push(Group { count, period, dperiod, first, n, block_end, end });
+        self.last = Some(Last::of(&tail_run, (count - 1) * period, (count - 1) * dperiod));
         self.last_end = Some(end);
         Ok(())
+    }
+
+    /// The `n` runs after group `g`, with their shifts: `(run, shift, date shift)`.
+    fn runs_after(&self, g: usize, n: usize) -> Vec<(Run, i64, i64)> {
+        let mut out = Vec::with_capacity(n);
+        for grp in &self.groups[g + 1..] {
+            for r in 0..grp.count {
+                for run in &self.runs[grp.first..grp.first + grp.n] {
+                    if out.len() == n {
+                        return out;
+                    }
+                    out.push((*run, r * grp.period, r * grp.dperiod));
+                }
+            }
+        }
+        out
     }
 
     pub(crate) fn build(self) -> Result<Table, String> {
@@ -273,6 +368,24 @@ impl Builder {
             (Some(lo), Some(hi)) => (lo, hi),
             _ => return Err("a table needs at least one bucket".into()),
         };
+        if self.used != self.shapes.len() {
+            return Err(format!("shape {} is never used", self.used));
+        }
+        // a group repeats its block as often as it goes: the runs after it are not one more repetition
+        for (g, grp) in self.groups.iter().enumerate().filter(|(_, grp)| grp.count > 1) {
+            let after = self.runs_after(g, grp.n);
+            let block = &self.runs[grp.first..grp.first + grp.n];
+            let again = after.len() == grp.n
+                && after.iter().zip(block).all(|((a, shift, dshift), b)| {
+                    (a.n, a.step, a.dstep, a.shape) == (b.n, b.step, b.dstep, b.shape)
+                        && i128::from(a.start) + i128::from(*shift) == i128::from(b.start) + i128::from(grp.count) * i128::from(grp.period)
+                        && i128::from(a.date) + i128::from(*dshift) == i128::from(b.date) + i128::from(grp.count) * i128::from(grp.dperiod)
+                });
+            if again {
+                return Err(format!("the runs after the group at {} repeat its block once more: count them in the group",
+                                   block[0].start));
+            }
+        }
         Ok(Table {
             parts: self.parts.into(),
             shapes: self.shapes.into(),

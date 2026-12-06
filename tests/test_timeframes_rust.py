@@ -75,6 +75,14 @@ def check_round_trip(test, tab, label=None):
     for g, w, what in zip(got_b + got_p, want_b + want_p, ("starts", "ends", "dates", "part starts", "part ends")):
         test.assertTrue(np.array_equal(g, w), f"{label or tab.label}: {what} differ")
     test.assertEqual(enc.buckets, len(want_b[0]))
+    if HAS_RUST:  # and the Rust parser accepts it: the encoder writes the form the parser checks
+        from weir import engine_rust
+
+        class Bare:
+            inputs = []
+        text = ("weir-ir 12\ninput 0 t Time time\noutput 0 y Ratio\ninputs 1\n" + "\n".join(enc.lines(0))
+                + "\nnodes 2\ninput 0 1 0.0\ntf 2 0 0 6 6.0 0.0 0.0 0.0 1.0 0.0\noutput 1\n")
+        engine_rust.RustProgram(Bare(), text)
 
 
 class Encoding(unittest.TestCase):
@@ -192,6 +200,67 @@ class Fingerprints(unittest.TestCase):
             return rolling_mean(x, 5)
         self.assertTrue(plain.saved_ir().startswith("weir-ir 7\n"))
         self.assertNotIn("calendar", plain.ir.to_text())
+
+
+# --- an exchange code's default range doesn't depend on today (review of LUC-72) -----------------------
+SHIFTED = """
+import sys
+import pandas as pd
+_now = pd.Timestamp.now
+shift = pd.Timedelta(days=int(sys.argv[1]))
+pd.Timestamp.now = classmethod(lambda cls, tz=None: _now(tz) + shift)
+pd.Timestamp.today = classmethod(lambda cls, tz=None: _now(tz) + shift)
+sys.path.insert(0, %r)
+import numpy as np
+import weir
+from weir import Ratio, Time, rolling_mean, signal, snapshot, timeframe
+
+@signal
+def xnys_mean(t: Time, x: Ratio) -> Ratio:
+    return rolling_mean(timeframe("1D", bar="30min", calendar="XNYS").last(x), 3)
+
+text = xnys_mean.saved_ir()
+print("%%016x" %% snapshot.fingerprint(text), len(text))
+t = pd.date_range("2024-06-03 13:30", "2024-06-14 19:30", freq="30min", tz="UTC").as_unit("ns").asi8 / 1e3
+if sys.argv[2] == "save":
+    live = xnys_mean.live(engine=sys.argv[3])
+    live.warmup(t=t[:200], x=np.arange(200.0))
+    live.save_state(sys.argv[4])
+elif sys.argv[2] == "load":
+    again = weir.load_state(xnys_mean, sys.argv[4], engine=sys.argv[3])
+    print(again.update(t=t[200], x=1.0))
+""" % os.path.join(HERE, "..", "python")
+
+
+@unittest.skipIf(xc is None, "exchange_calendars is not installed")
+class ExchangeDefaultRange(unittest.TestCase):
+    def run_shifted(self, days, *args):
+        out = subprocess.run([sys.executable, "-c", SHIFTED, str(days), *(args or ("text",))], capture_output=True,
+                             text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return out.stdout
+
+    def test_the_text_and_fingerprint_are_the_same_on_any_day(self):
+        # exchange_calendars' own default range runs from 20 years before today to a year after it
+        texts = {d: self.run_shifted(d) for d in (0, 1, 45, 400, -800)}
+        self.assertEqual(len(set(texts.values())), 1, texts)
+        cal = Calendar.exchange("XNYS")
+        self.assertEqual((str(cal.start), str(cal.end)), ("2000-01-03", "2035-12-31"))
+
+    def test_a_snapshot_saved_today_restores_tomorrow(self):
+        import tempfile
+        engines = ["python", "rust"] if HAS_RUST else ["python"]
+        with tempfile.TemporaryDirectory() as tmp:
+            for engine in engines:
+                path = os.path.join(tmp, f"{engine}.weir-state")
+                self.run_shifted(0, "save", engine, path)
+                for other in engines:
+                    out = self.run_shifted(1, "load", other, path).splitlines()
+                    self.assertEqual(len(out), 2, out)
+
+    def test_start_and_end_still_override(self):
+        cal = Calendar.exchange("XNYS", start="2024-01-01", end="2024-12-31")
+        self.assertEqual((str(cal.start), str(cal.end)), ("2024-01-02", "2024-12-31"))
 
 
 SESSION = Calendar.session("America/New_York", "09:30", "16:00", start="2020-01-01", end="2024-12-31")

@@ -225,8 +225,8 @@ type Expanded = (f64, f64, f64, f64, f64);
 /// two runs, and its parts expanded by hand.
 fn hand_table() -> (Table, Vec<Expanded>) {
     let tab = table(
-        &["shape 2 0 3 4 2", "shape 1 0 1"],
-        &["run 1 -10 0 7 0 1", "group 3 40 7 2", "run 2 0 10 1 1 0", "run 1 25 0 3 0 1", "run 3 200 5 50 1 1"],
+        &["shape 1 0 1", "shape 2 0 3 4 2"],
+        &["run 1 -10 0 7 0 0", "group 3 40 7 2", "run 2 0 10 1 1 1", "run 1 25 0 3 0 0", "run 3 200 10 50 1 1"],
     )
     .unwrap();
     let mut want = vec![(-10.0, -9.0, 7.0, -10.0, -9.0)];
@@ -240,8 +240,9 @@ fn hand_table() -> (Table, Vec<Expanded>) {
         want.push((base + 25.0, base + 26.0, 3.0 + d, base + 25.0, base + 26.0));
     }
     for k in 0..3 {
-        let s = 200.0 + 5.0 * k as f64;
-        want.push((s, s + 1.0, 50.0 + k as f64, s, s + 1.0));
+        let s = 200.0 + 10.0 * k as f64;
+        want.push((s, s + 6.0, 50.0 + k as f64, s, s + 3.0));
+        want.push((s, s + 6.0, 50.0 + k as f64, s + 4.0, s + 6.0));
     }
     (tab, want)
 }
@@ -249,7 +250,7 @@ fn hand_table() -> (Table, Vec<Expanded>) {
 #[test]
 fn the_cursor_finds_the_first_part_ending_after_each_row() {
     let (tab, want) = hand_table();
-    assert_eq!((tab.lo, tab.hi), (-10.0, 211.0));
+    assert_eq!((tab.lo, tab.hi), (-10.0, 226.0));
     let expect = |t: f64| want.iter().find(|p| p.4 > t).map(|p| (p.0, p.1, p.2, p.3));
     let ts: Vec<f64> = (-24..430).map(|i| f64::from(i) / 2.0).collect();
     // one cursor moving forward over every instant, and over sparse instants (gaps of whole repetitions)
@@ -288,9 +289,22 @@ fn the_cursor_jumps_over_long_gaps() {
 
 #[test]
 fn malformed_tables_are_refused() {
-    let bad: [(&[&str], &[&str], &str); 14] = [
+    let bad: [(&[&str], &[&str], &str); 25] = [
         (&["shape 1 5 3"], &["run 1 0 0 0 0 0"], "starts at 0"),
-        (&["shape 2 0 3 2 2"], &["run 1 0 0 0 0 0"], "must not overlap"),
+        (&["shape 2 0 3 2 2"], &["run 1 0 0 0 0 0"], "with a gap"),
+        // the canonical form (review of LUC-72): each of these is the table `run 4 0 10 0 1 0`, spelled otherwise
+        (&["shape 1 0 3"], &["run 2 0 10 0 1 0", "run 2 20 10 2 1 0"], "continues the run before it"),
+        (&["shape 1 0 3"], &["group 4 10 1 1", "run 1 0 0 0 0 0"], "continues the run before it"),
+        (&["shape 1 0 3"], &["group 2 20 2 1", "run 2 0 10 0 1 0"], "saves no line"),
+        (&["shape 1 0 3"], &["group 3 20 2 1", "run 2 0 10 0 1 0"], "continues the run before it"),
+        (&["shape 1 0 3"], &["run 1 0 0 0 0 0", "run 3 10 10 1 1 0"], "continues the run before it"),
+        (&["shape 1 0 3", "shape 1 0 4"], &["run 4 0 10 0 1 0"], "never used"),
+        (&["shape 1 0 4", "shape 1 0 3"], &["run 4 0 10 0 1 1", "run 1 50 0 9 0 0"], "order of first use"),
+        (&["shape 1 0 3", "shape 1 0 3"], &["run 4 0 10 0 1 0"], "repeats an earlier shape"),
+        (&["shape 2 0 2 2 1"], &["run 4 0 10 0 1 0"], "with a gap"),
+        (&["shape 1 0 3"], &["group 3 100 7 1", "run 2 0 10 0 1 0", "run 2 300 10 21 1 0"], "once more"),
+        // a date beyond 2^53 at a corner other than the last bucket of the last repetition
+        (&["shape 1 0 5"], &["group 3 20 -100 1", "run 2 0 10 -9007199254740981 200 0"], "beyond 2^53"),
         (&["shape 1 0 0"], &["run 1 0 0 0 0 0"], "at least 1"),
         (&["shape 1 0 3"], &["run 1 0 0 0 0 1"], "not defined"),
         (&["shape 1 0 3"], &["run 1 0 5 0 0 0"], "steps of 0"),
@@ -300,8 +314,8 @@ fn malformed_tables_are_refused() {
         (&["shape 1 0 3"], &["run 1 9007199254740991 0 0 0 0"], "beyond 2^53"),
         (&["shape 1 0 3"], &["run 1 9007199254740992 0 0 0 0"], "beyond 2^53"),
         (&["shape 1 0 3"], &["group 1 10 1 1", "run 1 0 0 0 0 0"], "at least 2"),
-        (&["shape 1 0 3"], &["group 2 2 1 1", "run 1 0 0 0 0 0"], "overlap"),
-        (&["shape 1 0 3"], &["group 3 5000000000000000 0 1", "run 1 0 0 0 0 0"], "beyond 2^53"),
+        (&["shape 1 0 3"], &["group 3 2 1 1", "run 1 0 0 0 0 0"], "overlap"),
+        (&["shape 1 0 3"], &["group 3 5000000000000000 0 1", "run 2 0 10 0 1 0"], "beyond 2^53"),
         (&["shape 1 0 3"], &[], "at least one bucket"),
     ];
     for (shapes, entries, why) in bad {

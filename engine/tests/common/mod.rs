@@ -365,11 +365,11 @@ impl Gen<'_> {
         }
     }
 
-    /// A random calendar table covering 1969-12-29 to about 2065: weekday
-    /// sessions from 8:00 to 11:30 UTC with a lunch break (one bucket a day),
-    /// or the same sessions cut into hours (the last a half hour); a lone
-    /// first session, a week with a Wednesday holiday, and after it every
-    /// session an hour earlier (a change of offset).
+    /// A random calendar table covering 1970-01-05 to about 2065: weekday
+    /// sessions of 7 hours from 8:00 to 11:30 UTC with a lunch break (one bucket
+    /// a day), or the same sessions cut into hours (the last a half hour); a
+    /// week with a Wednesday holiday, and after it every session an hour
+    /// earlier (a change of offset).
     fn table(&mut self, id: usize) -> String {
         let monday = -3 * DAY; // 1969-12-29, a Monday
         let open = (8 + self.rng.below(4) as i64) * H + self.rng.below(2) as i64 * H / 2;
@@ -379,7 +379,7 @@ impl Gen<'_> {
         } else {
             vec![format!("shape 2 0 {} {} {}", 3 * H, 4 * H, 3 * H)]
         };
-        let (wa, wb) = (1 + self.rng.below(2000) as i64, 4000 + self.rng.below(1000) as i64);
+        let (wa, wb) = (3 + self.rng.below(2000) as i64, 4000 + self.rng.below(1000) as i64);
         // the runs of the sessions on days `days` of week `w`, opening `shift` after `open`
         let week = |w: i64, days: &[i64], shift: i64| -> Vec<String> {
             let mut out = Vec::new();
@@ -409,9 +409,10 @@ impl Gen<'_> {
             out
         };
         let full = [0, 1, 2, 3, 4];
-        let first = week(0, &[0], 0);
-        let mut top = first.len(); // top-level entries: standalone runs and groups
-        let mut entries = first;
+        // in the form the encoder writes (the parser checks it): no run continues another, every group
+        // repeats at least three times, and nothing after a group repeats its block once more
+        let mut top = 0; // top-level entries: standalone runs and groups
+        let mut entries = Vec::new();
         let block = week(1, &full, 0);
         entries.push(format!("group {} {} 7 {}", wa, 7 * DAY, block.len()));
         entries.extend(block);
@@ -618,7 +619,8 @@ impl Steps {
     pub fn first(self, t0: f64) -> f64 {
         match self {
             Steps::Hours => GOLDEN_TF_T0 + (t0 - 1.7e15).max(0.0) / 4.0,
-            _ => t0,
+            Steps::Clock => t0.max((7 * DAY) as f64), // the generated tables start on 5 January 1970
+            Steps::Seconds => t0,
         }
     }
 

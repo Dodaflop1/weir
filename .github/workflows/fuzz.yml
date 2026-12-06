@@ -30,7 +30,14 @@ jobs:
         run: cargo install cargo-fuzz --locked
       - name: Fuzz ${{ matrix.target }}
         working-directory: engine
-        run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=${{ github.event.inputs.seconds || '300' }} -rss_limit_mb=2048
+        # a target with seeds in fuzz/seeds/<target> reads them along with its corpus
+        run: |
+          corpus=""
+          if [ -d fuzz/seeds/${{ matrix.target }} ]; then
+            mkdir -p fuzz/corpus/${{ matrix.target }}
+            corpus="fuzz/corpus/${{ matrix.target }} fuzz/seeds/${{ matrix.target }}"
+          fi
+          cargo fuzz run ${{ matrix.target }} $corpus -- -max_total_time=${{ github.event.inputs.seconds || '300' }} -rss_limit_mb=2048
       - name: Upload the crash
         if: failure()
         uses: actions/upload-artifact@v7

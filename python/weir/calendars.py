@@ -58,6 +58,10 @@ WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 # The default range of Weir's own calendars ("24/7" with a zone, "FX", `Calendar(...)`).
 DEFAULT_START = _dt.date(1970, 1, 1)
 DEFAULT_END = _dt.date(2099, 12, 31)
+# The default range of an exchange calendar (`Calendar.exchange(code)`, `calendar="XNYS"`): fixed whole years,
+# clipped to what `exchange_calendars` supports for the exchange.
+EXCHANGE_START = _dt.date(2000, 1, 1)
+EXCHANGE_END = _dt.date(2035, 12, 31)
 KINDS = ("fixed", "1D", "1W", "month")
 EXTRA = "weir-signals[calendars]"
 
@@ -272,8 +276,10 @@ class Calendar:
 
     @classmethod
     def exchange(cls, code: str, *, start=None, end=None) -> "Calendar":
-        """An exchange calendar from ``exchange_calendars`` (``"XNYS"``, ``"CMES"``, ``"XLON"``, ...),
-        over its own range unless ``start`` / ``end`` are given."""
+        """An exchange calendar from ``exchange_calendars`` (``"XNYS"``, ``"CMES"``, ``"XLON"``, ...), over
+        trading dates from 2000-01-01 to 2035-12-31 (clipped to the range the package supports for the
+        exchange) unless ``start`` / ``end`` are given. The default is fixed, never relative to today, so a
+        program saved with it keeps its fingerprint from one day to the next."""
         try:
             import exchange_calendars as xc
         except ImportError:
@@ -281,11 +287,18 @@ class Calendar:
                                 [f"install it with `pip install {EXTRA}` (or `pip install exchange_calendars`)",
                                  "or describe the sessions yourself with `Calendar(...)` / `Calendar.session(...)`"]
                                 ) from None
-        kw = {}
-        if start is not None:
-            kw["start"] = str(_date(start, "start"))
-        if end is not None:
-            kw["end"] = str(_date(end, "end"))
+        try:
+            xcls = type(xc.get_calendar(code, start="2020-01-02", end="2020-12-31"))  # its class, for its bounds
+        except Exception as e:  # InvalidCalendarName
+            raise CalendarError(f"exchange calendar {code!r}: {e}",
+                                ["see `exchange_calendars.get_calendar_names()` for the codes"]) from None
+        # The default range is fixed whole years, never relative to today (exchange_calendars' own default runs
+        # from 20 years ago to a year ahead): a saved program carries its table, range included, in its
+        # fingerprint, which must not change from one day to the next (design 0018, §13).
+        lo, hi = xcls.bound_min(), xcls.bound_max()
+        d0 = _date(start, "start") if start is not None else max(EXCHANGE_START, lo.date() if lo is not None else EXCHANGE_START)
+        d1 = _date(end, "end") if end is not None else min(EXCHANGE_END, hi.date() if hi is not None else EXCHANGE_END)
+        kw = {"start": str(d0), "end": str(d1)}
         try:
             xcal = xc.get_calendar(code, **kw)
         except Exception as e:  # InvalidCalendarName, or a range the package refuses
@@ -934,8 +947,16 @@ def session_parts(o, c, b0, b1) -> list:
 
 def group_parts(parts: list) -> list:
     """The parts of a week or month: the union of its sessions' parts, so a row
-    between two sessions counts in no bar, on the weekly clock as on the daily."""
-    return parts
+    between two sessions counts in no bar, on the weekly clock as on the daily.
+    Parts that touch (FX's days, each opening where the last closed) are one
+    part: the same instants, and a table has one spelling (design 0018, §13)."""
+    out = []
+    for a, z in parts:
+        if out and out[-1][1] == a:
+            out[-1] = (out[-1][0], z)
+        else:
+            out.append((a, z))
+    return out
 
 
 def _columns(rows):
