@@ -1,0 +1,2 @@
+date,scan,symbols_scanned,candidates,empty_bars,stock_days_1m,eligible_1m,stock_days_5m,eligible_5m,setups_1m pattern,trades_1m pattern,pnl_1m pattern,setups_5m pattern,trades_5m pattern,pnl_5m pattern,live_equals_backtest,control_runs,fingerprint,run_utc,late
+2026-12-04,screener,6213,510,0,101,36,93,30,3,3,-481.80495409267127,1,1,-324.67458959491756,True,300,4f9fda3090894367,2026-12-06T10:42Z,False
