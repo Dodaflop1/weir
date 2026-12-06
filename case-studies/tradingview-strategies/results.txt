@@ -30,8 +30,53 @@
       Sharpe -9.89 (95% CI -11.40 to -8.39) | return -100.0% over 1.9 yrs | max DD -100.0% | 8926 trades, win 28%, PF 0.70 | halves -9.51 / -10.24
       control, no costs: random entries (300 runs, 8927 each) Sharpe median -0.04, middle 90% -1.11 to +1.12; the strategy beats 8% of them | buy-and-hold BTC Sharpe -0.06
 
+6. A DAILY TREND FILTER IN EACH MARKET  (design 0018: higher timeframes inside a signal)
+   [This section and the last three check lines are from a run on 6 December 2026, on the data fetched that day;
+    sections 1-5 are from the run on 3 December 2026.]
+   The filter alone: long while the last completed day's close is above its 20-day SMA, entering
+   and exiting at the next bar's open, 100% of equity. Correct: Weir's `timeframe`. One bar late: the
+   same, acting a bar after the day closes. Naive: the pandas join (resample("1D").last(), an SMA,
+   reindexed with ffill), which shows each day's close from 00:00 UTC of that day: lookahead.
+   BTC/USDT 15m (Binance), calendar "24/7", bar="15min": 2024-12-01 -> 2026-10-31, 67,200 bars; costs: 0.04% commission, 2-tick slippage
+      buy and hold               Sharpe -0.06 (95% CI -1.48 to +1.36) | return -19.7%
+      correct (timeframe)        Sharpe +0.28 (95% CI -1.14 to +1.70) | return +7.8% | with costs: Sharpe +0.22 (95% CI -1.20 to +1.63), return +4.4% | 38 entries, 46% in market
+      correct, one bar late      Sharpe +0.28 (95% CI -1.13 to +1.70) | return +8.0% | with costs: Sharpe +0.22 (95% CI -1.20 to +1.64), return +4.6% | 38 entries, 46% in market
+      NAIVE PANDAS JOIN (bug)    Sharpe +3.99 (95% CI +2.56 to +5.43) | return +616.6% | with costs: Sharpe +3.94 (95% CI +2.51 to +5.37), return +594.4% | 38 entries, 46% in market
+      the naive filter differs from the correct one on 11.1% of bars
+   BTC/USDT 15m, the design's prototype window, calendar "24/7", bar="15min": 2023-01-01 -> 2025-12-31, 105,211 bars; costs: 0.04% commission, 2-tick slippage
+      buy and hold               Sharpe +1.42 (95% CI +0.29 to +2.55) | return +430.5%
+      correct (timeframe)        Sharpe +0.72 (95% CI -0.41 to +1.85) | return +73.9% | with costs: Sharpe +0.66 (95% CI -0.47 to +1.79), return +64.0% | 66 entries, 54% in market
+      correct, one bar late      Sharpe +0.73 (95% CI -0.40 to +1.87) | return +76.7% | with costs: Sharpe +0.68 (95% CI -0.46 to +1.81), return +66.7% | 66 entries, 54% in market
+      NAIVE PANDAS JOIN (bug)    Sharpe +4.54 (95% CI +3.39 to +5.68) | return +8,362.2% | with costs: Sharpe +4.49 (95% CI +3.34 to +5.63), return +7,893.2% | 66 entries, 54% in market
+      the naive filter differs from the correct one on 12.0% of bars
+   SPY 1h (Yahoo), calendar "XNYS", bar="1h": 2024-01-10 -> 2026-12-04, 5,065 bars; costs: 1 cent slippage per fill
+      buy and hold               Sharpe +0.99 (95% CI -0.14 to +2.13) | return +53.4%
+      correct (timeframe)        Sharpe +0.60 (95% CI -0.53 to +1.73) | return +16.4% | with costs: Sharpe +0.59 (95% CI -0.54 to +1.72), return +16.2% | 42 entries, 66% in market
+      correct, one bar late      Sharpe +0.68 (95% CI -0.45 to +1.81) | return +19.3% | with costs: Sharpe +0.67 (95% CI -0.46 to +1.80), return +19.2% | 42 entries, 66% in market
+      NAIVE PANDAS JOIN (bug)    Sharpe +2.18 (95% CI +1.04 to +3.31) | return +70.1% | with costs: Sharpe +2.17 (95% CI +1.04 to +3.31), return +69.8% | 42 entries, 66% in market
+      the naive filter differs from the correct one on 10.1% of bars
+   NQ futures 1h (Yahoo), calendar "CMES", bar="1h": 2024-07-17 -> 2026-12-04, 13,681 bars; costs: $2.50/contract + 1 tick
+      buy and hold               Sharpe +0.62 (95% CI -0.63 to +1.86) | return +31.2%
+      correct (timeframe)        Sharpe +0.14 (95% CI -1.10 to +1.39) | return +2.6% | with costs: Sharpe +0.14 (95% CI -1.11 to +1.39), return +2.5% | 42 entries, 60% in market
+      correct, one bar late      Sharpe +0.11 (95% CI -1.14 to +1.36) | return +1.5% | with costs: Sharpe +0.11 (95% CI -1.14 to +1.35), return +1.3% | 42 entries, 60% in market
+      NAIVE PANDAS JOIN (bug)    Sharpe +4.12 (95% CI +2.86 to +5.39) | return +331.8% | with costs: Sharpe +4.12 (95% CI +2.85 to +5.39), return +331.2% | 49 entries, 60% in market
+      the naive filter differs from the correct one on 16.3% of bars
+   ATR Trend + MA with the daily filter on long entries, BTC/USDT 15m, script's own costs
+      correct (timeframe)        Sharpe -1.13 (95% CI -2.54 to +0.29) | return -5.1% | max DD -6.2% | 201 trades, win 32%, PF 0.79
+         control: random entries (300 runs, 201 each) Sharpe median -0.19, middle 90% -1.32 to +0.76; beats 11% of them
+      NAIVE PANDAS JOIN (bug)    Sharpe -0.62 (95% CI -2.03 to +0.80) | return -3.1% | max DD -4.9% | 214 trades, win 34%, PF 0.87
+         control: random entries (300 runs, 214 each) Sharpe median -0.25, middle 90% -1.28 to +0.87; beats 24% of them
+   UT Bot with the daily filter on buys, BTC/USDT 15m, no costs as published, 100% of equity
+      correct (timeframe)        Sharpe -0.47 (95% CI -1.88 to +0.95) | return -36.9% | max DD -50.8% | 4120 trades, win 35%, PF 0.92
+         control: random entries (300 runs, 4121 each) Sharpe median +0.01, middle 90% -1.07 to +1.19; beats 22% of them
+      NAIVE PANDAS JOIN (bug)    Sharpe +1.87 (95% CI +0.45 to +3.29) | return +221.7% | max DD -23.1% | 4126 trades, win 35%, PF 1.15
+         control: random entries (300 runs, 4127 each) Sharpe median +0.03, middle 90% -1.25 to +1.22; beats 100% of them
+
 WEIR CHECKS
    atr_trend: compiled (40 nodes, no lookahead), live == backtest bit for bit: True
    ut_bot: compiled (46 nodes, no lookahead), live == backtest bit for bit: True
    ewo_signal: compiled (99 nodes, no lookahead), live == backtest bit for bit: True
    momentum_sequence: compiled (50 nodes, no lookahead), live == backtest bit for bit: True
+   daily filter, BTC on "24/7": == pandas oracle bit for bit: True, live == backtest bit for bit: True
+   daily filter, SPY on "XNYS": == pandas oracle bit for bit: True, live == backtest bit for bit: True; W0909 (721 bars straddle a session's close)
+   daily filter, NQ on "CMES": == pandas oracle bit for bit: True, live == backtest bit for bit: True; W0909 (5 bars straddle a session's close)

@@ -68,6 +68,63 @@ UT Bot's stop is defined in terms of its own previous value (`stop = max(prev_st
 
 It now trades as a `@strategy` (section 5 of [strategies.py](strategies.py)), following the script's strategy rules: a buy goes long and a sell goes short at the next open, an opposite signal reverses, and there's no stop or target. The script sets no size and no costs, so the report uses 100% of equity per trade and runs it twice: without costs, and with the ATR Trend script's BTC costs. It also runs a 300-run random-entry control (same number of entries, same sides, same reversal rule). The strategy matches an independent simulator in [reference_sims.py](reference_sims.py), whose signal is the Pine transcription rather than the Weir port, bit for bit on equity and on every trade, on both engines. On real data it loses. With no costs it makes 8,926 trades in 1.9 years, returns −61.8% and has a Sharpe of −1.02, beating only 8% of the random-entry runs. With ATR Trend's BTC costs, the account goes to zero.
 
+## A daily trend filter: the 00:00 label
+
+Many published strategies add a higher-timeframe filter, such as trading a 15-minute signal only while the daily trend is up. The usual way to build one in pandas looks ahead. Section 6 of [strategies.py](strategies.py) measures by how much in three markets, with Weir's `timeframe` ([design 0018](../../docs/design/0018-timeframes.md)) as the correct version. Its output is in [results.txt](results.txt), from a run on 6 December 2026 on the data fetched that day (sections 1–5 there are from 3 December). The SPY and NQ figures move with Yahoo's window, so a later run gives somewhat different numbers.
+
+**The filter:** long while the last completed day's close is above its 20-day SMA, entering and exiting at the next bar's open, with 100% of equity. It has three versions:
+
+- **Correct:** `day = timeframe("1D", calendar=..., bar=...)`, then `day.last(close) > rolling_mean(day.last(close), 20)`. A day counts as closed on the bar whose end reaches the day's end, and its value is held until the next day closes.
+- **One bar late:** the same, acting one bar after the day closes.
+- **The naive pandas join, the bug:** `close.resample("1D").last()`, a 20-day SMA on it, reindexed onto the bars with `ffill`.
+
+**Why the naive join looks ahead.** `resample("1D")` labels each day by its start, 00:00 UTC. Reindexed onto the bars and forward-filled, day D's close lands on the first bar of day D, so every bar of day D sees the close that day D will end with. The label says when the day starts, not when its close is known. The naive filter differs from the correct one only around the days the trend flips (10–16% of bars), but on those it acts at the start of the day, on that day's close.
+
+| Market | Data | Calendar | A day is | It closes on |
+|---|---|---|---|---|
+| Crypto | BTC/USDT 15m (Binance) | `"24/7"` | 00:00 to 00:00 UTC | the 23:45 bar, so its order fills at the 00:00 open |
+| Stocks | SPY 1h (Yahoo) | `"XNYS"` | 09:30 to 16:00 New York time, 13:00 on half days | the 15:30 bar, so its order fills at the next session's 09:30 open |
+| Futures | NQ 1h (Yahoo) | `"CMES"` | 17:00 to 16:00 Chicago time, labelled by the day it ends | the 15:00 bar (Chicago time) |
+
+**NQ: why Sunday evening belongs to Monday.** CME Globex trades the equity index futures from 17:00 to 16:00 Chicago time, with a one-hour break. The session that opens on Sunday at 17:00 closes on Monday at 16:00, and the exchange gives it Monday's trade date, as it does every session (Monday 17:00 to Tuesday 16:00 is Tuesday). The `"CMES"` calendar, from `exchange_calendars`, follows the exchange: Sunday evening's bars are part of Monday's daily bar, and Friday's close stays the last completed day through Sunday evening and Monday, until the bar that ends at 16:00 on Monday. A UTC day, the naive join's, cuts every session at 18:00 Chicago time (19:00 in summer). On SPY the UTC day happens to contain the whole session, so only the label is wrong there.
+
+**The filter alone** (no costs, then the study's costs for the market: BTC as ATR Trend, SPY one cent per fill, NQ $2.50 per contract and one tick):
+
+| Market | Version | Sharpe (95% CI) | Return | With costs | Entries | In market |
+|---|---|---|---:|---|---:|---:|
+| BTC, Dec 2024 – Oct 2026 | Buy and hold | −0.06 (−1.48 to +1.36) | −19.7% | | 1 | 100% |
+| | **Correct** | **+0.28** (−1.14 to +1.70) | +7.8% | +0.22, +4.4% | 38 | 46% |
+| | One bar late | +0.28 (−1.13 to +1.70) | +8.0% | +0.22, +4.6% | 38 | 46% |
+| | **Naive join (bug)** | **+3.99** (+2.56 to +5.43) | +616.6% | +3.94, +594.4% | 38 | 46% |
+| BTC, 2023 – 2025 (the design's prototype window) | Buy and hold | +1.42 (+0.29 to +2.55) | +430.5% | | 1 | 100% |
+| | **Correct** | **+0.72** (−0.41 to +1.85) | +73.9% | +0.66, +64.0% | 66 | 54% |
+| | One bar late | +0.73 (−0.40 to +1.87) | +76.7% | +0.68, +66.7% | 66 | 54% |
+| | **Naive join (bug)** | **+4.54** (+3.39 to +5.68) | +8,362% | +4.49, +7,893% | 66 | 54% |
+| SPY, Jan 2024 – Dec 2026 | Buy and hold | +0.99 (−0.14 to +2.13) | +53.4% | | 1 | 100% |
+| | **Correct** | **+0.60** (−0.53 to +1.73) | +16.4% | +0.59, +16.2% | 42 | 66% |
+| | One bar late | +0.68 (−0.45 to +1.81) | +19.3% | +0.67, +19.2% | 42 | 66% |
+| | **Naive join (bug)** | **+2.18** (+1.04 to +3.31) | +70.1% | +2.17, +69.8% | 42 | 66% |
+| NQ, Jul 2024 – Dec 2026 | Buy and hold | +0.62 (−0.63 to +1.86) | +31.2% | | 1 | 100% |
+| | **Correct** | **+0.14** (−1.10 to +1.39) | +2.6% | +0.14, +2.5% | 42 | 60% |
+| | One bar late | +0.11 (−1.14 to +1.36) | +1.5% | +0.11, +1.3% | 42 | 60% |
+| | **Naive join (bug)** | **+4.12** (+2.86 to +5.39) | +331.8% | +4.12, +331.2% | 49 | 60% |
+
+- **In every market the bug alone produces a significant-looking filter.** The correct filter's Sharpe is between +0.14 and +0.72, with every interval spanning zero, and in three of the four rows it trails buy-and-hold. The naive join reports between +2.18 and +4.54, with every interval above +1.
+- **One bar late changes little:** within 0.08 of the correct Sharpe everywhere, sometimes above it.
+
+**With ATR Trend and UT Bot** (BTC/USDT 15m, Dec 2024 – Oct 2026, the daily filter on long entries only, with each script's settings from sections 1 and 5, and the 300-run random-entry control):
+
+| Strategy | Version | Sharpe (95% CI) | Return | Trades | Beats random entries |
+|---|---|---|---:|---:|---:|
+| ATR Trend + MA, script's costs | Correct | −1.13 (−2.54 to +0.29) | −5.1% | 201 | 11% |
+| | Naive join (bug) | −0.62 (−2.03 to +0.80) | −3.1% | 214 | 24% |
+| UT Bot, no costs | Correct | −0.47 (−1.88 to +0.95) | −36.9% | 4,120 | 22% |
+| | Naive join (bug) | **+1.87** (+0.45 to +3.29) | +221.7% | 4,126 | **100%** |
+
+The filter doesn't rescue either strategy: unfiltered, ATR Trend has a Sharpe of −1.41 and UT Bot −1.02. With the naive join, UT Bot turns into a strategy that beats every random-entry run, from the bias alone.
+
+**Checks.** On the real data in each market, the filter from `timeframe` equals a pandas oracle bit for bit: days grouped as UTC days or as `exchange_calendars`' own sessions, a partial first day dropped, the SMA over the days, and each bar joined to the latest day whose end is at or before the bar's end. Its live output equals its backtest. [tests/test_timeframes_validation.py](../../tests/test_timeframes_validation.py) repeats the oracle check on synthetic data in each market, on both engines, and shows that the naive join differs and fails the prefix test (a backtest of the first *k* bars must equal the first *k* outputs of the whole). Yahoo's last SPY bar of the day, 15:30 to 16:00, is half as long as the others, and NQ's last bar on a half day runs from 11:30 to the 12:00 close. Both raise warning W0909 (a bar straddling a session's close). Each still closes its day, as it should. [filter_timing.py](filter_timing.py) reproduces the design prototype's BTC figures, which held each day's position from the open of the bar that decided it, one bar early, next to the same calculation timed as the orders fill. Its output is in [filter_timing.txt](filter_timing.txt).
+
 ## Caveats
 
 - **The ports are faithful readings of the published Pine source**, but they have not been verified trade by trade against TradingView. Pine can't be run outside TradingView.
@@ -81,8 +138,8 @@ It now trades as a `@strategy` (section 5 of [strategies.py](strategies.py)), fo
 ## Reproduce
 
 ```bash
-pip install yfinance pandas numpy
-python fetch_data.py     # ~15 MB into ./data (git-ignored)
+pip install yfinance pandas numpy exchange_calendars
+python fetch_data.py     # ~20 MB into ./data (git-ignored)
 python strategies.py
 ```
 
