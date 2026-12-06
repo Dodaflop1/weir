@@ -1,0 +1,2 @@
+date,run_id,scan,symbols_scanned,quotes_missing,candidates,empty_bars,stock_days_1m,eligible_1m,stock_days_5m,eligible_5m,setups_1m pattern,trades_1m pattern,pnl_1m pattern,setups_5m pattern,trades_5m pattern,pnl_5m pattern,live_equals_backtest,control_runs,fingerprint,run_utc,late,weir_version,engine_lib,research_py,python
+2026-12-04,2026-12-06T11:10:19.011122Z,screener,6213,0,510,0,101,36,93,30,3,3,-481.80495409267127,1,1,-324.67458959491756,True,300,fd240828cd64887c,2026-12-06T11:10Z,False,0.4.0,f364909f2f8cf532,7bd145cb99eb5d34,3.13.18
