@@ -76,12 +76,10 @@ That gives 81 months (2020-02 to 2026-10) and **208 distinct coins that were eve
 - **Buy-and-hold BTC** on the same 15-minute grid.
 - **Comparisons** with case study 3's daily results, and with the audit's BTC-only 15-minute results, which are re-run here with the audit's own code on this panel's BTC bars.
 
-**Running in groups of coins.** A single 208-coin backtest needs about 12.7 GB, because Weir lays the panel out as a dense timestamps × instruments grid. That is 239,464 × 208 cells, of which only 15% hold a bar. So [study.py](study.py) runs each strategy in 4 groups of 52 coins:
+**One panel.** Each strategy runs as a single 208-coin panel backtest. The grid is 239,464 timestamps × 208 coins, but only 15% of its cells hold a bar, and Weir runs a panel on its bars alone ([design 0004, §12](../../docs/design/0004-cross-sectional.md#12-sparse-panels-as-built-luc-57)), so one backtest of ATR Trend peaks at {PEAK} instead of 12.7 GB.
 
-- Every group keeps `sleeves=208` and the full capital, so each sleeve is still $10,000.
-- Each group is given the whole panel's delisting flags.
-- The account is the sum of the groups' accounts minus 3 × capital, since each group's idle sleeves hold cash.
-- A test checks that a grouped run equals a single panel run: every bar exactly, and the account to 1e-12.
+- Before that change, [study.py](study.py) ran each strategy in 4 groups of 52 coins and rebuilt the account from them (each group with `sleeves=208`, the whole panel's delisting flags, and the account as the sum of the groups' accounts minus 3 × capital).
+- The tests keep that grouped run as a check: one panel run equals it on every bar exactly, and on the account to 1e-12. {CHECK}
 
 ## Results
 
