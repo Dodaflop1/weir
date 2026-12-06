@@ -273,81 +273,105 @@ python bench/panel_layout_bench.py --quick   # smaller panels, prints only
 returned frames. The panels are daily: N instruments, each listed over one span, with 1% of bars
 missing.
 
-What the profile shows:
+What the profile showed before the fix:
 
 - **Python side: long is cheaper.** It skips `lay_out` and `gather`. On a strategy or a portfolio,
   which have many outputs, that saves 60 to 130 ms.
 - **FFI:** `batch_panel_long` copied the `t` and `lane` indices from `intp` to `uintp` on every
   call. It now passes a view (about 2 ms per 1.2 M cells).
-- **Engine call: long is slower at high presence.** This is the regression LUC-68 measured. An
-  instrumented build splits the call (500 × 2,520 at 92%, ms, dense / long):
+- **Engine call: long was slower at high presence.** This is the regression LUC-68 measured. An
+  instrumented build split the call (500 × 2,520 at 92%, ms, dense / long):
 
   | Program | Layout | Gather inputs | Node loop | Scatter outputs |
   |---|---:|---:|---:|---:|
   | plain signal | 1.3 / 7.3 | 2.9 / 5.5 | 14.8 / 17.4 | 1.8 / 5.3 |
   | portfolio | 1.5 / 9.5 | 23 / 37 | 465 / 410 | 95 / 189 |
 
-  The node loop is the same code in both (`execute`), within noise. The extra time is in
-  `Layout::long` and in the transposition around the loop. `run_long` walks the cells lane after
-  lane (`cell`, step → cell), so it reads the timestamp-major inputs and writes the
-  timestamp-major outputs with a stride of about N cells. Nearly every access misses the cache.
-  The dense path does the same transposition in numpy, in timestamp order.
+  The node loop is the same code in both (`execute`), within noise. The extra time was in
+  `Layout::long` and in the transposition around the loop. `run_long` walked the cells lane after
+  lane (`cell`, step → cell), so it read the timestamp-major inputs and wrote the timestamp-major
+  outputs with a stride of about N cells. Nearly every access missed the cache. The dense path does
+  the same transposition in numpy, in timestamp order.
 
-**Proposed engine fix (not applied here; it touches `engine/src/panel.rs`):** `Layout::long`
-returns each cell's step (`pos`, cell → step) instead of `cell`. `run_long` then gathers the inputs
-(`compact[pos[i]] = input[i]`) and scatters the outputs (`out[i] = column[pos[i]]`) in cell order.
-The timestamp-major side is then read and written sequentially. The memory is unchanged, since
-`pos` is the same size as `cell`. The node loop is untouched, so the bits are unchanged. A
-prototype passes `cargo test` (the planted `LongLaneOffByOne` and `AbsentStepsNan` bugs are still
-caught) and the panel tests. With it, long against dense at 92% measured 1.00 (plain signal), 1.02
-(`cs_*`), 0.92 (strategy) and 0.91 (portfolio), and 1.00 or less at every other presence. Without
-it, the same run measured 1.71, 1.22, 1.04 and 0.97. Noise on this machine is about ±15%.
+**The fix (`engine/src/panel.rs`):** `Layout::long` returns each cell's step (`pos`, cell → step)
+instead of `cell`. `run_long` gathers the inputs (`compact[pos[i]] = input[i]`) and scatters the
+outputs (`out[i] = column[pos[i]]`) in cell order, so the timestamp-major side is read and written
+sequentially. The memory is unchanged, since `pos` is the same size as `cell`. The node loop is
+untouched, so the bits are unchanged.
 
-**Why not a dense fallback above a presence threshold:** a threshold helps only signals with few
-outputs (dense is about 15% faster at 92% today). Strategies and portfolios are as fast or faster
-on long at every presence, because dense pays `lay_out` and `gather` in Python. Dense also costs
-memory in proportion to timestamps × instruments for every output, so one presence number can't
-choose well for every program.
+Long / dense on the Rust engine, 500 × 2,520, before (`main`) and after the fix. Both runs use
+this script, with dense and long alternating and the median of 15 pairs' ratios:
+
+| Present | Plain signal | `cs_*` signal | Strategy | Portfolio |
+|---:|---:|---:|---:|---:|
+| 100% | 0.97 → 0.93 | 1.09 → 1.00 | 0.92 → 0.94 | 0.90 → 0.87 |
+| 92% | 1.16 → 0.98 | 1.15 → 1.02 | 0.99 → 0.96 | 1.00 → 0.90 |
+| 50% | 0.99 → 0.86 | 0.96 → 0.90 | 0.89 → 0.91 | 0.83 → 0.81 |
+| 15% | 0.66 → 0.72 | 0.75 → 0.81 | 0.91 → 0.91 | 0.71 → 0.73 |
+
+A separate check with 31 alternating pairs gave long / dense at 92% of 1.20 → 0.99 (plain signal)
+and 1.15 → 1.02 (`cs_*`), and at 100% of 1.10 → 1.01 and 0.98 → 0.94. Noise on this machine is
+about ±15% for one run, less for a median of pairs. The engine call alone is still a few ms slower
+on long for one-output signals at high presence; long saves that much in Python (`lay_out` and
+`gather`).
+
+Memory on the sparse panel of `bench/panel_memory.py` (50,000 × 200, 15% present) is unchanged by
+the fix. The engine's working memory is the same before and after (57, 68, 308 and 411 MB for the
+four programs), and the peak RSS is within ±12 MB, which is allocator noise.
+
+**Why not a dense fallback above a presence threshold:** before the fix, a threshold would have
+helped only signals with few outputs. Strategies and portfolios were already as fast or faster on
+long at every presence, because dense pays `lay_out` and `gather` in Python. Dense also costs memory
+in proportion to timestamps × instruments for every output. After the fix, there is nothing for a
+threshold to win.
+
+**Tests:** dense == long, bit for bit, at 100%, 92%, 50% and 15% presence and with an instrument
+absent for a stretch in the middle of its history. In Rust this covers `cs` programs, programs with
+every stateful kernel kind, the panel strategy and portfolios, and the gap case is also checked
+against each lane run alone and with absent lanes stepped on NaN. In Python
+(`tests/test_sparse_panels.py`) it covers the four programs above on both engines. A planted bug,
+`LongScatterNextStep` (cell i scattered from step `pos[i] + 1`), is caught by every one of these
+checks.
 
 <!-- generated by bench/panel_layout_bench.py: everything between these markers is rewritten -->
 
 Machine: Linux 6.18.44-fc-v1252, Intel(R) Xeon(R) Processor @ 2.30GHz (4 logical CPUs), Python 3.13.18, numpy 2.5.3, pandas 3.0.5, weir 0.4.0 (rustc 1.97.0).
 
-Milliseconds, medians; each stage cell is dense / long.
+Milliseconds, medians of runs alternating dense and long; long / dense is the median of the pairs' ratios. Each stage cell is dense / long.
 
 | Engine | Panel | Present | Program | Dense | Long | Long / dense | Layout (Python) | FFI copies | Engine call | Back to long rows | Result |
 |---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| rust | 500 × 2,520 | 100% | signal | 71.0 | 74.8 | 1.05 | 26.9 / 20.7 | 2.2 / 0.1 | 37.3 / 52.2 | 3.1 / 0.0 | 1.3 / 1.6 |
-| rust | 500 × 2,520 | 100% | cs_signal | 96.5 | 86.0 | 0.89 | 28.4 / 20.9 | 2.5 / 0.1 | 58.9 / 63.6 | 3.1 / 0.0 | 2.5 / 1.3 |
-| rust | 500 × 2,520 | 100% | strategy | 1,061 | 941 | 0.89 | 66.0 / 26.7 | 2.4 / 0.2 | 306 / 338 | 90.9 / 0.0 | 587 / 580 |
-| rust | 500 × 2,520 | 100% | portfolio | 1,191 | 1,061 | 0.89 | 106 / 78.8 | 2.5 / 0.2 | 664 / 707 | 132 / 0.0 | 277 / 277 |
-| rust | 500 × 2,520 | 92% | signal | 47.4 | 54.7 | 1.15 | 22.7 / 16.9 | 1.9 / 0.1 | 19.3 / 35.4 | 2.2 / 0.0 | 0.9 / 1.1 |
-| rust | 500 × 2,520 | 92% | cs_signal | 66.2 | 75.4 | 1.14 | 25.0 / 18.9 | 1.9 / 0.1 | 35.8 / 55.6 | 2.6 / 0.0 | 1.0 / 1.0 |
-| rust | 500 × 2,520 | 92% | strategy | 1,080 | 1,060 | 0.98 | 60.3 / 25.3 | 2.0 / 0.2 | 273 / 382 | 75.2 / 0.0 | 669 / 648 |
-| rust | 500 × 2,520 | 92% | portfolio | 1,103 | 1,124 | 1.02 | 105 / 63.6 | 2.2 / 0.2 | 592 / 787 | 127 / 0.0 | 264 / 266 |
-| rust | 500 × 2,520 | 50% | signal | 24.3 | 24.5 | 1.01 | 11.7 / 8.5 | 1.2 / 0.1 | 9.6 / 15.4 | 1.4 / 0.0 | 0.5 / 0.5 |
-| rust | 500 × 2,520 | 50% | cs_signal | 33.9 | 32.8 | 0.97 | 12.4 / 8.7 | 1.2 / 0.1 | 18.2 / 23.5 | 1.4 / 0.0 | 0.5 / 0.5 |
-| rust | 500 × 2,520 | 50% | strategy | 768 | 677 | 0.88 | 36.2 / 14.2 | 1.5 / 0.2 | 162 / 179 | 60.5 / 0.0 | 504 / 481 |
-| rust | 500 × 2,520 | 50% | portfolio | 625 | 546 | 0.87 | 58.7 / 32.8 | 1.6 / 0.2 | 330 / 369 | 86.2 / 0.0 | 139 / 138 |
-| rust | 500 × 2,520 | 15% | signal | 9.3 | 7.1 | 0.76 | 4.3 / 3.1 | 0.5 / 0.0 | 3.9 / 3.7 | 0.4 / 0.0 | 0.2 / 0.2 |
-| rust | 500 × 2,520 | 15% | cs_signal | 14.9 | 12.9 | 0.87 | 4.4 / 3.2 | 0.5 / 0.1 | 9.3 / 9.4 | 0.4 / 0.0 | 0.2 / 0.3 |
-| rust | 500 × 2,520 | 15% | strategy | 477 | 372 | 0.78 | 17.9 / 4.6 | 0.9 / 0.1 | 78.6 / 40.6 | 6.7 / 0.0 | 378 / 326 |
-| rust | 500 × 2,520 | 15% | portfolio | 199 | 144 | 0.72 | 19.5 / 10.6 | 0.8 / 0.2 | 130 / 92.2 | 9.4 / 0.0 | 39.7 / 40.6 |
-| python | 50 × 250 | 100% | signal | 11.1 | 11.5 | 1.03 | 0.7 / 0.7 | 0.0 / 0.0 | 10.3 / 10.7 | 0.1 / 0.0 | 0.1 / 0.1 |
-| python | 50 × 250 | 100% | cs_signal | 12.4 | 12.7 | 1.02 | 0.7 / 0.7 | 0.0 / 0.0 | 11.6 / 11.9 | 0.1 / 0.0 | 0.1 / 0.1 |
-| python | 50 × 250 | 100% | strategy | 123 | 98.5 | 0.80 | 1.3 / 1.1 | 0.0 / 0.0 | 86.3 / 63.6 | 0.4 / 0.0 | 34.9 / 33.7 |
-| python | 50 × 250 | 100% | portfolio | 71.6 | 71.4 | 1.00 | 2.1 / 1.8 | 0.0 / 0.0 | 63.6 / 63.9 | 0.5 / 0.0 | 5.4 / 5.6 |
-| python | 50 × 250 | 92% | signal | 10.4 | 10.5 | 1.01 | 0.7 / 0.7 | 0.0 / 0.0 | 9.6 / 9.8 | 0.1 / 0.0 | 0.1 / 0.1 |
-| python | 50 × 250 | 92% | cs_signal | 11.8 | 12.3 | 1.04 | 0.7 / 0.7 | 0.0 / 0.0 | 11.0 / 11.6 | 0.1 / 0.0 | 0.1 / 0.1 |
-| python | 50 × 250 | 92% | strategy | 97.9 | 109 | 1.11 | 1.2 / 1.2 | 0.0 / 0.0 | 60.0 / 63.8 | 0.3 / 0.0 | 36.4 / 44.1 |
-| python | 50 × 250 | 92% | portfolio | 64.6 | 66.8 | 1.04 | 2.1 / 1.7 | 0.0 / 0.0 | 56.6 / 59.2 | 0.4 / 0.0 | 5.4 / 6.0 |
-| python | 50 × 250 | 50% | signal | 6.0 | 5.8 | 0.98 | 0.6 / 0.6 | 0.0 / 0.0 | 5.3 / 5.2 | 0.0 / 0.0 | 0.1 / 0.1 |
-| python | 50 × 250 | 50% | cs_signal | 7.7 | 7.8 | 1.02 | 0.6 / 0.6 | 0.0 / 0.0 | 6.9 / 7.2 | 0.0 / 0.0 | 0.1 / 0.1 |
-| python | 50 × 250 | 50% | strategy | 92.9 | 69.5 | 0.75 | 1.1 / 0.9 | 0.0 / 0.0 | 56.3 / 35.1 | 0.2 / 0.0 | 35.3 / 33.4 |
-| python | 50 × 250 | 50% | portfolio | 39.3 | 38.4 | 0.98 | 1.5 / 1.3 | 0.0 / 0.0 | 33.3 / 32.9 | 0.3 / 0.0 | 4.2 / 4.2 |
-| python | 50 × 250 | 15% | signal | 2.3 | 2.2 | 0.98 | 0.6 / 0.5 | 0.0 / 0.0 | 1.6 / 1.6 | 0.0 / 0.0 | 0.1 / 0.1 |
-| python | 50 × 250 | 15% | cs_signal | 3.2 | 3.2 | 0.99 | 0.6 / 0.5 | 0.0 / 0.0 | 2.6 / 2.6 | 0.0 / 0.0 | 0.1 / 0.1 |
-| python | 50 × 250 | 15% | strategy | 46.7 | 47.0 | 1.01 | 0.9 / 0.9 | 0.0 / 0.0 | 13.6 / 13.3 | 0.1 / 0.0 | 32.2 / 32.7 |
-| python | 50 × 250 | 15% | portfolio | 18.3 | 17.4 | 0.95 | 1.3 / 1.3 | 0.0 / 0.0 | 14.7 / 14.0 | 0.1 / 0.0 | 2.1 / 2.1 |
+| rust | 500 × 2,520 | 100% | signal | 73.3 | 67.9 | 0.93 | 26.5 / 21.6 | 2.2 / 0.1 | 40.0 / 44.5 | 3.1 / 0.0 | 1.3 / 1.6 |
+| rust | 500 × 2,520 | 100% | cs_signal | 90.0 | 91.7 | 1.00 | 26.6 / 21.4 | 2.1 / 0.1 | 55.0 / 68.4 | 3.3 / 0.0 | 3.0 / 1.6 |
+| rust | 500 × 2,520 | 100% | strategy | 1,036 | 966 | 0.94 | 62.9 / 28.7 | 2.4 / 0.2 | 310 / 339 | 78.6 / 0.0 | 583 / 598 |
+| rust | 500 × 2,520 | 100% | portfolio | 1,213 | 1,052 | 0.87 | 114 / 76.6 | 2.7 / 0.2 | 671 / 689 | 133 / 0.0 | 292 / 284 |
+| rust | 500 × 2,520 | 92% | signal | 57.8 | 56.0 | 0.98 | 27.2 / 20.5 | 1.9 / 0.1 | 24.1 / 33.9 | 3.1 / 0.0 | 1.0 / 1.5 |
+| rust | 500 × 2,520 | 92% | cs_signal | 62.5 | 64.3 | 1.02 | 23.7 / 18.2 | 1.7 / 0.1 | 33.8 / 44.8 | 2.5 / 0.0 | 0.9 / 1.1 |
+| rust | 500 × 2,520 | 92% | strategy | 988 | 927 | 0.96 | 57.0 / 23.8 | 1.9 / 0.2 | 257 / 313 | 74.5 / 0.0 | 598 / 599 |
+| rust | 500 × 2,520 | 92% | portfolio | 1,115 | 998 | 0.90 | 95.0 / 69.9 | 2.0 / 0.2 | 623 / 664 | 127 / 0.0 | 259 / 264 |
+| rust | 500 × 2,520 | 50% | signal | 22.4 | 19.1 | 0.86 | 9.9 / 8.0 | 1.1 / 0.1 | 9.7 / 10.6 | 1.2 / 0.0 | 0.4 / 0.5 |
+| rust | 500 × 2,520 | 50% | cs_signal | 33.3 | 29.1 | 0.90 | 10.5 / 9.0 | 1.2 / 0.1 | 19.4 / 19.8 | 1.6 / 0.0 | 0.5 / 0.5 |
+| rust | 500 × 2,520 | 50% | strategy | 706 | 670 | 0.91 | 35.8 / 13.3 | 1.4 / 0.2 | 160 / 167 | 59.4 / 0.0 | 458 / 487 |
+| rust | 500 × 2,520 | 50% | portfolio | 623 | 511 | 0.81 | 58.0 / 33.9 | 1.6 / 0.2 | 339 / 348 | 88.1 / 0.0 | 133 / 136 |
+| rust | 500 × 2,520 | 15% | signal | 9.0 | 6.1 | 0.72 | 4.1 / 2.8 | 0.4 / 0.0 | 3.8 / 3.0 | 0.3 / 0.0 | 0.2 / 0.2 |
+| rust | 500 × 2,520 | 15% | cs_signal | 13.9 | 11.3 | 0.81 | 4.1 / 2.8 | 0.4 / 0.0 | 8.9 / 8.2 | 0.4 / 0.0 | 0.2 / 0.2 |
+| rust | 500 × 2,520 | 15% | strategy | 476 | 439 | 0.91 | 16.8 / 5.5 | 0.9 / 0.2 | 79.1 / 55.8 | 7.7 / 0.0 | 373 / 377 |
+| rust | 500 × 2,520 | 15% | portfolio | 223 | 163 | 0.73 | 20.8 / 10.7 | 0.7 / 0.2 | 150 / 110 | 10.8 / 0.0 | 41.1 / 41.3 |
+| python | 50 × 250 | 100% | signal | 11.8 | 11.4 | 0.98 | 0.7 / 0.7 | 0.0 / 0.0 | 10.9 / 10.6 | 0.1 / 0.0 | 0.1 / 0.1 |
+| python | 50 × 250 | 100% | cs_signal | 13.0 | 13.1 | 1.03 | 0.7 / 0.7 | 0.0 / 0.0 | 12.1 / 12.3 | 0.1 / 0.0 | 0.1 / 0.1 |
+| python | 50 × 250 | 100% | strategy | 101 | 100 | 0.99 | 1.3 / 1.1 | 0.0 / 0.0 | 64.7 / 64.8 | 0.3 / 0.0 | 34.6 / 33.9 |
+| python | 50 × 250 | 100% | portfolio | 71.0 | 70.6 | 0.99 | 2.0 / 1.8 | 0.0 / 0.0 | 63.2 / 63.7 | 0.5 / 0.0 | 5.4 / 5.1 |
+| python | 50 × 250 | 92% | signal | 11.1 | 11.1 | 1.00 | 0.7 / 0.7 | 0.0 / 0.0 | 10.2 / 10.3 | 0.1 / 0.0 | 0.1 / 0.1 |
+| python | 50 × 250 | 92% | cs_signal | 12.3 | 12.8 | 1.03 | 0.7 / 0.6 | 0.0 / 0.0 | 11.5 / 12.1 | 0.1 / 0.0 | 0.1 / 0.1 |
+| python | 50 × 250 | 92% | strategy | 98.8 | 97.6 | 0.98 | 1.2 / 1.1 | 0.0 / 0.0 | 60.9 / 61.0 | 0.3 / 0.0 | 36.3 / 35.5 |
+| python | 50 × 250 | 92% | portfolio | 68.0 | 67.8 | 1.00 | 1.8 / 1.8 | 0.0 / 0.0 | 59.7 / 60.4 | 0.4 / 0.0 | 5.9 / 5.5 |
+| python | 50 × 250 | 50% | signal | 5.9 | 5.8 | 0.97 | 0.7 / 0.6 | 0.0 / 0.0 | 5.1 / 5.1 | 0.0 / 0.0 | 0.1 / 0.1 |
+| python | 50 × 250 | 50% | cs_signal | 7.2 | 7.3 | 1.02 | 0.7 / 0.6 | 0.0 / 0.0 | 6.5 / 6.6 | 0.0 / 0.0 | 0.1 / 0.1 |
+| python | 50 × 250 | 50% | strategy | 69.5 | 69.1 | 1.00 | 1.1 / 0.9 | 0.0 / 0.0 | 34.3 / 34.4 | 0.2 / 0.0 | 33.8 / 33.5 |
+| python | 50 × 250 | 50% | portfolio | 38.2 | 37.8 | 0.99 | 1.4 / 1.4 | 0.0 / 0.0 | 32.3 / 32.3 | 0.3 / 0.0 | 4.2 / 4.1 |
+| python | 50 × 250 | 15% | signal | 2.2 | 2.2 | 0.97 | 0.5 / 0.5 | 0.0 / 0.0 | 1.7 / 1.6 | 0.0 / 0.0 | 0.1 / 0.1 |
+| python | 50 × 250 | 15% | cs_signal | 3.2 | 3.0 | 0.93 | 0.5 / 0.5 | 0.0 / 0.0 | 2.6 / 2.4 | 0.0 / 0.0 | 0.1 / 0.1 |
+| python | 50 × 250 | 15% | strategy | 45.1 | 44.3 | 0.98 | 0.9 / 0.8 | 0.0 / 0.0 | 13.0 / 12.7 | 0.1 / 0.0 | 31.2 / 30.8 |
+| python | 50 × 250 | 15% | portfolio | 17.6 | 16.9 | 0.95 | 1.3 / 1.1 | 0.0 / 0.0 | 14.2 / 13.7 | 0.1 / 0.0 | 2.0 / 2.0 |
 
 <!-- end generated -->
