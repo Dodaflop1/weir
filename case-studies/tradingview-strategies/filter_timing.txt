@@ -1,0 +1,30 @@
+1. THE PROTOTYPE'S BTC FIGURES (design 0018 §7), 2023-2025, plain pandas, Sharpe as in strategies.py
+   105,211 bars, 2023-01-01 -> 2025-12-31
+   buy and hold                       Sharpe +1.42 (95% CI +0.29 to +2.55) | return +430.5%
+   correct, one bar early (prototype) Sharpe +0.81 (95% CI -0.32 to +1.94) | return +89.5%
+   correct, as filled                 Sharpe +0.72 (95% CI -0.41 to +1.85) | return +73.9%
+   naive, one bar early (prototype)   Sharpe +4.56 (95% CI +3.41 to +5.70) | return +8,634.6%
+   naive, as filled                   Sharpe +4.54 (95% CI +3.39 to +5.68) | return +8,362.2%
+
+2. ONE BAR LATE AGAINST CORRECT: bars where the filter differs, of all bars
+   BTCUSDT_15m            76 of 67,200 bars (0.11%)
+   BTCUSDT_15m_2023_2025  131 of 105,211 bars (0.12%)
+   SPY_1h                 83 of 5,065 bars (1.64%)
+   NQ_1h                  83 of 13,681 bars (0.61%)
+
+3. NQ BARS OUTSIDE THE CMES SESSIONS (in no day for Weir and the oracle; kept by the naive UTC join)
+   30 bars
+   2025-01-08 Wed: 7 (17:00, 18:00, 19:00, 20:00, 21:00, 22:00, 23:00 Chicago time)
+   2025-01-09 Thu: 9 (00:00, 01:00, 02:00, 03:00, 04:00, 05:00, 06:00, 07:00, 08:00 Chicago time)
+   2025-05-15 Thu: 1 (16:00 Chicago time)
+   2025-10-13 Mon: 1 (16:00 Chicago time)
+   2025-11-06 Thu: 1 (16:00 Chicago time)
+   2026-02-04 Wed: 1 (16:00 Chicago time)
+   2026-04-02 Thu: 6 (17:00, 18:00, 19:00, 20:00, 21:00, 22:00 Chicago time)
+   2026-09-25 Fri: 1 (16:00 Chicago time)
+   2026-10-06 Tue: 1 (16:00 Chicago time)
+   2026-10-30 Fri: 1 (16:00 Chicago time)
+   2026-11-09 Mon: 1 (16:00 Chicago time)
+
+4. SPY WITH bar="30min" INSTEAD OF "1h"
+   the same filter on every bar: True

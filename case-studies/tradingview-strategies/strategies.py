@@ -26,11 +26,16 @@ bar, Friday's close) are Weir session rules, and its orders a resting limit
 entry, a break-even target and a market-on-close exit. The hand-written simulators these
 strategies used before the order layer existed are kept in
 `reference_sims.py`, as test oracles.
+
+Section 6 is a daily trend filter in three markets (design 0018): Weir's
+`timeframe` against the usual pandas join, which looks ahead. Its NYSE and CME
+calendars need `exchange_calendars` (pip install weir-signals[calendars]).
 """
 
 import math
 import os
 import sys
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -40,9 +45,9 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", "python"))
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-from weir import (Costs, Orders, Price, Ratio, Time, Volume, contracts, ema, ffill, fillna, from_entry,  # noqa: E402
-                  lag, limit, maximum, notional, percent_of_equity, rolling_max, rolling_mean, rolling_sum, scan,
-                  session_close, session_open, signal, strategy, weekday, where)
+from weir import (Costs, Orders, Price, Ratio, Time, Volume, WeirWarning, contracts, ema, ffill, fillna,  # noqa: E402
+                  from_entry, lag, limit, maximum, notional, percent_of_equity, rolling_max, rolling_mean,
+                  rolling_sum, scan, session_close, session_open, signal, strategy, timeframe, weekday, where)
 from weir.research import random_entry_control  # noqa: E402
 
 NAN = float("nan")
@@ -336,6 +341,172 @@ def run_ut_bot(df, **kw):
 
 
 # =============================================================================
+# 6. A daily trend filter in each market (design 0018, §7)
+#    Weir's `timeframe` against the usual pandas join, on 24/7 crypto (BTC),
+#    an exchange's sessions (SPY on NYSE) and futures sessions (NQ on CME)
+# =============================================================================
+# Each market: its data, calendar, base bar, Sharpe annualisation, and the study's costs for it.
+# Every version trades 100% of equity, so the markets and buy-and-hold read alike. NQ's costs are the
+# Momentum script's ($2.50 per contract and one 0.25 tick per fill): a contract is 20 index units, so
+# $2.50 per contract is $0.125 per unit.
+FILTER_MARKETS = {
+    "BTC": dict(calendar="24/7", bar="15min", periods=365, freq="D",
+                costs=Costs(commission_pct=0.04, slippage=2.0), cost_label="0.04% commission, 2-tick slippage"),
+    "SPY": dict(calendar="XNYS", bar="1h", periods=252, freq="B",
+                costs=Costs(slippage=0.01), cost_label="1 cent slippage per fill"),
+    "NQ": dict(calendar="CMES", bar="1h", periods=252, freq="B",
+               costs=Costs(commission_per_unit=2.50 / 20, slippage=0.25), cost_label="$2.50/contract + 1 tick"),
+}
+SMA_DAYS = 20
+
+
+def daily_up(t, close, *, calendar, bar):
+    """The filter: the last completed day's close is above its 20-day SMA. `day.last(close)` is held
+    on every bar until the next day closes, on the bar whose end reaches the day's end (the 23:45 bar
+    for a UTC day, 15:30 for an NYSE session, 15:00 Chicago time for a CME session)."""
+    day = timeframe("1D", calendar=calendar, bar=bar, t=t)
+    d_close = day.last(close)
+    return d_close > rolling_mean(d_close, SMA_DAYS)     # a 20-day SMA: it steps once per completed day
+
+
+def naive_daily_up(df):
+    """THE BUG, the usual pandas join: daily closes from `resample("1D").last()` (UTC days, labelled
+    by their start, 00:00), a 20-day SMA on them, reindexed onto the bars and forward-filled. Day D's
+    close then appears on D's first bar, a whole day before it is known. On SPY and NQ the UTC day is
+    not the session either. Empty days (weekends, holidays) are dropped before the SMA."""
+    d_close = df["close"].resample("1D").last().dropna()
+    up = (d_close > d_close.rolling(SMA_DAYS).mean()).astype(float)
+    return up.reindex(df.index, method="ffill").fillna(0.0).to_numpy()
+
+
+def daily_filter_strategy(market, version, *, costs=True):
+    """Long while the filter is true, flat otherwise; orders fill at the next bar's open.
+    version: "correct" (`timeframe`), "late" (the same filter one bar late: lagged one base bar, so it
+    acts on the first bar after the day closed), or "naive" (the filter given as an input column)."""
+    m = FILTER_MARKETS[market]
+    deco = strategy(size=percent_of_equity(100), costs=m["costs"] if costs else None, capital=10_000.0)
+    if version == "naive":
+        def naive_filter(open: Price, high: Price, low: Price, close: Price, up: Ratio) -> Orders:
+            return Orders(entry=where(up > 0.5, 1.0, 0.0), exit=up <= 0.5)
+        return deco(naive_filter)
+
+    def daily_filter(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
+        up = flag(daily_up(t, close, calendar=m["calendar"], bar=m["bar"]))
+        if version == "late":
+            up = lag(up, 1, on="bar")
+        return Orders(entry=where(up > 0.5, 1.0, 0.0), exit=up <= 0.5)
+    return deco(daily_filter)
+
+
+def run_daily_filter(market, df, version, *, costs=True):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", WeirWarning)    # W0909 on Yahoo's half bars, see `straddling_bars`
+        kw = {"up": naive_daily_up(df)} if version == "naive" else {}
+        return daily_filter_strategy(market, version, costs=costs).backtest(df, **kw)
+
+
+def straddling_bars(market, df):
+    """W0909: bars that straddle a session's close (Yahoo's last SPY bar, 15:30-16:00, is a half bar
+    stamped like the others, and so are NQ's 11:30 bars on half days that close at 12:00). Each still
+    closes its session, as it should; the warning says the declared bar runs past the close."""
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always", WeirWarning)
+        daily_filter_strategy(market, "correct").backtest(df)
+    return [str(x.message).splitlines()[0] for x in w if issubclass(x.category, WeirWarning)]
+
+
+def filtered_atr_trend_strategy(version, *, slip=2.0, comm=0.0004, capital=10_000.0):
+    """ATR Trend (section 1) with the daily filter on its long entries; shorts unchanged."""
+    m = FILTER_MARKETS["BTC"]
+
+    def orders(trend, ok, sl_pct, tp_pct):
+        flip = (trend != lag(trend, 1)) & (abs(trend) == 1.0)
+        return Orders(entry=where(flip & ((trend < 0.0) | ok), trend, 0.0), when_in_position="ignore",
+                      stop=from_entry(-sl_pct / 100.0), target=from_entry(tp_pct / 100.0))
+
+    deco = strategy(size=percent_of_equity(10), costs=Costs(commission_pct=comm * 100, slippage=slip),
+                    capital=capital)
+    if version == "naive":
+        @deco
+        def atr_trend_naive(open: Price, high: Price, low: Price, close: Price, tp_pct: Ratio, sl_pct: Ratio,
+                            up: Ratio) -> Orders:
+            return orders(atr_trend(high, low, close), up > 0.5, sl_pct, tp_pct)
+        return atr_trend_naive
+
+    @deco
+    def atr_trend_filtered(t: Time, open: Price, high: Price, low: Price, close: Price, tp_pct: Ratio,
+                           sl_pct: Ratio) -> Orders:
+        ok = daily_up(t, close, calendar=m["calendar"], bar=m["bar"])
+        return orders(atr_trend(high, low, close), ok, sl_pct, tp_pct)
+
+    return atr_trend_filtered
+
+
+def filtered_ut_bot_strategy(version, *, capital=10_000.0):
+    """UT Bot (section 5) with the daily filter on its buys; sells unchanged. No costs, as published."""
+    from ut_bot import ut_bot
+    m = FILTER_MARKETS["BTC"]
+
+    def orders(sig, ok):
+        return Orders(entry=where((sig > 0.0) & ~ok, 0.0, sig), when_in_position="reverse")
+
+    deco = strategy(size=percent_of_equity(100), capital=capital)
+    if version == "naive":
+        @deco
+        def ut_bot_naive(open: Price, high: Price, low: Price, close: Price, up: Ratio) -> Orders:
+            return orders(ut_bot(high, low, close), up > 0.5)
+        return ut_bot_naive
+
+    @deco
+    def ut_bot_filtered(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
+        return orders(ut_bot(high, low, close), daily_up(t, close, calendar=m["calendar"], bar=m["bar"]))
+
+    return ut_bot_filtered
+
+
+def daily_filter_oracle(df, bar_us, sessions=None):
+    """The filter computed in pandas the way design 0018 §6 checks it, without Weir's calendars:
+    group the bars into days (UTC days, or the exchange's sessions `(opens, closes)` from
+    `exchange_calendars`), take each day's last close, drop the first day if the data starts partway
+    through it, take a 20-day SMA over the days, and give each bar the latest day whose end is at or
+    before the bar's end (`merge_asof` on t + bar). 1.0 / 0.0, NaN before the first SMA."""
+    t = df.index.as_unit("us").asi8.astype(np.float64)
+    if sessions is None:                                   # UTC days
+        key = t - np.mod(t, 86_400e6)
+        opens = np.unique(key)
+        closes = opens + 86_400e6
+    else:
+        opens, closes = sessions
+        j = np.searchsorted(opens, t, side="right") - 1
+        inside = (j >= 0) & (t < closes[np.maximum(j, 0)])
+        key = np.where(inside, opens[np.maximum(j, 0)], np.nan)
+    first = int(np.searchsorted(closes, t[0], side="right"))      # the first day not over at the first bar
+    days = pd.Series(df["close"].to_numpy()[~np.isnan(key)], index=key[~np.isnan(key)]).groupby(level=0).last()
+    if first < len(opens) and t[0] > opens[first]:
+        days = days.drop(opens[first], errors="ignore")             # a partial first day doesn't count
+    ends = closes[np.searchsorted(opens, days.index.to_numpy())]
+    left = pd.DataFrame({"reach": t + bar_us})
+    right = pd.DataFrame({"end": ends, "k": np.arange(len(ends), dtype=np.float64)})
+    seen = pd.merge_asof(left, right, left_on="reach", right_on="end", direction="backward")["k"].to_numpy()
+    used = np.unique(seen[~np.isnan(seen)]).astype(int)          # the days some bar sees (design §11)
+    d = pd.Series(days.to_numpy()[used])
+    sma = d.rolling(SMA_DAYS).mean()
+    up = np.full(len(ends), NAN)                                  # NaN until the SMA has 20 days, as in Weir
+    up[used] = np.where(sma.isna(), NAN, (d > sma).astype(float))
+    return np.where(np.isnan(seen), NAN, up[np.nan_to_num(seen).astype(int)])
+
+
+def exchange_sessions(code, df):
+    """(opens, closes) in UTC µs from `exchange_calendars`' own schedule, around the data."""
+    import exchange_calendars as xc
+    lo, hi = df.index[0] - pd.Timedelta(days=10), df.index[-1] + pd.Timedelta(days=10)
+    cal = xc.get_calendar(code, start=str(lo.date()), end=str(hi.date()))
+    sch = cal.schedule
+    return (sch["open"].dt.as_unit("us").astype("int64").to_numpy().astype(np.float64),
+            sch["close"].dt.as_unit("us").astype("int64").to_numpy().astype(np.float64))
+
+
+# =============================================================================
 # Statistics
 # =============================================================================
 def counted(eq):
@@ -396,6 +567,120 @@ def parity(sig, **arrays):
     return np.array_equal(ticks, sig.backtest(**arrays), equal_nan=True)
 
 
+def daily_up_signal(market):
+    """The filter alone, as a Weir signal (for the checks and the share of bars where versions differ)."""
+    m = FILTER_MARKETS[market]
+
+    @signal
+    def daily_up_filter(t: Time, close: Price) -> Ratio:
+        return flag(daily_up(t, close, calendar=m["calendar"], bar=m["bar"]))
+    return daily_up_filter
+
+
+def filter_line(label, res, res_costs, market):
+    m = FILTER_MARKETS[market]
+    s, c = (stats(*result(r), periods=m["periods"], freq=m["freq"]) for r in (res, res_costs))
+    entries = int((~np.isnan(res.bars["entry_price"].to_numpy())).sum())
+    exposure = (res.bars["position"].to_numpy() != 0).mean() * 100
+    print(f"      {label:<26} Sharpe {s['sharpe']:+.2f} (95% CI {s['lo']:+.2f} to {s['hi']:+.2f}) | return "
+          f"{s['ret']:+,.1f}% | with costs: Sharpe {c['sharpe']:+.2f} (95% CI {c['lo']:+.2f} to {c['hi']:+.2f}), "
+          f"return {c['ret']:+,.1f}% | {entries} entries, {exposure:.0f}% in market")
+    return {"sharpe": s["sharpe"], "lo": s["lo"], "hi": s["hi"], "ret": s["ret"], "sharpe_costs": c["sharpe"],
+            "ret_costs": c["ret"], "entries": entries, "exposure": exposure}
+
+
+def daily_filter_market(market, df, label):
+    m = FILTER_MARKETS[market]
+    print(f"   {label}, calendar \"{m['calendar']}\", bar=\"{m['bar']}\": "
+          f"{df.index[0]:%Y-%m-%d} -> {df.index[-1]:%Y-%m-%d}, {len(df):,} bars; costs: {m['cost_label']}")
+    bh = stats(df["close"] / df["close"].iloc[0] * 10_000, np.array([]), 10_000, periods=m["periods"], freq=m["freq"])
+    print(f"      {'buy and hold':<26} Sharpe {bh['sharpe']:+.2f} (95% CI {bh['lo']:+.2f} to {bh['hi']:+.2f}) | "
+          f"return {bh['ret']:+,.1f}%")
+    out = {"buy_and_hold": {"sharpe": bh["sharpe"], "lo": bh["lo"], "hi": bh["hi"], "ret": bh["ret"]}}
+    for version, name in (("correct", "correct (timeframe)"), ("late", "correct, one bar late"),
+                          ("naive", "NAIVE PANDAS JOIN (bug)")):
+        out[version] = filter_line(name, run_daily_filter(market, df, version, costs=False),
+                                   run_daily_filter(market, df, version), market)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", WeirWarning)
+        right = daily_up_signal(market).backtest(df)
+    wrong = naive_daily_up(df)
+    known = ~np.isnan(right)
+    share = (right[known] != wrong[known]).mean() * 100
+    print(f"      the naive filter differs from the correct one on {share:.1f}% of bars")
+    out["differs_pct"] = share
+    return out
+
+
+def filtered_line(label, res, periods=365, freq="D"):
+    s = stats(*result(res), periods=periods, freq=freq)
+    print(f"      {label:<26} Sharpe {s['sharpe']:+.2f} (95% CI {s['lo']:+.2f} to {s['hi']:+.2f}) | return "
+          f"{s['ret']:+,.1f}% | max DD {s['dd']:.1f}% | {s['n']} trades, win {s['win']:.0f}%, PF {s['pf']:.2f}")
+    return s
+
+
+def control_line(ctl):
+    print(f"         control: random entries (300 runs, {ctl['entries']} each) Sharpe median {ctl['median']:+.2f}, "
+          f"middle 90% {ctl['p5']:+.2f} to {ctl['p95']:+.2f}; beats {ctl['percentile']:.0f}% of them")
+
+
+def daily_filter_section(btc, spy, nq1h):
+    """Section 6 of the report: the filter alone in each market, then ATR Trend and UT Bot with it."""
+    out = {}
+    print("   The filter alone: long while the last completed day's close is above its 20-day SMA, entering")
+    print("   and exiting at the next bar's open, 100% of equity. Correct: Weir's `timeframe`. One bar late: the")
+    print("   same, acting a bar after the day closes. Naive: the pandas join (resample(\"1D\").last(), an SMA,")
+    print("   reindexed with ffill), which shows each day's close from 00:00 UTC of that day: lookahead.")
+    out["BTC"] = daily_filter_market("BTC", btc, "BTC/USDT 15m (Binance)")
+    proto = os.path.join(HERE, "data", "BTCUSDT_15m_2023_2025.csv")
+    if os.path.exists(proto):
+        out["BTC_2023_2025"] = daily_filter_market("BTC", load("BTCUSDT_15m_2023_2025"),
+                                                   "BTC/USDT 15m, the design's prototype window")
+    out["SPY"] = daily_filter_market("SPY", spy, "SPY 1h (Yahoo)")
+    out["NQ"] = daily_filter_market("NQ", nq1h, "NQ futures 1h (Yahoo)")
+
+    print("   ATR Trend + MA with the daily filter on long entries, BTC/USDT 15m, script's own costs")
+    tp_pct, sl_pct = trend_targets(btc)
+    naive = naive_daily_up(btc)
+    versions = (("correct", "correct (timeframe)", {}), ("naive", "NAIVE PANDAS JOIN (bug)", {"up": naive}))
+    for version, name, extra in versions:
+        strat = filtered_atr_trend_strategy(version)
+        out[f"atr_{version}"] = filtered_line(name, strat.backtest(btc, tp_pct=tp_pct, sl_pct=sl_pct, **extra))
+        ctl = random_entry_control(strat, btc, runs=300, seed=1, start=50, periods=365, freq="D",
+                                   tp_pct=tp_pct, sl_pct=sl_pct, **extra)
+        control_line(ctl)
+        out[f"atr_{version}"]["control"] = {k: ctl[k] for k in ("median", "p5", "p95", "percentile", "entries")}
+
+    print("   UT Bot with the daily filter on buys, BTC/USDT 15m, no costs as published, 100% of equity")
+    for version, name, extra in versions:
+        strat = filtered_ut_bot_strategy(version)
+        out[f"ut_{version}"] = filtered_line(name, strat.backtest(btc, **extra))
+        ctl = random_entry_control(strat, btc, runs=300, seed=1, start=50, periods=365, freq="D", **extra)
+        control_line(ctl)
+        out[f"ut_{version}"]["control"] = {k: ctl[k] for k in ("median", "p5", "p95", "percentile", "entries")}
+    return out
+
+
+def filter_checks(markets):
+    """The filter from `timeframe` against the pandas oracle on the real data (buckets: UTC days, or
+    `exchange_calendars`' own schedule), and live == backtest."""
+    for market, df in markets:
+        m = FILTER_MARKETS[market]
+        sig = daily_up_signal(market)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", WeirWarning)
+            got = sig.backtest(df)
+            live = sig.live()
+            ticks = np.array([live.update(t, c) for t, c in zip(df.index, df["close"].to_numpy())])
+        bar_us = pd.Timedelta(m["bar"]).value / 1_000
+        sessions = None if m["calendar"] == "24/7" else exchange_sessions(m["calendar"], df)
+        ok = np.array_equal(got, daily_filter_oracle(df, bar_us, sessions), equal_nan=True)
+        straddles = straddling_bars(market, df)
+        note = f"; W0909 ({straddles[0].split(' ', 2)[1]} bars straddle a session's close)" if straddles else ""
+        print(f"   daily filter, {market} on \"{m['calendar']}\": == pandas oracle bit for bit: {ok}, "
+              f"live == backtest bit for bit: {np.array_equal(ticks, got, equal_nan=True)}{note}")
+
+
 def main():
     out = {}
     print("1. ATR TREND STRATEGY WITH MA  (TradingView: BTC/USD 15m, +9.6%, 53 trades, PF 2.61)")
@@ -450,6 +735,9 @@ def main():
           f"middle 90% {ctl['p5']:+.2f} to {ctl['p95']:+.2f}; the strategy beats {ctl['percentile']:.0f}% of them | "
           f"buy-and-hold BTC Sharpe {bh:+.2f}")
 
+    print("\n6. A DAILY TREND FILTER IN EACH MARKET  (design 0018: higher timeframes inside a signal)")
+    out["filter"] = daily_filter_section(btc, spy, nq1h)
+
     from ut_bot import ut_bot
     print("\nWEIR CHECKS")
     for name, sig, df, need in [("atr_trend", atr_trend, btc, ("high", "low", "close")),
@@ -458,6 +746,7 @@ def main():
                                 ("momentum_sequence", momentum_sequence, nq1h, ("open", "high", "low", "close"))]:
         ok = parity(sig, **cols(df, *need))
         print(f"   {name}: compiled ({sum(1 for _ in sig.ir.walk())} nodes, no lookahead), live == backtest bit for bit: {ok}")
+    filter_checks([("BTC", btc), ("SPY", spy), ("NQ", nq1h)])
     return out
 
 
