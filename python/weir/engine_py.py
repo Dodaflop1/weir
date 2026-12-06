@@ -2235,9 +2235,11 @@ class Portfolio:
             # D8: the target rounded toward zero to the lot; an order below the minimum notional
             # at this close is dropped (the lane keeps its units)
             d = lot_units((ww[i] * v_after) / self._p(px[i]), lot[i]) - self.units[i]
-            if _isnan(d):
+            # a lot in use that can't be applied: no order, counted; without a lot a NaN order stays NaN
+            lot_nan = _isnan(d) and not (_isnan(lot[i]) or lot[i] == 0.0)
+            if lot_nan:
                 self._lot_failed(i)
-            if _isnan(d) or (d != 0.0 and self.min_notional > 0.0
+            if lot_nan or (d != 0.0 and self.min_notional > 0.0
                              and abs(self._money(d, px[i])) < self.min_notional):
                 d = 0.0
             if self.pre_trade:

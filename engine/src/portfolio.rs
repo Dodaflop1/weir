@@ -728,11 +728,15 @@ impl Portfolio {
             }
             // D8: the target rounded toward zero to the lot; an order below the minimum notional at
             // this close is dropped (the lane keeps its units)
-            let mut d = lot_units((self.w[i] * v_after) / self.price_of(self.px[i]), self.lot[i]) - held;
-            if d.is_nan() {
+            let lot = self.lot[i];
+            let mut d = lot_units((self.w[i] * v_after) / self.price_of(self.px[i]), lot) - held;
+            // a lot in use that can't be applied: no order, counted. Without a lot, a NaN order (a close of 0)
+            // stays NaN, as before phase 3.
+            let lot_nan = d.is_nan() && !(lot.is_nan() || lot == 0.0);
+            if lot_nan {
                 self.lot_failed(i, overflow, row);
             }
-            if d.is_nan() || (d != 0.0 && self.min_notional > 0.0 && self.money(d, self.px[i]).abs() < self.min_notional) {
+            if lot_nan || (d != 0.0 && self.min_notional > 0.0 && self.money(d, self.px[i]).abs() < self.min_notional) {
                 d = 0.0;
             }
             if self.pre_trade {
