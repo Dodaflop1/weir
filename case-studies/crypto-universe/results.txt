@@ -12,6 +12,10 @@ A. FULL UNIVERSE (survivorship-free)
          per-coin Sharpe:  median +0.04 (quartiles -0.36 to +0.45), 53% positive
          per-coin return:  median +0.1% (quartiles -5.6% to +6.9%), 50% positive
          positions open at a delisting: 59 (16 long), closed at the last close; P&L $+19,378 in all, +3.3% of a sleeve on average, worst -6.6%, 11 losers
+         account P&L $+54,258; closed trades by side: 1,122 long $+85,262, 1,125 short $-57,767
+         largest winning trades: AUDIOUSDT long 2021-01-28 to 2021-08-19 (target) $+15,549; ANKRUSDT long 2021-02-05 to 2021-03-13 (target) $+3,983; FTMUSDT long 2021-08-18 to 2021-09-07 (target) $+3,402
+         largest losing trades: SANDUSDT short 2020-10-21 to 2021-02-09 (stop) $-3,087; ONGUSDT short 2021-06-23 to 2021-08-24 (stop) $-1,976; EPICUSDT short 2025-06-14 to 2025-07-21 (stop) $-1,766
+         positions open at a delisting by side: 16 long $+977, 43 short $+18,400, 34% of the account's P&L; without those shorts' P&L the account returns +0.5% (+0.1%/yr)
       costs: Binance taker fee, 0.1% per side  [rust engine, 1 s]
          account: Sharpe +0.17 (95% CI -0.58 to +0.92) | return +0.7% (+0.1%/yr) | max DD -1.4% | 2,247 trades | halves -0.34 / +0.53
          exposure: average 1.3% of equity (max 3.6%); return on capital deployed +8.0%/yr
@@ -19,23 +23,37 @@ A. FULL UNIVERSE (survivorship-free)
          per-coin Sharpe:  median +0.04 (quartiles -0.36 to +0.44), 52% positive
          per-coin return:  median +0.0% (quartiles -5.7% to +6.9%), 50% positive
          positions open at a delisting: 59 (16 long), closed at the last close; P&L $+19,311 in all, +3.3% of a sleeve on average, worst -6.6%, 11 losers
-      random-entry control, the script's 0.04% commission (300 runs, 2,404 entries each, same number and sides per coin, at random bars): Sharpe median -0.05, middle 90% -0.55 to +0.47; the strategy beats 71% of them [261 s]
+         account P&L $+51,362; closed trades by side: 1,122 long $+83,877, 1,125 short $-59,167
+         largest winning trades: AUDIOUSDT long 2021-01-28 to 2021-08-19 (target) $+15,539; ANKRUSDT long 2021-02-05 to 2021-03-13 (target) $+3,979; FTMUSDT long 2021-08-18 to 2021-09-07 (target) $+3,396
+         largest losing trades: SANDUSDT short 2020-10-21 to 2021-02-09 (stop) $-3,090; ONGUSDT short 2021-06-23 to 2021-08-24 (stop) $-1,979; EPICUSDT short 2025-06-14 to 2025-07-21 (stop) $-1,769
+         positions open at a delisting by side: 16 long $+958, 43 short $+18,353, 36% of the account's P&L; without those shorts' P&L the account returns +0.5% (+0.1%/yr)
+      random-entry control, the script's 0.04% commission (300 runs, 2,404 entries each, same number and sides per coin, at random bars): Sharpe median -0.05, middle 90% -0.55 to +0.47; the strategy beats 71% of them [279 s]
    UT BOT, reversing as published (long and short; 100% of the sleeve per trade)
       costs: no costs, as published  [rust engine, 1 s]
          account: Sharpe +0.29 (95% CI -0.46 to +1.04) | return +33.1% (+4.3%/yr) | max DD -33.7% | 57,564 trades | halves +0.36 / +0.24
          exposure: average 39.1% of equity (max 99.6%); return on capital deployed +9.9%/yr
          coins that traded: 620 of 709
-         per-coin Sharpe:  median +0.08 (quartiles -0.31 to +0.47), 56% positive
-         per-coin return:  median -56.9% (quartiles -89.8% to -1.3%), 25% positive
+         sleeves ruined (equity reached zero or below at some bar): 28; below zero at the end: 24, the worst VTHOUSDT at $-267,254
+         per-coin Sharpe over the 592 sleeves never ruined:  median +0.10 (quartiles -0.28 to +0.49), 57% positive
+         per-coin return:  median -56.9% (quartiles -89.8% to -1.3%), 25% positive; every coin that traded, ruined ones at their true loss
          positions open at a delisting: 147 (39 long), closed at the last close; P&L $+999,061 in all, +68.0% of a sleeve on average, worst -79.3%, 28 losers
+         account P&L $+2,343,678; closed trades by side: 28,304 long $+1,144,239, 29,260 short $+795,113
+         largest winning trades: HIFIUSDT long 2025-09-11 to 2025-09-15 (reverse) $+789,474; HIFIUSDT short 2025-09-15 to 2025-09-17 (close) $+646,747; HOTUSDT long 2021-07-23 to 2021-08-18 (reverse) $+535,678
+         largest losing trades: VTHOUSDT short 2025-01-20 to 2025-01-22 (reverse) $-1,406,247; DOGEUSDT short 2021-04-12 to 2021-04-20 (reverse) $-598,354; DOGEUSDT short 2024-11-06 to 2024-12-02 (reverse) $-483,704
+         positions open at a delisting by side: 39 long $+20,948, 108 short $+978,113, 42% of the account's P&L; without those shorts' P&L the account returns +19.3% (+2.6%/yr)
       costs: Binance taker fee, 0.1% per side  [rust engine, 1 s]
          account: Sharpe +0.18 (95% CI -0.56 to +0.93) | return +10.3% (+1.4%/yr) | max DD -35.6% | 57,564 trades | halves +0.27 / +0.13
          exposure: average 37.9% of equity (max 100.7%); return on capital deployed +3.5%/yr
          coins that traded: 620 of 709
-         per-coin Sharpe:  median +0.04 (quartiles -0.38 to +0.42), 52% positive
-         per-coin return:  median -63.5% (quartiles -92.0% to -8.7%), 22% positive
+         sleeves ruined (equity reached zero or below at some bar): 28; below zero at the end: 24, the worst VTHOUSDT at $-239,694
+         per-coin Sharpe over the 592 sleeves never ruined:  median +0.05 (quartiles -0.35 to +0.43), 53% positive
+         per-coin return:  median -63.5% (quartiles -92.0% to -8.7%), 22% positive; every coin that traded, ruined ones at their true loss
          positions open at a delisting: 147 (39 long), closed at the last close; P&L $+855,672 in all, +58.2% of a sleeve on average, worst -78.1%, 30 losers
-      random-entry control, no costs, as published (300 runs, 57,830 entries each, same number and sides per coin, at random bars): Sharpe median +0.25, middle 90% -0.37 to +0.54; the strategy beats 60% of them [314 s]
+         account P&L $+731,324; closed trades by side: 28,304 long $+626,889, 29,260 short $-212,753
+         largest winning trades: HIFIUSDT long 2025-09-11 to 2025-09-15 (reverse) $+696,114; HIFIUSDT short 2025-09-15 to 2025-09-17 (close) $+569,271; HOTUSDT long 2021-07-23 to 2021-08-18 (reverse) $+520,246
+         largest losing trades: VTHOUSDT short 2025-01-20 to 2025-01-22 (reverse) $-1,221,040; DOGEUSDT short 2021-04-12 to 2021-04-20 (reverse) $-593,666; DOGEUSDT short 2024-11-06 to 2024-12-02 (reverse) $-550,051
+         positions open at a delisting by side: 39 long $+16,930, 108 short $+838,742, 115% of the account's P&L; without those shorts' P&L the account returns -1.5% (-0.2%/yr)
+      random-entry control, no costs, as published (300 runs, 57,830 entries each, same number and sides per coin, at random bars): Sharpe median +0.24, middle 90% -0.95 to +0.55; the strategy beats 61% of them [325 s]
    UT BOT, long-only spot version (100% of the sleeve per trade)
       costs: no costs, as published  [rust engine, 1 s]
          account: Sharpe +0.40 (95% CI -0.35 to +1.15) | return +51.5% (+6.3%/yr) | max DD -44.6% | 28,831 trades | halves +0.63 / +0.18
@@ -44,6 +62,9 @@ A. FULL UNIVERSE (survivorship-free)
          per-coin Sharpe:  median -0.04 (quartiles -0.58 to +0.32), 47% positive
          per-coin return:  median -48.5% (quartiles -75.3% to -4.6%), 22% positive
          positions open at a delisting: 36 (36 long), closed at the last close; P&L $+45,134 in all, +12.5% of a sleeve on average, worst -36.8%, 14 losers
+         account P&L $+3,654,699; closed trades by side: 28,831 long $+3,657,609, 0 short $+0
+         largest winning trades: FTMUSDT long 2024-11-23 to 2024-12-10 (exit) $+912,496; FTMUSDT long 2024-09-09 to 2024-09-24 (exit) $+725,780; FETUSDT long 2024-02-10 to 2024-03-12 (exit) $+589,238
+         largest losing trades: FTMUSDT long 2024-12-14 to 2024-12-19 (exit) $-435,006; FTMUSDT long 2024-04-09 to 2024-04-13 (exit) $-362,817; FTMUSDT long 2025-01-02 to 2025-01-08 (exit) $-332,761
       costs: Binance taker fee, 0.1% per side  [rust engine, 1 s]
          account: Sharpe +0.31 (95% CI -0.44 to +1.06) | return +33.5% (+4.3%/yr) | max DD -45.1% | 28,831 trades | halves +0.56 / +0.07
          exposure: average 18.7% of equity (max 70.8%); return on capital deployed +16.9%/yr
@@ -51,46 +72,68 @@ A. FULL UNIVERSE (survivorship-free)
          per-coin Sharpe:  median -0.08 (quartiles -0.62 to +0.27), 45% positive
          per-coin return:  median -51.9% (quartiles -77.8% to -8.8%), 20% positive
          positions open at a delisting: 36 (36 long), closed at the last close; P&L $+41,250 in all, +11.5% of a sleeve on average, worst -36.8%, 14 losers
-      random-entry control, no costs, as published (300 runs, 28,857 entries each, same number and sides per coin, at random bars): Sharpe median +0.26, middle 90% +0.12 to +0.48; the strategy beats 85% of them [304 s]
+         account P&L $+2,373,875; closed trades by side: 28,831 long $+2,375,401, 0 short $+0
+         largest winning trades: FTMUSDT long 2024-11-23 to 2024-12-10 (exit) $+768,128; FTMUSDT long 2024-09-09 to 2024-09-24 (exit) $+617,273; FETUSDT long 2024-02-10 to 2024-03-12 (exit) $+516,081
+         largest losing trades: FTMUSDT long 2024-12-14 to 2024-12-19 (exit) $-371,910; FTMUSDT long 2024-04-09 to 2024-04-13 (exit) $-317,919; FTMUSDT long 2025-01-02 to 2025-01-08 (exit) $-284,266
+      random-entry control, no costs, as published (300 runs, 28,857 entries each, same number and sides per coin, at random bars): Sharpe median +0.26, middle 90% +0.12 to +0.48; the strategy beats 85% of them [296 s]
    EWO/RSI EXHAUSTION, reversing as published (long and short; $10,000 per entry)
       costs: no costs, as published  [rust engine, 1 s]
          account: Sharpe +0.31 (95% CI -0.44 to +1.06) | return -43.6% (-8.1%/yr) | max DD -87.0% | 2,621 trades | halves +0.36 / +0.26
          exposure: average 72.2% of equity (max 1065.5%); return on capital deployed -17.5%/yr
          coins that traded: 549 of 709
-         per-coin Sharpe:  median +0.28 (quartiles -0.23 to +0.57), 63% positive
-         per-coin return:  median -28.5% (quartiles -91.1% to +44.3%), 37% positive
+         sleeves ruined (equity reached zero or below at some bar): 244; below zero at the end: 110, the worst DOGEUSDT at $-560,670
+         per-coin Sharpe over the 305 sleeves never ruined:  median +0.44 (quartiles -0.01 to +0.69), 74% positive
+         per-coin return:  median -28.5% (quartiles -91.1% to +44.3%), 37% positive; every coin that traded, ruined ones at their true loss
          positions open at a delisting: 145 (121 long), closed at the last close; P&L $-787,997 in all, -54.3% of a sleeve on average, worst -1441.7%, 112 losers
+         account P&L $-3,094,337; closed trades by side: 1,342 long $-131,020, 1,279 short $-2,135,566
+         largest winning trades: ANKRUSDT long 2020-09-26 to 2021-04-19 (reverse) $+257,963; SOLUSDT long 2020-12-29 to 2021-05-20 (reverse) $+220,375; ONEUSDT long 2020-10-01 to 2021-09-08 (reverse) $+200,387
+         largest losing trades: DOGEUSDT short 2020-11-27 to 2021-07-22 (reverse) $-574,920; MATICUSDT short 2020-11-27 to 2021-07-22 (reverse) $-491,897; THETAUSDT short 2020-05-31 to 2021-05-26 (reverse) $-230,529
+         positions open at a delisting by side: 121 long $-654,524, 24 short $-133,472; without those shorts' P&L the account returns -41.8% (-7.6%/yr)
       costs: Binance taker fee, 0.1% per side  [rust engine, 1 s]
          account: Sharpe +0.31 (95% CI -0.43 to +1.06) | return -44.4% (-8.2%/yr) | max DD -87.0% | 2,621 trades | halves +0.36 / +0.26
          exposure: average 72.9% of equity (max 1069.7%); return on capital deployed -17.8%/yr
          coins that traded: 549 of 709
-         per-coin Sharpe:  median +0.30 (quartiles -0.21 to +0.56), 65% positive
-         per-coin return:  median -29.1% (quartiles -91.4% to +43.2%), 37% positive
+         sleeves ruined (equity reached zero or below at some bar): 244; below zero at the end: 111, the worst DOGEUSDT at $-561,578
+         per-coin Sharpe over the 305 sleeves never ruined:  median +0.44 (quartiles -0.02 to +0.68), 74% positive
+         per-coin return:  median -29.1% (quartiles -91.4% to +43.2%), 37% positive; every coin that traded, ruined ones at their true loss
          positions open at a delisting: 145 (121 long), closed at the last close; P&L $-790,375 in all, -54.5% of a sleeve on average, worst -1443.3%, 112 losers
-      random-entry control, no costs, as published (300 runs, 2,871 entries each, same number and sides per coin, at random bars): Sharpe median +0.03, middle 90% -0.34 to +0.43; the strategy beats 87% of them [313 s]
+         account P&L $-3,151,262; closed trades by side: 1,342 long $-157,729, 1,279 short $-2,163,281
+         largest winning trades: ANKRUSDT long 2020-09-26 to 2021-04-19 (reverse) $+257,685; SOLUSDT long 2020-12-29 to 2021-05-20 (reverse) $+220,134; ONEUSDT long 2020-10-01 to 2021-09-08 (reverse) $+200,166
+         largest losing trades: DOGEUSDT short 2020-11-27 to 2021-07-22 (reverse) $-575,515; MATICUSDT short 2020-11-27 to 2021-07-22 (reverse) $-492,409; THETAUSDT short 2020-05-31 to 2021-05-26 (reverse) $-230,779
+         positions open at a delisting by side: 121 long $-656,290, 24 short $-134,086; without those shorts' P&L the account returns -42.6% (-7.8%/yr)
+      random-entry control, no costs, as published (300 runs, 2,871 entries each, same number and sides per coin, at random bars): Sharpe median +0.03, middle 90% -0.34 to +0.43; the strategy beats 87% of them [326 s]
    EWO/RSI EXHAUSTION, long-only spot version ($10,000 per entry)
       costs: no costs, as published  [rust engine, 1 s]
          account: Sharpe -0.10 (95% CI -0.85 to +0.65) | return -12.1% (-1.9%/yr) | max DD -36.9% | 1,342 trades | halves +0.23 / -0.37
          exposure: average 13.9% of equity (max 33.2%); return on capital deployed -11.8%/yr
          coins that traded: 524 of 709
-         per-coin Sharpe:  median +0.12 (quartiles -0.35 to +0.45), 58% positive
-         per-coin return:  median -58.7% (quartiles -94.9% to +0.4%), 26% positive
+         sleeves ruined (equity reached zero or below at some bar): 149; below zero at the end: 115, the worst FLOWUSDT at $-15,040
+         per-coin Sharpe over the 375 sleeves never ruined:  median +0.14 (quartiles -0.23 to +0.46), 60% positive
+         per-coin return:  median -58.7% (quartiles -94.9% to +0.4%), 26% positive; every coin that traded, ruined ones at their true loss
          positions open at a delisting: 121 (121 long), closed at the last close; P&L $-654,524 in all, -54.1% of a sleeve on average, worst -99.4%, 104 losers
+         account P&L $-856,726; closed trades by side: 1,342 long $-131,020, 0 short $+0
+         largest winning trades: ANKRUSDT long 2020-09-26 to 2021-04-19 (exit) $+257,963; SOLUSDT long 2020-12-29 to 2021-05-20 (exit) $+220,375; ONEUSDT long 2020-10-01 to 2021-09-08 (exit) $+200,387
+         largest losing trades: SXPUSDT long 2024-12-31 to 2026-04-01 (close) $-9,939; BETAUSDT long 2024-06-27 to 2025-04-16 (close) $-9,931; NFPUSDT long 2025-01-15 to 2026-07-10 (close) $-9,927
       costs: Binance taker fee, 0.1% per side  [rust engine, 1 s]
          account: Sharpe -0.10 (95% CI -0.85 to +0.65) | return -12.5% (-1.9%/yr) | max DD -37.2% | 1,342 trades | halves +0.22 / -0.38
          exposure: average 14.0% of equity (max 33.3%); return on capital deployed -12.2%/yr
          coins that traded: 524 of 709
-         per-coin Sharpe:  median +0.13 (quartiles -0.29 to +0.45), 59% positive
-         per-coin return:  median -58.9% (quartiles -95.2% to +0.1%), 25% positive
+         sleeves ruined (equity reached zero or below at some bar): 149; below zero at the end: 115, the worst FLOWUSDT at $-15,135
+         per-coin Sharpe over the 375 sleeves never ruined:  median +0.14 (quartiles -0.23 to +0.46), 60% positive
+         per-coin return:  median -58.9% (quartiles -95.2% to +0.1%), 25% positive; every coin that traded, ruined ones at their true loss
          positions open at a delisting: 121 (121 long), closed at the last close; P&L $-656,290 in all, -54.2% of a sleeve on average, worst -99.5%, 104 losers
-      random-entry control, no costs, as published (300 runs, 1,497 entries each, same number and sides per coin, at random bars): Sharpe median +0.28, middle 90% +0.14 to +0.52; the strategy beats 0% of them [269 s]
+         account P&L $-884,985; closed trades by side: 1,342 long $-157,729, 0 short $+0
+         largest winning trades: ANKRUSDT long 2020-09-26 to 2021-04-19 (exit) $+257,685; SOLUSDT long 2020-12-29 to 2021-05-20 (exit) $+220,134; ONEUSDT long 2020-10-01 to 2021-09-08 (exit) $+200,166
+         largest losing trades: SXPUSDT long 2024-12-31 to 2026-04-01 (close) $-9,949; BETAUSDT long 2024-06-27 to 2025-04-16 (close) $-9,941; NFPUSDT long 2025-01-15 to 2026-07-10 (close) $-9,937
+      random-entry control, no costs, as published (300 runs, 1,497 entries each, same number and sides per coin, at random bars): Sharpe median +0.28, middle 90% +0.14 to +0.52; the strategy beats 0% of them [271 s]
    BENCHMARKS
       buy-and-hold of each coin in its own sleeve (bought the first day it is liquid, 0.1% per side)
          account: Sharpe +0.21 (95% CI -0.54 to +0.96) | return -10.2% (-1.6%/yr) | max DD -81.3% | 201 trades | halves +0.38 / -0.03
          exposure: average 52.7% of equity (max 84.3%); return on capital deployed -1.6%/yr
          coins that traded: 625 of 709
-         per-coin Sharpe:  median -0.00 (quartiles -0.45 to +0.39), 50% positive
-         per-coin return:  median -82.9% (quartiles -95.4% to -41.9%), 14% positive
+         sleeves ruined (equity reached zero or below at some bar): 3; below zero at the end: 3, the worst LUNAUSDT at $-9
+         per-coin Sharpe over the 622 sleeves never ruined:  median +0.00 (quartiles -0.45 to +0.39), 50% positive
+         per-coin return:  median -82.9% (quartiles -95.4% to -41.9%), 14% positive; every coin that traded, ruined ones at their true loss
          positions open at a delisting: 201 (201 long), closed at the last close; P&L $+898 in all, +0.0% of a sleeve on average, worst -100.1%, 167 losers
       buy-and-hold BTC: Sharpe +0.89 (95% CI +0.14 to +1.64) | return +977% | max DD -77% | halves +0.91 / +0.90
    Weir runtime warnings on this universe: none (W0901, the survivor-only warning, is quiet)
@@ -105,6 +148,9 @@ B. SURVIVORS ONLY (coins still trading at the end: the biased universe)
          per-coin Sharpe:  median +0.05 (quartiles -0.32 to +0.46), 53% positive
          per-coin return:  median +0.4% (quartiles -4.2% to +7.5%), 51% positive
          positions open at a delisting: none
+         account P&L $+67,008; closed trades by side: 741 long $+85,404, 762 short $-45,160
+         largest winning trades: AUDIOUSDT long 2021-01-28 to 2021-08-19 (target) $+15,549; ANKRUSDT long 2021-02-05 to 2021-03-13 (target) $+3,983; BNTUSDT long 2020-12-16 to 2021-03-06 (target) $+3,147
+         largest losing trades: SANDUSDT short 2020-10-21 to 2021-02-09 (stop) $-3,087; ONGUSDT short 2021-06-23 to 2021-08-24 (stop) $-1,976; KAVAUSDT short 2020-03-14 to 2020-06-10 (stop) $-1,641
       costs: Binance taker fee, 0.1% per side  [rust engine, 1 s]
          account: Sharpe +0.30 (95% CI -0.45 to +1.05) | return +1.3% (+0.2%/yr) | max DD -1.4% | 1,503 trades | halves -0.04 / +0.52
          exposure: average 1.3% of equity (max 3.4%); return on capital deployed +14.3%/yr
@@ -112,21 +158,32 @@ B. SURVIVORS ONLY (coins still trading at the end: the biased universe)
          per-coin Sharpe:  median +0.05 (quartiles -0.33 to +0.46), 53% positive
          per-coin return:  median +0.4% (quartiles -4.3% to +7.5%), 51% positive
          positions open at a delisting: none
+         account P&L $+64,997; closed trades by side: 741 long $+84,457, 762 short $-46,111
+         largest winning trades: AUDIOUSDT long 2021-01-28 to 2021-08-19 (target) $+15,539; ANKRUSDT long 2021-02-05 to 2021-03-13 (target) $+3,979; BNTUSDT long 2020-12-16 to 2021-03-06 (target) $+3,143
+         largest losing trades: SANDUSDT short 2020-10-21 to 2021-02-09 (stop) $-3,090; ONGUSDT short 2021-06-23 to 2021-08-24 (stop) $-1,979; KAVAUSDT short 2020-03-14 to 2020-06-10 (stop) $-1,643
    UT BOT, reversing as published (long and short; 100% of the sleeve per trade)
       costs: no costs, as published  [rust engine, 1 s]
          account: Sharpe +0.20 (95% CI -0.55 to +0.95) | return +10.8% (+1.5%/yr) | max DD -44.5% | 41,512 trades | halves +0.38 / +0.08
          exposure: average 43.2% of equity (max 124.0%); return on capital deployed +2.9%/yr
          coins that traded: 422 of 503
-         per-coin Sharpe:  median +0.07 (quartiles -0.34 to +0.46), 56% positive
-         per-coin return:  median -48.5% (quartiles -86.8% to -1.7%), 24% positive
+         sleeves ruined (equity reached zero or below at some bar): 16; below zero at the end: 13, the worst VTHOUSDT at $-267,254
+         per-coin Sharpe over the 406 sleeves never ruined:  median +0.09 (quartiles -0.32 to +0.46), 57% positive
+         per-coin return:  median -48.5% (quartiles -86.8% to -1.7%), 24% positive; every coin that traded, ruined ones at their true loss
          positions open at a delisting: none
+         account P&L $+541,946; closed trades by side: 20,458 long $-410,841, 21,054 short $+548,462
+         largest winning trades: HOTUSDT long 2021-07-23 to 2021-08-18 (reverse) $+535,678; VTHOUSDT short 2025-01-22 to 2025-03-18 (reverse) $+403,088; HOTUSDT long 2025-07-03 to 2025-07-24 (reverse) $+395,651
+         largest losing trades: VTHOUSDT short 2025-01-20 to 2025-01-22 (reverse) $-1,406,247; DOGEUSDT short 2021-04-12 to 2021-04-20 (reverse) $-598,354; DOGEUSDT short 2024-11-06 to 2024-12-02 (reverse) $-483,704
       costs: Binance taker fee, 0.1% per side  [rust engine, 1 s]
          account: Sharpe +0.09 (95% CI -0.66 to +0.84) | return -10.4% (-1.6%/yr) | max DD -45.0% | 41,512 trades | halves +0.30 / -0.05
          exposure: average 42.0% of equity (max 126.5%); return on capital deployed -3.2%/yr
          coins that traded: 422 of 503
-         per-coin Sharpe:  median +0.03 (quartiles -0.40 to +0.39), 52% positive
-         per-coin return:  median -58.6% (quartiles -89.8% to -8.7%), 21% positive
+         sleeves ruined (equity reached zero or below at some bar): 16; below zero at the end: 13, the worst VTHOUSDT at $-239,694
+         per-coin Sharpe over the 406 sleeves never ruined:  median +0.04 (quartiles -0.39 to +0.39), 52% positive
+         per-coin return:  median -58.6% (quartiles -89.8% to -8.7%), 21% positive; every coin that traded, ruined ones at their true loss
          positions open at a delisting: none
+         account P&L $-520,877; closed trades by side: 20,458 long $-616,044, 21,054 short $-222,022
+         largest winning trades: HOTUSDT long 2021-07-23 to 2021-08-18 (reverse) $+520,246; VTHOUSDT short 2025-01-22 to 2025-03-18 (reverse) $+349,991; DOGEUSDT short 2021-06-03 to 2021-06-24 (reverse) $+335,614
+         largest losing trades: VTHOUSDT short 2025-01-20 to 2025-01-22 (reverse) $-1,221,040; DOGEUSDT short 2021-04-12 to 2021-04-20 (reverse) $-593,666; DOGEUSDT short 2024-11-06 to 2024-12-02 (reverse) $-550,051
    UT BOT, long-only spot version (100% of the sleeve per trade)
       costs: no costs, as published  [rust engine, 1 s]
          account: Sharpe +0.25 (95% CI -0.50 to +1.00) | return +22.9% (+3.1%/yr) | max DD -53.0% | 20,859 trades | halves +0.53 / +0.04
@@ -135,6 +192,9 @@ B. SURVIVORS ONLY (coins still trading at the end: the biased universe)
          per-coin Sharpe:  median -0.08 (quartiles -0.68 to +0.29), 45% positive
          per-coin return:  median -46.2% (quartiles -73.3% to -7.4%), 21% positive
          positions open at a delisting: none
+         account P&L $+1,152,447; closed trades by side: 20,859 long $+1,155,357, 0 short $+0
+         largest winning trades: FETUSDT long 2024-02-10 to 2024-03-12 (exit) $+589,238; ONEUSDT long 2024-11-23 to 2024-12-10 (exit) $+383,536; TFUELUSDT long 2021-02-04 to 2021-03-20 (exit) $+236,874
+         largest losing trades: ONEUSDT long 2025-01-04 to 2025-01-08 (exit) $-132,593; ONEUSDT long 2025-01-31 to 2025-02-03 (exit) $-128,866; FETUSDT long 2024-03-18 to 2024-03-20 (exit) $-116,818
       costs: Binance taker fee, 0.1% per side  [rust engine, 1 s]
          account: Sharpe +0.15 (95% CI -0.59 to +0.90) | return +7.6% (+1.1%/yr) | max DD -53.8% | 20,859 trades | halves +0.46 / -0.09
          exposure: average 20.1% of equity (max 71.2%); return on capital deployed +3.9%/yr
@@ -142,36 +202,55 @@ B. SURVIVORS ONLY (coins still trading at the end: the biased universe)
          per-coin Sharpe:  median -0.12 (quartiles -0.73 to +0.25), 42% positive
          per-coin return:  median -49.2% (quartiles -76.3% to -9.0%), 19% positive
          positions open at a delisting: none
+         account P&L $+379,879; closed trades by side: 20,859 long $+381,405, 0 short $+0
+         largest winning trades: FETUSDT long 2024-02-10 to 2024-03-12 (exit) $+516,081; ONEUSDT long 2024-11-23 to 2024-12-10 (exit) $+328,078; TFUELUSDT long 2021-02-04 to 2021-03-20 (exit) $+232,056
+         largest losing trades: ONEUSDT long 2025-01-04 to 2025-01-08 (exit) $-114,452; ONEUSDT long 2025-01-31 to 2025-02-03 (exit) $-110,522; FETUSDT long 2024-03-18 to 2024-03-20 (exit) $-103,581
    EWO/RSI EXHAUSTION, reversing as published (long and short; $10,000 per entry)
       costs: no costs, as published  [rust engine, 1 s]
          account: Sharpe +0.34 (95% CI -0.41 to +1.09) | return -33.3% (-5.7%/yr) | max DD -94.6% | 1,881 trades | halves +0.48 / +0.07
          exposure: average 55.6% of equity (max 2716.1%); return on capital deployed -14.3%/yr
          coins that traded: 369 of 503
-         per-coin Sharpe:  median +0.30 (quartiles -0.21 to +0.58), 66% positive
-         per-coin return:  median -23.9% (quartiles -81.4% to +44.9%), 39% positive
+         sleeves ruined (equity reached zero or below at some bar): 151; below zero at the end: 69, the worst DOGEUSDT at $-560,670
+         per-coin Sharpe over the 218 sleeves never ruined:  median +0.43 (quartiles -0.01 to +0.69), 74% positive
+         per-coin return:  median -23.9% (quartiles -81.4% to +44.9%), 39% positive; every coin that traded, ruined ones at their true loss
          positions open at a delisting: none
+         account P&L $-1,673,022; closed trades by side: 942 long $+556,402, 939 short $-1,401,673
+         largest winning trades: ANKRUSDT long 2020-09-26 to 2021-04-19 (reverse) $+257,963; SOLUSDT long 2020-12-29 to 2021-05-20 (reverse) $+220,375; ONEUSDT long 2020-10-01 to 2021-09-08 (reverse) $+200,387
+         largest losing trades: DOGEUSDT short 2020-11-27 to 2021-07-22 (reverse) $-574,920; THETAUSDT short 2020-05-31 to 2021-05-26 (reverse) $-230,529; BNBUSDT short 2020-07-21 to 2022-02-05 (reverse) $-218,807
       costs: Binance taker fee, 0.1% per side  [rust engine, 1 s]
          account: Sharpe +0.34 (95% CI -0.41 to +1.09) | return -34.1% (-5.9%/yr) | max DD -94.6% | 1,881 trades | halves +0.48 / +0.06
          exposure: average 55.9% of equity (max 2739.4%); return on capital deployed -14.6%/yr
          coins that traded: 369 of 503
-         per-coin Sharpe:  median +0.33 (quartiles -0.14 to +0.57), 69% positive
-         per-coin return:  median -24.4% (quartiles -81.6% to +43.6%), 39% positive
+         sleeves ruined (equity reached zero or below at some bar): 151; below zero at the end: 70, the worst DOGEUSDT at $-561,578
+         per-coin Sharpe over the 218 sleeves never ruined:  median +0.43 (quartiles -0.01 to +0.69), 74% positive
+         per-coin return:  median -24.4% (quartiles -81.6% to +43.6%), 39% positive; every coin that traded, ruined ones at their true loss
          positions open at a delisting: none
+         account P&L $-1,715,100; closed trades by side: 942 long $+537,006, 939 short $-1,421,855
+         largest winning trades: ANKRUSDT long 2020-09-26 to 2021-04-19 (reverse) $+257,685; SOLUSDT long 2020-12-29 to 2021-05-20 (reverse) $+220,134; ONEUSDT long 2020-10-01 to 2021-09-08 (reverse) $+200,166
+         largest losing trades: DOGEUSDT short 2020-11-27 to 2021-07-22 (reverse) $-575,515; THETAUSDT short 2020-05-31 to 2021-05-26 (reverse) $-230,779; BNBUSDT short 2020-07-21 to 2022-02-05 (reverse) $-219,046
    EWO/RSI EXHAUSTION, long-only spot version ($10,000 per entry)
       costs: no costs, as published  [rust engine, 1 s]
          account: Sharpe +0.01 (95% CI -0.74 to +0.76) | return -3.4% (-0.5%/yr) | max DD -34.3% | 942 trades | halves +0.46 / -0.29
          exposure: average 13.4% of equity (max 35.1%); return on capital deployed -3.2%/yr
          coins that traded: 346 of 503
-         per-coin Sharpe:  median +0.15 (quartiles -0.35 to +0.45), 60% positive
-         per-coin return:  median -54.9% (quartiles -92.6% to +4.0%), 27% positive
+         sleeves ruined (equity reached zero or below at some bar): 97; below zero at the end: 74, the worst FLOWUSDT at $-15,040
+         per-coin Sharpe over the 249 sleeves never ruined:  median +0.16 (quartiles -0.23 to +0.47), 63% positive
+         per-coin return:  median -54.9% (quartiles -92.6% to +4.0%), 27% positive; every coin that traded, ruined ones at their true loss
          positions open at a delisting: none
+         account P&L $-169,303; closed trades by side: 942 long $+556,402, 0 short $+0
+         largest winning trades: ANKRUSDT long 2020-09-26 to 2021-04-19 (exit) $+257,963; SOLUSDT long 2020-12-29 to 2021-05-20 (exit) $+220,375; ONEUSDT long 2020-10-01 to 2021-09-08 (exit) $+200,387
+         largest losing trades: BLURUSDT long 2024-05-02 to 2026-08-31 (exit) $-9,603; MEUSDT long 2025-02-09 to 2026-10-07 (exit) $-9,590; SLPUSDT long 2021-09-24 to 2024-12-10 (exit) $-9,430
       costs: Binance taker fee, 0.1% per side  [rust engine, 1 s]
          account: Sharpe +0.01 (95% CI -0.74 to +0.76) | return -3.8% (-0.6%/yr) | max DD -34.4% | 942 trades | halves +0.45 / -0.29
          exposure: average 13.4% of equity (max 35.2%); return on capital deployed -3.7%/yr
          coins that traded: 346 of 503
-         per-coin Sharpe:  median +0.14 (quartiles -0.25 to +0.45), 61% positive
-         per-coin return:  median -55.5% (quartiles -92.9% to +3.2%), 27% positive
+         sleeves ruined (equity reached zero or below at some bar): 97; below zero at the end: 74, the worst FLOWUSDT at $-15,135
+         per-coin Sharpe over the 249 sleeves never ruined:  median +0.16 (quartiles -0.23 to +0.47), 63% positive
+         per-coin return:  median -55.5% (quartiles -92.9% to +3.2%), 27% positive; every coin that traded, ruined ones at their true loss
          positions open at a delisting: none
+         account P&L $-190,250; closed trades by side: 942 long $+537,006, 0 short $+0
+         largest winning trades: ANKRUSDT long 2020-09-26 to 2021-04-19 (exit) $+257,685; SOLUSDT long 2020-12-29 to 2021-05-20 (exit) $+220,134; ONEUSDT long 2020-10-01 to 2021-09-08 (exit) $+200,166
+         largest losing trades: BLURUSDT long 2024-05-02 to 2026-08-31 (exit) $-9,613; MEUSDT long 2025-02-09 to 2026-10-07 (exit) $-9,600; SLPUSDT long 2021-09-24 to 2024-12-10 (exit) $-9,440
    BENCHMARKS
       buy-and-hold of each coin in its own sleeve (bought the first day it is liquid, 0.1% per side)
          account: Sharpe +0.21 (95% CI -0.54 to +0.96) | return -14.4% (-2.3%/yr) | max DD -82.8% | 0 trades | halves +0.37 / +0.00
@@ -185,13 +264,13 @@ B. SURVIVORS ONLY (coins still trading at the end: the biased universe)
 
 C. REVERSING (as published) vs LONG-ONLY (spot), no costs
    UT BOT
-      account Sharpe +0.29 (reversing) vs +0.40 (long-only); positions open at a delisting 147 (108 short) vs 36
-      on the 615 coins both traded: median coin Sharpe +0.08 (reversing) vs -0.04 (long-only); reversing higher on 65% of them
+      account Sharpe +0.29 (reversing) vs +0.40 (long-only); return +4.3%/yr vs +6.3%/yr; sleeves ruined 28 vs 0; positions open at a delisting 147 (108 short) vs 36
+      on the 587 coins both traded with a sleeve never ruined: median coin Sharpe +0.10 (reversing) vs -0.04 (long-only); reversing higher on 67% of them
       BTC sleeve: reversing Sharpe +0.46, return +107%; long-only Sharpe +0.84, return +501%
    EWO/RSI
-      account Sharpe +0.31 (reversing) vs -0.10 (long-only); positions open at a delisting 145 (24 short) vs 121
-      on the 524 coins both traded: median coin Sharpe +0.26 (reversing) vs +0.12 (long-only); reversing higher on 54% of them
-      BTC sleeve: reversing Sharpe +0.29, return -110%; long-only Sharpe +0.88, return +187%
+      account Sharpe +0.31 (reversing) vs -0.10 (long-only); return -8.1%/yr vs -1.9%/yr; sleeves ruined 244 vs 149; positions open at a delisting 145 (24 short) vs 121
+      on the 245 coins both traded with a sleeve never ruined: median coin Sharpe +0.45 (reversing) vs +0.02 (long-only); reversing higher on 65% of them
+      BTC sleeve: reversing ruined, return -110%; long-only Sharpe +0.88, return +187%
 
 SURVIVORSHIP BIAS: full universe -> survivors only (each strategy at its published costs)
    ATR TREND + MA
@@ -201,14 +280,16 @@ SURVIVORSHIP BIAS: full universe -> survivors only (each strategy at its publish
       return on deployed %/yr        +8.4 ->    +14.7   (+6.31)
       median coin Sharpe            +0.04 ->    +0.05   (+0.01)
       coins with Sharpe > 0 %          53 ->       53   (+0.67)
+      sleeves ruined                    0 ->        0   (+0.00)
       median coin return %           +0.1 ->     +0.4   (+0.34)
    UT BOT, REVERSING
       account Sharpe                +0.29 ->    +0.20   (-0.09)
       account return %/yr            +4.3 ->     +1.5   (-2.76)
       account max DD %              -33.7 ->    -44.5   (-10.79)
       return on deployed %/yr        +9.9 ->     +2.9   (-6.96)
-      median coin Sharpe            +0.08 ->    +0.07   (-0.01)
-      coins with Sharpe > 0 %          56 ->       56   (-0.13)
+      median coin Sharpe            +0.10 ->    +0.09   (-0.01)
+      coins with Sharpe > 0 %          57 ->       57   (-0.37)
+      sleeves ruined                   28 ->       16   (-12.00)
       median coin return %          -56.9 ->    -48.5   (+8.36)
    UT BOT, LONG-ONLY
       account Sharpe                +0.40 ->    +0.25   (-0.15)
@@ -217,30 +298,34 @@ SURVIVORSHIP BIAS: full universe -> survivors only (each strategy at its publish
       return on deployed %/yr       +23.7 ->    +10.6   (-13.12)
       median coin Sharpe            -0.04 ->    -0.08   (-0.04)
       coins with Sharpe > 0 %          47 ->       45   (-1.84)
+      sleeves ruined                    0 ->        0   (+0.00)
       median coin return %          -48.5 ->    -46.2   (+2.24)
    EWO/RSI, REVERSING
       account Sharpe                +0.31 ->    +0.34   (+0.03)
       account return %/yr            -8.1 ->     -5.7   (+2.30)
       account max DD %              -87.0 ->    -94.6   (-7.60)
       return on deployed %/yr       -17.5 ->    -14.3   (+3.22)
-      median coin Sharpe            +0.28 ->    +0.30   (+0.02)
-      coins with Sharpe > 0 %          63 ->       66   (+3.10)
+      median coin Sharpe            +0.44 ->    +0.43   (-0.01)
+      coins with Sharpe > 0 %          74 ->       74   (-0.11)
+      sleeves ruined                  244 ->      151   (-93.00)
       median coin return %          -28.5 ->    -23.9   (+4.57)
    EWO/RSI, LONG-ONLY
       account Sharpe                -0.10 ->    +0.01   (+0.11)
       account return %/yr            -1.9 ->     -0.5   (+1.37)
       account max DD %              -36.9 ->    -34.3   (+2.65)
       return on deployed %/yr       -11.8 ->     -3.2   (+8.60)
-      median coin Sharpe            +0.12 ->    +0.15   (+0.03)
-      coins with Sharpe > 0 %          58 ->       60   (+2.01)
+      median coin Sharpe            +0.14 ->    +0.16   (+0.02)
+      coins with Sharpe > 0 %          60 ->       63   (+2.65)
+      sleeves ruined                  149 ->       97   (-52.00)
       median coin return %          -58.7 ->    -54.9   (+3.74)
    BUY-AND-HOLD EACH COIN
       account Sharpe                +0.21 ->    +0.21   (-0.01)
       account return %/yr            -1.6 ->     -2.3   (-0.69)
       account max DD %              -81.3 ->    -82.8   (-1.44)
       return on deployed %/yr        -1.6 ->     -2.2   (-0.58)
-      median coin Sharpe            -0.00 ->    -0.02   (-0.02)
-      coins with Sharpe > 0 %          50 ->       48   (-1.81)
+      median coin Sharpe            +0.00 ->    -0.02   (-0.03)
+      coins with Sharpe > 0 %          50 ->       48   (-1.89)
+      sleeves ruined                    3 ->        0   (-3.00)
       median coin return %          -82.9 ->    -80.0   (+2.83)
 
 WEIR CHECKS
@@ -249,8 +334,8 @@ WEIR CHECKS
    UT BOT, LONG-ONLY: the panel's BTC sleeve == the strategy alone on BTC's daily bars with capital / n = $10,000, bit for bit: True
    EWO/RSI, REVERSING: the panel's BTC sleeve == the strategy alone on BTC's daily bars with capital / n = $10,000, bit for bit: True
    EWO/RSI, LONG-ONLY: the panel's BTC sleeve == the strategy alone on BTC's daily bars with capital / n = $10,000, bit for bit: True
-   UT BOT, REVERSING, no costs (design 0016, §7): each of the 709 sleeves == the strategy alone on its coin with $10,000, bit for bit, equity included: True. The one difference: 147 trades still open at a delisting in the per-coin runs are closed `close` trades on the panel, 9 of them on a bar that also reversed (two exits in one bar) [2 s]
-   EWO/RSI, REVERSING, no costs (design 0016, §7): each of the 709 sleeves == the strategy alone on its coin with $10,000, bit for bit, equity included: True. The one difference: 145 trades still open at a delisting in the per-coin runs are closed `close` trades on the panel, 0 of them on a bar that also reversed (two exits in one bar) [2 s]
+   UT BOT, REVERSING, no costs (design 0016, §7): each of the 709 sleeves == the strategy alone on its coin with $10,000, bit for bit, equity included: True. The one difference: 147 trades still open at a delisting in the per-coin runs are closed `close` trades on the panel, 9 of them on a bar that also reversed (two exits in one bar) [3 s]
+   EWO/RSI, REVERSING, no costs (design 0016, §7): each of the 709 sleeves == the strategy alone on its coin with $10,000, bit for bit, equity included: True. The one difference: 145 trades still open at a delisting in the per-coin runs are closed `close` trades on the panel, 0 of them on a bar that also reversed (two exits in one bar) [3 s]
    UT BOT, LONG-ONLY panel on engine="python" == engine="auto" (Rust), every broker and account column of every row, bit for bit: True [python engine 10 s]
    UT BOT, REVERSING panel on engine="python" == engine="auto" (Rust), every broker and account column of every row, bit for bit: True [python engine 10 s]
 
