@@ -487,6 +487,19 @@ def _init_worker(ctx) -> None:
     _CONTEXTS[ctx.token] = ctx
 
 
+def _init_worker_from_file(path) -> None:
+    """A spawned worker's context, read from the file the parent wrote it to.
+
+    Not sent as the pool's initializer argument: that goes into the pipe a new
+    worker is started through, before the worker imports the main script, and
+    on Windows and Python 3.11 the parent holds that pipe's read end while it
+    writes. A context larger than the pipe's buffer (the data is in it) then
+    blocks the parent for ever if the worker dies first (an unguarded script)."""
+    with open(path, "rb") as f:
+        ctx = pickle.load(f)
+    _CONTEXTS[ctx.token] = ctx
+
+
 def _key(sharpe, row):
     return None if sharpe is None or math.isnan(sharpe) else (float(sharpe), -row)
 
@@ -760,6 +773,7 @@ class _Dispatcher:
         self.window = self.size * n * 4
         self.assembly, self.results, self.errs, self.errors, self.rows, self.msgs = (
             assembly, results, errs, errors, rows, msgs)
+        self.ctx_file = None  # under spawn: the context, pickled once for the workers to read
         self.buffer: list = []
         self.queue: list = []
         self.pending: dict = {}
@@ -790,17 +804,25 @@ class _Dispatcher:
         pool, self.pool = self.pool, None
         if pool is None:
             return
-        if not failed:
-            pool.shutdown(wait=True, cancel_futures=True)
-            return
-        processes = list((getattr(pool, "_processes", None) or {}).values())
-        pool.shutdown(wait=False, cancel_futures=True)
-        for p in processes:
-            try:
-                if p.is_alive():
-                    p.terminate()
-            except Exception:  # noqa: BLE001 - already gone
-                pass
+        try:
+            if not failed:
+                pool.shutdown(wait=True, cancel_futures=True)
+                return
+            processes = list((getattr(pool, "_processes", None) or {}).values())
+            pool.shutdown(wait=False, cancel_futures=True)
+            for p in processes:
+                try:
+                    if p.is_alive():
+                        p.terminate()
+                except Exception:  # noqa: BLE001 - already gone
+                    pass
+        finally:
+            path, self.ctx_file = self.ctx_file, None
+            if path is not None:
+                try:
+                    os.remove(path)
+                except OSError:  # a worker on Windows may still hold it; the temporary directory is cleaned
+                    pass
 
     def _flush(self) -> None:
         if self.buffer:
@@ -833,8 +855,15 @@ class _Dispatcher:
                                     f"function or a notebook cell. Or run workers=\"threads:n\" or workers=1 "
                                     f"({type(e).__name__}: {e})") from None
         self.capture = True
-        return ProcessPoolExecutor(self.n, mp_context=mp.get_context(self.method), initializer=_init_worker,
-                                   initargs=(ctx,))
+        if self.method == "fork":  # inherited, never pickled
+            return ProcessPoolExecutor(self.n, mp_context=mp.get_context(self.method), initializer=_init_worker,
+                                       initargs=(ctx,))
+        import tempfile
+        fd, self.ctx_file = tempfile.mkstemp(prefix="weir-sweep-", suffix=".pickle")
+        with os.fdopen(fd, "wb") as f:
+            pickle.dump(ctx, f, protocol=pickle.HIGHEST_PROTOCOL)
+        return ProcessPoolExecutor(self.n, mp_context=mp.get_context(self.method),
+                                   initializer=_init_worker_from_file, initargs=(self.ctx_file,))
 
     def _pump(self, block: bool) -> None:
         while self.queue and len(self.pending) < 2 * self.n:
