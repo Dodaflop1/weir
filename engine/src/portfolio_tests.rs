@@ -1,8 +1,9 @@
-//! The portfolio (design 0015, phase 2): the guarantees on random portfolio
-//! programs and random OHLC panels, and §8's planted bugs, each of which
-//! these checks must catch.
+//! The portfolio (design 0015, phases 2 and 3): the guarantees on random
+//! portfolio programs and random OHLC panels, and §8's planted bugs, each of
+//! which these checks must catch.
 //!
-//! - **goldens**: `tests/golden/v9_portfolio.*`, the Python engine's bits
+//! - **goldens**: `tests/golden/v9_portfolio.*`, `v9_portfolio_lots.*` and
+//!   `v11_portfolio_ticks.*` (lots, a minimum notional, a tick grid), the Python engine's bits
 //!   (Rust == Python; the Python suite also compares the two engines on its
 //!   own random portfolios, `tests/test_portfolio.py`);
 //! - **schedules**: the batch schedule equals the row schedule fed one
@@ -14,7 +15,7 @@
 
 use crate::cs::Bug;
 use crate::panel_tests::{assert_caught, assert_same, batch, check_goldens, live, read_golden, same, Panel, Rng};
-use crate::portfolio::{self, solve_equity, Portfolio, N_OUT};
+use crate::portfolio::{self, lot_scale, lot_units, solve_equity, Portfolio, N_OUT};
 use crate::Program;
 
 /// The random portfolio programs' inputs: `t`, `open`, `close`, `x`, `flag`, `_delist`.
@@ -81,14 +82,22 @@ fn random_program(seed: u64) -> (Program, bool, bool) {
     };
     let long_only = pick(&[0.0, 1.0, 1.0]);
     let borrow = pick(&[0.0, 0.03]);
+    // phase 3: a lot (none, or a constant) and a minimum notional
+    let lot = match pick(&[0.0, 1.0, 2.0, 3.0]) as u8 {
+        0 => 6,
+        1 => add(&mut nodes, "const 0 1 0.01".into()),
+        2 => add(&mut nodes, "const 0 1 1.0".into()),
+        _ => add(&mut nodes, "const 0 1 0.25".into()),
+    };
+    let min_notional = pick(&[0.0, 0.0, 5.0, 50.0]);
     let params = [pick(&[1_000.0, 100_000.0]), pick(&[0.0, 1.0]), pick(&[0.0, 0.05]), pick(&[0.0, 0.001, 0.01]),
                   pick(&[0.0, 0.01]), pick(&[0.0, 0.5]), long_only, pick(&[1.0, 1.5, 2.0]), pick(&[0.0, 0.01, 0.05]),
-                  borrow, 0.0, pick(&[0.0, 1.0]), pick(&[0.0, 0.0, 0.0, 1.0])];
+                  borrow, min_notional, pick(&[0.0, 1.0]), pick(&[0.0, 0.0, 0.0, 1.0])];
     let last_close = params[12] == 1.0;
     let t = if borrow > 0.0 { 0 } else { 6 };
     let p = nodes.len();
     let params: Vec<String> = params.iter().map(|v| format!("{v:?}")).collect();
-    nodes.push(format!("portfolio 7 1 2 {w} {reb} 5 6 {t} 13 {}", params.join(" ")));
+    nodes.push(format!("portfolio 7 1 2 {w} {reb} 5 {lot} {t} 13 {}", params.join(" ")));
     for j in 1..N_OUT {
         nodes.push(format!("slot 1 {p} 1 {j}.0"));
     }
@@ -277,8 +286,17 @@ fn portfolio_programs_need_ir_9_lanes_and_valid_parameters() {
     };
     refused(base(8, true, ok, 2), "needs IR 9");
     refused(base(9, false, ok, 2), "`lanes 1`");
-    refused(base(9, true, ok, 3), "lots");
-    refused(base(9, true, "1000.0 0.0 0.0 0.001 0.0 0.0 1.0 1.0 0.01 0.0 5.0 0.0 0.0", 2), "minimum notional");
+    // phase 3: a lot series (arg 5) and a minimum notional are IR 9 values
+    assert!(Program::from_ir(&base(9, true, ok, 3)).is_ok());
+    assert!(Program::from_ir(&base(9, true, "1000.0 0.0 0.0 0.001 0.0 0.0 1.0 1.0 0.01 0.0 5.0 0.0 0.0", 2)).is_ok());
+    refused(base(9, true, "1000.0 0.0 0.0 0.001 0.0 0.0 1.0 1.0 0.01 0.0 -5.0 0.0 0.0", 2), "min_notional");
+    // a tick grid (two more params) needs IR 11, a valid tick and a whole number of ticks of slippage
+    let ticked = |version: u32, params: &str| base(version, true, params, 2).replace(" 2 13 ", " 2 15 ");
+    let tok = "1000.0 0.0 1.0 0.001 0.0 0.0 1.0 1.0 0.01 0.0 0.0 0.0 0.0 1 100";
+    assert!(Program::from_ir(&ticked(11, tok)).is_ok());
+    refused(ticked(10, tok), "needs IR 11");
+    refused(ticked(11, "1000.0 0.0 1.5 0.001 0.0 0.0 1.0 1.0 0.01 0.0 0.0 0.0 0.0 1 100"), "whole number of ticks");
+    refused(ticked(11, "1000.0 0.0 1.0 0.001 0.0 0.0 1.0 1.0 0.01 0.0 0.0 0.0 0.0 0 100"), "portfolio");
     refused(base(9, true, "1000.0 2.0 0.0 0.001 0.0 0.0 1.0 1.0 0.01 0.0 0.0 0.0 0.0", 2), "fill model");
     refused(base(9, true, "0.0 0.0 0.0 0.001 0.0 0.0 1.0 1.0 0.01 0.0 0.0 0.0 0.0", 2), "capital");
     refused(base(9, true, "1000.0 0.0 nan 0.001 0.0 0.0 1.0 1.0 0.01 0.0 0.0 0.0 0.0", 2), "finite");
@@ -352,10 +370,65 @@ fn two_cycle_mismatch() -> Option<String> {
     (got != a).then(|| format!("took {got}"))
 }
 
+/// Phase 3's planted bug against the cash invariant: a cash account of 1,000
+/// buying at 400 with lots of 1, at the close, with no buffer. Toward zero it
+/// holds 2 lots; to the nearest 3 (1,200), and the shortfall scaling's 2.5
+/// rounds to 3 again, so the cash ends below `-1e-12 * equity`.
+fn lots_cash_mismatch() -> Option<String> {
+    let ins = [("open", "Price"), ("close", "Price"), ("w", "Ratio"), ("reb", "Bool")];
+    let mut text = format!("weir-ir 9\n{}inputs 4\nlanes 1\nnodes 32\ninput 0 1 0.0\ninput 0 1 1.0\n\
+                            input 0 1 2.0\ninput 0 1 3.0\nconst 0 1 nan\nconst 0 1 0.0\nconst 0 1 1.0\n",
+                           decls(&ins, 2));
+    // open, close, weight, rebalance; no delisting, lots of 1, no clock; fills at the close, no buffer
+    text.push_str("portfolio 7 0 1 2 3 5 6 4 13 1000.0 1.0 0.0 0.0 0.0 0.0 1.0 1.0 0.0 0.0 0.0 0.0 0.0\n");
+    for j in 1..N_OUT {
+        text.push_str(&format!("slot 1 7 1 {j}.0\n"));
+    }
+    text.push_str(&format!("outputs 2 {} {}\n", 7 + OUT_CASH, 7 + OUT_EQUITY));
+    let p = Program::from_ir(&text).unwrap();
+    let d = Panel { lanes: 1, rows: 2, cols: vec![vec![400.0; 2], vec![400.0; 2], vec![1.0; 2], vec![1.0, 0.0]],
+                    presence: vec![true; 2] };
+    let out = batch(&p, &d); // (output, lane, row)
+    (0..2).find_map(|r| {
+        let (cash, equity) = (out[r], out[2 + r]);
+        (cash < -1e-12 * equity).then(|| format!("row {r}: a cash account's cash is {cash} (equity {equity})"))
+    })
+}
+
+#[test]
+fn planted_lots_to_the_nearest_are_caught_by_the_cash_invariant() {
+    assert_caught(Bug::LotsNearest, lots_cash_mismatch);
+    crate::cs::plant(Some(Bug::LotsNearest));
+    let caught = lots_cash_mismatch();
+    crate::cs::plant(None);
+    assert_eq!(caught.as_deref(), Some("row 0: a cash account's cash is -200 (equity 1000)"));
+}
+
+#[test]
+fn lots_read_as_exact_decimals_and_round_toward_zero() {
+    let frac = |l: f64| lot_scale(l).map(|s| format!("{s:?}"));
+    assert_eq!(frac(1e-5).as_deref(), Some("TickScale { p: 1, q: 100000 }"));
+    assert_eq!(frac(0.25).as_deref(), Some("TickScale { p: 1, q: 4 }"));
+    assert_eq!(frac(5.0).as_deref(), Some("TickScale { p: 5, q: 1 }"));
+    assert_eq!(frac(123.456).as_deref(), Some("TickScale { p: 15432, q: 125 }"));
+    for bad in [0.0, -0.01, f64::INFINITY, f64::NAN, 1.0 / 3.0, 2f64.powi(60), 1e-16, 0.1 + 0.2] {
+        assert!(lot_scale(bad).is_none(), "{bad}");
+    }
+    assert_eq!(lot_units(0.30000000000000004, 0.1), 0.3); // float noise snaps
+    assert_eq!(lot_units(0.29999999, 0.1), 0.2);
+    assert_eq!(lot_units(2.7, 1.0), 2.0);
+    assert_eq!(lot_units(-7.9, 5.0), -5.0); // toward zero for a short
+    assert_eq!(lot_units(2.5, f64::NAN), 2.5); // fractional
+    assert_eq!(lot_units(2.5, 0.0), 2.5);
+    assert!(lot_units(2.5, -1.0).is_nan()); // an unreadable lot: no order
+    assert!(lot_units(1e300, 0.01).is_nan()); // more than 2^53 lots
+    assert!(lot_units(f64::INFINITY, 0.01).is_nan());
+}
+
 #[test]
 fn the_goldens_catch_most_planted_bugs() {
     for bug in [Bug::SolvePreTrade, Bug::AbsentTradesAtMark, Bug::DelistingLeftOpen, Bug::RebalanceLaneZero,
-                Bug::RebalanceEveryBar, Bug::BuysBeforeSells] {
+                Bug::RebalanceEveryBar, Bug::BuysBeforeSells, Bug::LotsNearest] {
         assert_caught(bug, check_goldens);
     }
 }

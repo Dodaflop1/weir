@@ -108,6 +108,8 @@ struct Gen<'a> {
     panel: bool,
     /// Whether a broker has two exit slots (design 0016): the program is IR 10.
     two_exits: bool,
+    /// A portfolio on a tick grid was drawn (IR 11).
+    ticked: bool,
 }
 
 impl Gen<'_> {
@@ -270,11 +272,23 @@ impl Gen<'_> {
 
     /// A portfolio on `open` (node 0) and `close` (node 3) with random
     /// weights, rebalance and delisting flags from what came before, random
-    /// valid parameters, and the clock now and then; then its 24 slots.
+    /// valid parameters, lots (none, a constant or any node), a minimum
+    /// notional, a tick grid a quarter of the time (IR 11), and the clock now
+    /// and then; then its 24 slots.
     fn portfolio(&mut self) -> usize {
         let (w, reb, delist) = (self.any(), self.any(), self.any());
-        let lot = self.nan_const();
-        let t = if self.rng.below(2) == 0 { self.time_node } else { lot };
+        let nan = self.nan_const();
+        let lot = match self.rng.below(4) {
+            0 => nan,
+            1 => {
+                let v = *self.rng.pick(&[0.01, 1.0, 5.0, 0.3]);
+                self.push(format!("const 0 1 {v:?}"))
+            }
+            _ => self.any(),
+        };
+        let t = if self.rng.below(2) == 0 { self.time_node } else { nan };
+        let ticked = self.rng.below(4) == 0;
+        self.ticked |= ticked;
         let r = &mut *self.rng;
         let p: [f64; 13] = [
             *r.pick(&[1_000.0, 100_000.0]),
@@ -287,12 +301,17 @@ impl Gen<'_> {
             *r.pick(&[1.0, 2.0, 1e-300]),
             *r.pick(&[0.0, 0.01, 0.5]),
             *r.pick(&[0.0, 0.03, 1e300]),
-            0.0,
+            *r.pick(&[0.0, 10.0, 1e300]),
             r.below(2) as f64,
             r.below(2) as f64,
         ];
-        let p_s: Vec<String> = p.iter().map(|v| format!("{v:?}")).collect();
-        let first = self.push(format!("portfolio 7 0 3 {w} {reb} {delist} {lot} {t} 13 {}", p_s.join(" ")));
+        let mut p_s: Vec<String> = p.iter().map(|v| format!("{v:?}")).collect();
+        if ticked {
+            p_s[2] = format!("{:?}", (p[2] * 100.0).round()); // the adverse move in whole ticks
+            p_s.push("1 100".into());
+        }
+        let np = if ticked { 15 } else { 13 };
+        let first = self.push(format!("portfolio 7 0 3 {w} {reb} {delist} {lot} {t} {np} {}", p_s.join(" ")));
         for j in 1..25 {
             self.push(format!("slot 1 {first} 1 {j}.0"));
         }
@@ -322,13 +341,13 @@ impl Gen<'_> {
 }
 
 /// A random valid program of `kind` (IR 7, IR 8 for a panel strategy, IR 9
-/// for a portfolio, IR 10 with a broker that has two exit slots). Its inputs are numbered values, then a timestamp `t`; a
+/// for a portfolio, IR 10 with a broker that has two exit slots, IR 11 with a portfolio on a tick grid). Its inputs are numbered values, then a timestamp `t`; a
 /// strategy's and a portfolio's are `open`, `high`, `low`, `close`, then `t`.
 pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
     let strategy = matches!(kind, Kind::Strategy | Kind::PanelStrategy | Kind::Portfolio);
     let panel = matches!(kind, Kind::Panel | Kind::PanelStrategy | Kind::Portfolio);
     let n_values = if strategy { 4 } else { 1 + rng.below(3) };
-    let mut g = Gen { rng, lines: Vec::new(), n: 0, time_node: n_values, panel, two_exits: false };
+    let mut g = Gen { rng, lines: Vec::new(), n: 0, time_node: n_values, panel, two_exits: false, ticked: false };
     for c in 0..=n_values {
         g.push(format!("input 0 1 {c}.0"));
     }
@@ -363,6 +382,7 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
         outs
     };
     let version = match kind {
+        _ if g.ticked => 11,
         _ if g.two_exits => 10,
         Kind::PanelStrategy => 8,
         Kind::Portfolio => 9,

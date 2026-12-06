@@ -67,7 +67,8 @@ pub(crate) fn read_golden(name: &str) -> (Program, Panel, Cells) {
     (program, p, cells)
 }
 
-const GOLDENS: [&str; 5] = ["v7_panel_cs", "v7_panel_ticked", "v8_panel_strategy", "v9_portfolio", "v10_panel_reverse"];
+const GOLDENS: [&str; 7] = ["v7_panel_cs", "v7_panel_ticked", "v8_panel_strategy", "v9_portfolio", "v10_panel_reverse",
+                            "v9_portfolio_lots", "v11_portfolio_ticks"];
 
 /// The batch schedule: (k, lanes, rows) outputs.
 pub(crate) fn batch(p: &Program, d: &Panel) -> Vec<f64> {

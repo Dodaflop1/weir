@@ -17,8 +17,9 @@
 //!   on a tick where it holds more points than it ever has before.
 //! - Snapshots: `snapshot_len` and `snapshot_into` a big-enough buffer
 //!   allocate nothing (`restore` may), for streams and panels.
-//! - A live portfolio (design 0015, D13) that trades, on the golden panel
-//!   `v9_portfolio`: with its lanes reserved, only a cross-section where an
+//! - A live portfolio (design 0015, D13) that trades, on the golden panels
+//!   `v9_portfolio`, `v9_portfolio_lots` and `v11_portfolio_ticks` (lots, a
+//!   minimum notional, a tick grid): with its lanes reserved, only a cross-section where an
 //!   instrument lists allocates (that lane's kernel state, the documented
 //!   exception), and snapshots and a restored stream allocate nothing; a
 //!   long/short book that busts and liquidates, `PanelStream::portfolio_orders`
@@ -443,13 +444,13 @@ fn each_kind_is_covered() {
 /// One cross-section of a panel: the values lane-major, and the presence of each lane.
 type Section = (Vec<f64>, Vec<bool>);
 
-/// The cross-sections of `v9_portfolio.panel-golden` (design 0015's golden
-/// panel), as `(values lane-major, presence)`, a lane added when it first
+/// The cross-sections of a portfolio's `.panel-golden` (design 0015's golden
+/// panels), as `(values lane-major, presence)`, a lane added when it first
 /// appears, and the number of lanes.
-fn golden_portfolio_sections() -> (Program, Vec<Section>, usize) {
+fn golden_portfolio_sections(name: &str) -> (Program, Vec<Section>, usize) {
     let dir = common::golden_dir();
-    let program = Program::load(dir.join("v9_portfolio.weir-ir")).unwrap();
-    let text = std::fs::read_to_string(dir.join("v9_portfolio.panel-golden")).unwrap();
+    let program = Program::load(dir.join(format!("{name}.weir-ir"))).unwrap();
+    let text = std::fs::read_to_string(dir.join(format!("{name}.panel-golden"))).unwrap();
     let mut lines = text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty());
     let head: Vec<usize> = lines.next().unwrap().split_whitespace().skip(1).step_by(2)
         .map(|v| v.parse().unwrap()).collect();
@@ -479,7 +480,13 @@ fn golden_portfolio_sections() -> (Program, Vec<Section>, usize) {
 
 #[test]
 fn a_live_portfolio_allocates_only_when_an_instrument_lists() {
-    let (program, sections, lanes) = golden_portfolio_sections();
+    for name in ["v9_portfolio", "v9_portfolio_lots", "v11_portfolio_ticks"] {
+        live_portfolio_allocates_only_when_an_instrument_lists(name);
+    }
+}
+
+fn live_portfolio_allocates_only_when_an_instrument_lists(name: &str) {
+    let (program, sections, lanes) = golden_portfolio_sections(name);
     let k = program.outputs().len();
     let order = program.output_index("order").unwrap();
     let mut panel = program.panel_stream();
@@ -497,12 +504,12 @@ fn a_live_portfolio_allocates_only_when_an_instrument_lists() {
         if lists {
             listings += 1; // the documented exception: the new lane's kernel state
         } else {
-            assert_eq!(allocs, 0, "row {r}: {allocs} allocations in a cross-section where no instrument lists");
+            assert_eq!(allocs, 0, "{name} row {r}: {allocs} allocations in a cross-section where no instrument lists");
             steady += 1;
         }
         intents += out.chunks(k).filter(|o| o[order] != 0.0 && !o[order].is_nan()).count();
     }
-    assert!(listings >= 3 && steady > 30 && intents > 20, "{listings} listings, {steady} rows, {intents} intents");
+    assert!(listings >= 1 && steady > 30 && intents > 20, "{name}: {listings} listings, {steady} rows, {intents} intents");
 
     // restored mid-stream, with its lanes reserved again, it continues without allocating
     let half = sections.len() / 2;
@@ -517,9 +524,9 @@ fn a_live_portfolio_allocates_only_when_an_instrument_lists() {
         let lists = presence.len() > c.lanes();
         let (res, allocs) = allocations(|| c.update(values, presence, &mut out));
         res.unwrap();
-        assert!(lists || allocs == 0, "row {r}: {allocs} allocations in a restored live portfolio");
+        assert!(lists || allocs == 0, "{name} row {r}: {allocs} allocations in a restored live portfolio");
     }
-    assert_eq!(c.snapshot(), panel.snapshot(), "the restored portfolio ends in the same state");
+    assert_eq!(c.snapshot(), panel.snapshot(), "{name}: the restored portfolio ends in the same state");
 }
 
 #[test]

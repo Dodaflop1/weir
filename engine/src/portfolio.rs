@@ -44,7 +44,7 @@
 
 use crate::broker::{any_nan, fill_price, Commission};
 use crate::cs::{planted, Bug};
-use crate::kernels::{Neumaier, Overflow, NAN};
+use crate::kernels::{gcd, Neumaier, Overflow, TickScale, MAX_TICKS, NAN};
 use crate::snapshot::{Reader, SnapshotError, Writer};
 
 /// Per-lane outputs: `units`, `mark`, `weight`, `target`, `order`,
@@ -61,7 +61,8 @@ pub const N_OUT: usize = N_LANE_OUT + N_ACCOUNT_OUT;
 pub const N_ARGS: usize = 7;
 /// Params: capital, fill model, adverse move, the commission's rate, per
 /// unit and per order, long only, max gross, cash buffer, borrow rate,
-/// minimum notional, cost basis, absent lanes.
+/// minimum notional, cost basis, absent lanes. On a tick grid (IR 11), the
+/// IR line has two more, the tick's numerator and denominator (`with_ticks`).
 pub const N_PARAMS: usize = 13;
 
 // the args, in order
@@ -70,6 +71,7 @@ const CLOSE: usize = 1;
 const WEIGHT: usize = 2;
 const REBALANCE: usize = 3;
 const DELIST: usize = 4;
+const LOT: usize = 5;
 const TIME: usize = 6;
 
 // output slots of a fill: the rebalance / liquidation fill, and the delisting close
@@ -88,6 +90,61 @@ pub(crate) const SOLVE_MAX_STEPS: usize = 32;
 const YEAR_US: f64 = 365.25 * 86_400_000_000.0;
 /// A cash shortfall smaller than this fraction of the buys is rounding, not a shortfall.
 const SHORTFALL_TOL: f64 = 1e-12;
+/// A lot has at most this many decimal places (`engine_py.LOT_DECIMALS`).
+const LOT_DECIMALS: usize = 15;
+const POW10: [f64; LOT_DECIMALS + 1] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13,
+                                        1e14, 1e15];
+
+/// A lot read as an exact decimal fraction `p / q` (design 0015, D8), as
+/// `engine_py.lot_scale`: the fewest decimal places `k` such that `n / 10^k
+/// == lot` for the nearest integer `n <= 2^53` to `lot * 10^k`, in lowest
+/// terms. `None` for a lot that isn't such a positive decimal.
+pub(crate) fn lot_scale(lot: f64) -> Option<TickScale> {
+    if !(lot > 0.0 && lot < f64::INFINITY) {
+        return None;
+    }
+    let mut ten_k: i64 = 1;
+    for &ten in &POW10 {
+        let s = lot * ten;
+        if s > MAX_TICKS as f64 {
+            return None;
+        }
+        let whole = s.floor();
+        let n = whole + if s - whole >= 0.5 { 1.0 } else { 0.0 };
+        if n >= 1.0 && n / ten == lot {
+            let p = n as i64; // 1 <= n <= 2^53: exact
+            let g = gcd(p as u128, ten_k as u128) as i64;
+            return TickScale::new(p / g, ten_k / g);
+        }
+        ten_k = ten_k.saturating_mul(10);
+    }
+    None
+}
+
+/// `u` units rounded toward zero to a whole number of lots (D8), with 0002
+/// §4.4's float-noise snap (`TickScale::level_to_ticks` with the lot as the
+/// tick, up for a negative `u`), then `(n * p) / q` rounded once; as
+/// `engine_py.lot_units`. A NaN or zero lot is fractional (`u` as it is); a
+/// lot `lot_scale` can't read, or more than 2^53 lots, is NaN (no order).
+pub(crate) fn lot_units(u: f64, lot: f64) -> f64 {
+    if lot.is_nan() || lot == 0.0 || u == 0.0 {
+        return u;
+    }
+    let scale = match lot_scale(lot) {
+        Some(s) => s,
+        None => return NAN,
+    };
+    let mut ov = Overflow::default(); // more than 2^53 lots is NaN, not an overflow of the program
+    let n = if planted(Bug::LotsNearest) {
+        scale.price_to_ticks(u, &mut ov, 0) // nearest, ties up
+    } else {
+        scale.level_to_ticks(u, u < 0.0, &mut ov, 0)
+    };
+    if n.is_nan() {
+        return NAN;
+    }
+    scale.ticks_to_price(n as i128)
+}
 
 /// The portfolio node: its parameters, per-lane state and the account.
 #[derive(Clone, Debug)]
@@ -105,6 +162,9 @@ pub(crate) struct Portfolio {
     pre_trade: bool,
     last_close: bool,
     cash_account: bool,
+    min_notional: f64,
+    /// Open and close on a tick grid (phase 3): tick counts in, `adv` in ticks.
+    tick: Option<TickScale>,
     // per-lane state
     n: usize,
     units: Vec<f64>,
@@ -122,6 +182,8 @@ pub(crate) struct Portfolio {
     q: Vec<f64>,
     q_comm: Vec<f64>,
     idx: Vec<usize>,
+    /// Each lane's lot on this row (NaN when absent).
+    lot: Vec<f64>,
     // the account
     cash: f64,
     last_t: f64,
@@ -147,6 +209,11 @@ impl Portfolio {
     /// A portfolio with no lanes yet, from the node's args and params (the
     /// IR's order, `engine_py.Portfolio`'s too).
     pub(crate) fn new(args: &[usize], p: &[f64]) -> Result<Portfolio, String> {
+        Portfolio::with_ticks(args, p, None)
+    }
+
+    /// `new` with open and close on the tick grid `tick` (IR 11), or none.
+    pub(crate) fn with_ticks(args: &[usize], p: &[f64], tick: Option<TickScale>) -> Result<Portfolio, String> {
         let (Ok(args), [capital, fills, adv, rate, unit, order, long_only, max_gross, buffer, borrow, min_notional,
                         cost_basis, absent]) = (<[usize; N_ARGS]>::try_from(args), p) else {
             return Err(format!("`portfolio` takes {N_ARGS} args and {N_PARAMS} params"));
@@ -155,11 +222,13 @@ impl Portfolio {
             return Err(format!("`portfolio`: every parameter must be finite, not {bad}"));
         }
         // all finite (above), so the comparisons are total
-        if *capital <= 0.0 || *max_gross <= 0.0 || *buffer < 0.0 || *buffer >= 1.0 || *borrow < 0.0 {
-            return Err("`portfolio`: needs capital > 0, max_gross > 0, 0 <= cash_buffer < 1 and borrow >= 0".into());
+        if *capital <= 0.0 || *max_gross <= 0.0 || *buffer < 0.0 || *buffer >= 1.0 || *borrow < 0.0
+            || *min_notional < 0.0 {
+            return Err("`portfolio`: needs capital > 0, max_gross > 0, 0 <= cash_buffer < 1, borrow >= 0 and \
+                        min_notional >= 0".into());
         }
-        if *min_notional != 0.0 {
-            return Err("`portfolio`: a minimum notional arrives with lots in phase 3 of design 0015".into());
+        if tick.is_some() && (adv.fract() != 0.0 || adv.abs() > MAX_TICKS as f64) {
+            return Err(format!("`portfolio`: on a tick grid the adverse move is a whole number of ticks, not {adv}"));
         }
         let long_only = flag(*long_only, "long-only flag")?;
         Ok(Portfolio {
@@ -174,6 +243,8 @@ impl Portfolio {
             pre_trade: flag(*cost_basis, "cost basis")?,
             last_close: flag(*absent, "absent rule")?,
             cash_account: long_only && *max_gross <= 1.0,
+            min_notional: *min_notional,
+            tick,
             n: 0,
             units: Vec::new(),
             mark: Vec::new(),
@@ -186,6 +257,7 @@ impl Portfolio {
             q: Vec::new(),
             q_comm: Vec::new(),
             idx: Vec::new(),
+            lot: Vec::new(),
             cash: *capital,
             last_t: NAN,
             stopped: false,
@@ -196,6 +268,12 @@ impl Portfolio {
             clipped: 0,
             shortfalls: 0,
         })
+    }
+
+    /// Whether open and close are on a tick grid (IR 11).
+    #[inline]
+    pub(crate) fn ticked(&self) -> bool {
+        self.tick.is_some()
     }
 
     /// The number of lanes.
@@ -223,6 +301,7 @@ impl Portfolio {
             self.q.push(0.0);
             self.q_comm.push(0.0);
             self.idx.push(0);
+            self.lot.push(NAN);
             self.n += 1;
         }
     }
@@ -244,7 +323,7 @@ impl Portfolio {
     pub(crate) fn reserve(&mut self, n: usize) {
         let more = n.saturating_sub(self.n);
         for v in [&mut self.units, &mut self.mark, &mut self.pending, &mut self.pend_comm, &mut self.missed,
-                  &mut self.w, &mut self.c, &mut self.px, &mut self.q, &mut self.q_comm] {
+                  &mut self.w, &mut self.c, &mut self.px, &mut self.q, &mut self.q_comm, &mut self.lot] {
             v.reserve(more);
         }
         self.idx.reserve(more);
@@ -305,6 +384,27 @@ impl Portfolio {
 
     // --- pieces ------------------------------------------------------------------
 
+    /// A raw price (a tick count on a tick grid) as a price.
+    #[inline]
+    fn price_of(&self, x: f64) -> f64 {
+        match &self.tick {
+            Some(t) if !x.is_nan() => t.ticks_to_price(i128::from(x as i64)),
+            Some(_) => NAN,
+            None => x,
+        }
+    }
+
+    /// The notional of `u` units at raw price `x`: `u * x`, or on a tick
+    /// grid 0002 §4.4's `(u * (n * p)) / q` (`TickScale::money_move`).
+    #[inline]
+    fn money(&self, u: f64, x: f64) -> f64 {
+        match &self.tick {
+            Some(t) if !x.is_nan() => t.money_move(u, i128::from(x as i64)),
+            Some(_) => NAN,
+            None => u * x,
+        }
+    }
+
     /// 0014's commission on `q` units filled at `px` (point value 1).
     #[inline]
     fn comm_at(&self, q: f64, px: f64) -> f64 {
@@ -319,9 +419,9 @@ impl Portfolio {
             return 0.0;
         }
         let px = self.px[i];
-        let q = d.abs() / px;
+        let q = d.abs() / self.price_of(px);
         let side = if d > 0.0 { 1.0 } else { -1.0 };
-        self.comm_at(q, px + side * self.adv) + q * self.adv
+        self.comm_at(q, self.price_of(px + side * self.adv)) + self.money(q, self.adv)
     }
 
     /// The commission part of `cost` (the pre-trade basis books it on each fill).
@@ -332,13 +432,13 @@ impl Portfolio {
         }
         let px = self.px[i];
         let side = if d > 0.0 { 1.0 } else { -1.0 };
-        self.comm_at(d.abs() / px, px + side * self.adv)
+        self.comm_at(d.abs() / self.price_of(px), self.price_of(px + side * self.adv))
     }
 
     /// cash + Σ units * mark over lanes holding units, in lane order (Neumaier).
     fn account(&self) -> f64 {
         if planted(Bug::PortfolioValueOrder) {
-            let mut v: Vec<f64> = (0..self.n).filter(|&j| self.units[j] != 0.0).map(|j| self.units[j] * self.mark[j])
+            let mut v: Vec<f64> = (0..self.n).filter(|&j| self.units[j] != 0.0).map(|j| self.money(self.units[j], self.mark[j]))
                 .collect();
             v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             let mut acc = Neumaier::default();
@@ -352,7 +452,7 @@ impl Portfolio {
         acc.add(self.cash);
         for j in 0..self.n {
             if self.units[j] != 0.0 {
-                acc.add(self.units[j] * self.mark[j]);
+                acc.add(self.money(self.units[j], self.mark[j]));
             }
         }
         acc.value()
@@ -365,9 +465,9 @@ impl Portfolio {
     fn fill(&mut self, j: usize, q: f64, raw: f64, comm: f64, reason: f64, out: &mut [f64], slot: usize,
             overflow: &mut Overflow, row: usize) {
         let side = if q > 0.0 { 1.0 } else { -1.0 };
-        let px = fill_price(raw, side * self.adv, false, overflow, row);
-        let comm = if comm.is_nan() { self.comm_at(q, px) } else { comm };
-        self.cash = (self.cash - q * px) - comm;
+        let px = fill_price(raw, side * self.adv, self.tick.is_some(), overflow, row);
+        let comm = if comm.is_nan() { self.comm_at(q, self.price_of(px)) } else { comm };
+        self.cash = (self.cash - self.money(q, px)) - comm;
         self.units[j] += q;
         self.costs += comm;
         let o = &mut out[j * N_OUT..(j + 1) * N_OUT];
@@ -417,11 +517,11 @@ impl Portfolio {
                     let px = self.px[j] + self.adv;
                     let c = if self.q_comm[j].is_nan() {
                         fixed.add(self.comm.order);
-                        self.comm_at(q, px)
+                        self.comm_at(q, self.price_of(px))
                     } else {
                         self.q_comm[j] // a pre-trade commission scales with the fill
                     };
-                    needed.add(q * px + c);
+                    needed.add(self.money(q, px) + c);
                 }
             }
             let need = needed.value();
@@ -437,6 +537,12 @@ impl Portfolio {
                 if k != 1.0 {
                     q *= k;
                     c *= k; // NaN stays NaN: 0014's commission on the scaled fill
+                    // D8: a scaled buy is rounded toward zero to its lot, and dropped below the minimum
+                    // notional at the close it was sized at (the lane's mark, before this row marks)
+                    q = lot_units(q, self.lot[j]);
+                    if q > 0.0 && self.min_notional > 0.0 && self.money(q, self.mark[j]).abs() < self.min_notional {
+                        q = 0.0;
+                    }
                 }
                 if q > 0.0 {
                     self.fill(j, q, self.px[j], c, reason, out, FILL, overflow, row);
@@ -544,14 +650,14 @@ impl Portfolio {
                     self.w[j] *= scale;
                 }
                 self.w[j] *= keep;
-                self.c[j] = self.units[j] * self.px[j];
+                self.c[j] = self.money(self.units[j], self.px[j]);
                 out[j * N_OUT + 3] = self.w[j];
                 if self.w[j] != 0.0 || self.units[j] != 0.0 {
                     self.idx[k] = j; // the solve's lanes: idx[..k] (k <= m, so participants not yet read stay intact)
                     k += 1;
                 }
             } else if self.units[j] != 0.0 {
-                held.add(self.units[j] * self.mark[j]);
+                held.add(self.money(self.units[j], self.mark[j]));
             }
         }
         let t_eq = equity - held.value();
@@ -585,7 +691,12 @@ impl Portfolio {
                     held += f;
                 }
             }
-            let d = (self.w[i] * v_after) / self.px[i] - held;
+            // D8: the target rounded toward zero to the lot; an order below the minimum notional at
+            // this close is dropped (the lane keeps its units)
+            let mut d = lot_units((self.w[i] * v_after) / self.price_of(self.px[i]), self.lot[i]) - held;
+            if d.is_nan() || (d != 0.0 && self.min_notional > 0.0 && self.money(d, self.px[i]).abs() < self.min_notional) {
+                d = 0.0;
+            }
             if self.pre_trade {
                 self.q_comm[i] = self.commission(i, self.w[i] * t_eq - self.c[i]);
             }
@@ -666,6 +777,8 @@ pub(crate) fn portfolio_row(state: &mut Portfolio, present: &[bool], args: &[f64
             oj.fill(NAN);
             oj[REASON] = 0.0;
         }
+        // each lane's lot on this row: an absent lane's arg isn't read (fractional)
+        s.lot[j] = if present[j] { args[LOT * n + j] } else { NAN };
     }
 
     // 1. the open
@@ -722,7 +835,7 @@ pub(crate) fn portfolio_row(state: &mut Portfolio, present: &[bool], args: &[f64
         if !tt.is_nan() && !s.last_t.is_nan() {
             let mut short = Neumaier::default();
             for j in 0..n {
-                let v = if s.units[j] != 0.0 { s.units[j] * s.mark[j] } else { 0.0 };
+                let v = if s.units[j] != 0.0 { s.money(s.units[j], s.mark[j]) } else { 0.0 };
                 if v < 0.0 {
                     short.add(-v);
                 }
@@ -763,7 +876,7 @@ pub(crate) fn portfolio_row(state: &mut Portfolio, present: &[bool], args: &[f64
     let (mut gross, mut net) = (Neumaier::default(), Neumaier::default());
     for j in 0..n {
         if s.units[j] != 0.0 {
-            let v = s.units[j] * s.mark[j];
+            let v = s.money(s.units[j], s.mark[j]);
             gross.add(v.abs());
             net.add(v);
         }
@@ -779,7 +892,7 @@ pub(crate) fn portfolio_row(state: &mut Portfolio, present: &[bool], args: &[f64
         let u = s.units[j];
         oj[0] = u;
         oj[1] = s.mark[j];
-        oj[2] = if u == 0.0 { 0.0 } else { (u * s.mark[j]) / equity };
+        oj[2] = if u == 0.0 { 0.0 } else { s.money(u, s.mark[j]) / equity };
         oj[4] = s.pending[j];
         oj[12] = s.missed[j];
         oj[N_LANE_OUT..].copy_from_slice(&acct);
