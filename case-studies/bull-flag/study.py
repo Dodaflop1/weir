@@ -178,7 +178,9 @@ class Splits:
     def __init__(self, splits: pd.DataFrame | None = None):
         self.by = {}
         if splits is not None and len(splits):
-            d = pd.to_datetime(splits["date"], utc=True).dt.tz_convert(TZ).dt.date
+            # the New York day the split takes effect: Yahoo stamps it at the open (13:30 or 14:30 UTC); a stamp
+            # at or after 16:00 New York (midnight UTC, say) means the next day
+            d = (pd.to_datetime(splits["date"], utc=True).dt.tz_convert(TZ) + pd.Timedelta(hours=8)).dt.date
             num_den = splits["ratio"].str.split(":", expand=True).astype(float)
             for sym, day, num, den in zip(splits["symbol"], d, num_den[0], num_den[1]):
                 if (day, num / den) not in self.by.setdefault(sym, []):
@@ -197,6 +199,42 @@ class Splits:
 
     def count(self) -> tuple:
         return sum(len(v) for v in self.by.values()), len(self.by)
+
+    def ratio_text(self, r: float) -> str:
+        return f"1-for-{1 / r:.0f}" if r < 1 else f"{r:.0f}-for-1"
+
+
+def volume_check(b5: pd.DataFrame, splits: Splits, daily: dict, k: int = 5) -> dict:
+    """Are Yahoo's intraday volumes adjusted for splits? Compare them with its daily bars over the k sessions
+    before each split. Yahoo's daily bars are sometimes adjusted for a recent split and sometimes not yet, but
+    always prices and volumes together, so the product (5-minute volume / daily volume) x (5-minute close /
+    daily close) cancels whatever they did. Intraday prices are adjusted (they are continuous across ex-dates);
+    if intraday volumes are raw shares, the product times the day's price factor (Splits.factor) is 1, and if
+    they are adjusted it is that factor (0.05 for a 1-for-20 split)."""
+    out, rows = [], []
+    for sym, events in splits.by.items():
+        if sym not in daily or sym not in b5.index.get_level_values("symbol"):
+            continue
+        x = b5.xs(sym, level="symbol")
+        _, mod, day = ny(x.index)
+        reg = (mod >= OPEN) & (mod < CLOSE)
+        g = pd.DataFrame({"v": x["volume"].to_numpy()[reg], "c": x["close"].to_numpy()[reg]}, index=day[reg])
+        m5 = g.groupby(level=0).agg(v=("v", "sum"), c=("c", "last"))
+        dd = daily[sym]
+        dd = pd.DataFrame(dd.to_numpy(), columns=dd.columns, index=dd.index.tz_convert(TZ).date)
+        both = m5.join(dd, rsuffix="_d", how="inner").dropna()
+        both = both[(both["volume"] > 0) & (both["v"] > 0)]
+        for d, r in events:
+            pre = both[both.index < d].tail(k)
+            if len(pre) < k:
+                continue
+            f = np.array([splits.factor(sym, t) for t in pre.index])
+            stat = float(np.median(pre["v"] / pre["volume"] * pre["c"] / pre["close"] * f))
+            out.append(stat)
+            rows.append((sym, d, r, stat))
+    out = np.array(out)
+    volume_check.rows = rows
+    return {"n": len(out), "median": float(np.median(out)), "raw_pct": float(((out > 0.5) & (out < 2)).mean() * 100)}
 
 
 class Sessions:
@@ -527,6 +565,14 @@ def details(tr: pd.DataFrame, s: dict, long: pd.DataFrame, say) -> None:
         f"${best['exit_price']:.2f} ({best['reason']}), P&L ${best['pnl']:+,.0f}, {best['R']:+.1f} R; without it P&L "
         f"${s['pnl'] - best['pnl']:+,.0f}, avg R {rest['R'].mean():+.2f}, win {(rest['pnl'] > 0).mean() * 100:.0f}%")
     x = long.xs(best["instrument"], level="instrument")
+    regm = np.array([OPEN <= t.hour * 60 + t.minute < CLOSE for t in x.index.tz_convert(TZ)])
+    f = float(x["split_factor"].iloc[0])
+    sym, day = best["instrument"].split(" ")
+    say(f"      its stock-day: previous close ${x['prev_close'].iloc[0]:.2f}, regular session ${x['low'][regm].min():.2f} "
+        f"to ${x['high'][regm].max():.2f}; split factor {f:g}" + (
+            f" (Yahoo shows ${x['low'][regm].min() / f:,.0f} to ${x['high'][regm].max() / f:,.0f}; splits after "
+            f"{day}: " + ", ".join(f"{d} {details.splits.ratio_text(r)}" for d, r in details.splits.by.get(sym, ())
+                                   if str(d) > day) + ")" if f != 1.0 else ""))
     pre = x[[t.hour * 60 + t.minute < OPEN for t in x.index.tz_convert(TZ)]]
     if len(pre):
         top = pre["high"].idxmax()
@@ -573,6 +619,7 @@ def main() -> None:
     b5 = load("5m")
     splits = Splits.load(os.path.join(DATA, "splits.csv"))
     ses = Sessions(b5, splits)
+    details.splits = splits
     say("ROSS CAMERON'S BULL FLAG ON SMALL-CAP GAPPERS (Yahoo Finance intraday bars)")
     say(f"   data fetched {meta['fetched_utc']} UTC: universe {meta['universe']:,} stocks (Yahoo screener, Nasdaq/NYSE/"
         f"NYSE American, ${meta['universe_price'][0]}-${meta['universe_price'][1]:.0f} today); 5-minute bars for "
@@ -586,8 +633,19 @@ def main() -> None:
         f"{li['start'] + pd.Timedelta(days=7):%Y-%m-%d} (listed during the window); about as many were probably "
         f"delisted in it, and those are missing (today's universe)")
     n_sp, n_sp_stocks = splits.count()
-    say(f"   splits: Yahoo reports {n_sp} in the data's window, in {n_sp_stocks} stocks; prices are un-adjusted to "
-        f"what traded each day (Yahoo adjusts intraday prices for splits, not volumes)")
+    largest = min(r for v in splits.by.values() for _, r in v)
+    say(f"   splits: Yahoo reports {n_sp} in the data's window, in {n_sp_stocks} stocks, the largest "
+        f"{splits.ratio_text(largest)}; prices are un-adjusted to what traded each day")
+    twice = {k: v for k, v in splits.by.items() if len(v) > 1}
+    say(f"   stocks with more than one split: {len(twice)}: " + "; ".join(
+        f"{k} " + ", ".join(f"{d} {splits.ratio_text(r)}" for d, r in sorted(v)) for k, v in sorted(twice.items())))
+    dpath = os.path.join(DATA, "daily_splits.pkl")
+    if os.path.exists(dpath):
+        vc = volume_check(b5, splits, pd.read_pickle(dpath))
+        say(f"   are Yahoo's intraday volumes split-adjusted? Before each of {vc['n']} splits, (5-minute volume / daily "
+            f"volume) x (5-minute close / daily close) x the day's price factor has median {vc['median']:.2f}: 1 if "
+            f"intraday volumes are raw shares, the price factor if adjusted; within 0.5-2 for {vc['raw_pct']:.0f}% of "
+            f"splits. So they are raw, and the volume baseline is converted to each day's shares")
     out = {"listings": li}
     first_1m = None
     for tf, minutes in TIMEFRAMES.items():

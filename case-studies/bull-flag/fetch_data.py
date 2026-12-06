@@ -24,7 +24,9 @@ No account or API key. Three steps, everything cached under ./data (git-ignored)
    bar's high). Yahoo serves 1-minute bars 7 days per request, so 5 requests per stock.
 
 Outputs: data/universe.csv, data/bars_5m.pkl, data/bars_1m.pkl (long frames indexed by
-(timestamp UTC, symbol): open, high, low, close, volume), data/splits.csv, data/meta.json.
+(timestamp UTC, symbol): open, high, low, close, volume), data/splits.csv, data/meta.json, and
+data/daily_splits.pkl (daily volumes of the stocks that split, for study.py's check that Yahoo's
+intraday volumes are not split-adjusted).
 """
 
 from __future__ import annotations
@@ -244,6 +246,7 @@ def fetch(resume: bool) -> None:
         if i % 50 == 0:
             print(f"   1m: {i}/{len(cands)} ({(time.time() - t0) / 60:.0f} min)", flush=True)
     build(u, cands, t0, now)
+    split_daily(s)
 
 
 def _combine(folder: str, symbols, splits: list) -> pd.DataFrame:
@@ -256,6 +259,23 @@ def _combine(folder: str, symbols, splits: list) -> pd.DataFrame:
     out = pd.concat(parts).sort_index()
     out.attrs = {}
     return out
+
+
+def split_daily(s: requests.Session) -> None:
+    """Daily closes and volumes (3 months) of every stock with a split in the window, to data/daily_splits.pkl,
+    for study.py's check that Yahoo's intraday volumes are not split-adjusted."""
+    sp = pd.read_csv(os.path.join(DATA, "splits.csv"))
+    out = {}
+    for sym in sorted(set(sp["symbol"])):
+        r = _get(s, f"{Q1}/v8/finance/chart/{sym}", params={"interval": "1d", "range": "3mo"})
+        res = ((r.json().get("chart") or {}).get("result") or [None])[0] if r.status_code == 200 else None
+        if res and "timestamp" in res:
+            q = res["indicators"]["quote"][0]
+            out[sym] = pd.DataFrame({"close": q["close"], "volume": q["volume"]}, dtype=float,
+                                    index=pd.to_datetime(res["timestamp"], unit="s", utc=True))
+        time.sleep(PAUSE)
+    pd.to_pickle(out, os.path.join(DATA, "daily_splits.pkl"))
+    print(f"daily bars for {len(out)} stocks with splits")
 
 
 def build(u, cands, t0, now) -> None:
@@ -279,6 +299,10 @@ def build(u, cands, t0, now) -> None:
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--split-daily", action="store_true", help="only fetch the split stocks' daily bars")
     a = ap.parse_args()
-    fetch(a.resume)
+    if a.split_daily:
+        split_daily(session())
+    else:
+        fetch(a.resume)
     sys.exit(0)

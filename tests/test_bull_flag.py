@@ -275,6 +275,16 @@ class SplitPrices(unittest.TestCase):
         self.assertTrue(np.allclose(conv, np.vstack([ses.cum["AAA"][4:13] * 0.5, ses.cum["AAA"][13:14]]).mean(axis=0)))
         self.assertTrue(conv[-1] < st.Sessions(bars).baseline("AAA", days[14])[-1])
 
+    def test_split_stamps_map_to_the_day_the_split_takes_effect(self):
+        stamps = ["2026-03-18 13:30", "2026-03-18 14:30",   # at the open (Yahoo's stamps), EDT and EST
+                  "2026-03-18 00:00", "2026-03-17 21:00"]   # midnight UTC and after the close: the next day
+        sp = st.Splits(pd.DataFrame({"symbol": list("ABCD"), "ratio": ["1:10"] * 4,
+                                     "date": [pd.Timestamp(x, tz="UTC") for x in stamps]}))
+        for sym in "ABCD":
+            self.assertEqual(sp.by[sym][0][0], dt.date(2026, 3, 18), sym)
+            self.assertEqual(sp.factor(sym, dt.date(2026, 3, 17)), 0.1)
+            self.assertEqual(sp.factor(sym, dt.date(2026, 3, 18)), 1.0)
+
     def test_a_stock_that_traded_under_two_dollars_is_left_out(self):
         bars, days, splits = self.data("1:10")             # $6.50 adjusted was $0.65 that day
         inst = lambda ses: set(st.stock_days(bars, 5, ses).index.get_level_values("instrument"))  # noqa: E731
