@@ -134,6 +134,19 @@ pub(crate) enum Bug {
     RunOffByOnePeriod,
     /// A bucket's accumulators are reset after its opening row instead of before it.
     SoFarResetWrongRow,
+    // `fresh` (design 0018, phase 4)
+    /// `fresh` compares a lane's completed bucket with the newest one any lane has completed (state
+    /// shared across lanes) instead of the calendar's latest ended bucket.
+    FreshAcrossLanes,
+    /// `fresh` is true only where the lane itself had the closing row: a bucket finished by the gap
+    /// rule (its last bar missing, closed on the lane's next row) is never fresh.
+    FreshOnlyOnClosingRow,
+    /// A restored `fresh` kernel doesn't find the bucket after its completed one again (`next_end`
+    /// left as a fresh kernel has it).
+    FreshNotRestored,
+    /// `fresh` holds for one bucket length after the completed bucket's end, instead of until the
+    /// calendar's next bucket ends: wrong across nights, weekends and holidays.
+    FreshByBucketLength,
 }
 
 #[cfg(test)]

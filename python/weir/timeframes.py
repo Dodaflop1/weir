@@ -1,4 +1,4 @@
-"""Higher timeframes inside a signal (design 0018, phases 1 to 3).
+"""Higher timeframes inside a signal (design 0018, phases 1 to 4).
 
 ``day = timeframe("1D", bar="15min")`` declares a timeframe: buckets of the
 base rows, here UTC days. ``day.last(close)`` is the last *completed* day's
@@ -15,7 +15,8 @@ the engine, with no calendar data. Every other calendar (``"24/7"`` in a time
 zone, ``"FX"``, exchange calendars, ``Calendar`` objects, and months) compiles
 into a table of bucket bounds (``calendars.py``), which the engine reads with a
 forward cursor. Both engines run them; a saved program (IR 12) carries its
-calendar tables, compressed into runs (``calendars.Encoding``).
+calendar tables, compressed into runs (``calendars.Encoding``); one that
+reads ``fresh`` (phase 4, for panels) is IR 13.
 """
 
 from __future__ import annotations
@@ -196,8 +197,13 @@ class Timeframe(_Accessors):
         return self._field("date")
 
     @property
-    def fresh(self):
-        raise NotImplementedError("`fresh` comes with panels, in phase 4 of design 0018")
+    def fresh(self) -> Expr:
+        """True where this instrument's last completed bucket is the latest one that has ended by the row's end
+        (``t + bar``): no bucket of the calendar ended since without a value here (a `Bool` on the base clock,
+        design 0018, D8). In a panel, ``cs_rank(day.last(mom), among=day.fresh)`` ranks only instruments
+        whose daily value is today's, never yesterday's against the day before's. It reads only the
+        instrument's own rows and the calendar; it is false before the first completed bucket."""
+        return self._field("fresh")
 
     def __repr__(self):
         return f"<timeframe {self._clock.label if self._clock else '?'}>"
@@ -236,7 +242,7 @@ def timeframe(spec, *, bar=None, calendar="24/7", tz="UTC", hours="regular", t=N
     Accessors: ``first``, ``last``, ``max``, ``min``, ``sum``, ``count``,
     ``ohlc`` (the last *completed* bucket's value, held until the next one
     completes), the same on ``so_far`` (the developing bucket), and
-    ``closed``, ``start``, ``end``, ``date``."""
+    ``closed``, ``fresh``, ``start``, ``end``, ``date``."""
     from . import calendars as cals
 
     loc = caller_loc()

@@ -219,10 +219,10 @@ fn refused_golden_files_give_their_error() {
         };
         assert_eq!(got, want.join(" "), "{name}: {err}");
     }
-    let future = Program::load(golden_dir().join("v13_future.weir-ir")).unwrap_err();
+    let future = Program::load(golden_dir().join("v14_future.weir-ir")).unwrap_err();
     assert_eq!(
         future.to_string(),
-        "unsupported IR version 13: this engine reads IR 1 to 12; the file was written by weir-signals 13.0.0; \
+        "unsupported IR version 14: this engine reads IR 1 to 13; the file was written by weir-signals 14.0.0; \
          upgrade weir-signals"
     );
 }

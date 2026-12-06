@@ -88,12 +88,27 @@ Thanksgiving and the 13:00 half day, with pre-market and after-hours rows;
 stated for 2024 and 2025. The planted bugs of `engine/src/tf_tests.rs` (a
 cursor that doesn't get past a gap, a gate stepping on false, a run decoded
 one period late, `so_far` reset on the wrong row) must be caught by them.
-Panel goldens for timeframes come with `fresh`, in phase 4. `v12_future`
-became `v13_future` when IR 12 was added.
+Their panel golden came with `fresh`, in phase 4 (`v13_timeframes`, below).
+`v12_future` became `v13_future` when IR 12 was added.
+
+`v13_timeframes` is `fresh` on a panel (design 0018, phase 4): IR 13, whose
+`tf` kind 7 IR 12 reserved and refused. Its `.panel-golden` has five
+instruments on 30-minute bars from 25 November to 3 December 2024, with UTC
+days and New York sessions (Thanksgiving a holiday, the next day a 13:00 half
+day): lanes listing mid-day and mid-session, a lane missing a day's and a
+session's closing row (closed on its next row by the gap rule), a lane with
+no row on a whole day (stale until the next day completes) and NaN values;
+momentum is ranked `among=day.fresh` and without it. Its `.golden` is lane 0
+alone. Program and data are `tests/fresh_golden_program.py`, which
+`tests/test_timeframes_panels.py` checks still describes these files. The
+planted bugs of phase 4 in `engine/src/tf_tests.rs` (`fresh` from another
+lane's rows, true only on the lane that had the closing row, not restored
+from a snapshot, held for one bucket length) must be caught by it.
+`v13_future` became `v14_future` when IR 13 was added.
 
 `v1_` to `v6_` files are the node format of IR 1 to 6 (what
 `signal.ir.to_text()` writes, with the header set to the version); `v7_`,
-`v8_`, `v9_`, `v10_`, `v11_` and `v12_` files were written by `signal.save()` (after a
+`v8_`, `v9_`, `v10_`, `v11_`, `v12_` and `v13_` files were written by `signal.save()` (after a
 comment line).
 
 **Never regenerate these files.** They pin what existing programs compute: if

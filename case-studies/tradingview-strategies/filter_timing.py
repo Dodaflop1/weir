@@ -1,4 +1,4 @@
-"""Timing checks for section 6 (the daily trend filter, design 0018 §7 and §14).
+"""Timing checks for section 6 (the daily trend filter, design 0018 §7 and §15).
 
     python fetch_data.py      # once
     python filter_timing.py

@@ -1939,6 +1939,37 @@ pub struct Tf {
     done_end: f64,
     done_date: f64,
     closed: bool,
+    /// `fresh` (D8): the end of the calendar's bucket after the completed
+    /// one, and the table cursor at `done_end` that found it (`next_t`, NaN
+    /// until the first). Both are functions of `done_end`, so a snapshot
+    /// doesn't hold them; `row_end` is this row's end, `t + bar`.
+    next: Cursor,
+    next_t: f64,
+    next_end: f64,
+    row_end: f64,
+}
+
+// A planted bug (design 0018, phase 4): `fresh` against the newest bucket
+// any kernel on this thread (any lane) has completed.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FRESH_NEWEST: std::cell::Cell<f64> = const { std::cell::Cell::new(f64::NAN) };
+}
+
+#[cfg(test)]
+fn fresh_across_lanes(done_end: f64) -> bool {
+    FRESH_NEWEST.with(|c| {
+        let m = c.get();
+        if m.is_nan() || done_end > m {
+            c.set(done_end);
+        }
+        done_end == c.get()
+    })
+}
+
+#[cfg(not(test))]
+fn fresh_across_lanes(_: f64) -> bool {
+    false
 }
 
 impl Tf {
@@ -1947,7 +1978,13 @@ impl Tf {
         Tf { kind, so_far, period, origin, bar, table, cursor: Cursor::default(), cursor_t: NAN, date: NAN,
              started: false, counting: true, open: false, start: NAN, end: NAN, n: 0, first: NAN, last: NAN,
              hi: NAN, lo: NAN, acc: Neumaier::default(), done: NAN, done_start: NAN, done_end: NAN, done_date: NAN,
-             closed: false }
+             closed: false, next: Cursor::default(), next_t: NAN, next_end: NAN, row_end: NAN }
+    }
+
+    /// Whether this is a completed `fresh` accessor (D8).
+    #[inline]
+    fn is_fresh(&self) -> bool {
+        self.kind == TF_FRESH && !self.so_far
     }
 
     /// Whether this is a completed `closed` accessor: what a gate reads.
@@ -2017,9 +2054,37 @@ impl Tf {
             self.done_end = self.end;
             self.done_date = if self.table.is_none() { tf_date(self.start) } else { self.date };
             self.closed = true;
+            if self.is_fresh() {
+                self.find_next();
+            }
         }
         self.counting = true;
         self.open = false;
+    }
+
+    /// `next_end`: the end of the calendar's bucket after the completed one
+    /// (infinite past the table). On a table, a second cursor that only moves
+    /// forward, as `done_end` does: the first part ending after `done_end`
+    /// is the next bucket's first part.
+    fn find_next(&mut self) {
+        let tab = match &self.table {
+            Some(tab) => tab,
+            None => {
+                self.next_end = self.done_end + self.period;
+                if planted(Bug::FreshByBucketLength) {
+                    self.next_end = self.done_end + (self.done_end - self.done_start);
+                }
+                return;
+            }
+        };
+        if self.next_t.is_nan() {
+            self.next = tab.locate(self.done_end);
+        }
+        self.next_t = self.done_end;
+        self.next_end = if tab.seek(&mut self.next, self.done_end) { tab.at(&self.next).end } else { f64::INFINITY };
+        if planted(Bug::FreshByBucketLength) {
+            self.next_end = self.done_end + (self.done_end - self.done_start);
+        }
     }
 
     /// The table bucket containing `t`: `(start, end, date, inside)`. The
@@ -2048,6 +2113,7 @@ impl Tf {
             return NAN;
         }
         self.closed = false;
+        self.row_end = t + self.bar;
         let (start, end, date, inside) = if self.table.is_none() {
             let (s, e) = tf_bucket(t, self.period, self.origin);
             (s, e, NAN, true)
@@ -2062,6 +2128,10 @@ impl Tf {
         if self.open && t >= self.end {
             // 2. a bucket whose last bar never came
             self.finish();
+            if planted(Bug::FreshOnlyOnClosingRow) {
+                // a planted bug (design 0018, phase 4): only the lane that had the closing row is fresh
+                self.next_end = NAN;
+            }
         }
         let mut opened = false;
         if !self.open && inside {
@@ -2104,6 +2174,20 @@ impl Tf {
         match self.kind {
             TF_CLOSED => {
                 if self.closed {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            TF_FRESH => {
+                let fresh = if planted(Bug::FreshAcrossLanes) {
+                    // a planted bug (design 0018, phase 4): another lane's rows decide
+                    fresh_across_lanes(self.done_end)
+                } else {
+                    // no bucket of the calendar ends in (done_end, t + bar]
+                    self.row_end < self.next_end
+                };
+                if fresh {
                     1.0
                 } else {
                     0.0
@@ -2172,6 +2256,16 @@ impl Tf {
         self.done_start = r.f64()?;
         self.done_end = r.f64()?;
         self.done_date = r.f64()?;
+        self.next = Cursor::default();
+        self.next_t = NAN;
+        self.next_end = NAN;
+        if self.is_fresh() && !self.done_end.is_nan() && !planted(Bug::FreshNotRestored) {
+            // a function of `done_end`: found again, not read
+            if let Some(tab) = &self.table {
+                r.check(tab.lo < self.done_end && self.done_end <= tab.hi, "a completed bucket outside its calendar table")?;
+            }
+            self.find_next();
+        }
         Ok(())
     }
 }
