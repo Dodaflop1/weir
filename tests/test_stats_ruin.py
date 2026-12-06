@@ -134,6 +134,39 @@ class HandCases(unittest.TestCase):
         self.assertAlmostEqual(s["sharpe"], r.mean() / r.std(ddof=1) * math.sqrt(365), places=9)
         self.assertEqual(s["max_drawdown_pct"], -100.0)
 
+    def test_dated_halves_count_only_up_to_the_ruin(self):
+        # the halves are days 0-3 and 4-7; the ruin is day 6, and day 7's recovery must not count
+        idx = pd.date_range("2024-01-01", periods=8, freq="D")
+        eq = pd.Series([10_000.0, 10_500.0, 11_000.0, 10_800.0, 11_500.0, 9_000.0, -2_000.0, 50_000.0], index=idx)
+        s = quiet_stats(eq, [], 10_000.0, periods=365, freq="D")
+        self.assertEqual(s["ruined"], idx[6])
+        first = pd.Series([0.05, 11_000 / 10_500 - 1, 10_800 / 11_000 - 1])
+        second = pd.Series([9_000 / 11_500 - 1, -1.0])
+        self.assertAlmostEqual(s["halves"][0], first.mean() / first.std(ddof=1) * math.sqrt(365), places=9)
+        self.assertAlmostEqual(s["halves"][1], second.mean() / second.std(ddof=1) * math.sqrt(365), places=9)
+
+    def test_a_ruin_alone_in_the_second_half_joins_the_first(self):
+        # the ruin is the first bar of the second half: alone it is no return, so the first half shows it
+        eq = [10_000.0 + 100 * i for i in range(8)] + [-5.0] + [100.0] * 7
+        s = quiet_stats(eq, [], 10_000.0, freq=None)
+        self.assertEqual(s["ruined"], 8)
+        self.assertLess(s["halves"][0], 0)
+        self.assertEqual(s["halves"][0], s["sharpe"])          # the first half is everything up to the ruin
+        self.assertTrue(math.isnan(s["halves"][1]))
+        # the same with dated, intraday equity resampled to days: the ruin's day is the second half's only day
+        idx = pd.date_range("2024-01-01", periods=16, freq="12h")
+        d = quiet_stats(pd.Series(eq, index=idx), [], 10_000.0, periods=365, freq="D")
+        self.assertLess(d["halves"][0], 0)
+        self.assertTrue(math.isnan(d["halves"][1]))
+
+    def test_a_ruin_on_the_first_bar(self):
+        # no return before the ruin: no Sharpe ratio (it needs two returns), but the ruin and drawdown show
+        s = quiet_stats([-1.0, 5.0, 6.0], [], 10_000.0, freq=None)
+        self.assertEqual(s["ruined"], 0)
+        self.assertTrue(math.isnan(s["sharpe"]))
+        self.assertEqual(s["max_drawdown_pct"], -100.0)
+        self.assertEqual(s["return_pct"], 6.0 / 10_000 * 100 - 100)
+
     def test_warns_w0910_once_ruined_only(self):
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
@@ -141,6 +174,7 @@ class HandCases(unittest.TestCase):
             stats([10_000.0, 1.0, 5.0], [], 10_000.0, freq=None)
         codes = [str(x.message)[:5] for x in w if issubclass(x.category, WeirWarning)]
         self.assertEqual(codes, ["W0910"])
+        self.assertEqual(w[0].filename, __file__)               # the warning points at the caller
         self.assertNotIn("no explanation", weir.explain_error("W0910"))
 
     def test_an_account_that_stays_positive_is_unchanged_bit_for_bit(self):
@@ -157,6 +191,29 @@ class HandCases(unittest.TestCase):
                 old = stats_before_luc69(e, pnl, 10_000.0, freq=freq)
                 self.assertIsNone(new.pop("ruined"))
                 self.assertEqual(repr(new), repr(old), (k, freq))
+
+
+class TradingViewStudy(unittest.TestCase):
+    """The TradingView case study keeps its own stats() and halves() (tests/test_orders.py checks Result.stats()
+    against them), so they carry the same ruin guard. Every account in that study stays above zero."""
+
+    def test_its_stats_count_a_ruin_like_weir(self):
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "case-studies", "tradingview-strategies"))
+        import strategies as tv
+        idx = pd.date_range("2024-01-01", periods=10, freq="D")
+        eq = pd.Series([10_000.0, 10_500.0, 11_000.0, 10_800.0, 11_500.0, 11_200.0, 9_000.0, -2_000.0, 50_000.0,
+                        60_000.0], index=idx)
+        mine = tv.stats(eq, np.array([]), 10_000.0, periods=365, freq="D")
+        weirs = quiet_stats(eq, [], 10_000.0, periods=365, freq="D")
+        self.assertAlmostEqual(mine["sharpe"], weirs["sharpe"], places=12)
+        self.assertEqual(mine["dd"], -100.0)
+        self.assertEqual(mine["ret"], weirs["return_pct"])
+        h = tv.halves(eq, np.array([]), 10_000.0, periods=365, freq="D")
+        self.assertAlmostEqual(h[0], weirs["halves"][0], places=12)
+        self.assertAlmostEqual(h[1], weirs["halves"][1], places=9)
+        # an account that stays positive: the equity is used unchanged
+        ok = eq.clip(lower=1.0)
+        self.assertIs(tv.counted(ok)[0], ok)
 
 
 class Strategies(unittest.TestCase):
@@ -180,7 +237,9 @@ class Strategies(unittest.TestCase):
         self.assertLess(s["sharpe"], 0)
         self.assertEqual(s["max_drawdown_pct"], -100.0)
         self.assertEqual(s["return_pct"], (eq.iloc[-1] / 10_000 - 1) * 100)
-        self.assertTrue(any("W0910" in str(x.message) for x in w))
+        ruin = [x for x in w if "W0910" in str(x.message)]
+        self.assertEqual(len(ruin), 1)
+        self.assertEqual(ruin[0].filename, __file__)            # at res.stats(), not inside weir
 
 
 if __name__ == "__main__":
