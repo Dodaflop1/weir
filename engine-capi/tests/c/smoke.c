@@ -171,8 +171,8 @@ static void load_errors(void) {
     char buf[64];
     CHECK(weir_program_load(path_of("no-such-file.weir-ir")) == NULL, "a missing file loaded");
     CHECK(contains(weir_last_error(), "cannot read"), "missing file");
-    CHECK(weir_program_load(path_of("v10_future.weir-ir")) == NULL, "IR 10 loaded");
-    CHECK(contains(weir_last_error(), "unsupported IR version 10"), "future version");
+    CHECK(weir_program_load(path_of("v11_future.weir-ir")) == NULL, "IR 11 loaded");
+    CHECK(contains(weir_last_error(), "unsupported IR version 11"), "future version");
     CHECK(weir_program_load(path_of("v7_derived.weir-ir")) == NULL, "a calendar field loaded");
     CHECK(contains(weir_last_error(), "calendar field"), "derived line");
     CHECK(weir_program_from_ir("weir-ir 7\ninputs 1\n") == NULL, "a truncated file loaded");

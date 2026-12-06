@@ -32,6 +32,12 @@
 //! portfolio (IR 9, design 0015) trades target weights across the lanes from
 //! one shared cash account, with one `portfolio` node.
 //!
+//! **Two exits in one bar** (IR 10, design 0016): a stop-and-reverse broker
+//! with a market-on-close argument (`exit_on_close=`, or a panel strategy's
+//! delisting) can reverse at a bar's open and close the new position at its
+//! close. Its broker has 18 outputs instead of 15: the second exit is in
+//! `exit2_price`, `exit2_reason` and `exit2_pnl`.
+//!
 //! **Restarts** (design 0006, D7): [`Stream::snapshot`] saves a stream's
 //! exact state as bytes and [`Stream::restore`] brings it back, continuing
 //! bit for bit as if it had never stopped, so a live process needn't replay
@@ -176,7 +182,8 @@ pub struct PanelOverflows {
 
 impl Program {
     /// Parse IR text: a file saved by Python's `signal.save(path)` (IR 7,
-    /// IR 8 for a panel strategy, IR 9 for a portfolio), or the text of `signal.ir.to_text()` (IR 1–6).
+    /// IR 8 for a panel strategy, IR 9 for a portfolio, IR 10 for a broker
+    /// with two exit slots), or the text of `signal.ir.to_text()` (IR 1–6).
     ///
     /// IR 7 names every input and output and declares which inputs are
     /// timestamps. IR 1–6 has none of that: its inputs are called `x0`, `x1`,

@@ -32,7 +32,8 @@ sys.path.insert(0, os.path.join(ROOT, "python"))
 import weir  # noqa: E402
 from weir import (Bool, Category, Orders, Price, Ratio, Time, WeirError, cs_demean, cs_rank, cs_zscore,  # noqa: E402
                   ema, hour, lag, minutes, panel, rolling_mean, rolling_std, session_open, signal, strategy, units)
-from weir.compiler import ACCOUNT_IR_VERSION, PORTFOLIO_IR_VERSION, SAVED_IR_VERSION, CS_OPS  # noqa: E402
+from weir.compiler import ACCOUNT_IR_VERSION, SAVED_IR_VERSION, TWO_EXITS_IR_VERSION, CS_OPS  # noqa: E402
+from weir.orders import Strategy, delist_flags  # noqa: E402
 
 from test_guarantees import (N_PROGRAMS, TRANSCENDENTAL, gen_num, random_data, random_signal,  # noqa: E402
                              random_tick_data, random_ticked_signal, same)
@@ -219,6 +220,21 @@ class Parity(_Saved):
             s = random_strategy(seed)
             self.assertGreater(self.check(s, ohlc(T=600, seed=300 + seed, nan_rate=0.01 * (seed % 3))), 0)
 
+    def test_two_exit_strategies(self):
+        """Design 0016: reversing strategies with a market-on-close save as IR 10, and weir-run gives Python's
+        bits, the second exit slot included."""
+        from test_two_exits import reversing_strategy, single_data
+        two = 0
+        for seed in range(12):
+            s = reversing_strategy(seed, clock=False)
+            if not s.ir.two_exits:
+                continue
+            self.assertTrue(s.saved_ir().startswith("weir-ir 10\n"))
+            df = single_data(seed)
+            self.assertGreater(self.check(s, df[[name for name, _ in s.inputs]]), 0)
+            two += 1
+        self.assertGreaterEqual(two, 6)
+
     def test_live_signal_updates(self):
         """The per-tick `update` of `LiveSignal`, as a user calls it, gives weir-run's bits too."""
         for seed in range(6):
@@ -253,6 +269,8 @@ class PanelParity(_Saved):
     def check(self, sig, df):
         long = panel.from_long(df, {})
         g = panel.grid(long)
+        if any(name == Strategy.DELIST_INPUT for name, _ in sig.inputs):  # sleeves: the delisting flags
+            long.src[Strategy.DELIST_INPUT] = delist_flags(g)
         arrays = []
         for name, ty in sig.inputs:
             if ty.is_time:
@@ -276,6 +294,20 @@ class PanelParity(_Saved):
                 ref = sig._program(engine).batch_panel(grids, g.presence, g.rows)
                 with self.subTest(program=sig.name, engine=getattr(engine, "__name__", "python")):
                     self.assertTrue(same(live, ref), f"\n{sig.explain()}")
+
+    def test_reversing_panel_strategies(self):
+        """Design 0016: reversing panel strategies (IR 10), delistings included, in weir-run."""
+        from test_two_exits import panel_data, reversing_strategy
+        done, seed = 0, 0
+        while done < 6:
+            df = panel_data(seed)
+            n = df.index.get_level_values(1).nunique()
+            if n:
+                s = reversing_strategy(seed, sleeves=n, capital=25_000.0 * n)
+                self.assertTrue(s.saved_ir().startswith("weir-ir 10\n"))
+                self.check(s, df)
+                done += 1
+            seed += 1
 
     def test_random_panel_programs(self):
         from test_cross_section import program_panel, random_panel_signal
@@ -398,7 +430,7 @@ class Format(_Saved):
 
     def test_engine_reads_the_saved_version(self):
         out = subprocess.run([weir_run_path(), "--version"], capture_output=True, text=True, check=True).stdout
-        self.assertIn(f"reads IR 1 to {PORTFOLIO_IR_VERSION}", out)  # IR 9: IR 8 plus `portfolio`
+        self.assertIn(f"reads IR 1 to {TWO_EXITS_IR_VERSION}", out)  # IR 10: IR 9 plus two-exit brokers
 
     def test_weir_run_reports_errors(self):
         @signal

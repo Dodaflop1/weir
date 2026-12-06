@@ -20,9 +20,11 @@ use crate::stream::run_row;
 /// on one instrument as a panel of one lane, and on many through the panel
 /// schedules in `panel.rs`. IR 8 is IR 7 plus `cs_account`, the account
 /// total of a panel strategy (design 0004, phase 5). IR 9 is IR 8 plus
-/// `portfolio`, the portfolio broker (design 0015).
+/// `portfolio`, the portfolio broker (design 0015). IR 10 is IR 9 plus
+/// brokers with two exit slots: the "reverse" policy with a market-on-close
+/// argument, 18 outputs (design 0016, `broker::TWO_EXITS_VERSION`).
 pub(crate) const MIN_VERSION: u32 = 1;
-pub(crate) const MAX_VERSION: u32 = 9;
+pub(crate) const MAX_VERSION: u32 = 10;
 
 /// The first version with declaration lines (`input`, `output`, `signal`, `writer`, `derived`).
 pub(crate) const DECLS_VERSION: u32 = 7;
@@ -71,7 +73,8 @@ pub(crate) enum Op {
     Scan(Box<Scan>),
     /// Output j of the multi-output node at index `i - j`; written by that node.
     Slot(usize),
-    /// The order layer's broker (#14): 15 outputs, like a scan.
+    /// The order layer's broker (#14): 15 outputs, or 18 with two exit slots
+    /// (design 0016), like a scan.
     Broker(Box<Broker>),
     /// A cross-sectional op (design 0004): one value per lane from every
     /// present lane's value at the same row.
@@ -86,7 +89,7 @@ impl Op {
     pub(crate) fn n_outputs(&self) -> usize {
         match self {
             Op::Scan(s) => s.k,
-            Op::Broker(_) => broker::N_OUT,
+            Op::Broker(b) => b.n_out(),
             Op::Portfolio(_) => portfolio::N_OUT,
             _ => 1,
         }
@@ -951,6 +954,11 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
     }
     if version < ACCOUNT_VERSION && ops.iter().any(|op| matches!(op, Op::Cs(c) if matches!(c.op, CsOp::Account { .. }))) {
         return Err(perr(0, format!("`cs_account` needs IR {ACCOUNT_VERSION} or later (this file is IR {version})")));
+    }
+    for op in &ops {
+        if let Op::Broker(b) = op {
+            b.check_version(version).map_err(|e| perr(0, e))?;
+        }
     }
     if ops.iter().any(|op| matches!(op, Op::Portfolio(_))) {
         if version < PORTFOLIO_VERSION {

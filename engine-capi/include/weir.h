@@ -122,7 +122,12 @@ const char *weir_last_error(void);
 /* ---------------------------------------------------------------- programs */
 
 /* Load a program from IR text: the contents of a file saved by Python's
- * signal.save() (IR 7 or 8), or signal.ir.to_text() (IR 1 to 6). `ir` is a
+ * signal.save() (IR 7 to 10), or signal.ir.to_text() (IR 1 to 6). A
+ * strategy's broker has 15 outputs per bar, or 18 when it can exit twice in
+ * one bar (IR 10, design 0016: a reversal at the open, then a market-on-close
+ * at the close; the second exit is outputs 15 to 17, exit2_price,
+ * exit2_reason and exit2_pnl). Count a program's outputs with
+ * weir_program_outputs; nothing else differs. `ir` is a
  * NUL-terminated UTF-8 string. Returns a new program, which the caller frees
  * with weir_program_free, or NULL: then weir_last_error() says why (a parse
  * error with its line, an unsupported IR version, a calendar field). */
