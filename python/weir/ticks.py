@@ -16,9 +16,11 @@ MAX_TICKS = 2**53
 NEAREST_TIES_UP = 0  # p2t IR rounding mode
 
 
-def warn_overflow(count: int, first_row: int | None) -> None:
+def warn_overflow(count: int, first_row: int | None, lots: bool = False) -> None:
     if count:
-        warnings.warn(f"fixed-point overflow: {count} result(s) exceeded ±2^53 ticks "
+        what = ("exceeded ±2^53 ticks or lots, or had a lot that isn't a positive decimal with at most 15 "
+                "places (that instrument got no order)") if lots else "exceeded ±2^53 ticks"
+        warnings.warn(f"fixed-point overflow: {count} result(s) {what} "
                       f"(first at row {first_row})", RuntimeWarning, stacklevel=3)
 
 

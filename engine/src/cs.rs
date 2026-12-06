@@ -105,6 +105,12 @@ pub(crate) enum Bug {
     PortfolioNotSaved,
     /// The portfolio sizes its orders against the units after this row's open fills, counted again.
     OrdersFromPostFillPositions,
+    /// Lots are rounded to the nearest instead of toward zero (design 0015, D8).
+    LotsNearest,
+    /// A buy scaled for a cash shortfall isn't checked against the minimum notional again.
+    ScaledBuyNotChecked,
+    /// A scaled buy's order is rounded to the lot instead of the position it leaves.
+    ScaledOrderRounded,
     // the broker's two exit slots (design 0016, §6)
     /// A bar's second exit is written over slot 1 (the overwrite before 0016).
     SecondExitOverSlot1,

@@ -32,7 +32,7 @@ sys.path.insert(0, os.path.join(ROOT, "python"))
 import weir  # noqa: E402
 from weir import (Bool, Category, Orders, Price, Ratio, Time, WeirError, cs_demean, cs_rank, cs_zscore,  # noqa: E402
                   ema, hour, lag, minutes, panel, rolling_mean, rolling_std, session_open, signal, strategy, units)
-from weir.compiler import ACCOUNT_IR_VERSION, SAVED_IR_VERSION, TWO_EXITS_IR_VERSION, CS_OPS  # noqa: E402
+from weir.compiler import ACCOUNT_IR_VERSION, CS_OPS, SAVED_IR_VERSION, TICKED_PORTFOLIO_IR_VERSION  # noqa: E402
 from weir.orders import Strategy, delist_flags  # noqa: E402
 
 from test_guarantees import (N_PROGRAMS, TRANSCENDENTAL, gen_num, random_data, random_signal,  # noqa: E402
@@ -430,7 +430,7 @@ class Format(_Saved):
 
     def test_engine_reads_the_saved_version(self):
         out = subprocess.run([weir_run_path(), "--version"], capture_output=True, text=True, check=True).stdout
-        self.assertIn(f"reads IR 1 to {TWO_EXITS_IR_VERSION}", out)  # IR 10: IR 9 plus two-exit brokers
+        self.assertIn(f"reads IR 1 to {TICKED_PORTFOLIO_IR_VERSION}", out)  # IR 11: IR 10 plus ticked portfolios
 
     def test_weir_run_reports_errors(self):
         @signal

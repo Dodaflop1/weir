@@ -163,6 +163,12 @@ class _Overflow:
         self.count = 0
         self.first = None
 
+    def record(self) -> float:
+        """Count one result that can't be represented (NaN), at ``row``."""
+        self.first = self.row if self.count == 0 else min(self.first, self.row)
+        self.count += 1
+        return NAN
+
     def checked(self, value):
         if abs(value) <= MAX_TICKS:
             return float(value)
@@ -1355,7 +1361,7 @@ def make_multi(node, overflow=None):
     if node.op == "broker":
         return Broker(node.params, overflow)
     if node.op == PORTFOLIO:
-        return PortfolioOne(node.params)
+        return PortfolioOne(node.params, overflow)
     raise ValueError(f"unknown multi-output op {node.op!r}")
 
 
@@ -1682,8 +1688,12 @@ class Broker:
 # (0 next open, 1 the decision's close), adverse move per fill (slippage + half
 # spread, price units), commission rate (of notional), commission per unit,
 # commission per order, long only (0/1), max gross, cash buffer, borrow rate
-# per year (a fraction), minimum notional (phase 3: always 0), cost basis
-# (0 solve, 1 pre-trade), absent lanes (0 hold, 1 trade at the last close).
+# per year (a fraction), minimum notional, cost basis (0 solve, 1 pre-trade),
+# absent lanes (0 hold, 1 trade at the last close); then, for open and close
+# on a tick grid (phase 3, IR 11), the tick's numerator and denominator. With
+# a tick, open and close arrive as tick counts, the adverse move is a whole
+# number of ticks, and `mark`, `fill_price` and `delist_price` are tick counts
+# (the program converts them at its outputs, as for the broker).
 PORTFOLIO = "portfolio"
 PORTFOLIO_LANE_OUTPUTS = ("units", "mark", "weight", "target", "order", "fill_qty", "fill_price", "fill_cost",
                           "fill_reason", "delist_qty", "delist_price", "delist_cost", "missed")
@@ -1696,6 +1706,50 @@ FILL_REASONS = {FILL_REBALANCE: "rebalance", FILL_LIQUIDATION: "liquidation", FI
 SOLVE_MAX_STEPS = 32
 YEAR_US = 365.25 * 86_400_000_000.0  # borrow accrues per year of 365.25 days
 SHORTFALL_TOL = 1e-12  # a cash shortfall smaller than this fraction of the buys is rounding, not a shortfall
+
+
+# Lots (design 0015, D8). A lot is read as an exact decimal fraction p / q:
+# the fewest decimal places k <= LOT_DECIMALS such that n / 10^k == lot for
+# the nearest integer n <= 2^53 to lot * 10^k, in lowest terms (the way 0002
+# reads a tick from its shortest spelling, D1 there). Rust: `portfolio::lot_scale`.
+LOT_DECIMALS = 15
+_POW10 = tuple(float(10 ** k) for k in range(LOT_DECIMALS + 1))
+
+
+def lot_scale(lot):
+    """The lot as ``(p, q)``, or None if it isn't a positive decimal with at
+    most ``LOT_DECIMALS`` places and a numerator of at most 2^53."""
+    if not (0.0 < lot < math.inf):
+        return None
+    for k in range(LOT_DECIMALS + 1):
+        s = lot * _POW10[k]
+        if s > MAX_TICKS:
+            return None
+        whole = math.floor(s)
+        n = whole + (1.0 if s - whole >= 0.5 else 0.0)
+        if n >= 1.0 and n / _POW10[k] == lot:
+            p, q = int(n), 10 ** k
+            g = math.gcd(p, q)
+            return p // g, q // g
+    return None
+
+
+def lot_units(u, lot):
+    """``u`` units rounded toward zero to a whole number of lots (D8), with
+    0002 §4.4's float-noise snap: ``ticks.level_to_ticks`` with the lot as the
+    tick, rounding up (toward zero) for a negative ``u``, down for a positive
+    one, then ``(n * p) / q`` rounded once. A NaN or zero lot is fractional
+    (``u`` as it is); a lot that isn't a readable positive decimal, or more
+    than 2^53 lots, is NaN (no order). Rust: `portfolio::lot_units`."""
+    if _isnan(lot) or lot == 0.0 or u == 0.0:
+        return u
+    scale = lot_scale(lot)
+    if scale is None:
+        return NAN
+    n = level_to_ticks(u, scale[0], scale[1], u < 0.0)
+    if not abs(n) <= MAX_TICKS:
+        return NAN
+    return ticks_to_price(n, scale[0], scale[1])
 
 
 def solve_equity(T, w, c, idx, k, cost) -> float:
@@ -1767,9 +1821,14 @@ class Portfolio:
     close. With ``absent="last_close"`` a lane that isn't tradable but has a
     mark trades at its mark instead (weight 0 at a decision)."""
 
-    def __init__(self, params):
+    def __init__(self, params, overflow=None):
         (capital, fills, self.adv, self.c_rate, self.c_unit, self.c_order, long_only, self.max_gross,
          self.buffer, self.borrow_rate, self.min_notional, cost_basis, absent) = params[:13]
+        self.tick = tuple(int(v) for v in params[13:15])  # (p, q) on a tick grid (phase 3), else ()
+        self.overflow = overflow if overflow is not None else _Overflow()
+        # The batch schedule labels an overflow with the long row of the lane it happens in
+        # (`row_of(j)`); the row schedule leaves the row alone, as Rust's does.
+        self.row_of = None
         self.at_close = fills == 1.0
         self.long_only = long_only != 0.0
         self.pre_trade = cost_basis == 1.0
@@ -1789,6 +1848,7 @@ class Portfolio:
         self._q: list = []
         self._comm: list = []
         self._idx: list = []
+        self._lot: list = []
         # account
         self.cash = float(capital)
         self.last_t = NAN
@@ -1805,7 +1865,7 @@ class Portfolio:
         while self.n < n:
             for arr, v in ((self.units, 0.0), (self.mark, NAN), (self.pending, 0.0), (self.pend_comm, 0.0),
                            (self.missed, 0.0), (self._w, 0.0), (self._c, 0.0), (self._px, NAN), (self._q, 0.0),
-                           (self._comm, 0.0), (self._idx, 0)):
+                           (self._comm, 0.0), (self._idx, 0), (self._lot, NAN)):
                 arr.append(v)
             self.n += 1
 
@@ -1842,6 +1902,21 @@ class Portfolio:
         self.scaled, self.clipped, self.shortfalls = r.u64(), r.u64(), r.u64()
 
     # --- pieces --------------------------------------------------------------------
+    def _p(self, x) -> float:
+        """A raw price (a tick count on a tick grid) as a price."""
+        return ticks_to_price(x, *self.tick) if self.tick else x
+
+    def _money(self, u, x) -> float:
+        """The notional of ``u`` units at raw price ``x``: ``u * x``, or on a
+        tick grid 0002 §4.4's ``(u * (n * p)) / q``, the integer product
+        rounded once (the broker's ``_money_move``; Rust's ``TickScale::money_move``)."""
+        if not self.tick:
+            return u * x
+        if _isnan(x):
+            return NAN
+        p, q = self.tick
+        return (u * (int(x) * p)) / q
+
     def _comm_at(self, q, px) -> float:
         """0014's commission on ``q`` units filled at ``px`` (the broker's ``_comm``, point value 1)."""
         a = abs(q)
@@ -1853,9 +1928,9 @@ class Portfolio:
         if d == 0.0:
             return 0.0
         px = self._px[i]
-        q = abs(d) / px
+        q = abs(d) / self._p(px)
         side = 1.0 if d > 0.0 else -1.0
-        return self._comm_at(q, px + side * self.adv) + q * self.adv
+        return self._comm_at(q, self._p(px + side * self.adv)) + self._money(q, self.adv)
 
     def _commission(self, i, d) -> float:
         """The commission part of ``_cost`` (the pre-trade basis books it on each fill)."""
@@ -1863,7 +1938,7 @@ class Portfolio:
             return 0.0
         px = self._px[i]
         side = 1.0 if d > 0.0 else -1.0
-        return self._comm_at(abs(d) / px, px + side * self.adv)
+        return self._comm_at(abs(d) / self._p(px), self._p(px + side * self.adv))
 
     def _account(self) -> float:
         """cash + sum(units * mark) over lanes holding units, in lane order (Neumaier)."""
@@ -1871,17 +1946,31 @@ class Portfolio:
         acc.add(self.cash)
         for j in range(self.n):
             if self.units[j] != 0.0:
-                acc.add(self.units[j] * self.mark[j])
+                acc.add(self._money(self.units[j], self.mark[j]))
         return acc.value()
+
+    def _at(self, j) -> None:
+        """Point the overflow counter at lane ``j``'s row (the batch schedule's label)."""
+        if self.row_of is not None:
+            self.overflow.row = self.row_of(j)
+
+    def _lot_failed(self, j) -> None:
+        """D8: lane ``j``'s lot can't be applied (it isn't a readable decimal, or
+        the position is beyond 2^53 lots), so it gets no order; counted with the
+        fixed-point overflows, so the run warns."""
+        self._at(j)
+        self.overflow.record()
 
     def _fill(self, j, q, raw, comm, reason, out, slot) -> None:
         """Fill ``q`` units of lane ``j`` at ``raw`` moved by ``adv`` against the
         trader; ``comm`` NaN means 0014's commission on this fill."""
         side = 1.0 if q > 0.0 else -1.0
-        px = raw + side * self.adv
+        if self.tick:
+            self._at(j)
+        px = self.overflow.checked(int(raw) + int(side * self.adv)) if self.tick else raw + side * self.adv
         if _isnan(comm):
-            comm = self._comm_at(q, px)
-        self.cash = (self.cash - q * px) - comm
+            comm = self._comm_at(q, self._p(px))
+        self.cash = (self.cash - self._money(q, px)) - comm
         self.units[j] = self.units[j] + q
         self.costs += comm
         o = out[j]
@@ -1889,19 +1978,20 @@ class Portfolio:
         if slot == 5:
             o[8] = reason
 
-    def _fill_orders(self, q, comm, reason, out) -> None:
+    def _fill_orders(self, q, comm, reason, out, lot) -> None:
         """Fill ``q[j]`` units of each lane at ``_px[j]`` (``comm[j]`` NaN: 0014's
         commission): every sell, then every buy, each in lane order (§5.4). In a cash account, buys the
-        cash after the sells can't pay for are scaled by one common factor."""
+        cash after the sells can't pay for are scaled by one common factor, then rounded toward
+        zero to the lane's lot (``lot[j]``, NaN for none) and dropped below ``min_notional``."""
         self._fill_sells(q, comm, reason, out)
-        self._fill_buys(q, comm, reason, out)
+        self._fill_buys(q, comm, reason, out, lot)
 
     def _fill_sells(self, q, comm, reason, out) -> None:
         for j in range(self.n):
             if q[j] < 0.0:
                 self._fill(j, q[j], self._px[j], comm[j], reason, out, 5)
 
-    def _fill_buys(self, q, comm, reason, out) -> None:
+    def _fill_buys(self, q, comm, reason, out, lot) -> None:
         n = self.n
         k = 1.0
         if self.cash_account and reason == FILL_REBALANCE:
@@ -1913,11 +2003,11 @@ class Portfolio:
                     any_buy = True
                     px = self._px[j] + self.adv
                     if _isnan(comm[j]):
-                        c = self._comm_at(q[j], px)
+                        c = self._comm_at(q[j], self._p(px))
                         fixed.add(self.c_order)
                     else:
                         c = comm[j]  # a pre-trade commission scales with the fill
-                    needed.add(q[j] * px + c)
+                    needed.add(self._money(q[j], px) + c)
             need = needed.value()
             if any_buy and need - self.cash > SHORTFALL_TOL * need:
                 f = fixed.value()
@@ -1929,6 +2019,15 @@ class Portfolio:
                 if k != 1.0:
                     qj = qj * k
                     cj = cj * k  # NaN stays NaN: 0014's commission on the scaled fill
+                    # D8: the position after a scaled buy is rounded toward zero to the lane's lot
+                    # (the order is that position minus the units held), and the buy is dropped below the
+                    # minimum notional at the close it was sized at (the lane's mark, before this row marks)
+                    if not (_isnan(lot[j]) or lot[j] == 0.0):
+                        qj = lot_units(self.units[j] + qj, lot[j]) - self.units[j]
+                        if _isnan(qj):
+                            self._lot_failed(j)
+                    if qj > 0.0 and self.min_notional > 0.0 and abs(self._money(qj, self.mark[j])) < self.min_notional:
+                        qj = 0.0
                 if qj > 0.0:
                     self._fill(j, qj, self._px[j], cj, reason, out, 5)
 
@@ -1949,15 +2048,15 @@ class Portfolio:
                 self._px[j] = px
                 if not _isnan(px):
                     q[j] = -self.units[j]
-        self._fill_orders(q, comm, FILL_LIQUIDATION, out)
+        self._fill_orders(q, comm, FILL_LIQUIDATION, out, None)
         if all(u == 0.0 for u in self.units):
             self.liquidating = False
 
     # --- the row ---------------------------------------------------------------------
     def row(self, present, o, c, w, reb, dl, lot, t, out) -> None:
         """One row over the lanes: ``present`` and the args are per-lane lists
-        (only present lanes' values are read; ``lot`` is phase 3's and unused
-        yet); ``out[j]`` is lane j's output
+        (only present lanes' values are read; ``lot`` NaN or 0 is fractional
+        units); ``out[j]`` is lane j's output
         list (``PORTFOLIO_OUTPUTS``), written for present lanes only."""
         n = self.n
         nl = len(PORTFOLIO_LANE_OUTPUTS)
@@ -1985,7 +2084,7 @@ class Portfolio:
                             if self.pre_trade:
                                 comm[j] = self.pend_comm[j]
                         self.pending[j], self.pend_comm[j] = 0.0, 0.0
-                self._fill_orders(q, comm, FILL_REBALANCE, out)
+                self._fill_orders(q, comm, FILL_REBALANCE, out, self._lots(present, lot))
 
         # 2. delistings: close at the close
         for j in range(n):
@@ -2003,7 +2102,7 @@ class Portfolio:
             if not _isnan(tt) and not _isnan(self.last_t):
                 short = _Neumaier()
                 for j in range(n):
-                    v = self.units[j] * self.mark[j] if self.units[j] != 0.0 else 0.0
+                    v = self._money(self.units[j], self.mark[j]) if self.units[j] != 0.0 else 0.0
                     if v < 0.0:
                         short.add(-v)
                 if self.cash < 0.0:
@@ -2021,9 +2120,10 @@ class Portfolio:
             self._liquidate(present, o, c, out)
         elif not self.stopped and self._rebalancing(present, reb):
             rebalanced = 1.0
-            turnover = self._decide(present, o, c, w, dl, equity, out)
+            lots = self._lots(present, lot)
+            turnover = self._decide(present, o, c, w, dl, lots, equity, out)
             if self.at_close:
-                self._fill_orders(q, comm, FILL_REBALANCE, out)
+                self._fill_orders(q, comm, FILL_REBALANCE, out, lots)
 
         # 6. the account, and the bust check
         equity = self._account()
@@ -2035,7 +2135,7 @@ class Portfolio:
         gross, net = _Neumaier(), _Neumaier()
         for j in range(n):
             if self.units[j] != 0.0:
-                v = self.units[j] * self.mark[j]
+                v = self._money(self.units[j], self.mark[j])
                 gross.add(abs(v))
                 net.add(v)
         acct = (equity, self.cash, gross.value(), net.value(), turnover, self.costs, self.borrowed, rebalanced,
@@ -2046,16 +2146,24 @@ class Portfolio:
             oj = out[j]
             u = self.units[j]
             oj[0], oj[1] = u, self.mark[j]
-            oj[2] = 0.0 if u == 0.0 else (u * self.mark[j]) / equity
+            oj[2] = 0.0 if u == 0.0 else self._money(u, self.mark[j]) / equity
             oj[4] = self.pending[j]
             oj[12] = self.missed[j]
             oj[nl:] = acct
+
+    def _lots(self, present, lot) -> list:
+        """Each lane's lot on this row: its ``lot`` arg if present, else NaN
+        (fractional: an absent lane's arg isn't read). Scratch, sized with the lanes."""
+        lots = self._lot
+        for j in range(self.n):
+            lots[j] = lot[j] if present[j] else NAN
+        return lots
 
     def _rebalancing(self, present, reb) -> bool:
         """D2: the row rebalances when ``rebalance`` is true in any present lane."""
         return any(present[j] and not _isnan(reb[j]) and reb[j] != 0.0 for j in range(self.n))
 
-    def _decide(self, present, o, c, w, dl, equity, out) -> float:
+    def _decide(self, present, o, c, w, dl, lot, equity, out) -> float:
         """Step 5: set the orders (``_q`` and ``_comm``, or ``pending``), write
         each lane's ``target``, and return the turnover (NaN if no trade)."""
         n = self.n
@@ -2098,13 +2206,13 @@ class Portfolio:
                 if scale != 1.0:
                     ww[j] = ww[j] * scale
                 ww[j] = ww[j] * keep
-                cv[j] = self.units[j] * px[j]
+                cv[j] = self._money(self.units[j], px[j])
                 out[j][3] = ww[j]
                 if ww[j] != 0.0 or self.units[j] != 0.0:
                     idx[k] = j  # the solve's lanes: idx[:k] (k <= m, so participants not yet read stay intact)
                     k += 1
             elif self.units[j] != 0.0:
-                held.add(self.units[j] * self.mark[j])
+                held.add(self._money(self.units[j], self.mark[j]))
         T = equity - held.value()
         if equity <= 0.0 or T <= 0.0:
             return NAN  # a bust account doesn't rebalance (step 6 liquidates it)
@@ -2124,7 +2232,16 @@ class Portfolio:
         for m in range(k):
             i = idx[m]
             traded.add(abs(ww[i] * x_cost - cv[i]))
-            d = (ww[i] * v_after) / px[i] - self.units[i]
+            # D8: the target rounded toward zero to the lot; an order below the minimum notional
+            # at this close is dropped (the lane keeps its units)
+            d = lot_units((ww[i] * v_after) / self._p(px[i]), lot[i]) - self.units[i]
+            # a lot in use that can't be applied: no order, counted; without a lot a NaN order stays NaN
+            lot_nan = _isnan(d) and not (_isnan(lot[i]) or lot[i] == 0.0)
+            if lot_nan:
+                self._lot_failed(i)
+            if lot_nan or (d != 0.0 and self.min_notional > 0.0
+                             and abs(self._money(d, px[i])) < self.min_notional):
+                d = 0.0
             if self.pre_trade:
                 comm[i] = self._commission(i, ww[i] * T - cv[i])
             if self.at_close:
@@ -2138,8 +2255,8 @@ class Portfolio:
 class PortfolioOne:
     """The portfolio on one instrument, always present (a lane of one)."""
 
-    def __init__(self, params):
-        self.k = Portfolio(params)
+    def __init__(self, params, overflow=None):
+        self.k = Portfolio(params, overflow)
         self.k.add_lanes(1)
         self.out = [[NAN] * len(PORTFOLIO_OUTPUTS)]
 
@@ -2465,7 +2582,7 @@ class PyProgram:
     def batch(self, columns: list[np.ndarray]) -> np.ndarray:
         """Column schedule: run each node over its full input column. A
         program with ``cs_*`` ops sees one instrument, always present."""
-        overflow = _Overflow() if self.ir.ticked else None
+        overflow = _Overflow() if self.ir.counts_overflow else None
         T = len(columns[0]) if columns else 0
         if self.ir.timeframes:
             for i, bar in tf_spacing(self.ir):
@@ -2476,7 +2593,7 @@ class PyProgram:
         row_lanes = [[(0, t)] for t in range(T)] if self.ir.lanes else None
         out = self._run([cols], [T], [None], overflow, row_lanes)[0]
         if overflow is not None:
-            warn_overflow(overflow.count, overflow.first)
+            warn_overflow(overflow.count, overflow.first, self.ir.lots)
         return out
 
     def batch_panel(self, columns: list[np.ndarray], presence: np.ndarray, rows: np.ndarray | None = None):
@@ -2494,7 +2611,7 @@ class PyProgram:
         Returns (n_outputs, T, N)."""
         presence = np.asarray(presence, dtype=bool)
         T, N = presence.shape
-        overflow = _Overflow() if self.ir.ticked else None
+        overflow = _Overflow() if self.ir.counts_overflow else None
         present = [np.flatnonzero(presence[:, lane]) for lane in range(N)]
         if self.ir.timeframes:  # each lane's own rows (D8)
             for i, bar in tf_spacing(self.ir):
@@ -2514,7 +2631,7 @@ class PyProgram:
         for lane, p in enumerate(present):
             out[:, p, lane] = outs[lane]
         if overflow is not None:
-            warn_overflow(overflow.count, overflow.first)
+            warn_overflow(overflow.count, overflow.first, self.ir.lots)
         return out
 
     def batch_panel_long(self, columns: list[np.ndarray], t, lane, lanes: int, rows: int, cells=None):
@@ -2530,7 +2647,7 @@ class PyProgram:
         t = np.asarray(t, dtype=np.intp)
         lane = np.asarray(lane, dtype=np.intp)
         R, N, T = len(t), lanes, rows
-        overflow = _Overflow() if self.ir.ticked else None
+        overflow = _Overflow() if self.ir.counts_overflow else None
         present = lane_cells(lane, N)  # each lane's cells, in row (= time) order
         if self.ir.timeframes:  # each lane's own rows (D8)
             for i, bar in tf_spacing(self.ir):
@@ -2549,7 +2666,7 @@ class PyProgram:
         for j, p in enumerate(present):
             out[:, p] = outs[j]
         if overflow is not None:
-            warn_overflow(overflow.count, overflow.first)
+            warn_overflow(overflow.count, overflow.first, self.ir.lots)
         return out
 
     def _run(self, lane_cols, Ts, labels, overflow, row_lanes) -> list:
@@ -2567,7 +2684,7 @@ class PyProgram:
                 self._cs_column(i, node, cols, Ts, row_lanes)
                 continue
             if node.op == PORTFOLIO:
-                self._portfolio_column(i, node, cols, Ts, row_lanes)
+                self._portfolio_column(i, node, cols, Ts, row_lanes, overflow, labels)
                 continue
             for lane in range(N):
                 self._column(i, node, cols[lane], lane_cols[lane], Ts[lane], overflow, labels[lane])
@@ -2601,22 +2718,25 @@ class PyProgram:
         for lane in range(N):
             cols[lane][i] = res[lane]
 
-    def _portfolio_column(self, i, node, cols, Ts, row_lanes) -> None:
+    def _portfolio_column(self, i, node, cols, Ts, row_lanes, overflow, labels) -> None:
         """The portfolio node (design 0015): every grid row runs ``Portfolio.row``
         over all lanes, reading the present lanes' args, and scatters each
         present lane's outputs into the node and its slots."""
         N = len(cols)
-        k = Portfolio(node.params)
+        k = Portfolio(node.params, overflow)
         k.add_lanes(N)
         n_out = node.n_out
         res = [[[NAN] * T for _ in range(n_out)] for T in Ts]
         args = [[NAN] * N for _ in node.args]
         present = [False] * N
         out = [[NAN] * n_out for _ in range(N)]
+        pos = [0] * N  # each present lane's position on this row: an overflow's label
+        k.row_of = lambda j: pos[j] if labels[j] is None else labels[j][pos[j]]
         for pairs in row_lanes:
             for j, p in pairs:
                 c = cols[j]
                 present[j] = True
+                pos[j] = p
                 for a, src in enumerate(node.args):
                     args[a][j] = c[src][p]
             k.row(present, *args, out)
@@ -2727,7 +2847,7 @@ class PyStream:
         # either way, so a snapshot's header round-trips. Live, the overflow
         # row stays 0, as in Rust's row schedule.
         self.overflow = _Overflow()
-        self.rows = _Rows(ir.nodes, self.overflow if ir.ticked else None)
+        self.rows = _Rows(ir.nodes, self.overflow if ir.counts_overflow else None)
         self._times = [(i, name) for i, (name, ty) in enumerate(ir.inputs) if ty.is_time]
         self._last = [-math.inf] * len(self._times)
         self._spacing = [(k, bar) for k, (i, _) in enumerate(self._times) for j, bar in tf_spacing(ir) if j == i]
@@ -2849,7 +2969,7 @@ class PyPanelStream:
         self.ir = ir
         self.program = program if program is not None else PyProgram(ir)
         self.overflow = _Overflow()  # as PyStream's
-        self._kov = self.overflow if ir.ticked else None  # what the kernels count into
+        self._kov = self.overflow if ir.counts_overflow else None  # what the kernels count into
         self.ticks = 0
         self._times = [(i, name) for i, (name, ty) in enumerate(ir.inputs) if ty.is_time]
         self._spacing = [(k, bar) for k, (i, _) in enumerate(self._times) for j, bar in tf_spacing(ir) if j == i]
@@ -2873,7 +2993,8 @@ class PyPanelStream:
             else:
                 self._kind.append("fn")
         self._held = {i: [] for i, k in enumerate(self._kind) if k == "account"}
-        self._portfolios = {i: Portfolio(nodes[i].params) for i, k in enumerate(self._kind) if k == "portfolio"}
+        self._portfolios = {i: Portfolio(nodes[i].params, self._kov) for i, k in enumerate(self._kind)
+                            if k == "portfolio"}
 
     @property
     def lanes(self) -> int:

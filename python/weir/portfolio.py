@@ -18,12 +18,13 @@ after costs, and fills them at the next open (or, as a deliberately optimistic
 baseline, at the same close). The broker is one cross-lane node of the
 program (``portfolio``); ``engine_py.Portfolio`` is its specification.
 
-Phases 1, 2 and 4 of design 0015: the Python reference engine and the Rust
+Phases 1 to 4 of design 0015: the Python reference engine and the Rust
 engine (``engine/src/portfolio.rs``), bit for bit; ``engine="auto"`` runs
-portfolios in Rust, ``save()`` writes them as IR 9, and ``live(universe=...)``
-runs them live (``weir.live.LivePortfolio``: intents, expected fills,
-delisting closes, snapshots). Lots, minimum orders and ticked prices are
-phase 3.
+portfolios in Rust, ``save()`` writes them as IR 9 (IR 11 on a tick grid),
+and ``live(universe=...)`` runs them live (``weir.live.LivePortfolio``:
+intents, expected fills, delisting closes, snapshots). Phase 3 (D8): whole
+lots (``Weights(lot=...)``), a minimum order (``min_notional=``) and open and
+close on a tick grid (``Price(tick=...)``).
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ from . import engine_py, frames, orders, panel
 from .compiler import _STATE, MULTI_OUT, PORTFOLIO_OP, Signal, _ast_loc, _engine
 from .diagnostics import Diagnostic, WeirError, WeirWarning
 from .expr import Expr, report
-from .orders import Costs, delist_flags
+from .orders import Costs, _adverse_cost, delist_flags
 from .units import Bool, Notional, Price, Ratio, Time, Volume
 
 OUTPUTS = engine_py.PORTFOLIO_OUTPUTS
@@ -69,8 +70,15 @@ class Weights:
         targets at a close where it is true in any present instrument;
         between rebalances it holds its units and the weights drift.
     lot
-        Lot sizes (design 0015, D8) arrive in phase 3; only the default
-        (fractional units) is accepted now.
+        The lot size (design 0015, D8): a positive number, or a ``Volume``
+        series (per instrument, e.g. an input column). Every target position
+        is rounded toward zero to a whole number of lots, the lot read as an
+        exact decimal (``0.001`` is 1/1000), so a long buys less and sells
+        more and never spends cash it doesn't have. ``None`` or ``0`` (the
+        default): fractional units. In a series, NaN or 0 is fractional on
+        that row; a value that isn't a positive decimal with at most 15
+        places (negative, infinite) gives that instrument no order there,
+        counted with the fixed-point overflows (the backtest warns).
     delist
         A ``Bool`` series: more delistings, where the derived ``_delist`` input
         (an instrument's last row in a backtest) is false. Where ``_delist`` is
@@ -119,9 +127,6 @@ class Portfolio(Signal):
         self.costs = costs if costs is not None else Costs()
         if not isinstance(self.costs, Costs):
             raise TypeError("costs must be a weir.Costs(...)")
-        if self.costs.slippage_ticks or self.costs.half_spread_ticks:
-            raise NotImplementedError("tick-based costs in a portfolio come with ticked prices, in phase 3 of "
-                                      "design 0015; give slippage and half_spread in price units")
         self.fills = fills
         self._fills = _choice("fills", fills, FILLS)
         if not isinstance(long_only, bool):
@@ -130,9 +135,7 @@ class Portfolio(Signal):
         self.max_gross = _number("max_gross", max_gross, low=0.0, low_ok=False)
         self.cash_buffer = _number("cash_buffer", cash_buffer, low=0.0, high=1.0)
         self.borrow_pct = _number("borrow_pct", borrow_pct, low=0.0)
-        if _number("min_notional", min_notional, low=0.0) != 0.0:
-            raise NotImplementedError("min_notional arrives with lots in phase 3 of design 0015")
-        self.min_notional = 0.0
+        self.min_notional = _number("min_notional", min_notional, low=0.0)
         self.cost_basis = cost_basis
         self._cost_basis = _choice("cost_basis", cost_basis, COST_BASIS)
         self.absent = absent
@@ -175,16 +178,21 @@ class Portfolio(Signal):
                           "fills=\"close\")"]))
             return None
         by_name = dict(zip(names, args))
+        price = by_name["open"].ty
         for n in ("open", "close"):
             ty = by_name[n].ty
-            if ty.tick is not None:
-                report(_diag(f"input `{n}` is a ticked price: portfolios on a tick grid arrive in phase 3 of "
-                             "design 0015", self._input_loc(n), "ticked price", ["annotate it as a plain `Price`"]))
-                return None
-            if ty != Price:
+            if ty != Price and ty.tick is None:
                 report(_diag(f"input `{n}` must be a `Price`, not `{ty.name}`", self._input_loc(n), "wrong unit",
                              []))
                 return None
+            if ty != price:
+                report(_diag(f"input `{n}` is `{ty.name}` but `open` is `{price.name}`", self._input_loc(n),
+                             "different price types", ["give open and close the same price annotation"]))
+                return None
+        # on a tick grid, slippage and half spread are whole ticks (design 0015, D8; 0002 §4.3)
+        adv = _adverse_cost(self.costs, price.tick, self._input_loc("open"))
+        if adv is None:
+            return None
         t = by_name.get(self._time_name) if self._time_name in by_name else (
             hidden[1] if self._time_name == self.TIME_INPUT else None)
         out = self.fn(*args)
@@ -192,7 +200,7 @@ class Portfolio(Signal):
             report(_diag(f"portfolio `{self.name}` must return `Weights(...)`, not `{type(out).__name__}`", None,
                          "not Weights", ["return Weights(w, rebalance=...), with `w` a ratio per instrument"]))
             return None
-        return self._node(by_name["open"], by_name["close"], out, delist, t)
+        return self._node(by_name["open"], by_name["close"], out, delist, t, price, adv)
 
     def _series(self, v, what, ty, default):
         if v is None:
@@ -216,13 +224,35 @@ class Portfolio(Signal):
             return None
         return v
 
-    def _node(self, open_, close, wts: Weights, delist, t):
+    def _lot(self, lot):
+        """The lot slot: a constant NaN for fractional units (``None`` or 0; the
+        IR phase 2 wrote), a checked constant, or a ``Volume`` series."""
+        if lot is None or (isinstance(lot, (int, float)) and not isinstance(lot, bool) and lot == 0):
+            return Expr("const", (), (math.nan,), Volume, None)
+        if isinstance(lot, (int, float)) and not isinstance(lot, bool):
+            if engine_py.lot_scale(float(lot)) is None:
+                report(_diag(f"lot={lot!r} is not a positive decimal with at most {engine_py.LOT_DECIMALS} places",
+                             None, "lot", ["give the exchange's lot size, e.g. `lot=0.001`, or 0 for fractional "
+                                           "units"]))
+                return None
+            return Expr("const", (), (float(lot),), Volume, None)
+        if not isinstance(lot, Expr):
+            report(_diag(f"`lot` of Weights must be a number or a `Volume` series, not `{type(lot).__name__}`",
+                         None, "lot", []))
+            return None
+        if lot.ty.is_error:
+            return None
+        if lot.ty != Volume:
+            report(Diagnostic("W0403", f"`lot` of Weights must be volume, but is {lot.ty.name}", lot.loc,
+                              f"this is {lot.ty.name}", ["a lot is a number of units: annotate the input `Volume`"]))
+            return None
+        return lot
+
+    def _node(self, open_, close, wts: Weights, delist, t, price=Price, adv=0.0):
         w = self._series(wts.w, "w", Ratio, math.nan)
         reb = self._series(wts.rebalance, "rebalance", Bool, 1.0)
-        if wts.lot is not None and not (isinstance(wts.lot, (int, float)) and not isinstance(wts.lot, bool)
-                                        and wts.lot == 0):
-            report(_diag("lots (`Weights(lot=...)`) arrive in phase 3 of design 0015", getattr(wts.lot, "loc", None),
-                         "lot", ["leave `lot` out: units are fractional"]))
+        lot = self._lot(wts.lot)
+        if lot is None:
             return None
         if wts.delist is not None:
             extra = self._series(wts.delist, "delist", Bool, 0.0)
@@ -232,15 +262,17 @@ class Portfolio(Signal):
             delist = orders.delisting_wins(delist, extra)
         if w is None or reb is None:
             return None
-        nan = Expr("const", (), (math.nan,), Volume, None)
         t = t if t is not None else Expr("const", (), (math.nan,), Time, None)
         c = self.costs
-        params = (self.capital, self._fills, c.slippage + c.half_spread, c.commission_pct / 100.0,
+        params = (self.capital, self._fills, adv, c.commission_pct / 100.0,
                   c.commission_per_unit, c.commission_per_order, 1.0 if self.long_only else 0.0, self.max_gross,
                   self.cash_buffer, self.borrow_pct / 100.0, self.min_notional, self._cost_basis, self._absent)
-        node = Expr(PORTFOLIO_OP, (open_, close, w, reb, delist, nan, t), params, TYPES[0], None)
-        node.out_types = TYPES
-        outs = [node] + [Expr("slot", (node,), (float(j),), ty, None) for j, ty in enumerate(TYPES) if j]
+        if price.tick is not None:  # IR 11: mark, fill_price and delist_price are tick counts, converted at the outputs
+            params += (price.tick.numerator, price.tick.denominator)
+        types = tuple(price if ty == Price else ty for ty in TYPES)
+        node = Expr(PORTFOLIO_OP, (open_, close, w, reb, delist, lot, t), params, types[0], None)
+        node.out_types = types
+        outs = [node] + [Expr("slot", (node,), (float(j),), ty, None) for j, ty in enumerate(types) if j]
         return dict(zip(OUTPUTS, outs))
 
     def _trace(self, args, ret_ty, where):
@@ -350,7 +382,13 @@ def portfolio(fn=None, *, name=None, capital=100_000.0, costs=None, fills="tradi
     ``absent``: ``"hold"`` (default): an instrument with no bar at a
     decision or fill doesn't trade; ``"last_close"``: it trades at its last
     close, as a forward-filled frame does (backtests only).
-    ``min_notional``: phase 3."""
+    ``min_notional`` (default 0): an order whose notional at the decision's
+    close is below it is skipped, and the instrument keeps its units; the
+    forced closes (a delisting, a liquidation) always trade. With
+    ``Weights(lot=...)`` it is checked after the rounding to lots. Open and
+    close may be on a tick grid (``Price(tick=...)``, both the same): fills are
+    on the grid, ``Costs(slippage_ticks=, half_spread_ticks=)`` are whole
+    ticks, and money follows design 0002 §4.4."""
     def build(f, annotation_locals=None):
         if annotation_locals is None:
             annotation_locals = sys._getframe(1).f_locals

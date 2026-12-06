@@ -32,7 +32,8 @@
 //! strategy (IR 8) runs one broker per lane, each with its own sleeve of the
 //! capital, and sums the sleeves into the account with `cs_account`. A
 //! portfolio (IR 9, design 0015) trades target weights across the lanes from
-//! one shared cash account, with one `portfolio` node.
+//! one shared cash account, with one `portfolio` node: in whole lots, above a
+//! minimum notional, and on a tick grid (IR 11) if its prices are ticked.
 //!
 //! **Two exits in one bar** (IR 10, design 0016): a stop-and-reverse broker
 //! with a market-on-close argument (`exit_on_close=`, or a panel strategy's
@@ -185,7 +186,8 @@ pub struct PanelOverflows {
 impl Program {
     /// Parse IR text: a file saved by Python's `signal.save(path)` (IR 7,
     /// IR 8 for a panel strategy, IR 9 for a portfolio, IR 10 for a broker
-    /// with two exit slots), or the text of `signal.ir.to_text()` (IR 1–6).
+    /// with two exit slots, IR 11 for a portfolio on a tick grid), or the
+    /// text of `signal.ir.to_text()` (IR 1–6).
     ///
     /// IR 7 names every input and output and declares which inputs are
     /// timestamps. IR 1–6 has none of that: its inputs are called `x0`, `x1`,
