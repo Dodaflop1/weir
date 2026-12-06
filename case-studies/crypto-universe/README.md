@@ -8,7 +8,7 @@ The [TradingView case study](../tradingview-strategies/) audited five popular st
 - **UT Bot (long-only)** has the best account, with a Sharpe of +0.40 (−0.35 to +1.15) and +6.3% a year before costs. That comes from a few large winners: the median coin lost 48%. It beats 85% of random-entry runs, which isn't significant.
 - **EWO/RSI Exhaustion (long-only)** loses: Sharpe −0.10, −1.9% a year. Its entries did worse than **every one** of 300 random-entry runs. Its buy signal fires on oversold dips and it has no stop, so it held 121 coins into their delisting, losing 54% of a sleeve on average. It buys a fixed $10,000 even after a sleeve has lost money, so 149 sleeves borrowed their way to zero or below.
 - **UT Bot and EWO/RSI as published** (stop-and-reverse, long and short) do no better:
-  - **UT Bot reversing** has a Sharpe of +0.29 (−0.46 to +1.04) and makes +4.3% a year. It beats 60% of random-entry runs. 42% of its profit is shorts still open when a coin delisted, closed at the coin's last close; without them it makes +2.6% a year.
+  - **UT Bot reversing** has a Sharpe of +0.29 (−0.46 to +1.04) and makes +4.3% a year. It beats 61% of random-entry runs. 42% of its profit is shorts still open when a coin delisted, closed at the coin's last close; without them it makes +2.6% a year.
   - **EWO/RSI reversing** loses 44% of the account (−8.1% a year), with an 87% drawdown, although its Sharpe is +0.31. Its shorts are a fixed $10,000 with no stop, so a short on a coin that kept rising lost many times its sleeve: 244 of its 549 sleeves were ruined (their equity reached zero or below), and 110 end below zero. Its entries beat 87% of random ones, which isn't significant.
 - **Buy-and-hold BTC** has a Sharpe of +0.89 (+0.14 to +1.64). It is the only result whose interval excludes zero.
 
@@ -74,7 +74,7 @@ The data is the [momentum study's](../crypto-momentum/) panel, built by its [fet
 
 ## Results
 
-The account runs from January 2020 to October 2026 (6.8 years). No coin can be entered in the first 60 days, so trading starts in March 2020. The full output is in [results.txt](results.txt), from a run on 6 December 2026 (data downloaded the same day; the long-only numbers are identical to the first run on 5 December).
+The account runs from January 2020 to October 2026 (6.8 years). No coin can be entered in the first 60 days, so trading starts in March 2020. The full output is in [results.txt](results.txt), from a run on 6 December 2026 (data downloaded the same day; the long-only account results are identical to the first run on 5 December; the per-coin Sharpe lines moved slightly because ruined sleeves are now left out of them, see below).
 
 **The account** (709 sleeves, $7.09M):
 
@@ -82,7 +82,7 @@ The account runs from January 2020 to October 2026 (6.8 years). No coin can be e
 |---|---|---|---:|---:|---:|---:|---|---:|
 | ATR Trend + MA | 0.04% | **+0.18** (−0.57 to +0.93) | +0.8% (+0.1%) | −1.4% | 1.3% | +8.4%/yr | −0.33 / +0.54 | 71% |
 | | 0.1% | +0.17 (−0.58 to +0.92) | +0.7% (+0.1%) | −1.4% | 1.3% | +8.0%/yr | | |
-| UT Bot, reversing (as published) | none | **+0.29** (−0.46 to +1.04) | +33.1% (+4.3%) | −33.7% | 39.1% | +9.9%/yr | +0.36 / +0.24 | 60% |
+| UT Bot, reversing (as published) | none | **+0.29** (−0.46 to +1.04) | +33.1% (+4.3%) | −33.7% | 39.1% | +9.9%/yr | +0.36 / +0.24 | 61% |
 | | 0.1% | +0.18 (−0.56 to +0.93) | +10.3% (+1.4%) | −35.6% | 37.9% | +3.5%/yr | | |
 | UT Bot, long-only | none | **+0.40** (−0.35 to +1.15) | +51.5% (+6.3%) | −44.6% | 19.2% | +23.7%/yr | +0.63 / +0.18 | 85% |
 | | 0.1% | +0.31 (−0.44 to +1.06) | +33.5% (+4.3%) | −45.1% | 18.7% | +16.9%/yr | | |
@@ -117,7 +117,7 @@ A positive median Sharpe next to a negative median return isn't a mistake. These
 - **The account looks better than the typical coin because the returns are skewed.** Long-only UT Bot's account returned +51% while its median coin lost 48%: a handful of coins that rose many times over carry the whole account.
 - **Timing adds nothing reliable:**
   - Long-only UT Bot's entries beat 85% of random ones, short of the 95% needed for significance. Random entries with its exits already have a median Sharpe of +0.26, so most of its account Sharpe comes from its exit rule and from being in the market.
-  - Reversing UT Bot beats 60% of random runs, and reversing EWO 87%.
+  - Reversing UT Bot beats 61% of random runs, and reversing EWO 87%.
   - ATR Trend beats 71% of random runs.
   - Long-only EWO's entries did worse than every random run. Its oversold "exhaustion" buys catch falling coins.
 - **Costs barely matter on daily bars.**
