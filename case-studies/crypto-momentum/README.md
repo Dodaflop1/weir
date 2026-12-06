@@ -84,7 +84,7 @@ def momentum_portfolio(t: Time, open: Price, close: Price, quote_volume: Notiona
   - **Long-only:** the top quintile, equal-weight. This is the version you can trade.
   - **Benchmarks:** the equal-weight liquid universe, rebalanced weekly, and buy-and-hold BTC (bought on the first rebalance).
 - **Costs:** 0.1% per side (Binance's spot taker fee). Under the published rules it is charged on turnover, which is the sum of |target − current weight| at each rebalance. The zero-cost results are shown too.
-- **Delisting while held:** under the published rules the coin is valued at its last available close until the next rebalance, then sold; under Weir's defaults it is sold at that close. Either way LUNA's last close was $0.00005, against a peak of $116, and that loss is booked. 25–36 long-only holdings and 127–141 long/short holdings delisted during their week.
+- **Delisting while held:** under the published rules the coin is valued at its last available close until the next rebalance, then sold; under Weir's defaults it is sold at that close. Either way LUNA's last close was $0.00005, against a peak of $116, and that loss is booked. 30–36 long-only holdings and 132–141 long/short holdings delisted during their week.
 - **Statistics:** these reuse `weir.research.stats`, the same code as the [TradingView case study](../tradingview-strategies/). It gives:
   - the Sharpe ratio, annualised from daily mark-to-market returns (365 days), with a 95% interval from Lo's (2002) standard error
   - total return and maximum drawdown

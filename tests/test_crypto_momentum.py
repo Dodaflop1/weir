@@ -308,6 +308,15 @@ class PortfolioParity(unittest.TestCase):
                         sharpe = st.stats(s, [], 1.0, periods=365, freq="D")["sharpe"]
                         self.assertAlmostEqual(ctl[kind][k], sharpe, delta=1e-9)
 
+    def test_random_control_is_the_same_in_workers(self):
+        long = self.panels[9]
+        liquid, _ = liquid_flags(long)
+        reb = st.rebalances(st.portfolios(long, st.FEE)[("ew", None)][2])
+        serial = st.random_control(long, liquid, reb, st.FEE, runs=4, workers=1)
+        forked = st.random_control(long, liquid, reb, st.FEE, runs=4, workers=2)
+        for kind in ("ls", "lo"):
+            np.testing.assert_array_equal(serial[kind], forked[kind])
+
     def test_rules(self):
         lo = st.momentum_portfolio("lo", 7, st.FEE, **st.DEFAULTS.params)
         self.assertEqual((lo.fills, lo.cost_basis, lo.absent, lo.cash_buffer), ("tradingview", "solve", "hold", 0.01))

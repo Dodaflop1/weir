@@ -11,12 +11,15 @@ Three steps, each with one job:
    `cs_rank(pct=True)` among the liquid pairs. Weir's compiler checks it for
    lookahead, so nothing in it can read a future close.
 
-2. **Portfolios, in pandas/numpy** (`simulate`). This is the only place that
-   looks forward, and it does so explicitly: ranks computed at the close of a
-   Monday set target weights at that close, and the positions earn the price
-   path from that close to the next Monday's close. A coin that delists while
-   held is valued at its last available close until the next rebalance, when
-   it is sold (LUNA's collapse is booked, not dropped).
+2. **Portfolios, in Weir** (`@portfolio`, design 0015). The signal's ranks
+   set target weights per instrument; Weir's portfolio broker trades one
+   shared account toward them each Monday and holds the units in between.
+   Two sets of rules: `PUBLISHED`, the rules the results were published
+   with (fills at Monday's close, a delisted coin held at its last close
+   until the next rebalance; the original pandas simulation is now the
+   tests' oracle, tests/crypto_momentum_oracle.py), and `DEFAULTS`, Weir's
+   own (filled at Tuesday's open, delistings closed at their last close,
+   1% of equity kept in cash). LUNA's collapse is booked either way.
 
 3. **Statistics** (`weir.research.stats`, the same Sharpe, Lo (2002) 95%
    interval, drawdown and half-sample code the TradingView case study uses),
@@ -29,6 +32,7 @@ from __future__ import annotations
 import functools
 import json
 import math
+import multiprocessing as mp
 import os
 import sys
 import warnings
@@ -57,6 +61,7 @@ FEE = 0.001                 # 0.1% per side on turnover (Binance spot taker fee)
 MIN_PAIRS = 20              # start trading on the first Monday with at least this many liquid pairs
 RUNS = 300                  # random-ranking control
 SEED = 35
+WORKERS = min(4, os.cpu_count() or 1)   # random control in forked processes where the platform can fork
 NAN = float("nan")
 
 
@@ -123,7 +128,8 @@ SWITCHES = (
 
 def schedule(t, liquid):
     """Every Monday (UTC) with at least MIN_PAIRS liquid pairs. The published runs rebalanced on every Monday
-    from the first such one; the count never fell below 20 again (the minimum was 34), and `study` checks it."""
+    from the first such one; the count never fell below 20 again (the minimum was 34), and `study` prints a
+    NOTE with the number of Mondays after the first that this schedule skips."""
     return (weekday(t, "UTC") == 0) & (cs_count(where(liquid, 1.0, NAN)) >= MIN_PAIRS)
 
 
@@ -277,39 +283,78 @@ def portfolios(long: pd.DataFrame, fee: float, rules: Rules = PUBLISHED) -> dict
     return res
 
 
-def random_rank_column(long: pd.DataFrame, liquid: np.ndarray, reb: pd.DatetimeIndex, rng: np.random.Generator):
-    """Random percentile ranks (1..n)/n among the liquid pairs at each rebalance, NaN elsewhere, as a long
-    column. Per rebalance the liquid pairs are given `rng.permutation` in the column order of the panel's wide
-    (date x instrument) frame, as pandas' `unstack` lays it out, so the draws are those of the published runs.
-    That order is not always alphabetical: on the survivors-only panel `unstack` puts OGNUSDT last."""
+class RankLayout(NamedTuple):
+    """Where the random control's ranks go: the rows of the liquid pairs at each rebalance, grouped by
+    rebalance (`bounds[i]:bounds[i + 1]`) and, within one, in the column order of the panel's wide
+    (date x instrument) frame as pandas' `unstack` lays it out. That is the order the published runs drew in;
+    it is not always alphabetical (on the survivors-only panel `unstack` puts OGNUSDT last)."""
+    n: int                 # rows of the panel
+    rows: np.ndarray
+    bounds: np.ndarray
+    size: np.ndarray       # per row in `rows`, the number of liquid pairs at its rebalance
+
+
+def rank_layout(long: pd.DataFrame, liquid: np.ndarray, reb: pd.DatetimeIndex) -> RankLayout:
     t = pd.DatetimeIndex(long.index.get_level_values(0))
     columns = long["close"].unstack("instrument").columns
     inst = columns.get_indexer(long.index.get_level_values("instrument"))
-    out = np.full(len(long), np.nan)
     rows = np.flatnonzero(t.isin(reb) & liquid)
     rows = rows[np.lexsort((inst[rows], t.asi8[rows]))]              # by date, then instrument
-    dates = t.asi8[rows]
-    for d in reb.asi8:
-        r = rows[dates == d]
-        out[r] = (rng.permutation(len(r)) + 1) / len(r)
+    bounds = np.searchsorted(t.asi8[rows], reb.asi8, side="left")
+    bounds = np.append(bounds, len(rows))
+    size = np.repeat(np.diff(bounds), np.diff(bounds))
+    return RankLayout(len(long), rows, bounds, size)
+
+
+def draw_ranks(layout: RankLayout, rng: np.random.Generator) -> np.ndarray:
+    """One run's draws: per rebalance, `rng.permutation` of its liquid pairs (0-based, as int32)."""
+    b = layout.bounds
+    return np.concatenate([rng.permutation(b[i + 1] - b[i]) for i in range(len(b) - 1)]).astype(np.int32)
+
+
+def rank_column(layout: RankLayout, draws: np.ndarray) -> np.ndarray:
+    """The long column of percentile ranks (1..n)/n of one run's draws, NaN outside the liquid rebalance rows."""
+    out = np.full(layout.n, np.nan)
+    out[layout.rows] = (draws + 1) / layout.size
     return out
+
+
+_CTL: dict = {}   # the random control's shared inputs, set before the workers fork
+
+
+def _control_run(draws: np.ndarray) -> tuple:
+    c = _CTL
+    data = c["data"].assign(rank=rank_column(c["layout"], draws))
+    out = []
+    for kind in ("ls", "lo"):
+        res = backtest(ranked_portfolio(kind, c["fee"], **c["rules"].params), data, c["rules"])
+        if not rebalances(res).equals(c["reb"]):
+            raise AssertionError("the random control must rebalance on the study's Mondays")
+        out.append(summary(res)["sharpe"])
+    return tuple(out)
 
 
 def random_control(long: pd.DataFrame, liquid: np.ndarray, reb: pd.DatetimeIndex, fee: float, runs: int = RUNS,
-                   seed: int = SEED, rules: Rules = PUBLISHED) -> dict:
+                   seed: int = SEED, rules: Rules = PUBLISHED, workers: int = WORKERS) -> dict:
     """Sharpe of `runs` portfolios built from random ranks among the same liquid pairs on the same Mondays.
-    `liquid` is the signal's liquid flag per row of `long`."""
+    `liquid` is the signal's liquid flag per row of `long`. One generator draws every run in order, in this
+    process, so the draws are the published ones; the backtests are spread over `workers` forked processes,
+    or run here where the platform can't fork (Windows). Either way the result is the same, bit for bit."""
     rng = np.random.default_rng(seed)
-    data = long[["open", "close"]].assign(liquid=liquid.astype(float))
-    out = {"ls": np.empty(runs), "lo": np.empty(runs)}
-    for k in range(runs):
-        data["rank"] = random_rank_column(long, liquid, reb, rng)
-        for kind in out:
-            res = backtest(ranked_portfolio(kind, fee, **rules.params), data, rules)
-            if not rebalances(res).equals(reb):
-                raise AssertionError("the random control must rebalance on the study's Mondays")
-            out[kind][k] = summary(res)["sharpe"]
-    return out
+    layout = rank_layout(long, liquid, reb)
+    draws = (draw_ranks(layout, rng) for _ in range(runs))
+    _CTL.update(data=long[["open", "close"]].assign(liquid=liquid.astype(float)), layout=layout, fee=fee,
+                rules=rules, reb=reb)
+    try:
+        if workers > 1 and runs > 1 and "fork" in mp.get_all_start_methods():
+            with mp.get_context("fork").Pool(workers) as pool:
+                sharpes = list(pool.imap(_control_run, draws, chunksize=1))
+        else:
+            sharpes = [_control_run(d) for d in draws]
+    finally:
+        _CTL.clear()
+    sharpes = np.array(sharpes, dtype=float).reshape(runs, 2)
+    return {"ls": sharpes[:, 0], "lo": sharpes[:, 1]}
 
 
 def survivors_only(long: pd.DataFrame) -> pd.DataFrame:
@@ -410,7 +455,8 @@ def default_rules(long: pd.DataFrame, published: dict) -> dict:
         s = runs[DEFAULTS.name][0]
         print(f"   {key_name(key)}")
         print(f"      published rules: {line(base)}")
-        print(f"      Weir's defaults: {line(s)} | delisted holdings closed {runs[DEFAULTS.name][1]}")
+        closes = int((runs[DEFAULTS.name][2].fills["reason"] == "delist").sum())
+        print(f"      Weir's defaults: {line(s)} | positions closed at a delisting: {closes}")
         effects = []
         for r in SWITCHES + (DEFAULTS,):
             e = runs[r.name][0]

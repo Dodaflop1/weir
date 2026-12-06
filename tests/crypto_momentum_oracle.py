@@ -3,8 +3,10 @@
 Until design 0015's phase 5 the study simulated its portfolios with this pandas/numpy code (`simulate`),
 written before Weir's portfolio broker and independent of it. The study now runs `@portfolio` strategies
 (`study.momentum_portfolio`); the tests check that, with the five switches of design 0015 §7.1 set to this
-code's assumptions (`study.PUBLISHED`), they reproduce it. The functions below are the study's as published,
-moved here unchanged except for the module-level constants they read.
+code's assumptions (`study.PUBLISHED`), they reproduce it. `to_wide`, `rebalance_rows`, `quintile_weights`,
+`simulate`, `delist_events` and `random_ranks` are the study's as published, moved here unchanged except for the
+module-level constants they read. `portfolios` is adapted from the published one: it returns each portfolio's
+raw equity, turnover and delisting count instead of the summary statistics.
 """
 
 import os
