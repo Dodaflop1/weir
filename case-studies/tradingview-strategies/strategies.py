@@ -338,15 +338,29 @@ def run_ut_bot(df, **kw):
 # =============================================================================
 # Statistics
 # =============================================================================
+def counted(eq):
+    """The equity that counts, and whether the account was ruined: an account whose equity reaches zero or below
+    is ruined at that bar (its return there is -100%, and nothing after it counts), as in weir.research.stats
+    (LUC-69). Returns below zero mean nothing: -$10,000 to -$20,000 would read as +100%. Every account in this
+    study stays above zero, so for them this returns the equity unchanged."""
+    bad = np.flatnonzero(eq.to_numpy() <= 0)
+    if not len(bad):
+        return eq, False
+    e = eq.iloc[:bad[0] + 1].copy()
+    e.iloc[-1] = 0.0
+    return e, True
+
+
 def stats(eq, trades, capital, periods=252, freq="B"):
-    daily = eq.resample(freq).last().ffill().dropna()
+    live, ruined = counted(eq)
+    daily = live.resample(freq).last().ffill().dropna()
     r = daily.pct_change().dropna()
     r = r[np.isfinite(r)]
     sr_d = r.mean() / r.std(ddof=1) if r.std(ddof=1) > 0 else NAN
     sr = sr_d * math.sqrt(periods)
     se = math.sqrt((1 + 0.5 * sr_d ** 2) / max(1, len(r))) * math.sqrt(periods)
     wins, losses = trades[trades > 0], trades[trades <= 0]
-    dd = (daily / daily.cummax() - 1).min()
+    dd = -1.0 if ruined else (daily / daily.cummax() - 1).min()
     return {"sharpe": sr, "lo": sr - 1.96 * se, "hi": sr + 1.96 * se, "ret": (eq.iloc[-1] / capital - 1) * 100,
             "dd": dd * 100, "n": len(trades), "win": len(wins) / max(1, len(trades)) * 100,
             "pf": wins.sum() / abs(losses.sum()) if losses.sum() else float("inf"),
@@ -355,8 +369,13 @@ def stats(eq, trades, capital, periods=252, freq="B"):
 
 def halves(eq, trades, capital, **kw):
     mid = eq.index[0] + (eq.index[-1] - eq.index[0]) / 2
-    a, b = eq[eq.index < mid], eq[eq.index >= mid]
-    return stats(a, trades[:0], capital, **kw)["sharpe"], stats(b / b.iloc[0] * capital, trades[:0], capital, **kw)["sharpe"]
+    live, ruined = counted(eq)                   # a ruined account's halves stop at the ruin
+    a, b = live[live.index < mid], live[live.index >= mid]
+    if ruined and len(b) < 2:                    # the ruin alone in the second half: the first half shows it
+        a, b = live, live.iloc[:0]
+    first = stats(a, trades[:0], capital, **kw)["sharpe"] if len(a) else NAN
+    second = stats(b / b.iloc[0] * capital, trades[:0], capital, **kw)["sharpe"] if len(b) else NAN
+    return first, second
 
 
 def show(label, res, **kw):

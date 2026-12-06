@@ -51,12 +51,19 @@ def stats(equity, trade_pnl, capital: float, periods: int = 252, freq: str | Non
     account is *ruined* at the first bar whose equity is zero or below:
     ``ruined`` is that bar's index label (None if it never happens), its return
     is -100%, and nothing after it counts. The Sharpe ratio, its interval and
-    ``halves`` are computed up to that bar (a half that starts after it is NaN),
-    and ``max_drawdown_pct`` is -100. ``return_pct`` stays the true final
+    ``halves`` are computed up to that bar, and ``max_drawdown_pct`` is -100.
+    The half that holds the ruin always counts its -100%: when the ruin is the
+    only point of the second half (its first bar, or its first period after
+    resampling), it joins the first half, and the second half is NaN; a half
+    that starts after the ruin is NaN too. A Sharpe ratio needs two returns, so
+    an account ruined on its first or second period has a NaN Sharpe (there is
+    no spread to measure); ``ruined`` and the drawdown still show the ruin. ``return_pct`` stays the true final
     equity against ``capital``, so the size of the loss is still visible. A
     ruined account warns W0910.
     """
     import math
+    import os
+    import sys
     import warnings
 
     import pandas as pd
@@ -75,9 +82,14 @@ def stats(equity, trade_pnl, capital: float, periods: int = 252, freq: str | Non
         live.iloc[k] = 0.0                       # a return of -100% at the ruin, whatever the equity there
         if isinstance(ruined, np.integer):
             ruined = int(ruined)
+        # point the warning at the user's call: the first frame outside the weir package (Result.stats(),
+        # PanelResult.stats(), random_entry_control and so on call this function)
+        pkg, level, f = os.path.dirname(os.path.abspath(__file__)) + os.sep, 1, sys._getframe(0)
+        while f is not None and os.path.abspath(f.f_code.co_filename).startswith(pkg):
+            f, level = f.f_back, level + 1
         warnings.warn(f"W0910: equity reached {eq.iloc[k]:,.2f} at {ruined}: the account was ruined there. "
                       "Sharpe, halves and max drawdown count up to that bar; a real broker would have liquidated "
-                      "earlier", WeirWarning, stacklevel=2)
+                      "earlier", WeirWarning, stacklevel=level)
 
     def sharpe(e):
         if isinstance(e.index, pd.DatetimeIndex) and freq:
@@ -101,6 +113,10 @@ def stats(equity, trade_pnl, capital: float, periods: int = 252, freq: str | Non
         first, second = live[live.index < cut], live[live.index >= cut]
     else:
         first, second = live.iloc[:mid], live.iloc[mid:]
+    if ruined is not None and len(second) and len(sharpe(second)[2]) == 1:
+        # the ruin is the second half's only point: alone there its -100% is no return at all, so it joins the
+        # first half, which then shows it
+        first, second = live, live.iloc[:0]
     if ruined is not None:
         dd = -100.0
     else:
