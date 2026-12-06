@@ -44,13 +44,40 @@ def stats(equity, trade_pnl, capital: float, periods: int = 252, freq: str | Non
     Sharpe uses Lo's (2002) standard error, ``sqrt((1 + SR^2 / 2) / n)``, for a
     95% interval. ``halves`` is the Sharpe of the first and second half of the
     sample: a strategy that only worked once shows up there.
+
+    **A ruined account.** Weir's brokers have no margin call or liquidation, so
+    equity can reach zero or go below it (a short with no stop, say). Returns
+    then mean nothing: from -$10,000 to -$20,000 would read as +100%. So an
+    account is *ruined* at the first bar whose equity is zero or below:
+    ``ruined`` is that bar's index label (None if it never happens), its return
+    is -100%, and nothing after it counts. The Sharpe ratio, its interval and
+    ``halves`` are computed up to that bar (a half that starts after it is NaN),
+    and ``max_drawdown_pct`` is -100. ``return_pct`` stays the true final
+    equity against ``capital``, so the size of the loss is still visible. A
+    ruined account warns W0910.
     """
     import math
+    import warnings
 
     import pandas as pd
 
+    from .diagnostics import WeirWarning
+
     eq = pd.Series(equity).astype(float)
     pnl = np.asarray(trade_pnl, dtype=np.float64)
+    at_or_below = np.flatnonzero(eq.to_numpy() <= 0.0)
+    ruined = None
+    live = eq                                    # the equity that counts: all of it, or up to the ruin
+    if len(at_or_below):
+        k = int(at_or_below[0])
+        ruined = eq.index[k]
+        live = eq.iloc[:k + 1].copy()
+        live.iloc[k] = 0.0                       # a return of -100% at the ruin, whatever the equity there
+        if isinstance(ruined, np.integer):
+            ruined = int(ruined)
+        warnings.warn(f"W0910: equity reached {eq.iloc[k]:,.2f} at {ruined}: the account was ruined there. "
+                      "Sharpe, halves and max drawdown count up to that bar; a real broker would have liquidated "
+                      "earlier", WeirWarning, stacklevel=2)
 
     def sharpe(e):
         if isinstance(e.index, pd.DatetimeIndex) and freq:
@@ -63,24 +90,30 @@ def stats(equity, trade_pnl, capital: float, periods: int = 252, freq: str | Non
         se = math.sqrt((1 + 0.5 * sr ** 2) / max(1, len(r)))
         return sr * math.sqrt(periods), se * math.sqrt(periods), e
 
-    sr, se, sampled = sharpe(eq)
+    sr, se, sampled = sharpe(live)
     valid = eq.dropna()
     final = valid.iloc[-1] if len(valid) else math.nan
     wins, losses = pnl[pnl > 0], pnl[pnl <= 0]
+    # the halves split the whole sample, ruined or not; each keeps only the equity that counts
     mid = len(eq) // 2
     if isinstance(eq.index, pd.DatetimeIndex) and len(eq):
         cut = eq.index[0] + (eq.index[-1] - eq.index[0]) / 2
-        first, second = eq[eq.index < cut], eq[eq.index >= cut]
+        first, second = live[live.index < cut], live[live.index >= cut]
     else:
-        first, second = eq.iloc[:mid], eq.iloc[mid:]
+        first, second = live.iloc[:mid], live.iloc[mid:]
+    if ruined is not None:
+        dd = -100.0
+    else:
+        dd = float((sampled / sampled.cummax() - 1).min() * 100) if len(sampled) else math.nan
     # Plain Python numbers, not numpy scalars, so the dict prints and serialises cleanly.
     return {
         "sharpe": float(sr), "sharpe_lo": float(sr - 1.96 * se), "sharpe_hi": float(sr + 1.96 * se),
         "return_pct": float((final / capital - 1) * 100),
-        "max_drawdown_pct": float((sampled / sampled.cummax() - 1).min() * 100) if len(sampled) else math.nan,
+        "max_drawdown_pct": dd,
         "trades": int(len(pnl)), "win_rate_pct": float(len(wins) / max(1, len(pnl)) * 100),
         "profit_factor": float(wins.sum() / abs(losses.sum())) if losses.sum() else math.inf,
         "halves": (float(sharpe(first)[0]), float(sharpe(second)[0])),
+        "ruined": ruined,
     }
 
 
