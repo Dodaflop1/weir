@@ -27,9 +27,11 @@ use crate::stream::run_row;
 /// is IR 10 plus portfolios on a tick grid: a `portfolio` line with two more
 /// params, the tick's numerator and denominator (design 0015, phase 3).
 /// IR 12 is IR 11 plus higher timeframes (design 0018, phase 3): `calendar`
-/// tables before `nodes`, the `tf` op and the `on <node>` gate.
+/// tables before `nodes`, the `tf` op and the `on <node>` gate. IR 13 is IR
+/// 12 plus the `fresh` accessor, `tf` kind 7 (design 0018, phase 4), which IR
+/// 12 reserved and refused.
 pub(crate) const MIN_VERSION: u32 = 1;
-pub(crate) const MAX_VERSION: u32 = 12;
+pub(crate) const MAX_VERSION: u32 = 13;
 
 /// The first version with declaration lines (`input`, `output`, `signal`, `writer`, `derived`).
 pub(crate) const DECLS_VERSION: u32 = 7;
@@ -49,6 +51,9 @@ pub(crate) const TICKED_PORTFOLIO_VERSION: u32 = 11;
 
 /// The first version with higher timeframes: `calendar`, `tf` and `on` (design 0018, phase 3).
 pub(crate) const TIMEFRAMES_VERSION: u32 = 12;
+
+/// The first version with `fresh`, `tf` kind 7 (design 0018, phase 4).
+pub(crate) const FRESH_VERSION: u32 = 13;
 
 /// A parse error: the 1-based line it is on (0 when it is about the whole
 /// text) and a message. `unsupported` names a well-formed feature this engine
@@ -625,8 +630,8 @@ fn make_tf(a: &[usize], p: &[f64], ops: &[Op], tables: &[Table], depth: usize, v
         return Err(perr(ln, format!("`tf`: unknown kind {kind}")));
     }
     let kind = kind as u8;
-    if kind == TF_FRESH {
-        return Err(perr(ln, "`tf`: `fresh` comes with panels, in phase 4 of design 0018"));
+    if kind == TF_FRESH && version < FRESH_VERSION {
+        return Err(perr(ln, format!("`tf`: `fresh` (kind 7) needs IR {FRESH_VERSION} or later (this file is IR {version})")));
     }
     if !(mode == 0.0 || (mode == 1.0 && kind <= TF_COUNT)) {
         return Err(perr(ln, format!("`tf`: mode {mode} (0: completed; 1: so far, for first to count)")));

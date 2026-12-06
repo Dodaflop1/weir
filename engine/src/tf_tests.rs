@@ -360,7 +360,8 @@ fn tf_nodes_and_gates_are_checked() {
     let ok = format!("{}{}", tf(0, "6.0 0.0 86400000000.0 0.0 60000000.0 -1.0"), "rmean 1 1 1 3.0 on 2\n");
     assert!(Program::from_ir(&ir(&ok, 4)).is_ok());
     for (nodes, n, why) in [
-        (tf(1, "7.0 0.0 86400000000.0 0.0 60000000.0 -1.0"), 3, "phase 4"),
+        (tf(1, "7.0 0.0 86400000000.0 0.0 60000000.0 -1.0"), 3, "`fresh` (kind 7) needs IR 13"),
+        (tf(1, "7.0 1.0 86400000000.0 0.0 60000000.0 -1.0"), 3, "`fresh` (kind 7) needs IR 13"),
         (tf(1, "11.0 0.0 86400000000.0 0.0 60000000.0 -1.0"), 3, "unknown kind"),
         (tf(1, "6.0 1.0 86400000000.0 0.0 60000000.0 -1.0"), 3, "mode"),
         (tf(1, "1.0 0.0 86400000000.0 0.0 86400000000.0 -1.0"), 3, "longer than the bar"),
@@ -382,6 +383,14 @@ fn tf_nodes_and_gates_are_checked() {
     // a timeframe's timestamp must be declared `time`
     let untimed = ir(&ok, 4).replace("input 0 t Time time", "input 0 t Time");
     assert!(matches!(Program::from_ir(&untimed), Err(LoadError::Parse { .. })));
+    // `fresh` (kind 7) is IR 13's, completed only; IR 12 refuses it (above)
+    let fresh = |mode: &str| ir(&tf(1, &format!("7.0 {mode} 86400000000.0 0.0 60000000.0 -1.0")), 3)
+        .replace("weir-ir 12", "weir-ir 13");
+    assert!(Program::from_ir(&fresh("0.0")).is_ok());
+    match Program::from_ir(&fresh("1.0")) {
+        Err(LoadError::Parse { message, .. }) => assert!(message.contains("mode"), "{message}"),
+        other => panic!("{other:?}"),
+    }
     // IR 11 ignored trailing tokens and has no `tf`: both stay as they were
     let old = ir(&ok, 4).replace("weir-ir 12", "weir-ir 11");
     assert!(matches!(Program::from_ir(&old), Err(LoadError::Parse { line: 9, .. })));
