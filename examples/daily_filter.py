@@ -9,8 +9,11 @@ The point is `among=day.fresh`. Coins don't all report on time: a coin whose
 outage completes no day at all until it trades again. Until then its daily
 momentum is yesterday's (or older). `cs_top(mom, 2, among=day.fresh)` ranks
 only the coins whose last completed day is the latest day that has ended, so
-today's momentum is never ranked against a stale one. A stale coin is left out
-of the ranking and keeps its position (`exit` waits until it is fresh again).
+today's momentum is never ranked against a stale one. Orders are decided once
+a day per coin, on the bar that completes its day (`day.closed`), and held in
+between, so a coin that misses an hourly bar doesn't rotate the book. A stale
+coin is left out of the ranking and keeps its position until it completes a
+day again.
 
     python examples/daily_filter.py
 """
@@ -35,8 +38,9 @@ def daily_leaders(t: Time, open: Price, high: Price, low: Price, close: Price) -
     d_close = day.last(close)                    # the last completed day's close, held all day
     mom = d_close / lag(d_close, 5) - 1.0        # 5-day momentum: `lag` steps on completed days
     leader = cs_top(mom, TOP, among=day.fresh)   # ranked among the coins whose day is today's
-    return Orders(entry=where(leader, 1.0, 0.0),           # buy at the next hourly open
-                  exit=day.fresh & ~leader)                # sell once today's ranking drops it
+    decide = day.closed                          # once a day, on the bar that completes the coin's day
+    return Orders(entry=where(decide & leader, 1.0, 0.0),  # buy at the next hourly open
+                  exit=decide & ~leader)                   # sell once that day's ranking drops it
 
 
 @signal

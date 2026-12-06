@@ -88,8 +88,8 @@ Thanksgiving and the 13:00 half day, with pre-market and after-hours rows;
 stated for 2024 and 2025. The planted bugs of `engine/src/tf_tests.rs` (a
 cursor that doesn't get past a gap, a gate stepping on false, a run decoded
 one period late, `so_far` reset on the wrong row) must be caught by them.
-Panel goldens for timeframes come with `fresh`, in phase 4. `v12_future`
-became `v13_future` when IR 12 was added.
+Their panel golden came with `fresh`, in phase 4 (`v13_timeframes`, below).
+`v12_future` became `v13_future` when IR 12 was added.
 
 `v13_timeframes` is `fresh` on a panel (design 0018, phase 4): IR 13, whose
 `tf` kind 7 IR 12 reserved and refused. Its `.panel-golden` has five

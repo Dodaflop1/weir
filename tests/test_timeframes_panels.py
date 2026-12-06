@@ -542,6 +542,67 @@ class HandCases(unittest.TestCase):
             self.assertTrue(same(got, want), f"{e}: {got}")
 
 
+# --- a bucket shorter than the bar (§14) -----------------------------------------------------------------
+SESSION_NY = Calendar.session("America/New_York", "09:30", "16:00", start="2024-01-01", end="2025-12-31")
+
+
+def short_bucket_rows():
+    """45-minute bars from 10:00 New York time on two days, Monday 4 and Tuesday 5 March 2024, plus a 20:00 row
+    on Monday: the hourly buckets from the 09:30 open are 09:30, 10:30, ..., 14:30-15:30 and 15:30-16:00, which
+    is shorter than the bar, and the 15:15 bar (to 16:00) straddles 15:30."""
+    out = []
+    for day, extra in (("2024-03-04", [20.0]), ("2024-03-05", [])):
+        base = pd.Timestamp(day, tz="America/New_York")
+        for h in [10 + 0.75 * k for k in range(8)] + extra:
+            out.append((base + pd.Timedelta(hours=h)).tz_convert("UTC").tz_localize(None).value / 1000.0)
+    return np.array(out)
+
+
+# 10:00 starts mid-bucket (a partial first bucket); each row up to 14:30 completes or follows the latest bucket;
+# the 15:15 row completes 14:30-15:30, but 15:30-16:00 has ended by its end (16:00) with no row here, so it isn't
+# fresh, nor overnight (20:00), until the next session's 10:00 row completes 09:30-10:30.
+SHORT_BUCKET_FRESH = [0, 1, 1, 1, 1, 1, 1, 0, 0] + [1, 1, 1, 1, 1, 1, 1, 0]
+
+
+class ShortBuckets(unittest.TestCase):
+    """§14: a bucket shorter than `bar`. D8 as written: the 15:30-16:00 bucket has ended by the 15:15 bar's end
+    with no row of the lane in it, so the lane is stale from that row until it completes a later bucket. With
+    the same bars on every lane, `among=fresh` is empty there. The backtest warns W0909 (straddling bars)."""
+
+    def program(self, calendar):
+        @signal
+        def short(t: Time, x: Ratio) -> {"fresh": Bool, "n": Ratio}:
+            hour = timeframe("1h", calendar=calendar, bar="45min")
+            return {"fresh": hour.fresh, "n": cs_count(hour.last(x), among=hour.fresh)}
+        return short
+
+    def check(self, calendar):
+        sig = self.program(calendar)
+        t = short_bucket_rows()
+        for e in engines():
+            with self.assertWarns(WeirWarning) as w:
+                got = np.asarray(sig.backtest(t=t, x=np.arange(len(t), dtype=float), engine=e)["fresh"])
+            self.assertIn("W0909", str(w.warning))
+            self.assertTrue(same(got, SHORT_BUCKET_FRESH), f"{e}: {got}")
+            # two lanes on the same bars: nobody is in the cross-section on the 15:15 and 20:00 rows
+            df = pd.concat([pd.DataFrame({"x": np.arange(len(t), dtype=float)},
+                                         index=pd.MultiIndex.from_arrays([pd.to_datetime(t.astype(np.int64), unit="us"),
+                                                                          [name] * len(t)]))
+                            for name in ("A", "B")]).sort_index()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", WeirWarning)
+                n = sig.backtest(df, engine=e)["n"].xs("A", level=1).to_numpy()
+            stale = np.array(SHORT_BUCKET_FRESH) == 0
+            self.assertTrue(np.isnan(n[stale]).all() and (n[~stale] == 2.0).all(), f"{e}: {n}")
+
+    def test_a_session_calendar(self):
+        self.check(SESSION_NY)
+
+    @unittest.skipIf(test_calendars.xc is None, "exchange_calendars is not installed")
+    def test_xnys(self):
+        self.check("XNYS")
+
+
 # --- IR 13, compatibility and the golden ----------------------------------------------------------------
 class Versions(unittest.TestCase):
     def test_a_program_reading_fresh_is_ir_13(self):
@@ -667,6 +728,17 @@ def plant_not_restored():
     return mock.patch.object(engine_py.Tf, "load", load)
 
 
+def plant_row_start():
+    """`fresh` compared at the row's start `t` instead of its end `t + bar`."""
+    real = engine_py.Tf._output
+
+    def output(self, developing):
+        if self.fresh and not self.so_far:
+            return 1.0 if self.row_end - self.bar < self.next_end else 0.0
+        return real(self, developing)
+    return mock.patch.object(engine_py.Tf, "_output", output)
+
+
 def plant_by_bucket_length():
     """`fresh` for one bucket length after the completed bucket's end."""
     def find_next(self):
@@ -720,6 +792,15 @@ class PlantedBugs(unittest.TestCase):
                                         t=pd.Timestamp(int(p.times[k - 1]), unit="us"))
                 assert same(outputs(again.warmup(p.frame()[n:])), ref[:, n:]), f"restored at row {k}"
         self.assert_caught(plant_not_restored, check, first_cases(4))
+
+    def test_fresh_at_the_rows_start(self):
+        # identical wherever a row's bar ends inside a bucket it can close: only a bucket shorter than the bar
+        # (or a bar into a break) tells `t` from `t + bar`
+        case = ShortBuckets("test_a_session_calendar")
+        case.setUp()
+        case.test_a_session_calendar()
+        with plant_row_start(), self.assertRaises(AssertionError):
+            case.test_a_session_calendar()
 
     def test_fresh_for_one_bucket_length(self):
         # the same on `fmod` buckets; on calendars, wrong across nights, weekends and holidays
