@@ -85,6 +85,7 @@ from ut_bot import ut_bot  # noqa: E402
 from weir import (Costs, Notional, Orders, Price, Ratio, Volume, from_entry, isnan, lag, notional,  # noqa: E402
                   percent_of_equity, rolling_mean, strategy, where)
 from weir.orders import BROKER_OUTPUTS  # noqa: E402
+from weir.diagnostics import WeirWarning  # noqa: E402
 from weir.research import random_entry_control, stats  # noqa: E402
 
 # --- Parameters (all documented in the README) ---------------------------------------------------------------
@@ -256,19 +257,32 @@ def backtest(strat, long, engine="auto"):
 
 
 def coin_table(res) -> pd.DataFrame:
-    """Per instrument: entries, Sharpe of its sleeve (daily, annualised, over its own life) and total return."""
+    """Per instrument: entries, Sharpe of its sleeve (daily, annualised, over its own life), total return, and
+    whether the sleeve was ruined (its equity reached zero or below: a short with no stop can take it there,
+    since the broker has no margin call). A ruined sleeve's Sharpe counts only up to the ruin (weir.research.stats,
+    W0910, reported here as the `ruined` column instead of a warning per coin); its return is its true final
+    equity, -100% or worse."""
     bars = res.bars
     inst = bars.index.get_level_values("instrument")
     rows = []
-    for name, pos in pd.Series(np.arange(len(bars))).groupby(inst.to_numpy()).indices.items():
-        b = bars.iloc[pos]
-        eq = pd.Series(b["equity"].to_numpy(), index=b.index.get_level_values(0))
-        entries = int(b["entry_price"].notna().sum())
-        sr = stats(eq, [], res.sleeve, periods=PERIODS, freq=FREQ)["sharpe"] if entries else math.nan
-        last = eq.dropna()
-        rows.append({"instrument": name, "entries": entries, "sharpe": sr,
-                     "ret": (last.iloc[-1] / res.sleeve - 1) * 100 if len(last) else math.nan})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", WeirWarning)
+        for name, pos in pd.Series(np.arange(len(bars))).groupby(inst.to_numpy()).indices.items():
+            b = bars.iloc[pos]
+            eq = pd.Series(b["equity"].to_numpy(), index=b.index.get_level_values(0))
+            entries = int(b["entry_price"].notna().sum())
+            st = stats(eq, [], res.sleeve, periods=PERIODS, freq=FREQ) if entries else {"sharpe": math.nan,
+                                                                                       "ruined": None}
+            last = eq.dropna()
+            rows.append({"instrument": name, "entries": entries, "sharpe": st["sharpe"],
+                         "ret": (last.iloc[-1] / res.sleeve - 1) * 100 if len(last) else math.nan,
+                         "ruined": st["ruined"] is not None, "final": last.iloc[-1] if len(last) else math.nan})
     return pd.DataFrame(rows).set_index("instrument")
+
+
+def healthy(c: pd.DataFrame) -> pd.DataFrame:
+    """The coins whose sleeve was never ruined: the ones whose Sharpe ratio covers the coin's whole life."""
+    return c[~c["ruined"]]
 
 
 def exposure(res, long, bars_per_year: float = PERIODS) -> dict:
@@ -291,9 +305,45 @@ def delistings(res) -> dict:
     t = res.trades
     d = t[t["reason"] == "close"] if len(t) else t
     pnl = d["pnl"].to_numpy(dtype=float) if len(d) else np.zeros(0)
+    side = d["side"].to_numpy() if len(d) else np.zeros(0)
     return {"n": len(d), "pnl": float(pnl.sum()), "mean_pct": float(np.mean(pnl) / res.sleeve * 100) if len(pnl) else math.nan,
             "worst_pct": float(pnl.min() / res.sleeve * 100) if len(pnl) else math.nan,
-            "losers": int((pnl < 0).sum()), "long": int((d["side"] > 0).sum()) if len(d) else 0}
+            "losers": int((pnl < 0).sum()), "long": int((side > 0).sum()),
+            "pnl_long": float(pnl[side > 0].sum()), "pnl_short": float(pnl[side < 0].sum())}
+
+
+def by_side(res) -> dict:
+    """Every closed trade's P&L (delisting closes included), by side: {1: (count, P&L), -1: (count, P&L)}."""
+    t = res.trades
+    out = {}
+    for side in (1, -1):
+        p = t.loc[t["side"] == side, "pnl"].to_numpy(dtype=float) if len(t) else np.zeros(0)
+        out[side] = (len(p), float(p.sum()))
+    return out
+
+
+def biggest_trades(res, k: int = 3) -> tuple:
+    """The k largest winning and losing closed trades: (winners, losers), each a list of dicts."""
+    t = res.trades
+    if not len(t):
+        return [], []
+    cols = ["instrument", "side", "entry_time", "exit_time", "reason", "pnl"]
+    srt = t.sort_values("pnl", kind="stable")
+    win, lose = srt[srt["pnl"] > 0], srt[srt["pnl"] < 0]
+    return (win.tail(k)[cols].iloc[::-1].to_dict("records"), lose.head(k)[cols].to_dict("records"))
+
+
+def without_delisting_shorts(res, long) -> dict:
+    """The account had its shorts closed at a delisting made nothing (exited at their entry price): its final
+    equity minus those trades' P&L, as a return and a return a year. Those closes fill at a dying coin's thin
+    last close, on a position the liquidity gate can't close while the coin is illiquid, and a lender would
+    usually have recalled the borrow long before; this is the account without them."""
+    d = delistings(res)
+    eq = res.equity.dropna()
+    final = eq.iloc[-1] - d["pnl_short"]
+    years = (eq.index[-1] - eq.index[0]).days / 365.25
+    return {"pnl_short": d["pnl_short"], "return_pct": (final / res.capital - 1) * 100,
+            "cagr": ((final / res.capital) ** (1 / years) - 1) * 100 if final > 0 else -100.0}
 
 
 def account(res, long, bars_per_year: float = PERIODS) -> dict:
@@ -307,7 +357,8 @@ def account(res, long, bars_per_year: float = PERIODS) -> dict:
 
 
 def summarize(res, long) -> dict:
-    return {"account": account(res, long), "coins": coin_table(res), "delist": delistings(res)}
+    return {"account": account(res, long), "coins": coin_table(res), "delist": delistings(res), "sides": by_side(res),
+            "biggest": biggest_trades(res), "no_delist_shorts": without_delisting_shorts(res, long)}
 
 
 def dist(x: pd.Series) -> dict:
@@ -418,12 +469,50 @@ def fmt_exposure(a: dict) -> str:
 
 
 def fmt_coins(c: pd.DataFrame, total: int) -> list:
-    s, r = dist(c["sharpe"]), dist(c.loc[c["entries"] > 0, "ret"])
-    return [f"coins that traded: {int((c['entries'] > 0).sum())} of {total}",
-            f"per-coin Sharpe:  median {s['median']:+.2f} (quartiles {s['q1']:+.2f} to {s['q3']:+.2f}), "
+    traded = c[c["entries"] > 0]
+    ok = healthy(traded)
+    s, r = dist(ok["sharpe"]), dist(traded["ret"])
+    out = [f"coins that traded: {len(traded)} of {total}"]
+    ruined = traded[traded["ruined"]]
+    if len(ruined):
+        below = traded[traded["final"] < 0]
+        worst = traded["final"].idxmin()
+        out.append(f"sleeves ruined (equity reached zero or below at some bar): {len(ruined)}; below zero at the end: "
+                   f"{len(below)}, the worst {worst} at ${traded.loc[worst, 'final']:+,.0f}")
+    over = f" over the {len(ok)} sleeves never ruined" if len(ruined) else ""
+    out += [f"per-coin Sharpe{over}:  median {s['median']:+.2f} (quartiles {s['q1']:+.2f} to {s['q3']:+.2f}), "
             f"{s['pos']:.0f}% positive",
             f"per-coin return:  median {r['median']:+.1f}% (quartiles {r['q1']:+.1f}% to {r['q3']:+.1f}%), "
-            f"{r['pos']:.0f}% positive"]
+            f"{r['pos']:.0f}% positive" + ("; every coin that traded, ruined ones at their true loss" if len(ruined)
+                                           else "")]
+    return out
+
+
+def fmt_trade(t: dict) -> str:
+    side = "long" if t["side"] > 0 else "short"
+    return (f"{t['instrument']} {side} {t['entry_time']:%Y-%m-%d} to {t['exit_time']:%Y-%m-%d} ({t['reason']}) "
+            f"${t['pnl']:+,.0f}")
+
+
+def fmt_pnl_detail(summ: dict) -> list:
+    """The account's P&L, its closed trades by side, the largest single trades, and the account without its
+    shorts closed at a delisting (when it had any)."""
+    a, sides, (win, lose) = summ["account"], summ["sides"], summ["biggest"]
+    d, nd = summ["delist"], summ["no_delist_shorts"]
+    pnl = a["return_pct"] / 100 * summ["res"].capital
+    out = [f"account P&L ${pnl:+,.0f}; closed trades by side: {sides[1][0]:,} long ${sides[1][1]:+,.0f}, "
+           f"{sides[-1][0]:,} short ${sides[-1][1]:+,.0f}"]
+    if win:
+        out.append("largest winning trades: " + "; ".join(fmt_trade(t) for t in win))
+    if lose:
+        out.append("largest losing trades: " + "; ".join(fmt_trade(t) for t in lose))
+    n_short = d["n"] - d["long"]
+    if n_short:
+        share = f", {d['pnl_short'] / pnl * 100:.0f}% of the account's P&L" if pnl > 0 else ""
+        out.append(f"positions open at a delisting by side: {d['long']} long ${d['pnl_long']:+,.0f}, {n_short} short "
+                   f"${d['pnl_short']:+,.0f}{share}; without those shorts' P&L the account returns "
+                   f"{nd['return_pct']:+.1f}% ({nd['cagr']:+.1f}%/yr)")
+    return out
 
 
 def fmt_delist(d: dict) -> str:
@@ -476,6 +565,8 @@ def run_universe(long: pd.DataFrame, label: str, *, control: bool = True, runs: 
             for line in fmt_coins(summ["coins"], n):
                 say(f"         {line}")
             say(f"         {fmt_delist(summ['delist'])}")
+            for line in fmt_pnl_detail(summ):
+                say(f"         {line}")
             out.setdefault("warnings", set()).update(msgs)
         if control:
             comm = spec["costs"][0]
@@ -516,8 +607,9 @@ SURVIVOR_ROWS = [("account Sharpe", lambda s: s["account"]["sharpe"], "{:+.2f}")
                  ("account return %/yr", lambda s: s["account"]["cagr"], "{:+.1f}"),
                  ("account max DD %", lambda s: s["account"]["max_drawdown_pct"], "{:.1f}"),
                  ("return on deployed %/yr", lambda s: s["account"]["rodc"], "{:+.1f}"),
-                 ("median coin Sharpe", lambda s: dist(s["coins"]["sharpe"])["median"], "{:+.2f}"),
-                 ("coins with Sharpe > 0 %", lambda s: dist(s["coins"]["sharpe"])["pos"], "{:.0f}"),
+                 ("median coin Sharpe", lambda s: dist(healthy(s["coins"])["sharpe"])["median"], "{:+.2f}"),
+                 ("coins with Sharpe > 0 %", lambda s: dist(healthy(s["coins"])["sharpe"])["pos"], "{:.0f}"),
+                 ("sleeves ruined", lambda s: float(s["coins"]["ruined"].sum()), "{:.0f}"),
                  ("median coin return %", lambda s: dist(s["coins"].loc[s["coins"]["entries"] > 0, "ret"])["median"],
                   "{:+.1f}")]
 
@@ -570,19 +662,23 @@ def reversing_vs_long_only(full: dict, say=print) -> None:
     say("\nC. REVERSING (as published) vs LONG-ONLY (spot), no costs")
     for rev, lo in REVERSING.items():
         a, b = full["strategies"][rev][0.0], full["strategies"][lo][0.0]
-        both = a["coins"].join(b["coins"], rsuffix="_lo").dropna(subset=["sharpe", "sharpe_lo"])
+        both = healthy(a["coins"]).join(healthy(b["coins"]), rsuffix="_lo", how="inner").dropna(
+            subset=["sharpe", "sharpe_lo"])
         say(f"   {STRATEGIES[rev]['short'].split(',')[0]}")
         say(f"      account Sharpe {a['account']['sharpe']:+.2f} (reversing) vs {b['account']['sharpe']:+.2f} "
-            f"(long-only); positions open at a delisting {a['delist']['n']} "
+            f"(long-only); return {a['account']['cagr']:+.1f}%/yr vs {b['account']['cagr']:+.1f}%/yr; sleeves "
+            f"ruined {int(a['coins']['ruined'].sum())} vs {int(b['coins']['ruined'].sum())}; positions open at a delisting {a['delist']['n']} "
             f"({a['delist']['n'] - a['delist']['long']} short) vs {b['delist']['n']}")
         if len(both):
-            say(f"      on the {len(both)} coins both traded: median coin Sharpe {both['sharpe'].median():+.2f} "
+            say(f"      on the {len(both)} coins both traded with a sleeve never ruined: median coin Sharpe {both['sharpe'].median():+.2f} "
                 f"(reversing) vs {both['sharpe_lo'].median():+.2f} (long-only); reversing higher on "
                 f"{(both['sharpe'] > both['sharpe_lo']).mean() * 100:.0f}% of them")
         if BTC in a["coins"].index:
-            say(f"      BTC sleeve: reversing Sharpe {a['coins'].loc[BTC, 'sharpe']:+.2f}, return "
-                f"{a['coins'].loc[BTC, 'ret']:+.0f}%; long-only Sharpe {b['coins'].loc[BTC, 'sharpe']:+.2f}, return "
-                f"{b['coins'].loc[BTC, 'ret']:+.0f}%")
+            def btc(c):
+                row = c.loc[BTC]
+                sr = "ruined" if row["ruined"] else f"Sharpe {row['sharpe']:+.2f}"
+                return f"{sr}, return {row['ret']:+.0f}%"
+            say(f"      BTC sleeve: reversing {btc(a['coins'])}; long-only {btc(b['coins'])}")
 
 
 def main() -> None:

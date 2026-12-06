@@ -220,6 +220,38 @@ class Plumbing(unittest.TestCase):
         self.assertGreater(ctl["entries"], 0)
         self.assertFalse(np.isnan(ctl["runs"]).any())
 
+    def test_ruined_sleeves_are_reported_apart(self):
+        """LUC-69: a sleeve whose equity reaches zero or below is ruined; its Sharpe stops there, so the per-coin
+        Sharpe medians leave it out and the report counts it instead. Its return is its true final equity."""
+        long = synth(N=6, D=300, seed=9)
+        res = st.ewo_reversing_panel(n_of(long)).backtest(long)
+        c = st.coin_table(res)
+        eq = res.bars["equity"].unstack("instrument")
+        self.assertEqual(sorted(c.index[c["ruined"]]), sorted(eq.columns[(eq <= 0).any()]))
+        self.assertGreater(int(c["ruined"].sum()), 0)
+        self.assertTrue((c.loc[c["ruined"], "ret"] <= -100).any())
+        self.assertFalse(st.healthy(c)["ruined"].any())
+        lines = st.fmt_coins(c, n_of(long))
+        self.assertIn(f"sleeves ruined (equity reached zero or below at some bar): {int(c['ruined'].sum())}",
+                      "\n".join(lines))
+        self.assertIn(f"over the {len(st.healthy(c[c['entries'] > 0]))} sleeves never ruined", "\n".join(lines))
+
+    def test_delisting_closes_by_side_and_the_account_without_the_shorts(self):
+        long = synth(N=12, D=500, seed=0)
+        res = st.ut_bot_reversing_panel(n_of(long)).backtest(long)
+        d = st.delistings(res)
+        close = res.trades[res.trades["reason"] == "close"]
+        self.assertEqual(d["pnl_long"], close.loc[close["side"] > 0, "pnl"].sum())
+        self.assertEqual(d["pnl_short"], close.loc[close["side"] < 0, "pnl"].sum())
+        self.assertAlmostEqual(d["pnl_long"] + d["pnl_short"], d["pnl"], places=6)
+        nd = st.without_delisting_shorts(res, long)
+        self.assertAlmostEqual(nd["return_pct"], (res.equity.iloc[-1] - d["pnl_short"]) / res.capital * 100 - 100)
+        sides = st.by_side(res)
+        self.assertEqual(sides[1][0] + sides[-1][0], len(res.trades))
+        win, lose = st.biggest_trades(res)
+        self.assertEqual(win[0]["pnl"], res.trades["pnl"].max())
+        self.assertEqual(lose[0]["pnl"], res.trades["pnl"].min())
+
     def test_the_report_runs(self):
         """run_universe (with a small control), the comparison and the checks, on a small panel."""
         long = synth(N=6, D=300, seed=9)
