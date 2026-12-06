@@ -101,6 +101,13 @@ pub(crate) enum Bug {
     RebalanceLaneZero,
     /// The portfolio rebalances on every bar (drifted weights reset to target).
     RebalanceEveryBar,
+    // the broker's two exit slots (design 0016, §6)
+    /// A bar's second exit is written over slot 1 (the overwrite before 0016).
+    SecondExitOverSlot1,
+    /// The market-on-close is skipped after a reversal at the same bar's open.
+    CloseSkippedAfterReversal,
+    /// The reversal's close is charged the new entry's commission.
+    ReversalChargedNewEntry,
 }
 
 #[cfg(test)]

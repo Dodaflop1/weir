@@ -2,7 +2,7 @@
 
 [![tests](https://github.com/Dodaflop1/weir/actions/workflows/ci.yml/badge.svg)](https://github.com/Dodaflop1/weir/actions/workflows/ci.yml)
 
-**Write a trading signal once. Backtest it and run it live with the same compiled kernels, so the two can never disagree. Lookahead bias and unit mistakes are compile errors.**
+**Write a trading signal once. Backtest it and run it live with the same compiled kernels, so the backtest and the live signal can never disagree. Lookahead bias and unit mistakes in the signal are compile errors.**
 
 ```python
 from weir import signal, Price, Volume, Ratio, ema, rolling_mean, rolling_std
@@ -53,7 +53,7 @@ Same signal, same 20 days of 1-minute data with a few missing ticks. The researc
 
 ### 3. Speed when a new tick arrives
 
-pandas has no incremental mode, so live code recomputes the signal on a trailing buffer every tick. Weir updates O(1) state instead: about **200× faster** through Python and over **6,000× faster** inside the Rust engine.
+pandas has no incremental mode, so live code recomputes the signal on a trailing buffer every tick. Weir updates O(1) state instead: about **200× faster** through Python and over **6,000× faster** inside the Rust engine. These are the demo's own numbers, for its one-input z-score on the machine that drew the chart; `demo.py` re-measures them on yours. The [benchmarks](#benchmarks) time two other signals on another machine (37–47 ns in the engine, about 430× through Python): the size of the gap depends on the signal and the CPU, its direction doesn't.
 
 <img src="docs/demo_speed.svg" alt="Time per tick: pandas about 176 microseconds, Weir about 0.9 microseconds from Python and 29 nanoseconds in the engine" width="780">
 
@@ -74,6 +74,22 @@ Does buying last week's best-performing coins work? I tested it on every Binance
 ### Case study: the TradingView strategies on every Binance coin
 
 Do the audited crypto strategies work beyond BTC? I ran ATR Trend, UT Bot and EWO/RSI on every Binance USDT pair since 2020, the 203 delisted ones included. Each coin traded its own sleeve of one account, using Weir's panel strategies. None of them beats random entry times significantly. The median coin makes little or nothing with any of them, and buy-and-hold BTC beats all three. Survivorship bias cut both ways: dropping the dead coins flattered two strategies and hurt the other two. **[Read the case study →](case-studies/crypto-universe/)**
+
+### Case study: the TradingView strategies on 15-minute bars of the largest coins
+
+The same strategies at the audited speed: 15-minute bars of the 20 most-traded Binance coins, chosen again each month from the previous month's volume, so the 36 that were later delisted are in it. Neither ATR Trend nor UT Bot makes money on the account, even before costs, and neither beats random entry times significantly. UT Bot trades about 2,200 times per coin per year, so Binance's 0.1% fee takes 65% of the account. Buy-and-hold BTC beats both. **[Read the case study →](case-studies/crypto-intraday/)**
+
+---
+
+## Why I built this
+
+I watched a video about the end of Moore's Law: new processors no longer get much faster from one generation to the next, so speed has to come from better software again. It set today's high-level languages against RollerCoaster Tycoon, a game written almost entirely in assembly, and it made me want to build a language that fixes a problem like that in a field I care about.
+
+That field is trading. For the past year I've been building automated strategies for fun, trying to find an edge, and none of them has made money. On Topstep, a prop firm, I ran strategies I'd written on Nasdaq-100 futures (NQ and the micro contract, MNQ), and none of them passed an evaluation: each one lost money until it hit the drawdown limit. My forex bots on OANDA did no better. Every time, the backtest said yes and live trading said no, and I wanted to know why.
+
+One of those forex bots won about 56% of its trades in its backtest and about 25% on a practice account. I assumed lookahead bias, but when I rebuilt its entry rule in Weir, the signal was clean: Weir's version matched it on all of the more than 100,000 hourly bars, and deleting later data changed none of the earlier signals. The gap was everything around the signal. The backtest tested a slightly different entry rule from the live bot, filled each trade at the close of the candle that signalled it, which live trading can't do, and ignored the spread. With realistic fills and the spread, over almost three years of hourly data on six currency pairs, its Sharpe ratio was −1.4. It never had an edge, and its backtest couldn't show me that.
+
+Being more careful in pandas doesn't stop that from happening again, and pandas is slow on live data. So Weir is the tool I wanted: one definition of a strategy, so the backtest and the live signal can't disagree; fills and costs modelled the way live trading sees them; lookahead that doesn't compile; and faster than pandas where it matters. That way someone without years of experience can trust what their backtest says. It was also a way to learn by building something real. The case studies above are what I found when I used it to re-test popular strategies honestly.
 
 ---
 
@@ -172,11 +188,19 @@ Panel backtests also raise two runtime warnings (`weir.WeirWarning`): **W0901** 
 
 | Guarantee | How it holds | How it is tested |
 |---|---|---|
-| **Backtest = live, bit for bit** | Every stateful operator is one `step(x) -> y` kernel. A backtest runs each kernel over its whole column; live runs every kernel once per tick. Each kernel sees identical inputs in identical order either way. | 300 random programs (median 20 nodes, up to 236; 165 contain a `scan`, some with several state variables or nested) on random data with NaNs and ±inf: outputs compared bitwise across backtest, per-tick `update` and in-engine feeding. |
-| **No lookahead** | The language has no operator that can read the future; the ones that would are compile errors. | For every random program, the data after time *k* is replaced with noise and outputs before *k* must be bitwise unchanged. |
-| **Two independent implementations agree** | A readable pure-Python reference engine mirrors the Rust engine operation for operation. | Rust and Python must match bit for bit on every random program without `log`/`exp`/`pow` (libm may differ by an ulp there). Planted bugs as small as one rounding step are caught. |
+| **Backtest = live, bit for bit** | Every stateful operator is one `step(x) -> y` kernel. A backtest runs each kernel over its whole column; live runs every kernel once per tick. Each kernel sees identical inputs in identical order either way. | 300 random signals (median 20 nodes, up to 236; 165 contain a `scan`, some with several state variables or nested) on random data with NaNs and ±inf: outputs compared bitwise across backtest, per-tick `update` and in-engine feeding. The same comparison runs on random strategies (orders, stops, costs), panels and panel strategies, live panels with late and missing ticks, portfolios, two-exit strategies and higher timeframes. |
+| **No lookahead** | The language has no operator that can read the future; the ones that would are compile errors. | For every random signal, the data after time *k* is replaced with noise and outputs before *k* must be bitwise unchanged. Strategies, portfolios, two-exit strategies and higher timeframes have the same test; timeframes also check that the backtest of any prefix of the data equals the start of the full backtest. |
+| **Two independent implementations agree** | A readable pure-Python reference engine mirrors the Rust engine operation for operation. | Rust and Python must match bit for bit on every random signal without `log`/`exp`/`pow` (libm may differ by an ulp there), and on random strategies, panels and portfolios. Planted bugs as small as one rounding step are caught. |
+| **Restarts continue bit for bit** | A snapshot holds every kernel's state, and both engines write the same bytes. | A stream saved at a random tick and restored continues exactly as one that never stopped, on random programs of every kind; each engine restores the other's snapshots; every changed byte and every truncation is refused. |
+| **The tick path doesn't allocate or panic** (Rust) | State is fixed-size, chosen when the program loads. | A counting allocator on random programs of every kind, and `cargo fuzz` targets run weekly. Two documented exceptions: a time window holding more points than it ever has (reserve them at start-up), and a live panel adding an instrument. |
 | **Matches pandas semantics** | Same window, warm-up, `ddof` and NaN conventions as `rolling(n)`, `ewm(span, adjust=False)`, `shift` etc. | Every operator against pandas on data with NaNs. |
 | **Numerically stable** | See below. | Rolling std at 1e6 ± 1e-3 over 200k ticks vs exact two-pass: **9e-14** relative error (pandas: **5e-3**). |
+
+**What the guarantees don't cover:**
+
+- **Your real fills.** "Backtest = live" means the same inputs give the same signal, the same orders and the same simulated fills. Fills on an exchange are another matter: Weir's follow a model (TradingView's order rules plus the costs you set), and real slippage, rejected orders and outages are outside it.
+- **Inputs built outside Weir.** Weir checks what a signal does with its inputs, not how they were made. A column computed in pandas with future information compiles fine: a daily close joined onto intraday bars before the day has ended, a universe chosen with later data, or a price history without its delisted coins. Build such inputs with Weir's own operators where it has them (for daily bars on intraday data, [higher timeframes](#higher-timeframes)), and check the rest yourself.
+- **Logic mistakes.** Units catch adding a price to a volume, not a wrong window length or a flipped sign.
 
 ## Benchmarks
 
@@ -644,7 +668,7 @@ step.expected_fills             # what the backtest filled on this bar
 
 - **Fills follow TradingView's broker emulator.** Orders are read at a bar's close. Market orders fill at the next open. Stops and targets are active from the bar after the fill. A gap through a level fills at the open. When one bar touches both, the path visits the extreme nearer the open first.
 - **Resting limits, market-on-close and break-even.** `entry_type=limit(price)` rests from the next bar until it fills or a new entry replaces it: a buy fills at the open if the bar opens at or below the limit, else at the limit when the low reaches it. A limit placed while in a position waits and fills once flat, as TradingView keeps an entry order that pyramiding blocks. `exit_on_close=` closes the position at the bar's close; it may read only the clock, the bar's open and earlier bars (W0106). `breakeven=from_entry(-0.005)` moves the target to the entry price once a bar trades 0.5% against the trade. Limit entries need `when_in_position="ignore"`.
-- **Two exits in one bar.** With `when_in_position="reverse"` and `exit_on_close=` (or sleeves, where a delisting is a market-on-close exit), a bar can reverse at the open and close the new position at the close. The broker then has three more columns, a second exit slot: `exit2_price`, `exit2_reason`, `exit2_pnl`. A bar's first exit stays in `exit_price` / `exit_reason` / `trade_pnl`, so nothing changes for any other strategy; `bars` and `Step.values` always have the three columns (empty when there is no second exit). `trades` and `step.expected_fills` list a bar's fills in time order: the reversal, the entry, the market-on-close. Until phase 2 of [design 0016](docs/design/0016-two-exits-per-bar.md) these strategies run on the Python engine only: `engine="auto"` picks it, `engine="rust"` and `save()` refuse them.
+- **Two exits in one bar.** With `when_in_position="reverse"` and `exit_on_close=` (or sleeves, where a delisting is a market-on-close exit), a bar can reverse at the open and close the new position at the close. The broker then has three more columns, a second exit slot: `exit2_price`, `exit2_reason`, `exit2_pnl`. A bar's first exit stays in `exit_price` / `exit_reason` / `trade_pnl`, so nothing changes for any other strategy; `bars` and `Step.values` always have the three columns (empty when there is no second exit). `trades` and `step.expected_fills` list a bar's fills in time order: the reversal, the entry, the market-on-close. These strategies run on both engines and save as IR 10, where the broker has 18 outputs ([design 0016](docs/design/0016-two-exits-per-bar.md)); every other strategy keeps 15 and its IR version.
 - **Checked like signals.** Lookahead in the rules is a compile error. A `stop` must be a price or `from_entry(ratio)`, and `entry` a ratio (+1, -1, 0). Error W0405 covers malformed orders.
 - **Ticked prices.** Give all four OHLC inputs the same `Price(tick=...)` to place orders on that grid. Floating levels are put on the grid at placement the way TradingView's broker does it: a level reached by a rise (a buy stop, a sell limit) rounds up, one reached by a fall (a buy limit, a sell stop) rounds down, so the order fills only where the unrounded one would have. A level a few ulps off the grid from float arithmetic snaps to it. `round_to_tick` and `retick(..., rounding="nearest")` still round to the nearest tick, ties up. Use `Costs(slippage_ticks=1)` and `half_spread_ticks=` for whole-tick costs, or specify equivalent on-grid price amounts. Fills and live intents report prices.
 - **Tested against the case study.** On synthetic data, the equity curves are bit for bit identical to the hand-written simulators for EWO and Momentum Sequence, and so are the trades.
@@ -742,7 +766,7 @@ Weir 0.4 is a working core, not a finished product. The priorities below come fr
 - [x] **Live panels from Python**, released in 0.3.0: `live(universe=...)` for signals and strategies, and the assembler that decides when a timestamp is complete (see [Live on many instruments](#live-on-many-instruments)).
 - [x] **Rust guarantees**, released in 0.3.0 ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)): no allocation and no panic on the tick path, tested with a counting allocator and fuzz targets (run weekly in CI), the `benches/tick.rs` benchmark, and a C header, [`weir.h`](engine-capi/include/weir.h), with a C smoke test in CI (see [Running a signal from Rust](#running-a-signal-from-rust)).
 - [x] **Snapshots of live state from Rust and C**, released in 0.4.0 ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)): `Stream::snapshot` / `Stream::restore`, the same for panel streams, and `weir_stream_snapshot` / `weir_stream_restore` in C; a restored stream continues bit for bit (see [Running a signal from Rust](#running-a-signal-from-rust)).
-- [x] **A portfolio broker, phase 1**, released in 0.4.0 ([design 0015](docs/design/0015-portfolio-broker.md)): `@portfolio` with target weights and shared cash, on the Python engine (see [Portfolios](#portfolios-target-weights-and-shared-cash)).
+- [x] **A portfolio broker, phases 1 and 2**, released in 0.4.0 ([design 0015](docs/design/0015-portfolio-broker.md)): `@portfolio` with target weights and shared cash, on both engines, Rust included (see [Portfolios](#portfolios-target-weights-and-shared-cash)).
 - [x] **Snapshots from Python**, released in 0.4.0 ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)): `live.save_state(path)` and `weir.load_state(signal, path)` for live signals, strategies and live panels, on both engines, in the same bytes as Rust's snapshots: state warmed up in Python restores in a Rust process, and the reverse (see [Restarting without replaying history](#restarting-without-replaying-history)).
 - [x] **On crates.io** as [`weir-signals`](https://crates.io/crates/weir-signals), from 0.4.0, released together with PyPI under the same version ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)).
 
@@ -750,14 +774,15 @@ Weir 0.4 is a working core, not a finished product. The priorities below come fr
 - [x] **Higher timeframes, phase 1** ([design 0018](docs/design/0018-timeframes.md)): `timeframe("1D", bar="15min")`, completed and `so_far` bars, indicators on the daily clock, for the 24/7 UTC calendar on the Python engine (see [Higher timeframes](#higher-timeframes)).
 - [x] **Higher timeframes, phase 2** ([design 0018](docs/design/0018-timeframes.md)): calendars: `"24/7"` in any time zone, `"FX"`, exchange calendars through `exchange_calendars` (`pip install weir-signals[calendars]`: NYSE holidays and half days, CME days labelled by the day they end), `Calendar` objects, and `"month"`, on the Python engine (see [Higher timeframes](#higher-timeframes)).
 - [x] **Two exits in one bar, phase 1** ([design 0016](docs/design/0016-two-exits-per-bar.md)): stop-and-reverse strategies with `exit_on_close=` and with sleeves (delistings), on the Python engine (see [Strategies](#strategies-orders-fills-and-costs)).
+- [x] **Two exits in one bar in Rust**, phase 2 ([design 0016](docs/design/0016-two-exits-per-bar.md)): the Rust engine runs them bit for bit with Python, from Python (`engine="auto"` picks Rust) and from saved files (IR 10, 18 broker outputs), with snapshots.
 - [x] **A delisting always closes the position** (LUC-64): with sleeves, a position open on an instrument's delisting bar is closed at its close even when the strategy's `exit_on_close` is NaN there (it used to stay open); the same for a portfolio's `Weights(delist=...)`. Programs saved before keep their meaning. **Upgrading a live strategy:** a sleeve strategy with `exit_on_close`, or a portfolio with `delist=`, recompiled from source has a new program fingerprint, so `weir.load_state` refuses a snapshot saved before the upgrade (`WrongProgramError`; Rust's `Stream::restore` refuses it the same way): restart it by replaying its history instead (`live.warmup(log)` for a strategy).
 - [x] **Overfitting statistics**, phase 1 of [design 0017](docs/design/0017-parameter-sweeps.md): `deflated_sharpe` (with the max-statistic p-value and the effective number of trials), `pbo`, `walk_forward`, `random_settings` and `ic_series` in `weir.research`, on a returns matrix from any search (see [Research](#research-is-the-best-setting-luck)).
 
 **Later**
 - [ ] **Higher timeframes'** later phases ([design 0018](docs/design/0018-timeframes.md)): the Rust engine and saved programs (calendars included), `fresh` for panels, and the validation in the TradingView study.
 - [ ] **Parameter sweeps** ([design 0017](docs/design/0017-parameter-sweeps.md), phases 2–6): `weir.sweep` runs thousands of settings across worker processes, with each row bit for bit its setting run alone, and the statistics above as methods.
-- [ ] The **portfolio broker's** later phases ([design 0015](docs/design/0015-portfolio-broker.md)): the Rust engine, lots and minimum orders, live portfolios.
-- [ ] **Two exits in one bar** in Rust and the IR, and the reversing case-study strategies on the panel ([design 0016](docs/design/0016-two-exits-per-bar.md), phases 2–3).
+- [ ] The **portfolio broker's** later phases ([design 0015](docs/design/0015-portfolio-broker.md)): lots and minimum orders, live portfolios.
+- [ ] The **reversing case-study strategies on the panel**: UT Bot and EWO/RSI as published, on case study 3's 709 coins ([design 0016](docs/design/0016-two-exits-per-bar.md), phase 3).
 - [ ] **JIT compilation** with Cranelift ([#1](https://github.com/Dodaflop1/weir/issues/1)): backtests are already ~1.5× pandas and live updates ~30 ns, so speed is the least-felt limitation.
 - [ ] An optional standalone `.weir` syntax for non-Python deployments.
 

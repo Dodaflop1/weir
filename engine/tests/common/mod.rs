@@ -2,8 +2,8 @@
 //! generator, random input values (NaN, ±inf, ±0, subnormals, extremes), the
 //! golden programs, and a generator of random valid programs covering every
 //! op family: element-wise ops, windows, scans, time windows, fixed point,
-//! the broker (plain and on a tick grid), strategies, `cs_*` ops and panel
-//! strategies (`cs_account`).
+//! the broker (plain and on a tick grid, with one exit slot or two), strategies,
+//! `cs_*` ops and panel strategies (`cs_account`).
 #![allow(dead_code)]
 
 use std::fs;
@@ -79,7 +79,7 @@ pub fn golden_files() -> Vec<(String, Vec<u8>)> {
 pub enum Kind {
     /// A signal: any ops but `cs_*`, with brokers among them now and then.
     Signal,
-    /// A strategy: a broker on OHLC inputs, its 15 outputs.
+    /// A strategy: a broker on OHLC inputs, its 15 or 18 outputs.
     Strategy,
     /// A panel signal: `cs_*` ops too.
     Panel,
@@ -106,6 +106,8 @@ struct Gen<'a> {
     n: usize,
     time_node: usize,
     panel: bool,
+    /// Whether a broker has two exit slots (design 0016): the program is IR 10.
+    two_exits: bool,
 }
 
 impl Gen<'_> {
@@ -165,7 +167,7 @@ impl Gen<'_> {
             74..=81 => self.scan(),
             82..=89 => {
                 let args: Vec<usize> = (0..11).map(|_| self.any()).collect();
-                self.broker(&args)
+                self.broker(&args).0
             }
             _ => self.cs(),
         }
@@ -227,14 +229,18 @@ impl Gen<'_> {
     }
 
     /// A broker over `args` (11 nodes), with random valid parameters, on a
-    /// tick grid now and then; then its 14 slots.
-    fn broker(&mut self, args: &[usize]) -> usize {
+    /// tick grid now and then; then its 14 slots, or 17 for a broker with two
+    /// exit slots ("reverse" with a market-on-close argument, design 0016).
+    /// Returns its first node and its output count.
+    fn broker(&mut self, args: &[usize]) -> (usize, usize) {
         let ticked = self.rng.below(4) == 0;
         let r = &mut *self.rng;
         let policy = r.below(2);
         let level = if ticked { 4 } else { 3 }; // modes 0..level
         let entry_type = if policy == 0 { r.below(level - 1) } else { 0 };
-        let moc = if policy == 0 { r.below(2) } else { 0 };
+        let moc = r.below(2);
+        let n_out = if policy == 1 && moc == 1 { 18 } else { 15 };
+        self.two_exits |= n_out == 18;
         let p: [f64; 15] = [
             policy as f64,
             r.below(4) as f64,
@@ -256,10 +262,10 @@ impl Gen<'_> {
         let p_s: Vec<String> = p.iter().map(|v| format!("{v:?}")).collect();
         let (np, tick) = if ticked { (17, " 1 100") } else { (15, "") };
         let first = self.push(format!("broker 11 {} {np} {}{tick}", args_s.join(" "), p_s.join(" ")));
-        for j in 1..15 {
+        for j in 1..n_out {
             self.push(format!("slot 1 {first} 1 {j}.0"));
         }
-        first
+        (first, n_out)
     }
 
     /// A portfolio on `open` (node 0) and `close` (node 3) with random
@@ -316,13 +322,13 @@ impl Gen<'_> {
 }
 
 /// A random valid program of `kind` (IR 7, IR 8 for a panel strategy, IR 9
-/// for a portfolio). Its inputs are numbered values, then a timestamp `t`; a
+/// for a portfolio, IR 10 with a broker that has two exit slots). Its inputs are numbered values, then a timestamp `t`; a
 /// strategy's and a portfolio's are `open`, `high`, `low`, `close`, then `t`.
 pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
     let strategy = matches!(kind, Kind::Strategy | Kind::PanelStrategy | Kind::Portfolio);
     let panel = matches!(kind, Kind::Panel | Kind::PanelStrategy | Kind::Portfolio);
     let n_values = if strategy { 4 } else { 1 + rng.below(3) };
-    let mut g = Gen { rng, lines: Vec::new(), n: 0, time_node: n_values, panel };
+    let mut g = Gen { rng, lines: Vec::new(), n: 0, time_node: n_values, panel, two_exits: false };
     for c in 0..=n_values {
         g.push(format!("input 0 1 {c}.0"));
     }
@@ -339,8 +345,8 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
         let exit = g.any();
         let mut args = vec![0, 1, 2, 3, entry, exit];
         args.extend((0..5).map(|_| g.any()));
-        let b = g.broker(&args);
-        let mut outs: Vec<usize> = (b..b + 15).collect();
+        let (b, n_out) = g.broker(&args);
+        let mut outs: Vec<usize> = (b..b + n_out).collect();
         if kind == Kind::PanelStrategy {
             let (e1, e2) = (g.nan_const(), g.nan_const());
             let sleeves = 1 + g.rng.below(6);
@@ -357,6 +363,7 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
         outs
     };
     let version = match kind {
+        _ if g.two_exits => 10,
         Kind::PanelStrategy => 8,
         Kind::Portfolio => 9,
         _ => 7,

@@ -9,10 +9,15 @@
 //! parser's checks, noted where it matters).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
 
+use crate::cs::{planted, Bug};
 use crate::kernels::{Overflow, TickScale, NAN, MAX_TICKS};
 use crate::snapshot::{Reader, SnapshotError, Writer};
 
-pub const N_OUT: usize = 15;
+/// The width of `Broker::out`: a broker with two exit slots (design 0016)
+/// writes all 18, every other broker the first 15 (`Broker::n_out`).
+pub const N_OUT: usize = 18;
+/// The outputs of a broker that can't exit twice in a bar.
+pub const N_OUT_ONE_EXIT: usize = 15;
 pub const N_ARGS: usize = 11;
 pub const N_PARAMS: usize = 15;
 
@@ -23,12 +28,21 @@ const EXIT: f64 = 3.0;
 const REVERSE: f64 = 4.0;
 const CLOSE: f64 = 5.0;
 
+/// The first IR version whose brokers may have two exit slots: the "reverse"
+/// policy with a market-on-close argument (design 0016, D7).
+pub(crate) const TWO_EXITS_VERSION: u32 = 10;
+
 #[derive(Clone, Debug)]
 pub struct Broker {
     /// Node indices of: open, high, low, close, entry, exit, stop, target,
     /// limit price, exit on close, break-even trigger.
     pub args: [usize; N_ARGS],
     pub out: [f64; N_OUT],
+    /// The "reverse" policy with a market-on-close argument: 18 outputs, a
+    /// second exit slot in `out[15..18]` (design 0016, D3).
+    two_exits: bool,
+    /// Exits filled in the current step (0, 1 or 2): picks the slot (§3.1).
+    exits: u8,
     // params (see engine_py.py)
     policy: f64,
     size_mode: f64,
@@ -168,8 +182,10 @@ impl Broker {
         let level_mode = if tick.is_some() { 3.0 } else { 2.0 };
         let entry_type = mode(p[12], level_mode - 1.0, "entry type")?;
         let moc = mode(p[14], 1.0, "market-on-close flag")?;
-        if policy != 0.0 && (entry_type != 0.0 || moc != 0.0) {
-            return Err("`broker`: limit entries and market-on-close need the 'ignore' policy".into());
+        if policy != 0.0 && entry_type != 0.0 {
+            // design 0016, §3.4: refused in every IR version
+            return Err("`broker`: a reversing limit entry is not supported: use the 'ignore' policy, \
+                        or a market entry".into());
         }
         if tick.is_some() && !(p[5].abs() <= MAX_TICKS as f64 && p[5].fract() == 0.0) {
             return Err("`broker`: costs must be whole ticks within ±2^53".into());
@@ -180,6 +196,8 @@ impl Broker {
         Ok(Broker {
             args,
             out: [NAN; N_OUT],
+            two_exits: policy == 1.0 && moc == 1.0,
+            exits: 0,
             policy,
             size_mode: mode(p[1], 3.0, "size mode")?,
             size_value: p[2],
@@ -205,6 +223,22 @@ impl Broker {
             target: NAN,
             pinned: false,
         })
+    }
+
+    /// Its output count: 18 with two exit slots, else 15 (design 0016, D3).
+    #[inline]
+    pub(crate) fn n_out(&self) -> usize {
+        if self.two_exits { N_OUT } else { N_OUT_ONE_EXIT }
+    }
+
+    /// Refuse a two-exit broker in a file older than IR 10: no engine before
+    /// design 0016 loaded one, so such a file can't have been written by Weir.
+    pub(crate) fn check_version(&self, version: u32) -> Result<(), String> {
+        if self.two_exits && version < TWO_EXITS_VERSION {
+            return Err(format!("`broker`: a reversing broker with a market-on-close argument (two exits per \
+                                bar) needs IR {TWO_EXITS_VERSION} or later (this file is IR {version})"));
+        }
+        Ok(())
     }
 
     #[inline]
@@ -310,16 +344,27 @@ impl Broker {
 
     fn close(&mut self, px: f64, reason: f64, overflow: &mut Overflow, row: usize) -> bool {
         let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
-        let px = self.fill_price(px, -side * self.adv, overflow, row);
+        let raw = px;
+        let px = self.fill_price(raw, -side * self.adv, overflow, row);
         if self.tick.is_some() && px.is_nan() {
             return false;
         }
         let gross = self.money_move(self.qty, px);
-        let pnl = gross - self.comm(self.qty, px);
+        let pnl = if planted(Bug::ReversalChargedNewEntry) && reason == REVERSE {
+            // the new entry's commission, as if it filled first
+            let new_px = self.fill_price(raw, self.pend * self.adv, overflow, row);
+            gross - self.comm(self.size(self.pend, new_px, NAN), new_px)
+        } else {
+            gross - self.comm(self.qty, px)
+        };
         self.cash += pnl;
-        self.out[5] = px;
-        self.out[6] = reason;
-        self.out[7] = pnl - self.entry_comm;
+        // the first empty slot (design 0016, §3.1); `exits` is 1 at most here
+        // on a 15-output broker (§1.1), so its slot 2 is never written
+        let slot = if self.exits == 0 || planted(Bug::SecondExitOverSlot1) { 5 } else { 15 };
+        self.out[slot] = px;
+        self.out[slot + 1] = reason;
+        self.out[slot + 2] = pnl - self.entry_comm;
+        self.exits += 1;
         self.qty = 0.0;
         self.avg = NAN;
         self.entry_comm = 0.0;
@@ -360,8 +405,9 @@ impl Broker {
         let [o, h, l, c, entry, exit, stop_in, target_in, limit_in, on_close, be_in] = *a;
         #[rustfmt::skip]
         let out = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target,
-                   NAN, self.pend_limit, 0.0];
+                   NAN, self.pend_limit, 0.0, NAN, 0.0, NAN];
         self.out = out;
+        self.exits = 0;
         if any_nan(&[o, h, l, c]) {
             self.out[9] = if self.pend_exit { 1.0 } else { 0.0 };
             return;
@@ -402,7 +448,7 @@ impl Broker {
 
         // 2. the close
         let moc = !on_close.is_nan() && on_close != 0.0;
-        if moc && self.qty != 0.0 {
+        if moc && self.qty != 0.0 && !(planted(Bug::CloseSkippedAfterReversal) && self.exits == 1) {
             self.close(c, CLOSE, overflow, row);
         }
         if self.qty != 0.0 && self.frozen == 0.0 {
@@ -582,14 +628,126 @@ mod tests {
     }
 
     #[test]
-    fn limit_and_market_on_close_need_the_ignore_policy() {
+    fn a_reversing_limit_entry_is_refused_and_reverse_with_market_on_close_has_two_slots() {
+        // design 0016: a reversing limit entry is refused in every IR version (§3.4) ...
         let mut p = [0.0, 0.0, 1.0, 1.0, 10_000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
         p[0] = 1.0;
-        assert!(Broker::new(&[0; N_ARGS], &p).is_err());
+        let e = Broker::new(&[0; N_ARGS], &p).unwrap_err();
+        assert!(e.contains("reversing limit entry"), "{e}");
+        // ... and "reverse" with a market-on-close argument has a second exit slot, from IR 10 (D3, D7)
         p[12] = 0.0;
         p[14] = 1.0;
-        assert!(Broker::new(&[0; N_ARGS], &p).is_err());
-        p[14] = 0.0;
-        assert!(Broker::new(&[0; N_ARGS], &p).is_ok());
+        let b = Broker::new(&[0; N_ARGS], &p).unwrap();
+        assert_eq!(b.n_out(), 18);
+        assert!(b.check_version(TWO_EXITS_VERSION).is_ok());
+        let e = b.check_version(TWO_EXITS_VERSION - 1).unwrap_err();
+        assert!(e.contains("needs IR 10 or later (this file is IR 9)"), "{e}");
+        for (policy, moc) in [(1.0, 0.0), (0.0, 1.0), (0.0, 0.0)] {
+            p[0] = policy;
+            p[14] = moc;
+            let b = Broker::new(&[0; N_ARGS], &p).unwrap();
+            assert_eq!(b.n_out(), N_OUT_ONE_EXIT);
+            assert!(b.check_version(1).is_ok());
+        }
+    }
+
+    /// `tests/test_two_exits.py`'s hand case: units(3), commission 0.07% +
+    /// 0.013 per unit + 0.7 per order, slippage 0.03, the "reverse" policy and
+    /// a market-on-close argument.
+    fn flip_on_close() -> Broker {
+        let p = [1.0, 0.0, 3.0, 1.0, 10_000.0, 0.03, 0.07 / 100.0, 0.013, 0.7, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        Broker::new(&[0; N_ARGS], &p).unwrap()
+    }
+
+    #[test]
+    fn a_reversal_then_a_market_on_close_fills_both_slots() {
+        // (open, high, low, close, entry, on_close): long at bar 1's open, reversed at bar 2's open and the
+        // short closed at bar 2's close
+        let rows = [[100.1, 100.9, 99.7, 100.3, 1.0, 0.0], [100.37, 101.9, 100.2, 101.71, -1.0, 0.0],
+                    [101.21, 101.5, 98.6, 98.83, 0.0, 1.0], [99.0, 99.5, 98.5, 99.2, 0.0, 0.0]];
+        let mut b = flip_on_close();
+        let mut outs = Vec::new();
+        for [o, h, l, c, entry, moc] in rows {
+            b.step(&[o, h, l, c, entry, 0.0, NAN, NAN, NAN, moc, NAN]);
+            outs.push(b.out);
+        }
+        // design 0016, §3.1's arithmetic, written out
+        let (a, q, cap) = (0.03, 3.0, 10_000.0);
+        let comm = |px: f64| ((q * 1.0) * px) * (0.07 / 100.0) + q * 0.013 + 0.7;
+        let e1 = rows[1][0] + a;
+        let cash1 = cap - comm(e1);
+        let x1 = rows[2][0] - a;
+        let pnl1 = (q * 1.0) * (x1 - e1) - comm(x1);
+        let e2 = rows[2][0] - a;
+        let x2 = rows[2][3] + a;
+        let pnl2 = (-q * 1.0) * (x2 - e2) - comm(x2);
+        let cash2 = ((cash1 + pnl1) - comm(e2)) + pnl2;
+        assert_eq!(outs[1][2], cash1);
+        let o = outs[2];
+        assert_eq!((o[5], o[6], o[7]), (x1, REVERSE, pnl1 - comm(e1)));
+        assert_eq!((o[4], o[12]), (e2, -3.0));
+        assert_eq!((o[15], o[16], o[17]), (x2, CLOSE, pnl2 - comm(e2)));
+        assert_eq!((o[0], o[2], o[3]), (0.0, cash2, cash2));
+        for (t, o) in outs.iter().enumerate().filter(|(t, _)| *t != 2) {
+            assert!(o[15].is_nan() && o[16] == 0.0 && o[17].is_nan(), "bar {t}: {o:?}");
+        }
+    }
+
+    // ---------------------------------------------------------- planted bugs (design 0016, §6)
+
+    /// `tests/golden/v10_reverse_on_close`: Python's bits through both schedules.
+    fn single_golden_mismatch() -> Option<String> {
+        let dir = crate::panel_tests::golden_dir();
+        let program = crate::Program::load(dir.join("v10_reverse_on_close.weir-ir")).unwrap();
+        let text = std::fs::read_to_string(dir.join("v10_reverse_on_close.golden")).unwrap();
+        let hex = |s: &str| f64::from_bits(u64::from_str_radix(s, 16).unwrap());
+        let (mut cols, mut want): (Vec<Vec<f64>>, Vec<Vec<f64>>) = (vec![Vec::new(); 6], Vec::new());
+        for line in text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+            let (ins, outs) = line.split_once("->").unwrap();
+            for (c, v) in cols.iter_mut().zip(ins.split_whitespace()) {
+                c.push(hex(v));
+            }
+            want.push(outs.split_whitespace().map(hex).collect());
+        }
+        let (t, k) = (want.len(), program.outputs().len());
+        let refs: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
+        let mut batch = vec![0.0; t * k];
+        program.backtest(&refs, &mut batch).unwrap();
+        let mut stream = program.stream();
+        let mut live = vec![0.0; k];
+        for (r, row) in want.iter().enumerate() {
+            let ins: Vec<f64> = cols.iter().map(|c| c[r]).collect();
+            stream.update_into(&ins, &mut live).unwrap();
+            for (j, &w) in row.iter().enumerate() {
+                let got = [batch[j * t + r], live[j]];
+                if !got.iter().all(|&g| crate::panel_tests::same(g, w)) {
+                    return Some(format!("v10_reverse_on_close: output {j} at row {r}: {got:?} != {w}"));
+                }
+            }
+        }
+        None
+    }
+
+    /// Both two-exit goldens: one instrument, and the panel among the panel goldens.
+    fn two_exit_goldens_mismatch() -> Option<String> {
+        single_golden_mismatch().or_else(crate::panel_tests::check_goldens)
+    }
+
+    #[test]
+    fn planted_second_exit_over_slot_1_is_caught() {
+        crate::panel_tests::assert_caught(Bug::SecondExitOverSlot1, two_exit_goldens_mismatch);
+        crate::panel_tests::assert_caught(Bug::SecondExitOverSlot1, single_golden_mismatch);
+    }
+
+    #[test]
+    fn planted_close_skipped_after_a_reversal_is_caught() {
+        crate::panel_tests::assert_caught(Bug::CloseSkippedAfterReversal, single_golden_mismatch);
+        crate::panel_tests::assert_caught(Bug::CloseSkippedAfterReversal, crate::panel_tests::check_goldens);
+    }
+
+    #[test]
+    fn planted_reversal_charged_the_new_entrys_commission_is_caught() {
+        crate::panel_tests::assert_caught(Bug::ReversalChargedNewEntry, single_golden_mismatch);
+        crate::panel_tests::assert_caught(Bug::ReversalChargedNewEntry, crate::panel_tests::check_goldens);
     }
 }

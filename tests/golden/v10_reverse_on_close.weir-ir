@@ -1,0 +1,69 @@
+# IR 10, saved: a reversing strategy with a market-on-close argument, whose broker has two exit
+# slots (design 0016): 18 outputs. Prices on a quarter-tick grid.
+weir-ir 10
+writer weir-signals 0.4.0
+signal v10_reverse_on_close
+input 0 open Price tick=1/4
+input 1 high Price tick=1/4
+input 2 low Price tick=1/4
+input 3 close Price tick=1/4
+input 4 sig Ratio
+input 5 flag Bool
+output 0 position Volume
+output 1 avg_price Price
+output 2 cash Notional
+output 3 equity Notional
+output 4 entry_price Price
+output 5 exit_price Price
+output 6 exit_reason Ratio
+output 7 trade_pnl Notional
+output 8 next_entry Ratio
+output 9 next_exit Bool
+output 10 stop Price
+output 11 target Price
+output 12 entry_qty Volume
+output 13 entry_limit Price
+output 14 on_close Bool
+output 15 exit2_price Price
+output 16 exit2_reason Ratio
+output 17 exit2_pnl Notional
+inputs 6
+nodes 37
+input 0 1 0.0
+input 0 1 1.0
+input 0 1 2.0
+input 0 1 3.0
+input 0 1 4.0
+const 0 1 0.0
+const 0 1 -0.03
+const 0 1 0.05
+const 0 1 nan
+input 0 1 5.0
+lag 1 9 1 1.0
+const 0 1 nan
+broker 11 0 1 2 3 4 5 6 7 8 10 11 17 1.0 1.0 1000.0 1.0 10000.0 1.0 0.0007000000000000001 0.013 0.7 2.0 2.0 0.0 0.0 0.0 1.0 1 4
+slot 1 12 1 1.0
+slot 1 12 1 2.0
+slot 1 12 1 3.0
+slot 1 12 1 4.0
+slot 1 12 1 5.0
+slot 1 12 1 6.0
+slot 1 12 1 7.0
+slot 1 12 1 8.0
+slot 1 12 1 9.0
+slot 1 12 1 10.0
+slot 1 12 1 11.0
+slot 1 12 1 12.0
+slot 1 12 1 13.0
+slot 1 12 1 14.0
+slot 1 12 1 15.0
+slot 1 12 1 16.0
+slot 1 12 1 17.0
+t2p 1 13 2 1 4
+t2p 1 16 2 1 4
+t2p 1 17 2 1 4
+t2p 1 22 2 1 4
+t2p 1 23 2 1 4
+t2p 1 25 2 1 4
+t2p 1 27 2 1 4
+outputs 18 12 30 14 15 31 32 18 19 20 21 33 34 24 35 26 36 28 29

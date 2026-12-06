@@ -4,7 +4,9 @@
 #
 # Publishing runs only on a version tag (v1.2.3), only once the repository
 # variable CRATES_PUBLISH is "true", and only after a reviewer approves the
-# `crates-io` environment. It uses the repository secret CARGO_REGISTRY_TOKEN.
+# `crates-io` environment. It authenticates by trusted publishing (crates.io
+# swaps the job's GitHub OIDC token for a short-lived publish token), so no
+# crates.io token is stored in the repository.
 # See "Releasing" in CONTRIBUTING.md. weir-capi is never published
 # (`publish = false` in engine-capi/Cargo.toml).
 name: crates
@@ -86,6 +88,9 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') && vars.CRATES_PUBLISH == 'true'
     runs-on: ubuntu-latest
     environment: crates-io
+    permissions:
+      contents: read
+      id-token: write   # trusted publishing: no crates.io token is stored anywhere
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -95,7 +100,10 @@ jobs:
           rs=$(python3 -c "import tomllib; print(tomllib.load(open('engine/Cargo.toml','rb'))['package']['version'])")
           echo "tag=$tag engine/Cargo.toml=$rs"
           [ "$tag" = "$rs" ]
+      - name: Get a short-lived crates.io token (trusted publishing)
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
       - name: Publish weir-signals
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: cargo publish --locked -p weir-signals

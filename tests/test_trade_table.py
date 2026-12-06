@@ -182,21 +182,21 @@ class TradeTable(unittest.TestCase):
                           [2, 3, 1, 103.0, "reverse", 1.0], [3, 3, -1, 102.5, "close", 0.5]])
 
     def test_panel_trades_of_reversing_strategies(self):
-        """Design 0016: reversing panel strategies (two exit slots, the Python engine until phase 2)."""
-        from test_two_exits import panel_data, reversing_strategy
+        """Design 0016: reversing panel strategies (two exit slots), on each engine."""
+        from test_two_exits import engines, panel_data, reversing_strategy
 
         from test_panel_strategies import quiet
 
         seconds = 0
-        for seed in range(12):
+        for seed, engine in [(seed, engine) for seed in range(12) for engine in engines()]:
             df = panel_data(seed)
             n = df.index.get_level_values(1).nunique()
             if not n:
                 continue
             s = reversing_strategy(seed, sleeves=n, capital=25_000.0 * n)
-            res = quiet(s.backtest, df)
+            res = quiet(s.backtest, df, engine=engine)
             for name in res.instruments:
-                with self.subTest(seed=seed, instrument=name):
+                with self.subTest(seed=seed, engine=engine, instrument=name):
                     one = quiet(res.instrument, name)
                     want, want_open = reference_trades_from_bars(one.bars)
                     pd.testing.assert_frame_equal(one.trades, want, check_exact=True)

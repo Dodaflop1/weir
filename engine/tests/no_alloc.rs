@@ -417,14 +417,17 @@ fn each_kind_is_covered() {
     // the generator reaches every op family the tick path has
     let mut rng = Rng::new(6);
     let mut seen = std::collections::BTreeSet::new();
+    let mut two_exits = 0;
     for i in 0..160 {
         let text = random_program(&mut rng, KINDS[i % KINDS.len()]);
+        two_exits += usize::from(text.starts_with("weir-ir 10\n")); // brokers with two exit slots (design 0016)
         for line in text.lines() {
             if let Some(op) = line.split_whitespace().next() {
                 seen.insert(op.to_string());
             }
         }
     }
+    assert!(two_exits >= 10, "only {two_exits} generated programs have a broker with two exit slots");
     for op in ["scan", "trsum", "trstd", "trmax", "tema", "broker", "cs_rank", "cs_account", "portfolio", "irsum", "p2t", "lag",
                "rstd", "rmin"] {
         assert!(seen.contains(op), "no generated program uses `{op}`");

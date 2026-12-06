@@ -101,14 +101,13 @@ def ohlc_panel(seed: int, n: int | None = None, T: int | None = None) -> pd.Data
 
 
 def with_sleeves(s: Strategy, sleeves: int, capital=None) -> Strategy | None:
-    """The same rules as a panel strategy; None if it reverses. A reversing panel strategy has two exit
-    slots (design 0016), which only the Python engine runs until phase 2; tests/test_two_exits.py covers them."""
+    """The same rules as a panel strategy, or None if they can't have sleeves. A reversing one has two exit
+    slots (design 0016); tests/test_two_exits.py checks those on a corpus biased towards two-exit bars."""
     try:
-        out = Strategy(s.fn, f"{s.name}_x{sleeves}", size=s.size, costs=s.costs,
-                       capital=s.capital if capital is None else capital, sleeves=sleeves)
+        return Strategy(s.fn, f"{s.name}_x{sleeves}", size=s.size, costs=s.costs,
+                        capital=s.capital if capital is None else capital, sleeves=sleeves)
     except WeirError:
         return None
-    return None if out.ir.two_exits else out
 
 
 def panel_case(seed: int):
@@ -540,8 +539,8 @@ class Errors(unittest.TestCase):
             quiet(momentum.backtest, df)
 
     def test_reverse_has_two_exit_slots(self):
-        """Design 0016: a reversing panel strategy has a second exit slot, and runs on the Python engine
-        until phase 2 (tests/test_two_exits.py checks it)."""
+        """Design 0016: a reversing panel strategy has a second exit slot, on both engines
+        (tests/test_two_exits.py checks it)."""
         def rules(open: Price, high: Price, low: Price, close: Price) -> Orders:
             return Orders(entry=where(close > lag(close, 1), 1.0, -1.0), when_in_position="reverse")
         s = Strategy(rules, "rev", sleeves=2)
