@@ -458,6 +458,21 @@ crypto study's parity test; the default, `fills="tradingview"`, decides at the
 close and fills at the next open. Live portfolios refuse it."""
 
 
+EXPLANATIONS["W0908"] = """Runtime warning: a random-entry control on a setting selected from a sweep.
+
+`weir.research.random_entry_control(strategy, ...)` ranks one strategy's
+Sharpe ratio among single random-entry runs. A strategy taken from a sweep
+(`sw.program(i)`) was chosen among the sweep's N settings, usually because it
+did best, so its rank against single random runs is biased upward: the
+comparison sets a maximum against single draws (design 0017, D12). Use
+`sw.random_entry_control(runs=100, sample=200)`, which ranks the best of a
+seeded sample of settings against the best of the same settings' random-entry
+runs, so both sides are a maximum over the same settings. The published
+(`reference=`) setting was fixed before the sweep, so `sw.program(reference)`
+doesn't warn. A program built again by calling the factory isn't known to come
+from a sweep and doesn't warn either."""
+
+
 EXPLANATIONS["W0909"] = """Runtime warning: base bars straddle a timeframe's bucket boundary.
 
 A timeframe (design 0018) puts each base row in the bucket containing its

@@ -151,46 +151,74 @@ def random_entry_control(strategy, data=None, *, runs: int = 300, seed: int = 0,
     exits, costs and market drift. Random signals that arrive while in a
     position follow the strategy's ``when_in_position`` policy, as real ones do.
     ``start`` skips a warm-up period when placing random entries.
+
+    A strategy taken from a sweep (``SweepResult.program(i)``) warns W0908:
+    it was selected among the sweep's settings, so its percentile against
+    single random runs is biased upward. ``SweepResult.random_entry_control``
+    compares the best setting with the best of random runs (design 0017, D12).
     """
+    among = getattr(strategy, "_selected_among", None)
+    if among is not None:
+        _warn_selected(among)
     res = strategy.backtest(data, engine=engine, **cols)
-    if hasattr(res, "instruments"):  # a panel (design 0004, phase 5)
-        return _random_entry_control_panel(strategy, res, data, cols, runs=runs, seed=seed, start=start,
-                                           periods=periods, freq=freq, engine=engine)
-    bars = res.bars
-    filled = np.flatnonzero(~np.isnan(bars["entry_price"].to_numpy()))
-    sides = np.sign(bars["position"].to_numpy()[filled])
-    T = len(bars)
-    if len(filled) == 0 or T - 1 - start < len(filled):
-        raise ValueError(f"need at least one entry and room for {len(filled)} random ones")
+    plan, total = _entry_plan(res, start)
     probe = strategy.with_entries()
     rng = np.random.default_rng(seed)
     sharpes = np.empty(runs)
     for k in range(runs):
-        entry = np.zeros(T)
-        entry[rng.choice(np.arange(start, T - 1), size=len(filled), replace=False)] = rng.permutation(sides)
-        r = probe.backtest(data, engine=engine, **{**cols, probe.ENTRY_INPUT: entry})
+        column = _entry_column(plan, rng, res, data, cols)
+        r = probe.backtest(data, engine=engine, **{**cols, probe.ENTRY_INPUT: column})
         sharpes[k] = r.stats(periods=periods, freq=freq)["sharpe"]
     own = res.stats(periods=periods, freq=freq)["sharpe"]
+    return {"sharpe": own, "runs": sharpes, "entries": total, **_ranked(own, sharpes)}
+
+
+def _warn_selected(among) -> None:
+    """W0908, pointed at the user's call (the first frame outside the package)."""
+    import os
+    import sys
+    import warnings
+
+    from .diagnostics import WeirWarning
+
+    n, row = among
+    pkg, level, f = os.path.dirname(os.path.abspath(__file__)) + os.sep, 1, sys._getframe(0)
+    while f is not None and os.path.abspath(f.f_code.co_filename).startswith(pkg):
+        f, level = f.f_back, level + 1
+    warnings.warn(f"W0908: this setting (row {row} of a sweep) was selected among {n}; its percentile is biased "
+                  "upward. Compare the best with the best: SweepResult.random_entry_control(runs=, sample=)",
+                  WeirWarning, stacklevel=level)
+
+
+def _ranked(own, sharpes) -> dict:
+    """``own``'s percentile among the runs (NaN runs dropped), with their median and 5th/95th percentiles."""
     ok = sharpes[~np.isnan(sharpes)]
-    return {"sharpe": own, "runs": sharpes, "entries": len(filled),
-            "percentile": float((ok < own).mean() * 100) if len(ok) else float("nan"),
+    return {"percentile": float((ok < own).mean() * 100) if len(ok) else float("nan"),
             "median": float(np.median(ok)) if len(ok) else float("nan"),
             "p5": float(np.percentile(ok, 5)) if len(ok) else float("nan"),
             "p95": float(np.percentile(ok, 95)) if len(ok) else float("nan")}
 
 
-def _random_entry_control_panel(strategy, res, data, cols, *, runs, seed, start, periods, freq, engine) -> dict:
-    """``random_entry_control`` on a panel: each instrument gets as many
-    random entries as it really had, with the same sides, at random bars of
-    its own (after its first ``start`` bars, never its last); the account's
-    Sharpe is compared."""
-    import pandas as pd
+def _entry_plan(res, start: int) -> tuple[list, int]:
+    """Where a strategy's random entries may go, from its real backtest: a
+    list of (rows that may take an entry, the real entries' sides), one per
+    instrument that had entries, and the number of entries.
 
-    from . import panel
-
+    One instrument: the bars from ``start`` to the last but one. A panel
+    (design 0004, phase 5): each instrument's own rows in time order, after
+    its first ``start``, never its last. Raises if there is no entry, or no
+    room for them."""
+    if not hasattr(res, "instruments"):
+        bars = res.bars
+        filled = np.flatnonzero(~np.isnan(bars["entry_price"].to_numpy()))
+        sides = np.sign(bars["position"].to_numpy()[filled])
+        T = len(bars)
+        if len(filled) == 0 or T - 1 - start < len(filled):
+            raise ValueError(f"need at least one entry and room for {len(filled)} random ones")
+        return [(np.arange(start, T - 1), sides)], len(filled)
     pos = res.bars["position"].to_numpy()
     filled = ~np.isnan(res.bars["entry_price"].to_numpy())
-    plan = []  # (rows of the instrument in time order that may take an entry, sides)
+    plan = []
     total = 0
     for name in res.instruments:
         rows = res._rows[name]
@@ -204,26 +232,28 @@ def _random_entry_control_panel(strategy, res, data, cols, *, runs, seed, start,
         total += len(own)
     if total == 0:
         raise ValueError("need at least one entry")
-    probe = strategy.with_entries()
-    kind = panel.kind(data, cols)
-    rng = np.random.default_rng(seed)
-    sharpes = np.empty(runs)
-    for k in range(runs):
-        entry = np.zeros(len(res.bars))
-        for room, sides in plan:
-            entry[rng.choice(room, size=len(sides), replace=False)] = rng.permutation(sides)
-        column = pd.Series(entry, index=res.bars.index)
-        if kind == panel.WIDE:
-            column = column.unstack(level=1).sort_index()
-        r = probe.backtest(data, engine=engine, **{**cols, probe.ENTRY_INPUT: column})
-        sharpes[k] = r.stats(periods=periods, freq=freq)["sharpe"]
-    own = res.stats(periods=periods, freq=freq)["sharpe"]
-    ok = sharpes[~np.isnan(sharpes)]
-    return {"sharpe": own, "runs": sharpes, "entries": total,
-            "percentile": float((ok < own).mean() * 100) if len(ok) else float("nan"),
-            "median": float(np.median(ok)) if len(ok) else float("nan"),
-            "p5": float(np.percentile(ok, 5)) if len(ok) else float("nan"),
-            "p95": float(np.percentile(ok, 95)) if len(ok) else float("nan")}
+    return plan, total
+
+
+def _entry_column(plan, rng, res, data, cols):
+    """One run's random entries, drawn from ``rng`` in the plan's order (for
+    each instrument: the sides' order, then the rows, since Python evaluates
+    an assignment's right side before its subscript), as the ``_entry``
+    column ``with_entries()`` reads: an array for one instrument, a long
+    Series or a wide frame for a panel, matching the data."""
+    entry = np.zeros(len(res.bars))
+    for room, sides in plan:
+        entry[rng.choice(room, size=len(sides), replace=False)] = rng.permutation(sides)
+    if not hasattr(res, "instruments"):
+        return entry
+    import pandas as pd
+
+    from . import panel
+
+    column = pd.Series(entry, index=res.bars.index)
+    if panel.kind(data, cols) == panel.WIDE:
+        column = column.unstack(level=1).sort_index()
+    return column
 
 
 # Overfitting statistics on a returns matrix (design 0017, phase 1).

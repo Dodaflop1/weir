@@ -760,6 +760,22 @@ sw.report(train="365D", test="90D")   # N, distinct programs and trials, N_eff, 
 - **Speed** (4 vCPUs, 4 workers; [bench/results.md](bench/results.md#parameter-sweeps-design-0017-phase-2)): 2,000 settings of UT Bot on 4 years of 15-minute bars in 12 s, with a parent process peaking at 193 MB; 5,000 settings on a 200-instrument, 10-year daily panel with sleeves in 4.3 minutes (359 MB), and 20,000 in 17 minutes (1.0 GB, 0.4 GB of it the returns).
 - `settings=` also takes a list of dicts or a DataFrame; `make` may return `(program, columns)` for a setting with columns computed in Python; a signal needs `score=` (e.g. `ic_series(fwd)`). Settings whose factory or program fails get an `error` instead of statistics (`errors="raise"` stops). See [design 0017 §13](docs/design/0017-parameter-sweeps.md#13-phase-2-as-built).
 
+### Walk-forward and the random-entry control on a sweep
+
+```python
+wf = sw.walk_forward(train="365D", test="90D")   # switching costs from the picks' holdings
+wf["switch_cost_model"]                          # "holdings"; "given" with switch_cost=0.001, "none" with None
+wf["windows"]                                    # per window: pick, Sharpe, switch_cost, switch_traded, switch_orders
+c = sw.random_entry_control(runs=100, sample=200, seed=0)   # the best vs the best of random entries
+c["percentile"], c["median"], c["p5"], c["p95"], c["backtests"]
+```
+
+- **Switching costs from holdings.** When walk-forward changes its pick, the account trades from the old setting's holdings to the new one's at the boundary close, and pays the strategy's own `Costs` on that trade (commission at the fill price, slippage and half spread). The new setting's holdings are scaled to the account's equity, and a position that changes sign counts as two orders. Each pick is rerun once to read its holdings. A number or a function for `switch_cost=` is used as given, and `None` charges nothing. A signal holds nothing, so its sweep charges nothing by default.
+- **No lookahead.** A pick reads the training periods only, and its cost reads the holdings at the boundary close. Changing or truncating the data after a boundary leaves every earlier return and cost unchanged, bit for bit; the tests check this on single instruments and panels.
+- **Best vs best.** `random_entry_control` on one strategy compares a single setting with single random runs, so on a setting picked from a sweep its percentile is biased upward. `sw.random_entry_control` draws a seeded sample of the distinct settings. In each run every sampled setting gets as many random entries as it really had, with the same sides, and the run keeps the best Sharpe ratio. The real best of the same sample is ranked against those maxima. It costs `runs` backtests per sampled setting (`sample=None` takes every setting), and its result doesn't depend on the number of workers. Portfolios and signals have no entries to replace and are refused.
+- **W0908.** `weir.research.random_entry_control` on `sw.program(i)` warns that the setting was selected among N. The `reference=` setting doesn't warn.
+- `sw.report(train=, test=)` uses the holdings costs; `control_runs=` adds the control. See [design 0017 §14](docs/design/0017-parameter-sweeps.md#14-phase-3-as-built).
+
 ## Running a signal from Rust
 
 A production system written in Rust (or C, C++ or Java through the C ABI) can run a signal with no Python in the process. Compile and check it in Python, then save it:
@@ -841,10 +857,11 @@ Weir 0.4 is a working core, not a finished product. The priorities below come fr
 - [x] **Live portfolios**, phase 4 of [design 0015](docs/design/0015-portfolio-broker.md): `@portfolio(...).live(universe=...)` with intents, expected fills and delisting closes per step, the assembler, and snapshots on both engines (see [Live portfolios](#live-portfolios)).
 - [x] **Overfitting statistics**, phase 1 of [design 0017](docs/design/0017-parameter-sweeps.md): `deflated_sharpe` (with the max-statistic p-value and the effective number of trials), `pbo`, `walk_forward`, `random_settings` and `ic_series` in `weir.research`, on a returns matrix from any search (see [Research](#research-is-the-best-setting-luck)).
 - [x] **Parameter sweeps**, phase 2 of [design 0017](docs/design/0017-parameter-sweeps.md): `weir.sweep` runs thousands of settings across worker processes (fork or spawn, so Windows too), each row bit for bit its setting run alone, with the statistics above as methods and `report()` (see [Running the search](#running-the-search-weirsweep)).
+- [x] **Sweeps composed with the controls**, phase 3 of [design 0017](docs/design/0017-parameter-sweeps.md): walk-forward switching costs from the picks' holdings, the best-vs-best random-entry control, and W0908 (see [Walk-forward and the random-entry control on a sweep](#walk-forward-and-the-random-entry-control-on-a-sweep)).
 
 **Later**
 - [ ] **Higher timeframes'** later phases ([design 0018](docs/design/0018-timeframes.md)): `fresh` for panels, and the validation in the TradingView study.
-- [ ] **Parameter sweeps'** later phases ([design 0017](docs/design/0017-parameter-sweeps.md), phases 3–6): walk-forward switching costs from the settings' holdings and the best-vs-best random-entry control, the TradingView case-study rerun, and intraday panel sweeps (phase 5, now that panels are sparse).
+- [ ] **Parameter sweeps'** later phases ([design 0017](docs/design/0017-parameter-sweeps.md), phases 4–6): the TradingView case-study rerun, and intraday panel sweeps (phase 5, now that panels are sparse).
 - [x] The **portfolio broker's** lots and minimum orders, phase 3 of [design 0015](docs/design/0015-portfolio-broker.md): `Weights(lot=...)` rounds targets toward zero to whole lots, `min_notional=` keeps back small orders, and open and close may be on a tick grid (IR 11), on both engines and live (see [Portfolios](#portfolios-target-weights-and-shared-cash)).
 - [ ] **JIT compilation** with Cranelift ([#1](https://github.com/Dodaflop1/weir/issues/1)): backtests are already ~1.5× pandas and live updates ~30 ns, so speed is the least-felt limitation.
 - [ ] An optional standalone `.weir` syntax for non-Python deployments.

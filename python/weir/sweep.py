@@ -858,15 +858,7 @@ class _Dispatcher:
             raise RuntimeError(f"a sweep was started while a worker process was importing the main script. "
                                f"{_MAIN_GUARD}")
         if self.method != "fork":
-            for what, obj in (("make", ctx.make), ("score", ctx.score), ("data", ctx.data), ("columns", ctx.cols)):
-                try:
-                    pickle.dumps(obj)
-                except Exception as e:  # noqa: BLE001
-                    raise TypeError(f"with start_method={self.method!r} (the default on {sys.platform}), `{what}` "
-                                    f"is sent to the worker processes, so it must be picklable, and a function "
-                                    f"importable: defined at the top level of a module, not inside another "
-                                    f"function or a notebook cell. Or run workers=\"threads:n\" or workers=1 "
-                                    f"({type(e).__name__}: {e})") from None
+            _check_picklable(ctx, self.method)
         self.capture = True
         if self.method == "fork":  # inherited, never pickled
             return ProcessPoolExecutor(self.n, mp_context=mp.get_context(self.method), initializer=_init_worker,
@@ -980,6 +972,263 @@ class _Assembly:
         self.curves[row] = curve
 
 
+# ----------------------------------------------------------------------------- phase 3: holdings
+def _cost_spec(prog) -> dict:
+    """The numbers a switch's cost reads, from the compiled program's own
+    broker (or portfolio) node: the point value, the adverse move per unit
+    (slippage + half spread, as a price), and the commission's rate, per unit
+    and per order (0014). Exactly what the engine charges a fill with."""
+    if isinstance(prog, Portfolio):
+        node = next(n for n in prog.ir.nodes if n.op == "portfolio")
+        p = node.params
+        pv, adv, rate, unit, order, tick = 1.0, p[2], p[3], p[4], p[5], p[13:15]
+    else:
+        node = next(n for n in prog.ir.nodes if n.op == "broker")
+        p = node.params
+        pv, adv, rate, unit, order, tick = p[3], p[5], p[6], p[7], p[8], p[15:17]
+    scale = (tick[0] / tick[1]) if tick else None
+    return {"pv": float(pv), "adv": float(adv) * scale if scale else float(adv), "rate": float(rate),
+            "unit": float(unit), "order": float(order), "tick": scale}
+
+
+class _Holdings:
+    """One setting's holdings over its whole run, rerun alone from its raw
+    outputs (§4.5: "the holdings come from rerunning the selected settings"):
+    per engine row, the units held after the row's close and the close itself;
+    per timestamp, the account's equity and its period's label on the returns'
+    grid. ``at(label)`` reads them at the close of the last bar before the
+    period ``label`` starts: the boundary close a switch trades at."""
+
+    def __init__(self, sw, row):
+        import pandas as pd
+
+        prog, extra = sw._built(row)
+        self.spec = _cost_spec(prog)
+        layout = prog._prepare(sw._data, {**sw._cols, **extra})
+        with warnings.catch_warnings():  # the sweep already showed this setting's warnings
+            warnings.simplefilter("ignore", WeirWarning)
+            out = prog._run(layout, _engine(sw._engine, prog.ir))
+        names = list(prog.output_names)
+        pos = {n: j for j, n in enumerate(names)}
+        is_pf = isinstance(prog, Portfolio)
+        units, eq = ("units", "equity") if is_pf else ("position", "account_equity" if layout.kind else "equity")
+        if layout.kind is None:
+            T = out.shape[1]
+            times = _single_index(layout, T)
+            self.lane = np.zeros(T, dtype=np.int64)
+            self.t = np.arange(T, dtype=np.int64)
+            equity = out[pos[eq]]
+        else:
+            first, times, _ = _panel_frame(layout)
+            self.lane, self.t = np.asarray(layout.g.lane, dtype=np.int64), np.asarray(layout.g.t, dtype=np.int64)
+            equity = out[pos[eq]][first]
+        self.lanes = int(self.lane.max()) + 1 if len(self.lane) else 0
+        self.units = np.asarray(out[pos[units]], dtype=np.float64)
+        # the price per row, with its own rows: the outputs are in the long table's order (g.t, g.lane), the
+        # input columns in the engine's (layout.engine's t and lane, timestamp-major)
+        self.price_lane, self.price_t = self.lane, self.t
+        if is_pf:  # the mark: the last close, as a price (the program converts tick counts at its outputs)
+            self.price = np.asarray(out[pos["mark"]], dtype=np.float64)
+        else:  # the close the broker read, as a price
+            j = [n for n, _ in prog.inputs].index("close")
+            close = np.asarray(layout.arrays[j], dtype=np.float64)
+            self.price = close * self.spec["tick"] if self.spec["tick"] else close
+            if layout.kind is not None:
+                t_e, lane_e, _ = layout.engine
+                self.price_t, self.price_lane = np.asarray(t_e, dtype=np.int64), np.asarray(lane_e, dtype=np.int64)
+        e = pd.Series(np.asarray(equity, dtype=np.float64), index=times)
+        self.equity = e.to_numpy()
+        self.labels = period_returns(e, sw.freq).index[_period_map(times, sw.freq)]  # each timestamp's period
+
+    def at(self, label):
+        """(equity, units per lane, price per lane) at the boundary close before
+        period ``label``: the last timestamp of an earlier period; for each
+        instrument its last row up to then (its last finite close). Units are
+        zero and the equity NaN before the first timestamp."""
+        b = int(self.labels.searchsorted(label, side="left")) - 1  # the periods' labels are in time order
+        u = np.zeros(self.lanes)
+        px = np.full(self.lanes, np.nan)
+        if b < 0:
+            return math.nan, u, px
+        ok = np.flatnonzero(~np.isnan(self.equity[:b + 1]))
+        equity = float(self.equity[ok[-1]]) if len(ok) else math.nan
+        upto = np.flatnonzero(self.t <= b)
+        upto = upto[np.argsort(self.t[upto], kind="stable")]  # in time order within each lane
+        last = np.full(self.lanes, -1)
+        last[self.lane[upto]] = upto  # the last assignment per lane wins: its latest row
+        has = last >= 0
+        u[has] = self.units[last[has]]
+        fin = np.flatnonzero((self.price_t <= b) & np.isfinite(self.price))
+        fin = fin[np.argsort(self.price_t[fin], kind="stable")]  # in time order within each lane
+        lastp = np.full(self.lanes, -1)
+        lastp[self.price_lane[fin]] = fin  # the last assignment per lane wins: its latest row
+        px[lastp >= 0] = self.price[lastp[lastp >= 0]]
+        return equity, u, px
+
+
+class _SwitchCost:
+    """§4.5's switching cost, as ``walk_forward``'s ``switch_cost(k, old, new,
+    boundary)``: the strategy's own costs on the units traded at the boundary
+    close from the old pick's holdings to the new one's, as a fraction of the
+    account's equity there.
+
+    The account that switches is the old pick's (the spliced series is its
+    returns up to the boundary). The new pick's holdings are scaled to that
+    account's equity, ``u_new * E_old / E_new``, because the series after the
+    boundary is the new pick's returns, which an account of any size earns by
+    holding the new pick's units per unit of equity. From cash, the account is
+    the new pick's own; to cash, the old pick's units are sold. An account at
+    or below zero equity (ruined) holds nothing. Each instrument whose units
+    change is one order, or two when the position crosses zero (a close and
+    an open, as the broker fills a reversal). The costs are the new pick's
+    (the strategy deployed at the boundary), the old one's when switching to
+    cash: commission at the fill price (the close moved by the adverse move
+    against the trade), plus the adverse move on every unit."""
+
+    def __init__(self, sw):
+        self.sw = sw
+        self.held: dict = {}  # row -> _Holdings: at most one rerun per selected setting
+        self.log: dict = {}  # k -> what was traded
+
+    def holdings(self, row):
+        got = self.held.get(row)
+        if got is None:
+            got = self.held[row] = _Holdings(self.sw, int(row))
+        return got
+
+    def __call__(self, k, old, new, boundary) -> float:
+        side = {}
+        for name, row in (("old", old), ("new", new)):
+            if row is None:
+                continue
+            h = self.holdings(row)
+            e, u, px = h.at(boundary)
+            if not (e > 0.0):  # ruined (or not started): the account holds nothing
+                u = np.zeros_like(u)
+            side[name] = (h, e, u * h.spec["pv"], px)  # exposure: units times point value
+        if not side:
+            self.log[k] = {"traded": 0.0, "orders": 0}
+            return 0.0
+        h_old = side.get("old")
+        h_new = side.get("new")
+        acct = h_old[1] if h_old is not None and h_old[1] > 0.0 else (h_new[1] if h_new is not None else math.nan)
+        if not (acct > 0.0):
+            self.log[k] = {"traded": 0.0, "orders": 0}
+            return 0.0
+        lanes = max(len(s[2]) for s in side.values())
+
+        def pad(x, fill):
+            return np.concatenate([x, np.full(lanes - len(x), fill)]) if len(x) < lanes else x
+
+        x_old = pad(h_old[2], 0.0) if h_old is not None else np.zeros(lanes)
+        x_new = (pad(h_new[2], 0.0) * (acct / h_new[1]) if h_new is not None and h_new[1] > 0.0
+                 else np.zeros(lanes))
+        px = pad(h_new[3], np.nan) if h_new is not None else pad(h_old[3], np.nan)
+        if h_old is not None:  # an instrument the new pick hasn't seen yet: the old one's close
+            px = np.where(np.isnan(px), pad(h_old[3], np.nan), px)
+        spec = (h_new if h_new is not None else h_old)[0].spec
+        d = x_new - x_old
+        q = np.abs(d) / spec["pv"]  # units of the strategy deployed at the boundary
+        trade = q > 0.0
+        if np.isnan(px[trade]).any():
+            raise ValueError(f"window {k}: a switch trades an instrument with no close before {boundary}")
+        sgn = np.sign(d)
+        fill = px + sgn * spec["adv"]
+        orders = np.where(trade, np.where((x_old != 0.0) & (x_new != 0.0) & (np.sign(x_old) != np.sign(x_new)),
+                                          2, 1), 0)
+        money = np.where(trade, q * spec["pv"] * fill * spec["rate"] + q * spec["unit"] + orders * spec["order"]
+                         + q * spec["pv"] * spec["adv"], 0.0)
+        cost = float(money.sum()) / acct
+        self.log[k] = {"traded": float(np.where(trade, q * spec["pv"] * px, 0.0).sum()) / acct,
+                       "orders": int(orders.sum())}
+        return cost
+
+
+_DEFAULT = object()  # walk_forward's switch_cost: holdings, or none for a signal
+
+
+# ----------------------------------------------------------------------------- phase 3: best vs best
+def _control_one(token, row, setting, runs, seed, start):
+    """One sampled setting's random-entry runs (§4.6): its Sharpe in each run
+    ``j``, drawn from a generator seeded by (seed, j, row), so the draws don't
+    depend on which worker runs it. None when the setting has no entries."""
+    from .research import _entry_column, _entry_plan
+
+    ctx = _CONTEXTS[token]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        prog, extra = _build(ctx.make, setting)
+        cols = {**ctx.cols, **extra}
+        res = prog.backtest(ctx.data, engine=ctx.engine, **cols)
+        if not np.isfinite(res.bars["entry_price"].to_numpy(dtype=float)).any():
+            out = None
+        else:
+            try:
+                plan, _ = _entry_plan(res, start)
+            except ValueError as e:
+                raise ValueError(f"setting {row} {setting}: {e}") from None
+            probe = prog.with_entries()
+            out = np.empty(runs)
+            for j in range(runs):
+                rng = np.random.default_rng([seed, j, row])
+                column = _entry_column(plan, rng, res, ctx.data, cols)
+                r = probe.backtest(ctx.data, engine=ctx.engine, **{**cols, probe.ENTRY_INPUT: column})
+                out[j] = r.stats(periods=ctx.periods, freq=ctx.freq)["sharpe"]
+    warned = list(dict.fromkeys((row, w.category, str(w.message)) for w in caught))
+    return row, out, warned
+
+
+def _check_picklable(ctx, method) -> None:
+    for what, obj in (("make", ctx.make), ("score", ctx.score), ("data", ctx.data), ("columns", ctx.cols)):
+        try:
+            pickle.dumps(obj)
+        except Exception as e:  # noqa: BLE001
+            raise TypeError(f"with start_method={method!r} (the default on {sys.platform}), `{what}` "
+                            f"is sent to the worker processes, so it must be picklable, and a function "
+                            f"importable: defined at the top level of a module, not inside another "
+                            f"function or a notebook cell. Or run workers=\"threads:n\" or workers=1 "
+                            f"({type(e).__name__}: {e})") from None
+
+
+def _control_map(ctx, mode, n, method, tasks) -> list:
+    """``_control_one`` over the tasks: here, on threads, or on worker
+    processes (as the sweep's: forked, or spawned with the context in a file)."""
+    if mode == "inline":
+        return [_control_one(ctx.token, *t) for t in tasks]
+    if mode == "threads":
+        with ThreadPoolExecutor(n) as pool:
+            return list(pool.map(lambda t: _control_one(ctx.token, *t), tasks))
+    import multiprocessing as mp
+
+    if getattr(mp.current_process(), "_inheriting", False):
+        raise RuntimeError(f"a random-entry control was started while a worker process was importing the main "
+                           f"script. {_MAIN_GUARD}")
+    path = None
+    try:
+        if method == "fork":
+            pool = ProcessPoolExecutor(n, mp_context=mp.get_context(method), initializer=_init_worker,
+                                       initargs=(ctx,))
+        else:
+            import tempfile
+
+            _check_picklable(ctx, method)
+            fd, path = tempfile.mkstemp(prefix="weir-sweep-", suffix=".pickle")
+            with os.fdopen(fd, "wb") as f:
+                pickle.dump(ctx, f, protocol=pickle.HIGHEST_PROTOCOL)
+            pool = ProcessPoolExecutor(n, mp_context=mp.get_context(method), initializer=_init_worker_from_file,
+                                       initargs=(path,))
+        with pool:
+            futures = [pool.submit(_control_one, ctx.token, *t) for t in tasks]
+            try:
+                return [f.result() for f in futures]
+            except BrokenProcessPool as e:
+                raise RuntimeError(f"a random-entry control worker process died ({e}). "
+                                   + (_MAIN_GUARD if method != "fork" else "It may have run out of memory.")) from e
+    finally:
+        if path is not None:
+            _remove_file(path)
+
+
 # ----------------------------------------------------------------------------- the result
 class SweepResult:
     """A sweep's results (design 0017, §3).
@@ -1050,8 +1299,22 @@ class SweepResult:
         return _build(self._make, self.settings[i])
 
     def program(self, i):
-        """Setting *i*'s compiled program: ``.save(path)``, ``.live()``, ``.backtest(other_data)``."""
-        return self._built(i)[0]
+        """Setting *i*'s compiled program: ``.save(path)``, ``.live()``, ``.backtest(other_data)``.
+
+        It remembers that it was picked from this sweep: ``weir.research.
+        random_entry_control`` on it warns W0908 (its percentile is biased
+        upward; use ``sw.random_entry_control``). The ``reference=`` setting,
+        fixed before the sweep, doesn't warn."""
+        prog = self._built(i)[0]
+        n = self._trials()
+        if n > 1 and i != self.reference:
+            prog._selected_among = (n, i)
+        return prog
+
+    def _trials(self) -> int:
+        """The distinct programs that ran: the N W0908 names."""
+        t = self.table
+        return int((t["error"].isna() & t["same_as"].isna()).sum())
 
     def result(self, i):
         """Setting *i* rerun alone: ``make(**setting).backtest(data)``, the
@@ -1112,11 +1375,23 @@ class SweepResult:
         from .overfitting import pbo
         return pbo(self._valid(), **kw)
 
-    def walk_forward(self, *, train, test, min_trades: int = 0, **kw) -> dict:
+    def walk_forward(self, *, train, test, min_trades: int = 0, switch_cost=_DEFAULT, **kw) -> dict:
         """``weir.research.walk_forward`` on the settings' returns (D11), with
-        the trade counts for ``min_trades`` and the reference setting. The
-        switching cost is ``switch_cost=`` as given (default none); phase 3
-        derives it from the settings' holdings."""
+        the trade counts for ``min_trades`` and the reference setting.
+
+        ``switch_cost="holdings"`` (the default for strategies and
+        portfolios): where the pick changes, the strategy's own costs on the
+        units traded from the old pick's holdings to the new one's at the
+        boundary close, as a fraction of equity (§4.5). The picks are rerun
+        alone to read their holdings, once each. A number or a function
+        ``(k, old, new, boundary)`` is used as given, and None charges nothing,
+        as in ``weir.research.walk_forward``. A signal has no holdings: its
+        default is None, and ``"holdings"`` is refused.
+
+        The result says which was used: ``switch_cost_model`` is
+        ``"holdings"``, ``"given"`` or ``"none"``. With holdings, ``windows``
+        also has ``switch_traded`` (the notional traded at the boundary, as a
+        fraction of equity) and ``switch_orders``."""
         from .overfitting import walk_forward
         R = self._valid()
         if min_trades:
@@ -1124,7 +1399,103 @@ class SweepResult:
         if self.reference is not None and self.reference in R.columns:
             kw.setdefault("reference", self.reference)
         kw.setdefault("periods", self.periods)
-        return walk_forward(R, train=train, test=test, min_trades=min_trades, **kw)
+        if switch_cost is _DEFAULT:
+            switch_cost = None if self.kind == "signal" else "holdings"  # a signal holds nothing
+        if isinstance(switch_cost, str):
+            if switch_cost != "holdings":
+                raise ValueError(f"switch_cost={switch_cost!r}: give \"holdings\", a fraction of equity, a function "
+                                 f"(k, old, new, boundary) -> fraction, or None")
+            if self.kind == "signal":
+                raise ValueError("switch_cost=\"holdings\": a signal holds nothing; give its switching cost as a "
+                                 "fraction of equity or a function, or None")
+            switch_cost = _SwitchCost(self)
+            model = "holdings"
+        else:
+            model = "none" if switch_cost is None else "given"
+        out = walk_forward(R, train=train, test=test, min_trades=min_trades, switch_cost=switch_cost, **kw)
+        out["switch_cost_model"] = model
+        if model == "holdings":
+            log = switch_cost.log
+            w = out["windows"]
+            w["switch_traded"] = [log.get(k, {}).get("traded", 0.0) for k in range(len(w))]
+            w["switch_orders"] = [log.get(k, {}).get("orders", 0) for k in range(len(w))]
+        return out
+
+    def random_entry_control(self, runs: int = 100, sample: int | None = 200, *, seed: int = 0, start: int = 0,
+                             workers=None, start_method: str | None = None) -> dict:
+        """The best-vs-best random-entry control (D12, §4.6).
+
+        Draws ``sample`` of the distinct settings that ran (seeded by ``seed``;
+        all of them when there are fewer, or with ``sample=None``). In each of
+        ``runs`` runs, every sampled setting with entries gets as many random
+        entries as it really had, with the same sides (as
+        ``weir.research.random_entry_control`` places them; ``start`` skips
+        warm-up bars), from a generator seeded by (``seed``, run, row), and the
+        run records the best Sharpe among them. The real best **among the same
+        sample** is ranked against those maxima, so both sides are a maximum
+        over the same settings.
+
+        It costs ``runs`` backtests per sampled setting with entries: 100 runs
+        of 200 settings are 20,000 (§4.6 estimates their time); ``backtests``
+        in the result counts them. ``workers`` and ``start_method`` are the
+        sweep's: the result doesn't depend on them.
+
+        Returns ``sharpe`` (the real best's), ``best`` (its row), ``sample``
+        (the rows drawn), ``with_entries`` (how many of them had entries),
+        ``runs`` (each run's maximum), ``percentile`` (of the runs' maxima the
+        real best beats), ``median``, ``p5``, ``p95`` and ``backtests``.
+        Portfolios and signals have no entries to replace, and are refused."""
+        if self.kind != "strategy":
+            raise ValueError(f"a sweep of a {self.kind} has no entries to replace (only a @strategy has "
+                             f"with_entries()), so the random-entry control doesn't apply to it")
+        if isinstance(runs, bool) or not isinstance(runs, (int, np.integer)) or runs < 1:
+            raise ValueError(f"runs= must be a whole number of at least 1, not {runs!r}")
+        if sample is not None and (isinstance(sample, bool) or not isinstance(sample, (int, np.integer))
+                                   or sample < 1):
+            raise ValueError(f"sample= must be a whole number of at least 1, or None for every setting, "
+                             f"not {sample!r}")
+        t = self.table
+        distinct = np.flatnonzero((t["error"].isna() & t["same_as"].isna()).to_numpy())
+        if not len(distinct):
+            raise ValueError("no setting ran")
+        if sample is None or sample >= len(distinct):
+            chosen = [int(i) for i in distinct]
+        else:
+            rng = np.random.default_rng(seed)
+            chosen = sorted(int(i) for i in rng.choice(distinct, size=int(sample), replace=False))
+        sr = t["sharpe"].astype(float).to_numpy()[chosen]
+        if np.isnan(sr).all():
+            raise ValueError("no sampled setting has a Sharpe ratio (none of them trades)")
+        best = chosen[int(np.nanargmax(sr))]  # the first of ties
+        own = float(t.at[best, "sharpe"])
+        mode, n = _workers(workers)
+        method = _start_method(start_method) if mode == "processes" else None
+        token = uuid.uuid4().hex
+        ctx = _Context(token, self._make, self._data, self._cols, self._engine, None, self.periods, self.freq,
+                       0, False)
+        _CONTEXTS[token] = ctx
+        tasks = [(i, self.settings[i], int(runs), seed, start) for i in chosen]
+        try:
+            got = _control_map(ctx, mode, min(n, len(tasks)), method, tasks)
+        finally:
+            _CONTEXTS.pop(token, None)
+        msgs = _Warnings()
+        per = {}
+        for row, out, warned in got:
+            msgs.update(warned)
+            if out is not None:
+                per[row] = out
+        if not per:
+            raise ValueError("no sampled setting has an entry")
+        M = np.vstack([per[r] for r in sorted(per)])  # sampled settings x runs
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)  # a run where every Sharpe is NaN: NaN
+            maxima = np.nanmax(np.where(np.isnan(M), -np.inf, M), axis=0)
+        maxima[np.isneginf(maxima)] = np.nan
+        msgs.emit(stacklevel=2)
+        from .research import _ranked
+        return {"sharpe": own, "best": best, "sample": chosen, "with_entries": len(per), "runs": maxima,
+                "backtests": int(runs) * len(per), **_ranked(own, maxima)}
 
     def percentile(self, i) -> float:
         """The share of the other settings (with a Sharpe ratio) that setting *i* beats, in percent."""
@@ -1134,13 +1505,19 @@ class SweepResult:
         return float((others < own).mean() * 100) if len(others) and not math.isnan(own) else math.nan
 
     def report(self, *, train=None, test=None, min_trades: int = 0, draws: int = 10_000, block: int = 1,
-               blocks: int = 16, seed: int = 0):
+               blocks: int = 16, seed: int = 0, switch_cost=_DEFAULT, control_runs: int | None = None,
+               control_sample: int | None = 200, workers=None):
         """One table (D5): the number of settings, distinct programs and trials,
         N_eff, the best setting and its naive interval, the reference's
-        percentile, DSR, ``dsr_eff``, the max-statistic p, PBO, and, given
-        ``train`` and ``test``, walk-forward's out-of-sample Sharpe. A statistic
-        that can't be computed (too few periods, every setting flat) is NaN,
-        with the reason under ``notes``."""
+        percentile, DSR, ``dsr_eff``, the max-statistic p, PBO; given
+        ``train`` and ``test``, walk-forward's out-of-sample Sharpe, with the
+        switching cost from the picks' holdings unless ``switch_cost=`` says
+        otherwise (``walk_forward_switch_cost`` names the model); and, given
+        ``control_runs``, the best-vs-best random-entry control on a sample
+        of ``control_sample`` settings (it runs ``control_runs`` backtests per
+        sampled setting, so it is off by default). A statistic that can't be
+        computed (too few periods, every setting flat) is NaN, with the reason
+        under ``notes``."""
         import pandas as pd
 
         out: dict = {}
@@ -1175,13 +1552,24 @@ class SweepResult:
             notes.append(f"pbo: {e}")
         if train is not None and test is not None:
             try:
-                wf = self.walk_forward(train=train, test=test, min_trades=min_trades)
+                wf = self.walk_forward(train=train, test=test, min_trades=min_trades, switch_cost=switch_cost)
                 st = wf["stats"]
                 out["walk_forward_sharpe"] = st["sharpe"]
                 out["walk_forward_ci"] = (st["sharpe_lo"], st["sharpe_hi"])
                 out["walk_forward_picks"] = wf["picks"]
+                out["walk_forward_switch_cost"] = wf["switch_cost_model"]
+                out["walk_forward_switch_costs"] = float(wf["windows"]["switch_cost"].sum())
             except ValueError as e:
                 notes.append(f"walk_forward: {e}")
+        if control_runs:
+            try:
+                c = self.random_entry_control(runs=control_runs, sample=control_sample, seed=seed, workers=workers)
+                out["control_sample"] = len(c["sample"])
+                out["control_best_sharpe"] = c["sharpe"]
+                out["control_percentile"] = c["percentile"]
+                out["control_median"] = c["median"]
+            except ValueError as e:
+                notes.append(f"random_entry_control: {e}")
         out["notes"] = notes
         return pd.Series(out, dtype=object, name="sweep")
 

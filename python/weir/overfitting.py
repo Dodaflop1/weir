@@ -483,8 +483,9 @@ def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe"
     counts as a pick), ``switch_cost`` is charged at the boundary close: a
     fraction of equity (a number, or a function ``(k, old, new, boundary) ->
     fraction``), so the first test period returns ``(1 - c)(1 + r) - 1``.
-    None charges nothing; phase 3 of the design derives the cost from the
-    settings' holdings.
+    None charges nothing. ``switch_cost_model`` in the result says which was
+    used: ``"given"`` or ``"none"``. A cost from the settings' holdings needs
+    their runs: ``SweepResult.walk_forward`` (design 0017, phase 3).
 
     Returns ``returns`` (the out-of-sample series), ``windows`` (one row per
     window: dates, pick, annualised training and test Sharpe, the pick's test
@@ -501,6 +502,10 @@ def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe"
 
     from .research import stats as _stats
 
+    if isinstance(switch_cost, str):
+        raise ValueError(f"switch_cost={switch_cost!r}: a cost from holdings needs the settings' runs, so it is "
+                         "SweepResult.walk_forward's; here give a fraction of equity, a function "
+                         "(k, old, new, boundary) -> fraction, or None")
     R, labels, index, kept = _matrix(returns, mask=True)
     T, N = R.shape
     if len(set(map(repr, labels))) != len(labels):
@@ -621,7 +626,8 @@ def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe"
     picks = windows["pick"].dropna()
     return {"returns": oos, "windows": windows,
             "stats": _stats(pd.Series(equity), [], capital=1.0, periods=periods, freq=None),
-            "picks": int(picks.map(repr).nunique()), "cash_windows": int(windows["pick"].isna().sum())}
+            "picks": int(picks.map(repr).nunique()), "cash_windows": int(windows["pick"].isna().sum()),
+            "switch_cost_model": "none" if switch_cost is None else "given"}
 
 
 # ------------------------------------------------------- random search (D5)
