@@ -83,7 +83,7 @@ That gives 81 months (2020-02 to 2026-10) and **208 distinct coins that were eve
 
 ## Results
 
-The full output is in [results.txt](results.txt), from a run on 5 December 2026. The account runs from January 2020 to October 2026. Entries start in February 2020.
+The full output is in [results.txt](results.txt), from a run on 6 December 2026 (one panel per backtest; the earlier run in groups of coins gave the same results to the last printed digit). The account runs from January 2020 to October 2026. Entries start in February 2020.
 
 **The account** (208 sleeves, $2.08M):
 
@@ -172,7 +172,7 @@ The faster clock makes both strategies worse, on fewer but much more liquid coin
 ## Weir checks
 
 - **The panel's plumbing:** each strategy's BTC sleeve equals the strategy run alone on BTC's 15-minute bars with `capital / n` = $10,000, bit for bit. This holds at both costs. BTC is a member every month, so every bar counts.
-- **The two engines:** every run used `engine="auto"` (Rust), about 6–8 s per 7.5M-row backtest as one panel. The UT Bot panel also ran on `engine="python"`. **Every broker and account column of all 7,527,026 rows matched bit for bit.**
+- **The two engines:** every run used `engine="auto"` (Rust), about 6–8 s per 7.5M-row backtest as one panel. The UT Bot panel also ran on `engine="python"`, in 94 s. **Every broker and account column of all 7,527,026 rows matched bit for bit.**
 - **No lookahead:** every strategy compiled. Membership is an input column known at the month's first bar.
 - **No runtime warnings** from Weir on any run.
 
@@ -205,7 +205,7 @@ python scripts/build_engine.py                  # the Rust engine (from the repo
 cd case-studies/crypto-intraday
 python ../crypto-momentum/fetch_data.py         # the daily panel for the ranking: ~26,000 small files, about an hour
 python fetch_data.py                            # membership and 2,649 monthly 15m files (350 MB), about 8 minutes
-python study.py                                 # about 75 minutes (most of it the two 300-run controls); writes results.txt
+python study.py                                 # about 35 minutes (most of it the two 300-run controls); writes results.txt
 ```
 
 The tests run on synthetic data and need no download (`python -m pytest tests/test_crypto_intraday.py`). They check that:
