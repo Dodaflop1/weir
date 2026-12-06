@@ -351,17 +351,27 @@ def random_portfolio(seed: int, **override):
 
 
 def run_captured(pf, df):
-    """A backtest on the Python engine, and the grids its batch schedule ran on."""
+    """A backtest on the Python engine, and the grids its batch schedule ran
+    on (the engine runs the present cells; they are laid out on the grid here)."""
     prog = pf._program(None)
-    real = prog.batch_panel
+    real = prog.batch_panel_long
     cap = {}
 
-    def spy(grids, presence, rows=None):
-        cap["grids"], cap["presence"] = grids, presence
-        cap["out"] = real(grids, presence, rows)
-        return cap["out"]
+    def spy(columns, t, lane, lanes, rows, cells=None):
+        out = real(columns, t, lane, lanes, rows, cells)
+        grids = []
+        for c in columns:
+            grid = np.full((rows, lanes), np.nan)
+            grid[t, lane] = c
+            grids.append(grid)
+        presence = np.zeros((rows, lanes), dtype=bool)
+        presence[t, lane] = True
+        dense = np.full((len(out), rows, lanes), np.nan)
+        dense[:, t, lane] = out
+        cap["grids"], cap["presence"], cap["out"] = grids, presence, dense
+        return out
 
-    with mock.patch.object(prog, "batch_panel", spy):
+    with mock.patch.object(prog, "batch_panel_long", spy):
         res = quiet(pf.backtest, df, engine="python")
     return res, cap
 

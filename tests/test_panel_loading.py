@@ -282,7 +282,7 @@ class FastEqualsReference(unittest.TestCase):
                 errors.add(res[2])
             else:
                 ok += 1
-                fast += res[1].flat is not None
+                fast += res[1].fast
         text = " | ".join(sorted(errors))
         for needle in ("duplicate", "go backwards", "missing value", "NaT", "whole microseconds"):
             self.assertIn(needle, text)
@@ -340,11 +340,30 @@ class PlantedBugs(unittest.TestCase):
         self.assertTrue(any("go backwards" in m for _, _, m in caught), caught)
 
     def test_results_gathered_to_the_wrong_rows_after_unsorted_input(self):
-        def time_major_gather(g, out):  # assumes the rows come sorted by time, then lane
-            return out.transpose(1, 2, 0)[g.presence].T
+        def time_major_results(out, cells):  # assumes the rows came sorted by time: no reordering back
+            return out
 
-        self.assertTrue(_unsorted_frames())
-        caught = self.assert_caught(mock.patch.object(panel, "gather", time_major_gather))
+        frames = _unsorted_frames()
+        self.assertTrue(frames)
+
+        def order_mismatches(_seeds=None):
+            # the fast and reference grids share the long layout, so the oracle is the same rows sorted by time
+            out = []
+            for k, df in enumerate(frames):
+                by_time = df.iloc[np.argsort(df.index.get_level_values(0), kind="stable")]
+                for name, fn, compare in (("xs", xs.backtest, same_frame), ("strategy", xs_strategy.backtest,
+                                                                            same_panel_result)):
+                    a, b = outcome(lambda: fn(df)), outcome(lambda: fn(by_time))
+                    if a[0] != "ok" or b[0] != "ok":
+                        out.append((k, name, "failed"))
+                    elif name == "xs" and not same_frame(a[1].reindex(b[1].index), b[1]):
+                        out.append((k, name, "results differ"))
+                    elif name == "strategy" and not same_frame(a[1].bars.reindex(b[1].bars.index), b[1].bars):
+                        out.append((k, name, "results differ"))
+            return out
+
+        with mock.patch.object(sys.modules[__name__], "mismatches", order_mismatches):
+            caught = self.assert_caught(mock.patch.object(panel, "from_engine", time_major_results))
         self.assertTrue(any(m == "results differ" for _, _, m in caught), caught)
 
 

@@ -9,8 +9,10 @@ A panel arrives as either
   per-instrument constant, broadcast over time.
 
 Both become the same long table (one row per (timestamp, instrument) pair)
-and then a dense grid: one row per distinct timestamp, one *lane* per
-instrument, and a presence mask. Lanes are ordered by first timestamp, then
+and then a grid: one row per distinct timestamp, one *lane* per instrument.
+The grid is kept sparse, as each long row's grid row and lane, and the
+engines run on the long rows (LUC-57), so a backtest's memory grows with the
+rows, not timestamps x instruments. Lanes are ordered by first timestamp, then
 by name, the order live trading will use. The engine steps each lane only on
 its present rows (D2), so a signal without ``cs_*`` ops gives each
 instrument exactly what it gives on that instrument's own frame.
@@ -210,40 +212,113 @@ def from_wide(data, cols: dict) -> Long:
 
 
 class Grid:
-    """The dense grid: one row per distinct timestamp, one lane per instrument.
+    """The panel's grid, kept sparse: one row per distinct timestamp, one lane
+    per instrument, but stored as the long rows' positions only, so its
+    memory grows with the rows, not timestamps x instruments (LUC-57).
 
-    ``presence`` (T, N) bool; ``rows`` (T, N) the long row of each present
-    cell, -1 where absent; ``t`` / ``lane`` (R,) each long row's grid row and
-    lane; ``lanes`` the instrument label of each lane; ``times`` (T,) the
-    float microseconds of each grid row; ``flat`` (R,), if set, each long
-    row's cell ``lane * T + t`` in the lane-major (N, T) arrays behind
-    ``presence`` and ``rows`` (the engine's own layout). ``rows`` is built
-    on first use when ``flat`` is set."""
+    ``t`` / ``lane`` (R,) each long row's grid row and lane; ``lanes`` the
+    instrument label of each lane; ``times`` (T,) the float microseconds of
+    each grid row. ``fast`` says the grid came from the codes' fast path.
 
-    def __init__(self, presence, rows, t, lane, lanes, times=None, flat=None):
-        self.presence, self._rows, self.t, self.lane, self.lanes = presence, rows, t, lane, lanes
-        self.times, self.flat = times, flat
+    Dense views, built only when asked for (the live panel's warm-up, tests):
+    ``presence`` (T, N) bool, ``rows`` (T, N) the long row of each present
+    cell (-1 where absent), and ``flat`` (R,) each long row's cell
+    ``lane * T + t`` in the lane-major (N, T) arrays behind them."""
+
+    def __init__(self, t, lane, lanes, times, fast=False):
+        self.t = np.asarray(t, dtype=np.intp)
+        self.lane = np.asarray(lane, dtype=np.intp)
+        self.lanes, self.times, self.fast = lanes, np.asarray(times, dtype=np.float64), fast
+        self._cache: dict = {}
+
+    @property
+    def shape(self) -> tuple:
+        """(T, N): grid rows and lanes."""
+        return len(self.times), len(self.lanes)
+
+    def _cached(self, key, build):
+        if key not in self._cache:
+            self._cache[key] = build()
+        return self._cache[key]
+
+    @property
+    def flat(self) -> np.ndarray:
+        return self._cached("flat", lambda: self.lane * len(self.times) + self.t)
+
+    @property
+    def presence(self) -> np.ndarray:
+        """(T, N) bool, a view of a lane-major (N, T) array. Dense: only on request."""
+        def build():
+            T, N = self.shape
+            present = np.zeros(N * T, dtype=bool)
+            present[self.flat] = True
+            return present.reshape(N, T).T
+        return self._cached("presence", build)
 
     @property
     def rows(self) -> np.ndarray:
-        if self._rows is None:
-            T, N = self.presence.shape
+        """(T, N) the long row of each present cell, -1 where absent. Dense: only on request."""
+        def build():
+            T, N = self.shape
             rows = np.full(N * T, -1, dtype=np.int64)
             rows[self.flat] = np.arange(len(self.flat))
-            self._rows = rows.reshape(N, T).T
-        return self._rows
+            return rows.reshape(N, T).T
+        return self._cached("rows", build)
 
-    @rows.setter
-    def rows(self, value) -> None:
-        self._rows = value
+    @property
+    def by_lane(self) -> np.ndarray:
+        """(R,) the long rows lane after lane, each lane's in row order (= time order, once validated)."""
+        return self._cached("by_lane", lambda: np.argsort(self.lane, kind="stable"))
+
+    @property
+    def lane_starts(self) -> np.ndarray:
+        """(N + 1,) lane j's rows are ``by_lane[lane_starts[j]:lane_starts[j + 1]]``."""
+        return self._cached("lane_starts", lambda: np.concatenate(
+            [[0], np.cumsum(np.bincount(self.lane, minlength=len(self.lanes)))]).astype(np.intp))
+
+    def lane_rows(self, j: int) -> np.ndarray:
+        """Lane j's long rows, in time order."""
+        s = self.lane_starts
+        return self.by_lane[s[j]:s[j + 1]]
+
+    @property
+    def last(self) -> np.ndarray:
+        """(N,) each lane's last grid row."""
+        def build():
+            last = np.full(len(self.lanes), -1, dtype=np.intp)
+            np.maximum.at(last, self.lane, self.t)
+            return last
+        return self._cached("last", build)
+
+    @property
+    def first_rows(self) -> np.ndarray:
+        """(T,) for each grid row, the long row of its lowest present lane."""
+        def build():
+            T, N = self.shape
+            low = np.full(T, N, dtype=np.intp)
+            np.minimum.at(low, self.t, self.lane)
+            rows = np.flatnonzero(self.lane == low[self.t])
+            out = np.empty(T, dtype=np.int64)
+            out[self.t[rows]] = rows
+            return out
+        return self._cached("first_rows", build)
+
+    @property
+    def order(self) -> np.ndarray | None:
+        """The long rows in timestamp-major order (the long engine layout), or
+        None when they already are: rows sorted by time need no copy."""
+        def build():
+            t = self.t
+            return None if (t[1:] >= t[:-1]).all() else np.argsort(t, kind="stable")
+        return self._cached("order", build)
 
 
 def grid(long: Long) -> Grid:
-    """Validate the long table and lay it out on the dense grid.
+    """Validate the long table and lay out its grid (sparse: see ``Grid``).
 
     The fast path works from the index's codes and checks everything on the
-    grid; whenever a check fails (or the codes cannot be used), the reference
-    path below runs instead, and it raises the precise error."""
+    long rows; whenever a check fails (or the codes cannot be used), the
+    reference path below runs instead, and it raises the precise error."""
     g = _grid_fast(long) if long.codes is not None else None
     return g if g is not None else _grid_reference(long)
 
@@ -251,10 +326,7 @@ def grid(long: Long) -> Grid:
 def _grid_fast(long: Long) -> Grid | None:
     """The grid from the codes, or None if anything needs the reference path:
     a duplicate pair, an instrument's rows out of time order, labels that do
-    not sort, or an empty panel.
-
-    The grid is built lane-major ((N, T), each lane's cells contiguous, the
-    engine's own layout); ``presence`` and ``rows`` are (T, N) views of it."""
+    not sort, or an empty panel. Memory and time grow with the rows."""
     tc, level_us, ic, level_names = long.codes
     R = len(tc)
     if R == 0:
@@ -284,38 +356,43 @@ def _grid_fast(long: Long) -> Grid | None:
     lane_of = np.full(len(level_names), -1, dtype=np.intp)
     lane_of[codes_used[order]] = np.arange(n)
     lane = lane_of[ic]
-    flat = lane * T + t
-    present = np.zeros(n * T, dtype=bool)
-    present[flat] = True
-    if not _no_duplicates(present, R):
+    # (grid row, instrument code) keys: a frame sorted by its index has them increasing
+    if not _no_duplicates(t.astype(np.int64) * len(level_names) + ic, R):
         return None
-    g = Grid(present.reshape(n, T).T, None, t, lane, [names[j] for j in order], times, flat)
+    g = Grid(t, lane, [names[j] for j in order], times, fast=True)
     if not _lanes_in_order(g):
         return None
     return g
 
 
-def _no_duplicates(present: np.ndarray, R: int) -> bool:
-    """No (timestamp, instrument) pair twice: the R rows fill R distinct cells."""
-    return np.count_nonzero(present) == R
+def _no_duplicates(keys: np.ndarray, R: int) -> bool:
+    """No (timestamp, instrument) pair twice: the R cell keys are distinct.
+    Increasing keys (a frame sorted by its index) need no sort."""
+    if len(keys) != R:
+        return False
+    if (keys[1:] > keys[:-1]).all():
+        return True
+    s = np.sort(keys)
+    return not (s[1:] == s[:-1]).any()
 
 
 def _lanes_in_order(g: Grid) -> bool:
     """Each instrument's rows come in time order. Rows sorted by time (the
-    usual layout) do. Otherwise, lane by lane in time order, the long rows
+    usual layout) do. Otherwise, lane by lane in row order, the grid rows
     must increase, except from one lane to the next."""
     t = g.t
     if (t[1:] >= t[:-1]).all():
         return True
-    seq = g.rows.T[g.presence.T]  # lane-major: each lane's long rows in time order
-    bad = seq[1:] < seq[:-1]
-    ends = np.cumsum(np.bincount(g.lane, minlength=len(g.lanes)))[:-1] - 1  # each lane's last position in `seq`
-    bad[ends] = False
+    seq = t[g.by_lane]  # lane by lane, each lane's grid rows in long-row order
+    bad = seq[1:] <= seq[:-1]
+    ends = g.lane_starts[1:-1] - 1  # each lane's last position in `seq`
+    bad[ends[ends < len(bad)]] = False
     return not bad.any()
 
 
 def _grid_reference(long: Long) -> Grid:
-    """The reference grid: every check row by row, with the precise errors."""
+    """The reference grid: every check row by row, with the precise errors.
+    Sparse like the fast path: nothing here is timestamps x instruments."""
     import pandas as pd
 
     us, R = long.us, len(long.us)
@@ -323,12 +400,14 @@ def _grid_reference(long: Long) -> Grid:
     times, t = np.unique(us, return_inverse=True)
     t = np.asarray(t, dtype=np.int64).reshape(-1)
     n = len(uniques)
-    # duplicate (timestamp, instrument) pairs: counted on the grid; the first, in row order, is reported
-    if R and np.bincount(t * n + codes, minlength=len(times) * n).max() > 1:
-        dup = np.flatnonzero(pd.MultiIndex.from_arrays([us, codes]).duplicated())
-        r = int(dup[0])
-        raise ValueError(f"duplicate (timestamp, instrument) pair ({long.labels[r]}, {long.instruments[r]!r}) "
-                         f"at row {r}; each instrument may have one row per timestamp")
+    # duplicate (timestamp, instrument) pairs; the first, in row order, is reported
+    if R:
+        keys = np.sort(t * max(n, 1) + codes)
+        if (keys[1:] == keys[:-1]).any():
+            dup = np.flatnonzero(pd.MultiIndex.from_arrays([us, codes]).duplicated())
+            r = int(dup[0])
+            raise ValueError(f"duplicate (timestamp, instrument) pair ({long.labels[r]}, {long.instruments[r]!r}) "
+                             f"at row {r}; each instrument may have one row per timestamp")
     first = np.full(n, np.inf)
     np.minimum.at(first, codes, us)
 
@@ -342,31 +421,28 @@ def _grid_reference(long: Long) -> Grid:
     lane_of = np.empty(n, dtype=np.int64)
     lane_of[order] = np.arange(n)
     lane = lane_of[codes] if R else np.zeros(0, dtype=np.int64)
-    presence = np.zeros((len(times), n), dtype=bool)
-    rows = np.full((len(times), n), -1, dtype=np.int64)
-    presence[t, lane] = True
-    rows[t, lane] = np.arange(R)
-    # each instrument's timestamps must not go backwards in row order: on the
-    # grid, each lane's long rows must increase with time (an O(cells) check;
-    # the exact error comes from check_per_instrument)
-    if R > 1:
-        later = np.maximum.accumulate(rows, axis=0)
-        if (presence[1:] & (rows[1:] < later[:-1])).any():
+    # each instrument's timestamps must not go backwards in row order (the
+    # exact error comes from check_per_instrument)
+    if R > 1 and not (t[1:] >= t[:-1]).all():
+        by_lane = np.argsort(lane, kind="stable")
+        seq = t[by_lane]
+        bad = seq[1:] < seq[:-1]
+        bad &= lane[by_lane][1:] == lane[by_lane][:-1]
+        if bad.any():
             check_per_instrument(us, codes, long.instruments, long.labels)
-    return Grid(presence, rows, t, lane, [uniques[j] for j in order], times)
+    return Grid(t, lane, [uniques[j] for j in order], times)
 
 
 def check_time_input(g: Grid, values, instruments, labels, name: str) -> None:
     """A timestamp input must not go backwards within an instrument. Checked on
-    the grid (each lane's rows are already in row order); on a failure,
-    ``check_per_instrument`` finds the precise error. ``instruments`` and
-    ``labels`` are called only then."""
-    lm = lay_out(g, values).T  # (N, T)
-    seq = lm[g.presence.T]  # lane by lane, in time (= row) order
+    the long rows lane by lane (each lane's rows are already in time order);
+    on a failure, ``check_per_instrument`` finds the precise error.
+    ``instruments`` and ``labels`` are called only then."""
+    seq = np.asarray(values)[g.by_lane]  # lane by lane, in time (= row) order
     if len(seq) < 2:
         return
     bad = seq[1:] < seq[:-1]
-    ends = np.cumsum(g.presence.sum(axis=0))[:-1] - 1
+    ends = g.lane_starts[1:-1] - 1
     bad[ends[ends < len(bad)]] = False
     if bad.any():
         check_per_instrument(values, g.lane, instruments(), labels(), name)
@@ -390,25 +466,41 @@ def check_per_instrument(values, codes, instruments, labels, name: str | None = 
 
 
 def lay_out(g: Grid, values: np.ndarray) -> np.ndarray:
-    """(R,) long values -> (T, N) grid, NaN where absent. With the fast grid
-    the result is a (T, N) view of a lane-major (N, T) array, the layout the
-    Rust engine reads without a copy."""
-    if g.flat is not None:
-        T, N = g.presence.shape
-        out = np.full(N * T, np.nan)
-        out[g.flat] = values
-        return out.reshape(N, T).T
-    out = np.full(g.presence.shape, np.nan)
-    out[g.t, g.lane] = values
-    return out
+    """(R,) long values -> (T, N) dense grid, NaN where absent: a (T, N) view
+    of a lane-major (N, T) array, the layout ``batch_panel`` reads without a
+    copy. Backtests no longer build it (``to_engine`` / ``batch_panel_long``)."""
+    T, N = g.shape
+    out = np.full(N * T, np.nan)
+    out[g.flat] = values
+    return out.reshape(N, T).T
 
 
 def gather(g: Grid, out: np.ndarray) -> np.ndarray:
-    """(k, T, N) engine outputs -> (k, R): each long row's cell."""
+    """(k, T, N) dense engine outputs -> (k, R): each long row's cell."""
     lm = out.transpose(0, 2, 1)
-    if g.flat is not None and lm.flags.c_contiguous and lm.shape[1:] == (len(g.lanes), g.presence.shape[0]):
+    if lm.flags.c_contiguous and lm.shape[1:] == (len(g.lanes), g.shape[0]):
         return np.take(lm.reshape(len(lm), -1), g.flat, axis=1)
     return out[:, g.t, g.lane]
+
+
+def to_engine(g: Grid, arrays: list) -> tuple:
+    """The long engine layout (LUC-57): ``(columns, t, lane, cells)`` with the
+    rows timestamp-major. Rows already sorted by time are passed as they are;
+    otherwise they are reordered, and ``cells`` (R,) gives each engine row's
+    long row (None: the same row)."""
+    order = g.order
+    if order is None:
+        return arrays, g.t, g.lane, None
+    return [np.asarray(a)[order] for a in arrays], g.t[order], g.lane[order], order
+
+
+def from_engine(out: np.ndarray, cells) -> np.ndarray:
+    """(k, R) engine outputs, timestamp-major -> (k, R) in the long rows' order."""
+    if cells is None:
+        return out
+    res = np.empty_like(out)
+    res[:, cells] = out
+    return res
 
 
 def category_codes(values, name: str) -> np.ndarray:
@@ -445,7 +537,7 @@ def survivor_only(g: Grid, us: np.ndarray | None = None) -> str | None:
     least 3 years between the first and last timestamp, and no instrument
     whose last row comes before the final 1% of the panel's timestamps (a
     missing last bar or two is not a delisting)."""
-    T, N = g.presence.shape
+    T, N = g.shape
     if N < SURVIVOR_MIN_INSTRUMENTS or T == 0:
         return None
     if us is None:  # the grid's timestamps, sorted: the same span
@@ -454,8 +546,7 @@ def survivor_only(g: Grid, us: np.ndarray | None = None) -> str | None:
         years = (float(us.max()) - float(us.min())) / _YEAR_US
     if years < SURVIVOR_MIN_YEARS:
         return None
-    last = T - 1 - np.argmax(g.presence[::-1], axis=0)  # each lane's last present grid row
-    if np.any(last < T - 1 - max(1, T // 100)):
+    if np.any(g.last < T - 1 - max(1, T // 100)):  # each lane's last present grid row
         return None
     return (f"W0901: probably survivor-only data: none of the {N} instruments delists over {years:.1f} years. "
             "A universe chosen with knowledge of the future (today's index members, instruments with a complete "

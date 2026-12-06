@@ -230,6 +230,8 @@ Honest reading: on whole-history backtests Weir is only modestly faster than pan
 
 **Panels** (a `cs_zscore` momentum signal over 100–500 instruments and up to 2,520 days, `python bench/panel_bench.py`): the Rust engine is 15–25× faster than Weir's Python engine, and on its own 2–5× faster than the equivalent pandas `groupby` code. End to end from a long DataFrame, with its checks for duplicate pairs and per-instrument time order, Weir is 1.1–2× faster than pandas. See [bench/results.md](bench/results.md#panels-a-cross-sectional-momentum-signal-design-0004-phase-3).
 
+**Sparse panels** (`python bench/panel_memory.py`: 50,000 15-minute timestamps × 200 instruments with staggered listings, 15% present, 1.5M rows): a panel backtest's memory follows its rows, not timestamps × instruments, because the engines run on the present cells only ([design 0004, §12](docs/design/0004-cross-sectional.md#12-sparse-panels-as-built-luc-57)). A `@strategy(sleeves=200)` backtest peaks at 538 MB (2.0 GB before), a `@portfolio` at 743 MB (2.7 GB), a `cs_*` signal at 104 MB (241 MB), at the same speed. Spreading the same rows over twice the timestamps adds 2% (before: +85%).
+
 ## How it works
 
 ```text
