@@ -360,7 +360,10 @@ class ExchangeCalendars(unittest.TestCase):
     """`calendars.py`'s tables against `exchange_calendars`' schedules, every session in range."""
 
     def schedule(self, code):
-        xcal = xc.get_calendar(code)
+        # the schedule over Weir's default range for an exchange code: fixed years, not exchange_calendars' own
+        # default relative to today (design 0018, §13)
+        cal = calendars.resolve(code)
+        xcal = xc.get_calendar(code, start=str(cal.start), end=str(cal.end))
         sessions = []
         b0, b1 = xcal.schedule.break_start, xcal.schedule.break_end
         for lab, o, c, bs, be in zip(xcal.schedule.index, schedule_us(xcal, "open"), schedule_us(xcal, "close"),
