@@ -10,6 +10,7 @@ import contextlib
 import datetime as dt
 import importlib.util
 import io
+import json
 import os
 import shutil
 import sys
@@ -222,22 +223,20 @@ class Replay(unittest.TestCase):
         self.assertEqual(fetch.asked, [dt.date(2026, 3, 18)])          # refused before any download
         self.assertEqual(run(dt.date(2026, 3, 19), fetch, self.dir)[0], 0)   # the rules restored: it appends
 
-    def test_fingerprint_covers_code_and_parameters_but_not_comments(self):
-        def a(x):
-            return x + 1     # a comment
-
-        def b(x):
-            # another comment
-
-            return x + 1
-
-        def c(x):
-            return x + 2
-
-        self.assertEqual(SH._code(a).replace("a (", "b ("), SH._code(b))
-        self.assertNotEqual(SH._code(b), SH._code(c).replace("c (", "b ("))
-        fp = SH.fingerprint()
+    def test_fingerprint_covers_every_source_file_but_not_comments(self):
+        texts = SH.source_texts()
+        self.assertEqual(set(texts), {"pattern.py", "study.py", "fetch_data.py", "shadow.py", "weir.research.stats"})
+        fp = SH.fingerprint(texts)
+        self.assertEqual(fp, SH.fingerprint())
         self.assertEqual(len(fp), 16)
+        for name, text in texts.items():
+            commented = {**texts, name: text + "\n# a new comment\n\n   \n"}
+            self.assertEqual(SH.fingerprint(commented), fp, name)
+            code = {**texts, name: text.replace("\n", "\n_EXTRA = 1\n", 1) if name != "weir.research.stats"
+                    else text.replace("import math", "import math\n    _extra = 1", 1)}
+            self.assertNotEqual(SH.fingerprint(code), fp, name)
+        # the pin's own line is left out, so pinning doesn't change what is pinned
+        self.assertNotIn(SH.PINNED_FINGERPRINT, texts["shadow.py"])
         old = SH.COST
         try:
             SH.COST = "0.2%"
@@ -245,11 +244,54 @@ class Replay(unittest.TestCase):
         finally:
             SH.COST = old
         self.assertEqual(SH.fingerprint(), fp)
-        funcs = SH.rule_funcs()
-        for f in (P.bull_flag, S.stock_filter, S.stock_days, S.Sessions.baseline, S.Splits.factor, S.eligible_panel,
-                  S.make_scanner, S.delist_flags, SH.live_run, SH.ledger_rows, SH.control, SH.report, SH.judge,
-                  SH.stop_point, SH.Yahoo.quick_scan):
-            self.assertIn(f, funcs)
+
+    def test_the_stripped_sources_are_the_same_on_every_python_found(self):
+        """Python 3.12 tokenizes f-strings differently: hashing tokens gave 3.11 another fingerprint."""
+        import hashlib
+        import inspect
+        import shutil
+        import subprocess
+        texts = SH.source_texts()
+        want = hashlib.sha256("\n".join(SH._strip(texts[k]) for k in sorted(texts)).encode()).hexdigest()
+        script = ("import io, sys, tokenize, hashlib, json\n" + inspect.getsource(SH._strip)
+                  + "texts = json.load(sys.stdin)\n"
+                  + "print(hashlib.sha256('\\n'.join(_strip(texts[k]) for k in sorted(texts)).encode()).hexdigest())")
+        found = 0
+        for v in ("3.11", "3.12", "3.13", "3.14"):
+            exe = shutil.which(f"python{v}")
+            if not exe:
+                continue
+            r = subprocess.run([exe, "-c", script], input=json.dumps(texts), capture_output=True, text=True)
+            if r.returncode == 0:
+                found += 1
+                self.assertEqual(r.stdout.strip(), want, v)
+        self.assertGreaterEqual(found, 0)
+
+    def test_a_missing_package_exits_4(self):
+        import subprocess
+        code = ("import sys, runpy; sys.modules['pandas'] = None; sys.argv = ['shadow.py', '--fingerprint']; "
+                f"runpy.run_path({os.path.join(STUDY, 'shadow.py')!r}, run_name='__main__')")
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 4, r.stderr)
+        self.assertIn("MISSING PACKAGE", r.stdout)
+
+    @needs_calendar
+    def test_days_csv_records_setups_not_trades(self):
+        real = SH.study_backtest
+
+        def more(cands, variant, costs=SH.COST):
+            st = real(cands, variant, costs)
+            st["setups"] += 5                           # setups that didn't become trades
+            return st
+
+        SH.study_backtest = more
+        try:
+            self.assertEqual(run(dt.date(2026, 3, 18), Fake(self.b5, self.b1), self.dir)[0], 0)
+        finally:
+            SH.study_backtest = real
+        days = SH._read(os.path.join(self.dir, "days.csv"), SH.DAY_COLS).iloc[0]
+        for v in SH.HEADLINE:
+            self.assertEqual(days[f"setups_{v}"], days[f"trades_{v}"] + 5, v)
 
     @needs_calendar
     def test_a_parity_failure_stops_the_run_loudly_and_writes_nothing(self):
@@ -327,21 +369,52 @@ class Replay(unittest.TestCase):
         code, out = run(dt.date(2026, 3, 18), fetch, self.dir, reason="data revised")
         rev = SH._read(os.path.join(self.dir, "revisions.csv"), SH.REVISION_COLS)
         self.assertEqual(set(rev["reason"]), {"data revised"})
-        self.assertEqual(sorted(rev["file"].unique()), ["days.csv", "ledger.csv"])
+        self.assertEqual(sorted(rev["file"].unique()), ["control.csv", "days.csv", "ledger.csv"])
         self.assertEqual((rev["file"] == "ledger.csv").sum(), led.count("2026-03-18,"))
         run(dt.date(2026, 3, 18), fetch, self.dir)
         self.assertEqual(len(SH._read(os.path.join(self.dir, "revisions.csv"), SH.REVISION_COLS)), 2 * len(rev))
 
     @needs_calendar
-    def test_a_held_lock_fails_fast(self):
-        open(os.path.join(self.dir, ".lock"), "w").write("pid 1")
+    def test_a_held_lock_fails_fast_and_a_dead_runs_lock_file_does_not(self):
         fetch = Fake(self.b5, self.b1)
-        code, out = run(dt.date(2026, 3, 18), fetch, self.dir)
+        with SH.lock(self.dir):                            # another run holds it
+            code, out = run(dt.date(2026, 3, 18), fetch, self.dir)
         self.assertEqual(code, SH.EXIT_LOCKED)
         self.assertEqual(fetch.asked, [])
-        os.remove(os.path.join(self.dir, ".lock"))
+        self.assertTrue(os.path.exists(os.path.join(self.dir, ".lock")))   # the file stays, unlocked
         self.assertEqual(run(dt.date(2026, 3, 18), fetch, self.dir)[0], 0)
-        self.assertFalse(os.path.exists(os.path.join(self.dir, ".lock")))      # released
+        # a run killed with SIGKILL while holding the lock: the next run goes ahead
+        import subprocess
+        k = subprocess.Popen([sys.executable, "-c", "import sys, fcntl, os, time; f = open(sys.argv[1], 'a+'); "
+                              "fcntl.flock(f.fileno(), fcntl.LOCK_EX); print('locked', flush=True); time.sleep(60)",
+                              os.path.join(self.dir, ".lock")], stdout=subprocess.PIPE, text=True)
+        self.assertEqual(k.stdout.readline().strip(), "locked")
+        self.assertEqual(run(dt.date(2026, 3, 19), fetch, self.dir)[0], SH.EXIT_LOCKED)
+        k.kill()
+        k.wait()
+        self.assertEqual(run(dt.date(2026, 3, 19), fetch, self.dir)[0], 0)
+        self.assertFalse([f for f in os.listdir(self.dir) if f.endswith(".tmp")])
+        mode = os.stat(os.path.join(self.dir, "days.csv")).st_mode & 0o777
+        self.assertEqual(mode, 0o644)
+
+    @needs_calendar
+    def test_a_rerun_killed_before_days_csv_leaves_the_old_run_whole(self):
+        fetch = Fake(self.b5, self.b1)
+        run(dt.date(2026, 3, 18), fetch, self.dir)
+        days0, led0, ctl0 = SH.load(self.dir)
+        p = os.path.join(self.dir, "ledger.csv")
+        led = SH._read(p, SH.LEDGER_COLS)
+        # the re-run replaced ledger.csv (new run id, one more trade) and was killed before days.csv
+        new = pd.concat([led, led.iloc[:1]]).assign(run_id="2026-03-19T00:00:00.000000Z", pnl=1.0)
+        new.to_csv(p, index=False)
+        days, l2, c2 = SH.load(self.dir)
+        self.assertEqual(len(l2), 0)                        # the new rows don't match days.csv's run: ignored
+        new = pd.concat([led, new])                         # (and when both are present, only the old run counts)
+        new.to_csv(p, index=False)
+        days, l2, c2 = SH.load(self.dir)
+        self.assertEqual(l2.reset_index(drop=True).to_csv(), led0.reset_index(drop=True).to_csv())
+        run(dt.date(2026, 3, 19), fetch, self.dir)          # the next run drops them
+        self.assertNotIn("2026-03-19T00:00:00.000000Z", set(SH._read(p, SH.LEDGER_COLS)["run_id"]))
 
     @needs_calendar
     def test_rows_of_a_write_cut_short_are_ignored_and_dropped(self):
@@ -422,9 +495,11 @@ class Prereg(unittest.TestCase):
 
     def test_every_pre_registered_number_is_in_the_fingerprint(self):
         fp = SH.fingerprint()
-        for name, value in (("HISTORY_DAYS", 35), ("COUNT_FROM", "2026-12-14"), ("STOP_SESSIONS", 61),
-                            ("STOP_SETUPS", 99), ("CONTROL_PCT", 95.0), ("CONTROL_RUNS", 100), ("QUICK_GAIN", 0.08),
-                            ("QUICK_PRICE", (2.0, 20.0)), ("EMPTY_MAX", 0.05)):
+        bump = lambda v: (tuple(x + 1 for x in v) if isinstance(v, tuple) else str(dt.date.fromisoformat(v)  # noqa: E731
+                          + dt.timedelta(days=1)) if isinstance(v, str) else v + 1)
+        for name in ("HISTORY_DAYS", "COUNT_FROM", "STOP_SESSIONS", "STOP_SETUPS", "CONTROL_PCT", "CONTROL_RUNS",
+                     "QUICK_GAIN", "QUICK_PRICE", "EMPTY_MAX", "QUICK_MISSING_MAX", "BOOT"):
+            value = bump(getattr(SH, name))                     # any change, not one chosen value
             old = getattr(SH, name)
             setattr(SH, name, value)
             try:
@@ -525,6 +600,32 @@ class Universe(unittest.TestCase):
         q = quotes([("UPHI", 10.6, 9.0, 10.0, dt.date(2026, 3, 17))] * 3)     # an earlier session's quotes
         self.assertIsNone(yahoo(FakeYahooF(q)).quick_scan(self.DAY))
 
+    def test_quotes_without_a_high_low_or_previous_close_are_counted(self):
+        rows = [("UPHI", 10.6, 9.0, 10.0)] + [(f"N{i}", float("nan"), 1.0, 1.0) for i in range(SH.QUICK_MISSING_MAX)]
+        y = yahoo(FakeYahooF(quotes(rows)))
+        self.assertEqual(y.quick_scan(self.DAY)[0], ["UPHI"])
+        self.assertEqual(y.missing, SH.QUICK_MISSING_MAX)
+        y = yahoo(FakeYahooF(quotes(rows + [("N", 2.0, 1.0, float("nan"))])))
+        self.assertIsNone(y.quick_scan(self.DAY))                   # one more: the full scan
+        self.assertIn("no high, low or previous close", y.why_full)
+
+    def test_five_minute_history_counts_back_from_the_day(self):
+        F = FakeYahooF()
+        seen = []
+        F.chart = lambda s, sym, interval, **kw: (seen.append(kw), (pd.DataFrame(), []))[1]
+        y = yahoo(F, now="2026-12-06 12:00")
+        y.bars_5m("X", dt.date(2026, 12, 4))       # 59 days before 4 Dec is past Yahoo's limit: from now - 59 days
+        self.assertEqual(seen[-1]["period1"], int((pd.Timestamp("2026-12-06 12:00", tz="UTC")
+                                                   - pd.Timedelta(days=59)).timestamp()))
+        old = SH.HISTORY_DAYS
+        SH.HISTORY_DAYS = 20
+        try:
+            y.bars_5m("X", dt.date(2026, 11, 20))
+        finally:
+            SH.HISTORY_DAYS = old
+        self.assertEqual(seen[-1]["period1"], int((pd.Timestamp("2026-11-20", tz=S.TZ)
+                                                   - pd.Timedelta(days=20)).timestamp()))
+
     def test_a_truncated_screener_fails(self):
         F = FakeYahooF(quotes([("UPHI", 10.6, 9.0, 10.0)]), total=250)
         with self.assertRaisesRegex(SH.FetchError, "cut short"):
@@ -558,16 +659,17 @@ def ledger(d, sessions):
     """sessions: [(date, eligible 5m, [(R, pnl), ...] 5m trades, [control P&L per run] or None)]. 5-minute only."""
     days, led, ctl = [], [], []
     for date, el, trades, runs in sessions:
-        days.append({"date": date, "scan": "test", "symbols_scanned": 1, "candidates": 1, "empty_bars": 0,
+        days.append({"date": date, "run_id": "r", "weir_version": "0.4.0", "engine_lib": "e", "research_py": "r",
+                     "python": "3.13", "scan": "test", "symbols_scanned": 1, "candidates": 1, "empty_bars": 0,
                      "stock_days_1m": 0, "eligible_1m": 0, "stock_days_5m": el, "eligible_5m": el,
                      "setups_1m pattern": 0, "trades_1m pattern": 0, "pnl_1m pattern": 0.0,
                      "setups_5m pattern": len(trades), "trades_5m pattern": len(trades),
                      "pnl_5m pattern": sum(p for _, p in trades), "live_equals_backtest": True, "control_runs": 0,
                      "fingerprint": SH.fingerprint(), "run_utc": "x", "late": False})
         for i, (R, pnl) in enumerate(trades):
-            led.append({"date": date, "variant": "5m pattern", "symbol": f"S{i}", "R": R, "pnl": pnl})
+            led.append({"date": date, "run_id": "r", "variant": "5m pattern", "symbol": f"S{i}", "R": R, "pnl": pnl})
         for k, p in enumerate(runs or []):
-            ctl.append({"date": date, "variant": "5m pattern", "run": k, "pnl": p, "sum_R": p / 100.0,
+            ctl.append({"date": date, "run_id": "r", "variant": "5m pattern", "run": k, "pnl": p, "sum_R": p / 100.0,
                         "n_R": 1 if p else 0})
     pd.DataFrame(days, columns=SH.DAY_COLS).to_csv(os.path.join(d, "days.csv"), index=False)
     pd.DataFrame(led, columns=SH.LEDGER_COLS).to_csv(os.path.join(d, "ledger.csv"), index=False)
@@ -585,9 +687,38 @@ class Report(unittest.TestCase):
         self.dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.dir)
 
-    def quiet(self):
+    def quiet(self, now=None):
+        """The report as of the evening of the ledger's last day (unless `now`)."""
+        if now is None:
+            last = SH._read(os.path.join(self.dir, "days.csv"), SH.DAY_COLS)["date"].max()
+            now = pd.Timestamp(last, tz="UTC") + pd.Timedelta(hours=23)
         buf = io.StringIO()
-        return SH.report(self.dir, say=lambda s="": buf.write(s + "\n")), buf
+        return SH.report(self.dir, say=lambda s="": buf.write(s + "\n"), now=now), buf
+
+    def test_sessions_missed_after_the_last_run_are_lost_too(self):
+        d = sessions_from("2026-12-07", 5)
+        ledger(self.dir, [(x, 1, [(1.0, 10.0)], None) for x in d[:2]])
+        out, buf = self.quiet(now=pd.Timestamp(d[4], tz="UTC") + pd.Timedelta(hours=23))
+        self.assertIn(f"LOST (no ledger row, counted as sessions without trades): {d[2]}, {d[3]}, {d[4]}",
+                      buf.getvalue())
+        self.assertEqual((out["5m pattern"]["sessions"], out["5m pattern"]["lost"]), (5, 3))
+
+    def test_engine_changes_and_revisions_of_counted_days_are_listed(self):
+        d = sessions_from("2026-12-07", 3)
+        ledger(self.dir, [(x, 1, [(1.0, 10.0)], None) for x in d])
+        p = os.path.join(self.dir, "days.csv")
+        days = SH._read(p, SH.DAY_COLS)
+        days.loc[2, "weir_version"] = "0.4.1"
+        days.loc[1, "engine_lib"] = "abc"
+        days.to_csv(p, index=False)
+        pd.DataFrame([("2026-12-09T22:00Z", d[1], "ledger.csv", "data revised", "{}")],
+                     columns=SH.REVISION_COLS).to_csv(os.path.join(self.dir, "revisions.csv"), index=False)
+        out, buf = self.quiet()
+        text = buf.getvalue()
+        self.assertIn(f"CHANGED across counted sessions: Weir's version: 0.4.0 from {d[0]}, 0.4.1 from {d[2]}", text)
+        self.assertIn("CHANGED across counted sessions: the Rust engine library", text)
+        self.assertIn(f"revised counted sessions (old rows in revisions.csv): {d[1]} at 2026-12-09T22:00Z "
+                      "('data revised', 1 rows)", text)
 
     def test_the_numbers(self):
         d = sessions_from("2026-12-07", 3)

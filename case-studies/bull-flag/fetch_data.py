@@ -97,11 +97,16 @@ def universe(s: requests.Session, fields=(), price=UNIVERSE_PRICE) -> pd.DataFra
     while total is None or offset < total:
         body = {"size": 250, "offset": offset, "sortField": "ticker", "sortType": "ASC", "quoteType": "EQUITY",
                 "query": query}
+        r = None
         for k in range(6):
-            r = s.post(f"{Q2}/v1/finance/screener", params={"crumb": crumb, "formatted": "false", "lang": "en-US",
-                                                            "region": "US"}, json=body, timeout=30)
-            if r.status_code == 200:
-                break
+            try:
+                r = s.post(f"{Q2}/v1/finance/screener", params={"crumb": crumb, "formatted": "false",
+                                                                "lang": "en-US", "region": "US"}, json=body, timeout=30)
+                if r.status_code == 200:
+                    break
+            except requests.RequestException:      # a timeout or a dropped connection: try again
+                if k == 5:
+                    raise
             time.sleep(2 * 2 ** k)
         r.raise_for_status()
         res = r.json()["finance"]["result"][0]

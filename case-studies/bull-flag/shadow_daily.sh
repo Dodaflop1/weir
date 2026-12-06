@@ -72,6 +72,7 @@ retry() {   # retry a network command 4 times, waiting 2, 4, 8, 16 s
 }
 
 # --- 1. dependencies and the engine -----------------------------------------------------------------------------
+echo "== $(python --version 2>&1) at $(command -v python)" >&2
 echo "== installing dependencies" >&2
 retry python -m pip install -q --disable-pip-version-check numpy pandas requests exchange_calendars >&2 \
   || fail 3 "pip install numpy pandas requests exchange_calendars (network?)"

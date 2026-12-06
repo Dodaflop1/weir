@@ -50,12 +50,19 @@ import io
 import json
 import math
 import os
+import re
 import sys
 import time
 import tokenize
 
-import numpy as np
-import pandas as pd
+try:
+    import numpy as np
+    import pandas as pd
+except ImportError as _e:      # exit 4, not a traceback, in an unattended run
+    if __name__ == "__main__":
+        print(f"MISSING PACKAGE: {_e}. Install them with `pip install numpy pandas requests exchange_calendars`")
+        sys.exit(4)
+    raise
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 for _p in (HERE, os.path.join(HERE, "..", "..", "python")):
@@ -75,7 +82,13 @@ def _study():
     return mod
 
 
-S = _study()
+try:
+    S = _study()
+except ImportError as _e:
+    if __name__ == "__main__":
+        print(f"MISSING PACKAGE: {_e} (study.py needs Weir: run from the repository, after scripts/build_engine.py)")
+        sys.exit(4)
+    raise
 P = S.P
 from weir.research import stats  # noqa: E402
 
@@ -94,21 +107,23 @@ COUNT_FROM = "2026-12-07"    # the first session that counts (the owner approved
                              # 6 December 2026); earlier ledger days are shown but never counted
 QUICK_GAIN = 0.05            # universe: regular-session high at least 5% over Yahoo's previous close ...
 QUICK_PRICE = (1.0, 25.0)    # ... and the day's range touching $1-$25 (the filter: a close 10% up at $2-$20)
-HISTORY_DAYS = 59            # 5-minute bars from this many days before now, as far back as Yahoo serves them (the
-                             # study's range=60d): a thinly traded stock needs them for RVOL_DAYS sessions with bars
+HISTORY_DAYS = 59            # 5-minute bars from this many days before the day (the study's range=60d), but not
+                             # before Yahoo's limit (59 days before now): a thinly traded stock needs them for
+                             # RVOL_DAYS sessions with bars
+QUICK_MISSING_MAX = 25       # more of the day's quotes than this without a high, low or previous close: full scan
 EMPTY_MAX = 0.01             # more than 1% of the candidates without bars fails the run (they all traded that day)
 BOOT = 10_000
 # the fingerprint of the pre-registered rules and pipeline (`python shadow.py --fingerprint`), pinned when the
 # pre-registration was approved: a run refuses to append, and the report refuses a verdict, under any other
-PINNED_FINGERPRINT = "4f9fda3090894367"
+PINNED_FINGERPRINT = "fd240828cd64887c"
 
-LEDGER_COLS = ["date", "variant", "symbol", "entry_time", "exit_time", "entry_price", "exit_price", "qty", "stop",
+LEDGER_COLS = ["date", "run_id", "variant", "symbol", "entry_time", "exit_time", "entry_price", "exit_price", "qty", "stop",
                "target", "reason", "R", "pnl", "R_gross", "pnl_gross"]
-DAY_COLS = ["date", "scan", "symbols_scanned", "candidates", "empty_bars", "stock_days_1m", "eligible_1m", "stock_days_5m",
+DAY_COLS = ["date", "run_id", "scan", "symbols_scanned", "quotes_missing", "candidates", "empty_bars", "stock_days_1m", "eligible_1m", "stock_days_5m",
             "eligible_5m", "setups_1m pattern", "trades_1m pattern", "pnl_1m pattern", "setups_5m pattern",
             "trades_5m pattern", "pnl_5m pattern", "live_equals_backtest", "control_runs", "fingerprint", "run_utc",
-            "late"]
-CONTROL_COLS = ["date", "variant", "run", "pnl", "sum_R", "n_R"]
+            "late", "weir_version", "engine_lib", "research_py", "python"]
+CONTROL_COLS = ["date", "run_id", "variant", "run", "pnl", "sum_R", "n_R"]
 REVISION_COLS = ["revised_utc", "date", "file", "reason", "row"]
 
 # exit codes (1 is left to Python: an uncaught error)
@@ -134,34 +149,43 @@ class Locked(RuntimeError):
 # =============================================================================
 # The rules' fingerprint
 # =============================================================================
-def rule_funcs() -> list:
-    """The code the fingerprint covers: pattern.py's rules, study.py's filter, strategy and data pipeline, and
-    this file's universe, live run, ledger rows, control, stopping rule, report and judgement."""
-    me = sys.modules[__name__]
-    return [P._f, P.pole_state, P.doji_or_star, P.bull_flag, P.high_of_day_before,
-            S.stock_filter, S._orders, S.make_strategy, S.make_scanner, S.stock_days, S.eligible_panel,
-            S.delist_flags, S.Sessions.__init__, S.Sessions.prev_close, S.Sessions.baseline, S.Sessions.at,
-            S.Splits.__init__, S.Splits.factor, S.backtest, S.trade_table, S.control_plan, S.control_entries,
-            S.stop_distances, me.Yahoo.quick_scan, me.Yahoo._could_pass, me.Yahoo.bars_5m, me.Yahoo.bars_1m,
-            me.stock_days, me.real_clock, me.live_run, me.study_backtest, me.ledger_rows, me.control,
-            me.counted_sessions, me.stop_point, me._equity, me._sharpe, me.report, me.judge]
 PATTERN_PARAMS = ("POLE_MIN", "HUGE_BODY", "AVG_BODY_BARS", "FLAG_MIN", "FLAG_MAX", "FLAG_MIN_RED", "RETRACE_MAX",
                   "EMA_LEN", "DOJI_BODY", "STAR_WICK")
 STUDY_PARAMS = ("PRICE_MIN", "PRICE_MAX", "GAIN_MIN", "RVOL_MIN", "RVOL_DAYS", "OPEN", "CLOSE", "DAY_START",
                 "ENTRY_FROM", "ENTRY_UNTIL", "SLEEVE", "STACK_DATE")
 
 
-def _code(fn) -> str:
-    """A function's source as tokens, without comments or blank lines: an edit to a comment keeps the
-    fingerprint, any change to the code (docstrings included) changes it."""
-    src = inspect.getsource(fn)
-    out = []
+SOURCES = ("pattern.py", "study.py", "fetch_data.py", "shadow.py")   # hashed whole, comments stripped
+_PIN = re.compile(r'^PINNED_FINGERPRINT = "[0-9a-f]*"', re.M)
+
+
+def _strip(src: str) -> str:
+    """Source without its comments, trailing whitespace or blank lines. Comments are found by tokenize's COMMENT
+    tokens, whose positions every Python version agrees on (unlike its tokens for f-strings, which changed in
+    3.12), so the result is the same text on any version: an edit to a comment keeps the fingerprint, any change
+    to the code or a docstring changes it."""
+    src = src.replace("\r\n", "\n")
+    lines = src.split("\n")
     for tok in tokenize.generate_tokens(io.StringIO(src).readline):
-        if tok.type in (tokenize.COMMENT, tokenize.NL):
-            continue
-        out.append({tokenize.INDENT: "<in>", tokenize.DEDENT: "<de>", tokenize.NEWLINE: "<nl>"}.get(tok.type,
-                                                                                                    tok.string))
-    return " ".join(out)
+        if tok.type == tokenize.COMMENT:
+            row, col = tok.start
+            lines[row - 1] = lines[row - 1][:col]
+    return "\n".join(line.rstrip() for line in lines if line.strip())
+
+
+def source_texts() -> dict:
+    """{file: its text} for SOURCES, and weir.research.stats (the Sharpe and Lo's interval); shadow.py without
+    the line that pins the fingerprint itself."""
+    from weir import research
+    paths = {"pattern.py": P.__file__, "study.py": S.__file__, "fetch_data.py": os.path.join(HERE, "fetch_data.py"),
+             "shadow.py": os.path.abspath(__file__)}
+    out = {}
+    for name in SOURCES:
+        with open(paths[name], encoding="utf-8") as f:
+            out[name] = f.read()
+    out["shadow.py"] = _PIN.sub('PINNED_FINGERPRINT = ""', out["shadow.py"])
+    out["weir.research.stats"] = inspect.getsource(research.stats)
+    return out
 
 
 def parameters() -> dict:
@@ -176,16 +200,38 @@ def parameters() -> dict:
             "shadow": {"COUNT_FROM": COUNT_FROM, "STOP_SESSIONS": STOP_SESSIONS, "STOP_SETUPS": STOP_SETUPS,
                        "CONTROL_PCT": CONTROL_PCT, "CONTROL_RUNS": CONTROL_RUNS, "HISTORY_DAYS": HISTORY_DAYS,
                        "QUICK_GAIN": QUICK_GAIN, "QUICK_PRICE": list(QUICK_PRICE), "EMPTY_MAX": EMPTY_MAX,
+                       "QUICK_MISSING_MAX": QUICK_MISSING_MAX,
                        "BOOT": BOOT}}
 
 
-def fingerprint() -> str:
-    """sha256 over the code of `rule_funcs()` and `parameters()`; its first 16 hex digits."""
+def fingerprint(texts: dict | None = None) -> str:
+    """sha256 over the whole of pattern.py, study.py, fetch_data.py and shadow.py and weir.research.stats's
+    source (`_strip`-ped), and `parameters()` (the numbers as the running process holds them); its first 16 hex
+    digits. Weir's engine is left out, so a fix to it doesn't stop the run; it is recorded instead
+    (`provenance()`), and `--report` lists any change."""
     h = hashlib.sha256()
-    for fn in rule_funcs():
-        h.update(f"{fn.__qualname__}\n{_code(fn)}\n".encode())
+    for name, text in sorted((texts or source_texts()).items()):
+        h.update(f"{name}\n{_strip(text)}\n".encode())
     h.update(json.dumps(parameters(), sort_keys=True).encode())
     return h.hexdigest()[:16]
+
+
+def _sha_file(path) -> str:
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()[:16]
+    except OSError:
+        return "none"
+
+
+def provenance() -> dict:
+    """What the fingerprint leaves out but the results depend on, for days.csv: Weir's version, the Rust engine
+    library's hash (or "none": the Python engine ran), research.py's hash, and Python's version."""
+    import weir
+    from weir import engine_rust, research
+    lib = engine_rust._LIB_PATH if engine_rust.available() else None
+    return {"weir_version": getattr(weir, "__version__", "?"), "engine_lib": _sha_file(lib) if lib else "none",
+            "research_py": _sha_file(research.__file__), "python": sys.version.split()[0]}
 
 
 # =============================================================================
@@ -243,6 +289,7 @@ class DayData:
     candidates: int
     scan: str
     empty: int = 0
+    missing: int = 0           # the day's screener quotes without a high, low or previous close
 
 
 def _empty_bars() -> pd.DataFrame:
@@ -289,6 +336,7 @@ class Yahoo:
         if self.now - pd.Timestamp(day, tz=TZ) > pd.Timedelta(days=29):
             raise FetchError(f"{day} is more than 29 days ago: Yahoo serves 1-minute bars for the last 30 days only")
         picked = None if self.full else self.quick_scan(day)
+        self.missing = 0
         if picked is None:
             syms, scanned, how = self.full_scan(day)
         else:
@@ -311,7 +359,7 @@ class Yahoo:
         if empty:
             self.say(f"   {len(empty)} candidates without bars: {', '.join(empty)}")
         sp = pd.DataFrame(splits, columns=["symbol", "date", "ratio"]).drop_duplicates()
-        return DayData(day, _long(b1), _long(b5), sp, scanned, len(syms), how, len(empty))
+        return DayData(day, _long(b1), _long(b5), sp, scanned, len(syms), how, len(empty), self.missing)
 
     def _universe(self, **kw):
         """fetch_data.universe, refusing a screener answer cut short (fewer listings than it reported)."""
@@ -342,6 +390,12 @@ class Yahoo:
             return None
         hi, lo, pc = (u[c].astype(float).to_numpy() for c in ("regularMarketDayHigh", "regularMarketDayLow",
                                                                "regularMarketPreviousClose"))
+        missing = int((on_day & (np.isnan(hi) | np.isnan(lo) | np.isnan(pc))).sum())
+        if missing > QUICK_MISSING_MAX:
+            self.why_full = f"{missing} of the day's screener quotes have no high, low or previous close"
+            self.say(f"   {self.why_full}: full scan instead")
+            return None
+        self.missing = missing
         with np.errstate(invalid="ignore"):
             pick = on_day & (hi >= (1 + QUICK_GAIN) * pc) & (hi >= QUICK_PRICE[0]) & (lo <= QUICK_PRICE[1])
         syms = sorted(u["symbol"][pick])
@@ -381,8 +435,9 @@ class Yahoo:
 
     # --- bars --------------------------------------------------------------------------------------------
     def bars_5m(self, sym, day):
-        """5-minute bars from HISTORY_DAYS before now (Yahoo keeps 60 days) until now, and the splits through now."""
-        start = self.now - pd.Timedelta(days=HISTORY_DAYS)
+        """5-minute bars from HISTORY_DAYS before `day` (but not before Yahoo's 60-day limit) until now, and the
+        splits through now."""
+        start = max(pd.Timestamp(day, tz=TZ) - pd.Timedelta(days=HISTORY_DAYS), self.now - pd.Timedelta(days=59))
         return self.F.chart(self.s, sym, "5m", period1=int(start.timestamp()), period2=int(self.now.timestamp()))
 
     def bars_1m(self, sym, day):
@@ -608,7 +663,7 @@ def ledger_rows(day: dt.date, variant: str, run: LiveRun) -> pd.DataFrame:
     hm = lambda x: [pd.Timestamp(v).tz_convert(TZ).strftime("%H:%M") for v in x]  # noqa: E731
     with np.errstate(invalid="ignore", divide="ignore"):
         return pd.DataFrame({
-            "date": str(day), "variant": variant, "symbol": [i.split(" ")[0] for i in t["instrument"]],
+            "date": str(day), "run_id": "", "variant": variant, "symbol": [i.split(" ")[0] for i in t["instrument"]],
             "entry_time": hm(t["entry_time"]), "exit_time": hm(t["exit_time"]),
             "entry_price": t["entry_price"].to_numpy(dtype=float), "exit_price": t["exit_price"].to_numpy(dtype=float),
             "qty": qty, "stop": t["stop"].to_numpy(dtype=float), "target": t["target"].to_numpy(dtype=float),
@@ -631,18 +686,27 @@ def _paths(d: str) -> dict:
 
 def _read(path, cols) -> pd.DataFrame:
     if os.path.exists(path):
-        return pd.read_csv(path, dtype={"date": str}, float_precision="round_trip")   # every digit back
+        text = {c: str for c in ("date", "run_id", "fingerprint", "engine_lib", "research_py", "weir_version", "python",
+                                 "scan", "revised_utc", "row")}      # hashes stay text, even all digits
+        return pd.read_csv(path, dtype=text, float_precision="round_trip")   # every digit back
     return pd.DataFrame(columns=cols)
 
 
+def _committed(df: pd.DataFrame, days: pd.DataFrame) -> pd.Series:
+    """Rows written by the run that days.csv records for their date (days.csv is the commit record)."""
+    ok = set(zip(days["date"].astype(str), days["run_id"].astype(str)))
+    return pd.Series([k in ok for k in zip(df["date"].astype(str), df["run_id"].astype(str))], index=df.index,
+                     dtype=bool)
+
+
 def load(ledger_dir: str) -> tuple:
-    """(days, ledger, control) as committed: days.csv is the commit record, so ledger and control rows of a
-    date without a days.csv row (a write cut short) are ignored."""
+    """(days, ledger, control) as committed: ledger and control rows count only when days.csv records their
+    run for that date, so rows of a write cut short (a new day, or a re-run whose days.csv row never landed)
+    are ignored."""
     p = _paths(ledger_dir)
     days = _read(p["days"], DAY_COLS)
-    ok = set(days["date"].astype(str))
     led, ctl = _read(p["ledger"], LEDGER_COLS), _read(p["control"], CONTROL_COLS)
-    return days, led[led["date"].astype(str).isin(ok)], ctl[ctl["date"].astype(str).isin(ok)]
+    return days, led[_committed(led, days)], ctl[_committed(ctl, days)]
 
 
 def check_fingerprint(ledger_dir: str, fp: str) -> None:
@@ -659,29 +723,35 @@ def check_fingerprint(ledger_dir: str, fp: str) -> None:
 
 
 class lock:
-    """The ledger's lock file, taken before a run starts and released at its end; a second run fails fast. A
-    lock left by a killed run names its process: remove shadow/.lock by hand."""
+    """An OS lock on shadow/.lock (fcntl.flock, or msvcrt.locking on Windows), held for the whole run: a second
+    run fails fast, and the lock goes with the process however it ends (SIGTERM, SIGKILL), so it never goes
+    stale. The file itself stays and is never committed."""
 
     def __init__(self, ledger_dir: str):
         self.path = os.path.join(ledger_dir, ".lock")
+        self.f = None
 
     def __enter__(self):
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        self.f = open(self.path, "a+")
         try:
-            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            held = open(self.path).read().strip() if os.path.exists(self.path) else "?"
-            raise Locked(f"the ledger is locked ({self.path}: {held}); another run is writing it, or one was "
-                         "killed: then remove the lock file") from None
-        with os.fdopen(fd, "w") as f:
-            f.write(f"pid {os.getpid()} since {pd.Timestamp.now(tz='UTC'):%Y-%m-%dT%H:%M:%SZ}")
+            if os.name == "nt":
+                import msvcrt
+                self.f.seek(0)
+                msvcrt.locking(self.f.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self.f.close()
+            self.f = None
+            raise Locked(f"the ledger is locked ({self.path}): another run is writing it") from None
         return self
 
     def __exit__(self, *exc):
-        try:
-            os.remove(self.path)
-        except FileNotFoundError:
-            pass
+        if self.f is not None:
+            self.f.close()            # releases the lock
+            self.f = None
         return False
 
 
@@ -691,6 +761,7 @@ def _write_csv(df: pd.DataFrame, path: str) -> str:
     fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".tmp", dir=os.path.dirname(path))
     with os.fdopen(fd, "w", newline="") as f:
         df.to_csv(f, index=False)
+    os.chmod(tmp, 0o644)         # mkstemp makes it 0600
     return tmp
 
 
@@ -700,22 +771,23 @@ def write_day(ledger_dir: str, day: dt.date, trades: pd.DataFrame, day_row: dict
     revisions.csv (append-only) with `reason`. All files are written to temporary files first, then replaced
     with days.csv last: days.csv is the commit record, and readers ignore other rows without a days.csv row."""
     os.makedirs(ledger_dir, exist_ok=True)
+    for name in os.listdir(ledger_dir):            # temporary files of a run that was killed (we hold the lock)
+        if name.endswith(".tmp"):
+            os.remove(os.path.join(ledger_dir, name))
     p = _paths(ledger_dir)
     days_old = _read(p["days"], DAY_COLS)
-    committed = set(days_old["date"].astype(str))
     stamp = (now if now is not None else pd.Timestamp.now(tz="UTC")).strftime("%Y-%m-%dT%H:%MZ")
     revised, out, replaced = [], {}, {}
     for key, new, cols in (("ledger", trades, LEDGER_COLS), ("control", ctl, CONTROL_COLS),
                            ("days", pd.DataFrame([day_row])[DAY_COLS], DAY_COLS)):
         old = days_old if key == "days" else _read(p[key], cols)
-        dates = old["date"].astype(str)
-        mine = dates == str(day)
-        orphan = ~dates.isin(committed) & ~mine           # left by a write that was cut short: dropped
+        ok = _committed(old, days_old) if key != "days" else pd.Series(True, index=old.index)
+        mine = (old["date"].astype(str) == str(day)) & ok
+        orphan = ~ok                                      # left by a write that was cut short: dropped
         if mine.any():
             replaced[key] = int(mine.sum())
-            if key != "control":                          # the control is reproducible from the seed
-                revised += [(stamp, str(day), f"{key}.csv", reason, json.dumps(r, default=str))
-                            for r in old[mine].to_dict("records")]
+            revised += [(stamp, str(day), f"{key}.csv", reason, json.dumps(r, default=str))
+                        for r in old[mine].to_dict("records")]
         keep = old[~mine & ~orphan]
         df = pd.concat([x for x in (keep, new) if len(x)], ignore_index=True) if len(keep) or len(new) else new
         df = df.reindex(columns=cols)
@@ -782,9 +854,11 @@ def _run_day(day, fetcher, ledger_dir, now, control_runs, reason, fp, say) -> in
         f"[{time.time() - t0:.0f} s]")
     cands = stock_days(data)
     nxt = [c for d, _, c in _sessions(day + dt.timedelta(days=1), day + dt.timedelta(days=10))]
-    row = {"date": str(day), "scan": data.scan, "symbols_scanned": data.scanned, "candidates": data.candidates,
-           "empty_bars": data.empty, "fingerprint": fp, "run_utc": now.strftime("%Y-%m-%dT%H:%MZ"),
-           "control_runs": control_runs, "late": bool(nxt and now > nxt[0])}
+    run_id = now.strftime("%Y-%m-%dT%H:%M:%S.%fZ")       # stamps every row this run writes
+    row = {"date": str(day), "run_id": run_id, "scan": data.scan, "symbols_scanned": data.scanned,
+           "quotes_missing": data.missing, "candidates": data.candidates, "empty_bars": data.empty,
+           "fingerprint": fp, "run_utc": now.strftime("%Y-%m-%dT%H:%MZ"), "control_runs": control_runs,
+           "late": bool(nxt and now > nxt[0]), **provenance()}
     trades, ctl_rows, problems, summary = [], [], [], []
     for variant, (tf, sv) in HEADLINE.items():
         c = cands[tf]
@@ -808,7 +882,8 @@ def _run_day(day, fetcher, ledger_dir, now, control_runs, reason, fp, say) -> in
         row[f"pnl_{variant}"] = float(tr["pnl"].sum()) if len(tr) else 0.0
         summary.append((variant, n_cand, n_el, st["setups"], tr))
         if not problems and control_runs:
-            ctl_rows += [(str(day), variant, k, p, r, n) for k, p, r, n in control(st, variant, day, control_runs)]
+            ctl_rows += [(str(day), run_id, variant, k, p, r, n)
+                         for k, p, r, n in control(st, variant, day, control_runs)]
     if problems:
         raise ParityError("\n".join(f"   {p}" for p in problems))
     row["live_equals_backtest"] = True
@@ -821,8 +896,9 @@ def _run_day(day, fetcher, ledger_dir, now, control_runs, reason, fp, say) -> in
                 f"${r['pnl']:+,.2f}")
     say("   live == backtest, bit for bit: every broker column on every bar, the account and the trades (Weir's "
         "backtest of the live log, and study.py's pipeline)")
-    write_day(ledger_dir, day, pd.concat([t for t in trades if len(t)], ignore_index=True) if any(len(t) for t in trades)
-              else pd.DataFrame(columns=LEDGER_COLS), row, pd.DataFrame(ctl_rows, columns=CONTROL_COLS), say,
+    led = (pd.concat([t for t in trades if len(t)], ignore_index=True) if any(len(t) for t in trades)
+           else pd.DataFrame(columns=LEDGER_COLS)).assign(run_id=run_id)[LEDGER_COLS]
+    write_day(ledger_dir, day, led, row, pd.DataFrame(ctl_rows, columns=CONTROL_COLS), say,
               reason, now)
     say(f"   written to {_show(ledger_dir)}/ [{time.time() - t0:.0f} s]" + ("  (a late run: after the next session's "
                                                                           "close)" if row["late"] else ""))
@@ -845,15 +921,19 @@ def reference_R(path: str) -> pd.DataFrame:
     return pd.read_csv(path) if os.path.exists(path) else pd.DataFrame(columns=["variant", "date", "symbol", "R"])
 
 
-def counted_sessions(days: pd.DataFrame) -> tuple:
-    """(the sessions that count, the lost ones): every NYSE session from COUNT_FROM to the ledger's last day,
-    by Weir's calendar. A session with no days.csv row is lost: it counts toward the stopping rule as a
-    session with no setups and no trades, so it can't push the stop back. Re-running it later (while Yahoo still
-    serves its bars) fills it in, marked `late`."""
+def counted_sessions(days: pd.DataFrame, now: pd.Timestamp) -> tuple:
+    """(the sessions that count, the lost ones): every NYSE session from COUNT_FROM to the latest one closed by
+    `now` (or the ledger's last day, if later), by Weir's calendar. A session with no days.csv row is lost: it
+    counts toward the stopping rule as a session with no setups and no trades, so a failure, or runs that stopped
+    altogether, can't push the stop back. Re-running it later (while Yahoo still serves its bars) fills it in,
+    marked `late`."""
     done = sorted(d for d in days["date"].astype(str) if d >= COUNT_FROM)
-    if not done:
+    last = str(latest_session(now))
+    if done and done[-1] > last:
+        last = done[-1]
+    if last < COUNT_FROM:
         return [], []
-    cal = [str(d) for d, _, _ in _sessions(dt.date.fromisoformat(COUNT_FROM), dt.date.fromisoformat(done[-1]))]
+    cal = [str(d) for d, _, _ in _sessions(dt.date.fromisoformat(COUNT_FROM), dt.date.fromisoformat(last))]
     have = set(done)
     return cal, [d for d in cal if d not in have]
 
@@ -868,11 +948,13 @@ def stop_point(sessions: list, setups: dict) -> tuple:
     return list(sessions), False
 
 
-def report(ledger_dir: str = LEDGER_DIR, say=print) -> dict:
+def report(ledger_dir: str = LEDGER_DIR, say=print, now: pd.Timestamp | None = None) -> dict:
     """The counted sessions per variant, cut at its stopping point: trades, win rate, R, P&L, the Sharpe with
     Lo's interval, the random-entry control on the same sessions and the backtest's R; the verdict once a
     variant has stopped and only under the pinned fingerprint."""
+    now = now if now is not None else pd.Timestamp.now(tz="UTC")
     days, led, ctl = load(ledger_dir)
+    revisions = _read(_paths(ledger_dir)["revisions"], REVISION_COLS)
     ref = reference_R(REFERENCE)
     fp = fingerprint()
     say(f"BULL FLAG SHADOW RUN: the ledger in {_show(ledger_dir)}/ (rules fingerprint now {fp}, pre-registered "
@@ -884,8 +966,19 @@ def report(ledger_dir: str = LEDGER_DIR, say=print) -> dict:
     if early:
         say(f"   {len(early)} sessions before {COUNT_FROM} (the pre-registration's start) are not counted: "
             f"{', '.join(early)}")
-    sessions, lost = counted_sessions(days)
+    sessions, lost = counted_sessions(days, now)
     days = days[days["date"].astype(str) >= COUNT_FROM]
+    for col, what in (("weir_version", "Weir's version"), ("engine_lib", "the Rust engine library (none: Python)"),
+                      ("research_py", "weir/research.py"), ("python", "Python")):
+        vals = days[col].astype(str).unique() if col in days and len(days) else []
+        if len(vals) > 1:
+            first = days.groupby(days[col].astype(str))["date"].min().sort_values()
+            say(f"   CHANGED across counted sessions: {what}: " + ", ".join(f"{v} from {d}" for v, d in first.items()))
+    rv = revisions[revisions["date"].astype(str) >= COUNT_FROM] if len(revisions) else revisions
+    if len(rv):
+        g = rv.groupby(["date", "revised_utc", "reason"]).size()
+        say("   revised counted sessions (old rows in revisions.csv): " + "; ".join(
+            f"{d} at {t} ({r!r}, {n} rows)" for (d, t, r), n in g.items()))
     fps = sorted(set(days["fingerprint"].astype(str)))
     refused = [x for x in (f"the current rules' fingerprint is {fp}" if fp != PINNED_FINGERPRINT else None,
                            f"the ledger holds sessions under {', '.join(f for f in fps if f != PINNED_FINGERPRINT)}"
@@ -1083,9 +1176,10 @@ def daily(fetcher, ledger_dir: str, *, day: dt.date | None = None, now: pd.Times
             next((c for c in codes if c), EXIT_OK))
     days, led, _ = load(ledger_dir)
     rep = []
-    report(ledger_dir, say=lambda s="": rep.append(s))
+    report(ledger_dir, say=lambda s="": rep.append(s), now=now)
     md = [f"## Bull flag shadow run: {target}", "",
-          f"Engine: **{engine}**. Rules fingerprint {fingerprint()} (pre-registered {PINNED_FINGERPRINT}). "
+          f"Engine: **{engine}**; Python {sys.version.split()[0]}, Weir {provenance()['weir_version']}. Rules "
+          f"fingerprint {fingerprint()} (pre-registered {PINNED_FINGERPRINT}). "
           f"Run at {now:%Y-%m-%d %H:%M} UTC. Result: **{'OK' if code == 0 else f'FAILED (exit {code})'}**."]
     md += [""] + [f"- {n}" for n in notes] if notes else []
     for d, c in results:
