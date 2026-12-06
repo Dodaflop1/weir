@@ -219,7 +219,7 @@ Without `--day`, a run on a weekend or a holiday prints "not a session" and exit
 
 1. Installs `numpy pandas requests exchange_calendars` and builds the Rust engine; if the build fails, the Python engine runs, and the summary names the engine.
 2. Restores the ledger from the data branch `bull-flag-shadow-ledger` into a separate git worktree. The first run starts empty, and the ledger never goes to main.
-3. Runs `shadow.py --daily`: the latest completed session, then every session from `COUNT_FROM` without a ledger row that Yahoo still serves, oldest first. Older ones stay lost. A session already in the ledger isn't run again, so a second run is a no-op; `--day D --reason ...` re-runs one as a recorded revision.
+3. Runs `shadow.py --daily`: the latest completed session, then every session from `COUNT_FROM` without a ledger row that Yahoo still serves, oldest first. Older ones stay lost. A session already in the ledger isn't run again, so a second run is a no-op; `--day D --reason ...` re-runs one as a recorded revision. A network or data failure (exit 3) is usually transient, so the script tries again after 2 and then 5 minutes; a retry only redoes what failed, and the summary lists the attempts.
 4. Commits the ledger's CSVs and the day's markdown summary (`shadow/summaries/YYYY-MM-DD.md`) to the data branch in one plain commit and pushes, retrying network errors.
 5. Prints the summary, ending with the commit sha. The same text is in `$SHADOW_SUMMARY` (default `/tmp/bull-flag-shadow-summary.md`).
 
