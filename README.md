@@ -173,7 +173,7 @@ One broken value never causes a cascade of follow-on errors. `weir explain W0102
 | W0209 | arithmetic on a `Category` (`sector + 1`, `lag(sector, 1)`); a `by=` that is not a `Category` |
 | W0210 | a tick size whose numerator or denominator exceeds 2^53 (`Price(tick=1e-30)`) |
 | W0211 | a stateful op whose input mixes a higher timeframe with other clocks (`rolling_mean(day.last(close) - close, 20)`) without `on=` |
-| W0212 | an invalid timeframe: `"3D"`, no `bar=`, a period that isn't a whole number of bars, or a calendar not built yet |
+| W0212 | an invalid timeframe: `"3D"`, no `bar=`, a period that isn't a whole number of bars on `"24/7"`, an unknown time zone or exchange code (or `exchange_calendars` not installed) |
 | W0213 | a developing bar (`day.so_far.*`) read by an indicator on the higher timeframe, where a completed bar is meant |
 | W0301 | non-integer, non-constant or too-small windows and lags; a window that is not a duration (`"5 minutes"`, `"0s"`) |
 | W0302 | using a condition as a number, or a number as a condition |
@@ -461,9 +461,24 @@ def daily_trend(t: Time, close: Price) -> Bool:
 - **Accessors:** `first`, `last`, `max`, `min`, `sum`, `count`, `ohlc(open, high, low, close)`, plus `closed` (true on the closing rows), `start`, `end` and `date`. NaNs are skipped as in pandas, a day with no rows makes no bar, and a stream that starts mid-day drops that partial first day.
 - **The developing bar has its own name.** `day.so_far.max(high)` is today's high so far, including this bar. It can't pass for a completed bar: an indicator on the daily clock that reads it is error W0213.
 - **Indicators on the daily clock.** Every value has a clock. `lag`, `rolling_*`, `ema`, `scan`, `bars_since` and time windows whose inputs tick on `day` step once per day: `lag(day.last(close), 1)` is the day before yesterday's close, and `rolling_mean(d_close, "30d")` spans 30 days by label. Stateless combinations (`close > d_close`) run on every bar and read the held value. A stateful op whose input mixes clocks (`rolling_mean(day.last(close) - close, 20)`: 20 of what?) is error W0211 until you write `on=day` or `on="bar"`.
-- **`bar=` is a declaration about the data.** A backtest checks that no two rows are closer than `bar` and raises otherwise, and live rejects such an update. Bars that straddle a boundary (15-minute bars stamped at :07) warn W0909.
-- **What's built:** the `"24/7"` calendar in UTC (periods that divide a day, `"1D"`, and `"1W"` from Monday 00:00 UTC) on the Python engine, for single instruments and panels. `engine="auto"` picks Python for these signals; `engine="rust"` and `save()` refuse them until the Rust phase. Exchange calendars (NYSE sessions and holidays, CME and FX days), time zones and months come next ([design 0018](docs/design/0018-timeframes.md)).
-- **Tested** against `pandas.resample(label="left", closed="left")` shifted to each closing row, and against cumulative group ops for `so_far`, with causality, prefix and backtest == live checks on random programs and data with gaps and NaNs. Planted bugs (the developing bar used as the completed one, a close one bar late, a schedule that repaints, a batch path that resamples and forward-fills) are each caught.
+- **`bar=` is a declaration about the data.** A backtest checks that no two rows are closer than `bar` and raises otherwise, and live rejects such an update. Bars that straddle a boundary (15-minute bars stamped at :07, or hourly bars at :00 on a 09:30 open) warn W0909.
+- **Calendars.** The default, `"24/7"`, closes days at 00:00 UTC and weeks on Monday 00:00 UTC; `tz=` gives local days, weeks and months instead (`timeframe("1D", tz="America/New_York", bar="1h")`: 23-, 24- or 25-hour days). Exchanges come from the optional `exchange_calendars` package (`pip install weir-signals[calendars]`), with their holidays and half days; `"FX"` is built in; `Calendar` describes your own:
+
+  ```python
+  from weir import Calendar, timeframe
+
+  # inside a @signal:
+  rth = timeframe("1D", calendar="XNYS", bar="30min")    # 09:30-16:00 New York; a half day closes on the 12:30-13:00 bar
+  nq = timeframe("1D", calendar="CMES", bar="1h")        # 17:00-16:00 Chicago; Sunday evening is Monday's session
+  fx = timeframe("1W", calendar="FX", bar="1h")          # Sunday 17:00 to Friday 17:00 New York
+  mine = Calendar.session("Asia/Tokyo", "09:00", "15:30", breaks=("11:30", "12:30"),
+                          holidays=["2025-01-01"], early_closes={"2025-12-30": "11:30"})
+  tse = timeframe("1h", calendar=mine, bar="30min")      # hours from the open, a new run after the break
+  ```
+
+  A `"1D"` bar is one session, and `day.date` is its **trading date**: for futures and FX, the date the session ends, as the exchanges label it. A fixed period (`"1h"`) cuts each session from its open, the last piece cut at the close. `"1W"` and `"month"` span the sessions of an ISO week or a month, so a week with a Friday holiday closes on Thursday's last bar. Rows outside every session (pre-market, a lunch break, the CME's 16:00-17:00 break, weekends) belong to no bar, on every timeframe, weekly and monthly included: they move the clock (a bar whose last row is missing closes on them) but count in nothing, and `so_far` is NaN there. `hours="extended"` includes the pre- and post-market of a `Calendar` that defines them (`Calendar(..., extended=...)`). A calendar compiles into a table of bucket bounds over its range (its own for an exchange, 1970-2099 by default for yours); a row outside it is an error in backtests and live, never a guess. An exchange code such as `"XNYS"` uses `exchange_calendars`' default range, which ends about a year after today, so its table depends on when it was built: for reproducible tables, pass the range yourself, `calendar=Calendar.exchange("XNYS", start="2015-01-01", end="2026-12-31")`.
+- **What's built:** every calendar above on the Python engine, for single instruments and panels. `engine="auto"` picks Python for these signals; `engine="rust"` and `save()` refuse them until the Rust phase ([design 0018](docs/design/0018-timeframes.md)).
+- **Tested** against `pandas.resample(label="left", closed="left")` shifted to each closing row, and against cumulative group ops for `so_far`, with causality, prefix and backtest == live checks on random programs and data with gaps and NaNs. Calendars are tested against `exchange_calendars`' own schedules (XNYS, CMES, XLON), against pandas' local time in 20 zones around every DST change from 2000 to 2030 (Lord Howe's 30-minute shift included), and on random calendars with sessions across midnight, breaks, holidays, half days and late opens. Planted bugs (the developing bar used as the completed one, a close one bar late, a schedule that repaints, a batch path that resamples and forward-fills, a futures session labelled by the day it opens, a half day closed at 16:00, DST as a fixed offset) are each caught.
 
 ## Recursive state: `scan`
 
@@ -783,6 +798,7 @@ Weir 0.4 is a working core, not a finished product. The priorities below come fr
 
 **On `main`, not yet released** (install from GitHub, see [Installation](#installation))
 - [x] **Higher timeframes, phase 1** ([design 0018](docs/design/0018-timeframes.md)): `timeframe("1D", bar="15min")`, completed and `so_far` bars, indicators on the daily clock, for the 24/7 UTC calendar on the Python engine (see [Higher timeframes](#higher-timeframes)).
+- [x] **Higher timeframes, phase 2** ([design 0018](docs/design/0018-timeframes.md)): calendars: `"24/7"` in any time zone, `"FX"`, exchange calendars through `exchange_calendars` (`pip install weir-signals[calendars]`: NYSE holidays and half days, CME days labelled by the day they end), `Calendar` objects, and `"month"`, on the Python engine (see [Higher timeframes](#higher-timeframes)).
 - [x] **Two exits in one bar, phase 1** ([design 0016](docs/design/0016-two-exits-per-bar.md)): stop-and-reverse strategies with `exit_on_close=` and with sleeves (delistings), on the Python engine (see [Strategies](#strategies-orders-fills-and-costs)).
 - [x] **Two exits in one bar in Rust**, phase 2 ([design 0016](docs/design/0016-two-exits-per-bar.md)): the Rust engine runs them bit for bit with Python, from Python (`engine="auto"` picks Rust) and from saved files (IR 10, 18 broker outputs), with snapshots.
 - [x] **A delisting always closes the position** (LUC-64): with sleeves, a position open on an instrument's delisting bar is closed at its close even when the strategy's `exit_on_close` is NaN there (it used to stay open); the same for a portfolio's `Weights(delist=...)`. Programs saved before keep their meaning. **Upgrading a live strategy:** a sleeve strategy with `exit_on_close`, or a portfolio with `delist=`, recompiled from source has a new program fingerprint, so `weir.load_state` refuses a snapshot saved before the upgrade (`WrongProgramError`; Rust's `Stream::restore` refuses it the same way): restart it by replaying its history instead (`live.warmup(log)` for a strategy).
@@ -790,7 +806,7 @@ Weir 0.4 is a working core, not a finished product. The priorities below come fr
 - [x] **Parameter sweeps**, phase 2 of [design 0017](docs/design/0017-parameter-sweeps.md): `weir.sweep` runs thousands of settings across worker processes (fork or spawn, so Windows too), each row bit for bit its setting run alone, with the statistics above as methods and `report()` (see [Running the search](#running-the-search-weirsweep)).
 
 **Later**
-- [ ] **Higher timeframes'** later phases ([design 0018](docs/design/0018-timeframes.md)): exchange calendars and time zones, the Rust engine and saved programs, `fresh` for panels, and the validation in the TradingView study.
+- [ ] **Higher timeframes'** later phases ([design 0018](docs/design/0018-timeframes.md)): the Rust engine and saved programs (calendars included), `fresh` for panels, and the validation in the TradingView study.
 - [ ] **Parameter sweeps'** later phases ([design 0017](docs/design/0017-parameter-sweeps.md), phases 3–6): walk-forward switching costs from the settings' holdings and the best-vs-best random-entry control, the TradingView case-study rerun, and intraday panel sweeps after sparse panels.
 - [ ] The **portfolio broker's** later phases ([design 0015](docs/design/0015-portfolio-broker.md)): lots and minimum orders, live portfolios.
 - [ ] The **reversing case-study strategies on the panel**: UT Bot and EWO/RSI as published, on case study 3's 709 coins ([design 0016](docs/design/0016-two-exits-per-bar.md), phase 3).
