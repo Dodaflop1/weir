@@ -17,6 +17,12 @@
 //!   on a tick where it holds more points than it ever has before.
 //! - Snapshots: `snapshot_len` and `snapshot_into` a big-enough buffer
 //!   allocate nothing (`restore` may), for streams and panels.
+//! - A live portfolio (design 0015, D13) that trades, on the golden panel
+//!   `v9_portfolio`: with its lanes reserved, only a cross-section where an
+//!   instrument lists allocates (that lane's kernel state, the documented
+//!   exception), and snapshots and a restored stream allocate nothing; a
+//!   long/short book that busts and liquidates, `PanelStream::portfolio_orders`
+//!   included, allocates nothing either.
 
 // Not in the published crate, so not bound by its `rust-version` (Cargo.toml).
 #![allow(clippy::incompatible_msrv)]
@@ -432,4 +438,121 @@ fn each_kind_is_covered() {
                "rstd", "rmin"] {
         assert!(seen.contains(op), "no generated program uses `{op}`");
     }
+}
+
+/// One cross-section of a panel: the values lane-major, and the presence of each lane.
+type Section = (Vec<f64>, Vec<bool>);
+
+/// The cross-sections of `v9_portfolio.panel-golden` (design 0015's golden
+/// panel), as `(values lane-major, presence)`, a lane added when it first
+/// appears, and the number of lanes.
+fn golden_portfolio_sections() -> (Program, Vec<Section>, usize) {
+    let dir = common::golden_dir();
+    let program = Program::load(dir.join("v9_portfolio.weir-ir")).unwrap();
+    let text = std::fs::read_to_string(dir.join("v9_portfolio.panel-golden")).unwrap();
+    let mut lines = text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty());
+    let head: Vec<usize> = lines.next().unwrap().split_whitespace().skip(1).step_by(2)
+        .map(|v| v.parse().unwrap()).collect();
+    let (lanes, rows, n) = (head[0], head[1], program.inputs().len());
+    let mut values = vec![f64::NAN; rows * lanes * n];
+    let mut presence = vec![false; rows * lanes];
+    for line in lines {
+        let (at, rest) = line.split_once(':').unwrap();
+        let at: Vec<usize> = at.split_whitespace().map(|v| v.parse().unwrap()).collect();
+        let ins = rest.split_once("->").unwrap().0;
+        for (c, v) in ins.split_whitespace().enumerate() {
+            values[(at[0] * lanes + at[1]) * n + c] = f64::from_bits(u64::from_str_radix(v, 16).unwrap());
+        }
+        presence[at[0] * lanes + at[1]] = true;
+    }
+    let mut listed = 0;
+    let sections = (0..rows)
+        .map(|r| {
+            if let Some(l) = (0..lanes).rev().find(|&l| presence[r * lanes + l]) {
+                listed = listed.max(l + 1);
+            }
+            (values[r * lanes * n..(r * lanes + listed) * n].to_vec(), presence[r * lanes..r * lanes + listed].to_vec())
+        })
+        .collect();
+    (program, sections, lanes)
+}
+
+#[test]
+fn a_live_portfolio_allocates_only_when_an_instrument_lists() {
+    let (program, sections, lanes) = golden_portfolio_sections();
+    let k = program.outputs().len();
+    let order = program.output_index("order").unwrap();
+    let mut panel = program.panel_stream();
+    panel.reserve_lanes(lanes);
+    let mut outs: Vec<Vec<f64>> = sections.iter().map(|(_, p)| vec![0.0; p.len() * k]).collect();
+    let (mut listings, mut intents, mut steady) = (0, 0, 0);
+    let mut buf = vec![0u8; 1 << 16];
+    for (r, ((values, presence), out)) in sections.iter().zip(&mut outs).enumerate() {
+        let lists = presence.len() > panel.lanes();
+        let (res, allocs) = allocations(|| {
+            panel.update(values, presence, out).map_err(|e| e.to_string())?;
+            panel.snapshot_into(&mut buf).map(drop).map_err(|e| e.to_string())
+        });
+        res.unwrap();
+        if lists {
+            listings += 1; // the documented exception: the new lane's kernel state
+        } else {
+            assert_eq!(allocs, 0, "row {r}: {allocs} allocations in a cross-section where no instrument lists");
+            steady += 1;
+        }
+        intents += out.chunks(k).filter(|o| o[order] != 0.0 && !o[order].is_nan()).count();
+    }
+    assert!(listings >= 3 && steady > 30 && intents > 20, "{listings} listings, {steady} rows, {intents} intents");
+
+    // restored mid-stream, with its lanes reserved again, it continues without allocating
+    let half = sections.len() / 2;
+    let mut b = program.panel_stream();
+    for (values, presence) in &sections[..half] {
+        b.update(values, presence, &mut vec![0.0; presence.len() * k]).unwrap();
+    }
+    let mut c = PanelStream::restore(&program, &b.snapshot()).unwrap();
+    c.reserve_lanes(lanes);
+    for (r, (values, presence)) in sections.iter().enumerate().skip(half) {
+        let mut out = vec![0.0; presence.len() * k];
+        let lists = presence.len() > c.lanes();
+        let (res, allocs) = allocations(|| c.update(values, presence, &mut out));
+        res.unwrap();
+        assert!(lists || allocs == 0, "row {r}: {allocs} allocations in a restored live portfolio");
+    }
+    assert_eq!(c.snapshot(), panel.snapshot(), "the restored portfolio ends in the same state");
+}
+
+#[test]
+fn a_bust_portfolio_liquidates_without_allocating() {
+    // tests/fixtures/portfolio_long_short.weir-ir: A long, B short; B triples, the account busts at day 2's close,
+    // A closes at day 3's open, B (absent there) at day 4's
+    let program = Program::load(common::golden_dir().join("..").join("fixtures").join("portfolio_long_short.weir-ir"))
+        .unwrap();
+    let k = program.outputs().len();
+    let (t, n) = (true, f64::NAN);
+    let rows: Vec<Section> = vec![
+        (vec![10.0, 10.0, 1.0, 1.0, 0.0, 10.0, 10.0, -1.0, 1.0, 0.0], vec![t, t]),
+        (vec![10.0, 10.0, 1.0, 0.0, 0.0, 10.0, 10.0, -1.0, 0.0, 0.0], vec![t, t]),
+        (vec![10.0, 9.0, 1.0, 1.0, 0.0, 10.0, 22.0, -1.0, 1.0, 0.0], vec![t, t]),
+        (vec![9.0, 9.0, 1.0, 1.0, 0.0, n, n, n, n, n], vec![t, false]),
+        (vec![9.0, 9.0, 1.0, 1.0, 0.0, 22.0, 22.0, -1.0, 1.0, 0.0], vec![t, t]),
+    ];
+    let mut panel = program.panel_stream();
+    panel.reserve_lanes(2);
+    let mut out = vec![0.0; 2 * k];
+    let mut orders = [0.0; 2];
+    let mut buf = vec![0u8; 1 << 12];
+    panel.update(&rows[0].0, &rows[0].1, &mut out).unwrap(); // both instruments list: allocates (the exception)
+    let mut liquidations = 0;
+    for (r, (values, presence)) in rows.iter().enumerate().skip(1) {
+        let (res, allocs) = allocations(|| {
+            panel.update(values, presence, &mut out).map_err(|e| e.to_string())?;
+            panel.portfolio_orders(&mut orders).map_err(|e| e.to_string())?;
+            panel.snapshot_into(&mut buf).map(drop).map_err(|e| e.to_string())
+        });
+        res.unwrap();
+        assert_eq!(allocs, 0, "row {r}: {allocs} allocations");
+        liquidations += orders.iter().filter(|&&q| q != 0.0).count() * usize::from(out[k - 1] == 1.0);
+    }
+    assert_eq!(liquidations, 3, "A and B at the bust, then B again"); // stopped is the last output
 }

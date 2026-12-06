@@ -40,6 +40,8 @@ def assert_plain_stats(test, stats):
             test.assertEqual([type(v) for v in value], [float, float], key)
         elif key == "trades":
             test.assertIs(type(value), int, key)
+        elif key == "ruined":   # the bar the account was ruined at (LUC-69): None when it never is
+            test.assertIsNone(value, key)
         else:
             test.assertIs(type(value), float, key)
     test.assertNotIn("np.", repr(stats))

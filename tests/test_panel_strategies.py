@@ -520,6 +520,7 @@ class Hand(unittest.TestCase):
         st = res.stats()
         self.assertEqual(st["trades"], len(res.trades))
         self.assertAlmostEqual(st["return_pct"], (res.equity.iloc[-1] / s.capital - 1) * 100)
+        self.assertIsNone(st.pop("ruined"))   # LUC-69: the account never reaches zero here
         self.assertTrue(all(type(v) in (float, int, tuple) for v in st.values()), st)
         self.assertNotIn("np.", repr(st))
         with self.assertRaises(KeyError):

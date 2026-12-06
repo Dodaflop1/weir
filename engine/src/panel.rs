@@ -697,9 +697,27 @@ impl Rows {
         }
     }
 
+    /// The first portfolio node's order for the next open, per lane, into
+    /// `out` (one entry per lane): see `Portfolio::next_order`. False, and
+    /// nothing written, for a program without a portfolio.
+    pub fn portfolio_orders(&self, out: &mut [f64]) -> bool {
+        for (_, c) in &self.cross {
+            if let Cross::Portfolio(p) = c {
+                for (j, o) in out.iter_mut().enumerate() {
+                    *o = p.state.next_order(j);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
     /// The state of every portfolio node, in node order (for snapshots,
     /// after the lanes').
     pub fn save_cross(&self, w: &mut Writer) {
+        if planted(Bug::PortfolioNotSaved) {
+            return;
+        }
         for (_, c) in &self.cross {
             if let Cross::Portfolio(p) = c {
                 p.state.save(w);
@@ -709,6 +727,9 @@ impl Rows {
 
     /// Load what `save_cross` wrote, once every lane has been added.
     pub fn load_cross(&mut self, r: &mut Reader) -> Result<(), SnapshotError> {
+        if planted(Bug::PortfolioNotSaved) {
+            return Ok(());
+        }
         for (_, c) in &mut self.cross {
             if let Cross::Portfolio(p) = c {
                 p.state.load(r)?;

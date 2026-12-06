@@ -707,7 +707,9 @@ class Result:
 
     def stats(self, periods=252, freq="B") -> dict:
         """Sharpe (with a 95% CI), return, max drawdown, trade count, win rate,
-        profit factor, and the Sharpe of each half; see ``weir.research.stats``."""
+        profit factor, the Sharpe of each half, and ``ruined``: the first bar
+        whose equity is zero or below (None if none), after which nothing
+        counts (W0910); see ``weir.research.stats``."""
         from .research import stats
         return stats(self.equity, self.trades["pnl"].to_numpy(), self.capital, periods=periods, freq=freq)
 
@@ -789,7 +791,8 @@ class PanelResult:
 
     def stats(self, periods=252, freq="B") -> dict:
         """``Result.stats`` for the whole account: the account's equity, every
-        instrument's closed trades, and ``capital``."""
+        instrument's closed trades, and ``capital``. ``ruined`` is the account's;
+        a sleeve's own is in ``res[name].stats()``."""
         from .research import stats
         return stats(self.equity, self.trades["pnl"].to_numpy(dtype=float), self.capital, periods=periods, freq=freq)
 

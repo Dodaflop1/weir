@@ -955,6 +955,34 @@ impl PanelStream {
         self.rows.lanes() - 1
     }
 
+    /// A live portfolio's orders for the next open (design 0015, D13), one
+    /// per lane, into `out`: the signed units to send, 0 for none. They are
+    /// the `order` output of each lane (the rebalance just decided), except
+    /// after the account went bust: then every lane still holding units, an
+    /// absent one included, has `-units` (its liquidation), until it fills.
+    /// Read them after [`PanelStream::update`]. Returns `Ok(false)`, writing
+    /// nothing, for a program without a portfolio, and a
+    /// [`TickError::OutputCount`] unless `out` has one entry per lane.
+    /// Never allocates or panics.
+    ///
+    /// ```
+    /// # use weir_signals::Program;
+    /// # let ir = "weir-ir 7\nsignal demeaned\ninput 0 close Price\noutput 0 value Price\n\
+    /// #           inputs 1\nlanes 1\nnodes 4\ninput 0 1 0.0\nconst 0 1 nan\nconst 0 1 nan\n\
+    /// #           cs_demean 3 0 1 2 0\noutput 3\n";
+    /// let live = Program::from_ir(ir)?.panel_stream();
+    /// let mut orders = vec![0.0; live.lanes()];
+    /// assert!(!live.portfolio_orders(&mut orders)?); // not a portfolio
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn portfolio_orders(&self, out: &mut [f64]) -> Result<bool, TickError> {
+        let lanes = self.rows.lanes();
+        if out.len() != lanes {
+            return Err(TickError::OutputCount { expected: lanes, got: out.len() });
+        }
+        Ok(self.rows.portfolio_orders(out))
+    }
+
     /// Reserve room for `lanes` lanes in total, so that the scratch space
     /// doesn't grow when they are added. Each new lane still allocates its
     /// own kernel state.
