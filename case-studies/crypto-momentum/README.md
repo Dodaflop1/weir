@@ -122,15 +122,15 @@ A positive Sharpe next to a negative annual return isn't a mistake. These portfo
 
 The table above uses the published rules: fills at Monday's close, the fee on the pre-trade turnover, delisted coins held to the next Monday, fully invested. The same portfolios under Weir's defaults (filled at Tuesday's 00:00 UTC open, each fill paying the fee on its own notional, a coin with no bar left alone, a delisting closed at its last close, 1% of equity kept in cash), at 0.1% per side, on the full universe. The full output is section C of [results.txt](results.txt), from a run on 6 December 2026 on the same data.
 
-| Portfolio | Lookback | Sharpe, published → defaults | Annual return, published → defaults | Delisted holdings closed |
+| Portfolio | Lookback | Sharpe, published → defaults | Annual return, published → defaults | Positions closed at a delisting |
 |---|---:|---|---|---:|
-| Long/short (theoretical) | 7d | −0.52 → **−0.52** | −30% → −30% | 93 |
-| | 14d | −0.43 → **−0.43** | −27% → −27% | 87 |
-| | 28d | −0.09 → **−0.09** | −15% → −14% | 83 |
-| Long-only top quintile | 7d | +0.12 → **+0.12** | −24% → −24% | 17 |
-| | 14d | +0.19 → **+0.20** | −19% → −18% | 12 |
-| | 28d | +0.23 → **+0.24** | −16% → −15% | 10 |
-| Equal-weight liquid universe | | +0.45 → **+0.45** | +1% → +1% | 103 |
+| Long/short (theoretical) | 7d | −0.52 → **−0.52** | −30% → −30% | 138 |
+| | 14d | −0.43 → **−0.43** | −27% → −27% | 130 |
+| | 28d | −0.09 → **−0.09** | −15% → −14% | 125 |
+| Long-only top quintile | 7d | +0.12 → **+0.12** | −24% → −24% | 39 |
+| | 14d | +0.19 → **+0.20** | −19% → −18% | 32 |
+| | 28d | +0.23 → **+0.24** | −16% → −15% | 30 |
+| Equal-weight liquid universe | | +0.45 → **+0.45** | +1% → +1% | 160 |
 | Buy-and-hold BTC | | +0.85 → **+0.85** | +38% → +38% | |
 
 **Nothing changes the conclusions.** Every Sharpe ratio moves by less than 0.01. The effect of each default alone, on top of the published rules (change in final equity, relative; the Sharpe moves by at most 0.003 for any of them):
@@ -146,7 +146,7 @@ The table above uses the published rules: fills at Monday's close, the fee on th
 
 - **Next-open fills barely matter here.** Binance trades 24/7, so Tuesday's 00:00 open is a second after Monday's close. The study's Monday-close weights earn almost the same path either way.
 - **Fees on the fills** instead of the pre-trade estimate: at most 0.18% of final equity over 6.7 years, the size design 0015 predicted (0.04–0.18%).
-- **Delisting closes** book the same last close a few days earlier, so only the fee's timing moves: at most 0.14%. 93 to 103 delisted holdings per book are closed this way.
+- **Delisting closes** book the same last close a few days earlier, so only the fee's timing moves: at most 0.14%. Under the defaults, 125–138 long/short positions, 30–39 long-only ones and 160 equal-weight ones are closed this way (a count of the closing fills; it includes coins whose last row is a Monday, which the published rules' count of holdings that delisted during the week leaves out).
 - **Absent coins held** adds nothing to the delisting closes on this data: the final equity is identical to the last digit shown, so no traded coin was missing at a rebalance or at its fill except after delisting. On its own (without delisting closes) it would never sell a delisted coin, so it is measured with them.
 - **The 1% cash buffer is the largest effect,** and it helps the losing books: 1% less exposure to a portfolio that loses 15–30% a year. For BTC, which rose, it costs 0.88%. Without it, a fully invested cash account is short of cash at the next open on 155–165 of the 348 rebalances (W0906), because quantities are fixed at Monday's close; with it, on none.
 
@@ -184,7 +184,7 @@ Sharpe ratio (and annual return) with costs, on the full universe and on the 503
 ```bash
 pip install numpy pandas
 python fetch_data.py     # ~26,000 small files into ./dl_binance, then ./data (both git-ignored); about an hour
-python study.py          # about 15 minutes, most of it the 300-run random control on both universes
+python study.py          # about 5 minutes on 4 cores, most of it the 300-run random control on both universes
 ```
 
 Past months in the archive don't change, but `fetch_data.py` always runs to the last published month, so a later run adds newer months and its numbers will differ.

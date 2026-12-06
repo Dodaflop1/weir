@@ -89,46 +89,46 @@ C. WEIR'S DEFAULT RULES (full universe, 0.1%/side)
    Weir's defaults: filled at Tuesday's open (00:00 UTC), each fill pays the fee on its own notional, a coin with no bar doesn't trade, a delisting closes at its last close, 1% of equity kept in cash
    long/short Q5-Q1, L=7
       published rules: Sharpe -0.52 (95% CI -1.28 to +0.24) | return -91% (-30%/yr) | max DD -92% | turnover 324%/wk | halves -0.77 / -0.19
-      Weir's defaults: Sharpe -0.52 (95% CI -1.28 to +0.24) | return -90% (-30%/yr) | max DD -92% | turnover 320%/wk | halves -0.78 / -0.19 | delisted holdings closed 93
+      Weir's defaults: Sharpe -0.52 (95% CI -1.28 to +0.24) | return -90% (-30%/yr) | max DD -92% | turnover 320%/wk | halves -0.78 / -0.19 | positions closed at a delisting: 138
       each default alone: next-open fills -0.003 Sharpe, +0.49% final equity; fees on the fills +0.001 Sharpe, +0.18% final equity; absent coins held, with delisting closes +0.000 Sharpe, +0.14% final equity; delisting closes +0.000 Sharpe, +0.14% final equity; 1% cash buffer +0.000 Sharpe, +3.40% final equity
       all together: Weir's defaults -0.002 Sharpe, +4.23% final equity
    long-only top quintile, L=7
       published rules: Sharpe +0.12 (95% CI -0.64 to +0.88) | return -84% (-24%/yr) | max DD -99% | turnover 156%/wk | halves +0.63 / -0.63
-      Weir's defaults: Sharpe +0.12 (95% CI -0.64 to +0.88) | return -83% (-24%/yr) | max DD -99% | turnover 154%/wk | halves +0.63 / -0.63 | delisted holdings closed 17
+      Weir's defaults: Sharpe +0.12 (95% CI -0.64 to +0.88) | return -83% (-24%/yr) | max DD -99% | turnover 154%/wk | halves +0.63 / -0.63 | positions closed at a delisting: 39
       each default alone: next-open fills +0.000 Sharpe, +0.47% final equity; fees on the fills +0.000 Sharpe, +0.03% final equity; absent coins held, with delisting closes +0.000 Sharpe, +0.05% final equity; delisting closes +0.000 Sharpe, +0.05% final equity; 1% cash buffer -0.001 Sharpe, +4.46% final equity
       all together: Weir's defaults +0.000 Sharpe, +5.07% final equity
       W0906 (buys scaled for a cash shortfall): 0 of 348 rebalances at the 1% buffer, 158 with no buffer
    long/short Q5-Q1, L=14
       published rules: Sharpe -0.43 (95% CI -1.19 to +0.33) | return -88% (-27%/yr) | max DD -92% | turnover 242%/wk | halves -0.71 / -0.07
-      Weir's defaults: Sharpe -0.43 (95% CI -1.19 to +0.33) | return -87% (-27%/yr) | max DD -92% | turnover 239%/wk | halves -0.71 / -0.07 | delisted holdings closed 87
+      Weir's defaults: Sharpe -0.43 (95% CI -1.19 to +0.33) | return -87% (-27%/yr) | max DD -92% | turnover 239%/wk | halves -0.71 / -0.07 | positions closed at a delisting: 130
       each default alone: next-open fills +0.002 Sharpe, +0.93% final equity; fees on the fills +0.000 Sharpe, +0.10% final equity; absent coins held, with delisting closes +0.000 Sharpe, +0.14% final equity; delisting closes +0.000 Sharpe, +0.14% final equity; 1% cash buffer -0.000 Sharpe, +2.94% final equity
       all together: Weir's defaults +0.002 Sharpe, +4.12% final equity
    long-only top quintile, L=14
       published rules: Sharpe +0.19 (95% CI -0.56 to +0.95) | return -75% (-19%/yr) | max DD -99% | turnover 111%/wk | halves +0.69 / -0.51
-      Weir's defaults: Sharpe +0.20 (95% CI -0.56 to +0.95) | return -74% (-18%/yr) | max DD -99% | turnover 109%/wk | halves +0.69 / -0.51 | delisted holdings closed 12
+      Weir's defaults: Sharpe +0.20 (95% CI -0.56 to +0.95) | return -74% (-18%/yr) | max DD -99% | turnover 109%/wk | halves +0.69 / -0.51 | positions closed at a delisting: 32
       each default alone: next-open fills +0.001 Sharpe, +0.91% final equity; fees on the fills +0.000 Sharpe, +0.02% final equity; absent coins held, with delisting closes +0.000 Sharpe, +0.05% final equity; delisting closes +0.000 Sharpe, +0.05% final equity; 1% cash buffer -0.001 Sharpe, +3.89% final equity
       all together: Weir's defaults +0.001 Sharpe, +4.97% final equity
       W0906 (buys scaled for a cash shortfall): 0 of 348 rebalances at the 1% buffer, 157 with no buffer
    long/short Q5-Q1, L=28
       published rules: Sharpe -0.09 (95% CI -0.85 to +0.66) | return -66% (-15%/yr) | max DD -86% | turnover 184%/wk | halves -0.07 / -0.15
-      Weir's defaults: Sharpe -0.09 (95% CI -0.84 to +0.67) | return -64% (-14%/yr) | max DD -86% | turnover 181%/wk | halves -0.05 / -0.15 | delisted holdings closed 83
+      Weir's defaults: Sharpe -0.09 (95% CI -0.84 to +0.67) | return -64% (-14%/yr) | max DD -86% | turnover 181%/wk | halves -0.05 / -0.15 | positions closed at a delisting: 125
       each default alone: next-open fills +0.001 Sharpe, +0.59% final equity; fees on the fills +0.000 Sharpe, +0.06% final equity; absent coins held, with delisting closes +0.000 Sharpe, +0.11% final equity; delisting closes +0.000 Sharpe, +0.11% final equity; 1% cash buffer +0.000 Sharpe, +2.00% final equity
       all together: Weir's defaults +0.009 Sharpe, +5.11% final equity
    long-only top quintile, L=28
       published rules: Sharpe +0.23 (95% CI -0.53 to +0.99) | return -69% (-16%/yr) | max DD -99% | turnover 81%/wk | halves +0.78 / -0.58
-      Weir's defaults: Sharpe +0.24 (95% CI -0.52 to +0.99) | return -67% (-15%/yr) | max DD -98% | turnover 80%/wk | halves +0.79 / -0.58 | delisted holdings closed 10
+      Weir's defaults: Sharpe +0.24 (95% CI -0.52 to +0.99) | return -67% (-15%/yr) | max DD -98% | turnover 80%/wk | halves +0.79 / -0.58 | positions closed at a delisting: 30
       each default alone: next-open fills +0.001 Sharpe, +0.44% final equity; fees on the fills +0.000 Sharpe, +0.01% final equity; absent coins held, with delisting closes +0.000 Sharpe, +0.04% final equity; delisting closes +0.000 Sharpe, +0.04% final equity; 1% cash buffer -0.001 Sharpe, +3.61% final equity
       all together: Weir's defaults +0.004 Sharpe, +6.43% final equity
       W0906 (buys scaled for a cash shortfall): 0 of 348 rebalances at the 1% buffer, 155 with no buffer
    equal-weight liquid universe
       published rules: Sharpe +0.45 (95% CI -0.31 to +1.21) | return +5% (+1%/yr) | max DD -95% | turnover 15%/wk | halves +0.94 / -0.22
-      Weir's defaults: Sharpe +0.45 (95% CI -0.31 to +1.21) | return +8% (+1%/yr) | max DD -95% | turnover 15%/wk | halves +0.94 / -0.22 | delisted holdings closed 103
+      Weir's defaults: Sharpe +0.45 (95% CI -0.31 to +1.21) | return +8% (+1%/yr) | max DD -95% | turnover 15%/wk | halves +0.94 / -0.22 | positions closed at a delisting: 160
       each default alone: next-open fills -0.000 Sharpe, -0.02% final equity; fees on the fills +0.000 Sharpe, +0.00% final equity; absent coins held, with delisting closes +0.000 Sharpe, +0.02% final equity; delisting closes +0.000 Sharpe, +0.02% final equity; 1% cash buffer -0.000 Sharpe, +2.51% final equity
       all together: Weir's defaults +0.000 Sharpe, +2.97% final equity
       W0906 (buys scaled for a cash shortfall): 0 of 348 rebalances at the 1% buffer, 165 with no buffer
    buy-and-hold BTC
       published rules: Sharpe +0.85 (95% CI +0.09 to +1.61) | return +769% (+38%/yr) | max DD -77% | halves +0.89 / +0.84
-      Weir's defaults: Sharpe +0.85 (95% CI +0.09 to +1.60) | return +762% (+38%/yr) | max DD -77% | halves +0.88 / +0.84 | delisted holdings closed 0
+      Weir's defaults: Sharpe +0.85 (95% CI +0.09 to +1.60) | return +762% (+38%/yr) | max DD -77% | halves +0.88 / +0.84 | positions closed at a delisting: 0
       each default alone: next-open fills -0.000 Sharpe, +0.01% final equity; fees on the fills -0.000 Sharpe, +0.00% final equity; absent coins held, with delisting closes +0.000 Sharpe, +0.00% final equity; delisting closes +0.000 Sharpe, +0.00% final equity; 1% cash buffer -0.001 Sharpe, -0.88% final equity
       all together: Weir's defaults -0.002 Sharpe, -0.88% final equity
       W0906 (buys scaled for a cash shortfall): 0 of 1 rebalances at the 1% buffer, 0 with no buffer
