@@ -271,16 +271,17 @@ def coin_table(res) -> pd.DataFrame:
     return pd.DataFrame(rows).set_index("instrument")
 
 
-def exposure(res, long) -> dict:
-    """Average exposure (sum of |position| x close over account equity, per day) and the annualised return
-    on the capital actually deployed: the account's total P&L over the sum of each day's opening exposure."""
+def exposure(res, long, bars_per_year: float = PERIODS) -> dict:
+    """Average exposure (sum of |position| x close over account equity, per bar) and the annualised return
+    on the capital actually deployed: the account's total P&L over the sum of each bar's opening exposure,
+    times the bars in a year (365 daily bars here; the intraday study passes its own)."""
     gross = (res.bars["position"].abs() * long["close"].reindex(res.bars.index)).groupby(level=0).sum()
     eq = res.equity
     gross = gross.reindex(eq.index)
     pnl = eq.diff()
     deployed = gross.shift(1)
     ok = pnl.notna() & deployed.notna()
-    rodc = pnl[ok].sum() / deployed[ok].sum() * PERIODS * 100 if deployed[ok].sum() > 0 else math.nan
+    rodc = pnl[ok].sum() / deployed[ok].sum() * bars_per_year * 100 if deployed[ok].sum() > 0 else math.nan
     return {"exposure": float((gross / eq).mean() * 100), "max_exposure": float((gross / eq).max() * 100),
             "rodc": float(rodc)}
 
@@ -295,13 +296,13 @@ def delistings(res) -> dict:
             "losers": int((pnl < 0).sum()), "long": int((d["side"] > 0).sum()) if len(d) else 0}
 
 
-def account(res, long) -> dict:
+def account(res, long, bars_per_year: float = PERIODS) -> dict:
     s = res.stats(periods=PERIODS, freq=FREQ)
     eq = res.equity.dropna()
     years = (eq.index[-1] - eq.index[0]).days / 365.25
     s["cagr"] = ((eq.iloc[-1] / res.capital) ** (1 / years) - 1) * 100 if eq.iloc[-1] > 0 else -100.0
     s["years"] = years
-    s.update(exposure(res, long))
+    s.update(exposure(res, long, bars_per_year))
     return s
 
 

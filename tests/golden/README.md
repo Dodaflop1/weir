@@ -40,9 +40,23 @@ clipped, borrow) and a `.golden` (the same program on one instrument, a lane
 of one, delisting on its last bar). `v9_future` became `v10_future` when IR 9
 was added.
 
+`v10_reverse_on_close` and `v10_panel_reverse` are brokers with two exit
+slots (design 0016, phase 2): IR 10, whose stop-and-reverse brokers with a
+market-on-close argument have 18 outputs, a bar's second exit in outputs 15
+to 17. `v10_reverse_on_close` is one instrument on a quarter-tick grid, sized
+by notional: reversals at the open closed again at the close, a NaN bar with a
+reversal pending, and a reversal whose close overflows 2^53 ticks (its entry
+is dropped and the market-on-close fills slot 1). `v10_panel_reverse` is a
+`.panel-golden`: four instruments sized by a percentage of equity, a late
+listing, gaps (one with a reversal pending across it) and reversals due on two
+delisting bars, each closed again at that bar's close. The planted bugs in
+`engine/src/broker.rs` must be caught by these files. `v10_future` became
+`v11_future` when IR 10 was added.
+
 `v1_` to `v6_` files are the node format of IR 1 to 6 (what
 `signal.ir.to_text()` writes, with the header set to the version); `v7_`,
-`v8_` and `v9_` files were written by `signal.save()`.
+`v8_`, `v9_` and `v10_` files were written by `signal.save()` (after a
+comment line).
 
 **Never regenerate these files.** They pin what existing programs compute: if
 a change makes one fail, the change alters the output of a saved program,
