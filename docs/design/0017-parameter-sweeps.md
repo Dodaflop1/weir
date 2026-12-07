@@ -682,9 +682,9 @@ LUC-78. §7.3 on the TradingView case study: `case-studies/tradingview-strategie
 | PBO | 0.13 | 0.04 | 0.75 | 0.95 | 0.61 |
 | Walk-forward out of sample (windows) | +0.95 (−1.10 to +3.00), 4 | +0.46 (−1.59 to +2.50), 4 | −0.36 (−1.75 to +1.04), 8 | −0.69 (−2.33 to +0.95), 6 | +0.68 (−0.72 to +2.08), 8 |
 
-No best setting passes once the search is counted: every DSR is below 0.95 and every max-statistic p-value above 0.05. ATR Trend's and Momentum's best settings have naive intervals above zero, which is §1's bias in practice. N_eff is small for the two BTC grids (10.6 of 390, 14.9 of 350). For Momentum and TASC it is saturated: `_solve_n_eff` returns N when the null's expected maximum is at or above √V · e(N), so N_eff = N there does not mean the settings are independent. Their settings' mean pairwise correlations of daily returns are 0.52 and 0.57 (computed from the sweeps' returns, NaN as zero). For the same reason, `dsr_eff` (PSR against the null's expected maximum, §4.3) is not the DSR formula at N_eff there, and it falls below DSR. The Yahoo rows' statistics move with Yahoo's window, and Momentum's is the closest to the line. PBO again behaves as D10 warns: low (0.04 and 0.13) where the ranking follows one parameter, with no edge behind it.
+No best setting passes once the search is counted: every DSR is below 0.95 and every max-statistic p-value above 0.05. ATR Trend's and Momentum's best settings have naive intervals above zero, which is §1's bias in practice. N_eff is small for the two BTC grids (10.6 of 390, 14.9 of 350). For Momentum and TASC it is saturated: `_solve_n_eff` returns N when the null's expected maximum is at or above √V · e(N), so N_eff = N there does not mean the settings are independent. For the same reason, `dsr_eff` (PSR against the null's expected maximum, §4.3) is not the DSR formula at N_eff there, and it falls below DSR. The Yahoo rows' statistics move with Yahoo's window, and Momentum's is the closest to the line. PBO again behaves as D10 warns: low (0.04 and 0.13) where the ranking follows one parameter, with no edge behind it.
 
-**The best-vs-best control is not interpreted.** Its figures are in `sweep_results.txt`, with a caveat line. Phase 3's control seeds each setting's random entries separately, by (seed, run, row), so within a run the sampled settings' random returns are nearly independent of each other. The real settings are strongly correlated (N_eff of 10.6 and 14.9 on the BTC grids). The control therefore compares the real best with the best of many more effective trials, which is biased against the real best. That is a flaw in phase 3's design (§15), and a fix is pending in this design. `python/weir/` is unchanged here.
+**The best-vs-best control is not interpreted.** Its figures are in `sweep_results.txt`, with a caveat line. Phase 3's control seeds each setting's random entries separately, by (seed, run, row), so within a run the sampled settings' random returns are nearly independent of each other. The real settings are strongly correlated (N_eff of 10.6 and 14.9 on the BTC grids). The control therefore compares the real best with the best of many more effective trials, which is biased against the real best. That is a flaw in phase 3's design (§15); see the open items below. `python/weir/` is unchanged here.
 
 **Tests** (`tests/test_tradingview_sweeps.py`, about 3 s):
 
@@ -715,3 +715,11 @@ No best setting passes once the search is counted: every DSR is below 0.95 and e
 | The report printing row 0 as the published setting | the report test |
 | `check_row`'s equity check always true | the negative test |
 
+**Open items.**
+
+- **The best-vs-best control's trial-count asymmetry** (LUC-79). Phase 3's control (§4.6, §15) compares the real best of correlated settings with the best of nearly independent random runs, so the two maxima are over different effective numbers of trials. Options for the owner:
+  - common random numbers, the same random entry times across the sampled settings within a run, so the random settings are as correlated as the real ones;
+  - matching the random maximum's trial count to the real settings' N_eff;
+  - per-setting percentiles in place of a maximum.
+
+  Until it is decided, the case study prints the control's figures with a caveat and does not interpret them.

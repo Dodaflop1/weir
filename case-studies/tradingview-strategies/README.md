@@ -155,7 +155,7 @@ At the published settings the factories are strategies.py's own programs, text f
 | PBO (16 blocks) | 0.13 | 0.04 | 0.75 | 0.95 | 0.61 |
 | Walk-forward out of sample: Sharpe (95% CI), windows | +0.95 (−1.10 to +3.00), 4 | +0.46 (−1.59 to +2.50), 4 | −0.36 (−1.75 to +1.04), 8 | −0.69 (−2.33 to +0.95), 6 | +0.68 (−0.72 to +2.08), 8 |
 
-¹ N_eff is capped at N when the null's expected maximum is at or above what N independent trials would give. A saturated N_eff does not mean the settings are independent.
+¹ N_eff is capped at N when the null's expected maximum is at or above √V·e(N), the expected maximum of N independent trials scaled by the observed spread of the settings' Sharpe ratios. A saturated N_eff does not mean the settings are independent.
 
 ² `dsr_eff` is measured against the null's expected maximum from the multiplier draws (design 0017 §4.3). Where N_eff is saturated, it is not the DSR formula at N_eff, which is why it can be below DSR there.
 
@@ -169,7 +169,7 @@ Walk-forward is anchored, with one year of first training and quarterly (90-day)
 - **PBO ranges from 0.04 to 0.95.** On UT Bot and ATR Trend it is low: their Sharpe ratios move with one parameter (the key value and the band; the medians by parameter are in [sweep_results.txt](sweep_results.txt)), so the in-sample winner stays near the top out of sample. Design 0017 (D10) warns that PBO measures whether a selection generalises, not whether anything is significant. On Momentum (0.95) and EWO (0.75) the in-sample winner usually falls below the median out of sample.
 - **The published settings are not special.** Their percentiles range from 8% (ATR Trend and Momentum) to 92% (TASC). The study's verdicts on them stand.
 
-The best-vs-best random-entry control's figures are in sweep_results.txt but are not interpreted here: phase 3's control draws each setting's random entries independently while the real settings are correlated, so it compares the real best with the best of many more effective trials. A fix is pending in design 0017.
+The best-vs-best random-entry control's figures are in sweep_results.txt but are not interpreted here: phase 3's control draws each setting's random entries independently while the real settings are correlated, so it compares the real best with the best of many more effective trials. A fix is pending (design 0017 §16, open items).
 
 **Windows.** UT Bot and ATR Trend run on the fixed Binance archive, so their published rows reproduce [results.txt](results.txt) exactly: −1.02 (−2.43 to +0.40) with 8,926 trades, and −1.41 (−2.82 to +0.01) with 257 trades. The archive's 1.9 years leave 4 quarterly walk-forward windows after the first year. The SPY, NQ and TQQQ rows use Yahoo's hourly data as fetched on 7 December 2026: SPY and TQQQ from 11 January 2024, NQ from 18 July 2024, all to 7 December 2026. That is a later window than results.txt's, so the published rows differ from it (EWO +0.10 against +0.06, Momentum +0.74 against +0.88, TASC +0.67 against +0.64). results.txt is unchanged. Yahoo served 2.4 to 2.9 years here, so walk-forward gets 6 (NQ) and 8 (SPY, TQQQ) quarterly windows. With so few windows, its intervals are wide. The Yahoo rows' statistics move with the window, and Momentum's (DSR 0.92, max-statistic p 0.15) is the closest to the line, so a different window could move it across.
 

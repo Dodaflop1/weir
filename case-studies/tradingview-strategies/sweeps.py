@@ -32,8 +32,8 @@ picks' holdings (design 0017 phase 3's default). The random-entry control compar
 runs, each the best Sharpe among up to 200 sampled settings given random entries (each with its own count and
 sides, after the first 50 bars), against the real best of the same sample. Its figures are printed but not
 interpreted: phase 3's control draws each setting's random entries independently while the real settings are
-correlated, so it compares the real best with the best of many more effective trials (a fix is pending in design
-0017).
+correlated, so it compares the real best with the best of many more effective trials (a fix is pending: design
+0017 §16, open items).
 
 The signals and strategies restate strategies.py's and ut_bot.py's with their constants as parameters: at the
 published setting each factory gives the study's own program, text for text (checked when the script starts),
@@ -409,7 +409,7 @@ def describe(spec, sw, rep, wf, ctl, check, wall, workers, say) -> None:
             f"the real best beats {ctl['percentile']:.0f}% of them")
         say("      control caveat: not interpreted. Phase 3's control draws each setting's random entries independently "
             "while the real settings are correlated, so it compares the real best with the best of many more "
-            "effective trials; a fix is pending in design 0017")
+            "effective trials; a fix is pending (design 0017 §16, open items)")
     for n in rep["notes"]:
         say(f"      note: {n}")
 
