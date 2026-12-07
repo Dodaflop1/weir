@@ -6,6 +6,8 @@
     python bench/intraday_panel_sweep_bench.py --synthetic  # a random panel of the same shape, if the data isn't there
     python bench/intraday_panel_sweep_bench.py --stages     # one setting, stage by stage, with and without the selection
 
+Unix only (Linux, macOS): it measures memory with `resource` and `--stages` reads /proc (Linux).
+
 The panel is case study 3b's (case-studies/crypto-intraday: python fetch_data.py first): 7.5 million 15-minute
 bars of the 208 coins that were ever among the 20 largest Binance coins, on a grid of about 240,000 timestamps,
 15% present. `--synthetic` builds a random panel of the same shape instead (the same coins, timestamps and

@@ -274,6 +274,17 @@ class Sweeps(unittest.TestCase):
         sys.modules["crypto_intraday_sweeps"] = cls.sw
         spec.loader.exec_module(cls.sw)
 
+    def test_imports_without_resource(self):
+        # Windows has no `resource` module: sweeps.py must still import, and only leaves out its peak memory
+        import subprocess
+        code = ("import sys, importlib.util; sys.modules['resource'] = None; "
+                "spec = importlib.util.spec_from_file_location('sweeps_no_resource', sys.argv[1]); "
+                "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
+                "assert m.resource is None; m.check_published(3)")
+        path = os.path.join(HERE, "..", "case-studies", "crypto-intraday", "sweeps.py")
+        r = subprocess.run([sys.executable, "-c", code, path], capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+
     def test_published_settings_are_the_study_programs(self):
         self.sw.check_published(5)
         self.assertNotEqual(self.sw.UtBot(5)(key=2.0).program_text(), st.ut_bot_panel(5).program_text())

@@ -38,12 +38,16 @@ import argparse
 import importlib.util
 import math
 import os
-import resource
 import sys
 import time
 import warnings
 
 import numpy as np
+
+try:
+    import resource  # Unix only: the peak-memory line is left out on Windows
+except ImportError:
+    resource = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -337,8 +341,9 @@ def main() -> None:
             wall = time.perf_counter() - t0
             rep = sw.report(train=TRAIN, test=TEST, min_trades=MIN_TRADES)
         describe(name, sw, rep, grid, wall, workers, say)
-        say(f"      peak memory: parent {_maxrss_mb(resource.RUSAGE_SELF):,.0f} MB, largest worker "
-            f"{_maxrss_mb(resource.RUSAGE_CHILDREN):,.0f} MB")
+        if resource is not None:
+            say(f"      peak memory: parent {_maxrss_mb(resource.RUSAGE_SELF):,.0f} MB, largest worker "
+                f"{_maxrss_mb(resource.RUSAGE_CHILDREN):,.0f} MB")
         sw.table.to_csv(os.path.join(study.intraday.DATA, f"sweep_{key}.csv"))
         say()
     with open(out, "w", encoding="utf-8") as f:
