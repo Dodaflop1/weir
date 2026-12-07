@@ -2,7 +2,7 @@
 search is counted?
 
     python fetch_data.py       # once: the data strategies.py uses
-    python sweeps.py           # prints the report and writes sweep_results.txt (about an hour on 4 vCPUs)
+    python sweeps.py           # prints the report and writes sweep_results.txt (about 5 minutes on 4 vCPUs)
     python sweeps.py --only ut --workers 2
 
 strategies.py runs each strategy at its published setting. Here each runs over a grid around it with
@@ -363,7 +363,7 @@ def describe(spec, sw, rep, wf, ctl, check, wall, workers, say) -> None:
         f"{'daily' if spec['freq'] == 'D' else 'business-day'} equity, {spec['periods']} periods a year")
     say(f"      grid: {' x '.join(f'{k} {fmt_value(v[0])}..{fmt_value(v[-1])} ({len(v)})' for k, v in grid.items())} "
         f"= {len(t)} settings; {rep['programs']} distinct programs, {rep['errors']} errors; swept in "
-        f"{wall / 60:.1f} min on {workers} workers")
+        f"{wall:.1f} s on {workers} workers")
     ref = sw.reference
     r = t.loc[ref]
     say(f"      published setting ({fmt_setting(sw.settings[ref])}): Sharpe {r['sharpe']:+.2f} "
@@ -374,8 +374,8 @@ def describe(spec, sw, rep, wf, ctl, check, wall, workers, say) -> None:
         f"trade P&L {check['trades']}; strategies.py's report on this data: Sharpe {s['sharpe']:+.2f} "
         f"{fmt_ci((s['lo'], s['hi']))}, return {s['ret']:+.1f}%, {s['n']} trades")
     say(f"      median setting: Sharpe {rep['median_sharpe']:+.2f}; "
-        f"settings with a positive Sharpe: {(t['sharpe'].astype(float) > 0).mean() * 100:.0f}%; "
-        f"with an interval above zero: {(t['sharpe_lo'].astype(float) > 0).mean() * 100:.0f}%")
+        f"settings with a positive Sharpe: {(t['sharpe'].astype(float) > 0).sum()} of {len(t)}; "
+        f"with an interval above zero: {(t['sharpe_lo'].astype(float) > 0).sum()} of {len(t)}")
     for line in median_lines(t, grid):
         say(line)
     b = t.loc[rep["best"]]
@@ -392,7 +392,7 @@ def describe(spec, sw, rep, wf, ctl, check, wall, workers, say) -> None:
         say(f"      walk-forward (anchored, {TRAIN} first training window, {TEST} tests, >= {MIN_TRADES} trades, "
             f"switching costs from holdings): out-of-sample Sharpe {stt['sharpe']:+.2f} "
             f"{fmt_ci((stt['sharpe_lo'], stt['sharpe_hi']))}, return {stt['return_pct']:+.1f}%, {len(w)} windows "
-            f"from {w['test_start'].iloc[0]:%Y-%m-%d}, {wf['picks']} distinct picks, switching costs "
+            f"from {w['test_start'].iloc[0]:%Y-%m-%d}, {wf['picks']} distinct pick{'s' if wf['picks'] != 1 else ''}, switching costs "
             f"{w['switch_cost'].sum() * 100:.3f}% of equity in all")
     if ctl is not None:
         say(f"      best-vs-best random-entry control ({len(ctl['runs'])} runs, a sample of {len(ctl['sample'])} settings, "
@@ -437,7 +437,7 @@ def run_one(spec, workers, say, *, control_runs=CONTROL_RUNS):
                                           start=CONTROL_START, workers=workers)
     check = check_row(sw, spec)
     describe(spec, sw, rep, wf, ctl, check, wall, workers, say)
-    say(f"      total time with the statistics and the control: {(time.perf_counter() - t0) / 60:.1f} min")
+    say(f"      total time with the statistics and the control: {time.perf_counter() - t0:.0f} s")
     return sw
 
 
