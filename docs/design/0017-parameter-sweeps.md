@@ -512,7 +512,7 @@ The first two are also kept as tests (`PlantedBugs`), planted with `mock`.
 
 ## 14. Phase 5 as built
 
-LUC-77. The output selection on LUC-57's long entry point, `weir.sweep` using it for panels, §5.2's third row measured, and case study 3b's strategies swept. The Rust engine's run is unchanged: the selection only decides which columns the scatter at the end writes. Nothing in the IR changed (D14), and no saved program's outputs moved.
+LUC-77. The output selection on LUC-57's long entry point, `weir.sweep` using it for panels, §5.2's fifth row measured, and case study 3b's strategies swept. The Rust engine's run is unchanged: the selection only decides which columns the scatter at the end writes. Nothing in the IR changed (D14), and no saved program's outputs moved.
 
 **Code.**
 
@@ -551,7 +551,7 @@ LUC-77. The output selection on LUC-57's long entry point, `weir.sweep` using it
 | The reduction reading a selected output by its index instead of its place (kept as a test) | the sweep's table, on strategies and on portfolios |
 | An unselected output's column handed back for reuse before its last reader (in the dropped buffer plan) | the random programs' selections; not the golden strategy alone, whose next node took a column nobody read later |
 
-**Measurements** (`bench/intraday_panel_sweep_bench.py`, [`bench/results.md`](../../bench/results.md#intraday-panel-sweeps-design-0017-phase-5); a 4-vCPU cloud VM with 15 GB, Rust engine, forked workers). §5.2's third row on case study 3b's own panel: 7,527,026 bars, 239,464 timestamps × 208 coins, 15.1% present. 100 settings of the study's UT Bot (long-only, sleeves), a random search of key and ATR period.
+**Measurements** (`bench/intraday_panel_sweep_bench.py`, [`bench/results.md`](../../bench/results.md#intraday-panel-sweeps-design-0017-phase-5); a 4-vCPU cloud VM with 15 GB, Rust engine, forked workers). §5.2's fifth row on case study 3b's own panel: 7,527,026 bars, 239,464 timestamps × 208 coins, 15.1% present. 100 settings of the study's UT Bot (long-only, sleeves), a random search of key and ATR period.
 
 | Sweep | Time | Per setting | Design's estimate | Parent's peak (data) | Largest worker |
 |---|---:|---:|---|---:|---:|
@@ -561,7 +561,7 @@ LUC-77. The output selection on LUC-57's long entry point, `weir.sweep` using it
 | Without the selection, 4 workers (20 settings) | 18 s | 0.88 s | | 853 MB | 3,676 MB |
 
 - **Time:** 22% and 26% over the design's estimate, which scaled the single-instrument cost per bar. The panel's engine call takes 2.6 s per setting (350 ns per bar, the daily panel's rate on the long layout); the reduction adds about 1 s. Four workers run 3.4× faster than one.
-- **Memory:** the design estimated 1.0 GB of outputs per worker on the long layout and 0.24 GB with the selection. Those are what the outputs take: 976 MB for UT Bot's 17 columns, 287 MB for the 5 selected. But a worker's peak is set by the engine's working set, 1.72 GB whatever is stored (the 7 inputs gathered lane by lane, the layout's indices, a 57 MB column for each live node, the broker's 15 at once). So one setting peaks at 2.0 GB above the shared layout with the selection, against 2.7 GB without: the selection saves a quarter, not three quarters. With 4 workers the machine stays near 10 GB, within this VM; without the selection it would need about 2.7 GB more.
+- **Memory:** the design estimated 1.0 GB of outputs per worker on the long layout and 0.24 GB with the selection. Those are what the outputs take: 976 MB for UT Bot's 17 columns, 287 MB for the 5 selected. But a worker's peak is set by the engine's working set, 1.72 GB whatever is stored (the bench's `--stages`: the engine call's peak minus the stored outputs; by the sizes `run_long` allocates, the 7 inputs gathered lane by lane, the layout's indices, and a 57 MB column for each live node, the broker's 15 at once). So one setting peaks at 2.0 GB above the shared layout with the selection, against 2.7 GB without: the selection saves a quarter, not three quarters. With 4 workers the machine stays near 10 GB, within this VM; without the selection it would need about 2.7 GB more.
 
 **Case study 3b swept** (`case-studies/crypto-intraday/sweeps.py`):
 

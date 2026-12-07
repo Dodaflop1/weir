@@ -29,7 +29,6 @@ _spec.loader.exec_module(st)
 fd = st.intraday
 
 
-
 def daily_panel(N=30, months=6, seed=0):
     """A daily (date, instrument, quote_volume) frame, every instrument trading every day."""
     rng = np.random.default_rng(seed)
@@ -264,10 +263,6 @@ class Control(unittest.TestCase):
         np.testing.assert_array_equal(one["runs"], two["runs"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class Sweeps(unittest.TestCase):
     """sweeps.py: the factories at the published settings are the study's strategies, bit for bit."""
 
@@ -308,3 +303,7 @@ def st_quiet(fn, *args, **kwargs):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         return fn(*args, **kwargs)
+
+
+if __name__ == "__main__":
+    unittest.main()

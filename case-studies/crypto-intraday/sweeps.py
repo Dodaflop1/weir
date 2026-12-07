@@ -233,6 +233,13 @@ def fmt_setting(setting) -> str:
     return ", ".join(f"{k} {float(v):g}" for k, v in setting.items())
 
 
+def median_lines(table, grid) -> list:
+    """The median setting's Sharpe at each value of each parameter, one line per parameter."""
+    s = table["sharpe"].astype(float)
+    return [f"      median Sharpe by {k}: " + ", ".join(f"{float(v):g} {s[table[k] == v].median():+.2f}" for v in vals)
+            for k, vals in grid.items()]
+
+
 def describe(name, sw, rep, grid, wall, workers, say) -> None:
     t = sw.table
     say(f"   {name}")
@@ -247,6 +254,8 @@ def describe(name, sw, rep, grid, wall, workers, say) -> None:
     say(f"      median setting: Sharpe {rep['median_sharpe']:+.2f}; "
         f"settings with a positive Sharpe: {(t['sharpe'].astype(float) > 0).mean() * 100:.0f}%; "
         f"with an interval above zero: {(t['sharpe_lo'].astype(float) > 0).mean() * 100:.0f}%")
+    for line in median_lines(t, grid):
+        say(line)
     b = t.loc[rep["best"]]
     say(f"      best setting ({fmt_setting(rep['best_setting'])}): Sharpe {rep['best_sharpe']:+.2f} {fmt_ci(rep['best_sharpe_ci'])} "
         f"(not adjusted for selection), return {b['return_pct']:+.1f}%, max DD {b['max_drawdown_pct']:.1f}%, "
@@ -265,11 +274,39 @@ def describe(name, sw, rep, grid, wall, workers, say) -> None:
         say(f"      note: {n}")
 
 
+def add_medians(path) -> None:
+    """Insert each sweep's median-by-parameter lines (from the table the run saved under data/) after its
+    "median setting" line in `path`, replacing any there already."""
+    import pandas as pd
+
+    with open(path, encoding="utf-8") as f:
+        lines = [x for x in f.read().splitlines() if not x.startswith("      median Sharpe by ")]
+    out, section = [], None
+    for line in lines:
+        out.append(line)
+        if line.startswith("   UT BOT"):
+            section = ("ut", UT_GRID)
+        elif line.startswith("   ATR TREND"):
+            section = ("atr", ATR_GRID)
+        elif line.startswith("      median setting:") and section is not None:
+            table = pd.read_csv(os.path.join(study.intraday.DATA, f"sweep_{section[0]}.csv"), index_col=0)
+            out += median_lines(table, section[1])
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(out) + "\n")
+    print(f"updated {path}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--workers", type=int, default=WORKERS)
     ap.add_argument("--only", choices=["ut", "atr"], default=None)
+    ap.add_argument("--from-tables", action="store_true",
+                    help="add the median-by-parameter lines to sweep_results.txt from the tables a run saved, "
+                         "without sweeping again")
     a = ap.parse_args()
+    if a.from_tables:
+        add_medians(os.path.join(HERE, "sweep_results.txt"))
+        return
     out = os.path.join(HERE, "sweep_results.txt")
     lines = []
 

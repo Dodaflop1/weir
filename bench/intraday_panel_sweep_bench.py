@@ -1,9 +1,10 @@
-"""Design 0017 §5.2's third row (phase 5): 100 settings x 208 coins x 15-minute bars, case study 3b's panel.
+"""Design 0017 §5.2's fifth row (phase 5): 100 settings x 208 coins x 15-minute bars, case study 3b's panel.
 
     python bench/intraday_panel_sweep_bench.py             # every configuration, one process each; prints the table
     python bench/intraday_panel_sweep_bench.py --one 4      # one configuration: 4 workers, with the output selection
     python bench/intraday_panel_sweep_bench.py --one 1 --no-selection --settings 10
     python bench/intraday_panel_sweep_bench.py --synthetic  # a random panel of the same shape, if the data isn't there
+    python bench/intraday_panel_sweep_bench.py --stages     # one setting, stage by stage, with and without the selection
 
 The panel is case study 3b's (case-studies/crypto-intraday: python fetch_data.py first): 7.5 million 15-minute
 bars of the 208 coins that were ever among the 20 largest Binance coins, on a grid of about 240,000 timestamps,
@@ -16,6 +17,11 @@ configuration runs in a process of its own, so each peak is its own: the parent'
 the largest worker's (RUSAGE_CHILDREN). Forked workers share the parent's pages (the data and its layout)
 copy-on-write, so their sum overstates the machine's peak. `--no-selection` runs the sweep without the output
 selection (every output stored, as phase 2 did), for comparison.
+
+`--stages` runs the published setting once with the output selection and once without, each in a fresh
+process, and reports the resident set (VmRSS) after loading the panel and after laying it out, then the peak
+(ru_maxrss) above the layout during the engine call and during the run and reduction, the stored outputs' size,
+and the engine's working set: that peak minus the stored outputs.
 """
 
 from __future__ import annotations
@@ -111,6 +117,47 @@ def one(workers: int, selection: bool, n_settings: int, synthetic: bool) -> dict
     return out
 
 
+def _rss_mb() -> float:
+    with open("/proc/self/status") as f:  # Linux
+        for line in f:
+            if line.startswith("VmRSS"):
+                return int(line.split()[1]) / 1024
+    return float("nan")
+
+
+def stages(selection: bool, synthetic: bool) -> dict:
+    """One setting (the published one) stage by stage; run in a fresh process."""
+    from weir.compiler import _engine
+    long, what = load(synthetic)
+    n = long.index.get_level_values(1).nunique()
+    out = {"data": what, "selection": selection, "panel_mb": _rss_mb()}
+    prog = sweeps.UtBot(n)()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        layout = prog._prepare(long)
+    out["layout_mb"] = _rss_mb() - out["panel_mb"]
+    eng = _engine(None, prog.ir)
+    program = prog._program(eng)
+    sel = S._outputs(prog, layout) if selection else None
+    t, lane, cells = layout.engine
+    T, N = layout.g.shape
+    before = _rss_mb()
+    t0 = time.perf_counter()
+    raw = program.batch_panel_long(layout.arrays, t, lane, N, T, cells, outputs=sel)
+    out["engine_s"] = time.perf_counter() - t0
+    out["engine_peak_mb"] = _maxrss_mb(resource.RUSAGE_SELF) - before
+    out["stored_mb"] = raw.nbytes / 2**20
+    out["working_set_mb"] = out["engine_peak_mb"] - out["stored_mb"]
+    out["stored"], out["outputs"] = raw.shape[0], len(prog.ir.outputs)
+    del raw
+    t0 = time.perf_counter()
+    res = prog._run(layout, eng, outputs=sel)
+    S.reduce_outputs(prog, layout, res, periods=365, freq="D", outputs=sel)
+    out["run_and_reduce_s"] = time.perf_counter() - t0
+    out["run_peak_mb"] = _maxrss_mb(resource.RUSAGE_SELF) - before
+    return out
+
+
 CONFIGS = [(1, True, 100), (4, True, 100), (1, False, 10), (4, False, 20)]
 
 
@@ -120,8 +167,25 @@ def main() -> None:
     ap.add_argument("--no-selection", action="store_true")
     ap.add_argument("--settings", type=int, default=100)
     ap.add_argument("--synthetic", action="store_true")
+    ap.add_argument("--stages", action="store_true", help="one setting, stage by stage")
+    ap.add_argument("--stage-run", choices=["sel", "all"], default=None, help=argparse.SUPPRESS)
     a = ap.parse_args()
     assert weir.engine() == "rust", "build the engine first: python scripts/build_engine.py"
+    if a.stage_run:
+        print(json.dumps(stages(a.stage_run == "sel", a.synthetic)))
+        return
+    if a.stages:
+        for mode in ("sel", "all"):
+            cmd = [sys.executable, __file__, "--stage-run", mode] + (["--synthetic"] if a.synthetic else [])
+            p = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            r = json.loads(p.stdout.strip().splitlines()[-1])
+            label = "with the output selection" if r["selection"] else "every output stored"
+            print(f"{label} ({r['stored']} of {r['outputs']} outputs): panel {r['panel_mb']:,.0f} MB, layout "
+                  f"+{r['layout_mb']:,.0f} MB; engine call {r['engine_s']:.1f} s, peak +{r['engine_peak_mb']:,.0f} MB "
+                  f"above the layout, of which stored outputs {r['stored_mb']:,.0f} MB and the engine's working set "
+                  f"{r['working_set_mb']:,.0f} MB; run and reduction {r['run_and_reduce_s']:.1f} s, peak "
+                  f"+{r['run_peak_mb']:,.0f} MB", flush=True)
+        return
     if a.one is not None:
         print(json.dumps(one(a.one, not a.no_selection, a.settings, a.synthetic)))
         return
