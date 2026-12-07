@@ -22,9 +22,10 @@ The grids, fixed before the first run (design 0017, §7.3: the search itself mus
 
 Everything else is study.py's: entries only in a member month, exits always, one $10,000 sleeve per coin, daily
 equity over 365 days. Walk-forward is anchored, with one year of training and quarterly tests, the setting with
-the best training Sharpe picked among those with at least 10 trades closed in the window, and no switching cost
-(the switching cost from holdings is design 0017's phase 3, not yet built). The best-vs-best random-entry
-control is phase 3's too, and is not run.
+the best training Sharpe picked among those with at least 10 trades closed in the window, and no switching cost:
+the published numbers were run before design 0017's phase 3, whose walk-forward charges switching costs from
+the picks' holdings by default, so this script passes `switch_cost=None` to keep them. Phase 3's best-vs-best
+random-entry control is not run.
 
 The signals restate strategies.py's and ut_bot.py's with their constants as parameters: at the published
 setting, each program is the study's own, text for text (checked when the script starts). Like those files,
@@ -269,7 +270,7 @@ def describe(name, sw, rep, grid, wall, workers, say) -> None:
         f"max-statistic p = {rep['p_max']:.4f}")
     say(f"      PBO (16 blocks, 12,870 splits) = {rep['pbo']:.3f}")
     if "walk_forward_sharpe" in rep:
-        wf = sw.walk_forward(train=TRAIN, test=TEST, min_trades=MIN_TRADES)
+        wf = sw.walk_forward(train=TRAIN, test=TEST, min_trades=MIN_TRADES, switch_cost=None)
         w = wf["windows"]
         say(f"      walk-forward (anchored, {TRAIN} first training window, {TEST} tests, >= {MIN_TRADES} trades): "
             f"out-of-sample Sharpe {rep['walk_forward_sharpe']:+.2f} {fmt_ci(rep['walk_forward_ci'])}, "
@@ -339,7 +340,7 @@ def main() -> None:
             sw = weir.sweep(make, long, grid=grid, reference=ref, periods=study.PERIODS, freq=study.FREQ,
                             workers=workers, keep=5)
             wall = time.perf_counter() - t0
-            rep = sw.report(train=TRAIN, test=TEST, min_trades=MIN_TRADES)
+            rep = sw.report(train=TRAIN, test=TEST, min_trades=MIN_TRADES, switch_cost=None)
         describe(name, sw, rep, grid, wall, workers, say)
         if resource is not None:
             say(f"      peak memory: parent {_maxrss_mb(resource.RUSAGE_SELF):,.0f} MB, largest worker "

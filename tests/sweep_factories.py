@@ -126,10 +126,11 @@ def column_factory(shift=1, scale=1.0):
 
 # --- portfolios and signals ------------------------------------------------------------------
 def portfolio_factory(kind="top", k=1, scale=0.5, day=2, fee=0.1, long_only=True, fills="tradingview", lot=None,
-                      min_notional=0.0):
+                      min_notional=0.0, per_order=0.0):
     """A portfolio from test_portfolio's random structures, with its numbers as parameters."""
 
-    @portfolio(name=f"pf_{kind}", costs=Costs(commission_pct=fee), long_only=long_only, fills=fills,
+    @portfolio(name=f"pf_{kind}", costs=Costs(commission_pct=fee, commission_per_order=per_order),
+               long_only=long_only, fills=fills,
                max_gross=1.5, capital=100_000.0, min_notional=min_notional)
     def pf(t: Time, open: Price, close: Price, x: Ratio, flag: Bool) -> Weights:
         if kind == "top":
@@ -253,3 +254,36 @@ def recapitalised_factory(capital=10_000.0):
     s = orders_factory(2, fast=4)
     s.capital = float(capital)
     return s
+
+
+# --- phase 3: hand cases for switching costs and the control -----------------------------------
+QUARTER = Price(tick="0.25")
+HAND_COSTS = {"commission_pct": 0.1, "commission_per_unit": 0.01, "commission_per_order": 1.0}
+
+
+def hold_factory(side=1.0, n=1.0, pv=1.0, ticked=False, capital=10_000.0):
+    """Enters ``side`` (+1, -1, or 0: never) at the first bar's signal and holds ``n`` units (contracts of
+    point value ``pv`` when ``pv != 1``) for ever: its holdings at any close are known by hand. Costs: 0.1%
+    commission, 0.01 per unit and 1.0 per order; an adverse move of 0.07 (slippage 0.05 plus half spread
+    0.02), or 2 ticks of 0.25 on a tick grid."""
+    size = units(n) if pv == 1.0 else contracts(n, point_value=pv)
+    if ticked:
+        costs = Costs(slippage_ticks=1, half_spread_ticks=1, **HAND_COSTS)
+
+        def rules(open: QUARTER, high: QUARTER, low: QUARTER, close: QUARTER) -> Orders:
+            return Orders(entry=where(close > 0.0, side, 0.0))
+    else:
+        costs = Costs(slippage=0.05, half_spread=0.02, **HAND_COSTS)
+
+        def rules(open: Price, high: Price, low: Price, close: Price) -> Orders:
+            return Orders(entry=where(close > 0.0, side, 0.0))
+    return Strategy(rules, "hold", size=size, costs=costs, capital=capital)
+
+
+@functools.lru_cache(maxsize=None)
+def hand_data(T=60, step=0.5):
+    """Daily bars whose open and close are 100 + step * t: every price is known (and on a 0.25 grid)."""
+    t = np.arange(T, dtype=float)
+    c = 100.0 + step * t
+    idx = pd.date_range("2024-01-01", periods=T, freq="D", tz="UTC")
+    return pd.DataFrame({"open": c, "high": c + 1.0, "low": c - 1.0, "close": c}, index=idx)
