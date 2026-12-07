@@ -850,16 +850,23 @@ class Signal:
         columns, t, lane, cells = panel.to_engine(g, arrays)
         return Layout(kind, columns, None, long, g, engine=(t, lane, cells))
 
-    def _run(self, layout: "Layout", eng) -> np.ndarray:
+    def _run(self, layout: "Layout", eng, outputs=None) -> np.ndarray:
         """``backtest``'s second step: the engine's raw outputs, (k, T) for one
         instrument, (k, R) for a panel (each long row's, in the long rows'
-        order). ``eng`` is ``_engine(...)``'s module."""
+        order). ``eng`` is ``_engine(...)``'s module. ``outputs`` (output
+        indices, design 0017 phase 5) keeps only those rows, in that order:
+        a panel's are the only ones the engine stores (the long entry point's
+        output selection), one instrument's are taken from the full run."""
         program = self._program(eng)
         if layout.kind is None:
-            return program.batch(layout.arrays)
+            out = program.batch(layout.arrays)
+            return out if outputs is None else out[np.asarray(outputs, dtype=np.intp)]
         t, lane, cells = layout.engine
         T, N = layout.g.shape
-        out = program.batch_panel_long(layout.arrays, t, lane, N, T, cells)  # (k, R), timestamp-major
+        if outputs is None:  # exactly the call a backtest makes
+            out = program.batch_panel_long(layout.arrays, t, lane, N, T, cells)  # (k, R), timestamp-major
+        else:
+            out = program.batch_panel_long(layout.arrays, t, lane, N, T, cells, outputs=outputs)
         return panel.from_engine(out, cells)  # (k, R): in the long rows' order
 
     def _backtest_panel(self, kind, data, cols, engine):
