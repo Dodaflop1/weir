@@ -508,6 +508,62 @@ def independent_runs(sw, rows, runs, seed, start=0):
     return np.nanmax(np.array(per), axis=0), len(per)
 
 
+FORK_LOOP = """
+import os, sys, warnings, multiprocessing as mp
+sys.path[:0] = [os.path.join({root!r}, "python"), os.path.join({root!r}, "tests")]
+warnings.simplefilter("ignore")
+import weir, sweep_factories as F
+sw = weir.sweep(F.orders_factory, F.single(T=300, seed=8), grid={{"seed": [0, 1, 2, 3, 4, 5]}}, workers=1,
+                periods=24 * 365, freq="h")
+controls = sweeps = 0
+for i in range(200):
+    try:
+        sw.random_entry_control(runs=2, sample=None, start=10_000, workers=2, start_method="fork")
+    except ValueError:
+        controls += 1
+for i in range(20):
+    try:  # the last setting's factory raises once the pool is running: the sweep's own failure path
+        weir.sweep(F.failing_factory, F.single(T=300, seed=8), grid={{"fast": [2, 3, 4, 5, 6, 7, 8, 9, 10, -1]}},
+                   workers=2, start_method="fork", chunk=1, errors="raise", periods=24 * 365, freq="h")
+    except ValueError:
+        sweeps += 1
+c = sw.random_entry_control(runs=2, sample=None, workers=2, start_method="fork")
+ok = weir.sweep(F.orders_factory, F.single(T=300, seed=8), grid={{"seed": [0, 1, 2, 3]}}, workers=2,
+                start_method="fork", periods=24 * 365, freq="h")
+assert len(c["runs"]) == 2 and len(ok) == 4
+print("ok", controls, sweeps, flush=True)
+"""
+
+
+class watch_pools:
+    """Records each process pool the sweep module starts: its workers and its management thread."""
+
+    def __enter__(self):
+        self.pools = []
+        pools = self.pools
+        real = S.ProcessPoolExecutor
+
+        class Watched(real):
+            def submit(self, *a, **k):
+                f = super().submit(*a, **k)
+                if not any(p[0] is self for p in pools):
+                    pools.append([self, [], None])
+                entry = next(p for p in pools if p[0] is self)
+                entry[1] = list(dict.fromkeys(entry[1] + list((self._processes or {}).values())))
+                entry[2] = self._executor_manager_thread or entry[2]
+                return f
+
+        self.patch = mock.patch.object(S, "ProcessPoolExecutor", Watched)
+        self.patch.start()
+        self.view = []
+        return self.view
+
+    def __exit__(self, *exc):
+        self.patch.stop()
+        self.view.extend((workers, thread) for _, workers, thread in self.pools)
+        return False
+
+
 class Control(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -592,18 +648,69 @@ class Control(unittest.TestCase):
         self.assertEqual(shown, ["W0999: shown"])
 
     def test_a_failure_stops_the_workers(self):
-        """A failing setting raises at once, and no task or worker process is left running."""
-        import time
+        """A failing setting raises, and the pool's own workers and its management thread are gone when the
+        call returns (not merely "soon": a thread left running can deadlock the next fork)."""
         modes = [dict(workers=1), dict(workers="threads:2")]
         if HAS_FORK:
             modes.append(dict(workers=2, start_method="fork"))
         for kw in modes:
             with self.subTest(**kw):
-                t0 = time.perf_counter()
-                with self.assertRaisesRegex(ValueError, "room"):
+                with watch_pools() as pools, self.assertRaisesRegex(ValueError, "room"):
                     quiet(self.sw.random_entry_control, runs=50, sample=None, start=10_000, **kw)
-                self.assertLess(time.perf_counter() - t0, 60)
-                self.assertEqual(mp.active_children(), [])
+                for workers, thread in pools:  # recorded when the call returned
+                    self.assertTrue(workers)
+                    for w in workers:
+                        self.assertFalse(w.is_alive())
+                        self.assertIsNotNone(w.exitcode)
+                    self.assertFalse(thread is not None and thread.is_alive())
+                self.assertEqual(len(pools), 1 if "start_method" in kw else 0)
+        if HAS_FORK:  # the sweep's own failure path (phase 2's dispatcher): the last setting's factory raises
+            with watch_pools() as pools, self.assertRaises(ValueError):
+                run(F.failing_factory, self.df, grid={"fast": [2, 3, 4, 5, 6, 7, 8, 9, 10, -1]}, workers=2,
+                    start_method="fork", chunk=1, errors="raise", periods=24 * 365, freq="h")
+            self.assertEqual(len(pools), 1)
+            for workers, thread in pools:
+                self.assertFalse(any(w.is_alive() for w in workers))
+                self.assertFalse(thread is not None and thread.is_alive())
+
+    @unittest.skipUnless(HAS_FORK, "needs fork")
+    def test_a_failure_doesnt_wait_for_slow_tasks(self):
+        """Processes: the first sampled setting fails at once and the others take seconds each. The call
+        raises long before they would finish (with 2 workers, the 5 slow ones take at least 6 s)."""
+        import time
+        first = self.distinct()[0]
+        real = S._control_runs
+
+        def runs(token, row, *a):  # inherited by the forked workers
+            if row == first:
+                raise ValueError("planted failure")
+            time.sleep(2.0)
+            return real(token, row, *a)
+
+        with mock.patch.object(S, "_control_runs", runs), watch_pools() as pools:
+            t0 = time.perf_counter()
+            with self.assertRaisesRegex(ValueError, "planted"):
+                quiet(self.sw.random_entry_control, runs=1, sample=6, seed=0, workers=2, start_method="fork")
+            elapsed = time.perf_counter() - t0
+        self.assertIn(first, sorted(np.random.default_rng(0).choice(self.distinct(), 6, replace=False)))
+        self.assertLess(elapsed, 3.0)
+        self.assertFalse(any(w.is_alive() for workers, _ in pools for w in workers))
+
+    @unittest.skipUnless(HAS_FORK, "needs fork")
+    def test_forks_after_failures(self):
+        """Regression: a pool stopped after a failure must leave no thread that the next fork copies with a
+        lock held. 200 failing forked controls and 20 failing forked sweeps, then working ones, in a fresh
+        process with a time limit, so a deadlock fails the test instead of stalling the suite. (About 5 s.
+        With the management thread left running, 3 of 5 such loops hung; the deterministic check is
+        test_a_failure_stops_the_workers.)"""
+        import subprocess
+        code = FORK_LOOP.format(root=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+        try:
+            r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=180)
+        except subprocess.TimeoutExpired:
+            self.fail("a forked control or sweep after failed ones hung (more than 180 s)")
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        self.assertIn("ok 200 20", r.stdout)
 
     def test_a_failure_cancels_queued_tasks(self):
         """On one thread, the first sampled setting fails: the tasks still queued never start (at most the one

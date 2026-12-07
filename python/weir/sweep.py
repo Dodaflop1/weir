@@ -762,6 +762,38 @@ def _remove_file(path) -> None:
         pass
 
 
+def _stop_pool(pool) -> None:
+    """Stop a process pool after a failure without waiting for its queued
+    tasks: cancel them, end the live workers, then wait for the workers and
+    the pool's management thread to finish, so neither outlives the call.
+
+    ``shutdown(wait=False)`` alone leaves the management thread running, and
+    a later ``fork`` can copy a lock that thread holds: the next forked pool's
+    worker then deadlocks at start and the parent waits for ever. It also
+    leaves the workers to be reaped by that thread, so they can still be
+    listed as alive when the call returns. The thread is taken before the
+    shutdown, which forgets it. The workers are dead, so the joins are quick;
+    their timeouts only bound a worker that ignores ``terminate`` (a worker
+    that died while starting can leave ``shutdown(wait=True)`` waiting for
+    ever on Windows, which is why the pool isn't shut down waiting)."""
+    processes = list((getattr(pool, "_processes", None) or {}).values())
+    thread = getattr(pool, "_executor_manager_thread", None)
+    pool.shutdown(wait=False, cancel_futures=True)
+    for p in processes:
+        try:
+            if p.is_alive():
+                p.terminate()
+        except Exception:  # noqa: BLE001 - already gone
+            pass
+    for p in processes:
+        try:
+            p.join(timeout=10)
+        except Exception:  # noqa: BLE001 - already gone
+            pass
+    if thread is not None:
+        thread.join(timeout=30)
+
+
 class _Dispatcher:
     """Runs the distinct settings as the parent finds them.
 
@@ -816,14 +848,7 @@ class _Dispatcher:
             if not failed:
                 pool.shutdown(wait=True, cancel_futures=True)
                 return
-            processes = list((getattr(pool, "_processes", None) or {}).values())
-            pool.shutdown(wait=False, cancel_futures=True)
-            for p in processes:
-                try:
-                    if p.is_alive():
-                        p.terminate()
-                except Exception:  # noqa: BLE001 - already gone
-                    pass
+            _stop_pool(pool)
         finally:
             self._drop_file()
 
@@ -1253,16 +1278,7 @@ def _control_map(ctx, mode, n, method, tasks) -> list:
         return out
     finally:
         if pool is not None:  # a failure: don't wait for the other tasks
-            processes = list((getattr(pool, "_processes", None) or {}).values())
-            pool.shutdown(wait=False, cancel_futures=True)
-            for p in processes:
-                try:
-                    if p.is_alive():
-                        p.terminate()
-                except Exception:  # noqa: BLE001 - already gone
-                    pass
-            for p in processes:
-                p.join(timeout=5)
+            _stop_pool(pool)
         if path is not None:
             _remove_file(path)
 
