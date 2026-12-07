@@ -351,7 +351,9 @@ class Replay(unittest.TestCase):
         for d in (18, 19):
             run(dt.date(2026, 3, d), fetch, self.dir)
         buf = io.StringIO()
-        self.assertEqual(SH.report(self.dir, say=lambda s="": buf.write(s + "\n")), {})
+        # a fixed clock before COUNT_FROM: after its session closes, the report counts it (as lost, with no row)
+        now = pd.Timestamp("2026-12-04 18:00", tz=SH.TZ)
+        self.assertEqual(SH.report(self.dir, say=lambda s="": buf.write(s + "\n"), now=now), {})
         self.assertIn("2 sessions before 2026-12-07", buf.getvalue())
         self.assertIn("no counted sessions yet", buf.getvalue())
 
