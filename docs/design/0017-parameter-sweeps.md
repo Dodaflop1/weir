@@ -1,6 +1,6 @@
 # Design: parameter sweeps and overfitting statistics
 
-Status: **approved** (LUC-58, 5 December 2026), D1–D16 as proposed. **Phase 1 built** (LUC-62): the statistics of §4.2–§4.5 in `weir.research`; see [§12](#12-phase-1-as-built). **Phase 2 built** (LUC-68): `weir.sweep` and `SweepResult`; see [§13](#13-phase-2-as-built). Phases 3–6 are not built. Revised after the owner's answer on scale (thousands to tens of thousands of settings, all market types): D2 (processes), D4, D12 (sampled best-vs-best), D16 (what is kept per setting), and the estimates in §5. The measurements quoted in §5.1 and §7.2 come from throwaway scripts run on the current `main` (Rust engine, a 4-vCPU cloud VM); the scripts are described where they are used and are not committed.
+Status: **approved** (LUC-58, 5 December 2026), D1–D16 as proposed. **Phase 1 built** (LUC-62): the statistics of §4.2–§4.5 in `weir.research`; see [§12](#12-phase-1-as-built). **Phase 2 built** (LUC-68): `weir.sweep` and `SweepResult`; see [§13](#13-phase-2-as-built). **Phase 5 built** (LUC-77): the output selection on the long entry point, and intraday panel sweeps; see [§14](#14-phase-5-as-built). Phases 3, 4 and 6 are not built. Revised after the owner's answer on scale (thousands to tens of thousands of settings, all market types): D2 (processes), D4, D12 (sampled best-vs-best), D16 (what is kept per setting), and the estimates in §5. The measurements quoted in §5.1 and §7.2 come from throwaway scripts run on the current `main` (Rust engine, a 4-vCPU cloud VM); the scripts are described where they are used and are not committed.
 
 ## 1. Problem
 
@@ -509,3 +509,73 @@ The design estimated memory for the whole machine: under 200 MB, about 1.1 GB an
 | A trade closing across instruments (the lane check removed) | not caught: an equivalent mutant, since each lane's first event is an entry |
 
 The first two are also kept as tests (`PlantedBugs`), planted with `mock`.
+
+## 14. Phase 5 as built
+
+LUC-77. The output selection on LUC-57's long entry point, `weir.sweep` using it for panels, §5.2's third row measured, and case study 3b's strategies swept. The Rust engine's run is unchanged: the selection only decides which columns the scatter at the end writes. Nothing in the IR changed (D14), and no saved program's outputs moved.
+
+**Code.**
+
+- **Rust** (`weir-signals`): `Program::backtest_panel_long_outputs(inputs, row, lane, lanes, rows, outputs, out)`, with `TickError::OutputIndex` for an index that is not an output. `backtest_panel_long` keeps its signature and its code path: both call one private `panel_long`, the existing function with no selection. `panel::run_long` takes the selection, and `execute` (the node loop) doesn't see it.
+- **C** (`weir-capi`, `weir.h`): `weir_panel_batch_long_outputs(program, columns, n_columns, row, lane, cells, lanes, rows, outputs, n_outputs, out, err, err_len, overflow)`, a new function; `weir_panel_batch_long` is unchanged. Documented in the header's comments and in `docs/rust.md`.
+- **Python:** `batch_panel_long(..., outputs=None)` on both engines (`PyProgram` computes every output and returns the selected rows; `RustProgram` calls the new C function), checked by one `engine_py.output_selection` with the Rust engine's message. `Signal._run(layout, eng, outputs=None)`: a panel stores only the selected rows, one instrument is sliced from the full run. Without `outputs=`, `_run` makes exactly the call it made before.
+- **The sweep** (`sweep.py`, kept to the selection): `_outputs(prog, layout)` names the columns `reduce_outputs` reads, `_run_one` passes them to `_run`, and `reduce_outputs(..., outputs=)` finds each column by its place in the selection (`_positions`). Nothing else in the sweep, and nothing `weir.research.stats` calls, changed.
+- **Bench:** `bench/intraday_panel_sweep_bench.py`. **Case study:** `case-studies/crypto-intraday/sweeps.py`, `sweep_results.txt` and a README section.
+
+**Choices the design left open, or that differ from it:**
+
+- **What is kept is D16's, so the columns are the reduction's, not §5.2's four.** For a panel strategy: `account_equity` (the per-period returns, `stats()` and the kept curves) and `entry_price`, `exit_price`, `exit_reason`, `trade_pnl`, from which `closed_trades` pairs the trades (`stats()`'s trade count, win rate and profit factor, and the trades closed per period that walk-forward's `min_trades` reads). A reversing strategy's broker (design 0016) adds `exit2_price` and `exit2_pnl`. So 5 columns of a non-reversing strategy's 17 and 7 of a reversing one's 20. §5.2 named position among the four: nothing D16 keeps reads it, so it is not stored.
+- **Portfolios are selected too:** the 15 columns `PortfolioResult` reads, of the portfolio's 25.
+- **Not selected:** one instrument (it doesn't run through the long entry point, and its outputs are 140,000 rows, not 7.5 million) and signals (the score receives the signal's whole output). A strategy without sleeves on a panel gets no selection, so the reduction raises its own error, as before.
+- **The run's working memory is not reduced.** "Computed but not stored" is what was built. A version that also handed an unselected output's column back for reuse after its last reader (a selection-aware buffer plan) was built, tested and dropped: on case study 3b's UT Bot it saved nothing measurable, because the run peaks at the broker node, which writes its 15 columns at once. The worker's peak is the engine's working set (see the measurements), and only a panel schedule blocked in time (0004 §9) would bring that down.
+- **Spawned workers** (macOS, Windows) still get the data pickled once each, as phase 2 decided; §13 left shared memory for this phase to revisit. On 3b's panel the data is 579 MB in pandas and the layout 190 MB, so under `spawn` each worker holds its own copy, about 0.8 GB more per worker than under `fork`. Shared memory would remove that, at the cost of the Windows behaviour §13 describes; it was not built.
+- **The selection is checked before the run, on both engines, with the same message:** an index outside the outputs is refused (`ValueError` in Python, `TickError::OutputIndex` in Rust, `WEIR_REJECTED` in C). An index may repeat, and an empty selection runs everything and stores nothing.
+
+**Tests.**
+
+- **Rust** (`panel_tests.rs`, `portfolio_tests.rs`): random selections (one output, the last, every output reversed, repeats, random subsets in random order) on the golden panels, the `cs` programs and the plain programs on random panels, the panel strategy with sleeves at 100%, 92%, 50% and 15% presence, and random portfolios at every presence. Every selected column equals, bit for bit, the same output of `backtest_panel_long` on the same cells and of `backtest_panel` on the dense grid, and the overflow reports are equal. The sweep's own columns are checked on 40 panels, the account alone (the brokers unselected, but read by `cs_account`) on 20, and the refusals with their order. A doctest in `lib.rs`.
+- **C** (`smoke.c`, as CI runs it): random long panels (6 lanes listing and delisting at random, a fifth of bars missing, lanes shuffled within each row) for the golden sleeve strategy and the golden `cs` program, 40 each, with random selections: every stored value equals the full call's, bit for bit, the overflow report is the same, and an index past the outputs and a NULL selection are rejected.
+- **Python** (`tests/test_output_selection.py`): the same comparison through both engines' `batch_panel_long` and through `_run`, on every corpus of the long layout's tests (random panel signals, every `cs_*` op, strategies with sleeves, delistings and gaps, portfolios, reversing strategies), on sparse and dense panels; Rust's selected columns equal Python's. The sweep's table, returns, trade counts and kept curves are identical with and without the selection (`sweep._outputs` returning None) on long and wide panels, strategies, two-exit strategies and portfolios, on both engines and in worker processes; each row still equals its setting alone (D13); and the columns selected are the reduction's. `tests/test_sweep.py` runs unchanged with the selection on. `tests/test_crypto_intraday.py`: the case study's factories give the study's programs at the published settings, text for text, and ATR Trend's per-setting columns are the study's.
+
+**Planted bugs, each caught and then reverted:**
+
+| Planted bug | Caught by |
+|---|---|
+| A selected output written to the next selected output's column (`Bug::SelectedOutputShifted`, kept as a test) | the Rust selection tests: random programs, portfolios and the sweep's columns |
+| An unselected output's node not run, its state skipped (planted by hand in `execute`) | the account alone, which reads the unselected brokers' equity; the random selections on strategies and portfolios |
+| The selection ignored by the run when the buffer could hold every output | the random selections (every output reversed is as long as the full run) |
+| The index check off by one (`>` for `>=`) | the refusal test |
+| The C call rotating the selection by one | the C smoke test (77 failed checks) |
+| An engine ignoring the selection (Python and Rust, planted with `mock`, kept as a test) | the engine comparisons and the sweep's table |
+| The sweep selecting a sleeve's `equity` for the account's (kept as a test) | the sweep's table with and without the selection |
+| The reduction reading a selected output by its index instead of its place (kept as a test) | the sweep's table, on strategies and on portfolios |
+| An unselected output's column handed back for reuse before its last reader (in the dropped buffer plan) | the random programs' selections; not the golden strategy alone, whose next node took a column nobody read later |
+
+**Measurements** (`bench/intraday_panel_sweep_bench.py`, [`bench/results.md`](../../bench/results.md#intraday-panel-sweeps-design-0017-phase-5); a 4-vCPU cloud VM with 15 GB, Rust engine, forked workers). §5.2's third row on case study 3b's own panel: 7,527,026 bars, 239,464 timestamps × 208 coins, 15.1% present. 100 settings of the study's UT Bot (long-only, sleeves), a random search of key and ATR period.
+
+| Sweep | Time | Per setting | Design's estimate | Parent's peak (data) | Largest worker |
+|---|---:|---:|---|---:|---:|
+| 100 settings, 1 worker | **281 s** | 2.81 s | 230 s | 3,030 MB (760 MB) | |
+| 100 settings, 4 workers | **82 s** | 0.82 s | about 65 s | 854 MB (760 MB) | **2,998 MB** |
+| Without the selection, 1 worker (10 settings) | 33 s | 3.34 s | | 3,685 MB | |
+| Without the selection, 4 workers (20 settings) | 18 s | 0.88 s | | 853 MB | 3,676 MB |
+
+- **Time:** 22% and 26% over the design's estimate, which scaled the single-instrument cost per bar. The panel's engine call takes 2.6 s per setting (350 ns per bar, the daily panel's rate on the long layout); the reduction adds about 1 s. Four workers run 3.4× faster than one.
+- **Memory:** the design estimated 1.0 GB of outputs per worker on the long layout and 0.24 GB with the selection. Those are what the outputs take: 976 MB for UT Bot's 17 columns, 287 MB for the 5 selected. But a worker's peak is set by the engine's working set, 1.72 GB whatever is stored (the 7 inputs gathered lane by lane, the layout's indices, a 57 MB column for each live node, the broker's 15 at once). So one setting peaks at 2.0 GB above the shared layout with the selection, against 2.7 GB without: the selection saves a quarter, not three quarters. With 4 workers the machine stays near 10 GB, within this VM; without the selection it would need about 2.7 GB more.
+
+**Case study 3b swept** (`case-studies/crypto-intraday/sweeps.py`):
+
+The study's two strategies on the whole 208-coin panel, each over a grid around its published setting fixed before the first run: UT Bot (long-only, no costs) on key 0.5–4.0 by 0.25 × ATR period 5–30 (§7.3's 390 settings), and ATR Trend + MA (0.04% commission) on EMA 50–200 by 25 × band 2.0–4.0 by 0.5 × ATR length 7 and 14 (70 settings; §7.3's ten ATR lengths would be 350, and each setting's stop and target columns are a 10 s Python loop over the 7.5 million bars, run twice per setting). Walk-forward anchored, 365 days of first training, 90-day tests, at least 10 trades, no switching cost (phase 3). The factories give the study's programs at the published settings, text for text, and the published rows reproduce the study's account numbers.
+
+| | UT Bot | ATR Trend + MA |
+|---|---|---|
+| Published setting: Sharpe (95% CI), percentile | −0.07 (−0.82 to +0.68), 51% | −0.74 (−1.49 to +0.01), 36% |
+| Best setting: Sharpe (naive 95% CI) | +0.36 (−0.39 to +1.11), key 4.0, ATR 9 | −0.00 (−0.75 to +0.75), EMA 200, band 4.0, ATR 7 |
+| N, N_eff | 390, 45.9 | 70, 6.2 |
+| DSR / `dsr_eff` | 0.40 / 0.52 | 0.01 / 0.11 |
+| Max-statistic p | 0.48 | 0.94 |
+| PBO (S = 16) | 0.32 | 0.09 |
+| Walk-forward out of sample (24 windows) | +0.36 (−0.45 to +1.17), 3 distinct picks | −0.43 (−1.24 to +0.38), 5 distinct picks |
+| Sweep time | 5.0 min on 4 workers | 19.4 min on 2 workers |
+
+No setting of either strategy has an interval above zero, and every selection-adjusted statistic agrees. Both best settings sit at the edge of their grids, where the strategy trades least (UT Bot's trades fall from about 296,000 at the published key to 37,000 at key 4). The low PBOs are D10's caveat in practice: the ranking follows trade frequency, which persists across periods, so the in-sample winner stays near the top out of sample without having an edge. ATR Trend's sweep took 19 minutes for 70 settings, against UT Bot's 5 for 390: its time is the per-setting columns (computed in the parent for the dedupe and again in a worker), and each of those settings has its own layout, which is why it ran on 2 workers (4.6 GB each) instead of 4.

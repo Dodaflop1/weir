@@ -1,0 +1,26 @@
+PARAMETER SWEEPS OF ATR TREND AND UT BOT ON 15-MINUTE BARS OF THE 20 LARGEST BINANCE COINS
+   panel: 7,527,026 bars of 208 coins (study.py's); one panel backtest per setting, Rust engine
+   Sharpe annualised from daily equity (365 days); every row is its setting run alone (weir.sweep)
+
+   UT BOT (long-only on the panel, no costs as published)
+      grid: key 0.5..4.0 (15) x atr_period 5..30 (26) = 390 settings; 390 distinct programs, 0 errors; swept in 5.0 min on 4 workers
+      published setting (key 1, atr_period 10): Sharpe -0.07 (-0.82 to +0.68), return -5.3%, 296,336 trades; beats 51% of the other settings
+      median setting: Sharpe -0.08; settings with a positive Sharpe: 35%; with an interval above zero: 0%
+      best setting (key 4, atr_period 9): Sharpe +0.36 (-0.39 to +1.11) (not adjusted for selection), return +22.9%, max DD -13.1%, 36,274 trades, halves +0.34 / +0.38
+      trials N = 390, N_eff = 45.9
+      deflated Sharpe ratio: DSR = 0.399, dsr_eff = 0.518; max-statistic p = 0.4760
+      PBO (16 blocks, 12,870 splits) = 0.323
+      walk-forward (anchored, 365D first training window, 90D tests, >= 10 trades): out-of-sample Sharpe +0.36 (-0.45 to +1.17), 24 windows, 3 distinct picks, no switching cost
+      peak memory: parent 863 MB, largest worker 3,014 MB
+
+   ATR TREND + MA (long and short, the script's 0.04% commission)
+      grid: ema_len 50..200 (7) x band 2.0..4.0 (5) x atr_len 7..14 (2) = 70 settings; 70 distinct programs, 0 errors; swept in 19.4 min on 2 workers
+      published setting (ema_len 100, band 3, atr_len 7): Sharpe -0.74 (-1.49 to +0.01), return -1.3%, 16,555 trades; beats 36% of the other settings
+      median setting: Sharpe -0.64; settings with a positive Sharpe: 0%; with an interval above zero: 0%
+      best setting (ema_len 200, band 4, atr_len 7): Sharpe -0.00 (-0.75 to +0.75) (not adjusted for selection), return -0.0%, max DD -0.5%, 8,591 trades, halves +0.15 / -0.17
+      trials N = 70, N_eff = 6.2
+      deflated Sharpe ratio: DSR = 0.012, dsr_eff = 0.108; max-statistic p = 0.9363
+      PBO (16 blocks, 12,870 splits) = 0.090
+      walk-forward (anchored, 365D first training window, 90D tests, >= 10 trades): out-of-sample Sharpe -0.43 (-1.24 to +0.38), 24 windows, 5 distinct picks, no switching cost
+      peak memory: parent 1,561 MB, largest worker 4,652 MB
+
