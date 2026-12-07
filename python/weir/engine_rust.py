@@ -120,6 +120,12 @@ def _load():
                                           ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, _dptr, ctypes.c_char_p,
                                           ctypes.c_size_t, ctypes.POINTER(_PanelOverflow)]
     lib.weir_panel_batch_long.restype = ctypes.c_int
+    # design 0017, phase 5: the same run, storing only the selected outputs
+    lib.weir_panel_batch_long_outputs.argtypes = [ctypes.c_void_p, ctypes.POINTER(_dptr), ctypes.c_size_t, _sptr,
+                                                  _sptr, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, _sptr,
+                                                  ctypes.c_size_t, _dptr, ctypes.c_char_p, ctypes.c_size_t,
+                                                  ctypes.POINTER(_PanelOverflow)]
+    lib.weir_panel_batch_long_outputs.restype = ctypes.c_int
     lib.weir_panel_stream_new.argtypes = [ctypes.c_void_p]
     lib.weir_panel_stream_new.restype = ctypes.c_void_p
     lib.weir_panel_stream_free.argtypes = [ctypes.c_void_p]
@@ -272,25 +278,37 @@ class RustProgram:
             warn_overflow(overflow.count, int(rows[r, lane]) if rows is not None else r, self._lots)
         return out.transpose(0, 2, 1)
 
-    def batch_panel_long(self, columns, t, lane, lanes: int, rows: int, cells=None) -> np.ndarray:
+    def batch_panel_long(self, columns, t, lane, lanes: int, rows: int, cells=None, outputs=None) -> np.ndarray:
         """Column schedule over a panel given as its present cells (LUC-57), as
         ``PyProgram.batch_panel_long``: ``columns`` (R,) each, one per input,
         ``t`` / ``lane`` (R,) each cell's grid row and lane, timestamp-major
         (``t`` never decreases); ``lanes`` and ``rows`` the grid's shape.
         ``cells`` (R,), if given, labels each cell with its long row for the
         overflow warning. Returns (n_outputs, R), the bits ``batch_panel``
-        gives those cells, in memory proportional to R."""
+        gives those cells, in memory proportional to R. With ``outputs``
+        (output indices, design 0017 phase 5), (len(outputs), R) through
+        ``weir_panel_batch_long_outputs``: every output is computed, only
+        those are stored, and each has the same bits."""
         R = len(t)
+        sel = _tf().output_selection(outputs, self.n_out)
         _tf().tf_long_checks(self.ir, columns, t, lane, lanes, cells)
         cols, ptrs = _col_ptrs(columns)
         row_ix, lane_ix = _usize(t), _usize(lane)
         sp = ctypes.POINTER(ctypes.c_size_t)
-        out = np.empty((self.n_out, R), dtype=np.float64)
+        out = np.empty((self.n_out if sel is None else len(sel), R), dtype=np.float64)
         err = ctypes.create_string_buffer(512)
         overflow = _PanelOverflow()
-        rc = self._lib.weir_panel_batch_long(self._h, ptrs, len(cols), row_ix.ctypes.data_as(sp),
-                                             lane_ix.ctypes.data_as(sp), R, lanes, rows, out.ctypes.data_as(_dptr),
-                                             err, len(err), ctypes.byref(overflow))
+        if sel is None:
+            rc = self._lib.weir_panel_batch_long(self._h, ptrs, len(cols), row_ix.ctypes.data_as(sp),
+                                                 lane_ix.ctypes.data_as(sp), R, lanes, rows,
+                                                 out.ctypes.data_as(_dptr), err, len(err), ctypes.byref(overflow))
+        else:
+            sel = _usize(sel)
+            rc = self._lib.weir_panel_batch_long_outputs(self._h, ptrs, len(cols), row_ix.ctypes.data_as(sp),
+                                                         lane_ix.ctypes.data_as(sp), R, lanes, rows,
+                                                         sel.ctypes.data_as(sp), len(sel),
+                                                         out.ctypes.data_as(_dptr), err, len(err),
+                                                         ctypes.byref(overflow))
         if rc != 0:
             raise RuntimeError(f"engine error: {err.value.decode()}")
         if self._ticked and overflow.count:

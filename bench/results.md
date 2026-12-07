@@ -273,7 +273,40 @@ python bench/sweep_bench.py intraday             # or one row: intraday, daily50
 - **Time:** the first row matches the design's 11 s. The daily panel is about 20% over the design's 3.5 and 14 minutes: its time is the engine's, about 165 ms of a setting's 205 ms of CPU on one worker, and the long entry point (LUC-57) costs this 92%-present panel more than the dense one did (213 s and 834 s on the dense layout).
 - **Memory** never holds settings × bars. The parent holds the data, the returns (22, 100 and 398 MB: periods × settings float64) and the trades closed per period. Each worker holds the laid-out data and one setting's outputs. Forked workers share the parent's pages copy-on-write, so the machine's peak is below the parent's plus four workers'. `report()` adds about two copies of the returns matrix: the phase-1 statistics copy it to read NaN as zero and to drop duplicate columns.
 - **The baseline** ("after loading the data") is Python, pandas, Weir and the data: 86 MB and 140 MB.
-- §5.2's last row, 100 settings × 208 coins × 15-minute bars (case study 3b's shape), is the design's phase 5: the long layout is in, the output selection on it is not. It isn't run here.
+- §5.2's last row, 100 settings × 208 coins × 15-minute bars (case study 3b's shape), is the design's phase 5: see [Intraday panel sweeps](#intraday-panel-sweeps-design-0017-phase-5).
+
+## Intraday panel sweeps (design 0017, phase 5)
+
+§5.2's fifth row: 100 settings × 208 coins × 15-minute bars, on case study 3b's own panel (`case-studies/crypto-intraday`, `python fetch_data.py`): 7,527,026 bars on a grid of 239,464 timestamps × 208 coins, 15.1% present. The sweep is the study's UT Bot (long-only, one $10,000 sleeve per coin, entries only in member months; `sweeps.UtBot`), over a random search of its key value (0.5 to 4.0) and ATR period (5 to 30), 100 settings (seed 1). Rust engine, a 4-vCPU cloud VM with 15 GB, forked workers. Each configuration runs in a process of its own, so each peak is its own. The runs without the output selection (every output stored, as in phase 2) use fewer settings: their time per setting and their peaks don't depend on the count.
+
+```bash
+python bench/intraday_panel_sweep_bench.py               # every configuration (about 8 minutes); --synthetic without the data
+python bench/intraday_panel_sweep_bench.py --stages      # one setting, stage by stage (the second table)
+```
+
+| Configuration | Time | Per setting | Design's estimate | Parent's peak (data loaded) | Largest worker |
+|---|---:|---:|---|---:|---:|
+| 100 settings, 1 worker, output selection | **281 s** | 2.81 s | 230 s | 3,030 MB (760 MB) | |
+| 100 settings, 4 workers, output selection | **82 s** | 0.82 s | about 65 s | 854 MB (760 MB) | **2,998 MB** |
+| 10 settings, 1 worker, every output stored | 33 s | 3.34 s | | 3,685 MB (761 MB) | |
+| 20 settings, 4 workers, every output stored | 18 s | 0.88 s | | 853 MB (760 MB) | 3,676 MB |
+
+One setting, stage by stage (`--stages`: the published setting, each column in a fresh process; resident set from `VmRSS` after each step, peaks from `ru_maxrss`; the engine's working set is the engine call's peak minus the stored outputs):
+
+| Stage | Output selection (5 of 17 outputs) | Every output |
+|---|---:|---:|
+| The panel loaded (pandas) | 581 MB | 582 MB |
+| The layout (shared by every setting) | +192 MB | +192 MB |
+| The engine call: time | 2.8 s | 3.0 s |
+| The engine call: peak above the layout | 2,010 MB | 2,699 MB |
+| of which the stored outputs | 287 MB | 976 MB |
+| of which the engine's working set | 1,723 MB | 1,723 MB |
+| Run and reduction (`stats()`, returns, trades) | 3.4 s | 3.6 s |
+
+- **Time** is 22% (one worker) and 26% (four) over the design's estimate, which scaled UT Bot's single-instrument cost per bar (148 ns) to 7.5 M bars. On the panel the engine takes 2.6 to 2.8 s per setting, about 360 ns per bar, as the daily panel's long layout did (§13: 165 ms for 484,375 rows); the rest is the reduction and the layout's share. 4 workers ran 3.4× faster than one.
+- **The selection saves the stored outputs, 689 MB per setting** here (12 of 17 columns of 57 MB each): a quarter of a setting's peak (2,699 to 2,010 MB above the layout). The strategy is long-only, so its broker has no second exit, and the sweep stores 5 columns: `account_equity`, `entry_price`, `exit_price`, `exit_reason` and `trade_pnl` (7 with a reversing strategy's `exit2_price` and `exit2_pnl`).
+- **The design's 0.24 GB per worker** counted the stored columns only (and 1.0 GB without the selection, which is the 17 columns' 976 MB). The worker's peak is set by the engine's own working memory, 1.72 GB with or without the selection. By the sizes of what `run_long` allocates (worked out from the column length, not measured separately), that is the 7 input columns gathered lane by lane (0.40 GB), the layout's step and position indices (0.12 GB), and one 57 MB column per live node, the broker's 15 outputs among them, all written at once. Freeing an unselected output's column after its last reader was tried and saved nothing measurable on this strategy, because the peak is reached at the broker, so it was left out. A panel schedule blocked in time (0004 §9) is what would bring the working set down; it is not part of this phase.
+- **The machine's peak** with 4 workers is below the parent's 854 MB plus four workers' 3.0 GB, since the workers share the parent's pages (the 760 MB of data) copy-on-write: about 10 GB at most, which fits this 15 GB VM. Without the selection the same sweep would need about 2.7 GB more.
 
 ## Panel layouts: dense against long (LUC-71)
 

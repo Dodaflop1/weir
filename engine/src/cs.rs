@@ -125,6 +125,9 @@ pub(crate) enum Bug {
     LongScatterNextStep,
     /// A `cs` node of the batch schedule reads each lane's previous row (another timestamp) instead of this one.
     CsReadsOtherRow,
+    // output selection on the long layout (design 0017, phase 5)
+    /// A selected output is written to the next selected output's column.
+    SelectedOutputShifted,
     // higher timeframes (design 0018, §6)
     /// The table cursor moves one bucket per row, so it doesn't get past a gap.
     CursorStuckAtGap,

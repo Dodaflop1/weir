@@ -857,8 +857,11 @@ Weir 0.5 is a working core, not a finished product. The priorities below come fr
 - [x] **Overfitting statistics**, phase 1 of [design 0017](docs/design/0017-parameter-sweeps.md), released in 0.5.0: `deflated_sharpe` (with the max-statistic p-value and the effective number of trials), `pbo`, `walk_forward`, `random_settings` and `ic_series` in `weir.research`, on a returns matrix from any search (see [Research](#research-is-the-best-setting-luck)).
 - [x] **Parameter sweeps**, phase 2 of [design 0017](docs/design/0017-parameter-sweeps.md), released in 0.5.0: `weir.sweep` runs thousands of settings across worker processes (fork or spawn, so Windows too), each row bit for bit its setting run alone, with the statistics above as methods and `report()` (see [Running the search](#running-the-search-weirsweep)).
 
+**On `main`, not yet released** (install from GitHub, see [Installation](#installation))
+- [x] **Intraday panel sweeps**, phase 5 of [design 0017](docs/design/0017-parameter-sweeps.md#14-phase-5-as-built): panel sweeps store only the columns their reduction reads (`backtest_panel_long_outputs` in Rust, `weir_panel_batch_long_outputs` in C); 100 settings on case study 3b's 15-minute panel of 208 coins take 82 s on 4 workers.
+
 **Later**
-- [ ] **Parameter sweeps'** later phases ([design 0017](docs/design/0017-parameter-sweeps.md), phases 3–6): walk-forward switching costs from the settings' holdings and the best-vs-best random-entry control, the TradingView case-study rerun, and intraday panel sweeps (phase 5, now that panels are sparse).
+- [ ] **Parameter sweeps'** later phases ([design 0017](docs/design/0017-parameter-sweeps.md), phases 3, 4 and 6): walk-forward switching costs from the settings' holdings and the best-vs-best random-entry control, the TradingView case-study rerun, and shared parameter-invariant work if a profile shows it matters.
 - [ ] **JIT compilation** with Cranelift ([#1](https://github.com/Dodaflop1/weir/issues/1)): backtests are already ~1.5× pandas and live updates ~30 ns, so speed is the least-felt limitation.
 - [ ] An optional standalone `.weir` syntax for non-Python deployments.
 

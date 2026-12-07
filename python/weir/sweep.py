@@ -361,19 +361,56 @@ def _pmap(layout: Layout, index, freq):
     return pm
 
 
-def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="B", score=None) -> dict:
+# the strategy outputs a panel's reduction reads (the account's equity and the trade columns); the second exit's
+# only where the broker has one (design 0016)
+_PANEL_STRATEGY_COLUMNS = ("account_equity", "entry_price", "exit_price", "exit_reason", "trade_pnl")
+_EXIT2_COLUMNS = ("exit2_price", "exit2_pnl")
+
+
+def _outputs(prog, layout: Layout):
+    """The outputs ``reduce_outputs`` reads, as indices for the long entry
+    point's output selection (design 0017, phase 5), or None for every
+    output: a panel strategy's account equity and trade columns, a panel
+    portfolio's ``PortfolioResult`` columns. The engine computes the others
+    but doesn't store them. One instrument, and a signal (its score reads
+    the whole output), store every output, as a backtest does."""
+    if layout.kind is None or prog.output_names is None:
+        return None
+    pos = {n: j for j, n in enumerate(prog.output_names)}
+    if isinstance(prog, Portfolio):
+        names = _PORTFOLIO_COLUMNS
+    elif isinstance(prog, Strategy):
+        names = _PANEL_STRATEGY_COLUMNS + tuple(n for n in _EXIT2_COLUMNS if n in pos)
+    else:
+        return None
+    if not all(n in pos for n in names):  # e.g. a strategy without sleeves: the reduction says why it can't run
+        return None
+    return [pos[n] for n in names]
+
+
+def _positions(prog, outputs) -> dict:
+    """Each output's row in the engine's outputs: by index, or, for an output
+    selection, by place in it."""
+    if outputs is None:
+        return {n: j for j, n in enumerate(prog.output_names)}
+    return {prog.output_names[j]: m for m, j in enumerate(outputs)}
+
+
+def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="B", score=None,
+                   outputs=None) -> dict:
     """§4.1 step 4: from the engine's raw outputs to the setting's row,
     without a ``Result`` or ``PanelResult``: ``stats`` (``stats()``'s own dict,
     by ``weir.research.stats`` on the same equity and trade P&L), ``returns``
     (per period), ``exit_period`` of the closed trades (a position on the
     returns' grid; their P&L goes into ``stats`` and is not kept), and
-    ``equity`` (the per-bar curve)."""
+    ``equity`` (the per-bar curve). ``outputs``: the output selection ``out``
+    was run with (``_outputs``), None when it holds every output."""
     import pandas as pd
 
     from .research import _stats
 
     if isinstance(prog, Portfolio):
-        pos = {n: j for j, n in enumerate(prog.output_names)}
+        pos = _positions(prog, outputs)
         sel = [pos[n] for n in _PORTFOLIO_COLUMNS]
         if layout.kind is None:
             T = out.shape[1]
@@ -418,7 +455,7 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
         return {"stats": _score_stats(series, periods), "returns": series.astype(float),
                 "exit_period": np.zeros(0, np.int32), "equity": None}
 
-    pos = {n: j for j, n in enumerate(prog.output_names)}
+    pos = _positions(prog, outputs)
     if layout.kind is None:
         T = out.shape[1]
 
@@ -509,8 +546,9 @@ def _run_one(ctx, row, setting, built, threshold) -> dict:
     try:
         prog, extra = built if built is not None else _build(ctx.make, setting)
         layout = _layout(ctx, prog, extra, _digest(extra))
-        out = prog._run(layout, _engine(ctx.engine, prog.ir))
-        red = reduce_outputs(prog, layout, out, periods=ctx.periods, freq=ctx.freq, score=ctx.score)
+        sel = _outputs(prog, layout)  # a panel stores only the columns the reduction reads (phase 5)
+        out = prog._run(layout, _engine(ctx.engine, prog.ir), outputs=sel)
+        red = reduce_outputs(prog, layout, out, periods=ctx.periods, freq=ctx.freq, score=ctx.score, outputs=sel)
     except Exception as e:  # noqa: BLE001 - reported in the row's `error` column
         return {"row": row, "error": f"{type(e).__name__}: {e}"}
     r = red["returns"]

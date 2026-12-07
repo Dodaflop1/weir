@@ -241,6 +241,32 @@ fn the_long_layout_equals_the_dense_grid_on_portfolios_at_every_presence() {
     assert_caught(Bug::LongScatterNextStep, || presence_mismatch(0..4));
 }
 
+/// Design 0017, phase 5: random output selections on random portfolios, at
+/// every presence, and the columns a sweep's reduction reads.
+fn selection_mismatch(seeds: std::ops::Range<u64>) -> Option<String> {
+    use crate::panel_tests::{at_presence, random_selection, selected_mismatch, PRESENCES};
+    for pct in PRESENCES {
+        for (seed, p, _, _, d) in cases(seeds.clone()) {
+            let d = at_presence(&p, &d, pct, seed, Some(5));
+            if let Some(m) = selected_mismatch(&p, &d, seed, &random_selection(p.outputs().len(), seed)) {
+                return Some(format!("{pct}% present: {m}"));
+            }
+        }
+    }
+    let names = ["equity", "cash", "turnover", "rebalanced", "scaled", "clipped", "shortfalls", "weight", "fill_qty",
+                 "fill_price", "fill_cost", "fill_reason", "delist_qty", "delist_price", "delist_cost"];
+    cases(seeds).find_map(|(seed, p, _, _, d)| {
+        let select: Vec<usize> = names.iter().filter_map(|n| p.output_index(n)).collect();
+        selected_mismatch(&p, &d, seed, &select)
+    })
+}
+
+#[test]
+fn selected_outputs_equal_the_full_run_on_portfolios() {
+    assert_eq!(selection_mismatch(0..20), None);
+    assert_caught(Bug::SelectedOutputShifted, || selection_mismatch(0..4));
+}
+
 #[test]
 fn portfolio_backtest_equals_live() {
     assert_eq!(schedules_mismatch(0..120), None);

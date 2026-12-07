@@ -9,6 +9,7 @@
 - **UT Bot as published (reversing, one coin at a time)** loses even more: the median coin loses 40% before costs, and BTC alone loses 94%.
 - **Buy-and-hold BTC** has a Sharpe of +0.89 (+0.14 to +1.64), the only interval that excludes zero.
 - The audit's BTC-only numbers reproduce exactly on this panel's BTC bars.
+- **Swept over grids around their published settings** (390 UT Bot settings, 70 ATR Trend settings; [below](#parameter-sweeps-design-0017)), no setting of either strategy has an interval that excludes zero, and the overfitting statistics find nothing: the deflated Sharpe ratio of the best setting is 0.40 (UT Bot) and 0.01 (ATR Trend), and the max-statistic p-value 0.48 and 0.94.
 
 ## The question
 
@@ -159,6 +160,43 @@ They match exactly. So the panel's BTC bars are the audit's bars.
 
 The faster clock makes both strategies worse, on fewer but much more liquid coins.
 
+## Parameter sweeps (design 0017)
+
+The published settings are one point each. [sweeps.py](sweeps.py) runs each strategy over a grid around it, one 208-coin panel backtest per setting with `weir.sweep` (each row is bit for bit that setting run alone; the engine stores only the columns the sweep reads, [design 0017 §14](../../docs/design/0017-parameter-sweeps.md#14-phase-5-as-built)), and reports [design 0017](../../docs/design/0017-parameter-sweeps.md)'s overfitting statistics. Everything else is the study's: the same panel, sleeves, member gate, costs as published, and Sharpe from daily equity over 365 days.
+
+**The grids, fixed in the code before the first run:**
+
+- **UT Bot** (long-only, no costs): key value 0.5 to 4.0 by 0.25 × ATR period 5 to 30: **390 settings**, the grid design 0017 §7.3 sets for the BTC audit.
+- **ATR Trend + MA** (0.04% commission): EMA length 50 to 200 by 25 × ATR band 2.0 to 4.0 by 0.5 × ATR length 7 and 14: **70 settings**. Only two ATR lengths, because each setting's stop and target percentiles are a Python loop over all 7.5 million bars (about 10 s), done twice per setting.
+
+At the published settings the factories are the study's own programs, text for text, and their rows reproduce the study's account numbers above.
+
+| | UT Bot | ATR Trend + MA |
+|---|---|---|
+| Settings (all distinct) | 390 | 70 |
+| Published setting: Sharpe (95% CI) | −0.07 (−0.82 to +0.68) | −0.74 (−1.49 to +0.01) |
+| Its percentile among the other settings | 51% | 36% |
+| Median setting's Sharpe | −0.08 | −0.64 |
+| Settings with a positive Sharpe | 35% | none |
+| Settings whose interval excludes zero | none | none |
+| **Best setting** | key 4.0, ATR period 9 | EMA 200, band 4.0, ATR 7 |
+| Best: Sharpe (95% CI, not adjusted for selection) | +0.36 (−0.39 to +1.11) | −0.00 (−0.75 to +0.75) |
+| Best: return, trades | +22.9%, 36,274 | −0.0%, 8,591 |
+| Effective number of trials, N_eff | 45.9 of 390 | 6.2 of 70 |
+| **Deflated Sharpe ratio** (DSR / at N_eff) | **0.40** / 0.52 | **0.01** / 0.11 |
+| **Max-statistic p-value** | **0.48** | **0.94** |
+| PBO (16 blocks) | 0.32 | 0.09 |
+| Walk-forward, anchored, 1-year first training, quarterly tests: out-of-sample Sharpe (95% CI) | +0.36 (−0.45 to +1.17), 24 windows, 3 distinct picks | −0.43 (−1.24 to +0.38), 24 windows, 5 distinct picks |
+
+**What the numbers say:**
+
+- **No edge, before or after counting the search.** Not one of the 460 settings has a 95% interval above zero, so even the naive reading finds nothing; the selection-adjusted statistics agree (DSR far below 0.95, max-statistic p far above 0.05). The best UT Bot setting's `dsr_eff` of 0.52 puts its +0.36 at about the expected maximum of 46 independent tries with no edge.
+- **Both best settings sit at the edge of their grids, where a strategy trades least.** UT Bot's median Sharpe is highest at the largest key values (+0.19 at key 3.75, +0.26 at key 4.0, against −0.14 at the published key 1; the medians by parameter are in [sweep_results.txt](sweep_results.txt)), where its trades fall from about 296,000 to 37,000. ATR Trend's improves with a slower EMA and a wider band, and its best setting trades half as often as the published one and only gets to zero. The search mostly finds "trade less", which with costs charged (ATR Trend) means "lose less".
+- **PBO is low (0.32 and 0.09), and that is not evidence of an edge.** The settings' ranking is driven by how often they trade, which is the same in every period, so the in-sample winner stays near the top out of sample. Design 0017 (D10) warns that PBO measures whether a selection generalises, not whether anything is significant.
+- **Walk-forward**, picking each quarter the setting with the best Sharpe so far, earns +0.36 (−0.45 to +1.17) out of sample on UT Bot and −0.43 (−1.24 to +0.38) on ATR Trend: neither interval excludes zero. It charges no cost for switching between settings: that is design 0017's phase 3, not built yet. The best-vs-best random-entry control is phase 3's too and is not run here.
+- **The settings are highly correlated:** N_eff is 46 of 390 for UT Bot and 6 of 70 for ATR Trend.
+- **This is one search per strategy, on one panel.** The statistics count the settings of each sweep, not the other studies' searches (design 0017 §10).
+
 ## Survivorship
 
 - **208 coins were ever members, and 36 of them were later delisted.** All 36 are in the panel, with their bars up to their last trade, and any position still open there is closed at the last close.
@@ -206,7 +244,10 @@ cd case-studies/crypto-intraday
 python ../crypto-momentum/fetch_data.py         # the daily panel for the ranking: ~26,000 small files, about an hour
 python fetch_data.py                            # membership and 2,649 monthly 15m files (350 MB), about 8 minutes
 python study.py                                 # about 35 minutes (most of it the two 300-run controls); writes results.txt
+python sweeps.py                                # the parameter sweeps, about 25 minutes; writes sweep_results.txt
 ```
+
+The sweeps need about 12 GB: UT Bot's runs on 4 worker processes of about 3 GB each (the data is shared between them), ATR Trend's on 2 of about 4.6 GB (each setting has its own columns, so its own layout).
 
 The tests run on synthetic data and need no download (`python -m pytest tests/test_crypto_intraday.py`). They check that:
 
@@ -216,7 +257,8 @@ The tests run on synthetic data and need no download (`python -m pytest tests/te
 - the BTC sleeve equals BTC run alone, bit for bit, and the Python and Rust engines agree bit for bit
 - one panel run equals the same panel run in groups of coins (how the study ran before LUC-57), with a delisting coin in it
 - the random-entry control enters only in member months, and gives the same result with one or two worker processes
+- the sweeps' factories give the study's programs at the published settings, text for text, ATR Trend's stop and target columns are the study's, and a small sweep's published row equals the study's backtest
 
 ## Licence
 
-[study.py](study.py) restates the TradingView scripts' order rules for the panel and imports their signals from [strategies.py](../tradingview-strategies/strategies.py), which is MPL-2.0, so study.py is MPL-2.0 too. Credit for the strategies goes to their authors; see the [TradingView case study](../tradingview-strategies/).
+[study.py](study.py) and [sweeps.py](sweeps.py) restate the TradingView scripts' order rules for the panel (sweeps.py also their signals, with the constants as parameters) and import signals and helpers from [strategies.py](../tradingview-strategies/strategies.py), which is MPL-2.0, so study.py and sweeps.py are MPL-2.0 too. Credit for the strategies goes to their authors; see the [TradingView case study](../tradingview-strategies/).
