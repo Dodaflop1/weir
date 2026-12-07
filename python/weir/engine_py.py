@@ -2652,6 +2652,22 @@ class Scan:
         self.rows.load(r)
 
 
+def output_selection(outputs, k: int):
+    """``batch_panel_long``'s ``outputs=`` (design 0017, phase 5), checked: an
+    int array of output indices, or None for every output. The same check,
+    and message, as the Rust engine's ``backtest_panel_long_outputs``."""
+    if outputs is None:
+        return None
+    sel = np.asarray(outputs)
+    if sel.ndim != 1 or (len(sel) and not np.issubdtype(sel.dtype, np.integer)):
+        raise TypeError("outputs= must be a list of output indices")
+    sel = sel.astype(np.intp)
+    bad = sel[(sel < 0) | (sel >= k)]
+    if len(bad):
+        raise ValueError(f"output {int(bad[0])} was selected, but the program has {k} outputs (0 to {k - 1})")
+    return sel
+
+
 def lane_cells(lane, N: int) -> list:
     """The long layout's row-to-lane map (LUC-57): for each of the N lanes,
     the indices of its cells, in cell order (timestamp-major, so time order)."""
@@ -2747,7 +2763,8 @@ class PyProgram:
             warn_overflow(overflow.count, overflow.first, self.ir.lots)
         return out
 
-    def batch_panel_long(self, columns: list[np.ndarray], t, lane, lanes: int, rows: int, cells=None):
+    def batch_panel_long(self, columns: list[np.ndarray], t, lane, lanes: int, rows: int, cells=None,
+                         outputs=None):
         """Column schedule over a panel given as its present cells (LUC-57):
         ``columns`` (R,) each, one per input, ``t`` / ``lane`` (R,) each
         cell's grid row and lane, timestamp-major (``t`` never decreases);
@@ -2756,7 +2773,10 @@ class PyProgram:
         its own cells, a ``cs_*`` node reads at each grid row the cells there
         (D3). ``cells`` (R,), if given, labels each cell with its long row for
         overflow warnings (else the cell's own index). Returns
-        (n_outputs, R)."""
+        (n_outputs, R); with ``outputs`` (output indices, design 0017 phase
+        5), (len(outputs), R), row m being output ``outputs[m]``: every
+        output is computed, only those are returned."""
+        sel = output_selection(outputs, len(self.ir.outputs))
         t = np.asarray(t, dtype=np.intp)
         lane = np.asarray(lane, dtype=np.intp)
         R, N, T = len(t), lanes, rows
@@ -2768,9 +2788,9 @@ class PyProgram:
         labels = [[int(r) for r in label[p]] for p in present]
         row_lanes = row_cells(t, lane, present, T) if self.ir.lanes else None
         outs = self._run(lane_cols, [len(p) for p in present], labels, overflow, row_lanes)
-        out = np.full((len(self.ir.outputs), R), NAN)
+        out = np.full((len(self.ir.outputs) if sel is None else len(sel), R), NAN)
         for j, p in enumerate(present):
-            out[:, p] = outs[j]
+            out[:, p] = outs[j] if sel is None else outs[j][sel]
         if overflow is not None:
             warn_overflow(overflow.count, overflow.first, self.ir.lots)
         return out

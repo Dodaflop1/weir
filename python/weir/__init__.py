@@ -37,7 +37,7 @@ from .calendars import Calendar
 from .timeframes import Timeframe, timeframe
 from .units import Bool, Category, Duration, Notional, Price, Ratio, Time, Volume
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 
 def engine() -> str:

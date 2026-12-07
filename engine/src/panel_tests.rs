@@ -1091,3 +1091,147 @@ fn planted_cs_reading_another_row_is_caught() {
     // shared by both layouts, so they still agree with each other: the goldens (Rust == Python) catch it
     assert_caught(Bug::CsReadsOtherRow, check_goldens);
 }
+
+// ------------------------------- output selection on the long layout (design 0017, phase 5)
+
+/// A random output selection for a program with `k` outputs: a subset in a
+/// random order, the first output alone, the last alone, every output in
+/// reverse, or a selection with an index repeated, chosen by `seed`.
+pub(crate) fn random_selection(k: usize, seed: u64) -> Vec<usize> {
+    let mut rng = Rng(seed.wrapping_mul(0xd134_2543_de82_ef95) | 1);
+    match seed % 5 {
+        0 => vec![0],
+        1 => vec![k - 1],
+        2 => (0..k).rev().collect(),
+        3 => {
+            let j = rng.below(k as u64) as usize;
+            vec![j, rng.below(k as u64) as usize, j]
+        }
+        _ => {
+            let mut all: Vec<usize> = (0..k).collect();
+            for i in (1..k).rev() {
+                all.swap(i, rng.below(i as u64 + 1) as usize);
+            }
+            all.truncate(1 + rng.below(k as u64) as usize);
+            all
+        }
+    }
+}
+
+/// Where `backtest_panel_long_outputs` with `select` differs from the full
+/// run, if anywhere: each selected column, bit for bit, against the same
+/// output of `backtest_panel_long` on the same cells and of `backtest_panel`
+/// on the dense grid, and the overflow reports.
+pub(crate) fn selected_mismatch(p: &Program, d: &Panel, seed: u64, select: &[usize]) -> Option<String> {
+    let (n, t, k) = (d.lanes, d.rows, p.outputs().len());
+    let (row, lane, cols) = long_cells(d, seed);
+    let refs: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
+    let cells = row.len();
+    let mut full = vec![0.0; k * cells];
+    let a = p.backtest_panel_long(&refs, &row, &lane, n, t, &mut full).unwrap();
+    let mut got = vec![f64::NAN; select.len() * cells];
+    let b = p.backtest_panel_long_outputs(&refs, &row, &lane, n, t, select, &mut got).unwrap();
+    let dense = batch(p, d);
+    for (m, &j) in select.iter().enumerate() {
+        for i in 0..cells {
+            let (x, y, z) = (got[m * cells + i], full[j * cells + i], dense[(j * n + lane[i]) * t + row[i]]);
+            if !same(x, y) || !same(x, z) {
+                return Some(format!("seed {seed}, outputs {select:?}: output {j} of cell {i} (lane {}, row {}): \
+                                     {x} (selected) != {y} (long) / {z} (dense)", lane[i], row[i]));
+            }
+        }
+    }
+    (a != b).then(|| format!("seed {seed}, outputs {select:?}: overflows {a:?} (full) != {b:?} (selected)"))
+}
+
+/// Selections of every kind, on the goldens, the `cs` and plain programs on
+/// random panels, and the panel strategy (sleeves, delistings, gaps) at
+/// every presence. The portfolio's are in `portfolio_tests.rs`.
+fn selection_mismatch(seeds: std::ops::Range<u64>) -> Option<String> {
+    for name in GOLDENS {
+        let (p, d, _) = read_golden(name);
+        for seed in 0..10 {
+            if let Some(m) = selected_mismatch(&p, &d, seed, &random_selection(p.outputs().len(), seed)) {
+                return Some(format!("{name}: {m}"));
+            }
+        }
+    }
+    let programs = cs_programs().into_iter().map(|p| (p, false)).chain(plain_programs());
+    for (i, (p, ints)) in programs.enumerate() {
+        for seed in seeds.clone() {
+            let d = random_panel_of(&p, seed * 31 + i as u64, ints);
+            if let Some(m) = selected_mismatch(&p, &d, seed, &random_selection(p.outputs().len(), seed)) {
+                return Some(format!("program {i}: {m}"));
+            }
+        }
+    }
+    let p = strategy_program();
+    for pct in PRESENCES {
+        for seed in seeds.clone() {
+            let d = at_presence(&p, &strategy_panel(seed), pct, seed, Some(4));
+            if let Some(m) = selected_mismatch(&p, &d, seed, &random_selection(p.outputs().len(), seed)) {
+                return Some(format!("{pct}% present, strategy: {m}"));
+            }
+        }
+    }
+    None
+}
+
+/// What a sweep selects from a panel strategy (`weir.sweep`): the account's
+/// equity and the trade columns, never the broker's own equity or position,
+/// which `cs_account` reads.
+fn sweep_selection_mismatch(seeds: std::ops::Range<u64>) -> Option<String> {
+    let p = strategy_program();
+    let names = ["account_equity", "entry_price", "exit_price", "exit_reason", "trade_pnl"];
+    let select: Vec<usize> = names.iter().map(|n| p.output_index(n).unwrap()).collect();
+    seeds.clone().find_map(|seed| {
+        let d = at_presence(&p, &strategy_panel(seed), PRESENCES[seed as usize % 4], seed, Some(4));
+        selected_mismatch(&p, &d, seed, &select)
+    })
+}
+
+#[test]
+fn selected_outputs_equal_the_full_run() {
+    assert_eq!(selection_mismatch(0..30), None);
+    assert_eq!(sweep_selection_mismatch(0..40), None);
+}
+
+#[test]
+fn backtest_panel_long_outputs_checks_its_selection() {
+    let p = cs_programs().pop().unwrap(); // two inputs, two outputs
+    let col = [1.0; 4];
+    let (row, lane) = ([0, 0, 1, 1], [2, 0, 0, 1]);
+    let run = |select: &[usize], out: &mut [f64]| p.backtest_panel_long_outputs(&[&col, &col], &row, &lane, 3, 2,
+                                                                               select, out);
+    let mut out = [0.0; 12];
+    assert!(run(&[1], &mut out[..4]).is_ok());
+    assert!(run(&[1, 0, 1], &mut out).is_ok());
+    assert!(run(&[], &mut []).is_ok()); // nothing stored, everything run
+    assert_eq!(run(&[0, 2], &mut out[..8]), Err(TickError::OutputIndex { index: 2, outputs: 2 }));
+    assert_eq!(run(&[1], &mut out[..8]), Err(TickError::OutputCount { expected: 4, got: 8 }));
+    let e = run(&[5], &mut out[..4]).unwrap_err().to_string();
+    assert!(e.contains("output 5 was selected") && e.contains("2 outputs"), "{e}");
+    // the cell checks are the full run's, in the same order
+    assert_eq!(p.backtest_panel_long_outputs(&[&col], &row, &lane, 3, 2, &[9], &mut out),
+               Err(TickError::InputCount { expected: 2, got: 1 }));
+    assert_eq!(p.backtest_panel_long_outputs(&[&col, &col], &[0, 1, 0, 1], &lane, 3, 2, &[0], &mut out[..4]),
+               Err(TickError::CellsOutOfOrder { cell: 2, row: 0, previous: 1 }));
+}
+
+#[test]
+fn an_unselected_output_still_runs() {
+    // the account reads every sleeve's equity, a broker output: selecting the account alone must still
+    // run the brokers, and must still give the account its bits
+    let p = strategy_program();
+    let account = p.output_index("account_equity").unwrap();
+    for seed in 0..20 {
+        let d = strategy_panel(seed);
+        assert_eq!(selected_mismatch(&p, &d, seed, &[account]), None);
+    }
+}
+
+#[test]
+fn planted_selected_output_in_the_wrong_column_is_caught() {
+    assert_caught(Bug::SelectedOutputShifted, || selection_mismatch(0..6));
+    assert_caught(Bug::SelectedOutputShifted, || sweep_selection_mismatch(0..6));
+}

@@ -10,7 +10,10 @@
  * report and checks weir_last_error() and weir_stream_last_error() for each.
  * Snapshots: a stream snapshotted part way through the golden rows and
  * restored still gives the golden bits, a panel stream round-trips, and
- * every snapshot error kind is reported with its details.
+ * every snapshot error kind is reported with its details. Output selection
+ * (weir_panel_batch_long_outputs): random selections on random long panels
+ * of a panel strategy with sleeves and of a cs program give the full run's
+ * bits, column for column.
  * Exits 0 on success; prints the first failure and exits 1 otherwise.
  */
 #include <math.h>
@@ -54,6 +57,7 @@ ABI(weir_stream_overflowed, uint64_t (*)(const WeirStream *));
 ABI(weir_stream_last_error, int (*)(const WeirStream *, WeirTickError *, char *, size_t));
 ABI(weir_panel_batch, int (*)(const WeirProgram *, const double *const *, size_t, const uint8_t *, size_t, size_t, double *, char *, size_t, WeirPanelOverflow *));
 ABI(weir_panel_batch_long, int (*)(const WeirProgram *, const double *const *, size_t, const size_t *, const size_t *, size_t, size_t, size_t, double *, char *, size_t, WeirPanelOverflow *));
+ABI(weir_panel_batch_long_outputs, int (*)(const WeirProgram *, const double *const *, size_t, const size_t *, const size_t *, size_t, size_t, size_t, const size_t *, size_t, double *, char *, size_t, WeirPanelOverflow *));
 ABI(weir_panel_stream_new, WeirPanelStream * (*)(const WeirProgram *));
 ABI(weir_panel_stream_free, void (*)(WeirPanelStream *));
 ABI(weir_stream_update_panel, int (*)(WeirPanelStream *, const double *, size_t, const uint8_t *, size_t, double *, size_t));
@@ -316,6 +320,152 @@ static void snapshots(void) {
     weir_program_free(other);
 }
 
+/* ------------------------------------------------- output selection (design 0017, phase 5) */
+
+#define SEL_LANES 6
+#define SEL_ROWS 60
+#define SEL_CELLS (SEL_LANES * SEL_ROWS)
+
+static uint64_t rng_state;
+
+static uint64_t rng_next(void) {
+    rng_state ^= rng_state << 13;
+    rng_state ^= rng_state >> 7;
+    rng_state ^= rng_state << 17;
+    return rng_state;
+}
+
+static double rng_unit(void) {
+    return (double)(rng_next() >> 11) / 9007199254740992.0;
+}
+
+/* A random long panel for `p`'s inputs, timestamp-major, lanes shuffled within each row: each lane lists
+ * and delists at random rows and misses about a fifth of its bars. Inputs named like OHLC get consistent
+ * random-walk bars; `_delist` is set on a lane's last row; `s` gets small category codes, `f` 0 / 1. Returns
+ * the number of cells. */
+static size_t random_long_panel(const WeirProgram *p, uint64_t seed, size_t *row, size_t *lane,
+                                double cols[][SEL_CELLS]) {
+    size_t n_in = weir_program_inputs(p), r, l, c, cells = 0, here[SEL_LANES], n_here, k, start[SEL_LANES],
+           end[SEL_LANES], last_cell[SEL_LANES];
+    double px[SEL_LANES];
+    char name[32];
+    rng_state = seed * 0x9e3779b97f4a7c15ULL | 1;
+    for (l = 0; l < SEL_LANES; l++) {
+        start[l] = (size_t)(rng_next() % (SEL_ROWS / 2));
+        end[l] = start[l] + 1 + (size_t)(rng_next() % (SEL_ROWS - start[l]));
+        px[l] = 20.0 + 80.0 * rng_unit();
+        last_cell[l] = SIZE_MAX;
+    }
+    for (r = 0; r < SEL_ROWS; r++) {
+        n_here = 0;
+        for (l = 0; l < SEL_LANES; l++) {
+            px[l] = fmax(1.0, px[l] + (rng_unit() - 0.5) * 3.0);
+            if (r >= start[l] && r < end[l] && (r == start[l] || rng_next() % 5 != 0)) {
+                here[n_here++] = l;
+            }
+        }
+        for (k = n_here; k > 1; k--) { /* any lane order within a row */
+            size_t j = (size_t)(rng_next() % k), t = here[k - 1];
+            here[k - 1] = here[j];
+            here[j] = t;
+        }
+        for (k = 0; k < n_here; k++) {
+            double o = px[here[k]] + (rng_unit() - 0.5) * 2.0, cl = px[here[k]];
+            row[cells] = r;
+            lane[cells] = here[k];
+            for (c = 0; c < n_in; c++) {
+                weir_program_input_name(p, c, name, sizeof name);
+                if (strcmp(name, "open") == 0) cols[c][cells] = o;
+                else if (strcmp(name, "high") == 0) cols[c][cells] = fmax(o, cl) + rng_unit();
+                else if (strcmp(name, "low") == 0) cols[c][cells] = fmin(o, cl) - rng_unit();
+                else if (strcmp(name, "close") == 0) cols[c][cells] = cl;
+                else if (strcmp(name, "s") == 0) cols[c][cells] = (double)(rng_next() % 3);
+                else if (strcmp(name, "f") == 0 || strcmp(name, "_delist") == 0) cols[c][cells] = (double)(rng_next() % 2);
+                else if (weir_program_input_is_time(p, c) == 1) cols[c][cells] = 1.7e15 + 6e7 * (double)r;
+                else cols[c][cells] = (rng_unit() - 0.5) * 10.0;
+                if (strcmp(name, "_delist") == 0) cols[c][cells] = 0.0;
+            }
+            last_cell[here[k]] = cells;
+            cells++;
+        }
+    }
+    for (c = 0; c < n_in; c++) { /* a lane that stops before the last row delists there */
+        weir_program_input_name(p, c, name, sizeof name);
+        if (strcmp(name, "_delist") == 0) {
+            for (l = 0; l < SEL_LANES; l++) {
+                if (last_cell[l] != SIZE_MAX && end[l] < SEL_ROWS) cols[c][last_cell[l]] = 1.0;
+            }
+        }
+    }
+    return cells;
+}
+
+static double sel_cols[MAX_COLS][SEL_CELLS], sel_full[24 * SEL_CELLS], sel_out[24 * SEL_CELLS];
+
+/* Random selections of `name`'s outputs on random long panels: each stored column has the full run's bits. */
+static void selections(const char *name) {
+    WeirProgram *p = weir_program_load(path_of(name));
+    size_t row[SEL_CELLS], lane[SEL_CELLS], select[24], n_sel, k, cells, m, i, c, n_out;
+    const double *cols[MAX_COLS];
+    WeirPanelOverflow full_ov, sel_ov;
+    char err[256];
+    uint64_t seed;
+    CHECK(p != NULL, "%s: %s", name, weir_last_error());
+    if (!p) {
+        return;
+    }
+    n_out = weir_program_outputs(p);
+    CHECK(n_out <= 24 && weir_program_inputs(p) <= MAX_COLS, "%s: %zu outputs", name, n_out);
+    for (c = 0; c < MAX_COLS; c++) {
+        cols[c] = sel_cols[c];
+    }
+    for (seed = 1; seed <= 40; seed++) {
+        cells = random_long_panel(p, seed, row, lane, sel_cols);
+        CHECK(weir_panel_batch_long(p, cols, weir_program_inputs(p), row, lane, cells, SEL_LANES, SEL_ROWS, sel_full,
+                                    err, sizeof err, &full_ov) == WEIR_OK, "%s seed %llu: %s", name,
+              (unsigned long long)seed, err);
+        /* a random subset in random order, or one output, or every output in reverse */
+        n_sel = seed % 3 == 0 ? n_out : 1 + (size_t)(rng_next() % n_out);
+        for (k = 0; k < n_sel; k++) {
+            select[k] = seed % 3 == 0 ? n_out - 1 - k : (size_t)(rng_next() % n_out);
+        }
+        for (k = 0; k < n_sel * cells; k++) {
+            sel_out[k] = 12345.0; /* every stored value must be written */
+        }
+        CHECK(weir_panel_batch_long_outputs(p, cols, weir_program_inputs(p), row, lane, cells, SEL_LANES, SEL_ROWS,
+                                            select, n_sel, sel_out, err, sizeof err, &sel_ov) == WEIR_OK,
+              "%s seed %llu: %s", name, (unsigned long long)seed, err);
+        CHECK(sel_ov.count == full_ov.count && (full_ov.count == 0 || (sel_ov.first_row == full_ov.first_row &&
+                                                                      sel_ov.first_lane == full_ov.first_lane)),
+              "%s seed %llu: overflows differ", name, (unsigned long long)seed);
+        for (m = 0; m < n_sel; m++) {
+            for (i = 0; i < cells; i++) {
+                if (!same(sel_out[m * cells + i], sel_full[select[m] * cells + i])) {
+                    CHECK(0, "%s seed %llu: output %zu of cell %zu: %016llx selected, %016llx in the full run", name,
+                          (unsigned long long)seed, select[m], i, (unsigned long long)bits(sel_out[m * cells + i]),
+                          (unsigned long long)bits(sel_full[select[m] * cells + i]));
+                    m = n_sel;
+                    break;
+                }
+            }
+        }
+    }
+    /* an index that is not an output, and a NULL selection, are rejected */
+    select[0] = 0;
+    select[1] = n_out;
+    CHECK(weir_panel_batch_long_outputs(p, cols, weir_program_inputs(p), row, lane, cells, SEL_LANES, SEL_ROWS, select,
+                                        2, sel_out, err, sizeof err, NULL) == WEIR_REJECTED, "%s: output %zu", name,
+          n_out);
+    CHECK(contains(err, "was selected") && contains(weir_last_error(), "was selected"), "%s", err);
+    CHECK(weir_panel_batch_long_outputs(p, cols, weir_program_inputs(p), row, lane, cells, SEL_LANES, SEL_ROWS, NULL, 1,
+                                        sel_out, err, sizeof err, NULL) == WEIR_REJECTED, "NULL outputs");
+    CHECK(contains(err, "null pointer"), "%s", err);
+    /* nothing selected: everything runs, nothing is stored */
+    CHECK(weir_panel_batch_long_outputs(p, cols, weir_program_inputs(p), row, lane, cells, SEL_LANES, SEL_ROWS, NULL, 0,
+                                        NULL, err, sizeof err, NULL) == WEIR_OK, "%s: no outputs: %s", name, err);
+    weir_program_free(p);
+}
+
 int main(int argc, char **argv) {
     WeirProgram *p;
     WeirStream *s, *w;
@@ -506,6 +656,8 @@ int main(int argc, char **argv) {
     }
 
     weir_program_free(p);
+    selections("v8_panel_strategy.weir-ir");
+    selections("v7_panel_cs.weir-ir");
     snapshots();
     /* NULL handles are tolerated */
     weir_program_free(NULL);

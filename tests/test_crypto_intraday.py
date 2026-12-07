@@ -6,7 +6,9 @@ member, no position is carried across a gap in a coin's data, the BTC sleeve
 equals the strategy run alone, the engines agree, one panel run is the same
 backtest as the panel run in groups of coins (the study's workaround before
 LUC-57, kept here as a regression check), and the random-entry control's
-entries fall in member months.
+entries fall in member months. The sweeps (sweeps.py, design 0017 phase 5):
+the factories give the study's programs at the published settings, and
+ATR Trend's columns per setting are the study's.
 """
 
 import importlib.util
@@ -25,7 +27,6 @@ st = importlib.util.module_from_spec(_spec)
 sys.modules["crypto_intraday_study"] = st
 _spec.loader.exec_module(st)
 fd = st.intraday
-
 
 
 def daily_panel(N=30, months=6, seed=0):
@@ -260,6 +261,59 @@ class Control(unittest.TestCase):
         two = st.random_entry_control(strat, long, plan, 0.0, runs=2, seed=1, workers=2)
         one = st.random_entry_control(strat, long, plan, 0.0, runs=2, seed=1, workers=1)
         np.testing.assert_array_equal(one["runs"], two["runs"])
+
+
+class Sweeps(unittest.TestCase):
+    """sweeps.py: the factories at the published settings are the study's strategies, bit for bit."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location(
+            "crypto_intraday_sweeps", os.path.join(HERE, "..", "case-studies", "crypto-intraday", "sweeps.py"))
+        cls.sw = importlib.util.module_from_spec(spec)
+        sys.modules["crypto_intraday_sweeps"] = cls.sw
+        spec.loader.exec_module(cls.sw)
+
+    def test_imports_without_resource(self):
+        # Windows has no `resource` module: sweeps.py must still import, and only leaves out its peak memory
+        import subprocess
+        code = ("import sys, importlib.util; sys.modules['resource'] = None; "
+                "spec = importlib.util.spec_from_file_location('sweeps_no_resource', sys.argv[1]); "
+                "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
+                "assert m.resource is None; m.check_published(3)")
+        path = os.path.join(HERE, "..", "case-studies", "crypto-intraday", "sweeps.py")
+        r = subprocess.run([sys.executable, "-c", code, path], capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+
+    def test_published_settings_are_the_study_programs(self):
+        self.sw.check_published(5)
+        self.assertNotEqual(self.sw.UtBot(5)(key=2.0).program_text(), st.ut_bot_panel(5).program_text())
+
+    def test_atr_levels_are_the_study_levels(self):
+        long = bars_15m(N=3, days=40)
+        prog, cols = self.sw.AtrTrend(3, long.drop(columns=["tp_pct", "sl_pct"]))(**self.sw.ATR_PUBLISHED)
+        for c in ("tp_pct", "sl_pct"):
+            self.assertTrue(np.array_equal(cols[c], long[c].to_numpy(), equal_nan=True), c)
+        other = self.sw.AtrTrend(3, long)(ema_len=50, band=2.0, atr_len=14)[1]
+        self.assertFalse(np.array_equal(other["tp_pct"], cols["tp_pct"], equal_nan=True))
+
+    def test_a_small_sweep(self):
+        import weir
+        long = bars_15m(N=3, days=60)
+        n = n_of(long)
+        sw = st_quiet(weir.sweep, self.sw.UtBot(n), long, grid={"key": [1.0, 2.0], "atr_period": [10, 14]},
+                      reference=self.sw.UT_PUBLISHED, periods=st.PERIODS, freq=st.FREQ, workers=1)
+        alone = st_quiet(st.ut_bot_panel(n).backtest, long).stats(st.PERIODS, st.FREQ)
+        self.assertEqual(sw.reference, 0)
+        for k in ("sharpe", "return_pct", "trades"):
+            self.assertEqual(sw.table.at[0, k], alone[k], k)
+
+
+def st_quiet(fn, *args, **kwargs):
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return fn(*args, **kwargs)
 
 
 if __name__ == "__main__":

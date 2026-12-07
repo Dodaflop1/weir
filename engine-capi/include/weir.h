@@ -260,6 +260,21 @@ int weir_panel_batch_long(const WeirProgram *p, const double *const *cols, size_
                           const size_t *lane, size_t cells, size_t lanes, size_t rows, double *out, char *err,
                           size_t err_len, WeirPanelOverflow *overflow);
 
+/* weir_panel_batch_long, storing only some outputs (for parameter sweeps,
+ * design 0017 phase 5). `outputs` holds `n_outputs` output indices, in the
+ * order they are written: output outputs[m] of cell i goes to
+ * out[m * cells + i], so `out` holds n_outputs * cells values. The other
+ * outputs are computed but not stored: every stored value has the bits
+ * weir_panel_batch_long writes, and `overflow` is the same. An index may
+ * repeat; one that is not an output (>= weir_program_outputs) is rejected.
+ * `outputs` may be NULL when n_outputs is 0 (everything runs, nothing is
+ * stored, and `out` may then be NULL too); `overflow` may be NULL.
+ * Returns WEIR_OK, WEIR_REJECTED with a message in `err`, or WEIR_PANIC. */
+int weir_panel_batch_long_outputs(const WeirProgram *p, const double *const *cols, size_t n_cols, const size_t *row,
+                                  const size_t *lane, size_t cells, size_t lanes, size_t rows, const size_t *outputs,
+                                  size_t n_outputs, double *out, char *err, size_t err_len,
+                                  WeirPanelOverflow *overflow);
+
 /* A new live panel (no lanes yet), freed with weir_panel_stream_free; NULL if
  * `p` is NULL. */
 WeirPanelStream *weir_panel_stream_new(const WeirProgram *p);

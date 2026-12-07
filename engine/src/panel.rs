@@ -205,11 +205,16 @@ pub(crate) fn run(ir: &Ir, inputs: &[&[f64]], presence: &[bool], lanes: usize, r
 
 /// The batch schedule over a long panel: `cells` present cells, cell i at
 /// grid row `row[i]` of lane `lane[i]`, timestamp-major. `inputs[c][i]` is
-/// input c of cell i, and `out[j * cells + i]` gets output j of cell i.
-/// Memory is proportional to the cells, never to `lanes * rows`. The caller
-/// has checked the shapes, the cells and the timestamps.
+/// input c of cell i. `select` lists the outputs to store, by position in
+/// `ir.outputs` (`None`: every output): `out[m * cells + i]` gets output
+/// `select[m]` of cell i. The run itself doesn't depend on the selection:
+/// every node runs on the same buffers, and only the scatter below reads
+/// it, so a stored output has the same bits. Memory is proportional to the
+/// cells, never to `lanes * rows`. The caller has checked the shapes, the
+/// cells, the timestamps and the selection.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_long(ir: &Ir, inputs: &[&[f64]], row: &[usize], lane: &[usize], lanes: usize, rows: usize,
-                       out: &mut [f64]) -> PanelOverflow {
+                       select: Option<&[usize]>, out: &mut [f64]) -> PanelOverflow {
     let (n, t, cells) = (lanes, rows, row.len());
     let (layout, pos) = Layout::long(row, lane, n, t);
     // input columns gathered lane after lane, in cell order (NaN where a lane steps while absent)
@@ -224,9 +229,19 @@ pub(crate) fn run_long(ir: &Ir, inputs: &[&[f64]], row: &[usize], lane: &[usize]
         })
         .collect();
     let (bufs, slot, overflow) = execute(ir, &layout, &compact, n, t);
-    for (j, &o) in ir.outputs.iter().enumerate() {
-        let src = column(ir, o, &compact, &bufs, &slot);
-        let dst = &mut out[j * cells..(j + 1) * cells];
+    let all: Vec<usize>;
+    let select = match select {
+        Some(sel) => sel,
+        None => {
+            all = (0..ir.outputs.len()).collect();
+            &all
+        }
+    };
+    let shifted = planted(Bug::SelectedOutputShifted);
+    for (m, &j) in select.iter().enumerate() {
+        let j = if shifted { select[(m + 1) % select.len()] } else { j };
+        let src = column(ir, ir.outputs[j], &compact, &bufs, &slot);
+        let dst = &mut out[m * cells..(m + 1) * cells];
         if planted(Bug::LongScatterNextStep) {
             for (d, &k) in dst.iter_mut().zip(&pos) {
                 *d = src[(k + 1) % src.len()];
