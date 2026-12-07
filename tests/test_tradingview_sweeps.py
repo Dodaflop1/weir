@@ -85,6 +85,21 @@ class Factories(unittest.TestCase):
             self.assertEqual(mine[k].program_text(), study[k].program_text(), k)
 
     def test_the_grids_are_the_designs(self):
+        """Design 0017 §7.3's grids, value for value, and the published settings inside them."""
+        self.assertEqual(sw.UT_GRID, {"key": [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0, 3.25, 3.5,
+                                              3.75, 4.0],
+                                      "atr_period": list(range(5, 31))})
+        self.assertEqual(sw.ATR_GRID, {"ema_len": [50, 75, 100, 125, 150, 175, 200], "band": [2.0, 2.5, 3.0, 3.5, 4.0],
+                                       "atr_len": [5, 6, 7, 8, 9, 10, 11, 12, 13, 14]})
+        self.assertEqual(sw.EWO_GRID, {"rsi_levels": ["35/65", "40/60", "45/55"], "ewo": ["3/21", "5/34", "8/55"],
+                                       "volume_factor": [0.6, 0.7, 0.8, 0.9, 1.0]})
+        self.assertEqual(sw.MOM_GRID, {"length": [3, 4, 5, 6, 7], "rr": [1.0, 1.5, 2.0, 2.5, 3.0]})
+        self.assertEqual(sw.TASC_GRID, {"limit_pct": [0.5, 1.0, 1.5, 2.0], "target_pct": [0.5, 1.0, 1.5, 2.0],
+                                        "breakeven_pct": [0.25, 0.5, 0.75, 1.0]})
+        self.assertEqual((sw.UT_PUBLISHED, sw.ATR_PUBLISHED, sw.EWO_PUBLISHED, sw.MOM_PUBLISHED, sw.TASC_PUBLISHED),
+                         ({"key": 1.0, "atr_period": 10}, {"ema_len": 100, "band": 3.0, "atr_len": 7},
+                          {"rsi_levels": "40/60", "ewo": "5/34", "volume_factor": 0.8}, {"length": 5, "rr": 1.5},
+                          {"limit_pct": 1.0, "target_pct": 1.0, "breakeven_pct": 0.5}))
         sizes = {"ut": 390, "atr": 350, "ewo": 45, "mom": 25, "tasc": 64}
         specs = sw.specs(DATA)
         for k, n in sizes.items():
@@ -93,11 +108,26 @@ class Factories(unittest.TestCase):
             self.assertEqual(list(grid), list(pub), k)
             for p, v in pub.items():
                 self.assertIn(v, grid[p], (k, p))
-        self.assertEqual(sw.UT_GRID["key"], [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0, 3.25, 3.5,
-                                             3.75, 4.0])
-        self.assertEqual(sw.UT_GRID["atr_period"], list(range(5, 31)))
-        self.assertEqual(sw.ATR_GRID, {"ema_len": [50, 75, 100, 125, 150, 175, 200], "band": [2.0, 2.5, 3.0, 3.5, 4.0],
-                                       "atr_len": list(range(5, 15))})
+
+    def test_the_statistics_settings(self):
+        """Walk-forward anchored, one year of first training, quarterly tests, holdings costs; the control's 100
+        runs on a sample of 200 (design 0017 §7.3)."""
+        self.assertEqual((sw.TRAIN, sw.TEST, sw.MIN_TRADES, sw.ANCHORED, sw.SWITCH_COST),
+                         ("365D", "90D", 10, True, "holdings"))
+        self.assertEqual((sw.CONTROL_RUNS, sw.CONTROL_SAMPLE, sw.CONTROL_SEED, sw.CONTROL_START), (100, 200, 0, 50))
+
+    def test_momentum_is_the_study_program_at_every_setting(self):
+        """strategies.py's Momentum reads its sequence length from N_SEQ, so the study's program exists at every
+        length: the factory must give it, text for text, across the whole grid."""
+        saved = st.N_SEQ
+        try:
+            for s in sweep_settings(sw.MOM_GRID):
+                st.N_SEQ = s["length"]
+                with self.subTest(**s):
+                    self.assertEqual(sw.momentum(**s).program_text(),
+                                     st.momentum_strategy(rr=s["rr"])[0].program_text())
+        finally:
+            st.N_SEQ = saved
 
     def test_other_settings_give_other_programs(self):
         makers = {"ewo": sw.ewo, "mom": sw.momentum, "tasc": sw.tasc}
@@ -146,27 +176,85 @@ class PublishedRows(unittest.TestCase):
 
 
 class Report(unittest.TestCase):
-    """The script's whole report on a small synthetic sweep: walk-forward with holdings costs and the control."""
+    """The script's whole report on a small synthetic sweep, with the published setting in the middle of the grid:
+    the arguments it passes to walk-forward and the control, and what it prints."""
 
     def test_run_one(self):
+        from unittest import mock
         spec = dict(sw.specs(DATA)["mom"])
-        spec["grid"] = small_grid("mom")
-        lines = []
-        res = quiet(sw.run_one, spec, 1, lines.append, control_runs=3)
-        text = "\n".join(lines)
-        for part in ("published setting (length 5, rr 1.5)", "its row == the study's backtest: stats() True, "
-                     "equity bit for bit True, trade P&L True", "trials N = ", "PBO", "walk-forward (anchored",
-                     "switching costs from holdings", "best-vs-best random-entry control (3 runs"):
-            self.assertIn(part, text)
-        self.assertEqual(len(res), 4)
+        spec["grid"] = {"length": [4, 5, 6], "rr": [1.0, 1.5, 2.0]}     # published: row 4 of 9
+        calls = {}
+        real_wf, real_ctl = weir.SweepResult.walk_forward, weir.SweepResult.random_entry_control
 
-    def test_walk_forward_charges_holdings(self):
-        spec = sw.specs(DATA)["mom"]
-        res = quiet(weir.sweep, spec["make"], spec["df"], grid=small_grid("mom"), reference=spec["published"],
-                    periods=spec["periods"], freq=spec["freq"], workers=1)
-        wf = quiet(res.walk_forward, train=sw.TRAIN, test=sw.TEST, min_trades=sw.MIN_TRADES)
-        self.assertEqual(wf["switch_cost_model"], "holdings")
-        self.assertGreaterEqual(len(wf["windows"]), 2)
+        def wf(self_, **kw):
+            calls["wf"] = kw
+            calls["wf_out"] = real_wf(self_, **kw)
+            return calls["wf_out"]
+
+        def ctl(self_, **kw):
+            calls["ctl"] = kw
+            calls["ctl_out"] = real_ctl(self_, **{**kw, "runs": 3})   # the real call's 100 runs, cut to 3 here
+            return calls["ctl_out"]
+
+        lines = []
+        with mock.patch.object(weir.SweepResult, "walk_forward", wf), \
+                mock.patch.object(weir.SweepResult, "random_entry_control", ctl):
+            res = quiet(sw.run_one, spec, 1, lines.append)
+        text = "\n".join(lines)
+        ref = res.reference
+        self.assertEqual(ref, 4)
+        self.assertEqual(res.settings[ref], {"length": 5, "rr": 1.5})
+        self.assertNotEqual(res.table.at[0, "sharpe"], res.table.at[ref, "sharpe"])
+        r = res.table.loc[ref]
+        self.assertIn(f"published setting (length 5, rr 1.5): Sharpe {r['sharpe']:+.2f}", text)
+        self.assertIn("its row == the study's backtest: stats() True, equity bit for bit True, trade P&L True", text)
+        # walk-forward: anchored, 365D / 90D, 10 trades, costs from holdings, as called and as computed
+        self.assertEqual(calls["wf"], dict(train="365D", test="90D", min_trades=10, anchored=True,
+                                           switch_cost="holdings"))
+        out = calls["wf_out"]
+        self.assertEqual(out["switch_cost_model"], "holdings")
+        w = out["windows"]
+        self.assertGreaterEqual(len(w), 2)
+        self.assertEqual(w["train_start"].nunique(), 1)                     # anchored: every window from the start
+        first = res.returns.index[0]
+        self.assertGreaterEqual(w["test_start"].iloc[0] - first, pd.Timedelta("365D") - pd.Timedelta("4D"))
+        self.assertLessEqual(w["test_start"].iloc[0] - first, pd.Timedelta("365D") + pd.Timedelta("4D"))
+        self.assertIn("switching costs: holdings", text)
+        # the control: 100 runs, a sample of 200, seed 0, from bar 50
+        self.assertEqual({k: calls["ctl"][k] for k in ("runs", "sample", "seed", "start")},
+                         dict(runs=100, sample=200, seed=0, start=50))
+        self.assertIn("best-vs-best random-entry control (3 runs, a sample of 9 settings", text)
+        self.assertIn("control caveat: not interpreted", text)
+
+    def test_check_row_fails_when_the_study_differs(self):
+        spec = dict(sw.specs(DATA)["mom"])
+        res = quiet(weir.sweep, spec["make"], spec["df"], grid={"length": [4, 5], "rr": [1.5]},
+                    reference=spec["published"], periods=spec["periods"], freq=spec["freq"], workers=1)
+        self.assertEqual(res.reference, 1)
+        good = sw.check_row(res, spec)
+        self.assertTrue(good["stats"] and good["equity"] and good["trades"])
+        run = spec["run"]
+
+        def moved_equity(df):
+            eq, pnl, cap = run(df)
+            eq = eq.copy()
+            eq.iloc[-1] = np.nextafter(eq.iloc[-1], np.inf)
+            return eq, pnl, cap
+
+        def moved_trades(df):
+            eq, pnl, cap = run(df)
+            pnl = pnl.copy()
+            pnl[0] += 1.0
+            return eq, pnl, cap
+
+        bad = sw.check_row(res, {**spec, "run": moved_equity})
+        self.assertFalse(bad["equity"])
+        self.assertTrue(bad["trades"])
+        bad = sw.check_row(res, {**spec, "run": moved_trades})
+        self.assertTrue(bad["equity"])
+        self.assertFalse(bad["trades"])
+        other = dict(spec, study=lambda df: (sw.momentum(length=4), {}))   # the study's program, a different one
+        self.assertFalse(sw.check_row(res, other)["stats"])
 
     def test_control_is_the_same_with_threads(self):
         spec = sw.specs(DATA)["tasc"]

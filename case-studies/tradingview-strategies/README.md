@@ -127,7 +127,7 @@ The filter doesn't rescue either strategy: unfiltered, ATR Trend has a Sharpe of
 
 ## Parameter sweeps (design 0017)
 
-Each published setting is one point, chosen by someone's search. [sweeps.py](sweeps.py) runs each strategy over a grid around it with `weir.sweep` (one backtest per setting, each row bit for bit that setting run alone) and reports [design 0017](../../docs/design/0017-parameter-sweeps.md)'s overfitting statistics. Everything else is as in the results above: the same data, costs, sizing and Sharpe annualisation.
+Each published setting is one point, chosen by someone's search. [sweeps.py](sweeps.py) runs each strategy over a grid around it with `weir.sweep` (one backtest per setting, each row bit for bit that setting run alone) and reports [design 0017](../../docs/design/0017-parameter-sweeps.md)'s overfitting statistics. Everything else is as in the results above: the same costs, sizing and Sharpe annualisation, on the same Binance data and on Yahoo data fetched later (see **Windows** below).
 
 **The grids, fixed in the code and committed before the first full run:**
 
@@ -139,37 +139,41 @@ Each published setting is one point, chosen by someone's search. [sweeps.py](swe
 | Momentum Sequence | NQ futures 1h | sequence length 3 to 7 × reward/risk 1.0 to 3.0 by 0.5 | 25 |
 | TASC 1% a Week | TQQQ 1h | limit offset, target and break-even: 0.5% to 2%, 0.5% to 2% and 0.25% to 1%, 4 steps each | 64 |
 
-At the published settings the factories are strategies.py's own programs, text for text. Each published row equals the study's backtest on the same data: the same `stats()`, the same equity bit for bit, and the same trade P&L.
+At the published settings the factories are strategies.py's own programs, text for text. Each published row equals the study's backtest on the data the sweep ran on: the same `stats()`, the same equity bit for bit, and the same trade P&L.
 
 | | UT Bot | ATR Trend + MA | EWO/RSI | Momentum Sequence | TASC |
 |---|---|---|---|---|---|
 | Published setting: Sharpe (95% CI) | −1.02 (−2.43 to +0.40) | −1.41 (−2.82 to +0.01) | +0.10 (−1.03 to +1.23) | +0.74 (−0.51 to +1.99) | +0.67 (−0.46 to +1.80) |
 | Its percentile among the other settings | 12% | 8% | 32% | 8% | 92% |
 | Median setting's Sharpe | −0.34 | −0.88 | +0.23 | +0.97 | +0.24 |
-| Settings whose interval excludes zero | 0 of 390 | 3 of 350 | 0 of 45 | 1 of 25 | 0 of 64 |
+| Settings whose interval is above zero / below zero | 0 / 28 of 390 | 3 / 28 of 350 | 0 / 0 of 45 | 1 / 0 of 25 | 0 / 0 of 64 |
 | **Best setting** | key 2.75, ATR period 20 | EMA 125, band 4.0, ATR length 8 | 40/60, EWO 3/21, volume 0.8 | length 4, 1.5R | limit 1%, target 2%, break-even 0.25% |
 | Best: Sharpe (95% CI, not adjusted for selection) | +1.34 (−0.08 to +2.76) | +1.80 (+0.38 to +3.22) | +0.64 (−0.49 to +1.77) | +1.31 (+0.06 to +2.56) | +0.90 (−0.23 to +2.03) |
-| Trials N, effective N_eff | 390, 10.6 | 350, 14.9 | 45, 31.2 | 25, 25.0 | 64, 64.0 |
-| **Deflated Sharpe ratio** (DSR / at N_eff) | **0.14** / 0.61 | **0.22** / 0.71 | **0.37** / 0.41 | **0.92** / 0.80 | **0.68** / 0.64 |
+| Trials N, effective N_eff | 390, 10.6 | 350, 14.9 | 45, 31.2 | 25, 25.0 (saturated¹) | 64, 64.0 (saturated¹) |
+| **Deflated Sharpe ratio** (DSR / `dsr_eff`²) | **0.14** / 0.61 | **0.22** / 0.71 | **0.37** / 0.41 | **0.92** / 0.80 | **0.68** / 0.64 |
 | **Max-statistic p-value** | **0.36** | **0.23** | **0.60** | **0.15** | **0.33** |
 | PBO (16 blocks) | 0.13 | 0.04 | 0.75 | 0.95 | 0.61 |
 | Walk-forward out of sample: Sharpe (95% CI), windows | +0.95 (−1.10 to +3.00), 4 | +0.46 (−1.59 to +2.50), 4 | −0.36 (−1.75 to +1.04), 8 | −0.69 (−2.33 to +0.95), 6 | +0.68 (−0.72 to +2.08), 8 |
-| Best-vs-best control: the real best beats | 0% | 15% | 1% | 50% | 3% |
 
-Walk-forward is anchored, with one year of first training and quarterly (90-day) tests. Each quarter it picks the setting with the best training Sharpe among those with at least 10 trades in the window, and charges the cost of switching from the old pick's holdings to the new one's (design 0017's default). The best-vs-best control gives up to 200 sampled settings random entries, each with its own number of entries and sides, and takes the best Sharpe among them. It does that 100 times and ranks the real best of the same sample against those 100 maxima. ATR Trend's sampled best (EMA 200, band 4.0, ATR length 11, +1.41) is not the sweep's best, which the sample of 200 of 350 left out. The full output is in [sweep_results.txt](sweep_results.txt), from a run on 7 December 2026.
+¹ N_eff is capped at N when the null's expected maximum is at or above what N independent trials would give. A saturated N_eff does not mean the settings are independent.
+
+² `dsr_eff` is measured against the null's expected maximum from the multiplier draws (design 0017 §4.3). Where N_eff is saturated, it is not the DSR formula at N_eff, which is why it can be below DSR there.
+
+Walk-forward is anchored, with one year of first training and quarterly (90-day) tests. Each quarter it picks the setting with the best training Sharpe among those with at least 10 trades in the window, and charges the cost of switching from the old pick's holdings to the new one's (design 0017's default). The full output is in [sweep_results.txt](sweep_results.txt), from a run on 7 December 2026.
 
 **What the numbers say:**
 
 - **No setting of any strategy shows an edge once the search is counted.** Every best setting has a DSR below 0.95 (the highest is Momentum's 0.92), and every max-statistic p-value is above 0.05 (the lowest is Momentum's 0.15).
 - **Two best settings look significant on their own and aren't.** ATR Trend's best (+1.80, interval +0.38 to +3.22) and Momentum's best (+1.31, +0.06 to +2.56) are what a search of 350 and 25 settings finds. Their DSRs are 0.22 and 0.92, and their max-statistic p-values 0.23 and 0.15.
-- **Random entries do as well.** In every strategy, the best of the sampled settings given random entries beats the real best at least half the time. The real best beats 0% to 15% of those runs, and 50% for Momentum. For UT Bot, ATR Trend, EWO and TASC, the strategy's own entry rule picks the best setting worse than chance does.
 - **Walk-forward agrees.** Choosing a setting each quarter from the past gives no interval that excludes zero. On EWO and Momentum it loses out of sample.
 - **PBO ranges from 0.04 to 0.95.** On UT Bot and ATR Trend it is low: their Sharpe ratios move with one parameter (the key value and the band; the medians by parameter are in [sweep_results.txt](sweep_results.txt)), so the in-sample winner stays near the top out of sample. Design 0017 (D10) warns that PBO measures whether a selection generalises, not whether anything is significant. On Momentum (0.95) and EWO (0.75) the in-sample winner usually falls below the median out of sample.
 - **The published settings are not special.** Their percentiles range from 8% (ATR Trend and Momentum) to 92% (TASC). The study's verdicts on them stand.
 
-**Windows.** UT Bot and ATR Trend run on the fixed Binance archive, so their published rows reproduce [results.txt](results.txt) exactly: −1.02 (−2.43 to +0.40) with 8,926 trades, and −1.41 (−2.82 to +0.01) with 257 trades. The archive's 1.9 years leave 4 quarterly walk-forward windows after the first year. The SPY, NQ and TQQQ rows use Yahoo's hourly data as fetched on 7 December 2026: SPY and TQQQ from 11 January 2024, NQ from 18 July 2024, all to 7 December 2026. That is a later window than results.txt's, so the published rows differ from it (EWO +0.10 against +0.06, Momentum +0.74 against +0.88, TASC +0.67 against +0.64). results.txt is unchanged. Yahoo served 2.4 to 2.9 years here, so walk-forward gets 6 (NQ) and 8 (SPY, TQQQ) quarterly windows. With so few windows, its intervals are wide.
+The best-vs-best random-entry control's figures are in sweep_results.txt but are not interpreted here: phase 3's control draws each setting's random entries independently while the real settings are correlated, so it compares the real best with the best of many more effective trials. A fix is pending in design 0017.
 
-**Limits.** Each sweep counts its own settings, not the five strategies or the other studies (design 0017 §10). The random entries keep each setting's own stops and targets. For Momentum that means the stop is the low of `length` bars before the random entry, not the random stop distances of the study's own control above.
+**Windows.** UT Bot and ATR Trend run on the fixed Binance archive, so their published rows reproduce [results.txt](results.txt) exactly: −1.02 (−2.43 to +0.40) with 8,926 trades, and −1.41 (−2.82 to +0.01) with 257 trades. The archive's 1.9 years leave 4 quarterly walk-forward windows after the first year. The SPY, NQ and TQQQ rows use Yahoo's hourly data as fetched on 7 December 2026: SPY and TQQQ from 11 January 2024, NQ from 18 July 2024, all to 7 December 2026. That is a later window than results.txt's, so the published rows differ from it (EWO +0.10 against +0.06, Momentum +0.74 against +0.88, TASC +0.67 against +0.64). results.txt is unchanged. Yahoo served 2.4 to 2.9 years here, so walk-forward gets 6 (NQ) and 8 (SPY, TQQQ) quarterly windows. With so few windows, its intervals are wide. The Yahoo rows' statistics move with the window, and Momentum's (DSR 0.92, max-statistic p 0.15) is the closest to the line, so a different window could move it across.
+
+**Limits.** Each sweep counts its own settings, not the five strategies or the other studies (design 0017 §10).
 
 ## Caveats
 
@@ -187,7 +191,7 @@ Walk-forward is anchored, with one year of first training and quarterly (90-day)
 pip install yfinance pandas numpy exchange_calendars
 python fetch_data.py     # ~20 MB into ./data (git-ignored)
 python strategies.py
-python sweeps.py         # the parameter sweeps, about 5 minutes on 4 cores; writes sweep_results.txt
+python sweeps.py         # the parameter sweeps, about 4 minutes on 4 cores; writes sweep_results.txt
 ```
 
 Yahoo serves only recent intraday history, so a later run covers a later window and the numbers will differ slightly.

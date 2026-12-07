@@ -2,7 +2,7 @@
 search is counted?
 
     python fetch_data.py       # once: the data strategies.py uses
-    python sweeps.py           # prints the report and writes sweep_results.txt (about 5 minutes on 4 vCPUs)
+    python sweeps.py           # prints the report and writes sweep_results.txt (about 4 minutes on 4 vCPUs)
     python sweeps.py --only ut --workers 2
 
 strategies.py runs each strategy at its published setting. Here each runs over a grid around it with
@@ -30,7 +30,10 @@ Walk-forward is anchored, with one year of first training and 90-day (quarterly)
 training Sharpe picked among those with at least 10 trades closed in the window, and the switching cost from the
 picks' holdings (design 0017 phase 3's default). The random-entry control compares the best with the best: 100
 runs, each the best Sharpe among up to 200 sampled settings given random entries (each with its own count and
-sides, after the first 50 bars), against the real best of the same sample.
+sides, after the first 50 bars), against the real best of the same sample. Its figures are printed but not
+interpreted: phase 3's control draws each setting's random entries independently while the real settings are
+correlated, so it compares the real best with the best of many more effective trials (a fix is pending in design
+0017).
 
 The signals and strategies restate strategies.py's and ut_bot.py's with their constants as parameters: at the
 published setting each factory gives the study's own program, text for text (checked when the script starts),
@@ -74,7 +77,7 @@ TASC_GRID = {"limit_pct": [0.5, 1.0, 1.5, 2.0], "target_pct": [0.5, 1.0, 1.5, 2.
              "breakeven_pct": [0.25, 0.5, 0.75, 1.0]}
 TASC_PUBLISHED = {"limit_pct": 1.0, "target_pct": 1.0, "breakeven_pct": 0.5}
 
-TRAIN, TEST, MIN_TRADES = "365D", "90D", 10
+TRAIN, TEST, MIN_TRADES, ANCHORED, SWITCH_COST = "365D", "90D", 10, True, "holdings"
 CONTROL_RUNS, CONTROL_SAMPLE, CONTROL_SEED, CONTROL_START = 100, 200, 0, 50
 WORKERS = 4
 
@@ -375,7 +378,8 @@ def describe(spec, sw, rep, wf, ctl, check, wall, workers, say) -> None:
         f"{fmt_ci((s['lo'], s['hi']))}, return {s['ret']:+.1f}%, {s['n']} trades")
     say(f"      median setting: Sharpe {rep['median_sharpe']:+.2f}; "
         f"settings with a positive Sharpe: {(t['sharpe'].astype(float) > 0).sum()} of {len(t)}; "
-        f"with an interval above zero: {(t['sharpe_lo'].astype(float) > 0).sum()} of {len(t)}")
+        f"with an interval above zero: {(t['sharpe_lo'].astype(float) > 0).sum()} of {len(t)}, "
+        f"below zero: {(t['sharpe_hi'].astype(float) < 0).sum()} of {len(t)}")
     for line in median_lines(t, grid):
         say(line)
     b = t.loc[rep["best"]]
@@ -383,14 +387,17 @@ def describe(spec, sw, rep, wf, ctl, check, wall, workers, say) -> None:
         f"{fmt_ci(rep['best_sharpe_ci'])} (not adjusted for selection), return {b['return_pct']:+.1f}%, "
         f"max DD {b['max_drawdown_pct']:.1f}%, {int(b['trades']):,} trades, halves {b['halves'][0]:+.2f} / "
         f"{b['halves'][1]:+.2f}")
-    say(f"      trials N = {rep['trials']}, N_eff = {rep['n_eff']:.1f}")
-    say(f"      deflated Sharpe ratio: DSR = {rep['dsr']:.3f}, dsr_eff = {rep['dsr_eff']:.3f}; "
-        f"max-statistic p = {rep['p_max']:.4f}")
+    saturated = rep["n_eff"] >= rep["trials"]
+    say(f"      trials N = {rep['trials']}, N_eff = {rep['n_eff']:.1f}"
+        + (" (saturated: N_eff is capped at N when the null's expected maximum is at or above sqrt(V) e(N); "
+           "it does not mean the settings are independent)" if saturated else ""))
+    say(f"      deflated Sharpe ratio: DSR = {rep['dsr']:.3f}, dsr_eff = {rep['dsr_eff']:.3f} (against the null's "
+        f"expected maximum from the multiplier draws); max-statistic p = {rep['p_max']:.4f}")
     say(f"      PBO (16 blocks, 12,870 splits) = {rep['pbo']:.3f}")
     if wf is not None:
         w, stt = wf["windows"], wf["stats"]
-        say(f"      walk-forward (anchored, {TRAIN} first training window, {TEST} tests, >= {MIN_TRADES} trades, "
-            f"switching costs from holdings): out-of-sample Sharpe {stt['sharpe']:+.2f} "
+        say(f"      walk-forward ({'anchored' if ANCHORED else 'rolling'}, {TRAIN} first training window, {TEST} tests, "
+            f">= {MIN_TRADES} trades, switching costs: {wf['switch_cost_model']}): out-of-sample Sharpe {stt['sharpe']:+.2f} "
             f"{fmt_ci((stt['sharpe_lo'], stt['sharpe_hi']))}, return {stt['return_pct']:+.1f}%, {len(w)} windows "
             f"from {w['test_start'].iloc[0]:%Y-%m-%d}, {wf['picks']} distinct pick{'s' if wf['picks'] != 1 else ''}, switching costs "
             f"{w['switch_cost'].sum() * 100:.3f}% of equity in all")
@@ -400,6 +407,9 @@ def describe(spec, sw, rep, wf, ctl, check, wall, workers, say) -> None:
             f"{ctl['sharpe']:+.2f} (setting {fmt_setting(sw.settings[ctl['best']])}); random entries' best per run: "
             f"median {ctl['median']:+.2f}, middle 90% {ctl['p5']:+.2f} to {ctl['p95']:+.2f}; "
             f"the real best beats {ctl['percentile']:.0f}% of them")
+        say("      control caveat: not interpreted. Phase 3's control draws each setting's random entries independently "
+            "while the real settings are correlated, so it compares the real best with the best of many more "
+            "effective trials; a fix is pending in design 0017")
     for n in rep["notes"]:
         say(f"      note: {n}")
 
@@ -427,7 +437,8 @@ def run_one(spec, workers, say, *, control_runs=CONTROL_RUNS):
         wall = time.perf_counter() - t0
         rep = sw.report()
         try:
-            wf = sw.walk_forward(train=TRAIN, test=TEST, min_trades=MIN_TRADES)
+            wf = sw.walk_forward(train=TRAIN, test=TEST, min_trades=MIN_TRADES, anchored=ANCHORED,
+                                 switch_cost=SWITCH_COST)
         except ValueError as e:
             wf = None
             rep["notes"].append(f"walk_forward: {e}")
@@ -450,7 +461,8 @@ def main() -> None:
     ap.add_argument("--only", choices=ORDER, nargs="*", default=None)
     a = ap.parse_args()
     keys = a.only or ORDER
-    out = os.path.join(HERE, "sweep_results.txt" if not a.only else "sweep_results_partial.txt")
+    # a partial run goes under data/ (git-ignored), so it can't be mistaken for the committed results
+    out = os.path.join(HERE, "sweep_results.txt") if not a.only else os.path.join(HERE, "data", "sweep_results_partial.txt")
     lines = []
 
     def say(s=""):
