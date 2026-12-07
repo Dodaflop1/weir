@@ -780,6 +780,72 @@ pub unsafe extern "C" fn weir_panel_batch_long(
     }
 }
 
+/// `weir_panel_batch_long`, storing only the outputs listed in `outputs`
+/// (design 0017, phase 5): `outputs` points to `n_outputs` output indices,
+/// in the order they are written, and `out` holds `n_outputs * cells`
+/// values, output `outputs[m]` of cell i at `out[m * cells + i]`. The other
+/// outputs are computed but not stored: every stored value has the bits
+/// `weir_panel_batch_long` writes, and `overflow` is the same. An index may
+/// repeat; one that is not an output is rejected. Returns 0, or 1 with a
+/// message in `err` (nothing written to `overflow`), or 2 for a panic.
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_batch_long_outputs(
+    p: *const Program,
+    cols: *const *const f64,
+    n_cols: usize,
+    row: *const usize,
+    lane: *const usize,
+    cells: usize,
+    lanes: usize,
+    rows: usize,
+    outputs: *const usize,
+    n_outputs: usize,
+    out: *mut f64,
+    err: *mut c_char,
+    err_len: usize,
+    overflow: *mut WeirPanelOverflow,
+) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if p.is_null() || ((row.is_null() || lane.is_null()) && cells > 0) || (outputs.is_null() && n_outputs > 0) {
+            return Err("null pointer".to_string());
+        }
+        let prog = unsafe { &*p };
+        let n_out = cells.checked_mul(n_outputs).ok_or("the output size overflows")?;
+        if out.is_null() && n_out > 0 {
+            return Err("null pointer".to_string());
+        }
+        let inputs = unsafe { columns(cols, n_cols, cells) }.ok_or("null column")?;
+        let (row, lane, select) = unsafe { (slice(row, cells), slice(lane, cells), slice(outputs, n_outputs)) };
+        let out = unsafe { slice_mut(out, n_out) };
+        prog.backtest_panel_long_outputs(&inputs, row, lane, lanes, rows, select, out).map_err(|e| e.to_string())
+    }));
+    match r {
+        Ok(Err(ref e)) => set_last(Last::Message(e.clone())),
+        Err(_) => set_last(Last::Static("panic during panel batch run")),
+        Ok(Ok(_)) => {}
+    }
+    match r {
+        Ok(Ok(report)) => {
+            if !overflow.is_null() {
+                let (first_row, first_lane) = report.first.unwrap_or((0, 0));
+                unsafe { overflow.write(WeirPanelOverflow { count: report.count, first_row, first_lane }) };
+            }
+            0
+        }
+        Ok(Err(e)) => {
+            write_err(err, err_len, &e);
+            1
+        }
+        Err(_) => {
+            write_err(err, err_len, "panic during panel batch run");
+            2
+        }
+    }
+}
+
 /// A panel stream handle: the stream, the error its last call was rejected
 /// with, and a reusable presence buffer.
 pub struct CPanelStream {

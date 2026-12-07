@@ -501,7 +501,59 @@ impl Program {
     /// ```
     pub fn backtest_panel_long(&self, inputs: &[&[f64]], row: &[usize], lane: &[usize], lanes: usize, rows: usize,
                                out: &mut [f64]) -> Result<PanelOverflows, TickError> {
-        let (n, k, cells) = (self.inner.inputs.len(), self.inner.outputs.len(), row.len());
+        self.panel_long(inputs, row, lane, lanes, rows, None, out)
+    }
+
+    /// [`Program::backtest_panel_long`], storing only the outputs listed in
+    /// `outputs` (design 0017, phase 5): a parameter sweep reduces each
+    /// setting to a few columns, and on a sparse intraday panel every output
+    /// column is as long as the cells.
+    ///
+    /// `outputs` holds indices into [`Program::outputs`], in the order they
+    /// are written: output `outputs[m]` of cell i goes to
+    /// `out[m * row.len() + i]`, so `out` holds `outputs.len() * row.len()`
+    /// values. An index may appear more than once. The other outputs are
+    /// computed but not stored: every node still runs, in the same order on
+    /// the same values, so each stored column has exactly the bits
+    /// [`Program::backtest_panel_long`] gives it, and the overflow report is
+    /// the same. What it saves is the output buffer: the run's own working
+    /// memory (its inputs gathered lane by lane, and a column for each node
+    /// whose value is still needed, a broker's or portfolio's outputs all at
+    /// once) is the same.
+    ///
+    /// Errors as [`Program::backtest_panel_long`], plus
+    /// [`TickError::OutputIndex`] for an index that is not an output.
+    ///
+    /// ```
+    /// use weir_signals::Program;
+    ///
+    /// // two outputs: `cs_demean(close)` and `close` itself
+    /// let ir = "weir-ir 7\nsignal demeaned\ninput 0 close Price\noutput 0 value Price\n\
+    ///           output 1 close Price\ninputs 1\nlanes 1\nnodes 4\ninput 0 1 0.0\nconst 0 1 nan\n\
+    ///           const 0 1 nan\ncs_demean 3 0 1 2 0\noutputs 2 3 0\n";
+    /// let program = Program::from_ir(ir)?;
+    /// let (row, lane, close) = ([0, 0, 1], [1, 0, 0], [20.0, 10.0, 11.0]);
+    /// let mut all = [0.0; 6];
+    /// program.backtest_panel_long(&[&close], &row, &lane, 2, 2, &mut all)?;
+    /// let mut value = [0.0; 3]; // output 0 alone
+    /// program.backtest_panel_long_outputs(&[&close], &row, &lane, 2, 2, &[0], &mut value)?;
+    /// assert_eq!(value, [5.0, -5.0, 0.0]);
+    /// assert_eq!(value, all[..3]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[allow(clippy::too_many_arguments)]
+    pub fn backtest_panel_long_outputs(&self, inputs: &[&[f64]], row: &[usize], lane: &[usize], lanes: usize,
+                                       rows: usize, outputs: &[usize], out: &mut [f64])
+                                       -> Result<PanelOverflows, TickError> {
+        self.panel_long(inputs, row, lane, lanes, rows, Some(outputs), out)
+    }
+
+    /// `backtest_panel_long` with an optional output selection: the checks, then the run.
+    #[allow(clippy::too_many_arguments)]
+    fn panel_long(&self, inputs: &[&[f64]], row: &[usize], lane: &[usize], lanes: usize, rows: usize,
+                  select: Option<&[usize]>, out: &mut [f64]) -> Result<PanelOverflows, TickError> {
+        let (n, cells) = (self.inner.inputs.len(), row.len());
+        let k = select.map_or(self.inner.outputs.len(), |s| s.len());
         if inputs.len() != n {
             return Err(TickError::InputCount { expected: n, got: inputs.len() });
         }
@@ -510,6 +562,9 @@ impl Program {
         }
         if let Some((input, c)) = inputs.iter().enumerate().find(|(_, c)| c.len() != cells) {
             return Err(TickError::ColumnLength { input, expected: cells, got: c.len() });
+        }
+        if let Some(&index) = select.and_then(|s| s.iter().find(|&&j| j >= self.inner.outputs.len())) {
+            return Err(TickError::OutputIndex { index, outputs: self.inner.outputs.len() });
         }
         if out.len() != cells.saturating_mul(k) {
             return Err(TickError::OutputCount { expected: cells.saturating_mul(k), got: out.len() });
@@ -566,7 +621,7 @@ impl Program {
                 self.check_panel_timeframes(inputs, lanes, lane_rows)?;
             }
         }
-        let o = panel::run_long(&self.inner.ir, inputs, row, lane, lanes, rows, out);
+        let o = panel::run_long(&self.inner.ir, inputs, row, lane, lanes, rows, select, out);
         Ok(PanelOverflows { count: o.count, first: o.first })
     }
 
@@ -1444,6 +1499,14 @@ pub enum TickError {
         /// Their lane.
         lane: usize,
     },
+    /// [`Program::backtest_panel_long_outputs`]: an index in the output
+    /// selection that is not one of the program's outputs.
+    OutputIndex {
+        /// The index given.
+        index: usize,
+        /// The program's output count.
+        outputs: usize,
+    },
     /// A timestamp outside the range of a timeframe's calendar table
     /// (design 0018, §3.7): a row there can't be put in a bucket. A program
     /// saved with a calendar whose range covers the data runs it.
@@ -1535,6 +1598,10 @@ impl fmt::Display for TickError {
             ),
             TickError::DuplicateCell { cell, row, lane } => {
                 write!(f, "cell {cell} repeats row {row} of lane {lane}: each lane has at most one cell per row")
+            }
+            TickError::OutputIndex { index, outputs } => {
+                write!(f, "output {index} was selected, but the program has {outputs} outputs (0 to {})",
+                       outputs.saturating_sub(1))
             }
             TickError::CalendarRange { input, lane, row, got, lo, hi } => {
                 write!(f, "timestamp input {input}")?;
