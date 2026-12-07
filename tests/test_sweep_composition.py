@@ -655,8 +655,11 @@ class Control(unittest.TestCase):
             modes.append(dict(workers=2, start_method="fork"))
         for kw in modes:
             with self.subTest(**kw):
+                import threading
+                threads = set(threading.enumerate())
                 with watch_pools() as pools, self.assertRaisesRegex(ValueError, "room"):
                     quiet(self.sw.random_entry_control, runs=50, sample=None, start=10_000, **kw)
+                self.assertEqual(set(threading.enumerate()) - threads, set())  # no worker thread left running
                 for workers, thread in pools:  # recorded when the call returned
                     self.assertTrue(workers)
                     for w in workers:
@@ -726,10 +729,13 @@ class Control(unittest.TestCase):
             time.sleep(0.3)
             return real(token, row, *a)
 
+        import threading
+        threads = set(threading.enumerate())
         with mock.patch.object(S, "_control_runs", runs):
             with self.assertRaisesRegex(ValueError, "planted"):
                 quiet(self.sw.random_entry_control, runs=1, sample=None, workers="threads:1")
         self.assertLessEqual(len(started), 2)
+        self.assertEqual(set(threading.enumerate()) - threads, set())  # the running task was waited for
         self.assertGreater(len(self.distinct()), 4)
 
     def test_workers_dont_matter(self):

@@ -1243,7 +1243,9 @@ def _control_map(ctx, mode, n, method, tasks) -> list:
             futures = [pool.submit(_control_one, ctx.token, *t, False) for t in tasks]
             out = [f.result() for f in futures]
         except BaseException:
-            pool.shutdown(wait=False, cancel_futures=True)  # a running task finishes its setting; no new one starts
+            # no queued task starts; the running ones finish their setting (a thread can't be stopped), and are
+            # waited for, so no thread outlives the call (a later fork would copy the locks it holds)
+            pool.shutdown(wait=True, cancel_futures=True)
             raise
         pool.shutdown(wait=True)
         return out
