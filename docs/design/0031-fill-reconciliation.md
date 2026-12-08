@@ -1,0 +1,256 @@
+# Design: live fill reconciliation (real fills against the model's, measured costs fed back)
+
+Status: **proposed** in LUC-92 (8 December 2026). Docs only: nothing is built until the owner approves or changes D1–D14. It builds on the live paper mirror of the order layer ([0014](0014-order-layer.md) D2) and the portfolio broker ([0015](0015-portfolio-broker.md) D13, §13), and compares against the approved capacity model ([0021](0021-capacity.md), partial fills and impact) and margin model ([0022](0022-margin.md), funding and borrow). **It needs no engine change:** no new op, no IR version, no new kernel state, no snapshot change (D12). Warning codes **W0945** and **W0946** are this design's.
+
+## 1. Problem
+
+Weir guarantees that a live signal equals the backtest's, bit for bit, and the live paper mirror extends that to the model's orders and fills: `backtest(live.log)` reproduces every intent and every expected fill (0014 D2, 0015 §13). What Weir can't guarantee is that **the broker fills like the model.** The [forex bot](../../README.md) that started Weir is the example: its signal was clean, and the gap between the backtest and the practice account was in the fills (close fills that live trading can't get, and a spread the backtest ignored). Weir now models the fills honestly (next open, `Costs`, and with 0021 volume caps and impact), but every one of those numbers is an assumption: one cent a share in the bull flag, 0.1% a side in the crypto studies, a constant `k` for impact.
+
+Today the comparison stops at the model:
+
+- **The live API reports expected fills,** per instrument and per bar (`Step.expected_fills` for strategies, `PortfolioStep.expected_fills` for portfolios), and 0021 adds `requested`, `impact` and `Step.unfilled`.
+- **The bull-flag shadow run** ([case-studies/bull-flag/](../../case-studies/bull-flag/), `shadow.py`) records parity in the strongest form Weir has: each session's live run must equal `backtest(live.log)` bit for bit on every broker column, the account and the trades (exit code 2 if not), and every ledger row carries the rules' fingerprint and the engine's provenance. But it has no broker: its ledger holds the model's trades only. There is nothing to compare a real fill against.
+
+Nothing records what the broker actually did, so nobody can say whether the cent a share was right, which instruments or hours cost more, how often orders didn't fill, or what the gap between the model's equity and the account's is made of.
+
+**Goal:**
+
+1. **A record of real fills** next to the expected ones: broker-neutral, exact, local, matched to the model's orders by a key both sides know.
+2. **A reconciliation report:** slippage by instrument, time of day and order type; missed and partial fills, against 0021's partial-fill model; financing against 0022's; and an exact decomposition of the gap between the model's equity and the account's.
+3. **A way to turn the measured slippage into the `Costs` of the next backtest,** with its uncertainty, by an explicit step that changes the strategy's fingerprint, **never silently**.
+
+And every guarantee kept: the live account stays a function of the logged inputs (0014 D1, 0021 D12, 0022 D13), so `backtest(live.log) == live` still holds; real fills never feed into the strategy.
+
+## 2. Decisions to approve
+
+The recommended option is first.
+
+| # | Question | Recommendation | Alternative, and why not |
+|---|---|---|---|
+| D1 | Do real fills change the live model's state? | **No. The model stays a paper mirror; reconciliation runs beside it, after the fact.** The live strategy or portfolio follows its modelled fills, as today, so `backtest(live.log)` reproduces it bit for bit. Real fills go into a separate record and are only ever *compared* with the model's. Where the real position drifts from the model's (a partial fill the model didn't predict), the report says so (W0946, D9); correcting it is the trader's or the execution layer's job, as 0021 §10 already says. | **Feed real fills back into the broker's state** (a real partial fill becomes the model's position): the live account would depend on the broker's reports, which aren't in the log, so the engine could no longer check backtest == live; 0014 D1, 0021 D12 and 0022 D13 all rejected it for that reason. |
+| D2 | The fill record's format | **One broker-neutral CSV of executions, append-only, with a schema version.** One row per *execution* (a broker's partial fill is a row; an order filled in three pieces is three rows), plus rows for order outcomes without a fill (`cancel`, `reject`, `expire`) and for account charges (`commission`, `funding`, `borrow`, `interest`, `fee`; D10). Columns in §3.1. **Prices, quantities and amounts are kept as the broker's decimal text,** parsed exactly (`Fraction`) and converted to `float` once, in the report, so no float round trip changes what the broker said. Times are UTC, ISO 8601 with microseconds. Each row has the broker's own execution id, so a re-imported export de-duplicates. | (a) **Parquet or a database:** a dependency, and not something a trader can open and fix by hand. (b) **Floats as written by pandas:** `0.1 + 0.2`-style noise in a record whose whole point is exactness. (c) **One row per order with an average price:** loses the partial-fill structure that 0021's model is compared against, and the time of each piece. |
+| D3 | How a real fill finds its model order | **A deterministic client order id, computed the same way by Weir and by the trader's sending code, and carried by the broker.** `id = "w" + base32(FNV-1a-64(fingerprint ‖ anchor time ‖ instrument ‖ reason))`, 14 characters of `[0-9a-z]` (§3.2): short enough for every broker the owner has used (Binance `newClientOrderId` ≤ 36, Alpaca `client_order_id` ≤ 128, OANDA `clientExtensions.id`, IBKR `orderRef`). **The live intents carry it** (`Intent.id`, `intent["id"]`), and since it is a function of the program and the logged inputs, `backtest(live.log)` reproduces it, so **the expected side needs no new file**: it is the backtest of the log. A replacement (a trailing stop moved) may append `.N`; matching strips the suffix. | (a) **Match by instrument, side, time and size:** ambiguous whenever two orders are close (a reversal's two legs, a rest carried bar after bar under 0021 D5), and a wrong match is a silent error in the very numbers being measured. It stays as the fallback for rows without an id, reported apart (D4). (b) **A random id stored in a new expected-side journal:** a second file to keep in step with the log, and nothing the backtest can recompute. (c) **The broker's own order id:** only known after sending, so it would have to be written back, which is the journal again. |
+| D4 | Rows without a matching id | **Counted, never dropped and never guessed at silently.** A real execution whose id matches an intent the model never filled is **model-missed** (for example a stop the broker hit on a price the bars didn't show). One whose id matches nothing is **unexpected** (a manual trade, another program on the account, a bug). A row with no id goes through a fallback matcher (same instrument and side, within one bar of the model's fill, nearest quantity, one pass in time order) only if the caller asks for it (`match="id_then_nearest"`), and those matches are reported in their own column. Unexpected rows raise **W0946** once per reconciliation with the count. | Match everything by rule by default: the rule's mistakes would land in the slippage numbers with nothing to show for it. |
+| D5 | What slippage is measured against | **The model's own raw price for that fill:** the open, the level or the close the model filled at, before slippage, spread and impact: `raw = px_model − side · (adv + impact)`, recomputed from the strategy's `Costs` and 0021's `impact` output. The measured adverse move per unit is `a = side · (vwap_real − raw)` (positive is a cost), and the model's is `adv + impact/|q|`. So the measured number **is** the quantity `Costs.slippage + half_spread` (and with 0021, the impact) stands for, and it feeds back without a conversion (D7). Two more references are reported, never fed back: against the **decision close** (implementation shortfall, which includes the close-to-open move the model already simulates) and against the **model's fill price** (the model's error). | (a) **Against the decision close:** mixes the overnight gap, which the model reproduces from the bars, into a cost parameter. (b) **Against an arrival mid-quote:** the classic choice, but Weir's bars have no quotes. Optional `bid` / `ask` columns (§3.1) are used when the trader records them, to split the half spread from the rest (D7). |
+| D6 | The report | **`weir.reconcile(strategy, log, fills)` returns a `Reconciliation`:** `orders` (one row per model order: requested, model and real quantity, model and real price, measured and modelled adverse move, status, latency, participation), `summary(by=...)` over **instrument**, **time of day** (bucketed in the instrument's exchange time zone, 30 minutes by default, plus "first bar of the session"), **order kind** (market at the open, stop, limit, market-on-close, rebalance, liquidation, delist, rest) and **side**, and with 0021 **participation**; the **fill outcomes** (full, partial, real-missed, model-missed, unexpected), **real against modelled fill rate** by participation bucket (0021's cap); **positions** (model against real, per instrument and bar); **financing** against 0022's outputs; and **`gap`**, the exact decomposition of the model's equity minus the real fills' equity into price, commission, quantity and financing terms (§3.5). Means come with intervals (D7's bootstrap). `to_markdown(redact=True)` prints it without money amounts or quantities. | (a) **Slippage only:** misses that a missed fill can cost more than any price, and that the forex bot's gap was not one number. (b) **A dashboard:** the report is data first (frames); a page can be built on it, not the other way round. |
+| D7 | Estimating costs, with uncertainty | **The quantity-weighted mean adverse move per unit, `â = Σ|q|·a / Σ|q|`, with a block bootstrap by session for its interval.** The weighted mean per unit is exactly the constant that, charged on every unit, reproduces the measured total cost, which is what `Costs.slippage` is. Fills on the same session share the day's liquidity and volatility, so the bootstrap resamples whole sessions (10,000 resamples, seeded, so the report is deterministic). The prototype (§7.2) shows why: with a session effect, an i.i.d. bootstrap's one-sided 95% bound covered the true mean 89–90% of the time; the session bootstrap 95–96% from 20 sessions on. **No trimming or winsorising:** a cost is an expectation, and the tails (a gap through a stop) are real costs. The median is reported beside the mean. With 0021 on, `k` is fitted by least squares of `a / raw` on `sqrt(participation)` with the intercept as the slippage, both with session-bootstrap intervals. With recorded quotes, the half spread is their mean and the slippage is the rest. | (a) **The median:** robust, but biased low for a right-skewed cost, so backtests would be too cheap. (b) **An i.i.d. bootstrap or a normal interval:** under-covers when fills cluster by day (measured). (c) **A Bayesian update of the current `Costs`:** needs a prior nobody has written down; the interval plus D8's explicit choice says the same thing more plainly. |
+| D8 | Feeding measured costs back: never silently | **An explicit, reviewable step that produces a new `Costs` object and a provenance line, and changes nothing else.** `rec.costs(pick="upper")` returns `ProposedCosts`: the new `Costs` (by default the upper end of the one-sided 95% interval, the conservative choice for a cost), the table of old against new for every field with the estimate and interval, and `provenance`, a one-line comment to paste above it (window, sessions, fills, method, interval, a hash of the fill record). **The user puts it into the strategy's code.** Since costs are params, the strategy's fingerprint changes, so a pre-registered run (the bull-flag shadow run's `PINNED_FINGERPRINT`) refuses it until the owner re-registers. Nothing writes to a strategy, a file of the user's, or a default. **Below 20 sessions or 30 fills in a group the estimate is refused** (W0945) unless `force=True`, which prints the warning in the provenance line. On a tick grid the proposal is whole ticks, rounded up. | (a) **Update `Costs` automatically after each session:** the backtest would change under the user's feet, the fingerprint would move without anyone deciding it, and an optimistic week would make the next backtest cheaper: exactly the silent feedback this issue forbids. (b) **The point estimate by default:** half the time it understates the cost. (c) **A `Costs.from_reconciliation(path)` that reads the record when a backtest runs:** a backtest would depend on a file outside the program. |
+| D9 | Positions that diverge | **Reported per instrument and bar, and warned once (W0946) when the real position differs from the model's by more than one lot (or 1e-9 relative without lots) at any bar's close.** It shares W0946 with unexpected fills: both say "the account isn't trading the model", and both make every later slippage number about a different position. The report shows the first bar, the size and the cause (partial, missed, unexpected) and keeps measuring; `gap`'s quantity term prices it. | A separate code: two warnings for one condition. Refuse to report: the user most needs the report exactly then. |
+| D10 | Financing in account statements (0022) | **Charges are rows of the same record** (`kind` = `funding`, `borrow`, `interest`, `fee`, with an instrument where the broker gives one and an amount in the account currency). The report sums them per instrument and UTC day and sets them against the daily differences of 0022's cumulative `funding` and `borrow` outputs (and the portfolio's account outputs). **Reported only, not fed back:** funding is already data in 0022 (D10 there), and a borrow rate is quoted by the broker, not estimated from a few charges. A persistent gap points at the wrong series or rate, which the table names. | Estimate a `borrow_pct` from the charges: a handful of charges, rates that change daily, and a number the broker publishes anyway. |
+| D11 | Privacy: account data stays local | **Weir reads and writes local files only; the reconcile module makes no network call, and a test fails if it tries.** The record format has **no account number, name or broker login column**; the adapters (D13) drop them. A `book` column holds a local label of the user's choosing (`"paper"`, `"live"`). Any directory Weir creates for fills or reports gets a `.gitignore` containing `*`, so a `git add .` can't publish it. `to_markdown()` redacts money and quantities by default (bps, counts and rates only), so a summary can be pasted into an issue. The proposed `Costs` and their provenance line (a few numbers and a hash) are what leaves the machine, by the user's hand. **No broker credentials anywhere in Weir:** adapters read files the user exported. | (a) **Pull fills from the broker's API:** credentials in Weir, a network dependency, and every broker's API to maintain (0014 D2 kept broker connectivity out for the same reasons). (b) **Push the record to a data branch, as the shadow ledger is:** the shadow ledger holds model trades, which are public by design; real fills are account data. |
+| D12 | Engine change? | **None.** No op, IR version, kernel, output or snapshot changes: everything reconciled is already an output of the live mirror (fill prices and quantities, `missed`, 0021's `entry_req`, `exit_qty`, `impact`, 0022's `funding`, `borrow`), recomputed by `backtest(log)`. The Python live layer adds the order id to intents (a derived field, as intents are today, §3.2), and the Rust crate gains one pure function, `weir::order_id`, so a Rust live process sends the same ids; it is not on the tick path's kernels, allocates nothing and can't panic. If a later phase needs a new op (for example a `Costs(slippage_pct=)` field, §10), it takes "the next free version after 18", which the coordinator assigns at build time. | A reconciliation node in the engine: it would need the broker's fills as an input, which D1 keeps out of the program. |
+| D13 | Getting fills from brokers | **Adapters from exported files to the record, one small function each, no network:** Alpaca account activities (`FILL`), OANDA transactions (`ORDER_FILL`, `FINANCING`), Binance `myTrades` plus the funding-fee income history, IBKR Flex trades. Each is tested on a synthetic export written from the broker's documented schema (D14). Anything else writes the CSV directly; the validator says which line is wrong and why. | Bundle a broker client per venue: credentials and network (D11). |
+| D14 | Tests with simulated fills | **A seeded fill simulator, `weir.reconcile.SimBroker`,** that takes the intents of `backtest(log)` and produces a record with **known** properties: an adverse move per unit (a constant, a per-instrument constant, a session effect, a time-of-day profile, heavy-tailed noise), impact `k` on participation, a fill probability and partial fills, misses, latency, stripped or replaced ids, unexpected manual trades, duplicate and out-of-order rows, executions split into pieces, financing charges. The tests check that the report recovers what was planted, that the intervals cover it at their nominal rate over many seeds, that a simulator that fills exactly like the model gives zero everywhere, and that planted bugs are caught (§6). Only simulated or synthetic fills; no credentials, in CI or anywhere. | Record a real account's fills as the fixture: account data in the repository (D11), and nothing in it is known to be true. |
+
+## 3. Semantics
+
+### 3.1 The fill record
+
+A UTF-8 CSV with a header line, `# weir-fills 1` as its first line (the schema version), then these columns, in any order. Empty means missing.
+
+| Column | Required | Meaning |
+|---|---|---|
+| `kind` | yes | `fill`, `cancel`, `reject`, `expire` (order outcomes) or `commission`, `funding`, `borrow`, `interest`, `fee` (account charges, D10) |
+| `time` | yes | UTC, ISO 8601 with up to microseconds (`2026-12-07T14:31:00.123456Z`); for a fill, the execution time |
+| `instrument` | fill, outcomes | the instrument as Weir names it in the universe (adapters map the broker's symbol) |
+| `order_id` | fill, outcomes | the client order id sent (D3); may end in `.N` for a replacement |
+| `exec_id` | fill | the broker's execution id; unique per `book`; a repeated row with the same `exec_id` is a duplicate and is dropped (counted) |
+| `side` | fill | `buy` or `sell` |
+| `qty` | fill | unsigned decimal text, in the instrument's units (shares, coins, contracts, base currency units for forex) |
+| `price` | fill | decimal text, in the quote currency |
+| `commission` | no | decimal text, the commission on this execution, in `currency` |
+| `amount` | charges | decimal text, signed: positive is a cost to the account (0022 D11's convention) |
+| `currency` | no | the currency of `commission` and `amount`; the account currency if empty. Rows in another currency are counted and left out of money totals (no conversion, §10) |
+| `order_type` | no | what the trader actually sent: `market`, `limit`, `stop`, `stop_limit`, `moc`, `other` |
+| `bid`, `ask` | no | the quote when the order was sent, for D7's spread split |
+| `book` | no | a local label (`paper`, `live`); a reconciliation reads one book at a time |
+| `note` | no | free text, never parsed |
+
+Validation refuses, with the line number and the reason: an unknown `kind`, a time that doesn't parse or isn't UTC, a non-positive `qty` or `price` on a fill, a decimal that doesn't parse, a fill without `exec_id`, and a header without the version line. Rows may be in any order; the reader sorts by `(time, exec_id)`, so the same set of rows gives the same report. The file is append-only by convention, as the shadow ledger is: a correction is a new row with the same `exec_id` and `note` starting `revises:`, which replaces the earlier one and is counted.
+
+### 3.2 The order id
+
+For each model order, Weir computes
+
+```text
+key  = fingerprint as 16 hex digits | anchor time as integer µs since the epoch | instrument | reason
+id   = "w" + Crockford base32 of FNV-1a 64(key as UTF-8 bytes), 13 characters, lower case
+```
+
+- **The anchor time** is the decision time (the close of the bar the order was decided on) for market orders, limit entries, rebalances and liquidations; for a trade's brackets (`stop`, `target`) it is the trade's entry fill time, so a stop re-stated every bar, or trailed, keeps one id for the trade; for 0021's carried `rest`, the time of the exit that left it.
+- **The reason** is the intent's (`entry`, `exit`, `stop`, `target`, `close`, `rebalance`, `liquidation`, `delist`, `rest`).
+- FNV-1a 64 is the hash Weir already uses for fingerprints (0006 §5.1). With a million orders, the chance of any collision is about 3e-8; the reconciliation refuses a log whose ids collide anyway, naming both orders.
+- A program with another fingerprint (new costs, another parameter) gives other ids, so two versions of a strategy on one book never match each other's fills.
+
+The live layer adds the id to every intent (`Intent.id` for portfolios; an `"id"` key in a strategy's intent dicts) and to every expected fill. `weir.reconcile.order_id(fingerprint, t, instrument, reason)` and the Rust `weir::order_id` compute it for code that sends orders by other means; a test checks both against each other on random keys.
+
+### 3.3 Matching
+
+Inputs: the strategy (or portfolio), its `live.log`, and the record. Steps, in order:
+
+1. **The expected side:** `backtest(log)`: every model order with its id, the bar it was decided on, its requested quantity, and its fills (quantity, price, cost, impact, reason) from the per-bar columns. For 0021 brokers, `entry_req`, `entry_qty`, `exit_qty` and `impact`; for portfolios, `order`, `fill_*`, `missed`.
+2. **The real side:** the record, validated, de-duplicated by `exec_id`, revisions applied, sorted by `(time, exec_id)`. Executions are grouped by `order_id` with any `.N` stripped; the order's real quantity is their sum and its real price their quantity-weighted average (`vwap_real`), computed in `Fraction` and converted once.
+3. **The join on the id.** Each model order gets one **status**:
+   - `full`: the model filled it and the real quantity equals the model's filled quantity (to 1e-9 relative, or exactly in lots);
+   - `partial`: real quantity below the model's (and above zero);
+   - `over`: real quantity above the model's (with 0021, the broker filled more than the cap allowed the model);
+   - `real_missed`: the model filled it, the broker didn't (no fill row, or a `cancel`, `reject`, `expire`, whose kind is kept);
+   - `model_missed`: the broker filled an order the model didn't fill (a stop the bars never reached, a limit, a lane absent at the open: 0015 D10's `missed`);
+   - `both_missed`: neither filled (kept, so fill rates have the right denominator).
+   Executions whose id matches no model order are **unexpected** (W0946). Rows without an id are unexpected unless `match="id_then_nearest"` (D4).
+4. **Bars.** A real fill is attributed to the model's fill bar for its order, whatever its own time; `bar_offset` says how many bars later it actually executed (latency for an order at the open, `time − bar open`, is reported in seconds).
+
+### 3.4 Slippage, per order
+
+For a model order with model fill price `px_m`, modelled adverse move `adv` (`slippage + half_spread`, in price units or ticks as the strategy's `Costs`), the model's impact per unit `i_m = impact / |q_m|` (0 without 0021), and side `s` (+1 buy, −1 sell):
+
+```text
+raw     = px_m − s · (adv + i_m)            # the open, level or close the model filled at (on a tick grid, exact)
+a       = s · (vwap_real − raw)             # measured adverse move per unit, price units; > 0 is a cost
+a_bps   = 1e4 · a / raw
+err     = s · (vwap_real − px_m)            # the model's error per unit: a − (adv + i_m)
+short   = s · (vwap_real − close_decision)  # implementation shortfall per unit, reported only
+```
+
+For a `model_missed` order the model has no `px_m`; `raw` is the price the model would have used (the level for a stop or limit, the open of the bar the real fill falls in for a market order), and `err` is left empty. `real_missed` orders have no `a`; they are in the fill-rate and gap tables.
+
+### 3.5 The equity gap, exactly
+
+Let the **real-fills account** be the model's starting capital, moved by the real executions and charges, and marked at the same bars' closes as the model's. (It is not the broker's statement equity, which has deposits and other positions; that comparison is a separate check the user can make.) For any bar *t*, with `q_m, p_m, c_m` the model's fills up to *t* and `q_r, p_r, c_r` the real ones (signed quantities, prices, commissions; real quantities attributed to the model's orders as in §3.3, unexpected fills with a model quantity of 0), `C_t` the close, and `f_m, f_r` the financing charged:
+
+```text
+E_model − E_real =   Σ q_r · (p_r − p_m)                 price: the same orders, filled at other prices
+                   + Σ (c_r − c_m)                       commission
+                   + Σ (q_m − q_r) · (C_t − p_m)         quantity: units the model held and the account didn't
+                   + Σ (f_r − f_m)                       financing (0022)
+```
+
+This is an identity, not an estimate: it follows from `E = −Σ q·p − Σ c − Σ f + (Σ q) · C_t` on both sides. The report computes each term in `Fraction` and checks that they sum to the difference exactly; the prototype checked it on 200 random cases (§7.2). `rec.gap` has the four terms per bar, per instrument and in total, which answers "was it the fills?" with numbers: for the forex bot the price term would have been the spread, and the quantity term zero. A model order the broker never received (`real_missed`) shows in the quantity term at the price of the trade it would have been; that is the opportunity cost of a missed fill, which no `Costs` field can represent and the report states separately.
+
+### 3.6 Against 0021's partial-fill model
+
+With `capacity=` on, each model order has a participation `p = u / W` (0021 §3.1) and a model fill quantity that may be below the request. The report bins orders by the model's participation (0–1%, 1–2%, 2–5%, 5–10%, 10–25%, above) and shows per bin: the model's fill rate (`Σ q_m / Σ requested`), the real fill rate (`Σ q_r / Σ requested`), the share of orders `partial`, `over` and `real_missed`, and the measured adverse move against the model's `adv + k·sqrt(p)·raw`. If real fills are routinely larger than the model's (`over`), the cap is conservative; if smaller, it is optimistic, and the table says at which participation. D7's fit gives a measured `k`. `max_participation` is not estimated: it is the trader's sizing policy (how much of a bar to ask for), not a property of the market, so the report shows the evidence and leaves the number to the user.
+
+### 3.7 Causality and the guarantees
+
+Nothing here reads the future in a way that can reach a decision: the reconciliation runs after the fact, on a finished log, and its only output that can reach a strategy is a `Costs` object a person writes into the code (D8). The live mirror is untouched (D1), so `backtest(live.log) == live` is still checked exactly as today, including in the shadow run. Two reconciliations of the same log and record give the same report bit for bit (sorted input, seeded bootstrap, exact sums).
+
+## 4. API sketch
+
+```python
+import weir
+from weir.reconcile import reconcile, read_fills, order_id, SimBroker, adapters
+
+live = strat.live(universe=[...])
+step = live.update(t, rows)
+for inst, ints in step.intents.items():
+    for it in ints:
+        broker.send(..., client_order_id=it["id"])      # the trader's code; Weir never sends (D11)
+
+# later, from files on this machine only
+fills = read_fills("private/fills.csv")                 # validated; ValueError names the line
+fills = adapters.alpaca_activities("private/alpaca_activities.json", universe=live.universe)   # or an adapter (D13)
+
+rec = reconcile(strat, live.log, fills, tz="America/New_York", buckets="30min")
+rec.orders            # one row per model order: status, requested, q_model, q_real, px_model, vwap_real,
+                      #   raw, a, a_bps, err, short, latency_s, bar_offset, participation
+rec.summary(by="instrument")            # n, fills, mean and median a and a_bps, the 95% interval, fill rate,
+rec.summary(by=["time_of_day", "kind"]) #   partial / real_missed / model_missed / over counts
+rec.outcomes          # counts by status, and unexpected executions
+rec.capacity          # §3.6, with 0021
+rec.positions         # model against real position per (bar, instrument), and the first divergence
+rec.financing         # D10, with 0022
+rec.gap               # §3.5: price, commission, quantity, financing per bar; .total
+print(rec.to_markdown())                # redacted by default (D11)
+
+prop = rec.costs(pick="upper", level=0.95, by=None)     # pooled; by="instrument" shows per-instrument
+print(prop.table)     # field, current, estimate, interval, proposed
+print(prop.provenance)
+# measured 2026-12-07..2027-01-29 (36 sessions, 412 fills, book "paper"): slippage 0.0123 per unit,
+#   95% upper 0.0149 (session bootstrap, 10000, seed 0); fills sha256 3f2a…; weir.reconcile 1
+costs = prop.costs    # a plain Costs; the user writes it into the strategy (D8)
+
+sim = SimBroker(adverse=0.01, session_sd=0.005, tail="t3", fill_prob=0.97, partial=0.05,
+                latency="2s", strip_ids=0.01, unexpected=0.005, seed=7)
+fake = sim.fills(strat, live.log)       # a record with known truth, for tests and dry runs (D14)
+```
+
+- **`reconcile(strategy, log, fills, *, tz=None, buckets="30min", match="id", book=None, level=0.95, seed=0)`**: `tz` defaults to the instrument's calendar's zone where 0003's calendars know it, else UTC. It warns W0946 once for unexpected fills or diverged positions.
+- **`Reconciliation.costs(pick="upper" | "estimate", level=0.95, by=None, min_sessions=20, min_fills=30, force=False)`**: returns `ProposedCosts(costs, table, provenance, estimates)`; refuses (W0945) under the minimums unless `force=True`.
+- **Portfolios:** the same calls on a `@portfolio`; orders are rebalance, liquidation and delist fills (0015 §13), and time of day is the open of the fill row.
+- **The shadow run is not changed.** A future paper-account run of the bull flag would be a new script in its own folder that imports the study read-only (as 0021 §7 does), so the pre-registered fingerprint and `weir/research.py`'s hash stay as they are. Nothing of this design goes into `weir/research.py`.
+
+## 5. Implementation plan
+
+- **`python/weir/reconcile.py`** (new; not `research.py`): the record reader and validator (`Fraction` parsing, de-duplication, revisions), `order_id`, the expected side from `backtest(log)` (reading the per-bar columns as `orders.fills` and `PortfolioStep` already do), matching (§3.3), the per-order table (§3.4), the summaries and the session bootstrap (numpy, seeded `default_rng`), the gap (§3.5) in `Fraction`, the capacity and financing tables, `costs()` and `ProposedCosts`, `to_markdown`, `SimBroker`, and the two warnings in `diagnostics.py`'s registry (W0945, W0946) with `weir explain` texts. Imports nothing that opens a socket.
+- **`python/weir/reconcile_adapters.py`** (new, phase 3): one function per broker export (D13).
+- **`python/weir/live.py` and `orders.py`:** the id on intents and expected fills (a derived field, computed from the step's timestamp, the instrument, the reason and the program's fingerprint; for brackets, the open trade's entry time, which the live layer already tracks per instrument). No change to any engine column.
+- **Rust:** `weir::order_id(fingerprint: u64, t_us: i64, instrument: &str, reason: &str, out: &mut [u8; 14])` in the public crate, beside `Program::fingerprint`; `docs/rust.md` documents it. Not a kernel, no IR, no snapshot.
+- **Docs:** a user-guide page on reconciling a paper or live account, with the privacy rules of D11.
+
+## 6. Testing
+
+All on simulated or synthetic fills (D14). No credentials, no network.
+
+- **Identity:** `SimBroker` with every effect off (fills exactly at the model's prices and quantities, ids intact) gives every order `full`, every `err` exactly 0, every gap term exactly 0, and a proposed `Costs` equal to the strategy's, on random strategies, sleeves and portfolios from the existing generators (0014 phase 3, 0004 phase 5, 0015 §8), with and without 0021 and 0022.
+- **Recovery:** with a planted adverse move (constant, per instrument, by time of day, a session effect, `t₃` noise), the estimates recover it; per-instrument and per-bucket means land within their intervals at the nominal rate.
+- **Calibration:** over 400 seeds per setting, the one-sided 95% upper bound covers the planted mean between 93% and 97% of the time with 20 or more sessions; with an i.i.d. bootstrap planted (as a bug) it falls below on the session-effect setting (§7.2's numbers are the expectation).
+- **Impact:** with 0021 and a planted `k`, the fit recovers `k` and the slippage intercept within their intervals; the capacity table's real fill rate equals the planted fill probability per participation bin.
+- **Outcomes and matching:** planted partials, misses (each outcome kind), model-missed stops, unexpected manual trades, ids stripped (unexpected by default, matched by the fallback with `id_then_nearest`, in their own column), replacement suffixes, duplicates, revisions, rows shuffled and executions split into pieces: every count equals the planted count, and the report is the same bit for bit whatever the row order.
+- **The gap identity:** on every random case, the four terms sum to `E_model − E_real` exactly in `Fraction`, per bar and in total; the real-fills account recomputed independently from the record.
+- **Order ids:** the Python and Rust functions agree on 10,000 random keys; `backtest(live.log)` reproduces every live intent's id; brackets keep one id across a trade, trailing included; a planted collision is refused naming both orders.
+- **Feedback:** `costs()` refuses under the minimums (W0945) and accepts with `force=True`, saying so in the provenance; a proposal on a tick grid is whole ticks, rounded up; nothing in the strategy, its fingerprint or any file changes until the user builds a new strategy with the proposal, and then the fingerprint changes. A round trip: backtest with the proposed costs, simulate with the planted truth, reconcile again: the mean `err` is within its interval of 0 (slightly negative with `pick="upper"`, by design).
+- **Privacy:** the reconcile module runs with `socket.socket` patched to raise, on every test; the record has no account column and adapters drop the account fields of their synthetic exports (asserted on the output's columns and on its bytes); a created directory has its `.gitignore`; `to_markdown()` contains no money amount or quantity by default.
+- **Validation of the record:** each malformed case of §3.1 is refused with its line number.
+- **Adapters:** each on a synthetic export written from the broker's documented schema, round-tripped to the record.
+- **Planted bugs,** each caught and then reverted: the sign of `a` not flipped for sells; slippage measured against the decision close instead of `raw`; an unweighted mean of executions instead of the VWAP; the bootstrap resampling fills instead of sessions; time of day in UTC instead of the exchange's zone; partial executions after the first dropped; duplicates counted twice; `.N` suffixes not stripped; unexpected fills dropped silently (no W0946); `model_missed` folded into `real_missed`; the gap's quantity term at the close instead of `C_t − p_m`; impact left out of `raw` with 0021 on; a proposal rounded down to ticks; the proposal written back into the strategy object.
+
+## 7. Evidence
+
+### 7.1 How the bull-flag shadow run records parity today
+
+Read, not changed. `shadow.py` sends each session's bars through `strategy.live(universe=...)`, one `update` per timestamp, keeps every broker column and the account, assembles the trades from `expected_fills`, and requires `backtest(live.log)` to equal them bit for bit (`check_backtest_of_log`; exit 2 if not). Its ledger (`ledger.csv`, `days.csv`, `control.csv`) is append-only, revisions are rows with a reason, every day carries the pre-registered rules' fingerprint and the engine's provenance (Weir's version, hashes of the engine library and `weir/research.py`), and it is pushed to a data branch. This design keeps that discipline for the record (append-only, revisions as rows, a hash of the record in every provenance line, determinism) and departs from it in one place: real fills are account data, so they stay local (D11). The shadow run has no broker, so it has nothing to reconcile; its parity check is the layer below this one, and D1 keeps it valid.
+
+### 7.2 A throwaway prototype (not committed)
+
+A 60-line numpy script, run for this document:
+
+- **Coverage of the cost interval.** Simulated fills with a true mean adverse move of 0.010 per unit, a session effect (standard deviation 0.006), `t₃` noise (scale 0.01) and lognormal sizes, 10 fills per session; 300 repetitions per row, 1,000 bootstrap resamples each. How often the one-sided 95% upper bound of the quantity-weighted mean covered the true value:
+
+  | Sessions | Session bootstrap | i.i.d. bootstrap | Upper bound minus estimate (median) |
+  |---:|---:|---:|---:|
+  | 10 | 0.913 | 0.907 | 0.0042 |
+  | 20 | 0.953 | 0.897 | 0.0032 |
+  | 40 | 0.957 | 0.893 | 0.0023 |
+
+  The session bootstrap reaches its nominal rate from 20 sessions; below that both under-cover, which is the evidence for D8's minimum of 20 sessions. The i.i.d. bootstrap stays near 0.90 however many sessions there are, because it ignores that a day's fills move together, which is D7's reason for blocks. At 20 sessions the margin between the estimate and the fed-back upper bound is about a third of the true cost here; it shrinks as sessions accumulate, which is the honest price of feeding back a conservative number.
+- **The gap identity** of §3.5, in `Fraction`, on 200 random sets of model and real fills (misses, halved partials, prices and commissions that differ): exact every time.
+
+No real fills were used, and none exist in the repository.
+
+## 8. Phases
+
+Each phase is a PR that leaves main green.
+
+1. **The record and the report:** `weir/reconcile.py` with the reader and validator, `order_id` (Python), the id on live intents and expected fills, matching and outcomes, the per-order table, summaries with session-bootstrap intervals, positions, the gap, `to_markdown`, `SimBroker`, W0946; the identity, recovery, calibration, outcome, gap, privacy and planted-bug tests on strategies, sleeves and portfolios.
+2. **Feeding back:** `costs()`, `ProposedCosts`, provenance, W0945, the minimums, ticks rounded up, the round-trip test. With 0021 built: the capacity table and the `k` fit; before it, the table has the cap columns empty.
+3. **Brokers and financing:** the adapters for exported files (Alpaca, OANDA, Binance, IBKR Flex) on synthetic exports; with 0022 built, the financing rows reconciled against its outputs.
+4. **Rust:** `weir::order_id`, its agreement test, `docs/rust.md`.
+5. **Validation on a paper account,** on the owner's machine (credentials stay there): a new case-study folder that runs a frozen strategy on a paper account (Alpaca paper for the bull flag's universe, or an OANDA practice account for the forex rule), records the fills through an adapter, and publishes only the redacted report and the proposed `Costs` with their provenance. It imports the bull-flag study read-only; `case-studies/bull-flag/` and `weir/research.py` don't change.
+
+## 9. Allocations
+
+- **Warnings:** **W0945**, too few sessions or fills to estimate a cost (the estimate is refused unless forced, and the provenance says so); **W0946**, the account isn't trading the model: real executions that match no model order, or a real position that differs from the model's (D4, D9). Both once per reconciliation, with the count and the first time.
+- **IR:** none (D12). If a follow-up needs a new op, it is "the next free version after 18", assigned by the coordinator at build time.
+- **Exit reasons, outputs, snapshot fields:** none.
+
+## 10. Out of scope
+
+- **Sending orders, or any broker connectivity** (0014 D2): Weir computes the id; the trader's code sends.
+- **Correcting real positions** that diverged from the model (D9): the execution layer's job; the report says how much and since when.
+- **A proportional slippage field** (`Costs(slippage_pct=)`): when the adverse move scales with price across a universe (the bull flag's $2–$20 stocks), a constant per unit misfits. The report shows both fits (per unit and in bps) and says which explains the fills better; adding the field is an engine change (a new param on the broker and portfolio, and an IR version) for its own design.
+- **Per-instrument or per-hour `Costs` in the engine:** `Costs` is one per strategy; the report gives per-instrument and per-hour estimates for the user to act on (a series cost field would be like 0021's `k` as a series, a later design).
+- **Currency conversion** of commissions and charges paid in another currency (BNB fees): counted and left out of money totals.
+- **Mark-price and venue-liquidation reconciliation** beyond the fills and charges (0022 §6 lists what to compare by hand).
+- **Real-time reconciliation during a session:** the report runs on a finished log and a record; a streaming version can be built on the same functions later.
+- **Estimating `max_participation`:** a sizing policy, not a measurement (§3.6).
