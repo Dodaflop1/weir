@@ -14,6 +14,7 @@ modes produce bit-identical results by construction.
 
 from __future__ import annotations
 
+import bisect
 import math
 import operator
 from collections import deque
@@ -986,7 +987,510 @@ class TimeEma:
         self.started = r.bool()
 
 
-TIME_OPS = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax", "tema"}
+TIME_OPS = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax", "tema", "trord", "trco"}
+
+
+# --- design 0019: rolling order statistics, co-moments and filters ----------------
+# Only this engine runs them until phase 2 of design 0019, whose Rust kernels
+# mirror these operation for operation.
+def _tkey(v):
+    """IEEE total order without NaN (Rust's ``f64::total_cmp``): -0.0 sorts before +0.0."""
+    return (v, math.copysign(1.0, v))
+
+
+def _sorted_insert(s: list, x) -> None:
+    """Insert ``x`` (not NaN) into ``s``, the window's values in total order (D2)."""
+    bisect.insort(s, x, key=_tkey)  # equal keys are equal bits, so where among them doesn't matter
+
+
+def _sorted_remove(s: list, x) -> None:
+    """Remove one value with ``x``'s bits from ``s``: the first one in total order, so -0.0 and +0.0 stay apart."""
+    del s[bisect.bisect_left(s, _tkey(x), key=_tkey)]
+
+
+def _sorted_window(values) -> list:
+    return sorted((v for v in values if not _isnan(v)), key=_tkey)
+
+
+NEAREST_RANK_TOL = 2.0 ** -49  # 8 * 2^-52: the snap of `nearest_rank` (design 0019, D3)
+INTERP_LINEAR, INTERP_LOWER, INTERP_HIGHER, INTERP_NEAREST, INTERP_MIDPOINT, INTERP_NEAREST_RANK = range(6)
+
+
+def quantile_of(s: list, q, interp):
+    """The ``q`` quantile of the sorted values ``s`` (at least one): pandas'
+    ``roll_quantile`` expressions, then the nearest rank with its snap (D3)."""
+    k = len(s)
+    if k == 1:
+        return s[0]
+    if interp == INTERP_NEAREST_RANK:
+        p = q * k
+        r = math.floor(p + 0.5)
+        rank = r if abs(p - r) <= NEAREST_RANK_TOL * max(p, 1.0) else math.ceil(p)
+        return s[max(rank, 1) - 1]
+    f = q * (k - 1)
+    i = int(f)
+    if i == f:
+        return s[i]
+    if interp == INTERP_LINEAR:
+        lo, hi = s[i], s[i + 1]
+        return lo + (hi - lo) * (f - i)
+    if interp == INTERP_LOWER:
+        return s[i]
+    if interp == INTERP_HIGHER:
+        return s[i + 1]
+    if interp == INTERP_NEAREST:  # round half to even on the index, as pandas
+        frac = f - i
+        if frac == 0.5:
+            return s[i] if i % 2 == 0 else s[i + 1]
+        return s[i] if frac < 0.5 else s[i + 1]
+    return (s[i] + s[i + 1]) / 2.0  # midpoint
+
+
+def rank_of(s: list, x, method, ascending, pct):
+    """pandas' ``rolling().rank()`` of ``x`` among the sorted values ``s`` (``x``
+    among them): numeric comparison, so -0.0 and +0.0 tie."""
+    k = len(s)
+    below = bisect.bisect_left(s, x)
+    upto = bisect.bisect_right(s, x)
+    if ascending:
+        lo, hi = below + 1, upto
+    else:
+        lo, hi = k - upto + 1, k - below
+    r = (lo + hi) / 2.0 if method == 0 else float(lo) if method == 1 else float(hi)
+    return r / k if pct else r
+
+
+class _Order:
+    """What an order statistic reads from the sorted window (params: kind, n or w, q, interp, method, ascending, pct)."""
+
+    def _setup(self, params):
+        kind, _, q, interp, method, ascending, pct = params
+        self.kind, self.q, self.interp, self.method = int(kind), q, int(interp), int(method)
+        self.ascending, self.pct = ascending != 0.0, pct != 0.0
+        self.sorted = []
+
+    def value(self, x):
+        s = self.sorted
+        k = len(s)
+        if self.kind == 2:
+            return NAN if _isnan(x) else rank_of(s, x, self.method, self.ascending, self.pct)
+        if k == 0:
+            return NAN
+        if self.kind == 1:
+            return quantile_of(s, self.q, self.interp)
+        m = k // 2  # the median: pandas' `roll_median_c`
+        if k % 2:
+            return s[m]
+        return (s[m] + s[m - 1]) / 2.0
+
+
+class RollOrder(_Order):
+    """Median, quantile or rank of the last n values (design 0019, §3.1): a ring
+    of the window and its non-NaN values sorted (binary search and insert). NaN
+    until n values are seen and while a NaN is in the window."""
+
+    def __init__(self, params):
+        self._setup(params)
+        self.n = n = int(params[1])
+        self.buf = [0.0] * n
+        self.head = 0
+        self.count = 0
+        self.nans = 0
+
+    def step(self, x):
+        n = self.n
+        if self.count == n:
+            old = self.buf[self.head]
+            if _isnan(old):
+                self.nans -= 1
+            else:
+                _sorted_remove(self.sorted, old)
+        else:
+            self.count += 1
+        self.buf[self.head] = x
+        if _isnan(x):
+            self.nans += 1
+        else:
+            _sorted_insert(self.sorted, x)
+        self.head += 1
+        if self.head == n:
+            self.head = 0
+        if self.count < n or self.nans > 0:
+            return NAN
+        return self.value(x)
+
+    # Snapshots: the ring, its head, the values seen and the NaNs. The sorted
+    # window is rebuilt from the ring, so an inconsistent one can't be loaded.
+    def save(self, w) -> None:
+        w.f64s(self.buf)
+        for v in (self.head, self.count, self.nans):
+            w.u64(v)
+
+    def load(self, r) -> None:
+        self.buf = r.f64s(self.n)
+        self.head, self.count, self.nans = r.u64(), r.u64(), r.u64()
+        self.sorted = _sorted_window(_check_ring(r, self.buf, self.head, self.count, self.nans))
+
+
+class TimeOrder(_Order):
+    """Median, quantile or rank over a time window ``(t - w, t]``, NaN values
+    skipped: a deque of (t, x) and the sorted values. NaN when the window is
+    empty; a rank is NaN when the current value is."""
+
+    def __init__(self, params):
+        self._setup(params)
+        self.w = params[1]
+        self.dq = deque()
+
+    def step(self, x, t):
+        if _isnan(t):
+            return NAN
+        dq = self.dq
+        edge = t - self.w
+        while dq and dq[0][0] <= edge:
+            _sorted_remove(self.sorted, dq.popleft()[1])
+        if not _isnan(x):
+            dq.append((t, x))
+            _sorted_insert(self.sorted, x)
+        return self.value(x)
+
+    def save(self, w) -> None:
+        _save_pairs(self.dq, w)
+
+    def load(self, r) -> None:
+        self.dq = _load_time_pairs(r)
+        self.sorted = _sorted_window(x for _, x in self.dq)
+
+
+class _CoMoments:
+    """Bivariate Welford add / remove on values shifted by a pivot per input,
+    and the exact two-pass recompute that re-centres both (design 0019, D5)."""
+
+    __slots__ = ("k", "px", "py", "mx", "my", "cxx", "cyy", "cxy")
+
+    def __init__(self):
+        self.k = 0
+        self.px = self.py = NAN
+        self.mx = self.my = self.cxx = self.cyy = self.cxy = 0.0
+
+    def add(self, x, y):
+        if self.k == 0:
+            self.px, self.py = x, y
+        dx, dy = x - self.px, y - self.py
+        self.k += 1
+        ex, ey = dx - self.mx, dy - self.my
+        self.mx += ex / self.k
+        self.my += ey / self.k
+        self.cxx += ex * (dx - self.mx)
+        self.cyy += ey * (dy - self.my)
+        self.cxy += ex * (dy - self.my)
+
+    def remove(self, x, y):
+        self.k -= 1
+        if self.k == 0:
+            self.mx = self.my = self.cxx = self.cyy = self.cxy = 0.0
+            return
+        dx, dy = x - self.px, y - self.py
+        ex, ey = dx - self.mx, dy - self.my
+        self.mx -= ex / self.k
+        self.my -= ey / self.k
+        self.cxx -= ex * (dx - self.mx)
+        self.cyy -= ey * (dy - self.my)
+        self.cxy -= ex * (dy - self.my)
+
+    def recompute(self, pairs: list):
+        """``pairs``: the window's finite complete pairs, oldest first. The pivots move to the oldest."""
+        if pairs:
+            self.px, self.py = pairs[0]
+        else:
+            self.px = self.py = NAN
+        px, py = self.px, self.py
+        k = len(pairs)
+        self.k = k
+        if k == 0:
+            self.mx = self.my = self.cxx = self.cyy = self.cxy = 0.0
+            return
+        sx, sy = _Neumaier(), _Neumaier()
+        for x, y in pairs:
+            sx.add(x - px)
+            sy.add(y - py)
+        mx, my = sx.value() / k, sy.value() / k
+        cxx, cyy, cxy = _Neumaier(), _Neumaier(), _Neumaier()
+        for x, y in pairs:
+            ex, ey = (x - px) - mx, (y - py) - my
+            cxx.add(ex * ex)
+            cyy.add(ey * ey)
+            cxy.add(ex * ey)
+        self.mx, self.my = mx, my
+        self.cxx, self.cyy, self.cxy = cxx.value(), cyy.value(), cxy.value()
+
+    def value(self, kind, has_x, x, y):
+        """Output ``kind`` (0 cov, 1 corr, 2 slope, 3 intercept, 4 fitted, 5 residual, 6 r2) at the current
+        ``(x, y)``, in the order of design 0019, §3.2. NaN with fewer than two pairs."""
+        k = self.k
+        if k < 2:
+            return NAN
+        if kind == 0:
+            return self.cxy / (k - 1)
+        cxx, cyy, cxy = self.cxx, self.cyy, self.cxy
+        if kind == 1 or kind == 6:
+            if cxx <= 0.0 or cyy <= 0.0:
+                return NAN
+            if kind == 1:
+                c = cxy / math.sqrt(cxx * cyy)
+                return -1.0 if c < -1.0 else 1.0 if c > 1.0 else c
+            r2 = cxy * cxy / (cxx * cyy)
+            return 1.0 if r2 > 1.0 else r2
+        if cxx <= 0.0:
+            return NAN
+        slope = cxy / cxx
+        if kind == 2:
+            return slope
+        ybar = self.my + self.py
+        if kind == 3 and has_x:
+            return ybar - slope * (self.mx + self.px)
+        fitted = ybar + slope * ((x - self.px) - self.mx)
+        return y - fitted if kind == 5 else fitted
+
+    def save(self, w) -> None:
+        for v in (self.px, self.py, self.mx, self.my, self.cxx, self.cyy, self.cxy):
+            w.f64(v)
+
+    def load(self, r) -> None:
+        self.px, self.py, self.mx, self.my, self.cxx, self.cyy, self.cxy = (r.f64() for _ in range(7))
+
+
+def _pair_kind(x, y) -> int:
+    """0: a finite complete pair (in the moments); 1: an incomplete one (a NaN); 2: one with an infinity."""
+    if _isnan(x) or _isnan(y):
+        return 1
+    return 0 if math.isfinite(x) and math.isfinite(y) else 2
+
+
+class RollCo:
+    """Covariance, correlation or one output of the regression of y on x over
+    the last n ticks (design 0019, §3.2). Without ``x=`` (``has_x`` 0) x is the
+    row counter. A tick where either is NaN is an incomplete pair: NaN until n
+    ticks are seen and while an incomplete pair or an infinity is in the window.
+    Exact recompute (and re-centring) every n ticks, as ``RollVar``."""
+
+    def __init__(self, params):
+        kind, n, has_x = params
+        self.kind, self.n, self.has_x = int(kind), int(n), has_x != 0.0
+        self.bx = [0.0] * self.n
+        self.by = [0.0] * self.n
+        self.head = 0
+        self.count = 0
+        self.nans = 0  # incomplete pairs in the window
+        self.infs = 0  # complete pairs with an infinity
+        self.row = 0   # ticks seen: x without `x=`
+        self.m = _CoMoments()
+
+    def step(self, y, x):
+        if not self.has_x:
+            x = float(self.row)
+            self.row += 1
+        n, m = self.n, self.m
+        if self.count == n:
+            ox, oy = self.bx[self.head], self.by[self.head]
+            kind = _pair_kind(ox, oy)
+            if kind == 1:
+                self.nans -= 1
+            elif kind == 2:
+                self.infs -= 1
+            else:
+                m.remove(ox, oy)
+        else:
+            self.count += 1
+        self.bx[self.head], self.by[self.head] = x, y
+        kind = _pair_kind(x, y)
+        if kind == 1:
+            self.nans += 1
+        elif kind == 2:
+            self.infs += 1
+        else:
+            m.add(x, y)
+        self.head += 1
+        if self.head == n:
+            self.head = 0
+            if self.count == n:  # periodic exact recompute, oldest first (head 0 is the oldest)
+                m.recompute([(a, b) for a, b in zip(self.bx, self.by) if _pair_kind(a, b) == 0])
+        if self.count < n or self.nans > 0 or self.infs > 0:
+            return NAN
+        return m.value(self.kind, self.has_x, x, y)
+
+    def save(self, w) -> None:
+        for a, b in zip(self.bx, self.by):
+            w.f64(a)
+            w.f64(b)
+        for v in (self.head, self.count, self.nans, self.infs, self.m.k, self.row):
+            w.u64(v)
+        self.m.save(w)
+
+    def load(self, r) -> None:
+        n = self.n
+        pairs = [(r.f64(), r.f64()) for _ in range(n)]
+        self.bx, self.by = [a for a, _ in pairs], [b for _, b in pairs]
+        self.head, self.count, self.nans, self.infs, k, self.row = (r.u64() for _ in range(6))
+        self.m.load(r)
+        self.m.k = k
+        r.check(self.head < n and self.count <= n and (self.count == n or self.head == self.count),
+                "a ring position outside its buffer")
+        r.check(self.row <= _MAX_COUNTER, "a row counter out of range")
+        window = [_pair_kind(a, b) for a, b in pairs[:self.count]]
+        r.check(self.nans == window.count(1) and self.infs == window.count(2) and k == window.count(0),
+                "pair counts that don't match the window")
+        if not self.has_x:  # the counter's last values, oldest first
+            seen = [self.row - self.count + j for j in range(self.count)]
+            order = [(self.head + j) % n for j in range(self.count)] if self.count == n else range(self.count)
+            r.check(all(self.bx[i] == float(v) for i, v in zip(order, seen)), "a row counter that doesn't match "
+                    "the window")
+
+
+class TimeCo:
+    """``RollCo`` over a time window ``(t - w, t]``: incomplete pairs are
+    skipped, NaN with fewer than two pairs or while an infinity is in the
+    window. Without ``x=``, x is the time (us). Exact recompute whenever as many
+    steps have passed as the window holds pairs (as ``TimeVar``)."""
+
+    def __init__(self, params):
+        kind, w, has_x = params
+        self.kind, self.w, self.has_x = int(kind), w, has_x != 0.0
+        self.dq = deque()  # (t, x, y): complete pairs
+        self.infs = 0
+        self.since = 0
+        self.m = _CoMoments()
+
+    def step(self, y, x, t):
+        if _isnan(t):
+            return NAN
+        if not self.has_x:
+            x = t
+        dq, m = self.dq, self.m
+        edge = t - self.w
+        while dq and dq[0][0] <= edge:
+            _, ox, oy = dq.popleft()
+            if _pair_kind(ox, oy) == 0:
+                m.remove(ox, oy)
+            else:
+                self.infs -= 1
+        kind = _pair_kind(x, y)
+        if kind != 1:
+            dq.append((t, x, y))
+            if kind == 0:
+                m.add(x, y)
+            else:
+                self.infs += 1
+        self.since += 1
+        if self.since >= len(dq):
+            self.since = 0
+            m.recompute([(a, b) for _, a, b in dq if _pair_kind(a, b) == 0])
+        if self.infs > 0 or m.k < 2:
+            return NAN
+        return m.value(self.kind, self.has_x, x, y)
+
+    def save(self, w) -> None:
+        w.u64(len(self.dq))
+        for t, x, y in self.dq:
+            w.f64(t)
+            w.f64(x)
+            w.f64(y)
+        for v in (self.infs, self.since, self.m.k):
+            w.u64(v)
+        self.m.save(w)
+
+    def load(self, r) -> None:
+        dq = deque()
+        for _ in range(r.len(24)):
+            p = (r.f64(), r.f64(), r.f64())
+            r.check(not _isnan(p[0]) and _pair_kind(p[1], p[2]) != 1 and (self.has_x or p[1] == p[0]),
+                    "a window point that can't be there")
+            dq.append(p)
+        self.dq = dq
+        self.infs, self.since, k = r.u64(), r.u64(), r.u64()
+        self.m.load(r)
+        self.m.k = k
+        finite = sum(1 for _, a, b in dq if _pair_kind(a, b) == 0)
+        r.check(k == finite and self.infs == len(dq) - finite, "pair counts that don't match the window")
+        r.check(self.since < max(len(dq), 1), "a recompute counter out of range")
+
+
+class _Ring:
+    """A ring of the last n values with the NaN count: NaN until n are seen and while a NaN is inside."""
+
+    def _setup(self, n):
+        self.n = n
+        self.buf = [0.0] * n
+        self.head = 0
+        self.count = 0
+        self.nans = 0
+
+    def push(self, x) -> bool:
+        """Add ``x``; True when the window is full and NaN-free. ``head`` is then the oldest value."""
+        n = self.n
+        if self.count == n:
+            if _isnan(self.buf[self.head]):
+                self.nans -= 1
+        else:
+            self.count += 1
+        self.buf[self.head] = x
+        if _isnan(x):
+            self.nans += 1
+        self.head += 1
+        if self.head == n:
+            self.head = 0
+        return self.count == n and self.nans == 0
+
+    def save(self, w) -> None:
+        w.f64s(self.buf)
+        for v in (self.head, self.count, self.nans):
+            w.u64(v)
+
+    def load(self, r) -> None:
+        self.buf = r.f64s(self.n)
+        self.head, self.count, self.nans = r.u64(), r.u64(), r.u64()
+        _check_ring(r, self.buf, self.head, self.count, self.nans)
+
+
+class RollMeanDev(_Ring):
+    """Mean absolute deviation around the window's mean (Pine's ``ta.dev``;
+    design 0019, §3.3): two compensated passes over the ring, oldest first. O(n)."""
+
+    def __init__(self, n):
+        self._setup(int(n))
+
+    def step(self, x):
+        if not self.push(x):
+            return NAN
+        n, buf, head = self.n, self.buf, self.head
+        s = _Neumaier()
+        for i in range(n):
+            s.add(buf[(head + i) % n])
+        m = s.value() / n
+        d = _Neumaier()
+        for i in range(n):
+            d.add(abs(buf[(head + i) % n] - m))
+        return d.value() / n
+
+
+class RollWeighted(_Ring):
+    """``Σ wᵢ · x[t - n + 1 + i]``, the weights oldest first (design 0019, §3.4):
+    one pass newest first, multiply then add, from 0.0. O(n)."""
+
+    def __init__(self, params):
+        self._setup(int(params[0]))
+        self.w = list(params[1:])
+
+    def step(self, x):
+        if not self.push(x):
+            return NAN
+        n, buf, w = self.n, self.buf, self.w
+        acc = 0.0
+        j = self.head  # one past the newest
+        for i in range(n - 1, -1, -1):
+            j = j - 1 if j > 0 else n - 1
+            acc += w[i] * buf[j]
+        return acc
 
 
 # --- higher timeframes (design 0018) --------------------------------------------
@@ -1437,6 +1941,18 @@ def make_stateful(op, params):
         return RollCount(int(params[0]))
     if op == "tf":
         return Tf(params)
+    if op == "rord":
+        return RollOrder(params)
+    if op == "trord":
+        return TimeOrder(params)
+    if op == "rco":
+        return RollCo(params)
+    if op == "trco":
+        return TimeCo(params)
+    if op == "rmdev":
+        return RollMeanDev(params[0])
+    if op == "rwsum":
+        return RollWeighted(params)
     raise ValueError(f"unknown stateful op {op!r}")
 
 
@@ -2536,6 +3052,8 @@ _TAGS = {
     "cummax": 7, "cummin": 7, "expmean": 8, "expstd": 8, "ffill": 9, "barssince": 10, "rcount": 11,
     "icumsum": 20, "irsum": 21,
     "trsum": 30, "trmean": 30, "trvar": 31, "trstd": 31, "trmin": 32, "trmax": 32, "tema": 33,
+    # design 0019: provisional until its phase 2 gives Rust the same kernels (and these tags)
+    "rord": 12, "rco": 13, "rmdev": 14, "rwsum": 15, "trord": 34, "trco": 35,
     "scan": TAG_SCAN, "broker": TAG_BROKER, ACCOUNT: TAG_ACCOUNT, PORTFOLIO: TAG_PORTFOLIO, "tf": TAG_TF,
 }
 

@@ -24,8 +24,8 @@ import numpy as np
 
 from . import clock, engine_py, frames, panel, ticks
 from .diagnostics import Diagnostic, Loc, WeirError
-from .expr import (_TIME_INPUTS, _TRACES, CALENDAR_FIELDS, TIMEZONES, Expr, _as_float, _poison, _tick_mismatch,
-                   _tick_size_error, report)
+from .expr import (_TIME_INPUTS, _TRACES, CALENDAR_FIELDS, CO_KINDS, INTERPOLATIONS, RANK_METHODS, ROLLING_0019,
+                   TIMEZONES, Expr, _as_float, _poison, _tick_mismatch, _tick_size_error, report)
 from .units import ANNOTATION_TYPES, Ratio, Type, tick_text
 
 IR_VERSION = 6  # 6: panel programs (cs_* ops, `lanes 1`); 5: fixed point; other programs still use v4
@@ -86,6 +86,9 @@ ARITY = {
     "cs_account": 3,
     # a higher timeframe's accessor (design 0018): (x, t), params (kind, mode, period, origin, bar, table)
     "tf": 2,
+    # design 0019 (Python engine only until its phase 2; see `expr.ROLLING_0019`): order statistics (x [, t]),
+    # co-moments and regression (y, x [, t]; x a constant NaN without `x=`), mean deviation, weighted sums
+    "rord": 1, "trord": 2, "rco": 2, "trco": 3, "rmdev": 1, "rwsum": 1,
 }
 CS_OPS = {op for op in ARITY if op.startswith("cs_")}
 STATELESS = {"neg", "abs", "sign", "log", "exp", "sqrt", "not", "isnan", "pow", "add", "sub", "mul", "div",
@@ -101,8 +104,12 @@ _STATE = {"lag": lambda p: p[0], "rsum": lambda p: p[0] + 6, "rmean": lambda p: 
           "trsum": lambda p: 6, "trmean": lambda p: 6, "trvar": lambda p: 7, "trstd": lambda p: 7,
           "trmin": lambda p: 1, "trmax": lambda p: 1, "tema": lambda p: 4,
           # bucket bounds, accumulators (with compensation), count, flags, the completed value with its bounds
-          "tf": lambda p: 16}
-TIME_WINDOWS = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax"}
+          "tf": lambda p: 16,
+          # design 0019: a ring and the sorted window; a ring of pairs, counters, pivots and moments; a ring;
+          # a ring and the weights. Time windows: the fixed part only, like the others above.
+          "rord": lambda p: 2 * p[1] + 3, "rco": lambda p: 2 * p[1] + 13, "rmdev": lambda p: p[0] + 2,
+          "rwsum": lambda p: 2 * p[0] + 2, "trord": lambda p: 1, "trco": lambda p: 11}
+TIME_WINDOWS = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax", "trord", "trco"}
 # the portfolio broker (design 0015): a cross-lane node with per-lane outputs and one shared account; IR 9
 PORTFOLIO_OP = "portfolio"
 
@@ -191,6 +198,8 @@ class IR:
     cs_loc: Loc | None = None
     # Source location of the first timeframe accessor, if any (design 0018)
     tf_loc: Loc | None = None
+    # Source location of the first operator of design 0019, if any (Python engine only until its phase 2)
+    rolling_loc: Loc | None = None
 
     @property
     def output(self) -> int:
@@ -209,7 +218,15 @@ class IR:
         A panel strategy's account total makes it IR 8, a portfolio IR 9, and
         a broker with two exit slots (design 0016) IR 10, all with declaration
         lines; a portfolio on a tick grid is IR 11, and a program with a
-        timeframe (design 0018) IR 12 (IR 13 if it reads ``fresh``)."""
+        timeframe (design 0018) IR 12 (IR 13 if it reads ``fresh``).
+
+        A program with an operator of design 0019 (``rolling_median``,
+        ``rolling_corr``, ...) has no IR text yet: only the Python engine runs
+        it, until phase 2 of design 0019 adds them to the IR."""
+        if self.rolling_0019:
+            raise ValueError("this program uses an operator of design 0019 (rolling order statistics, co-moments, "
+                             "`rolling_meandev` or `rolling_weighted`), which has no IR text yet: only the Python "
+                             "engine runs it until phase 2 of design 0019 adds the Rust kernels and the IR")
         if self.timeframes:
             lines = [f"weir-ir {self.timeframes_version}", *self.declarations()]
         elif self.ticked_portfolio:
@@ -309,6 +326,12 @@ class IR:
         return FRESH_IR_VERSION if fresh else TIMEFRAMES_IR_VERSION
 
     @cached_property
+    def rolling_0019(self) -> bool:
+        """Whether the program uses an operator of design 0019 (rolling order statistics, co-moments and
+        regression, `rolling_meandev`, `rolling_weighted`): only the Python engine runs those until its phase 2."""
+        return any(n.op in ROLLING_0019 for n in self.walk())
+
+    @cached_property
     def two_exits(self) -> bool:
         """Whether the program has a broker with two exit slots (design 0016; IR 10)."""
         return any(n.op == "broker" and engine_py.broker_two_exits(n.params) for n in self.walk())
@@ -351,6 +374,7 @@ class _Lowerer:
         self.derived_locs: list = []
         self.cs_loc = None
         self.tf_loc = None
+        self.rolling_loc = None
 
     def intern(self, op, args, params, ty, body=None, gate=None) -> int:
         nodes = self.nodes
@@ -409,6 +433,8 @@ class _Lowerer:
                     self.cs_loc = e.loc
                 if e.op == "tf" and self.tf_loc is None:
                     self.tf_loc = e.loc
+                if e.op in ROLLING_0019 and self.rolling_loc is None:
+                    self.rolling_loc = e.loc
                 memo[id(e)] = self.intern(e.op, args, params, e.ty, gate=None if e.gate is None else memo[id(e.gate)])
         return [memo[id(r)] for r in roots]
 
@@ -422,6 +448,7 @@ class _Lowerer:
         states, step_outputs = e.scan
         k = len(states)
         sub = _Lowerer()
+        sub.rolling_loc = self.rolling_loc
         for j, s in enumerate(states):
             sub.memo[id(s)] = sub.intern("input", (), (float(j),), s.ty)
         capture_inputs = {i: sub.intern("input", (), (float(k + m),), self.nodes[i].ty)
@@ -431,6 +458,7 @@ class _Lowerer:
             sub.memo[id(c)] = (sub.intern("const", (), n.params, n.ty) if n.op == "const"
                                else capture_inputs[i])
         outputs = tuple(sub.run(list(step_outputs)))
+        self.rolling_loc = sub.rolling_loc
         body = Body(k, k + len(args), tuple(sub.nodes), outputs)
         idx = self.intern("scan", tuple(args), inits, e.ty, body, gate)
         self.slots(idx, [s.ty for s in states])
@@ -449,7 +477,7 @@ def lower(outputs, n_inputs: int) -> IR:
     roots = list(outputs) if isinstance(outputs, (list, tuple)) else [outputs]
     lw = _Lowerer(n_inputs)
     outs = lw.run(roots)
-    return IR([], lw.nodes, outs, lw.derived, lw.derived_locs, lw.cs_loc, lw.tf_loc)
+    return IR([], lw.nodes, outs, lw.derived, lw.derived_locs, lw.cs_loc, lw.tf_loc, lw.rolling_loc)
 
 
 # ---------------------------------------------------------------------------
@@ -498,7 +526,17 @@ def _resolve_return(ann):
 # ---------------------------------------------------------------------------
 def _engine(engine: str | None, ir: IR | None = None):
     """The engine module for ``engine`` (None: Rust if built, else Python). Every program runs on both
-    engines: timeframes since design 0018's phase 3, brokers with two exit slots since design 0016's phase 2."""
+    engines: timeframes since design 0018's phase 3, brokers with two exit slots since design 0016's phase 2.
+    The one exception: a program with an operator of design 0019 runs on the Python engine only, until that
+    design's phase 2 (as 0004's phase 2 and 0018's phase 1 did); ``engine="auto"`` picks Python for it."""
+    if ir is not None and ir.rolling_0019:
+        if engine == "rust":
+            raise RuntimeError(
+                "this signal uses an operator of design 0019 (rolling_median, rolling_quantile, rolling_rank, "
+                "rolling_cov, rolling_corr, rolling_regression, rolling_meandev or rolling_weighted), which only "
+                "the Python engine runs yet: the Rust kernels come with phase 2 of design 0019. "
+                'Use engine="auto" or engine="python"')
+        return None
     if engine in (None, "auto", "rust"):
         from . import engine_rust
         if engine_rust.available():
@@ -776,7 +814,15 @@ class Signal:
         """The program as both engines load it: :meth:`saved_ir` (what
         ``save`` writes, so a snapshot's fingerprint is the one
         ``Program::load`` gives the saved file in Rust), or, for a program
-        that can't be saved (calendar fields, portfolios), the engine's IR text."""
+        that can't be saved (calendar fields, portfolios), the engine's IR text.
+
+        A program with an operator of design 0019 has no IR text until that
+        design's phase 2, and only the Python engine runs it: its snapshots'
+        fingerprint is that of the saved form's lines (declarations and node
+        lines, which the fingerprint reads) under a placeholder header (which it
+        skips)."""
+        if self.ir.rolling_0019:
+            return self._saved_text("unreleased")
         try:
             return self.saved_ir()
         except WeirError:
@@ -965,13 +1011,20 @@ class Signal:
         a broker with two exit slots (design 0016) IR 10, a portfolio on a tick
         grid IR 11, and a program with a timeframe (design 0018) IR 12, with
         its calendar tables over their whole stated range (IR 13 if it reads
-        ``fresh``); every other program is IR 7."""
+        ``fresh``); every other program is IR 7.
+
+        A program with an operator of design 0019 (``rolling_median``,
+        ``rolling_corr``, ...) can't be saved until that design's phase 2 (W0504)."""
         self._check_saveable()
-        from . import __version__
         version = (self.ir.timeframes_version if self.ir.timeframes
                    else TICKED_PORTFOLIO_IR_VERSION if self.ir.ticked_portfolio
                    else TWO_EXITS_IR_VERSION if self.ir.two_exits else PORTFOLIO_IR_VERSION if self.ir.portfolio
                    else ACCOUNT_IR_VERSION if self.ir.account else SAVED_IR_VERSION)
+        return self._saved_text(version)
+
+    def _saved_text(self, version) -> str:
+        """The saved form under the header ``weir-ir <version>``."""
+        from . import __version__
         lines = [f"weir-ir {version}", f"writer weir-signals {__version__}",
                  f"signal {'_'.join(self.name.split()) or 'signal'}"]
         for i, (name, ty) in enumerate(self.inputs):
@@ -999,6 +1052,15 @@ class Signal:
 
     def _check_saveable(self) -> None:
         diags, seen = [], set()
+        if self.ir.rolling_0019:
+            diags.append(Diagnostic(
+                "W0504", f"`{self.name}` can't be saved yet: it uses an operator of design 0019", self.ir.rolling_loc,
+                "Python engine only",
+                ["rolling order statistics (`rolling_median`, `rolling_quantile`, `rolling_rank`), co-moments "
+                 "(`rolling_cov`, `rolling_corr`, `rolling_regression`), `rolling_meandev` and `rolling_weighted` "
+                 "run on the Python engine only in this release; the Rust engine and the saved form (IR text) "
+                 "come with phase 2 of design 0019",
+                 "run this signal from Python: `backtest` and `live` work as usual"]))
         for (fld, tz, src), loc in zip(self.ir.derived, self.ir.derived_locs or [None] * len(self.ir.derived)):
             # `session_open` / `session_close` read two fields (time of day and local date): name them once
             session = fld == "time_of_day" or (fld == "local_date" and loc is not None and any(
@@ -1028,13 +1090,16 @@ class Signal:
         else:
             out.append("  return " + ", ".join(f"{n}=%{i}" for n, i in zip(self.output_names, self.ir.outputs)))
         floats = self.ir.state_floats
+        windowed = sorted({_explain_name(n) for n in self.ir.walk() if n.op in ("rord", "trord", "rmdev", "rwsum")})
+        work = "O(1) amortised work per tick" if self.ir.time_windows else "O(1) work per tick"
+        if windowed:  # design 0019: a memmove of the sorted window, or a pass over the ring
+            work = f"O(1) amortised work per tick, O(n) for {', '.join(f'`{w}`' for w in windowed)}"
         if self.ir.time_windows:
             k = self.ir.time_windows
             out.append(f"live state: {floats} floats ({floats * 8} bytes), plus 2 floats per tick inside "
-                       f"{'the time window' if k == 1 else f'each of the {k} time windows'}; "
-                       "O(1) amortised work per tick")
+                       f"{'the time window' if k == 1 else f'each of the {k} time windows'}; {work}")
         else:
-            out.append(f"live state: {floats} floats ({floats * 8} bytes), O(1) work per tick")
+            out.append(f"live state: {floats} floats ({floats * 8} bytes), {work}")
         return "\n".join(out)
 
     @staticmethod
@@ -1064,6 +1129,12 @@ class Signal:
                 kind, label = KINDS[int(n.params[0])], clock_label(n.params)
                 head = f"so_far[{label}]" if n.params[1] == SO_FAR else f"tf[{label}]"
                 rhs = f"{head}.{kind}(%{n.args[0]})" if kind in VALUE_KINDS else f"{head}.{kind}"
+            elif n.op in ROLLING_0019:
+                clock = ""
+                if n.gate is not None:
+                    from .timeframes import clock_label
+                    clock = f"[{clock_label(nodes[n.gate].params)}]"
+                rhs = _explain_0019(n, num, clock)
             else:
                 args = ", ".join(f"%{a}" for a in n.args)
                 ps = ", ".join(num(p) for p in n.params)
@@ -1094,6 +1165,36 @@ class Signal:
     def __repr__(self) -> str:
         ins = ", ".join(f"{n}: {t.name}" for n, t in self.inputs)
         return f"<weir signal {self.name}({ins}) -> {self._ret_name()}, {len(self.ir.nodes)} nodes>"
+
+
+def _explain_name(n) -> str:
+    """The public name of a node of design 0019."""
+    if n.op in ("rord", "trord"):
+        return ("rolling_median", "rolling_quantile", "rolling_rank")[int(n.params[0])]
+    return {"rmdev": "rolling_meandev", "rwsum": "rolling_weighted"}.get(n.op, n.op)
+
+
+def _explain_0019(n, num, clock) -> str:
+    """``explain()``'s line for an operator of design 0019, e.g. ``rolling_quantile(%3, 20, 0.9, linear)``."""
+    p = n.params
+    if n.op in ("rord", "trord"):
+        kind = int(p[0])
+        window = num(p[1]) if n.op == "rord" else f"{num(p[1])}us, t=%{n.args[1]}"
+        name = ("rolling_median", "rolling_quantile", "rolling_rank")[kind]
+        extra = ""
+        if kind == 1:
+            extra = f", {num(p[2])}, {INTERPOLATIONS[int(p[3])]}"
+        elif kind == 2:
+            extra = f", {RANK_METHODS[int(p[4])]}" + ("" if p[5] else ", descending") + (", pct" if p[6] else "")
+        return f"{name}{clock}(%{n.args[0]}, {window}{extra})"
+    if n.op in ("rco", "trco"):
+        window = num(p[1]) if n.op == "rco" else f"{num(p[1])}us, t=%{n.args[2]}"
+        x = f"%{n.args[1]}" if p[2] else "row" if n.op == "rco" else "time"
+        return f"rolling_{CO_KINDS[int(p[0])]}{clock}(y=%{n.args[0]}, x={x}, {window})"
+    if n.op == "rmdev":
+        return f"rolling_meandev{clock}(%{n.args[0]}, {num(p[0])})"
+    weights = ", ".join(num(w) for w in p[1:]) if len(p) <= 9 else f"{len(p) - 1} weights"
+    return f"rolling_weighted{clock}(%{n.args[0]}, [{weights}])"
 
 
 def _unit_token(ty: Type) -> str:

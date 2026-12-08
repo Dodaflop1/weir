@@ -142,7 +142,10 @@ future returns only when *evaluating* the signal, outside the signal itself.""",
 `x.mean()`, `x.std()`, `x.max()` etc. summarise the entire history, including
 the future. Normalising by a full-sample mean is one of the most common hidden
 lookahead bugs in pandas research code. Use a causal statistic instead:
-`rolling_mean(x, n)` (last n ticks) or `expanding_mean(x)` (everything so far).""",
+`rolling_mean(x, n)` (last n ticks) or `expanding_mean(x)` (everything so far).
+`x.median()`, `x.rank()` and `x.quantile(q)` have causal versions too:
+`rolling_median(x, n)`, `rolling_rank(x, n)` (`pct=True` for a percentile rank)
+and `rolling_quantile(x, n, q)`.""",
     "W0103": """Lookahead bias: back-filling missing data.
 
 Back-fill copies the *next* valid value backwards in time. Use `ffill(x)`
@@ -303,8 +306,15 @@ so the operator would read the wrong bar. Use the completed accessor,
 Windows and lags must be constants known at compile time: a whole number of
 ticks, or for a time window a duration such as "5min", "30s", "250ms" or
 `minutes(5)` (at least one microsecond). A count window's live state then has a
-fixed size; a time window's holds the ticks inside it. `rolling_count` takes a
-whole number of ticks only.""",
+fixed size; a time window's holds the ticks inside it. `rolling_count`,
+`rolling_meandev` and `rolling_weighted` take a whole number of ticks only.
+
+Also raised for the other constant arguments of the rolling operators (design
+0019): a `q` of `rolling_quantile` outside 0 to 1 or given as a series, an
+unknown `interpolation=` or rank `method=` (`"first"` and `"dense"` aren't
+supported), an `ascending=` or `pct=` that isn't True or False, a covariance,
+correlation or regression window of fewer than 2 ticks, and weights of
+`rolling_weighted` that aren't a non-empty list of finite numbers.""",
     "W0302": """Boolean used as a number, or number used as a condition.
 
 Comparisons produce boolean series. Use `where(cond, a, b)` to choose between
@@ -378,6 +388,19 @@ writes the calendar over its whole stated range, compressed into runs of
 evenly spaced buckets, the Rust engine runs the program, and `engine="auto"`
 picks Rust for it. A row outside the calendar's range is an error in both
 engines (a `ValueError` in a backtest, a rejected update live)."""
+
+EXPLANATIONS["W0504"] = """A signal with an operator of design 0019 can't be saved yet.
+
+`rolling_median`, `rolling_quantile`, `rolling_rank`, `rolling_cov`,
+`rolling_corr`, `rolling_regression`, `rolling_meandev` and `rolling_weighted`
+are new in this release, and only the Python engine runs them: phase 1 of
+design 0019 builds them in the Python reference engine, and phase 2 adds the
+Rust kernels and their IR. Until then `save()` refuses such a signal (there is
+no IR text for Rust's `Program::load` to read), `engine="auto"` runs it on the
+Python engine, and `engine="rust"` raises.
+
+Run the signal from Python: `backtest`, `live` and live snapshots work as for
+any other signal."""
 
 EXPLANATIONS["W0502"] = """No longer raised: cross-sectional (panel) signals save like any other.
 

@@ -231,13 +231,14 @@ class Expr:
         return _full_sample(self, "min", "rolling_min(x, n)` or `cummin(x)")
 
     def median(self):
-        return _full_sample(self, "median", "rolling_mean(x, n)")
+        return _full_sample(self, "median", "rolling_median(x, n)")
 
-    def rank(self):
-        return _full_sample(self, "rank", "a rolling statistic")
+    def rank(self, *args, **kwargs):
+        return _full_sample(self, "rank", "rolling_rank(x, n)` (`pct=True` for a percentile rank)")
 
-    def quantile(self, q=0.5):
-        return _full_sample(self, "quantile", "a rolling statistic")
+    def quantile(self, q=0.5, *args, **kwargs):
+        return _full_sample(self, "quantile", f"rolling_quantile(x, n, {q!r})" if _is_number(q)
+                            else "rolling_quantile(x, n, q)")
 
     def count(self):
         return _full_sample(self, "count", "rolling_count(~isnan(x), n)` or a causal `among=` filter")
@@ -286,6 +287,24 @@ class Rolling:
     def max(self):
         return self._go("rmax")
 
+    # design 0019: order statistics and co-moments, pandas-style
+    def median(self):
+        return _order("rolling_median", ORDER_MEDIAN, self.x, self.window, caller_loc() or self.loc, self.t)
+
+    def quantile(self, q, interpolation="linear"):
+        return _order("rolling_quantile", ORDER_QUANTILE, self.x, self.window, caller_loc() or self.loc, self.t,
+                      q=q, interpolation=interpolation)
+
+    def rank(self, method="average", ascending=True, pct=False):
+        return _order("rolling_rank", ORDER_RANK, self.x, self.window, caller_loc() or self.loc, self.t,
+                      method=method, ascending=ascending, pct=pct)
+
+    def cov(self, other):
+        return _co("rolling_cov", CO_COV, other, self.x, self.window, caller_loc() or self.loc, self.t)
+
+    def corr(self, other):
+        return _co("rolling_corr", CO_CORR, other, self.x, self.window, caller_loc() or self.loc, self.t)
+
 
 class _Ewm:
     def __init__(self, x, span, halflife, times, loc):
@@ -306,8 +325,10 @@ _ON: list = []
 # Ops that keep state from row to row: on a timeframe they step only where it ticks.
 STATEFUL = {"lag", "rsum", "rmean", "rvar", "rstd", "rmin", "rmax", "ema", "cumsum", "cummax", "cummin",
             "expmean", "expstd", "ffill", "barssince", "rcount", "icumsum", "irsum",
-            "trsum", "trmean", "trvar", "trstd", "trmin", "trmax", "tema", "scan"}
-_TIMED = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax", "tema"}  # args (x, timestamp)
+            "trsum", "trmean", "trvar", "trstd", "trmin", "trmax", "tema", "scan",
+            "rord", "trord", "rco", "trco", "rmdev", "rwsum"}
+# Time windows: the timestamp is the last arg ((x, t), or (y, x, t) for `trco`).
+_TIMED = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax", "tema", "trord", "trco"}
 # Ops that always run on the base rows, whatever clocks their inputs read.
 _BASE_ONLY = {"input", "cal", "broker", "portfolio", "cs_account", "cs_rank", "cs_mean", "cs_demean", "cs_zscore",
               "cs_count", "cs_top", "cs_bottom", "cs_sum"}
@@ -316,7 +337,19 @@ _PUBLIC = {"lag": "lag", "rsum": "rolling_sum", "rmean": "rolling_mean", "rvar":
            "cummin": "cummin", "expmean": "expanding_mean", "expstd": "expanding_std", "ffill": "ffill",
            "barssince": "bars_since", "rcount": "rolling_count", "icumsum": "cumsum", "irsum": "rolling_sum",
            "trsum": "rolling_sum", "trmean": "rolling_mean", "trvar": "rolling_var", "trstd": "rolling_std",
-           "trmin": "rolling_min", "trmax": "rolling_max", "tema": "ema", "scan": "scan"}
+           "trmin": "rolling_min", "trmax": "rolling_max", "tema": "ema", "scan": "scan",
+           "rord": "rolling_quantile", "trord": "rolling_quantile", "rco": "rolling_regression",
+           "trco": "rolling_regression", "rmdev": "rolling_meandev", "rwsum": "rolling_weighted"}
+
+
+def _public_name(e) -> str:
+    """The public function that built stateful node ``e``, for messages."""
+    if e.op in ("rord", "trord"):
+        return ("rolling_median", "rolling_quantile", "rolling_rank")[int(e.params[0])]
+    if e.op in ("rco", "trco"):
+        kind = int(e.params[0])
+        return "rolling_cov" if kind == 0 else "rolling_corr" if kind == 1 else "rolling_regression"
+    return _PUBLIC.get(e.op, e.op)
 
 
 def _clock_names(clocks) -> str:
@@ -347,12 +380,12 @@ def _infer_clock(e: Expr) -> None:
     if op == "slot":
         e.clocks = args[0].clocks
         return
-    read = args[:1] if op in _TIMED else args  # a time window's timestamps follow its clock
+    read = args[:-1] if op in _TIMED else args  # a time window's timestamps follow its clock
     union = frozenset().union(*(a.clocks for a in read))
     if op in STATEFUL and e.in_step and _ON and _ON[-1] is not None:
         # a scan's step runs when the scan steps: an op in it can't step on a clock of its own
         _report_once(Diagnostic(
-            "W0211", f"`{_PUBLIC.get(op, op)}(..., on=...)` inside a `scan` step", e.loc, "on= inside the step",
+            "W0211", f"`{_public_name(e)}(..., on=...)` inside a `scan` step", e.loc, "on= inside the step",
             ["the step runs once each time the scan steps, and every op in it steps with it: `on=` can't give "
              "one of them another clock",
              "give the scan itself the clock, `scan(init, step, on=day)`, or compute the op outside the step"]))
@@ -362,7 +395,7 @@ def _infer_clock(e: Expr) -> None:
         e.clocks = union
         return
     on = _ON[-1] if _ON else None
-    name = _PUBLIC.get(op, op)
+    name = _public_name(e)
     if on is None:
         if len(union) > 1:
             frames = sorted((c for c in union if c != BAR), key=lambda c: c.label)
@@ -389,7 +422,7 @@ def _infer_clock(e: Expr) -> None:
              "use the completed accessor instead, e.g. `day.last(close)` rather than `day.so_far.last(close)`"]))
     e.gate = step.node("closed", loc=e.loc)
     if op in _TIMED:
-        e.args = (args[0], step.node("start", loc=e.loc))  # windows on a timeframe span its bars' labels
+        e.args = (*args[:-1], step.node("start", loc=e.loc))  # windows on a timeframe span its bars' labels
     e.clocks = frozenset((step,))
     e.dev = False
 
@@ -1360,6 +1393,310 @@ def rolling_vwap(price, volume, n, t=None) -> Expr:
     loc = caller_loc()
     return _binary("div", _rolling("rsum", _binary("mul", price, volume, loc), n, loc, t),
                    _rolling("rsum", volume, n, loc, t), loc)
+
+
+# ---------------------------------------------------------------------------
+# Rolling order statistics, co-moments and filters (design 0019)
+# ---------------------------------------------------------------------------
+# `rord` / `trord` params: kind, n (or the window in us), q, interpolation, rank
+# method, ascending, pct. `rco` / `trco`: kind, n (or w), has_x; args (y, x)
+# (x a constant NaN without `x=`), then the timestamp for `trco`. `rmdev`: n.
+# `rwsum`: n, then the n weights, oldest first.
+ORDER_MEDIAN, ORDER_QUANTILE, ORDER_RANK = 0, 1, 2
+INTERPOLATIONS = ("linear", "lower", "higher", "nearest", "midpoint", "nearest_rank")
+_SELECTING = {"lower", "higher", "nearest", "nearest_rank"}  # pick a window value: a ticked price keeps its tick
+RANK_METHODS = ("average", "min", "max")
+CO_COV, CO_CORR, CO_SLOPE, CO_INTERCEPT, CO_FITTED, CO_RESIDUAL, CO_R2 = range(7)
+CO_KINDS = ("cov", "corr", "slope", "intercept", "fitted", "residual", "r2")
+# The ops of design 0019: only the Python engine runs them until its phase 2 (the Rust kernels and the IR).
+ROLLING_0019 = frozenset({"rord", "trord", "rco", "trco", "rmdev", "rwsum"})
+
+
+def _numeric_input(x, fname, loc) -> Expr | None:
+    """``x`` as a numeric series, else None after reporting why (a bool is W0302)."""
+    x = _need_series(x, fname, loc)
+    if x is not None and x.ty.is_bool:
+        report(Diagnostic("W0302", f"`{fname}` needs a numeric series, found a condition (bool)", loc, "bool",
+                          ["use `where(cond, 1.0, 0.0)` to turn a condition into numbers"]))
+        return None
+    return x
+
+
+def _window_of(n, fname, loc, t, minimum: int):
+    """A count window ``("n", n)`` or a time window ``("w", us, timestamp)``, else None after reporting why."""
+    if _is_duration(n):
+        w = _duration_us(n, fname, loc)
+        ts = _time_input(t, fname, loc)
+        return None if w is None or ts is None else ("w", w, ts)
+    if t is not None:
+        report(Diagnostic("W0207", f"`t=` only applies to time windows, but this `{fname}` counts ticks", loc,
+                          "`t=` given", [f"write a duration for a time window, e.g. `{fname}(x, \"5min\", ...)`, "
+                                         "or drop `t=`"]))
+        return None
+    n = _window(n, fname, loc, minimum=minimum)
+    return None if n is None else ("n", n)
+
+
+def _choice(value, options, fname, what, loc) -> int | None:
+    """The index of ``value`` in ``options``, else None after a W0301 that lists them."""
+    if isinstance(value, str) and value in options:
+        return options.index(value)
+    listed = ", ".join(f'"{o}"' for o in options)
+    hints = [f"one of {listed}"]
+    if what == "method" and value in ("first", "dense"):
+        hints.append(f'`method="{value}"` is not supported: "first" depends on arrival order within ties, and '
+                     '"dense" on a count of distinct values (design 0019, D4)')
+    report(Diagnostic("W0301", f"unknown `{what}=` of `{fname}`: `{value!r}`", loc, f"{what}={value!r}", hints))
+    return None
+
+
+def _flag(value, fname, what, loc) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    report(Diagnostic("W0301", f"`{what}=` of `{fname}` must be True or False, found `{value!r}`", loc, f"{what}=", []))
+    return None
+
+
+def _quantile_q(q, fname, loc) -> float | None:
+    if isinstance(q, Expr):
+        report(Diagnostic("W0301", f"`q` of `{fname}` must be a constant, not a series", loc, "series q",
+                          ["the quantile is fixed at compile time; for several quantiles, write one "
+                           "`rolling_quantile` each"]))
+        return None
+    if not _is_number(q) or not 0.0 <= float(q) <= 1.0:
+        report(Diagnostic("W0301", f"`q` of `{fname}` must be a number from 0 to 1, found `{q!r}`", loc, f"q = {q!r}",
+                          ["e.g. `rolling_quantile(x, 50, 0.9)` for the 90th percentile"]))
+        return None
+    return float(q)
+
+
+def _order(fname, kind, x, n, loc, t=None, q=0.5, interpolation="linear", method="average", ascending=True,
+           pct=False) -> Expr:
+    """An order statistic of the window (design 0019, §3.1): one `rord` / `trord` node."""
+    x = _numeric_input(x, fname, loc)
+    win = _window_of(n, fname, loc, t, minimum=1)
+    interp = meth = 0
+    asc, pc = True, False
+    ok = x is not None and win is not None
+    if kind == ORDER_QUANTILE:
+        q = _quantile_q(q, fname, loc)
+        interp = _choice(interpolation, INTERPOLATIONS, fname, "interpolation", loc)
+        ok = ok and q is not None and interp is not None
+    elif kind == ORDER_RANK:
+        meth = _choice(method, RANK_METHODS, fname, "method", loc)
+        asc = _flag(ascending, fname, "ascending", loc)
+        pc = _flag(pct, fname, "pct", loc)
+        ok = ok and meth is not None and asc is not None and pc is not None
+    if not ok:
+        return _poison(loc)
+    if kind == ORDER_RANK:
+        ty = Ratio  # ranks compare only: a ticked price's tick counts rank like its prices
+    elif kind == ORDER_QUANTILE and INTERPOLATIONS[interp] in _SELECTING:
+        ty = x.ty  # selects a window value: keeps the tick, as `rolling_max` does (D3)
+    else:
+        x = _as_float(x, loc)  # a median or an interpolated quantile: a plain `Price`, whatever `n` (D3)
+        ty = x.ty
+    rest = (float(q) if kind == ORDER_QUANTILE else 0.0, float(interp), float(meth), 1.0 if asc else 0.0,
+            1.0 if pc else 0.0)
+    if win[0] == "w":
+        return Expr("trord", (x, win[2]), (float(kind), win[1]) + rest, ty, loc)
+    return Expr("rord", (x,), (float(kind), float(win[1])) + rest, ty, loc)
+
+
+@_takes_on
+def rolling_median(x, n, t=None) -> Expr:
+    """Median of the last ``n`` ticks, or of a time window, as pandas' ``rolling(n).median()``.
+
+    The same window rules as ``rolling_mean``: a count window is NaN until ``n``
+    ticks have been seen and while a NaN is inside it; a time window ``(t - w, t]``
+    skips NaNs and is NaN only when empty. Infinities are values. An even count
+    is the mean of the two middle values. A ticked price becomes a plain ``Price``
+    (for a median on the grid, ``rolling_quantile(x, n, 0.5, interpolation="lower")``)."""
+    return _order("rolling_median", ORDER_MEDIAN, x, n, caller_loc(), t)
+
+
+@_takes_on
+def rolling_quantile(x, n, q, interpolation="linear", t=None) -> Expr:
+    """The ``q`` quantile (0 to 1) of the last ``n`` ticks, or of a time window.
+
+    ``interpolation`` is pandas': ``"linear"`` (the default, numpy's), ``"lower"``,
+    ``"higher"``, ``"nearest"``, ``"midpoint"``, plus ``"nearest_rank"``
+    (Hyndman–Fan type 1, Pine's ``ta.percentile_nearest_rank``: the value at
+    sorted index ``ceil(q·k) - 1``, reading ``q`` as the decimal written). The
+    modes that select a window value keep a ticked price's tick; ``"linear"`` and
+    ``"midpoint"`` give a plain ``Price``. Window rules as ``rolling_median``."""
+    return _order("rolling_quantile", ORDER_QUANTILE, x, n, caller_loc(), t, q=q, interpolation=interpolation)
+
+
+@_takes_on
+def rolling_rank(x, n, method="average", ascending=True, pct=False, t=None) -> Expr:
+    """Rank of the current value among the last ``n`` ticks' values, itself
+    included, as pandas' ``rolling(n).rank()``: 1 is the smallest; ties take the
+    average rank (``method="min"`` / ``"max"`` for the lowest / highest);
+    ``pct=True`` divides by the number of values. A ratio. NaN when the current
+    value is NaN; otherwise the window rules of ``rolling_median``."""
+    return _order("rolling_rank", ORDER_RANK, x, n, caller_loc(), t, method=method, ascending=ascending, pct=pct)
+
+
+def _co_units(kind, y, x, timed) -> Type:
+    if kind == CO_COV:
+        return x.ty * y.ty
+    if kind in (CO_CORR, CO_R2):
+        return Ratio
+    if kind == CO_SLOPE:
+        return y.ty / (x.ty if x is not None else Duration if timed else Ratio)
+    return y.ty
+
+
+def _co_nodes(fname, kinds, y, x, n, loc, t) -> tuple | None:
+    """One `rco` / `trco` node per kind in ``kinds`` over (y, x) (design 0019, §3.2), or None after reporting."""
+    y = _numeric_input(y, fname, loc)
+    has_x = x is not None
+    if has_x:
+        x = _numeric_input(x, fname, loc)
+    win = _window_of(n, fname, loc, t, minimum=2)
+    if y is None or (has_x and x is None) or win is None:
+        return None
+    y = _as_float(y, loc)
+    x = _as_float(x, loc) if has_x else None
+    slot = x if has_x else Expr("const", (), (float("nan"),), Ratio, loc)  # no `x=`: the kernel counts rows
+    timed = win[0] == "w"
+    out = []
+    for kind in kinds:
+        ty = _co_units(kind, y, x, timed)
+        if timed:
+            out.append(Expr("trco", (y, slot, win[2]), (float(kind), win[1], 1.0 if has_x else 0.0), ty, loc))
+        else:
+            out.append(Expr("rco", (y, slot), (float(kind), float(win[1]), 1.0 if has_x else 0.0), ty, loc))
+    return tuple(out)
+
+
+def _co(fname, kind, y, x, n, loc, t=None) -> Expr:
+    nodes = _co_nodes(fname, (kind,), y, x, n, loc, t)
+    return _poison(loc) if nodes is None else nodes[0]
+
+
+@_takes_on
+def rolling_cov(x, y, n, t=None) -> Expr:
+    """Sample covariance (ddof=1) of ``x`` and ``y`` over the last ``n`` ticks,
+    or a time window, in unit ``x·y``. A tick where either is NaN is a missing
+    pair: a count window is NaN while one is inside it (pandas' complete pairs
+    with ``min_periods=n``); a time window skips it and needs two pairs. NaN
+    while an infinity is in the window. Computed by Welford updates on shifted
+    values with an exact recompute every ``n`` ticks, so prices far from zero
+    keep their precision."""
+    return _co("rolling_cov", CO_COV, y, x, n, caller_loc(), t)
+
+
+@_takes_on
+def rolling_corr(x, y, n, t=None) -> Expr:
+    """Pearson correlation of ``x`` and ``y`` over the last ``n`` ticks, or a
+    time window: a ratio in [-1, 1]. NaN when either series is constant in the
+    window (undefined, as pandas). Window rules as ``rolling_cov``."""
+    return _co("rolling_corr", CO_CORR, y, x, n, caller_loc(), t)
+
+
+class Regression(tuple):
+    """The ordinary least-squares fit of ``rolling_regression``: ``.slope``,
+    ``.intercept``, ``.fitted``, ``.residual`` and ``.r2``, each a series. It
+    unpacks in that order: ``slope, intercept, fitted, residual, r2 = reg``."""
+
+    __slots__ = ()
+    _fields = ("slope", "intercept", "fitted", "residual", "r2")
+
+    def __new__(cls, parts):
+        return tuple.__new__(cls, parts)
+
+    slope = property(lambda self: self[0], doc="y per unit of x (per bar without `x=`, per Duration on a time window)")
+    intercept = property(lambda self: self[1], doc="the line's value at x = 0 (the current bar without `x=`)")
+    fitted = property(lambda self: self[2], doc="the line's value at the current x")
+    residual = property(lambda self: self[3], doc="y - fitted")
+    r2 = property(lambda self: self[4], doc="the coefficient of determination, a ratio in [0, 1]")
+
+    def __repr__(self) -> str:
+        return "<weir Regression: slope, intercept, fitted, residual, r2>"
+
+
+def rolling_regression(y, n, x=None, t=None, on=None) -> Regression:
+    """Ordinary least squares of ``y`` over the last ``n`` ticks, or a time window.
+
+    With ``x=``, ``y`` on ``x``: the intercept is at ``x = 0``, ``fitted`` at the
+    current ``x``. Without it, ``x`` is the bar offset (0 now, -1 the bar before),
+    so ``intercept == fitted`` is Pine's ``ta.linreg(y, n, 0)`` and ``slope`` is
+    per bar; on a time window ``x`` is the time, and ``slope`` is ``y`` per
+    ``Duration``. Returns a :class:`Regression` (``.slope``, ``.intercept``,
+    ``.fitted``, ``.residual``, ``.r2``). ``slope`` is NaN when ``x`` is constant in
+    the window, ``r2`` when either is. Window rules as ``rolling_cov``."""
+    loc = caller_loc()
+    clock = None if on is None else _on_clock(on, loc)
+    nodes = None
+    if on is None or clock is not None:
+        if clock is not None:
+            _ON.append(clock)
+        try:
+            nodes = _co_nodes("rolling_regression", (CO_SLOPE, CO_INTERCEPT, CO_FITTED, CO_RESIDUAL, CO_R2),
+                              y, x, n, loc, t)
+        finally:
+            if clock is not None:
+                _ON.pop()
+    return Regression(nodes if nodes is not None else tuple(_poison(loc) for _ in range(5)))
+
+
+def _counts_ticks(n, fname, loc) -> bool:
+    """False (after a W0301) when ``n`` is a duration: the op counts ticks only."""
+    if _is_duration(n):
+        report(Diagnostic("W0301", f"`{fname}` window counts ticks; time windows are not supported", loc,
+                          f"window = {n!r}", [f"give a whole number of ticks, e.g. `{fname}(x, 20)`"]))
+        return False
+    return True
+
+
+@_takes_on
+def rolling_meandev(x, n) -> Expr:
+    """Mean absolute deviation around the window's mean, ``Σ|xᵢ - m| / n`` over
+    the last ``n`` ticks (Pine's ``ta.dev``, used by CCI). Same unit as ``x`` (a
+    plain ``Price`` for a ticked one). NaN until ``n`` ticks have been seen and
+    while a NaN is inside the window. O(n) per tick: two compensated passes."""
+    loc = caller_loc()
+    if not _counts_ticks(n, "rolling_meandev", loc):
+        return _poison(loc)
+    x = _numeric_input(x, "rolling_meandev", loc)
+    n = _window(n, "rolling_meandev", loc)
+    if x is None or n is None:
+        return _poison(loc)
+    x = _as_float(x, loc)
+    return Expr("rmdev", (x,), (float(n),), x.ty, loc)
+
+
+@_takes_on
+def rolling_weighted(x, weights) -> Expr:
+    """A fixed-weight moving sum, ``Σ wᵢ · x[t - n + 1 + i]`` with ``n = len(weights)``
+    and the weights oldest first: the filter behind WMA, SWMA, ALMA and
+    triangular averages. Summed newest first, as Pine's reference loops. The
+    weights aren't normalised: weights that sum to 1 give an average, others a
+    weighted sum, in the unit of ``x`` either way (a plain ``Price`` for a ticked
+    one). NaN until ``n`` ticks have been seen and while a NaN is inside the window."""
+    loc = caller_loc()
+    if not _counts_ticks(weights, "rolling_weighted", loc):
+        return _poison(loc)
+    x = _numeric_input(x, "rolling_weighted", loc)
+    ws = None
+    if isinstance(weights, Expr) or isinstance(weights, (str, bytes)) or not hasattr(weights, "__len__"):
+        report(Diagnostic("W0301", "`rolling_weighted` weights must be a list of constant numbers", loc,
+                          f"weights = {weights!r}" if not isinstance(weights, Expr) else "a series",
+                          ["e.g. `rolling_weighted(x, [1/6, 2/6, 3/6])`, oldest first"]))
+    else:
+        ws = list(weights)
+        bad = next((w for w in ws if not _is_number(w) or not math.isfinite(float(w))), None)
+        if not ws or bad is not None:
+            what = "no weights" if not ws else f"`{bad!r}`"
+            report(Diagnostic("W0301", f"`rolling_weighted` needs at least one finite number as weights, found {what}",
+                              loc, "weights", ["e.g. `rolling_weighted(x, [1/6, 2/6, 3/6])`, oldest first"]))
+            ws = None
+    if x is None or ws is None:
+        return _poison(loc)
+    x = _as_float(x, loc)
+    return Expr("rwsum", (x,), (float(len(ws)), *(float(w) for w in ws)), x.ty, loc)
 
 
 # ---------------------------------------------------------------------------

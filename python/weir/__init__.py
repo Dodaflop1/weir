@@ -25,6 +25,8 @@ from .expr import (Expr, as_float, bars_since, bfill, clip, cummax, cummin, cums
                    expanding_std, ffill, fillna, isnan, lag, lead, log, log_return, maximum, minimum, pct_change,
                    retick, rolling_count, rolling_max, rolling_mean, rolling_min, rolling_std, rolling_sum, rolling_var,
                    rolling_vwap, scan, sign, sqrt, vwap, where, zscore)
+from .expr import (Regression, rolling_corr, rolling_cov, rolling_meandev, rolling_median, rolling_quantile,
+                   rolling_rank, rolling_regression, rolling_weighted)
 from .expr import (cs_bottom, cs_count, cs_demean, cs_mean, cs_rank, cs_sum, cs_top, cs_zscore, has_next, is_last_bar,
                    will_delist)
 from .expr import (day_of_month, days, hour, hours, local_date, microseconds, milliseconds, minute, minute_of_day,
@@ -55,6 +57,8 @@ __all__ = [
     "lag", "lead", "diff", "pct_change", "log_return",
     "rolling_sum", "rolling_mean", "rolling_var", "rolling_std", "rolling_min", "rolling_max", "zscore",
     "rolling_count", "bars_since",
+    "rolling_median", "rolling_quantile", "rolling_rank", "rolling_cov", "rolling_corr", "rolling_regression",
+    "Regression", "rolling_meandev", "rolling_weighted",
     "ema", "cumsum", "cummax", "cummin", "expanding_mean", "expanding_std", "ffill", "bfill", "fillna", "isnan",
     "where", "minimum", "maximum", "clip", "log", "exp", "sqrt", "sign", "vwap", "rolling_vwap", "scan",
     "Time", "Duration", "microseconds", "milliseconds", "seconds", "minutes", "hours", "days",
