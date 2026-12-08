@@ -1,6 +1,6 @@
 # Design: event inputs, joined as of the time they became known (LUC-84)
 
-Status: **proposed**. Nothing here is built. The owner approves or changes D1–D14 before any phase starts. A throwaway prototype (§10, not committed) checked the visibility rule against a pandas oracle, ran the causality test against three planted leaks, and measured the leak on real Binance funding rates and on synthetic earnings. Warning codes and the IR version follow the wave 1 coordinator's allocation for designs 0019 to 0023 (compile errors W0220–W0225, runtime warnings W0917–W0919, IR 17); they stay provisional until each phase merges, as 0018's did. Revised after review: late events, the live timing contract, the codes and the funding charge (§8).
+Status: **Approved** by the owner (8 December 2026), with every decision as recommended. Nothing here is built yet. A throwaway prototype (§10, not committed) checked the visibility rule against a pandas oracle, ran the causality test against three planted leaks, and measured the leak on real Binance funding rates and on synthetic earnings. Warning codes and the IR version follow the wave 1 coordinator's allocation for designs 0019 to 0023 (compile errors W0220–W0225, runtime warnings W0917–W0919, IR 17); they stay provisional until each phase merges, as 0018's did. Revised after review: late events, the live timing contract, the codes and the funding charge (§8).
 
 ## 1. Problem
 
