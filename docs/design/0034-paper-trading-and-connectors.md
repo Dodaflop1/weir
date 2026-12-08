@@ -1,0 +1,335 @@
+# Design: paper trading and a broker connector interface (`weir run`)
+
+Status: **proposed** in LUC-97 (8 December 2026). Docs only: nothing is built until the owner approves or changes D1–D17. It builds on the live paper mirror of the order layer ([0014](0014-order-layer.md) D2) and of the portfolio broker ([0015](0015-portfolio-broker.md) D13, §13), the Assembler ([0004](0004-cross-sectional.md) D6, §11) and snapshots ([0006](0006-rust-api.md) D7, §10, §11). Its paper fills are whatever the broker model fills, so they include the approved capacity model ([0021](0021-capacity.md)) and margin model ([0022](0022-margin.md)) once those are built. Its fill record is the one the fill-reconciliation design reads ([0031](https://github.com/Dodaflop1/weir/pull/125), LUC-92, proposed, not on `main` yet). **It needs no engine change:** no new op, no IR version, no kernel state, no snapshot format change (D17). Warning codes **W0947–W0949** are this design's.
+
+## 1. Problem
+
+A live strategy in Weir is an object with an `update` method. Each bar it returns the orders to have working (`intents`) and the fills the backtest makes (`expected_fills`), and `backtest(live.log)` reproduces both bit for bit. Nothing calls `update`, and nothing sends an intent anywhere. Every user writes the loop around it:
+
+- **Bars in.** Fetch or receive bars, decide when a bar is final, decide what to do with a late or missing one, and feed them in order.
+- **Orders out.** Turn intents into the venue's orders, without sending one twice after a retry or a restart.
+- **State.** Keep the strategy's state, the bars it saw and the orders it sent across restarts, so that tomorrow's process continues today's.
+
+That loop is where live trading goes wrong: an order sent twice, a bar used before it closed, a restart that forgot a pending order, a key in a log. Weir's guarantees stop at the edge of `update`, so today none of them covers the loop.
+
+The closest thing in the repository is the bull-flag shadow run ([case-studies/bull-flag/](../../case-studies/bull-flag/), `shadow.py` and `shadow_daily.sh`). It feeds each session's bars through `strategy.live(universe=...)`, requires `backtest(live.log)` to equal the live run bit for bit (exit code 2 if not), and keeps an append-only ledger with a commit record, revisions, a lock and the rules' fingerprint. It is 1,279 lines written for one study, it runs once a day after the close, it has no restart inside a session and it sends nothing. Each of its parts is something every user needs.
+
+**Goal:**
+
+1. **Paper trading:** `weir run strategy.py --paper`. One runner that feeds live or replayed bars to a strategy or portfolio, fills its intents with the backtest's own broker model, and keeps a ledger. No broker account, no keys.
+2. **A connector interface:** a small, broker-neutral contract (bars in, orders out, fills back) that a real broker plugs into, with one reference connector.
+
+And every guarantee kept: a run replays bit for bit as a backtest; the tick path's no-allocation and no-panic promise is untouched (the runner is around the engine, not in it); real fills never reach the model (0031 D1).
+
+## 2. Decisions to approve
+
+The recommended option is first.
+
+| # | Question | Recommendation | Alternative, and why not |
+|---|---|---|---|
+| D1 | What fills a paper order? | **The model's own expected fills. The paper broker is the mirror, not a second simulator.** The broker is already a node of the program (0014 D3), so a paper run's fills are `step.expected_fills`, its positions the model's, its equity the model's. The paper broker only writes them down, as executions in 0031's record with `book="paper"`. Whatever the model fills (next open, brackets, 0021's caps and impact, 0022's liquidations and funding) is what paper fills, with no code written twice. | **A separate paper matcher** on quotes or ticks: a second fill model, so paper and backtest would differ by construction, which is the gap Weir exists to close. A matcher that is independent on purpose belongs in the tests (D16), where differing from the model is the point. |
+| D2 | The loop | **One single-threaded loop for replayed, paper and real runs, with a fixed order per closed bar (§3.1):** write the bar to the journal, `update`, check the limits, write the step, send orders, write the snapshot. Replay, paper and real differ only in the bar source and the broker plugged in. The runner is a library (`weir.run.Runner`) and `weir run` is a thin command over it. | (a) **A callback framework** (`on_bar`, `on_fill` written by the user): the user's code is back inside the loop, and the order of effects is theirs again. (b) **Threads or asyncio in the core:** the order of effects would depend on scheduling. A connector may use threads inside itself; it hands events to the loop through one queue (D5). |
+| D3 | What a run guarantees | **`strategy.backtest(bars journal)` reproduces every step of the run bit for bit:** every output column, intent, order id, expected fill, trade and equity value, across restarts. `weir replay RUN` checks it, and `weir run` checks it itself at the end of every session and on a clean exit (exit code 2 if it fails, as the shadow run: a difference is a Weir bug, and nothing more is written). The limits' decisions replay too (D11). A second, weaker check, `weir replay RUN --against DATA`, compares the journal with data fetched again later and **reports** the bars that differ, were missing or were revised: that is a data finding, not a failure. | Trust the construction without checking each session: the argument is 0014's, but the check costs one backtest of the day's journal, and the shadow run already makes it every session. A guarantee that is checked where it is used is worth more than one that is argued. |
+| D4 | What a run keeps | **A run directory, append-only, local** (§3.2): the manifest (the program's fingerprint, Weir's version and engine, the configuration without secrets), the bars journal, the Assembler's closes and late ticks, the steps (intents and expected fills), the trade ledger, the execution record in 0031's format, the events (starts, halts, missing bars) and the snapshot. One writer at a time (the shadow run's OS lock). A run is tied to its program: another fingerprint is refused (exit 5), as the shadow run's pinned fingerprint and 0006's `WrongProgram` do. Weir gives the directory a `.gitignore` containing `*` (0031 D11). | (a) **A database:** a dependency, and nothing a person can read or repair by hand. (b) **Push to a data branch, as the shadow ledger:** right for a public pre-registered study, wrong as a default for something that will hold an account's fills. A user can still commit a paper run's ledger themselves. |
+| D5 | The connector contract | **Two small roles, a `BarSource` and a `Broker`, each a Python protocol (§4.2).** A bar source yields **closed** bars, labelled by their start in UTC µs (0003), and serves history for warm-up and backfill. A broker takes `submit(order)`, `cancel(id)`, `cancel_all()`, reports executions, order outcomes and charges as events, and answers `open_orders()`, `positions()`, `account()` and `time()`. `submit` is **idempotent on the client order id**, which is 0031 D3's deterministic id. Both hand events to the loop through `poll()`. A venue that does both implements both; a user with their own data plugs it into any broker. | (a) **One fat interface:** paper trading with a live feed would need a fake broker class per feed. (b) **Async-only:** forces an event loop on every caller and on the tests. (c) **Wrap an existing multi-broker library:** a large dependency whose order model (its own rounding, retries and order ids) sits exactly where D6 allows no logic. |
+| D6 | What a connector may not do | **A connector translates and transports. It decides nothing.** It may not: change a quantity, price, side, type or time in force; round to a lot or tick; split or merge orders; retry a submit under a new id; choose a fallback order type; drop, reorder or aggregate executions; fill in a missing bar, forward-fill, resample, adjust for splits, or deliver a bar that hasn't closed; read or write the model; log a secret. It declares its **capabilities** (order types, time in force, short selling, fractional quantities, tick and lot per instrument, a venue-side dead-man, the id's maximum length). **The runner checks them against the strategy when the run starts and refuses what the venue can't express exactly** (§3.6); nothing is approximated at send time. A conformance kit (D16) tests every rule. | Let connectors "adapt" orders to the venue (round the quantity, turn a stop into a stop-limit): each connector becomes a small execution algorithm nobody backtested, different per venue, and the account stops trading the model without anything saying so. |
+| D7 | Restarts | **A snapshot after every step, and the bars journal written ahead of the model (§3.3).** A restart restores the snapshot, replays the journal's bars after it through `update`, checks the replayed steps against the journalled ones (exit 2 on a difference), then backfills the bars it missed from the source's history through the same path. Orders are re-sent by id, which the venue or the connector de-duplicates. A full replay of the journal from the start must give the same snapshot bytes (tested), so the snapshot is an optimisation, never the only copy. The prototype (§7) killed a run 144 times at four kinds of points and always ended with the same steps, journal and snapshot bytes. | (a) **Replay only** (`warmup(journal)`, 0004 §11): correct and simpler, and the fallback when a snapshot is refused. It costs the whole history at each start: 0.3 s for 1,440 cross-sections in the prototype, against 0.8 ms to restore. (b) **Snapshot only, no write-ahead:** a crash between the model's step and the snapshot loses a bar the model has already traded on. |
+| D8 | When a real account doesn't hold what the model holds (the start, a restart after downtime, a missed fill) | **Per instrument, the runner sends the model's orders only while the book is in sync, and it never chases (§3.5).** In sync means: the book's position has the model's sign and is no larger. An instrument starts out of sync and joins at the first step where the model is flat with nothing pending or resting, and the book is flat. Out of sync, the only order the runner may send is **reduce-only**: close what the book holds and the model doesn't (reason `sync`). A portfolio joins at its first rebalance, sending target units minus the book's. Each instrument that leaves sync is counted and warned (**W0949**); `on_divergence="halt"` stops the run instead. The model is never changed to match the account (0031 D1). **This applies to real brokers only: in a paper run the book is the model.** | (a) **Adopt the account** (set the model's position from the venue's): the model would depend on something outside the journal, so D3 could not hold. (b) **Chase** (buy what the model holds and the book doesn't): enters a trade late, at another price, with the model's stop: a trade nobody backtested. (c) **Halt on any difference** as the only behaviour: one rejected order among fifty instruments stops everything; it stays available as the option. |
+| D9 | Clocks | **The model sees one clock: the bars' own timestamps. The wall clock is used for three things only, each journalled:** when the Assembler closes a cross-section (its deadline, 0004 D6), the dead-man timer (D11), and when an order was sent. A replay reads those decisions from the journal and needs no clock. In a replayed run the runner's clock is simulated from the bars' arrival times (their end, unless the file has an `arrived` column), so the same Assembler code runs. At the start, and then hourly, the runner compares its clock with the broker's `time()` and refuses to trade beyond a tolerance (2 s by default). A bar stamped after `now` is refused. | Let the wall clock into decisions (for example "skip the first minute after the open" read from `time.time()`): not reproducible. Time rules belong in the strategy, on bar timestamps (0003), where the backtest sees them. |
+| D10 | Late and missing bars | **A late bar is dropped and reported, as today (W0903, 0004 D6). A missing bar is absent: the model doesn't step on it, exactly as a backtest of data with that gap.** With `bar=` and a calendar (0018's) the runner knows which bars to expect, counts each one that never came and warns once per session (**W0948**). **History is never rewritten:** a bar that arrives after a later one was processed is late, whatever its source (a backfill included), and a revised bar is ignored and counted. What the model did is what the journal says. | (a) **Insert a late bar and recompute:** live would have acted on a state it then changes, so no replay could match what was sent. (b) **Forward-fill a missing bar:** an invented price, and a fill at it. (c) **Stop on any gap:** thin stocks miss minutes all day; the dead-man timer (D11) covers a feed that has really stopped. |
+| D11 | Limits and kill switches | **Fuses, not sizing. A limit never changes an order: it halts the run (§3.4).** Three limits and an operator switch: **`max_order`** (quantity or notional of one order, at the decision close); **`max_loss`** (the model's equity against the run's start, or the session's start; with a real broker also the venue's reported equity); **`dead_man`** (no bar processed for a stated time while the calendar says the market is open; and, where the venue supports it, a venue-side timer the runner keeps renewing); and **`weir halt RUN`** (or a `HALT` file in the run directory). A halt is latched and journalled: nothing more is sent, resting entries are cancelled, protective exits stay; `max_loss` and `--flatten` also close every position. Exit code 7, **W0947**. `max_order` and `max_loss` on the model's equity are pure functions of the steps, so `weir replay` reproduces them, and `Limits.check(result)` runs them over any backtest to show where they would have tripped. **No default values:** a real-money run refuses to start without all three; a paper run warns. | (a) **Clip an order to the limit:** the model fills the full size and the account less, silently and for good. A strategy that should trade smaller says so in its sizing, 0021's cap or 0022's margin, where the backtest sees it. (b) **A max-loss rule inside the model:** rules can't read their own position (0014 D1). (c) **Default limits:** a number nobody chose, trusted because it is there. |
+| D12 | Where keys live | **Outside the repository, outside the run directory, and never in a log.** A connector names the secrets it needs. The runner finds each in an environment variable (`WEIR_<CONNECTOR>_<NAME>`) or in a secrets file outside any git work tree with mode 0600 (`~/.config/weir/secrets.toml`, or `--secrets PATH`); a file inside a work tree, or readable by group or others, is refused. Never a command-line argument (process lists, shell history) and never the run's configuration. A secret travels as a `Secret` object whose `repr` and `str` are `***` and which can't be pickled; a connector calls `.reveal()` where it signs a request. The runner's log handler replaces any revealed value with `***`, and exceptions are passed through the same filter before they are printed or journalled. The manifest records the connector's name and whether the endpoint is a sandbox, and nothing about the key. Paper and replayed runs need no secret at all. | (a) **Keys in the run's TOML:** one `git add .` from being published. (b) **An OS keyring as the only store:** not present on a headless server; it can be a third source later. (c) **Trust connectors not to log:** an HTTP library's debug output prints headers; the filter and the canary test (D16) don't rely on trust. |
+| D13 | Real money | **Every connector defaults to its sandbox or paper endpoint. A real-money endpoint needs two things said on purpose:** `endpoint = "live"` in the run's configuration and `WEIR_REAL_MONEY=<run name>` in the environment of that process. The run then prints and journals that it trades real money, and requires all three limits (D11). | One flag (`--live`): too easy to leave in a script or copy from a README. |
+| D14 | The reference connector | **Alpaca, on its paper endpoint.** The one forward test running is the bull flag, on US stocks; 0031 already plans an Alpaca adapter and a paper-account validation (its phase 5); paper and live are one API with another base URL and key, so a run is promoted by configuration (D13); and a stock venue exercises the hard parts of the contract that a 24/7 venue hides (sessions and holidays, the opening auction, halts, whole shares, short availability). It is built and tested against a local fake of the documented API only (D16): the owner has declined to provide keys, so nothing here needs any. | **Binance spot** (public bars need no key, a testnet, the crypto studies' venue): the better second connector, and the natural keyless *live* bar source for `--paper`; but no shorts on spot and no sessions, so it would leave half the contract untested. **OANDA practice** (the forex bot's venue): no case study on main trades forex. **IBKR:** a local gateway process and a far larger API; not a reference anyone can read in an afternoon. |
+| D15 | Where connectors ship | **The contract, the paper broker, the file bar sources and the simulated exchange ship in `weir-signals`; every real venue is its own package** (`weir-alpaca`), found through the entry-point group `weir.connectors`. The reference connector lives in this repository under `connectors/alpaca/`, with its own version, its own dependencies and its own CI job, so the contract and its first user change in one pull request. `weir-signals` keeps one dependency (numpy) and opens no socket: a test fails if `weir.run` imports a network client. | (a) **Connectors inside `weir-signals`:** HTTP and websocket dependencies for every user, a venue's API change forcing an engine release (the Python package and the Rust crate release in lockstep), and credentials code in the core that 0031 D11 keeps free of it. (b) **A separate repository now:** the contract will move while the first connector is written; split it out when it stops moving. |
+| D16 | Tests | **A simulated exchange, `weir.run.SimExchange`, that implements both roles in-process and misbehaves on request (§6):** latency, partial fills, rejects, cancels, duplicate and out-of-order execution reports, disconnects, late, duplicated, missing and revised bars, clock skew, and a crash of the runner at every step boundary. With every fault off it fills from the bars by rules written independently of the engine (0014 §6's replay matcher), so its fills must equal the model's and 0031's reconciliation must come out all zeros. **A conformance kit** (`weir.run.testing`) runs the D6 rules against any connector; the reference connector runs it against a local fake of the venue's HTTP and websocket API written from the public documentation. **No keys and no network in CI:** a test fails if a socket connects anywhere but loopback. | (a) **Test against a real sandbox in CI:** needs keys, which the owner has declined, and a sandbox's outages become red builds. (b) **Recorded sessions as fixtures:** account data in the repository (0031 D11), and nothing in a recording is known to be the hard case. |
+| D17 | Engine change? | **None.** The runner is Python around the existing live objects: `live()`, `update`, `Assembler`, `save_state`, `load_state`. No op, IR version, kernel, output or snapshot format changes, so the no-allocation and no-panic guarantees of the tick path are exactly today's. It uses one thing 0031 adds, the order id on intents. A Rust process can follow the same contract with `Stream` and `PanelStream`; a Rust runner is out of scope (§11). | A runner in Rust first: the Assembler and the derivation of intents are Python today (0004 §11, 0006 §8); moving them is a larger design than the loop. |
+
+## 3. Semantics
+
+### 3.1 One step of the loop
+
+The loop is the same for every run. A *step* is one closed bar of a single-instrument strategy, or one closed cross-section of a panel strategy or a portfolio (closed by the Assembler's logged rule, 0004 D6, unchanged).
+
+0. **Events.** `poll()` the bar source and the broker. Executions, order outcomes and charges are appended to the execution record (§3.2) at once. They never touch the model. Bars go to the Assembler (a panel) or straight on (one instrument).
+1. **Write ahead.** The closed step's rows are appended to the bars journal and synced to disk, exactly as the engine will receive them (before tick conversion, as `live.log` records them, 0004 §11).
+2. **The model.** `live.update(...)`, giving the step: every output column, the intents (with 0031's ids), the expected fills.
+3. **Limits.** D11's checks on the step. A trip journals the halt and jumps to §3.4; nothing from this step is sent.
+4. **The step is written:** intents, expected fills, the account, and any trade that closed, synced to disk.
+5. **Orders.** The intents are the set of orders to have working from the next bar (0014 §3). The runner compares that set, by id, with what it has sent: a new id is submitted, an id whose level moved is replaced (0031's `.N` suffix), an id no longer wanted is cancelled. The paper broker accepts everything and does nothing: at the next step it writes that step's expected fills as executions (D1).
+6. **Snapshot.** `save_state` (already a write to a temporary file and a rename, 0006 §11), with a small side file: the lanes' instruments in order, the step's timestamp and its position in the journal.
+7. **After.** With a real broker, the book is compared with the model per instrument (§3.5). The dead-man timer restarts.
+
+Steps 1 to 6 are in this order so that every crash has one answer (§3.3). A step is never half-visible: the model's state on disk is always the state after some journalled bar.
+
+**Guarantee (D3).** The model's outputs are a function of the bars journal alone: steps 0, 3, 5 and 7 don't feed back into `update`. So `strategy.backtest(journal)` reproduces every step, as `backtest(live.log)` does today (0004 §11, 0014 phase 3, 0015 §13). The runner adds one thing those tests don't cover, restarts, and §6 tests it at every boundary.
+
+**Single-instrument strategies have no log today** (only live panels keep one). The journal is that log. Nothing changes in `LiveStrategy`; the runner records what it feeds.
+
+### 3.2 The run directory
+
+```text
+runs/bull-flag-paper/
+  run.toml            the manifest: fingerprint, weir version, engine, bar, calendar, limits, connector names; no secrets
+  bars/2026-12-08.csv the bars journal, one file per session or UTC day: "# weir-bars 1", t (UTC µs), instrument, inputs
+  closes.csv          the Assembler's closes (t, reason, at, missing) and late ticks: its logged rule (0004 §11)
+  steps/…csv          per step: equity, cash; per intent: id, instrument, reason, type, side, qty, price; expected fills
+  trades.csv          the ledger: one row per closed trade (instrument, times, qty, prices, pnl, reason, stop, target)
+  fills.csv           the execution record, 0031's format ("# weir-fills 1"): what the broker did; book = paper | sim | live
+  events.csv          starts and stops, restarts, halts (which limit, the step, the value), missing bars, sync changes
+  days.csv            one row per finished session, written last: the commit record, with the parity check's result
+  state.weir-state    the snapshot after the last committed step, and state.json beside it
+  .lock  .gitignore   one writer; "*"
+```
+
+- **Floats are written as their shortest round-trip decimal** (`repr`), so a journal read back gives the same bits; NaN is `nan`. The execution record keeps a real broker's decimal text as it came (0031 D2); the paper broker writes the model's floats the same shortest way.
+- **Append-only, with a commit record,** as the shadow ledger: `days.csv` is written last, a row without its day's commit is ignored by readers, and a correction is a new row. Each session's files are closed and hashed into its `days.csv` row, so a later edit shows.
+- **`trades.csv` is derived** from the steps (as `shadow.py` assembles trades from `expected_fills`), so it can always be rebuilt; it exists because it is what a person reads.
+- **Warm-up rows are in the journal,** marked as warm-up, so the backtest of the journal starts where the run did. The ledger counts trades from the first step after the warm-up.
+- **Paper runs write `fills.csv` too.** The record of a paper run is the model's fills, so reconciling it (0031) gives every order `full` and every gap term zero: the end-to-end test of both designs, and a dry run of the pipeline before any broker exists.
+
+### 3.3 Restarts
+
+A restart is: take the lock, check the program's fingerprint against the manifest (exit 5 if it differs), then:
+
+1. **Restore** the snapshot with `weir.load_state` (0006 §11). If there is none, or it is refused (damaged, another format version), fall back to a full replay of the journal, and say so in `events.csv`.
+2. **Replay the tail.** Journalled bars after the snapshot's step go through `update`. Each replayed step must equal its journalled step if one was written (exit 2 otherwise); a step that wasn't written yet is written now.
+3. **Orders by id.** The runner asks the broker for its open orders and recent executions, and submits any journalled order the broker has never seen, if its fill bar hasn't opened yet. Because ids are deterministic (0031 D3) and `submit` is idempotent (D5), a crash between "journal" and "send", or between "send" and "snapshot", can't send an order twice or lose one silently. An order that is now too late to send is journalled as not sent; with a real broker that instrument is out of sync (§3.5).
+4. **Backfill.** Bars the process missed while it was down come from the source's `history()` and go through steps 1 to 6 like any bar, in order. Their orders are not sent (their fill bars are in the past). In a paper run that is all: the book is the model, so the run continues as if it had never stopped. With a real broker, §3.5 decides, per instrument, whether it is still in sync.
+
+| The process dies… | On restart |
+|---|---|
+| after the bar is journalled, before `update` | the tail replay runs the step; its orders are sent now, by id |
+| after `update`, before the step is written | the same: the step is recomputed, bit for bit |
+| after the step is written, before the orders are sent | the orders are sent now, by id, if still in time |
+| after sending, before the snapshot | the tail replay recomputes the step and checks it; the broker already has the ids |
+| while writing the snapshot | the rename didn't happen: the previous snapshot is intact |
+
+The Assembler's open timestamp is not state (0006 §11): ticks buffered there at a crash are asked for again from `history()`, or become missing.
+
+**A run can be one long process or many short ones.** `weir run … --until-end` processes what the source has and exits, leaving the run directory ready for the next invocation: the shadow run's daily shape (a scheduled job after the close) and a process that stays up all session are the same code and the same files.
+
+### 3.4 Limits and halts
+
+- **`max_order`**: the largest quantity, or notional at the decision close, of any one order. Checked on every intent of a step before any is sent.
+- **`max_loss`**: the largest fall of the model's equity from the run's start (`max_loss`) and from the session's start (`max_session_loss`), absolute or as a fraction. With a real broker the same thresholds are also checked on the venue's reported equity; that check is journalled with the value it read, since a replay can't recompute it.
+- **`dead_man`**: the longest time without a processed bar while the calendar says the market is open. Where the venue has a cancel-all-after timer, the connector declares it and the runner renews it every step, so the venue cancels the resting entries of a process that has died. Where it doesn't, this is what protects a dead process: **0014's brackets are resting orders at the venue**, so a position keeps its last stop when the runner is gone. A trailing stop stops trailing, and a strategy exit doesn't happen: the dead-man's job is to make that state short and visible, and `weir halt RUN --flatten`, run from any other process, ends it.
+- **The operator:** `weir halt RUN [--flatten]`, or a file named `HALT` in the run directory, read at every step and every poll.
+
+**A halt** is journalled first, then acted on: no new order is sent; resting entry orders are cancelled; protective exits (stops and targets of open positions) are left working. After `max_loss`, or with `--flatten`, everything is cancelled and every position closed at market. The run exits with code 7 and **W0947**, naming the limit, the step and the value. It stays halted: `weir run` refuses the directory until `weir run RUN --clear-halt`, an explicit act that is journalled. After a flatten the book no longer holds what the model holds, so each instrument rejoins by §3.5's rule.
+
+**In a paper run a halt stops the run and records the model's open positions at their last close.** The paper broker can't fill a flatten: the model has no such order, and inventing its fills would be D1's second simulator. A fuse that trips in paper is a finding about the limits or the strategy, not a simulated outcome. `Limits.check(result)` applied to the strategy's backtest shows beforehand whether the limits would ever have tripped on history.
+
+### 3.5 The book and the model (real brokers only)
+
+The **book** is the sum of this run's own executions, by instrument, from the execution record. It is not the account's position: an account can hold other things. With `dedicated = true` in the configuration the runner also checks the book against the venue's `positions()` and treats a difference as a divergence.
+
+An instrument is **in sync** when the book's position has the same sign as the model's and is no larger in size, and every working order the model wants is at the venue.
+
+- **Entries** are the model's orders, at the model's quantity, sent only while in sync.
+- **Exits close the book's quantity.** A market exit closes the position that exists; a stop or target is placed for the book's size. So an entry that filled in part (the model has 100, the book 60) is still in sync, protected for 60, and reported by 0031 as `partial`.
+- **Out of sync** (the book holds something the model doesn't, or more, or the other side; or an order could not be placed): the runner cancels that instrument's orders and sends one reduce-only market order down to the model's position, reason `sync`. It then sends nothing for that instrument until the model is flat with nothing pending or resting and the book is flat. Counted, journalled, **W0949** once per session with the count and the first case.
+- **The start is the same rule.** After a warm-up the model may be in a trade the account never entered. That instrument waits for the model's next flat moment. Nothing is entered late.
+- **A portfolio** holds positions all the time, so it has no flat moment to wait for. It joins at its first rebalance: for each instrument the runner sends the model's post-rebalance units minus the book's, under the rebalance order's id. After that it sends the model's orders as they are. If an instrument diverges later, it is re-joined the same way at the next rebalance. A liquidation (0015 D6, 0022 D5) closes the book's units.
+- **`on_divergence = "halt"`** turns every case above into a halt (§3.4).
+
+This is the execution-layer correction 0031 D9 leaves to "the trader's or the execution layer's job". It is written once, in the runner, and never in a connector (D6). It can't affect D3: the model doesn't know about it.
+
+### 3.6 What is checked before a run starts
+
+- **The program:** the fingerprint against the manifest; `fills="close"` and `absent="last_close"` are refused, as `live()` refuses them (0015 §13).
+- **The venue against the strategy** (real brokers): every order type the strategy can emit exists in the connector's capabilities (market, limit, stop; a market order for the session's open where an intent is decided on a session's last bar; shorts if the strategy shorts); the strategy's tick (0002) equals the venue's for each instrument; a portfolio's `lot=` and `min_notional=` (0015 D8) are at least the venue's. A mismatch refuses the run and names it. Nothing is rounded at send time (D6).
+- **Two gaps this check exposes, stated here so they aren't found in production:**
+  - **Whole shares.** The strategy broker has no lots (0021 D10 notes it): `percent_of_equity(10)` at $3.93 asks for a fractional share count. On a venue that takes whole shares, such a strategy is refused. Sizing with `units(n)` passes today. Lots in the strategy broker are an engine change for their own design (§11); this design recommends doing it before the reference connector's phase, and does not round in the runner in the meantime.
+  - **Market-on-close.** `step.on_close` reports a market-on-close exit on the bar it filled, after that close. A venue needs the order before the close. The rule may read only the clock, the bar's open and earlier bars (W0106), so it is knowable once the bar has opened. Phase 5 adds a *preview*: restore the last snapshot into a scratch stream, feed it a provisional bar made of the open, read `on_close`, discard the stream (a restore took 0.8 ms in §7). Until then a real-broker run refuses a strategy with `exit_on_close=`, and sleeves' `_delist`. A paper run has neither gap: the model fills both itself.
+- **The clock** (D9), **the limits** (D11), **the secrets** (D12), **the endpoint** (D13).
+
+### 3.7 Late, missing and revised bars
+
+| Case | What the runner does |
+|---|---|
+| a bar for a timestamp already closed, or older than the last processed | dropped, in `closes.csv`, W0903 (unchanged, 0004 D6) |
+| an expected bar that never arrives (a panel instrument at a deadline; a grid time that passes) | absent at that step, as in a backtest of the same gap; counted, in `events.csv`, **W0948** once per session |
+| a pending order whose fill bar is missing | the model fills at the next bar that arrives (0014) or, for a portfolio, drops it and counts it `missed` (0015 D10); a real venue may have filled at the real open: 0031 measures the difference |
+| a second bar for a timestamp already processed, with other values (a vendor's revision) | ignored and counted; `weir replay --against` lists it later |
+| a bar stamped in the future, or not on the declared `bar=` grid | refused with an error naming it; nothing changes |
+| no bar at all for `dead_man` | a halt (§3.4) |
+
+A missing bar can only be *counted* when the runner knows which bars to expect, which needs `bar=` and a calendar in the configuration (`"24/7"`, `"XNYS"`, a `Calendar`, 0018 D3). Without them only the Assembler's `missing` and the dead-man timer apply, and the manifest says so.
+
+### 3.8 Causality and the guarantees
+
+- **No lookahead.** A bar source may deliver only closed bars (D6), and the runner refuses a bar whose end is after `now`. Everything else is the engine's existing rule.
+- **Backtest == live.** D3, checked every session.
+- **Rust == Python.** The run can use either engine; the manifest records which. `weir replay RUN --engine python` replays a Rust run on the reference engine: a third parity check, for free.
+- **The tick path.** Nothing is added to it (D17). The runner's own work per step (two appends, a snapshot) is file I/O in Python, after `update` returns.
+
+## 4. API sketch
+
+### 4.1 The command and the library
+
+```text
+weir run strategy.py --paper --bars data/today.csv --run runs/demo            # replay a file, as fast as it reads
+weir run strategy.py:atr_trend --paper --bars follow:feed/ --run runs/demo    # tail files another process appends
+weir run strategy.py --config run.toml                                        # everything from a file
+weir run runs/demo --until-end                                                # continue an existing run, then exit
+weir replay runs/demo [--engine python] [--against data/refetched.csv]        # D3's checks
+weir halt runs/demo [--flatten]                                               # D11's switch, from any process
+```
+
+`strategy.py` is imported as `weir check` imports it (its top-level code runs: only files you trust). `--paper` is the default broker and can't be combined with a connector's real-money endpoint.
+
+```toml
+# run.toml: no secrets here (D12)
+strategy = "strategy.py:atr_trend"
+bar = "1min"
+calendar = "XNYS"
+universe = ["AAPL", "MSFT"]              # or universe_from = "bars" for a replayed file
+[bars]
+source = "alpaca"                        # an entry point in weir.connectors; or "csv", "follow"
+[broker]
+name = "paper"                           # or "alpaca" with endpoint = "paper" (default) | "live" (D13)
+[assembler]
+deadline = "5s"
+[limits]
+max_order_notional = 25_000
+max_loss = 0.10                          # of the run's starting equity
+max_session_loss = 0.03
+dead_man = "5min"
+[warmup]
+history = "60d"
+```
+
+```python
+from weir.run import Runner, Limits, PaperBroker, CsvBars
+
+run = Runner(strategy, bars=CsvBars("data/today.csv"), broker=PaperBroker(), run_dir="runs/demo",
+             limits=Limits(max_order_notional=25_000, max_loss=0.10, dead_man="5min"), bar="1min", calendar="XNYS")
+run.until_end()            # or run.forever(); run.step() processes one closed step, for tests
+run.ledger                 # trades so far (a frame); run.equity; run.events
+weir.run.replay("runs/demo")              # raises ParityError with the first difference
+Limits(max_loss=0.10).check(strategy.backtest(df))   # where the fuses would have tripped on history
+```
+
+Exit codes follow the shadow run: 0 done; 2 the replay differs from the run (a Weir bug); 3 a network or data failure; 4 a bad argument or a missing package; 5 refused (another program, a failed start check); 6 the run is locked; 7 halted by a limit or the operator.
+
+### 4.2 The connector contract
+
+```python
+class BarSource(Protocol):
+    name: str
+    def subscribe(self, instruments: list[str], bar: str) -> None: ...
+    def poll(self, timeout: float) -> list[Bar]: ...                 # closed bars only, any order across instruments
+    def history(self, instrument: str, start_us: int, end_us: int, bar: str) -> Iterable[Bar]: ...
+    def close(self) -> None: ...
+
+class Broker(Protocol):
+    name: str
+    secrets: tuple[str, ...]                                         # names only, e.g. ("key_id", "secret_key")
+    capabilities: Capabilities
+    def connect(self, secrets: dict[str, Secret], endpoint: str) -> None: ...
+    def instrument(self, name: str) -> InstrumentInfo: ...           # tick, lot, min notional, shortable, as text
+    def submit(self, order: Order) -> None: ...                      # idempotent on order.id
+    def cancel(self, order_id: str) -> None: ...
+    def cancel_all(self, *, keep_reduce_only: bool = False) -> None: ...
+    def poll(self, timeout: float) -> list[Execution | OrderUpdate | Charge | Notice]: ...
+    def open_orders(self) -> list[OrderState]: ...
+    def positions(self) -> dict[str, Decimal]: ...
+    def account(self) -> Account: ...                                # equity, cash, currency
+    def time(self) -> int: ...                                       # the venue's clock, UTC µs
+    def heartbeat(self, ttl_s: float) -> None: ...                   # only if capabilities.dead_man
+    def close(self) -> None: ...
+
+Bar(instrument, t_us, values: dict[str, float], arrived_us=None)
+Order(id, instrument, side, qty: str, type, price: str | None, tif, reduce_only, reason)   # qty and price as decimal text
+Execution(order_id, exec_id, instrument, time_us, side, qty: str, price: str, commission: str | None, currency)
+```
+
+- **Quantities and prices cross the contract as decimal text:** the runner writes the model's float in its shortest round-trip form; the connector passes the venue's text back untouched. This is 0031 D2's rule, at the source.
+- **`Execution`, `OrderUpdate` (cancel, reject, expire) and `Charge` are the rows of 0031's record.** The runner writes them; a connector never touches a file.
+- **`Notice`** carries what the venue says that isn't an order's fate: disconnected, reconnected, a halt in an instrument. A disconnect doesn't halt by itself; the dead-man timer does if it lasts.
+- **In the package:** `PaperBroker`; `CsvBars` (a file or a frame, replayed), `FollowBars` (CSV or JSON-lines files, or standard input, that another process appends to: the keyless way to feed live bars today), and `SimExchange` (both roles, D16).
+
+## 5. Implementation plan
+
+- **`python/weir/run/`** (new package; not `research.py`, whose hash the shadow run records): `runner.py` (the loop of §3.1, restarts, the start checks), `journal.py` (the run directory: readers, writers, the lock, the commit record, hashes), `limits.py` (`Limits`, pure functions of a step and the account so far), `orders.py` (the working-order set and its difference by id; the sync rule of §3.5), `contract.py` (the protocols and records of §4.2, `Secret`, `Capabilities`), `paper.py`, `sources.py` (`CsvBars`, `FollowBars`), `sim.py` (`SimExchange`), `testing.py` (the conformance kit), `secrets.py` (lookup, the file checks, the log filter).
+- **`python/weir/__main__.py`:** the `run`, `replay` and `halt` subcommands, thin over the library.
+- **`python/weir/diagnostics.py`:** W0947–W0949 with `weir explain` texts. One line each in a registry another thread is editing; the build adds them at merge.
+- **`connectors/alpaca/`** (new, phase 4): the `weir-alpaca` package, its fake venue and its conformance run.
+- **Nothing in `engine/`, `engine-capi/`, `engine_py.py`, `compiler.py`, `live.py` or `snapshot.py`.** The id on intents is 0031's change to `live.py` and `orders.py`. If this design is built first, the runner computes the id itself with 0031 §3.2's formula and drops that code when 0031 lands.
+- **Docs:** a user-guide page, "Paper trading", and a page for connector authors with the D6 rules and the conformance kit.
+- **The shadow run is not changed,** and nothing here goes into `weir/research.py` or `case-studies/bull-flag/`. Moving the shadow run onto the runner would change files its fingerprint covers; that is the owner's call after the pre-registered count ends.
+
+## 6. Testing
+
+All on replayed and simulated data. No keys, no network.
+
+- **The run is the backtest (D3):** on the existing random generators (strategies with every broker feature, 0014 phase 3; panel strategies, 0004 phase 5; portfolios, 0015 §8; with 0021 and 0022 once built), a paper run of the data through `CsvBars` equals `strategy.backtest(data)` and `strategy.backtest(journal)` bit for bit, on both engines: every column, intent, id, expected fill, trade and equity value. Through the Assembler with random arrival jitter and late ticks, the journal is the data minus exactly the reported late rows (0004 §11's check).
+- **Restarts (D7):** the runner is killed at each of the five boundaries of §3.3's table, at every step of short runs and at random steps of long ones, several times per run: the final steps, journal and snapshot bytes equal the uninterrupted run's. With `SimExchange`: no order id is ever submitted twice, and none is lost. A damaged snapshot falls back to a full replay and ends in the same bytes. A snapshot from the other engine restores (0006 §11).
+- **Daily batches:** a run fed one session per invocation equals the same run fed in one go.
+- **The simulated exchange, faults off:** its fills, made by the independent matcher, equal the model's expected fills; 0031's `reconcile` over the run's journal and `fills.csv` gives every order `full`, every `err` zero and every gap term zero. The same for a paper run's record.
+- **Faults on:** planted partial fills, rejects, latency, duplicate and reordered reports and disconnects. The model's steps are unchanged in every case (the model never reads the broker); every planted fault appears in `fills.csv` or `events.csv`; the book follows §3.5 (never larger than the model, never the other side, protected for its own size, re-joining only when flat); 0031's report recovers the planted counts.
+- **Bars:** late, duplicated, missing, revised, off-grid and future-stamped bars each do what §3.7's table says, and the replay still matches.
+- **Limits (D11):** each fuse trips at its threshold and not one step before; nothing is sent from the tripping step; a halt is latched across restarts; `weir halt` and the `HALT` file stop a running loop within one poll; `weir replay` reproduces every halt but the dead-man's, which it reads from the journal; `Limits.check(backtest)` agrees with the run's halts. On a fake clock, never sleeping (as the Assembler's tests).
+- **Secrets (D12):** a canary value given as a secret appears in no file of the run directory, no log record, no exception text and no `repr`, across a run with injected connector errors; a secrets file inside a git work tree or with mode 0644 is refused; a secret on the command line is refused; `pickle.dumps(Secret(...))` raises.
+- **Real money (D13):** a `live` endpoint without the environment variable, with the variable naming another run, or without all three limits, refuses to start.
+- **The conformance kit (D6),** run against `SimExchange`, `PaperBroker` and the reference connector on its fake venue: idempotent submit; quantities and prices sent byte for byte as given; executions delivered once, complete and unaltered; closed bars only; no secret in any output; capabilities that match what the fake accepts.
+- **No network:** `weir.run` and its tests run with `socket.socket.connect` patched to refuse any non-loopback address.
+- **Planted bugs,** each caught and then reverted: the snapshot written before the step; the bar journalled after `update`; an order re-sent under a new id after a restart; a late bar let into the open cross-section; a missing bar forward-filled; a developing bar delivered as closed; a limit that clips instead of halting; a halt not latched across a restart; a connector that rounds a quantity; a chased entry (an order sent while out of sync); an exit sized from the model instead of the book; a secret in an exception message; an execution fed back into the model's position.
+
+## 7. Evidence
+
+### 7.1 The shadow run, read and not changed
+
+`shadow.py` is the precedent for D3 and D4: one `update` per timestamp, the trades assembled from `expected_fills`, `check_backtest_of_log` on every broker column, the account and the trades (exit 2), a second comparison against the study's own pipeline, an append-only ledger whose `days.csv` is written last as the commit record, `revisions.csv`, an OS lock, temporary files renamed into place, and a pinned fingerprint that refuses changed rules (exit 5). This design keeps each of those and generalises them: any strategy, restarts inside a session, a broker behind a contract. It departs in one place: the run directory is local by default (D4), because it will hold executions.
+
+### 7.2 A throwaway prototype (not committed)
+
+A 120-line script, run for this document on `examples/daily_portfolio.py` (six instruments, 1,440 hourly cross-sections, 213 intents, 203 expected fills), on both engines with the same results; the timings are the Rust engine's:
+
+- **The loop of §3.1** (write the bar ahead and sync, `update`, write the step and sync, snapshot by rename), with the journal as JSON lines and every float kept as its bits.
+- **The run is the backtest:** `backtest(journal)` gave the run's 1,440 equity values and 203 fills bit for bit.
+- **Restarts:** 40 runs, each killed at 1 to 6 random points (144 kills in all) spread over four kinds of boundary: after the bar was journalled, after `update`, after the step was written, after the snapshot. Each restart restored the snapshot and replayed the journal's tail, checking replayed steps against journalled ones. Every run ended with the same steps, the same journal and the same final snapshot bytes as the uninterrupted run, on the Rust engine and on the Python reference engine.
+- **Cost per step** (medians): 0.19 ms to journal the bar, 0.37 ms for `update`, 0.23 ms to write the step, 0.63 ms for the snapshot; the snapshot is 3,793 bytes. The loop's own bookkeeping is about 1 ms a step, three times the model's, and irrelevant at one bar a minute.
+- **Restore against replay:** restoring took 0.8 ms; replaying the 1,440 cross-sections took 314 ms (1.7 ms and 503 ms on the Python engine). By proportion a year of 1-minute bars would replay in about two minutes, which is why D7 keeps the snapshot and keeps the replay as the fallback and the check.
+
+The prototype sent no orders: there is no broker, no key and no network in it. The order-by-id and sync rules (§3.3 step 3, §3.5) are argued here and tested in phase 3 against the simulated exchange.
+
+## 8. Phases
+
+Each phase is a PR that leaves main green.
+
+1. **The paper runner on replayed bars:** `weir.run` with the loop, the run directory, `CsvBars`, `PaperBroker`, `weir run --paper` and `weir replay`; D3's tests on strategies, panel strategies and portfolios, both engines; the user-guide page.
+2. **Restarts and live feeds:** snapshots and the tail replay, daily batches, `FollowBars`, the Assembler on the real clock, expected bars from `bar=` and the calendar, W0948; the kill-at-every-boundary tests.
+3. **Limits, the contract and the simulated exchange:** `Limits`, `weir halt`, W0947; the protocols of §4.2, `Secret` and the secrets lookup; `SimExchange` with its faults; the book and the sync rule (§3.5), W0949; the conformance kit; the end-to-end test through 0031's reconciliation (when 0031's phase 1 exists; before it, against the record's format alone).
+4. **The reference connector:** `connectors/alpaca/` on a fake venue written from the public documentation; D13's real-money gate. Nothing in this phase is run against the real service by the build. Recommended first: lots in the strategy broker (§3.6), a separate design.
+5. **Market-on-close by preview** (§3.6), and a keyless live bar source (Binance's public bars) as a second small package.
+6. **Validation on a paper account, on the owner's machine,** where the keys stay: 0031's phase 5 run through this runner. Published: the redacted reconciliation report, never the run directory.
+
+## 9. Allocations
+
+- **Warnings:** **W0947**, a run was halted by a limit or by the operator (which limit, the step and the value; once, at the halt). **W0948**, expected bars never arrived and the model stepped without them (once per session, with the count and the first). **W0949**, the account isn't holding what the model holds: an instrument left sync, or an order could not be sent in time (once per session, with the count and the first).
+- **Exit codes of `weir run`:** §4.1.
+- **IR, ops, outputs, exit reasons, snapshot fields:** none (D17).
+- **Entry-point group:** `weir.connectors`. **File formats:** `# weir-bars 1` (the bars journal); the execution record is 0031's `# weir-fills 1`.
+
+## 10. Where this meets other designs
+
+- **0031 (fill reconciliation).** This design sends orders; 0031 measures what came back. The contract is: the runner sends 0031 D3's id as the client order id, and writes `fills.csv` in 0031 §3.1's format as executions arrive, so `weir.reconcile(strategy, journal, fills)` needs no adapter after a run. 0031's file adapters stay, for accounts traded without the runner. **Two things this asks of 0031:** (1) a `sync` reason in its list (§3.2 there), so §3.5's reduce-only orders are matched and reported apart instead of as `unexpected`; (2) its statement that no part of Weir holds credentials (D11 there) should read "no part of `weir-signals`": connector packages hold them, under D12. 0031 D1 is kept exactly: real fills never change the model.
+- **0021 (capacity).** A paper fill is the model's, so it is capped and pays impact exactly as 0021 says. With a real broker, an intent's `max_qty` (0021 D12) is the quantity sent, and a carried `rest` is an order like any other. `max_order` (D11) is a fuse above 0021's cap, not a second cap.
+- **0022 (margin).** `liq_price` and `Step.margin` are journalled with the step. A venue's own liquidation arrives as an execution the model didn't order: the book leaves sync (§3.5), and 0031 reports it `model_missed` or `unexpected`. Funding and borrow series are inputs, so the bar source must deliver them with the bar, and they are in the journal.
+- **0018 (timeframes).** The run's `bar=` is the strategy's declared base bar; the runner refuses a configuration that disagrees with the program's. The first partial bucket (0018 D5) is handled by the warm-up being part of the journal.
+- **0023 (events), 0020 (adjusted prices).** Event feeds and corporate actions are inputs with their own arrival times. A bar source that carries them is a later extension of `Bar`; this design journals whatever inputs the program declares.
+
+## 11. Out of scope
+
+- **A Rust runner,** and any change to the engine or its C ABI (D17).
+- **Lots in the strategy broker** (§3.6): an engine change with an IR version, for its own design.
+- **Execution algorithms:** slicing, pegging, smart routing, anything that decides how to work an order. The runner sends the model's orders; 0021's participation is the model's only notion of working an order.
+- **Tick or quote feeds, and bars shorter than a few seconds:** the loop is Python and writes to disk at every step.
+- **Several strategies on one account, netting, or a shared book.** One run, one program, one book. Two runs on one account are kept apart by their order ids (0031 §3.2) and by the book (§3.5), with `dedicated = false`.
+- **Multi-currency accounts and currency conversion** (as 0031 §10).
+- **Adopting an existing position,** or any way for the account to set the model's state (D8).
+- **A dashboard or notifications.** The run directory is the interface; `events.csv` is what a notifier would watch.
+- **High availability:** two runners for one run, failover, leader election. The lock allows one.
+- **Changing the bull-flag shadow run** (§5).
