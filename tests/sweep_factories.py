@@ -280,24 +280,30 @@ def hold_factory(side=1.0, n=1.0, pv=1.0, ticked=False, capital=10_000.0):
     return Strategy(rules, "hold", size=size, costs=costs, capital=capital)
 
 
-def marks_factory(k=1.0, sleeves=None):
+def marks_factory(k=1.0, sleeves=None, on_close=False):
     """Enters on the data's ``sig`` column (+1, -1, 0), reversing: with alternating sides, a fill on the bar
     after every mark, so a setting's real entries are the marks. ``k`` (> 0) changes the program, not the
-    trades."""
+    trades. ``on_close``: every trade also closes at the close of its fill bar (a market-on-close exit), so
+    the position after each fill is 0."""
 
     def rules(open: Price, high: Price, low: Price, close: Price, sig: Ratio) -> Orders:
-        return Orders(entry=where(sig * k > 0.0, 1.0, where(sig * k < 0.0, -1.0, 0.0)), when_in_position="reverse")
+        more = {"exit_on_close": lag(sig, 1) != 0.0} if on_close else {}
+        return Orders(entry=where(sig * k > 0.0, 1.0, where(sig * k < 0.0, -1.0, 0.0)), when_in_position="reverse",
+                      **more)
 
     return Strategy(rules, "marks", size=units(1), capital=10_000.0, sleeves=sleeves)
 
 
-def marks_data(marks, T=60):
-    """``hand_data`` with a ``sig`` column holding ``marks`` ({bar: side})."""
+def marks_data(marks, T=60, missing=()):
+    """``hand_data`` with a ``sig`` column holding ``marks`` ({bar: side}), and no prices on the bars in
+    ``missing``."""
     df = hand_data(T).copy()
     sig = np.zeros(T)
     for b, side in marks.items():
         sig[b] = side
     df["sig"] = sig
+    for b in missing:
+        df.iloc[b, :4] = np.nan
     return df
 
 

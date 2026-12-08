@@ -475,12 +475,14 @@ def shift_u(seed, j):
 
 
 def shifted_entries(res, start, u):
-    """§17.3 recomputed here, bar by bar: per instrument, each fill's entry on the instrument's bar before the
-    fill, with the fill's side; with ``u``, moved within the room (the instrument's bars from ``start`` to the
-    last but one, R of them) from offset (bar - start) mod R by 1 + (u mod (R - 1)). Written in time order."""
+    """§17.3 recomputed here, bar by bar: per instrument, each fill's entry on the bar whose decision it
+    executes (walking back from the fill to the first bar with prices, i.e. a finite equity), with the side of
+    the quantity filled; with ``u``, moved within the room (the instrument's bars from ``start`` to the last but
+    one, R of them) from offset (bar - start) mod R by 1 + (u mod (R - 1)). Written in time order."""
     entry = np.zeros(len(res.bars))
     filled = ~np.isnan(res.bars["entry_price"].to_numpy())
-    pos = res.bars["position"].to_numpy()
+    qty = res.bars["entry_qty"].to_numpy()
+    equity = res.bars["equity"].to_numpy()
     lanes = [res._rows[n] for n in res.instruments] if hasattr(res, "instruments") else [np.arange(len(res.bars))]
     for rows in lanes:
         R = len(rows) - 1 - start
@@ -488,9 +490,11 @@ def shifted_entries(res, start, u):
             if not filled[rows[b]]:
                 continue
             bar = b - 1
+            while math.isnan(equity[rows[bar]]):
+                bar -= 1
             if u is not None:
                 bar = start + ((bar - start) % R + 1 + u % (R - 1)) % R
-            entry[rows[bar]] = np.sign(pos[rows[b]])
+            entry[rows[bar]] = np.sign(qty[rows[b]])
     return entry
 
 
@@ -760,7 +764,8 @@ class Control(unittest.TestCase):
             with self.subTest(**kw):
                 got = quiet(self.sw.random_entry_control, runs=3, sample=6, seed=1, **kw)
                 np.testing.assert_array_equal(got["runs"], base["runs"])
-                self.assertEqual(got["percentile"], base["percentile"])
+                for key in ("percentile", "sharpe", "table_sharpe", "best", "backtests"):
+                    self.assertEqual(got[key], base[key])
 
     def test_settings_without_entries(self):
         settings = [{"side": 1.0, "n": 2.0}, {"side": 0.0}, {"side": -1.0}, {"side": 1.0, "n": 5.0}]
@@ -940,6 +945,75 @@ class SharedShift(unittest.TestCase):
         self.assertEqual(len(quiet(sw.random_entry_control, runs=53, start=5, workers=1)["runs"]), 53)
         with self.assertRaisesRegex(ValueError, r"54 bars, so it allows 53 distinct shifts.*runs=54"):
             quiet(sw.random_entry_control, runs=54, start=5, workers=1)
+
+    def rerun_is_backtest(self, prog, df, at, sides, engine):
+        """The plan's entries, their sides, and the unshifted rerun's equity against the backtest's, bit for bit."""
+        res = quiet(prog.backtest, df, engine=engine)
+        (_, _, got_at, _, got_sides), = S._shift_plan(res, 0, 1)
+        self.assertEqual(got_at.tolist(), at)
+        self.assertEqual(got_sides.tolist(), sides)
+        probe = prog.with_entries()
+        rerun = quiet(probe.backtest, df, engine=engine, **{probe.ENTRY_INPUT: S._shifted(S._shift_plan(res, 0, 1),
+                                                                                           len(df), None)})
+        np.testing.assert_array_equal(rerun.equity.to_numpy(), res.equity.to_numpy())
+
+    def test_exit_on_the_fill_bar(self):
+        """A trade that also closes at its fill bar's close (a market-on-close exit) leaves a position of 0 after
+        the fill; its entry keeps the side of the quantity filled, so the rerun is the backtest."""
+        prog = F.marks_factory(on_close=True)
+        df = F.marks_data({3: 1.0, 7: -1.0, 12: 1.0}).copy()
+        df["open"] -= 0.25  # each bar rises 0.25 from open to close, so a trade within its fill bar makes or loses
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                res = quiet(prog.backtest, df, engine=engine)
+                fills = np.flatnonzero(np.isfinite(res.bars["entry_price"].to_numpy()))
+                self.assertEqual(fills.tolist(), [4, 8, 13])
+                self.assertEqual(res.bars["position"].to_numpy()[fills].tolist(), [0.0, 0.0, 0.0])
+                self.assertEqual(res.bars["exit_reason"].to_numpy()[fills].tolist(), [5.0, 5.0, 5.0])
+                self.rerun_is_backtest(prog, df, [3, 7, 12], [1.0, -1.0, 1.0], engine)
+                sw = run(F.marks_factory, df, settings=[{"on_close": True}], workers=1, periods=365, freq="D",
+                         engine=engine)
+                c = quiet(sw.random_entry_control, runs=4, seed=2, workers=1)
+                self.assertEqual(c["sharpe"], c["table_sharpe"])
+                np.testing.assert_array_equal(c["runs"], independent_runs(sw, [0], 4, 2)[0])
+
+    def test_a_missing_bar_before_the_fill(self):
+        """Bar 11 has no prices, so the mark on bar 10 is decided there and fills on bar 12: the entry goes on
+        bar 10, the last bar before the fill with prices, not on bar 11 (where the engine makes no decision)."""
+        prog = F.marks_factory()
+        df = F.marks_data({3: 1.0, 10: -1.0, 20: 1.0}, missing=(11,))
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                res = quiet(prog.backtest, df, engine=engine)
+                fills = np.flatnonzero(np.isfinite(res.bars["entry_price"].to_numpy()))
+                self.assertEqual(fills.tolist(), [4, 12, 21])
+                self.rerun_is_backtest(prog, df, [3, 10, 20], [1.0, -1.0, 1.0], engine)
+                sw = run(F.marks_factory, df, settings=[{"k": 1.0}], workers=1, periods=365, freq="D", engine=engine)
+                c = quiet(sw.random_entry_control, runs=4, seed=2, start=5, workers=1)
+                self.assertEqual(c["sharpe"], c["table_sharpe"])
+                np.testing.assert_array_equal(c["runs"], independent_runs(sw, [0], 4, 2, start=5)[0])
+
+    def test_reruns_on_gapped_data(self):
+        """On data with 5% of bars missing, the rebuilt entries rerun the backtest exactly for most structures
+        (placing the entry on the bar before the fill, even when it had no prices, failed on 38 of 40)."""
+        df = F.single(T=2000, seed=8, nan_rate=0.05)
+        same = naive = 0
+        for s in range(40):
+            prog = F.orders_factory(s)
+            res = quiet(prog.backtest, df)
+            probe = prog.with_entries()
+
+            def reproduces(column):
+                rerun = quiet(probe.backtest, df, **{probe.ENTRY_INPUT: column})
+                return np.array_equal(rerun.equity.to_numpy(), res.equity.to_numpy(), equal_nan=True)
+
+            same += reproduces(S._shifted(S._shift_plan(res, 0, 1), len(df), None))
+            fills = np.flatnonzero(np.isfinite(res.bars["entry_price"].to_numpy()))
+            column = np.zeros(len(df))  # the bar just before each fill, priced or not
+            column[fills - 1] = np.sign(res.bars["entry_qty"].to_numpy()[fills])
+            naive += reproduces(column)
+        self.assertGreaterEqual(same, 29)  # measured: 29 of 40
+        self.assertLessEqual(naive, 5)     # measured: 1 of 40
 
     def test_panel_known_answers(self):
         """One u for every instrument. A and C have the same room (bars 5 to 58, R = 54), so the same shift: their

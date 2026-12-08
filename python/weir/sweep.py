@@ -1241,13 +1241,17 @@ def _shift_plan(res, start: int, runs: int) -> list:
     are the instrument's own rows in time order (all of them for one
     instrument; a panel's long-table rows); ``room`` those from ``start`` to
     the last but one, *R* of them; ``at`` the entries' real rows (one per
-    fill, on the instrument's bar before the fill); ``offsets`` their places
-    in the room, (bar − start) mod *R*, so an entry before ``start`` wraps to
-    the end of the room; ``sides`` the fills' sides. Raises when an
-    instrument with entries has room for fewer than ``runs`` distinct shifts
-    (*R* − 1)."""
-    pos = res.bars["position"].to_numpy()
+    fill, on the bar whose decision the fill executes: the instrument's last
+    bar before the fill that had prices, since a bar without them, whose
+    equity is NaN, makes no decision); ``offsets`` their places in the room,
+    (bar − start) mod *R*, so an entry before ``start`` wraps to the end of
+    the room; ``sides`` the fills' sides, from the sign of the quantity
+    filled (not the position after the fill, which is 0 when the trade also
+    closes on that bar). Raises when an instrument with entries has room for
+    fewer than ``runs`` distinct shifts (*R* − 1)."""
+    qty = res.bars["entry_qty"].to_numpy(dtype=float)
     filled = ~np.isnan(res.bars["entry_price"].to_numpy(dtype=float))
+    priced = np.isfinite(res.bars["equity"].to_numpy(dtype=float))
     lanes = ([(None, np.arange(len(res.bars)))] if not hasattr(res, "instruments")
              else [(name, res._rows[name]) for name in res.instruments])
     plan = []
@@ -1256,16 +1260,19 @@ def _shift_plan(res, start: int, runs: int) -> list:
         if not len(k):
             continue
         where = "" if name is None else f"instrument {name!r}: "
-        if k[0] == 0:
-            raise ValueError(f"{where}a fill on the first bar has no bar before it to place its entry on")
+        ok = np.flatnonzero(priced[rows])  # the instrument's own bars that had prices
+        i = np.searchsorted(ok, k) - 1     # the last of them before each fill
+        if i[0] < 0:
+            raise ValueError(f"{where}a fill on bar {int(k[0])} has no bar with prices before it to place its "
+                             f"entry on")
+        b = ok[i]
         room = rows[start:len(rows) - 1]
         R = len(room)
         if R - 1 < runs:
             raise ValueError(f"{where}the room after bar {start} has {R} bars, so it allows {max(R - 1, 0)} "
                              f"distinct shifts of the entries, fewer than runs={runs} (each run is one shift, "
                              f"and a shift of 0 would be the real entries)")
-        b = k - 1
-        plan.append((rows, room, rows[b], (b - start) % R, np.sign(pos[rows[k]])))
+        plan.append((rows, room, rows[b], (b - start) % R, np.sign(qty[rows[k]])))
     return plan
 
 
@@ -1609,14 +1616,16 @@ class SweepResult:
         Draws ``sample`` of the distinct settings that ran (seeded by ``seed``;
         all of them when there are fewer, or with ``sample=None``). Each
         sampled setting's entries are rebuilt from its backtest: one per fill,
-        on the instrument's bar before the fill, with the fill's side, rerun
-        with ``with_entries()``. In each of ``runs`` runs, **one shared circular
+        on the bar whose decision the fill executes (the instrument's last bar
+        with prices before the fill), with the side of the quantity filled,
+        rerun with ``with_entries()``. In each of ``runs`` runs, **one shared circular
         shift** moves every sampled setting's entries forward by the same
         number of bars, wrapping round in the room (per instrument, the bars
         from ``start`` to the last but one, *R* of them; an entry before
         ``start`` wraps to the end): run *j* draws one number *u* from
         (``seed``, *j*) and the shift is 1 + (*u* mod (*R* − 1)), never 0. So the
-        random settings keep their real entries' number, sides, spacing and
+        random settings keep their real entries' number (less the rare entry
+        wrapped onto a later one's bar), sides, spacing and
         overlap with each other, and only lose their link to the prices; each
         run records the best Sharpe among them. The real best is the best
         **unshifted rerun among the same sample**, ranked against those
@@ -1625,8 +1634,8 @@ class SweepResult:
         shift. More ``runs`` than *R* − 1 (the distinct shifts) are refused.
 
         The rerun is usually the setting's backtest exactly; it can differ
-        where an entry rests or is refused (limit entries, market-on-close
-        exits with frozen levels). The result gives both: ``sharpe`` is the
+        where an entry rests (a limit entry, whose level depends on the bar it
+        was placed on). The result gives both: ``sharpe`` is the
         rerun's, the one that is ranked, and ``table_sharpe`` the table's.
         The percentile is weaker evidence for a strategy that is always in
         the market on volatility-clustered prices: there the shift is
@@ -1775,7 +1784,7 @@ class SweepResult:
                         or (math.isnan(c["sharpe"]) and math.isnan(c["table_sharpe"]))):
                     notes.append(f"random_entry_control: the real best (row {c['best']}) rerun on its rebuilt "
                                  f"entries has a Sharpe of {c['sharpe']:.4f}, its backtest {c['table_sharpe']:.4f} "
-                                 f"(an entry rested or was refused); the rerun's is ranked")
+                                 f"(a limit entry rested, for example); the rerun's is ranked")
                 out["control_percentile"] = c["percentile"]
                 out["control_median"] = c["median"]
             except ValueError as e:
