@@ -1,6 +1,6 @@
 # Design: rolling order statistics, correlation and regression, and an indicator library (LUC-80)
 
-Status: **proposed**. Nothing here is built. The owner approves or changes D1–D14 before any phase starts. A throwaway prototype (§9, not committed) checked the conventions against TA-Lib and transcriptions of Pine's reference manual, and timed the two main kernels against pandas and Polars.
+Status: **Approved** by the owner (8 December 2026), with every decision as recommended. The answers to §8 are recorded there. Nothing here is built yet. A throwaway prototype (§9, not committed) checked the conventions against TA-Lib and transcriptions of Pine's reference manual, and timed the two main kernels against pandas and Polars.
 
 ## 1. Problem
 
@@ -293,6 +293,8 @@ Each phase is a PR that leaves main green.
 4. **The rest of §3.6, `convention="talib"` and `"pandas"`, and the case study:** TA-Lib in CI, the remaining indicators, `strategies.py` and `ut_bot.py` on `ta.*`, the report re-run with a note on what moved, and the README's operator table and a "Conventions" section.
 
 ## 8. Questions for the owner
+
+**Answered on approval (8 December 2026):** (1) TradingView is the default convention. (2) The TradingView values stay out of the repository: only their hash is committed, and a maintainer fetches the CSV. (3) `rolling_meandev` and `rolling_weighted` are in scope. (4) TA-Lib is a test dependency in CI.
 
 1. **Default convention:** TradingView (recommended), or TA-Lib?
 2. **The TradingView fixture:** committing values exported from TradingView's chart, computed on our own synthetic series. TradingView's terms restrict redistributing its data. These numbers are outputs on data we made, but the owner may prefer to keep them out of the repository and record only their hash, with the CSV fetched by a maintainer.
