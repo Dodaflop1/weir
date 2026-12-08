@@ -787,7 +787,18 @@ With 40 runs, an exactly fair control gives a mean percentile of 50%, and puts t
 - **The control as built is biased against the strategy everywhere**, worst where settings enter on the same bars (structure 3: the real best lands in the bottom 5% of the random maxima 83% of the time, when it should 7%).
 - **A shift per instrument** was also fair on panels. The shared shift is recommended because it keeps simultaneous entries together, which matters for market-wide signals.
 
-**Power:** being measured (a planted edge on structures 3, 5 and 8); the numbers follow in the next revision of this draft.
+**Power.** A fair control must still find a real edge. In the same setup on a single instrument, half of the entries (chosen per bar, so settings entering on the same bar agree) were given the side of the next 10 bars' move after the fill, and the rest left as the rule made them. 80 experiments per structure, 40 runs each:
+
+| Structure | Control | Mean percentile (se) | ≥ 95% (detected) | ≤ 5% |
+|---|---|---|---|---|
+| 3 | as built | 98.4% (0.4) | 90.0% | 0.0% |
+| 3 | **shared shift** | **98.8% (0.3)** | **92.5%** | 0.0% |
+| 5 | as built | 66.7% (3.9) | 35.0% | 11.2% |
+| 5 | **shared shift** | **75.1% (3.2)** | **41.2%** | 2.5% |
+| 8 | as built | 67.8% (3.8) | 31.2% | 8.8% |
+| 8 | **shared shift** | **76.0% (3.1)** | **32.5%** | 2.5% |
+
+The shared shift detects the edge at least as often as the control as built, while being fair under the null. Structures 5 and 8 have stops and sizing that dilute a 10-bar edge, so both controls find it less often there; that is the strategy, not the control.
 
 **Rejected alternatives, also measured** (an earlier, smaller run: 50 experiments, 40 runs, one fixed trading path):
 
