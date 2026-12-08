@@ -469,43 +469,53 @@ class NoLookahead(unittest.TestCase):
 
 
 # ----------------------------------------------------------------------------- the control
+def shift_u(seed, j):
+    """§17.3: run j's draw, from (seed, j) alone."""
+    return int(np.random.default_rng([seed, j]).integers(2 ** 62))
+
+
+def shifted_entries(res, start, u):
+    """§17.3 recomputed here, bar by bar: per instrument, each fill's entry on the instrument's bar before the
+    fill, with the fill's side; with ``u``, moved within the room (the instrument's bars from ``start`` to the
+    last but one, R of them) from offset (bar - start) mod R by 1 + (u mod (R - 1)). Written in time order."""
+    entry = np.zeros(len(res.bars))
+    filled = ~np.isnan(res.bars["entry_price"].to_numpy())
+    pos = res.bars["position"].to_numpy()
+    lanes = [res._rows[n] for n in res.instruments] if hasattr(res, "instruments") else [np.arange(len(res.bars))]
+    for rows in lanes:
+        R = len(rows) - 1 - start
+        for b in range(1, len(rows)):
+            if not filled[rows[b]]:
+                continue
+            bar = b - 1
+            if u is not None:
+                bar = start + ((bar - start) % R + 1 + u % (R - 1)) % R
+            entry[rows[bar]] = np.sign(pos[rows[b]])
+    return entry
+
+
 def independent_runs(sw, rows, runs, seed, start=0):
-    """§4.6 recomputed here: for each sampled row with entries and each run j, its entries drawn from
-    default_rng([seed, j, row]) (the sides' order, then the rows, as random_entry_control draws them),
-    its Sharpe; the
-    run's maximum over the rows."""
-    per = []
+    """§17 recomputed here: for each sampled row with entries, the Sharpe of its unshifted rerun, and in each
+    run j its real entries shifted by run j's draw; each run's maximum over the rows. Returns (maxima, number of
+    rows with entries, {row: rerun Sharpe})."""
+    per, own = [], {}
     for row in rows:
         prog, extra = S._build(sw._make, sw.settings[row])
         res = quiet(prog.backtest, sw._data, engine=sw._engine, **{**sw._cols, **extra})
-        probe = prog.with_entries()
-        if hasattr(res, "instruments"):
-            filled = ~np.isnan(res.bars["entry_price"].to_numpy())
-            pos = res.bars["position"].to_numpy()
-            plan = [(r[start:len(r) - 1], np.sign(pos[r[filled[r]]])) for r in (res._rows[n] for n in res.instruments)]
-            plan = [(room, sides) for room, sides in plan if len(sides)]
-        else:
-            filled = np.flatnonzero(~np.isnan(res.bars["entry_price"].to_numpy()))
-            plan = [(np.arange(start, len(res.bars) - 1), np.sign(res.bars["position"].to_numpy()[filled]))]
-            if not len(filled):
-                plan = []
-        if not plan:
+        if not np.isfinite(res.bars["entry_price"].to_numpy()).any():
             continue
-        got = []
-        for j in range(runs):
-            rng = np.random.default_rng([seed, j, row])
-            entry = np.zeros(len(res.bars))
-            for room, sides in plan:
-                order = rng.permutation(sides)  # first: Python evaluates an assignment's right side first
-                at = rng.choice(room, size=len(sides), replace=False)
-                entry[at] = order
+        probe = prog.with_entries()
+
+        def sharpe(entry):
             col = pd.Series(entry, index=res.bars.index) if hasattr(res, "instruments") else entry
             if sw._data is None:  # a wide panel: the entries as a wide frame too
                 col = col.unstack(level=1).sort_index()
             r = quiet(probe.backtest, sw._data, engine=sw._engine, **{**sw._cols, **extra, probe.ENTRY_INPUT: col})
-            got.append(r.stats(periods=sw.periods, freq=sw.freq)["sharpe"])
-        per.append(got)
-    return np.nanmax(np.array(per), axis=0), len(per)
+            return r.stats(periods=sw.periods, freq=sw.freq)["sharpe"]
+
+        own[row] = sharpe(shifted_entries(res, start, None))
+        per.append([sharpe(shifted_entries(res, start, shift_u(seed, j))) for j in range(runs)])
+    return np.nanmax(np.array(per), axis=0), len(per), own
 
 
 FORK_LOOP = """
@@ -603,7 +613,8 @@ class Control(unittest.TestCase):
             if HAS_RUST:  # Rust == Python, bit for bit
                 np.testing.assert_array_equal(runs["python", seed], runs["rust", seed])
         sw = self.sw
-        overall = int(sw.table["sharpe"].astype(float).idxmax())
+        everyone = quiet(sw.random_entry_control, runs=1, sample=None, workers=1)
+        overall = everyone["best"]
         outside = next(s for s in range(20) if overall not in
                        quiet(sw.random_entry_control, runs=1, sample=3, seed=s, workers=1)["sample"])
         c = quiet(sw.random_entry_control, runs=1, sample=3, seed=outside, workers=1)
@@ -611,13 +622,14 @@ class Control(unittest.TestCase):
 
     def check_best_vs_best(self, sw, seed):
         c = quiet(sw.random_entry_control, runs=4, sample=4, seed=seed, workers=1)
-        want, k = independent_runs(sw, c["sample"], 4, seed)
+        want, k, own = independent_runs(sw, c["sample"], 4, seed)
         np.testing.assert_array_equal(c["runs"], want)
         self.assertEqual(c["with_entries"], k)
-        self.assertEqual(c["backtests"], 4 * k)
-        sr = sw.table["sharpe"].astype(float)
-        self.assertEqual(c["best"], int(sr[c["sample"]].idxmax()))
-        self.assertEqual(c["sharpe"], sr[c["best"]])
+        self.assertEqual(c["backtests"], 5 * k)  # each run, and the unshifted rerun
+        reruns = pd.Series(own)
+        self.assertEqual(c["best"], int(reruns.idxmax()))  # the best unshifted rerun, among the sample
+        self.assertEqual(c["sharpe"], reruns[c["best"]])
+        self.assertEqual(c["table_sharpe"], float(sw.table.at[c["best"], "sharpe"]))
         self.assertEqual(c["percentile"], float((c["runs"] < c["sharpe"]).mean() * 100))
         return c["runs"]
 
@@ -755,7 +767,7 @@ class Control(unittest.TestCase):
         sw = run(F.hold_factory, F.hand_data(), settings=settings, workers=1, periods=365, freq="D")
         c = quiet(sw.random_entry_control, runs=3, sample=None, workers=1)
         self.assertEqual(c["with_entries"], 3)
-        want, _ = independent_runs(sw, [0, 2, 3], 3, 0)
+        want, _, _ = independent_runs(sw, [0, 2, 3], 3, 0)
         np.testing.assert_array_equal(c["runs"], want)
         none = run(F.hold_factory, F.hand_data(), settings=[{"side": 0.0}, {"side": 0.0, "n": 2.0}], workers=1,
                    periods=365, freq="D")
@@ -769,7 +781,7 @@ class Control(unittest.TestCase):
         for engine in ENGINES:
             sw = run(F.orders_factory, p, settings=settings, workers=1, periods=24 * 365, freq="h", engine=engine)
             c = quiet(sw.random_entry_control, runs=3, sample=3, seed=2, workers=1)
-            want, _ = independent_runs(sw, c["sample"], 3, 2)
+            want, _, _ = independent_runs(sw, c["sample"], 3, 2)
             np.testing.assert_array_equal(c["runs"], want)
             got[engine] = c
         if len(got) == 2:
@@ -803,7 +815,205 @@ class Control(unittest.TestCase):
         c = quiet(self.sw.random_entry_control, runs=2, sample=4, workers=1)
         self.assertEqual(rep["control_percentile"], c["percentile"])
         self.assertEqual(rep["control_sample"], 4)
+        self.assertEqual(rep["control_best"], c["best"])
+        self.assertEqual(rep["control_best_sharpe"], c["sharpe"])
+        self.assertEqual(rep["control_best_table_sharpe"], c["table_sharpe"])
         self.assertNotIn("control_percentile", quiet(self.sw.report, draws=200).index)
+
+    def test_report_says_when_the_rerun_differs(self):
+        """A limit entry can rest, so its rerun on rebuilt entries differs from its backtest (§17.3): the
+        report gives both Sharpe ratios, and a note."""
+        df = F.single(T=500, seed=8)
+        for seed in range(40):
+            sw = run(F.orders_factory, df, grid={"seed": [seed]}, workers=1, periods=24 * 365, freq="h")
+            c = quiet(sw.random_entry_control, runs=1, workers=1)
+            if c["sharpe"] != c["table_sharpe"]:
+                break
+        else:
+            self.fail("no structure whose rerun differs")
+        rep = quiet(sw.report, draws=200, control_runs=1, workers=1)
+        self.assertEqual(rep["control_best_sharpe"], c["sharpe"])
+        self.assertEqual(rep["control_best_table_sharpe"], c["table_sharpe"])
+        self.assertTrue(any("rerun on its rebuilt entries" in n for n in rep["notes"]))
+        same = quiet(self.sw.report, draws=200, control_runs=1, control_sample=4, workers=1)
+        if same["control_best_sharpe"] == same["control_best_table_sharpe"]:
+            self.assertFalse(any("rebuilt entries" in n for n in same["notes"]))
+
+
+# ----------------------------------------------------------------------------- the shared shift (§17)
+MARKS = {3: 1.0, 7: -1.0, 12: 1.0, 20: -1.0}  # entry signals on bars 3, 7, 12, 20: fills on 4, 8, 13, 21
+
+
+def column_of(entry):
+    return {int(b): float(entry[b]) for b in np.flatnonzero(entry)}
+
+
+def recorded_runs(fn, *args, **kw):
+    """``fn`` with ``_control_runs`` recorded: ({row: (rerun Sharpe, runs)}, fn's result). Inline only."""
+    seen = {}
+    real = S._control_runs
+
+    def record(token, row, *a):
+        got = real(token, row, *a)
+        if got[1] is not None:
+            seen[row] = got[1]
+        return got
+
+    with mock.patch.object(S, "_control_runs", record):
+        out = quiet(fn, *args, **kw)
+    return seen, out
+
+
+def calibration(experiments=40, runs=10):
+    """§17.4 in small: structure 3 (always in the market, reversing on every signal, no stops) on a 3 x 3 grid
+    whose entries come from an independent price path, so entry timing carries nothing. Returns the real best's
+    percentiles, one per experiment."""
+    kw = dict(workers=4, start_method="fork") if HAS_FORK else dict(workers=1)
+    out = []
+    for e in range(experiments):
+        sw = run(F.null_factory, F.null_data(e, T=400), grid={"fast": [3, 7, 11], "slow": [15, 30, 45]},
+                 periods=24 * 365 * 4, freq="h", **kw)
+        out.append(quiet(sw.random_entry_control, runs=runs, sample=None, seed=e, **kw)["percentile"])
+    return np.array(out)
+
+
+class SharedShift(unittest.TestCase):
+    """The control's random entries (design 0017, §17): one shared circular shift per run."""
+
+    def test_known_answers(self):
+        """A hand-built setting's entries, rebuilt from its fills, and its shifted columns by hand: start 5 on
+        60 bars, so the room is bars 5 to 58 (R = 54), and the entry on bar 3 sits at offset 52 (it wraps)."""
+        prog = F.marks_factory()
+        res = quiet(prog.backtest, F.marks_data(MARKS))
+        self.assertEqual(np.flatnonzero(np.isfinite(res.bars["entry_price"].to_numpy())).tolist(), [4, 8, 13, 21])
+        (rows, room, at, offsets, sides), = S._shift_plan(res, 5, 1)
+        self.assertEqual(room.tolist(), list(range(5, 59)))
+        self.assertEqual(at.tolist(), [3, 7, 12, 20])
+        self.assertEqual(offsets.tolist(), [52, 2, 7, 15])
+        self.assertEqual(sides.tolist(), [1.0, -1.0, 1.0, -1.0])
+        self.assertEqual(column_of(S._shifted([(rows, room, at, offsets, sides)], 60, None)), MARKS)
+        plan = S._shift_plan(res, 5, 1)
+        # u = 0: s = 1. Offsets 53, 3, 8, 16: bars 58, 8, 13, 21
+        self.assertEqual(column_of(S._shifted(plan, 60, 0)), {58: 1.0, 8: -1.0, 13: 1.0, 21: -1.0})
+        # u = 52: s = 53. Offsets 51, 1, 6, 14: bars 56, 6, 11, 19 (each wraps round the end of the room)
+        self.assertEqual(column_of(S._shifted(plan, 60, 52)), {56: 1.0, 6: -1.0, 11: 1.0, 19: -1.0})
+        # u = 53: s = 1 + (53 mod 53) = 1, as u = 0; never a shift of 0
+        self.assertEqual(column_of(S._shifted(plan, 60, 53)), column_of(S._shifted(plan, 60, 0)))
+        for u in range(200):
+            self.assertNotEqual(column_of(S._shifted(plan, 60, u)), MARKS)
+        # a collision: marks on bars 3 and 57 both sit at offset 52; shifted, they land on one row and the later
+        # (bar 57's short) is kept
+        both = quiet(prog.backtest, F.marks_data({3: 1.0, 57: -1.0}))
+        clash = S._shift_plan(both, 5, 1)
+        self.assertEqual(clash[0][3].tolist(), [52, 52])
+        self.assertEqual(column_of(S._shifted(clash, 60, 0)), {58: -1.0})
+        self.assertEqual(column_of(S._shifted(clash, 60, None)), {3: 1.0, 57: -1.0})
+        # start 0: no wrap from before start; R = 59, u = 57: s = 58, offsets 3, 7, 12, 20 -> 2, 6, 11, 19
+        self.assertEqual(column_of(S._shifted(S._shift_plan(res, 0, 1), 60, 57)),
+                         {2: 1.0, 6: -1.0, 11: 1.0, 19: -1.0})
+
+    def test_known_answers_end_to_end(self):
+        """The control's runs are the backtests of those columns, its real side the unshifted rerun, which here
+        is the backtest itself."""
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                sw = run(F.marks_factory, F.marks_data(MARKS), settings=[{"k": 1.0}], workers=1, periods=365,
+                         freq="D", engine=engine)
+                c = quiet(sw.random_entry_control, runs=5, seed=7, start=5, workers=1)
+                prog = F.marks_factory()
+                probe = prog.with_entries()
+                want = []
+                for j in range(5):
+                    s = 1 + shift_u(7, j) % 53
+                    entry = np.zeros(60)
+                    for b, side in MARKS.items():
+                        entry[5 + ((b - 5) % 54 + s) % 54] = side
+                    r = quiet(probe.backtest, F.marks_data(MARKS), engine=engine, **{probe.ENTRY_INPUT: entry})
+                    want.append(r.stats(periods=365, freq="D")["sharpe"])
+                np.testing.assert_array_equal(c["runs"], want)
+                self.assertEqual(c["sharpe"], c["table_sharpe"])
+                self.assertEqual(c["table_sharpe"], float(sw.table.at[0, "sharpe"]))
+
+    def test_run_count(self):
+        """R - 1 distinct shifts: 53 runs are allowed on a room of 54 bars, 54 are refused, saying why."""
+        sw = run(F.marks_factory, F.marks_data(MARKS), settings=[{"k": 1.0}], workers=1, periods=365, freq="D")
+        self.assertEqual(len(quiet(sw.random_entry_control, runs=53, start=5, workers=1)["runs"]), 53)
+        with self.assertRaisesRegex(ValueError, r"54 bars, so it allows 53 distinct shifts.*runs=54"):
+            quiet(sw.random_entry_control, runs=54, start=5, workers=1)
+
+    def test_panel_known_answers(self):
+        """One u for every instrument. A and C have the same room (bars 5 to 58, R = 54), so the same shift: their
+        entries on the same timestamps stay together. B lists on bar 10 (its room is its own bars 5 to 48,
+        R = 44) and gets its own shift from the same u."""
+        marks = {"A": {3: 1.0, 30: -1.0}, "B": {12: 1.0, 25: -1.0}, "C": {3: 1.0, 30: -1.0}}
+        p = F.marks_panel(marks, listed={"B": 10})
+        prog = F.marks_factory(sleeves=3)
+        res = quiet(prog.backtest, p)
+        ts = p.index.get_level_values(0).unique().sort_values()
+
+        def shifted(u):
+            col = pd.Series(S._shifted(S._shift_plan(res, 5, 1), len(res.bars), u), index=res.bars.index)
+            return {(int(ts.get_loc(t)), name): v for (t, name), v in col[col != 0].items()}
+
+        self.assertEqual(shifted(None), {(3, "A"): 1.0, (30, "A"): -1.0, (12, "B"): 1.0, (25, "B"): -1.0,
+                                         (3, "C"): 1.0, (30, "C"): -1.0})
+        # u = 0: s = 1 for both rooms. A, C: offsets 52, 25 -> 53, 26: bars 58, 31. B: own bars 2, 15 at offsets
+        # 41, 10 -> 42, 11: own bars 47, 16, which are bars 57, 26.
+        self.assertEqual(shifted(0), {(58, "A"): 1.0, (31, "A"): -1.0, (57, "B"): 1.0, (26, "B"): -1.0,
+                                      (58, "C"): 1.0, (31, "C"): -1.0})
+        # u = 100: A, C: s = 1 + 100 mod 53 = 48: offsets 46, 19, bars 51, 24. B: s = 1 + 100 mod 43 = 15:
+        # offsets 12, 25, own bars 17, 30, bars 27, 40.
+        self.assertEqual(shifted(100), {(51, "A"): 1.0, (24, "A"): -1.0, (27, "B"): 1.0, (40, "B"): -1.0,
+                                        (51, "C"): 1.0, (24, "C"): -1.0})
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                sw = run(F.marks_factory, p, settings=[{"k": 1.0, "sleeves": 3}], workers=1, periods=365, freq="D",
+                         engine=engine)
+                c = quiet(sw.random_entry_control, runs=4, seed=3, start=5, workers=1)
+                np.testing.assert_array_equal(c["runs"], independent_runs(sw, [0], 4, 3, start=5)[0])
+                self.assertEqual(len(quiet(sw.random_entry_control, runs=43, start=5, workers=1)["runs"]), 43)
+                with self.assertRaisesRegex(ValueError, r"instrument 'B'.*44 bars.*43 distinct shifts"):
+                    quiet(sw.random_entry_control, runs=44, start=5, workers=1)
+
+    def test_identical_settings(self):
+        """Different programs that trade identically get the same column in every run, so the maximum is one
+        setting's shifted run: the control of the grid equals the control of one of them."""
+        df = F.single(T=400, seed=8)
+        grid = run(F.branch_factory, df, grid={"k": [2.0, 3.0, 4.0]}, workers=1, periods=24 * 365, freq="h")
+        self.assertEqual(grid.table["same_as"].notna().sum(), 0)  # three distinct programs
+        one = run(F.branch_factory, df, grid={"k": [2.0]}, workers=1, periods=24 * 365, freq="h")
+        seen, c = recorded_runs(grid.random_entry_control, runs=6, sample=None, seed=5, workers=1)
+        alone = quiet(one.random_entry_control, runs=6, sample=None, seed=5, workers=1)
+        self.assertEqual(sorted(seen), [0, 1, 2])
+        for row in (1, 2):
+            np.testing.assert_array_equal(seen[row][1], seen[0][1])
+            self.assertEqual(seen[row][0], seen[0][0])
+        np.testing.assert_array_equal(c["runs"], alone["runs"])
+        self.assertEqual(c["sharpe"], alone["sharpe"])
+        self.assertEqual(c["percentile"], alone["percentile"])
+
+    def test_the_sample_doesnt_matter(self):
+        """A setting's runs depend only on (seed, run): the same whichever other settings were sampled."""
+        sw = run(F.orders_factory, F.single(T=500, seed=8),
+                 settings=F.random_grid(7, 10, seed=list(range(10)), fast=[2, 3, 5, 8], slow=[10, 20, 30]),
+                 workers=1, periods=24 * 365, freq="h")
+        everyone, _ = recorded_runs(sw.random_entry_control, runs=3, sample=None, seed=2, workers=1)
+        samples = set()
+        for sample in (2, 3, 5):
+            some, c = recorded_runs(sw.random_entry_control, runs=3, sample=sample, seed=2, workers=1)
+            samples.add(tuple(c["sample"]))
+            self.assertTrue(some)
+            for row, (own, out) in some.items():
+                self.assertEqual(own, everyone[row][0])
+                np.testing.assert_array_equal(out, everyone[row][1])
+        self.assertEqual(len(samples), 3)
+
+    def test_calibration(self):
+        """§17.4 in small: under a true null the real best's mean percentile is within three standard errors of
+        50% (40 experiments, 10 runs each). The as-built control gave about 7% on this structure."""
+        p = calibration()
+        se = p.std(ddof=1) / math.sqrt(len(p))
+        self.assertLess(abs(p.mean() - 50.0), 3 * se, f"mean percentile {p.mean():.1f}% (se {se:.1f})")
 
 
 # ----------------------------------------------------------------------------- W0908
@@ -872,6 +1082,35 @@ def _single_run(ctx, mode, n, method, tasks):
     return [g if i == first else (g[0], None, g[2]) for i, g in enumerate(got)]
 
 
+def _as_built_draw(plan, res, data, cols, seed, j, row):
+    """Planted: phase 3's draw (§15), random entries per setting from default_rng([seed, j, row]), independent
+    across settings."""
+    rng = np.random.default_rng([seed, j, row])
+    entry = np.zeros(len(res.bars))
+    for _, room, _, _, sides in plan:
+        entry[rng.choice(room, size=len(sides), replace=False)] = rng.permutation(sides)
+    return S._entry_input(entry, res, data, cols)
+
+
+def _shift_per_setting(plan, res, data, cols, seed, j, row):
+    """Planted: the shift drawn per setting, (seed, j, row), not shared by the run."""
+    u = int(np.random.default_rng([seed, j, row]).integers(2 ** 62))
+    return S._entry_input(S._shifted(plan, len(res.bars), u), res, data, cols)
+
+
+_REAL_SHIFTED = S._shifted
+
+
+def _shift_of_zero_allowed(plan, n, u):
+    """Planted: s = u mod R, so a run can be the real entries."""
+    if u is None:
+        return _REAL_SHIFTED(plan, n, None)
+    entry = np.zeros(n)
+    for _, room, _, offsets, sides in plan:
+        entry[room[(offsets + u % len(room)) % len(room)]] = sides
+    return entry
+
+
 class PlantedBugs(unittest.TestCase):
     """Planted bugs for phase 3, each caught by the tests above (and reverted)."""
 
@@ -892,6 +1131,24 @@ class PlantedBugs(unittest.TestCase):
             case = Control("test_best_vs_best")
             Control.setUpClass()
             self.caught(case.test_best_vs_best)
+
+    def test_as_built_draw(self):
+        """Phase 3's independent draws: the calibration test fails (the mean percentile falls about five
+        standard errors below 50%), and so does the identical-settings test."""
+        with mock.patch.object(S, "_control_column", _as_built_draw):
+            self.caught(SharedShift("test_calibration").test_calibration)
+            self.caught(SharedShift("test_identical_settings").test_identical_settings)
+
+    def test_shift_per_setting(self):
+        if not hasattr(Control, "sws"):
+            Control.setUpClass()
+        with mock.patch.object(S, "_control_column", _shift_per_setting):
+            self.caught(SharedShift("test_identical_settings").test_identical_settings)
+            self.caught(Control("test_best_vs_best").test_best_vs_best)
+
+    def test_shift_of_zero(self):
+        with mock.patch.object(S, "_shifted", _shift_of_zero_allowed):
+            self.caught(SharedShift("test_known_answers").test_known_answers)
 
 
 if __name__ == "__main__":

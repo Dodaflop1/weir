@@ -280,6 +280,67 @@ def hold_factory(side=1.0, n=1.0, pv=1.0, ticked=False, capital=10_000.0):
     return Strategy(rules, "hold", size=size, costs=costs, capital=capital)
 
 
+def marks_factory(k=1.0, sleeves=None):
+    """Enters on the data's ``sig`` column (+1, -1, 0), reversing: with alternating sides, a fill on the bar
+    after every mark, so a setting's real entries are the marks. ``k`` (> 0) changes the program, not the
+    trades."""
+
+    def rules(open: Price, high: Price, low: Price, close: Price, sig: Ratio) -> Orders:
+        return Orders(entry=where(sig * k > 0.0, 1.0, where(sig * k < 0.0, -1.0, 0.0)), when_in_position="reverse")
+
+    return Strategy(rules, "marks", size=units(1), capital=10_000.0, sleeves=sleeves)
+
+
+def marks_data(marks, T=60):
+    """``hand_data`` with a ``sig`` column holding ``marks`` ({bar: side})."""
+    df = hand_data(T).copy()
+    sig = np.zeros(T)
+    for b, side in marks.items():
+        sig[b] = side
+    df["sig"] = sig
+    return df
+
+
+def marks_panel(marks, T=60, listed=None):
+    """A long panel of ``hand_data``-like bars, one instrument per key of ``marks`` ({name: {bar: side}}),
+    each listing at ``listed[name]`` (bar 0 by default) and trading to the end."""
+    listed = listed or {}
+    frames = []
+    base = hand_data(T)
+    for j, (name, m) in enumerate(marks.items()):
+        df = base.iloc[listed.get(name, 0):].copy()
+        df[["open", "high", "low", "close"]] += 10.0 * j
+        sig = np.zeros(T)
+        for b, side in m.items():
+            sig[b] = side
+        df["sig"] = sig[listed.get(name, 0):]
+        df["instrument"] = name
+        frames.append(df)
+    out = pd.concat(frames).set_index("instrument", append=True).sort_index()
+    out.index.names = [None, None]
+    return out
+
+
+def null_factory(fast=5, slow=20):
+    """§17.4's structure 3 on a true null: an EMA crossover that reverses on every signal, with no stops (always
+    in the market), its signal computed on the column ``a`` (another price path) and traded on the data's own
+    prices. The settings' entries are as correlated as a real grid's, and carry no information."""
+
+    def rules(open: Price, high: Price, low: Price, close: Price, a: Price) -> Orders:
+        f, s = ema(a, fast), ema(a, slow)
+        entry = where((f > s) & (lag(f, 1) <= lag(s, 1)), 1.0, where((f < s) & (lag(f, 1) >= lag(s, 1)), -1.0, 0.0))
+        return Orders(entry=entry, when_in_position="reverse")
+
+    return Strategy(rules, "null", size=units(1), capital=100_000.0)
+
+
+def null_data(seed, T=1000):
+    """Two independent random paths: the traded bars, and ``a``, the path the entries are computed on."""
+    df = ohlc(T=T, seed=10_000 + seed)
+    df["a"] = ohlc(T=T, seed=20_000 + seed)["close"].to_numpy()
+    return df
+
+
 @functools.lru_cache(maxsize=None)
 def hand_data(T=60, step=0.5):
     """Daily bars whose open and close are 100 + step * t: every price is known (and on a 0.25 grid)."""
