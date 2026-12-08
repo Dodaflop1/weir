@@ -1509,7 +1509,8 @@ def rolling_median(x, n, t=None) -> Expr:
 
     The same window rules as ``rolling_mean``: a count window is NaN until ``n``
     ticks have been seen and while a NaN is inside it; a time window ``(t - w, t]``
-    skips NaNs and is NaN only when empty. Infinities are values. An even count
+    skips NaNs and is NaN only when empty. Infinities are values (the mean of
+    ``-inf`` and ``inf`` is NaN, of ``inf`` and ``inf`` is ``inf``). An even count
     is the mean of the two middle values. A ticked price becomes a plain ``Price``
     (for a median on the grid, ``rolling_quantile(x, n, 0.5, interpolation="lower")``)."""
     return _order("rolling_median", ORDER_MEDIAN, x, n, caller_loc(), t)
@@ -1524,7 +1525,10 @@ def rolling_quantile(x, n, q, interpolation="linear", t=None) -> Expr:
     (Hyndman–Fan type 1, Pine's ``ta.percentile_nearest_rank``: the value at
     sorted index ``ceil(q·k) - 1``, reading ``q`` as the decimal written). The
     modes that select a window value keep a ticked price's tick; ``"linear"`` and
-    ``"midpoint"`` give a plain ``Price``. Window rules as ``rolling_median``."""
+    ``"midpoint"`` give a plain ``Price``. Window rules as ``rolling_median``.
+    Infinities are values, but an interpolation between two of them is NaN,
+    equal ones included (``[inf, inf]`` at ``q=0.3``: ``inf + (inf - inf) * 0.3``);
+    the selecting modes return the infinity."""
     return _order("rolling_quantile", ORDER_QUANTILE, x, n, caller_loc(), t, q=q, interpolation=interpolation)
 
 
@@ -1626,7 +1630,9 @@ def rolling_regression(y, n, x=None, t=None, on=None) -> Regression:
     per bar; on a time window ``x`` is the time, and ``slope`` is ``y`` per
     ``Duration``. Returns a :class:`Regression` (``.slope``, ``.intercept``,
     ``.fitted``, ``.residual``, ``.r2``). ``slope`` is NaN when ``x`` is constant in
-    the window, ``r2`` when either is. Window rules as ``rolling_cov``."""
+    the window, ``r2`` when either is (exactly: a window that becomes constant by
+    sliding is recognised, as pandas' ``roll_var`` does, not left to rounding). ``r2``
+    is at most 1. Window rules as ``rolling_cov``."""
     loc = caller_loc()
     clock = None if on is None else _on_clock(on, loc)
     nodes = None

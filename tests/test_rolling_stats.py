@@ -669,10 +669,34 @@ class HandCases(unittest.TestCase):
         self.assertSeries(self.run1(lambda a, b: weir.rolling_rank(a, 3), x), [NAN, NAN, 2.0, 2.0])
         self.assertSeries(self.run1(lambda a, b: weir.rolling_quantile(a, 2, 0.5, interpolation="midpoint"),
                                     [-inf, inf]), [NAN, NAN])
+        # between two equal infinities too: inf + (inf - inf) * 0.3 is NaN (D3's expression); the median of
+        # [inf, inf] is (inf + inf) / 2, inf; a selecting mode returns the infinity
+        self.assertSeries(self.run1(lambda a, b: weir.rolling_quantile(a, 2, 0.3), [inf, inf]), [NAN, NAN])
+        self.assertSeries(self.run1(lambda a, b: weir.rolling_median(a, 2), [inf, inf]), [NAN, inf])
+        self.assertSeries(self.run1(lambda a, b: weir.rolling_quantile(a, 2, 0.3, interpolation="lower"),
+                                    [inf, inf]), [NAN, inf])
         # co-moments: NaN while an infinity is in the window, as `TimeVar`
         self.assertSeries(self.run1(lambda a, b: weir.rolling_cov(a, b, 2), [1.0, inf, 2.0, 3.0], [1.0, 2.0, 3.0, 5.0]),
                           [NAN, NAN, NAN, 1.0])
         self.assertSeries(self.run1(lambda a, b: weir.rolling_meandev(a, 2), [1.0, inf, 2.0, 4.0]), [NAN, NAN, NAN, 1.0])
+
+    def test_constant_by_sliding(self):
+        """The reviewer's case: n = 10, x = 0..13 then 13 held; at row 23 the window is all 13."""
+        x = np.concatenate([np.arange(14.0), np.full(20, 13.0)])
+        y = np.random.default_rng(0).normal(size=34)
+        for build, want in ((lambda a, b: weir.rolling_regression(b, 10, x=a).slope, NAN),
+                            (lambda a, b: weir.rolling_regression(b, 10, x=a).r2, NAN),
+                            (lambda a, b: weir.rolling_corr(a, b, 10), NAN),
+                            (lambda a, b: weir.rolling_cov(a, b, 10), 0.0)):
+            got = self.run1(build, x, y)
+            self.assertTrue(bits_equal(got[22:], [want] * 12), list(got[20:]))
+        # a time window: x holds at 5 from the fourth tick; the 4s window holds only 5s from t = 7s
+        t = [T0 + s * SEC for s in range(12)]
+        xs = [1.0, 2.0, 4.0] + [5.0] * 9
+        ys = list(np.random.default_rng(1).normal(size=12))
+        got = self.run1(lambda a, b, ts: weir.rolling_regression(b, "4s", x=a, t=ts).slope, xs, ys, t)
+        self.assertTrue(np.isnan(got[6:]).all() and not np.isnan(got[1:6]).any(), list(got))
+        check_constant_by_sliding()
 
     def test_constant_windows(self):
         x, y = [1.0, 2.0, 3.0, 4.0], [5.0, 5.0, 5.0, 7.0]
@@ -1108,6 +1132,43 @@ def check_counter_shift(start=2 ** 40, T=600):
         check(bits_equal(a, b), f"kind {kind}: the outputs depend on the counter's offset")
 
 
+def check_constant_by_sliding(seed=0):
+    """A window that becomes constant by sliding (D7, §3.2): slope, corr and r2 are NaN and cov exactly 0 on
+    every row whose window's x (or y) is constant, count and time windows, however the add/remove updates round."""
+    rng = np.random.default_rng(seed)
+    T = 400
+    x = np.round(rng.normal(0, 3, T))
+    y = rng.normal(0, 1, T)
+    for i in range(0, T, 37):  # stretches where x, then y, holds still for longer than the windows
+        x[i:i + 25] = x[i]
+        y[i + 12:i + 30] = y[i + 12]
+    t = times(seed, T)
+
+    def build(a, b, ts=None):
+        kw = {"t": ts} if ts is not None else {}
+        n = "12s" if ts is not None else 10
+        reg = weir.rolling_regression(b, n, x=a, **kw)
+        return {"cov": weir.rolling_cov(a, b, n, **kw), "corr": weir.rolling_corr(a, b, n, **kw),
+                "slope": reg.slope, "r2": reg.r2}
+    for timed in (False, True):
+        got = backtest(make_signal(build, timed), x, y, t if timed else None)
+        for i in range(T):
+            if timed:
+                inside = (t > t[i] - 12 * SEC) & (t <= t[i])
+            else:
+                inside = np.zeros(T, dtype=bool)
+                inside[max(0, i - 9):i + 1] = i >= 9
+            if inside.sum() < 2:
+                continue
+            fx, fy = np.ptp(x[inside]) == 0, np.ptp(y[inside]) == 0
+            if fx or fy:
+                label = f"timed={timed} row {i}"
+                check(got["cov"][i] == 0.0, f"{label}: cov {got['cov'][i]!r}")
+                check(math.isnan(got["corr"][i]) and math.isnan(got["r2"][i]), f"{label}: corr/r2 not NaN")
+                if fx:
+                    check(math.isnan(got["slope"][i]), f"{label}: slope {got['slope'][i]!r}")
+
+
 def check_corr_clamped():
     """Exactly linear data whose correlation rounds to 1 + 1 ulp unclamped."""
     x = np.random.default_rng(0).normal(size=40)
@@ -1126,6 +1187,7 @@ class PlantedBugs(unittest.TestCase):
             check_fn(*args, **kwargs)
 
     def test_the_checks_pass(self):
+        check_constant_by_sliding()
         check_counter_shift()
         check_corr_clamped()
         check_sorted_rebuilt_on_load()
@@ -1245,16 +1307,29 @@ class PlantedBugs(unittest.TestCase):
         with mock.patch.object(E._CoMoments, "value", value):
             self.caught(check_co_pandas_and_polyfit)
 
-    def test_corr_not_clamped(self):
+    def _unclamped(self, which):
         real = E._CoMoments.value
 
         def value(self, kind, has_x, x, y):
-            if kind in (1, 6) and self.k >= 2 and self.cxx > 0 and self.cyy > 0:
+            if kind == which and self.k >= 2 and self.cxx > 0 and self.cyy > 0 and min(self.rx, self.ry) < self.k:
                 return (self.cxy / math.sqrt(self.cxx * self.cyy) if kind == 1
                         else self.cxy * self.cxy / (self.cxx * self.cyy))
             return real(self, kind, has_x, x, y)
-        with mock.patch.object(E._CoMoments, "value", value):
+        return mock.patch.object(E._CoMoments, "value", value)
+
+    def test_corr_not_clamped(self):
+        with self._unclamped(1):
             self.caught(check_corr_clamped)
+
+    def test_r2_not_clamped(self):
+        """r2 <= 1 is an amendment to §3.2 (exactly linear data gives 1 + 1 ulp, as corr does)."""
+        with self._unclamped(6):
+            self.caught(check_corr_clamped)
+
+    def test_no_run_of_equal_values(self):
+        """Without pandas' `num_consecutive_same_value`, a window constant by sliding keeps a residue."""
+        with mock.patch.object(E._CoMoments, "_runs", lambda self, x, y: None):
+            self.caught(check_constant_by_sliding)
 
     def test_sorted_window_saved_and_read_back(self):
         """The sorted array written and read instead of rebuilt: a changed ring then loads beside a stale one."""

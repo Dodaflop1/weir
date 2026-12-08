@@ -1166,14 +1166,26 @@ class _CoMoments:
     """Bivariate Welford add / remove on values shifted by a pivot per input,
     and the exact two-pass recompute that re-centres both (design 0019, D5)."""
 
-    __slots__ = ("k", "px", "py", "mx", "my", "cxx", "cyy", "cxy")
+    # A window that becomes constant by sliding keeps a rounding residue in Cxx (or Cyy) until the next
+    # recompute, so `Cxx <= 0` alone wouldn't make its slope NaN. As pandas' `roll_var` does with
+    # `num_consecutive_same_value`, the run of equal x (and of equal y) among the latest pairs added says
+    # when the window is constant: a run of at least k pairs makes Cxx (Cyy) exactly 0, and Cxy with it.
+    __slots__ = ("k", "px", "py", "mx", "my", "cxx", "cyy", "cxy", "lx", "ly", "rx", "ry")
 
     def __init__(self):
         self.k = 0
         self.px = self.py = NAN
         self.mx = self.my = self.cxx = self.cyy = self.cxy = 0.0
+        self.lx = self.ly = NAN  # the latest pair added
+        self.rx = self.ry = 0    # how many pairs in a row, ending with it, have its x (its y)
+
+    def _runs(self, x, y):
+        self.rx = min(self.rx + 1, _MAX_COUNTER) if x == self.lx else 1
+        self.ry = min(self.ry + 1, _MAX_COUNTER) if y == self.ly else 1
+        self.lx, self.ly = x, y
 
     def add(self, x, y):
+        self._runs(x, y)
         if self.k == 0:
             self.px, self.py = x, y
         dx, dy = x - self.px, y - self.py
@@ -1230,9 +1242,13 @@ class _CoMoments:
         k = self.k
         if k < 2:
             return NAN
-        if kind == 0:
-            return self.cxy / (k - 1)
         cxx, cyy, cxy = self.cxx, self.cyy, self.cxy
+        if self.rx >= k:  # x constant in the window: exactly 0 (see the class comment)
+            cxx = cxy = 0.0
+        if self.ry >= k:
+            cyy = cxy = 0.0
+        if kind == 0:
+            return cxy / (k - 1)
         if kind == 1 or kind == 6:
             if cxx <= 0.0 or cyy <= 0.0:
                 return NAN
@@ -1253,11 +1269,30 @@ class _CoMoments:
         return y - fitted if kind == 5 else fitted
 
     def save(self, w) -> None:
-        for v in (self.px, self.py, self.mx, self.my, self.cxx, self.cyy, self.cxy):
+        for v in (self.px, self.py, self.mx, self.my, self.cxx, self.cyy, self.cxy, self.lx, self.ly):
             w.f64(v)
+        w.u64(self.rx)
+        w.u64(self.ry)
 
     def load(self, r) -> None:
-        self.px, self.py, self.mx, self.my, self.cxx, self.cyy, self.cxy = (r.f64() for _ in range(7))
+        (self.px, self.py, self.mx, self.my, self.cxx, self.cyy, self.cxy, self.lx,
+         self.ly) = (r.f64() for _ in range(9))
+        self.rx, self.ry = r.u64(), r.u64()
+
+    def check_runs(self, r, pairs: list) -> None:
+        """Loaded runs that agree with the window's finite complete ``pairs``, oldest first: the latest is
+        (lx, ly), and each run is the number of trailing pairs with its value, or more once it covers them all."""
+        r.check(self.rx <= _MAX_COUNTER and self.ry <= _MAX_COUNTER, "a run of equal values out of range")
+        if not pairs:
+            return
+        r.check(pairs[-1] == (self.lx, self.ly), "the latest pair differs from the window's")
+        for run, values, last in ((self.rx, [a for a, _ in pairs], self.lx), (self.ry, [b for _, b in pairs], self.ly)):
+            trailing = 0
+            for v in reversed(values):
+                if v != last:
+                    break
+                trailing += 1
+            r.check(min(run, len(values)) == trailing, "a run of equal values that doesn't match the window")
 
 
 def _pair_kind(x, y) -> int:
@@ -1340,6 +1375,8 @@ class RollCo:
         window = [_pair_kind(a, b) for a, b in pairs[:self.count]]
         r.check(self.nans == window.count(1) and self.infs == window.count(2) and k == window.count(0),
                 "pair counts that don't match the window")
+        order = [(self.head + j) % n for j in range(n)] if self.count == n else range(self.count)
+        self.m.check_runs(r, [(self.bx[i], self.by[i]) for i in order if _pair_kind(self.bx[i], self.by[i]) == 0])
         if not self.has_x:  # the counter's last values, oldest first
             seen = [self.row - self.count + j for j in range(self.count)]
             order = [(self.head + j) % n for j in range(self.count)] if self.count == n else range(self.count)
@@ -1412,6 +1449,7 @@ class TimeCo:
         self.m.k = k
         finite = sum(1 for _, a, b in dq if _pair_kind(a, b) == 0)
         r.check(k == finite and self.infs == len(dq) - finite, "pair counts that don't match the window")
+        self.m.check_runs(r, [(a, b) for _, a, b in dq if _pair_kind(a, b) == 0])
         r.check(self.since < max(len(dq), 1), "a recompute counter out of range")
 
 
@@ -3052,7 +3090,8 @@ _TAGS = {
     "cummax": 7, "cummin": 7, "expmean": 8, "expstd": 8, "ffill": 9, "barssince": 10, "rcount": 11,
     "icumsum": 20, "irsum": 21,
     "trsum": 30, "trmean": 30, "trvar": 31, "trstd": 31, "trmin": 32, "trmax": 32, "tema": 33,
-    # design 0019: provisional until its phase 2 gives Rust the same kernels (and these tags)
+    # design 0019: Python only until its phase 2, which must keep these tags and the kernels' state
+    # layouts exactly (so phase-1 snapshots restore in both engines), or make phase-1 snapshots fail to load
     "rord": 12, "rco": 13, "rmdev": 14, "rwsum": 15, "trord": 34, "trco": 35,
     "scan": TAG_SCAN, "broker": TAG_BROKER, ACCOUNT: TAG_ACCOUNT, PORTFOLIO: TAG_PORTFOLIO, "tf": TAG_TF,
 }
