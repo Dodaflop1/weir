@@ -1,6 +1,6 @@
 # Design: adjusted prices that can't leak later splits and dividends (LUC-81)
 
-Status: **proposed**. Decisions D1–D10 wait for the owner's approval. Nothing here is built.
+Status: **proposed**. Decisions D1–D10 wait for the owner's approval. Nothing here is built. Revised after review to follow the wave 1 cross-doc decisions: 0023's known-at rule and event queue, 0022's broker flag word, IR 18 (provisional), codes W0214–W0219 and W0911.
 
 ## 1. Problem
 
@@ -40,7 +40,7 @@ A(s) = raw(s) / M(s)
 *A* is causal, and `adj_T(s) = A(s) · M(T)` for every *T*. An expression built from adjusted prices therefore scales with M(T) raised to some power, which is its **degree**:
 
 - **Degree 0** (ratios, returns, `close / ema(close, 20)`, `log(x / lag(x, 1))`, z-scores): M(T) cancels. These are the same whatever date the data was adjusted to, so they are causal and safe.
-- **Degree ≠ 0** (an adjusted level, an adjusted ATR, an adjusted EMA): the value scales with a factor that depends on future events. Its sign is meaningful, and so is its comparison with another value of the same degree, but its size in dollars is not.
+- **Degree ≠ 0** (an adjusted level, an adjusted ATR, an adjusted EMA): the value carries an arbitrary scale. On a vendor's series that scale is *M(T)*, which depends on events after *s*: that is the lookahead. On Weir's anchored series it is *1 / M(first row)*, which is causal but depends on where the data starts, so the same rule gives different answers on a backtest from 2015 and one from 2020. Either way the level is not a price that traded. Its sign is meaningful, and so is its comparison with another value of the same degree, but its size in dollars is not.
 
 A unit system already tracks exactly this kind of exponent. Weir's units have rational exponents over base dimensions (`price`, `volume`, `time`). Adjustment becomes one more set of base dimensions, so the existing algebra decides what is causal, and the rules come down to one sentence:
 
@@ -56,22 +56,22 @@ The recommended option is first.
 
 | # | Question | Recommendation | Alternative, and why not |
 |---|---|---|---|
-| D1 | The type: `AdjustedPrice` as its own type, or `Price[adjusted=True]`? | **Its own types, `AdjustedPrice` and `AdjustedVolume`, implemented as units with adjustment dimensions** (§2, §4.1). `AdjustedPrice` is `price · adj`, and `AdjustedVolume` is `volume / adj` for splits. Their product is an ordinary `Notional`, as it should be: dollar volume doesn't change in a split. Nothing that takes a `Price` accepts an `AdjustedPrice`. | **`Price(adjusted=True)`**, spelled as in 0002 D1, since `Price[adjusted=True]` is a `SyntaxError`. (a) It reads as a variant of `Price` that can stand in for one, which is exactly the substitution to forbid. (b) A boolean can't express that adjusted volume cancels adjusted price, or that `adjusted / raw` is the future factor itself, so every operator would need special cases. (c) It would allow `Price(tick=0.01, adjusted=True)`, a contradiction: adjusted prices aren't on any grid, and 0002 D8 already rejects split-adjusted series as off-grid input. |
-| D2 | What does an adjusted value allow? | **Everything whose result has the same adjustment exponent on both sides, or exponent 0:** `+ -` and comparisons between equal types, `* /` by ratios and literals, `/` between adjusted values (giving a ratio), `lag`, `diff`, every rolling and EMA indicator, `scan` state, `where` with adjusted branches, `minimum`/`maximum`, `log`/`exp` of the resulting ratios, `as_traded`. The literals 0, NaN and ±inf are allowed next to an adjusted value, because they are scale-free: `macd > 0` is fine. | Allowing a list of named "safe" operators. That is fragile, because the next new operator would need a ruling. The unit algebra already gives the answer. |
-| D3 | What does an adjusted value refuse? | **New error W0214: an adjusted quantity meets a fixed level.** It covers a literal other than 0, NaN or ±inf (`adj > 5`); a raw price or volume (`adj - close`, where today the error would be W0201/W0202); a different adjustment (`adjusted(c, dividends=True) / adjusted(c)`, which is a future factor); and a `cs_*` operator across instruments (each instrument has its own *M*). **New error W0215: an adjusted quantity where a traded price is needed.** It covers a strategy's `open`/`high`/`low`/`close` inputs, `stop`, `target`, `limit()`, `breakeven`, sizing, `round_to_tick`/`retick`, a ticked annotation, and a signal's return value. Every message names `as_traded(x)` or a ratio as the fix (§5). | Folding the cases into W0201/W0202/W0405. The new codes let `weir explain` teach the lookahead, which these codes don't. The cost is two more codes. |
+| D1 | The type: `AdjustedPrice` as its own type, or `Price[adjusted=True]`? | **Its own types, `AdjustedPrice` and `AdjustedVolume`, implemented as units with adjustment dimensions** (§2, §4.1). `AdjustedPrice` is `price · adj`, and `AdjustedVolume` is `volume / adj` for splits. Their product is an ordinary `Notional`, as it should be: dollar volume doesn't change in a split. Nothing that takes a `Price` accepts an `AdjustedPrice`. | **`Price(adjusted=True)`**, spelled as in 0002 D1, since `Price[adjusted=True]` is a `SyntaxError`. (a) It reads as a variant of `Price` that can stand in for one, which is exactly the substitution to forbid. (b) A boolean can't express that adjusted volume cancels adjusted price, or that `adjusted / raw` is the factor *1 / M* itself rather than a price, so every operator would need special cases. (c) It would allow `Price(tick=0.01, adjusted=True)`, a contradiction: adjusted prices aren't on any grid, and 0002 D8 already rejects split-adjusted series as off-grid input. |
+| D2 | What does an adjusted value allow? | **Everything whose result has the same adjustment exponent on both sides, or exponent 0:** `+ -` and comparisons between equal types, `* /` by ratios and literals, `/` between adjusted values (giving a ratio), `lag`, `diff`, every rolling and EMA indicator, `scan` state, `where` with adjusted branches, `minimum`/`maximum`, `log`/`exp` of the resulting ratios, `as_traded`. The literals 0, NaN and ±inf are allowed next to an adjusted value, because they are scale-free: `ta.macd(adjusted(close), 12, 26, 9).hist > 0` is fine. | Allowing a list of named "safe" operators. That is fragile, because the next new operator would need a ruling. The unit algebra already gives the answer. |
+| D3 | What does an adjusted value refuse? | **New error W0214: an adjusted quantity meets a fixed level.** It covers a literal other than 0, NaN or ±inf (`adj > 5`); a raw price or volume (`adj - close`, where today the error would be W0201/W0202); a different adjustment (`adjusted(c, dividends=True) / adjusted(c)`, which is the cumulative dividend factor since the data started, or on vendor data the factor of later dividends); and a `cs_*` operator across instruments (each instrument has its own *M*). **New error W0215: an adjusted quantity where a traded price is needed.** It covers a strategy's `open`/`high`/`low`/`close` inputs, `stop`, `target`, `limit()`, `breakeven`, sizing, `round_to_tick`/`retick`, a ticked annotation, and a signal's return value. Every message names `as_traded(x)` or a ratio as the fix (§5). | Folding the cases into W0201/W0202/W0405. The new codes let `weir explain` teach the lookahead, which these codes don't. The cost is two more codes. |
 | D4 | The data model | **Raw prices plus an actions table, from which Weir derives the adjusted view.** Each row of the table is (instrument, effective time, kind, value, optional `announced`), with kinds `split`, `dividend` and `roll` (§4.2). A per-bar cumulative factor column, as CRSP's `cfacpr` or Yahoo's `adjclose / close` give, is accepted and turned into actions. Only its ratios are used, so it doesn't matter what date it is anchored to. `weir.actions.unadjust(bars, actions, as_of=T)` turns vendor-adjusted bars back into raw ones, outside the signal, as `round_to_tick` does for ticks. | **Adjusted prices supplied as-is, only typed.** This is allowed for signals, with the annotation `close: AdjustedPrice` and its own adjustment dimension (§4.1), so all the W0214 checks still apply. It isn't enough on its own, for three reasons. Without factors there is no `as_traded`. The broker still needs raw prices. And a raw column from a second source can disagree with the adjusted one, which is the "two sources" problem the issue wants gone. |
 | D5 | Back-adjusted futures | **Ratio back-adjustment fits D1 directly.** A roll is an action with factor `new / old` at the roll, both of which are known then. It adjusts prices and leaves volume alone. **Difference (Panama) back-adjustment** is additive. Ratios of such prices are not causal and can even go negative, while differences are causal. So it gets its own affine type, `BackAdjustedPrice`, in phase 5 (§4.6). Until then, a roll with `method="difference"` is refused. | Treating additive adjustment as multiplicative. That gives the wrong answer for exactly the operations D2 allows, such as returns. |
-| D6 | Causal ("known-at") adjustment | **Yes, and it is the only mode.** *M(t)* moves at the first bar at or after `max(effective, announced)`. A backtest therefore sees each event when live trading could have seen it. An action announced after it took effect is applied late and reported by runtime warning **W0911**, with a count and the first instance. In live trading, actions are pushed ahead of time with `live.action(...)` and applied at their bar. An action pushed after its bar has already been processed is refused, because Weir never rewrites state it has already acted on. | Applying each event at its effective date even when it was announced later. That is lookahead hidden in the data. A vendor that "corrects" a split weeks later would give a backtest that live trading can't reproduce. |
-| D7 | The broker | **The broker always trades raw prices, and a split rescales the open position at the open of its first bar.** Quantity is multiplied by *q* (new shares per old), and the average price, stop, target, resting limit and break-even trigger are divided by *q*. Ticked levels are re-rounded by direction (0002 D7). Cash and equity don't change. The broker gets the per-bar split ratio as one more argument (§6.3). Dividends credit or debit cash at the ex-date (phase 4, opt-in, off by default to match TradingView, which ignores them). | Leaving the broker alone and telling users to un-adjust. Even fully raw data breaks an open position across a split (§1, third case). |
-| D8 | Panels and delistings | **One set of factors per instrument, held in its lane's state** (0004 D2). An event on a bar where the instrument has no row takes effect on its next present row. A delisting is unchanged: the last bar closes the position at the raw close (0004 §10). Events after an instrument's last row are ignored. In live panels, pending actions are held by the assembler per instrument, survive a late (dropped) tick, and are written to `live.log`, so `backtest(live.log)` replays them (§6.4). | Applying actions only to bars that exist on the event day. A gap on the ex-date would lose the factor. |
-| D9 | Dividends | **Opt-in, as a separate adjustment dimension:** `adjusted(close, dividends=True)`. A dividend's factor is `1 - D / previous close`, computed in the program from the instrument's own previous raw close, so it is causal and the same in both schedules. Splits-only and total-return prices are different types: dividing one by the other is W0214. | Folding dividends into one "adjusted" type. A total-return price divided by a split-adjusted price is a future dividend factor, and the type system should see that. |
+| D6 | Causal ("known-at") adjustment | **Yes, and it is the only mode, using 0023's rule.** Corporate actions are an 0023 event input (`actions: Events(...)`, §4.2) whose `known_at` is the announcement, or the effective time when there is none. An action is visible on the first row with `t + bar >= known_at` (0023 D3). The signal-side factor *M* applies it on the first row that is both at or after its effective time (`t >= effective`) and visible. A backtest therefore sees each event when live trading could have seen it. An action announced after it took effect is applied late and counted by runtime warning **W0911**. **Live never refuses an action** (0023 D10). `live.event("actions", ...)` queues it. One pushed after its row was processed is late: it is applied on the next row, reported (W0911), and written to the event log with the time it took effect, so `backtest(live.log, actions=live.event_log["actions"])` reproduces live bit for bit. | (a) Applying each event at its effective date even when it was announced later. That is lookahead hidden in the data: a vendor that "corrects" a split weeks later would give a backtest that live trading can't reproduce. (b) Refusing a late action live, as the first draft of this doc did. Then the backtest, which applies it late, and live, which never applies it, disagree on the same inputs. |
+| D7 | The broker | **The broker always trades raw prices, and a split rescales the open position at the open of the first row at or after the split's effective time, whether or not the split was announced by then.** The exchange splits the account on that date regardless of what the strategy knew. Rules can't read broker state (0014 D1), so this isn't information the rules use. It is a fill rule fed as data, the argument 0004 §10 makes for `_delist`. Quantity is multiplied by *q* (new shares per old). Every price-valued state field is divided by *q* (§6.3): the average price, the active stop and target, and the pending stop, target and limit set at the decision close. Ticked levels are re-rounded by direction (0002 D7). Cash and equity don't change. The broker's ratio therefore differs from the signal-side *M* only for a split announced late. In that case a stop computed with `as_traded` is still in old shares on the split row, which is what live trading would also have computed. Live, a split pushed after its effective row is late (D6): the broker applies it on the next row, and the missed row's fills, possibly a false stop, are what live did and what the log replays. Dividends credit or debit cash at the ex-date (phase 4, opt-in, off by default to match TradingView, which ignores them). | (a) Leaving the broker alone and telling users to un-adjust. Even fully raw data breaks an open position across a split (§1, third case). (b) Giving the broker the known-at ratio. A late announcement would then reproduce §1's fake $4,980 loss in every backtest. |
+| D8 | Panels and delistings | **One set of factors per instrument, held in its lane's state** (0004 D2, 0023 D7). An action on a row where the instrument is absent takes effect on its next present row. A delisting is unchanged: the last bar closes the position at the raw close (0004 §10). Actions after an instrument's last row are never applied. In live panels, actions don't pass through the Assembler (0023 D10). They sit in the engine's per-lane event queue, so a tick dropped as late (W0903) doesn't lose them, and they are written to the event log. | Applying actions only to bars that exist on the event day. A gap on the ex-date would lose the factor. |
+| D9 | Dividends | **Opt-in, as a separate adjustment dimension:** `adjusted(close, dividends=True)`. A dividend's factor is `1 - D / previous close`, computed in the engine from the instrument's own previous raw close, so it is causal and the same in both schedules. *D* is the cash per share taking effect on the row, summed over several dividends. Splits-only and total-return prices are different types: dividing one by the other is W0214. | Folding dividends into one "adjusted" type. A total-return price divided by a split-adjusted price is a cumulative dividend factor, which depends on where the data starts (or, on vendor data, on later dividends), and the type system should see that. |
 | D10 | Existing programs | **Opt-in, as 0002 D9 did it.** A program that never calls `adjusted()`, annotates `AdjustedPrice`, or receives `actions=` compiles to exactly the IR it compiles to today. The broker change (D7) applies only when split actions are given. | Splitting raw prices automatically whenever a table is around. That would silently change results that are already published. |
 
 ## 4. Semantics
 
 ### 4.1 Types
 
-`units.py` gains four base dimensions that users never write: `adj_split`, `adj_cash`, `adj_roll` and `adj_vendor`. The exponent of each one is the power of the corresponding future factor that a value scales with.
+`units.py` gains four base dimensions that users never write: `adj_split`, `adj_cash`, `adj_roll` and `adj_vendor`. The exponent of each one is the power of the corresponding scale factor that a value carries: *M(T)* on a vendor's series, *1 / M(first row)* on Weir's anchored one (§2).
 
 | Value | Dimensions | Shown as |
 |---|---|---|
@@ -100,8 +100,12 @@ actions = pd.DataFrame({
 })
 ```
 
-- **`effective`** is a timestamp, or a date that means the start of that trading day in the calendar's time zone (0018's calendars). Pre-market bars on the ex-date trade in new shares, so they get the new factor, as the study's `Splits` rule does.
-- **The per-bar factor** is the product over the events whose effective time, or announcement if later (D6), falls in (previous present row, this row]. That gives up to three implicit per-bar inputs, `_split`, `_cash` and `_roll`, each 1.0 when nothing happens. A program receives only the ones it uses, so D10 holds.
+- **The table is an 0023 event input.** `weir.actions.events(table)` turns it into one, with `known_at` = `announced`, or `effective` when there is no announcement, and fields `effective` (`Time`), `split` (*q*, a `Ratio`, default 1), `cash` (*D*, a `Price` per share, default 0) and `roll` (a `Ratio`, default 1). A row of the user-facing table with `kind` and `value` sets one of those fields. Programs that use `adjusted()` declare nothing themselves: the compiler adds the event input, named `actions`, and `backtest(..., actions=table)` and `live.event("actions", ...)` feed it.
+- **`effective`** is a timestamp, or a date that means the start of that trading day in the calendar's time zone (0018's calendars). Pre-market bars on the ex-date trade in new shares, so they get the new factor, as the study's `Splits` rule does. This is the start of a day, not 0023 D2's end-of-day reading of a `known_at` date: `effective` says when prices change, not when news was public.
+- **Per row**, the engine's `adjust` kernel (§6.1) applies every action that has become due since the lane's previous present row:
+  - **Signal side.** An action is due on the first row with `t >= effective` and `t + bar >= known_at`. On that row, *q* and *roll* multiply into their factors, and the *cash* amounts are summed into one *D* for the row.
+  - **Broker side.** An action is due on the first row with `t >= effective` (D7).
+  - **Defaults.** A row with nothing due has *q* = 1, *D* = 0 and *roll* = 1. A program receives only the channels it uses, so D10 holds.
 - **Validation.** Rows must be finite and positive (a dividend must be below the previous close). Exact duplicates are dropped, as `Splits.__init__` does. Two different events on consecutive days are kept: SOS's two 1-for-20 splits are both applied, as Yahoo applies both. A per-bar factor column must be constant between changes, and each change becomes one action.
 
 ### 4.3 Operators
@@ -116,8 +120,8 @@ actions = pd.DataFrame({
 |---|---|
 | `adjusted(close) / lag(adjusted(close), 20) - 1` | ratio |
 | `adjusted(close) > ema(adjusted(close), 50)` | bool |
-| `atr(adjusted(high), adjusted(low), adjusted(close), 14) / adjusted(close)` | ratio |
-| `macd(adjusted(close)) > 0` | bool (0 is scale-free) |
+| `ta.atr(adjusted(high), adjusted(low), adjusted(close), 14) / adjusted(close)` | ratio |
+| `ta.macd(adjusted(close), 12, 26, 9).hist > 0` | bool (0 is scale-free) |
 | `cs_rank(adjusted(close) / lag(adjusted(close), 252))` | ratio, ranked across instruments |
 | `stop=as_traded(ema(adjusted(close), 20))` | a raw price level, as charted on that day |
 | `adjusted(close) > 5` | **W0214** |
@@ -166,8 +170,8 @@ def pullback(open: Price, high: Price, low: Price, close: Price, volume: Volume)
 
 res = pullback.backtest(bars, actions=actions)            # raw bars + one actions table
 live = pullback.live(universe=[...])
-live.action("SXTC", "split", 0.01, effective="2026-10-26", announced="2026-10-22")
-live.update(t, {...})                                      # the split applies on its first bar, and is logged
+live.event("actions", "SXTC", known_at="2026-10-22", effective="2026-10-26", split=0.01)   # 0023's push
+live.update(t, {...})                                      # applied on its first row; a late push applies on the next row (W0911)
 
 raw = weir.actions.unadjust(yahoo_bars, actions, as_of="2026-12-06")    # vendor-adjusted -> raw, outside a signal
 acts = weir.actions.from_factor(df["adjclose"] / df["close"], kind="split")  # a factor column -> actions
@@ -176,16 +180,16 @@ acts = weir.actions.from_factor(df["adjclose"] / df["close"], kind="split")  # a
 ### Errors
 
 ```text
-error[W0214]: lookahead bias: `adjusted price` compared with the fixed level `5`
+error[W0214]: `adjusted price` compared with the fixed level `5`: an adjusted level is not a price that traded
  --> strategies/smallcaps.py:9:12
   |
 9 |     cheap = adjusted(close) > 5
-  |             ^^^^^^^^^^^^^^^^^^^ this level is rescaled by every later split
+  |             ^^^^^^^^^^^^^^^^^^^ its scale depends on where the data starts
   |
   = help: compare the price that traded: `close > 5`
           or turn the adjusted value into today's shares first: `as_traded(adjusted(close)) > 5`
 
-error[W0214]: lookahead bias: `adjusted price (as supplied)` compared with the fixed level `2.0`
+error[W0214]: lookahead bias: `adjusted price (as supplied)` compared with the fixed level `2.0`: its scale depends on later splits
  --> case-studies/naive.py:6:32
   |
 6 |     ok = window & (close >= PRICE_MIN) & ...
@@ -196,7 +200,7 @@ error[W0214]: lookahead bias: `adjusted price (as supplied)` compared with the f
 error[W0214]: `cs_rank` of `adjusted price` compares instruments with different adjustments
  = help: rank a ratio, e.g. `cs_rank(adjusted(close) / lag(adjusted(close), 252))`
 
-error[W0214]: cannot divide `adjusted price (with dividends)` by `adjusted price`: the result is a future dividend factor
+error[W0214]: cannot divide `adjusted price (with dividends)` by `adjusted price`: the result is a cumulative dividend factor, not a ratio of prices
  = help: use one adjustment on both sides
 
 error[W0215]: `stop` is an `adjusted price`, but the broker needs a price that traded
@@ -212,7 +216,7 @@ error[W0215]: a signal can't return an `adjusted price`: its level depends on wh
  = help: return a ratio, or `as_traded(x)`
 ```
 
-`weir explain W0214` gives the SXTC example and the rule from §2. W0215's long form lists every broker argument.
+W0214's message says "lookahead bias" only on vendor-adjusted values (`adj_vendor`), whose scale really does come from later events. On Weir's anchored values it says what is wrong without claiming lookahead: the level is causal, but it isn't a price that traded and it changes with the backtest's start. `weir explain W0214` gives the SXTC example and the rule from §2. W0215's long form lists every broker argument.
 
 ## 6. Engine plan
 
@@ -224,42 +228,50 @@ error[W0215]: a signal can't return an `adjusted price`: its level depends on wh
   - `_binary` reports W0214, ahead of W0201/W0202, when two types differ only in their adjustment exponents.
   - `cs_*` operators check for exponent 0.
   - The strategy and order checks (`orders.py`), output checking and `retick` raise W0215.
-- **Lowering.** `adjusted(x)` lowers to `div(x, M)`, `adjusted(volume)` to `mul(v, M_split)`, and `as_traded(x)` to `mul` by the required powers of *M*. Each *M* is `scan(1.0, m * f)` over its implicit factor input. So signals need **no new op and no new IR version**: `div`, `mul`, `scan` and a dividend factor `1 - D / lag(close, 1)` all exist on both engines. Folding the product in time order is part of the specification, so Rust == Python by the same argument as every other `mul`.
+- **Lowering.** `adjusted(x)` lowers to `div(x, M)`, `adjusted(volume)` to `mul(v, M_split)`, and `as_traded(x)` to `mul` by the required powers of *M*. *M* comes from one new kernel, **`adjust`**, per lane. It reads the `actions` event input through 0023's machinery and keeps a fixed-capacity list of actions announced but not yet effective (default 8 per lane, set at start-up; a full list is a `TickError`, state untouched, as 0023 D11's queue does). Each row it outputs:
+  - *M_split*, *M_cash* and *M_roll*, applying what is due on the signal side (§4.2);
+  - the broker-side *q* for the row.
+
+  *M_cash* uses `1 - D / previous close` with the lane's previous raw close, which the kernel holds. Products are folded in time order, then in table order within a row. The order is part of the specification, and the kernel uses only `*`, `/` and `-`, so Rust == Python bit for bit with no libm exception.
+- **IR.** The `adjust` op and the event input make a new IR version: **IR 18**, provisional by the cross-doc build order (0019 is 14, 0021 is 15, 0022 is 16, 0023 is 17). The next free version at build time wins. It sits on top of 0023's IR, so 0020 is built after 0023. Programs that don't adjust keep their version, text and fingerprint (D10, 0006 D2).
 - **`diagnostics.py`.** Add W0214, W0215 and W0911 to `EXPLANATIONS`, and rows to the README table.
 
 ### 6.2 Inputs
 
-`weir.actions` is new and holds `unadjust`, `from_factor` and the per-bar factor builder. The builder is one function used by both schedules, like ticks (0002 §4.2):
+`weir.actions` is new and holds `unadjust`, `from_factor` and `events` (the table → 0023 event input conversion, with its validation). It builds no per-bar columns: application happens in the `adjust` kernel, so the backtest (0023's forward cursor) and live (0023's queue) go through the same code in the engine.
 
-- **Backtest:** it runs over whole columns, per lane.
-- **Live:** it runs per update, from the actions pushed so far.
-
-`backtest(..., actions=)` builds `_split`, `_cash` and `_roll`. A program that uses `adjusted()` but is given no actions raises before running: "this signal adjusts prices: pass `actions=` (an empty table if there are no events)". An empty table means the data has no events, which is a claim the user has to make explicitly.
+`backtest(..., actions=)` feeds the event input. A program that uses `adjusted()` but is given no actions raises before running: "this signal adjusts prices: pass `actions=` (an empty table if there are no events)". An empty table means the data has no events, which is a claim the user has to make explicitly.
 
 ### 6.3 The broker (phase 3)
 
-The broker gets one more argument, `_split`, the ratio *q* of new shares to old on this bar, which is 1.0 on most bars. When *q* ≠ 1, before anything else on the bar:
+**How the broker knows it has a split argument.** It uses 0022's broker flag word, the one layout scheme for all of wave 1. 0022 defines the word, then 0021 and 0020 each take a bit, in that order. 0020's bit says the broker has one more argument, `split`: the `adjust` kernel's broker-side *q* for the row, which is 1.0 on most rows. A broker without the bit is today's broker, so an old program's line can't be mistaken for a new one. With dividends (phase 4), a second bit adds `cash`, the *D* due on the row.
+
+When *q* ≠ 1, before anything else on the row, every price-valued field of the broker's state (`engine/src/broker.rs`) is rescaled:
 
 ```text
-qty   *= q                 # 1,000 shares, 2-for-1  ->  2,000
-avg   /= q                 # $10.00                 ->  $5.00
-stop, target, limit, breakeven /= q                  # $9.50 -> $4.75; ticked: re-rounded by direction (0002 D7)
-cash, equity unchanged     # 2,000 x $5.02 = $10,040 marked at the open, against $10,000 paid
+qty          *= q          # 1,000 shares, 2-for-1  ->  2,000
+avg          /= q          # $10.00                 ->  $5.00
+stop, target /= q          # active levels: $9.50 -> $4.75
+pend_stop, pend_target, pend_limit /= q     # set at the decision close, consumed on this row
+cash, entry_comm, equity unchanged          # 2,000 x $5.02 = $10,040 marked at the open, against $10,000 paid
 ```
+
+Ticked levels are re-rounded by direction after the division (0002 D7). Fields that hold no price don't change: `pend`, `pend_exit` and `pinned`. The break-even trigger isn't state. It is recomputed every row from its argument, relative to `avg` (which is rescaled) or as an absolute level from the rules (which must be a traded price, W0215). A target pinned at the entry price is held in `target`, so it is rescaled with it. The implementation PR must check the list against the struct, and a test fails if a new price-valued field is added without a rescale (§7). The portfolio broker (0015) rescales its holdings and the targets it has pending in the same way.
 
 The bar then proceeds as usual: fills at the open, stops, targets.
 
 - **Fills and commissions.** Fills report what traded. `commission_per_unit` is charged on the real shares at each fill.
 - **Trades.** A trade that spans a split gets a `split_ratio` column (the product of *q*). The entry is reported in the entry's own prices, and P&L comes from cash, so `entry_qty · split_ratio = exit_qty`.
 - **Fractional shares.** The strategy broker's quantity is already a float, so it scales exactly. The portfolio broker's `Weights(lot=)` rounds toward zero after a reverse split, with the remainder paid in cash at the open (cash in lieu).
-- **Versions and engines.** This is a new broker argument, so the broker becomes a new IR version, the next free one when phase 3 lands (IR 13 is the latest today). Programs without `_split` keep their version and fingerprint (0006 D2). The Rust and Python brokers change together, and the work is a few multiplications on fixed-size state, so the no-allocation and no-panic guarantees are unaffected.
+- **Versions and engines.** The flag bit and the argument are part of IR 18 (§6.1). Programs without the bit keep their version and fingerprint (0006 D2). The Rust and Python brokers change together, and the work is a few multiplications on fixed-size state, so the no-allocation and no-panic guarantees are unaffected.
 - **Dividends** (phase 4, opt-in: `@strategy(dividends="cash")`). At the ex-date open, cash changes by `D · qty`, credited on a long and debited on a short. Levels are not moved.
 
 ### 6.4 Live and panels
 
-- **Single instrument.** `live.action(...)` queues actions. Each `update` folds the due ones into `_split`, `_cash` and `_roll` for its bar. An action whose bar has already passed raises and leaves the state untouched (D6). The live log records the factors, so a replay reproduces them.
-- **Panels.** The panel builder folds each lane's events into its next present row (D8). The assembler keeps pending actions per instrument, and a tick dropped as late (W0903) doesn't consume them.
-- **Snapshots.** *M* is ordinary scan state, so snapshots carry it with no format change. Pending actions not yet applied live in the Python wrapper and are saved next to the state, in the way 0004's `Assembler` handles its own bookkeeping.
+- **Single instrument.** `live.event("actions", ...)` queues an action in the engine (0023 D10, D11). Each `update` makes visible what is due and lets `adjust` apply it. A late action is applied on the next row, reported (W0911) and written to the event log with the time it took effect. It is never refused.
+- **Panels.** Actions go to their lane's queue, not through the Assembler, so a tick dropped as late (W0903) doesn't lose one. An action due on a row where its instrument is absent applies on the lane's next present row (D8).
+- **Rust.** The queue and the `adjust` kernel are engine state, so a Rust-only live process pushes actions with 0023's `Stream::push_event` (and the `PanelStream` form, with a lane) and needs no Python.
+- **Snapshots.** They carry *M*, the pending list, the previous close and 0023's queue, as new kernel tags under snapshot format 1 (0023 D11). A restored stream, in either engine, continues bit for bit with its pending actions.
 
 ## 7. Testing
 
@@ -270,8 +282,9 @@ The bar then proceeds as usual: fills at the open, stops, targets.
 - **A planted split shows the naive version's lookahead.** A synthetic stock gets a 1-for-10 reverse split planted at bar *k*. The naive program (vendor-adjusted data typed as `Price`, `close > 5`) fails Weir's own causality test: replacing the data after *k* by data without the split changes outputs before *k*, on 23 of 250 bars in the prototype (§8.1). The same program typed as `AdjustedPrice` doesn't compile (W0214). The correct program (raw `close > 5`, or degree-0 adjusted rules) passes the causality test bit for bit.
 - **The causality test gains a second axis.** For random programs with random actions, moving or adding an action at a time after *t* must leave every output at or before *t* unchanged. So must changing `announced` to a later time after *t*.
 - **Invariance (the heart of §2).** On random programs whose outputs have degree 0, multiplying all raw prices by a random constant, or anchoring the factor column at a different date, leaves outputs equal within 1e-12. They are not bitwise equal, because the roundings differ. A planted bug that drops an exponent (`as_traded` multiplying by *M* once instead of squared for a variance) must be caught.
-- **Rust == Python and batch == live.** The random program generator draws `adjusted`, `as_traded` and random actions (splits from 1-for-200 to 10-for-1, dividends, rolls, events on missing bars, two events on one bar). Rust == Python and backtest == per-tick live with `live.action` must hold bit for bit, on single instruments, panels and live panels with late ticks.
-- **Broker.** Hand cases: a split on the entry bar, an exit bar, the bar a stop is hit, a reverse split with ticked levels on both sides of a tie, and a split while a limit rests. The replay matcher learns splits. Equity continuity across every split is checked on random strategies. Planted bugs: levels not rescaled, quantity divided instead of multiplied, the split applied after the open fill, re-rounding to nearest instead of by direction.
+- **Rust == Python and batch == live.** The random program generator draws `adjusted`, `as_traded` and random actions (splits from 1-for-200 to 10-for-1, dividends, rolls, events on missing bars, two events on one bar). Rust == Python and backtest == per-tick live with `live.event("actions", ...)` must hold bit for bit, on single instruments, panels and live panels with late ticks. **Late actions**, pushed after their row on random rows, must give `backtest(live.log, actions=live.event_log["actions"])` == live, bit for bit, for both the signal-side *M* and the broker. Snapshots taken with actions pending restore in the other engine and continue bit for bit.
+- **Broker.** Hand cases: a split on the entry bar, an exit bar, the bar a stop is hit, a reverse split with ticked levels on both sides of a tie, and a split while a limit rests. The replay matcher learns splits. Equity continuity across every split is checked on random strategies. Planted bugs: levels not rescaled, a pending stop, target or limit (`pend_*`) not rescaled, quantity divided instead of multiplied, the split applied after the open fill, the broker given the known-at *q* instead of the effective-date one, re-rounding to nearest instead of by direction. A field-list test fails when the broker's state gains a price-valued field that §6.3's rescale doesn't cover.
+- **`ta.*` on adjusted inputs, shared with 0019.** Every `ta.*` function compiles on `adjusted(...)` inputs (and on `ta.atr`-style multi-input functions with all inputs adjusted). Where a function would trip W0214–W0219 (one comparing its input with a fixed level), the diagnostic's span points at the user's call, not inside `weir.ta`. The test lives with 0019's library tests and is listed in both docs.
 - **Data checks.** W0911 fires for an action announced late and is quiet otherwise. `unadjust` matches the study's `Splits.factor` on its recorded splits, including the date rule for midnight-UTC stamps and SOS's double split.
 
 ## 8. Validation
@@ -323,9 +336,9 @@ Here the lookahead hurt the naive run, while in §8.1 it flattered. What it neve
 
 Each phase is a PR that leaves `main` green.
 
-1. **Types and diagnostics, Python engine** (D1–D4, D6, D9, D10): adjustment dimensions, `adjusted`, `as_traded`, the `AdjustedPrice`/`AdjustedVolume` annotations, W0214, W0215, `weir.actions` (the table, `unadjust`, `from_factor`, the factor builder, W0911), and the compile-error, invariance and planted-split tests.
-2. **Both engines and live**: the guarantee tests with random actions (Rust == Python, batch == live, causality on the action axis), `live.action`, panel folding (D8), the assembler, and the snapshot of pending actions. There should be no Rust change, since the lowering uses existing ops; the phase confirms that.
-3. **The broker across splits** (D7): the strategy broker and the portfolio broker, on both engines, a new IR version, the replay matcher, and the hand cases.
+1. **Types and diagnostics, Python engine** (D1–D4, D6, D9, D10): adjustment dimensions, `adjusted`, `as_traded`, the `AdjustedPrice`/`AdjustedVolume` annotations, W0214, W0215, `weir.actions` (the table, `unadjust`, `from_factor`, `events`), the `adjust` kernel in the Python engine on 0023's event input, W0911, and the compile-error, invariance and planted-split tests. Built after 0023 (IR order: 0019, 0021, 0022, 0023, then 0020).
+2. **The `adjust` kernel in Rust, and live** (after 0023 is built): IR 18, the guarantee tests with random actions (Rust == Python, batch == live with late actions, causality on the action axis), live pushes through 0023's queue, panels (D8), and snapshots with pending actions.
+3. **The broker across splits** (D7): the strategy broker and the portfolio broker, on both engines, 0020's bit in 0022's flag word, the replay matcher, and the hand cases.
 4. **Dividends in the broker** (`dividends="cash"`).
 5. **`BackAdjustedPrice`** for difference-adjusted futures (D5, §4.6).
 6. **Validation** (§8.2): the bull-flag rerun in a new script, with the naive bias measured in full.
@@ -337,4 +350,4 @@ Each phase is a PR that leaves `main` green.
 - **Rolling a futures position** (trading the roll). D5 adjusts the price series. Moving the position into the next contract is an order-layer feature with its own costs.
 - **Detecting unannounced splits in raw data** (a gap that looks like 1-for-10 with no action). This could be a later runtime warning. It is a heuristic, so it is not part of the type rules.
 - **Tick tables after a split.** A reverse split can move a stock into a different tick regime. The tick is a constant per input (0002 §7).
-- **Diagnostic numbering.** W0214, W0215 and W0911 are the next free codes on `main` today. Designs 0019 and 0021–0023 are being written at the same time; if one of them claims these numbers first, this doc renumbers.
+- **Diagnostic numbering.** By the wave 1 assignment, 0020 owns W0214–W0219 and W0911, and uses W0214, W0215 and W0911 (W0216–W0219 are free for later phases, e.g. `BackAdjustedPrice`). 0023 owns W0220–W0225 and W0917–W0919, so the draft of 0023 that still uses W0214 and W0911–W0914 is to renumber.
