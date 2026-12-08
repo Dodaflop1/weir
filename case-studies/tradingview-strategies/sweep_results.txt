@@ -3,7 +3,7 @@ PARAMETER SWEEPS OF THE FIVE STRATEGIES AROUND THEIR PUBLISHED SETTINGS (design 
 
    UT BOT (BTC/USDT 15m, no costs as published, 100% of equity)
       data: 2024-12-01 -> 2026-10-31, 67,200 bars; Sharpe from daily equity, 365 periods a year
-      grid: key 0.5..4 (15) x atr_period 5..30 (26) = 390 settings; 390 distinct programs, 0 errors; swept in 2.2 s on 4 workers
+      grid: key 0.5..4 (15) x atr_period 5..30 (26) = 390 settings; 390 distinct programs, 0 errors; swept in 3.0 s on 4 workers
       published setting (key 1, atr_period 10): Sharpe -1.02 (-2.43 to +0.40), return -61.8%, 8,926 trades; beats 12% of the other settings
       its row == the study's backtest: stats() True, equity bit for bit True, trade P&L True; strategies.py's report on this data: Sharpe -1.02 (-2.43 to +0.40), return -61.8%, 8926 trades
       median setting: Sharpe -0.34; settings with a positive Sharpe: 149 of 390; with an interval above zero: 0 of 390, below zero: 28 of 390
@@ -14,13 +14,12 @@ PARAMETER SWEEPS OF THE FIVE STRATEGIES AROUND THEIR PUBLISHED SETTINGS (design 
       deflated Sharpe ratio: DSR = 0.136, dsr_eff = 0.613 (against the null's expected maximum from the multiplier draws); max-statistic p = 0.3561
       PBO (16 blocks, 12,870 splits) = 0.133
       walk-forward (anchored, 365D first training window, 90D tests, >= 10 trades, switching costs: holdings): out-of-sample Sharpe +0.95 (-1.10 to +3.00), return +33.8%, 4 windows from 2025-12-02, 2 distinct picks, switching costs 0.000% of equity in all
-      best-vs-best random-entry control (100 runs, a sample of 200 settings, 200 with entries, 20,000 backtests): the sample's best has Sharpe +1.34 (setting key 2.75, atr_period 20); random entries' best per run: median +1.85, middle 90% +1.56 to +2.52; the real best beats 0% of them
-      control caveat: not interpreted. Phase 3's control draws each setting's random entries independently while the real settings are correlated, so it compares the real best with the best of many more effective trials; a fix is pending (design 0017 §16, open items)
-      total time with the statistics and the control: 75 s
+      best-vs-best random-entry control (100 runs of one shared shift of the sampled settings' real entries, a sample of 200 settings, 200 with entries, 20,200 backtests): the sample's best has Sharpe +1.34 on its rebuilt entries (setting key 2.75, atr_period 20; its backtest's, exactly); shifted entries' best per run: median +1.24, middle 90% +0.44 to +2.34; the real best beats 55% of them
+      total time with the statistics and the control: 91 s
 
    ATR TREND + MA (BTC/USDT 15m, the script's 0.04% commission and 2-tick slippage)
       data: 2024-12-01 -> 2026-10-31, 67,200 bars; Sharpe from daily equity, 365 periods a year
-      grid: ema_len 50..200 (7) x band 2..4 (5) x atr_len 5..14 (10) = 350 settings; 350 distinct programs, 0 errors; swept in 30.4 s on 4 workers
+      grid: ema_len 50..200 (7) x band 2..4 (5) x atr_len 5..14 (10) = 350 settings; 350 distinct programs, 0 errors; swept in 37.7 s on 4 workers
       published setting (ema_len 100, band 3, atr_len 7): Sharpe -1.41 (-2.82 to +0.01), return -7.4%, 257 trades; beats 8% of the other settings
       its row == the study's backtest: stats() True, equity bit for bit True, trade P&L True; strategies.py's report on this data: Sharpe -1.41 (-2.82 to +0.01), return -7.4%, 257 trades
       median setting: Sharpe -0.88; settings with a positive Sharpe: 73 of 350; with an interval above zero: 3 of 350, below zero: 28 of 350
@@ -32,60 +31,56 @@ PARAMETER SWEEPS OF THE FIVE STRATEGIES AROUND THEIR PUBLISHED SETTINGS (design 
       deflated Sharpe ratio: DSR = 0.219, dsr_eff = 0.707 (against the null's expected maximum from the multiplier draws); max-statistic p = 0.2266
       PBO (16 blocks, 12,870 splits) = 0.044
       walk-forward (anchored, 365D first training window, 90D tests, >= 10 trades, switching costs: holdings): out-of-sample Sharpe +0.46 (-1.59 to +2.50), return +1.0%, 4 windows from 2025-12-02, 1 distinct pick, switching costs 0.000% of equity in all
-      best-vs-best random-entry control (100 runs, a sample of 200 settings, 200 with entries, 20,000 backtests): the sample's best has Sharpe +1.41 (setting ema_len 200, band 4, atr_len 11); random entries' best per run: median +1.69, middle 90% +1.27 to +2.13; the real best beats 15% of them
-      control caveat: not interpreted. Phase 3's control draws each setting's random entries independently while the real settings are correlated, so it compares the real best with the best of many more effective trials; a fix is pending (design 0017 §16, open items)
-      total time with the statistics and the control: 105 s
+      best-vs-best random-entry control (100 runs of one shared shift of the sampled settings' real entries, a sample of 200 settings, 200 with entries, 20,200 backtests): the sample's best has Sharpe +1.41 on its rebuilt entries (setting ema_len 200, band 4, atr_len 11; its backtest's, exactly); shifted entries' best per run: median +1.10, middle 90% +0.35 to +1.88; the real best beats 75% of them
+      total time with the statistics and the control: 123 s
 
    EWO/RSI EXHAUSTION (SPY 1h, no costs as published)
-      data: 2024-01-11 -> 2026-12-07, 5,063 bars; Sharpe from business-day equity, 252 periods a year
+      data: 2024-01-12 -> 2026-12-08, 5,065 bars; Sharpe from business-day equity, 252 periods a year
       grid: rsi_levels 35/65..45/55 (3) x ewo 3/21..8/55 (3) x volume_factor 0.6..1 (5) = 45 settings; 45 distinct programs, 0 errors; swept in 0.5 s on 4 workers
-      published setting (rsi_levels 40/60, ewo 5/34, volume_factor 0.8): Sharpe +0.10 (-1.03 to +1.23), return +0.9%, 54 trades; beats 32% of the other settings
-      its row == the study's backtest: stats() True, equity bit for bit True, trade P&L True; strategies.py's report on this data: Sharpe +0.10 (-1.03 to +1.23), return +0.9%, 54 trades
-      median setting: Sharpe +0.23; settings with a positive Sharpe: 34 of 45; with an interval above zero: 0 of 45, below zero: 0 of 45
-      median Sharpe by rsi_levels: 35/65 +0.34, 40/60 +0.15, 45/55 +0.20
-      median Sharpe by ewo: 3/21 +0.52, 5/34 +0.20, 8/55 -0.30
-      median Sharpe by volume_factor: 0.6 +0.33, 0.7 +0.31, 0.8 +0.20, 0.9 +0.23, 1 +0.12
-      best setting (rsi_levels 40/60, ewo 3/21, volume_factor 0.8): Sharpe +0.64 (-0.49 to +1.77) (not adjusted for selection), return +26.1%, max DD -22.7%, 70 trades, halves +0.20 / +1.19
-      trials N = 45, N_eff = 31.2
-      deflated Sharpe ratio: DSR = 0.374, dsr_eff = 0.410 (against the null's expected maximum from the multiplier draws); max-statistic p = 0.6024
-      PBO (16 blocks, 12,870 splits) = 0.751
-      walk-forward (anchored, 365D first training window, 90D tests, >= 10 trades, switching costs: holdings): out-of-sample Sharpe -0.36 (-1.75 to +1.04), return -9.8%, 8 windows from 2025-01-13, 3 distinct picks, switching costs 0.000% of equity in all
-      best-vs-best random-entry control (100 runs, a sample of 45 settings, 45 with entries, 4,500 backtests): the sample's best has Sharpe +0.64 (setting rsi_levels 40/60, ewo 3/21, volume_factor 0.8); random entries' best per run: median +1.17, middle 90% +0.85 to +1.66; the real best beats 1% of them
-      control caveat: not interpreted. Phase 3's control draws each setting's random entries independently while the real settings are correlated, so it compares the real best with the best of many more effective trials; a fix is pending (design 0017 §16, open items)
-      total time with the statistics and the control: 16 s
+      published setting (rsi_levels 40/60, ewo 5/34, volume_factor 0.8): Sharpe +0.10 (-1.03 to +1.23), return +0.7%, 54 trades; beats 30% of the other settings
+      its row == the study's backtest: stats() True, equity bit for bit True, trade P&L True; strategies.py's report on this data: Sharpe +0.10 (-1.03 to +1.23), return +0.7%, 54 trades
+      median setting: Sharpe +0.24; settings with a positive Sharpe: 34 of 45; with an interval above zero: 0 of 45, below zero: 0 of 45
+      median Sharpe by rsi_levels: 35/65 +0.33, 40/60 +0.14, 45/55 +0.19
+      median Sharpe by ewo: 3/21 +0.49, 5/34 +0.19, 8/55 -0.32
+      median Sharpe by volume_factor: 0.6 +0.29, 0.7 +0.30, 0.8 +0.21, 0.9 +0.24, 1 +0.11
+      best setting (rsi_levels 40/60, ewo 3/21, volume_factor 0.8): Sharpe +0.60 (-0.53 to +1.74) (not adjusted for selection), return +24.6%, max DD -23.1%, 69 trades, halves +0.11 / +1.26
+      trials N = 45, N_eff = 33.1
+      deflated Sharpe ratio: DSR = 0.355, dsr_eff = 0.385 (against the null's expected maximum from the multiplier draws); max-statistic p = 0.6404
+      PBO (16 blocks, 12,870 splits) = 0.822
+      walk-forward (anchored, 365D first training window, 90D tests, >= 10 trades, switching costs: holdings): out-of-sample Sharpe -0.48 (-1.87 to +0.92), return -12.5%, 8 windows from 2025-01-14, 4 distinct picks, switching costs 0.000% of equity in all
+      best-vs-best random-entry control (100 runs of one shared shift of the sampled settings' real entries, a sample of 45 settings, 45 with entries, 4,545 backtests): the sample's best has Sharpe +0.60 on its rebuilt entries (setting rsi_levels 40/60, ewo 3/21, volume_factor 0.8; its backtest's, exactly); shifted entries' best per run: median +0.43, middle 90% -0.15 to +1.07; the real best beats 56% of them
+      total time with the statistics and the control: 21 s
 
    MOMENTUM SEQUENCE (NQ futures 1h, the script's $2.50/contract + 1 tick)
-      data: 2024-07-18 -> 2026-12-07, 13,678 bars; Sharpe from business-day equity, 252 periods a year
-      grid: length 3..7 (5) x rr 1..3 (5) = 25 settings; 25 distinct programs, 0 errors; swept in 0.1 s on 4 workers
-      published setting (length 5, rr 1.5): Sharpe +0.74 (-0.51 to +1.99), return +86.8%, 88 trades; beats 8% of the other settings
-      its row == the study's backtest: stats() True, equity bit for bit True, trade P&L True; strategies.py's report on this data: Sharpe +0.74 (-0.51 to +1.99), return +86.8%, 88 trades
-      median setting: Sharpe +0.97; settings with a positive Sharpe: 25 of 25; with an interval above zero: 1 of 25, below zero: 0 of 25
-      median Sharpe by length: 3 +1.07, 4 +0.94, 5 +0.84, 6 +0.77, 7 +0.98
-      median Sharpe by rr: 1 +0.85, 1.5 +0.98, 2 +1.00, 2.5 +0.91, 3 +0.97
-      best setting (length 4, rr 1.5): Sharpe +1.31 (+0.06 to +2.56) (not adjusted for selection), return +254.6%, max DD -35.5%, 163 trades, halves +1.94 / +0.48
+      data: 2024-07-19 -> 2026-12-08, 13,681 bars; Sharpe from business-day equity, 252 periods a year
+      grid: length 3..7 (5) x rr 1..3 (5) = 25 settings; 25 distinct programs, 0 errors; swept in 0.2 s on 4 workers
+      published setting (length 5, rr 1.5): Sharpe +0.80 (-0.44 to +2.05), return +86.8%, 88 trades; beats 17% of the other settings
+      its row == the study's backtest: stats() True, equity bit for bit True, trade P&L True; strategies.py's report on this data: Sharpe +0.80 (-0.44 to +2.05), return +86.8%, 88 trades
+      median setting: Sharpe +0.98; settings with a positive Sharpe: 25 of 25; with an interval above zero: 1 of 25, below zero: 0 of 25
+      median Sharpe by length: 3 +1.10, 4 +0.98, 5 +0.89, 6 +0.77, 7 +0.98
+      median Sharpe by rr: 1 +0.89, 1.5 +0.98, 2 +1.00, 2.5 +0.95, 3 +1.02
+      best setting (length 4, rr 1.5): Sharpe +1.38 (+0.13 to +2.62) (not adjusted for selection), return +254.6%, max DD -35.5%, 163 trades, halves +2.05 / +0.48
       trials N = 25, N_eff = 25.0 (saturated: N_eff is capped at N when the null's expected maximum is at or above sqrt(V) e(N); it does not mean the settings are independent)
-      deflated Sharpe ratio: DSR = 0.921, dsr_eff = 0.798 (against the null's expected maximum from the multiplier draws); max-statistic p = 0.1544
-      PBO (16 blocks, 12,870 splits) = 0.951
-      walk-forward (anchored, 365D first training window, 90D tests, >= 10 trades, switching costs: holdings): out-of-sample Sharpe -0.69 (-2.33 to +0.95), return -30.0%, 6 windows from 2025-07-21, 2 distinct picks, switching costs 0.001% of equity in all
-      best-vs-best random-entry control (100 runs, a sample of 25 settings, 25 with entries, 2,500 backtests): the sample's best has Sharpe +1.31 (setting length 4, rr 1.5); random entries' best per run: median +1.31, middle 90% +0.96 to +1.86; the real best beats 50% of them
-      control caveat: not interpreted. Phase 3's control draws each setting's random entries independently while the real settings are correlated, so it compares the real best with the best of many more effective trials; a fix is pending (design 0017 §16, open items)
-      total time with the statistics and the control: 9 s
+      deflated Sharpe ratio: DSR = 0.933, dsr_eff = 0.823 (against the null's expected maximum from the multiplier draws); max-statistic p = 0.1291
+      PBO (16 blocks, 12,870 splits) = 0.911
+      walk-forward (anchored, 365D first training window, 90D tests, >= 10 trades, switching costs: holdings): out-of-sample Sharpe -0.65 (-2.29 to +0.99), return -30.0%, 6 windows from 2025-07-22, 2 distinct picks, switching costs 0.005% of equity in all
+      best-vs-best random-entry control (100 runs of one shared shift of the sampled settings' real entries, a sample of 25 settings, 25 with entries, 2,525 backtests): the sample's best has Sharpe +1.38 on its rebuilt entries (setting length 4, rr 1.5; its backtest's, exactly); shifted entries' best per run: median +1.06, middle 90% +0.51 to +1.73; the real best beats 74% of them
+      total time with the statistics and the control: 11 s
 
    TASC 1% A WEEK (TQQQ 1h, no costs as published)
-      data: 2024-01-11 -> 2026-12-07, 5,064 bars; Sharpe from business-day equity, 252 periods a year
-      grid: limit_pct 0.5..2 (4) x target_pct 0.5..2 (4) x breakeven_pct 0.25..1 (4) = 64 settings; 64 distinct programs, 0 errors; swept in 0.2 s on 4 workers
-      published setting (limit_pct 1, target_pct 1, breakeven_pct 0.5): Sharpe +0.67 (-0.46 to +1.80), return +3.8%, 123 trades; beats 92% of the other settings
-      its row == the study's backtest: stats() True, equity bit for bit True, trade P&L True; strategies.py's report on this data: Sharpe +0.67 (-0.46 to +1.80), return +3.8%, 123 trades
+      data: 2024-01-12 -> 2026-12-08, 5,066 bars; Sharpe from business-day equity, 252 periods a year
+      grid: limit_pct 0.5..2 (4) x target_pct 0.5..2 (4) x breakeven_pct 0.25..1 (4) = 64 settings; 64 distinct programs, 0 errors; swept in 0.3 s on 4 workers
+      published setting (limit_pct 1, target_pct 1, breakeven_pct 0.5): Sharpe +0.70 (-0.43 to +1.84), return +4.0%, 124 trades; beats 92% of the other settings
+      its row == the study's backtest: stats() True, equity bit for bit True, trade P&L True; strategies.py's report on this data: Sharpe +0.70 (-0.43 to +1.84), return +4.0%, 124 trades
       median setting: Sharpe +0.24; settings with a positive Sharpe: 52 of 64; with an interval above zero: 0 of 64, below zero: 0 of 64
-      median Sharpe by limit_pct: 0.5 +0.20, 1 +0.58, 1.5 +0.18, 2 +0.04
-      median Sharpe by target_pct: 0.5 +0.21, 1 +0.26, 1.5 +0.26, 2 +0.16
-      median Sharpe by breakeven_pct: 0.25 +0.30, 0.5 -0.01, 0.75 +0.29, 1 +0.22
+      median Sharpe by limit_pct: 0.5 +0.20, 1 +0.61, 1.5 +0.18, 2 +0.04
+      median Sharpe by target_pct: 0.5 +0.21, 1 +0.26, 1.5 +0.26, 2 +0.17
+      median Sharpe by breakeven_pct: 0.25 +0.30, 0.5 -0.01, 0.75 +0.30, 1 +0.22
       best setting (limit_pct 1, target_pct 2, breakeven_pct 0.25): Sharpe +0.90 (-0.23 to +2.03) (not adjusted for selection), return +4.5%, max DD -2.0%, 124 trades, halves +1.44 / +0.43
       trials N = 64, N_eff = 64.0 (saturated: N_eff is capped at N when the null's expected maximum is at or above sqrt(V) e(N); it does not mean the settings are independent)
-      deflated Sharpe ratio: DSR = 0.675, dsr_eff = 0.636 (against the null's expected maximum from the multiplier draws); max-statistic p = 0.3289
-      PBO (16 blocks, 12,870 splits) = 0.614
-      walk-forward (anchored, 365D first training window, 90D tests, >= 10 trades, switching costs: holdings): out-of-sample Sharpe +0.68 (-0.72 to +2.08), return +2.5%, 8 windows from 2025-01-13, 3 distinct picks, switching costs 0.000% of equity in all
-      best-vs-best random-entry control (100 runs, a sample of 64 settings, 64 with entries, 6,400 backtests): the sample's best has Sharpe +0.90 (setting limit_pct 1, target_pct 2, breakeven_pct 0.25); random entries' best per run: median +1.36, middle 90% +0.97 to +1.91; the real best beats 3% of them
-      control caveat: not interpreted. Phase 3's control draws each setting's random entries independently while the real settings are correlated, so it compares the real best with the best of many more effective trials; a fix is pending (design 0017 §16, open items)
-      total time with the statistics and the control: 24 s
+      deflated Sharpe ratio: DSR = 0.668, dsr_eff = 0.635 (against the null's expected maximum from the multiplier draws); max-statistic p = 0.3265
+      PBO (16 blocks, 12,870 splits) = 0.611
+      walk-forward (anchored, 365D first training window, 90D tests, >= 10 trades, switching costs: holdings): out-of-sample Sharpe +0.70 (-0.69 to +2.10), return +2.6%, 8 windows from 2025-01-14, 2 distinct picks, switching costs 0.000% of equity in all
+      best-vs-best random-entry control (100 runs of one shared shift of the sampled settings' real entries, a sample of 64 settings, 64 with entries, 6,464 backtests): the sample's best has Sharpe +0.50 on its rebuilt entries (setting limit_pct 2, target_pct 1.5, breakeven_pct 0.75; its backtest: +0.54); shifted entries' best per run: median +0.68, middle 90% -0.02 to +1.50; the real best beats 32% of them
+      total time with the statistics and the control: 31 s
 
