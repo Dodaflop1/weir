@@ -1,0 +1,327 @@
+# Design: labels, purged cross-validation and training exports (LUC-90)
+
+Status: **proposed**, for the owner to approve or change. Nothing here is built. Throwaway prototypes (§10, not committed) measured the leaks this design closes on pure noise: shuffled k-fold, unpurged k-fold, walk-forward trained on labels not yet known, and the interval of an information coefficient against overlapping forward returns. Codes follow the coordinator's allocation for this design: compile errors **W0108–W0110**, runtime warnings **W0942–W0944**. **No new IR version** is needed (D14). If the build finds one is needed after all, it takes the next free version after 18, which the coordinator assigns.
+
+## 1. Problem
+
+Training a model on market data needs values that look forward: the next five days' return, or whether a price reached a profit target before a stop (López de Prado's triple-barrier label, *AFML* ch. 3). Those are exactly the values Weir exists to keep out of signals. Today `lead` is always an error (W0101), so this work happens in pandas, where three leaks are routine:
+
+- **A label in the feature frame.** Features and labels sit in one DataFrame: `df["fwd"] = df.close.shift(-5) / df.close - 1` next to `df["mom"]`. One column built from `fwd` (a "surprise" ratio, a z-score over a window that includes it), or `df.drop(columns="fwd")` forgotten, and the model is trained on the answer. Nothing marks `fwd` as different from `mom`.
+- **Cross-validation that ignores overlapping labels** (*AFML* ch. 7). A 5-day label at row *t* covers the prices of rows *t*+1 to *t*+5, so it shares four fifths of its prices with the labels of the rows on either side. Shuffled k-fold puts those neighbours on both sides of the split. Contiguous k-fold still does at each fold boundary. Walk-forward without a gap trains on the last rows before the test window, whose labels end inside it.
+- **Scores that assume independent periods.** 0017 scores a signal sweep with `score=ic_series(fwd)`, and treats the daily information coefficient (IC) as a return series with an interval that assumes independent days. With a 20-day `fwd`, consecutive ICs share 19 of 20 days of returns. On a signal with no edge, that interval excludes zero **58%** of the time at a nominal 5% (§10.3).
+
+How big the first two are, on pure noise (§10.1, §10.2): k-fold with shuffled rows reports **74–76%** accuracy on a random walk; contiguous k-fold with 30 folds reports 52.1% where the honest number is 50.5%; walk-forward without a gap reports 52.8% against 50.2%. On the test rows next to a fold boundary, a model that just copies the label of the nearest training row in time scores **65%** unpurged and 50% purged.
+
+**Goal.** Labels Weir can compute with `lead`, score and export for training, but can never feed a signal or an order; purged and embargoed splits for k-fold and walk-forward; an export of features and labels to any training library; and a way to bring a trained model's predictions back as an input that is causal by construction. Every guarantee holds and is tested: **backtest == live bit for bit**, **Rust == Python**, **no lookahead**, **no allocation or panic on the tick path** (0006 D6), and **old saved programs keep their exact outputs** (0006 D2).
+
+### 1.1 Conventions this builds on
+
+- **A row's timestamp is its start; its outputs are computed at its end, `end(t) = t + bar`** (0003, 0018 §1.1). An order decided at `end(t)` fills at the next row's open (0014 §4).
+- **"Known at": a value with time `known_at` is visible on the first row whose end reaches it, `end(t) >= known_at`** (0018 D4 for timeframes, 0023 D3 for events). This design gives every label a `known_at` and uses the same inequality for it (D7). Walk-forward's training set is exactly the labels visible at the test window's first row (D9).
+- **A lane steps only on its own rows** (0004 D2). "*h* rows later" is on the instrument's own rows. A delisting closes at the last close (0004 §5, LUC-64).
+- **Brackets** fill per 0014 §3: active from the bar after they are placed, a gap fills at the open, and when one bar touches both the stop and the target, the extreme nearer the open is reached first.
+- **Taint types**: 0023 D6 marks values from a restated table as `Restated[...]`, a type that spreads through every op and is refused where it would reach a signal's output or an order. `Label` is the same mechanism.
+- **0017** runs sweeps, scores signals with `score=`, and does walk-forward selection (D11). Its §10 left purged cross-validation out of scope "because Weir's signals don't train on labels". This design is that case.
+
+## 2. Decisions to approve
+
+The recommended option is first.
+
+| # | Question | Recommendation | Alternative, and why not |
+|---|---|---|---|
+| D1 | The type | **`Label[unit, H]`: a taint type that carries the label's horizon *H*, in rows.** `lead(x, k)` is legal only inside a `@dataset` (D2) and returns `Label[unit(x), k]`. Every op on a label returns a label whose horizon is the maximum of its inputs' horizons, so `rolling_mean(lead(r, 1), 5)` is `Label[·, 1]` and `lead(c, 5) / lead(c, 1)` is `Label[·, 5]`. **`lag(label, k)` lowers the horizon by *k*. At zero or below, the value is known on its own row and becomes an ordinary value:** `lag(lead(close, 5) / close - 1, 5)` is the past 5-row return, bit for bit `close / lag(close, 5) - 1` (§3.1). That is the "known at" rule in the type system. | (a) **A boolean taint with no horizon:** purging and walk-forward need the horizon, and `lag(label, h)` would stay tainted although it is known. (b) **Labels as plain columns built outside Weir** (today): no check at all. (c) **A separate "future" unit:** units are about what a number measures (0002); a label measured in returns is still a return. |
+| D2 | Where labels live | **One decorated function returns both, and the compiler keeps them apart:** `@dataset` returns `Dataset(features={...}, labels={...})`. Features may not depend on a label (W0108). `ds.features` is an ordinary multi-output `Signal`: the exact program that runs live next to the model, on either engine, that `save()` writes. The labels are never saved or run live (W0110). Intermediate values are shared: the volatility that is a feature is also the barrier width of a label. | **Two functions: a `@signal` of features and a `@labels` of labels.** Safe by separation, but every shared value (a volatility used both as a feature and as a barrier width) is written twice, and the user joins the two outputs into one frame by hand, which is where the pandas leak came from. The one-function form is the pandas habit, made safe. |
+| D3 | The compile errors | **W0108**: a label reaches anything that must be known on its own row: a feature, a signal's output, an order field, a condition (`among=`, `where`'s mask inside a feature), a barrier width (D6), `on=`, or a `scan` state that a feature reads. The message names the label and its horizon and suggests `lag(x, H)`. **W0109**: a label whose horizon isn't a fixed number of rows: `lead` with a `k` that isn't a positive integer constant, `lead` on the event clock (0023 D4: "the next event" has no bound) or on a higher timeframe's own clock (0018), and `triple_barrier` with no `max_bars`. Purging can't bound a label with no horizon. **W0110**: a value that can't exist live is used where live needs it: `save()`, `live()` or `warmup()` of a dataset with labels, a dataset passed to `weir.sweep` as a strategy, and out-of-fold predictions (D10) given as an input. `lead` in a `@signal` stays W0101; its help gains a line pointing at `@dataset`. | (a) **One code for everything:** W0108's fix (lag it, or make it a label) and W0110's (use `ds.features`) differ. (b) **Warn instead of refusing:** a leak that compiles with a warning is the pandas experience. |
+| D4 | How a label is computed | **A label is a causal program evaluated on the row where it becomes known, then moved back *H* rows on its own lane.** `f(lead(x, k), y)` at row *t* equals `f(lag(x, H − k), lag(y, H))` at row *t* + *H*. Every row-clock op is shift-equivariant on a lane, so the rewrite holds through `rolling_*`, `ema`, `scan` and warm-up NaNs (§3.2). The rewritten program is an ordinary causal signal, compiled and run on either engine, so **Rust == Python holds for labels with no new kernel**; the move back is an index operation in Python that copies bits. Cross-sectional ops on labels (`cs_rank(fwd)`) run after the move, at row *t*'s timestamp, over the lanes whose label is known (§3.3). | (a) **A non-causal kernel** (`out[t] = x[t + k]`) in both engines: a kernel that reads ahead in the engines whose whole design is that nothing does, for values that never run live. (b) **Labels in pandas only, as a helper:** labels would not get the type checks of D1 and D3. |
+| D5 | Fixed-horizon labels | **Written with `lead`, with one helper: `fwd_return(price, h, skip=0, log=False)` = `lead(price, skip + h) / lead(price, skip) − 1`, horizon `skip + h`.** Two forms are documented: **`fwd_return(open, h, skip=1)`** is the return a Weir strategy would earn by entering on the signal (the next open) and holding *h* bars, so it is the recommended training label; **`fwd_return(close, h)`** is the close-to-close return of the IC literature and of `weir.research.forward_returns`. **A delisting within the horizon ends the label at the delisting bar's close** (LUC-64's rule), known at the end of that bar, so delisted instruments keep their labels. **A label whose horizon runs past the end of the data is unknown (NaN), never truncated**, and the number of such rows is reported. | (a) **Close-to-close only:** a model trained on close-to-close returns learns a trade that can't be placed (an order decided at the close fills at the next open). (b) **Drop labels of instruments that delist:** survivorship bias in the training set (0004 D4). (c) **Truncate at the data end** (the return to the last price): a label of a different length looks like the others. |
+| D6 | Triple-barrier labels | **`triple_barrier(open, high, low, *, upper, lower, max_bars, side=None, costs=None)`, with the broker's fill rules, so the label is the outcome of the trade Weir would place:** entry at the next open; a target at `entry × (1 + upper)` and a stop at `entry × (1 − lower)` (for a long; mirrored for `side=-1`), active from the bar after the fill; a gap through a barrier fills at the open; a bar touching both goes to the extreme nearer the open first (0014 §3); with no touch, a market exit at the open after `max_bars` bars. Widths are features known at row *t* (a label there is W0108). Outputs: `label` (+1 target, −1 stop, and the sign of the return at the vertical barrier, or 0 with `vertical="zero"`), `ret` (the trade's return, after `costs` if given), `bars` and `barrier` (which one ended it). **Meta-labels** (*AFML* §3.6): with `side=` (a feature: +1, −1 or 0), `label` is 1 when that side's trade returns more than 0, else 0, and NaN where the side is 0. Delisting and the data end as in D5. One implementation (numpy), tested against the broker (§6). | (a) **López de Prado's code as published:** barriers from the row's close, checked from the next bar, and closes only, not highs and lows. It labels a trade Weir can't place, and a model trained on it is judged by a backtest of a different trade. Available as `entry="close", path="close"` for replication. (b) **Run the broker itself, one position per row:** the broker holds one position per lane, and a label starts on every row. The equivalence test gets the same guarantee. |
+| D7 | Horizon and "known at" | **Each label row has a span `[end(t), known_at]`.** For a fixed horizon, `known_at = end(row t + H)` on the lane. For a triple barrier, the end of the row whose data ended it: the touch row for a barrier, the vertical exit's row for the time limit, so `known_at` varies by row and never exceeds `end(t + max_bars + 1)`. A label is visible at row *s* when `end(s) >= known_at`: 0023's rule with `known_at` for the event's time. The training export carries `t0 = end(t)` and `t1 = known_at` per row (*AFML*'s `t1`), which D8 and D9 read. | (a) **The touch time inside the bar:** bar data has no time inside the bar; the row's end is when Weir knows it, as for every other value. (b) **The vertical barrier for every triple-barrier row** (`end(t + max_bars + 1)`): simpler, but it purges far more rows than needed when most labels end early. |
+| D8 | Purged k-fold | **`PurgedKFold(n_splits=5, embargo="auto")`: contiguous folds in time, purged and embargoed per *AFML* ch. 7, with Weir's spans.** On a panel the folds are cut on timestamps, so all instruments at a timestamp are on one side. For each test fold, a training row is **purged** if its span `[t0, t1]` overlaps the test fold's `[min t0, max t1]`, and **embargoed** if its `t0` falls within the embargo after the test fold's last `t1`. **The default embargo is the features' lookback**, which Weir knows from the compiled program (the longest window, in rows, over every feature); features with unbounded memory (`ema`, `scan`, expanding ops) use the rows until an `ema`'s weight falls below 1%, or an explicit `embargo=`, and warn **W0943**. k-fold trains on the future by design: it is for choosing models and settings, and its results say so; its predictions can't come back in as an input (D10). | (a) **The embargo as a fraction of the sample** (*AFML*'s 1%): a number with no link to the features. The prototype found no measurable effect of the embargo beyond purging (0.09 ± 0.09 points, §10.1), so this is the cheaper conservative choice, not a measured one: the owner may prefer `embargo=0`. (b) **Shuffled k-fold:** 74–76% accuracy on a random walk (§10.1). (c) **Folds by instrument on a panel:** instruments at the same timestamp share the market's move, so the test fold's labels are in the training set. |
+| D9 | Purged walk-forward | **`PurgedWalkForward(train=, test=, anchored=True, fit_delay="0s")`, windows in calendar time as 0017 D11. The training set for a test window starting at row *s₀* is every earlier row whose label is visible at *s₀*: `t1 + fit_delay <= end(s₀)`.** That is 0023's visibility rule, so a model deployed at *s₀* is trained only on labels that existed then. No embargo: nothing in the training set follows the test window. The same rule applies to **0017's walk-forward on scored signals**: a score period built from a label of horizon *H* is known *H* rows later, so selection reads only the periods known at the test window's start (D12). | (a) **Walk-forward with no gap** (today's pandas habit and today's `walk_forward` on an IC score): 52.8% against 50.2% on noise (§10.2). (b) **A fixed gap of *H* rows:** right for fixed horizons, too wide for triple barriers whose labels mostly end early, and wrong on panels whose lanes have gaps. |
+| D10 | Predictions back as an input | **Walk-forward predictions come back as a 0023 event input, so their join is causal by construction.** `weir.ml.walk_forward_predict(ts, fit, predict, cv=PurgedWalkForward(...))` returns `Predictions`: one row per (instrument, test row) with `known_at = end(t) + delay`, the value(s), the window's model id and `trained_through` (the latest `t1` in its training set). Construction checks `trained_through + fit_delay <= end(s₀) <= known_at` on every row. A strategy declares `pred: Events(p=Ratio, bar="1D")` and gets `pred.table`; 0023 D3 makes each prediction visible on its own row. **Live**, the same features program runs (`ds.features.live()`), the model predicts in Python, and the prediction is pushed with `live.event("pred", known_at=end(t), p=...)` before the strategy's `update(t)`, so `backtest(live.log, pred=live.event_log["pred"])` reproduces live (0023 D10). Out-of-fold k-fold predictions are a different type (`OutOfFold`) that no input accepts (W0110). | (a) **A plain column** (`backtest(df.assign(p=preds))`): no `known_at`, nothing to check. Weir can't stop it, and the README says why not to. (b) **Model inference in the engine** (ONNX, trees in Rust): a model format, allocation on the tick path, and a second implementation to keep equal. Out of scope (§11). (c) **"Lag predictions one bar" as a convention:** one bar late, and still unchecked. |
+| D11 | The export | **`ds.frame(data, engine=...)` returns a `TrainingSet`: `X` (features, one column each), `y` (labels, a separate frame), `t0`, `t1`, `instrument`, and the row's timestamp, in time order then lane order (0004), never shuffled.** `X` is the features program's batch output, so a row of `X` is bit for bit what that program gives live. `to_numpy()` and `to_arrow()` keep `X` and `y` apart. Rows with an unknown label or a feature still warming up are dropped and counted. The splitters (D8, D9) follow scikit-learn's splitter protocol (`split(X, y, groups)`, `get_n_splits()`) without importing it, so `cross_val_score(model, ts.X, ts.y["tb"], cv=PurgedKFold(...).bind(ts))` works, and so do LightGBM, XGBoost and PyTorch, which take arrays. A foreign splitter passed to `weir.ml.cross_validate` or `walk_forward_predict` is checked against `t0`/`t1` and warns **W0942** with the number of leaking training rows. Weir depends on no training library. | (a) **One frame with label columns** (pandas): the leak D2 exists to stop. (b) **Integrations with specific libraries:** a dependency to keep current for an export that arrays already serve. (c) **Refuse foreign splitters:** people already have `TimeSeriesSplit` code; counting its leak is more useful than refusing it. |
+| D12 | Scores from labels (0017) | **A score built from a label inherits its horizon, and the sweep uses it.** `ic_series(ts.y["fwd_20"])`, or `ic_series(fwd, horizon=20)` for a plain array, carries *H*. The sweep's interval for that score uses the **Hansen–Hodrick variance with *H* − 1 lags** (5.0% false positives at a nominal 5% on no-edge signals, against 58% today; §10.3), and its walk-forward drops training periods not yet known at the test window's start (D9). A score from overlapping forward returns whose horizon is unknown, or an interval forced to `"iid"`, warns **W0944**. DSR, the max-statistic p-value and PBO read the same series. Their calibration under overlap is a test of the phase that builds this (§6). | (a) **Score only every *H*-th period** (5.7%, §10.3): calibrated, but it discards *H* − 1 of every *H* periods. Offered as `overlap="skip"`. (b) **Newey–West with *H* lags:** 8.7%, still too many false positives. With 2*H* lags, 6.7%. (c) **Leave 0017 alone:** its intervals on 20-day ICs are wrong more often than right on no-edge signals. |
+| D13 | Testing | **Every protection has a planted leak that a test catches** (§6). The central one is an adversary that copies the label of the training row nearest in time. On noise it can beat 50% only through overlapping labels: 65.1% on the rows next to a fold boundary unpurged, 49.8% purged (§10.1). Plus: the D1 taint through every op, the D4 rewrite against a pandas `shift(-k)` oracle, the triple barrier against the broker, truncation tests for walk-forward predictions, and the D12 calibration. | Tests of the split indices alone: they check the rule as written, not that the rule removes the leak. |
+| D14 | IR and compatibility | **No new IR version, op, input kind or FFI function.** Labels never reach `save()` (W0110), `ds.features` is an ordinary signal at whatever version it needs, and predictions use 0023's event inputs (IR 17 in 0023's allocation). Every saved program, golden file and fingerprint is unchanged. `lead` in a `@signal` is still W0101 with the same span; only its help text grows. | A version for label programs: nothing saves one. |
+
+## 3. Semantics
+
+### 3.1 The type
+
+```
+Label[unit, H]        unit: the value's unit (0002); H: rows until it is known (H >= 1)
+```
+
+- **Constructors:** `lead(x, k)` with `k` a positive integer constant, inside `@dataset` only. `fwd_return` and `triple_barrier` are built on it.
+- **Spread:** any op with a label input returns a label. The unit follows the op's ordinary rule. The horizon is the maximum of the inputs' horizons. That includes stateful ops (`rolling_*`, `ema`, `scan`), `where`, `ffill`, `cs_*` (§3.3) and comparisons: `fwd > 0` is a `Label[Bool, H]`.
+- **Lowering:** `lag(x, k)` of a `Label[u, H]` is a `Label[u, H − k]`, or an ordinary `u` when `k >= H`. Only `lag` lowers a horizon: `diff(x, k)` keeps *H*, because it also reads `x` itself.
+- **Where a label may go:** a dataset's `labels=`, a score (D12), and other labels. **Where it may not** (W0108): a dataset's `features=`, a `@signal`'s output, any `Orders` field, a `@portfolio`'s weights, `among=`, `on=`, the widths of `triple_barrier`, and the `side=` of a meta-label.
+- **A label's own warm-up.** `fwd_return(close, 5)` is NaN on the first row only if `close` is. A label that reads a feature still warming up is NaN where that feature is.
+
+A lowered label is the causal value the rewrite produces (§3.2) and needs no special case: `lag(lead(close, 5) / close − 1, 5)` compiles to `close / lag(close, 5) − 1`, with the same ops in the same order, so the bits are equal (tested, §6).
+
+### 3.2 The rewrite
+
+Let *H* be a label's horizon. Replace every `lead(x, k)` by `lag(x, H − k)` and every other leaf `y` (an input or a feature) by `lag(y, H)`. The result *g* is a causal expression. The label at row *t* is *g* at row *t* + *H* on the same lane:
+
+```
+label[t] = g[t + H]            (NaN when the lane has fewer than H rows after t, see below)
+```
+
+This holds because every row-clock op is shift-equivariant on a lane: a rolling window, an `ema`, a `scan` or a warm-up count applied to a series shifted by *H* rows is the same op's output shifted by *H* rows. **The leaves are lagged, not the result**: `rolling_mean(lead(r, 1), 5)` becomes `rolling_mean(r, 5)`, read one row later. *g* compiles as an ordinary signal, and the move back `out[t] = g[t + H]` happens in Python, per lane.
+
+**The end of a lane.** If the lane delists at row *d* < *t* + *H*, the label is *g* evaluated with the delisting close carried to the horizon: for `fwd_return` the return to the delisting close, known at `end(d)`. Only `fwd_return` and `triple_barrier` define this. A general `lead` expression on a delisting lane is NaN past the delisting, and the count of such rows is reported, so a user who writes `lead(close, 5)` directly sees how many delisted rows lost their label. If the data ends (the last timestamp of the data, not a delisting), the label is NaN, never truncated (D5).
+
+### 3.3 Panels and cross-sectional labels
+
+`cs_rank(fwd_return(open, 5, skip=1))`, a cross-sectional rank of forward returns, is the usual label for a panel model. The per-lane part is moved back first (§3.2). The cross-sectional op then runs at row *t*'s timestamp, over the lanes present at *t* whose label is known, with the same `among=` rules as a feature (the condition must be a feature, not a label). Its horizon is the largest horizon among its inputs. Its `known_at` is the latest `known_at` among the lanes it ranks, because a rank changes when any of them does.
+
+### 3.4 Spans and visibility
+
+Each row of a `TrainingSet` has `t0 = end(t)`, the time its features are known and its trade would be decided, and `t1 = known_at`, the time its label is known (D7). Two rows **overlap** when their spans `[t0, t1]` intersect. Under 0023's rule a label is **visible** at row *s* when `end(s) >= t1`, plus `fit_delay` when a model is fitted on it.
+
+### 3.5 The splits, exactly
+
+**`PurgedKFold`** on rows ordered by (`t0`, lane):
+
+1. Cut the distinct timestamps into `n_splits` contiguous blocks of near-equal size. A block's rows are its test fold.
+2. For a test fold with `a = min t0` and `b = max t1`: a training row is **purged** if `t0 <= b` and `t1 >= a`.
+3. It is **embargoed** if `b < t0 <= b + embargo`, the embargo measured in rows of the panel's timestamp grid (or a duration with `embargo="5D"`).
+4. The training set is every other row.
+
+The rule is *AFML* §7.4 with Weir's spans: purge on both sides, embargo after the test fold only.
+
+**`PurgedWalkForward`**: test windows as 0017 D11 (calendar durations, anchored or rolling, the last window may be shorter). For the window whose first row is *s₀*, the training rows are those with `t0` in the training window and `t1 + fit_delay <= end(s₀)`. The model fitted on them predicts every test row of the window.
+
+**`embargo="auto"`** is the features' lookback *L*: the largest number of past rows any feature reads, from the compiled program. A `rolling_mean(x, 20)` of a `lag(y, 5)` reads 24 rows. For unbounded memory, an `ema` of span *n* counts as the rows until its weight falls below 1% (about 2.3*n*), and `scan` and expanding ops have no such number: they need an explicit `embargo=` and otherwise get *L* from their other inputs and warn W0943.
+
+### 3.6 Predictions, exactly
+
+`walk_forward_predict(ts, fit, predict, cv, label, delay="0s")`:
+
+- `fit(X_train, y_train) -> model` is called once per window, on that window's training rows only. A scikit-learn `Pipeline` with its scaler inside is fitted per window too, so full-sample scaling can't happen inside `fit`.
+- `predict(model, X_test) -> array` gives one value, or a fixed number of values, per test row.
+- Each prediction row has `known_at = end(t) + delay`, `trained_through = max t1` of the window's training rows, and the window's id.
+- A deterministic `fit` gives predictions that depend only on the data up to each window's start and on the test row's features. The truncation test checks this (§6).
+
+As an event input (0023), a prediction with `known_at = end(t)` is visible on row *t* itself: the strategy decides at `end(t)` with the prediction for row *t*'s features, and its order fills at the next open. `delay=` models inference time. With `delay` greater than 0 the prediction is visible from the first row whose end reaches it, so a slow model trades a bar later, as it would live.
+
+### 3.7 Mistakes and what happens
+
+| Mistake | What happens |
+|---|---|
+| `features={"surprise": fwd / vol}` (a feature from a label) | **W0108**, pointing at `fwd / vol`: "reads `fwd`, known 6 rows later". Help: `lag(fwd, 6)` is known now |
+| `lead(close, 5)` in a `@signal` | **W0101**, as today, with a help line: "to train on future values, make them labels in a `@dataset`" |
+| `lead(close, n)` with `n` a runtime value or `lead(x, 0)` | **W0109**: the horizon must be a positive integer constant |
+| `lead(eps.actual, 1)` on an event field | **W0109**: "the next event" has no horizon in rows |
+| `triple_barrier(..., max_bars=None)` | **W0109**: a label must end; give a vertical barrier |
+| barrier widths from a label (`upper=2 * fwd_vol`) | **W0108** |
+| `ds.save(path)`, `ds.live()`, `ds.warmup(...)` | **W0110**: labels don't exist live. Help: `ds.features.save(path)` |
+| a k-fold `OutOfFold` given as an event input | **W0110**: those predictions come from models trained on later data |
+| sklearn `KFold`/`TimeSeriesSplit` given to `weir.ml.cross_validate` | **W0942**: "N training rows in fold k have labels that overlap the test fold" (the run continues) |
+| `PurgedKFold(embargo="auto")` on features with an `ema` or a `scan` | **W0943**, naming the feature and the embargo used |
+| `weir.sweep(..., score=ic_series(fwd_20))` with `fwd_20` a plain array | **W0944**: "the score's horizon is unknown; its interval assumes independent periods". Fix: `horizon=20` or a label |
+| a label whose horizon runs past the data end | NaN, and `ts.censored` counts it |
+| `pd.concat([ts.X, ts.y], axis=1)` done by hand | Weir can't see it. The README's ML section says why `X` and `y` are separate |
+
+## 4. API sketch
+
+```python
+import weir
+from weir import dataset, Dataset, strategy, Orders, Events, Price, Ratio, lag, rolling_std, log_return, where
+from weir.labels import fwd_return, triple_barrier
+from weir.ml import PurgedKFold, PurgedWalkForward, cross_validate, walk_forward_predict
+
+@dataset
+def momentum(open: Price, high: Price, low: Price, close: Price) -> Dataset:
+    vol = rolling_std(log_return(close), 20)                    # a feature, and the barrier width
+    return Dataset(
+        features={"mom_20": close / lag(close, 20) - 1.0,
+                  "mom_5": close / lag(close, 5) - 1.0,
+                  "vol_20": vol},
+        labels={"fwd_5": fwd_return(open, 5, skip=1),          # Label[Ratio, 6] (D5)
+                "tb": triple_barrier(open, high, low, upper=2 * vol, lower=2 * vol, max_bars=10).label},
+    )
+
+ts = momentum.frame(panel)          # TrainingSet: X, y, t0, t1, instrument, timestamp, censored
+ts.X                                # features only; momentum.features is the Signal that made them
+ts.y["tb"]                          # labels, a separate frame
+
+cv = PurgedKFold(n_splits=5, embargo="auto")                   # D8
+res = cross_validate(ts, fit, predict, cv=cv, label="tb", metric="accuracy")   # per-fold scores; non-causal
+
+wf = PurgedWalkForward(train="730D", test="90D", anchored=True)               # D9
+pred = walk_forward_predict(ts, fit, predict, cv=wf, label="fwd_5")          # Predictions (D10)
+
+@strategy(...)
+def follow(open: Price, close: Price, pred: Events(p=Ratio, bar="1D")) -> Orders:
+    return Orders(entry=where(pred.p > 0.01, 1.0, 0.0), exit=pred.p < 0.0)
+
+follow.backtest(panel, pred=pred.table)    # visible on its own row by 0023 D3
+
+# Live: the same features program, the last window's model, then the strategy.
+feat, live = momentum.features.live(), follow.live()
+# each bar, once it has ended:
+#   x = feat.update(t, open=o, high=h, low=l, close=c)
+#   live.event("pred", known_at=t + bar, p=predict(model, x))
+#   live.update(t, open=o, close=c)
+```
+
+An sklearn user who wants nothing else:
+
+```python
+from sklearn.model_selection import cross_val_score
+cross_val_score(model, ts.X, ts.y["tb"], cv=PurgedKFold(n_splits=5).bind(ts))
+```
+
+A sweep scored on a label (D12):
+
+```python
+from weir.research import ic_series
+sw = weir.sweep(make, panel, grid=..., score=ic_series(ts.y["fwd_20"]))    # a label: carries H = 20
+sw.report()          # the interval uses Hansen–Hodrick with 19 lags; walk-forward purges 20 periods
+```
+
+The diagnostic the first mistake in §3.7 produces:
+
+```
+error[W0108]: label leak: a feature is computed from a label
+  --> research/momentum.py:12:31
+   |
+12 |                   "surprise": fwd / vol,
+   |                               ^^^^^^^^^ reads `fwd`, a label known 6 rows later
+   |
+   = help: features must be known when their row ends; a label is known only after its horizon
+           `lag(fwd, 6)` is known on this row, if the past return is what you meant
+```
+
+## 5. Engine plan
+
+### 5.1 Python
+
+- **`expr.py`:** `Label` as a type flag with a horizon, spread and lowered as in §3.1. `lead` is legal when a dataset is being traced and returns a label, and is W0101 otherwise. W0108 at the points that already check W0101-class rules (outputs, `Orders`, `among=`, `on=`). W0109 in `lead` and `triple_barrier`. The `Restated` taint (0023 D6) is the model. This file is being changed by other threads, so the build rebases onto them.
+- **`compiler.py`:** `@dataset` and `Dataset`. Tracing builds two programs: `features` (an ordinary `Signal`) and the rewritten label program *g* (§3.2). W0110 on `save`, `live`, `warmup` of a dataset.
+- **New `labels.py`:** the rewrite, `fwd_return`, `triple_barrier` (numpy, one implementation, run on the outputs of either engine), the move back per lane, cross-sectional labels after the move, the delisting and data-end rules.
+- **New `ml.py`:** `TrainingSet`, `PurgedKFold`, `PurgedWalkForward` (with `bind(ts)` for scikit-learn), `cross_validate`, `walk_forward_predict`, `Predictions`, `OutOfFold`, the W0942 check of foreign splitters.
+- **`overfitting.py` and `sweep.py`:** a horizon on `ic_series`; the Hansen–Hodrick interval in `_score_stats` when the score carries one (with Newey–West as the fallback when the Hansen–Hodrick variance comes out negative, which it can); walk-forward's purge of unknown score periods; W0944. **`research.py` stays as it is**: a live shadow run hashes it, and `ic_series` lives in `overfitting.py`, which `research.py` re-exports.
+- **`diagnostics.py`:** W0108–W0110 and W0942–W0944 with long explanations for `weir explain`.
+
+### 5.2 IR and Rust
+
+Nothing (D14). The label program *g* and `ds.features` are ordinary signals. Predictions are 0023 event inputs. Rust == Python for labels follows from *g* being an ordinary program. The move back and the barrier walk are one Python implementation, applied to either engine's outputs.
+
+### 5.3 Cost
+
+The rewrite runs one extra program per dataset, the size of the label expressions. The barrier walk is O(rows × `max_bars`) in the worst case, vectorised by bar offset. A daily panel of 200 instruments × 10 years with `max_bars=20` is 10 million comparisons. Splits are index arithmetic on `t0`/`t1`: O(rows log rows) per fold.
+
+## 6. Testing
+
+- **The type (D1, D3).** For every op in the random program generator, a label passed through that op into a feature, an output, `Orders`, `among=` and `on=` gives W0108 at the right span. `lag(label, k)` with `k >= H` compiles and equals the hand-written causal expression bit for bit (`lag(fwd_return(close, 5), 5) == close / lag(close, 5) − 1`). With `k < H` it stays a label of horizon `H − k`. Every row of §3.7.
+- **The rewrite (D4).** Random label expressions with several leads, stateful ops and warm-up NaNs: the moved-back output equals a pandas oracle built with `shift(-k)` per lane, bit for bit; **Rust == Python** on *g*, on single instruments and dense and long panels.
+- **Horizons are tight and honest (D7).** For random labels: replacing every value after `known_at(t)` leaves the label at *t* unchanged (no lookahead beyond the horizon). For fixed horizons, changing the row at *t* + *H* changes it (the horizon is not over-stated).
+- **Features stay causal.** `ds.features` passes the existing causality, prefix, batch == live and Rust == Python tests, because it is an ordinary signal.
+- **Triple barrier (D6) against the broker.** For random widths and random OHLC with gaps: for rows whose trades wouldn't overlap, the label's exit price, exit bar and `ret` equal a Weir strategy entering on that row with `stop=from_entry(−lower)`, `target=from_entry(upper)` and a time exit after `max_bars`, bit for bit. Hand cases: a gap through the stop, both barriers in one bar on either side of the open, a touch on the fill bar (not counted), a delisting inside the horizon, the data end, a NaN width, meta-labels with side 0.
+- **Splits (D8, D9).** For every split: no training span overlaps the test fold's `[a, b]`; embargoed rows are exactly those of §3.5; panels split on timestamps; walk-forward training rows all have `t1 + fit_delay <= end(s₀)`.
+- **The leaks, on noise.** Each test fails if the protection is removed:
+  - **the time-nearest-neighbour adversary** on a random walk with 20-row labels and 10 folds, scored on the test rows within *H* of a fold boundary: purged must be within binomial tolerance of 50% (the prototype: 49.8%), and the same test with purging turned off must exceed it (65.1%);
+  - **walk-forward with a slow-feature nearest-neighbour model**: within tolerance of 50% with D9's rule (prototype: 50.2%), and measurably above it without (52.8%, a paired difference of 2.6 ± 0.3 points);
+  - **the score interval (D12)**: no-edge signals with *H* ∈ {5, 20} and signal persistence up to *H*: rejection within binomial tolerance of 5% (the prototype: 5.0% at *H* = 20), and above it with the iid interval;
+  - **DSR, the max-statistic p-value and PBO on overlapping scores**: their no-edge rates are measured and reported. If one is off, the phase fixes it or documents it, as 0017 §7.1 did.
+- **Predictions (D10).** Truncation: with a deterministic `fit`, replacing the data after any row's end leaves every prediction up to that row unchanged, bit for bit. Construction refuses a table whose `trained_through` passes its window's start. As event inputs, they pass 0023's batch == live with the event log, and Rust == Python.
+- **Export (D11).** `X` equals `ds.features.backtest(data)` on the kept rows, bit for bit, on both engines; `X` and `y` share no column; row order is time then lane order; `bind(ts)` passes scikit-learn's splitter checks when scikit-learn is installed (an optional test dependency).
+- **Planted bugs,** each caught and then reverted:
+
+| Planted bug | Caught by |
+|---|---|
+| the `Label` flag dropped by one op (one test per op) | the W0108 tests over every op |
+| `lag` lowering the horizon by `k + 1` | the lowering tests (`k = H − 1` must stay a label) |
+| the rewrite lagging the result instead of the leaves | the pandas oracle, on any stateful label |
+| `known_at = end(t + H − 1)` (one row early) | the horizon tightness test, and the walk-forward adversary |
+| no purge, or a purge on one side only | the time-nearest-neighbour adversary |
+| folds cut by instrument on a panel | the panel split test |
+| the embargo before the test fold instead of after | the split tests |
+| walk-forward training on `t0 < s₀` instead of `t1 <= end(s₀)` | the walk-forward adversary and the split tests |
+| triple-barrier brackets active on the fill bar | the broker equivalence test |
+| both barriers in one bar resolved stop-first | the broker equivalence test and its hand cases |
+| labels truncated at the data end | the data-end hand case |
+| delisted rows' labels dropped | the delisting hand case and the `censored` count |
+| predictions stamped `known_at = t` (the row's start) | the truncation test and 0023's causality test |
+| the iid interval used for a score with a horizon | the calibration test |
+| a feature column copied into `y`, or a label into `X` | the export tests |
+
+## 7. Validation
+
+A synthetic study, committed with the phase that builds D10: a panel with a planted edge (a feature that predicts 5-day returns with a known IC of 0.03) and a panel with none. For each: purged k-fold, purged walk-forward, the walk-forward predictions traded through a strategy as an event input, and a random-entry control (0017 §17). Next to each, the pandas habits this design replaces: shuffled k-fold, walk-forward with no gap, and the iid IC interval. It passes when the honest methods recover the planted edge, find none on noise, and the pandas habits report an edge on noise. A real-data example (case study 3's coin panel) can follow once phase 3 is built.
+
+## 8. Live
+
+Labels never run live (W0110). What runs live is `ds.features`, an ordinary saved program with the usual guarantees, and the strategy with its prediction event input. The model runs between them, in the user's Python process. Its latency is what 0023's `delay=` and the live timing contract (`update(t)` at or after `end(t)`) are for. Retraining is a new walk-forward window: a new model from the labels known at its start, swapped in between updates. Weir doesn't schedule it.
+
+## 9. Phases
+
+1. **Labels and splits:** `Label`, `@dataset`, `lead` in datasets, the rewrite, `fwd_return`, W0108–W0110, `TrainingSet` and the export, `PurgedKFold`, `PurgedWalkForward`, `cross_validate`, W0942 and W0943, and their tests and planted bugs. No engine changes.
+2. **Scores (D12):** the horizon on `ic_series`, the Hansen–Hodrick interval, walk-forward's purge of unknown score periods, W0944, and the calibration of DSR, the max-statistic p-value and PBO under overlap. This phase fixes a wrong interval in today's sweeps. It doesn't depend on phase 1 (`horizon=` works on plain arrays), so the owner may want it first.
+3. **Triple barrier and meta-labels (D6)** and the broker equivalence test.
+4. **Predictions (D10):** `walk_forward_predict`, `Predictions`, `OutOfFold`, the live recipe and the §7 study. Needs 0023's event inputs built.
+
+## 10. The prototypes (not committed)
+
+Three numpy scripts in a scratch directory, run on a 4-vCPU cloud VM. scikit-learn wasn't installed, so the nearest-neighbour model was written in numpy.
+
+### 10.1 k-fold on noise
+
+A Gaussian random walk of 3,000 rows. Features: the price minus its 50-row mean, the 50-row return, and the 50-row mean (a slow feature, so rows near in time are near in feature space). Label: the sign of the next 20 rows' return (*H* = 20). Model: 5-nearest-neighbours (L1). Mean accuracy over 40 paths (5 folds) and 60 paths (30 folds):
+
+| Split | 5 folds | 30 folds |
+|---|---|---|
+| shuffled k-fold | 74.4% (se 0.3) | 75.5% (se 0.3) |
+| contiguous k-fold | 51.0% (0.6) | 52.1% (0.5) |
+| purged | 50.8% (0.6) | 50.5% (0.5) |
+| purged + embargo (50 rows) | 50.7% (0.6) | 50.5% (0.6) |
+
+At 30 folds, the paired difference between contiguous and purged is 1.62 points (se 0.12), and between purged and purged with embargo 0.09 (se 0.09): no measurable effect of the embargo here (D8 (a)). The leak of contiguous k-fold is in the rows next to each boundary, so it grows with the number of folds.
+
+**The time-nearest-neighbour adversary** (D13): each test row gets the label of the training row nearest in time, which on noise can only help through overlap. 200 paths, 10 folds, scored on the test rows within 20 rows of a fold boundary: unpurged 65.1% (se 0.5), purged 49.8% (0.7), purged with embargo 49.9% (0.5).
+
+### 10.2 Walk-forward on noise
+
+The same data and model, anchored, the first 600 rows to train, then test windows of 60 rows. 40 paths:
+
+| Training rows | Accuracy |
+|---|---|
+| every row before the window (no purge) | 52.8% (se 0.4) |
+| rows whose label is visible at the window's start (D9) | 50.2% (se 0.5) |
+
+Paired difference 2.57 points (se 0.27).
+
+### 10.3 An IC score with overlapping labels
+
+50 instruments, 2,000 days of independent Gaussian returns. The signal is a 20-day sum of independent noise (persistent, no edge). The score is the daily Spearman IC against the 20-day forward return, as `ic_series(fwd_20)` computes it. 300 panels; the share whose 95% interval on the mean IC excludes zero:
+
+| Interval | False positives at a nominal 5% |
+|---|---|
+| iid (0017's `_score_stats` today) | **58.3%** |
+| every 20th day only | 5.7% |
+| Newey–West, 20 lags | 8.7% |
+| Newey–West, 40 lags | 6.7% |
+| Newey–West, 60 lags | 7.0% |
+| Hansen–Hodrick, 19 lags | **5.0%** |
+
+The signal's persistence here equals the horizon. A signal more persistent than its label adds autocorrelation that *H* − 1 lags don't cover, which the calibration test in phase 2 must include (§6).
+
+## 11. Out of scope
+
+- **Model inference inside the engine** (ONNX, gradient-boosted trees, linear models in Rust). A refit-per-window linear model could later be written as Weir expressions with weights as event inputs; not here.
+- **Sample weights by label uniqueness and sequential bootstrap** (*AFML* ch. 4). `t0` and `t1` are exported, so users can compute them.
+- **Combinatorial purged cross-validation** (*AFML* ch. 12). The splits of D8 are its building block, and 0017's CSCV covers selection among settings.
+- **Fractional differencing, bet sizing, feature importance** (*AFML* chs. 5, 10, 8).
+- **Labels live** (a delayed stream of realised labels, for monitoring a model's decay). They could be a 0023 event input stamped `known_at`, but nothing here needs it.
+- **Scaling fitted on the whole sample outside Weir.** Weir can't see a `StandardScaler` fitted before the split. Causal scaling belongs in the features (`rolling_*`, expanding), and anything else inside `fit` (§3.6).
+
+## 12. References
+
+- M. López de Prado (2018), *Advances in Financial Machine Learning*, Wiley: ch. 3 (labeling: fixed horizon, triple barrier, meta-labeling), ch. 7 (cross-validation: purging and embargo).
+- L. P. Hansen and R. J. Hodrick (1980), "Forward exchange rates as optimal predictors of future spot rates", *Journal of Political Economy* 88(5).
+- W. K. Newey and K. D. West (1987), "A simple, positive semi-definite, heteroskedasticity and autocorrelation consistent covariance matrix", *Econometrica* 55(3).
+- A. W. Lo (2002), "The statistics of Sharpe ratios", *Financial Analysts Journal* 58(4).
+- Weir designs 0004 (panels, delistings), 0014 (fills and brackets), 0017 (sweeps, `score=`, walk-forward), 0018 (timeframes, "known at" for bars), 0023 (events, "known at" for events, `Restated`).
