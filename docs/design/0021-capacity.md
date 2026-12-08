@@ -1,6 +1,6 @@
 # Design: capacity and liquidity (volume caps, partial fills, price impact)
 
-Status: **proposed** (LUC-82, 8 December 2026; revised the same day after review: open fills read only volume known at the decision, a separate `delist` argument, and the wave-1 coordinator's cross-document decisions, §9). Docs only: nothing is built until the owner approves or changes D1–D16. It changes how much of an order fills and at what price. The account side of the broker (margin, liquidation, borrow, funding) belongs to design 0022 (margin, liquidation and financing), written at the same time; §9 says where the two meet.
+Status: **Approved** by the owner (8 December 2026), with every decision as recommended. Proposed in LUC-82 (8 December 2026; revised the same day after review: open fills read only volume known at the decision, a separate `delist` argument, and the wave-1 coordinator's cross-document decisions, §9). Docs only: nothing is built until the owner approves or changes D1–D16. It changes how much of an order fills and at what price. The account side of the broker (margin, liquidation, borrow, funding) belongs to design 0022 (margin, liquidation and financing), written at the same time; §9 says where the two meet.
 
 ## 1. Problem
 
