@@ -750,9 +750,9 @@ This is a rotation (toroidal shift) test, a standard null for series whose inter
 - **The room** is as now: per instrument, the rows from `start` to the last but one (`_entry_plan`'s room). Its length is *R*.
 - **The entries** are rebuilt from the setting's real fills: one entry per fill, on the instrument's bar before the fill (the bar whose decision the fill executes), with the fill's side. This is how `_entry_plan` counts entries today, and it is exactly what §17.4 measured. Shifting the setting's full entry column instead (its `entry` expression on every bar) was considered and rejected: that column also holds the signals the real run ignored because a position was already open, and shifted onto flat bars they would create trades, so a random run would no longer have the setting's number of entries.
 - **The real side is the setting's unshifted rerun.** Both sides go through `with_entries()` the same way: the real best is the best of the sampled settings' Sharpe ratios with their own rebuilt entries, unshifted. For most strategies that rerun reproduces the setting's backtest exactly (8 of 10 random factory structures tried). It does not where an entry can rest or be refused: limit entries, which can rest for several bars (structure 1: −3.76 in the sweep against −7.79 rerun), and market-on-close exits with frozen levels (structure 6: −5.66 against −4.60). Ranking the table's Sharpe against shifted reruns would then compare two different things. The report gives both Sharpe ratios for the real best, and says when they differ. Reading the entry signal exactly, so that the rerun always reproduces the backtest, would remove the difference; it needs a new backtest output and is left for later.
-- **Entries before `start`:** an entry whose bar falls before `start` is placed at its offset from `start` modulo *R*, so it wraps to the end; with `start` covering only warm-up bars, this is rare.
+- **Entries before `start`:** an entry whose bar falls before `start` is placed at its offset from `start` modulo *R*, so it wraps to the end of the room. This is not rare: a fast rule trades during warm-up. On the staggered panel below, with `start` = 50, 2 to 23 entries per setting wrapped, on average, and the control stayed fair.
 - **The shift.** On an instrument with room *R*, every entry moves from offset *k* to (*k* + *s*) mod *R*, where *s* = 1 + (*u* mod (*R* − 1)). The shift is never 0, so no run reproduces the real entries.
-- **Panels:** *u* is shared by every instrument, so entries that fell on the same timestamp on two instruments stay together (a market-wide signal stays market-wide). Instruments with different rooms get different *s* from the same *u*.
+- **Panels:** *u* is shared by every instrument. Instruments with the same room (the same rows from `start`) get the same shift, so entries that fell on the same timestamp on them stay together, and a market-wide signal stays market-wide. Instruments with different rooms, after a listing or a delisting, get different shifts from the same *u*, and their simultaneous entries are separated. A shift on the panel's timestamp grid would keep them together, but an instrument has no bar at many shifted timestamps; it is left for later. Both a shared and a per-instrument shift were fair in §17.4, on full and on staggered histories.
 - **Seeds:** a run's draws depend only on (`seed`, *j*). The result still depends on neither the number of workers nor which other settings were sampled.
 - **Runs:** the number of distinct shifts is *R* − 1. A request for more runs than that is refused with an error that says why.
 - **Unchanged:** the sample of *m* settings, the real best among them, the maximum per run, dropping NaN runs, `with_entries()` with a full `stats()`, the workers, the result's keys, and refusing portfolios and signals.
@@ -784,9 +784,31 @@ With 40 runs, an exactly fair control gives a mean percentile of 50%, and puts t
 | Panel | 5 | **shared shift** | **54.9% (3.6)** | 11.7% | 3.3% | 0.20 |
 | Panel | 5 | shift per instrument | 53.8% (3.7) | 10.0% | 3.3% | 0.19 |
 
-- **The shared shift is fair on every case**, within two standard errors of 50%, with tails near the 7.3% expected.
+- **The shared shift is fair on every case in this table**, within two standard errors of 50%, with tails near the 7.3% expected. The harder nulls below find one exception.
 - **The control as built is biased against the strategy everywhere**, worst where settings enter on the same bars (structure 3: the real best lands in the bottom 5% of the random maxima 83% of the time, when it should 7%).
 - **A shift per instrument** was also fair on panels. The shared shift is recommended because it keeps simultaneous entries together, which matters for market-wide signals.
+
+**Harder nulls.** In the runs above, the entries come from an independent path, so they are exactly a random placement, which a rotation test is bound to pass. Two harder cases:
+
+- **Entries computed on the traded path itself.** GARCH(1,1) returns (α 0.10, β 0.88: volatility clusters, but returns are not autocorrelated), and each setting's real rule run on that same path. The entries then cluster in volatile periods, with no directional edge. A shift moves them out of those periods.
+- **A staggered panel.** 6 instruments of GARCH returns sharing a market factor, each listing in the first third of 1,200 bars and delisting in the last third, with `start` = 50.
+
+| Data | Structure | Control | Mean percentile (se) | ≥ 95% | ≤ 5% | Correlation of random Sharpes |
+|---|---|---|---|---|---|---|
+| GARCH, same path (150 experiments) | 3 | as built | 5.8% (1.3) | 0.7% | 84.7% | 0.00 |
+| GARCH, same path | 3 | **shared shift** | **59.0% (2.1)** | 10.0% | 3.3% | 0.80 |
+| GARCH, same path | 5 | as built | 26.8% (2.4) | 2.0% | 36.0% | 0.00 |
+| GARCH, same path | 5 | **shared shift** | **48.6% (2.4)** | 8.0% | 7.3% | 0.19 |
+| GARCH, same path | 8 | as built | 26.7% (2.5) | 2.0% | 38.0% | 0.00 |
+| GARCH, same path | 8 | **shared shift** | **49.0% (2.4)** | 8.0% | 7.3% | 0.20 |
+| Staggered panel (80 experiments) | 3 | as built | 11.2% (2.4) | 1.2% | 71.2% | 0.00 |
+| Staggered panel | 3 | **shared shift** | **53.2% (3.3)** | 6.2% | 6.2% | 0.73 |
+| Staggered panel | 5 | as built | 33.3% (3.6) | 5.0% | 27.5% | 0.00 |
+| Staggered panel | 5 | **shared shift** | **50.4% (3.3)** | 10.0% | 6.2% | 0.16 |
+
+- **Structure 3 on the GARCH path is the one case where the shift is not fair.** It is generous to the strategy: a mean of 59.0%, four standard errors above 50%, with the real best at 95% or more in 10.0% of experiments against the 7.3% expected. Structure 3 reverses on every signal and has no stops, so it is always in the market, and moving its entries out of the volatile periods they came from changes the spread of its random Sharpe ratios. The control as built fails the same case far worse, in the other direction (5.8%).
+- **The report must say so.** A percentile near the top from the shifted control is weaker evidence for always-in-the-market strategies on markets whose volatility clusters, which is most of them. Shifting by whole volatility regimes, or matching the shifted entries' volatility to the real ones, might fix it; neither is proposed now.
+- **Everywhere else the shift is fair**, including staggered listings and entries that wrap round `start`.
 
 **Power.** A fair control must still find a real edge. In the same setup on a single instrument, half of the entries (chosen per bar, so settings entering on the same bar agree) were given the side of the next 10 bars' move after the fill, and the rest left as the rule made them. 80 experiments per structure, 40 runs each:
 
