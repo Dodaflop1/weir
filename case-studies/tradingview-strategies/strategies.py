@@ -101,13 +101,14 @@ def percentile(sorted_vals, p):
     return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (idx - lo)
 
 
-def trend_targets(df):
+def trend_targets(df, trend_signal=atr_trend):
     """The script's take-profit / stop-loss percentages: the 70th percentile of
     the favourable and adverse excursions of the last 500 trends.
-    Python: Pine arrays and percentiles (Weir has no arrays)."""
+    Python: Pine arrays and percentiles (Weir has no arrays). `trend_signal` is
+    the trend state's signal: the script's, or another setting's (sweeps.py)."""
     c = cols(df, "high", "low", "close")
     h, l, cl = c["high"], c["low"], c["close"]
-    trend = atr_trend.backtest(high=h, low=l, close=cl)
+    trend = trend_signal.backtest(high=h, low=l, close=cl)
     n = len(cl)
     mfe_arr, mae_arr = [], []
     start = hi_p = lo_p = mfe = mae = NAN

@@ -876,9 +876,10 @@ Weir 0.5 is a working core, not a finished product. The priorities below come fr
 **On `main`, not yet released** (install from GitHub, see [Installation](#installation))
 - [x] **Intraday panel sweeps**, phase 5 of [design 0017](docs/design/0017-parameter-sweeps.md#14-phase-5-as-built): panel sweeps store only the columns their reduction reads (`backtest_panel_long_outputs` in Rust, `weir_panel_batch_long_outputs` in C); 100 settings on case study 3b's 15-minute panel of 208 coins take 82 s on 4 workers.
 - [x] **Sweeps composed with the controls**, phase 3 of [design 0017](docs/design/0017-parameter-sweeps.md): walk-forward switching costs from the picks' holdings, the best-vs-best random-entry control, and W0908 (see [Walk-forward and the random-entry control on a sweep](#walk-forward-and-the-random-entry-control-on-a-sweep)).
+- [x] **The TradingView case-study rerun**, phase 4 of [design 0017](docs/design/0017-parameter-sweeps.md#16-phase-4-as-built): the five strategies swept over grids around their published settings (874 settings in all), with the overfitting statistics and walk-forward with switching costs; the best-vs-best random-entry control is run but not interpreted, pending a fix to its design (see [the case study](case-studies/tradingview-strategies/#parameter-sweeps-design-0017)).
 
 **Later**
-- [ ] **Parameter sweeps'** later phases ([design 0017](docs/design/0017-parameter-sweeps.md), phases 4 and 6): the TradingView case-study rerun, and shared parameter-invariant work if a profile shows it matters.
+- [ ] **Parameter sweeps'** last phase ([design 0017](docs/design/0017-parameter-sweeps.md), phase 6): shared parameter-invariant work, if a profile shows it matters.
 - [ ] **JIT compilation** with Cranelift ([#1](https://github.com/Dodaflop1/weir/issues/1)): backtests are already ~1.5× pandas and live updates ~30 ns, so speed is the least-felt limitation.
 - [ ] An optional standalone `.weir` syntax for non-Python deployments.
 

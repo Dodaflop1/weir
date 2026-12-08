@@ -1,6 +1,6 @@
 # Design: parameter sweeps and overfitting statistics
 
-Status: **approved** (LUC-58, 5 December 2026), D1–D16 as proposed. **Phase 1 built** (LUC-62): the statistics of §4.2–§4.5 in `weir.research`; see [§12](#12-phase-1-as-built). **Phase 2 built** (LUC-68): `weir.sweep` and `SweepResult`; see [§13](#13-phase-2-as-built). **Phase 3 built** (LUC-76): walk-forward switching costs from holdings, the best-vs-best random-entry control and W0908; see [§15](#15-phase-3-as-built). **Phase 5 built** (LUC-77): the output selection on the long entry point, and intraday panel sweeps; see [§14](#14-phase-5-as-built). Phases 4 and 6 are not built. Revised after the owner's answer on scale (thousands to tens of thousands of settings, all market types): D2 (processes), D4, D12 (sampled best-vs-best), D16 (what is kept per setting), and the estimates in §5. The measurements quoted in §5.1 and §7.2 come from throwaway scripts run on the current `main` (Rust engine, a 4-vCPU cloud VM); the scripts are described where they are used and are not committed.
+Status: **approved** (LUC-58, 5 December 2026), D1–D16 as proposed. **Phase 1 built** (LUC-62): the statistics of §4.2–§4.5 in `weir.research`; see [§12](#12-phase-1-as-built). **Phase 2 built** (LUC-68): `weir.sweep` and `SweepResult`; see [§13](#13-phase-2-as-built). **Phase 3 built** (LUC-76): walk-forward switching costs from holdings, the best-vs-best random-entry control and W0908; see [§15](#15-phase-3-as-built). **Phase 5 built** (LUC-77): the output selection on the long entry point, and intraday panel sweeps; see [§14](#14-phase-5-as-built). **Phase 4 built** (LUC-78): the TradingView case study's five strategies swept on real data; see [§16](#16-phase-4-as-built). Phase 6 is not built. Revised after the owner's answer on scale (thousands to tens of thousands of settings, all market types): D2 (processes), D4, D12 (sampled best-vs-best), D16 (what is kept per setting), and the estimates in §5. The measurements quoted in §5.1 and §7.2 come from throwaway scripts run on the current `main` (Rust engine, a 4-vCPU cloud VM); the scripts are described where they are used and are not committed.
 
 ## 1. Problem
 
@@ -651,3 +651,75 @@ sw.report(..., switch_cost=<as walk_forward>, control_runs=None, control_sample=
 | The same in phase 2's dispatcher | the workers test's sweep case (3 of 3) |
 
 Three of them are also kept as tests (`PlantedBugs`), planted with `mock`. The last nine were planted after two reviews, which also found the portfolio's order count, the threads' warnings, and the fork deadlock after a failed pool.
+
+## 16. Phase 4 as built
+
+LUC-78. §7.3 on the TradingView case study: `case-studies/tradingview-strategies/sweeps.py`, its output `sweep_results.txt`, and a README section. Nothing in `python/weir/`, the Rust engine or the C ABI changed. `strategies.trend_targets` takes the trend signal as an optional argument (the script's by default), so each ATR Trend setting gets the stop and target columns of its own trend. The study's own results are unchanged. The tests are `tests/test_tradingview_sweeps.py`, on synthetic data (about 2 s).
+
+**As specified:** §7.3's five grids, written in the code and committed before the full run (874 settings), each centred on the published setting. Reported per strategy: the published setting's Sharpe and percentile, the best setting and its naive interval, N, N_eff, DSR, `dsr_eff`, the max-statistic p-value, PBO (S = 16), walk-forward (anchored, a first training window of 365 days, 90-day tests, switching costs from holdings, phase 3's default), and the best-vs-best random-entry control with 100 runs (run and printed, but not interpreted: see below).
+
+**Choices the design left open, or that differ from it:**
+
+- **The code is in a separate `sweeps.py`**, not a new section of `strategies.py` as §7.3 says, so the study's own script and its output are untouched; `sweep_results.txt` is its output.
+- **The factories restate the study's programs** with their constants as parameters, as case study 3b's sweeps do (§14). At the published settings each gives strategies.py's own program, text for text. The script checks that before it runs, and the tests check it too. Other settings give other programs. TASC's limit is written `(100 − offset) / 100`, so 1% gives the same double as the study's literal 0.99.
+- **The published rows are checked against the study's backtest after each sweep**, on the same data: the row's `stats()` against the study program's own `backtest().stats()` (every key equal), its rerun equity against strategies.py's run bit for bit, and its trade P&L. strategies.py's own report (its `stats()`) on that data is printed next to them. All five matched on the real data, and the tests repeat it on synthetic data.
+- **EWO's paired parameters are strings** (`"40/60"`, `"5/34"`), so the table shows the pairs the grid names.
+- **Walk-forward's minimum is 10 trades** in the training window, as in case study 3b. The design doesn't set one.
+- **The control's `start` is 50 bars**, the study's own controls' warm-up skip, and its seed 0. The sample is 200 settings, so UT Bot and ATR Trend are sampled (200 of 390 and of 350) and the others are run in full.
+- **Each strategy is swept at the costs its own report uses:** UT Bot, EWO and TASC with no costs as published, ATR Trend and Momentum with the scripts' costs. Annualisation is the study's: 365 daily periods for BTC, 252 business days for SPY, NQ and TQQQ.
+- **The Yahoo windows.** SPY and TQQQ run from 11 January 2024 and NQ from 18 July 2024, all to 7 December 2026, as fetched on 7 December. That is later than `results.txt`'s window, so their published rows differ from it slightly; `results.txt` is unchanged. Yahoo served 2.4 to 2.9 years of hourly bars, more than its nominal 730 days, so walk-forward gets 6 (NQ) and 8 (SPY, TQQQ) test windows. The Binance archive's 1.9 years give 4. The Binance rows reproduce `results.txt` exactly.
+- **"The run needs the owner's machine"** (§7.3) no longer holds: the data comes from the Binance archive and Yahoo in a cloud session, and the whole run takes about 4 minutes on 4 vCPUs (2 s to 30 s per sweep, the rest the statistics and the controls; 20,000 control backtests each for UT Bot and ATR Trend).
+
+**Results** (`sweep_results.txt`):
+
+| | UT Bot | ATR Trend + MA | EWO/RSI | Momentum Sequence | TASC |
+|---|---|---|---|---|---|
+| Published: Sharpe (95% CI), percentile | −1.02 (−2.43 to +0.40), 12% | −1.41 (−2.82 to +0.01), 8% | +0.10 (−1.03 to +1.23), 32% | +0.74 (−0.51 to +1.99), 8% | +0.67 (−0.46 to +1.80), 92% |
+| Best: Sharpe (naive 95% CI) | +1.34 (−0.08 to +2.76) | +1.80 (+0.38 to +3.22) | +0.64 (−0.49 to +1.77) | +1.31 (+0.06 to +2.56) | +0.90 (−0.23 to +2.03) |
+| N, N_eff | 390, 10.6 | 350, 14.9 | 45, 31.2 | 25, 25.0 (saturated) | 64, 64.0 (saturated) |
+| DSR / `dsr_eff` | 0.14 / 0.61 | 0.22 / 0.71 | 0.37 / 0.41 | 0.92 / 0.80 | 0.68 / 0.64 |
+| Max-statistic p | 0.36 | 0.23 | 0.60 | 0.15 | 0.33 |
+| PBO | 0.13 | 0.04 | 0.75 | 0.95 | 0.61 |
+| Walk-forward out of sample (windows) | +0.95 (−1.10 to +3.00), 4 | +0.46 (−1.59 to +2.50), 4 | −0.36 (−1.75 to +1.04), 8 | −0.69 (−2.33 to +0.95), 6 | +0.68 (−0.72 to +2.08), 8 |
+
+No best setting passes once the search is counted: every DSR is below 0.95 and every max-statistic p-value above 0.05. ATR Trend's and Momentum's best settings have naive intervals above zero, which is §1's bias in practice. N_eff is small for the two BTC grids (10.6 of 390, 14.9 of 350). For Momentum and TASC it is saturated: `_solve_n_eff` returns N when the null's expected maximum is at or above √V · e(N), so N_eff = N there does not mean the settings are independent. For the same reason, `dsr_eff` (PSR against the null's expected maximum, §4.3) is not the DSR formula at N_eff there, and it falls below DSR. The Yahoo rows' statistics move with Yahoo's window, and Momentum's is the closest to the line. PBO again behaves as D10 warns: low (0.04 and 0.13) where the ranking follows one parameter, with no edge behind it.
+
+**The best-vs-best control is not interpreted.** Its figures are in `sweep_results.txt`, with a caveat line. Phase 3's control seeds each setting's random entries separately, by (seed, run, row), so within a run the sampled settings' random returns are nearly independent of each other. The real settings are strongly correlated (N_eff of 10.6 and 14.9 on the BTC grids). The control therefore compares the real best with the best of many more effective trials, which is biased against the real best. That is a flaw in phase 3's design (§15); see the open items below. `python/weir/` is unchanged here.
+
+**Tests** (`tests/test_tradingview_sweeps.py`, about 3 s):
+
+- The factories against strategies.py's programs at the published settings, text for text.
+- Momentum's factory against strategies.py's at every setting of its grid (`N_SEQ` set to each length).
+- The five grids and published settings, value for value.
+- Walk-forward's and the control's settings as constants, and as `run_one` passes them, captured with `mock`: anchored, `"365D"`, `"90D"`, 10 trades and `"holdings"`; 100 runs, a sample of 200, seed 0, start 50. The returned windows are anchored (one training start), and the first test starts a year in.
+- Every setting of the EWO, Momentum and TASC grids is a distinct program, and so are samples of UT Bot's and ATR Trend's.
+- ATR Trend's per-setting columns equal `trend_targets` at the published setting and differ elsewhere.
+- For all five strategies, a sweep's published row equals the study's backtest: `stats()`, equity bit for bit, trade P&L, and strategies.py's own report.
+- The script's whole report with the published setting in the middle of the grid (row 4 of 9), found by its parameters.
+- `check_row` fails when the study's equity moves by one ulp, when a trade's P&L differs, or when the study's program is another setting's.
+- The control is the same with one worker and with two threads.
+
+**Planted bugs, each caught and then reverted** (planted in `sweeps.py`, run with `python -B`; the 11 a review found surviving the first version of the tests):
+
+| Planted bug | Caught by |
+|---|---|
+| Momentum's stop hard-coded to `lag(low, 5)` (equal at the published setting) | Momentum's factory at every setting |
+| TASC's break-even grid 0.25 to 1.25 (right size) | the grid literals |
+| Momentum's reward/risk ending at 3.5 | the grid literals |
+| EWO's volume factor 0.5 to 0.9 | the grid literals |
+| Walk-forward with `switch_cost=None` | the report test (arguments captured, `switch_cost_model`) |
+| Rolling walk-forward instead of anchored | the report test (arguments, one training start) |
+| A 180-day first training window | the constants, the report test |
+| A control sample of 20 | the constants, the report test |
+| `check_row` reading row 0 as the published row | the report test (published row 4), the negative test |
+| The report printing row 0 as the published setting | the report test |
+| `check_row`'s equity check always true | the negative test |
+
+**Open items.**
+
+- **The best-vs-best control's trial-count asymmetry** (LUC-79). Phase 3's control (§4.6, §15) compares the real best of correlated settings with the best of nearly independent random runs, so the two maxima are over different effective numbers of trials. Options for the owner:
+  - common random numbers, the same random entry times across the sampled settings within a run, so the random settings are as correlated as the real ones;
+  - matching the random maximum's trial count to the real settings' N_eff;
+  - per-setting percentiles in place of a maximum.
+
+  Until it is decided, the case study prints the control's figures with a caveat and does not interpret them.
