@@ -1,13 +1,13 @@
 # Design: data checks and `weir.check` (LUC-89)
 
-Status: **Proposed** (LUC-89, 8 December 2026). Docs only: nothing is built until the owner approves or changes D1–D12. It adds runtime warnings and one function. It needs no IR change, no Rust change, and it changes no output of any backtest, live run or saved program. The timings in §7 come from throwaway scripts run on the current `main` (Rust engine, a cloud VM). The scripts are described there and are not committed.
+Status: **Proposed** (LUC-89, 8 December 2026; revised the same day after review: §3.2's gate, W0934 under `capacity=`, `weir.check`'s calendar arguments, and §2.1's questions). Docs only: nothing is built until the owner approves or changes D1–D12 and answers Q1–Q5 (§2.1). It adds runtime warnings and one function. It needs no IR change, no Rust change, and it changes no output of any backtest, live run or saved program. The timings in §7 come from throwaway scripts run on the current `main` (Rust engine, a cloud VM). The scripts are described there and are not committed.
 
 ## 1. Problem
 
 Some data mistakes can be found with a check and a warning, with no new modelling:
 
 - **A survivor-only universe.** W0901 already flags a panel in which no instrument delists (0004 D4). It runs on every panel backtest. This design reuses it and adds nothing to it.
-- **Fills on bars with zero or missing volume.** Without `capacity=` (0021), a strategy fills at the open of a bar on which nothing traded, at a price that may be a vendor's carried-forward close.
+- **Fills on bars with zero or missing volume.** Without `capacity=` (0021), a strategy fills on a bar on which nothing traded, at a price that may be a vendor's carried-forward close. With `capacity=`, an open fill can still land on such a bar, because 0021 D1 sizes it by the decision bar's volume, and a forced close always fills (0021 D7).
 - **Broken bars.** Two bars at the same timestamp, a high below the low, an open or close outside the bar's range, a price of zero or below. Today these run silently. The broker then fills a stop "inside" a bar that can't exist.
 - **Unexpected gaps.** An instrument with bars missing between its listing and its delisting, measured against its calendar (0018 D3): an outage, a vendor hole, or a holiday the calendar doesn't know.
 
@@ -22,7 +22,7 @@ Each of these is cheap to detect. Today a user finds them only by reading the da
 | Rows closer together than `bar=` under a timeframe | `engine_py.check_spacing`: `ValueError` | unchanged |
 | Bars straddling a timeframe's bucket | W0909 | unchanged |
 | Survivor-only panels | W0901 (`panel.survivor_only`) | reused as is (D4) |
-| No usable volume where an order was due, with `capacity=` | 0021's W0912 | W0934 stays quiet when `capacity=` is set (D6) |
+| No usable volume where an order was due, with `capacity=` | 0021's W0912 (fills refused) | W0934 counts only fills that happened, so the two never count the same fill (D6) |
 | A corporate action announced after its effective time | 0020's W0911 | not repeated |
 | Unannounced splits in raw data | out of scope in 0020 §10 | still out of scope (§9) |
 
@@ -32,18 +32,28 @@ The recommended option is first.
 
 | # | Question | Recommendation | Alternative, and why not |
 |---|---|---|---|
-| D1 | When do the checks run? | **Three tiers.** **On load** (building the long table and grid, which every backtest and sweep does): nothing new. **On a strategy or portfolio backtest:** the bar checks W0930–W0933 on the `open`, `high`, `low` and `close` the broker fills on, and W0934 on its fills. A signal backtest runs none of them: a signal doesn't fill, and it may run on ticks, quotes or prices that aren't bars. **In `weir.check(data)`:** all of them, plus the calendar checks W0935 and W0936, which need `calendar=` and `bar=` that the data doesn't carry, plus W0901. | (a) **Everything on load:** the bar checks cost about 55% of loading a 1.5M-row panel (§7), which fails "no measurable slowdown". (b) **Only in `weir.check`:** the users who most need the bar checks are the ones who don't call it. A strategy is where a broken bar changes a result, and there the cost is under 1%. |
+| D1 | When do the checks run? | **Three tiers.** **On load** (building the long table and grid, which every backtest and sweep does): nothing new. **On a strategy or portfolio backtest:** the bar checks W0930–W0933 on the `open`, `high`, `low` and `close` the broker fills on, and W0934 on its fills. A signal backtest runs none of them: a signal doesn't fill, and it may run on ticks, quotes or prices that aren't bars. **In `weir.check(data)`:** all of them, plus the calendar checks W0935 and W0936, which need `calendar=` and `bar=` that the data doesn't carry, plus W0901. | (a) **Everything on load:** the fused bar check costs 26–33% of loading a 1.5M-row panel (5.2–6.7 ms against 20 ms, §7), which fails "no measurable slowdown". (b) **Only in `weir.check`:** the users who most need the bar checks are the ones who don't call it. A strategy is where a broken bar changes a result, and there the cost is under 1%. |
 | D2 | Warning or error? | **All warnings** (`weir.WeirWarning`), as W0901 and W0909 are. `weir.check(..., strict=True)` raises a `ValueError` listing every finding, for pipelines that want to stop. The existing errors in §1.1 stay errors. | **Errors for impossible bars** (high below low, duplicate bars): a dataset with three bad bars in ten years would stop every backtest until it is cleaned, and some data is legitimately odd (W0933, D7). An error is one keyword away with `strict=True`. |
-| D3 | Codes | **W0930** duplicate bar timestamps; **W0931** high below low; **W0932** open or close outside [low, high]; **W0933** a price that isn't positive and finite; **W0934** fills on bars with zero or missing volume; **W0935** bars missing against the calendar; **W0936** rows off the calendar. **W0937–W0939 are reserved.** Survivorship stays **W0901**. Each code gets an `EXPLANATIONS` entry, so `weir explain W0931` works. | One code, "bad data", with sub-kinds: the existing codes are one per finding, and a user silences one kind of finding (D8), not all of them. |
+| D3 | Codes | **W0930** duplicate bar timestamps; **W0931** high below low; **W0932** open or close outside [low, high]; **W0933** a price that isn't positive and finite; **W0934** fills on bars with zero or missing volume; **W0935** bars missing against the calendar; **W0936** rows off the calendar. **W0937–W0939 are reserved, with no use assigned** (Q5). Survivorship stays **W0901**. Each code gets an `EXPLANATIONS` entry, so `weir explain W0931` works. | One code, "bad data", with sub-kinds: the existing codes are one per finding, and a user silences one kind of finding (D8), not all of them. |
 | D4 | Survivorship | **Reuse W0901 unchanged, with no new code.** `weir.check` runs `panel.survivor_only` with the same thresholds (50 instruments, 3 years, 1% tail), so `weir.check` and a backtest never disagree about it. Its report also states the fact behind it, "delisted: 0 of 12 instruments", which the user can read on a panel too small for W0901. | (a) **Lower thresholds in `weir.check`:** a 10-stock study panel with no delistings is usually just a short sample, so the warning would mostly be noise. (b) **A second code for "no listings either":** today's index members that listed during the sample still list late, so it adds little. |
 | D5 | Duplicate timestamps (W0930) | **Single-instrument bars only.** Panels already refuse a duplicate pair (§1.1). One instrument's equal timestamps are legal for signals ("several ticks in one µs", 0003), so W0930 runs only where the data are bars: a strategy or portfolio backtest, and `weir.check` when the data has OHLC columns. Equal timestamps on bars mean two bars at one time, usually a file appended twice or a DST fold stamped in local time. | Refuse equal timestamps for strategies: a breaking change for code that runs today, for a finding a warning reports as well. |
-| D6 | Fills on zero or missing volume (W0934) | **After a strategy or portfolio backtest with `capacity=None`, if the data has a column named `volume`** (by name, as 0021 D2 finds it). Every fill (entry, exit, second exit, rebalance) whose fill bar has volume NaN, zero or negative is counted. The message gives the count, the share of all fills, how many were forced (delisting closes), and the first one. **With `capacity=` it is quiet:** 0021 D3 then refuses those fills and reports them as W0912. Reading the fill bar's volume here is not lookahead: it is a report after the run, not a fill rule. | (a) **The decision bar's volume:** the question is whether anything traded where the fill is booked. (b) **Warn on zero-volume bars at all:** pre-market bars with volume 0 are normal (the bull-flag data has them on every pre-market bar, 0021 D3), and they matter only if a fill lands there. |
+| D6 | Fills on zero or missing volume (W0934) | **After every strategy or portfolio backtest, with or without `capacity=`, if the data has a column named `volume`** (by name, as 0021 D2 finds it). Every fill that happened (entry, exit, second exit, rebalance) on a fill bar whose volume is NaN, zero or negative is counted. The message gives the count, the share of all fills, how many were forced (delisting closes and liquidations), and the first one. **With `capacity=`**, 0021 refuses intrabar and close fills on such a bar (W0912), so they never reach W0934. What is left are open fills, which 0021 D1 sizes by the decision bar's volume (`open_volume`), and forced fills (0021 D7, W0913). The message then says so, and doesn't suggest `capacity=`. Reading the fill bar's volume here is not lookahead: it is a report after the run, not a fill rule. | (a) **Quiet under `capacity=`** (this doc's first draft): it assumed 0021 refuses every such fill, which is false for open fills and forced fills. (b) **The decision bar's volume:** the question is whether anything traded where the fill is booked. (c) **Warn on zero-volume bars at all:** pre-market bars with volume 0 are normal (the bull-flag data has them on every pre-market bar, 0021 D3), and they matter only if a fill lands there. |
 | D7 | Which prices count as invalid (W0933) | **Zero, negative, and ±inf** in `open`, `high`, `low` or `close`. NaN is a missing bar, as the engines already treat it, and is not flagged. It is a warning, because some series are legitimately at or below zero: spreads, WTI on 20 April 2020, rates, and 0020's difference-adjusted futures. Inputs typed `BackAdjustedPrice` (0020 phase 5) are not checked. | Exempt every futures-like input: Weir doesn't know which inputs are futures, and a negative stock price is exactly the case to catch. |
 | D8 | How to silence a check | **Python's warning filters,** which work today for every `W09xx`: `warnings.filterwarnings("ignore", message="W0933")`. `weir.check` takes `ignore={"W0933", ...}`. No new keyword on `backtest`. | A `checks=` argument on `backtest`: one more keyword on every entry point (backtest, sweep, portfolio) for what the standard filters already do. |
 | D9 | Reporting | **Once per code per backtest, with the count and the first occurrence** (timestamp and, on a panel, instrument), as W0909 and W0912 do. **In a sweep, once per data layout, not per setting.** The bar checks depend only on the data, so `sweep` runs them once on its shared layout. W0934 depends on the fills, so it is gathered per code by 0017 §13's warning collector, as W0910 is. | One warning per bad row: a bad file prints thousands of lines and hides the other warnings. |
 | D10 | Cost | **No new work on load. At most 1% of a strategy or portfolio backtest. Signal backtests are unchanged.** The bar checks are one fused vectorised pass (§3.2), 5–7 ms on 1.5M rows against a 900 ms strategy backtest. The per-row detail is computed only when the fused pass finds something. W0934 reads only the rows with a fill. `weir.check` targets under 0.2 s per million rows, calendar checks included (§7). | Checking a sample of rows: the defects are rare by nature, so a sample misses them. |
 | D11 | Live and Rust | **No checks on the tick path.** Live keeps its current validation. `weir.check(live.log)` works, because the log is a long frame (0004 §11). The checks are Python-only, before or after the engine, so `weir-run` and Rust users don't get them. | Per-tick checks in `update`: they would touch the tick path and both engines for a warning that changes no output. A live data-quality monitor is a different feature (§9). |
-| D12 | What `weir.check` takes and returns | **`weir.check(data, *, bar=None, calendar="24/7", hours="regular", columns=None, ignore=(), strict=False) -> CheckReport`.** `data` is anything a backtest takes: a frame for one instrument, a long panel, or a dict of wide frames. Columns are found by name (`open`, `high`, `low`, `close`, `volume`), and `columns=` maps other names. `bar` and `calendar` mean what they mean in `timeframe()` (0018 D3, D4), and the calendar checks run only when `bar` is given. **It returns a report and doesn't warn:** the call itself is the request. | (a) **Warn instead of returning:** a report can be inspected, tested (`assert weir.check(df).ok`) and printed. (b) **A method on signals** (`sig.check(data)`): the data's problems don't depend on the program, and a check before writing any program is the common case. |
+| D12 | What `weir.check` takes and returns | **`weir.check(data, *, bar=None, calendar=None, tz=None, hours="regular", columns=None, ignore=(), strict=False) -> CheckReport`.** `data` is anything a backtest takes: a frame for one instrument, a long panel, or a dict of wide frames. Columns are found by name (`open`, `high`, `low`, `close`, `volume`), and `columns=` maps other names. `bar`, `calendar`, `tz` and `hours` mean what they mean in `timeframe()` (0018 D3, D4, W0212): `tz=` applies to `"24/7"` only (UTC by default), so daily bars stamped at local midnight sit on the grid. The calendar checks run only when `bar` is given, and **then `calendar=` is required, with no default**: `bar=` alone raises a `ValueError` asking for `"24/7"`, an exchange code or a `Calendar`. A `"24/7"` default would count every night and weekend of equity data as missing bars (Q4). **It returns a report and doesn't warn:** the call itself is the request. | (a) **Warn instead of returning:** a report can be inspected, tested (`assert weir.check(df).ok`) and printed. (b) **A method on signals** (`sig.check(data)`): the data's problems don't depend on the program, and a check before writing any program is the common case. |
+
+### 2.1 Questions for the owner
+
+Each question has a recommendation. Approving the decisions above answers it that way.
+
+1. **Impossible bars: warnings or errors?** A high below the low (W0931) or two bars at one timestamp (W0930) can't be real. *Recommendation: warnings* (D2). Most data sets with these defects have only a handful of them, an error would stop every backtest until the file is cleaned, and `weir.check(..., strict=True)` gives the error to anyone who wants it.
+2. **Bar checks on strategy and portfolio backtests only?** *Recommendation: yes* (D1). They cost under 1% of a strategy backtest and 11–14% of a signal backtest. Signals may run on data that aren't bars. The alternative is to run them on signal backtests too and accept that cost.
+3. **W0934 under `capacity=`?** *Recommendation: keep it on*, counting only the fills that happened (D6). Under 0021 those are open fills sized by the decision bar's volume and forced closes. The alternative is to turn it off under `capacity=`, which hides open fills on bars where nothing traded.
+4. **`bar=` without `calendar=` in `weir.check`?** *Recommendation: an error asking for a calendar* (D12). A `"24/7"` default floods W0935 on equity and futures data. The alternative is a `"24/7"` default with a note in the docs.
+5. **What are W0937–W0939 for?** *Recommendation: keep them reserved, with no use assigned.* One candidate is the later warning for unannounced splits that 0020 §10 mentions. It is a runtime warning, so it needs a W09xx code, and 0020's only W09xx code (W0911) is taken. The owner can give it one of W0937–W0939 now, or leave that to the doc that designs it.
 
 ## 3. The checks
 
@@ -63,17 +73,28 @@ Messages follow the existing runtime warnings: the code, what was found, how oft
 
 > W0933: {n} bars have a price that isn't positive and finite, first at {first} ({col} = {x}). If the series can really go to zero or below (a spread, a difference-adjusted future), silence this code; otherwise these are vendor placeholders.
 
-The fast path is one pass, which catches every case of the three codes:
+The fast path is one pass that marks **candidate** bars: a superset of every bar W0931, W0932 or W0933 would report.
 
 ```python
-bad = (np.fmax(o, c) > h) | (np.fmin(o, c) < l) | (l <= 0) | (h == np.inf)
+cand = (np.fmax(o, c) > h) | (np.fmin(o, c) < l) | (h < l) | ~(l > 0) | ~(h < np.inf)
 ```
 
-A bar with high below low always fails one of the first two terms, since `o` and `c` can't both lie in an empty range. The exception is a bar with both its open and its close missing, which is treated as a missing bar. A bar whose low is positive and that passes the first two terms has all four prices positive. `l <= 0` catches a zero, negative or −inf low, and is false for a missing one. `h == inf` catches the one infinity the other terms let through. Only when `bad.any()` are the three masks computed apart, to count each code and find its first row. `fmax` and `fmin` skip a NaN, so a missing open doesn't hide a close above the high. A comparison with NaN is false, so a missing high or low is never flagged: a missing value is not a broken bar. Equality is legal: `close == high` and a flat bar `high == low` pass.
+The exact per-code masks then run on the candidate rows only (`np.flatnonzero(cand)`), to count each code and find its first row. Usually there are none, and the check ends after the gate.
+
+- `fmax` and `fmin` skip a NaN, so a missing open doesn't hide a close above the high.
+- `h < l` catches a high below the low even when both the open and the close are missing.
+- `~(l > 0)` is true for a zero, negative, −inf **or missing** low. `~(h < inf)` is true for a +inf **or missing** high. A bar with a missing low or high is therefore always a candidate, and the exact pass decides it. This is what catches a placeholder close of 0 on a bar whose other prices are missing.
+- A bar that passes all five terms has `0 < l ≤ min(o, c) ≤ max(o, c) ≤ h < inf` over its present prices, so none of the three codes applies.
+
+Checked exhaustively: on all 4,096 bars with each price drawn from {NaN, +inf, −inf, −1, 0, 1, 2, 3}, the gate misses no bar that the exact masks report. 74 bars are false candidates, all with a missing low or high, and the exact pass clears them. The exact masks treat a missing price as missing: it is never itself reported, but the bar's present prices are still checked against each other and against zero. Equality is legal: `close == high` and a flat bar `high == low` pass.
+
+A data set with many bars missing their low or high makes many false candidates, and the exact pass's cost grows with them. The benchmark (§5) includes a panel where 10% of the bars have no low, so that cost is measured rather than assumed.
 
 ### 3.3 W0934: fills on bars with zero or missing volume
 
-> W0934: {n} of {total} fills ({pct}) were on bars with zero or missing volume, first at {first} ({kind} at {price}); {forced} of them were forced (delisting closes). Nothing traded on those bars, so the fill price is a vendor's placeholder, often the previous close. Pass `capacity=Capacity(...)` to refuse such fills (design 0021), or drop the bars.
+> W0934: {n} of {total} fills ({pct}) were on bars with zero or missing volume, first at {first} ({kind} at {price}); {forced} of them were forced (delisting closes or liquidations). Nothing traded on those bars, so the fill price is a vendor's placeholder, often the previous close. Pass `capacity=Capacity(...)` to refuse such fills (design 0021), or drop the bars.
+
+Under `capacity=` the last sentence reads instead: "These are open fills sized by the decision bar's volume (design 0021 D1) and forced closes, which `capacity=` doesn't refuse; drop the bars if no trade could have happened there."
 
 A fill row is one whose `entry_price`, `exit_price` or `exit2_price` is not NaN (a portfolio's `fills` frame). Its volume is the `volume` column of the same row.
 
@@ -123,19 +144,21 @@ weir.check: 1,235,105 rows, 100 instruments, 2015-01-02 to 2024-12-31 calendar X
 
 ## 5. Testing
 
-- **Planted bad data.** A generator of clean OHLC data (the 0004 panel generator: listings, delistings, gaps, NaN bars, late listings, and single instruments) plants each defect at random rows: a duplicated bar, swapped high and low, a close above the high, an open below the low, a zero, a negative and an infinite price, a zero and a NaN volume under a fill, a dropped bar inside a session, a dropped whole session, a bar at :07, a Saturday bar. For each, the test asserts the exact count, the first occurrence and the code, in `weir.check` and in the backtest's warning. It also asserts that nothing else fires.
+- **Planted bad data.** A generator of clean OHLC data (the 0004 panel generator: listings, delistings, gaps, NaN bars, late listings, and single instruments) plants each defect at random rows: a duplicated bar, swapped high and low, a close above the high, an open below the low, a zero, a negative and an infinite price, **bars with a missing low or high next to a bad present price** (open, high and low missing with a close of 0; a missing low with a negative open), bars with both the open and the close missing and the high below the low, a zero and a NaN volume under a fill, a dropped bar inside a session, a dropped whole session, a bar at :07, a Saturday bar. For each, the test asserts the exact count, the first occurrence and the code, in `weir.check` and in the backtest's warning. It also asserts that nothing else fires.
+- **The gate, exhaustively.** Every bar with each price drawn from {NaN, +inf, −inf, −1, 0, 1, 2, 3} (4,096 bars): the gate followed by the exact pass reports exactly what the exact masks report alone.
 - **No false positives.** On a few hundred clean random datasets, nothing fires: flat bars, `close == high`, NaN bars, all-NaN rows, listings and delistings (never a W0935 gap), early closes and breaks on a calendar, legal equal timestamps in a signal backtest.
 - **Results unchanged.** Every strategy and portfolio test's outputs are bit for bit the same with the checks on and with all codes filtered out. The goldens are not regenerated.
 - **The tiers.** Loading a panel and a signal backtest call no check, asserted with a patched `checks` module. A strategy backtest calls it once. A sweep over 50 settings warns once for a bar check and gathers W0934 per 0017 §13.
-- **W0934's boundary with 0021.** Quiet with `capacity=` set on the same data. W0912 fires there instead.
+- **W0934's boundary with 0021.** With `capacity=` on the same data: an intrabar fill on a zero-volume bar is refused (W0912) and not counted by W0934; an open fill on a zero-volume bar after a decision bar with volume is counted by W0934, with the `capacity=` wording; a delisting close on a zero-volume bar is counted by both W0913 and W0934 as forced. No fill is counted by both W0912 and W0934.
 - **Planted bugs**, each caught by a named test:
   - a gap counted across two instruments' rows (lane boundary not masked);
   - a gap counted before a listing or after a delisting;
   - a bar starting exactly at the session close counted as expected;
   - W0934 reading the decision bar's volume instead of the fill bar's;
   - NaN prices flagged as W0931–W0933;
+  - a gate that drops the missing-low or missing-high candidates (the first draft's `l <= 0`), caught by the exhaustive test;
   - the bar checks repeated per setting in a sweep.
-- **Cost.** `bench/data_checks.py` times §7's cases and records them in `bench/results.md`. It is a benchmark, not a CI assertion, because timings on shared runners are noisy.
+- **Cost.** `bench/data_checks.py` times §7's cases, plus a panel where 10% of the bars have no low, and records them in `bench/results.md`. It is a benchmark, not a CI assertion, because timings on shared runners are noisy.
 
 ## 6. Phases
 
@@ -153,7 +176,8 @@ Throwaway scripts in the session's scratch directory, on `main` at c853f68, with
 | A strategy backtest (`@strategy(sleeves=200)`, a moving-average rule) | 901 ms |
 | W0931–W0933 as separate masks (13 array operations) | 11.4 ms |
 | W0931–W0933 fused (a first version of §3.2's expression) | 5.2 ms |
-| W0931–W0933 fused, §3.2's expression as written (timed apart, on random arrays of the same length) | 6.5 ms |
+| W0931–W0933 fused, §3.2's expression as written (timed apart, on random arrays of the same length) | 6.7 ms |
+| A gate with per-instrument min and max over all four prices (proposed in review) | 17.0 ms |
 | A 24/7 gap check (per-lane `diff` against `bar`) | 10.8 ms |
 | W0901 | < 0.1 ms |
 
@@ -169,7 +193,7 @@ The calendar check was prototyped on `Calendar.session("America/New_York", "09:3
 
 ## 9. Out of scope
 
-- **Unannounced splits** (a 1-for-10 jump with no action), left to a later runtime warning by 0020 §10. It belongs with 0020's actions, so W0937–W0939 could hold it later.
+- **Unannounced splits** (a 1-for-10 jump with no action), left to a later runtime warning by 0020 §10. Whether that warning would take a code from W0937–W0939 is Q5.
 - **Outliers** (a 50% bar that reverts next bar): a statistical judgement with a threshold, not a check that is either right or wrong.
 - **Repairing data.** `weir.check` reports and `rows()` points. Dropping or fixing bars stays the user's step, as resampling is (0003 §7).
 - **A live data-quality monitor** (per-tick checks, stale feeds). It touches the tick path and needs its own design (D11).
