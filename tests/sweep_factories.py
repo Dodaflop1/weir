@@ -287,3 +287,47 @@ def hand_data(T=60, step=0.5):
     c = 100.0 + step * t
     idx = pd.date_range("2024-01-01", periods=T, freq="D", tz="UTC")
     return pd.DataFrame({"open": c, "high": c + 1.0, "low": c - 1.0, "close": c}, index=idx)
+
+
+# --- no-edge settings for the control's calibration (LUC-79) --------------------------------
+@functools.lru_cache(maxsize=None)
+def walk_data(T=300, seed=0):
+    """A driftless daily random walk: no entry rule has an edge on it."""
+    rng = np.random.default_rng([seed, 17])
+    close = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.01, T)))
+    open_ = np.r_[100.0, close[:-1]]
+    wick = np.abs(rng.normal(0.0, 0.003, (2, T)))
+    idx = pd.date_range("2024-01-01", periods=T, freq="D", tz="UTC")
+    return pd.DataFrame({"open": open_, "high": np.maximum(open_, close) * np.exp(wick[0]),
+                         "low": np.minimum(open_, close) * np.exp(-wick[1]), "close": close}, index=idx)
+
+
+def planted_entries(n, seed, T, k, shared, start):
+    """Setting ``n``'s entry column: ``shared`` entries every setting has (the same bars and sides, from
+    ``seed``), and ``k - shared`` of its own, at bars drawn uniformly from ``start`` to the last but one,
+    as the random-entry control draws them. ``shared=0``: independent settings."""
+    room = np.arange(start, T - 1)
+    pool = np.random.default_rng([seed, 0])
+    rows = pool.choice(room, shared, replace=False)
+    sides = pool.choice([-1.0, 1.0], shared)
+    own = np.random.default_rng([seed, 1, n])
+    rows = np.r_[rows, own.choice(np.setdiff1d(room, rows), k - shared, replace=False)]
+    sides = np.r_[sides, own.choice([-1.0, 1.0], k - shared)]
+    column = np.zeros(T)
+    column[rows] = sides
+    return column
+
+
+def planted_entries_factory(n=0, tag=0, seed=0, T=300, k=20, shared=0, start=5):
+    """A strategy with no edge whose entries are a column given per setting (``planted_entries``): it
+    enters at the next open and exits at the open after. Its real Sharpe ratio is a draw from the
+    random-entry control's own null, so a calibrated control ranks the best of a sweep of them at a
+    uniform percentile. Settings sharing ``shared`` of their ``k`` entries have returns correlated
+    about ``shared / k``. ``tag`` changes the program's text and nothing it trades: settings that differ
+    only in ``tag`` are distinct programs that trade identically."""
+
+    def rules(open: Price, high: Price, low: Price, close: Price, sig: Ratio) -> Orders:
+        return Orders(entry=sig, exit=close > -float(tag), when_in_position="ignore")
+
+    strat = Strategy(rules, "planted", size=percent_of_equity(100), costs=Costs(), capital=10_000.0)
+    return strat, {"sig": planted_entries(n, seed, T, k, shared, start)}
