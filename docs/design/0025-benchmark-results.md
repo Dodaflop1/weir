@@ -1,0 +1,305 @@
+# Design: results against a benchmark, and a report page (LUC-86)
+
+Status: **proposed** (LUC-86, 8 December 2026). Nothing is built. The owner approves or changes D1–D15 before any phase starts. The measurements in §9 come from throwaway scripts run in a cloud VM on synthetic data. They are described there and are not committed.
+
+## 1. Problem
+
+`stats()` describes a strategy on its own: Sharpe with Lo's interval, return, max drawdown, trades, win rate, profit factor, the two halves, and `ruined`. Most readers want to compare it with holding the market. Did it beat buy-and-hold? How much of its return is market exposure (beta), and how much is left over (alpha)? How far does it stray from the market (tracking error), and is that worth it (information ratio)? What share of up-moves and down-moves does it take (capture)? How did it do year by year?
+
+Every case study answers some of these by hand, each in its own way:
+
+- **crypto-intraday** `btc_buy_and_hold` calls `stats()` on `btc / btc.iloc[0] * SLEEVE` and computes its own CAGR.
+- **crypto-momentum** backtests a `hold_portfolio` (BTC bought at the first rebalance) as another result, and its `summary` computes CAGR, halves and turnover.
+- **crypto-universe** backtests `buy_and_hold_panel` (each coin held from its first liquid day) and also has its own `btc_buy_and_hold`.
+- **bull-flag** computes its own CAGR per account.
+
+None of them reports beta, alpha, tracking error, the information ratio or capture. None has a table by year or month. And despite the issue's wording, **no case study has plotting code**. Each writes text tables to `results.txt`. Nobody can see an equity curve or a drawdown without writing the plot themselves. That is the gap a report page fills.
+
+The proposal adds:
+
+- a `benchmark=` option on every result's `stats()`, with the relative statistics and their intervals;
+- tables by year and by month;
+- `weir.report(...)`, one self-contained HTML page per result, with the sweep's overfitting statistics when the result came from a sweep.
+
+It needs **no IR change, no engine change and no Rust**. All of it is post-processing of `res.equity`, which is already identical across engines and between backtest and live.
+
+### 1.1 Conventions this builds on
+
+- **`stats()`'s period grid.** `weir.research.stats` resamples a timestamped equity to `freq` with `.last()`, forward-fills, takes `pct_change`, and annualises with `periods` (`252, "B"` for stocks; `365, "D"` for crypto; 0017 D6). Every relative statistic uses the same `periods` and `freq`.
+- **Ruin (LUC-69, PR #93).** An account is ruined at the first bar whose equity is zero or below. That bar's return is −100%, and nothing after it counts. `ruined` names the bar, the Sharpe and the halves stop there, the max drawdown is −100%, and W0910 warns. `return_pct` stays the true final equity against capital. Design 0022 (margin, approved today) liquidates most accounts before they get there, but a gap past the bankruptcy price, or funding charged after a liquidation, can still reach zero. So the rule stays.
+- **Lo's interval.** `stats()` reports `sharpe_lo`/`sharpe_hi` = SR ± 1.96 · √((1 + SR²/2)/n), annualised. This assumes IID returns.
+- **The sweep's report (0017 D5, §13).** `SweepResult.report()` returns one `pd.Series`: settings, programs, N_eff, the best setting and its interval, the reference's percentile, DSR, `dsr_eff`, `p_max`, PBO, walk-forward's out-of-sample Sharpe and switching cost, and the best-vs-best control (0017 §17, approved today). It is a table and has no pictures.
+- **Adjusted prices (0020, approved today).** Weir works on raw prices plus an actions table. Total-return prices are `adjusted(close, dividends=True)` inside a program. A benchmark is not a program, but it can use the same actions table (D1, phase 4).
+- **The live shadow run hashes `python/weir/research.py` and `case-studies/bull-flag/`.** This design changes neither (D13).
+
+## 2. Decisions to approve
+
+The recommended option is first.
+
+| # | Question | Recommendation | Alternative, and why not |
+|---|---|---|---|
+| D1 | How is a benchmark given? | **A value series or another result.** A `pd.Series` of positive levels (a price, an index, a NAV) is read as values. A Weir result (`Result`, `PanelResult`, `PortfolioResult`) gives its `equity`. Returns must be wrapped explicitly: `weir.Returns(series)` compounds them into a value from 1. A level at or below zero is refused, and the error suggests `Returns(...)`, because a returns series passed as prices always has a zero or a negative value. DataFrames and bare arrays are refused because they have no single series or index to align. The benchmark's name comes from the series' `name`, the result's strategy name, or `Returns(..., name=)`. **Dividends:** a plain price series is a price index. The report labels a plain series "price series: dividends included only if the data includes them", and a result or a `Returns` "as given". The phase 4 helper `weir.total_return(close, actions)` compounds 0020's dividend factors into a total-return value and is labelled "total return". A price index with no dividends understates the benchmark by its dividend yield, so the alpha is overstated by about β times that yield. The README says so. | **A returns series accepted as-is, detected by its values:** a series of prices near 1 and a series of returns are told apart only by guesswork, and a wrong guess silently produces nonsense. **Prices only:** every case study that backtests its benchmark (crypto-momentum, crypto-universe) would have to extract the equity itself, and lose the benchmark's own trading costs if it did it wrong. **Silently total-return:** Weir can't know whether a vendor's series includes dividends. |
+| D2 | Where does `benchmark=` go? | **On the result's methods, not on the backtest:** `res.stats(benchmark=b)`, `res.by_year(benchmark=b)`, `res.by_month(benchmark=b)`, `weir.report(res, benchmark=b)`. Without `benchmark=`, `stats()` returns exactly today's dict, bit for bit, with the same keys. With it, the dict gains the keys of D5 after today's. | **`strategy.backtest(data, benchmark=b)`, stored on the result:** a benchmark is not an input of the program. Putting it there would tie evaluation to the engine call, and would raise the question of what live does with it. **A `RelativeResult` wrapper (`res.against(b)`):** a second object to learn, for the same numbers. The sweep's table and every caller already consume a flat `stats()` dict. |
+| D3 | Alignment and missing periods | **Sample the strategy at the benchmark's own prints, then use `stats()`'s grid.** (1) Take the strategy's equity *as of* each benchmark timestamp: its last value at or before that time, never a later one. (2) Resample both series to `freq` with `.last()`, as `stats()` does. (3) Keep the periods where both have a value. A period where the benchmark has no print is merged into the next one: its move is in the next return, never zero-filled. (4) Use the overlap only. If the benchmark starts after the strategy's first period or ends before its last, **W0940** names the dropped stretch. If the benchmark has no print in some periods inside the overlap (a weekday index against a 7-day crypto strategy), **W0941** gives the count and says those periods were merged into the next one. Without a `DatetimeIndex`, the two index labels must match exactly, with the same W0940/W0941. Time zones: both are converted to UTC. A naive index against an aware one is refused. Years and months (D8) are cut in the strategy's own time zone. | **Forward-fill the benchmark on the strategy's grid** (what `reindex(...).ffill()` does): a 7-day crypto strategy against a weekday index gets a zero benchmark return every weekend, and all the weekend's move on Monday. Measured in §9.2, this biases daily beta from 1.0 to **0.70**. Sampling at the benchmark's prints gives 0.995. **Inner join on the grid labels without the as-of step:** `resample("W").last()` labels Friday's close as Sunday. The bins look complete but sit at different instants, which biased weekly beta to 0.65 in the same test. **Interpolation:** it invents values. |
+| D4 | Ruin | **The strategy's ruin truncates the relative statistics exactly as it truncates the Sharpe:** the ruin bar's return is −100%, and periods after it are dropped. The relative code reads `ruined` from `stats()` and cuts there, so the two can't disagree. A **benchmark** that reaches zero or below is refused with an error naming the timestamp. A benchmark is meant to be something to hold, and an account that can be ruined isn't one. | **Keep the strategy's periods after the ruin:** returns on negative equity are meaningless (LUC-69's +3.43 Sharpe on an account that went from $10,000 to −$20,000). **Treat a ruined benchmark like a ruined strategy:** every relative statistic after that point would be dominated by one −100% period. |
+| D5 | Which statistics | All per-period, on D3's grid, annualised with `periods`. **`beta`**: the OLS slope of strategy returns on benchmark returns. **`alpha_pct`**: the intercept, mean(r_p − r_f) − β · mean(r_b − r_f), times `periods`, times 100 (Jensen's alpha, arithmetic). **`correlation`**. **`tracking_error_pct`**: the standard deviation of active returns a = r_p − r_b (ddof=1), times √periods. **`information_ratio`**: mean(a)/sd(a), times √periods. **`active_return_pct`**: mean(a), times `periods`. **`up_capture_pct`/`down_capture_pct`**: Morningstar's definition on the periods where r_b > 0 (or < 0): the strategy's geometric mean return over those periods, divided by the benchmark's, times 100. Periods where r_b = 0 count in neither. **The benchmark's own `stats()` on the overlap:** `benchmark_sharpe` (with `_lo`/`_hi`), `benchmark_return_pct`, `benchmark_max_drawdown_pct`. **The overlap itself:** `benchmark_periods`, `benchmark_first`, `benchmark_last`, `benchmark_name`. Keys are flat, so a sweep's table can take them as columns later (phase 4). | **The information ratio on residual returns (α/σ_ε, Grinold–Kahn's "appraisal ratio"):** this pairs with alpha, not with tracking error. The issue asks for the IR and the TE together, and the active-return IR is what most tools report under that name. Alpha's own interval (D6) already answers the residual question: α/se(α) is the appraisal ratio times √n. **Capture as a ratio of arithmetic means:** this isn't the published definition readers will compare against. **Sortino, Calmar, Omega and others:** out of scope (§11). One `stats()` row should stay readable. |
+| D6 | Intervals | **The same convention as `stats()`: IID returns, ±1.96 standard errors, annualised.** **Information ratio: Lo's interval**, IR ± 1.96 · √((1 + IR²/2)/n), with IR per period and n periods, then annualised (`information_ratio_lo`/`_hi`). **Beta and alpha: OLS standard errors**, se(β) = s/√Sxx and se(α) = s · √(1/n + m_b²/Sxx), where s² is the residual variance over n − 2 (`beta_lo`/`_hi`, `alpha_lo`/`_hi`). **Capture: no interval.** No closed form exists, and the report says so. All intervals need n ≥ 3 periods. Below that they are NaN. A zero denominator (a constant active return, a flat benchmark) gives NaN, as `stats()` does for a zero spread. | **Newey–West (HAC) errors:** more honest for autocorrelated returns, but then the IR's interval would follow a different rule from the Sharpe's on the same row, and Lo's interval is what the issue asks for. Kept for later as `hac=True` (§11), together with a HAC Sharpe interval, so that both change together. **Student-t quantiles:** `stats()` uses 1.96, and the samples here are hundreds of periods. **Bootstrap for capture:** costs a resampling loop per call. Out of scope. |
+| D7 | Risk-free rate | **`rf=0.0` by default**, as today's Sharpe has none. `rf=` takes an annual rate (a float) or a series of annual rates (sampled as of each period, like the benchmark), converted to per period as rf/`periods`. It affects only `alpha_pct` and its interval. Beta, TE, IR and capture are unchanged by rf in excess form, or defined on raw returns (capture). The report prints the rf used. | **Always subtract a rate:** that changes the meaning of every Sharpe already published. **No `rf` at all:** with rf = 0, alpha absorbs (1 − β) · rf. At β = 0.3 and a 4% rate that is 2.8 points a year credited to the strategy for holding cash, which a reader should be able to remove. |
+| D8 | Tables by year and by month | **`res.by_year(benchmark=None, periods=, freq=)`** returns a DataFrame indexed by calendar year (in the strategy's time zone) with: `return_pct` (the year's last equity over the previous year's, and over `capital` for the first year, so the years compound to `stats()`'s `return_pct`), `sharpe`, `sharpe_lo`, `sharpe_hi`, `max_drawdown_pct` (within the year, from the year's opening value), `trades` (closed in the year, by exit time), `periods`, and `partial` (the sample starts or ends inside the year). With a benchmark, it adds `benchmark_pct` and `excess_pct` = `return_pct` − `benchmark_pct`, on D3's grid. **`res.by_month(...)`** returns the same columns indexed by (year, month). `.unstack()` gives the familiar year × month grid, which the report draws. After a ruin, rows stop at the ruin's year, which shows −100%. | **A year × month grid as the only form:** it can't hold the benchmark, the Sharpe or `partial` without a second table. The long form holds everything, and one `unstack` gives the grid. **Rolling 12-month windows:** they overlap and their intervals mean little. A calendar table is what readers compare. **Geometric excess (1 + r_p)/(1 + r_b) − 1:** less readable, and a year's arithmetic difference is what a reader checks by eye. |
+| D9 | The report's format | **One self-contained static HTML file: inline SVG drawn by Weir, inline CSS, no JavaScript, no network.** It makes no requests (no CDN, fonts or images) and opens offline in any browser. It can be attached to a PR, and `git diff` shows what changed. **The same inputs give the same bytes**: no timestamp unless the caller passes `generated=`, and numbers are formatted with fixed rules. Charts are drawn on `stats()`'s grid, so the picture and the table agree. Long samples keep each pixel column's minimum for the drawdown, so the worst period survives downsampling. `Report` has `.html`, `.save(path)` and `_repr_html_` (it shows inline in a notebook). It needs pandas, as `stats()` already does, and nothing more. | **A Matplotlib figure:** Matplotlib is not a dependency (`pyproject.toml` lists only numpy, with pandas as an extra), and it is a large one. Its output changes with its version and the installed fonts, so a golden-file test would be fragile. Its tables are images that can't be copied or searched. A `to_figure()` export can come later if wanted (§11). **Plotly or another JS chart library:** a network fetch or a megabyte inlined, for zoom that the user didn't ask for. **Markdown:** no charts. |
+| D10 | What the report contains | In order: (1) **header**: strategy name, data range, `periods`/`freq`, engine, Weir version, the program's fingerprint, its parameters, the benchmark and whether it includes dividends, and rf; (2) **summary**: strategy and benchmark side by side: Sharpe with its interval, return, CAGR, max drawdown, volatility, and `ruined`; (3) **relative statistics**: D5 with D6's intervals; (4) **equity**: the strategy and the benchmark rebased to `capital`, log scale; (5) **drawdown**: both, underwater; (6) **monthly returns**: the year × month grid with a year column, and the benchmark's year beneath each year; (7) **by year**: D8's table; (8) **trades**: count, win rate, profit factor, average and median P&L, average holding time, and the exit reasons; (9) **warnings**: every Weir warning raised while computing the page (W0910, W0940, W0941, W0908 and so on), with its text; (10) **the sweep** (D11), if given; (11) **sleeves** (D12), for a panel. Each chart has its numbers in a table nearby, so nothing is shown only as a picture. | **Rolling Sharpe or beta charts:** deferred (§11). They are easy to add, but every window choice invites reading noise. **A trade list:** thousands of rows. The trades table is a summary, and `res.trades` has the list. |
+| D11 | The sweep's statistics on the page | **`weir.report(res, sweep=sw, setting=i, **report_kwargs)`** adds a section from `sw.report(**report_kwargs)` (train/test windows, control runs, and so on), shown as-is: N, programs, N_eff, the setting's percentile, DSR, `dsr_eff`, `p_max`, PBO, walk-forward's out-of-sample Sharpe and switching cost, the control's percentile, and the `notes`. It adds a histogram of the settings' Sharpe ratios with this setting and the reference marked. When walk-forward ran, it adds the out-of-sample equity on the equity chart. A banner says whether `setting` is the `reference` (fixed before the sweep) or was selected among N. A result whose strategy carries `_selected_among` (from `sw.program(i)`), reported without `sweep=`, gets the banner "selected among N settings; pass `sweep=` to show the overfitting statistics". | **Recompute the statistics in the report:** 0017's code is the one implementation, and the report only formats it. **`SweepResult.report_page(i)`:** that would edit `sweep.py`, which other work is changing now. It can be added as a one-line convenience after phase 3 (§8). |
+| D12 | Panels and portfolios | **Everything is computed on the account:** `PanelResult.stats(benchmark=)` and `PortfolioResult.stats(benchmark=)` use `self.equity`, as `stats()` does today. `res[name].stats(benchmark=)` gives one sleeve against the benchmark, since a sleeve is a `Result`. **The panel report adds a sleeves table:** each instrument's trades, P&L, return on its sleeve, Sharpe, `ruined`, and beta to the benchmark when one is given. It shows the 10 best and 10 worst by P&L, with the full table in a `<details>` element (no JavaScript). **The portfolio report** adds average turnover from `res.turnover`. A panel or portfolio result is also a valid benchmark (D1), which is what crypto-universe's buy-and-hold-each-coin already is. | **A per-sleeve benchmark (each coin against holding that coin):** useful, but it needs each instrument's price, which a result doesn't keep. It can be done today with `res[name].stats(benchmark=close_of[name])`. A helper is out of scope (§11). **Aggregating sleeve-level alphas into an account alpha:** not equal to the account's alpha unless the weights are constant. The account is the one honest number. |
+| D13 | Where the code goes, and compatibility | **Two new modules:** `python/weir/relative.py` (alignment, D5–D8) and `python/weir/report.py` (D9–D12). **Methods are added** in `orders.py` (`Result`, `PanelResult`: the `benchmark=`/`rf=` arguments, `by_year`, `by_month`, `report`) and `portfolio.py` (`PortfolioResult`, the same). `__init__.py` exports `report`, `Returns` and, in phase 4, `total_return`. **`research.py` is not changed:** the new code calls `research.stats` and reads its `ruined`, so the shadow run's hash is unaffected. **Today's `stats()` dict is unchanged** when `benchmark=` is absent: same keys, same values, same order, so 0017's sweep equality tests keep passing. **No IR, engine, Rust or FFI change.** The warning codes **W0940–W0941** go in `diagnostics.py` with `EXPLANATIONS` entries, like W0910. | **Put the relative statistics in `research.py` next to `stats()`:** that would change a file the shadow run hashes, for no gain. **Make `stats()` always return the benchmark keys (NaN without a benchmark):** that changes every sweep table and every equality test for nothing. |
+| D14 | Tests | **Hand-computed values first** (§6.1): a six-period case worked out in exact fractions, with every D5 statistic and D6 interval written in the test as a literal. Then **identities** (§6.2), **alignment and ruin cases** (§6.3), **planted bugs that the hand case must catch** (§6.4), **both engines** (§6.5), and **the report as a golden file** (§6.6). | **Compare against another library only** (empyrical, quantstats): they differ among themselves on capture, annualisation and ddof. A literal hand value says what Weir means. |
+| D15 | Validation | **The case studies' hand-written benchmarks move to `benchmark=`** (phase 3): crypto-intraday's `btc_buy_and_hold`, crypto-momentum's BTC `hold_portfolio` result, and crypto-universe's `buy_and_hold_panel` and `btc_buy_and_hold`. Each study writes a `report.html` next to `results.txt`, and its README links it. The numbers they print today (Sharpe, return, drawdown) must come out the same through the new path, to 1e-12. **bull-flag is not touched**, because the shadow run hashes it. The tradingview-strategies sweeps get one report with `sweep=` for UT Bot's published setting. | **New case studies for this feature:** the existing ones already need it, and they are where a wrong number would show. |
+
+## 3. Semantics
+
+### 3.1 Alignment, exactly (D3)
+
+Let `E` be the strategy's equity (`res.equity`, cut at `ruined` if there is one, with 0 at the ruin bar), and `B` the benchmark's values.
+
+1. **As of.** `E_B(t)` = the last value of `E` at a timestamp ≤ t, for each timestamp t of `B`. A benchmark print before the strategy's first bar has no `E_B` and is dropped.
+2. **Grid.** With a `DatetimeIndex` and `freq`, `E_B` and `B` are each resampled to `freq` with `.last()`. Without one, the labels must match exactly, and `E_B` is `E` at `B`'s labels.
+3. **Common periods.** P = the periods where both resampled series are finite. A period with a strategy value but no benchmark print is not in P, so its move lands in the next period of P. Returns are `pct_change` over P.
+4. **Overlap.** If `B`'s first print falls after `E`'s first period, or its last before `E`'s last, the periods outside it are dropped and **W0940** says so, for example: "the benchmark covers 2021-03-01 to 2026-10-31; the strategy's 2020-01-01 to 2021-02-26 (292 periods) is not compared". Inside the overlap, periods of `stats()`'s grid not in P raise **W0941**, for example: "the benchmark has no print in 818 of 2,860 periods (another calendar?); each was merged into the next print, so the relative statistics use 2,042 periods".
+5. **`stats()` is not resampled again.** Its own Sharpe and drawdown stay on its own grid. Only the relative keys and the `benchmark_*` keys use P. The report prints both period counts when they differ.
+
+This alignment never uses a strategy value from after a benchmark print. Evaluation code may look ahead (`research.py`'s own docstring says so), but this alignment has no reason to. A planted bug that does is caught (§6.4).
+
+**Bar stamps.** The as-of join uses the timestamps as given. If one series stamps a bar at its open and the other at its close, they are a bar apart, and Weir can't tell. The docstring says so, and the report prints both series' first and last timestamps so that a mismatch is visible. Design 0023 D3 defines a row's end through `bar=`. When results carry that (they don't today), the join can use row ends (§11).
+
+### 3.2 The statistics (D5, D6, D7)
+
+With n = |P| − 1 returns r_p, r_b, per-period risk-free rate f = rf/`periods`, x = r_b − f, y = r_p − f, m_x = mean(x), Sxx = Σ(x − m_x)², Sxy = Σ(x − m_x)(y − m_y):
+
+| Key | Definition |
+|---|---|
+| `beta` | Sxy / Sxx |
+| `alpha_pct` | (m_y − β · m_x) · `periods` · 100 |
+| `beta_lo`, `beta_hi` | β ∓ 1.96 · s / √Sxx, with s² = Σ e² / (n − 2), e = y − α − βx |
+| `alpha_lo`, `alpha_hi` | alpha ∓ 1.96 · s · √(1/n + m_x²/Sxx) · `periods` · 100 |
+| `correlation` | Sxy / √(Sxx · Syy) |
+| `active_return_pct` | mean(a) · `periods` · 100, with a = r_p − r_b |
+| `tracking_error_pct` | sd(a, ddof=1) · √`periods` · 100 |
+| `information_ratio` | mean(a) / sd(a) · √`periods` |
+| `information_ratio_lo`, `_hi` | (IR₁ ∓ 1.96 · √((1 + IR₁²/2)/n)) · √`periods`, IR₁ per period |
+| `up_capture_pct` | (Π(1 + r_p)^(1/k) − 1) / (Π(1 + r_b)^(1/k) − 1) · 100 over the k periods with r_b > 0 |
+| `down_capture_pct` | the same over the periods with r_b < 0 |
+| `benchmark_sharpe` (`_lo`, `_hi`), `benchmark_return_pct`, `benchmark_max_drawdown_pct` | `research.stats` on the benchmark's values over P, with capital = its first value in P |
+| `benchmark_periods`, `benchmark_first`, `benchmark_last`, `benchmark_name` | n, the first and last periods of P, and D1's name |
+
+A capture with k = 0, or with a benchmark geometric mean of exactly 0, is NaN. A capture above 100 on the downside means the strategy lost more than the benchmark in down periods. The report says so beside the number, because the sign convention trips readers up.
+
+### 3.3 The year and month tables (D8)
+
+On `stats()`'s grid (the strategy's own, not P), in the strategy's time zone:
+
+- A year's `return_pct` = V_end / V_open − 1, where V_open is the previous year's last value, or `capital` for the first year. So Π(1 + r_y) = final / capital, the same identity `return_pct` satisfies. Months are the same.
+- `max_drawdown_pct` within a year runs over V_open followed by the year's values, with a running maximum that starts at V_open. A year that opens underwater shows only its own further drop. The full-sample drawdown is in the summary.
+- `sharpe` and its interval use the year's returns, with V_open as the starting value. A year with fewer than 2 returns gets NaN.
+- With a benchmark, `benchmark_pct` uses P restricted to the year (V_open is the benchmark's last value in P before the year), and `excess_pct` = `return_pct` − `benchmark_pct`. A year outside the overlap has NaN there.
+- `partial` is true when the sample's first or last bar falls inside the year (or month), rather than covering it from its first to its last period.
+- **Ruin:** the ruin's year shows −100% and its drawdown −100%. Later rows are omitted.
+
+## 4. API sketch
+
+```python
+import weir
+
+res = strategy.backtest(data)                       # Result, PanelResult or PortfolioResult
+
+spy = prices["SPY"]                                 # a pd.Series of closes: a price index (no dividends)
+res.stats(benchmark=spy)                            # today's keys, then (illustrative values):
+# {..., "beta": 0.41, "beta_lo": 0.35, "beta_hi": 0.47,
+#  "alpha_pct": 3.2, "alpha_lo": -1.9, "alpha_hi": 8.3, "correlation": 0.55,
+#  "active_return_pct": -4.1, "tracking_error_pct": 14.8,
+#  "information_ratio": -0.28, "information_ratio_lo": -0.97, "information_ratio_hi": 0.41,
+#  "up_capture_pct": 38.0, "down_capture_pct": 31.5,
+#  "benchmark_sharpe": 0.81, "benchmark_sharpe_lo": 0.12, "benchmark_sharpe_hi": 1.50,
+#  "benchmark_return_pct": 112.0, "benchmark_max_drawdown_pct": -33.9,
+#  "benchmark_periods": 1763, "benchmark_first": Timestamp(...), "benchmark_last": Timestamp(...),
+#  "benchmark_name": "SPY"}
+
+res.stats(benchmark=weir.Returns(daily_returns, name="60/40"), rf=0.04)
+res.stats(benchmark=hold_result)                    # another backtest: its equity
+res.stats(benchmark=weir.total_return(spy_close, actions))   # phase 4: 0020's dividends compounded
+
+res.by_year(benchmark=spy)          # DataFrame by year: return_pct, benchmark_pct, excess_pct, sharpe, ...
+res.by_month(benchmark=spy).unstack()["return_pct"]   # the year x month grid
+
+page = weir.report(res, benchmark=spy, title="UT Bot, BTC 15m")   # a Report
+page.save("report.html")                            # one file, no network
+page                                                # in a notebook: shown inline
+
+sw = weir.sweep(make, data, grid=grid, reference=ref)
+weir.report(sw.result(i), benchmark=spy, sweep=sw, setting=i, train=..., test=...).save("best.html")
+
+panel = strategy.backtest(long)                     # PanelResult: account-level, plus the sleeves table
+weir.report(panel, benchmark=equal_weight_hold_result).save("panel.html")
+```
+
+Signatures:
+
+```python
+Result.stats(periods=252, freq="B", benchmark=None, rf=0.0) -> dict
+Result.by_year(benchmark=None, periods=252, freq="B", rf=0.0) -> pd.DataFrame
+Result.by_month(benchmark=None, periods=252, freq="B", rf=0.0) -> pd.DataFrame
+Result.report(benchmark=None, **kw) -> Report     # = weir.report(self, benchmark, **kw)
+# the same on PanelResult and PortfolioResult
+
+weir.Returns(series, name=None)
+weir.report(res, benchmark=None, *, periods=252, freq="B", rf=0.0, sweep=None, setting=None,
+            title=None, generated=None, **sweep_report_kwargs) -> Report
+Report.html: str;  Report.save(path) -> None;  Report._repr_html_() -> str
+weir.total_return(close, actions, name=None) -> pd.Series    # phase 4
+```
+
+**Errors:** a benchmark of the wrong type (DataFrame, array, list); a level at or below zero, naming the timestamp and suggesting `Returns`; a `Returns` value at or below −1; no common period; a naive index against an aware one; integer labels that don't match. **Warnings:** W0940 and W0941 (§3.1), pointed at the user's call (the first frame outside the package, as W0910 is).
+
+## 5. Implementation plan
+
+- **`relative.py`** (about 300 lines): `Returns`; `_values(benchmark)` (D1: a series, a result's `equity`, or a compounded `Returns`, validated); `_align(E, B, freq)` (§3.1, returning both value series on P and the counts for W0940/W0941); `_relative(...)` (§3.2, numpy on two float arrays); `by_year`/`by_month` (§3.3); `_warn` (W0940/W0941 with the stack walk W0910 uses, copied rather than imported from `research.py`'s private code).
+- **`orders.py`, `portfolio.py`:** each `stats()` gains `benchmark=None, rf=0.0`. It calls `research.stats` as now, returns that dict untouched when `benchmark is None`, and otherwise updates it with `relative.stats(self.equity, base["ruined"], benchmark, ...)`. Plus `by_year`, `by_month` and `report`. These are a few lines per class. They don't touch the classes' constructors or `bars`.
+- **`report.py`** (about 500 lines): a small SVG writer (polyline paths, axes with round ticks, a log scale, a per-pixel-column minimum for drawdowns, a histogram), HTML tables from DataFrames with fixed number formats, and a stylesheet of a few dozen lines that follows `prefers-color-scheme`. Numbers are formatted with explicit format strings, never `repr`, so output doesn't depend on numpy's print options. Floats in SVG coordinates are rounded to 0.1 px.
+- **`diagnostics.py`:** W0940 and W0941 explanations. **`__init__.py`:** exports.
+- **Docs:** the README's `stats()` section gains a "Against a benchmark" subsection and a "Report" subsection. This doc's §12 onwards records each phase as built, as 0017 and 0018 do.
+
+No hot-path code is touched, so the no-allocation and no-panic guarantees on the tick path are unaffected. Backtest == live holds because `LiveStrategy.warmup` returns the same `Result`, whose methods are the same.
+
+## 6. Testing
+
+### 6.1 The hand case (D14)
+
+Six periods, written in the test as exact decimals; benchmark returns r_b and strategy returns r_p in percent:
+
+| period | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|
+| r_b | +2 | −1 | +3 | +1 | −2 | +4 |
+| r_p | +3 | −2 | +4 | 0 | −1 | +5 |
+| a = r_p − r_b | +1 | −1 | +1 | −1 | +1 | +1 |
+
+The benchmark is 100 compounded by r_b (it ends at 107.0664442848), and the strategy's equity is 10,000 compounded by r_p (it ends at 10,912.42152), on six business days plus a start. `periods = 252`, rf = 0. Worked in `fractions.Fraction` (§9.1), and written in the test as literals:
+
+- m_b = 7/600, m_p = 3/200, Sxx = 161/60000, Sxy = 63/20000. **beta = 27/23 = 1.1739130434782608.**
+- alpha per period = 3/2300. **`alpha_pct` = 32.869565217391305.**
+- s² = 13/115000. se(β) = 0.20525107629637648, so **`beta_lo`/`_hi` = 0.7716209339373631 / 1.576205153019159**. se(α) annualised = 124.9235683152099 points, so **`alpha_lo`/`_hi` = −211.98062868042004 / 277.71975911520263** (six periods: the interval is honest about it).
+- **`correlation` = 0.9439504386311461.**
+- mean(a) = 1/300, var(a) = 1/9375. **`active_return_pct` = 84.0; `tracking_error_pct` = 16.39512122553536; `information_ratio` = 5.1234753829798; Lo's interval = −7.9053657013223635 / 18.152316467281963.**
+- Up periods (r_b > 0): 1, 3, 4, 6. Π(1 + r_p) = 28119/25000, Π(1 + r_b) = 6897189/6250000. **`up_capture_pct` = 119.60630421942781.** Down periods: 2, 5. Π(1 + r_p) = Π(1 + r_b) = 4851/5000, so **`down_capture_pct` = 100 exactly**, although the two down periods were −1/−2 for one and −2/−1 for the other. That is a deliberate check that capture compounds the down periods rather than pairing them.
+
+Tolerance: 1e-12 relative (the floats come through `pct_change` of compounded values; the prototype's beta was off by 2.2e-16).
+
+The year table gets its own hand case: 3 years of 4 quarterly values each, with a ruin in a fourth year's second quarter. The test checks each `return_pct` by hand, the compounding identity against `return_pct`, the within-year drawdown of a year that opens underwater, `partial` on the first and last year, and that the rows stop at the ruin's year with −100%.
+
+### 6.2 Identities
+
+- The benchmark is the strategy's own equity: beta 1, alpha 0, correlation 1, TE 0, IR NaN (zero spread), capture 100/100.
+- r_p = 2 · r_b: beta 2, correlation 1, alpha 0.
+- r_p = r_b + c: beta 1, alpha c · periods, TE 0, IR NaN, active return c · periods.
+- A benchmark scaled by any positive constant, or given as `Returns` of its own `pct_change`, gives the same statistics bit for bit.
+- A `Result` benchmark and its `equity` series give the same statistics.
+- `stats()` without `benchmark=` equals today's `stats()` bit for bit on the existing fixtures, with keys in the same order. With `benchmark=`, the first keys are still exactly today's.
+- rf moves only `alpha_pct` and its interval, by (1 − β) · rf · 100 per year.
+
+### 6.3 Alignment and ruin
+
+- **Weekends:** a 7-day strategy against a weekday-only benchmark, on synthetic data with a known beta of 1 (§9.2): daily beta within 0.05 of 1, W0941 with the right count. The same data through a forward-fill (the planted bug) gives about 0.7.
+- **Late start, early end:** W0940 with the right dates and counts. The statistics equal those computed on the truncated strategy by hand.
+- **As of, never after:** a benchmark stamped one second after each strategy bar must pair with that bar's value, not the next one's. A planted `method="bfill"` fails.
+- **Intraday strategy, daily benchmark:** 15-minute equity against a 16:00 New York close. The strategy is sampled at 16:00 New York, which the test checks against a hand join.
+- **No `DatetimeIndex`:** matching integer labels work, and mismatched ones raise.
+- **Time zones:** an aware NY benchmark against an aware UTC strategy gives the same result as both in UTC. A naive one raises.
+- **Ruin:** a strategy ruined in the middle: the relative statistics equal those computed on its returns up to the ruin, with −100% there, and W0910 is raised once (by `stats()`), not twice. A benchmark at or below zero raises with its timestamp.
+- **Too short:** 2 common periods give NaN intervals and finite point estimates where defined. 0 common periods raise.
+
+### 6.4 Planted bugs
+
+Each is applied in a throwaway patch during development, and the named test must fail. This is the convention of LUC-69 and 0017. The list goes into the PR:
+
+- `ddof=0` in the tracking error (the hand case);
+- capture by arithmetic means (the hand case's down capture stops being 100);
+- forward-filled alignment (the weekend test);
+- `bfill` in the as-of join (the as-of test);
+- ignoring `ruined` (the ruin test);
+- alpha not annualised, or annualised by √periods (the hand case);
+- Lo's interval with n + 1 instead of n (the hand case);
+- the first year's return measured from its first value instead of `capital` (the year hand case).
+
+### 6.5 Both engines, and live
+
+Every test that runs a backtest runs on the Python and the Rust engine, and the `stats(benchmark=)` dicts, the year tables and the report's bytes must be equal. One test runs `LiveStrategy.warmup` on a fixture and checks that its result's report equals the backtest's byte for byte.
+
+### 6.6 The report
+
+- **Golden file:** a fixed synthetic result with a benchmark, a sweep and a panel gives a page whose SHA-256 is checked in. A diff of the HTML shows what changed when it is updated on purpose.
+- **Determinism:** two runs give equal bytes, and so do runs on both engines. No timestamp appears unless `generated=` is passed.
+- **No network:** the page contains no `http:`, `https:` or `//` URL, no `<script>`, no `<link>`, no `@import` and no `url(`.
+- **Well formed:** a check built on `html.parser` finds every opened tag closed, in order. Every `<svg>` has a `viewBox` and a `<title>`.
+- **Numbers agree:** each number in the summary table equals `stats()`'s, formatted. The drawdown chart's lowest point equals `max_drawdown_pct` to 0.1 px.
+- **Size:** at most 1 MB for 10 years of 15-minute bars with 700 sleeves. §9.3 measured 73 KB for one account over 7 years.
+
+## 7. Validation (D15)
+
+Phase 3 reruns crypto-intraday, crypto-momentum and crypto-universe with `benchmark=` in place of their own buy-and-hold code. The acceptance check is that each benchmark line in their `results.txt` is unchanged (Sharpe, its interval, return and drawdown to 1e-12; CAGR to the printed digits). Then each study adds a line with beta, alpha, IR and capture, and writes `report.html`. The tradingview-strategies study gets one report for UT Bot's published setting with `sweep=`. bull-flag keeps its own code (the shadow run hashes it), and its README links nothing new.
+
+The crypto studies' benchmarks are 7-day (BTC). The stock study (bull-flag) is the one whose benchmark would have weekends missing, and it stays unchanged. W0941 is therefore validated on synthetic data only (§6.3), until a stock study uses it.
+
+## 8. Phases
+
+1. **The statistics:** `relative.py`, `Returns`, `stats(benchmark=, rf=)`, `by_year`, `by_month` on all three result classes, W0940/W0941, and §6.1–§6.5. README section.
+2. **The report:** `report.py`, `weir.report`, `Result.report`, D10's sections without the sweep, the panel sleeves table, the portfolio turnover, and §6.6.
+3. **The sweep section and the case studies:** D11, then D15's reruns, reports and README links.
+4. **Later, each on its own if wanted:** `weir.total_return(close, actions)` on 0020's action table once 0020's phase 4 (dividends) is built; `benchmark=` columns in `weir.sweep`'s table (it would add the relative keys per setting; to be agreed with whoever owns `sweep.py` then); `SweepResult.report_page(i)` as a one-line convenience.
+
+## 9. The prototypes (not committed)
+
+Three throwaway scripts in a scratch directory, on pandas 3.0.5 and numpy 2.5.3.
+
+### 9.1 The hand case
+
+`fractions.Fraction` arithmetic gave every value in §6.1. The same returns, compounded into float equity and passed through `pct_change` and `np.cov`, reproduced beta to 2.2e-16.
+
+### 9.2 Alignment against another calendar
+
+A common factor f moved on every calendar day for 2019–2026. The strategy was f + independent noise of the same size (a true beta of 1, trading every day). The benchmark was f compounded, with a value on weekdays only, so a weekend's move shows up in Monday's print. Mean beta over 20 seeds:
+
+| Grid | Forward-fill the benchmark on the strategy's grid | Strategy sampled at the benchmark's prints (D3) |
+|---|---|---|
+| daily (`"D"`) | 0.702 (sd 0.024) | **0.995** (sd 0.026) |
+| month end (`"ME"`) | 0.930 (sd 0.118) | 0.953 (sd 0.119) |
+
+On one seed, the weekly grid (`"W"`, bins labelled Sunday) gave 0.646 even with an inner join on the labels, because the benchmark's "Sunday" value is Friday's. The as-of step gave 0.984. Forward-filling looks harmless at monthly frequency only because a month has few weekends at its edges. Daily, it is badly wrong, and it is the default a user would write.
+
+### 9.3 A report page
+
+A synthetic 15-minute equity and benchmark from 2020-01-01 to 2026-10-31 (239,616 bars), drawn as SVG on a daily grid, with the drawdown kept as each pixel column's minimum over the raw bars, plus a year × month table:
+
+- **73 KB, 0.06 s, and the same SHA-256 on a rerun.** No URL in the output.
+- **The deepest drawdown** was −49.2% bar by bar and −48.5% on the daily grid. The page shows the daily one, so that it matches `stats()`'s `max_drawdown_pct`. A note under the chart says that drawdowns between the grid's points can be deeper. Showing the bar-level figure instead would make the chart disagree with the table beside it.
+
+## 10. Live
+
+Nothing changes in live trading. `LiveStrategy.warmup` returns a `Result`, so a live strategy's history can be reported and compared with a benchmark like any backtest (§6.5). Nothing here runs per tick.
+
+## 11. Out of scope
+
+- **HAC (Newey–West) intervals** for alpha, beta, the IR and the Sharpe together, as `hac=True` (D6).
+- **Bootstrap intervals** for capture and the year table (D6).
+- **More ratios:** Sortino, Calmar, Omega, Treynor, the appraisal ratio as its own key (D5).
+- **Factor models** (Fama–French, momentum) and **several benchmarks at once.** Call `stats()` once per benchmark.
+- **Rolling windows** (rolling Sharpe, beta, correlation) on the page (D10).
+- **A per-sleeve buy-and-hold helper** for panels (D12).
+- **Row-end alignment** through 0023's `bar=` when results carry it (§3.1).
+- **A benchmark in another currency,** or FX-converted returns. The user converts the series first.
+- **Interactive charts, PDF export, a Matplotlib `to_figure()`** (D9).
+- **Performance attribution** (Brinson, by instrument, by signal).
+
+## 12. References
+
+- Lo, A. (2002). The statistics of Sharpe ratios. *Financial Analysts Journal* 58(4).
+- Jensen, M. (1968). The performance of mutual funds in the period 1945–1964. *Journal of Finance* 23(2).
+- Grinold, R. and Kahn, R. (2000). *Active Portfolio Management*, 2nd ed. McGraw-Hill. (The information ratio, residual and active.)
+- Morningstar. Upside and downside capture ratio methodology.
+- Newey, W. and West, K. (1987). A simple, positive semi-definite, heteroskedasticity and autocorrelation consistent covariance matrix. *Econometrica* 55(3).
