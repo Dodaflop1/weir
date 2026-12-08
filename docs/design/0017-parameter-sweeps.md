@@ -1,6 +1,6 @@
 # Design: parameter sweeps and overfitting statistics
 
-Status: **approved** (LUC-58, 5 December 2026), D1–D16 as proposed. **Phase 1 built** (LUC-62): the statistics of §4.2–§4.5 in `weir.research`; see [§12](#12-phase-1-as-built). **Phase 2 built** (LUC-68): `weir.sweep` and `SweepResult`; see [§13](#13-phase-2-as-built). **Phase 3 built** (LUC-76): walk-forward switching costs from holdings, the best-vs-best random-entry control and W0908; see [§15](#15-phase-3-as-built). **Phase 5 built** (LUC-77): the output selection on the long entry point, and intraday panel sweeps; see [§14](#14-phase-5-as-built). **Phase 4 built** (LUC-78): the TradingView case study's five strategies swept on real data; see [§16](#16-phase-4-as-built). Phase 6 is not built. Revised after the owner's answer on scale (thousands to tens of thousands of settings, all market types): D2 (processes), D4, D12 (sampled best-vs-best), D16 (what is kept per setting), and the estimates in §5. The measurements quoted in §5.1 and §7.2 come from throwaway scripts run on the current `main` (Rust engine, a 4-vCPU cloud VM); the scripts are described where they are used and are not committed.
+Status: **approved** (LUC-58, 5 December 2026), D1–D16 as proposed. **Phase 1 built** (LUC-62): the statistics of §4.2–§4.5 in `weir.research`; see [§12](#12-phase-1-as-built). **Phase 2 built** (LUC-68): `weir.sweep` and `SweepResult`; see [§13](#13-phase-2-as-built). **Phase 3 built** (LUC-76): walk-forward switching costs from holdings, the best-vs-best random-entry control and W0908; see [§15](#15-phase-3-as-built). **Phase 5 built** (LUC-77): the output selection on the long entry point, and intraday panel sweeps; see [§14](#14-phase-5-as-built). **Phase 4 built** (LUC-78): the TradingView case study's five strategies swept on real data; see [§16](#16-phase-4-as-built). Phase 6 is not built. **The best-vs-best control (D12) is miscalibrated on correlated settings** (LUC-79): §17 confirms it and proposes a fix for the owner. Revised after the owner's answer on scale (thousands to tens of thousands of settings, all market types): D2 (processes), D4, D12 (sampled best-vs-best), D16 (what is kept per setting), and the estimates in §5. The measurements quoted in §5.1 and §7.2 come from throwaway scripts run on the current `main` (Rust engine, a 4-vCPU cloud VM); the scripts are described where they are used and are not committed.
 
 ## 1. Problem
 
@@ -722,4 +722,130 @@ No best setting passes once the search is counted: every DSR is below 0.95 and e
   - matching the random maximum's trial count to the real settings' N_eff;
   - per-setting percentiles in place of a maximum.
 
-  Until it is decided, the case study prints the control's figures with a caveat and does not interpret them.
+  Until it is decided, the case study prints the control's figures with a caveat and does not interpret them. §17 confirms the bias on synthetic data, measures these options and two more, and proposes a common rotation of the real entries.
+
+## 17. The best-vs-best control's calibration (LUC-79): a proposal
+
+**Status: a proposal for the owner. Nothing in `python/weir/` has changed.** What is committed: the calibration tests below (`tests/test_control_calibration.py`, with two expected failures that mark the bias) and their factory (`sweep_factories.planted_entries_factory`). The throwaway scripts behind §17.3 are described where they are used and are not committed.
+
+### 17.1 The problem
+
+D12 ranks the real best among *m* sampled settings against the best among the same *m* given random entries, "so both sides are a maximum over the same *m* settings". Being the same *m* settings doesn't make it the same number of trials. The maximum depends on how the settings vary together, and §4.6 only fixes each random setting on its own (its count, its sides, uniform bars). Phase 3 seeds each setting's draws by (seed, run, row) (§15), so within a run the *m* random settings are independent. The real settings of a grid aren't: neighbouring parameters trade almost alike. The control therefore compares the best of a few effective real trials with the best of *m* independent random ones, and it is biased against any strategy whose grid is correlated. That is every grid of a real strategy.
+
+The review of PR #109 measured it on UT Bot (BTC/USDT 15m, the Binance archive; 200 of 390 settings sampled, seed 0, start 50):
+
+| | Value |
+|---|---|
+| Real Sharpe ratios over the sample: mean, sd, max | −0.30, 0.74, +1.34 |
+| Real sample's N_eff (D8); the null's expected maximum, annualised | 8.4; +1.10 |
+| Random-entry Sharpe ratios: mean, sd across settings | −0.01, 0.70 |
+| Mean correlation of two settings' random Sharpe ratios across runs | 0.001 |
+| Runs' maxima over the 200 settings: median | +1.79 |
+| The real best beats, against maxima over all 200 (as built) | 0% of runs |
+| The real best beats, against maxima over 10 or 20 random settings | 75% or 65% of runs |
+
+So the "0%" in `sweep_results.txt` comes from how the control is built. It says nothing about the entry rule. Read as "the entry rule picks the best setting worse than chance", it would be wrong. The study prints it with a caveat and doesn't interpret it (§16).
+
+### 17.2 Confirmed on synthetic data (committed)
+
+`tests/test_control_calibration.py` builds settings with no edge whose real entries are themselves random. `planted_entries_factory` enters on a per-setting column of ±1 at bars drawn as the control draws them, from `start` to the last bar but one. It exits at the next open, on a driftless daily random walk (`walk_data`). Each real Sharpe ratio is then a draw from the control's own null. A calibrated control ranks the real best at a uniform percentile, 50 on average. Settings can share some of their entries (the same bars and sides). Sharing 18 of 20 correlates their returns about 0.9. A `tag` parameter changes the program's text and nothing it trades, which gives distinct programs that trade identically.
+
+| Test (default size: 6 settings, 12 runs, 20 random walks of 300 bars) | Measured, the control as built | Calibrated | Result |
+|---|---|---|---|
+| Independent settings: mean percentile of the real best | 48.8 | 50 ± 19.4 (3 se) | passes |
+| Correlated settings (18 of 20 entries shared): the same | **12.5** | 50 ± 19.4 | expected failure |
+| 8 identical settings, against `random_entry_control` on one of them (2 walks, 40 runs): runs' median minus the single control's, in its sd | **+1.31, +1.38** | 0 ± 0.7 | expected failure |
+| The same two walks: the real best's percentile, sweep control / single control | **0% / 28%, 0% / 42%** | equal | (reported) |
+
+With `WEIR_SLOW=1` (10 settings, 30 runs, 100 walks; 3 walks of 100 runs for the identical settings): see §17.6. The computations run in `setUpClass`, so an error is reported as an error and not taken for the expected failure. The suite takes about 27 s. A correct fix makes the two expected failures pass. Python's `unittest` then reports an unexpected success as a failure, so the markers have to come off with the fix.
+
+### 17.3 The options, measured (throwaway)
+
+The fix is a choice of how the random settings depend on each other within a run. Each setting's own null is the same in all of them. Six candidates were run on the same no-edge settings: 16 settings, 40 runs, 1,000 daily bars, 100 random walks per structure (60 for long-only). The script, `calib.py`, used `weir.sweep` and the control's own `_entry_plan` and `_entry_column`. Its rebuild of the current control was checked against `SweepResult.random_entry_control` bit for bit on 3 walks per structure. The structures:
+
+- **independent:** 30 entries each, own bars and sides;
+- **equicorrelated:** 27 of 30 entries shared, returns correlated 0.90;
+- **blocks:** 4 blocks of 4 settings, 27 of 30 shared within a block, none between (mean correlation 0.18);
+- **nested:** each setting takes the first *k* bars of one shared random order, *k* from 10 to 60, as a threshold parameter does (0.74);
+- **counts:** *k* from 10 to 60, independent timing (0.00);
+- **long-only:** 120 long entries each, independent timing (0.11).
+
+The candidates:
+
+- **current:** as built;
+- **crn:** common random numbers. One random order of the bars per run, each setting taking its first *k* (its own count). Longs go to the chosen bars with the smallest shared uniform, so a bar two settings share gets one side for both when their counts of longs allow;
+- **rotate:** one circular shift per run, the same for every setting, applied to each setting's **real** entry bars (sides kept), within its room from `start` to the last bar but one;
+- **neff_d8:** each run's maximum over a random subset of round(D8's N_eff) settings' current random runs;
+- **neff_unit:** the same over *m\** settings, where e(*m\**) = √T × the null's expected maximum. That is the count of independent unit-variance trials, from the real returns' correlation alone, without D8's √V;
+- **copula:** a Gaussian copula. Each setting's random Sharpe ratio is taken as N(mean, sd) of its current runs, coupled by the real returns' correlation through §4.3's multiplier draws (2,000).
+
+Each cell: the mean percentile of the real best / the share of walks at or below 5 / at or above 95. With 40 runs a calibrated control gives 50 / 7.3% / 7.3% (3 of 41 ranks each). Three standard errors over 100 walks are ±8.7 on the mean and ±7.8 points on each tail (±11.2 and ±10.1 over long-only's 60). **Bold** is outside them.
+
+| | independent | equicorrelated | blocks | nested | counts | long-only |
+|---|---|---|---|---|---|---|
+| D8's N_eff; *m\** | 13.0; 14.8 | 14.6; 2.1 | 10.2; 6.3 | 12.1; 2.9 | 12.9; 14.9 | 13.5; 12.1 |
+| current | 51.1 / 11 / 9 | **13.0 / 69** / 2 | **33.4 / 31** / 1 | **21.3 / 51** / 4 | 53.6 / 7 / 9 | 47.5 / 8 / 3 |
+| crn | **81.4** / 0 / **29** | 56.2 / 1 / 7 | **73.2** / 0 / 15 | 49.7 / 10 / 8 | **76.3** / 0 / **17** | **90.9** / 0 / **45** |
+| **rotate** | 50.6 / 12 / 12 | 51.5 / 4 / 10 | 52.1 / 10 / 5 | 54.2 / 5 / 8 | 52.9 / 9 / 9 | 47.2 / 5 / 3 |
+| neff_d8 | 55.0 / 10 / **17** | **14.4 / 68** / 2 | 46.0 / **26** / 12 | **27.9 / 43** / 5 | **58.8** / 7 / 13 | 51.8 / 8 / 3 |
+| neff_unit | 52.6 / 9 / 11 | 48.9 / 11 / 8 | 53.9 / 10 / 11 | 55.2 / 11 / 11 | 55.8 / 6 / 9 | 54.8 / 0 / 5 |
+| copula | 49.1 / 11 / 2 | 47.2 / 7 / 3 | 49.8 / 5 / 1 | 52.6 / 4 / 5 | 51.4 / 5 / 1 | 50.0 / 2 / 2 |
+
+The long-only settings above hold for one bar, so their returns are only 0.11 correlated. A second throwaway check, in plain numpy, used long-only settings held 10 bars (exposure about 0.5, independent timing, returns correlated 0.39; 16 settings, 40 runs, 300 walks). It gave: current 50.1 / 5.7 / 6.3, **copula 64.8 / 0.0** / 4.7, rotate 50.6 / 8.0 / 5.7.
+
+What the numbers say:
+
+- **current** is calibrated only when the settings are independent.
+- **crn** couples the random settings by their trade counts alone: settings with similar counts get nearly the same random entries (their random Sharpe ratios correlated 0.76 for independent settings, 0.98 long-only). It is right when the real settings' overlap comes from their counts (nested). It flatters the strategy whenever settings with similar counts trade at different times (independent, blocks, counts, long-only). That is the opposite bias, and as large.
+- **neff_d8** doesn't fix it. D8's N_eff is scaled by the observed √V, which already shrinks as settings become correlated (§4.2), so for equicorrelated settings it is close to N. It is the wrong count for a maximum of random settings whose spread isn't shrunk. It came close on UT Bot (§17.1) only because there the real Sharpe ratios' spread (0.74) happens to match the random ones' (0.70).
+- **neff_unit** gets the mean about right but not the shape. The real best has a common component the subset maximum lacks, and its ≤ 5 tail runs high in three structures (10 to 11%, against 7.3%; inside this tolerance, but consistently). The count is a whole number, and it rests on the real returns' correlation, which is the copula's weakness below.
+- **copula** is close in the main table, but it takes the dependence from the real returns' correlation over time. That correlation includes the overlap of two settings' exposures that happens by chance: long-only settings with independent timing have returns correlated about their exposure. Random settings with independent timing are independent across runs, though (the path is fixed). So the copula over-couples them and flatters long-only strategies (64.8, never ≤ 5). It also replaces the runs by a parametric fit.
+- **rotate** is within tolerance everywhere, including the high-exposure check. A common shift keeps exactly how the settings' entries line up with each other, so the random settings depend on each other as the real ones do, whatever made them so. Under the null that the entry pattern is unrelated to the prices and its law doesn't depend on the date, the real entries and their shifted copies are exchangeable, up to the wrap at the room's ends. It needs no estimate of N_eff or of a correlation.
+
+### 17.4 Recommendation: rotate every sampled setting's real entries by one shift per run (D17, to approve)
+
+In run *j* = 1 … `runs`, draw one shift *s_j* and move every sampled setting's real entry bars forward by *s_j* bars, circularly within its room (`start` to the last bar but one), keeping each entry's side. The run's statistic is the maximum Sharpe ratio over the sample, as now. The sample, the real best among it, `start`, the result's keys, `backtests` and the cost (`runs` backtests per sampled setting with entries) are unchanged. So is the signature of `SweepResult.random_entry_control`.
+
+What it keeps that the uniform draw throws away: each setting's exact count, its sides in their real order, its spacing and clustering of entries, and how every setting's entries line up with every other's. What it throws away is the same as now: where the entries sit relative to the prices.
+
+Decisions for the owner:
+
+| # | Question | Recommendation | Alternative |
+|---|---|---|---|
+| D17a | The coupling | **Common rotation** (above). | (a) **Common random numbers** (LUC-79's option 1): flatters whenever settings with similar counts trade at different times (§17.3). (b) **Maximum over N_eff random settings** (option 2): D8's N_eff is the wrong count; the unit-variance count gets the mean but not the tails. (c) **Gaussian copula:** over-couples long-only strategies. (d) **Per-setting percentiles** (option 3): calibrated per setting, but no longer accounts for the selection, which is D12's purpose. |
+| D17b | The single-setting control | **Add `method="uniform"` (default) or `"rotate"` to `weir.research.random_entry_control`** (an API change). Then on identical settings the sweep's control equals `random_entry_control(method="rotate")` bit for bit, as LUC-79 asks. The default stays uniform, so every published control (the case studies' 300-run controls) is unchanged. | Leave it alone. The sweep's control then agrees with the single control on identical settings only in distribution, and only roughly: a shifted pattern and a uniform one are different nulls. Or switch its default to `"rotate"`, which moves every published control's numbers. |
+| D17c | The shifts | **Stratified:** *s_j* = ⌊(*u* + *j* − 1)/`runs` × *L*⌋, with *u* uniform from `default_rng(seed)` and *L* the room's length. The shifts are spread evenly, so neighbouring runs aren't near-duplicates. They depend on (seed, *j*) only, never on the row or the workers. For intraday data, an option rounds them to whole sessions, so entries tied to a time of day stay at that time of day. | Independent uniform shifts: simpler, but nearby shifts give nearly the same run when they're closer than a holding period. |
+| D17d | Panels | **One shift in timestamps on the panel's grid.** Each instrument's entries move by that many timestamps and wrap within its own listed rows (its room, as `_entry_plan` defines it), so instruments listed over the same span stay in step with each other. That matters for cross-sectional strategies, which enter many instruments at once. | One shift per instrument: breaks a setting's cross-instrument timing, which the real strategy has. |
+| D17e | What is shifted | **The bar before each real fill** (the signal bar of a market entry). Shift 0 then gives the real entries back, bit for bit, for market entries. A limit entry is placed as a market signal, as the current control already does, so shift 0 doesn't reproduce a limit strategy. | Shifting the strategy's own signal column: it isn't in the outputs, and reading it would mean a second traced output. |
+
+**Limits, stated in the docstring.** (1) The number of distinct runs is about *L* divided by the holding period: plenty for UT Bot (66,000 bars), about 30 for a daily strategy with 20-day holds over 600 days. The percentile stays unbiased, but more runs than that don't sharpen it. (2) At the room's ends, entries wrap from the end to the start. (3) The null is "the entry pattern, moved in time, does as well". A strategy whose edge is its pattern alone, with no relation to prices (say, trading less often), is not credited for it. That is intended. The uniform null credits the pattern instead.
+
+**Tests for the build** (with §15's machinery):
+
+- the two expected failures in `test_control_calibration.py` pass, and their markers come off;
+- identical settings equal `random_entry_control(method="rotate")` bit for bit;
+- shift 0 reproduces each setting's real run bit for bit (market entries);
+- the result is the same with any number of workers, threads or processes, and with any sample containing a setting (its runs don't depend on the others);
+- panels: the shifted entries of two instruments listed over the same span stay in step;
+- Rust == Python.
+
+Planted bugs to catch: a shift seeded with the row (the current coupling: the calibration tests); sides permuted (shift 0); no wrap (the room test); one shift per instrument on panels (the panel test); shifts not stratified (a test of the schedule).
+
+**After the build:** rerun the TradingView study's control rows (UT Bot, ATR Trend, EWO, Momentum, TASC) and interpret them (LUC-79's last item). Case study 3b's sweeps (`case-studies/crypto-intraday/sweeps.py`) don't run the control today, so LUC-79's "crypto case studies' control rows" would be new rows there. On UT Bot, §17.1's figures suggest the real best will sit in the middle of the runs, not at 0%. That is a guess, not a measurement.
+
+### 17.5 What changed now
+
+`tests/sweep_factories.py` gains `walk_data`, `planted_entries` and `planted_entries_factory`, and `tests/test_control_calibration.py` is new. D12, §4.6 and §15 describe the control as built and are not edited, apart from a pointer here from §16's open item. `python/weir/` is unchanged.
+
+### 17.6 `WEIR_SLOW=1`
+
+10 settings, 30 runs and 100 random walks for the calibration, and 3 walks of 100 runs for the identical settings. It gives the same picture as the default size:
+
+| | The control as built | Calibrated |
+|---|---|---|
+| Independent: mean percentile; share ≤ 5 / ≥ 95 | 48.0; 5% / 3% | 50 ± 8.7; 6.5% each (2 of 31 ranks) |
+| Correlated (18 of 20 shared): the same | **12.5; 67%** / 3% | 50 ± 8.7 |
+| Identical: runs' median minus the single control's, in its sd | **+1.24, +1.31, +1.15** | 0 ± 0.7 |
+| Identical: the real best's percentile, sweep / single | **0 / 21, 0 / 40, 0 / 16** | equal |
+
+On correlated settings with no edge, two thirds of the sweeps put the real best at or below the 5th percentile: a rejection rate of 67% at a nominal 5%.

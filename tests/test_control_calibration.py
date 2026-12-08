@@ -43,7 +43,7 @@ from weir import WeirWarning  # noqa: E402
 from weir.research import random_entry_control  # noqa: E402
 
 SLOW = bool(os.environ.get("WEIR_SLOW"))
-M, RUNS, REPS = (12, 40, 200) if SLOW else (8, 15, 30)  # settings, control runs, repetitions
+M, RUNS, REPS = (10, 30, 100) if SLOW else (6, 12, 20)  # settings, control runs, repetitions
 T, K, START = 300, 20, 5  # bars, entries per setting, the control's warm-up skip
 PERIODS, FREQ = 365, "D"
 SD_UNIFORM = 100 / math.sqrt(12)  # a uniform percentile's standard deviation
@@ -93,17 +93,18 @@ class IdenticalSettings(unittest.TestCase):
     """M distinct programs that trade alike: the best-vs-best control must agree with the single-setting
     control on one of them. Compared by the median of the runs (each run's best, or the single runs), in
     units of the single runs' standard deviation; a maximum of M independent draws sits about
-    e(M) = 1.4 (M = 8) of them higher."""
+    e(8) = 1.4 of them higher."""
 
-    SEEDS = (0, 1, 2)
-    RUNS = 60
+    M = 8
+    SEEDS = (0, 1, 2) if SLOW else (0, 1)
+    RUNS = 100 if SLOW else 40
 
     @classmethod
     def setUpClass(cls):
         cls.got = []
         for seed in cls.SEEDS:
             params = {"seed": seed, "T": T, "k": K}
-            sw = sweep([{"tag": tag, **params} for tag in range(M)], seed)
+            sw = sweep([{"tag": tag, **params} for tag in range(cls.M)], seed)
             assert sw.table["same_as"].isna().all()  # distinct programs: all of them are sampled
             c = quiet(sw.random_entry_control, runs=cls.RUNS, sample=None, seed=seed, start=START, workers=1)
             strat, cols = F.planted_entries_factory(**params)
@@ -120,7 +121,7 @@ class IdenticalSettings(unittest.TestCase):
     def test_agrees_with_the_single_setting_control(self):
         for c, one in self.got:
             sd = float(np.std(one["runs"], ddof=1))
-            self.assertLessEqual(abs(c["median"] - one["median"]), 0.6 * sd,
+            self.assertLessEqual(abs(c["median"] - one["median"]), 0.7 * sd,
                                  f"runs' median {c['median']:+.2f} against the single control's "
                                  f"{one['median']:+.2f} (sd {sd:.2f})")
 
