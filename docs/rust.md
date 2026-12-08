@@ -328,7 +328,7 @@ cargo +nightly fuzz run restore        # any bytes as a snapshot: a stream or a 
 
 `update` and `panel_update` also check that the ticks a stream accepted give the same bits as a backtest over them. `restore` feeds `Stream::restore` and `PanelStream::restore` raw bytes, bytes with a valid checksum written over them (so they reach the kernels' checks), and real snapshots with bytes edited and the checksum recomputed; a stream that restores must tick without panicking, and its snapshot must be the bytes it came from. The [fuzz workflow](../.github/workflows/fuzz.yml) runs each target for five minutes every week and on demand, and uploads any crash as an artifact; reproduce one with `cargo +nightly fuzz run <target> <file>`.
 
-## The file format (IR 7 to 12)
+## The file format (IR 7 to 13)
 
 A saved file is text, so it reads well in review and diffs:
 
