@@ -1,6 +1,6 @@
 # Design: adjusted prices that can't leak later splits and dividends (LUC-81)
 
-Status: **proposed**. Decisions D1–D10 wait for the owner's approval. Nothing here is built. Revised after review to follow the wave 1 cross-doc decisions: 0023's known-at rule and event queue, 0022's broker flag word, IR 18 (provisional), codes W0214–W0219 and W0911.
+Status: **Approved** by the owner (8 December 2026), with every decision as recommended. Nothing here is built yet. Revised after review to follow the wave 1 cross-doc decisions: 0023's known-at rule and event queue, 0022's broker flag word, IR 18 (provisional), codes W0214–W0219 and W0911.
 
 ## 1. Problem
 
