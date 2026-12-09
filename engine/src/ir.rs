@@ -490,6 +490,9 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
             if count == 0 {
                 return Err(perr(ln, format!("`{head}` needs at least one index")));
             }
+            if count > line.len() {
+                return Err(perr(ln, format!("{count} indices is more than the line holds")));
+            }
             let mut idx = Vec::with_capacity(count);
             for _ in 0..count {
                 let i = parse_usize(tok.next(), "index", ln)?;
@@ -502,6 +505,11 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
             return Ok((ops, idx));
         }
         let nargs = parse_usize(tok.next(), "arg count", ln)?;
+        // each argument and parameter takes at least two bytes of the line: a count beyond that can't be
+        // right, and mustn't become an allocation's size
+        if nargs > line.len() {
+            return Err(perr(ln, format!("{nargs} args is more than the line holds")));
+        }
         let mut args = Vec::with_capacity(nargs);
         for _ in 0..nargs {
             let a = parse_usize(tok.next(), "arg", ln)?;
@@ -511,6 +519,9 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
             args.push(a);
         }
         let np = parse_usize(tok.next(), "param count", ln)?;
+        if np > line.len() {
+            return Err(perr(ln, format!("{np} params is more than the line holds")));
+        }
         let op = {
             let tokens = (0..np).map(|_| tok.next().ok_or_else(|| perr(ln, "missing param")));
             if matches!(head, "iadd" | "isub" | "imul" | "icumsum" | "irsum" | "t2p" | "p2t") {
