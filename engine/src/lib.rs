@@ -92,6 +92,7 @@ mod ir;
 mod kernels;
 mod panel;
 mod portfolio;
+mod rolling;
 mod snapshot;
 mod stream;
 
