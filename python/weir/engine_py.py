@@ -2047,24 +2047,52 @@ def make_multi(node, overflow=None):
 #   exit on close, break-even trigger.
 # A broker that can have two exits in one bar (design 0016: "reverse" with a
 # market-on-close argument) has three more outputs, the second exit slot.
+#
+# A capacity broker (design 0021) has the flag word of design 0022 (§5.1
+# there) with bit 0 set: its params are the 15 above, the tick pair, always
+# written (0 0 off a tick grid), the flag word, then max participation (a
+# fraction in (0, 1], or +inf for no cap), k (the impact coefficient) and the
+# open reference (0: the decision bar, 1: the backtest-only "fill_bar"). Its
+# args are the 11 above, then the open reference volume (its value at the
+# decision bar), the bar's `volume` input and the delisting flag (`_delist`, a
+# constant false without sleeves). It has 22 outputs: the 18 below, then
+# `entry_req`, `exit_qty`, `exit2_qty` and `impact` (design 0021, §3.5).
 BROKER_OUTPUTS = ("position", "avg_price", "cash", "equity", "entry_price", "exit_price", "exit_reason",
                   "trade_pnl", "next_entry", "next_exit", "stop", "target", "entry_qty", "entry_limit", "on_close",
-                  "exit2_price", "exit2_reason", "exit2_pnl")
-ONE_EXIT_OUTPUTS, TWO_EXIT_OUTPUTS = 15, 18
-STOP, TARGET, EXIT, REVERSE, CLOSE = 1.0, 2.0, 3.0, 4.0, 5.0  # exit_reason codes
+                  "exit2_price", "exit2_reason", "exit2_pnl", "entry_req", "exit_qty", "exit2_qty", "impact")
+ONE_EXIT_OUTPUTS, TWO_EXIT_OUTPUTS, CAPACITY_OUTPUTS = 15, 18, 22
+STOP, TARGET, EXIT, REVERSE, CLOSE, REST = 1.0, 2.0, 3.0, 4.0, 5.0, 6.0  # exit_reason codes
 REVERSING_LIMIT = ("a reversing limit entry is not supported: use when_in_position=\"ignore\", or a market entry "
                    "(design 0016, §3.4)")
+# The broker flag word (design 0022, §5.1): param 17 when present. Bit 0 is capacity (design 0021).
+FLAG_WORD, FLAG_CAPACITY = 17, 1
+FLAG_RESERVED = ~((1 << 5) - 1)  # bits 5 and up must be 0 (bits 1-4 belong to designs 0020 and 0022)
+CAPACITY_PARAMS = 21             # 15 + the tick pair + the flag word + 3
+
+
+def broker_flags(params) -> int:
+    """The broker's flag word (design 0022, §5.1), 0 for a broker without one."""
+    return int(params[FLAG_WORD]) if len(params) > FLAG_WORD else 0
+
+
+def broker_capacity(params) -> bool:
+    """Whether a broker with these params caps its fills by volume (design 0021: flag bit 0)."""
+    return bool(broker_flags(params) & FLAG_CAPACITY)
 
 
 def broker_two_exits(params) -> bool:
     """Whether a broker with these params can have two exits in one bar (design
     0016, D3): the "reverse" policy (param 0) with a market-on-close argument
-    (param 14: ``exit_on_close=`` given, or sleeves, whose ``_delist`` is ORed in)."""
-    return float(params[0]) == 1.0 and float(params[14]) != 0.0
+    (param 14: ``exit_on_close=`` given, or sleeves, whose ``_delist`` is ORed
+    in), or a capacity broker (design 0021, §3.5: a carried rest and a
+    market-on-close are two exits even without reversals)."""
+    return (float(params[0]) == 1.0 and float(params[14]) != 0.0) or broker_capacity(params)
 
 
 def broker_outputs(params) -> int:
-    """The broker's output count: 18 with two exit slots, else 15."""
+    """The broker's output count: 22 with capacity, 18 with two exit slots, else 15."""
+    if broker_capacity(params):
+        return CAPACITY_OUTPUTS
     return TWO_EXIT_OUTPUTS if broker_two_exits(params) else ONE_EXIT_OUTPUTS
 
 
@@ -2139,12 +2167,28 @@ class Broker:
         (self.policy, self.size_mode, self.size_value, self.pv, capital, self.adv, self.c_rate, self.c_unit,
          self.c_order, self.stop_mode, self.target_mode, self.frozen, self.entry_type, self.be_mode,
          self.moc) = params[:15]
-        self.tick = params[15:]
+        flags = broker_flags(params)
+        if flags & FLAG_RESERVED or flags & ~FLAG_CAPACITY:
+            raise ValueError(f"broker flag word {flags}: only bit 0 (capacity, design 0021) is supported")
+        self.capacity = bool(flags & FLAG_CAPACITY)
+        if self.capacity:
+            if len(params) != CAPACITY_PARAMS:
+                raise ValueError(f"a capacity broker has {CAPACITY_PARAMS} params, not {len(params)}")
+            p, q = params[15:17]
+            self.tick = (p, q) if q else ()  # 0 0: no tick grid
+            self.cap, self.k, self.open_from = (float(x) for x in params[18:21])
+        else:
+            self.tick = params[15:]
         self.overflow = overflow
         if self.policy != 0.0 and self.entry_type != 0.0:
             raise ValueError(REVERSING_LIMIT)
         self.n_out = broker_outputs(params)
         self.exits = 0           # exits filled in the current step (0, 1 or 2): picks the slot
+        # design 0021: a rest is pending (an exit filled in part or not at all); per step, the units filled so
+        # far (`u`, shared by every fill of the bar) and whether an exit was due on this bar
+        self.exiting = False
+        self.u = 0.0
+        self.due = False
         self.cash = capital
         self.qty = 0.0
         self.avg = NAN
@@ -2220,81 +2264,218 @@ class Broker:
         dist = self._price(abs(delta)) * self.pv
         return side * (self.size_value / dist) if dist > 0.0 else NAN
 
-    def _open(self, side, raw, out):
-        """Fill the pending entry at ``raw`` (before costs)."""
+    # --- design 0021: the volume cap and price impact (§3.1) ---------------------
+    def _capped(self, r, W):
+        """``sign(r) * min(|r|, max(0, B - u))`` with the budget ``B = cap * W``:
+        0 when ``W`` is NaN, zero or negative (even with no cap, D3), +inf when
+        ``W`` is +inf. ``r`` itself whenever it fits, so an uncapped fill is
+        today's quantity bit for bit."""
+        if W > 0.0:
+            budget = math.inf if W == math.inf else self.cap * W
+        else:
+            budget = 0.0
+        room = budget - self.u
+        if not room > 0.0:  # max(0, B - u), and a NaN (inf - inf) is no room
+            return 0.0
+        return r if abs(r) <= room else math.copysign(room, r)
+
+    def _impact(self, raw, W, u):
+        """The impact of a fill that brings the bar's filled total to ``u``
+        (D8): ``price(raw) * (k * sqrt(p))`` with the participation ``p = u / W``,
+        0 for ``W = +inf`` and 1 for a forced fill with no usable volume (D3).
+        On a tick grid, a whole number of ticks rounded up (against the trader)
+        after 0002's snap: ``level_to_ticks(impact, p, q, up=True)``."""
+        if W > 0.0 and W < math.inf:
+            part = u / W
+        elif W == math.inf:
+            part = 0.0
+        else:
+            part = 1.0
+        impact = self._price(raw) * (self.k * math.sqrt(part))
+        if self.tick:
+            return self.overflow.checked(level_to_ticks(impact, self.tick[0], self.tick[1], True))
+        return impact
+
+    def _impact_price(self, raw, side, imp):
+        """``raw + side * (adv + impact)``; on a tick grid in whole ticks, checked against ±2^53."""
+        if self.tick:
+            if _isnan(imp):
+                return NAN
+            off = int(self.adv) + int(imp)
+            return self.overflow.checked(int(raw) + (off if side > 0.0 else -off))
+        return raw + side * (self.adv + imp)
+
+    def _impact_money(self, q, imp):
+        """The money ``|q|`` units paid in impact (``money_move``'s formula on a tick grid)."""
+        weight = abs(q) * self.pv
+        if not self.tick:
+            return weight * imp
+        p, denom = self.tick
+        return (weight * (int(imp) * p)) / denom
+
+    def _request(self, side, raw):
+        """The entry's price before impact (``raw ± adv``), whether it is
+        valid, the stop a ``risk()`` size reads, and the requested quantity
+        (D10: sized from the price without impact)."""
         px = self._fill_price(raw, side * self.adv)
         valid = not (self.tick and _isnan(px))
         stop = (self._level(self.stop_mode, self.pend_stop, side, px, self._stop_up(side))
                 if valid and self.size_mode == 3.0 else NAN)
         q = self._size(side, px, stop) if valid else NAN
+        return px, valid, stop, q
+
+    def _open(self, side, raw, out, W=NAN):
+        """Fill the pending entry at ``raw`` (before costs). A capacity broker
+        fills what the budget of ``W`` allows and cancels the rest (D4)."""
+        px, valid, stop, q = self._request(side, raw)
+        if self.capacity and valid:
+            out[18] = q
+        fill = px
+        if not _isnan(q) and q != 0.0 and self.capacity:
+            q = self._capped(q, W)
+            if q != 0.0:
+                u = self.u + abs(q)
+                imp = self._impact(raw, W, u)
+                fill = self._impact_price(raw, side, imp)
+                if self.tick and _isnan(fill):
+                    q = 0.0
+                else:
+                    self.u = u
+                    out[21] = out[21] + self._impact_money(q, imp)
         if not _isnan(q) and q != 0.0:
-            comm = self._comm(q, px)
+            comm = self._comm(q, fill)
             self.cash = self.cash - comm
-            self.qty, self.avg, self.entry_comm = q, px, comm
+            self.qty, self.avg, self.entry_comm = q, fill, comm
             self.pinned = False
             if self.frozen != 0.0:
-                self.stop = (stop if self.size_mode == 3.0
-                             else self._level(self.stop_mode, self.pend_stop, side, px, self._stop_up(side)))
-                self.target = self._level(self.target_mode, self.pend_target, side, px, self._target_up(side))
-            out[4], out[12] = px, q
+                # brackets from_entry are relative to the fill price, impact included (D10)
+                self.stop = (stop if self.size_mode == 3.0 and fill == px
+                             else self._level(self.stop_mode, self.pend_stop, side, fill, self._stop_up(side)))
+                self.target = self._level(self.target_mode, self.pend_target, side, fill, self._target_up(side))
+            out[4], out[12] = fill, q
         self.pend, self.pend_limit = 0.0, NAN
 
-    def _close(self, px, reason, out):
+    def _close(self, px, reason, out, W=NAN, forced=False):
+        """Close the position at ``px`` (before costs). A capacity broker
+        closes what the budget of ``W`` allows (all of it when ``forced``: a
+        delisting, D7) and keeps the rest (D5). Returns False only when a
+        ticked fill price overflows (nothing happens, as without capacity);
+        an exit capped to nothing returns True, writes only its reason and a
+        quantity of 0 in its slot (no price, P&L or commission), and the rest
+        carries."""
         side = 1.0 if self.qty > 0.0 else -1.0
-        px = self._fill_price(px, -side * self.adv)
+        q = -self.qty
+        if self.capacity:
+            if not forced:
+                q = self._capped(q, W)
+            if q == 0.0:  # due, but nothing fills: the reason and a 0 quantity mark the slot, no price or P&L
+                self.due = True
+                slot = 5 if self.exits == 0 else 15
+                out[slot + 1] = reason
+                out[19 if slot == 5 else 20] = 0.0
+                self.exits += 1
+                return True
+            u = self.u + abs(q)
+            imp = self._impact(px, W, u)
+            px = self._impact_price(px, -side, imp)
+        else:
+            px = self._fill_price(px, -side * self.adv)
         if self.tick and _isnan(px):
             return False
-        gross = self._money_move(self.qty, px)
-        pnl = gross - self._comm(self.qty, px)
+        left = self.qty + q
+        if self.capacity:
+            # an exit that leaves part of the position starts a rest (a full close, e.g. a reversal's, does not)
+            self.u, self.due = u, self.due or left != 0.0
+            out[21] = out[21] + self._impact_money(q, imp)
+        gross = self._money_move(-q, px)
+        pnl = gross - self._comm(q, px)
         self.cash = self.cash + pnl
         slot = 5 if self.exits == 0 else 15  # the first empty slot (design 0016, §3.1)
-        out[slot], out[slot + 1], out[slot + 2] = px, reason, pnl - self.entry_comm
+        # the entry commission is subtracted in the slot of the fill that brings the position to 0 (0021, §3.3)
+        out[slot], out[slot + 1], out[slot + 2] = px, reason, pnl - self.entry_comm if left == 0.0 else pnl
+        if self.capacity:
+            out[19 if slot == 5 else 20] = q
         self.exits += 1
-        self.qty, self.avg, self.entry_comm = 0.0, NAN, 0.0
+        if left == 0.0:
+            self.qty, self.avg, self.entry_comm = 0.0, NAN, 0.0
+        else:
+            self.qty = left
         self.stop = self.target = NAN
         self.pinned = False
         return True
 
     def step(self, args) -> list:
-        o, h, l, c, entry, exit_, stop_in, target_in, limit_in, on_close, be_in = args
+        o, h, l, c, entry, exit_, stop_in, target_in, limit_in, on_close, be_in = args[:11]
         out = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target,
                NAN, self.pend_limit, 0.0]
-        if self.n_out == TWO_EXIT_OUTPUTS:
+        if self.n_out >= TWO_EXIT_OUTPUTS:
             out += [NAN, 0.0, NAN]
+        if self.capacity:
+            out += [NAN, NAN, NAN, 0.0]  # entry_req, exit_qty, exit2_qty, impact
         self.exits = 0
         if _isnan(o) or _isnan(h) or _isnan(l) or _isnan(c):
             out[9] = 1.0 if self.pend_exit else 0.0
             return out
 
+        # design 0021: the two reference volumes (D1). A fill at the open reads the open reference, known at the
+        # decision close (or, with the backtest-only open_from="fill_bar", this bar's volume); a fill inside the
+        # bar or at its close reads this bar's volume. `u` counts the units filled on this bar, at any time.
+        w_open = w_bar = NAN
+        delist = False
+        resting = self.exiting
+        if self.capacity:
+            w_bar = args[12]
+            w_open = w_bar if self.open_from == 1.0 else args[11]
+            delist = not _isnan(args[13]) and args[13] != 0.0
+            self.u, self.due = 0.0, False
+
         # 1. the open, then intrabar
         if self.pend != 0.0 and _isnan(self.pend_limit):
             side = self.pend
-            if self.qty == 0.0 or self._close(o, REVERSE, out):
-                self._open(side, o, out)
+            closed = self.qty == 0.0 or self._close(o, REVERSE, out, w_open)
+            if closed and self.qty == 0.0:
+                self._open(side, o, out, w_open)
             else:
+                if closed and self.capacity:  # the close leg filled in part: the new entry is cancelled (D6)
+                    px, valid, _, r = self._request(side, o)
+                    if valid:
+                        out[18] = r
                 self.pend = 0.0
         elif self.pend != 0.0 and self.qty == 0.0:  # a resting limit entry
             side, lim = self.pend, self.pend_limit
             if side > 0.0:
-                raw = o if o <= lim else (lim if l <= lim else NAN)
+                raw, w = (o, w_open) if o <= lim else ((lim, w_bar) if l <= lim else (NAN, NAN))
             else:
-                raw = o if o >= lim else (lim if h >= lim else NAN)
+                raw, w = (o, w_open) if o >= lim else ((lim, w_bar) if h >= lim else (NAN, NAN))
             if not _isnan(raw):
-                self._open(side, raw, out)
+                self._open(side, raw, out, w)
         elif self.pend_exit and self.qty != 0.0:
-            self._close(o, EXIT, out)
+            self._close(o, REST if resting else EXIT, out, w_open)
         elif self.qty != 0.0:  # brackets: never on the bar the entry filled (the branches above)
             side = 1.0 if self.qty > 0.0 else -1.0
             fill, why = tv_exit_fill(side, o, h, l, self.stop, self.target, bool(self.tick))
             if fill is not None:
-                self._close(fill, why, out)
+                # a gap through the level fills at the open; a level crossed inside the bar, at the level
+                self._close(fill, why, out, w_open if fill == o else w_bar)
         self.pend_exit = False
 
         # 2. the close
         moc = not _isnan(on_close) and on_close != 0.0
         if moc and self.qty != 0.0:
-            self._close(c, CLOSE, out)
-        if self.qty != 0.0 and self.frozen == 0.0:
+            self._close(c, CLOSE, out, w_bar, forced=delist)  # a delisting close is forced (D7)
+
+        # 3. the rest (design 0021, D5): an exit due on this bar, or a rest that was pending, that left a
+        # position carries it to the next open, with the brackets off and no new entry until flat
+        if self.capacity:
+            if self.qty != 0.0 and (self.due or resting):
+                self.exiting = True
+                self.stop = self.target = NAN
+                self.pinned = False
+            elif self.qty == 0.0:
+                self.exiting = False
+        if self.exiting:
+            self.pend_exit = True
+        elif self.qty != 0.0 and self.frozen == 0.0:
             side = 1.0 if self.qty > 0.0 else -1.0
             s_on, t_on = self.stop_mode != 0.0, self.target_mode != 0.0
             any_nan = (s_on and _isnan(stop_in)) or (t_on and _isnan(target_in))
@@ -2307,13 +2488,13 @@ class Broker:
                         self.stop = stop
                     if t_on and not self.pinned:
                         self.target = target
-        if self.qty != 0.0 and self.be_mode != 0.0 and not self.pinned:
+        if self.qty != 0.0 and self.be_mode != 0.0 and not self.pinned and not self.exiting:
             side = 1.0 if self.qty > 0.0 else -1.0
             # reached by a fall for a long
             trigger = self._level(self.be_mode, be_in, side, self.avg, self._stop_up(side))
             if (l < trigger) if side > 0.0 else (h > trigger):  # False for a NaN trigger
                 self.target, self.pinned = self.avg, True
-        if not _isnan(entry) and entry != 0.0:
+        if not _isnan(entry) and entry != 0.0 and not self.exiting:  # an exit in progress finishes first (D5)
             side = 1.0 if entry > 0.0 else -1.0
             held = 0.0 if self.qty == 0.0 else (1.0 if self.qty > 0.0 else -1.0)
             if self.entry_type != 0.0:  # a limit rests even while in a position, and fills once flat
@@ -2336,17 +2517,22 @@ class Broker:
     _STATE = ("cash", "qty", "avg", "entry_comm", "pend", "pend_limit", "pend_stop", "pend_target", "stop", "target")
 
     def save(self, w) -> None:
-        """Snapshots (Rust's `Broker::save`): the position, cash, pending order and brackets, then the two flags."""
+        """Snapshots (Rust's `Broker::save`): the position, cash, pending order and brackets, then the two flags;
+        a capacity broker then writes `exiting` (design 0021, §5.2)."""
         for name in self._STATE:
             w.f64(getattr(self, name))
         w.bool(self.pend_exit)
         w.bool(self.pinned)
+        if self.capacity:
+            w.bool(self.exiting)
 
     def load(self, r) -> None:
         for name in self._STATE:
             setattr(self, name, r.f64())
         self.pend_exit = r.bool()
         self.pinned = r.bool()
+        if self.capacity:
+            self.exiting = r.bool()
 
 
 # --- the portfolio broker (design 0015) ----------------------------------------

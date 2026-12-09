@@ -363,7 +363,14 @@ which needs a fill rule for the bracket and the limit in one bar (design 0016,
 `when_in_position="reverse"` works with `exit_on_close=` and with sleeves (a
 delisting is a market-on-close exit): a bar can then reverse at the open and
 close the new position at the close, and the second exit is reported in
-`exit2_price`, `exit2_reason` and `exit2_pnl` (design 0016).""",
+`exit2_price`, `exit2_reason` and `exit2_pnl` (design 0016).
+
+`capacity=Capacity(...)` (design 0021) caps each bar's fills by its traded
+volume, so the strategy needs an input named `volume` of type `Volume`, in the
+instrument's units (shares, coins or contracts); convert a notional (quote)
+volume in the data first (`quote_volume / close`). `Orders(open_volume=...)`,
+the volume that caps fills at the next open, is a `Volume` series and needs
+`capacity=`.""",
 }
 
 
@@ -523,6 +530,41 @@ bar. `return_pct` is still the true final equity. A real broker would have
 liquidated the position earlier, at a loss Weir doesn't model. Size entries
 from equity, or add a stop, if the account should not be able to go below
 zero."""
+
+
+EXPLANATIONS["W0912"] = """Runtime warning: an order was due on a bar with no usable volume.
+
+With `capacity=` (design 0021), each bar's fills are capped by a reference
+volume: a volume known at the decision close for fills at the open
+(`Orders(open_volume=)`, by default the decision bar's `volume`), the bar's own
+`volume` for fills inside it or at its close. A reference that is NaN, zero or
+negative gives a budget of 0, even with `max_participation=None`: no traded
+volume means no fill (D3). An entry due there is cancelled; an exit's whole
+position carries to the next open (reason `rest`). `res.capacity["starved"]`
+counts the bars; the warning comes once per backtest. Check the `volume`
+column (pre-market bars often have 0), or pass `+inf` on bars that should fill
+without a cap."""
+
+
+EXPLANATIONS["W0913"] = """Runtime warning: a forced fill went past the participation cap.
+
+With `capacity=` (design 0021, D7), a sleeve's delisting close is never capped
+and never carried: the instrument has no more bars. It fills in full at the
+close and pays impact at its real participation, which can exceed 1 (with no
+usable volume, at a participation of 1: `impact = k * price`).
+`res.capacity["over_cap"]` counts these fills; the warning comes once per
+backtest. A user's own `exit_on_close=` is not forced: it is capped like any
+exit."""
+
+
+EXPLANATIONS["W0916"] = """Runtime warning: fills at the open capped by the fill bar's own volume.
+
+`Capacity(open_from="fill_bar")` caps a fill at the open by the volume of the
+bar it fills on, which trades after the open. On a gapper that volume
+correlates with the bar's move, so this is a lookahead inside the bar (design
+0021, D1). It exists to measure how much that lookahead flatters a strategy
+against the default, `open_from="decision"`, which reads a volume known at the
+decision close. Every backtest with it warns, and `live()` refuses it."""
 
 
 class WeirWarning(UserWarning):
