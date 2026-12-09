@@ -2313,6 +2313,13 @@ class Broker:
         p, denom = self.tick
         return (weight * (int(imp) * p)) / denom
 
+    def _w(self, W, forced=False):
+        """The extra arguments of ``_open`` / ``_close`` for a capacity broker (the reference volume, forced);
+        none otherwise, so a broker without capacity calls them exactly as before design 0021."""
+        if not self.capacity:
+            return ()
+        return (W, True) if forced else (W,)
+
     def _request(self, side, raw):
         """The entry's price before impact (``raw ± adv``), whether it is
         valid, the stop a ``risk()`` size reads, and the requested quantity
@@ -2432,9 +2439,9 @@ class Broker:
         # 1. the open, then intrabar
         if self.pend != 0.0 and _isnan(self.pend_limit):
             side = self.pend
-            closed = self.qty == 0.0 or self._close(o, REVERSE, out, w_open)
+            closed = self.qty == 0.0 or self._close(o, REVERSE, out, *self._w(w_open))
             if closed and self.qty == 0.0:
-                self._open(side, o, out, w_open)
+                self._open(side, o, out, *self._w(w_open))
             else:
                 if closed and self.capacity:  # the close leg filled in part: the new entry is cancelled (D6)
                     px, valid, _, r = self._request(side, o)
@@ -2448,21 +2455,21 @@ class Broker:
             else:
                 raw, w = (o, w_open) if o >= lim else ((lim, w_bar) if h >= lim else (NAN, NAN))
             if not _isnan(raw):
-                self._open(side, raw, out, w)
+                self._open(side, raw, out, *self._w(w))
         elif self.pend_exit and self.qty != 0.0:
-            self._close(o, REST if resting else EXIT, out, w_open)
+            self._close(o, REST if resting else EXIT, out, *self._w(w_open))
         elif self.qty != 0.0:  # brackets: never on the bar the entry filled (the branches above)
             side = 1.0 if self.qty > 0.0 else -1.0
             fill, why = tv_exit_fill(side, o, h, l, self.stop, self.target, bool(self.tick))
             if fill is not None:
                 # a gap through the level fills at the open; a level crossed inside the bar, at the level
-                self._close(fill, why, out, w_open if fill == o else w_bar)
+                self._close(fill, why, out, *self._w(w_open if fill == o else w_bar))
         self.pend_exit = False
 
         # 2. the close
         moc = not _isnan(on_close) and on_close != 0.0
         if moc and self.qty != 0.0:
-            self._close(c, CLOSE, out, w_bar, forced=delist)  # a delisting close is forced (D7)
+            self._close(c, CLOSE, out, *self._w(w_bar, delist))  # a delisting close is forced (D7)
 
         # 3. the rest (design 0021, D5): an exit due on this bar, or a rest that was pending, that left a
         # position carries it to the next open, with the brackets off and no new entry until flat

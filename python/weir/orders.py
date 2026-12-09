@@ -1051,7 +1051,8 @@ class Result:
         self.bars = bars
         self.strategy = strategy
         self.capital = strategy.sleeve if capital is None else capital
-        self.trades, self.open_trade = trades_from_bars(bars, capacity=strategy.capacity is not None)
+        self.trades, self.open_trade = (trades_from_bars(bars, capacity=True) if strategy.capacity is not None
+                                        else trades_from_bars(bars))
 
     @property
     def equity(self):
