@@ -1,12 +1,12 @@
 # Design: importing Pine Script strategies (`weir import-pine`) (LUC-96)
 
-Status: **proposed** (LUC-96, 8 December 2026). Docs only: nothing is built until the owner approves or changes D1–D19. A throwaway prototype (§10, not committed) parsed, classified and translated Pine reconstructions of the case study's five scripts, and compared the Weir source it wrote with the hand ports. Two things could not be done from this session and are marked where they matter: `tradingview.com` was not reachable, so the published scripts' own text was not read (§10.1) and TradingView's terms were checked only through search-result excerpts (§7).
+Status: **proposed** (LUC-96, 8 December 2026). Docs only: nothing is built until the owner approves or changes D1–D19. A throwaway prototype (§10, not committed) parsed, classified and translated Pine reconstructions of the case study's five scripts, and compared the Weir source it wrote with the hand ports. Revised on 9 December 2026 after review: calls with history in conditional code are refused (§3.2.1), a translated `scan` never skips a bar (§4.3, §4.4), `ta.valuewhen` is a latch, the exit kind is inferred from prices (§6.2), and a corpus of real scripts is held outside the repository (§9.5). Two things could not be done from this session and are marked where they matter: `tradingview.com` was not reachable, so the published scripts' own text was not read (§10.1) and TradingView's terms were checked only through search-result excerpts (§7).
 
 ## 1. Problem
 
 TradingView has the largest audience of people who write trading strategies, and their strategies are Pine scripts. Weir already follows TradingView's broker emulator ([0014](0014-order-layer.md), [0016](0016-two-exits-per-bar.md)), and [the case study](../../case-studies/tradingview-strategies/) ported five of the most-boosted scripts by hand and re-tested them with real costs, confidence intervals, a random-entry control and the overfitting statistics of [0017](0017-parameter-sweeps.md). None showed a reliable edge.
 
-Each hand port took a careful reading of the Pine source, and the study's first caveat is still open: *"the ports are faithful readings of the published Pine source, but they have not been verified trade by trade against TradingView."* A port is also where the errors listed in [0019](0019-indicators.md) §1 came from (approved; on main once its PR merges): an RSI seeded differently, a true range that starts one bar late.
+Each hand port took a careful reading of the Pine source, and the study's first caveat is still open: *"the ports are faithful readings of the published Pine source, but they have not been verified trade by trade against TradingView."* A port is also where the errors listed in [0019](0019-indicators.md) §1 came from (approved; its operators are being built, `weir.ta` is not yet): an RSI seeded differently, a true range that starts one bar late.
 
 **Goal:** `weir import-pine script.pine` does the port. The user pastes a Pine strategy and gets a Weir strategy as source they can read, with every Weir check applied to it (no lookahead, units, backtest == live). They can then check the translation against TradingView's own list of trades, and run the honest test on it. What the importer can't translate faithfully it refuses, naming the line and the reason. It never guesses.
 
@@ -37,7 +37,7 @@ So `scan`, the bracket forms and `timeframe` are enough for the language; the op
 - **`scan`** (issue #13): fixed state, a step that sees the previous state and current values; on a tick where a state-free value it reads is NaN, it outputs NaN and keeps its state.
 - **Comparisons with NaN are NaN** in Weir, not false, so `where` stays undefined during warm-up.
 - **`timeframe`** ([0018](0018-timeframes.md)): completed higher bars only, visible on the base row whose end reaches the bucket's end; `so_far` is a separate, named operator.
-- **`weir.ta`** (0019, approved, not built): TradingView's `ta.*` conventions by default, each definition frozen.
+- **`weir.ta`** ([0019](0019-indicators.md), approved; phase 1 of its rolling operators is on main, the library itself is not built yet): TradingView's `ta.*` conventions by default, each definition frozen.
 - **A parameter is an argument of a factory function** (0017 D1), which is what makes a strategy sweepable.
 - **Diagnostics** are rustc-style, with a stable code, a caret under the source and `help` lines (`diagnostics.py`), and `weir explain <code>` prints the long form.
 
@@ -50,9 +50,9 @@ The recommended option is first.
 | D1 | What the importer is | **A source-to-source translator, run once, offline:** `weir import-pine script.pine` reads Pine and writes a Python file that defines a Weir `@strategy`. After that the Pine file is not needed and the importer is not on any execution path: the output is ordinary Weir, compiled, checked and run like a hand-written strategy. Nothing changes in the engines, the IR or the FFI. | (a) **A Pine interpreter** that runs scripts bar by bar: a second execution engine with none of Weir's guarantees, and the lookahead and unit checks would never see the strategy. (b) **Pine → IR directly:** the user gets a program they can't read, fix or sweep (D12). |
 | D2 | Pine versions | **v5 and v6.** A script with `//@version=4` or lower, or with no version line, is refused (**P0001**), and the message says to convert it in TradingView's Pine Editor first (from memory, the editor's "Convert code" command; the wording is confirmed in phase 1). Where v5 and v6 differ in meaning, the importer follows the script's declared version (§3.1). | (a) **v4 too:** UT Bot's published script is v4, so one of the five is refused as published. But v4 → v5 is about a hundred renames (`study` → `indicator`, `security` → `request.security`, `iff`, `ta.`/`math.` namespaces) that TradingView's own converter performs, and a second rename table would have to track it. Add it in phase 6 if refusals show demand. (b) **v3 and lower:** different defaults (v1 and v2 `security` looked ahead by default), no `var`. |
 | D3 | Script kinds | **Strategies (`strategy(...)`) first.** An **indicator** is refused in phases 1–5 (**P0003**) and becomes a `@signal` in phase 6 (its outputs are the series it passes to `alertcondition` and `plot`). Libraries are refused. | Indicators from the start: the expression rules are the same, but an indicator has no trades to validate against (D13), and the goal is the strategy audience. |
-| D4 | The covered language | **Series arithmetic, comparisons, `?:`, `and`/`or`/`not`, history references with a constant offset, `nz`/`na`/`fixnan`, `if`/`else` on series or constants, `for` loops with bounds known at import, `var`, `:=` and compound assignment, `input.*`, user functions without state (inlined), tuples from built-ins.** §3 lists every construct and its Weir form. | A smaller subset without `if` blocks and loops: neither Momentum Sequence nor any `var` logic would translate. |
+| D4 | The covered language | **Calls with history only where Pine runs them on every bar (§3.2.1, P0110); otherwise:** **series arithmetic, comparisons, `?:`, `and`/`or`/`not`, history references with a constant offset, `nz`/`na`/`fixnan`, `if`/`else` on series or constants, `for` loops with bounds known at import, `var`, `:=` and compound assignment, `input.*`, user functions without state (inlined), tuples from built-ins.** §3 lists every construct and its Weir form. | A smaller subset without `if` blocks and loops: neither Momentum Sequence nor any `var` logic would translate. |
 | D5 | Mutable state | **Every `var` variable, and every variable assigned from its own history, becomes state of a `scan`.** The statements that write the state, and those between them that read it, become the step, in script order, in static single assignment form; an `if` becomes a `where`. Variables with unrelated state get separate `scan`s. One general rule, no pattern library (§4.4). | Recognise idioms and emit the short form (`ffill(where(cond, x, NAN))` for a latch): shorter output for the common cases, but two translations of the same Pine, and the general rule is still needed for the rest. A later peephole pass can shorten the output without changing a bit. |
-| D6 | Pine's `na` | **Follow Pine where it differs from Weir's NaN, explicitly in the output:** a condition that Pine reads as false when its operands are `na` is wrapped in `known(cond)` (`fillna(cond, False)`), at the root of each `if` and `?:` condition and at every comparison under an `or` or a `not` (§4.3). The one place the importer can't follow Pine, a state update fed by `na` during warm-up, is reported (**P0901**) with the number of bars it affects. | (a) **Leave Weir's NaN rule:** `not (a > b)` is true in Pine and NaN in Weir while `a` warms up, so a `barssince(not x)` or a latch can start differently. (b) **Wrap every comparison:** correct, and much noisier output. |
+| D6 | Pine's `na` | **Follow Pine where it differs from Weir's NaN, explicitly in the output:** a condition that Pine reads as false when its operands are `na` is wrapped in `known(cond)` (`fillna(cond, False)`), at the root of each `if` and `?:` condition and at every comparison under an `or` or a `not` (§4.3). **A translated `scan` never skips a bar:** every value its step reads from outside is made NaN-free before it enters (Bools through `known`, numbers through a held value and a mask, §4.4), because Weir's `scan` otherwise freezes *all* of its state on any bar where *any* outside value is NaN. The one place the importer still can't follow Pine, a variable that Pine sets to `na` and then reads back without `nz`, is reported (**P0901**) by variable and bar count. | (a) **Leave Weir's NaN rule:** `not (a > b)` is true in Pine and NaN in Weir while `a` warms up, so a `barssince(not x)` or a latch can start differently. (b) **Wrap every comparison:** correct, and much noisier output. |
 | D7 | `ta.*`, `math.*` | **A table from Pine's built-ins to `weir.ta` (0019) with its `"tradingview"` convention, and to Weir's operators** (§3.3). Pine's implicit series are written out (`ta.atr(14)` → `ta.atr(high, low, close, 14)`). A built-in with no entry is refused (**P0104**) by name. This design depends on 0019's phases 3–4; until then the table holds only the functions that are plain Weir operators. | The importer carrying its own indicator definitions: a second copy of what 0019 freezes and tests against TradingView. |
 | D8 | Orders | **`strategy.entry`, `strategy.exit` and `strategy.close` / `close_all`, mapped onto `Orders`** (§4.6): entries to `entry` (+ `entry_type=limit(...)`), `strategy.exit(stop=, limit=)` to `stop`/`target`, `strategy.close` to `exit`, `close_all(immediately=true)` to `exit_on_close`. `when_in_position` is inferred. Sizing, costs and capital come from the `strategy(...)` call, with TradingView's defaults written out when the script sets none. **Refused:** pyramiding, partial exits (`qty`, `qty_percent`), trailing stops (`trail_*`), stop entries, `strategy.order`, exits in ticks (`profit=`, `loss=`), `strategy.cancel`, `strategy.risk.*`, per-order `qty=` series, `process_orders_on_close`. | Map more of them approximately (a trailing stop as a `scan` level): TradingView's trailing stop activates intrabar, so the trades would differ, and D13 would fail for a reason the user can't fix. Each is an order-layer feature first (§12). |
 | D9 | Reads of the position | **A short list of recognised forms, everything else refused (P0301).** Recognised: a flat guard on an entry (`strategy.position_size == 0` → `when_in_position="ignore"`); an in-position guard on an exit (dropped: exits only act in a position); the side (`strategy.position_size > 0 ? 1 : -1`); exit levels of the form `strategy.position_avg_price * (1 ± side * r)` → `from_entry(±r)`; `not na(level)` guards on those levels (Weir already keeps the old levels on NaN). A variable *computed from* the position (a fill detector, a bars-in-trade counter, a break-even flag) is refused, with everything that depends on it. | (a) **Full feedback first** (rules as a `scan` over broker state, the alternative 0014 D1 deferred): the general answer, and it would translate TASC. It is a change to the core of the order layer and its tests, not an importer feature. (b) **A larger idiom catalogue now** (break-even, time stops, scale-outs): each idiom needs its TradingView behaviour pinned by fixtures; add them one at a time as refusals show which matter (phase 6). |
@@ -72,7 +72,7 @@ The recommended option is first.
 ### 3.1 Versions and script kinds
 
 - **`//@version=5` and `//@version=6`**, `strategy(...)` scripts (D2, D3).
-- **Where v6 changed meaning**, the importer follows the declared version. From memory of the v6 migration guide, to be confirmed in phase 1 against the guide itself (it was not reachable from here): booleans can't be `na` and comparisons with `na` are false (v5 had a third state, read as false by `if`); `and`/`or` evaluate lazily (no difference for the side-effect-free expressions covered); a constant integer division is fractional in v6 and truncates in v5; `when=` is gone from order calls; defaults for margin differ. D6's rule gives the same translation for both versions wherever a condition is only *used* as a condition.
+- **Where v6 changed meaning**, the importer follows the declared version. From memory of the v6 migration guide, to be confirmed in phase 1 against the guide itself (it was not reachable from here): booleans can't be `na` and comparisons with `na` are false (v5 had a third state, read as false by `if`); `and`/`or` evaluate lazily, which changes results when the right-hand side holds a built-in with history (§3.2.1); a constant integer division is fractional in v6 and truncates in v5; `when=` is gone from order calls; defaults for margin differ. D6's rule gives the same translation for both versions wherever a condition is only *used* as a condition.
 - A **library**, an `import`, or a script with no declaration is refused (P0003, P0107).
 
 ### 3.2 Language
@@ -83,8 +83,8 @@ The recommended option is first.
 | `hl2`, `hlc3`, `ohlc4`, `hlcc4` | a line at the top: `hl2 = (high + low) / 2.0` | |
 | `+ - * /`, unary `-` | the same | `%` is refused (P0109): Weir has no modulo |
 | `== != < > <= >=` | the same, parenthesised under `&` and `\|` | NaN rule: §4.3 |
-| `and`, `or`, `not` | `&`, `\|`, `~` | Python's own on import-time constants |
-| `c ? a : b` | `where(known(c), a, b)` | a constant `c` is folded |
+| `and`, `or`, `not` | `&`, `\|`, `~` | Python's own on import-time constants. In v6 the right-hand side may not hold a call with history (§3.2.1) |
+| `c ? a : b` | `where(known(c), a, b)` | a constant `c` is folded. A branch may not hold a call with history (§3.2.1) |
 | `x[n]`, *n* constant | `lag(x, n)` | `x[0]` is `x`; a loop variable or input as *n* gives `hist(x, n)` |
 | `x[n]`, *n* a series | refused (P0102) | needs a variable-length buffer |
 | `nz(x)`, `nz(x, y)`, `na(x)`, `fixnan(x)` | `fillna(x, 0.0)`, `fillna(x, y)`, `isnan(x)`, `ffill(x)` | |
@@ -94,12 +94,30 @@ The recommended option is first.
 | `if` / `else if` / `else` | `where` per assignment and per order (series condition); a Python `if` (constant condition) | `if` used as an expression is covered the same way |
 | `for i = a to b` | a Python `for` over `range(a, b + 1)` | bounds from literals and inputs; no state written inside (else P0103) |
 | `while`, `for … in`, `switch` | refused (P0103) in v1; `switch` on series is a chain of `where` in phase 6 | |
-| `f(x, y) => expr` or a block | inlined at each call | a function that writes state, recurses or calls `strategy.*` is refused (P0106) |
+| `f(x, y) => expr` or a block | inlined at each call | a function that writes state, recurses or calls `strategy.*` is refused (P0106). One that holds a call with history is itself a call with history (§3.2.1) |
 | `[a, b, c] = ta.macd(...)` | tuple unpacking of 0019's `NamedTuple`s | from built-ins only |
 | `input.int/float/bool(...)`, `input(...)` | a keyword argument of `make()` with the default | `input.source` takes its default series; `input.string`, `input.timeframe`, `input.session` are fixed at import (§4.5) |
 | arrays, matrices, maps, user-defined types, methods, objects | refused (P0101) | |
 | strings | allowed in display code and as order ids; refused where they reach an order condition (P0105) | |
 | `plot*`, `bgcolor`, `barcolor`, `fill`, `hline`, `alert*`, `label.*`, `line.*`, `box.*`, `table.*`, `color.*`, `log.*`, and variables that only feed them | dropped, counted in the coverage line | |
+
+### 3.2.1 Calls with history must run on every bar
+
+Pine runs a built-in only on the bars where the code around it runs. `ta.ema`, `ta.sma`, `ta.crossover`, `ta.barssince` and every other built-in that keeps history then see only those bars: an SMA called inside an `if` averages the last 20 bars *on which the branch ran*. Pine's own compiler warns about this. A Weir operator steps on every bar, so `where(c, ta.sma(close, 20), x)` would compute a different average, and the trades would differ with nothing to say so.
+
+**The rule: a call with history that Pine would run only on some bars is refused (P0110).** "A call with history" is any `ta.*` function that reads earlier bars or keeps a running value (nearly all of them; the table of §3.3 marks each), the history operator on an expression computed in place (`(a + b)[1]`), and a user function whose body holds either. "Only on some bars" is:
+
+- the body of an `if` or `else` whose condition is a series (a constant condition is folded first, §4.1);
+- either branch of a `?:` whose condition is a series;
+- in v6, the right-hand side of `and` or `or` (v5 evaluates both sides, so it is allowed there);
+- a `for` loop body whose trip count is not an import-time constant (already P0103);
+- a user function called from any of those places.
+
+`cond and ta.crossover(close, ta.sma(close, 20))` in a v6 script is therefore P0110, with the help line "move the call to its own line above (`x = ta.crossover(...)`), as Pine's compiler also recommends; that changes what the script computes on TradingView too". The importer does not hoist the call itself: the hoisted script is a different strategy from the one TradingView ran, and D13's comparison would fail for a reason the user couldn't see.
+
+History of a *variable* (`x[1]` where `x` is assigned on every bar) is not affected: the variable's series has every bar whatever runs around the reference.
+
+None of the prototype's five reconstructions holds such a call, and its classifier did not check for one. Real scripts do (`a and ta.crossover(...)` is common), so this refusal will lower the coverage phase 1 measures on them.
 
 ### 3.3 Built-ins
 
@@ -110,7 +128,8 @@ The recommended option is first.
 | `ta.wpr`, `ta.dev` | `ta.willr`, `rolling_meandev` (0019's names) |
 | `ta.highest`, `ta.lowest`, `ta.change`, `ta.cum`, `ta.barssince` | `rolling_max`, `rolling_min`, `diff`, `cumsum`, `bars_since` |
 | `ta.crossover(a, b)`, `ta.crossunder`, `ta.cross` | `ta.crossover` … if 0019's library has them, else written out: `(a > b) & (lag(a, 1) <= lag(b, 1))` |
-| `ta.valuewhen(c, x, 0)`, `ta.rising`/`falling` | `ffill(where(known(c), x, NAN))`; compositions of `rolling_min`/`max` of `diff` |
+| `ta.valuewhen(c, x, 0)` | a one-slot `scan` latch that stores `x` as it is on bars where `c` holds, `na` included (§4.4's rule for a numeric input that can be NaN), so a bar where `c` holds and `x` is `na` gives NaN, as Pine does. Not `ffill(where(c, x, NAN))`, which would return an older value there. An occurrence other than 0 is refused (P0104) |
+| `ta.rising`/`falling` | compositions of `rolling_min`/`max` of `diff` |
 | `ta.pivothigh`/`pivotlow`, `ta.highestbars`/`lowestbars`, `ta.vwap` (anchored), anything else | refused (P0104) until `weir.ta` has it |
 | `math.max`, `min`, `abs`, `log`, `exp`, `sqrt`, `sign`, `pow`, `round`, `floor`, `ceil` | `maximum`, `minimum`, `abs`, `log`, `exp`, `sqrt`, `sign`; the rest refused (P0109) unless Weir has the operator when this is built |
 | `dayofweek`, `hour`, `minute`, `dayofmonth`, `month`, `year` | `weekday(t, tz)` (Pine counts Sunday = 1; the constants are remapped), `hour(t, tz)`, … with `--tz` |
@@ -148,6 +167,7 @@ The recommended option is first.
 | P0103 | `while`, loops over series bounds, loops that write state | can't be unrolled at import |
 | P0104 | a built-in with no entry in the table | named, with the nearest `weir.ta` function if any |
 | P0105–P0109 | strings in conditions; stateful or recursive user functions; imports; a unit error Pine allows (§4.9); an operator Weir lacks | |
+| P0110 | a call with history that Pine runs only on some bars: inside a series `if`, a `?:` branch, or the right-hand side of a v6 `and`/`or` (§3.2.1) | Weir's operators step on every bar; the translation would compute a different value silently |
 | P0201–P0206 | lookahead in the backtest, and synthetic charts (D11 a, §4.8) | each names its W01xx |
 | P0301 | a variable computed from the position | D9 |
 | P0302 | pyramiding, `close_entries_rule` | one position per strategy (0014 D4) |
@@ -194,15 +214,23 @@ Pine and Weir agree on arithmetic (`na` propagates) and on `nz`. They differ on 
 
 Under `and` alone the root wrap is enough (a NaN operand makes the conjunction NaN, which the root reads as false, as Pine does). A Bool that can't be NaN (a `scan` state initialised to `True`/`False`, a value already wrapped) is not wrapped again.
 
-**What can't be followed: state fed by `na`.** Pine executes `x := close - atr` during the ATR's warm-up and stores `na`. A `scan` whose step reads a NaN state-free value outputs NaN and *keeps* its state. The two agree whenever the script guards the update (`nz(x[1])`, a condition that is false during warm-up), which is the usual case and is what UT Bot does. Otherwise the state can differ until the indicators are defined. The importer can compute which `scan`s capture a value with a warm-up and for how many bars, and reports it (**P0901**: "state `trail` may differ from TradingView's over the first 14 bars"). §6's comparison shows whether it did.
+**A `scan` must never skip.** Weir's `scan` outputs NaN and keeps *all* of its state on a bar where *any* value its step reads from outside is NaN. Pine has no such rule: each statement runs, and only the statements that touch the `na` value are affected. Left alone, the skip is much wider than the `na`: a step that reads one slow indicator would ignore every other update for that indicator's whole warm-up. A latch armed during those bars would never be armed, and the first trades after warm-up would differ. Checked on main: a step that sets a latch from one Bool and reads a second Bool that is NaN for three bars loses a latch set on bar 1; with the second Bool wrapped in `known`, it keeps it.
 
-In the prototype the `known` wraps changed no bit on the four translated strategies against the hand ports, which don't have them: the rule matters only during warm-up, and none of those ports' first trades depend on it. Whether TradingView behaves exactly as the table says on the first bars is settled in phase 3 against exported trades.
+So the importer makes every outside value NaN-free before the step reads it (§4.4):
+
+- **A Bool** is wrapped in `known` outside the step, whatever is above it inside. This is in addition to the rule above, which is about what the condition means; this one is about the `scan` not skipping.
+- **A number that can be NaN** (anything with a warm-up, any input column) enters as two values computed outside: `v0 = fillna(v, 0.0)` and `v_ok = ~isnan(v)`. A comparison on it inside the step is false where `v_ok` is false, as in Pine.
+- **A state variable assigned from such a number** (`x := close - atr`): Pine stores `na`. The translated step keeps the old value on those bars (`x = where(v_ok, close - v0, x)`), and every read of `x` *after* the step is masked (`where(v_ok, x, NAN)`), so what the rest of the script sees is NaN on those bars, as in Pine. Checked on main: the other slots of the same `scan` keep stepping.
+
+**What still can't be followed.** Inside the step, the next bar's `x[1]` reads the held value where Pine reads `na`. The two agree when the script writes `nz(x[1], d)` with `d` equal to the value held (UT Bot: both are 0 during warm-up), or doesn't read `x[1]` on those bars. Otherwise they can differ, for that variable and what is computed from it, on the bars where the number was NaN and until the variable is next assigned. The importer knows which variables these are and for how many bars, and reports each (**P0901**: "`trail` is set from `atr` while it is undefined (bars 0–13); TradingView stores na there and Weir keeps the previous value"). It is a warning, not a refusal, because the common guarded forms are exact; phase 2's differential test (§9.2) asserts that any difference is confined to the variables and bars P0901 names.
+
+**The prototype did not do this.** Its `known` wraps followed only the first rule, and its `scan`s captured raw values, so they skip on NaN as the hand ports' do. That is why it matched the hand ports bit for bit, and why the wraps changed nothing there. It says nothing about whether either matches TradingView on the first bars: phase 3's exports settle that.
 
 ### 4.4 State: `var` and self-reference become `scan`
 
 **Which variables are state.** A variable declared with `var`, or assigned from its own history (`x := … x[1] …`).
 
-**Which statements are the step.** Every statement that writes a state variable, and every statement between the first and the last such write that reads state (directly or through another such statement). Statements that read no state stay outside and are captured by the step, as `scan` requires.
+**Which statements are the step.** Every statement that writes a state variable, and every statement between the first and the last such write that reads state (directly or through another such statement). Statements that read no state stay outside and are captured by the step, as `scan` requires, **after being made NaN-free** (§4.3): a Bool through `known`, a number that can be NaN as a filled value and its mask. A state-free sub-expression of a statement inside the step (`ta.crossover(fast, slow)` in `goLong = ta.crossover(fast, slow) and armed`) is lifted to its own line outside for the same reason; it runs on every bar in Pine too, since §3.2.1 has already refused the cases where it wouldn't.
 
 **The step function**, built in script order:
 
@@ -210,7 +238,8 @@ In the prototype the `known` wraps changed no bit on the four translated strateg
 - a `var` variable starts the bar as `name = name_prev`; a non-`var` one starts at its initial expression;
 - `name[1]` inside the step is `name_prev`. A longer history of a state variable (`name[3]`) is carried as two more state slots, and beyond a small bound it is refused (P0102);
 - an assignment under `if c` is `name = where(known(c), value, name)`; nested conditions are `&`-ed; an `else` is the negation;
-- a value computed inside the step and needed after it (a `goLong` that both updates the state and places the order) is returned as an extra slot, as the EWO hand port's `action` is.
+- a value computed inside the step and needed after it (a `goLong` that both updates the state and places the order) is returned as an extra slot, as the EWO hand port's `action` is;
+- no value the step reads from outside can be NaN, so the `scan` steps on every bar and its outputs are never NaN from a skip.
 
 **After the step**, `name` is the `scan`'s output and `name[k]` is `lag(name, k)`.
 
@@ -328,7 +357,7 @@ plot(slow, "Slow", color.orange)
 bgcolor(armed ? color.new(color.green, 90) : na)
 ```
 
-The prototype's output for it, with the header and imports as §5.3 designs them:
+The output for it. The body is the prototype's, with two changes made by hand to follow §4.3 and §4.4 as revised (the prototype read `ta.crossover(fast, slow)` raw inside the step): the two outside Bools are lifted and wrapped in `known`, so the `scan` steps on every bar. The header and imports are as §5.3 designs them:
 
 ```python
 # Imported by `weir import-pine` <version> from armed_crossover.pine (Pine v6, sha256 <of the input>).
@@ -349,17 +378,19 @@ def make(fastLen=20, slowLen=50, riskAtr=2.0):
         fast = ta.ema(close, fastLen)                                    # pine:9-11
         slow = ta.ema(close, slowLen)
         atr = ta.atr(high, low, close, 14)
+        oversold = known(ta.rsi(close, 14) < 30.0)                       # pine:14
+        crossed = known(ta.crossover(fast, slow))                        # pine:16
 
         def step(armed_prev, _goLong):                                   # pine:13-18
             armed = armed_prev
-            armed = where(known(ta.rsi(close, 14) < 30.0), True, armed)
-            goLong = ta.crossover(fast, slow) & armed
-            armed = where(known(goLong), False, armed)
+            armed = where(oversold, True, armed)
+            goLong = crossed & armed
+            armed = where(goLong, False, armed)
             return armed, goLong
 
         armed, goLong = scan((False, False), step, unit=(Bool, Bool))
 
-        entry = where(known(goLong), 1.0, 0.0)                           # pine:20-21
+        entry = where(goLong, 1.0, 0.0)                                  # pine:20-21
         return Orders(entry=entry, when_in_position="ignore",
                       stop=close - riskAtr * atr, target=close + 2.0 * riskAtr * atr, frozen=True,   # pine:22
                       exit=known(ta.crossunder(fast, slow)))             # pine:23-24
@@ -367,7 +398,7 @@ def make(fastLen=20, slowLen=50, riskAtr=2.0):
     return armed_crossover
 ```
 
-It compiled and ran (28 trades on one synthetic series; 33 with `make(fastLen=10, slowLen=30)`), with the prototype's stand-in for `weir.ta`.
+The prototype's own version compiled and ran with its stand-in for `weir.ta` (28 trades on one synthetic series; 33 with `make(fastLen=10, slowLen=30)`). The difference matters here: `armed := true` runs in Pine on any bar with a low RSI, including bars where the crossover is still undefined. With the raw read, the `scan` would skip those bars and lose the arming; `stop` and `target` are read by the broker, not by the step, so their warm-up doesn't matter. The stand-in's EMAs are defined from the first bar, so only bar 0 was affected in that run; under a convention with a longer warm-up it would be every bar until the slow EMA is defined.
 
 ## 5. API and output
 
@@ -442,12 +473,13 @@ Both files stay on the user's machine. The importer reads them and never uploads
 
 1. Run the translated strategy on the exported bars (`engine="auto"`; the two engines already agree bit for bit).
 2. Pair TradingView's rows (an entry row and an exit row per Trade #) with `Result.trades`, in order.
-3. For each pair compare: **side**; **entry bar** and **exit bar** (the bar containing TradingView's timestamp); **entry price** and **exit price**, to half of `--tick`; the **exit kind** (TradingView's signal text mapped to stop / target / market / close). These must match exactly.
+3. For each pair compare: **side**; **entry bar** and **exit bar** (the bar containing TradingView's timestamp); **entry price** and **exit price**, to half of `--tick`; These must match exactly. `--tick` is required whenever `--trades` is given (P0501).
+   - **The exit kind is inferred, not read.** TradingView's Signal column probably shows the exit order's id or comment (`"X"`, `"TP/SL"`), not whether the stop or the limit filled; phase 3 confirms this on real exports. So the validator derives the kind on both sides from the prices: an exit at Weir's stop level (or at the open beyond it) is a stop, at its target level a target, at the bar's open otherwise a market exit, at the close a market-on-close. Since the exit bar and price already must match, the kind adds no pass/fail of its own; it is reported, and it is what the mismatch classes below use. The Signal text is matched against the script's order ids only as a consistency check (the exit came from the `strategy.exit` call the translation thinks it did), and a disagreement there is a mismatch.
 4. Compare **quantity** and **P&L** to a relative tolerance (default 1e-6 after TradingView's printed rounding) and report them separately, because the known differences are there (§4.6: sizing at the signal bar, quantity steps).
 5. Verdict:
    - **matched**: every trade agrees on step 3, and step 4 is within tolerance;
    - **matched on timing and prices; sizes differ**: step 3 agrees, step 4 doesn't. The report states the largest difference and the likely rule;
-   - **matched after bar *k***: the only differences are before every indicator and state has warmed up (P0901's bars). Reported with *k*;
+   - **matched except where P0901 said**: allowed only when the import raised P0901, and only if every differing trade is entered or exited from a variable P0901 named, on the bars it named or before that variable's next assignment after them. The verdict lists those trades. A difference anywhere else, early or not, is a **mismatch**: there is no general "the first *k* bars don't count" verdict, because a state that starts wrong can stay wrong (a latch never armed) and its first visible effect may come long after warm-up;
    - **mismatch**: the first differing trade, both versions side by side, the bar's OHLC, and the likely class below.
 
 **Mismatch classes the validator can name:** the export doesn't start where TradingView's backtest did (its first trades have no bars); a row TradingView marks as a margin call (Weir has no margin until 0022); a bar that touches both levels (the bar magnifier or Deep Backtesting was on); a one-bar shift in every trade (the trades' time zone, or bars labelled by their close); an open trade at the end (compared on its entry only).
@@ -534,7 +566,9 @@ Outside the package: a subcommand in `__main__.py`, one line in `explain_error` 
 A direct, slow interpreter of the covered subset, for tests only: it runs the parsed script once per bar, top to bottom, with Pine's `na` rules, `var` persistence and history buffers, and records the order calls; 0014's naive replay matcher (written from TradingView's rules, independent of the broker) turns them into trades. It shares the parser with the translator and nothing else.
 
 - **Differential test:** for every corpus strategy and for random scripts from a generator (random expressions, `if` nests, state variables, loops, order calls in the two exit forms), on random OHLCV with gaps and NaN: the interpreter's trades equal the translated Weir strategy's trades, exactly, on both engines. This is what checks §4.3, §4.4 and §4.6 without TradingView.
-- **Where they must differ** (§4.3's state fed by `na`): the generator marks such scripts, and the test asserts the difference is confined to the bars P0901 names.
+- **Pine's per-call rule.** The interpreter gives every call site its own history and advances it only on the bars where that site runs, as Pine does (§3.2.1): a `ta.sma` inside an `if` averages the bars on which the branch ran. It does this for scripts the translator refuses too, so two things can be tested: the translator refuses (P0110) exactly the scripts in which some call with history skips a bar under the interpreter, checked on generated scripts that put such calls in every conditional position; and for those scripts the every-bar reading really does give different trades, which is the reason for the refusal.
+- **Where they may differ** (§4.3: a variable set from `na` and read back): the generator marks such scripts, and the test asserts that any difference is confined to the variables and bars P0901 names.
+- **No skipped bars:** on every translated script, no `scan` output is NaN on a bar where the interpreter's state is defined (warm-up included), with data that has NaN in every input column.
 
 ### 9.3 Against the hand ports
 
@@ -545,13 +579,24 @@ The prototype's check, kept: Pine written from the case study's transcriptions, 
 - **Maintainer fixtures.** About a dozen of the corpus strategies are run on TradingView by a maintainer on a liquid symbol; the bars and trades are exported; `tests/test_pine_tradingview.py` runs §6 on them and requires **matched**. Strategies fill on the chart's real bars (0019's synthetic-series trick works for indicators, not for the broker), so the exports hold TradingView's data and are **not committed**: their hashes are, and the test skips when the files are absent.
 - **What these settle:** the first-bar behaviour of §4.3, the sizing rule of §4.6, the exit forms, both-touched bars, limit entries, `request.security` in its three forms on a 24/7 symbol and on an exchange session, and the export formats of §6.1.
 
-### 9.5 The guarantees
+### 9.5 A corpus of real scripts, held outside the repository
+
+Every script above is written for the tests, by people who know what the translator supports. The prototype's inputs were rebuilt from the hand ports, so its coverage and its bit-for-bit results show that the translator reproduces the porter's reading of those five, not that it handles what people publish.
+
+- **The corpus:** real, popular, open-source TradingView strategies, pasted by a maintainer into a directory outside the repository: the case study's five as published, then the most-boosted open-source strategies the maintainer can open, aiming for 50 by the end of phase 2 and 200 by phase 6. Chosen by rank, not by whether they translate.
+- **What is committed:** a manifest only. Per script: the sha256 of its text, its Pine version, and the expected result: refused or translated, the refusal codes with their line numbers, the coverage counts, and the sha256 of the output file when one is written. No title, author, URL or line of any script: nothing is redistributed, and the manifest alone can't reconstruct one.
+- **The test** (`tests/test_pine_real_corpus.py`) runs the importer on each file whose hash is in the manifest and compares; it skips files that are absent, so CI without the corpus passes and a maintainer with it sees every change.
+- **Re-run in every phase.** Each phase's PR states the corpus totals before and after: scripts fully translated, scripts refused by each code, median coverage. A change in any expected result is reviewed line by line: a script moving from refused to translated is the point of the phase; an output hash changing for a script that already translated is a regression unless it is a recorded fix (§8).
+- **What it steers.** The refusal counts by code decide what phase 6 builds (which position forms, which order features, whether v4), instead of guesses from five scripts.
+- **Validation where possible.** For corpus scripts that translate, the maintainer exports bars and trades from TradingView and adds §6's verdict to the manifest (again as hashes and a verdict, not data).
+
+### 9.6 The guarantees
 
 Every corpus strategy's output goes through the existing harnesses as a strategy: backtest == live bit for bit, Rust == Python, future noise and prefix equality, snapshots. Nothing new is needed; the test is that imported strategies are ordinary ones.
 
-### 9.6 Planted bugs
+### 9.7 Planted bugs
 
-Each caught, then reverted: an `else` branch not negated; a `var` variable reset each bar; `x[1]` of a state variable read as the current value; the `known` wrap left off under a `not`; a later entry not winning the bar; `"ignore"` and `"reverse"` swapped; `from_entry` with the wrong sign for shorts; `frozen` dropped; `day.last` used where the lagged form is required; `lookahead_on` without an offset accepted; a display variable's state kept in the `scan`; Sunday = 0 in `weekday`; a refused statement's dependent translated anyway.
+Each caught, then reverted: a `ta.sma` inside a series `if` translated as `where(c, ta.sma(...), x)` instead of refused (the differential test against the interpreter's per-call history, and the P0110 golden); the same on the right of a v6 `and`; a Bool read raw inside a step (the no-skipped-bars test: a latch set during another indicator's warm-up is lost); the mask left off a variable set from a NaN number; `ta.valuewhen` as `ffill(where(...))` (a bar where the condition holds and the value is `na`); an `else` branch not negated; a `var` variable reset each bar; `x[1]` of a state variable read as the current value; the `known` wrap left off under a `not`; a later entry not winning the bar; `"ignore"` and `"reverse"` swapped; `from_entry` with the wrong sign for shorts; `frozen` dropped; `day.last` used where the lagged form is required; `lookahead_on` without an offset accepted; a display variable's state kept in the `scan`; Sunday = 0 in `weekday`; a refused statement's dependent translated anyway.
 
 ## 10. The prototype (not committed)
 
@@ -594,7 +639,7 @@ The generated files were run against the hand ports on 20 synthetic series of 6,
 | Momentum Sequence vs `momentum_strategy()` | 20 of 20 | 20 of 20 | 564 |
 | ATR Trend, `--partial`, vs `atr_trend_strategy()`, both given `trend_targets()`' columns | 20 of 20 | 20 of 20 | 683 |
 
-This checks the translation rules against a human's reading of the same logic. It doesn't check either against TradingView: the hand ports were never verified there (the case study's first caveat), and the stand-in `ta` copies their conventions.
+This checks the translation rules against a human's reading of the same logic, on inputs written from that reading: the 100% rows and the bit-for-bit matches were close to guaranteed by construction, and say little about published scripts (§9.5 is the answer to that). It doesn't check either against TradingView: the hand ports were never verified there (the case study's first caveat), and the stand-in `ta` copies their conventions.
 
 ### 10.4 What building it showed
 
@@ -606,14 +651,15 @@ This checks the translation rules against a human's reading of the same logic. I
 - **The loop is better as a loop.** Momentum's `for` became a Python `for` over `range(0, n)`, and `make(n=7)` works.
 - **Position reads were the dividing line.** The four forms of D9 covered Momentum (flat guard) and ATR Trend (in-position guard, side, entry-relative levels, `not na` guards). TASC's fill detector is none of them.
 - **Facts the script doesn't hold.** Momentum's slippage is in ticks and its size in contracts: `--tick 0.25 --point-value 20`. ATR Trend's slippage needed `--tick` too.
-- **`na`.** The `known` wraps changed nothing on this data (§4.3).
+- **`na`.** The `known` wraps changed nothing on this data, and the prototype's `scan`s still skip on NaN like the hand ports' (§4.3), so this run doesn't test the revised rule.
+- **Not checked by the prototype:** calls with history in conditional code (§3.2.1). None of the reconstructions has one.
 - **Speed.** 1.7 ms to parse, classify and generate EWO.
 
 ## 11. Phases
 
 Each phase is a PR that leaves main green.
 
-1. **Parser, analysis, diagnostics, `--check`.** The lexer and parser, resolution, folding, slicing, every refusal of §3.5 with its rendering, the coverage line, the corpus's parse and refusal goldens, the fuzz target. No output yet. **First task: coverage on the five published scripts, pasted in by the owner**, and on any others the owner wants measured; D2 (v4) and D9 (the position forms) are revisited with those numbers.
+1. **Parser, analysis, diagnostics, `--check`.** The real-script corpus and its manifest (§9.5) start here. The lexer and parser, resolution, folding, slicing, every refusal of §3.5 with its rendering, the coverage line, the corpus's parse and refusal goldens, the fuzz target. No output yet. **First task: coverage on the five published scripts, pasted in by the owner**, and on any others the owner wants measured; D2 (v4) and D9 (the position forms) are revisited with those numbers.
 2. **Translation on one timeframe.** §4.2–§4.6 and §4.9, the output file, the compile-before-write step, `--partial`, `weir.pine`'s helpers, the reference interpreter and the differential tests, the hand-port check, the guarantee harnesses, the planted bugs. Needs 0019's phase 3 for the `ta` table; without it, only the functions that are plain Weir operators.
 3. **Validation.** `--bars` and `--trades`, the verdicts and the sidecar, the maintainer fixtures. Settles §4.3's first bars, §4.6's sizing rule and §6.1's formats against real exports; the answers go into this document.
 4. **Timeframes and calendars.** §4.7, `--bar`, `--calendar`, `session.*`, the three `request.security` forms against fixtures on a 24/7 symbol and an exchange session.
@@ -636,9 +682,9 @@ Each phase is a PR that leaves main green.
 
 1. **Pine v4** (D2): refuse and point to TradingView's converter (recommended), or accept v4 in phase 2? One of the five is v4 as published.
 2. **Indicators** (D3): phase 6 (recommended), or with phase 2? UT Bot is published as an indicator.
-3. **Position reads** (D9): the four recognised forms first (recommended), or wait for an order-layer design that lets rules read the position? The second is what TASC and most trade-management scripts need.
+3. **Scripts that look at their own position** (D9), for example "am I in a trade?" or "what was my entry price?": support the four common patterns first (recommended), or wait for a separate order-layer design that lets any Weir rule see its position? The second is what TASC and most trade-management scripts need, and it is a much larger change.
 4. **Realtime-only repainting** (D11 b): translate with a warning (recommended), or refuse?
 5. **`--partial`** (D18): offer it (recommended), or all-or-nothing only?
-6. **The terms** (§7.3): items 1–3 need the owner's reading, or a lawyer's, before phase 3 asks users to export from TradingView.
-7. **The five originals** for phase 1's re-measurement: the owner pastes them into a directory outside the repository.
-8. **Maintainer fixtures** (§9.4): they need a TradingView account whose plan can export chart data and the list of trades.
+6. **TradingView's terms** (§7.3). I could only read excerpts. **Recommended:** before phase 3 (the first phase that asks users to export anything from TradingView), the owner reads the Terms of Use page and the two support articles in a browser and confirms three things: nothing forbids a tool that reads script source a user pastes in; a user may use their own exported trades and chart data locally; and a translated file may be kept under the MPL next to MIT code. Phases 1 and 2 touch nothing of TradingView's and can start without this. A lawyer is worth it only if a hosted or paid version is ever planned.
+7. **The five published scripts.** **Recommended:** the owner opens each script's page, copies the source, and saves the five files in a folder outside the repository before phase 1 starts, so that phase 1 reports coverage on the real text and not on my reconstructions. They are the first entries of §9.5's corpus.
+8. **A TradingView account for the test exports** (§9.4, §9.5). **Recommended:** use the owner's existing account if its plan can export chart data and the list of trades; if not, one month of the cheapest plan that can, bought when phase 3 starts and not before. Which plans can export is one of the things I couldn't verify.
