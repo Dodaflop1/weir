@@ -1,6 +1,16 @@
 # Design: a docs site and a browser playground (LUC-98)
 
-Status: **proposed**. Nothing here is built. The measurements in §4 and §8 come from a throwaway prototype run on `main` at `c853f68` (Weir 0.5.0); the prototype is described in §8 and is not committed or published. Publishing a site is the owner's decision: §3.6 lists the hosts and what each needs from the owner.
+Status: **proposed**. Nothing here is built. The measurements in §4 and §8 come from a throwaway prototype run on `main` at `c853f68` (Weir 0.5.0); the prototype is described in §8 and is not committed or published. Publishing a site is the owner's decision: §3.6 lists the hosts and what each needs from the owner. Revised after review (9 December 2026): the owner's questions below, the skip list and the engine check in §3.4, versions scoped down (D13), and the running cost (§7.1).
+
+## Questions for the owner
+
+Five questions decide this design. Each has my recommendation and what it costs. The table in §2 is the detail behind them; you don't need to read it to answer.
+
+1. **Should Weir have a public documentation website at all?** Recommended: yes. Today a newcomer gets one 890-line page. The cost is a new thing to keep working: a build that can break, and about 20 new files. If no, phases 1 and 2 are still worth doing (the reference pages and the tested examples can be read in the repository), and nothing is published.
+2. **Where should it live?** Recommended: GitHub Pages, at `dodaflop1.github.io/weir/`. It costs nothing and needs one switch in the repository's settings, which only you can flip. The other choices need a new account (§3.6). A custom address such as `weir.dev` is optional and would be yours to buy.
+3. **A try-it-in-the-browser page now, or later?** Recommended: later, after the site has been up for a while. It is the part people will remember, and the prototype shows it works: a visitor waits 4 to 10 seconds once, then every run is instant. But it is also the most to maintain (§7.1): a browser test, and a 13 MB runtime that must be upgraded now and then. The site is useful without it, and nothing else waits for it.
+4. **Should the site keep the documentation of old releases?** Recommended: not yet. Show the latest release and the unreleased `main`, each clearly labelled. Old releases keep their docs in the repository at their tag. Keeping every release online means a second store of built pages to look after; it is worth it once people depend on old versions, perhaps at 1.0.
+5. **Is a much shorter README acceptable in principle?** Recommended: yes, about 170 lines: the pitch, the three charts, the guarantees, how to install, and links. Everything else moves to the site, unchanged at first. Nothing in the README changes until you have reviewed the new wording in its own pull request (phase 5). The five case-study paragraphs would leave the README and the PyPI page, and appear unchanged on the site (§3.2); say if you would rather they stayed.
 
 ## 1. Problem
 
@@ -22,7 +32,7 @@ The README's own code is also not tested: its 18 Python blocks are run by no tes
 
 ## 2. Decisions to approve
 
-The recommended option is first.
+The recommended option is first. D1–D9 and D13 follow from the five questions above. **D10, D11, D12 and D14 are engineering choices** recorded here so they can be challenged; they need no decision from the owner.
 
 | # | Question | Recommendation | Alternative, and why not |
 |---|---|---|---|
@@ -30,15 +40,15 @@ The recommended option is first.
 | D2 | Where the site is hosted | **The owner chooses (§3.6).** My recommendation is **GitHub Pages, deployed by a workflow**: the repository is public, it needs one setting and no new account, and everything the playground needs works there (measured, §4.4). The site is built in CI on every pull request from phase 1, whether or not it is ever published. | (a) **Cloudflare Pages:** custom response headers and no bandwidth cap, but a new account and an API token in the repository's secrets. The better choice if the playground becomes popular. (b) **Read the Docs:** versions and pull-request previews for free, but ads on the free tier and less control over the playground's files and headers. (c) **Not published:** the site is a CI artifact only. Costs nothing, helps nobody outside the repository. |
 | D3 | What moves out of the README, and when | **The README becomes the pitch (about 170 lines); the guides and reference move to the site. Not in this PR, and not before the owner approves the new README's wording.** Kept: the opening, "See it in 30 seconds" with its three charts, "Why I built this", "The problem", one mistake example, the guarantees table, a five-line install, a short example, links to the site and playground, the licence. Moved: §3.2's table. Until phase 5 the site's guide pages are `include`s of the README's own sections, so the text exists once and the README is untouched. | (a) **Copy the sections into pages now and trim the README later:** two copies of 760 lines that drift apart. (b) **Leave the README whole and add the site beside it:** the README is also the PyPI page, where its relative links don't work; a short README with absolute links is better there too. |
 | D4 | Reference pages | **Generated at build time from the code, and not committed, so they can't go stale** (§3.3). Diagnostics: one page per code from `diagnostics.EXPLANATIONS` (the text `weir explain` prints), plus a small example that triggers the code and its real rendered report. Operators: one entry per name in `weir.__all__`, with the signature from `inspect` and the docstring. Command line: from `build_parser()`. The build fails if a code has no example or an export is in no group. | (a) **Hand-written reference:** the README's API section is this today, and it lists a fraction of the 112 exports. (b) **Generated and committed, with a CI check that regenerating gives no diff:** works, but every operator PR then touches generated files, and other threads are building in `expr.py` and `diagnostics.py` now. |
-| D5 | Case studies and design docs on the site | **Included where they are.** Each case study's page is an `include` of its `README.md`; links from it to repository files (`study.py`, `results.txt`) are rewritten to GitHub URLs at the built commit. Nothing under `case-studies/` is edited. Design docs are listed under "Internals" the same way. | Move the case studies into `docs/`: breaks the shadow run's hashes for bull-flag, and the studies' scripts and results should stay beside their README. |
-| D6 | Doc examples in CI | **Every Python block on every page runs, on both engines, by the rule `tests/test_examples.py` already applies to the getting-started guide** (§3.4): a page's `python` blocks are joined in order into one script that must run, and each `text` block must appear in its output. A block that can't run is marked with an HTML comment that gives the reason. The playground's examples are files in the repository, run natively by the same test and in a real browser by the playground test (§6). | (a) **Sphinx `doctest`:** needs `>>>` prompts, which make examples worse to copy. (b) **Run only the tutorial, as today:** the README's 18 blocks are the proof that untested examples exist. |
+| D5 | Case studies and design docs on the site | **Included where they are.** Each case study's page is an `include` of its `README.md`; links from it to repository files (`study.py`, `results.txt`) are rewritten to GitHub URLs at the built commit. Nothing under `case-studies/` is edited. Design docs are already under `docs/`, the site's source directory, so each is built in place as one page under "Internals", with no second page that includes it. Their code blocks are proposals, often of APIs that were never built that way, and are not run (§3.4). | Move the case studies into `docs/`: breaks the shadow run's hashes for bull-flag, and the studies' scripts and results should stay beside their README. |
+| D6 | Doc examples in CI | **Every Python block on every page runs, on both engines, by the rule `tests/test_examples.py` already applies to the getting-started guide** (§3.4): a page's `python` blocks are joined in order into one script that must run, and each `text` block must appear in its output. A block that can't run is named in a skip list kept in the test, by file and by a hash of the block, with the reason; no source document is marked. "Both engines" is enforced: the docs workflow builds the Rust engine and the Rust run fails unless `weir.engine()` is `"rust"`. The playground's examples are files in the repository, run natively by the same test and in a real browser by the playground test (§6). | (a) **Sphinx `doctest`:** needs `>>>` prompts, which make examples worse to copy. (b) **Run only the tutorial, as today:** the README's 18 blocks are the proof that untested examples exist. |
 | D7 | Playground runtime | **Pyodide, in a Web Worker, served from the site's own origin at a pinned version with pinned hashes.** Weir's compiler is Python and its one dependency is numpy; Pyodide runs both unchanged. The prototype ran the pure-Python wheel (`WEIR_BUILD_ENGINE=0`) with no change to the package. | (a) **A server that runs the code:** a service to pay for, secure and keep up, and it sends the user's code somewhere. (b) **Rewrite the compiler in Rust or JavaScript for the browser:** a second front end to keep equal to the first. (c) **Pyodide from a CDN:** every visit calls a third party, and D9's "no network" can't hold. |
 | D8 | Playground engine | **The Python reference engine under Pyodide.** Measured (§4.2, §4.3): the Rust engine in WebAssembly loads no slower (148 KB more on 13.3 MB) and runs 9–40× faster at 50,000 bars, but at playground sizes both answer in about 30 ms or less; it needs a second binding beside ctypes (the prototype's covers single-instrument backtests and live streams only); and it is the less faithful one, because `log` and `exp` round differently from native in WebAssembly builds of Rust (534 of 4,981 values differed in the last bits, against 1 for the Python engine). | **The Rust engine compiled to WebAssembly, the compiler in Pyodide.** Worth doing when a playground example needs more than about 100,000 cells (a sweep, a panel case study). It is phase 6, with the binding question settled then (§4.3). |
 | D9 | What the playground may not do | **No network, no uploads, no server, no storage of the user's code** (§4.4). A Content-Security-Policy with `connect-src 'self'` is in force inside the worker; this must be delivered correctly, because a policy in the page's `<meta>` tag alone does not reach a worker (measured). No file input and no drop target: data is seeded synthetic data made in the page. No package installs. A run is stopped after 20 seconds. A test proves a request from Python code fails. | Allow uploads of the user's own CSV "since it stays in the browser": true, but the page then handles data it has promised not to, and the first bug report is someone's private data in a screenshot. Synthetic data is enough to see a compile error and a backtest. |
-| D10 | What the playground shows | **Text first: the compile error exactly as the terminal shows it, or the script's printed output; then an equity chart for a strategy.** The editor is a plain `<textarea>` with a monospace font in phase 3. Examples are chosen from a menu: the lookahead error, a unit error, a signal, a strategy, backtest == live. | A code editor component (CodeMirror): 150 KB or more and a JavaScript build step, for a page where people type ten lines. It can replace the textarea later without changing anything else. |
+| D10 | What the playground shows | **Text only: the compile error exactly as the terminal shows it, or the script's printed output.** The output pane is filled as plain text (`textContent`), never as HTML (§4.4). The editor is a plain `<textarea>` with a monospace font. An equity chart is optional, in phase 6. Examples are chosen from a menu: the lookahead error, a unit error, a signal, a strategy, backtest == live. | A code editor component (CodeMirror): 150 KB or more and a JavaScript build step, for a page where people type ten lines. It can replace the textarea later without changing anything else. |
 | D11 | Sharing a playground program | **In the URL fragment (`#code=…`), never run automatically.** A fragment is not sent to any server. Opening a shared link fills the editor; the visitor presses Run. | Server-side saved snippets: a database, moderation and a privacy policy. |
 | D12 | Start-up cost | **Load in two stages** (§4.2): the runtime, numpy and Weir first (8.6 MB), which is enough for compile errors and signals; pandas (4.65 MB, and 1.8 s to import) only when a strategy is first run, because `Result` needs it. The page shows the example's expected output, pre-rendered at build time, while the runtime loads. | (a) Load everything up front: the first compile error waits for pandas for nothing. (b) A custom Pyodide build with a trimmed standard library: saves perhaps 2 MB, and makes every Pyodide upgrade a project. |
-| D13 | Versioned docs | **One directory per minor release (`/0.6/`), `/stable/` pointing at the newest, `/dev/` built from `main`**, published by the release workflow from the tag, starting with the first release after the site exists (no backfill). The theme's switcher reads a `versions.json`. Each version's playground loads that version's wheel; the Pyodide files are shared across versions. | (a) **Latest only:** the reference then describes operators the reader's installed version doesn't have; Weir adds some every release. (b) **Read the Docs' versions:** free if D2 picks Read the Docs. |
+| D13 | Versioned docs | **Not yet: the latest release at the site's root and `main` at `/dev/`, both built in one deploy, each labelled with its version.** A deploy by workflow replaces the whole site, so a directory per release would need somewhere that keeps the old builds (§3.5). Old releases' docs stay readable in the repository at their tag. Revisit at 1.0, or when a release breaks existing programs. | (a) **A directory per minor release, kept on a `gh-pages` branch the workflow adds to:** the right design when versions are wanted (§3.5), but a second store of built pages for one maintainer to look after, for a pre-1.0 package with few users on old versions. (b) **Rebuild every tag on every deploy:** needs no store, but every old tag must keep building with today's tools, and build time grows with each release. (c) **Read the Docs' versions:** free if D2 picks Read the Docs. |
 | D14 | Stable addresses | **`/reference/diagnostics/W0101/` and `/reference/operators/#ema` are permanent.** A later change (not in this design, it touches `diagnostics.py`) can print the address at the end of an error report. | Addresses that follow the page titles: they break when a title is reworded. |
 
 ## 3. The site
@@ -75,8 +85,8 @@ Explanation
   Guarantees, and how they are tested
   Where Weir sits
   Limitations and roadmap
-Case studies              the five READMEs, included (D5)
-Internals                 the design docs, included; CONTRIBUTING
+Case studies              an index with the README's five paragraphs; the five READMEs, included (D5)
+Internals                 the design docs, built in place; CONTRIBUTING
 ```
 
 The Sphinx source directory is `docs/` itself, so `docs/getting-started.md`, `docs/rust.md` and `docs/design/` keep their paths, and `tests/test_examples.py` keeps finding the guide. Splitting the tutorial into five pages happens in phase 2 with the test updated in the same change; in phase 1 it is one page.
@@ -87,7 +97,7 @@ The line counts are the README's `##` sections on `main`.
 
 | README section | Lines | Where it goes |
 |---|---|---|
-| Opening, "See it in 30 seconds" | 87 | **Stays.** The five case-study paragraphs become a list of links. |
+| Opening, "See it in 30 seconds" | 87 | **Stays.** The five case-study paragraphs become a list of links, and the paragraphs themselves go, word for word, onto the site's case-studies index page. |
 | Why I built this; The problem | 22 | **Stays.** |
 | What a mistake looks like | 81 | One example stays. The rest: tutorial 3 and the diagnostics reference. |
 | Guarantees, and how they are tested | 18 | **Stays** (it is the contract), and is the Explanation page too. |
@@ -107,7 +117,7 @@ The line counts are the README's `##` sections on `main`.
 About 760 lines move and about 170 stay. The order of work protects the README rule:
 
 1. **Phases 1–4: the README is not touched.** A guide page is a title plus an `include` of the README between two headings, for example everything from `## Benchmarks` up to `## How it works`. The trial build (§8.5) did this for two sections.
-2. **Phase 5, a separate PR the owner reviews for wording:** each `include` is replaced by the text itself, moved into the page, and the README is cut to the short form with links to the site. That PR is the only one that changes README text.
+2. **Phase 5, a separate PR the owner reviews for wording:** each `include` is replaced by the text itself, moved into the page, and the README is cut to the short form with links to the site. That PR is the only one that changes README text. Its review must name one loss explicitly: the five case-study paragraphs, whose wording is careful about what each study does and doesn't show, leave the README and so the PyPI page. They survive unchanged on the site's case-studies index; the owner may prefer to keep them in the README.
 
 ### 3.3 Generated reference
 
@@ -131,21 +141,47 @@ The examples are hand-written and are the only new content. A code without an ex
 
 ### 3.4 Examples run in CI
 
-`tests/test_examples.py` already has the rule, for one file: the guide's `python` blocks are joined in order into one script, the script must run, and each `text` block must appear in its output (file names and line numbers ignored). Phase 2 applies it to every page under `docs/` and to every document the site includes:
+`tests/test_examples.py` already has the rule, for one file: the guide's `python` blocks are joined in order into one script, the script must run, and each `text` block must appear in its output (file names and line numbers ignored). Phase 2 applies it to every hand-written page under `docs/` and to every document the site includes (the README, `docs/rust.md`, the case-study READMEs):
 
-- A page is one script. A block depends on the blocks above it on the same page, never on another page.
+- A page is one script. A block depends on the blocks above it in the same document, never on another one.
 - A `text` block directly after a `python` block is that block's expected output.
-- A block that can't run (it needs market data, or it is a fragment) has `<!-- no-run: the reason -->` on the line before it. The comment shows on neither GitHub nor the site. The test prints the count of skipped blocks, so it can be watched.
 - A block that must fail to compile shows the error in a `text` block, and the page's script wraps it in `try`/`except WeirError`, as the guide's chapter 6 does.
-- Each page runs twice, with `WEIR_ENGINE=rust` and `WEIR_ENGINE=python`.
+- **Indented blocks count.** The test's parser today sees only fences that start in the first column. The README has 18 Python blocks, and two of them (lines 473 and 488) are indented inside a list, so today's parser would find 16. The parser is extended to accept an indented fence and remove that indent from the block.
 
-The README's 18 blocks come under the test the moment a guide page includes them. Some will not run as written (they refer to a `df` the reader is assumed to have). Phase 1 marks those `no-run` in the including page, not in the README; phase 5 fixes them properly when the text moves.
+**Blocks that can't run: a skip list in the test, not a mark in the source.** The README may not be edited before phase 5, and `case-studies/` not at all, so a comment beside the block is not available where it is needed most. `tests/test_docs.py` holds the list: the file, the first 12 hex digits of the SHA-256 of the block's text, and the reason.
+
+```python
+SKIP = {
+    ("case-studies/crypto-momentum/README.md", "3f9c0a51d2e8"): "a simplified fragment of study.py; the decorator's rules are elided",
+    ("README.md", "a41b77c09e13"): "reads `df`, the reader's own data",
+}
+```
+
+(The hashes above are placeholders.) A skipped block is left out of its document's script. An entry whose hash matches no block fails the test, so a block that is edited is looked at again, and the list can't keep dead entries. The test prints the number of skipped blocks. The fragment at `case-studies/crypto-momentum/README.md:60` is the first known entry; some README blocks will join it in phase 1, and phase 5 removes those when the text moves and is fixed.
+
+**`docs/design/` is not run.** The ten design docs before this one hold 14 Python blocks, and they are API sketches written before the feature existed. They are history, not instructions. The rule skips the directory as a whole.
+
+**Both engines, checked.** Each document's script runs twice. Weir reads only one setting, `WEIR_ENGINE=python` (`engine_rust.py`); anything else means "Rust if the library is there, else Python", silently. So naming the engine is not enough:
+
+- the docs workflow builds the engine with `python scripts/build_engine.py` and then asserts `weir.engine() == "rust"`, the same two steps as `ci.yml`;
+- the Rust run sets `WEIR_REQUIRE_RUST=1`, and the test's script begins by failing if `weir.engine()` is not `"rust"`. Without that variable and without the library (a contributor with no cargo), the Rust run is skipped with a message, as `test_examples.py` already does for `weir-run`;
+- the Python run sets `WEIR_ENGINE=python`.
+
+`scripts/build_docs.py` also builds a pure-Python wheel, but only as the playground's payload. The examples never run against it natively.
 
 ### 3.5 Versions
 
-D13. The release workflow builds the docs from the tag with `version` set, writes them to `/<major.minor>/`, updates `versions.json` and repoints `/stable/`. A patch release rebuilds its minor's directory. `/dev/` is rebuilt on every push to `main` and carries a banner saying it describes unreleased code. Old versions carry a banner pointing at `/stable/`.
+D13: two trees for now. One deploy builds both and uploads them together: the newest release tag at `/`, and `main` at `/dev/` with a banner saying it describes unreleased code. Every page's header shows the version it describes. The deploy runs on a push to `main` and on a release.
 
-A built version is small: the trial's seven pages with the theme's assets were 5.2 MB. The Pyodide files (21.7 MB on disk) live once, at `/_pyodide/<version>/`, and every docs version's playground points there; each docs version adds only its own Weir wheel (252 KB).
+**Why not a directory per release yet.** A Pages deploy by workflow uploads one artifact that replaces the whole site. If the release job wrote `/0.6/` and the next push to `main` deployed `/dev/`, that push would delete `/0.6/`. Keeping versions needs a place where old builds persist. When versions are wanted, the design is:
+
+- a `gh-pages` branch that holds the built site, and Pages set to serve that branch;
+- the release job adds `/<major.minor>/`, updates `versions.json` (which the theme's switcher reads) and repoints `/stable/`; the `main` job replaces only `/dev/`; neither deletes another directory;
+- a patch release rebuilds its minor's directory; old versions carry a banner pointing at `/stable/`.
+
+That branch is a second store to look after (it grows, it can conflict, a bad deploy has to be reverted by hand), which is why it waits (§7.1). Cloudflare Pages has the same replace-everything behaviour; Read the Docs keeps versions itself.
+
+A built tree is small: the trial's seven pages with the theme's assets were 5.2 MB. The Pyodide files (21.7 MB on disk) live once, at `/_pyodide/<version>/`, and both trees' playgrounds point there; each tree adds only its own Weir wheel (252 KB).
 
 ### 3.6 Hosting: the options, and what each needs from the owner
 
@@ -182,7 +218,7 @@ The examples are files in `docs/playground/examples/`, each a complete script th
 
 ### 4.2 Load time and download size (measured)
 
-Set-up: headless Chromium 158 on a 4-vCPU cloud VM; Pyodide 314.0.8 (CPython 3.14.2), numpy 2.4.6, pandas 3.0.2 from Pyodide's distribution, hashes checked against its lock file; Weir 0.5.0 as a pure-Python wheel; files served from localhost with Brotli, as a static host serves them. **Chromium is the only browser tried: Firefox and Safari are not installed in the environment the prototype ran in, and no phone was tried.** Phase 3's test runs all three engines (§6).
+Set-up: headless Chromium 158 on a 4-vCPU cloud VM; Pyodide 314.0.8 (CPython 3.14.2), numpy 2.4.6, pandas 3.0.2 from Pyodide's distribution, hashes checked against its lock file; Weir 0.5.0 as a pure-Python wheel; files served from localhost with Brotli, as a static host serves them. **Chromium is the only browser tried: Firefox and Safari are not installed in the environment the prototype ran in, and no phone was tried.** Phase 3's test runs in all three browsers (§6).
 
 **Download**, in bytes on the wire:
 
@@ -260,6 +296,8 @@ So the design: on a host with headers (Cloudflare Pages), the policy is a respon
 
 `connect-src 'self'` still lets the worker read the site's own files, which is how pandas arrives in stage 2. The site has nothing private on it.
 
+**Output is text, never markup.** The output pane is filled with `textContent`. A program can print `<img src=x onerror=…>` or a `<script>` tag, and a shared link can carry such a program; the pane must show those characters, not act on them. The page has no code path that puts a program's output, or anything from the URL, into the page as HTML. The test prints a tag from Python and requires that the pane's text contains it and that the pane has no child elements.
+
 **No uploads.** The page has no file input, no drop handler and no paste handler for files. Data is made by the example scripts. A user can still type or paste numbers into the editor; they stay in the tab.
 
 **No server, no storage.** The site is static files. The code a visitor types is not sent anywhere and is not saved (not in `localStorage` either, in phase 3). A shared link carries the program in the URL fragment, which browsers don't send to servers (D11), and the page never runs a program from a link by itself.
@@ -282,7 +320,8 @@ New files only, until phase 5.
 |---|---|
 | `docs/conf.py`, `docs/index.md`, `docs/requirements.txt` | Sphinx, MyST-Parser and the theme, pinned. Warnings are errors. |
 | `docs/guides/*.md`, `docs/explanation/*.md` | In phases 1–4, a title and an `include` of a README section; in phase 5, the text. |
-| `docs/case-studies/*.md`, `docs/internals/*.md` | One-line `include`s of the READMEs and design docs. |
+| `docs/case-studies/*.md` | An index page carrying the README's five case-study paragraphs, and one-line `include`s of the five READMEs. |
+| `docs/internals/index.md` | A list of the design docs, which are built in place from `docs/design/`, and an `include` of `CONTRIBUTING.md`. |
 | `docs/_ext/weir_reference.py` | The reference generator (§3.3). |
 | `docs/_ext/repo_links.py` | Rewrites links that point at repository files outside the site to GitHub URLs at the built commit or tag. The trial build had 85 such links in seven documents (§8.5). |
 | `docs/reference/diagnostics/W*.py` | One example per code. |
@@ -290,10 +329,10 @@ New files only, until phase 5.
 | `docs/playground/examples/*.py` | The example scripts. |
 | `docs/playground/pyodide.lock` | The Pyodide version and the SHA-256 of each file used. |
 | `scripts/build_docs.py` | Builds the pure-Python wheel, fetches the pinned Pyodide files and checks their hashes, runs Sphinx, assembles the output directory. One command locally and in CI. |
-| `.github/workflows/docs.yml` | Builds and tests the site on every pull request and uploads it as an artifact. From phase 4, deploys `/dev/` on `main` and a version on a tag. |
+| `.github/workflows/docs.yml` | Builds the Rust engine and asserts it is the one loaded (§3.4), builds and tests the site, and uploads it as an artifact. From phase 4, deploys the newest release and `/dev/` together (§3.5). §7.1 says which parts run on every pull request. |
 | `tests/test_docs.py` | §6. |
 
-Changes to existing files: `tests/test_examples.py` gains the all-pages rule (phase 2); `CONTRIBUTING.md` gains a "Docs" section; `MANIFEST.in` is checked so the sdist doesn't grow. `README.md` changes only in phase 5. No file under `python/weir/`, `engine/` or `case-studies/` changes before phase 6, and `python/weir/research.py` and `case-studies/bull-flag/` never do.
+Changes to existing files: `tests/test_examples.py`'s block parser learns indented fences and is shared with `tests/test_docs.py`, which holds the all-documents rule and the skip list (phase 2); `CONTRIBUTING.md` gains a "Docs" section; `MANIFEST.in` is checked so the sdist doesn't grow. `README.md` changes only in phase 5. No file under `python/weir/`, `engine/` or `case-studies/` changes before phase 6, and `python/weir/research.py` and `case-studies/bull-flag/` never do.
 
 The build needs network access once, to fetch Pyodide's files (the interpreter from npm or the CDN, numpy and pandas from Pyodide's CDN). CI caches them by the lock file's hash.
 
@@ -301,15 +340,16 @@ The build needs network access once, to fetch Pyodide's files (the interpreter f
 
 - **The build:** Sphinx with warnings as errors, on every pull request. A broken internal link or include fails it. External links are checked weekly, not on pull requests.
 - **The reference** (§3.3): every code in `EXPLANATIONS` has a page; every page's text equals `explain_error(code)`; every example raises exactly its code; every name in `__all__` has an entry and a group. A test adds a fake code and a fake export and requires the build to fail.
-- **Doc examples** (§3.4): every page's script runs on both engines; every `text` block is found in the output; the number of `no-run` blocks is printed and may not rise without the test's count being changed.
-- **Playground examples, natively:** each runs under `WEIR_ENGINE=python` and `rust` and its output is stored as the page's pre-rendered output (D12).
+- **Doc examples** (§3.4): every document's script runs on the Python engine and on the Rust engine, and the Rust run fails in CI if `weir.engine()` is not `"rust"`; every `text` block is found in the output; a skip-list entry that matches no block fails; indented fences are found (a test document has one). The number of skipped blocks is printed.
+- **Playground examples, natively:** each runs on both engines, checked the same way, and its output is stored as the page's pre-rendered output (D12).
 - **Playground, in browsers:** Playwright loads the built site from a local static server in Chromium, Firefox and WebKit. For each example: press Run, compare the output pane with the native output. Numbers are printed to a fixed number of digits so that §4.3's last-bit differences don't fail it; one arithmetic-only example prints a hash and must match native exactly, which the prototype showed it does.
 - **The policy:** in each browser, Python code tries `XMLHttpRequest`, a socket and `urllib` against a second local server; all must fail and the server must log no request. The page is checked to have no file input.
+- **Plain-text output:** a program that prints an HTML tag shows the tag as text, and the output pane has no child elements (§4.4).
 - **Limits:** an infinite loop is stopped at 20 seconds and the next Run works.
 - **Budgets:** the test fails if stage 1 exceeds 10 MB or both stages exceed 15 MB compressed, or if the first compile error takes more than 10 s on the CI runner. These catch a Pyodide upgrade that doubles something.
-- **Versions** (phase 4): the release job is run against a scratch branch; `versions.json` lists the new version and `/stable/` resolves to it.
+- **The deploy** (phase 4): the assembled artifact has the release's pages at `/` and `main`'s at `/dev/`, each showing its version, and the playground in each loads its own wheel.
 
-Firefox and WebKit are the open risk: the prototype could not try them. Phase 3 is not done until this test passes in all three.
+Firefox and WebKit are the open risk: the prototype could not try them. Phase 3 is not done until this test passes in all three. After that, Chromium runs on pull requests and the other two weekly and before a release (§7.1).
 
 ## 7. Phases
 
@@ -317,10 +357,28 @@ Firefox and WebKit are the open risk: the prototype could not try them. Phase 3 
 |---|---|---|
 | 1 | The site skeleton, built in CI: tutorial, guides as README includes, case studies, internals, link rewriting. No publishing. | Approval of D1, D3, D5. |
 | 2 | Generated reference; diagnostics examples; every page's examples in CI; the tutorial split into chapters. | Approval of D4, D6. |
-| 3 | The playground on the Python engine, with its tests in three browsers. | Approval of D7–D12. |
-| 4 | Publishing and versions. Can come any time after phase 1. | The host (D2) and its set-up (§3.6); approval of D13. |
-| 5 | The README cut to the pitch; the includes become pages. | Review of the README's wording. |
-| 6 | Optional, each on its own: docstrings for the 32 functions; the site's address in error reports; the Rust engine in WebAssembly; an equity chart; a code editor. | Per item. |
+| 3 | The playground on the Python engine, with its tests in three browsers. Nothing later depends on it; it can be deferred (§7.1). | A yes to question 3; D7–D9. |
+| 4 | Publishing: the newest release and `/dev/`. Can come any time after phase 1. | The host (D2) and its set-up (§3.6). |
+| 5 | The README cut to the pitch; the includes become pages. | Review of the README's wording, including the case-study paragraphs (§3.2). |
+| 6 | Optional, each on its own: docstrings for the 32 functions; the site's address in error reports; the Rust engine in WebAssembly; an equity chart; a code editor; a directory per release (§3.5). | Per item. |
+
+The recommended order is 1, 2, 4, then 5, with 3 when the site has shown it is used.
+
+### 7.1 What this costs to keep running
+
+Weir has one maintainer. Each part below is a standing cost, not a one-time one. None of the CI times is measured; the prototype measured the playground, not the workflow.
+
+| Part | The standing cost | How it is kept small |
+|---|---|---|
+| The site build | A Sphinx build with warnings as errors on every pull request: a reworded heading in the README can break an `include` that cuts at that heading. Three pinned packages to upgrade. | The failure names the heading. The pins move only when something is needed. |
+| Examples on both engines | Every document's script, twice, on every pull request, plus an engine build in the docs workflow (cargo, cached). Any pull request that changes an operator's output can fail a `text` block somewhere. | That failure is the point: it is a stale example caught. The run is one job on Linux, not the test matrix's three systems. |
+| Diagnostic examples | 44 small files to write once, most of them liftable from `tests/test_compiler.py`. After that, one new file with each new code, in the same pull request. | The allow-list lets them arrive a family at a time. |
+| The playground's browser test | Playwright with three browsers is the heaviest job here, and browser tests fail for reasons that are nobody's bug. | **Chromium only on pull requests, and only when `docs/playground/` or `python/weir/` changed. Firefox and WebKit weekly and before a release.** |
+| The Pyodide pin | A version and a hash per file. Pyodide moves: 314.0.8 is current and 315.0.0 alphas are already published. An upgrade changes the Python version, numpy and pandas together, and can move the size budget and the last bits of `log` and `exp`. | Don't follow releases. Upgrade for a security fix, or when Weir's minimum Python passes the pinned one; the budgets in §6 say what changed. |
+| Publishing | A deploy that can fail, and a public page that can be wrong. | Two trees, rebuilt whole each time: there is no state to repair (§3.5). |
+| Versioned docs, if added | A branch of built pages that only grows, and old versions that can never be rebuilt identically. | Deferred (D13). |
+
+**What to defer, in this order:** a directory per release (D13); Firefox and WebKit on every pull request; everything in phase 6; and the playground itself, until the site has been public long enough to show that people read it. Phases 1, 2 and 4 alone give the tutorial, the searchable reference and tested examples, which is most of the goal, with the first three rows of the table as their whole cost.
 
 ## 8. The prototype (not committed, not published)
 
@@ -354,7 +412,7 @@ Built in a scratch directory outside the repository, served only on localhost.
 
 ### 8.5 The generator trial
 
-Sphinx 9.2.0, MyST-Parser 5.2.0 and pydata-sphinx-theme 0.25.0 in a scratch virtual environment. Seven pages, each an `include`: `docs/getting-started.md`, `docs/rust.md`, the README's Benchmarks section and its Many-instruments section (cut by `start-after` and `end-before` on the headings), the bull-flag and TradingView case-study READMEs, and design 0017. No source file was changed. The build took 1.5 s and produced 5.2 MB. Tables and code blocks rendered. It gave 89 warnings: 85 are relative links to repository files or anchors that the site doesn't contain (what `repo_links.py` in §5 is for) and 4 are heading levels inside the included README sections (a section that starts at `###` under a page title), which the including page fixes with a heading offset.
+Sphinx 9.2.0, MyST-Parser 5.2.0 and pydata-sphinx-theme 0.25.0 in a scratch virtual environment. Seven pages, each an `include`: `docs/getting-started.md`, `docs/rust.md`, the README's Benchmarks section and its Many-instruments section (cut by `start-after` and `end-before` on the headings), the bull-flag and TradingView case-study READMEs, and design 0017. No source file was changed. The build took 1.5 s and produced 5.2 MB. Tables and code blocks rendered. It gave 89 warnings: 85 are relative links to repository files or anchors that the site doesn't contain (what `repo_links.py` in §5 is for) and 4 are heading levels inside the included README sections (a section that starts at `###` under a page title), which the including page fixes with a heading offset. The trial included design 0017 from a second page only because its source directory was a scratch one; in the real layout the design docs are already in the source directory and are built once, in place (D5).
 
 ## 9. Out of scope
 
