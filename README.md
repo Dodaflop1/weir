@@ -801,7 +801,7 @@ and load it with the [`weir-signals`](https://crates.io/crates/weir-signals) cra
 
 ```toml
 [dependencies]
-weir-signals = "0.5"
+weir-signals = "0.6"
 ```
 
 ```rust
@@ -838,7 +838,7 @@ Tests save random programs and strategies, run them through `weir-run` and requi
 
 ## Limitations and roadmap
 
-Weir 0.5 is a working core, not a finished product. The priorities below come from porting real strategies (the [TradingView case study](case-studies/tradingview-strategies/) and an audit of a forex bot). Weir's guarantees held every time, but the same missing pieces blocked strategy after strategy. Speed never did.
+Weir 0.6 is a working core, not a finished product. The priorities below come from porting real strategies (the [TradingView case study](case-studies/tradingview-strategies/) and an audit of a forex bot). Weir's guarantees held every time, but the same missing pieces blocked strategy after strategy. Speed never did.
 
 **Done**
 - [x] **Recursive state**, `scan` ([#13](https://github.com/Dodaflop1/weir/issues/13)): latches, trend states and trailing stops (UT Bot). It was the most common blocker.
@@ -847,7 +847,7 @@ Weir 0.5 is a working core, not a finished product. The priorities below come fr
 - [x] **Polars and Arrow input** ([#7](https://github.com/Dodaflop1/weir/issues/7)): zero-copy for float64 columns without nulls, timestamps in any unit and time zone, results in the input's own library (see [Input data](#input-data-pandas-polars-arrow)).
 - [x] **Timestamps and session logic** ([#3](https://github.com/Dodaflop1/weir/issues/3), [design](docs/design/0003-timestamps.md)): the `Time` type, time-zone-aware calendar fields, time windows (`rolling_mean(x, "5min")`) and clock-based sessions (`session_open`, `session_close`).
 - [x] **Fixed-point prices** ([#2](https://github.com/Dodaflop1/weir/issues/2), [design](docs/design/0002-fixed-point-prices.md)): `Price(tick=0.01)`, so price arithmetic and the broker's levels are exact on both engines.
-- [x] **Wheels on PyPI** as [`weir-signals`](https://pypi.org/project/weir-signals/), with prebuilt engines for Linux, macOS and Windows: 0.1.0, 0.2.0, 0.3.0, 0.4.0, then 0.5.0.
+- [x] **Wheels on PyPI** as [`weir-signals`](https://pypi.org/project/weir-signals/), with prebuilt engines for Linux, macOS and Windows: 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0, then 0.6.0.
 - [x] **Many instruments at once**, released in 0.2.0 ([#4](https://github.com/Dodaflop1/weir/issues/4), [design](docs/design/0004-cross-sectional.md)): panel backtests and the `cs_*` operators run on both engines, and from Rust (see [Many instruments](#many-instruments-panels-and-cross-sections)).
 - [x] **A native Rust API**, released in 0.2.0 ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)): `signal.save()`, `weir_signals::Program::load` and the `weir-run` example binary (see [Running a signal from Rust](#running-a-signal-from-rust)).
 - [x] **Strategies on many instruments**, released in 0.3.0: `@strategy(sleeves=n)` gives each instrument its own broker and sleeve (see [Strategies on many instruments](#strategies-on-many-instruments)).
@@ -873,11 +873,10 @@ Weir 0.5 is a working core, not a finished product. The priorities below come fr
 - [x] **Overfitting statistics**, phase 1 of [design 0017](docs/design/0017-parameter-sweeps.md), released in 0.5.0: `deflated_sharpe` (with the max-statistic p-value and the effective number of trials), `pbo`, `walk_forward`, `random_settings` and `ic_series` in `weir.research`, on a returns matrix from any search (see [Research](#research-is-the-best-setting-luck)).
 - [x] **Parameter sweeps**, phase 2 of [design 0017](docs/design/0017-parameter-sweeps.md), released in 0.5.0: `weir.sweep` runs thousands of settings across worker processes (fork or spawn, so Windows too), each row bit for bit its setting run alone, with the statistics above as methods and `report()` (see [Running the search](#running-the-search-weirsweep)).
 
-**On `main`, not yet released** (install from GitHub, see [Installation](#installation))
-- [x] **Intraday panel sweeps**, phase 5 of [design 0017](docs/design/0017-parameter-sweeps.md#14-phase-5-as-built): panel sweeps store only the columns their reduction reads (`backtest_panel_long_outputs` in Rust, `weir_panel_batch_long_outputs` in C); 100 settings on case study 3b's 15-minute panel of 208 coins take 82 s on 4 workers.
-- [x] **Sweeps composed with the controls**, phase 3 of [design 0017](docs/design/0017-parameter-sweeps.md): walk-forward switching costs from the picks' holdings, the best-vs-best random-entry control, and W0908 (see [Walk-forward and the random-entry control on a sweep](#walk-forward-and-the-random-entry-control-on-a-sweep)).
-- [x] **The TradingView case-study rerun**, phase 4 of [design 0017](docs/design/0017-parameter-sweeps.md#16-phase-4-as-built): the five strategies swept over grids around their published settings (874 settings in all), with the overfitting statistics and walk-forward with switching costs; and the best-vs-best random-entry control, interpreted since the fix below (see [the case study](case-studies/tradingview-strategies/#parameter-sweeps-design-0017)).
-- [x] **A fair best-vs-best control** ([design 0017 §17](docs/design/0017-parameter-sweeps.md#17-amendment-the-controls-random-entries-luc-79-approved)): one circular shift per run, shared by every sampled setting, moves the settings' real entries, so the random settings are as alike as the real ones; on a true null the real best's mean percentile is about 50%, where phase 3's control gave 5.8% to 39.5% across the design's measurements.
+- [x] **Intraday panel sweeps**, phase 5 of [design 0017](docs/design/0017-parameter-sweeps.md#14-phase-5-as-built), released in 0.6.0: panel sweeps store only the columns their reduction reads (`backtest_panel_long_outputs` in Rust, `weir_panel_batch_long_outputs` in C); 100 settings on case study 3b's 15-minute panel of 208 coins take 82 s on 4 workers.
+- [x] **Sweeps composed with the controls**, phase 3 of [design 0017](docs/design/0017-parameter-sweeps.md), released in 0.6.0: walk-forward switching costs from the picks' holdings, the best-vs-best random-entry control, and W0908 (see [Walk-forward and the random-entry control on a sweep](#walk-forward-and-the-random-entry-control-on-a-sweep)).
+- [x] **The TradingView case-study rerun**, phase 4 of [design 0017](docs/design/0017-parameter-sweeps.md#16-phase-4-as-built), released in 0.6.0: the five strategies swept over grids around their published settings (874 settings in all), with the overfitting statistics and walk-forward with switching costs; and the best-vs-best random-entry control, interpreted since the fix below (see [the case study](case-studies/tradingview-strategies/#parameter-sweeps-design-0017)).
+- [x] **A fair best-vs-best control**, released in 0.6.0 ([design 0017 §17](docs/design/0017-parameter-sweeps.md#17-amendment-the-controls-random-entries-luc-79-approved)): one circular shift per run, shared by every sampled setting, moves the settings' real entries, so the random settings are as alike as the real ones; on a true null the real best's mean percentile is about 50%, where phase 3's control gave 5.8% to 39.5% across the design's measurements.
 
 **Later**
 - [ ] **Parameter sweeps'** last phase ([design 0017](docs/design/0017-parameter-sweeps.md), phase 6): shared parameter-invariant work, if a profile shows it matters.
