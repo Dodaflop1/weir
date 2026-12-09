@@ -9,6 +9,8 @@ name: wheels
 
 on:
   pull_request:
+    # ready_for_review starts the full run when a draft is marked ready.
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
     tags: ["v*"]
@@ -28,6 +30,9 @@ permissions:
 jobs:
   wheels:
     name: wheel / ${{ matrix.name }}
+    # Draft PRs skip the wheels (three of their jobs need macOS runners); the
+    # full set runs when the PR is marked ready, and on main and tags.
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -58,6 +63,9 @@ jobs:
   # The wheels are py3-none, so the same file must also work on the newest Python.
   newest-python:
     name: test / ${{ matrix.name }} / Python 3.14
+    # Draft PRs skip the wheels (three of their jobs need macOS runners); the
+    # full set runs when the PR is marked ready, and on main and tags.
+    if: ${{ !github.event.pull_request.draft }}
     needs: wheels
     runs-on: ${{ matrix.os }}
     strategy:

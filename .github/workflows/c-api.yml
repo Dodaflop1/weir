@@ -9,6 +9,8 @@ on:
   push:
     branches: [main]
   pull_request:
+    # ready_for_review starts the full run when a draft is marked ready.
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 # Pull requests share a group per branch, so a new push cancels the outdated run.
@@ -26,7 +28,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Draft PRs skip macOS: GitHub has few macOS runners, and every draft push
+        # used to queue macOS jobs ahead of PRs that were ready to merge.
+        os: ${{ github.event.pull_request.draft && fromJSON('["ubuntu-latest", "windows-latest"]') || fromJSON('["ubuntu-latest", "macos-latest", "windows-latest"]') }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
