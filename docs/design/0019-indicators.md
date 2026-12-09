@@ -1,6 +1,6 @@
 # Design: rolling order statistics, correlation and regression, and an indicator library (LUC-80)
 
-Status: **Approved** by the owner (8 December 2026), with every decision as recommended. The answers to §8 are recorded there. **Phase 1 built** (LUC-94): the four kernel families on the Python engine. **Amendments (LUC-94), approved by the owner on 9 December 2026:** the r² clamp, the constant-window rule, the snapshot-tag rule for phase 2, a planted bug and a diagnostic code; see [§11](#11-amendment-phase-1s-findings-luc-94-approved). A throwaway prototype (§9, not committed) checked the conventions against TA-Lib and transcriptions of Pine's reference manual, and timed the two main kernels against pandas and Polars.
+Status: **Approved** by the owner (8 December 2026), with every decision as recommended. The answers to §8 are recorded there. **Phase 1 built** (LUC-94): the four kernel families on the Python engine. **Phase 2 built** (LUC-103): the Rust kernels and IR 14, keeping phase 1's snapshot tags and layouts (§11 amendment 3), so phase-1 snapshots restore in both engines. **Amendments (LUC-94), approved by the owner on 9 December 2026:** the r² clamp, the constant-window rule, the snapshot-tag rule for phase 2, a planted bug and a diagnostic code; see [§11](#11-amendment-phase-1s-findings-luc-94-approved). A throwaway prototype (§9, not committed) checked the conventions against TA-Lib and transcriptions of Pine's reference manual, and timed the two main kernels against pandas and Polars.
 
 ## 1. Problem
 

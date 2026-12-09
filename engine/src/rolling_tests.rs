@@ -239,7 +239,7 @@ fn check_brute_force() -> Option<String> {
             let ir = format!("weir-ir 14\ninput 0 x Ratio\noutput 0 y Ratio\ninputs 1\nnodes 2\ninput 0 1 0.0\n\
                               rord 1 0 7 {kind}.0 {n}.0 {q:?} {interp}.0 0.0 1.0 0.0\noutput 1\n");
             let p = Program::from_ir(&ir).unwrap();
-            let got = backtest(&p, &[xs.clone()], batch::BLOCK);
+            let got = backtest(&p, std::slice::from_ref(&xs), batch::BLOCK);
             for i in n - 1..xs.len() {
                 let want = brute(&xs[i + 1 - n..=i], kind, q, interp, xs[i]);
                 let want = if kind == 2 && xs[i].is_nan() { f64::NAN } else { want };

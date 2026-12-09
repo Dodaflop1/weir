@@ -587,13 +587,7 @@ impl CoMoments {
                 if planted(Bug::CorrNotClamped) {
                     return c;
                 }
-                return if c < -1.0 {
-                    -1.0
-                } else if c > 1.0 {
-                    1.0
-                } else {
-                    c
-                };
+                return c.clamp(-1.0, 1.0); // NaN stays NaN, as Python's comparisons leave it
             }
             let r2 = cxy * cxy / (cxx * cyy);
             if planted(Bug::R2NotClamped) {
@@ -793,7 +787,7 @@ impl RollCo {
         if !self.has_x {
             // the counter's last values, oldest first
             let first = self.row.checked_sub(count as u64);
-            let ok = first.is_some_and(|f| order.enumerate().all(|(j, i)| bx[i] == (f + j as u64) as f64));
+            let ok = first.map_or(false, |f| order.enumerate().all(|(j, i)| bx[i] == (f + j as u64) as f64));
             r.check(ok, "a row counter that doesn't match the window")?;
         }
         Ok(())
