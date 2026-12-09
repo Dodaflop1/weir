@@ -165,19 +165,70 @@ def pandas_orders(x, n, t=None) -> dict:
     return out
 
 
+def linear_reference(x, n, q, t=None) -> tuple:
+    """The `linear` quantile of every window, re-sorted from scratch: ``(unfused, fused)``.
+
+    pandas computes it as ``lo + (hi - lo) * f``. Where its C compiler contracts that into a fused
+    multiply-add (GCC's default on aarch64, seen in CI's manylinux wheel), pandas' value is
+    ``fma(hi - lo, f, lo)``, which can differ in the last bit. Weir never fuses, on any platform, and
+    phase 2's Rust mustn't either (design 0019, §11). So `linear` is checked bit for bit against the
+    unfused value here, and pandas may differ from it by one ulp only where pandas equals the fused one."""
+    T = len(x)
+    us = None if t is None else float(pd.Timedelta(n) / pd.Timedelta(microseconds=1))
+    unfused, fused = np.full(T, NAN), np.full(T, NAN)
+    for i in range(T):
+        if us is None:
+            w = x[max(0, i - n + 1):i + 1]
+            if len(w) < n or np.isnan(w).any():
+                continue
+        else:
+            w = x[(t > t[i] - us) & (t <= t[i])]
+            w = w[~np.isnan(w)]
+            if not len(w):
+                continue
+        s = sorted((float(v) for v in w), key=lambda v: (v, math.copysign(1.0, v)))
+        k = len(s)
+        f = q * (k - 1)
+        j = int(f)
+        if k == 1 or j == f:
+            unfused[i] = fused[i] = s[0] if k == 1 else s[j]
+            continue
+        lo, hi = s[j], s[j + 1]
+        unfused[i] = lo + (hi - lo) * (f - j)
+        fused[i] = math.fma(hi - lo, f - j, lo) if hasattr(math, "fma") else unfused[i]
+    return unfused, fused
+
+
+def check_against_pandas(got, want, x, n, t=None, label=""):
+    """Every output bit for bit against pandas up to the sign of a zero, except `linear` (see
+    `linear_reference`): bit for bit against the unfused reference, and pandas within one ulp of it
+    only where pandas is the fused value."""
+    for key, w in want.items():
+        g = got[key]
+        if not key.endswith("_linear"):
+            check(zeros_equal(g, w), f"{label} {key}: {first_difference(g, w)}")
+            continue
+        unfused, fused = linear_reference(x, n, QS[int(key[1:key.index("_")])], t)
+        check(bits_equal(g, unfused), f"{label} {key} (unfused reference): {first_difference(g, unfused, bits_equal)}")
+        w = np.asarray(w, dtype=np.float64)
+        same = (np.isnan(g) & np.isnan(w)) | (g == w)
+        fma = (w == fused) & (np.abs(w - g) <= np.spacing(np.abs(g)))
+        check(bool(np.all(same | fma)), f"{label} {key}: pandas is neither Weir's value nor the fused one: "
+                                         f"{first_difference(g, w)}")
+
+
 def check_order_oracle(seed=0, T=300, windows=(1, 2, 3, 4, 7, 12), time_windows=("1s", "5s", "20s")):
-    """Every order statistic equals pandas', bit for bit up to the sign of a zero, count and time windows."""
+    """Every order statistic equals pandas', bit for bit up to the sign of a zero (`linear`: see
+    `linear_reference`), count and time windows."""
     x = grid_data(seed, T)
     t = times(seed, T)
     y = np.zeros(T)
     for n in windows:
         got, want = backtest(order_signal(n, False), x, y), pandas_orders(x, n)
-        for key, w in want.items():
-            check(zeros_equal(got[key], w), f"n={n} {key}: {first_difference(got[key], w)}")
+        check_against_pandas(got, want, x, n, label=f"n={n}")
     for w in time_windows:
         got, want = backtest(order_signal(w, True), x, y, t), pandas_orders(x, w, t)
-        for key, v in want.items():
-            check(zeros_equal(got[key], v), f"w={w} {key}: {first_difference(got[key], v)}")
+        check_against_pandas(got, want, x, w, t, label=f"w={w}")
 
 
 def brute_force_orders(x, n, q, interp):
@@ -569,8 +620,22 @@ class Oracles(unittest.TestCase):
         x[rng.random(200) < 0.05] = np.nan
         for n in (2, 5, 10):
             got, want = backtest(order_signal(n, False), x, np.zeros(200)), pandas_orders(x, n)
-            for key, w in want.items():
-                self.assertTrue(zeros_equal(got[key], w), f"n={n} {key}: {first_difference(got[key], w)}")
+            check_against_pandas(got, want, x, n, label=f"n={n}")
+
+    def test_pandas_may_fuse_the_linear_quantile(self):
+        """The comparison accepts pandas' fused result (aarch64 wheels), and only that: a value one ulp off
+        that isn't the fused one still fails."""
+        x = grid_data(0, 300)
+        got, want = backtest(order_signal(2, False), x, np.zeros(300)), pandas_orders(x, 2)
+        unfused, fused = linear_reference(x, 2, QS[1])
+        self.assertEqual((unfused[12], fused[12]), (-4.4175, -4.4174999999999995))  # CI's row
+        fused_pandas = dict(want, q1_linear=fused)
+        check_against_pandas(got, fused_pandas, x, 2)
+        off = np.array(unfused)
+        row = int(np.flatnonzero(~np.isnan(off) & (off == fused))[0])  # a row where fusing changes nothing
+        off[row] = np.nextafter(off[row], np.inf)
+        with self.assertRaises(AssertionError):
+            check_against_pandas(got, dict(want, q1_linear=off), x, 2)
 
     def test_order_statistics_equal_polars(self):
         """Polars as a second oracle, its arguments explicit: the median, the rank and four quantile modes.
