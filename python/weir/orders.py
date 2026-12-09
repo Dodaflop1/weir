@@ -1041,7 +1041,7 @@ def _warn_fill_bar(strategy, stacklevel=3) -> None:
                   WeirWarning, stacklevel=stacklevel)
 
 
-FILL_BAR_CODE = "W0916"  # provisional: the coordinator decides this code (design 0021 names none for D1's warning)
+FILL_BAR_CODE = "W0950"  # allocated by the wave-1 coordinator: design 0021 names no code for D1's warning
 
 
 class Result:

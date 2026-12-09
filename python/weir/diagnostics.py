@@ -557,7 +557,7 @@ backtest. A user's own `exit_on_close=` is not forced: it is capped like any
 exit."""
 
 
-EXPLANATIONS["W0916"] = """Runtime warning: fills at the open capped by the fill bar's own volume.
+EXPLANATIONS["W0950"] = """Runtime warning: fills at the open capped by the fill bar's own volume.
 
 `Capacity(open_from="fill_bar")` caps a fill at the open by the volume of the
 bar it fills on, which trades after the open. On a gapper that volume
