@@ -1,0 +1,127 @@
+"""Digests of programs without ``capacity=``, for design 0021's compatibility
+check (tests/test_capacity.py, ``Compatibility``).
+
+A program without ``capacity=`` must keep its exact IR text, fingerprint,
+outputs and snapshots (0021 D13). ``digests()`` uses only what existed before
+the capacity broker (``saved_ir``, ``ir.to_text``, the program's fingerprint,
+the engine's own output columns, the trade list's columns, a live snapshot),
+so the same code runs on the old and the new version.
+``tests/fixtures/capacity_compat.json`` holds the result on main before LUC-104
+(generated once, never regenerated):
+
+    git worktree add /tmp/before fbc3fd9   # main before LUC-104
+    cp tests/capacity_compat.py /tmp/before/tests/
+    cd /tmp/before && python scripts/build_engine.py && python tests/capacity_compat.py > capacity_compat.json
+
+The cases are design 0016's (``two_exits_compat.cases``: random strategies of
+both policies, program strategies, sleeves on panels), plus reversing
+strategies with a market-on-close argument (two exit slots, IR 10), with and
+without sleeves, and strategies that read a ``volume: Volume`` input without
+``capacity=`` (the input alone must change nothing). Data are integer random
+walks over 1024, so the digests are the same bits on every machine; programs
+with ``log`` / ``exp`` / ``pow`` record only their texts (as 0016's).
+"""
+
+import json
+import os
+import sys
+import warnings
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "python"))
+sys.path.insert(0, HERE)
+
+import weir  # noqa: E402
+from weir import WeirError, WeirWarning  # noqa: E402
+from weir.orders import Strategy  # noqa: E402
+
+from two_exits_compat import TRANSCENDENTAL, _sha, _trades, bars, panel_bars  # noqa: E402
+from two_exits_compat import cases as two_exits_cases  # noqa: E402
+
+
+def _volume(df, seed):
+    """An integer volume column (exact on every machine), with zeros and a NaN or two."""
+    rng = np.random.default_rng(seed)
+    v = rng.integers(0, 50_000, len(df)).astype(float)
+    v[rng.random(len(df)) < 0.02] = np.nan
+    return df.assign(volume=v)
+
+
+def _reversing(seed, sleeves=None):
+    """Stop-and-reverse with a market-on-close argument (two exit slots, design 0016)."""
+    from weir import Costs, Orders, Price, ema, from_entry, lag, units, where
+
+    def rules(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        f, s = ema(close, 3 + seed % 4), ema(close, 12 + seed % 5)
+        return Orders(entry=where(f > s, 1.0, -1.0), stop=from_entry(-0.01 - 0.002 * (seed % 3)),
+                      when_in_position="reverse", exit_on_close=open < lag(close, 1) * (0.996 + 0.001 * (seed % 3)))
+
+    return Strategy(rules, f"reversing{seed}", size=units(2), costs=Costs(commission_per_order=0.5, slippage=0.1),
+                    capital=20_000.0 * (sleeves or 1), sleeves=sleeves)
+
+
+def _with_volume(seed):
+    """A strategy that reads `volume` but has no `capacity=`."""
+    from weir import Costs, Orders, Price, Volume, lag, notional, rolling_mean, where
+
+    def rules(open: Price, high: Price, low: Price, close: Price, volume: Volume) -> Orders:
+        busy = volume > rolling_mean(volume, 5 + seed % 3)
+        return Orders(entry=where(busy & (close > lag(close, 1)), 1.0, where(busy, -1.0, 0.0)),
+                      exit=~busy, when_in_position=["ignore", "reverse"][seed % 2])
+
+    return Strategy(rules, f"volume{seed}", size=notional(5_000), costs=Costs(commission_pct=0.05),
+                    capital=40_000.0)
+
+
+def cases():
+    out = list(two_exits_cases())
+    for seed in range(8):
+        out.append((f"reversing{seed}", _reversing(seed), bars(400, 9000 + seed, nan_rate=0.01 * (seed % 2),
+                                                                tick=[None, 0.5][seed % 2])))
+    for seed in range(6):
+        df = panel_bars(9100 + seed)
+        out.append((f"reversing_panel{seed}", _reversing(seed, df.index.get_level_values(1).nunique()), df))
+    for seed in range(6):
+        out.append((f"volume{seed}", _with_volume(seed), _volume(bars(300, 9200 + seed), 9300 + seed)))
+    return out
+
+
+def _snapshot(s, df, engine) -> str:
+    """The live state after the first half of the bars (single instrument only)."""
+    live = s.live(engine=engine)
+    live.warmup(df.iloc[: len(df) // 2])
+    return _sha(live.state_bytes().hex())
+
+
+def digests() -> dict:
+    engines = ["python", "rust"] if weir.engine() == "rust" else ["python"]
+    out = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", WeirWarning)
+        warnings.filterwarnings("ignore", category=RuntimeWarning)
+        for name, s, df in cases():
+            try:
+                saved = "".join(line for line in s.saved_ir().splitlines(True) if not line.startswith("writer "))
+            except WeirError:
+                saved = None
+            d = {"saved": _sha(saved) if saved is not None else None, "text": _sha(s.ir.to_text()),
+                 "fingerprint": f"{s._program(None).fingerprint:016x}"}
+            if any(n.op in TRANSCENDENTAL for n in s.ir.walk()):
+                out[name] = d  # log / exp / pow come from each platform's libm: their bits differ
+                continue
+            single = "inst" not in (df.index.names or [])
+            for engine in engines:
+                res = s.backtest(df, engine=engine)
+                d[f"bars_{engine}"] = _sha(res.bars[list(s.output_names)].to_numpy())
+                d[f"trades_{engine}"] = _trades(res.trades)
+                if single:
+                    d[f"snapshot_{engine}"] = _snapshot(s, df, engine)
+            out[name] = d
+    return out
+
+
+if __name__ == "__main__":
+    json.dump(digests(), sys.stdout, indent=1, sort_keys=True)
+    print()
