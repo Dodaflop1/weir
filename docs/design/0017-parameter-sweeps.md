@@ -1,6 +1,6 @@
 # Design: parameter sweeps and overfitting statistics
 
-Status: **approved** (LUC-58, 5 December 2026), D1–D16 as proposed. **Phase 1 built** (LUC-62): the statistics of §4.2–§4.5 in `weir.research`; see [§12](#12-phase-1-as-built). **Phase 2 built** (LUC-68): `weir.sweep` and `SweepResult`; see [§13](#13-phase-2-as-built). **Phase 3 built** (LUC-76): walk-forward switching costs from holdings, the best-vs-best random-entry control and W0908; see [§15](#15-phase-3-as-built). **Phase 5 built** (LUC-77): the output selection on the long entry point, and intraday panel sweeps; see [§14](#14-phase-5-as-built). **Phase 4 built** (LUC-78): the TradingView case study's five strategies swept on real data; see [§16](#16-phase-4-as-built). Phase 6 is not built. Revised after the owner's answer on scale (thousands to tens of thousands of settings, all market types): D2 (processes), D4, D12 (sampled best-vs-best), D16 (what is kept per setting), and the estimates in §5. The measurements quoted in §5.1 and §7.2 come from throwaway scripts run on the current `main` (Rust engine, a 4-vCPU cloud VM); the scripts are described where they are used and are not committed.
+Status: **approved** (LUC-58, 5 December 2026), D1–D16 as proposed. **Phase 1 built** (LUC-62): the statistics of §4.2–§4.5 in `weir.research`; see [§12](#12-phase-1-as-built). **Phase 2 built** (LUC-68): `weir.sweep` and `SweepResult`; see [§13](#13-phase-2-as-built). **Phase 3 built** (LUC-76): walk-forward switching costs from holdings, the best-vs-best random-entry control and W0908; see [§15](#15-phase-3-as-built). **Phase 5 built** (LUC-77): the output selection on the long entry point, and intraday panel sweeps; see [§14](#14-phase-5-as-built). **Phase 4 built** (LUC-78): the TradingView case study's five strategies swept on real data; see [§16](#16-phase-4-as-built). Phase 6 is not built. **Amendment to D12 (LUC-79), approved by the owner on 8 December 2026:** the control's random entries become one shared circular shift of each setting's real entries; see [§17](#17-amendment-the-controls-random-entries-luc-79-approved). Revised after the owner's answer on scale (thousands to tens of thousands of settings, all market types): D2 (processes), D4, D12 (sampled best-vs-best), D16 (what is kept per setting), and the estimates in §5. The measurements quoted in §5.1 and §7.2 come from throwaway scripts run on the current `main` (Rust engine, a 4-vCPU cloud VM); the scripts are described where they are used and are not committed.
 
 ## 1. Problem
 
@@ -34,7 +34,7 @@ The recommended option is first.
 | D9 | A calibrated test for "the best setting is not luck" | **Add the max-statistic p-value** from the same multiplier draws: the probability that the best of the settings' Sharpe ratios under the null reaches the observed best (White's 2000 reality check, in the Gaussian-multiplier form; Hansen 2005 and Romano and Wolf 2005 refine it). It reads correctly at its stated rate, which DSR doesn't: on no-edge settings it rejected 5.5%, 7.5% and 5.8% of the time at a nominal 5% (§7.1). The phase that builds it must get all three structures within binomial tolerance (a block multiplier for serially dependent returns, studentisation if needed). | DSR alone: it can't be read as a probability of error, only as an upper bound on one. |
 | D10 | The probability of backtest overfitting | **CSCV as published** (Bailey et al. 2017): the period grid cut into S = 16 blocks, all 12,870 half/half splits, the in-sample best's relative out-of-sample rank, PBO = the share of splits where it falls at or below the median, plus the degradation slope and the probability of an out-of-sample loss (§4.4). Documented as **a measure of whether selection generalises, not a significance test**: on a random walk with a lucky path it reported 0.10 (§7.2). | PBO as a verdict on its own: a low PBO only says the in-sample winner stays near the top out of sample, which a path-wide fluke also does. |
 | D11 | Walk-forward | **Anchored by default, rolling as an option, windows in calendar time on D6's period grid.** In each training window the setting with the highest Sharpe is selected (ties to the first setting in the table; settings below `min_trades` excluded). The out-of-sample series is the selected settings' own returns over their test windows, taken from their full-history runs, minus a **switching cost** wherever the selection changes: the strategy's own costs on the notional traded from the old setting's holdings to the new one's at the boundary close. By Weir's guarantees that is exactly what deploying the selected setting at the boundary, after `warmup` on the history before it, would trade. Reported: the out-of-sample `stats()` with its interval, and per window the pick, its training and test Sharpe and its test rank among all settings, next to the same windows for the median setting and the `reference=` setting. | (a) **Restart each selected setting cold at the test window:** the indicators are warming up during the test, and the result depends on where windows start; it isn't what a deployment does. (b) **Splice with no switching cost:** free switching flatters strategies whose settings hold different positions. (c) **Simulate the switch as a portfolio of settings** (0015's broker with settings as instruments): exact fills at the next open, but a second simulation to validate. A later refinement. |
-| D12 | Composition with `random_entry_control` | **Compare the best with the best, on a sample of settings when the sweep is large:** `SweepResult.random_entry_control(runs=100, sample=200)` draws (seeded) a sample of *m* settings (all of them when there are fewer than `sample`). In each run every sampled setting gets random entries with its own count and sides (as `random_entry_control` does for one strategy), and the run records the best Sharpe among the *m*. The real best **among the same *m*** is ranked against those maxima, so both sides are a maximum over the same *m* settings. At 5,000 settings, the full comparison would be 500,000 panel backtests, about 5 hours of engine time on 4 processes; a sample of 200 costs 20,000. The whole search's luck is answered by D9's p-value, which costs seconds. `random_entry_control` on one setting picked from a sweep warns, **W0908**: "this setting was selected among N; its percentile is biased upward". | (a) The existing control on the best setting: it compares a maximum with single draws, the bias this design exists to remove. (b) The full best-vs-best over every setting: right, but infeasible at the owner's scale; allowed with `sample=None`. (c) The real best of all N against random bests of a sample: compares a maximum over N with maxima over *m* < N, which flatters the strategy. |
+| D12 | Composition with `random_entry_control` | **Compare the best with the best, on a sample of settings when the sweep is large:** `SweepResult.random_entry_control(runs=100, sample=200)` draws (seeded) a sample of *m* settings (all of them when there are fewer than `sample`). In each run every sampled setting gets random entries with its own count and sides (as `random_entry_control` does for one strategy), and the run records the best Sharpe among the *m*. The real best **among the same *m*** is ranked against those maxima, so both sides are a maximum over the same *m* settings. At 5,000 settings, the full comparison would be 500,000 panel backtests, about 5 hours of engine time on 4 processes; a sample of 200 costs 20,000. The whole search's luck is answered by D9's p-value, which costs seconds. `random_entry_control` on one setting picked from a sweep warns, **W0908**: "this setting was selected among N; its percentile is biased upward". **Amendment (§17, LUC-79, approved):** the per-setting random draws are replaced by one circular shift per run, shared by every sampled setting; the rest of D12 stands. | (a) The existing control on the best setting: it compares a maximum with single draws, the bias this design exists to remove. (b) The full best-vs-best over every setting: right, but infeasible at the owner's scale; allowed with `sample=None`. (c) The real best of all N against random bests of a sample: compares a maximum over N with maxima over *m* < N, which flatters the strategy. |
 | D13 | Guarantees | **Each row is its setting run alone**, bit for bit: the sweep calls the same compiled program through the same batch entry point as `make(**s).backtest(data)` and reduces the outputs with the same `stats()` code, so its returns, trades and statistics are the standalone ones, on both engines, whatever the number of workers. Batch == live then follows from the existing guarantee for that program, and is tested directly on sampled rows. **No lookahead in walk-forward:** the selection function receives only the training rows, and a property test truncates the data (§6). CSCV is not causal by design and is documented so. | A sweep-specific schedule (D2a, D2b): the equality would become a theorem to prove for a new schedule instead of an identity. |
 | D14 | IR and compatibility | **No new IR version, op, input kind or FFI function in phases 1–4.** The sweep is Python orchestration over today's entry points. A chosen setting saves as the ordinary program it is (`sw.program(i).save(path)`), at whatever version it needs (7, 8, 9 for 0015's portfolio, or 10 for 0016's two-exit broker). Old saved programs are untouched. Phase 5 adds an output selection to LUC-57's long entry point (additive, no bit changes). Phase 6, if it happens, would take the next free version (11 at the earliest) for internal templates that `save()` refuses. | An IR version now for templates or parameter tables: nothing in phases 1–5 needs one, and it would collide with 9 and 10, which are being taken. |
 | D16 | What is kept per setting | **Only what the statistics need, streamed as each setting finishes:** its parameters and `stats()` row (about 15 numbers), its per-period returns on D6's grid (2,520 floats for 10 years of business days, 20 KB), and its closed trades' exit periods and P&L (for walk-forward's `min_trades`, in compact arrays). The per-bar outputs, the per-instrument columns and the equity curve at bar resolution are dropped as soon as they are reduced. **The per-bar equity of the top `keep=20` settings by Sharpe** is kept as the sweep runs (a bounded heap per worker, merged in the parent), because those are the curves people look at; any other setting's full `Result` is `result(i)`, a rerun that gives the same bits (D13). Memory for 5,000 daily settings: 100 MB of returns; for 20,000 settings on 4 years of daily periods, 230 MB. | (a) Keep every setting's per-bar equity: 5,000 settings × 140,000 15-minute bars is 5.6 GB, for curves nobody reads. (b) Keep only the stats rows: the overfitting statistics need the per-period returns (D7–D11), and a sweep that can't compute them is the unadjusted kind this design replaces. |
@@ -199,6 +199,8 @@ On the period grid, with `train` and `test` as durations (`"365D"`, `"90D"`) or 
 ### 4.6 The best-vs-best random-entry control (D12)
 
 First the sample: *m* = min(`sample`, N) distinct settings drawn with `seed` (all of them with `sample=None`), and the real best among them. Then for run *j* = 1 … `runs` and each sampled setting *n* that has entries: draw as many random entries as *n* really had, with the same sides, at random bars after `start` and never the last (on panels, per instrument, as `_random_entry_control_panel` does), from a generator seeded by (`seed`, *j*, *n*), so the draws don't depend on the number of workers. Run `n.with_entries()` on them and take its Sharpe. The run's statistic is the maximum over settings. The report is the real best Sharpe's percentile among the `runs` maxima, with their median and 5th/95th percentiles, as `random_entry_control` reports for one strategy. `@portfolio` settings have no entries to replace (they have no `with_entries`, so `random_entry_control` doesn't apply to them today either); the sweep refuses them with an error that says so.
+
+**Amendment (§17, LUC-79, approved):** the per-setting draws above are biased against the real best, because they make the random settings independent while the real ones are correlated. §17 replaces them with one shared circular shift per run.
 
 **Cost.** A run is a sweep of the *m* sampled settings: 100 runs × 200 is 20,000 backtests, about 5 minutes for single-instrument 15-minute strategies on 4 processes (14 ms per setting, §5.1), and about 13 minutes for 200-instrument daily panels (0.15 s of engine time each). The full comparison over 5,000 panel settings would be 500,000 backtests, about 5 hours; it stays available as `sample=None`. The docstring prints the estimate before starting. The default is 100 runs, and the docstring prints the estimate.
 
@@ -717,9 +719,131 @@ No best setting passes once the search is counted: every DSR is below 0.95 and e
 
 **Open items.**
 
-- **The best-vs-best control's trial-count asymmetry** (LUC-79). Phase 3's control (§4.6, §15) compares the real best of correlated settings with the best of nearly independent random runs, so the two maxima are over different effective numbers of trials. Options for the owner:
-  - common random numbers, the same random entry times across the sampled settings within a run, so the random settings are as correlated as the real ones;
-  - matching the random maximum's trial count to the real settings' N_eff;
-  - per-setting percentiles in place of a maximum.
+- **The best-vs-best control's trial-count asymmetry** (LUC-79). Phase 3's control (§4.6, §15) compares the real best of correlated settings with the best of nearly independent random runs, so the two maxima are over different effective numbers of trials. A fix is approved in §17 and awaits its build. Until it is built, the case study prints the control's figures with a caveat and does not interpret them.
 
-  Until it is decided, the case study prints the control's figures with a caveat and does not interpret them.
+## 17. Amendment: the control's random entries (LUC-79, approved)
+
+**Status: approved by the owner on 8 December 2026,** including the stated exception for always-in-the-market strategies on volatility-clustered returns (§17.4). The build is LUC-79's next step. The measurements below come from throwaway scripts on the current `main`, described where they are used and not committed.
+
+### 17.1 The problem
+
+D12 compares the real best among *m* sampled settings with the best of *m* random settings, run by run, so that both sides are a maximum over the same settings. As built (§15), each sampled setting draws its random entries from its own generator, `default_rng([seed, j, n])`. Within a run, the *m* random columns are therefore independent: the correlation between two settings' random Sharpe ratios is 0.00 in every measurement below, and 0.001 on UT Bot's sweep (§16). The real settings are not independent. Neighbouring parameters enter on the same or nearby bars, and N_eff was 10.6 of 390 and 14.9 of 350 on the BTC grids.
+
+So the real side is a maximum over about N_eff effective trials, and the random side is a maximum over about *m*. The random maximum is larger for that reason alone, and the control is biased against the real best. On UT Bot's sweep the real best beat 0% of the random maxima; against maxima over 10 to 20 random settings, it beats 65–75%.
+
+### 17.2 What a fair control must do
+
+Under the null, entry timing carries no information about prices. A fair control then puts the real best at a uniform percentile among the random maxima: a mean of 50%, and the real best beating at least 95% of them about 5% of the time. To get there, the random settings must be correlated with each other as the real settings are, and each setting's random entries must look like its real ones in every way except their link to prices.
+
+### 17.3 The proposal: one shared circular shift per run
+
+In run *j*, draw one integer *u* from `default_rng([seed, j])`. For every sampled setting, take its **real** entries (the bar each entry signal fired on, and its side) and move them all forward by the same number of bars, wrapping round at the end of the room. Then rerun the setting with `with_entries()` on the moved entries, as now.
+
+- **What it keeps:** each setting's number of entries, their sides and order, their spacing and clustering, and, across settings, which settings entered on the same bar or on nearby bars. The random settings are therefore exactly as correlated with each other, in entry timing, as the real ones.
+- **What it breaks:** the link between the entries and the prices that followed them, which is the only thing the null removes.
+- **Why it is fair:** for every setting, the shifted column is the real column moved to a random place in time. The maximum over settings of a shifted run is the same kind of maximum as the real one, over the same effective number of trials.
+
+This is a rotation (toroidal shift) test, a standard null for series whose internal structure must be kept: spatial ecology, neuroscience spike trains, and climate records use it.
+
+**The rules:**
+
+- **The room** is as now: per instrument, the rows from `start` to the last but one (`_entry_plan`'s room). Its length is *R*.
+- **The entries** are rebuilt from the setting's real fills: one entry per fill, on the instrument's bar before the fill (the bar whose decision the fill executes), with the fill's side. This is how `_entry_plan` counts entries today, and it is exactly what §17.4 measured. Shifting the setting's full entry column instead (its `entry` expression on every bar) was considered and rejected: that column also holds the signals the real run ignored because a position was already open, and shifted onto flat bars they would create trades, so a random run would no longer have the setting's number of entries.
+- **The real side is the setting's unshifted rerun.** Both sides go through `with_entries()` the same way: the real best is the best of the sampled settings' Sharpe ratios with their own rebuilt entries, unshifted. For most strategies that rerun reproduces the setting's backtest exactly (8 of 10 random factory structures tried). It does not where an entry can rest or be refused: limit entries, which can rest for several bars (structure 1: −3.76 in the sweep against −7.79 rerun), and market-on-close exits with frozen levels (structure 6: −5.66 against −4.60). Ranking the table's Sharpe against shifted reruns would then compare two different things. The report gives both Sharpe ratios for the real best, and says when they differ. Reading the entry signal exactly, so that the rerun always reproduces the backtest, would remove the difference; it needs a new backtest output and is left for later.
+- **Entries before `start`:** an entry whose bar falls before `start` is placed at its offset from `start` modulo *R*, so it wraps to the end of the room. This is not rare: a fast rule trades during warm-up. On the staggered panel below, with `start` = 50, an average of 23 entries per setting wrapped on structure 3 and 7 on structure 5, and the control stayed fair.
+- **The shift.** On an instrument with room *R*, every entry moves from offset *k* to (*k* + *s*) mod *R*, where *s* = 1 + (*u* mod (*R* − 1)). The shift is never 0, so no run reproduces the real entries.
+- **Panels:** *u* is shared by every instrument. Instruments with the same room (the same rows from `start`) get the same shift, so entries that fell on the same timestamp on them stay together, and a market-wide signal stays market-wide. Instruments with different rooms, after a listing or a delisting, get different shifts from the same *u*, and their simultaneous entries are separated. A shift on the panel's timestamp grid would keep them together, but an instrument has no bar at many shifted timestamps; it is left for later. Both a shared and a per-instrument shift were fair in §17.4, on full and on staggered histories.
+- **Seeds:** a run's draws depend only on (`seed`, *j*). The result still depends on neither the number of workers nor which other settings were sampled.
+- **Runs:** the number of distinct shifts is *R* − 1. A request for more runs than that is refused with an error that says why.
+- **Unchanged:** the sample of *m* settings, the real best among them, the maximum per run, dropping NaN runs, `with_entries()` with a full `stats()`, the workers, the result's keys, and refusing portfolios and signals.
+
+### 17.4 Measurements
+
+**The setup** (throwaway, not committed):
+
+- **Strategies:** a 5 × 4 grid of `tests/sweep_factories.orders_factory` (fast 3–11, slow 15–45), in three structures (seeds 3, 5 and 8 of the factory: different exits, levels and sizing).
+- **A true null:** in each experiment, the entries are generated by the real rule on one random price path, and traded, with each setting's own exits, on a second, independent path. The entries are then correlated across settings exactly as real ones are, but carry no information about the prices they trade.
+- **Size:** 200 experiments per structure on a single instrument of 4,000 bars, and 60 on a panel of 6 instruments of 800 bars each, with full and identical histories and a shared market factor (pairwise correlation about 0.5). Each experiment ranks the real best against 40 runs, with `start` = 0.
+
+In every measurement, the real side is the unshifted rerun of the rebuilt entries, as proposed. In structures 3, 5 and 8 that rerun reproduces the backtest exactly, so it is also the table's Sharpe.
+
+With 40 runs, an exactly fair control gives a mean percentile of 50%, and puts the real best at 95% or more, or at 5% or less, 7.3% of the time each (3 of the 41 possible ranks).
+
+| Data | Structure | Control | Mean percentile (se) | ≥ 95% | ≤ 5% | Correlation of random Sharpes |
+|---|---|---|---|---|---|---|
+| Single | 3 | as built | 6.9% (1.3) | 1.0% | 83.0% | 0.00 |
+| Single | 3 | **shared shift** | **49.5% (2.0)** | 8.0% | 8.0% | 0.79 |
+| Single | 5 | as built | 31.9% (2.3) | 5.5% | 30.0% | 0.00 |
+| Single | 5 | **shared shift** | **50.1% (2.1)** | 8.0% | 8.0% | 0.23 |
+| Single | 8 | as built | 31.4% (2.3) | 4.5% | 32.5% | 0.00 |
+| Single | 8 | **shared shift** | **50.2% (2.1)** | 10.0% | 7.0% | 0.23 |
+| Panel | 3 | as built | 11.2% (3.3) | 3.3% | 76.7% | 0.00 |
+| Panel | 3 | **shared shift** | **51.8% (3.5)** | 10.0% | 1.7% | 0.80 |
+| Panel | 3 | shift per instrument | 54.2% (3.5) | 6.7% | 1.7% | 0.73 |
+| Panel | 5 | as built | 39.5% (4.3) | 6.7% | 21.7% | 0.00 |
+| Panel | 5 | **shared shift** | **54.9% (3.6)** | 11.7% | 3.3% | 0.20 |
+| Panel | 5 | shift per instrument | 53.8% (3.7) | 10.0% | 3.3% | 0.19 |
+
+- **The shared shift is fair on every case in this table**, within two standard errors of 50%, with tails near the 7.3% expected. The harder nulls below find one exception.
+- **The control as built is biased against the strategy everywhere**, worst where settings enter on the same bars (structure 3: the real best lands in the bottom 5% of the random maxima 83% of the time, when it should 7%).
+- **A shift per instrument** was also fair on panels. The shared shift is recommended because it keeps simultaneous entries together, which matters for market-wide signals.
+
+**Harder nulls.** In the runs above, the entries come from an independent path, so they are exactly a random placement, which a rotation test is bound to pass. Two harder cases:
+
+- **Entries computed on the traded path itself.** GARCH(1,1) returns (α 0.10, β 0.88: volatility clusters, but returns are not autocorrelated), and each setting's real rule run on that same path. The entries then cluster in volatile periods, with no directional edge. A shift moves them out of those periods.
+- **A staggered panel.** 6 instruments of GARCH returns sharing a market factor, each listing in the first third of 1,200 bars and delisting in the last third, with `start` = 50.
+
+| Data | Structure | Control | Mean percentile (se) | ≥ 95% | ≤ 5% | Correlation of random Sharpes |
+|---|---|---|---|---|---|---|
+| GARCH, same path (150 experiments) | 3 | as built | 5.8% (1.3) | 0.7% | 84.7% | 0.00 |
+| GARCH, same path | 3 | **shared shift** | **59.0% (2.1)** | 10.0% | 3.3% | 0.80 |
+| GARCH, same path | 5 | as built | 26.8% (2.4) | 2.0% | 36.0% | 0.00 |
+| GARCH, same path | 5 | **shared shift** | **48.6% (2.4)** | 8.0% | 7.3% | 0.19 |
+| GARCH, same path | 8 | as built | 26.7% (2.5) | 2.0% | 38.0% | 0.00 |
+| GARCH, same path | 8 | **shared shift** | **49.0% (2.4)** | 8.0% | 7.3% | 0.20 |
+| Staggered panel (80 experiments) | 3 | as built | 11.2% (2.4) | 1.2% | 71.2% | 0.00 |
+| Staggered panel | 3 | **shared shift** | **53.2% (3.3)** | 6.2% | 6.2% | 0.73 |
+| Staggered panel | 5 | as built | 33.3% (3.6) | 5.0% | 27.5% | 0.00 |
+| Staggered panel | 5 | **shared shift** | **50.4% (3.3)** | 10.0% | 6.2% | 0.16 |
+
+- **Structure 3 on the GARCH path is the one case where the shift is not fair.** It is generous to the strategy: a mean of 59.0%, four standard errors above 50%, with the real best at 95% or more in 10.0% of experiments against the 7.3% expected. Structure 3 reverses on every signal and has no stops, so it is always in the market, and moving its entries out of the volatile periods they came from changes the spread of its random Sharpe ratios. The control as built fails the same case far worse, in the other direction (5.8%).
+- **The report must say so.** A percentile near the top from the shifted control is weaker evidence for always-in-the-market strategies on markets whose volatility clusters, which is most of them. Shifting by whole volatility regimes, or matching the shifted entries' volatility to the real ones, might fix it; neither is proposed now.
+- **Everywhere else the shift is fair**, including staggered listings and entries that wrap round `start`.
+
+**Power.** A fair control must still find a real edge. In the same setup on a single instrument, half of the entries (chosen per bar, so settings entering on the same bar agree) were given the side of the next 10 bars' move after the fill, and the rest left as the rule made them. 80 experiments per structure, 40 runs each:
+
+| Structure | Control | Mean percentile (se) | ≥ 95% (detected) | ≤ 5% |
+|---|---|---|---|---|
+| 3 | as built | 98.4% (0.4) | 90.0% | 0.0% |
+| 3 | **shared shift** | **98.8% (0.3)** | **92.5%** | 0.0% |
+| 5 | as built | 66.7% (3.9) | 35.0% | 11.2% |
+| 5 | **shared shift** | **75.1% (3.2)** | **41.2%** | 2.5% |
+| 8 | as built | 67.8% (3.8) | 31.2% | 8.8% |
+| 8 | **shared shift** | **76.0% (3.1)** | **32.5%** | 2.5% |
+
+The shared shift detects the edge at least as often as the control as built, while being fair under the null. Structures 5 and 8 have stops and sizing that dilute a 10-bar edge, so both controls find it less often there; that is the strategy, not the control.
+
+**Rejected alternatives, also measured** (an earlier, smaller run: 50 experiments, 40 runs, one fixed trading path):
+
+- **One shared random stream** (option 1 in LUC-79: every setting takes the first *k* rows of one shared permutation). It over-corrects in the strategy's favour: mean percentiles of 76.5% and 78.0% on structures 5 and 8, with 20–22% of experiments at 95% or more. Settings with similar counts get identical random entries, more alike than real neighbours are.
+- **One shared shuffle of the bars** applied to the real entries. It fails on structure 3 (mean 13.9%), because settings that enter on *nearby* bars land far apart once shuffled.
+- **Matching the random maximum's trial count to N_eff** (LUC-79's option 2). Not measured: it depends on the N_eff estimate, which saturates at N when the null's expected maximum is at or above √V · e(N) (§16), exactly on small grids.
+- **Per-setting percentiles** (option 3) lose D12's point: they no longer account for the selection.
+
+### 17.5 What changes, and the caveats
+
+- **The per-setting marginal differs from `random_entry_control`'s.** The single-strategy control draws entries uniformly at random; the sweep's control moves the real pattern. So on a sweep of one setting the two give different numbers, and LUC-79's proposed test "identical settings equal the single-setting control" no longer holds. It is replaced by:
+  - on a grid of identical settings, every run's column is the same for each, so the maximum equals one setting's shifted run;
+  - a calibration test: a small version of §17.4 (one structure, enough experiments for a three-standard-error tolerance around 50%) in the test suite, slow-marked if needed;
+  - the as-built draw kept as a planted bug, caught by the calibration test.
+- **Wrap-around.** A trade open at the end of the room is moved to the start and its exit is the strategy's own, on new prices. This is the same as any other moved entry.
+- **Time of day.** A shift by whole bars moves an entry at 09:30 to any other time, as the single-strategy control's uniform draw does. An intraday strategy whose edge is "enter at the open" is therefore tested against all times of day. A shift by whole sessions would keep time of day; it is left as an option for later, not proposed now.
+- **Few runs on short data.** Only *R* − 1 distinct shifts exist; nearby shifts give similar runs when entries are sparse. On the case studies' data (thousands of bars), this does not bind.
+- **The shadow run is untouched.** The change is in `python/weir/sweep.py` only. `weir.research` (hashed by the bull-flag shadow run, fingerprint 8ba095ba62282b60) does not change; the sweep reads the plan from its own copy of the room rule.
+- **Cost:** the same number of backtests as now.
+
+### 17.6 The build, once approved
+
+1. `SweepResult.random_entry_control` with the shared shift and the real side as its unshifted rerun (§17.3), reporting the table's Sharpe beside it; the docstring and §15's bullet on the draws updated as built.
+2. Tests: the known answers (a hand-built setting's shifted column, single and panel, with wrap-around and a refused run count), the identical-settings test, the calibration test with the as-built draw as a planted bug, independence from workers and from the sample, Rust == Python for the runs.
+3. The TradingView case study's control rerun and, for the first time, interpreted; its caveat line removed. The README's sweep section updated (the README wording comes to the owner before merge).
