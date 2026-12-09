@@ -1,6 +1,6 @@
 # Design: backtests over data larger than memory, read from Parquet in chunks (LUC-93)
 
-Status: **proposed, awaiting the owner's approval.** No code until it is approved. A throwaway prototype, not committed, is measured in §3.
+Status: **proposed, awaiting the owner's approval.** No code until it is approved. The questions for the owner are in §7. A throwaway prototype, not committed, is measured in §3.
 
 ## 1. Problem
 
@@ -28,12 +28,17 @@ It is also the limit on what Weir can run. Case study 3b (7.5M panel rows) adds 
   - Weir writes no Parquet decoder of its own. pyarrow is already the frame-input dependency (`python/weir/frames.py`), and it stays optional: `read_parquet` imports it lazily, as now.
 - **D2. Same entry points, a new kind of input.**
   - `sig.backtest(weir.read_parquet(...))` works for signals, strategies and portfolios, on one instrument or on a long panel.
-  - What changes is the result (D5). There is no separate `backtest_chunked`, so sweeps (0017) and every later design take a `Chunks` wherever they take a frame. A sweep reads the data once per chunk for all its settings. Today it prepares one layout and runs many programs (0017 §5.3); chunked, it holds one stream state per setting.
+  - What changes is the result (D5). There is no separate `backtest_chunked`, so sweeps (0017) and every later design take a `Chunks` wherever they take a frame.
+  - **Sweeps.** Today a sweep prepares one layout and runs many programs over it, in worker processes (0017 D2, §5.3). Chunked, each worker reads the data once, chunk by chunk, and runs its share of the settings over each chunk, holding one `BatchRun` per setting. That multiplies the state and chunk-output terms of the memory bound by the settings a worker holds, and the whole bound by the workers (D6). Workers can bound it by taking settings in groups, at one re-read of the data per group.
 - **D3. The engine gets a resumable batch run.** This is the only engine change. Rust:
   - `Program::batch_run() -> BatchRun`, with `BatchRun::run(&mut self, inputs, out) -> Result<Overflows, TickError>`;
   - `Program::panel_batch_run(lanes) -> PanelBatchRun`, with `run(inputs, row, lane, rows, out)` (the arguments of `backtest_panel_long`, for one chunk) and `add_lanes(n)`.
 
-  Each call runs the existing blocked schedule over one chunk, starting from the state the previous call left. `Program::backtest` becomes `batch_run().run(all)`, so one code path remains. C gets the matching `weir_batch_run_*` entry points, and Python's `RustProgram` and `PyProgram` get `batch_run()`. `PyProgram` gets the same (to be scoped in phase 1; its batch keeps kernel state per node, so the change is expected to be small).
+  Each call runs the existing blocked schedule over one chunk, starting from the state the previous call left. `Program::backtest` becomes `batch_run().run(all)`, so one code path remains. C gets the matching `weir_batch_run_*` entry points, and Python's `RustProgram` and `PyProgram` get `batch_run()`.
+
+  **The Python reference engine is the oracle, decided here.** `PyProgram.batch_run()` keeps the node states `PyProgram.batch` builds today (and, for panels, `batch_panel_long`'s per-lane states) between calls, instead of starting fresh, and runs its existing column code over each chunk. Rust == Python is then checked chunk by chunk on the same chunkings (§4), as it is for whole runs today.
+
+  **No IR change.** No op, no IR version, no fingerprint and no snapshot format changes. A `BatchRun` is a schedule over the same program.
 - **D4. A chunk boundary is a block boundary.** Nothing else changes in the schedule, so bit-for-bit follows from what is already tested: results never depend on the block size (`run_blocked`, `tests/test_guarantees.py`).
 
   A panel chunk never splits a timestamp. The reader cuts at the last complete timestamp and carries the remainder into the next chunk, because `cs_*` ops and the portfolio need the whole cross-section of a row (0004 D3).
@@ -41,19 +46,22 @@ It is also the limit on what Weir can run. Case study 3b (7.5M panel rows) adds 
   This means **the panel batch schedule must be blocked in time.** Today it gathers each lane's present cells over the whole history and runs each node over the lane's whole slice; 0004 §9 says "the panel schedule is not blocked in time; its memory is the number of present cells times the number of live buffers". Under D3 each lane keeps its kernel state between calls, and a chunk is gathered per lane, run, and scattered back, with the same order of operations per lane as today.
 - **D5. Results stream out; only small things are kept.**
 
-  A chunked backtest returns a `ChunkedResult`. In memory it keeps only what is O(instruments + trades + timestamps), never O(rows):
+  A chunked backtest returns a `ChunkedResult`. In memory it keeps only what grows with instruments, trades and *periods*, never with rows:
 
-  - `stats` and the account's equity curve, one value per timestamp;
-  - the trade list, built incrementally from each chunk's rows, with an open trade carried to the next chunk;
-  - overflow and warning counts.
+  - **Per-bar equity is not kept.** For a single instrument the equity curve has one value per row, and for a panel one per timestamp; at minute bars over years either is large. The 1B-row benchmark (§5) would need about 16 GB for equity and its index. Per-bar equity, the account's included, goes to `out=` with the other per-row outputs.
+  - **Per-period bins are kept instead:** each period's closing equity on `stats()`'s `freq` grid, as sweeps keep them (0017 D6, D16). That is 2,520 values for ten years of business days.
+  - **`stats()`** is computed from those bins plus O(1) accumulators fed at bar resolution, wherever `Result.stats()` reads per-bar equity: the running peak and maximum drawdown, the first ruined bar, and the bar count for the two halves, taken from the pre-pass or the Parquet metadata. It must equal `Result.stats()` on the same rows exactly, and that is tested (§4). `stats(freq=None)`, per-bar statistics, needs `out=` and reads it back chunk by chunk.
+  - **Trades,** built incrementally from each chunk's rows, with an open trade carried to the next chunk.
+  - **Overflow and warning counts.**
 
-  The per-row outputs go to `out=`, a Parquet path written chunk by chunk with the input's index columns. With no `out=` they are dropped. A signal's `ChunkedResult` without `out=` has only the counts, so the user can tell nothing was kept.
+  With no `out=`, the per-row outputs are dropped. A signal's `ChunkedResult` without `out=` has only the counts, so the user can tell nothing was kept.
 
   Asking for per-row outputs in memory (`out=None, keep=True`) is allowed. It costs what it costs today, and the docs say so.
 - **D6. Memory bound, stated and tested.** Peak memory added by a chunked backtest is at most about
 
-  `chunk_rows × (inputs + live buffers + outputs) × 8 B + lanes × state + timestamps × account width × 8 B + trades`
+  `workers × [ chunk_rows × (inputs + settings × (live buffers + outputs)) × 8 B + settings × lanes × state + settings × (periods × 8 B + trades) ]`
 
+  - `workers` and `settings` are 1 for a plain backtest. For a sweep they are its worker processes and the settings each holds at once (D2).
   - `chunk_rows` defaults to 1M.
   - `live buffers` is the program's buffer plan (`batch::plan`).
   - `state` is the per-lane kernel state, including windows: a 20-bar window is 20 doubles per lane, and a time window is the documented allocation exception.
@@ -65,7 +73,7 @@ It is also the limit on what Weir can run. Case study 3b (7.5M panel rows) adds 
 
   | step | today | chunked |
   |---|---|---|
-  | lane order: first timestamp, then name (0004 §4) | from the grid | assigned as lanes appear. Chunks are time-ordered and a timestamp is never split, so this is the same order |
+  | lane order: first timestamp, then name (0004 §4, §11) | from the grid | **from the pre-pass:** each instrument's first timestamp, ties broken by name. Numbering lanes as they arrive would be wrong when two instruments list at the same timestamp in reverse name order. That changes lane-order `cs_*` sums and the portfolio's fill order (0015 §5.4), so chunked would differ from in-memory. A planted bug numbers lanes in arrival order (§4) |
   | lane count, for `reserve_lanes` and "more instruments than sleeves" | from the grid | from the pre-pass |
   | delisting flags: a lane's last row before the panel's last timestamp (0004 §10) | from the grid | from the pre-pass: each lane's last timestamp |
   | W0901 and W0902 (panel-wide statistics) | from the grid | from the pre-pass |
@@ -85,12 +93,17 @@ It is also the limit on what Weir can run. Case study 3b (7.5M panel rows) adds 
 
   0023's batch path (§5.1) runs its subprogram column-wise over the whole event table, then a forward cursor maps each row to its last visible event. Chunked, that pass runs once up front, and the cursor's position becomes part of `BatchRun`'s state, so each chunk continues it. It is the same cursor, the same comparison `end(t) ≥ known_at + delay` and the same order. W0918 ("events for an instrument with no rows") is decided after the last chunk.
 
-  An event table too large to hold is out of scope (§7).
+  An event table too large to hold is out of scope (§8).
 - **D9. Ordering is checked, never fixed silently.**
-  - In memory, a panel frame not sorted by time is reordered once (0004 §12). A chunked source can't be reordered without reading it all, so it must already be in time order: single instrument by timestamp, panel by timestamp then any instrument order.
+  - In memory, a panel frame not sorted by time is reordered once (0004 §12). A chunked source can't be reordered without reading it all, so it must already be in time order: single instrument by timestamp, panel by timestamp. Within a timestamp, rows may come in any instrument order, as `backtest_panel_long` already allows: lanes are numbered by the pre-pass (D7), not by row order, so this order doesn't matter.
   - The engine already rejects out-of-order cells (`CellsOutOfOrder`) and timestamps that go back. Across chunks, the first row of a chunk is checked against the last of the previous one, with the same errors.
   - The error message says how to sort the dataset (`pyarrow.dataset` or Polars `sink_parquet`).
-- **D10. Parquet read options are fixed by Weir.** The prototype found that `pyarrow.parquet.ParquetFile.iter_batches` with the default `pre_buffer=True` keeps every column chunk it has read until the iterator ends. Memory then grows by the whole file (§3). `read_parquet` passes `pre_buffer=False`. The memory test (§5) would catch a regression.
+- **D10. Parquet read options are fixed by Weir.** The prototype found that `pyarrow.parquet.ParquetFile.iter_batches` with the default `pre_buffer=True` keeps every column chunk it has read until the iterator ends. Memory then grows by the whole file (§3). Both paths are covered:
+
+  - **files:** `ParquetFile.iter_batches` is given `pre_buffer=False`;
+  - **directories and lists of files,** read through `pyarrow.dataset`: the scanner is given `fragment_scan_options=ParquetFragmentScanOptions(pre_buffer=False)`, since its default is also `True` (checked on pyarrow 26.0.1).
+
+  The memory test (§5) runs both paths and would catch a regression.
 
 ## 3. The prototype (not committed)
 
@@ -116,7 +129,9 @@ What it shows:
 
 - **Bit for bit.** Chunked output equals the full backtest's on both signals and at both chunk sizes. That holds even through the row schedule, which is the batch == live guarantee at work.
 - **Memory is bounded by the chunk:** 56–180 MB above the imports, flat over 50 chunks (RSS sampled every 10 chunks), against 2.1–4.5 GB for the full load. With the default `pre_buffer`, RSS grew by about 24 MB per chunk, the size of the columns read. Hence D10.
-- **The row schedule is the wrong engine for it:** 1.6–3× slower than the full backtest including the read. `ut_bot`'s 293 ns/row is its live `update_into` cost (§8 of 0001: 170–208 ns) plus the read. D3's resumable batch run removes that difference. A chunk boundary is a block boundary, so it should cost what the full backtest costs, plus reading. Reading alone is 5–12 ns/row here: a loop that only converts the batches to numpy takes 0.24 s for one column and 0.61 s for three, over 50M rows.
+- **The row schedule is the wrong engine for it:** 1.6–3× slower than the full backtest including the read. The 293 ns/row for `ut_bot` is not broken down. It is the row schedule's per-tick cost (`Stream::update_into` in a compiled loop measured 150–208 ns for `ut_bot` on the two hosts of 0001 §8.2), plus `LiveSignal.warmup`'s Python work per chunk, the Arrow-to-numpy conversions, the read and the hashing. Reading alone is 5–12 ns/row here: a loop that only converts the batches to numpy takes 0.24 s for one column and 0.61 s for three, over 50M rows. D3's resumable batch run should bring a chunked run to the full backtest's cost plus reading, because a chunk boundary is a block boundary. That is the expectation to verify, not a measurement.
+
+**What the prototype does not test:** D3's `BatchRun` and D4's time-blocked panel schedule don't exist yet, so it shows that chunking bounds memory and keeps the bits through today's row schedule, not the speed or the panel behaviour of the proposed engine path. The machine is host A of 0001 §8.2.
 
 Panels were not prototyped. Running them chunked needs D4's time-blocked panel schedule, which is the main engine work. `LivePanel.warmup` steps one timestamp at a time from Python and is too slow to stand in. The panel memory bound in D6 is derived from 0004 §12's measured 400 bytes per row.
 
@@ -127,6 +142,9 @@ Panels were not prototyped. Running them chunked needs D4's time-blocked panel s
 - **No lookahead.** Strengthened rather than weakened: a chunk physically cannot see a later chunk. The planted-bug suite adds a kernel whose state isn't kept between calls (fresh state per chunk), caught by chunked == whole. It also adds a panel lane renumbered per chunk, caught by the goldens.
 - **No allocation or panic on the tick path.** Unchanged, since live doesn't change. `BatchRun::run` allocates only its block buffers, at the first call or when a call brings more lanes.
 - **MSRV 1.66.** `BatchRun` is plain Rust with no new dependency.
+- **No IR change.** Saved programs, fingerprints, snapshots and goldens are untouched (D3).
+- **Results:** `ChunkedResult.stats()` equals `Result.stats()` on the same rows, and its trades equal `Result.trades`, exactly, on random strategies, portfolios and chunkings, including chunks that split an open trade or a period bin.
+- **More planted bugs:** lanes numbered in arrival order instead of from the pre-pass (D7), caught by chunked == in-memory on panels whose instruments list at the same timestamp out of name order; and a period bin closed at a chunk boundary instead of at the period's end.
 
 ## 5. Benchmark plan
 
@@ -149,7 +167,14 @@ Panels were not prototyped. Running them chunked needs D4's time-blocked panel s
 3. The pre-pass (D7), panel `ChunkedResult` (account per timestamp, trades) and portfolios.
 4. Event inputs chunked (D8), once 0023 lands. Sweeps over chunks (D2).
 
-## 7. Out of scope
+## 7. Questions for the owner
+
+1. **Require Parquet files already sorted by time?** Recommended: yes. Sorting data larger than memory is a job for the tool that wrote it, and Weir says how in the error message (D9). Within a timestamp, instruments may come in any order.
+2. **Drop the per-row outputs when no `out=` path is given?** Recommended: yes, by default. Keeping them in memory defeats the point of reading in chunks. The result still has the statistics, the trades and per-period equity, and says that nothing per row was kept. `keep=True` brings the per-row outputs back, at today's memory cost.
+3. **Read the key columns twice?** Recommended: yes. Lane order, delistings and the panel warnings need each instrument's first and last timestamp before the run starts (D7). A pass over just the timestamp and instrument columns costs one extra read of those columns, about 12 GB a year for the minute-bar panel, and keeps one entry per instrument.
+4. **Build order.** Recommended: single instruments first (phase 1), then the time-blocked panel schedule (phase 2). The panel schedule is the main engine change, and phase 1 proves the API and the guarantees before it.
+
+## 8. Out of scope
 
 - Reading other formats natively (CSV, Arrow IPC, databases). Any iterable of Arrow batches works through `weir.chunks`.
 - Event tables larger than memory.
