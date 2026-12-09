@@ -1408,7 +1408,7 @@ _SELECTING = {"lower", "higher", "nearest", "nearest_rank"}  # pick a window val
 RANK_METHODS = ("average", "min", "max")
 CO_COV, CO_CORR, CO_SLOPE, CO_INTERCEPT, CO_FITTED, CO_RESIDUAL, CO_R2 = range(7)
 CO_KINDS = ("cov", "corr", "slope", "intercept", "fitted", "residual", "r2")
-# The ops of design 0019: only the Python engine runs them until its phase 2 (the Rust kernels and the IR).
+# The ops of design 0019: IR 14 (its phase 2 added the Rust kernels and the IR).
 ROLLING_0019 = frozenset({"rord", "trord", "rco", "trco", "rmdev", "rwsum"})
 
 

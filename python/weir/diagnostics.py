@@ -389,18 +389,15 @@ evenly spaced buckets, the Rust engine runs the program, and `engine="auto"`
 picks Rust for it. A row outside the calendar's range is an error in both
 engines (a `ValueError` in a backtest, a rejected update live)."""
 
-EXPLANATIONS["W0504"] = """A signal with an operator of design 0019 can't be saved yet.
+EXPLANATIONS["W0504"] = """No longer raised: signals with an operator of design 0019 save like any other.
 
 `rolling_median`, `rolling_quantile`, `rolling_rank`, `rolling_cov`,
 `rolling_corr`, `rolling_regression`, `rolling_meandev` and `rolling_weighted`
-are new in this release, and only the Python engine runs them: phase 1 of
-design 0019 builds them in the Python reference engine, and phase 2 adds the
-Rust kernels and their IR. Until then `save()` refuses such a signal (there is
-no IR text for Rust's `Program::load` to read), `engine="auto"` runs it on the
-Python engine, and `engine="rust"` raises.
-
-Run the signal from Python: `backtest`, `live` and live snapshots work as for
-any other signal."""
+came first to the Python engine only (phase 1 of design 0019), and `save()`
+refused a signal that used them. Phase 2 added their Rust kernels and their IR
+(IR 14): such a signal now saves as IR 14, `Program::load` runs it in Rust,
+`engine="auto"` picks Rust for it, and live snapshots taken in phase 1 restore
+in both engines."""
 
 EXPLANATIONS["W0502"] = """No longer raised: cross-sectional (panel) signals save like any other.
 

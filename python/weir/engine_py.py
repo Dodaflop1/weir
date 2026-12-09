@@ -991,8 +991,8 @@ TIME_OPS = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax", "tema", "tror
 
 
 # --- design 0019: rolling order statistics, co-moments and filters ----------------
-# Only this engine runs them until phase 2 of design 0019, whose Rust kernels
-# mirror these operation for operation.
+# The Rust kernels (engine/src/rolling.rs, phase 2 of design 0019) mirror these
+# operation for operation.
 def _tkey(v):
     """IEEE total order without NaN (Rust's ``f64::total_cmp``): -0.0 sorts before +0.0."""
     return (v, math.copysign(1.0, v))
@@ -3090,8 +3090,8 @@ _TAGS = {
     "cummax": 7, "cummin": 7, "expmean": 8, "expstd": 8, "ffill": 9, "barssince": 10, "rcount": 11,
     "icumsum": 20, "irsum": 21,
     "trsum": 30, "trmean": 30, "trvar": 31, "trstd": 31, "trmin": 32, "trmax": 32, "tema": 33,
-    # design 0019: Python only until its phase 2, which must keep these tags and the kernels' state
-    # layouts exactly (so phase-1 snapshots restore in both engines), or make phase-1 snapshots fail to load
+    # design 0019: phase 2 kept phase 1's tags and the kernels' state layouts exactly (engine/src/rolling.rs),
+    # so snapshots written by phase 1 restore in both engines
     "rord": 12, "rco": 13, "rmdev": 14, "rwsum": 15, "trord": 34, "trco": 35,
     "scan": TAG_SCAN, "broker": TAG_BROKER, ACCOUNT: TAG_ACCOUNT, PORTFOLIO: TAG_PORTFOLIO, "tf": TAG_TF,
 }
