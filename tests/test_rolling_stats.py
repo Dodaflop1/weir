@@ -180,10 +180,12 @@ def linear_reference(x, n, q, t=None) -> tuple:
     """The `linear` quantile of every window, re-sorted from scratch: ``(unfused, fused)``.
 
     pandas computes it as ``lo + (hi - lo) * f``. Where its C compiler contracts that into a fused
-    multiply-add (GCC's default on aarch64, seen in CI's manylinux wheel), pandas' value is
-    ``fma(hi - lo, f, lo)``, which can differ in the last bit. Weir never fuses, on any platform, and
-    phase 2's Rust mustn't either (design 0019, §11). So `linear` is checked bit for bit against the
-    unfused value here, and pandas may differ from it by one ulp only where pandas equals the fused one."""
+    multiply-add (CI's aarch64 wheels, Linux and macOS), pandas' value is ``fma(hi - lo, f, lo)``,
+    rounded once instead of twice. The two differ by rounding, and by more than one ulp of the result
+    where the subtraction cancels (``lo < 0 < result``: the product's error is relative to ``|lo|``;
+    4 ulps on CI's macOS row). Weir never fuses, on any platform, and phase 2's Rust mustn't either
+    (design 0019, §11). So `linear` is checked bit for bit against the unfused value here, and pandas
+    may differ from it only where pandas equals the fused value exactly."""
     T = len(x)
     us = None if t is None else float(pd.Timedelta(n) / pd.Timedelta(microseconds=1))
     unfused, fused = np.full(T, NAN), np.full(T, NAN)
@@ -212,8 +214,8 @@ def linear_reference(x, n, q, t=None) -> tuple:
 
 def check_against_pandas(got, want, x, n, t=None, label=""):
     """Every output bit for bit against pandas up to the sign of a zero, except `linear` (see
-    `linear_reference`): bit for bit against the unfused reference, and pandas within one ulp of it
-    only where pandas is the fused value."""
+    `linear_reference`): bit for bit against the unfused reference, and pandas equal to it or exactly
+    to the fused value, with no bound in ulps."""
     for key, w in want.items():
         g = got[key]
         if not key.endswith("_linear"):
@@ -223,7 +225,7 @@ def check_against_pandas(got, want, x, n, t=None, label=""):
         check(bits_equal(g, unfused), f"{label} {key} (unfused reference): {first_difference(g, unfused, bits_equal)}")
         w = np.asarray(w, dtype=np.float64)
         same = (np.isnan(g) & np.isnan(w)) | (g == w)
-        fma = (w == fused) & (np.abs(w - g) <= np.spacing(np.abs(g)))
+        fma = w == fused
         check(bool(np.all(same | fma)), f"{label} {key}: pandas is neither Weir's value nor the fused one: "
                                          f"{first_difference(g, w)}")
 
@@ -634,12 +636,15 @@ class Oracles(unittest.TestCase):
             check_against_pandas(got, want, x, n, label=f"n={n}")
 
     def test_pandas_may_fuse_the_linear_quantile(self):
-        """The comparison accepts pandas' fused result (aarch64 wheels), and only that: a value one ulp off
-        that isn't the fused one still fails."""
+        """The comparison accepts pandas' fused result (aarch64 wheels), however many ulps away, and only
+        that: a value one ulp off that isn't the fused one still fails."""
         x = grid_data(0, 300)
         got, want = backtest(order_signal(2, False), x, np.zeros(300)), pandas_orders(x, 2)
         unfused, fused = linear_reference(x, 2, QS[1])
-        self.assertEqual((unfused[12], fused[12]), (-4.4175, -4.4174999999999995))  # CI's row
+        self.assertEqual((unfused[12], fused[12]), (-4.4175, -4.4174999999999995))  # CI's Linux row: 1 ulp
+        u2, f2 = linear_reference(x, 2, QS[2])
+        self.assertEqual((u2[2], f2[2]), (0.03500000000000003, 0.035))  # CI's macOS row: 4 ulps (cancellation)
+        check_against_pandas(got, dict(want, q2_linear=f2), x, 2)
         fused_pandas = dict(want, q1_linear=fused)
         check_against_pandas(got, fused_pandas, x, 2)
         off = np.array(unfused)
