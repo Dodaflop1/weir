@@ -540,7 +540,8 @@ class Strategy(Signal):
                 return None
             false = Expr("const", (), (0.0,), Bool, None)
             # the open reference is read at the decision close: its value from the bar before the fill (D2)
-            cap_args = (_open_reference(ov), volume, delist if delist is not None else false)
+            ref, latched = _open_reference(ov, ohlc)
+            cap_args = (ref, volume, delist if delist is not None else false)
         if delist is not None:
             # a delisting (the instrument's last bar) closes the position at that bar's close, whatever the
             # rule says, NaN included (LUC-64)
@@ -568,7 +569,7 @@ class Strategy(Signal):
         if self.capacity is not None:
             # design 0021: the bar's volume, and the open reference read at this close (it caps the next open's
             # fills): the live intents' max_qty and res.capacity read them
-            out["volume"], out["open_volume"] = volume, ov
+            out["volume"], out["open_volume"] = volume, latched
         if delist is not None:
             # the account: every sleeve's latest equity / cash, summed in lane order (design 0004, D7)
             nan = (Expr("const", (), (math.nan,), Category, None), Expr("const", (), (math.nan,), Bool, None))
@@ -910,11 +911,28 @@ def _length(data, cols) -> int:
     return 0
 
 
-def _open_reference(ov: Expr) -> Expr:
-    """The open reference volume the broker reads on the fill bar: ``ov`` one
-    bar back, its value at the decision close (design 0021, D1 and D2), so no
-    fill at the open reads the bar it fills on."""
-    return Expr("lag", (ov,), (1.0,), Volume, None)
+def _open_reference(ov: Expr, ohlc) -> tuple:
+    """(the open reference the broker reads on each row, the reference latched at this row's close).
+
+    The latch is ``ov``'s value at the last bar the broker stepped (one whose
+    open, high, low and close are all known): a bar with a NaN price makes no
+    decision, so it doesn't move the latch, and an order pending across it
+    still reads its decision bar's reference (design 0021, D1 and D2). The
+    broker reads the latch one row back, so no fill at the open reads the bar
+    it fills on. The ``scan``'s captures are never NaN (``ov`` is passed as
+    its NaN flag and its value with NaN as 0, latched apart), so a NaN
+    reference on a stepped bar is latched as NaN, not skipped. The live intents' ``max_qty``
+    and ``res.capacity`` read the same latch (the ``open_volume`` output)."""
+    from .expr import fillna, isnan, scan, where
+
+    o, h, l, c = ohlc
+    stepped = ~(isnan(o) | isnan(h) | isnan(l) | isnan(c))
+    missing, value = isnan(ov), fillna(ov, 0.0)
+    # two states, the NaN flag and the value: a `scan` with a NaN capture outputs NaN and keeps its state
+    was_missing, kept = scan((True, 0.0), lambda m, v: (where(stepped, missing, m), where(stepped, value, v)),
+                             unit=(Bool, Volume))
+    latched = where(was_missing, math.nan, kept)
+    return Expr("lag", (latched,), (1.0,), Volume, None), latched
 
 
 def delisting_wins(delist: Expr, rule: Expr) -> Expr:
@@ -1292,10 +1310,11 @@ def unfilled(v: dict) -> list:
             out.append({"kind": f["kind"], "requested": f["requested"], "filled": f["qty"],
                         "cut": f["requested"] - f["qty"]})
         pos = pos + f["qty"]
-    for slot, (px, why, q) in enumerate(((v["exit_price"], v["exit_reason"], v["exit_qty"]),
-                                         (v["exit2_price"], v["exit2_reason"], v["exit2_qty"]))):
+    for px, why, q in ((v["exit_price"], v["exit_reason"], v["exit_qty"]),
+                       (v["exit2_price"], v["exit2_reason"], v["exit2_qty"])):
         if q == 0.0 and math.isnan(px):  # due, but nothing filled
-            held = pos0 if slot == 0 or why != engine_py.CLOSE else v["position"]
+            # a market-on-close is the bar's last fill (in slot 1 too, after an entry): the position after the bar
+            held = v["position"] if why == engine_py.CLOSE else pos0
             out.append({"kind": EXIT_REASONS.get(why, "?"), "requested": -held, "filled": 0.0, "cut": -held})
     return out
 

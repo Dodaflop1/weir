@@ -653,11 +653,8 @@ class UncappedEquality(unittest.TestCase):
                 self.assertTrue(same(a.bars[SHARED].to_numpy(), b.bars[SHARED].to_numpy()))
                 cols = ["entry_bar", "exit_bar", "side", "qty", "entry_price", "exit_price", "reason", "pnl"]
                 pd.testing.assert_frame_equal(a.trades[cols], b.trades[cols])
-                fills = b.bars["exit_qty"].notna()
                 self.assertTrue((b.bars["impact"] == 0.0).all())
-                self.assertTrue(same(b.bars.loc[fills, "exit_qty"].to_numpy(),
-                                     -b.bars["position"].shift(1).fillna(0.0)[fills].to_numpy())
-                                or (b.bars["exit2_price"].notna() | b.bars["entry_price"].notna())[fills].any())
+                self.assertEqual(full_exit_failures(b.bars), [])
             n += len(a.trades)
         self.assertGreater(n, 500)
 
@@ -667,6 +664,41 @@ class UncappedEquality(unittest.TestCase):
 
     def test_no_cap_and_no_impact_on_positive_volumes(self):
         self.check(lambda df: np.full(len(df), 7.0), lambda seed: Capacity(None, impact=0.0))
+
+    def test_nan_volume_on_the_bars_without_prices(self):
+        """A bar with a NaN price makes no decision, so its volume (NaN here) is never an order's reference: an
+        order pending across it reads its decision bar's."""
+        def gaps(value):
+            def volume_of(df):
+                v = np.full(len(df), value)
+                v[df[["open", "high", "low", "close"]].isna().any(axis=1).to_numpy()] = np.nan
+                return v
+            return volume_of
+
+        self.check(gaps(7.0), lambda seed: Capacity(None, impact=0.0))
+        self.check(gaps(np.inf), lambda seed: Capacity(0.1, impact=0.05))
+        self.assertGreater(sum(single_data(seed)["open"].isna().sum() for seed in range(N_SINGLE)), 50)
+
+
+def full_exit_failures(b) -> list:
+    """Uncapped, every exit closes the whole position: bar by bar, in the order of its fills (an exit at the open,
+    the entry, a market-on-close), each exit quantity is minus the position before it."""
+    pos, got = b["position"].to_numpy(), b["entry_qty"].to_numpy()
+    q1, q2, r1 = b["exit_qty"].to_numpy(), b["exit2_qty"].to_numpy(), b["exit_reason"].to_numpy()
+    bad = []
+    for i in np.flatnonzero(~np.isnan(q1) | ~np.isnan(q2)):
+        p = pos[i - 1] if i else 0.0
+        events = ([q1[i]] if r1[i] != CLOSE and not np.isnan(q1[i]) else []) + \
+            ([("e", got[i])] if not np.isnan(got[i]) else []) + \
+            ([q1[i]] if r1[i] == CLOSE and not np.isnan(q1[i]) else []) + ([q2[i]] if not np.isnan(q2[i]) else [])
+        for ev in events:
+            if isinstance(ev, tuple):
+                p = ev[1]
+            elif ev != -p:
+                bad.append(f"bar {i}: an exit of {ev!r} with {p!r} held")
+            else:
+                p = 0.0
+    return bad
 
 
 class Sweeps(unittest.TestCase):
@@ -929,6 +961,18 @@ class Hand(unittest.TestCase):
         b2 = quiet(s.backtest, df2[["open", "high", "low", "close", "volume", "sig"]], engine="python").bars
         self.assertTrue(math.isnan(b2["entry_qty"].iloc[1]))
 
+    def test_a_bar_without_prices_between_the_decision_and_the_fill(self):
+        """A bar with NaN prices makes no decision: the entry decided before it fills at the next bar with prices,
+        capped by its decision bar's volume, whatever the skipped bar's volume (NaN or 0)."""
+        gap = {"open": math.nan, "high": math.nan, "low": math.nan, "close": math.nan}
+        for v in (math.nan, 0.0, 5.0):
+            for cap, want in ((None, 100.0), (0.005, 50.0)):
+                s = hand_strategy(units(100), cap=cap)
+                b = self.run_(s, [bar(10.0, v=10_000, sig=1.0), dict(gap, volume=v), bar(10.0, v=1.0), bar(10.0)])
+                with self.subTest(v=v, cap=cap):
+                    self.assertEqual(b["entry_qty"].iloc[2], want)
+                    self.assertEqual(b["open_volume"].iloc[1], 10_000.0)  # the latch didn't move
+
     def test_sizing_without_impact(self):
         """D10: a notional size is sized at the price before impact; impact applies to the capped quantity."""
         s = hand_strategy(notional(1_000.0), k=0.05)
@@ -951,6 +995,18 @@ class Hand(unittest.TestCase):
         self.assertEqual(steps[2].intents[0]["qty"], 200.0)
         self.assertEqual(steps[1].unfilled[0]["cut"], 300.0)
         self.assertEqual(steps[4].values["position"], 0.0)
+
+    def test_unfilled_market_on_close_after_an_entry(self):
+        """An entry fills at the open; the same bar's market-on-close finds no volume left (the bar's own volume
+        is 1,000, a budget of 100, all taken by the entry): its whole position is cut."""
+        s = hand_strategy(units(100), cap=0.1)
+        live = s.live(engine="python")
+        names = [n for n, _ in s.inputs]
+        rows = hand_frame([bar(10.0, v=2_000, sig=1.0, moc=1.0), bar(10.0, v=1_000), bar(10.0, v=1e12), bar(10.0)])
+        steps = [live.update(**{n: r[n] for n in names}) for r in rows[names].to_dict("records")]
+        self.assertEqual(steps[1].values["entry_qty"], 100.0)
+        self.assertEqual((steps[1].values["exit_reason"], steps[1].values["exit_qty"]), (CLOSE, 0.0))
+        self.assertEqual(steps[1].unfilled, [{"kind": "close", "requested": -100.0, "filled": 0.0, "cut": -100.0}])
 
 
 class Refusals(unittest.TestCase):
@@ -1077,10 +1133,11 @@ def all_failures(n_single=10, n_panel=6) -> dict:
         seed += 1
     u = UncappedEquality()
     u.failureException = AssertionError
-    try:
-        u.test_infinite_volumes()
-    except AssertionError as e:
-        out["uncapped"].append(str(e)[:200])
+    for name in ("test_infinite_volumes", "test_nan_volume_on_the_bars_without_prices"):
+        try:
+            getattr(u, name)()
+        except AssertionError as e:
+            out["uncapped"].append(f"{name}: {str(e)[:200]}")
     hand = Hand()
     hand.failureException = AssertionError
     for name in [n for n in dir(Hand) if n.startswith("test_")]:
@@ -1168,21 +1225,24 @@ class PlantedBugs(unittest.TestCase):
         self.caught(mock.patch.object(engine_py.Broker, "_capped", capped), {"hand", "invariants"})
 
     def test_the_open_reference_read_on_the_fill_bar(self):
-        self.caught(mock.patch.object(orders, "_open_reference", lambda ov: ov), {"intra-bar", "hand"})
+        self.caught(mock.patch.object(orders, "_open_reference", lambda ov, ohlc: (ov, ov)), {"intra-bar", "hand"})
+
+    def test_the_open_reference_lagged_by_row(self):
+        """The reference one row back, not from the last bar the broker stepped: a bar without prices between the
+        decision and the fill hands its own volume to the fill."""
+        def by_row(ov, ohlc):
+            from weir.expr import Expr
+            return Expr("lag", (ov,), (1.0,), Volume, None), ov
+        self.caught(mock.patch.object(orders, "_open_reference", by_row), {"hand", "uncapped"})
 
     def test_a_fill_volume_expression_on_the_fill_bar(self):
         """The first draft's `fill_volume=where(close > open, inf, 0)`, read on the fill bar."""
-        def ref(ov):
-            close, open_ = ref.ohlc[3], ref.ohlc[0]
-            return weir.where(close > open_, math.inf, 0.0)
+        def ref(ov, ohlc):
+            close, open_ = ohlc[3], ohlc[0]
+            fill_volume = weir.where(close > open_, math.inf, 0.0)
+            return fill_volume, fill_volume
 
-        orig = Strategy._broker
-
-        def broker(self, ohlc, o, price, adv, delist=None, volume=None):
-            ref.ohlc = ohlc
-            return orig(self, ohlc, o, price, adv, delist, volume)
-        with mock.patch.object(Strategy, "_broker", broker):
-            self.caught(mock.patch.object(orders, "_open_reference", ref), {"intra-bar", "hand"})
+        self.caught(mock.patch.object(orders, "_open_reference", ref), {"intra-bar", "hand"})
 
     def test_a_delisting_read_from_the_market_on_close_argument(self):
         """No `delist` arg: every market-on-close forced, the user's own too."""
