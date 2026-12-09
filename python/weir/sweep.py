@@ -1216,9 +1216,11 @@ _DEFAULT = object()  # walk_forward's switch_cost: holdings, or none for a signa
 
 # ----------------------------------------------------------------------------- phase 3: best vs best
 def _control_one(token, row, setting, runs, seed, start, capture=True):
-    """One sampled setting's random-entry runs (§4.6): its Sharpe in each run
-    ``j``, drawn from a generator seeded by (seed, j, row), so the draws don't
-    depend on which worker runs it. None when the setting has no entries.
+    """One sampled setting's control runs (§4.6, §17): the Sharpe of its
+    unshifted rerun, and its Sharpe in each run ``j``, its real entries moved
+    by run ``j``'s shift (drawn from (seed, j) alone, so the runs depend on
+    neither the worker nor the other settings). None when the setting has no
+    entries.
 
     ``capture``: gather the setting's warnings as (row, category, message).
     Never on threads: ``warnings.catch_warnings`` changes process-wide state,
@@ -1233,9 +1235,98 @@ def _control_one(token, row, setting, runs, seed, start, capture=True):
     return row, out, list(dict.fromkeys((row, w.category, str(w.message)) for w in caught))
 
 
-def _control_runs(token, row, setting, runs, seed, start):
-    from .research import _entry_column, _entry_plan
+def _shift_plan(res, start: int, runs: int) -> list:
+    """The setting's real entries, rebuilt from its fills (§17.3): per
+    instrument that had a fill, ``(rows, room, at, offsets, sides)``. ``rows``
+    are the instrument's own rows in time order (all of them for one
+    instrument; a panel's long-table rows); ``room`` those from ``start`` to
+    the last but one, *R* of them; ``at`` the entries' real rows (one per
+    fill, on the bar whose decision the fill executes: the instrument's last
+    bar before the fill that had prices, since a bar without them, whose
+    equity is NaN, makes no decision); ``offsets`` their places in the room,
+    (bar − start) mod *R*, so an entry before ``start`` wraps to the end of
+    the room; ``sides`` the fills' sides, from the sign of the quantity
+    filled (not the position after the fill, which is 0 when the trade also
+    closes on that bar). Raises when an instrument with entries has room for
+    fewer than ``runs`` distinct shifts (*R* − 1)."""
+    qty = res.bars["entry_qty"].to_numpy(dtype=float)
+    filled = ~np.isnan(res.bars["entry_price"].to_numpy(dtype=float))
+    priced = np.isfinite(res.bars["equity"].to_numpy(dtype=float))
+    lanes = ([(None, np.arange(len(res.bars)))] if not hasattr(res, "instruments")
+             else [(name, res._rows[name]) for name in res.instruments])
+    plan = []
+    for name, rows in lanes:
+        k = np.flatnonzero(filled[rows])  # the fills' bars, counted in the instrument's own bars
+        if not len(k):
+            continue
+        where = "" if name is None else f"instrument {name!r}: "
+        ok = np.flatnonzero(priced[rows])  # the instrument's own bars that had prices
+        i = np.searchsorted(ok, k) - 1     # the last of them before each fill
+        if i[0] < 0:
+            raise ValueError(f"{where}a fill on bar {int(k[0])} has no bar with prices before it to place its "
+                             f"entry on")
+        b = ok[i]
+        room = rows[start:len(rows) - 1]
+        R = len(room)
+        if R - 1 < runs:
+            raise ValueError(f"{where}the room after bar {start} has {R} bars, so it allows {max(R - 1, 0)} "
+                             f"distinct shifts of the entries, fewer than runs={runs} (each run is one shift, "
+                             f"and a shift of 0 would be the real entries)")
+        plan.append((rows, room, rows[b], (b - start) % R, np.sign(qty[rows[k]])))
+    return plan
 
+
+def _shift_draw(seed, j) -> int:
+    """Run ``j``'s draw *u*, shared by every sampled setting and instrument (§17.3)."""
+    return int(np.random.default_rng([seed, j]).integers(2 ** 62))
+
+
+def _shifted(plan, n: int, u: int | None) -> np.ndarray:
+    """The entry column (+1, -1, 0 over the result's ``n`` rows): the real
+    entries when ``u`` is None, otherwise each instrument's entries moved from
+    offset *k* to (*k* + *s*) mod *R* in its room, with *s* = 1 + (*u* mod
+    (*R* − 1)). Entries are written in time order, so when two land on one
+    row (an entry wrapped from before ``start`` onto a later real one's
+    place) the later one is kept."""
+    entry = np.zeros(n)
+    for _, room, at, offsets, sides in plan:
+        if u is None:
+            entry[at] = sides
+        else:
+            R = len(room)
+            to = room[(offsets + 1 + u % (R - 1)) % R]
+            _, last = np.unique(to[::-1], return_index=True)  # each row's last entry in time order
+            keep = len(to) - 1 - last
+            entry[to[keep]] = sides[keep]
+    return entry
+
+
+def _entry_input(entry, res, data, cols):
+    """An entry column as ``with_entries()`` reads it: the array for one
+    instrument, a long Series or a wide frame for a panel, matching the data
+    (as ``weir.research._entry_column`` shapes it)."""
+    if not hasattr(res, "instruments"):
+        return entry
+    import pandas as pd
+
+    from . import panel
+
+    column = pd.Series(entry, index=res.bars.index)
+    if panel.kind(data, cols) == panel.WIDE:
+        column = column.unstack(level=1).sort_index()
+    return column
+
+
+def _control_column(plan, res, data, cols, seed, j, row):
+    """Run ``j``'s entries for one setting: its real ones under run ``j``'s shared shift. (``row`` is unused:
+    the shift is the same for every setting; it is here so a test can plant the as-built per-setting draw.)"""
+    return _entry_input(_shifted(plan, len(res.bars), _shift_draw(seed, j)), res, data, cols)
+
+
+def _control_runs(token, row, setting, runs, seed, start):
+    """``(row, None)`` for a setting without entries, otherwise ``(row, (own,
+    out))``: ``own`` the Sharpe of its unshifted rerun, ``out`` its Sharpe in
+    each run."""
     ctx = _CONTEXTS[token]
     prog, extra = _build(ctx.make, setting)
     cols = {**ctx.cols, **extra}
@@ -1243,17 +1334,20 @@ def _control_runs(token, row, setting, runs, seed, start):
     if not np.isfinite(res.bars["entry_price"].to_numpy(dtype=float)).any():
         return row, None
     try:
-        plan, _ = _entry_plan(res, start)
+        plan = _shift_plan(res, start, runs)
     except ValueError as e:
         raise ValueError(f"setting {row} {setting}: {e}") from None
     probe = prog.with_entries()
+
+    def sharpe(column):
+        r = probe.backtest(ctx.data, engine=ctx.engine, **{**cols, probe.ENTRY_INPUT: column})
+        return r.stats(periods=ctx.periods, freq=ctx.freq)["sharpe"]
+
+    own = sharpe(_entry_input(_shifted(plan, len(res.bars), None), res, ctx.data, cols))
     out = np.empty(runs)
     for j in range(runs):
-        rng = np.random.default_rng([seed, j, row])
-        column = _entry_column(plan, rng, res, ctx.data, cols)
-        r = probe.backtest(ctx.data, engine=ctx.engine, **{**cols, probe.ENTRY_INPUT: column})
-        out[j] = r.stats(periods=ctx.periods, freq=ctx.freq)["sharpe"]
-    return row, out
+        out[j] = sharpe(_control_column(plan, res, ctx.data, cols, seed, j, row))
+    return row, (own, out)
 
 
 def _check_picklable(ctx, method) -> None:
@@ -1517,28 +1611,47 @@ class SweepResult:
 
     def random_entry_control(self, runs: int = 100, sample: int | None = 200, *, seed: int = 0, start: int = 0,
                              workers=None, start_method: str | None = None) -> dict:
-        """The best-vs-best random-entry control (D12, §4.6).
+        """The best-vs-best random-entry control (D12, §4.6, amended by §17).
 
         Draws ``sample`` of the distinct settings that ran (seeded by ``seed``;
-        all of them when there are fewer, or with ``sample=None``). In each of
-        ``runs`` runs, every sampled setting with entries gets as many random
-        entries as it really had, with the same sides (as
-        ``weir.research.random_entry_control`` places them; ``start`` skips
-        warm-up bars), from a generator seeded by (``seed``, run, row), and the
-        run records the best Sharpe among them. The real best **among the same
-        sample** is ranked against those maxima, so both sides are a maximum
-        over the same settings.
+        all of them when there are fewer, or with ``sample=None``). Each
+        sampled setting's entries are rebuilt from its backtest: one per fill,
+        on the bar whose decision the fill executes (the instrument's last bar
+        with prices before the fill), with the side of the quantity filled,
+        rerun with ``with_entries()``. In each of ``runs`` runs, **one shared circular
+        shift** moves every sampled setting's entries forward by the same
+        number of bars, wrapping round in the room (per instrument, the bars
+        from ``start`` to the last but one, *R* of them; an entry before
+        ``start`` wraps to the end): run *j* draws one number *u* from
+        (``seed``, *j*) and the shift is 1 + (*u* mod (*R* − 1)), never 0. So the
+        random settings keep their real entries' number (less the rare entry
+        wrapped onto a later one's bar), sides, spacing and
+        overlap with each other, and only lose their link to the prices; each
+        run records the best Sharpe among them. The real best is the best
+        **unshifted rerun among the same sample**, ranked against those
+        maxima: both sides are a maximum over the same, equally correlated,
+        settings. On a panel, instruments with the same room get the same
+        shift. More ``runs`` than *R* − 1 (the distinct shifts) are refused.
 
-        It costs ``runs`` backtests per sampled setting with entries: 100 runs
-        of 200 settings are 20,000 (§4.6 estimates their time); ``backtests``
-        in the result counts them. ``workers`` and ``start_method`` are the
-        sweep's: the result doesn't depend on them.
+        The rerun is usually the setting's backtest exactly; it can differ
+        where an entry rests (a limit entry, whose level depends on the bar it
+        was placed on). The result gives both: ``sharpe`` is the
+        rerun's, the one that is ranked, and ``table_sharpe`` the table's.
+        The percentile is weaker evidence for a strategy that is always in
+        the market on volatility-clustered prices: there the shift is
+        somewhat generous to it (design 0017, §17.4).
 
-        Returns ``sharpe`` (the real best's), ``best`` (its row), ``sample``
-        (the rows drawn), ``with_entries`` (how many of them had entries),
-        ``runs`` (each run's maximum), ``percentile`` (of the runs' maxima the
-        real best beats), ``median``, ``p5``, ``p95`` and ``backtests``.
-        Portfolios and signals have no entries to replace, and are refused."""
+        It costs ``runs`` + 1 backtests per sampled setting with entries
+        (§4.6 estimates their time); ``backtests`` in the result counts them.
+        ``workers`` and ``start_method`` are the sweep's: the result doesn't
+        depend on them, nor on which other settings were sampled.
+
+        Returns ``sharpe`` (the real best's rerun), ``table_sharpe`` (its
+        table Sharpe), ``best`` (its row), ``sample`` (the rows drawn),
+        ``with_entries`` (how many of them had entries), ``runs`` (each run's
+        maximum), ``percentile`` (of the runs' maxima the real best beats),
+        ``median``, ``p5``, ``p95`` and ``backtests``. Portfolios and signals
+        have no entries to replace, and are refused."""
         if self.kind != "strategy":
             raise ValueError(f"a sweep of a {self.kind} has no entries to replace (only a @strategy has "
                              f"with_entries()), so the random-entry control doesn't apply to it")
@@ -1557,11 +1670,8 @@ class SweepResult:
         else:
             rng = np.random.default_rng(seed)
             chosen = sorted(int(i) for i in rng.choice(distinct, size=int(sample), replace=False))
-        sr = t["sharpe"].astype(float).to_numpy()[chosen]
-        if np.isnan(sr).all():
+        if np.isnan(t["sharpe"].astype(float).to_numpy()[chosen]).all():
             raise ValueError("no sampled setting has a Sharpe ratio (none of them trades)")
-        best = chosen[int(np.nanargmax(sr))]  # the first of ties
-        own = float(t.at[best, "sharpe"])
         mode, n = _workers(workers)
         method = _start_method(start_method) if mode == "processes" else None
         token = uuid.uuid4().hex
@@ -1581,15 +1691,22 @@ class SweepResult:
                 per[row] = out
         if not per:
             raise ValueError("no sampled setting has an entry")
-        M = np.vstack([per[r] for r in sorted(per)])  # sampled settings x runs
+        rows = sorted(per)
+        reruns = np.array([per[r][0] for r in rows])
+        if np.isnan(reruns).all():
+            raise ValueError("no sampled setting's rerun has a Sharpe ratio")
+        best = rows[int(np.nanargmax(reruns))]  # the first of ties
+        own = float(per[best][0])
+        M = np.vstack([per[r][1] for r in rows])  # sampled settings x runs
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)  # a run where every Sharpe is NaN: NaN
             maxima = np.nanmax(np.where(np.isnan(M), -np.inf, M), axis=0)
         maxima[np.isneginf(maxima)] = np.nan
         msgs.emit(stacklevel=2)
         from .research import _ranked
-        return {"sharpe": own, "best": best, "sample": chosen, "with_entries": len(per), "runs": maxima,
-                "backtests": int(runs) * len(per), **_ranked(own, maxima)}
+        return {"sharpe": own, "table_sharpe": float(t.at[best, "sharpe"]), "best": best, "sample": chosen,
+                "with_entries": len(per), "runs": maxima, "backtests": (int(runs) + 1) * len(per),
+                **_ranked(own, maxima)}
 
     def percentile(self, i) -> float:
         """The share of the other settings (with a Sharpe ratio) that setting *i* beats, in percent."""
@@ -1608,7 +1725,8 @@ class SweepResult:
         switching cost from the picks' holdings unless ``switch_cost=`` says
         otherwise (``walk_forward_switch_cost`` names the model); and, given
         ``control_runs``, the best-vs-best random-entry control on a sample
-        of ``control_sample`` settings (it runs ``control_runs`` backtests per
+        of ``control_sample`` settings, with the real best's rerun and table
+        Sharpe ratios and a note when they differ (it runs ``control_runs`` + 1 backtests per
         sampled setting, so it is off by default). A statistic that can't be
         computed (too few periods, every setting flat) is NaN, with the reason
         under ``notes``."""
@@ -1659,7 +1777,14 @@ class SweepResult:
             try:
                 c = self.random_entry_control(runs=control_runs, sample=control_sample, seed=seed, workers=workers)
                 out["control_sample"] = len(c["sample"])
+                out["control_best"] = c["best"]
                 out["control_best_sharpe"] = c["sharpe"]
+                out["control_best_table_sharpe"] = c["table_sharpe"]
+                if not (c["sharpe"] == c["table_sharpe"]
+                        or (math.isnan(c["sharpe"]) and math.isnan(c["table_sharpe"]))):
+                    notes.append(f"random_entry_control: the real best (row {c['best']}) rerun on its rebuilt "
+                                 f"entries has a Sharpe of {c['sharpe']:.4f}, its backtest {c['table_sharpe']:.4f} "
+                                 f"(a limit entry rested, for example); the rerun's is ranked")
                 out["control_percentile"] = c["percentile"]
                 out["control_median"] = c["median"]
             except ValueError as e:
