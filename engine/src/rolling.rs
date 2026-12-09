@@ -747,6 +747,48 @@ impl RollCo {
         self.m.value(self.kind, self.has_x, x, y)
     }
 
+    /// The column schedule: `step` over each pair, with the steady state (full
+    /// window, every pair in it complete and finite, no recompute due, a finite
+    /// pair arriving) in a tighter loop. That loop does exactly what `step`
+    /// does there, in the same order: `remove` with k = n - 1 (so never the
+    /// k = 0 reset), `add` with k = n (so never a new pivot), then the same
+    /// output, as `RollVar::run`.
+    pub fn run(&mut self, ys: &[f64], xs: &[f64], out: &mut [f64]) {
+        let n = self.n;
+        let mut i = 0;
+        while i < ys.len() {
+            if self.count == n && self.nans == 0 && self.infs == 0 {
+                // stop before the tick that wraps the head (it recomputes) and at a pair that isn't finite
+                let (mut m, mut head, mut row) = (self.m, self.head, self.row);
+                let (kind, has_x) = (self.kind, self.has_x);
+                let (bx, by) = (&mut self.bx[..n], &mut self.by[..n]);
+                while i < ys.len() && head + 1 < n {
+                    let y = ys[i];
+                    let x = if has_x { xs[i] } else { row as f64 };
+                    if !(x.is_finite() && y.is_finite()) {
+                        break;
+                    }
+                    if !has_x {
+                        row += 1;
+                    }
+                    m.remove(bx[head], by[head]);
+                    bx[head] = x;
+                    by[head] = y;
+                    m.add(x, y);
+                    head += 1;
+                    out[i] = m.value(kind, has_x, x, y);
+                    i += 1;
+                }
+                (self.m, self.head, self.row) = (m, head, row);
+                if i == ys.len() {
+                    break;
+                }
+            }
+            out[i] = self.step(ys[i], xs[i]);
+            i += 1;
+        }
+    }
+
     pub(crate) fn save(&self, w: &mut Writer) {
         for (&a, &b) in self.bx.iter().zip(&self.by) {
             w.f64(a);
@@ -944,11 +986,7 @@ impl Co {
     /// Column schedule: the same `step` over the whole history (`ts` is empty for a count window).
     pub fn run(&mut self, ys: &[f64], xs: &[f64], ts: &[f64], out: &mut [f64]) {
         match self {
-            Co::Roll(k) => {
-                for ((o, &y), &x) in out.iter_mut().zip(ys).zip(xs) {
-                    *o = k.step(y, x);
-                }
-            }
+            Co::Roll(k) => k.run(ys, xs, out),
             Co::Time(k) => {
                 for (((o, &y), &x), &t) in out.iter_mut().zip(ys).zip(xs).zip(ts) {
                     *o = k.step(y, x, t);
