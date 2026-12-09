@@ -165,6 +165,17 @@ def pandas_orders(x, n, t=None) -> dict:
     return out
 
 
+def fused_multiply_add(a, b, c) -> float:
+    """``a * b + c`` rounded once, as a fused multiply-add: exact rationals, then CPython's correctly
+    rounded ``float(Fraction)``, so it needs no ``math.fma`` (Python 3.13+) and matches it bit for bit."""
+    if not (math.isfinite(a) and math.isfinite(b) and math.isfinite(c)):
+        return a * b + c  # an infinity or NaN: the same either way
+    out = float(Fraction(a) * Fraction(b) + Fraction(c))
+    if hasattr(math, "fma"):
+        assert out == math.fma(a, b, c) or (out == 0.0 and math.fma(a, b, c) == 0.0)
+    return out
+
+
 def linear_reference(x, n, q, t=None) -> tuple:
     """The `linear` quantile of every window, re-sorted from scratch: ``(unfused, fused)``.
 
@@ -195,7 +206,7 @@ def linear_reference(x, n, q, t=None) -> tuple:
             continue
         lo, hi = s[j], s[j + 1]
         unfused[i] = lo + (hi - lo) * (f - j)
-        fused[i] = math.fma(hi - lo, f - j, lo) if hasattr(math, "fma") else unfused[i]
+        fused[i] = fused_multiply_add(hi - lo, f - j, lo)
     return unfused, fused
 
 
