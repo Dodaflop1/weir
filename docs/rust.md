@@ -80,7 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `LoadError` | When |
 |---|---|
 | `Io` | The file can't be read. |
-| `UnsupportedVersion { found, min, max, writer }` | The file's IR version is outside what this engine reads (IR 1 to 13). For a newer file the message names the Weir that wrote it and says to upgrade `weir-signals`. |
+| `UnsupportedVersion { found, min, max, writer }` | The file's IR version is outside what this engine reads (IR 1 to 14). For a newer file the message names the Weir that wrote it and says to upgrade `weir-signals`. |
 | `Parse { line, message }` | Malformed text: a bad token, a missing declaration, an argument used before it is defined, bytes that aren't UTF-8, ... |
 | `Unsupported { line, op }` | A feature this engine doesn't run. No file gives it today (panel programs ran into it until design 0004's phase 3); it is kept for features added later. |
 | `NeedsPython { line, feature }` | A `derived` line: a calendar field, which only Python computes (see W0501). |
