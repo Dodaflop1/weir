@@ -1,7 +1,8 @@
 //! The fixed programs the `update` and `panel_update` targets drive: golden
 //! files of every op family (windows, scans, time windows, conditions, fixed
 //! point, strategies, `cs_*` ops, a panel strategy, a portfolio, and higher
-//! timeframes on calendar tables with gated nodes and `fresh` on a panel).
+//! timeframes on calendar tables with gated nodes and `fresh` on a panel, and
+//! design 0019's rolling ops on count and time windows and a timeframe).
 
 use weir_signals::Program;
 
@@ -11,14 +12,14 @@ macro_rules! golden {
     };
 }
 
-const TEXTS: [&str; 24] = golden![
+const TEXTS: [&str; 25] = golden![
     "v1_windows", "v2_scan", "v3_time_windows", "v4_conditions", "v5_fixed_point", "v6_panel", "v7_fixed_point",
     "v7_mean_rev", "v7_scan", "v7_strategy", "v7_panel_cs", "v7_panel_ticked", "v8_panel_strategy", "v9_portfolio",
     "v10_reverse_on_close", "v10_panel_reverse", "v9_portfolio_lots", "v11_portfolio_ticks", "v12_utc", "v12_dst",
-    "v12_xnys", "v12_cmes", "v12_xhkg", "v13_timeframes",
+    "v12_xnys", "v12_cmes", "v12_xhkg", "v13_timeframes", "v14_rolling",
 ];
 
-/// Where a program with timeframes (IR 12 and 13) starts its timestamps: inside
+/// Where a program with timeframes (IR 12 to 14) starts its timestamps: inside
 /// every golden's calendar table (29 May 2024).
 const TF_T0: f64 = 1.717e15;
 
