@@ -1,4 +1,108 @@
 {
+ "capacity0": {
+  "bars_python": "d7ab912112632f625cd92904b9e349e304b031492bef52609f24d702cfa06592",
+  "fingerprint": "df8e889a57f0ac5f",
+  "phase1": true,
+  "saved": null,
+  "snapshot_python": "aa6c1852e03643f9412ae813ec3bfa03972b5f4113d0f763ba5a2f42d29ee1e1",
+  "text": null,
+  "trades_python": "9d5256f5a32650c24a78e2ebd412df1dba8d3ad025593914dbb4d4cca21fb123"
+ },
+ "capacity1": {
+  "bars_python": "4d186281f1e890d8635f2bb00554f74b0592999c38f83da917bd02fc3a3a7519",
+  "fingerprint": "c4b17adc160aa6a7",
+  "phase1": true,
+  "saved": null,
+  "snapshot_python": "e1fc4fc2165efda31ba6a451712152eabbc27e8bc1ba94a43141482f1aa8805c",
+  "text": null,
+  "trades_python": "cc4c4da8b94b4b4346c09c2f7edadc8c513c4d938177f1314f57f92ddbec0156"
+ },
+ "capacity2": {
+  "bars_python": "1ee2f8a61796e0c074264c061d3fc4851029d4c3515adcf1c23b05889867524a",
+  "fingerprint": "916001570fef113f",
+  "phase1": true,
+  "saved": null,
+  "snapshot_python": "28b1295821b808d6efabccc191cade6fa343db737c7f2e08cb19ebf15f6f0d5b",
+  "text": null,
+  "trades_python": "a0bdfed9d394f92b5ded2efd31956a3a081cbc0bab0b928397abff247baf631f"
+ },
+ "capacity3": {
+  "bars_python": "8b8a052efc10e7a34adbd2d3c813bf5878f49b29383032ad6b0fc044095129fc",
+  "fingerprint": "06153468c48cbf1a",
+  "phase1": true,
+  "saved": null,
+  "snapshot_python": "4ed1602f7e6ade59e59458d8119e081bc907548b93e0129e626f46da5f0fcc10",
+  "text": null,
+  "trades_python": "048fb1b1ea8eee73f2ade0e85d852a1bf3a747bfc43c2197fac9c175251b703f"
+ },
+ "capacity4": {
+  "bars_python": "7d613dd8d6ed052ac91e830ca45b6511da1fd7dfa4970af470ed78195375b925",
+  "fingerprint": "bb8dd92a6aa010e9",
+  "phase1": true,
+  "saved": null,
+  "snapshot_python": "d9b5c0480b2d9369c38e92e4d36c6738789e9af535f3cf7f4559a6ab764b1c0b",
+  "text": null,
+  "trades_python": "ee437759d203caf9a27db2f0950308a2f713632b66a7b9ed637856997b6b1365"
+ },
+ "capacity5": {
+  "bars_python": "9b57c7c9f74f2060ec4e4c46f5db4d0029b6d160b3b45c097acf2321c08031b3",
+  "fingerprint": "feac6526244c919b",
+  "phase1": true,
+  "saved": null,
+  "snapshot_python": "7ae66f6e2d219db8bab7105e0a3df4aa3ec19dab22846279d8d6b567999b53c7",
+  "text": null,
+  "trades_python": "6c5972817c668d085212d42dcd9a5478225afb88427799d8a5d39603b2ad01a7"
+ },
+ "capacity6": {
+  "bars_python": "1eec0ea2304eeaa231461fc125df5396338e008845c3ce7665a4392b30f2d56a",
+  "fingerprint": "7678953b024b2e80",
+  "phase1": true,
+  "saved": null,
+  "snapshot_python": "81a40b2cebf0c72ec052fee3ae71df3a858a5bf38311330f4ed762e56975beb2",
+  "text": null,
+  "trades_python": "a47d0475fb76584c811a3de352ef68f171b00a028b638de018b6db2eaa687bdc"
+ },
+ "capacity7": {
+  "bars_python": "b56fa38724b38696e8dcc5476ad2498abf17fb9c1fde5d712b7033fa156baaaf",
+  "fingerprint": "59c58103a9cdb7ad",
+  "phase1": true,
+  "saved": null,
+  "snapshot_python": "2eaf10272b0629853556d319a53c6d5f6aca3a5a06a5e1c607c340efc864a232",
+  "text": null,
+  "trades_python": "1835dda73a418b00d77982fdf9e87fd5053110d21f91aa856f42316cc31ab673"
+ },
+ "capacity_panel0": {
+  "bars_python": "763b7c83249f3df29113521efa7a53dcbe8ddab90474c5b8a8d10e01d18bfe5a",
+  "fingerprint": "c8c7ecd293d3e733",
+  "phase1": true,
+  "saved": null,
+  "text": null,
+  "trades_python": "0efaa2891e51dd217fb032d85cc0ca64dc2e3ebc1c10dac9434e5cdff65992f4"
+ },
+ "capacity_panel1": {
+  "bars_python": "a798b0fcb76a2a0709df5f7e00f2ec841aa94c7a623c7b41b0d4ff9688d0e0fa",
+  "fingerprint": "1013ed7b8acd6a62",
+  "phase1": true,
+  "saved": null,
+  "text": null,
+  "trades_python": "1f9445cdbcdaf446d1fb954975ae7b10e50614f9e157f8b06eb6b9502fc76272"
+ },
+ "capacity_panel2": {
+  "bars_python": "ac872896f013f1112ba3fb2692f95796ee56fb4c2e595990db32440262cfcbd5",
+  "fingerprint": "9b6d21ba1a059394",
+  "phase1": true,
+  "saved": null,
+  "text": null,
+  "trades_python": "08a86b6b928f40a394df898258b56d6423241405fddf9366c3259eb13f58401b"
+ },
+ "capacity_panel3": {
+  "bars_python": "b529822072c574eb94f535bf1ba8615925a3a620bbc8c88313205b00e9354197",
+  "fingerprint": "7409e032ececf108",
+  "phase1": true,
+  "saved": null,
+  "text": null,
+  "trades_python": "1d8e7b2159a55ce72fc2b92e9eae02f13abcca29e1219d281a6990cf17dad494"
+ },
  "momentum_panel0": {
   "bars_python": "63c7ffd971c200b803a9c2e88cb1959941bc848cb6cbce367c2396eb2e6c8387",
   "bars_rust": "63c7ffd971c200b803a9c2e88cb1959941bc848cb6cbce367c2396eb2e6c8387",
@@ -1231,6 +1335,99 @@
   "text": "f1b33841226d42d1da907084743804863dced3028035d0185d8f5d36eba6be35",
   "trades_python": "f69dee900839b57b28aa58efadde98bfe36f92eb91c6a459b5938dcb0f349d65",
   "trades_rust": "f69dee900839b57b28aa58efadde98bfe36f92eb91c6a459b5938dcb0f349d65"
+ },
+ "rolling0": {
+  "bars_python": "f822a4858ef734816428ec51774d59ee45febb79dcb0f639eb0fb7f4f6cab8a0",
+  "bars_rust": "f822a4858ef734816428ec51774d59ee45febb79dcb0f639eb0fb7f4f6cab8a0",
+  "fingerprint": "08dc89aa8bae72da",
+  "saved": "a0cd3074acda073e615b7112f212bf0eb5b0ef8bea1f90228de766d202395ce8",
+  "snapshot_python": "925808399543d3d92547aaa57c6e182a3c93bd80a2beed03cdbb921933013a13",
+  "snapshot_rust": "925808399543d3d92547aaa57c6e182a3c93bd80a2beed03cdbb921933013a13",
+  "text": "576566f2fe90e73f05ac8def2ef130ee2e7a4d88751e554783564c5a23ae812b",
+  "trades_python": "f4dfc05b5e15bd2d0efd10f59ac1c7eb917a14e45ad4f8b9d1af52009567c607",
+  "trades_rust": "f4dfc05b5e15bd2d0efd10f59ac1c7eb917a14e45ad4f8b9d1af52009567c607"
+ },
+ "rolling1": {
+  "bars_python": "fb2099fd5ccf918ee1971be7419a8d60fb3008cf76caca9399da49cefd0ce449",
+  "bars_rust": "fb2099fd5ccf918ee1971be7419a8d60fb3008cf76caca9399da49cefd0ce449",
+  "fingerprint": "7523b0a808258107",
+  "saved": "f8b34137bcc91d83ccaf9a595969d68446ac6c5843a78420b85861dfe801e5e7",
+  "snapshot_python": "80053efbf79951ff7fbefd120a863ccf8032e5e95302bebe5ddefee0dd2a4f1b",
+  "snapshot_rust": "80053efbf79951ff7fbefd120a863ccf8032e5e95302bebe5ddefee0dd2a4f1b",
+  "text": "8e9289735ac3549685bc9d83e9dcef0e1425acad258e6f94b8efc1794c735e01",
+  "trades_python": "1e522b72176e3b30ae3e4f5eb04488ee72120e4eb8ffe3b22b2b7eb547409953",
+  "trades_rust": "1e522b72176e3b30ae3e4f5eb04488ee72120e4eb8ffe3b22b2b7eb547409953"
+ },
+ "rolling2": {
+  "bars_python": "d7588a4c9508565846f4df90e3c2c0ba0dc4384daecc84f66be1217b707d1a26",
+  "bars_rust": "d7588a4c9508565846f4df90e3c2c0ba0dc4384daecc84f66be1217b707d1a26",
+  "fingerprint": "1ade192f7a14732b",
+  "saved": "717c61b26ae5e81713d1125a292641dbe35d12336b90f6e6ce4d60605f713ef6",
+  "snapshot_python": "cbcd6b66f90b82e65e9e769de4b18fb41d01fad653b7d7fbac1f580dbfa051f4",
+  "snapshot_rust": "cbcd6b66f90b82e65e9e769de4b18fb41d01fad653b7d7fbac1f580dbfa051f4",
+  "text": "1fae4a593ec12509815e8f3694b874d4996480d6885232c18a34bb2d93eb20f5",
+  "trades_python": "294d509c70e08b23734b895ebc07a9091ff3f5c3cea9951b3a28512dbb40fec4",
+  "trades_rust": "294d509c70e08b23734b895ebc07a9091ff3f5c3cea9951b3a28512dbb40fec4"
+ },
+ "rolling3": {
+  "bars_python": "a060a1ab1d21d3b09900345b9632fad6761ce78320dc3c51ac27d1ae5f14fe1b",
+  "bars_rust": "a060a1ab1d21d3b09900345b9632fad6761ce78320dc3c51ac27d1ae5f14fe1b",
+  "fingerprint": "19a9da95bd10de19",
+  "saved": "3d0d6bec2c9e6ddec208bea48729628c445fe87b14b9c247a2dc4ecfb5b1d4bd",
+  "snapshot_python": "8bafbe52bbba0647d67f3f8fabdf3bafc64558020689a3dbca54041d122749bc",
+  "snapshot_rust": "8bafbe52bbba0647d67f3f8fabdf3bafc64558020689a3dbca54041d122749bc",
+  "text": "9e681860805bc9a299884908ada9dfa3cca7a8c48e1d1a171bfb4093b2ba7fc8",
+  "trades_python": "836795a0d8fa73bd65a3839853f837f720e6b7e6ad8abee82d402ce57f713a95",
+  "trades_rust": "836795a0d8fa73bd65a3839853f837f720e6b7e6ad8abee82d402ce57f713a95"
+ },
+ "rolling4": {
+  "bars_python": "65b0b0972e6b0cbf1fcf7967a38d68d578cd862447a9b08c5f115656d76fc755",
+  "bars_rust": "65b0b0972e6b0cbf1fcf7967a38d68d578cd862447a9b08c5f115656d76fc755",
+  "fingerprint": "3e980dbc0a93cfc1",
+  "saved": "aa270c2f2c3753680320f10a69962b82f90b1313927952b367562e88fd0f1b45",
+  "snapshot_python": "cb2c35f42f7bb95da0b21cb214a4e954b9d4f172ce5848db7b6944b68b97c264",
+  "snapshot_rust": "cb2c35f42f7bb95da0b21cb214a4e954b9d4f172ce5848db7b6944b68b97c264",
+  "text": "4057755dfcf1d1a4a4058c428fb928446daf706d91e0b3900e515e83ee6d27cc",
+  "trades_python": "8d9e98e231ccc50d0eedda1926c110a2fb2eede6696e680fc76b19923a8c8126",
+  "trades_rust": "8d9e98e231ccc50d0eedda1926c110a2fb2eede6696e680fc76b19923a8c8126"
+ },
+ "rolling5": {
+  "bars_python": "d0c0e2677848ab8d0490080b3e1341d1afb89071a782f439975f1f17df2846b2",
+  "bars_rust": "d0c0e2677848ab8d0490080b3e1341d1afb89071a782f439975f1f17df2846b2",
+  "fingerprint": "7523b0a808258107",
+  "saved": "0ecd622a1a1a6caf14b853a3bfb0b95f64d81568711e0b3d602e6a874c8a7a66",
+  "snapshot_python": "6590163b497788b267665eb13b6a39aa43ae94c4c6dc45cf0b8b4c32446d9382",
+  "snapshot_rust": "6590163b497788b267665eb13b6a39aa43ae94c4c6dc45cf0b8b4c32446d9382",
+  "text": "8e9289735ac3549685bc9d83e9dcef0e1425acad258e6f94b8efc1794c735e01",
+  "trades_python": "096352ee350f679b8ffd177bb34977c04e3fa981ad18b162b43b238f9dd865af",
+  "trades_rust": "096352ee350f679b8ffd177bb34977c04e3fa981ad18b162b43b238f9dd865af"
+ },
+ "rolling_panel0": {
+  "bars_python": "ac6d2cb561be969dca8db05fe8ec91f9a956604fcdf03c8781486077d3599dfb",
+  "bars_rust": "ac6d2cb561be969dca8db05fe8ec91f9a956604fcdf03c8781486077d3599dfb",
+  "fingerprint": "07bd634e7c0d6b7b",
+  "saved": "94ac03fa401b8ec2ff815c59ceeb1bfd90c1ea657170ed9ca76f18f83c0dfd3c",
+  "text": "df53e2b8cc09abc087c8e9a36c3a3266fadb5329dde48651d1c1c573ab8c8e78",
+  "trades_python": "d24ce87f6b5a63ad3ce7568deef8f7086af229288a183d4befbdb27b02f7e0f9",
+  "trades_rust": "d24ce87f6b5a63ad3ce7568deef8f7086af229288a183d4befbdb27b02f7e0f9"
+ },
+ "rolling_panel1": {
+  "bars_python": "5de055a60d95002b117df23fcf40ae4f4e36f025248d4e27936dd0451d6b1924",
+  "bars_rust": "5de055a60d95002b117df23fcf40ae4f4e36f025248d4e27936dd0451d6b1924",
+  "fingerprint": "66f0f3f461a89d52",
+  "saved": "fbf27d45ca7df45c365e11111566ee12bcf99539729756fe9525232b028f3a16",
+  "text": "269088956b7c85b86346b99555122f811ad2ff6d37c6b60e4cf0dfd4f1fe3cf9",
+  "trades_python": "0547778a0399285ddf02c40fccb0048a5cbb246586707d154d3005acebba5317",
+  "trades_rust": "0547778a0399285ddf02c40fccb0048a5cbb246586707d154d3005acebba5317"
+ },
+ "rolling_panel2": {
+  "bars_python": "272f4a6ec770b5400d8e6afe62eafed1548578cb2bef191dd9647a97ec204c47",
+  "bars_rust": "272f4a6ec770b5400d8e6afe62eafed1548578cb2bef191dd9647a97ec204c47",
+  "fingerprint": "393915e9919d6026",
+  "saved": "2ca6869ed19d36f414fa2dacd5b22c5867ffd2da3b82657513815ad93cfb1f98",
+  "text": "fd3a41902d5b3fa9cf72a6a9b0e072471bbfc6dddb9972704ed66de4badbc1cd",
+  "trades_python": "0383714c141df8a05023aa106717363d309f3822359d87ba2afbfd681031a162",
+  "trades_rust": "0383714c141df8a05023aa106717363d309f3822359d87ba2afbfd681031a162"
  },
  "volume0": {
   "bars_python": "1aa669ff4aca343d9377765fcb19395ad8faa411afe7edb053132934e0cb0fd8",

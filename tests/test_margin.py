@@ -1739,6 +1739,11 @@ class Compatibility(unittest.TestCase):
             for key, value in d.items():
                 if key.endswith("_rust") and weir.engine() != "rust":
                     continue
+                if value is None:
+                    # recorded when the program had no IR text (a capacity strategy before design 0021's phase 2,
+                    # #138): its saved text and to_text() are new, and its outputs, fingerprint, trades and
+                    # snapshots are still checked
+                    continue
                 with self.subTest(case=name, key=key):
                     self.assertEqual(now[name].get(key), value)
 
