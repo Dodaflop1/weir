@@ -695,8 +695,8 @@
   "bars_rust": "9d1a4a077ff424da6b8367d4fc1496676064e191a0922edb72e0ed030eede7c9",
   "fingerprint": "f7630a6f8329d987",
   "saved": "62eaca9dd2a83095aab60de3a4602528e8f9253de57009b1f6b7bcf597941b88",
-  "snapshot_python": "14178a37a4af22f17b78df3fedc67daee43619eeee2fd67e448b8ad7b2c70ebe",
-  "snapshot_rust": "14178a37a4af22f17b78df3fedc67daee43619eeee2fd67e448b8ad7b2c70ebe",
+  "snapshot_python": "ec0fb28d8f6a7ba5937d7bce9f37594077a3ed23a6069503c26491e94ae5f480",
+  "snapshot_rust": "ec0fb28d8f6a7ba5937d7bce9f37594077a3ed23a6069503c26491e94ae5f480",
   "text": "a67a66445ac5ce4d735095b86c3f7a7b2e50425aff3e5d4c410a4533019763b8",
   "trades_python": "e0af4f4b011b185c68cff16ce759752c7c787cdde1333c8bc4a0883ba296fe8c",
   "trades_rust": "e0af4f4b011b185c68cff16ce759752c7c787cdde1333c8bc4a0883ba296fe8c"
@@ -820,8 +820,8 @@
   "bars_rust": "bf8c68e810aeb5f37df2e6a719457d024af1a495eb040ef0f6d725d69e20ea36",
   "fingerprint": "3dcf3ffe155e79b3",
   "saved": "10274947cda1e47f39e4647a9d4553ef562cdf36ad623ea9a869dae1a142c2c5",
-  "snapshot_python": "3021de687852ba0a19927e2655d0a3bd0b34600671048d1a69d9f8c8a9faad51",
-  "snapshot_rust": "3021de687852ba0a19927e2655d0a3bd0b34600671048d1a69d9f8c8a9faad51",
+  "snapshot_python": "fce0c249dd1bfc8db81fb8af5a593bb1a0143673ac49ad75ab41f2fd191d2b34",
+  "snapshot_rust": "fce0c249dd1bfc8db81fb8af5a593bb1a0143673ac49ad75ab41f2fd191d2b34",
   "text": "a47bfae9edf7cf1d28e620ebe838ff314d627e6c89ba4c4bb41b1b38b1ff2aaa",
   "trades_python": "e0af4f4b011b185c68cff16ce759752c7c787cdde1333c8bc4a0883ba296fe8c",
   "trades_rust": "e0af4f4b011b185c68cff16ce759752c7c787cdde1333c8bc4a0883ba296fe8c"

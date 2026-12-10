@@ -7,7 +7,8 @@ the capacity broker (``saved_ir``, ``ir.to_text``, the program's fingerprint,
 the engine's own output columns, the trade list's columns, a live snapshot),
 so the same code runs on the old and the new version.
 ``tests/fixtures/capacity_compat.json`` holds the result on main before LUC-104
-(generated once, never regenerated):
+(the snapshot digests were recorded again on the same commit once their NaN
+signs were made canonical, see ``_snapshot``; nothing else changed):
 
     git worktree add /tmp/before fbc3fd9   # main before LUC-104
     cp tests/capacity_compat.py /tmp/before/tests/
@@ -88,11 +89,18 @@ def cases():
     return out
 
 
+NEG_NAN, POS_NAN = bytes.fromhex("000000000000f8ff"), bytes.fromhex("000000000000f87f")
+
+
 def _snapshot(s, df, engine) -> str:
-    """The live state after the first half of the bars (single instrument only)."""
+    """The live state after the first half of the bars (single instrument only),
+    with every quiet NaN written with a positive sign: x86 makes a negative NaN
+    from an invalid operation (``inf - inf``) where arm64 makes a positive one,
+    so a state holding such a NaN has different bytes on macOS arm64 (the
+    outputs don't: their NaNs are compared as NaN). Weir reads either as NaN."""
     live = s.live(engine=engine)
     live.warmup(df.iloc[: len(df) // 2])
-    return _sha(live.state_bytes().hex())
+    return _sha(live.state_bytes().replace(NEG_NAN, POS_NAN).hex())
 
 
 def digests() -> dict:
