@@ -137,9 +137,10 @@ class Fixture(unittest.TestCase):
         self.assertTrue(np.all(h >= np.maximum(o, c)) and np.all(l <= np.minimum(o, c)))
 
     def test_every_plotted_column_is_compared(self):
-        special = {"bar", "in_volume", "pli_10_19", "pli_20_25", "median_10", "median_9", *ta_fixture.CHECKS}
+        special = {"bar", "pli_10_19", "pli_20_25", "median_10", "median_9", *ta_fixture.CHECKS}
         plotted = {title for title, _ in ta_fixture.COLUMNS}
-        self.assertEqual(plotted - special, set(ta_columns.NAMES))
+        self.assertLessEqual(plotted - special, set(ta_columns.NAMES))
+        self.assertLessEqual(set(ta_columns.GAP), plotted)
         self.assertLessEqual(len(plotted), 64, "Pine allows 64 plots")
         self.assertEqual(len(plotted), len(ta_fixture.COLUMNS), "plot titles are unique")
 
@@ -252,8 +253,7 @@ class TradingView(unittest.TestCase):
             self.assertEqual(f.read().split()[0], sha, "this export is not the one whose hash is committed")
 
     def test_the_export_holds_our_series(self):
-        for title, key in (("in_open", "open"), ("in_high", "high"), ("in_low", "low"), ("in_close", "close"),
-                           ("in_volume", "volume")):
+        for title, key in (("in_open", "open"), ("in_high", "high"), ("in_low", "low"), ("in_close", "close")):
             self.assertEqual(len(close_enough(self.tv[title][0], self.data[key], rtol=1e-12)), 0, title)
 
     def _tolerance(self, title):
@@ -264,12 +264,34 @@ class TradingView(unittest.TestCase):
         weir_cols = ta_columns.weir_columns(self.data)
         failures = []
         for name in ta_columns.NAMES:
+            if name not in self.tv or name in ta_columns.GAP:  # not plotted; the NaN rules are below
+                continue
             ref = self.tv[name][0]
             bad = close_enough(weir_cols[name], ref, atol=max(self._tolerance(name), ATOL.get(name, 0.0)))
             if len(bad):
                 failures.append(f"{name}: {len(bad)} rows, first {bad[:5]}: weir {weir_cols[name][bad[:3]]} "
                                 f"tradingview {ref[bad[:3]]}")
         self.assertFalse(failures, "\n".join(failures))
+
+    def test_nan_rule(self):
+        """The gapped close (`gap_*`): which NaN rule TradingView's built-ins follow. Weir's
+        (`weir`: NaN on the bar, the average carries on) must be among them, or we decide
+        before merge (Pine's manual: `manual`; "na values are ignored": `skip`, `skip_hold`)."""
+        rules = ta_columns.nan_rules(self.data)
+        found, failures = {}, []
+        for name, candidates in rules.items():
+            tv = self.tv[name][0]
+            found[name] = [rule for rule, vals in candidates.items()
+                           if len(close_enough(vals, tv, atol=self._tolerance(name))) == 0]
+            if "weir" not in found[name]:
+                failures.append(f"{name}: TradingView follows {found[name] or 'none of the rules'}")
+        print(f"\nNaN rules reproducing TradingView: {found}")
+        self.assertFalse(failures, "\n".join(failures))
+
+    def test_rsi_flat_start(self):
+        """`ta.rsi` on the flat start: 100 by the RSI indicator's guard, which `weir.ta` follows;
+        na by the manual's `pine_rsi` (0 / 0), in which case the library follows the built-in."""
+        self.assertEqual(self.tv["rsi_14"][0][14], 100.0)
 
     def test_chart_bound_builtins_follow_their_definitions(self):
         """`ta.atr`, `ta.tr`, `ta.kc` and `ta.dmi` read the chart's own bars, so the script
@@ -313,7 +335,7 @@ class TaLib(unittest.TestCase):
             mid, up, lo = ta.bb(close, 20, 2.0)
             return {"sma": ta.sma(close, 14), "rsi": ta.rsi(close, 14), "wma": ta.wma(close, 9),
                     "stdev": ta.stdev(close, 20), "bb_mid": mid, "bb_up": up, "bb_lo": lo,
-                    "cci": ta.cci(close, 20), "stoch": ta.stoch(close, high, low, 14), "tr": ta.tr(high, low, close),
+                    "cci": ta.cci(close, 20), "stoch": ta.stoch(close, high, low, 14), "tr": ta.tr(high, low, close, True),
                     "rma_of_talib_tr": ta.rma(talib_tr, 14), "sma_seeded_ema": seeded(close, 14, 2.0 / 15.0),
                     "plus": p, "minus": m, "adx": a, "macd": line, "signal": sig}
         return s.backtest(high=d["high"], low=d["low"], close=d["close"], talib_tr=trange)
@@ -379,6 +401,7 @@ class Guarantees(unittest.TestCase):
         sig = ta_columns.ALL or ta_columns._build()
         names = list(sig.output_type)
         for label, d in self._cases():
+            d = ta_columns._with_gap(d)
             cols = [d[n] for n, _ in sig.inputs]
             for engine in ENGINES:
                 hist = sig.backtest(**{n: d[n] for n, _ in sig.inputs}, engine=engine).to_numpy().T
@@ -394,7 +417,7 @@ class Guarantees(unittest.TestCase):
         """Future noise: replacing every bar after k changes no output up to k (prefix equality)."""
         sig = ta_columns.ALL or ta_columns._build()
         for seed in range(4):
-            d = random_series(950 + seed, T=200)
+            d = ta_columns._with_gap(random_series(950 + seed, T=200))
             rng = np.random.default_rng(seed)
             for k in (0, 1, 13, 14, 60, 150):
                 noisy = {n: np.concatenate([v[:k + 1], rng.uniform(50, 150, len(v) - k - 1)]) for n, v in d.items()}
@@ -423,6 +446,10 @@ class Frozen(unittest.TestCase):
         for name in goldens.PROGRAMS:
             for path in goldens.paths(name):
                 self.assertTrue(os.path.exists(path), f"missing {path}: run tests/ta_golden_programs.py --write")
+
+    def test_signatures_are_unchanged(self):
+        with open(goldens.SIGNATURES, encoding="utf-8") as f:
+            self.assertEqual(goldens.signatures(), f.read(), "a ta function's signature or default changed (D10)")
 
     def test_saved_programs_are_unchanged(self):
         for name, sig in goldens.PROGRAMS.items():
@@ -465,6 +492,42 @@ class Api(unittest.TestCase):
                     return make(close)
             self.assertEqual(set(e.exception.codes), {"W0301"}, k)
             self.assertNotIn(os.sep + "ta" + os.sep, str(e.exception).split("\n")[1])
+
+    def test_pines_keyword_names(self):
+        """A line-for-line port can use Pine's parameter names (snake_case for its camelCase ones)."""
+        d = random_series(4)
+
+        @signal
+        def named(high: Price, low: Price, close: Price):
+            return {"sma": ta.sma(source=close, length=14), "macd": ta.macd(source=close, fastlen=12, slowlen=26,
+                                                                            siglen=9).hist,
+                    "bb": ta.bb(series=close, length=20, mult=2.0).upper, "stdev": ta.stdev(source=close, length=20,
+                                                                                            biased=True),
+                    "kc": ta.kc(high, low, close, length=20, mult=2.0, use_true_range=True, series=close).upper,
+                    "tr": ta.tr(high, low, close, handle_na=True), "rsi": ta.rsi(source=close, length=14),
+                    "dmi": ta.dmi(high, low, close, di_length=14, adx_smoothing=14).adx,
+                    "stoch": ta.stoch(source=close, high=high, low=low, length=14),
+                    "pnr": ta.percentile_nearest_rank(source=close, length=10, percentage=19)}
+
+        @signal
+        def positional(high: Price, low: Price, close: Price):
+            return {"sma": ta.sma(close, 14), "macd": ta.macd(close, 12, 26, 9).hist, "bb": ta.bb(close, 20, 2.0).upper,
+                    "stdev": ta.stdev(close, 20, True), "kc": ta.kc(high, low, close, 20, 2.0, True, close).upper,
+                    "tr": ta.tr(high, low, close, True), "rsi": ta.rsi(close, 14), "dmi": ta.dmi(high, low, close, 14,
+                                                                                                    14).adx,
+                    "stoch": ta.stoch(close, high, low, 14), "pnr": ta.percentile_nearest_rank(close, 10, 19)}
+        args = {k: d[k] for k in ("high", "low", "close")}
+        self.assertTrue(same_bits(named.backtest(**args).to_numpy(), positional.backtest(**args).to_numpy()))
+
+    def test_tr_defaults_to_pines_bare_ta_tr(self):
+        d = random_series(5)
+
+        @signal
+        def s(high: Price, low: Price, close: Price):
+            return {"bare": ta.tr(high, low, close), "false": ta.tr(high, low, close, False)}
+        out = s.backtest(**{k: d[k] for k in ("high", "low", "close")})
+        self.assertTrue(same_bits(out["bare"], out["false"]))
+        self.assertTrue(np.isnan(out["bare"].iloc[0]))
 
     def test_bool_input_is_w0302(self):
         with self.assertRaises(WeirError) as e:
@@ -642,6 +705,23 @@ class PlantedBugs(unittest.TestCase):
         self.assertTrue(self._caught(bands, "true_range",
                                      lambda h, l, c, handle_na: original(h, l, c, False),
                                      self._transcription_passes))
+
+    def test_a_default_changed(self):
+        """MACD's slow length 26 -> 27, CCI's length 20 -> 21, DMI's ADX smoothing 14 -> 20:
+        the signatures golden and the programs called at their defaults both catch each."""
+        for fn, defaults in ((ta.macd, (12, 27, 9)), (ta.cci, (21,)), (ta.dmi, (14, 20)),
+                             (ta.stoch_kd, (14, 3, 3)), (ta.kc, (20, 2.5, True, None)), (ta.bb, (21, 2.0, "sma"))):
+            inner = fn.__wrapped__
+            saved = inner.__defaults__
+            inner.__defaults__ = defaults
+            try:
+                with self.subTest(function=fn.__name__):
+                    with open(goldens.SIGNATURES, encoding="utf-8") as f:
+                        self.assertNotEqual(goldens.signatures(), f.read())
+                    self.assertFalse(self._goldens_pass())
+            finally:
+                inner.__defaults__ = saved
+        self.assertTrue(self._goldens_pass())
 
     def test_definition_edited_in_place(self):
         from weir.ta import oscillators

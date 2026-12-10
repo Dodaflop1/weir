@@ -4,10 +4,11 @@
 //
 // It replaces the chart's bars by Weir's fixed synthetic series (600 bars, no market data)
 // and plots every ta.* output that tests/test_ta.py compares with weir.ta. Add it to any
-// chart with at least 600 bars, then use "Export chart data". The chk_* columns check
-// the chart-bound built-ins (ta.atr, ta.tr, ta.kc, ta.dmi) against their
-// reference-manual definitions on the chart's own bars: each is a relative
-// difference, 0 where they agree (1 where only one of the two is na).
+// chart with at least 600 bars, then use "Export chart data".
+// The chk column checks the chart-bound built-ins (ta.atr, ta.tr, ta.kc, ta.dmi)
+// against their reference-manual definitions on the chart's own bars: the largest
+// relative difference, 0 where they agree (1 where only one of the two is na).
+// The gap_* columns run a copy of the close with bars missing, for the NaN rules.
 //@version=6
 indicator("Weir ta reference", shorttitle = "weir-ta", overlay = false, precision = 10)
 
@@ -91,6 +92,11 @@ f_dmi(hh, ll, cc, di_len, adx_len) =>
 f_rel(a, b) =>
     na(a) != na(b) ? 1.0 : na(a) ? 0.0 : math.abs(a - b) / math.max(math.abs(b), 1e-300)
 
+// Our close with bars missing (bar_index % 97 == 50), for the NaN rules.
+float cg = c
+if bar_index % 97 == 50
+    cg := na
+
 // Our series.
 tr_true = f_tr(h, l, c, true)
 tr_false = f_tr(h, l, c, false)
@@ -114,16 +120,15 @@ sd = ta.sma(sk, 3)
 [ck2, cu2, cl2] = f_kc(close, high, low, close, 20, 2, true)
 [ck3, cu3, cl3] = ta.kc(close, 10, 1.5, false)
 [ck4, cu4, cl4] = f_kc(close, high, low, close, 10, 1.5, false)
-chk_atr_tr = math.max(f_rel(ta.atr(14), f_atr(high, low, close, 14)), f_rel(ta.atr(5), f_atr(high, low, close, 5)), f_rel(ta.tr(true), f_tr(high, low, close, true)), f_rel(ta.tr(false), f_tr(high, low, close, false)), f_rel(ta.tr, f_tr(high, low, close, false)))
-chk_dmi = math.max(f_rel(cp1, cp2), f_rel(cn1, cn2), f_rel(ca1, ca2))
-chk_kc = math.max(f_rel(ck1, ck2), f_rel(cu1, cu2), f_rel(cl1, cl2), f_rel(ck3, ck4), f_rel(cu3, cu4), f_rel(cl3, cl4))
+float chk = math.max(f_rel(ta.atr(14), f_atr(high, low, close, 14)), f_rel(ta.atr(5), f_atr(high, low, close, 5)), f_rel(ta.tr(true), f_tr(high, low, close, true)), f_rel(ta.tr(false), f_tr(high, low, close, false)), f_rel(ta.tr, f_tr(high, low, close, false)))
+chk := math.max(chk, f_rel(cp1, cp2), f_rel(cn1, cn2), f_rel(ca1, ca2))
+chk := math.max(chk, f_rel(ck1, ck2), f_rel(cu1, cu2), f_rel(cl1, cl2), f_rel(ck3, ck4), f_rel(cu3, cu4), f_rel(cl3, cl4))
 
 plot(bar_index, title = "bar")
 plot(o, title = "in_open")
 plot(h, title = "in_high")
 plot(l, title = "in_low")
 plot(c, title = "in_close")
-plot(v, title = "in_volume")
 plot(ta.sma(c, 14), title = "sma_14")
 plot(ta.sma(c, 5), title = "sma_5")
 plot(ta.ema(c, 14), title = "ema_14")
@@ -176,6 +181,10 @@ plot(ta.percentile_linear_interpolation(c, 10, 19), title = "pli_10_19")
 plot(ta.percentile_linear_interpolation(c, 20, 25), title = "pli_20_25")
 plot(ta.median(c, 10), title = "median_10")
 plot(ta.median(c, 9), title = "median_9")
-plot(chk_atr_tr, title = "chk_atr_tr")
-plot(chk_dmi, title = "chk_dmi")
-plot(chk_kc, title = "chk_kc")
+plot(ta.sma(cg, 14), title = "gap_sma_14")
+plot(ta.ema(cg, 14), title = "gap_ema_14")
+plot(ta.rma(cg, 14), title = "gap_rma_14")
+plot(ta.rsi(cg, 14), title = "gap_rsi_14")
+plot(ta.wma(cg, 9), title = "gap_wma_9")
+plot(ta.stdev(cg, 20), title = "gap_stdev_20")
+plot(chk, title = "chk")

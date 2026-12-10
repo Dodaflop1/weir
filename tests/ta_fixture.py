@@ -13,7 +13,8 @@ values never depend on numpy's generators.
 `tradingview_reference.pine` embeds those bars as `array.from(...)` literals,
 turns them into series bar by bar on any chart with at least 600 bars, and plots
 every `ta.*` output in `COLUMNS` (its plot titles are the CSV's column names),
-plus three checks of Pine's chart-bound built-ins (`ta.atr`, `ta.tr`, `ta.kc`,
+some of them on a copy of the close with bars missing (the `gap_*` columns, for
+the NaN rules), plus one check of Pine's chart-bound built-ins (`ta.atr`, `ta.tr`, `ta.kc`,
 `ta.dmi`, which read the chart's own high, low and close and can't be given our
 series) against their reference-manual definitions on the chart's own bars.
 `tests/test_ta.py` checks the committed script is exactly what this file renders.
@@ -101,7 +102,7 @@ def series_text():
 # `tests/test_ta.py`'s `weir_column`. `pli_*` and `median_*` settle D3's open question.
 COLUMNS = [
     ("bar", "bar_index"),
-    ("in_open", "o"), ("in_high", "h"), ("in_low", "l"), ("in_close", "c"), ("in_volume", "v"),
+    ("in_open", "o"), ("in_high", "h"), ("in_low", "l"), ("in_close", "c"),
     ("sma_14", "ta.sma(c, 14)"), ("sma_5", "ta.sma(c, 5)"),
     ("ema_14", "ta.ema(c, 14)"), ("ema_5", "ta.ema(c, 5)"),
     ("rma_14", "ta.rma(c, 14)"), ("rma_5", "ta.rma(c, 5)"),
@@ -125,9 +126,11 @@ COLUMNS = [
     ("pli_10_19", "ta.percentile_linear_interpolation(c, 10, 19)"),
     ("pli_20_25", "ta.percentile_linear_interpolation(c, 20, 25)"),
     ("median_10", "ta.median(c, 10)"), ("median_9", "ta.median(c, 9)"),
-    ("chk_atr_tr", "chk_atr_tr"), ("chk_dmi", "chk_dmi"), ("chk_kc", "chk_kc"),
+    ("gap_sma_14", "ta.sma(cg, 14)"), ("gap_ema_14", "ta.ema(cg, 14)"), ("gap_rma_14", "ta.rma(cg, 14)"),
+    ("gap_rsi_14", "ta.rsi(cg, 14)"), ("gap_wma_9", "ta.wma(cg, 9)"), ("gap_stdev_20", "ta.stdev(cg, 20)"),
+    ("chk", "chk"),
 ]
-CHECKS = ("chk_atr_tr", "chk_dmi", "chk_kc")
+CHECKS = ("chk",)
 
 PINE_HEAD = """\
 // This Pine Script code is subject to the terms of the MIT License (the license of Weir).
@@ -136,10 +139,11 @@ PINE_HEAD = """\
 //
 // It replaces the chart's bars by Weir's fixed synthetic series ({n} bars, no market data)
 // and plots every ta.* output that tests/test_ta.py compares with weir.ta. Add it to any
-// chart with at least {n} bars, then use "Export chart data". The chk_* columns check
-// the chart-bound built-ins (ta.atr, ta.tr, ta.kc, ta.dmi) against their
-// reference-manual definitions on the chart's own bars: each is a relative
-// difference, 0 where they agree (1 where only one of the two is na).
+// chart with at least {n} bars, then use "Export chart data".
+// The chk column checks the chart-bound built-ins (ta.atr, ta.tr, ta.kc, ta.dmi)
+// against their reference-manual definitions on the chart's own bars: the largest
+// relative difference, 0 where they agree (1 where only one of the two is na).
+// The gap_* columns run a copy of the close with bars missing, for the NaN rules.
 //@version=6
 indicator("Weir ta reference", shorttitle = "weir-ta", overlay = false, precision = 10)
 
@@ -195,6 +199,11 @@ f_dmi(hh, ll, cc, di_len, adx_len) =>
 f_rel(a, b) =>
     na(a) != na(b) ? 1.0 : na(a) ? 0.0 : math.abs(a - b) / math.max(math.abs(b), 1e-300)
 
+// Our close with bars missing (bar_index % 97 == 50), for the NaN rules.
+float cg = c
+if bar_index % 97 == 50
+    cg := na
+
 // Our series.
 tr_true = f_tr(h, l, c, true)
 tr_false = f_tr(h, l, c, false)
@@ -218,9 +227,9 @@ sd = ta.sma(sk, 3)
 [ck2, cu2, cl2] = f_kc(close, high, low, close, 20, 2, true)
 [ck3, cu3, cl3] = ta.kc(close, 10, 1.5, false)
 [ck4, cu4, cl4] = f_kc(close, high, low, close, 10, 1.5, false)
-chk_atr_tr = math.max(f_rel(ta.atr(14), f_atr(high, low, close, 14)), f_rel(ta.atr(5), f_atr(high, low, close, 5)), f_rel(ta.tr(true), f_tr(high, low, close, true)), f_rel(ta.tr(false), f_tr(high, low, close, false)), f_rel(ta.tr, f_tr(high, low, close, false)))
-chk_dmi = math.max(f_rel(cp1, cp2), f_rel(cn1, cn2), f_rel(ca1, ca2))
-chk_kc = math.max(f_rel(ck1, ck2), f_rel(cu1, cu2), f_rel(cl1, cl2), f_rel(ck3, ck4), f_rel(cu3, cu4), f_rel(cl3, cl4))
+float chk = math.max(f_rel(ta.atr(14), f_atr(high, low, close, 14)), f_rel(ta.atr(5), f_atr(high, low, close, 5)), f_rel(ta.tr(true), f_tr(high, low, close, true)), f_rel(ta.tr(false), f_tr(high, low, close, false)), f_rel(ta.tr, f_tr(high, low, close, false)))
+chk := math.max(chk, f_rel(cp1, cp2), f_rel(cn1, cn2), f_rel(ca1, ca2))
+chk := math.max(chk, f_rel(ck1, ck2), f_rel(cu1, cu2), f_rel(cl1, cl2), f_rel(ck3, ck4), f_rel(cu3, cu4), f_rel(cl3, cl4))
 
 """
 

@@ -112,9 +112,14 @@ def atr(h, l, c, n, weir_na=False):
 
 
 # --- ta.rsi -------------------------------------------------------------------
-def rsi(x, n, weir_na=False):
-    """ta.rsi: `u = math.max(x - x[1], 0)`, `d = math.max(x[1] - x, 0)`, up = rma(u), down = rma(d),
-    `down == 0 ? 100 : up == 0 ? 0 : 100 - (100 / (1 + up / down))`."""
+def rsi(x, n, weir_na=False, guard=True):
+    """ta.rsi: `u = math.max(x - x[1], 0)`, `d = math.max(x[1] - x, 0)`, up = rma(u), down = rma(d).
+
+    With `guard=True`: `down == 0 ? 100 : up == 0 ? 0 : 100 - (100 / (1 + up / down))`, the
+    guard of TradingView's "Relative Strength Index" indicator script, which `weir.ta`
+    follows. With `guard=False`: the reference manual's `pine_rsi`,
+    `rs = ta.rma(u, y) / ta.rma(d, y)`, `res = 100 - 100 / (1 + rs)`, which is na where
+    both averages are 0 (a flat start) and 100 where only `down` is (rs = +inf)."""
     u = np.array([pmax(x[i] - hist(x, i, 1), 0.0) for i in range(len(x))])
     d = np.array([pmax(hist(x, i, 1) - x[i], 0.0) for i in range(len(x))])
     up, down = rma(u, n, weir_na), rma(d, n, weir_na)
@@ -122,7 +127,10 @@ def rsi(x, n, weir_na=False):
     for i in range(len(x)):
         if na(up[i]) or na(down[i]):
             continue
-        out[i] = 100.0 if down[i] == 0 else 0.0 if up[i] == 0 else 100 - (100 / (1 + up[i] / down[i]))
+        if guard:
+            out[i] = 100.0 if down[i] == 0 else 0.0 if up[i] == 0 else 100 - (100 / (1 + up[i] / down[i]))
+        else:
+            out[i] = 100 - 100 / (1 + div(up[i], down[i]))
     return out
 
 
