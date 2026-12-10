@@ -114,7 +114,7 @@ jobs:
         run: |
           python -m venv "$RUNNER_TEMP/venv"
           if [ -x "$RUNNER_TEMP/venv/Scripts/python" ]; then py="$RUNNER_TEMP/venv/Scripts/python"; else py="$RUNNER_TEMP/venv/bin/python"; fi
-          "$py" -m pip install dist/*.whl pandas pytest pytest-xdist
+          "$py" -m pip install dist/*.whl pandas "pytest>=8" "pytest-xdist>=3.6"
           "$py" scripts/run_installed_tests.py $TESTS .
 
   newest-python-linux-aarch64:
@@ -168,7 +168,7 @@ jobs:
       - name: Install from the sdist in a clean venv and run the tests against it
         run: |
           python -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install dist/*.tar.gz pandas pytest pytest-xdist
+          "$RUNNER_TEMP/venv/bin/pip" install dist/*.tar.gz pandas "pytest>=8" "pytest-xdist>=3.6"
           "$RUNNER_TEMP/venv/bin/python" scripts/run_installed_tests.py .
       - uses: actions/upload-artifact@v7
         with:

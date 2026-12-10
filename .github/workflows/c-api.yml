@@ -1,10 +1,11 @@
 name: C header
 
 # Compiles engine-capi/tests/c/smoke.c against engine-capi/include/weir.h and
-# the weir-capi shared library, and runs it (design 0006, D10 and §6). Not a
-# required check: a separate workflow, so it can't block merges while it
-# proves itself reliable on all three platforms. The macOS run is a step of
-# the tests workflow's macOS Python 3.11 job (ci.yml).
+# the weir-capi shared library, and runs it (design 0006, D10 and §6).
+# "C smoke test / ubuntu-latest" and "C smoke test / windows-latest" are
+# required checks (ruleset "main: require CI"). The macOS run is a step,
+# "C smoke test (compile and run smoke.c against weir.h)", of the tests
+# workflow's "macos-latest / Python 3.11" job (ci.yml).
 
 on:
   push:

@@ -43,7 +43,7 @@ packages = ["weir"]
 [tool.cibuildwheel]
 build = "cp311-*"
 skip = "*-musllinux_*"
-test-requires = ["pandas", "pytest", "pytest-xdist"]
+test-requires = ["pandas", "pytest>=8", "pytest-xdist>=3.6"]
 test-command = "python {project}/scripts/run_installed_tests.py {project}"
 build-verbosity = 1
 

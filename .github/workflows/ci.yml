@@ -52,7 +52,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install Python dependencies
         # the wheels workflow tests without polars, pyarrow and exchange_calendars (their tests skip)
-        run: python -m pip install numpy pandas polars pyarrow exchange_calendars pytest pytest-xdist
+        run: python -m pip install numpy pandas polars pyarrow exchange_calendars "pytest>=8" "pytest-xdist>=3.6"
       - name: Build the Rust engine
         run: python scripts/build_engine.py
       - name: Check the Rust engine is the one under test
@@ -61,7 +61,7 @@ jobs:
         # The whole suite, in parallel on every core (pytest-xdist; tests/conftest.py
         # gives each worker its own temporary directory). Same tests as
         # `python -m unittest discover -s tests`.
-        run: python -m pytest tests -n auto --dist loadscope -p no:cacheprovider -ra -q --durations=20 --disable-warnings
+        run: python -m pytest tests -n auto --dist loadscope -p no:cacheprovider -p no:randomly -ra -q --durations=20 --disable-warnings
       - name: Run examples
         shell: bash
         run: |
