@@ -40,7 +40,7 @@ sys.path.insert(0, HERE)
 import test_capacity as tc  # noqa: E402
 from test_guarantees import same  # noqa: E402
 import weir  # noqa: E402
-from weir import load_state, orders, units  # noqa: E402
+from weir import engine_py, load_state, orders, units  # noqa: E402
 from weir.orders import Capacity, Strategy  # noqa: E402
 
 RUST = weir.engine() == "rust"
@@ -188,11 +188,18 @@ class Snapshots(unittest.TestCase):
         names = [n for n, _ in s.inputs]
         rows = df[names].to_dict("records")[g.SPLIT:]
         self.assertEqual(len(rows), len(want))
+        # the file holds phase 1's `bar_columns`; design 0022's columns came later, empty for a broker without
+        # margin or financing (LUC-106)
+        later = set(engine_py.MARGIN_OUTPUT_NAMES + engine_py.FINANCING_OUTPUT_NAMES)
+        cols = [c for c in s.bar_columns if c not in later]
         for engine in ["python", "rust"] if RUST else ["python"]:
             live = load_state(s, state, engine=engine)
-            got = np.array([[st.values[c] for c in s.bar_columns] for st in (live.update(**r) for r in rows)])
+            steps = [live.update(**r) for r in rows]
+            got = np.array([[st.values[c] for c in cols] for st in steps])
             with self.subTest(engine=engine):
                 self.assertTrue(same(got, want))
+                empty = np.array([[st.values[c] for c in sorted(later)] for st in steps])
+                self.assertTrue(same(empty, np.array([[orders.COLUMN_EMPTY[c] for c in sorted(later)]] * len(steps))))
 
     def test_a_rest_pending_across_the_split(self):
         """The `exiting` flag is in the snapshot: split on a bar where a rest is pending."""

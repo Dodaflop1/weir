@@ -1734,7 +1734,9 @@ class Compatibility(unittest.TestCase):
         with open(os.path.join(HERE, "fixtures", "margin_compat.json")) as f:
             fixture = json.load(f)
         now = margin_compat.digests()
-        self.assertEqual(sorted(now), sorted(fixture))
+        # every case the fixture recorded still exists (design 0021's compatibility cases, which this one
+        # includes, gained more since: they are checked by its own fixture)
+        self.assertEqual(sorted(set(fixture) - set(now)), [])
         for name, d in fixture.items():
             for key, value in d.items():
                 if key.endswith("_rust") and weir.engine() != "rust":
