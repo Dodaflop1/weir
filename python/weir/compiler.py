@@ -227,6 +227,8 @@ class IR:
             raise ValueError("this program uses an operator of design 0019 (rolling order statistics, co-moments, "
                              "`rolling_meandev` or `rolling_weighted`), which has no IR text yet: only the Python "
                              "engine runs it until phase 2 of design 0019 adds the Rust kernels and the IR")
+        if self.capacity:
+            raise ValueError(CAPACITY_NOT_YET)
         if self.timeframes:
             lines = [f"weir-ir {self.timeframes_version}", *self.declarations()]
         elif self.ticked_portfolio:
@@ -330,6 +332,12 @@ class IR:
         """Whether the program uses an operator of design 0019 (rolling order statistics, co-moments and
         regression, `rolling_meandev`, `rolling_weighted`): only the Python engine runs those until its phase 2."""
         return any(n.op in ROLLING_0019 for n in self.walk())
+
+    @cached_property
+    def capacity(self) -> bool:
+        """Whether the program has a capacity broker (design 0021): only the Python engine runs it until that
+        design's phase 2, which adds the Rust broker and IR 15."""
+        return any(n.op == "broker" and engine_py.broker_capacity(n.params) for n in self.walk())
 
     @cached_property
     def two_exits(self) -> bool:
@@ -524,6 +532,12 @@ def _resolve_return(ann):
 # ---------------------------------------------------------------------------
 # Signals
 # ---------------------------------------------------------------------------
+# design 0021, phase 1: a capacity broker runs on the Python engine only, and has no IR text yet
+CAPACITY_NOT_YET = ("a strategy with `capacity=` (design 0021) runs on the Python engine only until phase 2 of "
+                    "design 0021, which adds the Rust broker and its IR (IR 15); until then it has no IR text, "
+                    "can't be saved, and runs from Python (engine=\"python\" or \"auto\")")
+
+
 def _engine(engine: str | None, ir: IR | None = None):
     """The engine module for ``engine`` (None: Rust if built, else Python). Every program runs on both
     engines: timeframes since design 0018's phase 3, brokers with two exit slots since design 0016's phase 2.
@@ -536,6 +550,10 @@ def _engine(engine: str | None, ir: IR | None = None):
                 "rolling_cov, rolling_corr, rolling_regression, rolling_meandev or rolling_weighted), which only "
                 "the Python engine runs yet: the Rust kernels come with phase 2 of design 0019. "
                 'Use engine="auto" or engine="python"')
+        return None
+    if ir is not None and ir.capacity:  # design 0021, phase 1: as design 0019's operators above
+        if engine == "rust":
+            raise RuntimeError(f"the Rust engine doesn't run this strategy yet: {CAPACITY_NOT_YET}")
         return None
     if engine in (None, "auto", "rust"):
         from . import engine_rust
@@ -821,7 +839,7 @@ class Signal:
         fingerprint is that of the saved form's lines (declarations and node
         lines, which the fingerprint reads) under a placeholder header (which it
         skips)."""
-        if self.ir.rolling_0019:
+        if self.ir.rolling_0019 or self.ir.capacity:
             return self._saved_text("unreleased")
         try:
             return self.saved_ir()
@@ -1051,6 +1069,10 @@ class Signal:
             f.write(text)
 
     def _check_saveable(self) -> None:
+        if self.ir.capacity:
+            raise WeirError([Diagnostic(
+                "W0501", f"`{self.name}` can't be saved yet: it has `capacity=` (design 0021)", None,
+                "Python engine only", [CAPACITY_NOT_YET, "run it from Python: `backtest` and `live` work as usual"])])
         diags, seen = [], set()
         if self.ir.rolling_0019:
             diags.append(Diagnostic(
