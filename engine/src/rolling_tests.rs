@@ -320,15 +320,108 @@ fn check_sorted_rebuilt_on_load() -> Option<String> {
     let three = 3.0f64.to_le_bytes();
     let at = bytes.windows(8).position(|w| w == three)?; // the ring's second value
     bytes[at..at + 8].copy_from_slice(&(-7.5f64).to_le_bytes());
-    let body = bytes.len() - 8;
-    let sum = crate::snapshot::fnv1a(&bytes[..body]);
-    bytes[body..].copy_from_slice(&sum.to_le_bytes());
+    reseal(&mut bytes);
     let mut r = match Stream::restore(&p, &bytes) {
         Ok(r) => r,
         Err(e) => return Some(format!("refused: {e}")),
     };
     let y = r.update(&[5.0]).unwrap();
     (y != -7.5).then(|| format!("a sorted window that isn't its ring's: {y}"))
+}
+
+/// A valid checksum over `bytes` after an edit, so the edit reaches the kernels' `load` checks.
+fn reseal(bytes: &mut [u8]) {
+    let body = bytes.len() - 8;
+    let sum = crate::snapshot::fnv1a(&bytes[..body]);
+    bytes[body..].copy_from_slice(&sum.to_le_bytes());
+}
+
+/// A program of one `rco` / `trco` node over inputs `y`, `x` (and `t`), its kind and window given.
+fn co_program(node: &str, timed: bool) -> Program {
+    let (t_in, n) = if timed { ("input 2 t Time time\n", 3) } else { ("", 2) };
+    let ins = (0..n).map(|i| format!("input 0 1 {i}.0\n")).collect::<String>();
+    Program::from_ir(&format!("weir-ir 14\ninput 0 y Ratio\ninput 1 x Ratio\n{t_in}output 0 o Ratio\ninputs {n}\n\
+                               nodes {}\n{ins}{node}\noutput {n}\n", n + 1)).unwrap()
+}
+
+/// The `u64` at `back` bytes before the checksum (the last node's state ends there), rewritten by `f`.
+fn edit_u64(bytes: &mut [u8], back: usize, f: impl Fn(u64) -> u64) {
+    let at = bytes.len() - 8 - back;
+    let v = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+    bytes[at..at + 8].copy_from_slice(&f(v).to_le_bytes());
+    reseal(bytes);
+}
+
+/// A co-moment kernel's snapshot whose runs of equal values, or whose row counter, disagree with its window
+/// (under a valid checksum) is refused: `load` checks them against the pairs it holds (design 0019, §11.2).
+/// `rco`'s state ends with the row counter, then nine `f64` moments and the runs `rx`, `ry`; `trco`'s ends
+/// with the same moments and runs.
+#[test]
+fn co_moment_snapshots_with_wrong_runs_or_counter_are_refused() {
+    let ys = [1.0, 2.5, 2.0, 4.0, 3.5, 5.0, 4.5, 6.0, 7.0, 6.5, 8.0, 9.5];
+    let xs = [1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 5.0, 5.0, 6.0, 6.0, 6.0, 7.0]; // the latest x ends a run of 1
+    for (timed, node) in [(false, "rco 2 0 1 3 4.0 5.0 1.0"), (false, "rco 2 0 1 3 4.0 5.0 0.0"),
+                          (true, "trco 3 0 1 2 3 4.0 5000000.0 1.0")] {
+        let p = co_program(node, timed);
+        let mut s = p.stream();
+        for (i, (&y, &x)) in ys.iter().zip(&xs).enumerate() {
+            let row = if timed { vec![y, x, 1e15 + 1e6 * i as f64] } else { vec![y, x] };
+            s.update(&row).unwrap();
+        }
+        let good = s.snapshot();
+        assert!(Stream::restore(&p, &good).is_ok(), "{node}");
+        // rx (16 bytes before the checksum's end of state: rx, then ry): one more than the window shows
+        for bump in [|v: u64| v + 1, |_| 0] {
+            let mut bad = good.clone();
+            edit_u64(&mut bad, 16, bump);
+            assert!(Stream::restore(&p, &bad).is_err(), "{node}: a run that doesn't match the window loaded");
+        }
+        if !timed && node.ends_with("0.0") {
+            // the row counter: before the moments (9 f64) and the runs (2 u64)
+            for f in [|v: u64| v + 1, |_| 0, |_| 3] {
+                let mut bad = good.clone();
+                edit_u64(&mut bad, 8 * 9 + 16 + 8, f);
+                assert!(Stream::restore(&p, &bad).is_err(), "{node}: a row counter that doesn't match loaded");
+            }
+        }
+    }
+}
+
+/// The column schedule's fast path (`RollCo::run`) keeps the runs of equal values as `step` does: on a
+/// count window that becomes constant by sliding, the batch equals the live run bit for bit, and the
+/// covariance is exactly 0 (the correlation NaN) from the tick the window holds one value only.
+#[test]
+fn the_fast_path_keeps_the_runs_of_equal_values() {
+    let n = 5usize;
+    let mut xs = vec![0.1, 0.2, 0.3];
+    xs.extend(std::iter::repeat(0.3).take(2 * n));
+    xs.extend([0.7, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.9]);
+    let ys: Vec<f64> = (0..xs.len()).map(|i| ((i * 7919) % 13) as f64 * 0.25).collect();
+    for kind in [0, 1] {
+        let p = co_program(&format!("rco 2 0 1 3 {kind}.0 {n}.0 1.0"), false);
+        let cols = vec![ys.clone(), xs.clone()];
+        let batch = backtest(&p, &cols, batch::BLOCK);
+        let live = live(&p, &cols, None).unwrap();
+        for i in 0..xs.len() {
+            assert!(same(batch[i], live[i]), "kind {kind} at {i}: batch {} != live {}", batch[i], live[i]);
+            let constant = i + 1 >= n && xs[i + 1 - n..=i].iter().all(|&v| v == xs[i]);
+            if constant {
+                assert!(if kind == 0 { batch[i] == 0.0 } else { batch[i].is_nan() }, "kind {kind} at {i}: {}", batch[i]);
+            }
+        }
+    }
+}
+
+/// `rolling_meandev`'s first pass (the mean) adds the window oldest first, as Python's: on a window of
+/// values from 1e-21 to 1e30 the order shows in the last bits (newest first gives ...064e29).
+#[test]
+fn meandev_sums_oldest_first() {
+    let w = [-2.41e-15, -5.72e+29, 0.0034, 7.7e+29, -8.55e+28, -8.11e+27, -7.57e-21, -2.42e-12, 1.89e-17, 9.89e-19,
+             -4.67e+29];
+    let p = Program::from_ir("weir-ir 14\ninput 0 x Ratio\noutput 0 d Ratio\ninputs 1\nnodes 2\ninput 0 1 0.0\n\
+                              rmdev 1 0 1 11.0\noutput 1\n").unwrap();
+    let got = backtest(&p, &[w.to_vec()], batch::BLOCK);
+    assert_eq!(got[10].to_bits(), 1.8647388429752067e29f64.to_bits(), "{}", got[10]);
 }
 
 #[test]

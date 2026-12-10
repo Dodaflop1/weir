@@ -1354,6 +1354,35 @@ class GuaranteesRust(unittest.TestCase):
         check_snapshot_splits()
 
 
+class CorruptSnapshots(unittest.TestCase):
+    """A regression's snapshot whose row counter or runs of equal values disagree with its window (under a
+    valid checksum) is refused by both engines, a counter below the window's count included (Rust's
+    `checked_sub`, Python's explicit check)."""
+
+    def test_wrong_counter_or_runs_are_refused(self):
+        @signal
+        def s(y: Ratio):
+            return weir.rolling_regression(y, 5).slope
+        y = np.array([1.0, 2.5, 2.0, 4.0, 3.5, 5.0, 4.5, 6.0, 7.0, 6.5, 8.0, 9.5])
+        engines = ("python", "rust") if rust_built() else ("python",)
+        good = None
+        for engine in engines:
+            live = s.live(engine=engine)
+            live.warmup(y=y)
+            data = live.state_bytes()
+            self.assertTrue(good is None or data == good)
+            good = data
+        # the node's state ends with: row (u64), nine f64 moments, rx and ry (u64), then the checksum
+        end = len(good) - snap.CHECKSUM
+        for back, value in ((8 * 9 + 16 + 8, 3), (8 * 9 + 16 + 8, 0), (8 * 9 + 16 + 8, 13), (16, 0), (16, 7)):
+            bad = bytearray(good)
+            bad[end - back:end - back + 8] = snap._U64.pack(value)
+            bad = _reseal(bytes(bad))
+            for engine in engines:
+                with self.assertRaises(snap.SnapshotError, msg=f"{engine}: {back} -> {value}"):
+                    weir.load_state(s, bad, engine=engine)
+
+
 class Compatibility(unittest.TestCase):
     """IR 14 leaves every older program as it was (0006 D2): its version, its saved text, its IR text, its
     fingerprint and its outputs on both engines, as recorded on main before LUC-103

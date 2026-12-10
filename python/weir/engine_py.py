@@ -1378,6 +1378,7 @@ class RollCo:
         order = [(self.head + j) % n for j in range(n)] if self.count == n else range(self.count)
         self.m.check_runs(r, [(self.bx[i], self.by[i]) for i in order if _pair_kind(self.bx[i], self.by[i]) == 0])
         if not self.has_x:  # the counter's last values, oldest first
+            r.check(self.row >= self.count, "a row counter that doesn't match the window")
             seen = [self.row - self.count + j for j in range(self.count)]
             order = [(self.head + j) % n for j in range(self.count)] if self.count == n else range(self.count)
             r.check(all(self.bx[i] == float(v) for i, v in zip(order, seen)), "a row counter that doesn't match "
