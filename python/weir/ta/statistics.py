@@ -7,23 +7,23 @@ from __future__ import annotations
 
 from ..diagnostics import Diagnostic, caller_loc
 from ..expr import _numeric_input, report, rolling_quantile
-from ._core import indicator, length, number, ok
+from ._core import bar_count, indicator, number, ok
 
 
 @indicator()
-def percentile_nearest_rank(x, n, percentage):
-    """The ``percentage``-th percentile of the last ``n`` bars by the nearest-rank
+def percentile_nearest_rank(source, length, percentage):
+    """The ``percentage``-th percentile of the last ``length`` bars by the nearest-rank
     method: the value at sorted position ``ceil(percentage / 100 · k)`` (1-based,
     the smallest for 0), with ``percentage`` read as the decimal you wrote (D3's snap).
 
     **Convention:** TradingView's ``ta.percentile_nearest_rank(source, length, percentage)``;
-    ``rolling_quantile(x, n, percentage / 100, interpolation="nearest_rank")``. It
+    ``rolling_quantile(source, length, percentage / 100, interpolation="nearest_rank")``. It
     selects a window value, so a ticked price keeps its tick.
-    **Warm-up:** NaN until ``n`` bars have been seen.
-    **NaN:** NaN while a NaN is among the last ``n`` bars.
+    **Warm-up:** NaN until ``length`` bars have been seen.
+    **NaN:** NaN while a NaN is among the last ``length`` bars.
     **Reference test:** ``tests/test_ta.py``: TradingView's export, the Pine transcription."""
     loc = caller_loc()
-    x, n = _numeric_input(x, "ta.percentile_nearest_rank", loc), length(n, "percentile_nearest_rank")
+    x, n = _numeric_input(source, "ta.percentile_nearest_rank", loc), bar_count(length, "percentile_nearest_rank")
     p = number(percentage, "percentile_nearest_rank", "percentage")
     if p is not None and not 0.0 <= p <= 100.0:
         report(Diagnostic("W0301", f"`ta.percentile_nearest_rank` percentage must be in [0, 100], found {p!r}", loc,

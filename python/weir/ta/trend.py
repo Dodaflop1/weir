@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import NamedTuple
 
 from ..expr import Expr, ffill, isnan, lag, where
-from ._core import indicator, length, ok, series
+from ._core import bar_count, indicator, ok, series
 from .averages import seeded
 from .bands import true_range
 
@@ -36,7 +36,7 @@ def dmi(high, low, close, di_length=14, adx_smoothing=14):
     ``ta.dmi`` against this definition on the chart's own bars), the Pine transcription.
     Returns ``DMI(plus, minus, adx)``."""
     high, low, close = series(high, "dmi"), series(low, "dmi"), series(close, "dmi")
-    di, smooth = length(di_length, "dmi", "di_length"), length(adx_smoothing, "dmi", "adx_smoothing")
+    di, smooth = bar_count(di_length, "dmi", "di_length"), bar_count(adx_smoothing, "dmi", "adx_smoothing")
     if not ok(high, low, close, di, smooth):
         return None
     up = high - lag(high, 1)

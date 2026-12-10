@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import NamedTuple
 
 from ..expr import Expr, ema, lag, maximum, rolling_max, rolling_mean, rolling_meandev, rolling_min, where
-from ._core import indicator, length, ok, series
+from ._core import bar_count, indicator, ok, series
 from .averages import seeded
 
 
@@ -23,21 +23,24 @@ class Stoch(NamedTuple):
 
 
 @indicator()
-def rsi(x, n):
+def rsi(source, length):
     """Relative strength index, 0 to 100.
 
-    ``up = ta.rma(max(x - x[1], 0), n)``, ``down = ta.rma(max(x[1] - x, 0), n)``, then
-    ``down == 0 ? 100 : up == 0 ? 0 : 100 - 100 / (1 + up / down)``.
+    ``up = ta.rma(max(source - source[1], 0), length)``, ``down = ta.rma(max(source[1] - source, 0), length)``,
+    then ``down == 0 ? 100 : up == 0 ? 0 : 100 - 100 / (1 + up / down)``.
 
     **Convention:** TradingView's ``ta.rsi(source, length)``: Wilder's averages
-    seeded with a simple average, and **100** when nothing fell over the seed and
-    since (a flat start included; TA-Lib gives 50 there).
-    **Warm-up:** the first change is on bar 1, so the first value is on bar ``n``.
+    seeded with a simple average. Where ``down`` is 0 the value is **100** (a flat
+    start included), and where only ``up`` is 0 it is 0: the guard of TradingView's
+    "Relative Strength Index" indicator script. The reference manual's ``pine_rsi``
+    has no guard, so its flat start is 0 / 0, ``na``; TA-Lib gives 50 there.
+    TradingView's export of the built-in ``ta.rsi`` on a flat start is the reference.
+    **Warm-up:** the first change is on bar 1, so the first value is on bar ``length``.
     **NaN:** a NaN input gives NaN on that bar and on the next (its change), and the
     averages carry on.
     **Reference test:** ``tests/test_ta.py``: TradingView's export (whose series starts
     flat), the Pine transcription, TA-Lib ``RSI`` away from flat starts."""
-    x, n = series(x, "rsi"), length(n, "rsi")
+    x, n = series(source, "rsi"), bar_count(length, "rsi")
     if not ok(x, n):
         return None
     prev = lag(x, 1)
@@ -51,20 +54,23 @@ def rsi_value(up, down):
 
 
 @indicator(MACD)
-def macd(x, fast=12, slow=26, signal=9):
-    """Moving average convergence divergence: ``macd = ta.ema(x, fast) - ta.ema(x, slow)``,
-    ``signal = ta.ema(macd, signal)``, ``hist = macd - signal``.
+def macd(source, fastlen=12, slowlen=26, siglen=9):
+    """Moving average convergence divergence: ``macd = ta.ema(source, fastlen) - ta.ema(source, slowlen)``,
+    ``signal = ta.ema(macd, siglen)``, ``hist = macd - signal``.
+
+    ``fastlen``, ``slowlen`` and ``siglen`` default to 12, 26 and 9, TradingView's MACD
+    indicator's inputs (Pine's ``ta.macd`` has no defaults).
 
     **Convention:** TradingView's ``ta.macd(source, fastlen, slowlen, siglen)``: EMAs
     seeded with their first value (TA-Lib seeds with an SMA and aligns them at
-    ``slow - 1``, so the two differ over the first few hundred bars).
+    ``slowlen - 1``, so the two differ over the first few hundred bars).
     **Warm-up:** none: every line starts on the first bar.
     **NaN:** as ``ta.ema``.
     **Reference test:** ``tests/test_ta.py``: TradingView's export, the Pine transcription.
     Returns ``MACD(macd, signal, hist)``."""
-    x = series(x, "macd")
-    fast, slow, signal = length(fast, "macd", "fast length"), length(slow, "macd", "slow length"), \
-        length(signal, "macd", "signal length")
+    x = series(source, "macd")
+    fast, slow, signal = (bar_count(fastlen, "macd", "fastlen"), bar_count(slowlen, "macd", "slowlen"),
+                          bar_count(siglen, "macd", "siglen"))
     if not ok(x, fast, slow, signal):
         return None
     line = ema(x, fast) - ema(x, slow)
@@ -78,35 +84,36 @@ def raw_stoch(source, high, low, n):
 
 
 @indicator()
-def stoch(source, high, low, n):
-    """Stochastic %K, unsmoothed: ``100 · (source - lowest(low, n)) / (highest(high, n) - lowest(low, n))``.
+def stoch(source, high, low, length):
+    """Stochastic %K, unsmoothed: ``100 · (source - lowest(low, length)) / (highest(high, length) - lowest(low, length))``.
 
     **Convention:** TradingView's ``ta.stoch(source, high, low, length)``.
-    **Warm-up:** NaN until ``n`` bars have been seen.
-    **NaN:** NaN while a NaN is among the last ``n`` highs or lows, and where the
+    **Warm-up:** NaN until ``length`` bars have been seen.
+    **NaN:** NaN while a NaN is among the last ``length`` highs or lows, and where the
     highest high equals the lowest low (0 / 0, Pine's ``na``).
     **Reference test:** ``tests/test_ta.py``: TradingView's export, the Pine transcription, TA-Lib ``STOCHF``."""
     source, high, low = series(source, "stoch"), series(high, "stoch"), series(low, "stoch")
-    n = length(n, "stoch")
+    n = bar_count(length, "stoch")
     if not ok(source, high, low, n):
         return None
     return raw_stoch(source, high, low, n)
 
 
 @indicator(Stoch)
-def stoch_kd(source, high, low, n=14, smooth_k=1, d=3):
+def stoch_kd(source, high, low, period_k=14, smooth_k=1, period_d=3):
     """The stochastic oscillator of TradingView's indicator dialog:
-    ``k = ta.sma(ta.stoch(source, high, low, n), smooth_k)``, ``d = ta.sma(k, d)``.
+    ``k = ta.sma(ta.stoch(source, high, low, period_k), smooth_k)``, ``d = ta.sma(k, period_d)``.
 
-    **Convention:** TradingView's built-in "Stochastic" indicator (%K length 14,
-    %K smoothing 1, %D smoothing 3 by default). TA-Lib's ``STOCH`` has other
+    **Convention:** TradingView's built-in "Stochastic" indicator, whose inputs
+    ``periodK``, ``smoothK`` and ``periodD`` default to 14, 1 and 3. TA-Lib's ``STOCH`` has other
     defaults (a slow %K): pass its arguments explicitly to compare.
-    **Warm-up:** ``k`` from bar ``n + smooth_k - 2``, ``d`` from bar ``n + smooth_k + d - 3``.
+    **Warm-up:** ``k`` from bar ``period_k + smooth_k - 2``, ``d`` from bar ``period_k + smooth_k + period_d - 3``.
     **NaN:** as ``ta.stoch`` and ``ta.sma``.
     **Reference test:** ``tests/test_ta.py``: TradingView's export, the Pine transcription.
     Returns ``Stoch(k, d)``."""
     source, high, low = series(source, "stoch_kd"), series(high, "stoch_kd"), series(low, "stoch_kd")
-    n, smooth_k, d = length(n, "stoch_kd"), length(smooth_k, "stoch_kd", "smooth_k"), length(d, "stoch_kd", "d")
+    n, smooth_k = bar_count(period_k, "stoch_kd", "period_k"), bar_count(smooth_k, "stoch_kd", "smooth_k")
+    d = bar_count(period_d, "stoch_kd", "period_d")
     if not ok(source, high, low, n, smooth_k, d):
         return None
     k = rolling_mean(raw_stoch(source, high, low, n), smooth_k)
@@ -114,16 +121,16 @@ def stoch_kd(source, high, low, n=14, smooth_k=1, d=3):
 
 
 @indicator()
-def cci(x, n=20):
-    """Commodity channel index: ``(x - ta.sma(x, n)) / (0.015 · ta.dev(x, n))``, with
+def cci(source, length=20):
+    """Commodity channel index: ``(source - ta.sma(source, length)) / (0.015 · ta.dev(source, length))``, with
     ``ta.dev`` the mean absolute deviation around the window's mean (``rolling_meandev``).
 
     **Convention:** TradingView's ``ta.cci(source, length)``. TradingView's CCI
     indicator passes ``hlc3``: write ``ta.cci((high + low + close) / 3, 20)``.
-    **Warm-up:** NaN until ``n`` bars have been seen.
-    **NaN:** NaN while a NaN is among the last ``n`` bars, and on a constant window (0 / 0).
+    **Warm-up:** NaN until ``length`` bars have been seen.
+    **NaN:** NaN while a NaN is among the last ``length`` bars, and on a constant window (0 / 0).
     **Reference test:** ``tests/test_ta.py``: TradingView's export, the Pine transcription, TA-Lib ``CCI``."""
-    x, n = series(x, "cci"), length(n, "cci")
+    x, n = series(source, "cci"), bar_count(length, "cci")
     if not ok(x, n):
         return None
     return (x - rolling_mean(x, n)) / (0.015 * rolling_meandev(x, n))

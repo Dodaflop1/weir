@@ -13,13 +13,15 @@ program holds the expanded formula, not a call.
 
 **Conventions.** An indicator is a formula plus a convention (its seed, its
 warm-up, what it does on a flat start). Every function follows TradingView's
-``ta.*`` by default, as Pine's reference manual defines it, and its docstring
-names the convention, the warm-up, what a NaN input does and the reference it
-is tested against. ``convention=`` picks another one; this release has
+``ta.*`` by default, and its docstring names the convention (Pine's reference
+manual, or where it differs, such as RSI's flat start, what TradingView computes),
+the warm-up, what a NaN input does and the reference it is tested against.
+Parameters have Pine's names and order (snake_case for its camelCase ones, such as
+``use_true_range``). ``convention=`` picks another one; this release has
 ``"tradingview"`` only (TA-Lib's and pandas' follow, D9).
 
-**Frozen definitions.** A definition never changes: each one's compiled program
-and outputs are golden files (``tests/golden/ta/``). A definition found wrong
+**Frozen definitions.** A definition never changes: each one's compiled program,
+outputs and default arguments are golden files (``tests/golden/ta/``). A definition found wrong
 keeps its output; every call to it warns **W0920** at compile time and names the
 corrected convention, which a program opts into with ``convention=``.
 

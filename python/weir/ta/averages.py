@@ -5,7 +5,7 @@ from __future__ import annotations
 from ..expr import ffill, rolling_mean, rolling_weighted, scan, where
 from ..expr import ema as _ema
 from ..units import Bool
-from ._core import indicator, length, ok, series
+from ._core import bar_count, indicator, ok, series
 
 
 def seeded(x, n, alpha):
@@ -27,50 +27,50 @@ def seeded(x, n, alpha):
 
 
 @indicator()
-def sma(x, n):
-    """Simple moving average: the mean of the last ``n`` bars.
+def sma(source, length):
+    """Simple moving average: the mean of the last ``length`` bars.
 
     **Convention:** TradingView's ``ta.sma(source, length)``.
-    **Warm-up:** NaN until ``n`` bars have been seen (first value on bar ``n - 1``).
-    **NaN:** NaN while a NaN is among the last ``n`` bars.
+    **Warm-up:** NaN until ``length`` bars have been seen (first value on bar ``length - 1``).
+    **NaN:** NaN while a NaN is among the last ``length`` bars.
     **Reference test:** ``tests/test_ta.py``: TradingView's export, the Pine transcription, TA-Lib ``SMA``."""
-    x, n = series(x, "sma"), length(n, "sma")
+    x, n = series(source, "sma"), bar_count(length, "sma")
     if not ok(x, n):
         return None
     return rolling_mean(x, n)
 
 
 @indicator()
-def ema(x, n):
-    """Exponential moving average, ``alpha = 2 / (n + 1)``, seeded with the first value.
+def ema(source, length):
+    """Exponential moving average, ``alpha = 2 / (length + 1)``, seeded with the first value.
 
     **Convention:** TradingView's ``ta.ema(source, length)``, as the reference
     manual's ``pine_ema`` writes it: ``na(sum[1]) ? src : alpha * src + (1 - alpha) * nz(sum[1])``.
-    It is Weir's ``ema(x, n)``, bit for bit.
+    It is Weir's ``ema(source, length)``, bit for bit.
     **Warm-up:** none: the first value is the first non-NaN input.
     **NaN:** a NaN input gives NaN on that bar and the average carries on unchanged
     (the manual would restart from the next value).
     **Reference test:** ``tests/test_ta.py``: TradingView's export, the Pine transcription."""
-    x, n = series(x, "ema"), length(n, "ema")
+    x, n = series(source, "ema"), bar_count(length, "ema")
     if not ok(x, n):
         return None
     return _ema(x, n)
 
 
 @indicator()
-def rma(x, n):
-    """Wilder's moving average (RMA, SMMA): ``alpha = 1 / n``, seeded with the
-    simple average of the first ``n`` values.
+def rma(source, length):
+    """Wilder's moving average (RMA, SMMA): ``alpha = 1 / length``, seeded with the
+    simple average of the first ``length`` values.
 
     **Convention:** TradingView's ``ta.rma(source, length)``, the reference manual's
     ``pine_rma``: ``na(sum[1]) ? ta.sma(src, length) : alpha * src + (1 - alpha) * nz(sum[1])``.
-    **Warm-up:** NaN until the first window of ``n`` bars without NaN (first value
-    on bar ``n - 1`` of a gap-free series), which is the simple average.
+    **Warm-up:** NaN until the first window of ``length`` bars without NaN (first value
+    on bar ``length - 1`` of a gap-free series), which is the simple average.
     **NaN:** after the seed, a NaN input gives NaN on that bar and the average carries
-    on unchanged (the manual would re-seed after ``n`` clean bars).
+    on unchanged (the manual would re-seed after ``length`` clean bars).
     **Reference test:** ``tests/test_ta.py``: TradingView's export, the Pine
     transcription, TA-Lib (``ATR`` on TA-Lib's own true range is this average)."""
-    x, n = series(x, "rma"), length(n, "rma")
+    x, n = series(source, "rma"), bar_count(length, "rma")
     if not ok(x, n):
         return None
     return seeded(x, n, 1.0 / n)
@@ -83,17 +83,17 @@ def wma_weights(n):
 
 
 @indicator()
-def wma(x, n):
-    """Linearly weighted moving average: weight ``n`` on this bar, ``n - 1`` on the
+def wma(source, length):
+    """Linearly weighted moving average: weight ``length`` on this bar, ``length - 1`` on the
     one before, … ``1`` on the oldest, normalised.
 
     **Convention:** TradingView's ``ta.wma(source, length)``. The weights are
     divided by their sum once, at compile time (``rolling_weighted``); Pine's manual
     divides the weighted sum, so values agree to rounding (§3.4).
-    **Warm-up:** NaN until ``n`` bars have been seen (first value on bar ``n - 1``).
-    **NaN:** NaN while a NaN is among the last ``n`` bars.
+    **Warm-up:** NaN until ``length`` bars have been seen (first value on bar ``length - 1``).
+    **NaN:** NaN while a NaN is among the last ``length`` bars.
     **Reference test:** ``tests/test_ta.py``: TradingView's export, the Pine transcription, TA-Lib ``WMA``."""
-    x, n = series(x, "wma"), length(n, "wma")
+    x, n = series(source, "wma"), bar_count(length, "wma")
     if not ok(x, n):
         return None
     return rolling_weighted(x, wma_weights(n))

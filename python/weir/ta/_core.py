@@ -98,7 +98,7 @@ def series(x, fname):
     return None if x is None else _as_float(x, loc)
 
 
-def length(n, fname, what="length", minimum=1):
+def bar_count(n, fname, what="length", minimum=1):
     """A bar count, else None after a W0301. Indicators count bars: a duration is refused."""
     return _window(n, f"ta.{fname}", caller_loc(), minimum=minimum, what=what)
 
@@ -134,5 +134,5 @@ def ok(*values) -> bool:
     return all(v is not None for v in values)
 
 
-__all__ = ["CONVENTIONS", "DEFAULT", "SUPERSEDED", "indicator", "series", "length", "number", "flag", "choice",
+__all__ = ["CONVENTIONS", "DEFAULT", "SUPERSEDED", "indicator", "series", "bar_count", "number", "flag", "choice",
            "ok"]

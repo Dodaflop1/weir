@@ -8,7 +8,8 @@ from typing import NamedTuple
 
 from ..expr import (Expr, ema, isnan, lag, maximum, rolling_max, rolling_mean, rolling_min, rolling_std,
                     rolling_weighted, where)
-from ._core import choice, flag, indicator, length, number, ok, series
+from ._core import bar_count, choice, flag, indicator, number, ok, series
+from ._core import series as as_series
 from .averages import seeded, wma_weights
 
 
@@ -25,33 +26,38 @@ def true_range(high, low, close, handle_na):
     return where(isnan(pc), high - low, full) if handle_na else full
 
 
-def constant(x, n):
-    """True where the last ``n`` values are all equal (NaN while a NaN is among them)."""
-    return rolling_max(x, n) == rolling_min(x, n)
+def within_snap(x, n):
+    """True where every value of the last ``n`` is within 1e-10 of their mean: there Pine's
+    ``ta.stdev``, whose ``SUM`` snaps each deviation within 1e-10 to 0, is exactly 0
+    (NaN while a NaN is among them)."""
+    mean = rolling_mean(x, n)
+    return (rolling_max(x, n) - mean <= SNAP) & (mean - rolling_min(x, n) <= SNAP)
+
+
+SNAP = 1e-10  # the reference manual's `isZero` tolerance in `ta.stdev`
 
 
 def biased_stdev(x, n):
-    """The population std, exactly 0 on a constant window (as Pine's ``ta.stdev``, whose
-    sum snaps deviations within 1e-10 to 0; ``rolling_std``'s running update can
-    leave an ulp-sized variance there, whose root is about 1e-8 of the price)."""
+    """The population std, 0 where the whole window is within 1e-10 of its mean."""
     if n == 1:  # one value: no spread (rolling_std, the sample std, is NaN there)
         return x - x
-    return where(constant(x, n), x - x, rolling_std(x, n) * math.sqrt((n - 1) / n))
+    return where(within_snap(x, n), x - x, rolling_std(x, n) * math.sqrt((n - 1) / n))
 
 
 def unbiased_stdev(x, n):
-    return where(constant(x, n), x - x, rolling_std(x, n))
+    return where(within_snap(x, n), x - x, rolling_std(x, n))
 
 
 @indicator()
-def tr(high, low, close, handle_na=True):
+def tr(high, low, close, handle_na=False):
     """True range: ``max(high - low, |high - close[1]|, |low - close[1]|)``.
 
-    **Convention:** TradingView's ``ta.tr(handle_na)``. With ``handle_na=True`` (the
-    default, ``ta.tr(true)``, which ``ta.atr`` uses) it is ``high - low`` when the
-    previous close is NaN, so on the first bar; with ``False`` (Pine's ``ta.tr``
-    variable) it is NaN there.
-    **Warm-up:** none with ``handle_na=True``; the first bar is NaN with ``False``.
+    **Convention:** TradingView's ``ta.tr(handle_na)``. With ``handle_na=False`` (the
+    default, as Pine's bare ``ta.tr``, which is ``ta.tr(false)``) it is NaN when the
+    previous close is NaN, so on the first bar; with ``True`` (``ta.tr(true)``, which
+    ``ta.atr`` uses) it is ``high - low`` there. Pine reads the chart's high, low and
+    close; here they are the first three arguments.
+    **Warm-up:** the first bar is NaN with ``handle_na=False``; none with ``True``.
     **NaN:** NaN when this bar's high or low is NaN.
     **Reference test:** ``tests/test_ta.py``: TradingView's export, the Pine transcription, TA-Lib ``TRANGE``."""
     high, low, close = series(high, "tr"), series(low, "tr"), series(close, "tr")
@@ -62,35 +68,39 @@ def tr(high, low, close, handle_na=True):
 
 
 @indicator()
-def atr(high, low, close, n):
-    """Average true range: ``ta.rma(ta.tr(true), n)``.
+def atr(high, low, close, length):
+    """Average true range: ``ta.rma(ta.tr(true), length)``.
 
     **Convention:** TradingView's ``ta.atr(length)``. The first bar's true range is
-    ``high - low``, so the first value is on bar ``n - 1``, one bar before TA-Lib's.
-    **Warm-up:** NaN until ``n`` bars (first value on bar ``n - 1``), the mean of the first ``n`` true ranges.
+    ``high - low``, so the first value is on bar ``length - 1``, one bar before TA-Lib's.
+    **Warm-up:** NaN until ``length`` bars (first value on bar ``length - 1``), the mean of the first ``length`` true ranges.
     **NaN:** as ``ta.rma``: a NaN bar gives NaN and the average carries on.
     **Reference test:** ``tests/test_ta.py``: TradingView's export (and a check of ``ta.atr``
     against this definition on the chart's own bars), the Pine transcription."""
     high, low, close = series(high, "atr"), series(low, "atr"), series(close, "atr")
-    n = length(n, "atr")
+    n = bar_count(length, "atr")
     if not ok(high, low, close, n):
         return None
     return seeded(true_range(high, low, close, True), n, 1.0 / n)
 
 
 @indicator()
-def stdev(x, n, biased=True):
-    """Standard deviation over the last ``n`` bars.
+def stdev(source, length, biased=True):
+    """Standard deviation over the last ``length`` bars.
 
     **Convention:** TradingView's ``ta.stdev(source, length, biased)``. ``biased=True``
-    (Pine's default) is the population std, dividing by ``n``: ``rolling_std(x, n)``
-    (the sample std, dividing by ``n - 1``) times ``sqrt((n - 1) / n)``.
-    ``biased=False`` is ``rolling_std`` (``n`` at least 2). Both are exactly 0 on a
-    window of equal values, as Pine's.
-    **Warm-up:** NaN until ``n`` bars have been seen.
-    **NaN:** NaN while a NaN is among the last ``n`` bars.
+    (Pine's default) is the population std, dividing by ``length``: ``rolling_std(source, length)``
+    (the sample std, dividing by ``length - 1``) times ``sqrt((length - 1) / length)``.
+    ``biased=False`` is ``rolling_std`` (``length`` at least 2). Pine's manual sums the
+    squared deviations from the mean, snapping each deviation within 1e-10 to 0.
+    Here both are exactly 0 where every value of the window is within 1e-10 of the
+    mean (a window of equal prices, where ``rolling_std``'s running update would
+    leave about 1e-8 of the price). A window where only some deviations are that
+    small isn't snapped: those terms add at most 1e-20 each to the sum of squares.
+    **Warm-up:** NaN until ``length`` bars have been seen.
+    **NaN:** NaN while a NaN is among the last ``length`` bars.
     **Reference test:** ``tests/test_ta.py``: TradingView's export, the Pine transcription, TA-Lib ``STDDEV``."""
-    x, n = series(x, "stdev"), length(n, "stdev")
+    x, n = series(source, "stdev"), bar_count(length, "stdev")
     biased = flag(biased, "stdev", "biased")
     if not ok(x, n, biased):
         return None
@@ -101,18 +111,18 @@ _BB_MA = ("sma", "ema", "rma", "wma")
 
 
 @indicator(Bands)
-def bb(x, n=20, mult=2.0, ma="sma"):
-    """Bollinger bands: ``mid = ma(x, n)``, ``mid ± mult · ta.stdev(x, n)`` (population std).
+def bb(series, length=20, mult=2.0, ma="sma"):
+    """Bollinger bands: ``mid = ma(series, length)``, ``mid ± mult · ta.stdev(series, length)`` (population std).
 
     **Convention:** TradingView's ``ta.bb(series, length, mult)``, whose basis is the
     SMA. ``ma=`` is the basis of TradingView's Bollinger Bands indicator dialog:
     ``"sma"`` (the default), ``"ema"``, ``"rma"`` (SMMA) or ``"wma"``; the deviation is
-    always the population std of ``x``. Not ``rolling_std``, which is the sample std.
-    **Warm-up:** NaN until ``n`` bars have been seen.
-    **NaN:** NaN while a NaN is among the last ``n`` bars.
+    always the population std of ``series``. Not ``rolling_std``, which is the sample std.
+    **Warm-up:** NaN until ``length`` bars have been seen.
+    **NaN:** NaN while a NaN is among the last ``length`` bars.
     **Reference test:** ``tests/test_ta.py``: TradingView's export, the Pine transcription, TA-Lib ``BBANDS``.
     Returns ``Bands(mid, upper, lower)``."""
-    x, n = series(x, "bb"), length(n, "bb")
+    x, n = as_series(series, "bb"), bar_count(length, "bb")
     mult = number(mult, "bb", "mult")
     ma = choice(ma, _BB_MA, "bb", "ma")
     if not ok(x, n, mult, ma):
@@ -124,21 +134,24 @@ def bb(x, n=20, mult=2.0, ma="sma"):
 
 
 @indicator(Bands)
-def kc(high, low, close, n=20, mult=2.0, use_true_range=True, source=None):
-    """Keltner channels: ``mid = ta.ema(source, n)``, ``mid ± mult · ta.ema(range, n)``.
+def kc(high, low, close, length=20, mult=2.0, use_true_range=True, series=None):
+    """Keltner channels: ``mid = ta.ema(series, length)``, ``mid ± mult · ta.ema(range, length)``.
 
     **Convention:** TradingView's ``ta.kc(series, length, mult, useTrueRange)``. The
     range is the true range (Pine's ``ta.tr``, NaN on the first bar) with
-    ``use_true_range=True``, else ``high - low``. ``source`` is Pine's ``series``,
-    by default ``close``. Both averages are ``ta.ema``, seeded with their first value.
+    ``use_true_range=True``, else ``high - low``. ``series`` is Pine's first argument,
+    by default ``close``. Pine reads the chart's high, low and close; here they are the
+    first three arguments, so ``ta.kc(close, 20, 2)`` ports as
+    ``ta.kc(high, low, close, 20, 2)`` (or ``series=`` for another basis). Both averages
+    are ``ta.ema``, seeded with their first value.
     **Warm-up:** none for the basis; the bands start on the second bar with the true range.
     **NaN:** as ``ta.ema``.
     **Reference test:** ``tests/test_ta.py``: TradingView's export (and a check of
     ``ta.kc`` against this definition on the chart's own bars), the Pine transcription.
     Returns ``Bands(mid, upper, lower)``."""
-    high, low, close = series(high, "kc"), series(low, "kc"), series(close, "kc")
-    src = close if source is None else series(source, "kc")
-    n, mult = length(n, "kc"), number(mult, "kc", "mult")
+    high, low, close = as_series(high, "kc"), as_series(low, "kc"), as_series(close, "kc")
+    src = close if series is None else as_series(series, "kc")
+    n, mult = bar_count(length, "kc"), number(mult, "kc", "mult")
     use_true_range = flag(use_true_range, "kc", "use_true_range")
     if not ok(high, low, close, src, n, mult, use_true_range):
         return None
