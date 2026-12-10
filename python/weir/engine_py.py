@@ -2283,15 +2283,20 @@ class Broker:
     def _impact(self, raw, W, u):
         """The impact of a fill that brings the bar's filled total to ``u``
         (D8): ``price(raw) * (k * sqrt(p))`` with the participation ``p = u / W``,
-        0 for ``W = +inf`` and 1 for a forced fill with no usable volume (D3).
-        On a tick grid, a whole number of ticks rounded up (against the trader)
+        0 for ``W = +inf`` and 1 for a forced fill with no usable volume (D3),
+        or one whose ``u / W`` overflows (LUC-108); ``k = 0`` is no impact at
+        all. On a tick grid, a whole number of ticks rounded up (against the trader)
         after 0002's snap: ``level_to_ticks(impact, p, q, up=True)``."""
+        if self.k == 0.0:
+            return 0.0  # no impact, whatever the volume (LUC-108)
         if W > 0.0 and W < math.inf:
             part = u / W
         elif W == math.inf:
             part = 0.0
         else:
             part = 1.0
+        if not math.isfinite(part):
+            part = 1.0  # a forced fill on a volume so small that u / W overflows: D3's floor, as with no volume
         impact = self._price(raw) * (self.k * math.sqrt(part))
         if self.tick:
             return self.overflow.checked(level_to_ticks(impact, self.tick[0], self.tick[1], True))

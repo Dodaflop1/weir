@@ -183,7 +183,9 @@ def panel_data(seed):
 
 
 def tick_of(seed):
-    return [None, None, 1 / 64][seed % 3]
+    """A third of the corpus on a tick grid: 1/64 (exact in binary) and 0.01 (not, so 0002's snap of the impact's
+    ticks matters: LUC-108's review found a no-snap mutation only on 0.01)."""
+    return [None, None, 1 / 64, None, None, 0.01][seed % 6]
 
 
 @functools.lru_cache(maxsize=None)
@@ -1021,8 +1023,17 @@ class Refusals(unittest.TestCase):
         self.assertTrue(self.s.saved_ir().startswith("weir-ir 15\n"))
         quiet(self.s.backtest, hand_frame([bar(10.0), bar(10.0)]), engine="auto")
         self.assertEqual(set(self.s._programs), {"weir.engine_rust" if weir.engine() == "rust" else "python"})
-        fb = hand_strategy(units(10), open_from="fill_bar")  # backtest only, but it saves (live() refuses it)
-        self.assertTrue(fb.saved_ir().startswith("weir-ir 15\n"))
+        # backtest only (D1): live() refuses it, and so does save(), since a saved file runs live from Rust and C;
+        # its backtests run on Rust from the IR text
+        fb = hand_strategy(units(10), open_from="fill_bar")
+        for save in (fb.saved_ir, lambda: fb.save(os.devnull)):
+            with self.assertRaises(WeirError) as e:
+                save()
+            self.assertIn("W0501", str(e.exception))
+            self.assertIn("fill_bar", str(e.exception))
+        self.assertTrue(fb.ir.to_text().startswith("weir-ir 15\n"))
+        quiet(fb.backtest, hand_frame([bar(10.0), bar(10.0)]), engine="auto")
+        self.assertEqual(set(fb._programs), {"weir.engine_rust" if weir.engine() == "rust" else "python"})
 
     def test_w0405_without_a_volume_input(self):
         def rules(open: Price, high: Price, low: Price, close: Price) -> Orders:

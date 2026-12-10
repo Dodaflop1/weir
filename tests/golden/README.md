@@ -143,9 +143,16 @@ after 230 rows of `v14_rolling`'s data; `rolling_phase1.ticks` holds the rows
 after it with the outputs phase 1 gave. Both engines must restore it and
 continue with those bits (design 0019, §11 amendment 3).
 
+`snapshots/capacity_phase1.weir-state` was written the same way by the Python
+engine of design 0021's phase 1 (main before LUC-108, when only Python ran
+capacity programs): `capacity_golden_program.strategy()` after 230 bars of its
+`frame()` (the data of `v15_capacity`), with rests pending in its history;
+`capacity_phase1.bars` holds each later bar's outputs as phase 1 gave them.
+Both engines must restore it and continue with those bits (design 0021, §12).
+
 `v1_` to `v6_` files are the node format of IR 1 to 6 (what
 `signal.ir.to_text()` writes, with the header set to the version); `v7_`,
-`v8_`, `v9_`, `v10_`, `v11_`, `v12_`, `v13_` and `v14_` files were written by `signal.save()` (after a
+`v8_`, `v9_`, `v10_`, `v11_`, `v12_`, `v13_`, `v14_` and `v15_` files were written by `signal.save()` (after a
 comment line).
 
 **Never regenerate these files.** They pin what existing programs compute: if

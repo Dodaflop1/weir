@@ -830,7 +830,12 @@ class Signal:
         capacity broker (design 0021) IR 15 (each design's phase 2). In phase
         1 their snapshots' fingerprint was that of the same saved lines under a
         placeholder header, which the fingerprint skips, so those snapshots
-        restore in both engines."""
+        restore in both engines. The exception, for both designs: a program
+        that also uses a calendar field (``hour(t, tz)``, ``session_open``,
+        ...) can't be saved, so its fingerprint is now that of ``ir.to_text()``
+        and both engines refuse its phase-1 snapshots (``WrongProgramError``).
+        So does a capacity strategy with ``open_from="fill_bar"``, which can't
+        be saved either (design 0021, D1)."""
         try:
             return self.saved_ir()
         except WeirError:
@@ -1061,6 +1066,15 @@ class Signal:
             f.write(text)
 
     def _check_saveable(self) -> None:
+        if any(n.op == "broker" and engine_py.broker_capacity(n.params) and float(n.params[20]) == 1.0
+               for n in self.ir.walk()):
+            # design 0021, D1: a saved file runs live from Rust and C, where nothing could refuse it
+            raise WeirError([Diagnostic(
+                "W0501", f"`{self.name}` can't be saved: it has `Capacity(open_from=\"fill_bar\")`", None,
+                "backtest only",
+                ["`open_from=\"fill_bar\"` caps fills at the open by the fill bar's own volume, traded after the "
+                 "open: a lookahead that only a backtest may measure (design 0021, D1), so it is never saved",
+                 "save the strategy with the default `open_from=\"decision\"`"])])
         diags, seen = [], set()
         for (fld, tz, src), loc in zip(self.ir.derived, self.ir.derived_locs or [None] * len(self.ir.derived)):
             # `session_open` / `session_close` read two fields (time of day and local date): name them once

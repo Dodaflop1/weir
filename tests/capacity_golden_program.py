@@ -176,5 +176,33 @@ def write(golden_dir):  # pragma: no cover - run once, by hand
                     f.write(f"{r} {lane}: {ins} -> " + " ".join(_hex(v) for v in cube[:, r, lane]) + "\n")
 
 
+SPLIT = 230  # where the phase-1 snapshot was taken
+
+
+def write_phase1_snapshot(snap_dir):  # pragma: no cover - run once, by hand, on main before LUC-108
+    """The Python engine of design 0021's phase 1 (main at e413b7d, when only Python ran capacity programs) runs
+    ``frame()`` bar by bar through ``strategy().live()``, snapshots after ``SPLIT`` bars and records every later
+    bar's outputs: phase 2 must restore that snapshot in both engines and continue with the same bits."""
+    import weir
+    s, df = strategy(), frame()
+    live = s.live(engine="python")
+    names = [n for n, _ in s.inputs]
+    rows, state = [], None
+    for i, row in enumerate(df[names].to_dict("records")):
+        if i == SPLIT:
+            state = live.state_bytes()
+        step = live.update(**row)
+        rows.append([step.values[c] for c in s.bar_columns])
+    with open(os.path.join(snap_dir, "capacity_phase1.weir-state"), "wb") as f:
+        f.write(state)
+    with open(os.path.join(snap_dir, "capacity_phase1.bars"), "w") as f:
+        f.write(f"# capacity_golden_program.strategy() run bar by bar on `frame()` by the Python engine of design "
+                f"0021's phase 1 ({weir.__version__}, main before LUC-108): capacity_phase1.weir-state was taken "
+                f"after its first {SPLIT} bars; these are the bars after it,\n# each bar's outputs "
+                "(`bar_columns`), f64 bits.\n" + HEADER)
+        for i in range(SPLIT, len(rows)):
+            f.write(" ".join(_hex(v) for v in rows[i]) + "\n")
+
+
 if __name__ == "__main__":  # pragma: no cover
     write(sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "golden"))

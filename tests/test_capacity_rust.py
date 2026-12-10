@@ -23,6 +23,7 @@ Phase 1's Python broker is the oracle (``tests/test_capacity.py``). Here:
   are refused.
 """
 
+import math
 import os
 import sys
 import tempfile
@@ -84,6 +85,22 @@ class RustEqualsPython(unittest.TestCase):
 
     def test_panels_with_sleeves(self):
         self.assertGreater(self.check(tc.panel_corpus()), 500)
+
+    def test_a_cent_grid(self):
+        """Rust == Python on 120 more strategies on a 0.01 grid, which isn't exact in binary: the impact's tick
+        count lands a few ulps off a whole number there, so 0002's snap decides it (a no-snap mutation of the
+        Rust broker differs on dozens of these seeds; the corpus's 1/64 grid can't see it)."""
+        checked = 0
+        for seed in range(120):
+            df = tc.single_data(seed)
+            for c in ("open", "high", "low", "close"):
+                df[c] = np.round(df[c] / 0.01) * 0.01
+            s = tc.ticked(tc.cap_strategy(seed), 0.01)
+            a, b = quiet(s.backtest, df, engine="python"), quiet(s.backtest, df, engine="rust")
+            with self.subTest(seed=seed):
+                self.assertTrue(same(a.bars.to_numpy(), b.bars.to_numpy()))
+            checked += int((a.bars["impact"] > 0.0).sum())
+        self.assertGreater(checked, 1000)
 
     def test_auto_picks_rust(self):
         seed, s, df, res = tc.single_corpus()[1]
@@ -157,6 +174,25 @@ class Snapshots(unittest.TestCase):
                 again = load_state(s, py.state_bytes(), engine="rust")
                 rest = quiet(again.warmup, df.iloc[k:])
                 self.assertTrue(same(tc.matrix(rest), tc.matrix(res)[k:]))
+
+    def test_a_phase_1_snapshot_restores(self):
+        """``tests/golden/snapshots/capacity_phase1.weir-state`` was written by design 0021's phase 1 (main before
+        LUC-108, Python only); both engines restore it and continue with the bars phase 1 recorded."""
+        import capacity_golden_program as g
+        snaps = os.path.join(HERE, "golden", "snapshots")
+        with open(os.path.join(snaps, "capacity_phase1.weir-state"), "rb") as f:
+            state = f.read()
+        with open(os.path.join(snaps, "capacity_phase1.bars"), encoding="utf-8") as f:
+            want = np.array([[_unhex(v) for v in ln.split()] for ln in f if not ln.startswith("#")])
+        s, df = g.strategy(), g.frame()
+        names = [n for n, _ in s.inputs]
+        rows = df[names].to_dict("records")[g.SPLIT:]
+        self.assertEqual(len(rows), len(want))
+        for engine in ["python", "rust"] if RUST else ["python"]:
+            live = load_state(s, state, engine=engine)
+            got = np.array([[st.values[c] for c in s.bar_columns] for st in (live.update(**r) for r in rows)])
+            with self.subTest(engine=engine):
+                self.assertTrue(same(got, want))
 
     def test_a_rest_pending_across_the_split(self):
         """The `exiting` flag is in the snapshot: split on a bar where a rest is pending."""
@@ -389,6 +425,38 @@ class InfinitePosition(unittest.TestCase):
             if RUST:
                 with self.subTest(strategy=s.name, check="rust == python"):
                     self.assertTrue(same(got["rust"], got["python"]))
+
+
+class TinyVolumes(unittest.TestCase):
+    """A delisting close (forced) on a volume so small that ``u / W`` overflows takes D3's participation floor
+    of 1, as volume 0 does; ``k = 0`` is no impact at all (never ``0 * inf``); a very large finite participation
+    (W = 1e-300) is taken literally. The same bits on both engines."""
+
+    def test_forced_fills(self):
+        import pandas as pd
+        engines = ["python", "rust"] if RUST else ["python"]
+        times = pd.date_range("2024-01-01", periods=4, freq="1min", tz="UTC")
+        for w in (5e-324, 1e-300, 0.0):
+            for k in (0.0, 0.02):
+                s = tc.hand_strategy(units(1000), k=k, sleeves=2)
+                fa = tc.hand_frame([tc.bar(10.0, v=np.inf, sig=1.0), tc.bar(10.0, v=np.inf), tc.bar(10.0, v=w)])
+                fb = tc.hand_frame([tc.bar(20.0, v=np.inf)] * 4)
+                fa.index, fb.index = times[:3], times
+                df = pd.concat([fa.assign(inst="A"), fb.assign(inst="B")]).set_index("inst", append=True).sort_index()
+                part = 1000.0 / w if w > 0.0 and math.isfinite(1000.0 / w) else 1.0
+                px = 10.0 + -1.0 * (0.0 + (0.0 if k == 0.0 else 10.0 * (k * math.sqrt(part))))
+                got = {}
+                for engine in engines:
+                    b = quiet(s.backtest, df, engine=engine)["A"].bars
+                    with self.subTest(w=w, k=k, engine=engine):
+                        self.assertEqual(b["position"].iloc[2], 0.0)
+                        self.assertEqual(b["exit_qty"].iloc[2], -1000.0)
+                        self.assertEqual(b["exit_price"].iloc[2], px)
+                        self.assertTrue(math.isfinite(b["cash"].iloc[2]))
+                    got[engine] = b.to_numpy()
+                if RUST:
+                    with self.subTest(w=w, k=k, check="rust == python"):
+                        self.assertTrue(same(got["rust"], got["python"]))
 
 
 if __name__ == "__main__":

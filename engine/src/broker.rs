@@ -498,22 +498,27 @@ impl Broker {
 
     /// The impact of a fill that brings the bar's filled total to `u` (D8):
     /// `price(raw) * (k * sqrt(p))` with the participation `p = u / W`, 0 for
-    /// `W = +inf` and 1 for a forced fill with no usable volume (D3). `p` is
+    /// `W = +inf` and 1 for a forced fill with no usable volume (D3), or one
+    /// whose `u / W` overflows (LUC-108); `k = 0` is no impact at all. `p` is
     /// never negative (`u >= 0`, and `W > 0` where it divides). On a tick grid,
     /// a whole number of ticks rounded up (against the trader) after 0002's
     /// snap.
     #[inline]
     fn impact(&self, cap: &Capacity, raw: f64, w: f64, u: f64, overflow: &mut Overflow, row: usize) -> f64 {
+        if cap.k == 0.0 {
+            return 0.0; // no impact, whatever the volume (LUC-108)
+        }
         let u = if planted(Bug::ImpactOnOwnFill) { u - self.u } else { u };
         let part = if w > 0.0 && w < f64::INFINITY {
             u / w
         } else if w == f64::INFINITY {
             0.0
-        } else if planted(Bug::NanImpactWithoutVolume) {
-            NAN
         } else {
             1.0
         };
+        // a forced fill on a volume so small that u / W overflows: D3's floor, as with no volume
+        let part = if part.is_finite() { part } else { 1.0 };
+        let part = if planted(Bug::NanImpactWithoutVolume) && !(w > 0.0) { NAN } else { part };
         let impact = self.price(raw) * (cap.k * part.sqrt());
         match &self.tick {
             Some(tick) if planted(Bug::ImpactNearestTick) => tick.price_to_ticks(impact, overflow, row),
@@ -1360,8 +1365,58 @@ mod tests {
         None
     }
 
+    /// A forced fill (a delisting close) on a volume so small that `u / W` overflows takes D3's participation
+    /// floor of 1, as volume 0 does; `k = 0` is no impact at all (never `0 * inf`). A very large finite
+    /// participation (W = 1e-300) is taken literally.
+    fn forced_fills_on_tiny_volumes() -> Option<String> {
+        for (w, k) in [(5e-324, 0.0), (5e-324, 0.02), (1e-300, 0.0), (1e-300, 0.02), (0.0, 0.02)] {
+            let mut b = cap_broker(params(0.0, 1_000.0, 0.0), None, 0.1, k);
+            cap_bar(&mut b, flat(10.0), 1.0, NAN, 0.0, NAN, INF, 0.0);
+            cap_bar(&mut b, flat(10.0), 0.0, NAN, 0.0, INF, INF, 0.0);
+            let o = cap_bar(&mut b, flat(10.0), 0.0, NAN, 1.0, INF, w, 1.0);
+            let part = 1_000.0 / w;
+            let part = if w > 0.0 && part.is_finite() { part } else { 1.0 };
+            let imp = if k == 0.0 { 0.0 } else { 10.0 * (k * part.sqrt()) };
+            let px = 10.0 + -1.0 * (0.0 + imp);
+            let m = differs(&format!("W {w:e}, k {k}: price"), o[5], px)
+                .or_else(|| differs(&format!("W {w:e}, k {k}: qty"), o[19], -1_000.0))
+                .or_else(|| differs(&format!("W {w:e}, k {k}: flat"), o[0], 0.0))
+                .or_else(|| (!o[2].is_finite()).then(|| format!("W {w:e}, k {k}: cash {}", o[2])));
+            if m.is_some() {
+                return m;
+            }
+        }
+        None
+    }
+
+    /// A resting limit entry gapped through at the open fills at the open against the open reference (known at
+    /// the decision); one touched inside the bar fills at its limit against the bar's own volume (D1).
+    fn limit_entries() -> Option<String> {
+        let mut p = params(0.0, 500.0, 0.0);
+        p[12] = 1.0; // an absolute limit
+        for (ohlc, open_ref, volume, want_px, want_qty) in [
+            ([9.0, 9.2, 8.9, 9.1], 2_000.0, 1e9, 9.0, 200.0),  // gapped through: the open reference's 10%
+            ([10.0, 10.0, 9.4, 9.8], 1e9, 3_000.0, 9.5, 300.0), // touched: the bar's own volume's 10%
+        ] {
+            let mut b = cap_broker(p, None, 0.1, 0.0);
+            let [o, h, l, c] = [10.0; 4];
+            b.step(&[o, h, l, c, 1.0, 0.0, NAN, NAN, 9.5, 0.0, NAN, NAN, 1e9, 0.0]);
+            let [o, h, l, c] = ohlc;
+            b.step(&[o, h, l, c, 0.0, 0.0, NAN, NAN, NAN, 0.0, NAN, open_ref, volume, 0.0]);
+            let m = differs(&format!("limit {ohlc:?}: price"), b.out[4], want_px)
+                .or_else(|| differs(&format!("limit {ohlc:?}: qty"), b.out[12], want_qty))
+                .or_else(|| differs(&format!("limit {ohlc:?}: request"), b.out[18], 500.0));
+            if m.is_some() {
+                return m;
+            }
+        }
+        None
+    }
+
     fn hand_mismatch() -> Option<String> {
         capped_entry_on_a_cent_grid()
+            .or_else(forced_fills_on_tiny_volumes)
+            .or_else(limit_entries)
             .or_else(carried_stop)
             .or_else(reversals)
             .or_else(closes_on_a_bar_without_volume)
