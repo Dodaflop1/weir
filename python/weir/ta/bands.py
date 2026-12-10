@@ -59,7 +59,7 @@ def tr(high, low, close, handle_na=False):
     close; here they are the first three arguments.
     **Warm-up:** the first bar is NaN with ``handle_na=False``; none with ``True``.
     **NaN:** NaN when this bar's high or low is NaN.
-    **Reference test:** ``tests/test_ta.py``: TradingView's export, the Pine transcription, TA-Lib ``TRANGE``."""
+    **Reference test:** ``tests/test_ta.py``: TradingView's export when one is present, the Pine transcription, TA-Lib ``TRANGE``."""
     high, low, close = series(high, "tr"), series(low, "tr"), series(close, "tr")
     handle_na = flag(handle_na, "tr", "handle_na")
     if not ok(high, low, close, handle_na):
@@ -75,7 +75,9 @@ def atr(high, low, close, length):
     ``high - low``, so the first value is on bar ``length - 1``, one bar before TA-Lib's.
     **Warm-up:** NaN until ``length`` bars (first value on bar ``length - 1``), the mean of the first ``length`` true ranges.
     **NaN:** as ``ta.rma``: a NaN bar gives NaN and the average carries on.
-    **Reference test:** ``tests/test_ta.py``: TradingView's export (and a check of ``ta.atr``
+    **Unverified** against TradingView's built-ins: the NaN rule (``ta.rma``'s), and ``ta.atr``'s
+    use of ``ta.tr(true)``, which the Pine script checks on a chart's own bars.
+    **Reference test:** ``tests/test_ta.py``: TradingView's export when one is present (and a check of ``ta.atr``
     against this definition on the chart's own bars), the Pine transcription."""
     high, low, close = series(high, "atr"), series(low, "atr"), series(close, "atr")
     n = bar_count(length, "atr")
@@ -99,7 +101,7 @@ def stdev(source, length, biased=True):
     small isn't snapped: those terms add at most 1e-20 each to the sum of squares.
     **Warm-up:** NaN until ``length`` bars have been seen.
     **NaN:** NaN while a NaN is among the last ``length`` bars.
-    **Reference test:** ``tests/test_ta.py``: TradingView's export, the Pine transcription, TA-Lib ``STDDEV``."""
+    **Reference test:** ``tests/test_ta.py``: TradingView's export when one is present, the Pine transcription, TA-Lib ``STDDEV``."""
     x, n = series(source, "stdev"), bar_count(length, "stdev")
     biased = flag(biased, "stdev", "biased")
     if not ok(x, n, biased):
@@ -120,7 +122,7 @@ def bb(series, length=20, mult=2.0, ma="sma"):
     always the population std of ``series``. Not ``rolling_std``, which is the sample std.
     **Warm-up:** NaN until ``length`` bars have been seen.
     **NaN:** NaN while a NaN is among the last ``length`` bars.
-    **Reference test:** ``tests/test_ta.py``: TradingView's export, the Pine transcription, TA-Lib ``BBANDS``.
+    **Reference test:** ``tests/test_ta.py``: TradingView's export when one is present, the Pine transcription, TA-Lib ``BBANDS``.
     Returns ``Bands(mid, upper, lower)``."""
     x, n = as_series(series, "bb"), bar_count(length, "bb")
     mult = number(mult, "bb", "mult")
@@ -146,7 +148,8 @@ def kc(high, low, close, length=20, mult=2.0, use_true_range=True, series=None):
     are ``ta.ema``, seeded with their first value.
     **Warm-up:** none for the basis; the bands start on the second bar with the true range.
     **NaN:** as ``ta.ema``.
-    **Reference test:** ``tests/test_ta.py``: TradingView's export (and a check of
+    **Unverified** against TradingView's built-ins: ``ta.ema``'s seed and NaN rule.
+    **Reference test:** ``tests/test_ta.py``: TradingView's export when one is present (and a check of
     ``ta.kc`` against this definition on the chart's own bars), the Pine transcription.
     Returns ``Bands(mid, upper, lower)``."""
     high, low, close = as_series(high, "kc"), as_series(low, "kc"), as_series(close, "kc")

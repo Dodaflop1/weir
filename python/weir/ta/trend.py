@@ -32,7 +32,9 @@ def dmi(high, low, close, di_length=14, adx_smoothing=14):
     **Warm-up:** the DIs from bar ``di_length``, the ADX from bar ``di_length + adx_smoothing - 1``.
     **NaN:** NaN in a high or low gives NaN directional movement on that bar and the
     next; the averages carry on and the DIs keep their last value.
-    **Reference test:** ``tests/test_ta.py``: TradingView's export (and a check of
+    **Unverified** against TradingView's built-ins: the NaN rule (``ta.rma``'s), and that ``ta.dmi``
+    follows the manual's definition, which the Pine script checks on a chart's own bars.
+    **Reference test:** ``tests/test_ta.py``: TradingView's export when one is present (and a check of
     ``ta.dmi`` against this definition on the chart's own bars), the Pine transcription.
     Returns ``DMI(plus, minus, adx)``."""
     high, low, close = series(high, "dmi"), series(low, "dmi"), series(close, "dmi")

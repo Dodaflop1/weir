@@ -33,7 +33,7 @@ def sma(source, length):
     **Convention:** TradingView's ``ta.sma(source, length)``.
     **Warm-up:** NaN until ``length`` bars have been seen (first value on bar ``length - 1``).
     **NaN:** NaN while a NaN is among the last ``length`` bars.
-    **Reference test:** ``tests/test_ta.py``: TradingView's export, the Pine transcription, TA-Lib ``SMA``."""
+    **Reference test:** ``tests/test_ta.py``: TradingView's export when one is present, the Pine transcription, TA-Lib ``SMA``."""
     x, n = series(source, "sma"), bar_count(length, "sma")
     if not ok(x, n):
         return None
@@ -48,9 +48,12 @@ def ema(source, length):
     manual's ``pine_ema`` writes it: ``na(sum[1]) ? src : alpha * src + (1 - alpha) * nz(sum[1])``.
     It is Weir's ``ema(source, length)``, bit for bit.
     **Warm-up:** none: the first value is the first non-NaN input.
-    **NaN:** a NaN input gives NaN on that bar and the average carries on unchanged
-    (the manual would restart from the next value).
-    **Reference test:** ``tests/test_ta.py``: TradingView's export, the Pine transcription."""
+    **NaN:** a NaN input gives NaN on that bar and the average carries on unchanged.
+    This departs from the manual, whose recursion restarts from the next value
+    (design 0019, §3.5).
+    **Unverified** against TradingView's built-ins: the seed (the manual's first value; some
+    ports seed with an SMA) and the NaN rule follow the manual and §3.5 only.
+    **Reference test:** ``tests/test_ta.py``: TradingView's export when one is present, the Pine transcription."""
     x, n = series(source, "ema"), bar_count(length, "ema")
     if not ok(x, n):
         return None
@@ -67,8 +70,10 @@ def rma(source, length):
     **Warm-up:** NaN until the first window of ``length`` bars without NaN (first value
     on bar ``length - 1`` of a gap-free series), which is the simple average.
     **NaN:** after the seed, a NaN input gives NaN on that bar and the average carries
-    on unchanged (the manual would re-seed after ``length`` clean bars).
-    **Reference test:** ``tests/test_ta.py``: TradingView's export, the Pine
+    on unchanged. This departs from the manual, which re-seeds after ``length`` clean
+    bars (design 0019, §3.5).
+    **Unverified** against TradingView's built-ins: the NaN rule.
+    **Reference test:** ``tests/test_ta.py``: TradingView's export when one is present, the Pine
     transcription, TA-Lib (``ATR`` on TA-Lib's own true range is this average)."""
     x, n = series(source, "rma"), bar_count(length, "rma")
     if not ok(x, n):
@@ -92,7 +97,7 @@ def wma(source, length):
     divides the weighted sum, so values agree to rounding (§3.4).
     **Warm-up:** NaN until ``length`` bars have been seen (first value on bar ``length - 1``).
     **NaN:** NaN while a NaN is among the last ``length`` bars.
-    **Reference test:** ``tests/test_ta.py``: TradingView's export, the Pine transcription, TA-Lib ``WMA``."""
+    **Reference test:** ``tests/test_ta.py``: TradingView's export when one is present, the Pine transcription, TA-Lib ``WMA``."""
     x, n = series(source, "wma"), bar_count(length, "wma")
     if not ok(x, n):
         return None

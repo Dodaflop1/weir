@@ -33,12 +33,14 @@ def rsi(source, length):
     seeded with a simple average. Where ``down`` is 0 the value is **100** (a flat
     start included), and where only ``up`` is 0 it is 0: the guard of TradingView's
     "Relative Strength Index" indicator script. The reference manual's ``pine_rsi``
-    has no guard, so its flat start is 0 / 0, ``na``; TA-Lib gives 50 there.
-    TradingView's export of the built-in ``ta.rsi`` on a flat start is the reference.
+    has no guard, so its flat start is 0 / 0, ``na``; TA-Lib gives 50 there. The
+    guard is a departure from the manual, chosen as the value TradingView's RSI
+    indicator shows.
+    **Unverified** against TradingView's built-ins: the flat start (the guard) and the NaN rule (``ta.rma``'s).
     **Warm-up:** the first change is on bar 1, so the first value is on bar ``length``.
     **NaN:** a NaN input gives NaN on that bar and on the next (its change), and the
     averages carry on.
-    **Reference test:** ``tests/test_ta.py``: TradingView's export (whose series starts
+    **Reference test:** ``tests/test_ta.py``: TradingView's export when one is present (whose series starts
     flat), the Pine transcription, TA-Lib ``RSI`` away from flat starts."""
     x, n = series(source, "rsi"), bar_count(length, "rsi")
     if not ok(x, n):
@@ -66,7 +68,8 @@ def macd(source, fastlen=12, slowlen=26, siglen=9):
     ``slowlen - 1``, so the two differ over the first few hundred bars).
     **Warm-up:** none: every line starts on the first bar.
     **NaN:** as ``ta.ema``.
-    **Reference test:** ``tests/test_ta.py``: TradingView's export, the Pine transcription.
+    **Unverified** against TradingView's built-ins: ``ta.ema``'s seed and NaN rule.
+    **Reference test:** ``tests/test_ta.py``: TradingView's export when one is present, the Pine transcription.
     Returns ``MACD(macd, signal, hist)``."""
     x = series(source, "macd")
     fast, slow, signal = (bar_count(fastlen, "macd", "fastlen"), bar_count(slowlen, "macd", "slowlen"),
@@ -91,7 +94,7 @@ def stoch(source, high, low, length):
     **Warm-up:** NaN until ``length`` bars have been seen.
     **NaN:** NaN while a NaN is among the last ``length`` highs or lows, and where the
     highest high equals the lowest low (0 / 0, Pine's ``na``).
-    **Reference test:** ``tests/test_ta.py``: TradingView's export, the Pine transcription, TA-Lib ``STOCHF``."""
+    **Reference test:** ``tests/test_ta.py``: TradingView's export when one is present, the Pine transcription, TA-Lib ``STOCHF``."""
     source, high, low = series(source, "stoch"), series(high, "stoch"), series(low, "stoch")
     n = bar_count(length, "stoch")
     if not ok(source, high, low, n):
@@ -109,7 +112,7 @@ def stoch_kd(source, high, low, period_k=14, smooth_k=1, period_d=3):
     defaults (a slow %K): pass its arguments explicitly to compare.
     **Warm-up:** ``k`` from bar ``period_k + smooth_k - 2``, ``d`` from bar ``period_k + smooth_k + period_d - 3``.
     **NaN:** as ``ta.stoch`` and ``ta.sma``.
-    **Reference test:** ``tests/test_ta.py``: TradingView's export, the Pine transcription.
+    **Reference test:** ``tests/test_ta.py``: TradingView's export when one is present, the Pine transcription.
     Returns ``Stoch(k, d)``."""
     source, high, low = series(source, "stoch_kd"), series(high, "stoch_kd"), series(low, "stoch_kd")
     n, smooth_k = bar_count(period_k, "stoch_kd", "period_k"), bar_count(smooth_k, "stoch_kd", "smooth_k")
@@ -128,8 +131,12 @@ def cci(source, length=20):
     **Convention:** TradingView's ``ta.cci(source, length)``. TradingView's CCI
     indicator passes ``hlc3``: write ``ta.cci((high + low + close) / 3, 20)``.
     **Warm-up:** NaN until ``length`` bars have been seen.
-    **NaN:** NaN while a NaN is among the last ``length`` bars, and on a constant window (0 / 0).
-    **Reference test:** ``tests/test_ta.py``: TradingView's export, the Pine transcription, TA-Lib ``CCI``."""
+    **NaN:** NaN while a NaN is among the last ``length`` bars, and on a window of equal
+    values, where the CCI is 0 / 0 because the mean is exact. This departs from the
+    manual's pseudo-code, whose ``sum + x[i] / y`` mean is an ulp off there, giving
+    ±66.67 (1 / 0.015).
+    **Unverified** against TradingView's built-ins: the window of equal values.
+    **Reference test:** ``tests/test_ta.py``: TradingView's export when one is present, the Pine transcription, TA-Lib ``CCI``."""
     x, n = series(source, "cci"), bar_count(length, "cci")
     if not ok(x, n):
         return None

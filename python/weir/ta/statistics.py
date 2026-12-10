@@ -21,7 +21,7 @@ def percentile_nearest_rank(source, length, percentage):
     selects a window value, so a ticked price keeps its tick.
     **Warm-up:** NaN until ``length`` bars have been seen.
     **NaN:** NaN while a NaN is among the last ``length`` bars.
-    **Reference test:** ``tests/test_ta.py``: TradingView's export, the Pine transcription."""
+    **Reference test:** ``tests/test_ta.py``: TradingView's export when one is present, the Pine transcription."""
     loc = caller_loc()
     x, n = _numeric_input(source, "ta.percentile_nearest_rank", loc), bar_count(length, "percentile_nearest_rank")
     p = number(percentage, "percentile_nearest_rank", "percentage")

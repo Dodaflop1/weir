@@ -16,14 +16,30 @@ warm-up, what it does on a flat start). Every function follows TradingView's
 ``ta.*`` by default, and its docstring names the convention (Pine's reference
 manual, or where it differs, such as RSI's flat start, what TradingView computes),
 the warm-up, what a NaN input does and the reference it is tested against.
-Parameters have Pine's names and order (snake_case for its camelCase ones, such as
-``use_true_range``). ``convention=`` picks another one; this release has
-``"tradingview"`` only (TA-Lib's and pandas' follow, D9).
+``convention=`` picks another convention; this release has ``"tradingview"`` only
+(TA-Lib's and pandas' follow, D9). Parameters have Pine's names and order (snake_case
+for its camelCase ones, such as ``use_true_range``).
 
-**Frozen definitions.** A definition never changes: each one's compiled program,
-outputs and default arguments are golden files (``tests/golden/ta/``). A definition found wrong
-keeps its output; every call to it warns **W0920** at compile time and names the
-corrected convention, which a program opts into with ``convention=``.
+**References.** Each function is checked against a transcription of Pine's reference
+manual and, where the definitions agree, against TA-Lib. It is **not yet checked
+against TradingView's own values**: ``tests/fixtures/ta/tradingview_reference.pine``
+plots them, and the tests compare an export of it when one is present. Three choices
+depart from the manual, and each docstring that inherits one says so:
+
+- ``ta.rsi`` is 100 on a flat start (the RSI indicator script's ``down == 0 ? 100``
+  guard); the manual's ``pine_rsi`` gives ``na`` there.
+- ``ta.cci`` is NaN on a window of equal values (0 / 0, the mean being exact); the
+  manual's pseudo-code gives ±66.67 there.
+- After the warm-up, a NaN input gives NaN on its bar and ``ta.ema`` and ``ta.rma``
+  carry on (design 0019, §3.5); the manual's recursion restarts.
+
+**Frozen definitions.** Each definition's compiled program, outputs and default
+arguments are golden files (``tests/golden/ta/``), so no change to one goes unseen.
+Until the first release that ships ``weir.ta``, a definition may still be corrected,
+with the owner's approval, by re-pinning its goldens. From that release on it never
+changes: a definition found wrong keeps its output, every call to it warns **W0920**
+at compile time and names the corrected convention, which a program opts into with
+``convention=``.
 
 **Clocks.** Every function takes ``on=`` and passes it to every stateful op it
 builds: ``ta.rsi(day.last(close), 14)`` is a daily RSI (design 0018).
