@@ -14,8 +14,9 @@ and ticked, IR 4/5 text and IR 7 saved), of ``tests/test_cross_section.py``
 ``tests/test_timeframes.py`` ("24/7" UTC, IR 12), each on its own data.
 ``tests/fixtures/rolling_compat.json`` holds the result on main before LUC-103
 (the output digests were recorded again on the same commit once their NaNs
-were made canonical, see ``_sha``; only ``plain1``, ``plain38`` and ``plain58``,
-whose outputs hold an ``inf - inf`` NaN, changed):
+were made canonical, see ``_sha``, and once more without the output digests
+of programs that use ``log``, ``exp`` or ``pow``, whose bits come from each
+platform's libm, as ``tests/capacity_compat.py`` does; nothing else changed):
 
     git checkout fbc3fd9   # main before LUC-103
     python scripts/build_engine.py && python tests/rolling_compat.py > tests/fixtures/rolling_compat.json
@@ -36,6 +37,7 @@ sys.path.insert(0, HERE)
 import weir  # noqa: E402
 from weir import WeirWarning  # noqa: E402
 from weir import snapshot as _snap  # noqa: E402
+from test_guarantees import TRANSCENDENTAL  # noqa: E402
 
 N_PROGRAMS = 60
 
@@ -85,6 +87,9 @@ def digests() -> dict:
             d = {"saved": _sha(saved), "text": _sha(sig.ir.to_text()),
                  "version": sig.saved_ir().split("\n", 1)[0],
                  "fingerprint": f"{_snap.fingerprint(sig.program_text()):016x}"}
+            if any(n.op in TRANSCENDENTAL for n in sig.ir.walk()):
+                out[name] = d  # log / exp / pow come from each platform's libm: their bits differ
+                continue
             for engine in engines:
                 if kind == "abc":
                     a, b, c = data
