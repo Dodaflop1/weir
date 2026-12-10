@@ -3,7 +3,8 @@ name: C header
 # Compiles engine-capi/tests/c/smoke.c against engine-capi/include/weir.h and
 # the weir-capi shared library, and runs it (design 0006, D10 and §6). Not a
 # required check: a separate workflow, so it can't block merges while it
-# proves itself reliable on all three platforms.
+# proves itself reliable on all three platforms. The macOS run is a step of
+# the tests workflow's macOS Python 3.11 job (ci.yml).
 
 on:
   push:
@@ -28,9 +29,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Draft PRs skip macOS: GitHub has few macOS runners, and every draft push
-        # used to queue macOS jobs ahead of PRs that were ready to merge.
-        os: ${{ github.event.pull_request.draft && fromJSON('["ubuntu-latest", "windows-latest"]') || fromJSON('["ubuntu-latest", "macos-latest", "windows-latest"]') }}
+        # macOS runs in the tests workflow's "macos-latest / Python 3.11" job
+        # (ci.yml), which builds weir-capi anyway: GitHub runs few macOS jobs at
+        # once, and a job of its own here queued the others. Draft PRs skip macOS
+        # there, as they did here.
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
