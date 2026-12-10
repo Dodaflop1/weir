@@ -1,6 +1,6 @@
 # weir.ta frozen outputs (design 0019, D10). Never regenerate this file.
 function macd
 convention tradingview
-outputs macd signal hist
-clean rows 600 first_defined 0 0 0 sha256 2b1e915135f03f775e2805b0afc352fd682c97497a910adc347581390fca8ed3
-gaps rows 600 first_defined 0 0 0 sha256 77a880ed636be62e8a2ee1849ccf18e747d26a5b1f2622247f2808b4a28bed14
+outputs macd_default signal_default hist_default macd_5_13_4 signal_5_13_4 hist_5_13_4
+clean rows 600 first_defined 0 0 0 0 0 0 sha256 564f3bd8b262645583a38875d5aa6eb1d63ef07f037628b3c2b13b54cc9fe4cd
+gaps rows 600 first_defined 0 0 0 0 0 0 sha256 6b5f04fb52e2ed57096f410c3c53f05f50d5dc56850c123408f9b41a68ed226e

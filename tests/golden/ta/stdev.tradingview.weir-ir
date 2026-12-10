@@ -1,19 +1,26 @@
 weir-ir 7
 signal stdev
 input 0 close Price
-output 0 biased_20 Price
-output 1 unbiased_20 Price
-output 2 biased_1 Price
+output 0 default_20 Price
+output 1 biased_20 Price
+output 2 unbiased_20 Price
+output 3 biased_1 Price
 inputs 1
-nodes 10
+nodes 16
 input 0 1 0.0
 rmax 1 0 1 20.0
+rmean 1 0 1 20.0
+sub 2 1 2 0
+const 0 1 1e-10
+le 2 3 4 0
 rmin 1 0 1 20.0
-eq 2 1 2 0
+sub 2 2 6 0
+le 2 7 4 0
+and 2 5 8 0
 sub 2 0 0 0
 rstd 1 0 1 20.0
 const 0 1 0.9746794344808963
-mul 2 5 6 0
-where 3 3 4 7 0
-where 3 3 4 5 0
-outputs 3 8 9 4
+mul 2 11 12 0
+where 3 9 10 13 0
+where 3 9 10 11 0
+outputs 4 14 14 15 10

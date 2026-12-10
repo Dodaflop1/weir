@@ -10,8 +10,14 @@ outputs on the fixed series (`tests/fixtures/ta/series.csv`) and on the same ser
 with missing bars, NaN made canonical (x86 and arm64 differ in a NaN's sign bit).
 No definition uses log, exp or pow, whose last bit depends on the platform's libm.
 
+`signatures.golden` freezes every function's signature and default arguments, and
+each program also calls its function with only its required arguments, so a changed
+default fails too.
+
 **Never regenerate these files.** A test that fails on them means a definition
-changed. A definition found wrong keeps its name; the corrected one is a new
+changed. One exception: a diff in a `.weir-ir` file alone, with every output digest
+unchanged (a change in how the compiler lowers or numbers nodes), may be re-pinned
+with the owner's approval. A changed output never may. A definition found wrong keeps its name; the corrected one is a new
 convention (`"tradingview-2"`) with files of its own, and the old one is listed in
 `weir.ta.SUPERSEDED`, which makes its calls warn W0920.
 """
@@ -57,7 +63,8 @@ def _programs():
 
     @signal
     def tr(high: Price, low: Price, close: Price):
-        return {"tr_true": ta.tr(high, low, close), "tr_false": ta.tr(high, low, close, False)}
+        return {"tr_default": ta.tr(high, low, close), "tr_true": ta.tr(high, low, close, True),
+                "tr_false": ta.tr(high, low, close, False)}
 
     @signal
     def atr(high: Price, low: Price, close: Price):
@@ -65,12 +72,13 @@ def _programs():
 
     @signal
     def stdev(close: Price):
-        return {"biased_20": ta.stdev(close, 20), "unbiased_20": ta.stdev(close, 20, False),
-                "biased_1": ta.stdev(close, 1)}
+        return {"default_20": ta.stdev(close, 20), "biased_20": ta.stdev(close, 20, True),
+                "unbiased_20": ta.stdev(close, 20, False), "biased_1": ta.stdev(close, 1)}
 
     @signal
     def bb(close: Price):
-        out = {}
+        mid, upper, lower = ta.bb(close)
+        out = {"mid_default": mid, "upper_default": upper, "lower_default": lower}
         for ma in ("sma", "ema", "rma", "wma"):
             mid, upper, lower = ta.bb(close, 20, 2.0, ma=ma)
             out.update({f"mid_{ma}": mid, f"upper_{ma}": upper, f"lower_{ma}": lower})
@@ -78,9 +86,13 @@ def _programs():
 
     @signal
     def kc(high: Price, low: Price, close: Price):
-        mid, upper, lower = ta.kc(high, low, close, 20, 2.0)
+        mid, upper, lower = ta.kc(high, low, close)
+        mid_e, upper_e, lower_e = ta.kc(high, low, close, 10, 1.5, True)
         _, upper_r, lower_r = ta.kc(high, low, close, 20, 2.0, use_true_range=False)
-        return {"mid": mid, "upper": upper, "lower": lower, "upper_range": upper_r, "lower_range": lower_r}
+        mid_s, _, _ = ta.kc(high, low, close, 20, 2.0, series=(high + low) / 2.0)
+        return {"mid_default": mid, "upper_default": upper, "lower_default": lower, "mid_10": mid_e,
+                "upper_10": upper_e, "lower_10": lower_e, "upper_range": upper_r, "lower_range": lower_r,
+                "mid_hl2": mid_s}
 
     @signal
     def rsi(close: Price):
@@ -88,8 +100,10 @@ def _programs():
 
     @signal
     def macd(close: Price):
-        line, sig, hist = ta.macd(close, 12, 26, 9)
-        return {"macd": line, "signal": sig, "hist": hist}
+        line, sig, hist = ta.macd(close)
+        line5, sig5, hist5 = ta.macd(close, 5, 13, 4)
+        return {"macd_default": line, "signal_default": sig, "hist_default": hist, "macd_5_13_4": line5,
+                "signal_5_13_4": sig5, "hist_5_13_4": hist5}
 
     @signal
     def stoch(high: Price, low: Price, close: Price):
@@ -97,18 +111,20 @@ def _programs():
 
     @signal
     def stoch_kd(high: Price, low: Price, close: Price):
-        k, d = ta.stoch_kd(close, high, low, 14, 1, 3)
-        k3, d3 = ta.stoch_kd(close, high, low, 14, 3, 3)
-        return {"k": k, "d": d, "k_3_3": k3, "d_3_3": d3}
+        k, d = ta.stoch_kd(close, high, low)
+        k3, d3 = ta.stoch_kd(close, high, low, 10, 3, 4)
+        return {"k_default": k, "d_default": d, "k_10_3_4": k3, "d_10_3_4": d3}
 
     @signal
     def cci(close: Price):
-        return {"cci_20": ta.cci(close, 20)}
+        return {"cci_default": ta.cci(close), "cci_10": ta.cci(close, 10)}
 
     @signal
     def dmi(high: Price, low: Price, close: Price):
-        plus, minus, adx = ta.dmi(high, low, close, 14, 14)
-        return {"plus": plus, "minus": minus, "adx": adx}
+        plus, minus, adx = ta.dmi(high, low, close)
+        plus5, minus5, adx5 = ta.dmi(high, low, close, 5, 10)
+        return {"plus_default": plus, "minus_default": minus, "adx_default": adx, "plus_5_10": plus5,
+                "minus_5_10": minus5, "adx_5_10": adx5}
 
     @signal
     def percentile_nearest_rank(close: Price):
@@ -119,6 +135,18 @@ def _programs():
 
 
 PROGRAMS = _programs()
+
+
+def signatures() -> str:
+    """Every public function's signature, defaults included: `signatures.golden` freezes them,
+    so a default can't change either (a default is part of the definition a call gets)."""
+    import inspect
+    names = sorted(n for n in ta.__all__ if getattr(getattr(ta, n), "__wrapped_indicator__", False))
+    lines = ["# weir.ta's signatures and defaults (design 0019, D10). Never regenerate this file."]
+    return "\n".join(lines + [f"{n}{inspect.signature(getattr(ta, n))}" for n in names]) + "\n"
+
+
+SIGNATURES = os.path.join(GOLDEN_DIR, "signatures.golden")
 
 
 def frozen_ir(sig) -> str:
@@ -167,6 +195,12 @@ def paths(name):
 
 def write():
     os.makedirs(GOLDEN_DIR, exist_ok=True)
+    if os.path.exists(SIGNATURES):
+        print(f"exists, not overwritten: {os.path.relpath(SIGNATURES, HERE)}")
+    else:
+        with open(SIGNATURES, "w", encoding="utf-8", newline="\n") as f:
+            f.write(signatures())
+        print(f"wrote {os.path.relpath(SIGNATURES, HERE)}")
     for name, sig in PROGRAMS.items():
         ir_path, golden_path = paths(name)
         for path, text in ((ir_path, lambda: frozen_ir(sig)), (golden_path, lambda: golden_text(name, sig))):

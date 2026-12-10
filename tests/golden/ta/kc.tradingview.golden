@@ -1,6 +1,6 @@
 # weir.ta frozen outputs (design 0019, D10). Never regenerate this file.
 function kc
 convention tradingview
-outputs mid upper lower upper_range lower_range
-clean rows 600 first_defined 0 1 1 0 0 sha256 64573e7ec6681dd20c2a7747a8c11614f9891a7b111f9946eddf3d379767af46
-gaps rows 600 first_defined 0 1 1 0 0 sha256 388cb7095c78b6e00a8d59cc3ec0e592697137903607f8d53ff910865a93691e
+outputs mid_default upper_default lower_default mid_10 upper_10 lower_10 upper_range lower_range mid_hl2
+clean rows 600 first_defined 0 1 1 0 1 1 0 0 0 sha256 82b4f1360138f9fbe01a041ad5dca37dffdc2ad184893ae0f576069b8786d89c
+gaps rows 600 first_defined 0 1 1 0 1 1 0 0 0 sha256 d51036ba00ee0ce3de480d66c8051d21c828a396d843a074fa7cd970797b8e89

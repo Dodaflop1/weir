@@ -1,6 +1,6 @@
 # weir.ta frozen outputs (design 0019, D10). Never regenerate this file.
 function dmi
 convention tradingview
-outputs plus minus adx
-clean rows 600 first_defined 14 14 27 sha256 20813ad5a215a433bf4b908cf6071e18553f693d5e3fea69d5ab987a40683f30
-gaps rows 600 first_defined 14 14 27 sha256 7e3c6af7920bb460f52c5951e803136ac77084f8ad504998a2e0d03232bb1c65
+outputs plus_default minus_default adx_default plus_5_10 minus_5_10 adx_5_10
+clean rows 600 first_defined 14 14 27 5 5 14 sha256 e12d1d770b4ce1639304fb0d6d91ae7ef580cb0cbdb6d762acaef4089ec2ccd5
+gaps rows 600 first_defined 14 14 27 5 5 14 sha256 99aed19e88f70c38824a70198d2efba37d1ac1902183ec89902c946550694feb

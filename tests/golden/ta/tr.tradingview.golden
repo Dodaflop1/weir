@@ -1,6 +1,6 @@
 # weir.ta frozen outputs (design 0019, D10). Never regenerate this file.
 function tr
 convention tradingview
-outputs tr_true tr_false
-clean rows 600 first_defined 0 1 sha256 5a4783d85412308275a76e5e3db7541d097cafcd032edde189eb2dab39f20ce8
-gaps rows 600 first_defined 0 1 sha256 69544c326d5236db0057ceb4477a8ba2fbc6f6b75c861bdff0e4d37f8efaafc7
+outputs tr_default tr_true tr_false
+clean rows 600 first_defined 1 0 1 sha256 e621a873882c9e0164ff7c0a375a32c2a913041dd1e3949d39368c3958b3fb07
+gaps rows 600 first_defined 1 0 1 sha256 0903b26bdeb1a0328c87abae1a2ad782d17da8f528d12ab62372bcd8ce38bc0b

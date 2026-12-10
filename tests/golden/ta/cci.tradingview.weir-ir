@@ -1,9 +1,10 @@
 weir-ir 14
 signal cci
 input 0 close Price
-output 0 cci_20 Ratio
+output 0 cci_default Ratio
+output 1 cci_10 Ratio
 inputs 1
-nodes 7
+nodes 12
 input 0 1 0.0
 rmean 1 0 1 20.0
 sub 2 0 1 0
@@ -11,4 +12,9 @@ const 0 1 0.015
 rmdev 1 0 1 20.0
 mul 2 3 4 0
 div 2 2 5 0
-output 6
+rmean 1 0 1 10.0
+sub 2 0 7 0
+rmdev 1 0 1 10.0
+mul 2 3 9 0
+div 2 8 10 0
+outputs 2 6 11
