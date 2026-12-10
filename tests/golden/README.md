@@ -126,6 +126,15 @@ after 230 rows of `v14_rolling`'s data; `rolling_phase1.ticks` holds the rows
 after it with the outputs phase 1 gave. Both engines must restore it and
 continue with those bits (design 0019, §11 amendment 3).
 
+`ta/` freezes the definitions of `weir.ta` (design 0019, D10): for each function
+and convention, `NAME.CONVENTION.weir-ir` (the saved program at canonical
+arguments, without its `writer` line) and `NAME.CONVENTION.golden` (digests of
+its outputs on `tests/fixtures/ta/series.csv`, with and without missing bars).
+`tests/ta_golden_programs.py` holds the programs and writes missing files only;
+`tests/test_ta.py` checks them on both engines. The Rust golden tests don't read
+this directory. A definition found wrong is never regenerated: the corrected one
+gets a new convention name and files of its own.
+
 `v1_` to `v6_` files are the node format of IR 1 to 6 (what
 `signal.ir.to_text()` writes, with the header set to the version); `v7_`,
 `v8_`, `v9_`, `v10_`, `v11_`, `v12_`, `v13_` and `v14_` files were written by `signal.save()` (after a
