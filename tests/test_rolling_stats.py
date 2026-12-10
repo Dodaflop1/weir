@@ -1,5 +1,6 @@
-"""Design 0019, phase 1: rolling order statistics, co-moments and regression,
-``rolling_meandev`` and ``rolling_weighted``, in the Python reference engine.
+"""Design 0019, phases 1 and 2: rolling order statistics, co-moments and regression,
+``rolling_meandev`` and ``rolling_weighted``, in the Python reference engine
+and (phase 2) in the Rust engine.
 
 - **Oracles** (§6.1): pandas for order statistics, bit for bit with -0.0 and
   +0.0 compared as equal, count and time windows; exact decimal arithmetic for
@@ -18,8 +19,15 @@
   and ``warmup``, no lookahead (future noise, prefix equality), snapshots split
   at random ticks and restored, panels lane by lane.
 - **Front end:** units, ticks, every diagnostic of §3.8, the pandas-style
-  methods, the routing of ``engine="auto"`` to Python, and the refusals of
-  ``engine="rust"``, ``save()`` (W0504) and the IR text.
+  methods.
+- **Phase 2** (the Rust kernels, IR 14): ``engine="auto"`` picks Rust and
+  ``save()`` writes IR 14; Rust == Python bit for bit on random programs, on
+  panels (and each lane alone), on a timeframe (``on=``), with snapshots taken
+  in one engine at random ticks and restored in the other; every oracle, hand
+  case and guarantee above on the Rust engine; the IR 14 golden still describes
+  its program; a snapshot phase 1's Python engine wrote restores in both
+  engines; and older programs keep their version, texts, fingerprint and
+  outputs (``tests/rolling_compat.py``).
 - **Planted bugs** (§6.4, Python's): each caught by the check named in the design.
 
 pandas turns infinities into NaN before every rolling operation, so its
@@ -42,6 +50,7 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import weir  # noqa: E402
 from weir import Duration, Price, Ratio, Time, WeirError, engine_py, signal  # noqa: E402
@@ -50,6 +59,9 @@ from weir.compiler import Signal  # noqa: E402
 from weir.diagnostics import WeirWarning  # noqa: E402
 
 E = engine_py
+# The engine the oracles, hand cases and guarantees run on: Python, and Rust in their `...Rust` subclasses
+# (design 0019, phase 2). The planted bugs patch the Python engine, so they run on it.
+ENGINE = "python"
 N_PROGRAMS = int(os.environ.get("WEIR_PROPTEST_N", "300"))
 NAN = float("nan")
 T0 = 1_700_000_000_000_000  # a timestamp in us
@@ -99,7 +111,7 @@ def backtest(sig, x, y, t=None) -> dict:
     cols = {"x": x, "y": y}
     if t is not None:
         cols["t"] = t
-    return outputs(sig.backtest(cols, engine="python"))
+    return outputs(sig.backtest(cols, engine=ENGINE))
 
 
 def grid_data(seed, T, nan_rate=0.05, grid=0.25, spread=2.0):
@@ -561,14 +573,14 @@ def quiet(fn, *args, **kwargs):
 def check_batch_equals_live(n=N_PROGRAMS // 3):
     for seed in range(n):
         sig, cols = random_program(seed), random_columns(seed)
-        hist = mat(sig, quiet(sig.backtest, cols, engine="python"))
-        live = sig.live(engine="python")
+        hist = mat(sig, quiet(sig.backtest, cols, engine=ENGINE))
+        live = sig.live(engine=ENGINE)
         rows = [live.update(a, b, t) for a, b, t in zip(cols["a"], cols["b"], cols["t"])]
         k = len(sig.ir.outputs)
         ticks = np.array([list(r.values()) if isinstance(r, dict) else [r] for r in rows],
                          dtype=np.float64).reshape(len(rows), k).T
         check(bits_equal(hist, ticks), f"{sig.name}: backtest != live\n{sig.explain()}")
-        fed = mat(sig, quiet(sig.live(engine="python").warmup, **cols))
+        fed = mat(sig, quiet(sig.live(engine=ENGINE).warmup, **cols))
         check(bits_equal(hist, fed), f"{sig.name}: backtest != warmup")
 
 
@@ -582,23 +594,23 @@ def check_no_lookahead(n=N_PROGRAMS // 3):
         rng = np.random.default_rng(seed)
         changed = {"a": np.concatenate([cols["a"][:k], rng.normal(0, 50, T - k)]),
                    "b": np.concatenate([cols["b"][:k], rng.normal(0, 50, T - k)]), "t": cols["t"]}
-        before = mat(sig, quiet(sig.backtest, cols, engine="python"))
-        after = mat(sig, quiet(sig.backtest, changed, engine="python"))
+        before = mat(sig, quiet(sig.backtest, cols, engine=ENGINE))
+        after = mat(sig, quiet(sig.backtest, changed, engine=ENGINE))
         check(bits_equal(before[:, :k], after[:, :k]), f"{sig.name}: future data changed a past output")
-        prefix = mat(sig, quiet(sig.backtest, {c: v[:k] for c, v in cols.items()}, engine="python"))
+        prefix = mat(sig, quiet(sig.backtest, {c: v[:k] for c, v in cols.items()}, engine=ENGINE))
         check(bits_equal(before[:, :k], prefix), f"{sig.name}: a prefix's outputs differ")
 
 
 def split_mismatch(sig, cols, k) -> str | None:
     """Run all ticks; or run k, snapshot, restore, run the rest: the same outputs and final snapshot."""
     T = len(cols["a"])
-    a = sig.live(engine="python")
+    a = sig.live(engine=ENGINE)
     out_a = mat(sig, quiet(a.warmup, **cols)) if T else np.empty((len(sig.ir.outputs), 0))
-    b = sig.live(engine="python")
+    b = sig.live(engine=ENGINE)
     if k:
         quiet(b.warmup, **{c: v[:k] for c, v in cols.items()})
     saved = b.state_bytes()
-    c = weir.load_state(sig, saved, engine="python")
+    c = weir.load_state(sig, saved, engine=ENGINE)
     if c.state_bytes() != saved:
         return "the restored stream's snapshot differs from the one it came from"
     if k < T:
@@ -1078,7 +1090,8 @@ class FrontEnd(unittest.TestCase):
 
 
 class Engines(unittest.TestCase):
-    """Phase 1: only the Python engine runs these operators (as 0004 phase 2 and 0018 phase 1)."""
+    """Phase 2: both engines run these operators, and `engine="auto"` picks Rust (as 0004 phase 3 and 0018
+    phase 3 did). A program with one is IR 14; `save()` writes it and W0504 is no longer raised."""
 
     @staticmethod
     def sig():
@@ -1087,44 +1100,62 @@ class Engines(unittest.TestCase):
             return {"med": weir.rolling_median(x, 3), "corr": weir.rolling_corr(x, y, 3)}
         return s
 
-    def test_auto_runs_python(self):
+    def test_auto_runs_rust(self):
         s = self.sig()
         x, y = np.arange(10.0), np.arange(10.0) ** 2
-        for engine in (None, "auto", "python"):
+        for engine in (None, "auto", "rust", "python"):
             res = s.backtest(x=x, y=y, engine=engine)
             self.assertTrue(zeros_equal(res["med"], pd.Series(x).rolling(3).median()))
             live = s.live(engine=engine)
             rows = pd.DataFrame([live.update(a, b) for a, b in zip(x, y)])
             self.assertTrue(bits_equal(rows.to_numpy(), res.to_numpy()))
-        self.assertEqual(set(s._programs), {"python"})
+        self.assertEqual({k.rsplit(".", 1)[-1] for k in s._programs}, {"engine_rust", "python"})
 
-    def test_rust_refuses(self):
+    def test_save_writes_ir_14(self):
         s = self.sig()
-        with self.assertRaisesRegex(RuntimeError, "only the Python engine runs yet"):
-            s.backtest(x=np.arange(5.0), y=np.arange(5.0), engine="rust")
-        with self.assertRaisesRegex(RuntimeError, "phase 2 of design 0019"):
-            s.live(engine="rust")
-
-    def test_save_and_ir_text_refuse(self):
-        s = self.sig()
-        with self.assertRaises(WeirError) as cm:
-            s.saved_ir()
-        self.assertEqual(cm.exception.codes, ["W0504"])
+        text = s.saved_ir()
+        self.assertTrue(text.startswith("weir-ir 14\n"))
+        self.assertTrue(s.ir.to_text().startswith("weir-ir 14\n"))
+        self.assertIn("\nrord 1 0 7 0.0 3.0 0.0 0.0 0.0 1.0 0.0\n", text)
         self.assertIn("W0504", weir.diagnostics.EXPLANATIONS)
-        with self.assertRaisesRegex(ValueError, "no IR text yet"):
-            s.ir.to_text()
+        self.assertIn("No longer raised", weir.diagnostics.EXPLANATIONS["W0504"])
 
-    def test_python_snapshots_have_a_stable_fingerprint(self):
-        """The fingerprint reads the saved form's declaration and node lines, so it doesn't depend on the
-        process or on the version written in the header."""
+    def test_a_saved_program_runs_in_rust_from_its_file(self):
+        """`Program::load` of the saved text (through the C ABI) gives the bits of the Python engine."""
+        import tempfile
+        from weir import engine_rust
+        s = self.sig()
+        x = np.round(np.random.default_rng(0).normal(100, 1, 60) * 4) / 4
+        y = x * 2 + np.random.default_rng(1).normal(0, 0.1, 60)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "s.weir-ir")
+            s.save(path)
+            with open(path, encoding="utf-8") as f:
+                prog = engine_rust.RustProgram(s.ir, f.read())
+        self.assertTrue(bits_equal(prog.batch([x, y]), mat(s, s.backtest(x=x, y=y, engine="python"))))
+
+    def test_timeframes_and_rolling_ops_are_ir_14(self):
+        """IR 14 is the highest version a program needs: one with a timeframe (IR 12, or 13 with `fresh`) and an
+        operator of design 0019 is IR 14, whatever else it has."""
+        @signal
+        def s(close: Price, t: Time):
+            day = weir.timeframe("1D", bar="1h")
+            return {"m": weir.rolling_median(day.last(close), 3), "f": day.fresh}
+        self.assertTrue(s.saved_ir().startswith("weir-ir 14\n"))
+        self.assertTrue(s.ir.to_text().startswith("weir-ir 14\n"))
+
+    def test_phase_1_snapshots_keep_their_fingerprint(self):
+        """Phase 1 fingerprinted the saved lines under the header `weir-ir unreleased`; the fingerprint skips the
+        header, so IR 14's text has the same fingerprint, and phase 1's snapshots load (see `PhaseOneSnapshot`)."""
         s = self.sig()
         text = s.program_text()
-        self.assertTrue(text.startswith("weir-ir unreleased\n"))
-        self.assertEqual(snap.fingerprint(text), snap.fingerprint(text.replace("unreleased", "14", 1)))
-        live = s.live()
-        live.update(1.0, 2.0)
-        restored = weir.load_state(self.sig(), live.state_bytes())
-        self.assertEqual(restored.state_bytes(), live.state_bytes())
+        self.assertTrue(text.startswith("weir-ir 14\n"))
+        self.assertEqual(snap.fingerprint(text), snap.fingerprint(text.replace("weir-ir 14", "weir-ir unreleased", 1)))
+        for src, dst in (("python", "rust"), ("rust", "python")):
+            live = s.live(engine=src)
+            live.update(1.0, 2.0)
+            restored = weir.load_state(self.sig(), live.state_bytes(), engine=dst)
+            self.assertEqual(restored.state_bytes(), live.state_bytes())
 
     def test_programs_without_the_new_ops_are_unchanged(self):
         """The routing and the IR text of every other program are as before (saved programs keep their bits)."""
@@ -1135,7 +1166,7 @@ class Engines(unittest.TestCase):
         self.assertTrue(old.ir.to_text().startswith("weir-ir 4\n"))
         self.assertTrue(old.saved_ir().startswith("weir-ir 7\n"))
 
-    def test_strategies_run_on_python(self):
+    def test_strategies_run_on_both_engines(self):
         @weir.strategy(size=weir.units(1))
         def s(open: Price, high: Price, low: Price, close: Price) -> weir.Orders:
             return weir.Orders(entry=weir.where(close < weir.rolling_quantile(close, 10, 0.1), 1.0, 0.0),
@@ -1143,13 +1174,13 @@ class Engines(unittest.TestCase):
         rng = np.random.default_rng(0)
         c = 100 + np.cumsum(rng.normal(0, 1, 200))
         df = pd.DataFrame({"open": c, "high": c + 1, "low": c - 1, "close": c})
-        res = s.backtest(df)
-        self.assertGreater(len(res.trades), 0)
-        with self.assertRaises(RuntimeError):
-            s.backtest(df, engine="rust")
+        py, rs = s.backtest(df, engine="python"), s.backtest(df, engine="rust")
+        self.assertGreater(len(py.trades), 0)
+        self.assertTrue(bits_equal(py.bars.to_numpy(dtype=np.float64), rs.bars.to_numpy(dtype=np.float64)))
+        self.assertTrue(s.saved_ir().startswith("weir-ir 14\n"))
 
     def test_sweeps_over_a_window(self):
-        """A sweep over a new operator's parameter runs each setting on Python, as each one alone (0017, D13)."""
+        """A sweep over a new operator's parameter runs each setting as each one alone (0017, D13)."""
         def make(n, q):
             @weir.strategy(size=weir.units(1))
             def s(open: Price, high: Price, low: Price, close: Price) -> weir.Orders:
@@ -1162,9 +1193,259 @@ class Engines(unittest.TestCase):
                           index=pd.date_range("2024-01-01", periods=300, freq="B"))
         res = quiet(weir.sweep, make, df, grid={"n": [5, 10], "q": [0.1, 0.3]}, workers=1, errors="raise")
         self.assertEqual(len(res.table), 4)
-        alone = quiet(make(10, 0.3).backtest, df).stats()
-        row = res.table[(res.table["n"] == 10) & (res.table["q"] == 0.3)].iloc[0]
-        self.assertEqual(row["trades"], alone["trades"])
+        for engine in ("python", "rust"):
+            alone = quiet(make(10, 0.3).backtest, df, engine=engine).stats()
+            row = res.table[(res.table["n"] == 10) & (res.table["q"] == 0.3)].iloc[0]
+            self.assertEqual(row["trades"], alone["trades"])
+
+
+# --- phase 2: Rust == Python ---------------------------------------------------------------
+def rust_built() -> bool:
+    return weir.engine() == "rust"
+
+
+def check_rust_equals_python(n=N_PROGRAMS):
+    """Every random program, its backtest and its live run tick by tick, bit for bit in both engines."""
+    for seed in range(n):
+        sig, cols = random_program(seed), random_columns(seed)
+        py = mat(sig, quiet(sig.backtest, cols, engine="python"))
+        rs = mat(sig, quiet(sig.backtest, cols, engine="rust"))
+        check(bits_equal(py, rs), f"{sig.name}: Rust != Python\n{sig.explain()}")
+        if seed % 4 == 0 and len(cols["a"]):
+            live = mat(sig, quiet(sig.live(engine="rust").warmup, **cols))
+            check(bits_equal(py, live), f"{sig.name}: Rust live != Python backtest")
+
+
+def random_panel_frame(seed) -> pd.DataFrame:
+    """Three instruments on shared timestamps, each present on its own rows (one listing late)."""
+    rng = np.random.default_rng(seed)
+    T = int(rng.choice([1, 30, 90]))
+    t = times(seed, T)
+    rows = []
+    for j, inst in enumerate(("A", "B", "C")):
+        cols = random_columns(seed * 3 + j, T)
+        keep = rng.random(T) < 0.75
+        if j == 2:
+            keep[:T // 3] = False
+        for i in np.flatnonzero(keep):
+            rows.append((pd.Timestamp(int(t[i]), unit="us"), inst, cols["a"][i], cols["b"][i]))
+    return pd.DataFrame(rows, columns=["t", "inst", "a", "b"]).set_index(["t", "inst"]).sort_index()
+
+
+def check_panels_rust_equals_python(n=N_PROGRAMS // 4):
+    """Random programs on a long panel: Rust == Python, and each lane equals the instrument run alone."""
+    checked = 0
+    for seed in range(n):
+        sig = random_program(seed)
+        df = random_panel_frame(seed)
+        if df.empty:
+            continue
+        frame = df.assign(t=df.index.get_level_values(0).to_numpy().astype("datetime64[us]").astype(np.int64)
+                          .astype(np.float64))
+        py = quiet(sig.backtest, frame, engine="python")
+        rs = quiet(sig.backtest, frame, engine="rust")
+        check(bits_equal(np.asarray(py, dtype=np.float64), np.asarray(rs, dtype=np.float64)),
+              f"{sig.name}: panel Rust != Python")
+        inst = frame.index.get_level_values(1)[0]
+        one = frame.xs(inst, level=1)
+        alone = quiet(sig.backtest, {c: one[c].to_numpy() for c in ("a", "b", "t")}, engine="rust")
+        mine = np.asarray(rs, dtype=np.float64)[np.asarray(frame.index.get_level_values(1) == inst)]
+        check(bits_equal(mine.reshape(len(one), -1), mat(sig, alone).T), f"{sig.name}: lane {inst} != alone")
+        checked += 1
+    check(checked > n // 2, f"only {checked} panels checked")
+
+
+def check_snapshots_across_engines(n=N_PROGRAMS // 4):
+    """Snapshots at random split points, restored in the other engine: the same bytes, the same outputs after."""
+    for seed in range(n):
+        sig = random_program(seed)
+        cols = random_columns(seed + 11_000, T=int(np.random.default_rng(seed).choice([1, 40, 130])))
+        T = len(cols["a"])
+        rng = np.random.default_rng(seed)
+        for src, dst in (("python", "rust"), ("rust", "python")):
+            for k in sorted({0, T, *(int(v) for v in rng.integers(0, T + 1, 2))}):
+                full = sig.live(engine=src)
+                out = mat(sig, quiet(full.warmup, **cols))
+                part = sig.live(engine=src)
+                if k:
+                    quiet(part.warmup, **{c: v[:k] for c, v in cols.items()})
+                data = part.state_bytes()
+                other = weir.load_state(sig, data, engine=dst)
+                check(other.state_bytes() == data, f"{sig.name}: {src} -> {dst} at {k}: the bytes differ")
+                if k < T:
+                    rest = mat(sig, quiet(other.warmup, **{c: v[k:] for c, v in cols.items()}))
+                    check(bits_equal(out[:, k:], rest), f"{sig.name}: {src} -> {dst} at {k}: outputs differ")
+                check(other.state_bytes() == full.state_bytes(), f"{sig.name}: {src} -> {dst} at {k}: final bytes")
+
+
+@unittest.skipUnless(rust_built(), "the Rust engine is not built")
+class RustEqualsPython(unittest.TestCase):
+    """Design 0019 phase 2 (§6.1): the Rust kernels against the Python reference, bit for bit."""
+
+    def test_random_programs(self):
+        check_rust_equals_python()
+
+    def test_panels(self):
+        check_panels_rust_equals_python()
+
+    def test_snapshots_restore_in_the_other_engine(self):
+        check_snapshots_across_engines()
+
+    def test_on_a_timeframe(self):
+        T = 24 * 4 * 12
+        us = (T0 // (86_400 * SEC) * 86_400 * SEC + np.arange(T) * 15 * 60 * SEC).astype(np.float64)
+        close = np.round(np.random.default_rng(0).normal(100, 3, T) * 4) / 4
+        close[::37] = np.nan
+
+        @signal
+        def s(close: Price, t: Time):
+            day = weir.timeframe("1D", bar="15min")
+            last = day.last(close)
+            reg = weir.rolling_regression(last, 4)
+            return {"med": weir.rolling_median(last, 5), "rank": weir.rolling_rank(close, 3, on=day),
+                    "slope": reg.slope, "dev": weir.rolling_meandev(close, 2, on=day),
+                    "corr": weir.rolling_corr(close, weir.lag(close, 1), "2h", t=t, on=day),
+                    "w": weir.rolling_weighted(close, [0.25, 0.75], on=day),
+                    "q": weir.rolling_quantile(close, "6h", 0.9, t=t, on=day)}
+        cols = {"close": close, "t": us}
+        py = mat(s, s.backtest(cols, engine="python"))
+        self.assertTrue(bits_equal(py, mat(s, s.backtest(cols, engine="rust"))))
+        self.assertTrue(bits_equal(py, mat(s, s.live(engine="rust").warmup(**cols))))
+        for k in (100, 500, 1001):
+            a = s.live(engine="python")
+            a.warmup(close=close[:k], t=us[:k])
+            b = weir.load_state(s, a.state_bytes(), engine="rust")
+            self.assertTrue(bits_equal(py[:, k:], mat(s, b.warmup(close=close[k:], t=us[k:]))), k)
+
+
+@unittest.skipUnless(rust_built(), "the Rust engine is not built")
+class OraclesRust(Oracles):
+    """Every oracle of phase 1, on the Rust engine."""
+
+    def setUp(self):
+        global ENGINE
+        ENGINE = "rust"
+
+    def tearDown(self):
+        global ENGINE
+        ENGINE = "python"
+
+
+@unittest.skipUnless(rust_built(), "the Rust engine is not built")
+class HandCasesRust(HandCases):
+    """Every hand case of phase 1, on the Rust engine."""
+
+    setUp, tearDown = OraclesRust.setUp, OraclesRust.tearDown
+
+
+@unittest.skipUnless(rust_built(), "the Rust engine is not built")
+class GuaranteesRust(unittest.TestCase):
+    """Backtest == live, no lookahead and snapshot splits, on the Rust engine."""
+
+    setUp, tearDown = OraclesRust.setUp, OraclesRust.tearDown
+
+    def test_backtest_equals_live(self):
+        check_batch_equals_live()
+
+    def test_no_lookahead(self):
+        check_no_lookahead()
+
+    def test_snapshot_split_points(self):
+        check_snapshot_splits()
+
+
+class CorruptSnapshots(unittest.TestCase):
+    """A regression's snapshot whose row counter or runs of equal values disagree with its window (under a
+    valid checksum) is refused by both engines, a counter below the window's count included (Rust's
+    `checked_sub`, Python's explicit check)."""
+
+    def test_wrong_counter_or_runs_are_refused(self):
+        @signal
+        def s(y: Ratio):
+            return weir.rolling_regression(y, 5).slope
+        y = np.array([1.0, 2.5, 2.0, 4.0, 3.5, 5.0, 4.5, 6.0, 7.0, 6.5, 8.0, 9.5])
+        engines = ("python", "rust") if rust_built() else ("python",)
+        good = None
+        for engine in engines:
+            live = s.live(engine=engine)
+            live.warmup(y=y)
+            data = live.state_bytes()
+            self.assertTrue(good is None or data == good)
+            good = data
+        # the node's state ends with: row (u64), nine f64 moments, rx and ry (u64), then the checksum
+        end = len(good) - snap.CHECKSUM
+        for back, value in ((8 * 9 + 16 + 8, 3), (8 * 9 + 16 + 8, 0), (8 * 9 + 16 + 8, 13), (16, 0), (16, 7)):
+            bad = bytearray(good)
+            bad[end - back:end - back + 8] = snap._U64.pack(value)
+            bad = _reseal(bytes(bad))
+            for engine in engines:
+                with self.assertRaises(snap.SnapshotError, msg=f"{engine}: {back} -> {value}"):
+                    weir.load_state(s, bad, engine=engine)
+
+
+class Compatibility(unittest.TestCase):
+    """IR 14 leaves every older program as it was (0006 D2): its version, its saved text, its IR text, its
+    fingerprint and its outputs on both engines, as recorded on main before LUC-103
+    (`tests/rolling_compat.py`, `tests/fixtures/rolling_compat.json`)."""
+
+    def test_older_programs_are_unchanged(self):
+        import json
+        import rolling_compat
+        with open(os.path.join(os.path.dirname(__file__), "fixtures", "rolling_compat.json"), encoding="utf-8") as f:
+            want = json.load(f)
+        got = rolling_compat.digests()
+        self.assertEqual(set(got), set(want))
+        for name, d in got.items():
+            for key, value in d.items():
+                if key in want[name]:
+                    self.assertEqual(value, want[name][key], f"{name}: {key}")
+        self.assertTrue(all(v["version"] in ("weir-ir 7", "weir-ir 12") for v in want.values()))
+
+
+class PhaseOneSnapshot(unittest.TestCase):
+    """`tests/golden/snapshots/rolling_phase1`: a snapshot the Python engine of phase 1 wrote (main before
+    LUC-103) restores in both engines and continues with the outputs phase 1 recorded (§11, amendment 3)."""
+
+    def test_it_restores_and_continues_in_both_engines(self):
+        import rolling_golden_program as g
+        d = os.path.join(os.path.dirname(__file__), "golden", "snapshots")
+        with open(os.path.join(d, "rolling_phase1.weir-state"), "rb") as f:
+            data = f.read()
+        rows = []
+        with open(os.path.join(d, "rolling_phase1.ticks"), encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("#") or not line.strip():
+                    continue
+                ins, outs = line.split("->")
+                rows.append(([_unhex(v) for v in ins.split()], np.array([_unhex(v) for v in outs.split()])))
+        self.assertEqual(len(rows), g.ROWS - g.SPLIT)
+        for engine in ("python", "rust") if rust_built() else ("python",):
+            live = weir.load_state(g.v14_rolling, data, engine=engine)
+            for i, (ins, want) in enumerate(rows):
+                got = np.array(list(quiet(live.update, *ins).values()))
+                self.assertTrue(bits_equal(got, want), f"{engine}: tick {i} after the snapshot")
+
+    def test_the_golden_files_describe_the_program(self):
+        """`v14_rolling.*` were written once from `rolling_golden_program`; its program and data still match."""
+        import rolling_golden_program as g
+        gd = os.path.join(os.path.dirname(__file__), "golden")
+        with open(os.path.join(gd, "v14_rolling.weir-ir"), encoding="utf-8") as f:
+            saved = f.read()
+        strip = lambda text: [l for l in text.splitlines() if not l.startswith(("#", "writer "))]  # noqa: E731
+        self.assertEqual(strip(saved), strip(g.v14_rolling.saved_ir()))
+        cols = g.data()
+        with open(os.path.join(gd, "v14_rolling.golden"), encoding="utf-8") as f:
+            golden = [l for l in f if not l.startswith("#")]
+        self.assertEqual(len(golden), g.ROWS)
+        out = mat(g.v14_rolling, quiet(g.v14_rolling.backtest, dict(zip("tabpq", cols)), engine="python"))
+        for i, line in enumerate(golden):
+            ins, outs = line.split("->")
+            self.assertTrue(bits_equal([_unhex(v) for v in ins.split()], [c[i] for c in cols]), i)
+            self.assertTrue(bits_equal([_unhex(v) for v in outs.split()], out[:, i]), i)
+
+
+def _unhex(v: str) -> float:
+    return float(np.uint64(int(v, 16)).view(np.float64))
 
 
 # --- planted bugs (§6.4, Python) -----------------------------------------------------------

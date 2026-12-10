@@ -60,6 +60,12 @@ TIMEFRAMES_IR_VERSION = 12
 # parser refuses (design 0018, phase 4). Only a program that reads `fresh` is
 # written as IR 13; every other timeframe program stays IR 12, with its text.
 FRESH_IR_VERSION = 13
+# IR 14 is IR 13 plus design 0019's rolling ops (phase 2): order statistics
+# (`rord`, `trord`), co-moments and regression (`rco`, `trco`), the mean
+# deviation (`rmdev`) and fixed-weight sums (`rwsum`). A program with one is
+# written as IR 14, with declaration lines, by `save()` and by `to_text()`
+# alike; every other program keeps its version and its text.
+ROLLING_IR_VERSION = 14
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -86,8 +92,8 @@ ARITY = {
     "cs_account": 3,
     # a higher timeframe's accessor (design 0018): (x, t), params (kind, mode, period, origin, bar, table)
     "tf": 2,
-    # design 0019 (Python engine only until its phase 2; see `expr.ROLLING_0019`): order statistics (x [, t]),
-    # co-moments and regression (y, x [, t]; x a constant NaN without `x=`), mean deviation, weighted sums
+    # design 0019 (IR 14; see `expr.ROLLING_0019`): order statistics (x [, t]), co-moments and regression
+    # (y, x [, t]; x a constant NaN without `x=`), mean deviation, weighted sums
     "rord": 1, "trord": 2, "rco": 2, "trco": 3, "rmdev": 1, "rwsum": 1,
 }
 CS_OPS = {op for op in ARITY if op.startswith("cs_")}
@@ -198,7 +204,7 @@ class IR:
     cs_loc: Loc | None = None
     # Source location of the first timeframe accessor, if any (design 0018)
     tf_loc: Loc | None = None
-    # Source location of the first operator of design 0019, if any (Python engine only until its phase 2)
+    # Source location of the first operator of design 0019, if any
     rolling_loc: Loc | None = None
 
     @property
@@ -218,20 +224,16 @@ class IR:
         A panel strategy's account total makes it IR 8, a portfolio IR 9, and
         a broker with two exit slots (design 0016) IR 10, all with declaration
         lines; a portfolio on a tick grid is IR 11, and a program with a
-        timeframe (design 0018) IR 12 (IR 13 if it reads ``fresh``).
-
-        A program with an operator of design 0019 (``rolling_median``,
-        ``rolling_corr``, ...) has no IR text yet: only the Python engine runs
-        it, until phase 2 of design 0019 adds them to the IR."""
-        if self.rolling_0019:
-            raise ValueError("this program uses an operator of design 0019 (rolling order statistics, co-moments, "
-                             "`rolling_meandev` or `rolling_weighted`), which has no IR text yet: only the Python "
-                             "engine runs it until phase 2 of design 0019 adds the Rust kernels and the IR")
+        timeframe (design 0018) IR 12 (IR 13 if it reads ``fresh``). A program
+        with an operator of design 0019 (``rolling_median``, ``rolling_corr``,
+        ...) is IR 14, with declaration lines, whatever else it has."""
         if self.capacity:
             raise ValueError(CAPACITY_NOT_YET)
         if self.margin:
             raise ValueError(MARGIN_NOT_YET)
-        if self.timeframes:
+        if self.rolling_0019:
+            lines = [f"weir-ir {ROLLING_IR_VERSION}", *self.declarations()]
+        elif self.timeframes:
             lines = [f"weir-ir {self.timeframes_version}", *self.declarations()]
         elif self.ticked_portfolio:
             lines = [f"weir-ir {TICKED_PORTFOLIO_IR_VERSION}", *self.declarations()]
@@ -332,7 +334,7 @@ class IR:
     @cached_property
     def rolling_0019(self) -> bool:
         """Whether the program uses an operator of design 0019 (rolling order statistics, co-moments and
-        regression, `rolling_meandev`, `rolling_weighted`): only the Python engine runs those until its phase 2."""
+        regression, `rolling_meandev`, `rolling_weighted`; IR 14)."""
         return any(n.op in ROLLING_0019 for n in self.walk())
 
     @cached_property
@@ -557,18 +559,10 @@ MARGIN_NOT_YET = ("a strategy with `margin=` or financing (`borrow_pct=`, `cash_
 
 def _engine(engine: str | None, ir: IR | None = None):
     """The engine module for ``engine`` (None: Rust if built, else Python). Every program runs on both
-    engines: timeframes since design 0018's phase 3, brokers with two exit slots since design 0016's phase 2.
-    The one exception: a program with an operator of design 0019 runs on the Python engine only, until that
-    design's phase 2 (as 0004's phase 2 and 0018's phase 1 did); ``engine="auto"`` picks Python for it."""
-    if ir is not None and ir.rolling_0019:
-        if engine == "rust":
-            raise RuntimeError(
-                "this signal uses an operator of design 0019 (rolling_median, rolling_quantile, rolling_rank, "
-                "rolling_cov, rolling_corr, rolling_regression, rolling_meandev or rolling_weighted), which only "
-                "the Python engine runs yet: the Rust kernels come with phase 2 of design 0019. "
-                'Use engine="auto" or engine="python"')
-        return None
-    if ir is not None and ir.capacity:  # design 0021, phase 1: as design 0019's operators above
+    engines: timeframes since design 0018's phase 3, brokers with two exit slots since design 0016's phase 2,
+    the rolling operators of design 0019 since its phase 2. The one exception: a strategy with `capacity=`
+    (design 0021) runs on the Python engine only until that design's phase 2; ``engine="auto"`` picks Python."""
+    if ir is not None and ir.capacity:
         if engine == "rust":
             raise RuntimeError(f"the Rust engine doesn't run this strategy yet: {CAPACITY_NOT_YET}")
         return None
@@ -855,12 +849,12 @@ class Signal:
         ``Program::load`` gives the saved file in Rust), or, for a program
         that can't be saved (calendar fields, portfolios), the engine's IR text.
 
-        A program with an operator of design 0019 has no IR text until that
-        design's phase 2, and only the Python engine runs it: its snapshots'
-        fingerprint is that of the saved form's lines (declarations and node
-        lines, which the fingerprint reads) under a placeholder header (which it
-        skips)."""
-        if self.ir.rolling_0019 or self.ir.capacity or self.ir.margin:
+        A program with an operator of design 0019 is IR 14 (its phase 2). In
+        phase 1 its snapshots' fingerprint was that of the same saved lines
+        under a placeholder header, which the fingerprint skips, so those
+        snapshots restore in both engines. Capacity (design 0021) and margin or
+        financing (design 0022) programs have no IR text yet: the same rule."""
+        if self.ir.capacity or self.ir.margin:  # designs 0021 and 0022, phase 1: no IR text yet
             return self._saved_text("unreleased")
         try:
             return self.saved_ir()
@@ -1050,12 +1044,12 @@ class Signal:
         a broker with two exit slots (design 0016) IR 10, a portfolio on a tick
         grid IR 11, and a program with a timeframe (design 0018) IR 12, with
         its calendar tables over their whole stated range (IR 13 if it reads
-        ``fresh``); every other program is IR 7.
-
-        A program with an operator of design 0019 (``rolling_median``,
-        ``rolling_corr``, ...) can't be saved until that design's phase 2 (W0504)."""
+        ``fresh``), and a program with an operator of design 0019
+        (``rolling_median``, ``rolling_corr``, ...) IR 14, whatever else it has;
+        every other program is IR 7."""
         self._check_saveable()
-        version = (self.ir.timeframes_version if self.ir.timeframes
+        version = (ROLLING_IR_VERSION if self.ir.rolling_0019
+                   else self.ir.timeframes_version if self.ir.timeframes
                    else TICKED_PORTFOLIO_IR_VERSION if self.ir.ticked_portfolio
                    else TWO_EXITS_IR_VERSION if self.ir.two_exits else PORTFOLIO_IR_VERSION if self.ir.portfolio
                    else ACCOUNT_IR_VERSION if self.ir.account else SAVED_IR_VERSION)
@@ -1099,15 +1093,6 @@ class Signal:
                 "W0501", f"`{self.name}` can't be saved yet: it has `capacity=` (design 0021)", None,
                 "Python engine only", [CAPACITY_NOT_YET, "run it from Python: `backtest` and `live` work as usual"])])
         diags, seen = [], set()
-        if self.ir.rolling_0019:
-            diags.append(Diagnostic(
-                "W0504", f"`{self.name}` can't be saved yet: it uses an operator of design 0019", self.ir.rolling_loc,
-                "Python engine only",
-                ["rolling order statistics (`rolling_median`, `rolling_quantile`, `rolling_rank`), co-moments "
-                 "(`rolling_cov`, `rolling_corr`, `rolling_regression`), `rolling_meandev` and `rolling_weighted` "
-                 "run on the Python engine only in this release; the Rust engine and the saved form (IR text) "
-                 "come with phase 2 of design 0019",
-                 "run this signal from Python: `backtest` and `live` work as usual"]))
         for (fld, tz, src), loc in zip(self.ir.derived, self.ir.derived_locs or [None] * len(self.ir.derived)):
             # `session_open` / `session_close` read two fields (time of day and local date): name them once
             session = fld == "time_of_day" or (fld == "local_date" and loc is not None and any(
