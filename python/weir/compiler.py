@@ -227,10 +227,10 @@ class IR:
         timeframe (design 0018) IR 12 (IR 13 if it reads ``fresh``). A program
         with an operator of design 0019 (``rolling_median``, ``rolling_corr``,
         ...) is IR 14, with declaration lines, whatever else it has."""
+        if self.margin:  # first: a capacity strategy with margin is refused for its margin (design 0022)
+            raise ValueError(MARGIN_NOT_YET)
         if self.capacity:
             raise ValueError(CAPACITY_NOT_YET)
-        if self.margin:
-            raise ValueError(MARGIN_NOT_YET)
         if self.rolling_0019:
             lines = [f"weir-ir {ROLLING_IR_VERSION}", *self.declarations()]
         elif self.timeframes:
@@ -562,13 +562,13 @@ def _engine(engine: str | None, ir: IR | None = None):
     engines: timeframes since design 0018's phase 3, brokers with two exit slots since design 0016's phase 2,
     the rolling operators of design 0019 since its phase 2. The one exception: a strategy with `capacity=`
     (design 0021) runs on the Python engine only until that design's phase 2; ``engine="auto"`` picks Python."""
+    if ir is not None and ir.margin:  # design 0022, phase 1: first, so capacity with margin names margin
+        if engine == "rust":
+            raise RuntimeError(f"the Rust engine doesn't run this strategy yet: {MARGIN_NOT_YET}")
+        return None
     if ir is not None and ir.capacity:
         if engine == "rust":
             raise RuntimeError(f"the Rust engine doesn't run this strategy yet: {CAPACITY_NOT_YET}")
-        return None
-    if ir is not None and ir.margin:  # design 0022, phase 1: as design 0021's capacity above
-        if engine == "rust":
-            raise RuntimeError(f"the Rust engine doesn't run this strategy yet: {MARGIN_NOT_YET}")
         return None
     if engine in (None, "auto", "rust"):
         from . import engine_rust

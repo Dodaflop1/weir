@@ -137,9 +137,11 @@ class Orders:
         the bar or at its close is capped by that bar's own ``volume``.
     initial_margin, maintenance_margin
         With ``margin=`` (design 0022): per-bar margin rates (``Ratio``,
-        fractions of notional), read at each close, for both sides. A NaN
-        falls back to the ``Margin`` constants; a value out of range is
-        clamped and counted (W0916).
+        fractions of notional), read at each close, for longs, and for shorts
+        unless ``Margin(initial_short=, maintenance_short=)`` is given (an
+        explicit short constant wins). A NaN falls back to the side's
+        constant; a value out of range is treated as missing there (the
+        constant applies) and counted (W0916).
     borrow
         Percent a year to borrow the instrument for a short (``Ratio``), read
         at each close; NaN means "not borrowable": a short entry decided on
@@ -845,7 +847,7 @@ class Strategy(Signal):
             _warn_fill_bar(self, stacklevel)
             _warn_capacity(self, res.capacity, stacklevel)
         if self.margin is not None or self._financing_params is not None:
-            _warn_margin(self, res.counts, stacklevel)
+            _warn_margin(self, res.margin, stacklevel)
             _warn_bar_spacing(self, res._times_us(), stacklevel)
 
     def _columns(self, data, cols):
@@ -1308,12 +1310,12 @@ def _first(times, flags):
 
 
 def margin_summary(instruments, times=None) -> dict:
-    """``res.counts`` (design 0022) from each instrument's bars (``b``: column ->
+    """``res.margin`` (design 0022) from each instrument's bars (``b``: column ->
     array, in time order; ``times``: each one's bar labels, or None for
     positions). Counts: ``liquidations`` (exits with reason ``liquidation``),
     ``capped`` (entries cut by initial margin beyond the commission's room, or
     placed on an equity at or below 0: W0914), ``clamped`` (bars where a margin
-    series value was clamped into range: W0916), ``refused`` (short entries
+    series value was out of range, so the constant applied: W0916), ``refused`` (short entries
     refused for a NaN borrow rate), ``forgiven`` (the deficits forgiven, in
     money); ``first_capped`` / ``first_clamped`` (the first bar of each, the
     earliest instrument's); and the financing totals ``funding``, ``borrow``,
@@ -1352,8 +1354,9 @@ def _warn_margin(strategy, summary, stacklevel=3) -> None:
                       "D3)", WeirWarning, stacklevel=stacklevel)
     if summary["clamped"]:
         warnings.warn(f"{MARGIN_CLAMPED_CODE}: `{strategy.name}` had {summary['clamped']} bar(s) where a margin "
-                      f"series value was out of range (the first at {summary['first_clamped']}) and was clamped: "
-                      "initial to at least 1e-6, maintenance into [0, min(initial, 1 - 1e-6)] (design 0022, §3.1)",
+                      f"series value was out of range (the first at {summary['first_clamped']}): the side's Margin "
+                      "constant applied on those bars instead (initial must be at least 1e-6, maintenance in "
+                      "[0, initial] and below 1; design 0022, §3.1)",
                       WeirWarning, stacklevel=stacklevel)
 
 
@@ -1422,7 +1425,7 @@ class Result:
         return self._capacity
 
     @property
-    def counts(self) -> dict | None:
+    def margin(self) -> dict | None:
         """Design 0022's counts and financing totals for a strategy with margin or financing
         (``margin_summary``), else None."""
         if self.strategy.margin is None and self.strategy._financing_params is None:
@@ -1538,7 +1541,7 @@ class PanelResult:
         return self._capacity
 
     @property
-    def counts(self) -> dict | None:
+    def margin(self) -> dict | None:
         """Design 0022's counts and financing totals over every instrument (``margin_summary``; first bars are
         timestamps), else None."""
         if self.strategy.margin is None and self.strategy._financing_params is None:
@@ -1718,7 +1721,7 @@ def _step(strategy, v: dict) -> "Step":
 
 class LiveStrategy(LiveSignal):
     capped = 0     # design 0022: entries cut by initial margin on the bars fed so far (W0914)
-    clamped = 0    # margin series values clamped (W0916)
+    clamped = 0    # bars with a margin series value out of range (W0916)
     liquidations = 0
 
     def update(self, *values, **named) -> Step:

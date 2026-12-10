@@ -565,13 +565,18 @@ def reference(sp, d, t_us, delisted=False, choices=None):
         if m:
             ser_i = fr(d["im_"][j]) if sp["im"] else None
             ser_m = fr(d["mm_"][j]) if sp["mm"] else None
-            for side, (ci, cmm) in ((1, (c_i, c_m)), (-1, (c_is, c_ms))):
-                i0 = ser_i if ser_i is not None else ci
-                m0 = ser_m if ser_m is not None else cmm
-                i1 = max(i0, F(1e-6))
-                m1 = min(max(m0, F(0)), min(i1, F(1 - 1e-6)))
-                if i1 != i0 or m1 != m0:
-                    row["clamped"] = 1
+            own_is, own_ms = m["initial_short"] is not None, m["maintenance_short"] is not None
+            for side, (ci, cmm, own_i, own_m) in ((1, (c_i, c_m, False, False)), (-1, (c_is, c_ms, own_is, own_ms))):
+                # §3.1 as the owner decided: a series value applies unless an explicit short constant wins; one
+                # out of range is missing on this bar (the constant applies) and counted
+                i1 = ci if own_i or ser_i is None else ser_i
+                if not own_i and ser_i is not None and ser_i < F(1e-6):
+                    i1, row["clamped"] = ci, 1
+                m1 = cmm if own_m or ser_m is None else ser_m
+                if not own_m and ser_m is not None and not (F(0) <= ser_m <= F(1 - 1e-6) and ser_m <= i1):
+                    m1, row["clamped"] = cmm, 1
+                if m1 > i1:  # a series initial below the constant maintenance: out of range as well
+                    i1, row["clamped"] = ci, 1
                 rates[side] = [i1, m1]
             row["liq"] = level({"qty": qty, "avg": avg, "cash": cash}) if qty != 0 else None
             row["maint"] = rates[sign(qty)][1] * abs(qty) * pv * c if qty != 0 else F(0)
@@ -992,7 +997,7 @@ class Hand(unittest.TestCase):
         self.assertAlmostEqual(10_000.0 - 100.0 * (L - 100.0), 0.1 * 100.0 * L, places=8)
         self.assertEqual(list(r.trades["reason"]), ["liquidation"])
         self.assertAlmostEqual(r.trades["pnl"].iat[0], pnl - fee, places=8)
-        self.assertEqual(r.counts["liquidations"], 1)
+        self.assertEqual(r.margin["liquidations"], 1)
 
     def test_the_same_short_gapping_through(self):
         """Opens at 200: filled at the open, P&L -10,000, fee 200: cash -200 owed, or 0 with 200 forgiven."""
@@ -1004,7 +1009,7 @@ class Hand(unittest.TestCase):
         _, _, forgive = hand(rows, margin=M(deficit="forgive"))
         self.assertEqual(forgive.bars["cash"].iat[2], 0.0)
         self.assertEqual(forgive.bars["forgiven"].iat[2], 200.0)
-        self.assertEqual(forgive.counts["forgiven"], 200.0)
+        self.assertEqual(forgive.margin["forgiven"], 200.0)
         self.assertEqual(forgive.trades["pnl"].iat[0], -10_000.0)  # the forgiven 200 is back in the trade
 
     def test_a_long_on_a_tick_grid(self):
@@ -1133,7 +1138,7 @@ class Hand(unittest.TestCase):
         _, _, r = hand([bar(100, sig=1), bar(100)], size=percent_of_equity(300), margin=M(0.5, 0.1), costs=c)
         self.assertEqual(r.bars["entry_qty"].iat[1], 10_000.0 / (100.0 * (0.5 + 0.001)))
         self.assertEqual(r.bars["margin_capped"].iat[1], 1.0)
-        self.assertEqual(r.counts["capped"], 1)
+        self.assertEqual(r.margin["capped"], 1)
         with self.assertWarnsRegex(WeirWarning, "W0914.*1 entry"):
             s, df, _ = hand([bar(100, sig=1), bar(100)], size=percent_of_equity(300), margin=M(0.5, 0.1), costs=c)
             s.backtest(df, engine="python")
@@ -1231,7 +1236,7 @@ class Hand(unittest.TestCase):
         _, _, r = hand([bar(50, sig=-1, brw_=math.nan), bar(50), bar(50)], borrow_pct=10.0)
         self.assertTrue(np.isnan(r.bars["entry_price"].iat[1]))
         self.assertEqual(r.bars["borrow_refused"].iat[0], 1.0)
-        self.assertEqual(r.counts["refused"], 1)
+        self.assertEqual(r.margin["refused"], 1)
         _, _, r = hand([bar(50, sig=1, brw_=math.nan), bar(50), bar(50)], borrow_pct=10.0)
         self.assertEqual(r.bars["entry_price"].iat[1], 50.0)
         # a short already open accrues at the constant where the series is NaN
@@ -1267,19 +1272,52 @@ class Hand(unittest.TestCase):
                 if liq:
                     self.assertAlmostEqual(b["exit_price"].iat[1], (200 * 102 - 10_000) / (200 * 0.9), places=10)
 
-    def test_clamps_are_counted_apart_from_overflows(self):
-        """A maintenance series value above `initial`, and one of 1.5, clamped and counted (W0916), not as a
-        tick overflow."""
-        s, df, r = hand([bar(100, mm_=0.7), bar(100, mm_=1.5), bar(100, mm_=0.2), bar(100)], margin=M(0.5, 0.1),
-                        tick=0.01)
-        self.assertEqual(list(r.bars["margin_clamped"]), [1.0, 1.0, 0.0, 0.0])
-        self.assertEqual(r.counts["clamped"], 2)
-        with self.assertWarnsRegex(WeirWarning, "W0916.*2 bar"):
+    def test_out_of_range_series_values_fall_back_to_the_constants(self):
+        """A maintenance series value above `initial`, one of 1.5, and an initial of -0.5 are out of range: the
+        bar uses the constants (here 0.5 and 0.1, so the level is the constants' level) and is counted (W0916),
+        not as a tick overflow."""
+        rows = [bar(100, sig=-1), bar(100, mm_=0.7), bar(100, mm_=1.5), bar(100, im_=-0.5), bar(100, mm_=0.2),
+                bar(100)]
+        s, df, r = hand(rows, margin=M(0.5, 0.1), tick=0.01)
+        b = r.bars
+        self.assertEqual(list(b["margin_clamped"]), [0.0, 1.0, 1.0, 1.0, 0.0, 0.0])
+        self.assertEqual(r.margin["clamped"], 3)
+        constants = b["liq_price"].iat[1]
+        self.assertEqual((b["liq_price"].iat[2], b["liq_price"].iat[3]), (constants, constants))
+        self.assertEqual(b["maintenance"].iat[2], 0.1 * 100.0 * 100.0)   # the constant 0.1, not a clamp to 0.5
+        self.assertEqual(b["maintenance"].iat[4], 0.2 * 100.0 * 100.0)   # 0.2 is in range: the series applies
+        with self.assertWarnsRegex(WeirWarning, "W0916.*3 bar"):
             s.backtest(df, engine="python")
         live = s.live(engine="python")
         for row in live_rows(s, df):
             live.update(**row)
-        self.assertEqual((live.clamped, live.overflowed), (2, 0))
+        self.assertEqual((live.clamped, live.overflowed), (3, 0))
+        # an initial series value below 1e-6 no longer means a million times leverage: the cut uses 0.5
+        _, _, r = hand([bar(100, sig=1, im_=0.0), bar(100), bar(100)], size=units(1_000), margin=M(0.5, 0.1))
+        self.assertEqual(r.bars["entry_qty"].iat[1], 10_000.0 / (100.0 * 0.5))
+        self.assertEqual(r.bars["margin_clamped"].iat[0], 1.0)
+
+    def test_explicit_short_constants_win_over_a_series(self):
+        """A series applies to longs; to shorts only where no explicit short constant is given."""
+        kw = dict(size=units(150))
+        rows = [bar(100, sig=1, im_=0.4, mm_=0.3), bar(100, im_=0.4, mm_=0.3), bar(100)]
+        # a long: the series' 0.4 cuts the entry (10,000 / (100 * 0.4) = 250 allowed: 150 fill) and its 0.3 is
+        # the maintenance
+        _, _, r = hand(rows, margin=M(0.5, 0.1, initial_short=0.9, maintenance_short=0.2), **kw)
+        self.assertEqual(r.bars["maintenance"].iat[1], 0.3 * 150.0 * 100.0)
+        # a short with explicit short constants: those win (0.9 cuts 150 to 10,000 / 90 = 111.1, maintenance 0.2)
+        rows_s = [dict(r_, sig=-r_.get("sig", 0.0)) for r_ in rows]
+        _, _, r = hand(rows_s, margin=M(0.5, 0.1, initial_short=0.9, maintenance_short=0.2), **kw)
+        self.assertEqual(r.bars["entry_qty"].iat[1], -10_000.0 / (100.0 * 0.9))
+        self.assertAlmostEqual(r.bars["maintenance"].iat[1], 0.2 * (10_000.0 / 90.0) * 100.0, places=9)
+        # a short without them: the series applies (0.4 allows 250, so 150 fill; maintenance 0.3)
+        _, _, r = hand(rows_s, margin=M(0.5, 0.1), **kw)
+        self.assertEqual(r.bars["entry_qty"].iat[1], -150.0)
+        self.assertEqual(r.bars["maintenance"].iat[1], 0.3 * 150.0 * 100.0)
+        # one explicit short constant: it wins for its own rate, the series gives the other
+        _, _, r = hand(rows_s, margin=M(0.5, 0.1, maintenance_short=0.25), **kw)
+        self.assertEqual(r.bars["entry_qty"].iat[1], -150.0)
+        self.assertEqual(r.bars["maintenance"].iat[1], 0.25 * 150.0 * 100.0)
 
     def test_a_liquidation_over_the_volume_cap(self):
         """With design 0021: a liquidation on a bar whose volume is a tenth of the position fills in full, with
@@ -1608,6 +1646,24 @@ class Refusals(unittest.TestCase):
         with self.assertRaises(WeirError):
             f.save(os.devnull)
 
+    def test_capacity_and_margin_together_run_on_python(self):
+        """Capacity alone may run on Rust (design 0021's phase 2); with margin too, margin keeps the strategy on
+        Python and unsaveable until design 0022's phase 2."""
+        s, df, _ = hand([bar(100, sig=1, volume=1e6), bar(100, volume=1e6), bar(100, volume=1e6)], margin=M(),
+                        capacity=Capacity(0.5, impact=0.01))
+        self.assertTrue(s.ir.margin)
+        self.assertIsNone(weir.compiler._engine("auto", s.ir))
+        self.assertIsNone(weir.compiler._engine(None, s.ir))
+        with self.assertRaisesRegex(RuntimeError, "design 0022"):
+            s.backtest(df, engine="rust")
+        with self.assertRaises(WeirError) as e:
+            s.save(os.devnull)
+        self.assertIn("W0501", str(e.exception))
+        self.assertIn("design 0022", str(e.exception))
+        with self.assertRaisesRegex(ValueError, "design 0022"):
+            s.ir.to_text()
+        self.assertEqual(quiet(s.backtest, df).bars["entry_qty"].iat[1], 100.0)  # auto: the Python engine runs it
+
     def test_bad_settings(self):
         for kw in (dict(initial=0.0, maintenance=0.0), dict(initial=0.5, maintenance=0.6),
                    dict(initial=2.0, maintenance=1.0), dict(initial=0.5, maintenance=0.1, deficit="x"),
@@ -1692,7 +1748,7 @@ class Compatibility(unittest.TestCase):
         _, _, r = hand([bar(100), bar(100)])
         self.assertTrue(np.isnan(r.bars["liq_price"]).all())
         self.assertTrue((r.bars[["funding", "borrow", "carry", "margin_capped", "forgiven"]] == 0).all().all())
-        self.assertIsNone(r.counts)
+        self.assertIsNone(r.margin)
 
 
 # --- planted bugs (§8.5), each caught, then reverted -------------------------------------------
@@ -1956,6 +2012,35 @@ class PlantedBugs(unittest.TestCase):
                 self.pend, self.pend_limit, out[self.o_funding + 3] = pend, lim, 0.0
             return out
         self.caught(mock.patch.object(B, "step", step), {"hand", "reference"})
+
+    def test_an_out_of_range_value_clamped(self):
+        """§3.1's first rule: clamped into range (initial to 1e-6, maintenance to the initial) instead of the
+        constant (the owner's decision on LUC-106)."""
+        def rates(self, i_series, m_series, out):
+            i_l = self.c_i if i_series != i_series else i_series
+            i_s = self.c_is if i_series != i_series else i_series
+            m_l = self.c_m if m_series != m_series else m_series
+            m_s = self.c_ms if m_series != m_series else m_series
+            res, bad = [], False
+            for i, m in ((i_l, m_l), (i_s, m_s)):
+                ci = max(i, engine_py.MIN_INITIAL)
+                cm = 0.0 if not m >= 0.0 else min(m, ci, engine_py.MAX_MAINTENANCE)
+                bad = bad or ci != i or cm != m
+                res += [ci, cm]
+            self.i_l, self.m_l, self.i_s, self.m_s = res
+            if bad:
+                out[self.o_clamped] = 1.0
+        self.caught(mock.patch.object(B, "_rates", rates), {"hand", "reference"})
+
+    def test_a_series_over_explicit_short_constants(self):
+        def rates(self, i_series, m_series, out):
+            own = self.own_is, self.own_ms
+            self.own_is = self.own_ms = False
+            try:
+                return _orig["_rates"](self, i_series, m_series, out)
+            finally:
+                self.own_is, self.own_ms = own
+        self.caught(mock.patch.object(B, "_rates", rates), {"hand", "reference"})
 
     def test_a_clamp_counted_as_a_tick_overflow(self):
         def rates(self, i, m, out):

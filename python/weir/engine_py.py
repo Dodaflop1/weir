@@ -2085,7 +2085,7 @@ MARGIN_OUTPUT_NAMES = BROKER_OUTPUTS[22:27]
 FINANCING_OUTPUT_NAMES = BROKER_OUTPUTS[27:31]
 FIRST_BLOCK_PARAM = 18
 YEAR_US_BROKER = 365.25 * 86_400_000_000.0  # design 0015's YEAR, shared by design 0022's accruals
-MIN_INITIAL = 1e-6                          # design 0022, §3.1: the clamp of a margin series value
+MIN_INITIAL = 1e-6                          # design 0022, §3.1: the smallest initial rate a series may give
 MAX_MAINTENANCE = 1.0 - 1e-6
 
 
@@ -2271,6 +2271,8 @@ class Broker:
             self.c_i, self.c_m = i, m
             self.c_is = i if _isnan(i_s) else i_s
             self.c_ms = m if _isnan(m_s) else m_s
+            # an explicit short constant wins for shorts over a series (the owner's decision on LUC-106)
+            self.own_is, self.own_ms = not _isnan(i_s), not _isnan(m_s)
             self.forgive = deficit == 1.0
             # the rates read at the last close (constants until a series says otherwise)
             self.i_l, self.i_s, self.m_l, self.m_s = self.c_i, self.c_is, self.c_m, self.c_ms
@@ -2484,22 +2486,33 @@ class Broker:
         return level
 
     def _rates(self, i_series, m_series, out):
-        """The margin rates read at this close (§3.1): a series value where given and not NaN (for both sides),
-        else the decorator's constant for that side; then clamped into range, a clamp counted (W0916)."""
-        i_l = self.c_i if _isnan(i_series) else i_series
-        i_s = self.c_is if _isnan(i_series) else i_series
-        m_l = self.c_m if _isnan(m_series) else m_series
-        m_s = self.c_ms if _isnan(m_series) else m_series
-        clamped = False
+        """The margin rates read at this close (§3.1, as the owner decided on LUC-106). For each side, a series
+        value applies where it is given and not NaN, except that an explicit ``initial_short`` /
+        ``maintenance_short`` wins for shorts; otherwise the side's constant. A series value out of range
+        (``initial`` below 1e-6, ``maintenance`` negative, at or above 1 - 1e-6, or above the side's
+        initial) is treated as missing on that bar (the side's constant applies) and counted (W0916). If a
+        valid initial from a series is below the side's constant maintenance, the constant initial applies too,
+        so the pair always satisfies ``0 <= maintenance <= initial`` and ``maintenance < 1``."""
+        bad = False
         rates = []
-        for i, m in ((i_l, m_l), (i_s, m_s)):
-            ci = i if i >= MIN_INITIAL else MIN_INITIAL
-            hi = ci if ci < MAX_MAINTENANCE else MAX_MAINTENANCE
-            cm = 0.0 if not m >= 0.0 else (m if m <= hi else hi)
-            clamped = clamped or ci != i or cm != m
-            rates += [ci, cm]
+        for ci, cm, own_i, own_m in ((self.c_i, self.c_m, False, False),
+                                     (self.c_is, self.c_ms, self.own_is, self.own_ms)):
+            i, m = ci, cm
+            if not own_i and not _isnan(i_series):
+                if i_series >= MIN_INITIAL:
+                    i = i_series
+                else:
+                    bad = True
+            if not own_m and not _isnan(m_series):
+                if m_series >= 0.0 and m_series <= MAX_MAINTENANCE and m_series <= i:
+                    m = m_series
+                else:
+                    bad = True
+            if m > i:  # a series initial below the constant maintenance: that initial is out of range too
+                i, bad = ci, True
+            rates += [i, m]
         self.i_l, self.m_l, self.i_s, self.m_s = rates
-        if clamped:
+        if bad:
             out[self.o_clamped] = 1.0
 
     def _settlements(self, t) -> int:

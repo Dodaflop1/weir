@@ -569,21 +569,21 @@ with `equity` the account just before it (after a reversal's close). A larger
 entry is cut to the largest quantity that fits; an entry on an equity at or
 below 0 places nothing. A cut that only makes room for the entry's own
 commission (the request fit before it) is not counted, so
-`percent_of_equity(100)` at `initial=1` is silent. `res.counts["capped"]`
+`percent_of_equity(100)` at `initial=1` is silent. `res.margin["capped"]`
 counts the cut entries, `margin_capped` marks their bars, and the warning
 comes once per backtest with the count and the first bar."""
 
 
-EXPLANATIONS["W0916"] = """Runtime warning: margin series values were clamped.
+EXPLANATIONS["W0916"] = """Runtime warning: margin series values were out of range.
 
 `Orders(initial_margin=..., maintenance_margin=...)` (design 0022, §3.1) must
-keep `initial > 0`, `0 <= maintenance <= initial` and `maintenance < 1` on
-every bar. A value out of range is clamped (initial to at least 1e-6,
-maintenance into `[0, min(initial, 1 - 1e-6)]`) rather than raising on the
-tick path, and counted apart from fixed-point overflows:
-`res.counts["clamped"]`, `margin_clamped` per bar, `live().clamped`. A NaN is
-not a clamp: it falls back to the `Margin` constants. An initial rate clamped
-to 1e-6 allows a million times the equity, so check the series."""
+keep `initial >= 1e-6`, `0 <= maintenance <= initial` and `maintenance < 1`
+on every bar. A value out of range is treated as missing on that bar: the
+side's `Margin` constant applies (rather than raising on the tick path), and
+the bar is counted apart from fixed-point overflows: `res.margin["clamped"]`,
+`margin_clamped` per bar, `live().clamped`. A NaN is not counted: it falls back
+to the constants silently. An explicit `initial_short` or
+`maintenance_short` wins over the series for shorts."""
 
 
 EXPLANATIONS["W0951"] = """Runtime warning: `bar=` doesn't match the data's bar spacing.
