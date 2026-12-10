@@ -1,0 +1,359 @@
+"""Design 0021, phase 2: the capacity broker in the Rust engine (IR 15).
+
+Phase 1's Python broker is the oracle (``tests/test_capacity.py``). Here:
+
+- Rust == Python, bit for bit, on all 22 broker columns and the two strategy
+  outputs, and on the trade lists, over phase 1's whole random corpus (single
+  instruments, a third on a tick grid, and panels with sleeves).
+- Phase 1's checks run again with every backtest and live run on Rust
+  (``on_rust``): the hand cases, the uncapped equality (§3.4), batch == live
+  (Rust's stream, its live panel and ``backtest(live.log)``), the replay of the
+  live intents, snapshots split at random bars (taken in Rust, restored in
+  Python), causality and intra-bar causality (§3.6), with ``fill_bar`` still
+  caught.
+- Snapshots cross engines both ways: a Python snapshot (whose fingerprint is
+  phase 1's) restores in Rust and continues with the same bits.
+- Saved programs: ``save()`` writes IR 15, which ``weir-run`` (Rust with no
+  Python) runs on one instrument and on a panel, with the same bits.
+- The IR 15 goldens still describe ``capacity_golden_program`` and hold what
+  §6 asks of them.
+- The flag word (design 0022, §5.1) is parsed whole: a bit this file's IR
+  can't have is refused with the IR it needs, a reserved bit as reserved, and
+  a capacity line in an IR 14 file, a wrong count and an out-of-range param
+  are refused.
+"""
+
+import os
+import sys
+import tempfile
+import unittest
+import warnings
+from unittest import mock
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "python"))
+sys.path.insert(0, HERE)
+
+import test_capacity as tc  # noqa: E402
+from test_guarantees import same  # noqa: E402
+import weir  # noqa: E402
+from weir import load_state, orders, units  # noqa: E402
+from weir.orders import Capacity, Strategy  # noqa: E402
+
+RUST = weir.engine() == "rust"
+quiet = tc.quiet
+
+
+def _rust(fn):
+    def run(self, *args, **kwargs):
+        kwargs["engine"] = "rust"
+        return fn(self, *args, **kwargs)
+    return run
+
+
+def on_rust(case: unittest.TestCase) -> None:
+    """Run every ``Strategy.backtest`` and ``Strategy.live`` of ``case`` on the Rust engine, whatever engine the
+    test asks for. Phase 1's corpus is built first, on Python, so the checks compare Rust with Python's results."""
+    tc.single_corpus()
+    tc.panel_corpus()
+    for name in ("backtest", "live"):
+        patcher = mock.patch.object(Strategy, name, _rust(getattr(Strategy, name)))
+        patcher.start()
+        case.addCleanup(patcher.stop)
+
+
+@unittest.skipUnless(RUST, "the Rust engine is not built")
+class RustEqualsPython(unittest.TestCase):
+    def check(self, cases):
+        n = 0
+        for seed, s, df, res in cases:
+            r = quiet(s.backtest, df, engine="rust")
+            with self.subTest(seed=seed, strategy=s.name):
+                self.assertIn("weir.engine_rust", s._programs)
+                self.assertEqual(list(r.bars.columns), list(res.bars.columns))
+                self.assertTrue(same(r.bars.to_numpy(), res.bars.to_numpy()))
+                self.assertTrue(r.trades.equals(res.trades))
+                self.assertEqual(r.capacity, res.capacity)
+            n += len(res.trades)
+        return n
+
+    def test_single_instruments(self):
+        self.assertGreater(self.check(tc.single_corpus()), 1000)
+
+    def test_panels_with_sleeves(self):
+        self.assertGreater(self.check(tc.panel_corpus()), 500)
+
+    def test_auto_picks_rust(self):
+        seed, s, df, res = tc.single_corpus()[1]
+        fresh = tc.cap_strategy(seed)
+        quiet(fresh.backtest, df)
+        self.assertEqual(set(fresh._programs), {"weir.engine_rust"})
+
+    def test_sweeps(self):
+        """A sweep of capacity programs on Rust equals each setting's own backtest (on Python)."""
+        seed, df = 4, tc.single_data(4)
+
+        def make(k, cap):
+            return tc.cap_strategy(seed, capacity=Capacity(cap, impact=k))
+
+        sw = quiet(weir.sweep, make, df, grid={"k": [0.0, 0.05], "cap": [0.05, 1.0]}, workers=1, engine="rust",
+                   freq=None)
+        for i, row in enumerate(sw.settings):
+            st = quiet(make(**row).backtest, df, engine="python").stats(sw.periods, None)
+            with self.subTest(row=i):
+                for key in ("trades", "return_pct", "win_rate_pct", "profit_factor", "sharpe"):
+                    self.assertTrue(same(np.array([sw.table.at[i, key]], dtype=float),
+                                         np.array([st[key]], dtype=float)), key)
+
+
+@unittest.skipUnless(RUST, "the Rust engine is not built")
+class RustHand(tc.Hand):
+    """§3.2's and §6's hand cases, on Rust."""
+
+    def setUp(self):
+        on_rust(self)
+
+
+@unittest.skipUnless(RUST, "the Rust engine is not built")
+class RustUncappedEquality(tc.UncappedEquality):
+    """§3.4 on Rust: a cap that never binds is the Rust broker without capacity, bit for bit."""
+
+    def setUp(self):
+        on_rust(self)
+
+
+@unittest.skipUnless(RUST, "the Rust engine is not built")
+class RustSingleInstrument(tc.SingleInstrument):
+    """Phase 1's single-instrument checks with Rust's backtests and streams (the invariants and the replay read
+    Rust's live columns; snapshots are taken in Rust and restored in Python)."""
+
+    def setUp(self):
+        on_rust(self)
+
+
+@unittest.skipUnless(RUST, "the Rust engine is not built")
+class RustPanels(tc.Panels):
+    """Rust's live panel and ``backtest(live.log)``, each sleeve alone, on Rust."""
+
+    def setUp(self):
+        on_rust(self)
+
+
+@unittest.skipUnless(RUST, "the Rust engine is not built")
+class Snapshots(unittest.TestCase):
+    def test_python_snapshots_restore_in_rust(self):
+        """A Python snapshot (its fingerprint is phase 1's: the saved lines, whose header it skips) restores in
+        Rust and continues with the same bits; the Rust snapshot at the same row has the same bytes."""
+        rng = np.random.default_rng(7)
+        for seed, s, df, res in tc.single_corpus()[:16]:
+            k = int(rng.integers(1, len(df)))
+            py, rs = s.live(engine="python"), s.live(engine="rust")
+            quiet(py.warmup, df.iloc[:k])
+            quiet(rs.warmup, df.iloc[:k])
+            with self.subTest(seed=seed, k=k):
+                self.assertEqual(py.state_bytes(), rs.state_bytes())
+                again = load_state(s, py.state_bytes(), engine="rust")
+                rest = quiet(again.warmup, df.iloc[k:])
+                self.assertTrue(same(tc.matrix(rest), tc.matrix(res)[k:]))
+
+    def test_a_rest_pending_across_the_split(self):
+        """The `exiting` flag is in the snapshot: split on a bar where a rest is pending."""
+        found = 0
+        for seed, s, df, res in tc.single_corpus():
+            rest = np.flatnonzero((res.bars["exit_reason"] == tc.REST).to_numpy())
+            if not len(rest):
+                continue
+            k = int(rest[0])  # the rest was pending after bar k - 1
+            live = s.live(engine="rust")
+            quiet(live.warmup, df.iloc[:k])
+            again = load_state(s, live.state_bytes(), engine="rust")
+            with self.subTest(seed=seed):
+                self.assertTrue(same(tc.matrix(quiet(again.warmup, df.iloc[k:])), tc.matrix(res)[k:]))
+            found += 1
+        self.assertGreater(found, 10)
+
+
+@unittest.skipUnless(RUST, "the Rust engine is not built")
+class Saved(unittest.TestCase):
+    """IR 15 saved in Python, run by ``weir-run`` (Rust, no Python): the same bits."""
+
+    def setUp(self):
+        import test_saved
+        if test_saved.weir_run_path() is None:
+            self.skipTest("weir-run is not built")
+        self.saved = test_saved
+        self.tmp = tempfile.mkdtemp(prefix="weir-capacity-")
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_one_instrument(self):
+        for seed, s, df, res in tc.single_corpus()[:9]:
+            path = os.path.join(self.tmp, f"{s.name}.weir-ir")
+            s.save(path)
+            with open(path) as f:
+                self.assertTrue(f.read().startswith("weir-ir 15\n"))
+            arrays, _ = s._columns(df, {})
+            live, batch = self.saved.run(path, arrays), self.saved.run(path, arrays, "--backtest")
+            want = quiet(s._program(None).batch, arrays)
+            with self.subTest(seed=seed):
+                self.assertTrue(same(live, batch))
+                self.assertTrue(same(live, np.asarray(want)))
+
+    def test_panels(self):
+        parity = self.saved.PanelParity("test_random_panel_programs")
+        parity.tmp = self.tmp
+        for seed, s, df, res in tc.panel_corpus()[:4]:
+            with self.subTest(seed=seed):
+                parity.check(s, df)
+
+
+@unittest.skipUnless(RUST, "the Rust engine is not built")
+class FlagWord(unittest.TestCase):
+    """The broker flag word (design 0022, §5.1), parsed whole by the Rust engine."""
+
+    def setUp(self):
+        self.s = tc.hand_strategy(units(10))
+        self.text = self.s.ir.to_text()
+        line = next(ln for ln in self.text.splitlines() if ln.startswith("broker "))
+        self.tokens = line.split()
+
+    def refused(self, text) -> str:
+        from weir import engine_rust
+        with self.assertRaises(RuntimeError) as e:
+            engine_rust.RustProgram(self.s.ir, text)
+        return str(e.exception)
+
+    def edited(self, i, value, header=None) -> str:
+        """The program with param ``i`` of its broker line (counting from the first param) set to ``value``."""
+        tok = list(self.tokens)
+        first = 3 + int(tok[1])  # broker, nargs, the args, nparams
+        tok[first + i] = value
+        line = next(ln for ln in self.text.splitlines() if ln.startswith("broker "))
+        text = self.text.replace(line, " ".join(tok))
+        return text.replace("weir-ir 15\n", header) if header else text
+
+    def test_the_saved_line(self):
+        self.assertEqual(self.tokens[1], "14")         # 11 args + the open reference, volume, delisting
+        first = 3 + 14
+        self.assertEqual(self.tokens[first - 1], "21")  # 15 + the tick pair + the flag word + 3
+        self.assertEqual(self.tokens[first + 15:first + 18], ["0", "0", "1"])
+        from weir import engine_rust
+        self.assertEqual(engine_rust.RustProgram(self.s.ir, self.text).n_out, len(self.s.ir.outputs))
+
+    def test_bits_this_ir_cant_have(self):
+        for word, needs in (("5", "bit 2, margin (design 0022), needs IR 16"),
+                            ("9", "bit 3, financing (design 0022), needs IR 16"),
+                            ("3", "bit 1, split adjustment (design 0020), needs IR 18"),
+                            ("17", "bit 4, cash dividends (design 0020), needs IR 18"),
+                            ("33", "bit 5, worst fill (design 0026), isn't in any IR"),
+                            ("65", "bit 6, delay (design 0026), isn't in any IR")):
+            with self.subTest(word=word):
+                self.assertIn(needs, self.refused(self.edited(17, word)))
+
+    def test_reserved_bits_and_bad_words(self):
+        self.assertIn("reserved bits (0x80)", self.refused(self.edited(17, "129")))
+        self.assertIn("reserved bits", self.refused(self.edited(17, str(1 + (1 << 52)))))
+        for bad in ("0", "-1", "1.5", "9007199254740992", "inf", "nan", "x"):
+            with self.subTest(word=bad):
+                self.assertIn("flag word", self.refused(self.edited(17, bad)))
+
+    def test_capacity_needs_ir_15(self):
+        self.assertIn("needs IR 15 or later (this file is IR 14)", self.refused(self.edited(17, "1", "weir-ir 14\n")))
+
+    def test_counts_and_params(self):
+        tok = list(self.tokens)
+        first = 3 + 14
+        short = " ".join(tok[:first - 1] + ["20"] + tok[first:first + 20])
+        line = next(ln for ln in self.text.splitlines() if ln.startswith("broker "))
+        self.assertIn("has 21 params, not 20", self.refused(self.text.replace(line, short)))
+        for i, bad, what in ((18, "0.0", "max participation"), (18, "1.5", "max participation"),
+                             (18, "nan", "max participation"), (19, "-0.1", "impact coefficient"),
+                             (19, "inf", "impact coefficient"), (20, "2.0", "open reference"),
+                             (15, "1", "positive tick components")):
+            with self.subTest(param=i, value=bad):
+                self.assertIn(what, self.refused(self.edited(i, bad)))
+
+
+def _unhex(v: str) -> float:
+    return float(np.uint64(int(v, 16)).view(np.float64))
+
+
+class Goldens(unittest.TestCase):
+    """``tests/golden/v15_capacity*`` (IR 15) were written once from ``capacity_golden_program`` by the Python
+    engine: its programs and data still match them, and they hold what §6 asks of the goldens. (``cargo test``
+    checks that Rust reproduces them, and that Rust's planted bugs are caught by them.)"""
+
+    def lines(self, name):
+        with open(os.path.join(HERE, "golden", name), encoding="utf-8") as f:
+            return [ln for ln in f if not ln.startswith("#")]
+
+    def strip(self, text):
+        return [ln for ln in text.splitlines() if not ln.startswith(("#", "writer "))]
+
+    def test_one_instrument(self):
+        import capacity_golden_program as g
+        s, cols = g.columns()
+        with open(os.path.join(HERE, "golden", "v15_capacity.weir-ir"), encoding="utf-8") as f:
+            self.assertEqual(self.strip(f.read()), self.strip(s.saved_ir()))
+        out = np.asarray(quiet(s._program(None).batch, cols))
+        golden = self.lines("v15_capacity.golden")
+        self.assertEqual(len(golden), g.ROWS)
+        for i, line in enumerate(golden):
+            ins, outs = line.split("->")
+            self.assertTrue(same(np.array([_unhex(v) for v in ins.split()]), np.array([c[i] for c in cols])), i)
+            self.assertTrue(same(np.array([_unhex(v) for v in outs.split()]), out[:, i]), i)
+        res = quiet(s.backtest, g.frame(), engine="python")
+        c = tc.corpus_counts([res])
+        self.assertGreaterEqual(c["capped entries"], 20)
+        self.assertGreaterEqual(c["partial reversals"], 3)
+        self.assertGreaterEqual(c["rest then close"], 1)
+        self.assertGreaterEqual(c["starved"], 5)
+        self.assertGreaterEqual(res.trades["exit_fills"].max(), 4)  # a rest over three bars and more
+        v = g.frame()["volume"].to_numpy()
+        self.assertTrue(np.isnan(v).any() and (v == 0).any() and (v < 0).any() and np.isinf(v).any())
+
+    def test_panel(self):
+        import capacity_golden_program as g
+        s, grids, presence = g.panel_columns()
+        with open(os.path.join(HERE, "golden", "v15_capacity_panel.weir-ir"), encoding="utf-8") as f:
+            self.assertEqual(self.strip(f.read()), self.strip(s.saved_ir()))
+        cube = np.asarray(quiet(s._program(None).batch_panel, grids, presence))
+        golden = self.lines("v15_capacity_panel.panel-golden")
+        self.assertEqual(golden[0].split(), ["lanes", str(g.LANES), "rows", str(presence.shape[0])])
+        self.assertEqual(len(golden) - 1, int(presence.sum()))
+        for line in golden[1:]:
+            at, rest = line.split(":")
+            r, lane = map(int, at.split())
+            ins, outs = rest.split("->")
+            self.assertTrue(same(np.array([_unhex(x) for x in ins.split()]), np.array([c[r, lane] for c in grids])))
+            self.assertTrue(same(np.array([_unhex(x) for x in outs.split()]), cube[:, r, lane]))
+        res = quiet(s.backtest, g.panel_frame(), engine="python")
+        self.assertGreaterEqual(res.capacity["over_cap"], 2)        # delistings forced over the cap
+        self.assertGreaterEqual(res.capacity["carried"], 10)
+        self.assertGreaterEqual(int((presence.argmax(axis=0) > 0).sum()), 2)        # lanes listing late
+        self.assertGreaterEqual(int((presence[::-1].argmax(axis=0) > 0).sum()), 3)  # and delisting early
+
+
+@unittest.skipUnless(RUST, "the Rust engine is not built")
+class Warnings(unittest.TestCase):
+    def test_capacity_warnings_on_rust(self):
+        """W0912 (starved) once, and ``res.capacity`` the same as Python's."""
+        s = tc.hand_strategy(units(10))
+        df = tc.hand_frame([tc.bar(10.0, v=0.0, sig=1.0), tc.bar(10.0, v=0.0, sig=1.0), tc.bar(10.0, v=0.0)])
+        for engine in ("rust", "python"):
+            with warnings.catch_warnings(record=True) as w:
+                warnings.simplefilter("always")
+                res = s.backtest(df, engine=engine)
+            self.assertEqual(sum("W0912" in str(x.message) for x in w), 1)
+            self.assertEqual(res.capacity["starved"], 2)
+        with self.assertRaises(ValueError):
+            tc.hand_strategy(units(10), open_from="fill_bar").live(engine="rust")
+        self.assertTrue(orders.FILL_BAR_CODE)
+
+
+if __name__ == "__main__":
+    unittest.main()

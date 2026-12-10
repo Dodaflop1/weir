@@ -66,6 +66,14 @@ FRESH_IR_VERSION = 13
 # written as IR 14, with declaration lines, by `save()` and by `to_text()`
 # alike; every other program keeps its version and its text.
 ROLLING_IR_VERSION = 14
+# IR 15 is IR 14 plus capacity brokers (design 0021, phase 2): a `broker` line
+# with design 0022's flag word after the tick pair (bit 0), three more params
+# (max participation, k, the open reference), three more args (the open
+# reference volume, `volume`, the delisting flag) and 22 outputs. A program
+# with one is written as IR 15, with declaration lines, by `save()` and by
+# `to_text()` alike, whatever else it has; every other program keeps its
+# version and its text.
+CAPACITY_IR_VERSION = 15
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -226,10 +234,11 @@ class IR:
         lines; a portfolio on a tick grid is IR 11, and a program with a
         timeframe (design 0018) IR 12 (IR 13 if it reads ``fresh``). A program
         with an operator of design 0019 (``rolling_median``, ``rolling_corr``,
-        ...) is IR 14, with declaration lines, whatever else it has."""
+        ...) is IR 14, and one with a capacity broker (design 0021) IR 15,
+        each with declaration lines, whatever else it has."""
         if self.capacity:
-            raise ValueError(CAPACITY_NOT_YET)
-        if self.rolling_0019:
+            lines = [f"weir-ir {CAPACITY_IR_VERSION}", *self.declarations()]
+        elif self.rolling_0019:
             lines = [f"weir-ir {ROLLING_IR_VERSION}", *self.declarations()]
         elif self.timeframes:
             lines = [f"weir-ir {self.timeframes_version}", *self.declarations()]
@@ -337,8 +346,7 @@ class IR:
 
     @cached_property
     def capacity(self) -> bool:
-        """Whether the program has a capacity broker (design 0021): only the Python engine runs it until that
-        design's phase 2, which adds the Rust broker and IR 15."""
+        """Whether the program has a capacity broker (design 0021; IR 15)."""
         return any(n.op == "broker" and engine_py.broker_capacity(n.params) for n in self.walk())
 
     @cached_property
@@ -534,21 +542,11 @@ def _resolve_return(ann):
 # ---------------------------------------------------------------------------
 # Signals
 # ---------------------------------------------------------------------------
-# design 0021, phase 1: a capacity broker runs on the Python engine only, and has no IR text yet
-CAPACITY_NOT_YET = ("a strategy with `capacity=` (design 0021) runs on the Python engine only until phase 2 of "
-                    "design 0021, which adds the Rust broker and its IR (IR 15); until then it has no IR text, "
-                    "can't be saved, and runs from Python (engine=\"python\" or \"auto\")")
-
-
 def _engine(engine: str | None, ir: IR | None = None):
     """The engine module for ``engine`` (None: Rust if built, else Python). Every program runs on both
     engines: timeframes since design 0018's phase 3, brokers with two exit slots since design 0016's phase 2,
-    the rolling operators of design 0019 since its phase 2. The one exception: a strategy with `capacity=`
-    (design 0021) runs on the Python engine only until that design's phase 2; ``engine="auto"`` picks Python."""
-    if ir is not None and ir.capacity:
-        if engine == "rust":
-            raise RuntimeError(f"the Rust engine doesn't run this strategy yet: {CAPACITY_NOT_YET}")
-        return None
+    the rolling operators of design 0019 and capacity brokers (design 0021) since their phase 2. ``ir`` is
+    kept for a feature that runs on one engine only (none today)."""
     if engine in (None, "auto", "rust"):
         from . import engine_rust
         if engine_rust.available():
@@ -828,12 +826,11 @@ class Signal:
         ``Program::load`` gives the saved file in Rust), or, for a program
         that can't be saved (calendar fields, portfolios), the engine's IR text.
 
-        A program with an operator of design 0019 is IR 14 (its phase 2). In
-        phase 1 its snapshots' fingerprint was that of the same saved lines
-        under a placeholder header, which the fingerprint skips, so those
-        snapshots restore in both engines."""
-        if self.ir.capacity:  # design 0021, phase 1: no IR text yet, as design 0019's ops had in their phase 1
-            return self._saved_text("unreleased")
+        A program with an operator of design 0019 is IR 14, and one with a
+        capacity broker (design 0021) IR 15 (each design's phase 2). In phase
+        1 their snapshots' fingerprint was that of the same saved lines under a
+        placeholder header, which the fingerprint skips, so those snapshots
+        restore in both engines."""
         try:
             return self.saved_ir()
         except WeirError:
@@ -1023,10 +1020,12 @@ class Signal:
         grid IR 11, and a program with a timeframe (design 0018) IR 12, with
         its calendar tables over their whole stated range (IR 13 if it reads
         ``fresh``), and a program with an operator of design 0019
-        (``rolling_median``, ``rolling_corr``, ...) IR 14, whatever else it has;
-        every other program is IR 7."""
+        (``rolling_median``, ``rolling_corr``, ...) IR 14 and a strategy with
+        ``capacity=`` (design 0021) IR 15, whatever else they have; every other
+        program is IR 7."""
         self._check_saveable()
-        version = (ROLLING_IR_VERSION if self.ir.rolling_0019
+        version = (CAPACITY_IR_VERSION if self.ir.capacity
+                   else ROLLING_IR_VERSION if self.ir.rolling_0019
                    else self.ir.timeframes_version if self.ir.timeframes
                    else TICKED_PORTFOLIO_IR_VERSION if self.ir.ticked_portfolio
                    else TWO_EXITS_IR_VERSION if self.ir.two_exits else PORTFOLIO_IR_VERSION if self.ir.portfolio
@@ -1062,10 +1061,6 @@ class Signal:
             f.write(text)
 
     def _check_saveable(self) -> None:
-        if self.ir.capacity:
-            raise WeirError([Diagnostic(
-                "W0501", f"`{self.name}` can't be saved yet: it has `capacity=` (design 0021)", None,
-                "Python engine only", [CAPACITY_NOT_YET, "run it from Python: `backtest` and `live` work as usual"])])
         diags, seen = [], set()
         for (fld, tz, src), loc in zip(self.ir.derived, self.ir.derived_locs or [None] * len(self.ir.derived)):
             # `session_open` / `session_close` read two fields (time of day and local date): name them once
