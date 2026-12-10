@@ -29,6 +29,9 @@ _TRACES: list[list[Diagnostic]] = []
 # The `Time` inputs of the signal being traced (innermost call last): a time
 # window written without `t=` reads the only one.
 _TIME_INPUTS: list[list] = []
+# The `weir.ta` functions called while a signal is traced (innermost signal
+# last), for `explain()` (design 0019, D10).
+_TA_USES: list[set] = []
 
 
 def report(diag: Diagnostic) -> None:

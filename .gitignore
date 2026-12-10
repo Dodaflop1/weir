@@ -12,3 +12,5 @@ engine/fuzz/target/
 engine/fuzz/corpus/
 engine/fuzz/artifacts/
 engine/fuzz/coverage/
+# TradingView's export for weir.ta's tests: only its hash is committed (design 0019, §8)
+tests/fixtures/ta/tradingview_reference.csv

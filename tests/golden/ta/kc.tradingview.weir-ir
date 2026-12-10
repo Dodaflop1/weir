@@ -1,0 +1,47 @@
+weir-ir 7
+signal kc
+input 0 high Price
+input 1 low Price
+input 2 close Price
+output 0 mid_default Price
+output 1 upper_default Price
+output 2 lower_default Price
+output 3 mid_10 Price
+output 4 upper_10 Price
+output 5 lower_10 Price
+output 6 upper_range Price
+output 7 lower_range Price
+output 8 mid_hl2 Price
+inputs 3
+nodes 30
+input 0 1 2.0
+ema 1 0 1 20.0
+input 0 1 0.0
+input 0 1 1.0
+sub 2 2 3 0
+lag 1 0 1 1.0
+sub 2 2 5 0
+abs 1 6 0
+max2 2 4 7 0
+sub 2 3 5 0
+abs 1 9 0
+max2 2 8 10 0
+ema 1 11 1 20.0
+const 0 1 2.0
+mul 2 12 13 0
+add 2 1 14 0
+sub 2 1 14 0
+ema 1 0 1 10.0
+ema 1 11 1 10.0
+const 0 1 1.5
+mul 2 18 19 0
+add 2 17 20 0
+sub 2 17 20 0
+ema 1 4 1 20.0
+mul 2 23 13 0
+add 2 1 24 0
+sub 2 1 24 0
+add 2 2 3 0
+div 2 27 13 0
+ema 1 28 1 20.0
+outputs 9 1 15 16 17 21 22 25 26 29

@@ -150,6 +150,25 @@ capacity programs): `capacity_golden_program.strategy()` after 230 bars of its
 `capacity_phase1.bars` holds each later bar's outputs as phase 1 gave them.
 Both engines must restore it and continue with those bits (design 0021, §12).
 
+`ta/` freezes the definitions of `weir.ta` (design 0019, D10): for each function
+and convention, `NAME.CONVENTION.weir-ir` (the saved program at canonical
+arguments, without its `writer` line) and `NAME.CONVENTION.golden` (digests of
+its outputs on `tests/fixtures/ta/series.csv`, with and without missing bars).
+`tests/ta_golden_programs.py` holds the programs and writes missing files only;
+`tests/test_ta.py` checks them on both engines. `ta/signatures.golden` freezes every
+function's signature and default arguments, and each program also calls its function
+with its required arguments only. The Rust golden tests don't read this directory.
+A definition found wrong is never regenerated: the corrected one gets a new
+convention name and files of its own, and W0920 warns on the old one.
+
+That full freeze starts with the first release that ships `weir.ta`. Until then the
+goldens pin the definitions on main, so any change to one is deliberate and
+reviewed, and a definition may still be corrected by re-pinning its goldens, with
+the owner's approval (design 0019, §12). After that release, only a diff in a
+`.weir-ir` file alone, with every output digest unchanged (a change in how the
+compiler lowers or numbers nodes), may be re-pinned with the owner's approval. A
+changed output never may.
+
 `v1_` to `v6_` files are the node format of IR 1 to 6 (what
 `signal.ir.to_text()` writes, with the header set to the version); `v7_`,
 `v8_`, `v9_`, `v10_`, `v11_`, `v12_`, `v13_`, `v14_` and `v15_` files were written by `signal.save()` (after a

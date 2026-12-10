@@ -51,8 +51,9 @@ jobs:
           python-version: ${{ matrix.python }}
       - uses: dtolnay/rust-toolchain@stable
       - name: Install Python dependencies
-        # the wheels workflow tests without polars, pyarrow and exchange_calendars (their tests skip)
-        run: python -m pip install numpy pandas polars pyarrow exchange_calendars "pytest>=8" "pytest-xdist>=3.6"
+        # the wheels workflow tests without polars, pyarrow and exchange_calendars (their tests skip);
+        # TA-Lib is weir.ta's second reference (design 0019, D11), with wheels for every runner here
+        run: python -m pip install numpy pandas polars pyarrow exchange_calendars "TA-Lib==0.8.4" "pytest>=8" "pytest-xdist>=3.6"
       - name: Build the Rust engine
         run: python scripts/build_engine.py
       - name: Check the Rust engine is the one under test

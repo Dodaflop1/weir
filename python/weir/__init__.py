@@ -38,6 +38,7 @@ from .ticks import round_to_tick
 from .calendars import Calendar
 from .timeframes import Timeframe, timeframe
 from .units import Bool, Category, Duration, Notional, Price, Ratio, Time, Volume
+from . import ta  # noqa: E402  (a submodule: `from weir import ta`, then `ta.rsi(...)`)
 
 __version__ = "0.6.0"
 
@@ -49,7 +50,7 @@ def engine() -> str:
 
 
 __all__ = [
-    "research", "signal", "Signal", "LiveSignal", "IR", "load_state",
+    "research", "ta", "signal", "Signal", "LiveSignal", "IR", "load_state",
     "SnapshotError", "WrongProgramError", "WrongKindError", "UnsupportedVersionError", "CorruptSnapshotError",
     "TruncatedSnapshotError", "WeirError", "WeirWarning", "explain_error", "engine", "Expr",
     "Price", "Volume", "Notional", "Ratio", "Bool", "Category",
