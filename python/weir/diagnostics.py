@@ -564,6 +564,23 @@ against the default, `open_from="decision"`, which reads a volume known at the
 decision close. Every backtest with it warns, and `live()` refuses it."""
 
 
+EXPLANATIONS["W0920"] = """Compile-time warning: a `weir.ta` definition found wrong.
+
+Every indicator in `weir.ta` follows a named convention (TradingView's by
+default), and its definition is frozen: its compiled program and outputs are
+golden files that CI checks (design 0019, D10). A definition is never edited,
+so a program's output can't change when Weir is upgraded, even through a
+library function.
+
+When a definition is found wrong, it keeps its name and its output, and the
+corrected definition gets a new convention name (for example
+`"tradingview-2"`). Every call that still uses the old one, by default or by
+name, warns W0920 when the signal compiles, naming what differs and the
+corrected convention. The default never moves: to switch, write the new name,
+`ta.rsi(close, 14, convention="tradingview-2")`, and expect the outputs to
+change where the definitions differ. The changelog records each fix."""
+
+
 class WeirWarning(UserWarning):
     """A runtime warning from a backtest, e.g. W0901 (probably survivor-only data)."""
 

@@ -1,0 +1,46 @@
+"""``weir.ta``: TradingView-style indicators written in Weir (design 0019, D8 to D11).
+
+    from weir import ta
+
+    @signal
+    def port(high: Price, low: Price, close: Price) -> {"rsi": Ratio, "atr": Price, "upper": Price}:
+        mid, upper, lower = ta.bb(close, 20, 2.0)        # as Pine's ta.bb
+        return {"rsi": ta.rsi(close, 14), "atr": ta.atr(high, low, close, 14), "upper": upper}
+
+Each function builds ordinary Weir expressions from public operators, so it runs
+on both engines, backtest and live alike, and adds nothing to the IR: a saved
+program holds the expanded formula, not a call.
+
+**Conventions.** An indicator is a formula plus a convention (its seed, its
+warm-up, what it does on a flat start). Every function follows TradingView's
+``ta.*`` by default, as Pine's reference manual defines it, and its docstring
+names the convention, the warm-up, what a NaN input does and the reference it
+is tested against. ``convention=`` picks another one; this release has
+``"tradingview"`` only (TA-Lib's and pandas' follow, D9).
+
+**Frozen definitions.** A definition never changes: each one's compiled program
+and outputs are golden files (``tests/golden/ta/``). A definition found wrong
+keeps its output; every call to it warns **W0920** at compile time and names the
+corrected convention, which a program opts into with ``convention=``.
+
+**Clocks.** Every function takes ``on=`` and passes it to every stateful op it
+builds: ``ta.rsi(day.last(close), 14)`` is a daily RSI (design 0018).
+
+Functions whose high, low and close Pine reads from the chart (``tr``, ``atr``,
+``kc``, ``dmi``) take them as arguments here, in that order.
+"""
+
+from ._core import CONVENTIONS, DEFAULT, SUPERSEDED
+from .averages import ema, rma, sma, wma
+from .bands import Bands, atr, bb, kc, stdev, tr
+from .oscillators import MACD, Stoch, cci, macd, rsi, stoch, stoch_kd
+from .statistics import percentile_nearest_rank
+from .trend import DMI, dmi
+
+# The library's version, printed by `explain()` for programs that use it. It
+# names the set of definitions; a definition, once released, never changes.
+__version__ = "1"
+
+__all__ = ["sma", "ema", "rma", "wma", "tr", "atr", "stdev", "bb", "kc", "rsi", "macd", "stoch", "stoch_kd", "cci",
+           "dmi", "percentile_nearest_rank", "Bands", "MACD", "Stoch", "DMI", "CONVENTIONS", "DEFAULT", "SUPERSEDED",
+           "__version__"]

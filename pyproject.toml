@@ -30,10 +30,12 @@ arrow = ["pyarrow>=14"]
 # Exchange calendars for higher timeframes (design 0018): `timeframe(..., calendar="XNYS")`.
 # Imported only when an exchange code is used.
 calendars = ["exchange_calendars>=4.5"]
+# TA-Lib as a reference for `weir.ta`'s tests (design 0019, D11); the tests skip without it.
+ta-test = ["TA-Lib>=0.6"]
 
 [tool.setuptools]
 package-dir = { "" = "python" }
-packages = ["weir"]
+packages = ["weir", "weir.ta"]
 # The engine library is built and copied into weir/_lib/ by setup.py.
 
 # Wheels: see .github/workflows/wheels.yml. The engine is loaded through ctypes,
@@ -43,7 +45,7 @@ packages = ["weir"]
 [tool.cibuildwheel]
 build = "cp311-*"
 skip = "*-musllinux_*"
-test-requires = ["pandas", "pytest>=8", "pytest-xdist>=3.6"]
+test-requires = ["pandas", "TA-Lib>=0.6", "pytest>=8", "pytest-xdist>=3.6"]
 test-command = "python {project}/scripts/run_installed_tests.py {project}"
 build-verbosity = 1
 
