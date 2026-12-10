@@ -181,6 +181,33 @@ pub(crate) enum Bug {
     SortedWindowSaved,
     /// The regression's row counter is saved as 0.
     RegressionCounterNotSaved,
+    // the capacity broker (design 0021, §6)
+    /// Each fill capped alone (the bar's running total ignored): a reversal's legs each get the whole budget.
+    BudgetNotShared,
+    /// Impact on the fill's own participation `q / W` instead of the bar's `u / W`.
+    ImpactOnOwnFill,
+    /// An entry's cut part kept pending for the next open.
+    EntryRestCarried,
+    /// An exit's unfilled rest cancelled (no rest carried).
+    ExitRestCancelled,
+    /// The entry commission subtracted on the first partial exit.
+    EntryCommissionOnFirstPartial,
+    /// The brackets left active while a rest is pending.
+    BracketWhileExiting,
+    /// The delisting close capped like any exit.
+    DelistingCapped,
+    /// A NaN volume read as no cap.
+    NanVolumeNoCap,
+    /// Fills at the open capped by the fill bar's own volume (the open reference ignored).
+    OpenFillsReadTheBar,
+    /// Every market-on-close forced, the user's own too (the delisting read from the market-on-close argument).
+    DelistingFromMarketOnClose,
+    /// A forced fill with no usable volume gives a NaN impact.
+    NanImpactWithoutVolume,
+    /// Impact rounded to the nearest tick instead of up.
+    ImpactNearestTick,
+    /// An entry sized with the impact it expects included.
+    SizingWithImpact,
 }
 
 #[cfg(test)]

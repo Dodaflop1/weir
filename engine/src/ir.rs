@@ -33,8 +33,11 @@ use crate::stream::run_row;
 /// 12 reserved and refused. IR 14 is IR 13 plus design 0019's rolling ops:
 /// order statistics (`rord`, `trord`), co-moments and regression (`rco`,
 /// `trco`), the mean deviation (`rmdev`) and fixed-weight sums (`rwsum`).
+/// IR 15 is IR 14 plus capacity brokers (design 0021, `broker::CAPACITY_VERSION`):
+/// a `broker` line with design 0022's flag word after the tick pair, bit 0
+/// set, three more params and args, and 22 outputs.
 pub(crate) const MIN_VERSION: u32 = 1;
-pub(crate) const MAX_VERSION: u32 = 14;
+pub(crate) const MAX_VERSION: u32 = 15;
 
 /// The most inputs a program may have (far above what any signal declares).
 pub(crate) const MAX_INPUTS: usize = 1 << 16;
@@ -101,8 +104,8 @@ pub(crate) enum Op {
     Scan(Box<Scan>),
     /// Output j of the multi-output node at index `i - j`; written by that node.
     Slot(usize),
-    /// The order layer's broker (#14): 15 outputs, or 18 with two exit slots
-    /// (design 0016), like a scan.
+    /// The order layer's broker (#14): 15 outputs, 18 with two exit slots
+    /// (design 0016), or 22 with capacity (design 0021), like a scan.
     Broker(Box<Broker>),
     /// A cross-sectional op (design 0004): one value per lane from every
     /// present lane's value at the same row.
@@ -551,6 +554,10 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
                 let scale = if tick == ["0", "0"] { None } else { Some(tick_scale("broker", tick[0], tick[1], ln)?) };
                 let b = Broker::with_ticks(&args, &params, scale).map_err(|e| perr(ln, e))?;
                 Op::Broker(Box::new(b))
+            } else if head == "broker" && np > broker::N_PARAMS + 2 {
+                // design 0022's flag word after the tick pair: its bits fix every other count of the line
+                let tokens = tokens.collect::<Res<Vec<_>>>()?;
+                make_flagged_broker(&args, &tokens, version, ln)?
             } else {
                 let params: Vec<f64> = tokens.map(|p| p?.parse().map_err(|_| perr(ln, "bad param")))
                     .collect::<Res<_>>()?;
@@ -892,6 +899,34 @@ fn tick_scale(op: &str, p: &str, q: &str, ln: usize) -> Res<TickScale> {
     }
     p.ok().zip(q.ok()).and_then(|(p, q)| TickScale::new(p, q))
         .ok_or_else(|| perr(ln, format!("`{op}`: tick components must be at most 2^53")))
+}
+
+/// A broker line with design 0022's flag word (§5.1 there): the 15 params, the
+/// tick pair (`0 0` off a grid), the flag word, then each set bit's params in
+/// bit order. The word is read first and every count (params and args) follows
+/// from its bits, never from the line's length. This engine runs bit 0,
+/// capacity (design 0021, IR 15): 3 more params (max participation, `k`, the
+/// open reference) and 3 more args (the open reference volume, `volume`, the
+/// delisting flag). Any other bit is refused: one this file's IR can't have
+/// says which IR it needs, a reserved one is refused as such.
+fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize) -> Res<Op> {
+    let flags = broker::parse_flag_word(tokens[broker::N_PARAMS + 2], version).map_err(|e| perr(ln, e))?;
+    let want = broker::N_PARAMS + 3 + if flags & broker::FLAG_CAPACITY != 0 { 3 } else { 0 };
+    if tokens.len() != want {
+        return Err(perr(ln, format!("`broker` with flag word {flags} has {want} params, not {}", tokens.len())));
+    }
+    let number = |p: &&str| p.parse::<f64>().map_err(|_| perr(ln, "bad param"));
+    let params = tokens[..broker::N_PARAMS].iter().map(number).collect::<Res<Vec<f64>>>()?;
+    let (p, q) = (tokens[broker::N_PARAMS], tokens[broker::N_PARAMS + 1]);
+    let scale = if (p, q) == ("0", "0") { None } else { Some(tick_scale("broker", p, q, ln)?) };
+    let block = tokens[broker::N_PARAMS + 3..].iter().map(number).collect::<Res<Vec<f64>>>()?;
+    let capacity = match block[..] {
+        [cap, k, open_from] => Some(broker::Capacity::new(cap, k, open_from).map_err(|e| perr(ln, e))?),
+        _ => None,
+    };
+    let b = Broker::with_options(args, &params, scale, capacity).map_err(|e| perr(ln, e))?;
+    b.check_version(version).map_err(|e| perr(ln, e))?;
+    Ok(Op::Broker(Box::new(b)))
 }
 
 fn make_fixed(op: &str, args: &[usize], params: &[&str], ln: usize) -> Res<Op> {
@@ -1367,7 +1402,7 @@ pub(crate) fn args_of(op: &Op) -> Vec<usize> {
         Op::Bin(_, a, b) | Op::Tw(_, a, b) => vec![*a, *b],
         Op::Where(c, a, b) => vec![*c, *a, *b],
         Op::Scan(s) => s.caps.clone(),
-        Op::Broker(b) => b.args.to_vec(),
+        Op::Broker(b) => b.args().to_vec(),
         Op::Cs(c) => c.args.to_vec(),
         Op::Portfolio(p) => p.args.to_vec(),
         Op::Tf(_, x, t) => vec![*x, *t],

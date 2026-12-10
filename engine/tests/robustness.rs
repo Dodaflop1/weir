@@ -164,9 +164,13 @@ fn generated_programs_load_and_run() {
     // the generator the allocation test and the benchmark share must produce
     // valid programs of every kind, and running them must not panic
     let mut rng = Rng::new(4);
+    let mut capacity = 0;
     for i in 0..400 {
         let kind = KINDS[i % KINDS.len()];
         let text = random_program(&mut rng, kind);
+        // design 0021: the shared generator draws capacity brokers (IR 15), which the no-allocation, snapshot
+        // and robustness tests then run
+        capacity += usize::from(text.starts_with("weir-ir 15\n") && text.contains("\nbroker 14 "));
         let program = Program::from_ir(&text).unwrap_or_else(|e| panic!("{kind:?} program {i}: {e}\n{text}"));
         let rows = random_rows(&mut rng, &program, 50, 0.0);
         let n = program.inputs().len();
@@ -177,6 +181,7 @@ fn generated_programs_load_and_run() {
         }
         exercise(text.as_bytes(), "a generated program", &mut rng).unwrap();
     }
+    assert!(capacity >= 60, "only {capacity} capacity programs");
 }
 
 /// Counts that would size an allocation are bounded before anything is allocated: an `inputs` count far

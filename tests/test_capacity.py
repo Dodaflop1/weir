@@ -17,8 +17,9 @@
   schedule, causality, intra-bar causality (§3.6), snapshots split at random
   bars, §3.4's invariants, the P&L identity, the trade walk, and the replay of
   the live intents through a matcher written from §3.1 alone.
-- Routing (``engine="auto"`` picks Python; ``engine="rust"``, ``save()`` and
-  ``to_text()`` refuse), W0405, W0912, W0913 and the ``fill_bar`` warning.
+- Routing (phase 2: IR 15 text, ``save()``, ``engine="auto"`` picks Rust;
+  ``tests/test_capacity_rust.py`` holds Rust's checks), W0405, W0912, W0913
+  and the ``fill_bar`` warning.
 - Planted bugs (§6), each caught by these checks, then reverted.
 """
 
@@ -182,7 +183,9 @@ def panel_data(seed):
 
 
 def tick_of(seed):
-    return [None, None, 1 / 64][seed % 3]
+    """A third of the corpus on a tick grid: 1/64 (exact in binary) and 0.01 (not, so 0002's snap of the impact's
+    ticks matters: LUC-108's review found a no-snap mutation only on 0.01)."""
+    return [None, None, 1 / 64, None, None, 0.01][seed % 6]
 
 
 @functools.lru_cache(maxsize=None)
@@ -1014,17 +1017,23 @@ class Refusals(unittest.TestCase):
         self.s = hand_strategy(units(10))
 
     def test_routing(self):
+        """Phase 2 (LUC-108): IR 15 text and saved form, and ``engine="auto"`` picks Rust when it is built."""
         self.assertTrue(self.s.ir.capacity)
-        with self.assertRaises(RuntimeError):
-            self.s.backtest(hand_frame([bar(10.0), bar(10.0)]), engine="rust")
-        with self.assertRaises(ValueError):
-            self.s.ir.to_text()
-        with self.assertRaises(WeirError) as e:
-            self.s.saved_ir()
-        self.assertIn("W0501", str(e.exception))
-        self.assertIn("design 0021", str(e.exception))
+        self.assertTrue(self.s.ir.to_text().startswith("weir-ir 15\n"))
+        self.assertTrue(self.s.saved_ir().startswith("weir-ir 15\n"))
         quiet(self.s.backtest, hand_frame([bar(10.0), bar(10.0)]), engine="auto")
-        self.assertEqual(self.s._programs.keys(), {"python"})
+        self.assertEqual(set(self.s._programs), {"weir.engine_rust" if weir.engine() == "rust" else "python"})
+        # backtest only (D1): live() refuses it, and so does save(), since a saved file runs live from Rust and C;
+        # its backtests run on Rust from the IR text
+        fb = hand_strategy(units(10), open_from="fill_bar")
+        for save in (fb.saved_ir, lambda: fb.save(os.devnull)):
+            with self.assertRaises(WeirError) as e:
+                save()
+            self.assertIn("W0501", str(e.exception))
+            self.assertIn("fill_bar", str(e.exception))
+        self.assertTrue(fb.ir.to_text().startswith("weir-ir 15\n"))
+        quiet(fb.backtest, hand_frame([bar(10.0), bar(10.0)]), engine="auto")
+        self.assertEqual(set(fb._programs), {"weir.engine_rust" if weir.engine() == "rust" else "python"})
 
     def test_w0405_without_a_volume_input(self):
         def rules(open: Price, high: Price, low: Price, close: Price) -> Orders:
@@ -1079,7 +1088,21 @@ class Compatibility(unittest.TestCase):
             before = json.load(f)
         now = capacity_compat.digests()
         self.assertEqual(set(now), set(before))
+        phase1 = 0
         for name, d in now.items():
+            if before[name].get("phase1"):
+                # design 0021's phase 1 ran these on Python and refused their texts: phase 2 writes IR 15 with the
+                # same fingerprint, and both engines reproduce phase 1's outputs, trades and snapshot
+                phase1 += 1
+                self.assertIsNone(before[name]["text"])
+                self.assertTrue(d["text"] and d["saved"], name)
+                engines = ["python", "rust"] if weir.engine() == "rust" else ["python"]
+                for key in ("fingerprint", *(f"{what}_{e}" for what in ("bars", "trades", "snapshot") for e in engines)):
+                    want = before[name].get(key.replace("_rust", "_python"))
+                    if want is not None:
+                        with self.subTest(name=name, key=key):
+                            self.assertEqual(d.get(key), want, f"{name}: `{key}` differs from phase 1's")
+                continue
             for key, want in before[name].items():
                 if key in d or not key.endswith("_rust"):
                     with self.subTest(name=name, key=key):
@@ -1088,6 +1111,7 @@ class Compatibility(unittest.TestCase):
                             msg += "\n" + quiet(capacity_compat.snapshot_dump, name, key[len("snapshot_"):])
                         self.assertEqual(d.get(key), want, msg)
         self.assertGreater(sum("snapshot_python" in d for d in before.values()), 60)
+        self.assertGreaterEqual(phase1, 12)
 
     def test_bars_have_one_schema(self):
         _, s, df, res = single_corpus()[0]
