@@ -46,5 +46,7 @@ Rows for the chart's other bars, and any extra columns, are ignored, so the char
 history can be longer than 600 bars.
 
 Report every failing column: a difference means the library's definition (or its
-reference-manual transcription) is not what TradingView computes, and must be fixed
-before the definitions are frozen on main.
+reference-manual transcription) is not what TradingView computes. Before the first
+release that ships `weir.ta`, the definition can be corrected by re-pinning its
+goldens, with the owner's approval; after it, only with a new convention name and
+W0920 (design 0019, §12).

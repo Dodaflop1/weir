@@ -14,10 +14,12 @@ No definition uses log, exp or pow, whose last bit depends on the platform's lib
 each program also calls its function with only its required arguments, so a changed
 default fails too.
 
-**Never regenerate these files.** A test that fails on them means a definition
-changed. One exception: a diff in a `.weir-ir` file alone, with every output digest
-unchanged (a change in how the compiler lowers or numbers nodes), may be re-pinned
-with the owner's approval. A changed output never may. A definition found wrong keeps its name; the corrected one is a new
+A test that fails on them means a definition changed. Until the first release that
+ships `weir.ta`, a definition may still be corrected by re-pinning its goldens (delete
+them, then `--write`), with the owner's approval (design 0019, §12). From that
+release on, never regenerate them, with one exception: a diff in a `.weir-ir` file
+alone, with every output digest unchanged (a change in how the compiler lowers or
+numbers nodes), may be re-pinned with the owner's approval. A changed output never may. A definition found wrong keeps its name; the corrected one is a new
 convention (`"tradingview-2"`) with files of its own, and the old one is listed in
 `weir.ta.SUPERSEDED`, which makes its calls warn W0920.
 """

@@ -135,9 +135,15 @@ its outputs on `tests/fixtures/ta/series.csv`, with and without missing bars).
 function's signature and default arguments, and each program also calls its function
 with its required arguments only. The Rust golden tests don't read this directory.
 A definition found wrong is never regenerated: the corrected one gets a new
-convention name and files of its own. One exception: a diff in a `.weir-ir` file
-alone, with every output digest unchanged (a change in how the compiler lowers or
-numbers nodes), may be re-pinned with the owner's approval. A changed output never may.
+convention name and files of its own, and W0920 warns on the old one.
+
+That full freeze starts with the first release that ships `weir.ta`. Until then the
+goldens pin the definitions on main, so any change to one is deliberate and
+reviewed, and a definition may still be corrected by re-pinning its goldens, with
+the owner's approval (design 0019, §12). After that release, only a diff in a
+`.weir-ir` file alone, with every output digest unchanged (a change in how the
+compiler lowers or numbers nodes), may be re-pinned with the owner's approval. A
+changed output never may.
 
 `v1_` to `v6_` files are the node format of IR 1 to 6 (what
 `signal.ir.to_text()` writes, with the header set to the version); `v7_`,
