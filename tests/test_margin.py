@@ -1557,11 +1557,18 @@ class Guarantees(unittest.TestCase):
     def test_sweeps(self):
         from weir import sweep
         sp, s, df, res = single_corpus()[0]
-        sw = quiet(sweep, lambda capital: build(dict(sp, capital=capital)), df, grid={"capital": [10_000.0, 20_000.0]},
-                   engine="python")
+        self.assertEqual(sp, draw(0))  # what the module-level factory builds
+        # process workers started by spawn (Windows' default) on every platform: the factory must pickle
+        sw = quiet(sweep, sweep_make, df, grid={"capital": [10_000.0, 20_000.0]}, engine="python", workers=2,
+                   start_method="spawn")
         with self.subTest("capital 10,000"):
             self.assertTrue(np.allclose(sw.curve(0).to_numpy(), res.equity.to_numpy(), equal_nan=True, rtol=0,
                                         atol=0))
+
+
+def sweep_make(capital):
+    """``test_sweeps``' factory: at module level, so process workers started by spawn can unpickle it."""
+    return build(dict(draw(0), capital=capital))
 
 
 class FundingPerBar(unittest.TestCase):
