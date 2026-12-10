@@ -24,7 +24,7 @@ import numpy as np
 
 from . import clock, engine_py, frames, panel, ticks
 from .diagnostics import Diagnostic, Loc, WeirError
-from .expr import (_TIME_INPUTS, _TRACES, CALENDAR_FIELDS, CO_KINDS, INTERPOLATIONS, RANK_METHODS, ROLLING_0019,
+from .expr import (_TA_USES, _TIME_INPUTS, _TRACES, CALENDAR_FIELDS, CO_KINDS, INTERPOLATIONS, RANK_METHODS, ROLLING_0019,
                    TIMEZONES, Expr, _as_float, _poison, _tick_mismatch, _tick_size_error, report)
 from .units import ANNOTATION_TYPES, Ratio, Type, tick_text
 
@@ -214,6 +214,8 @@ class IR:
     tf_loc: Loc | None = None
     # Source location of the first operator of design 0019, if any
     rolling_loc: Loc | None = None
+    # The `weir.ta` functions the program was built from, "name (convention)" (design 0019, D10)
+    ta: list = field(default_factory=list)
 
     @property
     def output(self) -> int:
@@ -655,6 +657,7 @@ class Signal:
         diags: list[Diagnostic] = []
         _TRACES.append(diags)
         _TIME_INPUTS.append([a for a in args if a.ty.is_time])  # what a time window without `t=` reads
+        _TA_USES.append(set())  # the `weir.ta` functions it calls, for `explain()`
         try:
             out = self._run_fn(args)
         except WeirError as e:  # a fatal error (e.g. `if series:`) still reports earlier ones
@@ -663,6 +666,7 @@ class Signal:
         finally:
             _TRACES.pop()
             _TIME_INPUTS.pop()
+            self._ta_uses = sorted(_TA_USES.pop())
         fnode, start, indent, filename = where
         ret_loc = None
         if fnode is not None:
@@ -744,6 +748,7 @@ class Signal:
         else:
             ir, ty = lower(_as_float(out), len(inputs)), out.ty
         ir.inputs = inputs + [(f"{f}({inputs[src][0]}, {tz})", Ratio) for f, tz, src in ir.derived]
+        ir.ta = self._ta_uses
         return inputs, ty, ir
 
     # --- composition: calling a signal inside another signal inlines it ------
@@ -1147,6 +1152,9 @@ class Signal:
                        f"{'the time window' if k == 1 else f'each of the {k} time windows'}; {work}")
         else:
             out.append(f"live state: {floats} floats ({floats * 8} bytes), {work}")
+        if self.ir.ta:
+            from .ta import __version__ as ta_version
+            out.append(f"weir.ta {ta_version}: {', '.join(self.ir.ta)}")
         return "\n".join(out)
 
     @staticmethod

@@ -1,0 +1,19 @@
+weir-ir 7
+signal stoch
+input 0 high Price
+input 1 low Price
+input 2 close Price
+output 0 stoch_14 Ratio
+inputs 3
+nodes 10
+const 0 1 100.0
+input 0 1 2.0
+input 0 1 1.0
+rmin 1 2 1 14.0
+sub 2 1 3 0
+mul 2 0 4 0
+input 0 1 0.0
+rmax 1 6 1 14.0
+sub 2 7 3 0
+div 2 5 8 0
+output 9
