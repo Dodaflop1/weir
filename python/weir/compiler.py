@@ -237,7 +237,11 @@ class IR:
         timeframe (design 0018) IR 12 (IR 13 if it reads ``fresh``). A program
         with an operator of design 0019 (``rolling_median``, ``rolling_corr``,
         ...) is IR 14, and one with a capacity broker (design 0021) IR 15,
-        each with declaration lines, whatever else it has."""
+        each with declaration lines, whatever else it has. A program with
+        margin or financing (design 0022) has no IR text until that design's
+        phase 2, whatever else it has (capacity included)."""
+        if self.margin:
+            raise ValueError(MARGIN_NOT_YET)
         if self.capacity:
             lines = [f"weir-ir {CAPACITY_IR_VERSION}", *self.declarations()]
         elif self.rolling_0019:
@@ -350,6 +354,13 @@ class IR:
     def capacity(self) -> bool:
         """Whether the program has a capacity broker (design 0021; IR 15)."""
         return any(n.op == "broker" and engine_py.broker_capacity(n.params) for n in self.walk())
+
+    @cached_property
+    def margin(self) -> bool:
+        """Whether the program has a broker with margin or financing (design 0022): only the Python engine runs
+        it until that design's phase 2, which adds the Rust broker and IR 16."""
+        return any(n.op == "broker" and (engine_py.broker_margin(n.params) or engine_py.broker_financing(n.params))
+                   for n in self.walk())
 
     @cached_property
     def two_exits(self) -> bool:
@@ -544,11 +555,24 @@ def _resolve_return(ann):
 # ---------------------------------------------------------------------------
 # Signals
 # ---------------------------------------------------------------------------
+# design 0022, phase 1: a broker with margin or financing runs on the Python engine only, and has no IR text yet
+MARGIN_NOT_YET = ("a strategy with `margin=` or financing (`borrow_pct=`, `cash_pct=`, `funding_pct=`, or the "
+                  "`Orders` fields `initial_margin=`, `maintenance_margin=`, `borrow=`, `funding=`; design 0022) runs "
+                  "on the Python engine only until phase 2 of design 0022, which adds the Rust broker and its IR "
+                  "(IR 16); until then it has no IR text, can't be saved, and runs from Python (engine=\"python\" "
+                  "or \"auto\")")
+
+
 def _engine(engine: str | None, ir: IR | None = None):
     """The engine module for ``engine`` (None: Rust if built, else Python). Every program runs on both
     engines: timeframes since design 0018's phase 3, brokers with two exit slots since design 0016's phase 2,
-    the rolling operators of design 0019 and capacity brokers (design 0021) since their phase 2. ``ir`` is
-    kept for a feature that runs on one engine only (none today)."""
+    the rolling operators of design 0019 and capacity brokers (design 0021) since their phase 2. The one
+    exception: a strategy with margin or financing (design 0022) runs on the Python engine only until that
+    design's phase 2, with or without capacity; ``engine="auto"`` picks Python."""
+    if ir is not None and ir.margin:
+        if engine == "rust":
+            raise RuntimeError(f"the Rust engine doesn't run this strategy yet: {MARGIN_NOT_YET}")
+        return None
     if engine in (None, "auto", "rust"):
         from . import engine_rust
         if engine_rust.available():
@@ -840,7 +864,11 @@ class Signal:
         ...) can't be saved, so its fingerprint is now that of ``ir.to_text()``
         and both engines refuse its phase-1 snapshots (``WrongProgramError``).
         So does a capacity strategy with ``open_from="fill_bar"``, which can't
-        be saved either (design 0021, D1)."""
+        be saved either (design 0021, D1). A program with margin or financing
+        (design 0022) has no IR text until that design's phase 2: the same
+        rule as phase 1 of the others, with or without capacity."""
+        if self.ir.margin:  # design 0022, phase 1: no IR text yet
+            return self._saved_text("unreleased")
         try:
             return self.saved_ir()
         except WeirError:
@@ -1071,6 +1099,10 @@ class Signal:
             f.write(text)
 
     def _check_saveable(self) -> None:
+        if self.ir.margin:
+            raise WeirError([Diagnostic(
+                "W0501", f"`{self.name}` can't be saved yet: it has margin or financing (design 0022)", None,
+                "Python engine only", [MARGIN_NOT_YET, "run it from Python: `backtest` and `live` work as usual"])])
         if any(n.op == "broker" and engine_py.broker_capacity(n.params) and float(n.params[20]) == 1.0
                for n in self.ir.walk()):
             # design 0021, D1: a saved file runs live from Rust and C, where nothing could refuse it
