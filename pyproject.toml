@@ -21,7 +21,9 @@ Issues = "https://github.com/Dodaflop1/weir/issues"
 weir = "weir.__main__:main"
 
 [project.optional-dependencies]
-dev = ["pandas>=2.0"]
+# pytest and pytest-xdist run the suite on every core (`python -m pytest tests -n auto`);
+# `python -m unittest discover -s tests` still runs it on one.
+dev = ["pandas>=2.0", "pytest>=8", "pytest-xdist>=3.6"]
 # Polars / Arrow input (#7): never imported by Weir itself, only recognised when passed in.
 polars = ["polars>=1.0"]
 arrow = ["pyarrow>=14"]
@@ -36,11 +38,12 @@ packages = ["weir"]
 
 # Wheels: see .github/workflows/wheels.yml. The engine is loaded through ctypes,
 # so each platform needs one py3-none wheel, built once with the oldest
-# supported Python and tested on it (newest Python is tested in the workflow).
+# supported Python and tested on it, the whole suite in parallel (newest Python is
+# tested in the workflow).
 [tool.cibuildwheel]
 build = "cp311-*"
 skip = "*-musllinux_*"
-test-requires = ["pandas"]
+test-requires = ["pandas", "pytest", "pytest-xdist"]
 test-command = "python {project}/scripts/run_installed_tests.py {project}"
 build-verbosity = 1
 
