@@ -71,8 +71,8 @@ fn step_op(op: &mut Op, i: usize, vals: &mut [f64], inputs: &[f64], overflow: &m
         }
         Op::Broker(b) => {
             let b: &mut Broker = b;
-            let mut args = [0.0f64; broker::N_ARGS];
-            for (r, &c) in args.iter_mut().zip(&b.args) {
+            let mut args = [NAN; broker::N_ARGS_CAPACITY];
+            for (r, &c) in args.iter_mut().zip(b.args()) {
                 *r = vals[c];
             }
             b.step_with_overflow(&args, overflow, row);

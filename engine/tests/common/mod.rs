@@ -101,10 +101,17 @@ pub enum Kind {
     Rolling,
     /// A panel signal with design 0019's rolling ops: each lane keeps its own windows.
     PanelRolling,
+    /// A strategy whose brokers cap their fills by volume (IR 15, design 0021): three more args (the open
+    /// reference volume, the volume and the delisting flag, from any nodes, so NaN, zero, negative and
+    /// infinite volumes too), the flag word and three more params, 22 outputs.
+    Capacity,
+    /// A panel strategy with a capacity broker per lane and the account totals (IR 15).
+    PanelCapacity,
 }
 
-pub const KINDS: [Kind; 9] = [Kind::Signal, Kind::Strategy, Kind::Panel, Kind::PanelStrategy, Kind::Portfolio,
-                              Kind::Timeframe, Kind::PanelTimeframe, Kind::Rolling, Kind::PanelRolling];
+pub const KINDS: [Kind; 11] = [Kind::Signal, Kind::Strategy, Kind::Panel, Kind::PanelStrategy, Kind::Portfolio,
+                               Kind::Timeframe, Kind::PanelTimeframe, Kind::Rolling, Kind::PanelRolling,
+                               Kind::Capacity, Kind::PanelCapacity];
 
 /// Where `random_rows` starts an IR 12 golden (15 January 2024): inside every golden's calendar.
 const GOLDEN_TF_T0: f64 = 1.7052768e15;
@@ -144,6 +151,8 @@ struct Gen<'a> {
     node_line: Vec<usize>,
     /// Design 0019's rolling ops may be drawn (IR 14).
     rolling: bool,
+    /// Brokers are capacity brokers (IR 15, design 0021).
+    capacity: bool,
 }
 
 impl Gen<'_> {
@@ -311,9 +320,14 @@ impl Gen<'_> {
 
     /// A broker over `args` (11 nodes), with random valid parameters, on a
     /// tick grid now and then; then its 14 slots, or 17 for a broker with two
-    /// exit slots ("reverse" with a market-on-close argument, design 0016).
-    /// Returns its first node and its output count.
+    /// exit slots ("reverse" with a market-on-close argument, design 0016),
+    /// or 21 for a capacity broker (design 0021: three more args from any
+    /// nodes, the tick pair always, the flag word and the cap, `k` and the
+    /// open reference). Returns its first node and its output count.
     fn broker(&mut self, args: &[usize]) -> (usize, usize) {
+        if self.capacity {
+            return self.capacity_broker(args);
+        }
         let ticked = self.rng.below(4) == 0;
         let r = &mut *self.rng;
         let policy = r.below(2);
@@ -347,6 +361,45 @@ impl Gen<'_> {
             self.push(format!("slot 1 {first} 1 {j}.0"));
         }
         (first, n_out)
+    }
+
+    /// A capacity broker (design 0021, IR 15) over `args` and three more nodes.
+    fn capacity_broker(&mut self, args: &[usize]) -> (usize, usize) {
+        let extra = [self.any(), self.any(), self.any()];
+        let ticked = self.rng.below(3) == 0;
+        let r = &mut *self.rng;
+        let policy = r.below(2);
+        let level = if ticked { 4 } else { 3 };
+        let entry_type = if policy == 0 { r.below(level - 1) } else { 0 };
+        let p: [f64; 15] = [
+            policy as f64,
+            r.below(4) as f64,
+            *r.pick(&[1.0, 0.5, 100.0, 0.01, 5_000.0]),
+            *r.pick(&[1.0, 50.0]),
+            10_000.0,
+            if ticked { r.below(2) as f64 } else { *r.pick(&[0.0, 0.01]) },
+            *r.pick(&[0.0, 0.001]),
+            *r.pick(&[0.0, 0.5]),
+            *r.pick(&[0.0, 1.0]),
+            r.below(level) as f64,
+            r.below(level) as f64,
+            r.below(2) as f64,
+            entry_type as f64,
+            r.below(level) as f64,
+            r.below(2) as f64,
+        ];
+        let cap = *r.pick(&["0.01", "0.1", "0.5", "1.0", "inf"]);
+        let k = *r.pick(&["0.0", "0.02", "0.1", "3.0"]);
+        let open_from = *r.pick(&["0.0", "0.0", "1.0"]);
+        let args_s: Vec<String> = args.iter().chain(&extra).map(usize::to_string).collect();
+        let p_s: Vec<String> = p.iter().map(|v| format!("{v:?}")).collect();
+        let tick = if ticked { "1 100" } else { "0 0" };
+        let first = self.push(format!("broker 14 {} 21 {} {tick} 1 {cap} {k} {open_from}", args_s.join(" "),
+                                      p_s.join(" ")));
+        for j in 1..22 {
+            self.push(format!("slot 1 {first} 1 {j}.0"));
+        }
+        (first, 22)
     }
 
     /// A portfolio on `open` (node 0) and `close` (node 3) with random
@@ -553,17 +606,18 @@ impl Gen<'_> {
 }
 
 /// A random valid program of `kind` (IR 7, IR 8 for a panel strategy, IR 9
-/// for a portfolio, IR 10 with a broker that has two exit slots, IR 11 with a portfolio on a tick grid, IR 12 or 13 with timeframes, IR 14 with design 0019's rolling ops). Its inputs are numbered values, then a timestamp `t`; a
+/// for a portfolio, IR 10 with a broker that has two exit slots, IR 11 with a portfolio on a tick grid, IR 12 or 13 with timeframes, IR 14 with design 0019's rolling ops, IR 15 with capacity brokers). Its inputs are numbered values, then a timestamp `t`; a
 /// strategy's and a portfolio's are `open`, `high`, `low`, `close`, then `t`.
 pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
-    let strategy = matches!(kind, Kind::Strategy | Kind::PanelStrategy | Kind::Portfolio);
+    let capacity = matches!(kind, Kind::Capacity | Kind::PanelCapacity);
+    let strategy = matches!(kind, Kind::Strategy | Kind::PanelStrategy | Kind::Portfolio) || capacity;
     let panel = matches!(kind, Kind::Panel | Kind::PanelStrategy | Kind::Portfolio | Kind::PanelTimeframe
-                               | Kind::PanelRolling);
+                               | Kind::PanelRolling | Kind::PanelCapacity);
     let rolling = matches!(kind, Kind::Rolling | Kind::PanelRolling);
     let tf = matches!(kind, Kind::Timeframe | Kind::PanelTimeframe);
     let n_values = if strategy { 4 } else { 1 + rng.below(3) };
     let mut g = Gen { rng, lines: Vec::new(), n: 0, time_node: n_values, panel, two_exits: false, ticked: false, tf,
-                      fresh: false, tables: Vec::new(), n_tables: 0, node_line: Vec::new(), rolling };
+                      fresh: false, tables: Vec::new(), n_tables: 0, node_line: Vec::new(), rolling, capacity };
     for c in 0..=n_values {
         g.push(format!("input 0 1 {c}.0"));
     }
@@ -582,7 +636,7 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
         args.extend((0..5).map(|_| g.any()));
         let (b, n_out) = g.broker(&args);
         let mut outs: Vec<usize> = (b..b + n_out).collect();
-        if kind == Kind::PanelStrategy {
+        if matches!(kind, Kind::PanelStrategy | Kind::PanelCapacity) {
             let (e1, e2) = (g.nan_const(), g.nan_const());
             let sleeves = 1 + g.rng.below(6);
             outs.push(g.push(format!("cs_account 3 {} {e1} {e2} 2 {sleeves}.0 10000.0", b + 3)));
@@ -598,6 +652,7 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
         outs
     };
     let version = match kind {
+        Kind::Capacity | Kind::PanelCapacity => 15,
         Kind::Rolling | Kind::PanelRolling => 14,
         Kind::Timeframe | Kind::PanelTimeframe if g.fresh => 13,
         Kind::Timeframe | Kind::PanelTimeframe => 12,
