@@ -205,6 +205,7 @@ pub(crate) fn eval_node<'a>(op: &mut Op, col: &dyn Fn(usize) -> &'a [f64], mine:
                     }
                 }
                 Op::Tw(k, a, ts) => k.run(col(*a), col(*ts), v),
+                Op::Co(k, y, x, ts) => k.run(col(*y), col(*x), ts.map_or(&[][..], col), v),
                 Op::Tf(k, x, ts) => {
                     for ((o, &x), &t) in v.iter_mut().zip(col(*x)).zip(col(*ts)) {
                         *o = k.step(x, t);

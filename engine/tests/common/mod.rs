@@ -96,10 +96,15 @@ pub enum Kind {
     Timeframe,
     /// A panel signal with higher timeframes: each lane gates on its own rows.
     PanelTimeframe,
+    /// A signal with design 0019's rolling ops (IR 14): order statistics, co-moments and regression,
+    /// mean deviations and weighted sums, on count and time windows.
+    Rolling,
+    /// A panel signal with design 0019's rolling ops: each lane keeps its own windows.
+    PanelRolling,
 }
 
-pub const KINDS: [Kind; 7] = [Kind::Signal, Kind::Strategy, Kind::Panel, Kind::PanelStrategy, Kind::Portfolio,
-                              Kind::Timeframe, Kind::PanelTimeframe];
+pub const KINDS: [Kind; 9] = [Kind::Signal, Kind::Strategy, Kind::Panel, Kind::PanelStrategy, Kind::Portfolio,
+                              Kind::Timeframe, Kind::PanelTimeframe, Kind::Rolling, Kind::PanelRolling];
 
 /// Where `random_rows` starts an IR 12 golden (15 January 2024): inside every golden's calendar.
 const GOLDEN_TF_T0: f64 = 1.7052768e15;
@@ -137,6 +142,8 @@ struct Gen<'a> {
     tables: Vec<String>,
     n_tables: usize,
     node_line: Vec<usize>,
+    /// Design 0019's rolling ops may be drawn (IR 14).
+    rolling: bool,
 }
 
 impl Gen<'_> {
@@ -157,6 +164,9 @@ impl Gen<'_> {
 
     /// One random node (or a multi-output node with its slots); returns the first index.
     fn node(&mut self) -> usize {
+        if self.rolling && self.rng.below(5) < 2 {
+            return self.rolling_node();
+        }
         let r = self.rng.below(if self.tf { 115 } else if self.panel { 100 } else { 90 });
         match r {
             90..=114 if self.tf && (r >= 100 || !self.panel) => self.timeframe(),
@@ -201,6 +211,46 @@ impl Gen<'_> {
                 self.broker(&args).0
             }
             _ => self.cs(),
+        }
+    }
+
+    /// One of design 0019's ops (IR 14), on a count or a time window.
+    fn rolling_node(&mut self) -> usize {
+        let (a, t) = (self.any(), self.time_node);
+        let d = *self.rng.pick(&DURATIONS);
+        match self.rng.below(6) {
+            0 | 1 => {
+                let kind = self.rng.below(3);
+                let q = *self.rng.pick(&["0.0", "0.07", "0.3", "0.5", "1.0"]);
+                let (interp, method) = (self.rng.below(6), self.rng.below(3));
+                let (asc, pct) = (self.rng.below(2), self.rng.below(2));
+                let rest = format!("{q} {interp}.0 {method}.0 {asc}.0 {pct}.0");
+                if self.rng.below(2) == 0 {
+                    let n = self.window();
+                    self.push(format!("rord 1 {a} 7 {kind}.0 {n}.0 {rest}"))
+                } else {
+                    self.push(format!("trord 2 {a} {t} 7 {kind}.0 {d:.1} {rest}"))
+                }
+            }
+            2 | 3 => {
+                let (kind, has_x) = (self.rng.below(7), self.rng.below(2));
+                let x = if has_x == 1 { self.any() } else { self.nan_const() };
+                if self.rng.below(2) == 0 {
+                    let n = 1 + self.window();
+                    self.push(format!("rco 2 {a} {x} 3 {kind}.0 {n}.0 {has_x}.0"))
+                } else {
+                    self.push(format!("trco 3 {a} {x} {t} 3 {kind}.0 {d:.1} {has_x}.0"))
+                }
+            }
+            4 => {
+                let n = self.window();
+                self.push(format!("rmdev 1 {a} 1 {n}.0"))
+            }
+            _ => {
+                let n = self.window();
+                let w: Vec<&str> = (0..n).map(|_| *self.rng.pick(&["0.5", "-1.0", "2.0", "0.25"])).collect();
+                self.push(format!("rwsum 1 {a} {} {n}.0 {}", n + 1, w.join(" ")))
+            }
         }
     }
 
@@ -503,15 +553,17 @@ impl Gen<'_> {
 }
 
 /// A random valid program of `kind` (IR 7, IR 8 for a panel strategy, IR 9
-/// for a portfolio, IR 10 with a broker that has two exit slots, IR 11 with a portfolio on a tick grid). Its inputs are numbered values, then a timestamp `t`; a
+/// for a portfolio, IR 10 with a broker that has two exit slots, IR 11 with a portfolio on a tick grid, IR 12 or 13 with timeframes, IR 14 with design 0019's rolling ops). Its inputs are numbered values, then a timestamp `t`; a
 /// strategy's and a portfolio's are `open`, `high`, `low`, `close`, then `t`.
 pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
     let strategy = matches!(kind, Kind::Strategy | Kind::PanelStrategy | Kind::Portfolio);
-    let panel = matches!(kind, Kind::Panel | Kind::PanelStrategy | Kind::Portfolio | Kind::PanelTimeframe);
+    let panel = matches!(kind, Kind::Panel | Kind::PanelStrategy | Kind::Portfolio | Kind::PanelTimeframe
+                               | Kind::PanelRolling);
+    let rolling = matches!(kind, Kind::Rolling | Kind::PanelRolling);
     let tf = matches!(kind, Kind::Timeframe | Kind::PanelTimeframe);
     let n_values = if strategy { 4 } else { 1 + rng.below(3) };
     let mut g = Gen { rng, lines: Vec::new(), n: 0, time_node: n_values, panel, two_exits: false, ticked: false, tf,
-                      fresh: false, tables: Vec::new(), n_tables: 0, node_line: Vec::new() };
+                      fresh: false, tables: Vec::new(), n_tables: 0, node_line: Vec::new(), rolling };
     for c in 0..=n_values {
         g.push(format!("input 0 1 {c}.0"));
     }
@@ -546,6 +598,7 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
         outs
     };
     let version = match kind {
+        Kind::Rolling | Kind::PanelRolling => 14,
         Kind::Timeframe | Kind::PanelTimeframe if g.fresh => 13,
         Kind::Timeframe | Kind::PanelTimeframe => 12,
         _ if g.ticked => 11,

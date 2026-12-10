@@ -106,9 +106,29 @@ lane's rows, true only on the lane that had the closing row, not restored
 from a snapshot, held for one bucket length) must be caught by it.
 `v13_future` became `v14_future` when IR 13 was added.
 
+`v14_rolling` is design 0019's rolling operators (phase 2): IR 14, whose
+`rord`, `trord`, `rco`, `trco`, `rmdev` and `rwsum` ops are new. One program
+(`tests/rolling_golden_program.py`, which `tests/test_rolling_stats.py` checks
+still describes these files) with every order statistic (a median of an odd
+and an even window, each interpolation, each rank method), covariance,
+correlation and every regression output with and without `x=`, the mean
+deviation and weighted sums, on count and time windows, three of them on a
+one-minute timeframe (`on=`), and a cross-sectional rank of each lane's
+correlation. Its `.golden` is 400 rows of ties, -0.0 and +0.0, NaN in one
+input or both, infinities, a window constant by sliding, exactly linear pairs
+and prices near 1e6 moving by 1e-3; its `.panel-golden` three such lanes, one
+listing late. The planted bugs of `engine/src/rolling_tests.rs` must be caught
+by them. `v14_future` became `v15_future` when IR 14 was added.
+
+`snapshots/rolling_phase1.weir-state` was written by the Python engine of
+design 0019's phase 1 (main before LUC-103, when only Python ran these ops)
+after 230 rows of `v14_rolling`'s data; `rolling_phase1.ticks` holds the rows
+after it with the outputs phase 1 gave. Both engines must restore it and
+continue with those bits (design 0019, §11 amendment 3).
+
 `v1_` to `v6_` files are the node format of IR 1 to 6 (what
 `signal.ir.to_text()` writes, with the header set to the version); `v7_`,
-`v8_`, `v9_`, `v10_`, `v11_`, `v12_` and `v13_` files were written by `signal.save()` (after a
+`v8_`, `v9_`, `v10_`, `v11_`, `v12_`, `v13_` and `v14_` files were written by `signal.save()` (after a
 comment line).
 
 **Never regenerate these files.** They pin what existing programs compute: if
