@@ -1,0 +1,6 @@
+# weir.ta frozen outputs (design 0019, D10). Never regenerate this file.
+function stoch_kd
+convention tradingview
+outputs k d k_3_3 d_3_3
+clean rows 600 first_defined 13 15 15 17 sha256 61ba9dfff4075873e58fdb38463a7030f99e83464e49793fb70427ed7dc95eb6
+gaps rows 600 first_defined 13 15 15 17 sha256 299c2db5c5e669988ca5f6ab3421cfae18ad43c21bc16a7107f0742b4158e5d3

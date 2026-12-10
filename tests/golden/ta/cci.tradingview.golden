@@ -1,0 +1,6 @@
+# weir.ta frozen outputs (design 0019, D10). Never regenerate this file.
+function cci
+convention tradingview
+outputs cci_20
+clean rows 600 first_defined 19 sha256 e8b0867b3347b0ffb10a9ed52983822fec36c82d2686cdef534b362002be014a
+gaps rows 600 first_defined 19 sha256 6b7618822c81ee52ed78ae3a43471adef18349d31e26aed9755e10fb77cc8af8

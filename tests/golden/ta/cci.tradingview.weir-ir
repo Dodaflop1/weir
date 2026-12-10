@@ -1,0 +1,14 @@
+weir-ir 14
+signal cci
+input 0 close Price
+output 0 cci_20 Ratio
+inputs 1
+nodes 7
+input 0 1 0.0
+rmean 1 0 1 20.0
+sub 2 0 1 0
+const 0 1 0.015
+rmdev 1 0 1 20.0
+mul 2 3 4 0
+div 2 2 5 0
+output 6

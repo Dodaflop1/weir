@@ -1,0 +1,6 @@
+# weir.ta frozen outputs (design 0019, D10). Never regenerate this file.
+function stdev
+convention tradingview
+outputs biased_20 unbiased_20 biased_1
+clean rows 600 first_defined 19 19 0 sha256 42e0036e97363717fe9c50458c69382a73cd68cb8ad5d790c86b930a7a8fddbf
+gaps rows 600 first_defined 19 19 0 sha256 00c8b1e3a6d7b8dca15c6bdb09fa793bd8f8a06c4c9785772a9c8728767b7ed1

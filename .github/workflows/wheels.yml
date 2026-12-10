@@ -114,7 +114,7 @@ jobs:
         run: |
           python -m venv "$RUNNER_TEMP/venv"
           if [ -x "$RUNNER_TEMP/venv/Scripts/python" ]; then py="$RUNNER_TEMP/venv/Scripts/python"; else py="$RUNNER_TEMP/venv/bin/python"; fi
-          "$py" -m pip install dist/*.whl pandas "pytest>=8" "pytest-xdist>=3.6"
+          "$py" -m pip install dist/*.whl pandas "TA-Lib>=0.6" "pytest>=8" "pytest-xdist>=3.6"
           "$py" scripts/run_installed_tests.py $TESTS .
 
   newest-python-linux-aarch64:
