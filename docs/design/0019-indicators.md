@@ -355,4 +355,6 @@ Three throwaway scripts, about 300 lines, outside the repository:
 - **The NaN rule:** Weir's (§3.5): a NaN input gives NaN on its bar and the recursive averages carry on. The manual restarts them. A departure; for `ta.ema` and `ta.rma` it gives the same values as the "na values are ignored" rule Pine's documentation describes.
 - **D3:** `ta.percentile_linear_interpolation` and `ta.median` are left out until a reference says which interpolation they use.
 
+The owner approved keeping all three departures (10 December 2026): RSI's 100 is what TradingView's RSI indicator shows, CCI's NaN is the true 0 / 0 where the manual's ±66.67 comes from rounding, and the NaN rule is §3.5's, the same as Pine's documented "na values are ignored" for the recursive averages.
+
 **D10, as built.** The goldens (`tests/golden/ta/`, with `signatures.golden` for the defaults) pin every definition on main, so any change is deliberate and reviewed. Until the first release that ships `weir.ta`, a definition may still be corrected by re-pinning its goldens, with the owner's approval. From that release on, D10 applies in full: the goldens are never regenerated (an IR-only diff with unchanged output digests may be re-pinned with the owner's approval), and a definition found wrong keeps its output, warns W0920 and has a new convention name for the correction.
