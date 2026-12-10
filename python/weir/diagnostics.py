@@ -384,7 +384,13 @@ doesn't compute them yet: a Rust process computing them on its own could
 silently disagree, e.g. with an older tz database (design 0006, D3).
 
 Compute the field before the signal and pass it in as an ordinary input
-(`is_open: Bool`, `hour_of_day: Ratio`), or run the signal from Python."""
+(`is_open: Bool`, `hour_of_day: Ratio`), or run the signal from Python.
+
+A strategy with `Capacity(open_from="fill_bar")` (design 0021, D1) can't be
+saved either: it caps fills at the open by the fill bar's own volume, which
+trades after the open. That lookahead is for backtests that measure it;
+`live()` refuses it, and a saved file would run live from Rust or C, where
+nothing could. Save the strategy with the default `open_from="decision"`."""
 
 EXPLANATIONS["W0503"] = """No longer raised: signals with a timeframe save like any other.
 

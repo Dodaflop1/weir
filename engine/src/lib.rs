@@ -56,6 +56,16 @@
 //! mean deviations and fixed-weight sums, on count and time windows, bit for
 //! bit the same as Python's reference engine.
 //!
+//! **Capacity** (IR 15, design 0021): a strategy with `capacity=` caps each
+//! bar's fills by a share of a reference volume (the decision bar's for fills
+//! at the open, the bar's own for fills inside it or at its close), cancels an
+//! entry's unfilled rest, carries an exit's rest to the next open (exit reason
+//! 6, `rest`) until flat, and charges square-root price impact. Its broker
+//! reads three more inputs (the open reference volume, `volume` and the
+//! delisting flag) and has 22 outputs: the 18 of a two-exit broker, then
+//! `entry_req`, `exit_qty`, `exit2_qty` and `impact`. Its line in the file
+//! carries design 0022's broker flag word with bit 0 set.
+//!
 //! **Restarts** (design 0006, D7): [`Stream::snapshot`] saves a stream's
 //! exact state as bytes and [`Stream::restore`] brings it back, continuing
 //! bit for bit as if it had never stopped, so a live process needn't replay

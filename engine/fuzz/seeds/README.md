@@ -13,3 +13,7 @@ repetition of its block, a date beyond 2^53 at an inner corner).
 rolling op of phase 2, on count and time windows, for the target's
 `Program::from_bytes` path; spliced after `calendar 0 ` it is refused, as
 any text that isn't a table.
+
+`from_ir/capacity_flag_word` is a whole program too (IR 15, design 0021):
+`tests/golden/v15_capacity.weir-ir`, whose broker line has design 0022's flag
+word, for the parser's flag-word and capacity paths.

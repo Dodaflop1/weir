@@ -120,11 +120,35 @@ and prices near 1e6 moving by 1e-3; its `.panel-golden` three such lanes, one
 listing late. The planted bugs of `engine/src/rolling_tests.rs` must be caught
 by them. `v14_future` became `v15_future` when IR 14 was added.
 
+`v15_capacity` and `v15_capacity_panel` are design 0021's capacity broker
+(phase 2): IR 15, whose `broker` line carries design 0022's flag word with bit
+0 set, three more args and params, and 22 outputs. One program and data
+(`tests/capacity_golden_program.py`, which `tests/test_capacity_rust.py`
+checks still describes these files and holds what design 0021 §6 asks of
+them). `v15_capacity` is one instrument on a cent grid: a stop-and-reverse
+strategy with a market-on-close argument, a 10% cap and `k = 0.02`, with
+capped entries, rests over three bars and more, partial reversals (the new
+entry cancelled), a rest finished by a market-on-close, bars with volume 0,
+NaN, negative and `+inf`, and bars without prices. `v15_capacity_panel` is a
+`.panel-golden` of the same rules with sleeves on five instruments, the open
+reference a rolling mean of the volume: two lanes listing late, three
+delisting with positions open (forced closes over the cap, one on a bar with
+volume 0), rests across gaps in a lane's rows. The planted bugs of design
+0021 in `engine/src/broker.rs` must be caught by them or by that file's hand
+cases. `v15_future` became `v16_future` when IR 15 was added.
+
 `snapshots/rolling_phase1.weir-state` was written by the Python engine of
 design 0019's phase 1 (main before LUC-103, when only Python ran these ops)
 after 230 rows of `v14_rolling`'s data; `rolling_phase1.ticks` holds the rows
 after it with the outputs phase 1 gave. Both engines must restore it and
 continue with those bits (design 0019, §11 amendment 3).
+
+`snapshots/capacity_phase1.weir-state` was written the same way by the Python
+engine of design 0021's phase 1 (main before LUC-108, when only Python ran
+capacity programs): `capacity_golden_program.strategy()` after 230 bars of its
+`frame()` (the data of `v15_capacity`), with rests pending in its history;
+`capacity_phase1.bars` holds each later bar's outputs as phase 1 gave them.
+Both engines must restore it and continue with those bits (design 0021, §12).
 
 `ta/` freezes the definitions of `weir.ta` (design 0019, D10): for each function
 and convention, `NAME.CONVENTION.weir-ir` (the saved program at canonical
@@ -147,7 +171,7 @@ changed output never may.
 
 `v1_` to `v6_` files are the node format of IR 1 to 6 (what
 `signal.ir.to_text()` writes, with the header set to the version); `v7_`,
-`v8_`, `v9_`, `v10_`, `v11_`, `v12_`, `v13_` and `v14_` files were written by `signal.save()` (after a
+`v8_`, `v9_`, `v10_`, `v11_`, `v12_`, `v13_`, `v14_` and `v15_` files were written by `signal.save()` (after a
 comment line).
 
 **Never regenerate these files.** They pin what existing programs compute: if
