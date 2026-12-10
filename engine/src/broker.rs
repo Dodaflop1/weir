@@ -700,7 +700,8 @@ impl Broker {
         if self.tick.is_some() && px.is_nan() {
             return false;
         }
-        let left = self.qty + q;
+        // a full close is flat, an infinite position too (`inf + -inf` would be NaN)
+        let left = if q == -self.qty { 0.0 } else { self.qty + q };
         // an exit that leaves part of the position starts a rest (a full close, e.g. a reversal's, does not)
         self.u = u;
         self.due = self.due || (left != 0.0 && !planted(Bug::ExitRestCancelled));

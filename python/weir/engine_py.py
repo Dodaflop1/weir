@@ -2390,7 +2390,7 @@ class Broker:
             px = self._fill_price(px, -side * self.adv)
         if self.tick and _isnan(px):
             return False
-        left = self.qty + q
+        left = 0.0 if q == -self.qty else self.qty + q  # a full close is flat, an infinite position too
         if self.capacity:
             # an exit that leaves part of the position starts a rest (a full close, e.g. a reversal's, does not)
             self.u, self.due = u, self.due or left != 0.0

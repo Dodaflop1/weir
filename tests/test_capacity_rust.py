@@ -355,5 +355,41 @@ class Warnings(unittest.TestCase):
         self.assertTrue(orders.FILL_BAR_CODE)
 
 
+class InfinitePosition(unittest.TestCase):
+    """A notional size at a price that underflows (1e-320) buys an infinite position; its full close leaves the
+    broker flat (``inf + -inf`` must not become a NaN position), with and without ``capacity=``, on both engines.
+    LUC-104 had made the Python broker keep a NaN position there, unlike the broker before it and Rust."""
+
+    def strategies(self):
+        from weir import Ratio, Volume, notional
+
+        def rules(open: weir.Price, high: weir.Price, low: weir.Price, close: weir.Price, volume: Volume,
+                  sig: Ratio) -> weir.Orders:
+            return weir.Orders(entry=sig, exit=close > 0.0)
+
+        plain = Strategy(rules, "inf_plain", size=notional(1_000.0), capital=1e6)
+        capped = Strategy(rules, "inf_capped", size=notional(1_000.0), capital=1e6,
+                          capacity=Capacity(None, impact=0.0))
+        return plain, capped
+
+    def test_a_full_close_is_flat(self):
+        px = np.array([1.0, 1e-320, 1e-320, 1.0, 1.0, 1.0])
+        df = tc.hand_frame([tc.bar(p, v=np.inf, sig=1.0 if i in (0, 2) else 0.0) for i, p in enumerate(px)])
+        engines = ["python", "rust"] if RUST else ["python"]
+        for s in self.strategies():
+            got = {}
+            for engine in engines:
+                b = quiet(s.backtest, df[[n for n, _ in s.inputs]], engine=engine).bars
+                with self.subTest(strategy=s.name, engine=engine):
+                    self.assertEqual(b["position"].iloc[1], np.inf)   # bought at 1e-320
+                    self.assertEqual(b["position"].iloc[2], 0.0)      # closed at the next open: flat, not NaN
+                    self.assertEqual(b["exit_reason"].iloc[2], tc.EXIT)
+                    self.assertEqual(b["position"].iloc[4], 0.0)      # the next trade closes flat too
+                got[engine] = b.to_numpy()
+            if RUST:
+                with self.subTest(strategy=s.name, check="rust == python"):
+                    self.assertTrue(same(got["rust"], got["python"]))
+
+
 if __name__ == "__main__":
     unittest.main()
