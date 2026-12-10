@@ -94,10 +94,20 @@ NEG_NAN, POS_NAN = bytes.fromhex("000000000000f8ff"), bytes.fromhex("00000000000
 
 def _snapshot(s, df, engine) -> str:
     """The live state after the first half of the bars (single instrument only),
-    with every quiet NaN written with a positive sign: x86 makes a negative NaN
-    from an invalid operation (``inf - inf``) where arm64 makes a positive one,
-    so a state holding such a NaN has different bytes on macOS arm64 (the
-    outputs don't: their NaNs are compared as NaN). Weir reads either as NaN."""
+    with every quiet NaN written with a positive sign.
+
+    An invalid operation (``inf - inf``) gives the default NaN, which has the
+    sign bit set on x86 (``0xfff8...``) and clear on arm64 (``0x7ff8...``); both
+    engines use the hardware's double arithmetic, so they agree on a platform
+    but not across them. ``program9`` hits it: a ``cumsum``'s Neumaier
+    compensation adds ``-inf`` to 0, ``(-inf - (-inf)) + 0``, so its state on
+    macOS arm64 differed from the Linux fixture in that one bit, on main too.
+    A NaN that is only propagated keeps its sign everywhere (``program50``'s
+    passed on macOS). Weir never reads a NaN's sign, so making it canonical
+    keeps the byte-for-byte check of every other bit of the state; per-platform
+    digests would need each platform at fixture time, and a restore-and-continue
+    check alone (``test_snapshots`` has it) can't see a state that differs only
+    where later rows don't read it."""
     live = s.live(engine=engine)
     live.warmup(df.iloc[: len(df) // 2])
     return _sha(live.state_bytes().replace(NEG_NAN, POS_NAN).hex())
