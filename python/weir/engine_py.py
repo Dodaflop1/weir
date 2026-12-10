@@ -2087,6 +2087,9 @@ FIRST_BLOCK_PARAM = 18
 YEAR_US_BROKER = 365.25 * 86_400_000_000.0  # design 0015's YEAR, shared by design 0022's accruals
 MIN_INITIAL = 1e-6                          # design 0022, §3.1: the smallest initial rate a series may give
 MAX_MAINTENANCE = 1.0 - 1e-6
+# a long's liquidation level at most this fraction of its average price is no level (§3.2: an unlevered long
+# can't be liquidated): rounding leaves a fully funded long's exact 0 a few ulps above it (LUC-106's review)
+NO_LONG_LEVEL = 1e-9
 
 
 def broker_flags(params) -> int:
@@ -2466,7 +2469,10 @@ class Broker:
     def _liq_level(self, m_l, m_s):
         """§3.2 step 2: the price at which equity meets the maintenance
         requirement, with the position, average and cash now. A long's level
-        ``(u * avg - cash) / (u * (1 - m))`` (none when <= 0), a short's
+        ``(u * avg - cash) / (u * (1 - m))`` (none when at most
+        ``NO_LONG_LEVEL`` times its average price: a fully funded long, whose
+        exact level is 0 or below, can come out a few ulps above 0, which a tick
+        grid would round up to a whole tick), a short's
         ``(cash + s * avg) / (s * (1 + m))``; on a tick grid rounded against the
         trader (up for a long, down for a short). NaN: no level."""
         if self.qty == 0.0:
@@ -2475,7 +2481,7 @@ class Broker:
         if self.qty > 0.0:
             w = self.qty * self.pv
             level = (w * avg - self.cash) / (w * (1.0 - m_l))
-            if not level > 0.0:
+            if not level > NO_LONG_LEVEL * avg:  # before the grid: a rounding residue isn't a level
                 return NAN
         else:
             w = -self.qty * self.pv

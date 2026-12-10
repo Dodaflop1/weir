@@ -357,7 +357,7 @@ def reference(sp, d, t_us, delisted=False, choices=None):
         q = st["qty"]
         mm = rates[sign(q)][1]
         p = (q * pv * st["avg"] - st["cash"]) / (q * pv - mm * abs(q) * pv)
-        if q > 0 and p <= 0:
+        if q > 0 and p <= F(1e-9) * st["avg"]:  # an unlevered long (or one within rounding of it): no level
             return None
         return on_grid(p, tick, q > 0) if tick else p
 
@@ -633,8 +633,6 @@ def compare(sp, bars, rows, label="", upto=None) -> list:
                 out.append(f"{where}: {k} {b[k][j]} != {float(r[k])}")
         if sp["margin"]:
             L = r["liq"]
-            if L is None and abs(b["liq_price"][j]) <= 1e-7:
-                L = F(b["liq_price"][j])  # an unlevered long: no level exactly, a level of ~0 in floats
             if (L is None) != (b["liq_price"][j] != b["liq_price"][j]) or (
                     L is not None and not _close(b["liq_price"][j], L, 100.0)):
                 out.append(f"{where}: liq_price {b['liq_price'][j]} != {L if L is None else float(L)}")
@@ -901,7 +899,7 @@ def replay_failures(sp, s, df, steps) -> list:
                     mm = m["maintenance"] if side > 0 else (m["maintenance_short"] or m["maintenance"])
                     w = abs(pos) * pv
                     level = ((w * avg - cash) / (w * (1 - mm)) if side > 0 else (cash + w * avg) / (w * (1 + mm)))
-                    level = grid_level(level, tick, side > 0) if (side < 0 or level > 0) else math.nan
+                    level = grid_level(level, tick, side > 0) if (side < 0 or level > 1e-9 * avg) else math.nan
             else:
                 level = prev.margin["level"] if m else math.nan
                 stops = [it["price"] for it in prev.intents if it["type"] == "stop"]
@@ -1099,6 +1097,23 @@ class Hand(unittest.TestCase):
         rows[1]["brw_"] = 5.0
         _, _, r = hand(rows, borrow_pct=5.0)
         self.assertEqual(r.bars["entry_price"].iat[2], 105.0)
+
+    def test_a_fully_funded_long_on_a_grid_has_no_level(self):
+        """`Margin(initial=1)` and an entry cut to the largest size: `u * avg - cash` is exactly 0, but rounding can
+        leave it a few ulps above, which a tick grid would turn into a whole tick (0.25: a long liquidated if the
+        price ever touched it). Seeds of LUC-106's review, on a quarter grid, against the reference."""
+        for seed in (1035, 1086, 1092, 1110, 1149, 1158, 1170):
+            sp = dict(draw(seed), tick=0.25, capacity=None)
+            s = build(sp)
+            df = single_data(sp)
+            res = quiet(s.backtest, df, engine="python")
+            with self.subTest(seed=seed):
+                self.assertEqual(reference_failures(sp, s, df, res), [])
+                if seed == 1110:
+                    self.assertEqual((res.bars["position"].iat[4], res.bars["avg_price"].iat[4]),
+                                     (res.bars["position"].iat[4], 102.75))
+                    self.assertGreater(res.bars["position"].iat[4], 0.0)
+                    self.assertTrue(np.isnan(res.bars["liq_price"].iat[4]))
 
     def test_a_reversal_then_a_liquidation(self):
         """A reversing broker without market-on-close has two exit slots once margin is on: the reversal at
@@ -2048,6 +2063,10 @@ class PlantedBugs(unittest.TestCase):
             finally:
                 self.own_is, self.own_ms = own
         self.caught(mock.patch.object(B, "_rates", rates), {"hand", "reference"})
+
+    def test_a_rounding_residue_as_a_long_level(self):
+        """A fully funded long's level of a few ulps above 0 kept, so a tick grid rounds it up to a tick."""
+        self.caught(mock.patch.object(engine_py, "NO_LONG_LEVEL", 0.0), {"hand"})
 
     def test_a_clamp_counted_as_a_tick_overflow(self):
         def rates(self, i, m, out):
