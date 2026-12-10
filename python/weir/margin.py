@@ -1,0 +1,138 @@
+"""Perpetual funding as a per-bar column (design 0022, D10 and §5.1).
+
+    from weir.margin import funding_per_bar
+
+    funding = funding_per_bar(events, bars, bar="1D")   # Σ rate · mark of each bar's settlements
+    res = perp.backtest(bars.assign(funding=funding))     # Orders(funding=funding) in the strategy
+
+A broker with financing charges each bar ``units × funding`` at the close,
+``units`` being the position after the bar's open fills. ``funding`` is the
+funding per unit held: ``fillna(new_sum(rate * mark), 0)``, the sum over the
+settlements that become visible on the bar of their rate times their mark.
+Until design 0023's event inputs are built (IR 17), this helper computes that
+column with 0023's rules, so the two give the same bits:
+
+- a settlement at ``known_at`` is visible on the first row whose end reaches it,
+  ``t + bar >= known_at`` (a settlement exactly on a bar's end belongs to that
+  bar; one a microsecond later to the next; one exactly at ``t`` to the bar
+  before); times are used as published, never rounded;
+- settlements before an instrument's first row are all visible on that row,
+  and those after its last row never are (0023, D7);
+- each bar's products are added in event order (``known_at``, then table
+  order) with Neumaier compensation; a NaN product (a NaN rate or mark) is
+  skipped, and a bar with no product is 0.
+
+Rates are fractions (Binance publishes 0.0001 for 0.01%), positive when longs
+pay. Without a ``mark`` column (Binance's monthly archive has none), each
+settlement's mark is the close of the bar it becomes visible on, the only
+price bar data has at or after it (exact for a settlement on the bar's end).
+
+This module is not ``weir.research``, which the bull-flag shadow run hashes.
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+__all__ = ["funding_per_bar"]
+
+
+def _us(values) -> np.ndarray:
+    """Timestamps as int64 microseconds since the epoch (UTC; naive times are read as UTC)."""
+    import pandas as pd
+
+    idx = pd.DatetimeIndex(pd.to_datetime(values))
+    if idx.tz is not None:
+        idx = idx.tz_convert("UTC").tz_localize(None)
+    return idx.as_unit("us").asi8.astype(np.int64)
+
+
+def neumaier(values) -> float:
+    """The Neumaier-compensated sum of ``values`` in their order, skipping NaN; NaN if none is a number."""
+    s = c = 0.0
+    seen = False
+    for x in values:
+        if x != x:
+            continue
+        seen = True
+        t = s + x
+        if abs(s) >= abs(x):
+            c += (s - t) + x
+        else:
+            c += (x - t) + s
+        s = t
+    return s + c if seen else math.nan
+
+
+def _one(t_us, close, known, products, has_mark, bar_us) -> np.ndarray:
+    """One instrument: ``t_us`` its rows' times (increasing), events (``known``, sorted in event order)."""
+    out = np.zeros(len(t_us))
+    if not len(t_us) or not len(known):
+        return out
+    ends = t_us + bar_us
+    row = np.searchsorted(ends, known, side="left")  # the first row with t + bar >= known_at
+    keep = row < len(t_us)                            # after the last row: never visible
+    by_row: dict[int, list] = {}
+    for j, x, k in zip(row[keep], np.asarray(products, dtype=float)[keep], np.flatnonzero(keep)):
+        by_row.setdefault(int(j), []).append(x if has_mark else x * close[j])
+    for j, xs in by_row.items():
+        total = neumaier(xs)
+        out[j] = 0.0 if total != total else total
+    return out
+
+
+def funding_per_bar(events, bars, *, bar, instrument=None):
+    """The funding per unit held on each bar, ``fillna(new_sum(rate * mark), 0)``.
+
+    ``events``: a frame with ``known_at`` (the settlement time), ``rate`` (a
+    fraction, positive when longs pay), optionally ``mark`` (the settlement's
+    mark price; without it, each settlement's mark is the close of the bar it
+    is charged on) and, for a panel, ``instrument``. ``bars``: one
+    instrument's frame indexed by timestamp, or a long panel indexed by
+    (timestamp, instrument); it needs a ``close`` column when the events have
+    no marks. ``bar``: the bar length (``"1D"``, ``"15min"``, ...), the same as
+    the strategy's ``bar=``. ``instrument``: for one instrument's bars, the
+    name its events carry (otherwise every event is taken).
+
+    Returns a float Series aligned with ``bars.index``, named ``funding``."""
+    import pandas as pd
+
+    from .orders import _duration_us
+
+    bar_us = _duration_us(bar, "bar")
+    ev = events.reset_index(drop=True)
+    for col in ("known_at", "rate"):
+        if col not in ev:
+            raise KeyError(f"the events need a {col!r} column")
+    has_mark = "mark" in ev
+    known_all = _us(ev["known_at"])
+    rate = ev["rate"].to_numpy(dtype=float)
+    mark = ev["mark"].to_numpy(dtype=float) if has_mark else np.ones(len(ev))
+    products = rate * mark if has_mark else rate
+    order = np.lexsort((np.arange(len(ev)), known_all))  # event order: known_at, then table order
+    known_all, products = known_all[order], products[order]
+    names = ev["instrument"].to_numpy(dtype=object)[order] if "instrument" in ev else None
+
+    index = bars.index
+    out = np.zeros(len(bars))
+    if isinstance(index, pd.MultiIndex):
+        if names is None:
+            raise KeyError("a panel's events need an 'instrument' column")
+        t_all = _us(index.get_level_values(0))
+        insts = np.asarray(index.get_level_values(1), dtype=object)
+        close_all = bars["close"].to_numpy(dtype=float) if not has_mark else np.zeros(len(bars))
+        for name in pd.unique(insts):
+            rows = np.flatnonzero(insts == name)
+            rows = rows[np.argsort(t_all[rows], kind="stable")]
+            sel = names == name
+            out[rows] = _one(t_all[rows], close_all[rows], known_all[sel], products[sel], has_mark, bar_us)
+    else:
+        t_us = _us(index)
+        if np.any(np.diff(t_us) <= 0):
+            raise ValueError("one instrument's bars must have increasing timestamps")
+        sel = np.ones(len(known_all), dtype=bool) if instrument is None or names is None else names == instrument
+        close = bars["close"].to_numpy(dtype=float) if not has_mark else np.zeros(len(bars))
+        out = _one(t_us, close, known_all[sel], products[sel], has_mark, bar_us)
+    return pd.Series(out, index=index, name="funding")

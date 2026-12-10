@@ -201,7 +201,8 @@ def closed_trades(entry_px, exit_px, reason, pnl, exit2_px, pnl2, group=None) ->
     has_exit2 = ~np.isnan(exit2_px)
     fill = np.flatnonzero(~(np.isnan(entry_px) & np.isnan(exit_px)) | has_exit2)
     has_entry = ~np.isnan(entry_px[fill])
-    on_close = np.asarray(reason)[fill] == engine_py.CLOSE
+    # a market-on-close or a liquidation in slot 1 comes after the bar's entry (designs 0016 and 0022, §3.2)
+    on_close = engine_py.after_entry_mask(np.asarray(reason, dtype=float)[fill])
     present = np.stack([~np.isnan(exit_px[fill]) & ~(on_close & has_entry), has_entry, has_entry & on_close,
                         has_exit2[fill]], axis=1)
     slot = np.broadcast_to(np.arange(4), present.shape)[present]

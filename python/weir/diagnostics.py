@@ -370,7 +370,14 @@ volume, so the strategy needs an input named `volume` of type `Volume`, in the
 instrument's units (shares, coins or contracts); convert a notional (quote)
 volume in the data first (`quote_volume / close`). `Orders(open_volume=...)`,
 the volume that caps fills at the next open, is a `Volume` series and needs
-`capacity=`.""",
+`capacity=`.
+
+Design 0022's `Orders` fields need their settings on the strategy:
+`initial_margin=` and `maintenance_margin=` (`Ratio` series) need
+`margin=Margin(...)`; `borrow=` (percent a year, NaN = not borrowable) needs
+`borrow_pct=`, the rate a short already open accrues at where the series is
+NaN; `funding=` (a `Price`: the funding per unit held on the bar) needs
+`bar=`, the bar length that assigns settlements to bars.""",
 }
 
 
@@ -555,6 +562,40 @@ usable volume, at a participation of 1: `impact = k * price`).
 `res.capacity["over_cap"]` counts these fills; the warning comes once per
 backtest. A user's own `exit_on_close=` is not forced: it is capped like any
 exit."""
+
+
+EXPLANATIONS["W0914"] = """Runtime warning: entries were cut by initial margin.
+
+With `margin=Margin(initial=..., ...)` (design 0022, D3), an entry needs
+`equity - commission >= initial * |q| * price` at the price before impact,
+with `equity` the account just before it (after a reversal's close). A larger
+entry is cut to the largest quantity that fits; an entry on an equity at or
+below 0 places nothing. A cut that only makes room for the entry's own
+commission (the request fit before it) is not counted, so
+`percent_of_equity(100)` at `initial=1` is silent. `res.counts["capped"]`
+counts the cut entries, `margin_capped` marks their bars, and the warning
+comes once per backtest with the count and the first bar."""
+
+
+EXPLANATIONS["W0916"] = """Runtime warning: margin series values were clamped.
+
+`Orders(initial_margin=..., maintenance_margin=...)` (design 0022, §3.1) must
+keep `initial > 0`, `0 <= maintenance <= initial` and `maintenance < 1` on
+every bar. A value out of range is clamped (initial to at least 1e-6,
+maintenance into `[0, min(initial, 1 - 1e-6)]`) rather than raising on the
+tick path, and counted apart from fixed-point overflows:
+`res.counts["clamped"]`, `margin_clamped` per bar, `live().clamped`. A NaN is
+not a clamp: it falls back to the `Margin` constants. An initial rate clamped
+to 1e-6 allows a million times the equity, so check the series."""
+
+
+EXPLANATIONS["W0951"] = """Runtime warning: `bar=` doesn't match the data's bar spacing.
+
+Funding settlements are assigned to bars by the declared bar length (design
+0022, D10, with design 0023's rule): a settlement at `known_at` is charged on
+the first bar whose `t + bar >= known_at`. A `bar=` that differs from the
+data's most common spacing puts settlements on the wrong bars. Give the
+strategy the length of its bars (`bar="1h"`, `bar="1D"`)."""
 
 
 EXPLANATIONS["W0950"] = """Runtime warning: fills at the open capped by the fill bar's own volume.

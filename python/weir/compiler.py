@@ -229,6 +229,8 @@ class IR:
                              "engine runs it until phase 2 of design 0019 adds the Rust kernels and the IR")
         if self.capacity:
             raise ValueError(CAPACITY_NOT_YET)
+        if self.margin:
+            raise ValueError(MARGIN_NOT_YET)
         if self.timeframes:
             lines = [f"weir-ir {self.timeframes_version}", *self.declarations()]
         elif self.ticked_portfolio:
@@ -338,6 +340,13 @@ class IR:
         """Whether the program has a capacity broker (design 0021): only the Python engine runs it until that
         design's phase 2, which adds the Rust broker and IR 15."""
         return any(n.op == "broker" and engine_py.broker_capacity(n.params) for n in self.walk())
+
+    @cached_property
+    def margin(self) -> bool:
+        """Whether the program has a broker with margin or financing (design 0022): only the Python engine runs
+        it until that design's phase 2, which adds the Rust broker and IR 16."""
+        return any(n.op == "broker" and (engine_py.broker_margin(n.params) or engine_py.broker_financing(n.params))
+                   for n in self.walk())
 
     @cached_property
     def two_exits(self) -> bool:
@@ -538,6 +547,14 @@ CAPACITY_NOT_YET = ("a strategy with `capacity=` (design 0021) runs on the Pytho
                     "can't be saved, and runs from Python (engine=\"python\" or \"auto\")")
 
 
+# design 0022, phase 1: a broker with margin or financing runs on the Python engine only, and has no IR text yet
+MARGIN_NOT_YET = ("a strategy with `margin=` or financing (`borrow_pct=`, `cash_pct=`, `funding_pct=`, or the "
+                  "`Orders` fields `initial_margin=`, `maintenance_margin=`, `borrow=`, `funding=`; design 0022) runs "
+                  "on the Python engine only until phase 2 of design 0022, which adds the Rust broker and its IR "
+                  "(IR 16); until then it has no IR text, can't be saved, and runs from Python (engine=\"python\" "
+                  "or \"auto\")")
+
+
 def _engine(engine: str | None, ir: IR | None = None):
     """The engine module for ``engine`` (None: Rust if built, else Python). Every program runs on both
     engines: timeframes since design 0018's phase 3, brokers with two exit slots since design 0016's phase 2.
@@ -554,6 +571,10 @@ def _engine(engine: str | None, ir: IR | None = None):
     if ir is not None and ir.capacity:  # design 0021, phase 1: as design 0019's operators above
         if engine == "rust":
             raise RuntimeError(f"the Rust engine doesn't run this strategy yet: {CAPACITY_NOT_YET}")
+        return None
+    if ir is not None and ir.margin:  # design 0022, phase 1: as design 0021's capacity above
+        if engine == "rust":
+            raise RuntimeError(f"the Rust engine doesn't run this strategy yet: {MARGIN_NOT_YET}")
         return None
     if engine in (None, "auto", "rust"):
         from . import engine_rust
@@ -839,7 +860,7 @@ class Signal:
         fingerprint is that of the saved form's lines (declarations and node
         lines, which the fingerprint reads) under a placeholder header (which it
         skips)."""
-        if self.ir.rolling_0019 or self.ir.capacity:
+        if self.ir.rolling_0019 or self.ir.capacity or self.ir.margin:
             return self._saved_text("unreleased")
         try:
             return self.saved_ir()
@@ -1069,6 +1090,10 @@ class Signal:
             f.write(text)
 
     def _check_saveable(self) -> None:
+        if self.ir.margin:
+            raise WeirError([Diagnostic(
+                "W0501", f"`{self.name}` can't be saved yet: it has margin or financing (design 0022)", None,
+                "Python engine only", [MARGIN_NOT_YET, "run it from Python: `backtest` and `live` work as usual"])])
         if self.ir.capacity:
             raise WeirError([Diagnostic(
                 "W0501", f"`{self.name}` can't be saved yet: it has `capacity=` (design 0021)", None,
