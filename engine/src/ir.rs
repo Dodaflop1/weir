@@ -36,6 +36,9 @@ use crate::stream::run_row;
 pub(crate) const MIN_VERSION: u32 = 1;
 pub(crate) const MAX_VERSION: u32 = 14;
 
+/// The most inputs a program may have (far above what any signal declares).
+pub(crate) const MAX_INPUTS: usize = 1 << 16;
+
 /// The first version with declaration lines (`input`, `output`, `signal`, `writer`, `derived`).
 pub(crate) const DECLS_VERSION: u32 = 7;
 
@@ -1240,6 +1243,11 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
         _ => return Err(perr(il + 1, "IR has no `inputs` line")),
     }
     let n_inputs = parse_usize(tok.next(), "input count", il + 1)?;
+    // IR 1-6 name no inputs, so their count alone sizes the program's input list: a bound keeps a tiny file
+    // from asking for gigabytes (IR 7 lists each input on its own line as well)
+    if n_inputs > MAX_INPUTS {
+        return Err(perr(il + 1, format!("{n_inputs} inputs is more than the {MAX_INPUTS} a program may have")));
+    }
     let mut next = lines.next();
     // IR 6: `lanes 1` marks a panel program. Name the first `cs_*` op it uses, else `lanes` itself.
     let mut lanes_line = None;

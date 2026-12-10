@@ -178,3 +178,25 @@ fn generated_programs_load_and_run() {
         exercise(text.as_bytes(), "a generated program", &mut rng).unwrap();
     }
 }
+
+/// Counts that would size an allocation are bounded before anything is allocated: an `inputs` count far
+/// beyond any signal (IR 1-6 name no inputs, so nothing else bounds it), and arg, param and output counts
+/// longer than their line. Each is a `Parse` error on its line, never an abort.
+#[test]
+fn huge_counts_are_parse_errors() {
+    for (text, line) in [
+        ("weir-ir 5\ninputs 3000000000\nnodes 1\nconst 0 1 1.0\noutput 0\n", 2),
+        ("weir-ir 6\ninputs 65537\nnodes 1\nconst 0 1 1.0\noutput 0\n", 2),
+        ("weir-ir 5\ninputs 1\nnodes 1\ninput 7199254740981 0 1 0.0\noutput 0\n", 4),
+        ("weir-ir 5\ninputs 1\nnodes 1\ninput 0 7199254740981 0.0\noutput 0\n", 4),
+        ("weir-ir 5\ninputs 1\nnodes 1\ninput 0 1 0.0\noutputs 7199254740981 0\n", 5),
+    ] {
+        match Program::from_ir(text) {
+            Err(LoadError::Parse { line: l, .. }) => assert_eq!(l, line, "{text:?}"),
+            other => panic!("{text:?}: {other:?}"),
+        }
+    }
+    // the bound itself still loads
+    let ok = "weir-ir 5\ninputs 65536\nnodes 1\nconst 0 1 1.0\noutput 0\n";
+    assert_eq!(Program::from_ir(ok).unwrap().inputs().len(), 65536);
+}
