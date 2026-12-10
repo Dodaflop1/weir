@@ -24,6 +24,7 @@ with ``log`` / ``exp`` / ``pow`` record only their texts (as 0016's).
 """
 
 import json
+import math
 import os
 import sys
 import warnings
@@ -89,28 +90,46 @@ def cases():
     return out
 
 
-NEG_NAN, POS_NAN = bytes.fromhex("000000000000f8ff"), bytes.fromhex("000000000000f87f")
+def canonical_state(s, raw: bytes) -> bytes:
+    """``raw`` (a snapshot of ``s``, from either engine) read back by the Python
+    engine and written again with every NaN as the positive quiet NaN, so its
+    checksum covers the canonical content."""
+    from weir import load_state
+    from weir import snapshot as snap
+
+    orig = snap.Writer.f64
+
+    def f64(self, v):
+        return orig(self, math.nan if v != v else v)
+
+    snap.Writer.f64 = f64
+    try:
+        return load_state(s, raw, engine="python").state_bytes()
+    finally:
+        snap.Writer.f64 = orig
 
 
 def _snapshot(s, df, engine) -> str:
     """The live state after the first half of the bars (single instrument only),
-    with every quiet NaN written with a positive sign.
+    with every NaN made the positive quiet NaN (``canonical_state``).
 
     An invalid operation (``inf - inf``) gives the default NaN, which has the
     sign bit set on x86 (``0xfff8...``) and clear on arm64 (``0x7ff8...``); both
     engines use the hardware's double arithmetic, so they agree on a platform
     but not across them. ``program9`` hits it: a ``cumsum``'s Neumaier
-    compensation adds ``-inf`` to 0, ``(-inf - (-inf)) + 0``, so its state on
-    macOS arm64 differed from the Linux fixture in that one bit, on main too.
-    A NaN that is only propagated keeps its sign everywhere (``program50``'s
-    passed on macOS). Weir never reads a NaN's sign, so making it canonical
-    keeps the byte-for-byte check of every other bit of the state; per-platform
-    digests would need each platform at fixture time, and a restore-and-continue
-    check alone (``test_snapshots`` has it) can't see a state that differs only
-    where later rows don't read it."""
+    compensation adds ``-inf`` to 0, ``(-inf - (-inf)) + 0``. CI's arm64 jobs
+    printed their snapshot of it (``snapshot_dump``): that field's sign bit and
+    the snapshot's checksum, which covers it, are the only bytes that differ
+    from x86; every other field is the same bits. A NaN that is only propagated
+    keeps its sign everywhere (``program50``'s passed on arm64). Weir never
+    reads a NaN's sign, so the digest makes it canonical at the field level,
+    before the checksum, and keeps the byte-for-byte check of every other bit
+    of the state; per-platform digests would need each platform at fixture
+    time, and a restore-and-continue check alone (``test_snapshots`` has it)
+    can't see a state that differs only where later rows don't read it."""
     live = s.live(engine=engine)
     live.warmup(df.iloc[: len(df) // 2])
-    return _sha(live.state_bytes().replace(NEG_NAN, POS_NAN).hex())
+    return _sha(canonical_state(s, live.state_bytes()).hex())
 
 
 def snapshot_dump(name, engine) -> str:
