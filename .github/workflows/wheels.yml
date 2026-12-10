@@ -28,70 +28,124 @@ permissions:
   contents: read
 
 jobs:
-  wheels:
-    name: wheel / ${{ matrix.name }}
+  # One job per platform, not a matrix, so each "test / ... / Python 3.14" job
+  # waits only for its own platform's wheel (a matrix job can only wait for the
+  # whole matrix). The steps are shared through YAML anchors; job names are the
+  # check names branch protection uses, so they must not change.
+  #
+  # Every platform gets one full run of the suite on every PR, in parallel on
+  # all the runner's cores (scripts/run_installed_tests.py, pytest-xdist):
+  # - the wheel job runs it inside cibuildwheel, with Python 3.11, always;
+  # - the Python 3.14 job runs it on main and tags, but on pull requests only a
+  #   smoke test (install the wheel, one backtest on each engine), since the
+  #   wheel job has already run the suite on that platform.
+  wheel-linux-x86_64:
+    name: wheel / linux-x86_64
     # Draft PRs skip the wheels (three of their jobs need macOS runners); the
     # full set runs when the PR is marked ready, and on main and tags.
     if: ${{ !github.event.pull_request.draft }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: linux-x86_64, os: ubuntu-latest, arch: x86_64 }
-          - { name: linux-aarch64, os: ubuntu-24.04-arm, arch: aarch64 }
-          - { name: macos-arm64, os: macos-latest, arch: arm64 }
-          # Cross-compiled on the arm64 runner; cibuildwheel tests it under Rosetta.
-          - { name: macos-x86_64, os: macos-latest, arch: x86_64 }
-          - { name: windows-x86_64, os: windows-latest, arch: AMD64 }
-    steps:
+    runs-on: ubuntu-latest
+    env: { WHEEL: linux-x86_64, CIBW_ARCHS: x86_64 }
+    steps: &wheel-steps
       - uses: actions/checkout@v7
       # Builds with Python 3.11, repairs the wheel (auditwheel / delocate), then
       # installs it in a fresh venv and runs scripts/run_installed_tests.py against it.
-      # Configuration: [tool.cibuildwheel] in pyproject.toml.
+      # Configuration: [tool.cibuildwheel] in pyproject.toml; CIBW_ARCHS from the job's env.
       - uses: pypa/cibuildwheel@v4.3.5
-        env:
-          CIBW_ARCHS: ${{ matrix.arch }}
         with:
           output-dir: wheelhouse
       - uses: actions/upload-artifact@v7
         with:
-          name: wheel-${{ matrix.name }}
+          name: wheel-${{ env.WHEEL }}
           path: wheelhouse/*.whl
           if-no-files-found: error
 
-  # The wheels are py3-none, so the same file must also work on the newest Python.
-  newest-python:
-    name: test / ${{ matrix.name }} / Python 3.14
-    # Draft PRs skip the wheels (three of their jobs need macOS runners); the
-    # full set runs when the PR is marked ready, and on main and tags.
+  wheel-linux-aarch64:
+    name: wheel / linux-aarch64
     if: ${{ !github.event.pull_request.draft }}
-    needs: wheels
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: linux-x86_64, os: ubuntu-latest }
-          - { name: linux-aarch64, os: ubuntu-24.04-arm }
-          - { name: macos-arm64, os: macos-latest }
-          - { name: windows-x86_64, os: windows-latest }
-    steps:
+    runs-on: ubuntu-24.04-arm
+    env: { WHEEL: linux-aarch64, CIBW_ARCHS: aarch64 }
+    steps: *wheel-steps
+
+  wheel-macos-arm64:
+    name: wheel / macos-arm64
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: macos-latest
+    env: { WHEEL: macos-arm64, CIBW_ARCHS: arm64 }
+    steps: *wheel-steps
+
+  # Cross-compiled on the arm64 runner; cibuildwheel tests it under Rosetta.
+  # It has no Python 3.14 job, so this is its full run, on pull requests too.
+  wheel-macos-x86_64:
+    name: wheel / macos-x86_64
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: macos-latest
+    env: { WHEEL: macos-x86_64, CIBW_ARCHS: x86_64 }
+    steps: *wheel-steps
+
+  wheel-windows-x86_64:
+    name: wheel / windows-x86_64
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: windows-latest
+    env: { WHEEL: windows-x86_64, CIBW_ARCHS: AMD64 }
+    steps: *wheel-steps
+
+  # The wheels are py3-none, so the same file must also work on the newest Python.
+  newest-python-linux-x86_64:
+    name: test / linux-x86_64 / Python 3.14
+    if: ${{ !github.event.pull_request.draft }}
+    needs: wheel-linux-x86_64
+    runs-on: ubuntu-latest
+    env:
+      WHEEL: linux-x86_64
+      # Pull requests: a smoke test (the wheel job ran the suite); main and tags: the suite.
+      TESTS: ${{ github.event_name == 'pull_request' && '--smoke' || '' }}
+    steps: &newest-python-steps
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
       - uses: actions/download-artifact@v8
         with:
-          name: wheel-${{ matrix.name }}
+          name: wheel-${{ env.WHEEL }}
           path: dist
       - name: Install the wheel in a clean venv and run the tests against it
         shell: bash
         run: |
           python -m venv "$RUNNER_TEMP/venv"
           if [ -x "$RUNNER_TEMP/venv/Scripts/python" ]; then py="$RUNNER_TEMP/venv/Scripts/python"; else py="$RUNNER_TEMP/venv/bin/python"; fi
-          "$py" -m pip install dist/*.whl pandas
-          "$py" scripts/run_installed_tests.py .
+          "$py" -m pip install dist/*.whl pandas "pytest>=8" "pytest-xdist>=3.6"
+          "$py" scripts/run_installed_tests.py $TESTS .
+
+  newest-python-linux-aarch64:
+    name: test / linux-aarch64 / Python 3.14
+    if: ${{ !github.event.pull_request.draft }}
+    needs: wheel-linux-aarch64
+    runs-on: ubuntu-24.04-arm
+    env:
+      WHEEL: linux-aarch64
+      TESTS: ${{ github.event_name == 'pull_request' && '--smoke' || '' }}
+    steps: *newest-python-steps
+
+  newest-python-macos-arm64:
+    name: test / macos-arm64 / Python 3.14
+    if: ${{ !github.event.pull_request.draft }}
+    needs: wheel-macos-arm64
+    runs-on: macos-latest
+    env:
+      WHEEL: macos-arm64
+      TESTS: ${{ github.event_name == 'pull_request' && '--smoke' || '' }}
+    steps: *newest-python-steps
+
+  newest-python-windows-x86_64:
+    name: test / windows-x86_64 / Python 3.14
+    if: ${{ !github.event.pull_request.draft }}
+    needs: wheel-windows-x86_64
+    runs-on: windows-latest
+    env:
+      WHEEL: windows-x86_64
+      TESTS: ${{ github.event_name == 'pull_request' && '--smoke' || '' }}
+    steps: *newest-python-steps
 
   sdist:
     name: sdist (builds the engine from source)
@@ -114,7 +168,7 @@ jobs:
       - name: Install from the sdist in a clean venv and run the tests against it
         run: |
           python -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install dist/*.tar.gz pandas
+          "$RUNNER_TEMP/venv/bin/pip" install dist/*.tar.gz pandas "pytest>=8" "pytest-xdist>=3.6"
           "$RUNNER_TEMP/venv/bin/python" scripts/run_installed_tests.py .
       - uses: actions/upload-artifact@v7
         with:
@@ -124,7 +178,9 @@ jobs:
 
   publish:
     name: publish to PyPI
-    needs: [wheels, newest-python, sdist]
+    needs: [wheel-linux-x86_64, wheel-linux-aarch64, wheel-macos-arm64, wheel-macos-x86_64, wheel-windows-x86_64,
+            newest-python-linux-x86_64, newest-python-linux-aarch64, newest-python-macos-arm64,
+            newest-python-windows-x86_64, sdist]
     # Gated: runs only for a v* tag AND once the owner has set the repository
     # variable PYPI_PUBLISH=true (after setting up trusted publishing on PyPI).
     if: startsWith(github.ref, 'refs/tags/v') && vars.PYPI_PUBLISH == 'true'

@@ -13,7 +13,9 @@ and ticked, IR 4/5 text and IR 7 saved), of ``tests/test_cross_section.py``
 (panels, IR 6 text) and phase 1's timeframe programs of
 ``tests/test_timeframes.py`` ("24/7" UTC, IR 12), each on its own data.
 ``tests/fixtures/rolling_compat.json`` holds the result on main before LUC-103
-(generated once, never regenerated):
+(the output digests were recorded again on the same commit once their NaNs
+were made canonical, see ``_sha``; only ``plain1``, ``plain38`` and ``plain58``,
+whose outputs hold an ``inf - inf`` NaN, changed):
 
     git checkout fbc3fd9   # main before LUC-103
     python scripts/build_engine.py && python tests/rolling_compat.py > tests/fixtures/rolling_compat.json
@@ -39,9 +41,14 @@ N_PROGRAMS = 60
 
 
 def _sha(x) -> str:
+    """A text's digest, or an array's with every NaN made the positive quiet NaN first: an invalid
+    operation (``inf - inf``) gives the default NaN, whose sign bit is set on x86 and clear on arm64, and
+    Weir never reads a NaN's sign (see ``tests/capacity_compat.py``)."""
     if isinstance(x, str):
         return hashlib.sha256(x.encode()).hexdigest()
-    return hashlib.sha256(np.ascontiguousarray(np.asarray(x, dtype=np.float64)).tobytes()).hexdigest()
+    a = np.asarray(x, dtype=np.float64)
+    a = np.where(np.isnan(a), np.nan, a)
+    return hashlib.sha256(np.ascontiguousarray(a).tobytes()).hexdigest()
 
 
 def _mat(res) -> np.ndarray:

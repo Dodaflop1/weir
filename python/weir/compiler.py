@@ -227,6 +227,8 @@ class IR:
         timeframe (design 0018) IR 12 (IR 13 if it reads ``fresh``). A program
         with an operator of design 0019 (``rolling_median``, ``rolling_corr``,
         ...) is IR 14, with declaration lines, whatever else it has."""
+        if self.capacity:
+            raise ValueError(CAPACITY_NOT_YET)
         if self.rolling_0019:
             lines = [f"weir-ir {ROLLING_IR_VERSION}", *self.declarations()]
         elif self.timeframes:
@@ -332,6 +334,12 @@ class IR:
         """Whether the program uses an operator of design 0019 (rolling order statistics, co-moments and
         regression, `rolling_meandev`, `rolling_weighted`; IR 14)."""
         return any(n.op in ROLLING_0019 for n in self.walk())
+
+    @cached_property
+    def capacity(self) -> bool:
+        """Whether the program has a capacity broker (design 0021): only the Python engine runs it until that
+        design's phase 2, which adds the Rust broker and IR 15."""
+        return any(n.op == "broker" and engine_py.broker_capacity(n.params) for n in self.walk())
 
     @cached_property
     def two_exits(self) -> bool:
@@ -526,10 +534,21 @@ def _resolve_return(ann):
 # ---------------------------------------------------------------------------
 # Signals
 # ---------------------------------------------------------------------------
+# design 0021, phase 1: a capacity broker runs on the Python engine only, and has no IR text yet
+CAPACITY_NOT_YET = ("a strategy with `capacity=` (design 0021) runs on the Python engine only until phase 2 of "
+                    "design 0021, which adds the Rust broker and its IR (IR 15); until then it has no IR text, "
+                    "can't be saved, and runs from Python (engine=\"python\" or \"auto\")")
+
+
 def _engine(engine: str | None, ir: IR | None = None):
     """The engine module for ``engine`` (None: Rust if built, else Python). Every program runs on both
     engines: timeframes since design 0018's phase 3, brokers with two exit slots since design 0016's phase 2,
-    the rolling operators of design 0019 since its phase 2. ``ir`` is no longer read."""
+    the rolling operators of design 0019 since its phase 2. The one exception: a strategy with `capacity=`
+    (design 0021) runs on the Python engine only until that design's phase 2; ``engine="auto"`` picks Python."""
+    if ir is not None and ir.capacity:
+        if engine == "rust":
+            raise RuntimeError(f"the Rust engine doesn't run this strategy yet: {CAPACITY_NOT_YET}")
+        return None
     if engine in (None, "auto", "rust"):
         from . import engine_rust
         if engine_rust.available():
@@ -813,6 +832,8 @@ class Signal:
         phase 1 its snapshots' fingerprint was that of the same saved lines
         under a placeholder header, which the fingerprint skips, so those
         snapshots restore in both engines."""
+        if self.ir.capacity:  # design 0021, phase 1: no IR text yet, as design 0019's ops had in their phase 1
+            return self._saved_text("unreleased")
         try:
             return self.saved_ir()
         except WeirError:
@@ -1041,6 +1062,10 @@ class Signal:
             f.write(text)
 
     def _check_saveable(self) -> None:
+        if self.ir.capacity:
+            raise WeirError([Diagnostic(
+                "W0501", f"`{self.name}` can't be saved yet: it has `capacity=` (design 0021)", None,
+                "Python engine only", [CAPACITY_NOT_YET, "run it from Python: `backtest` and `live` work as usual"])])
         diags, seen = [], set()
         for (fld, tz, src), loc in zip(self.ir.derived, self.ir.derived_locs or [None] * len(self.ir.derived)):
             # `session_open` / `session_close` read two fields (time of day and local date): name them once

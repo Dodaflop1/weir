@@ -365,6 +365,25 @@ def _pmap(layout: Layout, index, freq):
 # only where the broker has one (design 0016)
 _PANEL_STRATEGY_COLUMNS = ("account_equity", "entry_price", "exit_price", "exit_reason", "trade_pnl")
 _EXIT2_COLUMNS = ("exit2_price", "exit2_pnl")
+# a capacity broker's trades close only when flat (design 0021, §3.3): the walk reads these too
+_CAPACITY_TRADE_COLUMNS = ("entry_qty", "exit2_reason", "exit_qty", "exit2_qty")
+
+
+def capacity_closed_trades(col, group=None) -> tuple:
+    """``closed_trades`` for a capacity broker (design 0021, §3.3): the same
+    walk as ``Result.trades`` (``orders.walk_trades``), whose trades close
+    only when flat. ``col(name)`` gives a column."""
+    from .orders import _summary, walk_trades
+
+    cols = [np.asarray(col(n), dtype=float) for n in ("entry_price", "exit_price", "entry_qty", "exit_reason",
+                                                      "trade_pnl", "exit2_price", "exit2_reason", "exit2_pnl",
+                                                      "exit_qty", "exit2_qty")]
+    closed, _ = walk_trades(*cols, group=group)
+    rows = [_summary(tr, cols[2]) for tr in closed]
+    e = np.array([r["entry_bar"] for r in rows], dtype=np.int64)
+    x = np.array([r["exit_bar"] for r in rows], dtype=np.int64)
+    p = np.array([r["pnl"] for r in rows], dtype=float)
+    return e, x, p
 
 
 def _outputs(prog, layout: Layout):
@@ -381,6 +400,8 @@ def _outputs(prog, layout: Layout):
         names = _PORTFOLIO_COLUMNS
     elif isinstance(prog, Strategy):
         names = _PANEL_STRATEGY_COLUMNS + tuple(n for n in _EXIT2_COLUMNS if n in pos)
+        if getattr(prog, "capacity", None) is not None:  # design 0021: partial exits (§3.3)
+            names += _CAPACITY_TRADE_COLUMNS
     else:
         return None
     if not all(n in pos for n in names):  # e.g. a strategy without sleeves: the reduction says why it can't run
@@ -465,8 +486,11 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
 
         index = _single_index(layout, T)
         equity = pd.Series(out[pos["equity"]], index=index, name="equity")
-        _, x, pnl = closed_trades(col("entry_price"), col("exit_price"), col("exit_reason"), col("trade_pnl"),
-                                  col("exit2_price"), col("exit2_pnl"))
+        if prog.capacity is not None:
+            _, x, pnl = capacity_closed_trades(col)
+        else:
+            _, x, pnl = closed_trades(col("entry_price"), col("exit_price"), col("exit_reason"), col("trade_pnl"),
+                                      col("exit2_price"), col("exit2_pnl"))
         capital = prog.sleeve
         rows = x
     else:
@@ -491,8 +515,11 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
             j = pos.get(name)
             return out[j][at] if j is not None else np.full(len(at), EXIT2_EMPTY[name])
 
-        e, x, pnl = closed_trades(col("entry_price"), col("exit_price"), col("exit_reason"), col("trade_pnl"),
-                                  col("exit2_price"), col("exit2_pnl"), group=lane_lm)
+        if prog.capacity is not None:
+            e, x, pnl = capacity_closed_trades(col, group=lane_lm)
+        else:
+            e, x, pnl = closed_trades(col("entry_price"), col("exit_price"), col("exit_reason"), col("trade_pnl"),
+                                      col("exit2_price"), col("exit2_pnl"), group=lane_lm)
         order = np.lexsort((e, lane_lm[e], t_lm[e]))  # PanelResult.trades: by entry time, then lane
         pnl, x = pnl[order], x[order]
         capital = prog.capital
@@ -1049,6 +1076,8 @@ def _cost_spec(prog) -> dict:
         node = next(n for n in prog.ir.nodes if n.op == "broker")
         p = node.params
         pv, adv, rate, unit, order, tick = p[3], p[5], p[6], p[7], p[8], p[15:17]
+        if len(tick) == 2 and not tick[1]:  # a capacity broker writes 0 0 off a tick grid (design 0021)
+            tick = ()
     scale = (tick[0] / tick[1]) if tick else None
     return {"pv": float(pv), "adv": float(adv) * scale if scale else float(adv), "rate": float(rate),
             "unit": float(unit), "order": float(order), "tick": scale,
