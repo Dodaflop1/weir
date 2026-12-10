@@ -518,7 +518,7 @@ impl Broker {
         };
         // a forced fill on a volume so small that u / W overflows: D3's floor, as with no volume
         let part = if part.is_finite() { part } else { 1.0 };
-        let part = if planted(Bug::NanImpactWithoutVolume) && !(w > 0.0) { NAN } else { part };
+        let part = if planted(Bug::NanImpactWithoutVolume) && (w.is_nan() || w <= 0.0) { NAN } else { part };
         let impact = self.price(raw) * (cap.k * part.sqrt());
         match &self.tick {
             Some(tick) if planted(Bug::ImpactNearestTick) => tick.price_to_ticks(impact, overflow, row),
