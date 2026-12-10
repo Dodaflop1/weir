@@ -490,15 +490,12 @@ class Strategy(Signal):
         if k == len(BROKER_OUTPUTS):
             return out
         at = {n: j for j, n in enumerate(names)}
-        rows = []
-        for n in BROKER_OUTPUTS:
-            if n in at:
-                rows.append(out[at[n]])
-            else:
-                row = np.empty(out.shape[1:])
-                row[...] = COLUMN_EMPTY[n]
-                rows.append(row)
-        return np.concatenate([np.stack(rows), out[k:]]) if out.shape[0] > k else np.stack(rows)
+        full = len(BROKER_OUTPUTS)
+        padded = np.empty((full + out.shape[0] - k,) + out.shape[1:])  # one copy of the outputs, as before
+        for i, n in enumerate(BROKER_OUTPUTS):
+            padded[i] = out[at[n]] if n in at else COLUMN_EMPTY[n]
+        padded[full:] = out[k:]
+        return padded
 
     def _pad_values(self, v: dict) -> dict:
         """One bar's outputs by name -> ``bar_columns`` order."""
