@@ -2692,6 +2692,7 @@ class Broker:
 
         # 1. the open, then intrabar
         brackets = False
+        start = o  # design 0022: where the path after the fills starts (a limit filled inside the bar: there)
         if self.pend != 0.0 and _isnan(self.pend_limit):
             side = self.pend
             closed = self.qty == 0.0 or self._close(o, REVERSE, out, *self._w(w_open))
@@ -2714,6 +2715,8 @@ class Broker:
                 self._open(side, raw, out, *self._w(w))
                 if raw == o:  # filled at the open; a limit filled inside the bar holds nothing across it (D10)
                     u_open = self.qty
+                else:
+                    start = raw  # its position exists from the limit on: the level's path starts there
         elif self.pend_exit and self.qty != 0.0:
             self._close(o, REST if resting else EXIT, out, *self._w(w_open))
             u_open = self.qty
@@ -2738,11 +2741,13 @@ class Broker:
             # design 0022 (D4): the level is active on every bar, including the one the position filled on
             side = 1.0 if self.qty > 0.0 else -1.0
             liq, _ = self._with_level(side, NAN)
-            fill, _ = tv_exit_fill(side, o, h, l, liq, NAN, bool(self.tick))
+            # from the open, or from a limit's fill inside the bar: a level already passed there fills at that price
+            fill, _ = tv_exit_fill(side, start, h, l, liq, NAN, bool(self.tick))
             if fill is not None:
-                if fill == o:
+                at_open = start == o and fill == o
+                if at_open:
                     u_open = 0.0
-                self._liquidate(fill, out, w_open if fill == o else w_bar)
+                self._liquidate(fill, out, w_open if at_open else w_bar)
         self.pend_exit = False
 
         # 2. the close
@@ -2800,6 +2805,12 @@ class Broker:
                     self.pend, self.pend_limit, self.pend_stop, self.pend_target = side, lim, stop_in, target_in
             elif held == 0.0 or (self.policy == 1.0 and held != side):
                 self.pend, self.pend_stop, self.pend_target = side, stop_in, target_in
+        if (self.financing and self.pend < 0.0 and not _isnan(self.pend_limit)
+                and _isnan(args[self.blocks[FLAG_FINANCING][1] + 1])):
+            # a short limit resting from an earlier bar can't fill while the instrument isn't borrowable (D9): the
+            # rate read at this close is the one its next fill would rely on, so it is cancelled here, and counted
+            self.pend, self.pend_limit = 0.0, NAN
+            out[self.o_funding + 3] = 1.0
         market_entry = self.pend != 0.0 and _isnan(self.pend_limit)
         if not market_entry and self.qty != 0.0 and not _isnan(exit_) and exit_ != 0.0:
             self.pend_exit = True

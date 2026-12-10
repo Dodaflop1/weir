@@ -25,7 +25,9 @@ column with 0023's rules, so the two give the same bits:
 Rates are fractions (Binance publishes 0.0001 for 0.01%), positive when longs
 pay. Without a ``mark`` column (Binance's monthly archive has none), each
 settlement's mark is the close of the bar it becomes visible on, the only
-price bar data has at or after it (exact for a settlement on the bar's end).
+price bar data has at or after it (exact for a settlement on the bar's end);
+on a bar whose close is NaN, it is charged on the next bar with a close, at
+that close.
 
 This module is not ``weir.research``, which the bull-flag shadow run hashes.
 """
@@ -73,7 +75,14 @@ def _one(t_us, close, known, products, has_mark, bar_us) -> np.ndarray:
         return out
     ends = t_us + bar_us
     row = np.searchsorted(ends, known, side="left")  # the first row with t + bar >= known_at
-    keep = row < len(t_us)                            # after the last row: never visible
+    if not has_mark:
+        # a row whose close is NaN has no price to mark at: its settlements are charged on the next row that has
+        # one, at that close (the broker, which skips such a row, charges its funding on the next stepped bar too)
+        nxt = np.full(len(t_us) + 1, len(t_us))
+        for j in range(len(t_us) - 1, -1, -1):
+            nxt[j] = j if close[j] == close[j] else nxt[j + 1]
+        row = nxt[np.minimum(row, len(t_us))]
+    keep = row < len(t_us)                            # after the last row (or past the last close): never
     by_row: dict[int, list] = {}
     for j, x, k in zip(row[keep], np.asarray(products, dtype=float)[keep], np.flatnonzero(keep)):
         by_row.setdefault(int(j), []).append(x if has_mark else x * close[j])

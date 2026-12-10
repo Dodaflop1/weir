@@ -47,7 +47,9 @@ from test_live_panel import LATE, check_assembler, check_live  # noqa: E402
 from test_panel_strategies import row_schedule  # noqa: E402
 import weir  # noqa: E402
 from weir import (Bool, Capacity, Costs, Margin, Orders, Price, Ratio, Volume, WeirError, WeirWarning,  # noqa: E402
-                  engine_py, from_entry, lag, load_state, notional, orders, panel, percent_of_equity, units)
+                  as_float, where, contracts, engine_py, from_entry, lag, limit, load_state, notional, orders, panel,
+                  percent_of_equity, units)
+from weir.ticks import LEVEL_SNAP, LEVEL_SNAP_MAX  # noqa: E402
 from weir.margin import funding_per_bar, neumaier  # noqa: E402
 from weir.orders import Strategy, delist_flags  # noqa: E402
 
@@ -79,15 +81,17 @@ def quiet(fn, *args, **kwargs):
 def draw(seed, *, sleeves=None, capital=10_000.0):
     """A random strategy's settings, as plain data (the reference reads these, never the Strategy)."""
     rng = np.random.default_rng(seed)
-    sp = {"seed": seed, "sleeves": sleeves, "capital": capital}
+    sp = {"seed": seed, "sleeves": sleeves, "capital": capital, "pv": 1.0}
     sp["policy"] = ["ignore", "reverse"][int(rng.integers(2))]
-    kind = int(rng.integers(3))
+    kind = int(rng.integers(4))
     if kind == 0:
         sp["size"] = ("units", float(rng.choice([150, 300, 600])))
     elif kind == 1:
         sp["size"] = ("notional", float(rng.choice([2.0, 4.0, 8.0])) * (capital / (sleeves or 1)))
-    else:
+    elif kind == 2:
         sp["size"] = ("percent", float(rng.choice([200, 400, 800])))
+    else:  # contracts with a point value (0014's sizing): every money amount is times it
+        sp["size"], sp["pv"] = ("units", float(rng.choice([30, 60, 120]))), 5.0
     sp["rate"] = float(rng.choice([0.0, 0.05])) / 100.0
     sp["unit"] = float(rng.choice([0.0, 0.01]))
     sp["order"] = float(rng.choice([0.0, 1.0]))
@@ -120,14 +124,18 @@ def draw(seed, *, sleeves=None, capital=10_000.0):
         sp["bar"] = "1h" if (sp["fund"] or sp["funding_pct"] is not None or rng.random() < 0.3) else None
     else:
         sp.update(borrow_pct=None, brw=False, cash_pct=None, fund=False, funding_pct=None, bar=None)
+    # drawn last, so the draws above are those of the corpus before limits and capacity joined it
+    sp["limit"] = sp["policy"] == "ignore" and rng.random() < 0.4
+    sp["capacity"] = float(rng.choice([0.01, 0.05])) if rng.random() < 0.25 else None  # impact k, no cap
     sp["tick"] = None
     return sp
 
 
-def build(sp, *, tick=None, capacity=None, name=None):
+def build(sp, *, name=None):
     """The Strategy for settings ``sp``."""
+    tick = sp["tick"]
     P = Price if tick is None else Price(tick=tick)
-    stop_r, frozen, policy = sp["stop"], sp["frozen"], sp["policy"]
+    stop_r, frozen, policy, use_limit = sp["stop"], sp["frozen"], sp["policy"], sp["limit"]
     use_exit, use_moc, im, mm, brw, fund = sp["use_exit"], sp["use_moc"], sp["im"], sp["mm"], sp["brw"], sp["fund"]
 
     def rules(open: P, high: P, low: P, close: P, sig: Ratio, ex: Bool, flag: Bool, im_: Ratio, mm_: Ratio,
@@ -147,8 +155,11 @@ def build(sp, *, tick=None, capacity=None, name=None):
             kw["borrow"] = brw_
         if fund:
             kw["funding"] = fund_
+        if use_limit:  # a buy limit 0.2% under the close, a sell limit 0.2% over it
+            kw["entry_type"] = limit((as_float(close) if tick else close) * (1.0 - sig * 0.002))
         return Orders(entry=sig, when_in_position=policy, frozen=frozen, **kw)
 
+    capacity = Capacity(None, impact=sp["capacity"]) if sp["capacity"] is not None else None
     if capacity is not None:
         def rules_v(open: P, high: P, low: P, close: P, volume: Volume, sig: Ratio, ex: Bool, flag: Bool,
                     im_: Ratio, mm_: Ratio, brw_: Ratio, fund_: Price) -> Orders:
@@ -157,7 +168,10 @@ def build(sp, *, tick=None, capacity=None, name=None):
     else:
         fn = rules
     kind, v = sp["size"]
-    size = {"units": units, "notional": notional, "percent": percent_of_equity}[kind](v)
+    if sp["pv"] != 1.0:
+        size = contracts(v, point_value=sp["pv"])
+    else:
+        size = {"units": units, "notional": notional, "percent": percent_of_equity}[kind](v)
     if tick is None:
         costs = Costs(commission_pct=sp["rate"] * 100.0, commission_per_unit=sp["unit"],
                       commission_per_order=sp["order"], slippage=sp["slip"])
@@ -182,7 +196,8 @@ def flipping(rng, n, p):
 
 
 def columns(rng, T, sp, close):
-    """The order and financing columns: signals, exits, flags, margin, borrow and funding series."""
+    """The order and financing columns: signals, exits, flags, margin, borrow and funding series, and a volume
+    (positive whole numbers around the order sizes, and some +inf: impact only, never a cap)."""
     i = sp["margin"]["initial"] if sp["margin"] else 0.5
     im = np.where(rng.random(T) < 0.5, i, i * 2.0)
     im[rng.random(T) < 0.1] = np.nan
@@ -194,12 +209,15 @@ def columns(rng, T, sp, close):
     brw[rng.random(T) < 0.15] = np.nan                       # not borrowable
     fund = np.where(np.arange(T) % 8 == 7, rng.integers(-40, 60, T) / 1024.0 * close / 100.0, 0.0)
     fund[rng.random(T) < 0.05] = np.nan
+    volume = rng.integers(20, 5_000, T).astype(float)
+    volume[rng.random(T) < 0.05] = np.inf
     return {"sig": flipping(rng, T, 0.2), "ex": (rng.random(T) < 0.08).astype(float),
-            "flag": (rng.random(T) < 0.15).astype(float), "im_": im, "mm_": mm, "brw_": brw, "fund_": fund}
+            "flag": (rng.random(T) < 0.15).astype(float), "im_": im, "mm_": mm, "brw_": brw, "fund_": fund,
+            "volume": volume}
 
 
 def prices(rng, T, nan_rate=0.0, tick=None):
-    """Spiky OHLC: integer walks over 1024 with gaps of up to 25% and intrabar spikes of up to 40%."""
+    """Spiky OHLC: integer walks over 1024 with gaps of up to 40% and intrabar spikes of up to 45%."""
     close = np.maximum(np.cumsum(rng.integers(-1500, 1501, T)) + 102_400, 30_000).astype(float)
     gap = np.where(rng.random(T) < 0.08, rng.integers(-40_000, 40_001, T), 0)
     open_ = np.maximum(np.r_[close[:1], close[:-1]] + gap, 10_000)
@@ -250,9 +268,9 @@ def single_corpus():
     out = []
     for seed in range(N_SINGLE):
         sp = draw(seed)
-        if seed % 4 == 3:
+        if seed % 4 == 3 and sp["capacity"] is None:  # a quarter on a tick grid (impact in ticks isn't drawn)
             sp["tick"] = 0.25
-        s = build(sp, tick=sp["tick"])
+        s = build(sp)
         df = single_data(sp)
         out.append((sp, s, df, quiet(s.backtest, df, engine="python")))
     return out
@@ -266,6 +284,8 @@ def panel_corpus():
         df = panel_data(sp0)
         n = df.index.get_level_values(1).nunique()
         sp = draw(seed, sleeves=n, capital=10_000.0 * n)
+        if sp["capacity"] is None:
+            df = df.drop(columns="volume")  # only a capacity strategy reads it (the live log has its inputs)
         s = build(sp)
         out.append((sp, s, df, quiet(s.backtest, df, engine="python")))
     return out
@@ -276,16 +296,34 @@ def fr(x):
     return None if x is None or x != x else F(x)
 
 
-def reference(sp, d, t_us, delisted=False):
-    """One instrument's account bar by bar, in Fractions. ``d``: column -> array; ``t_us``: integer µs.
+def on_grid(level, tick, up):
+    """0002's placement of a level on a tick grid (§4.4 there), on the exact level: the nearest grid point when
+    within its snap window (``LEVEL_SNAP`` of the tick count, at most ``LEVEL_SNAP_MAX``), else up or down."""
+    scaled = level / tick
+    whole = scaled.to_integral_value(rounding=decimal.ROUND_FLOOR)
+    nearest = whole + (1 if scaled - whole >= F(0.5) else 0)
+    if abs(scaled - nearest) <= min(abs(nearest) * F(LEVEL_SNAP), F(LEVEL_SNAP_MAX)):
+        return nearest * tick
+    return (whole + (1 if scaled != whole else 0) if up else whole) * tick
 
-    Returns per-bar lists: position, cash, equity, liq (the level for the next bar), maint, the exits
-    [(reason, price, slot P&L)], the entry (price, qty) and the counts, and the cumulative financing."""
+
+def reference(sp, d, t_us, delisted=False, choices=None):
+    """One instrument's account bar by bar, in 50-digit decimals. ``d``: column -> array; ``t_us``: µs.
+
+    ``choices``: {bar: True/False} for the ties floats can't resolve (equity exactly at maintenance at the
+    open: liquidated at the open, or a hair inside the bar); a tie not in it is taken at the open and marked.
+    Returns per-bar dicts: position, cash, equity, liq (the level for the next bar), maint, the exits
+    [reason, price, slot P&L], the entry (price, qty), the counts, the cumulative financing."""
+    choices = choices or {}
     T = len(t_us)
+    tick = F(sp["tick"]) if sp["tick"] else None
+    pv = F(sp["pv"])
     pol_rev = sp["policy"] == "reverse"
     kind, size_v = sp["size"]
     size_v = F(size_v) / 100 if kind == "percent" else F(size_v)
-    rate, unit, order, adv = F(sp["rate"]), F(sp["unit"]), F(sp["order"]), F(sp["slip"])
+    rate, unit, order = F(sp["rate"]), F(sp["unit"]), F(sp["order"])
+    adv = (tick if sp["slip"] > 0 else F(0)) if tick else F(sp["slip"])
+    k_imp = F(sp["capacity"]) if sp["capacity"] is not None else None
     stop_r = fr(sp["stop"])
     m = sp["margin"]
     if m:
@@ -294,16 +332,16 @@ def reference(sp, d, t_us, delisted=False):
         c_ms = F(m["maintenance_short"]) if m["maintenance_short"] is not None else c_m
         fee, forgive = F(m["fee"]) / 100, m["deficit"] == "forgive"
         rates = {1: [c_i, c_m], -1: [c_is, c_ms]}
-    fin_on = any(sp[k] is not None for k in ("borrow_pct", "cash_pct", "funding_pct", "bar"))
+    fin_on = (any(sp[k] is not None for k in ("borrow_pct", "cash_pct", "funding_pct"))
+              or (sp["bar"] is not None and sp["fund"]))
     b_const = F(sp["borrow_pct"]) / 100 if sp["borrow_pct"] is not None else F(0)
     k_rate = F(sp["cash_pct"]) / 100 if sp["cash_pct"] is not None else F(0)
     f_rate = F(sp["funding_pct"]) / 100 if sp["funding_pct"] is not None else F(0)
     every, bar_us = 8 * HOUR, HOUR
 
-    cash, qty, avg, ecomm, fin = F(sp["capital"] / (sp["sleeves"] or 1)), F(0), None, F(0), F(0)
-    cash = F(sp["capital"]) / (sp["sleeves"] or 1)
-    pend, pend_exit, stop = 0, False, None
-    t_prev, gskip = None, F(0)
+    cash, qty, avg, ecomm, fin = F(sp["capital"]) / (sp["sleeves"] or 1), F(0), None, F(0), F(0)
+    pend, pend_lim, pend_exit, stop = 0, None, False, None
+    t_prev, gskip, w_last = None, F(0), None
     cum = {"funding": F(0), "borrow": F(0), "carry": F(0)}
     rows = []
 
@@ -311,21 +349,23 @@ def reference(sp, d, t_us, delisted=False):
         return (x > 0) - (x < 0)
 
     def comm(q, px):
-        return rate * abs(q) * px + unit * abs(q) + order
+        return rate * abs(q) * pv * px + unit * abs(q) + order
 
     def level(st):
-        """The price where equity meets maintenance: equity(p) = m * |q| * p, solved in one formula for both
-        sides; None when no positive price solves it for a long."""
+        """The price where equity meets maintenance: cash + q pv (p - avg) = m |q| pv p, one formula for both
+        sides; None when no positive price solves it for a long. On a grid, placed against the trader."""
         q = st["qty"]
         mm = rates[sign(q)][1]
-        p = (q * st["avg"] - st["cash"]) / (q - mm * abs(q))
-        return None if (q > 0 and p <= 0) else p
+        p = (q * pv * st["avg"] - st["cash"]) / (q * pv - mm * abs(q) * pv)
+        if q > 0 and p <= 0:
+            return None
+        return on_grid(p, tick, q > 0) if tick else p
 
     def slack(st, p):
         """equity - maintenance at price p, and the tolerance below which floats can't tell its sign."""
         q = st["qty"]
-        notional = abs(q) * p
-        return st["cash"] + q * (p - st["avg"]) - rates[sign(q)][1] * notional, F(1e-12) * notional
+        notional = abs(q) * pv * p
+        return st["cash"] + q * pv * (p - st["avg"]) - rates[sign(q)][1] * notional, F(1e-12) * notional
 
     for j in range(T):
         o, h, lo, c = (fr(d[k][j]) for k in ("open", "high", "low", "close"))
@@ -337,69 +377,96 @@ def reference(sp, d, t_us, delisted=False):
             rows.append(row)
             continue
         row["skipped"] = False
-        st = {"qty": qty, "avg": avg, "cash": cash}
+        w_open = w_last  # the open reference: the decision bar's volume (the last bar stepped)
+        w_bar = F(d["volume"][j]) if "volume" in d else F("Infinity")
+        u = F(0)
 
-        def close_(raw, reason):
+        def moved(raw, side, W, q):
+            """The fill price: raw moved by slippage, and by 0021's impact on the bar's running total."""
+            nonlocal u
+            if k_imp is None:
+                return raw + side * adv
+            u += abs(q)
+            imp = F(0) if W.is_infinite() else raw * (k_imp * (u / W).sqrt())
+            return raw + side * (adv + imp)
+
+        def close_(raw, reason, W):
             nonlocal qty, avg, cash, ecomm, fin, stop
             side = sign(qty)
-            px = raw - side * adv
             q = -qty
-            pnl = qty * (px - avg) - comm(q, px)
+            px = moved(raw, -side, W, q)
+            pnl = qty * pv * (px - avg) - comm(q, px)
             if reason == LIQ:
-                pnl -= fee * abs(q) * px
+                pnl -= fee * abs(q) * pv * px
             cash += pnl
-            slot = pnl - ecomm - fin
-            row["exits"].append([reason, px, slot])
+            row["exits"].append([reason, px, pnl - ecomm - fin])
             qty, avg, ecomm, fin, stop = F(0), None, F(0), F(0), None
             if reason == LIQ and forgive and cash < 0:
                 row["forgiven"] += -cash
                 row["exits"][-1][2] += -cash
                 cash = F(0)
 
-        def open_(side, raw):
+        def open_(side, raw, W):
             nonlocal qty, avg, cash, ecomm, stop
-            px = raw + side * adv
-            q = side * size_v if kind == "units" else (side * size_v / px if kind == "notional"
-                                                        else side * (size_v * cash) / px)
+            px = raw + side * adv  # before impact: the size and the margin cut read it (§3.3)
+            q = side * size_v if kind == "units" else (side * size_v / (px * pv) if kind == "notional"
+                                                        else side * (size_v * cash) / (px * pv))
             if m:
                 i = rates[side][0]
                 E = cash
                 if E <= 0:
                     row["capped"], q = 1, F(0)
                 else:
-                    # brute force over the inequality E - comm(q) >= i |q| px: the largest |q| that satisfies it
+                    # brute force over the inequality E - comm(q) >= i |q| pv px: the largest |q| that satisfies it
                     def fits(a):
-                        return E - comm(a, px) >= i * a * px
+                        return E - comm(a, px) >= i * a * pv * px
                     if not fits(abs(q)):
-                        # bisection for the largest |q| that fits: the slack is linear, so this converges on its root
                         lo_q, hi_q = F(0), abs(q)
                         if not fits(lo_q):
                             hi_q = F(0)
                         for _ in range(170):
                             mid = (lo_q + hi_q) / 2
                             lo_q, hi_q = (mid, hi_q) if fits(mid) else (lo_q, mid)
-                        if i * abs(q) * px > E * (1 + F(1e-12)):  # beyond the commission's room (an exact tie: not)
+                        need = i * abs(q) * pv * px
+                        if need > E * (1 + F(1e-12)):  # beyond the commission's room
                             row["capped"] = 1
+                        elif need > E * (1 - F(1e-12)):
+                            row["capped_tie"] = True  # the request needs exactly the equity: either count is right
                         q = side * lo_q
             if q != 0:
-                cm = comm(q, px)
+                fill = moved(raw, side, W, q)
+                cm = comm(q, fill)
                 cash -= cm
-                qty, avg, ecomm = q, px, cm
+                qty, avg, ecomm = q, fill, cm
                 # a frozen stop is placed for the order's side, a re-read one for the position's (they differ only
                 # when a size on negative cash flips the order: a broker quirk older than margin)
                 lvl_side = side if sp["frozen"] else sign(q)
-                stop = px * (1 + lvl_side * stop_r) if stop_r is not None else None
-                row["entry"] = (px, q)
+                stop = None
+                if stop_r is not None:
+                    stop = fill * (1 + lvl_side * stop_r)
+                    stop = on_grid(stop, tick, lvl_side < 0) if tick else stop
+                row["entry"] = (fill, q)
 
-        u_open, bracket = qty, False
-        if pend != 0:
+        u_open, bracket, start = qty, False, o
+        if pend != 0 and pend_lim is None:
             side = pend
             if qty != 0:
-                close_(o, REVERSE)
-            open_(side, o)
+                close_(o, REVERSE, w_open)
+            open_(side, o, w_open)
             pend, u_open = 0, qty
+        elif pend != 0 and qty == 0:  # a resting limit, only while flat
+            side, lim = pend, pend_lim
+            hit = (o <= lim, lo <= lim) if side > 0 else (o >= lim, h >= lim)
+            if hit[0] or hit[1]:
+                raw = o if hit[0] else lim
+                open_(side, raw, w_open if hit[0] else w_bar)
+                pend, pend_lim = 0, None
+                if hit[0]:
+                    u_open = qty
+                else:
+                    start = raw  # the position exists from the limit on: its level's path starts there
         elif pend_exit and qty != 0:
-            close_(o, EXIT)
+            close_(o, EXIT, w_open)
             u_open = qty
         elif qty != 0:
             bracket = True
@@ -418,41 +485,49 @@ def reference(sp, d, t_us, delisted=False):
                 if gap or touch:
                     if gap:
                         u_open = F(0)
-                    close_(o if gap else x, why)
+                    close_(o if gap else x, why, w_open if gap else w_bar)
         if m and not bracket and qty != 0:
             st = {"qty": qty, "avg": avg, "cash": cash}
             side = sign(qty)
-            at_open, tol = slack(st, o)
-            if abs(at_open) <= tol:
-                row["tie"] = True  # equity exactly at maintenance at the open: at the open or a hair inside the bar
-            if at_open <= tol:
-                close_(o, LIQ)
-                u_open = F(0)
-            elif slack(st, lo if side > 0 else h)[0] <= 0:
-                close_(level(st), LIQ)
+            at_start, tol = slack(st, start)
+            L = level(st)
+            if tick:  # on a grid the level itself, rounded against the trader, decides
+                past = L is not None and ((start <= L) if side > 0 else (start >= L))
+                tie = False
+            else:
+                past, tie = at_start <= tol, abs(at_start) <= tol
+            if tie:
+                row["tie"] = True
+                past = choices.get(j, True)
+            if past:
+                close_(start, LIQ, w_open if start == o else w_bar)
+                if start == o:
+                    u_open = F(0)
+            elif L is not None and ((lo <= L) if side > 0 else (h >= L)):
+                close_(L, LIQ, w_bar)
         pend_exit = False
         moc = (sp["use_moc"] and j > 0 and d["flag"][j - 1] == 1.0) or (delisted and j == T - 1)
         if moc and qty != 0:
-            close_(c, CLOSE)
+            close_(c, CLOSE, w_bar)
         if fin_on:
             g = gskip
             if sp["fund"] and d["fund_"][j] == d["fund_"][j]:
                 g += F(d["fund_"][j])
             if f_rate != 0:
-                start = int(t_prev) + bar_us if t_prev is not None else int(t_us[j])
+                start_t = int(t_prev) + bar_us if t_prev is not None else int(t_us[j])
                 end = int(t_us[j]) + bar_us
-                n, k = 0, start // every + 1
+                n, k = 0, start_t // every + 1
                 while k * every <= end:  # every settlement of the grid in (start, end], one by one
                     n, k = n + 1, k + 1
                 g += f_rate * n * c
-            funding, borrow, carry = u_open * g, F(0), F(0)
+            funding, borrow, carry = u_open * pv * g, F(0), F(0)
             if qty != 0 and t_prev is not None:
                 dt = F(int(t_us[j]) - int(t_prev))
                 if qty < 0:
                     b = F(d["brw_"][j]) / 100 if sp["brw"] and d["brw_"][j] == d["brw_"][j] else b_const
-                    borrow = b * dt / YEAR * (-qty) * c
+                    borrow = b * dt / YEAR * (-qty) * pv * c
                 else:
-                    owed = qty * c - (cash + qty * (c - avg))
+                    owed = qty * pv * c - (cash + qty * pv * (c - avg))
                     carry = k_rate * dt / YEAR * owed if owed > 0 else F(0)
             cash -= funding + borrow + carry
             cum = {"funding": cum["funding"] + funding, "borrow": cum["borrow"] + borrow,
@@ -467,15 +542,25 @@ def reference(sp, d, t_us, delisted=False):
                     cash = F(0)
             t_prev, gskip = t_us[j], F(0)
         e = d["sig"][j]
+        no_borrow = sp["brw"] and d["brw_"][j] != d["brw_"][j]
         if e == e and e != 0:
             side = 1 if e > 0 else -1
             held = sign(qty)
-            if held == 0 or (pol_rev and held != side):
-                if side < 0 and sp["brw"] and d["brw_"][j] != d["brw_"][j]:
+            if sp["limit"]:  # a limit rests even while in a position; a NaN price places nothing
+                if side < 0 and no_borrow:
+                    row["refused"] = 1
+                else:
+                    raw = float(d["close"][j]) * (1.0 - float(e) * 0.002)  # the rule's own float arithmetic
+                    if raw == raw:
+                        pend, pend_lim = side, (on_grid(F(raw), tick, side < 0) if tick else F(raw))
+            elif held == 0 or (pol_rev and held != side):
+                if side < 0 and no_borrow:
                     row["refused"] = 1
                 else:
                     pend = side
-        if pend == 0 and qty != 0 and sp["use_exit"] and d["ex"][j] == 1.0:
+        if pend < 0 and pend_lim is not None and no_borrow:
+            pend, pend_lim, row["refused"] = 0, None, 1  # a resting short limit can't fill unborrowable
+        if not (pend != 0 and pend_lim is None) and qty != 0 and sp["use_exit"] and d["ex"][j] == 1.0:
             pend_exit = True
         if m:
             ser_i = fr(d["im_"][j]) if sp["im"] else None
@@ -489,8 +574,9 @@ def reference(sp, d, t_us, delisted=False):
                     row["clamped"] = 1
                 rates[side] = [i1, m1]
             row["liq"] = level({"qty": qty, "avg": avg, "cash": cash}) if qty != 0 else None
-            row["maint"] = rates[sign(qty)][1] * abs(qty) * c if qty != 0 else F(0)
-        row.update(position=qty, cash=cash, equity=cash + (qty * (c - avg) if qty != 0 else 0), **cum)
+            row["maint"] = rates[sign(qty)][1] * abs(qty) * pv * c if qty != 0 else F(0)
+        w_last = w_bar
+        row.update(position=qty, cash=cash, equity=cash + (qty * pv * (c - avg) if qty != 0 else 0), **cum)
         rows.append(row)
     return rows
 
@@ -499,16 +585,16 @@ def _close(a, b, scale):
     return abs(float(a) - float(b)) <= 1e-9 * max(scale, abs(float(b)))
 
 
-def compare(sp, bars, rows, label="") -> list:
+def compare(sp, bars, rows, label="", upto=None) -> list:
     """The broker's bars against the reference's rows: positions, cash, equity, every exit's reason, price
-    and slot P&L, entries, levels, the requirement, the counts and the financing totals."""
+    and slot P&L, entries, levels, the requirement, the counts and the financing totals (up to bar ``upto``)."""
     out = []
-    scale = sp["capital"] / (sp["sleeves"] or 1)
+    scale = sp["capital"] / (sp["sleeves"] or 1) * sp["pv"]
     b = {c: bars[c].to_numpy() for c in bars.columns}
     for j, r in enumerate(rows):
+        if upto is not None and j > upto:
+            break
         where = f"{label} seed {sp['seed']} bar {j}"
-        if r.get("tie"):
-            return out  # a tie floats can't resolve: nothing after it is comparable
         if not _close(b["position"][j], r["position"], 1.0):
             out.append(f"{where}: position {b['position'][j]} != {float(r['position'])}")
             return out  # everything after diverges
@@ -533,7 +619,7 @@ def compare(sp, bars, rows, label="") -> list:
                                                 and _close(b["entry_price"][j], r["entry"][0], 100.0))):
             out.append(f"{where}: entry {b['entry_price'][j], b['entry_qty'][j]} != {r['entry']}")
         for k, col in (("capped", "margin_capped"), ("clamped", "margin_clamped"), ("refused", "borrow_refused")):
-            if float(b[col][j]) != float(r[k]):
+            if float(b[col][j]) != float(r[k]) and not (k == "capped" and r.get("capped_tie")):
                 out.append(f"{where}: {col} {b[col][j]} != {r[k]}")
         if not _close(b["forgiven"][j], r["forgiven"], scale):
             out.append(f"{where}: forgiven {b['forgiven'][j]} != {float(r['forgiven'])}")
@@ -558,12 +644,31 @@ def times_us(index) -> np.ndarray:
     return pd.DatetimeIndex(index).as_unit("us").asi8.astype(np.int64)
 
 
+def follow_ties(sp, bars, d, t_us, delisted=False) -> tuple:
+    """The reference's rows with each tie resolved the broker's way: at a tie, both branches are run, and the
+    one whose bar agrees with the broker's is kept; the comparison then carries on past it. Returns (rows,
+    the number of ties)."""
+    choices = {}
+    while True:
+        rows = reference(sp, d, t_us, delisted, choices)
+        new = next((j for j, r in enumerate(rows) if r.get("tie") and j not in choices), None)
+        if new is None:
+            return rows, len(choices)
+        for pick in (True, False):
+            trial = reference(sp, d, t_us, delisted, {**choices, new: pick})
+            if not compare(sp, bars, trial, upto=new):
+                choices[new] = pick
+                break
+        else:
+            choices[new] = True  # neither agrees: the comparison will say where
+
+
 def reference_failures(sp, s, df, res) -> list:
     reference_failures.ties = 0
     if "inst" not in (df.index.names or []):
         d = {c: df[c].to_numpy() for c in df.columns}
-        rows = reference(sp, d, times_us(df.index))
-        reference_failures.ties += any(r.get("tie") for r in rows)
+        rows, ties = follow_ties(sp, res.bars, d, times_us(df.index))
+        reference_failures.ties += ties
         return compare(sp, res.bars, rows)
     flags = delist_flags(panel.grid(panel.from_long(df, {})))
     out = []
@@ -571,8 +676,9 @@ def reference_failures(sp, s, df, res) -> list:
         rows = res._rows[name]
         one = df.iloc[rows]
         d = {c: one[c].to_numpy() for c in df.columns}
-        ref = reference(sp, d, times_us(one.index.get_level_values(0)), delisted=bool(flags[rows[-1]]))
-        reference_failures.ties += any(r.get("tie") for r in ref)
+        ref, ties = follow_ties(sp, res[name].bars, d, times_us(one.index.get_level_values(0)),
+                                delisted=bool(flags[rows[-1]]))
+        reference_failures.ties += ties
         out += compare(sp, res[name].bars, ref, name)
     return out
 
@@ -593,7 +699,9 @@ def invariant_failures(sp, s, res, df) -> list:
     r1, r2 = b["exit_reason"].to_numpy(), b["exit2_reason"].to_numpy()
     p1, p2 = b["exit_price"].to_numpy(), b["exit2_price"].to_numpy()
     fund = b["funding"].to_numpy()
-    rate, unit, order = sp["rate"], sp["unit"], sp["order"]
+    rate, unit, order, pv = sp["rate"], sp["unit"], sp["order"], sp["pv"]
+    adv = (sp["tick"] if sp["slip"] else 0.0) if sp["tick"] else sp["slip"]  # whole ticks on a grid
+    impact = b["impact"].to_numpy()
     constant = m is not None and not sp["im"] and not sp["mm"]
     prev_cash = sp["capital"] / (sp["sleeves"] or 1)
     for j in range(len(b)):
@@ -608,14 +716,22 @@ def invariant_failures(sp, s, res, df) -> list:
             if m and m["deficit"] == "owe" and cash[j] < -1e-9:
                 # at its level the equity is exactly the maintenance requirement (>= 0), so the fill can leave it
                 # below 0 only by the fee and the costs; anything more needs a gap (a fill at the open) or funding
-                at_open = any(r == LIQ and abs(p - o[j]) <= sp["slip"] + 1e-12
+                q0 = abs(b["entry_qty"].iat[j]) if b["entry_qty"].iat[j] == b["entry_qty"].iat[j] else abs(
+                    pos[j - 1] if j else 0.0)
+                per_unit = impact[j] / (q0 * pv) if q0 else 0.0  # the open moved by slippage and 0021's impact
+                at_open = any(r == LIQ and abs(p - o[j]) <= adv + per_unit + 1e-9 * abs(o[j])
                               for r, p in ((r1[j], p1[j]), (r2[j], p2[j])))
+                # a limit entry filled inside the bar starts the path at its fill: a level already passed there is
+                # a gap of its own (the entry price isn't the open moved by slippage)
+                ep = b["entry_price"].iat[j]
+                from_limit = ep == ep and abs(abs(ep - o[j]) - adv) > 1e-9 and s.capacity is None
                 charged = j > 0 and fund[j] != fund[j - 1]
                 px = p1[j] if r1[j] == LIQ else p2[j]
                 q = abs(b["entry_qty"].iat[j]) if b["entry_qty"].iat[j] == b["entry_qty"].iat[j] else abs(
                     pos[j - 1] if j else 0.0)
-                costs = (m["fee"] / 100.0 + rate) * q * px + unit * q + order + sp["slip"] * q
-                if not (at_open or charged) and cash[j] < -costs - 1e-9 * max(1.0, costs):
+                costs = ((m["fee"] / 100.0 + rate) * q * pv * px + unit * q + order + adv * q * pv
+                         + impact[j])  # 0021's impact is a cost of the fill too
+                if not (at_open or from_limit or charged) and cash[j] < -costs - 1e-9 * max(1.0, costs):
                     out.append(f"bar {j}: {cash[j]} after a liquidation at its level, beyond its costs {costs}")
         entry_px, entry_q = b["entry_price"].iat[j], b["entry_qty"].iat[j]
         if constant and entry_px == entry_px and s.capacity is None and np.isnan(p1[j]) or (
@@ -623,8 +739,8 @@ def invariant_failures(sp, s, res, df) -> list:
             # an entry from flat (no reversal before it in the bar): E is the cash at the last close, and the
             # fill price before impact is the entry price (no capacity): E - commission >= initial * |q| * px
             i = m["initial"] if entry_q > 0 else (m["initial_short"] or m["initial"])
-            comm = rate * abs(entry_q) * entry_px + unit * abs(entry_q) + order
-            need = i * abs(entry_q) * entry_px
+            comm = rate * abs(entry_q) * pv * entry_px + unit * abs(entry_q) + order
+            need = i * abs(entry_q) * pv * entry_px
             if prev_cash - comm < need - 1e-12 * max(need, 1.0):
                 out.append(f"bar {j}: an entry past its initial margin ({prev_cash} - {comm} < {need})")
         if constant and pos[j] != 0.0 and not np.isnan(c[j]) and np.isnan(p1[j]) and np.isnan(b["entry_price"].iat[j]):
@@ -632,7 +748,7 @@ def invariant_failures(sp, s, res, df) -> list:
             mm = m["maintenance"] if pos[j] > 0 else (m["maintenance_short"] or m["maintenance"])
             before = eq[j] + (fund[j] - fund[j - 1] if j else 0.0) + (
                 (b["borrow"].iat[j] - b["borrow"].iat[j - 1] + b["carry"].iat[j] - b["carry"].iat[j - 1]) if j else 0)
-            if before < mm * abs(pos[j]) * c[j] * (1.0 - 1e-9) - 1e-9:
+            if before < mm * abs(pos[j]) * pv * c[j] * (1.0 - 1e-9) - 1e-9:
                 out.append(f"bar {j}: held at a close below maintenance before financing")
         if not np.isnan(cash[j]):
             prev_cash = cash[j]
@@ -645,10 +761,10 @@ def invariant_failures(sp, s, res, df) -> list:
             e = ot["entry_bar"]
             q, px = (ot["qty"] * ot["side"]), ot["entry_price"]
             last = int(np.flatnonzero(~np.isnan(eq))[-1])
-            ec = rate * abs(q) * px + unit * abs(q) + order
+            ec = rate * abs(q) * pv * px + unit * abs(q) + order
             fin_cols = [b[k].to_numpy() for k in ("funding", "borrow", "carry")]
             fin = sum(f[last] - (f[e - 1] if e else 0.0) for f in fin_cols)
-            open_mark = q * (c[last] - px) - ec - fin
+            open_mark = q * pv * (c[last] - px) - ec - fin
         total = res.capital + float(t["pnl"].sum()) + open_mark
         if abs(total - final) > 1e-7 * max(1.0, abs(final), res.capital):
             out.append(f"P&L identity: {total} != final equity {final}")
@@ -677,7 +793,7 @@ def matrix(res):
     return res.bars[list(res.strategy.bar_columns)].to_numpy()
 
 
-def perturb(df, rows, rng):
+def perturb(df, rows, rng, tick=None):
     noisy = df.copy()
     k = int(rows.sum())
     o = noisy.loc[rows, "open"].to_numpy()
@@ -685,21 +801,46 @@ def perturb(df, rows, rng):
     noisy.loc[rows, "close"] = c
     noisy.loc[rows, "high"] = np.maximum(o, c) * (1.0 + 0.2 * rng.random(k))
     noisy.loc[rows, "low"] = np.minimum(o, c) * (1.0 - 0.2 * rng.random(k))
-    for col in ("sig", "fund_", "brw_", "im_", "mm_"):
+    for col in ("sig", "fund_", "brw_", "im_", "mm_", "volume"):
         noisy.loc[rows, col] = rng.permutation(noisy.loc[rows, col].to_numpy())
+    if tick:  # ticked prices stay on their grid
+        for col in ("open", "high", "low", "close"):
+            noisy[col] = np.round(noisy[col] / tick) * tick
+        noisy["high"] = noisy[["open", "high", "close"]].max(axis=1)
+        noisy["low"] = noisy[["open", "low", "close"]].min(axis=1)
     return noisy
 
 
 # --- the replay: a matcher written from §3 alone ------------------------------------------------
+def grid_level(level, tick, up):
+    """0002's placement of a float level on a tick grid: snapped to the nearest point when within its window,
+    else rounded up or down (the matcher's own copy of the rule)."""
+    if not tick or level != level:
+        return level
+    scaled = level / tick
+    nearest = math.floor(scaled + 0.5)
+    if abs(scaled - nearest) <= min(abs(nearest) * LEVEL_SNAP, LEVEL_SNAP_MAX):
+        return nearest * tick
+    return (math.ceil(scaled) if up else math.floor(scaled)) * tick
+
+
 def replay_failures(sp, s, df, steps) -> list:
     """Each bar's expected fills from the previous step's intents and ``Step.margin``, the bar's prices and
-    §3.2: market orders at the open (an entry cut by initial margin from the account the step reported),
-    the bracket stop, and the liquidation at the level (or the open on a gap): the step's own level when no
-    fill happened at the open, else the level of the position just opened, from §3.2's formula. Unticked,
-    no capacity; the kinds and prices must match ``expected_fills``."""
+    §3.2: market orders at the open (an entry cut by initial margin from the account the step reported), a
+    resting limit while flat (at the open on a gap, else at its price), the bracket stop, and the liquidation
+    at the level (or where the path starts, on a gap: the open, or a limit's fill inside the bar): the step's
+    own level when nothing filled on the bar, else the level of the position just opened, from §3.2's formula,
+    placed on the grid against the trader. Point values and tick grids included; not capacity (its impact
+    needs each bar's volume and the decision bar's). The kinds and prices must match ``expected_fills``."""
     out = []
     m = sp["margin"]
-    adv, rate, unit, order = sp["slip"], sp["rate"], sp["unit"], sp["order"]
+    tick, pv = sp["tick"], sp["pv"]
+    adv = (tick if sp["slip"] else 0.0) if tick else sp["slip"]
+    rate, unit, order = sp["rate"], sp["unit"], sp["order"]
+
+    def comm(q, px):
+        return ((abs(q) * pv) * px) * rate + abs(q) * unit + order
+
     prev = None
     for j, st in enumerate(steps):
         o, h, lo = (df[k].iat[j] for k in ("open", "high", "low"))
@@ -710,29 +851,37 @@ def replay_failures(sp, s, df, steps) -> list:
         pos, cash = prev.values["position"], prev.values["cash"]
         avg = prev.values["avg_price"]
         want = []
-        opened = False
+        opened, start = False, o
+
+        def enter(side, raw):
+            nonlocal cash, pos, avg, opened
+            px = raw + side * adv
+            kind, v = sp["size"]
+            q = side * v if kind == "units" else (side * (v / (px * pv)) if kind == "notional"
+                                                  else side * ((v / 100.0 * cash) / (px * pv)))
+            if m and not sp["im"]:
+                i = m["initial"] if side > 0 else (m["initial_short"] or m["initial"])
+                qmax = max((cash - order) / ((px * pv) * (i + rate) + unit), 0.0) if cash > 0 else 0.0
+                if abs(q) > qmax:
+                    q = side * qmax
+            if q != 0.0:
+                want.append(("entry", px))
+                cash, pos, avg, opened = cash - comm(q, px), q, px, True
+
         for it in prev.intents:
             if it["type"] == "market" and it["reason"] == "entry":
-                side = it["side"]
                 if pos != 0.0:
                     px = o - np.sign(pos) * adv
-                    cash = cash + pos * (px - avg) - (rate * abs(pos) * px + unit * abs(pos) + order)
+                    cash = cash + pos * pv * (px - avg) - comm(pos, px)
                     want.append(("reverse", px))
-                px = o + side * adv
-                kind, v = sp["size"]
-                q = side * v if kind == "units" else (side * (v / px) if kind == "notional"
-                                                      else side * ((v / 100.0 * cash) / px))
-                if m:
-                    i = m["initial"] if side > 0 else (m["initial_short"] or m["initial"])
-                    if sp["im"]:
-                        i = None  # the series' value isn't in the step: only the fill's existence is checked
-                    if i is not None:
-                        qmax = max((cash - order) / (px * (i + rate) + unit), 0.0) if cash > 0 else 0.0
-                        if abs(q) > qmax:
-                            q = side * qmax
-                if q != 0.0:
-                    want.append(("entry", px))
-                    cash, pos, avg, opened = cash - (rate * abs(q) * px + unit * abs(q) + order), q, px, True
+                    pos = 0.0
+                enter(it["side"], o)
+            elif it["type"] == "limit" and it["reason"] == "entry" and pos == 0.0:
+                side, lim = it["side"], it["price"]
+                gap, touch = ((o <= lim, lo <= lim) if side > 0 else (o >= lim, h >= lim))
+                if gap or touch:
+                    enter(side, o if gap else lim)
+                    start = o if gap else lim
             elif it["type"] == "market" and it["reason"] == "exit":
                 want.append(("exit", o - np.sign(pos) * adv))
                 pos = 0.0
@@ -745,15 +894,15 @@ def replay_failures(sp, s, df, steps) -> list:
                 level, stop = math.nan, math.nan  # brackets are never active on their fill bar; the level is
                 if m:
                     mm = m["maintenance"] if side > 0 else (m["maintenance_short"] or m["maintenance"])
-                    level = ((pos * avg - cash) / (pos * (1 - mm)) if side > 0
-                             else (cash - pos * avg) / (-pos * (1 + mm)))
-                    level = level if (side < 0 or level > 0) else math.nan
+                    w = abs(pos) * pv
+                    level = ((w * avg - cash) / (w * (1 - mm)) if side > 0 else (cash + w * avg) / (w * (1 + mm)))
+                    level = grid_level(level, tick, side > 0) if (side < 0 or level > 0) else math.nan
             else:
                 level = prev.margin["level"] if m else math.nan
                 stops = [it["price"] for it in prev.intents if it["type"] == "stop"]
                 stop = stops[0] if stops else math.nan
-            if level == level and abs(level - o) <= 1e-9 * abs(o):
-                prev = st  # a tie at the open floats can't resolve
+            if level == level and abs(level - start) <= 1e-9 * abs(start):
+                prev = st  # a tie where the path starts: floats can't resolve it
                 continue
             cands = [(x, k) for x, k in ((stop, "stop"), (level, "liquidation")) if x == x]
             if cands:
@@ -762,8 +911,8 @@ def replay_failures(sp, s, df, steps) -> list:
                     x, k = max(cands, key=lambda a: (a[0], a[1] == "stop"))
                 else:
                     x, k = min(cands, key=lambda a: (a[0], a[1] != "stop"))
-                if (o <= x) if side > 0 else (o >= x):
-                    want.append((k, o - side * adv))
+                if (start <= x) if side > 0 else (start >= x):
+                    want.append((k, start - side * adv))
                 elif (lo <= x) if side > 0 else (h >= x):
                     want.append((k, x - side * adv))
         got = [(f["kind"], f["price"]) for f in st.expected_fills if f["kind"] != "close"]
@@ -784,8 +933,10 @@ def hand(rows, *, size=units(100), capital=10_000.0, margin=None, policy="ignore
     fields = {k for r in rows for k in r} - {"o", "h", "l", "c"}
 
     def rules(open: P, high: P, low: P, close: P, sig: Ratio, ex: Bool, moc_: Bool, im_: Ratio, mm_: Ratio,
-              brw_: Ratio, fund_: Price, volume: Volume) -> Orders:
+              brw_: Ratio, fund_: Price, volume: Volume, lim_: P) -> Orders:
         f = {}
+        if "lim_" in fields:
+            f["entry_type"] = limit(lim_)
         if "im_" in fields:
             f["initial_margin"] = im_
         if "mm_" in fields:
@@ -806,7 +957,7 @@ def hand(rows, *, size=units(100), capital=10_000.0, margin=None, policy="ignore
                        "low": [r.get("l", r["o"]) for r in rows], "close": [r.get("c", r["o"]) for r in rows]},
                       index=pd.date_range(start, periods=len(rows), freq=freq))
     for col, default in (("sig", 0.0), ("ex", 0.0), ("moc_", 0.0), ("im_", math.nan), ("mm_", math.nan),
-                         ("brw_", 5.0), ("fund_", 0.0), ("volume", math.inf)):
+                         ("brw_", 5.0), ("fund_", 0.0), ("volume", math.inf), ("lim_", math.nan)):
         df[col] = [r.get(col, default) for r in rows]
     return s, df, quiet(s.backtest, df, engine="python")
 
@@ -881,6 +1032,68 @@ class Hand(unittest.TestCase):
         self.assertEqual(len(r.trades), 1)
         self.assertEqual((r.trades["entry_bar"].iat[0], r.trades["exit_bar"].iat[0]), (1, 1))
         self.assertEqual([f["kind"] for f in orders.fills(r.bars.iloc[1].to_dict())], ["entry", "liquidation"])
+
+    def test_a_limit_filled_inside_the_bar_starts_its_path_at_the_fill(self):
+        """9,000 units, initial 1.1%, maintenance 1%, slippage 0.5, a buy limit at 99.5; the bar opens at 99.8 and
+        trades to 99.4. The entry fills at 100.0 with L = (9,000 * 100 - 10,000) / (9,000 * 0.99) = 99.888...;
+        at the fill the price (99.5) is already past L, so the position is liquidated there: 99.5 - 0.5 = 99.0,
+        cash 1,000. (Read from the open, 99.8 - 0.5 = 99.3 and cash 3,700: a fill before the position existed.)"""
+        kw = dict(size=units(9000), margin=M(0.011, 0.01, 0.0), costs=Costs(slippage=0.5))
+        _, _, r = hand([bar(100, sig=1, lim_=99.5), bar(99.8, 99.8, 99.4, 99.6), bar(99.6)], **kw)
+        b = r.bars
+        self.assertEqual((b["entry_price"].iat[1], b["exit_reason"].iat[1]), (100.0, LIQ))
+        self.assertEqual(b["exit_price"].iat[1], 99.0)
+        self.assertEqual(b["cash"].iat[1], 1_000.0)
+        # a limit filled above its level: the path from the fill reaches L at the low, and fills at L
+        _, _, r = hand([bar(100, sig=1, lim_=99.95), bar(99.98, 99.98, 99.4, 99.6), bar(99.6)],
+                       size=units(9000), margin=M(0.011, 0.01, 0.0))
+        L = (9000.0 * 99.95 - 10_000.0) / (9000.0 * (1.0 - 0.01))
+        self.assertEqual((r.bars["exit_reason"].iat[1], r.bars["exit_price"].iat[1]), (LIQ, L))
+        # the short mirror: a sell limit at 100.5 fills at 100.0; L = 100.11 is behind the fill: liquidated at
+        # 100.5 + 0.5 = 101.0
+        _, _, r = hand([bar(100, sig=-1, lim_=100.5), bar(100.2, 100.6, 100.2, 100.4), bar(100.4)], **kw)
+        self.assertEqual((r.bars["exit_reason"].iat[1], r.bars["exit_price"].iat[1]), (LIQ, 101.0))
+        self.assertEqual(r.bars["cash"].iat[1], 1_000.0)
+        # with design 0021's impact (k = 0.001, the bar's volume 72,000): the entry and the forced liquidation
+        # both move by impact on the bar's running total; the liquidation still starts at the limit's price
+        cap = Capacity(max_participation=1.0, impact=0.001)
+        _, _, r = hand([bar(100, sig=1, lim_=99.5, volume=1e9), bar(99.8, 99.8, 99.4, 99.6, volume=72_000.0),
+                        bar(99.6)], capacity=cap, **kw)
+        b = r.bars
+        self.assertEqual(b["entry_price"].iat[1], 99.5 + (0.5 + 99.5 * (0.001 * math.sqrt(9000.0 / 72_000.0))))
+        self.assertEqual(b["exit_reason"].iat[1], LIQ)
+        self.assertEqual(b["exit_price"].iat[1], 99.5 - (0.5 + 99.5 * (0.001 * math.sqrt(18_000.0 / 72_000.0))))
+
+    def test_forgive_after_the_bars_funding(self):
+        """A short of 100 at 100, maintenance 10%, fee 9%: liquidated at 181.82 with 181.82 left; the bar's
+        funding of -5 per unit costs the short 500 (it held the position after the open): -318.18, floored at 0
+        with deficit="forgive" and counted."""
+        _, _, r = hand([bar(100, sig=-1), bar(100), bar(150, 190, 150, 170, fund_=-5.0), bar(170)],
+                       margin=M(fee=9.0, deficit="forgive"), bar="1D")
+        b = r.bars
+        L = (10_000.0 + 100.0 * 100.0) / (100.0 * (1.0 + 0.1))
+        left = 10_000.0 - 100.0 * (L - 100.0) - 0.09 * (100.0 * L)
+        self.assertAlmostEqual(left, 181.8181818181818, places=8)
+        self.assertEqual(b["exit_reason"].iat[2], LIQ)
+        self.assertEqual(b["cash"].iat[2], 0.0)
+        self.assertAlmostEqual(b["forgiven"].iat[2], 500.0 - left, places=8)
+        self.assertAlmostEqual(b["forgiven"].iat[2], 318.1818181818182, places=8)
+        self.assertAlmostEqual(r.trades["pnl"].iat[0], -10_000.0, places=8)  # the trade lost the sleeve, no more
+
+    def test_a_resting_short_limit_is_cancelled_when_unborrowable(self):
+        """A sell limit placed while borrowable, then a close with a NaN borrow rate: cancelled there (counted),
+        so a later bar that reaches it fills nothing."""
+        rows = [bar(100, sig=-1, lim_=105.0, brw_=5.0), bar(100, 101, 99, 100, brw_=math.nan),
+                bar(104, 110, 103, 106), bar(106)]
+        _, _, r = hand(rows, borrow_pct=5.0)
+        b = r.bars
+        self.assertEqual(list(b["borrow_refused"]), [0.0, 1.0, 0.0, 0.0])
+        self.assertTrue(b["entry_price"].isna().all())
+        self.assertEqual(b["position"].iat[3], 0.0)
+        # borrowable throughout: the same limit fills at 105
+        rows[1]["brw_"] = 5.0
+        _, _, r = hand(rows, borrow_pct=5.0)
+        self.assertEqual(r.bars["entry_price"].iat[2], 105.0)
 
     def test_a_reversal_then_a_liquidation(self):
         """A reversing broker without market-on-close has two exit slots once margin is on: the reversal at
@@ -1110,8 +1323,13 @@ class Hand(unittest.TestCase):
         self.assertAlmostEqual(r.bars["funding"].iat[1], 3 * 0.0001 * 100.0, places=15)
 
     def test_a_bar_mismatch_warns(self):
-        s, df, _ = hand([bar(100), bar(100)], bar="1h")
+        """Funding reads `bar=`: a mismatch with the data warns W0951; a strategy without funding doesn't."""
+        s, df, _ = hand([bar(100, fund_=0.0), bar(100)], bar="1h")
         with self.assertWarnsRegex(WeirWarning, orders.BAR_SPACING_CODE):
+            s.backtest(df, engine="python")
+        s, df, _ = hand([bar(100), bar(100)], bar="1h", borrow_pct=5.0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", WeirWarning)
             s.backtest(df, engine="python")
 
     def test_live_steps(self):
@@ -1162,14 +1380,12 @@ class Corpus(unittest.TestCase):
     def test_the_reference(self):
         ties = bars = 0
         for sp, s, df, res in single_corpus() + panel_corpus():
-            if sp["tick"]:
-                continue
             with self.subTest(seed=sp["seed"]):
                 self.assertEqual(reference_failures(sp, s, df, res), [])
             ties += reference_failures.ties
             bars += len(df)
-        print(f"\nreference: {bars} bars, {ties} ties floats can't resolve (compared up to the tie)")
-        self.assertLess(ties, 4)
+        print(f"\nreference: {bars} bars, {ties} ties floats can't resolve (each followed the broker's way)")
+        self.assertLess(ties, 30)  # followed, not skipped: the bound only says they stay rare
 
     def test_invariants(self):
         for sp, s, df, res in single_corpus():
@@ -1187,7 +1403,7 @@ class Corpus(unittest.TestCase):
             # funding only, a fixed size and no costs, so the long's and the short's fills mirror each other
             sp = dict(sp, margin=None, im=False, mm=False, borrow_pct=None, brw=False, cash_pct=None, fund=True,
                       bar="1h", size=("units", 10.0), stop=None, rate=0.0, unit=0.0, order=0.0, slip=0.0, tick=None,
-                      policy="reverse", use_exit=False, use_moc=False)
+                      policy="reverse", use_exit=False, use_moc=False, limit=False, capacity=None, pv=1.0)
             d = single_data(sp)
             t = np.arange(len(d))
             d["sig"] = np.where(t % 17 == 0, np.where(t % 34, 1.0, -1.0), 0.0)
@@ -1248,25 +1464,25 @@ class Guarantees(unittest.TestCase):
 
     def test_causality(self):
         rng = np.random.default_rng(4)
-        for sp, s, df, res in single_corpus()[:20]:
-            if sp["tick"]:
-                continue
+        for sp, s, df, res in single_corpus()[:24]:
             cut = int(rng.integers(0, len(df)))
-            noisy = perturb(df, np.arange(len(df)) > cut, np.random.default_rng(sp["seed"]))
+            noisy = perturb(df, np.arange(len(df)) > cut, np.random.default_rng(sp["seed"]), sp["tick"])
             with self.subTest(seed=sp["seed"]):
                 self.assertTrue(same(matrix(quiet(s.backtest, noisy, engine="python"))[: cut + 1],
                                      matrix(res)[: cut + 1]))
 
     def test_the_replay(self):
-        checked = 0
+        checked = ticked = limits = 0
         for sp, s, df, res in single_corpus():
-            if sp["tick"]:
+            if sp["capacity"] is not None:
                 continue
             _, steps, _ = quiet(live_bars, s, df)
             with self.subTest(seed=sp["seed"]):
                 self.assertEqual(replay_failures(sp, s, df, steps), [])
-            checked += 1
-        self.assertGreater(checked, 15)
+            checked, ticked, limits = checked + 1, ticked + bool(sp["tick"]), limits + sp["limit"]
+        self.assertGreater(checked, 30)
+        self.assertGreaterEqual(ticked, 5)
+        self.assertGreaterEqual(limits, 5)
 
     def test_sleeves_alone(self):
         """A sleeve with no delisting equals its instrument run alone (each sleeve is its own account, D2)."""
@@ -1310,6 +1526,11 @@ class FundingPerBar(unittest.TestCase):
                 continue
             for j in range(len(t)):
                 if t[j] + bar_us >= k[i] and (j == 0 or t[j - 1] + bar_us < k[i]):
+                    if "mark" not in ev:  # no price to mark at on a NaN close: the next row with one
+                        while j < len(t) and close[j] != close[j]:
+                            j += 1
+                        if j == len(t):
+                            break
                     mark = ev["mark"].iat[i] if "mark" in ev else close[j]
                     x = ev["rate"].iat[i] * mark if "mark" in ev else ev["rate"].iat[i] * close[j]
                     if x == x:
@@ -1328,6 +1549,7 @@ class FundingPerBar(unittest.TestCase):
             keep[0] = True
             idx = idx[keep]
             frame = pd.DataFrame({"close": rng.integers(90, 110, len(idx)).astype(float)}, index=idx)
+            frame.loc[rng.random(len(idx)) < 0.15, "close"] = np.nan  # bars without a price
             n = int(rng.integers(0, 60))
             span = (idx[-1] - idx[0]) + pd.Timedelta(freq) * 2
             known = idx[0] - pd.Timedelta(freq) + pd.to_timedelta(rng.integers(0, int(span / pd.Timedelta("1ms")), n),
@@ -1345,6 +1567,13 @@ class FundingPerBar(unittest.TestCase):
             with self.subTest(case=case):
                 for a, b in zip(got, want):
                     self.assertLessEqual(abs(a - b), 1e-15 * max(1.0, abs(b)))
+
+    def test_a_nan_close_carries_its_settlements(self):
+        """Without marks, a settlement on a bar whose close is NaN is charged on the next bar with a close."""
+        idx = pd.date_range("2024-01-01", periods=4, freq="1D")
+        frame = pd.DataFrame({"close": [10.0, math.nan, math.nan, 20.0]}, index=idx)
+        ev = pd.DataFrame({"known_at": [idx[1] + pd.Timedelta("1D")], "rate": [0.1]})
+        self.assertEqual(list(funding_per_bar(ev, frame, bar="1D")), [0.0, 0.0, 0.0, 2.0])
 
     def test_neumaier_in_event_order(self):
         self.assertEqual(neumaier([1e16, 1.0, -1e16]), 1.0)
@@ -1400,6 +1629,37 @@ class Refusals(unittest.TestCase):
             with self.subTest(field=field), self.assertRaisesRegex(WeirError, msg):
                 Strategy(rules, "f").ir
 
+    def test_bar_alone_does_nothing(self):
+        """`bar=` without funding charges nothing: no financing block, no hidden clock, saveable."""
+        def rules(open: Price, high: Price, low: Price, close: Price) -> Orders:
+            return Orders(entry=1.0)
+        plain, with_bar = Strategy(rules, "p"), Strategy(rules, "p", bar="1D")
+        self.assertFalse(with_bar.ir.margin)
+        self.assertEqual(with_bar.inputs, plain.inputs)
+        self.assertEqual(with_bar.ir.to_text(), plain.ir.to_text())
+
+        def funded(open: Price, high: Price, low: Price, close: Price, f: Price) -> Orders:
+            return Orders(entry=1.0, funding=f)
+        self.assertTrue(Strategy(funded, "f", bar="1D").ir.margin)
+
+    def test_an_input_named_t(self):
+        """A strategy whose own input is called `t` (not a Time) keeps it: `t=` in `update` is that input."""
+        def rules(open: Price, high: Price, low: Price, close: Price, t: Ratio) -> Orders:
+            return Orders(entry=where(t > 0.0, 1.0, 0.0))
+        s = Strategy(rules, "t", borrow_pct=3.0)
+        self.assertIn(("_t", weir.Time), s.inputs)
+        live = s.live(engine="python")
+        step = live.update(open=100.0, high=100.0, low=100.0, close=100.0, t=1.0,
+                           _t=pd.Timestamp("2024-01-01"))
+        self.assertEqual(step.values["next_entry"], 1.0)
+
+    def test_the_missing_clock_names_what_the_user_wrote(self):
+        s, df, _ = hand([bar(100), bar(100)], borrow_pct=3.0)
+        with self.assertRaises(KeyError) as e:
+            s.backtest(df.reset_index(drop=True), engine="python")
+        self.assertIn("borrow_pct=", str(e.exception))
+        self.assertNotIn("`_t`", str(e.exception))
+
     def test_the_hidden_clock(self):
         """Financing reads the frame's DatetimeIndex (a hidden `_t`), or the strategy's own Time input."""
         s = hand([bar(100)], borrow_pct=3.0)[0]
@@ -1446,8 +1706,9 @@ def all_failures(n_single=12, n_panel=3) -> dict:
             res = quiet(s.backtest, df, engine="python")
             out["reference"] += reference_failures(sp, s, df, res)[:1]
             out["invariants"] += invariant_failures(sp, s, res, df)[:1]
-            _, steps, _ = quiet(live_bars, s, df)
-            out["replay"] += replay_failures(sp, s, df, steps)[:1]
+            if sp["capacity"] is None:  # the matcher doesn't model 0021's impact
+                _, steps, _ = quiet(live_bars, s, df)
+                out["replay"] += replay_failures(sp, s, df, steps)[:1]
         except Exception as e:  # a broken broker can break the readers: a catch too
             out["reference"].append(f"{type(e).__name__}: {e}")
     for seed in range(100, 100 + n_panel):
@@ -1661,6 +1922,40 @@ class PlantedBugs(unittest.TestCase):
                 out[self.o_capped] = 1.0
             return r
         self.caught(mock.patch.object(B, "_margin_cut", margin_cut), {"hand", "reference"})
+
+    def test_a_limits_level_read_from_the_open(self):
+        """The level's path started at the open for a limit filled inside the bar (the finding of LUC-106's
+        review): a gap "through" the level before the position existed."""
+        orig, opens = engine_py.tv_exit_fill, {}
+
+        def step(self, args):
+            opens["o"] = args[0]
+            return _orig["step"](self, args)
+
+        def tv(side, o, h, l, stop, target, ticked=False):
+            return orig(side, opens.get("o", o), h, l, stop, target, ticked)
+        with mock.patch.object(engine_py, "tv_exit_fill", tv):
+            self.caught(mock.patch.object(B, "step", step), {"hand", "reference"})
+
+    def test_no_forgiveness_after_the_bars_funding(self):
+        def financing(self, t, u_open, c, b, f, out):
+            forgive = getattr(self, "forgive", False)
+            self.forgive = False
+            try:
+                return _orig["_financing"](self, t, u_open, c, b, f, out)
+            finally:
+                self.forgive = forgive
+        self.caught(mock.patch.object(B, "_financing", financing), {"hand"})
+
+    def test_a_resting_short_limit_kept_when_unborrowable(self):
+        def step(self, args):
+            pend, lim = self.pend, self.pend_limit
+            out = _orig["step"](self, args)
+            if (self.financing and pend < 0.0 and lim == lim and self.pend == 0.0 and self.qty == 0.0
+                    and math.isnan(out[4]) and out[self.o_funding + 3] == 1.0):
+                self.pend, self.pend_limit, out[self.o_funding + 3] = pend, lim, 0.0
+            return out
+        self.caught(mock.patch.object(B, "step", step), {"hand", "reference"})
 
     def test_a_clamp_counted_as_a_tick_overflow(self):
         def rates(self, i, m, out):

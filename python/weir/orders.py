@@ -347,7 +347,10 @@ def _duration_us(x, what) -> int:
 def _financing_params(borrow_pct, cash_pct, funding_pct, funding_every, bar) -> tuple | None:
     """Design 0022's financing block (§5.1): borrow and carry (fractions a year), funding (a fraction per
     settlement), the settlement grid and the bar (µs); None when no financing argument is given."""
-    if all(x is None for x in (borrow_pct, cash_pct, funding_pct, funding_every, bar)):
+    if all(x is None for x in (borrow_pct, cash_pct, funding_pct, funding_every)):
+        # nothing to charge: `bar=` alone does nothing until `Orders(funding=)` reads it (``Strategy._margin_args``)
+        if bar is not None:
+            _duration_us(bar, "bar")
         return None
     b = 0.0 if borrow_pct is None else _finite(borrow_pct, "borrow_pct", low=0.0)
     k = 0.0 if cash_pct is None else _finite(cash_pct, "cash_pct", low=0.0)
@@ -442,7 +445,9 @@ class Strategy(Signal):
         self.borrow_pct, self.cash_pct, self.funding_pct = borrow_pct, cash_pct, funding_pct
         self.funding_every, self.bar = funding_every, bar
         self._financing_params = _financing_params(borrow_pct, cash_pct, funding_pct, funding_every, bar)
+        self._funding_used = funding_pct is not None  # constant funding, or (once traced) an Orders(funding=) series
         self._time_name = None
+        self._no_clock = False  # set when `bar=` was given but nothing reads the clock (see below)
         self._entries_from_data = _entries_from_data
         self._resolved_signature = _resolved_signature
         if sleeves is not None:
@@ -460,6 +465,11 @@ class Strategy(Signal):
         self.costs = costs if costs is not None else Costs()
         self.capital = float(capital)
         super().__init__(fn, name, annotation_locals=annotation_locals)
+        if self.bar is not None and self._financing_params is None and self._time_name == self.TIME_INPUT:
+            # `bar=` alone, and the rules return no `funding=`: nothing is charged, so the program is today's
+            # (no hidden clock, no financing block): compile it again without the clock
+            self._no_clock, self._time_name = True, None
+            super().__init__(fn, name, annotation_locals=annotation_locals)
 
     @property
     def bar_columns(self) -> list:
@@ -752,6 +762,10 @@ class Strategy(Signal):
                          ["`bar=` is the bar length (e.g. `bar=\"1D\"`): it says which bar a settlement belongs to "
                           "(design 0022, D10)"]))
             return None, None
+        if o.funding is not None:
+            self._funding_used = True
+            if self._financing_params is None:  # `bar=` and a funding series, and nothing else: funding alone
+                self._financing_params = (0.0, 0.0, 0.0, 0.0, float(_duration_us(self.bar, "bar")))
         margin_args = ()
         if self.margin is not None:
             im = self._series(o.initial_margin, "initial_margin", Ratio, math.nan)
@@ -777,9 +791,10 @@ class Strategy(Signal):
             inputs = inputs + [(self.ENTRY_INPUT, Ratio)]
         if self.sleeves:
             inputs = inputs + [(self.DELIST_INPUT, Bool)]
-        if self._financing_params is not None:
+        if self._financing_params is not None or (self.bar is not None and not self._no_clock):
             # design 0022: the broker accrues on the clock: the strategy's own Time input, else a hidden one
-            # (the frame's DatetimeIndex, the panel's timestamps, the live panel's `t`)
+            # (the frame's DatetimeIndex, the panel's timestamps, the live panel's `t`). With `bar=` alone, the
+            # clock is provisional: `__init__` drops it if the rules return no `funding=`
             own = [n for n, ty in inputs if ty is not None and ty.is_time and not n.startswith("_")]
             if own:
                 self._time_name = own[0]
@@ -836,7 +851,16 @@ class Strategy(Signal):
     def _columns(self, data, cols):
         if self.sleeves and self.DELIST_INPUT not in cols and not _has_column(data, self.DELIST_INPUT):
             cols = {**cols, self.DELIST_INPUT: np.zeros(_length(data, cols))}  # one instrument: it never delists
-        return super()._columns(data, cols)
+        try:
+            return super()._columns(data, cols)
+        except KeyError as e:
+            if self._time_name != self.TIME_INPUT or f"`{self.TIME_INPUT}`" not in str(e):
+                raise
+            what = [n for n, v in (("borrow_pct=", self.borrow_pct), ("cash_pct=", self.cash_pct),
+                                   ("funding_pct=", self.funding_pct)) if v is not None] or ["Orders(funding=)"]
+            raise KeyError(f"`{self.name}` charges financing ({', '.join(what)}; design 0022), which accrues on "
+                           "the bars' times: pass a frame with a DatetimeIndex (or a panel indexed by timestamp), "
+                           "or give the strategy a `t: Time` input of its own") from None
 
     def _panel_defaults(self, long, g) -> None:
         """The delisting flags, unless given: an instrument whose last row comes
@@ -1336,7 +1360,7 @@ def _warn_margin(strategy, summary, stacklevel=3) -> None:
 def _warn_bar_spacing(strategy, times_us_per_instrument, stacklevel=3) -> None:
     """``bar=`` against the data's spacing: the most common gap between consecutive bars of any instrument
     (design 0022, §4: "a mismatch warns")."""
-    if strategy.bar is None or strategy._financing_params is None:
+    if strategy.bar is None or not strategy._funding_used:  # only funding reads `bar=` (D10)
         return
     gaps = [np.diff(np.asarray(t, dtype=np.int64)) for t in times_us_per_instrument if len(t) > 1]
     gaps = np.concatenate(gaps) if gaps else np.array([], dtype=np.int64)
@@ -1705,7 +1729,7 @@ class LiveStrategy(LiveSignal):
         if named and self.signal.sleeves and Strategy.DELIST_INPUT not in named:
             named = {**named, Strategy.DELIST_INPUT: 0.0}
         if named and self.signal._time_name == Strategy.TIME_INPUT and Strategy.TIME_INPUT not in named \
-                and "t" in named:
+                and "t" in named and "t" not in [n for n, _ in self.signal.inputs]:  # an input of its own wins
             named = {**named, Strategy.TIME_INPUT: named["t"]}
             named.pop("t")
         v = self.signal._pad_values(super().update(*values, **named))
