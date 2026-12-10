@@ -113,6 +113,32 @@ def _snapshot(s, df, engine) -> str:
     return _sha(live.state_bytes().replace(NEG_NAN, POS_NAN).hex())
 
 
+def snapshot_dump(name, engine) -> str:
+    """A failed snapshot digest's evidence: every f64 the state writes (its byte offset and bits) and the
+    snapshot's hex, from the Python engine's writer (a Rust snapshot is read back and written again by it)."""
+    import struct
+
+    from weir import load_state
+    from weir import snapshot as snap
+
+    s, df = next((s, df) for n, s, df in cases() if n == name)
+    live = s.live(engine=engine)
+    live.warmup(df.iloc[: len(df) // 2])
+    raw = live.state_bytes()
+    fields, orig = [], snap.Writer.f64
+
+    def f64(self, v):
+        fields.append(f"{len(self.out)}:{struct.pack('>d', v).hex()}")
+        return orig(self, v)
+
+    snap.Writer.f64 = f64
+    try:
+        load_state(s, raw, engine="python").state_bytes()
+    finally:
+        snap.Writer.f64 = orig
+    return f"{name} {engine} snapshot {raw.hex()}\nf64 fields {' '.join(fields)}"
+
+
 def digests() -> dict:
     engines = ["python", "rust"] if weir.engine() == "rust" else ["python"]
     out = {}

@@ -1083,7 +1083,10 @@ class Compatibility(unittest.TestCase):
             for key, want in before[name].items():
                 if key in d or not key.endswith("_rust"):
                     with self.subTest(name=name, key=key):
-                        self.assertEqual(d.get(key), want, f"{name}: `{key}` differs from main before LUC-104")
+                        msg = f"{name}: `{key}` differs from main before LUC-104"
+                        if key.startswith("snapshot_") and d.get(key) != want:
+                            msg += "\n" + quiet(capacity_compat.snapshot_dump, name, key[len("snapshot_"):])
+                        self.assertEqual(d.get(key), want, msg)
         self.assertGreater(sum("snapshot_python" in d for d in before.values()), 60)
 
     def test_bars_have_one_schema(self):
