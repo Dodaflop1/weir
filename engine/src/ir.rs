@@ -752,7 +752,7 @@ fn make_rolling(op: &str, a: &[usize], p: &[f64], version: u32, ln: usize) -> Re
                 Op::Tw(Timed::Order(TimeOrder::new(w, Order::new(kind, q, interp, method, ascending, pct, 0))), a[0], a[1])
             } else {
                 let n = window(&p[1..], ln)?;
-                let o = Order::new(kind, q, interp, method, ascending, pct, n);
+                let o = Order::new(kind, q, interp, method, ascending, pct, 0); // room: `RollOrder::new`
                 Op::St(Stateful::RollOrder(RollOrder::new(n, o)), a[0])
             }
         }

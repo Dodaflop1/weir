@@ -25,7 +25,7 @@ use std::cmp::Ordering;
 use std::collections::VecDeque;
 
 use crate::cs::{planted, Bug};
-use crate::kernels::{check_ring, clone_deque, load_time_pairs, save_pairs, Loaded, Neumaier, MAX_COUNTER,
+use crate::kernels::{check_ring, clone_deque, Slots, load_time_pairs, save_pairs, Loaded, Neumaier, MAX_COUNTER,
                      NAN};
 use crate::snapshot::{Reader, Writer};
 
@@ -225,7 +225,7 @@ impl Order {
 #[derive(Clone, Debug)]
 pub struct RollOrder {
     n: usize,
-    buf: Vec<f64>,
+    buf: Slots<f64>,
     head: usize,
     count: usize,
     nans: usize,
@@ -234,16 +234,25 @@ pub struct RollOrder {
 
 impl RollOrder {
     pub(crate) fn new(n: usize, o: Order) -> Self {
-        let mut o = o;
-        o.sorted.reserve(n);
-        RollOrder { n, buf: vec![0.0; n], head: 0, count: 0, nans: 0, o }
+        let mut k = RollOrder { n, buf: Slots::new(n, 0.0), head: 0, count: 0, nans: 0, o };
+        k.sorted_room();
+        k
+    }
+
+    /// The sorted window holds at most as many values as the ring has slots
+    /// written: room for as many as the ring has, so it grows only with it.
+    #[cold]
+    #[inline(never)]
+    fn sorted_room(&mut self) {
+        let s = &mut self.o.sorted;
+        s.reserve_exact(self.buf.room().saturating_sub(s.len()));
     }
 
     #[inline(always)]
     pub fn step(&mut self, x: f64) -> f64 {
         let n = self.n;
         if self.count == n {
-            let old = self.buf[self.head];
+            let old = self.buf.get(self.head);
             if old.is_nan() {
                 self.nans -= 1;
             } else {
@@ -252,7 +261,10 @@ impl RollOrder {
         } else {
             self.count += 1;
         }
-        self.buf[self.head] = x;
+        self.buf.set(self.head, x);
+        if self.o.sorted.capacity() < self.buf.room() {
+            self.sorted_room(); // the ring grew (warming up)
+        }
         if x.is_nan() {
             self.nans += 1;
             if planted(Bug::NanInserted) {
@@ -274,7 +286,7 @@ impl RollOrder {
     // Snapshots: the ring, its head, the values seen and the NaNs. The sorted
     // window is rebuilt from the ring, so an inconsistent one can't be loaded.
     pub(crate) fn save(&self, w: &mut Writer) {
-        w.f64s(&self.buf);
+        self.buf.save(w);
         w.usize(self.head);
         w.usize(self.count);
         w.usize(self.nans);
@@ -284,12 +296,13 @@ impl RollOrder {
     }
 
     pub(crate) fn load(&mut self, r: &mut Reader) -> Loaded {
-        r.f64s_into(&mut self.buf)?;
+        self.buf.load(r)?;
         self.head = r.usize()?;
         self.count = r.usize()?;
         self.nans = r.usize()?;
-        let window = check_ring(r, &self.buf, self.head, self.count, self.nans)?;
+        let window = check_ring(r, self.buf.written(), self.head, self.count, self.nans)?;
         rebuild_sorted(&mut self.o.sorted, window.iter().copied());
+        self.sorted_room();
         if planted(Bug::SortedWindowSaved) {
             let k = r.len(8)?;
             self.o.sorted.clear();
@@ -686,8 +699,8 @@ pub struct RollCo {
     kind: u8,
     n: usize,
     has_x: bool,
-    bx: Vec<f64>,
-    by: Vec<f64>,
+    bx: Slots<f64>,
+    by: Slots<f64>,
     head: usize,
     count: usize,
     /// Incomplete pairs in the window.
@@ -701,7 +714,7 @@ pub struct RollCo {
 
 impl RollCo {
     pub(crate) fn new(kind: u8, n: usize, has_x: bool) -> Self {
-        RollCo { kind, n, has_x, bx: vec![0.0; n], by: vec![0.0; n], head: 0, count: 0, nans: 0, infs: 0, row: 0,
+        RollCo { kind, n, has_x, bx: Slots::new(n, 0.0), by: Slots::new(n, 0.0), head: 0, count: 0, nans: 0, infs: 0, row: 0,
                  m: CoMoments::new() }
     }
 
@@ -716,7 +729,7 @@ impl RollCo {
         };
         let n = self.n;
         if self.count == n {
-            let (ox, oy) = (self.bx[self.head], self.by[self.head]);
+            let (ox, oy) = (self.bx.get(self.head), self.by.get(self.head));
             match pair_kind(ox, oy) {
                 1 => self.nans -= 1,
                 2 => self.infs -= 1,
@@ -725,8 +738,8 @@ impl RollCo {
         } else {
             self.count += 1;
         }
-        self.bx[self.head] = x;
-        self.by[self.head] = y;
+        self.bx.set(self.head, x);
+        self.by.set(self.head, y);
         match pair_kind(x, y) {
             1 => self.nans += 1,
             2 => self.infs += 1,
@@ -738,7 +751,7 @@ impl RollCo {
             if self.count == n {
                 // periodic exact recompute, oldest first (head 0 is the oldest)
                 let RollCo { bx, by, m, .. } = self;
-                m.recompute(bx.iter().zip(by.iter()).map(|(&a, &b)| (a, b)).filter(|&(a, b)| pair_kind(a, b) == 0));
+                m.recompute(bx.written().iter().zip(by.written()).map(|(&a, &b)| (a, b)).filter(|&(a, b)| pair_kind(a, b) == 0));
             }
         }
         if self.count < n || self.nans > 0 || self.infs > 0 {
@@ -761,7 +774,8 @@ impl RollCo {
                 // stop before the tick that wraps the head (it recomputes) and at a pair that isn't finite
                 let (mut m, mut head, mut row) = (self.m, self.head, self.row);
                 let (kind, has_x) = (self.kind, self.has_x);
-                let (bx, by) = (&mut self.bx[..n], &mut self.by[..n]);
+                // the window is full, so every slot is written
+                let (bx, by) = (&mut self.bx.written_mut()[..n], &mut self.by.written_mut()[..n]);
                 while i < ys.len() && head + 1 < n {
                     let y = ys[i];
                     let x = if has_x { xs[i] } else { row as f64 };
@@ -790,9 +804,9 @@ impl RollCo {
     }
 
     pub(crate) fn save(&self, w: &mut Writer) {
-        for (&a, &b) in self.bx.iter().zip(&self.by) {
-            w.f64(a);
-            w.f64(b);
+        for i in 0..self.n {
+            w.f64(self.bx.get(i));
+            w.f64(self.by.get(i));
         }
         w.usize(self.head);
         w.usize(self.count);
@@ -805,9 +819,13 @@ impl RollCo {
 
     pub(crate) fn load(&mut self, r: &mut Reader) -> Loaded {
         let n = self.n;
-        for i in 0..n {
-            self.bx[i] = r.f64()?;
-            self.by[i] = r.f64()?;
+        // all n pairs are kept, the room following the bytes read (`Slots::load`)
+        self.bx.clear();
+        self.by.clear();
+        for _ in 0..n {
+            let (x, y) = (r.f64()?, r.f64()?);
+            self.bx.load_next(x);
+            self.by.load_next(y);
         }
         self.head = r.usize()?;
         self.count = r.usize()?;
@@ -820,7 +838,7 @@ impl RollCo {
         let (head, count) = (self.head, self.count);
         r.check(head < n && count <= n && (count == n || head == count), "a ring position outside its buffer")?;
         r.check(self.row <= MAX_RUN, "a row counter out of range")?;
-        let (bx, by) = (&self.bx, &self.by);
+        let (bx, by) = (self.bx.written(), self.by.written());
         let kinds = |want: u8| (0..count).filter(|&i| pair_kind(bx[i], by[i]) == want).count();
         r.check(self.nans == kinds(1) && self.infs == kinds(2) && k == kinds(0), "pair counts that don't match the window")?;
         // the window's slots, oldest first
@@ -1002,7 +1020,7 @@ impl Co {
 #[derive(Clone, Debug)]
 struct Ring {
     n: usize,
-    buf: Vec<f64>,
+    buf: Slots<f64>,
     head: usize,
     count: usize,
     nans: usize,
@@ -1010,7 +1028,7 @@ struct Ring {
 
 impl Ring {
     fn new(n: usize) -> Self {
-        Ring { n, buf: vec![0.0; n], head: 0, count: 0, nans: 0 }
+        Ring { n, buf: Slots::new(n, 0.0), head: 0, count: 0, nans: 0 }
     }
 
     /// Add `x`; true when the window is full and NaN-free. `head` is then the oldest value.
@@ -1018,13 +1036,13 @@ impl Ring {
     fn push(&mut self, x: f64) -> bool {
         let n = self.n;
         if self.count == n {
-            if self.buf[self.head].is_nan() {
+            if self.buf.get(self.head).is_nan() {
                 self.nans -= 1;
             }
         } else {
             self.count += 1;
         }
-        self.buf[self.head] = x;
+        self.buf.set(self.head, x);
         if x.is_nan() {
             self.nans += 1;
         }
@@ -1036,18 +1054,18 @@ impl Ring {
     }
 
     fn save(&self, w: &mut Writer) {
-        w.f64s(&self.buf);
+        self.buf.save(w);
         w.usize(self.head);
         w.usize(self.count);
         w.usize(self.nans);
     }
 
     fn load(&mut self, r: &mut Reader) -> Loaded {
-        r.f64s_into(&mut self.buf)?;
+        self.buf.load(r)?;
         self.head = r.usize()?;
         self.count = r.usize()?;
         self.nans = r.usize()?;
-        check_ring(r, &self.buf, self.head, self.count, self.nans).map(|_| ())
+        check_ring(r, self.buf.written(), self.head, self.count, self.nans).map(|_| ())
     }
 }
 
@@ -1069,7 +1087,7 @@ impl RollMeanDev {
             return NAN;
         }
         let Ring { n, buf, head, .. } = &self.r;
-        let (n, head) = (*n, *head);
+        let (n, head, buf) = (*n, *head, buf.written()); // full: every slot written
         let oldest_first = buf[head..].iter().chain(&buf[..head]);
         let mut s = Neumaier::default();
         for &v in oldest_first.clone() {
@@ -1112,7 +1130,7 @@ impl RollWeighted {
             return NAN;
         }
         let head = self.r.head; // one past the newest
-        let (before, after) = self.r.buf.split_at(head);
+        let (before, after) = self.r.buf.written().split_at(head); // full: every slot written
         let mut acc = 0.0;
         // newest first: the slots before `head` backwards, then the ones from the end back to `head`
         for (&wi, &v) in self.w.iter().rev().zip(before.iter().rev().chain(after.iter().rev())) {

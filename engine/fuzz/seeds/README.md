@@ -21,3 +21,9 @@ word, for the parser's flag-word and capacity paths.
 `from_ir/margin_flag_word` is a whole program too (IR 16, design 0022):
 `tests/golden/v16_margin.weir-ir`, whose broker line sets the flag word's
 margin and financing bits, for the parser's checks of their params.
+
+`from_ir/huge_windows` is a whole program too (IR 14): every count-window
+kernel over the largest window a file may declare, 999,999,999 ticks (the
+same program as `long_windows` in `engine/tests/common/mod.rs`). Loading it
+reserved 8 to 16 GB a kernel and aborted under `-rss_limit_mb=2048`
+(LUC-107); now its windows grow only as they fill.
