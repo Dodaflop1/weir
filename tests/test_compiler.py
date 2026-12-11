@@ -253,6 +253,18 @@ class PandasSettings(unittest.TestCase):
 
         self.assertEqual(plain.ir, restated.ir)
 
+        @signal
+        def numpy_restated(t: weir.Time, close: Price) -> {"a": Price, "b": Price}:
+            return {"a": close.rolling(20, min_periods=np.int64(20)).mean(),
+                    "b": close.rolling("5min", min_periods=np.float64(1.0)).max()}
+
+        self.assertEqual(plain.ir, numpy_restated.ir)
+
+        def bool_min_periods(t: weir.Time, close: Price):
+            return close.rolling("5min", min_periods=True).max()
+
+        self.assertEqual(codes(bool_min_periods), ["W0301"])
+
     def test_adjust_other_than_what_weir_computes_is_refused(self):
         def span_adjusted(close: Price):
             return close.ewm(span=10, adjust=True).mean()
@@ -285,6 +297,15 @@ class PandasSettings(unittest.TestCase):
                     "b": close.ewm(halflife="30s", times=t, adjust=True).mean()}
 
         self.assertEqual(plain.ir, restated.ir)
+
+        for mp in (0, 1, np.int64(0), np.float64(1.0)):
+            @signal
+            def warmup(t: weir.Time, close: Price) -> {"a": Price, "b": Price}:
+                return {"a": close.ewm(span=10, min_periods=mp, adjust=np.False_).mean(),
+                        "b": close.ewm(halflife="30s", times=t, min_periods=mp, adjust=np.True_).mean()}
+
+            with self.subTest(min_periods=mp):
+                self.assertEqual(plain.ir, warmup.ir)
 
 
 class IRTests(unittest.TestCase):
