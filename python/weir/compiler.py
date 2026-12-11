@@ -1373,7 +1373,8 @@ class Signal:
             # `session_open` / `session_close` read two fields (time of day and local date): name them once
             session = fld == "time_of_day" or (fld == "local_date" and loc is not None and any(
                 f == "time_of_day" and l == loc for (f, _, _), l in zip(self.ir.derived, self.ir.derived_locs)))
-            what = "`session_open` / `session_close`" if session else f"`{fld}({self.inputs[src][0]}, {tz!r})`"
+            what = ("`session_open` / `session_close`" if session or fld in ("session_end", "to_session_end")
+                    else f"`{fld}({self.inputs[src][0]}, {tz!r})`")
             if what in seen:
                 continue
             seen.add(what)

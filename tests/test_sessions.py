@@ -203,6 +203,73 @@ class CalendarClose(unittest.TestCase):
         got = self.run_all(calendar_close(ny_calendar()), regular_hours(days=3))
         self.assertEqual(list(got[:7]), [0, 0, 0, 0, 0, 0, 1])
 
+    def fired(self, idx, got):
+        return list(idx.tz_convert(NY)[got == 1.0].strftime("%Y-%m-%d %H:%M"))
+
+    def test_a_stream_starting_mid_session_closes_its_first_session(self):
+        """Review of #147: the first session seen only in part (data from 12:30,
+        a live process started at 11:00) still closes, as the fixed-time form does."""
+        idx = regular_hours(days=3)
+        for start in ("2024-01-01 12:30", "2024-01-01 11:30"):
+            part = idx[idx >= pd.Timestamp(start, tz=NY)]
+            got = self.run_all(calendar_close(ny_calendar()), part)
+            fixed = make(NY, "09:30", "16:00", "1h").backtest(t=part)["close"].to_numpy()
+            with self.subTest(start=start):
+                self.assertEqual(self.fired(part, got), ["2024-01-01 15:30", "2024-01-02 15:30", "2024-01-03 15:30"])
+                self.assertTrue((got == fixed).all())
+
+    def test_a_stream_starting_on_the_last_bar_closes_there(self):
+        idx = regular_hours(days=3)
+        part = idx[idx >= pd.Timestamp("2024-01-01 15:30", tz=NY)]
+        got = self.run_all(calendar_close(ny_calendar()), part)
+        self.assertEqual(self.fired(part, got)[0], "2024-01-01 15:30")
+        self.assertEqual(got[0], 1.0)
+
+    def test_a_half_day_seen_in_part_closes_on_its_last_bar(self):
+        idx = regular_hours(days=300, early_close=HALF_DAYS)
+        part = idx[idx >= pd.Timestamp("2024-07-03 11:30", tz=NY)]
+        got = self.run_all(calendar_close(ny_calendar()), part)
+        self.assertEqual(self.fired(part, got)[0], "2024-07-03 12:30")
+
+    def test_a_lane_listing_mid_session_closes_its_first_session(self):
+        idx = regular_hours(days=3)
+        rows = [(u, "OLD") for u in idx] + [(u, "NEW") for u in idx if u >= pd.Timestamp("2024-01-01 12:30", tz=NY)]
+        panel = pd.DataFrame({"timestamp": [u for u, _ in rows], "instrument": [i for _, i in rows]})
+        panel = panel.sort_values(["timestamp", "instrument"]).set_index(["timestamp", "instrument"])
+        panel["x"] = 1.0
+        cal = ny_calendar()
+
+        @signal
+        def closes(t: Time, x: Ratio) -> Ratio:
+            return where(session_close(t, bar="1h", calendar=cal), x, 0.0)
+
+        @signal
+        def fixed(t: Time, x: Ratio) -> Ratio:
+            return where(session_close(t, "16:00", NY, bar="1h"), x, 0.0)
+
+        want = fixed.backtest(panel)
+        for engine in ENGINES:
+            got = closes.backtest(panel, engine=engine)
+            with self.subTest(engine=engine):
+                self.assertEqual(got.xs("NEW", level=1).loc[pd.Timestamp("2024-01-01 15:30", tz=NY)], 1.0)
+                self.assertTrue((got.to_numpy() == want.to_numpy()).all())
+            live = closes.live(universe=["OLD", "NEW"], engine=engine)
+            for ts, g in panel.groupby(level=0):
+                out = live.update(ts, {inst: {"x": 1.0} for inst in g.index.get_level_values(1)})
+                for inst, v in out.items():
+                    self.assertEqual(v, got.loc[(ts, inst)], (engine, ts, inst))
+
+    def test_no_timeframe_rules_apply(self):
+        """Built from calendar fields, not a timeframe: no W0909 for a last bar running past the close, and rows
+        closer than `bar` are allowed."""
+        idx = regular_hours(days=5)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", weir.WeirWarning)
+            calendar_close(ny_calendar()).backtest(t=idx)
+        dense = pd.DatetimeIndex(sorted(set(idx) | {u + pd.Timedelta("30min") for u in idx}))
+        got = calendar_close(ny_calendar()).backtest(t=dense)["close"].to_numpy()
+        self.assertEqual(self.fired(dense, got)[0], "2024-01-01 15:00")
+
     @unittest.skipIf(xcals is None, "exchange_calendars is not installed")
     def test_exchange_calendar(self):
         xnys = xcals.get_calendar("XNYS", start="2024-01-01", end="2024-12-31")
@@ -246,6 +313,13 @@ class CalendarClose(unittest.TestCase):
 
         def lagged_t(t: Time):
             return where(session_close(lag(t, 1), bar="1h", calendar=cal), 1.0, 0.0)
+
+        with self.assertRaises(weir.WeirError) as e:
+            calendar_close(cal).save(os.devnull)
+        self.assertIn("W0501", str(e.exception))
+        self.assertIn("session_close", str(e.exception))
+        with self.assertRaises(ValueError):   # outside the calendar's range (2023-06 to 2025)
+            calendar_close(cal).backtest(t=pd.DatetimeIndex([pd.Timestamp("2026-03-02 10:30", tz=NY)]))
 
         for fn, code in [(both, "W0301"), (neither, "W0301"), (unknown, "W0212"), (lagged_t, "W0206")]:
             with self.subTest(fn.__name__):

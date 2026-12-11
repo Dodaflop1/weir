@@ -1828,7 +1828,10 @@ def days(n) -> Expr:
 # weir.clock), and reach the engines as extra input columns. The timezone
 # is a string, so it lives in this table and the node keeps its index.
 CALENDAR_FIELDS = ("year", "month", "day_of_month", "weekday", "hour", "minute", "minute_of_day", "local_date",
-                   "time_of_day")
+                   "time_of_day", "session_end", "to_session_end")
+# `session_end` / `to_session_end` (`session_close(..., calendar=)`): the close of the calendar's session
+# holding the row, and the µs left to it (NaN outside every session). Their "time zone" names the calendar's
+# "1D" table, `"<label> #<table id>"`.
 TIMEZONES: list[str] = []
 
 
@@ -1937,11 +1940,11 @@ def session_close(t, at=None, tz="UTC", *, bar, calendar=None) -> Expr:
     instead of ``at`` (an exchange code such as ``"XNYS"``, ``"FX"`` or a
     :class:`weir.Calendar`) to close each session at the calendar's own close,
     13:00 on an NYSE half day: then it is true on the first bar of a session
-    whose end reaches that session's close (``timeframe("1D", calendar=...,
-    bar=bar).closed``, on a bar that lies in the session). Like a timeframe, a
-    backtest then checks that rows are at least ``bar`` apart and that the
-    calendar covers the data, and warns W0909 for a bar that runs past the
-    close."""
+    whose end reaches that session's close, a session seen only in part
+    included. A row outside every session (pre-market, a lunch break) is never
+    a close, and a timestamp outside the calendar's range is an error. Like
+    the fixed form, it reads hidden calendar fields computed in Python, so a
+    program using it can't be ``save()``-d."""
     loc = caller_loc()
     if calendar is not None:
         return _calendar_close(t, at, tz, bar, calendar, loc)
@@ -1960,24 +1963,49 @@ def session_close(t, at=None, tz="UTC", *, bar, calendar=None) -> Expr:
 
 
 def _calendar_close(t, at, tz, bar, calendar, loc) -> Expr:
-    """``session_close(t, bar=, calendar=)``: the calendar's daily bucket closes
-    on this bar, and the bar lies in it (``t`` before the bucket's end). A
-    session whose last bars are missing closes on the next session's first
-    row; that row is not a session close."""
+    """``session_close(t, bar=, calendar=)``: true on the first bar of each
+    session whose end (``t + bar``) reaches that session's close, the end of
+    the calendar's ``"1D"`` bucket holding ``t``. Two hidden calendar fields,
+    computed in Python like ``time_of_day``, carry the close and the time left
+    to it, so a session seen only in part (data or a live process starting
+    mid-session, a lane listing mid-session) closes too, and a row outside
+    every session (or a session whose last bars are missing) never does."""
     if at is not None:
         report(Diagnostic("W0301", "`session_close` takes either `at` or `calendar=`, not both", loc,
                           f"at = {at!r}", ["with `calendar=`, each session closes at the calendar's own close "
                                            "(13:00 on an NYSE half day): drop `at`"]))
         return _poison(loc)
     if not isinstance(t, Expr) or t.ty.is_error or not t.ty.is_time or t.op != "input":
-        return _calendar("time_of_day", t, tz, loc)   # reports W0206 and returns a poison
-    from .timeframes import timeframe
-    day = timeframe("1D", bar=bar, calendar=calendar, tz=tz, t=t)
-    if day._clock is None:
+        if not (isinstance(t, Expr) and t.ty.is_error):
+            what = (f"a `{type(t).__name__}`" if not isinstance(t, Expr) else
+                    "a timestamp computed from the input" if t.ty.is_time else f"a {t.ty.name} series")
+            report(Diagnostic("W0206", f"`session_close` needs the timestamp input itself, not {what}", loc, "here",
+                              ["pass the `Time` input directly; for an earlier bar write "
+                               "`lag(session_close(t, bar=..., calendar=...), k)`"]))
         return _poison(loc)
-    closed, end = day._clock.node("closed", loc=loc), day._clock.node("end", loc=loc)
-    inside = _where(Expr("isnan", (end,), (), Bool, loc), False, _binary("lt", t, end, loc), loc)  # NaN before the first close
-    return _logic("and", closed, inside, loc)
+    from . import calendars as cals
+    bar_us = _duration_us(bar, "session_close", loc, "bar length")
+    try:
+        tab = cals.table_for(cals.resolve(calendar, tz), "1D", 86_400_000_000.0)
+        tab.bounds()                                   # an empty or broken calendar fails now
+    except cals.CalendarError as e:
+        report(Diagnostic("W0212", str(e), loc, "calendar=", e.hints or
+                          ['e.g. `calendar="XNYS"`, `calendar="FX"` or a `Calendar` object']))
+        return _poison(loc)
+    if bar_us is None:
+        return _poison(loc)
+    key = f"{tab.label} #{tab.id}"
+    if key not in TIMEZONES:
+        TIMEZONES.append(key)
+    tz_i = float(TIMEZONES.index(key))
+    close = Expr("cal", (t,), (float(CALENDAR_FIELDS.index("session_end")), tz_i), Ratio, loc)
+    left = Expr("cal", (t,), (float(CALENDAR_FIELDS.index("to_session_end")), tz_i), Ratio, loc)
+    # NaN outside every session: never reached
+    reached = _where(Expr("isnan", (left,), (), Bool, loc), False, _binary("le", left, bar_us, loc), loc)
+    prev_close, prev = _lag(close, 1, loc, "lag"), _lag(reached, 1, loc, "lag")
+    new_session = _where(Expr("isnan", (prev_close,), (), Bool, loc), True, _binary("ne", close, prev_close, loc), loc)
+    before = _where(Expr("isnan", (prev,), (), Bool, loc), False, prev, loc)
+    return _logic("and", reached, _logic("or", new_session, Expr("not", (before,), (), Bool, loc), loc), loc)
 
 
 # ---------------------------------------------------------------------------

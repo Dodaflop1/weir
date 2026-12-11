@@ -1066,6 +1066,36 @@ def table_for(calendar: Calendar, kind: str, period: float, hours: str = "regula
     return _TABLES[i]
 
 
+def session_ends(table: Table, us) -> np.ndarray:
+    """For ``session_close(..., calendar=)``: the end of the bucket of ``table``
+    that holds each timestamp (inside one of its parts), NaN for a timestamp
+    between sessions. A timestamp outside the table's range raises, as a
+    timeframe does (§3.7)."""
+    us = np.asarray(us, dtype=np.float64)
+    out = np.full(us.shape, np.nan)
+    ok = ~np.isnan(us)
+    if not ok.any():
+        return out
+    table.check(us[ok], "t")
+    lo, hi = float(us[ok].min()), float(us[ok].max())
+    k0 = table._years_near(lo)
+    k1 = min(table.last_year, (EPOCH + _dt.timedelta(microseconds=int(hi) + 3 * DAY_US)).year)
+    ps, pe, be = [], [], []
+    for k in range(k0, k1 + 1):
+        _, e, _, pstart, pend, pb = table._piece(k)
+        ps.append(np.asarray(pstart, dtype=np.float64))
+        pe.append(np.asarray(pend, dtype=np.float64))
+        be.append(np.asarray(e, dtype=np.float64)[np.asarray(pb, dtype=np.intp)])
+    ps, pe, be = (np.concatenate(a) for a in (ps, pe, be))
+    if not len(pe):
+        return out
+    x = us[ok]
+    j = np.minimum(np.searchsorted(pe, x, side="right"), len(pe) - 1)   # the first part ending after t
+    inside = (pe[j] > x) & (ps[j] <= x)
+    out[ok] = np.where(inside, be[j], np.nan)
+    return out
+
+
 def get_table(i: int) -> Table:
     """The table a `tf` node names by its ``table`` parameter."""
     return _TABLES[int(i)]
