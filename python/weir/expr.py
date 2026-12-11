@@ -209,10 +209,10 @@ class Expr:
         return _where(isnan(self), value, self, loc)
 
     def rolling(self, window, center: bool = False, min_periods=None, t=None):
-        return Rolling(self, window, center, caller_loc(), t)
+        return Rolling(self, window, center, caller_loc(), t, min_periods)
 
-    def ewm(self, span=None, adjust: bool = False, halflife=None, times=None, **kw):
-        return _Ewm(self, span, halflife, times, caller_loc())
+    def ewm(self, span=None, adjust=None, halflife=None, times=None, **kw):
+        return _Ewm(self, span, halflife, times, caller_loc(), adjust, kw)
 
     # full-sample reductions: always lookahead inside a signal
     def mean(self):
@@ -263,11 +263,13 @@ class Expr:
 class Rolling:
     """``x.rolling(n).mean()`` etc., for people coming from pandas."""
 
-    def __init__(self, x, window, center, loc, t=None):
+    def __init__(self, x, window, center, loc, t=None, min_periods=None):
         self.x, self.window, self.loc, self.t = x, window, loc, t
         if center:
             report(Diagnostic("W0104", "lookahead bias: centred window uses future ticks", loc,
                               "center=True", ["Weir windows always end at the current tick; drop `center=True`"]))
+        if min_periods is not None:
+            _check_min_periods(window, min_periods, loc)
 
     def _go(self, op):
         return _rolling(op, self.x, self.window, caller_loc() or self.loc, self.t)
@@ -309,9 +311,51 @@ class Rolling:
         return _co("rolling_corr", CO_CORR, other, self.x, self.window, caller_loc() or self.loc, self.t)
 
 
+def _check_min_periods(window, min_periods, loc) -> None:
+    """``rolling(n, min_periods=)``: Weir's windows have one rule, pandas'
+    default: a tick window is NaN until it holds ``n`` ticks, a time window
+    skips NaNs and needs one value. ``min_periods`` may only restate it
+    (LUC-115: it used to be accepted and ignored)."""
+    timed = _is_duration(window)
+    want = 1 if timed else window
+    if isinstance(min_periods, (int, float)) and not isinstance(min_periods, bool) and min_periods == want:
+        return
+    rule = ("a time window skips NaNs and is NaN only when it holds no value (`min_periods=1`)" if timed else
+            f"a window of {window!r} ticks is NaN until it holds {window!r} ticks (`min_periods={window!r}`)")
+    report(Diagnostic("W0301", f"`rolling(min_periods={min_periods!r})` is not supported", loc,
+                      f"min_periods = {min_periods!r}",
+                      [f"Weir has pandas' default rule only: {rule}; drop `min_periods`",
+                       "for a warm-up that ends earlier, use a shorter window, or `expanding_mean(x)` / "
+                       "`cumsum(x)` until the window fills (`where(bars_since(...) < n, ..., ...)`)"]))
+
+
+def _ewm_error(message, loc, label, hints) -> None:
+    report(Diagnostic("W0301", message, loc, label, hints))
+
+
 class _Ewm:
-    def __init__(self, x, span, halflife, times, loc):
+    """``x.ewm(span=n).mean()`` is ``ema(x, n)`` (pandas ``adjust=False``), and
+    ``x.ewm(halflife=h, times=t).mean()`` is ``ema(x, halflife=h, t=t)``
+    (pandas ``adjust=True``). Any other setting is refused, never ignored
+    (LUC-115)."""
+
+    def __init__(self, x, span, halflife, times, loc, adjust=None, kw=None):
         self.x, self.span, self.halflife, self.times, self.loc = x, span, halflife, times, loc
+        if kw:
+            names = ", ".join(f"`{k}=`" for k in kw)
+            hint = ("write the span: `alpha = 2 / (span + 1)`, so `span = 2 / alpha - 1`; `com = (span - 1) / 2`"
+                    if {"alpha", "com"} & set(kw) else
+                    "an `ema` is NaN on a NaN tick and carries on after it; it has no warm-up period")
+            _ewm_error(f"`ewm` does not support {names}", loc, ", ".join(kw), [hint, "use `span=` or "
+                       "`halflife=` with `times=`"])
+        if adjust is not None:
+            timed = halflife is not None
+            if bool(adjust) != timed:
+                _ewm_error(f"`ewm(adjust={adjust!r})` is not supported with "
+                           + ("`halflife=`" if timed else "`span=`"), loc, f"adjust = {adjust!r}",
+                           ["Weir's `ewm(halflife=, times=)` is pandas' `adjust=True`" if timed else
+                            "Weir's `ewm(span=)` is pandas' `adjust=False` (the recursive form, "
+                            "`ema(x, span)`); drop `adjust`, or write `adjust=False`"])
 
     def mean(self):
         return ema(self.x, self.span, halflife=self.halflife, t=self.times)
