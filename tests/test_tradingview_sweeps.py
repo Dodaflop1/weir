@@ -223,8 +223,14 @@ class Report(unittest.TestCase):
         # the control: 100 runs, a sample of 200, seed 0, from bar 50
         self.assertEqual({k: calls["ctl"][k] for k in ("runs", "sample", "seed", "start")},
                          dict(runs=100, sample=200, seed=0, start=50))
-        self.assertIn("best-vs-best random-entry control (3 runs, a sample of 9 settings", text)
-        self.assertIn("control caveat: not interpreted", text)
+        c = calls["ctl_out"]
+        self.assertIn("best-vs-best random-entry control (3 runs of one shared shift of the sampled settings' real "
+                      "entries, a sample of 9 settings", text)
+        self.assertIn(f"the sample's best has Sharpe {c['sharpe']:+.2f} on its rebuilt entries", text)
+        self.assertIn("its backtest's, exactly" if c["sharpe"] == c["table_sharpe"]
+                      else f"its backtest: {c['table_sharpe']:+.2f}", text)
+        self.assertIn(f"the real best beats {c['percentile']:.0f}% of them", text)
+        self.assertNotIn("caveat", text)
 
     def test_check_row_fails_when_the_study_differs(self):
         spec = dict(sw.specs(DATA)["mom"])

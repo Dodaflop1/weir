@@ -113,7 +113,7 @@ static int contains(const char *haystack, const char *needle) {
 }
 
 #define MAX_ROWS 4096
-#define MAX_COLS 8
+#define MAX_COLS 32
 
 /* Rows of a .golden file: inputs, `->`, outputs, as hex bits. */
 static double g_in[MAX_COLS][MAX_ROWS], g_out[MAX_COLS][MAX_ROWS];
@@ -176,8 +176,8 @@ static void load_errors(void) {
     char buf[64];
     CHECK(weir_program_load(path_of("no-such-file.weir-ir")) == NULL, "a missing file loaded");
     CHECK(contains(weir_last_error(), "cannot read"), "missing file");
-    CHECK(weir_program_load(path_of("v14_future.weir-ir")) == NULL, "IR 14 loaded");
-    CHECK(contains(weir_last_error(), "unsupported IR version 14"), "future version");
+    CHECK(weir_program_load(path_of("v16_future.weir-ir")) == NULL, "IR 16 loaded");
+    CHECK(contains(weir_last_error(), "unsupported IR version 16"), "future version");
     CHECK(weir_program_load(path_of("v7_derived.weir-ir")) == NULL, "a calendar field loaded");
     CHECK(contains(weir_last_error(), "calendar field"), "derived line");
     CHECK(weir_program_from_ir("weir-ir 7\ninputs 1\n") == NULL, "a truncated file loaded");
@@ -205,6 +205,60 @@ static void check_refused(WeirStream *restored, const WeirSnapshotError *e, uint
     CHECK(e->kind == kind, "snapshot error kind %u, expected %u", e->kind, kind);
     CHECK(contains(weir_last_error(), needle), "weir_last_error lacks \"%s\"", needle);
     weir_stream_free(restored);
+}
+
+/* Design 0021's capacity broker (IR 15) from C: nothing new in the ABI. The
+ * golden program streams its 24 outputs bit for bit (the broker's 22, then
+ * the volume and the open reference), and a snapshot taken half way, with
+ * rests pending in the broker's state, restores and carries on. */
+static void capacity(void) {
+    WeirProgram *p = weir_program_load(path_of("v15_capacity.weir-ir"));
+    WeirStream *s, *c;
+    size_t n_in, n_out, rows, r, j, len;
+    uint8_t *snap;
+    double row[MAX_COLS], out[MAX_COLS];
+
+    CHECK(p != NULL, "v15_capacity: %s", weir_last_error());
+    if (!p) {
+        return;
+    }
+    n_in = weir_program_inputs(p);
+    n_out = weir_program_outputs(p);
+    CHECK(n_in == 7 && n_out == 24, "v15_capacity: %zu inputs, %zu outputs", n_in, n_out);
+    CHECK(weir_program_ir_version(p) == 15, "v15_capacity: IR %u", weir_program_ir_version(p));
+    if (n_in != 7 || n_out != 24) {
+        weir_program_free(p);
+        return;
+    }
+    rows = read_golden("v15_capacity.golden", n_in, n_out);
+    CHECK(rows >= 100, "v15_capacity: only %zu golden rows", rows);
+    s = weir_stream_new(p);
+    c = NULL;
+    for (r = 0; r < rows; r++) {
+        if (r == rows / 2) {
+            snap = take_snapshot(s, &len);
+            CHECK(snap != NULL, "v15_capacity: a snapshot");
+            if (snap) {
+                c = weir_stream_restore(p, snap, len, NULL);
+                CHECK(c != NULL, "v15_capacity: restore: %s", weir_last_error());
+                free(snap);
+            }
+            if (c) {
+                weir_stream_free(s);
+                s = c;
+            }
+        }
+        for (j = 0; j < n_in; j++) {
+            row[j] = g_in[j][r];
+        }
+        CHECK(weir_stream_update_into(s, row, n_in, out, n_out) == WEIR_OK, "v15_capacity: tick %zu", r);
+        for (j = 0; j < n_out; j++) {
+            CHECK(same(out[j], g_out[j][r]), "v15_capacity: output %zu at tick %zu: %016llx, golden %016llx", j, r,
+                  (unsigned long long)bits(out[j]), (unsigned long long)bits(g_out[j][r]));
+        }
+    }
+    weir_stream_free(s);
+    weir_program_free(p);
 }
 
 /* Snapshots: restoring part way through the golden rows still gives the
@@ -659,6 +713,7 @@ int main(int argc, char **argv) {
     selections("v8_panel_strategy.weir-ir");
     selections("v7_panel_cs.weir-ir");
     snapshots();
+    capacity();
     /* NULL handles are tolerated */
     weir_program_free(NULL);
     weir_stream_free(NULL);

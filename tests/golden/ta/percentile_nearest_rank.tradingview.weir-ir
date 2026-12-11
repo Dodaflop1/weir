@@ -1,0 +1,11 @@
+weir-ir 14
+signal percentile_nearest_rank
+input 0 close Price
+output 0 p19_10 Price
+output 1 p7_20 Price
+inputs 1
+nodes 3
+input 0 1 0.0
+rord 1 0 7 1.0 10.0 0.19 5.0 0.0 1.0 0.0
+rord 1 0 7 1.0 20.0 0.07 5.0 0.0 1.0 0.0
+outputs 2 1 2

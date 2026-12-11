@@ -8,6 +8,8 @@ on:
   push:
     branches: [main]
   pull_request:
+    # ready_for_review starts the full run when a draft is marked ready.
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 # Pull requests share a group per branch, so a new push cancels the outdated run.
@@ -38,7 +40,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Draft PRs skip macOS: GitHub has few macOS runners, and every draft push
+        # used to queue macOS jobs ahead of PRs that were ready to merge.
+        os: ${{ github.event.pull_request.draft && fromJSON('["ubuntu-latest", "windows-latest"]') || fromJSON('["ubuntu-latest", "macos-latest", "windows-latest"]') }}
         python: ["3.11", "3.13"]
     steps:
       - uses: actions/checkout@v7
@@ -47,14 +51,18 @@ jobs:
           python-version: ${{ matrix.python }}
       - uses: dtolnay/rust-toolchain@stable
       - name: Install Python dependencies
-        # the wheels workflow tests without polars, pyarrow and exchange_calendars (their tests skip)
-        run: python -m pip install numpy pandas polars pyarrow exchange_calendars
+        # the wheels workflow tests without polars, pyarrow and exchange_calendars (their tests skip);
+        # TA-Lib is weir.ta's second reference (design 0019, D11), with wheels for every runner here
+        run: python -m pip install numpy pandas polars pyarrow exchange_calendars "TA-Lib==0.8.4" "pytest>=8" "pytest-xdist>=3.6"
       - name: Build the Rust engine
         run: python scripts/build_engine.py
       - name: Check the Rust engine is the one under test
         run: python -c "import sys; sys.path.insert(0, 'python'); import weir; assert weir.engine() == 'rust', weir.engine()"
       - name: Run tests
-        run: python -m unittest discover -s tests -v
+        # The whole suite, in parallel on every core (pytest-xdist; tests/conftest.py
+        # gives each worker its own temporary directory). Same tests as
+        # `python -m unittest discover -s tests`.
+        run: python -m pytest tests -n auto --dist loadscope -p no:cacheprovider -p no:randomly -ra -q --durations=20 --disable-warnings
       - name: Run examples
         shell: bash
         run: |
@@ -63,3 +71,16 @@ jobs:
           # the mistakes example must fail to compile, with 5 errors
           ! PYTHONPATH=python python examples/mistakes.py 2> err.txt
           grep -q "failed to compile (5 errors)" err.txt
+      # The C header's macOS smoke test (c-api.yml runs it on Linux and Windows).
+      # It runs here rather than in a job of its own: GitHub runs few macOS jobs
+      # at once, and each extra one queues the others. build_engine.py above has
+      # already built weir-capi, so this only compiles smoke.c.
+      - name: C smoke test (compile and run smoke.c against weir.h)
+        # Runs even when the tests failed, so its result is never hidden behind theirs.
+        if: ${{ !cancelled() && runner.os == 'macOS' && matrix.python == '3.11' }}
+        shell: bash
+        run: |
+          cargo build --release -p weir-capi
+          cc -std=c11 -Wall -Wextra -Werror -pedantic -I engine-capi/include engine-capi/tests/c/smoke.c \
+             -L target/release -lweir_engine -lm -Wl,-rpath,"$PWD/target/release" -o smoke
+          ./smoke tests/golden
