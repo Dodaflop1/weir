@@ -14,6 +14,7 @@ modes produce bit-identical results by construction.
 
 from __future__ import annotations
 
+import bisect
 import math
 import operator
 from collections import deque
@@ -986,7 +987,549 @@ class TimeEma:
         self.started = r.bool()
 
 
-TIME_OPS = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax", "tema"}
+TIME_OPS = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax", "tema", "trord", "trco"}
+
+
+# --- design 0019: rolling order statistics, co-moments and filters ----------------
+# The Rust kernels (engine/src/rolling.rs, phase 2 of design 0019) mirror these
+# operation for operation.
+def _tkey(v):
+    """IEEE total order without NaN (Rust's ``f64::total_cmp``): -0.0 sorts before +0.0."""
+    return (v, math.copysign(1.0, v))
+
+
+def _sorted_insert(s: list, x) -> None:
+    """Insert ``x`` (not NaN) into ``s``, the window's values in total order (D2)."""
+    bisect.insort(s, x, key=_tkey)  # equal keys are equal bits, so where among them doesn't matter
+
+
+def _sorted_remove(s: list, x) -> None:
+    """Remove one value with ``x``'s bits from ``s``: the first one in total order, so -0.0 and +0.0 stay apart."""
+    del s[bisect.bisect_left(s, _tkey(x), key=_tkey)]
+
+
+def _sorted_window(values) -> list:
+    return sorted((v for v in values if not _isnan(v)), key=_tkey)
+
+
+NEAREST_RANK_TOL = 2.0 ** -49  # 8 * 2^-52: the snap of `nearest_rank` (design 0019, D3)
+INTERP_LINEAR, INTERP_LOWER, INTERP_HIGHER, INTERP_NEAREST, INTERP_MIDPOINT, INTERP_NEAREST_RANK = range(6)
+
+
+def quantile_of(s: list, q, interp):
+    """The ``q`` quantile of the sorted values ``s`` (at least one): pandas'
+    ``roll_quantile`` expressions, then the nearest rank with its snap (D3)."""
+    k = len(s)
+    if k == 1:
+        return s[0]
+    if interp == INTERP_NEAREST_RANK:
+        p = q * k
+        r = math.floor(p + 0.5)
+        rank = r if abs(p - r) <= NEAREST_RANK_TOL * max(p, 1.0) else math.ceil(p)
+        return s[max(rank, 1) - 1]
+    f = q * (k - 1)
+    i = int(f)
+    if i == f:
+        return s[i]
+    if interp == INTERP_LINEAR:
+        lo, hi = s[i], s[i + 1]
+        return lo + (hi - lo) * (f - i)
+    if interp == INTERP_LOWER:
+        return s[i]
+    if interp == INTERP_HIGHER:
+        return s[i + 1]
+    if interp == INTERP_NEAREST:  # round half to even on the index, as pandas
+        frac = f - i
+        if frac == 0.5:
+            return s[i] if i % 2 == 0 else s[i + 1]
+        return s[i] if frac < 0.5 else s[i + 1]
+    return (s[i] + s[i + 1]) / 2.0  # midpoint
+
+
+def rank_of(s: list, x, method, ascending, pct):
+    """pandas' ``rolling().rank()`` of ``x`` among the sorted values ``s`` (``x``
+    among them): numeric comparison, so -0.0 and +0.0 tie."""
+    k = len(s)
+    below = bisect.bisect_left(s, x)
+    upto = bisect.bisect_right(s, x)
+    if ascending:
+        lo, hi = below + 1, upto
+    else:
+        lo, hi = k - upto + 1, k - below
+    r = (lo + hi) / 2.0 if method == 0 else float(lo) if method == 1 else float(hi)
+    return r / k if pct else r
+
+
+class _Order:
+    """What an order statistic reads from the sorted window (params: kind, n or w, q, interp, method, ascending, pct)."""
+
+    def _setup(self, params):
+        kind, _, q, interp, method, ascending, pct = params
+        self.kind, self.q, self.interp, self.method = int(kind), q, int(interp), int(method)
+        self.ascending, self.pct = ascending != 0.0, pct != 0.0
+        self.sorted = []
+
+    def value(self, x):
+        s = self.sorted
+        k = len(s)
+        if self.kind == 2:
+            return NAN if _isnan(x) else rank_of(s, x, self.method, self.ascending, self.pct)
+        if k == 0:
+            return NAN
+        if self.kind == 1:
+            return quantile_of(s, self.q, self.interp)
+        m = k // 2  # the median: pandas' `roll_median_c`
+        if k % 2:
+            return s[m]
+        return (s[m] + s[m - 1]) / 2.0
+
+
+class RollOrder(_Order):
+    """Median, quantile or rank of the last n values (design 0019, §3.1): a ring
+    of the window and its non-NaN values sorted (binary search and insert). NaN
+    until n values are seen and while a NaN is in the window."""
+
+    def __init__(self, params):
+        self._setup(params)
+        self.n = n = int(params[1])
+        self.buf = [0.0] * n
+        self.head = 0
+        self.count = 0
+        self.nans = 0
+
+    def step(self, x):
+        n = self.n
+        if self.count == n:
+            old = self.buf[self.head]
+            if _isnan(old):
+                self.nans -= 1
+            else:
+                _sorted_remove(self.sorted, old)
+        else:
+            self.count += 1
+        self.buf[self.head] = x
+        if _isnan(x):
+            self.nans += 1
+        else:
+            _sorted_insert(self.sorted, x)
+        self.head += 1
+        if self.head == n:
+            self.head = 0
+        if self.count < n or self.nans > 0:
+            return NAN
+        return self.value(x)
+
+    # Snapshots: the ring, its head, the values seen and the NaNs. The sorted
+    # window is rebuilt from the ring, so an inconsistent one can't be loaded.
+    def save(self, w) -> None:
+        w.f64s(self.buf)
+        for v in (self.head, self.count, self.nans):
+            w.u64(v)
+
+    def load(self, r) -> None:
+        self.buf = r.f64s(self.n)
+        self.head, self.count, self.nans = r.u64(), r.u64(), r.u64()
+        self.sorted = _sorted_window(_check_ring(r, self.buf, self.head, self.count, self.nans))
+
+
+class TimeOrder(_Order):
+    """Median, quantile or rank over a time window ``(t - w, t]``, NaN values
+    skipped: a deque of (t, x) and the sorted values. NaN when the window is
+    empty; a rank is NaN when the current value is."""
+
+    def __init__(self, params):
+        self._setup(params)
+        self.w = params[1]
+        self.dq = deque()
+
+    def step(self, x, t):
+        if _isnan(t):
+            return NAN
+        dq = self.dq
+        edge = t - self.w
+        while dq and dq[0][0] <= edge:
+            _sorted_remove(self.sorted, dq.popleft()[1])
+        if not _isnan(x):
+            dq.append((t, x))
+            _sorted_insert(self.sorted, x)
+        return self.value(x)
+
+    def save(self, w) -> None:
+        _save_pairs(self.dq, w)
+
+    def load(self, r) -> None:
+        self.dq = _load_time_pairs(r)
+        self.sorted = _sorted_window(x for _, x in self.dq)
+
+
+class _CoMoments:
+    """Bivariate Welford add / remove on values shifted by a pivot per input,
+    and the exact two-pass recompute that re-centres both (design 0019, D5)."""
+
+    # A window that becomes constant by sliding keeps a rounding residue in Cxx (or Cyy) until the next
+    # recompute, so `Cxx <= 0` alone wouldn't make its slope NaN. As pandas' `roll_var` does with
+    # `num_consecutive_same_value`, the run of equal x (and of equal y) among the latest pairs added says
+    # when the window is constant: a run of at least k pairs makes Cxx (Cyy) exactly 0, and Cxy with it.
+    __slots__ = ("k", "px", "py", "mx", "my", "cxx", "cyy", "cxy", "lx", "ly", "rx", "ry")
+
+    def __init__(self):
+        self.k = 0
+        self.px = self.py = NAN
+        self.mx = self.my = self.cxx = self.cyy = self.cxy = 0.0
+        self.lx = self.ly = NAN  # the latest pair added
+        self.rx = self.ry = 0    # how many pairs in a row, ending with it, have its x (its y)
+
+    def _runs(self, x, y):
+        self.rx = min(self.rx + 1, _MAX_COUNTER) if x == self.lx else 1
+        self.ry = min(self.ry + 1, _MAX_COUNTER) if y == self.ly else 1
+        self.lx, self.ly = x, y
+
+    def add(self, x, y):
+        self._runs(x, y)
+        if self.k == 0:
+            self.px, self.py = x, y
+        dx, dy = x - self.px, y - self.py
+        self.k += 1
+        ex, ey = dx - self.mx, dy - self.my
+        self.mx += ex / self.k
+        self.my += ey / self.k
+        self.cxx += ex * (dx - self.mx)
+        self.cyy += ey * (dy - self.my)
+        self.cxy += ex * (dy - self.my)
+
+    def remove(self, x, y):
+        self.k -= 1
+        if self.k == 0:
+            self.mx = self.my = self.cxx = self.cyy = self.cxy = 0.0
+            return
+        dx, dy = x - self.px, y - self.py
+        ex, ey = dx - self.mx, dy - self.my
+        self.mx -= ex / self.k
+        self.my -= ey / self.k
+        self.cxx -= ex * (dx - self.mx)
+        self.cyy -= ey * (dy - self.my)
+        self.cxy -= ex * (dy - self.my)
+
+    def recompute(self, pairs: list):
+        """``pairs``: the window's finite complete pairs, oldest first. The pivots move to the oldest."""
+        if pairs:
+            self.px, self.py = pairs[0]
+        else:
+            self.px = self.py = NAN
+        px, py = self.px, self.py
+        k = len(pairs)
+        self.k = k
+        if k == 0:
+            self.mx = self.my = self.cxx = self.cyy = self.cxy = 0.0
+            return
+        sx, sy = _Neumaier(), _Neumaier()
+        for x, y in pairs:
+            sx.add(x - px)
+            sy.add(y - py)
+        mx, my = sx.value() / k, sy.value() / k
+        cxx, cyy, cxy = _Neumaier(), _Neumaier(), _Neumaier()
+        for x, y in pairs:
+            ex, ey = (x - px) - mx, (y - py) - my
+            cxx.add(ex * ex)
+            cyy.add(ey * ey)
+            cxy.add(ex * ey)
+        self.mx, self.my = mx, my
+        self.cxx, self.cyy, self.cxy = cxx.value(), cyy.value(), cxy.value()
+
+    def value(self, kind, has_x, x, y):
+        """Output ``kind`` (0 cov, 1 corr, 2 slope, 3 intercept, 4 fitted, 5 residual, 6 r2) at the current
+        ``(x, y)``, in the order of design 0019, §3.2. NaN with fewer than two pairs."""
+        k = self.k
+        if k < 2:
+            return NAN
+        cxx, cyy, cxy = self.cxx, self.cyy, self.cxy
+        if self.rx >= k:  # x constant in the window: exactly 0 (see the class comment)
+            cxx = cxy = 0.0
+        if self.ry >= k:
+            cyy = cxy = 0.0
+        if kind == 0:
+            return cxy / (k - 1)
+        if kind == 1 or kind == 6:
+            if cxx <= 0.0 or cyy <= 0.0:
+                return NAN
+            if kind == 1:
+                c = cxy / math.sqrt(cxx * cyy)
+                return -1.0 if c < -1.0 else 1.0 if c > 1.0 else c
+            r2 = cxy * cxy / (cxx * cyy)
+            return 1.0 if r2 > 1.0 else r2
+        if cxx <= 0.0:
+            return NAN
+        slope = cxy / cxx
+        if kind == 2:
+            return slope
+        ybar = self.my + self.py
+        if kind == 3 and has_x:
+            return ybar - slope * (self.mx + self.px)
+        fitted = ybar + slope * ((x - self.px) - self.mx)
+        return y - fitted if kind == 5 else fitted
+
+    def save(self, w) -> None:
+        for v in (self.px, self.py, self.mx, self.my, self.cxx, self.cyy, self.cxy, self.lx, self.ly):
+            w.f64(v)
+        w.u64(self.rx)
+        w.u64(self.ry)
+
+    def load(self, r) -> None:
+        (self.px, self.py, self.mx, self.my, self.cxx, self.cyy, self.cxy, self.lx,
+         self.ly) = (r.f64() for _ in range(9))
+        self.rx, self.ry = r.u64(), r.u64()
+
+    def check_runs(self, r, pairs: list) -> None:
+        """Loaded runs that agree with the window's finite complete ``pairs``, oldest first: the latest is
+        (lx, ly), and each run is the number of trailing pairs with its value, or more once it covers them all."""
+        r.check(self.rx <= _MAX_COUNTER and self.ry <= _MAX_COUNTER, "a run of equal values out of range")
+        if not pairs:
+            return
+        r.check(pairs[-1] == (self.lx, self.ly), "the latest pair differs from the window's")
+        for run, values, last in ((self.rx, [a for a, _ in pairs], self.lx), (self.ry, [b for _, b in pairs], self.ly)):
+            trailing = 0
+            for v in reversed(values):
+                if v != last:
+                    break
+                trailing += 1
+            r.check(min(run, len(values)) == trailing, "a run of equal values that doesn't match the window")
+
+
+def _pair_kind(x, y) -> int:
+    """0: a finite complete pair (in the moments); 1: an incomplete one (a NaN); 2: one with an infinity."""
+    if _isnan(x) or _isnan(y):
+        return 1
+    return 0 if math.isfinite(x) and math.isfinite(y) else 2
+
+
+class RollCo:
+    """Covariance, correlation or one output of the regression of y on x over
+    the last n ticks (design 0019, §3.2). Without ``x=`` (``has_x`` 0) x is the
+    row counter. A tick where either is NaN is an incomplete pair: NaN until n
+    ticks are seen and while an incomplete pair or an infinity is in the window.
+    Exact recompute (and re-centring) every n ticks, as ``RollVar``."""
+
+    def __init__(self, params):
+        kind, n, has_x = params
+        self.kind, self.n, self.has_x = int(kind), int(n), has_x != 0.0
+        self.bx = [0.0] * self.n
+        self.by = [0.0] * self.n
+        self.head = 0
+        self.count = 0
+        self.nans = 0  # incomplete pairs in the window
+        self.infs = 0  # complete pairs with an infinity
+        self.row = 0   # ticks seen: x without `x=`
+        self.m = _CoMoments()
+
+    def step(self, y, x):
+        if not self.has_x:
+            x = float(self.row)
+            self.row += 1
+        n, m = self.n, self.m
+        if self.count == n:
+            ox, oy = self.bx[self.head], self.by[self.head]
+            kind = _pair_kind(ox, oy)
+            if kind == 1:
+                self.nans -= 1
+            elif kind == 2:
+                self.infs -= 1
+            else:
+                m.remove(ox, oy)
+        else:
+            self.count += 1
+        self.bx[self.head], self.by[self.head] = x, y
+        kind = _pair_kind(x, y)
+        if kind == 1:
+            self.nans += 1
+        elif kind == 2:
+            self.infs += 1
+        else:
+            m.add(x, y)
+        self.head += 1
+        if self.head == n:
+            self.head = 0
+            if self.count == n:  # periodic exact recompute, oldest first (head 0 is the oldest)
+                m.recompute([(a, b) for a, b in zip(self.bx, self.by) if _pair_kind(a, b) == 0])
+        if self.count < n or self.nans > 0 or self.infs > 0:
+            return NAN
+        return m.value(self.kind, self.has_x, x, y)
+
+    def save(self, w) -> None:
+        for a, b in zip(self.bx, self.by):
+            w.f64(a)
+            w.f64(b)
+        for v in (self.head, self.count, self.nans, self.infs, self.m.k, self.row):
+            w.u64(v)
+        self.m.save(w)
+
+    def load(self, r) -> None:
+        n = self.n
+        pairs = [(r.f64(), r.f64()) for _ in range(n)]
+        self.bx, self.by = [a for a, _ in pairs], [b for _, b in pairs]
+        self.head, self.count, self.nans, self.infs, k, self.row = (r.u64() for _ in range(6))
+        self.m.load(r)
+        self.m.k = k
+        r.check(self.head < n and self.count <= n and (self.count == n or self.head == self.count),
+                "a ring position outside its buffer")
+        r.check(self.row <= _MAX_COUNTER, "a row counter out of range")
+        window = [_pair_kind(a, b) for a, b in pairs[:self.count]]
+        r.check(self.nans == window.count(1) and self.infs == window.count(2) and k == window.count(0),
+                "pair counts that don't match the window")
+        order = [(self.head + j) % n for j in range(n)] if self.count == n else range(self.count)
+        self.m.check_runs(r, [(self.bx[i], self.by[i]) for i in order if _pair_kind(self.bx[i], self.by[i]) == 0])
+        if not self.has_x:  # the counter's last values, oldest first
+            r.check(self.row >= self.count, "a row counter that doesn't match the window")
+            seen = [self.row - self.count + j for j in range(self.count)]
+            order = [(self.head + j) % n for j in range(self.count)] if self.count == n else range(self.count)
+            r.check(all(self.bx[i] == float(v) for i, v in zip(order, seen)), "a row counter that doesn't match "
+                    "the window")
+
+
+class TimeCo:
+    """``RollCo`` over a time window ``(t - w, t]``: incomplete pairs are
+    skipped, NaN with fewer than two pairs or while an infinity is in the
+    window. Without ``x=``, x is the time (us). Exact recompute whenever as many
+    steps have passed as the window holds pairs (as ``TimeVar``)."""
+
+    def __init__(self, params):
+        kind, w, has_x = params
+        self.kind, self.w, self.has_x = int(kind), w, has_x != 0.0
+        self.dq = deque()  # (t, x, y): complete pairs
+        self.infs = 0
+        self.since = 0
+        self.m = _CoMoments()
+
+    def step(self, y, x, t):
+        if _isnan(t):
+            return NAN
+        if not self.has_x:
+            x = t
+        dq, m = self.dq, self.m
+        edge = t - self.w
+        while dq and dq[0][0] <= edge:
+            _, ox, oy = dq.popleft()
+            if _pair_kind(ox, oy) == 0:
+                m.remove(ox, oy)
+            else:
+                self.infs -= 1
+        kind = _pair_kind(x, y)
+        if kind != 1:
+            dq.append((t, x, y))
+            if kind == 0:
+                m.add(x, y)
+            else:
+                self.infs += 1
+        self.since += 1
+        if self.since >= len(dq):
+            self.since = 0
+            m.recompute([(a, b) for _, a, b in dq if _pair_kind(a, b) == 0])
+        if self.infs > 0 or m.k < 2:
+            return NAN
+        return m.value(self.kind, self.has_x, x, y)
+
+    def save(self, w) -> None:
+        w.u64(len(self.dq))
+        for t, x, y in self.dq:
+            w.f64(t)
+            w.f64(x)
+            w.f64(y)
+        for v in (self.infs, self.since, self.m.k):
+            w.u64(v)
+        self.m.save(w)
+
+    def load(self, r) -> None:
+        dq = deque()
+        for _ in range(r.len(24)):
+            p = (r.f64(), r.f64(), r.f64())
+            r.check(not _isnan(p[0]) and _pair_kind(p[1], p[2]) != 1 and (self.has_x or p[1] == p[0]),
+                    "a window point that can't be there")
+            dq.append(p)
+        self.dq = dq
+        self.infs, self.since, k = r.u64(), r.u64(), r.u64()
+        self.m.load(r)
+        self.m.k = k
+        finite = sum(1 for _, a, b in dq if _pair_kind(a, b) == 0)
+        r.check(k == finite and self.infs == len(dq) - finite, "pair counts that don't match the window")
+        self.m.check_runs(r, [(a, b) for _, a, b in dq if _pair_kind(a, b) == 0])
+        r.check(self.since < max(len(dq), 1), "a recompute counter out of range")
+
+
+class _Ring:
+    """A ring of the last n values with the NaN count: NaN until n are seen and while a NaN is inside."""
+
+    def _setup(self, n):
+        self.n = n
+        self.buf = [0.0] * n
+        self.head = 0
+        self.count = 0
+        self.nans = 0
+
+    def push(self, x) -> bool:
+        """Add ``x``; True when the window is full and NaN-free. ``head`` is then the oldest value."""
+        n = self.n
+        if self.count == n:
+            if _isnan(self.buf[self.head]):
+                self.nans -= 1
+        else:
+            self.count += 1
+        self.buf[self.head] = x
+        if _isnan(x):
+            self.nans += 1
+        self.head += 1
+        if self.head == n:
+            self.head = 0
+        return self.count == n and self.nans == 0
+
+    def save(self, w) -> None:
+        w.f64s(self.buf)
+        for v in (self.head, self.count, self.nans):
+            w.u64(v)
+
+    def load(self, r) -> None:
+        self.buf = r.f64s(self.n)
+        self.head, self.count, self.nans = r.u64(), r.u64(), r.u64()
+        _check_ring(r, self.buf, self.head, self.count, self.nans)
+
+
+class RollMeanDev(_Ring):
+    """Mean absolute deviation around the window's mean (Pine's ``ta.dev``;
+    design 0019, §3.3): two compensated passes over the ring, oldest first. O(n)."""
+
+    def __init__(self, n):
+        self._setup(int(n))
+
+    def step(self, x):
+        if not self.push(x):
+            return NAN
+        n, buf, head = self.n, self.buf, self.head
+        s = _Neumaier()
+        for i in range(n):
+            s.add(buf[(head + i) % n])
+        m = s.value() / n
+        d = _Neumaier()
+        for i in range(n):
+            d.add(abs(buf[(head + i) % n] - m))
+        return d.value() / n
+
+
+class RollWeighted(_Ring):
+    """``Σ wᵢ · x[t - n + 1 + i]``, the weights oldest first (design 0019, §3.4):
+    one pass newest first, multiply then add, from 0.0. O(n)."""
+
+    def __init__(self, params):
+        self._setup(int(params[0]))
+        self.w = list(params[1:])
+
+    def step(self, x):
+        if not self.push(x):
+            return NAN
+        n, buf, w = self.n, self.buf, self.w
+        acc = 0.0
+        j = self.head  # one past the newest
+        for i in range(n - 1, -1, -1):
+            j = j - 1 if j > 0 else n - 1
+            acc += w[i] * buf[j]
+        return acc
 
 
 # --- higher timeframes (design 0018) --------------------------------------------
@@ -1437,6 +1980,18 @@ def make_stateful(op, params):
         return RollCount(int(params[0]))
     if op == "tf":
         return Tf(params)
+    if op == "rord":
+        return RollOrder(params)
+    if op == "trord":
+        return TimeOrder(params)
+    if op == "rco":
+        return RollCo(params)
+    if op == "trco":
+        return TimeCo(params)
+    if op == "rmdev":
+        return RollMeanDev(params[0])
+    if op == "rwsum":
+        return RollWeighted(params)
     raise ValueError(f"unknown stateful op {op!r}")
 
 
@@ -1493,25 +2048,130 @@ def make_multi(node, overflow=None):
 #   exit on close, break-even trigger.
 # A broker that can have two exits in one bar (design 0016: "reverse" with a
 # market-on-close argument) has three more outputs, the second exit slot.
+#
+# A capacity broker (design 0021) has the flag word of design 0022 (§5.1
+# there) with bit 0 set: its params are the 15 above, the tick pair, always
+# written (0 0 off a tick grid), the flag word, then max participation (a
+# fraction in (0, 1], or +inf for no cap), k (the impact coefficient) and the
+# open reference (0: the decision bar, 1: the backtest-only "fill_bar"). Its
+# args are the 11 above, then the open reference volume (its value at the
+# decision bar), the bar's `volume` input and the delisting flag (`_delist`, a
+# constant false without sleeves). It has 22 outputs: the 18 below, then
+# `entry_req`, `exit_qty`, `exit2_qty` and `impact` (design 0021, §3.5).
 BROKER_OUTPUTS = ("position", "avg_price", "cash", "equity", "entry_price", "exit_price", "exit_reason",
                   "trade_pnl", "next_entry", "next_exit", "stop", "target", "entry_qty", "entry_limit", "on_close",
-                  "exit2_price", "exit2_reason", "exit2_pnl")
-ONE_EXIT_OUTPUTS, TWO_EXIT_OUTPUTS = 15, 18
-STOP, TARGET, EXIT, REVERSE, CLOSE = 1.0, 2.0, 3.0, 4.0, 5.0  # exit_reason codes
+                  "exit2_price", "exit2_reason", "exit2_pnl", "entry_req", "exit_qty", "exit2_qty", "impact",
+                  "liq_price", "maintenance", "margin_capped", "margin_clamped", "forgiven",
+                  "funding", "borrow", "carry", "borrow_refused")
+ONE_EXIT_OUTPUTS, TWO_EXIT_OUTPUTS, CAPACITY_OUTPUTS = 15, 18, 22
+STOP, TARGET, EXIT, REVERSE, CLOSE, REST, LIQUIDATION = 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0  # exit_reason codes
 REVERSING_LIMIT = ("a reversing limit entry is not supported: use when_in_position=\"ignore\", or a market entry "
                    "(design 0016, §3.4)")
+# The broker flag word (design 0022, §5.1): param 17 when present. Bit 0 is capacity (design 0021), bit 2 margin
+# and bit 3 financing (design 0022); bits 1 and 4 belong to design 0020, 5 and 6 are reserved for design 0026.
+FLAG_WORD, FLAG_CAPACITY, FLAG_MARGIN, FLAG_FINANCING = 17, 1, 4, 8
+FLAG_KNOWN = FLAG_CAPACITY | FLAG_MARGIN | FLAG_FINANCING
+FLAG_RESERVED = ~((1 << 5) - 1)  # bits 5 and up must be 0 (bits 1-4 belong to designs 0020 and 0022)
+CAPACITY_PARAMS = 21             # 15 + the tick pair + the flag word + 3
+# design 0022 (§5.1): each set bit's params, args and outputs follow in bit order
+BLOCK_PARAMS = {FLAG_CAPACITY: 3, FLAG_MARGIN: 6, FLAG_FINANCING: 5}
+BLOCK_ARGS = {FLAG_CAPACITY: 3, FLAG_MARGIN: 2, FLAG_FINANCING: 3}
+CAPACITY_OUTPUT_NAMES = BROKER_OUTPUTS[18:22]
+# margin (bit 2): the level for the next bar, the requirement at the close, and per-bar counts: an entry cut by
+# initial margin (W0914), a margin series value clamped (W0916), the deficit forgiven (deficit="forgive")
+MARGIN_OUTPUT_NAMES = BROKER_OUTPUTS[22:27]
+# financing (bit 3): cumulative funding, borrow and carry (costs positive), and a short entry refused because its
+# borrow rate was NaN on the decision bar
+FINANCING_OUTPUT_NAMES = BROKER_OUTPUTS[27:31]
+FIRST_BLOCK_PARAM = 18
+YEAR_US_BROKER = 365.25 * 86_400_000_000.0  # design 0015's YEAR, shared by design 0022's accruals
+MIN_INITIAL = 1e-6                          # design 0022, §3.1: the smallest initial rate a series may give
+MAX_MAINTENANCE = 1.0 - 1e-6
+# a long's liquidation level at most this fraction of its average price is no level (§3.2: an unlevered long
+# can't be liquidated): rounding leaves a fully funded long's exact 0 a few ulps above it (LUC-106's review)
+NO_LONG_LEVEL = 1e-9
+
+
+def broker_flags(params) -> int:
+    """The broker's flag word (design 0022, §5.1), 0 for a broker without one."""
+    return int(params[FLAG_WORD]) if len(params) > FLAG_WORD else 0
+
+
+def broker_capacity(params) -> bool:
+    """Whether a broker with these params caps its fills by volume (design 0021: flag bit 0)."""
+    return bool(broker_flags(params) & FLAG_CAPACITY)
+
+
+def broker_margin(params) -> bool:
+    """Whether a broker has margin (design 0022: flag bit 2)."""
+    return bool(broker_flags(params) & FLAG_MARGIN)
+
+
+def broker_financing(params) -> bool:
+    """Whether a broker charges financing: borrow, carry or funding (design 0022: flag bit 3)."""
+    return bool(broker_flags(params) & FLAG_FINANCING)
+
+
+def broker_blocks(params) -> dict:
+    """{bit: (first param, first arg)} for each set bit of the flag word, in bit order (design 0022, §5.1)."""
+    flags = broker_flags(params)
+    out, p, a = {}, FIRST_BLOCK_PARAM, 11
+    for bit in (FLAG_CAPACITY, FLAG_MARGIN, FLAG_FINANCING):
+        if flags & bit:
+            out[bit] = (p, a)
+            p, a = p + BLOCK_PARAMS[bit], a + BLOCK_ARGS[bit]
+    return out
+
+
+def broker_param_count(params) -> int:
+    """The param count a broker's flag word implies (the parser checks it; never read from the length)."""
+    flags = broker_flags(params)
+    return FIRST_BLOCK_PARAM + sum(n for bit, n in BLOCK_PARAMS.items() if flags & bit)
 
 
 def broker_two_exits(params) -> bool:
     """Whether a broker with these params can have two exits in one bar (design
     0016, D3): the "reverse" policy (param 0) with a market-on-close argument
-    (param 14: ``exit_on_close=`` given, or sleeves, whose ``_delist`` is ORed in)."""
-    return float(params[0]) == 1.0 and float(params[14]) != 0.0
+    (param 14: ``exit_on_close=`` given, or sleeves, whose ``_delist`` is ORed
+    in), or a capacity broker (design 0021, §3.5: a carried rest and a
+    market-on-close are two exits even without reversals), or a reversing
+    broker with margin (design 0022, D14: a reversal at the open and a
+    liquidation of the new position intrabar)."""
+    reverse = float(params[0]) == 1.0
+    return ((reverse and float(params[14]) != 0.0) or broker_capacity(params)
+            or (reverse and broker_margin(params)))
+
+
+def broker_output_names(params) -> tuple:
+    """The broker's outputs, in order: 0016's 15 or 18, then each set bit's (design 0022, §5.1)."""
+    names = BROKER_OUTPUTS[:TWO_EXIT_OUTPUTS if broker_two_exits(params) else ONE_EXIT_OUTPUTS]
+    if broker_capacity(params):
+        names += CAPACITY_OUTPUT_NAMES
+    if broker_margin(params):
+        names += MARGIN_OUTPUT_NAMES
+    if broker_financing(params):
+        names += FINANCING_OUTPUT_NAMES
+    return names
 
 
 def broker_outputs(params) -> int:
-    """The broker's output count: 18 with two exit slots, else 15."""
-    return TWO_EXIT_OUTPUTS if broker_two_exits(params) else ONE_EXIT_OUTPUTS
+    """The broker's output count: 15 or 18 (two exit slots), plus 4 with capacity, 5 with margin, 4 with
+    financing."""
+    if not broker_flags(params):
+        return TWO_EXIT_OUTPUTS if broker_two_exits(params) else ONE_EXIT_OUTPUTS
+    return len(broker_output_names(params))
+
+
+def after_entry_mask(reasons):
+    """``after_entry`` on an array of exit reasons."""
+    import numpy as np
+    return np.isin(np.asarray(reasons, dtype=float), (CLOSE, LIQUIDATION))
+
+
+def after_entry(reason) -> bool:
+    """Whether an exit in slot 1 comes after the bar's entry (design 0022, §3.2): a market-on-close, which fills
+    at the close, or a liquidation, which (in a bar with an entry) is always of the new position."""
+    return reason == CLOSE or reason == LIQUIDATION
 
 
 def tv_exit_fill(side, o, h, l, stop, target, ticked=False):
@@ -1585,12 +2245,65 @@ class Broker:
         (self.policy, self.size_mode, self.size_value, self.pv, capital, self.adv, self.c_rate, self.c_unit,
          self.c_order, self.stop_mode, self.target_mode, self.frozen, self.entry_type, self.be_mode,
          self.moc) = params[:15]
-        self.tick = params[15:]
+        flags = broker_flags(params)
+        if flags & FLAG_RESERVED or flags & ~FLAG_KNOWN:
+            raise ValueError(f"broker flag word {flags}: only bits 0 (capacity, design 0021), 2 (margin) and 3 "
+                             "(financing, design 0022) are supported")
+        self.capacity = bool(flags & FLAG_CAPACITY)
+        self.margin = bool(flags & FLAG_MARGIN)
+        self.financing = bool(flags & FLAG_FINANCING)
+        self.blocks = broker_blocks(params)
+        if flags:
+            if len(params) != broker_param_count(params):
+                raise ValueError(f"a broker with flag word {flags} has {broker_param_count(params)} params, "
+                                 f"not {len(params)}")
+            p, q = params[15:17]
+            self.tick = (p, q) if q else ()  # 0 0: no tick grid
+        else:
+            self.tick = params[15:]
+        if self.capacity:
+            at = self.blocks[FLAG_CAPACITY][0]
+            self.cap, self.k, self.open_from = (float(x) for x in params[at:at + 3])
+        # design 0022: the margin block (initial, maintenance, initial and maintenance for shorts with NaN as
+        # "the same as long", the liquidation fee as a fraction of notional, the deficit rule) and the financing
+        # block (borrow and carry per year, funding per settlement, the settlement grid and the bar length, in µs)
+        self.i_l = self.i_s = self.m_l = self.m_s = NAN
+        if self.margin:
+            at = self.blocks[FLAG_MARGIN][0]
+            i, m, i_s, m_s, self.liq_fee, deficit = (float(x) for x in params[at:at + 6])
+            self.c_i, self.c_m = i, m
+            self.c_is = i if _isnan(i_s) else i_s
+            self.c_ms = m if _isnan(m_s) else m_s
+            # an explicit short constant wins for shorts over a series (the owner's decision on LUC-106)
+            self.own_is, self.own_ms = not _isnan(i_s), not _isnan(m_s)
+            self.forgive = deficit == 1.0
+            # the rates read at the last close (constants until a series says otherwise)
+            self.i_l, self.i_s, self.m_l, self.m_s = self.c_i, self.c_is, self.c_m, self.c_ms
+        if self.financing:
+            at = self.blocks[FLAG_FINANCING][0]
+            self.b_rate, self.k_rate, self.f_rate, self.f_every, self.bar_us = (float(x) for x in params[at:at + 5])
+        self.fin = 0.0           # the open trade's financing so far (design 0022, D12)
+        self.t_prev = NAN        # the last stepped bar's time
+        self.g_skip = 0.0        # funding per unit on bars skipped since (a NaN price), charged on the next
+        self.cum_funding = self.cum_borrow = self.cum_carry = 0.0
+        # per step: the slot whose fill last brought a trade to 0, and whether a liquidation filled
+        self.closed_slot = -1
+        self.liquidated = False
         self.overflow = overflow
         if self.policy != 0.0 and self.entry_type != 0.0:
             raise ValueError(REVERSING_LIMIT)
         self.n_out = broker_outputs(params)
+        self.two_exits = broker_two_exits(params)
+        names = broker_output_names(params)
+        self.o_liq, self.o_maint, self.o_capped, self.o_clamped, self.o_forgiven = (
+            (names.index(n) for n in MARGIN_OUTPUT_NAMES) if self.margin else (-1,) * 5)
+        self.o_funding = names.index("funding") if self.financing else -1
         self.exits = 0           # exits filled in the current step (0, 1 or 2): picks the slot
+        # design 0021: a rest is pending (an exit filled in part or not at all); per step, the units filled so
+        # far (`u`, shared by every fill of the bar) and whether an exit was due on this bar
+        self.exiting = False
+        self.u = 0.0
+        self.due = False
         self.cash = capital
         self.qty = 0.0
         self.avg = NAN
@@ -1666,81 +2379,423 @@ class Broker:
         dist = self._price(abs(delta)) * self.pv
         return side * (self.size_value / dist) if dist > 0.0 else NAN
 
-    def _open(self, side, raw, out):
-        """Fill the pending entry at ``raw`` (before costs)."""
+    # --- design 0021: the volume cap and price impact (§3.1) ---------------------
+    def _capped(self, r, W):
+        """``sign(r) * min(|r|, max(0, B - u))`` with the budget ``B = cap * W``:
+        0 when ``W`` is NaN, zero or negative (even with no cap, D3), +inf when
+        ``W`` is +inf. ``r`` itself whenever it fits, so an uncapped fill is
+        today's quantity bit for bit."""
+        if W > 0.0:
+            budget = math.inf if W == math.inf else self.cap * W
+        else:
+            budget = 0.0
+        room = budget - self.u
+        if not room > 0.0:  # max(0, B - u), and a NaN (inf - inf) is no room
+            return 0.0
+        return r if abs(r) <= room else math.copysign(room, r)
+
+    def _impact(self, raw, W, u):
+        """The impact of a fill that brings the bar's filled total to ``u``
+        (D8): ``price(raw) * (k * sqrt(p))`` with the participation ``p = u / W``,
+        0 for ``W = +inf`` and 1 for a forced fill with no usable volume (D3),
+        or one whose ``u / W`` overflows (LUC-108); ``k = 0`` is no impact at
+        all. On a tick grid, a whole number of ticks rounded up (against the trader)
+        after 0002's snap: ``level_to_ticks(impact, p, q, up=True)``."""
+        if self.k == 0.0:
+            return 0.0  # no impact, whatever the volume (LUC-108)
+        if W > 0.0 and W < math.inf:
+            part = u / W
+        elif W == math.inf:
+            part = 0.0
+        else:
+            part = 1.0
+        if not math.isfinite(part):
+            part = 1.0  # a forced fill on a volume so small that u / W overflows: D3's floor, as with no volume
+        impact = self._price(raw) * (self.k * math.sqrt(part))
+        if self.tick:
+            return self.overflow.checked(level_to_ticks(impact, self.tick[0], self.tick[1], True))
+        return impact
+
+    def _impact_price(self, raw, side, imp):
+        """``raw + side * (adv + impact)``; on a tick grid in whole ticks, checked against ±2^53."""
+        if self.tick:
+            if _isnan(imp):
+                return NAN
+            off = int(self.adv) + int(imp)
+            return self.overflow.checked(int(raw) + (off if side > 0.0 else -off))
+        return raw + side * (self.adv + imp)
+
+    def _impact_money(self, q, imp):
+        """The money ``|q|`` units paid in impact (``money_move``'s formula on a tick grid)."""
+        weight = abs(q) * self.pv
+        if not self.tick:
+            return weight * imp
+        p, denom = self.tick
+        return (weight * (int(imp) * p)) / denom
+
+    def _w(self, W, forced=False):
+        """The extra arguments of ``_open`` / ``_close`` for a capacity broker (the reference volume, forced);
+        none otherwise, so a broker without capacity calls them exactly as before design 0021."""
+        if not self.capacity:
+            return ()
+        return (W, True) if forced else (W,)
+
+    # --- design 0022: margin and financing ------------------------------------------
+    def _margin_cut(self, q, px, out):
+        """D3 / §3.3: the entry needs ``E - commission >= i * |q| * px`` at the
+        price before impact ``px``, with ``E`` the equity just before it (the
+        account is flat here, so its cash) and ``i`` the initial rate read at
+        the decision close. A larger entry is cut to ``q_max = (E - per_order) /
+        (px * (i + rate) + unit)``; the cut is counted (W0914) unless the request
+        fit before its commission. An entry on an equity at or below 0 places
+        nothing and is counted."""
+        i = self.i_l if q > 0.0 else self.i_s
+        E = self.cash
+        notional = self._price(px) * self.pv
+        if not E > 0.0:  # an entry on an equity at or below 0 places nothing, whatever its size: counted
+            out[self.o_capped] = 1.0
+            return 0.0
+        if q == 0.0:
+            return q
+        q_max = (E - self.c_order) / (notional * (i + self.c_rate) + self.c_unit)
+        if not q_max > 0.0:
+            q_max = 0.0
+        if abs(q) <= q_max:
+            return q
+        if i * (abs(q) * notional) > E:  # not only the commission's room
+            out[self.o_capped] = 1.0
+        return math.copysign(q_max, q)
+
+    def _liq_level(self, m_l, m_s):
+        """§3.2 step 2: the price at which equity meets the maintenance
+        requirement, with the position, average and cash now. A long's level
+        ``(u * avg - cash) / (u * (1 - m))`` (none when at most
+        ``NO_LONG_LEVEL`` times its average price: a fully funded long, whose
+        exact level is 0 or below, can come out a few ulps above 0, which a tick
+        grid would round up to a whole tick), a short's
+        ``(cash + s * avg) / (s * (1 + m))``; on a tick grid rounded against the
+        trader (up for a long, down for a short). NaN: no level."""
+        if self.qty == 0.0:
+            return NAN
+        avg = self._price(self.avg)
+        if self.qty > 0.0:
+            w = self.qty * self.pv
+            level = (w * avg - self.cash) / (w * (1.0 - m_l))
+            if not level > NO_LONG_LEVEL * avg:  # before the grid: a rounding residue isn't a level
+                return NAN
+        else:
+            w = -self.qty * self.pv
+            level = (self.cash + w * avg) / (w * (1.0 + m_s))
+        if not (level > -math.inf and level < math.inf):
+            return NAN
+        if self.tick:
+            up = self.qty > 0.0
+            n = level_to_ticks(level, self.tick[0], self.tick[1], up)
+            if _isnan(n) or abs(n) > MAX_TICKS:  # beyond the grid: a long's level is always reached, a short's never
+                return float(MAX_TICKS) if up and not _isnan(n) else NAN
+            return n
+        return level
+
+    def _rates(self, i_series, m_series, out):
+        """The margin rates read at this close (§3.1, as the owner decided on LUC-106). For each side, a series
+        value applies where it is given and not NaN, except that an explicit ``initial_short`` /
+        ``maintenance_short`` wins for shorts; otherwise the side's constant. A series value out of range
+        (``initial`` below 1e-6, ``maintenance`` negative, at or above 1 - 1e-6, or above the side's
+        initial) is treated as missing on that bar (the side's constant applies) and counted (W0916). If a
+        valid initial from a series is below the side's constant maintenance, the constant initial applies too,
+        so the pair always satisfies ``0 <= maintenance <= initial`` and ``maintenance < 1``."""
+        bad = False
+        rates = []
+        for ci, cm, own_i, own_m in ((self.c_i, self.c_m, False, False),
+                                     (self.c_is, self.c_ms, self.own_is, self.own_ms)):
+            i, m = ci, cm
+            if not own_i and not _isnan(i_series):
+                if i_series >= MIN_INITIAL:
+                    i = i_series
+                else:
+                    bad = True
+            if not own_m and not _isnan(m_series):
+                if m_series >= 0.0 and m_series <= MAX_MAINTENANCE and m_series <= i:
+                    m = m_series
+                else:
+                    bad = True
+            if m > i:  # a series initial below the constant maintenance: that initial is out of range too
+                i, bad = ci, True
+            rates += [i, m]
+        self.i_l, self.m_l, self.i_s, self.m_s = rates
+        if bad:
+            out[self.o_clamped] = 1.0
+
+    def _settlements(self, t) -> int:
+        """Constant funding's settlements visible on the bar at ``t`` and not on the last stepped bar
+        (0023's rule, ``t + bar >= known_at``, on a UTC grid of ``funding_every``), in integer microseconds."""
+        every, bar = int(self.f_every), int(self.bar_us)
+        end = int(t) + bar
+        start = int(self.t_prev) + bar if not _isnan(self.t_prev) else int(t)
+        if end <= start:
+            return 0
+        return end // every - start // every
+
+    def _financing(self, t, u_open, c, borrow_in, funding_in, out):
+        """§3.2 step 4: funding on the position after the open's fills, borrow and carry on the position held
+        now for the time since the last stepped bar, each rounded once, taken from cash in that order."""
+        g = (0.0 if _isnan(funding_in) else funding_in) + self.g_skip
+        if self.f_rate != 0.0 and self.f_every > 0.0:
+            g = g + (self.f_rate * self._settlements(t)) * self._price(c)
+        funding = (u_open * self.pv) * g if u_open != 0.0 else 0.0
+        borrow = carry = 0.0
+        if self.qty != 0.0 and not _isnan(self.t_prev):
+            dt = t - self.t_prev
+            notional = (self.qty * self.pv) * self._price(c)
+            if self.qty < 0.0:
+                b = self.b_rate if _isnan(borrow_in) else borrow_in / 100.0
+                borrow = ((b * dt) / YEAR_US_BROKER) * -notional
+            elif self.k_rate != 0.0:
+                equity = self.cash + self._money_move(self.qty, c)
+                owed = notional - equity
+                carry = ((self.k_rate * dt) / YEAR_US_BROKER) * owed if owed > 0.0 else 0.0
+        self.cash = self.cash - funding
+        self.cash = self.cash - borrow
+        self.cash = self.cash - carry
+        self.cum_funding = self.cum_funding + funding
+        self.cum_borrow = self.cum_borrow + borrow
+        self.cum_carry = self.cum_carry + carry
+        if self.qty != 0.0:  # the open trade's: it holds the position after the open (or opened since)
+            self.fin = self.fin + funding + borrow + carry
+        elif funding != 0.0 and self.closed_slot >= 0:  # the trade that held it closed in this bar: its last slot
+            out[self.closed_slot + 2] = out[self.closed_slot + 2] - funding
+            if self.liquidated and self.margin and self.forgive and self.cash < 0.0:
+                out[self.o_forgiven] = out[self.o_forgiven] - self.cash
+                out[self.closed_slot + 2] = out[self.closed_slot + 2] - self.cash
+                self.cash = 0.0
+        self.t_prev = t
+        self.g_skip = 0.0
+
+    def _request(self, side, raw):
+        """The entry's price before impact (``raw ± adv``), whether it is
+        valid, the stop a ``risk()`` size reads, and the requested quantity
+        (D10: sized from the price without impact)."""
         px = self._fill_price(raw, side * self.adv)
         valid = not (self.tick and _isnan(px))
         stop = (self._level(self.stop_mode, self.pend_stop, side, px, self._stop_up(side))
                 if valid and self.size_mode == 3.0 else NAN)
         q = self._size(side, px, stop) if valid else NAN
+        return px, valid, stop, q
+
+    def _open(self, side, raw, out, W=NAN):
+        """Fill the pending entry at ``raw`` (before costs). A capacity broker
+        fills what the budget of ``W`` allows and cancels the rest (D4)."""
+        px, valid, stop, q = self._request(side, raw)
+        if self.margin and valid and not _isnan(q):
+            q = self._margin_cut(q, px, out)  # design 0022, §3.3: after the size, before the volume cap
+        if self.capacity and valid:
+            out[18] = q
+        fill = px
+        if not _isnan(q) and q != 0.0 and self.capacity:
+            q = self._capped(q, W)
+            if q != 0.0:
+                u = self.u + abs(q)
+                imp = self._impact(raw, W, u)
+                fill = self._impact_price(raw, side, imp)
+                if self.tick and _isnan(fill):
+                    q = 0.0
+                else:
+                    self.u = u
+                    out[21] = out[21] + self._impact_money(q, imp)
         if not _isnan(q) and q != 0.0:
-            comm = self._comm(q, px)
+            comm = self._comm(q, fill)
             self.cash = self.cash - comm
-            self.qty, self.avg, self.entry_comm = q, px, comm
+            self.qty, self.avg, self.entry_comm = q, fill, comm
             self.pinned = False
             if self.frozen != 0.0:
-                self.stop = (stop if self.size_mode == 3.0
-                             else self._level(self.stop_mode, self.pend_stop, side, px, self._stop_up(side)))
-                self.target = self._level(self.target_mode, self.pend_target, side, px, self._target_up(side))
-            out[4], out[12] = px, q
+                # brackets from_entry are relative to the fill price, impact included (D10)
+                self.stop = (stop if self.size_mode == 3.0 and fill == px
+                             else self._level(self.stop_mode, self.pend_stop, side, fill, self._stop_up(side)))
+                self.target = self._level(self.target_mode, self.pend_target, side, fill, self._target_up(side))
+            out[4], out[12] = fill, q
         self.pend, self.pend_limit = 0.0, NAN
 
-    def _close(self, px, reason, out):
+    def _close(self, px, reason, out, W=NAN, forced=False):
+        """Close the position at ``px`` (before costs). A capacity broker
+        closes what the budget of ``W`` allows (all of it when ``forced``: a
+        delisting, D7) and keeps the rest (D5). Returns False only when a
+        ticked fill price overflows (nothing happens, as without capacity);
+        an exit capped to nothing returns True, writes only its reason and a
+        quantity of 0 in its slot (no price, P&L or commission), and the rest
+        carries."""
         side = 1.0 if self.qty > 0.0 else -1.0
-        px = self._fill_price(px, -side * self.adv)
+        q = -self.qty
+        if self.capacity:
+            if not forced:
+                q = self._capped(q, W)
+            if q == 0.0:  # due, but nothing fills: the reason and a 0 quantity mark the slot, no price or P&L
+                self.due = True
+                slot = 5 if self.exits == 0 else 15
+                out[slot + 1] = reason
+                out[19 if slot == 5 else 20] = 0.0
+                self.exits += 1
+                return True
+            u = self.u + abs(q)
+            imp = self._impact(px, W, u)
+            px = self._impact_price(px, -side, imp)
+        else:
+            px = self._fill_price(px, -side * self.adv)
         if self.tick and _isnan(px):
             return False
-        gross = self._money_move(self.qty, px)
-        pnl = gross - self._comm(self.qty, px)
+        left = 0.0 if q == -self.qty else self.qty + q  # a full close is flat, an infinite position too
+        if self.capacity:
+            # an exit that leaves part of the position starts a rest (a full close, e.g. a reversal's, does not)
+            self.u, self.due = u, self.due or left != 0.0
+            out[21] = out[21] + self._impact_money(q, imp)
+        gross = self._money_move(-q, px)
+        pnl = gross - self._comm(q, px)
+        if reason == LIQUIDATION:  # design 0022, D6: the fee, a fraction of the fill's notional
+            pnl = pnl - self.liq_fee * ((abs(q) * self.pv) * self._price(px))
         self.cash = self.cash + pnl
         slot = 5 if self.exits == 0 else 15  # the first empty slot (design 0016, §3.1)
-        out[slot], out[slot + 1], out[slot + 2] = px, reason, pnl - self.entry_comm
+        # the entry commission is subtracted in the slot of the fill that brings the position to 0 (0021, §3.3),
+        # and so is the trade's financing (design 0022, §3.2 step 2)
+        if left == 0.0:
+            closing = pnl - self.entry_comm
+            if self.financing:
+                closing = closing - self.fin
+                self.fin = 0.0
+            self.closed_slot = slot
+        out[slot], out[slot + 1], out[slot + 2] = px, reason, closing if left == 0.0 else pnl
+        if reason == LIQUIDATION and self.forgive and self.cash < 0.0:
+            # deficit="forgive" (D8): the account is floored at 0 and the amount forgiven counted
+            out[self.o_forgiven] = out[self.o_forgiven] - self.cash
+            out[slot + 2] = out[slot + 2] - self.cash
+            self.cash = 0.0
+        if self.capacity:
+            out[19 if slot == 5 else 20] = q
         self.exits += 1
-        self.qty, self.avg, self.entry_comm = 0.0, NAN, 0.0
+        if left == 0.0:
+            self.qty, self.avg, self.entry_comm = 0.0, NAN, 0.0
+        else:
+            self.qty = left
         self.stop = self.target = NAN
         self.pinned = False
         return True
 
     def step(self, args) -> list:
-        o, h, l, c, entry, exit_, stop_in, target_in, limit_in, on_close, be_in = args
+        o, h, l, c, entry, exit_, stop_in, target_in, limit_in, on_close, be_in = args[:11]
         out = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target,
                NAN, self.pend_limit, 0.0]
-        if self.n_out == TWO_EXIT_OUTPUTS:
+        if self.two_exits:
             out += [NAN, 0.0, NAN]
+        if self.capacity:
+            out += [NAN, NAN, NAN, 0.0]  # entry_req, exit_qty, exit2_qty, impact
+        if self.margin:
+            # liq_price (the level for the next bar), maintenance, and this bar's counts (design 0022)
+            out += [self._liq_level(self.m_l, self.m_s), NAN, 0.0, 0.0, 0.0]
+        if self.financing:
+            out += [self.cum_funding, self.cum_borrow, self.cum_carry, 0.0]
         self.exits = 0
         if _isnan(o) or _isnan(h) or _isnan(l) or _isnan(c):
             out[9] = 1.0 if self.pend_exit else 0.0
+            if self.financing:  # a skipped bar charges nothing; its funding goes to the next stepped bar (§3.2)
+                funding_in = args[self.blocks[FLAG_FINANCING][1] + 2]
+                if not _isnan(funding_in):
+                    self.g_skip = self.g_skip + funding_in
             return out
 
+        # design 0021: the two reference volumes (D1). A fill at the open reads the open reference, known at the
+        # decision close (or, with the backtest-only open_from="fill_bar", this bar's volume); a fill inside the
+        # bar or at its close reads this bar's volume. `u` counts the units filled on this bar, at any time.
+        w_open = w_bar = NAN
+        delist = False
+        resting = self.exiting
+        if self.capacity:
+            w_bar = args[12]
+            w_open = w_bar if self.open_from == 1.0 else args[11]
+            delist = not _isnan(args[13]) and args[13] != 0.0
+            self.u, self.due = 0.0, False
+        self.closed_slot, self.liquidated = -1, False
+        u_open = self.qty  # design 0022 (D10): the position after the open's fills
+
         # 1. the open, then intrabar
+        brackets = False
+        start = o  # design 0022: where the path after the fills starts (a limit filled inside the bar: there)
         if self.pend != 0.0 and _isnan(self.pend_limit):
             side = self.pend
-            if self.qty == 0.0 or self._close(o, REVERSE, out):
-                self._open(side, o, out)
+            closed = self.qty == 0.0 or self._close(o, REVERSE, out, *self._w(w_open))
+            if closed and self.qty == 0.0:
+                self._open(side, o, out, *self._w(w_open))
             else:
+                if closed and self.capacity:  # the close leg filled in part: the new entry is cancelled (D6)
+                    px, valid, _, r = self._request(side, o)
+                    if valid:
+                        out[18] = r
                 self.pend = 0.0
+            u_open = self.qty
         elif self.pend != 0.0 and self.qty == 0.0:  # a resting limit entry
             side, lim = self.pend, self.pend_limit
             if side > 0.0:
-                raw = o if o <= lim else (lim if l <= lim else NAN)
+                raw, w = (o, w_open) if o <= lim else ((lim, w_bar) if l <= lim else (NAN, NAN))
             else:
-                raw = o if o >= lim else (lim if h >= lim else NAN)
+                raw, w = (o, w_open) if o >= lim else ((lim, w_bar) if h >= lim else (NAN, NAN))
             if not _isnan(raw):
-                self._open(side, raw, out)
+                self._open(side, raw, out, *self._w(w))
+                if raw == o:  # filled at the open; a limit filled inside the bar holds nothing across it (D10)
+                    u_open = self.qty
+                else:
+                    start = raw  # its position exists from the limit on: the level's path starts there
         elif self.pend_exit and self.qty != 0.0:
-            self._close(o, EXIT, out)
+            self._close(o, REST if resting else EXIT, out, *self._w(w_open))
+            u_open = self.qty
         elif self.qty != 0.0:  # brackets: never on the bar the entry filled (the branches above)
+            brackets = True
             side = 1.0 if self.qty > 0.0 else -1.0
-            fill, why = tv_exit_fill(side, o, h, l, self.stop, self.target, bool(self.tick))
+            stop, is_liq = self.stop, False
+            if self.margin:
+                stop, is_liq = self._with_level(side, self.stop)
+            fill, why = tv_exit_fill(side, o, h, l, stop, self.target, bool(self.tick))
             if fill is not None:
-                self._close(fill, why, out)
+                if why == STOP and is_liq:
+                    why = LIQUIDATION
+                if fill == o:
+                    u_open = 0.0  # closed at the open: it held nothing across the bar (D10)
+                if why == LIQUIDATION:
+                    self._liquidate(fill, out, w_open if fill == o else w_bar)
+                else:
+                    # a gap through the level fills at the open; a level crossed inside the bar, at the level
+                    self._close(fill, why, out, *self._w(w_open if fill == o else w_bar))
+        if self.margin and not brackets and self.qty != 0.0:
+            # design 0022 (D4): the level is active on every bar, including the one the position filled on
+            side = 1.0 if self.qty > 0.0 else -1.0
+            liq, _ = self._with_level(side, NAN)
+            # from the open, or from a limit's fill inside the bar: a level already passed there fills at that price
+            fill, _ = tv_exit_fill(side, start, h, l, liq, NAN, bool(self.tick))
+            if fill is not None:
+                at_open = start == o and fill == o
+                if at_open:
+                    u_open = 0.0
+                self._liquidate(fill, out, w_open if at_open else w_bar)
         self.pend_exit = False
 
         # 2. the close
         moc = not _isnan(on_close) and on_close != 0.0
         if moc and self.qty != 0.0:
-            self._close(c, CLOSE, out)
-        if self.qty != 0.0 and self.frozen == 0.0:
+            self._close(c, CLOSE, out, *self._w(w_bar, delist))  # a delisting close is forced (D7)
+
+        # design 0022, §3.2 step 4: financing, charged at the close
+        if self.financing:
+            fa = self.blocks[FLAG_FINANCING][1]
+            self._financing(args[fa], u_open, c, args[fa + 1], args[fa + 2], out)
+
+        # 3. the rest (design 0021, D5): an exit due on this bar, or a rest that was pending, that left a
+        # position carries it to the next open, with the brackets off and no new entry until flat
+        if self.capacity:
+            if self.qty != 0.0 and (self.due or resting):
+                self.exiting = True
+                self.stop = self.target = NAN
+                self.pinned = False
+            elif self.qty == 0.0:
+                self.exiting = False
+        if self.exiting:
+            self.pend_exit = True
+        elif self.qty != 0.0 and self.frozen == 0.0:
             side = 1.0 if self.qty > 0.0 else -1.0
             s_on, t_on = self.stop_mode != 0.0, self.target_mode != 0.0
             any_nan = (s_on and _isnan(stop_in)) or (t_on and _isnan(target_in))
@@ -1753,22 +2808,33 @@ class Broker:
                         self.stop = stop
                     if t_on and not self.pinned:
                         self.target = target
-        if self.qty != 0.0 and self.be_mode != 0.0 and not self.pinned:
+        if self.qty != 0.0 and self.be_mode != 0.0 and not self.pinned and not self.exiting:
             side = 1.0 if self.qty > 0.0 else -1.0
             # reached by a fall for a long
             trigger = self._level(self.be_mode, be_in, side, self.avg, self._stop_up(side))
             if (l < trigger) if side > 0.0 else (h > trigger):  # False for a NaN trigger
                 self.target, self.pinned = self.avg, True
-        if not _isnan(entry) and entry != 0.0:
+        if not _isnan(entry) and entry != 0.0 and not self.exiting:  # an exit in progress finishes first (D5)
             side = 1.0 if entry > 0.0 else -1.0
             held = 0.0 if self.qty == 0.0 else (1.0 if self.qty > 0.0 else -1.0)
-            if self.entry_type != 0.0:  # a limit rests even while in a position, and fills once flat
+            if side < 0.0 and self.financing and _isnan(args[self.blocks[FLAG_FINANCING][1] + 1]) and (
+                    self.entry_type != 0.0 or held == 0.0 or (self.policy == 1.0 and held != side)):
+                # design 0022 (D9): a NaN borrow rate at the decision close means the instrument can't be borrowed:
+                # the short entry is refused (a reversal too: the long is kept), and counted
+                out[self.o_funding + 3] = 1.0
+            elif self.entry_type != 0.0:  # a limit rests even while in a position, and fills once flat
                 # a buy limit is reached by a fall, a sell limit by a rise
                 lim = limit_in if self.entry_type == 2.0 else self._round_level(limit_in, self._stop_up(side))
                 if not _isnan(lim):
                     self.pend, self.pend_limit, self.pend_stop, self.pend_target = side, lim, stop_in, target_in
             elif held == 0.0 or (self.policy == 1.0 and held != side):
                 self.pend, self.pend_stop, self.pend_target = side, stop_in, target_in
+        if (self.financing and self.pend < 0.0 and not _isnan(self.pend_limit)
+                and _isnan(args[self.blocks[FLAG_FINANCING][1] + 1])):
+            # a short limit resting from an earlier bar can't fill while the instrument isn't borrowable (D9): the
+            # rate read at this close is the one its next fill would rely on, so it is cancelled here, and counted
+            self.pend, self.pend_limit = 0.0, NAN
+            out[self.o_funding + 3] = 1.0
         market_entry = self.pend != 0.0 and _isnan(self.pend_limit)
         if not market_entry and self.qty != 0.0 and not _isnan(exit_) and exit_ != 0.0:
             self.pend_exit = True
@@ -1777,22 +2843,65 @@ class Broker:
         out[0], out[1], out[2], out[3] = self.qty, self.avg, self.cash, equity
         out[8], out[9], out[10], out[11] = self.pend, 1.0 if self.pend_exit else 0.0, self.stop, self.target
         out[13], out[14] = self.pend_limit, 1.0 if moc else 0.0
+        if self.margin:
+            ma = self.blocks[FLAG_MARGIN][1]
+            self._rates(args[ma], args[ma + 1], out)  # read at this close: the next bar's entries and level
+            out[self.o_liq] = self._liq_level(self.m_l, self.m_s)
+            m = self.m_l if self.qty > 0.0 else self.m_s
+            out[self.o_maint] = m * ((abs(self.qty) * self.pv) * self._price(c)) if self.qty != 0.0 else 0.0
+        if self.financing:
+            o_f = self.o_funding
+            out[o_f], out[o_f + 1], out[o_f + 2] = self.cum_funding, self.cum_borrow, self.cum_carry
         return out
+
+    def _with_level(self, side, stop):
+        """(the adverse level the path checks, whether it is the liquidation level ``L``): the bracket stop or
+        ``L``, whichever the price reaches first; a stop exactly at ``L`` wins (the trader's own order, §3.2)."""
+        liq = self._liq_level(self.m_l, self.m_s)
+        if _isnan(liq):
+            return stop, False
+        if _isnan(stop):
+            return liq, True
+        nearer = liq > stop if side > 0.0 else liq < stop
+        return (liq, True) if nearer else (stop, False)
+
+    def _liquidate(self, px, out, W):
+        """A liquidation (D6, D7): the whole position at ``px`` (``L`` or the open), forced (never capped by
+        design 0021's budget, never carried), with the fee; the pending market exit dropped."""
+        self._close(px, LIQUIDATION, out, *self._w(W, True))
+        self.liquidated = True
+        self.pend_exit = False
 
     _STATE = ("cash", "qty", "avg", "entry_comm", "pend", "pend_limit", "pend_stop", "pend_target", "stop", "target")
 
     def save(self, w) -> None:
-        """Snapshots (Rust's `Broker::save`): the position, cash, pending order and brackets, then the two flags."""
+        """Snapshots (Rust's `Broker::save`): the position, cash, pending order and brackets, then the two flags;
+        a capacity broker then writes `exiting` (design 0021, §5.2)."""
         for name in self._STATE:
             w.f64(getattr(self, name))
         w.bool(self.pend_exit)
         w.bool(self.pinned)
+        if self.capacity:
+            w.bool(self.exiting)
+        for name in self._extra_state():
+            w.f64(getattr(self, name))
 
     def load(self, r) -> None:
         for name in self._STATE:
             setattr(self, name, r.f64())
         self.pend_exit = r.bool()
         self.pinned = r.bool()
+        if self.capacity:
+            self.exiting = r.bool()
+        for name in self._extra_state():
+            setattr(self, name, r.f64())
+
+    _MARGIN_STATE = ("i_l", "i_s", "m_l", "m_s")  # the rates read at the last close
+    _FINANCING_STATE = ("fin", "t_prev", "g_skip", "cum_funding", "cum_borrow", "cum_carry")
+
+    def _extra_state(self) -> tuple:
+        """Design 0022's state, after design 0021's, in bit order: only for brokers with those blocks."""
+        return (self._MARGIN_STATE if self.margin else ()) + (self._FINANCING_STATE if self.financing else ())
 
 
 # --- the portfolio broker (design 0015) ----------------------------------------
@@ -2536,6 +3645,9 @@ _TAGS = {
     "cummax": 7, "cummin": 7, "expmean": 8, "expstd": 8, "ffill": 9, "barssince": 10, "rcount": 11,
     "icumsum": 20, "irsum": 21,
     "trsum": 30, "trmean": 30, "trvar": 31, "trstd": 31, "trmin": 32, "trmax": 32, "tema": 33,
+    # design 0019: phase 2 kept phase 1's tags and the kernels' state layouts exactly (engine/src/rolling.rs),
+    # so snapshots written by phase 1 restore in both engines
+    "rord": 12, "rco": 13, "rmdev": 14, "rwsum": 15, "trord": 34, "trco": 35,
     "scan": TAG_SCAN, "broker": TAG_BROKER, ACCOUNT: TAG_ACCOUNT, PORTFOLIO: TAG_PORTFOLIO, "tf": TAG_TF,
 }
 

@@ -51,6 +51,21 @@
 //! its own rows; `day.fresh` (IR 13) marks the lanes whose last completed
 //! bucket is the calendar's latest ended one, for a cross-section's `among`.
 //!
+//! **Rolling order statistics and regression** (IR 14, design 0019): rolling
+//! medians, quantiles and ranks, covariances, correlations and regressions,
+//! mean deviations and fixed-weight sums, on count and time windows, bit for
+//! bit the same as Python's reference engine.
+//!
+//! **Capacity** (IR 15, design 0021): a strategy with `capacity=` caps each
+//! bar's fills by a share of a reference volume (the decision bar's for fills
+//! at the open, the bar's own for fills inside it or at its close), cancels an
+//! entry's unfilled rest, carries an exit's rest to the next open (exit reason
+//! 6, `rest`) until flat, and charges square-root price impact. Its broker
+//! reads three more inputs (the open reference volume, `volume` and the
+//! delisting flag) and has 22 outputs: the 18 of a two-exit broker, then
+//! `entry_req`, `exit_qty`, `exit2_qty` and `impact`. Its line in the file
+//! carries design 0022's broker flag word with bit 0 set.
+//!
 //! **Restarts** (design 0006, D7): [`Stream::snapshot`] saves a stream's
 //! exact state as bytes and [`Stream::restore`] brings it back, continuing
 //! bit for bit as if it had never stopped, so a live process needn't replay
@@ -92,6 +107,7 @@ mod ir;
 mod kernels;
 mod panel;
 mod portfolio;
+mod rolling;
 mod snapshot;
 mod stream;
 
@@ -198,7 +214,8 @@ impl Program {
     /// Parse IR text: a file saved by Python's `signal.save(path)` (IR 7,
     /// IR 8 for a panel strategy, IR 9 for a portfolio, IR 10 for a broker
     /// with two exit slots, IR 11 for a portfolio on a tick grid, IR 12 for a
-    /// program with a higher timeframe, IR 13 for one that reads `fresh`), or
+    /// program with a higher timeframe, IR 13 for one that reads `fresh`, IR
+    /// 14 for one with a rolling operator of design 0019), or
     /// the text of `signal.ir.to_text()`
     /// (IR 1–6).
     ///
@@ -1639,3 +1656,5 @@ mod panel_tests;
 mod portfolio_tests;
 #[cfg(test)]
 mod tf_tests;
+#[cfg(test)]
+mod rolling_tests;
