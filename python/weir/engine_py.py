@@ -1785,6 +1785,187 @@ class Tf:
         return self.done
 
 
+# --- event inputs (design 0023) ---------------------------------------------------------------------------
+class PeriodState:
+    """``first`` / ``latest`` / ``period_ago`` on a point-in-time table (design 0023, §3.5): a ring of the last
+    ``n + 1`` periods seen, oldest first, each ``[period, first print, latest revision]``. An event for a period
+    in the ring revises its latest value; a new newest period is appended (the oldest dropped when the ring is
+    full); a first print for a period between two in the ring is inserted in order; one older than a full ring
+    is ignored. The output is the period ``n`` before the newest: its first print (``which`` 0) or its latest
+    revision (1); NaN while the ring has fewer periods."""
+
+    def __init__(self, params):
+        self.n, self.which = int(params[0]), int(params[1])
+        self.cap = self.n + 1
+        self.ring: list = []
+
+    def step(self, x, p):
+        ring = self.ring
+        j = 0
+        while j < len(ring) and ring[j][0] < p:
+            j += 1
+        if j < len(ring) and ring[j][0] == p:
+            ring[j][2] = x
+        elif j > 0 or len(ring) < self.cap:
+            ring.insert(j, [p, x, x])
+            if len(ring) > self.cap:
+                del ring[0]
+        i = len(ring) - 1 - self.n
+        return ring[i][1 + self.which] if i >= 0 else NAN
+
+
+def event_program_columns(nodes, columns, E, overflow=None) -> list:
+    """Column schedule of an event program over ``E`` events: ``columns`` are its inputs (each field, ``e``,
+    ``period``), lists of floats. Returns every node's column (a list of E floats each)."""
+    cols = [None] * len(nodes)
+    for i, node in enumerate(nodes):
+        PyProgram._column(i, node, cols, columns, E, overflow, None)
+    return cols
+
+
+def _new_sum(col, lo, hi) -> float:
+    """``new_sum``: ``col[lo:hi]`` added in event order with Neumaier's compensation, NaN values skipped; NaN if
+    nothing was added (D5)."""
+    acc, any_ = _Neumaier(), False
+    for j in range(lo, hi):
+        v = col[j]
+        if v == v:
+            acc.add(v)
+            any_ = True
+    return acc.value() if any_ else NAN
+
+
+class EventReads:
+    """The column schedule's reads of one event input on one lane (design 0023, §3.3): ``e`` the events'
+    effective times (sorted), ``node_cols`` the event program's node columns over those events, ``t`` and ``h``
+    the lane's row starts and ends. Row ``r`` sees the events ``[0, vis[r])``: ``e <= h[r]`` (plain) or
+    ``e <= t[r]`` (``at_open``)."""
+
+    def __init__(self, e, node_cols, t, h):
+        self.e, self.node_cols = e, node_cols
+        self.bound = (np.asarray(h, dtype=np.float64), np.asarray(t, dtype=np.float64))
+        self.vis = [np.searchsorted(e, b, side="right") for b in self.bound]
+
+    def column(self, params) -> list:
+        _k, kind, node, n, mode = params
+        kind, node, mode = int(kind), int(node), int(mode)
+        vis = self.vis[mode].tolist()
+        prev = [0] + vis[:-1]
+        e = self.e
+        if kind == 0:    # held: the value after the last visible event
+            col = self.node_cols[node]
+            return [col[v - 1] if v else NAN for v in vis]
+        if kind == 1:    # age: end(t) - e of the last visible event
+            h = self.bound[mode].tolist()
+            return [h[r] - float(e[v - 1]) if v else NAN for r, v in enumerate(vis)]
+        if kind == 2:    # count: all visible events, or those with e in (h - n, h]
+            if n == 0.0:
+                return [float(v) for v in vis]
+            lo = np.searchsorted(e, self.bound[mode] - n, side="right").tolist()
+            return [float(v - a) for v, a in zip(vis, lo)]
+        if kind == 3:    # arrived
+            return [1.0 if v > p else 0.0 for v, p in zip(vis, prev)]
+        if kind == 4:    # new_count
+            return [float(v - p) for v, p in zip(vis, prev)]
+        col = self.node_cols[node]  # new_sum
+        return [_new_sum(col, p, v) for v, p in zip(vis, prev)]
+
+
+class EventCursor:
+    """The row schedule's view of one event input on one lane, with one visibility (design 0023, §3.3): a
+    forward cursor over the (sorted) table that steps the event program once per event, in order, before the
+    row's own nodes run. Its reads agree with ``EventReads`` bit for bit."""
+
+    def __init__(self, nodes, table, overflow, sums, windows):
+        self.rows = _Rows(nodes, overflow)
+        self.e, self.columns = table.e, table.columns
+        self.pos, self.h = 0, NAN
+        self.last_e, self.count, self.new = NAN, 0, 0
+        self.sum_nodes = sorted(sums)
+        self.sums = {j: [] for j in self.sum_nodes}
+        self.windows = {w: deque() for w in windows}
+
+    def advance(self, h) -> None:
+        """Step 2 and 3 of §3.3: take every event with ``e <= h``, in order; expire the count windows."""
+        self.h, self.new = h, 0
+        for j in self.sum_nodes:
+            self.sums[j] = []
+        e, cols = self.e, self.columns
+        while self.pos < len(e) and e[self.pos] <= h:
+            i = self.pos
+            vals = self.rows.run([c[i] for c in cols])
+            for j in self.sum_nodes:
+                self.sums[j].append(vals[j])
+            for dq in self.windows.values():
+                dq.append(float(e[i]))
+            self.last_e = float(e[i])
+            self.count += 1
+            self.new += 1
+            self.pos += 1
+        for w, dq in self.windows.items():
+            while dq and dq[0] <= h - w:
+                dq.popleft()
+
+    def read(self, kind, node, n) -> float:
+        if kind == 0:
+            return self.rows.vals[node] if self.count else NAN
+        if kind == 1:
+            return self.h - self.last_e if self.count else NAN
+        if kind == 2:
+            return float(self.count) if n == 0.0 else float(len(self.windows[n]))
+        if kind == 3:
+            return 1.0 if self.new else 0.0
+        if kind == 4:
+            return float(self.new)
+        vals = self.sums[node]
+        return _new_sum(vals, 0, len(vals))
+
+
+def _lane_horizons(decl, t, labels=None) -> np.ndarray:
+    from .events import horizons
+    return horizons(decl, t, decl_input_name(decl), labels)
+
+
+def decl_input_name(decl) -> str:
+    return f"t` (event input `{decl.name}`"
+
+
+def _event_reads(ir, events, lane_cols, labels) -> list:
+    """For each lane, its ``EventReads`` per event input (column schedule). A global table's event program runs
+    once, shared by every lane (D7)."""
+    out = [[None] * len(ir.events) for _ in lane_cols]
+    for k, (spec, (how, tables)) in enumerate(zip(ir.events, events)):
+        decl = spec.decl
+        shared = None
+        for lane, cols in enumerate(lane_cols):
+            table = tables if how == "global" else tables[lane]
+            if how == "global" and shared is not None:
+                node_cols = shared
+            else:
+                node_cols = event_program_columns(spec.nodes, table.columns, len(table))
+                if how == "global":
+                    shared = node_cols
+            t = np.asarray(cols[decl.t_input], dtype=np.float64)
+            h = _lane_horizons(decl, t, labels[lane])
+            out[lane][k] = EventReads(table.e, node_cols, t, h)
+    return out
+
+
+def event_read_needs(ir) -> dict:
+    """``{(k, mode): (newsum nodes, count windows)}``: which cursors a row schedule needs, and what they keep."""
+    need: dict = {}
+    for n in ir.nodes:
+        if n.op == "ev":
+            k, kind, node, w, mode = int(n.params[0]), int(n.params[1]), int(n.params[2]), n.params[3], int(
+                n.params[4])
+            sums, windows = need.setdefault((k, mode), (set(), set()))
+            if kind == 5:
+                sums.add(node)
+            if kind == 2 and w != 0.0:
+                windows.add(w)
+    return need
+
+
 def gate_open(g) -> bool:
     """Whether a gated node steps on this row: its gate is true (non-zero, not NaN)."""
     return g == g and g != 0.0
@@ -1992,6 +2173,8 @@ def make_stateful(op, params):
         return RollMeanDev(params[0])
     if op == "rwsum":
         return RollWeighted(params)
+    if op == "evper":
+        return PeriodState(params)
     raise ValueError(f"unknown stateful op {op!r}")
 
 
@@ -3690,7 +3873,7 @@ class _Rows:
                 op, params = node.op, node.params
                 self.fns.append(lambda x, b, a, op=op, params=params, hb=has_by, ha=has_among:
                                 cs_row(op, params, [x], [b] if hb else None, [a] if ha else None, [True])[0])
-            elif node.op in ("input", "const", "slot"):
+            elif node.op in ("input", "const", "slot", "ev"):  # an `ev` read is bound to its cursor by the stream
                 self.fns.append(None)
             elif multi:
                 self.fns.append(make_multi(node, overflow))
@@ -3843,15 +4026,16 @@ class PyProgram:
             self._fingerprint = _snap.fingerprint(self.text if self.text is not None else self.ir.to_text())
         return self._fingerprint
 
-    def batch(self, columns: list[np.ndarray]) -> np.ndarray:
+    def batch(self, columns: list[np.ndarray], events=None) -> np.ndarray:
         """Column schedule: run each node over its full input column. A
-        program with ``cs_*`` ops sees one instrument, always present."""
+        program with ``cs_*`` ops sees one instrument, always present.
+        ``events``: per event input (design 0023), ``("global", EventTable)``."""
         overflow = _Overflow() if self.ir.counts_overflow else None
         T = len(columns[0]) if columns else 0
         tf_checks(self.ir, columns)
         cols = [[float(v) for v in c] for c in columns]
         row_lanes = [[(0, t)] for t in range(T)] if self.ir.lanes else None
-        out = self._run([cols], [T], [None], overflow, row_lanes)[0]
+        out = self._run([cols], [T], [None], overflow, row_lanes, events)[0]
         if overflow is not None:
             warn_overflow(overflow.count, overflow.first, self.ir.lots)
         return out
@@ -3890,7 +4074,7 @@ class PyProgram:
         return out
 
     def batch_panel_long(self, columns: list[np.ndarray], t, lane, lanes: int, rows: int, cells=None,
-                         outputs=None):
+                         outputs=None, events=None):
         """Column schedule over a panel given as its present cells (LUC-57):
         ``columns`` (R,) each, one per input, ``t`` / ``lane`` (R,) each
         cell's grid row and lane, timestamp-major (``t`` never decreases);
@@ -3913,7 +4097,7 @@ class PyProgram:
         label = np.arange(R) if cells is None else np.asarray(cells)
         labels = [[int(r) for r in label[p]] for p in present]
         row_lanes = row_cells(t, lane, present, T) if self.ir.lanes else None
-        outs = self._run(lane_cols, [len(p) for p in present], labels, overflow, row_lanes)
+        outs = self._run(lane_cols, [len(p) for p in present], labels, overflow, row_lanes, events)
         out = np.full((len(self.ir.outputs) if sel is None else len(sel), R), NAN)
         for j, p in enumerate(present):
             out[:, p] = outs[j] if sel is None else outs[j][sel]
@@ -3921,7 +4105,7 @@ class PyProgram:
             warn_overflow(overflow.count, overflow.first, self.ir.lots)
         return out
 
-    def _run(self, lane_cols, Ts, labels, overflow, row_lanes) -> list:
+    def _run(self, lane_cols, Ts, labels, overflow, row_lanes, events=None) -> list:
         """The column schedule proper, node by node over every lane.
         ``lane_cols[l]`` are lane l's input columns (its present rows only),
         ``Ts[l]`` their length, ``labels[l]`` maps a position to the row
@@ -3931,7 +4115,16 @@ class PyProgram:
         ir = self.ir
         N = len(lane_cols)
         cols = [[None] * len(ir.nodes) for _ in range(N)]
+        reads = None
+        if ir.events:  # design 0023: each lane's reads of each event input, before the nodes run
+            if events is None:
+                raise ValueError("this program has event inputs: pass their tables")
+            reads = _event_reads(ir, events, lane_cols, labels)
         for i, node in enumerate(ir.nodes):
+            if node.op == "ev":
+                for lane in range(N):
+                    cols[lane][i] = reads[lane][int(node.params[0])].column(node.params)
+                continue
             if node.op in CS_OPS:
                 self._cs_column(i, node, cols, Ts, row_lanes)
                 continue
@@ -4070,6 +4263,35 @@ class PyProgram:
             for j in range(n_out):
                 outs[j][t] = held[j]
         cols[i:i + n_out] = outs
+
+    def feed_events(self, columns: list[np.ndarray], events) -> np.ndarray:
+        """The row schedule of a one-instrument backtest with event inputs (design 0023, phase 1): each row,
+        every event input's cursors take the events visible at the row (stepping the event program once per
+        event), then the row's nodes run. Returns (n_outputs, T), equal to ``batch`` bit for bit."""
+        overflow = _Overflow() if self.ir.counts_overflow else None
+        T = len(columns[0]) if columns else 0
+        tf_checks(self.ir, columns)
+        rows = _Rows(self.ir.nodes, overflow)
+        cursors = {}
+        for (k, mode), (sums, windows) in event_read_needs(self.ir).items():
+            _how, table = events[k]
+            cursors[(k, mode)] = EventCursor(self.ir.events[k].nodes, table, overflow, sums, windows)
+        for i, node in enumerate(self.ir.nodes):
+            if node.op == "ev":
+                k, kind, j, n, mode = node.params
+                cur = cursors[(int(k), int(mode))]
+                rows.fns[i] = (lambda cur=cur, kind=int(kind), j=int(j), n=n: cur.read(kind, j, n))
+        ends = {k: _lane_horizons(spec.decl, np.asarray(columns[spec.decl.t_input], dtype=np.float64))
+                for k, spec in enumerate(self.ir.events)}
+        out = np.empty((len(self.ir.outputs), T))
+        for r in range(T):
+            for (k, mode), cur in cursors.items():
+                cur.advance(float(ends[k][r]) if mode == 0 else float(columns[self.ir.events[k].decl.t_input][r]))
+            vals = rows.run([c[r] for c in columns])
+            out[:, r] = [vals[o] for o in self.ir.outputs]
+        if overflow is not None:
+            warn_overflow(overflow.count, overflow.first, self.ir.lots)
+        return out
 
     def stream(self) -> "PyStream":
         return PyStream(self.ir, self)

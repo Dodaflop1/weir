@@ -44,7 +44,8 @@ def report(diag: Diagnostic) -> None:
 class Expr:
     """A symbolic time series. Build these with operators and weir functions."""
 
-    __slots__ = ("op", "args", "params", "ty", "loc", "scan", "out_types", "clocks", "dev", "gate", "in_step")
+    __slots__ = ("op", "args", "params", "ty", "loc", "scan", "out_types", "clocks", "dev", "gate", "in_step",
+                 "restated")
     __array_priority__ = 1000  # make numpy scalars defer to our operators
     __hash__ = object.__hash__
 
@@ -64,6 +65,7 @@ class Expr:
         # value derived from a developing bar (`so_far`); `gate` is the `tf
         # closed` node a stateful op on a timeframe steps on; `in_step` marks a
         # node inside a scan step that reads the state (it steps with its scan).
+        # `restated` marks a value computed from a `vintage="restated"` event table (design 0023, D6).
         _infer_clock(self)
 
     def __repr__(self) -> str:
@@ -334,7 +336,7 @@ STATEFUL = {"lag", "rsum", "rmean", "rvar", "rstd", "rmin", "rmax", "ema", "cums
 _TIMED = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax", "tema", "trord", "trco"}
 # Ops that always run on the base rows, whatever clocks their inputs read.
 _BASE_ONLY = {"input", "cal", "broker", "portfolio", "cs_account", "cs_rank", "cs_mean", "cs_demean", "cs_zscore",
-              "cs_count", "cs_top", "cs_bottom", "cs_sum"}
+              "cs_count", "cs_top", "cs_bottom", "cs_sum", "ev"}
 _PUBLIC = {"lag": "lag", "rsum": "rolling_sum", "rmean": "rolling_mean", "rvar": "rolling_var", "rstd": "rolling_std",
            "rmin": "rolling_min", "rmax": "rolling_max", "ema": "ema", "cumsum": "cumsum", "cummax": "cummax",
            "cummin": "cummin", "expmean": "expanding_mean", "expstd": "expanding_std", "ffill": "ffill",
@@ -355,8 +357,13 @@ def _public_name(e) -> str:
     return _PUBLIC.get(e.op, e.op)
 
 
+def _is_event_clock(c) -> bool:
+    return getattr(c, "key", (None,))[0] == "events"
+
+
 def _clock_names(clocks) -> str:
-    names = sorted("the base bars" if c == BAR else f"the {c.label} clock" for c in clocks)
+    names = sorted("the base bars" if c == BAR else f"the {c.label} events" if _is_event_clock(c)
+                   else f"the {c.label} clock" for c in clocks)
     return " and ".join(names)
 
 
@@ -374,6 +381,7 @@ def _infer_clock(e: Expr) -> None:
     e.gate = None
     e.in_step = op == "state" or any(a.in_step for a in args)
     e.dev = any(a.dev for a in args)
+    e.restated = any(a.restated for a in args)
     if op in ("const", "state"):
         e.clocks = _NO_CLOCK  # adopts any clock
         return
@@ -402,9 +410,15 @@ def _infer_clock(e: Expr) -> None:
     if on is None:
         if len(union) > 1:
             frames = sorted((c for c in union if c != BAR), key=lambda c: c.label)
-            hints = [f"say which clock it steps on: `on={'day' if frames[0].label.startswith('1D') else 'tf'}` "
-                     f"(once per {frames[0].label} bar, reading the others' held values) or `on=\"bar\"` "
-                     "(every base bar, reading the held higher-timeframe value)"]
+            events = [c for c in frames if _is_event_clock(c)]
+            if events:  # design 0023, §3.7
+                hints = [f"say which clock it steps on: `on={events[0].label}` (once per event, from its fields "
+                         "only: a price there is W0224) or `on=\"bar\"` (every base bar, reading the value after "
+                         "the last visible event)"]
+            else:
+                hints = [f"say which clock it steps on: `on={'day' if frames[0].label.startswith('1D') else 'tf'}` "
+                         f"(once per {frames[0].label} bar, reading the others' held values) or `on=\"bar\"` "
+                         "(every base bar, reading the held higher-timeframe value)"]
             _report_once(Diagnostic("W0211", f"`{name}` mixes clocks: its input reads {_clock_names(union)}", e.loc,
                                     "20 of what?" if op in ("rmean", "rsum", "rstd", "rvar") else "which clock?",
                                     hints))
@@ -415,6 +429,23 @@ def _infer_clock(e: Expr) -> None:
         step = on
     if step == BAR:
         e.clocks = _BAR_SET
+        return
+    if _is_event_clock(step):
+        # design 0023, D4: a stateful op on an event clock steps once per event, in the event program; it reads
+        # only that event input's values (W0224 otherwise)
+        others = union - {step}
+        if others:
+            what = _clock_names(others)
+            _report_once(Diagnostic(
+                "W0224", f"`{name}` steps on `{step.label}`'s events, but its input reads {what}", e.loc,
+                "the value when?",
+                [f"an op on `{step.label}`'s clock steps once per event and may read only its fields: \"the price "
+                 "when?\" has no answer the engine can replay",
+                 f"compute it from the event's fields alone, or step on the bars with `on=\"bar\"`, reading "
+                 f"`{step.label}`'s value after the last visible event"]))
+        if op in _TIMED:  # a time window on events spans the events' effective times
+            e.args = (*args[:-1], step.handle.known_at)
+        e.clocks = frozenset((step,))
         return
     if e.dev:
         _report_once(Diagnostic(
@@ -436,7 +467,9 @@ def _on_clock(on, loc):
         return BAR
     if getattr(on, "_is_timeframe", False):  # a `Timeframe`; None if its declaration failed (already reported)
         return on._clock
-    report(Diagnostic("W0211", f"`on=` must be a timeframe or \"bar\", found `{on!r}`", loc, "on=",
+    if getattr(on, "_is_events", False):  # an event input (design 0023): once per event
+        return on._clock
+    report(Diagnostic("W0211", f"`on=` must be a timeframe, an event input or \"bar\", found `{on!r}`", loc, "on=",
                       ['e.g. `day = timeframe("1D", bar="15min")`, then `rolling_mean(x, 20, on=day)`, '
                        'or `on="bar"` for the base rows']))
     return None

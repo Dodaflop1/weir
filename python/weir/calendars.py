@@ -1079,9 +1079,51 @@ def clear_cache() -> None:
         t._encoding = None
 
 
+def restamp_daily(data, calendar, *, hours="regular"):
+    """Daily bars labelled by their date, stamped at their session's open instead (design 0023, §3.2).
+
+    A row labelled D (00:00) ends at midnight with ``bar="1D"``, but live
+    updates it at the session's close: an event between the close and
+    midnight would be visible in a backtest and late live. With rows at the
+    session's open and ``bar="session", calendar=...``, a row ends at its
+    close (13:00 on a half day). ``data``: a frame indexed by dates (a
+    DatetimeIndex, or a (date, instrument) MultiIndex); each date must be a
+    session of ``calendar``. Returns a copy indexed by UTC instants."""
+    import pandas as pd
+
+    cal = resolve(calendar)
+    multi = isinstance(data.index, pd.MultiIndex)
+    labels = data.index.get_level_values(0) if multi else data.index
+    labels = pd.DatetimeIndex(labels)
+    if labels.tz is not None:
+        labels = labels.tz_localize(None)
+    days_ = labels.values.astype("datetime64[D]")
+    if (days_.astype(labels.values.dtype) != labels.values).any():
+        i = int(np.argmax(days_.astype(labels.values.dtype) != labels.values))
+        raise ValueError(f"restamp_daily: row {i} ({labels[i]}) has a time of day: the index must hold dates")
+    out = data.copy()
+    if not len(days_):
+        return out
+    n = days_.astype(np.int64).astype(np.float64)
+    tab = table_for(cal, "1D", 0.0, hours)
+    lo, hi = (n.min() - 3) * DAY_US, (n.max() + 3) * DAY_US
+    starts, _, dates = tab.arrays(lo, hi)
+    j = np.searchsorted(dates, n)
+    ok = (j < len(dates)) & (dates[np.minimum(j, len(dates) - 1)] == n)
+    if not ok.all():
+        i = int(np.argmin(ok))
+        raise ValueError(f"restamp_daily: {labels[i].date()} (row {i}) is not a session of {cal.name!r}")
+    stamps = pd.to_datetime(starts[j].astype(np.int64), unit="us", utc=True)
+    if multi:
+        out.index = pd.MultiIndex.from_arrays([stamps, data.index.get_level_values(1)], names=data.index.names)
+    else:
+        out.index = pd.DatetimeIndex(stamps, name=data.index.name)
+    return out
+
+
 def table(spec, calendar="24/7", *, tz="UTC", hours="regular") -> Table:
     """The table of ``spec`` on a calendar given as ``timeframe`` takes it."""
     return resolve(calendar, tz).table(spec, hours=hours)
 
 
-__all__ = ["Calendar", "CalendarError", "Table", "table", "fx", "continuous", "resolve"]
+__all__ = ["Calendar", "CalendarError", "Table", "table", "fx", "continuous", "resolve", "restamp_daily"]

@@ -377,7 +377,7 @@ def _financing_params(borrow_pct, cash_pct, funding_pct, funding_every, bar) -> 
     return (b / 100.0, k / 100.0, f / 100.0, float(every), float(bar_us))
 
 
-def _reads_the_bar(e: Expr, open_: Expr, names: dict) -> str | None:
+def _reads_the_bar(e: Expr, open_: Expr, names: dict, event_names=()) -> str | None:
     """The first input whose current value ``e`` reads that is not known before
     the bar closes, or None. Known before the close: constants, the timestamp
     and calendar fields, this bar's open, and anything lagged by a bar or more."""
@@ -387,7 +387,10 @@ def _reads_the_bar(e: Expr, open_: Expr, names: dict) -> str | None:
         x, ready = stack.pop()
         if id(x) in memo:
             continue
-        if x.op == "lag" or x.op == "cal" or x.op == "const" or x is open_:
+        late_event = _event_late(x, event_names)
+        if late_event is not None:  # design 0023, D9: a plain event value may be known after the open
+            memo[id(x)] = late_event
+        elif x.op == "ev" or x.op == "lag" or x.op == "cal" or x.op == "const" or x is open_:
             memo[id(x)] = None
         elif x.op == "input":
             memo[id(x)] = None if x.ty.is_time else names.get(id(x), "input")
@@ -397,6 +400,24 @@ def _reads_the_bar(e: Expr, open_: Expr, names: dict) -> str | None:
         else:
             memo[id(x)] = next((memo[id(a)] for a in x.args if memo[id(a)] is not None), None)
     return memo[id(e)]
+
+
+EVENT_LATE = "event:"
+
+
+def _event_late(x: Expr, event_names=()) -> str | None:
+    """``"event:<input>"`` if ``x`` reads an event input with the plain visibility (``end(t) >= e``): such a value
+    may have become known after the bar opened (design 0023, D9); ``at_open`` values are known at the open."""
+    from .events import AT_OPEN, PLAIN, EventClock
+    if x.op == "ev":
+        if int(x.params[4]) == AT_OPEN:
+            return None
+        k = int(x.params[0])
+        return EVENT_LATE + (event_names[k] if k < len(event_names) else "the event input")
+    for c in x.clocks:
+        if isinstance(c, EventClock) and c.mode == PLAIN:
+            return EVENT_LATE + c.label
+    return None
 
 
 # --- the strategy -------------------------------------------------------------------
@@ -442,7 +463,7 @@ class Strategy(Signal):
 
     def __init__(self, fn, name=None, *, fills="tradingview", size=None, costs=None, capital=10_000.0,
                  sleeves=None, capacity=None, margin=None, borrow_pct=None, cash_pct=None, funding_pct=None,
-                 funding_every=None, bar=None, annotation_locals=None, _entries_from_data=False,
+                 funding_every=None, bar=None, annotation_locals=None, restated=None, _entries_from_data=False,
                  _resolved_signature=None):
         if capacity is not None and not isinstance(capacity, Capacity):
             raise TypeError(f"capacity must be a Capacity(...) or None, not {type(capacity).__name__}")
@@ -475,12 +496,13 @@ class Strategy(Signal):
                             "percent_of_equity(p) or risk(amount)")
         self.costs = costs if costs is not None else Costs()
         self.capital = float(capital)
-        super().__init__(fn, name, annotation_locals=annotation_locals)
+        self._restated_arg = restated
+        super().__init__(fn, name, annotation_locals=annotation_locals, restated=restated)
         if self.bar is not None and self._financing_params is None and self._time_name == self.TIME_INPUT:
             # `bar=` alone, and the rules return no `funding=`: nothing is charged, so the program is today's
             # (no hidden clock, no financing block): compile it again without the clock
             self._no_clock, self._time_name = True, None
-            super().__init__(fn, name, annotation_locals=annotation_locals)
+            super().__init__(fn, name, annotation_locals=annotation_locals, restated=restated)
 
     @property
     def bar_columns(self) -> list:
@@ -665,7 +687,17 @@ class Strategy(Signal):
         moc = self._series(o.exit_on_close, "exit_on_close", Bool, 0.0)
         moc_given = o.exit_on_close is not None
         if moc is not None and o.exit_on_close is not None and not isinstance(o.exit_on_close, bool):
-            late = _reads_the_bar(moc, ohlc[0], self._arg_names)
+            late = _reads_the_bar(moc, ohlc[0], self._arg_names, [n for n, _ in self.event_inputs])
+            if late is not None and late.startswith(EVENT_LATE):
+                ev = late[len(EVENT_LATE):]
+                report(Diagnostic(
+                    "W0106", "lookahead bias: a market-on-close exit decided from an event that may have become "
+                             "known after this bar opened", moc.loc, f"reads `{ev}` (visible at the bar's end)",
+                    ["a plain event value on a row is any event with `known_at` up to the bar's end, so it may "
+                     "come out after the open, when the order must already be at the broker (design 0023, D9)",
+                     f"read the values known when the bar opened: `{ev}.at_open.arrived`, `{ev}.at_open.<field>`",
+                     "to act on the event itself, use `exit=` (it fills at the next open)"]))
+                return None
             if late is not None:
                 report(Diagnostic(
                     "W0106", "lookahead bias: a market-on-close exit decided from this bar's own data",
@@ -821,8 +853,8 @@ class Strategy(Signal):
         return Strategy(self.fn, f"{self.name}_entries", fills=self.fills, size=self.size, costs=self.costs,
                         capital=self.capital, sleeves=self.sleeves, capacity=self.capacity, margin=self.margin,
                         borrow_pct=self.borrow_pct, cash_pct=self.cash_pct, funding_pct=self.funding_pct,
-                        funding_every=self.funding_every, bar=self.bar, _entries_from_data=True,
-                        _resolved_signature=self._resolved_signature)
+                        funding_every=self.funding_every, bar=self.bar, restated=self._restated_arg,
+                        _entries_from_data=True, _resolved_signature=self._resolved_signature)
 
     def _trace(self, args, ret_ty, where):
         out, diags = super()._trace(args, ret_ty, where)
@@ -842,7 +874,7 @@ class Strategy(Signal):
         ``sleeves=``. Each instrument trades its own sleeve with its own broker
         on its own bars, and the result is a ``PanelResult``."""
         self._reject_universe(cols)
-        kind = panel.kind(data, cols)
+        kind = panel.kind(data, self._bar_cols(cols))
         if kind is not None:
             return self._backtest_strategy_panel(kind, data, cols, engine)
         layout = self._prepare_single(data, cols)
@@ -902,6 +934,7 @@ class Strategy(Signal):
         ``update(t, {instrument: bar})`` takes one cross-section of finished
         bars and returns a ``PanelStep`` (a ``Step`` per instrument, and the
         account). See :class:`weir.live.LivePanelStrategy`."""
+        self._refuse_live()
         if self.capacity is not None and self.capacity.open_from == "fill_bar":
             raise ValueError(f"`{self.name}` has Capacity(open_from=\"fill_bar\"), which caps fills at the open by "
                              "volume that trades after the open: a backtest-only lookahead no live process can trade "
@@ -923,7 +956,7 @@ class Strategy(Signal):
 
 def strategy(fn=None, *, name=None, fills="tradingview", size=None, costs=None, capital=10_000.0, sleeves=None,
              capacity=None, margin=None, borrow_pct=None, cash_pct=None, funding_pct=None, funding_every=None,
-             bar=None):
+             bar=None, restated=None):
     """Compile a function returning ``Orders`` into a strategy.
 
     ``size``: ``units(n)`` (default 1), ``contracts(n, point_value=)``,
@@ -951,7 +984,11 @@ def strategy(fn=None, *, name=None, fills="tradingview", size=None, costs=None, 
     constant perpetual funding rate, percent per settlement on a UTC grid,
     positive when longs pay), and ``bar`` (the bar length, e.g. ``"1D"``;
     needed by any funding). Without margin or financing (the default) the
-    account can go below zero and holding costs nothing, as before."""
+    account can go below zero and holding costs nothing, as before.
+
+    ``restated="allow"``: rules may read a ``vintage="restated"`` event
+    table (design 0023, D6), for research only: the result is marked
+    (``Result.restated``, ``stats()``), and ``save()`` refuses it (W0221)."""
     def build(f, annotation_locals=None):
         if annotation_locals is None:
             annotation_locals = sys._getframe(1).f_locals
@@ -959,7 +996,7 @@ def strategy(fn=None, *, name=None, fills="tradingview", size=None, costs=None, 
             return Strategy(f, name, fills=fills, size=size, costs=costs, capital=capital, sleeves=sleeves,
                             capacity=capacity, margin=margin, borrow_pct=borrow_pct, cash_pct=cash_pct,
                             funding_pct=funding_pct, funding_every=funding_every, bar=bar,
-                            annotation_locals=annotation_locals)
+                            annotation_locals=annotation_locals, restated=restated)
         except WeirError as e:
             raise e.with_traceback(None) from None
 
@@ -1409,6 +1446,14 @@ def _warn_fill_bar(strategy, stacklevel=3) -> None:
 FILL_BAR_CODE = "W0950"  # allocated by the wave-1 coordinator: design 0021 names no code for D1's warning
 
 
+RESTATED_NOTE = "not point in time: computed from a restated event table (design 0023, D6)"
+
+
+def _point_in_time(strategy, out: dict) -> dict:
+    """``stats()`` of a restated strategy say so above their numbers (design 0023, D6)."""
+    return {"note": RESTATED_NOTE, **out} if strategy.restated else out
+
+
 class Result:
     """A backtest: ``bars`` (every broker column per bar), ``equity``, ``trades``."""
 
@@ -1458,12 +1503,20 @@ class Result:
         whose equity is zero or below (None if none), after which nothing
         counts (W0910); see ``weir.research.stats``."""
         from .research import stats
-        return stats(self.equity, self.trades["pnl"].to_numpy(), self.capital, periods=periods, freq=freq)
+        return _point_in_time(self.strategy, stats(self.equity, self.trades["pnl"].to_numpy(), self.capital,
+                                                   periods=periods, freq=freq))
+
+    @property
+    def restated(self) -> bool:
+        """True when the rules read a restated event table (``restated="allow"``, design 0023, D6): the results
+        are not point in time."""
+        return self.strategy.restated
 
     def __repr__(self) -> str:
         eq = self.equity.to_numpy()
         last = eq[~np.isnan(eq)][-1] if np.any(~np.isnan(eq)) else math.nan
-        return f"<weir result {self.strategy.name}: {len(self.trades)} trades, final equity {last:,.2f}>"
+        note = " (restated: not point in time)" if self.restated else ""
+        return f"<weir result {self.strategy.name}: {len(self.trades)} trades, final equity {last:,.2f}{note}>"
 
 
 class PanelResult:
@@ -1575,7 +1628,13 @@ class PanelResult:
         instrument's closed trades, and ``capital``. ``ruined`` is the account's;
         a sleeve's own is in ``res[name].stats()``."""
         from .research import stats
-        return stats(self.equity, self.trades["pnl"].to_numpy(dtype=float), self.capital, periods=periods, freq=freq)
+        return _point_in_time(self.strategy, stats(self.equity, self.trades["pnl"].to_numpy(dtype=float),
+                                                   self.capital, periods=periods, freq=freq))
+
+    @property
+    def restated(self) -> bool:
+        """See ``Result.restated``."""
+        return self.strategy.restated
 
     def __repr__(self) -> str:
         eq = self.equity.to_numpy()
