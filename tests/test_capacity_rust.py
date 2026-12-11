@@ -399,9 +399,11 @@ class Warnings(unittest.TestCase):
 
 
 class InfinitePosition(unittest.TestCase):
-    """A notional size at a price that underflows (1e-320) buys an infinite position; its full close leaves the
-    broker flat (``inf + -inf`` must not become a NaN position), with and without ``capacity=``, on both engines.
-    LUC-104 had made the Python broker keep a NaN position there, unlike the broker before it and Rust."""
+    """A notional size at a price that underflows (1e-320) bought an infinite position, whose full close had to
+    leave the broker flat (``inf + -inf`` must not become a NaN position; LUC-104 had made the Python broker keep
+    a NaN position there, unlike the broker before it and Rust). Since LUC-111 that size is NaN, no entry: the
+    position stays 0 (never NaN), and the next trade opens and closes flat, with and without ``capacity=``, on
+    both engines."""
 
     def strategies(self):
         from weir import Ratio, Volume, notional
@@ -424,10 +426,12 @@ class InfinitePosition(unittest.TestCase):
             for engine in engines:
                 b = quiet(s.backtest, df[[n for n, _ in s.inputs]], engine=engine).bars
                 with self.subTest(strategy=s.name, engine=engine):
-                    self.assertEqual(b["position"].iloc[1], np.inf)   # bought at 1e-320
-                    self.assertEqual(b["position"].iloc[2], 0.0)      # closed at the next open: flat, not NaN
-                    self.assertEqual(b["exit_reason"].iloc[2], tc.EXIT)
-                    self.assertEqual(b["position"].iloc[4], 0.0)      # the next trade closes flat too
+                    self.assertTrue(np.isnan(b["entry_price"].iloc[1]))  # no entry at 1e-320 (LUC-111)
+                    self.assertEqual(b["position"].iloc[1], 0.0)
+                    self.assertEqual(b["position"].iloc[2], 0.0)
+                    self.assertEqual(b["position"].iloc[3], 1_000.0)    # the next trade, at 1
+                    self.assertEqual(b["position"].iloc[4], 0.0)        # closed flat
+                    self.assertEqual(b["exit_reason"].iloc[4], tc.EXIT)
                 got[engine] = b.to_numpy()
             if RUST:
                 with self.subTest(strategy=s.name, check="rust == python"):
