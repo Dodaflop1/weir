@@ -269,12 +269,13 @@ class CalendarClose(unittest.TestCase):
         self.assertEqual(self.fired(idx, got), ["2024-01-02 15:30", "2024-01-03 15:30", "2024-07-03 12:30"])
 
     def test_no_timeframe_rules_apply(self):
-        """Built from calendar fields, not a timeframe: no W0909 for a last bar running past the close, and rows
-        closer than `bar` are allowed."""
+        """Built from calendar fields, not a timeframe: no W0909 (W0244 covers bars running past the close),
+        and rows closer than `bar` are allowed."""
         idx = regular_hours(days=5)
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", weir.WeirWarning)
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
             calendar_close(ny_calendar()).backtest(t=idx)
+        self.assertFalse(any("W0909" in str(w.message) for w in seen))
         dense = pd.DatetimeIndex(sorted(set(idx) | {u + pd.Timedelta("30min") for u in idx}))
         got = calendar_close(ny_calendar()).backtest(t=dense)["close"].to_numpy()
         self.assertEqual(self.fired(dense, got)[0], "2024-01-01 15:00")
@@ -410,6 +411,67 @@ class Identity(unittest.TestCase):
         res = self.sweep_rows({"tz": [NY, "Europe/London"]})
         self.assertTrue(res.table["same_as"].isna().all(), res.table)
         self.assertEqual(len(set(res.table["fingerprint"])), 2)
+
+
+class RowsThatDontFit(unittest.TestCase):
+    """Re-review of #147: W0244, once per backtest, when the rows can't make `session_close(..., calendar=)`
+    fire, or a row that fires runs past the close. Live updates don't warn."""
+
+    def warned(self, idx, cal=None, engine="python", bar="1h"):
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            calendar_close(cal or ny_calendar(), bar=bar).backtest(t=idx, engine=engine)
+        return [str(w.message) for w in seen if "W0244" in str(w.message)]
+
+    def hourly(self, start, end, tz=NY, days=5):
+        return pd.DatetimeIndex([u for d in pd.bdate_range("2024-01-02", periods=days)
+                                 for u in pd.date_range(f"{d.date()} {start}", f"{d.date()} {end}", freq="1h",
+                                                        inclusive="left", tz=tz)])
+
+    def test_daily_bars_stamped_at_midnight_never_fire(self):
+        for engine in ENGINES:
+            w = self.warned(pd.date_range("2024-01-02", periods=10, freq="B", tz=NY), engine=engine, bar="1D")
+            self.assertEqual(len(w), 1)
+            self.assertIn("never fires", w[0])
+
+    def test_a_bar_shorter_than_the_spacing_never_fires(self):
+        w = self.warned(regular_hours(days=5), bar="15min")      # hourly rows from 09:30: 15:30 + 15min < 16:00
+        self.assertEqual(len(w), 1)
+        self.assertIn("never fires", w[0])
+
+    def test_hourly_bars_on_the_hour_run_past_a_half_hour_close(self):
+        london = weir.Calendar.session("Europe/London", "08:00", "16:30", start="2023-06-01", end="2025-12-31")
+        for engine in ENGINES:
+            w = self.warned(self.hourly("08:00", "17:00", tz="Europe/London"), cal=london, engine=engine)
+            self.assertEqual(len(w), 1)
+            self.assertIn("end after their session's close", w[0])
+
+    def test_bars_that_fit_do_not_warn(self):
+        self.assertEqual(self.warned(self.hourly("10:00", "16:00")), [])      # 15:00-16:00 ends at the close
+        half = pd.DatetimeIndex([u for d in pd.bdate_range("2024-01-02", periods=5)
+                                 for u in pd.date_range(f"{d.date()} 09:30", f"{d.date()} 16:00", freq="30min",
+                                                        inclusive="left", tz=NY)])
+        self.assertEqual(self.warned(half, bar="30min"), [])
+
+    def test_panels_warn_and_live_does_not(self):
+        idx = pd.date_range("2024-01-02", periods=10, freq="B", tz=NY)
+        panel = pd.DataFrame({"timestamp": list(idx) * 2, "instrument": ["A"] * 10 + ["B"] * 10})
+        panel = panel.sort_values(["timestamp", "instrument"]).set_index(["timestamp", "instrument"])
+        panel["x"] = 1.0
+        cal = ny_calendar()
+
+        @signal
+        def closes(t: Time, x: Ratio) -> Ratio:
+            return where(session_close(t, bar="1D", calendar=cal), x, 0.0)
+
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            closes.backtest(panel)
+            live = closes.live(universe=["A", "B"])
+            for ts in idx:
+                live.update(ts, {"A": {"x": 1.0}, "B": {"x": 1.0}})
+        self.assertEqual(sum("W0244" in str(w.message) for w in seen), 1)
+        self.assertIn("rows that don't fit", weir.explain_error("W0244"))
 
 
 class BarArgument(unittest.TestCase):

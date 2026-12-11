@@ -589,6 +589,19 @@ doesn't warn. A program built again by calling the factory isn't known to come
 from a sweep and doesn't warn either."""
 
 
+EXPLANATIONS["W0244"] = """Runtime warning: rows that don't fit `session_close(..., calendar=)`'s calendar.
+
+`session_close(t, bar=, calendar=)` is true on the first bar of a session
+whose end, its start plus `bar=`, reaches that session's close. A backtest
+warns once when the rows can't work that way: none of them is inside a
+session (daily bars stamped at midnight, or at the close), or none reaches
+the close (`bar=` shorter than the rows' spacing), so it never fires; or
+some row that fires ends after the close (hourly bars at :00 on a 16:30
+close, or `bar=` longer than the rows' spacing), so the market-on-close it
+triggers is on a bar that runs past the close. A row's timestamp is its
+bar's start; check it, and `bar=`. Live updates don't warn."""
+
+
 EXPLANATIONS["W0909"] = """Runtime warning: base bars straddle a timeframe's bucket boundary.
 
 A timeframe (design 0018) puts each base row in the bucket containing its

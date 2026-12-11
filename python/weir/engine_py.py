@@ -2017,10 +2017,63 @@ def check_tf_range(ir, columns, presence=None, rows=None, cells=None, key=None) 
         tab.check(us, ir.inputs[i][0], labels)
 
 
+def session_close_bars(ir) -> list:
+    """``(column, bar, calendar)`` for each ``session_close(..., calendar=)``
+    in ``ir``: its ``to_session_end`` input column and the ``bar=`` it compares
+    that with (the constant of the ``le`` node reading it)."""
+    if not getattr(ir, "derived", None):
+        return []
+    first = len(ir.inputs) - len(ir.derived)
+    found = []
+    for k, (fld, key, _src) in enumerate(ir.derived):
+        if fld != "to_session_end":
+            continue
+        col = first + k
+        for n in ir.nodes:
+            if n.op == "le" and len(n.args) == 2:
+                a, b = (ir.nodes[i] for i in n.args)
+                if a.op == "input" and int(a.params[0]) == col and b.op == "const":
+                    found.append((col, float(b.params[0]), key.split("@")[0]))
+    return found
+
+
+def warn_session_close(ir, values_of) -> None:
+    """W0244 (runtime, once per backtest): rows that don't fit
+    ``session_close(..., calendar=)``'s calendar, which would otherwise close
+    nothing, or close on a bar that runs past the close, silently.
+    ``values_of(col)`` gives a column's present values, flattened. Two cases:
+    rows in the backtest but none whose end (``t + bar``) reaches its
+    session's close (daily bars stamped at midnight or at the close, a
+    ``bar=`` shorter than the rows' spacing): it never fires; or a row that
+    fires though its bar ends after the close (hourly bars at :00 on a 16:30
+    close, or a ``bar=`` longer than the rows' spacing)."""
+    import warnings
+    from .diagnostics import WeirWarning
+    for col, bar, cal in session_close_bars(ir):
+        left = np.asarray(values_of(col), dtype=np.float64)
+        if not len(left):
+            continue
+        inside = ~np.isnan(left)
+        if not (inside & (left <= bar)).any():
+            what = ("no row is inside a session of the calendar (daily bars stamped at midnight or at the "
+                    "close, say)" if not inside.any() else
+                    "no row's bar reaches its session's close (`bar=` shorter than the rows' spacing?)")
+            warnings.warn(f"W0244: `session_close(..., calendar={cal!r})` never fires in this backtest: {what}. "
+                          "It is true on the bar whose end, its start plus `bar=`, reaches the session's close; "
+                          "check the timestamps (a bar's start) and `bar=`", WeirWarning, stacklevel=5)
+        elif (inside & (left < bar)).any():
+            n = int((inside & (left < bar)).sum())
+            warnings.warn(f"W0244: `session_close(..., calendar={cal!r})`: {n} row(s) end after their session's "
+                          "close (their start plus `bar=` is past it); such a row is the session's last bar and "
+                          "closes it, though part of it lies after the close. Align the bars with the session, or "
+                          "check `bar=`", WeirWarning, stacklevel=5)
+
+
 def tf_checks(ir, columns) -> None:
     """A backtest's checks on a program with a timeframe, before anything runs
     (either engine): the `bar=` spacing (§3.6), the calendar range (§3.7), and
-    W0909 for straddling bars."""
+    W0909 for straddling bars. Also W0244 for ``session_close(..., calendar=)``."""
+    warn_session_close(ir, lambda c: columns[c])
     if ir.timeframes:
         for i, bar in tf_spacing(ir):
             check_spacing(columns[i], bar, ir.inputs[i][0])
@@ -2030,6 +2083,7 @@ def tf_checks(ir, columns) -> None:
 
 def tf_panel_checks(ir, columns, presence, rows=None, present=None) -> None:
     """`tf_checks` on a panel's (T, N) grids, each lane on its own rows (D8)."""
+    warn_session_close(ir, lambda c: np.asarray(columns[c])[np.asarray(presence, dtype=bool)])
     if ir.timeframes:
         if present is None:
             present = [np.flatnonzero(presence[:, lane]) for lane in range(presence.shape[1])]
@@ -2042,6 +2096,7 @@ def tf_panel_checks(ir, columns, presence, rows=None, present=None) -> None:
 
 def tf_long_checks(ir, columns, t, lane, N, cells=None, present=None) -> None:
     """`tf_checks` on a long panel's present cells (LUC-57), each lane on its own cells."""
+    warn_session_close(ir, lambda c: columns[c])
     if ir.timeframes:
         t, lane = np.asarray(t, dtype=np.intp), np.asarray(lane, dtype=np.intp)
         if present is None:
