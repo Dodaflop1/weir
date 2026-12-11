@@ -585,70 +585,78 @@ fn a_bust_portfolio_liquidates_without_allocating() {
     assert_eq!(liquidations, 3, "A and B at the bust, then B again"); // stopped is the last output
 }
 
-/// The window of `long_windows` in the warm-up test: well past the 4,096
-/// points reserved at load.
-const LONG: usize = 10_000;
+/// The windows of `long_windows` in the warm-up test: the boundary of the
+/// 4,096 ticks reserved at load (4,096 is also where `rmin`/`rmax`'s deque
+/// needs one point more than the window, 4,097), and a window well past it.
+const LONG: [usize; 4] = [4095, 4096, 4097, 10_000];
 
-/// `ticks` rows of `(x, y)` for `long_windows`: awkward values (NaN now and
-/// then), with a falling run of `LONG` values in `x` from tick `LONG` on, so
+/// `ticks` rows of `(x, y)` for `long_windows(n)`: awkward values (NaN now
+/// and then), with a falling run of `n` values in `x` from tick `n` on, so
 /// `rmax`'s deque fills to the whole window after its warm-up.
-fn long_rows(rng: &mut Rng, ticks: usize) -> Vec<f64> {
+fn long_rows(rng: &mut Rng, n: usize, ticks: usize) -> Vec<f64> {
     let mut rows = Vec::with_capacity(2 * ticks);
     for i in 0..ticks {
-        let x = if (LONG..2 * LONG).contains(&i) { 1e6 - i as f64 } else { rng.value() };
+        let x = if (n..2 * n).contains(&i) { 1e6 - i as f64 } else { rng.value() };
         rows.push(x);
         rows.push(rng.value());
     }
     rows
 }
 
+/// Feed `rows` to `stream`; the allocations.
+fn feed(stream: &mut Stream, rows: &[f64]) -> u64 {
+    let mut out = vec![0.0; stream.program().outputs().len()];
+    let (res, allocs) = allocations(|| {
+        for row in rows.chunks(2) {
+            stream.update_into(row, &mut out)?;
+        }
+        Ok::<(), TickError>(())
+    });
+    res.unwrap();
+    allocs
+}
+
 #[test]
 fn a_long_count_window_allocates_only_while_it_warms_up() {
-    let program = Program::from_ir(&long_windows(LONG)).unwrap();
+    for n in LONG {
+        long_count_window_allocates_only_while_it_warms_up(n);
+    }
+}
+
+fn long_count_window_allocates_only_while_it_warms_up(n: usize) {
+    let program = Program::from_ir(&long_windows(n)).unwrap();
     let k = program.outputs().len();
     let mut rng = Rng::new(8);
-    let rows = long_rows(&mut rng, 2 * LONG + TICKS);
-    let (warm, live) = rows.split_at(2 * LONG);
+    let rows = long_rows(&mut rng, n, 2 * n + TICKS);
+    let (warm, live) = rows.split_at(4 * n); // the warm-up, then the falling run
+    let mid = 2 * (n / 2); // halfway through the warm-up: past the first growth, before the last
     let mut stream = program.stream();
-    let mut out = vec![0.0; k];
-    let mut snapshots = Vec::new();
-    let (res, warmup_allocs) = allocations(|| {
-        for row in warm[..2 * (LONG - 1)].chunks(2) {
-            stream.update_into(row, &mut out)?;
-        }
-        Ok::<(), TickError>(())
-    });
-    res.unwrap();
-    // the windows grow, by doubling: a few times per kernel, not once a tick
-    assert!(warmup_allocs > 0 && warmup_allocs < 200, "{warmup_allocs} allocations warming up");
-    snapshots.push(stream.snapshot()); // one tick before the windows are full
-    stream.update_into(&warm[2 * (LONG - 1)..2 * LONG], &mut out).unwrap();
-    snapshots.push(stream.snapshot()); // just full
-    let (res, allocs) = allocations(|| {
-        for row in warm[2 * LONG..].chunks(2) {
-            stream.update_into(row, &mut out)?;
-        }
-        Ok::<(), TickError>(())
-    });
-    res.unwrap();
-    assert_eq!(allocs, 0, "{allocs} allocations in the {LONG} ticks after the warm-up (rmax's deque filling)");
-    let mut clone = stream.clone();
-    let mut restored = Stream::restore(&program, &snapshots[1]).unwrap();
-    let mut early = Stream::restore(&program, &snapshots[0]).unwrap();
-    // the restored ones catch up on the falling run, then all four go on together
-    early.update_into(&warm[2 * (LONG - 1)..2 * LONG], &mut out).unwrap();
-    for row in warm[2 * LONG..].chunks(2) {
-        early.update_into(row, &mut out).unwrap();
+    let warmup_allocs = feed(&mut stream, &warm[..mid]);
+    let early_snapshot = stream.snapshot();
+    let warmup_allocs = warmup_allocs + feed(&mut stream, &warm[mid..2 * n]);
+    if n <= 4096 {
+        assert_eq!(warmup_allocs, 0, "window {n}: reserved whole at load, it allocated {warmup_allocs} times warming up");
+    } else {
+        // the windows grow, by doubling: a few times per kernel, not once a tick
+        assert!(warmup_allocs > 0 && warmup_allocs < 200, "window {n}: {warmup_allocs} allocations warming up");
     }
-    let (res, allocs) = allocations(|| {
-        for row in warm[2 * LONG..].chunks(2) {
-            restored.update_into(row, &mut out)?;
-        }
-        Ok::<(), TickError>(())
-    });
-    res.unwrap();
-    assert_eq!(allocs, 0, "{allocs} allocations in a stream restored from a full window");
+    let full_snapshot = stream.snapshot();
+    let allocs = feed(&mut stream, &warm[2 * n..]);
+    assert_eq!(allocs, 0, "window {n}: {allocs} allocations in the {n} ticks after the warm-up (rmax's deque filling)");
+    let mut clone = stream.clone();
+    let mut restored = Stream::restore(&program, &full_snapshot).unwrap();
+    let allocs = feed(&mut restored, &warm[2 * n..]);
+    assert_eq!(allocs, 0, "window {n}: {allocs} allocations in a stream restored from a full window");
+    // restored halfway through the warm-up: it may grow until its windows are full, never after
+    let mut early = Stream::restore(&program, &early_snapshot).unwrap();
+    let allocs = feed(&mut early, &warm[mid..2 * n]);
+    if n <= 4096 {
+        assert_eq!(allocs, 0, "window {n}: {allocs} allocations finishing the warm-up after a restore");
+    }
+    let allocs = feed(&mut early, &warm[2 * n..]);
+    assert_eq!(allocs, 0, "window {n}: {allocs} allocations after the warm-up, restored halfway through it");
     let mut outs = [vec![0.0; k], vec![0.0; k], vec![0.0; k], vec![0.0; k]];
+    let mut out = vec![0.0; k];
     for row in live.chunks(2) {
         let (res, allocs) = allocations(|| {
             stream.update_into(row, &mut outs[0])?;
@@ -659,9 +667,9 @@ fn a_long_count_window_allocates_only_while_it_warms_up() {
             Ok::<(), TickError>(())
         });
         res.unwrap();
-        assert_eq!(allocs, 0, "{allocs} allocations on a tick after the warm-up");
+        assert_eq!(allocs, 0, "window {n}: {allocs} allocations on a tick after the warm-up");
         for o in &outs[1..] {
-            assert_eq!(bits(o), bits(&outs[0]), "a clone or a restored stream continues bit for bit");
+            assert_eq!(bits(o), bits(&outs[0]), "window {n}: a clone or a restored stream continues bit for bit");
         }
         // keep them in step with `stream`'s extra `update`
         clone.update(row).unwrap();
@@ -670,7 +678,7 @@ fn a_long_count_window_allocates_only_while_it_warms_up() {
     }
     let now = stream.snapshot();
     for s in [clone.snapshot(), restored.snapshot(), early.snapshot()] {
-        assert!(s == now, "the same state gives the same snapshot bytes");
+        assert!(s == now, "window {n}: the same state gives the same snapshot bytes");
     }
 }
 

@@ -683,8 +683,9 @@ pub(crate) fn check_ring<'a>(r: &Reader, buf: &'a [f64], head: usize, count: usi
 
 // ------------------------------------------------ count windows' storage
 
-/// A count window of up to this many points reserves them all when the
-/// program loads, so it never allocates on a tick. A longer one reserves this
+/// A count window of up to this many ticks reserves every point it can hold
+/// (`n`, or `n + 1` in `rmin`/`rmax`'s deque) when the program loads, so it
+/// never allocates on a tick. A longer one reserves this
 /// many and grows while it warms up (its first `n` steps), doubling each time
 /// and stopping at exactly the points it holds: from then on it never
 /// allocates either. A file can declare a window of up to 1e9 points; this
@@ -1119,7 +1120,9 @@ impl Clone for RollExt {
 
 impl RollExt {
     pub fn new(n: usize, is_max: bool) -> Self {
-        RollExt { n, is_max, dq: VecDeque::with_capacity((n + 1).min(EAGER_POINTS)), t: 0, last_nan: -1 }
+        // up to `n + 1` points: all of them for a window of up to `EAGER_POINTS` ticks
+        let room = if n <= EAGER_POINTS { n + 1 } else { EAGER_POINTS };
+        RollExt { n, is_max, dq: VecDeque::with_capacity(room), t: 0, last_nan: -1 }
     }
     #[inline(always)]
     pub fn step(&mut self, x: f64) -> f64 {
