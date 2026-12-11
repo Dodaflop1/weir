@@ -326,6 +326,28 @@ impl TickScale {
         overflow.checked(ticks as i128, row)
     }
 
+    /// `level_to_ticks` without its ±2^53 check, as Python's `ticks.level_to_ticks`: the tick count as a float,
+    /// infinite or beyond ±2^53 off the grid, NaN for NaN. Design 0022's liquidation level reads it: a level
+    /// beyond the grid is "always reached" or "none", never a tick overflow (§12).
+    pub(crate) fn level_ticks_raw(&self, price: f64, up: bool) -> f64 {
+        if !price.is_finite() {
+            return price;
+        }
+        let scaled = (price * self.q as f64) / self.p as f64;
+        if !scaled.is_finite() {
+            return scaled;
+        }
+        let whole = scaled.floor();
+        let nearest = whole + if scaled - whole >= 0.5 { 1.0 } else { 0.0 };
+        if (scaled - nearest).abs() <= (nearest.abs() * LEVEL_SNAP).min(LEVEL_SNAP_MAX) {
+            nearest
+        } else if up {
+            whole + 1.0
+        } else {
+            whole
+        }
+    }
+
     /// `weight * (delta ticks as a price)`, rounding the integer product
     /// `delta * p` once to f64, as the Python broker's `_money_move`.
     /// `delta` is a difference of two `i64` tick counts, so it is held in an

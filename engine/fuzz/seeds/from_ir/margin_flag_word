@@ -1,0 +1,97 @@
+# design 0022's margin and financing broker (IR 16): stop-and-reverse at 300% of equity on a quarter grid, margin, borrow and funding series, constant funding, carry
+weir-ir 16
+writer weir-signals 0.6.0
+signal v16_margin
+input 0 open Price tick=1/4
+input 1 high Price tick=1/4
+input 2 low Price tick=1/4
+input 3 close Price tick=1/4
+input 4 sig Ratio
+input 5 moc Bool
+input 6 im Ratio
+input 7 mm Ratio
+input 8 brw Ratio
+input 9 fund Price
+input 10 _t Time time
+output 0 position Volume
+output 1 avg_price Price
+output 2 cash Notional
+output 3 equity Notional
+output 4 entry_price Price
+output 5 exit_price Price
+output 6 exit_reason Ratio
+output 7 trade_pnl Notional
+output 8 next_entry Ratio
+output 9 next_exit Bool
+output 10 stop Price
+output 11 target Price
+output 12 entry_qty Volume
+output 13 entry_limit Price
+output 14 on_close Bool
+output 15 exit2_price Price
+output 16 exit2_reason Ratio
+output 17 exit2_pnl Notional
+output 18 liq_price Price
+output 19 maintenance Notional
+output 20 margin_capped Ratio
+output 21 margin_clamped Ratio
+output 22 forgiven Notional
+output 23 funding Notional
+output 24 borrow Notional
+output 25 carry Notional
+output 26 borrow_refused Ratio
+inputs 11
+nodes 52
+input 0 1 0.0
+input 0 1 1.0
+input 0 1 2.0
+input 0 1 3.0
+input 0 1 4.0
+const 0 1 0.0
+const 0 1 -0.12
+const 0 1 nan
+const 0 1 nan
+input 0 1 5.0
+lag 1 9 1 1.0
+const 0 1 nan
+input 0 1 6.0
+input 0 1 7.0
+input 0 1 10.0
+input 0 1 8.0
+input 0 1 9.0
+broker 16 0 1 2 3 4 5 6 7 8 10 11 12 13 14 15 16 29 1.0 2.0 3.0 1.0 10000.0 1.0 0.0004 0.0 0.5 2.0 0.0 0.0 0.0 0.0 1.0 1 4 12 0.25 0.15 0.34 0.2 0.01 0.0 0.1 0.08 0.0001 28800000000.0 3600000000.0
+slot 1 17 1 1.0
+slot 1 17 1 2.0
+slot 1 17 1 3.0
+slot 1 17 1 4.0
+slot 1 17 1 5.0
+slot 1 17 1 6.0
+slot 1 17 1 7.0
+slot 1 17 1 8.0
+slot 1 17 1 9.0
+slot 1 17 1 10.0
+slot 1 17 1 11.0
+slot 1 17 1 12.0
+slot 1 17 1 13.0
+slot 1 17 1 14.0
+slot 1 17 1 15.0
+slot 1 17 1 16.0
+slot 1 17 1 17.0
+slot 1 17 1 18.0
+slot 1 17 1 19.0
+slot 1 17 1 20.0
+slot 1 17 1 21.0
+slot 1 17 1 22.0
+slot 1 17 1 23.0
+slot 1 17 1 24.0
+slot 1 17 1 25.0
+slot 1 17 1 26.0
+t2p 1 18 2 1 4
+t2p 1 21 2 1 4
+t2p 1 22 2 1 4
+t2p 1 27 2 1 4
+t2p 1 28 2 1 4
+t2p 1 30 2 1 4
+t2p 1 32 2 1 4
+t2p 1 35 2 1 4
+outputs 27 17 44 19 20 45 46 23 24 25 26 47 48 29 49 31 50 33 34 51 36 37 38 39 40 41 42 43

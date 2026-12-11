@@ -328,8 +328,12 @@ class Margin:
                 math.nan if self.maintenance_short is None else m_s, fee / 100.0, deficit)
 
 
+MAX_DURATION_US = 1 << 53  # design 0022 §5.2: the engines read durations as whole µs below 2^53
+
+
 def _duration_us(x, what) -> int:
-    """A duration (``"8h"``, ``"1D"``, a ``timedelta``, or microseconds as an int) in whole microseconds."""
+    """A duration (``"8h"``, ``"1D"``, a ``timedelta``, or microseconds as an int) in whole microseconds, positive
+    and below 2^53 (W0405 beyond)."""
     import pandas as pd
     if isinstance(x, (int, np.integer)) and not isinstance(x, bool):
         us = int(x)
@@ -343,6 +347,11 @@ def _duration_us(x, what) -> int:
         us = td.value // 1000
     if us <= 0:
         raise ValueError(f"{what} must be positive, not {x!r}")
+    if us >= MAX_DURATION_US:
+        # a saved program must load: the engines read durations as whole microseconds below 2^53 (design 0022,
+        # §5.2), so a longer one is refused here, not by the engine that runs the saved file (LUC-110's review)
+        raise WeirError([_diag(f"{what}={x!r} is too long: {us} microseconds", None, what,
+                               ["durations must be under 2^53 microseconds (about 285 years)"])])
     return us
 
 

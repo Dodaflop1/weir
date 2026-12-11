@@ -2448,7 +2448,8 @@ class Broker:
         the decision close. A larger entry is cut to ``q_max = (E - per_order) /
         (px * (i + rate) + unit)``; the cut is counted (W0914) unless the request
         fit before its commission. An entry on an equity at or below 0 places
-        nothing and is counted."""
+        nothing and is counted, and so does one at a price at or below 0 (or
+        whose notional underflows to 0), where no initial margin is defined."""
         i = self.i_l if q > 0.0 else self.i_s
         E = self.cash
         notional = self._price(px) * self.pv
@@ -2457,7 +2458,13 @@ class Broker:
             return 0.0
         if q == 0.0:
             return q
-        q_max = (E - self.c_order) / (notional * (i + self.c_rate) + self.c_unit)
+        denom = notional * (i + self.c_rate) + self.c_unit
+        if not (notional > 0.0 and denom > 0.0):
+            # no initial margin is defined at a price at or below 0 (or a notional that underflows to 0): nothing
+            # placed, counted
+            out[self.o_capped] = 1.0
+            return 0.0
+        q_max = (E - self.c_order) / denom
         if not q_max > 0.0:
             q_max = 0.0
         if abs(q) <= q_max:
@@ -2474,18 +2481,25 @@ class Broker:
         exact level is 0 or below, can come out a few ulps above 0, which a tick
         grid would round up to a whole tick), a short's
         ``(cash + s * avg) / (s * (1 + m))``; on a tick grid rounded against the
-        trader (up for a long, down for a short). NaN: no level."""
+        trader (up for a long, down for a short). NaN: no level, also when the
+        divisor isn't above 0 (a subnormal position rounds it to 0)."""
         if self.qty == 0.0:
             return NAN
         avg = self._price(self.avg)
         if self.qty > 0.0:
             w = self.qty * self.pv
-            level = (w * avg - self.cash) / (w * (1.0 - m_l))
+            d = w * (1.0 - m_l)
+            if not d > 0.0:  # a subnormal position (times its point value) can round the divisor to 0: no level
+                return NAN
+            level = (w * avg - self.cash) / d
             if not level > NO_LONG_LEVEL * avg:  # before the grid: a rounding residue isn't a level
                 return NAN
         else:
             w = -self.qty * self.pv
-            level = (self.cash + w * avg) / (w * (1.0 + m_s))
+            d = w * (1.0 + m_s)
+            if not d > 0.0:
+                return NAN
+            level = (self.cash + w * avg) / d
         if not (level > -math.inf and level < math.inf):
             return NAN
         if self.tick:

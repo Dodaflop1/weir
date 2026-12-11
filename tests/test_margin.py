@@ -19,7 +19,7 @@
   (mid-trade with financing accrued, and right after a liquidation), the
   replay of the live intents through a matcher written from §3 alone.
 - §8.1's hand cases, ``funding_per_bar`` against a loop over the events in
-  ``Fraction``s, routing (W0501), the warnings, and the planted bugs of §8.5
+  ``Fraction``s, routing (IR 16 since phase 2), the warnings, and the planted bugs of §8.5
   that phase 1 can hold, each caught, then reverted.
 """
 
@@ -1170,6 +1170,41 @@ class Hand(unittest.TestCase):
         self.assertTrue(np.isnan(r.bars["entry_price"].iat[4]))
         self.assertEqual(r.bars["margin_capped"].iat[4], 1.0)
 
+    def test_an_entry_at_a_price_at_or_below_zero_places_nothing(self):
+        """No initial margin is defined at a price at or below 0, or where the notional underflows to 0: the entry
+        places nothing and is counted (W0914), on both engines (LUC-110's review: Python divided by 0, Rust traded).
+        An open of 0; a short whose open equals its slippage; a limit at 0 on a bar whose low is 0; an open of 0 on
+        a tick grid; a negative price with a per-unit commission that zeroes the divisor, and one without; a
+        subnormal price."""
+        cases = [
+            ("open of 0", [bar(100, sig=1), bar(0.0, 1.0, 0.0, 0.5)], {}),
+            ("short at its slippage", [bar(100, sig=-1), bar(0.5, 1.0, 0.5, 0.75)], {"costs": Costs(slippage=0.5)}),
+            ("limit at 0", [bar(100, sig=1, lim_=0.0), bar(1.0, 1.0, 0.0, 0.5)], {}),
+            ("open of 0 on a grid", [bar(100, sig=1), bar(0.0, 1.0, 0.0, 0.5)], {"tick": 0.25}),
+            ("negative, zero divisor", [bar(100, sig=1), bar(-1.0, -1.0, -1.0, -1.0)],
+             {"costs": Costs(commission_per_unit=0.5)}),
+            ("negative long", [bar(100, sig=1), bar(-1.0, -1.0, -1.0, -1.0)], {}),
+            ("subnormal", [bar(100, sig=1), bar(5e-324, 5e-324, 5e-324, 5e-324)], {}),
+        ]
+        for what, rows, kw in cases:
+            with self.subTest(case=what):
+                _, _, r = hand(rows, margin=M(0.5, 0.1), **kw)
+                b = r.bars
+                self.assertTrue(np.isnan(b["entry_price"].iat[1]))
+                self.assertEqual(b["position"].iat[1], 0.0)
+                self.assertEqual(b["margin_capped"].iat[1], 1.0)
+                self.assertEqual(r.margin["capped"], 1)
+                self.assertEqual(b["cash"].iat[1], 10_000.0)
+
+    def test_a_subnormal_position_has_no_level(self):
+        """A long of 5e-324 units at maintenance 0.5: the level's divisor ``w * (1 - m)`` rounds to 0, so there
+        is no level (Python divided by 0 there; LUC-110's review), on both engines."""
+        _, _, r = hand([bar(100, sig=1), bar(100, 110, 90, 100), bar(100)], size=units(5e-324), margin=M(0.5, 0.5))
+        b = r.bars
+        self.assertEqual(b["position"].iat[1], 5e-324)
+        self.assertTrue(b["liq_price"].iloc[1:].isna().all())
+        self.assertNotIn("liquidation", list(r.trades["reason"]))
+
     def test_the_cut_after_a_reversals_close(self):
         """A reversal's entry is cut on the cash after its close leg (§3.3), not the equity before it."""
         rows = [bar(100, sig=1), bar(100), bar(120, sig=-1), bar(120), bar(120)]
@@ -1654,37 +1689,35 @@ class Refusals(unittest.TestCase):
         return hand([bar(100), bar(100)], margin=M(), **kw)[0]
 
     def test_routing(self):
+        """Phase 2 (LUC-110): margin and financing programs run on either engine (``auto`` picks Rust when it is
+        built), and save and print as IR 16."""
         s = self.strat()
-        self.assertIsNone(weir.compiler._engine("auto", s.ir))
-        with self.assertRaisesRegex(RuntimeError, "design 0022"):
-            s.backtest(hand([bar(100), bar(100)])[1], engine="rust")
-        with self.assertRaises(WeirError) as e:
-            s.saved_ir()
-        self.assertIn("W0501", str(e.exception))
-        with self.assertRaisesRegex(ValueError, "design 0022"):
-            s.ir.to_text()
+        auto = weir.compiler._engine("auto", s.ir)
+        self.assertEqual(auto is not None, weir.engine() == "rust")
+        self.assertTrue(s.saved_ir().startswith(f"weir-ir {weir.compiler.MARGIN_IR_VERSION}\n"))
+        self.assertEqual(weir.compiler.MARGIN_IR_VERSION, 16)
+        self.assertTrue(s.ir.to_text().startswith("weir-ir 16\n"))
         f = hand([bar(100), bar(100)], borrow_pct=3.0)[0]
         self.assertTrue(f.ir.margin)
-        with self.assertRaises(WeirError):
-            f.save(os.devnull)
+        self.assertTrue(f.saved_ir().startswith("weir-ir 16\n"))
+        f.save(os.devnull)
+        # a program with neither keeps its version
+        self.assertFalse(hand([bar(100), bar(100)])[0].ir.margin)
+        self.assertTrue(hand([bar(100), bar(100)])[0].saved_ir().startswith("weir-ir 7\n"))
 
-    def test_capacity_and_margin_together_run_on_python(self):
-        """Capacity alone may run on Rust (design 0021's phase 2); with margin too, margin keeps the strategy on
-        Python and unsaveable until design 0022's phase 2."""
+    def test_capacity_and_margin_together(self):
+        """Capacity with margin saves as IR 16 (cumulative: the flag word holds both bits) and runs on either
+        engine."""
         s, df, _ = hand([bar(100, sig=1, volume=1e6), bar(100, volume=1e6), bar(100, volume=1e6)], margin=M(),
                         capacity=Capacity(0.5, impact=0.01))
-        self.assertTrue(s.ir.margin)
-        self.assertIsNone(weir.compiler._engine("auto", s.ir))
-        self.assertIsNone(weir.compiler._engine(None, s.ir))
-        with self.assertRaisesRegex(RuntimeError, "design 0022"):
-            s.backtest(df, engine="rust")
-        with self.assertRaises(WeirError) as e:
-            s.save(os.devnull)
-        self.assertIn("W0501", str(e.exception))
-        self.assertIn("design 0022", str(e.exception))
-        with self.assertRaisesRegex(ValueError, "design 0022"):
-            s.ir.to_text()
-        self.assertEqual(quiet(s.backtest, df).bars["entry_qty"].iat[1], 100.0)  # auto: the Python engine runs it
+        self.assertTrue(s.ir.margin and s.ir.capacity)
+        text = s.saved_ir()
+        self.assertTrue(text.startswith("weir-ir 16\n"))
+        line = next(ln for ln in text.splitlines() if ln.startswith("broker "))
+        tok = line.split()
+        first = 3 + int(tok[1])
+        self.assertEqual(tok[first + 17], "5")  # the flag word: capacity (1) and margin (4)
+        self.assertEqual(quiet(s.backtest, df, engine="python").bars["entry_qty"].iat[1], 100.0)
 
     def test_bad_settings(self):
         for kw in (dict(initial=0.0, maintenance=0.0), dict(initial=0.5, maintenance=0.6),
@@ -1698,6 +1731,18 @@ class Refusals(unittest.TestCase):
             hand([bar(100)], funding_pct=0.01, funding_every="8h")
         with self.assertRaisesRegex(ValueError, "go together"):
             hand([bar(100)], funding_pct=0.01, bar="1D")
+
+    def test_durations_below_2_53_microseconds(self):
+        """A saved program must load: a bar or funding interval at 2^53 µs or more (``"105000D"``) is refused
+        with W0405 when the strategy is made, not by the engine that runs the saved file (LUC-110's review)."""
+        for kw in (dict(bar="105000D"), dict(funding_every=2 ** 53, bar="1D"), dict(funding_every="105000D", bar="1D")):
+            with self.subTest(kw=kw), self.assertRaises(WeirError) as e:
+                hand([bar(100)], funding_pct=0.01, **{"funding_every": "8h", **kw})
+            self.assertIn("W0405", str(e.exception))
+            self.assertIn("2^53", str(e.exception))
+        s, df, _ = hand([bar(100), bar(100)], funding_pct=0.01, funding_every=2 ** 53 - 1, bar=2 ** 53 - 1)
+        self.assertTrue(s.saved_ir().startswith("weir-ir 16\n"))
+        quiet(s.backtest, df, engine="auto")
 
     def test_fields_need_their_settings(self):
         def rules(open: Price, high: Price, low: Price, close: Price, x: Ratio, f: Price) -> Orders:
@@ -1752,6 +1797,9 @@ class Refusals(unittest.TestCase):
 
 class Compatibility(unittest.TestCase):
     def test_programs_without_margin_are_unchanged(self):
+        """The fixture's programs without margin keep every digest; phase 1's margin strategies (``phase1``, added
+        by LUC-110 on main before its change) now have IR 16 texts, and keep phase 1's fingerprint, outputs,
+        trades and snapshot on both engines."""
         import margin_compat
         with open(os.path.join(HERE, "fixtures", "margin_compat.json")) as f:
             fixture = json.load(f)
@@ -1759,7 +1807,19 @@ class Compatibility(unittest.TestCase):
         # every case the fixture recorded still exists (design 0021's compatibility cases, which this one
         # includes, gained more since: they are checked by its own fixture)
         self.assertEqual(sorted(set(fixture) - set(now)), [])
+        engines = ["python", "rust"] if weir.engine() == "rust" else ["python"]
+        phase1 = 0
         for name, d in fixture.items():
+            if d.get("phase1"):
+                phase1 += 1
+                self.assertIsNone(d["text"])
+                self.assertTrue(now[name]["text"] and now[name]["saved"], name)
+                for key in ("fingerprint", *(f"{what}_{e}" for what in ("bars", "trades", "snapshot") for e in engines)):
+                    want = d.get(key.replace("_rust", "_python"))
+                    if want is not None:
+                        with self.subTest(case=name, key=key):
+                            self.assertEqual(now[name].get(key), want, f"{name}: `{key}` differs from phase 1's")
+                continue
             for key, value in d.items():
                 if key.endswith("_rust") and weir.engine() != "rust":
                     continue
@@ -1770,6 +1830,7 @@ class Compatibility(unittest.TestCase):
                     continue
                 with self.subTest(case=name, key=key):
                     self.assertEqual(now[name].get(key), value)
+        self.assertGreaterEqual(phase1, 18)
 
     def test_bars_have_one_schema(self):
         plain = hand([bar(100), bar(100)])[0]

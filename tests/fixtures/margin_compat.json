@@ -177,6 +177,162 @@
   "trades_python": "1a4412285868f60516d2bb08988573b534823255dd96dbee46508732930aaccf",
   "trades_rust": "1a4412285868f60516d2bb08988573b534823255dd96dbee46508732930aaccf"
  },
+ "margin0": {
+  "bars_python": "679a6d1288a309d6db8246dbb058b6413d708853d7a7155fcc0edb7f6492f54a",
+  "fingerprint": "097f96976f8b1e0a",
+  "phase1": true,
+  "saved": null,
+  "snapshot_python": "6b7ed5c386ac1b819a8c6221acbf0c96bf5e96cd97f4c5bb7b898ea84476a295",
+  "text": null,
+  "trades_python": "cc1959897bfde6273c8e024ba756e38a6e7cbb779589020a8cfe83d8b5aac4b2"
+ },
+ "margin1": {
+  "bars_python": "6e91f53af1c748d2d060129f71c4a0b987622f281e068aa3ae5d3a3b8670319e",
+  "fingerprint": "654a8670b10e1787",
+  "phase1": true,
+  "saved": null,
+  "snapshot_python": "170135f243a32cf3fea0a0b0b728cda1f6598823b4242151baa07f645c746638",
+  "text": null,
+  "trades_python": "d5ff863f2aab80aa72fe33db111f23b3bc4d6309c596f5142acb6d7070ee1322"
+ },
+ "margin10": {
+  "bars_python": "7555c29d4b91b0f77ab39840cddc789c42802f4ce90f4e15a7de91abfb398d4e",
+  "fingerprint": "8c0d6f1c69dd67cb",
+  "phase1": true,
+  "saved": null,
+  "snapshot_python": "8fe9299b0b4de03667e0a76ecf037ab2881cf14cae593e42d5559c4750f3fed4",
+  "text": null,
+  "trades_python": "e0af4f4b011b185c68cff16ce759752c7c787cdde1333c8bc4a0883ba296fe8c"
+ },
+ "margin11": {
+  "bars_python": "784cb05316d77fc2fd48758d2b863afeef2732cf83c21174b62d600d701d25f1",
+  "fingerprint": "95102700ef8ed47b",
+  "phase1": true,
+  "saved": null,
+  "snapshot_python": "75e9c3e56a51ecb45d5f66f86e50529176f422caef23a5a4b7c45a4e657617e6",
+  "text": null,
+  "trades_python": "e0af4f4b011b185c68cff16ce759752c7c787cdde1333c8bc4a0883ba296fe8c"
+ },
+ "margin2": {
+  "bars_python": "43179db65e125ddd1fa55092b241972f0994ab3811e3cd44c1102e8b4cdff34e",
+  "fingerprint": "8aecba0959113cf8",
+  "phase1": true,
+  "saved": null,
+  "snapshot_python": "cd3fa2cb4d4e035b4bb6f5f3f56e8466943d42ef90a635b4d535ca396acdf7a6",
+  "text": null,
+  "trades_python": "7d477ec6c6d8bc8b2165cf0da43a68343eaabc33b8961203bb4db0cc1f36a7fc"
+ },
+ "margin3": {
+  "bars_python": "143d3b4f2bee842d4b38edc559c67a4a2a3fb5d62b8a9c7930e2be0ee6d70dc0",
+  "fingerprint": "02451f5372d7dc72",
+  "phase1": true,
+  "saved": null,
+  "snapshot_python": "bda7e5d55144b2acadd7c89a92b509479d1dc43af8910a4c01e5c6e1e4e2ed34",
+  "text": null,
+  "trades_python": "c0bec2c6db485f6efdfb0ceddfe9d29e7ad711976ce59f286fb0cb84ceb92b97"
+ },
+ "margin4": {
+  "bars_python": "41512c7fa37059309c83df6bba578e0aecf7f3cb40ea29f09948f66fc5194acc",
+  "fingerprint": "4f4224b1f05dcfe9",
+  "phase1": true,
+  "saved": null,
+  "snapshot_python": "897520a576df28b85b8c1998d34c83a8204221617c1d34be3e753a9141e862aa",
+  "text": null,
+  "trades_python": "844d35bcc53c963c7ec34af8a2d9fd4bdf570420b53be6bf9de7e3b9daacce61"
+ },
+ "margin5": {
+  "bars_python": "87215100e2aaa10fe22934042975e7ee442c8ccfebe836b6a353ce7f7abd647a",
+  "fingerprint": "b4538da42b623b19",
+  "phase1": true,
+  "saved": null,
+  "snapshot_python": "0c79543c00b160fa445d60bf9a954f447a83eeec0411797eee03406e1438fad1",
+  "text": null,
+  "trades_python": "1ce520c02191b382cb2daa77b02b4cac74ab8e1e837b62a10e9271413a3b0ae2"
+ },
+ "margin6": {
+  "bars_python": "5d4daa49660cca25765f26c41ecd913e6c4bfac5c06b09a417f371a0334f903f",
+  "fingerprint": "3a82828b8e14a68a",
+  "phase1": true,
+  "saved": null,
+  "snapshot_python": "67ddbaed61c6aec645585e7856c5827daddf980902858ec53dc5ac8a2098dc83",
+  "text": null,
+  "trades_python": "e23f64bbf8e8d516d49a3b36af0c90ecad8c40fe89ca536487f198279b3e5081"
+ },
+ "margin7": {
+  "bars_python": "d41b1131b7b214ec8bb1c78ba8117fbf78562672de2abc4fd544937517cf4025",
+  "fingerprint": "4fa505508f216b84",
+  "phase1": true,
+  "saved": null,
+  "snapshot_python": "bafc6f078655c6222759dc96c49e13cc7ebd1c41b9fe6b173126434755901def",
+  "text": null,
+  "trades_python": "e0af4f4b011b185c68cff16ce759752c7c787cdde1333c8bc4a0883ba296fe8c"
+ },
+ "margin8": {
+  "bars_python": "174fcf332a57b0410c3534a0681134fe491fea1b4f1bde46d6c415dbff1b53ca",
+  "fingerprint": "420d471fd2e021c8",
+  "phase1": true,
+  "saved": null,
+  "snapshot_python": "79a98901cd5070999d85cd11199a46bd8feee3e8525c14c38602f824b1caaafb",
+  "text": null,
+  "trades_python": "c3c7296d99e6f369ce7441b599f3ed8321afcdd38726fe05ee195c74eaa2aaa8"
+ },
+ "margin9": {
+  "bars_python": "18531b00c0dbb0b7ebc69648d5331d1b42963aed063d4da32aa5e25ecedc1c17",
+  "fingerprint": "042105357434d932",
+  "phase1": true,
+  "saved": null,
+  "snapshot_python": "ab1db63cb4dcbd1afd1bba72a85ba8a01410981255635627c6062bec47570e65",
+  "text": null,
+  "trades_python": "19c08b9b5b56c4486b0e2325ae08ccd05e513a45cf956597b53ba82fce4ec271"
+ },
+ "margin_panel0": {
+  "bars_python": "6f1f442437ec6ac13acace7711af5d71153ad7d30e3dd4e05cd5644bfe1fa422",
+  "fingerprint": "f996793d685178a7",
+  "phase1": true,
+  "saved": null,
+  "text": null,
+  "trades_python": "d1c8a388522d3bcef050da1286bfe92eef4e316803d7de5043fcca7895bc5542"
+ },
+ "margin_panel1": {
+  "bars_python": "c33e7b38b8040ff93da503de8734d4d26fb7fc789f393690abdf7b6ee0b01ab0",
+  "fingerprint": "48a997ca136aa093",
+  "phase1": true,
+  "saved": null,
+  "text": null,
+  "trades_python": "57c231701135dd89a31014bea38692bee57a382d37e76cbb26faac5aaa8369c0"
+ },
+ "margin_panel2": {
+  "bars_python": "f45642e8a7bf65bd8974641d133741f8aa23d51fcfefef0cf0fa787970b2a6e5",
+  "fingerprint": "0f32c87f37e0ff3d",
+  "phase1": true,
+  "saved": null,
+  "text": null,
+  "trades_python": "4f54d1bb9c754f90b7d364aa5a57865f601bde378edf471fa6b03727f02571f4"
+ },
+ "margin_panel3": {
+  "bars_python": "d9e282e5bae0d7af25e97be2445393b7dc31f3c8fdb2143de47efb6b53327d99",
+  "fingerprint": "6d5a82acd2688b38",
+  "phase1": true,
+  "saved": null,
+  "text": null,
+  "trades_python": "9f3923194ed0298fc704803dc89aa8abafd8e3e38603394d8159145a36e8ccf5"
+ },
+ "margin_panel4": {
+  "bars_python": "6e7460c12b439b6bfad35eda2254ab4c0039239ad5a4a9d29f68ddf4a2273fed",
+  "fingerprint": "22b2fe8154c1547e",
+  "phase1": true,
+  "saved": null,
+  "text": null,
+  "trades_python": "0843298dff1d3c60d56a80379711be25f35d22541de3f336446d535062777132"
+ },
+ "margin_panel5": {
+  "bars_python": "1661901241cc42545be9f849712e3268f3549aefd492d0c13b9bae0bd4487241",
+  "fingerprint": "f57d12931ac04fa7",
+  "phase1": true,
+  "saved": null,
+  "text": null,
+  "trades_python": "704f495c266b7aa71d8d4a71636acd96312d82664745de0241551f5fcfa41295"
+ },
  "momentum_panel0": {
   "bars_python": "63c7ffd971c200b803a9c2e88cb1959941bc848cb6cbce367c2396eb2e6c8387",
   "bars_rust": "63c7ffd971c200b803a9c2e88cb1959941bc848cb6cbce367c2396eb2e6c8387",

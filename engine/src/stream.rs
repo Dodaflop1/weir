@@ -71,14 +71,14 @@ fn step_op(op: &mut Op, i: usize, vals: &mut [f64], inputs: &[f64], overflow: &m
         }
         Op::Broker(b) => {
             let b: &mut Broker = b;
-            let mut args = [NAN; broker::N_ARGS_CAPACITY];
+            let mut args = [NAN; broker::N_ARGS_MAX];
             for (r, &c) in args.iter_mut().zip(b.args()) {
                 *r = vals[c];
             }
             b.step_with_overflow(&args, overflow, row);
-            let k = b.n_out();
-            vals[i + 1..i + k].copy_from_slice(&b.out[1..k]);
-            b.out[0]
+            let out = b.outputs();
+            vals[i + 1..i + out.len()].copy_from_slice(&out[1..]);
+            out[0]
         }
         Op::Portfolio(p) => {
             // one instrument: a lane of one, always present (`one_lane` gave it its lane)

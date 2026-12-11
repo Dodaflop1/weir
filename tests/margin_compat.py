@@ -28,7 +28,26 @@ two exit slots, strategies reading ``volume``), plus:
 
 Data are integer random walks over 1024 (``two_exits_compat.bars``), so the
 digests are the same bits on every machine; snapshot digests make NaNs
-canonical before the checksum (``capacity_compat._snapshot``).
+canonical before the checksum (``capacity_compat._snapshot``), and programs
+with ``log`` / ``exp`` / ``pow`` record only their texts.
+
+Phase 2 (LUC-110, design 0022's Rust broker and IR 16) extended the fixture
+with ``margin_*``: strategies with margin and / or financing as phase 1 ran
+them on the Python engine (``phase1`` in their entry), single (a quarter on a
+tick grid) and with sleeves, some with capacity too. Only those 18 entries
+were recorded, on main before LUC-110 (``f21fb90``) the same way, and added to
+the file; the earlier entries were left as they were. (Regenerating the whole
+fixture on main would not reproduce those earlier entries literally: since
+design 0021's phase 2 (#138), the 10 capacity entries recorded before it
+have a saved text and ``to_text()`` where they had null, and there are 11 new
+keys, Rust's digests of those programs. ``test_margin.Compatibility`` skips a
+null value and a key the fixture doesn't have, so the earlier entries' outputs,
+fingerprints, trades and snapshots are still checked.) Phase 1 refused the
+margin entries' texts, so their ``saved`` and ``text`` are null; their
+fingerprint (of the saved lines under phase 1's placeholder header, which the
+fingerprint skips), outputs, trades and live snapshot are phase 1's. Phase 2
+must reproduce them on both engines (``test_margin.Compatibility``), and a
+phase-1 snapshot must restore (``test_margin_rust.Snapshots``).
 """
 
 import json
@@ -92,6 +111,70 @@ def _levered(seed, sleeves=None):
     return Strategy(rules, f"levered{seed}", size=size, capital=10_000.0 * (sleeves or 1), sleeves=sleeves)
 
 
+def _margin(seed, sleeves=None, tick=None):
+    """A strategy with margin and / or financing (design 0022) as phase 1 ran it on the Python engine: levered,
+    both policies, margin and borrow series with NaN and out-of-range values, a funding series, constant funding
+    on a grid, carry, both deficit rules, and capacity on some."""
+    from weir import (Capacity, Costs, Margin, Orders, Price, Ratio, Volume, ema, from_entry, lag,
+                      percent_of_equity, notional, units, where)
+    P = Price if tick is None else Price(tick=tick)
+    k = seed % 6
+    margin = None if k == 5 else Margin([0.2, 0.25, 0.5, 0.1, 0.34][k], [0.15, 0.1, 0.4, 0.08, 0.2][k],
+                                        [1.0, 0.5, 0.0, 1.0, 0.25][k], deficit=["owe", "forgive"][seed % 2],
+                                        initial_short=0.5 if k == 1 else None,
+                                        maintenance_short=0.3 if k == 1 else None)
+    capacity = Capacity(None, impact=0.01) if k == 3 else None
+
+    def rules(open: P, high: P, low: P, close: P, im: Ratio, brw: Ratio, fund: Price) -> Orders:
+        f, s = ema(close, 3 + seed % 3), ema(close, 9 + seed % 4)
+        kw = {}
+        if margin is not None and k in (0, 4):
+            kw["initial_margin"] = im
+            kw["maintenance_margin"] = im * 0.6
+        if k in (0, 2, 5):
+            kw["borrow"] = brw
+        if k in (0, 1, 5):
+            kw["funding"] = fund
+        return Orders(entry=where(f > s, 1.0, -1.0), stop=from_entry(-0.03) if k == 2 else None,
+                      exit_on_close=open < lag(close, 1) * 0.996 if seed % 3 == 0 else None,
+                      when_in_position=["reverse", "ignore"][(seed // 2) % 2], **kw)
+
+    if capacity is not None:
+        def rules_v(open: P, high: P, low: P, close: P, volume: Volume, im: Ratio, brw: Ratio, fund: Price) -> Orders:
+            return rules(open, high, low, close, im, brw, fund)
+        fn = rules_v
+    else:
+        fn = rules
+    size = [percent_of_equity(400), notional(60_000.0), units(500),
+            percent_of_equity(250)][seed % 4]
+    costs = (Costs(commission_pct=0.05, slippage_ticks=1) if tick else
+             Costs(commission_pct=0.04, commission_per_order=0.5, slippage=0.02))
+    fin = {"borrow_pct": [12.0, None, 30.0, 8.0, None, 20.0][k], "cash_pct": [None, 6.0, None, 10.0, None, None][k],
+           "bar": "15min" if sleeves is None else "1h"}
+    if k in (1, 4):
+        fin.update(funding_pct=[0.01, -0.02][k == 4], funding_every="8h")
+    return Strategy(fn, f"margin{seed}", size=size, costs=costs, capital=10_000.0 * (sleeves or 1),
+                    sleeves=sleeves, margin=margin, capacity=capacity, **fin)
+
+
+def _margin_columns(df, seed):
+    """The margin, borrow and funding series (whole multiples of 1/1024, exact everywhere), and a volume."""
+    rng = np.random.default_rng(seed)
+    T = len(df)
+    im = rng.choice([0.25, 0.5], T)
+    im[rng.random(T) < 0.1] = np.nan
+    im[rng.random(T) < 0.03] = -0.5                     # out of range: falls back to the constant (W0916)
+    brw = rng.choice([4.0, 25.0, 100.0], T)
+    brw[rng.random(T) < 0.1] = np.nan                  # not borrowable
+    close = np.nan_to_num(df["close"].to_numpy(), nan=100.0)
+    fund = np.where(np.arange(T) % 8 == 7, np.round(rng.integers(-40, 60, T) / 1024.0 * close) / 1024.0, 0.0)
+    fund[rng.random(T) < 0.05] = np.nan
+    return df.assign(im=im, brw=brw, fund=fund, volume=rng.integers(1, 50_000, T).astype(float))
+
+
+MARGIN_CASES = "margin"  # the prefix of the phase-1 margin cases' names (LUC-110)
+
+
 def cases():
     out = list(capacity_cases())
     for seed in range(6):
@@ -109,6 +192,15 @@ def cases():
     for seed in range(4):
         df = panel_bars(9950 + seed)
         out.append((f"levered_panel{seed}", _levered(seed, df.index.get_level_values(1).nunique()), df))
+    # LUC-110: phase 1's margin and financing strategies, recorded on the Python engine (``phase1``)
+    for seed in range(12):
+        tick = [None, None, None, 0.25][seed % 4]
+        df = _margin_columns(bars(400, 10_000 + seed, nan_rate=0.01 * (seed % 2), tick=tick), 10_100 + seed)
+        out.append((f"{MARGIN_CASES}{seed}", _margin(seed, tick=tick), df))
+    for seed in range(6):
+        df = panel_bars(10_200 + seed)
+        df = _margin_columns(df, 10_300 + seed)
+        out.append((f"{MARGIN_CASES}_panel{seed}", _margin(seed, df.index.get_level_values(1).nunique()), df))
     return out
 
 
@@ -119,7 +211,9 @@ def digests() -> dict:
         warnings.simplefilter("ignore", WeirWarning)
         warnings.filterwarnings("ignore", category=RuntimeWarning)
         for name, s, df in cases():
-            python_only = getattr(s, "capacity", None) is not None  # design 0021, phase 1: no IR text yet
+            # design 0021, phase 1: no IR text yet (the cases recorded then; a margin case with capacity, LUC-110,
+            # runs on both engines once it has a text)
+            python_only = getattr(s, "capacity", None) is not None and not name.startswith(MARGIN_CASES)
             try:
                 saved = "".join(line for line in s.saved_ir().splitlines(True) if not line.startswith("writer "))
             except WeirError:
@@ -134,6 +228,9 @@ def digests() -> dict:
                 out[name] = d  # log / exp / pow come from each platform's libm: their bits differ
                 continue
             single = "inst" not in (df.index.names or [])
+            if name.startswith(MARGIN_CASES) and text is None:
+                d["phase1"] = True  # recorded on the Python engine of design 0022's phase 1 (LUC-110)
+                python_only = True
             for engine in (["python"] if python_only else engines):
                 res = s.backtest(df, engine=engine)
                 d[f"bars_{engine}"] = _sha(res.bars[list(s.output_names)].to_numpy())
