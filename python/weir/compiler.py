@@ -84,6 +84,9 @@ CAPACITY_IR_VERSION = 15
 # by `to_text()` alike, whatever else it has; every other program keeps its
 # version and its text.
 MARGIN_IR_VERSION = 16
+# The calendar fields 0.6.0 had (LUC-115: a program reading only these, in UTC, keeps 0.6.0's text).
+CALENDAR_FIELDS_060 = ("year", "month", "day_of_month", "weekday", "hour", "minute", "minute_of_day",
+                       "local_date", "time_of_day")
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 # Design 0023, phase 1: event inputs run on the Python engine only, in backtests.
 EVENTS_NOT_YET = ("a signal with an event input (design 0023) runs in Python backtests only until phases 2 and 3 "
@@ -280,15 +283,35 @@ class IR:
             lines = [f"weir-ir {PORTFOLIO_IR_VERSION}", *self.declarations()]
         elif self.account:
             lines = [f"weir-ir {ACCOUNT_IR_VERSION}", *self.declarations()]
-        elif self.derived:
-            # calendar fields (which can't be saved): declare the inputs, so that each field's identity (field,
-            # time zone or calendar, as its input's name) is in the text and the fingerprint. Without it, two
-            # programs differing only in `tz=` or `calendar=` were one program to snapshots and sweeps (LUC-115)
+        elif self.derived_identity:
+            # calendar fields (which can't be saved) in a time zone other than UTC, or the calendar form of
+            # `session_close`: declare the inputs, so that each field's identity (field, time zone or calendar, as
+            # its input's name) is in the text and the fingerprint. Without it, two programs differing only in
+            # `tz=` or `calendar=` were one program to snapshots and sweeps (LUC-115)
             lines = [f"weir-ir {SAVED_IR_VERSION}", *self.declarations()]
         else:
-            version = IR_VERSION if self.lanes else 5 if self.ticked else 4
-            lines = [f"weir-ir {version}"]
+            return self.legacy_text()
         return "\n".join(lines + self.node_lines()) + "\n"
+
+    @property
+    def derived_identity(self) -> bool:
+        """Whether the text must name the calendar fields: one is in a time zone other than UTC, or isn't
+        among 0.6.0's fields. A program whose fields are all 0.6.0's in UTC keeps 0.6.0's text and
+        fingerprint, so its 0.6.0 snapshots still load; UTC is the one zone the old text could only mean."""
+        return any(tz != "UTC" or fld not in CALENDAR_FIELDS_060 for fld, tz, _ in self.derived)
+
+    def legacy_text(self) -> str:
+        """The text 0.6.0's ``to_text()`` gave a program without declaration lines (IR 4 to 6): the same
+        node lines, under the plain header, the calendar fields unnamed."""
+        version = IR_VERSION if self.lanes else 5 if self.ticked else 4
+        return "\n".join([f"weir-ir {version}"] + self.node_lines()) + "\n"
+
+    def legacy_fingerprint(self) -> int | None:
+        """0.6.0's fingerprint of a program that now names its calendar fields, else None (LUC-115)."""
+        if self.events or not self.derived_identity or self.to_text().split("\n", 1)[0] != f"weir-ir {SAVED_IR_VERSION}":
+            return None
+        from .snapshot import fingerprint
+        return fingerprint(self.legacy_text())
 
     def node_lines(self) -> list:
         """The lines from ``inputs`` to the output line. A program with a

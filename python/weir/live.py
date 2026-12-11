@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from . import clock, ticks
+from .snapshot import WrongProgramError
 
 NAN = float("nan")
 
@@ -926,14 +927,30 @@ def load_state(signal, state, *, universe=None, instruments=None, t=None, engine
     from .compiler import _engine
     data = _read_state(state)
     program = signal._program(_engine(engine, signal.ir))
-    if universe is None:
-        if instruments is not None or t is not None:
-            raise TypeError("`instruments=` and `t=` are for a live panel's state: pass `universe=` too")
-        live = signal.live(engine=engine)
-        live._stream = program.restore(data)
-        live._row = int(live._stream.ticks)
-        return live
-    live = signal.live(universe=universe, engine=engine)
-    live._stream = program.restore_panel(data)
+    try:
+        if universe is None:
+            if instruments is not None or t is not None:
+                raise TypeError("`instruments=` and `t=` are for a live panel's state: pass `universe=` too")
+            live = signal.live(engine=engine)
+            live._stream = program.restore(data)
+            live._row = int(live._stream.ticks)
+            return live
+        live = signal.live(universe=universe, engine=engine)
+        live._stream = program.restore_panel(data)
+    except WrongProgramError as e:
+        raise _explained(signal, e) from None
     live._restored(instruments, t)
     return live
+
+
+def _explained(signal, e: "WrongProgramError") -> "WrongProgramError":
+    """``e``, explained when the snapshot is this program's as 0.6.0 named it: from before a program's
+    calendar fields (their time zone or calendar) were part of its identity (LUC-115)."""
+    legacy = signal.ir.legacy_fingerprint()
+    if legacy is None or e.found != legacy:
+        return e
+    return WrongProgramError(e.expected, e.found, (
+        f"the snapshot was saved by Weir 0.6.0, before a program's calendar fields (their time zone or calendar) "
+        f"were part of its identity, so 0.6.0 couldn't tell this program from one with other time zones; it is "
+        f"refused (fingerprint {e.found:016x}, now {e.expected:016x}). Restart the stream by replaying its "
+        f"history instead: `live = signal.live(...)`, then `live.warmup(log)`"))
