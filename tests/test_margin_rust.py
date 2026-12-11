@@ -41,7 +41,7 @@ sys.path.insert(0, HERE)
 import test_margin as tm  # noqa: E402
 from test_guarantees import same  # noqa: E402
 import weir  # noqa: E402
-from weir import WeirWarning, engine_py, load_state  # noqa: E402
+from weir import WeirWarning, WrongProgramError, engine_py, load_state  # noqa: E402
 from weir.orders import Strategy  # noqa: E402
 
 RUST = weir.engine() == "rust"
@@ -215,7 +215,7 @@ class Snapshots(unittest.TestCase):
         quiet(live.warmup, df.iloc[:20])
         plain = tm.build(dict(sp, margin=None, im=False, mm=False))
         for engine in ("python", "rust"):
-            with self.subTest(engine=engine), self.assertRaises(Exception):
+            with self.subTest(engine=engine), self.assertRaises(WrongProgramError):
                 load_state(plain, live.state_bytes(), engine=engine)
 
 
