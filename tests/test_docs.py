@@ -72,9 +72,25 @@ class Text(unittest.TestCase):
         # a ``` line inside a ~~~ block does not close it
         self.assertTrue(rl.code_mask(lines)[lines.index("## still code")])
 
-    def test_github_slug(self):
-        self.assertEqual(rl.github_slug("Recursive state: `scan`"), "recursive-state-scan")
-        self.assertEqual(rl.github_slug("9. Many instruments"), "9-many-instruments")
+    def test_fences(self):
+        lines = ["````markdown", "```{include} x.md", "```", "````", "text", "```", "unclosed"]
+        self.assertEqual(rl.fences(lines), [(0, 3), (5, 6)])   # the inner ``` neither opens nor closes
+
+    def test_slugs_are_githubs(self):
+        cases = [
+            ("Recursive state: `scan`", "recursive-state-scan"),
+            ("9. Many instruments", "9-many-instruments"),
+            ("See [the docs](docs/rust.md) and _this_", "see-the-docs-and-this"),
+            ("Using `rolling_mean` and *more*", "using-rolling_mean-and-more"),
+            ("A ![logo](x.svg) <em>title</em>", "a--title"),
+        ]
+        for heading, slug in cases:
+            with self.subTest(heading=heading):
+                self.assertEqual(rl.github_slug(rl.heading_text(heading)), slug)
+
+    def test_repeated_headings_are_numbered(self):
+        lines = ["# A", "## Notes", "## B", "### Notes", "```", "## Notes", "```", "#### Notes"]
+        self.assertEqual(rl.heading_slugs(lines), {0: "a", 1: "notes", 2: "b", 3: "notes-1", 7: "notes-2"})
 
     def test_section_runs_to_the_next_heading_at_its_level(self):
         start, part = rl.readme_section(DOC.split("\n"), "One")
@@ -99,6 +115,8 @@ class Text(unittest.TestCase):
             rl.readme_section(DOC.split("\n"), "One", end_before="Gone")
         with self.assertRaisesRegex(ValueError, "would move to level 7"):
             rl.readme_section(DOC.split("\n"), "One", level=6)
+        with self.assertRaisesRegex(ValueError, "^other.md has 0 headings"):
+            rl.readme_section(DOC.split("\n"), "Three", name="other.md")
 
 
 @unittest.skipIf(rl is None, "docs/ is not here")
@@ -108,7 +126,7 @@ class Links(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp(prefix="weir-docs-")
         for path in ("README.md", "case/README.md", "case/study.py", "docs/guide.md", "docs/chart.svg",
-                     "docs/design/a.md", "src/lib.py", "other/x.txt"):
+                     "docs/design/a.md", "docs/_ext/ext.py", "src/lib.py", "other/x.txt"):
             write(os.path.join(self.root, path), "x\n")
         self.links = rl.Links(self.root, "docs", {"README.md", "case/README.md"}, "abc123")
 
@@ -129,6 +147,9 @@ class Links(unittest.TestCase):
             ("docs/guide.md#a", "README.md", "/guide.md#a"),            # stays on the site
             ("../guide.md", "docs/design/a.md", "/guide.md"),
             ("docs/design/", "README.md", "https://github.com/Dodaflop1/weir/tree/abc123/docs/design"),
+            # a file under docs/ that is no page: GitHub, not a download
+            ("docs/_ext/ext.py", "README.md", "https://github.com/Dodaflop1/weir/blob/abc123/docs/_ext/ext.py"),
+            ("docs/chart.svg", "README.md", "https://github.com/Dodaflop1/weir/blob/abc123/docs/chart.svg"),
             ("study.py", "case/README.md", "https://github.com/Dodaflop1/weir/blob/abc123/case/study.py"),
             ("../../src/lib.py#L3", "docs/design/a.md",
              "https://github.com/Dodaflop1/weir/blob/abc123/src/lib.py#L3"),
@@ -141,6 +162,7 @@ class Links(unittest.TestCase):
                 self.assertEqual(t(target, path), want)
         self.assertEqual(t("src/lib.py", "README.md", image=True),
                          "https://github.com/Dodaflop1/weir/raw/abc123/src/lib.py")
+        self.assertEqual(t("docs/chart.svg", "README.md", image=True), "/chart.svg")   # Sphinx copies it
 
     def test_rewrite(self):
         lines = [
@@ -151,8 +173,9 @@ class Links(unittest.TestCase):
             "x = [a](src/lib.py)  # code is not touched",
             "```",
             "## Two",
+            "Not in code: `[a](src/lib.py)` or ``<img src=\"docs/chart.svg\">``; [b](#two).",
         ]
-        out = self.links.rewrite(lines, "README.md", at_start=True)
+        out = self.links.rewrite(lines, "README.md")
         self.assertEqual(out, [
             "(repo:README.md)=", "",
             "(repo:README.md:weir)=", "# Weir",
@@ -161,11 +184,24 @@ class Links(unittest.TestCase):
             '<img src="/chart.svg" alt="a chart" width="780">',
             "```python", "x = [a](src/lib.py)  # code is not touched", "```",
             "(repo:README.md:two)=", "## Two",
+            "Not in code: `[a](src/lib.py)` or ``<img src=\"docs/chart.svg\">``; [b](#repo:README.md:two).",
         ])
-        # a part that doesn't start the file carries no file label; a page built in place no labels
-        self.assertEqual(self.links.rewrite(["## Two"], "README.md", at_start=False),
-                         ["(repo:README.md:two)=", "## Two"])
-        self.assertEqual(self.links.rewrite(["## Two"], "docs/guide.md", at_start=True), ["## Two"])
+        # a page built in place gets no labels
+        self.assertEqual(self.links.rewrite(["## Two"], "docs/guide.md"), ["## Two"])
+
+    def test_repeated_headings_in_a_whole_file(self):
+        out = self.links.rewrite(["# Case", "## Notes", "## Data", "### Notes", "See [notes](#notes-1)."],
+                                 "case/README.md")
+        self.assertIn("(repo:case/README.md:notes)=", out)
+        self.assertIn("(repo:case/README.md:notes-1)=", out)
+        self.assertIn("See [notes](#repo:case/README.md:notes-1).", out)
+
+    def test_repeated_headings_in_a_readme_part(self):
+        # the part is numbered as in the whole file: its "Notes" is the README's second
+        readme = ["# Weir", "## A", "### Notes", "## B", "### Notes"]
+        start, part = rl.readme_section(readme, "B")
+        self.assertEqual(self.links.rewrite(part, "README.md", start, rl.heading_slugs(readme)),
+                         ["(repo:README.md:b)=", "# B", "(repo:README.md:notes-1)=", "## Notes"])
 
     def test_shown_files(self):
         write(os.path.join(self.root, "docs", "a.md"), """
@@ -175,9 +211,13 @@ class Links(unittest.TestCase):
             """)
         write(os.path.join(self.root, "docs", "cases", "b.md"), "```{include} ../../case/README.md\n```\n")
         write(os.path.join(self.root, "docs", "_skip", "c.md"), "```{include} ../../other/x.txt\n```\n")
+        # an example of the directive, inside a block, is not a directive
+        write(os.path.join(self.root, "docs", "d.md"),
+              "````markdown\n```{include} ../other/x.txt\n```\n```{readme-section} Nowhere\n```\n````\n")
         self.assertEqual(rl.shown_files(os.path.join(self.root, "docs")), {"README.md", "case/README.md"})
-        self.assertIn(("a.md", "readme-section", "Two", {"heading-level": "2"}),
-                      rl.directives_in(os.path.join(self.root, "docs")))
+        self.assertEqual(rl.directives_in(os.path.join(self.root, "docs")),
+                         [("a.md", "readme-section", "Two", {"heading-level": "2"}),
+                          ("cases/b.md", "include", "../../case/README.md", {})])
 
 
 @unittest.skipIf(rl is None, "docs/ is not here")
@@ -205,12 +245,16 @@ class Site(unittest.TestCase):
         for path in rl.shown_files(SITE):
             self.assertTrue(os.path.isfile(os.path.join(ROOT, path)), path)
 
-    def test_requirements_are_pinned(self):
-        with open(os.path.join(SITE, "requirements.txt"), encoding="utf-8") as f:
-            reqs = [r for r in (line.split("#")[0].strip() for line in f) if r]
-        self.assertEqual(len(reqs), 3)
-        for r in reqs:
-            self.assertRegex(r, r"^[\w-]+==[\w.]+$")
+    def test_versions_are_pinned(self):
+        def pins(name):
+            with open(os.path.join(SITE, name), encoding="utf-8") as f:
+                lines = [r for r in (line.split("#")[0].strip() for line in f) if r]
+            for r in lines:
+                self.assertRegex(r, r"^[\w.-]+==[\w.]+$", f"{name}: {r}")
+            return {r.split("==")[0].lower().replace("_", "-"): r.split("==")[1] for r in lines}
+        requirements, constraints = pins("requirements.txt"), pins("constraints.txt")
+        for name, version in requirements.items():   # the two files agree
+            self.assertEqual(constraints.get(name), version, name)
 
 
 @unittest.skipUnless(rl is not None and HAVE_SPHINX, "needs docs/ and docs/requirements.txt installed")
@@ -228,11 +272,17 @@ class Build(unittest.TestCase):
 
             Code is in [lib.py](src/lib.py).
 
+            ### Notes
+
             ## Second
 
-            Back to [first](#first).
+            Back to [first](#first), and to [these notes](#notes-1) and [those](#notes).
+
+            ### Notes
             """)
-        write(os.path.join(self.root, "case", "README.md"), "# A case\n\nSee [the project](../README.md#first).\n")
+        write(os.path.join(self.root, "case", "README.md"),
+              "# A case\n\nSee [the project](../README.md#first) and [the second notes](#notes-1).\n\n"
+              "## Notes\n\n## Data\n\n### Notes\n")
         write(os.path.join(self.root, "src", "lib.py"), "x = 1\n")
         write(os.path.join(self.root, "docs", "conf.py"), f"""
             import sys
@@ -278,8 +328,13 @@ class Build(unittest.TestCase):
         self.assertIn('href="case.html#repo-case-readme-md"', index)
         self.assertIn('href="second.html#repo-readme-md-second"', index)      # a heading on another page
         self.assertIn('href="https://github.com/Dodaflop1/weir/blob/abc123/src/lib.py"', index)
-        self.assertIn('href="index.html#repo-readme-md-first"', self.read(out, "second.html"))
-        self.assertIn('href="index.html#repo-readme-md-first"', self.read(out, "case.html"))
+        second, case = self.read(out, "second.html"), self.read(out, "case.html")
+        self.assertIn('href="index.html#repo-readme-md-first"', second)
+        self.assertIn('href="index.html#repo-readme-md-first"', case)
+        # a repeated heading is numbered across the whole README, and in a case study
+        self.assertIn('href="#repo-readme-md-notes-1"', second)
+        self.assertIn('href="index.html#repo-readme-md-notes"', second)
+        self.assertIn('href="#repo-case-readme-md-notes-1"', case)
 
     def test_a_reworded_heading_fails_the_build_and_is_named(self):
         write(os.path.join(self.root, "docs", "second.md"), "```{readme-section} Secnd\n```\n")

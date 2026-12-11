@@ -43,14 +43,48 @@ HEADING = re.compile(r"^(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
 LINK = re.compile(r"(!?)(\[(?:[^\[\]]|\[[^\[\]]*\])*\])\(([^()\s]+)((?:\s+\"[^\"]*\")?)\)")
 IMG_SRC = re.compile(r'(<img\b[^>]*?\bsrc=")([^"]+)(")')
 SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
-DIRECTIVE = re.compile(r"^\s*(?:`{3,}|~{3,}|:{3,})\{(include|readme-section)\}[ \t]*(.*?)\s*$")
+DIRECTIVE = re.compile(r"^\s*(?:`{3,}|~{3,})\{(include|readme-section)\}[ \t]*(.*?)\s*$")
+CODE_SPAN = re.compile(r"(`+)(.+?)(?<!`)\1(?!`)")
 OPTION = re.compile(r"^\s*:([\w-]+):\s*(.*?)\s*$")
 _SLUG_CLEAN = re.compile(r"[^\w一-鿿\- ]")
 
 
 def github_slug(title: str) -> str:
-    """GitHub's anchor for a heading (MyST's "github" preset, which conf.py also uses)."""
+    """GitHub's anchor for a heading's text (MyST's "github" preset, which conf.py also uses)."""
     return _SLUG_CLEAN.sub("", title.lower().replace(" ", "-"))
+
+
+def _plain(markdown: str) -> str:
+    markdown = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", markdown)       # images: not part of the text
+    markdown = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", markdown)   # links: their text
+    markdown = re.sub(r"<[^>]+>", "", markdown)                      # inline HTML
+    return re.sub(r"(?<!\w)_+|_+(?!\w)", "", markdown)              # _emphasis_, not snake_case
+
+
+def heading_text(markdown: str) -> str:
+    """A heading's text as rendered: no link, image, HTML or emphasis syntax; code spans' contents kept."""
+    out, pos = [], 0
+    for m in CODE_SPAN.finditer(markdown):
+        out += [_plain(markdown[pos:m.start()]), m[2]]
+        pos = m.end()
+    return "".join(out + [_plain(markdown[pos:])])
+
+
+def heading_slugs(lines: list[str]) -> dict[int, str]:
+    """GitHub's anchor for each heading of a file, by line index.
+
+    A repeated anchor gets ``-1``, ``-2``, ... in order, as GitHub numbers them.
+    """
+    seen, slugs = {}, {}
+    for i, _, text in headings(lines):
+        slug = github_slug(heading_text(text))
+        if slug in seen:
+            seen[slug] += 1
+            slug = f"{slug}-{seen[slug]}"
+        else:
+            seen[slug] = 0
+        slugs[i] = slug
+    return slugs
 
 
 def label(path: str, slug: str = "") -> str:
@@ -58,20 +92,34 @@ def label(path: str, slug: str = "") -> str:
     return f"repo:{path}" + (f":{slug}" if slug else "")
 
 
-def code_mask(lines: list[str]) -> list[bool]:
-    """For each line, whether it is inside (or delimits) a fenced block."""
-    mask, fence = [], None
-    for line in lines:
+def fences(lines: list[str]) -> list[tuple[int, int]]:
+    """(opening line, closing line) of each fenced block that isn't inside another."""
+    out, fence, first = [], None, 0
+    for i, line in enumerate(lines):
         m = FENCE.match(line)
         if fence is None:
-            fence = m.group(1) if m else None
-            mask.append(bool(m))
-        else:
-            mask.append(True)
-            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) \
-                    and not line.strip()[len(m.group(1)):]:
-                fence = None
+            if m:
+                fence, first = m.group(1), i
+        elif m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) \
+                and not line.strip()[len(m.group(1)):]:
+            out.append((first, i))
+            fence = None
+    if fence is not None:
+        out.append((first, len(lines) - 1))  # unclosed: runs to the end, as in CommonMark
+    return out
+
+
+def code_mask(lines: list[str]) -> list[bool]:
+    """For each line, whether it is inside (or delimits) a fenced block."""
+    mask = [False] * len(lines)
+    for first, last in fences(lines):
+        mask[first:last + 1] = [True] * (last + 1 - first)
     return mask
+
+
+def code_spans(line: str) -> list[tuple[int, int]]:
+    """(start, end) of each inline code span in a line."""
+    return [m.span() for m in CODE_SPAN.finditer(line)]
 
 
 def headings(lines: list[str]) -> list[tuple[int, int, str]]:
@@ -85,25 +133,26 @@ def headings(lines: list[str]) -> list[tuple[int, int, str]]:
 
 
 def readme_section(lines: list[str], heading: str, end_before: str | None = None,
-                   level: int = 1) -> tuple[int, list[str]]:
+                   level: int = 1, name: str = README) -> tuple[int, list[str]]:
     """The part of a Markdown file from ``heading`` (exactly its text), with headings moved.
 
     The part ends before the next heading of the same or a higher level, or
     before the heading ``end_before`` when given. The first heading is moved to
     ``level`` and every heading in the part by the same amount. Returns the
     0-based index of the first line and the part's lines. Raises ``ValueError``,
-    naming the heading, when the file has no such heading or more than one.
+    naming the heading, when the file (``name`` in messages) has no such
+    heading or more than one.
     """
     found = headings(lines)
     starts = [(i, lvl) for i, lvl, text in found if text == heading]
     if len(starts) != 1:
-        raise ValueError(f"{README} has {len(starts)} headings {heading!r}, not 1")
+        raise ValueError(f"{name} has {len(starts)} headings {heading!r}, not 1")
     start, start_level = starts[0]
     after = [(i, lvl, text) for i, lvl, text in found if i > start]
     if end_before is not None:
         ends = [i for i, _, text in after if text == end_before]
         if not ends:
-            raise ValueError(f"{README} has no heading {end_before!r} after {heading!r}")
+            raise ValueError(f"{name} has no heading {end_before!r} after {heading!r}")
         end = ends[0]
     else:
         end = next((i for i, lvl, _ in after if lvl <= start_level), len(lines))
@@ -121,6 +170,8 @@ def directives_in(site_dir: str) -> list[tuple[str, str, str, dict[str, str]]]:
     """Each ``{include}`` and ``{readme-section}`` in the site's pages.
 
     (page path relative to ``site_dir``, directive name, argument, options).
+    Only a directive that opens a fenced block counts: one shown as an example
+    inside another block does not.
     """
     found = []
     for dirpath, dirnames, filenames in os.walk(site_dir):
@@ -131,8 +182,8 @@ def directives_in(site_dir: str) -> list[tuple[str, str, str, dict[str, str]]]:
             page = os.path.relpath(os.path.join(dirpath, name), site_dir).replace(os.sep, "/")
             with open(os.path.join(dirpath, name), encoding="utf-8") as f:
                 lines = f.read().split("\n")
-            for n, line in enumerate(lines):
-                m = DIRECTIVE.match(line)
+            for n, _ in fences(lines):
+                m = DIRECTIVE.match(lines[n])
                 if not m:
                     continue
                 options = {}
@@ -185,33 +236,44 @@ class Links:
         if resolved in self.shown:
             return "#" + label(resolved, anchor)
         hash_anchor = f"#{anchor}" if anchor else ""
-        if resolved.startswith(self.site_dir + "/") and os.path.isfile(full):
+        on_site = resolved.endswith(".md") or image  # pages, and images Sphinx copies
+        if resolved.startswith(self.site_dir + "/") and os.path.isfile(full) and on_site:
             return "/" + resolved[len(self.site_dir) + 1:] + hash_anchor
         kind = "raw" if image else "tree" if os.path.isdir(full) else "blob"
         return f"{REPO_URL}/{kind}/{self.ref}/{resolved}{hash_anchor}"
 
-    def rewrite(self, lines: list[str], path: str, at_start: bool) -> list[str]:
+    def rewrite(self, lines: list[str], path: str, start: int = 0,
+                slugs: dict[int, str] | None = None) -> list[str]:
         """The lines with their links rewritten; a shown file's headings also get labels.
 
-        ``path`` is the file's path in the repository. ``at_start`` says the
-        lines begin at the top of the file, where the file's own label goes.
+        ``path`` is the file's path in the repository. The lines are the
+        file's from line ``start`` (0-based; the file's own label goes before
+        line 0), and ``slugs`` is ``heading_slugs()`` of the whole file, so
+        that a repeated heading is numbered as in the file; by default the
+        lines are the whole file. Code blocks and code spans are not changed.
         """
+        if slugs is None:
+            slugs = heading_slugs(lines)
+        shown = path in self.shown
+
+        def rewritten(pattern: re.Pattern, sub, line: str) -> str:
+            spans = code_spans(line)
+            return pattern.sub(lambda m: m[0] if any(a <= m.start() < b for a, b in spans) else sub(m), line)
+
         def link(m: re.Match) -> str:
             return f"{m[1]}{m[2]}({self.target(m[3], path, bool(m[1]))}{m[4]})"
 
         def img(m: re.Match) -> str:
             return f"{m[1]}{self.target(m[2], path, True)}{m[3]}"
 
-        shown = path in self.shown
-        out = [f"({label(path)})=", ""] if shown and at_start else []
-        for line, code in zip(lines, code_mask(lines)):
+        out = [f"({label(path)})=", ""] if shown and start == 0 else []
+        for i, (line, code) in enumerate(zip(lines, code_mask(lines))):
             if code:
                 out.append(line)
                 continue
-            heading = HEADING.match(line)
-            if heading and shown:
-                out.append(f"({label(path, github_slug(heading[2]))})=")
-            out.append(IMG_SRC.sub(img, LINK.sub(link, line)))
+            if shown and start + i in slugs:
+                out.append(f"({label(path, slugs[start + i])})=")
+            out.append(rewritten(IMG_SRC, img, rewritten(LINK, link, line)))
         return out
 
 
@@ -241,7 +303,7 @@ def setup(app):
 
     def rewrite_file(docs_relative, content: list[str]) -> None:
         path = posixpath.normpath(posixpath.join(site_dir, str(docs_relative).replace(os.sep, "/")))
-        content[0] = "\n".join(links().rewrite(content[0].split("\n"), path, at_start=True))
+        content[0] = "\n".join(links().rewrite(content[0].split("\n"), path))
 
     def source_read(app, docname, source):
         rewrite_file(app.env.doc2path(docname, base=False), source)
@@ -265,7 +327,7 @@ def setup(app):
                                              self.options.get("heading-level", 1))
             except ValueError as e:
                 raise self.error(f"readme-section: {e}") from e
-            text = "\n".join(links().rewrite(part, README, at_start=start == 0))
+            text = "\n".join(links().rewrite(part, README, start, heading_slugs(lines)))
             renderer = self.state._renderer  # MyST renders the part, as its {include} does
             source = renderer.document["source"]
             try:

@@ -22,7 +22,7 @@ version = release
 extensions = ["myst_parser", "repo_links"]
 source_suffix = {".md": "markdown"}
 root_doc = "index"
-exclude_patterns = ["_build", "_ext", "requirements.txt", "**/.*"]
+exclude_patterns = ["_build", "**/.*"]
 
 myst_enable_extensions = ["html_image"]
 # Anchors on every heading, spelled as GitHub spells them, so the links the
