@@ -157,6 +157,11 @@ class EngineFallback(unittest.TestCase):
         self.assertEqual(len(warned), 1, warned)
         self.assertIn(bad, warned[0])
 
+    def test_a_missing_bare_name_is_named_once(self):
+        _, warned, _ = self.run_fallback(WEIR_ENGINE_LIB="libno-such-weir.so")
+        self.assertEqual(len(warned), 1, warned)
+        self.assertEqual(warned[0].count("libno-such-weir.so"), 1, warned[0])
+
     def test_ignoring_weir_warnings_does_not_hide_it(self):
         _, warned, _ = self.run_fallback("ignore-weir", WEIR_ENGINE_LIB=self.MISSING)
         self.assertEqual(len(warned), 1, warned)

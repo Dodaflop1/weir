@@ -112,7 +112,7 @@ def _load():
         lib = ctypes.CDLL(_LIB_PATH)
         _declare(lib)
     except (OSError, AttributeError) as e:  # AttributeError: a library older than this package (a missing symbol)
-        _load_error = f"{_LIB_PATH}: {e}"
+        _load_error = str(e) if str(e).startswith(_LIB_PATH) else f"{_LIB_PATH}: {e}"  # the loader may name it already
         return None
     _lib = lib
     return lib
