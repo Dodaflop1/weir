@@ -2893,11 +2893,19 @@ class Broker:
         if m == 1.0 or m == 2.0:
             value = self.size_value if m == 1.0 else self.size_value * self.cash
             denom = self._price(px) * self.pv
-            return NAN if self.tick and denom == 0.0 else side * (value / denom)
+            # LUC-111: no size at a price at or below 0 (a negative one would flip the side), nor where the
+            # division overflows (a subnormal price): NaN, no entry
+            if not denom > 0.0:
+                return NAN
+            q = value / denom
+            return side * q if abs(q) < math.inf else NAN
         # risk: a fixed amount lost if the stop is hit
         delta = (int(px) - int(stop)) if self.tick and not _isnan(stop) else px - stop
         dist = self._price(abs(delta)) * self.pv
-        return side * (self.size_value / dist) if dist > 0.0 else NAN
+        if not dist > 0.0:
+            return NAN
+        q = self.size_value / dist
+        return side * q if abs(q) < math.inf else NAN  # LUC-111: a subnormal distance overflows: no entry
 
     # --- design 0021: the volume cap and price impact (§3.1) ---------------------
     def _capped(self, r, W):
