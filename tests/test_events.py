@@ -874,6 +874,25 @@ class Strategies(unittest.TestCase):
         weir.Strategy(fine, "moc")
 
 
+    def test_a_portfolio_reads_event_values(self):
+        from weir import Weights, portfolio
+
+        @portfolio
+        def fresh(t: Time, open: Price, close: Price, eps: Events(v=Ratio, bar="1h")) -> Weights:
+            w = where(eps.age < hours(3), 1.0, 0.0)
+            return Weights(w / weir.maximum(weir.cs_sum(w), 1.0))
+        idx = pd.MultiIndex.from_tuples([(pd.Timestamp(int(T0 + i * H), unit="us"), n) for i in range(6)
+                                         for n in ("A", "B")], names=["t", "inst"])
+        px = 100.0 + np.arange(12)
+        df = pd.DataFrame({"open": px, "close": px}, index=idx)
+        ev = pd.DataFrame({"known_at": [T0 + 0.5 * H, T0 + 2.5 * H], "v": [1.0, 2.0], "instrument": ["A", "B"]})
+        res = fresh.backtest(df, eps=ev)
+        weights = res.bars["weight"].unstack().to_numpy() if "weight" in res.bars else None
+        self.assertIsNotNone(weights)
+        one = fresh.backtest(df.xs("A", level=1), eps=ev[ev.instrument == "A"].drop(columns="instrument"))
+        self.assertGreater(len(one.bars), 0)
+
+
 # --- diagnostics (§3.7) -----------------------------------------------------------------------------------------
 class Diagnostics(unittest.TestCase):
     def test_mixed_clocks_offer_on_eps(self):

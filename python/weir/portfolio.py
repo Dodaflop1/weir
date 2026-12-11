@@ -305,7 +305,7 @@ class Portfolio(Signal):
             warnings.warn(f"W0907: `{self.name}` fills at the close its weights read (fills=\"close\"): an "
                           "optimistic baseline no live process can trade; the default fills at the next open",
                           WeirWarning, stacklevel=2)
-        kind = panel.kind(data, cols)
+        kind = panel.kind(data, self._bar_cols(cols))
         if kind is not None:
             res, long, g = self._run_panel(kind, data, cols, engine)
             import pandas as pd
@@ -324,10 +324,12 @@ class Portfolio(Signal):
 
     def _backtest_one(self, data, cols, engine) -> "PortfolioResult":
         import pandas as pd
+        cols, tables = self._split_events(cols, single=True)  # design 0023: event tables aren't columns
         if self.DELIST_INPUT not in cols and not _has(data, self.DELIST_INPUT):
             cols = {**cols, self.DELIST_INPUT: np.zeros(_length(data, cols))}  # one instrument: it never delists
         arrays, index = self._columns(data, cols)
-        out = self._program(_engine(engine, self.ir)).batch(arrays)
+        ev = {} if tables is None else {"events": [("global", tb) for tb in tables]}
+        out = self._program(_engine(engine, self.ir)).batch(arrays, **ev)
         T = out.shape[1]
         times = index if index is not None and not isinstance(index, frames.Native) else pd.RangeIndex(T)
         bars = pd.DataFrame(out.T, columns=list(self.output_names),
@@ -346,6 +348,7 @@ class Portfolio(Signal):
         close its weights read, which no live process can) and
         ``absent="last_close"`` (it trades an instrument with no bar at its
         stale close). Both are backtest-only parity switches."""
+        self._refuse_live()
         if self.fills == "close":
             raise ValueError(f"`{self.name}` has fills=\"close\": it fills at the same close its weights read, which "
                              "no live process can do; live() needs fills=\"tradingview\" (decided at the close, "
