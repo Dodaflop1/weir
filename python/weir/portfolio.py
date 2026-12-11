@@ -337,7 +337,7 @@ class Portfolio(Signal):
                             index=pd.MultiIndex.from_arrays([times, [self.name] * T]), copy=False)
         return PortfolioResult(bars, self, np.arange(T), np.zeros(T, dtype=np.int64), [self.name], times)
 
-    def live(self, *, universe=None, engine: str | None = None):
+    def live(self, *, universe=None, engine: str | None = None, clock=None):
         """Run live on many instruments (design 0015, D13): ``update(t,
         {instrument: bar})`` takes one cross-section of finished bars and
         returns a ``PortfolioStep`` with the intents to send for the next
@@ -348,8 +348,12 @@ class Portfolio(Signal):
         Refused with a ``ValueError``: ``fills="close"`` (it fills at the
         close its weights read, which no live process can) and
         ``absent="last_close"`` (it trades an instrument with no bar at its
-        stale close). Both are backtest-only parity switches."""
-        self._refuse_live()
+        stale close). Both are backtest-only parity switches.
+
+        ``clock`` (design 0023, D3): for a signal with an event input, a
+        function returning the time now (seconds since the epoch, as
+        ``time.time``, the default, or a datetime); an ``update(t)`` it says
+        came before the row's end warns W0919, once."""
         if self.fills == "close":
             raise ValueError(f"`{self.name}` has fills=\"close\": it fills at the same close its weights read, which "
                              "no live process can do; live() needs fills=\"tradingview\" (decided at the close, "
@@ -362,7 +366,7 @@ class Portfolio(Signal):
                              f"trade (one instrument: universe=[\"{self.name}\"])")
         program = self._program(_engine(engine, self.ir))
         from .live import LivePortfolio
-        return LivePortfolio(self, program.panel_stream(), universe)
+        return LivePortfolio(self, program.panel_stream(), universe, clock)
 
     def __repr__(self) -> str:
         ins = ", ".join(f"{n}: {t.name}" for n, t in self.inputs)

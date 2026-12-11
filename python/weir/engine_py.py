@@ -1813,6 +1813,19 @@ class PeriodState:
         i = len(ring) - 1 - self.n
         return ring[i][1 + self.which] if i >= 0 else NAN
 
+    def save(self, w) -> None:
+        """The ring: its length, then each period with its first and latest print."""
+        w.u64(len(self.ring))
+        for entry in self.ring:
+            for v in entry:
+                w.f64(v)
+
+    def load(self, r) -> None:
+        n = r.len(24)
+        r.check(n <= self.cap, "a period ring longer than its capacity")
+        self.ring = [[r.f64(), r.f64(), r.f64()] for _ in range(n)]
+        r.check(all(a[0] < b[0] for a, b in zip(self.ring, self.ring[1:])), "a period ring out of order")
+
 
 def event_program_columns(nodes, columns, E, overflow=None) -> list:
     """Column schedule of an event program over ``E`` events: ``columns`` are its inputs (each field, ``e``,
@@ -1871,59 +1884,344 @@ class EventReads:
         return [_new_sum(col, p, v) for v, p in zip(vis, prev)]
 
 
+class _Arrivals:
+    """What one lane needs to say what arrived since its own last row (design 0023, D7): the cursor's count at
+    that row, and each ``new_sum`` node's compensated sum over the events taken since, in event order."""
+
+    __slots__ = ("prev", "sums", "seen")
+
+    def __init__(self, n):
+        self.prev = 0
+        self.sums = [_Neumaier() for _ in range(n)]
+        self.seen = [False] * n
+
+    def add(self, vals, nodes) -> None:
+        for j, node in enumerate(nodes):
+            v = vals[node]
+            if v == v:
+                self.sums[j].add(v)
+                self.seen[j] = True
+
+    def reset(self, count) -> None:
+        self.prev = count
+        for s in self.sums:
+            s.s = s.c = 0.0
+        self.seen = [False] * len(self.sums)
+
+    def copy(self) -> "_Arrivals":
+        a = _Arrivals(len(self.sums))
+        a.prev, a.seen = self.prev, list(self.seen)
+        for mine, theirs in zip(a.sums, self.sums):
+            mine.s, mine.c = theirs.s, theirs.c
+        return a
+
+    def save(self, w) -> None:
+        w.u64(self.prev)
+        for s, seen in zip(self.sums, self.seen):
+            s.save(w)
+            w.bool(seen)
+
+    def load(self, r, count) -> None:
+        self.prev = r.u64()
+        r.check(self.prev <= count, "a lane's arrival count beyond the cursor's")
+        for j, s in enumerate(self.sums):
+            s.load(r)
+            self.seen[j] = r.bool()
+
+
 class EventCursor:
-    """The row schedule's view of one event input on one lane, with one visibility (design 0023, §3.3): a
-    forward cursor over the (sorted) table that steps the event program once per event, in order, before the
-    row's own nodes run. Its reads agree with ``EventReads`` bit for bit."""
+    """One visibility (plain or ``at_open``) of one event input (design 0023, §3.3): the event program stepped
+    once per event, in (``e``, sequence) order, the count windows, and per lane reading it what arrived since that
+    lane's last row. A per-instrument input has a cursor per lane, read by that lane; a global input on a panel
+    one cursor read by every lane (``shared``), which keeps the arrivals since the first event for lanes that list
+    later (D7). Its reads agree with ``EventReads`` bit for bit."""
 
-    def __init__(self, nodes, table, overflow, sums, windows):
+    def __init__(self, nodes, overflow, sums, windows, shared=False):
         self.rows = _Rows(nodes, overflow)
-        self.e, self.columns = table.e, table.columns
-        self.pos, self.h = 0, NAN
-        self.last_e, self.count, self.new = NAN, 0, 0
+        self.last_e, self.count, self.h = NAN, 0, NAN
         self.sum_nodes = sorted(sums)
-        self.sums = {j: [] for j in self.sum_nodes}
-        self.windows = {w: deque() for w in windows}
+        self.windows = {w: deque() for w in sorted(windows)}
+        self.start = _Arrivals(len(self.sum_nodes)) if shared else None
+        self.lanes = [] if shared else [_Arrivals(len(self.sum_nodes))]
 
-    def advance(self, h) -> None:
-        """Step 2 and 3 of §3.3: take every event with ``e <= h``, in order; expire the count windows."""
-        self.h, self.new = h, 0
-        for j in self.sum_nodes:
-            self.sums[j] = []
-        e, cols = self.e, self.columns
-        while self.pos < len(e) and e[self.pos] <= h:
-            i = self.pos
-            vals = self.rows.run([c[i] for c in cols])
-            for j in self.sum_nodes:
-                self.sums[j].append(vals[j])
-            for dq in self.windows.values():
-                dq.append(float(e[i]))
-            self.last_e = float(e[i])
-            self.count += 1
-            self.new += 1
-            self.pos += 1
+    def add_lane(self) -> None:
+        """A lane listing: what arrived before its first row is every event so far."""
+        self.lanes.append(self.start.copy())
+
+    def take(self, e, inputs) -> None:
+        """Step 2 of §3.3 for one event: its program inputs are its fields, then ``e``, then ``period``."""
+        vals = self.rows.run(inputs)
+        for a in self.lanes:
+            a.add(vals, self.sum_nodes)
+        if self.start is not None:
+            self.start.add(vals, self.sum_nodes)
+        for dq in self.windows.values():
+            dq.append(e)
+        self.last_e = e
+        self.count += 1
+
+    def expire(self, h) -> None:
+        """Step 3: the row's horizon, and the count windows' times ``<= h - window`` dropped."""
+        self.h = h
         for w, dq in self.windows.items():
             while dq and dq[0] <= h - w:
                 dq.popleft()
 
-    def read(self, kind, node, n) -> float:
+    def read(self, lane, kind, node, n) -> float:
         if kind == 0:
             return self.rows.vals[node] if self.count else NAN
         if kind == 1:
             return self.h - self.last_e if self.count else NAN
         if kind == 2:
             return float(self.count) if n == 0.0 else float(len(self.windows[n]))
+        a = self.lanes[lane]
         if kind == 3:
-            return 1.0 if self.new else 0.0
+            return 1.0 if self.count > a.prev else 0.0
         if kind == 4:
-            return float(self.new)
-        vals = self.sums[node]
-        return _new_sum(vals, 0, len(vals))
+            return float(self.count - a.prev)
+        j = self.sum_nodes.index(node)
+        return a.sums[j].value() if a.seen[j] else NAN
+
+    def done(self, lane) -> None:
+        """After the lane's row has read: the next row's arrivals start here."""
+        self.lanes[lane].reset(self.count)
+
+    def save(self, w) -> None:
+        self.rows.save(w)
+        w.f64s(self.rows.vals)
+        w.f64(self.last_e)
+        w.u64(self.count)
+        w.f64(self.h)
+        for dq in self.windows.values():
+            w.f64s(dq)
+        for a in ([self.start] if self.start is not None else []) + self.lanes:
+            a.save(w)
+
+    def load(self, r) -> None:
+        """Load what ``save`` wrote into a fresh cursor with as many lanes."""
+        self.rows.load(r)
+        self.rows.vals = r.f64s(len(self.rows.vals))
+        self.last_e = r.f64()
+        self.count = r.u64()
+        r.check((self.count == 0) == _isnan(self.last_e), "an event cursor's last time and count disagree")
+        self.h = r.f64()
+        for w in self.windows:
+            dq = deque(r.f64() for _ in range(r.len(8)))
+            r.check(len(dq) <= self.count and all(a <= b for a, b in zip(dq, list(dq)[1:])),
+                    "an event count window out of order")
+            self.windows[w] = dq
+        for a in ([self.start] if self.start is not None else []) + self.lanes:
+            a.load(r, self.count)
+
+
+def check_event(known_at, values, width, delay, last_known) -> None:
+    """Reject a push before anything changes (D10, §5.3's order): the field count, then ``known_at`` (whole µs
+    below 2^53 with the delay, and not before the last one pushed to the same queue)."""
+    if len(values) != width:
+        raise ValueError(f"an event needs {width} values (fields, period, revision, reported), got {len(values)}")
+    if _isnan(known_at) or math.isinf(known_at) or abs(known_at + delay) >= 2.0 ** 53 \
+            or known_at != math.floor(known_at):
+        raise ValueError(f"`known_at` must be whole microseconds below 2^53, not {known_at!r}")
+    if known_at < last_known:
+        raise ValueError(f"`known_at` went back: {known_at:.0f} us after {last_known:.0f} us; within one input "
+                         "and instrument, events are pushed in order of `known_at`")
+
+
+class EventSource:
+    """Live state of one event input on one lane, or of a global input shared by a panel's lanes (design 0023,
+    D10 and D11): the queue of pushed events not yet visible, the events visible to the plain cursor but not yet
+    to ``at_open``'s, and a cursor per visibility the program reads.
+
+    An event is ``[e, seq, known_at, values]``, ``values`` its fields, then ``period``, ``revision`` and the time
+    the vendor gave (``reported``), which only the event log reads. On time, ``e = known_at + delay``; pushed
+    after a row whose end it had already reached, it is *late*: ``e`` is NaN until the next row takes it, at that
+    row's end. Pushes don't go back in ``known_at``, so the queue holds the late events, then the on-time ones in
+    order of ``e``: taking a row's events is a merge of the two runs in order of (``e``, sequence)."""
+
+    def __init__(self, k, spec, needs, overflow, shared=False):
+        decl = spec.decl
+        self.delay = decl.delay
+        self.n_fields = len(decl.fields)
+        self.width = self.n_fields + 3
+        self.queue: list = []
+        self.opened: list = []
+        self.cursors = [EventCursor(spec.nodes, overflow, *needs[(k, mode)], shared=shared)
+                        if (k, mode) in needs else None for mode in (0, 1)]
+        self.h = -math.inf          # the end of the last row taken
+        self.last_known = -math.inf  # the last known_at pushed
+
+    def check(self, known_at, values) -> None:
+        check_event(known_at, values, self.width, self.delay, self.last_known)
+
+    def push(self, seq, known_at, values) -> bool:
+        """Queue a checked event; returns whether it is late."""
+        e = known_at + self.delay
+        late = e <= self.h
+        self.queue.append([NAN if late else e, seq, known_at, list(values)])
+        self.last_known = known_at
+        return late
+
+    def add_lane(self) -> None:
+        for c in self.cursors:
+            if c is not None:
+                c.add_lane()
+
+    def _inputs(self, ev) -> list:
+        v = ev[3]
+        return v[:self.n_fields] + [ev[0], v[self.n_fields]]
+
+    def advance(self, t, h) -> list:
+        """Steps 1 to 3 of §3.3 for a row starting at ``t`` and ending at ``h``: late events take ``e = h``, every
+        queued event with ``e <= h`` is taken in order of (``e``, sequence), then ``at_open``'s cursor takes those
+        with ``e <= t``. Returns the events taken, for the event log."""
+        q = self.queue
+        n_late = 0
+        while n_late < len(q) and _isnan(q[n_late][0]):
+            q[n_late][0] = h
+            n_late += 1
+        j = n_late
+        while j < len(q) and q[j][0] <= h:
+            j += 1
+        late, on_time = q[:n_late], q[n_late:j]
+        taken = [ev for ev in on_time if ev[0] < h] + late + [ev for ev in on_time if ev[0] == h]
+        del q[:j]
+        plain, opening = self.cursors
+        for ev in taken:
+            if plain is not None:
+                plain.take(ev[0], self._inputs(ev))
+            if opening is not None:
+                self.opened.append(ev)
+        if plain is not None:
+            plain.expire(h)
+        if opening is not None:
+            i = 0
+            while i < len(self.opened) and self.opened[i][0] <= t:
+                opening.take(self.opened[i][0], self._inputs(self.opened[i]))
+                i += 1
+            del self.opened[:i]
+            opening.expire(t)
+        self.h = h
+        return taken
+
+    def read(self, mode, lane, kind, node, n) -> float:
+        return self.cursors[mode].read(lane, kind, node, n)
+
+    def done(self, lane) -> None:
+        for c in self.cursors:
+            if c is not None:
+                c.done(lane)
+
+    def _save_events(self, w, events) -> None:
+        w.u64(len(events))
+        for e, seq, known_at, values in events:
+            w.f64(e)
+            w.u64(seq)
+            w.f64(known_at)
+            for v in values:
+                w.f64(v)
+
+    def _load_events(self, r, queue) -> list:
+        """Events written by ``_save_events``: the queue holds late events (``e`` NaN) and then on-time ones in
+        order of ``e`` and ``known_at``; the events waiting for ``at_open`` all have their ``e``, in order."""
+        n = r.len(8 * (3 + self.width))
+        out = []
+        for _ in range(n):
+            e, seq, known_at = r.f64(), r.u64(), r.f64()
+            values = [r.f64() for _ in range(self.width)]
+            prev = out[-1] if out else None
+            r.check(not _isnan(known_at), "a queued event without a known_at")
+            if _isnan(e):
+                r.check(queue and (prev is None or _isnan(prev[0])), "a late event out of place")
+            else:
+                r.check(prev is None or _isnan(prev[0]) or prev[0] <= e, "queued events out of order")
+            if queue and prev is not None:
+                r.check(prev[2] <= known_at, "queued events out of order")
+            out.append([e, seq, known_at, values])
+        return out
+
+    def save(self, w) -> None:
+        """The queue, the events waiting for ``at_open``, the last row's end and the last ``known_at`` pushed, then
+        each cursor (D11)."""
+        w.u8(TAG_EVENTS)
+        w.f64(self.h)
+        w.f64(self.last_known)
+        self._save_events(w, self.queue)
+        self._save_events(w, self.opened)
+        for c in self.cursors:
+            if c is not None:
+                c.save(w)
+
+    def load(self, r) -> None:
+        r.check(r.u8() == TAG_EVENTS, "an event input's state differs from the program's")
+        self.h = r.f64()
+        self.last_known = r.f64()
+        self.queue = self._load_events(r, True)
+        self.opened = self._load_events(r, False)
+        r.check(all(ev[2] <= self.last_known for ev in self.queue), "a queued event after the last push")
+        for c in self.cursors:
+            if c is not None:
+                c.load(r)
 
 
 def _lane_horizons(decl, t, labels=None) -> np.ndarray:
     from .events import horizons
     return horizons(decl, t, decl_input_name(decl), labels)
+
+
+def _ends_after(decl, t, last) -> np.ndarray:
+    """``end(t)`` of rows ``t`` that follow a lane's last row at ``last`` (-inf for none), after the checks a
+    backtest makes on them (§3.1): rows inside sessions, and no closer to the one before than ``bar``. Raises
+    before anything changes."""
+    t = np.asarray(t, dtype=np.float64)
+    if last == -math.inf:
+        return _lane_horizons(decl, t)
+    return _lane_horizons(decl, np.concatenate(([last], t)))[1:]
+
+
+class EventInputs:
+    """A stream's event inputs (design 0023, phase 2): an ``EventSource`` per input (on a panel, per lane for a
+    per-instrument input, one shared for a global one), the next sequence number of each input, and the events
+    the last update took (``taken``: ``(input, lane, event)``, lane None for a global input), for the event log."""
+
+    def __init__(self, ir, overflow, panel=False):
+        self.specs = ir.events
+        self.needs = event_read_needs(ir)
+        self.overflow = overflow
+        self.next_seq = [0] * len(ir.events)
+        self.global_ = [panel and spec.decl.scope == "global" for spec in ir.events]
+        self.shared = [self.source(k, shared=True) if g else None for k, g in enumerate(self.global_)]
+        self.taken: list = []
+        self.late: list = []  # (input, lane, seq, known_at) of each late push, until the live object reads them
+        self.end = NAN  # the latest row end of the last update: the live contract's check (W0919)
+
+    def source(self, k, shared=False) -> EventSource:
+        return EventSource(k, self.specs[k], self.needs, self.overflow, shared)
+
+    def push(self, src, k, known_at, values, lane=None) -> tuple:
+        """Check, then queue an event with the next sequence number: ``(seq, late)``."""
+        src.check(known_at, values)
+        seq = self.next_seq[k]
+        late = src.push(seq, known_at, values)
+        self.next_seq[k] += 1
+        if late:
+            self.late.append((k, lane, seq, known_at))
+        return seq, late
+
+    def save_seqs(self, w) -> None:
+        for n in self.next_seq:
+            w.u64(n)
+
+    def load_seqs(self, r) -> None:
+        self.next_seq = [r.u64() for _ in self.next_seq]
+
+
+def bind_reads(rows, sources) -> None:
+    """Point a one-lane row schedule's ``ev`` nodes at the event sources' cursors."""
+    for i, node in enumerate(rows.nodes):
+        if node.op == "ev":
+            k, kind, j, n, mode = node.params
+            rows.fns[i] = (lambda src=sources[int(k)], mode=int(mode), kind=int(kind), j=int(j), n=n:
+                           src.read(mode, 0, kind, j, n))
 
 
 def decl_input_name(decl) -> str:
@@ -3837,6 +4135,8 @@ def cs_row(op, params, x, by, among, present) -> list:
 # --- snapshots (design 0006, D7): which kernel's state follows each node --------
 # The tags of `engine/src/kernels.rs` and `ir.rs` (0 for a node without state).
 TAG_SCAN, TAG_BROKER, TAG_ACCOUNT, TAG_PORTFOLIO, TAG_TF = 40, 41, 42, 43, 44
+TAG_EVENTS = 45  # an event input's live state (design 0023, D11): not a node, it follows the nodes
+TAG_PERIODS = 46  # `evper`: the per-period ring of `first`, `latest` and `period_ago` (design 0023, §3.5)
 _TAGS = {
     "lag": 1, "rsum": 2, "rmean": 2, "rvar": 3, "rstd": 3, "rmin": 4, "rmax": 4, "ema": 5, "cumsum": 6,
     "cummax": 7, "cummin": 7, "expmean": 8, "expstd": 8, "ffill": 9, "barssince": 10, "rcount": 11,
@@ -3846,6 +4146,7 @@ _TAGS = {
     # so snapshots written by phase 1 restore in both engines
     "rord": 12, "rco": 13, "rmdev": 14, "rwsum": 15, "trord": 34, "trco": 35,
     "scan": TAG_SCAN, "broker": TAG_BROKER, ACCOUNT: TAG_ACCOUNT, PORTFOLIO: TAG_PORTFOLIO, "tf": TAG_TF,
+    "evper": TAG_PERIODS,
 }
 
 
@@ -4265,33 +4566,10 @@ class PyProgram:
         cols[i:i + n_out] = outs
 
     def feed_events(self, columns: list[np.ndarray], events) -> np.ndarray:
-        """The row schedule of a one-instrument backtest with event inputs (design 0023, phase 1): each row,
-        every event input's cursors take the events visible at the row (stepping the event program once per
-        event), then the row's nodes run. Returns (n_outputs, T), equal to ``batch`` bit for bit."""
-        overflow = _Overflow() if self.ir.counts_overflow else None
-        T = len(columns[0]) if columns else 0
-        tf_checks(self.ir, columns)
-        rows = _Rows(self.ir.nodes, overflow)
-        cursors = {}
-        for (k, mode), (sums, windows) in event_read_needs(self.ir).items():
-            _how, table = events[k]
-            cursors[(k, mode)] = EventCursor(self.ir.events[k].nodes, table, overflow, sums, windows)
-        for i, node in enumerate(self.ir.nodes):
-            if node.op == "ev":
-                k, kind, j, n, mode = node.params
-                cur = cursors[(int(k), int(mode))]
-                rows.fns[i] = (lambda cur=cur, kind=int(kind), j=int(j), n=n: cur.read(kind, j, n))
-        ends = {k: _lane_horizons(spec.decl, np.asarray(columns[spec.decl.t_input], dtype=np.float64))
-                for k, spec in enumerate(self.ir.events)}
-        out = np.empty((len(self.ir.outputs), T))
-        for r in range(T):
-            for (k, mode), cur in cursors.items():
-                cur.advance(float(ends[k][r]) if mode == 0 else float(columns[self.ir.events[k].decl.t_input][r]))
-            vals = rows.run([c[r] for c in columns])
-            out[:, r] = [vals[o] for o in self.ir.outputs]
-        if overflow is not None:
-            warn_overflow(overflow.count, overflow.first, self.ir.lots)
-        return out
+        """The row schedule of a one-instrument backtest with event inputs (design 0023): a fresh live stream fed
+        every row, with each event pushed just before the first row whose end reaches it, exactly as ``warmup``
+        feeds it. Returns (n_outputs, T), equal to ``batch`` bit for bit."""
+        return self.stream().feed(columns, events)
 
     def stream(self) -> "PyStream":
         return PyStream(self.ir, self)
@@ -4327,8 +4605,33 @@ class PyStream:
         self._spacing = [(k, bar) for k, (i, _) in enumerate(self._times) for j, bar in tf_spacing(ir) if j == i]
         self._ranges = [(k, tab) for k, (i, _) in enumerate(self._times) for j, tab in tf_tables(ir) if j == i]
         self.ticks = 0
+        self.events = EventInputs(ir, self.rows_overflow) if ir.events else None
+        if self.events is not None:
+            self.sources = [self.events.source(k) for k in range(len(ir.events))]
+            bind_reads(self.rows, self.sources)
+            pos = [i for i, _ in self._times]
+            self._event_t = [pos.index(spec.decl.t_input) for spec in ir.events]
 
-    def _accept(self, inputs) -> None:
+    @property
+    def rows_overflow(self):
+        return self.overflow if self.ir.counts_overflow else None
+
+    def _ends(self, inputs) -> list:
+        """Each event input's ``(t, end(t))`` for this row, checked against the last row (before anything changes)."""
+        if self.events is None:
+            return []
+        out = []
+        for spec, k in zip(self.ir.events, self._event_t):
+            t = float(inputs[spec.decl.t_input])
+            out.append((t, float(_ends_after(spec.decl, [t], self._last[k])[0])))
+        return out
+
+    def push_event(self, k, known_at, values) -> tuple:
+        """Queue an event of input ``k`` (design 0023, D10): ``values`` its fields, then ``period``, ``revision``
+        and the time the vendor gave. Returns ``(seq, late)``; a rejected push changes nothing."""
+        return self.events.push(self.sources[k], k, float(known_at), [float(v) for v in values])
+
+    def _accept(self, inputs) -> list:
         for (i, name), last in zip(self._times, self._last):
             got = float(inputs[i])
             if math.isnan(got):
@@ -4344,15 +4647,27 @@ class PyStream:
             if not tab.contains(float(inputs[i])):
                 from .calendars import range_error
                 raise range_error(name, None, float(inputs[i]), tab)
+        ends = self._ends(inputs)
         self._last = [float(inputs[i]) for i, _ in self._times]
+        return ends
 
     @property
     def overflowed(self):
         return self.overflow.count
 
-    def _run(self, inputs):
+    def _run(self, inputs, ends=()):
         self.ticks += 1
-        return self.rows.run(inputs)
+        ev = self.events
+        if ev is None:
+            return self.rows.run(inputs)
+        ev.taken = []
+        for k, (src, (t, h)) in enumerate(zip(self.sources, ends)):
+            ev.taken += [(k, None, e) for e in src.advance(t, h)]
+        ev.end = max(h for _, h in ends)
+        vals = self.rows.run(inputs)
+        for src in self.sources:
+            src.done(0)
+        return vals
 
     # --- snapshots (design 0006, D7) ---------------------------------------------
     def snapshot(self) -> bytes:
@@ -4363,6 +4678,10 @@ class PyStream:
         for t in self._last:
             w.f64(t)
         self.rows.save(w)
+        if self.events is not None:  # design 0023, D11: after the nodes
+            self.events.save_seqs(w)
+            for src in self.sources:
+                src.save(w)
         return w.seal()
 
     @classmethod
@@ -4376,22 +4695,28 @@ class PyStream:
         s.overflow.restore(*overflow)
         s._last = [_load_time(r) for _ in s._times]
         s.rows.load(r)
+        if s.events is not None:
+            s.events.load_seqs(r)
+            for src in s.sources:
+                src.load(r)
         r.finish()
         return s
 
     def update(self, inputs) -> float:
         """One tick; the first output (the only one for most signals)."""
-        self._accept(inputs)
-        return self._run(inputs)[self.ir.outputs[0]]
+        return self._run(inputs, self._accept(inputs))[self.ir.outputs[0]]
 
     def update_all(self, inputs) -> list:
-        self._accept(inputs)
-        vals = self._run(inputs)
+        vals = self._run(inputs, self._accept(inputs))
         return [vals[o] for o in self.ir.outputs]
 
-    def feed(self, columns: list[np.ndarray]) -> np.ndarray:
+    def feed(self, columns: list[np.ndarray], events=None) -> np.ndarray:
         """Ticks through the row schedule; returns (n_outputs, T). The timestamps
-        are all checked first, so a rejected history changes nothing."""
+        are all checked first, so a rejected history changes nothing.
+        ``events`` (design 0023): per event input, ``(how, EventTable)``;
+        each event is pushed just before the first row whose end reaches
+        it, the rest after the last row. ``taken`` then holds every event
+        the rows took."""
         T = len(columns[0]) if columns else 0
         for (i, name), last in zip(self._times, self._last):
             us = np.asarray(columns[i], dtype=np.float64)
@@ -4404,13 +4729,46 @@ class PyStream:
         for k, tab in self._ranges:
             i, name = self._times[k]
             tab.check(columns[i], name)
+        ends = self._feed_ends(columns, events)
         out = np.empty((len(self.ir.outputs), T))
+        taken, pos = [], [0] * len(ends)
         for t in range(T):
-            vals = self._run([c[t] for c in columns])
+            for k, (_, h) in enumerate(ends):
+                pos[k] = self._push_table(k, events[k][1], pos[k], h[t])
+            vals = self._run([c[t] for c in columns], [(float(tt[t]), float(h[t])) for tt, h in ends])
+            if self.events is not None:
+                taken += self.events.taken
             out[:, t] = [vals[o] for o in self.ir.outputs]
+        for k in range(len(ends)):
+            self._push_table(k, events[k][1], pos[k], math.inf)
         if T:
             self._last = [float(columns[i][-1]) for i, _ in self._times]
+        if self.events is not None:
+            self.events.taken = taken
         return out
+
+    def _feed_ends(self, columns, events) -> list:
+        """Each event input's row starts and ends over a history, after every check (none changes anything)."""
+        if self.events is None:
+            return []
+        if events is None:
+            raise ValueError("this program has event inputs: pass their tables")
+        out = []
+        for k, (spec, j) in enumerate(zip(self.ir.events, self._event_t)):
+            t = np.asarray(columns[spec.decl.t_input], dtype=np.float64)
+            out.append((t, _ends_after(spec.decl, t, self._last[j])))
+            table = events[k][1]
+            if len(table) and table.known_at[0] < self.sources[k].last_known:
+                raise ValueError(f"event input `{spec.decl.name}`: the history's first `known_at` is before the "
+                                 "last event pushed; within one input, events are pushed in order of `known_at`")
+        return out
+
+    def _push_table(self, k, table, pos, bound) -> int:
+        """Push ``table``'s events from ``pos`` whose ``e`` is at most ``bound``; returns the next position."""
+        while pos < len(table) and table.e[pos] <= bound:
+            self.push_event(k, table.known_at[pos], table.values(pos))
+            pos += 1
+        return pos
 
 
 def _load_time(r) -> float:
@@ -4420,12 +4778,13 @@ def _load_time(r) -> float:
 
 
 class _Lane:
-    """One instrument of a live panel: its kernels, node values and last timestamps."""
+    """One instrument of a live panel: its kernels, node values, last timestamps and, for each per-instrument event
+    input, its ``EventSource`` (None for a global one, which the panel shares)."""
 
-    __slots__ = ("kernels", "vals", "last")
+    __slots__ = ("kernels", "vals", "last", "sources")
 
-    def __init__(self, kernels, vals, last):
-        self.kernels, self.vals, self.last = kernels, vals, last
+    def __init__(self, kernels, vals, last, sources):
+        self.kernels, self.vals, self.last, self.sources = kernels, vals, last, sources
 
 
 class PyPanelStream:
@@ -4460,6 +4819,8 @@ class PyPanelStream:
             elif node.op in CS_OPS:
                 self._kind.append("cs")
                 self._cs[i] = cs_slots(nodes, node)
+            elif node.op == "ev":
+                self._kind.append("ev")
             elif node.op == PORTFOLIO:
                 self._kind.append("portfolio")
             elif node.n_out > 1 or node.op == "scan":
@@ -4469,6 +4830,10 @@ class PyPanelStream:
         self._held = {i: [] for i, k in enumerate(self._kind) if k == "account"}
         self._portfolios = {i: Portfolio(nodes[i].params, self._kov) for i, k in enumerate(self._kind)
                             if k == "portfolio"}
+        self.events = EventInputs(ir, self._kov, panel=True) if ir.events else None
+        if self.events is not None:
+            pos = [i for i, _ in self._times]
+            self._event_t = [pos.index(spec.decl.t_input) for spec in ir.events]
 
     @property
     def lanes(self) -> int:
@@ -4493,16 +4858,100 @@ class PyPanelStream:
                 kernels.append(_node_fn(node.op, node.params, self._kov))
             else:
                 kernels.append(None)
-        return _Lane(kernels, [NAN] * len(self.ir.nodes), [-math.inf] * len(self._times))
+        ev = self.events
+        sources = ([None if g else ev.source(k) for k, g in enumerate(ev.global_)] if ev is not None else [])
+        return _Lane(kernels, [NAN] * len(self.ir.nodes), [-math.inf] * len(self._times), sources)
 
-    def _add_lanes(self, n: int) -> None:
-        """Grow to ``n`` lanes, each with fresh state (a listing)."""
+    def _add_lanes(self, n: int, fresh=()) -> None:
+        """Grow to ``n`` lanes, each with fresh state (a listing): ``fresh``'s first, then new ones."""
+        fresh = list(fresh)
         while len(self._lanes) < n:
-            self._lanes.append(self._fresh_lane())
+            self._lanes.append(fresh.pop(0) if fresh else self._fresh_lane())
             for held in self._held.values():
                 held.append(NAN)
+            for src in (self.events.shared if self.events is not None else []):
+                if src is not None:
+                    src.add_lane()
         for k in self._portfolios.values():
             k.add_lanes(n)  # fresh lanes, holding nothing
+
+    # --- event inputs (design 0023, phase 2) ---------------------------------------
+    def _source(self, k, lane):
+        """Input ``k``'s source for ``lane``, and the lane's index in it."""
+        shared = self.events.shared[k]
+        return (shared, lane) if shared is not None else (self._lanes[lane].sources[k], 0)
+
+    def push_event(self, k, lane, known_at, values) -> tuple:
+        """Queue an event of input ``k`` for ``lane`` (None for a global input): see ``PyStream.push_event``."""
+        ev = self.events
+        if ev.global_[k]:
+            if lane is not None:
+                raise ValueError(f"event input {k} is global: push it without a lane")
+            src = ev.shared[k]
+        else:
+            if lane is None or not 0 <= lane < len(self._lanes):
+                raise ValueError(f"event input {k} is per instrument: push it to one of the {len(self._lanes)} "
+                                 f"lanes, not {lane!r}")
+            src = self._lanes[lane].sources[k]
+        return ev.push(src, k, float(known_at), [float(v) for v in values], lane)
+
+    def _ends(self, rows, present) -> list:
+        """``{lane: [(t, end(t)) per event input]}`` for the present lanes, checked (before anything changes); a
+        global input's lanes must share one end, which must not go back."""
+        if self.events is None:
+            return {}
+        out = {}
+        for j in present:
+            last = self._lanes[j].last if j < len(self._lanes) else [-math.inf] * len(self._times)
+            out[j] = []
+            for spec, p in zip(self.ir.events, self._event_t):
+                t = rows[j][spec.decl.t_input]
+                out[j].append((t, float(_ends_after(spec.decl, [t], last[p])[0])))
+        for k, src in enumerate(self.events.shared):
+            if src is None or not present:
+                continue
+            ends = {out[j][k][1] for j in present}
+            name = self.ir.events[k].decl.name
+            if len(ends) > 1:
+                raise ValueError(f"engine rejected the cross-section: the global event input `{name}` is one state "
+                                 "for every instrument, so the instruments of a cross-section must end their rows "
+                                 "at the same time (design 0023, D7)")
+            if ends.pop() < src.h:
+                raise ValueError(f"engine rejected the cross-section: the rows of the global event input `{name}` "
+                                 "end before the previous cross-section's")
+        return out
+
+    def _list(self, n, listings) -> list:
+        """The lanes from ``self.lanes`` to ``n``, fresh, with the events pushed for them before their first row
+        (``listings``: ``{lane: [(input, known_at, values)]}``) queued; nothing is attached yet."""
+        fresh = [self._fresh_lane() for _ in range(len(self._lanes), n)]
+        for lane, items in (listings or {}).items():
+            if not len(self._lanes) <= lane < n:
+                raise ValueError(f"engine rejected the cross-section: events listed for lane {lane}, which isn't new")
+            for k, known_at, values in items:
+                self.events.push(fresh[lane - len(self._lanes)].sources[k], k, float(known_at),
+                                 [float(v) for v in values])
+        return fresh
+
+    def _advance(self, ends, present) -> None:
+        """Steps 1 to 3 of §3.3 on every present lane, a global input once for all of them."""
+        ev = self.events
+        ev.taken = []
+        for k, src in enumerate(ev.shared):
+            if src is not None and present:
+                t, h = ends[present[0]][k]
+                ev.taken += [(k, None, e) for e in src.advance(t, h)]
+        for j in present:
+            for k, src in enumerate(self._lanes[j].sources):
+                if src is not None:
+                    ev.taken += [(k, j, e) for e in src.advance(*ends[j][k])]
+        ev.end = max((h for j in present for _, h in ends[j]), default=NAN)
+
+    def _done(self, present) -> None:
+        for j in present:
+            for k in range(len(self.ir.events)):
+                src, lane = self._source(k, j)
+                src.done(lane)
 
     # --- snapshots (design 0006, D7 and §10's panel extension) -------------------
     def snapshot(self) -> bytes:
@@ -4530,8 +4979,16 @@ class PyPanelStream:
                     _kernel(lane.kernels[i]).save(w)
                 if node.gate is not None:
                     w.f64s(lane.vals[i:i + node.n_out])
+            for src in lane.sources:  # design 0023, D11: a per-instrument event input's state, after the nodes
+                if src is not None:
+                    src.save(w)
         for i in sorted(self._portfolios):
             self._portfolios[i].save(w)
+        if self.events is not None:  # then each input's next sequence number, and the global inputs' state
+            self.events.save_seqs(w)
+            for src in self.events.shared:
+                if src is not None:
+                    src.save(w)
         return w.seal()
 
     @classmethod
@@ -4559,13 +5016,23 @@ class PyPanelStream:
                     _kernel(lane.kernels[i]).load(r)
                 if node.gate is not None:
                     lane.vals[i:i + node.n_out] = r.f64s(node.n_out)
+            for src in lane.sources:
+                if src is not None:
+                    src.load(r)
         for i in sorted(s._portfolios):
             s._portfolios[i].load(r, lanes)
+        if s.events is not None:
+            s.events.load_seqs(r)
+            for src in s.events.shared:
+                if src is not None:
+                    src.load(r)
         r.finish()
         return s
 
-    def update(self, values, presence) -> np.ndarray:
-        """``values`` (N, inputs), ``presence`` (N,) -> outputs (N, n_outputs), NaN where absent."""
+    def update(self, values, presence, listings=None) -> np.ndarray:
+        """``values`` (N, inputs), ``presence`` (N,) -> outputs (N, n_outputs), NaN where absent.
+        ``listings`` (design 0023): ``{new lane: [(input, known_at, values)]}``, events pushed for an instrument
+        before it had a lane, queued on its lane before its first row."""
         presence = [bool(p) for p in presence]
         N = len(presence)
         if N < len(self._lanes):
@@ -4592,10 +5059,13 @@ class PyPanelStream:
                 if not tab.contains(rows[j][i]):
                     from .calendars import range_error
                     raise ValueError(f"engine rejected the cross-section: {range_error(name, None, rows[j][i], tab)}")
-        self._add_lanes(N)
+        ends = self._ends(rows, present)
+        self._add_lanes(N, self._list(N, listings) if self.events is not None else ())
         lanes = self._lanes
         for j in present:
             lanes[j].last = [rows[j][i] for i, _ in self._times]
+        if self.events is not None:
+            self._advance(ends, present)
         nodes = self.ir.nodes
         for i, (node, kind) in enumerate(zip(nodes, self._kind)):
             if kind == "portfolio":
@@ -4623,7 +5093,11 @@ class PyPanelStream:
                 v = lanes[j].vals
                 if gate is not None and not gate_open(v[gate]):
                     continue  # a node on a higher timeframe holds its value (design 0018, D7)
-                if kind == "input":
+                if kind == "ev":
+                    k, ekind, ej, en, mode = node.params
+                    src, lane = self._source(int(k), j)
+                    v[i] = src.read(int(mode), lane, int(ekind), int(ej), en)
+                elif kind == "input":
                     v[i] = rows[j][int(node.params[0])]
                 elif kind == "const":
                     v[i] = node.params[0]
@@ -4634,6 +5108,8 @@ class PyPanelStream:
                     v[i:i + len(out)] = out
                 else:
                     v[i] = lanes[j].kernels[i](*[v[a] for a in node.args])
+        if self.events is not None:
+            self._done(present)
         self.ticks += 1  # live, the overflow row stays 0, as in Rust's row schedule
         out = np.full((N, len(self.ir.outputs)), NAN)
         for j in present:

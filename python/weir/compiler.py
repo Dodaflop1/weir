@@ -86,9 +86,9 @@ CAPACITY_IR_VERSION = 15
 MARGIN_IR_VERSION = 16
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 # Design 0023, phase 1: event inputs run on the Python engine only, in backtests.
-EVENTS_NOT_YET = ("a signal with an event input (design 0023) runs in Python backtests only until phases 2 and 3 "
-                  "of design 0023, which add live use, the Rust engine and the IR (IR 17); until then it has no IR "
-                  "text, can't be saved, and runs with engine=\"python\" or \"auto\"")
+EVENTS_NOT_YET = ("a signal with an event input (design 0023) runs on the Python engine only (backtests and live) "
+                  "until phase 3 of design 0023, which adds the Rust engine and the IR (IR 17); until then it has "
+                  "no IR text, can't be saved, and runs with engine=\"python\" or \"auto\"")
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
 # nodes, one per extra state variable; see `Body` and `IR.to_text`. Other ops
@@ -217,6 +217,24 @@ def _emit(nodes, lines: list, indent: str, tables=None) -> None:
             lines.append(indent + "}")
 
 
+def _event_lines(k, spec, tables) -> list:
+    """An event input's declaration and its event program (design 0023, §5.2)."""
+    d = spec.decl
+    bar = f"session calendar {tables[d.table.id]}" if d.session else repr(float(d.bar))
+    lines = [f"event {k} {d.name} scope {d.scope} bar {bar} delay {float(d.delay)!r} period {int(d.period)} "
+             f"revision {int(d.revision)} fields {len(d.fields)}"]
+    for j, (name, ty) in enumerate(d.fields):
+        line = f"field {k} {j} {name} {_unit_token(ty)}"
+        if ty.is_time:
+            line += " time"
+        if ty.tick is not None:
+            line += f" tick={ty.tick.numerator}/{ty.tick.denominator}"
+        lines.append(line)
+    lines.append(f"evprog {k} {len(spec.nodes)}")
+    _emit(spec.nodes, lines, "  ", tables)
+    return lines
+
+
 @dataclass
 class IR:
     inputs: list   # [(name, Type)]: the signal's inputs, then one per derived calendar column
@@ -288,20 +306,27 @@ class IR:
     def node_lines(self) -> list:
         """The lines from ``inputs`` to the output line. A program with a
         timeframe has its calendar tables before ``nodes``, numbered in order of
-        first use, and a `tf` node names its table by that number."""
-        if self.events:
-            raise ValueError(EVENTS_NOT_YET)
+        first use, and a `tf` node names its table by that number. A program
+        with an event input (design 0023) has §5.2's ``event``, ``field`` and
+        ``evprog`` lines before ``nodes`` (a session bar names its table
+        after ``calendar``), which only ``events_text`` writes until phase 3."""
         lines = [f"inputs {len(self.inputs)}"]
         if self.lanes:
             lines.append("lanes 1")
         tables = {}
         if self.timeframes:
-            from .calendars import get_table
             for n in self.nodes:
                 if n.op == "tf" and n.params[5] >= 0.0 and int(n.params[5]) not in tables:
                     tables[int(n.params[5])] = len(tables)
+        for spec in self.events:
+            if spec.decl.session and spec.decl.table.id not in tables:
+                tables[spec.decl.table.id] = len(tables)
+        if tables:
+            from .calendars import get_table
             for gid, local in tables.items():
                 lines += get_table(gid).encoding().lines(local)
+        for k, spec in enumerate(self.events):
+            lines += _event_lines(k, spec, tables)
         lines.append(f"nodes {len(self.nodes)}")
         _emit(self.nodes, lines, "", tables)
         if len(self.outputs) == 1:
@@ -324,6 +349,12 @@ class IR:
         names = names or [f"out{j}" for j in range(len(self.outputs))]
         return lines + [f"output {j} {n} {_unit_token(self.nodes[o].ty)}"
                         for j, (n, o) in enumerate(zip(names, self.outputs))]
+
+    def events_text(self) -> str:
+        """Design 0023, phase 2: the text a snapshot of a program with an event input is fingerprinted by, until
+        phase 3 gives such programs IR 17. It is §5.2's lines under a placeholder header, which the fingerprint
+        skips, so if IR 17 writes these lines its snapshots keep the fingerprint."""
+        return "\n".join(["weir-ir 0", *self.declarations(), *self.node_lines()]) + "\n"
 
     @cached_property
     def account(self) -> bool:
@@ -1054,6 +1085,8 @@ class Signal:
         (``WrongProgramError``). So does a capacity strategy with
         ``open_from="fill_bar"``, which can't be saved either (design 0021,
         D1)."""
+        if self.ir.events:  # design 0023, phase 2: no IR text until phase 3, but snapshots need a fingerprint
+            return self.ir.events_text()
         try:
             return self.saved_ir()
         except WeirError:
@@ -1264,25 +1297,29 @@ class Signal:
             res.attrs["restated"] = True
         return res
 
-    def live(self, *, universe=None, engine: str | None = None):
+    def live(self, *, universe=None, engine: str | None = None, clock=None):
         """A streaming instance: call ``.update(...)`` once per tick, O(1) work per call.
 
         With ``universe=[...]``, a live panel on many instruments (design
         0004, D6): ``update(t, {instrument: row})`` takes one cross-section,
         ``add`` lists an instrument, ``log`` records what each cross-section
         contained, and ``assembler(...)`` takes per-instrument ticks. See
-        :class:`weir.live.LivePanel`."""
-        self._refuse_live()
+        :class:`weir.live.LivePanel`.
+
+        A signal with an event input (design 0023) takes its events between
+        updates with ``live.event(name, [instrument,] known_at=..., **fields)``;
+        ``live.log`` and ``live.event_log`` replay it:
+        ``backtest(live.log, **live.event_log)`` reproduces every output.
+
+        ``clock`` (design 0023, D3): for a signal with an event input, a
+        function returning the time now (seconds since the epoch, as
+        ``time.time``, the default, or a datetime); an ``update(t)`` it says
+        came before the row's end warns W0919, once."""
         program = self._program(_engine(engine, self.ir))
         if universe is not None:
             from .live import LivePanel
-            return LivePanel(self, program.panel_stream(), universe)
-        return LiveSignal(self, program.stream())
-
-    def _refuse_live(self) -> None:
-        if self.event_inputs:  # design 0023, phase 1: backtests only
-            raise RuntimeError(f"`{self.name}` has an event input, which runs in backtests only until phase 2 of "
-                               "design 0023 (`live.event(...)`, the queue, late events and the event log)")
+            return LivePanel(self, program.panel_stream(), universe, clock)
+        return LiveSignal(self, program.stream(), clock)
 
     # --- saving: a file for Rust's `Program::load` (design 0006) ------------
     def saved_ir(self) -> str:
@@ -1546,13 +1583,18 @@ def _unit_token(ty: Type) -> str:
 
 
 class LiveSignal:
-    def __init__(self, signal: Signal, stream):
+    def __init__(self, signal: Signal, stream, clock=None):
         self.signal = signal
         self._stream = stream
         self._names = [n for n, _ in signal.inputs]
         self._times = [i for i, (_, ty) in enumerate(signal.inputs) if ty.is_time]
         self._ticks = [(i, ty.tick) for i, (_, ty) in enumerate(signal.inputs) if ty.tick is not None]
         self._row = 0
+        self._events = None
+        if signal.event_inputs:  # design 0023, phase 2: events between updates, and a log that replays them
+            from .live import LiveEvents
+            self._events = LiveEvents(signal, clock)
+            self._log = {n: [] for n in self._names}
 
     def update(self, *values, **named):
         """Feed one tick; returns the signal value for that tick, or a dict
@@ -1566,14 +1608,18 @@ class LiveSignal:
             raise TypeError(f"`{self.signal.name}` needs {len(self._names)} values per tick: {self._names}")
         if self._times or self._ticks:  # convert at the boundary; nothing has changed yet
             values = list(values)
+            for i in self._times:
+                values[i] = clock.scalar_us(values[i], self._names[i])
+            logged = list(values)
             for i, tick in self._ticks:
                 arr = np.array([values[i]], dtype=np.float64)
                 values[i] = float(ticks.tick_counts(arr, tick, self._names[i], start=self._row)[0])
-            for i in self._times:
-                values[i] = clock.scalar_us(values[i], self._names[i])
+        else:
+            logged = values
         if self.signal.ir.derived:
             row = [np.array([float(v)]) for v in values]
             values = list(values) + [float(c[0]) for c in self.signal._derived_columns(row)]
+        now = self._events.now() if self._events is not None else None
         # The engine rejects a timestamp older than the last one before any kernel runs (#3).
         outs = self.signal.output_names
         if outs is None:
@@ -1581,11 +1627,64 @@ class LiveSignal:
         else:
             out = dict(zip(outs, self._stream.update_all(values)))
         self._row += 1
+        if self._events is not None:
+            for n, v in zip(self._names, logged):
+                self._log[n].append(float(v))
+            self._took()
+            self._events.contract(now, self._stream.events.end)
         return out
+
+    # --- event inputs (design 0023, phase 2) -------------------------------------------
+    def event(self, name, /, *, known_at, period=None, revision=None, **fields) -> None:
+        """Push one event of the event input ``name`` (design 0023, D10): ``known_at`` (a datetime, or whole
+        microseconds; a date with ``dates="end"``), each declared field (None for a missing value), and
+        ``period`` / ``revision`` when declared. It produces no output: it is visible from the first ``update``
+        whose row ends at or after ``known_at + delay``. Pushed after a row whose end it had already reached, it
+        is late (W0917): applied at the next update, at that row's end (``late_events``). ``known_at`` must not
+        go back within an input; a rejected push changes nothing."""
+        ev = self._need_events()
+        k, known, values = ev.parse(name, None, known_at, period, revision, fields)
+        self._stream.push_event(k, known, values)
+        ev.accepted(k, None, values)
+        ev.drain(self._stream.events, _no_instrument)
+
+    def _need_events(self):
+        if self._events is None:
+            raise TypeError(f"`{self.signal.name}` has no event input")
+        return self._events
+
+    def _took(self) -> None:
+        self._events.drain(self._stream.events, _no_instrument)
+        self._events.record(self._stream.events, _no_instrument)
+
+    @property
+    def log(self):
+        """A signal with an event input: every tick fed so far, as a pandas DataFrame with a column per input
+        (a timestamp in microseconds, a ticked price as given); ``signal.backtest(live.log, **live.event_log)``
+        reproduces every output bit for bit."""
+        import pandas as pd
+        self._need_events()
+        return pd.DataFrame({n: np.array(v, dtype=np.float64) for n, v in self._log.items()})
+
+    @property
+    def event_log(self) -> dict:
+        """``{input: DataFrame}``: every event applied so far, as a backtest takes it: ``known_at`` is the time it
+        was used at less the input's delay (a late event's restamped time), ``seq`` its sequence number (the
+        order of events with the same time), ``reported_known_at`` the time pushed, then its fields, ``period``
+        and ``revision``. Events still queued aren't in it yet."""
+        return self._need_events().frames(panel=False)
+
+    @property
+    def late_events(self) -> list:
+        """The late events (``weir.live.LateEvent``), in the order pushed (W0917)."""
+        return list(self._need_events().late)
 
     def warmup(self, data=None, **cols):
         """Feed history tick by tick (e.g. at start of day) to fill windows; returns
-        those outputs (a DataFrame for a signal with several outputs)."""
+        those outputs (a DataFrame for a signal with several outputs). A signal with
+        an event input takes each input's table by name, as ``backtest`` does: each
+        event is pushed just before the first row whose end reaches it, the rest
+        after the last row."""
         out, index = self._feed(data, cols)
         return out[0] if self.signal.output_names is None else self.signal._shape(out, index)
 
@@ -1601,7 +1700,9 @@ class LiveSignal:
         so a process can restart without replaying history. The bytes are the
         same from either engine and from Rust's ``Stream::snapshot``, and
         Rust's ``Stream::restore`` reads them (with the program from
-        :meth:`Signal.save`); the format is in ``docs/rust.md``."""
+        :meth:`Signal.save`); the format is in ``docs/rust.md``. With an
+        event input, the queued events are state too; the logs aren't (a
+        restored live signal's start empty)."""
         return self._stream.snapshot()
 
     def save_state(self, file) -> None:
@@ -1612,10 +1713,22 @@ class LiveSignal:
         write_state(file, self.state_bytes())
 
     def _feed(self, data, cols):
+        tables = None
+        if self._events is not None:
+            cols, tables = self.signal._split_events(cols, single=True)
+            tables = [("global", tb) for tb in tables]
         arrays, index = self.signal._columns(data, cols)
-        out = self._stream.feed(arrays)  # the engine checks the timestamps continue from the last tick
+        out = self._stream.feed(arrays, tables)  # the engine checks the timestamps continue from the last tick
         self._row += out.shape[1]
+        if self._events is not None:
+            for (n, ty), arr in zip(self.signal.inputs, arrays):
+                self._log[n] += ticks.prices(arr, ty.tick).tolist() if ty.tick is not None else list(map(float, arr))
+            self._took()
         return out, index
+
+
+def _no_instrument(k, lane):
+    return None
 
 
 def signal(fn=None, *, name: str | None = None):

@@ -13,9 +13,10 @@ outputs are computed. ``eps.at_open`` has the same accessors with ``t >= e``
 (known when the bar opened); only it may be read by ``exit_on_close``.
 
 Phase 1 (LUC-112): backtests on the Python engine, single instruments and
-panels, per-instrument and global tables. ``engine="auto"`` runs event
-programs in Python; ``engine="rust"``, ``save()`` and ``live()`` refuse them
-until phases 2 and 3.
+panels, per-instrument and global tables. Phase 2 (LUC-123): live, with
+``live.event(...)``, late events and the event log (``weir.live``). ``engine=
+"auto"`` runs event programs in Python; ``engine="rust"`` and ``save()``
+refuse them until phase 3.
 """
 
 from __future__ import annotations
@@ -40,6 +41,7 @@ VINTAGES = ("pit", "restated")
 RESERVED = {"known_at", "period", "revision", "instrument", "seq", "age", "count", "arrived", "new_count",
             "new_sum", "first", "latest", "period_ago", "at_open", "name"}
 MAX_US = 2.0 ** 53
+LOG_MARK = "reported_known_at"  # the column that marks an event log (phase 2, D10)
 
 
 def _w(code, message, loc, label, hints) -> None:
@@ -468,21 +470,31 @@ def is_decl(ann) -> bool:
 class EventTable:
     """One event input's table, validated, sorted by (``e``, sequence): ``e`` (E,) effective times, ``columns``
     the event program's inputs (each field, then ``e``, then ``period``) as lists of floats, ``known_at`` (E,)
-    as given (µs), ``rows`` (E,) each event's row in the table given, and ``instruments`` (E,) labels or None."""
+    as given (µs), ``rows`` (E,) each event's row in the table given, ``instruments`` (E,) labels or None,
+    ``revision`` (E,) (NaN without one) and ``reported`` (E,), the time the vendor gave: ``known_at``, or an event
+    log's ``reported_known_at`` (phase 2)."""
 
-    __slots__ = ("e", "columns", "known_at", "rows", "instruments")
+    __slots__ = ("e", "columns", "known_at", "rows", "instruments", "revision", "reported")
 
-    def __init__(self, e, columns, known_at, rows, instruments):
+    def __init__(self, e, columns, known_at, rows, instruments, revision, reported):
         self.e, self.columns, self.known_at, self.rows, self.instruments = e, columns, known_at, rows, instruments
+        self.revision, self.reported = revision, reported
 
     def __len__(self):
         return len(self.e)
 
     def subset(self, sel) -> "EventTable":
-        sel = np.asarray(sel)
+        sel = np.asarray(sel, dtype=np.intp)
         cols = [[c[i] for i in sel] for c in self.columns]
         return EventTable(self.e[sel], cols, self.known_at[sel], self.rows[sel],
-                          None if self.instruments is None else self.instruments[sel])
+                          None if self.instruments is None else self.instruments[sel], self.revision[sel],
+                          self.reported[sel])
+
+    def values(self, i) -> list:
+        """Event ``i`` as a live push takes it: its fields, then ``period``, ``revision`` and ``reported``."""
+        n = len(self.columns) - 2
+        return [c[i] for c in self.columns[:n]] + [self.columns[n + 1][i], float(self.revision[i]),
+                                                   float(self.reported[i])]
 
 
 def _warn(message, stacklevel=6) -> None:
@@ -557,7 +569,9 @@ def _dates_end(values, tz, name) -> np.ndarray:
     return dates_to_us(days, tz, at="end")
 
 
-def _known_at(cols, index, decl, name):
+def _known_at(cols, index, decl, name, log=False):
+    """``known_at`` as µs. An event log's (``log``) are times already resolved: ``dates=`` isn't applied again and
+    midnights don't warn."""
     from . import frames
     from .clock import to_us
     if "known_at" in cols:
@@ -567,7 +581,7 @@ def _known_at(cols, index, decl, name):
     else:
         raise KeyError(f"event input `{name}` needs a `known_at` column (or an index named `known_at`): the time "
                        f"each event became known; columns: {sorted(map(str, cols))}")
-    if decl.dates is not None:
+    if decl.dates is not None and not log:
         return _dates_end(raw, decl.tz, name)
     if _is_date_column(raw):
         raise ValueError(f"`known_at` of `{name}` holds dates, not times: a date is not a time (design 0023, D2). "
@@ -577,7 +591,7 @@ def _known_at(cols, index, decl, name):
     arr = np.asarray(raw)
     if arr.dtype.kind == "M" or _aware(raw) or arr.dtype == object:
         us = to_us(_index(raw), f"known_at` of `{name}")
-        if len(us) >= 2:
+        if len(us) >= 2 and not log:
             local = us
             if _aware(raw):
                 import pandas as pd
@@ -649,8 +663,14 @@ def prepare(decl: EventDecl, table, *, single: bool) -> EventTable:
     from .clock import to_us
     name = decl.name
     cols, index = _table_columns(table, name)
-    known = np.asarray(_known_at(cols, index, decl, name), dtype=np.float64)
+    log = LOG_MARK in cols  # an event log (phase 2): `known_at` is the effective time less the delay
+    known = np.asarray(_known_at(cols, index, decl, name, log), dtype=np.float64)
     E = len(known)
+    reported = known
+    if log:
+        reported = np.asarray(_known_at({"known_at": cols[LOG_MARK]}, None, decl, name, log), dtype=np.float64)
+        if len(reported) != E:
+            raise ValueError(f"column `{LOG_MARK}` of `{name}` has {len(reported)} rows, but `known_at` has {E}")
     e = known + decl.delay
     big = np.flatnonzero(np.abs(e) >= MAX_US)
     if len(big):
@@ -700,6 +720,7 @@ def prepare(decl: EventDecl, table, *, single: bool) -> EventTable:
             raise ValueError(f"event input `{name}` has events for {len(set(inst_all.tolist()))} instruments, "
                              "but this backtest has one: pass its events only, or run a panel")
     instruments = None if inst_all is None else inst_all[order]
+    rev = np.full(E, np.nan)
     if decl.revision:
         if "revision" not in cols:
             raise KeyError(f"event input `{name}` has `revision=True` but no `revision` column")
@@ -716,7 +737,8 @@ def prepare(decl: EventDecl, table, *, single: bool) -> EventTable:
             last[key] = rev[i]
     e_sorted = e[order]
     columns = [c[order].tolist() for c in columns] + [e_sorted.tolist(), period[order].tolist()]
-    return EventTable(e_sorted, columns, known[order], order.astype(np.int64), instruments)
+    return EventTable(e_sorted, columns, known[order], order.astype(np.int64), instruments, rev[order],
+                      reported[order])
 
 
 # --- rows' ends (D3, §3.2) -----------------------------------------------------------------------------------

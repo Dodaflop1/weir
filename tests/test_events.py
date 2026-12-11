@@ -1172,10 +1172,8 @@ class Routing(unittest.TestCase):
         self.assertEqual(cm.exception.codes, ["W0501"])
         with self.assertRaises(ValueError):
             plain.ir.to_text()
-        with self.assertRaisesRegex(RuntimeError, "phase 2"):
-            plain.live()
-        with self.assertRaisesRegex(RuntimeError, "phase 2"):
-            plain.live(universe=["A"])
+        plain.live()  # phase 2: live on the Python engine (test_events_live.py)
+        plain.live(universe=["A"])
 
     def test_explain_names_the_event_program(self):
         text = accessor_signal(H, "5min", True).explain()

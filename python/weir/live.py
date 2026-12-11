@@ -85,6 +85,294 @@ def _category(v, inst, name) -> float:
     return x
 
 
+# --- event inputs (design 0023, phase 2) -----------------------------------------------
+@dataclass
+class LateEvent:
+    """An event pushed after a row whose end it had already reached (W0917). It is applied at the next row of
+    its lane, after that row's on-time events with an earlier time, and ``e``, the time it is used at everywhere
+    (its order, ``age``, ``count`` windows, ``known_at``, ``at_open``), is that row's end: NaN until then.
+    ``known_at`` is the time pushed, ``instrument`` None for a single instrument or a global input."""
+    name: str
+    instrument: object
+    seq: int
+    known_at: float
+    e: float = NAN
+
+
+def _us_times(values):
+    """µs as a UTC datetime column (NaN as NaT), exactly: through integers, never float nanoseconds."""
+    pd = _pandas()
+    a = np.asarray(values, dtype=np.float64)
+    out = np.full(len(a), np.datetime64("NaT"), dtype="datetime64[us]")
+    ok = ~np.isnan(a)
+    out[ok] = a[ok].astype(np.int64).astype("datetime64[us]")
+    return pd.Series(out).dt.tz_localize("UTC")
+
+
+def _clock_us(now) -> float:
+    """The live clock's reading as µs: seconds since the epoch (``time.time``), or a datetime."""
+    if isinstance(now, (int, float, np.integer, np.floating)) and not isinstance(now, bool):
+        return float(now) * 1e6
+    return _us(now, "clock()")
+
+
+class LiveEvents:
+    """The live side of a signal's event inputs (design 0023, D10), shared by every live object: checking and
+    converting a push, the late events (W0917), the event log, and the live contract (W0919).
+
+    ``clock`` returns the time now, as seconds since the epoch (``time.time``, the default) or a datetime; an
+    ``update(t)`` it says came before ``end(t)`` warns W0919, once."""
+
+    def __init__(self, signal, clock=None):
+        self.signal = signal
+        self.names = [n for n, _ in signal.event_inputs]
+        self.decls = [d for _, d in signal.event_inputs]
+        self.clock = clock if clock is not None else _time.time
+        self.warned = False
+        self.late: list = []
+        self._late = {}  # (input, seq) -> LateEvent, until it is applied
+        self._log = [[] for _ in self.names]  # per input: (instrument, e, seq, values)
+        self._revisions: dict = {}
+        self._cache = None
+
+    # --- a push -------------------------------------------------------------------
+    def input(self, name) -> int:
+        if name not in self.names:
+            raise KeyError(f"`{self.signal.name}` has no event input {name!r}; its event inputs: {self.names}")
+        return self.names.index(name)
+
+    def parse(self, name, instrument, known_at, period, revision, fields) -> tuple:
+        """``(input, known_at µs, values)`` for a push, ``values`` the engine's (fields, period, revision, the
+        time pushed). Raises before anything changes."""
+        k = self.input(name)
+        decl = self.decls[k]
+        declared = [f for f, _ in decl.fields]
+        unknown = [f for f in fields if f not in declared]
+        if unknown:
+            raise TypeError(f"event input `{name}` has no field {unknown[0]!r}; its fields: {declared}")
+        missing = [f for f in declared if f not in fields]
+        if missing:
+            raise KeyError(f"the event of `{name}` has no value for its field {missing[0]!r} (None for a missing "
+                           f"value); its fields: {declared}")
+        known = self._known_at(decl, known_at)
+        label = name if instrument is None else f"{name}` of `{instrument}"
+        values = [_event_value(fields[f], ty, label, f) for f, ty in decl.fields]
+        p = self._period(decl, period, label)
+        rev = self._revision(decl, k, instrument, p, revision, label)
+        if not math.isnan(p) and known < p:
+            warnings.warn(f"W0918: an event of `{label}` was known before its period ended (`known_at` < `period`): "
+                          "usually a vendor error, or `period` and `known_at` swapped", _warning(), stacklevel=4)
+        return k, known, values + [p, rev, known]
+
+    @staticmethod
+    def _known_at(decl, value) -> float:
+        from . import events
+        if value is None:
+            raise ValueError(f"an event of `{decl.name}` needs `known_at`, the time it became known")
+        if decl.dates is not None:
+            arr = np.array([value], dtype=object if isinstance(value, _dt.date) else None)
+            return float(events._dates_end(arr, decl.tz, decl.name)[0])
+        if (isinstance(value, _dt.date) and not isinstance(value, _dt.datetime)) or (
+                isinstance(value, np.datetime64) and np.datetime_data(value.dtype)[0] in ("D", "W", "M", "Y")):
+            raise ValueError(f"`known_at` of `{decl.name}` is a date, not a time: a date is not a time (design "
+                             "0023, D2). Say what a date means: `Events(..., dates=\"end\", tz=...)`, or push the time "
+                             "itself")
+        us = _us(value, f"known_at` of `{decl.name}")
+        if math.isnan(us):
+            raise ValueError(f"`known_at` of `{decl.name}` is missing")
+        return us
+
+    @staticmethod
+    def _period(decl, value, label) -> float:
+        if not decl.period:
+            if value is not None:
+                raise TypeError(f"event input `{decl.name}` has no `period` (declare `period=True`)")
+            return NAN
+        if value is None or (isinstance(value, float) and math.isnan(value)):
+            raise ValueError(f"an event of `{label}` needs `period`, the end of the period it describes")
+        if isinstance(value, _dt.date) and not isinstance(value, _dt.datetime):
+            value = np.datetime64(value, "D")
+        if isinstance(value, np.datetime64):
+            value = _pandas().Timestamp(value)
+        us = _us(value, f"period` of `{label}")
+        if math.isnan(us):
+            raise ValueError(f"an event of `{label}` needs `period`, the end of the period it describes")
+        return us
+
+    def _revision(self, decl, k, instrument, period, value, label) -> float:
+        """D6: a revision number must not go down within a period, as a backtest checks; checked against the
+        pushes this live object has seen."""
+        if not decl.revision:
+            if value is not None:
+                raise TypeError(f"event input `{decl.name}` has no `revision` (declare `revision=True`)")
+            return NAN
+        rev = _number(value, label, "revision")
+        if math.isnan(rev) or rev != round(rev) or math.isinf(rev):
+            raise ValueError(f"`revision` of `{label}` must be a whole number, not {value!r}")
+        key = (k, instrument, period)
+        if rev < self._revisions.get(key, -math.inf):
+            raise ValueError(f"`revision` of `{label}` goes down within a period ({rev:g} after "
+                             f"{self._revisions[key]:g})")
+        return rev
+
+    def accepted(self, k, instrument, values) -> None:
+        """A push the engine queued: its revision is the period's latest."""
+        if self.decls[k].revision:
+            p, rev = values[-3], values[-2]
+            self._revisions[(k, instrument, p)] = rev
+
+    def drain(self, engine, instrument_of) -> None:
+        """Report the late pushes the engine queued (W0917): ``instrument_of(input, lane)`` names their lane."""
+        for k, lane, seq, known_at in engine.late:
+            ev = LateEvent(self.names[k], instrument_of(k, lane), seq, known_at)
+            self.late.append(ev)
+            self._late[(k, seq)] = ev
+            where = "" if ev.instrument is None else f" for {ev.instrument!r}"
+            warnings.warn(f"W0917: late event: `{ev.name}`{where} known at {_iso_us(known_at)} was pushed after a row "
+                          "whose end had reached it: it is applied at the next row, at that row's end, which is "
+                          "its time from now on (see `late_events`; the event log records it)", _warning(),
+                          stacklevel=4)
+        engine.late = []
+
+    # --- the log ------------------------------------------------------------------------
+    def record(self, engine, instrument_of) -> None:
+        """Log the events the last update took, with the time each was applied at (D10)."""
+        for k, lane, ev in engine.taken:
+            e, seq, _known, values = ev
+            self._log[k].append((instrument_of(k, lane), e, seq, values))
+            late = self._late.pop((k, seq), None)
+            if late is not None:
+                late.e = e
+        if engine.taken:
+            self._cache = None
+        engine.taken = []
+
+    def frames(self, panel) -> dict:
+        """``{input: DataFrame}``: every event applied so far, one row each in the order applied; the columns a
+        backtest takes, so ``backtest(live.log, **live.event_log)`` reproduces every live output bit for bit."""
+        if self._cache is None:
+            self._cache = {name: self._frame(k, panel) for k, name in enumerate(self.names)}
+        return {name: df.copy() for name, df in self._cache.items()}
+
+    def _frame(self, k, panel):
+        from . import events
+        pd = _pandas()
+        decl, rows = self.decls[k], self._log[k]
+        n = len(decl.fields)
+        vals = np.array([r[3] for r in rows], dtype=np.float64).reshape(len(rows), n + 3)
+        cols = {}
+        if panel and decl.scope != "global":
+            cols["instrument"] = pd.Series([r[0] for r in rows], dtype=object)
+        cols["known_at"] = _us_times([r[1] - decl.delay for r in rows])
+        for j, (f, ty) in enumerate(decl.fields):
+            v = vals[:, j]
+            if ty.is_time:
+                cols[f] = _us_times(v)
+            elif ty.tick is not None:
+                cols[f] = ticks.prices(v, ty.tick)
+            else:
+                cols[f] = v
+        if decl.period:
+            cols["period"] = _us_times(vals[:, n])
+        if decl.revision:
+            cols["revision"] = vals[:, n + 1].astype(np.int64)
+        cols["seq"] = np.array([r[2] for r in rows], dtype=np.int64)
+        cols[events.LOG_MARK] = _us_times(vals[:, n + 2])
+        return pd.DataFrame(cols)
+
+    # --- the live contract (D3) ---------------------------------------------------------
+    def now(self) -> float:
+        return _clock_us(self.clock())
+
+    def contract(self, now, end) -> None:
+        """W0919, once: ``update(t)`` came before ``end(t)``, so the backtest's rule may see an event live didn't."""
+        if self.warned or not now < end:
+            return
+        self.warned = True
+        warnings.warn(f"W0919: `update` was called at {_iso_us(now)}, before its row's end {_iso_us(end)}: an event "
+                      "published between the two is visible on this row in a backtest but wasn't live. Call "
+                      "`update(t)` once the row has ended (design 0023, D3); for daily bars of a session market, "
+                      "declare `bar=\"session\", calendar=...`. Warned once per live object", _warning(), stacklevel=4)
+
+
+def _iso_us(us) -> str:
+    try:
+        return str(np.datetime64(int(us), "us")) + "Z"
+    except (OverflowError, ValueError):
+        return f"{us!r} us"
+
+
+def _event_value(v, ty, label, field_name) -> float:
+    """One field of a live push as the engine takes it: a number (NaN for None), a Category code, a Time as µs,
+    a ticked price as ticks."""
+    name = f"{field_name}` of `{label}"
+    if ty.is_time:
+        if v is None or v is _pandas().NaT or (isinstance(v, float) and math.isnan(v)):
+            return NAN
+        return _us(v, name)
+    if ty.is_category:
+        return _category(v, label, field_name)
+    x = _number(v, label, field_name)
+    if ty.tick is not None and not math.isnan(x):
+        x = float(ticks.tick_counts(np.array([x]), ty.tick, name)[0])
+    return x
+
+
+class _EventFeed:
+    """A live panel's warmup with event tables (design 0023): each event pushed just before the first
+    cross-section whose rows end at or after it, so none is late, exactly as a backtest's cursor sees it."""
+
+    def __init__(self, live, tables, instruments):
+        from . import events
+        sig = live.signal
+        names = [n for n, _ in sig.event_inputs]
+        missing = [n for n in names if n not in tables]
+        unknown = [n for n in tables if n not in names]
+        if missing or unknown:
+            raise KeyError(f"`{sig.name}`'s warmup takes a table for each event input {names}"
+                           f"{'; missing ' + repr(missing[0]) if missing else '; unknown ' + repr(unknown[0])}")
+        self.live = live
+        self.tables, self.pos = [], []
+        for name, decl in sig.event_inputs:
+            tb = events.prepare(decl, tables[name], single=False)
+            if decl.scope != "global":
+                if tb.instruments is None:
+                    raise KeyError(f"event input `{name}` is per instrument on a panel: its table needs an "
+                                   "`instrument` column (or declare it `scope=\"global\"`)")
+                keep = [i for i, v in enumerate(tb.instruments) if v in instruments or v in live._universe]
+                if len(keep) < len(tb):
+                    orphans = sorted({str(v) for v in tb.instruments} - {str(tb.instruments[i]) for i in keep})
+                    warnings.warn(f"W0918: event input `{name}` has {len(tb) - len(keep)} event(s) for instrument(s) "
+                                  f"with no rows and not in the universe ({', '.join(orphans[:5])}): they are never "
+                                  "visible", _warning(), stacklevel=4)
+                tb = tb.subset(keep)
+            self.tables.append((decl, tb))
+            self.pos.append(0)
+
+    def until(self, t, rows) -> None:
+        """Push every event whose time the cross-section at ``t`` reaches."""
+        from .events import horizons
+        for k, (decl, tb) in enumerate(self.tables):
+            name = self.live.signal.inputs[decl.t_input][0]
+            last = max(_us(r[name], name) if name in r else _us(t, "t") for r in rows.values())
+            self._push(k, horizons(decl, [last], "t")[0])
+
+    def rest(self) -> None:
+        for k in range(len(self.tables)):
+            self._push(k, math.inf)
+
+    def _push(self, k, bound) -> None:
+        decl, tb = self.tables[k]
+        live = self.live
+        while self.pos[k] < len(tb) and tb.e[self.pos[k]] <= bound:
+            i = self.pos[k]
+            inst = None if tb.instruments is None else tb.instruments[i]
+            if inst is not None and inst not in live._universe:
+                live.add(inst)
+            live._push(k, inst, float(tb.known_at[i]), tb.values(i))
+            self.pos[k] += 1
+
+
 class LivePanel:
     """A signal running live on many instruments (design 0004, D6).
 
@@ -100,9 +388,15 @@ class LivePanel:
     every output bit for bit. ``warmup(panel)`` feeds a long frame through
     ``update`` one timestamp at a time; fed a log, it rebuilds a live panel's
     state (a restart by replay). ``assembler(...)`` takes per-instrument
-    ticks instead."""
+    ticks instead.
 
-    def __init__(self, signal, stream, universe):
+    A signal with an event input (design 0023) takes events between
+    cross-sections with ``event(name, instrument, known_at=..., **fields)``
+    (no instrument for a ``scope="global"`` input); ``event_log`` records
+    them as applied, and ``backtest(live.log, **live.event_log)`` reproduces
+    every output. Events don't pass through the Assembler."""
+
+    def __init__(self, signal, stream, universe, clock=None):
         if isinstance(universe, (str, bytes)) or not hasattr(universe, "__iter__"):
             raise TypeError("`universe` must be a list of instruments, e.g. universe=[\"AAPL\", \"MSFT\"]")
         names = list(universe)
@@ -130,6 +424,8 @@ class LivePanel:
         self._log_cols = {n: [] for n in self._names}
         self._time_given: set = set()
         self._log_cache = None
+        self._events = LiveEvents(signal, clock) if signal.event_inputs else None
+        self._listing: dict = {}  # instrument without a lane -> its events, queued at its first cross-section
         if hasattr(stream, "reserve_lanes"):
             stream.reserve_lanes(len(names))
 
@@ -173,10 +469,16 @@ class LivePanel:
 
     def remove(self, inst) -> None:
         """Take an instrument out of the universe (a delisting, after its last
-        cross-section). Its lane stays, absent from now on."""
+        cross-section). Its lane stays, absent from now on. Events pushed for
+        an instrument that never reported are dropped (W0918): it never
+        listed, so a backtest never shows them either."""
         if inst not in self._universe:
             raise KeyError(f"instrument {inst!r} is not in the universe")
         del self._universe[inst]
+        dropped = self._listing.pop(inst, [])
+        if dropped:
+            warnings.warn(f"W0918: {len(dropped)} event(s) pushed for {inst!r}, which never reported, are dropped "
+                          "with it: they are never visible", _warning(), stacklevel=2)
 
     # --- one cross-section --------------------------------------------------------
     def _row(self, inst, row, t_us) -> tuple[list, list]:
@@ -224,11 +526,20 @@ class LivePanel:
         """One cross-section: ``rows`` maps each instrument present at ``t`` to
         its row (a dict of input values). Returns ``{instrument: value}`` in
         lane order (``{instrument: {output: value}}`` for several outputs)."""
-        out = self._update(t, rows)
+        out = self._checked_update(t, rows)
         names = self.signal.output_names
         if names is None:
             return {inst: float(v[0]) for inst, v in out.items()}
         return {inst: dict(zip(names, map(float, v))) for inst, v in out.items()}
+
+    def _checked_update(self, t, rows: dict) -> dict:
+        """``_update``, with the live contract's check for an event input (W0919)."""
+        if self._events is None:
+            return self._update(t, rows)
+        now = self._events.now()
+        out = self._update(t, rows)
+        self._events.contract(now, self._stream.events.end)
+        return out
 
     def _update(self, t, rows: dict) -> dict:
         """The update proper: ``{instrument: outputs (k,)}`` in lane order."""
@@ -263,7 +574,13 @@ class LivePanel:
         if len(idx):
             values[idx] = np.column_stack(cols) if cols else np.zeros((len(idx), 0))
             presence[idx] = True
-        out = self._stream.update(values, presence)  # rejects a cross-section before changing anything
+        if self._events is None:
+            out = self._stream.update(values, presence)  # rejects a cross-section before changing anything
+        else:  # an instrument's events from before its first row are queued on its new lane
+            listings = {lane_of[inst]: self._listing[inst] for inst in new if inst in self._listing}
+            out = self._stream.update(values, presence, listings)
+            for inst in new:
+                self._listing.pop(inst, None)
         # accepted: commit the lanes, the clock and the log
         for inst in order[len(self._lanes):]:
             self._lane[inst] = len(self._lanes)
@@ -271,7 +588,63 @@ class LivePanel:
         self._last_us, self._last_t = t_us, t
         self._ticks += 1
         self._record(t, present, parsed)
+        if self._events is not None:
+            self._events.record(self._stream.events, self._instrument_of)
         return {inst: out[lane_of[inst]] for inst in present}
+
+    # --- event inputs (design 0023, phase 2) ---------------------------------------
+    def event(self, name, instrument=None, /, *, known_at, period=None, revision=None, **fields) -> None:
+        """Push one event of the event input ``name`` for ``instrument`` (none for a ``scope="global"`` input),
+        as ``LiveSignal.event``. An instrument in the universe that hasn't reported yet keeps its events until
+        its first cross-section, where they are all visible, in order (D7)."""
+        ev = self._need_events()
+        k = ev.input(name)
+        decl = ev.decls[k]
+        if decl.scope == "global":
+            if instrument is not None:
+                raise TypeError(f"event input `{name}` is global (one table for every instrument): push it without "
+                                "an instrument")
+        else:
+            if instrument is None:
+                raise TypeError(f"event input `{name}` is per instrument: `live.event({name!r}, instrument, ...)`")
+            if instrument not in self._universe:
+                hint = "add it first with `live.add(...)`" if instrument not in self._ever else "it was removed"
+                raise KeyError(f"instrument {instrument!r} is not in the universe; {hint}")
+        k, known, values = ev.parse(name, instrument, known_at, period, revision, fields)
+        self._push(k, instrument, known, values)
+
+    def _push(self, k, instrument, known, values) -> None:
+        ev = self._events
+        if instrument is not None and instrument not in self._lane:
+            from .engine_py import check_event
+            queued = self._listing.get(instrument, [])
+            last = max((kn for kk, kn, _ in queued if kk == k), default=-math.inf)
+            src = ev.decls[k]
+            check_event(known, values, len(src.fields) + 3, src.delay, last)
+            self._listing.setdefault(instrument, []).append((k, known, values))
+        else:
+            self._stream.push_event(k, None if instrument is None else self._lane[instrument], known, values)
+        ev.accepted(k, instrument, values)
+        ev.drain(self._stream.events, self._instrument_of)
+
+    def _instrument_of(self, k, lane):
+        return None if lane is None else self._lanes[lane]
+
+    def _need_events(self) -> LiveEvents:
+        if self._events is None:
+            raise TypeError(f"`{self.signal.name}` has no event input")
+        return self._events
+
+    @property
+    def event_log(self) -> dict:
+        """``{input: DataFrame}``: every event applied so far (see ``LiveSignal.event_log``), with an
+        ``instrument`` column for a per-instrument input."""
+        return self._need_events().frames(panel=True)
+
+    @property
+    def late_events(self) -> list:
+        """The late events (``LateEvent``), in the order pushed (W0917)."""
+        return list(self._need_events().late)
 
     def _check_lanes(self, n_lanes: int) -> None:
         """Strategies: no more lanes than sleeves."""
@@ -316,20 +689,23 @@ class LivePanel:
         return self._log_cache.copy()
 
     # --- history -----------------------------------------------------------------
-    def warmup(self, data):
+    def warmup(self, data, **events):
         """Feed a long frame (indexed by (timestamp, instrument)) through
         ``update``, one timestamp at a time, adding instruments not yet in the
         universe. Returns what ``backtest`` returns for that frame (a Series or
         DataFrame indexed like it). Fed ``old.log``, it rebuilds ``old``'s state
-        bit for bit: a restart by replay."""
-        res, long = self._feed(data)
+        bit for bit: a restart by replay. A signal with an event input takes
+        each input's table by name, as ``backtest`` does (``old.event_log``
+        too): each event is pushed just before the first cross-section whose
+        rows end at or after it, the rest after the last one."""
+        res, long = self._feed(data, events)
         pd = _pandas()
         names = self.signal.output_names
         if names is None:
             return pd.Series(res[0], index=long.index, name=self.signal.name)
         return pd.DataFrame(res.T, columns=list(names), index=long.index, copy=False)
 
-    def _feed(self, data):
+    def _feed(self, data, events=None):
         from . import panel
         if panel.kind(data, {}) != panel.LONG:
             raise TypeError("`warmup` takes a long pandas DataFrame indexed by (timestamp, instrument), "
@@ -343,6 +719,7 @@ class LivePanel:
         arrays = {c: data[c].to_numpy() for c in cols}
         T = g.presence.shape[0]
         rows_of = g.rows
+        feed = _EventFeed(self, events or {}, set(long.instruments)) if self._events is not None else None
         for ti in range(T):
             lanes = np.flatnonzero(g.presence[ti])
             longrows = rows_of[ti, lanes]
@@ -352,9 +729,14 @@ class LivePanel:
                 if inst not in self._universe:
                     self.add(inst)
                 rows[inst] = {c: arrays[c][r] for c in cols}
-            out = self._update(level0[int(longrows[0])], rows)
+            t = level0[int(longrows[0])]
+            if feed is not None:
+                feed.until(t, rows)
+            out = self._update(t, rows)
             for r in longrows.tolist():
                 res[:, r] = out[long.instruments[r]]
+        if feed is not None:
+            feed.rest()
         return res, long
 
     @property
@@ -374,7 +756,18 @@ class LivePanel:
         and an :class:`Assembler`'s open timestamp and late ticks. Rows still
         in an Assembler haven't reached the engine: they are input, not
         state, and its deadline runs on this process's clock. ``flush()`` the
-        Assembler before saving, or send those ticks again after restoring."""
+        Assembler before saving, or send those ticks again after restoring.
+
+        With an event input (design 0023), the queued events are state, in
+        the snapshot. Events pushed for an instrument that hasn't reported
+        yet have no lane to number them by, so a snapshot can't hold them:
+        it is refused (a ``ValueError``) until that instrument's first
+        cross-section, or its ``remove``."""
+        if self._listing:
+            names = sorted(map(str, self._listing))
+            raise ValueError(f"events are queued for instruments that haven't reported yet ({', '.join(names[:5])}): "
+                             "a snapshot numbers lanes and can't hold them; save after their first cross-section, "
+                             "or `remove` them")
         return self._stream.snapshot()
 
     def save_state(self, file) -> None:
@@ -476,7 +869,7 @@ class LivePanelStrategy(LivePanel):
     def update(self, t, rows: dict) -> PanelStep:
         """One cross-section of finished bars; returns a :class:`PanelStep`."""
         from .orders import _step
-        out = self._update(t, rows)
+        out = self._checked_update(t, rows)
         names = self.signal.output_names
         steps, equity, cash = {}, NAN, NAN
         for inst, v in out.items():
@@ -494,14 +887,14 @@ class LivePanelStrategy(LivePanel):
                 self.remove(inst)  # delisted: its last bar has been sent
         return out
 
-    def warmup(self, data):
+    def warmup(self, data, **events):
         """Feed a long frame through ``update`` (as ``LivePanel.warmup``) and
         return the ``PanelResult`` a backtest of it gives. The frame must
         carry the ``_delist`` column where instruments delist (a live panel's
         ``log`` does)."""
         from . import panel
         from .orders import PanelResult
-        res, long = self._feed(data)
+        res, long = self._feed(data, events)
         pd = _pandas()
         bars = pd.DataFrame(self.signal._pad(res).T, columns=self.signal.bar_columns, index=long.index, copy=False)
         return PanelResult(bars, self.signal, long, panel.grid(long))
@@ -593,8 +986,8 @@ class LivePortfolio(LivePanel):
     :func:`load_state`) hold the pending intents: a restored portfolio
     reports the fills of the intents its predecessor sent."""
 
-    def __init__(self, signal, stream, universe):
-        super().__init__(signal, stream, universe)
+    def __init__(self, signal, stream, universe, clock=None):
+        super().__init__(signal, stream, universe, clock)
         self._held: dict = {}      # instrument -> units held after the last update (absent ones keep theirs)
         self._sent: dict = {}      # instrument -> Intent of the last update
         self._stopped = False
@@ -615,7 +1008,7 @@ class LivePortfolio(LivePanel):
     def update(self, t, rows: dict) -> PortfolioStep:
         """One cross-section of finished bars; returns a :class:`PortfolioStep`."""
         from .engine_py import FILL_REASONS, PORTFOLIO_ACCOUNT_OUTPUTS, PORTFOLIO_LANE_OUTPUTS
-        out = self._update(t, rows)
+        out = self._checked_update(t, rows)
         names = self.signal.output_names
         nl = len(PORTFOLIO_LANE_OUTPUTS)
         values, fills, delists = {}, {}, {}
@@ -644,14 +1037,14 @@ class LivePortfolio(LivePanel):
                     for inst in self._lanes if self._held.get(inst, 0.0) != 0.0}
         return {inst: Intent(v["order"], v["target"]) for inst, v in values.items() if v["order"] != 0.0}
 
-    def warmup(self, data):
+    def warmup(self, data, **events):
         """Feed a long frame through ``update`` (as ``LivePanel.warmup``) and
         return the ``PortfolioResult`` a backtest of it gives. The frame must
         carry the ``_delist`` column where instruments delist (a live
         portfolio's ``log`` does)."""
         from . import panel
         from .portfolio import PortfolioResult
-        res, long = self._feed(data)
+        res, long = self._feed(data, events)
         pd = _pandas()
         g = panel.grid(long)
         bars = pd.DataFrame(res.T, columns=list(self.signal.output_names), index=long.index, copy=False)
@@ -891,7 +1284,7 @@ def _read_state(state) -> bytes:
         return f.read()
 
 
-def load_state(signal, state, *, universe=None, instruments=None, t=None, engine: str | None = None):
+def load_state(signal, state, *, universe=None, instruments=None, t=None, engine: str | None = None, clock=None):
     """A live signal or strategy restored from a snapshot (design 0006, D7):
     the counterpart of ``live.save_state(...)``. It continues bit for bit as
     the live object that saved the state would have, without replaying history.
@@ -912,18 +1305,20 @@ def load_state(signal, state, *, universe=None, instruments=None, t=None, engine
     parameter (``WrongProgramError``), of the other kind of stream
     (``WrongKindError``), of a format version this Weir doesn't read
     (``UnsupportedVersionError``), changed or damaged bytes
-    (``CorruptSnapshotError``) and cut-short bytes (``TruncatedSnapshotError``)."""
+    (``CorruptSnapshotError``) and cut-short bytes (``TruncatedSnapshotError``).
+
+    ``clock`` is the restored object's, as for ``live`` (design 0023)."""
     from .compiler import _engine
     data = _read_state(state)
     program = signal._program(_engine(engine, signal.ir))
     if universe is None:
         if instruments is not None or t is not None:
             raise TypeError("`instruments=` and `t=` are for a live panel's state: pass `universe=` too")
-        live = signal.live(engine=engine)
+        live = signal.live(engine=engine, clock=clock)
         live._stream = program.restore(data)
         live._row = int(live._stream.ticks)
         return live
-    live = signal.live(universe=universe, engine=engine)
+    live = signal.live(universe=universe, engine=engine, clock=clock)
     live._stream = program.restore_panel(data)
     live._restored(instruments, t)
     return live
