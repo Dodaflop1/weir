@@ -1961,9 +1961,8 @@ def session_close(t, at=None, tz="UTC", *, bar, calendar=None) -> Expr:
     a close, and a timestamp outside the calendar's range is an error. Like
     the fixed form, it reads hidden calendar fields computed in Python, so a
     program using it can't be ``save()``-d. A backtest warns W0244 once when
-    the rows don't fit the calendar: none ever closes a session (daily bars
-    stamped at midnight, ``bar=`` shorter than the rows' spacing), or one that
-    does runs past the close."""
+    no row can ever close a session, though the data spans one (daily bars
+    stamped at midnight, ``bar=`` shorter than the rows' spacing)."""
     loc = caller_loc()
     if calendar is not None:
         return _calendar_close(t, at, tz, bar, calendar, loc)

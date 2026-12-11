@@ -2018,14 +2018,14 @@ def check_tf_range(ir, columns, presence=None, rows=None, cells=None, key=None) 
 
 
 def session_close_bars(ir) -> list:
-    """``(column, bar, calendar)`` for each ``session_close(..., calendar=)``
-    in ``ir``: its ``to_session_end`` input column and the ``bar=`` it compares
-    that with (the constant of the ``le`` node reading it)."""
+    """``(column, time column, bar, calendar key)`` for each ``session_close(..., calendar=)`` in ``ir``: its
+    ``to_session_end`` input column, the timestamp it reads, and the ``bar=`` it compares with (the constant
+    of the ``le`` node reading it)."""
     if not getattr(ir, "derived", None):
         return []
     first = len(ir.inputs) - len(ir.derived)
     found = []
-    for k, (fld, key, _src) in enumerate(ir.derived):
+    for k, (fld, key, src) in enumerate(ir.derived):
         if fld != "to_session_end":
             continue
         col = first + k
@@ -2033,40 +2033,53 @@ def session_close_bars(ir) -> list:
             if n.op == "le" and len(n.args) == 2:
                 a, b = (ir.nodes[i] for i in n.args)
                 if a.op == "input" and int(a.params[0]) == col and b.op == "const":
-                    found.append((col, float(b.params[0]), key.split("@")[0]))
+                    found.append((col, src, float(b.params[0]), key))
     return found
 
 
+def _user_stacklevel() -> int:
+    """The ``stacklevel`` that points a warning given by this module's caller at the first frame outside the
+    weir package (the user's ``backtest`` line)."""
+    import os
+    import sys
+    pkg = os.path.dirname(os.path.abspath(__file__)) + os.sep
+    f, level = sys._getframe(2), 2
+    while f is not None and os.path.abspath(f.f_code.co_filename).startswith(pkg):
+        f, level = f.f_back, level + 1
+    return level
+
+
 def warn_session_close(ir, values_of) -> None:
-    """W0244 (runtime, once per backtest): rows that don't fit
-    ``session_close(..., calendar=)``'s calendar, which would otherwise close
-    nothing, or close on a bar that runs past the close, silently.
-    ``values_of(col)`` gives a column's present values, flattened. Two cases:
-    rows in the backtest but none whose end (``t + bar``) reaches its
-    session's close (daily bars stamped at midnight or at the close, a
-    ``bar=`` shorter than the rows' spacing): it never fires; or a row that
-    fires though its bar ends after the close (hourly bars at :00 on a 16:30
-    close, or a ``bar=`` longer than the rows' spacing)."""
+    """W0244 (runtime, at most once per backtest): ``session_close(..., calendar=)`` can never fire on these
+    rows, though they span at least one of the calendar's session closes: none is inside a session (daily
+    bars stamped at midnight or at the close), or none's end (``t + bar``) reaches its session's close
+    (``bar=`` shorter than the rows' spacing). A slice of data that spans no close (one morning) doesn't
+    warn. ``values_of(col)`` gives a column's present values, flattened."""
     import warnings
+    from .calendars import session_table
     from .diagnostics import WeirWarning
-    for col, bar, cal in session_close_bars(ir):
+    for col, src, bar, key in session_close_bars(ir):
         left = np.asarray(values_of(col), dtype=np.float64)
-        if not len(left):
+        t = np.asarray(values_of(src), dtype=np.float64)
+        t = t[~np.isnan(t)]
+        if not len(t):
             continue
         inside = ~np.isnan(left)
-        if not (inside & (left <= bar)).any():
-            what = ("no row is inside a session of the calendar (daily bars stamped at midnight or at the "
-                    "close, say)" if not inside.any() else
-                    "no row's bar reaches its session's close (`bar=` shorter than the rows' spacing?)")
-            warnings.warn(f"W0244: `session_close(..., calendar={cal!r})` never fires in this backtest: {what}. "
-                          "It is true on the bar whose end, its start plus `bar=`, reaches the session's close; "
-                          "check the timestamps (a bar's start) and `bar=`", WeirWarning, stacklevel=5)
-        elif (inside & (left < bar)).any():
-            n = int((inside & (left < bar)).sum())
-            warnings.warn(f"W0244: `session_close(..., calendar={cal!r})`: {n} row(s) end after their session's "
-                          "close (their start plus `bar=` is past it); such a row is the session's last bar and "
-                          "closes it, though part of it lies after the close. Align the bars with the session, or "
-                          "check `bar=`", WeirWarning, stacklevel=5)
+        if (inside & (left <= bar)).any():
+            continue
+        lo, hi = float(t.min()), float(t.max()) + bar
+        _, ends, _ = session_table(key).arrays(lo, hi)
+        if not ((ends > lo) & (ends <= hi)).any():
+            continue                                  # the data spans no session close: nothing to judge
+        name = key.rsplit("@", 1)[0]
+        what = ("no row is inside a session of the calendar (daily bars stamped at midnight or at the close, "
+                "say)" if not inside.any() else
+                "no row's bar reaches its session's close (`bar=` shorter than the rows' spacing?)")
+        warnings.warn(f"W0244: `session_close(..., calendar={name!r})` never fires in this backtest, though the "
+                      f"data spans a session close: {what}. It is true on the bar whose end, its start plus "
+                      "`bar=`, reaches the session's close; check the timestamps (a bar's start) and `bar=`",
+                      WeirWarning, stacklevel=_user_stacklevel())
+        return                                        # once per backtest
 
 
 def tf_checks(ir, columns) -> None:
