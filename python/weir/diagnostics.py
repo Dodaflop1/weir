@@ -177,7 +177,12 @@ data's future.""",
 reach the broker before the close, when the bar's high, low and close are not
 known yet. The rule may read the timestamp and calendar fields (`session_close`,
 `weekday`, ...), this bar's open, and anything from earlier bars (`lag(x, 1)`).
-To act on the close itself, use `exit=`, which fills at the next open.""",
+To act on the close itself, use `exit=`, which fills at the next open.
+
+An event input's plain values (design 0023, D9) are the events known by the
+bar's end, so one may have come out after the open: `exit_on_close=eps.arrived`
+is this error. Read `eps.at_open.arrived` and `eps.at_open.<field>`, the events
+known when the bar opened.""",
     "W0107": """Lookahead bias along the instrument axis: survivorship.
 
 "Keep the instruments that are still trading at the end" (or that have a
@@ -301,6 +306,66 @@ rows where a day closes. On such a row the `so_far` value equals the completed
 one, but after a gap (the day's last bar missing) it is already the next day's,
 so the operator would read the wrong bar. Use the completed accessor,
 `day.last(close)`.""",
+    "W0220": """Lookahead along the revision axis: a `Restated` value in an output or `Orders`.
+
+An event table declared `vintage="restated"` (design 0023, D6) holds a
+vendor's final figures stamped with the time of the first print: numbers that
+didn't exist yet when the backtest trades on them. Every value computed from
+its fields is `Restated`, through every operator. Such a value may be computed
+with and inspected, but reaching a signal's output or a strategy's orders is
+this error.
+
+Use a point-in-time table (`vintage="pit"`: every row was known at its
+`known_at`, a revision is a later row for the same period). For research on
+restated data only, opt in with `@signal(restated="allow")` (or
+`@strategy(..., restated="allow")`): results are marked (`attrs["restated"]`,
+`Result.restated`, a note in `stats()`, a line in `explain()`), and `save()`
+refuses the program (W0221). An event's timing (`age`, `count`, `arrived`,
+`known_at`) is not restated.""",
+    "W0221": """A signal built on a restated event table can't be saved.
+
+`@signal(restated="allow")` lets a backtest read a `vintage="restated"` table
+(design 0023, D6). Live never sees restated values (they are published later,
+stamped with an earlier time), so a saved program would trade on numbers that
+don't exist yet. Save the version built on a point-in-time table.""",
+    "W0222": """An invalid event input declaration.
+
+An event input (design 0023, §3.1) is declared in the signature,
+`eps: Events(actual=Price, bar="1D")`. It needs:
+
+- `bar=`, the length of the signal's rows (`"1h"`, `"1D"`), or
+  `bar="session", calendar="XNYS"`: an event is visible on the first row whose
+  end reaches its time, which needs the row's end. Every event input and
+  every timeframe of a signal must give the same `bar`.
+- a `Time` input in the signal (`t: Time`, which a DataFrame's
+  DatetimeIndex fills), named with `t="..."` when there are several (W0207).
+- at least one field with a unit, none named like a column or an accessor
+  (`known_at`, `period`, `count`, `age`, ...).
+- `scope="instrument"` or `"global"`; `dates="end"` with `tz=`;
+  `revision=True` only with `period=True`.""",
+    "W0223": """An event table with periods but no vintage.
+
+With `period=True` (each event describes a period, such as a quarter), the
+table must say what it holds (design 0023, D6): `vintage="pit"` (point in time:
+every row was known at its `known_at`; a revision is a later row for the same
+period) or `vintage="restated"` (a vendor's "latest" table: final values
+stamped with the first print's time). The two look the same in the data, so
+there is no default.""",
+    "W0224": """An event-clock operator reading a value from another clock.
+
+A stateful operator on an event input's clock (design 0023, D4) steps once
+per event: `lag(eps.actual, 4)` is four reports ago. It may read only that
+input's fields: `rolling_mean(eps.actual / close, 4, on=eps)` asks for "the
+price when?", which the engine can't replay. Compute it from the event's
+fields, or step on the bars with `on="bar"`, reading the value after the last
+visible event. `new_sum(x)`, `first(x)`, `latest(x)` and `period_ago(x, n)`
+take a value on the input's own clock (`eps.at_open`'s for `eps.at_open.*`).""",
+    "W0225": """A per-period accessor on a table without periods.
+
+`eps.first(x)`, `eps.latest(x)`, `eps.period_ago(x, n)` and `eps.period`
+(design 0023, §3.5) need a point-in-time table with a `period` column:
+`Events(..., period=True, vintage="pit")`. A `vintage="restated"` table has
+no first print to recover.""",
     "W0301": """Invalid window or lag.
 
 Windows and lags must be constants known at compile time: a whole number of
@@ -348,7 +413,12 @@ be read inside it.""",
     "W0402": """Every signal input needs a unit annotation (Price, Volume, Notional,
 Ratio or Bool), so the compiler can check how the inputs are combined.""",
     "W0403": """The returned series does not have the declared unit.""",
-    "W0404": """A signal was called with an argument of the wrong unit.""",
+    "W0404": """A signal called inside another signal with the wrong arguments.
+
+The arguments must match the called signal's inputs in number and unit. A
+signal with an event input (design 0023) can't be called inside another
+signal yet: phase 1 runs event inputs only in a signal's own signature, so
+copy its body into the calling signal and declare the event input there.""",
     "W0405": """Invalid strategy or orders.
 
 A `@strategy` takes `open`, `high`, `low` and `close` inputs (all `Price`) and
@@ -397,7 +467,13 @@ A strategy with `Capacity(open_from="fill_bar")` (design 0021, D1) can't be
 saved either: it caps fills at the open by the fill bar's own volume, which
 trades after the open. That lookahead is for backtests that measure it;
 `live()` refuses it, and a saved file would run live from Rust or C, where
-nothing could. Save the strategy with the default `open_from="decision"`."""
+nothing could. Save the strategy with the default `open_from="decision"`.
+
+A program with an event input (design 0023, `Events(...)` in its signature)
+can't be saved yet either: phase 1 runs event inputs in Python backtests only.
+Live use comes with phase 2, and the Rust engine and the saved form (IR 17)
+with phase 3. Run it from Python with `backtest`. `weir.sweep` doesn't take
+event inputs yet, and refuses them with this code too."""
 
 EXPLANATIONS["W0503"] = """No longer raised: signals with a timeframe save like any other.
 
@@ -616,6 +692,21 @@ correlates with the bar's move, so this is a lookahead inside the bar (design
 0021, D1). It exists to measure how much that lookahead flatters a strategy
 against the default, `open_from="decision"`, which reads a volume known at the
 decision close. Every backtest with it warns, and `live()` refuses it."""
+
+
+EXPLANATIONS["W0918"] = """Runtime warning: an event table that looks wrong.
+
+Weir can't know whether a vendor's `known_at` is honest (design 0023, §3.6),
+but it warns about the usual shapes of a wrong one:
+
+- every `known_at` at midnight: usually dates read as 00:00, which makes a
+  report after the close visible all day before it came out. Declare
+  `dates="end", tz="America/New_York"` (a date is then the end of that local
+  day), or build the real times in pandas.
+- `known_at` before `period`: known before the period it describes ended,
+  usually a vendor error or swapped columns.
+- events for an instrument with no rows in the panel: they are never visible;
+  check the labels."""
 
 
 EXPLANATIONS["W0920"] = """Compile-time warning: a `weir.ta` definition found wrong.

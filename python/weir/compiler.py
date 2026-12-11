@@ -22,7 +22,7 @@ from functools import cached_property
 
 import numpy as np
 
-from . import clock, engine_py, frames, panel, ticks
+from . import clock, engine_py, events, frames, panel, ticks
 from .diagnostics import Diagnostic, Loc, WeirError
 from .expr import (_TA_USES, _TIME_INPUTS, _TRACES, CALENDAR_FIELDS, CO_KINDS, INTERPOLATIONS, RANK_METHODS, ROLLING_0019,
                    TIMEZONES, Expr, _as_float, _poison, _tick_mismatch, _tick_size_error, report)
@@ -85,6 +85,10 @@ CAPACITY_IR_VERSION = 15
 # version and its text.
 MARGIN_IR_VERSION = 16
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
+# Design 0023, phase 1: event inputs run on the Python engine only, in backtests.
+EVENTS_NOT_YET = ("a signal with an event input (design 0023) runs in Python backtests only until phases 2 and 3 "
+                  "of design 0023, which add live use, the Rust engine and the IR (IR 17); until then it has no IR "
+                  "text, can't be saved, and runs with engine=\"python\" or \"auto\"")
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
 # nodes, one per extra state variable; see `Body` and `IR.to_text`. Other ops
@@ -113,6 +117,9 @@ ARITY = {
     # design 0019 (IR 14; see `expr.ROLLING_0019`): order statistics (x [, t]), co-moments and regression
     # (y, x [, t]; x a constant NaN without `x=`), mean deviation, weighted sums
     "rord": 1, "trord": 2, "rco": 2, "trco": 3, "rmdev": 1, "rwsum": 1,
+    # design 0023: a bar-clock read of an event input, params (input, kind, event-program node, n, mode); and,
+    # in an event program, the per-period state (x, period), params (n, first 0 / latest 1)
+    "ev": 0, "evper": 2,
 }
 CS_OPS = {op for op in ARITY if op.startswith("cs_")}
 STATELESS = {"neg", "abs", "sign", "log", "exp", "sqrt", "not", "isnan", "pow", "add", "sub", "mul", "div",
@@ -132,7 +139,9 @@ _STATE = {"lag": lambda p: p[0], "rsum": lambda p: p[0] + 6, "rmean": lambda p: 
           # design 0019: a ring and the sorted window; a ring of pairs, counters, pivots and moments; a ring;
           # a ring and the weights. Time windows: the fixed part only, like the others above.
           "rord": lambda p: 2 * p[1] + 3, "rco": lambda p: 2 * p[1] + 13, "rmdev": lambda p: p[0] + 2,
-          "rwsum": lambda p: 2 * p[0] + 2, "trord": lambda p: 1, "trco": lambda p: 11}
+          "rwsum": lambda p: 2 * p[0] + 2, "trord": lambda p: 1, "trco": lambda p: 11,
+          # design 0023: a ring of n + 1 periods, each (period, first, latest), and its length
+          "evper": lambda p: 3 * (p[0] + 1) + 1}
 TIME_WINDOWS = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax", "trord", "trco"}
 # the portfolio broker (design 0015): a cross-lane node with per-lane outputs and one shared account; IR 9
 PORTFOLIO_OP = "portfolio"
@@ -226,6 +235,9 @@ class IR:
     rolling_loc: Loc | None = None
     # The `weir.ta` functions the program was built from, "name (convention)" (design 0019, D10)
     ta: list = field(default_factory=list)
+    # The event inputs (design 0023): an `EventSpec` per input, in declaration order; the main program reads
+    # them through `ev` nodes
+    events: list = field(default_factory=list)
 
     @property
     def output(self) -> int:
@@ -248,7 +260,10 @@ class IR:
         with an operator of design 0019 (``rolling_median``, ``rolling_corr``,
         ...) is IR 14, one with a capacity broker (design 0021) IR 15, and one
         with margin or financing (design 0022) IR 16, each with declaration
-        lines, whatever else it has."""
+        lines, whatever else it has. A program with an event input (design
+        0023) has no text until phase 3 (a ``ValueError``)."""
+        if self.events:
+            raise ValueError(EVENTS_NOT_YET)
         if self.margin:
             lines = [f"weir-ir {MARGIN_IR_VERSION}", *self.declarations()]
         elif self.capacity:
@@ -274,6 +289,8 @@ class IR:
         """The lines from ``inputs`` to the output line. A program with a
         timeframe has its calendar tables before ``nodes``, numbered in order of
         first use, and a `tf` node names its table by that number."""
+        if self.events:
+            raise ValueError(EVENTS_NOT_YET)
         lines = [f"inputs {len(self.inputs)}"]
         if self.lanes:
             lines.append("lanes 1")
@@ -391,8 +408,15 @@ class IR:
         return sum(n.op in TIME_WINDOWS for n in self.walk())
 
     def walk(self):
-        """Every node, including those inside scan bodies."""
-        return _walk(self.nodes)
+        """Every node, including those inside scan bodies and event programs."""
+        yield from _walk(self.nodes)
+        for spec in self.events:
+            yield from _walk(spec.nodes)
+
+    @property
+    def restated(self) -> bool:
+        """Whether an output is computed from a `vintage="restated"` event table (design 0023, D6)."""
+        return getattr(self, "_restated", False)
 
 
 def _escaped_state(e: Expr) -> WeirError:
@@ -404,7 +428,13 @@ def _escaped_state(e: Expr) -> WeirError:
 class _Lowerer:
     """Topological sort with common-subexpression elimination and constant folding."""
 
-    def __init__(self, n_inputs: int = 0, derived: list | None = None):
+    def __init__(self, n_inputs: int = 0, derived: list | None = None, events=None, event_input=None):
+        # design 0023: the main program's lowerer splits off each event input's program (`events`: the
+        # declarations, by input); an event program's lowerer (`event_input`: (k, number of fields)) turns the
+        # event sources into its inputs
+        self.events = events
+        self.subs: dict = {}
+        self.event_input = event_input
         self.nodes: list[Node] = []
         self.memo: dict[int, int] = {}
         self.cse: dict[tuple, int] = {}
@@ -430,6 +460,22 @@ class _Lowerer:
         self.cse[key] = len(nodes) - 1
         return len(nodes) - 1
 
+    def _sub(self, k: int) -> "_Lowerer":
+        """The lowerer of event input ``k``'s program (design 0023, §5.1)."""
+        if k not in self.subs:
+            sub = _Lowerer(event_input=(k, len(self.events[k].fields)))
+            sub.rolling_loc = self.rolling_loc
+            self.subs[k] = sub
+        return self.subs[k]
+
+    def _ref(self, a) -> int:
+        """The main-program node of ``a``: a value on an event clock is read through a held `ev` node."""
+        m = self.memo[id(a)]
+        if isinstance(m, _EvRef):
+            from .events import HELD
+            return self.intern("ev", (), (float(m.k), float(HELD), float(m.node), 0.0, float(m.mode)), m.ty)
+        return m
+
     def run(self, roots) -> list[int]:
         memo = self.memo
         # iterative post-order DFS (deep signals must not hit the recursion limit)
@@ -437,6 +483,19 @@ class _Lowerer:
         while stack:
             e, ready = stack.pop()
             if id(e) in memo:
+                continue
+            if self.events is not None and not ready:
+                from .events import event_clock
+                c = event_clock(e)
+                if c is not None:  # a value on an event clock: a node of that input's event program
+                    sub = self._sub(c.k)
+                    memo[id(e)] = _EvRef(c.k, c.mode, sub.run([e])[0], e.ty)
+                    self.rolling_loc = sub.rolling_loc
+                    continue
+            if self.event_input is not None and e.op in ("evf", "evk", "evp"):
+                k, n_fields = self.event_input
+                j = int(e.params[1]) if e.op == "evf" else n_fields if e.op == "evk" else n_fields + 1
+                memo[id(e)] = self.intern("input", (), (float(j),), e.ty)
                 continue
             if not ready:
                 stack.append((e, True))
@@ -446,7 +505,11 @@ class _Lowerer:
                 continue
             if e.op == "state":
                 raise _escaped_state(e)
-            args = tuple(memo[id(a)] for a in e.args)
+            if e.op == "ev":  # a bar-clock read of an event input (design 0023): its value is a param
+                node = memo[id(e.args[0])].node if e.args else -1
+                memo[id(e)] = self.intern("ev", (), e.params[:2] + (float(node),) + tuple(e.params[3:]), e.ty)
+                continue
+            args = tuple(self._ref(a) for a in e.args)
             if e.op == "broker":
                 params = tuple(float(p) for p in e.params[:15]) + e.params[15:]
             elif e.op == PORTFOLIO_OP:  # a tick's numerator and denominator stay integers (IR 11)
@@ -475,7 +538,7 @@ class _Lowerer:
                 if e.op in ROLLING_0019 and self.rolling_loc is None:
                     self.rolling_loc = e.loc
                 memo[id(e)] = self.intern(e.op, args, params, e.ty, gate=None if e.gate is None else memo[id(e.gate)])
-        return [memo[id(r)] for r in roots]
+        return [self._ref(r) for r in roots]
 
     def scan(self, e, cap_idx, inits, gate=None) -> int:
         # Captures that lowered to the same node share one body input;
@@ -509,14 +572,41 @@ class _Lowerer:
             self.intern("slot", (idx,), (float(j),), types[j])
 
 
-def lower(outputs, n_inputs: int) -> IR:
+@dataclass(frozen=True)
+class _EvRef:
+    """A lowered value on an event clock: node ``node`` of input ``k``'s event program, read with ``mode``."""
+    k: int
+    mode: int
+    node: int
+    ty: Type
+
+
+@dataclass(frozen=True)
+class EventSpec:
+    """An event input in the IR (design 0023, §5.1): its declaration and its event program, an ordinary program
+    over the event rows run once per event. The program's inputs are the fields, then the effective time ``e``,
+    then ``period``."""
+    decl: object
+    nodes: tuple
+
+    @property
+    def n_inputs(self) -> int:
+        return len(self.decl.fields) + 2
+
+
+def lower(outputs, n_inputs: int, events=None) -> IR:
     """Flatten an expression graph into a topologically sorted IR with
     common-subexpression elimination and constant folding. ``outputs`` is one
-    expression or a list of them; shared work between outputs is merged."""
+    expression or a list of them; shared work between outputs is merged.
+    ``events``: the event inputs' declarations (design 0023); values on an
+    event clock become nodes of that input's event program."""
     roots = list(outputs) if isinstance(outputs, (list, tuple)) else [outputs]
-    lw = _Lowerer(n_inputs)
+    lw = _Lowerer(n_inputs, events=list(events) if events else None)
     outs = lw.run(roots)
-    return IR([], lw.nodes, outs, lw.derived, lw.derived_locs, lw.cs_loc, lw.tf_loc, lw.rolling_loc)
+    ir = IR([], lw.nodes, outs, lw.derived, lw.derived_locs, lw.cs_loc, lw.tf_loc, lw.rolling_loc)
+    if events:
+        ir.events = [EventSpec(d, tuple(lw.subs[k].nodes) if k in lw.subs else ()) for k, d in enumerate(events)]
+    return ir
 
 
 # ---------------------------------------------------------------------------
@@ -568,6 +658,10 @@ def _engine(engine: str | None, ir: IR | None = None):
     engines: timeframes since design 0018's phase 3, brokers with two exit slots since design 0016's phase 2,
     the rolling operators of design 0019, capacity brokers (design 0021) and margin and financing (design 0022)
     since their phase 2."""
+    if ir is not None and ir.events:  # design 0023, phase 1: the Python engine only (W0503's pattern)
+        if engine == "rust":
+            raise RuntimeError(f"the Rust engine doesn't run this signal yet: {EVENTS_NOT_YET}")
+        return None
     if engine in (None, "auto", "rust"):
         from . import engine_rust
         if engine_rust.available():
@@ -598,22 +692,41 @@ class Layout:
     columns in the long engine layout (LUC-57: present rows only), ``long``
     the long table and ``g`` the (sparse) grid."""
 
-    __slots__ = ("kind", "arrays", "index", "long", "g", "engine", "cache")
+    __slots__ = ("kind", "arrays", "index", "long", "g", "engine", "cache", "events")
 
-    def __init__(self, kind, arrays, index, long=None, g=None, engine=None):
+    def __init__(self, kind, arrays, index, long=None, g=None, engine=None, events=None):
         self.kind, self.arrays, self.index, self.long, self.g = kind, arrays, index, long, g
         self.engine = engine  # a panel: (t, lane, cells) of panel.to_engine, the rows as the engine reads them
         self.cache: dict = {}  # what a sweep derives from the layout once (the equity's index, the period map)
+        # design 0023: per event input, ("global", EventTable) or ("lanes", [EventTable per lane]); None without
+        self.events = events
+
+
+class _Where(tuple):
+    """``(fnode, start, indent, filename)``: where the function's source is, plus its event inputs
+    ``[(position, name, Events, loc)]`` and its number of parameters (design 0023)."""
+
+    def __new__(cls, where, events=(), n_params=0):
+        t = super().__new__(cls, where)
+        t.events, t.n_params = list(events), n_params
+        return t
+
+
+RESTATED = ("allow",)
 
 
 class Signal:
     """A compiled signal. Use ``.backtest(...)`` on history and ``.live()`` per tick."""
 
-    def __init__(self, fn, name=None, *, annotation_locals=None):
+    def __init__(self, fn, name=None, *, annotation_locals=None, restated=None):
         self.fn = fn
         self.name = name or fn.__name__
         self.__doc__ = fn.__doc__
         self.__wrapped__ = fn
+        if restated not in (None, *RESTATED):
+            raise ValueError(f"restated={restated!r}: the only value is \"allow\" (design 0023, D6)")
+        self._restated_allowed = restated == "allow"
+        self.event_inputs = []  # design 0023: [(name, EventDecl)], in declaration order
         self.inputs, self.output_type, self.ir = self._compile(annotation_locals)
         # several outputs: `output_type` is a dict of name -> unit, in return order
         self.output_names = list(self.output_type) if isinstance(self.output_type, dict) else None
@@ -631,9 +744,13 @@ class Signal:
             anns = dict(getattr(fn, "__annotations__", {}))
         params = list(inspect.signature(fn).parameters.values())
         inputs = []
-        for p in params:
+        event_params = []
+        for pos, p in enumerate(params):
             ty = _resolve_annotation(anns.get(p.name))
             loc = _ast_loc(arg_nodes[p.name], start, indent, filename) if p.name in arg_nodes else None
+            if events.is_decl(anns.get(p.name)):  # an event input (design 0023): a table, not a column
+                event_params.append((pos, p.name, anns[p.name], loc))
+                continue
             if ty is None:
                 got = anns.get(p.name)
                 what = "has no unit annotation" if got is None else f"has an unknown annotation `{getattr(got, '__name__', got)}`"
@@ -647,12 +764,13 @@ class Signal:
         for ty in (ret.values() if isinstance(ret, dict) else [ret]):
             if isinstance(ty, Type) and (err := _tick_size_error(ty, ret_loc, f"returns `{ty.name}`")) is not None:
                 diags.append(err)
-        return inputs, ret, diags, (fnode, start, indent, filename)
+        return inputs, ret, diags, _Where((fnode, start, indent, filename), event_params, len(params))
 
     def _trace(self, args: list[Expr], ret_ty, where):
         diags: list[Diagnostic] = []
         _TRACES.append(diags)
-        _TIME_INPUTS.append([a for a in args if a.ty.is_time])  # what a time window without `t=` reads
+        # what a time window without `t=` reads (an event input's handle is not a series)
+        _TIME_INPUTS.append([a for a in args if isinstance(a, Expr) and a.ty.is_time])
         _TA_USES.append(set())  # the `weir.ta` functions it calls, for `explain()`
         try:
             out = self._run_fn(args)
@@ -734,18 +852,86 @@ class Signal:
         inputs, ret_ty, diags, where = self._signature(annotation_locals)
         if diags:
             raise WeirError(diags)
-        args = [Expr("input", (), (float(i),), ty, None) for i, (_, ty) in enumerate(inputs)]
+        columns = [Expr("input", (), (float(i),), ty, None) for i, (_, ty) in enumerate(inputs)]
+        decls = self._event_decls(where, inputs)
+        args = columns
+        if decls:  # the function's arguments in its own order: event inputs' handles at their positions
+            from .events import EventInput
+            at = {pos: EventInput(d, k) for k, ((pos, _, _, _), d) in enumerate(zip(where.events, decls))}
+            it = iter(columns)
+            args = [at[pos] if pos in at else next(it) for pos in range(where.n_params)] + list(it)
         out, trace_diags = self._trace(args, ret_ty, where)
         if trace_diags:
             raise WeirError(trace_diags)
+        outs = list(out.values()) if isinstance(out, dict) else [out]
+        self._check_restated(outs, out, where)
         if isinstance(out, dict):  # several outputs share one program (CSE across outputs)
-            ir = lower([_as_float(v) for v in out.values()], len(inputs))
+            ir = lower([_as_float(v) for v in out.values()], len(inputs), decls)
             ty = {name: v.ty for name, v in out.items()}
         else:
-            ir, ty = lower(_as_float(out), len(inputs)), out.ty
+            ir, ty = lower(_as_float(out), len(inputs), decls), out.ty
         ir.inputs = inputs + [(f"{f}({inputs[src][0]}, {tz})", Ratio) for f, tz, src in ir.derived]
         ir.ta = self._ta_uses
+        ir._restated = any(v.restated for v in outs)
+        if decls:
+            self._check_event_bars(decls, ir)
         return inputs, ty, ir
+
+    def _event_decls(self, where, inputs) -> list:
+        """The event inputs' declarations, checked (design 0023: W0222, W0223, W0207)."""
+        from . import events
+        found = getattr(where, "events", [])
+        if not found:
+            return []
+        diags: list[Diagnostic] = []
+        _TRACES.append(diags)
+        try:
+            visible = [(n, ty) for n, ty in inputs if not n.startswith("_")]  # not a strategy's hidden inputs
+            decls = [events.resolve(name, decl, visible, loc) for _, name, decl, loc in found]
+        finally:
+            _TRACES.pop()
+        if diags:
+            raise WeirError(diags)
+        for d in decls:  # `t=` named among the visible inputs, which come first
+            d.t_input = [n for n, _ in inputs].index(visible[d.t_input][0])
+        self.event_inputs = [(d.name, d) for d in decls]
+        return decls
+
+    def _check_restated(self, outs, out, where) -> None:
+        """W0220: a `Restated` value reaching an output or `Orders` (design 0023, D6)."""
+        if self._restated_allowed:
+            return
+        bad = [v for v in outs if isinstance(v, Expr) and v.restated]
+        if bad:
+            raise WeirError([Diagnostic(
+                "W0220", f"lookahead along the revision axis: `{self.name}` returns a value computed from a "
+                         "`vintage=\"restated\"` event table", bad[0].loc, "Restated",
+                ["a restated table holds final values stamped with the first print's time: numbers that didn't "
+                 "exist yet when the backtest trades on them, and that live never sees",
+                 "use a point-in-time table (`vintage=\"pit\"`), or, for research only, opt in with "
+                 f"`{self._decorator}(..., restated=\"allow\")`: the results are marked and `save()` refuses it "
+                 "(W0221)"])])
+
+    _decorator = "@signal"
+
+    def _check_event_bars(self, decls, ir) -> None:
+        """W0222: the event inputs and the timeframes must give one `bar` (design 0023, §3.1)."""
+        from . import events
+        diags: list[Diagnostic] = []
+        _TRACES.append(diags)
+        try:
+            tfs = sorted({n.params[4] for n in ir.nodes if n.op == "tf"})
+            events.check_bars(decls, [(b, ir.tf_loc) for b in tfs], None)
+        finally:
+            _TRACES.pop()
+        if diags:
+            raise WeirError(diags)
+
+    @property
+    def restated(self) -> bool:
+        """Whether results are computed from a restated event table (``@signal(restated="allow")``): not point
+        in time (design 0023, D6)."""
+        return self.ir.restated
 
     # --- composition: calling a signal inside another signal inlines it ------
     def __call__(self, *args):
@@ -758,6 +944,12 @@ class Signal:
         def failed():
             return _poison(loc) if self.output_names is None else {name: _poison(loc) for name in self.output_names}
 
+        if self.event_inputs:
+            report(Diagnostic("W0404", f"`{self.name}` has an event input, and can't be called inside another "
+                                       "signal yet", loc, "event input",
+                              ["design 0023's phase 1 runs event inputs in a signal's own signature only: copy its "
+                               "body into this signal, with the event input in its signature"]))
+            return failed()
         if len(args) != len(self.inputs):
             report(Diagnostic("W0404", f"`{self.name}` takes {len(self.inputs)} inputs, got {len(args)}", loc,
                               "wrong number of arguments", []))
@@ -882,7 +1074,7 @@ class Signal:
         value). Each instrument runs on its own rows with its own state, and
         the result is indexed by (timestamp, instrument)."""
         self._reject_universe(cols)
-        kind = panel.kind(data, cols)
+        kind = panel.kind(data, self._bar_cols(cols))
         if kind is not None:
             return self._backtest_panel(kind, data, cols, engine)
         eng = _engine(engine, self.ir)
@@ -890,23 +1082,46 @@ class Signal:
         layout = self._prepare_single(data, cols)
         return self._shape(self._run(layout, eng), layout.index)
 
+    # --- event inputs (design 0023): tables passed by name, never columns ---------------------------------------
+    def _bar_cols(self, cols) -> dict:
+        """``cols`` without the event inputs' tables (which are frames, not a wide panel's inputs)."""
+        if not self.event_inputs or not cols:
+            return cols
+        return {k: v for k, v in cols.items() if k not in dict(self.event_inputs)}
+
+    def _split_events(self, cols, single: bool):
+        """(``cols`` without the event tables, each event input's table validated and sorted)."""
+        if not self.event_inputs:
+            return cols, None
+        cols = dict(cols)
+        tables = []
+        for name, decl in self.event_inputs:
+            if name not in cols:
+                raise KeyError(f"`{self.name}` has an event input `{name}`: pass its table, "
+                               f"`{self.name}.backtest(data, {name}=table)`, with a `known_at` column and its "
+                               f"fields {[n for n, _ in decl.fields]}")
+            tables.append(events.prepare(decl, cols.pop(name), single=single))
+        return cols, tables
+
     # --- backtest = prepare + run (design 0017, §5.3): a sweep prepares once and runs many programs --------
     def _prepare(self, data=None, cols=None) -> "Layout":
         """``backtest``'s first step: the data laid out for the engine, for this
         program's inputs. A sweep shares one layout between every setting whose
         program reads the same inputs (the same names, units and ticks)."""
         cols = {} if cols is None else cols
-        kind = panel.kind(data, cols)
+        kind = panel.kind(data, self._bar_cols(cols))
         if kind is not None:
             return self._prepare_panel(kind, data, cols)
         return self._prepare_single(data, cols)
 
     def _prepare_single(self, data, cols) -> "Layout":
+        cols, tables = self._split_events(cols, single=True)
         arrays, index = self._columns(data, cols)
-        return Layout(None, arrays, index)
+        return Layout(None, arrays, index, events=None if tables is None else [("global", tb) for tb in tables])
 
     def _prepare_panel(self, kind, data, cols, warn_level: int = 4) -> "Layout":
         """A panel's layout; ``warn_level`` is the stack level W0901 / W0902 are reported at."""
+        cols, tables = self._split_events(cols, single=False)
         long = panel.from_long(data, cols) if kind == panel.LONG else panel.from_wide(data, cols)
         g = panel.grid(long)
         self._panel_warnings(g, warn_level)
@@ -934,7 +1149,32 @@ class Signal:
         arrays += self._derived_columns(arrays)
         # the long layout (LUC-57): the present cells only, timestamp-major, never a timestamps x instruments grid
         columns, t, lane, cells = panel.to_engine(g, arrays)
-        return Layout(kind, columns, None, long, g, engine=(t, lane, cells))
+        layout = Layout(kind, columns, None, long, g, engine=(t, lane, cells))
+        if tables is not None:
+            layout.events = [self._lane_events(decl, tb, g, warn_level)
+                             for (_, decl), tb in zip(self.event_inputs, tables)]
+        return layout
+
+    @staticmethod
+    def _lane_events(decl, table, g, warn_level):
+        """A panel's event table: ("global", table), or ("lanes", one table per lane) by its `instrument`
+        column; events for an instrument with no rows warn W0918 (design 0023, D7)."""
+        if decl.scope == "global":
+            return ("global", table)
+        if table.instruments is None:
+            raise KeyError(f"event input `{decl.name}` is per instrument on a panel: its table needs an "
+                           "`instrument` column (or declare it `scope=\"global\"`)")
+        lane_of = {lab: j for j, lab in enumerate(g.lanes)}
+        lanes = np.array([lane_of.get(v, -1) for v in table.instruments], dtype=np.int64)
+        orphans = sorted({str(v) for v, j in zip(table.instruments, lanes) if j < 0})
+        if orphans:
+            import warnings
+            from .diagnostics import WeirWarning
+            warnings.warn(f"W0918: event input `{decl.name}` has {int(np.sum(lanes < 0))} event(s) for "
+                          f"instrument(s) with no rows in the panel ({', '.join(orphans[:5])}"
+                          f"{', ...' if len(orphans) > 5 else ''}): they are never visible. Check the instrument "
+                          "labels", WeirWarning, stacklevel=warn_level + 1)
+        return ("lanes", [table.subset(np.flatnonzero(lanes == j)) for j in range(len(g.lanes))])
 
     def _run(self, layout: "Layout", eng, outputs=None) -> np.ndarray:
         """``backtest``'s second step: the engine's raw outputs, (k, T) for one
@@ -944,15 +1184,16 @@ class Signal:
         a panel's are the only ones the engine stores (the long entry point's
         output selection), one instrument's are taken from the full run."""
         program = self._program(eng)
+        ev = {} if layout.events is None else {"events": layout.events}  # design 0023: the Python engine only
         if layout.kind is None:
-            out = program.batch(layout.arrays)
+            out = program.batch(layout.arrays, **ev)
             return out if outputs is None else out[np.asarray(outputs, dtype=np.intp)]
         t, lane, cells = layout.engine
         T, N = layout.g.shape
         if outputs is None:  # exactly the call a backtest makes
-            out = program.batch_panel_long(layout.arrays, t, lane, N, T, cells)  # (k, R), timestamp-major
+            out = program.batch_panel_long(layout.arrays, t, lane, N, T, cells, **ev)  # (k, R), timestamp-major
         else:
-            out = program.batch_panel_long(layout.arrays, t, lane, N, T, cells, outputs=outputs)
+            out = program.batch_panel_long(layout.arrays, t, lane, N, T, cells, outputs=outputs, **ev)
         return panel.from_engine(out, cells)  # (k, R): in the long rows' order
 
     def _backtest_panel(self, kind, data, cols, engine):
@@ -1013,10 +1254,16 @@ class Signal:
         if self.output_names is None:
             if index is not None:
                 import pandas as pd
-                return pd.Series(out[0], index=index, name=self.name)
+                return self._mark(pd.Series(out[0], index=index, name=self.name))
             return out[0]
         import pandas as pd
-        return pd.DataFrame(dict(zip(self.output_names, out)), index=index)
+        return self._mark(pd.DataFrame(dict(zip(self.output_names, out)), index=index))
+
+    def _mark(self, res):
+        """A pandas result of a restated signal carries ``attrs["restated"]`` (design 0023, D6)."""
+        if self.ir.restated:
+            res.attrs["restated"] = True
+        return res
 
     def live(self, *, universe=None, engine: str | None = None):
         """A streaming instance: call ``.update(...)`` once per tick, O(1) work per call.
@@ -1026,11 +1273,17 @@ class Signal:
         ``add`` lists an instrument, ``log`` records what each cross-section
         contained, and ``assembler(...)`` takes per-instrument ticks. See
         :class:`weir.live.LivePanel`."""
+        self._refuse_live()
         program = self._program(_engine(engine, self.ir))
         if universe is not None:
             from .live import LivePanel
             return LivePanel(self, program.panel_stream(), universe)
         return LiveSignal(self, program.stream())
+
+    def _refuse_live(self) -> None:
+        if self.event_inputs:  # design 0023, phase 1: backtests only
+            raise RuntimeError(f"`{self.name}` has an event input, which runs in backtests only until phase 2 of "
+                               "design 0023 (`live.event(...)`, the queue, late events and the event log)")
 
     # --- saving: a file for Rust's `Program::load` (design 0006) ------------
     def saved_ir(self) -> str:
@@ -1095,6 +1348,17 @@ class Signal:
             f.write(text)
 
     def _check_saveable(self) -> None:
+        if self.ir.restated:  # design 0023, D6: live never sees restated values
+            raise WeirError([Diagnostic(
+                "W0221", f"`{self.name}` can't be saved: its results come from a `vintage=\"restated\"` event "
+                         "table (`restated=\"allow\"`)", None, "not point in time",
+                ["restated values are final figures stamped with the first print's time; live never sees them, so "
+                 "a saved program would trade on numbers that don't exist yet",
+                 "save the signal built on a point-in-time table (`vintage=\"pit\"`)"])])
+        if self.ir.events:
+            raise WeirError([Diagnostic(
+                "W0501", f"`{self.name}` can't be saved yet: it has an event input (design 0023)", None,
+                "Python engine only", [EVENTS_NOT_YET, "run it from Python: `backtest` works as usual"])])
         if any(n.op == "broker" and engine_py.broker_capacity(n.params) and float(n.params[20]) == 1.0
                for n in self.ir.walk()):
             # design 0021, D1: a saved file runs live from Rust and C, where nothing could refuse it
@@ -1125,10 +1389,19 @@ class Signal:
 
     def explain(self) -> str:
         """Human-readable IR with units and the live state footprint."""
-        ins = ", ".join(f"{n}: {t.name}" for n, t in self.inputs)
+        ins = ", ".join([f"{n}: {t.name}" for n, t in self.inputs] + [f"{n}: Events" for n, _ in self.event_inputs])
         out = [f"signal {self.name}({ins}) -> {self._ret_name()}"]
         names = [n for n, _ in self.ir.inputs]
-        self._explain_nodes(self.ir.nodes, out, "  ", lambda j: names[j])
+        for spec in self.ir.events:  # design 0023: each event input's program, run once per event
+            d = spec.decl
+            out.append(f"  events {d.name} ({d.describe()}): once per event")
+            ev_names = [n for n, _ in d.fields] + [f"{d.name}.known_at", f"{d.name}.period"]
+            self._explain_nodes(spec.nodes, out, "  | ", lambda j, ev_names=ev_names: ev_names[j])
+        if self.ir.restated:
+            out.append("  # restated: computed from a vintage=\"restated\" table, not point in time "
+                       "(restated=\"allow\"); save() refuses it (W0221)")
+        self._explain_nodes(self.ir.nodes, out, "  ", lambda j: names[j],
+                            [d.name for _, d in self.event_inputs])
         if self.output_names is None:
             out.append(f"  return %{self.ir.output}")
         else:
@@ -1150,13 +1423,31 @@ class Signal:
         return "\n".join(out)
 
     @staticmethod
-    def _explain_nodes(nodes, out: list, indent: str, input_name) -> None:
+    def _explain_nodes(nodes, out: list, indent: str, input_name, event_names=()) -> None:
         def num(p):
             return str(p) if isinstance(p, int) else (str(int(p)) if p.is_integer() else repr(p))
 
         for i, n in enumerate(nodes):
             if n.op == "input":
                 rhs = f"input {input_name(int(n.params[0]))}"
+            elif n.op == "ev":  # design 0023: a bar-clock read of an event input
+                from .events import AT_OPEN, KIND_NAMES
+                k, kind, node, w, mode = n.params
+                head = f"ev[{event_names[int(k)] if int(k) < len(event_names) else int(k)}"
+                head += ".at_open]" if int(mode) == AT_OPEN else "]"
+                name = KIND_NAMES[int(kind)]
+                if name == "held":
+                    rhs = f"{head}(e%{int(node)})"
+                elif name == "new_sum":
+                    rhs = f"{head}.new_sum(e%{int(node)})"
+                elif name == "count":
+                    rhs = f"{head}.count({'' if w == 0.0 else num(w) + 'us'})"
+                else:
+                    rhs = f"{head}.{name}"
+            elif n.op == "evper":
+                which = "latest" if n.params[1] else "first"
+                rhs = (f"{which}(%{n.args[0]})" if n.params[0] == 0.0
+                       else f"period_ago(%{n.args[0]}, {num(n.params[0])}, {which})")
             elif n.op == "const":
                 rhs = f"const {n.params[0]!r}"
             elif n.op == "scan":

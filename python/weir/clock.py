@@ -66,6 +66,23 @@ def scalar_us(v, name="t") -> float:
     return float(to_us(np.array([v], dtype=np.float64), name)[0])
 
 
+def dates_to_us(dates, tz: str, at: str = "end") -> np.ndarray:
+    """Dates (``datetime64[D]``) as instants, float µs: with ``at="end"``, the end of each local day in ``tz``,
+    i.e. the next local midnight (design 0023, D2). A midnight that doesn't exist (a DST change at midnight) is
+    the first instant after the gap. The single implementation behind both schedules."""
+    from . import calendars as cals
+
+    if at != "end":
+        raise ValueError(f"at={at!r}: only \"end\" is defined")
+    days = np.asarray(dates).astype("datetime64[D]")
+    z = cals.zone(tz)
+    uniq, inv = np.unique(days, return_inverse=True)
+    one = _dt.timedelta(days=1)
+    ends = np.array([float(cals.instant(d.astype(_dt.date) + one, _dt.timedelta(0), z)) for d in uniq],
+                    dtype=np.float64)
+    return ends[inv.reshape(-1)] if len(days) else np.zeros(0)
+
+
 def time_error(name: str, row: int | None, last: float, got: float) -> ValueError:
     """A timestamp that went backwards: ``got`` came after ``last``. ``row`` is the
     row of history, where row 0 is compared with the previous tick, or None for
