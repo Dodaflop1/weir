@@ -34,13 +34,20 @@ with ``log`` / ``exp`` / ``pow`` record only their texts.
 Phase 2 (LUC-110, design 0022's Rust broker and IR 16) extended the fixture
 with ``margin_*``: strategies with margin and / or financing as phase 1 ran
 them on the Python engine (``phase1`` in their entry), single (a quarter on a
-tick grid) and with sleeves, some with capacity too. They were recorded on main
-before LUC-110 (``f21fb90``) the same way (the earlier entries came out
-unchanged). Phase 1 refused their texts, so their ``saved`` and ``text`` are
-null; their fingerprint (of the saved lines under phase 1's placeholder
-header, which the fingerprint skips), outputs, trades and live snapshot are
-phase 1's. Phase 2 must reproduce them on both engines, and a phase-1
-snapshot must restore (``test_margin_rust.Compatibility``).
+tick grid) and with sleeves, some with capacity too. Only those 18 entries
+were recorded, on main before LUC-110 (``f21fb90``) the same way, and added to
+the file; the earlier entries were left as they were. (Regenerating the whole
+fixture on main would not reproduce those earlier entries literally: since
+design 0021's phase 2 (#138), the 10 capacity entries recorded before it
+have a saved text and ``to_text()`` where they had null, and there are 11 new
+keys, Rust's digests of those programs. ``test_margin.Compatibility`` skips a
+null value and a key the fixture doesn't have, so the earlier entries' outputs,
+fingerprints, trades and snapshots are still checked.) Phase 1 refused the
+margin entries' texts, so their ``saved`` and ``text`` are null; their
+fingerprint (of the saved lines under phase 1's placeholder header, which the
+fingerprint skips), outputs, trades and live snapshot are phase 1's. Phase 2
+must reproduce them on both engines (``test_margin.Compatibility``), and a
+phase-1 snapshot must restore (``test_margin_rust.Snapshots``).
 """
 
 import json
