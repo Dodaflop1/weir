@@ -7,11 +7,13 @@ All of it is post-processing of ``res.equity``, on ``stats()``'s period grid.
 
 **Alignment (§3.1).** The strategy is sampled *as of* each benchmark print: its
 last value at or before the print, never a later one. Both series are then
-resampled to ``freq`` with ``.last()``, and the periods where both have a value
-are compared. A period with no benchmark print is merged into the next one
-(W0941); a stretch of the strategy the benchmark doesn't cover is dropped
-(W0940). Timestamps are taken as given: a series stamped at the bar's open
-and one stamped at its close are a bar apart, and Weir can't tell.
+resampled to ``freq`` with ``.last()``, and the periods where both have a print
+of their own are compared. A period only one side has is merged into the next
+common one (W0941 when the benchmark lacks it, W0942 when the strategy does);
+a stretch of the strategy the benchmark doesn't cover is dropped (W0940).
+Timestamps are taken as given: a series stamped at the bar's open and one
+stamped at its close are a bar apart, and Weir can't tell (W0943 flags the
+commonest case, daily closes stamped at midnight).
 
 **Ruin.** A ruined strategy counts up to its ruin, with -100% there, as in
 ``stats()``. A benchmark at or below zero is refused.
@@ -26,14 +28,19 @@ import warnings
 
 import numpy as np
 
-Z = 1.96   # the two-sided 95% quantile stats() uses for every interval
+Z = 1.96          # the two-sided 95% quantile stats() uses for every interval
+FLAT = 1e-9       # a spread below this fraction of the returns' size is rounding, not a spread
+MEASURES = ("beta", "beta_lo", "beta_hi", "alpha_pct", "alpha_pct_lo", "alpha_pct_hi", "correlation",
+            "active_return_pct", "tracking_error_pct", "information_ratio", "information_ratio_lo",
+            "information_ratio_hi", "up_capture_pct", "down_capture_pct")
 
 
 class Returns:
     """A benchmark given as per-period returns (0.01 for 1%), compounded into
     a value from 1. Leading NaNs (``pct_change``'s first row) are the start,
-    at 1; a NaN later, or a return at or below -1, is refused. ``name``
-    defaults to the series' name."""
+    at 1; a NaN later, or a return at or below -1, is refused. Without a
+    leading NaN, the first return has no earlier value to start from and is
+    not compared (W0944). ``name`` defaults to the series' name."""
 
     def __init__(self, series, name=None):
         import pandas as pd
@@ -52,6 +59,9 @@ class Returns:
             k = start + low[0]
             raise ValueError(f"Returns: the return at {r.index[k]} is {v[k]:g}, at or below -1 (a loss of 100% "
                              "or more): the benchmark's value would reach zero")
+        if start == 0 and len(v):
+            _warn(f"W0944: the first return ({v[0]:g} at {r.index[0]}) has no earlier value to start from, so it "
+                  "is not compared; start the series with NaN, as pct_change does, to mark where it begins")
         self.returns = r
         self.name = series.name if name is None else name
 
@@ -65,16 +75,17 @@ class Returns:
 
 class Tables:
     """``by_year`` and ``by_month`` for ``Result``, ``PanelResult`` and ``PortfolioResult``, which give
-    ``equity``, ``trades`` (with ``exit_time``), ``capital`` and ``stats()``. Being one also makes a result a
-    valid benchmark (D1)."""
+    ``equity``, ``trades`` (with ``exit_time``) and ``capital``. Being one also makes a result a valid
+    benchmark (D1)."""
 
     def by_year(self, benchmark=None, periods=252, freq="B"):
-        """One row per calendar year (in the equity's time zone), on ``stats()``'s grid: ``return_pct`` (the
-        year's last equity over the previous year's, over ``capital`` for the first year), ``sharpe`` with its
-        interval, ``max_drawdown_pct`` within the year (from its opening value), ``trades`` closed in the
-        year, ``periods``, and ``partial`` (the sample starts or ends inside the year). With ``benchmark=``,
-        ``compared_pct`` and ``benchmark_pct``, both over the periods the two share, and ``excess_pct``, their
-        difference. A ruined account's rows stop at the ruin's year, which shows -100%. Design 0025, D8."""
+        """One row per calendar year (in the equity's time zone), cut at the bars' own timestamps:
+        ``return_pct`` (the year's last equity over the previous year's, over ``capital`` for the first year),
+        ``sharpe`` with its interval and ``max_drawdown_pct`` (from the year's opening value), both on
+        ``stats()``'s grid within the year, ``trades`` closed in the year, ``periods``, and ``partial`` (the
+        sample starts or ends inside the year). With ``benchmark=``, ``compared_pct`` and ``benchmark_pct``,
+        both over the periods the two share, and ``excess_pct``, their difference. A ruined account's rows
+        stop at the ruin's year, which shows -100%. Design 0025, D8."""
         return _calendar(self, False, benchmark, periods, freq)
 
     def by_month(self, benchmark=None, periods=252, freq="B"):
@@ -108,8 +119,16 @@ def _benchmark(b):
     return v, name
 
 
+def _ruined(equity):
+    """LUC-69's ruin, as ``stats()`` finds it: the label of the first bar at or below zero, or None."""
+    import pandas as pd
+    eq = pd.Series(equity).astype(float)
+    low = np.flatnonzero(eq.to_numpy() <= 0.0)
+    return eq.index[low[0]] if len(low) else None
+
+
 def _counted(equity, ruined):
-    """The equity that counts (LUC-69): all of it, or up to ``stats()``'s ``ruined`` bar, which counts as 0."""
+    """The equity that counts (LUC-69): all of it, or up to the ``ruined`` bar, which counts as 0."""
     import pandas as pd
     eq = pd.Series(equity).astype(float)
     if ruined is None:
@@ -154,55 +173,91 @@ def _asof(s, at, what):
     return s.reindex(at).to_numpy()
 
 
-def _when(t) -> str:
+def _candidates(equity, e, b, freq):
+    """Every benchmark period, as a DataFrame with ``e`` (the strategy as of the period's last print), ``b``,
+    ``at`` (that print's instant) and ``own`` (the strategy has a bar of its own in the period, at or before the
+    print), and the strategy's own periods (those with a bar)."""
     import pandas as pd
-    if isinstance(t, pd.Timestamp) and t == t.normalize():
-        return t.strftime("%Y-%m-%d")
-    return str(t)
+    at = pd.Series(b.index, index=b.index)
+    if not isinstance(e.index, pd.DatetimeIndex):
+        # labels match against all of the equity's; a ruin's 0 carries to the labels after it
+        full = e.reindex(equity.index)
+        values = _asof(full.ffill(), b.index, "the benchmark")
+        own = full.reindex(b.index).notna().to_numpy()
+        return pd.DataFrame({"e": values, "b": b.to_numpy(), "at": at, "own": own}, index=b.index), e.dropna()
+    pos = e.index.searchsorted(b.index, side="right") - 1
+    values = np.where(pos >= 0, e.to_numpy()[np.maximum(pos, 0)], np.nan)
+    if not freq:   # each print is a period: the strategy has its own bar since the previous print
+        own = (pos >= 0) & (pos > np.r_[-1, pos[:-1]])
+        return pd.DataFrame({"e": values, "b": b.to_numpy(), "at": at, "own": own}, index=b.index), e
+    pair = pd.DataFrame({"e": values, "b": b.to_numpy(), "at": at}, index=b.index).resample(freq).last()
+    first_bar = pd.Series(e.index, index=e.index).resample(freq).first().reindex(pair.index)
+    pair["own"] = (first_bar.notna() & (first_bar <= pair["at"])).to_numpy()
+    return pair, e.resample(freq).last().dropna()
 
 
 def _align(equity, ruined, b, freq):
     """§3.1: the strategy and the benchmark on their common periods P, as a DataFrame indexed by P's labels with
-    ``e``, ``b`` and ``at`` (the instant of the benchmark's print that closes each period). Warns W0940 and
-    W0941."""
+    ``e``, ``b`` and ``at`` (the instant of the benchmark's print that closes each period). Warns W0940 to
+    W0943."""
     import pandas as pd
-    e = _counted(equity, ruined).dropna()
+    e = _counted(equity, ruined)
     dated = isinstance(e.index, pd.DatetimeIndex)
     if dated != isinstance(b.index, pd.DatetimeIndex):
         raise TypeError("the strategy's equity and the benchmark must both have a DatetimeIndex, or neither")
     if dated:
         b = _zoned(b, e.index.tz, "the benchmark")
-    grid = _grid(e, freq)
-    at = pd.Series(b.index, index=b.index)
-    # labels match against all of the equity's, though those after a ruin or with no value have nothing to pair
-    source = e if dated else e.reindex(equity.index)
-    pair = pd.DataFrame({"e": _asof(source, b.index, "the benchmark"), "b": b.to_numpy(), "at": at}, index=b.index)
-    if dated and freq:
-        pair = pair.resample(freq).last()
+        e = e.dropna()
+    pair, real = _candidates(equity, e, b, freq)
     pair = pair[pair["e"].notna() & pair["b"].notna()]
     # P ends at the strategy's last period: a later print would compare the benchmark with a strategy that no
     # longer moves. A ruin counts at the first print at or after it, which may fall in the period after.
     zero = np.flatnonzero(pair["e"].to_numpy() <= 0.0)
     if len(zero):
-        pair = pair.iloc[:zero[0] + 1]
-    elif len(grid):
-        pair = pair[pair.index <= grid.index[-1]]
+        pair = pair.iloc[:zero[0] + 1].copy()
+        pair.iloc[-1, pair.columns.get_loc("own")] = True
+    elif len(real):
+        pair = pair[pair.index <= real.index[-1]]
+    lacking = int((~pair["own"]).sum())
+    pair = pair[pair["own"]].drop(columns="own")
     if not len(pair):
         raise ValueError(f"the strategy and the benchmark have no period in common (the strategy runs "
-                         f"{_span(grid)}, the benchmark {_span(b)})")
-    # the strategy's periods before the one P starts from (the strategy's value at P's first print), and after P
-    first = grid.index[max(grid.index.searchsorted(pair.index[0], side="right") - 1, 0)]
-    before, after = grid[grid.index < first], grid[grid.index > pair.index[-1]]
+                         f"{_span(real)}, the benchmark {_span(b)})")
+    _report(real, pair, b, lacking, dated and not freq)
+    if dated and (b.index == b.index.normalize()).all() and (e.index != e.index.normalize()).any():
+        _warn("W0943: every benchmark print is stamped at midnight, and the strategy has bars later in the day: "
+              "daily closes stamped with their date are compared with the strategy's value at the start of that "
+              "day. Stamp the benchmark at the time it was taken (its close)")
+    return pair
+
+
+def _report(real, pair, b, lacking, by_print):
+    """W0940 (the strategy's periods outside the benchmark's), W0941 (the strategy's periods with no benchmark
+    print) and W0942 (benchmark periods with no bar of the strategy's own)."""
+    # the strategy's periods before the one P starts from (its value at P's first print), and after P
+    first = real.index[max(real.index.searchsorted(pair.index[0], side="right") - 1, 0)]
+    before, after = real[real.index < first], real[real.index > pair.index[-1]]
     if len(before) or len(after):
         cut = [f"{_span(s)} ({len(s):,} period{'s' * (len(s) != 1)})" for s in (before, after) if len(s)]
         _warn(f"W0940: the benchmark covers {_span(b)}; the strategy's {' and '.join(cut)} "
               f"{'is' if len(cut) == 1 else 'are'} not compared")
-    inside = len(grid) - len(before) - len(after)
-    if inside > len(pair):
-        _warn(f"W0941: the benchmark has no print in {inside - len(pair):,} of {inside:,} periods (another "
-              f"calendar?); each was merged into the next print, so the relative statistics use {len(pair):,} "
-              "periods")
-    return pair
+    inside = len(real) - len(before) - len(after)
+    common = len(pair) if by_print else int(real.index.isin(pair.index).sum())
+    if inside > common:
+        _warn(f"W0941: the benchmark has no print in {inside - common:,} of the strategy's {inside:,} periods "
+              f"(another calendar?); each was merged into the next print, so the relative statistics use "
+              f"{len(pair):,} periods")
+    if lacking:
+        _warn(f"W0942: the strategy has no bar of its own in {lacking:,} of the benchmark's {lacking + len(pair):,} "
+              f"periods (another calendar, or gaps in its data?); each was merged into the next period where both "
+              f"have one, so the relative statistics use {len(pair):,} periods")
+
+
+def _when(t) -> str:
+    import pandas as pd
+    if isinstance(t, pd.Timestamp) and t == t.normalize():
+        return t.strftime("%Y-%m-%d")
+    return str(t)
 
 
 def _span(s) -> str:
@@ -223,6 +278,9 @@ def extend(base: dict, equity, benchmark, periods, freq, rf) -> dict:
     """``base`` (a ``stats()`` dict) followed by the relative keys of §3.2; ``base`` itself without a
     benchmark."""
     import pandas as pd
+    if not (isinstance(rf, pd.Series) or (isinstance(rf, (int, float, np.number)) and not isinstance(rf, bool))):
+        raise TypeError(f"rf= takes an annual rate (0.04 for 4%) or a pandas Series of annual rates, not "
+                        f"{type(rf).__name__}")
     if benchmark is None:
         if isinstance(rf, pd.Series) or rf != 0:
             raise ValueError("rf= only changes alpha, which needs benchmark=")
@@ -243,55 +301,50 @@ def extend(base: dict, equity, benchmark, periods, freq, rf) -> dict:
 
 def _per_period(rf, pair, periods):
     """D7: the risk-free rate of each return, per period: an annual rate over ``periods``, or a series of annual
-    rates taken as of the benchmark print that closes each period."""
+    rates taken as of the print that opens each period (the rate known when the period starts)."""
     import pandas as pd
     if not isinstance(rf, pd.Series):
         return np.full(len(pair) - 1, float(rf) / periods)
     at = pd.DatetimeIndex(pair["at"]) if isinstance(pair.index, pd.DatetimeIndex) else pair.index
-    rates = _asof(rf.astype(float).dropna(), at, "rf")[1:]
+    rates = _asof(rf.astype(float).dropna(), at, "rf")[:-1]
     if np.isnan(rates).any():
-        raise ValueError(f"rf has no rate at or before {at[1 + np.flatnonzero(np.isnan(rates))[0]]}")
+        raise ValueError(f"rf has no rate at or before {at[np.flatnonzero(np.isnan(rates))[0]]}")
     return rates / periods
 
 
 def measures(rp, rb, f, periods) -> dict:
     """§3.2 on per-period returns ``rp`` (the strategy) and ``rb`` (the benchmark), with per-period risk-free
     rates ``f``: beta and alpha (OLS on excess returns) with their intervals, correlation, the active return,
-    the tracking error, the information ratio with Lo's interval, and capture."""
+    the tracking error, the information ratio with Lo's interval, and capture. All NaN below 3 returns. A
+    spread smaller than ``FLAT`` times the returns' size counts as none (NaN ratios, a tracking error of 0)."""
     n = len(rp)
+    if n < 3:
+        return dict.fromkeys(MEASURES, math.nan)
     nan = math.nan
-    if n == 0:
-        return dict.fromkeys(("beta", "beta_lo", "beta_hi", "alpha_pct", "alpha_pct_lo", "alpha_pct_hi",
-                             "correlation", "active_return_pct", "tracking_error_pct", "information_ratio",
-                             "information_ratio_lo", "information_ratio_hi", "up_capture_pct",
-                             "down_capture_pct"), nan)
+    floor = (FLAT * math.sqrt((rp @ rp + rb @ rb) / (2 * n))) ** 2 * n   # a sum of squares below this is rounding
     x, y = rb - f, rp - f
     mx, my = x.sum() / n, y.sum() / n
     dx, dy = x - mx, y - my
-    sxx, sxy, syy = dx @ dx, dx @ dy, dy @ dy
-    beta = sxy / sxx if sxx > 0 else nan
+    sxx, sxy, syy = (v if v > floor else 0.0 for v in (dx @ dx, dx @ dy, dy @ dy))
+    beta = sxy / sxx if sxx else nan
     alpha = my - beta * mx
     se_b = se_a = nan
-    if n >= 3 and sxx > 0:
+    if sxx:
         resid = y - alpha - beta * x
         s = math.sqrt(resid @ resid / (n - 2))
         se_b, se_a = s / math.sqrt(sxx), s * math.sqrt(1.0 / n + mx * mx / sxx)
     a = rp - rb
     ma = a.sum() / n
-    sa = math.sqrt(((a - ma) @ (a - ma)) / (n - 1)) if n > 1 else nan
-    ir = ma / sa if sa > 0 else nan
-    se_ir = math.sqrt((1 + 0.5 * ir * ir) / n) if n >= 3 else nan
+    ssa = (a - ma) @ (a - ma)
+    sa = math.sqrt(ssa / (n - 1)) if ssa > floor else 0.0
+    ir = ma / sa if sa else nan
+    se_ir = math.sqrt((1 + 0.5 * ir * ir) / n)
     year, root = periods * 100.0, math.sqrt(periods)
-    return {
-        "beta": float(beta), "beta_lo": float(beta - Z * se_b), "beta_hi": float(beta + Z * se_b),
-        "alpha_pct": float(alpha * year), "alpha_pct_lo": float((alpha - Z * se_a) * year),
-        "alpha_pct_hi": float((alpha + Z * se_a) * year),
-        "correlation": float(sxy / math.sqrt(sxx * syy)) if sxx > 0 and syy > 0 else nan,
-        "active_return_pct": float(ma * year), "tracking_error_pct": float(sa * root * 100.0),
-        "information_ratio": float(ir * root), "information_ratio_lo": float((ir - Z * se_ir) * root),
-        "information_ratio_hi": float((ir + Z * se_ir) * root),
-        "up_capture_pct": _capture(rp, rb, rb > 0), "down_capture_pct": _capture(rp, rb, rb < 0),
-    }
+    values = (beta, beta - Z * se_b, beta + Z * se_b, alpha * year, (alpha - Z * se_a) * year,
+              (alpha + Z * se_a) * year, sxy / math.sqrt(sxx * syy) if sxx and syy else nan, ma * year,
+              sa * root * 100.0, ir * root, (ir - Z * se_ir) * root, (ir + Z * se_ir) * root,
+              _capture(rp, rb, rb > 0), _capture(rp, rb, rb < 0))
+    return dict(zip(MEASURES, map(float, values)))
 
 
 def _capture(rp, rb, side) -> float:
@@ -306,56 +359,80 @@ def _capture(rp, rb, side) -> float:
 
 
 # --- the calendar tables (D8) -----------------------------------------------------------------------------
+COLUMNS = ["return_pct", "sharpe", "sharpe_lo", "sharpe_hi", "max_drawdown_pct", "trades", "periods", "partial"]
+
+
 def _calendar(res, monthly, benchmark, periods, freq):
+    """D8: one row per calendar unit of the bars' own timestamps."""
     import pandas as pd
-    ruined = res.stats(periods=periods, freq=freq)["ruined"]
-    e = _counted(res.equity, ruined)
+    ruined = _ruined(res.equity)
+    e = _counted(res.equity, ruined).dropna()
     if not isinstance(e.index, pd.DatetimeIndex):
         raise TypeError(f"by_{'month' if monthly else 'year'}() needs equity indexed by timestamps")
-    grid = _grid(e, freq)
-    keys = _unit(grid.index, monthly)
-    starts = np.flatnonzero(np.r_[True, keys[1:] != keys[:-1]]) if len(keys) else np.array([], dtype=int)
-    ends = np.r_[starts[1:], len(keys)]
-    v = grid.to_numpy()
-    exits = pd.DatetimeIndex(res.trades["exit_time"]) if len(res.trades) else pd.DatetimeIndex([], tz=e.index.tz)
-    if ruined is not None:
-        exits = exits[exits <= ruined]
-    exit_keys = _unit(exits, monthly)
-    rows = []
-    for i, j in zip(starts, ends):
-        open_ = v[i - 1] if i else res.capital
-        path = np.r_[open_, v[i:j]]
-        r = path[1:] / path[:-1] - 1.0
-        sd = r.std(ddof=1) if len(r) > 1 else 0.0
-        sr = r.mean() / sd if sd > 0 else math.nan
-        se = math.sqrt((1 + 0.5 * sr ** 2) / max(1, len(r)))
-        root = math.sqrt(periods)
-        rows.append({
-            "return_pct": float((path[-1] / open_ - 1) * 100),
-            "sharpe": float(sr * root), "sharpe_lo": float((sr - Z * se) * root),
-            "sharpe_hi": float((sr + Z * se) * root),
-            "max_drawdown_pct": float((path / np.maximum.accumulate(path) - 1).min() * 100),
-            "trades": int((exit_keys == keys[i]).sum()), "periods": int(j - i),
-            "partial": bool((i == 0 and _starts_inside(grid.index[0], keys[i], monthly, freq))
-                            or (j == len(keys) and _ends_inside(grid.index[-1], keys[i], monthly, freq))),
-        })
-    index = _labels(keys[starts], monthly)
-    table = pd.DataFrame(rows, index=index, columns=["return_pct", "sharpe", "sharpe_lo", "sharpe_hi",
-                                                     "max_drawdown_pct", "trades", "periods", "partial"])
+    units = _unit(e.index, monthly)
+    starts = np.flatnonzero(np.r_[True, units[1:] != units[:-1]]) if len(units) else np.array([], dtype=int)
+    keys = units[starts]
+    rows = [_row(e, i, j, res.capital, periods, freq) for i, j in zip(starts, np.r_[starts[1:], len(units)])]
+    table = pd.DataFrame(rows, index=_labels(keys, monthly), columns=COLUMNS[:5] + ["periods"])
+    table.insert(5, "trades", _trades(res.trades, keys, monthly, ruined))
+    table["partial"] = _partial(e.index, keys, monthly)
     if benchmark is None:
         return table
+    return table.assign(**_compared(res.equity, ruined, benchmark, freq, keys, monthly))
+
+
+def _row(e, i, j, capital, periods, freq) -> dict:
+    """One unit's numbers from bars ``i`` to ``j``: ``stats()`` on its grid, opened by the previous unit's last
+    value (``capital`` for the first)."""
+    import pandas as pd
+
+    from .diagnostics import WeirWarning
+    from .research import stats
+    start = e.iloc[i - 1] if i else capital
+    grid = _grid(e.iloc[i:j], freq).to_numpy()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", WeirWarning)     # a ruin's row shows it: -100%
+        s = stats(pd.Series(np.r_[start, grid]), [], start, periods=periods, freq=None)
+    return {**{k: s[k] for k in COLUMNS[:5]}, "periods": len(grid)}
+
+
+def _trades(trades, keys, monthly, ruined) -> list:
+    """The trades closed in each unit, by exit time; after a ruin, none."""
+    import pandas as pd
+    exits = pd.DatetimeIndex(trades.get("exit_time", []))     # an empty trade table may have no such column
+    if ruined is not None and len(exits):
+        exits = exits[exits <= ruined]
+    closed = _unit(exits, monthly)
+    return [int((closed == key).sum()) for key in keys]
+
+
+def _partial(index, keys, monthly) -> list:
+    """§3.3: the first row is partial when the sample's first bar comes later in its unit than the sample's
+    widest gap between bars, the last when its last bar comes earlier than that before the unit's end. Gaps the
+    data always has (weekends, holidays) don't make a row partial; a sample of one bar is partial."""
+    out = [False] * len(keys)
+    if not len(keys):
+        return out
+    gap = (index[1:] - index[:-1]).max() if len(index) > 1 else None
+    out[0] = gap is None or index[0] - _bounds(keys[0], monthly, index.tz)[0] >= gap
+    out[-1] = out[-1] or gap is None or _bounds(keys[-1], monthly, index.tz)[1] - index[-1] > gap
+    return out
+
+
+def _compared(equity, ruined, benchmark, freq, keys, monthly) -> dict:
+    """D8's benchmark columns: each side's return over the common periods whose closing print is in the unit."""
+    import pandas as pd
     b, _ = _benchmark(benchmark)
-    pair = _align(res.equity, ruined, b, freq)
-    pk = _unit(pair.index, monthly)
+    pair = _align(equity, ruined, b, freq)
+    units = _unit(pd.DatetimeIndex(pair["at"]), monthly)
     pe, pb = pair["e"].to_numpy(), pair["b"].to_numpy()
-    compared, bench = np.full(len(table), np.nan), np.full(len(table), np.nan)
-    for row, key in enumerate(keys[starts]):
-        inside = np.flatnonzero(pk == key)
-        if not len(inside):
-            continue
-        o, z = max(inside[0] - 1, 0), inside[-1]
-        compared[row], bench[row] = (pe[z] / pe[o] - 1) * 100, (pb[z] / pb[o] - 1) * 100
-    return table.assign(compared_pct=compared, benchmark_pct=bench, excess_pct=compared - bench)
+    compared, bench = np.full(len(keys), np.nan), np.full(len(keys), np.nan)
+    for row, key in enumerate(keys):
+        inside = np.flatnonzero(units == key)
+        if len(inside):
+            o, z = max(inside[0] - 1, 0), inside[-1]
+            compared[row], bench[row] = (pe[z] / pe[o] - 1) * 100, (pb[z] / pb[o] - 1) * 100
+    return {"compared_pct": compared, "benchmark_pct": bench, "excess_pct": compared - bench}
 
 
 def _unit(index, monthly):
@@ -376,25 +453,3 @@ def _bounds(key, monthly, tz):
     y, m = (key // 100, key % 100) if monthly else (key, 1)
     start = pd.Timestamp(year=int(y), month=int(m), day=1, tz=tz)
     return start, start + (pd.DateOffset(months=1) if monthly else pd.DateOffset(years=1))
-
-
-def _periods_of(key, monthly, tz, freq):
-    import pandas as pd
-    start, end = _bounds(key, monthly, tz)
-    return pd.date_range(start, end - pd.Timedelta(1, "ns"), freq=freq)
-
-
-def _starts_inside(first, key, monthly, freq) -> bool:
-    """The sample's first period comes after the unit's first one (any bar after its start, without ``freq``)."""
-    if not freq:
-        return first > _bounds(key, monthly, first.tz)[0]
-    own = _periods_of(key, monthly, first.tz, freq)
-    return bool(len(own)) and first > own[0]
-
-
-def _ends_inside(last, key, monthly, freq) -> bool:
-    """The sample's last period comes before the unit's last one (always, without ``freq``: a bar can't tell)."""
-    if not freq:
-        return True
-    own = _periods_of(key, monthly, last.tz, freq)
-    return bool(len(own)) and last < own[-1]

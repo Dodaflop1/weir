@@ -642,7 +642,40 @@ forward-filled, which would give the benchmark a zero return every weekend
 and bias beta down. The relative statistics use the periods the warning
 counts; `stats()`'s own keys keep all of the strategy's periods. Choose
 `freq=` (for example `"B"`) to match the benchmark's calendar if the merged
-periods should not exist."""
+periods should not exist. Only periods where the strategy has a bar of its
+own count: an exchange holiday that both series skip is not a missing print."""
+
+
+EXPLANATIONS["W0942"] = """Runtime warning: the strategy has no bar of its own in some benchmark periods.
+
+The benchmark has a print in periods where the strategy has no bar: a strategy
+that trades on weekdays against a benchmark that prints every day (bitcoin),
+two exchanges with different holidays, or gaps in the strategy's data. Each
+such period is merged into the next period where both have a value, so both
+sides' moves over the gap land in one return (design 0025, D3). Filling the
+strategy forward instead would give it zero returns on those days and bias
+beta toward zero. The relative statistics use the periods the warning counts."""
+
+
+EXPLANATIONS["W0943"] = """Runtime warning: the benchmark is stamped at midnight, the strategy later in the day.
+
+Every benchmark print is at 00:00, and the strategy has bars at other times of
+day. Daily closes are often stamped with their date alone, which reads as
+midnight at the start of the day. The alignment samples the strategy as of
+each print, so it compares each day's close with the strategy's value at the
+start of that day, a day early, and beta comes out near zero. Stamp the
+benchmark at the time it was taken, for example
+`close.index = close.index + pd.Timedelta(hours=16)` before localizing it to
+the exchange's time zone."""
+
+
+EXPLANATIONS["W0944"] = """Runtime warning: a `Returns` benchmark's first return is not compared.
+
+`weir.Returns(series)` compounds returns into a value from 1. A return is the
+move from the previous print to its own, and the first one has no previous
+print in the series, so its move can't be placed against the strategy. It is
+left out. `pct_change()` marks the start with a NaN in its first row; give the
+series that row (or a NaN at the start) and the warning goes away."""
 
 
 EXPLANATIONS["W0912"] = """Runtime warning: an order was due on a bar with no usable volume.
