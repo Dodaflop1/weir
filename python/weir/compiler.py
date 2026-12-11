@@ -1113,7 +1113,7 @@ class Signal:
             clock_name = self._time_name
             names = [n for n, _ in self.inputs]
             us = arrays[names.index(clock_name)] if clock_name in names and clock_name in src else None
-            self._check_data(layout, checks.DataChecks.single(src, self._price_inputs(), index, clock_name, us))
+            layout.cache["checks"] = checks.DataChecks.single(src, self._price_inputs(), index, clock_name, us)
         return layout
 
     def _prepare_panel(self, kind, data, cols, warn_level: int = 4) -> "Layout":
@@ -1148,7 +1148,7 @@ class Signal:
         columns, t, lane, cells = panel.to_engine(g, arrays)
         layout = Layout(kind, columns, None, long, g, engine=(t, lane, cells))
         if self._fills_bars:
-            self._check_data(layout, checks.DataChecks(long.src, self._price_inputs(), checks.Where.of_panel(long, g)))
+            layout.cache["checks"] = checks.DataChecks(long.src, self._price_inputs(), checks.Where.of_panel(long, g))
         if tables is not None:
             layout.events = [self._lane_events(decl, tb, g, warn_level)
                              for (_, decl), tb in zip(self.event_inputs, tables)]
@@ -1160,13 +1160,10 @@ class Signal:
     def _price_inputs(self) -> list:
         return [n for n, _ in self.inputs if n in checks.OHLC]
 
-    def _check_data(self, layout: "Layout", dc) -> None:
-        layout.cache["checks"] = dc
-        self._data_warnings(layout)
-
     def _data_warnings(self, layout: "Layout") -> None:
-        """W0930-W0933, from the checks made when ``layout`` was laid out (a sweep warns from them again for each
-        setting that shares it, as each setting run alone would)."""
+        """W0930-W0933, from the checks started when ``layout`` was laid out, called after the engine has run
+        (they run beside it). A sweep warns from them for each setting that shares the layout, as each setting run
+        alone would."""
         dc = layout.cache.get("checks")
         for f in dc.bars if dc is not None else ():
             checks.warn(f)
@@ -1232,7 +1229,9 @@ class Signal:
         eng = _engine(engine, self.ir)
         self._program(eng)
         layout = self._prepare_panel(kind, data, cols, warn_level=5)
-        return self._run(layout, eng), layout  # (k, R): in the long rows' order
+        out = self._run(layout, eng)  # (k, R): in the long rows' order
+        self._data_warnings(layout)
+        return out, layout
 
     def _panel_warnings(self, g, stacklevel: int = 4) -> None:
         """W0901 (probably survivor-only data) and, for a program with `cs_*`

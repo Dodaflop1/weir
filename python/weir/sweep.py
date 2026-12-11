@@ -183,7 +183,6 @@ def _layout(ctx, prog, extra: dict, digest: bytes) -> Layout:
     if layout is not None:
         if layout.kind is not None:  # W0901 / W0902 read the program too: each program checks, as alone
             prog._panel_warnings(layout.g)
-        prog._data_warnings(layout)  # W0930-W0933: checked once per layout, warned as each setting alone would
         return layout
     layout = prog._prepare(ctx.data, {**ctx.cols, **extra})
     with _LAYOUT_LOCK:
@@ -591,6 +590,7 @@ def _run_one(ctx, row, setting, built, threshold) -> dict:
         layout = _layout(ctx, prog, extra, _digest(extra))
         sel = _outputs(prog, layout)  # a panel stores only the columns the reduction reads (phase 5)
         out = prog._run(layout, _engine(ctx.engine, prog.ir), outputs=sel)
+        prog._data_warnings(layout)  # W0930-W0933: checked once per layout, warned as each setting alone would
         red = reduce_outputs(prog, layout, out, periods=ctx.periods, freq=ctx.freq, score=ctx.score, outputs=sel)
     except Exception as e:  # noqa: BLE001 - reported in the row's `error` column
         return {"row": row, "error": f"{type(e).__name__}: {e}"}
@@ -924,7 +924,8 @@ class _Dispatcher:
         if self.pool is None and self.mode == "processes" and self.method == "fork" and not self.buffer:
             with warnings.catch_warnings():  # each setting warns from the shared layout in its worker
                 warnings.simplefilter("ignore", WeirWarning)
-                _layout(self.ctx, built[0], built[1], _digest(built[1]))
+                layout = _layout(self.ctx, built[0], built[1], _digest(built[1]))
+                built[0]._data_warnings(layout)  # and the checks' thread ends before the workers are forked
         self.buffer.append((i, setting, built if self.mode == "threads" else None))
         if len(self.buffer) >= self.window:
             self._flush()
@@ -1137,6 +1138,7 @@ class _Holdings:
             warnings.simplefilter("ignore", WeirWarning)
             layout = prog._prepare(sw._data, {**sw._cols, **extra})
             out = prog._run(layout, _engine(sw._engine, prog.ir))
+            prog._data_warnings(layout)  # the checks' thread ends here
         names = list(prog.output_names)
         pos = {n: j for j, n in enumerate(names)}
         is_pf = isinstance(prog, Portfolio)

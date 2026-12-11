@@ -881,7 +881,9 @@ class Strategy(Signal):
         if kind is not None:
             return self._backtest_strategy_panel(kind, data, cols, engine)
         layout = self._prepare_single(data, cols)
-        bars = self._shape(self._run(layout, _engine(engine, self.ir)), layout.index, native=False)
+        out = self._run(layout, _engine(engine, self.ir))
+        self._data_warnings(layout)
+        bars = self._shape(out, layout.index, native=False)
         res = Result(bars, self)
         self._capacity_warnings(res)
         self._fill_warnings(bars, layout)

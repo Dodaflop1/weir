@@ -332,6 +332,7 @@ class Portfolio(Signal):
         eng = _engine(engine, self.ir)
         layout = self._prepare_single(data, cols)
         out = self._run(layout, eng)
+        self._data_warnings(layout)
         T = out.shape[1]
         index = layout.index
         times = index if index is not None and not isinstance(index, frames.Native) else pd.RangeIndex(T)
