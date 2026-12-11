@@ -114,6 +114,17 @@ def _build(make, setting) -> tuple:
     return out, extra
 
 
+def _events_refused(prog):
+    """W0501: a sweep of a program with an event input (design 0023) isn't supported yet."""
+    from .diagnostics import Diagnostic, WeirError
+    names = ", ".join(f"`{n}`" for n, _ in prog.event_inputs)
+    return WeirError([Diagnostic(
+        "W0501", f"`weir.sweep` doesn't take event inputs yet: `{prog.name}` has {names}", None,
+        "event input", ["design 0023's phase 1 runs event inputs in a program's own `backtest(data, name=table)`; "
+                        "a sweep doesn't pass event tables to its settings yet",
+                        "run the settings one by one: `make(**setting).backtest(data, name=table)`"])])
+
+
 def _kind(prog) -> str:
     return "portfolio" if isinstance(prog, Portfolio) else "strategy" if isinstance(prog, Strategy) else "signal"
 
@@ -768,6 +779,12 @@ def sweep(make, data=None, *, grid=None, settings=None, reference=None, score=No
         for i, s in enumerate(rows):
             try:
                 built = _build(make, s)
+            except Exception as e:  # noqa: BLE001
+                failed(i, e)
+                continue
+            if built[0].event_inputs:  # the sweep's own limits, not this setting's: raised, never recorded
+                raise _events_refused(built[0])
+            try:
                 k = _kind(built[0])
                 if kind is not None and k != kind:
                     raise TypeError(f"setting {i} gives a {k}, but the sweep's first setting a {kind}")
