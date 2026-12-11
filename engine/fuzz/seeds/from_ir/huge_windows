@@ -1,0 +1,42 @@
+weir-ir 14
+writer weir-tests 0
+signal long_windows
+input 0 x Ratio
+input 1 y Ratio
+output 0 y0 Ratio
+output 1 y1 Ratio
+output 2 y2 Ratio
+output 3 y3 Ratio
+output 4 y4 Ratio
+output 5 y5 Ratio
+output 6 y6 Ratio
+output 7 y7 Ratio
+output 8 y8 Ratio
+output 9 y9 Ratio
+output 10 y10 Ratio
+output 11 y11 Ratio
+output 12 y12 Ratio
+output 13 y13 Ratio
+output 14 y14 Ratio
+output 15 y15 Ratio
+inputs 2
+nodes 18
+input 0 1 0.0
+input 0 1 1.0
+lag 1 0 1 999999999.0
+rsum 1 0 1 999999999.0
+rmean 1 0 1 999999999.0
+rvar 1 0 1 999999999.0
+rstd 1 0 1 999999999.0
+rmin 1 0 1 999999999.0
+rmax 1 0 1 999999999.0
+rcount 1 0 1 999999999.0
+ema 1 0 1 999999999.0
+irsum 1 0 1 999999999.0
+rord 1 0 7 0.0 999999999.0 0.0 0.0 0.0 1.0 0.0
+rord 1 0 7 1.0 999999999.0 0.3 0.0 0.0 1.0 0.0
+rord 1 0 7 2.0 999999999.0 0.0 0.0 0.0 1.0 1.0
+rco 2 1 0 3 1.0 999999999.0 1.0
+rco 2 1 0 3 2.0 999999999.0 0.0
+rmdev 1 0 1 999999999.0
+outputs 16 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17

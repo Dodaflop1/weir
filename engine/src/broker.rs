@@ -742,18 +742,28 @@ impl Broker {
         } else if m == 1.0 || m == 2.0 {
             let value = if m == 1.0 { self.size_value } else { self.size_value * self.cash };
             let denom = self.price(px) * self.pv;
-            if self.tick.is_some() && denom == 0.0 { NAN } else { side * (value / denom) }
+            if planted(Bug::SizedAtNonPositivePrice) {
+                return if self.tick.is_some() && denom == 0.0 { NAN } else { side * (value / denom) };
+            }
+            // LUC-111: no size at a price at or below 0 (a negative one would flip the side), nor where the
+            // division overflows (a subnormal price): NaN, no entry
+            if denom.is_nan() || denom <= 0.0 {
+                return NAN;
+            }
+            let q = value / denom;
+            if q.abs() < f64::INFINITY { side * q } else { NAN }
         } else {
             let distance = match &self.tick {
                 Some(tick) if !stop.is_nan() => tick.ticks_to_price((ticks(px) - ticks(stop)).abs()),
                 _ => (px - stop).abs(),
             };
             let dist = distance * self.pv;
-            if dist > 0.0 {
-                side * (self.size_value / dist)
-            } else {
-                NAN
+            if dist.is_nan() || dist <= 0.0 {
+                return NAN;
             }
+            let q = self.size_value / dist;
+            // LUC-111: a subnormal distance overflows: no entry
+            if q.abs() < f64::INFINITY || planted(Bug::SizedAtNonPositivePrice) { side * q } else { NAN }
         }
     }
 
@@ -2524,6 +2534,95 @@ mod tests {
                     Bug::MarginStateNotSaved] {
             crate::panel_tests::assert_caught(bug, margin_goldens_mismatch);
         }
+    }
+
+    // ---------------------------------------------------------- sizing at a price at or below 0 (LUC-111)
+
+    /// `notional()` (mode 1, $1,000) and `percent_of_equity()` (mode 2, 10%) at a price at or below 0, or one
+    /// whose division overflows: no entry (NaN size), with and without margin, on and off a quarter grid. An
+    /// open of 0; a short whose open equals its slippage; a subnormal open; a negative open, long and short (the
+    /// old division flipped the side); a limit at 0 on a bar whose low is 0. A control at 100 still sizes 10.
+    fn sizing_at_non_positive_prices() -> Option<String> {
+        sizing_failures().into_iter().next()
+    }
+
+    /// Every case of `sizing_at_non_positive_prices` that fails, each named.
+    fn sizing_failures() -> Vec<String> {
+        let mut failures = Vec::new();
+        let quarter = TickScale::new(1, 4);
+        // (what, side, open, low, slippage, limit, tick)
+        let cases = [
+            ("open of 0", 1.0, 0.0, 0.0, 0.0, NAN, None),
+            ("short at its slippage", -1.0, 0.5, 0.5, 0.5, NAN, None),
+            ("subnormal open", 1.0, 5e-324, 5e-324, 0.0, NAN, None),
+            ("negative long", 1.0, -2.0, -3.0, 0.0, NAN, None),
+            ("negative short", -1.0, -2.0, -3.0, 0.0, NAN, None),
+            ("limit at 0", 1.0, 1.0, 0.0, 0.0, 0.0, None),
+            ("open of 0 on a grid", 1.0, 0.0, 0.0, 0.0, NAN, quarter),
+            ("negative long on a grid", 1.0, -2.0, -3.0, 0.0, NAN, quarter),
+            ("negative short on a grid", -1.0, -2.0, -3.0, 0.0, NAN, quarter),
+        ];
+        for (mode, size) in [(1.0, 1_000.0), (2.0, 0.1)] {
+            for m in [None, Some([0.5, 0.1, NAN, NAN, 0.01, 0.0])] {
+                for (what, side, open, low, adv, limit, tick) in cases {
+                    let entry_type = if limit.is_nan() { 0.0 } else { 1.0 };
+                    let mut b = mbroker(mparams(0.0, mode, size, adv, 0.0, entry_type), tick, m, None);
+                    mbar(&mut b, [100.0; 4], side, limit, NAN, NAN, NAN, NAN, NAN);
+                    let o = mbar(&mut b, [open, 1.0_f64.max(open), low, 1.0], 0.0, NAN, NAN, NAN, NAN, NAN, NAN);
+                    let mut bad = differs_bits("entry", o[4], NAN)
+                        .or_else(|| differs_bits("position", o[0], 0.0))
+                        .or_else(|| differs_bits("cash", o[2], 10_000.0))
+                        .or_else(|| differs_bits("equity", o[3], 10_000.0));
+                    if m.is_some() {
+                        bad = bad.or_else(|| differs_bits("capped", o[O_CAPPED], 0.0));
+                    }
+                    if let Some(bad) = bad {
+                        failures.push(format!("mode {mode}, margin {}, {what}: {bad}", m.is_some()));
+                    }
+                }
+                // a control: a price above 0 still sizes, bit for bit as before
+                let mut b = mbroker(mparams(0.0, mode, size, 0.0, 0.0, 0.0), None, m, None);
+                mbar(&mut b, [100.0; 4], 1.0, NAN, NAN, NAN, NAN, NAN, NAN);
+                let o = mbar(&mut b, [100.0; 4], 0.0, NAN, NAN, NAN, NAN, NAN, NAN);
+                if let Some(bad) = differs_bits("control", o[0], 10.0) {
+                    failures.push(format!("mode {mode}, margin {}: {bad}", m.is_some()));
+                }
+            }
+        }
+        failures
+    }
+
+    /// `risk()` (mode 3, $100) with a stop a subnormal distance away: the division overflows, no entry. A
+    /// distance of 1 still sizes 100.
+    fn risk_overflow() -> Option<String> {
+        let b = mbroker(mparams(0.0, 3.0, 100.0, 0.0, 0.0, 0.0), None, None, None);
+        differs_bits("subnormal distance", b.size(1.0, 1e-310, 0.0), NAN)
+            .or_else(|| differs_bits("short, subnormal distance", b.size(-1.0, 5e-324, 0.0), NAN))
+            .or_else(|| differs_bits("distance of 1", b.size(-1.0, 101.0, 100.0), -100.0))
+    }
+
+    #[test]
+    fn risk_sizing_that_overflows_enters_nothing() {
+        assert_eq!(risk_overflow(), None);
+        crate::panel_tests::assert_caught(Bug::SizedAtNonPositivePrice, risk_overflow);
+    }
+
+    #[test]
+    fn sizing_at_non_positive_prices_enters_nothing() {
+        assert_eq!(sizing_at_non_positive_prices(), None);
+    }
+
+    /// The old division (an infinite size at an open of 0 or a subnormal one, a flipped side at a negative one).
+    #[test]
+    fn planted_sizing_at_a_non_positive_price_is_caught() {
+        crate::panel_tests::assert_caught(Bug::SizedAtNonPositivePrice, sizing_at_non_positive_prices);
+        // and by every case but the open of 0 on a grid, which the old division already refused: 8 cases, 2
+        // modes, with and without margin
+        crate::cs::plant(Some(Bug::SizedAtNonPositivePrice));
+        let caught = sizing_failures();
+        crate::cs::plant(None);
+        assert_eq!(caught.len(), 32, "{caught:#?}");
+        assert!(caught.iter().all(|f| !f.contains("open of 0 on a grid") && !f.contains("control")), "{caught:#?}");
     }
 
     #[test]
