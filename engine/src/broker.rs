@@ -887,7 +887,8 @@ impl Broker {
             } else {
                 (w * avg - self.cash) / (w * (1.0 - self.m_l))
             };
-            if (level.is_nan() || level <= NO_LONG_LEVEL * avg) && !planted(Bug::RoundingResidueLevel) {
+            let floor = if planted(Bug::RoundingResidueLevel) { 0.0 } else { NO_LONG_LEVEL * avg };
+            if level.is_nan() || level <= floor {
                 // before the grid: a rounding residue isn't a level
                 return NAN;
             }
@@ -2214,5 +2215,374 @@ mod tests {
                     Bug::OpenFillsReadTheBar, Bug::DelistingFromMarketOnClose] {
             crate::panel_tests::assert_caught(bug, goldens);
         }
+    }
+    // ---------------------------------------------------------- margin and financing (design 0022)
+
+    /// A single-instrument golden split by a snapshot every `every` rows: the stream is snapshotted, restored
+    /// into a fresh one, and continues with the golden's bits.
+    fn golden_split_mismatch(name: &str, every: usize) -> Option<String> {
+        let dir = crate::panel_tests::golden_dir();
+        let program = crate::Program::load(dir.join(format!("{name}.weir-ir"))).unwrap();
+        let text = std::fs::read_to_string(dir.join(format!("{name}.golden"))).unwrap();
+        let hex = |s: &str| f64::from_bits(u64::from_str_radix(s, 16).unwrap());
+        let k = program.outputs().len();
+        let mut stream = program.stream();
+        let mut live = vec![0.0; k];
+        for (r, line) in text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).enumerate() {
+            if r > 0 && r % every == 0 {
+                stream = crate::Stream::restore(&program, &stream.snapshot()).unwrap();
+            }
+            let (ins, outs) = line.split_once("->").unwrap();
+            let ins: Vec<f64> = ins.split_whitespace().map(hex).collect();
+            stream.update_into(&ins, &mut live).unwrap();
+            for (j, w) in outs.split_whitespace().map(hex).enumerate() {
+                if !crate::panel_tests::same(live[j], w) {
+                    return Some(format!("{name} split every {every}: output {j} at row {r}: {} != {w}", live[j]));
+                }
+            }
+        }
+        None
+    }
+
+    /// The margin goldens: one instrument (both schedules, and split by snapshots) and the panel among the
+    /// panel goldens.
+    fn margin_goldens_mismatch() -> Option<String> {
+        golden_mismatch("v16_margin")
+            .or_else(|| golden_split_mismatch("v16_margin", 7))
+            .or_else(crate::panel_tests::check_goldens)
+    }
+
+    #[test]
+    fn the_margin_goldens_hold() {
+        assert_eq!(margin_goldens_mismatch(), None);
+    }
+
+    /// A broker with margin (`m`: initial, maintenance, the short pair or NaN, the fee as a fraction, deficit)
+    /// and / or financing (`f`: borrow, carry, funding, interval, bar), and `p`'s 15 params.
+    fn mbroker(p: [f64; N_PARAMS], tick: Option<TickScale>, m: Option<[f64; 6]>, f: Option<[f64; 5]>) -> Broker {
+        let blocks = Blocks { capacity: None, margin: m.map(|m| Margin::new(&m).unwrap()),
+                              financing: f.map(|f| Financing::new(&f).unwrap()) };
+        let n = N_ARGS + if m.is_some() { 2 } else { 0 } + if f.is_some() { 3 } else { 0 };
+        Broker::with_blocks(&vec![0; n], &p, tick, blocks).unwrap()
+    }
+
+    /// One bar of a margin broker: `[o, h, l, c]`, the entry and limit, then (in the file's order) the margin
+    /// series `im`, `mm` and the financing args `t`, borrow, funding, as the broker has them.
+    #[allow(clippy::too_many_arguments)]
+    fn mbar(b: &mut Broker, ohlc: [f64; 4], entry: f64, limit: f64, im: f64, mm: f64, t: f64, brw: f64, fund: f64)
+            -> [f64; N_OUT] {
+        let [o, h, l, c] = ohlc;
+        let mut row = vec![o, h, l, c, entry, 0.0, NAN, NAN, limit, 0.0, NAN];
+        if b.margin.is_some() {
+            row.extend([im, mm]);
+        }
+        if b.financing.is_some() {
+            row.extend([t, brw, fund]);
+        }
+        b.step(&row);
+        b.out
+    }
+
+    const DAY: f64 = 86_400_000_000.0;
+    const T0: f64 = 1_704_067_200_000_000.0; // 2024-01-01 in µs
+
+    /// `params` with an entry type, slippage and commission rate.
+    fn mparams(policy: f64, size_mode: f64, size: f64, adv: f64, rate: f64, entry_type: f64) -> [f64; N_PARAMS] {
+        [policy, size_mode, size, 1.0, 10_000.0, adv, rate, 0.0, 0.0, 0.0, 0.0, 0.0, entry_type, 0.0, 0.0]
+    }
+
+    fn differs_bits(what: &str, got: f64, want: f64) -> Option<String> {
+        (!crate::panel_tests::same(got, want)).then(|| format!("{what}: {got} != {want}"))
+    }
+
+    /// §8.1: a short of 100 at 100, maintenance 10%, fee 1%, liquidated intrabar at L; the same short gapping
+    /// through at 200, owed (cash -200) or forgiven (0, 200 counted).
+    fn short_liquidations() -> Option<String> {
+        let l = (10_000.0 + 100.0 * 100.0) / (100.0 * (1.0 + 0.1));
+        for (deficit, gap) in [(0.0, false), (0.0, true), (1.0, true)] {
+            let mut b = mbroker(mparams(0.0, 0.0, 100.0, 0.0, 0.0, 0.0), None, Some([0.5, 0.1, NAN, NAN, 0.01, deficit]),
+                                None);
+            mbar(&mut b, [100.0; 4], -1.0, NAN, NAN, NAN, NAN, NAN, NAN);
+            let o1 = mbar(&mut b, [100.0; 4], 0.0, NAN, NAN, NAN, NAN, NAN, NAN);
+            let bar = if gap { [200.0, 210.0, 200.0, 205.0] } else { [150.0, 190.0, 150.0, 170.0] };
+            let o2 = mbar(&mut b, bar, 0.0, NAN, NAN, NAN, NAN, NAN, NAN);
+            let px = if gap { 200.0 } else { l };
+            let cash = 10_000.0 + (-100.0 * (px - 100.0) - 0.01 * (100.0 * px));
+            let (cash, forgiven) = if deficit == 1.0 && cash < 0.0 { (0.0, -cash) } else { (cash, 0.0) };
+            let m = differs_bits("level", o1[O_LIQ], l)
+                .or_else(|| differs_bits("reason", o2[6], LIQUIDATION))
+                .or_else(|| differs_bits("price", o2[5], px))
+                .or_else(|| differs_bits("cash", o2[2], cash))
+                .or_else(|| differs_bits("forgiven", o2[O_FORGIVEN], forgiven));
+            if m.is_some() {
+                return m.map(|m| format!("short (deficit {deficit}, gap {gap}): {m}"));
+            }
+        }
+        None
+    }
+
+    /// Phase 1's hand case: a limit filled inside the bar starts its level's path at the fill. 9,000 units,
+    /// initial 1.1%, maintenance 1%, slippage 0.5, a buy limit at 99.5; the bar opens at 99.8 and trades to 99.4:
+    /// filled at 100.0, already past L = 99.888..., so liquidated at 99.5 - 0.5 = 99.0 with 1,000 left (from the
+    /// open: 99.3 and 3,700). The short mirror: a sell limit at 100.5, liquidated at 101.0.
+    fn limit_paths() -> Option<String> {
+        for (side, lim, bar, exit) in [(1.0, 99.5, [99.8, 99.8, 99.4, 99.6], 99.0),
+                                       (-1.0, 100.5, [100.2, 100.6, 100.2, 100.4], 101.0)] {
+            let mut b = mbroker(mparams(0.0, 0.0, 9_000.0, 0.5, 0.0, 1.0), None,
+                                Some([0.011, 0.01, NAN, NAN, 0.0, 0.0]), None);
+            mbar(&mut b, [100.0; 4], side, lim, NAN, NAN, NAN, NAN, NAN);
+            let o = mbar(&mut b, bar, 0.0, NAN, NAN, NAN, NAN, NAN, NAN);
+            let m = differs_bits("entry", o[4], 100.0)
+                .or_else(|| differs_bits("reason", o[6], LIQUIDATION))
+                .or_else(|| differs_bits("exit", o[5], exit))
+                .or_else(|| differs_bits("cash", o[2], 1_000.0));
+            if m.is_some() {
+                return m.map(|m| format!("limit {side}: {m}"));
+            }
+        }
+        None
+    }
+
+    /// Phase 1's hand case: a short of 100 at 100, maintenance 10%, fee 9%, liquidated at L with 181.82 left;
+    /// the bar's funding of -5 per unit costs it 500 (it held the position after the open): floored at 0 with
+    /// `deficit="forgive"`, 318.18 forgiven, and the trade lost exactly the 10,000.
+    fn forgiven_after_funding() -> Option<String> {
+        let mut b = mbroker(mparams(0.0, 0.0, 100.0, 0.0, 0.0, 0.0), None, Some([0.5, 0.1, NAN, NAN, 0.09, 1.0]),
+                            Some([0.0, 0.0, 0.0, 0.0, DAY]));
+        mbar(&mut b, [100.0; 4], -1.0, NAN, NAN, NAN, T0, 0.0, 0.0);
+        mbar(&mut b, [100.0; 4], 0.0, NAN, NAN, NAN, T0 + DAY, 0.0, 0.0);
+        let o = mbar(&mut b, [150.0, 190.0, 150.0, 170.0], 0.0, NAN, NAN, NAN, T0 + 2.0 * DAY, 0.0, -5.0);
+        let l = (10_000.0 + 100.0 * 100.0) / (100.0 * (1.0 + 0.1));
+        let left = 10_000.0 - 100.0 * (l - 100.0) - 0.09 * (100.0 * l);
+        differs_bits("reason", o[6], LIQUIDATION)
+            .or_else(|| differs_bits("cash", o[2], 0.0))
+            .or_else(|| ((o[O_FORGIVEN] - (500.0 - left)).abs() > 1e-9).then(|| format!("forgiven {}", o[O_FORGIVEN])))
+            .or_else(|| ((o[7] + 10_000.0).abs() > 1e-9).then(|| format!("trade P&L {}", o[7])))
+    }
+
+    /// Phase 1's hand case: a sell limit placed while borrowable, then a close with a NaN borrow rate: cancelled
+    /// there (counted), so a later bar that reaches it fills nothing; borrowable throughout, it fills at 105.
+    fn unborrowable_limit() -> Option<String> {
+        for nan_rate in [true, false] {
+            let mut b = mbroker(mparams(0.0, 0.0, 100.0, 0.0, 0.0, 1.0), None, None, Some([0.05, 0.0, 0.0, 0.0, 0.0]));
+            let rows = [([100.0; 4], -1.0, 105.0, 5.0), ([100.0, 101.0, 99.0, 100.0], 0.0, NAN, if nan_rate { NAN } else { 5.0 }),
+                        ([104.0, 110.0, 103.0, 106.0], 0.0, NAN, 5.0), ([106.0; 4], 0.0, NAN, 5.0)];
+            let outs: Vec<[f64; N_OUT]> = rows.iter().enumerate().map(|(i, &(bar, e, lim, brw))| {
+                mbar(&mut b, bar, e, lim, NAN, NAN, T0 + i as f64 * DAY, brw, 0.0)
+            }).collect();
+            let refused: Vec<f64> = outs.iter().map(|o| o[O_REFUSED]).collect();
+            let want = if nan_rate { [0.0, 1.0, 0.0, 0.0] } else { [0.0; 4] };
+            if refused != want {
+                return Some(format!("refused {refused:?} != {want:?}"));
+            }
+            let m = differs_bits("entry at bar 2", outs[2][4], if nan_rate { NAN } else { 105.0 });
+            if m.is_some() {
+                return m;
+            }
+        }
+        None
+    }
+
+    /// §8.1: `percent_of_equity(100)` at initial 1 with 0.1% commission is cut to `E / (px * 1.001)` and not
+    /// counted (only the commission's room was cut); at initial 0.5 with 300% it is cut to `E / (px * 0.501)`
+    /// and counted.
+    fn initial_margin_cuts() -> Option<String> {
+        for (size, i, q, counted) in [(1.0, 1.0, 10_000.0 / (100.0 * (1.0 + 0.001)), 0.0),
+                                      (3.0, 0.5, 10_000.0 / (100.0 * (0.5 + 0.001)), 1.0)] {
+            let mut b = mbroker(mparams(0.0, 2.0, size, 0.0, 0.001, 0.0), None, Some([i, 0.1, NAN, NAN, 0.01, 0.0]),
+                                None);
+            mbar(&mut b, [100.0; 4], 1.0, NAN, NAN, NAN, NAN, NAN, NAN);
+            let o = mbar(&mut b, [100.0; 4], 0.0, NAN, NAN, NAN, NAN, NAN, NAN);
+            let m = differs_bits("entry_qty", o[12], q).or_else(|| differs_bits("capped", o[O_CAPPED], counted));
+            if m.is_some() {
+                return m.map(|m| format!("initial {i}: {m}"));
+            }
+        }
+        None
+    }
+
+    /// LUC-106's review: `Margin(initial=1)` with an entry cut to the largest size funds a long fully, so its
+    /// exact level is 0, but rounding can leave `u * avg - cash` a few ulps above 0, which a quarter grid would
+    /// round up to a whole tick. On every such entry (several found among these prices and capitals) the
+    /// broker has no level.
+    fn fully_funded_longs() -> Option<String> {
+        let quarter = TickScale::new(1, 4);
+        let mut residues = 0;
+        for capital in [10_000.0, 9_999.37, 12_345.678, 7_777.77, 31_415.9265] {
+            for px in 300..420 {
+                let mut p = mparams(0.0, 2.0, 1.0, 0.0, 0.0007, 0.0);
+                p[4] = capital;
+                let mut b = mbroker(p, quarter, Some([1.0, 0.5, NAN, NAN, 0.0, 0.0]), None);
+                let px = f64::from(px);
+                mbar(&mut b, [px; 4], 1.0, NAN, NAN, NAN, NAN, NAN, NAN);
+                let o = mbar(&mut b, [px; 4], 0.0, NAN, NAN, NAN, NAN, NAN, NAN);
+                let w = b.qty * b.pv;
+                if w * b.price(b.avg) - b.cash > 0.0 {
+                    residues += 1;
+                }
+                if !o[O_LIQ].is_nan() {
+                    return Some(format!("capital {capital}, {px} ticks: a level {}", o[O_LIQ]));
+                }
+            }
+        }
+        (residues < 3).then(|| format!("only {residues} entries left a residue above 0"))
+    }
+
+    /// The margin hand cases (phase 1's, by hand): each `None` when the broker gives the numbers.
+    fn margin_hand_mismatch() -> Option<String> {
+        short_liquidations()
+            .or_else(limit_paths)
+            .or_else(forgiven_after_funding)
+            .or_else(unborrowable_limit)
+            .or_else(initial_margin_cuts)
+            .or_else(fully_funded_longs)
+    }
+
+    #[test]
+    fn margin_hand_cases() {
+        assert_eq!(margin_hand_mismatch(), None);
+    }
+
+    /// Every margin check: the hand cases and the goldens.
+    fn margin_mismatch() -> Option<String> {
+        margin_hand_mismatch().or_else(margin_goldens_mismatch)
+    }
+
+    const MARGIN_BUGS: [Bug; 24] = [
+        Bug::LiquidationOnClose, Bug::LevelOnEntryPrice, Bug::LevelRoundedWithTrader, Bug::LevelInactiveOnFillBar,
+        Bug::LimitLevelFromOpen, Bug::FundingSignFlipped, Bug::FundingOnClosePosition,
+        Bug::SettlementOnBarEndToNextBar, Bug::FundingAfterNextOpen, Bug::NanFundingPropagated, Bug::BorrowOnLongs,
+        Bug::FinancingNotInTrades, Bug::CutBeforeReversalClose, Bug::OweFlooredAtZero, Bug::LiquidationCapped,
+        Bug::CutAfterImpact, Bug::CommissionOnlyCutCounted, Bug::ClampCountedAsOverflow,
+        Bug::NoForgivenessAfterFunding, Bug::ShortLimitKeptWhenUnborrowable, Bug::SeriesOverShortConstants,
+        Bug::RoundingResidueLevel, Bug::OutOfRangeClamped, Bug::MarginStateNotSaved,
+    ];
+
+    /// §8.5's planted bugs that the Rust broker can hold, each caught by the hand cases or the goldens (split
+    /// by snapshots too), then reverted. (The trade table's order, `funding_per_bar`'s and the portfolio's
+    /// are Python's and phase 3's.)
+    #[test]
+    fn planted_margin_bugs_are_caught() {
+        for bug in MARGIN_BUGS {
+            crate::panel_tests::assert_caught(bug, margin_mismatch);
+        }
+    }
+
+    /// Which checks see each bug: the hand cases alone, or the goldens alone.
+    #[test]
+    fn planted_margin_bugs_are_caught_where_expected() {
+        for bug in [Bug::LimitLevelFromOpen, Bug::CommissionOnlyCutCounted, Bug::NoForgivenessAfterFunding,
+                    Bug::ShortLimitKeptWhenUnborrowable, Bug::OweFlooredAtZero, Bug::RoundingResidueLevel] {
+            crate::panel_tests::assert_caught(bug, margin_hand_mismatch);
+        }
+        for bug in [Bug::LiquidationOnClose, Bug::LevelOnEntryPrice, Bug::LevelRoundedWithTrader,
+                    Bug::LevelInactiveOnFillBar, Bug::FundingSignFlipped, Bug::FundingOnClosePosition,
+                    Bug::SettlementOnBarEndToNextBar, Bug::FundingAfterNextOpen, Bug::NanFundingPropagated,
+                    Bug::BorrowOnLongs, Bug::FinancingNotInTrades, Bug::CutBeforeReversalClose,
+                    Bug::OweFlooredAtZero, Bug::LiquidationCapped, Bug::CutAfterImpact, Bug::ClampCountedAsOverflow,
+                    Bug::SeriesOverShortConstants, Bug::RoundingResidueLevel, Bug::OutOfRangeClamped,
+                    Bug::MarginStateNotSaved] {
+            crate::panel_tests::assert_caught(bug, margin_goldens_mismatch);
+        }
+    }
+
+    #[test]
+    fn margin_and_financing_lay_out_their_outputs_and_args_in_bit_order() {
+        let p = mparams(0.0, 0.0, 1.0, 0.0, 0.0, 0.0);
+        let m = Some([0.5, 0.1, NAN, NAN, 0.01, 0.0]);
+        let f = Some([0.05, 0.0, 0.0, 0.0, 0.0]);
+        for (m, f, n_args, n_out) in [(m, None, 13, 20), (None, f, 14, 19), (m, f, 16, 24)] {
+            let b = mbroker(p, None, m, f);
+            assert_eq!((b.args().len(), b.n_out()), (n_args, n_out));
+            assert!(b.check_version(MARGIN_VERSION).is_ok());
+            let e = b.check_version(MARGIN_VERSION - 1).unwrap_err();
+            assert!(e.contains("needs IR 16 or later (this file is IR 15)"), "{e}");
+        }
+        // a reversing broker with margin has two exit slots (design 0022, D14); with financing alone it doesn't
+        let mut r = p;
+        r[0] = 1.0;
+        assert_eq!(mbroker(r, None, m, None).n_out(), 18 + 5);
+        assert_eq!(mbroker(r, None, None, f).n_out(), 15 + 4);
+        // the packed outputs: margin's after the 15, financing's after margin's
+        let mut b = mbroker(p, None, m, f);
+        let o = mbar(&mut b, [100.0; 4], -1.0, NAN, NAN, NAN, T0, NAN, 0.0);
+        let packed = b.outputs();
+        assert_eq!(packed.len(), 24);
+        assert!(packed[..15].iter().zip(&o[..15]).all(|(a, b)| crate::panel_tests::same(*a, *b)));
+        assert!(packed[15..20].iter().zip(&o[O_MARGIN..O_MARGIN + 5]).all(|(a, b)| crate::panel_tests::same(*a, *b)));
+        assert_eq!(&packed[20..], &o[O_FINANCING..]);
+        assert_eq!(packed[23], 1.0, "a NaN borrow rate refuses the short");
+        // capacity, margin and financing: every output, in bit order (no packing)
+        let blocks = Blocks { capacity: Capacity::new(INF, 0.0, 0.0).ok(), margin: m.map(|m| Margin::new(&m).unwrap()),
+                              financing: f.map(|f| Financing::new(&f).unwrap()) };
+        let all = Broker::with_blocks(&[0; N_ARGS_MAX], &p, None, blocks).unwrap();
+        assert_eq!((all.n_out(), all.in_place), (N_OUT, true));
+    }
+
+    #[test]
+    fn margin_and_financing_params_are_checked() {
+        for bad in [[0.0, 0.0, NAN, NAN, 0.0, 0.0], [-0.5, 0.1, NAN, NAN, 0.0, 0.0], [0.5, 0.6, NAN, NAN, 0.0, 0.0],
+                    [2.0, 1.0, NAN, NAN, 0.0, 0.0], [0.5, -0.1, NAN, NAN, 0.0, 0.0], [INF, 0.1, NAN, NAN, 0.0, 0.0],
+                    [0.5, 0.1, 0.1, 0.2, 0.0, 0.0], [0.5, 0.1, NAN, 0.6, 0.0, 0.0], [0.5, 0.1, 0.0, NAN, 0.0, 0.0],
+                    [0.5, 0.1, NAN, NAN, -0.01, 0.0], [0.5, 0.1, NAN, NAN, NAN, 0.0], [0.5, 0.1, NAN, NAN, 0.0, 0.5],
+                    [0.5, 0.1, NAN, NAN, 0.0, 2.0], [NAN, 0.1, NAN, NAN, 0.0, 0.0]] {
+            assert!(Margin::new(&bad).is_err(), "{bad:?}");
+        }
+        assert!(Margin::new(&[1e-9, 0.0, 3.0, 0.999, 0.0, 1.0]).is_ok());
+        assert!(Margin::new(&[0.5, 0.1]).is_err());
+        let h = 3_600_000_000.0;
+        for bad in [[-0.1, 0.0, 0.0, 0.0, 0.0], [0.0, NAN, 0.0, 0.0, 0.0], [0.0, 0.0, INF, 8.0 * h, h],
+                    [0.0, 0.0, 0.0001, 0.0, h], [0.0, 0.0, 0.0001, 8.0 * h, 0.0], [0.0, 0.0, 0.0, 8.0 * h, 0.0],
+                    [0.0, 0.0, 0.0, 1.5, h], [0.0, 0.0, 0.0, -h, h], [0.0, 0.0, 0.0, 0.0, -1.0],
+                    [0.0, 0.0, 0.0, 0.0, 9_007_199_254_740_992.0]] {
+            assert!(Financing::new(&bad).is_err(), "{bad:?}");
+        }
+        for good in [[0.0, 0.0, 0.0, 0.0, 0.0], [0.05, 0.08, -0.0003, 8.0 * h, h], [0.0, 0.0, 0.0, 0.0, h]] {
+            assert!(Financing::new(&good).is_ok(), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn the_flag_word_at_ir_16() {
+        for (word, bits) in [("4", 4), ("8", 8), ("12", 12), ("13", 13), ("5", 5), ("9", 9)] {
+            assert_eq!(parse_flag_word(word, 16), Ok(bits));
+        }
+        let err = |t: &str, v: u32| parse_flag_word(t, v).unwrap_err();
+        assert!(err("4", 15).contains("bit 2, margin (design 0022), needs IR 16 or later (this file is IR 15)"));
+        assert!(err("8", 15).contains("bit 3, financing (design 0022), needs IR 16 or later"));
+        assert!(err("2", 16).contains("bit 1, split adjustment (design 0020), needs IR 18"));
+        assert!(err("16", 16).contains("bit 4, cash dividends (design 0020), needs IR 18"));
+        assert!(err("32", 16).contains("bit 5, worst fill (design 0026), isn't in any IR version"));
+        assert!(err("64", 16).contains("bit 6, delay (design 0026), isn't in any IR version"));
+        assert!(err("140", 16).contains("reserved bits (0x80)"));
+        assert_eq!(flagged_params(1), N_PARAMS_CAPACITY);
+        assert_eq!((flagged_params(4), flagged_params(8), flagged_params(13)), (24, 23, 32));
+    }
+
+    #[test]
+    fn a_margin_broker_saves_its_rates_and_financing() {
+        let m = Some([0.5, 0.1, 0.6, 0.2, 0.01, 0.0]);
+        let f = Some([0.05, 0.08, 0.0001, 8.0 * 3_600_000_000.0, 3_600_000_000.0]);
+        let p = mparams(1.0, 2.0, 2.0, 0.0, 0.0005, 0.0);
+        let mut b = mbroker(p, None, m, f);
+        let rows = [([100.0; 4], 1.0, 0.25, 0.2, 50.0, 1.0), ([101.0, 103.0, 99.0, 102.0], 0.0, NAN, 0.3, 9.0, NAN),
+                    ([102.0, 104.0, 101.0, 103.0], -1.0, 0.4, NAN, 7.0, 2.0)];
+        for (i, (bar, e, im, mm, brw, fund)) in rows.into_iter().enumerate() {
+            mbar(&mut b, bar, e, NAN, im, mm, T0 + i as f64 * 3_600_000_000.0, brw, fund);
+        }
+        let mut bytes = [0u8; 512];
+        let mut w = Writer::new(&mut bytes);
+        b.save(&mut w);
+        let n = w.written();
+        let mut plain = Writer::new(&mut []);
+        Broker::new(&[0; N_ARGS], &p).unwrap().save(&mut plain);
+        assert_eq!(n, plain.written() + 8 * (4 + 6), "four rates and six financing values");
+        let mut again = mbroker(p, None, m, f);
+        again.load(&mut Reader::body(&bytes[..n])).unwrap();
+        let t = T0 + 3.0 * 3_600_000_000.0;
+        let a = mbar(&mut b, [104.0, 106.0, 103.0, 105.0], 0.0, NAN, NAN, NAN, t, 20.0, 1.5);
+        let r = mbar(&mut again, [104.0, 106.0, 103.0, 105.0], 0.0, NAN, NAN, NAN, t, 20.0, 1.5);
+        assert!(a.iter().zip(&r).all(|(x, y)| crate::panel_tests::same(*x, *y)), "{a:?} != {r:?}");
+        assert!(a[O_FINANCING] != 0.0 && a[O_FINANCING + 1] != 0.0);
     }
 }

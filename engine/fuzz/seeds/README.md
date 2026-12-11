@@ -17,3 +17,7 @@ any text that isn't a table.
 `from_ir/capacity_flag_word` is a whole program too (IR 15, design 0021):
 `tests/golden/v15_capacity.weir-ir`, whose broker line has design 0022's flag
 word, for the parser's flag-word and capacity paths.
+
+`from_ir/margin_flag_word` is a whole program too (IR 16, design 0022):
+`tests/golden/v16_margin.weir-ir`, whose broker line sets the flag word's
+margin and financing bits, for the parser's checks of their params.
