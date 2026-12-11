@@ -2,7 +2,7 @@
 search is counted?
 
     python fetch_data.py       # once: the data strategies.py uses
-    python sweeps.py           # prints the report and writes sweep_results.txt (about 4 minutes on 4 vCPUs)
+    python sweeps.py           # prints the report and writes sweep_results.txt (about 5 minutes on 4 vCPUs)
     python sweeps.py --only ut --workers 2
 
 strategies.py runs each strategy at its published setting. Here each runs over a grid around it with
@@ -28,12 +28,11 @@ The grids, fixed before the first run (design 0017, §7.3: the search itself mus
 
 Walk-forward is anchored, with one year of first training and 90-day (quarterly) tests, the setting with the best
 training Sharpe picked among those with at least 10 trades closed in the window, and the switching cost from the
-picks' holdings (design 0017 phase 3's default). The random-entry control compares the best with the best: 100
-runs, each the best Sharpe among up to 200 sampled settings given random entries (each with its own count and
-sides, after the first 50 bars), against the real best of the same sample. Its figures are printed but not
-interpreted: phase 3's control draws each setting's random entries independently while the real settings are
-correlated, so it compares the real best with the best of many more effective trials (a fix is pending: design
-0017 §16, open items).
+picks' holdings (design 0017 phase 3's default). The random-entry control compares the best with the best
+(design 0017 §17): up to 200 sampled settings, each rerun on its real entries rebuilt from its fills, and 100
+runs in which one shared circular shift moves every sampled setting's entries by the same number of bars (in the
+bars after the first 50), each run keeping the best Sharpe; the real best of the same sample's reruns is ranked
+against those maxima.
 
 The signals and strategies restate strategies.py's and ut_bot.py's with their constants as parameters: at the
 published setting each factory gives the study's own program, text for text (checked when the script starts),
@@ -402,14 +401,14 @@ def describe(spec, sw, rep, wf, ctl, check, wall, workers, say) -> None:
             f"from {w['test_start'].iloc[0]:%Y-%m-%d}, {wf['picks']} distinct pick{'s' if wf['picks'] != 1 else ''}, switching costs "
             f"{w['switch_cost'].sum() * 100:.3f}% of equity in all")
     if ctl is not None:
-        say(f"      best-vs-best random-entry control ({len(ctl['runs'])} runs, a sample of {len(ctl['sample'])} settings, "
-            f"{ctl['with_entries']} with entries, {ctl['backtests']:,} backtests): the sample's best has Sharpe "
-            f"{ctl['sharpe']:+.2f} (setting {fmt_setting(sw.settings[ctl['best']])}); random entries' best per run: "
-            f"median {ctl['median']:+.2f}, middle 90% {ctl['p5']:+.2f} to {ctl['p95']:+.2f}; "
-            f"the real best beats {ctl['percentile']:.0f}% of them")
-        say("      control caveat: not interpreted. Phase 3's control draws each setting's random entries independently "
-            "while the real settings are correlated, so it compares the real best with the best of many more "
-            "effective trials; a fix is pending (design 0017 §16, open items)")
+        same = ctl["sharpe"] == ctl["table_sharpe"]
+        say(f"      best-vs-best random-entry control ({len(ctl['runs'])} runs of one shared shift of the sampled "
+            f"settings' real entries, a sample of {len(ctl['sample'])} settings, {ctl['with_entries']} with entries, "
+            f"{ctl['backtests']:,} backtests): the sample's best has Sharpe {ctl['sharpe']:+.2f} on its rebuilt "
+            f"entries (setting {fmt_setting(sw.settings[ctl['best']])}; "
+            + ("its backtest's, exactly" if same else f"its backtest: {ctl['table_sharpe']:+.2f}")
+            + f"); shifted entries' best per run: median {ctl['median']:+.2f}, middle 90% {ctl['p5']:+.2f} to "
+            f"{ctl['p95']:+.2f}; the real best beats {ctl['percentile']:.0f}% of them")
     for n in rep["notes"]:
         say(f"      note: {n}")
 

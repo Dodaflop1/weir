@@ -9,6 +9,7 @@ use crate::kernels::{BarsSince, BinOp, CumExt, CumSum, Ema, ExpStats, FFill, Fix
                      TimeVar, Timed, UnOp, NAN, TF_COUNT, TF_DATE, TF_FRESH};
 use crate::kernels::{binary, select, unary};
 use crate::portfolio::{self, Portfolio};
+use crate::rolling::{Co, Order, RollCo, RollMeanDev, RollOrder, RollWeighted, TimeCo, TimeOrder};
 use crate::snapshot::{Reader, SnapshotError, Writer};
 use crate::stream::run_row;
 
@@ -29,9 +30,17 @@ use crate::stream::run_row;
 /// IR 12 is IR 11 plus higher timeframes (design 0018, phase 3): `calendar`
 /// tables before `nodes`, the `tf` op and the `on <node>` gate. IR 13 is IR
 /// 12 plus the `fresh` accessor, `tf` kind 7 (design 0018, phase 4), which IR
-/// 12 reserved and refused.
+/// 12 reserved and refused. IR 14 is IR 13 plus design 0019's rolling ops:
+/// order statistics (`rord`, `trord`), co-moments and regression (`rco`,
+/// `trco`), the mean deviation (`rmdev`) and fixed-weight sums (`rwsum`).
+/// IR 15 is IR 14 plus capacity brokers (design 0021, `broker::CAPACITY_VERSION`):
+/// a `broker` line with design 0022's flag word after the tick pair, bit 0
+/// set, three more params and args, and 22 outputs.
 pub(crate) const MIN_VERSION: u32 = 1;
-pub(crate) const MAX_VERSION: u32 = 13;
+pub(crate) const MAX_VERSION: u32 = 15;
+
+/// The most inputs a program may have (far above what any signal declares).
+pub(crate) const MAX_INPUTS: usize = 1 << 16;
 
 /// The first version with declaration lines (`input`, `output`, `signal`, `writer`, `derived`).
 pub(crate) const DECLS_VERSION: u32 = 7;
@@ -54,6 +63,12 @@ pub(crate) const TIMEFRAMES_VERSION: u32 = 12;
 
 /// The first version with `fresh`, `tf` kind 7 (design 0018, phase 4).
 pub(crate) const FRESH_VERSION: u32 = 13;
+
+/// The first version with design 0019's rolling ops (`rord`, `trord`, `rco`, `trco`, `rmdev`, `rwsum`).
+pub(crate) const ROLLING_VERSION: u32 = 14;
+
+/// Design 0019's ops (IR 14).
+const ROLLING_OPS: [&str; 6] = ["rord", "trord", "rco", "trco", "rmdev", "rwsum"];
 
 /// A parse error: the 1-based line it is on (0 when it is about the whole
 /// text) and a message. `unsupported` names a well-formed feature this engine
@@ -89,8 +104,8 @@ pub(crate) enum Op {
     Scan(Box<Scan>),
     /// Output j of the multi-output node at index `i - j`; written by that node.
     Slot(usize),
-    /// The order layer's broker (#14): 15 outputs, or 18 with two exit slots
-    /// (design 0016), like a scan.
+    /// The order layer's broker (#14): 15 outputs, 18 with two exit slots
+    /// (design 0016), or 22 with capacity (design 0021), like a scan.
     Broker(Box<Broker>),
     /// A cross-sectional op (design 0004): one value per lane from every
     /// present lane's value at the same row.
@@ -100,6 +115,9 @@ pub(crate) enum Op {
     Portfolio(Box<Portfolio>),
     /// A higher timeframe's accessor (design 0018): the value, then the timestamp.
     Tf(Box<Tf>, usize, usize),
+    /// Co-moments and regression (design 0019): `y`, `x` (a constant NaN
+    /// without `x=`), and the timestamp of a time window.
+    Co(Box<Co>, usize, usize, Option<usize>),
     /// A stateful node on a higher timeframe (design 0018, D7): it steps only
     /// on the rows where its gate is true, and holds its outputs in between.
     Gated(Box<Gated>),
@@ -185,7 +203,7 @@ fn pure_body(ops: &[Op], k: usize) -> Option<Vec<Ins>> {
             Op::Bin(b, x, y) => Ins::Bin(b, d, x, y),
             Op::Where(c, x, y) => Ins::Where(d, c, x, y),
             Op::St(..) | Op::Fixed(..) | Op::Tw(..) | Op::Scan(_) | Op::Slot(_) | Op::Broker(_) | Op::Cs(_)
-            | Op::Portfolio(_) | Op::Tf(..) | Op::Gated(_) => {
+            | Op::Portfolio(_) | Op::Tf(..) | Op::Gated(_) | Op::Co(..) => {
                 return None
             }
         });
@@ -298,6 +316,7 @@ pub(crate) fn reserve_time_windows(ops: &mut [Op], n: usize) {
 fn reserve_one(op: &mut Op, n: usize) {
     match op {
         Op::Tw(k, ..) => k.reserve(n),
+        Op::Co(k, ..) => k.reserve(n),
         Op::Scan(sc) => reserve_time_windows(&mut sc.ops, n),
         Op::Gated(g) => reserve_one(&mut g.op, n),
         _ => {}
@@ -316,6 +335,7 @@ fn tag(op: &Op) -> u8 {
         Op::Cs(c) if matches!(c.op, CsOp::Account { .. }) => 42,
         Op::Portfolio(_) => 43,
         Op::Tf(..) => Tf::TAG,
+        Op::Co(k, ..) => k.tag(),
         Op::Gated(g) => tag(&g.op),
         Op::Input(_) | Op::Const(_) | Op::Un(..) | Op::Bin(..) | Op::Where(..) | Op::Slot(_) | Op::Cs(_) => 0,
     }
@@ -344,6 +364,7 @@ fn save_op(op: &Op, w: &mut Writer) {
         // never stepped (0 lanes): the panel's portfolio follows the lanes
         Op::Portfolio(p) => p.save(w),
         Op::Tf(k, ..) => k.save(w),
+        Op::Co(k, ..) => k.save(w),
         Op::Gated(g) => {
             save_op(&g.op, w);
             w.f64s(&g.held);
@@ -372,6 +393,7 @@ fn load_op(op: &mut Op, r: &mut Reader) -> Result<(), SnapshotError> {
         Op::Cs(c) if matches!(c.op, CsOp::Account { .. }) => c.held = r.f64()?,
         Op::Portfolio(p) => p.load(r)?,
         Op::Tf(k, ..) => k.load(r)?,
+        Op::Co(k, ..) => k.load(r)?,
         Op::Gated(g) => {
             load_op(&mut g.op, r)?;
             r.f64s_into(&mut g.held)?;
@@ -474,6 +496,9 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
             if count == 0 {
                 return Err(perr(ln, format!("`{head}` needs at least one index")));
             }
+            if count > line.len() {
+                return Err(perr(ln, format!("{count} indices is more than the line holds")));
+            }
             let mut idx = Vec::with_capacity(count);
             for _ in 0..count {
                 let i = parse_usize(tok.next(), "index", ln)?;
@@ -486,6 +511,11 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
             return Ok((ops, idx));
         }
         let nargs = parse_usize(tok.next(), "arg count", ln)?;
+        // each argument and parameter takes at least two bytes of the line: a count beyond that can't be
+        // right, and mustn't become an allocation's size
+        if nargs > line.len() {
+            return Err(perr(ln, format!("{nargs} args is more than the line holds")));
+        }
         let mut args = Vec::with_capacity(nargs);
         for _ in 0..nargs {
             let a = parse_usize(tok.next(), "arg", ln)?;
@@ -495,6 +525,9 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
             args.push(a);
         }
         let np = parse_usize(tok.next(), "param count", ln)?;
+        if np > line.len() {
+            return Err(perr(ln, format!("{np} params is more than the line holds")));
+        }
         let op = {
             let tokens = (0..np).map(|_| tok.next().ok_or_else(|| perr(ln, "missing param")));
             if matches!(head, "iadd" | "isub" | "imul" | "icumsum" | "irsum" | "t2p" | "p2t") {
@@ -521,6 +554,10 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
                 let scale = if tick == ["0", "0"] { None } else { Some(tick_scale("broker", tick[0], tick[1], ln)?) };
                 let b = Broker::with_ticks(&args, &params, scale).map_err(|e| perr(ln, e))?;
                 Op::Broker(Box::new(b))
+            } else if head == "broker" && np > broker::N_PARAMS + 2 {
+                // design 0022's flag word after the tick pair: its bits fix every other count of the line
+                let tokens = tokens.collect::<Res<Vec<_>>>()?;
+                make_flagged_broker(&args, &tokens, version, ln)?
             } else {
                 let params: Vec<f64> = tokens.map(|p| p?.parse().map_err(|_| perr(ln, "bad param")))
                     .collect::<Res<_>>()?;
@@ -536,6 +573,8 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
                     Op::Portfolio(Box::new(Portfolio::new(&args, &params).map_err(|e| perr(ln, e))?))
                 } else if head == "tf" {
                     make_tf(&args, &params, &ops, tables, depth, version, ln)?
+                } else if ROLLING_OPS.contains(&head) {
+                    make_rolling(head, &args, &params, version, ln)?
                 } else {
                     match head {
                         "scan" => {
@@ -657,6 +696,88 @@ fn make_tf(a: &[usize], p: &[f64], ops: &[Op], tables: &[Table], depth: usize, v
     Ok(Op::Tf(Box::new(Tf::new(kind, mode == 1.0, period, origin, bar, table)), a[0], a[1]))
 }
 
+/// One of design 0019's ops (§5.2): IR 14.
+///
+/// - `rord <x>` and `trord <x> <t>`: params `kind` (0 median, 1 quantile,
+///   2 rank), `n` (or the window in µs), `q` in [0, 1], `interp` (0 to 5,
+///   `nearest_rank` being 5), `method` (0 to 2), `ascending` and `pct` (0 or 1).
+/// - `rco <y> <x>` and `trco <y> <x> <t>`: params `kind` (0 cov, 1 corr,
+///   2 slope, 3 intercept, 4 fitted, 5 residual, 6 r2), `n` (at least 2) or the
+///   window, `has_x` (0 or 1; without it, `x` is ignored).
+/// - `rmdev <x>`: `n`. `rwsum <x>`: `n`, then the `n` weights, oldest first, finite.
+fn make_rolling(op: &str, a: &[usize], p: &[f64], version: u32, ln: usize) -> Res<Op> {
+    if version < ROLLING_VERSION {
+        return Err(perr(ln, format!("`{op}` needs IR {ROLLING_VERSION} or later (this file is IR {version})")));
+    }
+    let (nargs, nparams) = match op {
+        "rord" => (1, 7),
+        "trord" => (2, 7),
+        "rco" => (2, 3),
+        "trco" => (3, 3),
+        "rmdev" => (1, 1),
+        _ => (1, p.first().map_or(0, |&n| if n >= 1.0 && n.fract() == 0.0 && n < 1e9 { n as usize + 1 } else { 0 })),
+    };
+    if a.len() != nargs {
+        return Err(perr(ln, format!("`{op}` takes {nargs} args, got {}", a.len())));
+    }
+    if p.len() != nparams || nparams == 0 {
+        return Err(perr(ln, match op {
+            "rwsum" => "`rwsum` takes a window n of at least 1, then n weights".to_string(),
+            _ => format!("`{op}` takes {nparams} params, got {}", p.len()),
+        }));
+    }
+    let code = |v: f64, max: u8, what: &str| -> Res<u8> {
+        if v >= 0.0 && v.fract() == 0.0 && v <= f64::from(max) {
+            Ok(v as u8)
+        } else {
+            Err(perr(ln, format!("`{op}`: invalid {what} {v} (0 to {max})")))
+        }
+    };
+    let timed = op.starts_with('t');
+    Ok(match op {
+        "rord" | "trord" => {
+            let kind = code(p[0], 2, "kind")?;
+            let q = p[2];
+            if !(0.0..=1.0).contains(&q) {
+                return Err(perr(ln, format!("`{op}`: q {q} is outside 0 to 1")));
+            }
+            let interp = code(p[3], 5, "interpolation")?;
+            let method = code(p[4], 2, "rank method")?;
+            let ascending = code(p[5], 1, "ascending flag")? == 1;
+            let pct = code(p[6], 1, "pct flag")? == 1;
+            if timed {
+                let w = duration(&p[1..], ln)?;
+                Op::Tw(Timed::Order(TimeOrder::new(w, Order::new(kind, q, interp, method, ascending, pct, 0))), a[0], a[1])
+            } else {
+                let n = window(&p[1..], ln)?;
+                let o = Order::new(kind, q, interp, method, ascending, pct, n);
+                Op::St(Stateful::RollOrder(RollOrder::new(n, o)), a[0])
+            }
+        }
+        "rco" | "trco" => {
+            let kind = code(p[0], 6, "kind")?;
+            let has_x = code(p[2], 1, "has_x flag")? == 1;
+            if timed {
+                Op::Co(Box::new(Co::Time(TimeCo::new(kind, duration(&p[1..], ln)?, has_x))), a[0], a[1], Some(a[2]))
+            } else {
+                let n = window(&p[1..], ln)?;
+                if n < 2 {
+                    return Err(perr(ln, format!("`{op}` needs a window of at least 2")));
+                }
+                Op::Co(Box::new(Co::Roll(RollCo::new(kind, n, has_x))), a[0], a[1], None)
+            }
+        }
+        "rmdev" => Op::St(Stateful::RollMeanDev(RollMeanDev::new(window(p, ln)?)), a[0]),
+        _ => {
+            let w = &p[1..];
+            if let Some(bad) = w.iter().find(|v| !v.is_finite()) {
+                return Err(perr(ln, format!("`rwsum`: weight {bad} is not finite")));
+            }
+            Op::St(Stateful::RollWeighted(RollWeighted::new(w.to_vec())), a[0])
+        }
+    })
+}
+
 /// `op` gated by node `g` (`on <g>`, design 0018, D7): a stateful node, and a
 /// completed `tf ... closed` node defined before it.
 fn gated(op: Op, g: usize, ops: &[Op], depth: usize, ln: usize) -> Res<Op> {
@@ -668,7 +789,7 @@ fn gated(op: Op, g: usize, ops: &[Op], depth: usize, ln: usize) -> Res<Op> {
         Some(_) => return Err(perr(ln, format!("gate %{g} is not a completed `tf ... closed` node"))),
         None => return Err(perr(ln, format!("gate %{g} is not defined before the node"))),
     }
-    if !matches!(op, Op::St(..) | Op::Fixed(..) | Op::Tw(..) | Op::Scan(_)) {
+    if !matches!(op, Op::St(..) | Op::Fixed(..) | Op::Tw(..) | Op::Scan(_) | Op::Co(..)) {
         return Err(perr(ln, "only a stateful node can have a gate (`on`)"));
     }
     let n = op.n_outputs();
@@ -778,6 +899,34 @@ fn tick_scale(op: &str, p: &str, q: &str, ln: usize) -> Res<TickScale> {
     }
     p.ok().zip(q.ok()).and_then(|(p, q)| TickScale::new(p, q))
         .ok_or_else(|| perr(ln, format!("`{op}`: tick components must be at most 2^53")))
+}
+
+/// A broker line with design 0022's flag word (§5.1 there): the 15 params, the
+/// tick pair (`0 0` off a grid), the flag word, then each set bit's params in
+/// bit order. The word is read first and every count (params and args) follows
+/// from its bits, never from the line's length. This engine runs bit 0,
+/// capacity (design 0021, IR 15): 3 more params (max participation, `k`, the
+/// open reference) and 3 more args (the open reference volume, `volume`, the
+/// delisting flag). Any other bit is refused: one this file's IR can't have
+/// says which IR it needs, a reserved one is refused as such.
+fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize) -> Res<Op> {
+    let flags = broker::parse_flag_word(tokens[broker::N_PARAMS + 2], version).map_err(|e| perr(ln, e))?;
+    let want = broker::N_PARAMS + 3 + if flags & broker::FLAG_CAPACITY != 0 { 3 } else { 0 };
+    if tokens.len() != want {
+        return Err(perr(ln, format!("`broker` with flag word {flags} has {want} params, not {}", tokens.len())));
+    }
+    let number = |p: &&str| p.parse::<f64>().map_err(|_| perr(ln, "bad param"));
+    let params = tokens[..broker::N_PARAMS].iter().map(number).collect::<Res<Vec<f64>>>()?;
+    let (p, q) = (tokens[broker::N_PARAMS], tokens[broker::N_PARAMS + 1]);
+    let scale = if (p, q) == ("0", "0") { None } else { Some(tick_scale("broker", p, q, ln)?) };
+    let block = tokens[broker::N_PARAMS + 3..].iter().map(number).collect::<Res<Vec<f64>>>()?;
+    let capacity = match block[..] {
+        [cap, k, open_from] => Some(broker::Capacity::new(cap, k, open_from).map_err(|e| perr(ln, e))?),
+        _ => None,
+    };
+    let b = Broker::with_options(args, &params, scale, capacity).map_err(|e| perr(ln, e))?;
+    b.check_version(version).map_err(|e| perr(ln, e))?;
+    Ok(Op::Broker(Box::new(b)))
 }
 
 fn make_fixed(op: &str, args: &[usize], params: &[&str], ln: usize) -> Res<Op> {
@@ -1129,6 +1278,11 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
         _ => return Err(perr(il + 1, "IR has no `inputs` line")),
     }
     let n_inputs = parse_usize(tok.next(), "input count", il + 1)?;
+    // IR 1-6 name no inputs, so their count alone sizes the program's input list: a bound keeps a tiny file
+    // from asking for gigabytes (IR 7 lists each input on its own line as well)
+    if n_inputs > MAX_INPUTS {
+        return Err(perr(il + 1, format!("{n_inputs} inputs is more than the {MAX_INPUTS} a program may have")));
+    }
     let mut next = lines.next();
     // IR 6: `lanes 1` marks a panel program. Name the first `cs_*` op it uses, else `lanes` itself.
     let mut lanes_line = None;
@@ -1248,10 +1402,11 @@ pub(crate) fn args_of(op: &Op) -> Vec<usize> {
         Op::Bin(_, a, b) | Op::Tw(_, a, b) => vec![*a, *b],
         Op::Where(c, a, b) => vec![*c, *a, *b],
         Op::Scan(s) => s.caps.clone(),
-        Op::Broker(b) => b.args.to_vec(),
+        Op::Broker(b) => b.args().to_vec(),
         Op::Cs(c) => c.args.to_vec(),
         Op::Portfolio(p) => p.args.to_vec(),
         Op::Tf(_, x, t) => vec![*x, *t],
+        Op::Co(_, y, x, t) => std::iter::once(*y).chain(std::iter::once(*x)).chain(*t).collect(),
         Op::Gated(g) => {
             let mut a = args_of(&g.op);
             a.push(g.gate);

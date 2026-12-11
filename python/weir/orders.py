@@ -25,7 +25,7 @@ from __future__ import annotations
 import inspect
 import math
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -34,21 +34,33 @@ from .compiler import _STATE, MULTI_OUT, LiveSignal, Signal, _ast_loc, _engine
 from .diagnostics import Diagnostic, WeirError
 from .expr import Expr, report
 from .ticks import MAX_TICKS
-from .units import Bool, Category, Notional, Price, Ratio, Volume, decimal_fraction, tick_text
+from .units import Bool, Category, Notional, Price, Ratio, Time, Volume, decimal_fraction, tick_text
 
 BROKER_OUTPUTS = engine_py.BROKER_OUTPUTS
 BROKER_TYPES = (Volume, Price, Notional, Notional, Price, Price, Ratio, Notional, Ratio, Bool, Price, Price,
-                Volume, Price, Bool, Price, Ratio, Notional)
-# 15 outputs, or 18 for a broker with a second exit slot (design 0016, D3)
+                Volume, Price, Bool, Price, Ratio, Notional, Volume, Volume, Volume, Notional,
+                Price, Notional, Ratio, Ratio, Notional, Notional, Notional, Notional, Ratio)
+BROKER_TYPE = dict(zip(engine_py.BROKER_OUTPUTS, BROKER_TYPES))
+# 15 outputs, 18 for a broker with a second exit slot (design 0016, D3), 22 with capacity (design 0021, D13)
 MULTI_OUT["broker"] = engine_py.broker_outputs
 ONE_EXIT = engine_py.ONE_EXIT_OUTPUTS
+TWO_EXIT = engine_py.TWO_EXIT_OUTPUTS
 # the second exit slot's values on a bar without a second exit, and on every bar of a 15-output broker
 EXIT2_EMPTY = {"exit2_price": math.nan, "exit2_reason": 0.0, "exit2_pnl": math.nan}
+# design 0021's four columns on every bar of a broker without capacity
+CAPACITY_EMPTY = {"entry_req": math.nan, "exit_qty": math.nan, "exit2_qty": math.nan, "impact": 0.0}
+# design 0022's columns on every bar of a broker without margin, or without financing
+MARGIN_EMPTY = {"liq_price": math.nan, "maintenance": math.nan, "margin_capped": 0.0, "margin_clamped": 0.0,
+                "forgiven": 0.0}
+FINANCING_EMPTY = {"funding": 0.0, "borrow": 0.0, "carry": 0.0, "borrow_refused": 0.0}
+COLUMN_EMPTY = {**EXIT2_EMPTY, **CAPACITY_EMPTY, **MARGIN_EMPTY, **FINANCING_EMPTY}
 # a strategy with sleeves (design 0004, phase 5) adds the account's totals: output -> broker output summed
 ACCOUNT_OUTPUTS = {"account_equity": "equity", "account_cash": "cash"}
 # cash, qty, avg, entry commission, pending side/limit/exit/stop/target, stop, target, pinned
-_STATE["broker"] = lambda params: 12
-EXIT_REASONS = {1.0: "stop", 2.0: "target", 3.0: "exit", 4.0: "reverse", 5.0: "close"}
+_STATE["broker"] = lambda params: (12 + engine_py.broker_capacity(params)  # 0021: and `exiting`
+                                   + 4 * engine_py.broker_margin(params) + 6 * engine_py.broker_financing(params))
+EXIT_REASONS = {1.0: "stop", 2.0: "target", 3.0: "exit", 4.0: "reverse", 5.0: "close", 6.0: "rest",
+                7.0: "liquidation"}
 OHLC = ("open", "high", "low", "close")
 
 
@@ -117,6 +129,29 @@ class Orders:
         beyond it (the low below it for a long, the high above it for a short;
         checked at each close from the fill bar on), the target moves to the
         entry price for the rest of the trade.
+    open_volume
+        With ``capacity=`` (design 0021): the volume that caps fills at the
+        next open, a ``Volume`` series read at this bar's close, like every
+        other field (default: the ``volume`` input, i.e. this bar's volume).
+        ``rolling_mean(volume, 20)`` gives a smoother reference. A fill inside
+        the bar or at its close is capped by that bar's own ``volume``.
+    initial_margin, maintenance_margin
+        With ``margin=`` (design 0022): per-bar margin rates (``Ratio``,
+        fractions of notional), read at each close, for longs, and for shorts
+        unless ``Margin(initial_short=, maintenance_short=)`` is given (an
+        explicit short constant wins). A NaN falls back to the side's
+        constant; a value out of range is treated as missing there (the
+        constant applies) and counted (W0916).
+    borrow
+        Percent a year to borrow the instrument for a short (``Ratio``), read
+        at each close; NaN means "not borrowable": a short entry decided on
+        that bar is refused and counted, and a short already open accrues at
+        the decorator's ``borrow_pct``. Needs ``borrow_pct=``.
+    funding
+        The perpetual funding per unit held on each bar (a ``Price``):
+        ``fillna(new_sum(rate * mark), 0)`` over the bar's settlements, rates
+        as fractions, positive when longs pay (``weir.margin.funding_per_bar``
+        builds it from a venue's events). A NaN is 0. Needs ``bar=``.
 
     With ticked prices (``Price(tick=...)``), a float level goes on the grid
     when it is placed, as TradingView's broker does: a level reached by a rise
@@ -128,15 +163,20 @@ class Orders:
     """
 
     def __init__(self, entry, *, exit=None, stop=None, target=None, when_in_position="ignore", frozen=False,
-                 entry_type="market", exit_on_close=None, breakeven=None):
+                 entry_type="market", exit_on_close=None, breakeven=None, open_volume=None, initial_margin=None,
+                 maintenance_margin=None, borrow=None, funding=None):
         self.entry, self.exit, self.stop, self.target = entry, exit, stop, target
         self.when_in_position, self.frozen = when_in_position, frozen
         self.entry_type, self.exit_on_close, self.breakeven = entry_type, exit_on_close, breakeven
+        self.open_volume = open_volume
+        self.initial_margin, self.maintenance_margin = initial_margin, maintenance_margin
+        self.borrow, self.funding = borrow, funding
 
     def replace(self, **kw) -> "Orders":
         f = dict(exit=self.exit, stop=self.stop, target=self.target, when_in_position=self.when_in_position,
                  frozen=self.frozen, entry_type=self.entry_type, exit_on_close=self.exit_on_close,
-                 breakeven=self.breakeven)
+                 breakeven=self.breakeven, open_volume=self.open_volume, initial_margin=self.initial_margin,
+                 maintenance_margin=self.maintenance_margin, borrow=self.borrow, funding=self.funding)
         f.update(kw)
         return Orders(kw.get("entry", self.entry), **{k: v for k, v in f.items() if k != "entry"})
 
@@ -191,6 +231,141 @@ class Costs:
     half_spread: float = 0.0
     slippage_ticks: int = 0
     half_spread_ticks: int = 0
+
+
+@dataclass(frozen=True)
+class Capacity:
+    """Fills capped by volume, with price impact (design 0021).
+
+    ``max_participation``: each bar's fills total at most this fraction of a
+    reference volume, in (0, 1], or None for no cap (impact only; a bar with
+    no usable volume still fills nothing, D3). A fill at the open is capped by
+    a volume known at the decision close (``Orders(open_volume=)``, by
+    default the decision bar's ``volume``); a fill inside the bar or at its
+    close by that bar's own ``volume``. All fills of a bar share one budget.
+    An entry's unfilled rest is cancelled; an exit's is carried to the next
+    open (reason ``rest``) until flat. A delisting close is never capped.
+
+    ``impact``: ``k``, the fraction of the price that trading the bar's whole
+    volume costs: a fill that brings the bar's filled total to ``u`` units of
+    a reference volume ``W`` moves its price by ``price * k * sqrt(u / W)``
+    against the trader, on top of slippage and half spread.
+
+    ``open_from="fill_bar"`` caps fills at the open by the fill bar's own
+    volume instead: a lookahead inside the bar, for measuring how much it
+    flatters a strategy. Every backtest warns, and ``live()`` refuses it."""
+    max_participation: float | None = 0.1
+    impact: float = 0.0
+    open_from: str = "decision"
+
+    def params(self) -> tuple:
+        cap = self.max_participation
+        if cap is not None and (isinstance(cap, bool) or not isinstance(cap, (int, float))
+                                or not 0.0 < float(cap) <= 1.0):
+            raise ValueError(f"max_participation must be a fraction in (0, 1], or None for no cap, not {cap!r}")
+        k = self.impact
+        if isinstance(k, bool) or not isinstance(k, (int, float)) or not 0.0 <= float(k) < math.inf:
+            raise ValueError(f"impact must be a finite number >= 0, not {k!r}")
+        mode = {"decision": 0.0, "fill_bar": 1.0}.get(self.open_from)
+        if mode is None:
+            raise ValueError(f'open_from must be "decision" or "fill_bar", not {self.open_from!r}')
+        return (math.inf if cap is None else float(cap), float(k), mode)
+
+
+def _finite(x, what, low=None, high=None, low_ok=True, high_ok=False) -> float:
+    if isinstance(x, bool) or not isinstance(x, (int, float, np.integer, np.floating)) or not math.isfinite(x):
+        raise ValueError(f"{what} must be a finite number, not {x!r}")
+    x = float(x)
+    if low is not None and (x < low or (x == low and not low_ok)):
+        raise ValueError(f"{what} must be {'>=' if low_ok else '>'} {low}, not {x!r}")
+    if high is not None and (x > high or (x == high and not high_ok)):
+        raise ValueError(f"{what} must be {'<=' if high_ok else '<'} {high}, not {x!r}")
+    return x
+
+
+@dataclass(frozen=True)
+class Margin:
+    """Initial and maintenance margin, and liquidation (design 0022).
+
+    ``initial`` and ``maintenance`` are fractions of a position's notional
+    (Binance's "20x" is ``initial=0.05``): an entry is cut to what the equity
+    supports at ``initial`` (W0914 when the cut is more than the commission's
+    room), and a position is liquidated in full when its equity reaches
+    ``maintenance`` times its notional, on the bar's adverse extreme, at the
+    exact level (or the open, on a gap), paying ``liquidation_fee_pct``
+    percent of the notional on top of the usual costs (exit reason
+    ``liquidation``). ``initial_short`` and ``maintenance_short`` margin shorts
+    differently (None: as longs). ``deficit="owe"`` (the default) keeps a
+    deficit left by a gap on the account; ``"forgive"`` floors the equity at 0
+    at the liquidation and counts the amount forgiven.
+
+    Requirements: ``0 < initial``, ``0 <= maintenance <= initial``,
+    ``maintenance < 1``, for each side. Per-bar rates come from
+    ``Orders(initial_margin=, maintenance_margin=)``."""
+    initial: float
+    maintenance: float
+    liquidation_fee_pct: float
+    initial_short: float | None = None
+    maintenance_short: float | None = None
+    deficit: str = "owe"
+
+    def params(self) -> tuple:
+        i = _finite(self.initial, "initial", low=0.0, low_ok=False)
+        m = _finite(self.maintenance, "maintenance", low=0.0, high=1.0)
+        i_s = i if self.initial_short is None else _finite(self.initial_short, "initial_short", low=0.0,
+                                                             low_ok=False)
+        m_s = m if self.maintenance_short is None else _finite(self.maintenance_short, "maintenance_short",
+                                                                low=0.0, high=1.0)
+        if m > i:
+            raise ValueError(f"maintenance ({m}) must be at most initial ({i})")
+        if m_s > i_s:
+            raise ValueError(f"the short side's maintenance ({m_s}) must be at most its initial ({i_s})")
+        fee = _finite(self.liquidation_fee_pct, "liquidation_fee_pct", low=0.0)
+        deficit = {"owe": 0.0, "forgive": 1.0}.get(self.deficit)
+        if deficit is None:
+            raise ValueError(f'deficit must be "owe" or "forgive", not {self.deficit!r}')
+        return (i, m, math.nan if self.initial_short is None else i_s,
+                math.nan if self.maintenance_short is None else m_s, fee / 100.0, deficit)
+
+
+def _duration_us(x, what) -> int:
+    """A duration (``"8h"``, ``"1D"``, a ``timedelta``, or microseconds as an int) in whole microseconds."""
+    import pandas as pd
+    if isinstance(x, (int, np.integer)) and not isinstance(x, bool):
+        us = int(x)
+    else:
+        try:
+            td = pd.Timedelta(x)
+        except (ValueError, TypeError):
+            raise ValueError(f"{what} must be a duration such as \"8h\" or \"1D\", not {x!r}") from None
+        if td.value % 1000:
+            raise ValueError(f"{what} must be a whole number of microseconds, not {x!r}")
+        us = td.value // 1000
+    if us <= 0:
+        raise ValueError(f"{what} must be positive, not {x!r}")
+    return us
+
+
+def _financing_params(borrow_pct, cash_pct, funding_pct, funding_every, bar) -> tuple | None:
+    """Design 0022's financing block (§5.1): borrow and carry (fractions a year), funding (a fraction per
+    settlement), the settlement grid and the bar (µs); None when no financing argument is given."""
+    if all(x is None for x in (borrow_pct, cash_pct, funding_pct, funding_every)):
+        # nothing to charge: `bar=` alone does nothing until `Orders(funding=)` reads it (``Strategy._margin_args``)
+        if bar is not None:
+            _duration_us(bar, "bar")
+        return None
+    b = 0.0 if borrow_pct is None else _finite(borrow_pct, "borrow_pct", low=0.0)
+    k = 0.0 if cash_pct is None else _finite(cash_pct, "cash_pct", low=0.0)
+    f = 0.0 if funding_pct is None else _finite(funding_pct, "funding_pct")
+    if (funding_pct is None) != (funding_every is None):
+        raise ValueError("funding_pct= and funding_every= go together: a rate per settlement and the settlement "
+                         "grid (e.g. funding_pct=0.01, funding_every=\"8h\")")
+    every = 0 if funding_every is None else _duration_us(funding_every, "funding_every")
+    if funding_pct is not None and bar is None:
+        raise ValueError("funding needs bar=, the bar length (e.g. bar=\"1D\"): it says which bar each "
+                         "settlement belongs to (design 0022, D10)")
+    bar_us = 0 if bar is None else _duration_us(bar, "bar")
+    return (b / 100.0, k / 100.0, f / 100.0, float(every), float(bar_us))
 
 
 def _reads_the_bar(e: Expr, open_: Expr, names: dict) -> str | None:
@@ -254,9 +429,27 @@ class Strategy(Signal):
 
     ENTRY_INPUT = "_entry"
     DELIST_INPUT = "_delist"
+    TIME_INPUT = "_t"
 
     def __init__(self, fn, name=None, *, fills="tradingview", size=None, costs=None, capital=10_000.0,
-                 sleeves=None, annotation_locals=None, _entries_from_data=False, _resolved_signature=None):
+                 sleeves=None, capacity=None, margin=None, borrow_pct=None, cash_pct=None, funding_pct=None,
+                 funding_every=None, bar=None, annotation_locals=None, _entries_from_data=False,
+                 _resolved_signature=None):
+        if capacity is not None and not isinstance(capacity, Capacity):
+            raise TypeError(f"capacity must be a Capacity(...) or None, not {type(capacity).__name__}")
+        self.capacity = capacity
+        self._capacity_params = capacity.params() if capacity is not None else None
+        if margin is not None and not isinstance(margin, Margin):
+            raise TypeError(f"margin must be a Margin(...) or None, not {type(margin).__name__}")
+        self.margin = margin
+        self._margin_params = margin.params() if margin is not None else None
+        # design 0022: financing (borrow, carry, funding), and the clock it accrues on
+        self.borrow_pct, self.cash_pct, self.funding_pct = borrow_pct, cash_pct, funding_pct
+        self.funding_every, self.bar = funding_every, bar
+        self._financing_params = _financing_params(borrow_pct, cash_pct, funding_pct, funding_every, bar)
+        self._funding_used = funding_pct is not None  # constant funding, or (once traced) an Orders(funding=) series
+        self._time_name = None
+        self._no_clock = False  # set when `bar=` was given but nothing reads the clock (see below)
         self._entries_from_data = _entries_from_data
         self._resolved_signature = _resolved_signature
         if sleeves is not None:
@@ -274,33 +467,56 @@ class Strategy(Signal):
         self.costs = costs if costs is not None else Costs()
         self.capital = float(capital)
         super().__init__(fn, name, annotation_locals=annotation_locals)
+        if self.bar is not None and self._financing_params is None and self._time_name == self.TIME_INPUT:
+            # `bar=` alone, and the rules return no `funding=`: nothing is charged, so the program is today's
+            # (no hidden clock, no financing block): compile it again without the clock
+            self._no_clock, self._time_name = True, None
+            super().__init__(fn, name, annotation_locals=annotation_locals)
 
     @property
     def bar_columns(self) -> list:
         """The columns of ``Result.bars``, ``PanelResult.bars`` and ``Step.values``:
-        the broker's 18, then the account's (with sleeves). A broker that can't
-        exit twice in a bar has 15 outputs; its second exit slot is filled in
-        empty (NaN, reason 0), so every strategy has one schema (design 0016, D3)."""
+        the broker's 31, then the strategy's extra outputs and the account's
+        (with sleeves). Every strategy has one schema: a column the broker
+        doesn't write is filled in empty (``COLUMN_EMPTY``). A broker that
+        can't exit twice in a bar has no second exit slot (NaN, reason 0;
+        design 0016, D3); one without ``capacity=`` has design 0021's four
+        columns as ``entry_req``, ``exit_qty``, ``exit2_qty`` NaN, ``impact`` 0;
+        one without margin or financing has design 0022's as ``liq_price`` and
+        ``maintenance`` NaN, every count and cumulative cost 0."""
         return list(BROKER_OUTPUTS) + list(self.output_names[self._broker_outputs:])
 
     @property
+    def _broker_names(self) -> tuple:
+        node = next(n for n in self.ir.nodes if n.op == "broker")
+        return engine_py.broker_output_names(node.params)
+
+    @property
     def _broker_outputs(self) -> int:
-        return len(BROKER_OUTPUTS) if self.ir.two_exits else ONE_EXIT
+        return len(self._broker_names)
 
     def _pad(self, out: np.ndarray) -> np.ndarray:
         """Engine outputs (k, ...) -> the rows of ``bar_columns``."""
-        if self.ir.two_exits:
+        names = self._broker_names
+        k = len(names)
+        if k == len(BROKER_OUTPUTS):
             return out
-        empty = np.empty((len(EXIT2_EMPTY),) + out.shape[1:])
-        empty[:] = np.array(list(EXIT2_EMPTY.values())).reshape((-1,) + (1,) * (out.ndim - 1))
-        return np.concatenate([out[:ONE_EXIT], empty, out[ONE_EXIT:]])
+        at = {n: j for j, n in enumerate(names)}
+        full = len(BROKER_OUTPUTS)
+        padded = np.empty((full + out.shape[0] - k,) + out.shape[1:])  # one copy of the outputs, as before
+        for i, n in enumerate(BROKER_OUTPUTS):
+            padded[i] = out[at[n]] if n in at else COLUMN_EMPTY[n]
+        padded[full:] = out[k:]
+        return padded
 
     def _pad_values(self, v: dict) -> dict:
         """One bar's outputs by name -> ``bar_columns`` order."""
-        if self.ir.two_exits:
+        names = self._broker_names
+        k = len(names)
+        if k == len(BROKER_OUTPUTS):
             return v
         items = list(v.items())
-        return dict(items[:ONE_EXIT] + list(EXIT2_EMPTY.items()) + items[ONE_EXIT:])
+        return {**{n: v[n] if n in v else COLUMN_EMPTY[n] for n in BROKER_OUTPUTS}, **dict(items[k:])}
 
     def _shape(self, out: np.ndarray, index, native: bool = False):
         """(k, T) engine output -> the ``bars`` frame (always pandas)."""
@@ -323,7 +539,9 @@ class Strategy(Signal):
         return self.capital / self.sleeves if self.sleeves else self.capital
 
     def _run_fn(self, args):
-        given = delist = None
+        given = delist = t = None
+        if self._time_name == self.TIME_INPUT:
+            args, t = args[:-1], args[-1]
         if self.sleeves:
             args, delist = args[:-1], args[-1]
         if self._entries_from_data:
@@ -337,6 +555,22 @@ class Strategy(Signal):
             return None
         ohlc = [args[names.index(n)] for n in OHLC]
         self._arg_names = {id(a): n for a, n in zip(args, names)}
+        if self._time_name is not None and self._time_name != self.TIME_INPUT:
+            t = args[names.index(self._time_name)]
+        volume = None
+        if self.capacity is not None:
+            if "volume" not in names:
+                report(_diag(f"strategy `{self.name}` has `capacity=` but no `volume` input", None, "missing input",
+                             ["capacity caps each bar's fills by its traded volume (design 0021, D2): add an input "
+                              "`volume: Volume`, in the instrument's units (shares, coins or contracts)",
+                              "a notional (quote) volume is converted to units in the data first, e.g. "
+                              "`quote_volume / close`"]))
+                return None
+            volume = args[names.index("volume")]
+            if volume.ty != Volume:
+                report(_diag(f"input `volume` must be a `Volume`, not `{volume.ty.name}`", self._input_loc("volume"),
+                             "wrong unit", ["annotate it `volume: Volume`, in the instrument's units"]))
+                return None
         price = ohlc[0].ty
         for n, a in zip(OHLC, ohlc):
             if a.ty != Price and a.ty.tick is None:
@@ -357,7 +591,7 @@ class Strategy(Signal):
             return None
         if given is not None:
             out = out.replace(entry=given)
-        return self._broker(ohlc, out, price, adv, delist)
+        return self._broker(ohlc, out, price, adv, delist, volume, t)
 
     def _series(self, v, what, ty, default):
         """An order field as a series of the expected unit (numbers become constants)."""
@@ -399,7 +633,7 @@ class Strategy(Signal):
             return 1.0, None
         return 1.0, self._series(v, what, Price, math.nan)
 
-    def _broker(self, ohlc, o: Orders, price, adv, delist=None):
+    def _broker(self, ohlc, o: Orders, price, adv, delist=None, volume=None, t=None):
         policy = {"ignore": 0.0, "reverse": 1.0}.get(o.when_in_position)
         if policy is None:
             report(_diag(f"unknown when_in_position={o.when_in_position!r}", None, "policy",
@@ -444,6 +678,25 @@ class Strategy(Signal):
         if self.size.mode == 3.0 and stop_mode == 0.0:
             report(_diag("risk() sizing needs a stop", None, "no stop", ["add `stop=` to the Orders"]))
             return None
+        if o.open_volume is not None and self.capacity is None:
+            report(_diag("`open_volume=` needs `capacity=`", None, "open_volume",
+                         ["`open_volume` is the volume that caps fills at the open (design 0021, D2): give the "
+                          "strategy `capacity=Capacity(...)`, or drop it"]))
+            return None
+        cap_args = ()
+        if self.capacity is not None:
+            ov = volume if o.open_volume is None else self._series(o.open_volume, "open_volume", Volume, math.nan)
+            if ov is None:
+                return None
+            false = Expr("const", (), (0.0,), Bool, None)
+            # the open reference is read at the decision close: its value from the bar before the fill (D2)
+            ref, latched = _open_reference(ov, ohlc)
+            cap_args = (ref, volume, delist if delist is not None else false)
+        margin_args, fin_args = self._margin_args(o)
+        if margin_args is None:
+            return None
+        if self._financing_params is not None:
+            fin_args = (t,) + fin_args
         if delist is not None:
             # a delisting (the instrument's last bar) closes the position at that bar's close, whatever the
             # rule says, NaN included (LUC-64)
@@ -456,18 +709,81 @@ class Strategy(Signal):
                   1.0 if moc_given else 0.0)
         if price.tick is not None:
             params += (price.tick.numerator, price.tick.denominator)
-        # "reverse" with a market-on-close argument: a second exit slot (design 0016, D3)
-        types = tuple(price if ty == Price else ty for ty in BROKER_TYPES[:engine_py.broker_outputs(params)])
-        node = Expr("broker", (*ohlc, entry, exit_, stop, target, lim, moc, be), params, types[0], None)
+        flags = ((engine_py.FLAG_CAPACITY if self.capacity is not None else 0)
+                 | (engine_py.FLAG_MARGIN if self.margin is not None else 0)
+                 | (engine_py.FLAG_FINANCING if self._financing_params is not None else 0))
+        if flags:
+            # design 0021 (D13) and 0022 (§5.1): the tick pair always (0 0 off a grid), the flag word, then each
+            # set bit's params in bit order: capacity (max participation, k, the open reference), margin
+            # (initial, maintenance, the short side's, the liquidation fee, the deficit rule), financing (borrow,
+            # carry, funding, the settlement grid, the bar)
+            if price.tick is None:
+                params += (0, 0)
+            params += (flags,)
+            for bit, block in ((engine_py.FLAG_CAPACITY, self._capacity_params),
+                               (engine_py.FLAG_MARGIN, self._margin_params),
+                               (engine_py.FLAG_FINANCING, self._financing_params)):
+                if flags & bit:
+                    params += tuple(block)
+        # "reverse" with a market-on-close argument: a second exit slot (design 0016, D3); each flag adds outputs
+        names = engine_py.broker_output_names(params)
+        types = tuple(price if BROKER_TYPE[n] == Price else BROKER_TYPE[n] for n in names)
+        node = Expr("broker", (*ohlc, entry, exit_, stop, target, lim, moc, be, *cap_args, *margin_args, *fin_args),
+                    params, types[0], None)
         node.out_types = types
         outs = [node] + [Expr("slot", (node,), (float(j),), ty, None) for j, ty in enumerate(types) if j]
-        out = dict(zip(BROKER_OUTPUTS, outs))
+        out = dict(zip(names, outs))
+        if self.capacity is not None:
+            # design 0021: the bar's volume, and the open reference read at this close (it caps the next open's
+            # fills): the live intents' max_qty and res.capacity read them
+            out["volume"], out["open_volume"] = volume, latched
         if delist is not None:
             # the account: every sleeve's latest equity / cash, summed in lane order (design 0004, D7)
             nan = (Expr("const", (), (math.nan,), Category, None), Expr("const", (), (math.nan,), Bool, None))
             for name, src in ACCOUNT_OUTPUTS.items():
                 out[name] = Expr("cs_account", (out[src], *nan), (float(self.sleeves), self.sleeve), Notional, None)
         return out
+
+    def _margin_args(self, o: Orders) -> tuple:
+        """Design 0022's broker args: (margin args, financing args after `t`), or (None, None) after a report.
+        An empty margin slot is a constant NaN (the decorator's constants); the borrow slot without a series is
+        the constant ``borrow_pct`` (so no short is refused), the funding slot without one a constant 0."""
+        margin_given = o.initial_margin is not None or o.maintenance_margin is not None
+        if margin_given and self.margin is None:
+            report(_diag("`initial_margin=` and `maintenance_margin=` need `margin=`", None, "margin",
+                         ["give the strategy `margin=Margin(initial=..., maintenance=..., liquidation_fee_pct=...)` "
+                          "(design 0022): the series override its rates bar by bar"]))
+            return None, None
+        if o.borrow is not None and self.borrow_pct is None:
+            report(_diag("`Orders(borrow=)` needs `borrow_pct=` on the strategy", None, "borrow",
+                         ["`borrow_pct` is the rate a short already open accrues at where the series is NaN "
+                          "(not borrowable, design 0022, D9): e.g. `@strategy(..., borrow_pct=5.0)`"]))
+            return None, None
+        if o.funding is not None and self.bar is None:
+            report(_diag("`Orders(funding=)` needs `bar=` on the strategy", None, "funding",
+                         ["`bar=` is the bar length (e.g. `bar=\"1D\"`): it says which bar a settlement belongs to "
+                          "(design 0022, D10)"]))
+            return None, None
+        if o.funding is not None:
+            self._funding_used = True
+            if self._financing_params is None:  # `bar=` and a funding series, and nothing else: funding alone
+                self._financing_params = (0.0, 0.0, 0.0, 0.0, float(_duration_us(self.bar, "bar")))
+        margin_args = ()
+        if self.margin is not None:
+            im = self._series(o.initial_margin, "initial_margin", Ratio, math.nan)
+            mm = self._series(o.maintenance_margin, "maintenance_margin", Ratio, math.nan)
+            if im is None or mm is None:
+                return None, None
+            margin_args = (im, mm)
+        fin_args = ()
+        if self._financing_params is not None:
+            constant = 0.0 if self.borrow_pct is None else float(self.borrow_pct)
+            b = self._series(o.borrow, "borrow", Ratio, constant)
+            f = self._series(o.funding, "funding", Price, 0.0)
+            if b is None or f is None:
+                return None, None
+            fin_args = (b, f)
+        return margin_args, fin_args
 
     def _signature(self, annotation_locals=None):
         if self._resolved_signature is None:
@@ -477,6 +793,16 @@ class Strategy(Signal):
             inputs = inputs + [(self.ENTRY_INPUT, Ratio)]
         if self.sleeves:
             inputs = inputs + [(self.DELIST_INPUT, Bool)]
+        if self._financing_params is not None or (self.bar is not None and not self._no_clock):
+            # design 0022: the broker accrues on the clock: the strategy's own Time input, else a hidden one
+            # (the frame's DatetimeIndex, the panel's timestamps, the live panel's `t`). With `bar=` alone, the
+            # clock is provisional: `__init__` drops it if the rules return no `funding=`
+            own = [n for n, ty in inputs if ty is not None and ty.is_time and not n.startswith("_")]
+            if own:
+                self._time_name = own[0]
+            else:
+                inputs = inputs + [(self.TIME_INPUT, Time)]
+                self._time_name = self.TIME_INPUT
         return inputs, None, diags, where  # the return annotation is `Orders`
 
     def with_entries(self) -> "Strategy":
@@ -484,7 +810,9 @@ class Strategy(Signal):
         replaced by an extra input column, ``_entry`` (+1, -1, 0). Used by
         ``weir.research.random_entry_control``."""
         return Strategy(self.fn, f"{self.name}_entries", fills=self.fills, size=self.size, costs=self.costs,
-                        capital=self.capital, sleeves=self.sleeves, _entries_from_data=True,
+                        capital=self.capital, sleeves=self.sleeves, capacity=self.capacity, margin=self.margin,
+                        borrow_pct=self.borrow_pct, cash_pct=self.cash_pct, funding_pct=self.funding_pct,
+                        funding_every=self.funding_every, bar=self.bar, _entries_from_data=True,
                         _resolved_signature=self._resolved_signature)
 
     def _trace(self, args, ret_ty, where):
@@ -510,12 +838,31 @@ class Strategy(Signal):
             return self._backtest_strategy_panel(kind, data, cols, engine)
         layout = self._prepare_single(data, cols)
         bars = self._shape(self._run(layout, _engine(engine, self.ir)), layout.index, native=False)
-        return Result(bars, self)
+        res = Result(bars, self)
+        self._capacity_warnings(res)
+        return res
+
+    def _capacity_warnings(self, res, stacklevel=4) -> None:
+        if self.capacity is not None:
+            _warn_fill_bar(self, stacklevel)
+            _warn_capacity(self, res.capacity, stacklevel)
+        if self.margin is not None or self._financing_params is not None:
+            _warn_margin(self, res.margin, stacklevel)
+            _warn_bar_spacing(self, res._times_us(), stacklevel)
 
     def _columns(self, data, cols):
         if self.sleeves and self.DELIST_INPUT not in cols and not _has_column(data, self.DELIST_INPUT):
             cols = {**cols, self.DELIST_INPUT: np.zeros(_length(data, cols))}  # one instrument: it never delists
-        return super()._columns(data, cols)
+        try:
+            return super()._columns(data, cols)
+        except KeyError as e:
+            if self._time_name != self.TIME_INPUT or f"`{self.TIME_INPUT}`" not in str(e):
+                raise
+            what = [n for n, v in (("borrow_pct=", self.borrow_pct), ("cash_pct=", self.cash_pct),
+                                   ("funding_pct=", self.funding_pct)) if v is not None] or ["Orders(funding=)"]
+            raise KeyError(f"`{self.name}` charges financing ({', '.join(what)}; design 0022), which accrues on "
+                           "the bars' times: pass a frame with a DatetimeIndex (or a panel indexed by timestamp), "
+                           "or give the strategy a `t: Time` input of its own") from None
 
     def _panel_defaults(self, long, g) -> None:
         """The delisting flags, unless given: an instrument whose last row comes
@@ -535,7 +882,9 @@ class Strategy(Signal):
                              f"each instrument needs a sleeve of its own: use `sleeves={len(g.lanes)}` or more")
         import pandas as pd
         bars = pd.DataFrame(self._pad(res).T, columns=self.bar_columns, index=long.index, copy=False)
-        return PanelResult(bars, self, long, g)
+        out = PanelResult(bars, self, long, g)
+        self._capacity_warnings(out, 5)
+        return out
 
     def live(self, *, universe=None, engine: str | None = None):
         """Per-bar intents and expected fills, one bar per ``update``.
@@ -544,6 +893,10 @@ class Strategy(Signal):
         ``update(t, {instrument: bar})`` takes one cross-section of finished
         bars and returns a ``PanelStep`` (a ``Step`` per instrument, and the
         account). See :class:`weir.live.LivePanelStrategy`."""
+        if self.capacity is not None and self.capacity.open_from == "fill_bar":
+            raise ValueError(f"`{self.name}` has Capacity(open_from=\"fill_bar\"), which caps fills at the open by "
+                             "volume that trades after the open: a backtest-only lookahead no live process can trade "
+                             "(design 0021, D1). Use the default open_from=\"decision\" live")
         program = self._program(_engine(engine, self.ir))
         if universe is not None:
             if not self.sleeves:
@@ -559,7 +912,9 @@ class Strategy(Signal):
         return f"<weir strategy {self.name}({ins}), {len(self.ir.nodes)} nodes>"
 
 
-def strategy(fn=None, *, name=None, fills="tradingview", size=None, costs=None, capital=10_000.0, sleeves=None):
+def strategy(fn=None, *, name=None, fills="tradingview", size=None, costs=None, capital=10_000.0, sleeves=None,
+             capacity=None, margin=None, borrow_pct=None, cash_pct=None, funding_pct=None, funding_every=None,
+             bar=None):
     """Compile a function returning ``Orders`` into a strategy.
 
     ``size``: ``units(n)`` (default 1), ``contracts(n, point_value=)``,
@@ -569,12 +924,32 @@ def strategy(fn=None, *, name=None, fills="tradingview", size=None, costs=None, 
     ``sleeves``: run on many instruments (design 0004, D7). Each instrument
     gets its own broker and a fixed sleeve of ``capital / sleeves``; the
     account is the sum of the sleeves. Needed for a panel (several
-    instruments); at most ``sleeves`` instruments may appear."""
+    instruments); at most ``sleeves`` instruments may appear.
+
+    ``capacity``: a ``Capacity`` caps each bar's fills by its volume and
+    charges price impact (design 0021); the strategy needs a ``volume: Volume``
+    input. Without it (the default), fills are unlimited, as before.
+
+    ``margin``: a ``Margin`` (design 0022): initial margin cuts entries to
+    what the equity supports, and a position whose equity reaches the
+    maintenance requirement is liquidated in full on the bar's adverse
+    extreme. Each sleeve is its own margin account.
+
+    Financing (design 0022), each charged at the close it belongs to and
+    included in the trade's P&L: ``borrow_pct`` (percent a year on a short's
+    notional), ``cash_pct`` (percent a year on a long's borrowed cash,
+    ``max(0, notional - equity)``), ``funding_pct`` with ``funding_every`` (a
+    constant perpetual funding rate, percent per settlement on a UTC grid,
+    positive when longs pay), and ``bar`` (the bar length, e.g. ``"1D"``;
+    needed by any funding). Without margin or financing (the default) the
+    account can go below zero and holding costs nothing, as before."""
     def build(f, annotation_locals=None):
         if annotation_locals is None:
             annotation_locals = sys._getframe(1).f_locals
         try:
             return Strategy(f, name, fills=fills, size=size, costs=costs, capital=capital, sleeves=sleeves,
+                            capacity=capacity, margin=margin, borrow_pct=borrow_pct, cash_pct=cash_pct,
+                            funding_pct=funding_pct, funding_every=funding_every, bar=bar,
                             annotation_locals=annotation_locals)
         except WeirError as e:
             raise e.with_traceback(None) from None
@@ -583,9 +958,11 @@ def strategy(fn=None, *, name=None, fills="tradingview", size=None, costs=None, 
 
 
 # --- results ----------------------------------------------------------------------
-def trades_from_bars(bars) -> tuple:
+def trades_from_bars(bars, capacity=False) -> tuple:
     """(trades, open_trade), derived from the broker's per-bar columns. A trade still
-    open at the end is left out (``Result.open_trade`` has it)."""
+    open at the end is left out (``Result.open_trade`` has it). With ``capacity``
+    (design 0021, §3.3) an exit closes a trade only when the position after it
+    is 0, and the table has an ``exit_fills`` column."""
     import pandas as pd
 
     index = bars.index
@@ -593,12 +970,122 @@ def trades_from_bars(bars) -> tuple:
     n = len(bars)
     # bars without the second exit slot (a frame built elsewhere) have an empty one
     cols = [bars[c].to_numpy() if c in bars else np.full(n, _EMPTY_EXIT2.get(c, math.nan)) for c in _TRADE_COLUMNS]
+    if capacity:
+        exit_qty = [bars[c].to_numpy() if c in bars else np.full(n, math.nan) for c in _EXIT_QTY_COLUMNS]
+        return _capacity_trade_table(*cols, *exit_qty, at)
     return _trade_table(*cols, at)
 
 
 _TRADE_COLUMNS = ("entry_price", "exit_price", "entry_qty", "exit_reason", "trade_pnl",
                   "exit2_price", "exit2_reason", "exit2_pnl")
+_EXIT_QTY_COLUMNS = ("exit_qty", "exit2_qty")
 _EMPTY_EXIT2 = {"exit2_reason": 0.0}
+
+
+def fill_events(entry_px, exit_px, reason, exit2_px, exit_qty=None, exit2_qty=None):
+    """Each bar's fills in time order (design 0016, §3.3): ``(bar, slot)`` with
+    slot 0 the first exit slot, 1 the entry, 2 the second exit slot. The first
+    exit slot comes before the entry unless it is a market-on-close (which
+    fills at the close, after any entry of the bar). With the exit
+    quantities (design 0021), an exit that was due but filled nothing (a
+    quantity of 0, no price) is an event too."""
+    x1 = ~np.isnan(exit_px) if exit_qty is None else ~np.isnan(exit_px) | (np.asarray(exit_qty) == 0.0)
+    x2 = ~np.isnan(exit2_px) if exit2_qty is None else ~np.isnan(exit2_px) | (np.asarray(exit2_qty) == 0.0)
+    out = []
+    for t in np.flatnonzero(~np.isnan(entry_px) | x1 | x2):
+        has_entry, has_exit = not math.isnan(entry_px[t]), bool(x1[t])
+        if has_exit and has_entry and engine_py.after_entry(reason[t]):  # a close or a liquidation (0022, §3.2)
+            out += [(t, 1), (t, 0)]
+        else:
+            out += ([(t, 0)] if has_exit else []) + ([(t, 1)] if has_entry else [])
+        if x2[t]:
+            out.append((t, 2))
+    return out
+
+
+def walk_trades(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2, exit_qty, exit2_qty, group=None):
+    """Design 0021's trade walk (§3.3), over ``fill_events``: an entry opens a
+    trade; an exit adds its fill to the open trade, and closes it when the
+    position after it is 0 (the entry quantity plus the exit quantities, in
+    the broker's own order of additions, so the last one gives exactly 0). A
+    NaN exit quantity (a broker without capacity) closes the trade. ``group``
+    keeps instruments apart, as in ``sweep.closed_trades``. Returns (closed,
+    open): closed trades as dicts in exit order, and the trade still open.
+
+    A trade's exit price is its exit fills' quantity-weighted average,
+    ``sum(|q| * px) / sum(|q|)`` summed in time order (one fill: its own
+    price); its reason is its first exit's, even one that was due and filled
+    nothing (so ``rest`` never names a trade); its P&L the sum of its fills'."""
+    closed, cur = [], None
+    for t, slot in fill_events(entry_px, exit_px, reason, exit2_px, exit_qty, exit2_qty):
+        if cur is not None and group is not None and group[t] != group[cur["entry_bar"]]:
+            cur = None
+        if slot == 1:
+            cur = {"entry_bar": t, "left": qty[t], "fills": [], "first": None}
+            continue
+        if cur is None:
+            continue
+        px, why, p, q = ((exit_px[t], reason[t], pnl[t], exit_qty[t]) if slot == 0
+                         else (exit2_px[t], reason2[t], pnl2[t], exit2_qty[t]))
+        if cur["first"] is None:
+            cur["first"] = why  # the trade's exit reason: its first exit's, filled or not (`rest` never names one)
+        if math.isnan(px):  # due, but nothing filled
+            continue
+        cur["fills"].append((t, px, why, p, q))
+        if not math.isnan(q):
+            cur["left"] = cur["left"] + q
+        if math.isnan(q) or cur["left"] == 0.0:
+            closed.append(cur)
+            cur = None
+    return closed, cur
+
+
+def _summary(trade, qty):
+    fills = trade["fills"]
+    if len(fills) == 1:
+        price = fills[0][1]
+    else:
+        num = den = 0.0
+        for _, px, _, _, q in fills:
+            num, den = num + abs(q) * px, den + abs(q)
+        price = num / den
+    pnl = 0.0
+    for f in fills:
+        pnl = pnl + f[3]
+    e = trade["entry_bar"]
+    return {"entry_bar": e, "exit_bar": fills[-1][0], "side": 1 if qty[e] > 0 else -1, "qty": abs(qty[e]),
+            "exit_price": price, "reason": EXIT_REASONS.get(trade.get("first") or fills[0][2], "?"),
+            "pnl": fills[0][3] if len(fills) == 1 else pnl, "exit_fills": len(fills)}
+
+
+def _capacity_trade_table(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2, exit_qty, exit2_qty,
+                          at=None) -> tuple:
+    """``_trade_table`` for a capacity broker (design 0021, §3.3), with ``exit_fills``."""
+    import pandas as pd
+
+    cols = [np.asarray(x, dtype=float) for x in (entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2,
+                                                  exit_qty, exit2_qty)]
+    closed, cur = walk_trades(*cols)
+    q = cols[2]
+    rows = [_summary(tr, q) for tr in closed]
+    e = np.array([r["entry_bar"] for r in rows], dtype=np.int64)
+    x = np.array([r["exit_bar"] for r in rows], dtype=np.int64)
+    df = pd.DataFrame({
+        "entry_bar": e, "exit_bar": x, "side": np.array([r["side"] for r in rows], dtype=np.int64),
+        "qty": np.array([r["qty"] for r in rows], dtype=float), "entry_price": cols[0][e],
+        "exit_price": np.array([r["exit_price"] for r in rows], dtype=float),
+        "reason": np.array([r["reason"] for r in rows], dtype=object),
+        "pnl": np.array([r["pnl"] for r in rows], dtype=float),
+        "exit_fills": np.array([r["exit_fills"] for r in rows], dtype=np.int64)})
+    if at is not None and len(df):
+        df.insert(1, "entry_time", at(e))
+        df.insert(3, "exit_time", at(x))
+    open_trade = None
+    if cur is not None:
+        t = cur["entry_bar"]
+        open_trade = {"entry_bar": int(t), "side": 1 if q[t] > 0 else -1, "qty": abs(q[t]),
+                      "entry_price": cols[0][t], "remaining": abs(cur["left"]), "exit_fills": len(cur["fills"])}
+    return df, open_trade
 
 
 def _trade_table(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2, at=None) -> tuple:
@@ -620,7 +1107,8 @@ def _trade_table(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2, a
     has_exit2 = ~np.isnan(exit2_px)
     fill = np.flatnonzero(~(np.isnan(entry_px) & np.isnan(exit_px)) | has_exit2)
     has_entry = ~np.isnan(entry_px[fill])
-    on_close = reason[fill] == engine_py.CLOSE
+    # a market-on-close or a liquidation in slot 1 comes after the bar's entry (designs 0016 and 0022, §3.2)
+    on_close = engine_py.after_entry_mask(np.asarray(reason, dtype=float)[fill])
     # (fill bar, slot) in row-major order is the event order; slot 1 is the entry, slot 3 the second exit
     present = np.stack([~np.isnan(exit_px[fill]) & ~(on_close & has_entry), has_entry, has_entry & on_close,
                         has_exit2[fill]], axis=1)
@@ -673,6 +1161,30 @@ def _length(data, cols) -> int:
     return 0
 
 
+def _open_reference(ov: Expr, ohlc) -> tuple:
+    """(the open reference the broker reads on each row, the reference latched at this row's close).
+
+    The latch is ``ov``'s value at the last bar the broker stepped (one whose
+    open, high, low and close are all known): a bar with a NaN price makes no
+    decision, so it doesn't move the latch, and an order pending across it
+    still reads its decision bar's reference (design 0021, D1 and D2). The
+    broker reads the latch one row back, so no fill at the open reads the bar
+    it fills on. The ``scan``'s captures are never NaN (``ov`` is passed as
+    its NaN flag and its value with NaN as 0, latched apart), so a NaN
+    reference on a stepped bar is latched as NaN, not skipped. The live intents' ``max_qty``
+    and ``res.capacity`` read the same latch (the ``open_volume`` output)."""
+    from .expr import fillna, isnan, scan, where
+
+    o, h, l, c = ohlc
+    stepped = ~(isnan(o) | isnan(h) | isnan(l) | isnan(c))
+    missing, value = isnan(ov), fillna(ov, 0.0)
+    # two states, the NaN flag and the value: a `scan` with a NaN capture outputs NaN and keeps its state
+    was_missing, kept = scan((True, 0.0), lambda m, v: (where(stepped, missing, m), where(stepped, value, v)),
+                             unit=(Bool, Volume))
+    latched = where(was_missing, math.nan, kept)
+    return Expr("lag", (latched,), (1.0,), Volume, None), latched
+
+
 def delisting_wins(delist: Expr, rule: Expr) -> Expr:
     """``delist``, or else ``rule``: true where the instrument delists, whatever
     the rule says there (NaN included), the rule elsewhere. Not ``rule | delist``,
@@ -692,6 +1204,202 @@ def delist_flags(g) -> np.ndarray:
     return flags
 
 
+# --- design 0021: the capacity summary (D14) -------------------------------------
+def _usable(w):
+    return w > 0.0  # False for NaN, zero and negative (D3)
+
+
+def _instrument_capacity(b, cap, open_from) -> dict:
+    """The capacity counts of one instrument's bars (``b``: column -> array, in time order)."""
+    f = {c: np.asarray(b[c], dtype=float) for c in ("entry_req", "entry_qty", "entry_price", "exit_price",
+                                                     "exit_reason", "exit_qty", "exit2_price", "exit2_reason",
+                                                     "exit2_qty", "impact", "volume", "open_volume")}
+    T = len(f["volume"])
+    w_bar = f["volume"]
+    w_open = w_bar if open_from == 1.0 else np.r_[math.nan, f["open_volume"][:-1]] if T else w_bar
+    req, got = f["entry_req"], f["entry_qty"]
+    due = ~np.isnan(req) & (req != 0.0)
+    filled = np.where(np.isnan(got), 0.0, np.abs(got))
+    capped = due & (filled < np.abs(req))
+    out = {"entries": int(due.sum()), "entries_capped": int(capped.sum()),
+           "requested": float(np.abs(req[due]).sum()), "filled": float(filled[due].sum()),
+           "impact": float(np.nansum(f["impact"])), "starved": 0, "over_cap": 0, "participation": []}
+    for t in range(T):
+        # the bar's fills in the broker's order: an exit at the open or intrabar, the entry, a market-on-close
+        slots = [(f["exit_price"][t], f["exit_reason"][t], f["exit_qty"][t]),
+                 (f["exit2_price"][t], f["exit2_reason"][t], f["exit2_qty"][t])]
+        entry = abs(got[t]) if not math.isnan(got[t]) else 0.0
+        zero = (not math.isnan(req[t]) and req[t] != 0.0 and entry == 0.0) or any(
+            q == 0.0 and math.isnan(px) for px, _, q in slots)
+        if zero and not (_usable(w_open[t]) and _usable(w_bar[t])):
+            out["starved"] += 1
+        u = 0.0
+        late = engine_py.after_entry(slots[0][1])  # a market-on-close or a liquidation (0022): after the entry
+        if not late:
+            u = u + (abs(slots[0][2]) if not math.isnan(slots[0][0]) else 0.0)
+        u = u + entry
+        for px, why, q in (slots if late else slots[1:]):
+            if engine_py.after_entry(why) and not math.isnan(px):
+                # a forced fill (a delisting, D7, or a liquidation, design 0022) is the only one that can fill
+                # past what is left of the budget (a liquidation's is the bar's own volume here)
+                budget = (math.inf if w_bar[t] == math.inf else cap * w_bar[t]) if _usable(w_bar[t]) else 0.0
+                room = budget - u
+                if abs(q) > (room if room > 0.0 else 0.0):
+                    out["over_cap"] += 1
+            u = u + (abs(q) if not math.isnan(px) else 0.0)
+        if u > 0.0 and _usable(w_bar[t]):
+            out["participation"].append(0.0 if w_bar[t] == math.inf else u / w_bar[t])
+    return out
+
+
+def capacity_summary(instruments, trades, strategy) -> dict:
+    """``res.capacity`` (design 0021, D14) from the bars of each instrument
+    and the trade list. ``fill_rate`` is filled over requested entry units
+    (the requested size of an entry that filled nothing has no fill price);
+    ``carried`` counts the trades whose exit took several fills, and
+    ``exit_fills_max`` the most fills one took; ``participation_mean`` / ``participation_max`` are each bar's filled
+    units over its own volume, on bars with fills; ``impact_share`` is the
+    impact over the closed trades' P&L before impact (NaN unless positive);
+    ``starved`` counts bars where an order filled nothing and a reference
+    volume was NaN, zero or negative (W0912); ``over_cap`` counts forced
+    fills (delistings) past the cap (W0913)."""
+    cap, _k, open_from = strategy._capacity_params
+    parts = [_instrument_capacity(b, cap, open_from) for b in instruments]
+    total = {k: sum(p[k] for p in parts) for k in ("entries", "entries_capped", "requested", "filled", "impact",
+                                                    "starved", "over_cap")}
+    part = [x for p in parts for x in p["participation"]]
+    multi = trades[trades["exit_fills"] > 1] if "exit_fills" in trades else trades.iloc[:0]
+    gross = float(trades["pnl"].sum()) + total["impact"] if len(trades) else math.nan
+    return {
+        "entries": total["entries"], "entries_capped": total["entries_capped"],
+        "capped_share": total["entries_capped"] / total["entries"] if total["entries"] else math.nan,
+        "fill_rate": total["filled"] / total["requested"] if total["requested"] else math.nan,
+        "carried": len(multi), "exit_fills_max": int((multi["exit_fills"]).max()) if len(multi) else 0,
+        "participation_mean": float(np.mean(part)) if part else math.nan,
+        "participation_max": float(np.max(part)) if part else math.nan,
+        "impact": total["impact"], "impact_share": total["impact"] / gross if gross > 0.0 else math.nan,
+        "starved": total["starved"], "over_cap": total["over_cap"]}
+
+
+def _warn_capacity(strategy, summary, stacklevel=3) -> None:
+    """W0912 and W0913, each once per backtest (design 0021, D14)."""
+    import warnings
+
+    from .diagnostics import WeirWarning
+    if summary["starved"]:
+        warnings.warn(f"W0912: `{strategy.name}` had {summary['starved']} bar(s) where an order was due and its "
+                      "reference volume was NaN, zero or negative: nothing filled there (design 0021, D3). Check "
+                      "the `volume` data, or pass `+inf` on bars that should fill without a cap",
+                      WeirWarning, stacklevel=stacklevel)
+    if summary["over_cap"]:
+        warnings.warn(f"W0913: `{strategy.name}` had {summary['over_cap']} forced fill(s) (delisting closes, "
+                      "liquidations) past the participation cap: they fill in full, with impact at their real "
+                      "participation (design 0021, D7)", WeirWarning, stacklevel=stacklevel)
+
+
+# --- design 0022: the margin summary and its warnings ----------------------------------
+MARGIN_CAPPED_CODE, MARGIN_CLAMPED_CODE = "W0914", "W0916"
+BAR_SPACING_CODE = "W0951"  # allocated by the wave-1 coordinator: design 0022 names no code for `bar=`'s check
+
+
+def _first(times, flags):
+    hit = np.flatnonzero(np.asarray(flags, dtype=float) != 0.0)
+    if not len(hit):
+        return None
+    return times[hit[0]] if times is not None else int(hit[0])
+
+
+def margin_summary(instruments, times=None) -> dict:
+    """``res.margin`` (design 0022) from each instrument's bars (``b``: column ->
+    array, in time order; ``times``: each one's bar labels, or None for
+    positions). Counts: ``liquidations`` (exits with reason ``liquidation``),
+    ``capped`` (entries cut by initial margin beyond the commission's room, or
+    placed on an equity at or below 0: W0914), ``clamped`` (bars where a margin
+    series value was out of range, so the constant applied: W0916), ``refused`` (short entries
+    refused for a NaN borrow rate), ``forgiven`` (the deficits forgiven, in
+    money); ``first_capped`` / ``first_clamped`` (the first bar of each, the
+    earliest instrument's); and the financing totals ``funding``, ``borrow``,
+    ``carry`` (costs positive: a short collecting funding drives ``funding``
+    negative), each instrument's last value summed in lane order."""
+    out = {"liquidations": 0, "capped": 0, "clamped": 0, "refused": 0, "forgiven": 0.0,
+           "funding": 0.0, "borrow": 0.0, "carry": 0.0, "first_capped": None, "first_clamped": None}
+    for j, b in enumerate(instruments):
+        at = None if times is None else times[j]
+        for slot in ("exit_reason", "exit2_reason"):
+            out["liquidations"] += int(np.sum(np.asarray(b[slot], dtype=float) == engine_py.LIQUIDATION))
+        for key, col in (("capped", "margin_capped"), ("clamped", "margin_clamped"), ("refused", "borrow_refused")):
+            out[key] += int(np.sum(np.asarray(b[col], dtype=float) != 0.0))
+        out["forgiven"] = out["forgiven"] + float(np.sum(np.asarray(b["forgiven"], dtype=float)))
+        for key in ("funding", "borrow", "carry"):
+            col = np.asarray(b[key], dtype=float)
+            if len(col):
+                out[key] = out[key] + float(col[-1])
+        for key, col in (("first_capped", "margin_capped"), ("first_clamped", "margin_clamped")):
+            first = _first(at, b[col])
+            if first is not None and (out[key] is None or first < out[key]):
+                out[key] = first
+    return out
+
+
+def _warn_margin(strategy, summary, stacklevel=3) -> None:
+    """W0914 and W0916, each once per backtest with the count and the first bar (design 0022, D3 and §3.1)."""
+    import warnings
+
+    from .diagnostics import WeirWarning
+    if summary["capped"]:
+        warnings.warn(f"{MARGIN_CAPPED_CODE}: `{strategy.name}` had {summary['capped']} entr"
+                      f"{'y' if summary['capped'] == 1 else 'ies'} cut by initial margin (the first at "
+                      f"{summary['first_capped']}): the equity didn't support the size asked for, so each was cut "
+                      "to the largest quantity it did (or placed nothing on an equity at or below 0; design 0022, "
+                      "D3)", WeirWarning, stacklevel=stacklevel)
+    if summary["clamped"]:
+        warnings.warn(f"{MARGIN_CLAMPED_CODE}: `{strategy.name}` had {summary['clamped']} bar(s) where a margin "
+                      f"series value was out of range (the first at {summary['first_clamped']}): the side's Margin "
+                      "constant applied on those bars instead (initial must be at least 1e-6, maintenance in "
+                      "[0, initial] and below 1; design 0022, §3.1)",
+                      WeirWarning, stacklevel=stacklevel)
+
+
+def _warn_bar_spacing(strategy, times_us_per_instrument, stacklevel=3) -> None:
+    """``bar=`` against the data's spacing: the most common gap between consecutive bars of any instrument
+    (design 0022, §4: "a mismatch warns")."""
+    if strategy.bar is None or not strategy._funding_used:  # only funding reads `bar=` (D10)
+        return
+    gaps = [np.diff(np.asarray(t, dtype=np.int64)) for t in times_us_per_instrument if len(t) > 1]
+    gaps = np.concatenate(gaps) if gaps else np.array([], dtype=np.int64)
+    gaps = gaps[gaps > 0]
+    if not len(gaps):
+        return
+    values, counts = np.unique(gaps, return_counts=True)
+    spacing = int(values[np.argmax(counts)])
+    bar = int(strategy._financing_params[4])
+    if spacing != bar:
+        import warnings
+
+        from .diagnostics import WeirWarning
+        warnings.warn(f"{BAR_SPACING_CODE}: `{strategy.name}` declares bar={strategy.bar!r} ({bar} µs), but its "
+                      f"data's bars are most often {spacing} µs apart: funding settlements are assigned to bars by "
+                      "the declared length (a settlement at known_at belongs to the bar at t with t + bar >= "
+                      "known_at; design 0022, D10), so check `bar=`", WeirWarning, stacklevel=stacklevel)
+
+
+def _warn_fill_bar(strategy, stacklevel=3) -> None:
+    """``Capacity(open_from="fill_bar")`` warns at every backtest (design 0021, D1)."""
+    if strategy.capacity is None or strategy.capacity.open_from != "fill_bar":
+        return
+    import warnings
+
+    from .diagnostics import WeirWarning
+    warnings.warn(f"{FILL_BAR_CODE}: `{strategy.name}` caps fills at the open by the fill bar's own volume "
+                  "(open_from=\"fill_bar\"): that volume trades after the open, so this is a lookahead inside the "
+                  "bar, kept to measure how much it flatters the strategy; no live process can trade it. The "
+                  "default, open_from=\"decision\", reads a volume known at the decision close",
+                  WeirWarning, stacklevel=stacklevel)
+
+
+FILL_BAR_CODE = "W0950"  # allocated by the wave-1 coordinator: design 0021 names no code for D1's warning
+
+
 class Result:
     """A backtest: ``bars`` (every broker column per bar), ``equity``, ``trades``."""
 
@@ -699,11 +1407,41 @@ class Result:
         self.bars = bars
         self.strategy = strategy
         self.capital = strategy.sleeve if capital is None else capital
-        self.trades, self.open_trade = trades_from_bars(bars)
+        self.trades, self.open_trade = (trades_from_bars(bars, capacity=True) if strategy.capacity is not None
+                                        else trades_from_bars(bars))
 
     @property
     def equity(self):
         return self.bars["equity"]
+
+    @property
+    def capacity(self) -> dict | None:
+        """Design 0021's summary for a strategy with ``capacity=``
+        (``capacity_summary``), else None."""
+        if self.strategy.capacity is None:
+            return None
+        if not hasattr(self, "_capacity"):
+            self._capacity = capacity_summary([self.bars], self.trades, self.strategy)
+        return self._capacity
+
+    @property
+    def margin(self) -> dict | None:
+        """Design 0022's counts and financing totals for a strategy with margin or financing
+        (``margin_summary``), else None."""
+        if self.strategy.margin is None and self.strategy._financing_params is None:
+            return None
+        if not hasattr(self, "_margin"):
+            index = self.bars.index
+            times = None if index is None or type(index).__name__ == "RangeIndex" else [index]
+            self._margin = margin_summary([self.bars], times)
+        return self._margin
+
+    def _times_us(self) -> list:
+        import pandas as pd
+        index = self.bars.index
+        if isinstance(index, pd.DatetimeIndex):
+            return [index.as_unit("us").asi8]
+        return []
 
     def stats(self, periods=252, freq="B") -> dict:
         """Sharpe (with a 95% CI), return, max drawdown, trade count, win rate,
@@ -753,17 +1491,19 @@ class PanelResult:
         self._cache: dict = {}
         frames, self.open_trades = [], {}
         # each instrument's trades straight from the columns: res[name] (a copy of its bars) is built on demand
-        columns = [bars[c].to_numpy() for c in _TRADE_COLUMNS]
+        capacity = strategy.capacity is not None
+        columns = [bars[c].to_numpy() for c in _TRADE_COLUMNS + (_EXIT_QTY_COLUMNS if capacity else ())]
+        table = _capacity_trade_table if capacity else _trade_table
         for name in self.instruments:
             rows = self._rows[name]
-            trades, open_trade = _trade_table(*(c[rows] for c in columns),
-                                              lambda p, rows=rows: pd.Index(level0[rows[p]], name=times.name))
+            trades, open_trade = table(*(c[rows] for c in columns),
+                                       lambda p, rows=rows: pd.Index(level0[rows[p]], name=times.name))
             if len(trades):
                 frames.append(trades.assign(instrument=name))
             if open_trade is not None:
                 self.open_trades[name] = open_trade
         cols = ["instrument", "entry_bar", "entry_time", "exit_bar", "exit_time", "side", "qty", "entry_price",
-                "exit_price", "reason", "pnl"]
+                "exit_price", "reason", "pnl"] + (["exit_fills"] if capacity else [])
         if frames:
             trades = pd.concat(frames, ignore_index=True)
             lane = {n: j for j, n in enumerate(self.instruments)}
@@ -771,8 +1511,8 @@ class PanelResult:
             trades = trades.sort_values(["entry_time", "_lane", "entry_bar"], kind="stable").drop(columns="_lane")
             self.trades = trades[[c for c in cols if c in trades.columns]].reset_index(drop=True)
         else:
-            self.trades = pd.DataFrame({c: pd.Series(dtype=object if c in ("instrument", "reason") else float)
-                                        for c in cols})
+            self.trades = pd.DataFrame({c: pd.Series(dtype=object if c in ("instrument", "reason") else
+                                                     np.int64 if c == "exit_fills" else float) for c in cols})
 
     def instrument(self, name) -> Result:
         """One instrument's sleeve: its bars (indexed by timestamp) and trades."""
@@ -788,6 +1528,38 @@ class PanelResult:
 
     def __getitem__(self, name) -> Result:
         return self.instrument(name)
+
+    @property
+    def capacity(self) -> dict | None:
+        """Design 0021's summary over every instrument, else None (see ``Result.capacity``)."""
+        if self.strategy.capacity is None:
+            return None
+        if not hasattr(self, "_capacity"):
+            cols = {c: self.bars[c].to_numpy() for c in self.bars.columns if c not in ACCOUNT_OUTPUTS}
+            per = [{c: v[self._rows[n]] for c, v in cols.items()} for n in self.instruments]
+            self._capacity = capacity_summary(per, self.trades, self.strategy)
+        return self._capacity
+
+    @property
+    def margin(self) -> dict | None:
+        """Design 0022's counts and financing totals over every instrument (``margin_summary``; first bars are
+        timestamps), else None."""
+        if self.strategy.margin is None and self.strategy._financing_params is None:
+            return None
+        if not hasattr(self, "_margin"):
+            cols = {c: self.bars[c].to_numpy() for c in self.bars.columns if c not in ACCOUNT_OUTPUTS}
+            per = [{c: v[self._rows[n]] for c, v in cols.items()} for n in self.instruments]
+            self._margin = margin_summary(per, [self._times[self._rows[n]] for n in self.instruments])
+        return self._margin
+
+    def _times_us(self) -> list:
+        import pandas as pd
+        out = []
+        for n in self.instruments:
+            t = pd.DatetimeIndex(self._times[self._rows[n]]) if len(self._rows[n]) else None
+            if t is not None:
+                out.append(t.as_unit("us").asi8)
+        return out
 
     def stats(self, periods=252, freq="B") -> dict:
         """``Result.stats`` for the whole account: the account's equity, every
@@ -808,32 +1580,55 @@ class Step:
     """One live bar: the broker's columns, the orders to send now (for the next
     bar), the fills the backtest makes on this bar, and the market-on-close
     order this bar's close needed (``exit_on_close`` is decided from the clock
-    and earlier bars only, so a live trader can compute it before the close)."""
+    and earlier bars only, so a live trader can compute it before the close).
+    With ``capacity=`` (design 0021, D12), ``unfilled`` lists the orders the
+    model cut on this bar, with the part cut; else it is empty. With
+    ``margin=`` (design 0022, §6), ``margin`` is ``{equity, maintenance,
+    level, ratio}``: the equity and the requirement at this close, the
+    liquidation level for the next bar, and ``equity / maintenance`` (the
+    "margin ratio" a venue shows; NaN when flat); else None. A liquidation
+    is an expected fill of kind ``"liquidation"``."""
     values: dict
     intents: list
     expected_fills: list
     on_close: list
+    unfilled: list = field(default_factory=list)
+    margin: dict | None = None
 
     def __getitem__(self, k):
         return self.values[k]
 
 
-def intents(v: dict) -> list:
-    """Orders to have working at the broker from the next bar, from one bar's columns."""
+def intents(v: dict, cap=None) -> list:
+    """Orders to have working at the broker from the next bar, from one bar's columns.
+
+    With ``capacity=`` (``cap``: the max participation, design 0021, D12), an
+    order filling at the next open carries ``max_qty``, the model's budget
+    there (``cap`` times the open reference read at this close; 0 when it is
+    NaN, zero or negative): send ``min(qty, max_qty)``, the rest is cancelled
+    (an entry) or carried (an exit). An exit at the open also carries ``qty``,
+    the position. Brackets and limits, which fill inside the bar against its
+    own volume, carry ``participation=cap``."""
     side = int(v["next_entry"])
+    extra = {}
+    if cap is not None:
+        w = v["open_volume"]
+        extra = {"max_qty": (math.inf if w == math.inf else cap * w) if w > 0.0 else 0.0}
+    level = {} if cap is None else {"participation": cap}
     if side and math.isnan(v["entry_limit"]):
-        return [{"type": "market", "side": side, "reason": "entry"}]
+        return [{"type": "market", "side": side, "reason": "entry", **extra}]
     out = []
     if side:  # a resting limit entry: it can fill only while flat
-        out.append({"type": "limit", "side": side, "price": v["entry_limit"], "reason": "entry"})
+        out.append({"type": "limit", "side": side, "price": v["entry_limit"], "reason": "entry", **level})
     if v["next_exit"] == 1.0:
-        out.append({"type": "market", "side": -1 if v["position"] > 0 else 1, "reason": "exit"})
+        more = {} if cap is None else {"qty": abs(v["position"]), **extra}
+        out.append({"type": "market", "side": -1 if v["position"] > 0 else 1, "reason": "exit", **more})
     elif v["position"] != 0.0:
         close_side = -1 if v["position"] > 0 else 1
         for kind in ("stop", "target"):
             if not math.isnan(v[kind]):
                 out.append({"type": "stop" if kind == "stop" else "limit", "side": close_side, "price": v[kind],
-                            "qty": abs(v["position"]), "reason": kind})
+                            "qty": abs(v["position"]), "reason": kind, **level})
     return out
 
 
@@ -842,9 +1637,14 @@ def on_close(v: dict) -> list:
     return [{"type": "market_on_close", "reason": "close"}] if v["on_close"] == 1.0 else []
 
 
-def fills(v: dict) -> list:
+def fills(v: dict, capacity=False) -> list:
     """The fills on this bar, as the backtest makes them, in time order (design
-    0016, §3.3): up to three, a reversal, the entry and a market-on-close."""
+    0016, §3.3): up to three, a reversal, the entry and a market-on-close.
+
+    With ``capacity`` (design 0021, D12) each fill has ``qty`` (signed) and
+    ``requested`` (an entry's requested size; an exit's, the position it
+    was to close). The bar's impact, in money, is ``values["impact"]``; each
+    fill's is in its price."""
     exit_ = []
     if not math.isnan(v["exit_price"]):
         exit_ = [{"kind": EXIT_REASONS.get(v["exit_reason"], "?"), "price": v["exit_price"], "pnl": v["trade_pnl"]}]
@@ -854,17 +1654,93 @@ def fills(v: dict) -> list:
     exit2 = []
     if not math.isnan(v.get("exit2_price", math.nan)):
         exit2 = [{"kind": EXIT_REASONS.get(v["exit2_reason"], "?"), "price": v["exit2_price"], "pnl": v["exit2_pnl"]}]
-    return (entry + exit_ if v["exit_reason"] == engine_py.CLOSE else exit_ + entry) + exit2
+    if capacity:
+        if exit_:
+            exit_[0]["qty"] = v["exit_qty"]
+        if entry:
+            entry[0]["requested"] = v["entry_req"]
+        if exit2:
+            exit2[0]["qty"] = v["exit2_qty"]
+    out = (entry + exit_ if engine_py.after_entry(v["exit_reason"]) else exit_ + entry) + exit2
+    if capacity:
+        pos = v["position"]
+        for f in reversed(out):  # the position before each fill, from the position after the bar
+            pos = pos - f["qty"]
+            if f["kind"] != "entry":
+                f["requested"] = -pos
+    return out
+
+
+def unfilled(v: dict) -> list:
+    """The orders the capacity model cut on this bar (design 0021, D12): an
+    entry's cancelled part, and an exit's part carried to the next open (all
+    of it for a due exit that filled nothing). ``requested`` and ``filled``
+    are signed; ``cut`` is what the model did not fill."""
+    out = []
+    req, got = v["entry_req"], v["entry_qty"]
+    got = 0.0 if math.isnan(got) else got
+    if not math.isnan(req) and req != 0.0 and abs(got) < abs(req):
+        out.append({"kind": "entry", "requested": req, "filled": got, "cut": req - got})
+    fs = fills(v, capacity=True)
+    pos = v["position"]
+    for f in fs:
+        pos = pos - f["qty"]
+    pos0 = pos  # the position at the start of the bar
+    for f in fs:
+        if f["kind"] == "entry":
+            pos = pos + f["qty"]
+            continue
+        if pos + f["qty"] != 0.0:
+            out.append({"kind": f["kind"], "requested": f["requested"], "filled": f["qty"],
+                        "cut": f["requested"] - f["qty"]})
+        pos = pos + f["qty"]
+    for px, why, q in ((v["exit_price"], v["exit_reason"], v["exit_qty"]),
+                       (v["exit2_price"], v["exit2_reason"], v["exit2_qty"])):
+        if q == 0.0 and math.isnan(px):  # due, but nothing filled
+            # a market-on-close is the bar's last fill (in slot 1 too, after an entry): the position after the bar
+            held = v["position"] if why == engine_py.CLOSE else pos0
+            out.append({"kind": EXIT_REASONS.get(why, "?"), "requested": -held, "filled": 0.0, "cut": -held})
+    return out
+
+
+def margin_view(v: dict) -> dict:
+    """``Step.margin`` (design 0022, §6) from one bar's columns."""
+    req = v["maintenance"]
+    ratio = v["equity"] / req if req > 0.0 else math.nan
+    return {"equity": v["equity"], "maintenance": req, "level": v["liq_price"], "ratio": ratio}
+
+
+def _step(strategy, v: dict) -> "Step":
+    """A ``Step`` from one bar's padded columns."""
+    m = margin_view(v) if strategy.margin is not None else None
+    if strategy.capacity is None:
+        return Step(v, intents(v), fills(v), on_close(v), margin=m)
+    cap = strategy._capacity_params[0]
+    return Step(v, intents(v, cap), fills(v, capacity=True), on_close(v), unfilled(v), margin=m)
 
 
 class LiveStrategy(LiveSignal):
+    capped = 0     # design 0022: entries cut by initial margin on the bars fed so far (W0914)
+    clamped = 0    # bars with a margin series value out of range (W0916)
+    liquidations = 0
+
     def update(self, *values, **named) -> Step:
         """Feed one finished bar; returns a ``Step``. A strategy with sleeves
-        takes ``_delist=True`` on the instrument's last bar (default False)."""
+        takes ``_delist=True`` on the instrument's last bar (default False). A
+        strategy with financing and no ``Time`` input of its own takes the
+        bar's time as ``t=`` (its hidden ``_t``)."""
         if named and self.signal.sleeves and Strategy.DELIST_INPUT not in named:
             named = {**named, Strategy.DELIST_INPUT: 0.0}
+        if named and self.signal._time_name == Strategy.TIME_INPUT and Strategy.TIME_INPUT not in named \
+                and "t" in named and "t" not in [n for n, _ in self.signal.inputs]:  # an input of its own wins
+            named = {**named, Strategy.TIME_INPUT: named["t"]}
+            named.pop("t")
         v = self.signal._pad_values(super().update(*values, **named))
-        return Step(v, intents(v), fills(v), on_close(v))
+        self.capped += int(v["margin_capped"] != 0.0)
+        self.clamped += int(v["margin_clamped"] != 0.0)
+        self.liquidations += int(v["exit_reason"] == engine_py.LIQUIDATION) + int(
+            v["exit2_reason"] == engine_py.LIQUIDATION)
+        return _step(self.signal, v)
 
     def warmup(self, data=None, **cols) -> Result:
         """Feed history bar by bar; returns the same ``Result`` a backtest would."""
