@@ -1,12 +1,12 @@
 # Design: importing Pine Script strategies (`weir import-pine`) (LUC-96)
 
-Status: **proposed** (LUC-96, 8 December 2026). Docs only: nothing is built until the owner approves or changes D1–D19. A throwaway prototype (§10, not committed) parsed, classified and translated Pine reconstructions of the case study's five scripts, and compared the Weir source it wrote with the hand ports. Revised on 9 December 2026 after review: calls with history in conditional code are refused (§3.2.1), a translated `scan` never skips a bar (§4.3, §4.4), `ta.valuewhen` is a latch, the exit kind is inferred from prices (§6.2), and a corpus of real scripts is held outside the repository (§9.5). Two things could not be done from this session and are marked where they matter: `tradingview.com` was not reachable, so the published scripts' own text was not read (§10.1) and TradingView's terms were checked only through search-result excerpts (§7).
+Status: **Approved** (owner, 11 Dec 2026): every decision as recommended, with the answers to the open questions recorded in §13 and one change from an earlier owner decision: no check may depend on a paid TradingView plan (§9.4). Proposed in LUC-96 on 8 December 2026. Docs only: nothing is built yet. A throwaway prototype (§10, not committed) parsed, classified and translated Pine reconstructions of the case study's five scripts, and compared the Weir source it wrote with the hand ports. Revised on 9 December 2026 after review: calls with history in conditional code are refused (§3.2.1), a translated `scan` never skips a bar (§4.3, §4.4), `ta.valuewhen` is a latch, the exit kind is inferred from prices (§6.2), and a corpus of real scripts is held outside the repository (§9.5). Two things could not be done from this session and are marked where they matter: `tradingview.com` was not reachable, so the published scripts' own text was not read (§10.1) and TradingView's terms were checked only through search-result excerpts (§7).
 
 ## 1. Problem
 
 TradingView has the largest audience of people who write trading strategies, and their strategies are Pine scripts. Weir already follows TradingView's broker emulator ([0014](0014-order-layer.md), [0016](0016-two-exits-per-bar.md)), and [the case study](../../case-studies/tradingview-strategies/) ported five of the most-boosted scripts by hand and re-tested them with real costs, confidence intervals, a random-entry control and the overfitting statistics of [0017](0017-parameter-sweeps.md). None showed a reliable edge.
 
-Each hand port took a careful reading of the Pine source, and the study's first caveat is still open: *"the ports are faithful readings of the published Pine source, but they have not been verified trade by trade against TradingView."* A port is also where the errors listed in [0019](0019-indicators.md) §1 came from (approved; its operators are being built, `weir.ta` is not yet): an RSI seeded differently, a true range that starts one bar late.
+Each hand port took a careful reading of the Pine source, and the study's first caveat is still open: *"the ports are faithful readings of the published Pine source, but they have not been verified trade by trade against TradingView."* A port is also where the errors listed in [0019](0019-indicators.md) §1 came from (approved and built): an RSI seeded differently, a true range that starts one bar late.
 
 **Goal:** `weir import-pine script.pine` does the port. The user pastes a Pine strategy and gets a Weir strategy as source they can read, with every Weir check applied to it (no lookahead, units, backtest == live). They can then check the translation against TradingView's own list of trades, and run the honest test on it. What the importer can't translate faithfully it refuses, naming the line and the reason. It never guesses.
 
@@ -37,7 +37,7 @@ So `scan`, the bracket forms and `timeframe` are enough for the language; the op
 - **`scan`** (issue #13): fixed state, a step that sees the previous state and current values; on a tick where a state-free value it reads is NaN, it outputs NaN and keeps its state.
 - **Comparisons with NaN are NaN** in Weir, not false, so `where` stays undefined during warm-up.
 - **`timeframe`** ([0018](0018-timeframes.md)): completed higher bars only, visible on the base row whose end reaches the bucket's end; `so_far` is a separate, named operator.
-- **`weir.ta`** ([0019](0019-indicators.md), approved; phase 1 of its rolling operators is on main, the library itself is not built yet): TradingView's `ta.*` conventions by default, each definition frozen.
+- **`weir.ta`** ([0019](0019-indicators.md), built: `weir.ta` is on main): TradingView's `ta.*` conventions by default, each definition frozen.
 - **A parameter is an argument of a factory function** (0017 D1), which is what makes a strategy sweepable.
 - **Diagnostics** are rustc-style, with a stable code, a caret under the source and `help` lines (`diagnostics.py`), and `weir explain <code>` prints the long form.
 
@@ -574,10 +574,26 @@ A direct, slow interpreter of the covered subset, for tests only: it runs the pa
 
 The prototype's check, kept: Pine written from the case study's transcriptions, translated, must equal the hand ports' equity bit for bit and their trades, on synthetic data (§10.3 has the prototype's numbers). After 0019's phase 4 moves the ports onto `weir.ta`, both sides use the same indicator definitions.
 
-### 9.4 Against TradingView
+### 9.4 Against TradingView: nothing required needs a paid plan
 
-- **Maintainer fixtures.** About a dozen of the corpus strategies are run on TradingView by a maintainer on a liquid symbol; the bars and trades are exported; `tests/test_pine_tradingview.py` runs §6 on them and requires **matched**. Strategies fill on the chart's real bars (0019's synthetic-series trick works for indicators, not for the broker), so the exports hold TradingView's data and are **not committed**: their hashes are, and the test skips when the files are absent.
-- **What these settle:** the first-bar behaviour of §4.3, the sizing rule of §4.6, the exit forms, both-touched bars, limit entries, `request.security` in its three forms on a 24/7 symbol and on an exchange session, and the export formats of §6.1.
+The owner has no paid TradingView plan and has decided not to buy one (decided for design 0019, whose phase 3 merged without TradingView's export; [0019 §12](0019-indicators.md)). Exporting chart data needs a paid plan; whether the Strategy Tester's list of trades can be downloaded on a free account is not known. So no required check in this design depends on an export.
+
+**References that need no plan, and are required:**
+
+- **Pine's reference manual and user manual, transcribed into the tests**: the execution model (once per bar, `var`, history, per-call history, `na` in conditions), the order calls, and the broker emulator's documented rules. The reference interpreter (§9.2) is written from them, each rule with the manual passage it follows, and it is the importer's oracle.
+- **`weir.ta`'s own tests** (0019 §12): every indicator the importer maps to is already checked there against the manual's transcription and, where the definitions agree, TA-Lib. The importer's table test checks only that each Pine name reaches the right `weir.ta` function with the right arguments.
+- **0014's and 0016's broker tests**, with their replay matcher written from TradingView's documented fill rules.
+- **The hand ports** (§9.3).
+
+**What stays unverified against TradingView, and says so.** Each behaviour this document marks "from memory" or "to confirm" follows the manual and is labelled *unverified against TradingView* in the importer's documentation and in the `weir explain` text of the diagnostic it concerns, as `weir.ta` does for its three departures: the first bars' `na` behaviour (§4.3), percent-of-equity sizing (§4.6), `request.security`'s two forms (§4.7), and the list of trades' columns, time zone and Signal text (§6.1, §6.2). Where this document says phase 3's or phase 4's fixtures settle one of these, read: the manual decides, and an export confirms it if one ever exists.
+
+**Optional, run only if an export is available:**
+
+- **With the free account, if it can download the list of trades:** the maintainer runs about a dozen corpus strategies on TradingView and saves each list of trades. Without the chart's bars §6's comparison can't be run on TradingView's own data, so the check is weaker: on bars from another source for the same symbol and period, the trade count, sides and entry and exit bars should agree where the two sources' bars do, and each difference is traced to a bar that differs. It reads the real file format, which is the main gain.
+- **With a paid plan, if one is ever available:** the full check: bars and trades exported, `tests/test_pine_tradingview.py` runs §6 and requires **matched**. Strategies fill on the chart's real bars (0019's synthetic-series trick works for indicators, not for the broker), so the exports hold TradingView's data and are never committed: their hashes are.
+- Both tests are built with the validator, skip while their files are absent, and are not a condition of any phase.
+
+**The user's own validation (D13) is unchanged**: a user whose plan can export gets the trade-for-trade check. Until a real export has been read, the validator's parser follows TradingView's help pages, says so, and reports a file it can't read as a format error naming the column, never as a mismatch.
 
 ### 9.5 A corpus of real scripts, held outside the repository
 
@@ -588,7 +604,7 @@ Every script above is written for the tests, by people who know what the transla
 - **The test** (`tests/test_pine_real_corpus.py`) runs the importer on each file whose hash is in the manifest and compares; it skips files that are absent, so CI without the corpus passes and a maintainer with it sees every change.
 - **Re-run in every phase.** Each phase's PR states the corpus totals before and after: scripts fully translated, scripts refused by each code, median coverage. A change in any expected result is reviewed line by line: a script moving from refused to translated is the point of the phase; an output hash changing for a script that already translated is a regression unless it is a recorded fix (§8).
 - **What it steers.** The refusal counts by code decide what phase 6 builds (which position forms, which order features, whether v4), instead of guesses from five scripts.
-- **Validation where possible.** For corpus scripts that translate, the maintainer exports bars and trades from TradingView and adds §6's verdict to the manifest (again as hashes and a verdict, not data).
+- **No export needed.** The corpus measures parsing, refusals, coverage and output stability, none of which needs TradingView. Collecting it needs only a free account (a script's source is visible on its page). Adding §6's verdict for a corpus script is optional, under §9.4's terms.
 
 ### 9.6 The guarantees
 
@@ -661,7 +677,7 @@ Each phase is a PR that leaves main green.
 
 1. **Parser, analysis, diagnostics, `--check`.** The real-script corpus and its manifest (§9.5) start here. The lexer and parser, resolution, folding, slicing, every refusal of §3.5 with its rendering, the coverage line, the corpus's parse and refusal goldens, the fuzz target. No output yet. **First task: coverage on the five published scripts, pasted in by the owner**, and on any others the owner wants measured; D2 (v4) and D9 (the position forms) are revisited with those numbers.
 2. **Translation on one timeframe.** §4.2–§4.6 and §4.9, the output file, the compile-before-write step, `--partial`, `weir.pine`'s helpers, the reference interpreter and the differential tests, the hand-port check, the guarantee harnesses, the planted bugs. Needs 0019's phase 3 for the `ta` table; without it, only the functions that are plain Weir operators.
-3. **Validation.** `--bars` and `--trades`, the verdicts and the sidecar, the maintainer fixtures. Settles §4.3's first bars, §4.6's sizing rule and §6.1's formats against real exports; the answers go into this document.
+3. **Validation.** `--bars` and `--trades`, the verdicts and the sidecar, tested on export files written for the tests in the documented format. The optional TradingView checks of §9.4 are built here and skip without their files; if an export exists by then, what it shows about §4.3's first bars, §4.6's sizing rule and §6.1's formats goes into this document.
 4. **Timeframes and calendars.** §4.7, `--bar`, `--calendar`, `session.*`, the three `request.security` forms against fixtures on a 24/7 symbol and an exchange session.
 5. **`--report`** (D19), on top of `stats()`, `random_entry_control` and `weir.sweep`, with the validation status printed first.
 6. **Wider coverage, by measured demand:** indicators as `@signal`s, `switch`, further position forms (break-even first, which would bring TASC in), Pine v4 if refusals justify it.
@@ -678,13 +694,15 @@ Each phase is a PR that leaves main green.
 - **Alerts and live routing** (`alert()`, webhooks): Weir's live side is 0014 D2's paper mirror.
 - **Reproducing TradingView's performance summary.** `stats()` is Weir's; the list of trades is the common ground.
 
-## 13. Questions for the owner
+## 13. Owner's decisions, 11 Dec 2026
 
-1. **Pine v4** (D2): refuse and point to TradingView's converter (recommended), or accept v4 in phase 2? One of the five is v4 as published.
-2. **Indicators** (D3): phase 6 (recommended), or with phase 2? UT Bot is published as an indicator.
-3. **Scripts that look at their own position** (D9), for example "am I in a trade?" or "what was my entry price?": support the four common patterns first (recommended), or wait for a separate order-layer design that lets any Weir rule see its position? The second is what TASC and most trade-management scripts need, and it is a much larger change.
-4. **Realtime-only repainting** (D11 b): translate with a warning (recommended), or refuse?
-5. **`--partial`** (D18): offer it (recommended), or all-or-nothing only?
-6. **TradingView's terms** (§7.3). I could only read excerpts. **Recommended:** before phase 3 (the first phase that asks users to export anything from TradingView), the owner reads the Terms of Use page and the two support articles in a browser and confirms three things: nothing forbids a tool that reads script source a user pastes in; a user may use their own exported trades and chart data locally; and a translated file may be kept under the MPL next to MIT code. Phases 1 and 2 touch nothing of TradingView's and can start without this. A lawyer is worth it only if a hosted or paid version is ever planned.
-7. **The five published scripts.** **Recommended:** the owner opens each script's page, copies the source, and saves the five files in a folder outside the repository before phase 1 starts, so that phase 1 reports coverage on the real text and not on my reconstructions. They are the first entries of §9.5's corpus.
-8. **A TradingView account for the test exports** (§9.4, §9.5). **Recommended:** use the owner's existing account if its plan can export chart data and the list of trades; if not, one month of the cheapest plan that can, bought when phase 3 starts and not before. Which plans can export is one of the things I couldn't verify.
+The owner accepted every recommended answer, with one change (8), which follows an earlier decision.
+
+1. **Pine v4** (D2): **refused**, with a pointer to TradingView's converter. Revisit in phase 6 if the real-script corpus shows many v4 refusals.
+2. **Indicators** (D3): **phase 6.** Phases 1–5 import strategies only.
+3. **Scripts that look at their own position** (D9), for example "am I in a trade?" or "what was my entry price?": **the four common patterns first.** Anything else that depends on the position is refused. Letting any Weir rule see its position is a separate order-layer design, not part of this one.
+4. **Realtime-only repainting** (D11 b): **translated as the backtest behaves, with a warning.**
+5. **`--partial`** (D18): **offered.** The default stays all or nothing.
+6. **TradingView's terms** (§7.3): **the owner's action.** The owner reads the Terms of Use page and the two support articles in a browser and confirms three things: nothing forbids a tool that reads script source a user pastes in; a user may use their own exported trades and chart data locally; and a translated file may be kept under the MPL next to MIT code. It is done when phase 3 is built, the first phase that asks users to export anything; the coordinator asks the owner then. Phases 1 and 2 touch nothing of TradingView's and don't wait for it.
+7. **The five published scripts: the owner's action.** The owner opens each script's page, copies the source and saves the five files in a folder outside the repository. It is done when phase 1 is built, which reports coverage on them; the coordinator asks the owner then. They are the first entries of §9.5's corpus.
+8. **A TradingView account for test exports: no paid plan.** The recommendation was to buy a month of a plan if the existing account couldn't export. The owner has no paid plan and has decided not to buy one (as for 0019). So: the free account is used if it can export; otherwise the references are the ones that need no plan (the Pine manuals transcribed into the tests, `weir.ta`'s own tests, TA-Lib through them); every export-based check is optional and runs only if a plan is ever available (§9.4).
