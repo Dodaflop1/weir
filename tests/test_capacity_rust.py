@@ -437,6 +437,36 @@ class InfinitePosition(unittest.TestCase):
                 with self.subTest(strategy=s.name, check="rust == python"):
                     self.assertTrue(same(got["rust"], got["python"]))
 
+    def test_an_infinite_position_closes_flat(self):
+        """LUC-104's guard: ``units(inf)`` still buys an infinite position, and its full close leaves the broker
+        exactly flat (``inf + -inf`` must not become a NaN position), with and without ``capacity=``, on both
+        engines, Rust == Python."""
+        from weir import Ratio, Volume, units
+
+        def rules(open: weir.Price, high: weir.Price, low: weir.Price, close: weir.Price, volume: Volume,
+                  sig: Ratio) -> weir.Orders:
+            return weir.Orders(entry=sig, exit=close > 0.0)
+
+        strategies = (Strategy(rules, "inf_units", size=units(np.inf), capital=1e6),
+                      Strategy(rules, "inf_units_capped", size=units(np.inf), capital=1e6,
+                               capacity=Capacity(None, impact=0.0)))
+        df = tc.hand_frame([tc.bar(1.0, v=np.inf, sig=1.0 if i in (0, 2) else 0.0) for i in range(6)])
+        engines = ["python", "rust"] if RUST else ["python"]
+        for s in strategies:
+            got = {}
+            for engine in engines:
+                b = quiet(s.backtest, df[[n for n, _ in s.inputs]], engine=engine).bars
+                with self.subTest(strategy=s.name, engine=engine):
+                    self.assertEqual(b["position"].iloc[1], np.inf)   # bought at the open of bar 1
+                    self.assertEqual(b["position"].iloc[2], 0.0)      # closed at the next open: flat, not NaN
+                    self.assertEqual(b["exit_reason"].iloc[2], tc.EXIT)
+                    self.assertEqual(b["position"].iloc[3], np.inf)   # the next trade
+                    self.assertEqual(b["position"].iloc[4], 0.0)      # closes flat too
+                got[engine] = b.to_numpy()
+            if RUST:
+                with self.subTest(strategy=s.name, check="rust == python"):
+                    self.assertTrue(same(got["rust"], got["python"]))
+
 
 class TinyVolumes(unittest.TestCase):
     """A delisting close (forced) on a volume so small that ``u / W`` overflows takes D3's participation floor
