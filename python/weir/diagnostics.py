@@ -730,5 +730,10 @@ class WeirWarning(UserWarning):
     """A runtime warning from a backtest, e.g. W0901 (probably survivor-only data)."""
 
 
+class EngineWarning(RuntimeWarning):
+    """The Rust engine could not be loaded, so Weir runs on the Python reference
+    engine. Not a `WeirWarning`: ignoring those doesn't hide it."""
+
+
 def explain_error(code: str) -> str:
     return EXPLANATIONS.get(code.upper(), f"no explanation for {code}")

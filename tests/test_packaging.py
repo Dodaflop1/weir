@@ -81,41 +81,69 @@ class Dependencies(unittest.TestCase):
                     self.assertIn(mod, deps)
 
 
-# Two backtests and `weir.engine()`, every warning recorded: the fallback must warn exactly once.
+# Two backtests and `weir.engine()`, every warning recorded: the fallback must warn exactly once. Each
+# warning prints its category, the file it points at, and its message.
 FALLBACK = """
-import warnings, numpy as np, weir
+import sys, warnings, numpy as np, weir
 from weir import Price, ema, signal
+mode = sys.argv[1] if len(sys.argv) > 1 else ""
 warnings.simplefilter("always")
 with warnings.catch_warnings(record=True) as seen:
+    if mode == "ignore-weir":
+        warnings.simplefilter("ignore", weir.WeirWarning)   # quieting a backtest's data warnings
     @signal
     def s(close: Price):
         return ema(close, 3)
-    s.backtest(close=np.arange(10.0))
-    s.backtest(close=np.arange(10.0))
+    if mode == "rust":
+        try:
+            s.backtest(close=np.arange(10.0), engine="rust")
+        except RuntimeError as e:
+            print("raised", e)
+            print("warnings at the raise:", len([w for w in seen if "could not be loaded" in str(w.message)]))
+    elif mode == "sweep":
+        import pandas as pd
+        from weir import Orders, strategy
+        def make(n=3):
+            @strategy
+            def st(open: Price, high: Price, low: Price, close: Price):
+                return Orders(entry=close > ema(close, n), exit=close < ema(close, n))
+            return st
+        px = 100 + np.cumsum(np.random.default_rng(0).normal(0, 1, 300))
+        bars = pd.DataFrame({"open": px, "high": px + 1, "low": px - 1, "close": px},
+                            index=pd.date_range("2024-01-01", periods=300, freq="D"))
+        weir.sweep(make, bars, grid={"n": [2, 3, 4, 5, 6, 7, 8, 9]}, workers=4, chunk=1, start_method="fork")
+    else:
+        s.backtest(close=np.arange(10.0))
+        s.backtest(close=np.arange(10.0))
     print(weir.engine())
 for w in seen:
-    print(w.category.__name__, "|", w.message)
+    print(w.category.__name__, "|", w.filename, "|", w.message)
 """
 
 
 class EngineFallback(unittest.TestCase):
     """LUC-115: when the Rust engine can't be loaded, Weir runs on the Python
-    engine; it used to do so silently. It now warns once, saying why."""
+    engine; it used to do so silently. It now warns once, saying why, with an
+    `EngineWarning` pointing at the user's call."""
 
-    def run_fallback(self, **env):
+    def run_fallback(self, mode="", **env):
         pkg = os.path.dirname(os.path.dirname(os.path.abspath(weir.__file__)))
         full = {k: v for k, v in os.environ.items() if k not in ("WEIR_ENGINE", "WEIR_ENGINE_LIB")}
         full.update(env, PYTHONPATH=pkg)
-        out = subprocess.run([sys.executable, "-c", FALLBACK], env=full, capture_output=True, text=True, timeout=120)
+        out = subprocess.run([sys.executable, "-c", FALLBACK, mode], env=full, capture_output=True, text=True,
+                             timeout=300)
         self.assertEqual(out.returncode, 0, out.stderr)
         lines = out.stdout.strip().splitlines()
-        return lines[0], [w for w in lines[1:] if "Rust engine" in w]
+        engine = next(ln for ln in lines if ln in ("rust", "python"))
+        return engine, [w for w in lines if "Rust engine could not be loaded" in w], out.stdout
 
-    def test_a_missing_library_warns_once(self):
-        engine, warned = self.run_fallback(WEIR_ENGINE_LIB=os.path.join(tempfile.gettempdir(), "no-such-weir-lib.so"))
+    MISSING = os.path.join(tempfile.gettempdir(), "no-such-weir-lib.so")
+
+    def test_a_missing_library_warns_once_at_the_users_call(self):
+        engine, warned, _ = self.run_fallback(WEIR_ENGINE_LIB=self.MISSING)
         self.assertEqual(engine, "python")
         self.assertEqual(len(warned), 1, warned)
-        self.assertTrue(warned[0].startswith("WeirWarning |"), warned[0])
+        self.assertTrue(warned[0].startswith("EngineWarning | <string> |"), warned[0])
         self.assertIn("no-such-weir-lib.so", warned[0])
         self.assertIn("WEIR_ENGINE=python", warned[0])
 
@@ -124,14 +152,40 @@ class EngineFallback(unittest.TestCase):
             bad = os.path.join(d, "libweir_engine.so")
             with open(bad, "w") as f:
                 f.write("not a shared library")
-            engine, warned = self.run_fallback(WEIR_ENGINE_LIB=bad)
+            engine, warned, _ = self.run_fallback(WEIR_ENGINE_LIB=bad)
         self.assertEqual(engine, "python")
         self.assertEqual(len(warned), 1, warned)
         self.assertIn(bad, warned[0])
 
+    def test_ignoring_weir_warnings_does_not_hide_it(self):
+        _, warned, _ = self.run_fallback("ignore-weir", WEIR_ENGINE_LIB=self.MISSING)
+        self.assertEqual(len(warned), 1, warned)
+        self.assertFalse(issubclass(weir.EngineWarning, weir.WeirWarning))
+
+    def test_asking_for_rust_raises_without_warning(self):
+        _, _, out = self.run_fallback("rust", WEIR_ENGINE_LIB=self.MISSING)
+        self.assertIn("raised the Rust engine is not available", out)
+        self.assertIn("no-such-weir-lib.so", out)
+        self.assertIn("warnings at the raise: 0", out)
+
     def test_asking_for_the_python_engine_does_not_warn(self):
-        engine, warned = self.run_fallback(WEIR_ENGINE="python")
+        engine, warned, _ = self.run_fallback(WEIR_ENGINE="python")
         self.assertEqual((engine, warned), ("python", []))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "LD_LIBRARY_PATH and fork")
+    def test_a_bare_library_name_is_found_on_the_loader_path(self):
+        from weir import engine_rust
+        if weir.engine() != "rust":
+            self.skipTest("the Rust engine is not built")
+        lib = os.path.abspath(engine_rust._LIB_PATH)
+        engine, warned, _ = self.run_fallback(WEIR_ENGINE_LIB=os.path.basename(lib),
+                                              LD_LIBRARY_PATH=os.path.dirname(lib))
+        self.assertEqual((engine, warned), ("rust", []))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "fork")
+    def test_a_sweep_warns_once_not_once_per_worker(self):
+        _, warned, _ = self.run_fallback("sweep", WEIR_ENGINE_LIB=self.MISSING)
+        self.assertEqual(len(warned), 1, warned)
 
 
 if __name__ == "__main__":
