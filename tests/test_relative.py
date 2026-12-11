@@ -16,12 +16,26 @@ import pandas as pd
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 
-import weir  # noqa: E402
-from weir import (Costs, Orders, Price, Returns, Weights, ema, isnan, lag, notional, percent_of_equity,  # noqa: E402
-                  portfolio, strategy, units, where)
-from weir import relative  # noqa: E402
-from weir.diagnostics import WeirWarning  # noqa: E402
-from weir.research import stats  # noqa: E402
+import weir
+from weir import (
+    Costs,
+    Orders,
+    Price,
+    Returns,
+    Weights,
+    ema,
+    isnan,
+    lag,
+    notional,
+    percent_of_equity,
+    portfolio,
+    relative,
+    strategy,
+    units,
+    where,
+)
+from weir.diagnostics import WeirWarning
+from weir.research import stats
 
 ENGINES = ["python", "rust"] if weir.engine() == "rust" else ["python"]
 RELATIVE = ["beta", "beta_lo", "beta_hi", "alpha_pct", "alpha_pct_lo", "alpha_pct_hi", "correlation",
@@ -234,7 +248,7 @@ class Identities(unittest.TestCase):
 
     def test_scaled_or_given_as_returns(self):
         s, _ = against(self.e, self.b)
-        pick = lambda d: {k: d[k] for k in MEASURES + ["benchmark_sharpe", "benchmark_return_pct"]}  # noqa: E731
+        pick = lambda d: {k: d[k] for k in MEASURES + ["benchmark_sharpe", "benchmark_return_pct"]}
         self.assertTrue(same(pick(against(self.e, self.b * 4.0)[0]), pick(s)))     # a power of two: bit for bit
         for other in (self.b * 3.7, Returns(self.b.pct_change())):
             assert_rel(self, against(self.e, other)[0], pick(s))
@@ -318,9 +332,10 @@ class Alignment(unittest.TestCase):
         e, _ = weekend_case()
         b = e.iloc[100:-50] / 100
         s, msgs = caught(Account(e).stats, periods=365, freq="D", benchmark=b)
-        self.assertEqual(msgs, [f"W0940: the benchmark covers {b.index[0]:%Y-%m-%d} to {b.index[-1]:%Y-%m-%d}; the "
-                                f"strategy's {e.index[0]:%Y-%m-%d} to {e.index[99]:%Y-%m-%d} (100 periods) and "
-                                f"{e.index[-50]:%Y-%m-%d} to {e.index[-1]:%Y-%m-%d} (50 periods) are not compared"])
+        want = (f"W0940: the benchmark covers {b.index[0]:%Y-%m-%d} to {b.index[-1]:%Y-%m-%d}; the strategy's "
+                f"{e.index[0]:%Y-%m-%d} to {e.index[99]:%Y-%m-%d} (100 periods) and {e.index[-50]:%Y-%m-%d} to "
+                f"{e.index[-1]:%Y-%m-%d} (50 periods) are not compared")
+        self.assertEqual(msgs, [want])
         cut, _ = against(e.iloc[100:-50], b, periods=365, freq="D")
         self.assertTrue(same({k: s[k] for k in RELATIVE}, {k: cut[k] for k in RELATIVE}))
 
@@ -407,17 +422,19 @@ class Ruin(unittest.TestCase):
         self.assertEqual((s["benchmark_last"], s["benchmark_periods"]), (3, 3))
 
     def test_the_ruin_counts_at_the_next_print(self):
-        # ruined at 20:00; the benchmark prints at 16:00, so the ruin is in the next day's print
-        bars = pd.date_range("2024-01-01", periods=4 * 24, freq="h")
+        # ruined at 20:00 on 4 January; the benchmark prints at 16:00, so the ruin is in the 5th's print, which is
+        # filed under the ruin's day and replaces that day's own print
+        bars = pd.date_range("2024-01-01", periods=6 * 24, freq="h")
         eq = np.full(len(bars), 10_000.0)
-        eq[2 * 24 + 20:] = -500.0
-        prints = pd.date_range("2024-01-01 16:00", periods=4, freq="D")
-        s, _ = against(pd.Series(eq, index=bars), pd.Series([100.0, 101.0, 102.0, 103.0], index=prints),
-                       periods=365, freq="D")
-        self.assertEqual(s["benchmark_last"], pd.Timestamp("2024-01-04"))
-        rb = np.array([101 / 100, 102 / 101, 103 / 102]) - 1
+        eq[3 * 24 + 20:] = -500.0
+        prints = pd.date_range("2024-01-01 16:00", periods=6, freq="D")
+        b = pd.Series([100.0, 101.0, 102.0, 103.0, 104.0, 105.0], index=prints)
+        s, _ = against(pd.Series(eq, index=bars), b, periods=365, freq="D")
+        self.assertEqual((s["benchmark_last"], s["benchmark_periods"]), (pd.Timestamp("2024-01-04"), 3))
+        rb = np.array([101 / 100, 102 / 101, 104 / 102]) - 1
+        # 3 returns over 4 days of the benchmark: annualised by 365 * 3 / 4
         self.assertTrue(same({k: s[k] for k in MEASURES},
-                             relative.measures(np.array([0.0, 0.0, -1.0]), rb, np.zeros(3), 365)))
+                             relative.measures(np.array([0.0, 0.0, -1.0]), rb, np.zeros(3), 365 * 3 / 4)))
 
     def test_a_benchmark_at_or_below_zero_is_refused(self):
         e, b = compound(10_000.0, RP, DAYS), compound(100.0, RB, DAYS)
@@ -471,6 +488,16 @@ def exchange_days(start="2023-01-01", end="2023-12-31"):
     return days[~days.isin(pd.DatetimeIndex(HOLIDAYS))]
 
 
+def weekday_case(seed=1):
+    """A strategy with a true beta of 1 that trades on weekdays (a weekend's move shows in Monday's value), and a
+    benchmark that prints every day, like bitcoin."""
+    rng = np.random.default_rng(seed)
+    days = pd.date_range("2019-01-01", "2026-12-31", freq="D")
+    f = rng.normal(0.0003, 0.01, len(days))
+    e = pd.Series(10_000 * np.cumprod(1 + f + rng.normal(0, 0.01, len(days))), index=days)
+    return e[e.index.dayofweek < 5], pd.Series(100 * np.cumprod(1 + f), index=days)
+
+
 def walk(start, index, seed, sd=0.01):
     return compound(start, np.random.default_rng(seed).normal(0.0004, sd, len(index) - 1), index)
 
@@ -483,26 +510,55 @@ class Calendars(unittest.TestCase):
         self.assertEqual(s["benchmark_periods"], len(days) - 1)
 
     def test_a_weekday_strategy_against_a_daily_benchmark(self):
-        rng = np.random.default_rng(1)
-        days = pd.date_range("2019-01-01", "2026-12-31", freq="D")
-        f = rng.normal(0.0003, 0.01, len(days))
-        e = pd.Series(10_000 * np.cumprod(1 + f + rng.normal(0, 0.01, len(days))), index=days)
-        e = e[e.index.dayofweek < 5]                       # a weekend's move shows in Monday's value
-        b = pd.Series(100 * np.cumprod(1 + f), index=days)
+        e, b = weekday_case()
         s, msgs = caught(Account(e).stats, periods=365, freq="D", benchmark=b)
         self.assertLess(abs(s["beta"] - 1.0), 0.05)        # forward-filling the strategy gives about 0.7
-        weekends = int((days.dayofweek >= 5).sum())
-        self.assertEqual(msgs, [f"W0942: the strategy has no bar of its own in {weekends:,} of the benchmark's "
-                                f"{len(days):,} periods (another calendar, or gaps in its data?); each was merged "
-                                f"into the next period where both have one, so the relative statistics use "
-                                f"{len(e):,} periods"])
+        weekends = int((b.index.dayofweek >= 5).sum())
+        self.assertEqual(msgs, [(f"W0942: the strategy has no bar of its own in {weekends:,} of the benchmark's "
+                                 f"{len(b):,} periods (another calendar, or gaps in its data?); each was merged "
+                                 f"into the next period where both have one, so the relative statistics use "
+                                 f"{len(e):,} periods")])
+        # with the default freq="B" the weekend's prints fall in Friday's period, which closes at Friday's print
+        s, msgs = caught(Account(e).stats, benchmark=b)
+        self.assertLess(abs(s["beta"] - 1.0), 0.05)
+        self.assertEqual(msgs, [])
+
+    def test_merged_periods_are_annualised_by_the_returns_compared(self):
+        # the strategy is the benchmark plus c a calendar day; on weekdays, Monday's return holds three days of c
+        _, b = weekday_case()
+        c = 0.0002
+        days = (b.index - b.index[0]).days.to_numpy()
+        ahead = (b * (1 + c) ** days * 100)[b.index.dayofweek < 5]
+        weekly, _ = caught(Account(ahead).stats, periods=365, freq="D", benchmark=b)
+        daily, _ = caught(Account(b * (1 + c) ** days * 100).stats, periods=365, freq="D", benchmark=b)
+        self.assertLess(abs(weekly["alpha_pct"] / daily["alpha_pct"] - 1), 0.02)
+        self.assertLess(abs(daily["alpha_pct"] - c * 36_500), 0.01 * c * 36_500)
+        self.assertLess(abs(weekly["benchmark_sharpe"] / daily["benchmark_sharpe"] - 1), 0.1)
+        # cash earning rf a calendar day: a merged period earns its whole span's rate, so alpha is nil
+        cash = pd.Series(10_000 * (1 + 0.04 / 365) ** days, index=b.index)[b.index.dayofweek < 5]
+        s, _ = caught(Account(cash).stats, periods=365, freq="D", benchmark=b, rf=0.04)
+        self.assertLess(abs(s["alpha_pct"]), 0.01)
+
+    def test_a_benchmark_from_another_time_zone(self):
+        days = exchange_days("2023-01-01", "2024-06-30")
+        ny = pd.DatetimeIndex([pd.Timestamp(f"{d:%Y-%m-%d} 16:00", tz="America/New_York") for d in days])
+        tokyo = pd.DatetimeIndex([pd.Timestamp(f"{d:%Y-%m-%d} 15:00", tz="Asia/Tokyo") for d in days])
+        for strat, bench in ((ny, tokyo), (tokyo, ny)):     # a New York strategy and the Nikkei; the reverse
+            for freq in ("B", "D"):
+                s, msgs = caught(Account(walk(10_000.0, strat, 11)).stats, freq=freq,
+                                 benchmark=walk(100.0, bench, 12))
+                self.assertGreaterEqual(s["benchmark_periods"], len(days) - 3, (strat.tz, freq))
+                self.assertFalse([m for m in msgs if m[:5] in ("W0941", "W0942")], (strat.tz, freq, msgs))
 
     def test_midnight_stamps(self):
-        hours = pd.date_range("2024-01-01", periods=24 * 30, freq="h")
         days = pd.date_range("2024-01-01", periods=30, freq="D")
-        _, msgs = caught(Account(walk(10_000.0, hours, 3, 0.002)).stats, periods=365, freq="D",
-                         benchmark=walk(100.0, days, 4))
-        self.assertTrue(any(m.startswith("W0943") for m in msgs))
+        hours = pd.date_range("2024-01-01", periods=24 * 30, freq="h")
+        session = pd.DatetimeIndex([d + pd.Timedelta(minutes=570 + 15 * k) for d in exchange_days("2024-01-01",
+                                    "2024-01-31") for k in range(27)])                   # 09:30 to 16:00
+        for bars in (hours, session):
+            _, msgs = caught(Account(walk(10_000.0, bars, 3, 0.002)).stats, periods=365, freq="D",
+                             benchmark=walk(100.0, days, 4))
+            self.assertTrue(any(m.startswith("W0943") for m in msgs))
         _, msgs = caught(Account(walk(10_000.0, days, 3)).stats, periods=365, freq="D",
                          benchmark=walk(100.0, days, 4))
         self.assertEqual(msgs, [])
@@ -522,9 +578,61 @@ class Calendars(unittest.TestCase):
         months = Account(eq["2023-03-15":]).by_month(freq="ME", periods=12)
         self.assertTrue(months["partial"].iloc[0])
         self.assertFalse(months["partial"].iloc[1:].any())
+        # a month-long halt doesn't hide a partial first month
+        halted = eq["2023-03-15":][(eq["2023-03-15":].index.month != 7)]
+        self.assertEqual(list(Account(halted).by_month()["partial"]), [True] + [False] * 8)
+        # intraday bars from 4 January 2023: the 3rd is missing (and the 2nd was a holiday)
+        session = pd.DatetimeIndex([d + pd.Timedelta(minutes=570 + 15 * k) for d in days[1:] for k in range(27)])
+        self.assertEqual(list(Account(walk(10_000.0, session, 6, 0.001)).by_year()["partial"]), [True])
+        # weekdays of 2021 from Monday 4 January (1 January was a Friday holiday): not partial
+        weekdays = pd.bdate_range("2021-01-04", "2021-12-31")
+        self.assertEqual(list(Account(walk(10_000.0, weekdays, 7)).by_year()["partial"]), [False])
+        # every day of 2022 (crypto): from 1 January it is whole, from 2 January it is not
+        every = pd.date_range("2022-01-01", "2022-12-31", freq="D")
+        self.assertEqual(list(Account(walk(10_000.0, every, 8)).by_year(freq="D", periods=365)["partial"]), [False])
+        self.assertEqual(list(Account(walk(10_000.0, every[1:], 8)).by_year(freq="D", periods=365)["partial"]),
+                         [True])
 
 
 class Rounding(unittest.TestCase):
+    def test_against_numpy(self):
+        # an independent computation: least squares, its covariance matrix, numpy's correlation and spread
+        rng = np.random.default_rng(13)
+        for k in range(200):
+            n = int(rng.integers(5, 300))
+            rb = rng.normal(0, 0.01, n)
+            rp = rng.normal(0, 3) * rb + rng.normal(0, 0.01, n) * rng.uniform(0.1, 2)
+            f = rng.uniform(0, 0.0002, n)
+            got = relative.measures(rp, rb, f, 252)
+            x, y = rb - f, rp - f
+            X = np.column_stack([np.ones(n), x])
+            coef, ss, *_ = np.linalg.lstsq(X, y, rcond=None)
+            cov = ss[0] / (n - 2) * np.linalg.inv(X.T @ X)
+            a = rp - rb
+            want = {"beta": coef[1], "beta_lo": coef[1] - 1.96 * math.sqrt(cov[1, 1]),
+                    "alpha_pct": coef[0] * 25_200, "alpha_pct_hi": (coef[0] + 1.96 * math.sqrt(cov[0, 0])) * 25_200,
+                    "correlation": np.corrcoef(x, y)[0, 1], "tracking_error_pct": a.std(ddof=1) * math.sqrt(252) * 100,
+                    "information_ratio": a.mean() / a.std(ddof=1) * math.sqrt(252),
+                    "active_return_pct": a.mean() * 25_200}
+            for key, value in want.items():
+                self.assertTrue(math.isclose(got[key], value, rel_tol=1e-8, abs_tol=1e-10), (k, key, got[key], value))
+
+    def test_a_short_has_a_negative_beta(self):
+        df = ohlc(500, seed=4)
+
+        @strategy(size=notional(5_000), costs=Costs(), capital=10_000)
+        def short(open: Price, high: Price, low: Price, close: Price) -> Orders:
+            return Orders(entry=-1.0)
+
+        for engine in ENGINES:
+            res = short.backtest(df, engine=engine)
+            s = res.stats(periods=365, freq="D", benchmark=df["close"])
+            rp, rb = res.equity.pct_change().to_numpy()[1:], df["close"].pct_change().to_numpy()[1:]
+            beta = np.polyfit(rb, rp, 1)[0]
+            self.assertLess(beta, -0.3)
+            self.assertAlmostEqual(s["beta"], beta, places=9)
+            self.assertAlmostEqual(s["correlation"], np.corrcoef(rb, rp)[0, 1], places=9)
+
     def setUp(self):
         self.days = pd.bdate_range("2023-01-02", periods=300)
         self.e = walk(10_000.0, self.days, 6)
@@ -566,7 +674,8 @@ class LabelsAndReturns(unittest.TestCase):
         self.assertEqual((s["benchmark_last"], s["benchmark_periods"]), (6, 3))
         rp = np.array([10_200 / 10_000, 10_400 / 10_200, 0.0]) - 1
         rb = np.array([101 / 100, 102 / 101, 103 / 102]) - 1
-        self.assertTrue(same({k: s[k] for k in MEASURES}, relative.measures(rp, rb, np.zeros(3), 252)))
+        # each return covers 2, 2 and 1 of the strategy's periods: 3 returns per 5 periods
+        self.assertTrue(same({k: s[k] for k in MEASURES}, relative.measures(rp, rb, np.zeros(3), 252 * 3 / 5)))
 
     def test_returns_without_a_start(self):
         _, msgs = caught(Returns, pd.Series([0.01, 0.02, -0.01]))

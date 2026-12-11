@@ -5,15 +5,18 @@ the information ratio, capture and the benchmark's own numbers to a result's
 ``stats()``; ``by_year`` and ``by_month`` cut the result into calendar rows.
 All of it is post-processing of ``res.equity``, on ``stats()``'s period grid.
 
-**Alignment (§3.1).** The strategy is sampled *as of* each benchmark print: its
-last value at or before the print, never a later one. Both series are then
-resampled to ``freq`` with ``.last()``, and the periods where both have a print
-of their own are compared. A period only one side has is merged into the next
-common one (W0941 when the benchmark lacks it, W0942 when the strategy does);
-a stretch of the strategy the benchmark doesn't cover is dropped (W0940).
-Timestamps are taken as given: a series stamped at the bar's open and one
-stamped at its close are a bar apart, and Weir can't tell (W0943 flags the
-commonest case, daily closes stamped at midnight).
+**Alignment (§3.1, as built in design 0025 §14).** Each benchmark print is
+paired with the strategy *as of* the print: its last bar at or before it,
+never a later one. A print counts only if the strategy has a new bar since the
+previous print; the others are merged into the next pair that counts, on both
+sides (W0942). Each pair is filed under the strategy's period, on ``stats()``'s
+grid, of the bar it was sampled from, so a benchmark that prints at another
+time of day, or on other days, still lines up. A strategy period with no pair
+is merged into the next one (W0941); a stretch the benchmark doesn't cover is
+dropped (W0940). Merged returns are annualised by the returns a year actually
+compared. Timestamps are taken as given: a series stamped at the bar's open
+and one stamped at its close are a bar apart, and Weir can't tell (W0943 flags
+the commonest case, daily closes stamped at midnight).
 
 **Ruin.** A ruined strategy counts up to its ruin, with -100% there, as in
 ``stats()``. A benchmark at or below zero is refused.
@@ -119,24 +122,22 @@ def _benchmark(b):
     return v, name
 
 
-def _ruined(equity):
-    """LUC-69's ruin, as ``stats()`` finds it: the label of the first bar at or below zero, or None."""
+def _counted(equity, ruined=...):
+    """The equity that counts (LUC-69) and the ruin's label: all of the equity and None, or the equity up to the
+    ruin, which counts as 0. ``ruined`` is ``stats()``'s when given; otherwise it is found by the same rule, the
+    first bar at or below zero (``research.py``, which holds that rule too, can't be changed: a live shadow run
+    hashes it)."""
     import pandas as pd
     eq = pd.Series(equity).astype(float)
-    low = np.flatnonzero(eq.to_numpy() <= 0.0)
-    return eq.index[low[0]] if len(low) else None
-
-
-def _counted(equity, ruined):
-    """The equity that counts (LUC-69): all of it, or up to the ``ruined`` bar, which counts as 0."""
-    import pandas as pd
-    eq = pd.Series(equity).astype(float)
+    if ruined is ...:
+        low = np.flatnonzero(eq.to_numpy() <= 0.0)
+        ruined = eq.index[low[0]] if len(low) else None
     if ruined is None:
-        return eq
+        return eq, None
     k = int(np.flatnonzero(eq.index == ruined)[0])
     live = eq.iloc[:k + 1].copy()
     live.iloc[k] = 0.0
-    return live
+    return live, ruined
 
 
 def _grid(e, freq):
@@ -173,67 +174,91 @@ def _asof(s, at, what):
     return s.reindex(at).to_numpy()
 
 
-def _candidates(equity, e, b, freq):
-    """Every benchmark period, as a DataFrame with ``e`` (the strategy as of the period's last print), ``b``,
-    ``at`` (that print's instant) and ``own`` (the strategy has a bar of its own in the period, at or before the
-    print), and the strategy's own periods (those with a bar)."""
+def _bins(index, freq):
+    """Each timestamp's period label under ``freq`` (``index`` sorted)."""
     import pandas as pd
-    at = pd.Series(b.index, index=b.index)
+    counts = pd.Series(1, index=index).resample(freq).count()
+    return pd.DatetimeIndex(np.repeat(counts.index, counts.to_numpy()))
+
+
+def _prints(equity, e, b, freq):
+    """Every benchmark print, as a DataFrame with ``e`` (the strategy as of the print), ``b``, ``at`` (the
+    print's instant), ``own`` (the strategy has a bar since the previous print), ``label`` (the period the
+    pair is filed under: the strategy's period of the bar it was sampled from, with ``freq``; else the print's
+    own label) and ``period`` (the benchmark's own period, numbered), plus the strategy's own periods (those
+    with a bar) and the last label a print may have."""
+    import pandas as pd
     if not isinstance(e.index, pd.DatetimeIndex):
         # labels match against all of the equity's; a ruin's 0 carries to the labels after it
         full = e.reindex(equity.index)
         values = _asof(full.ffill(), b.index, "the benchmark")
         own = full.reindex(b.index).notna().to_numpy()
-        return pd.DataFrame({"e": values, "b": b.to_numpy(), "at": at, "own": own}, index=b.index), e.dropna()
+        real = e.dropna()
+        return pd.DataFrame({"e": values, "b": b.to_numpy(), "at": b.index, "own": own, "label": b.index,
+                             "period": np.arange(len(b))}, index=b.index), real, real.index[-1:]
     pos = e.index.searchsorted(b.index, side="right") - 1
     values = np.where(pos >= 0, e.to_numpy()[np.maximum(pos, 0)], np.nan)
-    if not freq:   # each print is a period: the strategy has its own bar since the previous print
-        own = (pos >= 0) & (pos > np.r_[-1, pos[:-1]])
-        return pd.DataFrame({"e": values, "b": b.to_numpy(), "at": at, "own": own}, index=b.index), e
-    pair = pd.DataFrame({"e": values, "b": b.to_numpy(), "at": at}, index=b.index).resample(freq).last()
-    first_bar = pd.Series(e.index, index=e.index).resample(freq).first().reindex(pair.index)
-    pair["own"] = (first_bar.notna() & (first_bar <= pair["at"])).to_numpy()
-    return pair, e.resample(freq).last().dropna()
+    own = (pos >= 0) & (pos > np.r_[-1, pos[:-1]])       # the first print after each new bar
+    frame = pd.DataFrame({"e": values, "b": b.to_numpy(), "at": b.index, "own": own}, index=b.index)
+    if not freq:
+        return frame.assign(label=b.index, period=np.arange(len(b))), e, e.index[-1:]
+    bars = _bins(e.index, freq)
+    printed = _bins(b.index, freq)
+    frame["label"] = bars[np.maximum(pos, 0)]
+    frame["period"] = np.r_[0, np.cumsum(printed[1:] != printed[:-1])]
+    frame["printed"] = printed
+    real = e.resample(freq).last().dropna()
+    # a print may come at most in the period after the strategy's last one (its last bar's close, say)
+    after = pd.date_range(real.index[-1], periods=2, freq=freq)[-1] if len(real) else None
+    return frame, real, pd.DatetimeIndex([after]) if after is not None else real.index[-1:]
 
 
 def _align(equity, ruined, b, freq):
     """§3.1: the strategy and the benchmark on their common periods P, as a DataFrame indexed by P's labels with
-    ``e``, ``b`` and ``at`` (the instant of the benchmark's print that closes each period). Warns W0940 to
+    ``e``, ``b``, ``at`` (the instant of the benchmark print each pair is taken at) and ``span`` (how many
+    periods of either series each return covers: more than 1 where periods were merged). Warns W0940 to
     W0943."""
     import pandas as pd
-    e = _counted(equity, ruined)
+    e, _ = _counted(equity, ruined)
     dated = isinstance(e.index, pd.DatetimeIndex)
     if dated != isinstance(b.index, pd.DatetimeIndex):
         raise TypeError("the strategy's equity and the benchmark must both have a DatetimeIndex, or neither")
     if dated:
         b = _zoned(b, e.index.tz, "the benchmark")
         e = e.dropna()
-    pair, real = _candidates(equity, e, b, freq)
-    pair = pair[pair["e"].notna() & pair["b"].notna()]
-    # P ends at the strategy's last period: a later print would compare the benchmark with a strategy that no
-    # longer moves. A ruin counts at the first print at or after it, which may fall in the period after.
-    zero = np.flatnonzero(pair["e"].to_numpy() <= 0.0)
+    rows, real, limit = _prints(equity, e, b, freq)
+    rows = rows[rows["e"].notna()]
+    # a ruin counts at the first print at or after it, and nothing later does; without one, nothing after the
+    # strategy counts either: a later print would compare the benchmark with a strategy that is over
+    zero = np.flatnonzero(rows["e"].to_numpy() <= 0.0)
     if len(zero):
-        pair = pair.iloc[:zero[0] + 1].copy()
-        pair.iloc[-1, pair.columns.get_loc("own")] = True
-    elif len(real):
-        pair = pair[pair.index <= real.index[-1]]
-    lacking = int((~pair["own"]).sum())
-    pair = pair[pair["own"]].drop(columns="own")
+        rows = rows.iloc[:zero[0] + 1].copy()
+        rows.iloc[-1, rows.columns.get_loc("own")] = True
+    elif len(limit):
+        rows = rows[(rows["printed"] if "printed" in rows else rows["at"]) <= limit[0]]
+    pair = rows[rows["own"]]
+    if len(pair):      # a period's last pair
+        pair = pair[np.r_[pair["label"].to_numpy()[1:] != pair["label"].to_numpy()[:-1], True]]
     if not len(pair):
         raise ValueError(f"the strategy and the benchmark have no period in common (the strategy runs "
                          f"{_span(real)}, the benchmark {_span(b)})")
-    _report(real, pair, b, lacking, dated and not freq)
+    used, period = pair["period"].to_numpy(), rows["period"].to_numpy()
+    inside = np.unique(period[(period > used[0]) & (period < used[-1])])
+    pair = pair.set_index("label")
+    pair.index.name = None
+    _report(real, pair, b, len(np.setdiff1d(inside, used)), dated and not freq)
     if dated and (b.index == b.index.normalize()).all() and (e.index != e.index.normalize()).any():
         _warn("W0943: every benchmark print is stamped at midnight, and the strategy has bars later in the day: "
               "daily closes stamped with their date are compared with the strategy's value at the start of that "
               "day. Stamp the benchmark at the time it was taken (its close)")
-    return pair
+    # each return covers the periods of either series since the previous common one (at least 1)
+    count = np.maximum(np.diff(real.index.searchsorted(pair.index, side="right")), np.diff(used))
+    return pair[["e", "b", "at"]].assign(span=np.r_[0, np.maximum(count, 1)])
 
 
-def _report(real, pair, b, lacking, by_print):
+def _report(real, pair, b, merged, by_print):
     """W0940 (the strategy's periods outside the benchmark's), W0941 (the strategy's periods with no benchmark
-    print) and W0942 (benchmark periods with no bar of the strategy's own)."""
+    print) and W0942 (benchmark periods with no bar of the strategy's own, merged into the next common one)."""
     # the strategy's periods before the one P starts from (its value at P's first print), and after P
     first = real.index[max(real.index.searchsorted(pair.index[0], side="right") - 1, 0)]
     before, after = real[real.index < first], real[real.index > pair.index[-1]]
@@ -247,8 +272,8 @@ def _report(real, pair, b, lacking, by_print):
         _warn(f"W0941: the benchmark has no print in {inside - common:,} of the strategy's {inside:,} periods "
               f"(another calendar?); each was merged into the next print, so the relative statistics use "
               f"{len(pair):,} periods")
-    if lacking:
-        _warn(f"W0942: the strategy has no bar of its own in {lacking:,} of the benchmark's {lacking + len(pair):,} "
+    if merged:
+        _warn(f"W0942: the strategy has no bar of its own in {merged:,} of the benchmark's {merged + len(pair):,} "
               f"periods (another calendar, or gaps in its data?); each was merged into the next period where both "
               f"have one, so the relative statistics use {len(pair):,} periods")
 
@@ -276,7 +301,9 @@ def _warn(text: str) -> None:
 # --- the statistics ---------------------------------------------------------------------------------------
 def extend(base: dict, equity, benchmark, periods, freq, rf) -> dict:
     """``base`` (a ``stats()`` dict) followed by the relative keys of §3.2; ``base`` itself without a
-    benchmark."""
+    benchmark. Merged periods make fewer returns a year than ``periods``: the relative statistics and the
+    benchmark's own are annualised by the returns a year actually compared, ``periods`` times the returns over
+    the periods they cover."""
     import pandas as pd
     if not (isinstance(rf, pd.Series) or (isinstance(rf, (int, float, np.number)) and not isinstance(rf, bool))):
         raise TypeError(f"rf= takes an annual rate (0.04 for 4%) or a pandas Series of annual rates, not "
@@ -287,12 +314,13 @@ def extend(base: dict, equity, benchmark, periods, freq, rf) -> dict:
         return base
     b, name = _benchmark(benchmark)
     pair = _align(equity, base["ruined"], b, freq)
-    e, bv = pair["e"].to_numpy(), pair["b"].to_numpy()
+    e, bv, span = pair["e"].to_numpy(), pair["b"].to_numpy(), pair["span"].to_numpy()[1:]
     rp, rb = e[1:] / e[:-1] - 1.0, bv[1:] / bv[:-1] - 1.0
+    per_year = periods * len(span) / span.sum() if span.sum() != len(span) else periods
     from .research import stats
-    own = stats(pd.Series(bv, index=pair.index), [], bv[0], periods=periods, freq=None)
+    own = stats(pd.Series(bv, index=pair.index), [], bv[0], periods=per_year, freq=None)
     first, last = (int(x) if isinstance(x, np.integer) else x for x in (pair.index[0], pair.index[-1]))
-    return {**base, **measures(rp, rb, _per_period(rf, pair, periods), periods),
+    return {**base, **measures(rp, rb, _per_period(rf, pair, periods) * span, per_year),
             "benchmark_sharpe": own["sharpe"], "benchmark_sharpe_lo": own["sharpe_lo"],
             "benchmark_sharpe_hi": own["sharpe_hi"], "benchmark_return_pct": own["return_pct"],
             "benchmark_max_drawdown_pct": own["max_drawdown_pct"],
@@ -300,8 +328,8 @@ def extend(base: dict, equity, benchmark, periods, freq, rf) -> dict:
 
 
 def _per_period(rf, pair, periods):
-    """D7: the risk-free rate of each return, per period: an annual rate over ``periods``, or a series of annual
-    rates taken as of the print that opens each period (the rate known when the period starts)."""
+    """D7: the risk-free rate of one period, for each return: an annual rate over ``periods``, or a series of
+    annual rates taken as of the print that opens each return (the rate known when it starts)."""
     import pandas as pd
     if not isinstance(rf, pd.Series):
         return np.full(len(pair) - 1, float(rf) / periods)
@@ -325,7 +353,8 @@ def measures(rp, rb, f, periods) -> dict:
     x, y = rb - f, rp - f
     mx, my = x.sum() / n, y.sum() / n
     dx, dy = x - mx, y - my
-    sxx, sxy, syy = (v if v > floor else 0.0 for v in (dx @ dx, dx @ dy, dy @ dy))
+    sxx, syy = (v if v > floor else 0.0 for v in (dx @ dx, dy @ dy))
+    sxy = dx @ dy if sxx and syy else 0.0        # signed: a covariance can be negative
     beta = sxy / sxx if sxx else nan
     alpha = my - beta * mx
     se_b = se_a = nan
@@ -365,8 +394,8 @@ COLUMNS = ["return_pct", "sharpe", "sharpe_lo", "sharpe_hi", "max_drawdown_pct",
 def _calendar(res, monthly, benchmark, periods, freq):
     """D8: one row per calendar unit of the bars' own timestamps."""
     import pandas as pd
-    ruined = _ruined(res.equity)
-    e = _counted(res.equity, ruined).dropna()
+    e, ruined = _counted(res.equity)
+    e = e.dropna()
     if not isinstance(e.index, pd.DatetimeIndex):
         raise TypeError(f"by_{'month' if monthly else 'year'}() needs equity indexed by timestamps")
     units = _unit(e.index, monthly)
@@ -407,15 +436,25 @@ def _trades(trades, keys, monthly, ruined) -> list:
 
 
 def _partial(index, keys, monthly) -> list:
-    """§3.3: the first row is partial when the sample's first bar comes later in its unit than the sample's
-    widest gap between bars, the last when its last bar comes earlier than that before the unit's end. Gaps the
-    data always has (weekends, holidays) don't make a row partial; a sample of one bar is partial."""
+    """§3.3: the first row is partial when its unit has trading days before the sample's first bar, the last row
+    when it has trading days after the sample's last. Trading days are weekdays (every day, for data with bars
+    on weekends), counted whole, by date. It takes as many missing as the data's typical spacing in trading days
+    (its median gap between bars' dates, at least 1), and 2 for daily or finer data on weekdays: without an
+    exchange calendar, one missing weekday can't be told from a holiday. A sample of one bar is partial."""
     out = [False] * len(keys)
     if not len(keys):
         return out
-    gap = (index[1:] - index[:-1]).max() if len(index) > 1 else None
-    out[0] = gap is None or index[0] - _bounds(keys[0], monthly, index.tz)[0] >= gap
-    out[-1] = out[-1] or gap is None or _bounds(keys[-1], monthly, index.tz)[1] - index[-1] > gap
+    if len(index) < 2:
+        return [True] * len(keys)
+    days = (index.tz_localize(None) if index.tz is not None else index).normalize().to_numpy().astype("datetime64[D]")
+    mask = "1111111" if (index.dayofweek >= 5).any() else "1111100"
+    spacing = max(1, math.ceil(np.median(np.busday_count(days[:-1], days[1:], weekmask=mask))))
+    allowed = spacing if mask == "1111111" else max(2, spacing)
+    start, _ = _bounds(keys[0], monthly, None)
+    _, end = _bounds(keys[-1], monthly, None)
+    out[0] = int(np.busday_count(np.datetime64(start.date()), days[0], weekmask=mask)) >= allowed
+    after = int(np.busday_count(days[-1] + np.timedelta64(1, "D"), np.datetime64(end.date()), weekmask=mask))
+    out[-1] = out[-1] or after >= allowed
     return out
 
 
