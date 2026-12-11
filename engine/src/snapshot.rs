@@ -174,6 +174,12 @@ impl<'a> Writer<'a> {
         Writer { out, pos: 0 }
     }
 
+    /// The bytes written (or counted) so far.
+    #[cfg(test)]
+    pub fn written(&self) -> usize {
+        self.pos
+    }
+
     #[inline]
     pub fn bytes(&mut self, b: &[u8]) {
         let end = self.pos.saturating_add(b.len());
@@ -270,6 +276,12 @@ pub(crate) struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    /// A reader over a node's state alone (no header): unit tests of a kernel's `save` and `load`.
+    #[cfg(test)]
+    pub fn body(bytes: &'a [u8]) -> Self {
+        Reader { bytes, pos: 0 }
+    }
+
     /// A `Corrupt` error at the current position.
     pub fn bad(&self, reason: &'static str) -> SnapshotError {
         SnapshotError::Corrupt { offset: self.pos, reason }
