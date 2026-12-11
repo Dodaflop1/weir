@@ -2555,6 +2555,10 @@ class Broker:
             return side * self.size_value
         if m == 1.0 or m == 2.0:
             value = self.size_value if m == 1.0 else self.size_value * self.cash
+            if m == 2.0 and self.cash <= 0.0 and not self.margin:
+                # LUC-128: no equity to take a percentage of (the negative one flipped the side); with margin,
+                # the initial-margin cut already refuses it, and counts it (design 0022, D8)
+                return NAN
             denom = self._price(px) * self.pv
             return NAN if self.tick and denom == 0.0 else side * (value / denom)
         # risk: a fixed amount lost if the stop is hit

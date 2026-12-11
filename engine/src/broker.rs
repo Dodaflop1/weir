@@ -741,6 +741,11 @@ impl Broker {
             side * self.size_value
         } else if m == 1.0 || m == 2.0 {
             let value = if m == 1.0 { self.size_value } else { self.size_value * self.cash };
+            if m == 2.0 && self.cash <= 0.0 && self.margin.is_none() && !planted(Bug::SizedFromNegativeEquity) {
+                // LUC-128: no equity to take a percentage of (the negative one flipped the side); with margin,
+                // the initial-margin cut already refuses it, and counts it (design 0022, D8)
+                return NAN;
+            }
             let denom = self.price(px) * self.pv;
             if self.tick.is_some() && denom == 0.0 { NAN } else { side * (value / denom) }
         } else {
@@ -2524,6 +2529,43 @@ mod tests {
                     Bug::MarginStateNotSaved] {
             crate::panel_tests::assert_caught(bug, margin_goldens_mismatch);
         }
+    }
+
+    /// LUC-128: `percent_of_equity()` (mode 2, 10%) with cash at or below 0 enters nothing, long or short; the
+    /// negative base used to flip the side. With margin the initial-margin cut refused it already (and counts
+    /// it, as the margin goldens pin). A control with cash above 0 sizes 10.
+    fn sizing_from_non_positive_equity() -> Option<String> {
+        for m in [None, Some([0.5, 0.1, NAN, NAN, 0.01, 0.0])] {
+            for capital in [-1_000.0, 0.0] {
+                for side in [1.0, -1.0] {
+                    let mut p = mparams(0.0, 2.0, 0.1, 0.0, 0.0, 0.0);
+                    p[4] = capital;
+                    let mut b = mbroker(p, None, m, None);
+                    mbar(&mut b, [100.0; 4], side, NAN, NAN, NAN, NAN, NAN, NAN);
+                    let o = mbar(&mut b, [100.0; 4], 0.0, NAN, NAN, NAN, NAN, NAN, NAN);
+                    let what = format!("capital {capital}, side {side}, margin {}", m.is_some());
+                    let bad = differs_bits(&format!("{what}: position"), o[0], 0.0)
+                        .or_else(|| differs_bits(&format!("{what}: entry"), o[4], NAN))
+                        .or_else(|| differs_bits(&format!("{what}: cash"), o[2], capital));
+                    if bad.is_some() {
+                        return bad;
+                    }
+                }
+            }
+            let mut b = mbroker(mparams(0.0, 2.0, 0.1, 0.0, 0.0, 0.0), None, m, None);
+            mbar(&mut b, [100.0; 4], -1.0, NAN, NAN, NAN, NAN, NAN, NAN);
+            let o = mbar(&mut b, [100.0; 4], 0.0, NAN, NAN, NAN, NAN, NAN, NAN);
+            if let Some(bad) = differs_bits("control", o[0], -10.0) {
+                return Some(bad);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn percent_of_equity_with_no_equity_enters_nothing() {
+        assert_eq!(sizing_from_non_positive_equity(), None);
+        crate::panel_tests::assert_caught(Bug::SizedFromNegativeEquity, sizing_from_non_positive_equity);
     }
 
     #[test]

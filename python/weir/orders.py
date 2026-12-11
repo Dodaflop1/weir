@@ -208,7 +208,9 @@ def notional(x) -> Size:
 
 
 def percent_of_equity(p) -> Size:
-    """``p`` percent of equity at the fill: ``qty = (p / 100) * equity / fill``."""
+    """``p`` percent of equity at the fill: ``qty = (p / 100) * equity / fill``.
+    With no equity (cash at or below 0, after a loss larger than the account)
+    an entry places nothing (LUC-128)."""
     return Size(2.0, float(p) / 100.0)
 
 

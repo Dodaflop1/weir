@@ -259,6 +259,8 @@ pub(crate) enum Bug {
     MarginStateNotSaved,
     /// An entry at a price at or below 0 traded (its initial margin undefined) instead of placing nothing.
     NonPositivePriceTraded,
+    /// `percent_of_equity()` sized from a negative cash balance, flipping the entry's side (LUC-128).
+    SizedFromNegativeEquity,
 }
 
 #[cfg(test)]
