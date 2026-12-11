@@ -160,10 +160,7 @@ def panel_columns():
     flags = delist_flags(g)
     arrays = []
     for name, a in _inputs(s, df):
-        if name == s.DELIST_INPUT:
-            arrays.append(flags.astype(float))
-            continue
-        arrays.append(_panel.lay_out(g, a))
+        arrays.append(_panel.lay_out(g, flags.astype(float) if name == s.DELIST_INPUT else a))
     return s, arrays, g.presence
 
 

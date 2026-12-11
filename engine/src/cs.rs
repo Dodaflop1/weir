@@ -208,6 +208,55 @@ pub(crate) enum Bug {
     ImpactNearestTick,
     /// An entry sized with the impact it expects included.
     SizingWithImpact,
+    // margin and financing (design 0022, §8.5)
+    /// The liquidation checked on the close instead of on the bar's adverse extreme.
+    LiquidationOnClose,
+    /// The level computed with the maintenance on the entry price instead of on the level itself.
+    LevelOnEntryPrice,
+    /// The level rounded with the trader on a tick grid (down for a long, up for a short).
+    LevelRoundedWithTrader,
+    /// The level inactive on the bar the position filled.
+    LevelInactiveOnFillBar,
+    /// A limit filled inside the bar has its level's path read from the open.
+    LimitLevelFromOpen,
+    /// Funding's sign flipped (longs paid by a positive rate).
+    FundingSignFlipped,
+    /// Funding charged on the position at the close instead of after the open's fills.
+    FundingOnClosePosition,
+    /// A settlement on the bar's end given to the next bar (constant funding's grid).
+    SettlementOnBarEndToNextBar,
+    /// A bar's funding charged on the next bar, on the position after its open's fills.
+    FundingAfterNextOpen,
+    /// A NaN funding value propagated into cash instead of read as 0.
+    NanFundingPropagated,
+    /// Borrow charged on longs too.
+    BorrowOnLongs,
+    /// Financing left out of `trade_pnl`.
+    FinancingNotInTrades,
+    /// The initial margin checked on the cash before a reversal's close.
+    CutBeforeReversalClose,
+    /// `deficit="owe"` floored at zero like "forgive".
+    OweFlooredAtZero,
+    /// A liquidation capped by the participation limit like any exit (design 0021).
+    LiquidationCapped,
+    /// The margin cut at the price after impact.
+    CutAfterImpact,
+    /// A cut that only makes room for the commission counted as W0914.
+    CommissionOnlyCutCounted,
+    /// A clamped margin series value counted as a tick overflow.
+    ClampCountedAsOverflow,
+    /// No forgiveness after the bar's funding.
+    NoForgivenessAfterFunding,
+    /// A resting short limit kept when the instrument isn't borrowable.
+    ShortLimitKeptWhenUnborrowable,
+    /// A series over an explicit short constant.
+    SeriesOverShortConstants,
+    /// A long's rounding residue taken as a level (no `NO_LONG_LEVEL`).
+    RoundingResidueLevel,
+    /// An out-of-range series value clamped into range instead of falling back to the constant.
+    OutOfRangeClamped,
+    /// The margin and financing state left out of a snapshot (and its restore reads none).
+    MarginStateNotSaved,
 }
 
 #[cfg(test)]

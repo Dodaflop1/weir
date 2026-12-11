@@ -35,9 +35,11 @@ use crate::stream::run_row;
 /// `trco`), the mean deviation (`rmdev`) and fixed-weight sums (`rwsum`).
 /// IR 15 is IR 14 plus capacity brokers (design 0021, `broker::CAPACITY_VERSION`):
 /// a `broker` line with design 0022's flag word after the tick pair, bit 0
-/// set, three more params and args, and 22 outputs.
+/// set, three more params and args, and 22 outputs. IR 16 is IR 15 plus
+/// margin and financing brokers (design 0022, `broker::MARGIN_VERSION`): bits
+/// 2 and 3 of the flag word, each with its params, args and outputs.
 pub(crate) const MIN_VERSION: u32 = 1;
-pub(crate) const MAX_VERSION: u32 = 15;
+pub(crate) const MAX_VERSION: u32 = 16;
 
 /// The most inputs a program may have (far above what any signal declares).
 pub(crate) const MAX_INPUTS: usize = 1 << 16;
@@ -907,11 +909,16 @@ fn tick_scale(op: &str, p: &str, q: &str, ln: usize) -> Res<TickScale> {
 /// from its bits, never from the line's length. This engine runs bit 0,
 /// capacity (design 0021, IR 15): 3 more params (max participation, `k`, the
 /// open reference) and 3 more args (the open reference volume, `volume`, the
-/// delisting flag). Any other bit is refused: one this file's IR can't have
-/// says which IR it needs, a reserved one is refused as such.
+/// delisting flag); bit 2, margin (design 0022, IR 16): 6 more params
+/// (`initial`, `maintenance`, their short counterparts or NaN, the liquidation
+/// fee, the deficit rule) and 2 more args (the initial and maintenance
+/// series); and bit 3, financing (IR 16): 5 more params (borrow, carry,
+/// funding, the funding interval and the bar length) and 3 more args (`t`, the
+/// borrow and funding series). Any other bit is refused: one this file's IR
+/// can't have says which IR it needs, a reserved one is refused as such.
 fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize) -> Res<Op> {
     let flags = broker::parse_flag_word(tokens[broker::N_PARAMS + 2], version).map_err(|e| perr(ln, e))?;
-    let want = broker::N_PARAMS + 3 + if flags & broker::FLAG_CAPACITY != 0 { 3 } else { 0 };
+    let want = broker::flagged_params(flags);
     if tokens.len() != want {
         return Err(perr(ln, format!("`broker` with flag word {flags} has {want} params, not {}", tokens.len())));
     }
@@ -920,11 +927,23 @@ fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize)
     let (p, q) = (tokens[broker::N_PARAMS], tokens[broker::N_PARAMS + 1]);
     let scale = if (p, q) == ("0", "0") { None } else { Some(tick_scale("broker", p, q, ln)?) };
     let block = tokens[broker::N_PARAMS + 3..].iter().map(number).collect::<Res<Vec<f64>>>()?;
-    let capacity = match block[..] {
-        [cap, k, open_from] => Some(broker::Capacity::new(cap, k, open_from).map_err(|e| perr(ln, e))?),
-        _ => None,
-    };
-    let b = Broker::with_options(args, &params, scale, capacity).map_err(|e| perr(ln, e))?;
+    let mut rest = &block[..];
+    let mut blocks = broker::Blocks::default();
+    if flags & broker::FLAG_CAPACITY != 0 {
+        let (mine, more) = rest.split_at(broker::CAPACITY_PARAMS);
+        blocks.capacity = Some(broker::Capacity::new(mine[0], mine[1], mine[2]).map_err(|e| perr(ln, e))?);
+        rest = more;
+    }
+    if flags & broker::FLAG_MARGIN != 0 {
+        let (mine, more) = rest.split_at(broker::MARGIN_PARAMS);
+        blocks.margin = Some(broker::Margin::new(mine).map_err(|e| perr(ln, e))?);
+        rest = more;
+    }
+    if flags & broker::FLAG_FINANCING != 0 {
+        let (mine, _) = rest.split_at(broker::FINANCING_PARAMS);
+        blocks.financing = Some(broker::Financing::new(mine).map_err(|e| perr(ln, e))?);
+    }
+    let b = Broker::with_blocks(args, &params, scale, blocks).map_err(|e| perr(ln, e))?;
     b.check_version(version).map_err(|e| perr(ln, e))?;
     Ok(Op::Broker(Box::new(b)))
 }
