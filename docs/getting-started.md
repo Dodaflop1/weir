@@ -9,7 +9,7 @@ Every code block below runs as written, in order, in one Python file or one note
 Weir needs Python 3.11 or newer. It is published on PyPI as `weir-signals` and imported as `weir`:
 
 ```bash
-pip install weir-signals pandas
+pip install weir-signals                        # brings numpy and pandas with it
 python -c "import weir; print(weir.engine())"   # "rust": the bundled engine loaded
 ```
 

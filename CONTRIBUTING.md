@@ -51,7 +51,7 @@ python bench/bench.py
 
 ```bash
 python -m build                       # dist/*.tar.gz and dist/*.whl
-python -m venv /tmp/w && /tmp/w/bin/pip install dist/*.whl pandas
+python -m venv /tmp/w && /tmp/w/bin/pip install dist/*.whl
 /tmp/w/bin/python scripts/run_installed_tests.py .
 ```
 
