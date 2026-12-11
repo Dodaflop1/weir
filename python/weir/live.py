@@ -475,14 +475,14 @@ class LivePanelStrategy(LivePanel):
 
     def update(self, t, rows: dict) -> PanelStep:
         """One cross-section of finished bars; returns a :class:`PanelStep`."""
-        from .orders import Step, fills, intents, on_close
+        from .orders import _step
         out = self._update(t, rows)
         names = self.signal.output_names
         steps, equity, cash = {}, NAN, NAN
         for inst, v in out.items():
             vals = self.signal._pad_values(dict(zip(names, map(float, v))))
             equity, cash = vals.pop("account_equity"), vals.pop("account_cash")
-            steps[inst] = Step(vals, intents(vals), fills(vals), on_close(vals))
+            steps[inst] = _step(self.signal, vals)
         return PanelStep(t, steps, equity, cash)
 
     def _update(self, t, rows: dict) -> dict:

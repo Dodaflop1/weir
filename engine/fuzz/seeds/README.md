@@ -8,3 +8,12 @@ form the parser refuses (runs that continue each other, a group of one-bucket
 runs, a group that saves no line or around a run that would merge, unused,
 repeated or out-of-order shapes, touching parts, a group followed by one more
 repetition of its block, a date beyond 2^53 at an inner corner).
+
+`from_ir/rolling_ops` is a whole program instead (IR 14, design 0019): every
+rolling op of phase 2, on count and time windows, for the target's
+`Program::from_bytes` path; spliced after `calendar 0 ` it is refused, as
+any text that isn't a table.
+
+`from_ir/capacity_flag_word` is a whole program too (IR 15, design 0021):
+`tests/golden/v15_capacity.weir-ir`, whose broker line has design 0022's flag
+word, for the parser's flag-word and capacity paths.
