@@ -157,30 +157,56 @@ class EngineFallback(unittest.TestCase):
         self.assertEqual(len(warned), 1, warned)
         self.assertIn(bad, warned[0])
 
-    def test_a_missing_bare_name_is_named_once(self):
-        _, warned, _ = self.run_fallback(WEIR_ENGINE_LIB="libno-such-weir.so")
-        self.assertEqual(len(warned), 1, warned)
-        # the OS's own message names it once (Linux and Windows both); Weir doesn't add a second
-        self.assertEqual(warned[0].count("libno-such-weir.so"), 1, warned[0])
-        self.assertNotIn("..", warned[0])
+    NAME = "libno-such-weir.so"
 
-    def test_a_windows_style_loader_message_is_not_repeated(self):
-        """Windows' loader quotes the name and ends with a period: Weir adds neither a second name nor '..'."""
+    def check_not_repeated(self, os_msg, text):
+        """The warning carries the OS's message as it is (but a trailing period), and Weir adds no
+        "<name>: " of its own in front of a message that already names the file: the name appears as often
+        as the OS wrote it, however many times that is (once on Linux and Windows, five times on macOS)."""
+        self.assertIn(os_msg.rstrip(". "), text)
+        want = os_msg.count(self.NAME) if self.NAME in os_msg else 1
+        self.assertEqual(text.count(self.NAME), want, text)
+        self.assertNotIn("..", text)
+
+    def test_a_missing_bare_name_is_named_as_the_os_names_it(self):
+        import ctypes
+        try:
+            ctypes.CDLL(self.NAME)
+            self.skipTest(f"{self.NAME} exists here")
+        except OSError as e:
+            os_msg = str(e)
+        _, warned, _ = self.run_fallback(WEIR_ENGINE_LIB=self.NAME)
+        self.assertEqual(len(warned), 1, warned)
+        self.check_not_repeated(os_msg, warned[0])
+
+    def warning_for(self, os_msg):
+        """The fallback warning for a bare library name whose load fails with ``os_msg`` (a mocked loader)."""
         import ctypes
         import warnings
         from unittest import mock
         from weir import engine_rust
-        msg = "Could not find module 'libno-such-weir.so' (or one of its dependencies). Try using the full path."
-        with mock.patch.object(engine_rust, "_LIB_PATH", "libno-such-weir.so"), \
+        with mock.patch.object(engine_rust, "_LIB_PATH", self.NAME), \
                 mock.patch.object(engine_rust, "_lib", None), mock.patch.object(engine_rust, "_load_error", None), \
                 mock.patch.object(engine_rust, "_warned", False), \
-                mock.patch.object(ctypes, "CDLL", side_effect=OSError(msg)), \
+                mock.patch.object(ctypes, "CDLL", side_effect=OSError(os_msg)), \
                 mock.patch.dict(os.environ, {"WEIR_ENGINE": ""}), warnings.catch_warnings(record=True) as seen:
             warnings.simplefilter("always")
             self.assertFalse(engine_rust.available())
-            text = str(seen[-1].message)
-        self.assertEqual(text.count("libno-such-weir.so"), 1, text)
-        self.assertNotIn("..", text)
+            return str(seen[-1].message)
+
+    def test_loader_messages_of_every_platform_are_not_repeated(self):
+        messages = {
+            "linux": f"{self.NAME}: cannot open shared object file: No such file or directory",
+            "windows": f"Could not find module '{self.NAME}' (or one of its dependencies). Try using the full "
+                       "path with constructor syntax.",
+            "macos": f"dlopen({self.NAME}, 0x0006): tried: '{self.NAME}' (no such file), "
+                     f"'/System/Volumes/Preboot/Cryptexes/OS{self.NAME}' (no such file), '/usr/lib/{self.NAME}' "
+                     f"(no such file, not in dyld cache), '{self.NAME}' (no such file)",
+            "unnamed": "the specified module could not be found",
+        }
+        for platform, os_msg in messages.items():
+            with self.subTest(platform=platform):
+                self.check_not_repeated(os_msg, self.warning_for(os_msg))
 
     def test_ignoring_weir_warnings_does_not_hide_it(self):
         _, warned, _ = self.run_fallback("ignore-weir", WEIR_ENGINE_LIB=self.MISSING)
