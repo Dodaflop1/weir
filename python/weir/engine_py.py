@@ -2481,18 +2481,25 @@ class Broker:
         exact level is 0 or below, can come out a few ulps above 0, which a tick
         grid would round up to a whole tick), a short's
         ``(cash + s * avg) / (s * (1 + m))``; on a tick grid rounded against the
-        trader (up for a long, down for a short). NaN: no level."""
+        trader (up for a long, down for a short). NaN: no level, also when the
+        divisor isn't above 0 (a subnormal position rounds it to 0)."""
         if self.qty == 0.0:
             return NAN
         avg = self._price(self.avg)
         if self.qty > 0.0:
             w = self.qty * self.pv
-            level = (w * avg - self.cash) / (w * (1.0 - m_l))
+            d = w * (1.0 - m_l)
+            if not d > 0.0:  # a subnormal position (times its point value) can round the divisor to 0: no level
+                return NAN
+            level = (w * avg - self.cash) / d
             if not level > NO_LONG_LEVEL * avg:  # before the grid: a rounding residue isn't a level
                 return NAN
         else:
             w = -self.qty * self.pv
-            level = (self.cash + w * avg) / (w * (1.0 + m_s))
+            d = w * (1.0 + m_s)
+            if not d > 0.0:
+                return NAN
+            level = (self.cash + w * avg) / d
         if not (level > -math.inf and level < math.inf):
             return NAN
         if self.tick:

@@ -890,10 +890,14 @@ impl Broker {
         let avg = self.price(self.avg);
         let level = if self.qty > 0.0 {
             let w = self.qty * self.pv;
+            let d = w * (1.0 - self.m_l);
+            if d.is_nan() || d <= 0.0 {
+                return NAN; // a subnormal position (times its point value) can round the divisor to 0: no level
+            }
             let level = if planted(Bug::LevelOnEntryPrice) {
                 (w * avg - self.cash + self.m_l * (w * avg)) / w
             } else {
-                (w * avg - self.cash) / (w * (1.0 - self.m_l))
+                (w * avg - self.cash) / d
             };
             let floor = if planted(Bug::RoundingResidueLevel) { 0.0 } else { NO_LONG_LEVEL * avg };
             if level.is_nan() || level <= floor {
@@ -903,10 +907,14 @@ impl Broker {
             level
         } else {
             let w = -self.qty * self.pv;
+            let d = w * (1.0 + self.m_s);
+            if d.is_nan() || d <= 0.0 {
+                return NAN;
+            }
             if planted(Bug::LevelOnEntryPrice) {
                 (self.cash + w * avg - self.m_s * (w * avg)) / w
             } else {
-                (self.cash + w * avg) / (w * (1.0 + self.m_s))
+                (self.cash + w * avg) / d
             }
         };
         if !(level > f64::NEG_INFINITY && level < f64::INFINITY) {

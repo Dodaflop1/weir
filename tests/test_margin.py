@@ -1196,6 +1196,15 @@ class Hand(unittest.TestCase):
                 self.assertEqual(r.margin["capped"], 1)
                 self.assertEqual(b["cash"].iat[1], 10_000.0)
 
+    def test_a_subnormal_position_has_no_level(self):
+        """A long of 5e-324 units at maintenance 0.5: the level's divisor ``w * (1 - m)`` rounds to 0, so there
+        is no level (Python divided by 0 there; LUC-110's review), on both engines."""
+        _, _, r = hand([bar(100, sig=1), bar(100, 110, 90, 100), bar(100)], size=units(5e-324), margin=M(0.5, 0.5))
+        b = r.bars
+        self.assertEqual(b["position"].iat[1], 5e-324)
+        self.assertTrue(b["liq_price"].iloc[1:].isna().all())
+        self.assertNotIn("liquidation", list(r.trades["reason"]))
+
     def test_the_cut_after_a_reversals_close(self):
         """A reversal's entry is cut on the cash after its close leg (§3.3), not the equity before it."""
         rows = [bar(100, sig=1), bar(100), bar(120, sig=-1), bar(120), bar(120)]
