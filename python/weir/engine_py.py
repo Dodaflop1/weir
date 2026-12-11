@@ -2448,7 +2448,8 @@ class Broker:
         the decision close. A larger entry is cut to ``q_max = (E - per_order) /
         (px * (i + rate) + unit)``; the cut is counted (W0914) unless the request
         fit before its commission. An entry on an equity at or below 0 places
-        nothing and is counted."""
+        nothing and is counted, and so does one at a price at or below 0 (or
+        whose notional underflows to 0), where no initial margin is defined."""
         i = self.i_l if q > 0.0 else self.i_s
         E = self.cash
         notional = self._price(px) * self.pv
@@ -2457,7 +2458,13 @@ class Broker:
             return 0.0
         if q == 0.0:
             return q
-        q_max = (E - self.c_order) / (notional * (i + self.c_rate) + self.c_unit)
+        denom = notional * (i + self.c_rate) + self.c_unit
+        if not (notional > 0.0 and denom > 0.0):
+            # no initial margin is defined at a price at or below 0 (or a notional that underflows to 0): nothing
+            # placed, counted
+            out[self.o_capped] = 1.0
+            return 0.0
+        q_max = (E - self.c_order) / denom
         if not q_max > 0.0:
             q_max = 0.0
         if abs(q) <= q_max:

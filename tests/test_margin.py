@@ -1170,6 +1170,32 @@ class Hand(unittest.TestCase):
         self.assertTrue(np.isnan(r.bars["entry_price"].iat[4]))
         self.assertEqual(r.bars["margin_capped"].iat[4], 1.0)
 
+    def test_an_entry_at_a_price_at_or_below_zero_places_nothing(self):
+        """No initial margin is defined at a price at or below 0, or where the notional underflows to 0: the entry
+        places nothing and is counted (W0914), on both engines (LUC-110's review: Python divided by 0, Rust traded).
+        An open of 0; a short whose open equals its slippage; a limit at 0 on a bar whose low is 0; an open of 0 on
+        a tick grid; a negative price with a per-unit commission that zeroes the divisor, and one without; a
+        subnormal price."""
+        cases = [
+            ("open of 0", [bar(100, sig=1), bar(0.0, 1.0, 0.0, 0.5)], {}),
+            ("short at its slippage", [bar(100, sig=-1), bar(0.5, 1.0, 0.5, 0.75)], {"costs": Costs(slippage=0.5)}),
+            ("limit at 0", [bar(100, sig=1, lim_=0.0), bar(1.0, 1.0, 0.0, 0.5)], {}),
+            ("open of 0 on a grid", [bar(100, sig=1), bar(0.0, 1.0, 0.0, 0.5)], {"tick": 0.25}),
+            ("negative, zero divisor", [bar(100, sig=1), bar(-1.0, -1.0, -1.0, -1.0)],
+             {"costs": Costs(commission_per_unit=0.5)}),
+            ("negative long", [bar(100, sig=1), bar(-1.0, -1.0, -1.0, -1.0)], {}),
+            ("subnormal", [bar(100, sig=1), bar(5e-324, 5e-324, 5e-324, 5e-324)], {}),
+        ]
+        for what, rows, kw in cases:
+            with self.subTest(case=what):
+                _, _, r = hand(rows, margin=M(0.5, 0.1), **kw)
+                b = r.bars
+                self.assertTrue(np.isnan(b["entry_price"].iat[1]))
+                self.assertEqual(b["position"].iat[1], 0.0)
+                self.assertEqual(b["margin_capped"].iat[1], 1.0)
+                self.assertEqual(r.margin["capped"], 1)
+                self.assertEqual(b["cash"].iat[1], 10_000.0)
+
     def test_the_cut_after_a_reversals_close(self):
         """A reversal's entry is cut on the cash after its close leg (§3.3), not the equity before it."""
         rows = [bar(100, sig=1), bar(100), bar(120, sig=-1), bar(120), bar(120)]

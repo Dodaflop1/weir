@@ -843,7 +843,8 @@ impl Broker {
     /// the decision close. A larger entry is cut to `q_max = (E - per_order) /
     /// (px * (i + rate) + unit)`; the cut is counted (W0914) unless the request
     /// fit before its commission. An entry on an equity at or below 0 places
-    /// nothing and is counted. `e` is the equity (`self.cash` but for a
+    /// nothing and is counted, and so does one at a price at or below 0 (or whose notional underflows to 0),
+    /// where no initial margin is defined. `e` is the equity (`self.cash` but for a
     /// planted bug).
     fn margin_cut(&mut self, q: f64, px: f64, e: f64) -> f64 {
         let i = if q > 0.0 { self.i_l } else { self.i_s };
@@ -856,7 +857,14 @@ impl Broker {
         if q == 0.0 {
             return q;
         }
-        let q_max = (e - self.comm.order) / (notional * (i + self.comm.rate) + self.comm.unit);
+        let denom = notional * (i + self.comm.rate) + self.comm.unit;
+        if !(notional > 0.0 && denom > 0.0) && !planted(Bug::NonPositivePriceTraded) {
+            // no initial margin is defined at a price at or below 0 (or a notional that underflows to 0): nothing
+            // placed, counted
+            self.out[O_CAPPED] = 1.0;
+            return 0.0;
+        }
+        let q_max = (e - self.comm.order) / denom;
         let q_max = if q_max > 0.0 { q_max } else { 0.0 };
         if q.abs() <= q_max {
             return q;
@@ -2428,9 +2436,32 @@ mod tests {
         (residues < 3).then(|| format!("only {residues} entries left a residue above 0"))
     }
 
+    /// LUC-110's review: no initial margin is defined at a price at or below 0, or where the notional
+    /// underflows to 0. An open of 0, a short whose open equals its slippage, a negative price with a per-unit
+    /// commission that zeroes the divisor, a negative long and a subnormal price: nothing placed, counted.
+    fn non_positive_prices() -> Option<String> {
+        for (what, side, open, adv, unit) in [("open of 0", 1.0, 0.0, 0.0, 0.0), ("short at its slippage", -1.0, 0.5, 0.5, 0.0),
+                                              ("zero divisor", 1.0, -1.0, 0.0, 0.5), ("negative long", 1.0, -1.0, 0.0, 0.0),
+                                              ("subnormal", 1.0, 5e-324, 0.0, 0.0)] {
+            let mut p = mparams(0.0, 0.0, 100.0, adv, 0.0, 0.0);
+            p[7] = unit;
+            let mut b = mbroker(p, None, Some([0.5, 0.1, NAN, NAN, 0.01, 0.0]), None);
+            mbar(&mut b, [100.0; 4], side, NAN, NAN, NAN, NAN, NAN, NAN);
+            let o = mbar(&mut b, [open; 4], 0.0, NAN, NAN, NAN, NAN, NAN, NAN);
+            let m = differs_bits("entry", o[4], NAN)
+                .or_else(|| differs_bits("position", o[0], 0.0))
+                .or_else(|| differs_bits("capped", o[O_CAPPED], 1.0));
+            if m.is_some() {
+                return m.map(|m| format!("{what}: {m}"));
+            }
+        }
+        None
+    }
+
     /// The margin hand cases (phase 1's, by hand): each `None` when the broker gives the numbers.
     fn margin_hand_mismatch() -> Option<String> {
-        short_liquidations()
+        non_positive_prices()
+            .or_else(short_liquidations)
             .or_else(limit_paths)
             .or_else(forgiven_after_funding)
             .or_else(unborrowable_limit)
@@ -2448,14 +2479,14 @@ mod tests {
         margin_hand_mismatch().or_else(margin_goldens_mismatch)
     }
 
-    const MARGIN_BUGS: [Bug; 24] = [
+    const MARGIN_BUGS: [Bug; 25] = [
         Bug::LiquidationOnClose, Bug::LevelOnEntryPrice, Bug::LevelRoundedWithTrader, Bug::LevelInactiveOnFillBar,
         Bug::LimitLevelFromOpen, Bug::FundingSignFlipped, Bug::FundingOnClosePosition,
         Bug::SettlementOnBarEndToNextBar, Bug::FundingAfterNextOpen, Bug::NanFundingPropagated, Bug::BorrowOnLongs,
         Bug::FinancingNotInTrades, Bug::CutBeforeReversalClose, Bug::OweFlooredAtZero, Bug::LiquidationCapped,
         Bug::CutAfterImpact, Bug::CommissionOnlyCutCounted, Bug::ClampCountedAsOverflow,
         Bug::NoForgivenessAfterFunding, Bug::ShortLimitKeptWhenUnborrowable, Bug::SeriesOverShortConstants,
-        Bug::RoundingResidueLevel, Bug::OutOfRangeClamped, Bug::MarginStateNotSaved,
+        Bug::RoundingResidueLevel, Bug::OutOfRangeClamped, Bug::MarginStateNotSaved, Bug::NonPositivePriceTraded,
     ];
 
     /// §8.5's planted bugs that the Rust broker can hold, each caught by the hand cases or the goldens (split
@@ -2472,7 +2503,8 @@ mod tests {
     #[test]
     fn planted_margin_bugs_are_caught_where_expected() {
         for bug in [Bug::LimitLevelFromOpen, Bug::CommissionOnlyCutCounted, Bug::NoForgivenessAfterFunding,
-                    Bug::ShortLimitKeptWhenUnborrowable, Bug::OweFlooredAtZero, Bug::RoundingResidueLevel] {
+                    Bug::ShortLimitKeptWhenUnborrowable, Bug::OweFlooredAtZero, Bug::RoundingResidueLevel,
+                    Bug::NonPositivePriceTraded] {
             crate::panel_tests::assert_caught(bug, margin_hand_mismatch);
         }
         for bug in [Bug::LiquidationOnClose, Bug::LevelOnEntryPrice, Bug::LevelRoundedWithTrader,

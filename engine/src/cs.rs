@@ -257,6 +257,8 @@ pub(crate) enum Bug {
     OutOfRangeClamped,
     /// The margin and financing state left out of a snapshot (and its restore reads none).
     MarginStateNotSaved,
+    /// An entry at a price at or below 0 traded (its initial margin undefined) instead of placing nothing.
+    NonPositivePriceTraded,
 }
 
 #[cfg(test)]
