@@ -2091,16 +2091,18 @@ class EventSource:
         with ``e <= t``. Returns the events taken, for the event log."""
         plain, opening = self.cursors
         pushed = self.n_fields + 3
-        keep, taken, self.flagged = [], [], []
-        for ev in self.queue:
+        q, self.flagged = self.queue, []
+        j = 0  # the queue holds its late events, then on-time ones in order of `e`: walk only those taken
+        while j < len(q) and (_isnan(q[j][0]) or q[j][0] <= h):
+            ev = q[j]
             if _isnan(ev[0]):
                 ev[0] = h
             elif opening is not None and ev[0] <= t and ev[3][pushed] > t:
                 ev[0] = h
                 self.flagged.append(ev)
-            (taken if ev[0] <= h else keep).append(ev)
-        taken.sort(key=lambda ev: (ev[0], ev[1]))
-        self.queue = keep
+            j += 1
+        taken = sorted(q[:j], key=lambda ev: (ev[0], ev[1]))
+        del q[:j]
         for ev in taken:
             if plain is not None:
                 plain.take(ev[0], self._inputs(ev))
@@ -2237,9 +2239,6 @@ class EventInputs:
         """One row of ``src`` (``lane`` None for a global input): what it takes, and what it made late."""
         self.taken += [(k, lane, ev) for ev in src.advance(t, h)]
         self.late += [(k, lane, ev[1], ev[2], ev[0]) for ev in src.flagged]
-
-    def begin(self) -> None:
-        self.taken, self.late = [], []
 
     def drain(self) -> tuple:
         out = (self.taken, self.late)
