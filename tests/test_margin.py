@@ -1732,6 +1732,18 @@ class Refusals(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "go together"):
             hand([bar(100)], funding_pct=0.01, bar="1D")
 
+    def test_durations_below_2_53_microseconds(self):
+        """A saved program must load: a bar or funding interval at 2^53 µs or more (``"105000D"``) is refused
+        with W0405 when the strategy is made, not by the engine that runs the saved file (LUC-110's review)."""
+        for kw in (dict(bar="105000D"), dict(funding_every=2 ** 53, bar="1D"), dict(funding_every="105000D", bar="1D")):
+            with self.subTest(kw=kw), self.assertRaises(WeirError) as e:
+                hand([bar(100)], funding_pct=0.01, **{"funding_every": "8h", **kw})
+            self.assertIn("W0405", str(e.exception))
+            self.assertIn("2^53", str(e.exception))
+        s, df, _ = hand([bar(100), bar(100)], funding_pct=0.01, funding_every=2 ** 53 - 1, bar=2 ** 53 - 1)
+        self.assertTrue(s.saved_ir().startswith("weir-ir 16\n"))
+        quiet(s.backtest, df, engine="auto")
+
     def test_fields_need_their_settings(self):
         def rules(open: Price, high: Price, low: Price, close: Price, x: Ratio, f: Price) -> Orders:
             return Orders(entry=x, **field)
