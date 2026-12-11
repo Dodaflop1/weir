@@ -2,7 +2,7 @@
 
 What changed in each release of Weir (`weir-signals` on PyPI and crates.io), written for people who use it. Design numbers point to the documents in [`docs/design/`](docs/design/).
 
-## 0.7.0 (unreleased)
+## 0.7.0 (December 2026)
 
 Everything merged since 0.6.0, up to 11 December 2026.
 
