@@ -491,10 +491,11 @@ class EventTable:
                           self.reported[sel])
 
     def values(self, i) -> list:
-        """Event ``i`` as a live push takes it: its fields, then ``period``, ``revision`` and ``reported``."""
+        """Event ``i`` as a live push takes it: its fields, then ``period``, ``revision``, ``reported`` and the
+        clock when pushed (NaN: history is never late)."""
         n = len(self.columns) - 2
         return [c[i] for c in self.columns[:n]] + [self.columns[n + 1][i], float(self.revision[i]),
-                                                   float(self.reported[i])]
+                                                   float(self.reported[i]), np.nan]
 
 
 def _warn(message, stacklevel=6) -> None:
@@ -729,11 +730,13 @@ def prepare(decl: EventDecl, table, *, single: bool) -> EventTable:
         if len(bad):
             raise ValueError(f"`revision` of `{name}` must be whole numbers; row {int(bad[0])} is {rev[bad[0]]!r}")
         last: dict = {}
-        for i in order:
+        # in the order published: an event log is in the order applied, where a late print may follow a later one
+        for i in (np.lexsort((np.arange(E), seq, reported)) if log else order):
             key = (None if inst_all is None else inst_all[i], period[i])
             if key in last and rev[i] < last[key]:
                 raise ValueError(f"`revision` of `{name}` goes down within a period at row {int(i)} ({rev[i]:g} "
-                                 f"after {last[key]:g}), in `known_at` order")
+                                 f"after {last[key]:g}), in `known_at` order"
+                                 f"{' (`reported_known_at` order, for an event log)' if log else ''}")
             last[key] = rev[i]
     e_sorted = e[order]
     columns = [c[order].tolist() for c in columns] + [e_sorted.tolist(), period[order].tolist()]

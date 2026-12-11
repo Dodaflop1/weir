@@ -24,6 +24,7 @@ import numpy as np
 
 from . import clock, engine_py, events, frames, panel, ticks
 from .diagnostics import Diagnostic, Loc, WeirError
+from .live import EventsMixin
 from .expr import (_TA_USES, _TIME_INPUTS, _TRACES, CALENDAR_FIELDS, CO_KINDS, INTERPOLATIONS, RANK_METHODS, ROLLING_0019,
                    TIMEZONES, Expr, _as_float, _poison, _tick_mismatch, _tick_size_error, report)
 from .units import ANNOTATION_TYPES, Ratio, Type, tick_text
@@ -1582,7 +1583,7 @@ def _unit_token(ty: Type) -> str:
     return "".join(base.name.replace("\u00b7", "*").split())
 
 
-class LiveSignal:
+class LiveSignal(EventsMixin):
     def __init__(self, signal: Signal, stream, clock=None):
         self.signal = signal
         self._stream = stream
@@ -1630,8 +1631,8 @@ class LiveSignal:
         if self._events is not None:
             for n, v in zip(self._names, logged):
                 self._log[n].append(float(v))
-            self._took()
-            self._events.contract(now, self._stream.events.end)
+            self._sync()
+            self._contract(now)
         return out
 
     # --- event inputs (design 0023, phase 2) -------------------------------------------
@@ -1639,45 +1640,22 @@ class LiveSignal:
         """Push one event of the event input ``name`` (design 0023, D10): ``known_at`` (a datetime, or whole
         microseconds; a date with ``dates="end"``), each declared field (None for a missing value), and
         ``period`` / ``revision`` when declared. It produces no output: it is visible from the first ``update``
-        whose row ends at or after ``known_at + delay``. Pushed after a row whose end it had already reached, it
-        is late (W0917): applied at the next update, at that row's end (``late_events``). ``known_at`` must not
-        go back within an input; a rejected push changes nothing."""
-        ev = self._need_events()
-        k, known, values = ev.parse(name, None, known_at, period, revision, fields)
+        whose row ends at or after ``known_at + delay``. It is late (W0917, ``late_events``), and applied at the
+        next update at that row's end, when pushed after a row whose end had already reached it, or, for a
+        program that reads ``at_open``, after the next row opened (the live clock says when). ``known_at`` must
+        not go back within an input; a rejected push changes nothing."""
+        k, known, values = self._need_events().parse(name, None, known_at, period, revision, fields)
         self._stream.push_event(k, known, values)
-        ev.accepted(k, None, values)
-        ev.drain(self._stream.events, _no_instrument)
-
-    def _need_events(self):
-        if self._events is None:
-            raise TypeError(f"`{self.signal.name}` has no event input")
-        return self._events
-
-    def _took(self) -> None:
-        self._events.drain(self._stream.events, _no_instrument)
-        self._events.record(self._stream.events, _no_instrument)
+        self._sync()
 
     @property
     def log(self):
         """A signal with an event input: every tick fed so far, as a pandas DataFrame with a column per input
         (a timestamp in microseconds, a ticked price as given); ``signal.backtest(live.log, **live.event_log)``
-        reproduces every output bit for bit."""
+        reproduces every output bit for bit. It grows with every tick: the replay needs all of it."""
         import pandas as pd
         self._need_events()
         return pd.DataFrame({n: np.array(v, dtype=np.float64) for n, v in self._log.items()})
-
-    @property
-    def event_log(self) -> dict:
-        """``{input: DataFrame}``: every event applied so far, as a backtest takes it: ``known_at`` is the time it
-        was used at less the input's delay (a late event's restamped time), ``seq`` its sequence number (the
-        order of events with the same time), ``reported_known_at`` the time pushed, then its fields, ``period``
-        and ``revision``. Events still queued aren't in it yet."""
-        return self._need_events().frames(panel=False)
-
-    @property
-    def late_events(self) -> list:
-        """The late events (``weir.live.LateEvent``), in the order pushed (W0917)."""
-        return list(self._need_events().late)
 
     def warmup(self, data=None, **cols):
         """Feed history tick by tick (e.g. at start of day) to fill windows; returns
@@ -1724,12 +1702,8 @@ class LiveSignal:
         if tables is not None:
             for (n, ty), arr in zip(self.signal.inputs, arrays):
                 self._log[n] += ticks.prices(arr, ty.tick).tolist() if ty.tick is not None else list(map(float, arr))
-            self._took()
+            self._sync()
         return out, index
-
-
-def _no_instrument(k, lane):
-    return None
 
 
 def signal(fn=None, *, name: str | None = None):

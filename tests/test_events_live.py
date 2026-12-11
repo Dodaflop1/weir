@@ -82,6 +82,35 @@ def push_kwargs(decl, ev, i) -> dict:
     return kw
 
 
+class Clock:
+    """A live clock the test sets, in µs; it reads as an aware datetime (exact, unlike float seconds)."""
+
+    def __init__(self):
+        self.us = T0
+
+    def __call__(self):
+        return pd.Timestamp(int(self.us), unit="us", tz="UTC")
+
+
+class Pushes:
+    """When each event is pushed: before update ``slot[i]`` (``arrivals``), at the clock the previous row ended,
+    or, for an event marked ``after_open`` and known by the row's start, just after the row opened (late for
+    `at_open`, W0917)."""
+
+    def __init__(self, rng, e, starts, ends, late_p, open_p):
+        self.slot = arrivals(rng, e, ends, late_p)
+        self.after_open = rng.random(len(e)) < open_p
+        self.e, self.starts, self.ends = e, starts, ends
+
+    def clock_at(self, i, r, prev) -> float:
+        """The clock for pushing event ``i`` before row ``r``, after a push at ``prev`` in the same slot."""
+        T = len(self.starts)
+        base = self.starts[0] if r == 0 else self.ends[r - 1]
+        if r < T and self.after_open[i] and self.e[i] <= self.starts[r]:
+            base = self.starts[r] + 1e6
+        return max(base, prev)
+
+
 def arrivals(rng, e, ends, late_p) -> np.ndarray:
     """For each event (sorted by `e`), the update it is pushed before: the first row whose end reaches it, or, with
     probability ``late_p``, one or two rows later (then it is late, as is anything pushed after it in order). A
@@ -92,25 +121,32 @@ def arrivals(rng, e, ends, late_p) -> np.ndarray:
     return np.maximum.accumulate(np.minimum(slot, len(ends))) if len(slot) else slot
 
 
-def drive(sig, t, x, ev, rng, late_p=0.0, split=None):
-    """Run ``sig`` live over rows ``t`` / ``x``, pushing the events of ``ev`` as they arrive, restarting from a
-    snapshot before row ``split`` if given. Returns (outputs (k, T), [(log, event log)] of each live object)."""
+def drive(sig, t, x, ev, rng, late_p=0.0, split=None, open_p=0.0):
+    """Run ``sig`` live over rows ``t`` / ``x``, pushing the events of ``ev`` as they arrive (``Pushes``),
+    restarting from a snapshot before row ``split`` if given. Returns (outputs (k, T), [(log, event log)] of each
+    live object, the last live object)."""
     decl = sig.ir.events[0].decl
     tb = wev.prepare(decl, ev, single=True)
     order = tb.rows
-    slot = arrivals(rng, tb.e, np.asarray(t, dtype=np.float64) + decl.bar, late_p)
+    t = np.asarray(t, dtype=np.float64)
+    pushes = Pushes(rng, tb.e, t, t + decl.bar, late_p, open_p)
+    slot = pushes.slot
     names = sig.output_names
-    live = sig.live(clock=lambda: LATER)
+    clock = Clock()
+    live = sig.live(clock=clock)
     logs, outs, i = [], [], 0
     for r in range(len(t) + 1):
         if r == split:
             snap = live.state_bytes()
             logs.append((live.log, live.event_log["ev"]))
-            live = load_state(sig, snap, clock=lambda: LATER)
+            live = load_state(sig, snap, clock=clock)
+        prev = -math.inf
         while i < len(order) and slot[i] <= r:
+            clock.us = prev = pushes.clock_at(i, r, prev)
             live.event("ev", **push_kwargs(decl, ev, int(order[i])))
             i += 1
         if r < len(t):
+            clock.us = t[r] + decl.bar
             outs.append(rows_of(live.update(t=t[r], x=x[r]), names))
     logs.append((live.log, live.event_log["ev"]))
     applied = sum(len(el) for _, el in logs)
@@ -129,12 +165,38 @@ def backtest(sig, t, x, ev) -> np.ndarray:
     return sig.backtest(t=t, x=x, ev=ev).to_numpy(dtype=np.float64).T
 
 
+def with_revisions(sig):
+    """``sig`` (a random program with periods) with ``revision=True``: its table numbers each period's prints."""
+    d = sig.ir.events[0].decl
+
+    def prog(t: Time, x: Ratio, ev: Events(a=Ratio, b=Ratio, bar=f"{int(d.bar)}us", delay=f"{int(d.delay)}us",
+                                           period=True, vintage="pit", revision=True)):
+        return sig.fn(t, x, ev)
+    return weir.compiler.Signal(prog, f"{sig.name}_revisions")
+
+
+def number_prints(ev):
+    """A ``revision`` column: each period's prints numbered 0, 1, ... in the order published."""
+    order = np.lexsort((np.arange(len(ev)), ev["known_at"].to_numpy()))
+    rev = np.zeros(len(ev), dtype=np.int64)
+    seen: dict = {}
+    for i in order:
+        p = ev["period"].iloc[i]
+        rev[i] = seen.get(p, 0)
+        seen[p] = rev[i] + 1
+    return ev.assign(revision=rev)
+
+
 def live_case(seed):
+    """A random program and table; every other program with periods also numbers its revisions."""
     sig = random_program(seed)
     bar = program_bar(sig)
     rng = np.random.default_rng(seed + 2000)
     t, x = random_rows(rng, bar, int(rng.integers(2, 90)))
-    ev = random_events(rng, t, bar, period=sig.ir.events[0].decl.period)
+    period = sig.ir.events[0].decl.period
+    ev = random_events(rng, t, bar, period=period)
+    if period and seed % 2:
+        sig, ev = with_revisions(sig), number_prints(ev)
     return sig, t, x, ev, rng
 
 
@@ -155,7 +217,7 @@ class Replay(unittest.TestCase):
         for seed in range(N_RANDOM):
             sig, t, x, ev, rng = live_case(seed)
             with quiet():
-                got, logs, live = drive(sig, t, x, ev, rng, late_p=0.3)
+                got, logs, live = drive(sig, t, x, ev, rng, late_p=0.3, open_p=0.15)
                 want = replay(sig, logs)
             n_late += len(live.late_events)
             with self.subTest(seed=seed):
@@ -171,8 +233,8 @@ class Replay(unittest.TestCase):
             sig, t, x, ev, rng = live_case(seed)
             split = int(np.random.default_rng(seed).integers(0, len(t) + 1))
             with quiet():
-                whole, _, _ = drive(sig, t, x, ev, np.random.default_rng(seed), late_p=0.3)
-                got, logs, _ = drive(sig, t, x, ev, np.random.default_rng(seed), late_p=0.3, split=split)
+                whole, _, _ = drive(sig, t, x, ev, np.random.default_rng(seed), late_p=0.3, open_p=0.15)
+                got, logs, _ = drive(sig, t, x, ev, np.random.default_rng(seed), late_p=0.3, split=split, open_p=0.15)
                 want = replay(sig, logs)
             with self.subTest(seed=seed, split=split):
                 self.assertTrue(same(got, whole))
@@ -206,30 +268,52 @@ class Replay(unittest.TestCase):
                     mixed += 1
         self.assertGreater(mixed, 0)
 
+    def test_the_cases_cover_after_open_pushes_and_reordered_prints(self):
+        """Events late for `at_open` only, and a period's prints applied out of their order (late ones)."""
+        opened = reordered = 0
+        for seed in range(N_RANDOM):
+            sig, t, x, ev, rng = live_case(seed)
+            with warnings.catch_warnings(record=True) as w:
+                warnings.simplefilter("always")
+                _, logs, _ = drive(sig, t, x, ev, rng, late_p=0.3, open_p=0.15)
+            opened += sum("after its row opened" in str(m.message) for m in w)
+            if sig.ir.events[0].decl.revision:
+                el = logs[-1][1]
+                reordered += sum(bool((np.diff(g["revision"].to_numpy()) < 0).any()) for _, g in el.groupby("period"))
+        self.assertGreater(opened, 0)
+        self.assertGreater(reordered, 0)
+
 
 # --- panels -----------------------------------------------------------------------------------------------------
-def drive_panel(sig, df, names, ev, rng, late_p=0.0, split=None):
+def drive_panel(sig, df, names, ev, rng, late_p=0.0, split=None, open_p=0.0):
     """A live panel over the long frame ``df``, pushing the events of ``ev`` (per instrument or global) as they
-    arrive. Returns ({(t_us, instrument): outputs}, [(log, event log)])."""
+    arrive (``Pushes``), restarting from a snapshot before cross-section ``split`` if given (events of
+    instruments that haven't reported included). Returns ({(t_us, instrument): outputs}, [(log, event log)])."""
     decl = sig.ir.events[0].decl
     tb = wev.prepare(decl, ev, single=False)
     t_all = df.index.get_level_values(0)
     grid = np.unique(t_all.to_numpy().astype("datetime64[us]").astype(np.int64).astype(np.float64))
-    slot = arrivals(rng, tb.e, grid + decl.bar, late_p)
-    live = sig.live(universe=names, clock=lambda: LATER)
+    pushes = Pushes(rng, tb.e, grid, grid + decl.bar, late_p, open_p)
+    slot = pushes.slot
+    clock = Clock()
+    live = sig.live(universe=names, clock=clock)
     got, logs, i = {}, [], 0
     by_t = {g: df.xs(pd.Timestamp(int(g), unit="us"), level=0) for g in grid}
     for r in range(len(grid) + 1):
-        if r == split and not live._listing:
+        if r == split:
             snap = live.state_bytes()
             logs.append((live.log, live.event_log["ev"]))
-            live = load_state(sig, snap, universe=names, instruments=live.instruments, clock=lambda: LATER)
+            live = load_state(sig, snap, universe=names, instruments=live.instruments, listing=live.listing,
+                              clock=clock)
+        prev = -math.inf
         while i < len(tb) and slot[i] <= r:
             j = int(tb.rows[i])
             inst = () if decl.scope == "global" else (ev["instrument"].iloc[j],)
+            clock.us = prev = pushes.clock_at(i, r, prev)
             live.event("ev", *inst, **push_kwargs(decl, ev, j))
             i += 1
         if r < len(grid):
+            clock.us = grid[r] + decl.bar
             cs = by_t[grid[r]]
             out = live.update(pd.Timestamp(int(grid[r]), unit="us"), {n: {"x": cs.loc[n, "x"]} for n in cs.index})
             for n, v in out.items():
@@ -264,7 +348,8 @@ class Panels(unittest.TestCase):
                 ev["instrument"] = rng.choice(names, len(ev)) if len(ev) else []
             split = int(rng.integers(0, len(grid) + 1)) if split_too else None
             with quiet():
-                got, logs, live = drive_panel(sig, df, names, ev, np.random.default_rng(seed), late_p, split)
+                got, logs, live = drive_panel(sig, df, names, ev, np.random.default_rng(seed), late_p, split,
+                                              open_p=late_p / 2)
                 log = pd.concat([lg for lg, _ in logs])
                 events = pd.concat([el for _, el in logs], ignore_index=True)
                 want = keyed(sig.backtest(log, ev=events))
@@ -528,19 +613,27 @@ class PanelCases(unittest.TestCase):
 
     def test_a_listing_starts_with_its_history(self):
         """Events pushed for an instrument before its first cross-section are all visible there, in order (D7);
-        a snapshot can't hold them, and removing the instrument drops them (W0918)."""
+        a snapshot holds them (named by `listing`), and removing the instrument drops them (W0918)."""
         s = self.sig("instrument")
-        live = s.live(universe=["A", "B"], clock=lambda: LATER)
+        live = s.live(universe=["A", "B", "D"], clock=lambda: LATER)
         for i, v in enumerate([1.0, 2.0, 3.0, 4.0]):
             live.event("ev", "B", known_at=int(T0 + i * MIN), v=v)
         live.update(T0, {"A": {"x": 0.0}})
-        with self.assertRaisesRegex(ValueError, "haven't reported"):
-            live.state_bytes()
+        live.event("ev", "D", known_at=int(T0), v=5.0)
+        self.assertEqual(live.listing, ["B", "D"])
         with self.assertRaisesRegex(ValueError, "went back"):
             live.event("ev", "B", known_at=int(T0), v=0.0)
-        out = live.update(T0 + H, {"A": {"x": 0.0}, "B": {"x": 0.0}})
-        self.assertEqual(out["B"], {"l3": 1.0, "new": 4.0})
-        live.state_bytes()
+        snap = live.state_bytes()
+        with self.assertRaisesRegex(ValueError, "listing"):
+            load_state(s, snap, universe=["A", "B", "D"], instruments=["A"])
+        back = load_state(s, snap, universe=["A", "B", "D"], instruments=["A"], listing=["B", "D"],
+                          clock=lambda: LATER)
+        for lv in (live, back):
+            out = lv.update(T0 + H, {"A": {"x": 0.0}, "B": {"x": 0.0}})
+            self.assertEqual(out["B"], {"l3": 1.0, "new": 4.0})
+            self.assertEqual(lv.listing, ["D"])
+            self.assertEqual(lv.update(T0 + 2 * H, {"D": {"x": 0.0}})["D"]["new"], 1.0)
+        self.assertEqual(live.state_bytes(), back.state_bytes())
         live.add("C")
         live.event("ev", "C", known_at=int(T0), v=9.0)
         with self.assertWarnsRegex(WeirWarning, "W0918"):
@@ -654,6 +747,139 @@ class Strategies(unittest.TestCase):
                     self.assertTrue(same(again.bars.to_numpy(), want.bars.to_numpy()))
 
 
+# --- the review of PR #150 ---------------------------------------------------------------------------------------
+class ReviewFixes(unittest.TestCase):
+    def test_live_portfolios_and_panel_strategies_restore(self):
+        """A snapshot of a live portfolio or panel strategy with an event input restores (the portfolio's state
+        stays at the snapshot's end), and the restored object continues as its backtest."""
+        names = ["A", "B"]
+        for seed in range(3):
+            parts = []
+            for j, n in enumerate(names):
+                b = bars(30, 10 * seed + j).iloc[j * 3:]
+                b.index = pd.MultiIndex.from_arrays([b.index, [n] * len(b)], names=["t", "inst"])
+                parts.append(b)
+            df = pd.concat(parts).sort_index(level=0, sort_remaining=True)
+            ev = funding_table(30, seed, names)
+            t = df.index.get_level_values(0)
+            cut = pd.Timestamp(int(T0 + (10 + seed) * H), unit="us")
+            first, second = df[t < cut], df[t >= cut]
+            known = pd.to_datetime(ev.known_at, unit="us")
+            with quiet():
+                for sig, cols in ((funding_filter, ["open", "high", "low", "close"]), (tilt, ["open", "close"])):
+                    want = sig.backtest(df[cols], funding=ev)
+                    live = sig.live(universe=names, clock=lambda: LATER)
+                    live.warmup(first[cols], funding=ev[known <= cut])
+                    back = load_state(sig, live.state_bytes(), universe=names, instruments=live.instruments,
+                                      listing=live.listing, t=first.index[-1][0], clock=lambda: LATER)
+                    rest = back.warmup(second[cols], funding=ev[known > cut])
+                    with self.subTest(seed=seed, sig=sig.name):
+                        self.assertTrue(same(rest.bars.to_numpy(), want.bars.loc[second.index].to_numpy()))
+
+    def test_late_prints_out_of_order_replay(self):
+        """A late revision 1 applied after an on-time revision 2: revisions are checked in the order published
+        (live, the order pushed; in an event log, `reported_known_at`), so the replay takes the log, and `latest`
+        follows the order applied in both."""
+        @signal
+        def s(t: Time, x: Ratio, eps: Events(v=Ratio, bar="1h", period=True, vintage="pit", revision=True)) -> Ratio:
+            return eps.latest(eps.v)
+        live = s.live(clock=lambda: LATER)
+        live.update(t=T0, x=0.0)
+        with quiet():
+            live.event("eps", known_at=int(T0 + 0.5 * H), v=1.0, period=int(T0 - D), revision=1)  # late
+        live.event("eps", known_at=int(T0 + 1.5 * H), v=2.0, period=int(T0 - D), revision=2)
+        got = live.update(t=T0 + H, x=0.0)
+        self.assertEqual(got, 1.0)
+        self.assertTrue(same(s.backtest(live.log, eps=live.event_log["eps"]).to_numpy(), [NAN, 1.0]))
+        with self.assertRaisesRegex(ValueError, "goes down"):  # the revision state is kept, and snapshotted
+            load_state(s, live.state_bytes()).event("eps", known_at=int(T0 + 3 * H), v=0.0, period=int(T0 - D),
+                                                     revision=1)
+
+    def test_global_rows_ending_together_are_refused(self):
+        """Two cross-sections of a global input whose rows end at the same time: an event pushed between them
+        would be visible to the first in a backtest, so the second is refused."""
+        @signal
+        def s(t: Time, x: Ratio, ev: Events(v=Ratio, bar="1h", scope="global")) -> Ratio:
+            return ev.v
+        live = s.live(universe=["A", "B"], clock=lambda: LATER)
+        live.update(T0, {"A": {"x": 0.0, "t": T0}})
+        live.event("ev", known_at=int(T0 + 0.5 * H), v=7.0)
+        with self.assertRaisesRegex(ValueError, "must end after the previous"):
+            live.update(T0 + 1, {"B": {"x": 0.0, "t": T0}})
+        self.assertEqual(live.update(T0 + H, {"B": {"x": 0.0}}), {"B": 7.0})
+
+    def test_global_at_open_with_different_starts_is_refused(self):
+        """Lanes of one cross-section sharing a session close but not a start: a global input's `at_open` is one
+        state, so the cross-section is refused; plain reads are fine."""
+        cal = weir.Calendar.session("America/New_York", "09:30", "16:00")
+
+        def make(read_open):
+            @signal
+            def s(t: Time, x: Ratio, ev: Events(v=Ratio, bar="session", calendar=cal, scope="global")) -> Ratio:
+                return ev.at_open.v if read_open else ev.v
+            return s
+        day1, day2 = pd.Timestamp("2024-03-04 14:30", tz="UTC"), pd.Timestamp("2024-03-05 14:30", tz="UTC")
+        rows = {"A": {"x": 0.0, "t": day2}, "B": {"x": 0.0, "t": day2 + pd.Timedelta("90min")}}
+        for read_open in (True, False):
+            s = make(read_open)
+            live = s.live(universe=["A", "B"], clock=lambda: LATER)
+            live.update(day1, {"B": {"x": 0.0}})
+            live.event("ev", known_at=day2 + pd.Timedelta("30min"), v=7.0)
+            if read_open:
+                with self.assertRaisesRegex(ValueError, "start their rows at the same time"):
+                    live.update(day2, rows)
+                continue
+            out = live.update(day2, rows)
+            self.assertEqual(out, {"B": 7.0, "A": 7.0})
+            self.assertTrue(same(s.backtest(live.log, ev=live.event_log["ev"]).to_numpy(), [NAN, 7.0, 7.0]))
+
+    def test_an_event_pushed_after_the_open_is_late_for_at_open(self):
+        """After the 08:00 row (ended 09:00), an event known at 09:50 is pushed at 10:05, during the 10:00 row: on
+        time for that row's end, but the open didn't have it, so for a program that reads `at_open` it is late
+        (W0917), its time the row's end; the replay agrees."""
+        clock = Clock()
+        live = reviewer.live(clock=clock)
+        clock.us = T0 + 9 * H
+        live.update(t=T0 + 8 * H, x=0.0)
+        clock.us = T0 + 10 * H + 5 * MIN
+        live.event("ev", known_at=int(T0 + 9 * H + 50 * MIN), v=1.0)
+        clock.us = T0 + 11 * H
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            got = [live.update(t=T0 + 10 * H, x=0.0)]
+        self.assertEqual([str(m.message)[:5] for m in w], ["W0917"])
+        clock.us = T0 + 12 * H
+        got.append(live.update(t=T0 + 11 * H, x=0.0))
+        [late] = live.late_events
+        self.assertEqual(late.e, T0 + 11 * H)
+        names = reviewer.output_names
+        g = outs(got, names)
+        self.assertTrue(math.isnan(g[names.index("open")][0]))  # not at the 10:00 open
+        self.assertEqual(g[names.index("open")][1], 1.0)
+        self.assertEqual(g[names.index("age")][0], 0.0)
+        replay_ = reviewer.backtest(live.log, ev=live.event_log["ev"]).to_numpy(dtype=np.float64).T
+        self.assertTrue(same(g, replay_[:, 1:]))
+
+    def test_a_naive_clock_is_refused(self):
+        import datetime as dt
+        live = reviewer.live(clock=dt.datetime.now)
+        with self.assertRaisesRegex(TypeError, "naive"):
+            live.event("ev", known_at=int(T0), v=1.0)
+        aware = reviewer.live(clock=lambda: dt.datetime.now(dt.timezone.utc))
+        aware.event("ev", known_at=int(T0), v=1.0)
+
+    def test_a_late_event_pending_at_a_snapshot_is_reported_when_applied(self):
+        live = reviewer.live(clock=lambda: LATER)
+        live.update(t=T0, x=0.0)
+        with quiet():
+            live.event("ev", known_at=int(T0 + 0.5 * H), v=1.0)
+        back = load_state(reviewer, live.state_bytes(), clock=lambda: LATER)
+        self.assertEqual(back.late_events, [])
+        back.update(t=T0 + H, x=0.0)
+        [late] = back.late_events
+        self.assertEqual((late.seq, late.known_at, late.e), (0, T0 + 0.5 * H, T0 + 2 * H))
+
+
 # --- planted bugs (§6), each caught by the check meant to catch it -----------------------------------------------
 class PlantedBugs(unittest.TestCase):
     def caught(self, check) -> bool:
@@ -670,10 +896,10 @@ class PlantedBugs(unittest.TestCase):
             sig, t, x, ev, rng = live_case(seed)
             at = int(np.random.default_rng(seed).integers(1, len(t) + 1)) if split else None
             with quiet():
-                got, logs, _ = drive(sig, t, x, ev, rng, late_p=0.3, split=at)
+                got, logs, _ = drive(sig, t, x, ev, rng, late_p=0.3, split=at, open_p=0.15)
                 assert same(got, replay(sig, logs)), seed
                 if split:
-                    whole, _, _ = drive(sig, t, x, ev, live_case(seed)[4], late_p=0.3)
+                    whole, _, _ = drive(sig, t, x, ev, live_case(seed)[4], late_p=0.3, open_p=0.15)
                     assert same(got, whole), seed
 
     def plant(self, name, fn, check):
