@@ -16,23 +16,24 @@ use std::collections::VecDeque;
 
 use crate::calendar::{Cursor, Table};
 use crate::cs::{planted, Bug};
+use crate::rolling::{RollMeanDev, RollOrder, RollWeighted, TimeOrder, TAG_RMDEV, TAG_RORD, TAG_RWSUM, TAG_TRORD};
 use crate::snapshot::{Reader, SnapshotError, Writer};
 
-type Loaded = Result<(), SnapshotError>;
+pub(crate) type Loaded = Result<(), SnapshotError>;
 
 /// The largest tick counter a snapshot may hold (`RollExt`, `BarsSince`,
 /// `ExpStats`): far beyond any history, and far enough from the integer
 /// limits that stepping on never overflows.
-const MAX_COUNTER: i64 = 1 << 62;
+pub(crate) const MAX_COUNTER: i64 = 1 << 62;
 
 /// How many of `v` are NaN.
-fn nans_in(v: &[f64]) -> usize {
+pub(crate) fn nans_in(v: &[f64]) -> usize {
     v.iter().filter(|x| x.is_nan()).count()
 }
 
 /// Load a deque of pairs written as a length and then `2 * len` floats
 /// (`save_pairs`); each pair must pass `ok`, and there may be at most `max`.
-fn load_pairs<T: Copy>(dq: &mut VecDeque<T>, r: &mut Reader, max: usize, item: impl Fn(&mut Reader) -> Result<T, SnapshotError>,
+pub(crate) fn load_pairs<T: Copy>(dq: &mut VecDeque<T>, r: &mut Reader, max: usize, item: impl Fn(&mut Reader) -> Result<T, SnapshotError>,
                        ok: impl Fn(&T) -> bool) -> Loaded {
     let n = r.len(16)?;
     r.check(n <= max, "a window holds more points than it can")?;
@@ -45,7 +46,7 @@ fn load_pairs<T: Copy>(dq: &mut VecDeque<T>, r: &mut Reader, max: usize, item: i
     Ok(())
 }
 
-fn save_pairs(dq: &VecDeque<(f64, f64)>, w: &mut Writer) {
+pub(crate) fn save_pairs(dq: &VecDeque<(f64, f64)>, w: &mut Writer) {
     w.usize(dq.len());
     for &(t, x) in dq {
         w.f64(t);
@@ -53,7 +54,7 @@ fn save_pairs(dq: &VecDeque<(f64, f64)>, w: &mut Writer) {
     }
 }
 
-fn load_time_pairs(dq: &mut VecDeque<(f64, f64)>, r: &mut Reader) -> Loaded {
+pub(crate) fn load_time_pairs(dq: &mut VecDeque<(f64, f64)>, r: &mut Reader) -> Loaded {
     // a time window holds non-NaN values at non-NaN timestamps
     load_pairs(dq, r, usize::MAX, |r| Ok((r.f64()?, r.f64()?)), |&(t, x)| !t.is_nan() && !x.is_nan())
 }
@@ -208,7 +209,7 @@ pub fn select(c: f64, x: f64, y: f64) -> f64 {
 /// clone of the parsed program, so the kernels with a deque clone through
 /// this to keep the room they reserved: the tick path then never grows it
 /// (design 0006, D6).
-fn clone_deque<T: Copy>(d: &VecDeque<T>, cap: usize) -> VecDeque<T> {
+pub(crate) fn clone_deque<T: Copy>(d: &VecDeque<T>, cap: usize) -> VecDeque<T> {
     let mut c = VecDeque::with_capacity(cap.max(d.len()));
     c.extend(d.iter().copied());
     c
@@ -645,7 +646,7 @@ impl Lag {
 /// Check a ring buffer of `n` slots read from a snapshot: `head` inside it,
 /// `count <= n` values seen, written from slot 0 until it is full, and
 /// `nans` NaN among them. Returns the window's values.
-fn check_ring<'a>(r: &Reader, buf: &'a [f64], head: usize, count: usize, nans: usize) -> Result<&'a [f64], SnapshotError> {
+pub(crate) fn check_ring<'a>(r: &Reader, buf: &'a [f64], head: usize, count: usize, nans: usize) -> Result<&'a [f64], SnapshotError> {
     let n = buf.len();
     r.check(head < n && count <= n && (count == n || head == count), "a ring position outside its buffer")?;
     let window = &buf[..count];
@@ -1591,6 +1592,8 @@ pub enum Timed {
     Var(TimeVar),
     Ext(TimeExt),
     Ema(TimeEma),
+    /// An order statistic (design 0019).
+    Order(TimeOrder),
 }
 
 impl Timed {
@@ -1600,6 +1603,7 @@ impl Timed {
             Timed::Sum(k) => k.reserve(n),
             Timed::Var(k) => k.reserve(n),
             Timed::Ext(k) => k.reserve(n),
+            Timed::Order(k) => k.reserve(n),
             Timed::Ema(_) => {}
         }
     }
@@ -1611,6 +1615,7 @@ impl Timed {
             Timed::Var(k) => k.step(x, t),
             Timed::Ext(k) => k.step(x, t),
             Timed::Ema(k) => k.step(x, t),
+            Timed::Order(k) => k.step(x, t),
         }
     }
 
@@ -1621,6 +1626,7 @@ impl Timed {
             Timed::Var(_) => 31,
             Timed::Ext(_) => 32,
             Timed::Ema(_) => 33,
+            Timed::Order(_) => TAG_TRORD,
         }
     }
 
@@ -1630,6 +1636,7 @@ impl Timed {
             Timed::Var(k) => k.save(w),
             Timed::Ext(k) => k.save(w),
             Timed::Ema(k) => k.save(w),
+            Timed::Order(k) => k.save(w),
         }
     }
 
@@ -1639,6 +1646,7 @@ impl Timed {
             Timed::Var(k) => k.load(r),
             Timed::Ext(k) => k.load(r),
             Timed::Ema(k) => k.load(r),
+            Timed::Order(k) => k.load(r),
         }
     }
 
@@ -1656,6 +1664,7 @@ impl Timed {
             Timed::Var(k) => go!(k),
             Timed::Ext(k) => go!(k),
             Timed::Ema(k) => go!(k),
+            Timed::Order(k) => go!(k),
         }
     }
 }
@@ -1785,6 +1794,10 @@ pub enum Stateful {
     FFill(FFill),
     BarsSince(BarsSince),
     RollCount(RollCount),
+    // design 0019
+    RollOrder(RollOrder),
+    RollMeanDev(RollMeanDev),
+    RollWeighted(RollWeighted),
 }
 
 macro_rules! dispatch {
@@ -1801,6 +1814,9 @@ macro_rules! dispatch {
             Stateful::FFill($k) => $body,
             Stateful::BarsSince($k) => $body,
             Stateful::RollCount($k) => $body,
+            Stateful::RollOrder($k) => $body,
+            Stateful::RollMeanDev($k) => $body,
+            Stateful::RollWeighted($k) => $body,
         }
     };
 }
@@ -1826,6 +1842,9 @@ impl Stateful {
             Stateful::FFill(_) => 9,
             Stateful::BarsSince(_) => 10,
             Stateful::RollCount(_) => 11,
+            Stateful::RollOrder(_) => TAG_RORD,
+            Stateful::RollMeanDev(_) => TAG_RMDEV,
+            Stateful::RollWeighted(_) => TAG_RWSUM,
         }
     }
 

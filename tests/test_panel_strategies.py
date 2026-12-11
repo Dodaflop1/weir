@@ -546,7 +546,8 @@ class Errors(unittest.TestCase):
             return Orders(entry=where(close > lag(close, 1), 1.0, -1.0), when_in_position="reverse")
         s = Strategy(rules, "rev", sleeves=2)
         self.assertTrue(s.ir.two_exits)
-        self.assertEqual(list(s.output_names), list(BROKER_OUTPUTS) + list(orders.ACCOUNT_OUTPUTS))
+        # the engine's 18 broker outputs (design 0021's four more are a capacity broker's only)
+        self.assertEqual(list(s.output_names), list(BROKER_OUTPUTS[:18]) + list(orders.ACCOUNT_OUTPUTS))
         self.assertFalse(Strategy(rules, "rev").ir.two_exits)  # no market-on-close without sleeves
 
     def test_bad_sleeves(self):
