@@ -91,7 +91,7 @@ def _warn_fallback() -> None:
     import warnings
     from .diagnostics import EngineWarning
     warnings.warn(f"the Rust engine could not be loaded, so Weir runs on the Python reference engine (same "
-                  f"results, much slower): {_load_error}. Reinstall weir-signals, or in a checkout run "
+                  f"results, much slower): {_load_error.rstrip('. ')}. Reinstall weir-signals, or in a checkout run "
                   "`python scripts/build_engine.py`; set WEIR_ENGINE=python to use the Python engine without "
                   "this warning", EngineWarning, stacklevel=_user_stacklevel())
 
@@ -112,7 +112,7 @@ def _load():
         lib = ctypes.CDLL(_LIB_PATH)
         _declare(lib)
     except (OSError, AttributeError) as e:  # AttributeError: a library older than this package (a missing symbol)
-        _load_error = str(e) if str(e).startswith(_LIB_PATH) else f"{_LIB_PATH}: {e}"  # the loader may name it already
+        _load_error = str(e) if _LIB_PATH in str(e) else f"{_LIB_PATH}: {e}"  # the OS message may name it already
         return None
     _lib = lib
     return lib

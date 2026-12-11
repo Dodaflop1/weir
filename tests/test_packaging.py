@@ -160,7 +160,27 @@ class EngineFallback(unittest.TestCase):
     def test_a_missing_bare_name_is_named_once(self):
         _, warned, _ = self.run_fallback(WEIR_ENGINE_LIB="libno-such-weir.so")
         self.assertEqual(len(warned), 1, warned)
+        # the OS's own message names it once (Linux and Windows both); Weir doesn't add a second
         self.assertEqual(warned[0].count("libno-such-weir.so"), 1, warned[0])
+        self.assertNotIn("..", warned[0])
+
+    def test_a_windows_style_loader_message_is_not_repeated(self):
+        """Windows' loader quotes the name and ends with a period: Weir adds neither a second name nor '..'."""
+        import ctypes
+        import warnings
+        from unittest import mock
+        from weir import engine_rust
+        msg = "Could not find module 'libno-such-weir.so' (or one of its dependencies). Try using the full path."
+        with mock.patch.object(engine_rust, "_LIB_PATH", "libno-such-weir.so"), \
+                mock.patch.object(engine_rust, "_lib", None), mock.patch.object(engine_rust, "_load_error", None), \
+                mock.patch.object(engine_rust, "_warned", False), \
+                mock.patch.object(ctypes, "CDLL", side_effect=OSError(msg)), \
+                mock.patch.dict(os.environ, {"WEIR_ENGINE": ""}), warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            self.assertFalse(engine_rust.available())
+            text = str(seen[-1].message)
+        self.assertEqual(text.count("libno-such-weir.so"), 1, text)
+        self.assertNotIn("..", text)
 
     def test_ignoring_weir_warnings_does_not_hide_it(self):
         _, warned, _ = self.run_fallback("ignore-weir", WEIR_ENGINE_LIB=self.MISSING)
