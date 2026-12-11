@@ -200,7 +200,7 @@ print(f"Sharpe by half: {stats['halves'][0]:.2f}, {stats['halves'][1]:.2f}")
 
 Read the Sharpe ratio together with its interval. On two years of daily data the interval is wide, and here it contains zero: there is no evidence of an edge, which is the truth for a random walk. `halves` gives the Sharpe ratio of the first and second half of the sample; a strategy that worked only once shows a large gap between them.
 
-`stats['ruined']` is None unless the account's equity reached zero or below, which a short with no stop can do: the broker has no margin call. Then it names the first such bar, the account counts as ruined there (that bar's return is −100%, and the Sharpe ratio, `halves` and drawdown stop at it), `max_drawdown_pct` is −100, and `stats()` warns W0910. `return_pct` is still the true final equity.
+`stats['ruined']` is None unless the account's equity reached zero or below, which a short with no stop can do: without `margin=` the broker has no margin call or liquidation. Then it names the first such bar, the account counts as ruined there (that bar's return is −100%, and the Sharpe ratio, `halves` and drawdown stop at it), `max_drawdown_pct` is −100, and `stats()` warns W0910. `return_pct` is still the true final equity.
 
 Live, `update()` returns a step with the orders to have working at the broker from the next bar:
 

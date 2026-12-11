@@ -530,15 +530,22 @@ fix `bar=`. The warning names the first such row."""
 
 EXPLANATIONS["W0910"] = """Runtime warning: an account was ruined (its equity reached zero or below).
 
-Weir's strategy brokers have no margin call or liquidation, so equity can go
-below zero: a short with no stop on a coin that keeps rising, or a fixed-size
-entry larger than what is left. Returns stop meaning anything there (from
--$10,000 to -$20,000 would read as +100%), so `stats()` counts the account as
-ruined at the first bar at or below zero: that bar's return is -100%, nothing
-after it counts, the max drawdown is -100%, and `stats()["ruined"]` names the
-bar. `return_pct` is still the true final equity. A real broker would have
-liquidated the position earlier, at a loss Weir doesn't model. Size entries
-from equity, or add a stop, if the account should not be able to go below
+Without `margin=`, a strategy's broker has no margin call or liquidation, so
+equity can go below zero: a short with no stop on a coin that keeps rising, or
+a fixed-size entry larger than what is left. Returns stop meaning anything
+there (from -$10,000 to -$20,000 would read as +100%), so `stats()` counts the
+account as ruined at the first bar at or below zero: that bar's return is
+-100%, nothing after it counts, the max drawdown is -100%, and
+`stats()["ruined"]` names the bar. `return_pct` is still the true final
+equity. A real broker would have liquidated the position earlier.
+
+With `margin=Margin(...)` (design 0022) the broker does that: it liquidates a
+position when its equity reaches the maintenance requirement (exit reason
+`liquidation`). With the default `deficit="owe"` an account can still go below
+zero: on a gap that opens past the bankruptcy price, or from a liquidated
+position's funding for the rest of its bar. `deficit="forgive"` floors the
+equity at zero at the liquidation. Size entries from equity,
+add a stop, or add `margin=`, if the account should not be able to go below
 zero."""
 
 

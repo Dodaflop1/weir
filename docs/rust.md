@@ -31,7 +31,7 @@ mean_rev.save("mean_rev.weir-ir")   # writes the file
 text = mean_rev.saved_ir()          # the same text, as a string
 ```
 
-`@strategy` objects save the same way. From Rust they produce the broker's 15 named per-bar outputs (`position`, `avg_price`, `cash`, `equity`, ..., `next_entry`, `stop`, `target`); the trade list, intents and `stats()` are derived from those in Python and aren't available from Rust yet.
+`@strategy` objects save the same way. From Rust they produce the broker's named per-bar outputs: 15 for a plain strategy (`position`, `avg_price`, `cash`, `equity`, ..., `next_entry`, `stop`, `target`), 18 with two exit slots, 22 with capacity, and 5 more for margin and 4 more for financing, as the paragraphs below describe. The trade list, intents and `stats()` are derived from those in Python and aren't available from Rust yet.
 
 A stop-and-reverse strategy with a market-on-close argument (`when_in_position="reverse"` with `exit_on_close=`, or with sleeves, whose delisting is a market-on-close exit) can exit twice in one bar: a reversal at the open, then a market-on-close of the new position at the close ([design 0016](design/0016-two-exits-per-bar.md)). Its broker has 18 outputs: the 15 above, then the second exit, `exit2_price`, `exit2_reason` (5, `close`) and `exit2_pnl`. A bar's first exit is always in `exit_price`, `exit_reason` and `trade_pnl`, a second in `exit2_*`; on every other bar `exit2_price` and `exit2_pnl` are NaN and `exit2_reason` is 0. A bar's fills, in time order, are: the first exit unless its reason is `close` (5), the entry, the first exit if its reason is `close`, then the second exit. Such a program saves as IR 10; every other strategy keeps 15 outputs and its IR version.
 
@@ -334,7 +334,7 @@ cargo +nightly fuzz run restore        # any bytes as a snapshot: a stream or a 
 
 `update` and `panel_update` also check that the ticks a stream accepted give the same bits as a backtest over them. `restore` feeds `Stream::restore` and `PanelStream::restore` raw bytes, bytes with a valid checksum written over them (so they reach the kernels' checks), and real snapshots with bytes edited and the checksum recomputed; a stream that restores must tick without panicking, and its snapshot must be the bytes it came from. The [fuzz workflow](../.github/workflows/fuzz.yml) runs each target for five minutes every week and on demand, and uploads any crash as an artifact; reproduce one with `cargo +nightly fuzz run <target> <file>`.
 
-## The file format (IR 7 to 14)
+## The file format (IR 7 to 16)
 
 A saved file is text, so it reads well in review and diffs:
 
