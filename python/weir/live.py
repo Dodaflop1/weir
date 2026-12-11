@@ -97,7 +97,16 @@ class LivePanel:
     ``add(inst)`` lists an instrument, ``remove(inst)`` takes it out of the
     universe (its lane stays, absent). ``log`` is a long frame of every
     cross-section sent so far, and ``signal.backtest(live.log)`` reproduces
-    every output bit for bit. ``warmup(panel)`` feeds a long frame through
+    every output bit for bit.
+
+    Lanes are never freed. A removed instrument keeps its lane, its kernel
+    state (also in ``save_state``) and its rows in ``log``, and each
+    cross-section does a little work for every lane, present or not. So
+    memory and the cost of an update grow with every instrument the panel
+    has ever listed, and ``log`` with every cross-section. For a universe
+    that turns over for months, restart now and then: a new ``live`` with the
+    current universe, warmed up (``warmup``) on enough recent history to
+    fill its windows. ``warmup(panel)`` feeds a long frame through
     ``update`` one timestamp at a time; fed a log, it rebuilds a live panel's
     state (a restart by replay). ``assembler(...)`` takes per-instrument
     ticks instead."""
@@ -173,7 +182,8 @@ class LivePanel:
 
     def remove(self, inst) -> None:
         """Take an instrument out of the universe (a delisting, after its last
-        cross-section). Its lane stays, absent from now on."""
+        cross-section). Its lane stays, absent from now on: its state is kept
+        (so it can come back with ``add``), never freed (see the class)."""
         if inst not in self._universe:
             raise KeyError(f"instrument {inst!r} is not in the universe")
         del self._universe[inst]

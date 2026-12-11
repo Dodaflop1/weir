@@ -491,6 +491,8 @@ To mark delistings yourself, add a boolean `_delist` column, true on an instrume
 
 `live(universe=[...])` runs a panel signal live. Each `update(t, rows)` takes one cross-section: a dict of rows for the instruments present at `t`. An instrument left out is absent there and keeps its state. `add` lists a new instrument, and `remove` takes one out after it delists.
 
+A removed instrument keeps its lane: its state stays in memory (it can be `add`-ed back and carry on), its rows stay in `live.log`, and every update does a little work for it. Memory and update time grow with every instrument the live panel has ever listed. For a universe that turns over for months, restart the live panel now and then: a new `live(universe=...)` with the instruments listed now, warmed up with `warmup` on enough recent history to fill its windows.
+
 A `Category` takes whole-number codes live, because live can't number labels over the whole history as a backtest does. The backtest numbers the sorted labels, so map them the same way:
 
 ```python
