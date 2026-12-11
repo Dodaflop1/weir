@@ -664,7 +664,8 @@ def _engine(engine: str | None, ir: IR | None = None):
         return None
     if engine in (None, "auto", "rust"):
         from . import engine_rust
-        if engine_rust.available(warn=engine != "rust"):   # "rust" without it raises instead
+        # engine="rust" without the library raises below; it doesn't warn first
+        if (engine_rust._load() is not None) if engine == "rust" else engine_rust.available():
             return engine_rust
         if engine == "rust":
             raise RuntimeError(f"the Rust engine is not available ({engine_rust._load_error}); "

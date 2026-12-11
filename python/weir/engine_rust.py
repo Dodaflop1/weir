@@ -205,10 +205,10 @@ def _tf():
     return engine_py
 
 
-def available(warn: bool = True) -> bool:
-    """Whether the engine loaded; if not, warns once (unless asked for the Python engine, or ``warn=False``)."""
+def available() -> bool:
+    """Whether the engine loaded; if not, warns once (unless asked for the Python engine)."""
     ok = _load() is not None
-    if not ok and warn and os.environ.get("WEIR_ENGINE") != "python":
+    if not ok and os.environ.get("WEIR_ENGINE") != "python":
         _warn_fallback()
     return ok
 
