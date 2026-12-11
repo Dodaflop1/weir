@@ -18,7 +18,7 @@ use crate::{batch, LoadError, Program, Stream, TickError};
 const GOLDENS: [&str; 6] = ["v12_utc", "v12_dst", "v12_xnys", "v12_cmes", "v12_xhkg", "v13_timeframes"];
 
 /// A single-instrument golden: the program, its input columns, its expected output rows.
-fn read_golden(name: &str) -> (Program, Vec<Vec<f64>>, Vec<Vec<f64>>) {
+pub(crate) fn read_golden(name: &str) -> (Program, Vec<Vec<f64>>, Vec<Vec<f64>>) {
     let dir = golden_dir();
     let program = Program::load(dir.join(format!("{name}.weir-ir"))).unwrap();
     let text = std::fs::read_to_string(dir.join(format!("{name}.golden"))).unwrap();
@@ -36,7 +36,7 @@ fn read_golden(name: &str) -> (Program, Vec<Vec<f64>>, Vec<Vec<f64>>) {
     (program, cols, rows)
 }
 
-fn backtest(p: &Program, cols: &[Vec<f64>], block: usize) -> Vec<f64> {
+pub(crate) fn backtest(p: &Program, cols: &[Vec<f64>], block: usize) -> Vec<f64> {
     let refs: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
     let t = cols[0].len();
     let mut out = vec![0.0; p.outputs().len() * t];
@@ -46,7 +46,7 @@ fn backtest(p: &Program, cols: &[Vec<f64>], block: usize) -> Vec<f64> {
 }
 
 /// The first mismatch of `got` (laid out as a backtest's output) with the golden rows.
-fn mismatch(name: &str, what: &str, rows: &[Vec<f64>], got: &[f64]) -> Option<String> {
+pub(crate) fn mismatch(name: &str, what: &str, rows: &[Vec<f64>], got: &[f64]) -> Option<String> {
     let t = rows.len();
     for (i, row) in rows.iter().enumerate() {
         for (j, &want) in row.iter().enumerate() {
@@ -59,7 +59,7 @@ fn mismatch(name: &str, what: &str, rows: &[Vec<f64>], got: &[f64]) -> Option<St
 }
 
 /// Tick by tick; at `split`, a snapshot restored into a fresh stream takes over.
-fn live(p: &Program, cols: &[Vec<f64>], split: Option<usize>) -> Vec<f64> {
+pub(crate) fn live(p: &Program, cols: &[Vec<f64>], split: Option<usize>) -> Vec<f64> {
     let (t, k) = (cols[0].len(), p.outputs().len());
     let mut s = p.stream();
     let mut out = vec![0.0; k * t];
@@ -440,7 +440,7 @@ const PER_LANE: [usize; 7] = [0, 1, 2, 3, 7, 8, 11];
 
 /// The live panel, one cross-section per row; at `split`, a snapshot
 /// restored into a new panel stream takes over. The layout of `batch`.
-fn live_panel(p: &Program, d: &crate::panel_tests::Panel, split: Option<usize>) -> Vec<f64> {
+pub(crate) fn live_panel(p: &Program, d: &crate::panel_tests::Panel, split: Option<usize>) -> Vec<f64> {
     let (n, t, k) = (d.lanes, d.rows, p.outputs().len());
     let mut out = vec![f64::NAN; k * n * t];
     let mut s = p.panel_stream();

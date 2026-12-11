@@ -150,6 +150,64 @@ pub(crate) enum Bug {
     /// `fresh` holds for one bucket length after the completed bucket's end, instead of until the
     /// calendar's next bucket ends: wrong across nights, weekends and holidays.
     FreshByBucketLength,
+    // rolling order statistics and co-moments (design 0019, §6.4 and §11)
+    /// A leaving value is removed by numeric order (`<`) instead of total order: -0.0 and +0.0 confused.
+    RemovedByNumericOrder,
+    /// A leaving value isn't removed when the window holds a duplicate of it.
+    LeavingKeptBesideDuplicate,
+    /// A NaN is inserted into the sorted window.
+    NanInserted,
+    /// A time window's `pct` rank divides by its ticks, NaN ones included, instead of its values.
+    PctCountsNanTicks,
+    /// Linear interpolation written `(1 - f)·a + f·b` instead of pandas' `a + (b - a)·f`.
+    LinearWrittenOtherwise,
+    /// The co-moments are never recomputed exactly.
+    NoRecompute,
+    /// The recompute keeps the old pivots.
+    PivotNotMoved,
+    /// A pair with only x NaN is treated as complete.
+    OnlyXNanComplete,
+    /// x enters the moments unshifted (its pivot pinned at 0).
+    XNotShifted,
+    /// `cov` divides by k (ddof = 0).
+    CovDdof0,
+    /// `corr` is not clamped to [-1, 1].
+    CorrNotClamped,
+    /// `r2` is not clamped to at most 1.
+    R2NotClamped,
+    /// No run counter: a window constant by sliding keeps a rounding residue.
+    NoRunCounter,
+    /// The sorted window is written to the snapshot and read back instead of rebuilt from the ring.
+    SortedWindowSaved,
+    /// The regression's row counter is saved as 0.
+    RegressionCounterNotSaved,
+    // the capacity broker (design 0021, §6)
+    /// Each fill capped alone (the bar's running total ignored): a reversal's legs each get the whole budget.
+    BudgetNotShared,
+    /// Impact on the fill's own participation `q / W` instead of the bar's `u / W`.
+    ImpactOnOwnFill,
+    /// An entry's cut part kept pending for the next open.
+    EntryRestCarried,
+    /// An exit's unfilled rest cancelled (no rest carried).
+    ExitRestCancelled,
+    /// The entry commission subtracted on the first partial exit.
+    EntryCommissionOnFirstPartial,
+    /// The brackets left active while a rest is pending.
+    BracketWhileExiting,
+    /// The delisting close capped like any exit.
+    DelistingCapped,
+    /// A NaN volume read as no cap.
+    NanVolumeNoCap,
+    /// Fills at the open capped by the fill bar's own volume (the open reference ignored).
+    OpenFillsReadTheBar,
+    /// Every market-on-close forced, the user's own too (the delisting read from the market-on-close argument).
+    DelistingFromMarketOnClose,
+    /// A forced fill with no usable volume gives a NaN impact.
+    NanImpactWithoutVolume,
+    /// Impact rounded to the nearest tick instead of up.
+    ImpactNearestTick,
+    /// An entry sized with the impact it expects included.
+    SizingWithImpact,
 }
 
 #[cfg(test)]

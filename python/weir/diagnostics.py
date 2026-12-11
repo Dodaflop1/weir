@@ -142,7 +142,10 @@ future returns only when *evaluating* the signal, outside the signal itself.""",
 `x.mean()`, `x.std()`, `x.max()` etc. summarise the entire history, including
 the future. Normalising by a full-sample mean is one of the most common hidden
 lookahead bugs in pandas research code. Use a causal statistic instead:
-`rolling_mean(x, n)` (last n ticks) or `expanding_mean(x)` (everything so far).""",
+`rolling_mean(x, n)` (last n ticks) or `expanding_mean(x)` (everything so far).
+`x.median()`, `x.rank()` and `x.quantile(q)` have causal versions too:
+`rolling_median(x, n)`, `rolling_rank(x, n)` (`pct=True` for a percentile rank)
+and `rolling_quantile(x, n, q)`.""",
     "W0103": """Lookahead bias: back-filling missing data.
 
 Back-fill copies the *next* valid value backwards in time. Use `ffill(x)`
@@ -303,8 +306,15 @@ so the operator would read the wrong bar. Use the completed accessor,
 Windows and lags must be constants known at compile time: a whole number of
 ticks, or for a time window a duration such as "5min", "30s", "250ms" or
 `minutes(5)` (at least one microsecond). A count window's live state then has a
-fixed size; a time window's holds the ticks inside it. `rolling_count` takes a
-whole number of ticks only.""",
+fixed size; a time window's holds the ticks inside it. `rolling_count`,
+`rolling_meandev` and `rolling_weighted` take a whole number of ticks only.
+
+Also raised for the other constant arguments of the rolling operators (design
+0019): a `q` of `rolling_quantile` outside 0 to 1 or given as a series, an
+unknown `interpolation=` or rank `method=` (`"first"` and `"dense"` aren't
+supported), an `ascending=` or `pct=` that isn't True or False, a covariance,
+correlation or regression window of fewer than 2 ticks, and weights of
+`rolling_weighted` that aren't a non-empty list of finite numbers.""",
     "W0302": """Boolean used as a number, or number used as a condition.
 
 Comparisons produce boolean series. Use `where(cond, a, b)` to choose between
@@ -353,7 +363,21 @@ which needs a fill rule for the bracket and the limit in one bar (design 0016,
 `when_in_position="reverse"` works with `exit_on_close=` and with sleeves (a
 delisting is a market-on-close exit): a bar can then reverse at the open and
 close the new position at the close, and the second exit is reported in
-`exit2_price`, `exit2_reason` and `exit2_pnl` (design 0016).""",
+`exit2_price`, `exit2_reason` and `exit2_pnl` (design 0016).
+
+`capacity=Capacity(...)` (design 0021) caps each bar's fills by its traded
+volume, so the strategy needs an input named `volume` of type `Volume`, in the
+instrument's units (shares, coins or contracts); convert a notional (quote)
+volume in the data first (`quote_volume / close`). `Orders(open_volume=...)`,
+the volume that caps fills at the next open, is a `Volume` series and needs
+`capacity=`.
+
+Design 0022's `Orders` fields need their settings on the strategy:
+`initial_margin=` and `maintenance_margin=` (`Ratio` series) need
+`margin=Margin(...)`; `borrow=` (percent a year, NaN = not borrowable) needs
+`borrow_pct=`, the rate a short already open accrues at where the series is
+NaN; `funding=` (a `Price`: the funding per unit held on the bar) needs
+`bar=`, the bar length that assigns settlements to bars.""",
 }
 
 
@@ -367,7 +391,13 @@ doesn't compute them yet: a Rust process computing them on its own could
 silently disagree, e.g. with an older tz database (design 0006, D3).
 
 Compute the field before the signal and pass it in as an ordinary input
-(`is_open: Bool`, `hour_of_day: Ratio`), or run the signal from Python."""
+(`is_open: Bool`, `hour_of_day: Ratio`), or run the signal from Python.
+
+A strategy with `Capacity(open_from="fill_bar")` (design 0021, D1) can't be
+saved either: it caps fills at the open by the fill bar's own volume, which
+trades after the open. That lookahead is for backtests that measure it;
+`live()` refuses it, and a saved file would run live from Rust or C, where
+nothing could. Save the strategy with the default `open_from="decision"`."""
 
 EXPLANATIONS["W0503"] = """No longer raised: signals with a timeframe save like any other.
 
@@ -378,6 +408,16 @@ writes the calendar over its whole stated range, compressed into runs of
 evenly spaced buckets, the Rust engine runs the program, and `engine="auto"`
 picks Rust for it. A row outside the calendar's range is an error in both
 engines (a `ValueError` in a backtest, a rejected update live)."""
+
+EXPLANATIONS["W0504"] = """No longer raised: signals with an operator of design 0019 save like any other.
+
+`rolling_median`, `rolling_quantile`, `rolling_rank`, `rolling_cov`,
+`rolling_corr`, `rolling_regression`, `rolling_meandev` and `rolling_weighted`
+came first to the Python engine only (phase 1 of design 0019), and `save()`
+refused a signal that used them. Phase 2 added their Rust kernels and their IR
+(IR 14): such a signal now saves as IR 14, `Program::load` runs it in Rust,
+`engine="auto"` picks Rust for it, and live snapshots taken in phase 1 restore
+in both engines."""
 
 EXPLANATIONS["W0502"] = """No longer raised: cross-sectional (panel) signals save like any other.
 
@@ -500,6 +540,92 @@ bar. `return_pct` is still the true final equity. A real broker would have
 liquidated the position earlier, at a loss Weir doesn't model. Size entries
 from equity, or add a stop, if the account should not be able to go below
 zero."""
+
+
+EXPLANATIONS["W0912"] = """Runtime warning: an order was due on a bar with no usable volume.
+
+With `capacity=` (design 0021), each bar's fills are capped by a reference
+volume: a volume known at the decision close for fills at the open
+(`Orders(open_volume=)`, by default the decision bar's `volume`), the bar's own
+`volume` for fills inside it or at its close. A reference that is NaN, zero or
+negative gives a budget of 0, even with `max_participation=None`: no traded
+volume means no fill (D3). An entry due there is cancelled; an exit's whole
+position carries to the next open (reason `rest`). `res.capacity["starved"]`
+counts the bars; the warning comes once per backtest. Check the `volume`
+column (pre-market bars often have 0), or pass `+inf` on bars that should fill
+without a cap."""
+
+
+EXPLANATIONS["W0913"] = """Runtime warning: a forced fill went past the participation cap.
+
+With `capacity=` (design 0021, D7), a sleeve's delisting close is never capped
+and never carried: the instrument has no more bars. It fills in full at the
+close and pays impact at its real participation, which can exceed 1 (with no
+usable volume, at a participation of 1: `impact = k * price`).
+`res.capacity["over_cap"]` counts these fills; the warning comes once per
+backtest. A user's own `exit_on_close=` is not forced: it is capped like any
+exit."""
+
+
+EXPLANATIONS["W0914"] = """Runtime warning: entries were cut by initial margin.
+
+With `margin=Margin(initial=..., ...)` (design 0022, D3), an entry needs
+`equity - commission >= initial * |q| * price` at the price before impact,
+with `equity` the account just before it (after a reversal's close). A larger
+entry is cut to the largest quantity that fits; an entry on an equity at or
+below 0 places nothing. A cut that only makes room for the entry's own
+commission (the request fit before it) is not counted, so
+`percent_of_equity(100)` at `initial=1` is silent. `res.margin["capped"]`
+counts the cut entries, `margin_capped` marks their bars, and the warning
+comes once per backtest with the count and the first bar."""
+
+
+EXPLANATIONS["W0916"] = """Runtime warning: margin series values were out of range.
+
+`Orders(initial_margin=..., maintenance_margin=...)` (design 0022, §3.1) must
+keep `initial >= 1e-6`, `0 <= maintenance <= initial` and `maintenance < 1`
+on every bar. A value out of range is treated as missing on that bar: the
+side's `Margin` constant applies (rather than raising on the tick path), and
+the bar is counted apart from fixed-point overflows: `res.margin["clamped"]`,
+`margin_clamped` per bar, `live().clamped`. A NaN is not counted: it falls back
+to the constants silently. An explicit `initial_short` or
+`maintenance_short` wins over the series for shorts."""
+
+
+EXPLANATIONS["W0951"] = """Runtime warning: `bar=` doesn't match the data's bar spacing.
+
+Funding settlements are assigned to bars by the declared bar length (design
+0022, D10, with design 0023's rule): a settlement at `known_at` is charged on
+the first bar whose `t + bar >= known_at`. A `bar=` that differs from the
+data's most common spacing puts settlements on the wrong bars. Give the
+strategy the length of its bars (`bar="1h"`, `bar="1D"`)."""
+
+
+EXPLANATIONS["W0950"] = """Runtime warning: fills at the open capped by the fill bar's own volume.
+
+`Capacity(open_from="fill_bar")` caps a fill at the open by the volume of the
+bar it fills on, which trades after the open. On a gapper that volume
+correlates with the bar's move, so this is a lookahead inside the bar (design
+0021, D1). It exists to measure how much that lookahead flatters a strategy
+against the default, `open_from="decision"`, which reads a volume known at the
+decision close. Every backtest with it warns, and `live()` refuses it."""
+
+
+EXPLANATIONS["W0920"] = """Compile-time warning: a `weir.ta` definition found wrong.
+
+Every indicator in `weir.ta` follows a named convention (TradingView's by
+default), and its definition is frozen: its compiled program and outputs are
+golden files that CI checks (design 0019, D10). A definition is never edited,
+so a program's output can't change when Weir is upgraded, even through a
+library function.
+
+When a definition is found wrong, it keeps its name and its output, and the
+corrected definition gets a new convention name (for example
+`"tradingview-2"`). Every call that still uses the old one, by default or by
+name, warns W0920 when the signal compiles, naming what differs and the
+corrected convention. The default never moves: to switch, write the new name,
+`ta.rsi(close, 14, convention="tradingview-2")`, and expect the outputs to
+change where the definitions differ. The changelog records each fix."""
 
 
 class WeirWarning(UserWarning):

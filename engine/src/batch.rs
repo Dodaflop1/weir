@@ -129,8 +129,8 @@ pub(crate) fn eval_node<'a>(op: &mut Op, col: &dyn Fn(usize) -> &'a [f64], mine:
         Op::Gated(g) => eval_gated(g, col, mine, len, overflow, start),
         Op::Broker(b) => {
             // stateful across bars: stepped row by row through the same `step` live uses
-            let args: Vec<&[f64]> = b.args.iter().map(|&c| col(c)).collect();
-            let mut row = [0.0f64; broker::N_ARGS];
+            let args: Vec<&[f64]> = b.args().iter().map(|&c| col(c)).collect();
+            let mut row = [NAN; broker::N_ARGS_CAPACITY];
             for r in 0..len {
                 for (x, c) in row.iter_mut().zip(&args) {
                     *x = c[r];
@@ -205,6 +205,7 @@ pub(crate) fn eval_node<'a>(op: &mut Op, col: &dyn Fn(usize) -> &'a [f64], mine:
                     }
                 }
                 Op::Tw(k, a, ts) => k.run(col(*a), col(*ts), v),
+                Op::Co(k, y, x, ts) => k.run(col(*y), col(*x), ts.map_or(&[][..], col), v),
                 Op::Tf(k, x, ts) => {
                     for ((o, &x), &t) in v.iter_mut().zip(col(*x)).zip(col(*ts)) {
                         *o = k.step(x, t);
