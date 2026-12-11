@@ -327,3 +327,45 @@ The owner accepted every recommended answer. The design is approved as written.
 4. **Q4, D7, the risk-free rate: accepted as recommended.** The default is 0, as in today's Sharpe, and `rf=` affects alpha only.
 5. **Q5, D9, the page: accepted as recommended.** Static HTML with inline SVG, no JavaScript and no network, the same bytes on every run. Not a Matplotlib figure.
 6. **Q6, D15, validation: accepted as recommended.** crypto-intraday, crypto-momentum and crypto-universe move to `benchmark=` with their printed numbers unchanged, and each gets a report. bull-flag is left alone.
+
+## 14. Phase 1 as built
+
+Built in LUC-125: `python/weir/relative.py` (`Returns`, the alignment, the statistics and the calendar tables), `stats(benchmark=, rf=)`, `by_year` and `by_month` on `Result`, `PanelResult` and `PortfolioResult`, W0940 and W0941 in `diagnostics.py`, `weir.Returns`, `tests/test_relative.py`, and a README section. `research.py` is unchanged. No IR, engine, Rust or FFI change. Every §6.1 literal is reproduced to 1e-12 relative (most to the last bit or two).
+
+The three result classes inherit one small class, `relative.Tables`, which holds `by_year` and `by_month`. It is also how D1 recognises a result given as a benchmark. Each class's `stats()` gained two arguments and one line: it passes `research.stats`'s dict through `relative.extend`, which returns it untouched without a benchmark.
+
+What the design left open, and what was decided:
+
+1. **Time zones.** The benchmark is converted to the strategy's time zone, not to UTC. The as-of join compares instants, so the zone doesn't change it, but resampling does, and `stats()` resamples in the strategy's own zone. Converting to the strategy's zone keeps P on `stats()`'s grid. A UTC strategy against a New York benchmark gives the same result as both in UTC (tested).
+2. **Where P ends.** P stops at the strategy's last period: a benchmark print after it would compare the benchmark with a strategy that no longer moves. A ruin is counted at the first benchmark print at or after the ruin bar, which can fall in the period after the ruin's (a strategy ruined at 20:00 against a 16:00 close shows its −100% in the next day's print; tested). If the benchmark has no print at or after the ruin, the ruin is not in the relative statistics, and no warning beyond W0910 says so.
+3. **W0940's leading stretch** is the strategy's periods before the one P starts from (the strategy's value at P's first print), so a benchmark printed a second after each bar drops nothing at the start.
+4. **`freq=None` with timestamps.** Each bar is a period, as in `stats()`. P is then the benchmark's prints up to the strategy's last bar, and W0941's count is the difference between the strategy's bars and the common periods in the overlap, which is exact only when the benchmark prints at most once per bar.
+5. **The benchmark's index** must be increasing with no repeated label (a `ValueError` otherwise). NaN prints are dropped: a NaN is no print.
+6. **`Returns`.** Leading NaNs (`pct_change`'s first row) are the start, at 1. A NaN after the first return, or a return at or below −1, is refused. The first return of a series with no leading NaN has no earlier print to start from, so it is not compared.
+7. **"Bit for bit" for a scaled benchmark (§6.2)** holds for a power of two only: float division is not scale-invariant. Any other positive constant, and `Returns` of the benchmark's own `pct_change`, agree to 1e-12 (tested).
+8. **`rf=`** without `benchmark=` raises (it changes nothing else). A series of rates is taken as of the benchmark print that closes each period. Alpha falls by (1 − β) · rf when rf rises: with rf = 0, alpha credits the strategy with (1 − β) · rf for holding cash (D7).
+9. **`by_year` and `by_month` take no `rf=`**, unlike §4's sketch: none of D8's columns depends on it.
+10. **Trades in the ruin's year or month** count only those closed at or before the ruin bar, as the report's trades section will (§3.4). Rows after the ruin don't exist.
+11. **`partial` without `freq`.** With `freq`, a row is partial when the sample's first period comes after the unit's first period of that frequency, or its last before the unit's last. With `freq=None`, the first row is partial when the first bar comes after the unit's first instant, and the last row is always partial, since Weir can't tell the bar spacing.
+12. **The tables need timestamps:** `by_year()` on equity without a `DatetimeIndex` raises a `TypeError`.
+13. **Too few periods.** No common period raises. One common period (no return) gives NaN for every relative statistic. Two give finite point estimates where they are defined, and NaN intervals.
+14. **W0910 from the tables.** `by_year` and `by_month` read `ruined` from `stats()`, so a ruined account warns W0910 from them too, once per call.
+15. **A ruined account's `compared_pct`.** When the ruin's −100% is counted at a benchmark print in the next calendar unit (point 2), that unit has no row, so the ruin's row shows the compared return up to its last print before the ruin.
+
+### 14.1 Planted bugs (§6.4)
+
+Each was applied as a throwaway patch, and the named test failed:
+
+| Planted bug | Failing test |
+|---|---|
+| `ddof=0` in the tracking error | `HandCase.test_every_statistic` |
+| capture by arithmetic means | `HandCase.test_every_statistic` (up capture 120) |
+| the benchmark forward-filled on the strategy's grid | `Alignment.test_weekends_merge_into_monday` |
+| `bfill` in the as-of join | `Alignment.test_as_of_never_after` |
+| `ruined` ignored | `Ruin.test_counts_up_to_the_ruin` |
+| alpha not annualised, or annualised by √periods | `HandCase.test_every_statistic` |
+| Lo's interval with n + 1 | `HandCase.test_every_statistic` |
+| the first year measured from its first value, not `capital` | `YearTable.test_by_hand` |
+| `excess_pct` from the strategy's own-grid return | `Alignment.test_the_year_table_compares_on_common_periods` |
+
+The last item of §6.4 (trades after a ruin in the report's trades section) belongs to phase 2.

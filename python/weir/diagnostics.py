@@ -618,6 +618,33 @@ from equity, or add a stop, if the account should not be able to go below
 zero."""
 
 
+EXPLANATIONS["W0940"] = """Runtime warning: the benchmark doesn't cover the whole strategy.
+
+`stats(benchmark=)`, `by_year(benchmark=)` and `by_month(benchmark=)` compare
+the strategy with the benchmark only over the periods both have (design 0025,
+D3). The benchmark starts after the strategy's first period, or ends before
+its last, so the stretch the warning names is left out of the relative
+statistics (beta, alpha, the information ratio, capture and the benchmark's
+own numbers). `stats()`'s own keys, such as the Sharpe ratio and the
+drawdown, still cover the whole strategy. Give a benchmark that spans the
+strategy, or backtest over the benchmark's range, if the two should
+match."""
+
+
+EXPLANATIONS["W0941"] = """Runtime warning: the benchmark has no print in some periods.
+
+Inside the stretch both cover, some of `stats()`'s periods have no benchmark
+value: usually another calendar, such as a weekday index against a strategy
+that trades every day (design 0025, D3). Each such period is merged into the
+next one with a print: the strategy is sampled at the benchmark's own prints,
+so a weekend's move is in Monday's return on both sides. Nothing is
+forward-filled, which would give the benchmark a zero return every weekend
+and bias beta down. The relative statistics use the periods the warning
+counts; `stats()`'s own keys keep all of the strategy's periods. Choose
+`freq=` (for example `"B"`) to match the benchmark's calendar if the merged
+periods should not exist."""
+
+
 EXPLANATIONS["W0912"] = """Runtime warning: an order was due on a bar with no usable volume.
 
 With `capacity=` (design 0021), each bar's fills are capped by a reference

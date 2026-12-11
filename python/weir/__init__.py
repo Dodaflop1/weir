@@ -35,6 +35,7 @@ from .orders import (Capacity, Costs, Margin, Orders, PanelResult, Result, Strat
                      notional, percent_of_equity, risk, strategy, units)
 from . import margin
 from .portfolio import Portfolio, PortfolioResult, Weights, portfolio
+from .relative import Returns
 from .ticks import round_to_tick
 from .calendars import Calendar
 from .events import Events
@@ -72,5 +73,5 @@ __all__ = [
     "strategy", "Strategy", "Orders", "Costs", "Capacity", "Margin", "Result", "PanelResult", "from_entry", "limit",
     "units", "contracts", "notional", "percent_of_equity", "risk",
     "portfolio", "Portfolio", "Weights", "PortfolioResult",
-    "sweep", "SweepResult",
+    "sweep", "SweepResult", "Returns",
 ]
