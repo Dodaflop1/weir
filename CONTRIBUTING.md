@@ -61,7 +61,7 @@ python -m venv /tmp/w && /tmp/w/bin/pip install dist/*.whl pandas
 The docs site (design 0035) is built with Sphinx from `docs/`, by the `docs` workflow on every pull request; the built site is an artifact of the run. To build it yourself:
 
 ```bash
-python -m pip install -r docs/requirements.txt
+python -m pip install -r docs/requirements.txt -c docs/constraints.txt
 python -m sphinx -W --keep-going -b html docs docs/_build/html   # then open docs/_build/html/index.html
 ```
 
@@ -69,6 +69,7 @@ python -m sphinx -W --keep-going -b html docs docs/_build/html   # then open doc
 - **Case studies and this file are included whole** (`{include}`), from where they are.
 - **Links are written for GitHub**, relative to the file they're in. The build rewrites them (`docs/_ext/repo_links.py`): to the page that shows the file, to a page under `docs/`, or to the file on GitHub at the commit built. A link to a file that doesn't exist fails the build.
 - **Design docs in `docs/design/` are built in place** under Internals; a new one appears there by itself.
+- **Versions are pinned twice:** `docs/requirements.txt` names the three packages the site needs; `docs/constraints.txt` pins everything they install. To move a pin, change `requirements.txt`, install it in a fresh Python 3.13 venv, and replace the list in `constraints.txt` with that venv's `pip freeze`.
 
 ## Releasing
 
