@@ -6,7 +6,9 @@ import ast
 import importlib.metadata
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import unittest
 
 HERE = os.path.dirname(__file__)
@@ -77,6 +79,59 @@ class Dependencies(unittest.TestCase):
                     self.assertIn(mod, extras.get(OPTIONAL[mod], set()), f"extra [{OPTIONAL[mod]}]")
                 else:
                     self.assertIn(mod, deps)
+
+
+# Two backtests and `weir.engine()`, every warning recorded: the fallback must warn exactly once.
+FALLBACK = """
+import warnings, numpy as np, weir
+from weir import Price, ema, signal
+warnings.simplefilter("always")
+with warnings.catch_warnings(record=True) as seen:
+    @signal
+    def s(close: Price):
+        return ema(close, 3)
+    s.backtest(close=np.arange(10.0))
+    s.backtest(close=np.arange(10.0))
+    print(weir.engine())
+for w in seen:
+    print(w.category.__name__, "|", w.message)
+"""
+
+
+class EngineFallback(unittest.TestCase):
+    """LUC-115: when the Rust engine can't be loaded, Weir runs on the Python
+    engine; it used to do so silently. It now warns once, saying why."""
+
+    def run_fallback(self, **env):
+        pkg = os.path.dirname(os.path.dirname(os.path.abspath(weir.__file__)))
+        full = {k: v for k, v in os.environ.items() if k not in ("WEIR_ENGINE", "WEIR_ENGINE_LIB")}
+        full.update(env, PYTHONPATH=pkg)
+        out = subprocess.run([sys.executable, "-c", FALLBACK], env=full, capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lines = out.stdout.strip().splitlines()
+        return lines[0], [w for w in lines[1:] if "Rust engine" in w]
+
+    def test_a_missing_library_warns_once(self):
+        engine, warned = self.run_fallback(WEIR_ENGINE_LIB=os.path.join(tempfile.gettempdir(), "no-such-weir-lib.so"))
+        self.assertEqual(engine, "python")
+        self.assertEqual(len(warned), 1, warned)
+        self.assertTrue(warned[0].startswith("WeirWarning |"), warned[0])
+        self.assertIn("no-such-weir-lib.so", warned[0])
+        self.assertIn("WEIR_ENGINE=python", warned[0])
+
+    def test_a_library_that_fails_to_load_warns_once_with_the_reason(self):
+        with tempfile.TemporaryDirectory() as d:
+            bad = os.path.join(d, "libweir_engine.so")
+            with open(bad, "w") as f:
+                f.write("not a shared library")
+            engine, warned = self.run_fallback(WEIR_ENGINE_LIB=bad)
+        self.assertEqual(engine, "python")
+        self.assertEqual(len(warned), 1, warned)
+        self.assertIn(bad, warned[0])
+
+    def test_asking_for_the_python_engine_does_not_warn(self):
+        engine, warned = self.run_fallback(WEIR_ENGINE="python")
+        self.assertEqual((engine, warned), ("python", []))
 
 
 if __name__ == "__main__":

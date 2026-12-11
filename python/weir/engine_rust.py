@@ -65,6 +65,19 @@ def _tf_error(ir, detail, row):
 _bptr = ctypes.POINTER(ctypes.c_uint8)
 
 
+def _warn_fallback(reason: str) -> None:
+    """Once per process, when the Rust engine can't be loaded: every run then
+    falls back to the much slower Python engine, which must not happen
+    silently (LUC-115). ``WEIR_ENGINE=python`` asks for that engine and doesn't
+    warn."""
+    import warnings
+    from .diagnostics import WeirWarning
+    warnings.warn(f"the Rust engine could not be loaded, so Weir runs on the Python reference engine (same "
+                  f"results, much slower): {reason}. Reinstall weir-signals, or in a checkout run "
+                  "`python scripts/build_engine.py`; set WEIR_ENGINE=python to use the Python engine without "
+                  "this warning", WeirWarning, stacklevel=3)
+
+
 def _load():
     global _lib, _load_error
     if _lib is not None or _load_error is not None:
@@ -72,11 +85,23 @@ def _load():
     if os.environ.get("WEIR_ENGINE") == "python":
         _load_error = "disabled by WEIR_ENGINE=python"
         return None
+    if not os.path.exists(_LIB_PATH):
+        _load_error = f"no engine library at {_LIB_PATH}"
+        _warn_fallback(_load_error)
+        return None
     try:
         lib = ctypes.CDLL(_LIB_PATH)
-    except OSError as e:
-        _load_error = str(e)
+        _declare(lib)
+    except (OSError, AttributeError) as e:  # AttributeError: a library older than this package (a missing symbol)
+        _load_error = f"{_LIB_PATH}: {e}"
+        _warn_fallback(_load_error)
         return None
+    _lib = lib
+    return lib
+
+
+def _declare(lib) -> None:
+    """Declare the C ABI's signatures on ``lib``."""
     lib.weir_compile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t]
     lib.weir_compile.restype = ctypes.c_void_p
     lib.weir_compile_with_time_inputs.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t,
@@ -155,8 +180,6 @@ def _load():
         snap.restype = ctypes.c_int
         restore.argtypes = [ctypes.c_void_p, _bptr, ctypes.c_size_t, ctypes.POINTER(_SnapshotError)]
         restore.restype = ctypes.c_void_p
-    _lib = lib
-    return lib
 
 
 def _tf():

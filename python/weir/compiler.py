@@ -573,7 +573,8 @@ def _engine(engine: str | None, ir: IR | None = None):
         if engine_rust.available():
             return engine_rust
         if engine == "rust":
-            raise RuntimeError("the Rust engine is not built; run `python scripts/build_engine.py`")
+            raise RuntimeError(f"the Rust engine is not available ({engine_rust._load_error}); "
+                               "run `python scripts/build_engine.py`")
     return None  # -> python
 
 
