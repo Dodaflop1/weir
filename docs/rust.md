@@ -97,7 +97,9 @@ A program with a higher timeframe (IR 12, [design 0018](design/0018-timeframes.m
 
 Once a stream exists, `Stream::update`, `Stream::update_into` and `PanelStream::update` **never allocate and never panic**, for any input values (NaN, ±inf, ±0, subnormals, `f64::MAX`, any bit pattern) on any program that loaded ([0006](design/0006-rust-api.md), D6). That includes rejected calls: a `TickError` holds numbers only, and its message is built when you format it (`Display`), not on the tick path.
 
-The one exception is **time windows** (`rolling_mean(x, "5min", t=t)` and the other duration-based `rolling_*`): such a window keeps the points inside it, so it allocates on a tick where it holds more points than it ever has before. Move that to start-up:
+**Long count windows** (more than 4,096 ticks, such as `rolling_mean(x, 100_000)`) are the first exception. A program file can declare a window of up to 1e9 ticks, so loading one doesn't reserve the window up front: its ring starts with 4,096 slots and doubles, while it warms up, until it holds exactly `n` slots. That happens during the window's first `n` steps. After that it never allocates, and neither does a stream restored from a snapshot of a full window. Windows of 4,096 ticks or fewer are reserved whole at load and never allocate. Warming up on history, as you would to fill the window anyway, moves the growth to start-up.
+
+The other exception is **time windows** (`rolling_mean(x, "5min", t=t)` and the other duration-based `rolling_*`): such a window keeps the points inside it, so it allocates on a tick where it holds more points than it ever has before. Move that to start-up:
 
 ```rust
 let mut stream = program.stream();
@@ -111,7 +113,7 @@ A `PanelStream` also allocates when it **adds a lane** (the new instrument's ker
 
 How it is checked:
 
-- `engine/tests/no_alloc.rs` installs a counting global allocator and runs random programs of every kind (scans, time windows, fixed point, brokers with one exit slot or two, strategies, `cs_*` ops, panel strategies, higher timeframes on `fmod` buckets and calendar tables with gated nodes, on one instrument and on panels) and every golden program for 10,000 ticks of awkward data each: zero allocations, through `update`, `update_into` and `PanelStream::update`, and for rejected calls (wrong input or output counts, a backwards or NaN timestamp, too few lanes), whose state must equal an untouched clone's afterwards. A second test checks the exception: an unreserved time window allocates only when it grows past its largest size.
+- `engine/tests/no_alloc.rs` installs a counting global allocator and runs random programs of every kind (scans, time windows, fixed point, brokers with one exit slot or two, strategies, `cs_*` ops, panel strategies, higher timeframes on `fmod` buckets and calendar tables with gated nodes, on one instrument and on panels) and every golden program for 10,000 ticks of awkward data each: zero allocations, through `update`, `update_into` and `PanelStream::update`, and for rejected calls (wrong input or output counts, a backwards or NaN timestamp, too few lanes), whose state must equal an untouched clone's afterwards. A second test checks the time-window exception: an unreserved time window allocates only when it grows past its largest size. A third checks long count windows: every count-window kernel with a window of 10,000 allocates during its first 10,000 steps only, and never after them, in a clone, or in a stream restored from a snapshot taken mid-warm-up or after it.
 - The tick-path modules deny `unwrap`, `expect`, `panic!` and `unreachable!` in clippy; indexing is in range by the parser's checks. Integer arithmetic on tick counts is done in `i128`, so no input bits can overflow it.
 - The `cargo fuzz` targets below search for panics, and check backtest == live, on any bytes.
 

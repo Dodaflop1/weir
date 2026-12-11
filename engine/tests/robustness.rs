@@ -9,7 +9,7 @@ mod common;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use common::{golden_files, random_program, random_rows, Rng, KINDS};
+use common::{golden_files, long_windows, random_program, random_rows, Rng, KINDS};
 use weir_signals::{LoadError, Program};
 
 /// Load `bytes`; if that succeeds, run the program a little through both
@@ -207,4 +207,16 @@ fn huge_counts_are_parse_errors() {
     // the bound itself still loads
     let ok = "weir-ir 5\ninputs 65536\nnodes 1\nconst 0 1 1.0\noutput 0\n";
     assert_eq!(Program::from_ir(ok).unwrap().inputs().len(), 65536);
+}
+
+/// A window is a count a file chooses, up to 999,999,999 ticks, and every
+/// count-window kernel used to reserve it whole at load: 8 to 16 GB each, an
+/// abort on a smaller machine or under the fuzzers' 2 GB limit (LUC-107). Now
+/// such a file loads and runs through every schedule, its windows growing only
+/// as they fill (`no_alloc.rs` counts the bytes). One past the cap is refused.
+#[test]
+fn the_largest_windows_load_and_run() {
+    let mut rng = Rng(5);
+    exercise(long_windows(999_999_999).as_bytes(), "999,999,999-tick windows", &mut rng).unwrap();
+    assert!(matches!(Program::from_ir(&long_windows(1_000_000_000)), Err(LoadError::Parse { .. })));
 }

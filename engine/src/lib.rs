@@ -92,11 +92,15 @@
 //! **The tick path** ([`Stream::update`], [`Stream::update_into`],
 //! [`PanelStream::update`]) never allocates and never panics, for any input
 //! values (NaN, ±inf, any bits), on any program that loaded (design 0006,
-//! D6). One exception: a time window (`rolling_*(x, "5min", t=t)`) allocates
-//! when it holds more points than it ever has before; reserve them at
-//! start-up with [`Stream::reserve_time_windows`] or by warming up on
-//! representative history. A [`PanelStream`] also allocates when it adds a
-//! lane. Rejected calls ([`TickError`]) don't allocate either: the error
+//! D6). Two exceptions. A count window longer than 4,096 ticks
+//! (`rolling_mean(x, 100_000)`) is not reserved whole when the program loads,
+//! so a file can declare one without taking its memory up front: it grows
+//! while it warms up, during its first `n` steps, and never allocates after
+//! that (nor once restored from a snapshot of a full window). A time window
+//! (`rolling_*(x, "5min", t=t)`) allocates when it holds more points than it
+//! ever has before; reserve them at start-up with
+//! [`Stream::reserve_time_windows`] or by warming up on representative
+//! history. A [`PanelStream`] also allocates when it adds a lane. Rejected calls ([`TickError`]) don't allocate either: the error
 //! holds numbers only, and its message is built by `Display`.
 //!
 //! The [crate README](https://github.com/Dodaflop1/weir/blob/main/engine/README.md)
