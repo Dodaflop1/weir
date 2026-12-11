@@ -65,7 +65,39 @@ def _tf_error(ir, detail, row):
 _bptr = ctypes.POINTER(ctypes.c_uint8)
 
 
+_warned = False  # the fallback warning was given (in this process, or in a sweep's parent)
+
+
+def _user_stacklevel() -> int:
+    """The `stacklevel` of the innermost frame outside the weir package, as seen from `warnings.warn`'s caller."""
+    pkg = os.path.dirname(os.path.abspath(__file__)) + os.sep
+    f, level = sys._getframe(2), 2
+    while f is not None and os.path.abspath(f.f_code.co_filename).startswith(pkg):
+        f, level = f.f_back, level + 1
+    return level
+
+
+def _warn_fallback() -> None:
+    """Once per process, when the Rust engine can't be loaded and Weir falls
+    back to the much slower Python engine, which must not happen silently
+    (LUC-115). It is an `EngineWarning`, not a `WeirWarning`, so that
+    ignoring `WeirWarning` (a common way to quiet a backtest's data
+    warnings) doesn't hide it, and it points at the user's call.
+    ``WEIR_ENGINE=python`` asks for that engine and doesn't warn."""
+    global _warned
+    if _warned:
+        return
+    _warned = True
+    import warnings
+    from .diagnostics import EngineWarning
+    warnings.warn(f"the Rust engine could not be loaded, so Weir runs on the Python reference engine (same "
+                  f"results, much slower): {_load_error.rstrip('. ')}. Reinstall weir-signals, or in a checkout run "
+                  "`python scripts/build_engine.py`; set WEIR_ENGINE=python to use the Python engine without "
+                  "this warning", EngineWarning, stacklevel=_user_stacklevel())
+
+
 def _load():
+    """The engine library, or None (the reason in `_load_error`). Never warns: `available()` does."""
     global _lib, _load_error
     if _lib is not None or _load_error is not None:
         return _lib
@@ -73,10 +105,21 @@ def _load():
         _load_error = "disabled by WEIR_ENGINE=python"
         return None
     try:
+        # a bare name (no separator) is found by the loader's own search (LD_LIBRARY_PATH, PATH)
+        if os.sep in _LIB_PATH or (os.altsep and os.altsep in _LIB_PATH):
+            if not os.path.exists(_LIB_PATH):
+                raise OSError("no such file")
         lib = ctypes.CDLL(_LIB_PATH)
-    except OSError as e:
-        _load_error = str(e)
+        _declare(lib)
+    except (OSError, AttributeError) as e:  # AttributeError: a library older than this package (a missing symbol)
+        _load_error = str(e) if _LIB_PATH in str(e) else f"{_LIB_PATH}: {e}"  # the OS message may name it already
         return None
+    _lib = lib
+    return lib
+
+
+def _declare(lib) -> None:
+    """Declare the C ABI's signatures on ``lib``."""
     lib.weir_compile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t]
     lib.weir_compile.restype = ctypes.c_void_p
     lib.weir_compile_with_time_inputs.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t,
@@ -155,8 +198,6 @@ def _load():
         snap.restype = ctypes.c_int
         restore.argtypes = [ctypes.c_void_p, _bptr, ctypes.c_size_t, ctypes.POINTER(_SnapshotError)]
         restore.restype = ctypes.c_void_p
-    _lib = lib
-    return lib
 
 
 def _tf():
@@ -165,7 +206,11 @@ def _tf():
 
 
 def available() -> bool:
-    return _load() is not None
+    """Whether the engine loaded; if not, warns once (unless asked for the Python engine)."""
+    ok = _load() is not None
+    if not ok and os.environ.get("WEIR_ENGINE") != "python":
+        _warn_fallback()
+    return ok
 
 
 def _col_ptrs(columns):

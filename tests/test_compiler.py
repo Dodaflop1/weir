@@ -222,6 +222,92 @@ class Errors(unittest.TestCase):
         self.assertEqual(codes(misuse), ["W0404"])
 
 
+class PandasSettings(unittest.TestCase):
+    """LUC-115: `rolling(min_periods=)`, `ewm(adjust=)` and other pandas
+    settings used to be accepted and ignored. A setting Weir doesn't compute is
+    now an error; one that restates what Weir computes still compiles, to the
+    same program as without it."""
+
+    def test_min_periods_other_than_the_window_is_refused(self):
+        def short_warmup(close: Price):
+            return close.rolling(20, min_periods=1).mean()
+
+        def time_window(t: weir.Time, close: Price):
+            return close.rolling("5min", min_periods=3).mean()
+
+        def median(close: Price):
+            return close.rolling(10, min_periods=5).median()
+
+        for fn in (short_warmup, time_window, median):
+            with self.subTest(fn.__name__):
+                self.assertEqual(codes(fn), ["W0301"])
+
+    def test_min_periods_restating_the_rule_compiles_the_same(self):
+        @signal
+        def plain(t: weir.Time, close: Price) -> {"a": Price, "b": Price}:
+            return {"a": close.rolling(20).mean(), "b": close.rolling("5min").max()}
+
+        @signal
+        def restated(t: weir.Time, close: Price) -> {"a": Price, "b": Price}:
+            return {"a": close.rolling(20, min_periods=20).mean(), "b": close.rolling("5min", min_periods=1).max()}
+
+        self.assertEqual(plain.ir, restated.ir)
+
+        @signal
+        def numpy_restated(t: weir.Time, close: Price) -> {"a": Price, "b": Price}:
+            return {"a": close.rolling(20, min_periods=np.int64(20)).mean(),
+                    "b": close.rolling("5min", min_periods=np.float64(1.0)).max()}
+
+        self.assertEqual(plain.ir, numpy_restated.ir)
+
+        def bool_min_periods(t: weir.Time, close: Price):
+            return close.rolling("5min", min_periods=True).max()
+
+        self.assertEqual(codes(bool_min_periods), ["W0301"])
+
+    def test_adjust_other_than_what_weir_computes_is_refused(self):
+        def span_adjusted(close: Price):
+            return close.ewm(span=10, adjust=True).mean()
+
+        def halflife_recursive(t: weir.Time, close: Price):
+            return close.ewm(halflife="30s", times=t, adjust=False).mean()
+
+        def alpha(close: Price):
+            return close.ewm(alpha=0.1).mean()
+
+        def ewm_min_periods(close: Price):
+            return close.ewm(span=10, min_periods=10).mean()
+
+        def ignore_na(close: Price):
+            return close.ewm(span=10, ignore_na=True).mean()
+
+        for fn in (span_adjusted, halflife_recursive, ewm_min_periods, ignore_na):
+            with self.subTest(fn.__name__):
+                self.assertEqual(codes(fn), ["W0301"])
+        self.assertIn("W0301", codes(alpha))
+
+    def test_adjust_restating_what_weir_computes_compiles_the_same(self):
+        @signal
+        def plain(t: weir.Time, close: Price) -> {"a": Price, "b": Price}:
+            return {"a": close.ewm(span=10).mean(), "b": close.ewm(halflife="30s", times=t).mean()}
+
+        @signal
+        def restated(t: weir.Time, close: Price) -> {"a": Price, "b": Price}:
+            return {"a": close.ewm(span=10, adjust=False).mean(),
+                    "b": close.ewm(halflife="30s", times=t, adjust=True).mean()}
+
+        self.assertEqual(plain.ir, restated.ir)
+
+        for mp in (0, 1, np.int64(0), np.float64(1.0)):
+            @signal
+            def warmup(t: weir.Time, close: Price) -> {"a": Price, "b": Price}:
+                return {"a": close.ewm(span=10, min_periods=mp, adjust=np.False_).mean(),
+                        "b": close.ewm(halflife="30s", times=t, min_periods=mp, adjust=np.True_).mean()}
+
+            with self.subTest(min_periods=mp):
+                self.assertEqual(plain.ir, warmup.ir)
+
+
 class IRTests(unittest.TestCase):
     def test_cse_and_const_folding(self):
         @signal

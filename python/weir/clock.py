@@ -35,7 +35,11 @@ def to_us(values, name="t") -> np.ndarray:
 
     if isinstance(values, (pd.DatetimeIndex, pd.Series)) and isinstance(getattr(values, "dtype", None),
                                                                         pd.DatetimeTZDtype):
-        values = values.tz_convert("UTC").tz_localize(None)
+        # a Series' own tz_convert converts its index; its values convert through `.dt` (LUC-130)
+        if isinstance(values, pd.Series):
+            values = values.dt.tz_convert("UTC").dt.tz_localize(None)
+        else:
+            values = values.tz_convert("UTC").tz_localize(None)
     arr = np.asarray(values)
     if arr.dtype.kind == "M":
         if np.isnat(arr).any():
@@ -115,6 +119,11 @@ def calendar_field(field: str, tz: str, us: np.ndarray) -> np.ndarray:
     import pandas as pd
 
     from zoneinfo import ZoneInfo
+
+    if field in ("session_end", "to_session_end"):
+        from .calendars import session_ends, session_table
+        end = session_ends(session_table(tz), us)
+        return end if field == "session_end" else end - np.asarray(us, dtype=np.float64)
 
     # always zoneinfo's rules (older pandas would pick pytz for a string), so every install agrees
     local = pd.to_datetime(np.asarray(us, dtype=np.float64).astype(np.int64), unit="us", utc=True).tz_convert(

@@ -333,7 +333,10 @@ class Calendar:
         if k is None:
             if self._source is not None:
                 import hashlib
-                h = hashlib.sha256(b"".join(np.ascontiguousarray(a).tobytes() for a in self._source)).hexdigest()
+                # explicit little-endian int64, so the digest (part of session_close's identity) can't depend on
+                # the machine's byte order
+                h = hashlib.sha256(b"".join(np.ascontiguousarray(a, dtype="<i8").tobytes()
+                                            for a in self._source)).hexdigest()
                 k = ("exchange", self.name, self.tz, self.start, self.end, h)
             else:
                 k = (self.kind, self.name, self.tz, self.start, self.end, tuple(sorted(self._regular.items())),
@@ -1064,6 +1067,63 @@ def table_for(calendar: Calendar, kind: str, period: float, hours: str = "regula
         _TABLES.append(tab)
         _TABLE_IDS[key] = i
     return _TABLES[i]
+
+
+_SESSION_TABLES: dict = {}   # "<calendar>@<digest>" -> a "1D" table's id, for session_close(..., calendar=)
+
+
+def register_session_table(table: Table) -> str:
+    """The name ``session_close(..., calendar=)``'s hidden fields give ``table``'s
+    calendar: its name and a digest of its key (sessions, holidays, early
+    closes, an exchange's schedule), stable from process to process, so that
+    two calendars are two programs (different text and fingerprint) and the
+    same calendar is one."""
+    import hashlib
+    name = "_".join(str(table.calendar.name).split())
+    key = f"{name}@{hashlib.sha256(repr(table.calendar.key).encode()).hexdigest()[:16]}"
+    _SESSION_TABLES[key] = table.id
+    return key
+
+
+def session_table(key: str) -> Table:
+    return get_table(_SESSION_TABLES[key])
+
+
+def session_ends(table: Table, us) -> np.ndarray:
+    """For ``session_close(..., calendar=)``: the end of the bucket of ``table``
+    that holds each timestamp (inside one of its parts), NaN for a timestamp
+    between sessions. A timestamp outside the table's range raises, as a
+    timeframe does (§3.7)."""
+    us = np.asarray(us, dtype=np.float64)
+    out = np.full(us.shape, np.nan)
+    ok = ~np.isnan(us)
+    if not ok.any():
+        return out
+    lo, hi = float(us[ok].min()), float(us[ok].max())
+    t_lo, t_hi = table.bounds()
+    if lo < t_lo or hi >= t_hi:
+        bad = us[ok][(us[ok] < t_lo) | (us[ok] >= t_hi)][0]
+        raise ValueError(f"timestamp {_iso(bad)} is outside calendar {table.calendar.name!r}, which "
+                         f"`session_close(..., calendar=)` reads: it covers {_iso(t_lo)} to {_iso(t_hi)}. "
+                         + ("Give the calendar a range that covers the data: "
+                            + (f"`Calendar.exchange({table.calendar.name!r}, start=, end=)`"
+                               if table.calendar._source is not None else "`Calendar(..., start=, end=)`")))
+    k0 = table._years_near(lo)
+    k1 = min(table.last_year, (EPOCH + _dt.timedelta(microseconds=int(hi) + 3 * DAY_US)).year)
+    ps, pe, be = [], [], []
+    for k in range(k0, k1 + 1):
+        _, e, _, pstart, pend, pb = table._piece(k)
+        ps.append(np.asarray(pstart, dtype=np.float64))
+        pe.append(np.asarray(pend, dtype=np.float64))
+        be.append(np.asarray(e, dtype=np.float64)[np.asarray(pb, dtype=np.intp)])
+    ps, pe, be = (np.concatenate(a) for a in (ps, pe, be))
+    if not len(pe):
+        return out
+    x = us[ok]
+    j = np.minimum(np.searchsorted(pe, x, side="right"), len(pe) - 1)   # the first part ending after t
+    inside = (pe[j] > x) & (ps[j] <= x)
+    out[ok] = np.where(inside, be[j], np.nan)
+    return out
 
 
 def get_table(i: int) -> Table:

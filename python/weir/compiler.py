@@ -280,10 +280,38 @@ class IR:
             lines = [f"weir-ir {PORTFOLIO_IR_VERSION}", *self.declarations()]
         elif self.account:
             lines = [f"weir-ir {ACCOUNT_IR_VERSION}", *self.declarations()]
+        elif self.derived_identity:
+            # calendar fields (which can't be saved): declare the inputs, so that each field's identity (field,
+            # time zone or calendar, as its input's name) is in the text and the fingerprint. Without it, programs
+            # differing only in which field they read, or its `tz=` or `calendar=`, were one program to snapshots
+            # and sweeps (LUC-115)
+            lines = [f"weir-ir {SAVED_IR_VERSION}", *self.declarations()]
         else:
-            version = IR_VERSION if self.lanes else 5 if self.ticked else 4
-            lines = [f"weir-ir {version}"]
+            return self.legacy_text()
         return "\n".join(lines + self.node_lines()) + "\n"
+
+    @property
+    def derived_identity(self) -> bool:
+        """Whether the text names the calendar fields: whenever there is one. 0.6.0's text named none, so two
+        programs reading different fields (`hour(t)` and `minute(t)`, or one field in two time zones) were one
+        program to snapshots and sweeps (LUC-115)."""
+        return bool(self.derived)
+
+    def legacy_text(self) -> str:
+        """The text 0.6.0's ``to_text()`` gave a program without declaration lines (IR 4 to 6): the same
+        node lines, under the plain header, the calendar fields unnamed."""
+        version = IR_VERSION if self.lanes else 5 if self.ticked else 4
+        return "\n".join([f"weir-ir {version}"] + self.node_lines()) + "\n"
+
+    def legacy_fingerprint(self) -> int | None:
+        """0.6.0's fingerprint of a program that now names its calendar fields, else None (LUC-115). Only
+        to explain a refusal: 0.6.0's text didn't say which fields a program read, so a snapshot with this
+        fingerprint may be of another program (one reading `minute(t)` for this one's `hour(t)`) and is never
+        loaded."""
+        if self.events or not self.derived_identity or self.to_text().split("\n", 1)[0] != f"weir-ir {SAVED_IR_VERSION}":
+            return None
+        from .snapshot import fingerprint
+        return fingerprint(self.legacy_text())
 
     def node_lines(self) -> list:
         """The lines from ``inputs`` to the output line. A program with a
@@ -664,10 +692,12 @@ def _engine(engine: str | None, ir: IR | None = None):
         return None
     if engine in (None, "auto", "rust"):
         from . import engine_rust
-        if engine_rust.available():
+        # engine="rust" without the library raises below; it doesn't warn first
+        if (engine_rust._load() is not None) if engine == "rust" else engine_rust.available():
             return engine_rust
         if engine == "rust":
-            raise RuntimeError("the Rust engine is not built; run `python scripts/build_engine.py`")
+            raise RuntimeError(f"the Rust engine is not available ({engine_rust._load_error}); "
+                               "run `python scripts/build_engine.py`")
     return None  # -> python
 
 
@@ -1372,7 +1402,8 @@ class Signal:
             # `session_open` / `session_close` read two fields (time of day and local date): name them once
             session = fld == "time_of_day" or (fld == "local_date" and loc is not None and any(
                 f == "time_of_day" and l == loc for (f, _, _), l in zip(self.ir.derived, self.ir.derived_locs)))
-            what = "`session_open` / `session_close`" if session else f"`{fld}({self.inputs[src][0]}, {tz!r})`"
+            what = ("`session_open` / `session_close`" if session or fld in ("session_end", "to_session_end")
+                    else f"`{fld}({self.inputs[src][0]}, {tz!r})`")
             if what in seen:
                 continue
             seen.add(what)
