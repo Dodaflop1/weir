@@ -1,6 +1,6 @@
 # Design: results against a benchmark, and a report page (LUC-86)
 
-Status: **proposed** (LUC-86, 8 December 2026). Nothing is built. The owner approves or changes D1–D15 before any phase starts; §13 lists the questions that need an answer. Revised the same day after a review: ruin on the page and in the tables (§3.4), CAGR and volatility defined, the year table's excess on one grid, the drawdown chart on `stats()`'s grid, no engine in the header, the module renamed `_report.py`, and `alpha_pct_lo`/`_hi`. The measurements in §9 come from throwaway scripts run in a cloud VM on synthetic data. They are described there and are not committed.
+Status: **Approved (owner, 11 Dec 2026)** (LUC-86), D1–D15 as proposed, with every recommended answer in §13 accepted. Nothing is built. Revised the same day after a review: ruin on the page and in the tables (§3.4), CAGR and volatility defined, the year table's excess on one grid, the drawdown chart on `stats()`'s grid, no engine in the header, the module renamed `_report.py`, and `alpha_pct_lo`/`_hi`. The measurements in §9 come from throwaway scripts run in a cloud VM on synthetic data. They are described there and are not committed.
 
 ## 1. Problem
 
@@ -317,13 +317,13 @@ Nothing changes in live trading. `LiveStrategy.warmup` returns a `Result`, so a 
 - Morningstar. Upside and downside capture ratio methodology.
 - Newey, W. and West, K. (1987). A simple, positive semi-definite, heteroskedasticity and autocorrelation consistent covariance matrix. *Econometrica* 55(3).
 
-## 13. Questions for the owner
+## 13. Owner's decisions, 11 Dec 2026
 
-Each has a recommendation. A "yes" to all of them approves the design as written.
+The owner accepted every recommended answer. The design is approved as written.
 
-1. **D1, the benchmark's form.** Accept a value series or a result, and require `weir.Returns(...)` for returns rather than guessing? *Recommended: yes.* Should a plain price series also warn that it may lack dividends? *Recommended: no warning. The page and the README say it.*
-2. **D3, alignment.** Sample the strategy at the benchmark's own prints and merge periods the benchmark lacks into the next one, with W0940/W0941, rather than forward-fill? *Recommended: yes* (§9.2: 0.995 against 0.70).
-3. **D5/D6, the statistics and intervals.** The active-return information ratio with Lo's interval, OLS intervals for alpha and beta, Morningstar's capture with no interval, and IID throughout like today's Sharpe, with HAC left for later for all of them at once? *Recommended: yes.*
-4. **D7, the risk-free rate.** Default 0, as today's Sharpe, with `rf=` affecting alpha only? *Recommended: yes.*
-5. **D9, the page.** Static HTML with inline SVG, no JavaScript and no network, the same bytes every run, rather than a Matplotlib figure? *Recommended: yes.*
-6. **D15, validation.** Move crypto-intraday, crypto-momentum and crypto-universe to `benchmark=` with their printed numbers unchanged, add a report to each, and leave bull-flag alone? *Recommended: yes.*
+1. **Q1, D1, the benchmark's form: accepted as recommended.** A benchmark is a value series or a result, and returns must be wrapped in `weir.Returns(...)` rather than guessed. A plain price series raises no warning about dividends. The page and the README say it.
+2. **Q2, D3, alignment: accepted as recommended.** The strategy is sampled at the benchmark's own prints, and periods the benchmark lacks merge into the next one, with W0940/W0941. No forward-fill.
+3. **Q3, D5/D6, the statistics and intervals: accepted as recommended.** The information ratio is on active returns, with Lo's interval. Alpha and beta get OLS intervals. Capture follows Morningstar and has no interval. Everything is IID, like today's Sharpe, and HAC is left for later, for all of them at once.
+4. **Q4, D7, the risk-free rate: accepted as recommended.** The default is 0, as in today's Sharpe, and `rf=` affects alpha only.
+5. **Q5, D9, the page: accepted as recommended.** Static HTML with inline SVG, no JavaScript and no network, the same bytes on every run. Not a Matplotlib figure.
+6. **Q6, D15, validation: accepted as recommended.** crypto-intraday, crypto-momentum and crypto-universe move to `benchmark=` with their printed numbers unchanged, and each gets a report. bull-flag is left alone.
