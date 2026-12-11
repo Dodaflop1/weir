@@ -1,16 +1,18 @@
 # Design: a docs site and a browser playground (LUC-98)
 
-Status: **proposed**. Nothing here is built. The measurements in §4 and §8 come from a throwaway prototype run on `main` at `c853f68` (Weir 0.5.0); the prototype is described in §8 and is not committed or published. Publishing a site is the owner's decision: §3.6 lists the hosts and what each needs from the owner. Revised after review (9 December 2026): the owner's questions below, the skip list and the engine check in §3.4, versions scoped down (D13), and the running cost (§7.1).
+Status: **Approved (owner, 11 Dec 2026)**, with the answers recorded in the next section. Nothing here is built. The measurements in §4 and §8 come from a throwaway prototype run on `main` at `c853f68` (Weir 0.5.0); the prototype is described in §8 and is not committed or published. Publishing a site is the owner's decision: §3.6 lists the hosts and what each needs from the owner. Revised after review (9 December 2026): the owner's questions below, the skip list and the engine check in §3.4, versions scoped down (D13), and the running cost (§7.1).
 
-## Questions for the owner
+## Owner's decisions, 11 Dec 2026
 
-Five questions decide this design. Each has my recommendation and what it costs. The table in §2 is the detail behind them; you don't need to read it to answer.
+Five questions decided this design. The owner accepted the recommended answer to each.
 
-1. **Should Weir have a public documentation website at all?** Recommended: yes. Today a newcomer gets one 890-line page. The cost is a new thing to keep working: a build that can break, and about 20 new files. If no, phases 1 and 2 are still worth doing (the reference pages and the tested examples can be read in the repository), and nothing is published.
-2. **Where should it live?** Recommended: GitHub Pages, at `dodaflop1.github.io/weir/`. It costs nothing and needs one switch in the repository's settings, which only you can flip. The other choices need a new account (§3.6). A custom address such as `weir.dev` is optional and would be yours to buy.
-3. **A try-it-in-the-browser page now, or later?** Recommended: later, after the site has been up for a while. It is the part people will remember, and the prototype shows it works: a visitor waits 4 to 10 seconds once, then every run is instant. But it is also the most to maintain (§7.1): a browser test, and a 13 MB runtime that must be upgraded now and then. The site is useful without it, and nothing else waits for it.
-4. **Should the site keep the documentation of old releases?** Recommended: not yet. Show the latest release and the unreleased `main`, each clearly labelled. Old releases keep their docs in the repository at their tag. Keeping every release online means a second store of built pages to look after; it is worth it once people depend on old versions, perhaps at 1.0.
-5. **Is a much shorter README acceptable in principle?** Recommended: yes, about 170 lines: the pitch, the three charts, the guarantees, how to install, and links. Everything else moves to the site, unchanged at first. Nothing in the README changes until you have reviewed the new wording in its own pull request (phase 5). The five case-study paragraphs would leave the README and the PyPI page, and appear unchanged on the site (§3.2); say if you would rather they stayed.
+1. **Should Weir have a public documentation website at all?** Accepted as recommended: **yes.** The cost is a new thing to keep working: a build that can break, and about 20 new files.
+2. **Where should it live?** Accepted as recommended: **GitHub Pages, at `dodaflop1.github.io/weir/`, with no custom domain.** When the publishing workflow is built (phase 4), the owner switches on Pages in the repository's settings (Source: "GitHub Actions") and approves the workflow's permissions (`pages: write`, `id-token: write`). Nobody else can do either.
+3. **A try-it-in-the-browser page now, or later?** Accepted as recommended: **later**, after the site has been up for a while. The prototype shows it works (a visitor waits 4 to 10 seconds once, then every run is instant), but it is the most to maintain (§7.1), the site is useful without it, and nothing else waits for it.
+4. **Should the site keep the documentation of old releases?** Accepted as recommended: **not yet.** The site shows the latest release and the unreleased `main`, each clearly labelled. Old releases keep their docs in the repository at their tag. To be looked at again once people depend on old versions, perhaps at 1.0.
+5. **Is a much shorter README acceptable in principle?** Accepted as recommended: **yes**, about 170 lines: the pitch, the three charts, the guarantees, how to install, and links. Everything else moves to the site, unchanged at first. **The shorter README comes in its own pull request (phase 5), which the owner reviews**; nothing in the README changes before that. The five case-study paragraphs leave the README and the PyPI page and appear unchanged on the site (§3.2).
+
+So the order of work is phases 1, 2, 4, then 5 (§7), with the playground (phase 3) later.
 
 ## 1. Problem
 
@@ -189,7 +191,7 @@ The repository is public and has no Pages site today. The limits below are each 
 
 | Option | What the owner does | What you get | Limits that matter here |
 |---|---|---|---|
-| **GitHub Pages, by workflow** (recommended) | Settings → Pages → Source: "GitHub Actions". Optionally a custom domain (a DNS record). Approve the `docs.yml` workflow's `pages: write` and `id-token: write` permissions. | `dodaflop1.github.io/weir/`. No account, no secret. | No custom response headers, so the playground's policy is delivered by `<meta>` and a blob worker (§4.4; measured to work). About 1 GB per site and a soft 100 GB per month: a cold playground visit is 13.3 MB, so roughly 7,500 cold visits a month. The origin `dodaflop1.github.io` is shared with the owner's other Pages sites (§4.4). |
+| **GitHub Pages, by workflow** (recommended) | **Chosen (11 Dec 2026), with no custom domain.** When the workflow is built: Settings → Pages → Source: "GitHub Actions", and approve the `docs.yml` workflow's `pages: write` and `id-token: write` permissions. | `dodaflop1.github.io/weir/`. No account, no secret. | No custom response headers, so the playground's policy is delivered by `<meta>` and a blob worker (§4.4; measured to work). About 1 GB per site and a soft 100 GB per month: a cold playground visit is 13.3 MB, so roughly 7,500 cold visits a month. The origin `dodaflop1.github.io` is shared with the owner's other Pages sites (§4.4). |
 | **Cloudflare Pages** | Create an account and a Pages project; add `CLOUDFLARE_API_TOKEN` and the account id to the repository's secrets. Optionally a domain. | Real headers (`_headers` file): the policy as a response header, and long-lived caching for the Pyodide files. No bandwidth cap on the free plan. Its own origin. | 25 MiB per file (the largest here is 9.6 MB). A secret to rotate. |
 | **Read the Docs** | Sign in with GitHub, import the project. | Versions, a switcher and pull-request previews without any workflow of ours. | Ads on the free tier. The playground's extra files and headers are less under our control; needs a trial before choosing. |
 | **Not published** | Nothing. | The built site as an artifact on each CI run. | Nobody outside the repository sees it. |
@@ -358,8 +360,8 @@ Firefox and WebKit are the open risk: the prototype could not try them. Phase 3 
 | 1 | The site skeleton, built in CI: tutorial, guides as README includes, case studies, internals, link rewriting. No publishing. | Approval of D1, D3, D5. |
 | 2 | Generated reference; diagnostics examples; every page's examples in CI; the tutorial split into chapters. | Approval of D4, D6. |
 | 3 | The playground on the Python engine, with its tests in three browsers. Nothing later depends on it; it can be deferred (§7.1). | A yes to question 3; D7–D9. |
-| 4 | Publishing: the newest release and `/dev/`. Can come any time after phase 1. | The host (D2) and its set-up (§3.6). |
-| 5 | The README cut to the pitch; the includes become pages. | Review of the README's wording, including the case-study paragraphs (§3.2). |
+| 4 | Publishing to GitHub Pages at `dodaflop1.github.io/weir/`: the newest release and `/dev/`. Can come any time after phase 1. | To switch on Pages and approve the workflow's permissions when it is built (§3.6). |
+| 5 | The README cut to the pitch, in its own pull request; the includes become pages. | Review of the README's wording, including the case-study paragraphs (§3.2). |
 | 6 | Optional, each on its own: docstrings for the 32 functions; the site's address in error reports; the Rust engine in WebAssembly; an equity chart; a code editor; a directory per release (§3.5). | Per item. |
 
 The recommended order is 1, 2, 4, then 5, with 3 when the site has shown it is used.
