@@ -332,7 +332,7 @@ Check which engine you got:
 python -c "import weir; print(weir.engine())"   # "rust", or "python" for the reference engine
 ```
 
-Set `WEIR_ENGINE=python` to force the reference engine.
+Set `WEIR_ENGINE=python` to force the reference engine. If the Rust engine is missing or fails to load, Weir warns once (a `WeirWarning` saying why) and runs on the reference engine; `WEIR_ENGINE=python` chooses it without the warning.
 
 ### From a checkout
 
@@ -378,7 +378,7 @@ repos:
 | Category | Functions |
 |---|---|
 | Lags and gaps | `lag`, `diff`, `pct_change`, `log_return`, `ffill`, `fillna`, `isnan` |
-| Timestamps | an input annotated `Time` (the index, or a column of that name); `t - lag(t, 1)` is a `Duration`; `seconds`, `minutes`, `hours`, `days`; calendar fields `year`, `month`, `day_of_month`, `weekday`, `hour`, `minute`, `minute_of_day`, `local_date` with an IANA `tz=`; sessions `session_open(t, "09:30", tz)`, `session_close(t, "16:00", tz, bar="1h")` (see below) |
+| Timestamps | an input annotated `Time` (the index, or a column of that name); `t - lag(t, 1)` is a `Duration`; `seconds`, `minutes`, `hours`, `days`; calendar fields `year`, `month`, `day_of_month`, `weekday`, `hour`, `minute`, `minute_of_day`, `local_date` with an IANA `tz=`; sessions `session_open(t, "09:30", tz)`, `session_close(t, "16:00", tz, bar="1h")` (see below), or `session_close(t, bar="1h", calendar="XNYS")` to close on each session's own close, half days included |
 | Rolling (window `n`) | `rolling_sum/mean/var/std/min/max`, `zscore`, `rolling_vwap` |
 | Rolling order statistics | `rolling_median(x, n)`, `rolling_quantile(x, n, q, interpolation=)` (pandas' `"linear"`, `"lower"`, `"higher"`, `"nearest"`, `"midpoint"`, and `"nearest_rank"`, Pine's `ta.percentile_nearest_rank`), `rolling_rank(x, n, method=, ascending=, pct=)`: the same values as pandas' `rolling(n).median()`, `.quantile()` and `.rank()`, except that an infinity stays a value where pandas reads it as NaN, and that on ARM, pandas' `"linear"` quantile can differ by rounding. Count or time windows |
 | Rolling covariance and regression | `rolling_cov(x, y, n)`, `rolling_corr(x, y, n)`, and `rolling_regression(y, n, x=)` with `.slope`, `.intercept`, `.fitted`, `.residual` and `.r2` (without `x=`, x is the bar: `.fitted` is Pine's `ta.linreg(y, n, 0)`). Shifted Welford updates with an exact recompute every `n` ticks, so prices near 1e6 keep 1e-12 relative accuracy. Count or time windows |
@@ -390,7 +390,7 @@ repos:
 | Recursive state | `scan(init, step, unit=...)`: latches, trend states, trailing stops, counters (see below) |
 | Element-wise | `+ - * / ** abs`, `log`, `exp`, `sqrt`, `sign`, `minimum`, `maximum`, `clip`, `where` |
 | Logic | `> >= < <= == !=`, `&`, `|`, `~` |
-| pandas-style methods | `x.shift(k)`, `x.diff()`, `x.rolling(n).mean()`, `x.rolling(n).median()`, `.quantile(q)`, `.rank()`, `.corr(y)`, `.cov(y)`, `x.rolling("5min").mean()`, `x.ewm(span=n).mean()`, `x.ewm(halflife="30s", times=t).mean()`, `x.where(c)`, `x.ffill()` |
+| pandas-style methods | `x.shift(k)`, `x.diff()`, `x.rolling(n).mean()`, `x.rolling(n).median()`, `.quantile(q)`, `.rank()`, `.corr(y)`, `.cov(y)`, `x.rolling("5min").mean()`, `x.ewm(span=n).mean()` (pandas' `adjust=False`), `x.ewm(halflife="30s", times=t).mean()`, `x.where(c)`, `x.ffill()`. A pandas setting Weir doesn't compute (`min_periods=` other than the window's own, `adjust=True` with a span, `alpha=`, `ignore_na=`) is an error, never ignored |
 | Many instruments | `cs_rank(x, pct=)`, `cs_demean`, `cs_zscore`, `cs_mean`, `cs_sum`, `cs_count`, `cs_top(x, n)`, `cs_bottom(x, n)`, each with optional `by=` (a `Category`) and `among=` (a `Bool` filter), on a panel of instruments (see below) |
 | Composition | calling a `@signal` inside another inlines it, with its units checked |
 | Several outputs | `return {"z": z, "entry": z < -2}`: `backtest` returns a DataFrame and `update` a dict; work shared between outputs is computed once. Annotate with `-> {"z": Ratio, "entry": Bool}` to have the units checked |
