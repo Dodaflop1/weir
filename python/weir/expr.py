@@ -1849,19 +1849,58 @@ def session_open(t, at, tz="UTC") -> Expr:
     return _first_today(t, _binary("ge", tod, at_us, loc), tz, loc)
 
 
-def session_close(t, at, tz="UTC", *, bar) -> Expr:
+def session_close(t, at=None, tz="UTC", *, bar, calendar=None) -> Expr:
     """True on the last bar of the session: the first bar of each local day whose
     end (its start plus ``bar``, the bar length: ``"1h"``, ``"15min"``,
     ``hours(1)``) reaches ``at`` (``"16:00"``) in time zone ``tz``. Decided by
-    the clock, never by the next row, so it is known before the bar closes; a
-    day that closes early (no bar reaches ``at``) has no session close."""
+    the clock, never by the next row, so it is known before the bar closes.
+
+    A fixed ``at`` knows nothing about half days: on a day that closes early no
+    bar reaches ``at``, and that day has no session close. Pass ``calendar=``
+    instead of ``at`` (an exchange code such as ``"XNYS"``, ``"FX"`` or a
+    :class:`weir.Calendar`) to close each session at the calendar's own close,
+    13:00 on an NYSE half day: then it is true on the first bar of a session
+    whose end reaches that session's close (``timeframe("1D", calendar=...,
+    bar=bar).closed``, on a bar that lies in the session). Like a timeframe, a
+    backtest then checks that rows are at least ``bar`` apart and that the
+    calendar covers the data, and warns W0909 for a bar that runs past the
+    close."""
     loc = caller_loc()
+    if calendar is not None:
+        return _calendar_close(t, at, tz, bar, calendar, loc)
+    if at is None:
+        report(Diagnostic("W0301", "`session_close` needs the closing time `at` or a `calendar=`", loc,
+                          "no closing time", ['e.g. `session_close(t, "16:00", tz, bar="1h")`, or '
+                                              '`session_close(t, bar="1h", calendar="XNYS")` for exchange hours '
+                                              "with their half days"]))
+        return _poison(loc)
     at_us = _time_of_day_us(at, "session_close", loc)
     bar_us = _duration_us(bar, "session_close", loc, "bar length")
     tod = _calendar("time_of_day", t, tz, loc)
     if at_us is None or bar_us is None or tod.ty.is_error:
         return _poison(loc)
     return _first_today(t, _binary("ge", _binary("add", tod, bar_us, loc), at_us, loc), tz, loc)
+
+
+def _calendar_close(t, at, tz, bar, calendar, loc) -> Expr:
+    """``session_close(t, bar=, calendar=)``: the calendar's daily bucket closes
+    on this bar, and the bar lies in it (``t`` before the bucket's end). A
+    session whose last bars are missing closes on the next session's first
+    row; that row is not a session close."""
+    if at is not None:
+        report(Diagnostic("W0301", "`session_close` takes either `at` or `calendar=`, not both", loc,
+                          f"at = {at!r}", ["with `calendar=`, each session closes at the calendar's own close "
+                                           "(13:00 on an NYSE half day): drop `at`"]))
+        return _poison(loc)
+    if not isinstance(t, Expr) or t.ty.is_error or not t.ty.is_time or t.op != "input":
+        return _calendar("time_of_day", t, tz, loc)   # reports W0206 and returns a poison
+    from .timeframes import timeframe
+    day = timeframe("1D", bar=bar, calendar=calendar, tz=tz, t=t)
+    if day._clock is None:
+        return _poison(loc)
+    closed, end = day._clock.node("closed", loc=loc), day._clock.node("end", loc=loc)
+    inside = _where(Expr("isnan", (end,), (), Bool, loc), False, _binary("lt", t, end, loc), loc)  # NaN before the first close
+    return _logic("and", closed, inside, loc)
 
 
 # ---------------------------------------------------------------------------

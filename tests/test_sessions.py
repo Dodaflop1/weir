@@ -9,6 +9,7 @@ import datetime as dt
 import os
 import sys
 import unittest
+import warnings
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -24,6 +25,11 @@ from weir import (Bool, Price, Ratio, Time, hours, lag, lead, local_date, sessio
                   signal, weekday, where)
 from weir.clock import calendar_field  # noqa: E402
 from test_time import EPOCH, ZONES, codes, irregular_times, same, transitions  # noqa: E402
+
+try:
+    import exchange_calendars as xcals
+except ImportError:
+    xcals = None
 
 ENGINES = ["python", "rust"] if weir.engine() == "rust" else ["python"]
 NY = "America/New_York"
@@ -125,6 +131,125 @@ class Definition(unittest.TestCase):
             with self.subTest(bar=bar):
                 self.assertEqual(list(got["close"]), want)
                 self.assertEqual(list(got["open"]), [0, 1, 0, 0, 0, 1])
+
+
+HALF_DAYS = {"2024-07-03", "2024-11-29", "2024-12-24"}
+
+
+def ny_calendar():
+    return weir.Calendar.session(NY, "09:30", "16:00", early_closes={d: "13:00" for d in HALF_DAYS},
+                                 start="2023-06-01", end="2025-12-31")
+
+
+def calendar_close(cal, bar="1h"):
+    @signal
+    def closes(t: Time) -> {"close": Ratio}:
+        return {"close": where(session_close(t, bar=bar, calendar=cal), 1.0, 0.0)}
+    return closes
+
+
+class CalendarClose(unittest.TestCase):
+    """`session_close(t, bar=, calendar=)` (LUC-115): each session closes at the
+    calendar's own close, so a half day closes on its 12:30 bar instead of
+    having no close at all."""
+
+    def run_all(self, s, idx):
+        """The backtest on every engine and live, checked to agree; returns it."""
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", weir.WeirWarning)  # W0909: the 15:30 bar runs past 16:00
+            outs = [s.backtest(t=idx, engine=engine)["close"].to_numpy() for engine in ENGINES]
+            for engine in ENGINES:
+                live = s.live(engine=engine)
+                ticks = np.array([live.update(t=u)["close"] for u in idx])
+                self.assertTrue(same(ticks, outs[0]), engine)
+        for o in outs:
+            self.assertTrue(same(o, outs[0]))
+        return outs[0]
+
+    def test_half_days_close_on_their_last_bar(self):
+        idx = regular_hours(days=300, early_close=HALF_DAYS)
+        got = self.run_all(calendar_close(ny_calendar()), idx)
+        ny = idx.tz_convert(NY)
+        day = ny.normalize()
+        next_row_new_day = np.r_[day[1:] != day[:-1], True]
+        # on regular-hours data, exactly "the next row starts a new day", half days included
+        self.assertTrue((got == next_row_new_day).all())
+        early = ny[(got == 1.0) & (ny.strftime("%H:%M") != "15:30")]
+        self.assertEqual(sorted(early.strftime("%Y-%m-%d %H:%M")),
+                         ["2024-07-03 12:30", "2024-11-29 12:30", "2024-12-24 12:30"])
+
+    def test_a_fixed_close_time_has_no_close_on_half_days(self):
+        idx = regular_hours(days=300, early_close=HALF_DAYS)
+        fixed = make(NY, "09:30", "16:00", "1h").backtest(t=idx)["close"].to_numpy()
+        got = self.run_all(calendar_close(ny_calendar()), idx)
+        ny = idx.tz_convert(NY)
+        self.assertEqual(sorted(ny[got != fixed].strftime("%Y-%m-%d %H:%M")),
+                         ["2024-07-03 12:30", "2024-11-29 12:30", "2024-12-24 12:30"])
+
+    def test_missing_last_bars_never_close_on_the_next_session(self):
+        """A session whose last bars are missing closes on the next session's
+        first row (the timeframe's rule); that row is not a session close, and
+        the earlier rows never learn the bars are missing."""
+        idx = regular_hours(days=10)
+        ny = idx.tz_convert(NY)
+        drop = (ny.strftime("%Y-%m-%d") == "2024-01-03") & (ny.strftime("%H:%M") >= "14:30")
+        got = self.run_all(calendar_close(ny_calendar()), idx[~drop])
+        kept = ny[~drop]
+        self.assertFalse(((kept.strftime("%Y-%m-%d") == "2024-01-03") & (got == 1.0)).any())
+        self.assertEqual(got[list(kept).index(pd.Timestamp("2024-01-04 09:30", tz=NY))], 0.0)
+        self.assertEqual(int(got.sum()), 9)
+
+    def test_before_the_first_close_it_is_false_not_nan(self):
+        got = self.run_all(calendar_close(ny_calendar()), regular_hours(days=3))
+        self.assertEqual(list(got[:7]), [0, 0, 0, 0, 0, 0, 1])
+
+    @unittest.skipIf(xcals is None, "exchange_calendars is not installed")
+    def test_exchange_calendar(self):
+        xnys = xcals.get_calendar("XNYS", start="2024-01-01", end="2024-12-31")
+        closes = xnys.schedule["close"].dt.tz_convert(NY)
+        idx = pd.DatetimeIndex([b for o, c in zip(xnys.schedule["open"].dt.tz_convert(NY), closes)
+                                for b in pd.date_range(o, c, freq="1h", inclusive="left")])
+        got = self.run_all(calendar_close("XNYS"), idx)
+        ny = idx.tz_convert(NY)
+        self.assertEqual(sorted(ny[(got == 1.0) & (ny.strftime("%H:%M") != "15:30")].strftime("%Y-%m-%d %H:%M")),
+                         ["2024-07-03 12:30", "2024-11-29 12:30", "2024-12-24 12:30"])
+        self.assertEqual(int(got.sum()), len(closes))
+
+    def test_market_on_close_exit_on_a_half_day(self):
+        from weir import Orders, strategy
+
+        cal = ny_calendar()
+
+        @strategy
+        def moc(t: Time, open: Price, high: Price, low: Price, close: Price):
+            return Orders(entry=session_open(t, "09:30", NY), exit_on_close=session_close(t, bar="1h", calendar=cal))
+
+        idx = regular_hours(days=150, early_close=HALF_DAYS)
+        px = pd.DataFrame({"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5}, index=idx)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", weir.WeirWarning)
+            trades = moc.backtest(px).trades
+        exits = pd.DatetimeIndex(trades["exit_time"]).tz_convert(NY)
+        self.assertIn("2024-07-03 12:30", list(exits.strftime("%Y-%m-%d %H:%M")))
+
+    def test_errors(self):
+        cal = ny_calendar()
+
+        def both(t: Time):
+            return where(session_close(t, "16:00", NY, bar="1h", calendar=cal), 1.0, 0.0)
+
+        def neither(t: Time):
+            return where(session_close(t, bar="1h"), 1.0, 0.0)
+
+        def unknown(t: Time):
+            return where(session_close(t, bar="1h", calendar="NOPE"), 1.0, 0.0)
+
+        def lagged_t(t: Time):
+            return where(session_close(lag(t, 1), bar="1h", calendar=cal), 1.0, 0.0)
+
+        for fn, code in [(both, "W0301"), (neither, "W0301"), (unknown, "W0212"), (lagged_t, "W0206")]:
+            with self.subTest(fn.__name__):
+                self.assertEqual(codes(fn), [code])
 
 
 class Causality(unittest.TestCase):
