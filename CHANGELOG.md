@@ -4,7 +4,7 @@ What changed in each release of Weir (`weir-signals` on PyPI and crates.io), wri
 
 ## 0.7.0 (unreleased)
 
-Everything merged since 0.6.0.
+Everything merged since 0.6.0, up to 11 December 2026.
 
 ### New
 
