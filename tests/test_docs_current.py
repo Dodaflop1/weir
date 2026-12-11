@@ -36,12 +36,17 @@ class RustDocs(unittest.TestCase):
         self.assertIn(f"MAX_VERSION: u32 = {NEWEST};", read("engine", "src", "ir.rs"))
         self.assertIn(f"IR 1 to {NEWEST}", read("docs", "rust.md"))
 
-    def test_broker_outputs_are_not_said_to_be_15_only(self):
-        text = read("docs", "rust.md")
-        self.assertNotIn("produce the broker's 15 named per-bar outputs", text)
-        para = next(p for p in text.split("\n\n") if p.startswith("`@strategy` objects save the same way"))
-        for n in ("15", "18", "22"):
-            self.assertIn(n, para)
+    def test_broker_output_counts_are_the_codes(self):
+        from weir import engine_py as ep
+        para = next(p for p in read("docs", "rust.md").split("\n\n")
+                    if p.startswith("`@strategy` objects save the same way"))
+        want = (f"{ep.ONE_EXIT_OUTPUTS} for a plain strategy", f"{ep.TWO_EXIT_OUTPUTS} with two exit slots",
+                f"{ep.CAPACITY_OUTPUTS} with capacity", f"{len(ep.MARGIN_OUTPUT_NAMES)} more for margin",
+                f"{len(ep.FINANCING_OUTPUT_NAMES)} more for financing")
+        for phrase in want:
+            self.assertIn(phrase, para)
+        listed = re.search(r"for a plain strategy \(([^)]*)\)", para).group(1)
+        self.assertEqual(tuple(re.findall(r"`(\w+)`", listed)), ep.BROKER_OUTPUTS[:ep.ONE_EXIT_OUTPUTS])
 
 
 class Explanations(unittest.TestCase):
