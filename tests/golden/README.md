@@ -137,6 +137,28 @@ volume 0), rests across gaps in a lane's rows. The planted bugs of design
 0021 in `engine/src/broker.rs` must be caught by them or by that file's hand
 cases. `v15_future` became `v16_future` when IR 15 was added.
 
+`v16_margin` and `v16_margin_panel` are design 0022's margin and financing
+broker (phase 2): IR 16, whose `broker` line carries the flag word with bits
+2 (margin: six params and two args) and 3 (financing: five params and three
+args) set, with their outputs after the broker's others. One program and data
+(`tests/margin_golden_program.py`, which `tests/test_margin_rust.py` checks
+still describes these files and holds design 0022 §8.1's cases).
+`v16_margin` is one instrument on a quarter grid: stop-and-reverse at 300% of
+equity with a market-on-close argument and a stop, `Margin(0.25, 0.15, 1%)`
+with its own short rates, initial and maintenance series (NaN and
+out-of-range values among them), a borrow series with NaN (refused shorts),
+a funding series and constant funding every 8 hours, carry, and spiky bars:
+liquidations intrabar, on a fill bar and at a gapped open past the bankruptcy
+price (owed), entries cut by initial margin, bars without prices.
+`v16_margin_panel` is a `.panel-golden` of the same rules with sleeves on
+five instruments, a fixed notional per entry, capacity (a 20% cap and
+impact) and `deficit="forgive"`: liquidations after reversals (two exits) and
+forced over the cap, a deficit forgiven, a lane listing late, lanes delisting,
+gaps in each lane's rows. The planted bugs of design 0022 in
+`engine/src/broker.rs` must be caught by them (`v16_margin` is also split by
+snapshots every seven rows) or by that file's hand cases. `v16_future` became
+`v17_future` when IR 16 was added.
+
 `snapshots/rolling_phase1.weir-state` was written by the Python engine of
 design 0019's phase 1 (main before LUC-103, when only Python ran these ops)
 after 230 rows of `v14_rolling`'s data; `rolling_phase1.ticks` holds the rows
@@ -149,6 +171,14 @@ capacity programs): `capacity_golden_program.strategy()` after 230 bars of its
 `frame()` (the data of `v15_capacity`), with rests pending in its history;
 `capacity_phase1.bars` holds each later bar's outputs as phase 1 gave them.
 Both engines must restore it and continue with those bits (design 0021, §12).
+
+`snapshots/margin_phase1.weir-state` was written the same way by the Python
+engine of design 0022's phase 1 (main before LUC-110, when only Python ran
+margin and financing programs): `margin_golden_program.strategy()` after 230
+bars of its `frame()` (the data of `v16_margin`), with liquidations and
+financing in its history; `margin_phase1.bars` holds each later bar's outputs as phase 1 gave
+them. Both engines must restore it and continue with those bits (design 0022,
+§13).
 
 `ta/` freezes the definitions of `weir.ta` (design 0019, D10): for each function
 and convention, `NAME.CONVENTION.weir-ir` (the saved program at canonical

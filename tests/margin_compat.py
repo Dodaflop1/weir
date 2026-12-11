@@ -204,7 +204,9 @@ def digests() -> dict:
         warnings.simplefilter("ignore", WeirWarning)
         warnings.filterwarnings("ignore", category=RuntimeWarning)
         for name, s, df in cases():
-            python_only = getattr(s, "capacity", None) is not None  # design 0021, phase 1: no IR text yet
+            # design 0021, phase 1: no IR text yet (the cases recorded then; a margin case with capacity, LUC-110,
+            # runs on both engines once it has a text)
+            python_only = getattr(s, "capacity", None) is not None and not name.startswith(MARGIN_CASES)
             try:
                 saved = "".join(line for line in s.saved_ir().splitlines(True) if not line.startswith("writer "))
             except WeirError:

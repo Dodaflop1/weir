@@ -66,6 +66,17 @@
 //! `entry_req`, `exit_qty`, `exit2_qty` and `impact`. Its line in the file
 //! carries design 0022's broker flag word with bit 0 set.
 //!
+//! **Margin, liquidation and financing** (IR 16, design 0022): a strategy with
+//! `margin=` cuts each entry to what its equity supports at the initial rate,
+//! and liquidates a position in full when its equity reaches the maintenance
+//! requirement, on the bar's adverse extreme at the exact level (exit reason
+//! 7, `liquidation`); with financing it charges funding, borrow and carry at
+//! each close. Bits 2 and 3 of the flag word; the broker reads the margin
+//! series, the clock and the borrow and funding series as inputs, and appends
+//! 5 outputs for margin (`liq_price`, `maintenance`, `margin_capped`,
+//! `margin_clamped`, `forgiven`) and 4 for financing (`funding`, `borrow`,
+//! `carry`, `borrow_refused`).
+//!
 //! **Restarts** (design 0006, D7): [`Stream::snapshot`] saves a stream's
 //! exact state as bytes and [`Stream::restore`] brings it back, continuing
 //! bit for bit as if it had never stopped, so a live process needn't replay

@@ -19,7 +19,7 @@
   (mid-trade with financing accrued, and right after a liquidation), the
   replay of the live intents through a matcher written from §3 alone.
 - §8.1's hand cases, ``funding_per_bar`` against a loop over the events in
-  ``Fraction``s, routing (W0501), the warnings, and the planted bugs of §8.5
+  ``Fraction``s, routing (IR 16 since phase 2), the warnings, and the planted bugs of §8.5
   that phase 1 can hold, each caught, then reverted.
 """
 
@@ -1654,37 +1654,35 @@ class Refusals(unittest.TestCase):
         return hand([bar(100), bar(100)], margin=M(), **kw)[0]
 
     def test_routing(self):
+        """Phase 2 (LUC-110): margin and financing programs run on either engine (``auto`` picks Rust when it is
+        built), and save and print as IR 16."""
         s = self.strat()
-        self.assertIsNone(weir.compiler._engine("auto", s.ir))
-        with self.assertRaisesRegex(RuntimeError, "design 0022"):
-            s.backtest(hand([bar(100), bar(100)])[1], engine="rust")
-        with self.assertRaises(WeirError) as e:
-            s.saved_ir()
-        self.assertIn("W0501", str(e.exception))
-        with self.assertRaisesRegex(ValueError, "design 0022"):
-            s.ir.to_text()
+        auto = weir.compiler._engine("auto", s.ir)
+        self.assertEqual(auto is not None, weir.engine() == "rust")
+        self.assertTrue(s.saved_ir().startswith(f"weir-ir {weir.compiler.MARGIN_IR_VERSION}\n"))
+        self.assertEqual(weir.compiler.MARGIN_IR_VERSION, 16)
+        self.assertTrue(s.ir.to_text().startswith("weir-ir 16\n"))
         f = hand([bar(100), bar(100)], borrow_pct=3.0)[0]
         self.assertTrue(f.ir.margin)
-        with self.assertRaises(WeirError):
-            f.save(os.devnull)
+        self.assertTrue(f.saved_ir().startswith("weir-ir 16\n"))
+        f.save(os.devnull)
+        # a program with neither keeps its version
+        self.assertFalse(hand([bar(100), bar(100)])[0].ir.margin)
+        self.assertTrue(hand([bar(100), bar(100)])[0].saved_ir().startswith("weir-ir 7\n"))
 
-    def test_capacity_and_margin_together_run_on_python(self):
-        """Capacity alone may run on Rust (design 0021's phase 2); with margin too, margin keeps the strategy on
-        Python and unsaveable until design 0022's phase 2."""
+    def test_capacity_and_margin_together(self):
+        """Capacity with margin saves as IR 16 (cumulative: the flag word holds both bits) and runs on either
+        engine."""
         s, df, _ = hand([bar(100, sig=1, volume=1e6), bar(100, volume=1e6), bar(100, volume=1e6)], margin=M(),
                         capacity=Capacity(0.5, impact=0.01))
-        self.assertTrue(s.ir.margin)
-        self.assertIsNone(weir.compiler._engine("auto", s.ir))
-        self.assertIsNone(weir.compiler._engine(None, s.ir))
-        with self.assertRaisesRegex(RuntimeError, "design 0022"):
-            s.backtest(df, engine="rust")
-        with self.assertRaises(WeirError) as e:
-            s.save(os.devnull)
-        self.assertIn("W0501", str(e.exception))
-        self.assertIn("design 0022", str(e.exception))
-        with self.assertRaisesRegex(ValueError, "design 0022"):
-            s.ir.to_text()
-        self.assertEqual(quiet(s.backtest, df).bars["entry_qty"].iat[1], 100.0)  # auto: the Python engine runs it
+        self.assertTrue(s.ir.margin and s.ir.capacity)
+        text = s.saved_ir()
+        self.assertTrue(text.startswith("weir-ir 16\n"))
+        line = next(ln for ln in text.splitlines() if ln.startswith("broker "))
+        tok = line.split()
+        first = 3 + int(tok[1])
+        self.assertEqual(tok[first + 17], "5")  # the flag word: capacity (1) and margin (4)
+        self.assertEqual(quiet(s.backtest, df, engine="python").bars["entry_qty"].iat[1], 100.0)
 
     def test_bad_settings(self):
         for kw in (dict(initial=0.0, maintenance=0.0), dict(initial=0.5, maintenance=0.6),
@@ -1752,6 +1750,9 @@ class Refusals(unittest.TestCase):
 
 class Compatibility(unittest.TestCase):
     def test_programs_without_margin_are_unchanged(self):
+        """The fixture's programs without margin keep every digest; phase 1's margin strategies (``phase1``, added
+        by LUC-110 on main before its change) now have IR 16 texts, and keep phase 1's fingerprint, outputs,
+        trades and snapshot on both engines."""
         import margin_compat
         with open(os.path.join(HERE, "fixtures", "margin_compat.json")) as f:
             fixture = json.load(f)
@@ -1759,7 +1760,19 @@ class Compatibility(unittest.TestCase):
         # every case the fixture recorded still exists (design 0021's compatibility cases, which this one
         # includes, gained more since: they are checked by its own fixture)
         self.assertEqual(sorted(set(fixture) - set(now)), [])
+        engines = ["python", "rust"] if weir.engine() == "rust" else ["python"]
+        phase1 = 0
         for name, d in fixture.items():
+            if d.get("phase1"):
+                phase1 += 1
+                self.assertIsNone(d["text"])
+                self.assertTrue(now[name]["text"] and now[name]["saved"], name)
+                for key in ("fingerprint", *(f"{what}_{e}" for what in ("bars", "trades", "snapshot") for e in engines)):
+                    want = d.get(key.replace("_rust", "_python"))
+                    if want is not None:
+                        with self.subTest(case=name, key=key):
+                            self.assertEqual(now[name].get(key), want, f"{name}: `{key}` differs from phase 1's")
+                continue
             for key, value in d.items():
                 if key.endswith("_rust") and weir.engine() != "rust":
                     continue
@@ -1770,6 +1783,7 @@ class Compatibility(unittest.TestCase):
                     continue
                 with self.subTest(case=name, key=key):
                     self.assertEqual(now[name].get(key), value)
+        self.assertGreaterEqual(phase1, 18)
 
     def test_bars_have_one_schema(self):
         plain = hand([bar(100), bar(100)])[0]
