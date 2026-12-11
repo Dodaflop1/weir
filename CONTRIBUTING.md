@@ -56,6 +56,20 @@ python -m venv /tmp/w && /tmp/w/bin/pip install dist/*.whl pandas
 /tmp/w/bin/python scripts/run_installed_tests.py .
 ```
 
+## Docs
+
+The docs site (design 0035) is built with Sphinx from `docs/`, by the `docs` workflow on every pull request; the built site is an artifact of the run. To build it yourself:
+
+```bash
+python -m pip install -r docs/requirements.txt
+python -m sphinx -W --keep-going -b html docs docs/_build/html   # then open docs/_build/html/index.html
+```
+
+- **The README is shown, not copied.** A page such as `docs/guides/scan.md` holds a `{readme-section}` with a README heading, and shows the README from that heading to the next one at its level. Rewording or removing a README heading fails the build, naming the heading: change the page to match. `tests/test_docs.py` checks that every line of the README is on exactly one page.
+- **Case studies and this file are included whole** (`{include}`), from where they are.
+- **Links are written for GitHub**, relative to the file they're in. The build rewrites them (`docs/_ext/repo_links.py`): to the page that shows the file, to a page under `docs/`, or to the file on GitHub at the commit built. A link to a file that doesn't exist fails the build.
+- **Design docs in `docs/design/` are built in place** under Internals; a new one appears there by itself.
+
 ## Releasing
 
 Publishing to PyPI uses [trusted publishing](https://docs.pypi.org/trusted-publishers/): the workflow proves its identity to PyPI with a short-lived GitHub token, so no PyPI API token is stored anywhere.
