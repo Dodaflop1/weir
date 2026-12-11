@@ -2408,7 +2408,7 @@ mod tests {
     fn fully_funded_longs() -> Option<String> {
         let quarter = TickScale::new(1, 4);
         let mut residues = 0;
-        for capital in [10_000.0, 9_999.37, 12_345.678, 7_777.77, 31_415.9265] {
+        for capital in [10_000.0, 9_999.37, 12_345.678, 7_777.77, 31_415.926_5] {
             for px in 300..420 {
                 let mut p = mparams(0.0, 2.0, 1.0, 0.0, 0.0007, 0.0);
                 p[4] = capital;

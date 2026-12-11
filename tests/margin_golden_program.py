@@ -134,7 +134,7 @@ def _inputs(s, df):
     """Each input's column, as the engine receives it: tick counts for a ticked price, µs for the clock."""
     from weir import ticks
     idx = df.index.get_level_values(0) if isinstance(df.index, pd.MultiIndex) else df.index
-    us = idx.asi8 // 1000 if idx.asi8 is not None else None
+    us = np.asarray(idx.as_unit("us").asi8)
     arrays = []
     for name, ty in s.inputs:
         if name == "_t":
