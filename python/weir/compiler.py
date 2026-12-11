@@ -1159,9 +1159,9 @@ class Signal:
         return [n for n, _ in self.inputs if n in checks.OHLC]
 
     def _data_warnings(self, layout: "Layout") -> None:
-        """W0930-W0933, from the checks started when ``layout`` was laid out, called after the engine has run
-        (they run beside it). A sweep warns from them for each setting that shares the layout, as each setting run
-        alone would."""
+        """W0930-W0933, from the checks made when ``layout`` was laid out, warned after the engine has run (with
+        W0934, which reads the run). A sweep warns from them for each setting that shares the layout, as each
+        setting run alone would."""
         dc = layout.cache.get("checks")
         for f in dc.bars if dc is not None else ():
             checks.warn(f)

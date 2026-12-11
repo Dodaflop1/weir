@@ -258,25 +258,18 @@ class DataChecks:
     """A strategy's or portfolio's checks of its data, made once per layout:
     ``bars`` (the W0930-W0933 findings), and for W0934 the ``volume`` column
     (None without a numeric one), its ``dry`` rows (zero, negative or
-    missing), the delisting flags ``delist`` (None for one instrument without
-    them) and ``where``, all in the layout's row order.
+    missing; found on first use), the delisting flags ``delist`` (None for one
+    instrument without them) and ``where``, all in the layout's row order."""
 
-    The checks run on a thread of their own, started here: the engine releases
-    the GIL while it runs (a ctypes call), so they cost a backtest little more
-    than their start (design 0028, §10). ``bars`` and ``dry`` wait for them;
-    ``join()`` waits without reading."""
+    __slots__ = ("bars", "volume", "delist", "where", "_dry")
 
-    __slots__ = ("volume", "delist", "where", "_bars", "_dry", "_error", "_job")
-
-    def __init__(self, src: dict, names, where: Where, us=None, clock: str | None = None, index=None):
+    def __init__(self, src: dict, names, where: Where, us=None, clock: str | None = None):
         self.where = where
         p = {n: frames.as_float64(src[n], n) for n in names if n in src}
+        self.bars = bars(p, where, us, clock)
         self.volume = numeric(src.get(VOLUME), VOLUME)
         self.delist = np.asarray(src["_delist"], dtype=float) if "_delist" in src else None
-        self._bars = self._dry = self._error = None
-        self._job = threading.Thread(target=self._check, args=(p, us, clock, index), name="weir-data-checks",
-                                     daemon=True)
-        self._job.start()
+        self._dry = None
 
     @classmethod
     def single(cls, src: dict, names, index, clock: str | None, us) -> "DataChecks":
@@ -284,36 +277,13 @@ class DataChecks:
         ``clock`` (in microseconds), or else a pandas ``DatetimeIndex``."""
         if us is not None:
             return cls(src, names, Where.single(frames.time_values(src[clock])), us, clock)
-        return cls(src, names, Where.single(index), index=index)
-
-    def _check(self, p, us, clock, index) -> None:
-        try:
-            if index is not None:
-                us = _index_us(index)
-            self._bars = bars(p, self.where, us, clock)
-            if self.volume is not None:
-                self._dry = _dry(self.volume)
-        except BaseException as e:  # noqa: BLE001 - raised where the findings are read
-            self._error = e
-
-    def join(self) -> None:
-        """Wait for the checks (a sweep's parent, before it forks its workers)."""
-        job = self._job
-        if job is not None:
-            job.join()
-            self._job = None
-        if self._error is not None:
-            raise self._error
-
-    @property
-    def bars(self) -> list:
-        self.join()
-        return self._bars
+        return cls(src, names, Where.single(index), _index_us(index))
 
     @property
     def dry(self) -> np.ndarray:
         """The rows whose volume is NaN, zero or negative (found once: a sweep's settings share them)."""
-        self.join()
+        if self._dry is None:
+            self._dry = _dry(self.volume)
         return self._dry
 
 

@@ -15,18 +15,16 @@ of its bars at zero, so W0934 has fills to find. It times, best of ``--repeat``:
   panel, and on the same panel with 10% of the bars missing their low, where
   every one of them is a false candidate the exact pass clears (§3.2);
 - W0934 on a strategy's bars, with the 1% of dry bars and with none;
-- a strategy backtest and a portfolio backtest, with the time the backtest's
-  own thread spends in the checks during that same run (starting them,
-  waiting for their thread, W0934): what a backtest pays, against the
-  design's budget of 1% (D10). The checks' thread runs beside the engine,
-  which releases the GIL. Running the backtest with and without the checks
-  and subtracting doesn't work: two runs of a 1-second backtest differ by
-  more than 1% from noise alone;
+- a strategy backtest and a portfolio backtest, with the time spent in the
+  checks during that same run (each check function wrapped in a timer):
+  what a backtest pays, against the design's budget of 1% (D10). Running the
+  backtest with and without the checks and subtracting doesn't work: two
+  runs of a 1-second backtest differ by more than 1% from noise alone;
 - ``weir.check_data`` on the panel (the load, W0901 and the bar checks);
 - one instrument: ``--rows`` 1-minute bars (2,000,000 by default), the bar
-  checks alone (W0930 on the index and W0931-W0933, as their thread runs
-  them), the strategy's backtest, and the time its thread spends in the
-  checks, on data with 1% of the bars dry and on data with none.
+  checks alone (W0930 on the index and W0931-W0933), the strategy's
+  backtest, and the time spent in the checks during it, on data with 1% of
+  the bars dry and on data with none, each run on a fresh index.
 """
 
 import argparse
@@ -58,12 +56,11 @@ def best(fn, repeat: int) -> float:
 
 
 class _Timed:
-    """Wraps what a backtest calls of ``checks``, adding up the time its own thread spends there: starting the
-    checks, waiting for their thread (``join``), and W0934. The checks' thread runs beside the engine, so the
-    rest of its time is hidden behind the engine's (outer calls only: W0934 waits inside itself)."""
+    """Wraps what a backtest calls of ``checks``, adding up the time spent there: the bar checks (``DataChecks``,
+    with one instrument's index test) and W0934 (outer calls only: one check may call another)."""
 
     def __init__(self, checks):
-        self.targets = [(checks.DataChecks, "__init__"), (checks.DataChecks, "join"), (checks, "strategy_fills"),
+        self.targets = [(checks.DataChecks, "single"), (checks.DataChecks, "__init__"), (checks, "strategy_fills"),
                         (checks, "portfolio_fills")]
         self.seconds, self.depth = 0.0, 0
 
@@ -128,14 +125,13 @@ def run(T: int, N: int, density: float, repeat: int, engine: str, rows_single: i
     add("load: panel.grid(panel.from_long(df, {}))", best(lambda: panel.grid(panel.from_long(df, {})), repeat))
     add("signal backtest (no check)", best(lambda: sig.backtest(df, engine=engine), repeat))
     add("bar checks W0931-W0933 (and reading `volume`)",
-        best(lambda: checks.DataChecks(long.src, names, where).join(), repeat))
+        best(lambda: checks.DataChecks(long.src, names, where), repeat))
     add("bar checks, 10% of the bars missing their low",
-        best(lambda: checks.DataChecks(long_nl.src, names, where_nl).join(), repeat), f"{cand:,} false candidates")
+        best(lambda: checks.DataChecks(long_nl.src, names, where_nl), repeat), f"{cand:,} false candidates")
     col = lambda name: res.bars[name].to_numpy()  # noqa: E731
     fills = int(sum(np.count_nonzero(~np.isnan(col(c))) for c in ("entry_price", "exit_price", "exit2_price")))
-    def fills_of(d):  # the dry rows (found on the checks' thread in a backtest), then W0934
-        d.join()
-        d._dry = checks._dry(d.volume)
+    def fills_of(d):  # each timed run finds the dry rows afresh, as a backtest does once
+        d._dry = None
         return checks.strategy_fills(col, d, None)
 
     add("W0934 on the strategy's bars, 1% of the bars dry", best(lambda: fills_of(dc), repeat), f"{fills:,} fills")
@@ -151,7 +147,7 @@ def run(T: int, N: int, density: float, repeat: int, engine: str, rows_single: i
             if t < total:
                 total, inside = t, tm.seconds
         add(f"{label} backtest", total)
-        add(f"{label} backtest: its thread in the checks", inside, f"{100 * inside / total:.2f}% of the backtest")
+        add(f"{label} backtest: inside the checks", inside, f"{100 * inside / total:.2f}% of the backtest")
     add("weir.check_data(df)", best(lambda: weir.check_data(df), repeat), f"{R:,} rows")
     single(rows_single, repeat, engine, add)
     return rows, R
@@ -190,9 +186,9 @@ def single(R: int, repeat: int, engine: str, add) -> None:
     for _ in range(repeat):
         index = fresh(df).index
         t0 = time.perf_counter()
-        checks.DataChecks.single(src, list(checks.OHLC), index, None, None).join()
+        checks.DataChecks.single(src, list(checks.OHLC), index, None, None)
         alone = min(alone, time.perf_counter() - t0)
-    add("one instrument: the checks alone (their thread's work, a fresh index)", alone, f"{R:,} rows")
+    add("one instrument: the bar checks alone (a fresh index)", alone, f"{R:,} rows")
     clean = df.assign(volume=df["volume"].clip(lower=1.0))
     for label, frame in (("1% of the bars dry", df), ("none dry", clean)):
         total, inside = math.inf, math.inf
@@ -205,7 +201,7 @@ def single(R: int, repeat: int, engine: str, add) -> None:
             if t < total:
                 total, inside = t, tm.seconds
         add(f"one instrument, {label}: strategy backtest", total)
-        add(f"one instrument, {label}: its thread in the checks", inside,
+        add(f"one instrument, {label}: inside the checks", inside,
             f"{100 * inside / total:.2f}% of the backtest")
 
 

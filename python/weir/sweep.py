@@ -926,8 +926,7 @@ class _Dispatcher:
         if self.pool is None and self.mode == "processes" and self.method == "fork" and not self.buffer:
             with warnings.catch_warnings():  # each setting warns from the shared layout in its worker
                 warnings.simplefilter("ignore", WeirWarning)
-                layout = _layout(self.ctx, built[0], built[1], _digest(built[1]))
-                built[0]._data_warnings(layout)  # and the checks' thread ends before the workers are forked
+                _layout(self.ctx, built[0], built[1], _digest(built[1]))
         self.buffer.append((i, setting, built if self.mode == "threads" else None))
         if len(self.buffer) >= self.window:
             self._flush()
@@ -1140,7 +1139,6 @@ class _Holdings:
             warnings.simplefilter("ignore", WeirWarning)
             layout = prog._prepare(sw._data, {**sw._cols, **extra})
             out = prog._run(layout, _engine(sw._engine, prog.ir))
-            prog._data_warnings(layout)  # the checks' thread ends here
         names = list(prog.output_names)
         pos = {n: j for j, n in enumerate(names)}
         is_pf = isinstance(prog, Portfolio)

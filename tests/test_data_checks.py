@@ -149,20 +149,18 @@ class Gate(unittest.TestCase):
         want = {c: int(m.sum()) for c, m in checks.exact(self.p).items()}
         self.assertNotEqual(got, want)
 
-    def test_the_checks_thread(self):
-        """The checks run beside the engine: reading the findings waits for them, and an error on their thread is
-        raised there, in the caller's thread."""
+    def test_an_error_in_the_checks_is_raised(self):
+        """The checks run on the backtest's own thread: an error in them is raised there, as it happens."""
         df = single_frame(17)
         src = {k: df[k] for k in df.columns}
         dc = checks.DataChecks.single(src, list(OHLC), df.index, None, None)
         self.assertEqual(dc.bars, [])
         self.assertEqual(len(dc.dry), 0)
         with mock.patch.object(checks, "bars", side_effect=RuntimeError("boom")):
-            dc = checks.DataChecks.single(src, list(OHLC), df.index, None, None)
             with self.assertRaisesRegex(RuntimeError, "boom"):
-                dc.join()
+                checks.DataChecks.single(src, list(OHLC), df.index, None, None)
             with self.assertRaisesRegex(RuntimeError, "boom"):
-                dc.bars
+                crosser_one.backtest(df)
 
     def test_missing_prices_are_never_flagged(self):
         """NaN is a missing bar: an all-NaN bar, and NaN next to good prices, report nothing."""
