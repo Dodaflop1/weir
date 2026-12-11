@@ -1,0 +1,6 @@
+# weir.ta frozen outputs (design 0019, D10). Never regenerate this file.
+function wma
+convention tradingview
+outputs wma_9 wma_20
+clean rows 600 first_defined 8 19 sha256 34ac01e67f13069d63683b1b32539d71fe29a343a612635f05a01023a2d773ea
+gaps rows 600 first_defined 8 19 sha256 07cdc3051d7ec890ed9b5aa51dd33e11fa0cc601add8714886db2d1d7f331e53
