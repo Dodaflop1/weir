@@ -13,8 +13,13 @@
 //! - Rejected calls (wrong input or output counts, a backwards or NaN
 //!   timestamp, too few lanes) allocate nothing and leave the state
 //!   unchanged: the next outputs equal an untouched clone's, bit for bit.
-//! - The one documented exception: an unreserved time window allocates only
-//!   on a tick where it holds more points than it ever has before.
+//! - The documented exceptions: an unreserved time window allocates only
+//!   on a tick where it holds more points than it ever has before; a count
+//!   window longer than 4,096 ticks allocates only during its first `n`
+//!   steps (LUC-107), for every count-window kernel, and never after them,
+//!   in a clone, or in a stream restored from a snapshot taken during or
+//!   after them. Loading a program with windows of 999,999,999 ticks reserves
+//!   kilobytes, not gigabytes.
 //! - Snapshots: `snapshot_len` and `snapshot_into` a big-enough buffer
 //!   allocate nothing (`restore` may), for streams and panels.
 //! - A live portfolio (design 0015, D13) that trades, on the golden panels
@@ -33,7 +38,7 @@ mod common;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use common::{golden_files, random_program, random_rows, Rng, KINDS};
+use common::{golden_files, long_windows, random_program, random_rows, Rng, KINDS};
 use weir_signals::{PanelStream, Program, Stream, TickError};
 
 struct Counting;
@@ -42,28 +47,31 @@ thread_local! {
     // both per thread, so tests running on other threads never count here
     static ARMED: Cell<bool> = const { Cell::new(false) };
     static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
+    // the bytes asked for (a reallocation counts its new size)
+    static BYTES: Cell<u64> = const { Cell::new(0) };
 }
 
-fn count() {
+fn count(size: usize) {
     // `try_with`: the allocator can run while thread-locals are torn down
     if ARMED.try_with(Cell::get).unwrap_or(false) {
         let _ = ALLOCATIONS.try_with(|n| n.set(n.get() + 1));
+        let _ = BYTES.try_with(|n| n.set(n.get() + size as u64));
     }
 }
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count();
+        count(layout.size());
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        count();
+        count(layout.size());
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        count();
+        count(new_size);
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 
@@ -82,6 +90,13 @@ fn allocations<R>(f: impl FnOnce() -> R) -> (R, u64) {
     let r = f();
     ARMED.with(|a| a.set(false));
     (r, ALLOCATIONS.with(Cell::get) - before)
+}
+
+/// How many bytes `f` asks for on this thread (each allocation's size).
+fn bytes<R>(f: impl FnOnce() -> R) -> (R, u64) {
+    let before = BYTES.with(Cell::get);
+    let (r, _) = allocations(f);
+    (r, BYTES.with(Cell::get) - before)
 }
 
 const TICKS: usize = 10_000;
@@ -568,4 +583,126 @@ fn a_bust_portfolio_liquidates_without_allocating() {
         liquidations += orders.iter().filter(|&&q| q != 0.0).count() * usize::from(out[k - 1] == 1.0);
     }
     assert_eq!(liquidations, 3, "A and B at the bust, then B again"); // stopped is the last output
+}
+
+/// The windows of `long_windows` in the warm-up test: the boundary of the
+/// 4,096 ticks reserved at load (4,096 is also where `rmin`/`rmax`'s deque
+/// needs one point more than the window, 4,097), and a window well past it.
+const LONG: [usize; 4] = [4095, 4096, 4097, 10_000];
+
+/// `ticks` rows of `(x, y)` for `long_windows(n)`: awkward values (NaN now
+/// and then), with a falling run of `n` values in `x` from tick `n` on, so
+/// `rmax`'s deque fills to the whole window after its warm-up.
+fn long_rows(rng: &mut Rng, n: usize, ticks: usize) -> Vec<f64> {
+    let mut rows = Vec::with_capacity(2 * ticks);
+    for i in 0..ticks {
+        let x = if (n..2 * n).contains(&i) { 1e6 - i as f64 } else { rng.value() };
+        rows.push(x);
+        rows.push(rng.value());
+    }
+    rows
+}
+
+/// Feed `rows` to `stream`; the allocations.
+fn feed(stream: &mut Stream, rows: &[f64]) -> u64 {
+    let mut out = vec![0.0; stream.program().outputs().len()];
+    let (res, allocs) = allocations(|| {
+        for row in rows.chunks(2) {
+            stream.update_into(row, &mut out)?;
+        }
+        Ok::<(), TickError>(())
+    });
+    res.unwrap();
+    allocs
+}
+
+#[test]
+fn a_long_count_window_allocates_only_while_it_warms_up() {
+    for n in LONG {
+        long_count_window_allocates_only_while_it_warms_up(n);
+    }
+}
+
+fn long_count_window_allocates_only_while_it_warms_up(n: usize) {
+    let program = Program::from_ir(&long_windows(n)).unwrap();
+    let k = program.outputs().len();
+    let mut rng = Rng::new(8);
+    let rows = long_rows(&mut rng, n, 2 * n + TICKS);
+    let (warm, live) = rows.split_at(4 * n); // the warm-up, then the falling run
+    let mid = 2 * (n / 2); // halfway through the warm-up: past the first growth, before the last
+    let mut stream = program.stream();
+    let warmup_allocs = feed(&mut stream, &warm[..mid]);
+    let early_snapshot = stream.snapshot();
+    let warmup_allocs = warmup_allocs + feed(&mut stream, &warm[mid..2 * n]);
+    if n <= 4096 {
+        assert_eq!(warmup_allocs, 0, "window {n}: reserved whole at load, it allocated {warmup_allocs} times warming up");
+    } else {
+        // the windows grow, by doubling: a few times per kernel, not once a tick
+        assert!(warmup_allocs > 0 && warmup_allocs < 200, "window {n}: {warmup_allocs} allocations warming up");
+    }
+    let full_snapshot = stream.snapshot();
+    let allocs = feed(&mut stream, &warm[2 * n..]);
+    assert_eq!(allocs, 0, "window {n}: {allocs} allocations in the {n} ticks after the warm-up (rmax's deque filling)");
+    let mut clone = stream.clone();
+    let mut restored = Stream::restore(&program, &full_snapshot).unwrap();
+    let allocs = feed(&mut restored, &warm[2 * n..]);
+    assert_eq!(allocs, 0, "window {n}: {allocs} allocations in a stream restored from a full window");
+    // restored halfway through the warm-up: it may grow until its windows are full, never after
+    let mut early = Stream::restore(&program, &early_snapshot).unwrap();
+    let allocs = feed(&mut early, &warm[mid..2 * n]);
+    if n <= 4096 {
+        assert_eq!(allocs, 0, "window {n}: {allocs} allocations finishing the warm-up after a restore");
+    }
+    let allocs = feed(&mut early, &warm[2 * n..]);
+    assert_eq!(allocs, 0, "window {n}: {allocs} allocations after the warm-up, restored halfway through it");
+    let mut outs = [vec![0.0; k], vec![0.0; k], vec![0.0; k], vec![0.0; k]];
+    let mut out = vec![0.0; k];
+    for row in live.chunks(2) {
+        let (res, allocs) = allocations(|| {
+            stream.update_into(row, &mut outs[0])?;
+            out[0] = stream.update(row)?; // `update` too
+            clone.update_into(row, &mut outs[1])?;
+            restored.update_into(row, &mut outs[2])?;
+            early.update_into(row, &mut outs[3])?;
+            Ok::<(), TickError>(())
+        });
+        res.unwrap();
+        assert_eq!(allocs, 0, "window {n}: {allocs} allocations on a tick after the warm-up");
+        for o in &outs[1..] {
+            assert_eq!(bits(o), bits(&outs[0]), "window {n}: a clone or a restored stream continues bit for bit");
+        }
+        // keep them in step with `stream`'s extra `update`
+        clone.update(row).unwrap();
+        restored.update(row).unwrap();
+        early.update(row).unwrap();
+    }
+    let now = stream.snapshot();
+    for s in [clone.snapshot(), restored.snapshot(), early.snapshot()] {
+        assert!(s == now, "window {n}: the same state gives the same snapshot bytes");
+    }
+}
+
+#[test]
+fn loading_a_huge_window_reserves_no_gigabytes() {
+    // the largest window a file may declare, for every count-window kernel
+    let text = long_windows(999_999_999);
+    let (res, loaded) = bytes(|| {
+        let program = Program::from_ir(&text)?;
+        let mut stream = program.stream();
+        let mut panel = program.panel_stream();
+        for i in 0..1000 {
+            let x = f64::from(i % 17) - 8.0;
+            stream.update(&[x, 0.5 * x])?;
+            panel.update(&[x, 0.5 * x, -x, 1.0], &[true, true], &mut [0.0; 32])?;
+        }
+        let mut out = vec![0.0; 16 * 100];
+        let cols = [vec![1.0; 100], vec![2.0; 100]];
+        program.backtest(&[&cols[0], &cols[1]], &mut out)?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    });
+    res.unwrap();
+    // 16 kernels at 4,096 points a ring (two for `rco`, and `rord`'s sorted
+    // window), in a program, a stream, two lanes and a backtest: a few MB, not
+    // the 8 to 16 GB a window each reserved before (LUC-107)
+    assert!(loaded < 64 << 20, "{loaded} bytes to load and run a program with 999,999,999-tick windows");
 }
