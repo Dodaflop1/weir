@@ -1,0 +1,24 @@
+weir-ir 7
+signal tr
+input 0 high Price
+input 1 low Price
+input 2 close Price
+output 0 tr_default Price
+output 1 tr_true Price
+output 2 tr_false Price
+inputs 3
+nodes 13
+input 0 1 0.0
+input 0 1 1.0
+sub 2 0 1 0
+input 0 1 2.0
+lag 1 3 1 1.0
+sub 2 0 4 0
+abs 1 5 0
+max2 2 2 6 0
+sub 2 1 4 0
+abs 1 8 0
+max2 2 7 9 0
+isnan 1 4 0
+where 3 11 2 10 0
+outputs 3 10 12 10

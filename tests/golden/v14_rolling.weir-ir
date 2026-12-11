@@ -1,0 +1,120 @@
+# design 0019's rolling operators (IR 14): order statistics, co-moments and regression, mean deviation, weighted sums, count and time windows, on a timeframe
+weir-ir 14
+writer weir-signals 0.6.0
+signal v14_rolling
+input 0 t Time time
+input 1 a Ratio
+input 2 b Ratio
+input 3 p Ratio
+input 4 q Ratio
+output 0 med5 Ratio
+output 1 med4 Ratio
+output 2 q_linear Ratio
+output 3 q_lower Ratio
+output 4 q_higher Ratio
+output 5 q_nearest Ratio
+output 6 q_midpoint Ratio
+output 7 q_nrank Ratio
+output 8 rank_avg Ratio
+output 9 rank_min_desc Ratio
+output 10 rank_max_pct Ratio
+output 11 t_med Ratio
+output 12 t_linear Ratio
+output 13 t_nrank Ratio
+output 14 t_rank_pct Ratio
+output 15 t_rank_max Ratio
+output 16 cov_ab Ratio
+output 17 corr_ab Ratio
+output 18 cov_pq Ratio
+output 19 corr_pq Ratio
+output 20 slope Ratio
+output 21 intercept Ratio
+output 22 fitted Ratio
+output 23 residual Ratio
+output 24 r2 Ratio
+output 25 row_slope Ratio
+output 26 row_fitted Ratio
+output 27 row_residual Ratio
+output 28 row_r2 Ratio
+output 29 t_corr Ratio
+output 30 t_cov_ab Ratio
+output 31 tim_slope Ratio
+output 32 tim_fitted Ratio
+output 33 tim_r2 Ratio
+output 34 tx_slope Ratio
+output 35 tx_intercept Ratio
+output 36 tx_r2 Ratio
+output 37 mdev_p Ratio
+output 38 mdev_a Ratio
+output 39 wsum_p Ratio
+output 40 wsum_a Ratio
+output 41 on_med Ratio
+output 42 on_corr Ratio
+output 43 on_slope Ratio
+output 44 xs_rank Ratio
+inputs 5
+lanes 1
+nodes 62
+input 0 1 1.0
+rord 1 0 7 0.0 5.0 0.0 0.0 0.0 1.0 0.0
+rord 1 0 7 0.0 4.0 0.0 0.0 0.0 1.0 0.0
+rord 1 0 7 1.0 7.0 0.3 0.0 0.0 1.0 0.0
+rord 1 0 7 1.0 6.0 0.0 1.0 0.0 1.0 0.0
+rord 1 0 7 1.0 6.0 0.55 2.0 0.0 1.0 0.0
+rord 1 0 7 1.0 5.0 0.375 3.0 0.0 1.0 0.0
+rord 1 0 7 1.0 8.0 0.9 4.0 0.0 1.0 0.0
+rord 1 0 7 1.0 10.0 0.07 5.0 0.0 1.0 0.0
+rord 1 0 7 2.0 6.0 0.0 0.0 0.0 1.0 0.0
+rord 1 0 7 2.0 6.0 0.0 0.0 1.0 0.0 0.0
+input 0 1 2.0
+rord 1 11 7 2.0 9.0 0.0 0.0 2.0 1.0 1.0
+input 0 1 0.0
+trord 2 0 13 7 0.0 5000000.0 0.0 0.0 0.0 1.0 0.0
+trord 2 0 13 7 1.0 8000000.0 0.9 0.0 0.0 1.0 0.0
+trord 2 11 13 7 1.0 8000000.0 0.19 5.0 0.0 1.0 0.0
+trord 2 0 13 7 2.0 6000000.0 0.0 0.0 0.0 1.0 1.0
+trord 2 11 13 7 2.0 10000000.0 0.0 0.0 2.0 0.0 0.0
+rco 2 11 0 3 0.0 6.0 1.0
+rco 2 11 0 3 1.0 6.0 1.0
+input 0 1 4.0
+input 0 1 3.0
+rco 2 21 22 3 0.0 20.0 1.0
+rco 2 21 22 3 1.0 20.0 1.0
+rco 2 21 22 3 2.0 20.0 1.0
+rco 2 21 22 3 3.0 20.0 1.0
+rco 2 21 22 3 4.0 20.0 1.0
+rco 2 21 22 3 5.0 20.0 1.0
+rco 2 21 22 3 6.0 20.0 1.0
+const 0 1 nan
+rco 2 21 30 3 2.0 12.0 0.0
+rco 2 21 30 3 4.0 12.0 0.0
+rco 2 21 30 3 5.0 12.0 0.0
+rco 2 21 30 3 6.0 12.0 0.0
+trco 3 21 22 13 3 1.0 30000000.0 1.0
+trco 3 11 0 13 3 0.0 12000000.0 1.0
+const 0 1 nan
+trco 3 21 37 13 3 2.0 30000000.0 0.0
+const 0 1 1000000.0
+mul 2 38 39 0
+trco 3 21 37 13 3 4.0 30000000.0 0.0
+trco 3 21 37 13 3 6.0 30000000.0 0.0
+trco 3 11 0 13 3 2.0 20000000.0 1.0
+trco 3 11 0 13 3 3.0 20000000.0 1.0
+trco 3 11 0 13 3 6.0 20000000.0 1.0
+rmdev 1 22 1 14.0
+rmdev 1 0 1 5.0
+rwsum 1 22 5 4.0 0.1 0.2 0.3 0.4
+rwsum 1 0 4 3.0 0.5 -1.0 2.0
+tf 2 22 13 6 1.0 0.0 60000000.0 0.0 1000000.0 -1.0
+tf 2 13 13 6 6.0 0.0 60000000.0 0.0 1000000.0 -1.0
+rord 1 50 7 0.0 3.0 0.0 0.0 0.0 1.0 0.0 on 51
+tf 2 11 13 6 1.0 0.0 60000000.0 0.0 1000000.0 -1.0
+tf 2 0 13 6 1.0 0.0 60000000.0 0.0 1000000.0 -1.0
+rco 2 53 54 3 1.0 3.0 1.0 on 51
+tf 2 21 13 6 1.0 0.0 60000000.0 0.0 1000000.0 -1.0
+const 0 1 nan
+rco 2 56 57 3 2.0 4.0 0.0 on 51
+const 0 1 nan
+const 0 1 nan
+cs_rank 3 24 59 60 1 1.0
+outputs 45 1 2 3 4 5 6 7 8 9 10 12 14 15 16 17 18 19 20 23 24 25 26 27 28 29 31 32 33 34 35 36 40 41 42 43 44 45 46 47 48 49 52 55 58 61

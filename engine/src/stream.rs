@@ -46,6 +46,7 @@ fn step_op(op: &mut Op, i: usize, vals: &mut [f64], inputs: &[f64], overflow: &m
         Op::Fixed(k, a, b) => k.step(vals[*a], b.map_or(NAN, |i| vals[i]), overflow, row),
         Op::Tw(k, a, t) => k.step(vals[*a], vals[*t]),
         Op::Tf(k, x, t) => k.step(vals[*x], vals[*t]),
+        Op::Co(k, y, x, t) => k.step(vals[*y], vals[*x], t.map_or(NAN, |t| vals[t])),
         Op::Gated(g) => {
             // a node on a higher timeframe (design 0018, D7): it steps where its gate is true and holds otherwise
             let g: &mut Gated = g;
@@ -70,8 +71,8 @@ fn step_op(op: &mut Op, i: usize, vals: &mut [f64], inputs: &[f64], overflow: &m
         }
         Op::Broker(b) => {
             let b: &mut Broker = b;
-            let mut args = [0.0f64; broker::N_ARGS];
-            for (r, &c) in args.iter_mut().zip(&b.args) {
+            let mut args = [NAN; broker::N_ARGS_CAPACITY];
+            for (r, &c) in args.iter_mut().zip(b.args()) {
                 *r = vals[c];
             }
             b.step_with_overflow(&args, overflow, row);
