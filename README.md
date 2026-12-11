@@ -332,7 +332,7 @@ Check which engine you got:
 python -c "import weir; print(weir.engine())"   # "rust", or "python" for the reference engine
 ```
 
-Set `WEIR_ENGINE=python` to force the reference engine. If the Rust engine is missing or fails to load, Weir warns once (a `WeirWarning` saying why) and runs on the reference engine; `WEIR_ENGINE=python` chooses it without the warning.
+Set `WEIR_ENGINE=python` to force the reference engine. If the Rust engine is missing or fails to load, Weir warns once (a `weir.EngineWarning` saying why) and runs on the reference engine; `WEIR_ENGINE=python` chooses it without the warning.
 
 ### From a checkout
 
