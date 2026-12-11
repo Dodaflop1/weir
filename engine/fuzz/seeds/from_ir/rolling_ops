@@ -1,0 +1,25 @@
+weir-ir 14
+writer weir-tests 0
+signal rolling
+input 0 x Ratio
+input 1 y Ratio
+input 2 t Time time
+output 0 a Ratio
+output 1 b Ratio
+output 2 c Ratio
+output 3 d Ratio
+output 4 e Ratio
+output 5 f Ratio
+inputs 3
+nodes 10
+input 0 1 0.0
+input 0 1 1.0
+input 0 1 2.0
+rord 1 0 7 1.0 5.0 0.07 5.0 0.0 1.0 0.0
+trord 2 1 2 7 2.0 5000000.0 0.0 0.0 2.0 0.0 1.0
+const 0 1 nan
+rco 2 1 5 3 4.0 6.0 0.0
+trco 3 1 0 2 3 6.0 10000000.0 1.0
+rmdev 1 0 1 4.0
+rwsum 1 1 4 3.0 0.25 -1.0 2.0
+outputs 6 3 4 6 7 8 9
