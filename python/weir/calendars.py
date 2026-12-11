@@ -333,7 +333,10 @@ class Calendar:
         if k is None:
             if self._source is not None:
                 import hashlib
-                h = hashlib.sha256(b"".join(np.ascontiguousarray(a).tobytes() for a in self._source)).hexdigest()
+                # explicit little-endian int64, so the digest (part of session_close's identity) can't depend on
+                # the machine's byte order
+                h = hashlib.sha256(b"".join(np.ascontiguousarray(a, dtype="<i8").tobytes()
+                                            for a in self._source)).hexdigest()
                 k = ("exchange", self.name, self.tz, self.start, self.end, h)
             else:
                 k = (self.kind, self.name, self.tz, self.start, self.end, tuple(sorted(self._regular.items())),
@@ -1102,7 +1105,9 @@ def session_ends(table: Table, us) -> np.ndarray:
         bad = us[ok][(us[ok] < t_lo) | (us[ok] >= t_hi)][0]
         raise ValueError(f"timestamp {_iso(bad)} is outside calendar {table.calendar.name!r}, which "
                          f"`session_close(..., calendar=)` reads: it covers {_iso(t_lo)} to {_iso(t_hi)}. "
-                         "Give the calendar a range that covers the data (`Calendar(..., start=, end=)`)")
+                         + ("Give the calendar a range that covers the data: "
+                            + (f"`Calendar.exchange({table.calendar.name!r}, start=, end=)`"
+                               if table.calendar._source is not None else "`Calendar(..., start=, end=)`")))
     k0 = table._years_near(lo)
     k1 = min(table.last_year, (EPOCH + _dt.timedelta(microseconds=int(hi) + 3 * DAY_US)).year)
     ps, pe, be = [], [], []
