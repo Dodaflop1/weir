@@ -1,8 +1,8 @@
 """0.6.0 snapshots of programs with calendar fields (LUC-115).
 
-A program whose calendar fields are all 0.6.0's, in UTC, keeps 0.6.0's text and fingerprint, so its 0.6.0
-live snapshot still loads, on both engines, and continues with the same values. One with a field in another
-time zone now names it in its fingerprint, so its 0.6.0 snapshot is refused, with an explanation. The
+0.6.0's text didn't name a program's calendar fields, so it couldn't tell `hour(t)` from `minute(t)`, nor one
+time zone from another. Every program with calendar fields now names them, so all their 0.6.0 live snapshots
+are refused, on both engines, with an explanation; loading one could restore another program's state. The
 snapshots were recorded by Weir 0.6.0 (tests/fixtures/make_v060_snapshots.py)."""
 
 import json
@@ -27,15 +27,14 @@ class Snapshots060(unittest.TestCase):
     def test_the_fixture_is_from_060(self):
         self.assertEqual(FIXTURE["weir"], "0.6.0")
 
-    def test_a_utc_program_restores_and_continues(self):
+    def test_a_utc_program_is_refused_and_explained(self):
         s = programs()["utc_hour"]
-        rec = FIXTURE["programs"]["utc_hour"]
-        t, close = FIXTURE["ticks"]["t"], FIXTURE["ticks"]["close"]
         for engine in ENGINES:
             with self.subTest(engine=engine):
-                live = weir.load_state(s, bytes.fromhex(rec["state"]), engine=engine)
-                got = [float(live.update(t=u, close=c)) for u, c in zip(t[30:], close[30:])]
-                self.assertEqual(got, rec["after"])
+                with self.assertRaises(weir.WrongProgramError) as e:
+                    weir.load_state(s, bytes.fromhex(FIXTURE["programs"]["utc_hour"]["state"]), engine=engine)
+                self.assertIn("saved by Weir 0.6.0", str(e.exception))
+                self.assertIn("warmup", str(e.exception))
 
     def test_another_time_zone_is_refused_and_explained(self):
         s = programs()["ny_close"]

@@ -950,7 +950,8 @@ def _explained(signal, e: "WrongProgramError") -> "WrongProgramError":
     if legacy is None or e.found != legacy:
         return e
     return WrongProgramError(e.expected, e.found, (
-        f"the snapshot was saved by Weir 0.6.0, before a program's calendar fields (their time zone or calendar) "
-        f"were part of its identity, so 0.6.0 couldn't tell this program from one with other time zones; it is "
-        f"refused (fingerprint {e.found:016x}, now {e.expected:016x}). Restart the stream by replaying its "
-        f"history instead: `live = signal.live(...)`, then `live.warmup(log)`"))
+        f"the snapshot was saved by Weir 0.6.0, before a program's calendar fields (which ones it reads, and their "
+        f"time zone) were part of its identity: 0.6.0 couldn't tell this program from one reading other fields "
+        f"(`minute(t)` for `hour(t)`, say), so the snapshot may be another program's and is refused (fingerprint "
+        f"{e.found:016x}, now {e.expected:016x}). Restart the stream by replaying its history instead: "
+        f"`live = signal.live(...)`, then `live.warmup(log)`"))

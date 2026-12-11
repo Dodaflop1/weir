@@ -354,6 +354,25 @@ def close_strategy(cal=None, tz=NY):
     return st
 
 
+FIELDS = {"hour": weir.hour, "minute": weir.minute, "weekday": weekday, "month": weir.month}
+
+
+def field_strategy(f="hour"):
+    from weir import Orders, strategy
+
+    @strategy
+    def st(t: Time, open: Price, high: Price, low: Price, close: Price):
+        return Orders(entry=where(FIELDS[f](t, "UTC") >= 3.0, 1.0, 0.0), exit=FIELDS[f](t, "UTC") < 3.0)
+    return st
+
+
+def field_signal(f="hour"):
+    @signal
+    def s(t: Time) -> Ratio:
+        return FIELDS[f](t)
+    return s
+
+
 class Identity(unittest.TestCase):
     """Re-review of #147: programs that differ only in `calendar=` (or, in the fixed form, `tz=`) must be
     different programs: different fingerprints, a snapshot of one refused by the other, and no sharing in a
@@ -407,12 +426,34 @@ class Identity(unittest.TestCase):
         self.assertEqual(len(set(res.table["fingerprint"])), 2)
 
     def test_a_sweep_over_time_zones_runs_each(self):
-        """UTC keeps 0.6.0's text (its 0.6.0 snapshots still load); the other zones name theirs: all differ."""
         res = self.sweep_rows({"tz": ["UTC", NY, "Europe/London"]})
         self.assertTrue(res.table["same_as"].isna().all(), res.table)
         self.assertEqual(len(set(res.table["fingerprint"])), 3)
-        self.assertTrue(close_strategy(tz="UTC").ir.to_text().startswith("weir-ir 4"))
-        self.assertTrue(close_strategy(tz=NY).ir.to_text().startswith("weir-ir 7"))
+
+    def test_a_sweep_over_calendar_fields_runs_each(self):
+        """Final check of #147: in UTC, programs differing only in which field they read were one program."""
+        px = pd.DataFrame({"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5},
+                          index=pd.date_range("2026-11-23", "2026-11-28", freq="5min", tz="UTC"))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            res = weir.sweep(field_strategy, px, grid={"f": ["hour", "minute", "weekday", "month"]}, workers=1,
+                             freq="D")
+        self.assertTrue(res.table["same_as"].isna().all(), res.table)
+        self.assertEqual(len(set(res.table["fingerprint"])), 4)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            alone = field_strategy("minute").backtest(px)
+        self.assertEqual(res.table.loc[1, "trades"], len(alone.trades))
+
+    def test_an_hour_snapshot_is_refused_by_a_minute_program(self):
+        idx = pd.date_range("2026-11-23", periods=40, freq="5min", tz="UTC")
+        for engine in ENGINES:
+            live = field_signal("hour").live(engine=engine)
+            for u in idx[:20]:
+                live.update(t=u)
+            with self.subTest(engine=engine):
+                with self.assertRaises(weir.WrongProgramError):
+                    weir.load_state(field_signal("minute"), live.state_bytes(), engine=engine)
 
 
 class RowsThatDontFit(unittest.TestCase):
