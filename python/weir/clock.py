@@ -121,8 +121,8 @@ def calendar_field(field: str, tz: str, us: np.ndarray) -> np.ndarray:
     from zoneinfo import ZoneInfo
 
     if field in ("session_end", "to_session_end"):
-        from .calendars import get_table, session_ends
-        end = session_ends(get_table(int(tz.rsplit("#", 1)[1])), us)
+        from .calendars import session_ends, session_table
+        end = session_ends(session_table(tz), us)
         return end if field == "session_end" else end - np.asarray(us, dtype=np.float64)
 
     # always zoneinfo's rules (older pandas would pick pytz for a string), so every install agrees

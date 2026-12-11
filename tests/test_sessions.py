@@ -335,6 +335,113 @@ class CalendarClose(unittest.TestCase):
                 self.assertEqual(codes(fn), [code])
 
 
+def close_signal(cal=None, tz=NY):
+    @signal
+    def closes(t: Time) -> Ratio:
+        if cal is not None:
+            return where(session_close(t, bar="1h", calendar=cal), 1.0, 0.0)
+        return where(session_close(t, "16:00", tz, bar="1h"), 1.0, 0.0)
+    return closes
+
+
+def close_strategy(cal=None, tz=NY):
+    from weir import Orders, strategy
+
+    @strategy
+    def st(t: Time, open: Price, high: Price, low: Price, close: Price):
+        c = session_close(t, bar="1h", calendar=cal) if cal is not None else session_close(t, "11:00", tz, bar="1h")
+        return Orders(entry=where(session_open(t, "09:30", tz), 1.0, 0.0), exit_on_close=c)
+    return st
+
+
+class Identity(unittest.TestCase):
+    """Re-review of #147: programs that differ only in `calendar=` (or, in the fixed form, `tz=`) must be
+    different programs: different fingerprints, a snapshot of one refused by the other, and no sharing in a
+    sweep. The identity is in the program's text, without the process-local table id."""
+
+    def setUp(self):
+        self.cals = [ny_calendar(), weir.Calendar.session("Europe/London", "08:00", "16:30", start="2023-06-01",
+                                                          end="2025-12-31"), "FX"]
+
+    def test_a_fingerprint_per_calendar_and_time_zone(self):
+        from weir import snapshot
+        texts = [close_signal(c).program_text() for c in self.cals]
+        texts += [close_signal(tz=z).program_text() for z in (NY, "Europe/London")]
+        fps = [snapshot.fingerprint(t) for t in texts]
+        self.assertEqual(len(set(fps)), len(fps))
+        self.assertFalse(any("#" in t for t in texts))   # no table id in the text
+        self.assertEqual(snapshot.fingerprint(close_signal(ny_calendar()).program_text()), fps[0])
+
+    def test_the_fingerprint_is_the_same_in_another_process(self):
+        import subprocess
+        from weir import snapshot
+        code = ("import sys, warnings; sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[2]); "
+                "from test_sessions import close_signal; from weir import snapshot; "
+                "print(snapshot.fingerprint(close_signal('FX').program_text()))")
+        out = subprocess.run([sys.executable, "-c", code, os.path.join(HERE, "..", "python"), HERE],
+                             capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(int(out.stdout.split()[-1]), snapshot.fingerprint(close_signal("FX").program_text()))
+
+    def test_a_snapshot_is_refused_by_another_calendar(self):
+        idx = regular_hours(days=3)
+        for engine in ENGINES:
+            live = close_signal(self.cals[0]).live(engine=engine)
+            for u in idx[:8]:
+                live.update(t=u)
+            state = live.state_bytes()
+            with self.subTest(engine=engine):
+                with self.assertRaises(weir.WrongProgramError):
+                    weir.load_state(close_signal(self.cals[1]), state, engine=engine)
+                weir.load_state(close_signal(ny_calendar()), state, engine=engine)   # the same calendar loads
+
+    def sweep_rows(self, grid):
+        px = pd.DataFrame({"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5}, index=regular_hours(days=40))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return weir.sweep(close_strategy, px, grid=grid, workers=1, freq="D")
+
+    def test_a_sweep_over_calendars_runs_each(self):
+        res = self.sweep_rows({"cal": self.cals[:2]})
+        self.assertTrue(res.table["same_as"].isna().all(), res.table)
+        self.assertEqual(len(set(res.table["fingerprint"])), 2)
+
+    def test_a_sweep_over_time_zones_runs_each(self):
+        res = self.sweep_rows({"tz": [NY, "Europe/London"]})
+        self.assertTrue(res.table["same_as"].isna().all(), res.table)
+        self.assertEqual(len(set(res.table["fingerprint"])), 2)
+
+
+class BarArgument(unittest.TestCase):
+    """Re-review of #147: `bar=` that isn't a duration (None, a bare number) is W0301 in both forms, not an
+    AttributeError; numpy's timedelta64 is a duration."""
+
+    def test_bad_bars_are_diagnosed(self):
+        cal = ny_calendar()
+        for bar in (None, 300, 1.5, np.timedelta64("NaT", "m")):
+            def fixed(t: Time):
+                return where(session_close(t, "16:00", NY, bar=bar), 1.0, 0.0)
+
+            def calendar(t: Time):
+                return where(session_close(t, bar=bar, calendar=cal), 1.0, 0.0)
+
+            for fn in (fixed, calendar):
+                with self.subTest(bar=repr(bar), form=fn.__name__):
+                    self.assertEqual(codes(fn), ["W0301"])
+
+    def test_numpy_timedelta_is_a_duration(self):
+        idx = regular_hours(days=3)
+        want = make(NY, "09:30", "16:00", "1h").backtest(t=idx)["close"].to_numpy()
+
+        @signal
+        def np_bar(t: Time) -> Ratio:
+            return where(session_close(t, "16:00", NY, bar=np.timedelta64(1, "h")), 1.0, 0.0)
+
+        self.assertTrue((np.asarray(np_bar.backtest(t=idx)) == want).all())
+        self.assertEqual(list(calendar_close(ny_calendar(), bar=np.timedelta64(60, "m")).backtest(t=idx)["close"]),
+                         list(want))
+
+
 class Causality(unittest.TestCase):
     def test_session_close_never_reads_the_next_row(self):
         """Change everything after row k, timestamps included (the next bar

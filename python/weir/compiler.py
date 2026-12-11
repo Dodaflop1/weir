@@ -280,6 +280,11 @@ class IR:
             lines = [f"weir-ir {PORTFOLIO_IR_VERSION}", *self.declarations()]
         elif self.account:
             lines = [f"weir-ir {ACCOUNT_IR_VERSION}", *self.declarations()]
+        elif self.derived:
+            # calendar fields (which can't be saved): declare the inputs, so that each field's identity (field,
+            # time zone or calendar, as its input's name) is in the text and the fingerprint. Without it, two
+            # programs differing only in `tz=` or `calendar=` were one program to snapshots and sweeps (LUC-115)
+            lines = [f"weir-ir {SAVED_IR_VERSION}", *self.declarations()]
         else:
             version = IR_VERSION if self.lanes else 5 if self.ticked else 4
             lines = [f"weir-ir {version}"]

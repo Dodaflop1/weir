@@ -1066,6 +1066,26 @@ def table_for(calendar: Calendar, kind: str, period: float, hours: str = "regula
     return _TABLES[i]
 
 
+_SESSION_TABLES: dict = {}   # "<calendar>@<digest>" -> a "1D" table's id, for session_close(..., calendar=)
+
+
+def register_session_table(table: Table) -> str:
+    """The name ``session_close(..., calendar=)``'s hidden fields give ``table``'s
+    calendar: its name and a digest of its key (sessions, holidays, early
+    closes, an exchange's schedule), stable from process to process, so that
+    two calendars are two programs (different text and fingerprint) and the
+    same calendar is one."""
+    import hashlib
+    name = "_".join(str(table.calendar.name).split())
+    key = f"{name}@{hashlib.sha256(repr(table.calendar.key).encode()).hexdigest()[:16]}"
+    _SESSION_TABLES[key] = table.id
+    return key
+
+
+def session_table(key: str) -> Table:
+    return get_table(_SESSION_TABLES[key])
+
+
 def session_ends(table: Table, us) -> np.ndarray:
     """For ``session_close(..., calendar=)``: the end of the bucket of ``table``
     that holds each timestamp (inside one of its parts), NaN for a timestamp
@@ -1076,8 +1096,13 @@ def session_ends(table: Table, us) -> np.ndarray:
     ok = ~np.isnan(us)
     if not ok.any():
         return out
-    table.check(us[ok], "t")
     lo, hi = float(us[ok].min()), float(us[ok].max())
+    t_lo, t_hi = table.bounds()
+    if lo < t_lo or hi >= t_hi:
+        bad = us[ok][(us[ok] < t_lo) | (us[ok] >= t_hi)][0]
+        raise ValueError(f"timestamp {_iso(bad)} is outside calendar {table.calendar.name!r}, which "
+                         f"`session_close(..., calendar=)` reads: it covers {_iso(t_lo)} to {_iso(t_hi)}. "
+                         "Give the calendar a range that covers the data (`Calendar(..., start=, end=)`)")
     k0 = table._years_near(lo)
     k1 = min(table.last_year, (EPOCH + _dt.timedelta(microseconds=int(hi) + 3 * DAY_US)).year)
     ps, pe, be = [], [], []

@@ -988,6 +988,14 @@ def _duration_us(w, fname: str, loc, what: str = "window") -> float | None:
         us = float(m.group(1)) * US[unit]
     elif isinstance(w, _dt.timedelta):
         us = w / _dt.timedelta(microseconds=1)
+    elif type(w).__name__ == "timedelta64":   # numpy's, e.g. np.timedelta64(5, "m")
+        import numpy as np
+        us = float(w / np.timedelta64(1, "us")) if not np.isnat(w) else math.nan
+    elif not isinstance(w, Expr):
+        report(Diagnostic("W0301", f"`{fname}` {what} must be a duration, found {w!r}", loc, f"{what} = {w!r}",
+                          example + (["a bare number has no unit: write `\"5min\"` or `minutes(5)`"]
+                                     if isinstance(w, (int, float)) and not isinstance(w, bool) else [])))
+        return None
     else:
         if w.ty != Duration:
             report(Diagnostic("W0301", f"`{fname}` {what} must be a duration, found `{w.ty.name}`", loc,
@@ -1837,8 +1845,9 @@ def days(n) -> Expr:
 CALENDAR_FIELDS = ("year", "month", "day_of_month", "weekday", "hour", "minute", "minute_of_day", "local_date",
                    "time_of_day", "session_end", "to_session_end")
 # `session_end` / `to_session_end` (`session_close(..., calendar=)`): the close of the calendar's session
-# holding the row, and the µs left to it (NaN outside every session). Their "time zone" names the calendar's
-# "1D" table, `"<label> #<table id>"`.
+# holding the row, and the µs left to it (NaN outside every session). Their "time zone" names the calendar,
+# `"<name>@<digest of its key>"` (`calendars.register_session_table`), so it reaches the program's text and
+# fingerprint without the process-local table id.
 TIMEZONES: list[str] = []
 
 
@@ -2001,7 +2010,7 @@ def _calendar_close(t, at, tz, bar, calendar, loc) -> Expr:
         return _poison(loc)
     if bar_us is None:
         return _poison(loc)
-    key = f"{tab.label} #{tab.id}"
+    key = cals.register_session_table(tab)   # "<calendar>@<digest>": the calendar's identity, no process-local id
     if key not in TIMEZONES:
         TIMEZONES.append(key)
     tz_i = float(TIMEZONES.index(key))
