@@ -1140,13 +1140,7 @@ class PlantedBugs(unittest.TestCase):
             self.causality_holds()  # one bar late is causal: only the oracle sees it
         self.oracle_holds()
 
-    def test_two_events_in_one_bar_stepped_once(self):
-        real = engine_py.event_program_columns
-
-        def last_per_bar(nodes, columns, E, overflow=None):
-            # steps the event program on only the last event of each run of equal times
-            cols = real(nodes, columns, E, overflow)
-            return cols
+    def test_two_events_in_one_bar_counted_once(self):
         real_reads = engine_py.EventReads.column
 
         def once(self, params):
