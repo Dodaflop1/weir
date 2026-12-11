@@ -320,11 +320,11 @@ class Portfolio(Signal):
         checks.warn(checks.portfolio_fills(out.bars, layout.cache["checks"]))  # W0934 (design 0028, D6)
         return out
 
-    def _columns(self, data, cols):
-        """One instrument never delists, unless the data says so (as ``_backtest_one``)."""
+    def _read(self, data, cols):
+        """One instrument never delists, unless the data says so."""
         if self.DELIST_INPUT not in cols and not _has(data, self.DELIST_INPUT):
             cols = {**cols, self.DELIST_INPUT: np.zeros(_length(data, cols))}
-        return super()._columns(data, cols)
+        return super()._read(data, cols)
 
     def _backtest_one(self, data, cols, engine) -> tuple:
         """One instrument: ``(PortfolioResult, layout)``."""

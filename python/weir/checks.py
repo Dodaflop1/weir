@@ -22,12 +22,13 @@ run on the candidates only, usually none.
 
 from __future__ import annotations
 
-import functools
+import contextlib
 import os
 import sys
+import threading
 import warnings
 from dataclasses import dataclass, field
-from functools import reduce
+from functools import cache, reduce
 
 import numpy as np
 
@@ -62,16 +63,20 @@ class Finding:
 
 class Where:
     """How flagged rows are ordered in time and named. One instrument's rows
-    are in time order, named by the index (or ``row i``); a panel's are its
-    long rows, ordered by (timestamp, lane) and named ``'AAPL' at <time>``
-    (the timestamp labels are read only then)."""
+    are in time order, named by ``labels`` (its index, or the column its
+    timestamps come from; else ``row i``); a panel's are its long rows,
+    ordered by (timestamp, lane) and named ``'AAPL' at <time>`` (the timestamp
+    labels are read only then)."""
 
     def __init__(self, labels=None, g=None, long=None):
         self.labels, self.g, self.long = labels, g, long
 
     @classmethod
-    def single(cls, index) -> "Where":
-        return cls(labels=index if hasattr(index, "__getitem__") and not isinstance(index, frames.Native) else None)
+    def single(cls, labels) -> "Where":
+        """``labels``: a pandas index, a column of timestamps, or None (or a Polars / Arrow frame's ``Native``)."""
+        if labels is None or isinstance(labels, frames.Native):
+            return cls()
+        return cls(labels=getattr(labels, "array", labels))  # a pandas Series by position, not by its index
 
     @classmethod
     def of_panel(cls, long, g) -> "Where":
@@ -102,19 +107,21 @@ def candidates(p: dict) -> np.ndarray:
     report, from whichever of open, high, low and close ``p`` holds.
 
     With a high and a low, a bar passes only if ``0 < low <= min(open, close)
-    <= max(open, close) <= high < inf`` over its present prices; a missing low
-    or high always makes it a candidate (the exact pass decides it). Without
-    both, only W0933 applies, and the gate is exact."""
+    <= max(open, close) <= high < inf`` over its present prices: one mask of
+    good bars, inverted. A missing low or high, or a bar missing both its open
+    and its close, always makes it a candidate (the exact pass decides it).
+    Without both a high and a low, only W0933 applies, and the gate is exact."""
     h, l = p.get("high"), p.get("low")
     if h is not None and l is not None:
-        cand = h < l
-        cand |= ~(l > 0)
-        cand |= ~(h < np.inf)
+        good = l > 0
+        good &= h < np.inf
         body = [p[k] for k in ("open", "close") if k in p]
-        if body:  # fmax / fmin skip a NaN, so a missing open doesn't hide a close above the high
-            cand |= reduce(np.fmax, body) > h
-            cand |= reduce(np.fmin, body) < l
-        return cand
+        if body:  # fmin / fmax skip a NaN, so a missing open doesn't hide a close above the high
+            good &= l <= reduce(np.fmin, body)
+            good &= reduce(np.fmax, body) <= h
+        else:
+            good &= l <= h
+        return ~good
     xs = list(p.values())
     cand = reduce(np.fmin, xs) <= 0
     cand |= reduce(np.fmax, xs) == np.inf
@@ -156,7 +163,7 @@ def _bad_price(p: dict, r: int) -> tuple:
 
 def _outside(p: dict, r: int) -> tuple:
     l, h = p["low"][r], p["high"][r]
-    return next((k, p[k][r]) for k in ("open", "close") if k in p and not l <= p[k][r] <= h)
+    return next((k, p[k][r]) for k in ("open", "close") if k in p and (p[k][r] < l or p[k][r] > h))
 
 
 def _describe(code: str, p: dict, n: int, r: int, where: Where) -> tuple:
@@ -180,19 +187,36 @@ def _describe(code: str, p: dict, n: int, r: int, where: Where) -> tuple:
             "code; otherwise these are vendor placeholders")
 
 
-def bars(p: dict, where: Where, us=None) -> list:
-    """W0930 (when ``us``, one instrument's timestamps, is given) and
-    W0931-W0933 on the price columns in ``p`` (name -> (R,) float64)."""
+def repeats(us) -> np.ndarray:
+    """The rows whose timestamp an earlier row already has (sorted or not), in row order."""
+    d = np.diff(us)
+    if not np.any(d < 0):
+        return np.flatnonzero(d == 0) + 1
+    order = np.argsort(us, kind="stable")
+    t = us[order]
+    return np.sort(order[1:][t[1:] == t[:-1]])
+
+
+def w0930(rows: np.ndarray, where: Where, clock: str | None = None) -> Finding:
+    """W0930 for ``rows``, the bars that repeat an earlier bar's timestamp (``clock``: the column it is in)."""
+    n = len(rows)
+    of = "" if clock is None else f" in `{clock}`"
+    return Finding("W0930", n, (
+        f"{n} {_s(n, 'bar repeats', 'bars repeat')} an earlier bar's timestamp{of}, first at "
+        f"{where.name(where.first(rows))}"), (
+        "Two bars at one time are usually a file appended twice or local timestamps across a DST change. Drop the "
+        "duplicates, or stamp the bars in UTC"), rows)
+
+
+def bars(p: dict, where: Where, us=None, clock: str | None = None) -> list:
+    """W0930 (when ``us``, one instrument's timestamps, is given; ``clock``:
+    the column they come from, None for the index) and W0931-W0933 on the
+    price columns in ``p`` (name -> (R,) float64)."""
     found = []
     if us is not None and len(us) > 1:
-        dup = np.flatnonzero(np.diff(us) == 0) + 1  # the second bar of each pair
+        dup = repeats(us)
         if len(dup):
-            n = len(dup)
-            found.append(Finding("W0930", n, (
-                f"{n} {_s(n, 'bar shares', 'bars share')} a timestamp with the bar before {_s(n, 'it', 'them')}, "
-                f"first at {where.name(where.first(dup))}"), (
-                "Two bars at one time are usually a file appended twice or local timestamps across a DST change. "
-                "Drop the duplicates, or stamp the bars in UTC"), dup))
+            found.append(w0930(dup, where, clock))
     if not p:
         return found
     idx = candidate_rows(p)
@@ -210,18 +234,26 @@ def bars(p: dict, where: Where, us=None) -> list:
 class DataChecks:
     """A strategy's or portfolio's checks of its data, made once per layout:
     ``bars`` (the W0930-W0933 findings), and for W0934 the ``volume`` column
-    (None without one), the delisting flags ``delist`` (None for one
+    (None without a numeric one), the delisting flags ``delist`` (None for one
     instrument without them) and ``where``, all in the layout's row order."""
 
     __slots__ = ("bars", "volume", "delist", "where", "_dry")
 
-    def __init__(self, src: dict, names, where: Where, us=None):
+    def __init__(self, src: dict, names, where: Where, us=None, clock: str | None = None):
         self.where = where
         p = {n: frames.as_float64(src[n], n) for n in names if n in src}
-        self.bars = bars(p, where, us)
-        self.volume = frames.as_float64(src[VOLUME], VOLUME) if VOLUME in src else None
+        self.bars = bars(p, where, us, clock)
+        self.volume = numeric(src.get(VOLUME), VOLUME)
         self.delist = np.asarray(src["_delist"], dtype=float) if "_delist" in src else None
         self._dry = None
+
+    @classmethod
+    def single(cls, src: dict, names, index, clock: str | None, us) -> "DataChecks":
+        """One instrument: W0930 reads ``us``, the program's clock input
+        ``clock`` (in microseconds), or else a pandas ``DatetimeIndex``."""
+        if us is not None:
+            return cls(src, names, Where.single(frames.time_values(src[clock])), us, clock)
+        return cls(src, names, Where.single(index), _index_us(index))
 
     @property
     def dry(self) -> np.ndarray:
@@ -231,9 +263,49 @@ class DataChecks:
         return self._dry
 
 
+def numeric(col, name: str):
+    """``col`` as float64, or None when it is missing or not numeric (the
+    checks read a `volume` column the program may not use: text there is not
+    an error)."""
+    if col is None:
+        return None
+    try:
+        return frames.as_float64(col, name)
+    except (TypeError, ValueError):
+        return None
+
+
+def _index_us(index):
+    """A pandas ``DatetimeIndex``'s timestamps for W0930, or None: not one, or
+    sorted with no repeats (pandas finds that in one pass and keeps it on the
+    index, so a second backtest on the same frame pays nothing)."""
+    if not _is_datetime(index) or (index.is_monotonic_increasing and index.is_unique):
+        return None
+    return index.asi8
+
+
+_SINK = threading.local()
+
+
+@contextlib.contextmanager
+def collecting():
+    """Gather this thread's data-check warnings into a list instead of warning
+    (a sweep on threads, which can't catch warnings: that changes process-wide
+    state)."""
+    _SINK.found = found = []
+    try:
+        yield found
+    finally:
+        _SINK.found = None
+
+
 def warn(finding: Finding | None) -> None:
     """Warn at the user's call: the first frame outside the weir package."""
     if finding is None:
+        return
+    found = getattr(_SINK, "found", None)
+    if found is not None:
+        found.append(finding.message)
         return
     f, level = sys._getframe(0), 1
     while f is not None and os.path.abspath(f.f_code.co_filename).startswith(_PKG_DIR):
@@ -244,31 +316,44 @@ def warn(finding: Finding | None) -> None:
 # --- W0934: fills on bars with zero or missing volume -------------------------------------------------------
 _NOTHING_TRADED = ("Nothing traded on those bars, so the fill price is a vendor's placeholder, often the previous "
                    "close. ")
-_TAIL = _NOTHING_TRADED + "Pass `capacity=Capacity(...)` to refuse such fills (design 0021), or drop the bars"
-_TAIL_CAPACITY = _NOTHING_TRADED + ("These are open fills sized by the decision bar's volume (design 0021 D1) and "
-                                    "forced closes, which `capacity=` doesn't refuse; drop the bars if no trade could "
-                                    "have happened there")
-_TAIL_PORTFOLIO = _NOTHING_TRADED + "Drop the bars, or fill them from a source with trades"
+_TAILS = {
+    None: _NOTHING_TRADED + "Pass `capacity=Capacity(...)` to refuse such fills (design 0021), or drop the bars",
+    "decision": _NOTHING_TRADED + ("These are open fills sized by the decision bar's volume (design 0021 D1) and "
+                                   "forced closes, which `capacity=` doesn't refuse; drop the bars if no trade could "
+                                   "have happened there"),
+    "fill_bar": _NOTHING_TRADED + ("These are forced closes, which `capacity=` doesn't refuse (design 0021 D7); drop "
+                                   "the bars if no trade could have happened there"),
+    "portfolio": _NOTHING_TRADED + "Drop the bars, or fill them from a source with trades",
+}
 
 
-def _fills(slots, total, where: Where, tail: str) -> Finding | None:
-    """W0934 from ``slots``, the fills on dry bars, each ``(rows, price, kind,
-    forced)``: their long rows, prices, a function naming the fill at position
-    j, and which are forced; ``total()`` counts every fill, dry or not. At a row
-    with several fills, the first slot's names the first occurrence."""
-    flagged = np.concatenate([s[0] for s in slots])
-    n = len(flagged)
+@dataclass
+class _DryFills:
+    """One kind of fill on bars with zero or missing volume: the long rows, the
+    prices, each fill's name (``entry``, ``stop``, ``rebalance``, ...), and
+    which are forced."""
+    rows: np.ndarray
+    price: np.ndarray
+    kind: np.ndarray
+    forced: np.ndarray
+
+
+def _fills(groups: list, total, where: Where, tail: str) -> Finding | None:
+    """W0934 from ``groups`` (``_DryFills``, in the order that names a row's
+    fill when it has several); ``total()`` counts every fill, dry or not."""
+    rows = np.concatenate([g.rows for g in groups])
+    n = len(rows)
     if not n:
         return None
-    r = where.first(flagged)
-    rows, price, kind, _ = next(s for s in slots if np.any(s[0] == r))
+    r = where.first(rows)
     j = int(np.flatnonzero(rows == r)[0])
-    forced = sum(int(np.count_nonzero(s[3])) for s in slots)
+    price, kind = np.concatenate([g.price for g in groups])[j], np.concatenate([g.kind for g in groups])[j]
+    forced = int(sum(np.count_nonzero(g.forced) for g in groups))
     total = total()
     return Finding(FILL_CODE, n, (
         f"{n} of {total} fills ({100.0 * n / total:.1f}%) were on bars with zero or missing volume, first at "
-        f"{where.name(r)} ({kind(j)} at {_num(price[j])}); {forced} of them {_s(forced, 'was', 'were')} forced "
-        "(delisting closes or liquidations)"), tail, np.unique(flagged))
+        f"{where.name(r)} ({kind} at {_num(price)}); {forced} of them {_s(forced, 'was', 'were')} forced "
+        "(delisting closes or liquidations)"), tail, np.unique(rows))
 
 
 def _dry(volume) -> np.ndarray:
@@ -279,35 +364,39 @@ def _present(x) -> int:
     return len(x) - int(np.count_nonzero(np.isnan(x)))
 
 
-_STRATEGY_FILLS = (("entry_price", None), ("exit_price", "exit_reason"), ("exit2_price", "exit2_reason"))
+def _names(codes, names: dict, default: str) -> np.ndarray:
+    return np.array([names.get(c, default) for c in codes], dtype=object)
 
 
-def strategy_fills(col, dc: DataChecks, capacity: bool, rows=None) -> Finding | None:
+_STRATEGY_PRICES = ("entry_price", "exit_price", "exit2_price")
+
+
+def strategy_fills(col, dc: DataChecks, capacity, rows=None) -> Finding | None:
     """W0934 for a strategy. ``col(name)`` is a broker column over ``rows`` (the
-    long rows it holds, e.g. only those with a fill; None: every row). Entries,
-    exits and second exits each count; a liquidation, and a close on a
-    delisting row, are forced. Only the bars with zero or missing volume are
-    read, and the fills are counted only when one of them has one."""
+    long rows it holds, e.g. only those with a fill; None: every row);
+    ``capacity`` its ``Capacity`` or None. Entries, exits and second exits each
+    count; a liquidation, and a close on a delisting row, are forced. Only the
+    bars with zero or missing volume are read, and the fills are counted only
+    when one of them has one."""
     from .orders import EXIT_REASONS  # orders imports this module
 
     if dc.volume is None:
         return None
-    col = functools.cache(col)  # each column once: its dry rows, then (if any filled) its count
+    col = cache(col)  # each column once: its dry rows, then (if any filled) its count
     k = dc.dry if rows is None else _dry(dc.volume[rows])  # positions in `rows`
     at = k if rows is None else rows[k]  # their long rows
     delisting = dc.delist[at] != 0.0 if dc.delist is not None else np.zeros(len(k), dtype=bool)
-    slots = []
-    for price, reason in _STRATEGY_FILLS:
+    px = col("entry_price")[k]
+    m = np.flatnonzero(~np.isnan(px))
+    groups = [_DryFills(at[m], px[m], np.full(len(m), "entry", dtype=object), np.zeros(len(m), dtype=bool))]
+    for price, reason in (("exit_price", "exit_reason"), ("exit2_price", "exit2_reason")):
         px = col(price)[k]
         m = np.flatnonzero(~np.isnan(px))
-        if reason is None:
-            slots.append((at[m], px[m], lambda j: "entry", np.zeros(len(m), dtype=bool)))
-            continue
         why = col(reason)[k][m]
-        slots.append((at[m], px[m], lambda j, why=why: EXIT_REASONS.get(why[j], "exit"),
-                      (why == engine_py.LIQUIDATION) | ((why == engine_py.CLOSE) & delisting[m])))
-    return _fills(slots, lambda: sum(_present(col(p)) for p, _ in _STRATEGY_FILLS), dc.where,
-                  _TAIL_CAPACITY if capacity else _TAIL)
+        groups.append(_DryFills(at[m], px[m], _names(why, EXIT_REASONS, "exit"),
+                                (why == engine_py.LIQUIDATION) | ((why == engine_py.CLOSE) & delisting[m])))
+    tail = _TAILS[None if capacity is None else capacity.open_from]
+    return _fills(groups, lambda: sum(_present(col(p)) for p in _STRATEGY_PRICES), dc.where, tail)
 
 
 def portfolio_fills(bars, dc: DataChecks) -> Finding | None:
@@ -321,10 +410,11 @@ def portfolio_fills(bars, dc: DataChecks) -> Finding | None:
     m = np.flatnonzero(~np.isnan(qty))
     why = reason[m]
     d = np.flatnonzero(~np.isnan(bars["delist_qty"].to_numpy()[k]))
-    slots = [(k[m], price[m], lambda j: engine_py.FILL_REASONS.get(why[j], "fill"), why != engine_py.FILL_REBALANCE),
-             (k[d], bars["delist_price"].to_numpy()[k][d], lambda j: "delist", np.ones(len(d), dtype=bool))]
-    return _fills(slots, lambda: sum(_present(bars[c].to_numpy()) for c in ("fill_qty", "delist_qty")), dc.where,
-                  _TAIL_PORTFOLIO)
+    groups = [_DryFills(k[m], price[m], _names(why, engine_py.FILL_REASONS, "fill"), why != engine_py.FILL_REBALANCE),
+              _DryFills(k[d], bars["delist_price"].to_numpy()[k][d], np.full(len(d), "delist", dtype=object),
+                        np.ones(len(d), dtype=bool))]
+    return _fills(groups, lambda: sum(_present(bars[c].to_numpy()) for c in ("fill_qty", "delist_qty")), dc.where,
+                  _TAILS["portfolio"])
 
 
 # --- weir.check_data -------------------------------------------------------------------------------------------
@@ -385,14 +475,25 @@ def _codes(ignore) -> frozenset:
     return ignore
 
 
+_TIME = "time"
+
+
 def _column_names(columns) -> dict:
+    """Each column ``check_data`` reads -> its name in the data, and the names the user gave (refused if absent)."""
     names = {n: n for n in OHLC + (VOLUME,)}
     for k, v in (columns or {}).items():
-        if k not in names:
-            raise ValueError(f"columns= maps {k!r}, which is not one of {list(names)}: give each of them the name "
-                             "it has in the data, e.g. columns={\"close\": \"Adj Close\"}")
+        if k not in names and k != _TIME:
+            raise ValueError(f"columns= maps {k!r}, which is not one of {list(names) + [_TIME]}: give each of them "
+                             "the name it has in the data, e.g. columns={\"close\": \"Adj Close\"}")
         names[k] = v
     return names
+
+
+def _given(src: dict, names: dict, columns) -> None:
+    missing = {k: v for k, v in (columns or {}).items() if v not in src}
+    if missing:
+        raise ValueError(f"columns= names {missing}, but the data has no such column; available: "
+                         f"{sorted(map(str, src))}")
 
 
 def check_data(data, *, columns=None, ignore=(), strict=False) -> CheckReport:
@@ -402,59 +503,98 @@ def check_data(data, *, columns=None, ignore=(), strict=False) -> CheckReport:
     Polars, Arrow, or a dict of arrays), a long panel indexed by (timestamp,
     instrument), or a dict of wide frames. Columns are found by name
     (``open``, ``high``, ``low``, ``close``, ``volume``); ``columns=`` maps
-    other names, e.g. ``{"close": "Adj Close"}``.
+    other names, e.g. ``{"close": "Adj Close"}``, and ``"time"`` names one
+    instrument's timestamp column (else its ``DatetimeIndex`` is read).
 
-    Runs W0930 (bars sharing a timestamp: one instrument with a
-    DatetimeIndex), W0931-W0933 (broken bars) and, on a panel, W0901
-    (probably survivor-only), and returns a ``CheckReport``. It doesn't warn:
-    the call is the request. ``ignore=`` drops codes from the report;
-    ``strict=True`` raises a ``ValueError`` listing every finding instead."""
+    Runs W0930 (bars repeating a timestamp: one instrument's, or a long
+    panel's (timestamp, instrument) pairs, which a backtest refuses),
+    W0931-W0933 (broken bars) and, on a panel, W0901 (probably
+    survivor-only), and returns a ``CheckReport``. It doesn't warn: the call
+    is the request. ``ignore=`` drops codes from the report; ``strict=True``
+    raises a ``ValueError`` listing every finding instead."""
     ignore = _codes(ignore)
     names = _column_names(columns)
     kind = panel.kind(data, {})
-    us = None
+    us, clock_name, found = None, None, []
     if kind is not None:
-        long = panel.from_long(data, {}) if kind == panel.LONG else panel.from_wide(data, {})
-        g = panel.grid(long)  # the panel's own errors: a duplicate pair, an instrument's rows out of order
+        keep = None
+        if kind == panel.LONG and data.index.has_duplicates:  # W0930: reported, then checked without them
+            repeated = data.index.duplicated()
+            keep = np.flatnonzero(~repeated)
+            found.append(w0930(np.flatnonzero(repeated), _PairsWhere(data.index)))
+        frame = data if keep is None else data.iloc[keep]
+        long = panel.from_long(frame, {}) if kind == panel.LONG else panel.from_wide(frame, {})
+        g = panel.grid(long)  # the panel's other errors: an instrument's rows out of time order
         src, where = long.src, Where.of_panel(long, g)
+        _given(src, names, {k: v for k, v in (columns or {}).items() if k != _TIME})
         T, N = g.shape
         first = g.first_rows
-        facts = {"rows": len(long), "instruments": N,
-                 "start": long.level0[first[0]] if T else None, "end": long.level0[first[-1]] if T else None,
+        facts = {"instruments": N, "start": long.level0[first[0]] if T else None,
+                 "end": long.level0[first[-1]] if T else None,
                  "delisted": int(np.count_nonzero(g.last < T - 1 - max(1, T // 100)))}
         survivor = panel.survivor_only(g)
-        extra = [] if survivor is None else [_survivor(survivor, N)]
+        if survivor is not None:
+            found.append(_survivor(survivor, N))
 
         def take(rows):
             if kind == panel.LONG:
                 return data.iloc[rows]
-            return _frame({k: src[names[k]] for k in names if names[k] in src}, rows, long.index[rows])
+            return _frame({k: src[names[k]] for k in OHLC + (VOLUME,) if names[k] in src}, rows, long.index[rows])
     else:
+        keep = None
         src, index = frames.source(data)
-        where = Where.single(index)
-        if is_datetime(index) and len(index):
-            us = clock.to_us(index, "the index")
-        facts = {"rows": None, "instruments": None, "start": index[0] if us is not None else None,
-                 "end": index[-1] if us is not None else None, "delisted": None}
-        extra = []
+        _given(src, names, columns)
+        if _TIME in names:
+            clock_name = names[_TIME]
+            labels = frames.time_values(src[clock_name])
+            if hasattr(labels, "dt"):  # a pandas column: as an index (by position; `to_us` reads its time zone)
+                labels = sys.modules["pandas"].DatetimeIndex(labels)
+            us = clock.to_us(labels, clock_name)
+        else:
+            labels = index if _is_datetime(index) else None
+            us = labels.asi8 if labels is not None else None
+        where = Where.single(labels if labels is not None else index)
+        facts = {"instruments": None, "delisted": None,
+                 "start": where.name(int(np.argmin(us))) if us is not None and len(us) else None,
+                 "end": where.name(int(np.argmax(us))) if us is not None and len(us) else None}
 
         def take(rows):
             if hasattr(data, "iloc"):
                 return data.iloc[rows]
-            return _frame({k: src[names[k]] for k in names if names[k] in src}, rows, rows)
+            return _frame({k: src[names[k]] for k in OHLC + (VOLUME,) if names[k] in src}, rows, rows)
     p = {k: frames.as_float64(src[names[k]], names[k]) for k in OHLC if names[k] in src}
     if not p:
         raise ValueError(f"weir.check_data found none of the columns {[names[k] for k in OHLC]} in the data; map "
                          "yours with columns=, e.g. columns={\"close\": \"Adj Close\"}")
     facts["rows"] = len(next(iter(p.values())))
-    volume = frames.as_float64(src[names[VOLUME]], names[VOLUME]) if names[VOLUME] in src else None
-    facts["zero_volume"] = (float(np.count_nonzero(~(volume > 0))) / len(volume)
-                            if volume is not None and len(volume) else None)
-    found = [f for f in extra + bars(p, where, us) if f.code not in ignore]
+    volume = numeric(src.get(names[VOLUME]), names[VOLUME])
+    facts["zero_volume"] = float(np.count_nonzero(~(volume > 0))) / len(volume) if volume is not None and len(
+        volume) else None
+    checked = bars(p, where, us, clock_name)
+    if keep is not None:  # a long panel checked without its duplicate pairs: back to the input's rows
+        checked = [Finding(f.code, f.count, f.summary, f.advice, keep[f.rows]) for f in checked]
+    found = sorted((f for f in found + checked if f.code not in ignore), key=lambda f: f.code)
     report = CheckReport(found, facts, take)
     if strict and found:
         raise ValueError("weir.check_data found:\n" + "\n".join(f"  {f.message}" for f in found))
     return report
+
+
+class _PairsWhere(Where):
+    """A long frame's duplicate (timestamp, instrument) pairs, before any grid:
+    ordered by timestamp, then instrument, and named from the index."""
+
+    def __init__(self, index):
+        super().__init__()
+        self.index = index
+
+    def first(self, rows: np.ndarray) -> int:
+        codes = self.index.codes
+        return int(rows[np.lexsort((codes[1][rows], codes[0][rows]))[0]])
+
+    def name(self, r: int) -> str:
+        t, inst = self.index[r]
+        return f"{inst!r} at {t}"
 
 
 def _survivor(message: str, n: int) -> Finding:
@@ -463,7 +603,7 @@ def _survivor(message: str, n: int) -> Finding:
     return Finding(SURVIVOR_CODE, n, summary, advice, np.zeros(0, dtype=np.int64))
 
 
-def is_datetime(index) -> bool:
+def _is_datetime(index) -> bool:
     pd = sys.modules.get("pandas")
     return pd is not None and isinstance(index, pd.DatetimeIndex)
 
@@ -471,4 +611,3 @@ def is_datetime(index) -> bool:
 def _frame(cols: dict, rows, index):
     import pandas as pd
     return pd.DataFrame({k: frames.as_float64(v, k)[rows] for k, v in cols.items()}, index=index)
-

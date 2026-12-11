@@ -113,7 +113,8 @@ class Gate(unittest.TestCase):
 
     def test_the_gate_misses_nothing_the_exact_masks_report(self):
         """All 4,096 bars, and every subset of the four prices: the gate then the exact pass is the exact masks
-        alone. With all four, 74 bars are false candidates, each missing its low or high (§3.2)."""
+        alone. With all four, 80 bars are false candidates, each missing its low or high, or both its open
+        and close (§10)."""
         for k in range(1, 5):
             for names in itertools.combinations(OHLC, k):
                 p = {n: self.p[n] for n in names}
@@ -126,8 +127,9 @@ class Gate(unittest.TestCase):
         alone = checks.exact(self.p)
         reported = np.logical_or.reduce(list(alone.values()))
         false = checks.candidates(self.p) & ~reported
-        self.assertEqual(int(false.sum()), 74)
-        self.assertTrue(np.all(np.isnan(self.p["low"][false]) | np.isnan(self.p["high"][false])))
+        self.assertEqual(int(false.sum()), 80)
+        missing = lambda k: np.isnan(self.p[k][false])  # noqa: E731
+        self.assertTrue(np.all(missing("low") | missing("high") | (missing("open") & missing("close"))))
 
     def test_a_gate_that_drops_the_missing_low_candidates_is_caught(self):
         """The first draft's `l <= 0` instead of `~(l > 0)`: a close of 0 under a missing low slips through."""
@@ -229,8 +231,8 @@ class Planted(unittest.TestCase):
         self.assertIn(f"first at {bad.index[40]}", rep["W0930"].summary)
         _, msgs = recorded(crosser_one.backtest, bad)
         self.assertEqual(codes_of(msgs), ["W0930"])
-        # a strategy whose timestamps come from a `Time` input checks those
-        @strategy
+        # a strategy whose clock is a `Time` input of its own (financing accrues on it) checks that column
+        @strategy(borrow_pct=1.0)
         def timed(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
             return Orders(entry=hour(t, "UTC") == 0)
 
@@ -238,9 +240,53 @@ class Planted(unittest.TestCase):
         flat["t"] = flat["t"].dt.tz_localize(None)  # naive UTC
         _, msgs = recorded(timed.backtest, flat)
         self.assertEqual(codes_of(msgs), ["W0930"])
-        self.assertIn("first at 40", next(m for m in msgs if m.startswith("W0930")))  # a RangeIndex names the row
+        m = next(m for m in msgs if m.startswith("W0930"))
+        self.assertIn(f"1 bar repeats an earlier bar's timestamp in `t`, first at {flat['t'].iloc[40]}", m)
         _, msgs = recorded(crosser_one.backtest, flat)
         self.assertEqual(codes_of(msgs), [])  # no timestamps at all: nothing to compare
+
+    def test_a_time_input_that_isnt_the_clock(self):
+        """A session date, or a listing time, read as a `Time` input repeats on every bar of its day: not W0930.
+        Only the clock the strategy resolved (its financing clock, else the index) is checked."""
+        idx = pd.date_range("2024-01-02 09:30", periods=48, freq="30min", tz="UTC")
+        df = single_frame(12, T=48).set_axis(idx)
+        df.iloc[24] = df.iloc[23]  # keep the bars clean: the NaN bar becomes a copy
+        df["session"] = idx.floor("D").tz_localize(None)
+        df["listed"] = pd.Timestamp("2020-01-01")
+
+        @strategy
+        def s(session: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
+            return Orders(entry=hour(session, "UTC") == 0)
+
+        @strategy(borrow_pct=1.0)
+        def f(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
+            return Orders(entry=close > open)
+
+        self.assertEqual(codes_of(recorded(s.backtest, df)[1]), [])
+        flat = df.reset_index(names="t")
+        flat["t"] = flat["t"].dt.tz_localize(None)
+        self.assertEqual(codes_of(recorded(f.backtest, flat)[1]), [])
+
+    def test_text_in_an_unused_volume_column(self):
+        """A `volume` column the program doesn't read may hold anything: the checks skip it, never raise."""
+        df = single_frame(13).astype({"volume": object})
+        df.iloc[5, df.columns.get_loc("volume")] = "n/a"
+        panel_df = panel_frame(13, n=4, T=60).astype({"volume": object})
+        panel_df.iloc[3, panel_df.columns.get_loc("volume")] = "n/a"
+        for run, data in ((crosser_one.backtest, df), (rebalancer.backtest, df), (crosser.backtest, panel_df),
+                          (rebalancer.backtest, panel_df)):
+            _, msgs = recorded(run, data)
+            self.assertEqual(codes_of(msgs), [])
+        rep = weir.check_data(df)
+        self.assertTrue(rep.ok)
+        self.assertIsNone(rep.facts["zero_volume"])
+
+    def test_w0932_names_the_price_outside_the_range(self):
+        """A missing open beside a close above the high: the message names the close."""
+        p = {"open": np.array([np.nan]), "high": np.array([11.0]), "low": np.array([9.0]), "close": np.array([12.0])}
+        (f,) = checks.bars(p, checks.Where())
+        self.assertEqual(f.code, "W0932")
+        self.assertIn("(close 12 outside [9, 11])", f.summary)
 
     def test_several_codes_at_once_and_their_order(self):
         df = single_frame(4)
@@ -361,6 +407,31 @@ class Tiers(unittest.TestCase):
         _, msgs = recorded(weir.sweep, lambda k: crosser, bad, grid={"k": [0, 1, 2]}, workers=2, freq="D")
         self.assertEqual(codes_of(msgs), ["W0931", "W0934"])
 
+    def test_a_thread_sweep_warns_once_per_code(self):
+        bad = self.bad_panel()
+
+        def make(n):
+            @strategy(sleeves=10, name=f"cross{n}")
+            def s(open: Price, high: Price, low: Price, close: Price) -> Orders:
+                up = close > rolling_mean(close, n)
+                return Orders(entry=up, exit=~up)
+            return s
+
+        sw, msgs = recorded(weir.sweep, make, bad, grid={"n": list(range(2, 20))}, workers="threads:3", freq="D",
+                            engine="python")
+        self.assertEqual(codes_of(msgs), ["W0931", "W0934"])
+        _, msgs = recorded(sw.random_entry_control, runs=3, sample=4, seed=1)
+        self.assertEqual(codes_of(msgs), ["W0931", "W0934"])
+
+    def test_random_entry_control_runs_are_quiet(self):
+        """Its probes (``with_entries()``) rerun the strategy on the same data: only its own backtest warns."""
+        bad = self.bad_panel()
+        _, msgs = recorded(weir.research.random_entry_control, crosser, bad, runs=20, freq="D")
+        self.assertEqual(codes_of(msgs), ["W0931", "W0934"])
+        sw = recorded(weir.sweep, lambda n: crosser, bad, grid={"n": [0]}, workers=1, freq="D")[0]
+        _, msgs = recorded(sw.random_entry_control, runs=3, sample=1, seed=1)
+        self.assertEqual(codes_of(msgs), ["W0931", "W0934"])
+
     def test_a_sweep_warns_what_each_setting_alone_warns(self):
         bad = self.bad_panel()
         for prog in (crosser, rebalancer):
@@ -436,6 +507,24 @@ class Fills(unittest.TestCase):
         self.assertIn("which `capacity=` doesn't refuse", m)
         self.assertTrue(any(m.startswith("W0913") for m in msgs))
         self.assertFalse(any(m.startswith("W0912") for m in msgs))
+
+    def test_with_capacity_from_the_fill_bar_only_forced_closes_remain(self):
+        """open_from="fill_bar" caps the open by the dry bar itself, so the rest fills nothing there; the forced
+        close is all W0934 counts, and its wording says so."""
+        s = hand_strategy(units(1000), k=0.02, sleeves=2, open_from="fill_bar")
+        a = [bar(10.0, v=1e12, sig=1.0), bar(10.0, v=1e12), bar(10.0, v=2_000, moc=1.0), bar(10.0, v=2_000),
+             bar(10.0, v=0.0)]
+        times = pd.date_range("2024-01-01", periods=6, freq="1min", tz="UTC")
+        fa, fb = hand_frame(a), hand_frame([bar(20.0, v=1e12)] * 6)
+        fa.index, fb.index = times[:5], times
+        df = pd.concat([fa.assign(inst="A"), fb.assign(inst="B")]).set_index("inst", append=True).sort_index()
+        _, msgs = recorded(s.backtest, df, engine="python")
+        m = next(m for m in msgs if m.startswith("W0934"))
+        self.assertIn("W0934: 1 of", m)
+        self.assertIn("(close at", m)
+        self.assertIn("1 of them was forced", m)
+        self.assertIn("These are forced closes, which `capacity=` doesn't refuse", m)
+        self.assertNotIn("decision bar", m)
 
     def test_a_delisting_close_without_capacity_is_forced(self):
         times = pd.date_range("2024-01-01", periods=6, freq="D", tz="UTC")
@@ -550,6 +639,38 @@ class CheckData(unittest.TestCase):
         T = g.shape[0]
         self.assertEqual(rep.facts["delisted"], int(np.sum(g.last < T - 1 - max(1, T // 100))))
         self.assertEqual(rep.facts["instruments"], 5)
+
+    def test_columns_that_dont_exist_are_refused(self):
+        with self.assertRaises(ValueError) as e:
+            weir.check_data(single_frame(14), columns={"close": "nope"})
+        self.assertIn("nope", str(e.exception))
+        with self.assertRaises(ValueError):
+            weir.check_data(panel_frame(14, n=3, T=40), columns={"volume": "vol"})
+
+    def test_repeated_timestamps_anywhere(self):
+        """W0930 in check_data: an unsorted index, a time column, and a long panel's duplicate pairs (which a
+        backtest refuses: the report names them and checks the rest)."""
+        df = single_frame(15)
+        unsorted = pd.concat([df.iloc[:100], df.iloc[[10]], df.iloc[100:]]).iloc[::-1]
+        rep = weir.check_data(unsorted)
+        self.assertEqual(rep.codes, ["W0930"])
+        self.assertEqual(rep["W0930"].count, 1)
+        self.assertIn(f"first at {df.index[10]}", rep["W0930"].summary)
+        flat = pd.concat([df.iloc[:100], df.iloc[[10]], df.iloc[100:]]).reset_index(names="when")
+        rep = weir.check_data(flat, columns={"time": "when"})
+        self.assertEqual(rep.codes, ["W0930"])
+        self.assertEqual(rep["W0930"].rows.tolist(), [100])
+        self.assertIn("in `when`", rep["W0930"].summary)
+        self.assertTrue(weir.check_data(flat).ok)  # no clock named, no index: nothing to compare
+        p = panel_frame(16, n=4, T=60)
+        bad = plant(pd.concat([p, p.iloc[[7, 20]]]), [3], DEFECTS["swapped high and low"][1])
+        rep = weir.check_data(bad)
+        self.assertEqual(rep.codes, ["W0930", "W0931"])
+        self.assertEqual(rep["W0930"].rows.tolist(), [len(p), len(p) + 1])
+        self.assertEqual(rep["W0931"].rows.tolist(), [3])
+        first = min([7, 20], key=lambda r: (p.index[r][0], p.index[r][1]))
+        self.assertIn(f"first at {p.index[first][1]!r} at {p.index[first][0]}", rep["W0930"].summary)
+        pd.testing.assert_frame_equal(rep.rows("W0931"), bad.iloc[[3]])
 
     def test_explanations(self):
         for code in ("W0930", "W0931", "W0932", "W0933", "W0934"):

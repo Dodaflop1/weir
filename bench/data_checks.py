@@ -20,7 +20,11 @@ of its bars at zero, so W0934 has fills to find. It times, best of ``--repeat``:
   what a backtest pays, against the design's budget of 1% (D10). Running the
   backtest with and without the checks and subtracting doesn't work: two runs
   of a 1-second backtest differ by more than 1% from noise alone;
-- ``weir.check_data`` on the panel (the load, W0901 and the bar checks).
+- ``weir.check_data`` on the panel (the load, W0901 and the bar checks);
+- one instrument: ``--rows`` 1-minute bars (2,000,000 by default), the
+  strategy's whole preparation of its data with the checks and without them
+  (W0930 on the index and the bar checks run there), its backtest, and W0934
+  inside that backtest.
 """
 
 import argparse
@@ -54,13 +58,12 @@ def best(fn, repeat: int) -> float:
 class _Timed:
     """Wraps ``checks``' functions that a backtest calls, adding up the time spent in them."""
 
-    NAMES = ("DataChecks", "strategy_fills", "portfolio_fills")
-
     def __init__(self, checks):
-        self.checks, self.seconds = checks, 0.0
+        self.targets = [(checks.DataChecks, "__init__"), (checks, "strategy_fills"), (checks, "portfolio_fills")]
+        self.seconds = 0.0
 
     def __enter__(self):
-        self.patches = [mock.patch.object(self.checks, n, self._wrap(getattr(self.checks, n))) for n in self.NAMES]
+        self.patches = [mock.patch.object(owner, n, self._wrap(getattr(owner, n))) for owner, n in self.targets]
         for p in self.patches:
             p.start()
         return self
@@ -79,7 +82,7 @@ class _Timed:
         return timed
 
 
-def run(T: int, N: int, density: float, repeat: int, engine: str) -> list:
+def run(T: int, N: int, density: float, repeat: int, engine: str, rows_single: int) -> list:
     import warnings
 
     import weir
@@ -123,7 +126,7 @@ def run(T: int, N: int, density: float, repeat: int, engine: str) -> list:
     fills = int(sum(np.count_nonzero(~np.isnan(col(c))) for c in ("entry_price", "exit_price", "exit2_price")))
     def fills_of(d):  # a backtest finds the dry rows once: so does each timed run
         d._dry = None
-        return checks.strategy_fills(col, d, False)
+        return checks.strategy_fills(col, d, None)
 
     add("W0934 on the strategy's bars, 1% of the bars dry", best(lambda: fills_of(dc), repeat), f"{fills:,} fills")
     wet = checks.DataChecks({**long.src, "volume": np.where(vol > 0, vol, 1.0)}, names, where)
@@ -140,7 +143,49 @@ def run(T: int, N: int, density: float, repeat: int, engine: str) -> list:
         add(f"{label} backtest", total)
         add(f"{label} backtest: inside the checks", inside, f"{100 * inside / total:.2f}% of the backtest")
     add("weir.check_data(df)", best(lambda: weir.check_data(df), repeat), f"{R:,} rows")
+    single(rows_single, repeat, engine, add)
     return rows, R
+
+
+def make_single(R: int, seed: int = 2):
+    """One instrument: R 1-minute OHLC bars and a volume with 1% zeros."""
+    import pandas as pd
+
+    rng = np.random.default_rng(seed)
+    close = 100.0 * np.exp(np.cumsum(rng.normal(0, 1e-4, R)))
+    open_ = close * np.exp(rng.normal(0, 1e-4, R))
+    vol = rng.lognormal(8, 1, R)
+    vol[rng.random(R) < 0.01] = 0.0
+    return pd.DataFrame({"open": open_, "high": np.maximum(open_, close) * 1.0001,
+                         "low": np.minimum(open_, close) * 0.9999, "close": close, "volume": vol},
+                        index=pd.date_range("2020-01-01", periods=R, freq="1min", tz="UTC"))
+
+
+def single(R: int, repeat: int, engine: str, add) -> None:
+    from weir import Orders, Price, checks, ema, strategy
+
+    @strategy
+    def trend(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        return Orders(entry=close > ema(close, 100) * 1.0005, exit=close < ema(close, 20))
+
+    df = make_single(R)
+    print(f"one instrument: {R:,} rows")
+    on = best(lambda: trend._prepare_single(df, {}), repeat)  # the index's order is cached after the first
+    with mock.patch.object(type(trend), "_fills_bars", False):
+        off = best(lambda: trend._prepare_single(df, {}), repeat)
+    add("one instrument: preparation, checks on", on, f"{R:,} rows")
+    add("one instrument: preparation, checks off", off)
+    total, inside = math.inf, math.inf
+    for _ in range(repeat):
+        with _Timed(checks) as tm:
+            t0 = time.perf_counter()
+            trend.backtest(df, engine=engine)
+            t = time.perf_counter() - t0
+        if t < total:
+            total, inside = t, tm.seconds
+    add("one instrument: strategy backtest", total)
+    add("one instrument: inside the checks (preparation + W0934)", inside,
+        f"{100 * inside / total:.2f}% of the backtest")
 
 
 def write(rows, R, T, N, density, repeat, engine) -> None:
@@ -171,13 +216,14 @@ def main() -> None:
     ap.add_argument("--T", type=int, default=50_000)
     ap.add_argument("--N", type=int, default=200)
     ap.add_argument("--density", type=float, default=0.15)
+    ap.add_argument("--rows", type=int, default=2_000_000, help="one instrument's 1-minute bars")
     ap.add_argument("--repeat", type=int, default=5)
     ap.add_argument("--engine", default=None)
     ap.add_argument("--write", action="store_true", help="refresh the table in bench/results.md")
     a = ap.parse_args()
     import weir
     engine = a.engine or weir.engine()
-    rows, R = run(a.T, a.N, a.density, a.repeat, engine)
+    rows, R = run(a.T, a.N, a.density, a.repeat, engine, a.rows)
     if a.write:
         write(rows, R, a.T, a.N, a.density, a.repeat, engine)
 

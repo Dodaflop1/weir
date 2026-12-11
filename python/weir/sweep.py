@@ -500,7 +500,7 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
 
         index = _single_index(layout, T)
         equity = pd.Series(out[pos["equity"]], index=index, name="equity")
-        checks.warn(checks.strategy_fills(col, layout.cache["checks"], prog.capacity is not None))  # W0934
+        checks.warn(checks.strategy_fills(col, layout.cache["checks"], prog.capacity))  # W0934
         if prog.capacity is not None:
             _, x, pnl = capacity_closed_trades(col)
         else:
@@ -530,7 +530,7 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
             j = pos.get(name)
             return out[j][at] if j is not None else np.full(len(at), EXIT2_EMPTY[name])
 
-        checks.warn(checks.strategy_fills(col, layout.cache["checks"], prog.capacity is not None, at))  # W0934
+        checks.warn(checks.strategy_fills(col, layout.cache["checks"], prog.capacity, at))  # W0934
         if prog.capacity is not None:
             e, x, pnl = capacity_closed_trades(col, group=lane_lm)
         else:
@@ -620,20 +620,30 @@ def _counts(exit_period) -> tuple:
     return p.astype(np.int32), c.astype(np.int32)
 
 
+def _gathered(row, capture, fn, *args) -> tuple:
+    """``(fn(*args), [(row, category, message)])``: the warnings it gave. On
+    threads (``capture`` False) only the data checks' (design 0028) are
+    gathered, through their own per-thread list: ``warnings.catch_warnings``
+    changes process-wide state, so the others are left to Python's filters."""
+    if capture:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            out = fn(*args)
+        return out, [(row, w.category, str(w.message)) for w in caught]
+    with checks.collecting() as found:
+        out = fn(*args)
+    return out, [(row, WeirWarning, m) for m in found]
+
+
 def _run_chunk(token, items, threshold, capture):
     """A worker's task: a few settings, with each setting's warnings as (row, category, message)."""
     ctx = _CONTEXTS[token]
     out = []
     seen = {}
     for row, setting, built in items:
-        if capture:
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("always")
-                out.append(_run_one(ctx, row, setting, built, threshold))
-            for w in caught:
-                seen.setdefault((row, w.category, str(w.message)), None)
-        else:
-            out.append(_run_one(ctx, row, setting, built, threshold))
+        res, warned = _gathered(row, capture, _run_one, ctx, row, setting, built, threshold)
+        out.append(res)
+        seen.update(dict.fromkeys(warned))
     return out, list(seen)
 
 
@@ -1278,14 +1288,11 @@ def _control_one(token, row, setting, runs, seed, start, capture=True):
     ``capture``: gather the setting's warnings as (row, category, message).
     Never on threads: ``warnings.catch_warnings`` changes process-wide state,
     and threads entering and leaving it at once leave a filter behind and
-    the warning machinery pointing at a dead list. Threads leave warnings to
-    Python's filters, as the sweep's own threads do."""
-    if not capture:
-        return (*_control_runs(token, row, setting, runs, seed, start), [])
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        row, out = _control_runs(token, row, setting, runs, seed, start)
-    return row, out, list(dict.fromkeys((row, w.category, str(w.message)) for w in caught))
+    the warning machinery pointing at a dead list. Threads gather only the
+    data checks' and leave the others to Python's filters, as the sweep's own
+    threads do (``_gathered``)."""
+    (row, out), warned = _gathered(row, capture, _control_runs, token, row, setting, runs, seed, start)
+    return row, out, list(dict.fromkeys(warned))
 
 
 def _shift_plan(res, start: int, runs: int) -> list:

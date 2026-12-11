@@ -565,14 +565,18 @@ accurate algorithm. `rolling_meandev` and `rolling_weighted` are O(n) per tick b
 
 | step | time | note |
 |---|---:|---|
-| load: panel.grid(panel.from_long(df, {})) | 23.6 ms |  |
-| signal backtest (no check) | 102.5 ms |  |
-| bar checks W0931-W0933 (and reading `volume`) | 6.9 ms |  |
-| bar checks, 10% of the bars missing their low | 16.9 ms | 149,232 false candidates |
-| W0934 on the strategy's bars, 1% of the bars dry | 7.6 ms | 6,617 fills |
-| W0934 on the strategy's bars, none dry | 1.4 ms |  |
-| strategy backtest | 1,270.6 ms |  |
-| strategy backtest: inside the checks | 16.7 ms | 1.32% of the backtest |
-| portfolio backtest | 1,228.0 ms |  |
-| portfolio backtest: inside the checks | 16.8 ms | 1.37% of the backtest |
-| weir.check_data(df) | 73.3 ms | 1,495,748 rows |
+| load: panel.grid(panel.from_long(df, {})) | 22.7 ms |  |
+| signal backtest (no check) | 101.3 ms |  |
+| bar checks W0931-W0933 (and reading `volume`) | 6.6 ms |  |
+| bar checks, 10% of the bars missing their low | 16.4 ms | 149,232 false candidates |
+| W0934 on the strategy's bars, 1% of the bars dry | 7.7 ms | 6,617 fills |
+| W0934 on the strategy's bars, none dry | 1.5 ms |  |
+| strategy backtest | 1,103.6 ms |  |
+| strategy backtest: inside the checks | 16.0 ms | 1.45% of the backtest |
+| portfolio backtest | 1,072.7 ms |  |
+| portfolio backtest: inside the checks | 10.2 ms | 0.95% of the backtest |
+| weir.check_data(df) | 63.5 ms | 1,495,748 rows |
+| one instrument: preparation, checks on | 6.4 ms | 2,000,000 rows |
+| one instrument: preparation, checks off | 0.1 ms |  |
+| one instrument: strategy backtest | 437.4 ms |  |
+| one instrument: inside the checks (preparation + W0934) | 17.1 ms | 3.92% of the backtest |

@@ -461,7 +461,6 @@ class Strategy(Signal):
     ENTRY_INPUT = "_entry"
     DELIST_INPUT = "_delist"
     TIME_INPUT = "_t"
-    _fills_bars = True  # design 0028: W0930-W0933 on the bars it fills on
 
     def __init__(self, fn, name=None, *, fills="tradingview", size=None, costs=None, capital=10_000.0,
                  sleeves=None, capacity=None, margin=None, borrow_pct=None, cash_pct=None, funding_pct=None,
@@ -888,8 +887,16 @@ class Strategy(Signal):
 
     def _fill_warnings(self, bars, layout) -> None:
         """W0934 (design 0028, D6): fills on bars with zero or missing volume."""
-        checks.warn(checks.strategy_fills(lambda name: bars[name].to_numpy(), layout.cache["checks"],
-                                          self.capacity is not None))
+        if self._fills_bars:
+            checks.warn(checks.strategy_fills(lambda name: bars[name].to_numpy(), layout.cache["checks"],
+                                              self.capacity))
+
+    @property
+    def _fills_bars(self) -> bool:
+        """Design 0028: a strategy checks the bars it fills on, except a probe of
+        ``with_entries()`` (``random_entry_control``'s runs): the strategy's own
+        backtest has already warned about the same data."""
+        return not self._entries_from_data
 
     def _capacity_warnings(self, res, stacklevel=4) -> None:
         if self.capacity is not None:
@@ -899,11 +906,11 @@ class Strategy(Signal):
             _warn_margin(self, res.margin, stacklevel)
             _warn_bar_spacing(self, res._times_us(), stacklevel)
 
-    def _columns(self, data, cols):
+    def _read(self, data, cols):
         if self.sleeves and self.DELIST_INPUT not in cols and not _has_column(data, self.DELIST_INPUT):
             cols = {**cols, self.DELIST_INPUT: np.zeros(_length(data, cols))}  # one instrument: it never delists
         try:
-            return super()._columns(data, cols)
+            return super()._read(data, cols)
         except KeyError as e:
             if self._time_name != self.TIME_INPUT or f"`{self.TIME_INPUT}`" not in str(e):
                 raise

@@ -976,6 +976,11 @@ class Signal:
 
     # --- execution --------------------------------------------------------------
     def _columns(self, data, cols) -> tuple[list[np.ndarray], object]:
+        """One instrument's input arrays, in input order, and the frame's index."""
+        return self._read(data, cols)[:2]
+
+    def _read(self, data, cols) -> tuple:
+        """``(arrays, index, src)``: ``_columns``, with every column of the data by name."""
         if panel.kind(data, cols) is not None:
             raise TypeError(f"`{self.name}`: panel input (several instruments) goes to `backtest(panel)`, or "
                             "to a live panel: `live(universe=[...])` and its `warmup(panel)`")
@@ -1007,7 +1012,7 @@ class Signal:
         lengths = {len(a) for a in arrays}
         if len(lengths) > 1:
             raise ValueError(f"inputs have different lengths: { {n: len(a) for (n, _), a in zip(self.inputs, arrays)} }")
-        return arrays + self._derived_columns(arrays), index
+        return arrays + self._derived_columns(arrays), index, src
 
     def _derived_columns(self, arrays) -> list:
         """The calendar fields, computed from the timestamp inputs (already in us)."""
@@ -1101,15 +1106,14 @@ class Signal:
 
     def _prepare_single(self, data, cols) -> "Layout":
         cols, tables = self._split_events(cols, single=True)
-        arrays, index = self._columns(data, cols)
+        arrays, index, src = self._read(data, cols)
         layout = Layout(None, arrays, index, events=None if tables is None else [("global", tb) for tb in tables])
         if self._fills_bars:
-            src, _ = frames.source(data)
-            src.update(cols)
-            us = next((a for (_, ty), a in zip(self.inputs, arrays) if ty.is_time), None)
-            if us is None and checks.is_datetime(index):
-                us = clock.to_us(index, "the index")
-            self._check_data(layout, checks.DataChecks(src, self._price_inputs(), checks.Where.single(index), us))
+            # W0930 reads the bars' clock: the Time input the program resolved as its clock, else the index
+            clock_name = self._time_name
+            names = [n for n, _ in self.inputs]
+            us = arrays[names.index(clock_name)] if clock_name in names and clock_name in src else None
+            self._check_data(layout, checks.DataChecks.single(src, self._price_inputs(), index, clock_name, us))
         return layout
 
     def _prepare_panel(self, kind, data, cols, warn_level: int = 4) -> "Layout":
