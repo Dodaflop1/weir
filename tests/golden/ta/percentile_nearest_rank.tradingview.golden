@@ -1,0 +1,6 @@
+# weir.ta frozen outputs (design 0019, D10). Never regenerate this file.
+function percentile_nearest_rank
+convention tradingview
+outputs p19_10 p7_20
+clean rows 600 first_defined 9 19 sha256 91d0ffbce20f1a9a134759939d65b68b5265b324ddc8c2497f888a1ea2cc3be8
+gaps rows 600 first_defined 9 19 sha256 d0fc5f8f7536247ae6df4ee2ac20e56ab84363eabe89781c5259d9c327f6aa44
