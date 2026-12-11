@@ -35,7 +35,11 @@ def to_us(values, name="t") -> np.ndarray:
 
     if isinstance(values, (pd.DatetimeIndex, pd.Series)) and isinstance(getattr(values, "dtype", None),
                                                                         pd.DatetimeTZDtype):
-        values = values.tz_convert("UTC").tz_localize(None)
+        # a Series' own tz_convert converts its index; its values convert through `.dt` (LUC-130)
+        if isinstance(values, pd.Series):
+            values = values.dt.tz_convert("UTC").dt.tz_localize(None)
+        else:
+            values = values.tz_convert("UTC").tz_localize(None)
     arr = np.asarray(values)
     if arr.dtype.kind == "M":
         if np.isnat(arr).any():
