@@ -1716,11 +1716,12 @@ class LiveSignal:
         tables = None
         if self._events is not None:
             cols, tables = self.signal._split_events(cols, single=True)
-            tables = [("global", tb) for tb in tables]
         arrays, index = self.signal._columns(data, cols)
-        out = self._stream.feed(arrays, tables)  # the engine checks the timestamps continue from the last tick
+        # the engine checks the timestamps continue from the last tick
+        out = (self._stream.feed(arrays) if tables is None
+               else self._stream.feed(arrays, [("global", tb) for tb in tables]))
         self._row += out.shape[1]
-        if self._events is not None:
+        if tables is not None:
             for (n, ty), arr in zip(self.signal.inputs, arrays):
                 self._log[n] += ticks.prices(arr, ty.tick).tolist() if ty.tick is not None else list(map(float, arr))
             self._took()

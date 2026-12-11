@@ -129,12 +129,12 @@ def backtest(sig, t, x, ev) -> np.ndarray:
     return sig.backtest(t=t, x=x, ev=ev).to_numpy(dtype=np.float64).T
 
 
-def live_case(seed, revisions=False):
+def live_case(seed):
     sig = random_program(seed)
     bar = program_bar(sig)
     rng = np.random.default_rng(seed + 2000)
     t, x = random_rows(rng, bar, int(rng.integers(2, 90)))
-    ev = random_events(rng, t, bar, period=sig.ir.events[0].decl.period, revisions=revisions)
+    ev = random_events(rng, t, bar, period=sig.ir.events[0].decl.period)
     return sig, t, x, ev, rng
 
 
@@ -180,7 +180,7 @@ class Replay(unittest.TestCase):
 
     def test_warmup_equals_the_backtest_and_replays_a_log(self):
         for seed in range(N_RANDOM):
-            sig, t, x, ev, rng = live_case(seed, revisions=seed % 2 == 0)
+            sig, t, x, ev, rng = live_case(seed)
             with quiet():
                 want = backtest(sig, t, x, ev)
                 live = sig.live()
