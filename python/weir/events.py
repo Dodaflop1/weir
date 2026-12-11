@@ -180,7 +180,13 @@ def resolve(name: str, decl: Events, inputs: list, loc) -> EventDecl | None:
         ok = False
     delay = 0.0
     if not _zero(decl.delay):
-        delay = _duration_us(decl.delay, "Events", loc, "delay")
+        if _is_duration(decl.delay):
+            delay = _duration_us(decl.delay, "Events", loc, "delay")
+        else:  # as `bar=`: a number isn't a duration (which unit?)
+            _w("W0222", f"`delay=` of `{name}` must be a duration, found {decl.delay!r}", loc, "delay=",
+               ['e.g. `delay="5min"`, `delay="250ms"` or `delay=minutes(5)`: a publication or processing lag, '
+                "added to every `known_at`"])
+            delay = None
         ok = ok and delay is not None
     if decl.scope not in SCOPES:
         _w("W0222", f"`scope=` of `{name}` must be \"instrument\" or \"global\", found {decl.scope!r}", loc,
@@ -586,12 +592,37 @@ def _known_at(cols, index, decl, name):
     return to_us(frames.as_float64(raw, "known_at") if arr.dtype.kind in "biuf" else raw, f"known_at` of `{name}")
 
 
-def _field(values, ty, fname, name):
-    from . import frames, panel, ticks
+def _dates_as_days(values, label):
+    """A column of ``datetime.date`` objects as ``datetime64[D]`` (a date is its midnight, UTC, as
+    ``datetime64[D]`` is); anything else unchanged. A missing date is NaT."""
+    if not _is_date_column(values) or np.asarray(values).dtype.kind == "M":
+        return values
+    arr = np.asarray(values, dtype=object)
+    return np.array([np.datetime64("NaT", "D") if v is None or (isinstance(v, float) and v != v)
+                     else np.datetime64(v, "D") for v in arr], dtype="datetime64[D]")
+
+
+def _category(values, label, order) -> np.ndarray:
+    """A `Category` field's codes: whole numbers as given, or labels numbered in order of first appearance in
+    event order, so an event's code never depends on a later event (a prefix of the events keeps its codes)."""
+    from . import panel
+    arr = np.asarray(values.to_numpy() if hasattr(values, "to_numpy") else values)
+    if arr.dtype.kind in "biuf":
+        return panel.category_codes(arr, label)
+    import pandas as pd
+    s = pd.Series(arr, dtype=object)
+    codes, _ = pd.factorize(s.iloc[order].reset_index(drop=True), sort=False)
+    out = np.empty(len(arr))
+    out[order] = np.where(codes < 0, np.nan, codes.astype(np.float64))
+    return out
+
+
+def _field(values, ty, fname, name, order):
+    from . import frames, ticks
     from .clock import to_us
     label = f"{fname}` of `{name}"
     if ty.is_category:
-        return panel.category_codes(frames.time_values(values), label)
+        return _category(frames.time_values(values), label, order)
     if ty.is_time:
         import pandas as pd
         raw = frames.time_values(values)
@@ -624,30 +655,6 @@ def prepare(decl: EventDecl, table, *, single: bool) -> EventTable:
     big = np.flatnonzero(np.abs(e) >= MAX_US)
     if len(big):
         raise ValueError(f"`known_at` of `{name}` plus its delay is beyond 2^53 us at row {int(big[0])}")
-    columns = []
-    for fname, ty in decl.fields:
-        if fname not in cols:
-            raise KeyError(f"event input `{name}` needs a `{fname}` column (a declared field); columns: "
-                           f"{sorted(map(str, cols))}")
-        v = _field(cols[fname], ty, fname, name)
-        if len(v) != E:
-            raise ValueError(f"column `{fname}` of `{name}` has {len(v)} rows, but `known_at` has {E}")
-        columns.append(np.asarray(v, dtype=np.float64))
-    period = np.full(E, np.nan)
-    if decl.period:
-        if "period" not in cols:
-            raise KeyError(f"event input `{name}` has `period=True` but no `period` column")
-        p = np.asarray(frames.time_values(cols["period"]))
-        if p.dtype.kind == "M" and np.isnat(p).any():
-            raise ValueError(f"`period` of `{name}` is missing (NaT) at row {int(np.argmax(np.isnat(p)))}")
-        period = to_us(_index(frames.time_values(cols["period"])), f"period` of `{name}")
-        if len(period) != E:
-            raise ValueError(f"column `period` of `{name}` has {len(period)} rows, but `known_at` has {E}")
-        early = np.flatnonzero(known < period)
-        if len(early):
-            _warn(f"W0918: {len(early)} event(s) of `{name}` were known before their period ended (`known_at` < "
-                  f"`period`, first at row {int(early[0])}): usually a vendor error, or `period` and `known_at` "
-                  "swapped")
     if "seq" in cols:
         seq = frames.as_float64(cols["seq"], "seq")
         if len(seq) != E or np.isnan(seq).any():
@@ -655,6 +662,31 @@ def prepare(decl: EventDecl, table, *, single: bool) -> EventTable:
     else:
         seq = np.arange(E, dtype=np.float64)
     order = np.lexsort((np.arange(E), seq, e))  # (e, sequence), stably
+    columns = []
+    for fname, ty in decl.fields:
+        if fname not in cols:
+            raise KeyError(f"event input `{name}` needs a `{fname}` column (a declared field); columns: "
+                           f"{sorted(map(str, cols))}")
+        v = _field(cols[fname], ty, fname, name, order)
+        if len(v) != E:
+            raise ValueError(f"column `{fname}` of `{name}` has {len(v)} rows, but `known_at` has {E}")
+        columns.append(np.asarray(v, dtype=np.float64))
+    period = np.full(E, np.nan)
+    if decl.period:
+        if "period" not in cols:
+            raise KeyError(f"event input `{name}` has `period=True` but no `period` column")
+        raw = _dates_as_days(frames.time_values(cols["period"]), f"period` of `{name}")
+        p = np.asarray(raw)
+        if p.dtype.kind == "M" and np.isnat(p).any():
+            raise ValueError(f"`period` of `{name}` is missing (NaT) at row {int(np.argmax(np.isnat(p)))}")
+        period = to_us(_index(raw), f"period` of `{name}")
+        if len(period) != E:
+            raise ValueError(f"column `period` of `{name}` has {len(period)} rows, but `known_at` has {E}")
+        early = np.flatnonzero(known < period)
+        if len(early):
+            _warn(f"W0918: {len(early)} event(s) of `{name}` were known before their period ended (`known_at` < "
+                  f"`period`, first at row {int(early[0])}): usually a vendor error, or `period` and `known_at` "
+                  "swapped")
     inst_all = None
     if "instrument" in cols:
         if decl.scope == "global":

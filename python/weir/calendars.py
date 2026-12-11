@@ -1097,12 +1097,20 @@ def restamp_daily(data, calendar, *, hours="regular"):
     labels = pd.DatetimeIndex(labels)
     if labels.tz is not None:
         labels = labels.tz_localize(None)
+    if labels.hasnans:
+        raise ValueError(f"restamp_daily: the date at row {int(np.argmax(np.asarray(labels.isna())))} is missing "
+                         "(NaT)")
     days_ = labels.values.astype("datetime64[D]")
     if (days_.astype(labels.values.dtype) != labels.values).any():
         i = int(np.argmax(days_.astype(labels.values.dtype) != labels.values))
         raise ValueError(f"restamp_daily: row {i} ({labels[i]}) has a time of day: the index must hold dates")
     out = data.copy()
     if not len(days_):
+        empty = pd.DatetimeIndex([], tz="UTC", dtype="datetime64[us, UTC]")
+        if multi:
+            out.index = pd.MultiIndex.from_arrays([empty, data.index.get_level_values(1)], names=data.index.names)
+        else:
+            out.index = empty.rename(data.index.name)
         return out
     n = days_.astype(np.int64).astype(np.float64)
     tab = table_for(cal, "1D", 0.0, hours)

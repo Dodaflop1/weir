@@ -908,7 +908,10 @@ class Signal:
                 ["a restated table holds final values stamped with the first print's time: numbers that didn't "
                  "exist yet when the backtest trades on them, and that live never sees",
                  "use a point-in-time table (`vintage=\"pit\"`), or, for research only, opt in with "
-                 "`@signal(restated=\"allow\")`: the results are marked and `save()` refuses it (W0221)"])])
+                 f"`{self._decorator}(..., restated=\"allow\")`: the results are marked and `save()` refuses it "
+                 "(W0221)"])])
+
+    _decorator = "@signal"
 
     def _check_event_bars(self, decls, ir) -> None:
         """W0222: the event inputs and the timeframes must give one `bar` (design 0023, §3.1)."""

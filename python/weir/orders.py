@@ -457,6 +457,7 @@ class Strategy(Signal):
     """A compiled strategy. ``.backtest(...)`` returns a ``Result``; ``.live()``
     gives per-bar intents and expected fills."""
 
+    _decorator = "@strategy"  # how W0220 names the opt-in
     ENTRY_INPUT = "_entry"
     DELIST_INPUT = "_delist"
     TIME_INPUT = "_t"

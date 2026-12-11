@@ -1076,6 +1076,87 @@ class Diagnostics(unittest.TestCase):
         self.assertTrue(same(out["px"], [1.5, 1.5]))
 
 
+class ReviewFixes(unittest.TestCase):
+    """The first review of #142."""
+
+    def test_a_sweep_refuses_event_inputs_up_front(self):
+        for errors in ("raise", "record"):
+            for engine in (None, "python"):
+                with self.subTest(errors=errors, engine=engine):
+                    with self.assertRaises(WeirError) as cm:
+                        weir.sweep(_sweep_factory, pd.DataFrame({"x": np.zeros(3)}, index=pd.to_datetime(
+                            hourly(3).astype(np.int64), unit="us")), grid={"n": [1, 2]}, score=lambda v: v,
+                            engine=engine, errors=errors, workers=1)
+                    self.assertEqual(cm.exception.codes, ["W0501"])
+                    self.assertIn("doesn't take event inputs yet", str(cm.exception))
+
+    def test_a_number_as_delay_is_w0222(self):
+        def prog(t: Time, x: Ratio, ev: Events(v=Ratio, bar="1h", delay=-7_200_000_000)) -> Ratio:
+            return ev.v
+        self.assertEqual(codes(prog), ["W0222"])
+
+    def test_a_period_of_date_objects(self):
+        @signal
+        def s(t: Time, x: Ratio, eps: Events(a=Ratio, bar="1h", period=True, vintage="pit")) -> Ratio:
+            return eps.period_ago(eps.a, 1)
+        import datetime as dt
+        known = T0 + H * np.array([0.5, 1.5])
+        objs = pd.DataFrame({"known_at": known, "a": [1.0, 2.0], "period": [dt.date(2023, 9, 30), dt.date(2023, 12, 31)]})
+        days = {"known_at": known, "a": np.array([1.0, 2.0]),
+                "period": np.array(["2023-09-30", "2023-12-31"], dtype="datetime64[D]")}
+        want = s.backtest(t=hourly(3), x=np.zeros(3), eps=days)
+        self.assertTrue(same(s.backtest(t=hourly(3), x=np.zeros(3), eps=objs), want))
+        self.assertTrue(same(want, [NAN, 1.0, 1.0]))
+
+    def test_category_codes_follow_event_order(self):
+        """Labels are numbered in order of first appearance among the sorted events, so a prefix of the events
+        keeps its codes: a later label that sorts earlier changes nothing before it."""
+        @signal
+        def s(t: Time, x: Ratio, ev: Events(c=Category, bar="1h")) -> Category:
+            return ev.c
+        ev = pd.DataFrame({"known_at": [T0 + 2.5 * H, T0 + 0.5 * H], "c": ["a", "b"]})
+        full = s.backtest(t=hourly(4), x=np.zeros(4), ev=ev)
+        self.assertTrue(same(full, [0.0, 0.0, 1.0, 1.0]))
+        self.assertTrue(same(s.backtest(t=hourly(1), x=np.zeros(1), ev=ev.iloc[[1]]), full[:1]))
+
+    def test_restated_help_names_the_decorator_and_portfolios_allow_it(self):
+        from weir import Weights, portfolio
+
+        def weights(t: Time, open: Price, close: Price, eps: Events(v=Ratio, bar="1h", vintage="restated")):
+            return Weights(where(eps.v > 0.0, 1.0, 0.0))
+        with self.assertRaises(WeirError) as cm:
+            portfolio(weights)
+        self.assertEqual(cm.exception.codes, ["W0220"])
+        self.assertIn('@portfolio(..., restated="allow")', str(cm.exception))
+        pf = portfolio(weights, restated="allow")
+        self.assertTrue(pf.restated)
+
+        def rules(t: Time, open: Price, high: Price, low: Price, close: Price,
+                  eps: Events(v=Ratio, bar="1h", vintage="restated")):
+            return Orders(entry=where(eps.v > 0.0, 1.0, 0.0))
+        with self.assertRaises(WeirError) as cm:
+            weir.Strategy(rules, "r")
+        self.assertIn('@strategy(..., restated="allow")', str(cm.exception))
+
+    def test_explanations_mention_event_inputs(self):
+        self.assertIn("event input", weir.explain_error("W0501"))
+        self.assertIn("event input", weir.explain_error("W0404"))
+
+    def test_restamp_daily_edges(self):
+        from weir.calendars import restamp_daily
+        cal = weir.Calendar.session("America/New_York", "09:30", "16:00")
+        empty = restamp_daily(pd.DataFrame({"c": []}, index=pd.DatetimeIndex([])), cal)
+        self.assertEqual(str(empty.index.tz), "UTC")
+        with self.assertRaisesRegex(ValueError, "missing"):
+            restamp_daily(pd.DataFrame({"c": [1.0, 2.0]}, index=pd.DatetimeIndex(["2024-03-04", None])), cal)
+
+
+def _sweep_factory(n):
+    def prog(t: Time, x: Ratio, ev: Events(v=Ratio, bar="1h")) -> Ratio:
+        return lag(ev.v, n) + x
+    return Signal(prog, f"sweep_{n}")
+
+
 # --- routing (W0503's pattern) ------------------------------------------------------------------------------------
 class Routing(unittest.TestCase):
     def test_python_only_until_phase_3(self):

@@ -413,7 +413,12 @@ be read inside it.""",
     "W0402": """Every signal input needs a unit annotation (Price, Volume, Notional,
 Ratio or Bool), so the compiler can check how the inputs are combined.""",
     "W0403": """The returned series does not have the declared unit.""",
-    "W0404": """A signal was called with an argument of the wrong unit.""",
+    "W0404": """A signal called inside another signal with the wrong arguments.
+
+The arguments must match the called signal's inputs in number and unit. A
+signal with an event input (design 0023) can't be called inside another
+signal yet: phase 1 runs event inputs only in a signal's own signature, so
+copy its body into the calling signal and declare the event input there.""",
     "W0405": """Invalid strategy or orders.
 
 A `@strategy` takes `open`, `high`, `low` and `close` inputs (all `Price`) and
@@ -462,7 +467,13 @@ A strategy with `Capacity(open_from="fill_bar")` (design 0021, D1) can't be
 saved either: it caps fills at the open by the fill bar's own volume, which
 trades after the open. That lookahead is for backtests that measure it;
 `live()` refuses it, and a saved file would run live from Rust or C, where
-nothing could. Save the strategy with the default `open_from="decision"`."""
+nothing could. Save the strategy with the default `open_from="decision"`.
+
+A program with an event input (design 0023, `Events(...)` in its signature)
+can't be saved yet either: phase 1 runs event inputs in Python backtests only.
+Live use comes with phase 2, and the Rust engine and the saved form (IR 17)
+with phase 3. Run it from Python with `backtest`. `weir.sweep` doesn't take
+event inputs yet, and refuses them with this code too."""
 
 EXPLANATIONS["W0503"] = """No longer raised: signals with a timeframe save like any other.
 

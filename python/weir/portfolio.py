@@ -117,12 +117,13 @@ def _number(name, value, *, low, low_ok=True, high=None) -> float:
 class Portfolio(Signal):
     """A compiled portfolio. ``.backtest(panel)`` returns a ``PortfolioResult``."""
 
+    _decorator = "@portfolio"  # how W0220 names the opt-in
     DELIST_INPUT = "_delist"
     TIME_INPUT = "_t"
 
     def __init__(self, fn, name=None, *, capital=100_000.0, costs=None, fills="tradingview", long_only=True,
                  max_gross=1.0, cash_buffer=0.01, borrow_pct=0.0, min_notional=0.0, cost_basis="solve",
-                 absent="hold", annotation_locals=None):
+                 absent="hold", annotation_locals=None, restated=None):
         self.capital = _number("capital", capital, low=0.0, low_ok=False)
         self.costs = costs if costs is not None else Costs()
         if not isinstance(self.costs, Costs):
@@ -141,7 +142,7 @@ class Portfolio(Signal):
         self.absent = absent
         self._absent = _choice("absent", absent, ABSENT)
         self._time_name = None  # the Time input the borrow accrues on
-        super().__init__(fn, name, annotation_locals=annotation_locals)
+        super().__init__(fn, name, annotation_locals=annotation_locals, restated=restated)
 
     # --- compilation ------------------------------------------------------------------
     def _signature(self, annotation_locals=None):
@@ -370,7 +371,7 @@ class Portfolio(Signal):
 
 def portfolio(fn=None, *, name=None, capital=100_000.0, costs=None, fills="tradingview", long_only=True,
               max_gross=1.0, cash_buffer=0.01, borrow_pct=0.0, min_notional=0.0, cost_basis="solve",
-              absent="hold"):
+              absent="hold", restated=None):
     """Compile a function returning ``Weights`` into a portfolio (design 0015).
 
     ``capital``: starting cash. ``costs``: 0014's ``Costs`` (commission,
@@ -385,6 +386,10 @@ def portfolio(fn=None, *, name=None, capital=100_000.0, costs=None, fills="tradi
     multiplied by ``1 - cash_buffer``, so that share of equity stays in cash
     for the move from the decision's close to the fill's open.
     ``borrow_pct``: interest per year on short notional and negative cash.
+    ``restated="allow"``: the weights may read a ``vintage="restated"`` event
+    table (design 0023, D6), for research only: results are marked and
+    ``save()`` refuses it (W0221).
+
     ``cost_basis``: ``"solve"`` (default): orders are sized from the equity
     left after this rebalance's own costs; ``"pre_trade"``: the costs are
     estimated on the pre-trade equity (the crypto study's rule).
@@ -405,7 +410,7 @@ def portfolio(fn=None, *, name=None, capital=100_000.0, costs=None, fills="tradi
             return Portfolio(f, name, capital=capital, costs=costs, fills=fills, long_only=long_only,
                              max_gross=max_gross, cash_buffer=cash_buffer, borrow_pct=borrow_pct,
                              min_notional=min_notional, cost_basis=cost_basis, absent=absent,
-                             annotation_locals=annotation_locals)
+                             annotation_locals=annotation_locals, restated=restated)
         except WeirError as e:
             raise e.with_traceback(None) from None
 
@@ -593,9 +598,15 @@ class PortfolioResult:
         episodes' P&L (trade count, win rate, profit factor) and ``capital``.
         ``ruined``: the bar the account's equity reached zero, where it is
         liquidated (None if it never does)."""
+        from .orders import _point_in_time
         from .research import stats
-        return stats(self.equity, self.trades["pnl"].to_numpy(dtype=float), self.capital, periods=periods,
-                     freq=freq)
+        return _point_in_time(self.portfolio, stats(self.equity, self.trades["pnl"].to_numpy(dtype=float),
+                                                    self.capital, periods=periods, freq=freq))
+
+    @property
+    def restated(self) -> bool:
+        """True when the weights read a restated event table (``restated="allow"``, design 0023, D6)."""
+        return self.portfolio.restated
 
     def _warn(self) -> None:
         name = self.portfolio.name
