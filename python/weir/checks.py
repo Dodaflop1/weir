@@ -32,7 +32,7 @@ from functools import cache, reduce
 
 import numpy as np
 
-from . import clock, engine_py, frames, panel
+from . import engine_py, frames, panel
 from .diagnostics import _PKG_DIR, WeirWarning
 
 OHLC = ("open", "high", "low", "close")
@@ -74,8 +74,9 @@ class Where:
     @classmethod
     def single(cls, labels) -> "Where":
         """``labels``: a pandas index, a column of timestamps, or None (or a Polars / Arrow frame's ``Native``)."""
-        if labels is None or isinstance(labels, frames.Native):
-            return cls()
+        pd = sys.modules.get("pandas")
+        if labels is None or isinstance(labels, frames.Native) or (pd and isinstance(labels, pd.RangeIndex)):
+            return cls()  # rows are named `row i`
         return cls(labels=getattr(labels, "array", labels))  # a pandas Series by position, not by its index
 
     @classmethod
@@ -132,9 +133,27 @@ _BLOCK = 1 << 14  # rows per block of the gate: its temporaries stay in the CPU'
 
 
 def candidate_rows(p: dict) -> np.ndarray:
-    """The rows ``candidates`` marks, computed block by block."""
+    """The rows the gate marks, computed block by block. With all four prices,
+    the block's good bars are ``0 < low``, ``high < inf`` and the four plain
+    comparisons ``low <= open, close <= high``, into reused buffers; any
+    missing price makes a candidate. Otherwise, ``candidates``."""
     n = len(next(iter(p.values())))
-    parts = [np.flatnonzero(candidates({k: v[s:s + _BLOCK] for k, v in p.items()})) + s for s in range(0, n, _BLOCK)]
+    if len(p) < 4:
+        parts = [np.flatnonzero(candidates({k: v[s:s + _BLOCK] for k, v in p.items()})) + s
+                 for s in range(0, n, _BLOCK)]
+        return np.concatenate(parts) if parts else np.zeros(0, dtype=np.intp)
+    o, h, l, c = (p[k] for k in OHLC)
+    good, cmp = np.empty(_BLOCK, dtype=bool), np.empty(_BLOCK, dtype=bool)
+    parts = []
+    for s in range(0, n, _BLOCK):
+        e = min(s + _BLOCK, n)
+        g, t = good[:e - s], cmp[:e - s]
+        np.greater(l[s:e], 0.0, out=g)
+        for a, b in ((h[s:e], np.inf), (l[s:e], o[s:e]), (l[s:e], c[s:e]), (o[s:e], h[s:e]), (c[s:e], h[s:e])):
+            (np.less if b is np.inf else np.less_equal)(a, b, out=t)
+            g &= t
+        if not g.all():
+            parts.append(np.flatnonzero(~g) + s)
     return np.concatenate(parts) if parts else np.zeros(0, dtype=np.intp)
 
 
@@ -161,9 +180,14 @@ def _bad_price(p: dict, r: int) -> tuple:
     return next((k, x[r]) for k, x in p.items() if x[r] <= 0 or x[r] == np.inf)
 
 
-def _outside(p: dict, r: int) -> tuple:
+def _outside(p: dict, r: int) -> str:
+    """Which price lies outside the bar's range, as ``open 8 outside [9, 11]`` (``below the low 9`` or ``above
+    the high 11`` when the other bound is missing)."""
     l, h = p["low"][r], p["high"][r]
-    return next((k, p[k][r]) for k in ("open", "close") if k in p and (p[k][r] < l or p[k][r] > h))
+    which, x = next((k, p[k][r]) for k in ("open", "close") if k in p and (p[k][r] < l or p[k][r] > h))
+    if np.isnan(l) or np.isnan(h):
+        return f"{which} {_num(x)} " + (f"below the low {_num(l)}" if x < l else f"above the high {_num(h)}")
+    return f"{which} {_num(x)} outside [{_num(l)}, {_num(h)}]"
 
 
 def _describe(code: str, p: dict, n: int, r: int, where: Where) -> tuple:
@@ -175,9 +199,8 @@ def _describe(code: str, p: dict, n: int, r: int, where: Where) -> tuple:
                 "No trade can print such a bar, so the broker's stops and limits on it are meaningless. Fix or drop "
                 "these bars")
     if code == "W0932":
-        which, x = _outside(p, r)
         return (f"the open or close lies outside [low, high] on {n} {_s(n, 'bar', 'bars')}, first at {at} "
-                f"({which} {_num(x)} outside [{_num(p['low'][r])}, {_num(p['high'][r])}])",
+                f"({_outside(p, r)})",
                 "Usually the high and low come from a different session or source than the open and close. Rebuild "
                 "the bars from one source")
     col, x = _bad_price(p, r)
@@ -294,6 +317,21 @@ class DataChecks:
         return self._dry
 
 
+def bar_clock(time_inputs, resolved: str | None, src: dict, index) -> str | None:
+    """The `Time` input W0930 reads as one instrument's bar clock, or None for
+    the index (or nothing): ``resolved``, the clock the program already uses
+    (its financing accrues on it); else, without a ``DatetimeIndex``, its only
+    `Time` column. Another `Time` input (a session date, a listing time)
+    repeats legitimately and is never read: with several and none resolved,
+    W0930 reads the index or nothing."""
+    own = [n for n in time_inputs if not n.startswith("_") and n in src]
+    if resolved in own:
+        return resolved
+    if len(own) == 1 and not _is_datetime(index):
+        return own[0]
+    return None
+
+
 def numeric(col, name: str):
     """``col`` as float64, or None when it is missing or not numeric (the
     checks read a `volume` column the program may not use: text there is not
@@ -308,11 +346,11 @@ def numeric(col, name: str):
 
 def _index_us(index):
     """A pandas ``DatetimeIndex``'s timestamps for W0930, or None: not one, or
-    sorted with no repeats (pandas finds that in one pass and keeps it on the
-    index, so a second backtest on the same frame pays nothing)."""
-    if not _is_datetime(index) or (index.is_monotonic_increasing and index.is_unique):
+    strictly increasing (one pass over its integers, the common case)."""
+    if not _is_datetime(index):
         return None
-    return index.asi8
+    us = index.asi8
+    return None if np.all(us[1:] > us[:-1]) else us
 
 
 _SINK = threading.local()
@@ -323,11 +361,12 @@ def collecting():
     """Gather this thread's data-check warnings into a list instead of warning
     (a sweep on threads, which can't catch warnings: that changes process-wide
     state)."""
+    outer = getattr(_SINK, "found", None)
     _SINK.found = found = []
     try:
         yield found
     finally:
-        _SINK.found = None
+        _SINK.found = outer
 
 
 def warn(finding: Finding | None) -> None:
@@ -388,7 +427,11 @@ def _fills(groups: list, total, where: Where, tail: str) -> Finding | None:
 
 
 def _dry(volume) -> np.ndarray:
-    return np.flatnonzero(~(volume > 0))  # NaN, zero or negative
+    """The rows whose volume is NaN, zero or negative; one reduction when there are none (a NaN makes the
+    minimum NaN, so it falls through to the scan)."""
+    if not len(volume) or volume.min() > 0:
+        return np.zeros(0, dtype=np.intp)
+    return np.flatnonzero(~(volume > 0))
 
 
 def _present(x) -> int:
@@ -399,19 +442,17 @@ def _names(codes, names: dict, default: str) -> np.ndarray:
     return np.array([names.get(c, default) for c in codes], dtype=object)
 
 
-_STRATEGY_PRICES = ("entry_price", "exit_price", "exit2_price")
-
-
-def strategy_fills(col, dc: DataChecks, capacity, rows=None) -> Finding | None:
+def strategy_fills(col, dc: DataChecks | None, capacity, rows=None, exit2: bool = True) -> Finding | None:
     """W0934 for a strategy. ``col(name)`` is a broker column over ``rows`` (the
     long rows it holds, e.g. only those with a fill; None: every row);
-    ``capacity`` its ``Capacity`` or None. Entries, exits and second exits each
-    count; a liquidation, and a close on a delisting row, are forced. Only the
-    bars with zero or missing volume are read, and the fills are counted only
-    when one of them has one."""
+    ``capacity`` its ``Capacity`` or None; ``exit2`` whether its broker can
+    exit twice in a bar. Entries, exits and second exits each count; a
+    liquidation, and a close on a delisting row, are forced. Only the bars with
+    zero or missing volume are read, and the fills are counted only when one
+    of them has one. ``dc`` None (a program that checks nothing): None."""
     from .orders import EXIT_REASONS  # orders imports this module
 
-    if dc.volume is None:
+    if dc is None or dc.volume is None:
         return None
     col = cache(col)  # each column once: its dry rows, then (if any filled) its count
     k = dc.dry if rows is None else _dry(dc.volume[rows])  # positions in `rows`
@@ -420,21 +461,23 @@ def strategy_fills(col, dc: DataChecks, capacity, rows=None) -> Finding | None:
     px = col("entry_price")[k]
     m = np.flatnonzero(~np.isnan(px))
     groups = [_DryFills(at[m], px[m], np.full(len(m), "entry", dtype=object), np.zeros(len(m), dtype=bool))]
-    for price, reason in (("exit_price", "exit_reason"), ("exit2_price", "exit2_reason")):
+    exits = (("exit_price", "exit_reason"), ("exit2_price", "exit2_reason"))[:2 if exit2 else 1]
+    for price, reason in exits:
         px = col(price)[k]
         m = np.flatnonzero(~np.isnan(px))
         why = col(reason)[k][m]
         groups.append(_DryFills(at[m], px[m], _names(why, EXIT_REASONS, "exit"),
                                 (why == engine_py.LIQUIDATION) | ((why == engine_py.CLOSE) & delisting[m])))
     tail = _TAILS[None if capacity is None else capacity.open_from]
-    return _fills(groups, lambda: sum(_present(col(p)) for p in _STRATEGY_PRICES), dc.where, tail)
+    prices = ("entry_price",) + tuple(p for p, _ in exits)
+    return _fills(groups, lambda: sum(_present(col(p)) for p in prices), dc.where, tail)
 
 
-def portfolio_fills(bars, dc: DataChecks) -> Finding | None:
+def portfolio_fills(bars, dc: DataChecks | None) -> Finding | None:
     """W0934 for a portfolio, from its ``bars`` (one row per long row): its
     rebalance and liquidation fills, then its delisting closes (forced, as
     liquidations are)."""
-    if dc.volume is None:
+    if dc is None or dc.volume is None:
         return None
     k = dc.dry
     qty, price, reason = (bars[c].to_numpy()[k] for c in ("fill_qty", "fill_price", "fill_reason"))
@@ -493,6 +536,8 @@ class CheckReport:
             facts.append(f"delisted {f['delisted']} of {f['instruments']} instruments")
         if f.get("zero_volume") is not None:
             facts.append(f"zero or missing volume on {100.0 * f['zero_volume']:.1f}% of bars")
+        if f.get("missing_times"):
+            facts.append(f"{f['missing_times']:,} {_s(f['missing_times'], 'row has', 'rows have')} no timestamp")
         if facts:
             lines.append("  facts  " + "; ".join(facts))
         return "\n".join(lines)
@@ -535,7 +580,8 @@ def check_data(data, *, columns=None, ignore=(), strict=False) -> CheckReport:
     instrument), or a dict of wide frames. Columns are found by name
     (``open``, ``high``, ``low``, ``close``, ``volume``); ``columns=`` maps
     other names, e.g. ``{"close": "Adj Close"}``, and ``"time"`` names one
-    instrument's timestamp column (else its ``DatetimeIndex`` is read).
+    instrument's timestamp column (else its ``DatetimeIndex`` is read; rows
+    with no timestamp are counted in the facts, not compared).
 
     Runs W0930 (bars repeating a timestamp: one instrument's, or a long
     panel's (timestamp, instrument) pairs, which a backtest refuses),
@@ -546,69 +592,104 @@ def check_data(data, *, columns=None, ignore=(), strict=False) -> CheckReport:
     ignore = _codes(ignore)
     names = _column_names(columns)
     kind = panel.kind(data, {})
-    us, clock_name, found = None, None, []
-    if kind is not None:
-        keep = None
-        if kind == panel.LONG and data.index.has_duplicates:  # W0930: reported, then checked without them
-            repeated = data.index.duplicated()
-            keep = np.flatnonzero(~repeated)
-            found.append(w0930(np.flatnonzero(repeated), _PairsWhere(data.index)))
-        frame = data if keep is None else data.iloc[keep]
-        long = panel.from_long(frame, {}) if kind == panel.LONG else panel.from_wide(frame, {})
-        g = panel.grid(long)  # the panel's other errors: an instrument's rows out of time order
-        src, where = long.src, Where.of_panel(long, g)
-        _given(src, names, {k: v for k, v in (columns or {}).items() if k != _TIME})
-        T, N = g.shape
-        first = g.first_rows
-        facts = {"instruments": N, "start": long.level0[first[0]] if T else None,
-                 "end": long.level0[first[-1]] if T else None,
-                 "delisted": int(np.count_nonzero(g.last < T - 1 - max(1, T // 100)))}
-        survivor = panel.survivor_only(g)
-        if survivor is not None:
-            found.append(_survivor(survivor, N))
-
-        def take(rows):
-            if kind == panel.LONG:
-                return data.iloc[rows]
-            return _frame({k: src[names[k]] for k in OHLC + (VOLUME,) if names[k] in src}, rows, long.index[rows])
-    else:
-        keep = None
-        src, index = frames.source(data)
-        _given(src, names, columns)
-        if _TIME in names:
-            clock_name = names[_TIME]
-            labels = frames.time_values(src[clock_name])
-            if hasattr(labels, "dt"):  # a pandas column: as an index (by position; `to_us` reads its time zone)
-                labels = sys.modules["pandas"].DatetimeIndex(labels)
-            us = clock.to_us(labels, clock_name)
-        else:
-            labels = index if _is_datetime(index) else None
-            us = labels.asi8 if labels is not None else None
-        where = Where.single(labels if labels is not None else index)
-        facts = {"instruments": None, "delisted": None,
-                 "start": where.name(int(np.argmin(us))) if us is not None and len(us) else None,
-                 "end": where.name(int(np.argmax(us))) if us is not None and len(us) else None}
-
-        def take(rows):
-            if hasattr(data, "iloc"):
-                return data.iloc[rows]
-            return _frame({k: src[names[k]] for k in OHLC + (VOLUME,) if names[k] in src}, rows, rows)
+    view = _panel_view(data, kind, names, columns) if kind is not None else _single_view(data, names, columns)
+    src = view.src
     p = {k: frames.as_float64(src[names[k]], names[k]) for k in OHLC if names[k] in src}
     if not p:
         raise ValueError(f"weir.check_data found none of the columns {[names[k] for k in OHLC]} in the data; map "
                          "yours with columns=, e.g. columns={\"close\": \"Adj Close\"}")
-    facts["rows"] = len(next(iter(p.values())))
     volume = numeric(src.get(names[VOLUME]), names[VOLUME])
-    facts["zero_volume"] = float(np.count_nonzero(~(volume > 0))) / len(volume) if volume is not None and len(
-        volume) else None
-    checked = bars(p, where, us, clock_name)
-    if keep is not None:  # a long panel checked without its duplicate pairs: back to the input's rows
-        checked = [Finding(f.code, f.count, f.summary, f.advice, keep[f.rows]) for f in checked]
-    found = sorted((f for f in found + checked if f.code not in ignore), key=lambda f: f.code)
-    report = CheckReport(found, facts, take)
+    view.facts["zero_volume"] = (float(np.count_nonzero(~(volume > 0))) / len(volume)
+                                 if volume is not None and len(volume) else None)
+    checked = bars(p, view.where)
+    if view.keep is not None:  # a long panel checked without its duplicate pairs: back to the input's rows
+        checked = [Finding(f.code, f.count, f.summary, f.advice, view.keep[f.rows]) for f in checked]
+    found = sorted((f for f in view.found + checked if f.code not in ignore), key=lambda f: f.code)
+    report = CheckReport(found, view.facts, view.take)
     if strict and found:
         raise ValueError("weir.check_data found:\n" + "\n".join(f"  {f.message}" for f in found))
     return report
+
+
+@dataclass
+class _View:
+    """What ``check_data`` reads of its input: the columns by name, how rows are named, the facts, the findings
+    made before the bar checks (W0930, W0901), the rows kept (a long panel without its duplicate pairs) and how
+    to take rows of the input as a frame."""
+    src: dict
+    where: Where
+    facts: dict
+    found: list
+    keep: np.ndarray | None
+    take: object
+
+
+def _panel_view(data, kind, names: dict, columns) -> _View:
+    if _TIME in (columns or {}):
+        raise ValueError("columns={\"time\": ...} names one instrument's timestamp column; a panel's timestamps "
+                         "are its index (a long frame's first level, a wide frame's rows)")
+    found, keep = [], None
+    if kind == panel.LONG and data.index.has_duplicates:  # W0930: reported, then checked without them
+        repeated = data.index.duplicated()
+        keep = np.flatnonzero(~repeated)
+        found.append(w0930(np.flatnonzero(repeated), _PairsWhere(data.index)))
+    frame = data if keep is None else data.iloc[keep]
+    long = panel.from_long(frame, {}) if kind == panel.LONG else panel.from_wide(frame, {})
+    g = panel.grid(long)  # the panel's other errors: an instrument's rows out of time order
+    _given(long.src, names, columns)
+    T, N = g.shape
+    first = g.first_rows
+    facts = {"rows": len(data) if kind == panel.LONG else len(long), "instruments": N,
+             "start": long.level0[first[0]] if T else None, "end": long.level0[first[-1]] if T else None,
+             "delisted": int(np.count_nonzero(g.last < T - 1 - max(1, T // 100)))}
+    survivor = panel.survivor_only(g)
+    if survivor is not None:
+        found.append(_survivor(survivor, N))
+
+    def take(rows):
+        if kind == panel.LONG:
+            return data.iloc[rows]
+        return _frame({k: long.src[names[k]] for k in OHLC + (VOLUME,) if names[k] in long.src}, rows,
+                      long.index[rows])
+    return _View(long.src, Where.of_panel(long, g), facts, found, keep, take)
+
+
+def _single_view(data, names: dict, columns) -> _View:
+    src, index = frames.source(data)
+    _given(src, names, columns)
+    clock_name = names.get(_TIME)
+    times = _as_times(frames.time_values(src[clock_name])) if clock_name else (
+        index if _is_datetime(index) else None)
+    where = Where.single(times if times is not None else index)
+    facts = {"rows": len(next(iter(src.values()))) if src else 0, "instruments": None, "delisted": None,
+             "start": None, "end": None}
+    found = []
+    if times is not None and len(times):
+        missing = np.asarray(times.isna())
+        present = np.flatnonzero(~missing)
+        us = times.asi8[present]
+        if len(present):
+            facts["start"], facts["end"] = where.name(present[np.argmin(us)]), where.name(present[np.argmax(us)])
+        if missing.any():
+            facts["missing_times"] = int(missing.sum())
+        dup = present[repeats(us)] if len(us) > 1 else present[:0]
+        if len(dup):
+            found.append(w0930(dup, where, clock_name))
+
+    def take(rows):
+        if hasattr(data, "iloc"):
+            return data.iloc[rows]
+        return _frame({k: src[names[k]] for k in OHLC + (VOLUME,) if names[k] in src}, rows, rows)
+    return _View(src, where, facts, found, None, take)
+
+
+def _as_times(values):
+    """A timestamp column as a pandas ``DatetimeIndex`` (by position; missing values as NaT): datetimes as
+    they are, numbers as microseconds since the epoch (as ``clock.to_us`` reads them), UTC."""
+    pd = sys.modules["pandas"]
+    if hasattr(values, "dt") or np.asarray(values).dtype.kind == "M":
+        return pd.DatetimeIndex(values)
+    return pd.DatetimeIndex(pd.to_datetime(np.asarray(values, dtype=np.float64), unit="us", utc=True))
 
 
 class _PairsWhere(Where):

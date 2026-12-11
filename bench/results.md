@@ -565,19 +565,19 @@ accurate algorithm. `rolling_meandev` and `rolling_weighted` are O(n) per tick b
 
 | step | time | note |
 |---|---:|---|
-| load: panel.grid(panel.from_long(df, {})) | 16.4 ms |  |
-| signal backtest (no check) | 73.3 ms |  |
+| load: panel.grid(panel.from_long(df, {})) | 19.3 ms |  |
+| signal backtest (no check) | 87.8 ms |  |
 | bar checks W0931-W0933 (and reading `volume`) | 7.1 ms |  |
 | bar checks, 10% of the bars missing their low | 14.9 ms | 149,232 false candidates |
-| W0934 on the strategy's bars, 1% of the bars dry | 3.5 ms | 6,617 fills |
-| W0934 on the strategy's bars, none dry | 0.8 ms |  |
-| strategy backtest | 849.0 ms |  |
-| strategy backtest: its thread in the checks | 4.3 ms | 0.50% of the backtest |
-| portfolio backtest | 983.2 ms |  |
-| portfolio backtest: its thread in the checks | 5.8 ms | 0.59% of the backtest |
-| weir.check_data(df) | 61.9 ms | 1,495,748 rows |
-| one instrument: the checks alone (their thread's work) | 10.7 ms | 2,000,000 rows |
-| one instrument, 1% of the bars dry: strategy backtest | 403.6 ms |  |
-| one instrument, 1% of the bars dry: its thread in the checks | 6.6 ms | 1.63% of the backtest |
-| one instrument, none dry: strategy backtest | 394.1 ms |  |
-| one instrument, none dry: its thread in the checks | 0.7 ms | 0.17% of the backtest |
+| W0934 on the strategy's bars, 1% of the bars dry | 5.5 ms | 6,617 fills |
+| W0934 on the strategy's bars, none dry | 0.7 ms |  |
+| strategy backtest | 1,093.9 ms |  |
+| strategy backtest: its thread in the checks | 5.0 ms | 0.45% of the backtest |
+| portfolio backtest | 1,127.5 ms |  |
+| portfolio backtest: its thread in the checks | 5.2 ms | 0.46% of the backtest |
+| weir.check_data(df) | 70.4 ms | 1,495,748 rows |
+| one instrument: the checks alone (their thread's work, a fresh index) | 12.0 ms | 2,000,000 rows |
+| one instrument, 1% of the bars dry: strategy backtest | 412.5 ms |  |
+| one instrument, 1% of the bars dry: its thread in the checks | 4.8 ms | 1.17% of the backtest |
+| one instrument, none dry: strategy backtest | 435.6 ms |  |
+| one instrument, none dry: its thread in the checks | 0.6 ms | 0.14% of the backtest |

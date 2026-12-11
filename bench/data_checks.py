@@ -178,15 +178,26 @@ def single(R: int, repeat: int, engine: str, add) -> None:
     def trend(open: Price, high: Price, low: Price, close: Price) -> Orders:
         return Orders(entry=close > ema(close, 100) * 1.0005, exit=close < ema(close, 20))
 
+    import pandas as pd
+
+    def fresh(d):  # the same bars under a new index object: nothing the index caches is reused
+        return d.set_axis(pd.DatetimeIndex(d.index.asi8.copy()).tz_localize("UTC"))
+
     df = make_single(R)
     print(f"one instrument: {R:,} rows")
     src = {k: df[k] for k in df.columns}
-    alone = best(lambda: checks.DataChecks.single(src, list(checks.OHLC), df.index, None, None).join(), repeat)
-    add("one instrument: the checks alone (their thread's work)", alone, f"{R:,} rows")
+    alone = math.inf
+    for _ in range(repeat):
+        index = fresh(df).index
+        t0 = time.perf_counter()
+        checks.DataChecks.single(src, list(checks.OHLC), index, None, None).join()
+        alone = min(alone, time.perf_counter() - t0)
+    add("one instrument: the checks alone (their thread's work, a fresh index)", alone, f"{R:,} rows")
     clean = df.assign(volume=df["volume"].clip(lower=1.0))
-    for label, data in (("1% of the bars dry", df), ("none dry", clean)):
+    for label, frame in (("1% of the bars dry", df), ("none dry", clean)):
         total, inside = math.inf, math.inf
         for _ in range(repeat):
+            data = fresh(frame)
             with _Timed(checks) as tm:
                 t0 = time.perf_counter()
                 trend.backtest(data, engine=engine)

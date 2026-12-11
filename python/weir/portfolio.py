@@ -317,7 +317,7 @@ class Portfolio(Signal):
         else:
             out, layout = self._backtest_one(data, cols, engine)
         out._warn()
-        checks.warn(checks.portfolio_fills(out.bars, layout.cache["checks"]))  # W0934 (design 0028, D6)
+        checks.warn(checks.portfolio_fills(out.bars, layout.cache.get("checks")))  # W0934 (design 0028, D6)
         return out
 
     def _read(self, data, cols):

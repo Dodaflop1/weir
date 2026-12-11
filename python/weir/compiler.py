@@ -1109,10 +1109,8 @@ class Signal:
         arrays, index, src = self._read(data, cols)
         layout = Layout(None, arrays, index, events=None if tables is None else [("global", tb) for tb in tables])
         if self._fills_bars:
-            # W0930 reads the bars' clock: the Time input the program resolved as its clock, else the index
-            clock_name = self._time_name
-            names = [n for n, _ in self.inputs]
-            us = arrays[names.index(clock_name)] if clock_name in names and clock_name in src else None
+            clock_name = checks.bar_clock([n for n, ty in self.inputs if ty.is_time], self._time_name, src, index)
+            us = arrays[[n for n, _ in self.inputs].index(clock_name)] if clock_name is not None else None
             layout.cache["checks"] = checks.DataChecks.single(src, self._price_inputs(), index, clock_name, us)
         return layout
 

@@ -891,9 +891,8 @@ class Strategy(Signal):
 
     def _fill_warnings(self, bars, layout) -> None:
         """W0934 (design 0028, D6): fills on bars with zero or missing volume."""
-        if self._fills_bars:
-            checks.warn(checks.strategy_fills(lambda name: bars[name].to_numpy(), layout.cache["checks"],
-                                              self.capacity))
+        checks.warn(checks.strategy_fills(lambda name: bars[name].to_numpy(), layout.cache.get("checks"),
+                                          self.capacity, exit2="exit2_price" in self._broker_names))
 
     @property
     def _fills_bars(self) -> bool:

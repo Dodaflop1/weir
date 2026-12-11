@@ -467,7 +467,7 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
                           "optimistic baseline no live process can trade; the default fills at the next open",
                           WeirWarning, stacklevel=2)
         res._warn()  # W0904-W0906
-        checks.warn(checks.portfolio_fills(res.bars, layout.cache["checks"]))  # W0934
+        checks.warn(checks.portfolio_fills(res.bars, layout.cache.get("checks")))  # W0934
         # PortfolioResult.stats(), with the bins cached
         st = _stats(equity, pnl, res.capital, periods=periods, freq=freq, last=last)
         pm = _pmap(layout, equity.index, freq)
@@ -499,7 +499,8 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
 
         index = _single_index(layout, T)
         equity = pd.Series(out[pos["equity"]], index=index, name="equity")
-        checks.warn(checks.strategy_fills(col, layout.cache["checks"], prog.capacity))  # W0934
+        checks.warn(checks.strategy_fills(col, layout.cache.get("checks"), prog.capacity,  # W0934
+                                          exit2="exit2_price" in pos))
         if prog.capacity is not None:
             _, x, pnl = capacity_closed_trades(col)
         else:
@@ -529,7 +530,8 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
             j = pos.get(name)
             return out[j][at] if j is not None else np.full(len(at), EXIT2_EMPTY[name])
 
-        checks.warn(checks.strategy_fills(col, layout.cache["checks"], prog.capacity, at))  # W0934
+        checks.warn(checks.strategy_fills(col, layout.cache.get("checks"), prog.capacity, at,  # W0934
+                                          exit2="exit2_price" in pos))
         if prog.capacity is not None:
             e, x, pnl = capacity_closed_trades(col, group=lane_lm)
         else:
@@ -1392,7 +1394,8 @@ def _control_runs(token, row, setting, runs, seed, start):
     ctx = _CONTEXTS[token]
     prog, extra = _build(ctx.make, setting)
     cols = {**ctx.cols, **extra}
-    res = prog.backtest(ctx.data, engine=ctx.engine, **cols)
+    with checks.collecting():  # the sweep already showed this setting's data checks (design 0028)
+        res = prog.backtest(ctx.data, engine=ctx.engine, **cols)
     if not np.isfinite(res.bars["entry_price"].to_numpy(dtype=float)).any():
         return row, None
     try:

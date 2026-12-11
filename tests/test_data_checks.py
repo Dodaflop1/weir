@@ -111,25 +111,30 @@ class Gate(unittest.TestCase):
         grid = np.array(list(itertools.product(VALUES, repeat=4)))
         self.p = {k: grid[:, j].copy() for j, k in enumerate(OHLC)}
 
+    def gate(self, p) -> np.ndarray:
+        cand = np.zeros(len(next(iter(p.values()))), dtype=bool)
+        cand[checks.candidate_rows(p)] = True
+        return cand
+
     def test_the_gate_misses_nothing_the_exact_masks_report(self):
-        """All 4,096 bars, and every subset of the four prices: the gate then the exact pass is the exact masks
-        alone. With all four, 80 bars are false candidates, each missing its low or high, or both its open
-        and close (§10)."""
+        """All 4,096 bars, tiled five times so the blocks' edges fall among them, and every subset of the four
+        prices: the gate then the exact pass is the exact masks alone. With all four, every false candidate is
+        missing a price (the exact pass clears it)."""
+        tiled = {k: np.tile(v, 5) for k, v in self.p.items()}
+        self.assertGreater(len(tiled["open"]), checks._BLOCK)
         for k in range(1, 5):
             for names in itertools.combinations(OHLC, k):
-                p = {n: self.p[n] for n in names}
+                p = {n: tiled[n] for n in names}
                 alone = checks.exact(p)
-                cand = checks.candidates(p)
+                cand = self.gate(p)
                 for code, mask in alone.items():
                     self.assertFalse(np.any(mask & ~cand), (names, code))
                 rows = {f.code: f.rows.tolist() for f in checks.bars(p, checks.Where())}
                 self.assertEqual(rows, {c: np.flatnonzero(m).tolist() for c, m in alone.items() if m.any()}, names)
-        alone = checks.exact(self.p)
-        reported = np.logical_or.reduce(list(alone.values()))
-        false = checks.candidates(self.p) & ~reported
-        self.assertEqual(int(false.sum()), 80)
-        missing = lambda k: np.isnan(self.p[k][false])  # noqa: E731
-        self.assertTrue(np.all(missing("low") | missing("high") | (missing("open") & missing("close"))))
+        reported = np.logical_or.reduce(list(checks.exact(self.p).values()))
+        false = self.gate(self.p) & ~reported
+        self.assertGreater(int(false.sum()), 0)
+        self.assertTrue(np.all(np.isnan(np.vstack([self.p[k][false] for k in OHLC])).any(axis=0)))
 
     def test_a_gate_that_drops_the_missing_low_candidates_is_caught(self):
         """The first draft's `l <= 0` instead of `~(l > 0)`: a close of 0 under a missing low slips through."""
@@ -139,7 +144,7 @@ class Gate(unittest.TestCase):
 
         alone = np.logical_or.reduce(list(checks.exact(self.p).values()))
         self.assertTrue(np.any(alone & ~draft(self.p)))
-        with mock.patch.object(checks, "candidates", draft):
+        with mock.patch.object(checks, "candidate_rows", lambda p: np.flatnonzero(draft(p))):
             got = {f.code: f.count for f in checks.bars(self.p, checks.Where())}
         want = {c: int(m.sum()) for c, m in checks.exact(self.p).items()}
         self.assertNotEqual(got, want)
@@ -282,6 +287,35 @@ class Planted(unittest.TestCase):
         flat["t"] = flat["t"].dt.tz_localize(None)
         self.assertEqual(codes_of(recorded(f.backtest, flat)[1]), [])
 
+    def test_the_only_time_input_is_the_clock_without_an_index(self):
+        """Polars, Arrow, a dict or a RangeIndex frame with one `t: Time` column: that column is the bars' clock.
+        With several `Time` inputs and none resolved, nothing is read."""
+        df = single_frame(18)
+        bad = pd.concat([df.iloc[:40], df.iloc[39:41], df.iloc[41:]])
+        flat = bad.reset_index(names="t")
+        flat["t"] = flat["t"].dt.tz_localize(None)
+
+        @strategy
+        def one(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
+            return Orders(entry=hour(t, "UTC") == 0)
+
+        @strategy
+        def two(t: Time, listed: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
+            return Orders(entry=hour(t, "UTC") == hour(listed, "UTC"))
+
+        inputs = [flat, {k: flat[k].to_numpy() for k in flat.columns}]
+        try:
+            import polars as pl
+            inputs.append(pl.from_pandas(flat))
+        except ImportError:
+            pass
+        for data in inputs:
+            _, msgs = recorded(one.backtest, data)
+            self.assertEqual(codes_of(msgs), ["W0930"], type(data))
+            self.assertIn("in `t`, first at", next(m for m in msgs if m.startswith("W0930")))
+        _, msgs = recorded(two.backtest, flat.assign(listed=pd.Timestamp("2020-01-01")))
+        self.assertEqual(codes_of(msgs), [])
+
     def test_text_in_an_unused_volume_column(self):
         """A `volume` column the program doesn't read may hold anything: the checks skip it, never raise."""
         df = single_frame(13).astype({"volume": object})
@@ -297,11 +331,24 @@ class Planted(unittest.TestCase):
         self.assertIsNone(rep.facts["zero_volume"])
 
     def test_w0932_names_the_price_outside_the_range(self):
-        """A missing open beside a close above the high: the message names the close."""
+        """A missing open beside a close above the high: the message names the close. A missing bound is not
+        printed: the price is below the low, or above the high."""
         p = {"open": np.array([np.nan]), "high": np.array([11.0]), "low": np.array([9.0]), "close": np.array([12.0])}
         (f,) = checks.bars(p, checks.Where())
         self.assertEqual(f.code, "W0932")
         self.assertIn("(close 12 outside [9, 11])", f.summary)
+        p = {"open": np.array([0.5]), "high": np.array([np.nan]), "low": np.array([1.0]), "close": np.array([2.0])}
+        f = next(f for f in checks.bars(p, checks.Where()) if f.code == "W0932")
+        self.assertIn("(open 0.5 below the low 1)", f.summary)
+
+    def test_collecting_restores_the_outer_list(self):
+        f = checks.Finding("W0933", 1, "s", "a", np.zeros(0))
+        with checks.collecting() as outer:
+            with checks.collecting() as inner:
+                checks.warn(f)
+            checks.warn(f)
+        self.assertEqual((len(inner), len(outer)), (1, 1))
+        self.assertIsNone(getattr(checks._SINK, "found", None))
 
     def test_several_codes_at_once_and_their_order(self):
         df = single_frame(4)
@@ -436,16 +483,31 @@ class Tiers(unittest.TestCase):
                             engine="python")
         self.assertEqual(codes_of(msgs), ["W0931", "W0934"])
         _, msgs = recorded(sw.random_entry_control, runs=3, sample=4, seed=1)
-        self.assertEqual(codes_of(msgs), ["W0931", "W0934"])
+        self.assertEqual(codes_of(msgs), [])  # the sweep showed them already
 
     def test_random_entry_control_runs_are_quiet(self):
-        """Its probes (``with_entries()``) rerun the strategy on the same data: only its own backtest warns."""
+        """Its probes (``with_entries()``) rerun the strategy on the same data: only its own backtest warns, and
+        a sweep's control, whose sweep has shown them already, warns nothing."""
         bad = self.bad_panel()
         _, msgs = recorded(weir.research.random_entry_control, crosser, bad, runs=20, freq="D")
         self.assertEqual(codes_of(msgs), ["W0931", "W0934"])
-        sw = recorded(weir.sweep, lambda n: crosser, bad, grid={"n": [0]}, workers=1, freq="D")[0]
-        _, msgs = recorded(sw.random_entry_control, runs=3, sample=1, seed=1)
-        self.assertEqual(codes_of(msgs), ["W0931", "W0934"])
+        sw = recorded(weir.sweep, lambda n: crosser, bad, grid={"n": [0, 1]}, workers=1, freq="D")[0]
+        _, msgs = recorded(sw.random_entry_control, runs=3, sample=2, seed=1)
+        self.assertEqual(codes_of(msgs), [])
+
+    def test_a_sweep_of_probe_strategies(self):
+        """A sweep over `with_entries()` strategies (which check nothing) runs every row."""
+        bad = self.bad_panel()
+        rng = np.random.default_rng(3)
+        sw, msgs = recorded(weir.sweep, lambda seed: crosser.with_entries(), bad, grid={"seed": [0, 1]}, workers=1,
+                            freq="D", columns={"_entry": rng.choice([0.0, 1.0], len(bad))})
+        self.assertTrue(sw.table["error"].isna().all(), sw.table["error"].tolist())
+        self.assertEqual(codes_of(msgs), [])
+        one = bad.xs(bad.index.get_level_values(1)[0], level=1)
+        probe = crosser_one.with_entries()
+        sw, _ = recorded(weir.sweep, lambda seed: probe, one, grid={"seed": [0]}, workers="threads:2", freq="D",
+                         columns={"_entry": rng.choice([0.0, 1.0], len(one))})
+        self.assertTrue(sw.table["error"].isna().all(), sw.table["error"].tolist())
 
     def test_a_sweep_warns_what_each_setting_alone_warns(self):
         bad = self.bad_panel()
@@ -686,6 +748,27 @@ class CheckData(unittest.TestCase):
         first = min([7, 20], key=lambda r: (p.index[r][0], p.index[r][1]))
         self.assertIn(f"first at {p.index[first][1]!r} at {p.index[first][0]}", rep["W0930"].summary)
         pd.testing.assert_frame_equal(rep.rows("W0931"), bad.iloc[[3]])
+
+    def test_check_data_details(self):
+        """The facts count the input's rows (a long panel's duplicates too); a panel refuses columns={"time"};
+        a missing timestamp is counted, not raised, and not compared; a RangeIndex names rows `row i`."""
+        p = panel_frame(19, n=3, T=40)
+        rep = weir.check_data(pd.concat([p, p.iloc[[5]]]))
+        self.assertEqual(rep.facts["rows"], len(p) + 1)
+        with self.assertRaises(ValueError):
+            weir.check_data(p, columns={"time": "t"})
+        df = single_frame(19)
+        flat = pd.concat([df.iloc[:50], df.iloc[[10]], df.iloc[50:]]).reset_index(names="when")
+        flat.loc[[3, 4], "when"] = pd.NaT
+        rep = weir.check_data(flat, columns={"time": "when"})
+        self.assertEqual(rep.codes, ["W0930"])
+        self.assertEqual(rep["W0930"].rows.tolist(), [50])
+        self.assertEqual(rep.facts["missing_times"], 2)
+        self.assertIn("2 rows have no timestamp", repr(rep))
+        bad = plant(df.reset_index(drop=True), [7], DEFECTS["a negative low"][1])
+        self.assertIn("first at row 7", weir.check_data(bad)["W0933"].summary)
+        _, msgs = recorded(crosser_one.backtest, bad)
+        self.assertIn("first at row 7", next(m for m in msgs if m.startswith("W0933")))
 
     def test_explanations(self):
         for code in ("W0930", "W0931", "W0932", "W0933", "W0934"):
