@@ -467,14 +467,14 @@ pub struct IntRollSum {
 
 impl Clone for IntRollSum {
     fn clone(&self) -> Self {
-        let window = clone_deque(&self.window, self.size);
+        let window = clone_deque(&self.window, self.window.capacity());
         Self { window, size: self.size, missing: self.missing, total: self.total }
     }
 }
 
 impl IntRollSum {
     pub(crate) fn new(size: usize) -> Self {
-        Self { window: VecDeque::with_capacity(size), size, missing: 0, total: 0 }
+        Self { window: VecDeque::with_capacity(size.min(EAGER_POINTS)), size, missing: 0, total: 0 }
     }
 
     fn step(&mut self, x: f64, overflow: &mut Overflow, row: usize) -> f64 {
@@ -484,6 +484,8 @@ impl IntRollSum {
                 self.total -= old as i64 as i128; // NaN casts to zero
             }
         }
+        let need = self.window.len() + 1;
+        grow_deque(&mut self.window, need, self.size);
         self.window.push_back(x);
         self.missing += usize::from(x.is_nan());
         self.total += x as i64 as i128;
@@ -509,6 +511,8 @@ impl IntRollSum {
         self.window.clear();
         for _ in 0..n {
             let x = r.f64()?;
+            let need = self.window.len() + 1;
+            grow_deque(&mut self.window, need, self.size);
             self.window.push_back(x);
         }
         self.missing = r.usize()?;
@@ -634,34 +638,35 @@ impl Neumaier {
 
 #[derive(Clone, Debug)]
 pub struct Lag {
-    buf: Vec<f64>,
+    buf: Slots<f64>,
     i: usize,
 }
 
 impl Lag {
     pub fn new(k: usize) -> Self {
-        Lag { buf: vec![NAN; k], i: 0 }
+        // NaN until k values are seen: a slot never written reads as NaN
+        Lag { buf: Slots::new(k, NAN), i: 0 }
     }
     #[inline(always)]
     pub fn step(&mut self, x: f64) -> f64 {
-        let y = self.buf[self.i];
-        self.buf[self.i] = x;
+        let y = self.buf.get(self.i);
+        self.buf.set(self.i, x);
         self.i += 1;
-        if self.i == self.buf.len() {
+        if self.i == self.buf.n() {
             self.i = 0;
         }
         y
     }
 
     fn save(&self, w: &mut Writer) {
-        w.f64s(&self.buf);
+        self.buf.save(w);
         w.usize(self.i);
     }
 
     fn load(&mut self, r: &mut Reader) -> Loaded {
-        r.f64s_into(&mut self.buf)?;
+        self.buf.load(r)?;
         self.i = r.usize()?;
-        r.check(self.i < self.buf.len(), "a ring position outside its buffer")
+        r.check(self.i < self.buf.n(), "a ring position outside its buffer")
     }
 }
 
@@ -676,6 +681,156 @@ pub(crate) fn check_ring<'a>(r: &Reader, buf: &'a [f64], head: usize, count: usi
     Ok(window)
 }
 
+// ------------------------------------------------ count windows' storage
+
+/// A count window of up to this many ticks reserves every point it can hold
+/// (`n`, or `n + 1` in `rmin`/`rmax`'s deque) when the program loads, so it
+/// never allocates on a tick. A longer one reserves this
+/// many and grows while it warms up (its first `n` steps), doubling each time
+/// and stopping at exactly the points it holds: from then on it never
+/// allocates either. A file can declare a window of up to 1e9 points; this
+/// keeps loading it from reserving gigabytes up front (LUC-107).
+pub(crate) const EAGER_POINTS: usize = 1 << 12;
+
+/// Room for `need` points in `dq`, a window's deque that never holds more
+/// than `max`: doubling (from `EAGER_POINTS`), capped at `max`. Nothing to do
+/// once it has the room, which every full window has.
+#[inline(always)]
+pub(crate) fn grow_deque<T>(dq: &mut VecDeque<T>, need: usize, max: usize) {
+    if dq.capacity() < need {
+        grow_deque_to(dq, need, max);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn grow_deque_to<T>(dq: &mut VecDeque<T>, need: usize, max: usize) {
+    let room = max.min(need.max(dq.capacity().saturating_mul(2)).max(EAGER_POINTS));
+    dq.reserve_exact(room.saturating_sub(dq.len()));
+}
+
+/// The slots of a count window of `n` points, as a ring that every kernel
+/// fills from slot 0 and then overwrites in turn. Only the slots written so
+/// far are stored: the others read as `fill`, the value a fresh slot held
+/// when the ring was reserved whole (`vec![fill; n]`), so snapshots keep
+/// their bytes. Writing the next unwritten slot grows the storage (see
+/// `EAGER_POINTS`); a window is full after `n` writes and never grows again.
+#[derive(Debug)]
+pub(crate) struct Slots<T> {
+    v: Vec<T>,
+    n: usize,
+    fill: T,
+}
+
+/// A copy with the same room: `Vec::clone` keeps only the slots written, and
+/// every stream starts as a clone of the parsed program (as `clone_deque`).
+impl<T: Copy> Clone for Slots<T> {
+    fn clone(&self) -> Self {
+        let mut v = Vec::with_capacity(self.v.capacity());
+        v.extend_from_slice(&self.v);
+        Slots { v, n: self.n, fill: self.fill }
+    }
+}
+
+impl<T: Copy> Slots<T> {
+    pub(crate) fn new(n: usize, fill: T) -> Self {
+        Slots { v: Vec::with_capacity(n.min(EAGER_POINTS)), n, fill }
+    }
+
+    /// The window's length `n`, written or not.
+    #[inline(always)]
+    pub(crate) fn n(&self) -> usize {
+        self.n
+    }
+
+    /// The room reserved, in points (at most `n` once grown past `EAGER_POINTS`).
+    pub(crate) fn room(&self) -> usize {
+        self.v.capacity()
+    }
+
+    /// Slot `i < n`: `fill` if it was never written.
+    #[inline(always)]
+    pub(crate) fn get(&self, i: usize) -> T {
+        match self.v.get(i) {
+            Some(&x) => x,
+            None => self.fill,
+        }
+    }
+
+    /// Write slot `i < n`. Kernels write the slots in order, so an unwritten
+    /// `i` is always the next one.
+    #[inline(always)]
+    pub(crate) fn set(&mut self, i: usize, x: T) {
+        match self.v.get_mut(i) {
+            Some(s) => *s = x,
+            None => self.push(x),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push(&mut self, x: T) {
+        let len = self.v.len();
+        debug_assert!(len < self.n);
+        if len == self.v.capacity() {
+            let room = self.n.min(len.saturating_mul(2).max(EAGER_POINTS));
+            self.v.reserve_exact(room.saturating_sub(len));
+        }
+        self.v.push(x);
+    }
+
+    /// The slots written, from slot 0: all `n` once the window has been full.
+    #[inline(always)]
+    pub(crate) fn written(&self) -> &[T] {
+        &self.v
+    }
+
+    /// The slots written, to change in place.
+    #[inline(always)]
+    pub(crate) fn written_mut(&mut self) -> &mut [T] {
+        &mut self.v
+    }
+
+    /// Forget every slot, keeping the room (before a snapshot's are read).
+    pub(crate) fn clear(&mut self) {
+        self.v.clear();
+    }
+
+    /// Append slot `len` from a snapshot: room grows with the bytes read, as
+    /// on a tick, never ahead of them.
+    pub(crate) fn load_next(&mut self, x: T) {
+        if self.v.len() < self.n {
+            self.push(x);
+        }
+    }
+}
+
+impl Slots<f64> {
+    /// As `Writer::f64s` over all `n` slots: the length, then each slot.
+    pub(crate) fn save(&self, w: &mut Writer) {
+        w.usize(self.n);
+        for &x in &self.v {
+            w.f64(x);
+        }
+        for _ in self.v.len()..self.n {
+            w.f64(self.fill);
+        }
+    }
+
+    /// As `Reader::f64s_into` into `n` slots. All `n` are kept, so a restored
+    /// window never grows; the room follows the bytes read.
+    pub(crate) fn load(&mut self, r: &mut Reader) -> Loaded {
+        let n = r.usize()?;
+        r.check(n == self.n, "a buffer's length differs from the program's window")?;
+        self.v.clear();
+        for _ in 0..n {
+            let x = r.f64()?;
+            self.load_next(x);
+        }
+        Ok(())
+    }
+}
+
 /// Rolling sum / mean. NaN until `n` values have been seen or while a NaN is
 /// inside the window. Compensated add/remove plus an exact recompute every `n`
 /// ticks, so floating-point drift stays bounded (amortised O(1)).
@@ -683,7 +838,7 @@ pub(crate) fn check_ring<'a>(r: &Reader, buf: &'a [f64], head: usize, count: usi
 pub struct RollSum {
     n: usize,
     mean: bool,
-    buf: Vec<f64>,
+    buf: Slots<f64>,
     head: usize,
     count: usize,
     nans: usize,
@@ -692,13 +847,13 @@ pub struct RollSum {
 
 impl RollSum {
     pub fn new(n: usize, mean: bool) -> Self {
-        RollSum { n, mean, buf: vec![0.0; n], head: 0, count: 0, nans: 0, acc: Neumaier::default() }
+        RollSum { n, mean, buf: Slots::new(n, 0.0), head: 0, count: 0, nans: 0, acc: Neumaier::default() }
     }
     #[inline(always)]
     pub fn step(&mut self, x: f64) -> f64 {
         let n = self.n;
         if self.count == n {
-            let old = self.buf[self.head];
+            let old = self.buf.get(self.head);
             if old.is_nan() {
                 self.nans -= 1;
             } else {
@@ -707,7 +862,7 @@ impl RollSum {
         } else {
             self.count += 1;
         }
-        self.buf[self.head] = x;
+        self.buf.set(self.head, x);
         if x.is_nan() {
             self.nans += 1;
         } else {
@@ -718,7 +873,7 @@ impl RollSum {
             self.head = 0;
             if self.count == n {
                 let mut acc = Neumaier::default();
-                for &v in &self.buf {
+                for &v in self.buf.written() {
                     if !v.is_nan() {
                         acc.add(v);
                     }
@@ -738,7 +893,7 @@ impl RollSum {
     }
 
     fn save(&self, w: &mut Writer) {
-        w.f64s(&self.buf);
+        self.buf.save(w);
         w.usize(self.head);
         w.usize(self.count);
         w.usize(self.nans);
@@ -746,11 +901,11 @@ impl RollSum {
     }
 
     fn load(&mut self, r: &mut Reader) -> Loaded {
-        r.f64s_into(&mut self.buf)?;
+        self.buf.load(r)?;
         self.head = r.usize()?;
         self.count = r.usize()?;
         self.nans = r.usize()?;
-        check_ring(r, &self.buf, self.head, self.count, self.nans)?;
+        check_ring(r, self.buf.written(), self.head, self.count, self.nans)?;
         self.acc.load(r)
     }
 }
@@ -763,7 +918,7 @@ impl RollSum {
 pub struct RollVar {
     n: usize,
     std: bool,
-    buf: Vec<f64>,
+    buf: Slots<f64>,
     head: usize,
     count: usize,
     nans: usize,
@@ -775,7 +930,7 @@ pub struct RollVar {
 
 impl RollVar {
     pub fn new(n: usize, std: bool) -> Self {
-        RollVar { n, std, buf: vec![0.0; n], head: 0, count: 0, nans: 0, k: 0, pivot: NAN, mean: 0.0, m2: 0.0 }
+        RollVar { n, std, buf: Slots::new(n, 0.0), head: 0, count: 0, nans: 0, k: 0, pivot: NAN, mean: 0.0, m2: 0.0 }
     }
     #[inline(always)]
     fn add(&mut self, x: f64) {
@@ -802,10 +957,12 @@ impl RollVar {
         self.m2 -= d * (x - self.mean);
     }
     fn recompute(&mut self) {
-        self.pivot = self.buf.iter().copied().find(|v| !v.is_nan()).unwrap_or(NAN);
+        // only when the window is full: every slot written
+        let buf = self.buf.written();
+        self.pivot = buf.iter().copied().find(|v| !v.is_nan()).unwrap_or(NAN);
         let mut k = 0usize;
         let mut s = Neumaier::default();
-        for &v in &self.buf {
+        for &v in buf {
             if !v.is_nan() {
                 k += 1;
                 s.add(v - self.pivot);
@@ -819,7 +976,7 @@ impl RollVar {
         }
         let mean = s.value() / k as f64;
         let mut m2 = Neumaier::default();
-        for &v in &self.buf {
+        for &v in buf {
             if !v.is_nan() {
                 let d = (v - self.pivot) - mean;
                 m2.add(d * d);
@@ -832,7 +989,7 @@ impl RollVar {
     pub fn step(&mut self, x: f64) -> f64 {
         let n = self.n;
         if self.count == n {
-            let old = self.buf[self.head];
+            let old = self.buf.get(self.head);
             if old.is_nan() {
                 self.nans -= 1;
             } else {
@@ -841,7 +998,7 @@ impl RollVar {
         } else {
             self.count += 1;
         }
-        self.buf[self.head] = x;
+        self.buf.set(self.head, x);
         if x.is_nan() {
             self.nans += 1;
         } else {
@@ -869,7 +1026,7 @@ impl RollVar {
     }
 
     fn save(&self, w: &mut Writer) {
-        w.f64s(&self.buf);
+        self.buf.save(w);
         w.usize(self.head);
         w.usize(self.count);
         w.usize(self.nans);
@@ -880,7 +1037,7 @@ impl RollVar {
     }
 
     fn load(&mut self, r: &mut Reader) -> Loaded {
-        r.f64s_into(&mut self.buf)?;
+        self.buf.load(r)?;
         self.head = r.usize()?;
         self.count = r.usize()?;
         self.nans = r.usize()?;
@@ -888,7 +1045,7 @@ impl RollVar {
         self.pivot = r.f64()?;
         self.mean = r.f64()?;
         self.m2 = r.f64()?;
-        let window = check_ring(r, &self.buf, self.head, self.count, self.nans)?;
+        let window = check_ring(r, self.buf.written(), self.head, self.count, self.nans)?;
         r.check(self.k == window.len() - self.nans, "a value count that doesn't match the window")
     }
 
@@ -905,17 +1062,19 @@ impl RollVar {
             if n >= 2 && self.count == n && self.nans == 0 {
                 debug_assert_eq!(self.k, n);
                 let (pivot, mut mean, mut m2, mut head) = (self.pivot, self.mean, self.m2, self.head);
+                // the window is full, so every slot is written
+                let buf = self.buf.written_mut();
                 // stop before the tick that wraps the head (it recomputes) and at a NaN
                 while i < xs.len() && head + 1 < n {
                     let x = xs[i];
                     if x.is_nan() {
                         break;
                     }
-                    let old = self.buf[head] - pivot;
+                    let old = buf[head] - pivot;
                     let d = old - mean;
                     mean -= d / kr;
                     m2 -= d * (old - mean);
-                    self.buf[head] = x;
+                    buf[head] = x;
                     let x = x - pivot;
                     let d = x - mean;
                     mean += d / ka;
@@ -940,7 +1099,9 @@ impl RollVar {
 }
 
 /// Rolling min / max with a monotonic deque: amortised O(1) per tick. The
-/// deque holds at most `n + 1` points, reserved up front.
+/// deque holds at most `n + 1` points (at most `t + 1` on tick `t`): room for
+/// them grows with the ticks seen, so it is all there once the window is full
+/// (`grow_deque`), whatever the values.
 #[derive(Debug)]
 pub struct RollExt {
     n: usize,
@@ -952,19 +1113,24 @@ pub struct RollExt {
 
 impl Clone for RollExt {
     fn clone(&self) -> Self {
-        let dq = clone_deque(&self.dq, self.n + 1);
+        let dq = clone_deque(&self.dq, self.dq.capacity());
         RollExt { n: self.n, is_max: self.is_max, dq, t: self.t, last_nan: self.last_nan }
     }
 }
 
 impl RollExt {
     pub fn new(n: usize, is_max: bool) -> Self {
-        RollExt { n, is_max, dq: VecDeque::with_capacity(n + 1), t: 0, last_nan: -1 }
+        // up to `n + 1` points: all of them for a window of up to `EAGER_POINTS` ticks
+        let room = if n <= EAGER_POINTS { n + 1 } else { EAGER_POINTS };
+        RollExt { n, is_max, dq: VecDeque::with_capacity(room), t: 0, last_nan: -1 }
     }
     #[inline(always)]
     pub fn step(&mut self, x: f64) -> f64 {
         let t = self.t;
         self.t += 1;
+        // room for the points this tick and the next can hold (`t` is at most `MAX_COUNTER`)
+        let max = self.n + 1;
+        grow_deque(&mut self.dq, usize::try_from(t).unwrap_or(usize::MAX).saturating_add(2).min(max), max);
         let n = self.n as i64;
         if x.is_nan() {
             self.last_nan = t;
@@ -1014,6 +1180,9 @@ impl RollExt {
             r.check(ordered && i < t && i > t - 1 - n, "a rolling extreme's deque out of order")?;
             prev = Some((i, x));
         }
+        // the room `step` would have grown by tick `t`, so a restored window that is full never grows on a tick
+        let max = self.n + 1;
+        grow_deque(&mut self.dq, usize::try_from(t).unwrap_or(usize::MAX).saturating_add(1).min(max), max);
         Ok(())
     }
 }
@@ -1742,7 +1911,7 @@ impl BarsSince {
 #[derive(Clone, Debug)]
 pub struct RollCount {
     n: usize,
-    buf: Vec<f64>,
+    buf: Slots<f64>,
     head: usize,
     count: usize,
     trues: usize,
@@ -1751,13 +1920,13 @@ pub struct RollCount {
 
 impl RollCount {
     pub fn new(n: usize) -> Self {
-        RollCount { n, buf: vec![0.0; n], head: 0, count: 0, trues: 0, nans: 0 }
+        RollCount { n, buf: Slots::new(n, 0.0), head: 0, count: 0, trues: 0, nans: 0 }
     }
     #[inline(always)]
     pub fn step(&mut self, c: f64) -> f64 {
         let n = self.n;
         if self.count == n {
-            let old = self.buf[self.head];
+            let old = self.buf.get(self.head);
             if old.is_nan() {
                 self.nans -= 1;
             } else if old != 0.0 {
@@ -1766,7 +1935,7 @@ impl RollCount {
         } else {
             self.count += 1;
         }
-        self.buf[self.head] = c;
+        self.buf.set(self.head, c);
         if c.is_nan() {
             self.nans += 1;
         } else if c != 0.0 {
@@ -1783,7 +1952,7 @@ impl RollCount {
     }
 
     fn save(&self, w: &mut Writer) {
-        w.f64s(&self.buf);
+        self.buf.save(w);
         w.usize(self.head);
         w.usize(self.count);
         w.usize(self.trues);
@@ -1791,12 +1960,12 @@ impl RollCount {
     }
 
     fn load(&mut self, r: &mut Reader) -> Loaded {
-        r.f64s_into(&mut self.buf)?;
+        self.buf.load(r)?;
         self.head = r.usize()?;
         self.count = r.usize()?;
         self.trues = r.usize()?;
         self.nans = r.usize()?;
-        let window = check_ring(r, &self.buf, self.head, self.count, self.nans)?;
+        let window = check_ring(r, self.buf.written(), self.head, self.count, self.nans)?;
         let trues = window.iter().filter(|&&c| !c.is_nan() && c != 0.0).count();
         r.check(self.trues == trues, "a true count that doesn't match the window")
     }

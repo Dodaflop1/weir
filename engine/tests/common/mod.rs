@@ -856,3 +856,41 @@ impl Steps {
 pub fn has_clock(program: &weir_signals::Program) -> bool {
     program.inputs().iter().any(|s| s.name() == TF_CLOCK)
 }
+
+/// Every count-window kernel over a window of `n` ticks (LUC-107): `lag`,
+/// `rsum`, `rmean`, `rvar`, `rstd`, `rmin`, `rmax`, `rcount`, `irsum`,
+/// `rord` (median, quantile, rank), `rco`, `rmdev`, and `ema` (no window
+/// kept). A file may declare up to 999,999,999; loading one must not reserve
+/// the window up front. Two inputs, `x` and `y`; one output per kernel.
+pub fn long_windows(n: usize) -> String {
+    let kernels = [
+        format!("lag 1 0 1 {n}.0"),
+        format!("rsum 1 0 1 {n}.0"),
+        format!("rmean 1 0 1 {n}.0"),
+        format!("rvar 1 0 1 {n}.0"),
+        format!("rstd 1 0 1 {n}.0"),
+        format!("rmin 1 0 1 {n}.0"),
+        format!("rmax 1 0 1 {n}.0"),
+        format!("rcount 1 0 1 {n}.0"),
+        format!("ema 1 0 1 {n}.0"),
+        format!("irsum 1 0 1 {n}.0"),
+        format!("rord 1 0 7 0.0 {n}.0 0.0 0.0 0.0 1.0 0.0"),
+        format!("rord 1 0 7 1.0 {n}.0 0.3 0.0 0.0 1.0 0.0"),
+        format!("rord 1 0 7 2.0 {n}.0 0.0 0.0 0.0 1.0 1.0"),
+        format!("rco 2 1 0 3 1.0 {n}.0 1.0"),
+        format!("rco 2 1 0 3 2.0 {n}.0 0.0"),
+        format!("rmdev 1 0 1 {n}.0"),
+    ];
+    let mut text = "weir-ir 14\nwriter weir-tests 0\nsignal long_windows\ninput 0 x Ratio\ninput 1 y Ratio\n".to_string();
+    for j in 0..kernels.len() {
+        text.push_str(&format!("output {j} y{j} Ratio\n"));
+    }
+    text.push_str(&format!("inputs 2\nnodes {}\ninput 0 1 0.0\ninput 0 1 1.0\n", kernels.len() + 2));
+    for k in &kernels {
+        text.push_str(k);
+        text.push('\n');
+    }
+    let outs: Vec<String> = (2..kernels.len() + 2).map(|i| i.to_string()).collect();
+    text.push_str(&format!("outputs {} {}\n", kernels.len(), outs.join(" ")));
+    text
+}

@@ -203,14 +203,16 @@ def contracts(n, point_value=1.0) -> Size:
 
 
 def notional(x) -> Size:
-    """A fixed amount of money per entry: ``qty = x / fill``."""
+    """A fixed amount of money per entry: ``qty = x / fill``. No entry at a
+    fill at or below 0, or one so small that ``qty`` overflows."""
     return Size(1.0, float(x))
 
 
 def percent_of_equity(p) -> Size:
     """``p`` percent of equity at the fill: ``qty = (p / 100) * equity / fill``.
-    With no equity (cash at or below 0, after a loss larger than the account)
-    an entry places nothing (LUC-128)."""
+    No entry at a fill at or below 0, or one so small that ``qty`` overflows,
+    nor with no equity (cash at or below 0, after a loss larger than the
+    account, LUC-128)."""
     return Size(2.0, float(p) / 100.0)
 
 
