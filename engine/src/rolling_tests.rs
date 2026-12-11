@@ -232,7 +232,7 @@ fn brute(window: &[f64], kind: u8, q: f64, interp: u8, x: f64) -> f64 {
 /// Every count-window order statistic of a random series, against `brute`, bit for bit (the sign of a zero included).
 fn check_brute_force() -> Option<String> {
     for (seed, n) in [(1u64, 3usize), (2, 4), (3, 7), (4, 12)] {
-        let mut rng = Rng(seed * 0x9e37_79b9_7f4a_7c15);
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let xs: Vec<f64> = (0..500).map(|_| rng.value()).collect();
         for (kind, q, interp) in [(0u8, 0.0, 0u8), (1, 0.3, 0), (1, 0.0, 1), (1, 0.55, 2), (1, 0.375, 3), (1, 0.9, 4),
                                   (1, 0.5, 1), (2, 0.0, 0)] {
