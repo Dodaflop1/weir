@@ -1,6 +1,6 @@
 # Design: order layer v2 — stop entries, trade-aware rules, scaling in and out (LUC-113)
 
-Status: **Proposed** (LUC-113, 11 December 2026). Docs only: nothing is built, and nothing should be built before the owner approves the decisions in §2. It extends the order layer ([0014](0014-order-layer.md)), the two exit slots ([0016](0016-two-exits-per-bar.md)) and fixed-point prices ([0002](0002-fixed-point-prices.md)), and it lifts three items of their "out of scope" lists: 0014 D1 (rules that read their own position), 0014 D4 / §9 and 0016 §9 (pyramiding and partial exits), and 0016 §9's "stop entries". IR versions and broker flag bits are written as "next free at build (IR 19+, bit 7+)": each phase takes the next ones when it merges. Warning codes come from the coordinator's allocation, W0230–W0235 (compile) and W0952–W0957 (runtime).
+Status: **Approved** (11 December 2026): the owner accepted every recommended answer, D1–D19, and the recommended answers to §12's questions. Proposed in LUC-113 (11 December 2026). Docs only: nothing is built yet. Before phase 2 is built, TradingView's rule for a stop on its entry bar is checked against its Strategy Tester (§12, question 1). It extends the order layer ([0014](0014-order-layer.md)), the two exit slots ([0016](0016-two-exits-per-bar.md)) and fixed-point prices ([0002](0002-fixed-point-prices.md)), and it lifts three items of their "out of scope" lists: 0014 D1 (rules that read their own position), 0014 D4 / §9 and 0016 §9 (pyramiding and partial exits), and 0016 §9's "stop entries". IR versions and broker flag bits are written as "next free at build (IR 19+, bit 7+)": each phase takes the next ones when it merges. Warning codes come from the coordinator's allocation, W0230–W0235 (compile) and W0952–W0957 (runtime).
 
 ## Plain-language summary
 
@@ -325,9 +325,11 @@ Each phase is a PR (or a Python PR then a Rust PR, as 0016 did) that leaves main
 - **Changing 0022's liquidation path on the fill bar** (§3.4).
 - **Exits at a distance in ticks** (Pine's `profit=`, `loss=`; 0033 P0306): `from_entry` is a ratio. A tick distance is a `Price` offset from `trade.entry_price` once phase 4 exists.
 
-## 12. Questions for the owner
+## 12. Questions for the owner (decided)
 
-1. **Fill-bar stops (D6): off by default?** Recommended: yes, so nothing changes for existing strategies and the TradingView ports stay exact. The bull-flag rerun shows both (§9). TradingView's own rule for a stop on its entry bar is checked against its Strategy Tester in phase 2 before the docs describe it.
-2. **The trade list with pyramiding (D13): one trade per position, with legs?** Recommended: yes, with a per-entry FIFO view derived in Python for comparisons with TradingView. Equity is the same either way.
-3. **Build phase 5 now or wait?** Recommended: design it now (here), build it after phases 1–4, when a strategy or the Pine importer needs it. 0014 D4 deferred pyramiding because no case study used it, and that is still true.
-4. **Breakeven naming (D8):** `Breakeven(trigger, moves="stop")`, with `breakeven=level` keeping today's target pin. Recommended as written; the alternative is a separate field (`stop_to_entry=`), which is shorter but leaves two unrelated fields both called breakeven in the docs.
+The owner accepted every recommended answer below on 11 December 2026. Question 1's TradingView check is a step before phase 2 is built, not an open question.
+
+1. **Fill-bar stops (D6): off by default?** Accepted: yes, so nothing changes for existing strategies and the TradingView ports stay exact. The bull-flag rerun shows both (§9). **Pre-build step for phase 2:** TradingView's own rule for a stop on its entry bar is checked against its Strategy Tester before phase 2 is built and before the docs describe it.
+2. **The trade list with pyramiding (D13): one trade per position, with legs?** Accepted: yes, with a per-entry FIFO view derived in Python for comparisons with TradingView. Equity is the same either way.
+3. **Build phase 5 now or wait?** Accepted: design it now (here), build it after phases 1–4, when a strategy or the Pine importer needs it. 0014 D4 deferred pyramiding because no case study used it, and that is still true.
+4. **Breakeven naming (D8):** `Breakeven(trigger, moves="stop")`, with `breakeven=level` keeping today's target pin. Accepted as written; the alternative is a separate field (`stop_to_entry=`), which is shorter but leaves two unrelated fields both called breakeven in the docs.
