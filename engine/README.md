@@ -12,7 +12,7 @@ The Python package, where signals are written and compiled, is [`weir-signals` o
 
 ```toml
 [dependencies]
-weir-signals = "0.6"
+weir-signals = "0.7"
 ```
 
 ## Saving a signal (Python)

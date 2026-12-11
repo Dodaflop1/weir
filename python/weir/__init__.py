@@ -42,7 +42,7 @@ from .timeframes import Timeframe, timeframe
 from .units import Bool, Category, Duration, Notional, Price, Ratio, Time, Volume
 from . import ta  # noqa: E402  (a submodule: `from weir import ta`, then `ta.rsi(...)`)
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 
 def engine() -> str:
