@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import engine_py, frames, panel
+from . import checks, engine_py, frames, panel
 from .compiler import _STATE, MULTI_OUT, LiveSignal, Signal, _ast_loc, _engine
 from .diagnostics import Diagnostic, WeirError
 from .expr import Expr, report
@@ -461,6 +461,7 @@ class Strategy(Signal):
     ENTRY_INPUT = "_entry"
     DELIST_INPUT = "_delist"
     TIME_INPUT = "_t"
+    _fills_bars = True  # design 0028: W0930-W0933 on the bars it fills on
 
     def __init__(self, fn, name=None, *, fills="tradingview", size=None, costs=None, capital=10_000.0,
                  sleeves=None, capacity=None, margin=None, borrow_pct=None, cash_pct=None, funding_pct=None,
@@ -882,7 +883,13 @@ class Strategy(Signal):
         bars = self._shape(self._run(layout, _engine(engine, self.ir)), layout.index, native=False)
         res = Result(bars, self)
         self._capacity_warnings(res)
+        self._fill_warnings(bars, layout)
         return res
+
+    def _fill_warnings(self, bars, layout) -> None:
+        """W0934 (design 0028, D6): fills on bars with zero or missing volume."""
+        checks.warn(checks.strategy_fills(lambda name: bars[name].to_numpy(), layout.cache["checks"],
+                                          self.capacity is not None))
 
     def _capacity_warnings(self, res, stacklevel=4) -> None:
         if self.capacity is not None:
@@ -918,7 +925,8 @@ class Strategy(Signal):
             raise ValueError(f"`{self.name}` got several instruments (a panel), but has no sleeves: give the "
                              f"strategy `sleeves=n` (each instrument trades capital / n with its own broker; "
                              f"design 0004, D7), e.g. `@strategy(..., sleeves=<number of instruments>)`")
-        res, long, g = self._run_panel(kind, data, cols, engine)
+        res, layout = self._run_panel(kind, data, cols, engine)
+        long, g = layout.long, layout.g
         if len(g.lanes) > self.sleeves:
             raise ValueError(f"`{self.name}` has {self.sleeves} sleeves, but the panel has {len(g.lanes)} instruments; "
                              f"each instrument needs a sleeve of its own: use `sleeves={len(g.lanes)}` or more")
@@ -926,6 +934,7 @@ class Strategy(Signal):
         bars = pd.DataFrame(self._pad(res).T, columns=self.bar_columns, index=long.index, copy=False)
         out = PanelResult(bars, self, long, g)
         self._capacity_warnings(out, 5)
+        self._fill_warnings(bars, layout)
         return out
 
     def live(self, *, universe=None, engine: str | None = None):

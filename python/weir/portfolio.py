@@ -36,7 +36,7 @@ import warnings
 
 import numpy as np
 
-from . import engine_py, frames, orders, panel
+from . import checks, engine_py, frames, orders, panel
 from .compiler import _STATE, MULTI_OUT, PORTFOLIO_OP, Signal, _ast_loc, _engine
 from .diagnostics import Diagnostic, WeirError, WeirWarning
 from .expr import Expr, report
@@ -118,6 +118,7 @@ class Portfolio(Signal):
     """A compiled portfolio. ``.backtest(panel)`` returns a ``PortfolioResult``."""
 
     _decorator = "@portfolio"  # how W0220 names the opt-in
+    _fills_bars = True  # design 0028: W0930-W0933 on the open and close it fills on (and high, low if read)
     DELIST_INPUT = "_delist"
     TIME_INPUT = "_t"
 
@@ -308,13 +309,15 @@ class Portfolio(Signal):
                           WeirWarning, stacklevel=2)
         kind = panel.kind(data, self._bar_cols(cols))
         if kind is not None:
-            res, long, g = self._run_panel(kind, data, cols, engine)
+            res, layout = self._run_panel(kind, data, cols, engine)
             import pandas as pd
+            long, g = layout.long, layout.g
             bars = pd.DataFrame(res.T, columns=list(self.output_names), index=long.index, copy=False)
             out = PortfolioResult(bars, self, g.t, g.lane, list(g.lanes), long.level0)
         else:
-            out = self._backtest_one(data, cols, engine)
+            out, layout = self._backtest_one(data, cols, engine)
         out._warn()
+        checks.warn(checks.portfolio_fills(out.bars, layout.cache["checks"]))  # W0934 (design 0028, D6)
         return out
 
     def _columns(self, data, cols):
@@ -323,19 +326,18 @@ class Portfolio(Signal):
             cols = {**cols, self.DELIST_INPUT: np.zeros(_length(data, cols))}
         return super()._columns(data, cols)
 
-    def _backtest_one(self, data, cols, engine) -> "PortfolioResult":
+    def _backtest_one(self, data, cols, engine) -> tuple:
+        """One instrument: ``(PortfolioResult, layout)``."""
         import pandas as pd
-        cols, tables = self._split_events(cols, single=True)  # design 0023: event tables aren't columns
-        if self.DELIST_INPUT not in cols and not _has(data, self.DELIST_INPUT):
-            cols = {**cols, self.DELIST_INPUT: np.zeros(_length(data, cols))}  # one instrument: it never delists
-        arrays, index = self._columns(data, cols)
-        ev = {} if tables is None else {"events": [("global", tb) for tb in tables]}
-        out = self._program(_engine(engine, self.ir)).batch(arrays, **ev)
+        eng = _engine(engine, self.ir)
+        layout = self._prepare_single(data, cols)
+        out = self._run(layout, eng)
         T = out.shape[1]
+        index = layout.index
         times = index if index is not None and not isinstance(index, frames.Native) else pd.RangeIndex(T)
         bars = pd.DataFrame(out.T, columns=list(self.output_names),
                             index=pd.MultiIndex.from_arrays([times, [self.name] * T]), copy=False)
-        return PortfolioResult(bars, self, np.arange(T), np.zeros(T, dtype=np.int64), [self.name], times)
+        return PortfolioResult(bars, self, np.arange(T), np.zeros(T, dtype=np.int64), [self.name], times), layout
 
     def live(self, *, universe=None, engine: str | None = None):
         """Run live on many instruments (design 0015, D13): ``update(t,

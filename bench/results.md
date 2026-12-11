@@ -558,3 +558,21 @@ which cost fewer divisions per tick than Weir's shifted Welford updates and peri
 error against exact arithmetic is about 100× Weir's here (pandas', from the same kind of sums, about 10⁵×). Design
 0019's target (no slower than the faster of the two at n ≤ 2,000) is missed on those two rows; Weir keeps the
 accurate algorithm. `rolling_meandev` and `rolling_weighted` are O(n) per tick by design (§3.3, §3.4).
+
+## Data checks (design 0028, phase 1)
+
+`python bench/data_checks.py`: `make_panel(50_000, 200, 0.15)` (1,495,748 rows), 15-minute OHLC with listings and delistings, plus a `volume` column with 1% zeros; rust engine, best of 5. A signal backtest and loading run no check (D1); a strategy or portfolio backtest runs the bar checks once on its layout and W0934 on its fills. The budget is 1% of a strategy backtest (D10). The time inside the checks is measured within the backtest's own run, because the run-to-run noise of a 1-second backtest is larger than 1%.
+
+| step | time | note |
+|---|---:|---|
+| load: panel.grid(panel.from_long(df, {})) | 23.6 ms |  |
+| signal backtest (no check) | 102.5 ms |  |
+| bar checks W0931-W0933 (and reading `volume`) | 6.9 ms |  |
+| bar checks, 10% of the bars missing their low | 16.9 ms | 149,232 false candidates |
+| W0934 on the strategy's bars, 1% of the bars dry | 7.6 ms | 6,617 fills |
+| W0934 on the strategy's bars, none dry | 1.4 ms |  |
+| strategy backtest | 1,270.6 ms |  |
+| strategy backtest: inside the checks | 16.7 ms | 1.32% of the backtest |
+| portfolio backtest | 1,228.0 ms |  |
+| portfolio backtest: inside the checks | 16.8 ms | 1.37% of the backtest |
+| weir.check_data(df) | 73.3 ms | 1,495,748 rows |

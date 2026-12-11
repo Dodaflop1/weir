@@ -1,0 +1,186 @@
+"""Data checks benchmark (design 0028, §5 and §7): what the checks cost.
+
+    python scripts/build_engine.py
+    python bench/data_checks.py                 # 50,000 x 200 at 15% present (about 1.5M rows), Rust engine
+    python bench/data_checks.py --T 5000        # a quick run
+    python bench/data_checks.py --write         # also refresh the table in bench/results.md
+
+The panel is ``bench/panel_memory.py``'s ``make_panel(T, N, 0.15)``: 15-minute
+OHLC with listings and delistings staggered, plus a ``volume`` column with 1%
+of its bars at zero, so W0934 has fills to find. It times, best of ``--repeat``:
+
+- loading (``panel.grid(panel.from_long(df, {}))``) and a signal backtest,
+  which run no check (D1);
+- the bar checks (W0931-W0933: the fused gate and the exact pass) on the
+  panel, and on the same panel with 10% of the bars missing their low, where
+  every one of them is a false candidate the exact pass clears (§3.2);
+- W0934 on a strategy's bars, with the 1% of dry bars and with none;
+- a strategy backtest and a portfolio backtest, with the time spent inside
+  the checks during that same run (each check function wrapped in a timer):
+  what a backtest pays, against the design's budget of 1% (D10). Running the
+  backtest with and without the checks and subtracting doesn't work: two runs
+  of a 1-second backtest differ by more than 1% from noise alone;
+- ``weir.check_data`` on the panel (the load, W0901 and the bar checks).
+"""
+
+import argparse
+import math
+import os
+import sys
+import time
+from unittest import mock
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "python"))
+sys.path.insert(0, HERE)
+
+from panel_memory import build, make_panel  # noqa: E402
+
+RESULTS = os.path.join(HERE, "results.md")
+HEADING = "## Data checks (design 0028, phase 1)"
+
+
+def best(fn, repeat: int) -> float:
+    times = []
+    for _ in range(repeat):
+        t0 = time.perf_counter()
+        fn()
+        times.append(time.perf_counter() - t0)
+    return min(times)
+
+
+class _Timed:
+    """Wraps ``checks``' functions that a backtest calls, adding up the time spent in them."""
+
+    NAMES = ("DataChecks", "strategy_fills", "portfolio_fills")
+
+    def __init__(self, checks):
+        self.checks, self.seconds = checks, 0.0
+
+    def __enter__(self):
+        self.patches = [mock.patch.object(self.checks, n, self._wrap(getattr(self.checks, n))) for n in self.NAMES]
+        for p in self.patches:
+            p.start()
+        return self
+
+    def __exit__(self, *exc):
+        for p in self.patches:
+            p.stop()
+
+    def _wrap(self, fn):
+        def timed(*args, **kw):
+            t0 = time.perf_counter()
+            try:
+                return fn(*args, **kw)
+            finally:
+                self.seconds += time.perf_counter() - t0
+        return timed
+
+
+def run(T: int, N: int, density: float, repeat: int, engine: str) -> list:
+    import warnings
+
+    import weir
+    from weir import checks, panel
+
+    warnings.simplefilter("ignore")
+    df = make_panel(T, N, density)
+    rng = np.random.default_rng(1)
+    vol = rng.lognormal(8, 1, len(df))
+    vol[rng.random(len(df)) < 0.01] = 0.0
+    df["volume"] = vol
+    no_low = df.copy()
+    no_low.loc[rng.random(len(df)) < 0.10, "low"] = np.nan
+    R = len(df)
+
+    long = panel.from_long(df, {})
+    g = panel.grid(long)
+    where = checks.Where.of_panel(long, g)
+    names = list(checks.OHLC)
+    strat, port, sig = build("strategy", N), build("portfolio", N), build("signal", N)
+    res = strat.backtest(df, engine=engine)
+    dc = checks.DataChecks(long.src, names, where)
+    long_nl = panel.from_long(no_low, {})
+    where_nl = checks.Where.of_panel(long_nl, panel.grid(long_nl))
+    cand = int(checks.candidates({k: np.asarray(long_nl.src[k], dtype=float) for k in names}).sum())
+
+    rows = []
+
+    def add(what, seconds, note=""):
+        rows.append((what, seconds, note))
+        print(f"{what:<58} {seconds * 1e3:9.1f} ms  {note}", flush=True)
+
+    print(f"panel: {R:,} rows, {N} instruments, {T:,} timestamps; engine {engine}; best of {repeat}")
+    add("load: panel.grid(panel.from_long(df, {}))", best(lambda: panel.grid(panel.from_long(df, {})), repeat))
+    add("signal backtest (no check)", best(lambda: sig.backtest(df, engine=engine), repeat))
+    add("bar checks W0931-W0933 (and reading `volume`)",
+        best(lambda: checks.DataChecks(long.src, names, where), repeat))
+    add("bar checks, 10% of the bars missing their low",
+        best(lambda: checks.DataChecks(long_nl.src, names, where_nl), repeat), f"{cand:,} false candidates")
+    col = lambda name: res.bars[name].to_numpy()  # noqa: E731
+    fills = int(sum(np.count_nonzero(~np.isnan(col(c))) for c in ("entry_price", "exit_price", "exit2_price")))
+    def fills_of(d):  # a backtest finds the dry rows once: so does each timed run
+        d._dry = None
+        return checks.strategy_fills(col, d, False)
+
+    add("W0934 on the strategy's bars, 1% of the bars dry", best(lambda: fills_of(dc), repeat), f"{fills:,} fills")
+    wet = checks.DataChecks({**long.src, "volume": np.where(vol > 0, vol, 1.0)}, names, where)
+    add("W0934 on the strategy's bars, none dry", best(lambda: fills_of(wet), repeat))
+    for label, prog in (("strategy", strat), ("portfolio", port)):
+        total, inside = math.inf, math.inf
+        for _ in range(repeat):
+            with _Timed(checks) as tm:
+                t0 = time.perf_counter()
+                prog.backtest(df, engine=engine)
+                t = time.perf_counter() - t0
+            if t < total:
+                total, inside = t, tm.seconds
+        add(f"{label} backtest", total)
+        add(f"{label} backtest: inside the checks", inside, f"{100 * inside / total:.2f}% of the backtest")
+    add("weir.check_data(df)", best(lambda: weir.check_data(df), repeat), f"{R:,} rows")
+    return rows, R
+
+
+def write(rows, R, T, N, density, repeat, engine) -> None:
+    with open(RESULTS) as f:
+        text = f.read()
+    table = [HEADING, "",
+             f"`python bench/data_checks.py`: `make_panel({T:_}, {N}, {density})` ({R:,} rows), "
+             f"15-minute OHLC with listings and delistings, plus a `volume` column with 1% zeros; {engine} "
+             f"engine, best of {repeat}. A signal backtest and loading run no check (D1); a strategy or portfolio "
+             "backtest runs the bar checks once on its layout and W0934 on its fills. The budget is 1% of a "
+             "strategy backtest (D10). The time inside the checks is measured within the backtest's own run, "
+             "because the run-to-run noise of a 1-second backtest is larger than 1%.", "",
+             "| step | time | note |", "|---|---:|---|"]
+    table += [f"| {w} | {s * 1e3:,.1f} ms | {n} |" for w, s, n in rows]
+    block = "\n".join(table) + "\n"
+    if HEADING in text:
+        start = text.index(HEADING)
+        end = text.find("\n## ", start + len(HEADING))
+        text = text[:start] + block + (text[end + 1:] if end >= 0 else "")
+    else:
+        text = text.rstrip("\n") + "\n\n" + block
+    with open(RESULTS, "w") as f:
+        f.write(text)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--T", type=int, default=50_000)
+    ap.add_argument("--N", type=int, default=200)
+    ap.add_argument("--density", type=float, default=0.15)
+    ap.add_argument("--repeat", type=int, default=5)
+    ap.add_argument("--engine", default=None)
+    ap.add_argument("--write", action="store_true", help="refresh the table in bench/results.md")
+    a = ap.parse_args()
+    import weir
+    engine = a.engine or weir.engine()
+    rows, R = run(a.T, a.N, a.density, a.repeat, engine)
+    if a.write:
+        write(rows, R, a.T, a.N, a.density, a.repeat, engine)
+
+
+if __name__ == "__main__":
+    main()

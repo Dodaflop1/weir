@@ -38,7 +38,7 @@ from concurrent.futures.process import BrokenProcessPool
 
 import numpy as np
 
-from . import engine_py, frames
+from . import checks, engine_py, frames
 from .compiler import Layout, Signal, _engine
 from .diagnostics import WeirWarning
 from .orders import EXIT2_EMPTY, Strategy
@@ -183,6 +183,7 @@ def _layout(ctx, prog, extra: dict, digest: bytes) -> Layout:
     if layout is not None:
         if layout.kind is not None:  # W0901 / W0902 read the program too: each program checks, as alone
             prog._panel_warnings(layout.g)
+        prog._data_warnings(layout)  # W0930-W0933: checked once per layout, warned as each setting alone would
         return layout
     layout = prog._prepare(ctx.data, {**ctx.cols, **extra})
     with _LAYOUT_LOCK:
@@ -376,9 +377,9 @@ def _pmap(layout: Layout, index, freq):
 # the strategy outputs a panel's reduction reads (the account's equity and the trade columns); the second exit's
 # only where the broker has one (design 0016)
 _PANEL_STRATEGY_COLUMNS = ("account_equity", "entry_price", "exit_price", "exit_reason", "trade_pnl")
-_EXIT2_COLUMNS = ("exit2_price", "exit2_pnl")
+_EXIT2_COLUMNS = ("exit2_price", "exit2_pnl", "exit2_reason")  # the reason: W0934 names the fill (design 0028)
 # a capacity broker's trades close only when flat (design 0021, §3.3): the walk reads these too
-_CAPACITY_TRADE_COLUMNS = ("entry_qty", "exit2_reason", "exit_qty", "exit2_qty")
+_CAPACITY_TRADE_COLUMNS = ("entry_qty", "exit_qty", "exit2_qty")
 
 
 def capacity_closed_trades(col, group=None) -> tuple:
@@ -467,6 +468,7 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
                           "optimistic baseline no live process can trade; the default fills at the next open",
                           WeirWarning, stacklevel=2)
         res._warn()  # W0904-W0906
+        checks.warn(checks.portfolio_fills(res.bars, layout.cache["checks"]))  # W0934
         # PortfolioResult.stats(), with the bins cached
         st = _stats(equity, pnl, res.capital, periods=periods, freq=freq, last=last)
         pm = _pmap(layout, equity.index, freq)
@@ -498,6 +500,7 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
 
         index = _single_index(layout, T)
         equity = pd.Series(out[pos["equity"]], index=index, name="equity")
+        checks.warn(checks.strategy_fills(col, layout.cache["checks"], prog.capacity is not None))  # W0934
         if prog.capacity is not None:
             _, x, pnl = capacity_closed_trades(col)
         else:
@@ -527,6 +530,7 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
             j = pos.get(name)
             return out[j][at] if j is not None else np.full(len(at), EXIT2_EMPTY[name])
 
+        checks.warn(checks.strategy_fills(col, layout.cache["checks"], prog.capacity is not None, at))  # W0934
         if prog.capacity is not None:
             e, x, pnl = capacity_closed_trades(col, group=lane_lm)
         else:
@@ -908,7 +912,9 @@ class _Dispatcher:
             self._take(_run_chunk(self.ctx.token, [(i, setting, built)], self.assembly.threshold(), True))
             return
         if self.pool is None and self.mode == "processes" and self.method == "fork" and not self.buffer:
-            _layout(self.ctx, built[0], built[1], _digest(built[1]))
+            with warnings.catch_warnings():  # each setting warns from the shared layout in its worker
+                warnings.simplefilter("ignore", WeirWarning)
+                _layout(self.ctx, built[0], built[1], _digest(built[1]))
         self.buffer.append((i, setting, built if self.mode == "threads" else None))
         if len(self.buffer) >= self.window:
             self._flush()
@@ -1117,9 +1123,9 @@ class _Holdings:
 
         prog, extra = sw._built(row)
         self.spec = _cost_spec(prog)
-        layout = prog._prepare(sw._data, {**sw._cols, **extra})
         with warnings.catch_warnings():  # the sweep already showed this setting's warnings
             warnings.simplefilter("ignore", WeirWarning)
+            layout = prog._prepare(sw._data, {**sw._cols, **extra})
             out = prog._run(layout, _engine(sw._engine, prog.ir))
         names = list(prog.output_names)
         pos = {n: j for j, n in enumerate(names)}

@@ -107,6 +107,23 @@ def as_float64(col, name: str) -> np.ndarray:
     return np.ascontiguousarray(np.asarray(col, dtype=np.float64))
 
 
+def source(data) -> tuple[dict, object]:
+    """One instrument's data as (column name -> column, index): a pandas
+    DataFrame's index, ``Native`` for a Polars / Arrow frame, None for a dict
+    or no data. Columns are left as given (no data is touched)."""
+    if data is None:
+        return {}, None
+    kind = frame_kind(data)
+    if kind is not None:  # Polars / Arrow: no index; results come back in the same library
+        return frame_columns(data, kind), Native(kind)
+    if hasattr(data, "columns") and hasattr(data, "index"):  # pandas DataFrame
+        return {c: data[c] for c in data.columns}, data.index
+    if isinstance(data, dict):
+        return dict(data), None
+    raise TypeError("pass a pandas or Polars DataFrame, a pyarrow Table or RecordBatch, a dict of arrays, or "
+                    "keyword arrays")
+
+
 def time_values(col):
     """A Polars / Arrow timestamp column as numpy ``datetime64`` (UTC, nulls as NaT),
     for ``clock.to_us``; integer microseconds pass through. Other values unchanged."""
