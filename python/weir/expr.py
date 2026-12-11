@@ -2007,12 +2007,13 @@ def _calendar_close(t, at, tz, bar, calendar, loc) -> Expr:
     tz_i = float(TIMEZONES.index(key))
     close = Expr("cal", (t,), (float(CALENDAR_FIELDS.index("session_end")), tz_i), Ratio, loc)
     left = Expr("cal", (t,), (float(CALENDAR_FIELDS.index("to_session_end")), tz_i), Ratio, loc)
-    # NaN outside every session: never reached
+    # both fields are NaN outside every session (pre- and post-market, a break): never a close there
     reached = _where(Expr("isnan", (left,), (), Bool, loc), False, _binary("le", left, bar_us, loc), loc)
     prev_close, prev = _lag(close, 1, loc, "lag"), _lag(reached, 1, loc, "lag")
     new_session = _where(Expr("isnan", (prev_close,), (), Bool, loc), True, _binary("ne", close, prev_close, loc), loc)
     before = _where(Expr("isnan", (prev,), (), Bool, loc), False, prev, loc)
-    return _logic("and", reached, _logic("or", new_session, Expr("not", (before,), (), Bool, loc), loc), loc)
+    fired = _logic("and", reached, _logic("or", new_session, Expr("not", (before,), (), Bool, loc), loc), loc)
+    return _where(Expr("isnan", (close,), (), Bool, loc), False, fired, loc)
 
 
 # ---------------------------------------------------------------------------

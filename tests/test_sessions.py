@@ -259,6 +259,15 @@ class CalendarClose(unittest.TestCase):
                 for inst, v in out.items():
                     self.assertEqual(v, got.loc[(ts, inst)], (engine, ts, inst))
 
+    def test_rows_outside_the_session_are_false_not_nan(self):
+        """Pre- and post-market rows are in no session: never a close, and never NaN."""
+        days = ["2024-01-02", "2024-01-03", "2024-07-03"]
+        idx = pd.DatetimeIndex([pd.Timestamp(f"{d} {h}", tz=NY) for d in days
+                                for h in ("07:30", "08:30", "09:30", "11:30", "12:30", "15:30", "16:30", "17:30")])
+        got = self.run_all(calendar_close(ny_calendar()), idx)
+        self.assertFalse(np.isnan(got).any())
+        self.assertEqual(self.fired(idx, got), ["2024-01-02 15:30", "2024-01-03 15:30", "2024-07-03 12:30"])
+
     def test_no_timeframe_rules_apply(self):
         """Built from calendar fields, not a timeframe: no W0909 for a last bar running past the close, and rows
         closer than `bar` are allowed."""
