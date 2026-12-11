@@ -1,6 +1,6 @@
 # Design: backtests over data larger than memory, read from Parquet in chunks (LUC-93)
 
-Status: **proposed, awaiting the owner's approval.** No code until it is approved. The questions for the owner are in §7. A throwaway prototype, not committed, is measured in §3.
+Status: **Approved (owner, 11 Dec 2026)**, with every recommended answer of §7. A throwaway prototype, not committed, is measured in §3.
 
 ## 1. Problem
 
@@ -167,12 +167,14 @@ Panels were not prototyped. Running them chunked needs D4's time-blocked panel s
 3. The pre-pass (D7), panel `ChunkedResult` (account per timestamp, trades) and portfolios.
 4. Event inputs chunked (D8), once 0023 lands. Sweeps over chunks (D2).
 
-## 7. Questions for the owner
+## 7. Owner's decisions, 11 Dec 2026
 
-1. **Require Parquet files already sorted by time?** Recommended: yes. Sorting data larger than memory is a job for the tool that wrote it, and Weir says how in the error message (D9). Within a timestamp, instruments may come in any order.
-2. **Drop the per-row outputs when no `out=` path is given?** Recommended: yes, by default. Keeping them in memory defeats the point of reading in chunks. The result still has the statistics, the trades and per-period equity, and says that nothing per row was kept. `keep=True` brings the per-row outputs back, at today's memory cost.
-3. **Read the key columns twice?** Recommended: yes. Lane order, delistings and the panel warnings need each instrument's first and last timestamp before the run starts (D7). A pass over just the timestamp and instrument columns costs one extra read of those columns, about 12 GB a year for the minute-bar panel, and keeps one entry per instrument.
-4. **Build order.** Recommended: single instruments first (phase 1), then the time-blocked panel schedule (phase 2). The panel schedule is the main engine change, and phase 1 proves the API and the guarantees before it.
+Every question was accepted as recommended.
+
+1. **Require Parquet files already sorted by time?** Decided: yes. Sorting data larger than memory is a job for the tool that wrote it, and Weir says how in the error message (D9). Within a timestamp, instruments may come in any order.
+2. **Drop the per-row outputs when no `out=` path is given?** Decided: yes, by default. Keeping them in memory defeats the point of reading in chunks. The result still has the statistics, the trades and per-period equity, and says that nothing per row was kept. `keep=True` brings the per-row outputs back, at today's memory cost.
+3. **Read the key columns twice?** Decided: yes. Lane order, delistings and the panel warnings need each instrument's first and last timestamp before the run starts (D7). A pass over just the timestamp and instrument columns costs one extra read of those columns, about 12 GB a year for the minute-bar panel, and keeps one entry per instrument.
+4. **Build order.** Decided: single instruments first (phase 1), then the time-blocked panel schedule (phase 2). The panel schedule is the main engine change, and phase 1 proves the API and the guarantees before it.
 
 ## 8. Out of scope
 
