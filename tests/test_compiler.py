@@ -4,6 +4,8 @@ import os
 import sys
 import unittest
 
+from fractions import Fraction
+
 import numpy as np
 import pandas as pd
 
@@ -378,17 +380,20 @@ class PandasSettings(unittest.TestCase):
         text = str(e.exception)
         self.assertEqual(e.exception.codes, ["W0301"])  # one error, not a second one about the span
         self.assertIn("ewm(2.5)", text)
-        self.assertIn("a whole number of ticks, from 1 to below 2^53", text)
+        self.assertIn("a whole number from 1 to 999,999,999", text)
         self.assertIn("`com=2.5` is `ewm(span=6)`", text)
         self.assertNotIn("ewm(span=2.5)", text)
 
         # exact arithmetic, huge values, and values that are no span at all
-        for src, parts in (("2**53", ["isn't a valid span", "below 2^53"]),
-                           ("2**52 - 1", ["ewm(span=4503599627370495)", "ewm(span=9007199254740991)"]),
-                           ("10**400", ["a 401-digit number"]), ("1e300", ["isn't a valid span"]),
+        for src, parts in (("10**9", ["isn't a valid span", "999,999,999"]),
+                           ("499_999_999", ["ewm(span=499999999)", "ewm(span=999999999)"]),
+                           ("500_000_000", ["ewm(span=500000000)", "isn't a valid span"]),
+                           ("np.float32(10)", ["ewm(span=10)", "ewm(span=21)"]),
+                           ("10**400", ["a 401-digit number"]), ("-10**400", ["a 401-digit number"]),
+                           ("1e300", ["isn't a valid span"]),
                            ("True", ["`com=c` (at least 0)"]), ("float('nan')", ["`com=c` (at least 0)"]),
                            ("-1", ["`com=c` (at least 0)"])):
-            ns = {"Price": Price}
+            ns = {"Price": Price, "np": np}
             exec(f"def f(close: Price):\n    return close.ewm({src}).mean()", ns)
             with self.subTest(src), self.assertRaises(WeirError) as e:
                 Signal(ns["f"])
@@ -399,7 +404,33 @@ class PandasSettings(unittest.TestCase):
 
         def huge_span(close: Price):
             return close.ewm(span=10**400).mean()
-        self.assertEqual(codes(huge_span), ["W0301"])
+
+        def huge_fraction(close: Price):
+            return weir.rolling_mean(close, Fraction(10**400, 1))
+
+        for fn in (huge_span, huge_fraction):
+            with self.subTest(fn.__name__), self.assertRaises(WeirError) as e:
+                Signal(fn)
+            self.assertEqual(e.exception.codes, ["W0301"])
+            self.assertLess(len(str(e.exception)), 1_000)
+
+    def test_the_largest_window_is_the_engines(self):
+        """A count (a window, a span, `cs_top`'s n) is 1 to 999,999,999 in the front end, as in the Rust parser: the
+        largest compiles and loads in Rust, the next is W0301 (it used to compile, then fail to load)."""
+        def at(n):
+            def f(close: Price):
+                return {"m": weir.rolling_mean(close, n), "e": close.ewm(span=n).mean()}
+            return f
+
+        s = Signal(at(999_999_999))
+        if weir.engine() == "rust":
+            from weir import engine_rust
+            engine_rust.RustProgram(s.ir, s.saved_ir())  # loads
+        self.assertEqual(codes(at(1_000_000_000)), ["W0301", "W0301"])
+        try:
+            Signal(at(1_000_000_000))
+        except WeirError as e:
+            self.assertIn("999,999,999", str(e))
 
         @signal
         def keyword(close: Price):

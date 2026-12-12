@@ -431,31 +431,38 @@ class _Ewm:
         return ema(self.x, self.span, halflife=self.halflife, t=self.times)
 
 
+# The engines' bound on a count (a window, a span, `cs_top`'s n): below 10^9 (`window` in engine/src/ir.rs).
+MAX_WINDOW = 10 ** 9
+WINDOW_RULE = "a whole number from 1 to 999,999,999"
+
+
 def _short(v) -> str:
-    """``repr(v)``, or its length for a number too long to quote in a message."""
+    """``repr(v)``, or what it is for a value too long to quote in a message."""
     text = repr(v)
-    return text if len(text) <= 24 else f"<a {len(text)}-digit number>" if isinstance(v, numbers.Integral) else \
-        f"{text[:20]}..."
+    if len(text) <= 24:
+        return text
+    if isinstance(v, numbers.Integral):
+        return f"<a {len(str(abs(int(v))))}-digit number>"
+    return f"<a {type(v).__name__} too long to show>"
 
 
 def _positional_ewm_hints(v) -> list:
     """W0301's help for ``ewm(v)``: both readings of ``v``, in the value written, in exact arithmetic (LUC-127).
-    A span must also be a valid window (a whole number from 1 to below 2^53)."""
+    A span must also be a valid window (``WINDOW_RULE``)."""
     w = _short(v)
     head = (f"in pandas, `ewm({w})` means `com={w}`; Weir used to read it as `span={w}`, a different average, "
             "so it is refused rather than silently giving one of them")
-    general = "Weir's span is a whole number of ticks, from 1 to below 2^53; pandas' `com=c` (at least 0) is " \
-              "`span = 2·c + 1`"
-    try:
-        c = Fraction(v) if _is_count(v) else None  # bools aren't counts; NaN and infinities raise
+    rule = f"Weir's span is {WINDOW_RULE}"
+    try:  # bools aren't counts; NaN and infinities raise
+        c = None if not _is_count(v) else Fraction(v) if isinstance(v, numbers.Rational) else Fraction(float(v))
     except (ValueError, OverflowError, TypeError):
         c = None
     if c is None or c < 0:
-        return [head, general]
-    old = (f"write the keyword: `ewm(span={c})` for Weir's old meaning" if c.denominator == 1 and 1 <= c < MAX_EXACT
-           else "Weir's span is a whole number of ticks, from 1 to below 2^53")
+        return [head, f"{rule}; pandas' `com=c` (at least 0) is `span = 2·c + 1`"]
+    old = (f"write the keyword: `ewm(span={c})` for Weir's old meaning" if c.denominator == 1 and 1 <= c < MAX_WINDOW
+           else rule)
     span = 2 * c + 1
-    if span.denominator == 1 and span < MAX_EXACT:
+    if span.denominator == 1 and span < MAX_WINDOW:
         new = f"pandas' `com={w}` is `ewm(span={span})` (`span = 2·com + 1`)"
     else:
         new = f"pandas' `com={w}` would be `span = 2·com + 1`, which isn't a valid span"
@@ -1031,9 +1038,6 @@ def _pow(x, k, loc) -> Expr:
     return Expr("pow", (x,), (k,), x.ty.pow(k), loc)
 
 
-MAX_EXACT = 2 ** 53  # the first whole number a float parameter can't hold with its neighbours
-
-
 def _window(n, fname: str, loc, minimum: int = 1, what: str = "window") -> int | None:
     if isinstance(n, Expr):
         report(Diagnostic("W0301", f"`{fname}` {what} must be a constant, not a series", loc,
@@ -1041,12 +1045,14 @@ def _window(n, fname: str, loc, minimum: int = 1, what: str = "window") -> int |
                           ["windows are fixed at compile time so live state has a fixed size"]))
         return None
     if isinstance(n, bool) or not isinstance(n, numbers.Integral):
-        if _is_number(n) and float(n).is_integer():
-            hint = [f"write `{int(n)}` instead of `{n!r}`"]
-        else:
-            hint = [f"{what}s count ticks, so they must be whole numbers"]
-        report(Diagnostic("W0301", f"`{fname}` {what} must be a whole number, found `{n!r}`", loc,
-                          f"{what} = {n!r}", hint))
+        try:
+            whole = _is_number(n) and float(n).is_integer()
+        except OverflowError:  # a Fraction too large for a float
+            whole = False
+        hint = [f"write `{int(n)}` instead of `{_short(n)}`" if whole and abs(n) < MAX_WINDOW else
+                f"{what}s count ticks, so they must be whole numbers"]
+        report(Diagnostic("W0301", f"`{fname}` {what} must be a whole number, found `{_short(n)}`", loc,
+                          f"{what} = {_short(n)}", hint))
         return None
     n = int(n)
     if n < minimum:
@@ -1054,9 +1060,9 @@ def _window(n, fname: str, loc, minimum: int = 1, what: str = "window") -> int |
         report(Diagnostic("W0301", f"`{fname}` {what} must be at least {minimum}{extra}, found {n}", loc,
                           f"{what} = {n}", [f"use a {what} of {minimum} or more"]))
         return None
-    if n >= MAX_EXACT:  # a parameter is a float: such a window would be rounded (or overflow), and never fill
-        report(Diagnostic("W0301", f"`{fname}` {what} is too large: {n}", loc, f"{what} = {n}",
-                          [f"a {what} counts ticks and must be below 2^53"]))
+    if n >= MAX_WINDOW:  # the engines' bound: the Rust parser refuses it, the Python engine can't hold it
+        report(Diagnostic("W0301", f"`{fname}` {what} is too large: {_short(n)}", loc, f"{what} = {_short(n)}",
+                          [f"a {what} counts ticks: {WINDOW_RULE}"]))
         return None
     return n
 
@@ -2081,8 +2087,8 @@ def rolling_skew(x, n) -> Expr:
 
     A ratio whatever the unit of ``x``. NaN until ``n`` ticks have been seen, while
     a NaN is inside the window, and on a window of identical values (pandas gives
-    0 there). Within 1e-12 (absolute) of exact arithmetic, near-flat windows and
-    extreme scales included, and never past its bound, ``|skew| <= sqrt(n)``. O(n)
+    0 there). Within 1e-12 of exact arithmetic (absolute below 1, relative above),
+    near-flat windows and extreme scales included, and never past its bound, ``|skew| <= sqrt(n)``. O(n)
     per tick: compensated passes over the window, as ``rolling_meandev``."""
     return _moment(MOMENT_SKEW, x, n, caller_loc())
 
