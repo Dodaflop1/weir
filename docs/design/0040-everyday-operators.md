@@ -96,7 +96,7 @@ The output has `x`'s type (a ticked price stays ticked, a condition stays a cond
 
 ### 3.7 `floor`, `ceil`, `round` (ops `floor`, `ceil`, `round`)
 
-`floor` and `ceil` are IEEE `floor` and `ceil` (NaN and ±inf pass through). `round` has param `(decimals)`: with `f = 10^|decimals|` (exact for `|decimals| ≤ 15`), `decimals >= 0` computes `rint(x · f) / f` and `decimals < 0` computes `rint(x / f) · f`, `rint` rounding half to even. This is numpy's `around`, so pandas' `Series.round(d)` gives the same bits (and the same well-known surprises: `round(0.125, 2)` is `0.12` because `0.125 · 100` is exactly 12.5; `round(2.675, 2)` is `2.67` because 2.675 is stored as 2.67499…).
+`floor` and `ceil` are IEEE `floor` and `ceil` (NaN and ±inf pass through). `round` has param `(decimals)`: with `f = 10^|decimals|` (exact for `|decimals| ≤ 15`), `decimals >= 0` computes `rint(x · f) / f` and `decimals < 0` computes `rint(x / f) · f`, `rint` rounding half to even. This is numpy's `around`, so pandas' `Series.round(d)` gives the same bits (and the same surprises: `round(0.125, 2)` is `0.12`, because `0.125 · 100` is exactly 12.5 and halves go to even; `round(2.675, 2)` is `2.68`, because `2.675 · 100` rounds to exactly 267.5. Python's own `round` of a float gives `2.67` there, since it rounds the decimal value of the stored 2.67499…; on a Weir series, builtin `round(x, 2)` gives numpy's answer, so the docs say so).
 
 ### 3.8 `cumprod` (op `cumprod`)
 
