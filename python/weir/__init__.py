@@ -16,7 +16,7 @@ compile errors.
 
 from . import research
 from .compiler import IR, LiveSignal, Signal, signal
-from .diagnostics import WeirError, WeirWarning, explain_error
+from .diagnostics import EngineWarning, WeirError, WeirWarning, explain_error
 from .live import load_state
 from .sweep import SweepResult, sweep
 from .snapshot import (CorruptSnapshotError, SnapshotError, TruncatedSnapshotError, UnsupportedVersionError,
@@ -43,7 +43,7 @@ from .timeframes import Timeframe, timeframe
 from .units import Bool, Category, Duration, Notional, Price, Ratio, Time, Volume
 from . import ta  # noqa: E402  (a submodule: `from weir import ta`, then `ta.rsi(...)`)
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 
 def engine() -> str:
@@ -55,7 +55,7 @@ def engine() -> str:
 __all__ = [
     "research", "margin", "ta", "signal", "Signal", "LiveSignal", "IR", "load_state",
     "SnapshotError", "WrongProgramError", "WrongKindError", "UnsupportedVersionError", "CorruptSnapshotError",
-    "TruncatedSnapshotError", "WeirError", "WeirWarning", "explain_error", "engine", "Expr",
+    "TruncatedSnapshotError", "WeirError", "WeirWarning", "EngineWarning", "explain_error", "engine", "Expr",
     "Price", "Volume", "Notional", "Ratio", "Bool", "Category",
     "as_float", "retick", "round_to_tick",
     "lag", "lead", "diff", "pct_change", "log_return",

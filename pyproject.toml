@@ -5,13 +5,14 @@ build-backend = "setuptools.build_meta"
 [project]
 # Distribution name on PyPI ("weir" is taken there). The import name is still `weir`.
 name = "weir-signals"
-version = "0.6.0"
+version = "0.7.0"
 description = "Compiled streaming signals: one definition for backtest and live, with lookahead and unit errors caught at compile time."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
-dependencies = ["numpy>=1.24"]
+# pandas: backtests take and return DataFrames, and timestamps go through it.
+dependencies = ["numpy>=1.24", "pandas>=2.0"]
 
 [project.urls]
 Homepage = "https://github.com/Dodaflop1/weir"
@@ -23,7 +24,7 @@ weir = "weir.__main__:main"
 [project.optional-dependencies]
 # pytest and pytest-xdist run the suite on every core (`python -m pytest tests -n auto`);
 # `python -m unittest discover -s tests` still runs it on one.
-dev = ["pandas>=2.0", "pytest>=8", "pytest-xdist>=3.6"]
+dev = ["pytest>=8", "pytest-xdist>=3.6"]
 # Polars / Arrow input (#7): never imported by Weir itself, only recognised when passed in.
 polars = ["polars>=1.0"]
 arrow = ["pyarrow>=14"]
@@ -46,7 +47,7 @@ packages = ["weir", "weir.ta"]
 [tool.cibuildwheel]
 build = "cp311-*"
 skip = "*-musllinux_*"
-test-requires = ["pandas", "TA-Lib==0.8.4", "pytest>=8", "pytest-xdist>=3.6"]
+test-requires = ["TA-Lib==0.8.4", "pytest>=8", "pytest-xdist>=3.6"]
 test-command = "python {project}/scripts/run_installed_tests.py {project}"
 build-verbosity = 1
 

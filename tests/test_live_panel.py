@@ -595,6 +595,27 @@ class Panels(unittest.TestCase):
         live.add("A")  # a relisting: same lane, its state kept
         live.update(T(0), {"A": {"a": 1.0}})
 
+    def test_removed_lanes_are_kept_as_documented(self):
+        """LUC-115: lanes are never freed (documented on `LivePanel`, in the
+        getting-started guide and in docs/rust.md). A removed instrument keeps
+        its lane and its state, and coming back carries on from that state
+        exactly as `backtest(live.log)` does."""
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                live = ranked.live(universe=["A", "B", "C"], engine=engine)
+                live.update(T(0), {"A": {"a": 1.0}, "B": {"a": 2.0}, "C": {"a": 3.0}})
+                live.remove("B")
+                for i in range(1, 4):
+                    live.update(T(i), {"A": {"a": 1.0 + i}, "C": {"a": 5.0 - i}})
+                self.assertEqual(live.instruments, ["A", "B", "C"])
+                self.assertEqual(live._stream.lanes, 3)
+                live.add("B")
+                got = live.update(T(4), {"A": {"a": 0.5}, "B": {"a": 9.0}, "C": {"a": 4.0}})
+                want = ranked.backtest(live.log, engine=engine).xs(T(4), level=0)
+                self.assertEqual(got["B"], want.loc["B"])
+                self.assertFalse(math.isnan(got["B"]))   # lag(a, 1) is B's last value before it left, not fresh state
+                self.assertIn("never freed", type(live).__doc__)
+
     def test_empty_cross_section(self):
         live = zs.live(universe=["A"])
         self.assertEqual(live.update(T(0), {}), {})

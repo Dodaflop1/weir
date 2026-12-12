@@ -411,6 +411,8 @@ def reference(sp, d, t_us, delisted=False, choices=None):
             px = raw + side * adv  # before impact: the size and the margin cut read it (§3.3)
             q = side * size_v if kind == "units" else (side * size_v / (px * pv) if kind == "notional"
                                                         else side * (size_v * cash) / (px * pv))
+            if kind == "percent" and not m and cash <= 0:
+                q = F(0)  # LUC-128: no equity to size from, no entry (margin's cut below handles its own)
             if m:
                 i = rates[side][0]
                 E = cash
@@ -862,6 +864,8 @@ def replay_failures(sp, s, df, steps) -> list:
             kind, v = sp["size"]
             q = side * v if kind == "units" else (side * (v / (px * pv)) if kind == "notional"
                                                   else side * ((v / 100.0 * cash) / (px * pv)))
+            if kind == "percent" and not m and cash <= 0:
+                q = 0.0  # LUC-128: no equity to size from, no entry
             if m and not sp["im"]:
                 i = m["initial"] if side > 0 else (m["initial_short"] or m["initial"])
                 qmax = max((cash - order) / ((px * pv) * (i + rate) + unit), 0.0) if cash > 0 else 0.0
