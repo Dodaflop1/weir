@@ -6,7 +6,8 @@ use crate::calendar::{self, Table};
 use crate::cs::{Cs, CsOp};
 use crate::kernels::{BarsSince, BinOp, CumExt, CumProd, CumSum, Ema, ExpStats, FFill, Fixed, IntRollSum, Lag,
                      Overflow, Retick, RollArgExt, RollCount, RollExt, RollSum, RollVar, Stateful, Tf, TickScale,
-                     TimeEma, TimeExt, TimeSum, TimeVar, Timed, UnOp, ValueWhen, NAN, TF_COUNT, TF_DATE, TF_FRESH};
+                     TimeEma, TimeExt, TimeSum, TimeVar, Timed, UnOp, ValueWhen, MAX_OCCURRENCE, NAN, TAG_VALUEWHEN,
+                     TF_COUNT, TF_DATE, TF_FRESH};
 use crate::kernels::{binary, select, unary};
 use crate::portfolio::{self, Portfolio};
 use crate::rolling::{Co, Order, RollCo, RollMeanDev, RollMoment, RollOrder, RollWeighted, TimeCo, TimeOrder};
@@ -360,7 +361,7 @@ fn tag(op: &Op) -> u8 {
         Op::Portfolio(_) => 43,
         Op::Tf(..) => Tf::TAG,
         Op::Co(k, ..) => k.tag(),
-        Op::When(..) => ValueWhen::TAG,
+        Op::When(..) => TAG_VALUEWHEN,
         Op::Gated(g) => tag(&g.op),
         Op::Input(_) | Op::Const(_) | Op::Un(..) | Op::Bin(..) | Op::Where(..) | Op::Slot(_) | Op::Cs(_) => 0,
     }
@@ -814,7 +815,7 @@ fn make_rolling(op: &str, a: &[usize], p: &[f64], version: u32, ln: usize) -> Re
 /// - `cumprod <x>`: no params.
 /// - `rmom <x>`: `n` (at least 3 for skew, 4 for kurtosis), `kind` (0 skew, 1 kurtosis).
 /// - `rargext <x>`: `n`, `is_max` (0 or 1).
-/// - `valuewhen <cond> <x>`: `occurrence`, a whole number from 0.
+/// - `valuewhen <cond> <x>`: `occurrence`, a whole number from 0 to `MAX_OCCURRENCE`.
 fn make_operator(op: &str, a: &[usize], p: &[f64], version: u32, ln: usize) -> Res<Op> {
     if version < OPERATORS_VERSION {
         return Err(perr(ln, format!("`{op}` needs IR {OPERATORS_VERSION} or later (this file is IR {version})")));
@@ -862,7 +863,14 @@ fn make_operator(op: &str, a: &[usize], p: &[f64], version: u32, ln: usize) -> R
             Op::St(Stateful::RollMoment(RollMoment::new(n, kurt)), a[0])
         }
         "rargext" => Op::St(Stateful::RollArgExt(RollArgExt::new(window(p, ln)?, flag(p[1], "is_max")?)), a[0]),
-        _ => Op::When(Box::new(ValueWhen::new(window(&[p[0] + 1.0], ln)?)), a[0], a[1]),
+        _ => {
+            let k = p[0];
+            if !(k >= 0.0 && k.fract() == 0.0 && k <= MAX_OCCURRENCE as f64) {
+                return Err(perr(ln, format!("`valuewhen`: invalid occurrence {k} (a whole number from 0 to \
+                                             {MAX_OCCURRENCE})")));
+            }
+            Op::When(Box::new(ValueWhen::new(k as usize + 1)), a[0], a[1])
+        }
     })
 }
 

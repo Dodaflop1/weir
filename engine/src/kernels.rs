@@ -2009,6 +2009,11 @@ impl RollCount {
     }
 }
 
+/// Design 0040's snapshot tags (`rmom`'s, 17, is `rolling::TAG_RMOM`).
+pub(crate) const TAG_CUMPROD: u8 = 16;
+pub(crate) const TAG_RARGEXT: u8 = 18;
+pub(crate) const TAG_VALUEWHEN: u8 = 19;
+
 /// The running product (design 0040, §3.8): a NaN gives NaN and leaves the
 /// product alone; the first value starts it.
 #[derive(Clone, Debug)]
@@ -2079,31 +2084,32 @@ impl RollArgExt {
 /// `valuewhen` (design 0040, §3.5): `x` on the tick `cond` was true for the
 /// `k`-th most recent time (0: the latest), from a ring of the last `k + 1`
 /// captures. A NaN `cond` gives NaN and captures nothing. A ring that isn't
-/// full reads as NaN, so its unwritten slots are never read. Its warm-up is
-/// its first `k + 1` captures, not ticks: a ring of more than `EAGER_POINTS`
-/// grows (by doubling) only while those come in, then never again.
+/// full reads as NaN. The ring fills on captures, which may come at any tick,
+/// so it is reserved whole when the program loads (at most `MAX_OCCURRENCE + 1`
+/// values, 512 KiB) and never allocates on a tick.
 #[derive(Clone, Debug)]
 pub struct ValueWhen {
-    buf: Slots<f64>,
+    buf: Vec<f64>,
     head: usize,
     count: usize,
 }
 
-impl ValueWhen {
-    pub const TAG: u8 = 19;
+/// The largest `valuewhen` occurrence a program may ask for (design 0040, §3.5).
+pub const MAX_OCCURRENCE: usize = 65_535;
 
-    /// A ring of `size = k + 1` captures.
+impl ValueWhen {
+    /// A ring of `size = k + 1` captures, every slot NaN.
     pub fn new(size: usize) -> Self {
-        ValueWhen { buf: Slots::new(size, NAN), head: 0, count: 0 }
+        ValueWhen { buf: vec![NAN; size], head: 0, count: 0 }
     }
     #[inline(always)]
     pub fn step(&mut self, c: f64, x: f64) -> f64 {
         if c.is_nan() {
             return NAN;
         }
-        let size = self.buf.n();
+        let size = self.buf.len();
         if c != 0.0 {
-            self.buf.set(self.head, x);
+            self.buf[self.head] = x;
             self.head = if self.head + 1 < size { self.head + 1 } else { 0 };
             if self.count < size {
                 self.count += 1;
@@ -2111,23 +2117,23 @@ impl ValueWhen {
         }
         // full: `head` is the oldest capture, the `k`-th most recent
         if self.count == size {
-            self.buf.get(self.head)
+            self.buf[self.head]
         } else {
             NAN
         }
     }
 
     pub(crate) fn save(&self, w: &mut Writer) {
-        self.buf.save(w);
+        w.f64s(&self.buf);
         w.usize(self.head);
         w.usize(self.count);
     }
 
     pub(crate) fn load(&mut self, r: &mut Reader) -> Loaded {
-        self.buf.load(r)?;
+        r.f64s_into(&mut self.buf)?;
         self.head = r.usize()?;
         self.count = r.usize()?;
-        let size = self.buf.n();
+        let size = self.buf.len();
         r.check(self.head < size && (self.count == size || self.head == self.count),
                 "a valuewhen ring's counters out of range")
     }
@@ -2205,9 +2211,9 @@ impl Stateful {
             Stateful::RollOrder(_) => TAG_RORD,
             Stateful::RollMeanDev(_) => TAG_RMDEV,
             Stateful::RollWeighted(_) => TAG_RWSUM,
-            Stateful::CumProd(_) => 16,
+            Stateful::CumProd(_) => TAG_CUMPROD,
             Stateful::RollMoment(_) => TAG_RMOM,
-            Stateful::RollArgExt(_) => 18,
+            Stateful::RollArgExt(_) => TAG_RARGEXT,
         }
     }
 

@@ -925,7 +925,8 @@ pub fn has_clock(program: &weir_signals::Program) -> bool {
 /// Every count-window kernel over a window of `n` ticks (LUC-107): `lag`,
 /// `rsum`, `rmean`, `rvar`, `rstd`, `rmin`, `rmax`, `rcount`, `irsum`,
 /// `rord` (median, quantile, rank), `rco`, `rmdev`, `rmom`, `rargext`,
-/// `valuewhen` (`n - 1` occurrences back, on a condition always true), and `ema` (no window
+/// `valuewhen` (`n - 1` occurrences back, at most its 65,535, on a condition
+/// always true), and `ema` (no window
 /// kept). A file may declare up to 999,999,999; loading one must not reserve
 /// the window up front. Two inputs, `x` and `y`; one output per kernel.
 pub fn long_windows(n: usize) -> String {
@@ -949,7 +950,7 @@ pub fn long_windows(n: usize) -> String {
         format!("rmdev 1 0 1 {n}.0"),
         format!("rmom 1 0 2 {n}.0 1.0"),
         format!("rargext 1 0 2 {n}.0 1.0"),
-        format!("valuewhen 2 2 0 1 {}.0", n - 1),
+        format!("valuewhen 2 2 0 1 {}.0", (n - 1).min(65_535)),
     ];
     let mut text = "weir-ir 20\nwriter weir-tests 0\nsignal long_windows\ninput 0 x Ratio\ninput 1 y Ratio\n".to_string();
     for j in 0..kernels.len() {
