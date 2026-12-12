@@ -1472,7 +1472,7 @@ def zscore(x, n, t=None) -> Expr:
 def ema(x, span=None, *, halflife=None, t=None) -> Expr:
     """Exponential moving average.
 
-    * ``ema(x, span)``: ``alpha = 2 / (span + 1)`` per tick (pandas ``ewm(span, adjust=False)``).
+    * ``ema(x, span)``: ``alpha = 2 / (span + 1)`` per tick (pandas ``ewm(span=span, adjust=False)``).
     * ``ema(x, halflife="30s")``: weights halve every 30 seconds of elapsed time,
       exactly pandas' ``ewm(halflife="30s", times=t).mean()``. NaN values are skipped
       (the average carries on), as in pandas. Reads the signal's ``Time`` input, or ``t=``.

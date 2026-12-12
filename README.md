@@ -199,7 +199,7 @@ Strategy and portfolio backtests also check the bars they fill on ([design 0028]
 | **Two independent implementations agree** | A readable pure-Python reference engine mirrors the Rust engine operation for operation. | Rust and Python must match bit for bit on every random signal without `log`/`exp`/`pow` (libm may differ by an ulp there), and on random strategies, panels and portfolios. Planted bugs as small as one rounding step are caught. |
 | **Restarts continue bit for bit** | A snapshot holds every kernel's state, and both engines write the same bytes. | A stream saved at a random tick and restored continues exactly as one that never stopped, on random programs of every kind; each engine restores the other's snapshots; every changed byte and every truncation is refused. |
 | **The tick path doesn't allocate or panic** (Rust) | State is fixed-size, chosen when the program loads. | A counting allocator on random programs of every kind, and `cargo fuzz` targets run weekly. Two documented exceptions: a time window holding more points than it ever has (reserve them at start-up), and a live panel adding an instrument. |
-| **Matches pandas semantics** | Same window, warm-up, `ddof` and NaN conventions as `rolling(n)`, `ewm(span, adjust=False)`, `shift` etc. | Every operator against pandas on data with NaNs. |
+| **Matches pandas semantics** | Same window, warm-up, `ddof` and NaN conventions as `rolling(n)`, `ewm(span=n, adjust=False)`, `shift` etc. | Every operator against pandas on data with NaNs. |
 | **Numerically stable** | See below. | Rolling std at 1e6 ± 1e-3 over 200k ticks vs exact two-pass: **9e-14** relative error (pandas: **5e-3**). |
 
 **What the guarantees don't cover:**
