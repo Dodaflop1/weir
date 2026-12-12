@@ -2,6 +2,21 @@
 
 What changed in each release of Weir (`weir-signals` on PyPI and crates.io), written for people who use it. Design numbers point to the documents in [`docs/design/`](docs/design/).
 
+## Unreleased
+
+### New
+
+- **Results against a benchmark** ([design 0025](docs/design/0025-benchmark-results.md)). `res.stats(benchmark=spy)` adds:
+  - beta and alpha, each with a 95% interval;
+  - correlation;
+  - the tracking error, and the information ratio with Lo's interval;
+  - up and down capture;
+  - the benchmark's own Sharpe ratio, return and drawdown over the same periods.
+
+  `rf=` sets a risk-free rate. A benchmark is a price or value series, another backtest's result, or `weir.Returns(returns)`. `res.by_year()` and `res.by_month()` give each calendar period's return, Sharpe ratio, drawdown and trades, and with `benchmark=` the benchmark's return beside it. They work on `Result`, `PanelResult` and `PortfolioResult`, and give the same numbers on both engines and in live.
+
+  The strategy is compared at the benchmark's own prints, never with a later value. Days that only one side trades (weekends, holidays) are merged into the next common day rather than filled forward. Warnings W0940 to W0944 say when part of the strategy isn't covered, when periods were merged, when the benchmark is stamped at midnight, or when a `Returns` series has no start. Without `benchmark=`, `stats()` returns exactly what it did before.
+
 ## 0.7.0 (December 2026)
 
 Everything merged since 0.6.0, up to 11 December 2026.
