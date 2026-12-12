@@ -470,10 +470,10 @@ trades after the open. That lookahead is for backtests that measure it;
 nothing could. Save the strategy with the default `open_from="decision"`.
 
 A program with an event input (design 0023, `Events(...)` in its signature)
-can't be saved yet either: phase 1 runs event inputs in Python backtests only.
-Live use comes with phase 2, and the Rust engine and the saved form (IR 17)
-with phase 3. Run it from Python with `backtest`. `weir.sweep` doesn't take
-event inputs yet, and refuses them with this code too."""
+can't be saved yet either: event inputs run on the Python engine only, in
+backtests and live (phases 1 and 2). The Rust engine and the saved form (IR 17)
+come with phase 3. Run it from Python with `backtest` or `live()`. `weir.sweep`
+doesn't take event inputs yet, and refuses them with this code too."""
 
 EXPLANATIONS["W0503"] = """No longer raised: signals with a timeframe save like any other.
 
