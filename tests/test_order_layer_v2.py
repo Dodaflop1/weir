@@ -117,7 +117,10 @@ class BuyStop(unittest.TestCase):
         self.assertTrue(np.isnan(b["entry_price"].iat[i]))
         self.assertEqual(b["entry_stop"].iat[i - 1], prev_high)                 # placed at the decision close
         self.assertEqual(b["entry_bars_left"].iat[i - 1], 1.0)
-        self.assertFalse(b["entry_stop"].iat[i] == prev_high)                   # lapsed (or replaced) at the next
+        # the first order lapsed; the flag, now three candles long, places a new one at the new candle's high
+        self.assertEqual(b["entry_stop"].iat[i], long["high"].iloc[r])
+        self.assertEqual(b["entry_bars_left"].iat[i], 1.0)
+        self.assertTrue(np.isnan(b["entry_stop"].iat[i + 1]))                   # it filled, or lapsed in turn
 
     def test_python_and_rust_agree(self):
         for variant in st.VARIANTS:

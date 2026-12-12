@@ -40,8 +40,9 @@ use crate::stream::run_row;
 /// 2 and 3 of the flag word, each with its params, args and outputs. IR 17
 /// and 18 are reserved for other designs (event inputs, design 0023; adjusted
 /// prices, design 0020) and refused as unsupported versions (`RESERVED_VERSIONS`).
-/// IR 19 is IR 16 plus brokers with entry orders (design 0036, phase 1,
-/// `broker::ENTRY_ORDERS_VERSION`): bit 7 of the flag word, two more params
+/// IR 19 adds brokers with entry orders (design 0036, phase 1,
+/// `broker::ENTRY_ORDERS_VERSION`; like every feature, they need a file of at
+/// least that version): bit 7 of the flag word, two more params
 /// (the stop type and `expire`), two more args (the stop level and `cancel`)
 /// and three more outputs.
 pub(crate) const MIN_VERSION: u32 = 1;

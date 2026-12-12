@@ -531,6 +531,16 @@ class Hand(unittest.TestCase):
         _, b = hand([[10, 10, 10, 10, 1, 10.001, nan, 0], [10, 10, 10, 10, -1, 9.999, nan, 0]], "stop", tick=0.01)
         self.assertEqual(b["entry_stop"].tolist(), [10.01, 9.99])
 
+    def test_infinite_levels(self):
+        """An infinite stop level places nothing (it could never be reached); a stop-limit whose cap is infinite is
+        a plain stop off a grid (0014's limit rule)."""
+        _, b = hand([[10, 10, 10, 10, 1, math.inf, nan, 0], [12, 12, 12, 12, 0, nan, nan, 0]], "stop")
+        self.assertEqual(b["next_entry"].tolist(), [0.0, 0.0])
+        _, b = hand([[10, 10, 10, 10, -1, -math.inf, nan, 0]], "stop")
+        self.assertEqual(b["next_entry"].iat[0], 0.0)
+        _, b = hand([[10, 10, 10, 10, 1, 10.5, math.inf, 0], [11, 11.5, 10.9, 11.2, 0, nan, nan, 0]], "stop_limit")
+        self.assertEqual(b["entry_price"].iat[1], 11.0)
+
     def test_expiry_counts_bars_with_prices(self):
         """``expire=2``: two chances to fill, a bar without prices isn't one; cancelled at the second's close."""
         _, b = hand([[10, 10, 10, 10, 1, 11.0, nan, 0], [nan] * 4 + [0, nan, nan, 0], [10, 10, 10, 10, 0, nan, nan, 0],
@@ -682,6 +692,36 @@ class Checks(unittest.TestCase):
         r = Strategy(market, "m").backtest(df)
         self.assertTrue(np.isnan(r.bars[["entry_stop", "entry_bars_left"]].to_numpy()).all())
         self.assertEqual(r.bars["stop_limit_refused"].tolist(), [0.0])
+
+
+class SnapshotState(unittest.TestCase):
+    """The state a broker with entry orders saves, checked on load as Rust's ``Broker::load`` checks it: an age
+    from 0 to ``expire``, a whole number, and no stop level on a broker without stops."""
+
+    def broker(self, stop_type, expire):
+        return engine_py.Broker([0.0, 0.0, 100.0, 1.0, 10_000.0] + [0.0] * 10 + [0, 0, 128, stop_type, expire])
+
+    def roundtrip(self, b, age, trigger):
+        from weir.snapshot import CorruptSnapshotError, Reader, Writer
+        b.age, b.pend_trigger = age, trigger
+        w = Writer()
+        b.save(w)
+        fresh = self.broker(b.stop_type, b.expire)
+        try:
+            fresh.load(Reader(bytes(w.out), 0))
+        except CorruptSnapshotError as e:
+            return str(e)
+        return None
+
+    def test_good_state_loads(self):
+        self.assertIsNone(self.roundtrip(self.broker(1.0, 4.0), 4.0, 10.0))
+        self.assertIsNone(self.roundtrip(self.broker(0.0, 0.0), 0.0, nan))
+
+    def test_bad_state_is_refused(self):
+        for stop_type, expire, age, trigger in ((1.0, 4.0, 5.0, 10.0), (1.0, 4.0, -1.0, 10.0), (1.0, 4.0, 1.5, 10.0),
+                                                (1.0, 0.0, 1.0, 10.0), (1.0, 4.0, nan, 10.0), (0.0, 3.0, 1.0, 10.0)):
+            with self.subTest(stop_type=stop_type, expire=expire, age=age, trigger=trigger):
+                self.assertIsNotNone(self.roundtrip(self.broker(stop_type, expire), age, trigger))
 
 
 class Compatibility(unittest.TestCase):

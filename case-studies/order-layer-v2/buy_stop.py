@@ -63,10 +63,12 @@ def _flag_study():
 FS = _flag_study()
 P = FS.P
 
-from weir import (Bool, Orders, Price, Ratio, Time, Volume, cummax, ema, fillna, isnan, lag,  # noqa: E402
+from weir import (Bool, Orders, Price, Time, Volume, cummax, ema, fillna, isnan, lag,  # noqa: E402
                   percent_of_equity, rolling_max, rolling_mean, rolling_min, rolling_sum, signal, stop, strategy, where)
 
 EXPIRE = 1   # the buy-stop is good for the next candle only
+# the study's inputs but its random-entry control's stop distance (`ctl_stop`): the control isn't rerun here
+INPUTS = [c for c in FS.INPUTS if c != "ctl_stop"]
 
 
 # =============================================================================
@@ -121,7 +123,7 @@ def _orders(t, open, high, low, close, volume, prev_close, base_vol, variant):
 def make_strategy(n: int, variant: str = "pattern", costs: str = "none"):
     @strategy(size=percent_of_equity(100), costs=FS.COSTS[costs], capital=FS.SLEEVE * n, sleeves=n)
     def bull_flag_buy_stop(t: Time, open: Price, high: Price, low: Price, close: Price, volume: Volume,
-                           prev_close: Price, base_vol: Volume, ctl_stop: Ratio) -> Orders:
+                           prev_close: Price, base_vol: Volume) -> Orders:
         b, f, target, place = _orders(t, open, high, low, close, volume, prev_close, base_vol, variant)
         return Orders(entry=where(place, 1.0, 0.0), entry_type=stop(high), expire=EXPIRE, stop=b["flag_low"],
                       target=target, frozen=True)
@@ -133,7 +135,7 @@ def make_scanner(variant: str = "pattern"):
     """Where a buy-stop is placed, the flag's readiness alone, and the breakout candle the study's pattern sees."""
     @signal
     def bull_flag_buy_stop_scan(t: Time, open: Price, high: Price, low: Price, close: Price, volume: Volume,
-                                prev_close: Price, base_vol: Volume, ctl_stop: Ratio) -> {
+                                prev_close: Price, base_vol: Volume) -> {
             "place": Bool, "ready": Bool, "breakout": Bool}:
         b, f, target, place = _orders(t, open, high, low, close, volume, prev_close, base_vol, variant)
         return {"place": place, "ready": fillna(b["ready"], False), "breakout": fillna(high > lag(high, 1), False)}
@@ -147,7 +149,7 @@ def backtest(long: pd.DataFrame, variant: str, costs: str, engine: str = "auto")
     strat = make_strategy(n, variant, costs)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        res = strat.backtest(long[FS.INPUTS], engine=engine, **{strat.DELIST_INPUT: FS.delist_flags(long)})
+        res = strat.backtest(long[INPUTS], engine=engine, **{strat.DELIST_INPUT: FS.delist_flags(long)})
     backtest.warnings.update(str(w.message)[:200] for w in caught if str(w.message)[:1] == "W")
     return res
 
@@ -243,7 +245,7 @@ def main() -> None:
         say(f"\n=== {tf} bars: {all_days[0]:%Y-%m-%d} to {all_days[-1]:%Y-%m-%d}, {len(all_days)} trading days, "
             f"{long.index.get_level_values('instrument').nunique():,} eligible stock-days ===")
         for variant in FS.VARIANTS:
-            placed = int(make_scanner(variant).backtest(long[FS.INPUTS])["place"].fillna(0).sum())
+            placed = int(make_scanner(variant).backtest(long[INPUTS])["place"].fillna(0).sum())
             setups = int(FS.make_scanner(variant).backtest(long[FS.INPUTS])["setup"].fillna(0).sum())
             row = {"tf": tf, "variant": variant}
             for c in FS.COSTS:

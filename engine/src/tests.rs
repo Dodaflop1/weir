@@ -166,8 +166,8 @@ fn load_errors() {
         match Program::from_ir(&format!("weir-ir {v}\ninputs 0\n")) {
             Err(e @ LoadError::UnsupportedVersion { .. }) => assert_eq!(
                 e.to_string(),
-                format!("unsupported IR version {v}: this engine reads IR 1 to 19 except 17 and 18, which belong to \
-                         designs it doesn't have; upgrade weir-signals")
+                format!("unsupported IR version {v}: this engine reads IR 1 to 19 except 17 and 18, which are \
+                         reserved for designs this engine doesn't have yet")
             ),
             other => panic!("{other:?}"),
         }

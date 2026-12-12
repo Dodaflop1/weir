@@ -430,7 +430,8 @@ class Format(_Saved):
 
     def test_engine_reads_the_saved_version(self):
         out = subprocess.run([weir_run_path(), "--version"], capture_output=True, text=True, check=True).stdout
-        self.assertIn(f"reads IR 1 to {ENTRY_ORDERS_IR_VERSION}", out)  # IR 19: IR 16 plus entry orders (0036)
+        # IR 19 adds entry orders (0036); 17 and 18 are reserved for designs this engine doesn't have yet
+        self.assertIn(f"reads IR 1 to {ENTRY_ORDERS_IR_VERSION} except 17 and 18", out)
 
     def test_weir_run_reports_errors(self):
         @signal

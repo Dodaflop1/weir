@@ -3227,7 +3227,8 @@ class Broker:
         """This close's resting entry request (§3.2): levels on the grid the way price must move to reach them
         (a buy stop up, a buy limit down; the stop first, then the limit), a NaN level places nothing, and a
         stop-limit whose limit is on the wrong side of its stop places nothing and is counted (W0955), unless
-        only the rounding put it there: then the limit is the rounded stop."""
+        only the rounding put it there: then the limit is the rounded stop. An infinite stop level places nothing
+        too."""
         lim = stop = NAN
         if self.stop_type != 0.0:
             stop_raw = args[self.blocks[FLAG_ENTRY_ORDERS][1]]
@@ -3242,7 +3243,9 @@ class Broker:
                 return
             if lim < stop if side > 0.0 else lim > stop:  # only the rounding crossed them
                 lim = stop
-        if (self.stop_type != 0.0 and _isnan(stop)) or (self.entry_type != 0.0 and _isnan(lim)):
+        # a stop level that is NaN or infinite places nothing (an infinite one could never be reached); a limit keeps
+        # 0014's rule (NaN places nothing), so a stop-limit with an infinite cap off a grid is a plain stop
+        if (self.stop_type != 0.0 and not abs(stop) < math.inf) or (self.entry_type != 0.0 and _isnan(lim)):
             return
         self.pend, self.pend_limit, self.pend_trigger = side, lim, stop
         self.pend_stop, self.pend_target, self.age = stop_in, target_in, 0.0
@@ -3288,6 +3291,11 @@ class Broker:
             self.exiting = r.bool()
         for name in self._extra_state():
             setattr(self, name, r.f64())
+        if self.entry_orders:
+            # design 0036: no state a stream can be in otherwise (Rust's `Broker::load` checks the same)
+            r.check(0.0 <= self.age <= self.expire and self.age == math.floor(self.age),
+                    "a broker's resting entry age out of range")
+            r.check(self.stop_type != 0.0 or _isnan(self.pend_trigger), "a stop level on a broker without stops")
 
     _MARGIN_STATE = ("i_l", "i_s", "m_l", "m_s")  # the rates read at the last close
     _FINANCING_STATE = ("fin", "t_prev", "g_skip", "cum_funding", "cum_borrow", "cum_carry")

@@ -1456,6 +1456,7 @@ impl Broker {
             self.age = r.f64()?;
             r.check(self.age >= 0.0 && self.age <= self.expire && self.age.fract() == 0.0,
                     "a broker's resting entry age out of range")?;
+            r.check(self.stop_type != 0.0 || self.pend_trigger.is_nan(), "a stop level on a broker without stops")?;
         }
         Ok(())
     }
@@ -1836,7 +1837,9 @@ impl Broker {
                 lim = stop; // only the rounding crossed them
             }
         }
-        if (self.stop_type != 0.0 && stop.is_nan()) || (self.entry_type != 0.0 && lim.is_nan()) {
+        // a stop level that is NaN or infinite places nothing (an infinite one could never be reached); a limit keeps
+        // 0014's rule (NaN places nothing), so a stop-limit with an infinite cap off a grid is a plain stop
+        if (self.stop_type != 0.0 && !stop.is_finite()) || (self.entry_type != 0.0 && lim.is_nan()) {
             return;
         }
         self.pend = side;
@@ -3100,8 +3103,23 @@ mod tests {
         differs_bits("then placed", o[OES], 9.0).or_else(|| differs_bits("short", o[8], -1.0))
     }
 
+    /// An infinite stop level places nothing (it could never be reached); a stop-limit with an infinite cap off a
+    /// grid is a plain stop.
+    fn infinite_levels() -> Option<String> {
+        let mut b = ebroker(eparams(0.0), None, 1.0, 0.0);
+        let o = ebar(&mut b, [10.0; 4], 1.0, NAN, INF, 0.0);
+        let m = differs_bits("stop(inf)", o[8], 0.0);
+        if m.is_some() {
+            return m;
+        }
+        let mut b = ebroker(eparams(1.0), None, 1.0, 0.0);
+        ebar(&mut b, [10.0; 4], 1.0, INF, 10.5, 0.0);
+        let o = ebar(&mut b, [11.0, 11.5, 10.9, 11.2], 0.0, NAN, NAN, 0.0);
+        differs_bits("an uncapped stop-limit at the gapped open", o[4], 11.0)
+    }
+
     fn entry_orders_hand_mismatch() -> Option<String> {
-        stop_table()
+        infinite_levels().or_else(stop_table)
             .or_else(stop_limit_table)
             .or_else(stop_limit_filled_later)
             .or_else(stop_limit_rounding)
@@ -3202,5 +3220,12 @@ mod tests {
         let mut bad = bytes;
         bad[n - 8..n].copy_from_slice(&5.0f64.to_le_bytes());
         assert!(ebroker(p, None, 1.0, 4.0).load(&mut Reader::body(&bad[..n])).is_err());
+        // nor a stop level on a broker without stops (expire alone)
+        let mut b = ebroker(p, None, 0.0, 4.0);
+        b.pend_trigger = 11.0;
+        let mut w = Writer::new(&mut bytes);
+        b.save(&mut w);
+        let n = w.written();
+        assert!(ebroker(p, None, 0.0, 4.0).load(&mut Reader::body(&bytes[..n])).is_err());
     }
 }

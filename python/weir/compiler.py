@@ -84,7 +84,7 @@ CAPACITY_IR_VERSION = 15
 # by `to_text()` alike, whatever else it has; every other program keeps its
 # version and its text.
 MARGIN_IR_VERSION = 16
-# IR 19 is IR 16 plus brokers with entry orders (design 0036, phase 1): bit 7
+# IR 19 adds brokers with entry orders (design 0036, phase 1): bit 7
 # of the `broker` line's flag word, two params (the stop type, `expire`), two
 # args (the stop level, `cancel`) and three outputs (`entry_stop`,
 # `entry_bars_left`, `stop_limit_refused`). IR 17 and 18 are reserved for

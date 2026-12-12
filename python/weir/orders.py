@@ -111,8 +111,9 @@ def stop(price) -> Stop:
     cancelled (``cancel=``) or a new entry request replaces it. A buy stop
     fills at the open if the bar opens at or above the level, else at the
     level if the high reaches it (a sell stop: the mirror image), plus
-    slippage and spread. Like a limit, it is placed even while in a position
-    and fills only while flat. Needs ``when_in_position="ignore"``."""
+    slippage and spread. A NaN or infinite level places nothing. Like a limit,
+    it is placed even while in a position and fills only while flat. Needs
+    ``when_in_position="ignore"``."""
     return Stop(price)
 
 
@@ -997,10 +998,12 @@ class Strategy(Signal):
         layout = self._prepare_single(data, cols)
         bars = self._shape(self._run(layout, _engine(engine, self.ir)), layout.index, native=False)
         res = Result(bars, self)
-        self._capacity_warnings(res)
+        self._broker_warnings(res)
         return res
 
-    def _capacity_warnings(self, res, stacklevel=4) -> None:
+    def _broker_warnings(self, res, stacklevel=4) -> None:
+        """The broker's runtime warnings, once per backtest: W0955 (design 0036), capacity's (0021), margin's and
+        financing's (0022)."""
         _warn_stop_limits(self, res.bars, stacklevel)
         if self.capacity is not None:
             _warn_fill_bar(self, stacklevel)
@@ -1042,7 +1045,7 @@ class Strategy(Signal):
         import pandas as pd
         bars = pd.DataFrame(self._pad(res).T, columns=self.bar_columns, index=long.index, copy=False)
         out = PanelResult(bars, self, long, g)
-        self._capacity_warnings(out, 5)
+        self._broker_warnings(out, 5)
         return out
 
     def live(self, *, universe=None, engine: str | None = None):
