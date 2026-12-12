@@ -25,7 +25,8 @@ from __future__ import annotations
 import inspect
 import math
 import sys
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field, fields
+from fractions import Fraction
 
 import numpy as np
 
@@ -40,7 +41,8 @@ from .units import Bool, Category, Notional, Price, Ratio, Time, Volume, decimal
 BROKER_OUTPUTS = engine_py.BROKER_OUTPUTS
 BROKER_TYPES = (Volume, Price, Notional, Notional, Price, Price, Ratio, Notional, Ratio, Bool, Price, Price,
                 Volume, Price, Bool, Price, Ratio, Notional, Volume, Volume, Volume, Notional,
-                Price, Notional, Ratio, Ratio, Notional, Notional, Notional, Notional, Ratio, Price, Ratio, Ratio)
+                Price, Notional, Ratio, Ratio, Notional, Notional, Notional, Notional, Ratio, Price, Ratio, Ratio,
+                Price, Price, Price)
 BROKER_TYPE = dict(zip(engine_py.BROKER_OUTPUTS, BROKER_TYPES))
 # 15 outputs, 18 for a broker with a second exit slot (design 0016, D3), 22 with capacity (design 0021, D13)
 MULTI_OUT["broker"] = engine_py.broker_outputs
@@ -56,7 +58,10 @@ MARGIN_EMPTY = {"liq_price": math.nan, "maintenance": math.nan, "margin_capped":
 FINANCING_EMPTY = {"funding": 0.0, "borrow": 0.0, "carry": 0.0, "borrow_refused": 0.0}
 # design 0036's columns on every bar of a broker without stop entries, expiry or cancel
 ENTRY_ORDERS_EMPTY = {"entry_stop": math.nan, "entry_bars_left": math.nan, "stop_limit_refused": 0.0}
-COLUMN_EMPTY = {**EXIT2_EMPTY, **CAPACITY_EMPTY, **MARGIN_EMPTY, **FINANCING_EMPTY, **ENTRY_ORDERS_EMPTY}
+# design 0039's adverse moves per slot on every bar of a broker without percent costs
+ADVERSE_EMPTY = {"entry_adverse": math.nan, "exit_adverse": math.nan, "exit2_adverse": math.nan}
+COLUMN_EMPTY = {**EXIT2_EMPTY, **CAPACITY_EMPTY, **MARGIN_EMPTY, **FINANCING_EMPTY, **ENTRY_ORDERS_EMPTY,
+                **ADVERSE_EMPTY}
 # a strategy with sleeves (design 0004, phase 5) adds the account's totals: output -> broker output summed
 ACCOUNT_OUTPUTS = {"account_equity": "equity", "account_cash": "cash"}
 # cash, qty, avg, entry commission, pending side/limit/exit/stop/target, stop, target, pinned
@@ -277,12 +282,28 @@ def risk(amount) -> Size:
     return Size(3.0, float(amount))
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class Costs:
     """Every fill moves ``slippage + half_spread`` against the trader. Commission
     per fill: ``commission_pct`` percent of notional, plus ``commission_per_unit``
     per unit, plus ``commission_per_order``. With ticked OHLC, use whole
-    ``slippage_ticks`` and ``half_spread_ticks`` or on-grid price amounts."""
+    ``slippage_ticks`` and ``half_spread_ticks`` or on-grid price amounts.
+
+    ``slippage_pct`` and ``half_spread_pct`` (design 0039, D1) add a percent
+    of each fill's price before costs (D2: the open, the stop or limit level,
+    the close of a market-on-close), per unit and per fill, on top of the
+    absolute amounts: 0.1 means 0.1%. Each is at least 0 and below 100
+    (W0245); a positive one below 0.001 looks like a fraction typed as a
+    percent and warns (W0248). With either, a tick grid rounds each fill's
+    whole cost up to whole ticks once (D9), so off-grid ``slippage`` and
+    ``half_spread`` amounts are accepted there. A ``@portfolio`` refuses them
+    for now (W0247).
+
+    The two percents are kept beside the dataclass fields, not among them, so
+    ``dataclasses.asdict`` of a ``Costs`` is what it was before design 0039
+    (the bull-flag shadow run hashes it, §7); equality, hashing and the repr
+    include them when they are set. Rebuild a ``Costs`` with them by calling
+    ``Costs(...)``: ``dataclasses.replace`` resets them to 0."""
     commission_pct: float = 0.0
     commission_per_unit: float = 0.0
     commission_per_order: float = 0.0
@@ -290,6 +311,32 @@ class Costs:
     half_spread: float = 0.0
     slippage_ticks: int = 0
     half_spread_ticks: int = 0
+    slippage_pct: InitVar[float] = 0.0
+    half_spread_pct: InitVar[float] = 0.0
+
+    def __post_init__(self, slippage_pct, half_spread_pct):
+        object.__setattr__(self, "slippage_pct", slippage_pct)
+        object.__setattr__(self, "half_spread_pct", half_spread_pct)
+
+    def _key(self) -> tuple:
+        """Today's fields, then the percents when either is set: a ``Costs`` without them compares and hashes
+        as before design 0039."""
+        base = tuple(getattr(self, f.name) for f in fields(self))
+        extra = (self.slippage_pct, self.half_spread_pct)
+        return base + extra if any(extra) else base
+
+    def __eq__(self, other):
+        if other.__class__ is not self.__class__:
+            return NotImplemented
+        return self._key() == other._key()
+
+    def __hash__(self):
+        return hash(self._key())
+
+    def __repr__(self) -> str:
+        names = [f.name for f in fields(self)] + (list(PERCENT_COST_FIELDS) if any(
+            getattr(self, n) for n in PERCENT_COST_FIELDS) else [])
+        return f"Costs({', '.join(f'{n}={getattr(self, n)!r}' for n in names)})"
 
 
 @dataclass(frozen=True)
@@ -484,14 +531,18 @@ def _diag(msg, loc, label, hints):
     return Diagnostic("W0405", msg, loc, label, hints)
 
 
-def _adverse_cost(costs, tick, loc):
+def _adverse_cost(costs, tick, loc, off_grid=False):
+    """``(adv, A_s, A_h)``: param 5's constant adverse move (``slippage + half_spread``, whole ticks on a grid),
+    and the off-grid slippage and half spread a tick grid rounds with the percent costs (design 0039, D9; 0
+    unless ``off_grid``, which accepts a positive off-grid amount there instead of refusing it: W0405). None
+    after a report."""
     if tick is None:
         if costs.slippage_ticks or costs.half_spread_ticks:
             report(_diag("tick-based costs need ticked strategy prices", loc, "costs",
                          ["annotate OHLC with one `Price(tick=...)`, or give the costs in price units"]))
             return None
-        return costs.slippage + costs.half_spread
-    total = 0
+        return costs.slippage + costs.half_spread, 0.0, 0.0
+    total, off = 0, []
     for name in ("slippage", "half_spread"):
         value, count = getattr(costs, name), getattr(costs, f"{name}_ticks")
         try:
@@ -499,17 +550,60 @@ def _adverse_cost(costs, tick, loc):
             amount = decimal_fraction(value) / tick
         except (ValueError, ZeroDivisionError):
             count, amount = None, None
+        loose = off_grid and count == 0 and amount is not None and amount.denominator != 1 and value > 0
+        off.append(float(value) if loose else 0.0)
+        if loose:
+            continue
         if (count is None or count.denominator != 1 or amount.denominator != 1 or (count and amount)):
             report(_diag(f"`{name}` and `{name}_ticks` must specify one whole-tick cost", loc,
                          f"tick is {tick_text(tick)}",
-                         [f"use `{name}_ticks=<integer>` or an on-grid `{name}` amount"]))
+                         [f"use `{name}_ticks=<integer>` or an on-grid `{name}` amount",
+                          "with `slippage_pct=` or `half_spread_pct=`, a positive off-grid amount is accepted: "
+                          "each fill's cost is rounded up to whole ticks once (design 0039, D9)"]))
             return None
         total += int(count + amount)
     if abs(total) > MAX_TICKS:
         report(_diag("combined slippage and half-spread exceed ±2^53 ticks", loc, "costs",
                      ["use costs within the representable tick range"]))
         return None
-    return float(total)
+    return float(total), off[0], off[1]
+
+
+PERCENT_COST_FIELDS = ("slippage_pct", "half_spread_pct")
+SMALL_PERCENT = 0.001  # design 0039, D1: a positive percent below a tenth of a basis point looks like a fraction
+
+
+def _percent_costs(costs, loc, decorator="@strategy") -> tuple | None:
+    """Design 0039, phase 1: ``(fs, fh)``, the constant ``slippage_pct`` and ``half_spread_pct`` as fractions,
+    or ``()`` when both are 0 (the broker is today's); None after a report. W0245 refuses a value that isn't a
+    finite number at least 0 and below 100, W0247 any on a ``@portfolio`` (``decorator``), and W0248 warns of a
+    positive one below 0.001."""
+    values = []
+    for name in PERCENT_COST_FIELDS:
+        v = getattr(costs, name)
+        if isinstance(v, bool) or not isinstance(v, (int, float, np.integer, np.floating)) or not 0.0 <= v < 100.0:
+            report(Diagnostic("W0245", f"`Costs({name}={v!r})` is out of range", loc, "costs",
+                              ["a percent of each fill's price before costs: a finite number at least 0 and below "
+                               "100 (0.1 means 0.1%; design 0039, D1)"]))
+            return None
+        values.append(float(v))
+    if not any(values):
+        return ()
+    if decorator == "@portfolio":
+        report(Diagnostic("W0247", "`slippage_pct=` and `half_spread_pct=` aren't supported on a `@portfolio` yet",
+                          loc, "costs", ["the portfolio broker gets percent costs in a later phase (design 0039, "
+                                         "D11); give its slippage and half spread as amounts for now"]))
+        return None
+    for name, v in zip(PERCENT_COST_FIELDS, values):
+        if 0.0 < v < SMALL_PERCENT:
+            import warnings
+
+            from .diagnostics import WeirWarning
+            warnings.warn(f"W0248: `Costs({name}={v!r})` is {v!r} percent, {v / 100.0!r} of the price: it looks "
+                          f"like a fraction typed as a percent. {name} is in percent (0.1 means 0.1%, 1 basis "
+                          "point is 0.01; design 0039, D1)", WeirWarning,
+                          stacklevel=engine_py._user_stacklevel())
+    return values[0] / 100.0, values[1] / 100.0
 
 
 class Strategy(Signal):
@@ -672,9 +766,14 @@ class Strategy(Signal):
                 report(_diag(f"input `{n}` is `{a.ty.name}` but `open` is `{price.name}`", self._input_loc(n),
                              "different price types", ["give open, high, low and close the same price annotation"]))
                 return None
-        adv = _adverse_cost(self.costs, price.tick, self._input_loc("open"))
-        if adv is None:
+        loc = self._input_loc("open")
+        percent = _percent_costs(self.costs, loc)
+        if percent is None:
             return None
+        costs = _adverse_cost(self.costs, price.tick, loc, off_grid=bool(percent))
+        if costs is None:
+            return None
+        adv, a_s, a_h = costs
         out = self.fn(*args)
         if not isinstance(out, Orders):
             report(_diag(f"strategy `{self.name}` must return `Orders(...)`, not `{type(out).__name__}`", None,
@@ -682,7 +781,7 @@ class Strategy(Signal):
             return None
         if given is not None:
             out = out.replace(entry=given)
-        return self._broker(ohlc, out, price, adv, delist, volume, t)
+        return self._broker(ohlc, out, price, adv, percent and (*percent, a_s, a_h), delist, volume, t)
 
     def _series(self, v, what, ty, default):
         """An order field as a series of the expected unit (numbers become constants)."""
@@ -724,7 +823,7 @@ class Strategy(Signal):
             return 1.0, None
         return 1.0, self._series(v, what, Price, math.nan)
 
-    def _broker(self, ohlc, o: Orders, price, adv, delist=None, volume=None, t=None):
+    def _broker(self, ohlc, o: Orders, price, adv, percent=(), delist=None, volume=None, t=None):
         policy = {"ignore": 0.0, "reverse": 1.0}.get(o.when_in_position)
         if policy is None:
             report(_diag(f"unknown when_in_position={o.when_in_position!r}", None, "policy",
@@ -831,19 +930,23 @@ class Strategy(Signal):
         flags = ((engine_py.FLAG_CAPACITY if self.capacity is not None else 0)
                  | (engine_py.FLAG_MARGIN if self.margin is not None else 0)
                  | (engine_py.FLAG_FINANCING if self._financing_params is not None else 0)
-                 | (engine_py.FLAG_ENTRY_ORDERS if stop_type != 0.0 or expire != 0.0 or cancel is not None else 0))
+                 | (engine_py.FLAG_ENTRY_ORDERS if stop_type != 0.0 or expire != 0.0 or cancel is not None else 0)
+                 | (engine_py.FLAG_PERCENT_COSTS if percent else 0))
         if flags:
             # design 0021 (D13) and 0022 (§5.1): the tick pair always (0 0 off a grid), the flag word, then each
             # set bit's params in bit order: capacity (max participation, k, the open reference), margin
             # (initial, maintenance, the short side's, the liquidation fee, the deficit rule), financing (borrow,
-            # carry, funding, the settlement grid, the bar), entry orders (design 0036: the stop type, expire)
+            # carry, funding, the settlement grid, the bar), entry orders (design 0036: the stop type, expire),
+            # percent costs (design 0039: the slippage and half-spread fractions, then the off-grid constant
+            # slippage and half spread a tick grid rounds with them)
             if price.tick is None:
                 params += (0, 0)
             params += (flags,)
             for bit, block in ((engine_py.FLAG_CAPACITY, self._capacity_params),
                                (engine_py.FLAG_MARGIN, self._margin_params),
                                (engine_py.FLAG_FINANCING, self._financing_params),
-                               (engine_py.FLAG_ENTRY_ORDERS, entry_block)):
+                               (engine_py.FLAG_ENTRY_ORDERS, entry_block),
+                               (engine_py.FLAG_PERCENT_COSTS, percent)):
                 if flags & bit:
                     params += tuple(block)
         order_args = ()
@@ -1168,6 +1271,7 @@ def trades_from_bars(bars, capacity=False) -> tuple:
 _TRADE_COLUMNS = ("entry_price", "exit_price", "entry_qty", "exit_reason", "trade_pnl",
                   "exit2_price", "exit2_reason", "exit2_pnl")
 _EXIT_QTY_COLUMNS = ("exit_qty", "exit2_qty")
+ADVERSE_OUTPUTS = engine_py.ADVERSE_OUTPUT_NAMES
 _EMPTY_EXIT2 = {"exit2_reason": 0.0}
 
 
@@ -1220,7 +1324,7 @@ def walk_trades(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2, ex
             cur["first"] = why  # the trade's exit reason: its first exit's, filled or not (`rest` never names one)
         if math.isnan(px):  # due, but nothing filled
             continue
-        cur["fills"].append((t, px, why, p, q))
+        cur["fills"].append((t, px, why, p, q, slot))
         if not math.isnan(q):
             cur["left"] = cur["left"] + q
         if math.isnan(q) or cur["left"] == 0.0:
@@ -1235,7 +1339,7 @@ def _summary(trade, qty):
         price = fills[0][1]
     else:
         num = den = 0.0
-        for _, px, _, _, q in fills:
+        for _, px, _, _, q, _ in fills:
             num, den = num + abs(q) * px, den + abs(q)
         price = num / den
     pnl = 0.0
@@ -1391,6 +1495,122 @@ def delist_flags(g) -> np.ndarray:
     if len(g.t):
         flags[(g.t == last[g.lane]) & (last[g.lane] < T - 1)] = 1.0
     return flags
+
+
+# --- design 0039: what each trade paid in costs (``res.costs()``) -------------------
+COST_PARTS = ("commission", "slippage", "spread", "impact", "rounding")
+
+
+def _cost_model(strategy) -> dict:
+    """The numbers ``cost_table`` reads, from the strategy's broker node and its ``Costs``: the point value, the
+    commission, the tick (a Fraction, or None), the constant slippage and half spread per unit as prices (on a
+    grid: the whole ticks plus design 0039's off-grid amounts), and the percent fractions."""
+    node = next(n for n in strategy.ir.nodes if n.op == "broker")
+    p = node.params
+    tick = p[15:17] if len(p) > 16 else ()
+    tick = Fraction(int(tick[0]), int(tick[1])) if len(tick) == 2 and tick[1] else None
+    fs = fh = 0.0
+    if engine_py.broker_percent_costs(p):
+        at = engine_py.broker_blocks(p)[engine_py.FLAG_PERCENT_COSTS][0]
+        fs, fh = float(p[at]), float(p[at + 1])
+    c = strategy.costs
+    amounts = []
+    for name in ("slippage", "half_spread"):
+        amount = Fraction(getattr(c, name))
+        if tick is not None:
+            amount = Fraction(getattr(c, f"{name}_ticks")) * tick + Fraction(decimal_fraction(getattr(c, name)))
+        amounts.append(amount)
+    return {"pv": float(p[3]), "rate": float(p[6]), "unit": float(p[7]), "order": float(p[8]), "tick": tick,
+            "adv": Fraction(float(p[5])) * (tick if tick is not None else 1), "slippage": amounts[0],
+            "spread": amounts[1], "fs": fs, "fh": fh, "adverse": engine_py.broker_percent_costs(p),
+            "capacity": strategy.capacity is not None}
+
+
+def _fill_cost(m, px, q, side, a, impact) -> dict:
+    """One fill's costs, exact (Fractions): ``px`` its price after costs, ``q`` its units, ``side`` +1 for a buy,
+    ``a`` its adverse move per unit as charged (the slot's column; None without percent costs, when it is
+    ``adv`` plus the impact), ``impact`` its share of the bar's impact money. ``rounding`` is the exact
+    remainder: the adverse money less slippage, spread and impact."""
+    w = Fraction(abs(q)) * Fraction(m["pv"])
+    price = float(px)
+    comm = ((abs(q) * m["pv"]) * price) * m["rate"] + abs(q) * m["unit"] + m["order"]  # the broker's own float
+    paid = w * m["adv"] + impact if a is None else w * Fraction(a)
+    r = 0.0
+    if m["fs"] or m["fh"]:
+        if m["tick"] is not None:  # the raw price in whole ticks, as the broker read it: price(raw)
+            raw = round(Fraction(price) / m["tick"]) - side * round(Fraction(a) / m["tick"])
+            r = abs(float(raw * m["tick"].numerator) / m["tick"].denominator)
+        else:
+            r = abs(price - side * a)
+    slip = w * (m["slippage"] + Fraction(r) * Fraction(m["fs"]))
+    spread = w * (m["spread"] + Fraction(r) * Fraction(m["fh"]))
+    return {"commission": Fraction(comm), "slippage": slip, "spread": spread, "impact": impact,
+            "rounding": paid - slip - spread - impact}
+
+
+def cost_table(b, strategy, exact=False):
+    """``res.costs()`` (design 0039, §4) from one instrument's bars (``b``: column -> array, in time order): a
+    row per trade, the closed ones in exit order, then the one still open (``open``), with the money each paid
+    in ``commission``, ``slippage``, ``spread``, ``impact`` and ``rounding``, and their ``total``. Each fill's
+    parts are recomputed from the strategy's ``Costs`` and the fill's price before costs (its price less its
+    adverse move), and ``rounding`` is the exact remainder of the money its adverse move cost, so the parts sum
+    exactly to the costs paid (``exact=True`` gives them as Fractions). A bar's impact (design 0021) goes to its
+    fills in proportion to ``|q| * |price| * sqrt(u)``, the share of fills with one reference volume; without
+    percent costs a tick grid's impact is reported as charged, rounded."""
+    import pandas as pd
+
+    m = _cost_model(strategy)
+    f = {c: np.asarray(b[c], dtype=float) for c in _TRADE_COLUMNS + _EXIT_QTY_COLUMNS + ("impact",)
+         + ADVERSE_OUTPUTS if c in b}
+    n = len(f["entry_price"])
+    for c in _EXIT_QTY_COLUMNS + ADVERSE_OUTPUTS:
+        f.setdefault(c, np.full(n, math.nan))
+    f.setdefault("impact", np.zeros(n))
+    closed, cur = walk_trades(*(f[c] for c in _TRADE_COLUMNS + _EXIT_QTY_COLUMNS))
+    trades = closed + ([cur] if cur is not None else [])
+    # every fill: (trade, bar, slot, price, units, side), slot 0 / 2 the exit slots, 1 the entry
+    fills = []
+    for k, tr in enumerate(trades):
+        e = tr["entry_bar"]
+        side = 1.0 if f["entry_qty"][e] > 0.0 else -1.0
+        fills.append((k, e, 1, f["entry_price"][e], f["entry_qty"][e], side))
+        left = f["entry_qty"][e]
+        for t, px, _, _, q, slot in tr["fills"]:
+            fills.append((k, t, 2 if slot == 2 else 0, px, left if math.isnan(q) else q, -side))
+    adverse = {0: f["exit_adverse"], 1: f["entry_adverse"], 2: f["exit2_adverse"]}
+    impacts = [Fraction(0)] * len(fills)
+    if m["capacity"]:
+        by_bar: dict = {}
+        for i, (_, t, slot, px, q, _) in enumerate(fills):
+            by_bar.setdefault(t, []).append(i)
+        for t, idx in by_bar.items():
+            money = f["impact"][t]
+            if money == 0.0:
+                continue
+            # the bar's fills in time order (``fill_events``): a market-on-close or a liquidation in the first
+            # exit slot comes after the entry
+            late = engine_py.after_entry(f["exit_reason"][t])
+            order = sorted(idx, key=lambda i: (1.5 if late else 0.0) if fills[i][2] == 0 else fills[i][2])
+            u, weights = 0.0, {}
+            for i in order:
+                u = u + abs(fills[i][4])
+                weights[i] = Fraction(abs(fills[i][4]) * abs(fills[i][3]) * math.sqrt(u))
+            total = sum(weights.values())
+            for i in idx:
+                impacts[i] = Fraction(money) * weights[i] / total if total else Fraction(money) / len(idx)
+    rows = [{p: Fraction(0) for p in COST_PARTS} for _ in trades]
+    for i, (k, t, slot, px, q, side) in enumerate(fills):
+        a = adverse[slot][t] if m["adverse"] else None
+        for p, v in _fill_cost(m, px, q, side, a, impacts[i]).items():
+            rows[k][p] += v
+    out = pd.DataFrame({
+        "entry_bar": np.array([tr["entry_bar"] for tr in trades], dtype=np.int64),
+        "exit_bar": np.array([tr["fills"][-1][0] if tr is not cur else -1 for tr in trades], dtype=np.int64),
+        "open": np.array([tr is cur for tr in trades], dtype=bool)})
+    for p in COST_PARTS + ("total",):
+        vals = [sum(r.values()) if p == "total" else r[p] for r in rows]
+        out[p] = pd.Series(vals, dtype=object) if exact else np.array([float(v) for v in vals], dtype=float)
+    return out
 
 
 # --- design 0021: the capacity summary (D14) -------------------------------------
@@ -1642,6 +1862,13 @@ class Result(Tables):
             self._capacity = capacity_summary([self.bars], self.trades, self.strategy)
         return self._capacity
 
+    def costs(self, exact: bool = False):
+        """What each trade paid in costs (design 0039, §4): a row per trade, the closed ones in exit order and
+        then the one still open (``open``), with ``commission``, ``slippage``, ``spread``, ``impact`` (design
+        0021), ``rounding`` (a tick grid's round-up of each fill's cost) and their ``total``, in money.
+        ``exact=True`` gives them as Fractions, which sum exactly (``cost_table``)."""
+        return cost_table(self.bars, self.strategy, exact)
+
     @property
     def margin(self) -> dict | None:
         """Design 0022's counts and financing totals for a strategy with margin or financing
@@ -1761,6 +1988,14 @@ class PanelResult(Tables):
 
     def __getitem__(self, name) -> Result:
         return self.instrument(name)
+
+    def costs(self, exact: bool = False):
+        """``Result.costs()`` for every instrument, with an ``instrument`` column, in lane order."""
+        import pandas as pd
+
+        frames = [self.instrument(n).costs(exact).assign(instrument=n) for n in self.instruments]
+        out = pd.concat(frames, ignore_index=True)
+        return out[["instrument"] + [c for c in out.columns if c != "instrument"]]
 
     @property
     def capacity(self) -> dict | None:
@@ -1893,14 +2128,16 @@ def on_close(v: dict) -> list:
     return [{"type": "market_on_close", "reason": "close"}] if v["on_close"] == 1.0 else []
 
 
-def fills(v: dict, capacity=False) -> list:
+def fills(v: dict, capacity=False, adverse=False) -> list:
     """The fills on this bar, as the backtest makes them, in time order (design
     0016, §3.3): up to three, a reversal, the entry and a market-on-close.
 
     With ``capacity`` (design 0021, D12) each fill has ``qty`` (signed) and
     ``requested`` (an entry's requested size; an exit's, the position it
     was to close). The bar's impact, in money, is ``values["impact"]``; each
-    fill's is in its price."""
+    fill's is in its price. With ``adverse`` (a broker with percent costs,
+    design 0039, D13) each fill has ``adverse``, its adverse move per unit as
+    charged (impact included), in price units."""
     exit_ = []
     if not math.isnan(v["exit_price"]):
         exit_ = [{"kind": EXIT_REASONS.get(v["exit_reason"], "?"), "price": v["exit_price"], "pnl": v["trade_pnl"]}]
@@ -1910,6 +2147,10 @@ def fills(v: dict, capacity=False) -> list:
     exit2 = []
     if not math.isnan(v.get("exit2_price", math.nan)):
         exit2 = [{"kind": EXIT_REASONS.get(v["exit2_reason"], "?"), "price": v["exit2_price"], "pnl": v["exit2_pnl"]}]
+    if adverse:
+        for f, col in ((exit_, "exit_adverse"), (entry, "entry_adverse"), (exit2, "exit2_adverse")):
+            if f:
+                f[0]["adverse"] = v[col]
     if capacity:
         if exit_:
             exit_[0]["qty"] = v["exit_qty"]
@@ -1969,10 +2210,11 @@ def margin_view(v: dict) -> dict:
 def _step(strategy, v: dict) -> "Step":
     """A ``Step`` from one bar's padded columns."""
     m = margin_view(v) if strategy.margin is not None else None
+    adverse = strategy.ir.percent_costs
     if strategy.capacity is None:
-        return Step(v, intents(v), fills(v), on_close(v), margin=m)
+        return Step(v, intents(v), fills(v, adverse=adverse), on_close(v), margin=m)
     cap = strategy._capacity_params[0]
-    return Step(v, intents(v, cap), fills(v, capacity=True), on_close(v), unfilled(v), margin=m)
+    return Step(v, intents(v, cap), fills(v, capacity=True, adverse=adverse), on_close(v), unfilled(v), margin=m)
 
 
 class LiveStrategy(LiveSignal):

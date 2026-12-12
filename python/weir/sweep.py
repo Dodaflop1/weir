@@ -1114,7 +1114,10 @@ def _cost_spec(prog) -> dict:
     """The numbers a switch's cost reads, from the compiled program's own
     broker (or portfolio) node: the point value, the adverse move per unit
     (slippage + half spread, as a price), and the commission's rate, per unit
-    and per order (0014). Exactly what the engine charges a fill with."""
+    and per order (0014); with percent costs (design 0039, D11) the percent
+    fractions' sum, and on a tick grid the off-grid constant costs and the
+    tick pair they round on. Exactly what the engine charges a fill with."""
+    fsum, off, pq = 0.0, 0.0, ()
     if isinstance(prog, Portfolio):
         node = next(n for n in prog.ir.nodes if n.op == "portfolio")
         p = node.params
@@ -1125,9 +1128,14 @@ def _cost_spec(prog) -> dict:
         pv, adv, rate, unit, order, tick = p[3], p[5], p[6], p[7], p[8], p[15:17]
         if len(tick) == 2 and not tick[1]:  # a capacity broker writes 0 0 off a tick grid (design 0021)
             tick = ()
+        if engine_py.broker_percent_costs(p):
+            at = engine_py.broker_blocks(p)[engine_py.FLAG_PERCENT_COSTS][0]
+            fs, fh, a_s, a_h = (float(x) for x in p[at:at + 4])
+            fsum, off, pq = fs + fh, a_s + a_h, tuple(int(x) for x in tick)
     scale = (tick[0] / tick[1]) if tick else None
     return {"pv": float(pv), "adv": float(adv) * scale if scale else float(adv), "rate": float(rate),
-            "unit": float(unit), "order": float(order), "tick": scale,
+            "unit": float(unit), "order": float(order), "tick": scale, "fsum": fsum, "off": off, "pq": pq,
+            "adv_ticks": float(adv),
             # a sign change: the strategy broker fills a reversal as a close and an open; the portfolio broker
             # fills each instrument once per row (engine_py's _fill_orders), whatever the sign
             "reversal_orders": 1 if isinstance(prog, Portfolio) else 2}
@@ -1208,6 +1216,17 @@ class _Holdings:
         return equity, u, px
 
 
+def _switch_adverse(spec, px):
+    """The adverse move per unit of a switch at the boundary closes ``px`` (prices, per instrument) under percent
+    costs (design 0039, D11): a market fill whose price before costs is the close, so the broker's §3.2 rule:
+    ``adv + |px| * fsum`` off a grid, and on one ``adv``'s whole ticks plus the float part rounded up once (D9),
+    as a price."""
+    if spec["tick"] is None:
+        return spec["adv"] + np.abs(px) * spec["fsum"]
+    n = [engine_py.cost_ticks(spec["off"] + abs(x) * spec["fsum"], spec["pq"]) if x == x else math.nan for x in px]
+    return (spec["adv_ticks"] + np.asarray(n, dtype=float)) * spec["tick"]
+
+
 class _SwitchCost:
     """§4.5's switching cost, as ``walk_forward``'s ``switch_cost(k, old, new,
     boundary)``: the strategy's own costs on the units traded at the boundary
@@ -1276,11 +1295,12 @@ class _SwitchCost:
         if np.isnan(px[trade]).any():
             raise ValueError(f"window {k}: a switch trades an instrument with no close before {boundary}")
         sgn = np.sign(d)
-        fill = px + sgn * spec["adv"]
+        adv = _switch_adverse(spec, px) if spec["fsum"] else spec["adv"]
+        fill = px + sgn * adv
         orders = np.where(trade, np.where((x_old != 0.0) & (x_new != 0.0) & (np.sign(x_old) != np.sign(x_new)),
                                           spec["reversal_orders"], 1), 0)
         money = np.where(trade, q * spec["pv"] * fill * spec["rate"] + q * spec["unit"] + orders * spec["order"]
-                         + q * spec["pv"] * spec["adv"], 0.0)
+                         + q * spec["pv"] * adv, 0.0)
         cost = float(money.sum()) / acct
         self.log[k] = {"traded": float(np.where(trade, q * spec["pv"] * px, 0.0).sum()) / acct,
                        "orders": int(orders.sum())}

@@ -94,6 +94,16 @@ MARGIN_IR_VERSION = 16
 # with declaration lines, by `save()` and by `to_text()` alike, whatever else
 # it has; every other program keeps its version and its text.
 ENTRY_ORDERS_IR_VERSION = 19
+# IR 21 adds brokers with percent costs (design 0039, phase 1): bit 8 of the
+# `broker` line's flag word, four params (the slippage and half-spread
+# fractions, the off-grid constant slippage and half spread on a tick grid), no
+# arg, and one output per slot (`entry_adverse`, `exit_adverse`, and
+# `exit2_adverse` on a broker with two exit slots). IR 20 is reserved for
+# another design. A program with such a broker is written as IR 21, with
+# declaration lines, by `save()` and by `to_text()` alike, whatever else it
+# has; every other program keeps its version and its text. (The one place this
+# number is kept in Python.)
+PERCENT_COSTS_IR_VERSION = 21
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 # Design 0023, phase 1: event inputs run on the Python engine only, in backtests.
 EVENTS_NOT_YET = ("a signal with an event input (design 0023) runs on the Python engine only (backtests and live) "
@@ -287,13 +297,16 @@ class IR:
         timeframe (design 0018) IR 12 (IR 13 if it reads ``fresh``). A program
         with an operator of design 0019 (``rolling_median``, ``rolling_corr``,
         ...) is IR 14, one with a capacity broker (design 0021) IR 15, one
-        with margin or financing (design 0022) IR 16, and one with stop
-        entries, expiry or cancel (design 0036) IR 19, each with declaration
-        lines, whatever else it has. A program with an event input (design
-        0023) has no text until phase 3 (a ``ValueError``)."""
+        with margin or financing (design 0022) IR 16, one with stop entries,
+        expiry or cancel (design 0036) IR 19, and one with percent costs
+        (design 0039) IR 21, each with declaration lines, whatever else it
+        has. A program with an event input (design 0023) has no text until
+        phase 3 (a ``ValueError``)."""
         if self.events:
             raise ValueError(EVENTS_NOT_YET)
-        if self.entry_orders:
+        if self.percent_costs:
+            lines = [f"weir-ir {PERCENT_COSTS_IR_VERSION}", *self.declarations()]
+        elif self.entry_orders:
             lines = [f"weir-ir {ENTRY_ORDERS_IR_VERSION}", *self.declarations()]
         elif self.margin:
             lines = [f"weir-ir {MARGIN_IR_VERSION}", *self.declarations()]
@@ -463,6 +476,11 @@ class IR:
     def entry_orders(self) -> bool:
         """Whether the program has a broker with stop entries, expiry or cancel (design 0036; IR 19)."""
         return any(n.op == "broker" and engine_py.broker_entry_orders(n.params) for n in self.walk())
+
+    @cached_property
+    def percent_costs(self) -> bool:
+        """Whether the program has a broker with percent slippage or half spread (design 0039; IR 21)."""
+        return any(n.op == "broker" and engine_py.broker_percent_costs(n.params) for n in self.walk())
 
     @cached_property
     def two_exits(self) -> bool:
@@ -1406,11 +1424,12 @@ class Signal:
         ``fresh``), and a program with an operator of design 0019
         (``rolling_median``, ``rolling_corr``, ...) IR 14, a strategy with
         ``capacity=`` (design 0021) IR 15, one with margin or financing
-        (design 0022) IR 16 and one with stop entries, expiry or cancel
-        (design 0036) IR 19, whatever else they have; every other program is
-        IR 7."""
+        (design 0022) IR 16, one with stop entries, expiry or cancel
+        (design 0036) IR 19 and one with percent costs (design 0039) IR 21,
+        whatever else they have; every other program is IR 7."""
         self._check_saveable()
-        version = (ENTRY_ORDERS_IR_VERSION if self.ir.entry_orders
+        version = (PERCENT_COSTS_IR_VERSION if self.ir.percent_costs
+                   else ENTRY_ORDERS_IR_VERSION if self.ir.entry_orders
                    else MARGIN_IR_VERSION if self.ir.margin
                    else CAPACITY_IR_VERSION if self.ir.capacity
                    else ROLLING_IR_VERSION if self.ir.rolling_0019
