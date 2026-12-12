@@ -558,3 +558,26 @@ which cost fewer divisions per tick than Weir's shifted Welford updates and peri
 error against exact arithmetic is about 100× Weir's here (pandas', from the same kind of sums, about 10⁵×). Design
 0019's target (no slower than the faster of the two at n ≤ 2,000) is missed on those two rows; Weir keeps the
 accurate algorithm. `rolling_meandev` and `rolling_weighted` are O(n) per tick by design (§3.3, §3.4).
+
+## Data checks (design 0028, phase 1)
+
+`python bench/data_checks.py`: `make_panel(50_000, 200, 0.15)` (1,495,748 rows), 15-minute OHLC with listings and delistings, plus a `volume` column with 1% zeros; rust engine, best of 5. A signal backtest and loading run no check (D1); a strategy or portfolio backtest runs the bar checks once on its layout and W0934 on its fills. The budget is 1% of a strategy backtest (D10). The time inside the checks is measured within the backtest's own run, because the run-to-run noise of a 1-second backtest is larger than 1%.
+
+| step | time | note |
+|---|---:|---|
+| load: panel.grid(panel.from_long(df, {})) | 19.3 ms |  |
+| signal backtest (no check) | 87.8 ms |  |
+| bar checks W0931-W0933 (and reading `volume`) | 5.6 ms |  |
+| bar checks, 10% of the bars missing their low | 14.9 ms | 149,232 false candidates |
+| W0934 on the strategy's bars, 1% of the bars dry | 7.8 ms | 6,617 fills |
+| W0934 on the strategy's bars, none dry | 0.9 ms |  |
+| strategy backtest | 1,024.3 ms |  |
+| strategy backtest: inside the checks | 12.7 ms | 1.24% of the backtest |
+| portfolio backtest | 995.3 ms |  |
+| portfolio backtest: inside the checks | 9.2 ms | 0.92% of the backtest |
+| weir.check_data(df) | 69.2 ms | 1,495,748 rows |
+| one instrument: the bar checks alone (a fresh index) | 9.6 ms | 2,000,000 rows |
+| one instrument, 1% of the bars dry: strategy backtest | 483.8 ms |  |
+| one instrument, 1% of the bars dry: inside the checks | 20.8 ms | 4.31% of the backtest |
+| one instrument, none dry: strategy backtest | 471.0 ms |  |
+| one instrument, none dry: inside the checks | 11.1 ms | 2.36% of the backtest |

@@ -235,7 +235,7 @@ class SweepWithAndWithoutSelection(unittest.TestCase):
                 exit2 = [c for c in S._EXIT2_COLUMNS if c in sw.program(0).output_names]
                 expected = list(S._PORTFOLIO_COLUMNS) if name == "portfolios" else \
                     list(S._PANEL_STRATEGY_COLUMNS) + exit2
-                self.assertEqual(len(exit2), 2 if name == "two exits" else len(exit2))
+                self.assertEqual(len(exit2), 3 if name == "two exits" else len(exit2))
                 self.assertEqual(names, expected, name)
                 self.assertTrue(seen and all(s is not None for s in seen), name)
         # one instrument and signals store every output
@@ -250,12 +250,12 @@ class SweepWithAndWithoutSelection(unittest.TestCase):
 
     def test_the_selection_is_smaller(self):
         layout, seen = None, set()
-        for seed in range(8):  # reversing (two exits: 7 of 20 outputs) and not (5 of 17)
+        for seed in range(8):  # reversing (two exits: 8 of 20 outputs) and not (5 of 17)
             prog = F.orders_factory(seed=seed, sleeves=5)
             layout = layout or sp.quiet(prog._prepare, F.a_panel(8, n=5, T=200))
             out = prog._run(layout, _engine(None, prog.ir), outputs=S._outputs(prog, layout))
             k = len(prog.ir.outputs)
-            self.assertIn((out.shape[0], k), [(5, 17), (7, 20)])
+            self.assertIn((out.shape[0], k), [(5, 17), (8, 20)])
             self.assertEqual(out.shape[1], len(layout.long.index))
             seen.add(k)
         self.assertEqual(seen, {17, 20})

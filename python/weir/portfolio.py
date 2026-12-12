@@ -36,7 +36,7 @@ import warnings
 
 import numpy as np
 
-from . import engine_py, frames, orders, panel
+from . import checks, engine_py, frames, orders, panel
 from .compiler import _STATE, MULTI_OUT, PORTFOLIO_OP, Signal, _ast_loc, _engine
 from .diagnostics import Diagnostic, WeirError, WeirWarning
 from .expr import Expr, report
@@ -118,6 +118,7 @@ class Portfolio(Signal):
     """A compiled portfolio. ``.backtest(panel)`` returns a ``PortfolioResult``."""
 
     _decorator = "@portfolio"  # how W0220 names the opt-in
+    _fills_bars = True  # design 0028: W0930-W0933 on the open and close it fills on (and high, low if read)
     DELIST_INPUT = "_delist"
     TIME_INPUT = "_t"
 
@@ -308,36 +309,38 @@ class Portfolio(Signal):
                           WeirWarning, stacklevel=2)
         kind = panel.kind(data, self._bar_cols(cols))
         if kind is not None:
-            res, long, g = self._run_panel(kind, data, cols, engine)
+            res, layout = self._run_panel(kind, data, cols, engine)
             import pandas as pd
+            long, g = layout.long, layout.g
             bars = pd.DataFrame(res.T, columns=list(self.output_names), index=long.index, copy=False)
             out = PortfolioResult(bars, self, g.t, g.lane, list(g.lanes), long.level0)
         else:
-            out = self._backtest_one(data, cols, engine)
+            out, layout = self._backtest_one(data, cols, engine)
         out._warn()
+        checks.warn(checks.portfolio_fills(out.bars, layout.cache.get("checks")))  # W0934 (design 0028, D6)
         return out
 
-    def _columns(self, data, cols):
-        """One instrument never delists, unless the data says so (as ``_backtest_one``)."""
+    def _read(self, data, cols):
+        """One instrument never delists, unless the data says so."""
         if self.DELIST_INPUT not in cols and not _has(data, self.DELIST_INPUT):
             cols = {**cols, self.DELIST_INPUT: np.zeros(_length(data, cols))}
-        return super()._columns(data, cols)
+        return super()._read(data, cols)
 
-    def _backtest_one(self, data, cols, engine) -> "PortfolioResult":
+    def _backtest_one(self, data, cols, engine) -> tuple:
+        """One instrument: ``(PortfolioResult, layout)``."""
         import pandas as pd
-        cols, tables = self._split_events(cols, single=True)  # design 0023: event tables aren't columns
-        if self.DELIST_INPUT not in cols and not _has(data, self.DELIST_INPUT):
-            cols = {**cols, self.DELIST_INPUT: np.zeros(_length(data, cols))}  # one instrument: it never delists
-        arrays, index = self._columns(data, cols)
-        ev = {} if tables is None else {"events": [("global", tb) for tb in tables]}
-        out = self._program(_engine(engine, self.ir)).batch(arrays, **ev)
+        eng = _engine(engine, self.ir)
+        layout = self._prepare_single(data, cols)
+        out = self._run(layout, eng)
+        self._data_warnings(layout)
         T = out.shape[1]
+        index = layout.index
         times = index if index is not None and not isinstance(index, frames.Native) else pd.RangeIndex(T)
         bars = pd.DataFrame(out.T, columns=list(self.output_names),
                             index=pd.MultiIndex.from_arrays([times, [self.name] * T]), copy=False)
-        return PortfolioResult(bars, self, np.arange(T), np.zeros(T, dtype=np.int64), [self.name], times)
+        return PortfolioResult(bars, self, np.arange(T), np.zeros(T, dtype=np.int64), [self.name], times), layout
 
-    def live(self, *, universe=None, engine: str | None = None):
+    def live(self, *, universe=None, engine: str | None = None, clock=None):
         """Run live on many instruments (design 0015, D13): ``update(t,
         {instrument: bar})`` takes one cross-section of finished bars and
         returns a ``PortfolioStep`` with the intents to send for the next
@@ -348,8 +351,12 @@ class Portfolio(Signal):
         Refused with a ``ValueError``: ``fills="close"`` (it fills at the
         close its weights read, which no live process can) and
         ``absent="last_close"`` (it trades an instrument with no bar at its
-        stale close). Both are backtest-only parity switches."""
-        self._refuse_live()
+        stale close). Both are backtest-only parity switches.
+
+        ``clock`` (design 0023, D3): for a signal with an event input, a
+        function returning the time now (seconds since the epoch, as
+        ``time.time``, the default, or a datetime); an ``update(t)`` it says
+        came before the row's end warns W0919, once."""
         if self.fills == "close":
             raise ValueError(f"`{self.name}` has fills=\"close\": it fills at the same close its weights read, which "
                              "no live process can do; live() needs fills=\"tradingview\" (decided at the close, "
@@ -362,7 +369,7 @@ class Portfolio(Signal):
                              f"trade (one instrument: universe=[\"{self.name}\"])")
         program = self._program(_engine(engine, self.ir))
         from .live import LivePortfolio
-        return LivePortfolio(self, program.panel_stream(), universe)
+        return LivePortfolio(self, program.panel_stream(), universe, clock)
 
     def __repr__(self) -> str:
         ins = ", ".join(f"{n}: {t.name}" for n, t in self.inputs)
