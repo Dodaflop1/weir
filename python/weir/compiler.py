@@ -26,8 +26,8 @@ from . import checks, clock, engine_py, events, frames, panel, ticks
 from .diagnostics import Diagnostic, Loc, WeirError
 from .live import EventsMixin
 from .expr import (_TA_USES, _TIME_INPUTS, _TRACES, CALENDAR_FIELDS, CO_KINDS, INTERPOLATIONS, OPERATORS_0040,
-                   RANK_METHODS, ROLLING_0019, TIMEZONES, Expr, _as_float, _poison, _tick_mismatch, _tick_size_error,
-                   report)
+                   RANK_METHODS, ROLLING_0019, TIMEZONES, Expr, _as_float, _poison, _public_name, _tick_mismatch,
+                   _tick_size_error, report)
 from .units import ANNOTATION_TYPES, Ratio, Type, tick_text
 
 IR_VERSION = 6  # 6: panel programs (cs_* ops, `lanes 1`); 5: fixed point; other programs still use v4
@@ -1537,7 +1537,7 @@ class Signal:
         else:
             out.append("  return " + ", ".join(f"{n}=%{i}" for n, i in zip(self.output_names, self.ir.outputs)))
         floats = self.ir.state_floats
-        windowed = sorted({_explain_name(n) for n in self.ir.walk()
+        windowed = sorted({_public_name(n) for n in self.ir.walk()
                            if n.op in ("rord", "trord", "rmdev", "rwsum", "rmom")})
         work = "O(1) amortised work per tick" if self.ir.time_windows else "O(1) work per tick"
         if windowed:  # design 0019: a memmove of the sorted window, or a pass over the ring
@@ -1598,18 +1598,12 @@ class Signal:
                 kind, label = KINDS[int(n.params[0])], clock_label(n.params)
                 head = f"so_far[{label}]" if n.params[1] == SO_FAR else f"tf[{label}]"
                 rhs = f"{head}.{kind}(%{n.args[0]})" if kind in VALUE_KINDS else f"{head}.{kind}"
-            elif n.op in ROLLING_0019:
+            elif n.op in ROLLING_0019 or n.op in ("rmom", "rargext"):
                 clock = ""
                 if n.gate is not None:
                     from .timeframes import clock_label
                     clock = f"[{clock_label(nodes[n.gate].params)}]"
-                rhs = _explain_0019(n, num, clock)
-            elif n.op in ("rmom", "rargext"):
-                clock = ""
-                if n.gate is not None:
-                    from .timeframes import clock_label
-                    clock = f"[{clock_label(nodes[n.gate].params)}]"
-                rhs = f"{_explain_name(n)}{clock}(%{n.args[0]}, {num(n.params[0])})"
+                rhs = _explain_windowed(n, num, clock)
             else:
                 args = ", ".join(f"%{a}" for a in n.args)
                 ps = ", ".join(num(p) for p in n.params)
@@ -1642,20 +1636,12 @@ class Signal:
         return f"<weir signal {self.name}({ins}) -> {self._ret_name()}, {len(self.ir.nodes)} nodes>"
 
 
-def _explain_name(n) -> str:
-    """The public name of a windowed node of design 0019 or 0040."""
-    if n.op in ("rord", "trord"):
-        return ("rolling_median", "rolling_quantile", "rolling_rank")[int(n.params[0])]
-    if n.op == "rmom":
-        return ("rolling_skew", "rolling_kurt")[int(n.params[1])]
-    if n.op == "rargext":
-        return "bars_since_highest" if n.params[1] else "bars_since_lowest"
-    return {"rmdev": "rolling_meandev", "rwsum": "rolling_weighted"}.get(n.op, n.op)
-
-
-def _explain_0019(n, num, clock) -> str:
-    """``explain()``'s line for an operator of design 0019, e.g. ``rolling_quantile(%3, 20, 0.9, linear)``."""
+def _explain_windowed(n, num, clock) -> str:
+    """``explain()``'s line for a windowed operator of design 0019 or 0040, e.g.
+    ``rolling_quantile(%3, 20, 0.9, linear)`` or ``rolling_skew(%3, 20)``."""
     p = n.params
+    if n.op in ("rmom", "rargext"):
+        return f"{_public_name(n)}{clock}(%{n.args[0]}, {num(p[0])})"
     if n.op in ("rord", "trord"):
         kind = int(p[0])
         window = num(p[1]) if n.op == "rord" else f"{num(p[1])}us, t=%{n.args[1]}"

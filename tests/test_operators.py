@@ -228,12 +228,32 @@ class Oracles(unittest.TestCase):
                     err = np.abs(got[ok] - want[ok]) / np.maximum(1.0, np.abs(want[ok]))
                     # pandas' power sums drift, by far the most on values far from zero
                     self.assertLess(err.max(initial=0.0), 1e-6 if offset / scale < 1e5 else 1e-2, (seed, n, kind))
-                    # exact rationals: Weir's two passes are far closer (the mean's own rounding bounds them when
-                    # the spread is a millionth of the level)
-                    tight = 1e-12 if offset / scale < 1e5 else 1e-8
+                    # exact rationals: Weir's compensated passes, the mean's rounding removed, are far closer
                     for i in np.flatnonzero(ok)[::23]:
                         exact = exact_moment(x[i - n + 1:i + 1], kind)
-                        self.assertLess(abs(got[i] - exact) / max(1.0, abs(exact)), tight, (seed, n, kind, i))
+                        self.assertLess(abs(got[i] - exact) / max(1.0, abs(exact)), 1e-12, (seed, n, kind, i))
+
+    def test_near_flat_windows_are_exact(self):
+        """A window whose spread is one ulp: the mean's own rounding is the whole spread, and is removed."""
+        skew = run(lambda a: weir.rolling_skew(a, 3), a=[100.0, 100.0, math.nextafter(100.0, 200.0)])[-1]
+        self.assertAlmostEqual(skew, math.sqrt(3.0), places=14)  # the largest skew three values can have
+        kurt = run(lambda a: weir.rolling_kurt(a, 4), a=[1.0, 1.0, 1.0, 1.0 + 2.0 ** -52])[-1]
+        self.assertAlmostEqual(kurt, 4.0, places=13)
+        rng = np.random.default_rng(12)
+        x = 1e6 + rng.normal(0.0, 1e-3, 2_000)
+        for kind, f in ((0, weir.rolling_skew), (1, weir.rolling_kurt)):
+            got = run(lambda a, f=f: f(a, 20), a=x)
+            for i in range(19, len(x), 41):
+                exact = exact_moment(x[i - 19:i + 1], kind)
+                self.assertLess(abs(got[i] - exact) / max(1.0, abs(exact)), 1e-12, (kind, i))
+
+    def test_skew_is_bounded(self):
+        """|G1| <= sqrt(n) for any window of n values, near-flat and lopsided ones included."""
+        rng = np.random.default_rng(13)
+        for n in (3, 4, 7):
+            x = np.where(rng.random(3_000) < 0.9, 1.0, 1.0 + rng.choice([2.0 ** -52, 1e-9, 5.0], 3_000))
+            got = run(lambda a, n=n: weir.rolling_skew(a, n), a=x)
+            self.assertLessEqual(np.nanmax(np.abs(got)), math.sqrt(n) * (1.0 + 1e-12), n)
 
     def test_flat_windows_are_nan(self):
         x = np.array([0.1, 0.1, 0.1, 0.1, 0.1, 1.0, 2.0, 3.0, 3.0, 3.0, 3.0])
@@ -662,6 +682,9 @@ class FrontEnd(unittest.TestCase):
         def valuewhen_negative(p: Price):
             return weir.valuewhen(p > 0, p, -1)
 
+        def valuewhen_too_far(p: Price):
+            return weir.valuewhen(p > 0, p, 65_536)
+
         def valuewhen_fraction(p: Price):
             return weir.valuewhen(p > 0, p, 0.5)
 
@@ -684,7 +707,7 @@ class FrontEnd(unittest.TestCase):
                  floor_duration: "W0205", floor_bool: "W0302", round_fraction: "W0301", round_far: "W0301",
                  skew_two: "W0301", kurt_three: "W0301", skew_time: "W0301", skew_series: "W0301",
                  argext_zero: "W0301", argext_time: "W0301", valuewhen_number_cond: "W0302",
-                 valuewhen_negative: "W0301", valuewhen_fraction: "W0301", either_one: "W0302",
+                 valuewhen_negative: "W0301", valuewhen_fraction: "W0301", valuewhen_too_far: "W0301", either_one: "W0302",
                  either_number: "W0302", cross_bool: "W0302", cross_units: "W0202", highest_time_no_t: "W0207"}
         for fn, code in cases.items():
             self.assertEqual(self.codes(fn), [code], fn.__name__)
@@ -757,6 +780,24 @@ class Engines(unittest.TestCase):
             with open(path, encoding="utf-8") as f:
                 prog = engine_rust.RustProgram(s.ir, f.read())
         self.assertTrue(bits_equal(prog.batch([x, y]), mat(s, py)))
+
+    def test_the_largest_occurrence_runs_on_both_engines(self):
+        """`valuewhen`'s occurrence is 0 to 65,535 in the front end and in both engines (the ring is reserved at
+        load); Rust refuses a file asking for more, naming the occurrence."""
+        @signal
+        def s(x: Price):
+            return weir.valuewhen(x > 0.0, x, 65_535)
+        x = np.arange(1.0, 65_540.0)
+        engines = ("python", "rust") if rust_built() else ("python",)
+        for engine in engines:
+            out = np.asarray(s.backtest(x=x, engine=engine))
+            self.assertTrue(np.isnan(out[:65_535]).all() and out[65_535] == 1.0 and out[-1] == 4.0, engine)
+        if rust_built():
+            from weir import engine_rust
+            text = s.saved_ir().replace("1 65535.0\n", "1 65536.0\n")
+            with self.assertRaises(Exception) as e:
+                engine_rust.RustProgram(s.ir, text)
+            self.assertIn("invalid occurrence 65536", str(e.exception))
 
     @unittest.skipUnless(rust_built(), "the Rust engine is not built")
     def test_older_versions_refuse_the_new_ops(self):

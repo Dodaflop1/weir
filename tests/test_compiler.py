@@ -331,10 +331,10 @@ class PandasSettings(unittest.TestCase):
         for fn in (span_default_na, halflife_ignore_na, not_a_flag):
             with self.subTest(fn.__name__):
                 self.assertEqual(codes(fn), ["W0301"])
-        try:
-            Signal(span_default_na)
-        except WeirError as e:
-            self.assertIn("ignore_na=True", str(e))
+        for fn, hint in ((span_default_na, "write `ignore_na=True`"), (halflife_ignore_na, "write `ignore_na=False`")):
+            with self.assertRaises(WeirError) as e:
+                Signal(fn)
+            self.assertIn(hint, str(e.exception))
 
     def test_ignore_na_matches_pandas(self):
         """The documented equivalences, on data with NaNs: pandas' `ignore_na=True` for a span (NaN on a NaN tick,
@@ -367,8 +367,20 @@ class PandasSettings(unittest.TestCase):
             Signal(positional)
         except WeirError as e:
             text = str(e)
-            for part in ("com=10", "span=10", "ewm(span=10)", "span=21"):
+            for part in ("com=10", "span=10", "ewm(span=10)", "ewm(span=21)"):
                 self.assertIn(part, text)
+
+        def not_a_span(close: Price):
+            return close.ewm(2.5).mean()
+
+        with self.assertRaises(WeirError) as e:
+            Signal(not_a_span)
+        text = str(e.exception)
+        self.assertEqual(e.exception.codes, ["W0301"])  # one error, not a second one about the span
+        self.assertIn("ewm(2.5)", text)
+        self.assertIn("a whole number of ticks, at least 1", text)
+        self.assertIn("`com=2.5` is `ewm(span=6)`", text)
+        self.assertNotIn("ewm(span=2.5)", text)
 
         @signal
         def keyword(close: Price):
