@@ -1,38 +1,73 @@
 # Design: costs that change over time — slippage and spreads as series, percent slippage, stop and limit fills (LUC-117)
 
-Status: **Proposed** (LUC-117, 12 December 2026), for the owner's review. Docs only: nothing is built. It extends the order layer's `Costs` ([0014](0014-order-layer.md)) and fixed-point prices ([0002](0002-fixed-point-prices.md)), sits beside 0021's price impact ([0021](0021-capacity.md)) and 0022's liquidation fill ([0022](0022-margin.md)), and lifts two items that other designs left for a design of their own: 0031 §10's "a proportional slippage field (`Costs(slippage_pct=)`)" and "per-instrument or per-hour `Costs` in the engine" ([0031](0031-fill-reconciliation.md)). It is checked against the approved order layer v2 ([0036](0036-order-layer-v2.md): stop and stop-limit entries, §3.6's sizing at the decision), paper trading ([0034](0034-paper-trading-and-connectors.md)), fragility ([0026](0026-fragility.md)), account rules (0037) and futures rolls (0038) in §6. Numbers follow the coordinator's allocation: compile warnings **W0245–W0249**, runtime warnings **W0970–W0975**; the IR version and the broker flag-word bit are **the next free ones at build** (IR 17 and 18 are reserved, 0036's phase 1 takes 19; bits from 7 up).
+Status: **Proposed** (LUC-117, 12 December 2026), for the owner's review; revised after the coordinator's review the same day. Docs only: nothing is built. It extends the order layer's `Costs` ([0014](0014-order-layer.md)) and fixed-point prices ([0002](0002-fixed-point-prices.md)). It sits beside 0021's price impact ([0021](0021-capacity.md)) and 0022's liquidation fill ([0022](0022-margin.md)). It takes up two items that [0031](0031-fill-reconciliation.md) §10 left for a design of their own: "a proportional slippage field (`Costs(slippage_pct=)`)" and "per-instrument or per-hour `Costs` in the engine". §6 checks it against the approved order layer v2 ([0036](0036-order-layer-v2.md): stop and stop-limit entries, its slots, §3.6's sizing at the decision), paper trading ([0034](0034-paper-trading-and-connectors.md)), sweeps ([0017](0017-parameter-sweeps.md)), timeframes and calendars ([0018](0018-timeframes.md)), fragility ([0026](0026-fragility.md)), account rules ([0037](0037-account-rules.md)) and futures rolls ([0038](0038-futures-rolls.md)). Numbers follow the coordinator's allocation: compile codes **W0245–W0249** and runtime warnings **W0970–W0975**. **IR versions and broker flag-word bits are the next free ones at build**, one bit per feature group (D12).
 
 ## Plain-language summary
 
-**The problem.** Every trade costs a little more than the price on the chart: the broker's fee, the gap between the buying and selling price (the "spread"), and "slippage", the extra you lose because the price moves while your order travels. Today a Weir backtest charges one fixed amount for the spread and slippage on every trade, for the whole test: say one cent a share, at 9:31 in the morning and at 2 p.m. alike, on a $2 stock and on a $20 stock alike. Real markets aren't like that. Slippage is much worse in the first minutes after the market opens and when prices move fast. Currency spreads widen several times over around 5 p.m. New York time, overnight and around big news. And one cent is 0.5% of a $2 stock but only 0.05% of a $20 one. A fixed cost therefore makes a backtest look better than live trading, most of all for strategies that trade at the open or in fast markets, which is exactly where the bull-flag strategy trades. The project's promise is that a backtest behaves like live trading, so costs have to be as realistic as fills already are.
+**The problem.** Every trade costs a little more than the price on the chart. There is the broker's fee. There is the gap between the buying and selling price (the "spread"). And there is "slippage", what you lose because the price moves while your order travels. Today a Weir backtest charges one fixed amount for spread and slippage on every trade, for the whole test: say one cent a share, at 9:31 in the morning and at 2 p.m. alike, on a $2 stock and on a $20 stock alike.
+
+Real markets aren't like that:
+
+- Slippage is much worse in the first minutes after the market opens, and when prices move fast.
+- Currency spreads widen several times over around 5 p.m. New York time, overnight, and around big news.
+- One cent is 0.5% of a $2 stock but only 0.05% of a $20 one.
+
+So a fixed cost makes a backtest look better than live trading. It flatters most the strategies that trade at the open or in fast markets, which is exactly where the bull-flag strategy trades. The project promises that a backtest behaves like live trading, so costs have to be as realistic as fills already are.
 
 What this design proposes, decision by decision:
 
-1. **Slippage as a percentage (D1, D2).** You can say "slippage is 0.1% of the price" instead of "one cent". The percentage is taken of the price the order actually fills at before costs: the opening price, or the stop or limit price, or the opening price when the market jumps past the stop overnight.
-2. **Costs that change over time (D3).** You can give slippage and the spread as a column of numbers that changes bar by bar, for example "twice the recent average bar size" or "the spread the broker quoted". To make sure Weir never peeks into the future, a trade on a given bar always uses the number that was known at the previous bar's close, the moment the decision was made. The number for the bar being traded is never used for that bar's own trades.
-3. **Missing numbers (D4).** If the cost column has a gap, Weir keeps the last good number and tells you how often it did. It never treats a missing cost as zero, which would make trades look free.
-4. **Costs by time of day (D5).** You can write a simple timetable: "between 9:30 and 9:45 New York time slippage is 3 cents, until 10:30 it is 2 cents, the rest of the day 1 cent", or "currency spreads are 4 times wider from 4:55 to 6:00 p.m.". Weir knows the time of every bar in advance, so it can use the timetable for the very bar it is trading on without any peeking. Daylight-saving changes are handled.
-5. **Stops cost more (D6).** A stop-loss usually fires when the price is running against you, so it often fills worse than an ordinary order. You can add an extra slippage that applies only to orders triggered by a stop (stop-losses, breakout "buy stop" entries, and forced liquidations), and not to limit orders or targets.
-6. **Limit orders and the spread (D7).** Today Weir fills a limit order slightly worse than its own price, by the spread and slippage, which no real limit order does. As an option you can switch on a more realistic rule: a limit order fills at exactly its price, but only once the price you would actually trade at (the buying price for a buy, the selling price for a sell) reaches it, so it fills a little less often. A stop is triggered the same way, so it fires slightly sooner. This matters most for currencies and for strategies that use limit orders or profit targets. It is off unless you ask for it, so existing results don't change.
+1. **Slippage as a percentage (D1, D2).** You can say "slippage is 0.1% of the price" instead of "one cent". The percentage is taken of the price the order fills at before costs: the opening price, or the stop or limit price. When the market jumps past a stop overnight, it is taken of the opening price.
+2. **Costs that change over time (D3).** Slippage and the spread can be a column of numbers that changes bar by bar. Examples: "a fifth of the recent average bar size", or "the spread the broker quoted". To make sure Weir never peeks into the future, a trade on a bar always uses the number known at the previous bar's close, which is when the decision was made.
+3. **Missing numbers (D4).** If the cost column has a gap, Weir keeps the last good number and reports how often it did, and the longest stretch. You can also set a limit: if the number is older than N bars, no new trades open. A missing cost is never treated as zero, which would make trades look free.
+4. **Costs by time of day (D5).** You can write a simple timetable: "between 9:30 and 9:45 New York time slippage is 3 cents, until 10:30 it is 2 cents, the rest of the day 1 cent". Weir knows every bar's start time in advance, so it can use the timetable for the very bar it trades on without peeking. Daylight saving is handled. The timetable is built once for the calendar's whole date range, so a live run never needs to rebuild it.
+5. **Stops cost more (D6).** A stop-loss usually fires when the price is running against you, so it often fills worse than an ordinary order. You can add an extra slippage that applies only to orders triggered by a stop: stop-losses, breakout "buy stop" entries and forced liquidations. It doesn't apply to limit orders or profit targets.
+6. **Limit orders and stops against the real buying and selling prices (D7).** These are two separate options, both off unless you ask.
+   - **Limit orders:** today Weir fills a limit order slightly worse than its own price, which no real limit order does. With this option a limit fills at exactly its price, but only once the price you would actually trade at reaches it, so it fills a little less often.
+   - **Stops:** a stop is triggered by the buying or selling price instead of the chart's middle price. It then fires a little sooner and fills without paying the spread a second time.
+   - **When to use them:** both are realistic for currencies and crypto, whose charts show the middle price. On stock charts, which show the last traded price, the stop option would make results look too good, so I don't recommend it there.
 7. **The broker's fee stays fixed (D8).** Fees are written in your broker contract, so they stay one fixed number (or a percentage), as today.
-8. **Prices in whole ticks (D9).** On markets where prices move in fixed steps (a cent, a quarter point), every cost is rounded up to a whole step, against you, never down.
-9. **The stress test and the cost report keep working (D10).** The "what if costs were twice as high" check doubles changing costs too. The report that measures real trading costs from your live trades (design 0031) will be able to suggest a percentage and a time-of-day timetable from what it measured, instead of only one fixed number.
-10. **Portfolios and sweeps later (D11).** Single strategies (and strategies run on many stocks at once) get this first. The portfolio engine follows in a later phase.
+8. **Prices in whole ticks (D9).** Some markets move in fixed steps (a cent, a quarter point). There the total cost of each fill is rounded up to a whole step once, against you. On a market whose spread is a single step, half the spread rounds up to a whole step on each side. The docs will say so.
+9. **The stress test, walk-forward and the cost report keep working (D10, D11).**
+   - The "what if costs were twice as high" check doubles changing costs too.
+   - Walk-forward testing charges switches between settings with the cost known at that moment.
+   - The report that measures real costs from your live trades (design 0031) can suggest a percentage, a time-of-day timetable or an extra stop cost, instead of only one fixed number.
+10. **Portfolios later (D11).** Single strategies, and strategies run on many stocks at once, get this first. The portfolio engine follows in a later phase.
 11. **Old programs (D12).** Every existing strategy gives exactly the same results as before. Nothing changes unless a strategy uses one of the new options.
-12. **Live trading (D13).** The live paper mirror charges exactly the same changing costs as the backtest, so a live run can still be replayed bit for bit. Nothing is sent to a real broker because of this: costs are something the market charges, not an order.
-13. **Checking it (D14).** On the bull-flag study (on your machine, with the free Yahoo data it already uses; nothing to buy), I'll compare one cent a share, a percentage, and a time-of-day timetable, and report how many trades fall in the expensive first minutes and what that does to the result. The first currency check uses the spreads measured on the OANDA practice account once design 0031's validation has them.
+12. **Live trading (D13).** The live paper mirror charges exactly the same changing costs as the backtest, so a live run can still be replayed bit for bit. Nothing new is sent to a real broker. If you use the stop option from item 6, Weir first checks that your broker triggers stops the same way, and refuses to start if it doesn't.
+13. **Checking it (D14).** On the bull-flag study I'll compare one cent a share, a percentage and a time-of-day timetable. This runs on your machine with the free Yahoo data the study already uses; nothing needs to be bought. The report will say how many trades fall in the expensive first minutes and what that does to the result. The first currency check will use the spreads measured on the OANDA practice account, once design 0031's validation has them.
 
 ## 1. Problem
 
-`Costs` (0014, `python/weir/orders.py`) has five numbers: `commission_pct`, `commission_per_unit`, `commission_per_order`, `slippage` and `half_spread` (plus `slippage_ticks`, `half_spread_ticks` on a grid). The broker folds the last two into one constant, `adv = slippage + half_spread` (param 5 of the `broker` node; `_adverse_cost` in `orders.py`), and every fill moves `adv` against the trader: a buy at `raw + adv`, a sell at `raw − adv`, where `raw` is the open, a level, or the close (`Broker._fill_price`, `_request`, `_close` in `engine_py.py`; `fill_price` in `engine/src/broker.rs`). The portfolio broker (0015) and the sweep's holdings shortcut (`sweep._cost_spec`) read the same constant. 0021 adds an impact term on top, `raw ± (adv + impact)`, whose size depends on the price (`price(raw) · k · sqrt(u/W)`). Nothing else varies.
+`Costs` (0014, `python/weir/orders.py`) holds five numbers: `commission_pct`, `commission_per_unit`, `commission_per_order`, `slippage` and `half_spread`, plus `slippage_ticks` and `half_spread_ticks` for a tick grid.
 
-Three things are wrong with one constant:
+- **Where the cost is applied.** The broker folds the last two into one constant, `adv = slippage + half_spread` (param 5 of the `broker` node; `_adverse_cost` in `orders.py`). Every fill moves `adv` against the trader: a buy fills at `raw + adv`, a sell at `raw − adv`. Here `raw` is the open, a level, or the close (`Broker._fill_price`, `_request` and `_close` in `engine_py.py`; `fill_price` in `engine/src/broker.rs`).
+- **What else reads it.** The portfolio broker (0015) uses the same constant, and so does walk-forward's default switching cost (`sweep._cost_spec`, 0017 §4.5).
+- **0021's impact.** It is added on top, `raw ± (adv + impact)`, and its size depends on the price: `price(raw) · k · sqrt(u/W)`.
 
-- **It ignores time.** Slippage at a US stock's open (09:30–09:45 New York) is several times the midday figure; FX spreads widen around the 17:00 New York rollover, overnight in Asia for European pairs, and around scheduled news; crypto spreads widen in liquidations. A constant calibrated on the average undercharges exactly the trades a breakout or open-drive strategy makes. The bull flag (case study `case-studies/bull-flag/`) trades gappers in their first hours, and its README already says "a fast small cap can slip more than 0.2%". The forex bot that started Weir lost its backtest edge to "a spread the backtest ignored" (0031 §1).
-- **It ignores price level.** One cent a share is 0.5% of a $2 stock and 0.05% of a $20 stock; across the bull flag's $2–$20 universe a per-share constant misprices both ends. The study had to use `commission_pct=0.2` as a stand-in for a percentage slippage, which charges it as a fee instead of moving the fill price, so the price levels, R and `from_entry` brackets don't see it. 0031 §10 measured this: the reconciliation report fits both a per-unit and a bps model and found nowhere to put the bps one.
-- **It treats every fill alike.** A stop fills in a market running through it; a limit can never fill worse than its own price. Today both get `adv`: a buy limit at 10.00 fills at `10.00 + adv`, above its own limit, and a stop at the same cost as a calm open. 0014 phase 5 chose "slippage applies to limit fills too, as it already did to targets" to be conservative; it is conservative, but it isn't what a broker does, and 0031's report would measure it as negative slippage on every limit.
+Nothing else varies, and a single constant gets three things wrong:
 
-**Goal:** costs that can depend on price, on time and on the kind of fill, with every guarantee kept and tested: **no lookahead** (a cost used on bar *t* is known before bar *t* opens), **backtest == live bit for bit**, **Rust == Python bit for bit**, **no allocation or panic on the tick path** (0006 D6), and **old programs keep their IR text, fingerprint, outputs and goldens** (0006 D2, 0022 D14). Every feature is opt-in.
+- **It ignores time.**
+  - Slippage in a US stock's first minutes (09:30–09:45 New York) is several times the midday figure.
+  - FX spreads widen around the 17:00 New York rollover, overnight in Asia for European pairs, and around scheduled news. Crypto spreads widen during liquidation cascades.
+  - A constant set at the average undercharges exactly the trades a breakout or open-drive strategy makes. The bull flag (`case-studies/bull-flag/`) trades gappers in their first hours, and its README already warns that "a fast small cap can slip more than 0.2%".
+  - The forex bot that started Weir lost its backtest edge to "a spread the backtest ignored" (0031 §1).
+- **It ignores price level.**
+  - One cent a share is 0.5% of a $2 stock and 0.05% of a $20 stock. Across the bull flag's $2–$20 universe, a per-share constant misprices both ends.
+  - The study had to use `commission_pct=0.2` as a stand-in for percentage slippage. That charges the cost as a fee instead of moving the fill price, so the price levels, R and `from_entry` brackets never see it.
+  - 0031 §10 fits both a per-unit and a basis-points model to measured fills, and has no field to carry the second one back into a backtest.
+- **It treats every fill alike.**
+  - A stop fills in a market running through it, while a limit can never fill worse than its own price. Today both pay `adv`: a buy limit at 10.00 fills at `10.00 + adv`, above its own limit, and a stop pays the same cost as a calm open.
+  - 0014 phase 5 chose "slippage applies to limit fills too, as it already did to targets" to be conservative. It is conservative, but it isn't what a broker does, and 0031's report would measure it as negative slippage on every limit.
+
+**Goal:** costs that can depend on price, on time and on the kind of fill, with every guarantee kept and tested:
+
+- **no lookahead:** a cost used on bar *t* is known before bar *t* opens;
+- **backtest == live bit for bit;**
+- **Rust == Python bit for bit;**
+- **no allocation or panic on the tick path** (0006 D6);
+- **old programs keep their IR text, fingerprint, outputs and goldens** (0006 D2, 0022 D14).
+
+Every feature is opt-in.
 
 ## 2. Decisions to approve
 
@@ -40,120 +75,197 @@ The recommended option is first.
 
 | # | Question | Recommendation | Alternative, and why not |
 |---|---|---|---|
-| D1 | Percent slippage and spread | **`Costs(slippage_pct=, half_spread_pct=)`, in percent like `commission_pct`** (0.1 is 0.1%), each a fraction of the fill's raw price (D2) per unit, per fill, **added to** the absolute `slippage` and `half_spread`. Both may be given at once (a fixed tick plus a percentage is a common broker model). Constants must be finite, ≥ 0 and < 100 (W0245). | (a) **Basis points** (`slippage_bps=`): what 0031's report prints, but `Costs` already speaks percent (`commission_pct`, `liquidation_fee_pct`), and two units in one dataclass invite a 100× mistake. The docs give the conversion. (b) **A fraction** like 0021's `k`: the same objection, inside `Costs`. (c) **Replace the absolute fields:** a tick-based spread (FX pips, futures ticks) is genuinely absolute. |
-| D2 | Which price a percentage applies to | **The fill's raw price, before any cost or impact, in absolute value:** the open for a market fill (and the open on a gap through a stop or limit), the level for a stop or limit filled inside the bar, the close for a market-on-close, 0026's worst price under `worst_fill`, 0022's level `L` for a liquidation. `|price(raw)|` (a price can be negative: WTI in April 2020), so a percentage is always a cost. The same price 0021's impact already uses (`price(raw)`), so the two are computed from one number. | (a) **The decision close:** known when the order is decided, so an intent could carry an exact cost, but wrong on a gap (a stock that opens 30% higher costs 30% more to trade) and for a resting order decided bars ago. (b) **The fill price after costs:** circular (`a = f · (raw + a)`), and its solution differs from (D2) only in the second order. (c) **The signed price:** pays the trader to trade a negative-priced contract. |
-| D3 | Costs as series, and when they are read | **`slippage`, `half_spread`, `slippage_pct`, `half_spread_pct` (and D6's two fields) each accept a series as well as a constant. The broker reads each series at every close it steps (a bar with prices) and latches it; every fill on the next bar with prices uses the latched value**, whatever kind of fill it is (a market fill at the open, a resting limit or stop, a bracket, a market-on-close, a reversal's two legs, 0021's carried rest, 0022's liquidation). So a fill on bar *t* uses only what was known at *t − 1*'s close, which is 0014's decision time. A constant stays a param, so a strategy with constant costs doesn't change (D12). A series is per lane, so a panel strategy has per-instrument costs for free. Types: an absolute field takes a `Price` series (in the strategy's price units; on a grid D9 rounds it), a percent field a `Ratio` series in percent (W0245 otherwise). | (a) **The fill bar's own value:** a cost built from bar *t*'s range or a spread column summarising bar *t* would be read before bar *t* happened: lookahead. Offered only as a later backtest-only bound, as 0021's `open_from="fill_bar"` is (§11). (b) **Freeze the value with the order at its decision** (as `pend_stop` is): a limit resting for 20 bars would fill at a 20-bar-old spread, and brackets have no single decision. The latest known value is both causal and current. (c) **Read a cost from a known-at-open column** (a user's promise that the column is known at the bar's open): a promise the compiler can't check. Clock-known costs get D5 instead, which the compiler can check. |
-| D4 | NaN and invalid values | **A series value that is NaN, negative, infinite, or (percent fields) ≥ 100 is invalid: the latch keeps its last valid value, and the bar is counted (W0970, once per backtest with the count and the first bar).** **Until a field has had a valid value, no entry is placed** (counted, W0971): there is no honest cost to charge yet. Exits always fill (a position exists only after an entry, which needed a valid value). | (a) **Treat invalid as 0:** a gap in a spread feed would make trades free, the most flattering possible error. (b) **Refuse every fill while invalid:** a position could be trapped by a data gap with its stop disarmed. (c) **Fall back to a constant the user gives:** a second number to calibrate; the last valid value is the best estimate available and is what a live trader would assume. |
-| D5 | Costs by time of day | **`by_time(windows, default, *, tz=None, calendar=None)` is a value any cost field accepts:** `windows` is a list of `("HH:MM", "HH:MM", value)` in the instrument's local time (a calendar's zone, 0018 D3, or `tz=`), optionally by weekday, may cross midnight, may not overlap (W0246). **Looked up at the fill bar's start time**, because a bar's start time is known before the bar opens (0003: a row's timestamp is its bar's start), so a timetable can price bar *t*'s own fills without lookahead. **Compiled like 0018's calendar tables:** Python resolves time zones and DST into a table of UTC bounds over the data's date range, stored in the program and covered by the fingerprint, so both engines stay timezone-free (0003 D3) and Rust runs it. A row outside the table's range is an error, as 0018 D10 makes it. A field holds one of a constant, a series or a timetable; different fields can mix (a timetable `slippage` plus a series `half_spread_pct`). | (a) **Only series (D3):** a user would have to compute "the *next* bar is the open" at the previous close, which needs the next bar's time; across weekends and holidays that is a calendar lookup they would rebuild by hand. (b) **Multipliers on the base cost** (`by_time` × `slippage`): the same expressive power once a field takes a timetable, with one more rule to explain. (c) **The bar's end time:** a 1-hour bar starting 09:00 contains the open; its start is outside the open window. The start is the only time known for every fill type and is what 0018 uses for straddling bars (a row belongs to the bucket of its start). Short bars make the difference small; the docs say so. |
-| D6 | Stop fills | **Opt-in `Costs(stop_slippage=, stop_slippage_pct=)` (constants, series or timetables), charged in addition on fills triggered by a stop level:** bracket stops (whatever moved them: `trail`, `Breakeven(moves="stop")`, 0036), stop entries and stop-limits filling as stops (0036 D1, D2; a triggered stop-limit filling as a limit is a limit), and 0022's liquidations. On a gap the fill is at the open, plus this. Not charged on market fills at the open, limits, targets, market-on-close, or 0038's roll legs. Default 0. | (a) **One slippage for all fills** (today): a stop in a fast market costs the same as a calm open. (b) **A multiplier on slippage for stops:** cannot express a fixed tick of extra slippage, and multiplies a timetable that may already be wide. (c) **Charge it on 0037's forced flatten too:** that is a market order at the next opportunity, not a stop; 0037 decides its own fill. |
-| D7 | The spread on resting orders: quote-side triggers | **Opt-in `Costs(quote_triggers=True)`: the bars are mid prices, a buy order trades at the ask `mid + h` and a sell at the bid `mid − h`, with `h` the fill bar's half spread (D3/D5, absolute and percent).** A limit fills when the side's quote reaches it, **at its level, with no spread or slippage** (a limit never fills worse than its price); a stop triggers when the side's quote reaches it and fills at its level plus slippage (and D6); a market fill is the open's quote plus slippage, as today. Exact rules in §3.5. Default off: today's rule, where every fill moves by `adv` and triggers on the mid. | (a) **On by default:** changes every limit and target fill of every existing strategy. (b) **Bid and ask bars as inputs** (two OHLC sets): the most faithful, and what OANDA offers, but it doubles the broker's price args and the replay matcher; `h` per bar from D3/D5 captures the same effect for most data (§11). (c) **Keep today's rule only:** a limit filling above its own price is a fill no broker gives, and for an FX scalper with targets inside a few pips it is the whole result. |
-| D8 | Commission | **Unchanged: constants only** (0014's three rates). Commission is contractual, not a market condition; 0031 D8 keeps it out of the measured estimates for the same reason. | (a) **Commission as a series:** no use case that isn't better served by a constant per instrument; tiered schedules (volume tiers, minimums, caps) are a different model (§11). |
-| D9 | Rounding on a tick grid | **All of the float part of a fill's adverse move is added, then rounded up once to whole ticks, after 0002 §4.4's snap**, as 0021 rounds impact: `n = level_to_ticks(x, p, q, up=True)`. Today's constant `slippage_ticks`/`half_spread_ticks` stay whole ticks in `adv` and are added after. A ticked strategy's constant `stop_slippage` must be whole ticks (or `stop_slippage_ticks=`), as today's fields (W0405's existing rule, extended). Under D7 the trigger offset `h` is rounded the same way, up: a buy limit then needs the mid one more tick down, a stop triggers a tick sooner, both against the trader. | (a) **Round each component separately:** four round-ups per fill on a coarse grid (a quarter-point future) charge up to three extra ticks for nothing. (b) **Round to nearest:** half of all costs rounded in the trader's favour; 0002 D7 and 0021 already round against the trader. (c) **Require series to be ticked:** a percentage of a ticked price is rarely on the grid; the user would have to round it themselves, in a way the engine can't check. |
-| D10 | Fragility stresses and the cost report | **0026's `costs_x2`/`costs_x3` multiply series and timetables too, through one param, `scale`, in the cost block**, since 0026 D3 forbids touching rule nodes: the stressed program's rule nodes stay the baseline's and only the broker line differs (constants are scaled as today, by rebuilding `Costs`). **0031's `rec.costs()` gains `form="pct"` and `by="time_of_day"`,** returning a `ProposedCosts` with `slippage_pct=` or a `by_time(...)` timetable, under its own rules (D7's session bootstrap per window, D8's minimums per window, rounding up, never written into a strategy silently). | (a) **A multiplier node on each series in the compiler:** breaks 0026 D3's "rule nodes node for node". (b) **Leave 0031 alone:** its report already measures by instrument and by time of day; without a field to carry the answer, the user can't act on it. |
-| D11 | Scope: which brokers | **`@strategy`, single instrument and panels with sleeves, in phases 1–3. `@portfolio` in phase 4:** 0015's rebalance fills take the same latched costs, and its cost solve (0015 D5) prices a percentage at the decision close (the fill's open isn't known; 0015 D15's buffer and its shortfall rule absorb the difference, as 0021 D11 does for impact). Until then a portfolio with a new cost field is refused (W0247). **The sweep's holdings shortcut** (`sweep._cost_spec`, which reads `adv` as one constant) refuses a program with the cost bit, naming it, and such sweeps run through the ordinary backtest. | (a) **Portfolios now:** the cost solve is specified to the bit (0015 §5.3), and putting a price-dependent cost in it needs its own proof that the iteration still contracts. (b) **Silently ignore the new fields in the shortcut:** a sweep would rank strategies on costs they don't pay. |
-| D12 | IR and compatibility | **One broker flag bit, "costs" (next free at build, bit 7+), with its params, args and outputs in bit order (0022 §5.1).** It is set only when a strategy uses a percent field, a series, a timetable, D6 or D7. Today's constant `slippage`/`half_spread` stay in `adv` (param 5) and never set the bit. Each phase takes the next free IR version when it merges, written only for programs that use it. Old programs keep their IR text, fingerprint, outputs, goldens and snapshots; a compatibility fixture proves it (0036 §7's method). | **A new cost node feeding the broker:** the cost of a fill depends on its raw price and kind, which only the broker knows, so the node would compute half of it. |
-| D13 | Live | **The paper mirror stays a mirror** (0014 D2): the live broker reads the same series and timetable, so `backtest(live.log)` reproduces every expected fill bit for bit, and the latched values are broker state in the snapshot. Intents are unchanged (a cost is not an order); `expected_fills` gain the fill's adverse move per unit, `adverse`, so 0031 reads the modelled cost per fill directly. **A real-broker run (0034) sends nothing new;** with D7 on, the runner's start-up check (0034 §3.6) needs nothing either: real limits already fill at their price. | Read the live spread from the venue into the model: the model would follow the venue and replay would break (0031 D1, 0034 D8). The user can record quotes and feed them as a series on the *next* run. |
-| D14 | Validation | **The bull flag, in a new folder reading the study read-only (as 0021 §7 and 0036 §9 do), on the owner's machine with the study's Yahoo bars** (§9): the headline variants with today's 1c/share commission, `slippage=0.01`, `slippage_pct=0.2` against the study's `commission_pct=0.2` stand-in, and an open-heavy `by_time` timetable, reporting how many trades fall in each window and what each row does to the average R and the Sharpe with its interval. **A synthetic case with known answers in CI.** The FX check uses 0031 phase 5's measured spreads by hour when they exist. Nothing is bought. | Change the bull-flag study or its shadow run: its files are hashed and its pre-registered rules can't change mid-run (0036 §7). |
+| D1 | Percent slippage and spread | **`Costs(slippage_pct=, half_spread_pct=)`, in percent like `commission_pct`** (0.1 means 0.1%). Each is a fraction of the fill's raw price (D2), per unit, per fill, **added to** the absolute `slippage` and `half_spread`. Both may be given at once (a fixed tick plus a percentage is a common broker model). A constant must be finite, ≥ 0 and < 100 (W0245). A value that looks like a fraction typed as a percent is flagged: a constant below 0.001 (a tenth of a basis point) warns W0248 at compile time, and a series all of whose valid values are below it warns W0974 at runtime. | (a) **Basis points** (`slippage_bps=`): this is what 0031's report prints. But `Costs` already speaks percent (`commission_pct`, `liquidation_fee_pct`), and two units in one dataclass invite a 100× mistake. The docs give the conversion. (b) **A fraction**, like 0021's `k` and 0022's rates: the same objection, inside `Costs`. (c) **Replace the absolute fields:** a tick-based spread (FX pips, futures ticks) really is absolute. |
+| D2 | Which price a percentage applies to | **The fill's raw price, before any cost or impact, in absolute value.** That is: the open for a market fill, and for a gap through a stop or limit; the level for a stop or limit filled inside the bar; the close for a market-on-close; 0026's worst price under `worst_fill`; 0022's level `L` for a liquidation. It is `|price(raw)|` because a price can be negative (WTI in April 2020), and the absolute value keeps a percentage a cost. 0021's impact already uses `price(raw)`, so both are computed from one number. | (a) **The decision close:** known when the order is decided, so an intent could carry an exact cost. But it is wrong on a gap (a stock that opens 30% higher costs 30% more to trade), and for a resting order decided bars ago. (b) **The fill price after costs:** circular (`a = f · (raw + a)`), and its solution differs from D2 only in the second order. (c) **The signed price:** it pays the trader to trade a negative-priced contract. |
+| D3 | Costs as series, and when they are read | **`slippage`, `half_spread`, `slippage_pct`, `half_spread_pct` and D6's two fields each accept a series as well as a constant.**<br><br>The broker reads each series at every close it steps (a bar with prices) and latches it. Every fill on the next bar with prices uses the latched value, whatever its kind: a market fill at the open, a resting limit or stop, a bracket, a market-on-close, a reversal's two legs, 0021's carried rest, 0022's liquidation, 0038's roll legs. So a fill on bar *t* uses only what was known at *t − 1*'s close, which is 0014's decision time.<br><br>A constant stays a param, so a strategy with constant costs doesn't change (D12). A series is per lane, so a panel strategy gets per-instrument costs for free.<br><br>**Types:** an absolute field takes a `Price` series, and a percent field a `Ratio` series in percent (W0245 otherwise). A ticked `Price` series arrives in tick counts and is converted as §3.2 states. | (a) **The fill bar's own value:** a cost built from bar *t*'s range, or from a spread column summarising bar *t*, would be read before bar *t* happened. That is lookahead. It could come later as a backtest-only bound, as 0021's `open_from="fill_bar"` is (§11). (b) **Freeze the value with the order at its decision** (as `pend_stop` is): a limit resting for 20 bars would fill at a 20-bar-old spread, and brackets have no single decision. The latest known value is both causal and current. (c) **A column the user promises is known at the bar's open:** the compiler can't check that promise. Costs known from the clock get D5 instead, which the compiler can check. |
+| D4 | NaN and invalid values | **The last valid value, plus a staleness report and an optional age limit.**<br><br>A series value that is NaN, negative or infinite is invalid, and so is a percent value ≥ 100. When one arrives, the latch keeps its last valid value. **W0970** reports, once per backtest, the number of bars held, the first one and the longest run held. **Warm-up NaNs before a field's first valid value don't count as held:** W0971 covers them. Without this, every `rolling_*` cost would warn on every backtest.<br><br>**No entry is placed until every series field has had a valid value** (W0971). Exits always fill: a position only exists after an entry, and the entry needed a valid value.<br><br>**`Costs(max_age=n)`** (bars, optional, no default) refuses new entries while any latched value is older than `n` bars, counted as **W0972**. Exits still fill, at the held value. | (a) **Treat invalid as 0:** a gap in a spread feed would make trades free, the most flattering possible error. (b) **Refuse every fill while invalid:** a data gap could trap a position with its stop disarmed. (c) **Fall back to a constant the user gives:** a second number to calibrate. The last valid value is the best estimate available, and it is what a live trader would assume. |
+| D5 | Costs by time of day | **`by_time(windows, default, *, tz=None, calendar=None, bar=None)` is a value any cost field accepts.**<br><br>**Windows.** `windows` is a list of `("HH:MM", "HH:MM", value)` in the instrument's local time: a calendar's zone (0018 D3), or `tz=`. A window can be limited to some weekdays, can cross midnight, and may not overlap another (W0246).<br><br>**Lookup.** Every fill is looked up at **its bar's start time**, which is known before the bar opens: a row's timestamp is its bar's start (0003). That lets a timetable price bar *t*'s own fills without lookahead. The one exception is a market-on-close when `bar=` is given: it is looked up at the bar's end (§3.4).<br><br>**Compiled like 0018's calendar tables, over the calendar's stated range.** That is an exchange calendar's own range, or `Calendar`'s 1970–2099. A `tz=`-only timetable gets the same fixed default range, 1970–2099. Python resolves time zones and DST into a table of UTC bounds, stored in the program and covered by the fingerprint. Both engines stay timezone-free (0003 D3), Rust runs it, and nothing depends on the data. Live never rebuilds the table, so `backtest(live.log)` and 0034 §3.6's fingerprint check hold. A row outside the range is the error 0018 D10 defines: past the end, the program must be saved again with a newer calendar, which is a new program.<br><br>**Mixing.** A field holds one of a constant, a series or a timetable. Different fields can mix, for example a timetable `slippage` with a series `half_spread_pct`.<br><br>**W0973** warns once at runtime when no row's start falls in any window. That catches daily bars stamped at midnight (the same check W0244 makes for `session_close`). Close-stamped intraday bars still match a window, one bar late, so no warning can catch them; the docs point to 0018 §3.6, which says to shift them to their start. | (a) **Only series (D3):** to price the open, a user would have to compute "the *next* bar is the open" at the previous close. That needs the next bar's time, and across weekends and holidays it is a calendar lookup they would rebuild by hand. (b) **Multipliers on the base cost** (`by_time` × `slippage`): once a field takes a timetable, this adds no expressive power, only one more rule to explain. (c) **The bar's end time for every fill:** on a 24-hour market, a 1-hour bar starting at 09:00 would be priced as 10:00. The start is the only time known before the bar for every fill type, and 0018 uses it for straddling bars (a row belongs to the bucket of its start). On short bars the difference is small, and the docs say so. |
+| D6 | Stop fills | **Opt-in `Costs(stop_slippage=, stop_slippage_pct=, stop_slippage_ticks=)`** (constants, series or timetables), charged in addition on fills triggered by a stop level. That covers: bracket stops, whatever moved them (`trail`, `Breakeven(moves="stop")`, 0036); stop entries, and stop-limits filling as stops (0036 D1, D2; a triggered stop-limit filling as a limit is a limit); and 0022's liquidations. On a gap the fill is at the open, plus this extra. Default 0.<br><br>Not charged on: market fills (0021's carried rest included), limits, targets, market-on-close, 0037's forced flatten, or 0038's roll legs. Under 0026's `worst_fill` it is not charged either, because the worst price is already the bound on a fast market's stop. | (a) **One slippage for all fills** (today): a stop in a fast market costs the same as a calm open. (b) **A multiplier on slippage for stops:** it can't express a fixed tick of extra slippage, and it would multiply a timetable that may already be wide. (c) **Charge it on 0037's forced flatten too:** that is a market order at the next opportunity, not a stop, and 0037 decides its own fill. |
+| D7 | Quote-side fills, in two separate options | **(a) `Costs(limit_fills="quote")`:** a buy limit fills when the ask (`mid + h`) reaches it, and a sell limit when the bid (`mid − h`) does. **It fills at its level, with no spread or slippage**, since a limit never fills worse than its price. A gap through it fills at the open's quote.<br><br>**(b) `Costs(stop_triggers="quote")`:** a buy stop triggers when the ask reaches it, a sell stop when the bid does. It fills at its level plus slippage (and D6), without the half spread, because the trigger already used it. A gap through it fills at the open's quote plus slippage.<br><br>Here `h` is the fill bar's half spread from D3 and D5. Exact rules are in §3.5.<br><br>**Both default to `"mid"`, today's rule.** **The bars are assumed to be mid prices.** Both options are recommended **only for FX and crypto mid bars**:<br>- On stock bars of last trades, (b) is optimistic per fill. A US stock stop usually triggers on the last trade and then fills at the ask, so (b) saves a half spread a real stop pays.<br>- Bid bars (MT4 and many FX feeds) aren't mid bars. They need a conversion first (`bid + h`), which the docs show (§11).<br><br>Under 0021's capacity, (a) is refused for now (W0247): impact would push a limit fill past its level, and queue position for limits is 0021 §10's open question. | (a) **One switch for both:** the stop rule is right only on quote-based bars, while the limit rule is a fair improvement more widely. Separate switches let a user take one without the other. (b) **On by default:** it changes every limit and target fill of every existing strategy. (c) **Bid and ask bars as inputs** (two OHLC sets): the most faithful, and what OANDA offers, but it doubles the broker's price args and the replay matcher. A per-bar `h` from D3 or D5 captures most of the effect (§11). (d) **Keep today's rule only:** a limit filling above its own price is a fill no broker gives, and for an FX scalper with targets a few pips away it is the whole result. |
+| D8 | Commission | **Unchanged: constants only** (0014's three rates). Commission is contractual, not a market condition, and 0031 D8 keeps it out of the measured estimates for the same reason. | **Commission as a series:** no use case that isn't better served by a constant per instrument. Tiered schedules (volume tiers, minimums, caps) are a different model (§11). |
+| D9 | Rounding on a tick grid | **Under any cost bit, a fill's whole float part is summed and rounded up once to whole ticks, after 0002 §4.4's snap:** `n = level_to_ticks(x, p, q, up=True)`. The float part means the series, the timetables, the percentages, off-grid constants and 0021's impact. Constant whole ticks (`slippage_ticks`, `half_spread_ticks`, `stop_slippage_ticks`, and on-grid constants) are added as integers.<br><br>**The precedent for rounding a cost against the trader is 0021's impact.** 0002 D7 is about levels: it rounds them in the direction the price must move to reach them, and it says fills need no rounding. Costs are a new thing to round, and they round as impact does.<br><br>**W0405 is relaxed for absolute constants under the cost bits.** `half_spread=0.005` on a 0.01 grid is accepted and joins the float part, so it is treated like a constant series of 0.005. Today it is refused, and no program that compiles today changes.<br><br>Two consequences are documented:<br>- A half-tick spread costs a full tick per side, unless it shares a round-up with slippage. On a one-tick market such as ES, half a tick of spread plus half a tick of slippage is one tick; the spread alone is also one tick.<br>- Under D7 the trigger offset `h` is not a cost. It is rounded up on its own when the trigger is tested (§3.5).<br><br>`res.costs()` reports the round-up as its own line, `rounding`, so the unrounded parts and the rounding add up exactly. | (a) **Round each component separately:** four round-ups per fill on a coarse grid (a quarter-point future) charge up to three extra ticks for nothing. (b) **Round to nearest:** half of all costs would round in the trader's favour, against 0021's precedent. (c) **Require series to be ticked:** a percentage of a ticked price is rarely on the grid. The user would have to round it, in a way the engine can't check. |
+| D10 | Fragility stresses and the cost report | **Fragility (0026).**<br>- **D5's list is amended:** `costs_x2` and `costs_x3` also multiply `slippage_pct`, `half_spread_pct`, `stop_slippage`, `stop_slippage_pct` and `stop_slippage_ticks`, by rebuilding `Costs` as today. Under D7, `h` grows with the half-spread fields, so the stress also changes which limits fill and which stops trigger, and the report says so.<br>- **Series and timetables are scaled by one param, `scale`,** in the series block. 0026 D3 forbids touching rule nodes, so the stressed program's rule nodes stay the baseline's and only the broker line differs. `scale` multiplies series and timetable values only, never constants, so no field is scaled twice.<br>- A stress that would scale a constant percent to ≥ 100 isn't run (W0923). Scaled series values aren't checked again.<br>- With D7(b), 0026's automatic `worst_fill` row becomes "not run" (W0923), because both change how stops fill.<br><br>**The cost report (0031).** `rec.costs()` gains `form="pct"`, `by="time_of_day"` and `by="kind"` (stop against market fills, to calibrate D6). They return a `ProposedCosts` with `slippage_pct=`, a `by_time(...)` timetable or `stop_slippage=`, under 0031's own rules: D7's session bootstrap per group, D8's minimums per group, rounding up, and never written into a strategy silently. | (a) **A multiplier node on each series in the compiler:** it breaks 0026 D3's "rule nodes node for node". (b) **Leave 0031 alone:** its report already measures by instrument and by time of day. Without a field to carry the answer, the user can't act on it. |
+| D11 | Scope: which brokers, and walk-forward | **`@strategy`, single instrument and panels with sleeves, come in phases 1–3. `@portfolio` comes in phase 4.** There, 0015's rebalance fills take the same latched costs. Its cost solve (0015 D5) prices a percentage at the decision close, since the fill's open isn't known yet. 0015 D15's buffer and its shortfall rule absorb the difference, as 0021 D11 does for impact. Until then, a portfolio with a new cost field is refused (W0247).<br><br>**Walk-forward's default switching cost** (`switch_cost="holdings"`, `sweep._cost_spec` and `_Holdings`, 0017 §4.5) **prices the switch with the cost known at the boundary close.** Under the series bit the broker outputs the latched values (§4), and `_Holdings` reads them at the boundary row. A timetable is read at the first bar of the next period, which is when the switch would trade. A percentage is of the boundary close, the price 0017 already uses. A switch is a market fill, so D6 and D7 don't apply. | (a) **Portfolios now:** the cost solve is specified to the bit (0015 §5.3). A price-dependent cost in it needs its own proof that the iteration still contracts. (b) **Refuse the holdings switch cost for these programs** (this document's first draft): `walk_forward()` would fail by default for every program with the bit. (c) **Ignore the new fields in the switch:** walk-forward would charge switches at costs the strategy doesn't pay. |
+| D12 | IR and compatibility | **One broker flag bit per feature group, each the next free at build, with its params, args and outputs in bit order** (0022 §5.1), as 0036 does:<br>- **percent costs** (phase 1: D1's constants);<br>- **cost series** (phase 2: D3–D5's series, timetables and `max_age`, and the `scale` param);<br>- **fill-kind costs** (phase 3: D6, D7).<br><br>A bit is set only when a strategy uses its group. Today's constant `slippage` and `half_spread` stay in `adv` (param 5) and set no bit.<br><br>Some changes happen only behind a bit, which no old program sets: D7 splits the constant half spread out of `adv`; D9 moves off-grid constants into the float part; `expected_fills` gain `adverse`.<br><br>Each phase takes the next free IR version when it merges, written only for programs that use it. Old programs keep their IR text, fingerprint, outputs, goldens and snapshots, and a compatibility fixture proves it (0036 §7's method). **W0245–W0247 judge only the new fields.** Today's `Costs(slippage=-x)` is accepted and keeps meaning what it means. | (a) **One bit that grows across phases:** a program written at phase 2 would carry the same bit as one written at phase 1 with a different layout, so a reader couldn't tell which block it has. (b) **A new cost node feeding the broker:** a fill's cost depends on its raw price and its kind, which only the broker knows, so the node could compute only half of it. |
+| D13 | Live | **The paper mirror stays a mirror** (0014 D2). The live broker reads the same series and timetable, so `backtest(live.log)` reproduces every expected fill bit for bit, and the latched values are broker state in the snapshot. Intents are unchanged, because a cost is not an order. Under any cost bit, `expected_fills` gain `adverse`, the fill's adverse move per unit, so 0031 reads the modelled cost per fill directly.<br><br>**A real-broker run (0034) sends nothing new, with one start-up check:** with `stop_triggers="quote"`, the connector must declare a stop-trigger basis of `"quote"` (0034 §3.6's capabilities list gains `stop_trigger_basis`: quote, last or mid). A run is refused at the start if the venue triggers otherwise. IBKR's US stocks trigger on the last trade; OANDA's basis is set per order, and the connector sets it. `limit_fills="quote"` needs no check, because real limits fill at their price. | (a) **No check:** a live account would trigger stops on another basis than the model, and 0031 would show the difference as unexplained slippage on every stop. (b) **Read the live spread from the venue into the model:** the model would follow the venue, and replay would break (0031 D1, 0034 D8). The user can record quotes and feed them in as a series on the *next* run. |
+| D14 | Validation | **The bull flag, in a new folder that reads the study read-only** (as 0021 §7 and 0036 §9 do), **on the owner's machine with the study's Yahoo bars** (§9). It runs the headline variants with four cost rows: today's 1c/share commission; `slippage=0.01`; `slippage_pct=0.2` against the study's `commission_pct=0.2` stand-in; and an open-heavy `by_time` timetable. It reports how many trades fall in each window, and what each row does to the average R and to the Sharpe with its interval.<br><br>**A synthetic case with known answers runs in CI.** The FX check uses 0031 phase 5's measured spreads by hour, when they exist. Nothing is bought. | **Change the bull-flag study or its shadow run:** its files are hashed, and its pre-registered rules can't change mid-run (0036 §7). |
 
 ## 3. Semantics
 
 ### 3.1 Terms
 
-For one fill: `side` is +1 for a buy, −1 for a sell; `raw` the price before costs (D2); `kind` one of market, limit, stop, close (market-on-close), liquidation, roll. On a grid, `raw` is in ticks and `price(raw) = raw · p / q` (0002). The cost fields after latching (D3) or lookup (D5), each 0 when absent:
+For one fill:
+
+- `side` is +1 for a buy and −1 for a sell.
+- `raw` is the price before costs (D2).
+- `kind` is one of market, limit, stop, close (market-on-close), liquidation, roll.
+- On a grid, `raw` is in ticks and `price(raw) = raw · p / q` (0002).
+
+The cost terms, after latching (D3) or lookup (D5). Each is 0 when absent:
 
 | Symbol | Field | Units |
 |---|---|---|
-| `adv` | today's constant `slippage + half_spread` (param 5), whole ticks on a grid | price or ticks |
-| `S`, `H` | `slippage`, `half_spread` when given as a series or timetable | price |
-| `fs`, `fh` | `slippage_pct`, `half_spread_pct`, divided by 100 (a constant's division is done in Python and stored, as `commission_pct / 100` is today; a series' or timetable's value is divided in the broker, `v / 100.0`, the same correctly rounded operation) | fraction |
-| `X`, `fx` | `stop_slippage` (series/timetable or a non-ticked constant), `stop_slippage_pct / 100`; only on stop and liquidation fills | price, fraction |
-| `Xc` | a ticked strategy's constant `stop_slippage`, whole ticks | ticks |
-| `k` | the block's `scale` (D10), 1 unless a fragility stress sets it; multiplies `S`, `H`, `X`, and the series/timetable parts of `fs`, `fh`, `fx` | — |
+| `adv` | today's constant `slippage + half_spread` (param 5), whole ticks on a grid. It can be negative today, and stays as it is. | price or ticks |
+| `A_c` | under a cost bit, on a grid: the off-grid absolute constants D9 moves out of `adv` | price |
+| `S`, `H` | `slippage`, `half_spread` given as a series or timetable | price |
+| `fs_c`, `fh_c`, `fx_c` | the constant `slippage_pct`, `half_spread_pct`, `stop_slippage_pct`, divided by 100 in Python and stored (as `commission_pct / 100` is today) | fraction |
+| `fs_s`, `fh_s`, `fx_s` | the same fields as a series or timetable, divided by 100 in the broker (`v / 100.0`, the same correctly rounded operation) | fraction |
+| `X_c`, `Xt` | a constant `stop_slippage` as a price (off a grid, or off-grid on one), and as whole ticks (`stop_slippage_ticks`, or an on-grid constant) | price, ticks |
+| `X_s` | `stop_slippage` given as a series or timetable | price |
+| `k` | the series block's `scale` (D10): 1 unless a fragility stress sets it. It multiplies **only** `S`, `H`, `X_s`, `fs_s`, `fh_s` and `fx_s`. | — |
 
 ### 3.2 The adverse move of one fill
 
-The broker computes `a`, the adverse move per unit, before 0021's impact. Without a grid, in exactly this order:
+The broker computes `a`, the adverse move per unit. Off a grid, in exactly this order:
 
 ```
-r   = abs(raw)
-f   = fs + fh                               # constant parts first, then k · series parts: f = (fs_c + fh_c) + k · (fs_s + fh_s)
-a   = adv + k · (S + H)                     # absolute parts
-a   = a + r · f                             # percent parts
-if kind in (stop, liquidation):
-    a = a + k · X + r · fx                  # D6
-fill = raw + side · (a + impact)            # 0021 unchanged; impact = 0 without capacity
+r    = abs(price(raw))
+fsum = (fs_c + fh_c) + k · (fs_s + fh_s)
+a    = (adv + k · (S + H)) + r · fsum
+if kind in (stop, liquidation) and not worst_fill:          # D6
+    fx = fx_c + k · fx_s
+    a  = (a + (X_c + k · X_s)) + r · fx
+fill = raw + side · (a + impact)                            # 0021 unchanged off a grid
 ```
 
-With the parenthesisation written out, so both engines evaluate the same operations: `fsum = (fs_c + fh_c) + k · (fs_s + fh_s)`, `a = ((adv + k · (S + H)) + r · fsum)`, then for stops `a = (a + k · X) + r · fx` where `fx = fx_c + k · fx_s`. Every operation is `+ − · /` and `abs` on `f64`, correctly rounded, identical in Rust and Python.
+Every operation is `+ − · /` or `abs` on `f64`, correctly rounded, so Rust and Python give the same result.
 
-**On a grid** (D9): the float part is everything except the constant whole ticks:
+**On a grid** (D9), everything that isn't whole ticks is summed as a float, and the sum is rounded up once:
 
 ```
-x   = k · (S + H) + |price(raw)| · fsum               (+ k · X + |price(raw)| · fx for stops)
-n   = level_to_ticks(x, p, q, up=True)   if x > 0 else 0
-a   = adv + Xc·[stop] + n                              # integers, checked against ±2^53 (the existing fill_price check)
-fill = raw + side · (a + impact)                       # in ticks, as 0021's _impact_price
+x  = (A_c + k · (S + H)) + |price(raw)| · fsum
+x  = (x + (X_c + k · X_s)) + |price(raw)| · fx              # stop and liquidation fills (D6)
+x  = x + impact_price                                        # with 0021's capacity: impact joins the float part
+n  = level_to_ticks(x, p, q, up=True)  if x > 0 else 0
+a  = adv + Xt·[stop] + n                                     # integers, checked against ±2^53 (fill_price's check)
+fill = raw + side · a
 ```
 
-`a ≥ 0` always (every term is ≥ 0 by D1, D4). **A constant series equals the constant:** a series that holds `c` everywhere gives the same bits as `slippage=c`. Off a grid the constant gives `a = c` and the series `a = (0 + 1 · (c + 0)) + r · 0 = c`, every step exact; on a grid an on-grid `c` snaps to the same whole ticks. That is a test (§8), and it lets a user moving from a constant to a series check that nothing else moved.
+Here `impact_price = price(raw) · (k_impact · sqrt(u/W))` is 0021's impact before rounding. Without any cost bit, 0021 keeps its own round-up, so an old program doesn't change. With a cost bit the rounding is truly once per fill, and `res.costs()` reports it as one line (D9).
 
-**Sizing** reads the same `a`: 0014's `_request` prices an entry at `raw ± a` with `raw` the fill's raw price (today's rule, D10 of 0021), and 0036 §3.6's decision sizing prices it at `P ± a(P)`, with `P` the close or the order's level, the latched values just read at this close, and a timetable's value at the decision bar's start (the next bar's start isn't known at the close; this only sizes, and the fill pays its own cost).
+**Ticked series.** A `Price` series with a tick type reaches the broker in tick counts (0002 §4.3; the broker's level mode 1, against mode 3 for float prices). A param per series field, `unit` (0 for price, 1 for ticks), set by the compiler from the series' type, tells the broker which it has. A tick-count value `v` joins `x` as `price(v)`. An integral count therefore snaps back to exactly itself, and a fractional one, such as `0.2 * rolling_mean(high - low, 20)` on ticked OHLC, rounds up with everything else. A float `Price` series joins `x` as it is.
 
-**Commission** is unchanged: 0014's rates on the fill price after `a` and impact.
+**Signs.** Every new term is ≥ 0 (D1, D4), so `a ≥ adv`. Today's `adv` itself may be negative and is left alone (D12).
+
+**A constant series equals the constant.** A series that holds `c` everywhere gives the same bits as `slippage=c`:
+
+- Off a grid, the constant gives `a = c`, and the series gives `a = (0 + 1 · (c + 0)) + r · 0 = c`, with every step exact.
+- On a grid, an on-grid `c` snaps to the same whole ticks.
+
+That is a test (§8). It lets a user moving from a constant to a series check that nothing else moved.
+
+**Sizing** reads the same `a` for the order's own kind:
+
+- 0014's `_request` prices an entry at `raw ± a`.
+- 0036 §3.6's decision sizing prices it at `P ± a(P, kind)`, with `P` the close or the order's level, and the latched values just read at this close.
+  - A stop entry includes D6's extra.
+  - A D7(a) limit entry has `a = 0`.
+  - A timetable is read at the decision bar's start. The next bar's start isn't known at the close, and this value is used only for sizing: the fill pays its own cost.
+- `risk(x)` still sizes from the entry's distance to the stop, **excluding the exit's costs**, including D6's extra. A stop-out therefore loses more than `x` by the exit's slippage, as it does today by `adv`, and the docs say so.
+
+**Commission** is unchanged: 0014's rates on the fill price after `a`.
 
 ### 3.3 Latching (D3, D4)
 
-The broker keeps, per series field, `latched` (initially NaN) and a flag `seen`. On each bar with prices, **after all of the bar's fills** (0036 §3.1 step 4, before its placement half):
+The broker keeps three things per series field (at most six fields): `latched` (initially NaN), a flag `seen`, and `age` (bars since the last valid value). On each bar with prices, after all of the bar's fills, at the start of the placement half (0036 §3.1 step 5; the same point in an unsplit broker's `step`):
 
 ```
 v = this close's series value
 if v is finite and v >= 0 and (field is absolute or v < 100):
-    latched = v; seen = true
+    latched = v; seen = true; age = 0
+elif seen:
+    age += 1; count W0970 (bars held, first bar, longest run)
 else:
-    count W0970 (once per backtest: the count and the first bar)
+    pass                      # warm-up: W0971 counts the entries it blocks, W0970 doesn't count it
 ```
 
-Every fill on the next bar with prices reads `latched`. An entry request at a close where any series field has `seen = false` places nothing and is counted (W0971). A bar without prices is skipped as today: no fills, and the latch doesn't move (the value at a row the instrument didn't trade describes a market the strategy couldn't trade either; the same rule as 0036 D3's expiry counter). Under 0026's `delay` (bit 6), cost series are **not** put in the delay ring: they describe the market, not an order, so a delayed order fills at the latest known cost.
+- Every fill on the next bar with prices reads `latched`.
+- An entry request is refused when any series field has `seen = false` (W0971), or has `age > max_age` (W0972). Exits always fill.
+- A bar without prices is skipped as today: no fills, and neither the latch nor `age` moves. The value at a row the instrument didn't trade describes a market the strategy couldn't trade either; it is the same rule as 0036 D3's expiry counter.
+- **Market-on-close.** It fills at bar *t*'s close and uses the value latched at *t − 1*, like every fill on bar *t*. Bar *t*'s own value is read at that close, after the fill.
+- **Delay.** Under 0026's `delay` (bit 6), cost series are **not** put in the delay ring. They describe the market, not an order, so a delayed order fills at the latest known cost.
+- **The split broker** (0036 phase 4): the series args belong to the `broker` node, whose placement half latches them. A cost series may therefore read `trade`; it reaches the fills of *t + 1*, never of *t*. A timetable's `t` belongs to the `trade` node, whose fill half looks it up. It is a fill-phase argument that depends on nothing decided at *t*'s close.
 
-The latch is written in the broker's state (one `f64` and one flag per series field, at most six), saved in snapshots and checked on load (flags 0 or 1).
+The latches, flags and ages are written in the broker's state, saved in snapshots and checked on load: a latch is finite and ≥ 0, or NaN with `seen = false`; flags are 0 or 1; ages are in range.
 
 ### 3.4 Timetables (D5)
 
-`by_time(windows, default, tz=, calendar=)` compiles to a table of rows `(start_utc, end_utc, value)` covering the program's date range, sorted, non-overlapping, with `default` filling the gaps, as 0018 compiles a calendar into bucket bounds. The broker looks up the fill bar's start `t` (the `t` argument, which the broker already takes under 0022's financing bit, added under the cost bit when a timetable is used) with a cursor that moves forward, as 0018's lookups do; a row before the table's first bound or after its last is the error 0018 D10 defines (a backtest raises naming the row; live returns a `TickError` before touching state). Windows are `[start, end)` in local time; a window that doesn't exist on a DST day (02:30 on the spring-forward night) is shortened to the instants that exist, and a repeated hour belongs to the window its local time names on both passes. Weekday filters use the local date of the window's start. A timetable value is valid by construction (W0246 checks it at compile time), so it never latches and never warns.
+**Compilation.** `by_time(windows, default, tz=, calendar=, bar=)` compiles to a table of rows `(start_utc, end_utc, value)` over the calendar's stated range (1970–2099 for `tz=` alone), sorted, non-overlapping, with `default` filling the gaps. It is stored with 0018's lossless run encoding, so a daily pattern over 130 years is a few lines, and identical inputs give identical text and fingerprint.
 
-For an intrabar fill the exact time inside the bar isn't known; the bar's start is used, and the docs say plainly that a 1-hour bar starting at 09:00 is priced at 09:00's window. On 1- and 5-minute bars, which the bull flag uses, the difference is at most one bar.
+**Lookup.** The broker looks up the fill bar's start `t` with a forward cursor, as 0018's lookups do. `t` is the timestamp argument, which the broker already takes under 0022's financing bit and gains under the series bit when a timetable is used. A row outside the range is 0018 D10's error: a backtest raises naming the row, and live returns a `TickError` before touching state.
 
-### 3.5 Quote-side triggers (D7)
+**Market-on-close.** With `bar=` given, a market-on-close is looked up at the last instant of its bar, `t + bar − 1 µs`. It fills at the end of the bar, and the bar's end is fixed by its start, so this is still known in advance. Without `bar=` it uses the start, as every other fill does, and the docs say so.
 
-With `quote_triggers=True`, for a fill bar with OHLC `o, h_b, l` (mid prices), let `h` be the half spread for that bar: `adv_h + k · H + |price(level)| · fh_total` for a limit or stop at `level`, and with `price(o)` for a market fill (`adv_h` is the constant `half_spread` part, which under D7 the block stores on its own while `adv` keeps only the constant slippage; on a grid `h` is rounded up to whole ticks, D9). `s` is the slippage part of `a` (everything in §3.2 except the half spread terms). For a buy (a sell is the mirror image: bid `mid − h`, comparisons reversed):
+**Local-time rules.**
 
-| Order | Condition on the bar | Fill |
+- Windows are `[start, end)` in local time.
+- A window that doesn't exist on a DST day (02:30 on the spring-forward night) shrinks to the instants that do exist.
+- A repeated hour belongs to the window its local time names, on both passes.
+- Weekday filters use the local date of the window's start.
+
+A timetable value is valid by construction (W0246 checks it at compile time), so it never latches and never warns.
+
+**What real timestamps do to it.**
+
+- An intrabar fill's exact time isn't known, so the bar's start is used. On the 1- and 5-minute bars the bull flag uses, that is off by at most one bar.
+- Bars stamped at their close are one bar late against every window. 0018 §3.6 says to shift them to their start.
+- Irregular bars (range or volume bars) stamped at their close carry information in their end time, which is lookahead. They must be stamped at their start.
+- Daily bars stamped at midnight always get the window that contains midnight, usually `default`. W0973 catches a timetable that never matches any row.
+
+### 3.5 Quote-side fills (D7)
+
+Take a fill bar with OHLC `o, hb, l, c` (mid prices). Under D7 the half spread splits into two roles:
+
+- **The trigger offset** `h(y) = (adv_h + k · H) + |price(y)| · (fh_c + k · fh_s)` at a price `y`. Here `adv_h` is the constant half spread, which the fill-kind bit stores on its own while `adv` keeps the constant slippage. On a grid, `h(y)` is rounded up once, on its own, as a trigger offset rather than a cost (D9).
+- **The fill's adverse move:** as in §3.2, with the half-spread terms counted only where the table below says so.
+
+`s` is the slippage part of §3.2: everything except the half-spread terms, including D6 for stops. For a buy:
+
+| Order | Condition on the bar | Fill (one round-up of the adverse move per fill on a grid) |
 |---|---|---|
-| market at the open | — | `o + h + s` (today's price) |
-| buy limit `L` | `o + h ≤ L` | `o + h` (a gap through: the ask at the open, better than `L`) |
-| | `l + h ≤ L < o + h` | `L`, no slippage |
-| | `l + h > L` | nothing |
-| buy stop `S` (an entry, or a short's bracket stop) | `o + h ≥ S` | `o + h + s` (+ D6) |
-| | `h_b + h ≥ S > o + h` | `S + s` (+ D6) |
-| | `h_b + h < S` | nothing |
-| market-on-close | — | `c + h + s` |
+| market at the open | — | `o + a`: today's price, half spread and slippage at the open |
+| buy limit `L`, D7(a) | `o + h(L) ≤ L` | `o + h(o)`, rounded: the ask at the open, a gap through the limit, at or better than `L` |
+| | `l + h(L) ≤ L < o + h(L)` | `L` exactly, with no spread, slippage or impact (capacity is refused, W0247) |
+| | `l + h(L) > L` | nothing |
+| buy stop `S`, D7(b): an entry, or a short's bracket stop | `o + h(o) ≥ S` | `o + [h(o) + s]`: a gap, at the open's ask plus slippage, rounded once |
+| | `hb + h(S) ≥ S > o + h(o)` | `S + s`, no spread |
+| | `hb + h(S) < S` | nothing |
+| buy stop-limit `S ≤ L` (0036 D2), with (b) | `o + h(o) > L` | triggered: becomes the limit at `L`, filled by (a)'s rows if (a) is on, else by 0036's |
+| | `S ≤ o + h(o) ≤ L` | `min(o + [h(o) + s], L)`: **capped at `L`**, so a stop-limit never pays more than its limit |
+| | `hb + h(S) ≥ S > o + h(o)` | `min(S + s, L)` |
+| market-on-close | — | `c + a` |
 
-A long's target is a sell limit: it needs the bid `h_b − h ≥ T` and fills at `T` exactly; a long's stop is a sell stop: it triggers when `l − h ≤ S`, fills at `S − s`. The path order (0036 §3.4's polyline open → E1 → E2 → close) is the mid's; shifting a whole bar by the constant `h` doesn't change which extreme comes first, so the polyline rule and `tv_exit_fill`'s tie rule carry over unchanged. A stop-limit (0036 D2) triggers as the stop and, once triggered, works as the limit. 0022's liquidation level keeps its own rule (checked on the mid's adverse extreme, filled with `a` as today), because it models the venue's mark price, not the trader's quote. 0021's volume cap is unchanged.
-
-Compared with today: a buy limit that the mid touches but the ask doesn't (`l ≤ L < l + h`) no longer fills; one that fills, fills at `L` instead of `L + adv`. A stop fires when the mid is `h` away from it, at `S + s` instead of `S + adv`. On average a limit-heavy strategy fills less often and better, a stop-heavy one a little sooner.
+- **A sell is the mirror image:** bid `mid − h`, comparisons reversed, the cap a floor.
+- **A long's brackets.** Its target is a sell limit: it needs the bid `hb − h(T) ≥ T` and fills at `T` exactly. Its stop is a sell stop: it triggers when `l − h(S) ≤ S` and fills at `S − s`.
+- **The path order.** 0036 §3.4's polyline (open → E1 → E2 → close) follows the mid. Shifting a whole bar by a constant doesn't change which extreme comes first, and `h` differs between levels only through its percentage part, so the order of the polyline's points is the mid's. `tv_exit_fill`'s tie rule carries over.
+- **Liquidation.** 0022's level keeps its own rule: it is checked on the mid's adverse extreme and filled with `a` as today, because it models the venue's mark price, not the trader's quote.
+- **Changes against today.** A buy limit that the mid touches but the ask doesn't (`l ≤ L < l + h`) no longer fills, and one that does fill fills at `L` instead of `L + adv`. A stop triggers when the mid is `h` away from it, and fills at `S + s` instead of `S + adv`. Overall, a limit-heavy strategy fills less often and better, and a stop-heavy one a little sooner and slightly cheaper. The cheaper stop fill is right only where stops really trigger on the quote (D7, D13).
 
 ### 3.6 Causality
 
-Every value a fill on bar *t* reads is one of: a latched series value from a close at or before *t − 1* (§3.3); a timetable value at bar *t*'s start time, a function of the clock only, compiled before the run (§3.4); constants. W0106 and 0036 D12 are untouched: cost series are read in the broker's placement half, after the fills, so a cost series may read `trade` (0036 D9) without forming a loop (it reaches the fills of *t + 1*, never of *t*). The existing causality test (change any input after *t*: nothing at or before *t* changes) covers it, and a stronger hand case pins the one point that matters here: changing a cost series at row *t* changes no fill on rows ≤ *t*.
+Every value a fill on bar *t* reads is one of:
+
+- a latched series value from a close at or before *t − 1* (§3.3);
+- a timetable value at bar *t*'s start (or its end, for a market-on-close with `bar=`), a function of the clock alone, compiled before the run (§3.4);
+- constants.
+
+W0106 and 0036 D12 are untouched. The existing causality test covers it: change any input after *t*, and nothing at or before *t* changes. A stronger hand case pins the point that matters here: changing a cost series at row *t* changes no fill on rows ≤ *t*.
 
 ### 3.7 Invariants
 
-On every run: `side · (fill − raw) ≥ 0` for every fill without D7, and with D7 for every non-limit fill; with D7 a buy limit never fills above its level, a sell limit never below; a latched value is always one the series held at an earlier close with prices; no entry before every series field has a valid value; `a` with every field at 0 is today's `adv` bit for bit.
+On every run, with today's `adv ≥ 0`:
+
+- `side · (fill − raw) ≥ 0` for every fill (a D7(a) limit's fill is its raw level, and the open's quote on a gap).
+- With D7(a), a buy limit never fills above its level and a sell limit never below it.
+- A stop-limit never fills beyond its limit.
+- A latched value is always one the series held at an earlier close with prices.
+- No entry is placed before every series field has a valid value, or while a value is older than `max_age`.
+- `a` with every new field at 0 is today's `adv`, bit for bit.
 
 ## 4. API
 
 ```python
-from weir import strategy, Orders, Costs, Price, Ratio, Volume, by_time, rolling_mean, lag
+from weir import strategy, Orders, Costs, Price, Ratio, Volume, by_time, rolling_mean
 
 open_heavy = by_time([("09:30", "09:45", 0.03),          # dollars a share, New York time
                       ("09:45", "10:30", 0.02)],
@@ -167,113 +279,224 @@ open_heavy = by_time([("09:30", "09:45", 0.03),          # dollars a share, New 
 def flag(open: Price, high: Price, low: Price, close: Price, volume: Volume) -> Orders:
     ...
 
-# FX: a measured spread column, read at each close for the next bar's fills (D3), and the rollover widening
-fx_costs = Costs(half_spread=spread_col / 2,                               # a Price series, the latest known
+# FX on mid bars: a recorded spread column, read at each close for the next bar's fills (D3),
+# the rollover widening (D5), and both quote-side options (D7)
+fx_costs = Costs(half_spread=spread_col / 2,
                  slippage=by_time([("16:55", "18:05", 0.0004)], default=0.00005, calendar="FX"),
-                 quote_triggers=True)                                       # D7: limits fill at their price
+                 limit_fills="quote", stop_triggers="quote", max_age=12)
 
 # Volatility-scaled slippage: a fifth of the recent average bar range, known at the decision close
+# (on ticked OHLC this series is in ticks; §3.2 converts it)
 vol_costs = Costs(slippage=0.2 * rolling_mean(high - low, 20))
 ```
 
 | Field | Accepts | Meaning |
 |---|---|---|
-| `slippage`, `half_spread` | constant, `Price` series, `by_time` | D3, D5; a constant stays in `adv` (today) |
+| `slippage`, `half_spread` | constant, `Price` series, `by_time` | D3, D5. A constant on the grid (or off a grid) stays in `adv`, as today. |
 | `slippage_ticks`, `half_spread_ticks` | integer constant | today's, unchanged |
 | `slippage_pct`, `half_spread_pct` | constant, `Ratio` series (percent), `by_time` | D1 |
-| `stop_slippage`, `stop_slippage_pct` | as above; `stop_slippage_ticks` an integer | D6 |
-| `quote_triggers` | bool, default False | D7 |
+| `stop_slippage`, `stop_slippage_pct`, `stop_slippage_ticks` | as above; `_ticks` an integer | D6 |
+| `limit_fills`, `stop_triggers` | `"mid"` (default) or `"quote"` | D7 (a), (b) |
+| `max_age` | positive integer, bars, or None | D4 |
 | `commission_*` | constants | unchanged (D8) |
 
-`by_time(windows, default, *, tz=None, calendar=None, weekdays=None)`: `windows` a list of `(start, end, value)` with `"HH:MM"` local times (`end < start` crosses midnight) or `(start, end, value, weekdays)`; one of `tz` (a 24/7 market) or `calendar` (an 0018 calendar, whose zone it uses). Values are in the field's units. `Costs.describe()` prints every field with its kind (constant, series, timetable) for `weir explain`.
+**`by_time`.** `by_time(windows, default, *, tz=None, calendar=None, bar=None)`:
 
-**Results.** `res.bars` gains, under the cost bit, `cost_slip` (the adverse move per unit of the bar's first fill, price units) and `cost_slip2` (the second exit slot's, with 0016's slots), filled NaN on bars with no fill; `res.trades` gains `entry_adverse` and `exit_adverse`. `res.costs()` (new, Python, derived from those columns and the quantities) breaks the money paid into commission, slippage and spread, stop extra, and impact, by trade and in total, so a user sees what the timetable cost. `step.expected_fills` gain `adverse` (D13).
+- `windows` is a list of `(start, end, value)` with `"HH:MM"` local times (`end < start` crosses midnight), or `(start, end, value, weekdays)`.
+- Give one of `tz` (a 24/7 market, range 1970–2099) or `calendar` (an 0018 calendar, whose zone and range it uses).
+- `bar` prices a market-on-close at its bar's end.
+- Values are in the field's units.
 
-**Warnings.** Compile: **W0245** a cost field's value is invalid (a constant negative, non-finite or, for a percent field, ≥ 100; a series of the wrong type; a series or timetable together with the same field's `_ticks`); **W0246** a timetable is invalid (overlapping windows, an unknown zone or calendar, a value that W0245 would refuse, a date range that doesn't cover the data); **W0247** a combination refused for now (a new cost field on a `@portfolio` before phase 4, `quote_triggers` with 0026's `worst_fill`, which already prices at the bar's worst point and would add the spread twice). W0248 and W0249 are kept. Runtime: **W0970** invalid series values held at the last valid one; **W0971** entries not placed because a cost series had no valid value yet. W0972–W0975 are kept. W0215 (0020) gains the absolute cost fields: an absolute slippage computed from an adjusted price is on the wrong scale (a percent field is a ratio and is fine).
+`Costs.describe()` prints every field with its kind (constant, series or timetable) for `weir explain`.
+
+**Equality.** `Costs` becomes `@dataclass(frozen=True, eq=False)` with its own `__eq__` and `__hash__` over a canonical key: constants by value, series by their node's fingerprint, timetables by their table text. No `Expr.__eq__` is called, which would return an `Expr` whose truth value raises W0304. A `Costs` of constants compares and hashes exactly as today.
+
+**Results.**
+
+- Under a cost bit, `res.bars` gains one adverse column per broker slot: `entry_adverse`, and one per exit slot following 0036 D15's count (`exit_adverse`, `exit2_adverse`, `exit3_adverse`, …). Each is the adverse move per unit as charged, in price units, and NaN when its slot is empty.
+- Under the series bit, `res.bars` also gains one column per series field with the value latched for this bar's fills (`cost_slippage`, `cost_half_spread`, `cost_slippage_pct`, …). Walk-forward and the replay matcher read these.
+- `res.trades` keeps one row per position. The adverse moves per fill go in its fill legs (0036 D14's legs, one per fill), so pyramids and partial exits are covered.
+- `res.costs()` (new, in Python) breaks the money paid into commission, slippage, spread, stop extra, impact and `rounding`, by trade and in total, from the slot columns and quantities. The parts sum to the account's total costs exactly.
+- `step.expected_fills` gain `adverse` under a cost bit (D13).
+
+**Codes.** Compile codes W0245–W0247 are errors; W0248 is a warning.
+
+- **W0245:** a new cost field's value is invalid. That is a constant that is negative or non-finite (or ≥ 100 for a percent field), a series of the wrong type, a series or timetable together with the same field's `_ticks`, an unknown `limit_fills` or `stop_triggers` value, or a `max_age` that isn't a positive integer. Today's fields are not judged by it.
+- **W0246:** a timetable is invalid: overlapping windows, an unknown zone or calendar, or a value W0245 would refuse.
+- **W0247:** a combination refused for now: a new cost field on a `@portfolio` before phase 4, or `limit_fills="quote"` with `capacity=`.
+- **W0248:** a constant percent below 0.001, which looks like a fraction.
+- W0249 is kept.
+
+Runtime warnings:
+
+- **W0970:** invalid series values held at the last valid one: the count, the first bar, and the longest run.
+- **W0971:** entries refused because a cost series had no valid value yet.
+- **W0972:** entries refused by `max_age`.
+- **W0973:** a timetable none of whose windows contains any row's start.
+- **W0974:** a percent series all of whose valid values are below 0.001.
+- W0975 is kept.
+
+**0020's W0215** gains the absolute cost fields, because an absolute slippage computed from an adjusted price is on the wrong scale (a percent field is a ratio, and is fine). That lands when 0020's W0215 is built; 0020 is approved but not built.
 
 ## 5. Engine plan
 
-### 5.1 Python reference (`orders.py`, `engine_py.py`, `ticks.py`, `clock.py`)
+### 5.1 Python reference (`orders.py`, `engine_py.py`, `ticks.py`, `calendars.py`, `sweep.py`)
 
-- `orders.py`: `Costs` gains the fields (§4), each holding a constant, an `Expr` or a `TimeTable`; `_adverse_cost` keeps building `adv` from the constant absolute fields exactly as today, so a strategy using none of the new fields builds today's broker line. `Strategy._broker` sets the cost bit when any new field is present and appends its block: params (`scale`, the constant fractions `fs_c`, `fh_c`, `fx_c`, `Xc` or `X_c`, `quote_triggers` and, when it is on, the constant half spread split out of `adv` (§3.5), a field mask saying which fields are series and which are timetables, the timetable ids), args (one per series field, in the fixed order `S, H, fs, fh, X, fx`, then `t` when a timetable is used and financing hasn't already added it), and outputs (`cost_slip`, `cost_slip2` when the broker has a second slot). W0245–W0247; `res.costs()`; `fills()` and `trades_from_bars` read the new columns.
-- `by_time` and `TimeTable` in `clock.py`, compiled with 0018's calendar machinery into the table of §3.4.
-- `engine_py.Broker`: one method, `_adverse(raw, kind)`, replaces every read of `self.adv` (in `_request`, `_open`, `_close`, the limit and stop paths, `_impact_price`, liquidation). Without the bit it returns `self.adv`, so the unflagged broker is literally today's arithmetic. `_latch()` runs at the start of the placement half (0036 §3.1 step 5; in an unsplit broker the same point of `step`). With `quote_triggers`, the limit and stop trigger tests take `h` (§3.5). `_STATE` gains the latches and flags under the bit.
-- `sweep._cost_spec` refuses a program with the cost bit (D11), naming the field.
-- `diagnostics.py`: the five codes with `weir explain` texts.
+- **`orders.py`.**
+  - `Costs` gains the fields (§4) and its canonical-key equality. `_adverse_cost` keeps building `adv` from the constant absolute fields exactly as today, so a strategy using none of the new fields builds today's broker line.
+  - `Strategy._broker` sets each group's bit and appends its block in bit order:
+    - **percent:** params `fs_c`, `fh_c`;
+    - **series:** params `scale`, a field mask (series or timetable), a `unit` per series field, the timetable ids, `max_age`; args one per series field in the fixed order `S, H, fs, fh, X, fx`, then `t` when a timetable is used and financing hasn't already added it; outputs the latched-value columns;
+    - **fill-kind:** params `fx_c`, `X_c`, `Xt`, `adv_h`, `limit_fills`, `stop_triggers`.
+  - Under any bit, the per-slot adverse outputs and `A_c`. W0245–W0248, `res.costs()`, and `fills()` and `trades_from_bars` reading the new columns.
+- **`by_time` and `TimeTable`** in `calendars.py`, compiled with 0018's machinery and run encoding into §3.4's table.
+- **`engine_py.Broker`.**
+  - One method, `_adverse(raw, kind)`, replaces every read of `self.adv`: in `_request`, `_open`, `_close`, the limit and stop paths, `_impact_price`, and liquidation. Without a bit it returns `self.adv` and leaves 0021's rounding alone, so the unflagged broker is literally today's arithmetic.
+  - `_latch()` runs at the start of the placement half.
+  - D7 changes the limit and stop trigger tests (§3.5).
+  - `_STATE` gains the latches, flags and ages under the series bit.
+- **`sweep._Holdings` and `_cost_spec`** read the latched-value columns at the boundary row, and the timetable at the next period's first bar (D11).
+- **`diagnostics.py`:** the new codes, with `weir explain` texts.
 
-### 5.2 Rust (`broker.rs`, `calendar.rs`, `ir.rs`)
+### 5.2 Rust (`broker.rs`, `calendar.rs`, `ir.rs`, `stream.rs`)
 
-- `Broker`: the block's params as fixed fields; `latched: [f64; 6]`, `seen: [bool; 6]`; `fn adverse(&self, raw, kind) -> f64` with §3.2's arithmetic; the tick path through the existing `TickScale::level_to_ticks(x, up=true)` and `fill_price`'s ±2^53 check. Timetables reuse `calendar.rs`'s table type and forward cursor. No allocation on the tick path (the tables are built at load), no new panic; the module's lints stay. `load` checks the latches (finite and ≥ 0, or NaN with `seen = false`) and the flags.
-- `ir.rs`: the cost bit at its IR version (next free at merge); `check_version` refuses it below; the broker's argument count follows the mask, checked against the line; the refused-version golden moves up.
+- **`Broker`.**
+  - The blocks' params as fixed fields; `latched: [f64; 6]`, `seen: [bool; 6]`, `age: [u32; 6]`.
+  - `fn adverse(&self, raw, kind) -> f64` with §3.2's arithmetic, on the tick path through the existing `TickScale::level_to_ticks(x, up=true)` and `fill_price`'s ±2^53 check.
+  - Timetables reuse `calendar.rs`'s table type, decoder and forward cursor.
+  - No allocation on the tick path (tables are built at load) and no new panic; the module's lints stay.
+  - `load` checks the latches, flags and ages.
+- **`ir.rs`:** each bit at its IR version (next free at merge). `check_version` refuses a bit below its version. The broker's argument count follows the mask and is checked against the line. The refused-version golden moves up.
+- **The split broker** (0036 phase 4): the series args are `broker`'s and `t` is `trade`'s (§3.3). The parser checks it.
 - **C ABI:** nothing new beyond the output columns, which `weir.h` and `docs/rust.md` list.
 
 ### 5.3 Panels and sleeves
 
-Each lane is its own broker with its own series values, so per-instrument costs need nothing new. A timetable is per program (one zone); a panel spanning zones uses one strategy per zone, as 0018 already requires for calendars.
+Each lane is its own broker with its own series values, so per-instrument costs need nothing new. A timetable is per program, with one zone; a panel spanning zones uses one strategy per zone, as 0018 already requires for calendars.
 
 ## 6. Where this meets other designs
 
-- **0002 (fixed point).** D9's one round-up per fill uses §4.4's snap and directional rounding, against the trader, as 0021's impact does. Constant tick fields stay whole ticks.
-- **0014 (order layer).** Phase 5's "slippage applies to limit fills too" stays the default; D7 is the opt-in alternative. The replay matcher (0014 §6) learns `quote_triggers` (the trigger offset `h`) and reads `cost_slip` so it can reproduce fills from the logged columns.
-- **0015 (portfolio).** Phase 4 (D11): rebalance fills at `open ± a(open)` with the latched values; the cost solve prices percentages at the decision close.
-- **0016 (two exits).** The second slot gets `cost_slip2`; a reversal's two legs at the same open use the same latched values and differ only by their kinds (both market).
-- **0020 (adjusted prices).** W0215 gains the absolute cost fields (§4).
-- **0021 (capacity).** Impact is added after `a`, from the same `price(raw)`; `a` replaces `adv` in `raw ± (adv + impact)` and in the sizing price. 0021 D9's "`k` as a series" would use this design's latch unchanged (§11).
-- **0022 (margin).** A liquidation is a stop-kind fill: D6 applies; the fee is unchanged. D3's initial-margin cut prices the entry at `raw ± a`, as it prices it at `raw ± adv` today.
-- **0026 (fragility).** D10's `scale` param multiplies the series and timetable parts; constants are scaled as today. `worst_fill` changes `raw` (so a percentage is of the worst price); with `quote_triggers` it is refused (W0247). `delay` doesn't delay cost series (§3.3).
-- **0031 (reconciliation).** Its measured adverse move against `raw` (0031 D5) is exactly §3.2's `a` plus impact, now per fill from `adverse` instead of a constant. D10's new forms. Under `quote_triggers` a limit's modelled `a` is 0, so 0031 reports limit fills against their level and doesn't fit a spread from them; the spread comes from market and stop fills (or recorded quotes, 0031 D7).
-- **0034 (paper trading).** Nothing new is sent (D13). A run's start-up check doesn't change; a timetable's date range must cover the run (the runner rebuilds it as it rebuilds 0018's calendar tables).
-- **0036 (order layer v2).** Stop and stop-limit entries are stop-kind fills (D6) with raw at the level, or the open on a gap (D2); §3.6's decision sizing uses `a(P)` with the latched values (§3.2); the split broker latches in its placement half, so a cost series may read `trade`; `trail` and `Breakeven(moves="stop")` stops are stop-kind. With D7 and 0036 D6 (fill-bar brackets), the brackets' trigger offset uses the same `h` on the rest of the path.
-- **0037 (account rules).** Costs are costs: daily loss and drawdown include them as they include today's. A forced flatten is a market fill (not D6).
-- **0038 (futures rolls).** Roll legs are market fills at the next open with the latched values, or `roll_costs=`'s own fields, which accept the same kinds. A timetable keyed on CME's zone prices a roll at the session's open window if that is when it fills.
+- **0002 (fixed point).** D9 uses §4.4's snap and an upward rounding of costs. That follows 0021's impact, not 0002 D7, which rounds levels by the direction the price must move and leaves fills unrounded. Constant tick fields stay whole ticks.
+- **0014 (order layer).** Phase 5's "slippage applies to limit fills too" stays the default, and D7(a) is the opt-in alternative. The replay matcher (0014 §6) learns D7's offsets, and reads the latched-value and slot columns so it can reproduce fills from the log.
+- **0015 (portfolio).** Phase 4 (D11): rebalance fills at `open ± a(open)` with the latched values, and the cost solve prices percentages at the decision close.
+- **0016 (two exits).** Each slot has its adverse column. A reversal's two legs at the same open use the same latched values and are both market fills.
+- **0017 (sweeps).** Walk-forward's holdings switch cost is priced with the latched values at the boundary (D11).
+- **0018 (timeframes).** Timetables are calendar tables over the calendar's range (D5). W0973 is W0244's counterpart. Close-stamped bars are shifted, as §3.6 there says.
+- **0020 (adjusted prices).** W0215 gains the absolute cost fields when it is built (§4).
+- **0021 (capacity).** Without a cost bit, nothing changes. With one, impact joins D9's single round-up on a grid. `a` replaces `adv` in the fill and the sizing price. D7(a) with capacity is refused (W0247). 0021 D9's "`k` as a series" could reuse §3.3's latch unchanged (§11). The carried rest is a market fill.
+- **0022 (margin).** A liquidation is a stop-kind fill, so D6 applies, outside `worst_fill`. The fee is unchanged. D3's initial-margin cut prices the entry at `raw ± a`.
+- **0026 (fragility).** D10 amends D5's list of multiplied fields. `scale` multiplies series and timetables only. `worst_fill` changes `raw`, so a percentage is of the worst price, and D6 is not charged on top. With D7(b) the `worst_fill` row is "not run" (W0923). `delay` doesn't delay cost series (§3.3).
+- **0031 (reconciliation).** Its measured adverse move against `raw` (0031 D5) is exactly §3.2's `a`, now per fill from `adverse` instead of a constant. D10 adds its new forms. Under D7(a) a limit's modelled `a` is 0, so 0031 reports limit fills against their level and fits no spread from them. The spread comes from market and stop fills, or from recorded quotes (0031 D7).
+- **0034 (paper trading).** The capability `stop_trigger_basis` and the start-up check for D7(b) (D13). Timetables need no rebuild, because their range is the calendar's (D5).
+- **0036 (order layer v2).**
+  - Stop and stop-limit entries are stop-kind fills (D6), with `raw` at the level, or the open on a gap (D2). §3.5 caps a stop-limit at its limit under D7(b).
+  - §3.6's decision sizing uses `a(P, kind)`.
+  - The split broker latches in `broker` and looks timetables up in `trade` (§3.3).
+  - `trail` and `Breakeven(moves="stop")` stops are stop-kind.
+  - With D7 and 0036 D6 (fill-bar brackets), the brackets' trigger offset uses the same `h` on the rest of the path.
+  - Adverse columns follow D15's slot count.
+- **0037 (account rules).** Costs are costs: daily loss and drawdown include them as they include today's. A forced flatten is a market fill, not D6.
+- **0038 (futures rolls).** Roll legs are market fills at the next open. Under 0038 D5 they pay the strategy's `Costs`, which now includes its latched values and timetables. `roll_costs=` stays as 0038 approved it (constants), and this design doesn't extend it. A timetable on CME's calendar prices a roll by its fill bar's start.
 
 ## 7. Compatibility
 
-- **Old programs** (no new field): no new param, arg, output, state or op; `adv` is computed exactly as today; same IR version, text, fingerprint, outputs, goldens and snapshots. The compatibility fixture (written on `main` before phase 1, 0016 §10's method: saved text and `to_text()` of a random corpus, outputs and trades on both engines, integer random-walk prices) is checked unchanged after every phase.
-- **New programs** are written at the IR version of the newest feature they use; an older engine says "upgrade" (0006 D2).
-- **Python:** `Costs(...)` with only today's fields behaves exactly as today, including W0405's messages for tick costs. `Costs` stays a frozen dataclass; fields that hold an `Expr` make it unhashable only where it already holds one.
-- **The bull-flag shadow run** isn't touched: its pre-registered `Costs(commission_per_unit=0.01)` builds today's program. Each phase changes the engine library's hash in `days.csv` (recorded by design there), not the rules fingerprint.
+- **Old programs** (no new field) get no new param, arg, output, state or op. `adv` is computed exactly as today, negative values included, and 0021's rounding is unchanged. They keep the same IR version, text, fingerprint, outputs, goldens and snapshots. The compatibility fixture is written on `main` before phase 1, by 0016 §10's method: saved text and `to_text()` of a random corpus, outputs and trades on both engines, integer random-walk prices. It is checked unchanged after every phase.
+- **New programs** are written at the IR version of the newest bit they use. An older engine says "upgrade" (0006 D2).
+- **Python.** `Costs(...)` with only today's fields behaves exactly as today, including W0405 for off-grid tick costs (relaxed only under a cost bit, D9), and including equality and hashing.
+- **The bull-flag shadow run** isn't touched. Its pre-registered `Costs(commission_per_unit=0.01)` builds today's program. Each phase changes the engine library's hash in `days.csv` (recorded by design there), not the rules fingerprint.
 
 ## 8. Testing
 
-- **The guarantees on random programs** (0014 phase 3's, 0016's and 0036's generators, extended): random cost fields of every kind (constants, series laced with NaN, zeros, negatives and runs of invalid values, timetables with windows crossing midnight and DST changes in New York, London and Sydney), on and off coarse grids, with and without D6, D7, 0021, 0022, sleeves. Each corpus **asserts its features fire often**: fills whose `a` has a non-zero percent part, fills where the latched value changed between an order's decision and its fill, invalid values held (W0970), entries refused before the first valid value (W0971), fills inside a timetable window and at its edges, stop-kind fills with D6's extra, gap fills priced at the open, and under D7 limits the mid touched that didn't fill, limits that filled without the mid reaching them, and stops triggered before the mid reached them. Then, bit for bit on every output: **Rust == Python**; **batch == live** (`Stream`, the Python row schedule, `backtest(live.log)`, a snapshot taken and restored mid-run); **causality** (any input after *t*, and specifically the cost series at *t*, changes nothing at or before *t*).
-- **Equalities:** a constant series equals the constant field (§3.2), on and off a grid; a timetable with one window covering everything equals its value as a constant; every new field at 0 equals today's broker; `scale = 1` equals no scale, `scale = 2` equals hand-doubled series.
-- **Invariants** (§3.7) on every run, plus `final equity = capital + Σ trade P&L + open mark` and `res.costs()`'s parts summing to the account's total costs exactly (in `Fraction`).
-- **Hand cases,** values written out, both engines: a percent slippage on a gap open; on a negative price; on a grid where `x` sits a few ulps over a tick (snapped, not a tick more); a series invalid for three bars then valid; an entry at the first bar with no valid value yet; a resting limit placed with one spread value and filled ten bars later with another; a bar without prices between decision and fill (the latch doesn't move); a timetable at 09:30 on the day after a DST change, and at a window crossing midnight on a Sunday FX open; D6 on a trailing stop, a stop entry gapped through, a liquidation, and not on a target; §3.5's table row by row for a buy and a sell, on and off a grid, including a limit the mid touches and the ask doesn't; 0026's `delay` with a cost series that changes during the delay.
-- **Replay** (0014 §6): the naive matcher learns D7's offset and reproduces the trade list from intents, bars and the cost columns.
-- **Planted bugs,** each caught and reverted, in both engines: the series read at the fill bar (lookahead); the latch updated on a bar without prices; an invalid value latched as 0; the percent of the fill price after costs; the percent of the signed price; per-component tick rounding; rounding down; the snap skipped; the timetable looked up in UTC instead of local time; DST off by an hour; the bar's end used instead of its start; D6 charged on a target; D6 not charged on a gap; under D7 a limit charged slippage; `h` added for a sell instead of subtracted; the scale not applied to series; cost series put in 0026's delay ring; `stop_slippage` charged twice on a stop-limit that filled as a stop.
+- **The guarantees on random programs.** The generators are 0014 phase 3's, 0016's and 0036's, extended with:
+  - random cost fields of every kind: constants; series laced with NaN, zeros, negatives and runs of invalid values; ticked and float series; timetables with windows crossing midnight and DST changes in New York, London and Sydney;
+  - coarse grids and no grid, `max_age`, each D7 option alone and both, with and without D6, 0021, 0022 and sleeves.
+
+  **Each corpus asserts that its features fire often:**
+  - fills whose `a` has a non-zero percent part;
+  - fills where the latched value changed between an order's decision and its fill;
+  - values held (W0970), entries refused in warm-up (W0971) and by age (W0972);
+  - fills inside a timetable window and at its edges;
+  - stop-kind fills with D6's extra, and gap fills priced at the open;
+  - bars with three or more fills (each slot's adverse column used);
+  - under D7: limits the mid touched that didn't fill, limits that filled without the mid reaching them, stops triggered before the mid reached them, and stop-limits capped at their limit.
+
+  Then, bit for bit on every output: **Rust == Python**; **batch == live** (`Stream`, the Python row schedule, `backtest(live.log)`, and a snapshot taken and restored mid-run); **causality** (any input after *t*, and specifically the cost series at *t*, changes nothing at or before *t*).
+- **Equalities:**
+  - a constant series equals the constant field (§3.2), on and off a grid;
+  - a timetable with one window covering everything equals its value as a constant;
+  - every new field at 0 equals today's broker;
+  - `scale = 1` equals no scale, and `scale = 2` equals hand-doubled series;
+  - `costs_x2` scales each field exactly once (a non-ticked constant `stop_slippage` doubles, not quadruples);
+  - walk-forward's switch cost with a constant series equals today's.
+- **Invariants** (§3.7) on every run, plus `final equity = capital + Σ trade P&L + open mark`, and `res.costs()`'s parts, `rounding` included, summing to the account's costs exactly (in `Fraction`).
+- **Hand cases,** values written out, on both engines:
+  - percent slippage on a gap open, on a negative price, and on a grid where `x` sits a few ulps over a tick (snapped, not a tick more);
+  - a half-tick spread on a one-tick grid, alone and with half a tick of slippage;
+  - a ticked series with a fractional tick mean;
+  - a series invalid for three bars and then valid; warm-up NaNs (W0971, no W0970); `max_age` blocking an entry and not an exit;
+  - a resting limit placed with one spread value and filled ten bars later with another;
+  - a bar without prices between decision and fill (the latch doesn't move);
+  - a market-on-close using *t − 1*'s value, and a timetable with `bar=` pricing it at the bar's end;
+  - a timetable at 09:30 the day after a DST change, at a window crossing midnight on a Sunday FX open, and on midnight-stamped daily bars (W0973);
+  - D6 on a trailing stop, a stop entry gapped through, a liquidation, and not on a target, a carried rest or a `worst_fill` stop;
+  - §3.5's table row by row for a buy and a sell, on and off a grid, including a limit the mid touches but the ask doesn't, and a stop-limit whose `o + h + s` exceeds `L`;
+  - 0026's `delay` with a cost series that changes during the delay;
+  - 0021's impact with a cost bit (one round-up) and without one (today's);
+  - `Costs` equality and hashing with a series field.
+- **Replay** (0014 §6): the naive matcher learns D7's offsets and reproduces the trade list from the intents, the bars and the cost columns.
+- **Planted bugs,** each caught and reverted, in both engines:
+  - lookahead and latching: the series read at the fill bar; the latch updated on a bar without prices; an invalid value latched as 0; warm-up counted as held;
+  - percentages: of the fill price after costs; of the signed price;
+  - rounding: per-component tick rounding; rounding down; the snap skipped; a tick-count series read as a price;
+  - timetables: looked up in UTC instead of local time; DST off by an hour; the bar's end used for an ordinary fill;
+  - D6: charged on a target; not charged on a gap; charged on top of `worst_fill`;
+  - D7: a limit charged slippage; `h` added for a sell instead of subtracted; a stop-limit not capped; a gapped stop's `h` taken at the level;
+  - scaling: `scale` applied to a constant; the scale missing from series;
+  - other: cost series put in 0026's delay ring; the walk-forward switch priced with today's constant.
 - **Compatibility** (§7) and **new goldens** per phase, never regenerated, named at merge.
-- **Benchmarks:** a bracketed strategy with all fields as series against constants, 1M and 10M bars, both engines, reported in `bench/results.md` (expected small: a few multiplications per fill, not per bar).
+- **Benchmarks:** a bracketed strategy with all fields as series against constants, on 1M and 10M bars, both engines, reported in `bench/results.md`. The cost is expected to be small: a few multiplications per fill, not per bar.
 
 ## 9. Validation
 
-- **Synthetic, in CI:** a strategy with known fills on hand-built bars, where each row of §3.2 and §3.5 contributes a known amount; a random-walk market with a planted time-of-day spread, where a backtest with the true timetable reproduces the planted costs exactly and a constant at the planted average misstates them by a known amount per window.
-- **The bull flag** (phase 2, on the owner's machine with the study's Yahoo bars; nothing is bought). A new folder, `case-studies/costs-over-time/`, imports `case-studies/bull-flag/`'s pattern and study code read-only and reruns the headline pattern on both timeframes with these cost rows: (1) the study's `commission_per_unit=0.01`; (2) `slippage=0.01`, the same cent moving the fill price, so stops, targets and R see it; (3) `slippage_pct=0.2` against the study's `commission_pct=0.2` stand-in; (4) an open-heavy timetable on top of row 2 (09:30–09:45 three cents, 09:45–10:30 two, then one; illustrative numbers, stated as such, until 0031 measures real ones). It reports, per row, the trades and how many fall in each window, the average and median R after costs, the Sharpe with both of the study's intervals, and the change against row 1. The study's median entry is $3.93 with a 4-cent stop (1.0% of price), so a cent is 0.25 R per side there, and a third cent in the opening window would be another 0.25 R on the trades in it: whether that matters depends on how many trades fall there, which this run measures rather than assumes.
-- **FX** (when 0031 phase 5 has measured fills on the OANDA practice account): the measured spread by hour becomes a `by_time` timetable through D10's `rec.costs(by="time_of_day")`, and the forex rule is rerun with it and with `quote_triggers=True`, against the constant. This step needs the owner's practice account and happens on the owner's machine, under 0031's rules; nothing here needs a key.
+- **Synthetic, in CI.**
+  - A strategy with known fills on hand-built bars, where each row of §3.2 and §3.5 contributes a known amount.
+  - A random-walk market with a planted time-of-day spread. A backtest with the true timetable reproduces the planted costs exactly, and a constant at the planted average misstates them by a known amount per window.
+- **The bull flag** (phase 2, on the owner's machine with the study's Yahoo bars; nothing is bought). A new folder, `case-studies/costs-over-time/`, imports `case-studies/bull-flag/`'s pattern and study code read-only, and reruns the headline pattern on both timeframes with four cost rows:
+  1. the study's `commission_per_unit=0.01`;
+  2. `slippage=0.01`: the same cent, now moving the fill price, so stops, targets and R see it;
+  3. `slippage_pct=0.2`, against the study's `commission_pct=0.2` stand-in;
+  4. an open-heavy timetable on top of row 2: three cents for 09:30–09:45, two until 10:30, then one. These numbers are illustrative, and labelled as such, until 0031 measures real ones.
+
+  For each row the report gives the trades and how many fall in each window, the average and median R after costs, the Sharpe with both of the study's intervals, and the change against row 1. On the 1-minute study's median trade, a $3.93 entry with a 4-cent stop (1.0% of price), one cent is 0.25 R per side, so a third cent in the opening window would cost another 0.25 R on the trades in it. Whether that matters depends on how many trades fall there, which this run measures rather than assumes.
+- **FX,** when 0031 phase 5 has measured fills on the OANDA practice account. The measured spread by hour becomes a `by_time` timetable through D10's `rec.costs(by="time_of_day")`, and the measured stop extra comes from `by="kind"`. The forex rule is rerun with them on mid bars, with and without both D7 options, against the constant. This needs the owner's practice account and runs on the owner's machine, under 0031's rules. Nothing here needs a key.
 
 ## 10. Phases
 
-Each phase is a PR (or a Python PR then a Rust PR) that leaves main green, takes the next free IR version and the cost bit (phase 1) when it merges, and can ship alone.
+Each phase is a PR, or a Python PR then a Rust PR. It leaves main green, takes the next free IR version and its own flag bit when it merges, and can ship alone.
 
-1. **Percent costs** (D1, D2, D9; the cost bit with constant fractions only): `slippage_pct`, `half_spread_pct`, both engines, goldens, `res.costs()`. Small, and it lets 0031's bps fit (0031 §10) be fed back.
-2. **Series and timetables** (D3, D4, D5, D10): the latch, W0970/W0971, `by_time`, the 0026 scale, 0031's new forms, the bull-flag validation.
-3. **Stop and limit fills** (D6, D7): `stop_slippage`, `quote_triggers`, the replay matcher.
-4. **Portfolios** (D11): 0015's fills and cost solve; the sweep shortcut taught the bit if sweeps of such programs prove slow.
+1. **Percent costs** (D1, D2, D9; the percent bit): `slippage_pct` and `half_spread_pct` on both engines, the per-slot adverse columns, `res.costs()`, goldens. It is small, and it lets 0031's basis-points fit (0031 §10) be fed back.
+2. **Series and timetables** (D3, D4, D5, D10, D11's walk-forward; the series bit): the latch, `max_age`, W0970–W0974, `by_time`, 0026's scale, 0031's new forms, and the bull-flag validation.
+3. **Stop and limit fills** (D6, D7, D13's capability; the fill-kind bit): `stop_slippage`, `limit_fills`, `stop_triggers`, the replay matcher, and 0034's start-up check.
+4. **Portfolios** (D11): 0015's fills and cost solve.
 
 ## 11. Out of scope
 
-- **Bid and ask bars as separate inputs** (D7b), and trading from bid-only or ask-only bars: give mid bars and a spread.
-- **A cost from the fill bar's own data** (its range, its spread column), as a backtest-only bound like 0021's `open_from="fill_bar"`: possible later; this design is about causal costs.
+- **Bid and ask bars as separate inputs** (D7(c)), and trading on bid-only or ask-only bars. Give mid bars and a spread. The docs show how to convert bid bars (`bid + h`, with `h` the half spread series).
+- **A cost read from the fill bar's own data** (its range, its spread column), as a backtest-only bound like 0021's `open_from="fill_bar"`. Possible later; this design is about causal costs.
 - **Tiered commissions** (volume tiers, per-order minimums and caps, exchange and regulatory fees) and commission as a series (D8).
-- **Spread as a function of order size** (an order book model; 0021 §10), and 0021's `k` as a series (0021 D9; it would reuse §3.3's latch).
-- **Costs per fill inside a bar by exact time** (needs intrabar data).
+- **Spread as a function of order size** (an order book model; 0021 §10), 0021's `k` as a series (0021 D9; it would reuse §3.3's latch), and limits with capacity under D7(a).
+- **Costs per fill by exact time inside a bar,** which needs intrabar data.
 - **A timetable per instrument across time zones in one panel** (§5.3).
-- **Feeding measured costs back automatically:** 0031 D8's rule stands; a person writes the new `Costs`.
+- **Extending `roll_costs=`** (0038) to series or timetables.
+- **Feeding measured costs back automatically.** 0031 D8's rule stands: a person writes the new `Costs`.
 
 ## 12. Questions for the owner
 
-1. **Limit orders and the spread (D7): keep today's rule as the default, with the realistic rule as an option?** Recommended: **yes, off by default.** Turning it on for everyone would change the results of every strategy that uses limits or targets. I'd recommend turning it on for currency strategies and for any new strategy that uses limit orders.
-2. **Percent or basis points (D1)?** Recommended: **percent** (`slippage_pct=0.1` means 0.1%), because the fee field already uses percent and mixing the two invites a hundredfold mistake. The docs will show the conversion (1 basis point = 0.01%).
-3. **When a cost column has a gap (D4): keep the last good number, or stop opening new trades until the column has a number again?** Recommended: **keep the last good number and report how often**, because that is what a trader would assume, and stopping trades would make a data gap look like a strategy decision. Costs are never treated as zero either way.
-4. **The order of the work (§10): percentages first, then changing costs and timetables, then stop and limit fills, then portfolios?** Recommended: **yes.** Percentages are small and immediately useful; timetables are what the bull flag needs most; the portfolio engine needs its own careful work.
-5. **The bull-flag check (§9): run it on your machine with the free Yahoo data the study already uses, with illustrative opening-window costs until real ones are measured?** Recommended: **yes, and nothing is bought.** The numbers in the timetable will be labelled as illustrative in the report.
+1. **The two "real buying and selling price" options (D7): off by default?** Recommended: **yes, both off.**
+   - **The limit-order option:** a limit fills at exactly its price, but only once the real buy or sell price reaches it.
+   - **The stop option:** stops are triggered by the real buy or sell price.
+   - I recommend turning both on **only for currency and crypto strategies whose charts show the middle price**. On stock charts, which show last trades, the stop option would make results look too good. Many currency charts (MT4, for example) show the selling price rather than the middle, and need a simple conversion first.
+2. **Percent or basis points (D1)?** Recommended: **percent** (`slippage_pct=0.1` means 0.1%). The fee field already uses percent, and mixing the two invites a hundredfold mistake. Weir will also warn when a number looks like it was typed in the wrong unit, and the docs will show the conversion (1 basis point = 0.01%).
+3. **When a cost column has a gap (D4): keep the last good number, or pause new trades?** Recommended: **keep the last good number and report how often and for how long.** You can add an optional limit, "no new trades if the cost is more than N bars old", for data feeds you don't fully trust. A missing cost is never treated as zero.
+4. **The order of the work (§10): percentages first, then changing costs and timetables, then stop and limit fills, then portfolios?** Recommended: **yes.** Percentages are small and immediately useful. Timetables are what the bull flag needs most. The portfolio engine needs its own careful work.
+5. **The bull-flag check (§9): run it on your machine with the free Yahoo data the study already uses, with illustrative opening-window costs until real ones are measured?** Recommended: **yes, and nothing is bought.** The timetable's numbers will be labelled as illustrative in the report.
