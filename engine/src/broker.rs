@@ -1826,7 +1826,7 @@ impl Broker {
             // a buy limit is reached by a fall, a sell limit by a rise
             lim = if self.entry_type == 2.0 { limit_in } else { self.round_level(limit_in, stop_up(side), overflow, row) };
         }
-        if self.stop_type != 0.0 && self.entry_type != 0.0 && !stop.is_nan() && !lim.is_nan() {
+        if self.stop_type != 0.0 && self.entry_type != 0.0 && stop.is_finite() && !lim.is_nan() {
             let s_px = if self.stop_type == 2.0 { self.price(trigger_in) } else { trigger_in };
             let l_px = if self.entry_type == 2.0 { self.price(limit_in) } else { limit_in };
             if if side > 0.0 { l_px < s_px } else { l_px > s_px } {
@@ -3115,7 +3115,20 @@ mod tests {
         let mut b = ebroker(eparams(1.0), None, 1.0, 0.0);
         ebar(&mut b, [10.0; 4], 1.0, INF, 10.5, 0.0);
         let o = ebar(&mut b, [11.0, 11.5, 10.9, 11.2], 0.0, NAN, NAN, 0.0);
-        differs_bits("an uncapped stop-limit at the gapped open", o[4], 11.0)
+        let m = differs_bits("an uncapped stop-limit at the gapped open", o[4], 11.0);
+        if m.is_some() {
+            return m;
+        }
+        // an infinite stop on a stop-limit is a NaN one: nothing placed, and no W0955 count
+        for (side, stop) in [(1.0, INF), (-1.0, -INF), (1.0, -INF), (-1.0, INF)] {
+            let mut b = ebroker(eparams(1.0), None, 1.0, 0.0);
+            let o = ebar(&mut b, [10.0; 4], side, 10.5, stop, 0.0);
+            let m = differs_bits("nothing placed", o[8], 0.0).or_else(|| differs_bits("not counted", o[OES + 2], 0.0));
+            if m.is_some() {
+                return m.map(|m| format!("stop_limit({stop}, 10.5) side {side}: {m}"));
+            }
+        }
+        None
     }
 
     fn entry_orders_hand_mismatch() -> Option<String> {

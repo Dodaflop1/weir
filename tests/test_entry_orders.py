@@ -540,6 +540,12 @@ class Hand(unittest.TestCase):
         self.assertEqual(b["next_entry"].iat[0], 0.0)
         _, b = hand([[10, 10, 10, 10, 1, 10.5, math.inf, 0], [11, 11.5, 10.9, 11.2, 0, nan, nan, 0]], "stop_limit")
         self.assertEqual(b["entry_price"].iat[1], 11.0)
+        # an infinite stop on a stop-limit is a NaN one: nothing placed and no W0955 count, on or off a grid
+        for tick in (None, 0.25):
+            for side, level in ((1, math.inf), (-1, -math.inf), (1, -math.inf), (-1, math.inf), (1, nan)):
+                with self.subTest(tick=tick, side=side, level=level):
+                    _, b = hand([[10, 10, 10, 10, side, level, 10.5, 0]], "stop_limit", tick=tick)
+                    self.assertEqual((b["next_entry"].iat[0], b["stop_limit_refused"].iat[0]), (0.0, 0.0))
 
     def test_expiry_counts_bars_with_prices(self):
         """``expire=2``: two chances to fill, a bar without prices isn't one; cancelled at the second's close."""

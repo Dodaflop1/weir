@@ -3235,7 +3235,7 @@ class Broker:
             stop = stop_raw if self.stop_type == 2.0 else self._round_level(stop_raw, side > 0.0)
         if self.entry_type != 0.0:
             lim = limit_in if self.entry_type == 2.0 else self._round_level(limit_in, self._stop_up(side))
-        if self.stop_type != 0.0 and self.entry_type != 0.0 and not (_isnan(stop) or _isnan(lim)):
+        if self.stop_type != 0.0 and self.entry_type != 0.0 and abs(stop) < math.inf and not _isnan(lim):
             s_px = self._price(stop_raw) if self.stop_type == 2.0 else stop_raw
             l_px = self._price(limit_in) if self.entry_type == 2.0 else limit_in
             if l_px < s_px if side > 0.0 else l_px > s_px:
