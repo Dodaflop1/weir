@@ -189,9 +189,9 @@ class Snapshots(unittest.TestCase):
         rows = df[names].to_dict("records")[g.SPLIT:]
         self.assertEqual(len(rows), len(want))
         # the file holds phase 1's `bar_columns`; design 0022's columns came later, empty for a broker without
-        # margin or financing (LUC-106), and so did design 0036's (LUC-131)
+        # margin or financing (LUC-106), and so did design 0036's (LUC-131) and 0039's (LUC-133)
         later = set(engine_py.MARGIN_OUTPUT_NAMES + engine_py.FINANCING_OUTPUT_NAMES
-                    + engine_py.ENTRY_ORDER_OUTPUT_NAMES)
+                    + engine_py.ENTRY_ORDER_OUTPUT_NAMES + engine_py.ADVERSE_OUTPUT_NAMES)
         cols = [c for c in s.bar_columns if c not in later]
         for engine in ["python", "rust"] if RUST else ["python"]:
             live = load_state(s, state, engine=engine)
@@ -300,7 +300,8 @@ class FlagWord(unittest.TestCase):
                 self.assertIn(needs, self.refused(self.edited(17, word)))
 
     def test_reserved_bits_and_bad_words(self):
-        self.assertIn("reserved bits (0x100)", self.refused(self.edited(17, "257")))
+        self.assertIn("reserved bits (0x200)", self.refused(self.edited(17, "513")))
+        self.assertIn("bit 8, percent costs (design 0039), needs IR 21", self.refused(self.edited(17, "257")))
         self.assertIn("reserved bits", self.refused(self.edited(17, str(1 + (1 << 52)))))
         for bad in ("0", "-1", "1.5", "9007199254740992", "inf", "nan", "x"):
             with self.subTest(word=bad):
