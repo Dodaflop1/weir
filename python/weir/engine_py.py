@@ -116,6 +116,48 @@ def _not(a):
     return 1.0 if a == 0.0 else 0.0
 
 
+def _whole(r, x):
+    """``r``, a whole number found from ``x``, with ``x``'s sign on a zero, as C's ``floor``, ``ceil`` and
+    ``rint`` give it (Python's ``math.floor`` returns an int, which has no -0)."""
+    return math.copysign(0.0, x) if r == 0.0 else r
+
+
+def _floor(x):
+    return x if not math.isfinite(x) else _whole(float(math.floor(x)), x)
+
+
+def _ceil(x):
+    return x if not math.isfinite(x) else _whole(float(math.ceil(x)), x)
+
+
+def _rint(x):
+    """Round half to even, as C's ``rint`` (Python's ``round`` of a float is exact)."""
+    return x if not math.isfinite(x) else _whole(float(round(x)), x)
+
+
+def round_fn(decimals):
+    """numpy's ``around`` (pandas' ``Series.round``): ``rint(x * 10**d) / 10**d``, or ``rint(x / 10**-d) * 10**-d``
+    for negative ``d``; ``10**|d|`` is exact for ``|d| <= 15`` (design 0040, §3.7)."""
+    d = int(decimals)
+    f = 10.0 ** abs(d)
+    if d >= 0:
+        return lambda x: _rint(x * f) / f
+    return lambda x: _rint(x / f) * f
+
+
+def _mod(a, b):
+    """Python's (and numpy's) float remainder, with the divisor's sign; NaN for ``b == 0`` or an infinite ``a``
+    (design 0040, §3.6)."""
+    if _isnan(a) or _isnan(b) or b == 0.0 or math.isinf(a):
+        return NAN
+    r = math.fmod(a, b)
+    if r == 0.0:
+        return math.copysign(0.0, b)
+    if (b < 0.0) != (r < 0.0):
+        r += b
+    return r
+
+
 def _where(c, a, b):
     if _isnan(c):
         return NAN
@@ -131,6 +173,8 @@ UNARY = {
     "sqrt": _sqrt,
     "not": _not,
     "isnan": lambda x: 1.0 if _isnan(x) else 0.0,
+    "floor": _floor,
+    "ceil": _ceil,
 }
 
 BINARY = {
@@ -148,6 +192,7 @@ BINARY = {
     "ne": _cmp(lambda a, b: a != b),
     "and": _and,
     "or": _or,
+    "mod": _mod,
 }
 
 CHECKED = {"iadd", "isub", "imul", "icumsum", "irsum", "p2t"}
@@ -1532,6 +1577,110 @@ class RollWeighted(_Ring):
         return acc
 
 
+# --- design 0040: everyday operators --------------------------------------------
+class CumProd:
+    """The running product (pandas' ``cumprod``): a NaN gives NaN and leaves the product alone."""
+
+    def __init__(self):
+        self.p = NAN
+        self.has = False
+
+    def step(self, x):
+        if _isnan(x):
+            return NAN
+        self.p = self.p * x if self.has else x
+        self.has = True
+        return self.p
+
+    def save(self, w) -> None:
+        w.f64(self.p)
+        w.bool(self.has)
+
+    def load(self, r) -> None:
+        self.p = r.f64()
+        self.has = r.bool()
+
+
+class RollMoment(_Ring):
+    """Sample skewness (kind 0) or excess kurtosis (kind 1), pandas' bias-corrected formulas from central moments
+    (design 0040, §3.9): two compensated passes over the ring, oldest first, as ``RollMeanDev``. O(n). NaN on a
+    window of identical values."""
+
+    def __init__(self, params):
+        self._setup(int(params[0]))
+        self.kurt = params[1] == 1.0
+
+    def step(self, x):
+        if not self.push(x):
+            return NAN
+        n, buf, head = self.n, self.buf, self.head
+        first = buf[head]
+        if all(buf[i] == first for i in range(n)):
+            return NAN
+        s = _Neumaier()
+        for i in range(n):
+            s.add(buf[(head + i) % n])
+        m = s.value() / n
+        s2, s3, s4 = _Neumaier(), _Neumaier(), _Neumaier()
+        for i in range(n):
+            d = buf[(head + i) % n] - m
+            d2 = d * d
+            s2.add(d2)
+            s3.add(d2 * d)
+            s4.add(d2 * d2)
+        if s2.value() == 0.0:
+            return NAN
+        k = float(n)
+        m2 = s2.value() / k
+        if self.kurt:
+            m4 = s4.value() / k
+            return ((k * k - 1.0) * m4 / (m2 * m2) - 3.0 * (k - 1.0) * (k - 1.0)) / ((k - 2.0) * (k - 3.0))
+        return math.sqrt(k * (k - 1.0)) / (k - 2.0) * (s3.value() / k) / (m2 * math.sqrt(m2))
+
+
+class RollArgExt(RollExt):
+    """Ticks since the window's maximum (or minimum): ``RollExt``'s deque holds it at its front, at its most recent
+    tick (design 0040, §3.4). The same state and window rule."""
+
+    def step(self, x):
+        v = super().step(x)
+        return NAN if _isnan(v) else float(self.t - 1 - self.dq[0][0])
+
+
+class ValueWhen:
+    """``x`` on the tick ``cond`` was true for the ``k``-th most recent time (0: the latest), from a ring of the
+    last ``k + 1`` captures (design 0040, §3.5). A NaN ``cond`` gives NaN and captures nothing."""
+
+    def __init__(self, k):
+        self.size = int(k) + 1
+        self.buf = [NAN] * self.size
+        self.head = 0
+        self.count = 0
+
+    def step(self, c, x):
+        if _isnan(c):
+            return NAN
+        size = self.size
+        if c != 0.0:
+            self.buf[self.head] = x
+            self.head = self.head + 1 if self.head + 1 < size else 0
+            if self.count < size:
+                self.count += 1
+        return self.buf[self.head] if self.count == size else NAN
+
+    def save(self, w) -> None:
+        w.f64s(self.buf)
+        w.u64(self.head)
+        w.u64(self.count)
+
+    def load(self, r) -> None:
+        self.buf = r.f64s(self.size)
+        self.head, self.count = r.u64(), r.u64()
+        size = self.size
+        r.check(self.head < size and (self.count == size or self.head == self.count),
+                "a valuewhen ring's counters out of range")
+
+
 # --- higher timeframes (design 0018) --------------------------------------------
 # A `tf` node's params: kind, mode (0 completed, 1 so far), period and origin
 # in us (0 with a table), the base bar length in us, and a calendar table id
@@ -2579,6 +2728,14 @@ def make_stateful(op, params):
         return RollWeighted(params)
     if op == "evper":
         return PeriodState(params)
+    if op == "cumprod":
+        return CumProd()
+    if op == "rmom":
+        return RollMoment(params)
+    if op == "rargext":
+        return RollArgExt(int(params[0]), is_max=params[1] == 1.0)
+    if op == "valuewhen":
+        return ValueWhen(params[0])
     raise ValueError(f"unknown stateful op {op!r}")
 
 
@@ -2593,6 +2750,8 @@ def _node_fn(op, params, overflow=None):
     if op == "pow":
         k = params[0]
         return lambda x: _pow(x, k)
+    if op == "round":
+        return round_fn(params[0])
     if op in ("iadd", "isub"):
         combine = operator.add if op == "iadd" else operator.sub
         return lambda a, b: NAN if _isnan(a) or _isnan(b) else overflow.checked(combine(int(a), int(b)))
@@ -4263,6 +4422,7 @@ _TAGS = {
     # design 0019: phase 2 kept phase 1's tags and the kernels' state layouts exactly (engine/src/rolling.rs),
     # so snapshots written by phase 1 restore in both engines
     "rord": 12, "rco": 13, "rmdev": 14, "rwsum": 15, "trord": 34, "trco": 35,
+    "cumprod": 16, "rmom": 17, "rargext": 18, "valuewhen": 19,  # design 0040
     "scan": TAG_SCAN, "broker": TAG_BROKER, ACCOUNT: TAG_ACCOUNT, PORTFOLIO: TAG_PORTFOLIO, "tf": TAG_TF,
     "evper": TAG_PERIODS,
 }

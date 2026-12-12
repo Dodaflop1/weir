@@ -108,6 +108,26 @@ class Expr:
     def __pow__(self, k):
         return _pow(self, k, caller_loc())
 
+    # --- remainder and rounding (design 0040) ------------------------------
+    def __mod__(self, o):
+        return _binary("mod", self, o, caller_loc())
+
+    def __rmod__(self, o):
+        return _binary("mod", o, self, caller_loc())
+
+    def __floor__(self):
+        return _rounding("floor", self, caller_loc())
+
+    def __ceil__(self):
+        return _rounding("ceil", self, caller_loc())
+
+    def __round__(self, ndigits=None):
+        return _round(self, 0 if ndigits is None else ndigits, caller_loc())
+
+    def round(self, decimals=0):
+        """pandas' ``Series.round``: halves to the even neighbour, as builtin ``round(x, decimals)``."""
+        return _round(self, decimals, caller_loc())
+
     # --- comparisons ------------------------------------------------------
     def __gt__(self, o):
         return _binary("gt", self, o, caller_loc())
@@ -312,6 +332,13 @@ class Rolling:
     def corr(self, other):
         return _co("rolling_corr", CO_CORR, other, self.x, self.window, caller_loc() or self.loc, self.t)
 
+    # design 0040
+    def skew(self):
+        return _moment(MOMENT_SKEW, self.x, self.window, caller_loc() or self.loc, self.t)
+
+    def kurt(self):
+        return _moment(MOMENT_KURT, self.x, self.window, caller_loc() or self.loc, self.t)
+
 
 def _is_count(v) -> bool:
     """A number (Python's or numpy's), not a bool."""
@@ -382,7 +409,7 @@ _ON: list = []
 STATEFUL = {"lag", "rsum", "rmean", "rvar", "rstd", "rmin", "rmax", "ema", "cumsum", "cummax", "cummin",
             "expmean", "expstd", "ffill", "barssince", "rcount", "icumsum", "irsum",
             "trsum", "trmean", "trvar", "trstd", "trmin", "trmax", "tema", "scan",
-            "rord", "trord", "rco", "trco", "rmdev", "rwsum"}
+            "rord", "trord", "rco", "trco", "rmdev", "rwsum", "cumprod", "rmom", "rargext", "valuewhen"}
 # Time windows: the timestamp is the last arg ((x, t), or (y, x, t) for `trco`).
 _TIMED = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax", "tema", "trord", "trco"}
 # Ops that always run on the base rows, whatever clocks their inputs read.
@@ -395,7 +422,8 @@ _PUBLIC = {"lag": "lag", "rsum": "rolling_sum", "rmean": "rolling_mean", "rvar":
            "trsum": "rolling_sum", "trmean": "rolling_mean", "trvar": "rolling_var", "trstd": "rolling_std",
            "trmin": "rolling_min", "trmax": "rolling_max", "tema": "ema", "scan": "scan",
            "rord": "rolling_quantile", "trord": "rolling_quantile", "rco": "rolling_regression",
-           "trco": "rolling_regression", "rmdev": "rolling_meandev", "rwsum": "rolling_weighted"}
+           "trco": "rolling_regression", "rmdev": "rolling_meandev", "rwsum": "rolling_weighted",
+           "cumprod": "cumprod", "valuewhen": "valuewhen"}
 
 
 def _public_name(e) -> str:
@@ -405,6 +433,10 @@ def _public_name(e) -> str:
     if e.op in ("rco", "trco"):
         kind = int(e.params[0])
         return "rolling_cov" if kind == 0 else "rolling_corr" if kind == 1 else "rolling_regression"
+    if e.op == "rmom":
+        return ("rolling_skew", "rolling_kurt")[int(e.params[1])]
+    if e.op == "rargext":
+        return "bars_since_highest" if e.params[1] else "bars_since_lowest"
     return _PUBLIC.get(e.op, e.op)
 
 
@@ -548,9 +580,12 @@ def _takes_on(fn):
 # Internal helpers
 # ---------------------------------------------------------------------------
 _ADDITIVE = {"add", "sub"}
+# Binary ops whose sides share a unit, which the result keeps; `mod` of two tick counts on one grid is exact
+# (design 0040, §3.6), so a ticked remainder stays on the grid without an integer op of its own.
+_SAME_UNIT = {"min2", "max2", "mod"}
 _COMPARE = {"gt", "ge", "lt", "le", "eq", "ne"}
 _SYMBOL = {"add": "+", "sub": "-", "mul": "*", "div": "/", "gt": ">", "ge": ">=", "lt": "<", "le": "<=",
-           "eq": "==", "ne": "!=", "min2": "minimum", "max2": "maximum", "and": "&", "or": "|"}
+           "eq": "==", "ne": "!=", "min2": "minimum", "max2": "maximum", "and": "&", "or": "|", "mod": "%"}
 
 
 def _unary_bool_not(x: Expr, loc) -> Expr:
@@ -801,7 +836,7 @@ def _binary(op: str, a, b, loc) -> Expr:
         literal = b if isinstance(a, Expr) else a
         if isinstance(literal, numbers.Integral) and not isinstance(literal, bool):
             multiplier = int(literal)
-    a, b = _lift_pair(a, b, loc, literal_adopts_unit=op in _ADDITIVE or is_cmp or op in ("min2", "max2"))
+    a, b = _lift_pair(a, b, loc, literal_adopts_unit=op in _ADDITIVE or is_cmp or op in _SAME_UNIT)
     if a is None or b is None or a.ty.is_error or b.ty.is_error:
         return _poison(loc)
     sym = _SYMBOL.get(op, op)
@@ -817,9 +852,10 @@ def _binary(op: str, a, b, loc) -> Expr:
         a, b, tick_op = _tick_operands(op, a, b, multiplier, loc)
         if tick_op is not None:
             return tick_op
-    if op in _ADDITIVE or op in ("min2", "max2"):
+    if op in _ADDITIVE or op in _SAME_UNIT:
         if a.ty != b.ty:
-            verb = {"add": "add", "sub": "subtract", "min2": "take the minimum of", "max2": "take the maximum of"}[op]
+            verb = {"add": "add", "sub": "subtract", "min2": "take the minimum of", "max2": "take the maximum of",
+                    "mod": "take the remainder of"}[op]
             report(Diagnostic("W0201", f"cannot {verb} `{a.ty.name}` and `{b.ty.name}`", loc,
                               f"left is {a.ty.name}, right is {b.ty.name}", _unit_hint(a.ty, b.ty)))
             return _poison(loc)
@@ -835,11 +871,11 @@ def _binary(op: str, a, b, loc) -> Expr:
 
 
 def _tick_operands(op, a, b, multiplier, loc):
-    same_unit = op in _ADDITIVE or op in _COMPARE or op in ("min2", "max2")
+    same_unit = op in _ADDITIVE or op in _COMPARE or op in _SAME_UNIT
     ta, tb = a.ty, b.ty
     if ta.tick is not None and tb.tick is not None and ta != tb:
-        action = {"add": "add", "sub": "subtract", "min2": "take the minimum of",
-                  "max2": "take the maximum of", "mul": "multiply", "div": "divide"}.get(op, "compare")
+        action = {"add": "add", "sub": "subtract", "min2": "take the minimum of", "max2": "take the maximum of",
+                  "mod": "take the remainder of", "mul": "multiply", "div": "divide"}.get(op, "compare")
         report(_tick_mismatch(ta, tb, loc, action))
         return a, b, _poison(loc)
     if same_unit and ta == tb:
@@ -1889,6 +1925,145 @@ def rolling_weighted(x, weights) -> Expr:
         return _poison(loc)
     x = _as_float(x, loc)
     return Expr("rwsum", (x,), (float(len(ws)), *(float(w) for w in ws)), x.ty, loc)
+
+
+# ---------------------------------------------------------------------------
+# Design 0040: everyday operators that need kernels of their own (IR 20)
+# ---------------------------------------------------------------------------
+OPERATORS_0040 = frozenset({"mod", "floor", "ceil", "round", "cumprod", "rmom", "rargext", "valuewhen"})
+MOMENT_SKEW, MOMENT_KURT = 0, 1
+MAX_DECIMALS = 15  # 10**15 is exact, so `round` scales without rounding (design 0040, §3.7)
+
+
+def _rounding(op, x, loc, params=()) -> Expr:
+    """``floor``, ``ceil`` or ``round`` of ``x``, in ``x``'s unit (a plain ``Price`` for a ticked one)."""
+    x = _numeric_input(x, op, loc)
+    if x is None:
+        return _poison(loc)
+    if x.ty.has_time:
+        report(Diagnostic("W0205", f"`{op}` cannot take a duration", loc, "a duration is held in microseconds",
+                          [f"divide by a unit first, e.g. `{op}((t - lag(t, 1)) / seconds(1))` for whole seconds"]))
+        return _poison(loc)
+    x = _as_float(x, loc)
+    return Expr(op, (x,), params, x.ty, loc)
+
+
+def _round(x, decimals, loc) -> Expr:
+    if isinstance(decimals, bool) or not isinstance(decimals, numbers.Integral) \
+            or not -MAX_DECIMALS <= decimals <= MAX_DECIMALS:
+        report(Diagnostic("W0301", f"`round` decimals must be a whole number from -{MAX_DECIMALS} to {MAX_DECIMALS}, "
+                          f"found `{decimals!r}`", loc, f"decimals = {decimals!r}",
+                          ["e.g. `round(x, 2)` for cents, `round(x, -2)` for hundreds"]))
+        return _poison(loc)
+    return _rounding("round", x, loc, (float(decimals),))
+
+
+def floor(x) -> Expr:
+    """The largest whole number at or below ``x``, in ``x``'s unit; ``math.floor(x)`` too.
+
+    A ticked price becomes a plain price first; to snap onto another tick grid use ``retick``."""
+    return _rounding("floor", x, caller_loc())
+
+
+def ceil(x) -> Expr:
+    """The smallest whole number at or above ``x``, in ``x``'s unit; ``math.ceil(x)`` too (see ``floor``)."""
+    return _rounding("ceil", x, caller_loc())
+
+
+@_takes_on
+def cumprod(x) -> Expr:
+    """The running product of a ratio, e.g. ``cumprod(1 + r)`` compounds returns (pandas' ``cumprod``).
+
+    A NaN gives NaN on its tick and the product carries on past it; NaN before the first value."""
+    loc = caller_loc()
+    x = _numeric_input(x, "cumprod", loc)
+    if x is None:
+        return _poison(loc)
+    if not x.ty.is_ratio:
+        report(Diagnostic("W0203", f"`cumprod` needs a dimensionless ratio, found `{x.ty.name}`", loc,
+                          f"input is {x.ty.name}",
+                          ["compound returns with `cumprod(1 + r)`, or a price's growth with "
+                           "`cumprod(close / lag(close, 1))`"]))
+        return _poison(loc)
+    return Expr("cumprod", (x,), (), Ratio, loc)
+
+
+def _moment(kind, x, n, loc, t=None) -> Expr:
+    fname = ("rolling_skew", "rolling_kurt")[kind]
+    if t is not None:
+        report(Diagnostic("W0207", f"`t=` only applies to time windows, and `{fname}` counts ticks", loc,
+                          "`t=` given", ["drop `t=`"]))
+        return _poison(loc)
+    if not _counts_ticks(n, fname, loc):
+        return _poison(loc)
+    x = _numeric_input(x, fname, loc)
+    n = _window(n, fname, loc, minimum=3 + kind)
+    if x is None or n is None:
+        return _poison(loc)
+    return Expr("rmom", (_as_float(x, loc),), (float(n), float(kind)), Ratio, loc)
+
+
+@_takes_on
+def rolling_skew(x, n) -> Expr:
+    """Sample skewness over the last ``n`` ticks, bias-corrected as pandas' ``rolling(n).skew()`` (``n >= 3``).
+
+    A ratio whatever the unit of ``x``. NaN until ``n`` ticks have been seen, while
+    a NaN is inside the window, and on a window of identical values (pandas gives
+    0 there). O(n) per tick: two compensated passes, as ``rolling_meandev``."""
+    return _moment(MOMENT_SKEW, x, n, caller_loc())
+
+
+@_takes_on
+def rolling_kurt(x, n) -> Expr:
+    """Excess kurtosis over the last ``n`` ticks, bias-corrected as pandas' ``rolling(n).kurt()`` (``n >= 4``).
+
+    The same rules as ``rolling_skew``; a window of identical values is NaN (pandas gives -3)."""
+    return _moment(MOMENT_KURT, x, n, caller_loc())
+
+
+def _arg_extreme(is_max, x, n, loc) -> Expr:
+    fname = "bars_since_highest" if is_max else "bars_since_lowest"
+    if not _counts_ticks(n, fname, loc):
+        return _poison(loc)
+    x = _numeric_input(x, fname, loc)
+    n = _window(n, fname, loc)
+    if x is None or n is None:
+        return _poison(loc)
+    return Expr("rargext", (x,), (float(n), 1.0 if is_max else 0.0), Ratio, loc)
+
+
+@_takes_on
+def bars_since_highest(x, n) -> Expr:
+    """Ticks since the highest ``x`` of the last ``n`` ticks: 0 if it is this tick, at most ``n - 1``.
+
+    When the highest value occurs more than once, the most recent counts. The
+    window rule of ``rolling_max``: NaN until ``n`` ticks have been seen and while
+    a NaN is inside the window. Pine's ``ta.highestbars(x, n)`` is
+    ``-bars_since_highest(x, n)`` (Pine counts negative)."""
+    return _arg_extreme(True, x, n, caller_loc())
+
+
+@_takes_on
+def bars_since_lowest(x, n) -> Expr:
+    """Ticks since the lowest ``x`` of the last ``n`` ticks (see ``bars_since_highest``)."""
+    return _arg_extreme(False, x, n, caller_loc())
+
+
+@_takes_on
+def valuewhen(cond, x, occurrence=0) -> Expr:
+    """The value ``x`` had the last time ``cond`` was true (``occurrence=0``), the time before (1), and so on.
+
+    Pine's ``ta.valuewhen``. This tick counts if ``cond`` is true on it. NaN until
+    ``cond`` has been true ``occurrence + 1`` times; NaN if ``x`` was NaN on that
+    tick (never an older value); NaN on a tick where ``cond`` is NaN, which records
+    nothing. ``x`` keeps its type: a ticked price, a condition or a timestamp."""
+    loc = caller_loc()
+    cond = _need_condition(cond, "valuewhen", loc)
+    k = _window(occurrence, "valuewhen", loc, minimum=0, what="occurrence")
+    x = _need_series(x, "valuewhen", loc, allow_time=True)
+    if cond is None or k is None or x is None:
+        return _poison(loc)
+    return Expr("valuewhen", (cond, x), (float(k),), x.ty, loc)
 
 
 # ---------------------------------------------------------------------------
