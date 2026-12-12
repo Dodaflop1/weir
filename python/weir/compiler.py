@@ -101,8 +101,7 @@ ENTRY_ORDERS_IR_VERSION = 19
 # `exit2_adverse` on a broker with two exit slots). IR 20 is reserved for
 # another design. A program with such a broker is written as IR 21, with
 # declaration lines, by `save()` and by `to_text()` alike, whatever else it
-# has; every other program keeps its version and its text. (The one place this
-# number is kept in Python.)
+# has; every other program keeps its version and its text.
 PERCENT_COSTS_IR_VERSION = 21
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 # Design 0023, phase 1: event inputs run on the Python engine only, in backtests.

@@ -1010,7 +1010,10 @@ impl Broker {
         // a forced fill on a volume so small that u / W overflows: D3's floor, as with no volume
         let part = if part.is_finite() { part } else { 1.0 };
         let part = if planted(Bug::NanImpactWithoutVolume) && (w.is_nan() || w <= 0.0) { NAN } else { part };
-        let impact = self.price(raw) * (cap.k * part.sqrt());
+        // with percent costs, of |price(raw)| as a percent is (design 0039, D2), so it is always a cost (§3.7);
+        // 0021's signed price otherwise, as before
+        let price = if self.percent { self.price(raw).abs() } else { self.price(raw) };
+        let impact = price * (cap.k * part.sqrt());
         match &self.tick {
             // with percent costs, a tick grid rounds the impact with them, once (design 0039, D9)
             Some(_) if self.percent && !planted(Bug::CostRoundedApart) => impact,

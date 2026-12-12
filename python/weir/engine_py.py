@@ -2834,6 +2834,57 @@ def cost_ticks(x, tick) -> float:
     return level_to_ticks(x, tick[0], tick[1], True) if x > 0.0 else 0.0
 
 
+def percent_adverse(adv, off, fsum, r, tick, imp=0.0, checked=float) -> float:
+    """Design 0039, §3.2: the adverse move per unit of a fill whose price before costs has absolute value ``r``
+    (a price), with percent costs. Off a grid (``tick`` empty) ``adv + r * fsum``; on a grid (``tick`` the pair
+    ``(p, q)``, ``adv`` whole ticks) ``adv`` plus the float part ``(off + r * fsum) + imp`` rounded up once
+    (``cost_ticks``), in ticks, each step through ``checked`` (the broker's ±2^53 check; NaN beyond). ``off`` is
+    the off-grid constant slippage plus half spread (``A_s + A_h``), ``imp`` 0021's impact before rounding.
+    Shared by the broker and walk-forward's switch cost."""
+    if not tick:
+        return adv + r * fsum
+    n = checked(cost_ticks((off + r * fsum) + imp, tick))
+    if _isnan(n):
+        return NAN
+    return checked(int(adv) + int(n))
+
+
+def broker_costs(params) -> dict:
+    """A broker's cost params, read from its line: the point value ``pv``, ``adv`` (param 5: whole ticks on a
+    grid), the commission's ``rate``, ``unit`` and ``order``, ``tick`` (the pair ``(p, q)``, or ``()`` off a
+    grid), and design 0039's percent block, ``fs``, ``fh`` and ``off`` (``A_s + A_h``), 0 without one."""
+    tick = tuple(int(x) for x in params[15:17])
+    if len(tick) < 2 or not tick[1]:  # no pair, or `0 0` (a broker with a flag word off a grid)
+        tick = ()
+    fs = fh = off = 0.0
+    if broker_percent_costs(params):
+        at = broker_blocks(params)[FLAG_PERCENT_COSTS][0]
+        fs, fh, a_s, a_h = (float(x) for x in params[at:at + 4])
+        off = a_s + a_h
+    return {"pv": float(params[3]), "adv": float(params[5]), "rate": float(params[6]), "unit": float(params[7]),
+            "order": float(params[8]), "tick": tick, "fs": fs, "fh": fh, "off": off}
+
+
+class FillLog:
+    """Every fill of the brokers built while it is open (a ``with`` block), for ``res.costs()`` (design 0039):
+    ``brokers`` in the order they were built (a panel's lanes, in lane order), and ``fills``, one
+    ``(broker, bar, slot, raw, adverse, impact, units, commission)`` per fill. ``bar`` counts the broker's steps
+    (its instrument's bars), ``slot`` is 0 for the first exit slot, 1 the entry, 2 the second exit slot; ``raw``
+    (the price before costs), ``adverse`` (the adverse move per unit as charged, impact included) and
+    ``impact`` (per unit; on a grid as charged without percent costs, before the round-up with them) are
+    prices."""
+
+    def __init__(self):
+        self.brokers, self.fills = [], []
+
+    def __enter__(self):
+        Broker.log = self
+        return self
+
+    def __exit__(self, *exc):
+        Broker.log = None
+
+
 class Broker:
     """One position, TradingView fill rules. Each bar:
 
@@ -2891,6 +2942,8 @@ class Broker:
     The arithmetic order (``gross = (qty * pv) * (px - avg)``, ``pnl = gross -
     commission``) is part of the specification: the Rust kernel mirrors it."""
 
+    log = None  # a FillLog while one is open (res.costs(), design 0039)
+
     def __init__(self, params, overflow=None):
         (self.policy, self.size_mode, self.size_value, self.pv, capital, self.adv, self.c_rate, self.c_unit,
          self.c_order, self.stop_mode, self.target_mode, self.frozen, self.entry_type, self.be_mode,
@@ -2946,17 +2999,16 @@ class Broker:
                 raise ValueError(f"broker: invalid expire {self.expire} (0 for none, else a whole number from 1 to 2^16)")
         # design 0039: the constant percents as fractions, summed once (§3.2's `fsum`), and the off-grid constant
         # slippage and half spread a tick grid rounds with them (D9)
-        self.fsum = self.a_s = self.a_h = 0.0
+        self.fsum = self.off = 0.0
         if self.pct:
             at = self.blocks[FLAG_PERCENT_COSTS][0]
-            fs, fh, self.a_s, self.a_h = (float(x) for x in params[at:at + 4])
+            fs, fh, a_s, a_h = (float(x) for x in params[at:at + 4])
             if not (0.0 <= fs < 1.0 and 0.0 <= fh < 1.0):
                 raise ValueError(f"broker: invalid percent costs {fs}, {fh} (fractions at least 0 and below 1)")
-            if not (0.0 <= self.a_s < math.inf and 0.0 <= self.a_h < math.inf) or (
-                    not self.tick and (self.a_s or self.a_h)):
-                raise ValueError(f"broker: invalid off-grid costs {self.a_s}, {self.a_h} (finite, at least 0, and "
-                                 "only on a tick grid)")
-            self.fsum = fs + fh
+            if not (0.0 <= a_s < math.inf and 0.0 <= a_h < math.inf) or (not self.tick and (a_s or a_h)):
+                raise ValueError(f"broker: invalid off-grid costs {a_s}, {a_h} (finite, at least 0, and only on a "
+                                 "tick grid)")
+            self.fsum, self.off = fs + fh, a_s + a_h
         self.fin = 0.0           # the open trade's financing so far (design 0022, D12)
         self.t_prev = NAN        # the last stepped bar's time
         self.g_skip = 0.0        # funding per unit on bars skipped since (a NaN price), charged on the next
@@ -2997,6 +3049,9 @@ class Broker:
         self.stop = NAN          # active levels
         self.target = NAN
         self.pinned = False      # the break-even trigger fired: the target stays at the entry price
+        self.bar = -1            # the bars stepped so far, less one (a FillLog's `bar`)
+        if Broker.log is not None:
+            Broker.log.brokers.append(self)
 
     def _price(self, px):
         return ticks_to_price(px, *self.tick) if self.tick else px
@@ -3106,7 +3161,9 @@ class Broker:
             part = 1.0
         if not math.isfinite(part):
             part = 1.0  # a forced fill on a volume so small that u / W overflows: D3's floor, as with no volume
-        impact = self._price(raw) * (self.k * math.sqrt(part))
+        # with percent costs, of |price(raw)| as a percent is (D2), so it is always a cost (§3.7); 0021's signed
+        # price otherwise, as before
+        impact = (abs(self._price(raw)) if self.pct else self._price(raw)) * (self.k * math.sqrt(part))
         if self.tick and not self.pct:
             return self.overflow.checked(level_to_ticks(impact, self.tick[0], self.tick[1], True))
         return impact  # with percent costs, a tick grid rounds it with them, once (design 0039, D9)
@@ -3144,13 +3201,14 @@ class Broker:
         beyond)."""
         if not self.pct:
             return self.adv
-        if not self.tick:
-            return self.adv + abs(raw) * self.fsum
-        x = (self.a_s + self.a_h) + abs(self._price(raw)) * self.fsum
-        n = self.overflow.checked(cost_ticks(x + imp, self.tick))
-        if _isnan(n):
-            return NAN
-        return self.overflow.checked(int(self.adv) + int(n))
+        checked = self.overflow.checked if self.tick else float
+        return percent_adverse(self.adv, self.off, self.fsum, abs(self._price(raw)), self.tick, imp, checked)
+
+    def _logged(self, slot, raw, adverse, imp, q, comm) -> None:
+        """One fill, to the open FillLog (``FillLog``'s fields), if any."""
+        if Broker.log is not None:
+            imp = self._price(imp) if self.tick and not self.pct else imp
+            Broker.log.fills.append((self, self.bar, slot, self._price(raw), self._price(adverse), imp, abs(q), comm))
 
     def _w(self, W, forced=False):
         """The extra arguments of ``_open`` / ``_close`` for a capacity broker (the reference volume, forced);
@@ -3324,7 +3382,7 @@ class Broker:
             q = self._margin_cut(q, px, out)  # design 0022, §3.3: after the size, before the volume cap
         if self.capacity and valid:
             out[18] = q
-        fill = px
+        fill, imp = px, 0.0
         if not _isnan(q) and q != 0.0 and self.capacity:
             q = self._capped(q, W)
             if q != 0.0:
@@ -3349,6 +3407,7 @@ class Broker:
             out[4], out[12] = fill, q
             if self.pct:
                 out[self.o_adverse] = adverse
+            self._logged(1, raw, adverse, imp, q, comm)
         self.pend, self.pend_limit, self.pend_trigger = 0.0, NAN, NAN
 
     def _close(self, px, reason, out, W=NAN, forced=False):
@@ -3360,7 +3419,7 @@ class Broker:
         quantity of 0 in its slot (no price, P&L or commission), and the rest
         carries."""
         side = 1.0 if self.qty > 0.0 else -1.0
-        q = -self.qty
+        q, raw = -self.qty, px
         if self.capacity:
             if not forced:
                 q = self._capped(q, W)
@@ -3375,7 +3434,7 @@ class Broker:
             imp = self._impact(px, W, u)
             px, adverse = self._impact_price(px, -side, imp)
         else:
-            adverse = self._adverse(px)
+            imp, adverse = 0.0, self._adverse(px)
             px = self._fill_price(px, -side * adverse)
         if self.tick and _isnan(px):
             return False
@@ -3385,7 +3444,8 @@ class Broker:
             self.u, self.due = u, self.due or left != 0.0
             out[21] = out[21] + self._impact_money(q, imp)
         gross = self._money_move(-q, px)
-        pnl = gross - self._comm(q, px)
+        comm = self._comm(q, px)
+        pnl = gross - comm
         if reason == LIQUIDATION:  # design 0022, D6: the fee, a fraction of the fill's notional
             pnl = pnl - self.liq_fee * ((abs(q) * self.pv) * self._price(px))
         self.cash = self.cash + pnl
@@ -3408,6 +3468,7 @@ class Broker:
             out[19 if slot == 5 else 20] = q
         if self.pct:
             out[self.o_adverse + (1 if slot == 5 else 2)] = adverse
+        self._logged(0 if slot == 5 else 2, raw, adverse, imp, q, comm)
         self.exits += 1
         if left == 0.0:
             self.qty, self.avg, self.entry_comm = 0.0, NAN, 0.0
@@ -3419,6 +3480,7 @@ class Broker:
 
     def step(self, args) -> list:
         o, h, l, c, entry, exit_, stop_in, target_in, limit_in, on_close, be_in = args[:11]
+        self.bar += 1
         out = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target,
                NAN, self.pend_limit, 0.0]
         if self.two_exits:

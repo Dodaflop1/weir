@@ -479,12 +479,109 @@ class Hand(unittest.TestCase):
         self.assertTrue(all("adverse" not in f for st in steps for f in st.expected_fills))
 
 
+# --- res.costs() on bars where several fills meet --------------------------------------------------
+FLAT = [[100, 100, 100, 100, 1], [100, 100, 100, 100, -1], [100, 100, 100, 100, 0], [100, 100, 100, 100, 0]]
+VOLUME = np.array([250.0, 250.0, 1_000.0, 1_000.0])
+
+
+def impact_money(q, price, k, u, w):
+    """0021's impact of one fill, from its formula: ``|q| * (|price| * (k * sqrt(u / W)))``."""
+    return abs(q) * (abs(price) * (k * math.sqrt(u / w)))
+
+
+class CostsBreakdown(unittest.TestCase):
+    """res.costs() against a hand computation and a zero-cost twin, on the bars where fills of two trades meet:
+    a reversal at the open (W the open reference for both legs), and a reversal then a market-on-close of the new
+    position (W the bar's own volume for the close), with and without percent costs, off and on a grid."""
+
+    def check(self, costs, moc, tick=None):
+        cap = Capacity(None, impact=0.1)
+        mc = np.array([0.0, 1.0, 0.0, 0.0]) if moc else None
+        s, b, res = hand(FLAT, tick=tick, costs=costs, policy="reverse", size=units(100), capacity=cap,
+                         volume=VOLUME, moc=mc)
+        _, _, twin = hand(FLAT, tick=tick, costs=Costs(), policy="reverse", size=units(100),
+                          capacity=Capacity(None, impact=0.0), volume=VOLUME, moc=mc)
+        c = res.costs(exact=True)
+        # the long: in at bar 1's open (W = bar 0's volume), out at bar 2's open, the reversal's first leg
+        want_long = impact_money(100, 100.0, 0.1, 100, 250.0) + impact_money(100, 100.0, 0.1, 100, 250.0)
+        # the short: in at bar 2's open after the long's 100 units (u = 200, the open reference 250), then out at
+        # bar 2's close (u = 300, the bar's own 1000) or at bar 3's open (u = 100, bar 2's 1000)
+        out_short = impact_money(100, 100.0, 0.1, 300, 1_000.0) if moc else impact_money(100, 100.0, 0.1, 100, 1_000.0)
+        want_short = impact_money(100, 100.0, 0.1, 200, 250.0) + out_short
+        self.assertAlmostEqual(float(c["impact"].iloc[0]), want_long, delta=1e-9)
+        if moc:
+            self.assertAlmostEqual(float(c["impact"].iloc[1]), want_short, delta=1e-9)
+        for k in range(len(c)):
+            row = c.iloc[k]
+            self.assertEqual(row["total"], sum(row[p] for p in ("commission", "slippage", "spread", "impact",
+                                                                 "rounding")))
+            if tick is None:
+                self.assertLess(abs(float(row["rounding"])), 1e-9)
+        # the twin pays nothing and fills the same units: each closed trade's P&L differs by its costs
+        for k in range(len(res.trades)):
+            self.assertAlmostEqual(float(twin.trades["pnl"].iloc[k] - res.trades["pnl"].iloc[k]),
+                                   float(c["total"].iloc[k]), delta=1e-7)
+
+    def test_a_reversal_at_the_open(self):
+        for costs in (Costs(commission_pct=0.1), Costs(commission_pct=0.1, slippage=0.01, half_spread_pct=0.05)):
+            with self.subTest(costs=costs):
+                self.check(costs, moc=False)
+
+    def test_a_reversal_then_a_market_on_close(self):
+        for costs in (Costs(commission_pct=0.1), Costs(commission_pct=0.1, slippage=0.01, half_spread_pct=0.05)):
+            with self.subTest(costs=costs):
+                self.check(costs, moc=True)
+
+    def test_on_a_tick_grid(self):
+        self.check(Costs(slippage_ticks=1, half_spread=0.1, slippage_pct=0.01), moc=True, tick=0.25)
+
+    def test_a_result_without_its_inputs(self):
+        sp = draw(1)
+        s, df = build(sp), single_data(sp)
+        live = s.live(engine="python")
+        with self.assertRaisesRegex(ValueError, "res.costs"):
+            quiet(live.warmup, df).costs()
+
+
+class NegativePrices(unittest.TestCase):
+    def test_impact_is_a_cost_under_the_bit(self):
+        """At a negative price, impact under the percent bit is of |price(raw)|, so a fill never moves in the
+        trader's favour (§3.7); without the bit, 0021's signed price, as on main."""
+        rows = [[-14, -13.5, -14.5, -14, -1], [-14, -13.5, -14.5, -14, 0], [-14, -13.5, -14.5, -14, 0]]
+        cap = Capacity(None, impact=0.1)
+        for tick in (None, 0.01):
+            _, b, _ = hand(rows, tick=tick, costs=Costs(slippage_pct=0.01), size=units(10), capacity=cap,
+                           volume=np.full(3, 100.0))
+            px, a = b["entry_price"].iat[1], b["entry_adverse"].iat[1]
+            self.assertGreater(a, 0.0)
+            self.assertLess(px, -14.0)  # a short fills below its raw price
+            self.assertGreater(b["impact"].iat[1], 0.0)
+        _, b, _ = hand(rows, costs=Costs(slippage=0.01), size=units(10), capacity=cap, volume=np.full(3, 100.0))
+        self.assertLess(b["impact"].iat[1], 0.0)  # today's 0021, unchanged
+
+
+class CostsValue(unittest.TestCase):
+    def test_copies_carry_the_percents(self):
+        import copy
+        import dataclasses
+        import pickle
+        c = Costs(slippage=0.01, slippage_pct=0.1, half_spread_pct=0.2)
+        for d in (dataclasses.replace(c), copy.copy(c), copy.deepcopy(c), pickle.loads(pickle.dumps(c)),
+                  Costs(**c._values())):
+            self.assertEqual(d, c)
+            self.assertEqual((d.slippage_pct, d.half_spread_pct), (0.1, 0.2))
+        self.assertEqual(dataclasses.replace(c, slippage=0.02).slippage_pct, 0.1)
+        # what asdict sees is today's seven fields (the bull-flag shadow run hashes it, §7)
+        self.assertNotIn("slippage_pct", dataclasses.asdict(c))
+        self.assertEqual(set(c._values()) - set(dataclasses.asdict(c)), {"slippage_pct", "half_spread_pct"})
+
+
 # --- walk-forward (D11) -------------------------------------------------------------------------
 def pct_hold(side=1.0, n=1.0, pv=1.0, ticked=False, capital=10_000.0, pct=0.2):
     """``sweep_factories.hold_factory`` with ``slippage_pct=pct`` on top of its costs."""
     s = SF.hold_factory(side=side, n=n, pv=pv, ticked=ticked, capital=capital)
     c = s.costs
-    costs = Costs(**{**c.__dict__, "slippage_pct": pct})
+    costs = Costs(**{**c._values(), "slippage_pct": pct})
     return Strategy(s.fn, s.name, size=s.size, costs=costs, capital=s.capital)
 
 

@@ -1117,24 +1117,18 @@ def _cost_spec(prog) -> dict:
     and per order (0014); with percent costs (design 0039, D11) the percent
     fractions' sum, and on a tick grid the off-grid constant costs and the
     tick pair they round on. Exactly what the engine charges a fill with."""
-    fsum, off, pq = 0.0, 0.0, ()
+    fsum, off = 0.0, 0.0
     if isinstance(prog, Portfolio):
         node = next(n for n in prog.ir.nodes if n.op == "portfolio")
         p = node.params
-        pv, adv, rate, unit, order, tick = 1.0, p[2], p[3], p[4], p[5], p[13:15]
+        pv, adv, rate, unit, order, tick = 1.0, p[2], p[3], p[4], p[5], tuple(int(x) for x in p[13:15])
     else:
-        node = next(n for n in prog.ir.nodes if n.op == "broker")
-        p = node.params
-        pv, adv, rate, unit, order, tick = p[3], p[5], p[6], p[7], p[8], p[15:17]
-        if len(tick) == 2 and not tick[1]:  # a capacity broker writes 0 0 off a tick grid (design 0021)
-            tick = ()
-        if engine_py.broker_percent_costs(p):
-            at = engine_py.broker_blocks(p)[engine_py.FLAG_PERCENT_COSTS][0]
-            fs, fh, a_s, a_h = (float(x) for x in p[at:at + 4])
-            fsum, off, pq = fs + fh, a_s + a_h, tuple(int(x) for x in tick)
+        c = engine_py.broker_costs(next(n for n in prog.ir.nodes if n.op == "broker").params)
+        pv, adv, rate, unit, order, tick = c["pv"], c["adv"], c["rate"], c["unit"], c["order"], c["tick"]
+        fsum, off = c["fs"] + c["fh"], c["off"]
     scale = (tick[0] / tick[1]) if tick else None
     return {"pv": float(pv), "adv": float(adv) * scale if scale else float(adv), "rate": float(rate),
-            "unit": float(unit), "order": float(order), "tick": scale, "fsum": fsum, "off": off, "pq": pq,
+            "unit": float(unit), "order": float(order), "tick": scale, "fsum": fsum, "off": off, "pq": tick,
             "adv_ticks": float(adv),
             # a sign change: the strategy broker fills a reversal as a close and an open; the portfolio broker
             # fills each instrument once per row (engine_py's _fill_orders), whatever the sign
@@ -1221,10 +1215,9 @@ def _switch_adverse(spec, px):
     costs (design 0039, D11): a market fill whose price before costs is the close, so the broker's §3.2 rule:
     ``adv + |px| * fsum`` off a grid, and on one ``adv``'s whole ticks plus the float part rounded up once (D9),
     as a price."""
-    if spec["tick"] is None:
-        return spec["adv"] + np.abs(px) * spec["fsum"]
-    n = [engine_py.cost_ticks(spec["off"] + abs(x) * spec["fsum"], spec["pq"]) if x == x else math.nan for x in px]
-    return (spec["adv_ticks"] + np.asarray(n, dtype=float)) * spec["tick"]
+    a = [engine_py.percent_adverse(spec["adv_ticks"], spec["off"], spec["fsum"], abs(x), spec["pq"]) if x == x
+         else math.nan for x in px]
+    return np.asarray(a, dtype=float) * (spec["tick"] or 1.0)
 
 
 class _SwitchCost:
