@@ -1559,15 +1559,40 @@ class _Impacts:
     the bar's earlier fills, or read from ``liq_price`` at the last close when it is the bar's first), the reference
     volume it reads (``_at_open``), the units the bar filled so far, and the broker's own ``_impact``, checked by
     giving the fill's price bit for bit (``_impact_price``), and the bar's impacts summed as the broker sums them
-    against its ``impact``. A fill that fails the check (a liquidation after an earlier fill on the same bar under
-    margin series, whose rates the bars don't keep) gets the rest of the bar's impact, accurate to the float
-    summation of that column (also with ``exact=True``); more than one failing fill on a bar, or a bar whose sum
-    isn't its ``impact``, raises: the rules here no longer follow the broker's."""
+    against its ``impact``.
 
-    def __init__(self, params, b, prices, tick):
-        self.broker = engine_py.Broker(params, overflow=engine_py._Overflow())
+    A rebuilt level needs the maintenance rate read at the last close. It is the constant, or a constant
+    ``maintenance_margin=``, unless that is a series: then it is ``maintenance / notional`` at the last close when
+    the position then was on the liquidated side (``_rate``), and unknown otherwise (a position opened on the bar,
+    or reversed). A fill that fails the check, or a liquidation whose rate is unknown, gets the rest of the bar's
+    impact, accurate to the float summation of that column (also with ``exact=True``). So does a liquidation
+    rebuilt from a series' rate on a bar whose sum isn't its ``impact`` (a grid's round-up can absorb a level a
+    tick off). Otherwise more than one failing fill on a bar, or a bar whose sum isn't its ``impact``, raises: the
+    rules here no longer follow the broker's."""
+
+    def __init__(self, params, b, prices, tick, margin=None):
+        """``margin``: the margin series args ``(initial, maintenance)`` when both are constants (a constant NaN:
+        none), or None when either is a series."""
+        self.broker = br = engine_py.Broker(params, overflow=engine_py._Overflow())
         self.b, self.o, self.c, self.tick = b, prices[0], prices[1], tick
         self.rested = 0  # fills given the rest of their bar's impact
+        self.series = br.margin and margin is None  # the maintenance rate can change bar by bar
+        if br.margin and margin is not None:
+            br._rates(*margin, [0.0] * (br.o_clamped + 1))  # the rates every close reads
+
+    def _rate(self, prev, long):
+        """(the maintenance rate of the liquidated side read at the last close, or None when the bars don't give
+        it; whether it came from a series)."""
+        br, b = self.broker, self.b
+        if not self.series or prev is None or (not long and br.own_ms):
+            return (br.m_l if long else br.m_s), False
+        q, maint = b["position"][prev], b["maintenance"][prev]
+        if q != 0.0 and (q > 0.0) == long:
+            y = (abs(q) * br.pv) * br._price(self.c[prev])
+            m = maint / y
+            if 0.0 <= m < 1.0 and m * y == maint:
+                return m, True
+        return None, True
 
     def units(self, x):
         """A price from the bars, in the broker's units."""
@@ -1588,19 +1613,25 @@ class _Impacts:
         w_bar = b["volume"][t]
         w_open = w_bar if br.open_from == 1.0 else (b["open_volume"][prev] if prev is not None else math.nan)
         out, total, u, failed = [], 0.0, 0.0, []
+        soft = None  # a liquidation rebuilt from a series' rate
         start = o  # where the bar's path starts for a liquidation: after a resting entry filled inside it, there
         for k, (slot, reason, px, q, side) in enumerate(fills):
             liq = reason == engine_py.LIQUIDATION and slot != 1
-            if k and liq:
-                lv[4] = br._liq_level(br.m_l, br.m_s)  # the level after the bar's earlier fills
+            known = True
+            if k and liq:  # the level after the bar's earlier fills
+                m, from_series = self._rate(prev, br.qty > 0.0)
+                known = m is not None
+                if from_series:
+                    soft = k
+                lv[4] = br._liq_level(m, m) if known else math.nan
             u = u + abs(q)
             raw = _raw_price(slot, reason, side, start if liq else o, c, lv)
             money = None
-            if raw == raw:
+            if raw == raw and known:
                 at_open = _at_open(slot, reason, raw, o) and (start == o or not liq)
                 imp = br._impact(raw, w_open if at_open else w_bar, u)
-                fill, _ = br._impact_price(raw, side, imp)
-                if br._price(fill) == px:
+                got, _ = br._impact_price(raw, side, imp)
+                if br._price(got) == px:
                     money = br._impact_money(q, imp)
                     total = total + money
             if money is None:
@@ -1621,10 +1652,24 @@ class _Impacts:
         if failed:
             self.rested += 1
             out[failed[0]] = b["impact"][t] - total
+        elif total != b["impact"][t] and soft is not None:
+            self.rested += 1
+            out[soft] = b["impact"][t] - (total - out[soft])
         elif total != b["impact"][t]:
             raise ValueError(f"res.costs(): the impacts of bar {t}'s fills sum to {total!r}, not the broker's "
                              f"{b['impact'][t]!r}; this is a bug in Weir")
         return out
+
+
+def _margin_constants(ir):
+    """The broker's margin series args ``(initial, maintenance)`` when both are constants, else None."""
+    br = next(n for n in ir.nodes if n.op == "broker")
+    blocks = engine_py.broker_blocks(br.params)
+    if engine_py.FLAG_MARGIN not in blocks:
+        return None
+    a = blocks[engine_py.FLAG_MARGIN][1]
+    nodes = [ir.nodes[br.args[a + j]] for j in (0, 1)]
+    return tuple(float(x.params[0]) for x in nodes) if all(x.op == "const" for x in nodes) else None
 
 
 def _cost_events(f) -> tuple:
@@ -1653,7 +1698,7 @@ def cost_table(b, strategy, prices=None, exact=False):
     its impact; the price before costs is the fill's price less its adverse move, and ``rounding`` the remainder
     of the money the adverse move cost (a grid's round-up). A capacity broker without them needs ``prices``, the
     instrument's open and close in the broker's units (``_Impacts``). ``exact=True`` computes in Fractions, whose
-    parts sum exactly; otherwise in floats, with numpy. 0022's liquidation fee is not a cost here: ``res.margin``
+    parts sum exactly, one fill at a time (slow on long runs); otherwise in floats, with numpy. 0022's liquidation fee is not a cost here: ``res.margin``
     reports it."""
     import pandas as pd
 
@@ -1685,10 +1730,10 @@ def cost_table(b, strategy, prices=None, exact=False):
         if prices is None:
             raise ValueError("res.costs() of a strategy with capacity= and no percent costs needs the open and close "
                              "its backtest kept: this result has none (it wasn't made by `backtest()` or `warmup()`)")
-        cols = {k: np.asarray(b[k], dtype=float) for k in ("stop", "target", "entry_limit", "entry_stop", "liq_price",
-                                                           "volume", "open_volume", "impact", "position", "avg_price",
-                                                           "cash")}
-        impacts = _Impacts(params, cols, prices, tick)
+        cols = {k: np.asarray(b[k], dtype=float) if k in b else np.full(n, math.nan)
+                for k in ("stop", "target", "entry_limit", "entry_stop", "liq_price", "maintenance", "volume",
+                          "open_volume", "impact", "position", "avg_price", "cash")}
+        impacts = _Impacts(params, cols, prices, tick, _margin_constants(strategy.ir))
         starts = np.flatnonzero(np.r_[True, t[1:] != t[:-1]]) if len(t) else np.array([], dtype=np.int64)
         for k0, k1 in zip(starts, np.r_[starts[1:], len(t)]):
             money[k0:k1] = impacts.bar(int(t[k0]), [(int(slot[i]), reason[i], px[i], q[i], side[i])
@@ -1762,15 +1807,21 @@ def kept_prices(strategy, columns):
     """What ``res.costs()`` keeps of a backtest's inputs: copies of the open and close (``columns``: name ->
     values, in the broker's units: tick counts on a grid) for a capacity strategy without percent costs
     (``_Impacts``); nothing for any other."""
-    params = next(n for n in strategy.ir.nodes if n.op == "broker").params
-    if not engine_py.broker_capacity(params) or engine_py.broker_percent_costs(params):
+    if not _keeps_prices(strategy):
         return None
     return tuple(np.array(columns[k], dtype=float) for k in ("open", "close"))
+
+
+def _keeps_prices(strategy) -> bool:
+    params = next(n for n in strategy.ir.nodes if n.op == "broker").params
+    return engine_py.broker_capacity(params) and not engine_py.broker_percent_costs(params)
 
 
 def long_prices(strategy, long):
     """``kept_prices`` from a panel's long frame (its rows' order), ticked inputs as tick counts."""
     from . import ticks
+    if not _keeps_prices(strategy):
+        return None
     types = dict(strategy.inputs)
     cols = {}
     for k in ("open", "close"):
@@ -2033,7 +2084,8 @@ class Result(Tables):
         """What each trade paid in costs (design 0039, §4): a row per trade, the closed ones in exit order and
         then the one still open (``open``), with ``commission``, ``slippage``, ``spread``, ``impact`` (design
         0021), ``rounding`` (a tick grid's round-up of each fill's cost) and their ``total``, in money.
-        ``exact=True`` gives them as Fractions, which sum exactly (``cost_table``). They come from the bars (and,
+        ``exact=True`` gives them as Fractions, which sum exactly (``cost_table``), and is slow on long runs (tens
+        of seconds at a million bars, where floats take a fraction of a second). They come from the bars (and,
         for a capacity strategy without percent costs, the open and close the backtest kept). 0022's liquidation
         fee isn't among them: ``res.margin`` reports it."""
         return cost_table(self.bars, self.strategy, self._prices, exact)

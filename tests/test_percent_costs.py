@@ -92,8 +92,10 @@ def build(sp, *, name=None, costs=None):
     tick = sp["tick"]
     P = Price if tick is None else Price(tick=tick)
 
-    def rules(open: P, high: P, low: P, close: P, sig: Ratio, lvl: Price, flag: Ratio) -> Orders:
-        kw = {}
+    def orders(sig, lvl, flag, mm=None) -> Orders:
+        kw = {} if mm is None else {"maintenance_margin": mm}
+        if sp.get("mconst") is not None:  # a constant maintenance margin given to Orders
+            kw["maintenance_margin"] = sp["mconst"]
         if sp["entry"] == "limit":
             kw["entry_type"] = limit(lvl)
         elif sp["entry"] == "stop":
@@ -106,11 +108,19 @@ def build(sp, *, name=None, costs=None):
             kw["exit_on_close"] = lag(flag, 1) > 0.0
         return Orders(entry=sig, when_in_position=sp["policy"], **kw)
 
+    def rules(open: P, high: P, low: P, close: P, sig: Ratio, lvl: Price, flag: Ratio) -> Orders:
+        return orders(sig, lvl, flag)
+
     fn = rules
     if sp["block"] in ("capacity", "both"):
         def rules_v(open: P, high: P, low: P, close: P, volume: Volume, sig: Ratio, lvl: Price, flag: Ratio) -> Orders:
             return rules(open, high, low, close, sig, lvl, flag)
         fn = rules_v
+    if sp.get("mseries") is not None:  # a maintenance margin series (design 0022), with capacity
+        def rules_m(open: P, high: P, low: P, close: P, volume: Volume, sig: Ratio, lvl: Price, flag: Ratio,
+                    mm: Ratio) -> Orders:
+            return orders(sig, lvl, flag, mm)
+        fn = rules_m
     size = {"units": units(50), "percent": percent_of_equity(sp.get("pct", 150)), "risk": risk(200.0)}[sp["size"]]
     return Strategy(fn, name or f"p{sp['seed']}", size=size, costs=costs or costs_of(sp), capital=sp["capital"],
                     sleeves=sp["sleeves"],
@@ -138,6 +148,8 @@ def single_data(sp, T=300):
         x[nan] = np.nan
     df = pd.DataFrame({"open": o, "high": h, "low": lo, "close": c},
                       index=pd.date_range("2024-01-01", periods=T, freq="1h")).assign(**columns(rng, T, h, lo, sp))
+    if sp.get("mseries") is not None:
+        df["mm"] = sp["mseries"]
     return df if sp["block"] in ("capacity", "both") else df.drop(columns="volume")
 
 
@@ -599,6 +611,39 @@ class CostsBreakdown(unittest.TestCase):
             res = quiet(without_percents(sp).backtest, df, engine="python")
             liquidations += int((res.bars["exit_reason"] == engine_py.LIQUIDATION).sum())
         self.assertGreater(liquidations, 20)
+
+    def test_impact_with_a_margin_series(self):
+        """A maintenance margin series, on and off a grid, with entries and liquidations on the same bar: the
+        level rebuilt from the rate the bars give (``maintenance / notional`` at the last close), or, when they
+        don't give it (a position opened on the bar), the rest of the bar's impact; never an error, every bar's
+        impacts summing to its ``impact``, on both engines. A constant ``maintenance_margin=`` is exact."""
+        same, grids, rested = 0, set(), 0
+        for seed in range(900, 940):
+            sp = dict(draw(seed), block="both", size="percent", stop=None, pct=320, maintenance=0.02, mseries=0.29)
+            df = single_data(sp)
+            s = without_percents(sp)
+            charged, found, r = broker_and_costs_impacts(s, df)
+            rested += r
+            with self.subTest(seed=seed):
+                np.testing.assert_allclose(found, charged, rtol=1e-9, atol=1e-9)
+                for engine in ("python", "rust"):
+                    res = quiet(s.backtest, df, engine=engine)
+                    got = res.costs()["impact"].sum()
+                    self.assertAlmostEqual(got, float(np.nansum(res.bars["impact"])), delta=1e-9 * max(1.0, got))
+            b = quiet(s.backtest, df, engine="python").bars
+            k = int(((b["exit_reason"] == engine_py.LIQUIDATION) & b["entry_price"].notna()).sum())
+            same += k
+            if k:
+                grids.add(sp["tick"])
+        self.assertGreater(same, 100)
+        self.assertGreater(rested, 0)
+        self.assertTrue({1.0, 0.25} <= grids)
+        for seed in range(900, 920):  # the series held constant in the strategy: every rate is known
+            sp = dict(draw(seed), block="both", size="percent", stop=None, pct=320, maintenance=0.02, mconst=0.29)
+            charged, found, r = broker_and_costs_impacts(without_percents(sp), single_data(sp))
+            with self.subTest(constant=seed):
+                self.assertEqual(found, charged)
+                self.assertEqual(r, 0)
 
     def test_impact_totals_on_panels(self):
         """Panels: each instrument's impact in res.costs() sums to its bars' impact."""
