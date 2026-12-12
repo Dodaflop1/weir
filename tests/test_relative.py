@@ -581,9 +581,7 @@ class Calendars(unittest.TestCase):
                          [True])
 
 
-class RoundThree(unittest.TestCase):
-    """The third review's cases."""
-
+class Annualisation(unittest.TestCase):
     def test_alpha_is_the_same_against_any_calendar(self):
         # the strategy is the benchmark plus 0.02% a calendar day: 7.30% a year of alpha, whatever the calendars
         days = pd.date_range("2015-01-01", "2024-12-31", freq="D")
@@ -600,6 +598,7 @@ class RoundThree(unittest.TestCase):
         self.assertAlmostEqual(a["alpha_pct"], b["alpha_pct"], places=9)
         self.assertLess(abs(a["alpha_pct"] - 7.30 * 252 / wk.mean() / 365), 0.02)
 
+class Partial(unittest.TestCase):
     def test_partial_on_a_sunday_session(self):
         # FX and CME: hourly bars from Sunday 17:00 to Friday 16:00 New York, every week of 2022
         hours = pd.date_range("2022-01-02 17:00", "2022-12-30 16:00", freq="h", tz="America/New_York")
@@ -615,6 +614,33 @@ class RoundThree(unittest.TestCase):
         days = days.union(pd.DatetimeIndex(["2023-06-10"]))
         self.assertEqual(list(Account(walk(10_000.0, days, 15)).by_year()["partial"]), [False])
 
+    def test_a_long_gap_in_the_data(self):
+        days = pd.bdate_range("2022-01-03", "2022-12-30")
+        for gap in (("2022-02-15", "2022-09-15"), ("2022-03-01", "2022-09-01")):
+            kept = days[(days < gap[0]) | (days > gap[1])]
+            acct = Account(walk(10_000.0, kept, 18))
+            self.assertEqual(list(acct.by_year()["partial"]), [False], gap)
+            months = acct.by_month()["partial"]
+            self.assertFalse(months.iloc[0] or months.iloc[-1], gap)
+
+    def test_monthly_and_weekly_bars(self):
+        bme = pd.date_range("2019-01-31", "2023-12-29", freq="BME")
+        self.assertEqual(list(Account(walk(10_000.0, bme, 19)).by_year(freq="BME", periods=12)["partial"]),
+                         [False] * 5)
+        one = pd.date_range("2022-01-31", "2022-12-30", freq="BME")
+        self.assertEqual(list(Account(walk(10_000.0, one, 19)).by_year(freq="BME", periods=12)["partial"]), [False])
+        self.assertEqual(list(Account(walk(10_000.0, one[1:], 19)).by_year(freq="BME", periods=12)["partial"]),
+                         [True])                                              # from February
+        self.assertEqual(list(Account(walk(10_000.0, one[:-1], 19)).by_year(freq="BME", periods=12)["partial"]),
+                         [True])                                              # to November
+        fridays = pd.date_range("2022-01-07", "2022-12-30", freq="W-FRI")
+        self.assertEqual(list(Account(walk(10_000.0, fridays, 20)).by_year(freq="W-FRI", periods=52)["partial"]),
+                         [False])
+        self.assertEqual(list(Account(walk(10_000.0, fridays[1:], 20)).by_year(freq="W-FRI", periods=52)["partial"]),
+                         [True])                                              # from 14 January
+
+
+class Warnings(unittest.TestCase):
     def test_warnings_name_what_happened(self):
         # 09:30 to 16:00 every 30 minutes; on day 30 the data starts at 13:00. The benchmark prints daily at
         # 12:00, which that day comes before the strategy's first bar: the 12:00 print is paired with the day
@@ -625,9 +651,21 @@ class RoundThree(unittest.TestCase):
         noon = days + pd.Timedelta(hours=12)
         _, msgs = caught(Account(walk(10_000.0, bars, 16, 0.002)).stats, benchmark=walk(100.0, noon, 17))
         self.assertEqual([m[:5] for m in msgs], ["W0941", "W0942"])
-        self.assertTrue(msgs[0].startswith("W0941: 1 of the strategy's 60 periods have no benchmark print paired"))
-        self.assertTrue(msgs[1].startswith("W0942: 1 of the benchmark's 60 periods have none of their prints in the "
+        self.assertTrue(msgs[0].startswith("W0941: 1 of the strategy's 60 periods has no benchmark print paired "
+                                           "with it"))
+        self.assertTrue(msgs[1].startswith("W0942: 1 of the benchmark's 60 periods has none of its prints in the "
                                            "comparison: each shared the strategy's bar, or its period, with another"))
+
+
+    def test_a_benchmark_that_runs_past_the_strategy(self):
+        # hourly every day, against a benchmark fixed daily at 12:00 that goes on after the strategy's last bar:
+        # the last day keeps its own 12:00 print, and the next day's doesn't stand in for it
+        hours = pd.date_range("2024-01-01", "2024-03-31 23:00", freq="h")
+        noon = pd.date_range("2024-01-01 12:00", "2024-04-30 12:00", freq="D")
+        s, msgs = caught(Account(walk(10_000.0, hours, 21, 0.002)).stats, periods=365, freq="D",
+                         benchmark=walk(100.0, noon, 22))
+        self.assertEqual(msgs, [])
+        self.assertEqual(s["benchmark_last"], pd.Timestamp("2024-03-31"))
 
 
 class Rounding(unittest.TestCase):

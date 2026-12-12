@@ -240,6 +240,10 @@ def _align(equity, ruined, b, freq):
     elif limit is not None:
         rows = rows[rows["printed"] <= limit]
     pair = rows[rows["own"]]
+    if dated and not len(zero):
+        # a print after the strategy's last bar stands in for its last period only when that has no pair of its own
+        late = (pair["at"] > e.index[-1]).to_numpy() & pair["label"].duplicated(keep=False).to_numpy()
+        pair = pair[~late]
     if len(pair):      # a period's last pair
         pair = pair[np.r_[pair["label"].to_numpy()[1:] != pair["label"].to_numpy()[:-1], True]]
     if not len(pair):
@@ -272,14 +276,20 @@ def _report(real, pair, b, unused, by_print):
     inside = len(real) - len(before) - len(after)
     common = len(pair) if by_print else int(real.index.isin(pair.index).sum())
     if inside > common:
-        _warn(f"W0941: {inside - common:,} of the strategy's {inside:,} periods have no benchmark print paired "
-              f"with them (another calendar, or prints at another time of day?); each was merged into the next "
-              f"period with one, so the relative statistics use {len(pair):,} periods")
-    if unused:
-        _warn(f"W0942: {unused:,} of the benchmark's {unused + len(pair):,} periods have none of their prints in the "
-              f"comparison: each shared the strategy's bar, or its period, with another print that was used "
-              f"(another calendar, gaps in the strategy's data, or prints at another time of day?); each was merged "
+        k = inside - common
+        _warn(f"W0941: {k:,} of the strategy's {inside:,} periods {_have(k)} no benchmark print paired with "
+              f"{'it' if k == 1 else 'them'} (another calendar, or prints at another time of day?); each was merged "
               f"into the next period with one, so the relative statistics use {len(pair):,} periods")
+    if unused:
+        _warn(f"W0942: {unused:,} of the benchmark's {unused + len(pair):,} periods {_have(unused)} none of "
+              f"{'its' if unused == 1 else 'their'} prints in the comparison: each shared the strategy's bar, or its "
+              f"period, with another print that was used (another calendar, gaps in the strategy's data, or prints "
+              f"at another time of day?); each was merged into the next period with one, so the relative statistics "
+              f"use {len(pair):,} periods")
+
+
+def _have(n) -> str:
+    return "has" if n == 1 else "have"
 
 
 def _when(t) -> str:
@@ -441,13 +451,19 @@ def _trades(trades, keys, monthly, ruined) -> list:
 
 
 def _partial(index, keys, monthly) -> list:
-    """§3.3: the first row is partial when its unit has trading days before the sample's first bar, the last row
-    when it has trading days after the sample's last. Trading days are the days of the week the data trades on:
-    those with bars in at least half the weeks it spans (weekdays for stocks, Sunday to Friday for FX, every day
-    for crypto; a stray bar doesn't make a day one). They are counted whole, by date. A row is partial when the
-    missing ones reach the data's typical spacing (its median gap between bars' dates, in trading days, at
-    least 1), and at least 2 for data that skips some weekday dates, which may be holidays: without an exchange
-    calendar, one missing day can't be told from a holiday. A sample of one bar is partial."""
+    """§3.3: whether the first row starts after its unit does, and the last row ends before its unit does.
+
+    Daily or denser data (a median gap between bars' dates under 7 days) counts the unit's trading days before
+    the sample's first bar and after its last, whole, by date. Trading days are the days of the week with at
+    least half as many bar dates as the busiest one: weekdays for stocks, Sunday to Friday for FX, every day for
+    crypto. A stray bar doesn't make a day one, and a long gap in the data doesn't unmake one. A row is partial
+    when the missing trading days reach the data's typical spacing (its median gap between dates, in trading
+    days, at least 1), and at least 2 when the data doesn't trade every day of the week: without an exchange
+    calendar, one missing day can't be told from a holiday.
+
+    Sparser data (weekly, monthly, quarterly) counts calendar days, and a row is partial when more days than
+    its median gap separate the first bar from the unit's start, or the last bar from the unit's end: so bars
+    stamped at each month's last business day make a whole year. A sample of one bar is partial."""
     out = [False] * len(keys)
     if not len(keys):
         return out
@@ -455,17 +471,20 @@ def _partial(index, keys, monthly) -> list:
         return [True] * len(keys)
     days = np.unique((index.tz_localize(None) if index.tz is not None else index).normalize()
                      .to_numpy().astype("datetime64[D]"))
+    start = np.datetime64(_bounds(keys[0], monthly)[0].date())
+    end = np.datetime64(_bounds(keys[-1], monthly)[1].date())
+    gap = float(np.median(np.diff(days).astype(np.int64))) if len(days) > 1 else 0.0
+    if gap >= 7:
+        out[0] = int((days[0] - start).astype(np.int64)) > gap
+        out[-1] = out[-1] or int((end - days[-1]).astype(np.int64)) > gap
+        return out
     weekday = (days.astype(np.int64) + 3) % 7                        # 1970-01-01 was a Thursday; Monday is 0
-    weeks = max(1.0, (days[-1] - days[0]).astype(np.int64) / 7)
-    mask = [int(np.sum(weekday == d) >= 0.5 * weeks) for d in range(7)]
-    if not any(mask):
-        mask = [1] * 7
+    count = np.bincount(weekday, minlength=7)
+    mask = [int(c >= 0.5 * count.max()) for c in count]
     spacing = max(1, math.ceil(np.median(np.busday_count(days[:-1], days[1:], weekmask=mask))))
     allowed = spacing if all(mask) else max(2, spacing)
-    start, _ = _bounds(keys[0], monthly)
-    _, end = _bounds(keys[-1], monthly)
-    out[0] = int(np.busday_count(np.datetime64(start.date()), days[0], weekmask=mask)) >= allowed
-    after = int(np.busday_count(days[-1] + np.timedelta64(1, "D"), np.datetime64(end.date()), weekmask=mask))
+    out[0] = int(np.busday_count(start, days[0], weekmask=mask)) >= allowed
+    after = int(np.busday_count(days[-1] + np.timedelta64(1, "D"), end, weekmask=mask))
     out[-1] = out[-1] or after >= allowed
     return out
 
