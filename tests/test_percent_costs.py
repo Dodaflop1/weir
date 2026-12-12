@@ -211,6 +211,8 @@ def fills_of(bars):
     """Every fill: (bar, slot, price, adverse, units)."""
     out = []
     for slot, (p, a, q) in enumerate(SLOTS):
+        if a not in bars:  # a broker with one exit slot has no second
+            continue
         px, adv = bars[p].to_numpy(), bars[a].to_numpy()
         qty = bars[q].to_numpy() if q in bars else np.full(len(px), np.nan)
         for t in np.flatnonzero(~np.isnan(px)):
@@ -469,8 +471,8 @@ class Hand(unittest.TestCase):
             for f in st.expected_fills:
                 n += 1
                 col = "entry_adverse" if f["kind"] == "entry" else "exit_adverse"
-                if f["kind"] != "entry" and res.bars["exit2_adverse"].iat[t] == res.bars["exit2_adverse"].iat[t] \
-                        and f["price"] == res.bars["exit2_price"].iat[t]:
+                if f["kind"] != "entry" and "exit2_adverse" in res.bars and f["price"] == res.bars["exit2_price"].iat[t] \
+                        and res.bars["exit2_adverse"].iat[t] == res.bars["exit2_adverse"].iat[t]:
                     col = "exit2_adverse"
                 self.assertEqual(f["adverse"], res.bars[col].iat[t])
         self.assertGreater(n, 20)
@@ -484,9 +486,11 @@ FLAT = [[100, 100, 100, 100, 1], [100, 100, 100, 100, -1], [100, 100, 100, 100, 
 VOLUME = np.array([250.0, 250.0, 1_000.0, 1_000.0])
 
 
-def impact_money(q, price, k, u, w):
-    """0021's impact of one fill, from its formula: ``|q| * (|price| * (k * sqrt(u / W)))``."""
-    return abs(q) * (abs(price) * (k * math.sqrt(u / w)))
+def impact_money(q, price, k, u, w, tick=None):
+    """0021's impact of one fill, from its formula: ``|q| * (|price| * (k * sqrt(u / W)))``, the impact per unit
+    rounded up to whole ticks on its own on a ``tick`` grid (0021 without percent costs)."""
+    imp = abs(price) * (k * math.sqrt(u / w))
+    return abs(q) * (math.ceil(imp / tick) * tick if tick else imp)
 
 
 class CostsBreakdown(unittest.TestCase):
@@ -502,12 +506,14 @@ class CostsBreakdown(unittest.TestCase):
         _, _, twin = hand(FLAT, tick=tick, costs=Costs(), policy="reverse", size=units(100),
                           capacity=Capacity(None, impact=0.0), volume=VOLUME, moc=mc)
         c = res.costs(exact=True)
+        rounded = tick if tick and not (costs.slippage_pct or costs.half_spread_pct) else None
+        imp = functools.partial(impact_money, tick=rounded)
         # the long: in at bar 1's open (W = bar 0's volume), out at bar 2's open, the reversal's first leg
-        want_long = impact_money(100, 100.0, 0.1, 100, 250.0) + impact_money(100, 100.0, 0.1, 100, 250.0)
+        want_long = imp(100, 100.0, 0.1, 100, 250.0) + imp(100, 100.0, 0.1, 100, 250.0)
         # the short: in at bar 2's open after the long's 100 units (u = 200, the open reference 250), then out at
         # bar 2's close (u = 300, the bar's own 1000) or at bar 3's open (u = 100, bar 2's 1000)
-        out_short = impact_money(100, 100.0, 0.1, 300, 1_000.0) if moc else impact_money(100, 100.0, 0.1, 100, 1_000.0)
-        want_short = impact_money(100, 100.0, 0.1, 200, 250.0) + out_short
+        out_short = imp(100, 100.0, 0.1, 300, 1_000.0) if moc else imp(100, 100.0, 0.1, 100, 1_000.0)
+        want_short = imp(100, 100.0, 0.1, 200, 250.0) + out_short
         self.assertAlmostEqual(float(c["impact"].iloc[0]), want_long, delta=1e-9)
         if moc:
             self.assertAlmostEqual(float(c["impact"].iloc[1]), want_short, delta=1e-9)
@@ -535,12 +541,43 @@ class CostsBreakdown(unittest.TestCase):
     def test_on_a_tick_grid(self):
         self.check(Costs(slippage_ticks=1, half_spread=0.1, slippage_pct=0.01), moc=True, tick=0.25)
 
-    def test_a_result_without_its_inputs(self):
-        sp = draw(1)
-        s, df = build(sp), single_data(sp)
-        live = s.live(engine="python")
-        with self.assertRaisesRegex(ValueError, "res.costs"):
-            quiet(live.warmup, df).costs()
+    def test_on_a_tick_grid_without_percents(self):
+        self.check(Costs(slippage_ticks=1, commission_per_unit=0.01), moc=True, tick=0.25)
+
+    def test_from_the_bars_alone(self):
+        """res.costs() reads the bars (and, without percents under capacity, copies of the open and close made at
+        the backtest): a live warmup gives the same table, and changing the caller's arrays afterwards changes
+        nothing."""
+        for costs in (Costs(slippage_pct=0.1, commission_pct=0.05), Costs(slippage=0.01, commission_pct=0.05)):
+            sp = dict(draw(2), block="capacity")
+            s = build(sp, costs=costs)
+            df = single_data(sp)
+            cols = {k: df[k].to_numpy().copy() for k in df.columns}
+            res = quiet(s.backtest, **cols)
+            want = res.costs(exact=True)
+            for k in cols:
+                cols[k] *= 2.0
+            pd.testing.assert_frame_equal(res.costs(exact=True), want)
+            pd.testing.assert_frame_equal(quiet(s.live(engine="python").warmup, df).costs(exact=True), want)
+
+    def test_impact_of_capacity_without_percents(self):
+        """On the corpus's capacity strategies with the percents taken out, the impact res.costs() finds for each
+        fill adds up to the bars' impact, bar by bar, to within float summation."""
+        checked = 0
+        for sp, _, df, _ in single_corpus() + panel_corpus():
+            if sp["block"] != "capacity":
+                continue
+            s = build(sp, costs=Costs(**{**costs_of(sp)._values(), "slippage_pct": 0.0, "half_spread_pct": 0.0,
+                                         "half_spread": 0.0 if sp["tick"] else sp["half_spread"]}))
+            res = quiet(s.backtest, df, engine="python")
+            c = res.costs(exact=True)
+            for name in getattr(res, "instruments", [None]):
+                part = c if name is None else c[c["instrument"] == name]
+                bars = res.bars if name is None else res[name].bars
+                got = float(sum(part["impact"]))
+                self.assertAlmostEqual(got, float(np.nansum(bars["impact"])), delta=1e-6 * max(1.0, abs(got)))
+            checked += 1
+        self.assertGreater(checked, 8)
 
 
 class NegativePrices(unittest.TestCase):
@@ -729,11 +766,17 @@ class Checks(unittest.TestCase):
         plain = build(sp, costs=Costs())
         self.assertFalse(plain.saved_ir().startswith(f"weir-ir {PERCENT_COSTS_IR_VERSION}\n"))
 
-    def test_bars_have_one_schema(self):
-        a, b = build(draw(1)), build(draw(1), costs=Costs())
-        self.assertEqual(a.bar_columns, b.bar_columns)
-        res = quiet(b.backtest, single_data(draw(1)), engine="python")
-        self.assertTrue(res.bars[list(engine_py.ADVERSE_OUTPUT_NAMES)].isna().all().all())
+    def test_only_percent_strategies_have_their_columns(self):
+        """A strategy without percents has the columns it had before design 0039; one with them gains the adverse
+        columns (two or three) and, with capacity, the impact columns."""
+        sp = dict(draw(1), block=None, policy="ignore", entry="market")
+        plain = build(sp, costs=Costs())
+        self.assertEqual(plain.bar_columns[:len(engine_py.BROKER_OUTPUTS)], list(engine_py.BROKER_OUTPUTS))
+        self.assertFalse(set(plain.bar_columns) & set(engine_py.ADVERSE_OUTPUT_NAMES + engine_py.IMPACT_OUTPUT_NAMES))
+        one = build(sp)
+        self.assertEqual(one.bar_columns[34:36], ["entry_adverse", "exit_adverse"])
+        two = build(dict(sp, block="capacity"))
+        self.assertEqual(two.bar_columns[34:40], list(engine_py.ADVERSE_OUTPUT_NAMES + engine_py.IMPACT_OUTPUT_NAMES))
 
 
 class Compatibility(unittest.TestCase):

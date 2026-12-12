@@ -435,7 +435,7 @@ impl Gen<'_> {
     /// the time; then its slots (15 or 18, plus 4, 5 and 4 for each block). With entry orders (IR 19, design
     /// 0036), bit 7 always and the others now and then, its stop level and `cancel` from any nodes, and 3 more slots.
     /// With percent costs (IR 21, design 0039), bit 8 always and the others now and then, no arg, and 2 or 3
-    /// more slots.
+    /// more slots (3 more with capacity too).
     fn margin_broker(&mut self, args: &[usize]) -> (usize, usize) {
         let flags = if self.percent {
             256 | [0, 0, 1, 4, 8, 128, 129, 141][self.rng.below(8)]
@@ -517,7 +517,8 @@ impl Gen<'_> {
         let two_exits = (policy == 1 && moc == 1) || flags & 1 != 0 || (policy == 1 && flags & 4 != 0);
         let n_out = if two_exits { 18 } else { 15 } + [(1, 4), (4, 5), (8, 4), (128, 3)].iter()
             .filter(|(bit, _)| flags & bit != 0).map(|(_, n)| n).sum::<usize>()
-            + if flags & 256 != 0 { if two_exits { 3 } else { 2 } } else { 0 };
+            + if flags & 256 != 0 { if two_exits { 3 } else { 2 } } else { 0 }
+            + if flags & 257 == 257 { 3 } else { 0 };
         let args_s: Vec<String> = args.iter().chain(&extra).map(usize::to_string).collect();
         let p_s: Vec<String> = p.iter().map(|v| format!("{v:?}")).collect();
         let tick = if ticked { "1 100" } else { "0 0" };

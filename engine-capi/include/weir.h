@@ -143,7 +143,9 @@ const char *weir_last_error(void);
  * half_spread_pct= (IR 21, design 0039) it appends entry_adverse and
  * exit_adverse, and exit2_adverse when it has two exit slots, after every
  * other block: each fill's adverse move per unit as charged, NaN when the
- * slot is empty. Count a program's outputs with
+ * slot is empty; with capacity= too, entry_impact, exit_impact and
+ * exit2_impact, each fill's impact per unit before a tick grid's round-up.
+ * Count a program's outputs with
  * weir_program_outputs; nothing else differs. `ir` is a
  * NUL-terminated UTF-8 string. Returns a new program, which the caller frees
  * with weir_program_free, or NULL: then weir_last_error() says why (a parse

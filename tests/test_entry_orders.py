@@ -690,7 +690,7 @@ class Checks(unittest.TestCase):
 
     def test_bars_have_one_schema(self):
         _, b = hand([[10, 10, 10, 10, 1, 10.0, nan, 0]], "stop", expire=2)
-        self.assertEqual(list(b.columns[:len(engine_py.BROKER_OUTPUTS)]), list(engine_py.BROKER_OUTPUTS))
+        self.assertEqual(list(b.columns[:34]), list(engine_py.BROKER_OUTPUTS))
 
         def market(open: Price, high: Price, low: Price, close: Price) -> Orders:
             return Orders(entry=1.0)

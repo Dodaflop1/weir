@@ -2661,7 +2661,7 @@ BROKER_OUTPUTS = ("position", "avg_price", "cash", "equity", "entry_price", "exi
                   "exit2_price", "exit2_reason", "exit2_pnl", "entry_req", "exit_qty", "exit2_qty", "impact",
                   "liq_price", "maintenance", "margin_capped", "margin_clamped", "forgiven",
                   "funding", "borrow", "carry", "borrow_refused", "entry_stop", "entry_bars_left",
-                  "stop_limit_refused", "entry_adverse", "exit_adverse", "exit2_adverse")
+                  "stop_limit_refused")
 ONE_EXIT_OUTPUTS, TWO_EXIT_OUTPUTS, CAPACITY_OUTPUTS = 15, 18, 22
 STOP, TARGET, EXIT, REVERSE, CLOSE, REST, LIQUIDATION = 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0  # exit_reason codes
 REVERSING_LIMIT = ("a reversing limit entry is not supported: use when_in_position=\"ignore\", or a market entry "
@@ -2691,8 +2691,10 @@ FINANCING_OUTPUT_NAMES = BROKER_OUTPUTS[27:31]
 ENTRY_ORDER_OUTPUT_NAMES = BROKER_OUTPUTS[31:34]
 MAX_EXPIRE = 1 << 16  # design 0036, D3: 1 <= expire <= 2^16
 # percent costs (bit 8, design 0039 phase 1): each fill's adverse move per unit as charged, impact included, one
-# column per slot (the entry, the first exit slot, and the second on a broker with two)
-ADVERSE_OUTPUT_NAMES = BROKER_OUTPUTS[34:37]
+# column per slot (the entry, the first exit slot, and the second on a broker with two); with capacity too, each
+# fill's impact per unit (a price, before a tick grid's round-up). Only brokers with the bit have these columns.
+ADVERSE_OUTPUT_NAMES = ("entry_adverse", "exit_adverse", "exit2_adverse")
+IMPACT_OUTPUT_NAMES = ("entry_impact", "exit_impact", "exit2_impact")
 FIRST_BLOCK_PARAM = 18
 YEAR_US_BROKER = 365.25 * 86_400_000_000.0  # design 0015's YEAR, shared by design 0022's accruals
 MIN_INITIAL = 1e-6                          # design 0022, §3.1: the smallest initial rate a series may give
@@ -2775,12 +2777,14 @@ def broker_output_names(params) -> tuple:
         names += ENTRY_ORDER_OUTPUT_NAMES
     if broker_percent_costs(params):
         names += ADVERSE_OUTPUT_NAMES[:3 if broker_two_exits(params) else 2]
+        if broker_capacity(params):  # a capacity broker always has two exit slots
+            names += IMPACT_OUTPUT_NAMES
     return names
 
 
 def broker_outputs(params) -> int:
     """The broker's output count: 15 or 18 (two exit slots), plus 4 with capacity, 5 with margin, 4 with
-    financing, 3 with entry orders, and one per slot (2 or 3) with percent costs."""
+    financing, 3 with entry orders, and one per slot (2 or 3) with percent costs, 3 more with capacity too."""
     if not broker_flags(params):
         return TWO_EXIT_OUTPUTS if broker_two_exits(params) else ONE_EXIT_OUTPUTS
     return len(broker_output_names(params))
@@ -2865,26 +2869,6 @@ def broker_costs(params) -> dict:
             "order": float(params[8]), "tick": tick, "fs": fs, "fh": fh, "off": off}
 
 
-class FillLog:
-    """Every fill of the brokers built while it is open (a ``with`` block), for ``res.costs()`` (design 0039):
-    ``brokers`` in the order they were built (a panel's lanes, in lane order), and ``fills``, one
-    ``(broker, bar, slot, raw, adverse, impact, units, commission)`` per fill. ``bar`` counts the broker's steps
-    (its instrument's bars), ``slot`` is 0 for the first exit slot, 1 the entry, 2 the second exit slot; ``raw``
-    (the price before costs), ``adverse`` (the adverse move per unit as charged, impact included) and
-    ``impact`` (per unit; on a grid as charged without percent costs, before the round-up with them) are
-    prices."""
-
-    def __init__(self):
-        self.brokers, self.fills = [], []
-
-    def __enter__(self):
-        Broker.log = self
-        return self
-
-    def __exit__(self, *exc):
-        Broker.log = None
-
-
 class Broker:
     """One position, TradingView fill rules. Each bar:
 
@@ -2937,12 +2921,11 @@ class Broker:
     that isn't whole ticks (the percentages, the off-grid constants ``A_s``
     and ``A_h``, and design 0021's impact) is summed as a float and rounded up
     once to whole ticks (D9). Each slot's adverse move as charged, impact
-    included, is an output.
+    included, is an output, and with capacity each slot's impact per unit
+    (a price, before the round-up), so ``res.costs()`` needs only the bars.
 
     The arithmetic order (``gross = (qty * pv) * (px - avg)``, ``pnl = gross -
     commission``) is part of the specification: the Rust kernel mirrors it."""
-
-    log = None  # a FillLog while one is open (res.costs(), design 0039)
 
     def __init__(self, params, overflow=None):
         (self.policy, self.size_mode, self.size_value, self.pv, capital, self.adv, self.c_rate, self.c_unit,
@@ -3029,6 +3012,7 @@ class Broker:
         self.o_funding = names.index("funding") if self.financing else -1
         self.o_entry_stop = names.index("entry_stop") if self.entry_orders else -1
         self.o_adverse = names.index("entry_adverse") if self.pct else -1
+        self.o_impact = names.index("entry_impact") if self.pct and self.capacity else -1
         self.exits = 0           # exits filled in the current step (0, 1 or 2): picks the slot
         # design 0021: a rest is pending (an exit filled in part or not at all); per step, the units filled so
         # far (`u`, shared by every fill of the bar) and whether an exit was due on this bar
@@ -3049,9 +3033,6 @@ class Broker:
         self.stop = NAN          # active levels
         self.target = NAN
         self.pinned = False      # the break-even trigger fired: the target stays at the entry price
-        self.bar = -1            # the bars stepped so far, less one (a FillLog's `bar`)
-        if Broker.log is not None:
-            Broker.log.brokers.append(self)
 
     def _price(self, px):
         return ticks_to_price(px, *self.tick) if self.tick else px
@@ -3203,12 +3184,6 @@ class Broker:
             return self.adv
         checked = self.overflow.checked if self.tick else float
         return percent_adverse(self.adv, self.off, self.fsum, abs(self._price(raw)), self.tick, imp, checked)
-
-    def _logged(self, slot, raw, adverse, imp, q, comm) -> None:
-        """One fill, to the open FillLog (``FillLog``'s fields), if any."""
-        if Broker.log is not None:
-            imp = self._price(imp) if self.tick and not self.pct else imp
-            Broker.log.fills.append((self, self.bar, slot, self._price(raw), self._price(adverse), imp, abs(q), comm))
 
     def _w(self, W, forced=False):
         """The extra arguments of ``_open`` / ``_close`` for a capacity broker (the reference volume, forced);
@@ -3382,7 +3357,7 @@ class Broker:
             q = self._margin_cut(q, px, out)  # design 0022, §3.3: after the size, before the volume cap
         if self.capacity and valid:
             out[18] = q
-        fill, imp = px, 0.0
+        fill = px
         if not _isnan(q) and q != 0.0 and self.capacity:
             q = self._capped(q, W)
             if q != 0.0:
@@ -3407,7 +3382,8 @@ class Broker:
             out[4], out[12] = fill, q
             if self.pct:
                 out[self.o_adverse] = adverse
-            self._logged(1, raw, adverse, imp, q, comm)
+            if self.o_impact >= 0:
+                out[self.o_impact] = imp
         self.pend, self.pend_limit, self.pend_trigger = 0.0, NAN, NAN
 
     def _close(self, px, reason, out, W=NAN, forced=False):
@@ -3419,7 +3395,7 @@ class Broker:
         quantity of 0 in its slot (no price, P&L or commission), and the rest
         carries."""
         side = 1.0 if self.qty > 0.0 else -1.0
-        q, raw = -self.qty, px
+        q = -self.qty
         if self.capacity:
             if not forced:
                 q = self._capped(q, W)
@@ -3434,7 +3410,7 @@ class Broker:
             imp = self._impact(px, W, u)
             px, adverse = self._impact_price(px, -side, imp)
         else:
-            imp, adverse = 0.0, self._adverse(px)
+            adverse = self._adverse(px)
             px = self._fill_price(px, -side * adverse)
         if self.tick and _isnan(px):
             return False
@@ -3444,8 +3420,7 @@ class Broker:
             self.u, self.due = u, self.due or left != 0.0
             out[21] = out[21] + self._impact_money(q, imp)
         gross = self._money_move(-q, px)
-        comm = self._comm(q, px)
-        pnl = gross - comm
+        pnl = gross - self._comm(q, px)
         if reason == LIQUIDATION:  # design 0022, D6: the fee, a fraction of the fill's notional
             pnl = pnl - self.liq_fee * ((abs(q) * self.pv) * self._price(px))
         self.cash = self.cash + pnl
@@ -3468,7 +3443,8 @@ class Broker:
             out[19 if slot == 5 else 20] = q
         if self.pct:
             out[self.o_adverse + (1 if slot == 5 else 2)] = adverse
-        self._logged(0 if slot == 5 else 2, raw, adverse, imp, q, comm)
+        if self.o_impact >= 0:
+            out[self.o_impact + (1 if slot == 5 else 2)] = imp
         self.exits += 1
         if left == 0.0:
             self.qty, self.avg, self.entry_comm = 0.0, NAN, 0.0
@@ -3480,7 +3456,6 @@ class Broker:
 
     def step(self, args) -> list:
         o, h, l, c, entry, exit_, stop_in, target_in, limit_in, on_close, be_in = args[:11]
-        self.bar += 1
         out = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target,
                NAN, self.pend_limit, 0.0]
         if self.two_exits:
@@ -3496,6 +3471,8 @@ class Broker:
             out += [self.pend_trigger, self._bars_left(), 0.0]  # entry_stop, entry_bars_left, stop_limit_refused
         if self.pct:
             out += [NAN] * (3 if self.two_exits else 2)  # entry_adverse, exit_adverse (, exit2_adverse)
+            if self.capacity:
+                out += [NAN] * 3  # entry_impact, exit_impact, exit2_impact
         self.exits = 0
         if _isnan(o) or _isnan(h) or _isnan(l) or _isnan(c):
             out[9] = 1.0 if self.pend_exit else 0.0

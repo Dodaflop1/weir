@@ -1746,7 +1746,7 @@ class LiveSignal(EventsMixin):
         an event input takes each input's table by name, as ``backtest`` does: each
         event is pushed just before the first row whose end reaches it, the rest
         after the last row."""
-        out, index = self._feed(data, cols)
+        out, index, _ = self._feed(data, cols)
         return out[0] if self.signal.output_names is None else self.signal._shape(out, index)
 
     @property
@@ -1786,7 +1786,7 @@ class LiveSignal(EventsMixin):
             for (n, ty), arr in zip(self.signal.inputs, arrays):
                 self._log[n] += ticks.prices(arr, ty.tick).tolist() if ty.tick is not None else list(map(float, arr))
             self._sync()
-        return out, index
+        return out, index, arrays
 
 
 def signal(fn=None, *, name: str | None = None):

@@ -200,9 +200,8 @@ class Snapshots(unittest.TestCase):
         df = df.assign(_t=df.index)
         rows = df[[n for n, _ in s.inputs]].to_dict("records")[g.SPLIT:]
         self.assertEqual(len(rows), len(want))
-        # the file holds phase 1's `bar_columns`; design 0036's and 0039's came later, empty for a broker without them
-        later = engine_py.ENTRY_ORDER_OUTPUT_NAMES + engine_py.ADVERSE_OUTPUT_NAMES
-        cols = [c for c in s.bar_columns if c not in later]
+        # the file holds phase 1's `bar_columns`; design 0036's came later, empty for a broker without them
+        cols = [c for c in s.bar_columns if c not in engine_py.ENTRY_ORDER_OUTPUT_NAMES]
         for engine in ["python", "rust"]:
             live = load_state(s, state, engine=engine)
             got = np.array([[st.values[c] for c in cols] for st in (live.update(**r) for r in rows)])

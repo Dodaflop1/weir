@@ -42,9 +42,9 @@ use crate::snapshot::{Reader, SnapshotError, Writer};
 /// The width of `Broker::out`, every output a broker can have at its fixed
 /// position: 0016's 18, capacity's 4 (`O_CAPACITY`), margin's 5 (`O_MARGIN`),
 /// financing's 4 (`O_FINANCING`), entry orders' 3 (`O_ENTRY_ORDERS`) and percent
-/// costs' 3 (`O_ADVERSE`). `Broker::outputs` gives the broker's own `n_out` of
-/// them in the file's order.
-pub const N_OUT: usize = 37;
+/// costs' 3 (`O_ADVERSE`) and, with capacity too, 3 more (`O_IMPACT`).
+/// `Broker::outputs` gives the broker's own `n_out` of them in the file's order.
+pub const N_OUT: usize = 40;
 /// The outputs of a capacity broker (design 0021) without margin or financing.
 #[cfg(test)]
 pub const N_OUT_CAPACITY: usize = 22;
@@ -84,6 +84,9 @@ const O_REFUSED: usize = O_FINANCING + 3;
 const O_ENTRY_ORDERS: usize = 31;
 /// Percent costs' (design 0039): `entry_adverse`, `exit_adverse`, `exit2_adverse` (the last with two exit slots).
 const O_ADVERSE: usize = 34;
+/// With capacity too: `entry_impact`, `exit_impact`, `exit2_impact`, each fill's impact per unit (a price, before
+/// a tick grid's round-up).
+const O_IMPACT: usize = 37;
 
 // The fixed positions of each block's args in the row `step` reads after `Broker::arg_pos` placed them.
 const A_CAPACITY: usize = N_ARGS;
@@ -703,7 +706,8 @@ impl Broker {
         for (on, first, count) in [(true, 0, if two_exits { N_OUT_TWO_EXITS } else { N_OUT_ONE_EXIT }),
                                    (capacity.is_some(), O_CAPACITY, 4), (margin.is_some(), O_MARGIN, 5),
                                    (financing.is_some(), O_FINANCING, 4), (entry_orders.is_some(), O_ENTRY_ORDERS, 3),
-                                   (percent_costs.is_some(), O_ADVERSE, if two_exits { 3 } else { 2 })] {
+                                   (percent_costs.is_some(), O_ADVERSE, if two_exits { 3 } else { 2 }),
+                                   (percent_costs.is_some() && capacity.is_some(), O_IMPACT, 3)] {
             if on {
                 for k in 0..count {
                     out_pos[n_out] = (first + k) as u8;
@@ -1339,13 +1343,13 @@ impl Broker {
         if capacity.is_some() && valid {
             self.out[O_CAPACITY] = q;
         }
-        let mut fill = px;
+        let (mut fill, mut imp) = (px, NAN);
         if let Some(cap) = &capacity {
             if !q.is_nan() && q != 0.0 {
                 q = self.capped(cap, q, w);
                 if q != 0.0 {
                     let u = self.u + q.abs();
-                    let imp = self.impact(cap, raw, w, u, overflow, row);
+                    imp = self.impact(cap, raw, w, u, overflow, row);
                     (fill, adverse) = self.impact_price(raw, side, imp, overflow, row);
                     if self.tick.is_some() && fill.is_nan() {
                         q = 0.0;
@@ -1376,6 +1380,7 @@ impl Broker {
             self.out[12] = q;
             if self.percent {
                 self.out[O_ADVERSE] = adverse;
+                self.out[O_IMPACT] = imp;
             }
             if capacity.is_some() && planted(Bug::EntryRestCarried) && self.out[O_CAPACITY].abs() > q.abs() {
                 self.pend = side;
@@ -1428,15 +1433,18 @@ impl Broker {
         };
         let q = -self.qty;
         let slot = self.settle(px, reason, q, pnl, true, true);
-        self.adverse_out(slot, adverse);
+        self.adverse_out(slot, adverse, NAN);
         true
     }
 
-    /// Design 0039: an exit slot's adverse move per unit as charged (slot 5 the first, 15 the second).
+    /// Design 0039: an exit slot's adverse move per unit as charged, and its impact per unit (slot 5 the first,
+    /// 15 the second). The impact columns exist only with capacity, and only they are read there.
     #[inline]
-    fn adverse_out(&mut self, slot: usize, adverse: f64) {
+    fn adverse_out(&mut self, slot: usize, adverse: f64, imp: f64) {
         if self.percent {
-            self.out[if slot == 5 { O_ADVERSE + 1 } else { O_ADVERSE + 2 }] = adverse;
+            let k = if slot == 5 { 1 } else { 2 };
+            self.out[O_ADVERSE + k] = adverse;
+            self.out[O_IMPACT + k] = imp;
         }
     }
 
@@ -1483,7 +1491,7 @@ impl Broker {
             self.entry_comm = 0.0;
         }
         self.out[if slot == 5 { 19 } else { 20 }] = q;
-        self.adverse_out(slot, adverse);
+        self.adverse_out(slot, adverse, imp);
         if left != 0.0 {
             self.qty = left;
         }
@@ -1650,8 +1658,8 @@ impl Broker {
                    self.cum_funding, self.cum_borrow, self.cum_carry, 0.0,
                    // design 0036: entry_stop, entry_bars_left, stop_limit_refused
                    self.pend_trigger, self.bars_left(), 0.0,
-                   // design 0039: entry_adverse, exit_adverse, exit2_adverse
-                   NAN, NAN, NAN];
+                   // design 0039: entry_adverse, exit_adverse, exit2_adverse, then entry_impact, exit_impact, exit2_impact
+                   NAN, NAN, NAN, NAN, NAN, NAN];
         self.out = out;
         self.exits = 0;
         if any_nan(&[o, h, l, c]) {

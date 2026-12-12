@@ -33,10 +33,13 @@ output 21 impact Notional
 output 22 entry_adverse Price
 output 23 exit_adverse Price
 output 24 exit2_adverse Price
-output 25 volume Volume
-output 26 open_volume Volume
+output 25 entry_impact Price
+output 26 exit_impact Price
+output 27 exit2_impact Price
+output 28 volume Volume
+output 29 open_volume Volume
 inputs 6
-nodes 63
+nodes 66
 input 0 1 0.0
 input 0 1 1.0
 input 0 1 2.0
@@ -100,6 +103,9 @@ slot 1 28 1 21.0
 slot 1 28 1 22.0
 slot 1 28 1 23.0
 slot 1 28 1 24.0
+slot 1 28 1 25.0
+slot 1 28 1 26.0
+slot 1 28 1 27.0
 t2p 1 29 2 1 4
 t2p 1 32 2 1 4
 t2p 1 33 2 1 4
@@ -110,4 +116,4 @@ t2p 1 43 2 1 4
 t2p 1 50 2 1 4
 t2p 1 51 2 1 4
 t2p 1 52 2 1 4
-outputs 27 28 53 30 31 54 55 34 35 36 37 56 57 40 58 42 59 44 45 46 47 48 49 60 61 62 20 26
+outputs 30 28 56 30 31 57 58 34 35 36 37 59 60 40 61 42 62 44 45 46 47 48 49 63 64 65 53 54 55 20 26

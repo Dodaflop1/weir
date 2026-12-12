@@ -41,9 +41,12 @@ from .units import Bool, Category, Notional, Price, Ratio, Time, Volume, decimal
 BROKER_OUTPUTS = engine_py.BROKER_OUTPUTS
 BROKER_TYPES = (Volume, Price, Notional, Notional, Price, Price, Ratio, Notional, Ratio, Bool, Price, Price,
                 Volume, Price, Bool, Price, Ratio, Notional, Volume, Volume, Volume, Notional,
-                Price, Notional, Ratio, Ratio, Notional, Notional, Notional, Notional, Ratio, Price, Ratio, Ratio,
-                Price, Price, Price)
-BROKER_TYPE = dict(zip(engine_py.BROKER_OUTPUTS, BROKER_TYPES))
+                Price, Notional, Ratio, Ratio, Notional, Notional, Notional, Notional, Ratio, Price, Ratio, Ratio)
+# design 0039's per-slot columns, only on a broker with the percent bit: the adverse moves (on a tick grid in ticks,
+# converted at the outputs like every price) and, with capacity, the impacts (already prices: `FLOAT_PRICES`)
+PERCENT_COLUMNS = engine_py.ADVERSE_OUTPUT_NAMES + engine_py.IMPACT_OUTPUT_NAMES
+FLOAT_PRICES = frozenset(engine_py.IMPACT_OUTPUT_NAMES)
+BROKER_TYPE = {**dict(zip(engine_py.BROKER_OUTPUTS, BROKER_TYPES)), **{n: Price for n in PERCENT_COLUMNS}}
 # 15 outputs, 18 for a broker with a second exit slot (design 0016, D3), 22 with capacity (design 0021, D13)
 MULTI_OUT["broker"] = engine_py.broker_outputs
 ONE_EXIT = engine_py.ONE_EXIT_OUTPUTS
@@ -58,10 +61,7 @@ MARGIN_EMPTY = {"liq_price": math.nan, "maintenance": math.nan, "margin_capped":
 FINANCING_EMPTY = {"funding": 0.0, "borrow": 0.0, "carry": 0.0, "borrow_refused": 0.0}
 # design 0036's columns on every bar of a broker without stop entries, expiry or cancel
 ENTRY_ORDERS_EMPTY = {"entry_stop": math.nan, "entry_bars_left": math.nan, "stop_limit_refused": 0.0}
-# design 0039's adverse moves per slot on every bar of a broker without percent costs
-ADVERSE_EMPTY = {"entry_adverse": math.nan, "exit_adverse": math.nan, "exit2_adverse": math.nan}
-COLUMN_EMPTY = {**EXIT2_EMPTY, **CAPACITY_EMPTY, **MARGIN_EMPTY, **FINANCING_EMPTY, **ENTRY_ORDERS_EMPTY,
-                **ADVERSE_EMPTY}
+COLUMN_EMPTY = {**EXIT2_EMPTY, **CAPACITY_EMPTY, **MARGIN_EMPTY, **FINANCING_EMPTY, **ENTRY_ORDERS_EMPTY}
 # a strategy with sleeves (design 0004, phase 5) adds the account's totals: output -> broker output summed
 ACCOUNT_OUTPUTS = {"account_equity": "equity", "account_cash": "cash"}
 # cash, qty, avg, entry commission, pending side/limit/exit/stop/target, stop, target, pinned
@@ -676,8 +676,16 @@ class Strategy(Signal):
         design 0016, D3); one without ``capacity=`` has design 0021's four
         columns as ``entry_req``, ``exit_qty``, ``exit2_qty`` NaN, ``impact`` 0;
         one without margin or financing has design 0022's as ``liq_price`` and
-        ``maintenance`` NaN, every count and cumulative cost 0."""
-        return list(BROKER_OUTPUTS) + list(self.output_names[self._broker_outputs:])
+        ``maintenance`` NaN, every count and cumulative cost 0. Design 0039's
+        per-slot columns (``PERCENT_COLUMNS``) follow the broker's others only
+        on a broker with percent costs: every other strategy's columns are
+        what they were before it."""
+        return self._base_columns + list(self.output_names[self._broker_outputs:])
+
+    @property
+    def _base_columns(self) -> list:
+        """``bar_columns``' broker part: every broker's columns, then design 0039's this one has."""
+        return list(BROKER_OUTPUTS) + [n for n in self._broker_names if n in PERCENT_COLUMNS]
 
     @property
     def _broker_names(self) -> tuple:
@@ -690,26 +698,26 @@ class Strategy(Signal):
 
     def _pad(self, out: np.ndarray) -> np.ndarray:
         """Engine outputs (k, ...) -> the rows of ``bar_columns``."""
-        names = self._broker_names
+        names, base = self._broker_names, self._base_columns
         k = len(names)
-        if k == len(BROKER_OUTPUTS):
+        if list(names) == base:
             return out
         at = {n: j for j, n in enumerate(names)}
-        full = len(BROKER_OUTPUTS)
+        full = len(base)
         padded = np.empty((full + out.shape[0] - k,) + out.shape[1:])  # one copy of the outputs, as before
-        for i, n in enumerate(BROKER_OUTPUTS):
+        for i, n in enumerate(base):
             padded[i] = out[at[n]] if n in at else COLUMN_EMPTY[n]
         padded[full:] = out[k:]
         return padded
 
     def _pad_values(self, v: dict) -> dict:
         """One bar's outputs by name -> ``bar_columns`` order."""
-        names = self._broker_names
+        names, base = self._broker_names, self._base_columns
         k = len(names)
-        if k == len(BROKER_OUTPUTS):
+        if list(names) == base:
             return v
         items = list(v.items())
-        return {**{n: v[n] if n in v else COLUMN_EMPTY[n] for n in BROKER_OUTPUTS}, **dict(items[k:])}
+        return {**{n: v[n] if n in v else COLUMN_EMPTY[n] for n in base}, **dict(items[k:])}
 
     def _shape(self, out: np.ndarray, index, native: bool = False):
         """(k, T) engine output -> the ``bars`` frame (always pandas)."""
@@ -962,7 +970,7 @@ class Strategy(Signal):
             order_args = (trigger, cancel if cancel is not None else Expr("const", (), (0.0,), Bool, None))
         # "reverse" with a market-on-close argument: a second exit slot (design 0016, D3); each flag adds outputs
         names = engine_py.broker_output_names(params)
-        types = tuple(price if BROKER_TYPE[n] == Price else BROKER_TYPE[n] for n in names)
+        types = tuple(price if BROKER_TYPE[n] == Price and n not in FLOAT_PRICES else BROKER_TYPE[n] for n in names)
         node = Expr("broker", (*ohlc, entry, exit_, stop, target, lim, moc, be, *cap_args, *margin_args, *fin_args,
                                *order_args), params, types[0], None)
         node.out_types = types
@@ -1111,7 +1119,7 @@ class Strategy(Signal):
         out = self._run(layout, _engine(engine, self.ir))
         self._data_warnings(layout)
         bars = self._shape(out, layout.index, native=False)
-        res = Result(bars, self, fills=lambda: fill_records(self, layout)[0])
+        res = Result(bars, self, prices=kept_prices(self, [n for n, _ in self.inputs], layout.arrays))
         self._broker_warnings(res)
         self._fill_warnings(bars, layout)
         return res
@@ -1172,7 +1180,10 @@ class Strategy(Signal):
                              f"each instrument needs a sleeve of its own: use `sleeves={len(g.lanes)}` or more")
         import pandas as pd
         bars = pd.DataFrame(self._pad(res).T, columns=self.bar_columns, index=long.index, copy=False)
-        out = PanelResult(bars, self, long, g, fills=lambda: fill_records(self, layout))
+        prices = kept_prices(self, [n for n, _ in self.inputs], layout.arrays)
+        if prices is not None:  # the engine's order (timestamp-major) to the long rows'
+            prices = tuple(panel.from_engine(np.stack(prices), layout.engine[2]))
+        out = PanelResult(bars, self, long, g, prices=prices)
         self._broker_warnings(out, 5)
         self._fill_warnings(bars, layout)
         return out
@@ -1508,62 +1519,162 @@ def delist_flags(g) -> np.ndarray:
 COST_PARTS = ("commission", "slippage", "spread", "impact", "rounding")
 
 
-def fill_records(strategy, layout) -> list:
-    """Every fill of a backtest, per instrument (one list for one instrument, one per lane for a panel, in lane
-    order): ``{(bar, slot): (raw, adverse, impact, units, commission)}`` (``engine_py.FillLog``), from the
-    strategy rerun on the Python engine over the backtest's inputs (the same bits as either engine)."""
-    with engine_py.FillLog() as log:
-        strategy._run(layout, None)
-    lane = {id(b): j for j, b in enumerate(log.brokers)}
-    out = [{} for _ in log.brokers]
-    for broker, bar, slot, *rest in log.fills:
-        out[lane[id(broker)]][(bar, slot)] = tuple(rest)
-    return out
-
-
-def _fill_cost(m, raw, adverse, impact, units, comm) -> dict:
-    """One fill's costs, exact (Fractions), from its log record: commission as the broker charged it, slippage
-    and spread from the strategy's constants and percents of ``|raw|`` (§3.2), impact as logged, and
-    ``rounding`` the exact remainder of the money its adverse move cost (a tick grid's round-up; off a grid only
-    the float rounding of ``adv + |raw| * fsum``)."""
-    w = Fraction(units) * Fraction(m["pv"])
+def _fill_cost(m, w, raw, adverse, impact, comm) -> dict:
+    """One fill's costs, exact (Fractions): ``w`` its units times the point value, ``raw`` its price before costs,
+    ``adverse`` and ``impact`` its adverse move and impact per unit (prices), ``comm`` its commission as the broker
+    charged it. Slippage and spread are the strategy's constants plus its percents of ``|raw|`` (§3.2); ``rounding``
+    is the exact remainder of the money the adverse move cost (a tick grid's round-up; off a grid the float rounding
+    of ``adv + |raw| * fsum``)."""
     r = Fraction(abs(raw))
     slip = w * (m["slippage"] + r * Fraction(m["fs"]))
     spread = w * (m["spread"] + r * Fraction(m["fh"]))
-    imp = w * Fraction(impact)
+    imp = w * impact
     return {"commission": Fraction(comm), "slippage": slip, "spread": spread, "impact": imp,
-            "rounding": w * Fraction(adverse) - slip - spread - imp}
+            "rounding": w * adverse - slip - spread - imp}
 
 
-def cost_table(b, strategy, records, exact=False):
-    """``res.costs()`` (design 0039, §4) from one instrument's bars (``b``: column -> array, in time order) and
-    its ``fill_records``: a row per trade, the closed ones in exit order, then the one still open (``open``),
-    with the money each paid in ``commission``, ``slippage``, ``spread``, ``impact`` and ``rounding``, and their
-    ``total``, which sum exactly (``exact=True`` gives them as Fractions). 0022's liquidation fee is not a cost
-    here: ``res.margin`` reports it."""
+def _raw_price(slot, reason, side, o, c, lv) -> float:
+    """A fill's price before costs, in the broker's units, by the broker's own rules, from the bar's open and
+    close and the levels resting at the last close (``lv``: stop, target, entry limit, entry stop, liquidation
+    level). ``side`` is the fill's (+1 a buy). NaN for a liquidation of a position opened on the same bar, whose
+    level the bars don't keep."""
+    stop, target, lim, trig, liq = lv
+    if slot == 1:  # the entry: market at the open; a resting one as ``Broker._rest_fill`` fills it
+        buy = side > 0.0
+        if lim != lim and trig != trig:
+            return o
+        if trig == trig and lim == lim and (o > lim if buy else o < lim):
+            return lim  # a stop-limit triggered by its gap: a limit at its limit
+        if trig != trig:
+            return o if (o <= lim if buy else o >= lim) else lim
+        return o if (o >= trig if buy else o <= trig) else trig
+    if reason == engine_py.CLOSE:
+        return c
+    if reason in (engine_py.EXIT, engine_py.REVERSE, engine_py.REST):
+        return o
+    long = side < 0.0  # an exit sells a long
+    level = {engine_py.STOP: stop, engine_py.TARGET: target, engine_py.LIQUIDATION: liq}.get(reason, math.nan)
+    if level != level:
+        return math.nan
+    against = reason != engine_py.TARGET  # a stop or a liquidation is reached by a move against the position
+    gap = (o <= level if long else o >= level) if against else (o >= level if long else o <= level)
+    return o if gap else level
+
+
+def _bar_impacts(strategy, b, fills, t, prices, tick) -> list:
+    """Design 0021's impact per unit (a Fraction, a price) of each fill of bar ``t`` of a capacity broker without
+    percent costs, whose bars don't record it per fill: the broker's own rule (``engine_py.Broker._impact``) at the
+    fill's price before costs (``_raw_price``), with the reference volume it reads (the open reference for a fill
+    at the open, else the bar's own volume) and the units the bar filled so far, checked by giving the fill's price
+    bit for bit (``_impact_price``). ``fills``: the bar's ``(slot, price, units, side)`` in time order. A fill
+    that check fails (a liquidation of a position opened on the same bar, whose level the bars don't keep) gets
+    the rest of the bar's ``impact``."""
+    p = next(n for n in strategy.ir.nodes if n.op == "broker").params
+    broker = engine_py.Broker(p, overflow=engine_py._Overflow())
+    o, c = prices[0][t], prices[1][t]
+
+    def units(x):  # a price from the bars, in the broker's units
+        return float(round(Fraction(x) / tick)) if tick is not None and x == x else x
+
+    prev = t - 1 if t else None
+    lv = [units(b[k][prev]) if prev is not None else math.nan
+          for k in ("stop", "target", "entry_limit", "entry_stop", "liq_price")]
+    if prev is None or "liq_price" not in b:
+        lv[4] = math.nan
+    w_bar = b["volume"][t]
+    w_open = w_bar if broker.open_from == 1.0 else (b["open_volume"][prev] if prev is not None else math.nan)
+    out, u, unmatched = [], 0.0, []
+    for slot, reason, px, q, side in fills:
+        u = u + abs(q)
+        raw = _raw_price(slot, reason, side, o, c, lv)
+        found = None
+        if raw == raw:
+            imp = broker._impact(raw, w_open if raw == o else w_bar, u)
+            fill, _ = broker._impact_price(raw, side, imp)
+            if broker._price(fill) == px:
+                found = Fraction(imp) * (tick if tick is not None else 1)
+        if found is None:
+            unmatched.append(len(out))
+        out.append(found)
+    if unmatched:
+        rest = Fraction(b["impact"][t]) - sum(f * Fraction(abs(q)) * Fraction(broker.pv)
+                                              for f, (_, _, _, q, _) in zip(out, fills) if f is not None)
+        for k in unmatched:  # in practice one: a same-bar liquidation, after an entry of the same trade
+            q = fills[k][3]
+            out[k] = rest / (len(unmatched) * Fraction(abs(q)) * Fraction(broker.pv))
+    return out
+
+
+def cost_table(b, strategy, prices=None, exact=False):
+    """``res.costs()`` (design 0039, §4) from one instrument's bars (``b``: column -> array, in time order): a row
+    per trade, the closed ones in exit order, then the one still open (``open``), with the money each paid in
+    ``commission``, ``slippage``, ``spread``, ``impact`` and ``rounding``, and their ``total``, which sum exactly
+    (``exact=True`` gives them as Fractions). With percent costs the bars hold each fill's adverse move and, with
+    capacity, its impact, and its price before costs is its price less its adverse move. A capacity broker without
+    them needs ``prices``, the instrument's open and close in the broker's units (``_bar_impacts``). 0022's
+    liquidation fee is not a cost here: ``res.margin`` reports it."""
     import pandas as pd
 
-    c, bc = strategy.costs, engine_py.broker_costs(next(n for n in strategy.ir.nodes if n.op == "broker").params)
+    params = next(n for n in strategy.ir.nodes if n.op == "broker").params
+    c, bc = strategy.costs, engine_py.broker_costs(params)
     tick = Fraction(*bc["tick"]) if bc["tick"] else None
+    pct, cap = engine_py.broker_percent_costs(params), engine_py.broker_capacity(params)
     amounts = []
     for name in ("slippage", "half_spread"):
         value = getattr(c, name)
         amounts.append(Fraction(value) if tick is None
                        else Fraction(getattr(c, f"{name}_ticks")) * tick + decimal_fraction(value))
-    m = {"pv": bc["pv"], "fs": bc["fs"], "fh": bc["fh"], "slippage": amounts[0], "spread": amounts[1]}
-    f = {k: np.asarray(b[k], dtype=float) for k in _TRADE_COLUMNS + _EXIT_QTY_COLUMNS if k in b}
-    n = len(f["entry_price"])
-    for k in _EXIT_QTY_COLUMNS:
-        f.setdefault(k, np.full(n, math.nan))
+    m = {"fs": bc["fs"], "fh": bc["fh"], "slippage": amounts[0], "spread": amounts[1]}
+    adv = Fraction(bc["adv"]) * (tick if tick is not None else 1)
+    n = len(b["entry_price"])
+    f = {k: np.asarray(b[k], dtype=float) if k in b else np.full(n, math.nan)
+         for k in _TRADE_COLUMNS + _EXIT_QTY_COLUMNS + PERCENT_COLUMNS}
     closed, cur = walk_trades(*(f[k] for k in _TRADE_COLUMNS + _EXIT_QTY_COLUMNS))
     trades = closed + ([cur] if cur is not None else [])
-    rows = []
-    for tr in trades:
-        row = {p: Fraction(0) for p in COST_PARTS}
-        for t, slot in [(tr["entry_bar"], 1)] + [(fl[0], fl[5]) for fl in tr["fills"]]:
-            for p, v in _fill_cost(m, *records[(t, slot)]).items():
-                row[p] += v
-        rows.append(row)
+    fills = []  # (trade, bar, slot, price, units, side)
+    for k, tr in enumerate(trades):
+        e = tr["entry_bar"]
+        q0 = f["entry_qty"][e]
+        side = 1.0 if q0 > 0.0 else -1.0
+        fills.append((k, e, 1, f["entry_price"][e], q0, side))
+        fills += [(k, t, slot, px, q0 if math.isnan(q) else q, -side) for t, px, _, _, q, slot in tr["fills"]]
+    impacts = {}
+    if cap and not pct:
+        if prices is None:
+            raise ValueError("res.costs() of a strategy with capacity= and no percent costs needs the open and close "
+                             "prices its backtest kept: this result has none")
+        cols = {k: np.asarray(b[k], dtype=float) for k in ("stop", "target", "entry_limit", "entry_stop",
+                                                           "liq_price", "volume", "open_volume", "impact")
+                if k in b}
+        late = engine_py.after_entry_mask(f["exit_reason"])
+        by_bar: dict = {}
+        for i, (_, t, slot, *_) in enumerate(fills):
+            by_bar.setdefault(t, []).append(i)
+        for t, idx in by_bar.items():  # the bar's fills in time order (``fill_events``)
+            idx.sort(key=lambda i: (1.5 if late[t] else 0.0) if fills[i][2] == 0 else fills[i][2])
+            bar = [(fills[i][2], f["exit2_reason" if fills[i][2] == 2 else "exit_reason"][t], *fills[i][3:])
+                   for i in idx]
+            for i, imp in zip(idx, _bar_impacts(strategy, cols, bar, t, prices, tick)):
+                impacts[i] = imp
+    slot_cols = {0: ("exit_adverse", "exit_impact"), 1: ("entry_adverse", "entry_impact"),
+                 2: ("exit2_adverse", "exit2_impact")}
+    rows = [{p: Fraction(0) for p in COST_PARTS} for _ in trades]
+    for i, (k, t, slot, px, q, side) in enumerate(fills):
+        w = Fraction(abs(q)) * Fraction(bc["pv"])
+        comm = ((abs(q) * bc["pv"]) * px) * bc["rate"] + abs(q) * bc["unit"] + bc["order"]  # the broker's float
+        if pct:
+            a_col, i_col = slot_cols[slot]
+            a, imp = Fraction(f[a_col][t]), Fraction(f[i_col][t]) if cap else Fraction(0)
+            if tick is None:
+                raw = px - side * float(a)
+            else:  # in whole ticks: exact
+                ticks_raw = round(Fraction(px) / tick) - int(side) * round(a / tick)
+                raw = engine_py.ticks_to_price(ticks_raw, *bc["tick"])
+        else:
+            imp = impacts.get(i, Fraction(0))
+            a, raw = adv + imp, 0.0  # no percent: the price before costs isn't read
+        for p, v in _fill_cost(m, w, raw, a, imp, comm).items():
+            rows[k][p] += v
     out = pd.DataFrame({
         "entry_bar": np.array([tr["entry_bar"] for tr in trades], dtype=np.int64),
         "exit_bar": np.array([tr["fills"][-1][0] if tr is not cur else -1 for tr in trades], dtype=np.int64),
@@ -1574,8 +1685,13 @@ def cost_table(b, strategy, records, exact=False):
     return out
 
 
-NO_INPUTS = ("res.costs() reruns the strategy over the backtest's inputs, and this result has none: it wasn't "
-             "made by `backtest()` (a live `warmup()` continues a stream, so it can't be rerun alone)")
+def kept_prices(strategy, names, arrays):
+    """What ``res.costs()`` keeps of a backtest's inputs: copies of the open and close (the broker's units) for a
+    capacity strategy without percent costs (``_bar_impacts``); nothing for any other."""
+    params = next(n for n in strategy.ir.nodes if n.op == "broker").params
+    if not engine_py.broker_capacity(params) or engine_py.broker_percent_costs(params):
+        return None
+    return tuple(np.array(arrays[list(names).index(k)], dtype=float) for k in ("open", "close"))
 
 
 # --- design 0021: the capacity summary (D14) -------------------------------------
@@ -1806,11 +1922,11 @@ def _point_in_time(strategy, out: dict) -> dict:
 class Result(Tables):
     """A backtest: ``bars`` (every broker column per bar), ``equity``, ``trades``."""
 
-    def __init__(self, bars, strategy: Strategy, capital: float | None = None, fills=None):
+    def __init__(self, bars, strategy: Strategy, capital: float | None = None, prices=None):
         self.bars = bars
         self.strategy = strategy
         self.capital = strategy.sleeve if capital is None else capital
-        self._fills = fills  # res.costs()'s fill records (``fill_records``), from a function called once
+        self._prices = prices  # what res.costs() needs of the inputs (``kept_prices``): None for most strategies
         self.trades, self.open_trade = (trades_from_bars(bars, capacity=True) if strategy.capacity is not None
                                         else trades_from_bars(bars))
 
@@ -1832,14 +1948,10 @@ class Result(Tables):
         """What each trade paid in costs (design 0039, §4): a row per trade, the closed ones in exit order and
         then the one still open (``open``), with ``commission``, ``slippage``, ``spread``, ``impact`` (design
         0021), ``rounding`` (a tick grid's round-up of each fill's cost) and their ``total``, in money.
-        ``exact=True`` gives them as Fractions, which sum exactly (``cost_table``). Each fill's parts come from
-        the strategy rerun once on the Python engine over the backtest's inputs (``fill_records``), so only a
-        result of ``backtest()`` has them. 0022's liquidation fee isn't among them: ``res.margin`` reports it."""
-        if self._fills is None:
-            raise ValueError(NO_INPUTS)
-        if callable(self._fills):
-            self._fills = self._fills()
-        return cost_table(self.bars, self.strategy, self._fills, exact)
+        ``exact=True`` gives them as Fractions, which sum exactly (``cost_table``). They come from the bars (and,
+        for a capacity strategy without percent costs, the open and close the backtest kept). 0022's liquidation
+        fee isn't among them: ``res.margin`` reports it."""
+        return cost_table(self.bars, self.strategy, self._prices, exact)
 
     @property
     def margin(self) -> dict | None:
@@ -1904,11 +2016,11 @@ class PanelResult(Tables):
     ``entry_bar`` / ``exit_bar`` count that instrument's own bars.
     ``open_trades``: the trades still open at the end, by instrument."""
 
-    def __init__(self, bars, strategy: Strategy, long, g, fills=None):
+    def __init__(self, bars, strategy: Strategy, long, g, prices=None):
         import pandas as pd
 
         self.strategy = strategy
-        self._fills = fills  # every lane's fill records (``fill_records``), from a function called once
+        self._prices = prices  # ``kept_prices`` over the long rows, for res.costs()
         self.capital = strategy.capital
         self.sleeve = strategy.sleeve
         self.instruments = list(g.lanes)
@@ -1956,23 +2068,15 @@ class PanelResult(Tables):
             rows = self._rows[name]
             bars = self.bars.iloc[rows].drop(columns=list(ACCOUNT_OUTPUTS))
             bars.index = pd.Index(self._times[rows], name=self.equity.index.name)
-            j = self.instruments.index(name)
-            self._cache[name] = Result(bars, self.strategy, capital=self.sleeve,
-                                       fills=None if self._fills is None else lambda: self._lane_fills()[j])
+            prices = None if self._prices is None else tuple(x[rows] for x in self._prices)
+            self._cache[name] = Result(bars, self.strategy, capital=self.sleeve, prices=prices)
         return self._cache[name]
 
     def __getitem__(self, name) -> Result:
         return self.instrument(name)
 
-    def _lane_fills(self) -> list:
-        """Every lane's fill records, from one rerun of the panel."""
-        if callable(self._fills):
-            self._fills = self._fills()
-        return self._fills
-
     def costs(self, exact: bool = False):
-        """``Result.costs()`` for every instrument, with an ``instrument`` column, in lane order (one rerun of
-        the panel for all of them)."""
+        """``Result.costs()`` for every instrument, with an ``instrument`` column, in lane order."""
         import pandas as pd
 
         frames = [self.instrument(n).costs(exact).assign(instrument=n) for n in self.instruments]
@@ -2224,5 +2328,6 @@ class LiveStrategy(LiveSignal):
 
     def warmup(self, data=None, **cols) -> Result:
         """Feed history bar by bar; returns the same ``Result`` a backtest would."""
-        out, index = self._feed(data, cols)
-        return Result(self.signal._shape(out, index, native=False), self.signal)
+        out, index, arrays = self._feed(data, cols)
+        s = self.signal
+        return Result(s._shape(out, index, native=False), s, prices=kept_prices(s, [n for n, _ in s.inputs], arrays))

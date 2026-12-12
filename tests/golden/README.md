@@ -185,7 +185,8 @@ costs (phase 1): IR 21, whose `broker` line carries the flag word with bit 8
 set (four params: the slippage and half-spread fractions, then the off-grid
 constant slippage and half spread a tick grid rounds with them; no arg), with
 one output per slot (`entry_adverse`, `exit_adverse`, `exit2_adverse` with two
-exit slots) after the broker's others. One program and data each
+exit slots, and with capacity `entry_impact`, `exit_impact`, `exit2_impact`)
+after the broker's others. One program and data each
 (`tests/percent_costs_golden_program.py`, which `tests/test_percent_costs.py`
 checks still describes these files and holds the cases below).
 `v21_percent_costs` is one instrument on a quarter grid: stop-and-reverse with
