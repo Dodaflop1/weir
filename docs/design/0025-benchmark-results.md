@@ -327,3 +327,101 @@ The owner accepted every recommended answer. The design is approved as written.
 4. **Q4, D7, the risk-free rate: accepted as recommended.** The default is 0, as in today's Sharpe, and `rf=` affects alpha only.
 5. **Q5, D9, the page: accepted as recommended.** Static HTML with inline SVG, no JavaScript and no network, the same bytes on every run. Not a Matplotlib figure.
 6. **Q6, D15, validation: accepted as recommended.** crypto-intraday, crypto-momentum and crypto-universe move to `benchmark=` with their printed numbers unchanged, and each gets a report. bull-flag is left alone.
+
+## 14. Phase 1 as built
+
+Built in LUC-125: `python/weir/relative.py` (`Returns`, the alignment, the statistics and the calendar tables), `stats(benchmark=, rf=)`, `by_year` and `by_month` on `Result`, `PanelResult` and `PortfolioResult`, the warnings W0940 to W0944 in `diagnostics.py`, `weir.Returns`, `tests/test_relative.py`, and a README section. `research.py` is unchanged. No IR, engine, Rust or FFI change. Every §6.1 literal is reproduced to 1e-12 relative, most to the last bit or two. Five reviews by the coordinator (PR #148) changed the first version; each point below that they changed says so.
+
+The three result classes inherit one small class, `relative.Tables`, which holds `by_year` and `by_month`. It is also how D1 recognises a result given as a benchmark. Each class's `stats()` gained two arguments and one line: it passes `research.stats`'s dict through `relative.extend`, which returns the dict untouched when there is no benchmark.
+
+### The alignment, as built (a change to D3)
+
+D3 samples the strategy at the benchmark's prints, resamples both to `freq`, and keeps the periods where both have a value. Two cases broke that. Where the strategy has no bar of its own in a period (a weekday strategy against bitcoin, or two exchanges with different holidays), it was filled forward with zero returns, and a true beta of 1 read 0.72 with no warning. Where the benchmark prints at a different time of day (New York against the Nikkei, or Tokyo against SPY), its prints fell in other calendar periods than the strategy's bars. As built:
+
+1. **Each print is paired with the strategy as of that print**, its last bar at or before it, never a later one (unchanged).
+2. **A print counts only if the strategy has a new bar since the previous print.** Of several prints that see the same strategy bar, the first, the nearest to the bar, is kept. The others are merged into the next pair that counts, on both sides.
+3. **Each pair is filed under the strategy's period of the bar it was sampled from**, on `stats()`'s grid: so a New York close at 06:00 the next morning in Tokyo is filed under the Tokyo strategy's day, and bitcoin's Saturday print under the stock's Friday. When a period holds several pairs (an intraday strategy against an intraday benchmark), its last is kept. P's labels are therefore the strategy's own periods.
+4. **Without `freq`** (each bar or print is its own period), the pairs keep their prints' labels.
+
+So under the default `freq="B"`, a weekday strategy against bitcoin compares Friday with Friday and puts bitcoin's weekend in Monday's return, where the stock's weekend move is (beta 1 on true-beta-1 data, tested with `"B"` and `"D"`). New York against the Nikkei and Tokyo against SPY compare every day, under `"B"` and `"D"`, with no W0941 or W0942 (tested). Pairing doesn't make two markets that close at different hours share a day's move. The review measured a daily beta of 0.43 for New York against the Nikkei and 0.57 for Tokyo against SPY, where the true beta was 1, and 0.68 and 0.89 weekly. The README says so, and no warning fires. An exchange-hours strategy against daily closes stamped at midnight compares, and W0943 says the closes are a day off (tested).
+
+### Annualising merged periods (a change to D5)
+
+D5 annualises by `periods`. A merged return spans more than one period, so there are fewer returns per year, and annualising by `periods` overstated alpha and the active return by the ratio (1.40 for a weekday strategy against bitcoin with `freq="D"`), and the tracking error, the information ratio and the benchmark's Sharpe ratio by its square root. As built, each return's **span** is the number of periods of `stats()`'s grid it covers (with `freq`, the grid's periods from the previous pair's to its own; without `freq`, the strategy's bars, the unit `periods=` counts there), at least 1. The relative statistics and the benchmark's own `stats()` are annualised by `periods` × (returns) / (sum of spans). A merged return's risk-free rate is the rate for its whole span: span × rf / `periods`. With nothing merged, every span is 1 and the numbers are those of D5 exactly. `stats()`'s own keys are unaffected. The same moves give the same alpha whatever the two calendars: a strategy that is the benchmark plus 0.02% a calendar day shows 7.30% a year with `freq="D"` against a 7-day benchmark, a weekday one, or a weekday strategy against either (tested). *(Review 3: the second version counted the periods either series had, which left out grid days neither had, and overstated alpha by 1.40 for two weekday series under `"D"`.)*
+
+### What else the design left open
+
+1. **Time zones.** The benchmark is converted to the strategy's time zone, not to UTC. The as-of join compares instants, so the zone doesn't matter there, but the periods do: `stats()` resamples in the strategy's own zone, and P is on that grid. A UTC strategy against a New York benchmark gives the same result as both in UTC (tested).
+2. **Where P ends.** A print after the strategy's last bar counts only within the period after the strategy's last period (its last bar's close, say). A benchmark that runs on for months would otherwise compare itself with a strategy that has stopped. A ruin is counted at the first benchmark print at or after the ruin bar, and filed under the ruin's period. For example, a strategy ruined at 20:00 against 16:00 closes shows its −100% from the next day's print, filed under the ruin's day (tested). Integer labels behave the same: a ruin between two benchmark labels counts at the next one (tested). If the benchmark has no print at or after the ruin, the ruin is not in the relative statistics, and no warning beyond W0910 says so. Without a ruin, a print after the strategy's last bar stands in for its last period only when that period has no pair of its own: an hourly strategy against a benchmark fixed daily at 12:00 that runs on keeps the last day's own 12:00 print (tested). *(Changed by the first, second and fourth reviews.)*
+3. **W0940's leading stretch** is the strategy's periods before P's first label. Without `freq`, it is the periods before the bar P's first print was sampled from.
+4. **`freq=None` with timestamps.** Each print is a period. W0941's count is the difference between the strategy's bars and the common periods in the overlap, which is exact only when the benchmark prints at most once per bar.
+5. **The benchmark's index** must be increasing with no repeated label (a `ValueError` otherwise). NaN prints are dropped: a NaN is no print.
+6. **`Returns`.** Leading NaNs (`pct_change`'s first row) are the start, at 1. A NaN after the first return, or a return at or below −1, is refused. When the series has no leading NaN, its first return has no earlier print to start from, so it is not compared, and **W0944** says so when the `Returns` is made. *(Review 1.)*
+7. **"Bit for bit" for a scaled benchmark (§6.2)** holds for a power of two only, because float division is not scale-invariant. Any other positive constant, and `Returns` of the benchmark's own `pct_change`, agree to 1e-12 (tested).
+8. **`rf=`.** Passing `rf=` without `benchmark=` raises, since it changes nothing else. Anything other than a number or a pandas Series raises a `TypeError` that names the two accepted forms. A series of rates is taken as of the print that opens each return, the rate known when it starts. Alpha falls by (1 − β) · rf when rf rises: with rf = 0, alpha credits the strategy with (1 − β) · rf for holding cash (D7). *(Review 1: the first version took the rate at the period's end, a lookahead.)*
+9. **`by_year` and `by_month` take no `rf=`**, unlike §4's sketch: none of D8's columns depends on it.
+10. **Trades in the ruin's year or month** count only those closed at or before the ruin bar, as the report's trades section will (§3.4). Rows after the ruin don't exist.
+11. **`partial`.** The first row is partial when the sample starts after its unit does, and the last row when the sample ends before its unit does. How that is measured depends on the data's density, read from the median gap between consecutive bars' dates.
+    - **Daily or denser data** (median gap under 7 days) counts the unit's trading days before the sample's first bar and after its last, whole, by date.
+      - *Trading days* are the days of the week with at least half as many bar dates as the busiest day of the week. That gives weekdays for stocks, Sunday to Friday for FX and CME futures, and every day for crypto. A stray Saturday bar doesn't make Saturday one, and a long gap in the data, which thins every weekday alike, doesn't unmake one.
+      - *The threshold.* A row is partial when the missing trading days reach the data's typical spacing (its median gap between dates, in trading days, at least 1). It is at least 2 when the trading days aren't all seven days of the week: without an exchange calendar, one missing day can't be told from a holiday.
+    - **Sparser data** asks whether a bar one median gap before the first bar, or after the last, would still fall inside the unit. If it would, the row is partial.
+      - *Monthly or sparser data* (median gap of 28 days or more) is counted in whole months, with the gap rounded to whole months (1 for monthly, 3 for quarterly). So bars dated at each period's start (pandas `MS`, `BMS`, `QS`, Yahoo's monthly bars) and bars dated at its end (`ME`, `BME`, `QE`) both work, whatever the months' lengths.
+      - *Weekly data* (7 to 27 days) is counted in calendar days, with the same `>=` rule as daily data, so the two agree at the 7-day boundary: bars every 6, 7 or 8 days that start one gap after 1 January are all partial, and those that start on 1 January are all whole.
+      - A year of month-start or month-end business days is whole, and so is one of Friday bars from 7 January. A year missing its first or last month, quarter or week is partial, however the bars are dated.
+    - A sample of one bar is partial.
+
+    Tested:
+    - a month-long halt doesn't hide a partial first month, and a gap of six or seven months leaves a whole year whole;
+    - intraday bars from 4 January 2023 (3 January missing, 2 January a holiday) are partial;
+    - weekdays of 2021 from Monday 4 January (1 January a Friday holiday) are not;
+    - a year of exchange days from 3 January 2023 is not, with or without one stray Saturday bar;
+    - a month from the 15th is;
+    - every day of 2022 is whole from 1 January and partial from 2 January;
+    - hourly FX bars from Sunday 17:00 to Friday 16:00 New York, through 2022, are whole by year and in January and December;
+    - month-end business days for 2019–2023 are whole, and a year of them starting in February or ending in November is partial;
+    - Friday bars from 14 January are partial;
+    - start-dated data: month-start business days for 2021 and for 2022 are whole; quarter starts for 2019–2022 are whole, and from 1 April 2019 the first year is partial; month starts from February 2019 make 2019 partial; Monday weeks of 2024 from 8 January (crypto, first week missing) are partial; a by-month table of month starts from February 2022 has a whole December;
+    - bars every 6, 7 and 8 days are partial when they start one gap after 1 January, and whole when they start on 1 January.
+
+    The limit: a single missing trading day next to a weekend or a holiday reads as a holiday. So intraday bars from 4 January 2022, with only 3 January missing, are not partial. *(Changed by all four reviews: first calendar periods of `freq`, then the sample's widest gap, then weekdays fixed in advance, which misread FX's Sunday sessions, then a share of the weeks spanned, which a long gap in the data broke, and a count in calendar days for monthly data that missed month-end business days by a day, then that count's fit to end-dated data only, which misread start-dated months and quarters.)*
+12. **The tables need timestamps:** `by_year()` on equity without a `DatetimeIndex` raises a `TypeError`.
+13. **Too few periods.** No common period raises. With fewer than 3 common returns, every relative statistic is NaN, the point estimates included. The benchmark's own `stats()` keys are still given. *(Review 1.)*
+14. **The ruin in the tables.** `by_year` and `by_month` find the ruin with LUC-69's rule (the first bar at or below zero) rather than running all of `stats()`. The same helper in `relative.py` also cuts the equity for `stats(benchmark=)`, from `stats()`'s own `ruined`. `research.py` holds the rule too, and can't be changed because the live shadow run hashes it. The tables raise no W0910: the row of −100% shows the ruin. *(Review 1.)*
+15. **W0941 counts the strategy's own periods** (those where it has a bar) that no pair is filed under, and says so in those words. `stats()`'s grid fills exchange holidays forward, and counting those filled periods made a stock strategy against an index on the same calendar warn (11 of 282 periods in the review's example). Now it warns nothing (tested). *(Review 1.)*
+16. **W0942** counts the benchmark's periods none of whose prints is in the comparison, between the first pair and the last; prints before the first pair are merged into nothing and not counted. Its message says what happened: each such print shared the strategy's bar, or its period, with another print that was used. The first wording, "the strategy has no bar of its own", was untrue when a print came just before the strategy's first bar of the day and was paired with the day before (an intraday strategy whose data starts at 13:00 one day, against a benchmark fixed at 12:00); W0941's "the benchmark has no print" was untrue there too. Both are reworded and tested on that case, and both agree in number ("1 of 60 periods has"). *(All four reviews.)*
+17. **W0943** warns when every benchmark print is at midnight and the strategy has bars later in the day. Daily closes stamped with their date are then compared with the strategy's value at the start of the day, so they are a day off, and beta reads near zero. *(Review 1.)*
+18. **Rounding is not a spread.** A sum of squares of deviations, for the benchmark's excess returns, the strategy's, or the active returns, counts as zero when it is smaller than (10⁻⁹ times the returns' root mean square)² times n. Beta and correlation are then NaN, and the information ratio is NaN with a tracking error of 0. The covariance is not floored on its own: it keeps its sign, and is zero only when one of the two spreads is. A cash-like benchmark gives NaN beta and correlation; a benchmark that is the equity times 3, and r_p = r_b + c, give a NaN information ratio. All three are tested. So are a short strategy's negative beta, and 200 random cases, about half of them with a negative beta, against an independent least-squares computation in numpy. *(Review 1 asked for the floor. Review 2 found that the first floor zeroed every negative covariance.)*
+19. **Rows are cut at the bars' own timestamps.** Each row is built from the bars stamped in its year or month, resampled to `freq` within it for the Sharpe ratio and the drawdown. Each row's Sharpe ratio, interval, return and drawdown come from `research.stats` on the row's own values. The benchmark columns place each pair by the instant of its print. *(Review 1: the first version cut `stats()`'s grid, where `freq="B"` puts Saturday and Sunday into Friday's bin, so a jump on Saturday 1 January showed in the previous year.)*
+
+### 14.1 Planted bugs (§6.4)
+
+Each was applied as a throwaway patch to the code as it now stands, and the named test failed:
+
+| Planted bug | Failing test |
+|---|---|
+| `ddof=0` in the tracking error | `HandCase.test_every_statistic` |
+| capture by arithmetic means | `HandCase.test_every_statistic` (up capture 120) |
+| the benchmark forward-filled onto the strategy's bars | `Alignment.test_weekends_merge_into_monday` |
+| a pair kept where the strategy has no new bar | `Calendars.test_a_weekday_strategy_against_a_daily_benchmark` |
+| `bfill` in the as-of join | `Alignment.test_as_of_never_after` |
+| `ruined` ignored | `Ruin.test_counts_up_to_the_ruin` |
+| alpha not annualised, or annualised by √periods | `HandCase.test_every_statistic` |
+| Lo's interval with n + 1 | `HandCase.test_every_statistic` |
+| the first year measured from its first value, not `capital` | `YearTable.test_by_hand` |
+| `excess_pct` from the strategy's own-grid return | `Alignment.test_the_year_table_compares_on_common_periods` |
+| rf taken at the period's end | `RiskFree.test_the_rate_known_when_the_period_starts` |
+| no rounding floor | `Rounding.test_a_cash_like_benchmark_has_no_beta` |
+| the floor applied to the signed covariance | `Rounding.test_a_short_has_a_negative_beta`, `Rounding.test_against_numpy` |
+| rows cut on `stats()`'s grid | `Calendars.test_weekend_moves_land_in_their_own_year_and_month` |
+| pairs filed under the print's period | `Calendars.test_a_benchmark_from_another_time_zone` |
+| merged returns annualised by `periods` | `Calendars.test_merged_periods_are_annualised_by_the_returns_compared` |
+| a merged return given one period's rf | `Calendars.test_merged_periods_are_annualised_by_the_returns_compared` |
+| spans counted in either series' periods, not the grid's | `Annualisation.test_alpha_is_the_same_against_any_calendar` |
+| trading days fixed as weekdays, or every day when any weekend bar is seen | `Partial.test_partial_on_a_sunday_session`, `Partial.test_partial_with_a_stray_weekend_bar` |
+| trading days as a share of the weeks spanned | `Partial.test_a_long_gap_in_the_data` |
+| monthly and weekly data counted like daily data | `Partial.test_monthly_and_weekly_bars` |
+| sparse data measured from the unit's start and end in days (end-dated only) | `Partial.test_bars_dated_at_the_start_of_each_period`, `Partial.test_the_rule_is_the_same_either_side_of_a_week` |
+| a print after the strategy's end replacing its last period's own | `Warnings.test_a_benchmark_that_runs_past_the_strategy` |
+
+The last item of §6.4 (trades after a ruin in the report's trades section) belongs to phase 2.
