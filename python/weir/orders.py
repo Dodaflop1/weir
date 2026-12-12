@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import engine_py, frames, panel
+from . import checks, engine_py, frames, panel
 from .compiler import _STATE, MULTI_OUT, LiveSignal, Signal, _ast_loc, _engine
 from .diagnostics import Diagnostic, WeirError
 from .expr import Expr, report
@@ -210,7 +210,9 @@ def notional(x) -> Size:
 
 def percent_of_equity(p) -> Size:
     """``p`` percent of equity at the fill: ``qty = (p / 100) * equity / fill``.
-    No entry at a fill at or below 0, or one so small that ``qty`` overflows."""
+    No entry at a fill at or below 0, or one so small that ``qty`` overflows,
+    nor with no equity (cash at or below 0, after a loss larger than the
+    account, LUC-128)."""
     return Size(2.0, float(p) / 100.0)
 
 
@@ -881,10 +883,25 @@ class Strategy(Signal):
         if kind is not None:
             return self._backtest_strategy_panel(kind, data, cols, engine)
         layout = self._prepare_single(data, cols)
-        bars = self._shape(self._run(layout, _engine(engine, self.ir)), layout.index, native=False)
+        out = self._run(layout, _engine(engine, self.ir))
+        self._data_warnings(layout)
+        bars = self._shape(out, layout.index, native=False)
         res = Result(bars, self)
         self._capacity_warnings(res)
+        self._fill_warnings(bars, layout)
         return res
+
+    def _fill_warnings(self, bars, layout) -> None:
+        """W0934 (design 0028, D6): fills on bars with zero or missing volume."""
+        checks.warn(checks.strategy_fills(lambda name: bars[name].to_numpy(), layout.cache.get("checks"),
+                                          self.capacity, exit2="exit2_price" in self._broker_names))
+
+    @property
+    def _fills_bars(self) -> bool:
+        """Design 0028: a strategy checks the bars it fills on, except a probe of
+        ``with_entries()`` (``random_entry_control``'s runs): the strategy's own
+        backtest has already warned about the same data."""
+        return not self._entries_from_data
 
     def _capacity_warnings(self, res, stacklevel=4) -> None:
         if self.capacity is not None:
@@ -894,11 +911,11 @@ class Strategy(Signal):
             _warn_margin(self, res.margin, stacklevel)
             _warn_bar_spacing(self, res._times_us(), stacklevel)
 
-    def _columns(self, data, cols):
+    def _read(self, data, cols):
         if self.sleeves and self.DELIST_INPUT not in cols and not _has_column(data, self.DELIST_INPUT):
             cols = {**cols, self.DELIST_INPUT: np.zeros(_length(data, cols))}  # one instrument: it never delists
         try:
-            return super()._columns(data, cols)
+            return super()._read(data, cols)
         except KeyError as e:
             if self._time_name != self.TIME_INPUT or f"`{self.TIME_INPUT}`" not in str(e):
                 raise
@@ -920,7 +937,8 @@ class Strategy(Signal):
             raise ValueError(f"`{self.name}` got several instruments (a panel), but has no sleeves: give the "
                              f"strategy `sleeves=n` (each instrument trades capital / n with its own broker; "
                              f"design 0004, D7), e.g. `@strategy(..., sleeves=<number of instruments>)`")
-        res, long, g = self._run_panel(kind, data, cols, engine)
+        res, layout = self._run_panel(kind, data, cols, engine)
+        long, g = layout.long, layout.g
         if len(g.lanes) > self.sleeves:
             raise ValueError(f"`{self.name}` has {self.sleeves} sleeves, but the panel has {len(g.lanes)} instruments; "
                              f"each instrument needs a sleeve of its own: use `sleeves={len(g.lanes)}` or more")
@@ -928,6 +946,7 @@ class Strategy(Signal):
         bars = pd.DataFrame(self._pad(res).T, columns=self.bar_columns, index=long.index, copy=False)
         out = PanelResult(bars, self, long, g)
         self._capacity_warnings(out, 5)
+        self._fill_warnings(bars, layout)
         return out
 
     def live(self, *, universe=None, engine: str | None = None, clock=None):

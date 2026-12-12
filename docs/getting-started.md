@@ -9,7 +9,7 @@ Every code block below runs as written, in order, in one Python file or one note
 Weir needs Python 3.11 or newer. It is published on PyPI as `weir-signals` and imported as `weir`:
 
 ```bash
-pip install weir-signals pandas
+pip install weir-signals                        # brings numpy and pandas with it
 python -c "import weir; print(weir.engine())"   # "rust": the bundled engine loaded
 ```
 
@@ -200,7 +200,7 @@ print(f"Sharpe by half: {stats['halves'][0]:.2f}, {stats['halves'][1]:.2f}")
 
 Read the Sharpe ratio together with its interval. On two years of daily data the interval is wide, and here it contains zero: there is no evidence of an edge, which is the truth for a random walk. `halves` gives the Sharpe ratio of the first and second half of the sample; a strategy that worked only once shows a large gap between them.
 
-`stats['ruined']` is None unless the account's equity reached zero or below, which a short with no stop can do: the broker has no margin call. Then it names the first such bar, the account counts as ruined there (that bar's return is −100%, and the Sharpe ratio, `halves` and drawdown stop at it), `max_drawdown_pct` is −100, and `stats()` warns W0910. `return_pct` is still the true final equity.
+`stats['ruined']` is None unless the account's equity reached zero or below, which a short with no stop can do: without `margin=` the broker has no margin call or liquidation. Then it names the first such bar, the account counts as ruined there (that bar's return is −100%, and the Sharpe ratio, `halves` and drawdown stop at it), `max_drawdown_pct` is −100, and `stats()` warns W0910. `return_pct` is still the true final equity.
 
 Live, `update()` returns a step with the orders to have working at the broker from the next bar:
 
@@ -490,6 +490,8 @@ To mark delistings yourself, add a boolean `_delist` column, true on an instrume
 ### Live on many instruments
 
 `live(universe=[...])` runs a panel signal live. Each `update(t, rows)` takes one cross-section: a dict of rows for the instruments present at `t`. An instrument left out is absent there and keeps its state. `add` lists a new instrument, and `remove` takes one out after it delists.
+
+A removed instrument keeps its lane: its state stays in memory (it can be `add`-ed back and carry on), its rows stay in `live.log`, and every update does a little work for it. Memory and update time grow with every instrument the live panel has ever listed. For a universe that turns over for months, restart the live panel now and then: a new `live(universe=...)` with the instruments listed now, warmed up with `warmup` on enough recent history to fill its windows.
 
 A `Category` takes whole-number codes live, because live can't number labels over the whole history as a backtest does. The backtest numbers the sorted labels, so map them the same way:
 

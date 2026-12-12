@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from . import clock, ticks
+from .snapshot import WrongProgramError
 
 NAN = float("nan")
 
@@ -424,7 +425,16 @@ class LivePanel(EventsMixin):
     ``add(inst)`` lists an instrument, ``remove(inst)`` takes it out of the
     universe (its lane stays, absent). ``log`` is a long frame of every
     cross-section sent so far, and ``signal.backtest(live.log)`` reproduces
-    every output bit for bit. ``warmup(panel)`` feeds a long frame through
+    every output bit for bit.
+
+    Lanes are never freed. A removed instrument keeps its lane, its kernel
+    state (also in ``save_state``) and its rows in ``log``, and each
+    cross-section does a little work for every lane, present or not. So
+    memory and the cost of an update grow with every instrument the panel
+    has ever listed, and ``log`` with every cross-section. For a universe
+    that turns over for months, restart now and then: a new ``live`` with the
+    current universe, warmed up (``warmup``) on enough recent history to
+    fill its windows. ``warmup(panel)`` feeds a long frame through
     ``update`` one timestamp at a time; fed a log, it rebuilds a live panel's
     state (a restart by replay). ``assembler(...)`` takes per-instrument
     ticks instead.
@@ -510,9 +520,10 @@ class LivePanel(EventsMixin):
 
     def remove(self, inst) -> None:
         """Take an instrument out of the universe (a delisting, after its last
-        cross-section). Its lane stays, absent from now on. Events pushed for
-        an instrument that never reported are dropped (W0918): it never
-        listed, so a backtest never shows them either."""
+        cross-section). Its lane stays, absent from now on: its state is kept
+        (so it can come back with ``add``), never freed (see the class). Events
+        pushed for an instrument that never reported are dropped (W0918): it
+        never listed, so a backtest never shows them either."""
         if inst not in self._universe:
             raise KeyError(f"instrument {inst!r} is not in the universe")
         del self._universe[inst]
@@ -1349,14 +1360,32 @@ def load_state(signal, state, *, universe=None, instruments=None, t=None, engine
     from .compiler import _engine
     data = _read_state(state)
     program = signal._program(_engine(engine, signal.ir))
-    if universe is None:
-        if instruments is not None or t is not None or listing is not None:
-            raise TypeError("`instruments=`, `t=` and `listing=` are for a live panel's state: pass `universe=` too")
-        live = signal.live(engine=engine, clock=clock)
-        live._stream = program.restore(data)
-        live._row = int(live._stream.ticks)
-        return live
-    live = signal.live(universe=universe, engine=engine, clock=clock)
-    live._stream = program.restore_panel(data)
+    try:
+        if universe is None:
+            if instruments is not None or t is not None or listing is not None:
+                raise TypeError("`instruments=`, `t=` and `listing=` are for a live panel's state: pass `universe=` "
+                                "too")
+            live = signal.live(engine=engine, clock=clock)
+            live._stream = program.restore(data)
+            live._row = int(live._stream.ticks)
+            return live
+        live = signal.live(universe=universe, engine=engine, clock=clock)
+        live._stream = program.restore_panel(data)
+    except WrongProgramError as e:
+        raise _explained(signal, e) from None
     live._restored(instruments, t, listing)
     return live
+
+
+def _explained(signal, e: "WrongProgramError") -> "WrongProgramError":
+    """``e``, explained when the snapshot is this program's as 0.6.0 named it: from before a program's
+    calendar fields (their time zone or calendar) were part of its identity (LUC-115)."""
+    legacy = signal.ir.legacy_fingerprint()
+    if legacy is None or e.found != legacy:
+        return e
+    return WrongProgramError(e.expected, e.found, (
+        f"the snapshot was saved by Weir 0.6.0, before a program's calendar fields (which ones it reads, and their "
+        f"time zone) were part of its identity: 0.6.0 couldn't tell this program from one reading other fields "
+        f"(`minute(t)` for `hour(t)`, say), so the snapshot may be another program's and is refused (fingerprint "
+        f"{e.found:016x}, now {e.expected:016x}). Restart the stream by replaying its history instead: "
+        f"`live = signal.live(...)`, then `live.warmup(log)`"))

@@ -38,7 +38,7 @@ from concurrent.futures.process import BrokenProcessPool
 
 import numpy as np
 
-from . import engine_py, frames
+from . import checks, engine_py, frames
 from .compiler import Layout, Signal, _engine
 from .diagnostics import WeirWarning
 from .orders import EXIT2_EMPTY, Strategy
@@ -376,9 +376,9 @@ def _pmap(layout: Layout, index, freq):
 # the strategy outputs a panel's reduction reads (the account's equity and the trade columns); the second exit's
 # only where the broker has one (design 0016)
 _PANEL_STRATEGY_COLUMNS = ("account_equity", "entry_price", "exit_price", "exit_reason", "trade_pnl")
-_EXIT2_COLUMNS = ("exit2_price", "exit2_pnl")
+_EXIT2_COLUMNS = ("exit2_price", "exit2_pnl", "exit2_reason")  # the reason: W0934 names the fill (design 0028)
 # a capacity broker's trades close only when flat (design 0021, §3.3): the walk reads these too
-_CAPACITY_TRADE_COLUMNS = ("entry_qty", "exit2_reason", "exit_qty", "exit2_qty")
+_CAPACITY_TRADE_COLUMNS = ("entry_qty", "exit_qty", "exit2_qty")
 
 
 def capacity_closed_trades(col, group=None) -> tuple:
@@ -467,6 +467,7 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
                           "optimistic baseline no live process can trade; the default fills at the next open",
                           WeirWarning, stacklevel=2)
         res._warn()  # W0904-W0906
+        checks.warn(checks.portfolio_fills(res.bars, layout.cache.get("checks")))  # W0934
         # PortfolioResult.stats(), with the bins cached
         st = _stats(equity, pnl, res.capital, periods=periods, freq=freq, last=last)
         pm = _pmap(layout, equity.index, freq)
@@ -498,6 +499,8 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
 
         index = _single_index(layout, T)
         equity = pd.Series(out[pos["equity"]], index=index, name="equity")
+        checks.warn(checks.strategy_fills(col, layout.cache.get("checks"), prog.capacity,  # W0934
+                                          exit2="exit2_price" in pos))
         if prog.capacity is not None:
             _, x, pnl = capacity_closed_trades(col)
         else:
@@ -527,6 +530,8 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
             j = pos.get(name)
             return out[j][at] if j is not None else np.full(len(at), EXIT2_EMPTY[name])
 
+        checks.warn(checks.strategy_fills(col, layout.cache.get("checks"), prog.capacity, at,  # W0934
+                                          exit2="exit2_price" in pos))
         if prog.capacity is not None:
             e, x, pnl = capacity_closed_trades(col, group=lane_lm)
         else:
@@ -559,7 +564,14 @@ _CONTEXTS: dict = {}
 _LOCAL_TOP: dict = {}  # token -> min-heap of the best (sharpe, -row) keys this process has run
 
 
+def _quiet_engine_warning() -> None:
+    """A worker never repeats the parent's warning that the Rust engine didn't load (the parent gave it)."""
+    from . import engine_rust
+    engine_rust._warned = True
+
+
 def _init_worker(ctx) -> None:
+    _quiet_engine_warning()
     _CONTEXTS[ctx.token] = ctx
 
 
@@ -571,6 +583,7 @@ def _init_worker_from_file(path) -> None:
     on Windows and Python 3.11 the parent holds that pipe's read end while it
     writes. A context larger than the pipe's buffer (the data is in it) then
     blocks the parent for ever if the worker dies first (an unguarded script)."""
+    _quiet_engine_warning()
     with open(path, "rb") as f:
         ctx = pickle.load(f)
     _CONTEXTS[ctx.token] = ctx
@@ -587,6 +600,7 @@ def _run_one(ctx, row, setting, built, threshold) -> dict:
         layout = _layout(ctx, prog, extra, _digest(extra))
         sel = _outputs(prog, layout)  # a panel stores only the columns the reduction reads (phase 5)
         out = prog._run(layout, _engine(ctx.engine, prog.ir), outputs=sel)
+        prog._data_warnings(layout)  # W0930-W0933: checked once per layout, warned as each setting alone would
         red = reduce_outputs(prog, layout, out, periods=ctx.periods, freq=ctx.freq, score=ctx.score, outputs=sel)
     except Exception as e:  # noqa: BLE001 - reported in the row's `error` column
         return {"row": row, "error": f"{type(e).__name__}: {e}"}
@@ -616,20 +630,30 @@ def _counts(exit_period) -> tuple:
     return p.astype(np.int32), c.astype(np.int32)
 
 
+def _gathered(row, capture, fn, *args) -> tuple:
+    """``(fn(*args), [(row, category, message)])``: the warnings it gave. On
+    threads (``capture`` False) only the data checks' (design 0028) are
+    gathered, through their own per-thread list: ``warnings.catch_warnings``
+    changes process-wide state, so the others are left to Python's filters."""
+    if capture:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            out = fn(*args)
+        return out, [(row, w.category, str(w.message)) for w in caught]
+    with checks.collecting() as found:
+        out = fn(*args)
+    return out, [(row, WeirWarning, m) for m in found]
+
+
 def _run_chunk(token, items, threshold, capture):
     """A worker's task: a few settings, with each setting's warnings as (row, category, message)."""
     ctx = _CONTEXTS[token]
     out = []
     seen = {}
     for row, setting, built in items:
-        if capture:
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("always")
-                out.append(_run_one(ctx, row, setting, built, threshold))
-            for w in caught:
-                seen.setdefault((row, w.category, str(w.message)), None)
-        else:
-            out.append(_run_one(ctx, row, setting, built, threshold))
+        res, warned = _gathered(row, capture, _run_one, ctx, row, setting, built, threshold)
+        out.append(res)
+        seen.update(dict.fromkeys(warned))
     return out, list(seen)
 
 
@@ -908,7 +932,9 @@ class _Dispatcher:
             self._take(_run_chunk(self.ctx.token, [(i, setting, built)], self.assembly.threshold(), True))
             return
         if self.pool is None and self.mode == "processes" and self.method == "fork" and not self.buffer:
-            _layout(self.ctx, built[0], built[1], _digest(built[1]))
+            with warnings.catch_warnings():  # each setting warns from the shared layout in its worker
+                warnings.simplefilter("ignore", WeirWarning)
+                _layout(self.ctx, built[0], built[1], _digest(built[1]))
         self.buffer.append((i, setting, built if self.mode == "threads" else None))
         if len(self.buffer) >= self.window:
             self._flush()
@@ -967,6 +993,9 @@ class _Dispatcher:
                                f"{_MAIN_GUARD}")
         if self.method != "fork":
             _check_picklable(ctx, self.method)
+        if ctx.engine in (None, "auto"):
+            from . import engine_rust
+            engine_rust.available()  # the fallback warning, once, here in the parent: the workers don't repeat it
         self.capture = True
         if self.method == "fork":  # inherited, never pickled
             return ProcessPoolExecutor(self.n, mp_context=mp.get_context(self.method), initializer=_init_worker,
@@ -1117,9 +1146,9 @@ class _Holdings:
 
         prog, extra = sw._built(row)
         self.spec = _cost_spec(prog)
-        layout = prog._prepare(sw._data, {**sw._cols, **extra})
         with warnings.catch_warnings():  # the sweep already showed this setting's warnings
             warnings.simplefilter("ignore", WeirWarning)
+            layout = prog._prepare(sw._data, {**sw._cols, **extra})
             out = prog._run(layout, _engine(sw._engine, prog.ir))
         names = list(prog.output_names)
         pos = {n: j for j, n in enumerate(names)}
@@ -1272,14 +1301,11 @@ def _control_one(token, row, setting, runs, seed, start, capture=True):
     ``capture``: gather the setting's warnings as (row, category, message).
     Never on threads: ``warnings.catch_warnings`` changes process-wide state,
     and threads entering and leaving it at once leave a filter behind and
-    the warning machinery pointing at a dead list. Threads leave warnings to
-    Python's filters, as the sweep's own threads do."""
-    if not capture:
-        return (*_control_runs(token, row, setting, runs, seed, start), [])
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        row, out = _control_runs(token, row, setting, runs, seed, start)
-    return row, out, list(dict.fromkeys((row, w.category, str(w.message)) for w in caught))
+    the warning machinery pointing at a dead list. Threads gather only the
+    data checks' and leave the others to Python's filters, as the sweep's own
+    threads do (``_gathered``)."""
+    (row, out), warned = _gathered(row, capture, _control_runs, token, row, setting, runs, seed, start)
+    return row, out, list(dict.fromkeys(warned))
 
 
 def _shift_plan(res, start: int, runs: int) -> list:
@@ -1377,7 +1403,8 @@ def _control_runs(token, row, setting, runs, seed, start):
     ctx = _CONTEXTS[token]
     prog, extra = _build(ctx.make, setting)
     cols = {**ctx.cols, **extra}
-    res = prog.backtest(ctx.data, engine=ctx.engine, **cols)
+    with checks.collecting():  # the sweep already showed this setting's data checks (design 0028)
+        res = prog.backtest(ctx.data, engine=ctx.engine, **cols)
     if not np.isfinite(res.bars["entry_price"].to_numpy(dtype=float)).any():
         return row, None
     try:

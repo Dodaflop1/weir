@@ -1,0 +1,4 @@
+# The docs site's build (design 0035). Pinned: move a pin only when something needs it (§7.1).
+sphinx==9.2.0
+myst-parser==5.2.0
+pydata-sphinx-theme==0.25.0

@@ -42,9 +42,11 @@ class WrongProgramError(SnapshotError):
     program's. With equal fingerprints, the programs differ in which inputs
     are timestamps."""
 
-    def __init__(self, expected: int, found: int):
+    def __init__(self, expected: int, found: int, note: str | None = None):
         self.expected, self.found = expected, found
-        if expected == found:
+        if note:
+            msg = note
+        elif expected == found:
             msg = (f"the snapshot is of a program with the same fingerprint ({found:016x}) but other "
                    "timestamp inputs")
         else:

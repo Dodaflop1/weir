@@ -2353,10 +2353,76 @@ def check_tf_range(ir, columns, presence=None, rows=None, cells=None, key=None) 
         tab.check(us, ir.inputs[i][0], labels)
 
 
+def session_close_bars(ir) -> list:
+    """``(column, time column, bar, calendar key)`` for each ``session_close(..., calendar=)`` in ``ir``: its
+    ``to_session_end`` input column, the timestamp it reads, and the ``bar=`` it compares with (the constant
+    of the ``le`` node reading it)."""
+    if not getattr(ir, "derived", None):
+        return []
+    first = len(ir.inputs) - len(ir.derived)
+    found = []
+    for k, (fld, key, src) in enumerate(ir.derived):
+        if fld != "to_session_end":
+            continue
+        col = first + k
+        for n in ir.nodes:
+            if n.op == "le" and len(n.args) == 2:
+                a, b = (ir.nodes[i] for i in n.args)
+                if a.op == "input" and int(a.params[0]) == col and b.op == "const":
+                    found.append((col, src, float(b.params[0]), key))
+    return found
+
+
+def _user_stacklevel() -> int:
+    """The ``stacklevel`` that points a warning given by this module's caller at the first frame outside the
+    weir package (the user's ``backtest`` line)."""
+    import os
+    import sys
+    pkg = os.path.dirname(os.path.abspath(__file__)) + os.sep
+    f, level = sys._getframe(2), 2
+    while f is not None and os.path.abspath(f.f_code.co_filename).startswith(pkg):
+        f, level = f.f_back, level + 1
+    return level
+
+
+def warn_session_close(ir, values_of) -> None:
+    """W0244 (runtime, at most once per backtest): ``session_close(..., calendar=)`` can never fire on these
+    rows, though they span at least one of the calendar's session closes: none is inside a session (daily
+    bars stamped at midnight or at the close), or none's end (``t + bar``) reaches its session's close
+    (``bar=`` shorter than the rows' spacing). A slice of data that spans no close (one morning) doesn't
+    warn. ``values_of(col)`` gives a column's present values, flattened."""
+    import warnings
+    from .calendars import session_table
+    from .diagnostics import WeirWarning
+    for col, src, bar, key in session_close_bars(ir):
+        left = np.asarray(values_of(col), dtype=np.float64)
+        t = np.asarray(values_of(src), dtype=np.float64)
+        t = t[~np.isnan(t)]
+        if not len(t):
+            continue
+        inside = ~np.isnan(left)
+        if (inside & (left <= bar)).any():
+            continue
+        lo, hi = float(t.min()), float(t.max()) + bar
+        _, ends, _ = session_table(key).arrays(lo, hi)
+        if not ((ends > lo) & (ends <= hi)).any():
+            continue                                  # the data spans no session close: nothing to judge
+        name = key.rsplit("@", 1)[0]
+        what = ("no row is inside a session of the calendar (daily bars stamped at midnight or at the close, "
+                "say)" if not inside.any() else
+                "no row's bar reaches its session's close (`bar=` shorter than the rows' spacing?)")
+        warnings.warn(f"W0244: `session_close(..., calendar={name!r})` never fires in this backtest, though the "
+                      f"data spans a session close: {what}. It is true on the bar whose end, its start plus "
+                      "`bar=`, reaches the session's close; check the timestamps (a bar's start) and `bar=`",
+                      WeirWarning, stacklevel=_user_stacklevel())
+        return                                        # once per backtest
+
+
 def tf_checks(ir, columns) -> None:
     """A backtest's checks on a program with a timeframe, before anything runs
     (either engine): the `bar=` spacing (§3.6), the calendar range (§3.7), and
-    W0909 for straddling bars."""
+    W0909 for straddling bars. Also W0244 for ``session_close(..., calendar=)``."""
+    warn_session_close(ir, lambda c: columns[c])
     if ir.timeframes:
         for i, bar in tf_spacing(ir):
             check_spacing(columns[i], bar, ir.inputs[i][0])
@@ -2366,6 +2432,7 @@ def tf_checks(ir, columns) -> None:
 
 def tf_panel_checks(ir, columns, presence, rows=None, present=None) -> None:
     """`tf_checks` on a panel's (T, N) grids, each lane on its own rows (D8)."""
+    warn_session_close(ir, lambda c: np.asarray(columns[c])[np.asarray(presence, dtype=bool)])
     if ir.timeframes:
         if present is None:
             present = [np.flatnonzero(presence[:, lane]) for lane in range(presence.shape[1])]
@@ -2378,6 +2445,7 @@ def tf_panel_checks(ir, columns, presence, rows=None, present=None) -> None:
 
 def tf_long_checks(ir, columns, t, lane, N, cells=None, present=None) -> None:
     """`tf_checks` on a long panel's present cells (LUC-57), each lane on its own cells."""
+    warn_session_close(ir, lambda c: columns[c])
     if ir.timeframes:
         t, lane = np.asarray(t, dtype=np.intp), np.asarray(lane, dtype=np.intp)
         if present is None:
@@ -2891,6 +2959,10 @@ class Broker:
             return side * self.size_value
         if m == 1.0 or m == 2.0:
             value = self.size_value if m == 1.0 else self.size_value * self.cash
+            if m == 2.0 and self.cash <= 0.0 and not self.margin:
+                # LUC-128: no equity to take a percentage of (the negative one flipped the side); with margin,
+                # the initial-margin cut already refuses it, and counts it (design 0022, D8)
+                return NAN
             denom = self._price(px) * self.pv
             # LUC-111: no size at a price at or below 0 (a negative one would flip the side), nor where the
             # division overflows (a subnormal price): NaN, no entry
