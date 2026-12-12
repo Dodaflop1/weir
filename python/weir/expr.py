@@ -437,13 +437,24 @@ WINDOW_RULE = "a whole number from 1 to 999,999,999"
 
 
 def _short(v) -> str:
-    """``repr(v)``, or what it is for a value too long to quote in a message."""
+    """``repr(v)``, or the size of a whole number or a fraction with too many digits to quote in a message."""
     text = repr(v)
     if len(text) <= 24:
         return text
-    if isinstance(v, numbers.Integral):
+    if isinstance(v, numbers.Integral) or (isinstance(v, Fraction) and v.denominator == 1):
         return f"<a {len(str(abs(int(v))))}-digit number>"
-    return f"<a {type(v).__name__} too long to show>"
+    if isinstance(v, Fraction):
+        return f"<a fraction of {len(str(abs(v.numerator)))} and {len(str(v.denominator))} digits>"
+    return text
+
+
+def _whole_value(v) -> int | None:
+    """The whole number a non-integer type stands for (``1e9``, ``Fraction(10**400, 1)``), else None."""
+    if isinstance(v, numbers.Rational):
+        return int(v) if v.denominator == 1 else None
+    if _is_number(v) and math.isfinite(float(v)) and float(v).is_integer():
+        return int(float(v))
+    return None
 
 
 def _positional_ewm_hints(v) -> list:
@@ -1044,25 +1055,24 @@ def _window(n, fname: str, loc, minimum: int = 1, what: str = "window") -> int |
                           f"variable {what}",
                           ["windows are fixed at compile time so live state has a fixed size"]))
         return None
-    if isinstance(n, bool) or not isinstance(n, numbers.Integral):
-        try:
-            whole = _is_number(n) and float(n).is_integer()
-        except OverflowError:  # a Fraction too large for a float
-            whole = False
-        hint = [f"write `{int(n)}` instead of `{_short(n)}`" if whole and abs(n) < MAX_WINDOW else
-                f"{what}s count ticks, so they must be whole numbers"]
+    counts = "instruments" if fname.startswith("cs_") else "ticks"
+    whole = None if isinstance(n, bool) or not _is_number(n) else _whole_value(n)
+    too_large = (n if isinstance(n, numbers.Integral) and not isinstance(n, bool) else whole or 0) >= MAX_WINDOW
+    if not too_large and (isinstance(n, bool) or not isinstance(n, numbers.Integral)):
+        hint = [f"write `{whole}` instead of `{_short(n)}`" if whole is not None else
+                f"the {what} counts {counts}, so it must be a whole number"]
         report(Diagnostic("W0301", f"`{fname}` {what} must be a whole number, found `{_short(n)}`", loc,
                           f"{what} = {_short(n)}", hint))
+        return None
+    if too_large:  # the engines' bound: the Rust parser refuses it, the Python engine can't hold it
+        report(Diagnostic("W0301", f"`{fname}` {what} is too large: {_short(n)}", loc, f"{what} = {_short(n)}",
+                          [f"a {what} counts {counts}: {WINDOW_RULE}"]))
         return None
     n = int(n)
     if n < minimum:
         extra = " (sample std/var need at least 2 points)" if minimum == 2 else ""
-        report(Diagnostic("W0301", f"`{fname}` {what} must be at least {minimum}{extra}, found {n}", loc,
-                          f"{what} = {n}", [f"use a {what} of {minimum} or more"]))
-        return None
-    if n >= MAX_WINDOW:  # the engines' bound: the Rust parser refuses it, the Python engine can't hold it
-        report(Diagnostic("W0301", f"`{fname}` {what} is too large: {_short(n)}", loc, f"{what} = {_short(n)}",
-                          [f"a {what} counts ticks: {WINDOW_RULE}"]))
+        report(Diagnostic("W0301", f"`{fname}` {what} must be at least {minimum}{extra}, found {_short(n)}", loc,
+                          f"{what} = {_short(n)}", [f"use a {what} of {minimum} or more"]))
         return None
     return n
 

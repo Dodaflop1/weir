@@ -414,6 +414,11 @@ class PandasSettings(unittest.TestCase):
             self.assertEqual(e.exception.codes, ["W0301"])
             self.assertLess(len(str(e.exception)), 1_000)
 
+        @signal
+        def keyword(close: Price):
+            return close.ewm(span=10).mean()
+        self.assertEqual(keyword.ir.nodes[-1].op, "ema")
+
     def test_the_largest_window_is_the_engines(self):
         """A count (a window, a span, `cs_top`'s n) is 1 to 999,999,999 in the front end, as in the Rust parser: the
         largest compiles and loads in Rust, the next is W0301 (it used to compile, then fail to load)."""
@@ -427,15 +432,35 @@ class PandasSettings(unittest.TestCase):
             from weir import engine_rust
             engine_rust.RustProgram(s.ir, s.saved_ir())  # loads
         self.assertEqual(codes(at(1_000_000_000)), ["W0301", "W0301"])
-        try:
+        with self.assertRaises(WeirError) as e:
             Signal(at(1_000_000_000))
-        except WeirError as e:
-            self.assertIn("999,999,999", str(e))
+        self.assertIn("999,999,999", str(e.exception))
+        self.assertIn("too large", str(e.exception))
 
-        @signal
-        def keyword(close: Price):
-            return close.ewm(span=10).mean()
-        self.assertEqual(keyword.ir.nodes[-1].op, "ema")
+        def far_below(close: Price):
+            return weir.rolling_mean(close, -10**400)
+
+        def whole_but_huge(close: Price):
+            return weir.rolling_mean(close, 1e9)
+
+        def huge_fraction(close: Price):
+            return weir.rolling_mean(close, Fraction(10**400, 1))
+
+        def a_third(close: Price):
+            return weir.rolling_mean(close, np.float64(1 / 3))
+
+        def top_far(close: Price):
+            return weir.cs_top(close, 10**9)
+
+        for fn, parts in ((far_below, ["a 401-digit number"]), (whole_but_huge, ["too large", "1000000000.0"]),
+                          (huge_fraction, ["too large", "a 401-digit number"]), (a_third, ["0.3333333333333333"]),
+                          (top_far, ["counts instruments", "999,999,999"])):
+            with self.subTest(fn.__name__), self.assertRaises(WeirError) as e:
+                Signal(fn)
+            self.assertEqual(e.exception.codes, ["W0301"])
+            for part in parts:
+                self.assertIn(part, str(e.exception))
+            self.assertLess(len(str(e.exception)), 1_000)
 
 
 class IRTests(unittest.TestCase):
