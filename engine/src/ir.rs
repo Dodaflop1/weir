@@ -37,9 +37,17 @@ use crate::stream::run_row;
 /// a `broker` line with design 0022's flag word after the tick pair, bit 0
 /// set, three more params and args, and 22 outputs. IR 16 is IR 15 plus
 /// margin and financing brokers (design 0022, `broker::MARGIN_VERSION`): bits
-/// 2 and 3 of the flag word, each with its params, args and outputs.
+/// 2 and 3 of the flag word, each with its params, args and outputs. IR 17
+/// and 18 are reserved for other designs (event inputs, design 0023; adjusted
+/// prices, design 0020) and refused as unsupported versions (`RESERVED_VERSIONS`).
+/// IR 19 is IR 16 plus brokers with entry orders (design 0036, phase 1,
+/// `broker::ENTRY_ORDERS_VERSION`): bit 7 of the flag word, two more params
+/// (the stop type and `expire`), two more args (the stop level and `cancel`)
+/// and three more outputs.
 pub(crate) const MIN_VERSION: u32 = 1;
-pub(crate) const MAX_VERSION: u32 = 16;
+pub(crate) const MAX_VERSION: u32 = 19;
+/// Versions between `MIN_VERSION` and `MAX_VERSION` this engine doesn't read: numbers other designs hold.
+pub(crate) const RESERVED_VERSIONS: [u32; 2] = [17, 18];
 
 /// The most inputs a program may have (far above what any signal declares).
 pub(crate) const MAX_INPUTS: usize = 1 << 16;
@@ -914,8 +922,10 @@ fn tick_scale(op: &str, p: &str, q: &str, ln: usize) -> Res<TickScale> {
 /// fee, the deficit rule) and 2 more args (the initial and maintenance
 /// series); and bit 3, financing (IR 16): 5 more params (borrow, carry,
 /// funding, the funding interval and the bar length) and 3 more args (`t`, the
-/// borrow and funding series). Any other bit is refused: one this file's IR
-/// can't have says which IR it needs, a reserved one is refused as such.
+/// borrow and funding series); and bit 7, entry orders (design 0036, IR 19): 2
+/// more params (the stop type and `expire`) and 2 more args (the stop level
+/// and `cancel`). Any other bit is refused: one this file's IR can't have
+/// says which IR it needs, a reserved one is refused as such.
 fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize) -> Res<Op> {
     let flags = broker::parse_flag_word(tokens[broker::N_PARAMS + 2], version).map_err(|e| perr(ln, e))?;
     let want = broker::flagged_params(flags);
@@ -940,8 +950,13 @@ fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize)
         rest = more;
     }
     if flags & broker::FLAG_FINANCING != 0 {
-        let (mine, _) = rest.split_at(broker::FINANCING_PARAMS);
+        let (mine, more) = rest.split_at(broker::FINANCING_PARAMS);
         blocks.financing = Some(broker::Financing::new(mine).map_err(|e| perr(ln, e))?);
+        rest = more;
+    }
+    if flags & broker::FLAG_ENTRY_ORDERS != 0 {
+        let (mine, _) = rest.split_at(broker::ENTRY_ORDERS_PARAMS);
+        blocks.entry_orders = Some(broker::EntryOrders::new(mine).map_err(|e| perr(ln, e))?);
     }
     let b = Broker::with_blocks(args, &params, scale, blocks).map_err(|e| perr(ln, e))?;
     b.check_version(version).map_err(|e| perr(ln, e))?;
@@ -1090,7 +1105,7 @@ pub(crate) fn parse(text: &str) -> Result<Ir, ParseOutcome> {
     let (hl, header) = *lines.first().ok_or(ParseOutcome::Parse(perr(0, "empty IR")))?;
     let version = header.trim().strip_prefix("weir-ir ").and_then(|v| v.trim().parse::<u32>().ok())
         .ok_or_else(|| ParseOutcome::Parse(perr(hl + 1, format!("expected a `weir-ir <version>` header, found {header:?}"))))?;
-    if !(MIN_VERSION..=MAX_VERSION).contains(&version) {
+    if !(MIN_VERSION..=MAX_VERSION).contains(&version) || RESERVED_VERSIONS.contains(&version) {
         return Err(ParseOutcome::Version(version, writer_of(&lines[1..])));
     }
     let fingerprint = fingerprint(&lines[1..]);

@@ -156,10 +156,21 @@ fn program_metadata() {
 #[test]
 fn load_errors() {
     match Program::from_ir("weir-ir 99\ninputs 0\n") {
-        Err(e @ LoadError::UnsupportedVersion { found: 99, min: 1, max: 16, writer: None }) => {
-            assert_eq!(e.to_string(), "unsupported IR version 99: this engine reads IR 1 to 16; upgrade weir-signals")
+        Err(e @ LoadError::UnsupportedVersion { found: 99, min: 1, max: 19, writer: None }) => {
+            assert_eq!(e.to_string(), "unsupported IR version 99: this engine reads IR 1 to 19; upgrade weir-signals")
         }
         other => panic!("{other:?}"),
+    }
+    // IR 17 and 18 belong to designs this engine doesn't have (event inputs, adjusted prices)
+    for v in [17, 18] {
+        match Program::from_ir(&format!("weir-ir {v}\ninputs 0\n")) {
+            Err(e @ LoadError::UnsupportedVersion { .. }) => assert_eq!(
+                e.to_string(),
+                format!("unsupported IR version {v}: this engine reads IR 1 to 19 except 17 and 18, which belong to \
+                         designs it doesn't have; upgrade weir-signals")
+            ),
+            other => panic!("{other:?}"),
+        }
     }
     match Program::from_ir(&WINDOWS.replace("ema 1 0 1 3.0", "ema 1 7 1 3.0")) {
         Err(e @ LoadError::Parse { line: 7, .. }) => assert!(e.to_string().starts_with("line 7: argument %7")),

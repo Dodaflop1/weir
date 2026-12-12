@@ -1376,10 +1376,16 @@ impl fmt::Display for LoadError {
             LoadError::Io(e) => write!(f, "cannot read the IR file: {e}"),
             LoadError::UnsupportedVersion { found, min, max, writer } => {
                 write!(f, "unsupported IR version {found}: this engine reads IR {min} to {max}")?;
+                let reserved = (*min..=*max).contains(found) && ir::RESERVED_VERSIONS.contains(found);
+                if reserved {
+                    // a number another design holds: an engine with that design reads it (IR 17, 18)
+                    write!(f, " except {}, which belong to designs it doesn't have",
+                           ir::RESERVED_VERSIONS.map(|v| v.to_string()).join(" and "))?;
+                }
                 if let Some(w) = writer {
                     write!(f, "; the file was written by {w}")?;
                 }
-                if found > max {
+                if found > max || reserved {
                     f.write_str("; upgrade weir-signals")?;
                 }
                 Ok(())

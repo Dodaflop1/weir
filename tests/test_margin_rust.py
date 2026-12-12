@@ -200,9 +200,11 @@ class Snapshots(unittest.TestCase):
         df = df.assign(_t=df.index)
         rows = df[[n for n, _ in s.inputs]].to_dict("records")[g.SPLIT:]
         self.assertEqual(len(rows), len(want))
+        # the file holds phase 1's `bar_columns`; design 0036's came later, empty for a broker without them
+        cols = [c for c in s.bar_columns if c not in engine_py.ENTRY_ORDER_OUTPUT_NAMES]
         for engine in ["python", "rust"]:
             live = load_state(s, state, engine=engine)
-            got = np.array([[st.values[c] for c in s.bar_columns] for st in (live.update(**r) for r in rows)])
+            got = np.array([[st.values[c] for c in cols] for st in (live.update(**r) for r in rows)])
             with self.subTest(engine=engine):
                 self.assertTrue(same(got, want))
 
@@ -299,10 +301,11 @@ class FlagWord(unittest.TestCase):
         for word, needs in (("14", "bit 1, split adjustment (design 0020), needs IR 18"),
                             ("28", "bit 4, cash dividends (design 0020), needs IR 18"),
                             ("44", "bit 5, worst fill (design 0026), isn't in any IR"),
-                            ("76", "bit 6, delay (design 0026), isn't in any IR")):
+                            ("76", "bit 6, delay (design 0026), isn't in any IR"),
+                            ("140", "bit 7, entry orders (design 0036), needs IR 19")):
             with self.subTest(word=word):
                 self.assertIn(needs, self.refused(self.edited(17, word)))
-        self.assertIn("reserved bits (0x80)", self.refused(self.edited(17, "140")))
+        self.assertIn("reserved bits (0x100)", self.refused(self.edited(17, "268")))
 
     def test_counts_follow_the_word(self):
         # the word says margin and financing (11 more params): margin alone would need 6, so the line is wrong
