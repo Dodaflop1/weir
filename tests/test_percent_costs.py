@@ -107,14 +107,15 @@ def build(sp, *, name=None, costs=None):
         return Orders(entry=sig, when_in_position=sp["policy"], **kw)
 
     fn = rules
-    if sp["block"] == "capacity":
+    if sp["block"] in ("capacity", "both"):
         def rules_v(open: P, high: P, low: P, close: P, volume: Volume, sig: Ratio, lvl: Price, flag: Ratio) -> Orders:
             return rules(open, high, low, close, sig, lvl, flag)
         fn = rules_v
-    size = {"units": units(50), "percent": percent_of_equity(150), "risk": risk(200.0)}[sp["size"]]
+    size = {"units": units(50), "percent": percent_of_equity(sp.get("pct", 150)), "risk": risk(200.0)}[sp["size"]]
     return Strategy(fn, name or f"p{sp['seed']}", size=size, costs=costs or costs_of(sp), capital=sp["capital"],
-                    sleeves=sp["sleeves"], capacity=Capacity(0.3, impact=0.03) if sp["block"] == "capacity" else None,
-                    margin=Margin(0.3, 0.25, 0.5) if sp["block"] == "margin" else None)
+                    sleeves=sp["sleeves"],
+                    capacity=Capacity(0.3, impact=0.03) if sp["block"] in ("capacity", "both") else None,
+                    margin=Margin(0.3, sp.get("maintenance", 0.25), 0.5) if sp["block"] in ("margin", "both") else None)
 
 
 def columns(rng, T, high, low, sp):
@@ -137,7 +138,7 @@ def single_data(sp, T=300):
         x[nan] = np.nan
     df = pd.DataFrame({"open": o, "high": h, "low": lo, "close": c},
                       index=pd.date_range("2024-01-01", periods=T, freq="1h")).assign(**columns(rng, T, h, lo, sp))
-    return df if sp["block"] == "capacity" else df.drop(columns="volume")
+    return df if sp["block"] in ("capacity", "both") else df.drop(columns="volume")
 
 
 def panel_data(sp):
@@ -292,6 +293,15 @@ def costs_failures(sp, res) -> list:
     residue."""
     out = []
     c = res.costs(exact=True)
+    closed = c[~c["open"]]
+    if list(closed["entry_bar"]) != list(res.trades["entry_bar"]) or \
+            list(closed["exit_bar"]) != list(res.trades["exit_bar"]):
+        out.append("its trades aren't res.trades")
+    if (res.open_trade is None) == bool(c["open"].any()):
+        out.append("its open trade isn't res.open_trade")
+    floats = res.costs()
+    if not np.allclose(floats["total"].to_numpy(), np.array([float(v) for v in c["total"]]), rtol=1e-9, atol=1e-9):
+        out.append("the float table isn't the exact one")
     pv = 1.0
     for _, r in c.iterrows():
         parts = sum(r[p] for p in ("commission", "slippage", "spread", "impact", "rounding"))
@@ -561,23 +571,127 @@ class CostsBreakdown(unittest.TestCase):
             pd.testing.assert_frame_equal(quiet(s.live(engine="python").warmup, df).costs(exact=True), want)
 
     def test_impact_of_capacity_without_percents(self):
-        """On the corpus's capacity strategies with the percents taken out, the impact res.costs() finds for each
-        fill adds up to the bars' impact, bar by bar, to within float summation."""
-        checked = 0
-        for sp, _, df, _ in single_corpus() + panel_corpus():
+        """On the corpus's capacity strategies with the percents taken out (single instruments): every fill's
+        impact res.costs() finds is the Python broker's own, bit for bit, fill by fill, in the same order."""
+        checked, fills = 0, 0
+        for sp, _, df, _ in single_corpus():
             if sp["block"] != "capacity":
                 continue
-            s = build(sp, costs=Costs(**{**costs_of(sp)._values(), "slippage_pct": 0.0, "half_spread_pct": 0.0,
-                                         "half_spread": 0.0 if sp["tick"] else sp["half_spread"]}))
+            charged, found, rested = broker_and_costs_impacts(without_percents(sp), df)
+            with self.subTest(seed=sp["seed"]):
+                self.assertEqual(found, charged)
+                self.assertEqual(rested, 0)
+            checked, fills = checked + 1, fills + len(charged)
+        self.assertGreater(checked, 5)
+        self.assertGreater(fills, 500)
+
+    def test_impact_with_margin_and_liquidations(self):
+        """Capacity and margin without percents: liquidations (after an entry on the same bar, after a partial
+        rest), placed by rebuilding the level from the bar's earlier fills, fill by fill the broker's own."""
+        liquidations = 0
+        for seed in range(900, 930):
+            sp = dict(draw(seed), block="both", size="percent", stop=None, pct=320, maintenance=0.29)
+            df = single_data(sp)
+            charged, found, rested = broker_and_costs_impacts(without_percents(sp), df)
+            with self.subTest(seed=seed):
+                self.assertEqual(found, charged)
+                self.assertEqual(rested, 0)
+            res = quiet(without_percents(sp).backtest, df, engine="python")
+            liquidations += int((res.bars["exit_reason"] == engine_py.LIQUIDATION).sum())
+        self.assertGreater(liquidations, 20)
+
+    def test_impact_totals_on_panels(self):
+        """Panels: each instrument's impact in res.costs() sums to its bars' impact."""
+        checked = 0
+        for sp, _, df, _ in panel_corpus():
+            if sp["block"] != "capacity":
+                continue
+            s = without_percents(sp)
             res = quiet(s.backtest, df, engine="python")
             c = res.costs(exact=True)
             for name in getattr(res, "instruments", [None]):
                 part = c if name is None else c[c["instrument"] == name]
                 bars = res.bars if name is None else res[name].bars
                 got = float(sum(part["impact"]))
-                self.assertAlmostEqual(got, float(np.nansum(bars["impact"])), delta=1e-6 * max(1.0, abs(got)))
+                self.assertAlmostEqual(got, float(np.nansum(bars["impact"])), delta=1e-9 * max(1.0, abs(got)))
             checked += 1
-        self.assertGreater(checked, 8)
+        self.assertGreater(checked, 0)
+
+    def test_a_market_on_close_on_a_doji(self):
+        """A market-on-close reads the bar's own volume, even on a bar that closes at its open (o = c = 104, a
+        volume of 50 against an open reference of 400): its impact is the broker's, with nothing left over."""
+        rows = [[100, 101, 99, 100, 1], [100, 101, 99, 100, 0], [104, 105, 103, 104, 0], [104, 104, 104, 104, 0]]
+        cap = Capacity(None, impact=0.1)
+        for tick in (None, 0.25):
+            mc = np.array([0.0, 1.0, 0.0, 0.0])
+            s, b, res = hand(rows, tick=tick, costs=Costs(commission_pct=0.1), size=units(10), capacity=cap,
+                             volume=np.array([400.0, 400.0, 50.0, 50.0]), moc=mc)
+            self.assertEqual(b["exit_reason"].iat[2], engine_py.CLOSE)
+            want = impact_money(10, 104.0, 0.1, 10, 50.0, tick)  # the bar's own volume, not the open reference
+            self.assertAlmostEqual(float(res.costs()["impact"].iloc[0]) - impact_money(10, 100.0, 0.1, 10, 400.0, tick),
+                                   want, delta=1e-9)
+
+    def test_drift_is_refused(self):
+        """A bar whose fills' impacts don't sum to the broker's, or a result without the kept prices, raises."""
+        from weir.orders import Result
+        sp = dict(draw(2), block="capacity")
+        s = without_percents(sp)
+        res = quiet(s.backtest, single_data(sp), engine="python")
+        bars = res.bars.copy()
+        t = int(np.flatnonzero(bars["impact"].to_numpy() > 0.0)[0])
+        bars.iloc[t, bars.columns.get_loc("impact")] *= 1.5
+        with self.assertRaisesRegex(ValueError, "bug in Weir"):
+            Result(bars, s, prices=res._prices).costs()
+        with self.assertRaisesRegex(ValueError, "open and close"):
+            Result(res.bars, s).costs()
+
+    def test_panels_from_their_rows(self):
+        """A panel keeps copies of its open and close: changing the frame afterwards changes nothing, and a live
+        panel's warmup gives the same table."""
+        for sp, _, df, _ in panel_corpus():
+            if sp["block"] != "capacity":
+                continue
+            s = without_percents(sp)
+            data = df.copy()
+            res = quiet(s.backtest, data, engine="python")
+            want = res.costs(exact=True)
+            data[["open", "high", "low", "close"]] *= 2.0
+            pd.testing.assert_frame_equal(res.costs(exact=True), want)
+            live = s.live(universe=list(res.instruments), engine="python")
+            pd.testing.assert_frame_equal(quiet(live.warmup, df).costs(exact=True), want)
+            return
+        self.fail("no capacity panel in the corpus")
+
+
+def without_percents(sp):
+    """``sp``'s strategy with its percents (and an off-grid half spread on a grid) taken out."""
+    return build(sp, costs=Costs(**{**costs_of(sp)._values(), "slippage_pct": 0.0, "half_spread_pct": 0.0,
+                                    "half_spread": 0.0 if sp["tick"] else sp["half_spread"]}))
+
+
+def broker_and_costs_impacts(s, df):
+    """(the Python broker's own impact money of each fill, in time order; the same as ``res.costs()`` finds it,
+    in its fills' order; how many fills it had to give the rest of a bar's impact)."""
+    from weir import orders
+    charged, found, seen = [], [], set()
+    money, bar = engine_py.Broker._impact_money, orders._Impacts.bar
+
+    def record(self, q, imp):
+        m = money(self, q, imp)
+        charged.append(m)
+        return m
+
+    def watch(self, t, fills):
+        seen.add(self)
+        out = bar(self, t, fills)
+        found.extend(out)
+        return out
+
+    with mock.patch.object(engine_py.Broker, "_impact_money", record):
+        res = quiet(s.backtest, df, engine="python")
+    with mock.patch.object(orders._Impacts, "bar", watch):
+        res.costs()
+    return charged, found, sum(x.rested for x in seen)
 
 
 class NegativePrices(unittest.TestCase):

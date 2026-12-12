@@ -939,11 +939,11 @@ class LivePanelStrategy(LivePanel):
         carry the ``_delist`` column where instruments delist (a live panel's
         ``log`` does)."""
         from . import panel
-        from .orders import PanelResult
+        from .orders import PanelResult, long_prices
         res, long = self._feed(data, events)
         pd = _pandas()
         bars = pd.DataFrame(self.signal._pad(res).T, columns=self.signal.bar_columns, index=long.index, copy=False)
-        return PanelResult(bars, self.signal, long, panel.grid(long))
+        return PanelResult(bars, self.signal, long, panel.grid(long), prices=long_prices(self.signal, long))
 
     def __repr__(self) -> str:
         return (f"<weir live panel strategy {self.signal.name}: {len(self._universe)} instruments in the universe, "
