@@ -124,7 +124,7 @@ const char *weir_last_error(void);
 /* ---------------------------------------------------------------- programs */
 
 /* Load a program from IR text: the contents of a file saved by Python's
- * signal.save() (IR 7 to 19), or signal.ir.to_text() (IR 1 to 6). A
+ * signal.save() (IR 7 to 21), or signal.ir.to_text() (IR 1 to 6). A
  * strategy's broker has 15 outputs per bar, or 18 when it can exit twice in
  * one bar (IR 10, design 0016: a reversal at the open, then a market-on-close
  * at the close; the second exit is outputs 15 to 17, exit2_price,
@@ -138,9 +138,12 @@ const char *weir_last_error(void);
  * exit slots); exit reason 7 is `liquidation`, and the margin, borrow and
  * funding series and the clock are inputs like any other. With stop or
  * stop-limit entries, expire= or cancel= (IR 19, design 0036) it appends
- * entry_stop, entry_bars_left and stop_limit_refused after every other block;
- * the stop level and cancel are inputs like any other. Count a program's
- * outputs with
+ * entry_stop, entry_bars_left and stop_limit_refused after the blocks above;
+ * the stop level and cancel are inputs like any other. With slippage_pct= or
+ * half_spread_pct= (IR 21, design 0039) it appends entry_adverse and
+ * exit_adverse, and exit2_adverse when it has two exit slots, after every
+ * other block: each fill's adverse move per unit as charged, NaN when the
+ * slot is empty. Count a program's outputs with
  * weir_program_outputs; nothing else differs. `ir` is a
  * NUL-terminated UTF-8 string. Returns a new program, which the caller frees
  * with weir_program_free, or NULL: then weir_last_error() says why (a parse

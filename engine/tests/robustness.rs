@@ -164,8 +164,8 @@ fn generated_programs_load_and_run() {
     // the generator the allocation test and the benchmark share must produce
     // valid programs of every kind, and running them must not panic
     let mut rng = Rng::new(4);
-    let (mut capacity, mut margin, mut entry_orders) = (0, 0, 0);
-    for i in 0..520 {
+    let (mut capacity, mut margin, mut entry_orders, mut percent) = (0, 0, 0, 0);
+    for i in 0..580 {
         let kind = KINDS[i % KINDS.len()];
         let text = random_program(&mut rng, kind);
         // design 0021: the shared generator draws capacity brokers (IR 15), which the no-allocation, snapshot
@@ -175,6 +175,8 @@ fn generated_programs_load_and_run() {
         margin += usize::from(text.starts_with("weir-ir 16\n"));
         // design 0036: and entry-orders brokers (IR 19), with the other blocks now and then
         entry_orders += usize::from(text.starts_with("weir-ir 19\n"));
+        // design 0039: and percent-costs brokers (IR 21), with the other blocks now and then
+        percent += usize::from(text.starts_with("weir-ir 21\n"));
         let program = Program::from_ir(&text).unwrap_or_else(|e| panic!("{kind:?} program {i}: {e}\n{text}"));
         let rows = random_rows(&mut rng, &program, 50, 0.0);
         let n = program.inputs().len();
@@ -188,6 +190,7 @@ fn generated_programs_load_and_run() {
     assert!(capacity >= 60, "only {capacity} capacity programs");
     assert!(margin >= 60, "only {margin} margin and financing programs");
     assert!(entry_orders >= 60, "only {entry_orders} entry-orders programs");
+    assert!(percent >= 60, "only {percent} percent-costs programs");
 }
 
 /// Counts that would size an allocation are bounded before anything is allocated: an `inputs` count far

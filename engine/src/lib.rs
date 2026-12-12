@@ -351,14 +351,14 @@ impl Program {
     }
 
     /// The lowest and highest IR versions this engine reads: `(min, max)`. Not every version between them:
-    /// IR 17 and 18 are reserved for designs this engine doesn't have yet, and refused
+    /// IR 17, 18 and 20 are reserved for designs this engine doesn't have yet, and refused
     /// ([`Program::reads_ir_version`] says which are read).
     pub fn supported_ir_versions() -> (u32, u32) {
         (ir::MIN_VERSION, ir::MAX_VERSION)
     }
 
     /// Whether this engine reads files of IR `version`: one from [`Program::supported_ir_versions`]'s range that
-    /// isn't reserved for a design this engine doesn't have yet (IR 17 and 18).
+    /// isn't reserved for a design this engine doesn't have yet (IR 17, 18 and 20).
     pub fn reads_ir_version(version: u32) -> bool {
         (ir::MIN_VERSION..=ir::MAX_VERSION).contains(&version) && !ir::RESERVED_VERSIONS.contains(&version)
     }
@@ -1394,9 +1394,10 @@ impl fmt::Display for LoadError {
                 write!(f, "unsupported IR version {found}: this engine reads IR {min} to {max}")?;
                 let reserved = (*min..=*max).contains(found) && ir::RESERVED_VERSIONS.contains(found);
                 if reserved {
-                    // a number another design holds (IR 17, 18): no released engine reads it yet
-                    write!(f, " except {}, which are reserved for designs this engine doesn't have yet",
-                           ir::RESERVED_VERSIONS.map(|v| v.to_string()).join(" and "))?;
+                    // a number another design holds (IR 17, 18, 20): no released engine reads it yet
+                    let (last, rest) = ir::RESERVED_VERSIONS.split_last().unwrap_or((&0, &[]));
+                    let rest = rest.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ");
+                    write!(f, " except {rest} and {last}, which are reserved for designs this engine doesn't have yet")?;
                 }
                 if let Some(w) = writer {
                     write!(f, "; the file was written by {w}")?;

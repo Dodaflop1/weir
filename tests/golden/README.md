@@ -180,6 +180,28 @@ split by snapshots every seven rows). IR 17 and 18 are reserved for other
 designs: `v17_reserved` pins their refusal, and `v17_future` became
 `v20_future`.
 
+`v21_percent_costs` and `v21_percent_costs_panel` are design 0039's percent
+costs (phase 1): IR 21, whose `broker` line carries the flag word with bit 8
+set (four params: the slippage and half-spread fractions, then the off-grid
+constant slippage and half spread a tick grid rounds with them; no arg), with
+one output per slot (`entry_adverse`, `exit_adverse`, `exit2_adverse` with two
+exit slots) after the broker's others. One program and data each
+(`tests/percent_costs_golden_program.py`, which `tests/test_percent_costs.py`
+checks still describes these files and holds the cases below).
+`v21_percent_costs` is one instrument on a quarter grid: stop-and-reverse with
+a market-on-close argument (all three adverse columns), percent slippage and
+half spread on top of a whole tick of slippage and an off-grid half spread,
+capacity with impact (which joins the one round-up per fill), brackets from
+the fill, gaps through them and bars without prices.
+`v21_percent_costs_panel` is a `.panel-golden`: sleeves on five instruments
+off a grid, a resting limit entry, slippage plus a percent, and margin with
+liquidations (a percent of the liquidation level), with a lane listing late,
+lanes delisting and gaps. The planted bugs of design 0039 in
+`engine/src/broker.rs` must be caught by them (`v21_percent_costs` is also
+split by snapshots every seven rows) or by that file's hand cases. IR 20 is
+reserved for another design, refused like 17 and 18, and `v20_future` became
+`v22_future`.
+
 `snapshots/rolling_phase1.weir-state` was written by the Python engine of
 design 0019's phase 1 (main before LUC-103, when only Python ran these ops)
 after 230 rows of `v14_rolling`'s data; `rolling_phase1.ticks` holds the rows

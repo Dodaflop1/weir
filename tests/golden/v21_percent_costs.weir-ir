@@ -1,0 +1,113 @@
+# design 0039's percent costs (IR 21): stop-and-reverse on a quarter grid with a market-on-close, percent slippage and half spread rounded once per fill with an off-grid half spread and impact
+weir-ir 21
+writer weir-signals 0.7.0
+signal v21_percent_costs
+input 0 open Price tick=1/4
+input 1 high Price tick=1/4
+input 2 low Price tick=1/4
+input 3 close Price tick=1/4
+input 4 volume Volume
+input 5 sig Ratio
+output 0 position Volume
+output 1 avg_price Price
+output 2 cash Notional
+output 3 equity Notional
+output 4 entry_price Price
+output 5 exit_price Price
+output 6 exit_reason Ratio
+output 7 trade_pnl Notional
+output 8 next_entry Ratio
+output 9 next_exit Bool
+output 10 stop Price
+output 11 target Price
+output 12 entry_qty Volume
+output 13 entry_limit Price
+output 14 on_close Bool
+output 15 exit2_price Price
+output 16 exit2_reason Ratio
+output 17 exit2_pnl Notional
+output 18 entry_req Volume
+output 19 exit_qty Volume
+output 20 exit2_qty Volume
+output 21 impact Notional
+output 22 entry_adverse Price
+output 23 exit_adverse Price
+output 24 exit2_adverse Price
+output 25 volume Volume
+output 26 open_volume Volume
+inputs 6
+nodes 63
+input 0 1 0.0
+input 0 1 1.0
+input 0 1 2.0
+input 0 1 3.0
+input 0 1 5.0
+const 0 1 0.0
+const 0 1 -0.015
+const 0 1 0.02
+const 0 1 nan
+lag 1 4 1 2.0
+lt 2 9 5 0
+const 0 1 nan
+isnan 1 0 0
+isnan 1 1 0
+or 2 12 13 0
+isnan 1 2 0
+or 2 14 15 0
+isnan 1 3 0
+or 2 16 17 0
+not 1 18 0
+input 0 1 4.0
+isnan 1 20 0
+where 3 21 5 20 0
+scan 3 19 22 21 2 1.0 0.0
+{
+  input 0 1 0.0
+  input 0 1 1.0
+  input 0 1 2.0
+  input 0 1 3.0
+  input 0 1 4.0
+  where 3 2 4 0 0
+  where 3 2 3 1 0
+  yield 2 5 6
+}
+slot 1 23 1 1.0
+const 0 1 nan
+where 3 23 25 24 0
+lag 1 26 1 1.0
+broker 14 0 1 2 3 4 5 6 7 8 10 11 27 20 5 25 1.0 0.0 20.0 1.0 10000.0 1.0 0.0003 0.0 0.0 2.0 2.0 0.0 0.0 0.0 1.0 1 4 257 0.25 0.02 0.0 0.0004 0.00015 0.0 0.1
+slot 1 28 1 1.0
+slot 1 28 1 2.0
+slot 1 28 1 3.0
+slot 1 28 1 4.0
+slot 1 28 1 5.0
+slot 1 28 1 6.0
+slot 1 28 1 7.0
+slot 1 28 1 8.0
+slot 1 28 1 9.0
+slot 1 28 1 10.0
+slot 1 28 1 11.0
+slot 1 28 1 12.0
+slot 1 28 1 13.0
+slot 1 28 1 14.0
+slot 1 28 1 15.0
+slot 1 28 1 16.0
+slot 1 28 1 17.0
+slot 1 28 1 18.0
+slot 1 28 1 19.0
+slot 1 28 1 20.0
+slot 1 28 1 21.0
+slot 1 28 1 22.0
+slot 1 28 1 23.0
+slot 1 28 1 24.0
+t2p 1 29 2 1 4
+t2p 1 32 2 1 4
+t2p 1 33 2 1 4
+t2p 1 38 2 1 4
+t2p 1 39 2 1 4
+t2p 1 41 2 1 4
+t2p 1 43 2 1 4
+t2p 1 50 2 1 4
+t2p 1 51 2 1 4
+t2p 1 52 2 1 4
+outputs 27 28 53 30 31 54 55 34 35 36 37 56 57 40 58 42 59 44 45 46 47 48 49 60 61 62 20 26
