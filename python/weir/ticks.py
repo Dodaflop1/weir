@@ -75,6 +75,12 @@ def ticks_to_price(count, p: int, q: int) -> float:
         return math.copysign(math.inf, count)
 
 
+def prices(counts, tick: Fraction) -> np.ndarray:
+    """Tick counts back to prices: each the correctly rounded float of its grid point, which ``tick_counts``
+    maps back to the same count (a live log records prices, design 0023)."""
+    return np.array([ticks_to_price(float(c), tick.numerator, tick.denominator) for c in counts], dtype=np.float64)
+
+
 def _nearest(scaled):
     floor = np.floor(scaled)
     with np.errstate(invalid="ignore"):

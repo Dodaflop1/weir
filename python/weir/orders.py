@@ -949,14 +949,18 @@ class Strategy(Signal):
         self._fill_warnings(bars, layout)
         return out
 
-    def live(self, *, universe=None, engine: str | None = None):
+    def live(self, *, universe=None, engine: str | None = None, clock=None):
         """Per-bar intents and expected fills, one bar per ``update``.
 
         With ``universe=[...]`` (a strategy with ``sleeves=``), a live panel:
         ``update(t, {instrument: bar})`` takes one cross-section of finished
         bars and returns a ``PanelStep`` (a ``Step`` per instrument, and the
-        account). See :class:`weir.live.LivePanelStrategy`."""
-        self._refuse_live()
+        account). See :class:`weir.live.LivePanelStrategy`.
+
+        ``clock`` (design 0023, D3): for a signal with an event input, a
+        function returning the time now (seconds since the epoch, as
+        ``time.time``, the default, or a datetime); an ``update(t)`` it says
+        came before the row's end warns W0919, once."""
         if self.capacity is not None and self.capacity.open_from == "fill_bar":
             raise ValueError(f"`{self.name}` has Capacity(open_from=\"fill_bar\"), which caps fills at the open by "
                              "volume that trades after the open: a backtest-only lookahead no live process can trade "
@@ -968,8 +972,8 @@ class Strategy(Signal):
                                  f"`@strategy(..., sleeves=n)`; each instrument trades capital / n with its own "
                                  "broker (design 0004, D7)")
             from .live import LivePanelStrategy
-            return LivePanelStrategy(self, program.panel_stream(), universe)
-        return LiveStrategy(self, program.stream())
+            return LivePanelStrategy(self, program.panel_stream(), universe, clock)
+        return LiveStrategy(self, program.stream(), clock)
 
     def __repr__(self) -> str:
         ins = ", ".join(f"{n}: {t.name}" for n, t in self.inputs)
