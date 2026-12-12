@@ -77,6 +77,14 @@
 //! `margin_clamped`, `forgiven`) and 4 for financing (`funding`, `borrow`,
 //! `carry`, `borrow_refused`).
 //!
+//! **Stop entries, expiry and cancel** (IR 19, design 0036): a strategy with
+//! `entry_type=stop(price)` or `stop_limit(stop, limit)` enters when the price
+//! reaches a level (at the open on a gap through it), and `expire=` and
+//! `cancel=` end a resting entry. Bit 7 of the flag word; the broker reads the
+//! stop level and `cancel` as inputs, and appends 3 outputs (`entry_stop`,
+//! `entry_bars_left`, `stop_limit_refused`). IR 17 and 18 belong to designs
+//! this engine doesn't have yet, and are refused.
+//!
 //! **Restarts** (design 0006, D7): [`Stream::snapshot`] saves a stream's
 //! exact state as bytes and [`Stream::restore`] brings it back, continuing
 //! bit for bit as if it had never stopped, so a live process needn't replay
