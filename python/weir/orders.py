@@ -40,7 +40,7 @@ from .units import Bool, Category, Notional, Price, Ratio, Time, Volume, decimal
 BROKER_OUTPUTS = engine_py.BROKER_OUTPUTS
 BROKER_TYPES = (Volume, Price, Notional, Notional, Price, Price, Ratio, Notional, Ratio, Bool, Price, Price,
                 Volume, Price, Bool, Price, Ratio, Notional, Volume, Volume, Volume, Notional,
-                Price, Notional, Ratio, Ratio, Notional, Notional, Notional, Notional, Ratio)
+                Price, Notional, Ratio, Ratio, Notional, Notional, Notional, Notional, Ratio, Price, Ratio, Ratio)
 BROKER_TYPE = dict(zip(engine_py.BROKER_OUTPUTS, BROKER_TYPES))
 # 15 outputs, 18 for a broker with a second exit slot (design 0016, D3), 22 with capacity (design 0021, D13)
 MULTI_OUT["broker"] = engine_py.broker_outputs
@@ -54,12 +54,15 @@ CAPACITY_EMPTY = {"entry_req": math.nan, "exit_qty": math.nan, "exit2_qty": math
 MARGIN_EMPTY = {"liq_price": math.nan, "maintenance": math.nan, "margin_capped": 0.0, "margin_clamped": 0.0,
                 "forgiven": 0.0}
 FINANCING_EMPTY = {"funding": 0.0, "borrow": 0.0, "carry": 0.0, "borrow_refused": 0.0}
-COLUMN_EMPTY = {**EXIT2_EMPTY, **CAPACITY_EMPTY, **MARGIN_EMPTY, **FINANCING_EMPTY}
+# design 0036's columns on every bar of a broker without stop entries, expiry or cancel
+ENTRY_ORDERS_EMPTY = {"entry_stop": math.nan, "entry_bars_left": math.nan, "stop_limit_refused": 0.0}
+COLUMN_EMPTY = {**EXIT2_EMPTY, **CAPACITY_EMPTY, **MARGIN_EMPTY, **FINANCING_EMPTY, **ENTRY_ORDERS_EMPTY}
 # a strategy with sleeves (design 0004, phase 5) adds the account's totals: output -> broker output summed
 ACCOUNT_OUTPUTS = {"account_equity": "equity", "account_cash": "cash"}
 # cash, qty, avg, entry commission, pending side/limit/exit/stop/target, stop, target, pinned
 _STATE["broker"] = lambda params: (12 + engine_py.broker_capacity(params)  # 0021: and `exiting`
-                                   + 4 * engine_py.broker_margin(params) + 6 * engine_py.broker_financing(params))
+                                   + 4 * engine_py.broker_margin(params) + 6 * engine_py.broker_financing(params)
+                                   + 2 * engine_py.broker_entry_orders(params))  # 0036: the stop level, the age
 EXIT_REASONS = {1.0: "stop", 2.0: "target", 3.0: "exit", 4.0: "reverse", 5.0: "close", 6.0: "rest",
                 7.0: "liquidation"}
 OHLC = ("open", "high", "low", "close")
@@ -89,6 +92,43 @@ def limit(price) -> Limit:
     return Limit(price)
 
 
+@dataclass(frozen=True)
+class Stop:
+    """A resting stop entry at ``price`` (see ``stop``)."""
+    price: object
+
+
+@dataclass(frozen=True)
+class StopLimit:
+    """A resting stop-limit entry (see ``stop_limit``)."""
+    stop: object
+    limit: object
+
+
+def stop(price) -> Stop:
+    """``Orders(entry_type=stop(price))``: a buy stop (a sell stop for a short
+    entry) at ``price``, a price series read at the signal bar (design 0036,
+    D1). It rests from the next bar until it fills, expires (``expire=``), is
+    cancelled (``cancel=``) or a new entry request replaces it. A buy stop
+    fills at the open if the bar opens at or above the level, else at the
+    level if the high reaches it (a sell stop: the mirror image), plus
+    slippage and spread. A NaN or infinite level places nothing. Like a limit,
+    it is placed even while in a position and fills only while flat. Needs
+    ``when_in_position="ignore"``."""
+    return Stop(price)
+
+
+def stop_limit(stop, limit) -> StopLimit:
+    """``Orders(entry_type=stop_limit(stop, limit))``: a stop entry at ``stop``
+    that won't pay more than ``limit`` (a buy: ``limit >= stop``; a sell:
+    ``limit <= stop``; design 0036, D2). A buy fills at the open if the bar
+    opens between the two, at ``stop`` if it opens below it and the high
+    reaches it; if the bar opens above ``limit``, the order triggers and rests
+    as a limit at ``limit`` until it fills, expires or is replaced. A limit on
+    the wrong side of the stop places nothing (W0955)."""
+    return StopLimit(stop, limit)
+
+
 def from_entry(r) -> FromEntry:
     """A stop or target relative to the entry fill, signed by side: for a long,
     ``from_entry(-0.02)`` is 2% below the fill, ``from_entry(0.03)`` 3% above;
@@ -103,9 +143,21 @@ class Orders:
         +1 (be long), -1 (be short), 0 or NaN (nothing). Fills at the next open,
         or rests at a limit price with ``entry_type=limit(price)``.
     entry_type
-        ``"market"`` (default), or ``limit(price)``: a resting limit entry. A
-        request whose limit price is NaN places nothing. Unlike a market entry,
-        a limit is placed even while in a position; it fills only once flat.
+        ``"market"`` (default), ``limit(price)``: a resting limit entry,
+        ``stop(price)``: a resting stop entry (a buy stop for a long, a sell
+        stop for a short), or ``stop_limit(stop, limit)`` (design 0036). A
+        request whose level is NaN places nothing. Unlike a market entry, a
+        resting entry is placed even while in a position; it fills only once
+        flat, and a new request replaces it.
+    expire
+        With a resting entry (design 0036, D3): a whole number of bars from 1
+        to 2^16. The entry can fill on the first ``expire`` bars with prices
+        after the bar that placed it, and is cancelled at the close of the
+        last one if unfilled (``expire=1``: good for the next bar only).
+        Default: it rests until filled or replaced.
+    cancel
+        With a resting entry: a ``Bool`` series; true cancels the entry
+        resting at this close, before this close's request is placed.
     exit
         Bool: close the position at the next open.
     stop, target
@@ -165,19 +217,21 @@ class Orders:
 
     def __init__(self, entry, *, exit=None, stop=None, target=None, when_in_position="ignore", frozen=False,
                  entry_type="market", exit_on_close=None, breakeven=None, open_volume=None, initial_margin=None,
-                 maintenance_margin=None, borrow=None, funding=None):
+                 maintenance_margin=None, borrow=None, funding=None, expire=None, cancel=None):
         self.entry, self.exit, self.stop, self.target = entry, exit, stop, target
         self.when_in_position, self.frozen = when_in_position, frozen
         self.entry_type, self.exit_on_close, self.breakeven = entry_type, exit_on_close, breakeven
         self.open_volume = open_volume
         self.initial_margin, self.maintenance_margin = initial_margin, maintenance_margin
         self.borrow, self.funding = borrow, funding
+        self.expire, self.cancel = expire, cancel
 
     def replace(self, **kw) -> "Orders":
         f = dict(exit=self.exit, stop=self.stop, target=self.target, when_in_position=self.when_in_position,
                  frozen=self.frozen, entry_type=self.entry_type, exit_on_close=self.exit_on_close,
                  breakeven=self.breakeven, open_volume=self.open_volume, initial_margin=self.initial_margin,
-                 maintenance_margin=self.maintenance_margin, borrow=self.borrow, funding=self.funding)
+                 maintenance_margin=self.maintenance_margin, borrow=self.borrow, funding=self.funding,
+                 expire=self.expire, cancel=self.cancel)
         f.update(kw)
         return Orders(kw.get("entry", self.entry), **{k: v for k, v in f.items() if k != "entry"})
 
@@ -681,14 +735,24 @@ class Strategy(Signal):
         stop_mode, stop = self._level(o.stop, "stop", price)
         target_mode, target = self._level(o.target, "target", price)
         be_mode, be = self._level(o.breakeven, "breakeven", price)
-        if isinstance(o.entry_type, Limit):
-            mode, lim = self._level(o.entry_type.price, "limit()", price, relative=False)
+        none = Expr("const", (), (math.nan,), Price, None)
+        entry_type, lim, stop_type, trigger = 0.0, none, 0.0, none
+        et = o.entry_type
+        if isinstance(et, (Limit, StopLimit)):
+            mode, lim = self._level(et.limit if isinstance(et, StopLimit) else et.price,
+                                    "stop_limit()" if isinstance(et, StopLimit) else "limit()", price, relative=False)
             entry_type = 2.0 if mode == 3.0 else 1.0
-        elif o.entry_type == "market":
-            entry_type, lim = 0.0, Expr("const", (), (math.nan,), Price, None)
-        else:
-            report(_diag(f"unknown entry_type={o.entry_type!r}", None, "entry type",
-                         ['use "market" (the default) or `limit(price)`']))
+        if isinstance(et, (Stop, StopLimit)):
+            mode, trigger = self._level(et.stop if isinstance(et, StopLimit) else et.price,
+                                        "stop_limit()" if isinstance(et, StopLimit) else "stop()", price,
+                                        relative=False)
+            stop_type = 2.0 if mode == 3.0 else 1.0
+        elif not isinstance(et, Limit) and not (isinstance(et, str) and et == "market"):
+            report(_diag(f"unknown entry_type={et!r}", None, "entry type",
+                         ['use "market" (the default), `limit(price)`, `stop(price)` or `stop_limit(stop, limit)`']))
+            return None
+        entry_orders = self._entry_order_args(o, et, stop_type != 0.0 or entry_type != 0.0)
+        if entry_orders is None:
             return None
         moc = self._series(o.exit_on_close, "exit_on_close", Bool, 0.0)
         moc_given = o.exit_on_close is not None
@@ -714,7 +778,13 @@ class Strategy(Signal):
                      "this bar's open, or earlier bars (`lag(x, 1)`)",
                      "to act on the close itself, use `exit=` (it fills at the next open)"]))
                 return None
-        if any(x is None for x in (entry, exit_, stop, target, be, lim, moc)):
+        if any(x is None for x in (entry, exit_, stop, target, be, lim, trigger, moc)):
+            return None
+        if policy != 0.0 and stop_type != 0.0:
+            report(_diag("a reversing stop entry is not supported", None, "policy",
+                         ["use when_in_position=\"ignore\", or a market entry",
+                          "a reversing stop would close the position and open the other side intrabar, which puts "
+                          "the old position's bracket and the new entry on one intrabar path (design 0036, D1)"]))
             return None
         if policy != 0.0 and entry_type != 0.0:
             report(_diag("a reversing limit entry is not supported", None, "policy",
@@ -756,27 +826,34 @@ class Strategy(Signal):
                   1.0 if moc_given else 0.0)
         if price.tick is not None:
             params += (price.tick.numerator, price.tick.denominator)
+        expire, cancel = entry_orders
+        entry_block = (stop_type, expire)
         flags = ((engine_py.FLAG_CAPACITY if self.capacity is not None else 0)
                  | (engine_py.FLAG_MARGIN if self.margin is not None else 0)
-                 | (engine_py.FLAG_FINANCING if self._financing_params is not None else 0))
+                 | (engine_py.FLAG_FINANCING if self._financing_params is not None else 0)
+                 | (engine_py.FLAG_ENTRY_ORDERS if stop_type != 0.0 or expire != 0.0 or cancel is not None else 0))
         if flags:
             # design 0021 (D13) and 0022 (§5.1): the tick pair always (0 0 off a grid), the flag word, then each
             # set bit's params in bit order: capacity (max participation, k, the open reference), margin
             # (initial, maintenance, the short side's, the liquidation fee, the deficit rule), financing (borrow,
-            # carry, funding, the settlement grid, the bar)
+            # carry, funding, the settlement grid, the bar), entry orders (design 0036: the stop type, expire)
             if price.tick is None:
                 params += (0, 0)
             params += (flags,)
             for bit, block in ((engine_py.FLAG_CAPACITY, self._capacity_params),
                                (engine_py.FLAG_MARGIN, self._margin_params),
-                               (engine_py.FLAG_FINANCING, self._financing_params)):
+                               (engine_py.FLAG_FINANCING, self._financing_params),
+                               (engine_py.FLAG_ENTRY_ORDERS, entry_block)):
                 if flags & bit:
                     params += tuple(block)
+        order_args = ()
+        if flags & engine_py.FLAG_ENTRY_ORDERS:
+            order_args = (trigger, cancel if cancel is not None else Expr("const", (), (0.0,), Bool, None))
         # "reverse" with a market-on-close argument: a second exit slot (design 0016, D3); each flag adds outputs
         names = engine_py.broker_output_names(params)
         types = tuple(price if BROKER_TYPE[n] == Price else BROKER_TYPE[n] for n in names)
-        node = Expr("broker", (*ohlc, entry, exit_, stop, target, lim, moc, be, *cap_args, *margin_args, *fin_args),
-                    params, types[0], None)
+        node = Expr("broker", (*ohlc, entry, exit_, stop, target, lim, moc, be, *cap_args, *margin_args, *fin_args,
+                               *order_args), params, types[0], None)
         node.out_types = types
         outs = [node] + [Expr("slot", (node,), (float(j),), ty, None) for j, ty in enumerate(types) if j]
         out = dict(zip(names, outs))
@@ -790,6 +867,42 @@ class Strategy(Signal):
             for name, src in ACCOUNT_OUTPUTS.items():
                 out[name] = Expr("cs_account", (out[src], *nan), (float(self.sleeves), self.sleeve), Notional, None)
         return out
+
+    def _entry_order_args(self, o: Orders, et, resting: bool) -> tuple | None:
+        """Design 0036's ``(expire, cancel)``: ``expire`` as a param (0 for none), ``cancel`` a Bool series or
+        None; None after a report (W0232)."""
+        if (o.expire is not None or o.cancel is not None) and not resting:
+            what = "expire=" if o.expire is not None else "cancel="
+            report(Diagnostic("W0232", f"`{what}` needs a resting entry", None, what,
+                              ["a market entry fills at the next open and never rests: give a resting entry type, "
+                               "`limit(price)`, `stop(price)` or `stop_limit(stop, limit)` (design 0036, D3)"]))
+            return None
+        expire = 0.0
+        if o.expire is not None:
+            n = o.expire
+            ok = (isinstance(n, (int, np.integer)) and not isinstance(n, bool)
+                  or isinstance(n, (float, np.floating)) and float(n).is_integer())
+            if not ok or not 1 <= n <= engine_py.MAX_EXPIRE:
+                report(Diagnostic("W0232", f"expire={n!r} is out of range", None, "expire",
+                                  ["`expire` is a whole number of bars from 1 to 2^16 (65536), a constant: "
+                                   "`expire=1` is good for the next bar only (design 0036, D3)"]))
+                return None
+            expire = float(n)
+        if isinstance(et, StopLimit) and all(isinstance(x, (int, float)) and not isinstance(x, bool)
+                                             for x in (et.stop, et.limit, o.entry)):
+            side = 1.0 if o.entry > 0 else -1.0 if o.entry < 0 else 0.0
+            if (side > 0.0 and et.limit < et.stop) or (side < 0.0 and et.limit > et.stop):
+                report(Diagnostic("W0232", f"stop_limit({et.stop!r}, {et.limit!r}) has its limit on the wrong side "
+                                           "of its stop", None, "stop_limit",
+                                  ["a buy stop-limit's limit is at or above its stop (it caps the price paid), a "
+                                   "sell's at or below it (design 0036, D2)"]))
+                return None
+        cancel = None
+        if o.cancel is not None:
+            cancel = self._series(o.cancel, "cancel", Bool, 0.0)
+            if cancel is None:
+                return None
+        return expire, cancel
 
     def _margin_args(self, o: Orders) -> tuple:
         """Design 0022's broker args: (margin args, financing args after `t`), or (None, None) after a report.
@@ -888,7 +1001,7 @@ class Strategy(Signal):
         self._data_warnings(layout)
         bars = self._shape(out, layout.index, native=False)
         res = Result(bars, self)
-        self._capacity_warnings(res)
+        self._broker_warnings(res)
         self._fill_warnings(bars, layout)
         return res
 
@@ -904,7 +1017,10 @@ class Strategy(Signal):
         backtest has already warned about the same data."""
         return not self._entries_from_data
 
-    def _capacity_warnings(self, res, stacklevel=4) -> None:
+    def _broker_warnings(self, res, stacklevel=4) -> None:
+        """The broker's runtime warnings, once per backtest: W0955 (design 0036), capacity's (0021), margin's and
+        financing's (0022)."""
+        _warn_stop_limits(self, res.bars, stacklevel)
         if self.capacity is not None:
             _warn_fill_bar(self, stacklevel)
             _warn_capacity(self, res.capacity, stacklevel)
@@ -946,7 +1062,7 @@ class Strategy(Signal):
         import pandas as pd
         bars = pd.DataFrame(self._pad(res).T, columns=self.bar_columns, index=long.index, copy=False)
         out = PanelResult(bars, self, long, g)
-        self._capacity_warnings(out, 5)
+        self._broker_warnings(out, 5)
         self._fill_warnings(bars, layout)
         return out
 
@@ -1456,6 +1572,27 @@ def _warn_bar_spacing(strategy, times_us_per_instrument, stacklevel=3) -> None:
                       "known_at; design 0022, D10), so check `bar=`", WeirWarning, stacklevel=stacklevel)
 
 
+STOP_LIMIT_REFUSED_CODE = "W0955"  # design 0036, §5.3
+
+
+def _warn_stop_limits(strategy, bars, stacklevel=3) -> None:
+    """W0955 once per backtest: stop-limit requests whose limit was on the wrong side of their stop, so they placed
+    nothing (design 0036, D2), with the count and the first bar."""
+    flags = bars["stop_limit_refused"].to_numpy(dtype=float)
+    hit = np.flatnonzero(flags != 0.0)
+    if not len(hit):
+        return
+    import warnings
+
+    from .diagnostics import WeirWarning
+    index = bars.index
+    first = index[hit[0]] if index is not None and type(index).__name__ != "RangeIndex" else int(hit[0])
+    warnings.warn(f"{STOP_LIMIT_REFUSED_CODE}: `{strategy.name}` had {len(hit)} stop-limit request(s) with the limit "
+                  f"on the wrong side of the stop (the first at {first}): each placed nothing. A buy stop-limit's "
+                  "limit must be at or above its stop, a sell's at or below it (design 0036, D2)",
+                  WeirWarning, stacklevel=stacklevel)
+
+
 def _warn_fill_bar(strategy, stacklevel=3) -> None:
     """``Capacity(open_from="fill_bar")`` warns at every backtest (design 0021, D1)."""
     if strategy.capacity is None or strategy.capacity.open_from != "fill_bar":
@@ -1711,18 +1848,34 @@ def intents(v: dict, cap=None) -> list:
     NaN, zero or negative): send ``min(qty, max_qty)``, the rest is cancelled
     (an entry) or carried (an exit). An exit at the open also carries ``qty``,
     the position. Brackets and limits, which fill inside the bar against its
-    own volume, carry ``participation=cap``."""
+    own volume, carry ``participation=cap``.
+
+    A resting entry (design 0036) is ``"limit"`` (``price``), ``"stop"``
+    (``price``: the stop level) or ``"stop_limit"`` (``price``: the stop,
+    ``limit``: the limit); with ``expire=`` it carries ``expires_after``, the
+    bars it may still fill on. An entry the model cancels or lets expire is
+    simply no longer listed: the runner cancels what the model no longer
+    wants."""
     side = int(v["next_entry"])
     extra = {}
     if cap is not None:
         w = v["open_volume"]
         extra = {"max_qty": (math.inf if w == math.inf else cap * w) if w > 0.0 else 0.0}
     level = {} if cap is None else {"participation": cap}
-    if side and math.isnan(v["entry_limit"]):
+    lim, trig = v["entry_limit"], v["entry_stop"]
+    if side and math.isnan(lim) and math.isnan(trig):
         return [{"type": "market", "side": side, "reason": "entry", **extra}]
     out = []
-    if side:  # a resting limit entry: it can fill only while flat
-        out.append({"type": "limit", "side": side, "price": v["entry_limit"], "reason": "entry", **level})
+    if side:  # a resting entry: it can fill only while flat
+        if math.isnan(trig):
+            order = {"type": "limit", "side": side, "price": lim}
+        elif math.isnan(lim):
+            order = {"type": "stop", "side": side, "price": trig}
+        else:
+            order = {"type": "stop_limit", "side": side, "price": trig, "limit": lim}
+        if not math.isnan(v["entry_bars_left"]):
+            order["expires_after"] = int(v["entry_bars_left"])
+        out.append({**order, "reason": "entry", **level})
     if v["next_exit"] == 1.0:
         more = {} if cap is None else {"qty": abs(v["position"]), **extra}
         out.append({"type": "market", "side": -1 if v["position"] > 0 else 1, "reason": "exit", **more})

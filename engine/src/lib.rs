@@ -77,6 +77,14 @@
 //! `margin_clamped`, `forgiven`) and 4 for financing (`funding`, `borrow`,
 //! `carry`, `borrow_refused`).
 //!
+//! **Stop entries, expiry and cancel** (IR 19, design 0036): a strategy with
+//! `entry_type=stop(price)` or `stop_limit(stop, limit)` enters when the price
+//! reaches a level (at the open on a gap through it), and `expire=` and
+//! `cancel=` end a resting entry. Bit 7 of the flag word; the broker reads the
+//! stop level and `cancel` as inputs, and appends 3 outputs (`entry_stop`,
+//! `entry_bars_left`, `stop_limit_refused`). IR 17 and 18 are reserved for
+//! designs this engine doesn't have yet, and refused.
+//!
 //! **Restarts** (design 0006, D7): [`Stream::snapshot`] saves a stream's
 //! exact state as bytes and [`Stream::restore`] brings it back, continuing
 //! bit for bit as if it had never stopped, so a live process needn't replay
@@ -342,9 +350,17 @@ impl Program {
         self.inner.ir.version
     }
 
-    /// The range of IR versions this engine reads: `(min, max)`.
+    /// The lowest and highest IR versions this engine reads: `(min, max)`. Not every version between them:
+    /// IR 17 and 18 are reserved for designs this engine doesn't have yet, and refused
+    /// ([`Program::reads_ir_version`] says which are read).
     pub fn supported_ir_versions() -> (u32, u32) {
         (ir::MIN_VERSION, ir::MAX_VERSION)
+    }
+
+    /// Whether this engine reads files of IR `version`: one from [`Program::supported_ir_versions`]'s range that
+    /// isn't reserved for a design this engine doesn't have yet (IR 17 and 18).
+    pub fn reads_ir_version(version: u32) -> bool {
+        (ir::MIN_VERSION..=ir::MAX_VERSION).contains(&version) && !ir::RESERVED_VERSIONS.contains(&version)
     }
 
     /// The signal's name, from an IR 7 file's `signal` line.
@@ -1376,6 +1392,12 @@ impl fmt::Display for LoadError {
             LoadError::Io(e) => write!(f, "cannot read the IR file: {e}"),
             LoadError::UnsupportedVersion { found, min, max, writer } => {
                 write!(f, "unsupported IR version {found}: this engine reads IR {min} to {max}")?;
+                let reserved = (*min..=*max).contains(found) && ir::RESERVED_VERSIONS.contains(found);
+                if reserved {
+                    // a number another design holds (IR 17, 18): no released engine reads it yet
+                    write!(f, " except {}, which are reserved for designs this engine doesn't have yet",
+                           ir::RESERVED_VERSIONS.map(|v| v.to_string()).join(" and "))?;
+                }
                 if let Some(w) = writer {
                     write!(f, "; the file was written by {w}")?;
                 }

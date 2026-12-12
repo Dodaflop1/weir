@@ -1838,7 +1838,7 @@ class Compatibility(unittest.TestCase):
 
     def test_bars_have_one_schema(self):
         plain = hand([bar(100), bar(100)])[0]
-        self.assertEqual(plain.bar_columns[:31], list(engine_py.BROKER_OUTPUTS))
+        self.assertEqual(plain.bar_columns[:len(engine_py.BROKER_OUTPUTS)], list(engine_py.BROKER_OUTPUTS))
         _, _, r = hand([bar(100), bar(100)])
         self.assertTrue(np.isnan(r.bars["liq_price"]).all())
         self.assertTrue((r.bars[["funding", "borrow", "carry", "margin_capped", "forgiven"]] == 0).all().all())

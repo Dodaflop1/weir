@@ -17,6 +17,11 @@
 //! fixed positions, whichever blocks it has (`O_*`, `A_*`), and packed into
 //! the file's order (each set bit's in bit order) for `outputs()`.
 //!
+//! A broker with entry orders (bit 7, design 0036 phase 1, IR 19) has stop
+//! and stop-limit entries, `expire` and `cancel`: two more params (the stop
+//! type and `expire`), two more args (the stop level and `cancel`), three more
+//! outputs and two more state values (the resting stop level and the age).
+//!
 //! On the tick path (design 0006, §4.2): no `unwrap`, `expect`, `panic!` or
 //! `unreachable!` (denied below); indexing is in range by construction (the
 //! parser's checks, noted where it matters). No `mul_add`: every product and
@@ -28,10 +33,10 @@ use crate::kernels::{Overflow, TickScale, NAN, MAX_TICKS};
 use crate::snapshot::{Reader, SnapshotError, Writer};
 
 /// The width of `Broker::out`, every output a broker can have at its fixed
-/// position: 0016's 18, capacity's 4 (`O_CAPACITY`), margin's 5 (`O_MARGIN`)
-/// and financing's 4 (`O_FINANCING`). `Broker::outputs` gives the broker's own
-/// `n_out` of them in the file's order.
-pub const N_OUT: usize = 31;
+/// position: 0016's 18, capacity's 4 (`O_CAPACITY`), margin's 5 (`O_MARGIN`),
+/// financing's 4 (`O_FINANCING`) and entry orders' 3 (`O_ENTRY_ORDERS`).
+/// `Broker::outputs` gives the broker's own `n_out` of them in the file's order.
+pub const N_OUT: usize = 34;
 /// The outputs of a capacity broker (design 0021) without margin or financing.
 #[cfg(test)]
 pub const N_OUT_CAPACITY: usize = 22;
@@ -47,7 +52,7 @@ pub const N_ARGS_CAPACITY: usize = 14;
 /// The most args a broker can have (every block of design 0022's flag word
 /// that this engine runs): also the width of the row `step_with_overflow`
 /// reads, in the file's order.
-pub const N_ARGS_MAX: usize = N_ARGS + 3 + 2 + 3;
+pub const N_ARGS_MAX: usize = N_ARGS + 3 + 2 + 3 + 2;
 pub const N_PARAMS: usize = 15;
 /// The params of a capacity broker (design 0021, D13): the 15, the tick pair
 /// (`0 0` off a grid), the flag word, then max participation, `k` and the open
@@ -67,11 +72,14 @@ const O_FORGIVEN: usize = O_MARGIN + 4;
 /// Financing's: cumulative `funding`, `borrow`, `carry`, and `borrow_refused`.
 const O_FINANCING: usize = 27;
 const O_REFUSED: usize = O_FINANCING + 3;
+/// Entry orders' (design 0036): `entry_stop`, `entry_bars_left`, `stop_limit_refused`.
+const O_ENTRY_ORDERS: usize = 31;
 
 // The fixed positions of each block's args in the row `step` reads after `Broker::arg_pos` placed them.
 const A_CAPACITY: usize = N_ARGS;
 const A_MARGIN: usize = A_CAPACITY + 3;
 const A_FINANCING: usize = A_MARGIN + 2;
+const A_ENTRY_ORDERS: usize = A_FINANCING + 3;
 
 // exit_reason codes
 const STOP: f64 = 1.0;
@@ -96,25 +104,32 @@ pub(crate) const CAPACITY_VERSION: u32 = 15;
 /// of the broker flag word.
 pub(crate) const MARGIN_VERSION: u32 = 16;
 
+/// The first IR version with entry orders (design 0036, phase 1): bit 7 of the
+/// broker flag word. IR 17 and 18 are reserved for other designs.
+pub(crate) const ENTRY_ORDERS_VERSION: u32 = 19;
+
 /// Bit 0 of the broker flag word (design 0022, §5.1): capacity (design 0021).
 pub(crate) const FLAG_CAPACITY: u64 = 1;
 /// Bit 2: margin (design 0022).
 pub(crate) const FLAG_MARGIN: u64 = 4;
 /// Bit 3: financing (design 0022).
 pub(crate) const FLAG_FINANCING: u64 = 8;
+/// Bit 7: entry orders (design 0036): stop and stop-limit entries, expiry and cancel.
+pub(crate) const FLAG_ENTRY_ORDERS: u64 = 128;
 /// The bits this engine runs.
-const FLAG_RUN: u64 = FLAG_CAPACITY | FLAG_MARGIN | FLAG_FINANCING;
+const FLAG_RUN: u64 = FLAG_CAPACITY | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS;
 
 /// The params each block this engine runs adds, in bit order (design 0022, §5.1).
 pub(crate) const CAPACITY_PARAMS: usize = 3;
 pub(crate) const MARGIN_PARAMS: usize = 6;
 pub(crate) const FINANCING_PARAMS: usize = 5;
+pub(crate) const ENTRY_ORDERS_PARAMS: usize = 2;
 
 /// The bits of the broker flag word that designs have claimed (design 0022,
-/// §5.1; design 0026 claims bits 5 and 6), each with its block's name and the
-/// first IR version that has it (`None`: not yet assigned). Bits 7 to 52 are
-/// reserved and must be 0.
-pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 7] = [
+/// §5.1; design 0026 claims bits 5 and 6, design 0036 bit 7), each with its
+/// block's name and the first IR version that has it (`None`: not yet
+/// assigned). Bits 8 to 52 are reserved and must be 0.
+pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 8] = [
     (0, "capacity (design 0021)", Some(CAPACITY_VERSION)),
     (1, "split adjustment (design 0020)", Some(18)),
     (2, "margin (design 0022)", Some(MARGIN_VERSION)),
@@ -122,6 +137,7 @@ pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 7] = [
     (4, "cash dividends (design 0020)", Some(18)),
     (5, "worst fill (design 0026)", None),
     (6, "delay (design 0026)", None),
+    (7, "entry orders (design 0036)", Some(ENTRY_ORDERS_VERSION)),
 ];
 
 /// A flag word is a whole number below 2^53 (design 0022, §5.1).
@@ -157,7 +173,7 @@ pub(crate) fn parse_flag_word(token: &str, version: u32) -> Result<u64, String> 
         }
     }
     if rest != 0 {
-        return Err(format!("`broker`: flag word {word} sets reserved bits ({rest:#x}): bits 7 to 52 must be 0"));
+        return Err(format!("`broker`: flag word {word} sets reserved bits ({rest:#x}): bits 8 to 52 must be 0"));
     }
     Ok(word)
 }
@@ -167,7 +183,7 @@ pub(crate) fn parse_flag_word(token: &str, version: u32) -> Result<u64, String> 
 pub(crate) fn flagged_params(flags: u64) -> usize {
     let mut n = N_PARAMS + 3;
     for (bit, count) in [(FLAG_CAPACITY, CAPACITY_PARAMS), (FLAG_MARGIN, MARGIN_PARAMS),
-                         (FLAG_FINANCING, FINANCING_PARAMS)] {
+                         (FLAG_FINANCING, FINANCING_PARAMS), (FLAG_ENTRY_ORDERS, ENTRY_ORDERS_PARAMS)] {
         if flags & bit != 0 {
             n += count;
         }
@@ -306,12 +322,43 @@ impl Financing {
     }
 }
 
+/// A broker's entry-orders block (design 0036, phase 1): the stop type (0 none,
+/// 1 an absolute stop level, 2 a stop level in ticks) and `expire` (0 for none,
+/// else the bars a resting entry may fill on).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct EntryOrders {
+    stop_type: f64,
+    expire: f64,
+}
+
+/// `expire`'s largest value (design 0036, D3).
+const MAX_EXPIRE: f64 = 65_536.0;
+
+impl EntryOrders {
+    /// The two params as written, checked as `engine_py.Broker` checks them: a stop type of 0, 1 or (on a tick
+    /// grid, set later by the broker) 2, and `expire` 0 or a whole number from 1 to 2^16.
+    pub(crate) fn new(p: &[f64]) -> Result<EntryOrders, String> {
+        let [stop_type, expire] = match p {
+            [a, b] => [*a, *b],
+            _ => return Err(format!("`broker`: the entry-orders block has {ENTRY_ORDERS_PARAMS} params")),
+        };
+        if !(stop_type == 0.0 || stop_type == 1.0 || stop_type == 2.0) {
+            return Err(format!("`broker`: invalid stop type {stop_type}"));
+        }
+        if !(expire == 0.0 || ((1.0..=MAX_EXPIRE).contains(&expire) && expire.fract() == 0.0)) {
+            return Err(format!("`broker`: invalid expire {expire} (0 for none, else a whole number from 1 to 2^16)"));
+        }
+        Ok(EntryOrders { stop_type, expire })
+    }
+}
+
 /// The optional blocks of a broker (design 0022's flag word): each `None` when its bit is clear.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Blocks {
     pub capacity: Option<Capacity>,
     pub margin: Option<Margin>,
     pub financing: Option<Financing>,
+    pub entry_orders: Option<EntryOrders>,
 }
 
 /// Design 0021's §3.1 YEAR: borrow, carry accrue per year of 365.25 days (in µs).
@@ -368,6 +415,11 @@ pub struct Broker {
     margin: Option<Margin>,
     /// Design 0022: funding, borrow and carry.
     financing: Option<Financing>,
+    /// Design 0036: stop entries, expiry and cancel.
+    entry_orders: bool,
+    /// Design 0036: the stop type (0 none, 1 absolute, 2 in ticks) and `expire` (0: none).
+    stop_type: f64,
+    expire: f64,
     // state
     cash: f64,
     qty: f64,
@@ -381,6 +433,10 @@ pub struct Broker {
     stop: f64,
     target: f64,
     pinned: bool,
+    /// Design 0036: the resting entry's stop level (NaN for a limit, or a triggered stop-limit), and the closes
+    /// with prices since it was placed (saved only with entry orders).
+    pend_trigger: f64,
+    age: f64,
     /// Design 0021: an exit's rest is pending (saved only by a capacity broker).
     exiting: bool,
     // design 0022's margin state: the rates read at the last close (saved only with margin)
@@ -526,11 +582,11 @@ impl Broker {
     /// margin and 3 with financing, in that order.
     pub(crate) fn with_blocks(args: &[usize], p: &[f64], tick: Option<TickScale>, blocks: Blocks)
                               -> Result<Broker, String> {
-        let Blocks { capacity, margin, financing } = blocks;
+        let Blocks { capacity, margin, financing, entry_orders } = blocks;
         let mut arg_pos = [0u8; N_ARGS_MAX];
         let mut n_args = 0;
         for (on, first, count) in [(true, 0, N_ARGS), (capacity.is_some(), A_CAPACITY, 3), (margin.is_some(), A_MARGIN, 2),
-                                   (financing.is_some(), A_FINANCING, 3)] {
+                                   (financing.is_some(), A_FINANCING, 3), (entry_orders.is_some(), A_ENTRY_ORDERS, 2)] {
             if on {
                 for k in 0..count {
                     arg_pos[n_args] = (first + k) as u8;
@@ -563,6 +619,15 @@ impl Broker {
             return Err("`broker`: a reversing limit entry is not supported: use the 'ignore' policy, \
                         or a market entry".into());
         }
+        let (stop_type, expire) = entry_orders.map_or((0.0, 0.0), |e| (e.stop_type, e.expire));
+        if stop_type > level_mode - 1.0 {
+            return Err(format!("`broker`: invalid stop type {stop_type}"));
+        }
+        if policy != 0.0 && stop_type != 0.0 {
+            // design 0036, D1
+            return Err("`broker`: a reversing stop entry is not supported: use the 'ignore' policy, \
+                        or a market entry".into());
+        }
         if tick.is_some() && !(p[5].abs() <= MAX_TICKS as f64 && p[5].fract() == 0.0) {
             return Err("`broker`: costs must be whole ticks within ±2^53".into());
         }
@@ -575,7 +640,7 @@ impl Broker {
         let mut n_out = 0;
         for (on, first, count) in [(true, 0, if two_exits { N_OUT_TWO_EXITS } else { N_OUT_ONE_EXIT }),
                                    (capacity.is_some(), O_CAPACITY, 4), (margin.is_some(), O_MARGIN, 5),
-                                   (financing.is_some(), O_FINANCING, 4)] {
+                                   (financing.is_some(), O_FINANCING, 4), (entry_orders.is_some(), O_ENTRY_ORDERS, 3)] {
             if on {
                 for k in 0..count {
                     out_pos[n_out] = (first + k) as u8;
@@ -614,6 +679,9 @@ impl Broker {
             capacity,
             margin,
             financing,
+            entry_orders: entry_orders.is_some(),
+            stop_type,
+            expire,
             cash: p[4],
             qty: 0.0,
             avg: NAN,
@@ -626,6 +694,8 @@ impl Broker {
             stop: NAN,
             target: NAN,
             pinned: false,
+            pend_trigger: NAN,
+            age: 0.0,
             exiting: false,
             i_l,
             i_s,
@@ -671,6 +741,10 @@ impl Broker {
     /// (the flag word's parser refuses them earlier, and this keeps a broker
     /// built otherwise honest).
     pub(crate) fn check_version(&self, version: u32) -> Result<(), String> {
+        if self.entry_orders && version < ENTRY_ORDERS_VERSION {
+            return Err(format!("`broker`: a broker with entry orders (design 0036) needs IR \
+                                {ENTRY_ORDERS_VERSION} or later (this file is IR {version})"));
+        }
         if (self.margin.is_some() || self.financing.is_some()) && version < MARGIN_VERSION {
             return Err(format!("`broker`: a broker with margin or financing (design 0022) needs IR \
                                 {MARGIN_VERSION} or later (this file is IR {version})"));
@@ -1170,6 +1244,7 @@ impl Broker {
         }
         self.pend = 0.0;
         self.pend_limit = NAN;
+        self.pend_trigger = NAN;
     }
 
     /// The first empty exit slot (design 0016, §3.1): 5, or 15 for a bar's
@@ -1346,6 +1421,10 @@ impl Broker {
                 w.f64(v);
             }
         }
+        if self.entry_orders {
+            w.f64(self.pend_trigger);
+            w.f64(self.age);
+        }
     }
 
     pub(crate) fn load(&mut self, r: &mut Reader) -> Result<(), SnapshotError> {
@@ -1371,6 +1450,13 @@ impl Broker {
                       &mut self.cum_carry] {
                 *v = r.f64()?;
             }
+        }
+        if self.entry_orders {
+            self.pend_trigger = r.f64()?;
+            self.age = r.f64()?;
+            r.check(self.age >= 0.0 && self.age <= self.expire && self.age.fract() == 0.0,
+                    "a broker's resting entry age out of range")?;
+            r.check(self.stop_type != 0.0 || self.pend_trigger.is_nan(), "a stop level on a broker without stops")?;
         }
         Ok(())
     }
@@ -1402,18 +1488,23 @@ impl Broker {
     /// One bar, its args at their fixed positions (`A_*`).
     fn step_fixed(&mut self, a: &[f64; N_ARGS_MAX], overflow: &mut Overflow, row: usize) {
         let [o, h, l, c, entry, exit, stop_in, target_in, limit_in, on_close, be_in, open_ref, volume, delisting,
-             i_series, m_series, t, borrow_in, funding_in] = *a;
+             i_series, m_series, t, borrow_in, funding_in, trigger_in, cancel_in] = *a;
         let liq = if self.margin.is_some() { self.liq_level() } else { NAN };
         #[rustfmt::skip]
         let out = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target,
                    NAN, self.pend_limit, 0.0, NAN, 0.0, NAN, NAN, NAN, NAN, 0.0,
                    // design 0022: liq_price (the level for the next bar), maintenance, and this bar's counts
                    liq, NAN, 0.0, 0.0, 0.0,
-                   self.cum_funding, self.cum_borrow, self.cum_carry, 0.0];
+                   self.cum_funding, self.cum_borrow, self.cum_carry, 0.0,
+                   // design 0036: entry_stop, entry_bars_left, stop_limit_refused
+                   self.pend_trigger, self.bars_left(), 0.0];
         self.out = out;
         self.exits = 0;
         if any_nan(&[o, h, l, c]) {
             self.out[9] = if self.pend_exit { 1.0 } else { 0.0 };
+            if planted(Bug::ExpiryOnNanBars) && self.expire != 0.0 && self.rests() && self.age + 1.0 < self.expire {
+                self.age += 1.0; // a bar without prices counted as a chance to fill
+            }
             if self.financing.is_some() && !funding_in.is_nan() {
                 // a skipped bar charges nothing; its funding goes to the next stepped bar (§3.2)
                 self.g_skip += funding_in;
@@ -1442,7 +1533,7 @@ impl Broker {
         let mut brackets = false;
         let mut start = o; // design 0022: where the path after the fills starts (a limit filled inside the bar)
         let mut filled_at_open = false; // (a planted bug: the level inactive on the fill bar)
-        if self.pend != 0.0 && self.pend_limit.is_nan() {
+        if self.pend != 0.0 && !self.rests() {
             let side = self.pend;
             let before = self.cash;
             let closed = self.qty == 0.0 || self.close(o, REVERSE, w_open, false, overflow, row);
@@ -1462,17 +1553,11 @@ impl Broker {
             }
             u_open = self.qty;
         } else if self.pend != 0.0 && self.qty == 0.0 {
-            // a resting limit entry: at the open on a gap (the open reference), else at the limit (the bar's volume)
-            let (side, lim) = (self.pend, self.pend_limit);
-            let (raw, w) = if side > 0.0 {
-                if o <= lim { (o, w_open) } else if l <= lim { (lim, w_bar) } else { (NAN, NAN) }
-            } else if o >= lim {
-                (o, w_open)
-            } else if h >= lim {
-                (lim, w_bar)
-            } else {
-                (NAN, NAN)
-            };
+            // a resting entry (a limit, a stop or a stop-limit): at the open on a gap (the open reference), else at
+            // its level (the bar's volume)
+            let side = self.pend;
+            let raw = self.rest_fill(o, h, l);
+            let w = if raw == o { w_open } else { w_bar };
             if !raw.is_nan() {
                 let e = self.cash;
                 self.open(side, raw, w, e, overflow, row);
@@ -1595,45 +1680,46 @@ impl Broker {
                 self.pinned = true;
             }
         }
+        if self.entry_orders {
+            // design 0036, §3.3: a resting entry placed at an earlier close ages by one at each close with prices,
+            // and is cancelled when its age reaches `expire`; then `cancel` cancels it, before this close's request
+            if self.expire != 0.0 && self.rests() {
+                self.age += 1.0;
+                if self.age >= self.expire || (planted(Bug::ExpiryOffByOne) && self.age + 1.0 >= self.expire) {
+                    self.drop_rest();
+                }
+            }
+            if self.rests() && !cancel_in.is_nan() && cancel_in != 0.0 {
+                self.drop_rest();
+            }
+        }
+        let resting_type = self.entry_type != 0.0 || self.stop_type != 0.0;
         let unborrowable = self.financing.is_some() && borrow_in.is_nan();
         if !entry.is_nan() && entry != 0.0 && !self.exiting {
             // an exit in progress finishes first (D5)
             let side = if entry > 0.0 { 1.0 } else { -1.0 };
             let held = if self.qty == 0.0 { 0.0 } else if self.qty > 0.0 { 1.0 } else { -1.0 };
             if side < 0.0 && unborrowable
-                && (self.entry_type != 0.0 || held == 0.0 || (self.policy == 1.0 && held != side)) {
+                && (resting_type || held == 0.0 || (self.policy == 1.0 && held != side)) {
                 // design 0022 (D9): a NaN borrow rate at the decision close means the instrument can't be
                 // borrowed: the short entry is refused (a reversal too: the long is kept), and counted
                 self.out[O_REFUSED] = 1.0;
-            } else if self.entry_type != 0.0 {
-                // a limit rests even while in a position, and fills once flat
-                // a buy limit is reached by a fall, a sell limit by a rise
-                let lim = if self.entry_type == 2.0 {
-                    limit_in
-                } else {
-                    self.round_level(limit_in, stop_up(side), overflow, row)
-                };
-                if !lim.is_nan() {
-                    self.pend = side;
-                    self.pend_limit = lim;
-                    self.pend_stop = stop_in;
-                    self.pend_target = target_in;
-                }
+            } else if resting_type {
+                // a limit, stop or stop-limit rests even while in a position, and fills once flat
+                self.place_rest(side, limit_in, trigger_in, stop_in, target_in, overflow, row);
             } else if held == 0.0 || (self.policy == 1.0 && held != side) {
                 self.pend = side;
                 self.pend_stop = stop_in;
                 self.pend_target = target_in;
             }
         }
-        if unborrowable && self.pend < 0.0 && !self.pend_limit.is_nan()
-            && !planted(Bug::ShortLimitKeptWhenUnborrowable) {
+        if unborrowable && self.pend < 0.0 && self.rests() && !planted(Bug::ShortLimitKeptWhenUnborrowable) {
             // a short limit resting from an earlier bar can't fill while the instrument isn't borrowable (D9): the
             // rate read at this close is the one its next fill would rely on, so it is cancelled here, and counted
-            self.pend = 0.0;
-            self.pend_limit = NAN;
+            self.drop_rest();
             self.out[O_REFUSED] = 1.0;
         }
-        let market_entry = self.pend != 0.0 && self.pend_limit.is_nan();
+        let market_entry = self.pend != 0.0 && !self.rests();
         if !market_entry && self.qty != 0.0 && !exit.is_nan() && exit != 0.0 {
             self.pend_exit = true;
         }
@@ -1661,6 +1747,107 @@ impl Broker {
             self.out[O_FINANCING + 1] = self.cum_borrow;
             self.out[O_FINANCING + 2] = self.cum_carry;
         }
+        if self.entry_orders {
+            self.out[O_ENTRY_ORDERS] = self.pend_trigger;
+            self.out[O_ENTRY_ORDERS + 1] = self.bars_left();
+        }
+    }
+
+    // ------------------------------------------------ design 0036, phase 1: stop entries, expiry and cancel
+    /// Whether the pending entry is a resting one (a limit, a stop or a stop-limit), not a market entry.
+    #[inline]
+    fn rests(&self) -> bool {
+        self.pend != 0.0 && !(self.pend_limit.is_nan() && self.pend_trigger.is_nan())
+    }
+
+    #[inline]
+    fn drop_rest(&mut self) {
+        self.pend = 0.0;
+        self.pend_limit = NAN;
+        self.pend_trigger = NAN;
+    }
+
+    /// The bars a resting entry may still fill on (`expire - age`), NaN without one or without `expire`.
+    #[inline]
+    fn bars_left(&self) -> f64 {
+        if self.expire != 0.0 && self.rests() { self.expire - self.age } else { NAN }
+    }
+
+    /// The raw fill price of the resting entry on this bar (§3.2), or NaN. Mirrors `Broker._rest_fill`.
+    fn rest_fill(&mut self, o: f64, h: f64, l: f64) -> f64 {
+        let (side, mut stop, lim) = (self.pend, self.pend_trigger, self.pend_limit);
+        let buy = side > 0.0;
+        if planted(Bug::StopLimitAboveCap) && buy && !stop.is_nan() && !lim.is_nan() && o > lim {
+            return o; // filled at the gapped open, above its cap
+        }
+        if !stop.is_nan() && !lim.is_nan() && (if buy { o > lim } else { o < lim }) {
+            // triggered: from here on a limit at `lim`
+            if !planted(Bug::StopLimitForgetsTrigger) {
+                self.pend_trigger = NAN;
+            }
+            stop = NAN;
+        }
+        if stop.is_nan() {
+            // a limit
+            return if buy {
+                if o <= lim { o } else if l <= lim { lim } else { NAN }
+            } else if o >= lim {
+                o
+            } else if h >= lim {
+                lim
+            } else {
+                NAN
+            };
+        }
+        let gap = if planted(Bug::GapAtTheLevel) { stop } else { o };
+        if buy {
+            if o >= stop { gap } else if h >= stop { stop } else { NAN }
+        } else if o <= stop {
+            gap
+        } else if l <= stop {
+            stop
+        } else {
+            NAN
+        }
+    }
+
+    /// This close's resting entry request (§3.2). Mirrors `Broker._place_rest`.
+    #[allow(clippy::too_many_arguments)]
+    fn place_rest(&mut self, side: f64, limit_in: f64, trigger_in: f64, stop_in: f64, target_in: f64,
+                  overflow: &mut Overflow, row: usize) {
+        let mut stop = NAN;
+        if self.stop_type != 0.0 {
+            // a buy stop is reached by a rise, a sell stop by a fall
+            let up = (side > 0.0) != planted(Bug::BuyStopRoundedDown);
+            stop = if self.stop_type == 2.0 { trigger_in } else { self.round_level(trigger_in, up, overflow, row) };
+        }
+        let mut lim = NAN;
+        if self.entry_type != 0.0 {
+            // a buy limit is reached by a fall, a sell limit by a rise
+            lim = if self.entry_type == 2.0 { limit_in } else { self.round_level(limit_in, stop_up(side), overflow, row) };
+        }
+        if self.stop_type != 0.0 && self.entry_type != 0.0 && stop.is_finite() && !lim.is_nan() {
+            let s_px = if self.stop_type == 2.0 { self.price(trigger_in) } else { trigger_in };
+            let l_px = if self.entry_type == 2.0 { self.price(limit_in) } else { limit_in };
+            if if side > 0.0 { l_px < s_px } else { l_px > s_px } {
+                self.out[O_ENTRY_ORDERS + 2] = 1.0;
+                return;
+            }
+            if if side > 0.0 { lim < stop } else { lim > stop } {
+                lim = stop; // only the rounding crossed them
+            }
+        }
+        // a stop level that is NaN or infinite places nothing (an infinite one could never be reached); a limit keeps
+        // 0014's rule (NaN places nothing), so a stop-limit with an infinite cap off a grid is a plain stop
+        if (self.stop_type != 0.0 && !stop.is_finite()) || (self.entry_type != 0.0 && lim.is_nan()) {
+            return;
+        }
+        self.pend = side;
+        self.pend_limit = lim;
+        self.pend_trigger = stop;
+        self.pend_stop = stop_in;
+        self.pend_target = target_in;
+        self.age = 0.0;
     }
 }
 
@@ -2214,7 +2401,8 @@ mod tests {
         assert!(err("16", 15).contains("bit 4, cash dividends (design 0020), needs IR 18"));
         assert!(err("32", 15).contains("bit 5, worst fill (design 0026), isn't in any IR version"));
         assert!(err("64", 15).contains("bit 6, delay (design 0026), isn't in any IR version"));
-        assert!(err("129", 15).contains("reserved bits (0x80)"));
+        assert!(err("129", 15).contains("bit 7, entry orders (design 0036), needs IR 19 or later (this file is IR 15)"));
+        assert!(err("257", 19).contains("reserved bits (0x100)"));
         assert!(err(&format!("{}", (1u64 << 52) + 1), 15).contains("reserved"));
         for bad in ["0", "-1", "0.5", "9007199254740992", "1e300", "inf", "nan", "", "one"] {
             assert!(err(bad, 15).contains("flag word"), "{bad}");
@@ -2292,7 +2480,7 @@ mod tests {
     /// and / or financing (`f`: borrow, carry, funding, interval, bar), and `p`'s 15 params.
     fn mbroker(p: [f64; N_PARAMS], tick: Option<TickScale>, m: Option<[f64; 6]>, f: Option<[f64; 5]>) -> Broker {
         let blocks = Blocks { capacity: None, margin: m.map(|m| Margin::new(&m).unwrap()),
-                              financing: f.map(|f| Financing::new(&f).unwrap()) };
+                              financing: f.map(|f| Financing::new(&f).unwrap()), entry_orders: None };
         let n = N_ARGS + if m.is_some() { 2 } else { 0 } + if f.is_some() { 3 } else { 0 };
         Broker::with_blocks(&vec![0; n], &p, tick, blocks).unwrap()
     }
@@ -2691,11 +2879,12 @@ mod tests {
         assert_eq!(packed.len(), 24);
         assert!(packed[..15].iter().zip(&o[..15]).all(|(a, b)| crate::panel_tests::same(*a, *b)));
         assert!(packed[15..20].iter().zip(&o[O_MARGIN..O_MARGIN + 5]).all(|(a, b)| crate::panel_tests::same(*a, *b)));
-        assert_eq!(&packed[20..], &o[O_FINANCING..]);
+        assert_eq!(&packed[20..], &o[O_FINANCING..O_FINANCING + 4]);
         assert_eq!(packed[23], 1.0, "a NaN borrow rate refuses the short");
-        // capacity, margin and financing: every output, in bit order (no packing)
+        // capacity, margin, financing and entry orders: every output, in bit order (no packing)
         let blocks = Blocks { capacity: Capacity::new(INF, 0.0, 0.0).ok(), margin: m.map(|m| Margin::new(&m).unwrap()),
-                              financing: f.map(|f| Financing::new(&f).unwrap()) };
+                              financing: f.map(|f| Financing::new(&f).unwrap()),
+                              entry_orders: EntryOrders::new(&[1.0, 3.0]).ok() };
         let all = Broker::with_blocks(&[0; N_ARGS_MAX], &p, None, blocks).unwrap();
         assert_eq!((all.n_out(), all.in_place), (N_OUT, true));
     }
@@ -2735,7 +2924,8 @@ mod tests {
         assert!(err("16", 16).contains("bit 4, cash dividends (design 0020), needs IR 18"));
         assert!(err("32", 16).contains("bit 5, worst fill (design 0026), isn't in any IR version"));
         assert!(err("64", 16).contains("bit 6, delay (design 0026), isn't in any IR version"));
-        assert!(err("140", 16).contains("reserved bits (0x80)"));
+        assert!(err("140", 16).contains("bit 7, entry orders (design 0036), needs IR 19"));
+        assert!(err("268", 16).contains("reserved bits (0x100)"));
         assert_eq!(flagged_params(1), N_PARAMS_CAPACITY);
         assert_eq!((flagged_params(4), flagged_params(8), flagged_params(13)), (24, 23, 32));
     }
@@ -2765,5 +2955,290 @@ mod tests {
         let r = mbar(&mut again, [104.0, 106.0, 103.0, 105.0], 0.0, NAN, NAN, NAN, t, 20.0, 1.5);
         assert!(a.iter().zip(&r).all(|(x, y)| crate::panel_tests::same(*x, *y)), "{a:?} != {r:?}");
         assert!(a[O_FINANCING] != 0.0 && a[O_FINANCING + 1] != 0.0);
+    }
+
+    // ---------------------------------------------------------- entry orders (design 0036, phase 1)
+
+    /// A broker with entry orders: `p`'s 15 params (`p[12]`: the limit's mode), the stop type and `expire`.
+    fn ebroker(p: [f64; N_PARAMS], tick: Option<TickScale>, stop_type: f64, expire: f64) -> Broker {
+        let blocks = Blocks { entry_orders: Some(EntryOrders::new(&[stop_type, expire]).unwrap()), ..Blocks::default() };
+        Broker::with_blocks(&[0; N_ARGS + 2], &p, tick, blocks).unwrap()
+    }
+
+    /// One bar: OHLC, the entry, the limit, the stop level and `cancel`.
+    fn ebar(b: &mut Broker, ohlc: [f64; 4], entry: f64, limit: f64, stop: f64, cancel: f64) -> [f64; N_OUT] {
+        let mut a = [NAN; N_ARGS + 2];
+        a[..4].copy_from_slice(&ohlc);
+        a[4] = entry;
+        a[8] = limit;
+        a[11] = stop;
+        a[12] = cancel;
+        b.step(&a);
+        b.out
+    }
+
+    /// 100 units, no costs; `limit` mode for `p[12]`.
+    fn eparams(limit_mode: f64) -> [f64; N_PARAMS] {
+        let mut p = params(0.0, 100.0, 0.0);
+        p[12] = limit_mode;
+        p
+    }
+
+    const OES: usize = O_ENTRY_ORDERS;
+
+    /// §3.2's table for a buy stop at 10 (and the mirror sell stop at 10): a gap through it fills at the open, a
+    /// touch at the level, a bar that doesn't reach it leaves it resting.
+    fn stop_table() -> Option<String> {
+        for (side, bar, want) in [(1.0, [10.2, 10.5, 10.1, 10.3], 10.2), (1.0, [9.9, 10.1, 9.8, 10.0], 10.0),
+                                  (1.0, [9.5, 9.9, 9.4, 9.8], NAN), (-1.0, [9.8, 9.9, 9.5, 9.6], 9.8),
+                                  (-1.0, [10.1, 10.2, 9.9, 10.0], 10.0), (-1.0, [10.5, 10.6, 10.1, 10.2], NAN)] {
+            let mut b = ebroker(eparams(0.0), None, 1.0, 0.0);
+            let placed = ebar(&mut b, [10.0; 4], side, NAN, 10.0, 0.0);
+            let o = ebar(&mut b, bar, 0.0, NAN, NAN, 0.0);
+            let m = differs_bits("placed", placed[OES], 10.0)
+                .or_else(|| differs_bits("fill", o[4], want))
+                .or_else(|| differs_bits("still resting", o[OES], if want.is_nan() { 10.0 } else { NAN }));
+            if m.is_some() {
+                return m.map(|m| format!("stop {side} on {bar:?}: {m}"));
+            }
+        }
+        None
+    }
+
+    /// §3.2's stop-limit rows for a buy at (10, 10.2): between them at the open, below the stop and reached, gapped
+    /// past the cap (filled at the cap if the low comes back, else resting as a limit), not reached.
+    fn stop_limit_table() -> Option<String> {
+        for (bar, want, resting) in [([10.1, 10.3, 10.0, 10.2], 10.1, (NAN, NAN)),
+                                     ([9.9, 10.1, 9.8, 10.0], 10.0, (NAN, NAN)),
+                                     ([10.4, 10.5, 10.15, 10.3], 10.2, (NAN, NAN)),
+                                     ([10.4, 10.5, 10.3, 10.4], NAN, (NAN, 10.2)),
+                                     ([9.5, 9.9, 9.4, 9.8], NAN, (10.0, 10.2))] {
+            let mut b = ebroker(eparams(1.0), None, 1.0, 0.0);
+            ebar(&mut b, [10.0; 4], 1.0, 10.2, 10.0, 0.0);
+            let o = ebar(&mut b, bar, 0.0, NAN, NAN, 0.0);
+            let m = differs_bits("fill", o[4], want)
+                .or_else(|| differs_bits("stop resting", o[OES], resting.0))
+                .or_else(|| differs_bits("limit resting", o[13], resting.1));
+            if m.is_some() {
+                return m.map(|m| format!("stop-limit on {bar:?}: {m}"));
+            }
+        }
+        None
+    }
+
+    /// §8's hand case: a buy stop-limit (10, 10.2) gapped past its cap rests as a limit at 10.2 and fills two bars
+    /// later at the open of a bar that opens below the stop (a stop-limit would have waited for the stop).
+    fn stop_limit_filled_later() -> Option<String> {
+        let mut b = ebroker(eparams(1.0), None, 1.0, 0.0);
+        ebar(&mut b, [10.0; 4], 1.0, 10.2, 10.0, 0.0);
+        let o1 = ebar(&mut b, [10.5, 10.6, 10.4, 10.5], 0.0, NAN, NAN, 0.0);
+        let o2 = ebar(&mut b, [10.5, 10.7, 10.3, 10.6], 0.0, NAN, NAN, 0.0);
+        let o3 = ebar(&mut b, [9.8, 9.9, 9.7, 9.8], 0.0, NAN, NAN, 0.0);
+        differs_bits("triggered: no fill", o1[4], NAN)
+            .or_else(|| differs_bits("triggered: a limit", o1[13], 10.2))
+            .or_else(|| differs_bits("triggered: no stop", o1[OES], NAN))
+            .or_else(|| differs_bits("bar 2: no fill", o2[4], NAN))
+            .or_else(|| differs_bits("bar 3: at the open", o3[4], 9.8))
+    }
+
+    /// On a 0.01 grid: `stop_limit(10.005, 10.005)` rounds to a stop of 10.01 and a limit of 10.00, so the limit is
+    /// set to the rounded stop; a limit on the wrong side before rounding places nothing and is counted (W0955);
+    /// a buy stop rounds up, a sell stop down.
+    fn stop_limit_rounding() -> Option<String> {
+        let cent = TickScale::new(1, 100);
+        let mut b = ebroker(eparams(1.0), cent, 1.0, 0.0);
+        let o = ebar(&mut b, [1000.0; 4], 1.0, 10.005, 10.005, 0.0);
+        let m = differs_bits("stop", o[OES], 1001.0)
+            .or_else(|| differs_bits("limit", o[13], 1001.0))
+            .or_else(|| differs_bits("not refused", o[OES + 2], 0.0));
+        if m.is_some() {
+            return m;
+        }
+        let o = ebar(&mut b, [1000.0; 4], 1.0, 9.99, 10.0, 0.0);
+        let m = differs_bits("refused", o[OES + 2], 1.0).or_else(|| differs_bits("the old one rests", o[OES], 1001.0));
+        if m.is_some() {
+            return m;
+        }
+        let mut b = ebroker(eparams(0.0), cent, 1.0, 0.0);
+        let up = ebar(&mut b, [1000.0; 4], 1.0, NAN, 10.001, 0.0);
+        let down = ebar(&mut b, [1000.0; 4], -1.0, NAN, 9.999, 0.0);
+        differs_bits("buy stop up", up[OES], 1001.0).or_else(|| differs_bits("sell stop down", down[OES], 999.0))
+    }
+
+    /// `expire=2`: the entry can fill on the two bars with prices after its decision (a bar without prices doesn't
+    /// count), and is cancelled at the second one's close; `expire=1` placed while in a position never fills.
+    fn expiry() -> Option<String> {
+        let mut b = ebroker(eparams(0.0), None, 1.0, 2.0);
+        let o0 = ebar(&mut b, [10.0; 4], 1.0, NAN, 11.0, 0.0);
+        let o1 = ebar(&mut b, [NAN; 4], 0.0, NAN, NAN, 0.0);
+        let o2 = ebar(&mut b, [10.0; 4], 0.0, NAN, NAN, 0.0);
+        let o3 = ebar(&mut b, [10.0; 4], 0.0, NAN, NAN, 0.0);
+        let m = differs_bits("bars left", o0[OES + 1], 2.0)
+            .or_else(|| differs_bits("a NaN bar doesn't count", o1[OES + 1], 2.0))
+            .or_else(|| differs_bits("one left", o2[OES + 1], 1.0))
+            .or_else(|| differs_bits("expired", o3[OES], NAN))
+            .or_else(|| differs_bits("nothing pending", o3[8], 0.0));
+        if m.is_some() {
+            return m;
+        }
+        let mut b = ebroker(eparams(0.0), None, 1.0, 1.0);
+        ebar(&mut b, [10.0; 4], 1.0, NAN, 9.0, 0.0);
+        let held = ebar(&mut b, [10.0; 4], 1.0, NAN, 9.0, 0.0); // filled at the open (10 >= 9); a new stop at 9
+        let o = ebar(&mut b, [10.0; 4], 0.0, NAN, NAN, 0.0);
+        differs_bits("held", held[0], 100.0)
+            .or_else(|| differs_bits("placed in a position", held[OES], 9.0))
+            .or_else(|| differs_bits("expired while blocked", o[OES], NAN))
+    }
+
+    /// `cancel` at a close cancels the resting entry; the same close's request is then placed.
+    fn cancel() -> Option<String> {
+        let mut b = ebroker(eparams(0.0), None, 1.0, 0.0);
+        ebar(&mut b, [10.0; 4], 1.0, NAN, 11.0, 0.0);
+        let o = ebar(&mut b, [10.0; 4], 0.0, NAN, NAN, 1.0);
+        let m = differs_bits("cancelled", o[OES], NAN).or_else(|| differs_bits("no side", o[8], 0.0));
+        if m.is_some() {
+            return m;
+        }
+        let o = ebar(&mut b, [10.0; 4], -1.0, NAN, 9.0, 1.0);
+        differs_bits("then placed", o[OES], 9.0).or_else(|| differs_bits("short", o[8], -1.0))
+    }
+
+    /// An infinite stop level places nothing (it could never be reached); a stop-limit with an infinite cap off a
+    /// grid is a plain stop.
+    fn infinite_levels() -> Option<String> {
+        let mut b = ebroker(eparams(0.0), None, 1.0, 0.0);
+        let o = ebar(&mut b, [10.0; 4], 1.0, NAN, INF, 0.0);
+        let m = differs_bits("stop(inf)", o[8], 0.0);
+        if m.is_some() {
+            return m;
+        }
+        let mut b = ebroker(eparams(1.0), None, 1.0, 0.0);
+        ebar(&mut b, [10.0; 4], 1.0, INF, 10.5, 0.0);
+        let o = ebar(&mut b, [11.0, 11.5, 10.9, 11.2], 0.0, NAN, NAN, 0.0);
+        let m = differs_bits("an uncapped stop-limit at the gapped open", o[4], 11.0);
+        if m.is_some() {
+            return m;
+        }
+        // an infinite stop on a stop-limit is a NaN one: nothing placed, and no W0955 count
+        for (side, stop) in [(1.0, INF), (-1.0, -INF), (1.0, -INF), (-1.0, INF)] {
+            let mut b = ebroker(eparams(1.0), None, 1.0, 0.0);
+            let o = ebar(&mut b, [10.0; 4], side, 10.5, stop, 0.0);
+            let m = differs_bits("nothing placed", o[8], 0.0).or_else(|| differs_bits("not counted", o[OES + 2], 0.0));
+            if m.is_some() {
+                return m.map(|m| format!("stop_limit({stop}, 10.5) side {side}: {m}"));
+            }
+        }
+        None
+    }
+
+    fn entry_orders_hand_mismatch() -> Option<String> {
+        infinite_levels().or_else(stop_table)
+            .or_else(stop_limit_table)
+            .or_else(stop_limit_filled_later)
+            .or_else(stop_limit_rounding)
+            .or_else(expiry)
+            .or_else(cancel)
+    }
+
+    fn entry_orders_goldens_mismatch() -> Option<String> {
+        golden_mismatch("v19_entry_orders")
+            .or_else(|| golden_split_mismatch("v19_entry_orders", 7))
+            .or_else(crate::panel_tests::check_goldens)
+    }
+
+    #[test]
+    fn entry_orders_hand_cases() {
+        assert_eq!(entry_orders_hand_mismatch(), None);
+    }
+
+    #[test]
+    fn the_entry_orders_goldens_hold() {
+        assert_eq!(entry_orders_goldens_mismatch(), None);
+    }
+
+    #[test]
+    fn planted_entry_order_bugs_are_caught() {
+        for bug in [Bug::BuyStopRoundedDown, Bug::GapAtTheLevel, Bug::StopLimitAboveCap, Bug::StopLimitForgetsTrigger,
+                    Bug::ExpiryOnNanBars, Bug::ExpiryOffByOne] {
+            crate::panel_tests::assert_caught(bug, entry_orders_hand_mismatch);
+            crate::panel_tests::assert_caught(bug, entry_orders_goldens_mismatch);
+        }
+    }
+
+    #[test]
+    fn entry_orders_lay_out_their_params_args_and_outputs() {
+        let b = ebroker(eparams(0.0), None, 1.0, 3.0);
+        assert_eq!((b.n_out(), b.args().len()), (15 + 3, N_ARGS + 2));
+        // after margin and financing, in bit order
+        let blocks = Blocks { margin: Margin::new(&[0.5, 0.1, NAN, NAN, 0.0, 0.0]).ok(),
+                              entry_orders: EntryOrders::new(&[1.0, 0.0]).ok(), ..Blocks::default() };
+        let mut b = Broker::with_blocks(&[0; N_ARGS + 4], &eparams(0.0), None, blocks).unwrap();
+        let mut a = [NAN; N_ARGS_MAX];
+        a[..4].copy_from_slice(&[10.0; 4]);
+        a[4] = 1.0;
+        a[13] = 11.0; // the stop level comes after margin's two args
+        b.step_with_overflow(&a, &mut Overflow::default(), 0);
+        let packed = b.outputs();
+        assert_eq!(packed.len(), 15 + 5 + 3);
+        assert_eq!(packed[20], 11.0);
+        // the params are checked
+        for bad in [[3.0, 0.0], [1.0, -1.0], [1.0, 1.5], [1.0, 65_537.0], [NAN, 0.0], [1.0, INF]] {
+            assert!(EntryOrders::new(&bad).is_err(), "{bad:?}");
+        }
+        assert!(EntryOrders::new(&[2.0, 65_536.0]).is_ok());
+        assert!(EntryOrders::new(&[1.0]).is_err());
+        let ticks_off_grid = Blocks { entry_orders: EntryOrders::new(&[2.0, 0.0]).ok(), ..Blocks::default() };
+        assert!(Broker::with_blocks(&[0; N_ARGS + 2], &eparams(0.0), None, ticks_off_grid).is_err());
+        let mut rev = eparams(0.0);
+        rev[0] = 1.0;
+        let stop = Blocks { entry_orders: EntryOrders::new(&[1.0, 0.0]).ok(), ..Blocks::default() };
+        let err = Broker::with_blocks(&[0; N_ARGS + 2], &rev, None, stop).unwrap_err();
+        assert!(err.contains("reversing stop entry"), "{err}");
+        // expire and cancel alone, with a reversing market broker, are legal (they act on nothing)
+        let expiry = Blocks { entry_orders: EntryOrders::new(&[0.0, 1.0]).ok(), ..Blocks::default() };
+        assert!(Broker::with_blocks(&[0; N_ARGS + 2], &rev, None, expiry).is_ok());
+        assert!(b.check_version(16).unwrap_err().contains("needs IR 19"));
+        assert!(b.check_version(19).is_ok());
+    }
+
+    #[test]
+    fn the_flag_word_at_ir_19() {
+        for (word, bits) in [("128", 128), ("129", 129), ("140", 140), ("141", 141)] {
+            assert_eq!(parse_flag_word(word, 19), Ok(bits));
+        }
+        assert_eq!((flagged_params(128), flagged_params(141)), (N_PARAMS + 3 + 2, N_PARAMS + 3 + 3 + 6 + 5 + 2));
+    }
+
+    #[test]
+    fn an_entry_orders_broker_saves_its_stop_and_age() {
+        let p = eparams(1.0);
+        let mut b = ebroker(p, None, 1.0, 4.0);
+        ebar(&mut b, [10.0; 4], 1.0, 11.5, 11.0, 0.0);
+        ebar(&mut b, [10.0; 4], 0.0, NAN, NAN, 0.0);
+        let mut bytes = [0u8; 256];
+        let mut w = Writer::new(&mut bytes);
+        b.save(&mut w);
+        let n = w.written();
+        let mut plain = Writer::new(&mut []);
+        Broker::new(&[0; N_ARGS], &p).unwrap().save(&mut plain);
+        assert_eq!(n, plain.written() + 8 * 2, "the stop level and the age");
+        let mut again = ebroker(p, None, 1.0, 4.0);
+        again.load(&mut Reader::body(&bytes[..n])).unwrap();
+        for _ in 0..3 {
+            let x = ebar(&mut b, [10.0; 4], 0.0, NAN, NAN, 0.0);
+            let y = ebar(&mut again, [10.0; 4], 0.0, NAN, NAN, 0.0);
+            assert!(x.iter().zip(&y).all(|(a, b)| crate::panel_tests::same(*a, *b)), "{x:?} != {y:?}");
+        }
+        // an age beyond `expire` is no state a stream can be in
+        let mut bad = bytes;
+        bad[n - 8..n].copy_from_slice(&5.0f64.to_le_bytes());
+        assert!(ebroker(p, None, 1.0, 4.0).load(&mut Reader::body(&bad[..n])).is_err());
+        // nor a stop level on a broker without stops (expire alone)
+        let mut b = ebroker(p, None, 0.0, 4.0);
+        b.pend_trigger = 11.0;
+        let mut w = Writer::new(&mut bytes);
+        b.save(&mut w);
+        let n = w.written();
+        assert!(ebroker(p, None, 0.0, 4.0).load(&mut Reader::body(&bytes[..n])).is_err());
     }
 }

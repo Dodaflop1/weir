@@ -265,6 +265,19 @@ pub(crate) enum Bug {
     /// `risk()` at a distance whose division overflows (the old division): an infinite or side-flipped entry
     /// instead of none (LUC-111).
     SizedAtNonPositivePrice,
+    // entry orders (design 0036, §8)
+    /// A buy stop's level rounded down on a tick grid (a sell stop's up).
+    BuyStopRoundedDown,
+    /// A gap through a stop filled at the level instead of the open.
+    GapAtTheLevel,
+    /// A buy stop-limit that gaps past its cap filled at the open, above its limit.
+    StopLimitAboveCap,
+    /// A stop-limit that gaps past its cap and doesn't fill forgets it triggered (it rests as a stop-limit).
+    StopLimitForgetsTrigger,
+    /// A bar without prices counted toward expiry.
+    ExpiryOnNanBars,
+    /// Expiry one bar early.
+    ExpiryOffByOne,
 }
 
 #[cfg(test)]

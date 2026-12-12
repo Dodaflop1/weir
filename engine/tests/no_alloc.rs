@@ -439,13 +439,14 @@ fn each_kind_is_covered() {
     // the generator reaches every op family the tick path has
     let mut rng = Rng::new(6);
     let mut seen = std::collections::BTreeSet::new();
-    let (mut two_exits, mut fresh, mut capacity, mut margin) = (0, 0, 0, 0);
-    for i in 0..220 {
+    let (mut two_exits, mut fresh, mut capacity, mut margin, mut entry_orders) = (0, 0, 0, 0, 0);
+    for i in 0..400 {
         let text = random_program(&mut rng, KINDS[i % KINDS.len()]);
         two_exits += usize::from(text.starts_with("weir-ir 10\n")); // brokers with two exit slots (design 0016)
         fresh += usize::from(text.starts_with("weir-ir 13\n")); // `fresh` (design 0018, phase 4)
         capacity += usize::from(text.contains("\nbroker 14 ")); // capacity brokers (design 0021, IR 15)
         margin += usize::from(text.starts_with("weir-ir 16\n")); // margin and financing brokers (design 0022, IR 16)
+        entry_orders += usize::from(text.starts_with("weir-ir 19\n")); // entry orders (design 0036, IR 19)
         for line in text.lines() {
             if let Some(op) = line.split_whitespace().next() {
                 seen.insert(op.to_string());
@@ -456,6 +457,7 @@ fn each_kind_is_covered() {
     assert!(fresh >= 5, "only {fresh} generated programs read `fresh`");
     assert!(capacity >= 20, "only {capacity} generated programs have a capacity broker");
     assert!(margin >= 20, "only {margin} generated programs have a margin or financing broker");
+    assert!(entry_orders >= 20, "only {entry_orders} generated programs have an entry-orders broker");
     for op in ["scan", "trsum", "trstd", "trmax", "tema", "broker", "cs_rank", "cs_account", "portfolio", "irsum", "p2t", "lag",
                "rstd", "rmin"] {
         assert!(seen.contains(op), "no generated program uses `{op}`");

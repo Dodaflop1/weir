@@ -2645,24 +2645,39 @@ def make_multi(node, overflow=None):
 # decision bar), the bar's `volume` input and the delisting flag (`_delist`, a
 # constant false without sleeves). It has 22 outputs: the 18 below, then
 # `entry_req`, `exit_qty`, `exit2_qty` and `impact` (design 0021, §3.5).
+#
+# A broker with stop entries, stop-limit entries, expiry or cancel (design
+# 0036, phase 1) sets bit 7 of the flag word, the entry-orders bit. Its block's
+# params are the stop type (0 none, 1 an absolute stop level, 2 a stop level in
+# ticks; with a limit too, the order is a stop-limit) and `expire` (0: rest
+# until filled or replaced, else the number of bars it may fill on); its args
+# the stop level and `cancel`; its outputs `entry_stop` (the resting stop
+# level, NaN once a stop-limit has triggered and rests as a limit),
+# `entry_bars_left` (the bars a resting entry may still fill on, NaN without
+# `expire`) and `stop_limit_refused` (W0955: a stop-limit with its limit on the
+# wrong side of its stop, placed nothing on this bar).
 BROKER_OUTPUTS = ("position", "avg_price", "cash", "equity", "entry_price", "exit_price", "exit_reason",
                   "trade_pnl", "next_entry", "next_exit", "stop", "target", "entry_qty", "entry_limit", "on_close",
                   "exit2_price", "exit2_reason", "exit2_pnl", "entry_req", "exit_qty", "exit2_qty", "impact",
                   "liq_price", "maintenance", "margin_capped", "margin_clamped", "forgiven",
-                  "funding", "borrow", "carry", "borrow_refused")
+                  "funding", "borrow", "carry", "borrow_refused", "entry_stop", "entry_bars_left",
+                  "stop_limit_refused")
 ONE_EXIT_OUTPUTS, TWO_EXIT_OUTPUTS, CAPACITY_OUTPUTS = 15, 18, 22
 STOP, TARGET, EXIT, REVERSE, CLOSE, REST, LIQUIDATION = 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0  # exit_reason codes
 REVERSING_LIMIT = ("a reversing limit entry is not supported: use when_in_position=\"ignore\", or a market entry "
                    "(design 0016, §3.4)")
+REVERSING_STOP = ("a reversing stop entry is not supported: use when_in_position=\"ignore\", or a market entry "
+                  "(design 0036, D1)")
 # The broker flag word (design 0022, §5.1): param 17 when present. Bit 0 is capacity (design 0021), bit 2 margin
-# and bit 3 financing (design 0022); bits 1 and 4 belong to design 0020, 5 and 6 are reserved for design 0026.
-FLAG_WORD, FLAG_CAPACITY, FLAG_MARGIN, FLAG_FINANCING = 17, 1, 4, 8
-FLAG_KNOWN = FLAG_CAPACITY | FLAG_MARGIN | FLAG_FINANCING
-FLAG_RESERVED = ~((1 << 5) - 1)  # bits 5 and up must be 0 (bits 1-4 belong to designs 0020 and 0022)
+# and bit 3 financing (design 0022); bits 1 and 4 belong to design 0020, 5 and 6 are reserved for design 0026;
+# bit 7 is the entry orders of design 0036 (stop and stop-limit entries, expiry, cancel).
+FLAG_WORD, FLAG_CAPACITY, FLAG_MARGIN, FLAG_FINANCING, FLAG_ENTRY_ORDERS = 17, 1, 4, 8, 128
+FLAG_KNOWN = FLAG_CAPACITY | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS
+FLAG_RESERVED = ~((1 << 8) - 1)  # bits 8 and up must be 0 (bits 1, 4, 5 and 6 belong to designs 0020 and 0026)
 CAPACITY_PARAMS = 21             # 15 + the tick pair + the flag word + 3
 # design 0022 (§5.1): each set bit's params, args and outputs follow in bit order
-BLOCK_PARAMS = {FLAG_CAPACITY: 3, FLAG_MARGIN: 6, FLAG_FINANCING: 5}
-BLOCK_ARGS = {FLAG_CAPACITY: 3, FLAG_MARGIN: 2, FLAG_FINANCING: 3}
+BLOCK_PARAMS = {FLAG_CAPACITY: 3, FLAG_MARGIN: 6, FLAG_FINANCING: 5, FLAG_ENTRY_ORDERS: 2}
+BLOCK_ARGS = {FLAG_CAPACITY: 3, FLAG_MARGIN: 2, FLAG_FINANCING: 3, FLAG_ENTRY_ORDERS: 2}
 CAPACITY_OUTPUT_NAMES = BROKER_OUTPUTS[18:22]
 # margin (bit 2): the level for the next bar, the requirement at the close, and per-bar counts: an entry cut by
 # initial margin (W0914), a margin series value clamped (W0916), the deficit forgiven (deficit="forgive")
@@ -2670,6 +2685,10 @@ MARGIN_OUTPUT_NAMES = BROKER_OUTPUTS[22:27]
 # financing (bit 3): cumulative funding, borrow and carry (costs positive), and a short entry refused because its
 # borrow rate was NaN on the decision bar
 FINANCING_OUTPUT_NAMES = BROKER_OUTPUTS[27:31]
+# entry orders (bit 7, design 0036): the resting stop level, the bars a resting entry may still fill on, and a
+# stop-limit refused on this bar (W0955)
+ENTRY_ORDER_OUTPUT_NAMES = BROKER_OUTPUTS[31:34]
+MAX_EXPIRE = 1 << 16  # design 0036, D3: 1 <= expire <= 2^16
 FIRST_BLOCK_PARAM = 18
 YEAR_US_BROKER = 365.25 * 86_400_000_000.0  # design 0015's YEAR, shared by design 0022's accruals
 MIN_INITIAL = 1e-6                          # design 0022, §3.1: the smallest initial rate a series may give
@@ -2699,11 +2718,16 @@ def broker_financing(params) -> bool:
     return bool(broker_flags(params) & FLAG_FINANCING)
 
 
+def broker_entry_orders(params) -> bool:
+    """Whether a broker has stop entries, expiry or cancel (design 0036, phase 1: flag bit 7)."""
+    return bool(broker_flags(params) & FLAG_ENTRY_ORDERS)
+
+
 def broker_blocks(params) -> dict:
     """{bit: (first param, first arg)} for each set bit of the flag word, in bit order (design 0022, §5.1)."""
     flags = broker_flags(params)
     out, p, a = {}, FIRST_BLOCK_PARAM, 11
-    for bit in (FLAG_CAPACITY, FLAG_MARGIN, FLAG_FINANCING):
+    for bit in (FLAG_CAPACITY, FLAG_MARGIN, FLAG_FINANCING, FLAG_ENTRY_ORDERS):
         if flags & bit:
             out[bit] = (p, a)
             p, a = p + BLOCK_PARAMS[bit], a + BLOCK_ARGS[bit]
@@ -2738,12 +2762,14 @@ def broker_output_names(params) -> tuple:
         names += MARGIN_OUTPUT_NAMES
     if broker_financing(params):
         names += FINANCING_OUTPUT_NAMES
+    if broker_entry_orders(params):
+        names += ENTRY_ORDER_OUTPUT_NAMES
     return names
 
 
 def broker_outputs(params) -> int:
     """The broker's output count: 15 or 18 (two exit slots), plus 4 with capacity, 5 with margin, 4 with
-    financing."""
+    financing, 3 with entry orders."""
     if not broker_flags(params):
         return TWO_EXIT_OUTPUTS if broker_two_exits(params) else ONE_EXIT_OUTPUTS
     return len(broker_output_names(params))
@@ -2825,6 +2851,17 @@ class Broker:
     A bar with a NaN open/high/low/close is skipped: no fills, no decisions,
     NaN equity, state kept.
 
+    Entry orders (design 0036, phase 1, flag bit 7): a buy stop at ``S``
+    fills at the open if the bar opens at or above ``S``, else at ``S`` if
+    the high reaches it; a buy stop-limit ``(S, L)`` fills at the open if it
+    opens between them, triggers on an open above ``L`` (then rests as a
+    limit at ``L``, filling there if the low comes back), else fills at ``S``
+    if the high reaches it (sells are the mirror image). Both rest like a
+    limit (placed in a position, filled only while flat). A resting entry
+    ages by one at each close with prices after the one that placed it, and
+    is cancelled when its age reaches ``expire``; ``cancel`` cancels it at a
+    close, before that close's request is placed.
+
     The arithmetic order (``gross = (qty * pv) * (px - avg)``, ``pnl = gross -
     commission``) is part of the specification: the Rust kernel mirrors it."""
 
@@ -2839,6 +2876,7 @@ class Broker:
         self.capacity = bool(flags & FLAG_CAPACITY)
         self.margin = bool(flags & FLAG_MARGIN)
         self.financing = bool(flags & FLAG_FINANCING)
+        self.entry_orders = bool(flags & FLAG_ENTRY_ORDERS)
         self.blocks = broker_blocks(params)
         if flags:
             if len(params) != broker_param_count(params):
@@ -2869,6 +2907,15 @@ class Broker:
         if self.financing:
             at = self.blocks[FLAG_FINANCING][0]
             self.b_rate, self.k_rate, self.f_rate, self.f_every, self.bar_us = (float(x) for x in params[at:at + 5])
+        # design 0036: the stop type (0 none, 1 absolute, 2 in ticks) and `expire` (0: none)
+        self.stop_type = self.expire = 0.0
+        if self.entry_orders:
+            at = self.blocks[FLAG_ENTRY_ORDERS][0]
+            self.stop_type, self.expire = (float(x) for x in params[at:at + 2])
+            if self.stop_type not in ((0.0, 1.0, 2.0) if self.tick else (0.0, 1.0)):
+                raise ValueError(f"broker: invalid stop type {self.stop_type}")
+            if not (self.expire == 0.0 or (1.0 <= self.expire <= MAX_EXPIRE and self.expire == math.floor(self.expire))):
+                raise ValueError(f"broker: invalid expire {self.expire} (0 for none, else a whole number from 1 to 2^16)")
         self.fin = 0.0           # the open trade's financing so far (design 0022, D12)
         self.t_prev = NAN        # the last stepped bar's time
         self.g_skip = 0.0        # funding per unit on bars skipped since (a NaN price), charged on the next
@@ -2879,12 +2926,15 @@ class Broker:
         self.overflow = overflow
         if self.policy != 0.0 and self.entry_type != 0.0:
             raise ValueError(REVERSING_LIMIT)
+        if self.policy != 0.0 and self.stop_type != 0.0:
+            raise ValueError(REVERSING_STOP)
         self.n_out = broker_outputs(params)
         self.two_exits = broker_two_exits(params)
         names = broker_output_names(params)
         self.o_liq, self.o_maint, self.o_capped, self.o_clamped, self.o_forgiven = (
             (names.index(n) for n in MARGIN_OUTPUT_NAMES) if self.margin else (-1,) * 5)
         self.o_funding = names.index("funding") if self.financing else -1
+        self.o_entry_stop = names.index("entry_stop") if self.entry_orders else -1
         self.exits = 0           # exits filled in the current step (0, 1 or 2): picks the slot
         # design 0021: a rest is pending (an exit filled in part or not at all); per step, the units filled so
         # far (`u`, shared by every fill of the bar) and whether an exit was due on this bar
@@ -2897,6 +2947,8 @@ class Broker:
         self.entry_comm = 0.0
         self.pend = 0.0          # side of the entry waiting for the next open (market) or resting (limit)
         self.pend_limit = NAN    # the resting entry's limit price; NaN for a market entry
+        self.pend_trigger = NAN  # design 0036: the resting entry's stop level; NaN for a limit (or a triggered stop-limit)
+        self.age = 0.0           # design 0036: closes with prices since the resting entry was placed
         self.pend_exit = False   # a market exit waiting for the next open
         self.pend_stop = NAN     # stop/target values read at the signal bar (frozen levels)
         self.pend_target = NAN
@@ -3226,7 +3278,7 @@ class Broker:
                              else self._level(self.stop_mode, self.pend_stop, side, fill, self._stop_up(side)))
                 self.target = self._level(self.target_mode, self.pend_target, side, fill, self._target_up(side))
             out[4], out[12] = fill, q
-        self.pend, self.pend_limit = 0.0, NAN
+        self.pend, self.pend_limit, self.pend_trigger = 0.0, NAN, NAN
 
     def _close(self, px, reason, out, W=NAN, forced=False):
         """Close the position at ``px`` (before costs). A capacity broker
@@ -3304,6 +3356,8 @@ class Broker:
             out += [self._liq_level(self.m_l, self.m_s), NAN, 0.0, 0.0, 0.0]
         if self.financing:
             out += [self.cum_funding, self.cum_borrow, self.cum_carry, 0.0]
+        if self.entry_orders:
+            out += [self.pend_trigger, self._bars_left(), 0.0]  # entry_stop, entry_bars_left, stop_limit_refused
         self.exits = 0
         if _isnan(o) or _isnan(h) or _isnan(l) or _isnan(c):
             out[9] = 1.0 if self.pend_exit else 0.0
@@ -3330,7 +3384,7 @@ class Broker:
         # 1. the open, then intrabar
         brackets = False
         start = o  # design 0022: where the path after the fills starts (a limit filled inside the bar: there)
-        if self.pend != 0.0 and _isnan(self.pend_limit):
+        if self.pend != 0.0 and not self._rests():
             side = self.pend
             closed = self.qty == 0.0 or self._close(o, REVERSE, out, *self._w(w_open))
             if closed and self.qty == 0.0:
@@ -3342,12 +3396,10 @@ class Broker:
                         out[18] = r
                 self.pend = 0.0
             u_open = self.qty
-        elif self.pend != 0.0 and self.qty == 0.0:  # a resting limit entry
-            side, lim = self.pend, self.pend_limit
-            if side > 0.0:
-                raw, w = (o, w_open) if o <= lim else ((lim, w_bar) if l <= lim else (NAN, NAN))
-            else:
-                raw, w = (o, w_open) if o >= lim else ((lim, w_bar) if h >= lim else (NAN, NAN))
+        elif self.pend != 0.0 and self.qty == 0.0:  # a resting entry: a limit, a stop or a stop-limit
+            side = self.pend
+            raw = self._rest_fill(o, h, l)
+            w = w_open if raw == o else w_bar  # at the open on a gap (the open reference), else the bar's volume
             if not _isnan(raw):
                 self._open(side, raw, out, *self._w(w))
                 if raw == o:  # filled at the open; a limit filled inside the bar holds nothing across it (D10)
@@ -3427,28 +3479,37 @@ class Broker:
             trigger = self._level(self.be_mode, be_in, side, self.avg, self._stop_up(side))
             if (l < trigger) if side > 0.0 else (h > trigger):  # False for a NaN trigger
                 self.target, self.pinned = self.avg, True
+        if self.entry_orders:
+            # design 0036, §3.3: a resting entry placed at an earlier close ages by one at each close with prices,
+            # and is cancelled when its age reaches `expire`; then `cancel` cancels it, before this close's request
+            ea = self.blocks[FLAG_ENTRY_ORDERS][1]
+            if self.expire != 0.0 and self._rests():
+                self.age = self.age + 1.0
+                if self.age >= self.expire:
+                    self._drop_rest()
+            cancel_in = args[ea + 1]
+            if self._rests() and not _isnan(cancel_in) and cancel_in != 0.0:
+                self._drop_rest()
+        resting_type = self.entry_type != 0.0 or self.stop_type != 0.0
         if not _isnan(entry) and entry != 0.0 and not self.exiting:  # an exit in progress finishes first (D5)
             side = 1.0 if entry > 0.0 else -1.0
             held = 0.0 if self.qty == 0.0 else (1.0 if self.qty > 0.0 else -1.0)
             if side < 0.0 and self.financing and _isnan(args[self.blocks[FLAG_FINANCING][1] + 1]) and (
-                    self.entry_type != 0.0 or held == 0.0 or (self.policy == 1.0 and held != side)):
+                    resting_type or held == 0.0 or (self.policy == 1.0 and held != side)):
                 # design 0022 (D9): a NaN borrow rate at the decision close means the instrument can't be borrowed:
                 # the short entry is refused (a reversal too: the long is kept), and counted
                 out[self.o_funding + 3] = 1.0
-            elif self.entry_type != 0.0:  # a limit rests even while in a position, and fills once flat
-                # a buy limit is reached by a fall, a sell limit by a rise
-                lim = limit_in if self.entry_type == 2.0 else self._round_level(limit_in, self._stop_up(side))
-                if not _isnan(lim):
-                    self.pend, self.pend_limit, self.pend_stop, self.pend_target = side, lim, stop_in, target_in
+            elif resting_type:  # a limit, stop or stop-limit rests even while in a position, and fills once flat
+                self._place_rest(side, limit_in, args, out, stop_in, target_in)
             elif held == 0.0 or (self.policy == 1.0 and held != side):
                 self.pend, self.pend_stop, self.pend_target = side, stop_in, target_in
-        if (self.financing and self.pend < 0.0 and not _isnan(self.pend_limit)
+        if (self.financing and self.pend < 0.0 and self._rests()
                 and _isnan(args[self.blocks[FLAG_FINANCING][1] + 1])):
             # a short limit resting from an earlier bar can't fill while the instrument isn't borrowable (D9): the
             # rate read at this close is the one its next fill would rely on, so it is cancelled here, and counted
-            self.pend, self.pend_limit = 0.0, NAN
+            self._drop_rest()
             out[self.o_funding + 3] = 1.0
-        market_entry = self.pend != 0.0 and _isnan(self.pend_limit)
+        market_entry = self.pend != 0.0 and not self._rests()
         if not market_entry and self.qty != 0.0 and not _isnan(exit_) and exit_ != 0.0:
             self.pend_exit = True
 
@@ -3465,7 +3526,65 @@ class Broker:
         if self.financing:
             o_f = self.o_funding
             out[o_f], out[o_f + 1], out[o_f + 2] = self.cum_funding, self.cum_borrow, self.cum_carry
+        if self.entry_orders:
+            out[self.o_entry_stop], out[self.o_entry_stop + 1] = self.pend_trigger, self._bars_left()
         return out
+
+    # --- design 0036, phase 1: stop and stop-limit entries, expiry and cancel ----------
+    def _rests(self) -> bool:
+        """Whether the pending entry is a resting one (a limit, a stop or a stop-limit), not a market entry."""
+        return self.pend != 0.0 and not (_isnan(self.pend_limit) and _isnan(self.pend_trigger))
+
+    def _drop_rest(self) -> None:
+        self.pend, self.pend_limit, self.pend_trigger = 0.0, NAN, NAN
+
+    def _bars_left(self) -> float:
+        """The bars a resting entry may still fill on (``expire - age``), NaN without one or without ``expire``."""
+        return self.expire - self.age if self.expire != 0.0 and self._rests() else NAN
+
+    def _rest_fill(self, o, h, l):
+        """The raw fill price of the resting entry on this bar (§3.2), or NaN: a limit (0014 phase 5), a stop
+        (at the open on a gap through it, else at the level), or a stop-limit, which an open beyond its limit
+        triggers into a limit at that limit (it then fills there if the bar comes back to it). For a buy; a sell
+        is the mirror image."""
+        side, stop, lim = self.pend, self.pend_trigger, self.pend_limit
+        buy = side > 0.0
+        if not _isnan(stop) and not _isnan(lim) and (o > lim if buy else o < lim):
+            self.pend_trigger = stop = NAN  # triggered: from here on a limit at `lim`
+        if _isnan(stop):  # a limit
+            if buy:
+                return o if o <= lim else (lim if l <= lim else NAN)
+            return o if o >= lim else (lim if h >= lim else NAN)
+        if buy:  # a stop, or a stop-limit opening at or below its limit
+            return o if o >= stop else (stop if h >= stop else NAN)
+        return o if o <= stop else (stop if l <= stop else NAN)
+
+    def _place_rest(self, side, limit_in, args, out, stop_in, target_in) -> None:
+        """This close's resting entry request (§3.2): levels on the grid the way price must move to reach them
+        (a buy stop up, a buy limit down; the stop first, then the limit), a NaN level places nothing, and a
+        stop-limit whose limit is on the wrong side of its stop places nothing and is counted (W0955), unless
+        only the rounding put it there: then the limit is the rounded stop. An infinite stop level places nothing
+        too."""
+        lim = stop = NAN
+        if self.stop_type != 0.0:
+            stop_raw = args[self.blocks[FLAG_ENTRY_ORDERS][1]]
+            stop = stop_raw if self.stop_type == 2.0 else self._round_level(stop_raw, side > 0.0)
+        if self.entry_type != 0.0:
+            lim = limit_in if self.entry_type == 2.0 else self._round_level(limit_in, self._stop_up(side))
+        if self.stop_type != 0.0 and self.entry_type != 0.0 and abs(stop) < math.inf and not _isnan(lim):
+            s_px = self._price(stop_raw) if self.stop_type == 2.0 else stop_raw
+            l_px = self._price(limit_in) if self.entry_type == 2.0 else limit_in
+            if l_px < s_px if side > 0.0 else l_px > s_px:
+                out[self.o_entry_stop + 2] = 1.0
+                return
+            if lim < stop if side > 0.0 else lim > stop:  # only the rounding crossed them
+                lim = stop
+        # a stop level that is NaN or infinite places nothing (an infinite one could never be reached); a limit keeps
+        # 0014's rule (NaN places nothing), so a stop-limit with an infinite cap off a grid is a plain stop
+        if (self.stop_type != 0.0 and not abs(stop) < math.inf) or (self.entry_type != 0.0 and _isnan(lim)):
+            return
+        self.pend, self.pend_limit, self.pend_trigger = side, lim, stop
+        self.pend_stop, self.pend_target, self.age = stop_in, target_in, 0.0
 
     def _with_level(self, side, stop):
         """(the adverse level the path checks, whether it is the liquidation level ``L``): the bracket stop or
@@ -3508,13 +3627,21 @@ class Broker:
             self.exiting = r.bool()
         for name in self._extra_state():
             setattr(self, name, r.f64())
+        if self.entry_orders:
+            # design 0036: no state a stream can be in otherwise (Rust's `Broker::load` checks the same)
+            r.check(0.0 <= self.age <= self.expire and self.age == math.floor(self.age),
+                    "a broker's resting entry age out of range")
+            r.check(self.stop_type != 0.0 or _isnan(self.pend_trigger), "a stop level on a broker without stops")
 
     _MARGIN_STATE = ("i_l", "i_s", "m_l", "m_s")  # the rates read at the last close
     _FINANCING_STATE = ("fin", "t_prev", "g_skip", "cum_funding", "cum_borrow", "cum_carry")
+    _ENTRY_ORDER_STATE = ("pend_trigger", "age")  # design 0036: the resting stop level and the entry's age
 
     def _extra_state(self) -> tuple:
-        """Design 0022's state, after design 0021's, in bit order: only for brokers with those blocks."""
-        return (self._MARGIN_STATE if self.margin else ()) + (self._FINANCING_STATE if self.financing else ())
+        """Designs 0022's and 0036's state, after design 0021's, in bit order: only for brokers with those
+        blocks."""
+        return ((self._MARGIN_STATE if self.margin else ()) + (self._FINANCING_STATE if self.financing else ())
+                + (self._ENTRY_ORDER_STATE if self.entry_orders else ()))
 
 
 # --- the portfolio broker (design 0015) ----------------------------------------

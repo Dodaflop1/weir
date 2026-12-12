@@ -159,6 +159,27 @@ gaps in each lane's rows. The planted bugs of design 0022 in
 snapshots every seven rows) or by that file's hand cases. `v16_future` became
 `v17_future` when IR 16 was added.
 
+`v19_entry_orders` and `v19_entry_orders_panel` are design 0036's entry
+orders (phase 1): IR 19, whose `broker` line carries the flag word with bit 7
+set (two params, the stop type and `expire`, and two args, the stop level and
+`cancel`), with its three outputs (`entry_stop`, `entry_bars_left`,
+`stop_limit_refused`) after the broker's others. One program and data each
+(`tests/entry_orders_golden_program.py`, which `tests/test_entry_orders.py`
+checks still describes these files and holds the cases below).
+`v19_entry_orders` is one instrument on a quarter grid: a stop-limit entry of
+either side with off-grid levels, limits on the wrong side of their stop
+(W0955) and limits that cross their stop only by rounding, caps far away (a
+plain stop's fills), `expire=3`, a `cancel` series, brackets from the fill,
+persistent gaps through both levels (stop-limits triggered past their cap,
+resting as limits and filled bars later), and bars without prices while an
+entry rests. `v19_entry_orders_panel` is a `.panel-golden`: a buy stop good
+for the next bar (`expire=1`) on five instruments, sized by risk, with a
+lane listing late, lanes delisting and gaps. The planted bugs of design 0036
+in `engine/src/broker.rs` must be caught by them (`v19_entry_orders` is also
+split by snapshots every seven rows). IR 17 and 18 are reserved for other
+designs: `v17_reserved` pins their refusal, and `v17_future` became
+`v20_future`.
+
 `snapshots/rolling_phase1.weir-state` was written by the Python engine of
 design 0019's phase 1 (main before LUC-103, when only Python ran these ops)
 after 230 rows of `v14_rolling`'s data; `rolling_phase1.ticks` holds the rows
