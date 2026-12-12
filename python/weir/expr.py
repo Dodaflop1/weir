@@ -16,6 +16,7 @@ import linecache
 import math
 import numbers
 import re
+from fractions import Fraction
 
 import numpy as np
 
@@ -390,7 +391,7 @@ class _Ewm:
         kw = dict(kw or {})
         self.refused = bool(args)
         if args:
-            report(Diagnostic("W0301", f"`ewm({', '.join(repr(a) for a in args)})`: a positional argument is ambiguous",
+            report(Diagnostic("W0301", f"`ewm({', '.join(_short(a) for a in args)})`: a positional argument is ambiguous",
                               loc, "positional argument", _positional_ewm_hints(args[0])))
         if "min_periods" in kw and _is_count(kw["min_periods"]) and kw["min_periods"] in (0, 1):
             del kw["min_periods"]
@@ -430,21 +431,34 @@ class _Ewm:
         return ema(self.x, self.span, halflife=self.halflife, t=self.times)
 
 
+def _short(v) -> str:
+    """``repr(v)``, or its length for a number too long to quote in a message."""
+    text = repr(v)
+    return text if len(text) <= 24 else f"<a {len(text)}-digit number>" if isinstance(v, numbers.Integral) else \
+        f"{text[:20]}..."
+
+
 def _positional_ewm_hints(v) -> list:
-    """W0301's help for ``ewm(v)``: both readings of ``v``, in the value written (LUC-127)."""
-    head = (f"in pandas, `ewm({v!r})` means `com={v!r}`; Weir used to read it as `span={v!r}`, a different average, "
+    """W0301's help for ``ewm(v)``: both readings of ``v``, in the value written, in exact arithmetic (LUC-127).
+    A span must also be a valid window (a whole number from 1 to below 2^53)."""
+    w = _short(v)
+    head = (f"in pandas, `ewm({w})` means `com={w}`; Weir used to read it as `span={w}`, a different average, "
             "so it is refused rather than silently giving one of them")
-    whole = _is_count(v) and math.isfinite(v) and float(v).is_integer()
-    if whole and v >= 1:
-        old = f"write the keyword: `ewm(span={int(v)})` for Weir's old meaning"
+    general = "Weir's span is a whole number of ticks, from 1 to below 2^53; pandas' `com=c` (at least 0) is " \
+              "`span = 2·c + 1`"
+    try:
+        c = Fraction(v) if _is_count(v) else None  # bools aren't counts; NaN and infinities raise
+    except (ValueError, OverflowError, TypeError):
+        c = None
+    if c is None or c < 0:
+        return [head, general]
+    old = (f"write the keyword: `ewm(span={c})` for Weir's old meaning" if c.denominator == 1 and 1 <= c < MAX_EXACT
+           else "Weir's span is a whole number of ticks, from 1 to below 2^53")
+    span = 2 * c + 1
+    if span.denominator == 1 and span < MAX_EXACT:
+        new = f"pandas' `com={w}` is `ewm(span={span})` (`span = 2·com + 1`)"
     else:
-        old = "Weir's span is a whole number of ticks, at least 1"
-    if _is_count(v) and math.isfinite(v) and v >= 0:
-        span = 2 * float(v) + 1
-        new = (f"pandas' `com={v!r}` is `ewm(span={int(span)})` (`span = 2·com + 1`)" if span.is_integer() else
-               f"pandas' `com={v!r}` is `span={span:g}` (`span = 2·com + 1`), which isn't a whole number of ticks")
-    else:
-        new = "pandas' `com=c` (at least 0) is `span = 2·c + 1`"
+        new = f"pandas' `com={w}` would be `span = 2·com + 1`, which isn't a valid span"
     return [head, f"{old}; {new}"]
 
 
@@ -1017,6 +1031,9 @@ def _pow(x, k, loc) -> Expr:
     return Expr("pow", (x,), (k,), x.ty.pow(k), loc)
 
 
+MAX_EXACT = 2 ** 53  # the first whole number a float parameter can't hold with its neighbours
+
+
 def _window(n, fname: str, loc, minimum: int = 1, what: str = "window") -> int | None:
     if isinstance(n, Expr):
         report(Diagnostic("W0301", f"`{fname}` {what} must be a constant, not a series", loc,
@@ -1036,6 +1053,10 @@ def _window(n, fname: str, loc, minimum: int = 1, what: str = "window") -> int |
         extra = " (sample std/var need at least 2 points)" if minimum == 2 else ""
         report(Diagnostic("W0301", f"`{fname}` {what} must be at least {minimum}{extra}, found {n}", loc,
                           f"{what} = {n}", [f"use a {what} of {minimum} or more"]))
+        return None
+    if n >= MAX_EXACT:  # a parameter is a float: such a window would be rounded (or overflow), and never fill
+        report(Diagnostic("W0301", f"`{fname}` {what} is too large: {n}", loc, f"{what} = {n}",
+                          [f"a {what} counts ticks and must be below 2^53"]))
         return None
     return n
 
@@ -2060,7 +2081,9 @@ def rolling_skew(x, n) -> Expr:
 
     A ratio whatever the unit of ``x``. NaN until ``n`` ticks have been seen, while
     a NaN is inside the window, and on a window of identical values (pandas gives
-    0 there). O(n) per tick: two compensated passes, as ``rolling_meandev``."""
+    0 there). Within 1e-12 (absolute) of exact arithmetic, near-flat windows and
+    extreme scales included, and never past its bound, ``|skew| <= sqrt(n)``. O(n)
+    per tick: compensated passes over the window, as ``rolling_meandev``."""
     return _moment(MOMENT_SKEW, x, n, caller_loc())
 
 
@@ -2068,7 +2091,8 @@ def rolling_skew(x, n) -> Expr:
 def rolling_kurt(x, n) -> Expr:
     """Excess kurtosis over the last ``n`` ticks, bias-corrected as pandas' ``rolling(n).kurt()`` (``n >= 4``).
 
-    The same rules as ``rolling_skew``; a window of identical values is NaN (pandas gives -3)."""
+    The same rules as ``rolling_skew``; a window of identical values is NaN (pandas gives -3), and the result
+    stays within its bounds, ``-2(n-1)/(n-3) <= kurt <= n``."""
     return _moment(MOMENT_KURT, x, n, caller_loc())
 
 

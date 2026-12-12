@@ -378,9 +378,28 @@ class PandasSettings(unittest.TestCase):
         text = str(e.exception)
         self.assertEqual(e.exception.codes, ["W0301"])  # one error, not a second one about the span
         self.assertIn("ewm(2.5)", text)
-        self.assertIn("a whole number of ticks, at least 1", text)
+        self.assertIn("a whole number of ticks, from 1 to below 2^53", text)
         self.assertIn("`com=2.5` is `ewm(span=6)`", text)
         self.assertNotIn("ewm(span=2.5)", text)
+
+        # exact arithmetic, huge values, and values that are no span at all
+        for src, parts in (("2**53", ["isn't a valid span", "below 2^53"]),
+                           ("2**52 - 1", ["ewm(span=4503599627370495)", "ewm(span=9007199254740991)"]),
+                           ("10**400", ["a 401-digit number"]), ("1e300", ["isn't a valid span"]),
+                           ("True", ["`com=c` (at least 0)"]), ("float('nan')", ["`com=c` (at least 0)"]),
+                           ("-1", ["`com=c` (at least 0)"])):
+            ns = {"Price": Price}
+            exec(f"def f(close: Price):\n    return close.ewm({src}).mean()", ns)
+            with self.subTest(src), self.assertRaises(WeirError) as e:
+                Signal(ns["f"])
+            self.assertEqual(e.exception.codes, ["W0301"])
+            for part in parts:
+                self.assertIn(part, str(e.exception))
+            self.assertLess(max(len(line) for line in str(e.exception).splitlines()), 400)
+
+        def huge_span(close: Price):
+            return close.ewm(span=10**400).mean()
+        self.assertEqual(codes(huge_span), ["W0301"])
 
         @signal
         def keyword(close: Price):
