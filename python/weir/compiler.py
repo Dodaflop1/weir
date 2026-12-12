@@ -22,7 +22,7 @@ from functools import cached_property
 
 import numpy as np
 
-from . import clock, engine_py, events, frames, panel, ticks
+from . import checks, clock, engine_py, events, frames, panel, ticks
 from .diagnostics import Diagnostic, Loc, WeirError
 from .expr import (_TA_USES, _TIME_INPUTS, _TRACES, CALENDAR_FIELDS, CO_KINDS, INTERPOLATIONS, RANK_METHODS, ROLLING_0019,
                    TIMEZONES, Expr, _as_float, _poison, _tick_mismatch, _tick_size_error, report)
@@ -1006,24 +1006,15 @@ class Signal:
 
     # --- execution --------------------------------------------------------------
     def _columns(self, data, cols) -> tuple[list[np.ndarray], object]:
+        """One instrument's input arrays, in input order, and the frame's index."""
+        return self._read(data, cols)[:2]
+
+    def _read(self, data, cols) -> tuple:
+        """``(arrays, index, src)``: ``_columns``, with every column of the data by name."""
         if panel.kind(data, cols) is not None:
             raise TypeError(f"`{self.name}`: panel input (several instruments) goes to `backtest(panel)`, or "
                             "to a live panel: `live(universe=[...])` and its `warmup(panel)`")
-        index = None
-        src = {}
-        if data is not None:
-            kind = frames.frame_kind(data)
-            if kind is not None:  # Polars / Arrow: no index; results come back in the same library
-                index = frames.Native(kind)
-                src = frames.frame_columns(data, kind)
-            elif hasattr(data, "columns") and hasattr(data, "index"):  # pandas DataFrame
-                index = data.index
-                src = {c: data[c] for c in data.columns}
-            elif isinstance(data, dict):
-                src = dict(data)
-            else:
-                raise TypeError("pass a pandas or Polars DataFrame, a pyarrow Table or RecordBatch, a dict of "
-                                "arrays, or keyword arrays")
+        src, index = frames.source(data)
         src.update(cols)
         arrays = []
         for name, ty in self.inputs:
@@ -1051,7 +1042,7 @@ class Signal:
         lengths = {len(a) for a in arrays}
         if len(lengths) > 1:
             raise ValueError(f"inputs have different lengths: { {n: len(a) for (n, _), a in zip(self.inputs, arrays)} }")
-        return arrays + self._derived_columns(arrays), index
+        return arrays + self._derived_columns(arrays), index, src
 
     def _derived_columns(self, arrays) -> list:
         """The calendar fields, computed from the timestamp inputs (already in us)."""
@@ -1145,8 +1136,13 @@ class Signal:
 
     def _prepare_single(self, data, cols) -> "Layout":
         cols, tables = self._split_events(cols, single=True)
-        arrays, index = self._columns(data, cols)
-        return Layout(None, arrays, index, events=None if tables is None else [("global", tb) for tb in tables])
+        arrays, index, src = self._read(data, cols)
+        layout = Layout(None, arrays, index, events=None if tables is None else [("global", tb) for tb in tables])
+        if self._fills_bars:
+            clock_name = checks.bar_clock([n for n, ty in self.inputs if ty.is_time], self._time_name, src, index)
+            us = arrays[[n for n, _ in self.inputs].index(clock_name)] if clock_name is not None else None
+            layout.cache["checks"] = checks.DataChecks.single(src, self._price_inputs(), index, clock_name, us)
+        return layout
 
     def _prepare_panel(self, kind, data, cols, warn_level: int = 4) -> "Layout":
         """A panel's layout; ``warn_level`` is the stack level W0901 / W0902 are reported at."""
@@ -1179,10 +1175,26 @@ class Signal:
         # the long layout (LUC-57): the present cells only, timestamp-major, never a timestamps x instruments grid
         columns, t, lane, cells = panel.to_engine(g, arrays)
         layout = Layout(kind, columns, None, long, g, engine=(t, lane, cells))
+        if self._fills_bars:
+            layout.cache["checks"] = checks.DataChecks(long.src, self._price_inputs(), checks.Where.of_panel(long, g))
         if tables is not None:
             layout.events = [self._lane_events(decl, tb, g, warn_level)
                              for (_, decl), tb in zip(self.event_inputs, tables)]
         return layout
+
+    # --- data checks (design 0028): a program that fills on bars checks them once per layout ------------------
+    _fills_bars = False  # strategies and portfolios; a signal checks nothing (it may not even run on bars)
+
+    def _price_inputs(self) -> list:
+        return [n for n, _ in self.inputs if n in checks.OHLC]
+
+    def _data_warnings(self, layout: "Layout") -> None:
+        """W0930-W0933, from the checks made when ``layout`` was laid out, warned after the engine has run (with
+        W0934, which reads the run). A sweep warns from them for each setting that shares the layout, as each
+        setting run alone would."""
+        dc = layout.cache.get("checks")
+        for f in dc.bars if dc is not None else ():
+            checks.warn(f)
 
     @staticmethod
     def _lane_events(decl, table, g, warn_level):
@@ -1230,21 +1242,24 @@ class Signal:
         (timestamp, instrument), or one wide frame per input. Each instrument
         runs on its own rows, with its own state. Returns a Series (a
         DataFrame for several outputs) indexed by (timestamp, instrument)."""
-        res, long, _g = self._run_panel(kind, data, cols, engine)
+        res, layout = self._run_panel(kind, data, cols, engine)
         import pandas as pd
+        index = layout.long.index
         if self.output_names is None:
-            return pd.Series(res[0], index=long.index, name=self.name)
-        return pd.DataFrame(res.T, columns=list(self.output_names), index=long.index, copy=False)
+            return pd.Series(res[0], index=index, name=self.name)
+        return pd.DataFrame(res.T, columns=list(self.output_names), index=index, copy=False)
 
     def _panel_defaults(self, long, g) -> None:
         """Inputs a panel may leave out, added to ``long.src`` (strategies: the delisting flags)."""
 
     def _run_panel(self, kind, data, cols, engine):
-        """The panel backtest proper: ``(outputs (k, R) per long row, long table, grid)``."""
+        """The panel backtest proper: ``(outputs (k, R) per long row, the layout)``."""
         eng = _engine(engine, self.ir)
         self._program(eng)
         layout = self._prepare_panel(kind, data, cols, warn_level=5)
-        return self._run(layout, eng), layout.long, layout.g  # (k, R): in the long rows' order
+        out = self._run(layout, eng)  # (k, R): in the long rows' order
+        self._data_warnings(layout)
+        return out, layout
 
     def _panel_warnings(self, g, stacklevel: int = 4) -> None:
         """W0901 (probably survivor-only data) and, for a program with `cs_*`

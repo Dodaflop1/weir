@@ -771,6 +771,79 @@ against the default, `open_from="decision"`, which reads a volume known at the
 decision close. Every backtest with it warns, and `live()` refuses it."""
 
 
+_DATA_CHECKS = """A strategy or portfolio backtest checks the bars it fills on once, when it
+lays out its data (a sweep: once per data layout), and warns once per code
+with the count and the first bar. Signal backtests check nothing.
+`weir.check_data(data)` runs the same checks and returns a report instead
+(design 0028). A warning never changes a result. Silence a code with
+`warnings.filterwarnings("ignore", message="{code}")`."""
+
+
+EXPLANATIONS["W0930"] = """Runtime warning: two bars of one instrument at the same timestamp.
+
+Bars are intervals: two bars at one time are usually a file appended twice,
+or bars stamped in local time across a daylight-saving change (the hour
+repeats when the clocks go back). Ticks may share a microsecond (design 0003),
+so only programs that fill on bars check this, and only one instrument's
+data: a panel already refuses a duplicate (timestamp, instrument) pair. Drop
+the duplicates, or stamp the bars in UTC.
+
+""" + _DATA_CHECKS.format(code="W0930")
+
+
+EXPLANATIONS["W0931"] = """Runtime warning: bars whose high is below their low.
+
+No trade can print such a bar, so a stop or limit filled "inside" it is
+meaningless. Usually the columns are swapped, or the bar was assembled from two
+sources. Fix or drop these bars.
+
+""" + _DATA_CHECKS.format(code="W0931")
+
+
+EXPLANATIONS["W0932"] = """Runtime warning: an open or close outside the bar's [low, high].
+
+The open and close are trades inside the bar, so they lie between its low and
+high (equal is fine: a close at the high, a flat bar). Usually the high and
+low come from a different session or source than the open and close (regular
+hours against extended, one vendor against another). Rebuild the bars from one
+source. A bar whose high is below its low is W0931's, not this one's.
+
+""" + _DATA_CHECKS.format(code="W0932")
+
+
+EXPLANATIONS["W0933"] = """Runtime warning: a price that isn't positive and finite.
+
+An open, high, low or close of zero, below zero, or infinite: usually a
+vendor's placeholder for a missing bar. A missing price (NaN) is not flagged:
+the engines already treat it as a missing bar. Some series really go to zero
+or below (spreads, rates, difference-adjusted futures, WTI in April 2020): for
+those, silence this code.
+
+""" + _DATA_CHECKS.format(code="W0933")
+
+
+EXPLANATIONS["W0934"] = """Runtime warning: fills on bars with zero or missing volume.
+
+After a strategy or portfolio backtest on data with a `volume` column, every
+fill that happened (entries, exits, second exits, rebalances, delisting
+closes, liquidations) on a bar whose own volume is NaN, zero or negative is
+counted: nothing traded there, so the fill price is a vendor's placeholder,
+often the previous close. The warning gives the count, the share of all fills,
+how many were forced (delisting closes and liquidations) and the first one.
+It reads the fill bar's volume after the run, as a report, never as a fill
+rule, so it is not lookahead.
+
+Without `capacity=`, pass `capacity=Capacity(...)` to refuse such fills
+(design 0021). With it, fills inside a bar or at its close on such a bar are
+already refused (W0912) and never counted here: what is left are open fills,
+sized by the decision bar's volume (0021 D1), and forced closes, which
+`capacity=` doesn't refuse. Drop the bars if no trade could have happened
+there. Pre-market bars with volume 0 are normal; they matter only when a fill
+lands on one. Once per backtest; in a sweep, once per code with the settings
+that gave it. Silence it with
+`warnings.filterwarnings("ignore", message="W0934")`."""
+
+
 EXPLANATIONS["W0918"] = """Runtime warning: an event table that looks wrong.
 
 Weir can't know whether a vendor's `known_at` is honest (design 0023, §3.6),

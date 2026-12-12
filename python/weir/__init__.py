@@ -15,6 +15,7 @@ compile errors.
 """
 
 from . import research
+from .checks import CheckReport, check_data
 from .compiler import IR, LiveSignal, Signal, signal
 from .diagnostics import EngineWarning, WeirError, WeirWarning, explain_error
 from .live import load_state
@@ -74,4 +75,5 @@ __all__ = [
     "units", "contracts", "notional", "percent_of_equity", "risk",
     "portfolio", "Portfolio", "Weights", "PortfolioResult",
     "sweep", "SweepResult", "Returns",
+    "check_data", "CheckReport",
 ]
