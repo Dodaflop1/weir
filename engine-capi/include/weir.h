@@ -321,7 +321,8 @@ int weir_panel_stream_last_error(const WeirPanelStream *s, WeirTickError *detail
  * fingerprint, under a checksum. A stream restored from it continues bit for
  * bit as the stream that took it would have, so a live process can restart
  * without replaying its history. The format is in docs/rust.md; it is the
- * same from Rust, C and (later) Python, on every platform. */
+ * same from Rust, C and Python (`live.save_state`, `weir.load_state`), on
+ * every platform. */
 
 /* Snapshot a stream, in two calls. First with `buf` NULL: writes the
  * snapshot's size to *len and returns WEIR_OK. Then with a buffer of `cap`

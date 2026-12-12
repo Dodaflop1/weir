@@ -564,7 +564,14 @@ _CONTEXTS: dict = {}
 _LOCAL_TOP: dict = {}  # token -> min-heap of the best (sharpe, -row) keys this process has run
 
 
+def _quiet_engine_warning() -> None:
+    """A worker never repeats the parent's warning that the Rust engine didn't load (the parent gave it)."""
+    from . import engine_rust
+    engine_rust._warned = True
+
+
 def _init_worker(ctx) -> None:
+    _quiet_engine_warning()
     _CONTEXTS[ctx.token] = ctx
 
 
@@ -576,6 +583,7 @@ def _init_worker_from_file(path) -> None:
     on Windows and Python 3.11 the parent holds that pipe's read end while it
     writes. A context larger than the pipe's buffer (the data is in it) then
     blocks the parent for ever if the worker dies first (an unguarded script)."""
+    _quiet_engine_warning()
     with open(path, "rb") as f:
         ctx = pickle.load(f)
     _CONTEXTS[ctx.token] = ctx
@@ -985,6 +993,9 @@ class _Dispatcher:
                                f"{_MAIN_GUARD}")
         if self.method != "fork":
             _check_picklable(ctx, self.method)
+        if ctx.engine in (None, "auto"):
+            from . import engine_rust
+            engine_rust.available()  # the fallback warning, once, here in the parent: the workers don't repeat it
         self.capture = True
         if self.method == "fork":  # inherited, never pickled
             return ProcessPoolExecutor(self.n, mp_context=mp.get_context(self.method), initializer=_init_worker,

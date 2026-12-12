@@ -225,6 +225,42 @@ class Signals(unittest.TestCase):
                 self.assertTrue((ny[res.trades.exit_bar.to_numpy() - 1].dayofweek == 4).all())
 
 
+class TzAwareColumn(unittest.TestCase):
+    """LUC-130: a tz-aware `t` column (a Series) went through `Series.tz_convert`, which converts the index,
+    and raised "index is not a valid DatetimeIndex". It reads like the same timestamps as an index."""
+
+    def frames(self):
+        idx = pd.date_range("2024-03-01", periods=60, freq="1h", tz="UTC")
+        px = 100 + np.cumsum(np.random.default_rng(3).normal(0, 1, len(idx)))
+        df = pd.DataFrame({"open": px, "high": px + 1, "low": px - 1, "close": px}, index=idx)
+        return df, df.reset_index(names="t"), df.tz_convert("America/New_York").reset_index(names="t")
+
+    def test_a_signal(self):
+        @signal
+        def h(t: Time, close: Price) -> Ratio:
+            return hour(t, "UTC") + close / close
+
+        on_index, utc_col, ny_col = self.frames()
+        for engine in ENGINES:
+            want = h.backtest(on_index, engine=engine).to_numpy()
+            for col in (utc_col, ny_col):
+                with self.subTest(engine=engine, tz=str(col["t"].dt.tz)):
+                    self.assertTrue(np.array_equal(h.backtest(col, engine=engine).to_numpy(), want))
+
+    def test_a_strategy(self):
+        @strategy
+        def st(t: Time, open: Price, high: Price, low: Price, close: Price):
+            return Orders(entry=where(hour(t, "UTC") == 10.0, 1.0, 0.0), exit=hour(t, "UTC") == 15.0)
+
+        on_index, utc_col, ny_col = self.frames()
+        for engine in ENGINES:
+            want = st.backtest(on_index, engine=engine).bars.to_numpy()
+            for col in (utc_col, ny_col):
+                with self.subTest(engine=engine, tz=str(col["t"].dt.tz)):
+                    got = st.backtest(col, engine=engine).bars.to_numpy()
+                    self.assertTrue(np.array_equal(got, want, equal_nan=True))
+
+
 class TypeRules(unittest.TestCase):
     def test_valid_time_arithmetic(self):
         @signal

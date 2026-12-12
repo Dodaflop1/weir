@@ -589,6 +589,18 @@ doesn't warn. A program built again by calling the factory isn't known to come
 from a sweep and doesn't warn either."""
 
 
+EXPLANATIONS["W0244"] = """Runtime warning: `session_close(..., calendar=)` never fires on these rows.
+
+`session_close(t, bar=, calendar=)` is true on the first bar of a session
+whose end, its start plus `bar=`, reaches that session's close. A backtest
+whose rows span at least one of the calendar's closes warns once when no row
+can do that: none is inside a session (daily bars stamped at midnight, or at
+the close), or none reaches the close (`bar=` shorter than the rows'
+spacing). A row's timestamp is its bar's start; check it, and `bar=`. A
+slice that spans no close (one morning) doesn't warn, and live updates
+don't either."""
+
+
 EXPLANATIONS["W0909"] = """Runtime warning: base bars straddle a timeframe's bucket boundary.
 
 A timeframe (design 0018) puts each base row in the bucket containing its
@@ -606,15 +618,22 @@ fix `bar=`. The warning names the first such row."""
 
 EXPLANATIONS["W0910"] = """Runtime warning: an account was ruined (its equity reached zero or below).
 
-Weir's strategy brokers have no margin call or liquidation, so equity can go
-below zero: a short with no stop on a coin that keeps rising, or a fixed-size
-entry larger than what is left. Returns stop meaning anything there (from
--$10,000 to -$20,000 would read as +100%), so `stats()` counts the account as
-ruined at the first bar at or below zero: that bar's return is -100%, nothing
-after it counts, the max drawdown is -100%, and `stats()["ruined"]` names the
-bar. `return_pct` is still the true final equity. A real broker would have
-liquidated the position earlier, at a loss Weir doesn't model. Size entries
-from equity, or add a stop, if the account should not be able to go below
+Without `margin=`, a strategy's broker has no margin call or liquidation, so
+equity can go below zero: a short with no stop on a coin that keeps rising, or
+a fixed-size entry larger than what is left. Returns stop meaning anything
+there (from -$10,000 to -$20,000 would read as +100%), so `stats()` counts the
+account as ruined at the first bar at or below zero: that bar's return is
+-100%, nothing after it counts, the max drawdown is -100%, and
+`stats()["ruined"]` names the bar. `return_pct` is still the true final
+equity. A real broker would have liquidated the position earlier.
+
+With `margin=Margin(...)` (design 0022) the broker does that: it liquidates a
+position when its equity reaches the maintenance requirement (exit reason
+`liquidation`). With the default `deficit="owe"` an account can still go below
+zero: on a gap that opens past the bankruptcy price, or from a liquidated
+position's funding for the rest of its bar. `deficit="forgive"` floors the
+equity at zero at the liquidation. Size entries from equity,
+add a stop, or add `margin=`, if the account should not be able to go below
 zero."""
 
 
@@ -794,6 +813,11 @@ change where the definitions differ. The changelog records each fix."""
 
 class WeirWarning(UserWarning):
     """A runtime warning from a backtest, e.g. W0901 (probably survivor-only data)."""
+
+
+class EngineWarning(RuntimeWarning):
+    """The Rust engine could not be loaded, so Weir runs on the Python reference
+    engine. Not a `WeirWarning`: ignoring those doesn't hide it."""
 
 
 def explain_error(code: str) -> str:

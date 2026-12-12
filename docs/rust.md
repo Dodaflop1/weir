@@ -13,7 +13,7 @@ The crate is [on crates.io](https://crates.io/crates/weir-signals) with the same
 
 ```toml
 [dependencies]
-weir-signals = "0.6"
+weir-signals = "0.7"
 ```
 
 Its API documentation is on [docs.rs](https://docs.rs/weir-signals).
@@ -31,7 +31,7 @@ mean_rev.save("mean_rev.weir-ir")   # writes the file
 text = mean_rev.saved_ir()          # the same text, as a string
 ```
 
-`@strategy` objects save the same way. From Rust they produce the broker's 15 named per-bar outputs (`position`, `avg_price`, `cash`, `equity`, ..., `next_entry`, `stop`, `target`); the trade list, intents and `stats()` are derived from those in Python and aren't available from Rust yet.
+`@strategy` objects save the same way. From Rust they produce the broker's named per-bar outputs: 15 for a plain strategy (`position`, `avg_price`, `cash`, `equity`, `entry_price`, `exit_price`, `exit_reason`, `trade_pnl`, `next_entry`, `next_exit`, `stop`, `target`, `entry_qty`, `entry_limit`, `on_close`), 18 with two exit slots, 22 with capacity, and 5 more for margin and 4 more for financing, as the paragraphs below describe. The trade list, intents and `stats()` are derived from those in Python and aren't available from Rust yet.
 
 A stop-and-reverse strategy with a market-on-close argument (`when_in_position="reverse"` with `exit_on_close=`, or with sleeves, whose delisting is a market-on-close exit) can exit twice in one bar: a reversal at the open, then a market-on-close of the new position at the close ([design 0016](design/0016-two-exits-per-bar.md)). Its broker has 18 outputs: the 15 above, then the second exit, `exit2_price`, `exit2_reason` (5, `close`) and `exit2_pnl`. A bar's first exit is always in `exit_price`, `exit_reason` and `trade_pnl`, a second in `exit2_*`; on every other bar `exit2_price` and `exit2_pnl` are NaN and `exit2_reason` is 0. A bar's fills, in time order, are: the first exit unless its reason is `close` (5), the entry, the first exit if its reason is `close`, then the second exit. Such a program saves as IR 10; every other strategy keeps 15 outputs and its IR version.
 
@@ -148,7 +148,7 @@ live.update(&[101.7, 87.0, 13.1, 40.0], &[true, true, true, true], &mut z)?;   /
 ```
 
 - **Lane order matters, and is yours to keep.** Sums run over the lanes in lane order, and `cs_top` / `cs_bottom` and ranks break ties by lane, so a backtest and a live process must number instruments the same way. Weir's Python package numbers them by first timestamp, then by name, which is also the order in which a live process first sees them.
-- **`PanelStream::update`** takes `presence` with one entry per lane, `values` with one row of inputs per lane (input c of lane l at `values[l * inputs + c]`) and fills `out` with one row of outputs per lane (output j of lane l at `out[l * outputs + j]`). Giving more lanes than the stream has adds lanes with fresh state, the state a backtest gives an instrument before its first row (`add_lane()` does it explicitly); a delisted instrument simply stays absent, and fewer lanes than before is a `TickError::LaneCount`. Absent lanes' values are ignored, and their outputs are NaN.
+- **`PanelStream::update`** takes `presence` with one entry per lane, `values` with one row of inputs per lane (input c of lane l at `values[l * inputs + c]`) and fills `out` with one row of outputs per lane (output j of lane l at `out[l * outputs + j]`). Giving more lanes than the stream has adds lanes with fresh state, the state a backtest gives an instrument before its first row (`add_lane()` does it explicitly); a delisted instrument simply stays absent, and fewer lanes than before is a `TickError::LaneCount`. Lanes are never removed: a delisted instrument's lane keeps its state (and its place in a snapshot), and each update loops over every lane, so a long-running stream whose universe turns over should be restarted now and then from a fresh warm-up. Absent lanes' values are ignored, and their outputs are NaN.
 - **Timestamps** are checked per lane: a present lane's timestamp must not be NaN or older than that lane's previous one (`LaneTimeWentBack`, `LaneTimeIsNan`). Absent cells are not checked.
 - **Bits.** `backtest_panel` gives the same bits as feeding the rows one by one to a fresh `PanelStream`, adding each lane at its first row, and both give the Python engines' bits.
 - **Sparse panels: `backtest_panel_long`.** The dense grid holds `lanes * rows` cells whether or not they are present. For instruments that list and delist over a long history (15-minute bars of 200 coins over six years: 240,000 rows, 15% present), give only the present cells, *timestamp-major*: cell i at grid row `row[i]` of lane `lane[i]`, `row` never decreasing, each lane at most once per row (in any order within it). Input c of cell i is `inputs[c][i]`, output j goes to `out[j * cells + i]`, and every cell gets the bits `backtest_panel` gives it; memory follows the cells, not the grid. Rows with no cell are allowed (a portfolio still runs there, as on the grid). Bad cells are a `TickError` (`CellsLength`, `CellOutOfRange`, `CellsOutOfOrder`, `DuplicateCell`). Python's backtests use this layout (LUC-57, [design 0004 §12](design/0004-cross-sectional.md#12-sparse-panels-as-built-luc-57)).
@@ -338,13 +338,13 @@ cargo +nightly fuzz run restore        # any bytes as a snapshot: a stream or a 
 
 `update` and `panel_update` also check that the ticks a stream accepted give the same bits as a backtest over them. `restore` feeds `Stream::restore` and `PanelStream::restore` raw bytes, bytes with a valid checksum written over them (so they reach the kernels' checks), and real snapshots with bytes edited and the checksum recomputed; a stream that restores must tick without panicking, and its snapshot must be the bytes it came from. The [fuzz workflow](../.github/workflows/fuzz.yml) runs each target for five minutes every week and on demand, and uploads any crash as an artifact; reproduce one with `cargo +nightly fuzz run <target> <file>`.
 
-## The file format (IR 7 to 14)
+## The file format (IR 7 to 16)
 
 A saved file is text, so it reads well in review and diffs:
 
 ```text
 weir-ir 7
-writer weir-signals 0.6.0
+writer weir-signals 0.7.0
 signal mean_rev
 input 0 close Price
 input 1 t Time time
@@ -377,7 +377,7 @@ A signal with a higher timeframe ([design 0018](design/0018-timeframes.md)) save
 
 ```text
 weir-ir 12
-writer weir-signals 0.6.0
+writer weir-signals 0.7.0
 signal daily_trend
 input 0 t Time time
 input 1 close Price

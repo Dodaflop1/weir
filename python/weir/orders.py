@@ -210,7 +210,9 @@ def notional(x) -> Size:
 
 def percent_of_equity(p) -> Size:
     """``p`` percent of equity at the fill: ``qty = (p / 100) * equity / fill``.
-    No entry at a fill at or below 0, or one so small that ``qty`` overflows."""
+    No entry at a fill at or below 0, or one so small that ``qty`` overflows,
+    nor with no equity (cash at or below 0, after a loss larger than the
+    account, LUC-128)."""
     return Size(2.0, float(p) / 100.0)
 
 

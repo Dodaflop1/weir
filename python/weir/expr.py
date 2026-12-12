@@ -211,10 +211,10 @@ class Expr:
         return _where(isnan(self), value, self, loc)
 
     def rolling(self, window, center: bool = False, min_periods=None, t=None):
-        return Rolling(self, window, center, caller_loc(), t)
+        return Rolling(self, window, center, caller_loc(), t, min_periods)
 
-    def ewm(self, span=None, adjust: bool = False, halflife=None, times=None, **kw):
-        return _Ewm(self, span, halflife, times, caller_loc())
+    def ewm(self, span=None, adjust=None, halflife=None, times=None, **kw):
+        return _Ewm(self, span, halflife, times, caller_loc(), adjust, kw)
 
     # full-sample reductions: always lookahead inside a signal
     def mean(self):
@@ -265,11 +265,13 @@ class Expr:
 class Rolling:
     """``x.rolling(n).mean()`` etc., for people coming from pandas."""
 
-    def __init__(self, x, window, center, loc, t=None):
+    def __init__(self, x, window, center, loc, t=None, min_periods=None):
         self.x, self.window, self.loc, self.t = x, window, loc, t
         if center:
             report(Diagnostic("W0104", "lookahead bias: centred window uses future ticks", loc,
                               "center=True", ["Weir windows always end at the current tick; drop `center=True`"]))
+        if min_periods is not None:
+            _check_min_periods(window, min_periods, loc)
 
     def _go(self, op):
         return _rolling(op, self.x, self.window, caller_loc() or self.loc, self.t)
@@ -311,9 +313,58 @@ class Rolling:
         return _co("rolling_corr", CO_CORR, other, self.x, self.window, caller_loc() or self.loc, self.t)
 
 
+def _is_count(v) -> bool:
+    """A number (Python's or numpy's), not a bool."""
+    import numpy as np
+    return isinstance(v, numbers.Real) and not isinstance(v, (bool, np.bool_))
+
+
+def _check_min_periods(window, min_periods, loc) -> None:
+    """``rolling(n, min_periods=)``: Weir's windows have one rule, pandas'
+    default: a tick window is NaN until it holds ``n`` ticks, a time window
+    skips NaNs and needs one value. ``min_periods`` may only restate it
+    (LUC-115: it used to be accepted and ignored)."""
+    timed = _is_duration(window)
+    want = 1 if timed else window
+    if _is_count(min_periods) and min_periods == want:
+        return
+    rule = ("a time window skips NaNs and is NaN only when it holds no value (`min_periods=1`)" if timed else
+            f"a window of {window!r} ticks is NaN until it holds {window!r} ticks (`min_periods={window!r}`)")
+    report(Diagnostic("W0301", f"`rolling(min_periods={min_periods!r})` is not supported", loc,
+                      f"min_periods = {min_periods!r}",
+                      [f"Weir has pandas' default rule only: {rule}; drop `min_periods`",
+                       "for a warm-up that ends earlier, use a shorter window, or `expanding_mean(x)` / "
+                       "`cumsum(x)` until the window fills (`where(bars_since(...) < n, ..., ...)`)"]))
+
+
 class _Ewm:
-    def __init__(self, x, span, halflife, times, loc):
+    """``x.ewm(span=n).mean()`` is ``ema(x, n)`` (pandas ``adjust=False``), and
+    ``x.ewm(halflife=h, times=t).mean()`` is ``ema(x, halflife=h, t=t)``
+    (pandas ``adjust=True``). Neither has a warm-up, so ``min_periods`` may be
+    0 (pandas' default) or 1. Any other setting is refused, never ignored
+    (LUC-115)."""
+
+    def __init__(self, x, span, halflife, times, loc, adjust=None, kw=None):
         self.x, self.span, self.halflife, self.times, self.loc = x, span, halflife, times, loc
+        kw = dict(kw or {})
+        if "min_periods" in kw and _is_count(kw["min_periods"]) and kw["min_periods"] in (0, 1):
+            del kw["min_periods"]
+        if kw:
+            names = ", ".join(f"`{k}=`" for k in kw)
+            hint = ("write the span: `alpha = 2 / (span + 1)`, so `span = 2 / alpha - 1`; `com = (span - 1) / 2`"
+                    if {"alpha", "com"} & set(kw) else
+                    "an `ema` is NaN on a NaN tick and carries on after it; it has no warm-up period "
+                    "(`min_periods` 0 or 1)")
+            report(Diagnostic("W0301", f"`ewm` does not support {names}", loc, ", ".join(kw),
+                              [hint, "use `span=` or `halflife=` with `times=`"]))
+        if adjust is not None:
+            timed = halflife is not None
+            if bool(adjust) != timed:
+                report(Diagnostic("W0301", f"`ewm(adjust={adjust!r})` is not supported with "
+                                  + ("`halflife=`" if timed else "`span=`"), loc, f"adjust = {adjust!r}",
+                                  ["Weir's `ewm(halflife=, times=)` is pandas' `adjust=True`" if timed else
+                                   "Weir's `ewm(span=)` is pandas' `adjust=False` (the recursive form, "
+                                   "`ema(x, span)`); drop `adjust`, or write `adjust=False`"]))
 
     def mean(self):
         return ema(self.x, self.span, halflife=self.halflife, t=self.times)
@@ -937,6 +988,14 @@ def _duration_us(w, fname: str, loc, what: str = "window") -> float | None:
         us = float(m.group(1)) * US[unit]
     elif isinstance(w, _dt.timedelta):
         us = w / _dt.timedelta(microseconds=1)
+    elif type(w).__name__ == "timedelta64":   # numpy's, e.g. np.timedelta64(5, "m")
+        import numpy as np
+        us = float(w / np.timedelta64(1, "us")) if not np.isnat(w) else math.nan
+    elif not isinstance(w, Expr):
+        report(Diagnostic("W0301", f"`{fname}` {what} must be a duration, found {w!r}", loc, f"{what} = {w!r}",
+                          example + (["a bare number has no unit: write `\"5min\"` or `minutes(5)`"]
+                                     if isinstance(w, (int, float)) and not isinstance(w, bool) else [])))
+        return None
     else:
         if w.ty != Duration:
             report(Diagnostic("W0301", f"`{fname}` {what} must be a duration, found `{w.ty.name}`", loc,
@@ -1784,7 +1843,11 @@ def days(n) -> Expr:
 # weir.clock), and reach the engines as extra input columns. The timezone
 # is a string, so it lives in this table and the node keeps its index.
 CALENDAR_FIELDS = ("year", "month", "day_of_month", "weekday", "hour", "minute", "minute_of_day", "local_date",
-                   "time_of_day")
+                   "time_of_day", "session_end", "to_session_end")
+# `session_end` / `to_session_end` (`session_close(..., calendar=)`): the close of the calendar's session
+# holding the row, and the µs left to it (NaN outside every session). Their "time zone" names the calendar,
+# `"<name>@<digest of its key>"` (`calendars.register_session_table`), so it reaches the program's text and
+# fingerprint without the process-local table id.
 TIMEZONES: list[str] = []
 
 
@@ -1882,19 +1945,86 @@ def session_open(t, at, tz="UTC") -> Expr:
     return _first_today(t, _binary("ge", tod, at_us, loc), tz, loc)
 
 
-def session_close(t, at, tz="UTC", *, bar) -> Expr:
+def session_close(t, at=None, tz="UTC", *, bar, calendar=None) -> Expr:
     """True on the last bar of the session: the first bar of each local day whose
     end (its start plus ``bar``, the bar length: ``"1h"``, ``"15min"``,
     ``hours(1)``) reaches ``at`` (``"16:00"``) in time zone ``tz``. Decided by
-    the clock, never by the next row, so it is known before the bar closes; a
-    day that closes early (no bar reaches ``at``) has no session close."""
+    the clock, never by the next row, so it is known before the bar closes.
+
+    A fixed ``at`` knows nothing about half days: on a day that closes early no
+    bar reaches ``at``, and that day has no session close. Pass ``calendar=``
+    instead of ``at`` (an exchange code such as ``"XNYS"``, ``"FX"`` or a
+    :class:`weir.Calendar`) to close each session at the calendar's own close,
+    13:00 on an NYSE half day: then it is true on the first bar of a session
+    whose end reaches that session's close, a session seen only in part
+    included. A row outside every session (pre-market, a lunch break) is never
+    a close, and a timestamp outside the calendar's range is an error. Like
+    the fixed form, it reads hidden calendar fields computed in Python, so a
+    program using it can't be ``save()``-d. A backtest warns W0244 once when
+    no row can ever close a session, though the data spans one (daily bars
+    stamped at midnight, ``bar=`` shorter than the rows' spacing)."""
     loc = caller_loc()
+    if calendar is not None:
+        return _calendar_close(t, at, tz, bar, calendar, loc)
+    if at is None:
+        report(Diagnostic("W0301", "`session_close` needs the closing time `at` or a `calendar=`", loc,
+                          "no closing time", ['e.g. `session_close(t, "16:00", tz, bar="1h")`, or '
+                                              '`session_close(t, bar="1h", calendar="XNYS")` for exchange hours '
+                                              "with their half days"]))
+        return _poison(loc)
     at_us = _time_of_day_us(at, "session_close", loc)
     bar_us = _duration_us(bar, "session_close", loc, "bar length")
     tod = _calendar("time_of_day", t, tz, loc)
     if at_us is None or bar_us is None or tod.ty.is_error:
         return _poison(loc)
     return _first_today(t, _binary("ge", _binary("add", tod, bar_us, loc), at_us, loc), tz, loc)
+
+
+def _calendar_close(t, at, tz, bar, calendar, loc) -> Expr:
+    """``session_close(t, bar=, calendar=)``: true on the first bar of each
+    session whose end (``t + bar``) reaches that session's close, the end of
+    the calendar's ``"1D"`` bucket holding ``t``. Two hidden calendar fields,
+    computed in Python like ``time_of_day``, carry the close and the time left
+    to it, so a session seen only in part (data or a live process starting
+    mid-session, a lane listing mid-session) closes too, and a row outside
+    every session (or a session whose last bars are missing) never does."""
+    if at is not None:
+        report(Diagnostic("W0301", "`session_close` takes either `at` or `calendar=`, not both", loc,
+                          f"at = {at!r}", ["with `calendar=`, each session closes at the calendar's own close "
+                                           "(13:00 on an NYSE half day): drop `at`"]))
+        return _poison(loc)
+    if not isinstance(t, Expr) or t.ty.is_error or not t.ty.is_time or t.op != "input":
+        if not (isinstance(t, Expr) and t.ty.is_error):
+            what = (f"a `{type(t).__name__}`" if not isinstance(t, Expr) else
+                    "a timestamp computed from the input" if t.ty.is_time else f"a {t.ty.name} series")
+            report(Diagnostic("W0206", f"`session_close` needs the timestamp input itself, not {what}", loc, "here",
+                              ["pass the `Time` input directly; for an earlier bar write "
+                               "`lag(session_close(t, bar=..., calendar=...), k)`"]))
+        return _poison(loc)
+    from . import calendars as cals
+    bar_us = _duration_us(bar, "session_close", loc, "bar length")
+    try:
+        tab = cals.table_for(cals.resolve(calendar, tz), "1D", 86_400_000_000.0)
+        tab.bounds()                                   # an empty or broken calendar fails now
+    except cals.CalendarError as e:
+        report(Diagnostic("W0212", str(e), loc, "calendar=", e.hints or
+                          ['e.g. `calendar="XNYS"`, `calendar="FX"` or a `Calendar` object']))
+        return _poison(loc)
+    if bar_us is None:
+        return _poison(loc)
+    key = cals.register_session_table(tab)   # "<calendar>@<digest>": the calendar's identity, no process-local id
+    if key not in TIMEZONES:
+        TIMEZONES.append(key)
+    tz_i = float(TIMEZONES.index(key))
+    close = Expr("cal", (t,), (float(CALENDAR_FIELDS.index("session_end")), tz_i), Ratio, loc)
+    left = Expr("cal", (t,), (float(CALENDAR_FIELDS.index("to_session_end")), tz_i), Ratio, loc)
+    # both fields are NaN outside every session (pre- and post-market, a break): never a close there
+    reached = _where(Expr("isnan", (left,), (), Bool, loc), False, _binary("le", left, bar_us, loc), loc)
+    prev_close, prev = _lag(close, 1, loc, "lag"), _lag(reached, 1, loc, "lag")
+    new_session = _where(Expr("isnan", (prev_close,), (), Bool, loc), True, _binary("ne", close, prev_close, loc), loc)
+    before = _where(Expr("isnan", (prev,), (), Bool, loc), False, prev, loc)
+    fired = _logic("and", reached, _logic("or", new_session, Expr("not", (before,), (), Bool, loc), loc), loc)
+    return _where(Expr("isnan", (close,), (), Bool, loc), False, fired, loc)
 
 
 # ---------------------------------------------------------------------------
