@@ -156,8 +156,8 @@ fn program_metadata() {
 #[test]
 fn load_errors() {
     match Program::from_ir("weir-ir 99\ninputs 0\n") {
-        Err(e @ LoadError::UnsupportedVersion { found: 99, min: 1, max: 19, writer: None }) => {
-            assert_eq!(e.to_string(), "unsupported IR version 99: this engine reads IR 1 to 19; upgrade weir-signals")
+        Err(e @ LoadError::UnsupportedVersion { found: 99, min: 1, max: 20, writer: None }) => {
+            assert_eq!(e.to_string(), "unsupported IR version 99: this engine reads IR 1 to 20; upgrade weir-signals")
         }
         other => panic!("{other:?}"),
     }
@@ -166,7 +166,7 @@ fn load_errors() {
         match Program::from_ir(&format!("weir-ir {v}\ninputs 0\n")) {
             Err(e @ LoadError::UnsupportedVersion { .. }) => assert_eq!(
                 e.to_string(),
-                format!("unsupported IR version {v}: this engine reads IR 1 to 19 except 17 and 18, which are \
+                format!("unsupported IR version {v}: this engine reads IR 1 to 20 except 17 and 18, which are \
                          reserved for designs this engine doesn't have yet")
             ),
             other => panic!("{other:?}"),

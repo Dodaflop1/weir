@@ -112,6 +112,18 @@ fn b(v: bool) -> f64 {
     }
 }
 
+/// Round half to even, as C's `rint` (`f64::round_ties_even` is newer than
+/// this crate's MSRV). `round` takes a tie away from zero; when that lands on
+/// an odd number, `2x - r` is the even neighbour, exactly (`r - x` is exactly
+/// ±0.5, and both are whole or half numbers below 2^53). The sign of a zero
+/// result is `x`'s, as `rint` gives it.
+#[inline(always)]
+fn rint(x: f64) -> f64 {
+    let r = x.round();
+    let y = if (r - x).abs() == 0.5 && r % 2.0 != 0.0 { 2.0 * x - r } else { r };
+    y.copysign(x)
+}
+
 #[inline(always)]
 pub fn unary(op: UnOp, x: f64) -> f64 {
     match op {
@@ -156,8 +168,8 @@ pub fn unary(op: UnOp, x: f64) -> f64 {
         UnOp::Pow(k) => x.powf(k),
         UnOp::Floor => x.floor(),
         UnOp::Ceil => x.ceil(),
-        UnOp::Round(scale, true) => (x * scale).round_ties_even() / scale,
-        UnOp::Round(scale, false) => (x / scale).round_ties_even() * scale,
+        UnOp::Round(scale, true) => rint(x * scale) / scale,
+        UnOp::Round(scale, false) => rint(x / scale) * scale,
     }
 }
 
@@ -2067,7 +2079,9 @@ impl RollArgExt {
 /// `valuewhen` (design 0040, §3.5): `x` on the tick `cond` was true for the
 /// `k`-th most recent time (0: the latest), from a ring of the last `k + 1`
 /// captures. A NaN `cond` gives NaN and captures nothing. A ring that isn't
-/// full reads as NaN, so its unwritten slots are never read.
+/// full reads as NaN, so its unwritten slots are never read. Its warm-up is
+/// its first `k + 1` captures, not ticks: a ring of more than `EAGER_POINTS`
+/// grows (by doubling) only while those come in, then never again.
 #[derive(Clone, Debug)]
 pub struct ValueWhen {
     buf: Slots<f64>,

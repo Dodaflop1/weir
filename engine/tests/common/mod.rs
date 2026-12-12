@@ -119,12 +119,17 @@ pub enum Kind {
     EntryOrders,
     /// A panel strategy with an entry-orders broker per lane and the account totals (IR 19).
     PanelEntryOrders,
+    /// A signal with design 0040's everyday operators (IR 20): `mod`, `floor`, `ceil`, `round`, `cumprod`,
+    /// skew and kurtosis (`rmom`), bars since the high or low (`rargext`) and `valuewhen`.
+    Operators,
+    /// A panel signal with design 0040's operators: each lane keeps its own state.
+    PanelOperators,
 }
 
-pub const KINDS: [Kind; 15] = [Kind::Signal, Kind::Strategy, Kind::Panel, Kind::PanelStrategy, Kind::Portfolio,
+pub const KINDS: [Kind; 17] = [Kind::Signal, Kind::Strategy, Kind::Panel, Kind::PanelStrategy, Kind::Portfolio,
                                Kind::Timeframe, Kind::PanelTimeframe, Kind::Rolling, Kind::PanelRolling,
                                Kind::Capacity, Kind::PanelCapacity, Kind::Margin, Kind::PanelMargin,
-                               Kind::EntryOrders, Kind::PanelEntryOrders];
+                               Kind::EntryOrders, Kind::PanelEntryOrders, Kind::Operators, Kind::PanelOperators];
 
 /// Where `random_rows` starts an IR 12 golden (15 January 2024): inside every golden's calendar.
 const GOLDEN_TF_T0: f64 = 1.7052768e15;
@@ -164,6 +169,8 @@ struct Gen<'a> {
     node_line: Vec<usize>,
     /// Design 0019's rolling ops may be drawn (IR 14).
     rolling: bool,
+    /// Design 0040's operators may be drawn (IR 20).
+    operators: bool,
     /// Brokers are capacity brokers (IR 15, design 0021).
     capacity: bool,
     /// Brokers have margin and / or financing (IR 16, design 0022).
@@ -192,6 +199,9 @@ impl Gen<'_> {
     fn node(&mut self) -> usize {
         if self.rolling && self.rng.below(5) < 2 {
             return self.rolling_node();
+        }
+        if self.operators && self.rng.below(5) < 2 {
+            return self.operator_node();
         }
         let r = self.rng.below(if self.tf { 115 } else if self.panel { 100 } else { 90 });
         match r {
@@ -276,6 +286,34 @@ impl Gen<'_> {
                 let n = self.window();
                 let w: Vec<&str> = (0..n).map(|_| *self.rng.pick(&["0.5", "-1.0", "2.0", "0.25"])).collect();
                 self.push(format!("rwsum 1 {a} {} {n}.0 {}", n + 1, w.join(" ")))
+            }
+        }
+    }
+
+    /// One of design 0040's ops (IR 20).
+    fn operator_node(&mut self) -> usize {
+        let (a, b) = (self.any(), self.any());
+        match self.rng.below(8) {
+            0 => self.push(format!("mod 2 {a} {b} 0")),
+            1 => self.push(format!("floor 1 {a} 0")),
+            2 => self.push(format!("ceil 1 {a} 0")),
+            3 => {
+                let d = *self.rng.pick(&["-2.0", "-1.0", "0.0", "1.0", "2.0", "15.0"]);
+                self.push(format!("round 1 {a} 1 {d}"))
+            }
+            4 => self.push(format!("cumprod 1 {a} 0")),
+            5 => {
+                let kind = self.rng.below(2);
+                let n = 3 + kind + self.rng.below(6);
+                self.push(format!("rmom 1 {a} 2 {n}.0 {kind}.0"))
+            }
+            6 => {
+                let (n, is_max) = (self.window(), self.rng.below(2));
+                self.push(format!("rargext 1 {a} 2 {n}.0 {is_max}.0"))
+            }
+            _ => {
+                let k = self.rng.below(4);
+                self.push(format!("valuewhen 2 {a} {b} 1 {k}.0"))
             }
         }
     }
@@ -716,7 +754,7 @@ impl Gen<'_> {
 }
 
 /// A random valid program of `kind` (IR 7, IR 8 for a panel strategy, IR 9
-/// for a portfolio, IR 10 with a broker that has two exit slots, IR 11 with a portfolio on a tick grid, IR 12 or 13 with timeframes, IR 14 with design 0019's rolling ops, IR 15 with capacity brokers, IR 16 with margin and financing brokers, IR 19 with entry-orders brokers). Its inputs are numbered values, then a timestamp `t`; a
+/// for a portfolio, IR 10 with a broker that has two exit slots, IR 11 with a portfolio on a tick grid, IR 12 or 13 with timeframes, IR 14 with design 0019's rolling ops, IR 15 with capacity brokers, IR 16 with margin and financing brokers, IR 19 with entry-orders brokers, IR 20 with design 0040's operators). Its inputs are numbered values, then a timestamp `t`; a
 /// strategy's and a portfolio's are `open`, `high`, `low`, `close`, then `t`.
 pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
     let capacity = matches!(kind, Kind::Capacity | Kind::PanelCapacity);
@@ -725,13 +763,15 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
     let strategy = matches!(kind, Kind::Strategy | Kind::PanelStrategy | Kind::Portfolio) || capacity || margin
         || entry_orders;
     let panel = matches!(kind, Kind::Panel | Kind::PanelStrategy | Kind::Portfolio | Kind::PanelTimeframe
-                               | Kind::PanelRolling | Kind::PanelCapacity | Kind::PanelMargin | Kind::PanelEntryOrders);
+                               | Kind::PanelRolling | Kind::PanelCapacity | Kind::PanelMargin | Kind::PanelEntryOrders
+                               | Kind::PanelOperators);
     let rolling = matches!(kind, Kind::Rolling | Kind::PanelRolling);
+    let operators = matches!(kind, Kind::Operators | Kind::PanelOperators);
     let tf = matches!(kind, Kind::Timeframe | Kind::PanelTimeframe);
     let n_values = if strategy { 4 } else { 1 + rng.below(3) };
     let mut g = Gen { rng, lines: Vec::new(), n: 0, time_node: n_values, panel, two_exits: false, ticked: false, tf,
-                      fresh: false, tables: Vec::new(), n_tables: 0, node_line: Vec::new(), rolling, capacity,
-                      margin, entry_orders };
+                      fresh: false, tables: Vec::new(), n_tables: 0, node_line: Vec::new(), rolling, operators,
+                      capacity, margin, entry_orders };
     for c in 0..=n_values {
         g.push(format!("input 0 1 {c}.0"));
     }
@@ -766,6 +806,7 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
         outs
     };
     let version = match kind {
+        Kind::Operators | Kind::PanelOperators => 20,
         Kind::EntryOrders | Kind::PanelEntryOrders => 19,
         Kind::Margin | Kind::PanelMargin => 16,
         Kind::Capacity | Kind::PanelCapacity => 15,
@@ -883,11 +924,13 @@ pub fn has_clock(program: &weir_signals::Program) -> bool {
 
 /// Every count-window kernel over a window of `n` ticks (LUC-107): `lag`,
 /// `rsum`, `rmean`, `rvar`, `rstd`, `rmin`, `rmax`, `rcount`, `irsum`,
-/// `rord` (median, quantile, rank), `rco`, `rmdev`, and `ema` (no window
+/// `rord` (median, quantile, rank), `rco`, `rmdev`, `rmom`, `rargext`,
+/// `valuewhen` (`n - 1` occurrences back, on a condition always true), and `ema` (no window
 /// kept). A file may declare up to 999,999,999; loading one must not reserve
 /// the window up front. Two inputs, `x` and `y`; one output per kernel.
 pub fn long_windows(n: usize) -> String {
     let kernels = [
+        "const 0 1 1.0".to_string(), // node 2: `valuewhen`'s condition, true on every tick, so its ring fills in n ticks
         format!("lag 1 0 1 {n}.0"),
         format!("rsum 1 0 1 {n}.0"),
         format!("rmean 1 0 1 {n}.0"),
@@ -904,8 +947,11 @@ pub fn long_windows(n: usize) -> String {
         format!("rco 2 1 0 3 1.0 {n}.0 1.0"),
         format!("rco 2 1 0 3 2.0 {n}.0 0.0"),
         format!("rmdev 1 0 1 {n}.0"),
+        format!("rmom 1 0 2 {n}.0 1.0"),
+        format!("rargext 1 0 2 {n}.0 1.0"),
+        format!("valuewhen 2 2 0 1 {}.0", n - 1),
     ];
-    let mut text = "weir-ir 14\nwriter weir-tests 0\nsignal long_windows\ninput 0 x Ratio\ninput 1 y Ratio\n".to_string();
+    let mut text = "weir-ir 20\nwriter weir-tests 0\nsignal long_windows\ninput 0 x Ratio\ninput 1 y Ratio\n".to_string();
     for j in 0..kernels.len() {
         text.push_str(&format!("output {j} y{j} Ratio\n"));
     }

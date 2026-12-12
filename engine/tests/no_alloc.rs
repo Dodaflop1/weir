@@ -695,15 +695,15 @@ fn loading_a_huge_window_reserves_no_gigabytes() {
         for i in 0..1000 {
             let x = f64::from(i % 17) - 8.0;
             stream.update(&[x, 0.5 * x])?;
-            panel.update(&[x, 0.5 * x, -x, 1.0], &[true, true], &mut [0.0; 32])?;
+            panel.update(&[x, 0.5 * x, -x, 1.0], &[true, true], &mut [0.0; 40])?;
         }
-        let mut out = vec![0.0; 16 * 100];
+        let mut out = vec![0.0; 20 * 100];
         let cols = [vec![1.0; 100], vec![2.0; 100]];
         program.backtest(&[&cols[0], &cols[1]], &mut out)?;
         Ok::<(), Box<dyn std::error::Error>>(())
     });
     res.unwrap();
-    // 16 kernels at 4,096 points a ring (two for `rco`, and `rord`'s sorted
+    // 20 nodes, 19 kernels at 4,096 points a ring (two for `rco`, and `rord`'s sorted
     // window), in a program, a stream, two lanes and a backtest: a few MB, not
     // the 8 to 16 GB a window each reserved before (LUC-107)
     assert!(loaded < 64 << 20, "{loaded} bytes to load and run a program with 999,999,999-tick windows");
