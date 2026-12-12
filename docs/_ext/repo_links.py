@@ -73,16 +73,16 @@ def heading_text(markdown: str) -> str:
 def heading_slugs(lines: list[str]) -> dict[int, str]:
     """GitHub's anchor for each heading of a file, by line index.
 
-    A repeated anchor gets ``-1``, ``-2``, ... in order, as GitHub numbers them.
+    A repeated anchor gets ``-1``, ``-2``, ... in order, skipping any already
+    taken (by a heading like "Usage 1"), as GitHub numbers them.
     """
     seen, slugs = {}, {}
     for i, _, text in headings(lines):
-        slug = github_slug(heading_text(text))
-        if slug in seen:
-            seen[slug] += 1
-            slug = f"{slug}-{seen[slug]}"
-        else:
-            seen[slug] = 0
+        base = slug = github_slug(heading_text(text))
+        while slug in seen:
+            seen[base] += 1
+            slug = f"{base}-{seen[base]}"
+        seen[slug] = 0
         slugs[i] = slug
     return slugs
 

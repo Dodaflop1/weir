@@ -366,6 +366,17 @@ take a value on the input's own clock (`eps.at_open`'s for `eps.at_open.*`).""",
 (design 0023, §3.5) need a point-in-time table with a `period` column:
 `Events(..., period=True, vintage="pit")`. A `vintage="restated"` table has
 no first print to recover.""",
+    "W0232": """An order option out of range.
+
+Design 0036's order options are checked when the strategy compiles:
+`Orders(expire=n)` is a whole number of bars from 1 to 2^16 (65536), a
+constant (`expire=1`: good for the next bar only); `expire=` and `cancel=`
+need a resting entry (`limit(price)`, `stop(price)` or `stop_limit(stop,
+limit)`), since a market entry fills at the next open and never rests; and a
+`stop_limit(stop, limit)` whose levels and entry side are constants must have
+its limit on the right side of its stop (at or above it for a buy, at or
+below it for a sell). With series, a stop-limit on the wrong side is caught
+bar by bar instead (W0955).""",
     "W0301": """Invalid window or lag.
 
 Windows and lags must be constants known at compile time: a whole number of
@@ -425,10 +436,12 @@ A `@strategy` takes `open`, `high`, `low` and `close` inputs (all `Price`) and
 returns `Orders(...)`. `entry` is a ratio (+1 long, -1 short, 0 nothing), `exit`
 is a condition, and `stop` / `target` / `breakeven` are prices or
 `from_entry(r)` with a ratio `r`. `risk()` sizing needs a stop. `entry_type` is
-"market" or `limit(price)`; limit entries need `when_in_position="ignore"`: a
-reversing limit would close the position and open the other side intrabar,
-which needs a fill rule for the bracket and the limit in one bar (design 0016,
-§3.4). Use a market entry to reverse.
+"market", `limit(price)`, `stop(price)` or `stop_limit(stop, limit)` (design
+0036); resting entries need `when_in_position="ignore"`: a reversing limit
+would close the position and open the other side intrabar, which needs a fill
+rule for the bracket and the limit in one bar (design 0016, §3.4), and a
+reversing stop would put the old position's bracket and the new entry on one
+intrabar path (design 0036, D1). Use a market entry to reverse.
 
 `when_in_position="reverse"` works with `exit_on_close=` and with sleeves (a
 delisting is a market-on-close exit): a bar can then reverse at the open and
@@ -750,6 +763,18 @@ the bar is counted apart from fixed-point overflows: `res.margin["clamped"]`,
 `margin_clamped` per bar, `live().clamped`. A NaN is not counted: it falls back
 to the constants silently. An explicit `initial_short` or
 `maintenance_short` wins over the series for shorts."""
+
+
+EXPLANATIONS["W0955"] = """Runtime warning: stop-limit requests with the limit on the wrong side of the stop.
+
+A buy `stop_limit(stop, limit)` (design 0036, D2) caps the price paid, so its
+limit must be at or above its stop; a sell's at or below it. A request whose
+limit was on the wrong side, before the levels went on the tick grid, placed
+nothing (any entry already resting stays). If only the rounding put the limit
+past the stop (`stop_limit(10.005, 10.005)` on a 0.01 grid: a stop of 10.01,
+a limit of 10.00), the limit is set to the rounded stop and the order is
+placed. `stop_limit_refused` marks the bars; the warning comes once per
+backtest with the count and the first bar."""
 
 
 EXPLANATIONS["W0951"] = """Runtime warning: `bar=` doesn't match the data's bar spacing.

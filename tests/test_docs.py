@@ -92,6 +92,17 @@ class Text(unittest.TestCase):
         lines = ["# A", "## Notes", "## B", "### Notes", "```", "## Notes", "```", "#### Notes"]
         self.assertEqual(rl.heading_slugs(lines), {0: "a", 1: "notes", 2: "b", 3: "notes-1", 7: "notes-2"})
 
+    def test_repeated_headings_skip_taken_anchors(self):
+        cases = [
+            (["# Usage", "# Usage 1", "# Usage"], ["usage", "usage-1", "usage-2"]),
+            (["# Usage-1", "# Usage", "# Usage"], ["usage-1", "usage", "usage-2"]),
+            (["# Usage", "# Usage", "# Usage-1"], ["usage", "usage-1", "usage-1-1"]),
+            (["# Usage", "# Usage", "# Usage"], ["usage", "usage-1", "usage-2"]),
+        ]
+        for lines, slugs in cases:
+            with self.subTest(lines=lines):
+                self.assertEqual(rl.heading_slugs(lines), dict(enumerate(slugs)))
+
     def test_section_runs_to_the_next_heading_at_its_level(self):
         start, part = rl.readme_section(DOC.split("\n"), "One")
         self.assertEqual(start, 4)
