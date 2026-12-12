@@ -461,9 +461,10 @@ def _partial(index, keys, monthly) -> list:
     days, at least 1), and at least 2 when the data doesn't trade every day of the week: without an exchange
     calendar, one missing day can't be told from a holiday.
 
-    Sparser data (weekly, monthly, quarterly) counts calendar days, and a row is partial when more days than
-    its median gap separate the first bar from the unit's start, or the last bar from the unit's end: so bars
-    stamped at each month's last business day make a whole year. A sample of one bar is partial."""
+    Sparser data asks whether a bar one median gap before the first, or after the last, would still fall in the
+    unit: counted in whole months for monthly or sparser data (a median gap of 28 days or more), so bars dated
+    at each period's start and bars dated at its end both work, and in calendar days for weekly data, with the
+    same rule as daily data at the 7-day boundary. A sample of one bar is partial."""
     out = [False] * len(keys)
     if not len(keys):
         return out
@@ -474,9 +475,16 @@ def _partial(index, keys, monthly) -> list:
     start = np.datetime64(_bounds(keys[0], monthly)[0].date())
     end = np.datetime64(_bounds(keys[-1], monthly)[1].date())
     gap = float(np.median(np.diff(days).astype(np.int64))) if len(days) > 1 else 0.0
-    if gap >= 7:
-        out[0] = int((days[0] - start).astype(np.int64)) > gap
-        out[-1] = out[-1] or int((end - days[-1]).astype(np.int64)) > gap
+    if gap >= 28:      # monthly or sparser: in whole months, whether bars are dated at the start or the end
+        step = max(1, round(gap / 30.4375))
+        first, last, begin, stop = (int(d.astype("datetime64[M]").astype(np.int64))
+                                    for d in (days[0], days[-1], start, end))
+        out[0] = first - step >= begin
+        out[-1] = out[-1] or last + step < stop
+        return out
+    if gap >= 7:       # weekly: in calendar days
+        out[0] = int((days[0] - start).astype(np.int64)) >= gap
+        out[-1] = out[-1] or int((end - days[-1]).astype(np.int64)) - 1 >= gap
         return out
     weekday = (days.astype(np.int64) + 3) % 7                        # 1970-01-01 was a Thursday; Monday is 0
     count = np.bincount(weekday, minlength=7)

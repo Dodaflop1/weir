@@ -330,7 +330,7 @@ The owner accepted every recommended answer. The design is approved as written.
 
 ## 14. Phase 1 as built
 
-Built in LUC-125: `python/weir/relative.py` (`Returns`, the alignment, the statistics and the calendar tables), `stats(benchmark=, rf=)`, `by_year` and `by_month` on `Result`, `PanelResult` and `PortfolioResult`, the warnings W0940 to W0944 in `diagnostics.py`, `weir.Returns`, `tests/test_relative.py`, and a README section. `research.py` is unchanged. No IR, engine, Rust or FFI change. Every §6.1 literal is reproduced to 1e-12 relative, most to the last bit or two. Four reviews by the coordinator (PR #148) changed the first version; each point below that they changed says so.
+Built in LUC-125: `python/weir/relative.py` (`Returns`, the alignment, the statistics and the calendar tables), `stats(benchmark=, rf=)`, `by_year` and `by_month` on `Result`, `PanelResult` and `PortfolioResult`, the warnings W0940 to W0944 in `diagnostics.py`, `weir.Returns`, `tests/test_relative.py`, and a README section. `research.py` is unchanged. No IR, engine, Rust or FFI change. Every §6.1 literal is reproduced to 1e-12 relative, most to the last bit or two. Five reviews by the coordinator (PR #148) changed the first version; each point below that they changed says so.
 
 The three result classes inherit one small class, `relative.Tables`, which holds `by_year` and `by_month`. It is also how D1 recognises a result given as a benchmark. Each class's `stats()` gained two arguments and one line: it passes `research.stats`'s dict through `relative.extend`, which returns the dict untouched when there is no benchmark.
 
@@ -365,7 +365,10 @@ D5 annualises by `periods`. A merged return spans more than one period, so there
     - **Daily or denser data** (median gap under 7 days) counts the unit's trading days before the sample's first bar and after its last, whole, by date.
       - *Trading days* are the days of the week with at least half as many bar dates as the busiest day of the week. That gives weekdays for stocks, Sunday to Friday for FX and CME futures, and every day for crypto. A stray Saturday bar doesn't make Saturday one, and a long gap in the data, which thins every weekday alike, doesn't unmake one.
       - *The threshold.* A row is partial when the missing trading days reach the data's typical spacing (its median gap between dates, in trading days, at least 1). It is at least 2 when the trading days aren't all seven days of the week: without an exchange calendar, one missing day can't be told from a holiday.
-    - **Sparser data** (weekly, monthly, quarterly) counts calendar days. A row is partial when more days than the median gap separate the first bar from the unit's start, or the last bar from the unit's end. A year of month-end business days is whole, and so is one of Friday bars from 7 January. A year missing its first or last month, or its first week, is partial.
+    - **Sparser data** asks whether a bar one median gap before the first bar, or after the last, would still fall inside the unit. If it would, the row is partial.
+      - *Monthly or sparser data* (median gap of 28 days or more) is counted in whole months, with the gap rounded to whole months (1 for monthly, 3 for quarterly). So bars dated at each period's start (pandas `MS`, `BMS`, `QS`, Yahoo's monthly bars) and bars dated at its end (`ME`, `BME`, `QE`) both work, whatever the months' lengths.
+      - *Weekly data* (7 to 27 days) is counted in calendar days, with the same `>=` rule as daily data, so the two agree at the 7-day boundary: bars every 6, 7 or 8 days that start one gap after 1 January are all partial, and those that start on 1 January are all whole.
+      - A year of month-start or month-end business days is whole, and so is one of Friday bars from 7 January. A year missing its first or last month, quarter or week is partial, however the bars are dated.
     - A sample of one bar is partial.
 
     Tested:
@@ -377,9 +380,11 @@ D5 annualises by `periods`. A merged return spans more than one period, so there
     - every day of 2022 is whole from 1 January and partial from 2 January;
     - hourly FX bars from Sunday 17:00 to Friday 16:00 New York, through 2022, are whole by year and in January and December;
     - month-end business days for 2019–2023 are whole, and a year of them starting in February or ending in November is partial;
-    - Friday bars from 14 January are partial.
+    - Friday bars from 14 January are partial;
+    - start-dated data: month-start business days for 2021 and for 2022 are whole; quarter starts for 2019–2022 are whole, and from 1 April 2019 the first year is partial; month starts from February 2019 make 2019 partial; Monday weeks of 2024 from 8 January (crypto, first week missing) are partial; a by-month table of month starts from February 2022 has a whole December;
+    - bars every 6, 7 and 8 days are partial when they start one gap after 1 January, and whole when they start on 1 January.
 
-    The limit: a single missing trading day next to a weekend or a holiday reads as a holiday. So intraday bars from 4 January 2022, with only 3 January missing, are not partial. *(Changed by all four reviews: first calendar periods of `freq`, then the sample's widest gap, then weekdays fixed in advance, which misread FX's Sunday sessions, then a share of the weeks spanned, which a long gap in the data broke, and a count in calendar days for monthly data that missed month-end business days by a day.)*
+    The limit: a single missing trading day next to a weekend or a holiday reads as a holiday. So intraday bars from 4 January 2022, with only 3 January missing, are not partial. *(Changed by all four reviews: first calendar periods of `freq`, then the sample's widest gap, then weekdays fixed in advance, which misread FX's Sunday sessions, then a share of the weeks spanned, which a long gap in the data broke, and a count in calendar days for monthly data that missed month-end business days by a day, then that count's fit to end-dated data only, which misread start-dated months and quarters.)*
 12. **The tables need timestamps:** `by_year()` on equity without a `DatetimeIndex` raises a `TypeError`.
 13. **Too few periods.** No common period raises. With fewer than 3 common returns, every relative statistic is NaN, the point estimates included. The benchmark's own `stats()` keys are still given. *(Review 1.)*
 14. **The ruin in the tables.** `by_year` and `by_month` find the ruin with LUC-69's rule (the first bar at or below zero) rather than running all of `stats()`. The same helper in `relative.py` also cuts the equity for `stats(benchmark=)`, from `stats()`'s own `ruined`. `research.py` holds the rule too, and can't be changed because the live shadow run hashes it. The tables raise no W0910: the row of −100% shows the ruin. *(Review 1.)*
@@ -416,6 +421,7 @@ Each was applied as a throwaway patch to the code as it now stands, and the name
 | trading days fixed as weekdays, or every day when any weekend bar is seen | `Partial.test_partial_on_a_sunday_session`, `Partial.test_partial_with_a_stray_weekend_bar` |
 | trading days as a share of the weeks spanned | `Partial.test_a_long_gap_in_the_data` |
 | monthly and weekly data counted like daily data | `Partial.test_monthly_and_weekly_bars` |
+| sparse data measured from the unit's start and end in days (end-dated only) | `Partial.test_bars_dated_at_the_start_of_each_period`, `Partial.test_the_rule_is_the_same_either_side_of_a_week` |
 | a print after the strategy's end replacing its last period's own | `Warnings.test_a_benchmark_that_runs_past_the_strategy` |
 
 The last item of §6.4 (trades after a ruin in the report's trades section) belongs to phase 2.

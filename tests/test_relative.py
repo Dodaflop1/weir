@@ -598,6 +598,7 @@ class Annualisation(unittest.TestCase):
         self.assertAlmostEqual(a["alpha_pct"], b["alpha_pct"], places=9)
         self.assertLess(abs(a["alpha_pct"] - 7.30 * 252 / wk.mean() / 365), 0.02)
 
+
 class Partial(unittest.TestCase):
     def test_partial_on_a_sunday_session(self):
         # FX and CME: hourly bars from Sunday 17:00 to Friday 16:00 New York, every week of 2022
@@ -639,6 +640,33 @@ class Partial(unittest.TestCase):
         self.assertEqual(list(Account(walk(10_000.0, fridays[1:], 20)).by_year(freq="W-FRI", periods=52)["partial"]),
                          [True])                                              # from 14 January
 
+    def test_bars_dated_at_the_start_of_each_period(self):
+        def years(index, freq, periods=12):
+            return list(Account(walk(10_000.0, index, 23)).by_year(freq=freq, periods=periods)["partial"])
+
+        for year in ("2021", "2022"):                       # first business day of each month: whole
+            self.assertEqual(years(pd.date_range(f"{year}-01-01", f"{year}-12-31", freq="BMS"), "BMS"), [False])
+        qs = pd.date_range("2019-01-01", "2022-12-31", freq="QS")
+        self.assertEqual(years(qs, "QS", 4), [False] * 4)
+        self.assertEqual(years(qs[1:], "QS", 4), [True, False, False, False])        # Q1 2019 missing
+        ms = pd.date_range("2019-02-01", "2022-12-01", freq="MS")
+        self.assertEqual(years(ms, "MS"), [True, False, False, False])               # January 2019 missing
+        mondays = pd.date_range("2024-01-08", "2024-12-30", freq="W-MON")            # crypto weeks, first missing
+        self.assertEqual(years(mondays, "W-MON", 52), [True])
+        months = Account(walk(10_000.0, pd.date_range("2022-02-01", "2022-12-01", freq="MS"), 24))
+        self.assertFalse(months.by_month(freq="MS")["partial"].iloc[-1])            # December is whole
+
+    def test_the_rule_is_the_same_either_side_of_a_week(self):
+        # bars every 6, 7 and 8 days, starting one gap after 1 January: each misses one bar, so each is partial
+        for step in (6, 7, 8):
+            index = pd.date_range(pd.Timestamp("2022-01-01") + pd.Timedelta(days=step), "2022-12-31",
+                                  freq=f"{step}D")
+            self.assertEqual(list(Account(walk(10_000.0, index, 25)).by_year(freq="D", periods=365)["partial"]),
+                             [True], step)
+            whole = pd.date_range("2022-01-01", "2022-12-31", freq=f"{step}D")
+            self.assertEqual(list(Account(walk(10_000.0, whole, 25)).by_year(freq="D", periods=365)["partial"]),
+                             [False], step)
+
 
 class Warnings(unittest.TestCase):
     def test_warnings_name_what_happened(self):
@@ -655,7 +683,6 @@ class Warnings(unittest.TestCase):
                                            "with it"))
         self.assertTrue(msgs[1].startswith("W0942: 1 of the benchmark's 60 periods has none of its prints in the "
                                            "comparison: each shared the strategy's bar, or its period, with another"))
-
 
     def test_a_benchmark_that_runs_past_the_strategy(self):
         # hourly every day, against a benchmark fixed daily at 12:00 that goes on after the strategy's last bar:
