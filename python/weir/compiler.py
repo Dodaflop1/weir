@@ -84,6 +84,15 @@ CAPACITY_IR_VERSION = 15
 # by `to_text()` alike, whatever else it has; every other program keeps its
 # version and its text.
 MARGIN_IR_VERSION = 16
+# IR 19 is IR 16 plus brokers with entry orders (design 0036, phase 1): bit 7
+# of the `broker` line's flag word, two params (the stop type, `expire`), two
+# args (the stop level, `cancel`) and three outputs (`entry_stop`,
+# `entry_bars_left`, `stop_limit_refused`). IR 17 and 18 are reserved for
+# other designs (event inputs, design 0023; adjusted prices, design 0020) and
+# no engine reads them yet. A program with such a broker is written as IR 19,
+# with declaration lines, by `save()` and by `to_text()` alike, whatever else
+# it has; every other program keeps its version and its text.
+ENTRY_ORDERS_IR_VERSION = 19
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 # Design 0023, phase 1: event inputs run on the Python engine only, in backtests.
 EVENTS_NOT_YET = ("a signal with an event input (design 0023) runs in Python backtests only until phases 2 and 3 "
@@ -258,13 +267,16 @@ class IR:
         lines; a portfolio on a tick grid is IR 11, and a program with a
         timeframe (design 0018) IR 12 (IR 13 if it reads ``fresh``). A program
         with an operator of design 0019 (``rolling_median``, ``rolling_corr``,
-        ...) is IR 14, one with a capacity broker (design 0021) IR 15, and one
-        with margin or financing (design 0022) IR 16, each with declaration
+        ...) is IR 14, one with a capacity broker (design 0021) IR 15, one
+        with margin or financing (design 0022) IR 16, and one with stop
+        entries, expiry or cancel (design 0036) IR 19, each with declaration
         lines, whatever else it has. A program with an event input (design
         0023) has no text until phase 3 (a ``ValueError``)."""
         if self.events:
             raise ValueError(EVENTS_NOT_YET)
-        if self.margin:
+        if self.entry_orders:
+            lines = [f"weir-ir {ENTRY_ORDERS_IR_VERSION}", *self.declarations()]
+        elif self.margin:
             lines = [f"weir-ir {MARGIN_IR_VERSION}", *self.declarations()]
         elif self.capacity:
             lines = [f"weir-ir {CAPACITY_IR_VERSION}", *self.declarations()]
@@ -414,6 +426,11 @@ class IR:
         """Whether the program has a broker with margin or financing (design 0022; IR 16)."""
         return any(n.op == "broker" and (engine_py.broker_margin(n.params) or engine_py.broker_financing(n.params))
                    for n in self.walk())
+
+    @cached_property
+    def entry_orders(self) -> bool:
+        """Whether the program has a broker with stop entries, expiry or cancel (design 0036; IR 19)."""
+        return any(n.op == "broker" and engine_py.broker_entry_orders(n.params) for n in self.walk())
 
     @cached_property
     def two_exits(self) -> bool:
@@ -1335,11 +1352,13 @@ class Signal:
         its calendar tables over their whole stated range (IR 13 if it reads
         ``fresh``), and a program with an operator of design 0019
         (``rolling_median``, ``rolling_corr``, ...) IR 14, a strategy with
-        ``capacity=`` (design 0021) IR 15 and one with margin or financing
-        (design 0022) IR 16, whatever else they have; every other program is
+        ``capacity=`` (design 0021) IR 15, one with margin or financing
+        (design 0022) IR 16 and one with stop entries, expiry or cancel
+        (design 0036) IR 19, whatever else they have; every other program is
         IR 7."""
         self._check_saveable()
-        version = (MARGIN_IR_VERSION if self.ir.margin
+        version = (ENTRY_ORDERS_IR_VERSION if self.ir.entry_orders
+                   else MARGIN_IR_VERSION if self.ir.margin
                    else CAPACITY_IR_VERSION if self.ir.capacity
                    else ROLLING_IR_VERSION if self.ir.rolling_0019
                    else self.ir.timeframes_version if self.ir.timeframes
