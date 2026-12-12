@@ -1509,9 +1509,12 @@ class Result(Tables):
         whose equity is zero or below (None if none), after which nothing
         counts (W0910); see ``weir.research.stats``. With ``benchmark=`` (a
         value series, a result, or ``weir.Returns``), the same keys followed
-        by beta, alpha, correlation, tracking error, the information ratio,
-        capture and the benchmark's own numbers; ``rf=`` (an annual rate)
-        changes alpha only. Design 0025, ``weir.relative``."""
+        by beta, alpha, correlation (beta, alpha and correlation on returns
+        in excess of ``rf=``), tracking error, the information ratio, capture
+        and the benchmark's own numbers. ``rf=`` (an annual rate, or a
+        series of them) moves alpha; a constant rate leaves beta and
+        correlation as they are, and one that varies (a series, or merged
+        periods) moves them slightly. Design 0025, ``weir.relative``."""
         from .research import stats
         base = stats(self.equity, self.trades["pnl"].to_numpy(), self.capital, periods=periods, freq=freq)
         return _point_in_time(self.strategy, extend(base, self.equity, benchmark, periods, freq, rf))

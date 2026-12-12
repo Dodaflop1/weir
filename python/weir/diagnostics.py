@@ -650,30 +650,35 @@ strategy, or backtest over the benchmark's range, if the two should
 match."""
 
 
-EXPLANATIONS["W0941"] = """Runtime warning: the benchmark has no print in some periods.
+EXPLANATIONS["W0941"] = """Runtime warning: some of the strategy's periods have no benchmark print paired with them.
 
-Inside the stretch both cover, some of `stats()`'s periods have no benchmark
-value: usually another calendar, such as a weekday index against a strategy
-that trades every day (design 0025, D3). Each such period is merged into the
-next one with a print: the strategy is sampled at the benchmark's own prints,
-so a weekend's move is in Monday's return on both sides. Nothing is
-forward-filled, which would give the benchmark a zero return every weekend
-and bias beta down. The relative statistics use the periods the warning
-counts; `stats()`'s own keys keep all of the strategy's periods. Choose
-`freq=` (for example `"B"`) to match the benchmark's calendar if the merged
-periods should not exist. Only periods where the strategy has a bar of its
-own count: an exchange holiday that both series skip is not a missing print."""
+`stats(benchmark=)` pairs each benchmark print with the strategy's value as of
+that print, and files the pair under the strategy's period of the bar it came
+from (design 0025, §14). Some of the strategy's own periods, those where it has
+a bar, got no pair. The usual cause is another calendar, such as a weekday
+index against a strategy that trades every day: the weekend has no print. It
+can also be a benchmark that prints at another time of day, so a day's print
+is paired with the day before. Each such period is merged into the next one
+that has a pair, so both sides' moves over it land in one return. Nothing is
+forward-filled, which would give the benchmark a zero return every weekend and
+bias beta down. The relative statistics use the periods the warning counts,
+annualised by the periods of `stats()`'s grid each return covers;
+`stats()`'s own keys keep all of the strategy's periods."""
 
 
-EXPLANATIONS["W0942"] = """Runtime warning: the strategy has no bar of its own in some benchmark periods.
+EXPLANATIONS["W0942"] = """Runtime warning: some of the benchmark's periods have none of their prints in the comparison.
 
-The benchmark has a print in periods where the strategy has no bar: a strategy
-that trades on weekdays against a benchmark that prints every day (bitcoin),
-two exchanges with different holidays, or gaps in the strategy's data. Each
-such period is merged into the next period where both have a value, so both
-sides' moves over the gap land in one return (design 0025, D3). Filling the
-strategy forward instead would give it zero returns on those days and bias
-beta toward zero. The relative statistics use the periods the warning counts."""
+A benchmark print is paired with the strategy only when the strategy has a new
+bar since the print before, and each of the strategy's periods keeps its last
+pair (design 0025, §14). In some of the benchmark's periods every print was
+left out: it shared the strategy's bar, or its period, with another print that
+was used. The usual causes are a strategy that trades on weekdays against a
+benchmark that prints every day (bitcoin), two exchanges with different
+holidays, gaps in the strategy's data, or prints at another time of day. Each
+such period is merged into the next one that is used, so both sides' moves
+over it land in one return. Filling the strategy forward instead would give it
+zero returns on those days and bias beta toward zero. The relative statistics
+use the periods the warning counts."""
 
 
 EXPLANATIONS["W0943"] = """Runtime warning: the benchmark is stamped at midnight, the strategy later in the day.

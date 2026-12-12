@@ -16,26 +16,12 @@ import pandas as pd
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 
-import weir
-from weir import (
-    Costs,
-    Orders,
-    Price,
-    Returns,
-    Weights,
-    ema,
-    isnan,
-    lag,
-    notional,
-    percent_of_equity,
-    portfolio,
-    relative,
-    strategy,
-    units,
-    where,
-)
-from weir.diagnostics import WeirWarning
-from weir.research import stats
+import weir  # noqa: E402
+from weir import (Costs, Orders, Price, Returns, Weights, ema, isnan, lag, notional, percent_of_equity,  # noqa: E402
+                  portfolio, strategy, units, where)
+from weir import relative  # noqa: E402
+from weir.diagnostics import WeirWarning  # noqa: E402
+from weir.research import stats  # noqa: E402
 
 ENGINES = ["python", "rust"] if weir.engine() == "rust" else ["python"]
 RELATIVE = ["beta", "beta_lo", "beta_hi", "alpha_pct", "alpha_pct_lo", "alpha_pct_hi", "correlation",
@@ -248,7 +234,7 @@ class Identities(unittest.TestCase):
 
     def test_scaled_or_given_as_returns(self):
         s, _ = against(self.e, self.b)
-        pick = lambda d: {k: d[k] for k in MEASURES + ["benchmark_sharpe", "benchmark_return_pct"]}
+        pick = lambda d: {k: d[k] for k in MEASURES + ["benchmark_sharpe", "benchmark_return_pct"]}  # noqa: E731
         self.assertTrue(same(pick(against(self.e, self.b * 4.0)[0]), pick(s)))     # a power of two: bit for bit
         for other in (self.b * 3.7, Returns(self.b.pct_change())):
             assert_rel(self, against(self.e, other)[0], pick(s))
@@ -305,8 +291,8 @@ class Alignment(unittest.TestCase):
         self.assertLess(abs(s["beta"] - 1.0), 0.05)
         weekends = int((e.index.dayofweek >= 5).sum())
         self.assertEqual(len(msgs), 1)
-        self.assertTrue(msgs[0].startswith(f"W0941: the benchmark has no print in {weekends:,} of the strategy's "
-                                           f"{len(e):,} periods"))
+        self.assertTrue(msgs[0].startswith(f"W0941: {weekends:,} of the strategy's {len(e):,} periods have no "
+                                           "benchmark print paired with them"))
         self.assertEqual(s["benchmark_periods"], len(b) - 1)
         # the bug the design rejects: the benchmark forward-filled on the strategy's days
         filled = b.reindex(e.index).ffill()
@@ -432,9 +418,9 @@ class Ruin(unittest.TestCase):
         s, _ = against(pd.Series(eq, index=bars), b, periods=365, freq="D")
         self.assertEqual((s["benchmark_last"], s["benchmark_periods"]), (pd.Timestamp("2024-01-04"), 3))
         rb = np.array([101 / 100, 102 / 101, 104 / 102]) - 1
-        # 3 returns over 4 days of the benchmark: annualised by 365 * 3 / 4
+        # one return a day of stats()'s grid: annualised by 365, though the last spans 2 days of the benchmark
         self.assertTrue(same({k: s[k] for k in MEASURES},
-                             relative.measures(np.array([0.0, 0.0, -1.0]), rb, np.zeros(3), 365 * 3 / 4)))
+                             relative.measures(np.array([0.0, 0.0, -1.0]), rb, np.zeros(3), 365)))
 
     def test_a_benchmark_at_or_below_zero_is_refused(self):
         e, b = compound(10_000.0, RP, DAYS), compound(100.0, RB, DAYS)
@@ -514,10 +500,11 @@ class Calendars(unittest.TestCase):
         s, msgs = caught(Account(e).stats, periods=365, freq="D", benchmark=b)
         self.assertLess(abs(s["beta"] - 1.0), 0.05)        # forward-filling the strategy gives about 0.7
         weekends = int((b.index.dayofweek >= 5).sum())
-        self.assertEqual(msgs, [(f"W0942: the strategy has no bar of its own in {weekends:,} of the benchmark's "
-                                 f"{len(b):,} periods (another calendar, or gaps in its data?); each was merged "
-                                 f"into the next period where both have one, so the relative statistics use "
-                                 f"{len(e):,} periods")])
+        self.assertEqual(msgs, [(f"W0942: {weekends:,} of the benchmark's {len(b):,} periods have none of their "
+                                 "prints in the comparison: each shared the strategy's bar, or its period, with "
+                                 "another print that was used (another calendar, gaps in the strategy's data, or "
+                                 "prints at another time of day?); each was merged into the next period with one, "
+                                 f"so the relative statistics use {len(e):,} periods")])
         # with the default freq="B" the weekend's prints fall in Friday's period, which closes at Friday's print
         s, msgs = caught(Account(e).stats, benchmark=b)
         self.assertLess(abs(s["beta"] - 1.0), 0.05)
@@ -592,6 +579,55 @@ class Calendars(unittest.TestCase):
         self.assertEqual(list(Account(walk(10_000.0, every, 8)).by_year(freq="D", periods=365)["partial"]), [False])
         self.assertEqual(list(Account(walk(10_000.0, every[1:], 8)).by_year(freq="D", periods=365)["partial"]),
                          [True])
+
+
+class RoundThree(unittest.TestCase):
+    """The third review's cases."""
+
+    def test_alpha_is_the_same_against_any_calendar(self):
+        # the strategy is the benchmark plus 0.02% a calendar day: 7.30% a year of alpha, whatever the calendars
+        days = pd.date_range("2015-01-01", "2024-12-31", freq="D")
+        b7 = pd.Series(100 * np.cumprod(1 + np.random.default_rng(0).normal(0.0003, 0.01, len(days))), index=days)
+        e7 = b7 * 1.0002 ** np.arange(len(days)) * 100
+        wk = days.dayofweek < 5
+        runs = [caught(Account(e).stats, periods=365, freq="D", benchmark=b)[0]
+                for e, b in ((e7, b7), (e7[wk], b7), (e7[wk], b7[wk]))]
+        for s in runs:
+            self.assertLess(abs(s["alpha_pct"] - 7.30), 0.02)
+            self.assertLess(abs(s["benchmark_sharpe"] / runs[0]["benchmark_sharpe"] - 1), 0.01)
+        # bar by bar, periods= counts the strategy's bars, whichever calendar the benchmark has
+        a, b = (caught(Account(e7[wk]).stats, periods=252, freq=None, benchmark=b)[0] for b in (b7, b7[wk]))
+        self.assertAlmostEqual(a["alpha_pct"], b["alpha_pct"], places=9)
+        self.assertLess(abs(a["alpha_pct"] - 7.30 * 252 / wk.mean() / 365), 0.02)
+
+    def test_partial_on_a_sunday_session(self):
+        # FX and CME: hourly bars from Sunday 17:00 to Friday 16:00 New York, every week of 2022
+        hours = pd.date_range("2022-01-02 17:00", "2022-12-30 16:00", freq="h", tz="America/New_York")
+        dow, hour = hours.dayofweek, hours.hour
+        open_ = (dow < 4) | ((dow == 4) & (hour <= 16)) | ((dow == 6) & (hour >= 17))
+        eq = walk(10_000.0, hours[open_], 14, 0.001)
+        self.assertEqual(list(Account(eq).by_year()["partial"]), [False])
+        months = Account(eq).by_month()["partial"]
+        self.assertFalse(months.iloc[0] or months.iloc[-1])
+
+    def test_partial_with_a_stray_weekend_bar(self):
+        days = exchange_days()                              # from 3 January 2023, plus one Saturday
+        days = days.union(pd.DatetimeIndex(["2023-06-10"]))
+        self.assertEqual(list(Account(walk(10_000.0, days, 15)).by_year()["partial"]), [False])
+
+    def test_warnings_name_what_happened(self):
+        # 09:30 to 16:00 every 30 minutes; on day 30 the data starts at 13:00. The benchmark prints daily at
+        # 12:00, which that day comes before the strategy's first bar: the 12:00 print is paired with the day
+        # before, so day 30 has no pair and day 29's own print is left out
+        days = pd.bdate_range("2024-01-02", periods=60)
+        bars = pd.DatetimeIndex([d + pd.Timedelta(minutes=570 + 30 * k) for i, d in enumerate(days)
+                                 for k in range(14) if i != 30 or k >= 7])
+        noon = days + pd.Timedelta(hours=12)
+        _, msgs = caught(Account(walk(10_000.0, bars, 16, 0.002)).stats, benchmark=walk(100.0, noon, 17))
+        self.assertEqual([m[:5] for m in msgs], ["W0941", "W0942"])
+        self.assertTrue(msgs[0].startswith("W0941: 1 of the strategy's 60 periods have no benchmark print paired"))
+        self.assertTrue(msgs[1].startswith("W0942: 1 of the benchmark's 60 periods have none of their prints in the "
+                                           "comparison: each shared the strategy's bar, or its period, with another"))
 
 
 class Rounding(unittest.TestCase):
