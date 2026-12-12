@@ -159,7 +159,7 @@ Programs that don't use a new kernel keep their IR version, text, fingerprint, o
 - **backtest == live:** `Stream` row by row, snapshot and restore mid-run, and `backtest(live.log)`.
 - **No lookahead:** the causality test (outputs on a prefix equal the full run's on that prefix) for every op.
 - **Fixed point:** ticked `%` exact and on grid; ticked `highest`, `bars_since_highest`, `valuewhen` keep ticks; `floor`/`round` of a ticked price give plain prices.
-- **References:** `%` and `round` equal pandas bit for bit; `cumprod` equals pandas; skew and kurtosis within 1e-12 of exact rational arithmetic, and of pandas to its own drift (1e-6, 1e-2 far from zero; flat windows excepted, D10); `crossover` and `valuewhen` against a straightforward loop of Pine's definitions.
+- **References:** `%` and `round` equal pandas bit for bit; `cumprod` equals pandas; skew and kurtosis within 1e-12 of exact rational arithmetic (absolute below 1, relative above), and of pandas to its own drift (1e-6, 1e-2 far from zero; flat windows excepted, D10); `crossover` and `valuewhen` against a straightforward loop of Pine's definitions.
 
 ## 8. Phases
 
