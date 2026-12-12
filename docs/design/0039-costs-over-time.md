@@ -1,6 +1,6 @@
 # Design: costs that change over time — slippage and spreads as series, percent slippage, stop and limit fills (LUC-117)
 
-Status: **Proposed** (LUC-117, 12 December 2026), for the owner's review; revised after the coordinator's review the same day. Docs only: nothing is built. It extends the order layer's `Costs` ([0014](0014-order-layer.md)) and fixed-point prices ([0002](0002-fixed-point-prices.md)). It sits beside 0021's price impact ([0021](0021-capacity.md)) and 0022's liquidation fill ([0022](0022-margin.md)). It takes up two items that [0031](0031-fill-reconciliation.md) §10 left for a design of their own: "a proportional slippage field (`Costs(slippage_pct=)`)" and "per-instrument or per-hour `Costs` in the engine". §6 checks it against the approved order layer v2 ([0036](0036-order-layer-v2.md): stop and stop-limit entries, its slots, §3.6's sizing at the decision), paper trading ([0034](0034-paper-trading-and-connectors.md)), sweeps ([0017](0017-parameter-sweeps.md)), timeframes and calendars ([0018](0018-timeframes.md)), fragility ([0026](0026-fragility.md)), account rules ([0037](0037-account-rules.md)) and futures rolls ([0038](0038-futures-rolls.md)). Numbers follow the coordinator's allocation: compile codes **W0245–W0249** and runtime warnings **W0970–W0975**. **IR versions and broker flag-word bits are the next free ones at build**, one bit per feature group (D12).
+Status: **Approved** (12 December 2026): the owner accepted every recommended answer, D1–D14, and the recommended answers to §12's questions. Proposed in LUC-117 (12 December 2026) and revised after two rounds of review the same day. Docs only: nothing is built. It extends the order layer's `Costs` ([0014](0014-order-layer.md)) and fixed-point prices ([0002](0002-fixed-point-prices.md)). It sits beside 0021's price impact ([0021](0021-capacity.md)) and 0022's liquidation fill ([0022](0022-margin.md)). It takes up two items that [0031](0031-fill-reconciliation.md) §10 left for a design of their own: "a proportional slippage field (`Costs(slippage_pct=)`)" and "per-instrument or per-hour `Costs` in the engine". §6 checks it against the approved order layer v2 ([0036](0036-order-layer-v2.md): stop and stop-limit entries, its slots, §3.6's sizing at the decision), paper trading ([0034](0034-paper-trading-and-connectors.md)), sweeps ([0017](0017-parameter-sweeps.md)), timeframes and calendars ([0018](0018-timeframes.md)), fragility ([0026](0026-fragility.md)), account rules ([0037](0037-account-rules.md)) and futures rolls ([0038](0038-futures-rolls.md)). Numbers follow the coordinator's allocation: compile codes **W0245–W0249** and runtime warnings **W0970–W0975**. **IR versions and broker flag-word bits are the next free ones at build**, one bit per feature group (D12).
 
 ## Plain-language summary
 
@@ -491,7 +491,9 @@ Each phase is a PR, or a Python PR then a Rust PR. It leaves main green, takes i
 - **Extending `roll_costs=`** (0038) to series or timetables.
 - **Feeding measured costs back automatically.** 0031 D8's rule stands: a person writes the new `Costs`.
 
-## 12. Questions for the owner
+## 12. Questions for the owner (decided)
+
+The owner accepted every recommended answer below on 12 December 2026.
 
 1. **The two "real buying and selling price" options (D7): off by default?** Recommended: **yes, both off.**
    - **The limit-order option:** a limit fills at exactly its price, but only once the real buy or sell price reaches it.
