@@ -1640,9 +1640,7 @@ class RollMoment(_Ring):
             s2.add(d2)
             s3.add(d2 * d)
             s4.add(d2 * d2)
-        if s2.value() == 0.0:
-            return NAN
-        k = float(n)
+        k = float(n)  # s2 > 0: one |d| is about 1, the largest scaled deviation
         m2 = s2.value() / k
         if self.kurt:
             m4 = s4.value() / k

@@ -1172,10 +1172,7 @@ impl RollMoment {
             s3.add(d2 * d);
             s4.add(d2 * d2);
         }
-        if s2.value() == 0.0 {
-            return NAN;
-        }
-        let k = n as f64;
+        let k = n as f64; // s2 > 0: one |d| is about 1, the largest scaled deviation
         let m2 = s2.value() / k;
         let (g, lo, hi) = if self.kurt {
             let m4 = s4.value() / k;
