@@ -1109,9 +1109,9 @@ def _lag(x, k, loc, fname) -> Expr:
     return Expr("lag", (x,), (k,), x.ty, loc)
 
 
-def _rolling(op, x, n, loc, t=None) -> Expr:
-    fname = {"rsum": "rolling_sum", "rmean": "rolling_mean", "rvar": "rolling_var", "rstd": "rolling_std",
-             "rmin": "rolling_min", "rmax": "rolling_max"}[op]
+def _rolling(op, x, n, loc, t=None, fname=None) -> Expr:
+    fname = fname or {"rsum": "rolling_sum", "rmean": "rolling_mean", "rvar": "rolling_var", "rstd": "rolling_std",
+                      "rmin": "rolling_min", "rmax": "rolling_max"}[op]
     x = _need_series(x, fname, loc)
     if _is_duration(n):  # a time window: (t - w, t], like pandas' rolling("5min")
         w = _duration_us(n, fname, loc)
@@ -1257,7 +1257,8 @@ def _need_condition(cond, fname, loc) -> Expr | None:
         return None
     if not isinstance(cond, Expr) or not cond.ty.is_bool:
         what = cond.ty.name if isinstance(cond, Expr) else ("a number" if _is_number(cond) else type(cond).__name__)
-        example = "close > open, 20" if fname == "rolling_count" else "close > open"
+        example = {"rolling_count": "close > open, 20", "either": "close > open, rsi < 30",
+                   "both": "close > open, rsi < 30"}.get(fname, "close > open")
         report(Diagnostic("W0302", f"`{fname}` needs a condition (bool), found {what}", loc,
                           f"this is {what}", [f"compare first, e.g. `{fname}({example})`"]))
         return None
@@ -1297,6 +1298,96 @@ def rolling_count(cond, n) -> Expr:
     if cond is None or n is None:
         return _poison(loc)
     return Expr("rcount", (cond,), (n,), Ratio, loc)
+
+
+@_takes_on
+def highest(x, n, t=None) -> Expr:
+    """Pine's name for ``rolling_max``: the same node and the same results, a time window included.
+
+    Unlike Pine's ``ta.highest``, which skips ``na`` values, it is NaN while a NaN
+    is inside the window, as every Weir window is."""
+    return _rolling("rmax", x, n, caller_loc(), t, "highest")
+
+
+@_takes_on
+def lowest(x, n, t=None) -> Expr:
+    """Pine's name for ``rolling_min``: the same node and the same results (see ``highest``)."""
+    return _rolling("rmin", x, n, caller_loc(), t, "lowest")
+
+
+def _bool_const(v: float, loc) -> Expr:
+    return Expr("const", (), (v,), Bool, loc)
+
+
+def _either2(a: Expr, b: Expr, loc) -> Expr:
+    """Kleene's or: true if either is true, false if both are false, else NaN (design 0040, §3.1)."""
+    true = _bool_const(1.0, loc)
+    return _where(Expr("isnan", (a,), (), Bool, loc), _where(b, true, _bool_const(math.nan, loc), loc),
+                  _where(a, true, b, loc), loc)
+
+
+def _both2(a: Expr, b: Expr, loc) -> Expr:
+    """Kleene's and: false if either is false, true if both are true, else NaN (design 0040, §3.1)."""
+    false = _bool_const(0.0, loc)
+    return _where(Expr("isnan", (a,), (), Bool, loc), _where(b, _bool_const(math.nan, loc), false, loc),
+                  _where(a, b, false, loc), loc)
+
+
+def _kleene(combine, fname: str, conds: tuple, loc) -> Expr:
+    if len(conds) < 2:
+        report(Diagnostic("W0302", f"`{fname}` needs two or more conditions, found {len(conds)}", loc,
+                          f"{len(conds)} condition{'' if len(conds) == 1 else 's'}",
+                          [f"e.g. `{fname}(close > open, rsi < 30)`"]))
+        return _poison(loc)
+    checked = [_need_condition(c, fname, loc) for c in conds]
+    if any(c is None for c in checked):
+        return _poison(loc)
+    return functools.reduce(lambda a, b: combine(a, b, loc), checked)
+
+
+def either(*conds) -> Expr:
+    """True if any condition is true, false if all are false, NaN otherwise (Kleene's logic).
+
+    Unlike ``a | b``, which is NaN whenever a side is NaN, ``either(a, b)`` is true as
+    soon as one side is true, so a condition still warming up can't hide another
+    that already holds. pandas' nullable booleans follow the same rule."""
+    return _kleene(_either2, "either", conds, caller_loc())
+
+
+def both(*conds) -> Expr:
+    """False if any condition is false, true if all are true, NaN otherwise (Kleene's logic).
+
+    Unlike ``a & b``, which is NaN whenever a side is NaN, ``both(a, b)`` is false as
+    soon as one side is false."""
+    return _kleene(_both2, "both", conds, caller_loc())
+
+
+def _cross(now: str, before: str, a, b, fname: str, loc) -> Expr:
+    crossed = _binary(now, a, b, loc)
+    if crossed.ty.is_error:
+        return crossed
+    prev = [_lag(v, 1, loc, fname) if isinstance(v, Expr) else v for v in (a, b)]
+    was = _binary(before, prev[0], prev[1], loc)
+    return was if was.ty.is_error else _both2(crossed, was, loc)
+
+
+@_takes_on
+def crossover(a, b) -> Expr:
+    """True on the bar where ``a`` goes above ``b``: ``a > b`` now and ``a <= b`` on the previous bar (Pine's rule).
+
+    Equality on this bar is never a cross; a touch followed by a move above is.
+    The two parts combine as ``both``: NaN only while the answer could be true
+    (Pine gives false there), false as soon as either part is false. ``b`` may
+    be a number."""
+    return _cross("gt", "le", a, b, "crossover", caller_loc())
+
+
+@_takes_on
+def crossunder(a, b) -> Expr:
+    """True on the bar where ``a`` goes below ``b``: ``a < b`` now and ``a >= b`` on the previous bar.
+
+    The mirror of ``crossover``, with the same NaN rule."""
+    return _cross("lt", "ge", a, b, "crossunder", caller_loc())
 
 
 @_takes_on
