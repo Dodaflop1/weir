@@ -22,6 +22,7 @@
 """
 
 import itertools
+import multiprocessing as mp
 import os
 import sys
 import unittest
@@ -45,6 +46,7 @@ from weir.diagnostics import EXPLANATIONS, explain_error  # noqa: E402
 OHLC = checks.OHLC
 VALUES = (np.nan, np.inf, -np.inf, -1.0, 0.0, 1.0, 2.0, 3.0)
 ENGINES = ["python"] + (["rust"] if weir.engine() == "rust" else [])
+HAS_FORK = "fork" in mp.get_all_start_methods()
 
 
 def recorded(fn, *args, **kw):
@@ -460,11 +462,13 @@ class Tiers(unittest.TestCase):
         self.assertTrue(w0931.endswith("[setting 0, and 49 more of the sweep's settings]"), w0931)
         self.assertIn("of the sweep's settings]", next(m for m in msgs if m.startswith("W0934")))
 
+    @unittest.skipUnless(HAS_FORK, "needs fork")
     def test_a_process_pool_warns_once_per_code(self):
         """Under fork the parent lays out the first layout for the workers to share: it warns nothing itself, so
         each code comes once, from the settings' gathered warnings."""
         bad = self.bad_panel()
-        _, msgs = recorded(weir.sweep, lambda k: crosser, bad, grid={"k": [0, 1, 2]}, workers=2, freq="D")
+        _, msgs = recorded(weir.sweep, lambda k: crosser, bad, grid={"k": [0, 1, 2]}, workers=2,
+                           start_method="fork", freq="D")
         self.assertEqual(codes_of(msgs), ["W0931", "W0934"])
 
     def test_a_thread_sweep_warns_once_per_code(self):
@@ -480,7 +484,7 @@ class Tiers(unittest.TestCase):
         sw, msgs = recorded(weir.sweep, make, bad, grid={"n": list(range(2, 20))}, workers="threads:3", freq="D",
                             engine="python")
         self.assertEqual(codes_of(msgs), ["W0931", "W0934"])
-        _, msgs = recorded(sw.random_entry_control, runs=3, sample=4, seed=1)
+        _, msgs = recorded(sw.random_entry_control, runs=3, sample=4, seed=1, workers="threads:3")
         self.assertEqual(codes_of(msgs), [])  # the sweep showed them already
 
     def test_random_entry_control_runs_are_quiet(self):
@@ -490,7 +494,7 @@ class Tiers(unittest.TestCase):
         _, msgs = recorded(weir.research.random_entry_control, crosser, bad, runs=20, freq="D")
         self.assertEqual(codes_of(msgs), ["W0931", "W0934"])
         sw = recorded(weir.sweep, lambda n: crosser, bad, grid={"n": [0, 1]}, workers=1, freq="D")[0]
-        _, msgs = recorded(sw.random_entry_control, runs=3, sample=2, seed=1)
+        _, msgs = recorded(sw.random_entry_control, runs=3, sample=2, seed=1, workers=1)
         self.assertEqual(codes_of(msgs), [])
 
     def test_a_sweep_of_probe_strategies(self):
