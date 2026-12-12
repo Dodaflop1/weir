@@ -233,8 +233,8 @@ class Expr:
     def rolling(self, window, center: bool = False, min_periods=None, t=None):
         return Rolling(self, window, center, caller_loc(), t, min_periods)
 
-    def ewm(self, span=None, adjust=None, halflife=None, times=None, **kw):
-        return _Ewm(self, span, halflife, times, caller_loc(), adjust, kw)
+    def ewm(self, *args, span=None, adjust=None, halflife=None, times=None, **kw):
+        return _Ewm(self, span, halflife, times, caller_loc(), adjust, kw, args)
 
     # full-sample reductions: always lookahead inside a signal
     def mean(self):
@@ -369,13 +369,47 @@ class _Ewm:
     ``x.ewm(halflife=h, times=t).mean()`` is ``ema(x, halflife=h, t=t)``
     (pandas ``adjust=True``). Neither has a warm-up, so ``min_periods`` may be
     0 (pandas' default) or 1. Any other setting is refused, never ignored
-    (LUC-115)."""
+    (LUC-115).
 
-    def __init__(self, x, span, halflife, times, loc, adjust=None, kw=None):
+    **NaN.** ``ewm(span=n)`` steps over a NaN as if the tick weren't there:
+    pandas' ``ignore_na=True``, not its default. Its output on a NaN tick is
+    NaN, where pandas repeats the previous average. ``ewm(halflife=, times=)``
+    decays over the time a NaN tick spans and repeats the average on it:
+    pandas' default ``ignore_na=False``. Writing the ``ignore_na`` each one
+    computes compiles to the same program; the other is refused.
+
+    **A positional argument is refused** (LUC-127): ``x.ewm(10)`` is ``com=10``
+    in pandas, but Weir read it as ``span=10``, so ``span=`` must be written."""
+
+    def __init__(self, x, span, halflife, times, loc, adjust=None, kw=None, args=()):
         self.x, self.span, self.halflife, self.times, self.loc = x, span, halflife, times, loc
         kw = dict(kw or {})
+        if args:
+            v = args[0]
+            fix = (f"pandas' `com={v!r}` is `span={2 * v + 1:g}` (`span = 2·com + 1`)" if _is_count(v) else
+                   "pandas' `com=c` is `span = 2·c + 1`")
+            report(Diagnostic("W0301", f"`ewm({', '.join(repr(a) for a in args)})`: a positional argument is ambiguous",
+                              loc, "positional argument",
+                              ["in pandas, `ewm(10)` means `com=10`; Weir used to read it as `span=10`, so it is "
+                               "now refused rather than silently giving a different average",
+                               f"write the keyword: `ewm(span={v!r})` for Weir's old meaning; {fix}"]))
+            if span is None:
+                self.span = v  # one error: the average itself still compiles
         if "min_periods" in kw and _is_count(kw["min_periods"]) and kw["min_periods"] in (0, 1):
             del kw["min_periods"]
+        if "ignore_na" in kw:
+            import numpy as np
+            timed = halflife is not None
+            if isinstance(kw["ignore_na"], (bool, np.bool_)) and bool(kw["ignore_na"]) != timed:
+                del kw["ignore_na"]  # restates what Weir computes
+            else:
+                report(Diagnostic("W0301", f"`ewm(ignore_na={kw.pop('ignore_na')!r})` is not supported with "
+                                  + ("`halflife=`" if timed else "`span=`"), loc, "ignore_na",
+                                  ["Weir's `ewm(halflife=, times=)` is pandas' default `ignore_na=False`: the "
+                                   "weights decay over the time a NaN tick spans" if timed else
+                                   "Weir's `ewm(span=)` is pandas' `ignore_na=True`: a NaN tick is stepped over, "
+                                   "as if it weren't there (its own output is NaN); drop `ignore_na`, or write "
+                                   "`ignore_na=True`"]))
         if kw:
             names = ", ".join(f"`{k}=`" for k in kw)
             hint = ("write the span: `alpha = 2 / (span + 1)`, so `span = 2 / alpha - 1`; `com = (span - 1) / 2`"

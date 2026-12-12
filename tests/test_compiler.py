@@ -5,6 +5,7 @@ import sys
 import unittest
 
 import numpy as np
+import pandas as pd
 
 os.environ["NO_COLOR"] = "1"  # rendering assertions compare plain text
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
@@ -278,10 +279,7 @@ class PandasSettings(unittest.TestCase):
         def ewm_min_periods(close: Price):
             return close.ewm(span=10, min_periods=10).mean()
 
-        def ignore_na(close: Price):
-            return close.ewm(span=10, ignore_na=True).mean()
-
-        for fn in (span_adjusted, halflife_recursive, ewm_min_periods, ignore_na):
+        for fn in (span_adjusted, halflife_recursive, ewm_min_periods):
             with self.subTest(fn.__name__):
                 self.assertEqual(codes(fn), ["W0301"])
         self.assertIn("W0301", codes(alpha))
@@ -306,6 +304,76 @@ class PandasSettings(unittest.TestCase):
 
             with self.subTest(min_periods=mp):
                 self.assertEqual(plain.ir, warmup.ir)
+
+    def test_ignore_na_restating_what_weir_computes_compiles_the_same(self):
+        """LUC-127: `ewm(span=)` steps over a NaN (pandas' `ignore_na=True`); `ewm(halflife=, times=)` decays over
+        it (pandas' default `ignore_na=False`). Writing that compiles to the same program; the other is refused."""
+        @signal
+        def plain(t: weir.Time, close: Price) -> {"a": Price, "b": Price}:
+            return {"a": close.ewm(span=10).mean(), "b": close.ewm(halflife="30s", times=t).mean()}
+
+        for yes, no in ((True, False), (np.True_, np.False_)):
+            @signal
+            def restated(t: weir.Time, close: Price) -> {"a": Price, "b": Price}:
+                return {"a": close.ewm(span=10, ignore_na=yes).mean(),
+                        "b": close.ewm(halflife="30s", times=t, ignore_na=no).mean()}
+            self.assertEqual(plain.ir, restated.ir)
+
+        def span_default_na(close: Price):
+            return close.ewm(span=10, ignore_na=False).mean()
+
+        def halflife_ignore_na(t: weir.Time, close: Price):
+            return close.ewm(halflife="30s", times=t, ignore_na=True).mean()
+
+        def not_a_flag(close: Price):
+            return close.ewm(span=10, ignore_na="yes").mean()
+
+        for fn in (span_default_na, halflife_ignore_na, not_a_flag):
+            with self.subTest(fn.__name__):
+                self.assertEqual(codes(fn), ["W0301"])
+        try:
+            Signal(span_default_na)
+        except WeirError as e:
+            self.assertIn("ignore_na=True", str(e))
+
+    def test_ignore_na_matches_pandas(self):
+        """The documented equivalences, on data with NaNs: pandas' `ignore_na=True` for a span (NaN on a NaN tick,
+        where pandas repeats the average), its default for a half-life."""
+        x = np.array([1.0, 2.0, np.nan, np.nan, 4.0, 5.0, np.nan, 7.0])
+        us = (np.array([0, 1, 2, 3, 5, 6, 9, 10]) * 1_000_000).astype(np.float64)
+
+        @signal
+        def s(t: weir.Time, x: weir.Ratio) -> {"a": weir.Ratio, "b": weir.Ratio}:
+            return {"a": x.ewm(span=3).mean(), "b": x.ewm(halflife="1s", times=t).mean()}
+        res = s.backtest({"t": us, "x": x})
+        xs = pd.Series(x)
+        want_a = xs.ewm(span=3, adjust=False, ignore_na=True).mean().where(xs.notna())
+        want_b = xs.ewm(halflife="1s", times=pd.to_datetime(us.astype(np.int64), unit="us")).mean()
+        np.testing.assert_allclose(res["a"], want_a, rtol=1e-15)
+        np.testing.assert_allclose(res["b"], want_b, rtol=1e-12)
+
+    def test_a_positional_ewm_argument_is_refused(self):
+        """LUC-127: `x.ewm(10)` is `com=10` in pandas but was `span=10` in Weir; it is refused with both readings."""
+        def positional(close: Price):
+            return close.ewm(10).mean()
+
+        def positional_and_adjust(close: Price):
+            return close.ewm(10, adjust=False).mean()
+
+        for fn in (positional, positional_and_adjust):
+            with self.subTest(fn.__name__):
+                self.assertEqual(codes(fn), ["W0301"])
+        try:
+            Signal(positional)
+        except WeirError as e:
+            text = str(e)
+            for part in ("com=10", "span=10", "ewm(span=10)", "span=21"):
+                self.assertIn(part, text)
+
+        @signal
+        def keyword(close: Price):
+            return close.ewm(span=10).mean()
+        self.assertEqual(keyword.ir.nodes[-1].op, "ema")
 
 
 class IRTests(unittest.TestCase):
