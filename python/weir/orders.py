@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from . import checks, engine_py, frames, panel
+from .relative import Tables, extend
 from .compiler import _STATE, MULTI_OUT, LiveSignal, Signal, _ast_loc, _engine
 from .diagnostics import Diagnostic, WeirError
 from .expr import Expr, report
@@ -1480,7 +1481,7 @@ def _point_in_time(strategy, out: dict) -> dict:
     return {"note": RESTATED_NOTE, **out} if strategy.restated else out
 
 
-class Result:
+class Result(Tables):
     """A backtest: ``bars`` (every broker column per bar), ``equity``, ``trades``."""
 
     def __init__(self, bars, strategy: Strategy, capital: float | None = None):
@@ -1523,14 +1524,21 @@ class Result:
             return [index.as_unit("us").asi8]
         return []
 
-    def stats(self, periods=252, freq="B") -> dict:
+    def stats(self, periods=252, freq="B", benchmark=None, rf=0.0) -> dict:
         """Sharpe (with a 95% CI), return, max drawdown, trade count, win rate,
         profit factor, the Sharpe of each half, and ``ruined``: the first bar
         whose equity is zero or below (None if none), after which nothing
-        counts (W0910); see ``weir.research.stats``."""
+        counts (W0910); see ``weir.research.stats``. With ``benchmark=`` (a
+        value series, a result, or ``weir.Returns``), the same keys followed
+        by beta, alpha, correlation (beta, alpha and correlation on returns
+        in excess of ``rf=``), tracking error, the information ratio, capture
+        and the benchmark's own numbers. ``rf=`` (an annual rate, or a
+        series of them) moves alpha; a constant rate leaves beta and
+        correlation as they are, and one that varies (a series, or merged
+        periods) moves them slightly. Design 0025, ``weir.relative``."""
         from .research import stats
-        return _point_in_time(self.strategy, stats(self.equity, self.trades["pnl"].to_numpy(), self.capital,
-                                                   periods=periods, freq=freq))
+        base = stats(self.equity, self.trades["pnl"].to_numpy(), self.capital, periods=periods, freq=freq)
+        return _point_in_time(self.strategy, extend(base, self.equity, benchmark, periods, freq, rf))
 
     @property
     def restated(self) -> bool:
@@ -1545,7 +1553,7 @@ class Result:
         return f"<weir result {self.strategy.name}: {len(self.trades)} trades, final equity {last:,.2f}{note}>"
 
 
-class PanelResult:
+class PanelResult(Tables):
     """A backtest on many instruments (design 0004, D7): one broker and one
     sleeve (``capital / sleeves``) per instrument, the account summed.
 
@@ -1649,13 +1657,14 @@ class PanelResult:
                 out.append(t.as_unit("us").asi8)
         return out
 
-    def stats(self, periods=252, freq="B") -> dict:
+    def stats(self, periods=252, freq="B", benchmark=None, rf=0.0) -> dict:
         """``Result.stats`` for the whole account: the account's equity, every
         instrument's closed trades, and ``capital``. ``ruined`` is the account's;
-        a sleeve's own is in ``res[name].stats()``."""
+        a sleeve's own is in ``res[name].stats()``. ``benchmark=`` and ``rf=``
+        compare the account with a benchmark, as in ``Result.stats``."""
         from .research import stats
-        return _point_in_time(self.strategy, stats(self.equity, self.trades["pnl"].to_numpy(dtype=float),
-                                                   self.capital, periods=periods, freq=freq))
+        base = stats(self.equity, self.trades["pnl"].to_numpy(dtype=float), self.capital, periods=periods, freq=freq)
+        return _point_in_time(self.strategy, extend(base, self.equity, benchmark, periods, freq, rf))
 
     @property
     def restated(self) -> bool:

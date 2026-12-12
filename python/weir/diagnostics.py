@@ -637,6 +637,71 @@ add a stop, or add `margin=`, if the account should not be able to go below
 zero."""
 
 
+EXPLANATIONS["W0940"] = """Runtime warning: the benchmark doesn't cover the whole strategy.
+
+`stats(benchmark=)`, `by_year(benchmark=)` and `by_month(benchmark=)` compare
+the strategy with the benchmark only over the periods both have (design 0025,
+D3). The benchmark starts after the strategy's first period, or ends before
+its last, so the stretch the warning names is left out of the relative
+statistics (beta, alpha, the information ratio, capture and the benchmark's
+own numbers). `stats()`'s own keys, such as the Sharpe ratio and the
+drawdown, still cover the whole strategy. Give a benchmark that spans the
+strategy, or backtest over the benchmark's range, if the two should
+match."""
+
+
+EXPLANATIONS["W0941"] = """Runtime warning: some of the strategy's periods have no benchmark print paired with them.
+
+`stats(benchmark=)` pairs each benchmark print with the strategy's value as of
+that print, and files the pair under the strategy's period of the bar it came
+from (design 0025, §14). Some of the strategy's own periods, those where it has
+a bar, got no pair. The usual cause is another calendar, such as a weekday
+index against a strategy that trades every day: the weekend has no print. It
+can also be a benchmark that prints at another time of day, so a day's print
+is paired with the day before. Each such period is merged into the next one
+that has a pair, so both sides' moves over it land in one return. Nothing is
+forward-filled, which would give the benchmark a zero return every weekend and
+bias beta down. The relative statistics use the periods the warning counts,
+annualised by the periods of `stats()`'s grid each return covers;
+`stats()`'s own keys keep all of the strategy's periods."""
+
+
+EXPLANATIONS["W0942"] = """Runtime warning: some of the benchmark's periods have none of their prints in the comparison.
+
+A benchmark print is paired with the strategy only when the strategy has a new
+bar since the print before, and each of the strategy's periods keeps its last
+pair (design 0025, §14). In some of the benchmark's periods every print was
+left out: it shared the strategy's bar, or its period, with another print that
+was used. The usual causes are a strategy that trades on weekdays against a
+benchmark that prints every day (bitcoin), two exchanges with different
+holidays, gaps in the strategy's data, or prints at another time of day. Each
+such period is merged into the next one that is used, so both sides' moves
+over it land in one return. Filling the strategy forward instead would give it
+zero returns on those days and bias beta toward zero. The relative statistics
+use the periods the warning counts."""
+
+
+EXPLANATIONS["W0943"] = """Runtime warning: the benchmark is stamped at midnight, the strategy later in the day.
+
+Every benchmark print is at 00:00, and the strategy has bars at other times of
+day. Daily closes are often stamped with their date alone, which reads as
+midnight at the start of the day. The alignment samples the strategy as of
+each print, so it compares each day's close with the strategy's value at the
+start of that day, a day early, and beta comes out near zero. Stamp the
+benchmark at the time it was taken, for example
+`close.index = close.index + pd.Timedelta(hours=16)` before localizing it to
+the exchange's time zone."""
+
+
+EXPLANATIONS["W0944"] = """Runtime warning: a `Returns` benchmark's first return is not compared.
+
+`weir.Returns(series)` compounds returns into a value from 1. A return is the
+move from the previous print to its own, and the first one has no previous
+print in the series, so its move can't be placed against the strategy. It is
+left out. `pct_change()` marks the start with a NaN in its first row; give the
+series that row (or a NaN at the start) and the warning goes away."""
+
+
 EXPLANATIONS["W0912"] = """Runtime warning: an order was due on a bar with no usable volume.
 
 With `capacity=` (design 0021), each bar's fills are capped by a reference

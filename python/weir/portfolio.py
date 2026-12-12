@@ -41,6 +41,7 @@ from .compiler import _STATE, MULTI_OUT, PORTFOLIO_OP, Signal, _ast_loc, _engine
 from .diagnostics import Diagnostic, WeirError, WeirWarning
 from .expr import Expr, report
 from .orders import Costs, _adverse_cost, delist_flags
+from .relative import Tables, extend
 from .units import Bool, Notional, Price, Ratio, Time, Volume
 
 OUTPUTS = engine_py.PORTFOLIO_OUTPUTS
@@ -457,7 +458,7 @@ def _length(data, cols) -> int:
 
 
 # --- results -------------------------------------------------------------------------------
-class PortfolioResult:
+class PortfolioResult(Tables):
     """A portfolio backtest (design 0015).
 
     ``bars``: every output per (timestamp, instrument) row, in the input's row
@@ -600,15 +601,16 @@ class PortfolioResult:
     def __getitem__(self, name):
         return self.instrument(name)
 
-    def stats(self, periods=252, freq="B") -> dict:
+    def stats(self, periods=252, freq="B", benchmark=None, rf=0.0) -> dict:
         """``weir.research.stats`` for the account: its equity, the closed
         episodes' P&L (trade count, win rate, profit factor) and ``capital``.
         ``ruined``: the bar the account's equity reached zero, where it is
-        liquidated (None if it never does)."""
+        liquidated (None if it never does). ``benchmark=`` and ``rf=``
+        compare the account with a benchmark, as in ``Result.stats``."""
         from .orders import _point_in_time
         from .research import stats
-        return _point_in_time(self.portfolio, stats(self.equity, self.trades["pnl"].to_numpy(dtype=float),
-                                                    self.capital, periods=periods, freq=freq))
+        base = stats(self.equity, self.trades["pnl"].to_numpy(dtype=float), self.capital, periods=periods, freq=freq)
+        return _point_in_time(self.portfolio, extend(base, self.equity, benchmark, periods, freq, rf))
 
     @property
     def restated(self) -> bool:
