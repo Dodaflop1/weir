@@ -1114,8 +1114,10 @@ impl RollMeanDev {
 }
 
 /// Sample skewness or excess kurtosis, pandas' bias-corrected formulas from
-/// central moments (design 0040, §3.9): two compensated passes over the ring,
-/// oldest first, as `RollMeanDev`. O(n). NaN on a window of identical values.
+/// central moments (design 0040, §3.9): compensated passes over the ring,
+/// oldest first, as `RollMeanDev`: the mean, the mean's rounding (subtracted
+/// from every deviation), then the moments. O(n). NaN on a window of identical
+/// values.
 #[derive(Clone, Debug)]
 pub struct RollMoment {
     r: Ring,
@@ -1144,9 +1146,15 @@ impl RollMoment {
             s.add(v);
         }
         let m = s.value() / n as f64;
+        // the mean's own rounding: Σ(x - m) isn't 0, and on a near-flat window it is the spread
+        let mut r = Neumaier::default();
+        for &v in oldest_first.clone() {
+            r.add(v - m);
+        }
+        let e = r.value() / n as f64;
         let (mut s2, mut s3, mut s4) = (Neumaier::default(), Neumaier::default(), Neumaier::default());
         for &v in oldest_first {
-            let d = v - m;
+            let d = (v - m) - e;
             let d2 = d * d;
             s2.add(d2);
             s3.add(d2 * d);

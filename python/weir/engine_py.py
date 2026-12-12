@@ -1603,8 +1603,8 @@ class CumProd:
 
 class RollMoment(_Ring):
     """Sample skewness (kind 0) or excess kurtosis (kind 1), pandas' bias-corrected formulas from central moments
-    (design 0040, §3.9): two compensated passes over the ring, oldest first, as ``RollMeanDev``. O(n). NaN on a
-    window of identical values."""
+    (design 0040, §3.9): compensated passes over the ring, oldest first, as ``RollMeanDev``: the mean, the mean's
+    rounding (subtracted from every deviation), then the moments. O(n). NaN on a window of identical values."""
 
     def __init__(self, params):
         self._setup(int(params[0]))
@@ -1621,9 +1621,13 @@ class RollMoment(_Ring):
         for i in range(n):
             s.add(buf[(head + i) % n])
         m = s.value() / n
+        r = _Neumaier()  # the mean's own rounding: Σ(x - m) isn't 0, and on a near-flat window it is the spread
+        for i in range(n):
+            r.add(buf[(head + i) % n] - m)
+        e = r.value() / n
         s2, s3, s4 = _Neumaier(), _Neumaier(), _Neumaier()
         for i in range(n):
-            d = buf[(head + i) % n] - m
+            d = (buf[(head + i) % n] - m) - e
             d2 = d * d
             s2.add(d2)
             s3.add(d2 * d)
