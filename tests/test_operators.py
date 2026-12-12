@@ -165,7 +165,8 @@ def exact_moment(w, kind) -> float:
     m2, m3, m4 = (sum((v - m) ** p for v in w) / n for p in (2, 3, 4))
     if kind:
         return float(((n * n - 1) * m4 / (m2 * m2) - 3 * (n - 1) ** 2) / ((n - 2) * (n - 3)))
-    return math.sqrt(n * (n - 1)) / (n - 2) * float(m3) / float(m2) ** 1.5
+    # m3 / m2^1.5 from the exact ratio m3² / m2³, so no power of a tiny or huge spread is ever a float
+    return math.copysign(math.sqrt(n * (n - 1)) / (n - 2) * math.sqrt(float(m3 * m3 / m2 ** 3)), m3)
 
 
 # --- oracles ------------------------------------------------------------------------
@@ -247,13 +248,35 @@ class Oracles(unittest.TestCase):
                 exact = exact_moment(x[i - 19:i + 1], kind)
                 self.assertLess(abs(got[i] - exact) / max(1.0, abs(exact)), 1e-12, (kind, i))
 
-    def test_skew_is_bounded(self):
-        """|G1| <= sqrt(n) for any window of n values, near-flat and lopsided ones included."""
+    def test_skew_and_kurtosis_stay_within_their_bounds(self):
+        """|G1| <= sqrt(n) and -2(n-1)/(n-3) <= G2 <= n for any window of n values, exactly: the upper bounds are
+        reached by a window of one odd value out, which rounding could otherwise pass by a few ulps."""
         rng = np.random.default_rng(13)
-        for n in (3, 4, 7):
-            x = np.where(rng.random(3_000) < 0.9, 1.0, 1.0 + rng.choice([2.0 ** -52, 1e-9, 5.0], 3_000))
-            got = run(lambda a, n=n: weir.rolling_skew(a, n), a=x)
-            self.assertLessEqual(np.nanmax(np.abs(got)), math.sqrt(n) * (1.0 + 1e-12), n)
+        for n in (3, 4, 5, 7):
+            x = np.where(rng.random(3_000) < 0.85, 1.0, 1.0 + rng.choice([2.0 ** -52, 1e-9, 5.0, -3.0], 3_000))
+            skew = run(lambda a, n=n: weir.rolling_skew(a, n), a=x)
+            self.assertLessEqual(np.nanmax(np.abs(skew)), math.sqrt(n), n)
+            self.assertIn(math.sqrt(n), np.abs(skew), n)  # reached
+            if n >= 4:
+                kurt = run(lambda a, n=n: weir.rolling_kurt(a, n), a=x)
+                self.assertLessEqual(np.nanmax(kurt), float(n), n)
+                self.assertGreaterEqual(np.nanmin(kurt), -2.0 * (n - 1) / (n - 3), n)
+                self.assertIn(float(n), kurt, n)
+        self.assertEqual(run(lambda a: weir.rolling_skew(a, 3), a=[100.0, 100.0, math.nextafter(100.0, 200.0)])[-1],
+                         math.sqrt(3.0))
+
+    def test_extreme_scales(self):
+        """Spreads of an ulp of 1e300 and of a subnormal step near 1e-300: the deviations are scaled by the largest,
+        so no fourth power overflows and no square underflows."""
+        big = 1e300
+        x = [big, big, math.nextafter(big, math.inf), big, math.nextafter(big, 0.0)]
+        tiny = 1e-300
+        y = [tiny, tiny + 5e-316, tiny - 3e-316, tiny, tiny + 1e-316]
+        for data in (x, y, [-v for v in y]):
+            for kind, f in ((0, weir.rolling_skew), (1, weir.rolling_kurt)):
+                got = run(lambda a, f=f: f(a, 5), a=data)[-1]
+                self.assertTrue(math.isfinite(got), (data, kind))
+                self.assertAlmostEqual(got, exact_moment(data, kind), delta=1e-12)
 
     def test_flat_windows_are_nan(self):
         x = np.array([0.1, 0.1, 0.1, 0.1, 0.1, 1.0, 2.0, 3.0, 3.0, 3.0, 3.0])
