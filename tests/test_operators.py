@@ -864,5 +864,24 @@ class GuaranteesRust(unittest.TestCase):
         check_snapshot_splits()
 
 
+class Compatibility(unittest.TestCase):
+    """IR 20 leaves every older program as it was (0006 D2): its version, its saved text, its IR text, its
+    fingerprint and its outputs on both engines, as recorded on main before LUC-116 (`tests/operators_compat.py`,
+    `tests/fixtures/operators_compat.json`)."""
+
+    def test_older_programs_are_unchanged(self):
+        import json
+        import operators_compat
+        with open(os.path.join(os.path.dirname(__file__), "fixtures", "operators_compat.json"), encoding="utf-8") as f:
+            want = json.load(f)
+        got = operators_compat.digests()
+        self.assertEqual(set(got), set(want))
+        for name, d in got.items():
+            for key, value in d.items():
+                if key in want[name]:
+                    self.assertEqual(value, want[name][key], f"{name}: {key}")
+            self.assertEqual(set(want[name]) - set(d), set(), name)
+
+
 if __name__ == "__main__":
     unittest.main()
