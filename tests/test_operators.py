@@ -20,6 +20,9 @@
   snapshots restored in the other engine; ``save()`` writes IR 20; the oracles,
   hand cases and guarantees on the Rust engine.
 - **Front end:** units, ticks and every diagnostic of §5.3.
+- **Goldens and compatibility:** ``tests/golden/v20_operators*`` still describe
+  their program; older programs keep their version, texts, fingerprint and
+  outputs, as recorded on main before LUC-116 (``tests/operators_compat.py``).
 """
 
 import math
@@ -862,6 +865,56 @@ class GuaranteesRust(unittest.TestCase):
 
     def test_snapshot_split_points(self):
         check_snapshot_splits()
+
+
+class Goldens(unittest.TestCase):
+    """``tests/golden/v20_operators*`` (IR 20) were written once from ``operators_golden_program`` by the Python
+    engine: its program and data still match them. (``cargo test`` checks that Rust reproduces them.)"""
+
+    @staticmethod
+    def lines(name):
+        with open(os.path.join(os.path.dirname(__file__), "golden", name), encoding="utf-8") as f:
+            return [ln for ln in f if not ln.startswith("#")]
+
+    @staticmethod
+    def unhex(v):
+        return np.uint64(int(v, 16)).view(np.float64)
+
+    def test_the_files_describe_the_program(self):
+        import operators_golden_program as g
+        strip = lambda text: [ln for ln in text.splitlines() if not ln.startswith(("#", "writer "))]  # noqa: E731
+        with open(os.path.join(os.path.dirname(__file__), "golden", "v20_operators.weir-ir"), encoding="utf-8") as f:
+            self.assertEqual(strip(f.read()), strip(g.v20_operators.saved_ir()))
+        self.assertTrue(g.v20_operators.saved_ir().startswith("weir-ir 20\n"))
+        ops = {n.op for n in g.v20_operators.ir.walk()}
+        self.assertTrue(set(NEW_OPS) <= ops, set(NEW_OPS) - ops)
+
+    def test_one_instrument(self):
+        import operators_golden_program as g
+        cols = g.engine_columns(g.data())
+        out = np.asarray(quiet(g.v20_operators._program(None).batch, cols))
+        golden = self.lines("v20_operators.golden")
+        self.assertEqual(len(golden), g.ROWS)
+        for i, line in enumerate(golden):
+            ins, outs = line.split("->")
+            self.assertTrue(bits_equal([self.unhex(v) for v in ins.split()], [c[i] for c in cols]), i)
+            self.assertTrue(bits_equal([self.unhex(v) for v in outs.split()], out[:, i]), i)
+
+    def test_panel(self):
+        import operators_golden_program as g
+        pcols, presence = g.panel()
+        grids = [c.reshape(g.LANES, g.PANEL_ROWS).T.copy() for c in pcols]
+        cube = np.asarray(quiet(g.v20_operators._program(None).batch_panel, grids,
+                                presence.reshape(g.LANES, g.PANEL_ROWS).T.copy()))
+        golden = self.lines("v20_operators.panel-golden")
+        self.assertEqual(golden[0].split(), ["lanes", str(g.LANES), "rows", str(g.PANEL_ROWS)])
+        self.assertEqual(len(golden) - 1, int(presence.sum()))
+        for line in golden[1:]:
+            at, rest = line.split(":")
+            r, lane = map(int, at.split())
+            ins, outs = rest.split("->")
+            self.assertTrue(bits_equal([self.unhex(x) for x in ins.split()], [c[r, lane] for c in grids]))
+            self.assertTrue(bits_equal([self.unhex(x) for x in outs.split()], cube[:, r, lane]))
 
 
 class Compatibility(unittest.TestCase):

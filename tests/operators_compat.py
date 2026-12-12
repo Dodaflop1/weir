@@ -15,7 +15,7 @@ and timeframes) and design 0019's random programs (IR 14,
 each platform's libm). ``tests/fixtures/operators_compat.json`` holds the
 result on main before LUC-116:
 
-    git checkout <main before LUC-116>
+    git checkout f54ee5f   # main before LUC-116 (stop entries merged)
     python scripts/build_engine.py && python tests/operators_compat.py > tests/fixtures/operators_compat.json
 """
 
