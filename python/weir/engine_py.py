@@ -3401,6 +3401,10 @@ class Broker:
             return self._level(2.0, off, side, self.avg, self._stop_up(side))
         return self._round_level(self._price(self.avg) + side * off, self._stop_up(side))
 
+    def _floored(self, side):
+        """The stop floored at the breakeven floor (D8): never looser than it, once it is set."""
+        return self._tighter(side, self.stop, self.floor)
+
     def _tighter(self, side, a, b):
         """The tighter of two stop levels for a position on ``side`` (the higher for a long); a NaN is no level."""
         if _isnan(a):
@@ -3999,7 +4003,7 @@ class Broker:
                 trigger = self._level(self.be_mode, be_in, side, self.avg, self._target_up(side))
                 if (bar_best > trigger) if side > 0.0 else (bar_best < trigger):  # False for a NaN trigger
                     self.floor = self._floor_level(args[self.blocks[FLAG_MANAGEMENT][1] + 1], side)
-            self.stop = self._tighter(side, self.stop, self.floor)
+            self.stop = self._floored(side)
         if self.qty != 0.0 and self.be_mode != 0.0 and not self.be_stop and not self.pinned and not self.exiting:
             side = 1.0 if self.qty > 0.0 else -1.0
             # reached by a fall for a long
