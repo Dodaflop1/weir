@@ -289,10 +289,11 @@ class Compatibility(unittest.TestCase):
                       for k, d in before.items()}
             now = {k: {f: v for f, v in d.items() if "rust" not in f} if isinstance(d, dict) else d
                    for k, d in now.items()}
-        # the new codes' explanations are the only new entries
+        # the new codes' explanations are the only new entries (design 0037's account rules add theirs too)
+        account = [f"explain_W0{c}" for c in (236, 237, 238, 239, 958, 959, 960, 961, 962, 963)]
         self.assertEqual(sorted(set(now) - set(before)),
-                         ["explain_W0214", "explain_W0215", "explain_W0216", "explain_W0217", "explain_W0218",
-                          "explain_W0911"])
+                         sorted(["explain_W0214", "explain_W0215", "explain_W0216", "explain_W0217", "explain_W0218",
+                                 "explain_W0911"] + account))
         self.assertEqual(sorted(set(before) - set(now)), [])
         changed = [k for k in before if now[k] != before[k]]
         self.assertEqual(changed, [])
