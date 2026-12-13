@@ -32,8 +32,8 @@ sys.path.insert(0, os.path.join(ROOT, "python"))
 import weir  # noqa: E402
 from weir import (Bool, Category, Orders, Price, Ratio, Time, WeirError, cs_demean, cs_rank, cs_zscore,  # noqa: E402
                   ema, hour, lag, minutes, panel, rolling_mean, rolling_std, session_open, signal, strategy, units)
-from weir.compiler import (ACCOUNT_IR_VERSION, CS_OPS, OPERATORS_IR_VERSION, PERCENT_COSTS_IR_VERSION,  # noqa: E402
-                           SAVED_IR_VERSION)
+from weir.compiler import (ACCOUNT_IR_VERSION, CS_OPS, MANAGEMENT_IR_VERSION, OPERATORS_IR_VERSION,  # noqa: E402
+                           PERCENT_COSTS_IR_VERSION, SAVED_IR_VERSION)
 from weir.orders import Strategy, delist_flags  # noqa: E402
 
 from test_guarantees import (N_PROGRAMS, TRANSCENDENTAL, gen_num, random_data, random_signal,  # noqa: E402
@@ -431,9 +431,10 @@ class Format(_Saved):
 
     def test_engine_reads_the_saved_version(self):
         out = subprocess.run([weir_run_path(), "--version"], capture_output=True, text=True, check=True).stdout
-        # IR 20 adds design 0040's operators, IR 21 percent costs (0039); 17 and 18 are reserved for designs
-        # this engine doesn't have yet
-        self.assertIn(f"reads IR 1 to {PERCENT_COSTS_IR_VERSION} except 17 and 18", out)
+        # IR 20 adds design 0040's operators, IR 21 percent costs (0039), IR 22 trade management (0036, phase 2);
+        # 17 and 18 are reserved for designs this engine doesn't have yet
+        self.assertIn(f"reads IR 1 to {MANAGEMENT_IR_VERSION} except 17 and 18", out)
+        self.assertEqual(PERCENT_COSTS_IR_VERSION, 21)
         self.assertEqual(OPERATORS_IR_VERSION, 20)
 
     def test_weir_run_reports_errors(self):
