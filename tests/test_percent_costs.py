@@ -1067,7 +1067,7 @@ class CostsValue(unittest.TestCase):
         self.assertEqual(dataclasses.replace(c, slippage=0.02).slippage_pct, 0.1)
         # what asdict sees is today's seven fields (the bull-flag shadow run hashes it, §7)
         self.assertNotIn("slippage_pct", dataclasses.asdict(c))
-        self.assertEqual(set(c._values()) - set(dataclasses.asdict(c)), {"slippage_pct", "half_spread_pct"})
+        self.assertEqual(set(c._values()) - set(dataclasses.asdict(c)), {"slippage_pct", "half_spread_pct", "max_age"})
 
 
 # --- walk-forward (D11) -------------------------------------------------------------------------
