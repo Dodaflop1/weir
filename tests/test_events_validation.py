@@ -339,6 +339,20 @@ class Midnights(unittest.TestCase):
         if pl is None:
             self.skipTest("Polars and pyarrow aren't installed: their cases weren't run")
 
+    def test_the_refusal_does_not_depend_on_the_engine(self):
+        """The check is table validation in Python, before any engine runs: refused on `engine="rust"` too, and
+        the opt-out gives the same values on both engines. (A saved IR 17 file run from Rust or C takes `known_at`
+        as microseconds, which are never checked, as integer microseconds aren't from Python.)"""
+        for engine in ("python", "rust"):
+            with self.subTest(engine=engine):
+                with self.assertRaisesRegex(ValueError, "every one of its 2 times is at midnight"):
+                    self.sig().backtest(self.bars, ev=self.ev, engine=engine)
+        a = self.sig(real_midnights=True).backtest(self.bars, ev=self.ev, engine="python")
+        b = self.sig(real_midnights=True).backtest(self.bars, ev=self.ev, engine="rust")
+        self.assertTrue(np.array_equal(a.to_numpy(), b.to_numpy(), equal_nan=True))
+        self.assertTrue(self.sig(real_midnights=True).saved_ir().startswith("weir-ir 17\n"))
+        self.assertEqual(self.sig(real_midnights=True).saved_ir(), self.sig().saved_ir())  # not in the IR
+
     def test_the_declaration_is_checked(self):
         from weir import WeirError
         for bad in ({"real_midnights": "yes"}, {"real_midnights": True, "dates": "end", "tz": "UTC"}):

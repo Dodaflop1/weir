@@ -15,8 +15,8 @@ themselves, ``funding: Events(rate=Ratio, mark=Price, bar=...)`` and
 ``Orders(funding=fillna(funding.new_sum(funding.rate * funding.mark), 0.0))``,
 which also works live (0023, §8.1). This helper computes the same column in
 pandas, with 0023's rules, so the two give the same bits (tested on one
-instrument and on sleeves): it stays as their check, and as the way to give
-funding to a strategy that runs on the Rust engine until event inputs do:
+instrument and on sleeves, on both engines): it stays as their check, and for
+a strategy whose funding comes as a plain column:
 
 - a settlement at ``known_at`` is visible on the first row whose end reaches it,
   ``t + bar >= known_at`` (a settlement exactly on a bar's end belongs to that
