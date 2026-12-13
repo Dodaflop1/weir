@@ -43,6 +43,22 @@ def _pandas():
     return pd
 
 
+def _check_action(values, known, label) -> None:
+    """A live action (design 0020): its effective time, finite positive values, and W0911 when it was announced
+    after it took effect. Raises before anything changes."""
+    effective, split, cash, roll = values
+    if math.isnan(effective):
+        raise ValueError(f"an action of `{label}` needs `effective`, the time it takes effect")
+    for f, v in (("split", split), ("roll", roll)):
+        if not (math.isfinite(v) and v > 0.0):
+            raise ValueError(f"`{f}` of an action of `{label}` must be finite and positive, not {v!r}")
+    if not (math.isfinite(cash) and cash >= 0.0):
+        raise ValueError(f"`cash` of an action of `{label}` must be finite and at least 0, not {cash!r}")
+    if known > effective:
+        warnings.warn(f"W0911: an action of `{label}` was announced after it took effect: it is applied on the first "
+                      "row at or after its announcement, not at its effective time", _warning(), stacklevel=5)
+
+
 def _us(value, name: str) -> float:
     """A timestamp as float microseconds, converted the way a backtest converts
     the timestamp level of a long frame (so the two agree to the bit)."""
@@ -153,6 +169,8 @@ class LiveEvents:
         k = self.input(name)
         decl = self.decls[k]
         declared = [f for f, _ in decl.fields]
+        if decl.actions:  # design 0020: a split, a dividend or a roll; the other fields keep their defaults
+            fields = {"split": 1.0, "cash": 0.0, "roll": 1.0, **fields}
         unknown = [f for f in fields if f not in declared]
         if unknown:
             raise TypeError(f"event input `{name}` has no field {unknown[0]!r}; its fields: {declared}")
@@ -169,6 +187,8 @@ class LiveEvents:
         if not math.isnan(p) and known < p:
             warnings.warn(f"W0918: an event of `{label}` was known before its period ended (`known_at` < `period`): "
                           "usually a vendor error, or `period` and `known_at` swapped", _warning(), stacklevel=4)
+        if decl.actions:
+            _check_action(values, known, label)
         return k, known, values + [p, rev, known, now]
 
     @staticmethod

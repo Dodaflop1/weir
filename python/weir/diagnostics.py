@@ -306,6 +306,76 @@ rows where a day closes. On such a row the `so_far` value equals the completed
 one, but after a gap (the day's last bar missing) it is already the next day's,
 so the operator would read the wrong bar. Use the completed accessor,
 `day.last(close)`.""",
+    "W0214": """An adjusted quantity meets a fixed level (design 0020).
+
+An adjusted price is not a price that traded. Weir's `adjusted(close)` is
+`close / M(t)`, where `M(t)` is the product of the adjustment factors (splits,
+dividends, rolls) that have taken effect by the row: causal, but its scale
+depends on where the data starts, so the same rule gives different answers on
+a backtest from 2015 and one from 2020. A vendor's adjusted series
+(`close: AdjustedPrice`) is worse: its scale is the product of the splits
+*after* each day, which is lookahead. SXTC traded between $1.87 and $9.59 on 7
+October 2026; after its 1-for-100 reverse split on 26 October a vendor shows
+that day as $187 to $959, so `close <= 20` on adjusted prices skips the stock
+using an event 19 days later.
+
+What an adjusted value may do: anything whose result has the same adjustment
+on both sides, or none (a ratio). `adjusted(close) / lag(adjusted(close), 20)`,
+`adjusted(close) > ema(adjusted(close), 50)`, `ta.atr(...) / adjusted(close)`
+and `ta.macd(adjusted(close), 12, 26, 9).hist > 0` all compile: 0, NaN and
+±inf are scale-free.
+
+This error is when it meets something with another scale:
+
+- a number other than 0, NaN or ±inf (`adjusted(close) > 5`);
+- a raw price or volume (`adjusted(close) - close`), or a division that leaves
+  only the adjustment (`adjusted(close) / close` is `1 / M`, not a price ratio);
+- a different adjustment (`adjusted(close, dividends=True) / adjusted(close)`
+  is the cumulative dividend factor since the data started);
+- a `cs_*` operator across instruments: each instrument has its own `M`.
+
+Fix: compare the price that traded (`close > 5`), turn the adjusted value
+into today's shares first (`as_traded(ema(adjusted(close), 20)) > 5`), or use a
+ratio (`cs_rank(adjusted(close) / lag(adjusted(close), 252))`). For a vendor's
+series, load raw prices and an actions table (`weir.actions.unadjust`).""",
+    "W0215": """An adjusted quantity where a price that traded is needed (design 0020).
+
+The broker trades real prices and real share counts. An adjusted level is in
+no traded shares: `notional(10_000)` at an adjusted $600 buys 16 shares where
+the stock really traded at $6 and the order would have bought 1,666, and a stop
+at an adjusted level fills at a price that never traded. Refused:
+
+- a strategy's `open`, `high`, `low` and `close` inputs (and `volume` with
+  `capacity=`) annotated `AdjustedPrice` / `AdjustedVolume`;
+- `stop=`, `target=`, `breakeven=` and `Breakeven(offset=)` as a price, a
+  `trail()` distance or `activate=` level in price, the levels of `limit()`,
+  `stop()` and `stop_limit()`, `open_volume=` and `Orders(funding=)` (an
+  amount per unit), and any other order field whose unit is a price or a
+  volume;
+- `retick` and a ticked annotation (`AdjustedPrice(tick=0.01)`): an adjusted
+  price is on no grid;
+- a signal's return value: its level depends on where the data starts;
+- `as_traded(x)` of a vendor's series (`AdjustedPrice` as supplied): Weir
+  doesn't know its factors; give raw prices and `actions=` instead.
+
+Allowed: ratios built from adjusted values, which have no scale, anywhere a
+ratio is taken: `from_entry(r)`, `trail(from_entry(r))`, `entry=`.
+
+Fix: `as_traded(x)` is the level in the shares trading now (a 20-day EMA
+across a split, as a chart drawn that day shows it), causal because the factor
+is known at the row; or set the level relative to the fill, `from_entry(-0.02)`.""",
+    "W0216": """`adjusted()`, `as_traded()` or the `actions` input used in a way design 0020 doesn't define.
+
+- `adjusted(x)` takes a raw `Price` (ticked or not) or a `Volume`: not a
+  ratio, a value already adjusted, or a vendor's `AdjustedPrice`.
+- `dividends=` is `True` or `False`, and only for prices (a dividend doesn't
+  change the share count). `adjusted(x, dividends=True)` needs the signal's
+  raw `close: Price` input: a dividend's factor is `1 - D / previous close`.
+- `as_traded(x)` needs a value derived with `adjusted()`.
+- A signal that adjusts needs exactly one `Time` input (an action is applied on
+  the first row at or after its effective time), and none of its inputs may be
+  named `actions`: Weir adds the `actions` event input itself, fed by
+  `backtest(..., actions=table)` and `live.event("actions", ...)`.""",
     "W0220": """Lookahead along the revision axis: a `Restated` value in an output or `Orders`.
 
 An event table declared `vintage="restated"` (design 0023, D6) holds a
@@ -685,6 +755,18 @@ position's funding for the rest of its bar. `deficit="forgive"` floors the
 equity at zero at the liquidation. Size entries from equity,
 add a stop, or add `margin=`, if the account should not be able to go below
 zero."""
+
+
+EXPLANATIONS["W0911"] = """Runtime warning: a corporate action announced after it took effect.
+
+An action (design 0020: a split, dividend or roll) whose `announced` time is
+after its `effective` time. Weir applies it on the first row at or after both
+(the known-at rule of design 0023), so a backtest sees it when live trading
+could have, late: rows between the effective time and the announcement keep the
+old factor. That is what live trading would also have computed. The warning
+counts such actions: on a vendor's table they often mean a correction or a
+wrongly entered date. A live push after its row was processed is design
+0023's W0917, not this warning."""
 
 
 EXPLANATIONS["W0940"] = """Runtime warning: the benchmark doesn't cover the whole strategy.

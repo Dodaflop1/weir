@@ -22,8 +22,8 @@ import numpy as np
 
 from .diagnostics import Diagnostic, Loc, WeirError, caller_loc
 from .ticks import MAX_TICKS, NEAREST_TIES_UP, ticks_to_price
-from .units import (ERROR, MAX_TICK_PART, Bool, Category, Duration, Price, Ratio, Time, Type, decimal_fraction,
-                    tick_fits, tick_text)
+from .units import (CASH_ADJ, ERROR, MAX_TICK_PART, SPLIT_ADJ, Bool, Category, Duration, Price, Ratio, Time, Type,
+                    Volume, decimal_fraction, tick_fits, tick_text)
 
 # ---------------------------------------------------------------------------
 # Trace context: collects diagnostics while a signal is being compiled.
@@ -742,28 +742,38 @@ def _const(value, ty: Type, loc) -> Expr | None:
     return None
 
 
-def _lift_pair(a, b, loc, literal_adopts_unit: bool):
+def _lift_pair(a, b, loc, literal_adopts_unit: bool, op=None):
     """Turn Python numbers into constants. In + - compare min/max a bare number
     takes the unit of the other side (``close - 1`` is a price); in * and / it
-    is a dimensionless ratio."""
+    is a dimensionless ratio. ``op`` names the operation for W0214's message."""
     if isinstance(a, Expr) and isinstance(b, Expr):
         return a, b
     if isinstance(a, Expr):
         if a.ty.is_error:
             return a, None
-        return a, _const(b, _literal_type(a.ty, b, literal_adopts_unit, loc), loc)
+        ty = _literal_type(a.ty, b, literal_adopts_unit, loc, op)
+        return a, (_poison(loc) if ty.is_error else _const(b, ty, loc))
     if isinstance(b, Expr):
         if b.ty.is_error:
             return None, b
-        return _const(a, _literal_type(b.ty, a, literal_adopts_unit, loc), loc), b
+        ty = _literal_type(b.ty, a, literal_adopts_unit, loc, op)
+        return (_poison(loc) if ty.is_error else _const(a, ty, loc)), b
     # two bare numbers, e.g. where(cond, 1.0, -1.0): dimensionless constants
     return _const(a, Ratio, loc), _const(b, Ratio, loc)
 
 
-def _literal_type(other: Type, value, adopts: bool, loc) -> Type:
+def _scale_free(value) -> bool:
+    """0, NaN and ±inf: the numbers that mean the same at every scale (design 0020, D2)."""
+    return value == 0 or math.isnan(value) or math.isinf(value)
+
+
+def _literal_type(other: Type, value, adopts: bool, loc, op=None) -> Type:
     """The unit a bare number takes next to a series of unit ``other``."""
     if not adopts or not _is_number(value):
         return Ratio
+    if other.adjusted and not _scale_free(value):  # design 0020, D3
+        _report_once(_adj_level(other, value, op, loc))  # one call (`ta.stdev`) may compare twice
+        return ERROR
     if other.is_time:  # only a NaN may stand for a timestamp (e.g. the default branch of `where`)
         return Time if math.isnan(value) else Ratio
     if other.has_time and not math.isnan(value):
@@ -771,6 +781,62 @@ def _literal_type(other: Type, value, adopts: bool, loc) -> Type:
                           f"{value!r} of what?", ["write the unit: `minutes(5)`, `seconds(30)`, `hours(1)`, `days(1)`"]))
         return ERROR
     return other if other.is_num else Ratio
+
+
+_ADJ_VERB = {"gt": "compared with", "ge": "compared with", "lt": "compared with", "le": "compared with",
+             "eq": "compared with", "ne": "compared with", "add": "added to", "sub": "combined with",
+             "min2": "combined with", "max2": "combined with", "mod": "combined with", "where": "chosen against"}
+
+
+def _adj_level(ty: Type, value, op, loc) -> Diagnostic:
+    """W0214: an adjusted quantity next to a fixed number (design 0020, D3, §5)."""
+    verb = _ADJ_VERB.get(op, "combined with")
+    lit = repr(value) if not isinstance(value, float) or not value.is_integer() or ty.vendor else str(int(value))
+    if ty.vendor:
+        return Diagnostic("W0214", f"lookahead bias: `{ty.name}` {verb} the fixed level `{lit}`: its scale depends on "
+                          "later splits", loc, "on that day the stock never traded at this adjusted price",
+                          ["load raw prices and an actions table (`weir.actions.unadjust`), then compare the raw "
+                           "`close`", "or compare two adjusted values, or a ratio of them, which have no scale"])
+    return Diagnostic("W0214", f"`{ty.name}` {verb} the fixed level `{lit}`: an adjusted level is not a price that "
+                      "traded", loc, "its scale depends on where the data starts",
+                      [f"compare the price that traded: `close {_SYMBOL.get(op, '>')} {lit}`",
+                       "or turn the adjusted value into today's shares first: `as_traded(x)`, which needs no "
+                       "fixed scale", "0, NaN and ±inf are allowed: they mean the same at every scale"])
+
+
+def _adj_clash(a: Type, b: Type, op, loc) -> bool:
+    """W0214 when two sides that must share a unit differ in their adjustment (design 0020, D3): a raw price
+    against an adjusted one, two different adjustments. Reported ahead of W0201 / W0202; True if reported."""
+    if a == b or not (a.adjusted or b.adjusted) or a.unadjusted() != b.unadjusted():
+        return False
+    sym = _SYMBOL.get(op, op)
+    if a.adjusted and b.adjusted:
+        why, hint = "they carry different adjustments", "use one adjustment on both sides"
+    else:
+        raw = b if a.adjusted else a
+        why = f"the `{raw.name}` traded, the other side is adjusted"
+        hint = ("compare like with like: both raw (`close`), both adjusted (`adjusted(close)`), or the adjusted side "
+                "in today's shares (`as_traded(x)`)")
+    vendor = a.vendor or b.vendor
+    head = "lookahead bias: " if vendor else ""
+    what = "compare" if op in _COMPARE else "choose between" if op == "where" else f"use `{sym}` on"
+    report(Diagnostic("W0214", f"{head}cannot {what} `{a.name}` and `{b.name}`: {why}", loc,
+                      f"left is {a.name}, right is {b.name}", [hint]))
+    return True
+
+
+def _adj_factor(ty: Type, op, a: Type, b: Type, loc) -> bool:
+    """W0214 when a product or quotient leaves only an adjustment: `adjusted(close) / close` is `1 / M`, and
+    `adjusted(close, dividends=True) / adjusted(close)` the cumulative dividend factor (design 0020, D3)."""
+    if not ty.adjusted or ty.unadjusted() != Ratio:
+        return False
+    sym = _SYMBOL.get(op, op)
+    report(Diagnostic("W0214", f"cannot use `{sym}` on `{a.name}` and `{b.name}`: the result is an adjustment "
+                      "factor, not a ratio of prices", loc, f"this is {ty.name}",
+                      ["use one adjustment on both sides: `adjusted(close) / lag(adjusted(close), 1)` is a return",
+                       "the factor itself depends on where the data starts (or, on a vendor's series, on later "
+                       "events)"]))
+    return True
 
 
 def _time_binary(op: str, a: Expr, b: Expr, loc) -> Expr:
@@ -849,6 +915,9 @@ def retick(x, tick, rounding=None) -> Expr:
     x = _need_series(x, "retick", loc)
     if x is None:
         return _poison(loc)
+    if x.ty.adjusted:
+        report(_adj_broker("`retick`", x.ty, loc, "an adjusted price is on no grid"))
+        return _poison(loc)
     if x.ty != Price and x.ty.tick is None:
         report(Diagnostic("W0208", "`retick` needs a price series", loc, f"this is {x.ty.name}",
                           ["pass a `Price` or a `Price(tick=...)` series"]))
@@ -919,7 +988,7 @@ def _binary(op: str, a, b, loc) -> Expr:
         literal = b if isinstance(a, Expr) else a
         if isinstance(literal, numbers.Integral) and not isinstance(literal, bool):
             multiplier = int(literal)
-    a, b = _lift_pair(a, b, loc, literal_adopts_unit=op in _ADDITIVE or is_cmp or op in _SAME_UNIT)
+    a, b = _lift_pair(a, b, loc, literal_adopts_unit=op in _ADDITIVE or is_cmp or op in _SAME_UNIT, op=op)
     if a is None or b is None or a.ty.is_error or b.ty.is_error:
         return _poison(loc)
     sym = _SYMBOL.get(op, op)
@@ -935,6 +1004,8 @@ def _binary(op: str, a, b, loc) -> Expr:
         a, b, tick_op = _tick_operands(op, a, b, multiplier, loc)
         if tick_op is not None:
             return tick_op
+    if (op in _ADDITIVE or op in _SAME_UNIT or is_cmp) and _adj_clash(a.ty, b.ty, op, loc):
+        return _poison(loc)
     if op in _ADDITIVE or op in _SAME_UNIT:
         if a.ty != b.ty:
             verb = {"add": "add", "sub": "subtract", "min2": "take the minimum of", "max2": "take the maximum of",
@@ -950,6 +1021,8 @@ def _binary(op: str, a, b, loc) -> Expr:
             return _poison(loc)
         return Expr(op, (a, b), (), Bool, loc)
     ty = a.ty * b.ty if op == "mul" else a.ty / b.ty
+    if _adj_factor(ty, op, a.ty, b.ty, loc):
+        return _poison(loc)
     return Expr(op, (a, b), (), ty, loc)
 
 
@@ -1285,7 +1358,7 @@ def _where(cond, a, b, loc) -> Expr:
     if any(isinstance(v, Expr) and v.ty.is_category for v in (a, b)):
         report(_category_misuse(loc, "as a branch of `where`"))
         return _poison(loc)
-    a, b = _lift_pair(a, b, loc, literal_adopts_unit=True)
+    a, b = _lift_pair(a, b, loc, literal_adopts_unit=True, op="where")
     if a is None or b is None or a.ty.is_error or b.ty.is_error:
         return _poison(loc)
     if a.ty.tick is not None and b.ty.tick is not None and a.ty != b.ty:
@@ -1293,6 +1366,10 @@ def _where(cond, a, b, loc) -> Expr:
         return _poison(loc)
     if a.ty != b.ty and (a.ty == Price or b.ty == Price):
         a, b = _as_float(a), _as_float(b)
+    if a.ty != b.ty and (a.ty.tick is not None or b.ty.tick is not None) and (a.ty.adjusted or b.ty.adjusted):
+        a, b = _as_float(a), _as_float(b)
+    if _adj_clash(a.ty, b.ty, "where", loc):
+        return _poison(loc)
     if a.ty != b.ty:
         report(Diagnostic("W0201", f"`where` branches have different units: `{a.ty.name}` and `{b.ty.name}`", loc,
                           f"then-branch is {a.ty.name}, else-branch is {b.ty.name}", _unit_hint(a.ty, b.ty)))
@@ -2498,6 +2575,9 @@ def scan(init, step, *, unit=None, on=None):
                                ["one of Price, Volume, Notional, Ratio, Bool"]))
             return poison()
         ty = u if u is not None else (Bool if isinstance(v, bool) else Ratio)
+        if ty.adjusted and _is_number(v) and not _scale_free(v):  # design 0020: a fixed start for a scaled state
+            report(_adj_level(ty, v, "where", loc))
+            return poison()
         if ty.is_category or ty.is_time:
             report(_scan_error(loc, f"a `scan` state cannot be a `{ty.name}`", "unit=",
                                ["one of Price, Volume, Notional, Ratio, Bool"]))
@@ -2658,6 +2738,13 @@ def _cs(op: str, x, by, among, params: tuple, loc) -> Expr:
                 among = None
             else:
                 nan = True
+    if ok and x.ty.adjusted:  # design 0020, D3: each instrument has its own adjustment
+        report(Diagnostic("W0214", f"`{fname}` of `{x.ty.name}` compares instruments with different adjustments",
+                          loc, f"input is {x.ty.name}",
+                          [f"{fname} a ratio, e.g. `{fname}(adjusted(close) / lag(adjusted(close), 252))`",
+                           "each instrument's adjusted level has its own scale, set by its own splits and "
+                           "dividends"]))
+        ok = False
     if not ok:
         return _poison(loc)
     if op in _CS_ORDER_ONLY:
@@ -2766,3 +2853,149 @@ def is_last_bar(x=None) -> Expr:
 def will_delist(x=None) -> Expr:
     """Always an error (W0107): selecting instruments by their delisting is survivorship bias."""
     return _survivorship("will_delist")
+
+
+# ---------------------------------------------------------------------------
+# Adjusted prices (design 0020)
+# ---------------------------------------------------------------------------
+# The compiler pushes one context per trace: ``{"k": the index the `actions` event input will take, "close": the
+# raw close input or None, "uses": [locs of `adjusted()` / `as_traded()` calls], "cache": {}}``. The adjustment
+# factors are `ev` reads of that input (kind ``ADJUST``, events.py); the compiler adds the input only if a call
+# used them, so a program without `adjusted()` compiles exactly as before (D10).
+_ADJUST: list[dict] = []
+ADJUST_KIND = 6          # the `ev` read kind of the adjust kernel (design 0020, §6.1)
+SPLIT, ROLL, CASH = 0, 1, 2  # its channels: prod q (shares per old share), prod roll, the cash due on the row
+
+
+def _adj_broker(what: str, ty: Type, loc, why: str | None = None) -> Diagnostic:
+    """W0215: an adjusted quantity where a price that traded is needed (design 0020, D3, §5)."""
+    return Diagnostic("W0215", f"{what} is an `{ty.name}`, but it needs a price that traded", loc,
+                      why or "adjusted", ["`as_traded(x)` is that level in the shares trading now",
+                                          "or use a ratio, which has no scale, e.g. `from_entry(-0.02)`"])
+
+
+def _adj_misuse(message, loc, label, hints) -> Expr:
+    report(Diagnostic("W0216", message, loc, label, hints))
+    return _poison(loc)
+
+
+def _adjust_read(ctx, channel, ty, loc) -> Expr:
+    key = ("read", channel)
+    if key not in ctx["cache"]:
+        ctx["cache"][key] = Expr("ev", (), (float(ctx["k"]), float(ADJUST_KIND), -1.0, float(channel), 0.0), ty, loc)
+    return ctx["cache"][key]
+
+
+def _m_cash(ctx, loc) -> Expr:
+    """``M_cash(t)``: the product of ``1 - D / previous close`` over the rows since the lane's first (§4.3), with
+    ``D`` the cash per share due on the row; 1 on a row with none."""
+    if "m_cash" not in ctx["cache"]:
+        close = _as_float(ctx["close"], loc)
+        d = _adjust_read(ctx, CASH, Price, loc)
+        prev = Expr("lag", (Expr("ffill", (close,), (), Price, loc),), (1.0,), Price, loc)
+        none = Expr("eq", (d, Expr("const", (), (0.0,), Price, loc)), (), Bool, loc)
+        one = Expr("const", (), (1.0,), Ratio, loc)
+        step = Expr("sub", (one, Expr("div", (d, prev), (), Ratio, loc)), (), Ratio, loc)
+        ctx["cache"]["m_cash"] = Expr("cumprod", (Expr("where", (none, one, step), (), Ratio, loc),), (), Ratio, loc)
+    return ctx["cache"]["m_cash"]
+
+
+def _adjust_ctx(fname, loc):
+    if not _ADJUST:
+        report(Diagnostic("W0216", f"`{fname}` is only available inside a signal or strategy", loc, fname, []))
+        return None
+    ctx = _ADJUST[-1]
+    ctx["uses"].append(loc)
+    return ctx
+
+
+def adjusted(x, dividends: bool = False) -> Expr:
+    """The adjusted value of a raw price or volume (design 0020): ``x / M(t)`` for a price, ``x · M_split(t)``
+    for a volume, where ``M(t)`` is the product of the adjustment factors that have taken effect by the row
+    (``1 / q`` for a split of ``q`` new shares per old, ``new / old`` for a roll, and with ``dividends=True``
+    ``1 - D / previous close`` for a cash dividend ``D``), starting at 1 at each instrument's first row.
+
+    Causal: a factor applies from the first row at or after its effective time on which it is known (design
+    0023's rule). Its type is ``adjusted price`` (or ``adjusted volume``): ratios and returns of it are ordinary
+    ratios, the same whatever date the data was adjusted to, and anything that would read its level as a price
+    is refused (W0214, W0215). ``as_traded(x)`` turns it back into a level in the shares trading now.
+
+    The program gains an event input, ``actions``: ``backtest(..., actions=table)`` (``weir.actions``) and
+    ``live.event("actions", instrument, known_at=..., effective=..., split=...)`` feed it."""
+    loc = caller_loc()
+    ctx = _adjust_ctx("adjusted", loc)
+    x = _need_series(x, "adjusted", loc)
+    if ctx is None or x is None:
+        return _poison(loc)
+    if not isinstance(dividends, (bool, np.bool_)):
+        return _adj_misuse(f"`dividends=` of `adjusted` must be True or False, found {dividends!r}", loc,
+                           "dividends=", ["`adjusted(close, dividends=True)` adjusts for cash dividends too"])
+    base = x.ty if x.ty.tick is None else Price
+    if x.ty.adjusted:
+        return _adj_misuse(f"`adjusted` of `{x.ty.name}`: the value is already adjusted", loc, "already adjusted",
+                           ["`adjusted()` takes a raw `Price` or `Volume`; a vendor's adjusted series is turned "
+                            "back into raw prices with `weir.actions.unadjust` before the signal"])
+    if base not in (Price, Volume):
+        return _adj_misuse(f"`adjusted` takes a raw price or volume, found `{x.ty.name}`", loc,
+                           f"this is {x.ty.name}", ["a ratio has no scale to adjust: use it as it is"])
+    if base == Volume and dividends:
+        return _adj_misuse("`adjusted(volume, dividends=True)`: a dividend doesn't change the share count", loc,
+                           "dividends=True", ["adjust the volume for splits only: `adjusted(volume)`"])
+    if dividends and ctx["close"] is None:
+        return _adj_misuse("`adjusted(..., dividends=True)` needs the signal's raw `close: Price` input", loc,
+                           "no close", ["a dividend's factor is `1 - D / previous close`, from the instrument's "
+                                        "own raw close: add an input `close: Price`"])
+    x = _as_float(x, loc)
+    q = _adjust_read(ctx, SPLIT, Ratio, loc)
+    if base == Volume:  # volume / prod q: `adjusted volume`, volume / adj_split
+        return Expr("div", (x, q), (), Volume / Type.unit(adj_split=1), loc)
+    r = _adjust_read(ctx, ROLL, Ratio, loc)
+    scaled = Expr("mul", (x, q), (), Price, loc)
+    if not dividends:
+        return Expr("div", (scaled, r), (), Price * SPLIT_ADJ, loc)
+    rolled = Expr("div", (scaled, r), (), Price, loc)
+    return Expr("div", (rolled, _m_cash(ctx, loc)), (), Price * CASH_ADJ, loc)
+
+
+def as_traded(x) -> Expr:
+    """An adjusted value as a level in the shares trading now (design 0020): ``x`` multiplied by ``M(t)`` raised
+    to the exponents it carries, so ``as_traded(ema(adjusted(close), 20))`` is the 20-row EMA across splits as a
+    chart drawn on that row shows it. Causal, since ``M(t)`` is known at the row, and accepted wherever a price
+    that traded is (a stop, a fixed level). ``as_traded(adjusted(close))`` is ``close`` up to one rounding: use
+    ``close`` itself where the raw value is meant."""
+    loc = caller_loc()
+    ctx = _adjust_ctx("as_traded", loc)
+    x = _need_series(x, "as_traded", loc)
+    if ctx is None or x is None:
+        return _poison(loc)
+    if x.ty.vendor:
+        report(Diagnostic("W0215", f"`as_traded` of `{x.ty.name}`: Weir doesn't know the factors a vendor applied",
+                          loc, "adjusted by the vendor",
+                          ["give raw prices and `actions=` so Weir can derive the adjustment: "
+                           "`weir.actions.unadjust(bars, actions, as_of=...)` turns the vendor's bars back"]))
+        return _poison(loc)
+    if not x.ty.adjusted:
+        return _adj_misuse(f"`as_traded` of `{x.ty.name}`: nothing to convert", loc, "not adjusted",
+                           ["`as_traded(x)` takes a value derived with `adjusted()`; a raw price already is in the "
+                            "shares that trade"])
+    exps = x.ty.adj()
+    out = x
+    factors = ((exps.get("adj_split", 0), lambda: _adjust_read(ctx, SPLIT, Ratio, loc), True),
+               (exps.get("adj_roll", 0), lambda: _adjust_read(ctx, ROLL, Ratio, loc), False),
+               (exps.get("adj_cash", 0), lambda: _m_cash(ctx, loc), False))
+    for k, factor, inverse in factors:
+        if k != 0:
+            # M_split = 1 / prod q, M_roll = prod roll, M_cash: multiply by M^k
+            out = _times_power(out, factor(), -k if inverse else k, loc)
+    out.ty = x.ty.unadjusted()
+    return out
+
+
+def _times_power(x: Expr, f: Expr, k, loc) -> Expr:
+    """``x · f^k``: whole exponents by repeated ``*`` or ``/`` (exact, the same bits in every engine), others by
+    ``pow``."""
+    if k.denominator != 1:
+        return Expr("mul", (x, Expr("pow", (f,), (float(k),), Ratio, loc)), (), Ratio, loc)
+    for _ in range(abs(k.numerator)):
+        x = Expr("mul" if k > 0 else "div", (x, f), (), Ratio, loc)
+    return x

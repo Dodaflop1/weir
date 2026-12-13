@@ -610,6 +610,17 @@ def _diag(msg, loc, label, hints):
     return Diagnostic("W0405", msg, loc, label, hints)
 
 
+def _adjusted_arg(what, ty, loc, why=None) -> Diagnostic:
+    """W0215: an adjusted quantity where the broker needs a price or volume that traded (design 0020, §5)."""
+    hints = ["`as_traded(x)` is that level in the shares trading now",
+             "or set the level relative to the fill: `from_entry(-0.02)`"]
+    if ty.vendor:
+        hints = ["load raw prices and an actions table (`weir.actions.unadjust`): the broker trades what traded",
+                 "adjust inside the strategy where a ratio is wanted: `adjusted(close)`"]
+    return Diagnostic("W0215", f"{what} is an `{ty.name}`, but the broker needs a price that traded", loc,
+                      why or "adjusted", hints)
+
+
 def _adverse_cost(costs, tick, loc, off_grid=False):
     """``(adv, A_s, A_h)``: param 5's constant adverse move (``slippage + half_spread``, whole ticks on a grid),
     and the off-grid slippage and half spread a tick grid rounds with the percent costs (design 0039, D9; 0
@@ -842,12 +853,20 @@ class Strategy(Signal):
                               "`quote_volume / close`"]))
                 return None
             volume = args[names.index("volume")]
+            if volume.ty.adjusted:
+                report(_adjusted_arg("input `volume`", volume.ty, self._input_loc("volume"),
+                                     "capacity caps fills by the shares that traded (design 0021)"))
+                return None
             if volume.ty != Volume:
                 report(_diag(f"input `volume` must be a `Volume`, not `{volume.ty.name}`", self._input_loc("volume"),
                              "wrong unit", ["annotate it `volume: Volume`, in the instrument's units"]))
                 return None
         price = ohlc[0].ty
         for n, a in zip(OHLC, ohlc):
+            if a.ty.adjusted:
+                report(_adjusted_arg(f"input `{n}`", a.ty, self._input_loc(n),
+                                     "the broker fills at the prices that traded"))
+                return None
             if a.ty != Price and a.ty.tick is None:
                 report(_diag(f"input `{n}` must be a `Price`, not `{a.ty.name}`", self._input_loc(n),
                              "wrong unit", []))
@@ -885,6 +904,9 @@ class Strategy(Signal):
             report(_diag(f"`{what}` must be a series or a number, not `{type(v).__name__}`", None, what, []))
             return None
         if v.ty.is_error:
+            return None
+        if v.ty.adjusted and v.ty.unadjusted() == ty:  # design 0020, D3: the broker trades what traded
+            report(_adjusted_arg(f"`{what}`", v.ty, v.loc or self._input_loc(self._arg_names.get(id(v)))))
             return None
         ok = v.ty == ty or (ty == Ratio and v.ty == Bool and what == "entry")
         if not ok:

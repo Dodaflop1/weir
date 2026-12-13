@@ -17,6 +17,14 @@ ordinary unit, so ``price / duration`` is a speed.
 Group keys for cross-sectional operators (design 0004), such as a sector, are
 the ``category`` kind: integer codes that can only be compared for equality and
 passed as ``by=``. Arithmetic on them is a compile-time error (W0209).
+
+Adjusted prices (design 0020) carry four more base dimensions that users never
+write: ``adj_split``, ``adj_cash``, ``adj_roll`` and ``adj_vendor``. Each
+exponent is the power of a scale factor the value carries (the product of the
+adjustment factors since the data started, or on a vendor's series those of
+later events). A value with a non-zero adjustment exponent is not a price that
+traded: it may meet only values of the same type (W0214), never the broker
+(W0215).
 """
 
 from __future__ import annotations
@@ -24,6 +32,8 @@ from __future__ import annotations
 from fractions import Fraction
 
 _BASE = ("price", "volume", "time")
+# design 0020: the adjustment dimensions (splits, cash dividends, futures rolls, a vendor's own adjustment)
+ADJ_BASE = ("adj_split", "adj_cash", "adj_roll", "adj_vendor")
 
 # A tick size p/q must have p and q at most 2^53 (W0210): both engines then
 # convert between prices and ticks in fixed-size integers.
@@ -63,6 +73,12 @@ class Type:
         self.tick = tick
 
     def __call__(self, *, tick) -> "Type":
+        if self.adjusted:  # design 0020, W0215: an adjusted price is on no grid
+            from .diagnostics import Diagnostic, WeirError, caller_loc
+            raise WeirError([Diagnostic(
+                "W0215", f"`{self.name}` can't have a tick: an adjusted price is not a price that traded", caller_loc(),
+                "tick=", ["adjusted prices are on no grid (design 0002, D8): annotate the raw prices "
+                          "`Price(tick=...)` and adjust them in the signal with `adjusted(close)`"])])
         if self != Price:
             raise TypeError("tick= is only supported by Price")
         try:
@@ -76,7 +92,7 @@ class Type:
     def unit(**exps) -> "Type":
         dims = tuple(sorted((k, Fraction(v)) for k, v in exps.items() if Fraction(v) != 0))
         for k, _ in dims:
-            if k not in _BASE:
+            if k not in _BASE and k not in ADJ_BASE:
                 raise ValueError(f"unknown base dimension {k!r}")
         return Type("num", dims)
 
@@ -109,6 +125,24 @@ class Type:
     @property
     def is_ratio(self) -> bool:
         return self.kind == "num" and not self.dims
+
+    @property
+    def adjusted(self) -> bool:
+        """Whether the value carries an adjustment exponent (design 0020): it is not a price that traded."""
+        return any(b in ADJ_BASE for b, _ in self.dims)
+
+    @property
+    def vendor(self) -> bool:
+        """Whether the value carries a vendor's adjustment (``AdjustedPrice`` as supplied, design 0020)."""
+        return any(b == "adj_vendor" for b, _ in self.dims)
+
+    def adj(self) -> dict:
+        """The adjustment exponents, ``{base: exponent}``."""
+        return {b: v for b, v in self.dims if b in ADJ_BASE}
+
+    def unadjusted(self) -> "Type":
+        """The same unit without its adjustment exponents."""
+        return Type.unit(**{b: v for b, v in self.dims if b not in ADJ_BASE}) if self.kind == "num" else self
 
     # --- algebra ----------------------------------------------------------
     def _exp(self) -> dict:
@@ -150,6 +184,8 @@ class Type:
         named = _NAMES.get(self.dims)
         if named:
             return named
+        if self.adjusted:
+            return _adjusted_name(self)
         num = [_fmt(b, v) for b, v in self.dims if v > 0]
         den = [_fmt(b, -v) for b, v in self.dims if v < 0]
         if not num:
@@ -164,6 +200,35 @@ def _fmt(base: str, e: Fraction) -> str:
     return f"{base}^{sup}"
 
 
+def _adjusted_name(ty: Type) -> str:
+    """Design 0020, §4.1: ``adjusted price``, ``adjusted price (with dividends)``, ``adjusted volume``, ``adjusted
+    price (as supplied)``; otherwise the unit without its adjustment and the exponents, ``price^2[adjusted^2]``."""
+    adj, base = ty.adj(), ty.unadjusted()
+    if set(adj) == {"adj_vendor"}:
+        k = adj["adj_vendor"]
+        if (base, k) in ((Price, 1), (Volume, -1)):
+            return f"adjusted {base.name} (as supplied)"
+        return f"{base.name}[adjusted^{_exp_text(k)} as supplied]"
+    if "adj_vendor" not in adj and len(set(adj.values())) == 1 and set(adj) - {"adj_cash"} == {"adj_split", "adj_roll"}:
+        k = adj["adj_split"]
+        cash = " (with dividends)" if "adj_cash" in adj else ""
+        if base == Price and k == 1:
+            return f"adjusted price{cash}"
+        return f"{base.name}[adjusted^{_exp_text(k)}{cash}]"
+    if base == Volume and adj == {"adj_split": -1}:
+        return "adjusted volume"
+    if base == Notional and adj == {"adj_roll": 1}:
+        return "adjusted notional"
+    parts = [(b, v) for b, v in ty.dims if b not in ADJ_BASE]
+    extra = "·".join(_fmt(b, v) for b, v in sorted(adj.items()))
+    plain = Type("num", tuple(parts)).name if parts else "ratio"
+    return f"{plain}[{extra}]"
+
+
+def _exp_text(k) -> str:
+    return str(k.numerator) if k.denominator == 1 else str(k)
+
+
 Price = Type.unit(price=1)
 Volume = Type.unit(volume=1)
 Notional = Type.unit(price=1, volume=1)
@@ -173,6 +238,12 @@ Time = Type("time")
 Duration = Type.unit(time=1)
 Category = Type("category")
 ERROR = Type("error")
+# design 0020: data adjusted by the vendor, annotated as supplied (``close: AdjustedPrice``); the types that
+# `adjusted()` derives are shown by their dimensions (``adjusted price``, ``adjusted volume``)
+AdjustedPrice = Type.unit(price=1, adj_vendor=1)
+AdjustedVolume = Type.unit(volume=1, adj_vendor=-1)
+SPLIT_ADJ = Type.unit(adj_split=1, adj_roll=1)          # what `adjusted(close)` multiplies `price` by
+CASH_ADJ = Type.unit(adj_split=1, adj_roll=1, adj_cash=1)
 
 _NAMES = {
     Price.dims: "price",
@@ -183,4 +254,5 @@ _NAMES = {
 }
 
 ANNOTATION_TYPES = {"Price": Price, "Volume": Volume, "Notional": Notional, "Ratio": Ratio, "Bool": Bool,
-                    "Time": Time, "Duration": Duration, "Category": Category}
+                    "Time": Time, "Duration": Duration, "Category": Category,
+                    "AdjustedPrice": AdjustedPrice, "AdjustedVolume": AdjustedVolume}

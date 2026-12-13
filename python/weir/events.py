@@ -32,7 +32,8 @@ from .units import ANNOTATION_TYPES, Bool, Duration, Ratio, Time, Type
 
 # The kinds of an `ev` read node (§5.2): its params are (input, kind, event-program node, n, mode).
 HELD, AGE, COUNT, ARRIVED, NEWCOUNT, NEWSUM = 0, 1, 2, 3, 4, 5
-KIND_NAMES = ("held", "age", "count", "arrived", "new_count", "new_sum")
+ADJUST = 6  # design 0020: the adjust kernel; `n` is its channel (0 prod q, 1 prod roll, 2 the cash due on the row)
+KIND_NAMES = ("held", "age", "count", "arrived", "new_count", "new_sum", "adjust")
 PLAIN, AT_OPEN = 0, 1  # visibility: `end(t) >= e`, or `t >= e` (`at_open`)
 SESSION = "session"
 SCOPES = ("instrument", "global")
@@ -93,11 +94,12 @@ class EventDecl:
     """A validated declaration, as the IR and the engine read it."""
 
     __slots__ = ("name", "fields", "bar", "table", "calendar", "delay", "scope", "period", "revision", "vintage",
-                 "dates", "tz", "t_input", "loc", "real_midnights")
+                 "dates", "tz", "t_input", "loc", "real_midnights", "actions")
 
     def __init__(self, name, fields, bar, table, calendar, delay, scope, period, revision, vintage, dates, tz,
-                 t_input, loc, real_midnights=False):
+                 t_input, loc, real_midnights=False, actions=False):
         self.real_midnights = real_midnights
+        self.actions = actions  # design 0020: the `actions` input the compiler adds for `adjusted()`
         self.name, self.fields, self.bar, self.table, self.calendar = name, fields, bar, table, calendar
         self.delay, self.scope, self.period, self.revision, self.vintage = delay, scope, period, revision, vintage
         self.dates, self.tz, self.t_input, self.loc = dates, tz, t_input, loc
@@ -111,6 +113,8 @@ class EventDecl:
         return self.table is not None
 
     def bar_label(self) -> str:
+        if self.actions:
+            return "0: visible from the first row starting at or after known_at"
         if self.session:
             return f"session {self.table.calendar.name}"
         from .timeframes import period_label
