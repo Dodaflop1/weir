@@ -635,6 +635,7 @@ impl Timetable {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod timetable_tests {
     use super::Timetable;
 
