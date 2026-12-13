@@ -48,7 +48,7 @@ from weir import (Bool, Category, Orders, Price, Ratio, Time, Weights, WeirWarni
 from weir import events as wev  # noqa: E402
 from weir.events import Events  # noqa: E402
 from weir.snapshot import WrongProgramError  # noqa: E402
-from test_events import (D, H, MIN, T0, panel_program, program_bar, random_events, random_panel,  # noqa: E402
+from test_events import (D, H, MIN, T0, panel_program, python_engine, program_bar, random_events, random_panel,  # noqa: E402
                          random_program, random_rows, same)
 
 N_RANDOM = int(os.environ.get("WEIR_EVENTS_LIVE_N", "60"))
@@ -438,13 +438,13 @@ class HandCases(unittest.TestCase):
         def s(t: Time, x: Ratio, ev: Events(v=Ratio, bar="1h")) -> Ratio:
             return lag(ev.v, 1)
         with mock.patch.object(engine_py.EventSource, "advance", push_order), quiet():
-            live = s.live(clock=lambda: LATER)
+            live = s.live(clock=lambda: LATER, engine="python")
             live.update(t=T0 + 7 * H, x=0.0)
             live.event("ev", known_at=int(T0 + 7.5 * H), v=1.0)
             live.event("ev", known_at=int(T0 + 8.5 * H), v=2.0)
             got = live.update(t=T0 + 8 * H, x=0.0)
             el = live.event_log["ev"]
-        want = s.backtest(live.log, ev=el).to_numpy()
+        want = s.backtest(live.log, ev=el, engine="python").to_numpy()
         self.assertNotEqual(got, want[-1])
 
     def test_rejected_pushes_change_nothing(self):
@@ -588,12 +588,23 @@ class HandCases(unittest.TestCase):
             live.event("ev", known_at=0, v=1.0)
         self.assertFalse(hasattr(live, "_log"))
 
-    def test_python_only_until_phase_3(self):
-        if weir.engine() == "rust":
-            with self.assertRaisesRegex(RuntimeError, "design 0023"):
-                reviewer.live(engine="rust")
+    def test_snapshots_restore_in_both_engines(self):
+        """Phase 3: a snapshot taken by either engine restores in both, and the restored objects continue alike."""
+        engines = ["python", "rust"] if weir.engine() == "rust" else ["python"]
+        for a in engines:
+            live = reviewer.live(engine=a, clock=lambda: LATER)
+            live.update(t=T0 + 7 * H, x=0.0)
+            live.event("ev", known_at=int(T0 + 7.5 * H), v=1.0)  # late, pending at the snapshot
+            live.event("ev", known_at=int(T0 + 8.5 * H), v=2.0)
+            snap = live.state_bytes()
+            outs = []
+            for b in engines:
+                restored = load_state(reviewer, snap, engine=b, clock=lambda: LATER)
+                self.assertEqual(restored.state_bytes(), snap)
+                outs.append(restored.update(t=T0 + 8 * H, x=0.0))
+            self.assertTrue(all(same(list(o.values()), list(outs[0].values())) for o in outs))
         snap = reviewer.live().state_bytes()
-        load_state(reviewer, snap)  # the Python engine reads its own snapshots
+        load_state(reviewer, snap)
 
         @signal
         def other(t: Time, x: Ratio, ev: Events(v=Ratio, bar="1h", delay="1min")) -> {
@@ -882,6 +893,11 @@ class ReviewFixes(unittest.TestCase):
 
 # --- planted bugs (§6), each caught by the check meant to catch it -----------------------------------------------
 class PlantedBugs(unittest.TestCase):
+    """Planted in the Python reference engine (`python_engine`); test_events_rust.py plants Rust's."""
+
+    def setUp(self):
+        python_engine(self)
+
     def caught(self, check) -> bool:
         try:
             check()

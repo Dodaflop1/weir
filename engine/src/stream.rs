@@ -47,6 +47,7 @@ fn step_op(op: &mut Op, i: usize, vals: &mut [f64], inputs: &[f64], overflow: &m
         Op::Tw(k, a, t) => k.step(vals[*a], vals[*t]),
         Op::Tf(k, x, t) => k.step(vals[*x], vals[*t]),
         Op::When(k, c, x) => k.step(vals[*c], vals[*x]),
+        Op::Per(k, x, p) => k.step(vals[*x], vals[*p]),
         Op::Co(k, y, x, t) => k.step(vals[*y], vals[*x], t.map_or(NAN, |t| vals[t])),
         Op::Gated(g) => {
             // a node on a higher timeframe (design 0018, D7): it steps where its gate is true and holds otherwise

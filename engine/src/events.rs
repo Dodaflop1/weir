@@ -1,0 +1,930 @@
+//! Event inputs (design 0023, phase 3): tables of events, each with the time it
+//! became known, joined to the rows causally by construction. Mirrors the
+//! event code of `python/weir/engine_py.py` (`PeriodState`, `EventReads`,
+//! `EventCursor`, `EventSource`) operation for operation, so the two engines
+//! agree bit for bit and read each other's snapshots.
+//!
+//! An event has an effective time `e` (`known_at + delay`, or the end of the
+//! row that takes it if it was pushed late). Row `t`, ending at `end(t)` (`t +
+//! bar`, or the close of the session containing `t`), sees exactly the events
+//! with `e <= end(t)`, in order of (`e`, sequence) (§3.3); `at_open` reads see
+//! those with `e <= t`. Each event steps the input's *event program* (the
+//! event-clock nodes) once; the main program reads it through `ev` reads,
+//! which the parser turns into extra input columns (`EvRead`).
+//!
+//! **The tick path.** `Source::push` and `Source::advance` never panic and
+//! don't allocate while the queue holds no more events than it was reserved
+//! for (`Stream::reserve_events`, 64 by default; a full queue is rejected
+//! before anything changes). The documented exceptions, as for time windows:
+//! a count window (`eps.count("90D")`) growing past the most times it has
+//! held, and the revisions seen (one number per period of an input declared
+//! with `revision=True`).
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
+use std::collections::VecDeque;
+
+use crate::calendar::Table;
+use crate::cs::{planted, Bug};
+use crate::ir::{load_ops, reserve_time_windows, save_ops, Op};
+use crate::kernels::{Loaded, Neumaier, Overflow, NAN};
+use crate::snapshot::{Reader, SnapshotError, Writer};
+use crate::stream::run_row;
+
+/// The snapshot tag of an event input's live state, written after the nodes (design 0023, D11).
+pub(crate) const TAG_EVENTS: u8 = 45;
+/// The snapshot tag of `evper`, the per-period ring of `first`, `latest` and `period_ago` (§3.5).
+pub(crate) const TAG_PERIODS: u8 = 46;
+/// The queue's capacity before any `reserve_events` (D11).
+pub const DEFAULT_EVENT_CAPACITY: usize = 64;
+/// The most periods `period_ago` may look back (Python's `period_ago` takes 0 to 10,000).
+pub(crate) const MAX_PERIODS_AGO: usize = 10_000;
+/// Every time is a whole number of microseconds below this in magnitude (§3.2).
+pub(crate) const LIMIT: f64 = 9_007_199_254_740_992.0;
+
+/// `ev` read kinds (§5.2): the value after the last visible event, `end(t) - e` of the last one, the visible
+/// events (all, or those within a window), whether one arrived on the row, how many, and a sum over them.
+pub(crate) const HELD: u8 = 0;
+pub(crate) const AGE: u8 = 1;
+pub(crate) const COUNT: u8 = 2;
+pub(crate) const ARRIVED: u8 = 3;
+pub(crate) const NEW_COUNT: u8 = 4;
+pub(crate) const NEW_SUM: u8 = 5;
+
+// ------------------------------------------------------------ the period ring
+
+/// `first` / `latest` / `period_ago` on a point-in-time table (§3.5): a ring of the last `n + 1` periods seen,
+/// oldest first, each `[period, first print, latest revision]`. An event for a period in the ring revises its
+/// latest value; a new newest period is appended (the oldest dropped when the ring is full); a first print for a
+/// period between two in the ring is inserted in order; one older than a full ring is ignored. The output is
+/// the period `n` before the newest: its first print (`which` 0) or its latest revision (1); NaN while the ring
+/// has fewer periods. `PeriodState` in Python.
+#[derive(Clone, Debug)]
+pub struct Periods {
+    n: usize,
+    which: usize,
+    /// Reserved for `n + 2` entries: an insertion into a full ring comes before its oldest entry is dropped.
+    ring: Vec<[f64; 3]>,
+}
+
+impl Periods {
+    pub(crate) fn new(n: usize, which: usize) -> Self {
+        Periods { n, which, ring: Vec::with_capacity(n + 2) }
+    }
+
+    #[inline]
+    pub fn step(&mut self, x: f64, p: f64) -> f64 {
+        let cap = self.n + 1;
+        let ring = &mut self.ring;
+        let mut j = 0;
+        while j < ring.len() && ring[j][0] < p {
+            j += 1;
+        }
+        if j < ring.len() && ring[j][0] == p {
+            ring[j][2] = x;
+        } else if j > 0 || ring.len() < cap {
+            ring.insert(j, [p, x, x]);
+            if ring.len() > cap {
+                ring.remove(0);
+            }
+        }
+        match ring.len().checked_sub(1 + self.n) {
+            Some(i) => ring[i][1 + self.which],
+            None => NAN,
+        }
+    }
+
+    /// The ring: its length, then each period with its first and latest print.
+    pub(crate) fn save(&self, w: &mut Writer) {
+        w.usize(self.ring.len());
+        for entry in &self.ring {
+            for &v in entry {
+                w.f64(v);
+            }
+        }
+    }
+
+    pub(crate) fn load(&mut self, r: &mut Reader) -> Loaded {
+        let n = r.len(24)?;
+        r.check(n <= self.n + 1, "a period ring longer than its capacity")?;
+        self.ring.clear();
+        for _ in 0..n {
+            self.ring.push([r.f64()?, r.f64()?, r.f64()?]);
+        }
+        r.check(self.ring.windows(2).all(|a| a[0][0] < a[1][0]), "a period ring out of order")
+    }
+}
+
+// ------------------------------------------------------------ declarations
+
+/// How long a row is: a fixed `bar` in µs, or the session of a calendar table containing the row (§3.2).
+#[derive(Clone, Debug)]
+pub(crate) enum Bar {
+    Fixed(f64),
+    Session(Table),
+}
+
+/// One `field <id> <j> <name> <unit> [time] [tick=p/q]` line.
+#[derive(Clone, Debug)]
+pub(crate) struct FieldDecl {
+    pub name: String,
+    pub unit: String,
+    pub time: bool,
+    pub tick: Option<(u64, u64)>,
+}
+
+/// What a visibility (plain or `at_open`) of an input keeps, for the reads the program makes: the event-program
+/// nodes it sums over (`new_sum`, in node order) and its count windows (in µs, ascending).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Need {
+    pub sums: Vec<usize>,
+    pub windows: Vec<f64>,
+}
+
+/// One event input: its `event` line, its `field` lines and its event program (`evprog`).
+#[derive(Clone, Debug)]
+pub(crate) struct EventDecl {
+    pub name: String,
+    pub global: bool,
+    pub bar: Bar,
+    pub delay: f64,
+    pub period: bool,
+    pub revision: bool,
+    pub fields: Vec<FieldDecl>,
+    /// The timestamp input whose rows it joins to: the program's one `time` input, or the `t <i>` of its line.
+    pub t_input: usize,
+    /// Whether the line names it (`t <i>`).
+    pub t_named: bool,
+    /// The event program: inputs are the fields, then `e`, then `period`.
+    pub ops: Vec<Op>,
+    /// What each visibility keeps; `None` for one the program never reads.
+    pub needs: [Option<Need>; 2],
+}
+
+impl EventDecl {
+    /// Values per event: the fields, then `period`, `revision`, the time the vendor gave and the live clock when
+    /// it was pushed (NaN for history).
+    pub fn width(&self) -> usize {
+        self.fields.len() + 4
+    }
+
+    /// Whether the program reads `at_open` values of this input.
+    pub fn reads_open(&self) -> bool {
+        self.needs[1].is_some()
+    }
+}
+
+/// One `ev` read of the main program (§5.2), which the parser turns into an input column after the program's
+/// own: input, kind, event-program node (for `held` and `new_sum`), window in µs (for `count`, 0 for all), and
+/// visibility (0 plain, 1 `at_open`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EvRead {
+    pub input: usize,
+    pub kind: u8,
+    pub node: usize,
+    pub n: f64,
+    pub mode: usize,
+}
+
+/// Why a row can't be joined to an event input (checked before anything changes).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum RowError {
+    /// Closer to the previous row than `bar`.
+    TooClose { bar: f64 },
+    /// Outside the session table's range.
+    Range { lo: f64, hi: f64 },
+    /// Outside every session.
+    Outside,
+    /// In the same session as the previous row.
+    SameSession,
+}
+
+/// The close of the session containing `t`, or why there is none.
+fn session_end(table: &Table, t: f64) -> Result<f64, RowError> {
+    if !table.contains(t) {
+        return Err(RowError::Range { lo: table.lo, hi: table.hi });
+    }
+    let mut c = table.locate(t);
+    if !table.seek(&mut c, t) {
+        return Err(RowError::Outside);
+    }
+    let at = table.at(&c);
+    if at.start <= t {
+        Ok(at.end)
+    } else {
+        Err(RowError::Outside)
+    }
+}
+
+/// `end(t)` of a row at `t` that follows a row at `last` (`-inf` for none), after the checks a backtest makes
+/// (§3.1): rows inside sessions, one per session, or no closer than `bar`.
+pub(crate) fn row_end(bar: &Bar, t: f64, last: f64) -> Result<f64, RowError> {
+    match bar {
+        Bar::Fixed(b) => {
+            if t - last < *b {
+                return Err(RowError::TooClose { bar: *b });
+            }
+            Ok(t + b)
+        }
+        Bar::Session(table) => {
+            let end = session_end(table, t)?;
+            if last > f64::NEG_INFINITY && session_end(table, last) == Ok(end) {
+                return Err(RowError::SameSession);
+            }
+            Ok(end)
+        }
+    }
+}
+
+// ------------------------------------------------------------ the column schedule
+
+/// The column schedule's reads of one event input on one lane (`EventReads` in Python): `e` the events'
+/// effective times (sorted), `cols` the event program's columns the reads need (`held` and `new_sum` nodes,
+/// one value per event, `node_col` maps a node to its column). Row `r` sees the events `[0, vis)` with
+/// `e <= h` (plain) or `e <= t` (`at_open`).
+pub(crate) struct Reads<'a> {
+    pub e: &'a [f64],
+    pub cols: &'a [Vec<f64>],
+    pub node_col: &'a [usize],
+}
+
+/// Per visibility, a forward cursor over the rows of one lane: where the visible events end, where the last
+/// row's ended, and per count window where its events start.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ReadCursor {
+    vis: usize,
+    prev: usize,
+    lo: Vec<usize>,
+}
+
+impl ReadCursor {
+    pub fn new(windows: usize) -> Self {
+        ReadCursor { vis: 0, prev: 0, lo: vec![0; windows] }
+    }
+
+    /// Move to the row whose bound (`end(t)`, or `t` for `at_open`) is `bound`: bounds never decrease.
+    pub fn advance(&mut self, e: &[f64], bound: f64, windows: &[f64]) {
+        self.prev = self.vis;
+        while self.vis < e.len() && e[self.vis] <= bound {
+            self.vis += 1;
+        }
+        for (lo, &w) in self.lo.iter_mut().zip(windows) {
+            while *lo < self.vis && e[*lo] <= bound - w {
+                *lo += 1;
+            }
+        }
+    }
+}
+
+impl Reads<'_> {
+    /// One read at the row `cur` is on, whose bound is `bound`; `windows` are the visibility's count windows.
+    pub fn read(&self, cur: &ReadCursor, rd: &EvRead, bound: f64, windows: &[f64]) -> f64 {
+        let (v, p) = (cur.vis, cur.prev);
+        match rd.kind {
+            HELD => {
+                if v == 0 {
+                    NAN
+                } else {
+                    self.cols[self.node_col[rd.node]][v - 1]
+                }
+            }
+            AGE => {
+                if v == 0 {
+                    NAN
+                } else {
+                    bound - self.e[v - 1]
+                }
+            }
+            COUNT => {
+                if rd.n == 0.0 {
+                    v as f64
+                } else {
+                    let j = windows.iter().position(|&w| w == rd.n).unwrap_or(0);
+                    (v - cur.lo.get(j).copied().unwrap_or(0).min(v)) as f64
+                }
+            }
+            ARRIVED => {
+                if v > p {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            NEW_COUNT => (v - p) as f64,
+            _ => {
+                let col = &self.cols[self.node_col[rd.node]];
+                let (mut acc, mut any) = (Neumaier::default(), false);
+                for &x in &col[p..v] {
+                    if !x.is_nan() {
+                        acc.add(x);
+                        any = true;
+                    }
+                }
+                if any {
+                    acc.value()
+                } else {
+                    NAN
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------ the row schedule
+
+/// What one lane needs to say what arrived since its own last row (D7): the cursor's count at that row, and each
+/// `new_sum` node's compensated sum over the events taken since, in event order. `_Arrivals` in Python.
+#[derive(Clone, Debug)]
+struct Arrivals {
+    prev: u64,
+    sums: Vec<Neumaier>,
+    seen: Vec<bool>,
+}
+
+impl Arrivals {
+    fn new(n: usize) -> Self {
+        Arrivals { prev: 0, sums: vec![Neumaier::default(); n], seen: vec![false; n] }
+    }
+
+    #[inline]
+    fn add(&mut self, vals: &[f64], nodes: &[usize]) {
+        for (j, &node) in nodes.iter().enumerate() {
+            let v = vals[node];
+            if !v.is_nan() {
+                self.sums[j].add(v);
+                self.seen[j] = true;
+            }
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self, count: u64) {
+        self.prev = count;
+        self.sums.fill(Neumaier::default());
+        self.seen.fill(false);
+    }
+
+    fn save(&self, w: &mut Writer) {
+        w.u64(self.prev);
+        for (s, &seen) in self.sums.iter().zip(&self.seen) {
+            s.save(w);
+            w.bool(seen);
+        }
+    }
+
+    fn load(&mut self, r: &mut Reader, count: u64) -> Loaded {
+        self.prev = r.u64()?;
+        r.check(self.prev <= count, "a lane's arrival count beyond the cursor's")?;
+        for (s, seen) in self.sums.iter_mut().zip(&mut self.seen) {
+            s.load(r)?;
+            *seen = r.bool()?;
+        }
+        Ok(())
+    }
+}
+
+/// One visibility (plain or `at_open`) of one event input (§3.3): the event program stepped once per event, in
+/// (`e`, sequence) order, the count windows, and per lane reading it what arrived since that lane's last row. A
+/// per-instrument input has a cursor per lane, read by that lane; a global input on a panel one cursor read by
+/// every lane (`shared`), which keeps the arrivals since the first event for lanes that list later (D7).
+/// `EventCursor` in Python; its reads agree with `Reads` bit for bit.
+#[derive(Clone, Debug)]
+struct Cursor {
+    ops: Vec<Op>,
+    vals: Vec<f64>,
+    last_e: f64,
+    count: u64,
+    h: f64,
+    sum_nodes: Vec<usize>,
+    windows: Vec<(f64, VecDeque<f64>)>,
+    start: Option<Arrivals>,
+    lanes: Vec<Arrivals>,
+}
+
+impl Cursor {
+    fn new(ops: &[Op], need: &Need, shared: bool) -> Self {
+        let n = need.sums.len();
+        Cursor {
+            ops: ops.to_vec(),
+            vals: vec![NAN; ops.len()],
+            last_e: NAN,
+            count: 0,
+            h: NAN,
+            sum_nodes: need.sums.clone(),
+            windows: need.windows.iter().map(|&w| (w, VecDeque::new())).collect(),
+            start: shared.then(|| Arrivals::new(n)),
+            lanes: if shared { Vec::new() } else { vec![Arrivals::new(n)] },
+        }
+    }
+
+    /// A lane listing: what arrived before its first row is every event so far.
+    fn add_lane(&mut self) {
+        if let Some(start) = &self.start {
+            self.lanes.push(start.clone());
+        }
+    }
+
+    /// Step 2 of §3.3 for one event: its program's inputs are its fields, then `e`, then `period`.
+    #[inline]
+    fn take(&mut self, e: f64, inputs: &[f64], overflow: &mut Overflow) {
+        run_row(&mut self.ops, &mut self.vals, inputs, overflow, 0);
+        for a in &mut self.lanes {
+            a.add(&self.vals, &self.sum_nodes);
+        }
+        if let Some(a) = &mut self.start {
+            a.add(&self.vals, &self.sum_nodes);
+        }
+        for (_, dq) in &mut self.windows {
+            dq.push_back(e);
+        }
+        self.last_e = e;
+        self.count += 1;
+    }
+
+    /// Step 3: the row's horizon, and the count windows' times `<= h - window` dropped.
+    #[inline]
+    fn expire(&mut self, h: f64) {
+        self.h = h;
+        for (w, dq) in &mut self.windows {
+            while dq.front().map_or(false, |&x| x <= h - *w) {
+                dq.pop_front();
+            }
+        }
+    }
+
+    #[inline]
+    fn read(&self, lane: usize, kind: u8, node: usize, n: f64) -> f64 {
+        match kind {
+            HELD => {
+                if self.count > 0 {
+                    self.vals.get(node).copied().unwrap_or(NAN)
+                } else {
+                    NAN
+                }
+            }
+            AGE => {
+                if self.count > 0 {
+                    self.h - self.last_e
+                } else {
+                    NAN
+                }
+            }
+            COUNT => {
+                if n == 0.0 {
+                    self.count as f64
+                } else {
+                    self.windows.iter().find(|(w, _)| *w == n).map_or(0.0, |(_, dq)| dq.len() as f64)
+                }
+            }
+            _ => {
+                let a = match self.lanes.get(lane) {
+                    Some(a) => a,
+                    None => return NAN,
+                };
+                match kind {
+                    ARRIVED => {
+                        if self.count > a.prev {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }
+                    NEW_COUNT => (self.count - a.prev) as f64,
+                    _ => match self.sum_nodes.iter().position(|&s| s == node) {
+                        Some(j) if a.seen[j] => a.sums[j].value(),
+                        _ => NAN,
+                    },
+                }
+            }
+        }
+    }
+
+    /// After the lane's row has read: the next row's arrivals start here.
+    #[inline]
+    fn done(&mut self, lane: usize) {
+        let count = self.count;
+        if let Some(a) = self.lanes.get_mut(lane) {
+            a.reset(count);
+        }
+    }
+
+    fn reserve(&mut self, n: usize) {
+        for (_, dq) in &mut self.windows {
+            dq.reserve(n.saturating_sub(dq.len()));
+        }
+        reserve_time_windows(&mut self.ops, n);
+    }
+
+    fn save(&self, w: &mut Writer) {
+        save_ops(&self.ops, w);
+        w.f64s(&self.vals);
+        w.f64(self.last_e);
+        w.u64(self.count);
+        w.f64(self.h);
+        for (_, dq) in &self.windows {
+            w.usize(dq.len());
+            for &x in dq {
+                w.f64(x);
+            }
+        }
+        for a in self.start.iter().chain(&self.lanes) {
+            a.save(w);
+        }
+    }
+
+    /// Load what `save` wrote into a fresh cursor with as many lanes.
+    fn load(&mut self, r: &mut Reader) -> Loaded {
+        load_ops(&mut self.ops, r)?;
+        r.f64s_into(&mut self.vals)?;
+        self.last_e = r.f64()?;
+        self.count = r.u64()?;
+        r.check((self.count == 0) == self.last_e.is_nan(), "an event cursor's last time and count disagree")?;
+        self.h = r.f64()?;
+        let count = self.count;
+        for (_, dq) in &mut self.windows {
+            let n = r.len(8)?;
+            dq.clear();
+            for _ in 0..n {
+                dq.push_back(r.f64()?);
+            }
+            let sorted = dq.iter().zip(dq.iter().skip(1)).all(|(a, b)| a <= b);
+            r.check(n as u64 <= count && sorted, "an event count window out of order")?;
+        }
+        for a in self.start.iter_mut().chain(&mut self.lanes) {
+            a.load(r, count)?;
+        }
+        Ok(())
+    }
+}
+
+/// Why a push was rejected (nothing changed).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PushError {
+    FieldCount { expected: usize, got: usize },
+    Period,
+    Time { known_at: f64 },
+    WentBack { last: f64, got: f64 },
+    Revision { period: f64, last: f64, got: f64 },
+    Full { capacity: usize },
+}
+
+/// A queued event's times: `e` (NaN while it is late and not yet taken), its sequence number and the
+/// `known_at` pushed.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Meta {
+    pub e: f64,
+    pub seq: u64,
+    pub known_at: f64,
+}
+
+/// An event a row took, in the order taken: its times, whether the row made it late for `at_open` (pushed after
+/// the row's open, though known before it), and where its values are in `Source::taken_vals`.
+#[derive(Clone, Copy, Debug)]
+pub struct Taken {
+    /// The effective time it was used at.
+    pub e: f64,
+    /// Its sequence number.
+    pub seq: u64,
+    /// The `known_at` pushed.
+    pub known_at: f64,
+    /// Whether this row made it late (W0917): pushed after the row's open, though known before it.
+    pub flagged: bool,
+    at: usize,
+}
+
+/// Live state of one event input on one lane, or of a global input shared by a panel's lanes (D10, D11): the
+/// queue of pushed events not yet visible, the events visible to the plain cursor but not yet to `at_open`'s, a
+/// cursor per visibility the program reads, and the highest revision pushed per period. `EventSource` in Python.
+///
+/// An event is late, and its `e` is the end of the row that takes it, when it was pushed after a row whose end
+/// had already reached it (`e` is NaN until then), or, for a program that reads `at_open`, when it was pushed
+/// after the row's open although known before it. A row takes its events in order of (`e`, sequence).
+#[derive(Clone, Debug)]
+pub(crate) struct Source {
+    delay: f64,
+    period: bool,
+    nf: usize,
+    width: usize,
+    capacity: usize,
+    queue: VecDeque<Meta>,
+    qvals: VecDeque<f64>,
+    opened: VecDeque<Meta>,
+    ovals: VecDeque<f64>,
+    cursors: [Option<Cursor>; 2],
+    /// The end of the last row taken.
+    pub h: f64,
+    /// The last `known_at` pushed.
+    last_known: f64,
+    /// Period -> the highest revision pushed, in period order.
+    revisions: Vec<(f64, f64)>,
+    taken: Vec<Taken>,
+    taken_vals: Vec<f64>,
+    inputs: Vec<f64>,
+}
+
+impl Source {
+    pub fn new(decl: &EventDecl, shared: bool, capacity: usize) -> Self {
+        let (nf, width) = (decl.fields.len(), decl.width());
+        let cursor = |m: usize| decl.needs[m].as_ref().map(|need| Cursor::new(&decl.ops, need, shared));
+        Source {
+            delay: decl.delay,
+            period: decl.period,
+            nf,
+            width,
+            capacity,
+            queue: VecDeque::with_capacity(capacity),
+            qvals: VecDeque::with_capacity(capacity * width),
+            opened: VecDeque::with_capacity(2 * capacity),
+            ovals: VecDeque::with_capacity(2 * capacity * width),
+            cursors: [cursor(0), cursor(1)],
+            h: f64::NEG_INFINITY,
+            last_known: f64::NEG_INFINITY,
+            revisions: Vec::with_capacity(if decl.revision { capacity } else { 0 }),
+            taken: Vec::with_capacity(capacity),
+            taken_vals: Vec::with_capacity(capacity * width),
+            inputs: vec![NAN; nf + 2],
+        }
+    }
+
+    /// Room for `n` queued events (and as many taken by one row, and waiting for `at_open`), and for the revisions
+    /// of `n` periods. Allocates.
+    pub fn reserve(&mut self, n: usize) {
+        let n = n.max(self.queue.len());
+        self.capacity = n;
+        let w = self.width;
+        self.queue.reserve(n.saturating_sub(self.queue.len()));
+        self.qvals.reserve((n * w).saturating_sub(self.qvals.len()));
+        self.opened.reserve((2 * n).saturating_sub(self.opened.len()));
+        self.ovals.reserve((2 * n * w).saturating_sub(self.ovals.len()));
+        self.taken.reserve(n.saturating_sub(self.taken.len()));
+        self.taken_vals.reserve((n * w).saturating_sub(self.taken_vals.len()));
+        self.revisions.reserve(n.saturating_sub(self.revisions.len()));
+    }
+
+    /// Room for `n` times in every count window (and points in the event program's time windows). Allocates.
+    pub fn reserve_windows(&mut self, n: usize) {
+        for c in self.cursors.iter_mut().flatten() {
+            c.reserve(n);
+        }
+    }
+
+    /// Reject a push before anything changes (§5.3's order): the field count (and a NaN period when the input
+    /// declares one, D8), then `known_at` (whole µs below 2^53 with the delay, and not before the last one
+    /// pushed), then, if `revisions`, a revision lower than one already pushed for the same period (D6), then the
+    /// queue's room.
+    pub fn check(&self, known_at: f64, values: &[f64], revisions: bool) -> Result<(), PushError> {
+        if values.len() != self.width {
+            return Err(PushError::FieldCount { expected: self.width, got: values.len() });
+        }
+        if self.period && values[self.nf].is_nan() {
+            return Err(PushError::Period);
+        }
+        if !known_at.is_finite() || (known_at + self.delay).abs() >= LIMIT || known_at != known_at.floor() {
+            return Err(PushError::Time { known_at });
+        }
+        if known_at < self.last_known {
+            return Err(PushError::WentBack { last: self.last_known, got: known_at });
+        }
+        let (period, rev) = (values[self.nf], values[self.nf + 1]);
+        if revisions && !rev.is_nan() {
+            if let Some(&(_, last)) = self.revisions.iter().find(|(p, _)| *p == period) {
+                if rev < last {
+                    return Err(PushError::Revision { period, last, got: rev });
+                }
+            }
+        }
+        if self.queue.len() >= self.capacity {
+            return Err(PushError::Full { capacity: self.capacity });
+        }
+        Ok(())
+    }
+
+    /// Queue a checked event; returns whether it is late.
+    pub fn push(&mut self, seq: u64, known_at: f64, values: &[f64]) -> bool {
+        let e = known_at + self.delay;
+        let late = e <= self.h;
+        self.queue.push_back(Meta { e: if late { NAN } else { e }, seq, known_at });
+        self.qvals.extend(values.iter().copied());
+        self.last_known = known_at;
+        let (p, rev) = (values[self.nf], values[self.nf + 1]);
+        if !rev.is_nan() && !p.is_nan() {
+            // `-0.0` and `0.0` are one period, as in Python's dict (which keeps the first key)
+            match self.revisions.binary_search_by(|(q, _)| q.partial_cmp(&p).unwrap_or(std::cmp::Ordering::Less)) {
+                Ok(i) => self.revisions[i].1 = self.revisions[i].1.max(rev),
+                Err(i) => self.revisions.insert(i, (p, rev)),
+            }
+        }
+        late
+    }
+
+    /// A lane listing (a shared source only): its arrivals start from every event so far.
+    pub fn add_lane(&mut self) {
+        for c in self.cursors.iter_mut().flatten() {
+            c.add_lane();
+        }
+    }
+
+    fn take(cursor: &mut Cursor, inputs: &mut [f64], nf: usize, e: f64, vals: &[f64], overflow: &mut Overflow) {
+        inputs[..nf].copy_from_slice(&vals[..nf]);
+        inputs[nf] = e;
+        inputs[nf + 1] = vals[nf];
+        cursor.take(e, inputs, overflow);
+    }
+
+    /// Steps 1 to 3 of §3.3 for a row starting at `t` and ending at `h`: late events take `e = h`, every queued
+    /// event with `e <= h` is taken in order of (`e`, sequence), then `at_open`'s cursor takes those with
+    /// `e <= t`. The events taken are in `taken` until the next row.
+    pub fn advance(&mut self, t: f64, h: f64, overflow: &mut Overflow) {
+        let (nf, w) = (self.nf, self.width);
+        let opening = self.cursors[1].is_some();
+        self.taken.clear();
+        self.taken_vals.clear();
+        // the queue holds its late events, then on-time ones in order of `e`: walk only those taken
+        while let Some(&m) = self.queue.front() {
+            if !(m.e.is_nan() || m.e <= h) {
+                break;
+            }
+            let at = self.taken_vals.len();
+            for _ in 0..w {
+                self.taken_vals.push(self.qvals.pop_front().unwrap_or(NAN));
+            }
+            self.queue.pop_front();
+            let mut ev = Taken { e: m.e, seq: m.seq, known_at: m.known_at, flagged: false, at };
+            if ev.e.is_nan() {
+                ev.e = h;
+            } else if opening && ev.e <= t && self.taken_vals[at + nf + 3] > t {
+                ev.e = h;
+                ev.flagged = true;
+            }
+            self.taken.push(ev);
+        }
+        self.taken.sort_unstable_by(|a, b| a.e.total_cmp(&b.e).then(a.seq.cmp(&b.seq)));
+        let [plain, open] = &mut self.cursors;
+        for ev in &self.taken {
+            let vals = &self.taken_vals[ev.at..ev.at + w];
+            if let Some(c) = plain {
+                Self::take(c, &mut self.inputs, nf, ev.e, vals, overflow);
+            }
+            if open.is_some() {
+                self.opened.push_back(Meta { e: ev.e, seq: ev.seq, known_at: ev.known_at });
+                self.ovals.extend(vals.iter().copied());
+            }
+        }
+        if let Some(c) = plain {
+            c.expire(h);
+        }
+        if let Some(c) = open {
+            while let Some(&m) = self.opened.front() {
+                if m.e > t {
+                    break;
+                }
+                self.opened.pop_front();
+                for v in self.inputs.iter_mut().take(nf) {
+                    *v = self.ovals.pop_front().unwrap_or(NAN);
+                }
+                let period = self.ovals.pop_front().unwrap_or(NAN);
+                for _ in nf + 1..w {
+                    self.ovals.pop_front();
+                }
+                self.inputs[nf] = m.e;
+                self.inputs[nf + 1] = period;
+                c.take(m.e, &self.inputs, overflow);
+            }
+            c.expire(t);
+        }
+        self.h = h;
+    }
+
+    /// A planted bug's step (§6): the plain cursor takes the last row's events once more.
+    pub fn retake(&mut self, overflow: &mut Overflow) {
+        let (nf, w) = (self.nf, self.width);
+        if let Some(c) = &mut self.cursors[0] {
+            for ev in &self.taken {
+                Self::take(c, &mut self.inputs, nf, ev.e, &self.taken_vals[ev.at..ev.at + w], overflow);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn read(&self, mode: usize, lane: usize, kind: u8, node: usize, n: f64) -> f64 {
+        match self.cursors.get(mode) {
+            Some(Some(c)) => c.read(lane, kind, node, n),
+            _ => NAN,
+        }
+    }
+
+    #[inline]
+    pub fn done(&mut self, lane: usize) {
+        for c in self.cursors.iter_mut().flatten() {
+            c.done(lane);
+        }
+    }
+
+    /// The events the last row took, in the order taken.
+    pub fn taken(&self) -> &[Taken] {
+        &self.taken
+    }
+
+    /// The values of an event `taken` lists: its fields, then `period`, `revision`, the time pushed and the clock.
+    pub fn taken_values(&self, ev: &Taken) -> &[f64] {
+        self.taken_vals.get(ev.at..ev.at + self.width).unwrap_or(&[])
+    }
+
+    /// Forget the events the last row took (a panel's lane that isn't in the next cross-section).
+    pub fn clear_taken(&mut self) {
+        self.taken.clear();
+        self.taken_vals.clear();
+    }
+
+    /// The events queued, not yet taken by a row.
+    pub fn queued(&self) -> usize {
+        self.queue.len()
+    }
+
+    fn save_events(&self, w: &mut Writer, metas: &VecDeque<Meta>, vals: &VecDeque<f64>) {
+        w.usize(metas.len());
+        let width = self.width;
+        for (i, m) in metas.iter().enumerate() {
+            w.f64(m.e);
+            w.u64(m.seq);
+            w.f64(m.known_at);
+            for v in vals.range(i * width..(i + 1) * width) {
+                w.f64(*v);
+            }
+        }
+    }
+
+    /// Events written by `save_events`: the queue holds late events (`e` NaN) and then on-time ones in order of
+    /// `e` and `known_at`; the events waiting for `at_open` all have their `e`, in order.
+    fn load_events(&self, r: &mut Reader, queue: bool, metas: &mut VecDeque<Meta>, vals: &mut VecDeque<f64>) -> Loaded {
+        let n = r.len(8 * (3 + self.width))?;
+        metas.clear();
+        vals.clear();
+        for _ in 0..n {
+            let (e, seq, known_at) = (r.f64()?, r.u64()?, r.f64()?);
+            for _ in 0..self.width {
+                vals.push_back(r.f64()?);
+            }
+            let prev = metas.back().copied();
+            r.check(!known_at.is_nan(), "a queued event without a known_at")?;
+            if e.is_nan() {
+                r.check(queue && prev.map_or(true, |p| p.e.is_nan()), "a late event out of place")?;
+            } else {
+                r.check(prev.map_or(true, |p| p.e.is_nan() || p.e <= e), "queued events out of order")?;
+            }
+            if let (true, Some(p)) = (queue, prev) {
+                r.check(p.known_at <= known_at, "queued events out of order")?;
+            }
+            metas.push_back(Meta { e, seq, known_at });
+        }
+        Ok(())
+    }
+
+    /// The queue, the events waiting for `at_open`, the last row's end, the last `known_at` pushed, the revisions
+    /// by period, then each cursor (D11).
+    pub fn save(&self, w: &mut Writer) {
+        w.u8(TAG_EVENTS);
+        w.f64(self.h);
+        w.f64(self.last_known);
+        if planted(Bug::EventQueueNotSaved) {
+            // a planted bug (§6): the pending events are lost on a restart
+            self.save_events(w, &VecDeque::new(), &VecDeque::new());
+        } else {
+            self.save_events(w, &self.queue, &self.qvals);
+        }
+        self.save_events(w, &self.opened, &self.ovals);
+        w.usize(self.revisions.len());
+        for &(p, rev) in &self.revisions {
+            w.f64(p);
+            w.f64(rev);
+        }
+        for c in self.cursors.iter().flatten() {
+            c.save(w);
+        }
+    }
+
+    /// Load what `save` wrote into a fresh source of the same input (as many lanes, for a shared one).
+    pub fn load(&mut self, r: &mut Reader) -> Result<(), SnapshotError> {
+        let tag = r.u8()?;
+        r.check(tag == TAG_EVENTS, "an event input's state differs from the program's")?;
+        self.h = r.f64()?;
+        self.last_known = r.f64()?;
+        let (mut q, mut qv, mut o, mut ov) = (VecDeque::new(), VecDeque::new(), VecDeque::new(), VecDeque::new());
+        self.load_events(r, true, &mut q, &mut qv)?;
+        self.load_events(r, false, &mut o, &mut ov)?;
+        let last = self.last_known;
+        r.check(q.iter().all(|m| m.known_at <= last), "a queued event after the last push")?;
+        let n = r.len(16)?;
+        let mut revisions = Vec::with_capacity(n);
+        for _ in 0..n {
+            revisions.push((r.f64()?, r.f64()?));
+        }
+        r.check(revisions.windows(2).all(|a| a[0].0 < a[1].0), "revisions out of order")?;
+        (self.queue, self.qvals, self.opened, self.ovals, self.revisions) = (q, qv, o, ov, revisions);
+        let capacity = self.capacity.max(self.queue.len()).max(self.opened.len());
+        self.reserve(capacity);
+        for c in self.cursors.iter_mut().flatten() {
+            c.load(r)?;
+        }
+        Ok(())
+    }
+}

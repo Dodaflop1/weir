@@ -82,8 +82,16 @@
 //! reaches a level (at the open on a gap through it), and `expire=` and
 //! `cancel=` end a resting entry. Bit 7 of the flag word; the broker reads the
 //! stop level and `cancel` as inputs, and appends 3 outputs (`entry_stop`,
-//! `entry_bars_left`, `stop_limit_refused`). IR 17 and 18 are reserved for
-//! designs this engine doesn't have yet, and refused.
+//! `entry_bars_left`, `stop_limit_refused`). IR 18 is reserved for a design
+//! this engine doesn't have yet (adjusted prices), and refused.
+//!
+//! **Event inputs** (IR 17, design 0023): tables of events, each with the
+//! time it became known, joined to the rows causally: an event becomes
+//! visible on the first row whose end reaches `known_at + delay`. A program
+//! declares them ([`Program::event_inputs`]); a backtest takes their tables
+//! ([`Program::backtest_events`]), and a live stream takes each event as it
+//! arrives ([`Stream::push_event`]) and applies it at the next row that
+//! reaches it.
 //!
 //! **Trade management** (IR 22, design 0036 phase 2): a strategy with
 //! `exits_on_fill_bar=True` lets its stop and target act on the entry's bar,
@@ -118,7 +126,12 @@
 //! (`rolling_*(x, "5min", t=t)`) allocates when it holds more points than it
 //! ever has before; reserve them at start-up with
 //! [`Stream::reserve_time_windows`] or by warming up on representative
-//! history. A [`PanelStream`] also allocates when it adds a lane. Rejected calls ([`TickError`]) don't allocate either: the error
+//! history. A [`PanelStream`] also allocates when it adds a lane. An event
+//! input's queue (design 0023) holds 64 events until
+//! [`Stream::reserve_events`] reserves more: a push beyond it is
+//! [`TickError::EventQueueFull`]; its count windows (`eps.count("90D")`)
+//! allocate as time windows do, and an input declared with revisions keeps one
+//! number per period. Rejected calls ([`TickError`]) don't allocate either: the error
 //! holds numbers only, and its message is built by `Display`.
 //!
 //! The [crate README](https://github.com/Dodaflop1/weir/blob/main/engine/README.md)
@@ -136,6 +149,8 @@ mod batch;
 mod broker;
 mod calendar;
 mod cs;
+mod event_api;
+mod events;
 mod ir;
 mod kernels;
 mod panel;
@@ -144,6 +159,8 @@ mod rolling;
 mod snapshot;
 mod stream;
 
+pub use event_api::{EventColumns, EventField, EventInput, EventPush, EventRowReason, GlobalEventReason, TakenEvent};
+pub use events::DEFAULT_EVENT_CAPACITY;
 pub use snapshot::SnapshotError;
 
 use std::fmt;
@@ -163,6 +180,8 @@ struct Inner {
     outputs: Vec<OutputSpec>,
     /// Indices of the timestamp inputs, ascending.
     time_inputs: Vec<usize>,
+    /// The event inputs (design 0023).
+    event_inputs: Vec<EventInput>,
 }
 
 /// One input of a [`Program`].
@@ -284,7 +303,8 @@ impl Program {
             ),
         };
         let time_inputs = inputs.iter().enumerate().filter(|(_, s)| s.is_time).map(|(i, _)| i).collect();
-        Ok(Program { inner: Arc::new(Inner { ir, inputs, outputs, time_inputs }) })
+        let event_inputs = ir.events.iter().map(EventInput::of).collect();
+        Ok(Program { inner: Arc::new(Inner { ir, inputs, outputs, time_inputs, event_inputs }) })
     }
 
     /// Parse IR from bytes, e.g. a file read by the caller. Bytes that are not
@@ -329,8 +349,20 @@ impl Program {
                 inputs: specs,
                 outputs: self.inner.outputs.clone(),
                 time_inputs,
+                event_inputs: self.inner.event_inputs.clone(),
             }),
         })
+    }
+
+    /// The event inputs (design 0023), in the order [`Program::backtest_events`] takes their tables and
+    /// [`Stream::push_event`] numbers them. Empty for a program without one.
+    pub fn event_inputs(&self) -> &[EventInput] {
+        &self.inner.event_inputs
+    }
+
+    /// The index of the event input called `name`.
+    pub fn event_input(&self, name: &str) -> Option<usize> {
+        self.inner.event_inputs.iter().position(|e| e.name() == name)
     }
 
     /// The inputs, in the order `update` and `backtest` take them.
@@ -359,14 +391,14 @@ impl Program {
     }
 
     /// The lowest and highest IR versions this engine reads: `(min, max)`. Not every version between them:
-    /// IR 17 and 18 are reserved for designs this engine doesn't have yet, and refused
+    /// IR 18 is reserved for a design this engine doesn't have yet, and refused
     /// ([`Program::reads_ir_version`] says which are read).
     pub fn supported_ir_versions() -> (u32, u32) {
         (ir::MIN_VERSION, ir::MAX_VERSION)
     }
 
     /// Whether this engine reads files of IR `version`: one from [`Program::supported_ir_versions`]'s range that
-    /// isn't reserved for a design this engine doesn't have yet (IR 17 and 18).
+    /// isn't reserved for a design this engine doesn't have yet (IR 18).
     pub fn reads_ir_version(version: u32) -> bool {
         (ir::MIN_VERSION..=ir::MAX_VERSION).contains(&version) && !ir::RESERVED_VERSIONS.contains(&version)
     }
@@ -398,6 +430,7 @@ impl Program {
             ticks: 0,
             first: self.inner.ir.outputs[0],
             program: self.clone(),
+            events: event_api::StreamEvents::new(&self.inner.ir),
         }
     }
 
@@ -407,7 +440,11 @@ impl Program {
     /// A program with no inputs runs for `out.len() / outputs().len()` ticks.
     ///
     /// Gives the same bits as feeding the rows one by one to a fresh
-    /// [`Stream`]. Timestamp inputs must not go backwards.
+    /// [`Stream`], except that a NaN may come out with the other sign bit (or
+    /// payload): where both operands of an operation are NaN, IEEE 754 leaves
+    /// which one propagates to the hardware, and the vectorised loops here
+    /// may take the other operand. Every NaN is still NaN, and every number
+    /// is the same bits. Timestamp inputs must not go backwards.
     ///
     /// ```
     /// use weir_signals::Program;
@@ -425,11 +462,21 @@ impl Program {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn backtest(&self, inputs: &[&[f64]], out: &mut [f64]) -> Result<Overflows, TickError> {
+        self.no_events()?;
         let t = self.rows_of(inputs, out.len())?;
         check_columns(&self.inner.time_inputs, inputs, &[])?;
         self.check_timeframes(inputs, &[])?;
         let o = batch::run(&self.inner.ir, inputs, t, out);
         Ok(Overflows { count: o.count, first_row: (o.count > 0).then_some(o.first_row) })
+    }
+
+    /// A program with event inputs runs with their tables ([`Program::backtest_events`]).
+    fn no_events(&self) -> Result<(), TickError> {
+        let n = self.inner.ir.events.len();
+        if n > 0 {
+            return Err(TickError::EventTables { expected: n, got: 0 });
+        }
+        Ok(())
     }
 
     /// Whether this is a panel program: it compares instruments with `cs_*`
@@ -457,7 +504,8 @@ impl Program {
     ///   lane is absent.
     ///
     /// Gives the same bits as feeding the rows one by one to a fresh
-    /// [`PanelStream`]. Each lane's timestamps must not go backwards.
+    /// [`PanelStream`], NaN signs aside (see [`Program::backtest`]). Each
+    /// lane's timestamps must not go backwards.
     ///
     /// ```
     /// use weir_signals::Program;
@@ -478,6 +526,7 @@ impl Program {
     /// ```
     pub fn backtest_panel(&self, inputs: &[&[f64]], presence: &[bool], lanes: usize, rows: usize, out: &mut [f64])
                           -> Result<PanelOverflows, TickError> {
+        self.no_events()?;
         let (n, k) = (self.inner.inputs.len(), self.inner.outputs.len());
         let cells = lanes.checked_mul(rows).ok_or(TickError::PresenceLength { expected: usize::MAX, got: presence.len() })?;
         if inputs.len() != n {
@@ -610,6 +659,16 @@ impl Program {
     #[allow(clippy::too_many_arguments)]
     fn panel_long(&self, inputs: &[&[f64]], row: &[usize], lane: &[usize], lanes: usize, rows: usize,
                   select: Option<&[usize]>, out: &mut [f64]) -> Result<PanelOverflows, TickError> {
+        self.no_events()?;
+        self.check_panel_long(inputs, row, lane, lanes, rows, select, out.len())?;
+        let o = panel::run_long(&self.inner.ir, inputs, row, lane, lanes, rows, select, out);
+        Ok(PanelOverflows { count: o.count, first: o.first })
+    }
+
+    /// The checks of a long panel's backtest, before anything runs.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_panel_long(&self, inputs: &[&[f64]], row: &[usize], lane: &[usize], lanes: usize,
+                                   rows: usize, select: Option<&[usize]>, out_len: usize) -> Result<(), TickError> {
         let (n, cells) = (self.inner.inputs.len(), row.len());
         let k = select.map_or(self.inner.outputs.len(), |s| s.len());
         if inputs.len() != n {
@@ -624,8 +683,8 @@ impl Program {
         if let Some(&index) = select.and_then(|s| s.iter().find(|&&j| j >= self.inner.outputs.len())) {
             return Err(TickError::OutputIndex { index, outputs: self.inner.outputs.len() });
         }
-        if out.len() != cells.saturating_mul(k) {
-            return Err(TickError::OutputCount { expected: cells.saturating_mul(k), got: out.len() });
+        if out_len != cells.saturating_mul(k) {
+            return Err(TickError::OutputCount { expected: cells.saturating_mul(k), got: out_len });
         }
         // each lane's last row so far: a repeat at the same row is a duplicate (rows never decrease)
         let mut seen = vec![usize::MAX; lanes];
@@ -679,8 +738,7 @@ impl Program {
                 self.check_panel_timeframes(inputs, lanes, lane_rows)?;
             }
         }
-        let o = panel::run_long(&self.inner.ir, inputs, row, lane, lanes, rows, select, out);
-        Ok(PanelOverflows { count: o.count, first: o.first })
+        Ok(())
     }
 
     /// A fresh live panel: no lanes and no rows yet. See [`PanelStream`].
@@ -690,6 +748,7 @@ impl Program {
             last_time: Vec::new(),
             ticks: 0,
             program: self.clone(),
+            events: event_api::PanelEvents::new(&self.inner.ir),
         }
     }
 
@@ -856,6 +915,8 @@ pub struct Stream {
     ticks: u64,
     /// The node of the first output, read on every `update`.
     first: usize,
+    /// The event inputs' state (design 0023); `None` for a program without one.
+    events: Option<Box<event_api::StreamEvents>>,
 }
 
 #[deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
@@ -867,8 +928,17 @@ impl Stream {
     #[inline]
     pub fn update(&mut self, inputs: &[f64]) -> Result<f64, TickError> {
         self.accept(inputs)?;
-        self.rows.tick(inputs);
+        self.tick_row(inputs);
         Ok(self.rows.value(self.first))
+    }
+
+    /// One accepted row; a program with event inputs first takes the visible events (design 0023, §3.3).
+    #[inline]
+    fn tick_row(&mut self, inputs: &[f64]) {
+        match &mut self.events {
+            Some(ev) => ev.tick(&self.program.inner.ir, &mut self.rows, inputs),
+            None => self.rows.tick(inputs),
+        }
     }
 
     /// One tick, writing every output into `out` (one value per output).
@@ -881,7 +951,7 @@ impl Stream {
             return Err(TickError::OutputCount { expected: k, got: out.len() });
         }
         self.accept(inputs)?;
-        self.rows.tick(inputs);
+        self.tick_row(inputs);
         for (o, &i) in out.iter_mut().zip(&self.program.inner.ir.outputs) {
             *o = self.rows.value(i);
         }
@@ -934,6 +1004,7 @@ impl Stream {
     /// start-up; it allocates.
     pub fn reserve_time_windows(&mut self, n: usize) {
         self.rows.reserve_time_windows(n);
+        self.reserve_event_windows(n);
     }
 
     /// The number of ticks this stream has accepted.
@@ -1012,6 +1083,7 @@ impl Stream {
             r.check(!last.is_nan(), "a NaN timestamp")?;
         }
         ir::load_ops(&mut stream.rows.ops, &mut r)?;
+        stream.restore_events(&mut r)?;
         r.finish()?;
         Ok(stream)
     }
@@ -1026,6 +1098,7 @@ impl Stream {
             w.f64(t);
         }
         ir::save_ops(&self.rows.ops, &mut w);
+        self.snapshot_events(&mut w);
         w.seal()
     }
 
@@ -1049,6 +1122,9 @@ impl Stream {
         if !inner.ir.tf.is_empty() {
             self.program.check_tick(inputs, &self.last_time, None)?;
         }
+        if let Some(ev) = &mut self.events {
+            ev.accept(&inner.ir, &inner.time_inputs, inputs, &self.last_time)?;
+        }
         for (&input, last) in inner.time_inputs.iter().zip(&mut self.last_time) {
             *last = inputs[input];
         }
@@ -1061,17 +1137,41 @@ impl Stream {
         let t = self.program.rows_of(columns, out_len.unwrap_or(columns.first().map_or(0, |c| c.len()) * k))?;
         check_columns(&self.program.inner.time_inputs, columns, &self.last_time)?;
         self.program.check_timeframes(columns, &self.last_time)?;
+        if let Some(ev) = &self.events {
+            // each row joined to the event inputs (design 0023, §3.1), from the stream's last row
+            let inner = &self.program.inner;
+            let mut last = self.last_time.clone();
+            let mut row = vec![0.0f64; columns.len()];
+            for i in 0..t {
+                for (r, c) in row.iter_mut().zip(columns) {
+                    *r = c[i];
+                }
+                ev.check_row(&inner.ir, &inner.time_inputs, &row, &last, i)?;
+                for (l, &input) in last.iter_mut().zip(&inner.time_inputs) {
+                    *l = row[input];
+                }
+            }
+        }
         Ok(t)
     }
 
     /// Run `t` checked rows, calling `each(rows, i)` after row `i`.
     fn feed(&mut self, columns: &[&[f64]], t: usize, mut each: impl FnMut(&stream::Rows, usize)) {
         let mut row = vec![0.0f64; columns.len()];
+        let mut last = self.last_time.clone();
         for i in 0..t {
             for (r, c) in row.iter_mut().zip(columns) {
                 *r = c[i];
             }
-            self.rows.tick(&row);
+            if let Some(ev) = &mut self.events {
+                let inner = &self.program.inner;
+                // checked by `rows_of_history`
+                let _ = ev.accept(&inner.ir, &inner.time_inputs, &row, &last);
+                for (l, &input) in last.iter_mut().zip(&inner.time_inputs) {
+                    *l = row[input];
+                }
+            }
+            self.tick_row(&row);
             each(&self.rows, i);
         }
         for (&input, last) in self.program.inner.time_inputs.iter().zip(&mut self.last_time) {
@@ -1108,6 +1208,8 @@ pub struct PanelStream {
     /// The latest accepted value of each timestamp input, per lane.
     last_time: Vec<Vec<f64>>,
     ticks: u64,
+    /// The event inputs' state (design 0023); `None` for a program without one.
+    events: Option<Box<event_api::PanelEvents>>,
 }
 
 #[deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
@@ -1152,6 +1254,18 @@ impl PanelStream {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn update(&mut self, values: &[f64], presence: &[bool], out: &mut [f64]) -> Result<(), TickError> {
+        self.update_listings(values, presence, &[], out)
+    }
+
+    /// [`PanelStream::update`] for a program with event inputs whose new lanes take listings (design 0023, D7):
+    /// `listings` pairs a new lane (one this cross-section adds) with a listing ([`PanelStream::push_listing`]),
+    /// whose events become the lane's, all visible on its first row; those listings are removed (the others
+    /// move down). Besides `update`'s checks, rejected before anything changes: a present lane's row that its
+    /// event inputs can't join ([`TickError::EventRow`]), a cross-section a global input can't step on
+    /// ([`TickError::GlobalEventRows`]), and a listing given to a lane that isn't new, or twice
+    /// ([`TickError::BadListing`]).
+    pub fn update_listings(&mut self, values: &[f64], presence: &[bool], listings: &[(usize, usize)],
+                           out: &mut [f64]) -> Result<(), TickError> {
         let inner = &self.program.inner;
         let (n_in, k, lanes) = (inner.inputs.len(), inner.outputs.len(), presence.len());
         if lanes < self.rows.lanes() {
@@ -1182,17 +1296,30 @@ impl PanelStream {
                 self.program.check_tick(&values[lane * n_in..(lane + 1) * n_in], last, Some(lane))?;
             }
         }
+        self.accept_events(values, presence, listings)?;
+        let n_time = self.program.inner.time_inputs.len();
         while self.rows.lanes() < lanes {
+            let lane = self.rows.lanes();
             self.rows.add_lane();
-            self.last_time.push(vec![f64::NEG_INFINITY; inner.time_inputs.len()]);
+            self.last_time.push(vec![f64::NEG_INFINITY; n_time]);
+            let sources = listings.iter().find(|&&(l, _)| l == lane).and_then(|&(_, j)| self.listing_sources(j));
+            self.add_lane_events(sources);
         }
+        self.retire_listings(listings);
+        let inner = &self.program.inner;
         for (lane, _) in presence.iter().enumerate().filter(|(_, &p)| p) {
             for (t, &input) in inner.time_inputs.iter().enumerate() {
                 self.last_time[lane][t] = values[lane * n_in + input];
             }
         }
-        self.rows.tick(values, presence);
+        self.advance_events(values, presence);
+        match &self.events {
+            Some(ev) => self.rows.tick(ev.row_values(), presence),
+            None => self.rows.tick(values, presence),
+        }
+        self.done_events(presence);
         self.ticks += 1;
+        let inner = &self.program.inner;
         for (lane, &p) in presence.iter().enumerate() {
             for (j, &node) in inner.ir.outputs.iter().enumerate() {
                 out[lane * k + j] = if p { self.rows.value(lane, node) } else { f64::NAN };
@@ -1205,6 +1332,7 @@ impl PanelStream {
     pub fn add_lane(&mut self) -> usize {
         self.rows.add_lane();
         self.last_time.push(vec![f64::NEG_INFINITY; self.program.inner.time_inputs.len()]);
+        self.add_lane_events(None);
         self.rows.lanes() - 1
     }
 
@@ -1248,6 +1376,7 @@ impl PanelStream {
     /// every lane added later (see [`Stream::reserve_time_windows`]).
     pub fn reserve_time_windows(&mut self, n: usize) {
         self.rows.reserve_time_windows(n);
+        self.reserve_event_windows(n);
     }
 
     /// The panel's exact state as bytes: a snapshot, as [`Stream::snapshot`].
@@ -1297,7 +1426,9 @@ impl PanelStream {
                 r.check(!last.is_nan(), "a NaN timestamp")?;
             }
             ir::load_ops(panel.rows.lane_ops_mut(lane), &mut r)?;
+            panel.restore_lane_events(lane, &mut r)?;
         }
+        panel.restore_events(&mut r)?;
         panel.rows.load_cross(&mut r)?;
         r.finish()?;
         Ok(panel)
@@ -1314,7 +1445,9 @@ impl PanelStream {
                 w.f64(t);
             }
             ir::save_ops(self.rows.lane_ops(lane), &mut w);
+            self.snapshot_lane_events(lane, &mut w);
         }
+        self.snapshot_events(&mut w);
         self.rows.save_cross(&mut w);
         w.seal()
     }
@@ -1402,9 +1535,11 @@ impl fmt::Display for LoadError {
                 write!(f, "unsupported IR version {found}: this engine reads IR {min} to {max}")?;
                 let reserved = (*min..=*max).contains(found) && ir::RESERVED_VERSIONS.contains(found);
                 if reserved {
-                    // a number another design holds (IR 17, 18): no released engine reads it yet
-                    write!(f, " except {}, which are reserved for designs this engine doesn't have yet",
-                           ir::RESERVED_VERSIONS.map(|v| v.to_string()).join(" and "))?;
+                    // a number another design holds (IR 18): no released engine reads it yet
+                    let one = ir::RESERVED_VERSIONS.len() == 1;
+                    write!(f, " except {}, which {} reserved for {} this engine doesn't have yet",
+                           ir::RESERVED_VERSIONS.map(|v| v.to_string()).join(" and "),
+                           if one { "is" } else { "are" }, if one { "a design" } else { "designs" })?;
                 }
                 if let Some(w) = writer {
                     write!(f, "; the file was written by {w}")?;
@@ -1605,6 +1740,152 @@ pub enum TickError {
         /// The bar length, in microseconds.
         bar: f64,
     },
+    /// Design 0023: no event input with this index (or the program has none).
+    NoEventInput {
+        /// The index given.
+        input: usize,
+        /// The program's event inputs.
+        inputs: usize,
+    },
+    /// An event with the wrong number of values ([`EventInput::values`]), or a table with the wrong number of
+    /// field columns.
+    EventValues {
+        /// The event input.
+        input: usize,
+        /// The number it takes.
+        expected: usize,
+        /// The number given.
+        got: usize,
+    },
+    /// An event's `known_at` is NaN, infinite, not a whole number of microseconds, or beyond 2^53 with the
+    /// input's delay.
+    EventTime {
+        /// The event input.
+        input: usize,
+        /// For a table, the row; `None` for a push.
+        row: Option<usize>,
+        /// The rejected `known_at`.
+        known_at: f64,
+    },
+    /// A push's `known_at` is before the last one pushed to the same input (and lane): within one input and
+    /// instrument, events are pushed in order of `known_at`.
+    EventTimeWentBack {
+        /// The event input.
+        input: usize,
+        /// The last `known_at` pushed, in µs.
+        last: f64,
+        /// The rejected one.
+        got: f64,
+    },
+    /// A revision lower than one already pushed (or earlier in the table) for the same period.
+    EventRevision {
+        /// The event input.
+        input: usize,
+        /// For a table, the row; `None` for a push.
+        row: Option<usize>,
+        /// The period.
+        period: f64,
+        /// The highest revision so far.
+        last: f64,
+        /// The rejected one.
+        got: f64,
+    },
+    /// The event input's queue is full: the rows haven't taken its events yet. Reserve more with
+    /// [`Stream::reserve_events`].
+    EventQueueFull {
+        /// The event input.
+        input: usize,
+        /// The queue's capacity.
+        capacity: usize,
+    },
+    /// A panel push for the wrong lane: a per-instrument input needs one of the lanes (an instrument with no
+    /// lane yet takes [`PanelStream::push_listing`]), a global input none.
+    EventLane {
+        /// The event input.
+        input: usize,
+        /// The lane given.
+        lane: Option<usize>,
+        /// The panel's lanes.
+        lanes: usize,
+    },
+    /// No listing with this number ([`PanelStream::push_listing`]).
+    NoListing {
+        /// The listing given.
+        listing: usize,
+        /// How many there are.
+        listings: usize,
+    },
+    /// [`PanelStream::update_listings`]: a listing given to a lane this cross-section doesn't add, a lane or a
+    /// listing given twice, or a listing that doesn't exist.
+    BadListing {
+        /// The lane.
+        lane: usize,
+        /// The listing.
+        listing: usize,
+    },
+    /// A row its event input can't join (design 0023, §3.1); see [`EventRowReason`].
+    EventRow {
+        /// The event input.
+        event: usize,
+        /// Its timestamp input.
+        input: usize,
+        /// The lane, for a panel.
+        lane: Option<usize>,
+        /// For history, the row (a panel's grid row); `None` for a single tick.
+        row: Option<usize>,
+        /// The previous row's timestamp (`-inf` for none).
+        last: f64,
+        /// The rejected timestamp.
+        got: f64,
+        /// Why.
+        reason: EventRowReason,
+    },
+    /// A cross-section a global event input can't step on (design 0023, D7); see [`GlobalEventReason`].
+    GlobalEventRows {
+        /// The event input.
+        event: usize,
+        /// Why.
+        reason: GlobalEventReason,
+    },
+    /// A backtest of a program with event inputs needs one table per input ([`Program::backtest_events`]);
+    /// [`Program::backtest`] and the other backtests take none.
+    EventTables {
+        /// The program's event inputs.
+        expected: usize,
+        /// The tables given.
+        got: usize,
+    },
+    /// An event table's columns have different lengths.
+    EventColumnLength {
+        /// The event input.
+        event: usize,
+        /// The column: a field's index, then the period, the revision and the lanes.
+        column: usize,
+        /// The length of `known_at`.
+        expected: usize,
+        /// This column's length.
+        got: usize,
+    },
+    /// An event table's lane column on a panel: an event for a lane outside the panel (`lane` `usize::MAX`: a
+    /// per-instrument input's table without one on a panel, or one with lanes on a single instrument or for a
+    /// global input).
+    EventTableLane {
+        /// The event input.
+        event: usize,
+        /// The row.
+        row: usize,
+        /// Its lane.
+        lane: usize,
+        /// The panel's lanes.
+        lanes: usize,
+    },
+    /// An event's `period` is NaN, for an input that declares one.
+    EventPeriod {
+        /// The event input.
+        event: usize,
+        /// For a table, the row; `None` for a push.
+        row: Option<usize>,
+    },
 }
 
 impl fmt::Display for TickError {
@@ -1689,6 +1970,123 @@ impl fmt::Display for TickError {
                 write!(f, " comes {:.0} us after the previous one ({last:.0} us), closer than a timeframe's bar \
                            ({bar:.0} us), which would close its bars early", got - last)
             }
+            TickError::NoEventInput { input, inputs } => {
+                write!(f, "no event input {input}: the program has {inputs}")
+            }
+            TickError::EventValues { input, expected, got } => {
+                write!(f, "an event of event input {input} takes {expected} values (its fields, then its period and \
+                           revision if declared), got {got}")
+            }
+            TickError::EventTime { input, row, known_at } => {
+                write!(f, "event input {input}")?;
+                if let Some(row) = row {
+                    write!(f, " at row {row}")?;
+                }
+                write!(f, ": `known_at` must be whole microseconds below 2^53 (with the delay), not {known_at}")
+            }
+            TickError::EventTimeWentBack { input, last, got } => write!(
+                f,
+                "event input {input}: `known_at` went back ({got:.0} us after {last:.0} us); within one input and \
+                 instrument, events are pushed in order of `known_at`"
+            ),
+            TickError::EventRevision { input, row, period, last, got } => {
+                write!(f, "event input {input}")?;
+                if let Some(row) = row {
+                    write!(f, " at row {row}")?;
+                }
+                write!(f, ": `revision` goes down within the period {period:.0} ({got} after {last})")
+            }
+            TickError::EventQueueFull { input, capacity } => write!(
+                f,
+                "event input {input}'s queue is full ({capacity} events not yet visible): reserve more with \
+                 `reserve_events`"
+            ),
+            TickError::EventLane { input, lane: Some(lane), lanes } => write!(
+                f,
+                "event input {input} can't take an event for lane {lane}: it is global (push it without a lane), \
+                 or the panel has {lanes} lanes (an instrument with no lane yet takes `push_listing`)"
+            ),
+            TickError::EventLane { input, lane: None, .. } => {
+                write!(f, "event input {input} is per instrument: push its events to a lane, or a listing")
+            }
+            TickError::NoListing { listing, listings } => {
+                write!(f, "no listing {listing}: there are {listings}")
+            }
+            TickError::BadListing { lane, listing } => write!(
+                f,
+                "listing {listing} for lane {lane}: a listing goes to a lane the cross-section adds, once"
+            ),
+            TickError::EventRow { event, input, lane, row, last, got, reason } => {
+                write!(f, "timestamp input {input}")?;
+                if let Some(lane) = lane {
+                    write!(f, " of lane {lane}")?;
+                }
+                if let Some(row) = row {
+                    write!(f, " at row {row}")?;
+                }
+                match reason {
+                    EventRowReason::TooClose { bar } => write!(
+                        f,
+                        " comes {:.0} us after the previous one ({last:.0} us), closer than event input {event}'s \
+                         bar ({bar:.0} us): a longer bar would make events visible early", got - last
+                    ),
+                    EventRowReason::CalendarRange { lo, hi } => write!(
+                        f,
+                        " ({got:.0} us) is outside event input {event}'s session calendar, which covers {lo:.0} to \
+                         {hi:.0} us"
+                    ),
+                    EventRowReason::OutsideSession => write!(
+                        f,
+                        " ({got:.0} us) is outside every session of event input {event}'s calendar: with \
+                         `bar=\"session\"` rows start inside their session"
+                    ),
+                    EventRowReason::SameSession => write!(
+                        f,
+                        " ({got:.0} us) is in the same session as the previous row ({last:.0} us): \
+                         `bar=\"session\"` declares one row per session"
+                    ),
+                }
+            }
+            TickError::GlobalEventRows { event, reason } => {
+                write!(f, "the global event input {event} is one state for every instrument, so ")?;
+                match reason {
+                    GlobalEventReason::EndsDiffer => {
+                        write!(f, "the instruments of a cross-section must end their rows at the same time")
+                    }
+                    GlobalEventReason::StartsDiffer => write!(
+                        f,
+                        "the instruments of a cross-section must start their rows at the same time (the program \
+                         reads its `at_open` values)"
+                    ),
+                    GlobalEventReason::NotAfter => {
+                        write!(f, "each cross-section must end its rows after the previous one's")
+                    }
+                }
+            }
+            TickError::EventTables { expected, got } => write!(
+                f,
+                "the program has {expected} event inputs, but {got} event tables were given (use \
+                 `backtest_events` for a program with event inputs)"
+            ),
+            TickError::EventColumnLength { event, column, expected, got } => write!(
+                f,
+                "event input {event}'s table: column {column} has {got} rows, not {expected} as `known_at`"
+            ),
+            TickError::EventTableLane { event, row, lane, lanes } => {
+                if *lane == usize::MAX {
+                    write!(f, "event input {event}'s table: a per-instrument input on a panel gives each event's \
+                               lane, and no other table does")
+                } else {
+                    write!(f, "event input {event}'s table: row {row} is for lane {lane}, outside the panel's \
+                               {lanes} lanes")
+                }
+            }
+            TickError::EventPeriod { event, row: Some(row) } => {
+                write!(f, "event input {event}'s table: `period` is NaN at row {row}")
+            }
+            TickError::EventPeriod { event, row: None } => {
+                write!(f, "an event of event input {event} needs its `period`, the end of the period it describes")
+            }
         }
     }
 }
@@ -1705,3 +2103,5 @@ mod portfolio_tests;
 mod tf_tests;
 #[cfg(test)]
 mod rolling_tests;
+#[cfg(test)]
+mod events_tests;

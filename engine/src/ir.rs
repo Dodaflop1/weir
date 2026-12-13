@@ -4,6 +4,8 @@
 use crate::broker::{self, Broker};
 use crate::calendar::{self, Table};
 use crate::cs::{Cs, CsOp};
+use crate::events::{Bar, EvRead, EventDecl, FieldDecl, Need, Periods, AGE, ARRIVED, COUNT, HELD, LIMIT,
+                    MAX_PERIODS_AGO, NEW_COUNT, NEW_SUM, TAG_PERIODS};
 use crate::kernels::{BarsSince, BinOp, CumExt, CumProd, CumSum, Ema, ExpStats, FFill, Fixed, IntRollSum, Lag,
                      Overflow, Retick, RollArgExt, RollCount, RollExt, RollSum, RollVar, Stateful, Tf, TickScale,
                      TimeEma, TimeExt, TimeSum, TimeVar, Timed, UnOp, ValueWhen, MAX_OCCURRENCE, NAN, TAG_VALUEWHEN,
@@ -39,9 +41,11 @@ use crate::stream::run_row;
 /// set, three more params and args, and 22 outputs. IR 16 is IR 15 plus
 /// margin and financing brokers (design 0022, `broker::MARGIN_VERSION`): bits
 /// 2 and 3 of the flag word, each with its params, args and outputs. IR 17
-/// and 18 are reserved for other designs (event inputs, design 0023; adjusted
-/// prices, design 0020) and refused as unsupported versions (`RESERVED_VERSIONS`).
-/// IR 19 adds brokers with entry orders (design 0036, phase 1,
+/// adds event inputs (design 0023, phase 3, `EVENTS_VERSION`): `event`,
+/// `field` and `evprog` lines before `nodes`, the `ev` read in the main
+/// program and `evper` in event programs. IR 18 is reserved for adjusted
+/// prices (design 0020) and refused as an unsupported version
+/// (`RESERVED_VERSIONS`). IR 19 adds brokers with entry orders (design 0036, phase 1,
 /// `broker::ENTRY_ORDERS_VERSION`; like every feature, they need a file of at
 /// least that version): bit 7 of the flag word, two more params
 /// (the stop type and `expire`), two more args (the stop level and `cancel`)
@@ -59,7 +63,10 @@ use crate::stream::run_row;
 pub(crate) const MIN_VERSION: u32 = 1;
 pub(crate) const MAX_VERSION: u32 = 22;
 /// Versions between `MIN_VERSION` and `MAX_VERSION` this engine doesn't read: numbers other designs hold.
-pub(crate) const RESERVED_VERSIONS: [u32; 2] = [17, 18];
+pub(crate) const RESERVED_VERSIONS: [u32; 1] = [18];
+
+/// The first version with event inputs (design 0023, phase 3).
+pub(crate) const EVENTS_VERSION: u32 = 17;
 
 /// The most inputs a program may have (far above what any signal declares).
 pub(crate) const MAX_INPUTS: usize = 1 << 16;
@@ -151,6 +158,8 @@ pub(crate) enum Op {
     Co(Box<Co>, usize, usize, Option<usize>),
     /// `valuewhen` (design 0040): the condition, then the value it captures.
     When(Box<ValueWhen>, usize, usize),
+    /// `evper` (design 0023, §3.5), in an event program only: the value, then its period.
+    Per(Box<Periods>, usize, usize),
     /// A stateful node on a higher timeframe (design 0018, D7): it steps only
     /// on the rows where its gate is true, and holds its outputs in between.
     Gated(Box<Gated>),
@@ -236,7 +245,7 @@ fn pure_body(ops: &[Op], k: usize) -> Option<Vec<Ins>> {
             Op::Bin(b, x, y) => Ins::Bin(b, d, x, y),
             Op::Where(c, x, y) => Ins::Where(d, c, x, y),
             Op::St(..) | Op::Fixed(..) | Op::Tw(..) | Op::Scan(_) | Op::Slot(_) | Op::Broker(_) | Op::Cs(_)
-            | Op::Portfolio(_) | Op::Tf(..) | Op::Gated(_) | Op::Co(..) | Op::When(..) => {
+            | Op::Portfolio(_) | Op::Tf(..) | Op::Gated(_) | Op::Co(..) | Op::When(..) | Op::Per(..) => {
                 return None
             }
         });
@@ -370,6 +379,7 @@ fn tag(op: &Op) -> u8 {
         Op::Tf(..) => Tf::TAG,
         Op::Co(k, ..) => k.tag(),
         Op::When(..) => TAG_VALUEWHEN,
+        Op::Per(..) => TAG_PERIODS,
         Op::Gated(g) => tag(&g.op),
         Op::Input(_) | Op::Const(_) | Op::Un(..) | Op::Bin(..) | Op::Where(..) | Op::Slot(_) | Op::Cs(_) => 0,
     }
@@ -400,6 +410,7 @@ fn save_op(op: &Op, w: &mut Writer) {
         Op::Tf(k, ..) => k.save(w),
         Op::Co(k, ..) => k.save(w),
         Op::When(k, ..) => k.save(w),
+        Op::Per(k, ..) => k.save(w),
         Op::Gated(g) => {
             save_op(&g.op, w);
             w.f64s(&g.held);
@@ -430,6 +441,7 @@ fn load_op(op: &mut Op, r: &mut Reader) -> Result<(), SnapshotError> {
         Op::Tf(k, ..) => k.load(r)?,
         Op::Co(k, ..) => k.load(r)?,
         Op::When(k, ..) => k.load(r)?,
+        Op::Per(k, ..) => k.load(r)?,
         Op::Gated(g) => {
             load_op(&mut g.op, r)?;
             r.f64s_into(&mut g.held)?;
@@ -484,6 +496,17 @@ pub(crate) struct Ir {
     pub lanes: bool,
     /// The timeframes' checks, per timestamp input (design 0018).
     pub tf: Vec<TfCheck>,
+    /// The event inputs (design 0023), in order.
+    pub events: Vec<EventDecl>,
+    /// The main program's `ev` reads: read j is input column `n_inputs + j`.
+    pub reads: Vec<EvRead>,
+}
+
+impl Ir {
+    /// Values per row the nodes read: the program's inputs, then one per `ev` read (design 0023).
+    pub(crate) fn width(&self) -> usize {
+        self.n_inputs + self.reads.len()
+    }
 }
 
 fn window(params: &[f64], line: usize) -> Res<usize> {
@@ -510,24 +533,44 @@ fn parse_usize(tok: Option<&str>, what: &str, ln: usize) -> Res<usize> {
     tok.ok_or_else(|| perr(ln, format!("missing {what}")))?.parse().map_err(|_| perr(ln, format!("bad {what}")))
 }
 
+/// Where node lines are parsed (design 0023): the main program, which may read
+/// event inputs through `ev` lines (`reads` collects them; `evlens` are the
+/// event programs' lengths, whose nodes they name), an event program
+/// (`event`: exactly `limit` nodes, `evper` allowed, nothing that steps on
+/// the bars), or a scan body inside either.
+pub(crate) struct Scope<'a> {
+    reads: Option<&'a mut Vec<EvRead>>,
+    evlens: &'a [usize],
+    event: bool,
+    limit: Option<usize>,
+}
+
 /// Parse node lines until `end` ("output"/"outputs" at top level, "yield" in
-/// a scan body). Returns the ops and the indices listed on the end line.
+/// a scan body), or, in an event program, until it has `scope.limit` nodes.
+/// Returns the ops and the indices listed on the end line.
 /// `tables` are the program's calendar tables (IR 12), which `tf` nodes name.
-fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, version: u32, tables: &[Table])
-             -> Res<(Vec<Op>, Vec<usize>)> {
+fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, version: u32, tables: &[Table],
+             scope: &mut Scope) -> Res<(Vec<Op>, Vec<usize>)> {
     if depth > MAX_DEPTH {
         return Err(perr(0, format!("scan bodies nested more than {MAX_DEPTH} deep")));
     }
     let mut ops: Vec<Op> = Vec::new();
     loop {
-        let (ln, line) = lines.next().ok_or_else(|| perr(0, format!("IR ended before `{end}`")))?;
+        if scope.limit == Some(ops.len()) {
+            check_slots(&ops)?;
+            return Ok((ops, Vec::new()));
+        }
+        let (ln, line) = lines.next().ok_or_else(|| match scope.limit {
+            Some(_) => perr(0, "IR ended inside an event program (`evprog`)"),
+            None => perr(0, format!("IR ended before `{end}`")),
+        })?;
         let ln = ln + 1;
         let mut tok = line.split_whitespace();
         let head = match tok.next() {
             Some(head) => head,
             None => continue, // blank lines are filtered out before this
         };
-        if head == end || (end == "output" && head == "outputs") {
+        if scope.limit.is_none() && (head == end || (end == "output" && head == "outputs")) {
             let count = if head == "output" { 1 } else { parse_usize(tok.next(), "output count", ln)? };
             if count == 0 {
                 return Err(perr(ln, format!("`{head}` needs at least one index")));
@@ -563,6 +606,27 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
         let np = parse_usize(tok.next(), "param count", ln)?;
         if np > line.len() {
             return Err(perr(ln, format!("{np} params is more than the line holds")));
+        }
+        if scope.event && (matches!(head, "broker" | "portfolio" | "tf") || CS_OPS.contains(&head)) {
+            return Err(perr(ln, format!("`{head}` in an event program: an event program steps once per event, \
+                                         on its fields alone (W0224)")));
+        }
+        if head == "ev" {
+            // design 0023: a read of an event input, which becomes the input column after the program's own
+            let params = (0..np).map(|_| tok.next().ok_or_else(|| perr(ln, "missing param"))?.parse::<f64>()
+                .map_err(|_| perr(ln, "bad param"))).collect::<Res<Vec<f64>>>()?;
+            if tok.next().is_some() {
+                return Err(perr(ln, "unexpected tokens after an `ev` line's params"));
+            }
+            let reads = match (&mut scope.reads, depth) {
+                (Some(reads), 0) => reads,
+                _ => return Err(perr(ln, "`ev` outside the main program: an event program or a scan body reads \
+                                          its own inputs (W0224)")),
+            };
+            let rd = make_ev(&args, &params, scope.evlens, version, ln)?;
+            reads.push(rd);
+            ops.push(Op::Input(n_inputs + reads.len() - 1));
+            continue;
         }
         let op = {
             let tokens = (0..np).map(|_| tok.next().ok_or_else(|| perr(ln, "missing param")));
@@ -609,6 +673,11 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
                     Op::Portfolio(Box::new(Portfolio::new(&args, &params).map_err(|e| perr(ln, e))?))
                 } else if head == "tf" {
                     make_tf(&args, &params, &ops, tables, depth, version, ln)?
+                } else if head == "evper" {
+                    if !scope.event || depth > 0 {
+                        return Err(perr(ln, "`evper` outside an event program: periods are on the event clock"));
+                    }
+                    make_evper(&args, &params, ln)?
                 } else if ROLLING_OPS.contains(&head) {
                     make_rolling(head, &args, &params, version, ln)?
                 } else if OPERATORS_OPS.contains(&head) {
@@ -625,7 +694,9 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
                                 _ => return Err(perr(ln, "`scan` must be followed by `{`")),
                             }
                             let n_body = k + args.len();
-                            let (body, yields) = parse_ops(lines, n_body, "yield", depth + 1, version, tables)?;
+                            let mut inner = Scope { reads: None, evlens: scope.evlens, event: scope.event, limit: None };
+                            let (body, yields) = parse_ops(lines, n_body, "yield", depth + 1, version, tables,
+                                                           &mut inner)?;
                             if yields.len() != k {
                                 return Err(perr(ln, format!("scan has {k} state variables but its body yields {}",
                                                             yields.len())));
@@ -665,6 +736,7 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
         // IR 12: `on <node>` gates a stateful node (design 0018); earlier versions ignore trailing tokens, as they did
         let op = if version >= TIMEFRAMES_VERSION {
             match tok.next() {
+                Some("on") if scope.event => return Err(perr(ln, "`on` in an event program: it steps once per event")),
                 Some("on") => {
                     let g = parse_usize(tok.next(), "gate", ln)?;
                     if tok.next().is_some() {
@@ -732,6 +804,209 @@ fn make_tf(a: &[usize], p: &[f64], ops: &[Op], tables: &[Table], depth: usize, v
         Some(tables[table as usize].clone())
     };
     Ok(Op::Tf(Box::new(Tf::new(kind, mode == 1.0, period, origin, bar, table)), a[0], a[1]))
+}
+
+/// A whole number of microseconds below 2^53 in magnitude, at least `min`.
+fn whole_us(v: f64, min: f64) -> bool {
+    v >= min && v.fract() == 0.0 && v.abs() < LIMIT
+}
+
+/// An `ev` read (design 0023, §5.2): no args; params `(input, kind, node, n, mode)`: `kind` 0 `held`, 1 `age`,
+/// 2 `count`, 3 `arrived`, 4 `new_count`, 5 `new_sum`; `node` the event-program node `held` and `new_sum` read,
+/// -1 for the others; `n` the window of `count` in µs (0 for all), 0 for the others; `mode` 0 (plain) or 1
+/// (`at_open`).
+fn make_ev(a: &[usize], p: &[f64], evlens: &[usize], version: u32, ln: usize) -> Res<EvRead> {
+    if version < EVENTS_VERSION {
+        return Err(perr(ln, format!("`ev` needs IR {EVENTS_VERSION} or later (this file is IR {version})")));
+    }
+    if !a.is_empty() || p.len() != 5 {
+        return Err(perr(ln, "`ev` takes no args and 5 params (input, kind, node, n, mode)"));
+    }
+    let (k, kind, node, n, mode) = (p[0], p[1], p[2], p[3], p[4]);
+    if !(whole_us(k, 0.0) && (k as usize) < evlens.len()) {
+        return Err(perr(ln, format!("`ev`: event input {k} is not declared")));
+    }
+    let input = k as usize;
+    if !(whole_us(kind, 0.0) && kind <= f64::from(NEW_SUM)) {
+        return Err(perr(ln, format!("`ev`: unknown kind {kind} (0 to 5)")));
+    }
+    let kind = kind as u8;
+    let node = if kind == HELD || kind == NEW_SUM {
+        if !(whole_us(node, 0.0) && (node as usize) < evlens[input]) {
+            return Err(perr(ln, format!("`ev`: node {node} is not in event input {input}'s program")));
+        }
+        node as usize
+    } else if node == -1.0 {
+        usize::MAX
+    } else {
+        return Err(perr(ln, format!("`ev`: kind {kind} reads no node (-1), found {node}")));
+    };
+    let window = kind == COUNT && whole_us(n, 0.0);
+    if !(window || n == 0.0) {
+        return Err(perr(ln, format!("`ev`: invalid window {n} (whole microseconds for `count`, 0 otherwise)")));
+    }
+    if !(mode == 0.0 || mode == 1.0) {
+        return Err(perr(ln, format!("`ev`: mode {mode} (0: plain; 1: at_open)")));
+    }
+    debug_assert!(matches!(kind, HELD | AGE | COUNT | ARRIVED | NEW_COUNT | NEW_SUM));
+    Ok(EvRead { input, kind, node, n, mode: mode as usize })
+}
+
+/// `evper` (design 0023, §3.5), in an event program: args `(x, period)`; params `(n, which)`: the period `n`
+/// before the newest (0 to 10,000), its first print (`which` 0) or its latest revision (1).
+fn make_evper(a: &[usize], p: &[f64], ln: usize) -> Res<Op> {
+    if a.len() != 2 || p.len() != 2 {
+        return Err(perr(ln, "`evper` takes 2 args (x, period) and 2 params (n, which)"));
+    }
+    if !(whole_us(p[0], 0.0) && p[0] <= MAX_PERIODS_AGO as f64) {
+        return Err(perr(ln, format!("`evper`: invalid n {} (0 to {MAX_PERIODS_AGO} periods)", p[0])));
+    }
+    if !(p[1] == 0.0 || p[1] == 1.0) {
+        return Err(perr(ln, format!("`evper`: which {} (0: first print; 1: latest revision)", p[1])));
+    }
+    Ok(Op::Per(Box::new(Periods::new(p[0] as usize, p[1] as usize)), a[0], a[1]))
+}
+
+/// The lines of one event input (design 0023, §5.2), from its `event` line (`line`, at `ln`) to the end of its
+/// event program: `event <k> <name> scope <instrument|global> bar <us | session calendar <id>> delay <us>
+/// period <0|1> revision <0|1> fields <n> [t <input>]`, then `n` lines `field <k> <j> <name> <unit> [time]
+/// [tick=p/q]`, then `evprog <k> <m>` and its `m` nodes, whose inputs are the fields, then `e`, then `period`.
+fn parse_event(ln: usize, line: &str, lines: &mut Lines, k: usize, version: u32, tables: &[Table]) -> Res<EventDecl> {
+    if version < EVENTS_VERSION {
+        return Err(perr(ln, format!("`event` needs IR {EVENTS_VERSION} or later (this file is IR {version})")));
+    }
+    let shape = "expected `event <k> <name> scope <instrument|global> bar <us | session calendar <id>> delay <us> \
+                 period <0|1> revision <0|1> fields <n> [t <input>]`";
+    let mut tok = line.split_whitespace().skip(1);
+    let found = parse_usize(tok.next(), "event id", ln)?;
+    if found != k {
+        return Err(perr(ln, format!("expected `event {k}`, found `event {found}`: number the inputs in order")));
+    }
+    let name = token(tok.next(), "event input name", ln)?.to_string();
+    let word = |tok: &mut dyn Iterator<Item = &str>, w: &str| -> Res<()> {
+        if tok.next() == Some(w) { Ok(()) } else { Err(perr(ln, shape)) }
+    };
+    word(&mut tok, "scope")?;
+    let global = match tok.next() {
+        Some("instrument") => false,
+        Some("global") => true,
+        _ => return Err(perr(ln, shape)),
+    };
+    word(&mut tok, "bar")?;
+    let number = |t: Option<&str>| -> Res<f64> {
+        t.ok_or_else(|| perr(ln, shape))?.parse::<f64>().map_err(|_| perr(ln, shape))
+    };
+    let bar = match tok.next() {
+        Some("session") => {
+            if tok.next() != Some("calendar") {
+                return Err(perr(ln, shape));
+            }
+            let id = parse_usize(tok.next(), "calendar id", ln)?;
+            Bar::Session(tables.get(id).cloned().ok_or_else(|| perr(ln, format!("calendar table {id} is not defined")))?)
+        }
+        t => {
+            let b = number(t)?;
+            if !whole_us(b, 1.0) {
+                return Err(perr(ln, format!("invalid bar {b} (whole microseconds, at least 1)")));
+            }
+            Bar::Fixed(b)
+        }
+    };
+    if tok.next() != Some("delay") {
+        return Err(perr(ln, shape));
+    }
+    let delay = number(tok.next())?;
+    if !whole_us(delay, 0.0) {
+        return Err(perr(ln, format!("invalid delay {delay} (whole microseconds, at least 0)")));
+    }
+    let flag = |tok: &mut dyn Iterator<Item = &str>, w: &str| -> Res<bool> {
+        if tok.next() != Some(w) {
+            return Err(perr(ln, shape));
+        }
+        match tok.next() {
+            Some("0") => Ok(false),
+            Some("1") => Ok(true),
+            _ => Err(perr(ln, shape)),
+        }
+    };
+    let period = flag(&mut tok, "period")?;
+    let revision = flag(&mut tok, "revision")?;
+    if revision && !period {
+        return Err(perr(ln, "`revision 1` needs `period 1`: a revision is of a period"));
+    }
+    if tok.next() != Some("fields") {
+        return Err(perr(ln, shape));
+    }
+    let nf = parse_usize(tok.next(), "field count", ln)?;
+    if nf == 0 || nf > MAX_INPUTS {
+        return Err(perr(ln, format!("an event input has 1 to {MAX_INPUTS} fields, not {nf}")));
+    }
+    let (t_input, t_named) = match tok.next() {
+        None => (usize::MAX, false),
+        Some("t") => (parse_usize(tok.next(), "time input", ln)?, true),
+        Some(_) => return Err(perr(ln, shape)),
+    };
+    if tok.next().is_some() {
+        return Err(perr(ln, shape));
+    }
+    let mut fields: Vec<FieldDecl> = Vec::new();
+    for j in 0..nf {
+        let (fl, l) = lines.next().ok_or_else(|| perr(0, "IR ended inside an event input's `field` lines"))?;
+        let fl = fl + 1;
+        let mut tok = l.split_whitespace();
+        if tok.next() != Some("field") {
+            return Err(perr(fl, format!("expected `field {k} {j} <name> <unit>`")));
+        }
+        let (fk, fj) = (parse_usize(tok.next(), "event id", fl)?, parse_usize(tok.next(), "field index", fl)?);
+        if fk != k || fj != j {
+            return Err(perr(fl, format!("expected `field {k} {j}`, found `field {fk} {fj}`: declare them in order")));
+        }
+        let fname = token(tok.next(), "field name", fl)?;
+        let unit = token(tok.next(), "field unit", fl)?;
+        let (mut time, mut tick) = (false, None);
+        for f in tok {
+            match f {
+                "time" if !time => time = true,
+                _ if f.starts_with("tick=") && tick.is_none() => tick = Some(decl_tick(&f[5..], fl)?),
+                _ => return Err(perr(fl, format!("unknown field flag `{f}` (expected `time` or `tick=p/q`)"))),
+            }
+        }
+        if time && tick.is_some() {
+            return Err(perr(fl, "a time field can't have a tick"));
+        }
+        if fields.iter().any(|f| f.name == fname) {
+            return Err(perr(fl, format!("field `{fname}` is declared twice")));
+        }
+        fields.push(FieldDecl { name: fname.to_string(), unit: unit.to_string(), time, tick });
+    }
+    let (pl, l) = lines.next().ok_or_else(|| perr(0, "IR ended before an event input's `evprog` line"))?;
+    let pl = pl + 1;
+    let mut tok = l.split_whitespace();
+    if tok.next() != Some("evprog") || parse_usize(tok.next(), "event id", pl)? != k {
+        return Err(perr(pl, format!("expected `evprog {k} <nodes>`")));
+    }
+    let m = parse_usize(tok.next(), "node count", pl)?;
+    if tok.next().is_some() {
+        return Err(perr(pl, format!("expected `evprog {k} <nodes>`")));
+    }
+    let mut scope = Scope { reads: None, evlens: &[], event: true, limit: Some(m) };
+    let (ops, _) = parse_ops(lines, nf + 2, "", 0, version, tables, &mut scope)?;
+    Ok(EventDecl { name, global, bar, delay, period, revision, fields, t_input, t_named, ops, needs: [None, None] })
+}
+
+/// What each visibility of each event input keeps, from the main program's reads (`event_read_needs` in Python).
+fn event_needs(events: &mut [EventDecl], reads: &[EvRead]) {
+    for rd in reads {
+        let need = events[rd.input].needs[rd.mode].get_or_insert_with(Need::default);
+        if rd.kind == NEW_SUM && !need.sums.contains(&rd.node) {
+            need.sums.push(rd.node);
+            need.sums.sort_unstable();
+        }
+        if rd.kind == COUNT && rd.n != 0.0 && !need.windows.contains(&rd.n) {
+            need.windows.push(rd.n);
+            need.windows.sort_by(f64::total_cmp);
+        }
+    }
 }
 
 /// One of design 0019's ops (§5.2): IR 14.
@@ -1223,6 +1498,7 @@ pub(crate) fn parse(text: &str) -> Result<Ir, ParseOutcome> {
     let mut ir = parse_body(&mut rest, version).map_err(ParseOutcome::Parse)?;
     if let Some(d) = &decls {
         check_decls(d, &ir, &lines).map_err(ParseOutcome::Parse)?;
+        event_times(d, &mut ir, &lines).map_err(ParseOutcome::Parse)?;
     }
     ir.decls = decls;
     ir.fingerprint = fingerprint;
@@ -1409,6 +1685,32 @@ fn check_decls(d: &Decls, ir: &Ir, lines: &[(usize, &str)]) -> Res<()> {
     Ok(())
 }
 
+/// Each event input's timestamp input (design 0023, §3.1): the one its line names, which must be declared
+/// `time`, else the program's only `time` input.
+fn event_times(d: &Decls, ir: &mut Ir, lines: &[(usize, &str)]) -> Res<()> {
+    let line_of = |k: usize| {
+        lines.iter().find(|(_, l)| {
+            let mut t = l.split_whitespace();
+            t.next() == Some("event") && t.next() == Some(&k.to_string()[..])
+        }).map_or(0, |(ln, _)| ln + 1)
+    };
+    let times: Vec<usize> = d.inputs.iter().enumerate().filter(|(_, i)| i.time).map(|(i, _)| i).collect();
+    for (k, ev) in ir.events.iter_mut().enumerate() {
+        if ev.t_named {
+            if !times.contains(&ev.t_input) {
+                return Err(perr(line_of(k), format!("event input `{}` joins to input {}, which isn't declared `time`",
+                                                    ev.name, ev.t_input)));
+            }
+        } else if let [t] = times[..] {
+            ev.t_input = t;
+        } else {
+            return Err(perr(line_of(k), format!("event input `{}` needs `t <input>`: the program has {} `time` \
+                                                 inputs", ev.name, times.len())));
+        }
+    }
+    Ok(())
+}
+
 fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
     let (il, inputs_line) = lines.next().ok_or(perr(0, "IR has no `inputs` line"))?;
     let mut tok = inputs_line.split_whitespace();
@@ -1453,12 +1755,28 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
         tables.push(parse_calendar(cl + 1, l, lines, tables.len())?);
         next = lines.next();
     }
+    // IR 17: the event inputs, each with its event program (design 0023, §5.2)
+    let mut events: Vec<EventDecl> = Vec::new();
+    while let Some((el, l)) = next {
+        if l.split_whitespace().next() != Some("event") {
+            break;
+        }
+        events.push(parse_event(el + 1, l, lines, events.len(), version, &tables)?);
+        next = lines.next();
+    }
     match next {
         Some((_, l)) if l.split_whitespace().next() == Some("nodes") => {}
         Some((nl, _)) => return Err(perr(nl + 1, "IR has no `nodes` line")),
         None => return Err(perr(0, "IR has no `nodes` line")),
     }
-    let (ops, outputs) = parse_ops(lines, n_inputs, "output", 0, version, &tables)?;
+    if version < DECLS_VERSION && !events.is_empty() {
+        return Err(perr(0, "event inputs need declarations"));
+    }
+    let evlens: Vec<usize> = events.iter().map(|e| e.ops.len()).collect();
+    let mut reads = Vec::new();
+    let mut scope = Scope { reads: Some(&mut reads), evlens: &evlens, event: false, limit: None };
+    let (ops, outputs) = parse_ops(lines, n_inputs, "output", 0, version, &tables, &mut scope)?;
+    event_needs(&mut events, &reads);
     if let Some((ln, l)) = lines.next() {
         return Err(perr(ln + 1, format!("unexpected line after the output line: {:?}", l.trim())));
     }
@@ -1495,7 +1813,8 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
         last_use[o] = usize::MAX;
     }
     let tf = tf_checks(&ops);
-    Ok(Ir { version, decls: None, fingerprint: 0, n_inputs, ops, outputs, last_use, lanes: lanes_line.is_some(), tf })
+    Ok(Ir { version, decls: None, fingerprint: 0, n_inputs, ops, outputs, last_use, lanes: lanes_line.is_some(), tf,
+            events, reads })
 }
 
 /// What the timeframes of a program need checked before any kernel steps
@@ -1548,7 +1867,7 @@ pub(crate) fn args_of(op: &Op) -> Vec<usize> {
         Op::Broker(b) => b.args().to_vec(),
         Op::Cs(c) => c.args.to_vec(),
         Op::Portfolio(p) => p.args.to_vec(),
-        Op::Tf(_, x, t) | Op::When(_, x, t) => vec![*x, *t],
+        Op::Tf(_, x, t) | Op::When(_, x, t) | Op::Per(_, x, t) => vec![*x, *t],
         Op::Co(_, y, x, t) => std::iter::once(*y).chain(std::iter::once(*x)).chain(*t).collect(),
         Op::Gated(g) => {
             let mut a = args_of(&g.op);
