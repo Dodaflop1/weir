@@ -308,6 +308,13 @@ impl TickScale {
 
     /// `ticks * p / q`, rounded once. `ticks` is at most 2^64 in magnitude
     /// (a difference of two `i64` tick counts), so the product fits in 117 bits.
+    /// A tick count that may be fractional as a price, `(v * p) / q` in floats (design 0039, §3.2's `price(v)` of
+    /// a ticked cost series; `engine_py.series_price`).
+    #[inline]
+    pub(crate) fn count_to_price(&self, v: f64) -> f64 {
+        (v * self.p as f64) / self.q as f64
+    }
+
     pub(crate) fn ticks_to_price(&self, ticks: i128) -> f64 {
         let numerator = ticks * i128::from(self.p);
         if (-i128::from(MAX_TICKS)..=i128::from(MAX_TICKS)).contains(&numerator) {

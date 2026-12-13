@@ -305,6 +305,21 @@ pub(crate) enum Bug {
     FloorLostOnUpdate,
     /// The best price on the fill bar counting the bar's extreme from before the fill.
     BestBeforeFill,
+    // cost series (design 0039 phase 2, §8)
+    /// A cost series read at the fill bar's own close (lookahead) instead of the value latched at the close before.
+    SeriesReadAtFillBar,
+    /// An invalid series value latched as 0.
+    InvalidLatchedAsZero,
+    /// Warm-up bars before a series' first valid value counted as held.
+    WarmupCountedAsHeld,
+    /// The cost scale applied to the constant percents instead of the series.
+    ScaleOnConstants,
+    /// A timetable read at the bar's end for every fill.
+    TimetableAtBarEnd,
+    /// A series field's latch left out of snapshots.
+    CostLatchNotSaved,
+    /// A resting entry filled while a cost was older than `max_age`.
+    StaleRestFills,
 }
 
 #[cfg(test)]

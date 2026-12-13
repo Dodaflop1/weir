@@ -135,13 +135,19 @@ pub enum Kind {
     Management,
     /// A panel strategy with a trade-management broker per lane and the account totals (IR 22).
     PanelManagement,
+    /// A strategy whose broker has cost series (IR 23, design 0039 phase 2): bit 10 of the flag word, series from
+    /// any node, a timetable over a daily table now and then, `max_age`, a scale, and the other blocks now and then.
+    CostSeries,
+    /// A panel strategy with a cost-series broker per lane and the account totals (IR 23).
+    PanelCostSeries,
 }
 
-pub const KINDS: [Kind; 21] = [Kind::Signal, Kind::Strategy, Kind::Panel, Kind::PanelStrategy, Kind::Portfolio,
+pub const KINDS: [Kind; 23] = [Kind::Signal, Kind::Strategy, Kind::Panel, Kind::PanelStrategy, Kind::Portfolio,
                                Kind::Timeframe, Kind::PanelTimeframe, Kind::Rolling, Kind::PanelRolling,
                                Kind::Capacity, Kind::PanelCapacity, Kind::Margin, Kind::PanelMargin,
                                Kind::EntryOrders, Kind::PanelEntryOrders, Kind::Operators, Kind::PanelOperators,
-                               Kind::PercentCosts, Kind::PanelPercentCosts, Kind::Management, Kind::PanelManagement];
+                               Kind::PercentCosts, Kind::PanelPercentCosts, Kind::Management, Kind::PanelManagement,
+                               Kind::CostSeries, Kind::PanelCostSeries];
 
 /// Where `random_rows` starts an IR 12 golden (15 January 2024): inside every golden's calendar.
 const GOLDEN_TF_T0: f64 = 1.7052768e15;
@@ -193,6 +199,8 @@ struct Gen<'a> {
     percent: bool,
     /// Brokers have trade management (IR 22, design 0036 phase 2).
     management: bool,
+    /// Brokers have cost series (IR 23, design 0039 phase 2).
+    series: bool,
 }
 
 impl Gen<'_> {
@@ -396,7 +404,7 @@ impl Gen<'_> {
     /// nodes, the tick pair always, the flag word and the cap, `k` and the
     /// open reference). Returns its first node and its output count.
     fn broker(&mut self, args: &[usize]) -> (usize, usize) {
-        if self.margin || self.entry_orders || self.percent || self.management {
+        if self.margin || self.entry_orders || self.percent || self.management || self.series {
             return self.margin_broker(args);
         }
         if self.capacity {
@@ -484,7 +492,10 @@ impl Gen<'_> {
     /// more slots (3 more with capacity too). With trade management (IR 22, design 0036 phase 2), bit 9 always
     /// and the others now and then, its activation level and offset from any nodes, and 2 more slots.
     fn margin_broker(&mut self, args: &[usize]) -> (usize, usize) {
-        let flags = if self.management {
+        let flags = if self.series {
+            // now and then with trade management too (design 0036 phase 2's block before this one's)
+            1024 | [0, 0, 256, 1, 4, 128, 257, 384, 512, 640, 516][self.rng.below(11)]
+        } else if self.management {
             512 | [0, 0, 1, 4, 8, 12, 128, 129, 256, 133][self.rng.below(10)]
         } else if self.percent {
             256 | [0, 0, 1, 4, 8, 128, 129, 141][self.rng.below(8)]
@@ -513,6 +524,32 @@ impl Gen<'_> {
         }
         if flags & 512 != 0 {
             extra.extend([self.any(), self.any()]);
+        }
+        // cost series: each field a constant, a series from any node (1) or the daily timetable (3), at least one
+        let mut kinds = [0usize; 4];
+        if flags & 1024 != 0 {
+            while kinds.iter().all(|k| *k == 0) {
+                for k in kinds.iter_mut() {
+                    *k = [0, 1, 1, 3][self.rng.below(4)];
+                }
+            }
+            for k in kinds {
+                if k == 1 {
+                    extra.push(self.any());
+                }
+            }
+            if kinds.contains(&3) {
+                extra.push(self.time_node);
+                if self.tables.is_empty() {
+                    // one hour a day (from midnight UTC) at the timetable's second value, else its first, for
+                    // 100,000 days from 1970
+                    let mut tt = "timetable 0 0 8640000000000000 0 2 1 7\nvalues 0.01 0.05\noffset 0 0".to_string();
+                    for d in 0..7u64 {
+                        tt.push_str(&format!("\npart {} {} 1", d * 86_400_000_000, d * 86_400_000_000 + 3_600_000_000));
+                    }
+                    self.tables.push(tt);
+                }
+            }
         }
         let ticked = self.rng.below(3) == 0;
         let r = &mut *self.rng;
@@ -577,13 +614,26 @@ impl Gen<'_> {
             let off = if be_stop == 1 { r.below(level) } else { 0 };
             block.extend([fill_bar, trail, act, be_stop, off].map(|v| format!("{:?}", v as f64)));
         }
+        if flags & 1024 != 0 {
+            let mut b = vec![*r.pick(&[1.0, 2.0, 0.0]), *r.pick(&[0.0, 0.0, 1.0, 3.0])];
+            if !kinds.contains(&1) {
+                b[1] = 0.0; // max_age needs a series
+            }
+            for (j, k) in kinds.iter().enumerate() {
+                let k = if *k == 1 && j < 2 && ticked && r.below(2) == 0 { 2 } else { *k }; // tick counts now and then
+                b.extend([k as f64, if k == 3 { 0.0 } else { -1.0 }]);
+            }
+            block.extend(b.iter().map(|v| format!("{v:?}")));
+        }
         let two_exits = (policy == 1 && moc == 1) || flags & 1 != 0 || (policy == 1 && flags & 4 != 0)
             || (policy == 1 && fill_bar == 1);
+        let costbits = flags & (256 | 1024) != 0;
         let n_out = if two_exits { 18 } else { 15 } + [(1, 4), (4, 5), (8, 4), (128, 3)].iter()
             .filter(|(bit, _)| flags & bit != 0).map(|(_, n)| n).sum::<usize>()
-            + if flags & 256 != 0 { if two_exits { 3 } else { 2 } } else { 0 }
-            + if flags & 257 == 257 { 3 } else { 0 }
-            + if flags & 512 != 0 { 2 } else { 0 };
+            + if costbits { if two_exits { 3 } else { 2 } } else { 0 }
+            + if costbits && flags & 1 != 0 { 3 } else { 0 }
+            + if flags & 512 != 0 { 2 } else { 0 }
+            + if flags & 1024 != 0 { kinds.iter().filter(|k| **k != 0).count() + 3 } else { 0 };
         let args_s: Vec<String> = args.iter().chain(&extra).map(usize::to_string).collect();
         let p_s: Vec<String> = p.iter().map(|v| format!("{v:?}")).collect();
         let tick = if ticked { "1 100" } else { "0 0" };
@@ -808,11 +858,13 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
     let entry_orders = matches!(kind, Kind::EntryOrders | Kind::PanelEntryOrders);
     let percent = matches!(kind, Kind::PercentCosts | Kind::PanelPercentCosts);
     let management = matches!(kind, Kind::Management | Kind::PanelManagement);
+    let series = matches!(kind, Kind::CostSeries | Kind::PanelCostSeries);
     let strategy = matches!(kind, Kind::Strategy | Kind::PanelStrategy | Kind::Portfolio) || capacity || margin
-        || entry_orders || percent || management;
+        || entry_orders || percent || management || series;
     let panel = matches!(kind, Kind::Panel | Kind::PanelStrategy | Kind::Portfolio | Kind::PanelTimeframe
                                | Kind::PanelRolling | Kind::PanelCapacity | Kind::PanelMargin | Kind::PanelEntryOrders
-                               | Kind::PanelOperators | Kind::PanelPercentCosts | Kind::PanelManagement);
+                               | Kind::PanelOperators | Kind::PanelPercentCosts | Kind::PanelManagement
+                               | Kind::PanelCostSeries);
     let rolling = matches!(kind, Kind::Rolling | Kind::PanelRolling);
     // percent costs with design 0040's operators now and then: both in one IR 21 program
     let operators = matches!(kind, Kind::Operators | Kind::PanelOperators) || percent;
@@ -820,7 +872,7 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
     let n_values = if strategy { 4 } else { 1 + rng.below(3) };
     let mut g = Gen { rng, lines: Vec::new(), n: 0, time_node: n_values, panel, two_exits: false, ticked: false, tf,
                       fresh: false, tables: Vec::new(), n_tables: 0, node_line: Vec::new(), rolling, operators,
-                      capacity, margin, entry_orders, percent, management };
+                      capacity, margin, entry_orders, percent, management, series };
     for c in 0..=n_values {
         g.push(format!("input 0 1 {c}.0"));
     }
@@ -840,7 +892,7 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
         let (b, n_out) = g.broker(&args);
         let mut outs: Vec<usize> = (b..b + n_out).collect();
         if matches!(kind, Kind::PanelStrategy | Kind::PanelCapacity | Kind::PanelMargin | Kind::PanelEntryOrders
-                          | Kind::PanelPercentCosts | Kind::PanelManagement) {
+                          | Kind::PanelPercentCosts | Kind::PanelManagement | Kind::PanelCostSeries) {
             let (e1, e2) = (g.nan_const(), g.nan_const());
             let sleeves = 1 + g.rng.below(6);
             outs.push(g.push(format!("cs_account 3 {} {e1} {e2} 2 {sleeves}.0 10000.0", b + 3)));
@@ -857,6 +909,7 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
     };
     let version = match kind {
         Kind::Management | Kind::PanelManagement => 22,
+        Kind::CostSeries | Kind::PanelCostSeries => 23,
         Kind::PercentCosts | Kind::PanelPercentCosts => 21,
         Kind::Operators | Kind::PanelOperators => 20,
         Kind::EntryOrders | Kind::PanelEntryOrders => 19,

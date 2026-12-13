@@ -2491,7 +2491,7 @@ def tf_spacing(ir) -> list:
 def tf_tables(ir) -> list:
     """``[(input index, table)]``: the calendar tables the timeframes read, per
     timestamp input. A row outside a table's range is an error (§3.7)."""
-    from .calendars import get_table
+    from .calendars import get_table, get_timetable
     out, seen = [], set()
     for n in ir.nodes:
         if n.op == "tf" and len(n.params) > 5 and n.params[5] >= 0.0:
@@ -2499,6 +2499,19 @@ def tf_tables(ir) -> list:
             if key not in seen:
                 seen.add(key)
                 out.append((key[0], get_table(key[1])))
+        elif n.op == "broker" and broker_cost_series(n.params):  # design 0039, D5: a cost timetable's range
+            kinds = series_kinds(n.params)
+            if SERIES_TIMETABLE not in [k for k, _ in kinds]:
+                continue
+            t = ir.nodes[n.args[broker_blocks(n.params)[FLAG_COST_SERIES][1] + series_arg_count(n.params) - 1]]
+            if t.op != "input":
+                continue
+            for k, tid in kinds:
+                if k == SERIES_TIMETABLE:
+                    key = (int(t.params[0]), ("timetable", int(tid)))
+                    if key not in seen:
+                        seen.add(key)
+                        out.append((key[0], get_timetable(tid)))  # it has a table's range interface
     return out
 
 
@@ -2597,6 +2610,8 @@ def tf_checks(ir, columns) -> None:
             check_spacing(columns[i], bar, ir.inputs[i][0])
         check_tf_range(ir, columns)
         warn_straddling(ir, columns)
+    elif ir.timetables:
+        check_tf_range(ir, columns)
 
 
 def tf_panel_checks(ir, columns, presence, rows=None, present=None) -> None:
@@ -2610,6 +2625,8 @@ def tf_panel_checks(ir, columns, presence, rows=None, present=None) -> None:
                 check_spacing(np.asarray(columns[i])[p, lane], bar, f"{ir.inputs[i][0]}` of lane `{lane}")
         check_tf_range(ir, columns, presence, rows)
         warn_straddling(ir, columns, presence, rows)
+    elif ir.timetables:
+        check_tf_range(ir, columns, presence, rows)
 
 
 def tf_long_checks(ir, columns, t, lane, N, cells=None, present=None) -> None:
@@ -2626,6 +2643,10 @@ def tf_long_checks(ir, columns, t, lane, N, cells=None, present=None) -> None:
         long_rows = np.arange(len(t)) if cells is None else cells
         check_tf_range(ir, columns, cells=long_rows, key=key)
         warn_straddling(ir, columns, labels=long_rows, key=key)
+    elif ir.timetables:
+        t, lane = np.asarray(t, dtype=np.intp), np.asarray(lane, dtype=np.intp)
+        long_rows = np.arange(len(t)) if cells is None else cells
+        check_tf_range(ir, columns, cells=long_rows, key=t.astype(np.int64) * max(N, 1) + lane)
 
 
 def spacing_error(name, row, bar, gap) -> ValueError:
@@ -2865,16 +2886,20 @@ FILL_BAR_REVERSE_CAPACITY = ("fill-bar brackets with \"reverse\" are not support
 # The broker flag word (design 0022, §5.1): param 17 when present. Bit 0 is capacity (design 0021), bit 2 margin
 # and bit 3 financing (design 0022); bits 1 and 4 belong to design 0020, 5 and 6 are reserved for design 0026;
 # bit 7 is the entry orders of design 0036 (stop and stop-limit entries, expiry, cancel); bit 8 the percent costs
-# of design 0039 (`slippage_pct`, `half_spread_pct`); bit 9 design 0036's trade management (phase 2).
+# of design 0039 (`slippage_pct`, `half_spread_pct`); bit 9 design 0036's trade management (phase 2); bit 10
+# design 0039's cost series (phase 2: costs given as series or timetables, `max_age`).
 FLAG_WORD, FLAG_CAPACITY, FLAG_MARGIN, FLAG_FINANCING, FLAG_ENTRY_ORDERS, FLAG_PERCENT_COSTS = 17, 1, 4, 8, 128, 256
 FLAG_MANAGEMENT = 512  # bit 9: design 0036's trade management (fill-bar brackets, `trail()`, `Breakeven(moves="stop")`)
-FLAG_KNOWN = FLAG_CAPACITY | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS | FLAG_PERCENT_COSTS | FLAG_MANAGEMENT
-FLAG_RESERVED = ~((1 << 10) - 1)  # bits 10 and up must be 0 (bits 1, 4, 5 and 6 belong to designs 0020 and 0026)
-FLAG_ORDER = (FLAG_CAPACITY, FLAG_MARGIN, FLAG_FINANCING, FLAG_ENTRY_ORDERS, FLAG_PERCENT_COSTS, FLAG_MANAGEMENT)
+FLAG_COST_SERIES = 1024
+FLAG_KNOWN = (FLAG_CAPACITY | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS | FLAG_PERCENT_COSTS | FLAG_MANAGEMENT
+              | FLAG_COST_SERIES)
+FLAG_RESERVED = ~((1 << 11) - 1)  # bits 11 and up must be 0 (bits 1, 4, 5 and 6 belong to designs 0020 and 0026)
+FLAG_ORDER = (FLAG_CAPACITY, FLAG_MARGIN, FLAG_FINANCING, FLAG_ENTRY_ORDERS, FLAG_PERCENT_COSTS, FLAG_MANAGEMENT,
+              FLAG_COST_SERIES)
 CAPACITY_PARAMS = 21             # 15 + the tick pair + the flag word + 3
 # design 0022 (§5.1): each set bit's params, args and outputs follow in bit order
 BLOCK_PARAMS = {FLAG_CAPACITY: 3, FLAG_MARGIN: 6, FLAG_FINANCING: 5, FLAG_ENTRY_ORDERS: 2, FLAG_PERCENT_COSTS: 4,
-                FLAG_MANAGEMENT: 5}
+                FLAG_MANAGEMENT: 5, FLAG_COST_SERIES: 10}
 BLOCK_ARGS = {FLAG_CAPACITY: 3, FLAG_MARGIN: 2, FLAG_FINANCING: 3, FLAG_ENTRY_ORDERS: 2, FLAG_PERCENT_COSTS: 0,
               FLAG_MANAGEMENT: 2}
 CAPACITY_OUTPUT_NAMES = BROKER_OUTPUTS[18:22]
@@ -2896,6 +2921,20 @@ IMPACT_OUTPUT_NAMES = ("entry_impact", "exit_impact", "exit2_impact")
 # trade management (bit 9, design 0036 phase 2): the most favourable price since the fill (the trail's anchor,
 # §3.5) and the breakeven floor (D8). Only brokers with the bit have these columns.
 MANAGEMENT_OUTPUT_NAMES = ("best_price", "stop_floor")
+# cost series (bit 10, design 0039 phase 2). Params: the scale (0026's stresses), max_age (0: none), then for each
+# field, slippage, half spread, slippage percent and half-spread percent in that order, its kind (0 a constant,
+# not in the block; 1 a series in price units or percent; 2 a series in tick counts; 3 a timetable) and its
+# timetable's id (-1 for none). Args: each series field's series, in that order, then `t` (the bar's start) when
+# a timetable is used. Outputs: the value each field gives this bar's fills (a price, or a percent), then per bar
+# the series fields held at this close (W0970), and an entry refused because a series had no valid value yet
+# (W0971) or a value was older than max_age (W0972). Under either cost bit the per-slot adverse columns follow
+# the entry orders' outputs.
+COST_SERIES_FIELDS = ("slippage", "half_spread", "slippage_pct", "half_spread_pct")
+COST_VALUE_NAMES = tuple(f"cost_{n}" for n in COST_SERIES_FIELDS)
+COST_COUNT_NAMES = ("cost_held", "cost_unseen", "cost_stale")
+SERIES_KINDS = (0.0, 1.0, 2.0, 3.0)
+SERIES_TIMETABLE = 3.0
+MAX_AGE_LIMIT = float(1 << 32)
 FIRST_BLOCK_PARAM = 18
 YEAR_US_BROKER = 365.25 * 86_400_000_000.0  # design 0015's YEAR, shared by design 0022's accruals
 MIN_INITIAL = 1e-6                          # design 0022, §3.1: the smallest initial rate a series may give
@@ -2947,6 +2986,26 @@ def broker_fill_bar(params) -> bool:
     if not broker_management(params):
         return False
     return float(params[broker_blocks(params)[FLAG_MANAGEMENT][0]]) == 1.0
+def broker_cost_series(params) -> bool:
+    """Whether a broker reads costs as series or timetables (design 0039, phase 2: flag bit 10)."""
+    return bool(broker_flags(params) & FLAG_COST_SERIES)
+
+
+def broker_cost_bits(params) -> bool:
+    """Whether a broker has either cost bit (design 0039): its fills' adverse moves are outputs."""
+    return bool(broker_flags(params) & (FLAG_PERCENT_COSTS | FLAG_COST_SERIES))
+
+
+def series_kinds(params) -> tuple:
+    """A cost-series broker's kind and timetable id per field (slippage, half spread, their percents)."""
+    at = broker_blocks(params)[FLAG_COST_SERIES][0] + 2
+    return tuple((float(params[at + 2 * j]), float(params[at + 2 * j + 1])) for j in range(4))
+
+
+def series_arg_count(params) -> int:
+    """The series block's args: one per series field, and `t` with a timetable."""
+    kinds = [k for k, _ in series_kinds(params)]
+    return sum(k in (1.0, 2.0) for k in kinds) + (1 if SERIES_TIMETABLE in kinds else 0)
 
 
 def broker_blocks(params) -> dict:
@@ -2956,7 +3015,8 @@ def broker_blocks(params) -> dict:
     for bit in FLAG_ORDER:
         if flags & bit:
             out[bit] = (p, a)
-            p, a = p + BLOCK_PARAMS[bit], a + BLOCK_ARGS[bit]
+            if bit != FLAG_COST_SERIES:
+                p, a = p + BLOCK_PARAMS[bit], a + BLOCK_ARGS[bit]
     return out
 
 
@@ -2992,19 +3052,22 @@ def broker_output_names(params) -> tuple:
         names += FINANCING_OUTPUT_NAMES
     if broker_entry_orders(params):
         names += ENTRY_ORDER_OUTPUT_NAMES
-    if broker_percent_costs(params):
+    if broker_cost_bits(params):
         names += ADVERSE_OUTPUT_NAMES[:3 if broker_two_exits(params) else 2]
         if broker_capacity(params):  # a capacity broker always has two exit slots
             names += IMPACT_OUTPUT_NAMES
     if broker_management(params):
         names += MANAGEMENT_OUTPUT_NAMES
+    if broker_cost_series(params):
+        names += tuple(n for n, (k, _) in zip(COST_VALUE_NAMES, series_kinds(params)) if k != 0.0)
+        names += COST_COUNT_NAMES
     return names
 
 
 def broker_outputs(params) -> int:
     """The broker's output count: 15 or 18 (two exit slots), plus 4 with capacity, 5 with margin, 4 with
-    financing, 3 with entry orders, one per slot (2 or 3) with percent costs (3 more with capacity too), and 2
-    with trade management."""
+    financing, 3 with entry orders, one per slot (2 or 3) with a cost bit (3 more with capacity too), 2 with trade
+    management, then with cost series one per field it gives and 3 counts."""
     if not broker_flags(params):
         return TWO_EXIT_OUTPUTS if broker_two_exits(params) else ONE_EXIT_OUTPUTS
     return len(broker_output_names(params))
@@ -3113,6 +3176,23 @@ def percent_adverse(adv, off, fsum, r, tick, imp=0.0, checked=float) -> float:
     return checked(int(adv) + int(n))
 
 
+def series_adverse(adv, off, ser, fsum, r, tick, imp=0.0, checked=float) -> float:
+    """Design 0039, §3.2 with cost series (phase 2): ``ser`` is ``k * (S + H)`` (the scaled absolute series and
+    timetables, prices) and ``fsum`` ``(fs_c + fh_c) + k * (fs_s + fh_s)``. Off a grid ``(adv + ser) + r * fsum``;
+    on a grid ``adv`` plus the float part ``((off + ser) + r * fsum) + imp`` rounded up once, in ticks."""
+    if not tick:
+        return (adv + ser) + r * fsum
+    n = checked(cost_ticks(((off + ser) + r * fsum) + imp, tick))
+    if _isnan(n):
+        return NAN
+    return checked(int(adv) + int(n))
+
+
+def series_price(v, tick) -> float:
+    """A tick-count series value as a price, ``(v * p) / q`` (a fractional count too; §3.2's ``price(v)``)."""
+    return (v * tick[0]) / tick[1]
+
+
 def broker_costs(params) -> dict:
     """A broker's cost params, read from its line: the point value ``pv``, ``adv`` (param 5: whole ticks on a
     grid), the commission's ``rate``, ``unit`` and ``order``, ``tick`` (the pair ``(p, q)``, or ``()`` off a
@@ -3216,6 +3296,8 @@ class Broker:
         self.financing = bool(flags & FLAG_FINANCING)
         self.entry_orders = bool(flags & FLAG_ENTRY_ORDERS)
         self.pct = bool(flags & FLAG_PERCENT_COSTS)
+        self.series = bool(flags & FLAG_COST_SERIES)
+        self.costbits = self.pct or self.series
         self.blocks = broker_blocks(params)
         if flags:
             if len(params) != broker_param_count(params):
@@ -3283,6 +3365,46 @@ class Broker:
             self.fill_bar, self.trail, self.be_stop = fb == 1.0, tr == 1.0, bs == 1.0
             if self.fill_bar and self.capacity and self.policy != 0.0:
                 raise ValueError(FILL_BAR_REVERSE_CAPACITY)
+        # design 0039, phase 2: the cost series block
+        self.kinds = (0.0,) * 4
+        self.k_scale, self.max_age = 1.0, 0.0
+        if self.series:
+            at, a0 = self.blocks[FLAG_COST_SERIES]
+            self.k_scale, self.max_age = float(params[at]), float(params[at + 1])
+            if not (0.0 <= self.k_scale < math.inf):
+                raise ValueError(f"broker: invalid cost scale {self.k_scale} (finite, at least 0)")
+            if not (self.max_age == 0.0 or (1.0 <= self.max_age <= MAX_AGE_LIMIT
+                                              and self.max_age == math.floor(self.max_age))):
+                raise ValueError(f"broker: invalid max_age {self.max_age} (0 for none, else a whole number from 1 "
+                                 "to 2^32)")
+            kinds = series_kinds(params)
+            self.kinds = tuple(k for k, _ in kinds)
+            self.tables = [None] * 4
+            self.s_arg = [-1] * 4
+            arg = a0
+            for j, (k, tid) in enumerate(kinds):
+                if k not in SERIES_KINDS or (k == 2.0 and (not self.tick or j >= 2)) or \
+                        (k == SERIES_TIMETABLE) != (tid >= 0.0):
+                    raise ValueError(f"broker: invalid cost series kind {k} (timetable {tid}) for field {j}")
+                if k in (1.0, 2.0):
+                    self.s_arg[j] = arg
+                    arg += 1
+                elif k == SERIES_TIMETABLE:
+                    from .calendars import get_timetable
+                    tt = get_timetable(tid)
+                    if any(not (0.0 <= v < math.inf) or (j >= 2 and v >= 100.0) for v in tt.values):
+                        raise ValueError(f"broker: timetable {tid}'s values out of range for field {j}")
+                    self.tables[j] = tt
+            self.t_arg = arg if SERIES_TIMETABLE in self.kinds else -1
+            if self.max_age and not any(k in (1.0, 2.0) for k in self.kinds):
+                raise ValueError("broker: max_age without a cost series")
+            if not any(self.kinds):
+                raise ValueError("broker: a cost-series block with no series or timetable")
+        # per series field: the value latched at the last close with prices, whether one was ever valid, and the
+        # closes with prices since (§3.3); per step, the values this bar's fills read (`v_bar`), and a
+        # market-on-close's (`v_close`, a timetable with `bar=` read at the bar's end)
+        self.latched, self.seen, self.ages = [NAN] * 4, [False] * 4, [0.0] * 4
+        self.v_bar = self.v_close = self.v_fill = (0.0,) * 4
         self.fin = 0.0           # the open trade's financing so far (design 0022, D12)
         self.t_prev = NAN        # the last stepped bar's time
         self.g_skip = 0.0        # funding per unit on bars skipped since (a NaN price), charged on the next
@@ -3302,8 +3424,10 @@ class Broker:
             (names.index(n) for n in MARGIN_OUTPUT_NAMES) if self.margin else (-1,) * 5)
         self.o_funding = names.index("funding") if self.financing else -1
         self.o_entry_stop = names.index("entry_stop") if self.entry_orders else -1
-        self.o_adverse = names.index("entry_adverse") if self.pct else -1
-        self.o_impact = names.index("entry_impact") if self.pct and self.capacity else -1
+        self.o_adverse = names.index("entry_adverse") if self.costbits else -1
+        self.o_impact = names.index("entry_impact") if self.costbits and self.capacity else -1
+        self.o_cost = [names.index(n) if n in names else -1 for n in COST_VALUE_NAMES]
+        self.o_held = names.index("cost_held") if self.series else -1
         self.exits = 0           # exits filled in the current step (0, 1 or 2): picks the slot
         # design 0021: a rest is pending (an exit filled in part or not at all); per step, the units filled so
         # far (`u`, shared by every fill of the bar) and whether an exit was due on this bar
@@ -3494,8 +3618,8 @@ class Broker:
             part = 1.0  # a forced fill on a volume so small that u / W overflows: D3's floor, as with no volume
         # with percent costs, of |price(raw)| as a percent is (D2), so it is always a cost (§3.7); 0021's signed
         # price otherwise, as before
-        impact = (abs(self._price(raw)) if self.pct else self._price(raw)) * (self.k * math.sqrt(part))
-        if self.tick and not self.pct:
+        impact = (abs(self._price(raw)) if self.costbits else self._price(raw)) * (self.k * math.sqrt(part))
+        if self.tick and not self.costbits:
             return self.overflow.checked(level_to_ticks(impact, self.tick[0], self.tick[1], True))
         return impact  # with percent costs, a tick grid rounds it with them, once (design 0039, D9)
 
@@ -3506,7 +3630,7 @@ class Broker:
         if self.tick:
             if _isnan(imp):
                 return NAN, NAN
-            off = self._adverse(raw, imp) if self.pct else int(self.adv) + int(imp)
+            off = self._adverse(raw, imp) if self.costbits else int(self.adv) + int(imp)
             if _isnan(off):
                 return NAN, NAN
             off = int(off)
@@ -3518,7 +3642,7 @@ class Broker:
         """The money ``|q|`` units paid in impact (``money_move``'s formula on a tick grid; with percent costs
         the impact before the grid's round-up, a price)."""
         weight = abs(q) * self.pv
-        if not self.tick or self.pct:
+        if not self.tick or self.costbits:
             return weight * imp
         p, denom = self.tick
         return (weight * (int(imp) * p)) / denom
@@ -3530,10 +3654,68 @@ class Broker:
         part ``(A_s + A_h) + |price(raw)| * fsum``, plus 0021's impact before rounding (``imp``), rounded up once
         to whole ticks after 0002's snap and added to ``adv``'s whole ticks, checked against ±2^53 (NaN
         beyond)."""
-        if not self.pct:
+        if not self.costbits:
             return self.adv
         checked = self.overflow.checked if self.tick else float
-        return percent_adverse(self.adv, self.off, self.fsum, abs(self._price(raw)), self.tick, imp, checked)
+        if not self.series:
+            return percent_adverse(self.adv, self.off, self.fsum, abs(self._price(raw)), self.tick, imp, checked)
+        s, h, fs, fh = self.v_fill
+        k = self.k_scale
+        return series_adverse(self.adv, self.off, k * (s + h), self.fsum + k * (fs + fh), abs(self._price(raw)),
+                              self.tick, imp, checked)
+
+    # --- design 0039, phase 2: costs as series and timetables (§3.3, §3.4) -----------------
+    def _field_values(self, args, t_end=False):
+        """(S, H, fs, fh) for this bar's fills: a series field's value latched at the last close (a price, a tick
+        count converted, or a percent as a fraction), a timetable's at the bar's start (``t_end``: at its last
+        instant, for a market-on-close with ``bar=``), 0 for a constant field (its value is a param)."""
+        out = [0.0] * 4
+        t = args[self.t_arg] if self.t_arg >= 0 else NAN
+        for j, k in enumerate(self.kinds):
+            if k == 0.0:
+                continue
+            if k == SERIES_TIMETABLE:
+                tt = self.tables[j]
+                v = tt.at(t + (tt.bar_us - 1.0)) if t_end and tt.bar_us else tt.at(t)
+            else:
+                v = self.latched[j]
+                if k == 2.0:
+                    v = series_price(v, self.tick)
+            out[j] = v / 100.0 if j >= 2 else v
+        return tuple(out)
+
+    def _latch(self, args, out) -> None:
+        """At each close with prices, after the bar's fills (§3.3): each series field latches a valid value
+        (finite, at least 0, a percent below 100); an invalid one keeps the last valid value and ages it, and
+        before any valid value nothing moves (warm-up)."""
+        held = 0
+        for j, k in enumerate(self.kinds):
+            if k not in (1.0, 2.0):
+                continue
+            v = args[self.s_arg[j]]
+            if 0.0 <= v < math.inf and (j < 2 or v < 100.0):
+                self.latched[j], self.seen[j], self.ages[j] = v, True, 0.0
+            elif self.seen[j]:
+                self.ages[j] = self.ages[j] + 1.0
+                held += 1
+        out[self.o_held] = float(held)
+
+    def _cost_refused(self, out) -> bool:
+        """Whether this close's entry is refused (D4): a series field has had no valid value yet (W0971), or a
+        latched value is older than ``max_age`` (W0972); counted."""
+        series = [j for j, k in enumerate(self.kinds) if k in (1.0, 2.0)]
+        if any(not self.seen[j] for j in series):
+            out[self.o_held + 1] = 1.0
+            return True
+        if self._stale():
+            out[self.o_held + 2] = 1.0
+            return True
+        return False
+
+    def _stale(self) -> bool:
+        """Whether a series field's latched value is older than ``max_age`` (D4)."""
+        return bool(self.max_age) and any(self.ages[j] > self.max_age for j, k in enumerate(self.kinds)
+                                          if k in (1.0, 2.0))
 
     def _w(self, W, forced=False):
         """The extra arguments of ``_open`` / ``_close`` for a capacity broker (the reference volume, forced);
@@ -3737,7 +3919,7 @@ class Broker:
                                  else self._level(self.stop_mode, self.pend_stop, side, fill, self._stop_up(side)))
                 self.target = self._level(self.target_mode, self.pend_target, side, fill, self._target_up(side))
             out[4], out[12] = fill, q
-            if self.pct:
+            if self.costbits:
                 out[self.o_adverse] = adverse
             if self.o_impact >= 0:
                 out[self.o_impact] = imp
@@ -3798,7 +3980,7 @@ class Broker:
             self.cash = 0.0
         if self.capacity:
             out[19 if slot == 5 else 20] = q
-        if self.pct:
+        if self.costbits:
             out[self.o_adverse + (1 if slot == 5 else 2)] = adverse
         if self.o_impact >= 0:
             out[self.o_impact + (1 if slot == 5 else 2)] = imp
@@ -3829,12 +4011,19 @@ class Broker:
             out += [self.cum_funding, self.cum_borrow, self.cum_carry, 0.0]
         if self.entry_orders:
             out += [self.pend_trigger, self._bars_left(), 0.0]  # entry_stop, entry_bars_left, stop_limit_refused
-        if self.pct:
+        if self.costbits:
             out += [NAN] * (3 if self.two_exits else 2)  # entry_adverse, exit_adverse (, exit2_adverse)
             if self.capacity:
                 out += [NAN] * 3  # entry_impact, exit_impact, exit2_impact
         if self.management:
             out += [self.best, self.floor]  # best_price, stop_floor
+        if self.series:
+            self.v_bar = self.v_fill = self._field_values(args)
+            self.v_close = self._field_values(args, True) if self.moc else self.v_bar
+            for j, k in enumerate(self.kinds):  # the values this bar's fills read, as prices and percents
+                if k != 0.0:
+                    out.append(self.v_bar[j] * 100.0 if j >= 2 else self.v_bar[j])
+            out += [0.0, 0.0, 0.0]  # cost_held, cost_unseen, cost_stale
         self.exits = 0
         if _isnan(o) or _isnan(h) or _isnan(l) or _isnan(c):
             out[9] = 1.0 if self.pend_exit else 0.0
@@ -3878,6 +4067,10 @@ class Broker:
                         out[18] = r
                 self.pend = 0.0
             u_open = self.qty
+        elif self.pend != 0.0 and self.qty == 0.0 and self.series and self._stale():
+            # design 0039, D4: while a cost is older than max_age a resting entry is a new trade that can't open:
+            # it keeps resting (its age still counts at the close), and the bar is counted (W0972)
+            out[self.o_held + 2] = 1.0
         elif self.pend != 0.0 and self.qty == 0.0:  # a resting entry: a limit, a stop or a stop-limit
             side = self.pend
             raw = self._rest_fill(o, h, l)
@@ -3928,7 +4121,9 @@ class Broker:
         # 2. the close
         moc = not _isnan(on_close) and on_close != 0.0
         if moc and self.qty != 0.0:
+            self.v_fill = self.v_close
             self._close(c, CLOSE, out, *self._w(w_bar, delist))  # a delisting close is forced (D7)
+            self.v_fill = self.v_bar
 
         # design 0022, §3.2 step 4: financing, charged at the close
         if self.financing:
@@ -4004,6 +4199,8 @@ class Broker:
             cancel_in = args[ea + 1]
             if self._rests() and not _isnan(cancel_in) and cancel_in != 0.0:
                 self._drop_rest()
+        if self.series:  # design 0039, §3.3: after every fill of the bar, before this close's requests
+            self._latch(args, out)
         resting_type = self.entry_type != 0.0 or self.stop_type != 0.0
         if not _isnan(entry) and entry != 0.0 and not self.exiting:  # an exit in progress finishes first (D5)
             side = 1.0 if entry > 0.0 else -1.0
@@ -4013,6 +4210,9 @@ class Broker:
                 # design 0022 (D9): a NaN borrow rate at the decision close means the instrument can't be borrowed:
                 # the short entry is refused (a reversal too: the long is kept), and counted
                 out[self.o_funding + 3] = 1.0
+            elif self.series and (resting_type or held == 0.0 or (self.policy == 1.0 and held != side)) \
+                    and self._cost_refused(out):
+                pass  # design 0039, D4: no entry without a valid cost, nor with one older than max_age
             elif resting_type:  # a limit, stop or stop-limit rests even while in a position, and fills once flat
                 self._place_rest(side, limit_in, args, out, stop_in, target_in)
             elif held == 0.0 or (self.policy == 1.0 and held != side):
@@ -4170,6 +4370,13 @@ class Broker:
             w.bool(self.trail_on)
             w.f64(self.trail_d)
             w.f64(self.floor)
+        for j in self._series_fields():  # design 0039, §3.3: each series field's latch
+            w.f64(self.latched[j])
+            w.f64(self.ages[j])
+            w.bool(self.seen[j])
+
+    def _series_fields(self) -> list:
+        return [j for j, k in enumerate(self.kinds) if k in (1.0, 2.0)]
 
     def load(self, r) -> None:
         for name in self._STATE:
@@ -4191,6 +4398,11 @@ class Broker:
             self.trail_on = r.bool()
             self.trail_d, self.floor = r.f64(), r.f64()
             r.check(self.trail or not self.trail_on, "a trail on a broker without one")
+        for j in self._series_fields():
+            self.latched[j], self.ages[j], self.seen[j] = r.f64(), r.f64(), r.bool()
+            v, a = self.latched[j], self.ages[j]
+            ok = (0.0 <= v < math.inf and (j < 2 or v < 100.0)) if self.seen[j] else (_isnan(v) and a == 0.0)
+            r.check(ok and 0.0 <= a < 2.0 ** 53 and a == math.floor(a), "a broker's cost latch out of range")
 
     _MARGIN_STATE = ("i_l", "i_s", "m_l", "m_s")  # the rates read at the last close
     _FINANCING_STATE = ("fin", "t_prev", "g_skip", "cum_funding", "cum_borrow", "cum_carry")

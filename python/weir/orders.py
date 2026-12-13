@@ -45,13 +45,17 @@ BROKER_TYPES = (Volume, Price, Notional, Notional, Price, Price, Ratio, Notional
 # design 0039's per-slot columns, only on a broker with the percent bit: the adverse moves (on a tick grid in ticks,
 # converted at the outputs like every price) and, with capacity, the impacts (already prices: `FLOAT_PRICES`)
 PERCENT_COLUMNS = engine_py.ADVERSE_OUTPUT_NAMES + engine_py.IMPACT_OUTPUT_NAMES
-FLOAT_PRICES = frozenset(engine_py.IMPACT_OUTPUT_NAMES)
+# design 0039, phase 2: the value each cost field gives a bar's fills (prices, then percents), and three counts
+SERIES_COLUMNS = engine_py.COST_VALUE_NAMES + engine_py.COST_COUNT_NAMES
+COST_COLUMNS = PERCENT_COLUMNS + SERIES_COLUMNS
+FLOAT_PRICES = frozenset(engine_py.IMPACT_OUTPUT_NAMES + engine_py.COST_VALUE_NAMES[:2])
 # design 0036 phase 2's columns, only on a broker with the management bit: the best price since the fill and the
 # breakeven floor (on a tick grid in ticks, converted at the outputs)
 MANAGEMENT_COLUMNS = engine_py.MANAGEMENT_OUTPUT_NAMES
-OWN_COLUMNS = frozenset(PERCENT_COLUMNS + MANAGEMENT_COLUMNS)  # columns only the brokers with their bit have
+OWN_COLUMNS = frozenset(COST_COLUMNS + MANAGEMENT_COLUMNS)  # columns only the brokers with their bit have
 BROKER_TYPE = {**dict(zip(engine_py.BROKER_OUTPUTS, BROKER_TYPES)),
-               **{n: Price for n in PERCENT_COLUMNS + MANAGEMENT_COLUMNS}}
+               **{n: Price for n in PERCENT_COLUMNS + MANAGEMENT_COLUMNS},
+               **dict(zip(SERIES_COLUMNS, (Price, Price, Ratio, Ratio, Ratio, Ratio, Ratio)))}
 # 15 outputs, 18 for a broker with a second exit slot (design 0016, D3), 22 with capacity (design 0021, D13)
 MULTI_OUT["broker"] = engine_py.broker_outputs
 ONE_EXIT = engine_py.ONE_EXIT_OUTPUTS
@@ -279,6 +283,12 @@ class Orders:
         ``fillna(funding.new_sum(funding.rate * funding.mark), 0.0)`` (design
         0023), or the column ``weir.margin.funding_per_bar`` builds from a
         venue's events, which gives the same bits. A NaN is 0. Needs ``bar=``.
+    costs
+        A ``Costs`` whose fields may be series (design 0039, D3), such as
+        ``Costs(half_spread=spread / 2, slippage=0.2 * rolling_mean(high -
+        low, 20))``: it replaces the strategy's ``costs=``, which must then be
+        left out (W0249). Each series is read at the close and used by the
+        fills of the next bar with prices.
 
     With ticked prices (``Price(tick=...)``), a float level goes on the grid
     when it is placed, as TradingView's broker does: a level reached by a rise
@@ -291,9 +301,10 @@ class Orders:
 
     def __init__(self, entry, *, exit=None, stop=None, target=None, when_in_position="ignore", frozen=False,
                  entry_type="market", exit_on_close=None, breakeven=None, open_volume=None, initial_margin=None,
-                 maintenance_margin=None, borrow=None, funding=None, expire=None, cancel=None,
+                 maintenance_margin=None, borrow=None, funding=None, expire=None, cancel=None, costs=None,
                  exits_on_fill_bar=False):
         self.entry, self.exit, self.stop, self.target = entry, exit, stop, target
+        self.costs = costs
         self.when_in_position, self.frozen = when_in_position, frozen
         self.entry_type, self.exit_on_close, self.breakeven = entry_type, exit_on_close, breakeven
         self.open_volume = open_volume
@@ -307,7 +318,7 @@ class Orders:
                  frozen=self.frozen, entry_type=self.entry_type, exit_on_close=self.exit_on_close,
                  breakeven=self.breakeven, open_volume=self.open_volume, initial_margin=self.initial_margin,
                  maintenance_margin=self.maintenance_margin, borrow=self.borrow, funding=self.funding,
-                 expire=self.expire, cancel=self.cancel, exits_on_fill_bar=self.exits_on_fill_bar)
+                 expire=self.expire, cancel=self.cancel, costs=self.costs, exits_on_fill_bar=self.exits_on_fill_bar)
         f.update(kw)
         return Orders(kw.get("entry", self.entry), **{k: v for k, v in f.items() if k != "entry"})
 
@@ -370,10 +381,24 @@ class Costs:
     ``half_spread`` amounts are accepted there. A ``@portfolio`` refuses them
     for now (W0247).
 
-    The two percents are kept beside the dataclass fields, not among them, so
-    ``dataclasses.asdict`` of a ``Costs`` is what it was before design 0039
-    (the bull-flag shadow run hashes it, §7); equality, hashing and the repr
-    include them when they are set, and ``dataclasses.replace``, ``copy`` and
+    Costs over time (design 0039, phase 2): ``slippage``, ``half_spread``,
+    ``slippage_pct`` and ``half_spread_pct`` each also take a timetable
+    (``by_time``, D5: looked up at each fill's bar start) or a series (D3: a
+    ``Price`` series for the absolute fields, a ``Ratio`` in percent for the
+    percent fields). A series is read at each close and latched: every fill on
+    the next bar with prices uses that value, so nothing is read before it is
+    known. A series exists only inside the rules, so a ``Costs`` with one is
+    returned as ``Orders(costs=...)``, which then holds all of the strategy's
+    costs. An invalid value (NaN, negative, infinite, or a percent of 100 or
+    more) keeps the last valid one (W0970); no entry is placed before every
+    series has had a valid value (W0971), nor, with ``max_age=n``, while a
+    value is more than ``n`` bars old (W0972). Exits always fill.
+
+    The percents and ``max_age`` are kept beside the dataclass fields, not
+    among them, so ``dataclasses.asdict`` of a ``Costs`` is what it was before
+    design 0039 (the bull-flag shadow run hashes it, §7); equality, hashing and
+    the repr include them when they are set (a series by its expression, a
+    timetable by its table), and ``dataclasses.replace``, ``copy`` and
     ``pickle`` carry them. ``fields()``, ``asdict()`` and ``astuple()`` don't:
     rebuild a ``Costs`` from ``_values()``, which has every field."""
     commission_pct: float = 0.0
@@ -385,23 +410,31 @@ class Costs:
     half_spread_ticks: int = 0
     slippage_pct: InitVar[float] = 0.0
     half_spread_pct: InitVar[float] = 0.0
+    max_age: InitVar[int | None] = None
 
-    def __post_init__(self, slippage_pct, half_spread_pct):
+    def __post_init__(self, slippage_pct, half_spread_pct, max_age):
         object.__setattr__(self, "slippage_pct", slippage_pct)
         object.__setattr__(self, "half_spread_pct", half_spread_pct)
+        object.__setattr__(self, "max_age", max_age)
 
     def _values(self) -> dict:
-        """Every field, the percents included: ``Costs(**c._values())`` is ``c``. A rebuild (a stressed copy,
-        design 0026) must start from this, not from ``dataclasses.fields()``."""
+        """Every field, the percents and ``max_age`` included: ``Costs(**c._values())`` is ``c``. A rebuild (a
+        stressed copy, design 0026) must start from this, not from ``dataclasses.fields()``."""
         return {**{f.name: getattr(self, f.name) for f in fields(self)},
-                **{n: getattr(self, n) for n in PERCENT_COST_FIELDS}}
+                **{n: getattr(self, n) for n in EXTRA_COST_FIELDS}}
+
+    def _extra_set(self) -> bool:
+        return any(_cost_given(getattr(self, n)) for n in PERCENT_COST_FIELDS) or self.max_age is not None
 
     def _key(self) -> tuple:
-        """Today's fields, then the percents when either is set: a ``Costs`` without them compares and hashes
-        as before design 0039."""
-        base = tuple(getattr(self, f.name) for f in fields(self))
-        extra = (self.slippage_pct, self.half_spread_pct)
-        return base + extra if any(extra) else base
+        """Today's fields, then the percents (and ``max_age`` when given) when any is set: a ``Costs`` without
+        them compares and hashes as before design 0039. A series compares by its expression, a timetable by
+        its table, never with ``Expr.__eq__``."""
+        base = tuple(_value_key(getattr(self, f.name)) for f in fields(self))
+        if not self._extra_set():
+            return base
+        extra = tuple(_value_key(getattr(self, n)) for n in PERCENT_COST_FIELDS)
+        return base + extra + ((self.max_age,) if self.max_age is not None else ())
 
     def __eq__(self, other):
         if other.__class__ is not self.__class__:
@@ -413,9 +446,71 @@ class Costs:
 
     def __repr__(self) -> str:
         v = self._values()
-        if not any(v[n] for n in PERCENT_COST_FIELDS):
+        if self.max_age is None:
+            v.pop("max_age")
+        if not any(_cost_given(v[n]) for n in PERCENT_COST_FIELDS):
             v = {k: x for k, x in v.items() if k not in PERCENT_COST_FIELDS}
         return f"Costs({', '.join(f'{k}={x!r}' for k, x in v.items())})"
+
+    def _kind(self, name) -> str:
+        """``"constant"``, ``"series"`` or ``"timetable"``: how field ``name`` is given."""
+        v = getattr(self, name)
+        if isinstance(v, Expr):
+            return "series"
+        from .calendars import TimeTable
+        return "timetable" if isinstance(v, TimeTable) else "constant"
+
+    def _over_time(self) -> bool:
+        """Whether a field is a series or a timetable (design 0039, phase 2)."""
+        return any(self._kind(n) != "constant" for n in SERIES_COST_FIELDS)
+
+    def _constants(self) -> "Costs":
+        """This ``Costs`` with every series and timetable field at 0 (what the constant params are built from)."""
+        v = self._values()
+        for n in SERIES_COST_FIELDS:
+            if self._kind(n) != "constant":
+                v[n] = 0.0
+        v["max_age"] = None
+        return Costs(**v)
+
+    def describe(self) -> str:
+        """Every field with its kind (constant, series or timetable), one per line, for ``weir explain``."""
+        out = []
+        for k, x in self._values().items():
+            if k == "max_age":
+                out.append(f"max_age: {'none' if x is None else f'{x} bars'}")
+                continue
+            kind = self._kind(k) if k in SERIES_COST_FIELDS else "constant"
+            out.append(f"{k}: {kind}" + (f" {x!r}" if kind != "series" else f" ({x.ty.name})"))
+        return "\n".join(out)
+
+
+def _cost_given(v) -> bool:
+    """Whether a percent field is set: a series or a timetable, or a non-zero number (never ``bool(Expr)``)."""
+    if isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, bool):
+        return v != 0
+    return v is not None and not (isinstance(v, bool) and not v)
+
+
+def _expr_key(e, memo=None):
+    """A series' structure, as a hashable tuple: its ops, params, units and args (design 0039, §4's equality by
+    the node, without calling ``Expr.__eq__``)."""
+    memo = {} if memo is None else memo
+    k = memo.get(id(e))
+    if k is None:
+        args = tuple(_expr_key(a, memo) if isinstance(a, Expr) else repr(a) for a in e.args)
+        params = tuple(x if isinstance(x, (int, float, str)) else repr(x) for x in e.params)
+        k = memo[id(e)] = (e.op, params, e.ty.name, args)
+    return k
+
+
+def _value_key(v):
+    if isinstance(v, Expr):
+        return ("series", _expr_key(v))
+    from .calendars import TimeTable
+    if isinstance(v, TimeTable):
+        return v.key
+    return v
 
 
 @dataclass(frozen=True)
@@ -649,6 +744,9 @@ def _adverse_cost(costs, tick, loc, off_grid=False):
 
 
 PERCENT_COST_FIELDS = ("slippage_pct", "half_spread_pct")
+EXTRA_COST_FIELDS = PERCENT_COST_FIELDS + ("max_age",)
+# design 0039, phase 2: the fields that take a series or a timetable, in the broker's order (S, H, fs, fh)
+SERIES_COST_FIELDS = ("slippage", "half_spread", "slippage_pct", "half_spread_pct")
 SMALL_PERCENT = 0.001  # design 0039, D1: a positive percent below a tenth of a basis point looks like a fraction
 
 
@@ -685,6 +783,78 @@ def _percent_costs(costs, loc, decorator="@strategy") -> tuple | None:
     return values[0] / 100.0, values[1] / 100.0
 
 
+# the kind of a field in the series block (design 0039, phase 2; ``engine_py.SERIES_KINDS``): 1 a series in price
+# units (or a percent), 2 a series in tick counts (a ticked Price on the strategy's grid)
+SERIES_PRICE, SERIES_TICKS = 1.0, 2.0
+
+
+def _has_timetable(costs) -> bool:
+    return any(costs._kind(n) == "timetable" for n in SERIES_COST_FIELDS)
+
+
+def _cost_series(costs, price, loc, t, scale=1.0) -> dict | None:
+    """Design 0039, phase 2: the series block of ``costs`` (``params``: the scale, ``max_age`` (0 for none), then
+    each of slippage, half spread, slippage percent and half-spread percent's kind and timetable id; ``args``: each
+    series, in that order, then ``t`` when a timetable is used), ``{}`` when no field is a series or a timetable;
+    None after a report. W0245 refuses a series of the wrong unit, a series or timetable together with the same
+    field's ``_ticks``, and a ``max_age`` that isn't a whole number of bars (or without a series); W0246 a
+    timetable value out of range for its field."""
+    def bad(code, msg, hints):
+        report(Diagnostic(code, msg, loc, "costs", hints))
+        return None
+
+    max_age = costs.max_age
+    if max_age is not None and (isinstance(max_age, bool) or not isinstance(max_age, (int, np.integer))
+                                or not 1 <= max_age <= engine_py.MAX_AGE_LIMIT):
+        return bad("W0245", f"`Costs(max_age={max_age!r})` must be a whole number of bars from 1 to 2^32", [
+            "max_age=n refuses new entries while a cost series' latched value is more than n bars old (design "
+            "0039, D4)"])
+    params, args = [float(scale), 0.0 if max_age is None else float(max_age)], []
+    any_series = any_table = False
+    for name in SERIES_COST_FIELDS:
+        v, kind = getattr(costs, name), costs._kind(name)
+        pct = name.endswith("_pct")
+        if kind != "constant" and not pct and getattr(costs, f"{name}_ticks"):
+            return bad("W0245", f"`{name}` is a {kind} and `{name}_ticks` is given too", [
+                f"give one: the {kind}, or the whole ticks (design 0039, §4)"])
+        if kind == "constant":
+            params += [0.0, -1.0]
+        elif kind == "timetable":
+            top = [x for x in v.values if pct and x >= 100.0]
+            if top:
+                return bad("W0246", f"timetable `{name}` has the value {top[0]!r}: a percent must be below 100", [
+                    "a percent field's timetable is in percent: 0.1 means 0.1% (design 0039, D1)"])
+            params += [engine_py.SERIES_TIMETABLE, float(v.id)]
+            any_table = True
+        else:
+            if v.ty.is_error:
+                return None
+            if pct:
+                if v.ty != Ratio:
+                    return bad("W0245", f"`{name}` must be a Ratio series (a percent), but is {v.ty.name}", [
+                        "a percent cost is a Ratio in percent: 0.1 means 0.1% (design 0039, D3)"])
+                unit = SERIES_PRICE
+            elif v.ty.tick is None and v.ty == Price:
+                unit = SERIES_PRICE
+            elif v.ty.tick is not None and v.ty == price:
+                unit = SERIES_TICKS
+            else:
+                return bad("W0245", f"`{name}` must be a Price series on the strategy's prices, but is {v.ty.name}",
+                           ["an absolute cost is a price: give a `Price` series, or one with the strategy's tick "
+                            "(design 0039, D3)"])
+            params += [unit, -1.0]
+            args.append(v)
+            any_series = True
+    if max_age is not None and not any_series:
+        return bad("W0245", "`Costs(max_age=)` needs a cost series", [
+            "max_age judges how old a series' latched value is; constants and timetables never age"])
+    if not (any_series or any_table):
+        return {}
+    if any_table:  # the bar's start: a strategy's first compile may not have its clock yet (compiled again)
+        args.append(t if t is not None else Expr("const", (), (math.nan,), Time, None))
+    return {"params": tuple(params), "args": tuple(args)}
+
+
 class Strategy(Signal):
     """A compiled strategy. ``.backtest(...)`` returns a ``Result``; ``.live()``
     gives per-bar intents and expected fills."""
@@ -697,7 +867,7 @@ class Strategy(Signal):
     def __init__(self, fn, name=None, *, fills="tradingview", size=None, costs=None, capital=10_000.0,
                  sleeves=None, capacity=None, margin=None, borrow_pct=None, cash_pct=None, funding_pct=None,
                  funding_every=None, bar=None, annotation_locals=None, restated=None, _entries_from_data=False,
-                 _resolved_signature=None):
+                 _resolved_signature=None, _cost_scale=1.0):
         if capacity is not None and not isinstance(capacity, Capacity):
             raise TypeError(f"capacity must be a Capacity(...) or None, not {type(capacity).__name__}")
         self.capacity = capacity
@@ -728,10 +898,22 @@ class Strategy(Signal):
             raise TypeError("size must be units(n), contracts(n, point_value=), notional(x), "
                             "percent_of_equity(p) or risk(amount)")
         self.costs = costs if costs is not None else Costs()
+        if not isinstance(self.costs, Costs):
+            raise TypeError(f"costs must be a Costs(...) or None, not {type(self.costs).__name__}")
+        # design 0039, phase 2: the costs the broker charges (the decorator's, or the rules' `Orders(costs=)`), and
+        # 0026's scale of its series and timetables (1 unless a stress sets it)
+        self.costs_used = self.costs
+        self._cost_scale = float(_cost_scale)
+        self._costs_clock = False  # the rules' Orders(costs=) has a timetable: compiled again with a clock
         self.capital = float(capital)
         self._restated_arg = restated
         super().__init__(fn, name, annotation_locals=annotation_locals, restated=restated)
-        if self.bar is not None and self._financing_params is None and self._time_name == self.TIME_INPUT:
+        if self._time_name is None and _has_timetable(self.costs_used) and not self._costs_clock:
+            # a timetable is looked up at each bar's start (design 0039, D5): the broker needs the clock
+            self._costs_clock = True
+            super().__init__(fn, name, annotation_locals=annotation_locals, restated=restated)
+        if self.bar is not None and self._financing_params is None and self._time_name == self.TIME_INPUT \
+                and not _has_timetable(self.costs_used):
             # `bar=` alone, and the rules return no `funding=`: nothing is charged, so the program is today's
             # (no hidden clock, no financing block): compile it again without the clock
             self._no_clock, self._time_name = True, None
@@ -749,10 +931,11 @@ class Strategy(Signal):
         one without margin or financing has design 0022's as ``liq_price`` and
         ``maintenance`` NaN, every count and cumulative cost 0. Design 0039's
         per-slot columns (``PERCENT_COLUMNS``) follow the broker's others only
-        on a broker with percent costs, and design 0036's ``best_price`` and
-        ``stop_floor`` (``MANAGEMENT_COLUMNS``) only on a broker with trade
-        management: every other strategy's columns are what they were before
-        them."""
+        on a broker with a cost bit, its cost-series columns
+        (``SERIES_COLUMNS``) only on one with cost series, and design 0036's
+        ``best_price`` and ``stop_floor`` (``MANAGEMENT_COLUMNS``) only on a
+        broker with trade management: every other strategy's columns are what
+        they were before them."""
         return self._base_columns + list(self.output_names[self._broker_outputs:])
 
     @property
@@ -857,10 +1040,11 @@ class Strategy(Signal):
                              "different price types", ["give open, high, low and close the same price annotation"]))
                 return None
         loc = self._input_loc("open")
-        percent = _percent_costs(self.costs, loc)
+        constant = self.costs._constants() if self.costs._over_time() else self.costs
+        percent = _percent_costs(constant, loc)
         if percent is None:
             return None
-        costs = _adverse_cost(self.costs, price.tick, loc, off_grid=bool(percent))
+        costs = _adverse_cost(constant, price.tick, loc, off_grid=bool(percent) or self.costs._over_time())
         if costs is None:
             return None
         adv, a_s, a_h = costs
@@ -871,7 +1055,34 @@ class Strategy(Signal):
             return None
         if given is not None:
             out = out.replace(entry=given)
-        return self._broker(ohlc, out, price, adv, percent and (*percent, a_s, a_h), delist, volume, t)
+        used = self.costs
+        if out.costs is not None:  # design 0039, phase 2: the rules' costs, which may hold series
+            if not isinstance(out.costs, Costs):
+                report(Diagnostic("W0249", f"`Orders(costs=)` must be a `Costs(...)`, not "
+                                           f"`{type(out.costs).__name__}`", None, "costs", []))
+                return None
+            if self.costs != Costs():
+                report(Diagnostic("W0249", "costs are given twice: in the strategy's `costs=` and in "
+                                           "`Orders(costs=)`", None, "costs",
+                                  ["put every cost in `Orders(costs=Costs(...))` and leave the strategy's `costs=` "
+                                   "out: the rules' Costs replaces it whole (design 0039, D3)"]))
+                return None
+            used = out.costs
+        self.costs_used = used
+        series = _cost_series(used, price, loc, t, self._cost_scale)
+        if series is None:
+            return None
+        if used is not self.costs:
+            percent = _percent_costs(used._constants(), loc)
+            if percent is None:
+                return None
+            costs = _adverse_cost(used._constants(), price.tick, loc, off_grid=bool(percent) or bool(series))
+            if costs is None:
+                return None
+            adv, a_s, a_h = costs
+        # the percent block: the constant percents, and on a grid the off-grid constants, under any cost bit (§13)
+        pblock = (*(percent or (0.0, 0.0)), a_s, a_h) if (percent or a_s or a_h) else ()
+        return self._broker(ohlc, out, price, adv, pblock, delist, volume, t, series)
 
     def _series(self, v, what, ty, default):
         """An order field as a series of the expected unit (numbers become constants)."""
@@ -913,7 +1124,7 @@ class Strategy(Signal):
             return 1.0, None
         return 1.0, self._series(v, what, Price, math.nan)
 
-    def _broker(self, ohlc, o: Orders, price, adv, percent=(), delist=None, volume=None, t=None):
+    def _broker(self, ohlc, o: Orders, price, adv, percent=(), delist=None, volume=None, t=None, series=None):
         policy = {"ignore": 0.0, "reverse": 1.0}.get(o.when_in_position)
         if policy is None:
             report(_diag(f"unknown when_in_position={o.when_in_position!r}", None, "policy",
@@ -1025,7 +1236,7 @@ class Strategy(Signal):
             # rule says, NaN included (LUC-64)
             moc = delist if not moc_given else delisting_wins(delist, moc)
             moc_given = True
-        c, s = self.costs, self.size
+        c, s = self.costs_used, self.size
         params = (policy, s.mode, s.value, s.point_value, self.sleeve, adv,
                   c.commission_pct / 100.0, c.commission_per_unit, c.commission_per_order,
                   stop_mode, target_mode, 1.0 if o.frozen else 0.0, entry_type, be_mode,
@@ -1040,7 +1251,8 @@ class Strategy(Signal):
                  | (engine_py.FLAG_FINANCING if self._financing_params is not None else 0)
                  | (engine_py.FLAG_ENTRY_ORDERS if stop_type != 0.0 or expire != 0.0 or cancel is not None else 0)
                  | (engine_py.FLAG_PERCENT_COSTS if percent else 0)
-                 | (engine_py.FLAG_MANAGEMENT if fill_bar or trailing or be_stop else 0))
+                 | (engine_py.FLAG_MANAGEMENT if fill_bar or trailing or be_stop else 0)
+                 | (engine_py.FLAG_COST_SERIES if series else 0))
         if flags:
             # design 0021 (D13) and 0022 (§5.1): the tick pair always (0 0 off a grid), the flag word, then each
             # set bit's params in bit order: capacity (max participation, k, the open reference), margin
@@ -1049,7 +1261,8 @@ class Strategy(Signal):
             # percent costs (design 0039: the slippage and half-spread fractions, then the off-grid constant
             # slippage and half spread a tick grid rounds with them), trade management (design 0036 phase 2:
             # fill-bar brackets, the trail flag, the activation level's mode, breakeven-moves-the-stop, the
-            # offset's mode)
+            # offset's mode), cost series (design 0039, phase 2: the scale, max_age, then each of slippage, half
+            # spread and their percents' kind and timetable)
             if price.tick is None:
                 params += (0, 0)
             params += (flags,)
@@ -1058,7 +1271,8 @@ class Strategy(Signal):
                                (engine_py.FLAG_FINANCING, self._financing_params),
                                (engine_py.FLAG_ENTRY_ORDERS, entry_block),
                                (engine_py.FLAG_PERCENT_COSTS, percent),
-                               (engine_py.FLAG_MANAGEMENT, management_block)):
+                               (engine_py.FLAG_MANAGEMENT, management_block),
+                               (engine_py.FLAG_COST_SERIES, series["params"] if series else ())):
                 if flags & bit:
                     params += tuple(block)
         order_args = ()
@@ -1066,6 +1280,8 @@ class Strategy(Signal):
             order_args = (level, cancel if cancel is not None else Expr("const", (), (0.0,), Bool, None))
         if flags & engine_py.FLAG_MANAGEMENT:
             order_args += (act, off)
+        if series:
+            order_args += series["args"]
         # "reverse" with a market-on-close argument: a second exit slot (design 0016, D3); each flag adds outputs
         names = engine_py.broker_output_names(params)
         types = tuple(price if BROKER_TYPE[n] == Price and n not in FLOAT_PRICES else BROKER_TYPE[n] for n in names)
@@ -1219,7 +1435,8 @@ class Strategy(Signal):
             inputs = inputs + [(self.ENTRY_INPUT, Ratio)]
         if self.sleeves:
             inputs = inputs + [(self.DELIST_INPUT, Bool)]
-        if self._financing_params is not None or (self.bar is not None and not self._no_clock):
+        if self._financing_params is not None or (self.bar is not None and not self._no_clock) or \
+                self._costs_clock or _has_timetable(self.costs):
             # design 0022: the broker accrues on the clock: the strategy's own Time input, else a hidden one
             # (the frame's DatetimeIndex, the panel's timestamps, the live panel's `t`). With `bar=` alone, the
             # clock is provisional: `__init__` drops it if the rules return no `funding=`
@@ -1290,6 +1507,8 @@ class Strategy(Signal):
         """The broker's runtime warnings, once per backtest: W0955 (design 0036), capacity's (0021), margin's and
         financing's (0022)."""
         _warn_stop_limits(self, res.bars, stacklevel)
+        if self.ir.cost_series:
+            _warn_cost_series(self, res, stacklevel)
         if self.capacity is not None:
             _warn_fill_bar(self, stacklevel)
             _warn_capacity(self, res.capacity, stacklevel)
@@ -1667,7 +1886,8 @@ def delist_flags(g) -> np.ndarray:
 FILL_BAR_COSTS = ("res.costs() can't split the impact of a stop or target that filled on its entry's bar "
                   "(exits_on_fill_bar=True) for a strategy with capacity= and no percent costs: its price before "
                   "costs is a level decided with the entry, which the bars don't hold. With percent costs "
-                  "(Costs(slippage_pct=...)) each fill's adverse move is in the bars and res.costs() works")
+                  "(Costs(slippage_pct=...)) or costs given over time (a series or by_time) each fill's adverse "
+                  "move is in the bars and res.costs() works")
 COST_PARTS = ("commission", "slippage", "spread", "impact", "rounding")
 
 
@@ -1844,7 +2064,7 @@ def _cost_events(f) -> tuple:
     return bars, slot, np.cumsum(slot == 1) - 1
 
 
-def cost_table(b, strategy, prices=None, exact=False):
+def cost_table(b, strategy, prices=None, exact=False, times=None):
     """``res.costs()`` (design 0039, §4) from one instrument's bars (``b``: column -> array, in time order): a row
     per trade, the closed ones in exit order, then the one still open (``open``), with the money each paid in
     ``commission``, ``slippage``, ``spread``, ``impact`` and ``rounding``, and their ``total``, which sum to the
@@ -1852,15 +2072,17 @@ def cost_table(b, strategy, prices=None, exact=False):
     its impact; the price before costs is the fill's price less its adverse move, and ``rounding`` the remainder
     of the money the adverse move cost (a grid's round-up). A capacity broker without them needs ``prices``, what
     ``kept_prices`` kept: the instrument's open and close in the broker's units, and with a margin series its
-    margin args (``_Impacts``). ``exact=True`` computes in Fractions, whose parts sum exactly, one fill at a time
-    (slow on long runs); otherwise in floats, with numpy. 0022's liquidation fee is not a cost here:
-    ``res.margin`` reports it."""
+    margin args (``_Impacts``). With cost series (design 0039, phase 2) each fill's series and timetable values are
+    the bar's ``cost_*`` columns, scaled; a market-on-close priced at its bar's end by a timetable with ``bar=``
+    reads the timetable at ``times`` (the bars' starts, µs) instead. ``exact=True`` computes in Fractions, whose
+    parts sum exactly, one fill at a time (slow on long runs); otherwise in floats, with numpy. 0022's liquidation
+    fee is not a cost here: ``res.margin`` reports it."""
     import pandas as pd
 
     params = next(n for n in strategy.ir.nodes if n.op == "broker").params
-    c, bc = strategy.costs, engine_py.broker_costs(params)
+    c, bc = strategy.costs_used._constants(), engine_py.broker_costs(params)
     tick = Fraction(*bc["tick"]) if bc["tick"] else None
-    pct, cap = engine_py.broker_percent_costs(params), engine_py.broker_capacity(params)
+    pct, cap = engine_py.broker_cost_bits(params), engine_py.broker_capacity(params)
     amounts = []
     for name in ("slippage", "half_spread"):
         value = getattr(c, name)
@@ -1910,6 +2132,7 @@ def cost_table(b, strategy, prices=None, exact=False):
             r = np.abs(np.array([engine_py.ticks_to_price(x, p_, q_) for x in ticks_raw]))
     else:
         r = np.zeros(len(t))
+    sv = _series_parts(params, b, t, reason, slot, times)  # (S, H, fs, fh) per fill, scaled
     n_tr = len(entries)
     exits = ~is_entry
     last_exit = np.full(n_tr, -1, dtype=np.int64)
@@ -1935,7 +2158,11 @@ def cost_table(b, strategy, prices=None, exact=False):
             else:
                 imp = Fraction(money[i])
                 paid, rr = w * adv + imp, Fraction(0)
-            slip, spread = w * (s_amt + rr * fs), w * (h_amt + rr * fh)
+            if sv is None:
+                slip, spread = w * (s_amt + rr * fs), w * (h_amt + rr * fh)
+            else:
+                v = [Fraction(x[i]) for x in sv]
+                slip, spread = w * ((s_amt + v[0]) + rr * (fs + v[2])), w * ((h_amt + v[1]) + rr * (fh + v[3]))
             row = rows[trade[i]]
             for p_name, v in (("commission", comm), ("slippage", slip), ("spread", spread), ("impact", imp),
                               ("rounding", paid - slip - spread - imp)):
@@ -1952,8 +2179,12 @@ def cost_table(b, strategy, prices=None, exact=False):
             paid = w * a_col
         else:
             imp, paid = money, w * float(adv) + money
-        slip = w * (float(amounts[0]) + r * bc["fs"])
-        spread = w * (float(amounts[1]) + r * bc["fh"])
+        if sv is None:
+            slip = w * (float(amounts[0]) + r * bc["fs"])
+            spread = w * (float(amounts[1]) + r * bc["fh"])
+        else:
+            slip = w * ((float(amounts[0]) + sv[0]) + r * (bc["fs"] + sv[2]))
+            spread = w * ((float(amounts[1]) + sv[1]) + r * (bc["fh"] + sv[3]))
         per = {"commission": comm, "slippage": slip, "spread": spread, "impact": imp,
                "rounding": paid - slip - spread - imp}
         values = {k: np.bincount(trade, weights=v, minlength=n_tr)[order] for k, v in per.items()}
@@ -1963,6 +2194,34 @@ def cost_table(b, strategy, prices=None, exact=False):
                         "open": is_open[order]})
     for k in COST_PARTS + ("total",):
         out[k] = values[k]
+    return out
+
+
+def _series_parts(params, b, t, reason, slot, times):
+    """Design 0039, phase 2: each fill's scaled series and timetable values ``(S, H, fs, fh)`` (prices, then
+    fractions; 0 for a constant field), from its bar's ``cost_*`` columns; a market-on-close priced at the bar's end
+    by a timetable with ``bar=`` from the timetable at ``times``. None without cost series."""
+    if not engine_py.broker_cost_series(params):
+        return None
+    from .calendars import get_timetable
+    at = engine_py.broker_blocks(params)[engine_py.FLAG_COST_SERIES][0]
+    k = float(params[at])
+    out = []
+    for j, (name, (kind, tid)) in enumerate(zip(engine_py.COST_VALUE_NAMES, engine_py.series_kinds(params))):
+        if kind == 0.0:
+            out.append(np.zeros(len(t)))
+            continue
+        v = np.asarray(b[name], dtype=float)[t]
+        if kind == engine_py.SERIES_TIMETABLE and get_timetable(tid).bar_us:
+            moc = (reason == engine_py.CLOSE) & (slot != 1)
+            if moc.any():
+                if times is None:
+                    raise ValueError("res.costs(): a market-on-close priced by a timetable with `bar=` needs the "
+                                     "bars' times (a result indexed by time)")
+                tt = get_timetable(tid)
+                v = v.copy()
+                v[moc] = tt.value(np.asarray(times, dtype=float)[t[moc]] + (tt.bar_us - 1.0))
+        out.append(k * (v / 100.0 if j >= 2 else v))
     return out
 
 
@@ -2150,7 +2409,7 @@ def _stream_engine(stream):
 
 def _keeps_prices(strategy) -> bool:
     params = next(n for n in strategy.ir.nodes if n.op == "broker").params
-    return engine_py.broker_capacity(params) and not engine_py.broker_percent_costs(params)
+    return engine_py.broker_capacity(params) and not engine_py.broker_cost_bits(params)
 
 
 def long_prices(strategy, long, layout=None, engine=None, seed=None, feed=None):
@@ -2486,6 +2745,66 @@ def _warn_stop_limits(strategy, bars, stacklevel=3) -> None:
                   WeirWarning, stacklevel=stacklevel)
 
 
+def _held_runs(held) -> tuple:
+    """(bars held, the first, the longest run of consecutive ones) of a 0/1 array."""
+    hit = np.flatnonzero(held)
+    if not len(hit):
+        return 0, None, 0
+    breaks = np.flatnonzero(np.diff(hit) != 1)
+    starts = np.r_[0, breaks + 1]
+    ends = np.r_[breaks, len(hit) - 1]
+    return len(hit), int(hit[0]), int((ends - starts).max() + 1)
+
+
+def _warn_cost_series(strategy, res, stacklevel=3) -> None:
+    """Design 0039, phase 2's runtime warnings, each once per backtest: W0970 (invalid series values held at the
+    last valid one: the bars, the first, the longest run), W0971 (entries refused before a series had a valid
+    value), W0972 (entries refused by ``max_age``), W0973 (a timetable none of whose windows holds any row's
+    start), W0974 (a percent series whose valid values are all positive and below 0.001)."""
+    import warnings
+
+    from .calendars import get_timetable
+    from .diagnostics import WeirWarning
+    params = next(n for n in strategy.ir.nodes if n.op == "broker").params
+    kinds = engine_py.series_kinds(params)
+    parts = [res[n].bars for n in res.instruments] if isinstance(res, PanelResult) else [res.bars]
+    say = lambda msg: warnings.warn(msg, WeirWarning, stacklevel=stacklevel + 1)  # noqa: E731
+    held = [_held_runs(b["cost_held"].to_numpy(dtype=float) > 0.0) for b in parts]
+    n_held = sum(h[0] for h in held)
+    if n_held:
+        k = next(i for i, h in enumerate(held) if h[0])
+        first = parts[k].index[held[k][1]]
+        where = f" of `{res.instruments[k]}`" if len(parts) > 1 else ""
+        say(f"W0970: `{strategy.name}`'s cost series held an invalid value (NaN, negative, infinite, or a percent of "
+            f"100 or more) at its last valid one on {n_held} bar(s), the first at {first}{where}, the longest run "
+            f"{max(h[2] for h in held)} bar(s): fills there paid the last valid cost (design 0039, D4)")
+    n = int(sum((b["cost_unseen"].to_numpy(dtype=float) != 0.0).sum() for b in parts))
+    if n:
+        say(f"W0971: `{strategy.name}` refused {n} entr{'y' if n == 1 else 'ies'} because a cost series had no "
+            "valid value yet (warm-up); exits always fill (design 0039, D4)")
+    n = int(sum((b["cost_stale"].to_numpy(dtype=float) != 0.0).sum() for b in parts))
+    if n:
+        say(f"W0972: on {n} bar(s) of `{strategy.name}`, a new entry was refused or a resting one held back because "
+            "a cost series' value was older than max_age; exits always fill (design 0039, D4)")
+    times = res._times_us()
+    for j, (kind, tid) in enumerate(kinds):
+        name = engine_py.COST_SERIES_FIELDS[j]
+        if kind == engine_py.SERIES_TIMETABLE and times:
+            tt = get_timetable(tid)
+            us = np.concatenate([np.asarray(x, dtype=float) for x in times])
+            if len(us) and not tt.index(us).any():
+                say(f"W0973: no row's start falls in any window of `{name}`'s timetable, so every fill paid its "
+                    "default: daily bars stamped at midnight, or bars stamped at their close? Stamp each bar at "
+                    "its start (design 0039, D5; design 0018, §3.6)")
+        if kind == 1.0 and j >= 2:
+            v = np.concatenate([b[engine_py.COST_VALUE_NAMES[j]].to_numpy(dtype=float) for b in parts])
+            v = v[~np.isnan(v)]
+            if len(v) and ((v > 0.0) & (v < SMALL_PERCENT)).all():
+                say(f"W0974: every valid value of the `{name}` series is positive and below 0.001 percent: it "
+                    f"looks like a fraction given as a percent ({name} is in percent: 0.1 means 0.1%, 1 basis "
+                    "point is 0.01; design 0039, D1)")
+
+
 def _warn_fill_bar(strategy, stacklevel=3) -> None:
     """``Capacity(open_from="fill_bar")`` warns at every backtest (design 0021, D1)."""
     if strategy.capacity is None or strategy.capacity.open_from != "fill_bar":
@@ -2544,7 +2863,8 @@ class Result(Tables):
         of seconds at a million bars, where floats take a fraction of a second). They come from the bars (and,
         for a capacity strategy without percent costs, the open and close the backtest kept). 0022's liquidation
         fee isn't among them: ``res.margin`` reports it."""
-        return cost_table(self.bars, self.strategy, self._prices, exact)
+        times = self._times_us()
+        return cost_table(self.bars, self.strategy, self._prices, exact, times[0] if times else None)
 
     def excursions(self, data=None, **cols):
         """How far each closed trade went against the position and in its favour (LUC-118): a row per row of
@@ -2959,7 +3279,7 @@ def margin_view(v: dict) -> dict:
 def _step(strategy, v: dict) -> "Step":
     """A ``Step`` from one bar's padded columns."""
     m = margin_view(v) if strategy.margin is not None else None
-    adverse = strategy.ir.percent_costs
+    adverse = strategy.ir.percent_costs or strategy.ir.cost_series
     if strategy.capacity is None:
         return Step(v, intents(v), fills(v, adverse=adverse), on_close(v), margin=m)
     cap = strategy._capacity_params[0]

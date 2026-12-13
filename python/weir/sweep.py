@@ -1117,7 +1117,7 @@ def _cost_spec(prog) -> dict:
     and per order (0014); with percent costs (design 0039, D11) the percent
     fractions' sum, and on a tick grid the off-grid constant costs and the
     tick pair they round on. Exactly what the engine charges a fill with."""
-    fsum, off = 0.0, 0.0
+    fsum, off, series = 0.0, 0.0, None
     if isinstance(prog, Portfolio):
         node = next(n for n in prog.ir.nodes if n.op == "portfolio")
         p = node.params
@@ -1126,10 +1126,13 @@ def _cost_spec(prog) -> dict:
         c = engine_py.broker_costs(next(n for n in prog.ir.nodes if n.op == "broker").params)
         pv, adv, rate, unit, order, tick = c["pv"], c["adv"], c["rate"], c["unit"], c["order"], c["tick"]
         fsum, off = c["fs"] + c["fh"], c["off"]
+        node = next(n for n in prog.ir.nodes if n.op == "broker")
+        if engine_py.broker_cost_series(node.params):  # design 0039, phase 2: the series' scale
+            series = float(node.params[engine_py.broker_blocks(node.params)[engine_py.FLAG_COST_SERIES][0]])
     scale = (tick[0] / tick[1]) if tick else None
     return {"pv": float(pv), "adv": float(adv) * scale if scale else float(adv), "rate": float(rate),
             "unit": float(unit), "order": float(order), "tick": scale, "fsum": fsum, "off": off, "pq": tick,
-            "adv_ticks": float(adv),
+            "adv_ticks": float(adv), "series": series,
             # a sign change: the strategy broker fills a reversal as a close and an open; the portfolio broker
             # fills each instrument once per row (engine_py's _fill_orders), whatever the sign
             "reversal_orders": 1 if isinstance(prog, Portfolio) else 2}
@@ -1168,6 +1171,11 @@ class _Holdings:
             equity = out[pos[eq]][first]
         self.lanes = int(self.lane.max()) + 1 if len(self.lane) else 0
         self.units = np.asarray(out[pos[units]], dtype=np.float64)
+        # design 0039, phase 2: the values each row's fills read, per cost field (0 for a constant one)
+        self.costv = None
+        if self.spec.get("series") is not None:
+            self.costv = np.stack([np.asarray(out[pos[n]], dtype=np.float64) if n in pos else np.zeros(len(self.units))
+                                   for n in engine_py.COST_VALUE_NAMES], axis=1)
         # the price per row, with its own rows: the outputs are in the long table's order (g.t, g.lane), the
         # input columns in the engine's (layout.engine's t and lane, timestamp-major)
         self.price_lane, self.price_t = self.lane, self.t
@@ -1209,14 +1217,42 @@ class _Holdings:
         px[lastp >= 0] = self.price[lastp[lastp >= 0]]
         return equity, u, px
 
+    def costs_after(self, label):
+        """Design 0039, D11: per lane, the cost values (S, H, fs, fh) that period ``label``'s first row's fills
+        read: a series' value latched at the boundary close, a timetable's at that row's start (the bar a switch
+        would trade on); the lane's last row's when it has none after the boundary. A series with no value there
+        (its warm-up) takes its last valid one before (D4: never NaN, never 0); NaN only if it never had one."""
+        b = int(self.labels.searchsorted(label, side="left")) - 1
+        out = np.full((self.lanes, 4), np.nan)
+        for lane in range(self.lanes):
+            rows = np.flatnonzero(self.lane == lane)
+            rows = rows[np.argsort(self.t[rows], kind="stable")]
+            after = rows[self.t[rows] > b]
+            pick = after[0] if len(after) else (rows[-1] if len(rows) else -1)
+            if pick < 0:
+                continue
+            upto = rows[:int(np.flatnonzero(rows == pick)[0]) + 1]
+            for j in range(4):
+                v = self.costv[upto, j]
+                ok = np.flatnonzero(~np.isnan(v))
+                out[lane, j] = v[ok[-1]] if len(ok) else np.nan
+        return out
 
-def _switch_adverse(spec, px):
+
+def _switch_adverse(spec, px, cv=None):
     """The adverse move per unit of a switch at the boundary closes ``px`` (prices, per instrument) under percent
     costs (design 0039, D11): a market fill whose price before costs is the close, so the broker's §3.2 rule:
     ``adv + |px| * fsum`` off a grid, and on one ``adv``'s whole ticks plus the float part rounded up once (D9),
-    as a price."""
-    a = [engine_py.percent_adverse(spec["adv_ticks"], spec["off"], spec["fsum"], abs(x), spec["pq"]) if x == x
-         else math.nan for x in px]
+    as a price. With cost series, ``cv`` holds each instrument's (S, H, fs, fh) as the next row's fills read them
+    (percents in percent), scaled by the series' ``k``."""
+    if cv is None:
+        a = [engine_py.percent_adverse(spec["adv_ticks"], spec["off"], spec["fsum"], abs(x), spec["pq"]) if x == x
+             else math.nan for x in px]
+    else:
+        k = spec["series"]
+        a = [engine_py.series_adverse(spec["adv_ticks"], spec["off"], k * (v[0] + v[1]),
+                                      spec["fsum"] + k * (v[2] / 100.0 + v[3] / 100.0), abs(x), spec["pq"])
+             if x == x else math.nan for x, v in zip(px, cv)]
     return np.asarray(a, dtype=float) * (spec["tick"] or 1.0)
 
 
@@ -1238,7 +1274,9 @@ class _SwitchCost:
     one (its broker fills each instrument once per row). The costs are the new pick's
     (the strategy deployed at the boundary), the old one's when switching to
     cash: commission at the fill price (the close moved by the adverse move
-    against the trade), plus the adverse move on every unit."""
+    against the trade), plus the adverse move on every unit. With cost series
+    (design 0039, D11) each side pays its own: the units the old pick closes at
+    the old pick's costs, those the new pick opens at the new pick's."""
 
     def __init__(self, sw):
         self.sw = sw
@@ -1288,16 +1326,63 @@ class _SwitchCost:
         if np.isnan(px[trade]).any():
             raise ValueError(f"window {k}: a switch trades an instrument with no close before {boundary}")
         sgn = np.sign(d)
-        adv = _switch_adverse(spec, px) if spec["fsum"] else spec["adv"]
-        fill = px + sgn * adv
         orders = np.where(trade, np.where((x_old != 0.0) & (x_new != 0.0) & (np.sign(x_old) != np.sign(x_new)),
                                           spec["reversal_orders"], 1), 0)
-        money = np.where(trade, q * spec["pv"] * fill * spec["rate"] + q * spec["unit"] + orders * spec["order"]
-                         + q * spec["pv"] * adv, 0.0)
+        if any(s_[0].spec.get("series") is not None for s_ in side.values()):
+            money = np.where(trade, self._legs(k, boundary, side, x_old, x_new, px, lanes), 0.0)
+        else:
+            adv = _switch_adverse(spec, px) if spec["fsum"] else spec["adv"]
+            fill = px + sgn * adv
+            money = np.where(trade, q * spec["pv"] * fill * spec["rate"] + q * spec["unit"] + orders * spec["order"]
+                             + q * spec["pv"] * adv, 0.0)
         cost = float(money.sum()) / acct
         self.log[k] = {"traded": float(np.where(trade, q * spec["pv"] * px, 0.0).sum()) / acct,
                        "orders": int(orders.sum())}
         return cost
+
+
+    @staticmethod
+    def _legs(k, boundary, side, x_old, x_new, px, lanes):
+        """Design 0039, D11 with cost series: a switch as two legs per instrument, each priced by the pick that
+        trades it. The part of the old pick's position that is closed pays the old pick's costs (its series
+        latched at the boundary close, held through a gap or warm-up as D4 holds them; its timetables, commission
+        and point value), the part of the new pick's that is opened the new pick's: commission at the leg's fill
+        price, plus its adverse move on every unit, plus one order (a reversal is two: a close and an open; cost
+        series aren't on portfolios, W0247). Per instrument, where both legs cost the same per unit they are one
+        trade, priced as a switch without series is."""
+        same = (x_old != 0.0) & (x_new != 0.0) & (np.sign(x_old) == np.sign(x_new))
+        legs = []
+        for name, x, sgn in (("old", np.where(same, np.maximum(np.abs(x_old) - np.abs(x_new), 0.0), np.abs(x_old)),
+                              -np.sign(x_old)),
+                             ("new", np.where(same, np.maximum(np.abs(x_new) - np.abs(x_old), 0.0), np.abs(x_new)),
+                              np.sign(x_new))):
+            if name not in side or not (x > 0.0).any():
+                legs.append((np.zeros(lanes), sgn, np.zeros(lanes), 1.0, 0.0, 0.0, 0.0))
+                continue
+            h = side[name][0]
+            spec = h.spec
+            if spec.get("series") is not None:
+                cv = h.costs_after(boundary)
+                cv = np.concatenate([cv, np.full((lanes - len(cv), 4), np.nan)]) if len(cv) < lanes else cv
+                adv = _switch_adverse(spec, px, cv)
+            else:
+                adv = _switch_adverse(spec, px) if spec["fsum"] else np.full(lanes, float(spec["adv"]))
+            if np.isnan(adv[x > 0.0]).any():
+                raise ValueError(f"window {k}: the {name} pick's cost series has no valid value before {boundary}, "
+                                 "so its side of the switch can't be priced (design 0039, D4)")
+            legs.append((x, sgn, adv, spec["pv"], spec["rate"], spec["unit"], spec["order"]))
+
+        def price(x, sgn, adv, pv, rate, unit, fee=0.0):
+            q = x / pv
+            return np.where(x > 0.0, q * pv * (px + sgn * adv) * rate + q * unit + fee + q * pv * adv, fee)
+
+        (xo, so, ao, *po, fo), (xn, sn, an, *pn, fn) = legs
+        fees = np.where(xo > 0.0, fo, 0.0) + np.where(xn > 0.0, fn, 0.0)
+        one = (xo == 0.0) | (xn == 0.0) | ((ao == an) & (tuple(po) == tuple(pn)))
+        new = xn > 0.0  # per instrument, the merged trade is priced by the pick that trades it (the new, if both)
+        merged = price(xo + xn, np.where(new, sn, so), np.where(new, an, ao),
+                       *(np.where(new, n_, o_) for o_, n_ in zip(po, pn)), fees)
+        return np.where(one, merged, price(xo, so, ao, *po) + price(xn, sn, an, *pn) + fees)
 
 
 _DEFAULT = object()  # walk_forward's switch_cost: holdings, or none for a signal

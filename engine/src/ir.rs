@@ -2,7 +2,7 @@
 //! `lib.rs` wraps the result in `Program`.
 
 use crate::broker::{self, Broker};
-use crate::calendar::{self, Table};
+use crate::calendar::{self, Table, Timetable};
 use crate::cs::{Cs, CsOp};
 use crate::events::{Bar, EvRead, EventDecl, FieldDecl, Need, Periods, AGE, ARRIVED, COUNT, HELD, LIMIT,
                     MAX_PERIODS_AGO, NEW_COUNT, NEW_SUM, TAG_PERIODS};
@@ -60,8 +60,12 @@ use crate::stream::run_row;
 /// (fill-bar brackets, the trail flag, the activation level's mode,
 /// breakeven-moves-the-stop, the offset's mode), two more args (the activation
 /// level and the offset) and two more outputs (`best_price`, `stop_floor`).
+/// IR 23 adds brokers with cost series (design 0039, phase 2,
+/// `broker::COST_SERIES_VERSION`): bit 10 of the flag word, ten more params,
+/// one arg per series field and `t` with a timetable, and `timetable` sections
+/// after the calendar tables (`parse_timetable`).
 pub(crate) const MIN_VERSION: u32 = 1;
-pub(crate) const MAX_VERSION: u32 = 22;
+pub(crate) const MAX_VERSION: u32 = 23;
 /// Versions between `MIN_VERSION` and `MAX_VERSION` this engine doesn't read: numbers other designs hold.
 pub(crate) const RESERVED_VERSIONS: [u32; 1] = [18];
 
@@ -549,8 +553,9 @@ pub(crate) struct Scope<'a> {
 /// a scan body), or, in an event program, until it has `scope.limit` nodes.
 /// Returns the ops and the indices listed on the end line.
 /// `tables` are the program's calendar tables (IR 12), which `tf` nodes name.
+#[allow(clippy::too_many_arguments)]
 fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, version: u32, tables: &[Table],
-             scope: &mut Scope) -> Res<(Vec<Op>, Vec<usize>)> {
+             timetables: &[Timetable], scope: &mut Scope) -> Res<(Vec<Op>, Vec<usize>)> {
     if depth > MAX_DEPTH {
         return Err(perr(0, format!("scan bodies nested more than {MAX_DEPTH} deep")));
     }
@@ -657,7 +662,7 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
             } else if head == "broker" && np > broker::N_PARAMS + 2 {
                 // design 0022's flag word after the tick pair: its bits fix every other count of the line
                 let tokens = tokens.collect::<Res<Vec<_>>>()?;
-                make_flagged_broker(&args, &tokens, version, ln)?
+                make_flagged_broker(&args, &tokens, version, ln, timetables)?
             } else {
                 let params: Vec<f64> = tokens.map(|p| p?.parse().map_err(|_| perr(ln, "bad param")))
                     .collect::<Res<_>>()?;
@@ -696,7 +701,7 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
                             let n_body = k + args.len();
                             let mut inner = Scope { reads: None, evlens: scope.evlens, event: scope.event, limit: None };
                             let (body, yields) = parse_ops(lines, n_body, "yield", depth + 1, version, tables,
-                                                           &mut inner)?;
+                                                           timetables, &mut inner)?;
                             if yields.len() != k {
                                 return Err(perr(ln, format!("scan has {k} state variables but its body yields {}",
                                                             yields.len())));
@@ -990,7 +995,7 @@ fn parse_event(ln: usize, line: &str, lines: &mut Lines, k: usize, version: u32,
         return Err(perr(pl, format!("expected `evprog {k} <nodes>`")));
     }
     let mut scope = Scope { reads: None, evlens: &[], event: true, limit: Some(m) };
-    let (ops, _) = parse_ops(lines, nf + 2, "", 0, version, tables, &mut scope)?;
+    let (ops, _) = parse_ops(lines, nf + 2, "", 0, version, tables, &[], &mut scope)?;
     Ok(EventDecl { name, global, bar, delay, period, revision, fields, t_input, t_named, ops, needs: [None, None] })
 }
 
@@ -1175,6 +1180,52 @@ fn gated(op: Op, g: usize, ops: &[Op], depth: usize, ln: usize) -> Res<Op> {
     Ok(Op::Gated(Box::new(Gated { gate: g, op, held: vec![NAN; n] })))
 }
 
+/// A `timetable` section (design 0039, §3.4; `calendar::Timetable`): its header line, a `values` line, then
+/// `offset` and `part` lines, as many as the header says (each bounded before anything is read).
+fn parse_timetable(ln: usize, line: &str, lines: &mut Lines, id: usize) -> Res<Timetable> {
+    let mut tok = line.split_whitespace().skip(1);
+    let found = parse_usize(tok.next(), "timetable id", ln)?;
+    if found != id {
+        return Err(perr(ln, format!("expected `timetable {id}`, found `timetable {found}`: number them in order")));
+    }
+    let (lo, hi, bar, n_values, n_offsets, n_parts) = Timetable::header(tok).map_err(|e| perr(ln, e))?;
+    let mut next_line = |what: &str| -> Res<(usize, Vec<&str>)> {
+        let (l, text) = lines.next().ok_or_else(|| perr(0, "IR ended inside a timetable"))?;
+        let toks: Vec<&str> = text.split_whitespace().collect();
+        if toks.first() != Some(&what) {
+            return Err(perr(l + 1, format!("expected a `{what}` line in timetable {id}")));
+        }
+        Ok((l + 1, toks))
+    };
+    let num = |t: &str, l: usize| t.parse::<f64>().map_err(|_| perr(l, format!("bad number {t:?}")));
+    let (vl, vt) = next_line("values")?;
+    if vt.len() != n_values + 1 {
+        return Err(perr(vl, format!("timetable {id} has {n_values} values")));
+    }
+    let values = vt[1..].iter().map(|t| num(t, vl)).collect::<Res<Vec<f64>>>()?;
+    let mut offsets = Vec::new();
+    for _ in 0..n_offsets {
+        let (l, t) = next_line("offset")?;
+        let whole = |x: &str| x.parse::<i64>().ok().filter(|v| v.unsigned_abs() < 1 << 53).map(|v| v as f64)
+            .ok_or_else(|| perr(l, format!("bad whole number {x:?}")));
+        match t[..] {
+            [_, a, b] => offsets.push((whole(a)?, whole(b)?)),
+            _ => return Err(perr(l, "expected `offset <from> <µs>`")),
+        }
+    }
+    let mut parts = Vec::new();
+    for _ in 0..n_parts {
+        let (l, t) = next_line("part")?;
+        let whole = |x: &str| x.parse::<i64>().ok().filter(|v| (0..=1 << 53).contains(v)).map(|v| v as f64)
+            .ok_or_else(|| perr(l, format!("bad whole number {x:?}")));
+        match t[..] {
+            [_, a, b, k] => parts.push((whole(a)?, whole(b)?, parse_usize(Some(k), "window index", l)?)),
+            _ => return Err(perr(l, "expected `part <start> <end> <index>`")),
+        }
+    }
+    Timetable::new(lo, hi, bar, values, offsets, parts).map_err(|e| perr(ln, format!("timetable {id}: {e}")))
+}
+
 /// The table after a `calendar <id> <shapes> <entries>` line (design 0018, §5.2).
 fn parse_calendar(ln: usize, line: &str, lines: &mut Lines, id: usize) -> Res<Table> {
     let mut tok = line.split_whitespace().skip(1);
@@ -1295,12 +1346,16 @@ fn tick_scale(op: &str, p: &str, q: &str, ln: usize) -> Res<TickScale> {
 /// more params (the stop type and `expire`) and 2 more args (the stop level
 /// and `cancel`); bit 8, percent costs (design 0039, IR 21): 4 more params
 /// (the slippage and half-spread fractions, the off-grid constant slippage and
-/// half spread) and no arg; and bit 9, trade management (design 0036 phase 2,
+/// half spread) and no arg; bit 9, trade management (design 0036 phase 2,
 /// IR 22): 5 more params (fill-bar brackets, the trail flag, the activation
 /// level's mode, breakeven-moves-the-stop, the offset's mode) and 2 more args
-/// (the activation level and the offset). Any other bit is refused: one this file's IR can't have
+/// (the activation level and the offset); and bit 10, cost series (design 0039
+/// phase 2, IR 23): 10 more params (the scale, `max_age`, each field's kind and
+/// timetable, which names one of `timetables`) and one arg per series field,
+/// then `t` with a timetable. Any other bit is refused: one this file's IR can't have
 /// says which IR it needs, a reserved one is refused as such.
-fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize) -> Res<Op> {
+fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize, timetables: &[Timetable])
+                       -> Res<Op> {
     let flags = broker::parse_flag_word(tokens[broker::N_PARAMS + 2], version).map_err(|e| perr(ln, e))?;
     let want = broker::flagged_params(flags);
     if tokens.len() != want {
@@ -1339,8 +1394,13 @@ fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize)
         rest = more;
     }
     if flags & broker::FLAG_MANAGEMENT != 0 {
-        let (mine, _) = rest.split_at(broker::MANAGEMENT_PARAMS);
+        let (mine, more) = rest.split_at(broker::MANAGEMENT_PARAMS);
         blocks.management = Some(broker::Management::new(mine).map_err(|e| perr(ln, e))?);
+        rest = more;
+    }
+    if flags & broker::FLAG_COST_SERIES != 0 {
+        let (mine, _) = rest.split_at(broker::COST_SERIES_PARAMS);
+        blocks.cost_series = Some(broker::CostSeries::new(mine, timetables).map_err(|e| perr(ln, e))?);
     }
     let b = Broker::with_blocks(args, &params, scale, blocks).map_err(|e| perr(ln, e))?;
     b.check_version(version).map_err(|e| perr(ln, e))?;
@@ -1755,6 +1815,19 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
         tables.push(parse_calendar(cl + 1, l, lines, tables.len())?);
         next = lines.next();
     }
+    // IR 23: the cost timetables (design 0039, §3.4)
+    let mut timetables: Vec<Timetable> = Vec::new();
+    while let Some((tl, l)) = next {
+        if l.split_whitespace().next() != Some("timetable") {
+            break;
+        }
+        if version < broker::COST_SERIES_VERSION {
+            return Err(perr(tl + 1, format!("`timetable` needs IR {} or later (this file is IR {version})",
+                                            broker::COST_SERIES_VERSION)));
+        }
+        timetables.push(parse_timetable(tl + 1, l, lines, timetables.len())?);
+        next = lines.next();
+    }
     // IR 17: the event inputs, each with its event program (design 0023, §5.2)
     let mut events: Vec<EventDecl> = Vec::new();
     while let Some((el, l)) = next {
@@ -1775,7 +1848,7 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
     let evlens: Vec<usize> = events.iter().map(|e| e.ops.len()).collect();
     let mut reads = Vec::new();
     let mut scope = Scope { reads: Some(&mut reads), evlens: &evlens, event: false, limit: None };
-    let (ops, outputs) = parse_ops(lines, n_inputs, "output", 0, version, &tables, &mut scope)?;
+    let (ops, outputs) = parse_ops(lines, n_inputs, "output", 0, version, &tables, &timetables, &mut scope)?;
     event_needs(&mut events, &reads);
     if let Some((ln, l)) = lines.next() {
         return Err(perr(ln + 1, format!("unexpected line after the output line: {:?}", l.trim())));
@@ -1789,6 +1862,12 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
     for op in &ops {
         if let Op::Broker(b) = op {
             b.check_version(version).map_err(|e| perr(0, e))?;
+            if let Some(t) = b.timetable_clock() {
+                // design 0039, §3.4: a timetable is looked up at a timestamp input, whose range is checked first
+                if !matches!(ops.get(t), Some(Op::Input(_))) {
+                    return Err(perr(0, "`broker`: a cost timetable's clock must be a timestamp input"));
+                }
+            }
         }
     }
     if ops.iter().any(|op| matches!(op, Op::Portfolio(_))) {
@@ -1826,11 +1905,37 @@ pub(crate) struct TfCheck {
     pub input: usize,
     pub bar: f64,
     pub tables: Vec<Table>,
+    /// The ranges of the cost timetables read at this input (design 0039, §3.4): `[lo, hi)`.
+    pub spans: Vec<(f64, f64)>,
+}
+
+impl TfCheck {
+    /// Every range a row's timestamp must be in: each calendar table's, then each timetable's.
+    pub(crate) fn ranges(&self) -> impl Iterator<Item = (f64, f64)> + '_ {
+        self.tables.iter().map(|t| (t.lo, t.hi)).chain(self.spans.iter().copied())
+    }
 }
 
 fn tf_checks(ops: &[Op]) -> Vec<TfCheck> {
     let mut out: Vec<TfCheck> = Vec::new();
     for op in ops {
+        if let Op::Broker(b) = op {
+            // design 0039, §3.4: a cost timetable's range, checked like a timeframe's calendar table
+            if let Some(Op::Input(input)) = b.timetable_clock().and_then(|t| ops.get(t)) {
+                let i = match out.iter().position(|c| c.input == *input) {
+                    Some(i) => i,
+                    None => {
+                        out.push(TfCheck { input: *input, bar: 0.0, tables: Vec::new(), spans: Vec::new() });
+                        out.len() - 1
+                    }
+                };
+                for span in b.timetable_ranges() {
+                    if !out[i].spans.contains(&span) {
+                        out[i].spans.push(span);
+                    }
+                }
+            }
+        }
         if let Op::Tf(k, _, t) = op {
             let input = match ops[*t] {
                 Op::Input(c) => c,
@@ -1839,7 +1944,7 @@ fn tf_checks(ops: &[Op]) -> Vec<TfCheck> {
             let i = match out.iter().position(|c| c.input == input) {
                 Some(i) => i,
                 None => {
-                    out.push(TfCheck { input, bar: 0.0, tables: Vec::new() });
+                    out.push(TfCheck { input, bar: 0.0, tables: Vec::new(), spans: Vec::new() });
                     out.len() - 1
                 }
             };

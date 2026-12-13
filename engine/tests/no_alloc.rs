@@ -456,7 +456,8 @@ fn each_kind_is_covered() {
     let mut seen = std::collections::BTreeSet::new();
     let (mut two_exits, mut fresh, mut capacity, mut margin, mut entry_orders, mut percent, mut management) =
         (0, 0, 0, 0, 0, 0, 0);
-    for i in 0..480 {
+    let (mut series, mut timetables) = (0, 0);
+    for i in 0..520 {
         let text = random_program(&mut rng, KINDS[i % KINDS.len()]);
         two_exits += usize::from(text.starts_with("weir-ir 10\n")); // brokers with two exit slots (design 0016)
         fresh += usize::from(text.starts_with("weir-ir 13\n")); // `fresh` (design 0018, phase 4)
@@ -464,6 +465,8 @@ fn each_kind_is_covered() {
         margin += usize::from(text.starts_with("weir-ir 16\n")); // margin and financing brokers (design 0022, IR 16)
         entry_orders += usize::from(text.starts_with("weir-ir 19\n")); // entry orders (design 0036, IR 19)
         percent += usize::from(text.starts_with("weir-ir 21\n")); // percent costs (design 0039, IR 21)
+        series += usize::from(text.starts_with("weir-ir 23\n")); // cost series (design 0039, IR 23)
+        timetables += usize::from(text.contains("\ntimetable 0 ")); // and their timetables
         management += usize::from(text.starts_with("weir-ir 22\n")); // trade management (design 0036, IR 22)
         for line in text.lines() {
             if let Some(op) = line.split_whitespace().next() {
@@ -477,6 +480,8 @@ fn each_kind_is_covered() {
     assert!(margin >= 20, "only {margin} generated programs have a margin or financing broker");
     assert!(entry_orders >= 20, "only {entry_orders} generated programs have an entry-orders broker");
     assert!(percent >= 20, "only {percent} generated programs have a percent-costs broker");
+    assert!(series >= 20, "only {series} generated programs have a cost-series broker");
+    assert!(timetables >= 8, "only {timetables} generated programs have a cost timetable");
     assert!(management >= 20, "only {management} generated programs have a trade-management broker");
     for op in ["scan", "trsum", "trstd", "trmax", "tema", "broker", "cs_rank", "cs_account", "portfolio", "irsum", "p2t", "lag",
                "rstd", "rmin"] {
