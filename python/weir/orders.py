@@ -1116,10 +1116,11 @@ class Strategy(Signal):
         if kind is not None:
             return self._backtest_strategy_panel(kind, data, cols, engine)
         layout = self._prepare_single(data, cols)
-        out = self._run(layout, _engine(engine, self.ir))
+        eng = _engine(engine, self.ir)
+        out = self._run(layout, eng)
         self._data_warnings(layout)
         bars = self._shape(out, layout.index, native=False)
-        kept = kept_prices(self, dict(zip([n for n, _ in self.inputs], layout.arrays)), layout)
+        kept = kept_prices(self, dict(zip([n for n, _ in self.inputs], layout.arrays)), layout, eng)
         res = Result(bars, self, prices=kept)
         self._broker_warnings(res)
         self._fill_warnings(bars, layout)
@@ -1181,7 +1182,7 @@ class Strategy(Signal):
                              f"each instrument needs a sleeve of its own: use `sleeves={len(g.lanes)}` or more")
         import pandas as pd
         bars = pd.DataFrame(self._pad(res).T, columns=self.bar_columns, index=long.index, copy=False)
-        out = PanelResult(bars, self, long, g, prices=long_prices(self, long, layout))
+        out = PanelResult(bars, self, long, g, prices=long_prices(self, long, layout, _engine(engine, self.ir)))
         self._broker_warnings(out, 5)
         self._fill_warnings(bars, layout)
         return out
@@ -1568,22 +1569,33 @@ class _Impacts:
 
     def __init__(self, params, b, prices, tick, margin=None):
         self.broker = br = engine_py.Broker(params, overflow=engine_py._Overflow())
-        self.b, self.o, self.c, self.tick = b, prices[0], prices[1], tick
+        self.b, self.o, self.c, self.tick = b, prices.open, prices.close, tick
+        self.seed = prices.seed.row() if prices.seed is not None else None
+        self.stale = prices.stale
         self.scratch = [0.0] * len(engine_py.broker_output_names(params))
         self.series = None
         if br.margin and margin is not None:
             br._rates(*margin, self.scratch)  # the rates every close reads
         elif br.margin:  # a series: the rates read at each bar's last stepped close
-            self.series = prices[2], prices[3]
-            stepped = np.asarray(prices[4]) > 0.0
+            self.series = prices.initial, prices.maintenance
+            stepped = np.asarray(prices.stepped, dtype=bool)
             self.last = np.maximum.accumulate(np.where(stepped, np.arange(len(stepped)), -1))
 
     def _rates(self, t) -> None:
-        """Sets the broker's margin rates to those it read at the last stepped close before bar ``t``."""
+        """Sets the broker's margin rates to those it read at the last stepped close before bar ``t``: before
+        the first, the constants, or a warmup's starting state's."""
         br = self.broker
         j = int(self.last[t - 1]) if t else -1
-        if j < 0:  # no close read yet: the constants
-            br.i_l, br.m_l, br.i_s, br.m_s = br.c_i, br.c_m, br.c_is, br.c_ms
+        if j < 0:
+            if self.seed is not None:
+                br.i_l, br.m_l, br.i_s, br.m_s = self.seed["rates"]
+            else:
+                br.i_l, br.m_l, br.i_s, br.m_s = br.c_i, br.c_m, br.c_is, br.c_ms
+        elif self.stale:
+            raise ValueError(
+                "res.costs() can't rebuild a liquidation on this warmup: its margin series is computed with state "
+                "(a window or a lag) that a live warmup continuing an earlier one, or one after load_state, doesn't "
+                "have here; take res.costs() from a backtest of the whole history, or from the first warmup")
         else:
             br._rates(self.series[0][j], self.series[1][j], self.scratch)
 
@@ -1596,7 +1608,11 @@ class _Impacts:
         money (a float, the broker's ``_impact_money``)."""
         br, b = self.broker, self.b
         prev = t - 1 if t else None
-        if prev is None:
+        seed = self.seed if prev is None else None
+        if seed is not None:  # a warmup's first bar: the live state it started from (in the broker's units)
+            br.qty, br.avg, br.cash = seed["position"], seed["avg_price"], seed["cash"]
+            lv = [seed[k] for k in ("stop", "target", "entry_limit", "entry_stop", "liq_price")]
+        elif prev is None:
             br.qty, br.avg, br.cash = 0.0, math.nan, 0.0
             lv = [math.nan] * 5
         else:
@@ -1604,7 +1620,8 @@ class _Impacts:
             lv = [self.units(b[k][prev]) for k in ("stop", "target", "entry_limit", "entry_stop", "liq_price")]
         o, c = self.o[t], self.c[t]
         w_bar = b["volume"][t]
-        w_open = w_bar if br.open_from == 1.0 else (b["open_volume"][prev] if prev is not None else math.nan)
+        w_open = (w_bar if br.open_from == 1.0 else b["open_volume"][prev] if prev is not None
+                  else seed["open_volume"] if seed is not None else math.nan)
         out, total, u = [], 0.0, 0.0
         start = o  # where the bar's path starts for a liquidation: after a resting entry filled inside it, there
         for k, (slot, reason, px, q, side) in enumerate(fills):
@@ -1645,8 +1662,8 @@ class _Impacts:
 def _cost_events(f) -> tuple:
     """Every fill of one instrument's bars, in time order (``fill_events``' order, built with numpy): its bar, its
     slot (0 the first exit slot, 1 the entry, 2 the second exit slot) and its trade (each entry opens one; a
-    position is never open twice, so every exit belongs to the latest entry before it). Exits before any entry,
-    and exits due that filled nothing, are left out."""
+    position is never open twice, so every exit belongs to the latest entry before it; -1 for an exit before
+    any entry, of a position a live warmup started with). Exits due that filled nothing are left out."""
     n = len(f["entry_price"])
     entry, x1, x2 = (~np.isnan(f[k]) for k in ("entry_price", "exit_price", "exit2_price"))
     late = engine_py.after_entry_mask(f["exit_reason"])
@@ -1655,9 +1672,7 @@ def _cost_events(f) -> tuple:
     bars = np.broadcast_to(np.arange(n)[:, None], present.shape)[present]
     place = np.broadcast_to(np.arange(4), present.shape)[present]
     slot = np.array([0, 1, 0, 2])[place]
-    trade = np.cumsum(slot == 1) - 1
-    keep = trade >= 0
-    return bars[keep], slot[keep], trade[keep]
+    return bars, slot, np.cumsum(slot == 1) - 1
 
 
 def cost_table(b, strategy, prices=None, exact=False):
@@ -1687,14 +1702,15 @@ def cost_table(b, strategy, prices=None, exact=False):
     f = {k: np.asarray(b[k], dtype=float) if k in b else np.full(n, math.nan)
          for k in _TRADE_COLUMNS + _EXIT_QTY_COLUMNS + PERCENT_COLUMNS}
     t, slot, trade = _cost_events(f)
-    is_entry = slot == 1
     pick = {0: "exit", 1: "entry", 2: "exit2"}
     col = lambda name: np.select([slot == k for k in pick], [f[f"{v}_{name}"][t] for v in pick.values()])  # noqa
     px, q, a_col, i_col = col("price"), col("qty"), col("adverse"), col("impact")
-    entries = np.flatnonzero(is_entry)
-    q0 = q[entries]  # each trade's entry quantity
-    side = np.where(q0[trade] > 0.0, 1.0, -1.0) * np.where(is_entry, 1.0, -1.0)
-    q = np.where(np.isnan(q), -q0[trade], q)  # an exit without a quantity closes the whole position
+    # each fill's trade's entry quantity: a position a live warmup started with (trade -1) is its start's
+    seed = prices.seed if prices is not None and prices.seed is not None else None
+    carried = seed.row()["position"] if seed is not None and (trade < 0).any() else math.nan
+    q0 = np.r_[q[slot == 1], carried][trade]
+    side = np.where(q0 > 0.0, 1.0, -1.0) * np.where(slot == 1, 1.0, -1.0)
+    q = np.where(np.isnan(q), -q0, q)  # an exit without a quantity closes the whole position
     reason = np.where(slot == 2, f["exit2_reason"][t], f["exit_reason"][t])
     money = np.zeros(len(t))  # design 0021's impact of each fill, without percent costs
     if cap and not pct:
@@ -1709,6 +1725,13 @@ def cost_table(b, strategy, prices=None, exact=False):
         for k0, k1 in zip(starts, np.r_[starts[1:], len(t)]):
             money[k0:k1] = impacts.bar(int(t[k0]), [(int(slot[i]), reason[i], px[i], q[i], side[i])
                                                      for i in range(k0, k1)])
+    # the fills of a position the warmup started with replay above; its trade began before these bars: no row
+    keep = trade >= 0
+    t, slot, trade, px, q, a_col, i_col, side, reason, money = (x[keep] for x in (t, slot, trade, px, q, a_col, i_col,
+                                                                                 side, reason, money))
+    is_entry = slot == 1
+    entries = np.flatnonzero(is_entry)
+    q0 = q[entries]
     if pct:  # the price before costs: the fill's price less its adverse move, in whole ticks on a grid
         if tick is None:
             r = np.abs(px - side * a_col)
@@ -1774,18 +1797,97 @@ def cost_table(b, strategy, prices=None, exact=False):
     return out
 
 
-def kept_prices(strategy, columns, layout=None):
-    """What ``res.costs()`` keeps of a backtest's inputs, for a capacity strategy without percent costs
-    (``_Impacts``); None for any other. Copies of the open and close (``columns``: name -> values, in the broker's
-    units: tick counts on a grid), and, with a margin series, the broker's margin args as it read them (initial,
-    maintenance) and whether it stepped each bar (all four prices given), from ``layout`` (the ``Layout`` the
-    program ran on, or a function that makes it; ``_margin_values``)."""
+class _Kept:
+    """What ``res.costs()`` keeps of a run's inputs for a capacity strategy without percent costs (``_Impacts``):
+    copies of the open and close, in the broker's units (tick counts on a grid); with a margin series, the
+    broker's margin args as it read them (initial, maintenance) and whether it stepped each bar; and for a live
+    warmup, the live state it started from (``_Seed``). One instrument's rows, or a panel's long rows."""
+
+    __slots__ = ("open", "close", "initial", "maintenance", "stepped", "seed", "stale")
+
+    def __init__(self, open_, close, margin=None, seed=None, stale=False):
+        self.open, self.close = open_, close
+        self.initial, self.maintenance, self.stepped = margin if margin is not None else (None, None, None)
+        self.seed = seed
+        self.stale = stale  # a margin series that carries state, computed fresh on a warmup that isn't
+
+    def take(self, rows, name=None) -> "_Kept":
+        """One instrument's part of a panel's: its rows, and its lane's state."""
+        cut = (lambda x: None if x is None else x[rows])
+        out = _Kept(cut(self.open), cut(self.close), None, None if self.seed is None else self.seed.lane(name),
+                    self.stale)
+        out.initial, out.maintenance, out.stepped = cut(self.initial), cut(self.maintenance), cut(self.stepped)
+        return out
+
+
+class _Seed:
+    """The live state a warmup started from: a snapshot of the live stream (the same bytes from either engine),
+    read only when ``res.costs()`` needs it, on the Python engine (``row``). ``lanes``: a live panel's lane per
+    instrument; ``name``: this instrument's (None for one instrument)."""
+
+    def __init__(self, strategy, data, lanes=None, name=None):
+        self.strategy, self.data, self.lanes, self.name = strategy, data, lanes, name
+        self._row = None
+
+    @staticmethod
+    def of(strategy, stream, lanes=None):
+        """The state ``stream`` holds now, or None while it holds nothing (no tick yet)."""
+        from . import snapshot
+        data = stream.snapshot()
+        return _Seed(strategy, data, dict(lanes) if lanes is not None else None) \
+            if snapshot.header_of(data)["ticks"] else None
+
+    def lane(self, name):
+        if self.lanes is None or name not in self.lanes:
+            return None  # an instrument the warmup listed: a fresh lane
+        return _Seed(self.strategy, self.data, self.lanes, name)
+
+    def row(self) -> dict:
+        """The broker's state at the last close before the warmup, as ``_Impacts`` reads a bar before the first:
+        the position, average price, cash and resting levels (in the broker's units), the liquidation level, the
+        open reference latched at that close, and the margin rates read there."""
+        if self._row is None:
+            s = self.strategy
+            program = s._program(None)
+            if self.lanes is None:
+                kernels = program.restore(self.data).rows.fns
+            else:
+                kernels = program.restore_panel(self.data)._lanes[self.lanes[self.name]].kernels
+            nodes = s.ir.nodes
+            bi = next(i for i, n in enumerate(nodes) if n.op == "broker")
+            br = kernels[bi]
+            row = {"position": br.qty, "avg_price": br.avg, "cash": br.cash, "stop": br.stop, "target": br.target,
+                   "entry_limit": br.pend_limit, "entry_stop": br.pend_trigger if br.entry_orders else math.nan,
+                   "liq_price": br._liq_level(br.m_l, br.m_s) if br.margin else math.nan,
+                   "rates": (br.i_l, br.m_l, br.i_s, br.m_s) if br.margin else None}
+            # the open reference latched at the last close: `_open_reference`'s scan holds (NaN flag, value)
+            latch = nodes[s.ir.outputs[list(s.output_names).index("open_volume")]]
+            scans = [j if nodes[j].op == "scan" else nodes[j].args[0] for j in latch.args
+                     if nodes[j].op == "scan" or (nodes[j].op == "slot" and nodes[nodes[j].args[0]].op == "scan")]
+            missing, value = kernels[scans[0]].state[:2]
+            row["open_volume"] = math.nan if missing != 0.0 else value
+            self._row = row
+        return self._row
+
+
+def kept_prices(strategy, columns, layout=None, engine=None, seed=None):
+    """What ``res.costs()`` keeps of a backtest's or warmup's inputs (``_Kept``), for a capacity strategy without
+    percent costs; None for any other. ``columns``: name -> values, in the broker's units; with a margin series,
+    its args come from ``layout`` (the ``Layout`` the program ran on, or a function that makes it), computed on
+    ``engine`` (``_margin_values``); ``seed``: a warmup's starting state."""
     if not _keeps_prices(strategy):
         return None
-    kept = tuple(np.array(columns[k], dtype=float) for k in ("open", "close"))
+    o, c = (np.array(columns[k], dtype=float) for k in ("open", "close"))
     if _margin_constants(strategy.ir) is not None or engine_py.FLAG_MARGIN not in _broker_blocks(strategy.ir):
-        return kept
-    return kept + _margin_values(strategy.ir, layout() if callable(layout) else layout)
+        return _Kept(o, c, seed=seed)
+    margin, stateful = _margin_values(strategy.ir, layout() if callable(layout) else layout, engine)
+    return _Kept(o, c, margin, seed, stale=seed is not None and stateful)
+
+
+def _stream_engine(stream):
+    """The engine module a live stream runs on (None: Python)."""
+    from . import engine_rust
+    return engine_rust if type(stream).__module__ == engine_rust.__name__ else None
 
 
 def _keeps_prices(strategy) -> bool:
@@ -1793,7 +1895,7 @@ def _keeps_prices(strategy) -> bool:
     return engine_py.broker_capacity(params) and not engine_py.broker_percent_costs(params)
 
 
-def long_prices(strategy, long, layout=None):
+def long_prices(strategy, long, layout=None, engine=None, seed=None):
     """``kept_prices`` from a panel's long frame (its rows' order), ticked inputs as tick counts."""
     from . import ticks
     if not _keeps_prices(strategy):
@@ -1803,7 +1905,7 @@ def long_prices(strategy, long, layout=None):
     for k in ("open", "close"):
         a = np.asarray(long.src[k], dtype=float)
         cols[k] = ticks.tick_counts(a, types[k].tick, k) if types[k].tick is not None else a
-    return kept_prices(strategy, cols, layout)
+    return kept_prices(strategy, cols, layout, engine, seed)
 
 
 def _quietly(fn, *args):
@@ -1829,11 +1931,12 @@ def _margin_constants(ir):
     return tuple(float(x.params[0]) for x in nodes) if all(x.op == "const" for x in nodes) else None
 
 
-def _margin_values(ir, layout) -> tuple:
-    """(the broker's initial and maintenance margin args, each bar's; 1.0 where it stepped the bar, all of its
-    open, high, low and close given, else 0.0), as the program computed them on ``layout``, in its rows' order
-    (a panel's long rows). A constant or an input is read as it is; anything else runs the part of the program
-    it reads, on the Python engine (Python and Rust compute every node bit for bit the same)."""
+def _margin_values(ir, layout, engine=None) -> tuple:
+    """((the broker's initial and maintenance margin args, each bar's; True where it stepped the bar, all of
+    its open, high, low and close given), whether computing them carries state), as the program computed them
+    on ``layout``, in its rows' order (a panel's long rows). A constant or an input is read as it is; anything
+    else runs the part of the program it reads (``_sub_ir``) on ``engine``, the engine the run used (the module,
+    or None for Python), so its values are the ones the broker read."""
     from . import panel
     br = next(n for n in ir.nodes if n.op == "broker")
     a = engine_py.broker_blocks(br.params)[engine_py.FLAG_MARGIN][1]
@@ -1849,9 +1952,13 @@ def _margin_values(ir, layout) -> tuple:
             values[i] = np.asarray(layout.arrays[int(node.params[0])], dtype=float)
         elif i not in run:
             run.append(i)
+    stateful = False
     if run:
-        program = engine_py.PyProgram(_sub_ir(ir, run))
+        sub = _sub_ir(ir, run)
+        stateful = any(n.gate is not None or hasattr(getattr(fn, "__self__", fn), "save")  # a kernel with state
+                       for n, fn in zip(sub.nodes, engine_py._Rows(sub.nodes).fns) if fn is not None)
         ev = {} if layout.events is None else {"events": layout.events}
+        program = engine.RustProgram(sub, sub.to_text()) if engine and not ev else engine_py.PyProgram(sub)
         if layout.kind is None:
             out = program.batch(layout.arrays, **ev)
         else:
@@ -1859,10 +1966,9 @@ def _margin_values(ir, layout) -> tuple:
             T, N = layout.g.shape
             out = program.batch_panel_long(layout.arrays, t, lane, N, T, None, **ev)
         values.update(zip(run, np.asarray(out, dtype=float)))
-    cols = np.vstack([values[i] for i in want])
-    cols = panel.from_engine(cols, cells)
-    stepped = np.all(~np.isnan(cols[:4]), axis=0).astype(float)
-    return cols[4].copy(), cols[5].copy(), stepped
+    cols = panel.from_engine(np.vstack([values[i] for i in want]), cells)
+    stepped = np.all(~np.isnan(cols[:4]), axis=0)
+    return (cols[4].copy(), cols[5].copy(), stepped), stateful
 
 
 def _sub_ir(ir, outputs):
@@ -2263,7 +2369,7 @@ class PanelResult(Tables):
             rows = self._rows[name]
             bars = self.bars.iloc[rows].drop(columns=list(ACCOUNT_OUTPUTS))
             bars.index = pd.Index(self._times[rows], name=self.equity.index.name)
-            prices = None if self._prices is None else tuple(x[rows] for x in self._prices)
+            prices = None if self._prices is None else self._prices.take(rows, name)
             self._cache[name] = Result(bars, self.strategy, capital=self.sleeve, prices=prices)
         return self._cache[name]
 
@@ -2523,8 +2629,9 @@ class LiveStrategy(LiveSignal):
 
     def warmup(self, data=None, **cols) -> Result:
         """Feed history bar by bar; returns the same ``Result`` a backtest would."""
-        out, index, arrays = self._feed(data, cols)
         s = self.signal
+        seed = _Seed.of(s, self._stream) if _keeps_prices(s) else None  # the state this warmup starts from
+        out, index, arrays = self._feed(data, cols)
         prices = kept_prices(s, dict(zip([n for n, _ in s.inputs], arrays)),
-                             lambda: _quietly(s._prepare_single, data, cols))
+                             lambda: _quietly(s._prepare_single, data, cols), _stream_engine(self._stream), seed)
         return Result(s._shape(out, index, native=False), s, prices=prices)

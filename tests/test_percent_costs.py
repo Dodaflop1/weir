@@ -48,7 +48,7 @@ from weir import (Capacity, Costs, Margin, Orders, Price, Ratio, Volume, WeirErr
                   engine_py, from_entry, lag, limit, load_state, percent_of_equity, portfolio, risk, stop, units,
                   Weights, where)
 from weir.compiler import PERCENT_COSTS_IR_VERSION  # noqa: E402
-from weir.orders import Strategy  # noqa: E402
+from weir.orders import COST_PARTS, Strategy  # noqa: E402
 from weir.ticks import LEVEL_SNAP, LEVEL_SNAP_MAX  # noqa: E402
 
 N_SINGLE = int(os.environ.get("WEIR_PERCENT_COSTS_SINGLE", "60"))
@@ -703,7 +703,104 @@ class CostsBreakdown(unittest.TestCase):
             with mock.patch.object(engine_py.Broker, "_impact", off), self.subTest(seed=seed):
                 with self.assertRaisesRegex(ValueError, "bug in Weir"):
                     res.costs()
-        self.assertFalse(hasattr(orders._Impacts, "rested"))
+
+    def test_continued_warmups(self):
+        """Live warmups that continue each other (two, three, and one after load_state), with capacity, constant
+        margin and a margin series, on both engines: each starts from the live state it continues (the carried
+        position, its levels, the open reference and the margin rates), so res.costs() rebuilds every fill
+        exactly, a carried position's exits included, and each trade entered within a warmup has the costs a
+        backtest of the whole history gives it."""
+        kinds = {"capacity": dict(block="capacity"),
+                 "margin": dict(block="both", size="percent", stop=None, pct=320, maintenance=0.1),
+                 "series": dict(block="both", size="percent", stop=None, pct=320, maintenance=0.02,
+                                mseries=(0.29, 0.02, 0.1, math.nan))}
+        compared, carried = 0, 0
+        for seed in range(1, 13):
+            for kind, extra in kinds.items():
+                sp = dict(draw(seed), **extra)
+                df = single_data(sp)
+                s = without_percents(sp)
+                full = quiet(s.backtest, df, engine="python").costs(exact=True)
+                for engine in ENGINES:
+                    for cuts in ((150,), (100, 200), ("state", 150)):
+                        live = s.live(engine=engine)
+                        bounds = [c for c in cuts if c != "state"]
+                        edges = [0, *bounds, len(df)]
+                        for k, (a, b) in enumerate(zip(edges, edges[1:])):
+                            if cuts[0] == "state" and k == 1:
+                                live = weir.load_state(s, live.state_bytes(), engine=engine)
+                            res = quiet(live.warmup, df.iloc[a:b])
+                            with self.subTest(seed=seed, kind=kind, engine=engine, cuts=cuts, part=k):
+                                got = res.costs(exact=True)
+                                carried += int(k > 0 and res.bars["position"].iat[0] != 0.0)
+                                for _, row in got.iterrows():
+                                    if row["open"] and b < len(df):
+                                        continue  # still open at this warmup's end: its later fills come later
+                                    want = full[full["entry_bar"] == row["entry_bar"] + a].iloc[0]
+                                    for p in COST_PARTS + ("total",):
+                                        self.assertEqual(row[p], want[p], p)
+                                    compared += 1
+        self.assertGreater(compared, 500)
+        self.assertGreater(carried, 20)
+
+    def test_continued_panel_warmups(self):
+        """A live panel's warmups that continue each other, and one after load_state, with capacity, constant
+        margin and a margin series: every trade entered and closed within a warmup has the costs of a live panel
+        fed the whole history at once."""
+        compared = 0
+        for seed in range(700, 706):
+            for extra in (dict(block="capacity"),
+                          dict(block="both", size="percent", stop=None, pct=320, maintenance=0.1),
+                          dict(block="both", size="percent", stop=None, pct=320, maintenance=0.02,
+                               mseries=(0.29, 0.02, 0.1, math.nan))):
+                sp0 = dict(draw(seed), **extra)
+                df = panel_data(sp0)
+                names = sorted(set(df.index.get_level_values(1)))
+                s = without_percents(dict(sp0, sleeves=len(names), capital=10_000.0 * len(names)))
+                whole = quiet(s.live(universe=names, engine="python").warmup, df)
+                times = df.index.get_level_values(0)
+                cut = times.unique()[len(times.unique()) // 2]
+                for engine in ENGINES:
+                    for restart in (False, True):
+                        live = s.live(universe=names, engine=engine)
+                        parts = [quiet(live.warmup, df[times < cut])]
+                        if restart:
+                            live = weir.load_state(s, live.state_bytes(), universe=names, instruments=live.instruments,
+                                                   t=cut - pd.Timedelta("1h"), engine=engine)
+                        parts.append(quiet(live.warmup, df[times >= cut]))
+                        for res in parts:
+                            c = res.costs(exact=True)
+                            for _, row in c[~c["open"]].iterrows():
+                                mine, ref = res[row["instrument"]].bars.index, whole[row["instrument"]].bars.index
+                                w = whole[row["instrument"]].costs(exact=True)
+                                want = w[ref[w["entry_bar"]] == mine[row["entry_bar"]]]
+                                with self.subTest(seed=seed, block=sp0["block"], engine=engine, restart=restart):
+                                    self.assertEqual(len(want), 1)
+                                    for p in COST_PARTS + ("total",):
+                                        self.assertEqual(row[p], want[p].iloc[0], p)
+                                compared += 1
+        self.assertGreater(compared, 100)
+
+    def test_a_stateful_margin_series_on_a_continued_warmup(self):
+        """A margin series with state (``lag(mm, 1)``) on a warmup that continues another can't be rebuilt: its
+        state isn't the live one's. res.costs() says so, by name, when a liquidation needs it; the first warmup
+        and a backtest are exact."""
+        raised = 0
+        for seed in range(900, 930):
+            sp = dict(draw(seed), block="both", size="percent", stop=None, pct=320, maintenance=0.02,
+                      mseries=(0.29, 0.02, 0.1, math.nan), mexpr=True)
+            df = single_data(sp)
+            s = without_percents(sp)
+            live = s.live(engine="python")
+            quiet(live.warmup, df.iloc[:150]).costs()
+            res = quiet(live.warmup, df.iloc[150:])
+            try:
+                res.costs()
+            except ValueError as e:
+                self.assertIn("margin series is computed with state", str(e))
+                self.assertNotIn("bug in Weir", str(e))
+                raised += 1
+        self.assertGreater(raised, 0)
 
     def test_impact_totals_on_panels(self):
         """Panels: each instrument's impact in res.costs() sums to its bars' impact."""
