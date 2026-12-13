@@ -791,6 +791,82 @@ def horizons(decl: EventDecl, us, name, labels=None) -> np.ndarray:
     return us + decl.bar
 
 
+# --- where each event became visible (§4: `res.events`, built in phase 4) ------------------------------------
+def _times(us) -> "object":
+    import pandas as pd
+    us = np.asarray(us, dtype=np.float64)
+    out = np.full(len(us), np.datetime64("NaT"), dtype="datetime64[us]")
+    ok = ~np.isnan(us)
+    out[ok] = us[ok].astype(np.int64).astype("datetime64[us]")
+    return pd.DatetimeIndex(out).tz_localize("UTC")
+
+
+def _rows_of(decl, table, t, name) -> tuple:
+    """For each event of ``table`` (one lane's, in event order), the position of the first of the lane's rows ``t``
+    whose end reaches it (``end(t) >= e``, D3) and of the first whose start does (``t >= e``, ``at_open``); ``len(t)``
+    where none does. Also the rows' ends."""
+    t = np.asarray(t, dtype=np.float64)
+    ends = horizons(decl, t, name)
+    return np.searchsorted(ends, table.e, side="left"), np.searchsorted(t, table.e, side="left"), ends
+
+
+def visibility(decl, table, t, *, lanes=None, lane=None, labels=None):
+    """``res.events[name]``: one row per event, in event order (``e``, then sequence), saying on which row it
+    became visible. ``t``: the rows' start times (µs), in time order. On a panel, a per-instrument input passes
+    ``lanes`` (one table per lane), ``lane`` (each row's lane) and ``labels`` (each lane's instrument); a global
+    input passes the panel's timestamps, since every lane present at a timestamp has the same row end (D7).
+
+    Columns: ``row`` (the event's row in the table passed), ``instrument`` (per-instrument inputs on a panel),
+    ``known_at`` (as given, a date already read with ``dates="end"``), ``effective_at`` (``known_at + delay``),
+    ``visible_on`` (the start of the first row whose end reaches ``effective_at``: its values see the event, and
+    an order decided there fills at the next open), ``row_end`` (that row's end) and ``at_open_on`` (the first row
+    that starts at or after ``effective_at``: what ``at_open`` reads, and ``exit_on_close`` may). NaT where no row
+    does: the event came after the last row. A single instrument's frame also has ``bar``, the position of
+    ``visible_on`` in the data (-1 for none)."""
+    import pandas as pd
+    name = f"t` (event input `{decl.name}`"
+    if lanes is None:
+        t = np.asarray(t, dtype=np.float64)
+        if lane is not None:  # a global input on a panel: its rows are the panel's timestamps
+            t = np.unique(t)
+        r, o, ends = _rows_of(decl, table, t, name)
+        parts = [(table, r, o, t, ends, None)]
+    else:
+        parts = []
+        lane = np.asarray(lane)
+        for j, tb in enumerate(lanes):
+            if len(tb):
+                tj = np.asarray(t, dtype=np.float64)[lane == j]
+                r, o, ends = _rows_of(decl, tb, tj, name)
+                parts.append((tb, r, o, tj, ends, labels[j]))
+
+    def pick(values, idx):
+        v = np.append(np.asarray(values, dtype=np.float64), np.nan)
+        return v[np.minimum(idx, len(values))]
+
+    cols = {k: [] for k in ("row", "instrument", "known_at", "e", "on", "end", "open", "bar")}
+    for tb, r, o, tj, ends, inst in parts:
+        cols["row"].append(tb.rows)
+        cols["instrument"].append(np.full(len(tb), inst, dtype=object))
+        cols["known_at"].append(tb.known_at)
+        cols["e"].append(tb.e)
+        cols["on"].append(pick(tj, r))
+        cols["end"].append(pick(ends, r))
+        cols["open"].append(pick(tj, o))
+        cols["bar"].append(np.where(r < len(tj), r, -1))
+    cat = {k: np.concatenate(v) if v else np.array([]) for k, v in cols.items()}
+    order = np.lexsort((cat["row"], cat["e"])) if lanes is not None else np.arange(len(cat["e"]))
+    frame = {"row": cat["row"].astype(np.int64)[order]}
+    if lanes is not None:
+        frame["instrument"] = cat["instrument"][order]
+    frame.update({"known_at": _times(cat["known_at"][order]), "effective_at": _times(cat["e"][order]),
+                  "visible_on": _times(cat["on"][order]), "row_end": _times(cat["end"][order]),
+                  "at_open_on": _times(cat["open"][order])})
+    if lanes is None and lane is None:
+        frame["bar"] = cat["bar"].astype(np.int64)[order]
+    return pd.DataFrame(frame)
+
+
 def check_bars(decls, timeframe_bars, loc_of) -> None:
     """W0222: every event input and every timeframe must give the same `bar` (§3.1)."""
     seen = []

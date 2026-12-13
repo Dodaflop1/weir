@@ -1001,6 +1001,7 @@ class Strategy(Signal):
         self._data_warnings(layout)
         bars = self._shape(out, layout.index, native=False)
         res = Result(bars, self)
+        res._events = self._event_rows(layout)
         self._broker_warnings(res)
         self._fill_warnings(bars, layout)
         return res
@@ -1062,6 +1063,7 @@ class Strategy(Signal):
         import pandas as pd
         bars = pd.DataFrame(self._pad(res).T, columns=self.bar_columns, index=long.index, copy=False)
         out = PanelResult(bars, self, long, g)
+        out._events = self._event_rows(layout)
         self._broker_warnings(out, 5)
         self._fill_warnings(bars, layout)
         return out

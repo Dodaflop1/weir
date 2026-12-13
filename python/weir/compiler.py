@@ -1200,6 +1200,30 @@ class Signal:
             tables.append(events.prepare(decl, cols.pop(name), single=single))
         return cols, tables
 
+    def _event_rows(self, layout) -> dict:
+        """``res.events`` (design 0023, §4): for each event input, the row on which each event became visible."""
+        if layout.events is None:
+            return {}
+        out = {}
+        for (name, decl), (how, tb) in zip(self.event_inputs, layout.events):
+            t = layout.arrays[decl.t_input]
+            if layout.kind is None:
+                out[name] = events.visibility(decl, tb, t)
+            elif how == "global":
+                out[name] = events.visibility(decl, tb, t, lane=layout.engine[1])
+            else:
+                out[name] = events.visibility(decl, None, t, lanes=tb, lane=layout.engine[1],
+                                              labels=list(layout.g.lanes))
+        return out
+
+    def event_rows(self, data=None, **cols) -> dict:
+        """For each event input, the row on which each event became visible, as ``res.events`` gives it for a
+        strategy or a portfolio (design 0023, §4): a signal's backtest returns its outputs alone. Takes the same
+        arguments as ``backtest``; see ``weir.events.visibility`` for the columns."""
+        if not self.event_inputs:
+            return {}
+        return self._event_rows(self._prepare(data, cols))
+
     # --- backtest = prepare + run (design 0017, §5.3): a sweep prepares once and runs many programs --------
     def _prepare(self, data=None, cols=None) -> "Layout":
         """``backtest``'s first step: the data laid out for the engine, for this

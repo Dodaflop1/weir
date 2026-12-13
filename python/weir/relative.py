@@ -82,6 +82,15 @@ class Tables:
     ``equity``, ``trades`` (with ``exit_time``) and ``capital``. Being one also makes a result a valid
     benchmark (D1)."""
 
+    @property
+    def events(self) -> dict:
+        """For each event input (design 0023, §4), one row per event saying on which row it became visible:
+        ``visible_on`` (the first row whose end reaches its ``known_at + delay``; an order decided there fills at
+        the next open) and ``at_open_on`` (what ``at_open`` and ``exit_on_close`` read), with ``known_at``,
+        ``effective_at`` and ``row`` (its row in the table passed). Empty without event inputs. See
+        ``weir.events.visibility``."""
+        return getattr(self, "_events", None) or {}
+
     def by_year(self, benchmark=None, periods=252, freq="B"):
         """One row per calendar year (in the equity's time zone), cut at the bars' own timestamps:
         ``return_pct`` (the year's last equity over the previous year's, over ``capital`` for the first year),
