@@ -1295,23 +1295,25 @@ class WindowTable(Table):
         for idx, (s, e, wd) in enumerate(self.windows, start=1):
             pick = np.isin(weekday, np.array(wd, dtype=np.int64))
             d = dates[pick]
-            _, us0, us1 = _local_spans(d * DAY_US + s, d * DAY_US + e, a, o)
+            row, us0, us1 = _local_spans(d * DAY_US + s, d * DAY_US + e, a, o)
             us0, us1 = np.maximum(us0, r0), np.minimum(us1, r1)
             ok = us0 < us1
-            spans.append(np.stack([us0[ok], us1[ok], np.full(int(ok.sum()), idx, np.int64)], axis=1))
-        sp = np.concatenate(spans) if spans else np.zeros((0, 3), np.int64)
+            spans.append(np.stack([us0[ok], us1[ok], np.full(int(ok.sum()), idx, np.int64), d[row][ok]], axis=1))
+        sp = np.concatenate(spans) if spans else np.zeros((0, 4), np.int64)
         sp = sp[np.lexsort((sp[:, 1], sp[:, 0]))]
         merged = []
-        for st, e, idx in sp.tolist():
-            if merged and merged[-1][2] == idx and merged[-1][1] == st:  # one window's two pieces that touch are one
+        for st, e, idx, day in sp.tolist():
+            # one occurrence's two pieces that touch (a DST change inside it) are one bucket; occurrences on
+            # different days stay apart, even when they touch (a window of a whole day)
+            if merged and merged[-1][2] == idx and merged[-1][3] == day and merged[-1][1] == st:
                 merged[-1][1] = e
             else:
-                merged.append([st, e, idx])
+                merged.append([st, e, idx, day])
         # every bucket, windows and the default stretches between them, of which this piece keeps those that start
         # in its year: a default stretch runs from a window's end (or the range's start) to the next window's
         # start (or the range's end), across a year's end
         out, cur = [], r0 if first == cal.start and y0 == cal.start else None
-        for st, e, idx in merged:
+        for st, e, idx, _ in merged:
             if cur is not None and st > cur and p0 <= cur < p1:
                 out.append((cur, st, 0))
             if p0 <= st < p1:

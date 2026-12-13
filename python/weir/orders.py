@@ -1146,7 +1146,7 @@ class Strategy(Signal):
             # rule says, NaN included (LUC-64)
             moc = delist if not moc_given else delisting_wins(delist, moc)
             moc_given = True
-        c, s = self.costs, self.size
+        c, s = self.costs_used, self.size
         params = (policy, s.mode, s.value, s.point_value, self.sleeve, adv,
                   c.commission_pct / 100.0, c.commission_per_unit, c.commission_per_order,
                   stop_mode, target_mode, 1.0 if o.frozen else 0.0, entry_type, be_mode,
