@@ -1,6 +1,6 @@
 # Scoping note: should Weir support options, and what is the smallest useful version? (LUC-101)
 
-Status: **Proposed, awaiting the owner's approval.** A scoping note, not a design: it says what supporting options would take and recommends how much of it to do, so the owner can decide before anyone writes a full design. Docs only: nothing is built, no data was bought or downloaded, and no account was opened anywhere. It reads designs [0020](0020-adjusted-prices.md) (adjusted prices), [0021](0021-capacity.md) (capacity), [0022](0022-margin.md) (margin), [0023](0023-events.md) (event inputs), [0038](0038-futures-rolls.md) (futures rolls) and [0039](0039-costs-over-time.md) (costs over time), and refers to [0001](0001-jit.md), [0004](0004-cross-sectional.md), [0014](0014-order-layer.md), [0015](0015-portfolio-broker.md), [0031](0031-fill-reconciliation.md), [0032](0032-chunked-input.md), [0034](0034-paper-trading-and-connectors.md) and [0036](0036-order-layer-v2.md).
+Status: **Approved** (13 December 2026): the owner accepted the recommendation and the recommended answer to each question. A scoping note, not a design: it says what supporting options would take and recommends how much of it to do, so the owner can decide before anyone writes a full design. Docs only: nothing is built, no data was bought or downloaded, and no account was opened anywhere. It reads designs [0020](0020-adjusted-prices.md) (adjusted prices), [0021](0021-capacity.md) (capacity), [0022](0022-margin.md) (margin), [0023](0023-events.md) (event inputs), [0038](0038-futures-rolls.md) (futures rolls) and [0039](0039-costs-over-time.md) (costs over time), and refers to [0001](0001-jit.md), [0004](0004-cross-sectional.md), [0014](0014-order-layer.md), [0015](0015-portfolio-broker.md), [0031](0031-fill-reconciliation.md), [0032](0032-chunked-input.md), [0034](0034-paper-trading-and-connectors.md) and [0036](0036-order-layer-v2.md).
 
 ## Plain-language summary
 
@@ -132,8 +132,10 @@ Option trading (phases 2 to 5) is more work than the futures designs (0020 and 0
 - Volatility products that aren't options: VIX futures (a 0038 chain) and volatility ETFs (ordinary instruments, with 0020's adjustments).
 - Market making and order-book simulation: Weir models a trader taking quotes, not posting them.
 
-## 9. Questions for the owner
+## 9. Questions for the owner (decided)
 
-1. **Do you want to trade options yourself, or only use option markets as a signal? If you want to trade them, which ones: US stock or index options, or crypto options on Deribit?** Recommended: **only as a signal, for now.** That needs nothing beyond phase 0, and trading can be decided after 1.0.
-2. **Should phase 0 (a guide section and a worked VIX example, no new code) go in before 1.0?** Recommended: **yes, as part of 0023's phase 4.** It is small, and it stops the two leaks Weir can't catch on its own: a 16:00 stamp on a 16:15 number, and dates left as midnights.
-3. **If you trade options later, does your broker give you option-chain history for free?** Recommended: **check when option trading comes up, not now.** The answer decides whether option fills could ever be checked against real US quotes without buying data.
+The owner's answers (13 December 2026): (1) options only as a signal for now; (2) phase 0, the guide section and the worked VIX example, goes in before 1.0 as part of 0023's phase 4; (3) the broker question waits until option trading comes up.
+
+1. **Do you want to trade options yourself, or only use option markets as a signal? If you want to trade them, which ones: US stock or index options, or crypto options on Deribit?** Recommended: **only as a signal, for now.** **Decided: accepted.** That needs nothing beyond phase 0, and trading can be decided after 1.0.
+2. **Should phase 0 (a guide section and a worked VIX example, no new code) go in before 1.0?** Recommended: **yes, as part of 0023's phase 4.** **Decided: accepted.** It is small, and it stops the two leaks Weir can't catch on its own: a 16:00 stamp on a 16:15 number, and dates left as midnights.
+3. **If you trade options later, does your broker give you option-chain history for free?** Recommended: **check when option trading comes up, not now.** **Decided: accepted.** The answer decides whether option fills could ever be checked against real US quotes without buying data.
