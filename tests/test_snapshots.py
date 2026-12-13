@@ -455,7 +455,8 @@ class SplitPoint(unittest.TestCase):
 
     def test_nan_payloads_and_negative_zero_survive(self):
         """The planted float-round-trip bug's witness: a lag holds NaNs with
-        payloads and -0.0, and the restored stream gives them back bit for bit."""
+        payloads and -0.0, the snapshot holds their bits, and the restored
+        stream gives back the same outputs and holds the same bits."""
         @signal
         def held(x: Ratio) -> Ratio:
             return weir.lag(x, 3) + 0.0 * weir.ffill(x)
@@ -465,7 +466,11 @@ class SplitPoint(unittest.TestCase):
         self.assertIsNone(nan_payload_mismatch(held, x))
 
 
-def nan_payload_mismatch(sig, x) -> str | None:
+def nan_payload_mismatch(sig, x, held=3) -> str | None:
+    """``sig`` is a lag of ``held`` ticks of ``x`` (and more). Every output NaN
+    is the same NaN (LUC-137), so the outputs alone can't show a lost payload:
+    while the lag holds a NaN, the snapshot must hold its bits, and so must the
+    snapshot of a stream restored from it."""
     for engine in ENGINES:
         a = sig.live(engine=engine)
         whole = np.array([a.update(v) for v in x])
@@ -473,13 +478,19 @@ def nan_payload_mismatch(sig, x) -> str | None:
             b = sig.live(engine=engine)
             for v in x[:k]:
                 b.update(v)
+            nans = {struct.pack("<d", v) for v in x[max(0, k - held):k] if v != v}
+            saved = b.state_bytes()
+            if not all(n in saved for n in nans):
+                return f"{engine}, k={k}: the snapshot lost a NaN payload or a sign"
             for cont in ENGINES:
-                c = weir.load_state(sig, b.state_bytes(), engine=cont)
+                c = weir.load_state(sig, saved, engine=cont)
+                if not all(n in c.state_bytes() for n in nans):
+                    return f"{engine} -> {cont}, k={k}: the restored state lost a NaN payload or a sign"
                 rest = np.array([c.update(v) for v in x[k:]])
                 raw = sig.live(engine=cont)
                 ref = np.array([raw.update(v) for v in x])[k:]
                 if not identical(rest, ref) or not identical(rest, whole[k:]):
-                    return f"{engine} -> {cont}, k={k}: the outputs lost a NaN payload or a sign"
+                    return f"{engine} -> {cont}, k={k}: the restored stream's outputs differ"
     return None
 
 

@@ -308,7 +308,7 @@ def row_schedule(sig: Signal, df: pd.DataFrame) -> np.ndarray:
             out[:, t, j] = [vals[j][o] for o in sig.ir.outputs]
     res = np.empty((out.shape[0], len(long.us)))
     res[:, g.rows[g.presence]] = out[:, g.presence]
-    return res
+    return engine_py._outputs(res)  # written as outputs are: every NaN as one NaN (LUC-137)
 
 
 def check_schedules(seeds=range(N_RANDOM)) -> list:

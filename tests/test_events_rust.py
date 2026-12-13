@@ -31,7 +31,6 @@ and fuzz pushes against updates (`engine/fuzz/fuzz_targets/events.rs`)."""
 import contextlib
 import json
 import os
-import platform
 import sys
 import unittest
 import warnings
@@ -487,12 +486,10 @@ class Compatibility(unittest.TestCase):
     ._event_snapshot``); every other bit is compared, on every platform. The default engine of an event program is
     Rust since phase 3, so its ``out`` digest is now Rust's, unchanged.
 
-    ``test_nan_signs_on_linux_x86_64`` pins the NaN signs where they were measured: Rust's column schedule may give
-    a NaN the other sign bit where both operands of an addition are NaN (IEEE 754 leaves which NaN to the hardware,
-    and the compiler's vectorised loop may take the other operand), and of the 60 random event programs exactly
-    ``NAN_SIGN`` do so on Linux x86_64, CI's and the fixture's platform."""
-
-    NAN_SIGN = {"events_48", "events_59"}
+    ``test_rust_matches_python_bit_for_bit`` compares every bit, NaNs included, on every platform. Until LUC-137 it
+    pinned ``events_48`` and ``events_59`` as the two programs whose Rust backtest gave a NaN the other sign bit on
+    Linux x86_64 (IEEE 754 leaves which of two NaN operands an addition returns to the hardware, and the compiler's
+    vectorised loop may take the other one); every output NaN is now the positive quiet NaN."""
 
     def test_every_digest_is_unchanged(self):
         import events_rust_compat as c
@@ -517,19 +514,15 @@ class Compatibility(unittest.TestCase):
                 want.pop(field, None)
             self.assertEqual(got, want, name)
 
-    @unittest.skipUnless(RUST and sys.platform.startswith("linux") and platform.machine() == "x86_64",
-                         "the NaN signs were measured on Linux x86_64; elsewhere numpy's and the hardware's choice of "
-                         "NaN differ (test_every_digest_is_unchanged compares every other bit everywhere)")
-    def test_nan_signs_on_linux_x86_64(self):
+    @unittest.skipUnless(RUST, "Rust engine not built")
+    def test_rust_matches_python_bit_for_bit(self):
         import events_rust_compat as c
         for name, sig, t, x, ev in c._event_cases():
             a = mat(quiet(sig.backtest, t=t, x=x, ev=ev, engine="python"))
             b = mat(quiet(sig.backtest, t=t, x=x, ev=ev, engine="rust"))
-            nan = np.isnan(a)
-            self.assertTrue(np.array_equal(nan, np.isnan(b)), name)
-            self.assertTrue(np.array_equal(a[~nan].view(np.int64), b[~nan].view(np.int64)), name)
-            self.assertEqual(not np.array_equal(a.view(np.int64), b.view(np.int64)), name in self.NAN_SIGN, name)
-
+            self.assertTrue(np.array_equal(a.view(np.int64), b.view(np.int64)), name)
+            nan = a[np.isnan(a)]
+            self.assertTrue(np.all(nan.view(np.uint64) == 0x7FF8000000000000), name)
 
 if __name__ == "__main__":
     unittest.main()

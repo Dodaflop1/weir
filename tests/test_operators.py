@@ -54,9 +54,16 @@ NEW_OPS = ("mod", "floor", "ceil", "round", "cumprod", "rmom", "rargext", "value
 
 # --- helpers ------------------------------------------------------------------------
 def bits_equal(a, b) -> bool:
-    """Bit for bit, every NaN equal."""
-    a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
-    return a.shape == b.shape and bool(np.all((np.isnan(a) & np.isnan(b)) | (a.view(np.int64) == b.view(np.int64))))
+    """Bit for bit, NaNs included: every output NaN is the same NaN (LUC-137)."""
+    a, b = np.ascontiguousarray(a, dtype=np.float64), np.ascontiguousarray(b, dtype=np.float64)
+    return a.shape == b.shape and bool(np.all(a.view(np.int64) == b.view(np.int64)))
+
+
+def as_output(a) -> np.ndarray:
+    """``a`` as Weir writes an output: every NaN as ``np.nan`` (LUC-137). pandas' NaNs are the platform's."""
+    a = np.array(a, dtype=np.float64)
+    a[np.isnan(a)] = np.nan
+    return a
 
 
 def check(ok, message="") -> None:
@@ -208,9 +215,9 @@ class Oracles(unittest.TestCase):
 
     def test_cumprod_equals_pandas(self):
         r = 1.0 + np.where(np.random.default_rng(1).random(400) < 0.1, np.nan, self.a[:400] / 100)
-        self.assertTrue(bits_equal(run(lambda a: weir.cumprod(a), a=r), pd.Series(r).cumprod()))
+        self.assertTrue(bits_equal(run(lambda a: weir.cumprod(a), a=r), as_output(pd.Series(r).cumprod())))
         x = np.array([NAN, 2.0, NAN, -3.0, 0.5, np.inf, 0.0, 4.0])
-        self.assertTrue(bits_equal(run(lambda a: weir.cumprod(a), a=x), pd.Series(x).cumprod()))
+        self.assertTrue(bits_equal(run(lambda a: weir.cumprod(a), a=x), as_output(pd.Series(x).cumprod())))
 
     def test_skew_and_kurtosis_equal_pandas(self):
         for seed, scale, offset in ((0, 1.0, 0.0), (1, 3.0, 100.0), (2, 0.01, 1e4)):

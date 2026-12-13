@@ -480,7 +480,7 @@ fn a_snapshot_written_by_python_restores_and_continues() {
     let mut out = vec![0.0; program.outputs().len()];
     for (row, want) in rows.iter().zip(&outs).take(k) {
         fresh.update_into(row, &mut out).unwrap();
-        assert_eq!(&bits(&out), want);
+        assert_eq!(bits(&out), as_output(want));
     }
     assert_eq!(fresh.snapshot(), state);
     // and Python's bytes restore to a stream that continues with Python's output bits
@@ -489,9 +489,16 @@ fn a_snapshot_written_by_python_restores_and_continues() {
     assert_eq!(restored.snapshot(), state);
     for (row, want) in rows.iter().zip(&outs).skip(k) {
         restored.update_into(row, &mut out).unwrap();
-        assert_eq!(&bits(&out), want, "NaN payloads included");
+        assert_eq!(bits(&out), as_output(want));
     }
+    // the state's NaN payloads came through: the snapshots are the same bytes
     assert_eq!(restored.snapshot(), fresh_after(&program, &rows));
+}
+
+/// Output bits recorded before LUC-137 as an output is written now: every NaN
+/// the positive quiet NaN (a payload lives on in the state, not the outputs).
+fn as_output(bits: &[u64]) -> Vec<u64> {
+    bits.iter().map(|&b| if f64::from_bits(b).is_nan() { 0x7ff8_0000_0000_0000 } else { b }).collect()
 }
 
 /// A fresh stream's snapshot after every row.

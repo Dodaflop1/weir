@@ -297,6 +297,7 @@ live state: 87 floats (696 bytes), O(1) work per tick
 - `crossover` and `crossunder` combine their two comparisons the same way: NaN only while the answer could be true (the first bar, if `a > b` there), where Pine gives false.
 - `valuewhen(cond, x)` is NaN until `cond` has been true once (`occurrence + 1` times), NaN if `x` was NaN on that bar (never an older value), and NaN on a tick where `cond` is NaN, which records nothing.
 - `highest`, `lowest`, `bars_since_highest`, `bars_since_lowest`, `rolling_skew` and `rolling_kurt` follow the window rule; Pine's `ta.highest` and `ta.lowest` may skip `na` values instead. `cumprod` is NaN on a NaN tick and carries on past it, as pandas' is.
+- Every NaN a signal outputs is the same NaN, `np.nan`'s bits, in backtests and live, on both engines and on every platform. Which NaN an operation returns when both operands are NaN is left to the hardware and the compiler, so outputs never depend on it. Snapshots still store the state's NaNs bit for bit.
 
 ## Where Weir sits
 
@@ -1005,7 +1006,7 @@ Weir 0.7 is a working core, not a finished product. The priorities below come fr
 **On `main`, not yet released** (install from GitHub, see [Installation](#installation))
 - [x] **Everyday operators** ([design 0040](docs/design/0040-everyday-operators.md)): `crossover`, `crossunder`, `highest`, `lowest`, `bars_since_highest`, `bars_since_lowest`, `valuewhen`, `%`, `floor`, `ceil`, `round`, `cumprod`, `rolling_skew`, `rolling_kurt`, and `either` / `both`, an "or" and an "and" that a condition still warming up can't hide. Both engines, live and backtest, bit for bit. A signal that uses `%`, rounding, `cumprod`, skew, kurtosis, bars since the high or low, or `valuewhen` saves as IR 20; the others build existing operators and keep their version.
 - [x] **Event inputs live, phase 2** ([design 0023](docs/design/0023-events.md#13-phase-2-as-built)): the same signals, strategies and portfolios run live, with the same results as a backtest, bit for bit, late events and restarts included (see [Live](#live)).
-- [x] **Event inputs in Rust, phase 3** ([design 0023](docs/design/0023-events.md#14-phase-3-as-built)): signals, strategies and portfolios with an event input run on the Rust engine, which `engine="auto"` now picks, with the same results as the Python engine in backtests and live: bit for bit, except that a NaN can come out with the other sign in a backtest.
+- [x] **Event inputs in Rust, phase 3** ([design 0023](docs/design/0023-events.md#14-phase-3-as-built)): signals, strategies and portfolios with an event input run on the Rust engine, which `engine="auto"` now picks, with the same results as the Python engine in backtests and live, bit for bit.
   - `signal.save()` writes them as IR 17, so they also run from Rust and C with no Python: a backtest takes the event tables, and a live stream takes each event as it arrives (`Stream::push_event`, `weir_stream_push_event`).
   - Snapshots move both ways: warm up in Python and continue in a Rust process running the saved file, or restore a Rust process's snapshot with `load_state`. Snapshots taken on `main` during phase 2 are refused (`WrongProgramError`).
   - In Rust and C, a live stream holds 64 events per input between two updates until `reserve_events` makes room for more; from Python it grows as needed.

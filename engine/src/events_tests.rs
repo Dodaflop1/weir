@@ -21,8 +21,9 @@ fn hex(s: &str) -> f64 {
     f64::from_bits(u64::from_str_radix(s, 16).unwrap())
 }
 
+/// Bitwise equality, NaNs included: the output `a` is `b` as an output is written (`kernels::output`, LUC-137).
 fn same(a: f64, b: f64) -> bool {
-    (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits()
+    a.to_bits() == crate::kernels::output(b).to_bits()
 }
 
 /// A `.events` file: per input, `(lane, values)` in the table's order (`values`: `known_at`, then the rest).

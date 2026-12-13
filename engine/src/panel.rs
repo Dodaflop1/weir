@@ -32,7 +32,7 @@
 use crate::batch::{eval_node, plan, take_outputs};
 use crate::cs::{account_sum, cs_row, planted, Bug, Cs, CsOp};
 use crate::ir::{reserve_time_windows, Ir, Op};
-use crate::kernels::{Overflow, NAN};
+use crate::kernels::{output, Overflow, NAN};
 use crate::portfolio::{self, portfolio_row, Portfolio};
 use crate::snapshot::{Reader, SnapshotError, Writer};
 use crate::stream::run_range;
@@ -195,7 +195,7 @@ pub(crate) fn run(ir: &Ir, inputs: &[&[f64]], presence: &[bool], lanes: usize, r
             dst.fill(NAN);
             for k in layout.off[l]..layout.off[l + 1] {
                 if layout.present(k) {
-                    dst[layout.steps[k]] = src[k];
+                    dst[layout.steps[k]] = output(src[k]); // every NaN as one NaN (LUC-137)
                 }
             }
         }
@@ -244,12 +244,12 @@ pub(crate) fn run_long(ir: &Ir, inputs: &[&[f64]], row: &[usize], lane: &[usize]
         let dst = &mut out[m * cells..(m + 1) * cells];
         if planted(Bug::LongScatterNextStep) {
             for (d, &k) in dst.iter_mut().zip(&pos) {
-                *d = src[(k + 1) % src.len()];
+                *d = output(src[(k + 1) % src.len()]);
             }
             continue;
         }
         for (d, &k) in dst.iter_mut().zip(&pos) {
-            *d = src[k];
+            *d = output(src[k]); // every NaN as one NaN (LUC-137)
         }
     }
     overflow
@@ -786,9 +786,11 @@ impl Rows {
         &mut self.lanes[lane].ops
     }
 
-    /// Node `node` of lane `lane` after the last row (NaN where the lane was absent is the caller's job).
+    /// Node `node` of lane `lane` after the last row, as an output: every NaN
+    /// as one NaN (`kernels::output`, LUC-137). NaN where the lane was absent
+    /// is the caller's job.
     #[inline]
-    pub fn value(&self, lane: usize, node: usize) -> f64 {
-        self.lanes[lane].vals[node]
+    pub fn output(&self, lane: usize, node: usize) -> f64 {
+        output(self.lanes[lane].vals[node])
     }
 }

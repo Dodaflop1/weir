@@ -62,6 +62,34 @@ pub(crate) fn load_time_pairs(dq: &mut VecDeque<(f64, f64)>, r: &mut Reader) -> 
 
 pub const NAN: f64 = f64::NAN;
 
+/// The bits of the one NaN every output is written as: the positive quiet
+/// NaN, `f64::NAN`'s and numpy's `np.nan`'s bits.
+pub(crate) const OUTPUT_NAN: u64 = 0x7ff8_0000_0000_0000;
+
+/// `x` as an output is written (LUC-137): every NaN as [`OUTPUT_NAN`], every
+/// other value as its own bits. Which NaN an operation returns isn't
+/// specified: IEEE 754 leaves the choice between two NaN operands to the
+/// hardware, an invalid operation's NaN is the platform's (`inf - inf` has
+/// its sign bit set on x86, clear on arm64), and LLVM treats every NaN as
+/// interchangeable, so it may fold a kernel's `NAN` into the propagated
+/// operand, and swap the operands of `+`, differently in the column
+/// schedule's vectorised loops than in the row schedule. Writing every NaN
+/// as one NaN at the outputs makes them the same bits in both schedules, in
+/// both engines and on every platform. Kernel state keeps its NaNs as they
+/// are (snapshots store them bit for bit): no kernel reads a NaN's sign or
+/// payload, so an output's numbers never depend on them.
+///
+/// The choice is made on the bits: a select between two integers, which
+/// LLVM must keep as written (it may fold a float `if x.is_nan() { NAN }
+/// else { f(x) }` into `f(x)`, since `f`'s NaN may be any NaN, but never a
+/// select that returns `x`'s own bits). Branch-free: one float compare and a
+/// blend per value. (A 64-bit integer test would compile to a branch, the
+/// baseline x86-64 target having no 64-bit vector compare.)
+#[inline(always)]
+pub(crate) fn output(x: f64) -> f64 {
+    f64::from_bits(if x.is_nan() { OUTPUT_NAN } else { x.to_bits() })
+}
+
 // ---------------------------------------------------------------- stateless
 
 #[derive(Clone, Copy, Debug, PartialEq)]

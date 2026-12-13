@@ -19,11 +19,9 @@ NAN = np.nan
 
 
 def same(a, b) -> bool:
-    """Bitwise equality, treating every NaN as equal."""
-    a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
-    if a.shape != b.shape:
-        return False
-    return bool(np.all((np.isnan(a) & np.isnan(b)) | (a.view(np.int64) == b.view(np.int64))))
+    """Bit for bit, NaNs included: every output NaN is the same NaN (LUC-137)."""
+    a, b = np.ascontiguousarray(a, dtype=np.float64), np.ascontiguousarray(b, dtype=np.float64)
+    return a.shape == b.shape and bool(np.all(a.view(np.int64) == b.view(np.int64)))
 
 
 # --- pandas references ----------------------------------------------------------
