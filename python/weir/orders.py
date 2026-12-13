@@ -1944,8 +1944,9 @@ def kept_prices(strategy, columns, layout=None, engine=None, seed=None, feed=Non
     """What ``res.costs()`` keeps of a backtest's or warmup's inputs (``_Kept``), for a capacity strategy without
     percent costs; None for any other. ``columns``: name -> values, in the broker's units; with a margin series,
     its args come from ``layout`` (the ``Layout`` the program ran on, or a function that makes it), computed on
-    ``engine`` (``_margin_values``); ``seed``: a warmup's starting state, and ``feed(live)`` feeds a live object
-    the warmup's rows, for ``_Seed.replay``."""
+    ``engine`` (``_margin_values``); ``seed``: a warmup's starting state; ``feed()``, called only when a replay
+    may be needed (``_Seed.replay``), copies the warmup's inputs and returns a function that feeds a live object
+    those copies the way the warmup fed it."""
     if not _keeps_prices(strategy):
         return None
     o, c = (np.array(columns[k], dtype=float) for k in ("open", "close"))
@@ -1959,7 +1960,21 @@ def kept_prices(strategy, columns, layout=None, engine=None, seed=None, feed=Non
     # the live state's memory is what the args read: replay the warmup from it, unless the live stream was Rust's
     # and the args use exp, log or pow, whose libm results the Python engine may not reproduce bit for bit
     libm = seed.rust and any(n.op in ("exp", "log", "pow") for n in sub.nodes)
-    return _Kept(o, c, margin, seed, stale=True, replay=None if libm or feed is None else (lambda: seed.replay(feed)))
+    if libm or feed is None:
+        return _Kept(o, c, margin, seed, stale=True)
+    run = feed()  # copies of the warmup's inputs, made now: never the caller's data, which may change later
+    return _Kept(o, c, margin, seed, stale=True, replay=lambda: seed.replay(run))
+
+
+def _replay_feed(strategy, arrays, cols):
+    """For ``_Seed.replay`` of one instrument's warmup: copies of the columns the stream was fed (and of the event
+    tables), and a function feeding them to a live object's stream."""
+    import copy
+    columns = [np.array(a, dtype=np.float64, copy=True) for a in arrays]
+    tables = None
+    if strategy.event_inputs:
+        tables = [("global", tb) for tb in copy.deepcopy(strategy._split_events(cols, single=True)[1])]
+    return lambda live: live._stream.feed(columns) if tables is None else live._stream.feed(columns, tables)
 
 
 def _stream_engine(stream):
@@ -2710,5 +2725,5 @@ class LiveStrategy(LiveSignal):
         out, index, arrays = self._feed(data, cols)
         prices = kept_prices(s, dict(zip([n for n, _ in s.inputs], arrays)),
                              lambda: _quietly(s._prepare_single, data, cols), _stream_engine(self._stream), seed,
-                             lambda live: live._feed(data, cols))
+                             lambda: _replay_feed(s, arrays, cols))
         return Result(s._shape(out, index, native=False), s, prices=prices)

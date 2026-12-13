@@ -887,6 +887,14 @@ class PanelStep:
         return {inst: s.on_close for inst, s in self.steps.items()}
 
 
+def _replay_feed(data, events):
+    """For ``_Seed.replay`` of a live panel's warmup: copies of its long frame and event tables, and a function
+    feeding them to a live panel as the warmup did."""
+    import copy
+    frame, tables = data.copy(deep=True), copy.deepcopy(dict(events))
+    return lambda live: live._feed(frame, tables)
+
+
 class LivePanelStrategy(LivePanel):
     """A strategy with sleeves running live on many instruments (design 0004,
     D6/D7): one broker and sleeve per instrument, the account summed.
@@ -946,7 +954,7 @@ class LivePanelStrategy(LivePanel):
         pd = _pandas()
         bars = pd.DataFrame(s._pad(res).T, columns=s.bar_columns, index=long.index, copy=False)
         prices = long_prices(s, long, lambda: _quietly(s._prepare_panel, panel.LONG, data, dict(events)),
-                             _stream_engine(self._stream), seed, lambda live: live._feed(data, events))
+                             _stream_engine(self._stream), seed, lambda: _replay_feed(data, events))
         return PanelResult(bars, s, long, panel.grid(long), prices=prices)
 
     def __repr__(self) -> str:

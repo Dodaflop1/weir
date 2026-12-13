@@ -860,6 +860,65 @@ class CostsBreakdown(unittest.TestCase):
         self.assertGreater(compared, 300)
         self.assertGreater(replayed, 20)
 
+    def test_a_warmup_keeps_none_of_the_callers_data(self):
+        """A continued warmup whose margin series has memory, single and panel: changing the frame given to
+        warmup() afterwards (the series and the prices) changes nothing in res.costs(), which replays copies, and
+        the frame itself is freed once the caller drops it."""
+        import gc
+        import weakref
+        checked = 0
+        for seed in (908, 923, 938, 901):
+            sp = dict(draw(seed), block="both", size="percent", stop=None, pct=320, maintenance=0.02,
+                      mseries=(0.29, 0.02, 0.1, math.nan), mexpr="ema")
+            df = single_data(sp)
+            s = without_percents(sp)
+            want = quiet(s.backtest, df, engine="python").costs(exact=True)
+            for engine in ENGINES:
+                live = s.live(engine=engine)
+                quiet(live.warmup, df.iloc[:150])
+                part = df.iloc[150:].copy()
+                res = quiet(live.warmup, part)
+                gone = weakref.ref(part)
+                part["mm"] = 0.5
+                part[["open", "high", "low", "close"]] *= 1.37
+                del part
+                gc.collect()
+                with self.subTest(seed=seed, engine=engine):
+                    self.assertIsNone(gone())
+                    got = res.costs(exact=True)
+                    for _, row in got.iterrows():
+                        ref = want[want["entry_bar"] == row["entry_bar"] + 150].iloc[0]
+                        for p in COST_PARTS + ("total",):
+                            self.assertEqual(row[p], ref[p], p)
+                checked += 1
+        for seed in (700, 701):
+            sp0 = dict(draw(seed), block="both", size="percent", stop=None, pct=320, maintenance=0.02,
+                       mseries=(0.29, 0.02, 0.1, math.nan), mexpr="ema")
+            df = panel_data(sp0)
+            names = sorted(set(df.index.get_level_values(1)))
+            s = without_percents(dict(sp0, sleeves=len(names), capital=10_000.0 * len(names)))
+            times = df.index.get_level_values(0)
+            cut = times.unique()[len(times.unique()) // 2]
+            for engine in ENGINES:
+                runs = []
+                for change in (False, True):
+                    live = s.live(universe=names, engine=engine)
+                    quiet(live.warmup, df[times < cut].copy())
+                    part = df[times >= cut].copy()
+                    res = quiet(live.warmup, part)
+                    gone = weakref.ref(part)
+                    if change:
+                        part["mm"] = 0.5
+                        part[["open", "high", "low", "close"]] *= 1.37
+                    del part
+                    gc.collect()
+                    with self.subTest(panel=seed, engine=engine, change=change):
+                        self.assertIsNone(gone())
+                    runs.append(res.costs(exact=True))
+                pd.testing.assert_frame_equal(runs[1], runs[0])
+                checked += 1
+        self.assertGreater(checked, 5)
+
     def test_exp_and_log_in_a_continued_rust_warmup(self):
         """A margin series with memory through exp and log, on a Rust warmup that continues another: the Python
         engine's replay can't be guaranteed to match Rust's libm, so a liquidation after an earlier fill on its bar
