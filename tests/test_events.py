@@ -57,6 +57,15 @@ N_RANDOM = int(os.environ.get("WEIR_EVENTS_N", "150"))
 NAN = float("nan")
 
 
+def python_engine(case: unittest.TestCase) -> None:
+    """Run ``case`` on the Python reference engine, whatever ``engine=`` says: its planted bugs are planted there
+    (since phase 3, ``engine="auto"`` runs event programs on Rust)."""
+    from weir import compiler
+    patcher = mock.patch.object(compiler, "_engine", lambda engine=None, ir=None: None)
+    patcher.start()
+    case.addCleanup(patcher.stop)
+
+
 def same(a, b) -> bool:
     a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
     return a.shape == b.shape and bool(np.all((np.isnan(a) & np.isnan(b)) | (a.view(np.int64) == b.view(np.int64))))
@@ -1159,20 +1168,22 @@ def _sweep_factory(n):
 
 # --- routing (W0503's pattern) ------------------------------------------------------------------------------------
 class Routing(unittest.TestCase):
-    def test_python_only_until_phase_3(self):
+    def test_both_engines_since_phase_3(self):
+        """Phase 3: `engine="auto"` runs event programs on Rust, `save()` writes IR 17, and `to_text()` writes the
+        lines phase 2's `events_text()` fingerprinted, so the fingerprint is unchanged (test_events_rust.py covers
+        the engines)."""
         ev = pd.DataFrame({"known_at": [T0], "rate": [1.0]})
         auto = plain.backtest(t=hourly(2), x=np.zeros(2), ev=ev)
         py = plain.backtest(t=hourly(2), x=np.zeros(2), ev=ev, engine="python")
         self.assertTrue(same(mat(auto), mat(py)))
         if weir.engine() == "rust":
-            with self.assertRaisesRegex(RuntimeError, "design 0023"):
-                plain.backtest(t=hourly(2), x=np.zeros(2), ev=ev, engine="rust")
-        with self.assertRaises(WeirError) as cm:
-            plain.saved_ir()
-        self.assertEqual(cm.exception.codes, ["W0501"])
-        with self.assertRaises(ValueError):
-            plain.ir.to_text()
-        plain.live()  # phase 2: live on the Python engine (test_events_live.py)
+            rust = plain.backtest(t=hourly(2), x=np.zeros(2), ev=ev, engine="rust")
+            self.assertTrue(same(mat(rust), mat(py)))
+        self.assertTrue(plain.saved_ir().startswith("weir-ir 17\n"))
+        self.assertTrue(plain.ir.to_text().startswith("weir-ir 17\n"))
+        from weir.snapshot import fingerprint
+        self.assertEqual(fingerprint(plain.program_text()), fingerprint(plain.ir.events_text()))
+        plain.live()
         plain.live(universe=["A"])
 
     def test_explain_names_the_event_program(self):
@@ -1190,6 +1201,9 @@ class Routing(unittest.TestCase):
 # --- planted bugs, each caught by the test meant to catch it ------------------------------------------------------
 class PlantedBugs(unittest.TestCase):
     """Planted in the Python reference engine; each makes the check that should catch it fail."""
+
+    def setUp(self):
+        python_engine(self)
 
     def caught(self, check) -> bool:
         try:

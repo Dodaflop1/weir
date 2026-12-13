@@ -540,8 +540,13 @@ impl PanelEvents {
 
     /// Grow the scratch space to `lanes` lanes. Allocates.
     fn resize(&mut self, ir: &Ir, lanes: usize) {
-        self.ext.resize(lanes * ir.width(), NAN);
-        self.ends.resize(lanes * ir.events.len(), (NAN, NAN));
+        // only grows: a cross-section that adds lanes has written its ends for all of them already
+        if self.ext.len() < lanes * ir.width() {
+            self.ext.resize(lanes * ir.width(), NAN);
+        }
+        if self.ends.len() < lanes * ir.events.len() {
+            self.ends.resize(lanes * ir.events.len(), (NAN, NAN));
+        }
     }
 
     /// Every lane's row as the nodes read it: its inputs widened with its reads (`advance_events` wrote the

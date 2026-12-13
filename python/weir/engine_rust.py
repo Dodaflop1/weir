@@ -46,6 +46,23 @@ class _SnapshotError(ctypes.Structure):
 
 _TIME_WENT_BACK, _TIME_IS_NAN = 4, 5
 _CALENDAR_RANGE, _TOO_CLOSE = 10, 11  # design 0018: a timeframe's calendar range and `bar=` spacing
+# design 0023: event inputs (`WEIR_TICK_EVENT_*` in weir.h)
+_EVENT_QUEUE_FULL, _EVENT_TIME_WENT_BACK, _EVENT_VALUES, _EVENT_TIME, _EVENT_INPUT = 12, 13, 14, 15, 16
+_EVENT_REVISION, _EVENT_ROW, _GLOBAL_EVENT_ROWS, _LISTING = 17, 18, 19, 20
+
+
+class _EventTable(ctypes.Structure):
+    """``WeirEventTable`` in ``engine-capi/include/weir.h``: one event input's table for a backtest."""
+    _fields_ = [("known_at", ctypes.POINTER(ctypes.c_double)), ("len", ctypes.c_size_t),
+                ("fields", ctypes.POINTER(ctypes.POINTER(ctypes.c_double))), ("n_fields", ctypes.c_size_t),
+                ("period", ctypes.POINTER(ctypes.c_double)), ("revision", ctypes.POINTER(ctypes.c_double)),
+                ("lane", ctypes.POINTER(ctypes.c_size_t))]
+
+
+class _TakenEvent(ctypes.Structure):
+    """``WeirTakenEvent``: an event an update took, in the order applied."""
+    _fields_ = [("e", ctypes.c_double), ("seq", ctypes.c_uint64), ("known_at", ctypes.c_double),
+                ("late_for_open", ctypes.c_int)]
 
 
 def _tf_error(ir, detail, row):
@@ -192,6 +209,7 @@ def _declare(lib) -> None:
     lib.weir_program_fingerprint.restype = ctypes.c_uint64
     lib.weir_stream_ticks.argtypes = [ctypes.c_void_p]
     lib.weir_stream_ticks.restype = ctypes.c_uint64
+    _declare_events(lib)
     for kind in ("stream", "panel_stream"):
         snap, restore = getattr(lib, f"weir_{kind}_snapshot"), getattr(lib, f"weir_{kind}_restore")
         snap.argtypes = [ctypes.c_void_p, _bptr, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
@@ -200,9 +218,119 @@ def _declare(lib) -> None:
         restore.restype = ctypes.c_void_p
 
 
+def _declare_events(lib) -> None:
+    """Design 0023's entry points: event backtests, pushes, listings and the events an update took."""
+    v, sz, d, i32 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_double, ctypes.c_int
+    sp, u64p, ip = ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_int)
+    tp, ep = ctypes.POINTER(_EventTable), ctypes.POINTER(_TakenEvent)
+    sigs = {
+        "weir_batch_events": ([v, ctypes.POINTER(_dptr), sz, sz, tp, sz, _dptr, ctypes.c_char_p, sz,
+                               ctypes.POINTER(_Overflow)], i32),
+        "weir_panel_batch_long_events": ([v, ctypes.POINTER(_dptr), sz, sp, sp, sz, sz, sz, tp, sz, sp, sz, _dptr,
+                                          ctypes.c_char_p, sz, ctypes.POINTER(_PanelOverflow)], i32),
+        "weir_stream_push_event_raw": ([v, sz, d, _dptr, sz, i32, u64p, ip], i32),
+        "weir_stream_reserve_events": ([v, sz, sz], i32),
+        "weir_stream_events_taken": ([v, sz, ep, sz, _dptr, sz], sz),
+        "weir_stream_event_end": ([v], d),
+        "weir_panel_stream_push_event_raw": ([v, sz, ctypes.c_int64, d, _dptr, sz, i32, u64p, ip], i32),
+        "weir_panel_stream_push_listing": ([v, sz, sz, d, _dptr, sz, i32, i32, u64p, ip], i32),
+        "weir_panel_stream_drop_listing": ([v, sz], i32),
+        "weir_panel_stream_listings": ([v], sz),
+        "weir_panel_stream_update_listings": ([v, _dptr, sz, _bptr, sz, sp, sp, sz, _dptr, sz], i32),
+        "weir_panel_stream_reserve_events": ([v, sz, sz], i32),
+        "weir_panel_stream_events_taken": ([v, sz, ctypes.c_int64, ep, sz, _dptr, sz], sz),
+        "weir_panel_stream_event_end": ([v], d),
+    }
+    for name, (args, res) in sigs.items():
+        fn = getattr(lib, name)
+        fn.argtypes, fn.restype = args, res
+
+
 def _tf():
     from . import engine_py
     return engine_py
+
+
+def _event_tables(ir, events):
+    """``WeirEventTable``s for a backtest's event tables (``(\"global\", table)`` or ``(\"lanes\", [table per lane])``,
+    validated and sorted by the Python package): ``(array, keep)``, ``keep`` holding what the pointers point into.
+    Revisions aren't passed: the tables were checked in their own order (an event log's is the order published),
+    and outputs don't depend on them."""
+    keep = []
+    arr = (_EventTable * max(1, len(events)))()
+
+    def ptr(a, kind=ctypes.c_double):
+        a = np.ascontiguousarray(a, dtype=np.float64 if kind is ctypes.c_double else np.uintp)
+        keep.append(a)
+        return a.ctypes.data_as(ctypes.POINTER(kind))
+    for k, (spec, (how, tables)) in enumerate(zip(ir.events, events)):
+        decl = spec.decl
+        nf = len(decl.fields)
+        parts = [tables] if how == "global" else list(tables)
+        known = np.concatenate([np.asarray(tb.known_at, dtype=np.float64) for tb in parts]) if parts else np.empty(0)
+        cols = [np.concatenate([np.asarray(tb.columns[j], dtype=np.float64) for tb in parts]) if parts else np.empty(0)
+                for j in range(nf + 2)]
+        fields = (_dptr * max(1, nf))(*[ptr(c) for c in cols[:nf]])
+        keep.append(fields)
+        t = arr[k]
+        t.known_at, t.len, t.fields, t.n_fields = ptr(known), len(known), fields, nf
+        if decl.period:
+            t.period = ptr(cols[nf + 1])
+        if how == "lanes":
+            t.lane = ptr(np.concatenate([np.full(len(tb), j, dtype=np.uintp) for j, tb in enumerate(parts)])
+                         if parts else np.empty(0, dtype=np.uintp), ctypes.c_size_t)
+    return arr, keep
+
+
+def _event_row_error(ir, detail, row=None):
+    """The Python engine's exception for a row an event input can't join (``WEIR_TICK_EVENT_ROW``): the same
+    check, run by the Python engine on the same two timestamps."""
+    decl = ir.events[detail.expected].decl
+    try:
+        _tf()._ends_after(decl, [detail.got], detail.last if detail.last == detail.last else -np.inf)
+    except ValueError as e:
+        return e
+    return None
+
+
+def _event_error(ir, detail, msg, panel=False):
+    """The Python engine's exception for an event call the Rust engine rejected (design 0023), or None."""
+    k = detail.kind
+    name = ir.events[detail.input].decl.name if detail.input < len(ir.events) else str(detail.input)
+    if k == _EVENT_TIME:
+        return ValueError(f"`known_at` must be whole microseconds below 2^53, not {detail.got!r}")
+    if k == _EVENT_TIME_WENT_BACK:
+        return ValueError(f"`known_at` went back: {detail.got:.0f} us after {detail.last:.0f} us; within one input "
+                          "and instrument, events are pushed in order of `known_at`")
+    if k == _EVENT_REVISION:
+        return ValueError(f"`revision` goes down within a period ({detail.got:g} after {detail.last:g})")
+    if k == _EVENT_VALUES:
+        return ValueError(f"an event needs {detail.expected} values (fields, period, revision, reported, pushed), "
+                          f"got {detail.got_count}")
+    if k == _EVENT_INPUT:
+        if detail.input < len(ir.events) and ir.events[detail.input].decl.scope == "global":
+            return ValueError(f"event input {detail.input} is global: push it without a lane")
+        return ValueError(f"event input {detail.input} is per instrument: push it to one of the {detail.expected} "
+                          f"lanes, not {(None if detail.lane < 0 else detail.lane)!r}")
+    if k == _EVENT_ROW:
+        return _event_row_error(ir, detail)
+    if k == _GLOBAL_EVENT_ROWS:
+        name = ir.events[detail.expected].decl.name
+        why = {1: f"the global event input `{name}` is one state for every instrument, so the instruments of a "
+                  "cross-section must end their rows at the same time (design 0023, D7)",
+               2: f"the program reads `{name}.at_open`, one state for every instrument, so the instruments of a "
+                  "cross-section must start their rows at the same time",
+               3: f"the rows of the global event input `{name}` must end after the previous cross-section's: an event "
+                  "pushed between two cross-sections ending together would be visible to the first in a backtest"}
+        return ValueError(f"engine rejected the cross-section: {why.get(detail.got_count, msg)}")
+    if k == _LISTING:
+        if detail.lane >= 0:
+            return ValueError(f"engine rejected the cross-section: listing {detail.expected} for lane {detail.lane}, "
+                              "which isn't new, or a listing given to two lanes")
+        return ValueError(f"no listing {detail.expected}: there are {detail.got_count}")
+    if k == _EVENT_QUEUE_FULL:
+        return ValueError(f"event input `{name}`'s queue is full: {msg}")
+    return None
 
 
 def available() -> bool:
@@ -281,13 +409,29 @@ class RustProgram:
             self._lib.weir_program_free(h)
             self._h = None
 
-    def batch(self, columns) -> np.ndarray:
-        """Column schedule; returns (n_outputs, T)."""
+    def batch(self, columns, events=None) -> np.ndarray:
+        """Column schedule; returns (n_outputs, T). ``events`` (design 0023): per event input,
+        ``("global", EventTable)``, as ``PyProgram.batch``."""
         _tf().tf_checks(self.ir, columns)  # a timeframe's checks, with the Python engine's messages
         cols, ptrs = _col_ptrs(columns)
         T = len(cols[0]) if cols else 0
         out = np.empty((self.n_out, T), dtype=np.float64)
         err = ctypes.create_string_buffer(512)
+        if self.ir.events:
+            if events is None:
+                raise ValueError("this program has event inputs: pass their tables")
+            for spec in self.ir.events:  # the rows' checks, with the Python engine's messages
+                _tf()._lane_horizons(spec.decl, np.asarray(cols[spec.decl.t_input], dtype=np.float64))
+            tables, keep = _event_tables(self.ir, events)
+            overflow = _Overflow()
+            rc = self._lib.weir_batch_events(self._h, ptrs, len(cols), T, tables, len(events),
+                                             out.ctypes.data_as(_dptr), err, len(err), ctypes.byref(overflow))
+            del keep
+            if rc != 0:
+                raise RuntimeError(f"engine error: {err.value.decode()}")
+            if self._ticked:
+                warn_overflow(overflow.count, overflow.first_row, self._lots)
+            return out
         args = (self._h, ptrs, len(cols), T, out.ctypes.data_as(_dptr), err, len(err))
         if self._ticked:
             overflow = _Overflow()
@@ -323,7 +467,8 @@ class RustProgram:
             warn_overflow(overflow.count, int(rows[r, lane]) if rows is not None else r, self._lots)
         return out.transpose(0, 2, 1)
 
-    def batch_panel_long(self, columns, t, lane, lanes: int, rows: int, cells=None, outputs=None) -> np.ndarray:
+    def batch_panel_long(self, columns, t, lane, lanes: int, rows: int, cells=None, outputs=None,
+                         events=None) -> np.ndarray:
         """Column schedule over a panel given as its present cells (LUC-57), as
         ``PyProgram.batch_panel_long``: ``columns`` (R,) each, one per input,
         ``t`` / ``lane`` (R,) each cell's grid row and lane, timestamp-major
@@ -343,7 +488,24 @@ class RustProgram:
         out = np.empty((self.n_out if sel is None else len(sel), R), dtype=np.float64)
         err = ctypes.create_string_buffer(512)
         overflow = _PanelOverflow()
-        if sel is None:
+        if self.ir.events:
+            if events is None:
+                raise ValueError("this program has event inputs: pass their tables")
+            # the rows' checks, lane by lane, with the Python engine's messages (`PyProgram.batch_panel_long`)
+            present = _tf().lane_cells(np.asarray(lane, dtype=np.intp), lanes)
+            label = np.arange(R) if cells is None else np.asarray(cells)
+            for spec in self.ir.events:
+                tcol = np.asarray(cols[spec.decl.t_input], dtype=np.float64)
+                for p in present:
+                    _tf()._lane_horizons(spec.decl, tcol[p], [int(r) for r in label[p]])
+            tables, keep = _event_tables(self.ir, events)
+            selp = None if sel is None else _usize(sel)
+            rc = self._lib.weir_panel_batch_long_events(
+                self._h, ptrs, len(cols), row_ix.ctypes.data_as(sp), lane_ix.ctypes.data_as(sp), R, lanes, rows,
+                tables, len(events), None if selp is None else selp.ctypes.data_as(sp),
+                0 if selp is None else len(selp), out.ctypes.data_as(_dptr), err, len(err), ctypes.byref(overflow))
+            del keep
+        elif sel is None:
             rc = self._lib.weir_panel_batch_long(self._h, ptrs, len(cols), row_ix.ctypes.data_as(sp),
                                                  lane_ix.ctypes.data_as(sp), R, lanes, rows,
                                                  out.ctypes.data_as(_dptr), err, len(err), ctypes.byref(overflow))
@@ -380,6 +542,62 @@ class RustProgram:
         return RustPanelStream(self, _restore(self._lib, self._lib.weir_panel_stream_restore, self._h, data))
 
 
+class _Events:
+    """What a Rust stream of a program with event inputs reports to a live object (design 0023), as the Python
+    engine's ``EventInputs``: the events taken by the updates since the last ``drain_events``, and the late ones.
+    The Rust engine's queue holds 64 events until reserved: a push into a full one reserves twice as many and
+    pushes again, so a live object never sees the limit (as the Python engine's unbounded queue)."""
+
+    def __init__(self, ir):
+        self.ir = ir
+        self.widths = [len(spec.decl.fields) + 4 for spec in ir.events]
+        self.capacity = [64] * len(ir.events)
+        self.taken: list = []
+        self.late: list = []
+        self._evs = (_TakenEvent * 64)()
+        self._vals = (ctypes.c_double * (64 * max(self.widths, default=1)))()
+
+    def push(self, k, lane, known_at, values, call, reserve) -> tuple:
+        """Push through ``call(values array, n, seq, late)``; returns ``(seq, late)``."""
+        vals = (ctypes.c_double * max(1, len(values)))(*[float(v) for v in values])
+        seq, late = ctypes.c_uint64(), ctypes.c_int()
+        while True:
+            rc = call(vals, len(values), ctypes.byref(seq), ctypes.byref(late))
+            if rc == 0:
+                break
+            detail = self.error()
+            if detail is None or detail.kind != _EVENT_QUEUE_FULL:
+                return None
+            self.capacity[k] *= 2
+            reserve(k, self.capacity[k])
+        if late.value:
+            self.late.append((k, lane, int(seq.value), float(known_at), float("nan")))
+        return int(seq.value), bool(late.value)
+
+    def collect(self, k, lane, count) -> None:
+        """Read the events input ``k`` (on ``lane``) took: ``count(evs, cap, vals, vals_cap)`` copies them."""
+        n = count(None, 0, None, 0)
+        if not n:
+            return
+        w = self.widths[k]
+        if n > len(self._evs) or n * w > len(self._vals):
+            self._evs = (_TakenEvent * n)()
+            self._vals = (ctypes.c_double * (n * max(self.widths)))()
+        count(self._evs, n, self._vals, n * w)
+        vals = list(self._vals[:n * w])
+        for i in range(n):
+            ev = self._evs[i]
+            e, seq, known = float(ev.e), int(ev.seq), float(ev.known_at)
+            self.taken.append((k, lane, [e, seq, known, vals[i * w:(i + 1) * w]]))
+            if ev.late_for_open:
+                self.late.append((k, lane, seq, known, e))
+
+    def drain(self) -> tuple:
+        out = (self.taken, self.late)
+        self.taken, self.late = [], []
+        return out
+
+
 class RustStream:
     def __init__(self, program: RustProgram, handle=None):
         self._program = program  # keep the program alive
@@ -391,6 +609,46 @@ class RustStream:
         self._failed = self._lib.weir_stream_last_error
         self._n_out = program.n_out
         self._out = (ctypes.c_double * self._n_out)()
+        self.events = _Events(program.ir) if getattr(program.ir, "events", None) else None
+        if self.events is not None:
+            self.events.error = self._detail
+
+    # --- event inputs (design 0023) ---------------------------------------------------
+    def _detail(self):
+        detail = _TickError()
+        if not self._lib.weir_stream_last_error(self._h, ctypes.byref(detail), None, 0):
+            return None
+        return detail
+
+    def push_event(self, k, known_at, values, revisions=True) -> tuple:
+        """Queue an event of input ``k`` (``PyStream.push_event``): ``values`` its fields, then ``period``,
+        ``revision``, the time the vendor gave and the live clock when pushed. Returns ``(seq, late)``; a
+        rejected push changes nothing."""
+        lib, h = self._lib, self._h
+        out = self.events.push(
+            k, None, known_at, values,
+            lambda vals, n, seq, late: lib.weir_stream_push_event_raw(h, k, float(known_at), vals, n,
+                                                                      1 if revisions else 0, seq, late),
+            lambda k, n: lib.weir_stream_reserve_events(h, k, n))
+        if out is None:
+            raise self._error("pushing an event")
+        return out
+
+    def drain_events(self) -> tuple:
+        """``(taken, late)`` since the last call, as ``PyStream.drain_events``."""
+        return self.events.drain()
+
+    @property
+    def event_end(self) -> float:
+        return self._lib.weir_stream_event_end(self._h)
+
+    def _taken(self) -> None:
+        if self.events is None:
+            return
+        lib, h = self._lib, self._h
+        for k in range(len(self.events.widths)):
+            self.events.collect(k, None, lambda evs, cap, vals, vcap: lib.weir_stream_events_taken(
+                h, k, evs, cap, vals, vcap))
 
     def __del__(self):
         h = getattr(self, "_h", None)
@@ -406,6 +664,7 @@ class RustStream:
         # NaN is also what a rejected tick returns; the engine says which it was
         if v != v and self._failed(self._h, None, None, 0):
             raise self._error("updating")
+        self._taken()
         return v
 
     def _error(self, what: str) -> Exception:
@@ -423,6 +682,10 @@ class RustStream:
         err = _tf_error(self._program.ir, detail, row)
         if err is not None:
             return err
+        if detail.kind >= _EVENT_QUEUE_FULL and getattr(self._program.ir, "events", None):
+            err = _event_error(self._program.ir, detail, msg.value.decode())
+            if err is not None:
+                return err
         return ValueError(f"engine rejected the call while {what}: {msg.value.decode()}")
 
     @property
@@ -443,16 +706,54 @@ class RustStream:
             buf[i] = v
         if self._lib.weir_stream_update_into(self._h, buf, self._n, self._out, self._n_out) != 0:
             raise self._error("updating")
+        self._taken()
         return list(self._out)
 
-    def feed(self, columns) -> np.ndarray:
-        """Ticks through the row schedule; returns (n_outputs, T)."""
+    def feed(self, columns, events=None) -> np.ndarray:
+        """Ticks through the row schedule; returns (n_outputs, T). ``events`` (design 0023): per event input,
+        ``(how, EventTable)``; each event is pushed just before the first row whose end reaches it, the rest
+        after the last row (``PyStream.feed``). A rejected history changes nothing."""
+        if self.events is not None:
+            return self._feed_events(columns, events)
         cols, ptrs = _col_ptrs(columns)
         T = len(cols[0]) if cols else 0
         out = np.empty((self._n_out, T), dtype=np.float64)
         if self._lib.weir_stream_feed(self._h, ptrs, len(cols), T, out.ctypes.data_as(_dptr)) != 0:
             raise self._error("feeding ticks")
         return out
+
+
+    def _feed_events(self, columns, events) -> np.ndarray:
+        if events is None:
+            raise ValueError("this program has event inputs: pass their tables")
+        ir = self._program.ir
+        cols = [np.ascontiguousarray(c, dtype=np.float64) for c in columns]
+        T = len(cols[0]) if cols else 0
+        # each input's row ends (its rows' own checks first; the engine checks the first row against the last)
+        ends = [_tf()._lane_horizons(spec.decl, cols[spec.decl.t_input]) for spec in ir.events]
+        saved = self.snapshot()  # a rejected history changes nothing: restore on any error
+        out = np.empty((self._n_out, T))
+        pos = [0] * len(ends)
+        try:
+            for t in range(T):
+                for k, h in enumerate(ends):
+                    pos[k] = self._push_table(k, events[k][1], pos[k], h[t])
+                out[:, t] = self.update_all([c[t] for c in cols])
+            for k in range(len(ends)):
+                self._push_table(k, events[k][1], pos[k], np.inf)
+        except BaseException:
+            fresh = _restore(self._lib, self._lib.weir_stream_restore, self._program._h, saved)
+            self._lib.weir_stream_free(self._h)
+            self._h = fresh
+            self.events.taken, self.events.late = [], []
+            raise
+        return out
+
+    def _push_table(self, k, table, pos, bound) -> int:
+        while pos < len(table) and table.e[pos] <= bound:
+            self.push_event(k, table.known_at[pos], table.values(pos), revisions=False)
+            pos += 1
+        return pos
 
 
 class RustPanelStream:
@@ -464,6 +765,91 @@ class RustPanelStream:
         self._h = handle if handle is not None else self._lib.weir_panel_stream_new(program._h)
         self._n = len(program.ir.inputs)
         self._n_out = program.n_out
+        ir = program.ir
+        self.events = _Events(ir) if getattr(ir, "events", None) else None
+        if self.events is not None:
+            self.events.error = self._detail
+            self._global = [spec.decl.scope == "global" for spec in ir.events]
+
+    # --- event inputs (design 0023) ---------------------------------------------------
+    def _detail(self):
+        detail = _TickError()
+        if not self._lib.weir_panel_stream_last_error(self._h, ctypes.byref(detail), None, 0):
+            return None
+        return detail
+
+    def _raise(self, what):
+        detail = _TickError()
+        msg = ctypes.create_string_buffer(512)
+        if not self._lib.weir_panel_stream_last_error(self._h, ctypes.byref(detail), msg, len(msg)):
+            raise RuntimeError(f"engine error while {what}")
+        err = _event_error(self._program.ir, detail, msg.value.decode(), panel=True)
+        raise err if err is not None else ValueError(f"engine rejected the call while {what}: {msg.value.decode()}")
+
+    def push_event(self, k, lane, known_at, values, revisions=True) -> tuple:
+        """Queue an event of input ``k`` for ``lane`` (None for a global input), as ``PyPanelStream.push_event``."""
+        lib, h = self._lib, self._h
+        if self._global[k] and lane is not None:
+            raise ValueError(f"event input {k} is global: push it without a lane")
+        if not self._global[k] and (lane is None or not 0 <= lane < self.lanes):
+            raise ValueError(f"event input {k} is per instrument: push it to one of the {self.lanes} lanes, not "
+                             f"{lane!r}")
+        c_lane = -1 if lane is None else int(lane)
+        out = self.events.push(
+            k, lane, known_at, values,
+            lambda vals, n, seq, late: lib.weir_panel_stream_push_event_raw(h, k, c_lane, float(known_at), vals, n,
+                                                                            1 if revisions else 0, seq, late),
+            lambda k, n: lib.weir_panel_stream_reserve_events(h, k, n))
+        if out is None:
+            self._raise("pushing an event")
+        return out
+
+    def push_listing(self, j, k, known_at, values, revisions=True) -> tuple:
+        """Queue an event for an instrument with no lane yet (listing ``j``), as ``PyPanelStream.push_listing``."""
+        lib, h = self._lib, self._h
+        if self._global[k]:
+            raise ValueError(f"event input {k} is global: push it without a listing")
+        n = lib.weir_panel_stream_listings(h)
+        if not 0 <= j <= n:
+            raise ValueError(f"no listing {j}: there are {n}")
+        out = self.events.push(
+            k, None, known_at, values,
+            lambda vals, n, seq, late: lib.weir_panel_stream_push_listing(h, j, k, float(known_at), vals, n, 1,
+                                                                          1 if revisions else 0, seq, late),
+            lambda k, n: lib.weir_panel_stream_reserve_events(h, k, n))
+        if out is None:
+            self._raise("pushing an event")
+        return out
+
+    def drop_listing(self, j) -> None:
+        if self._lib.weir_panel_stream_drop_listing(self._h, j) != 0:
+            self._raise("dropping a listing")
+
+    @property
+    def listings(self) -> list:
+        """One entry per listing (only its length is read)."""
+        return [None] * self._lib.weir_panel_stream_listings(self._h)
+
+    def drain_events(self) -> tuple:
+        return self.events.drain()
+
+    @property
+    def event_end(self) -> float:
+        return self._lib.weir_panel_stream_event_end(self._h)
+
+    def _taken(self, presence) -> None:
+        lib, h = self._lib, self._h
+        n_ev = len(self.events.widths)
+        for k in range(n_ev):  # the global inputs first, then each present lane's (`PyPanelStream._advance`)
+            if self._global[k]:
+                self.events.collect(k, None, lambda evs, cap, vals, vcap: lib.weir_panel_stream_events_taken(
+                    h, k, -1, evs, cap, vals, vcap))
+        for j in np.flatnonzero(presence):
+            j = int(j)
+            for k in range(n_ev):
+                if not self._global[k]:
+                    self.events.collect(k, j, lambda evs, cap, vals, vcap: lib.weir_panel_stream_events_taken(
+                        h, k, j, evs, cap, vals, vcap))
 
     def __del__(self):
         h = getattr(self, "_h", None)
@@ -492,20 +878,39 @@ class RustPanelStream:
         """Room for ``lanes`` lanes in total, so adding them later doesn't grow the shared scratch space."""
         self._lib.weir_panel_stream_reserve_lanes(self._h, lanes)
 
-    def update(self, values, presence) -> np.ndarray:
+    def update(self, values, presence, listings=None) -> np.ndarray:
         """``values`` (N, inputs), ``presence`` (N,) -> outputs (N, n_outputs), NaN where absent.
-        More lanes than before adds lanes with fresh state."""
+        More lanes than before adds lanes with fresh state. ``listings`` (design 0023): ``{new lane: listing}``,
+        as ``PyPanelStream.update``."""
         presence = np.ascontiguousarray(presence, dtype=np.uint8)
         N = len(presence)
         vals = np.ascontiguousarray(values, dtype=np.float64).reshape(N * self._n)
         out = np.empty((N, self._n_out), dtype=np.float64)
-        rc = self._lib.weir_stream_update_panel(self._h, vals.ctypes.data_as(_dptr), vals.size,
-                                                presence.ctypes.data_as(_bptr), N, out.ctypes.data_as(_dptr), out.size)
+        if self.events is not None:
+            pairs = sorted((listings or {}).items())
+            if len({j for _, j in pairs}) < len(pairs):
+                raise ValueError("engine rejected the cross-section: a listing given to two lanes")
+            lanes_ = np.array([lane for lane, _ in pairs], dtype=np.uintp)
+            ids = np.array([j for _, j in pairs], dtype=np.uintp)
+            sp = ctypes.POINTER(ctypes.c_size_t)
+            rc = self._lib.weir_panel_stream_update_listings(
+                self._h, vals.ctypes.data_as(_dptr), vals.size, presence.ctypes.data_as(_bptr), N,
+                lanes_.ctypes.data_as(sp), ids.ctypes.data_as(sp), len(pairs), out.ctypes.data_as(_dptr), out.size)
+        else:
+            rc = self._lib.weir_stream_update_panel(self._h, vals.ctypes.data_as(_dptr), vals.size,
+                                                    presence.ctypes.data_as(_bptr), N, out.ctypes.data_as(_dptr),
+                                                    out.size)
         if rc != 0:
             detail = _TickError()
             msg = ctypes.create_string_buffer(512)
             if self._lib.weir_panel_stream_last_error(self._h, ctypes.byref(detail), msg, len(msg)):
+                if detail.kind >= _EVENT_QUEUE_FULL and self.events is not None:
+                    err = _event_error(self._program.ir, detail, msg.value.decode(), panel=True)
+                    if err is not None:
+                        raise err
                 err = _tf_error(self._program.ir, detail, None)
                 raise ValueError(f"engine rejected the cross-section: {err if err is not None else msg.value.decode()}")
             raise RuntimeError("engine error while updating a panel")
+        if self.events is not None:
+            self._taken(presence)
         return out
