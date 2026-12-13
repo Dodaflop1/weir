@@ -772,6 +772,96 @@ class Hand(unittest.TestCase):
         self.assertEqual([f["kind"] for f in step.expected_fills], ["entry", "stop"])
 
 
+def old_tv_exit_fill(side, o, h, l, stop, target, ticked=False):
+    """``engine_py.tv_exit_fill`` as it was on main before LUC-138, frozen here as the oracle for the one bracket
+    scan (``path_exit``) that replaced it."""
+    has_s, has_t = not (math.isnan(stop) or math.isinf(stop)), not (math.isnan(target) or math.isinf(target))
+    if side > 0:
+        if has_s and o <= stop:
+            return o, STOP
+        if has_t and o >= target:
+            return o, TARGET
+        hit_s, hit_t = has_s and l <= stop, has_t and h >= target
+    else:
+        if has_s and o >= stop:
+            return o, STOP
+        if has_t and o <= target:
+            return o, TARGET
+        hit_s, hit_t = has_s and h >= stop, has_t and l <= target
+    if hit_s and hit_t:
+        high_first = (int(h) - int(o) < int(o) - int(l)) if ticked else (h - o) < (o - l)
+        if side > 0:
+            return (target, TARGET) if high_first else (stop, STOP)
+        return (stop, STOP) if high_first else (target, TARGET)
+    if hit_s:
+        return stop, STOP
+    if hit_t:
+        return target, TARGET
+    return None, 0.0
+
+
+def old_gap(reason, side, o, level):
+    """``orders._raw_price``'s gap rule for an exit at a level, as it was on main before LUC-138."""
+    long = side < 0.0
+    against = reason != TARGET
+    gap = (o <= level if long else o >= level) if against else (o >= level if long else o <= level)
+    return o if gap else level
+
+
+class OneBracketScan(unittest.TestCase):
+    """``tv_exit_fill`` is ``path_exit`` from the open, and ``res.costs()``'s gap rule uses it too: both give
+    exactly the old results, on random bars that include a high below the low, an open outside the bar, NaN,
+    infinite and equal levels, and tick counts."""
+
+    def test_tv_exit_fill_is_the_old_rule(self):
+        rng = np.random.default_rng(138)
+        inverted = 0
+        for _ in range(200_000):
+            ticked = rng.random() < 0.3
+            pick = (lambda: float(rng.integers(90, 111))) if ticked else (lambda: float(rng.choice(
+                [rng.uniform(90, 110), 100.0, 99.5, 100.5])))
+            o, a, b = pick(), pick(), pick()
+            h, l = (max(a, b), min(a, b)) if rng.random() < 0.7 else (a, b)  # inverted bars now and then
+            inverted += h < l
+            levels = [pick() for _ in range(2)] + [nan, math.inf, -math.inf, o, h, l]
+            stop_, target = (levels[int(rng.integers(len(levels)))] for _ in range(2))
+            side = 1.0 if rng.random() < 0.5 else -1.0
+            want = old_tv_exit_fill(side, o, h, l, stop_, target, ticked)
+            self.assertEqual(engine_py.tv_exit_fill(side, o, h, l, stop_, target, ticked), want,
+                             (side, o, h, l, stop_, target, ticked))
+        self.assertGreater(inverted, 20_000)
+
+    def test_the_close_after_an_intrabar_fill(self):
+        """A buy filled at 103.75 on the way up from the low (101.25 / 100.00 / 104.25 / 100.00): the close comes
+        back down through a stop at 102.75, though the bar's low came before the fill (§3.4: the path ends at the
+        close)."""
+        path = engine_py.tv_path(101.25, 104.25, 100.0, 100.0)
+        self.assertEqual(path, (101.25, 100.0, 104.25, 100.0))
+        self.assertEqual(engine_py.path_exit(1.0, path, 1, 103.75, 102.75, 107.25, 2), (102.75, STOP))
+        self.assertEqual(engine_py.path_exit(1.0, path, 1, 103.75, 99.0, 107.25, 2), (None, 0.0))
+
+    def test_the_inverted_bar_of_the_review(self):
+        """A long with a stop at 98 and a target at 100.5 on a bar 99 / 96 / 100 (its high below its low): held,
+        as on main."""
+        self.assertEqual(engine_py.tv_exit_fill(1.0, 99.0, 96.0, 100.0, 98.0, 100.5), (None, 0.0))
+
+    def test_the_costs_gap_rule(self):
+        """``_raw_price`` for an exit at a level reached at or past the open; an infinite level is left out: no
+        fill happens at one (``tv_exit_fill`` ignores it)."""
+        from weir.orders import _raw_price
+        rng = np.random.default_rng(139)
+        for _ in range(50_000):
+            reason = [STOP, TARGET, engine_py.LIQUIDATION][int(rng.integers(3))]
+            o = float(rng.choice([rng.uniform(90, 110), 100.0]))
+            level = float(rng.choice([rng.uniform(90, 110), 100.0, o, nan]))
+            side = 1.0 if rng.random() < 0.5 else -1.0
+            lv = [nan] * 5
+            lv[{STOP: 0, TARGET: 1, engine_py.LIQUIDATION: 4}[reason]] = level
+            got = _raw_price(0, reason, side, o, o, lv)
+            want = nan if level != level else old_gap(reason, side, o, level)
+            self.assertTrue(_same(got, want), (reason, side, o, level, got, want))
+
+
 class Checks(unittest.TestCase):
     def codes(self, fn, **kw):
         with self.assertRaises(WeirError) as e:

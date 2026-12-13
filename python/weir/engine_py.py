@@ -3028,10 +3028,10 @@ def tv_exit_fill(side, o, h, l, stop, target, ticked=False):
     """TradingView's broker emulator for one bar with an active stop and/or
     target: a gap through a level fills at the open; when the bar touches both,
     the path goes to the extreme nearer the open first. Returns (price, reason)
-    or (None, 0.0). It is ``path_exit`` from the open of ``tv_path``; the close
-    is never reached with a level left to cross (a level past both extremes is
-    past the close too), so the open stands in for it."""
-    return path_exit(side, tv_path(o, h, l, o, ticked), 0, o, stop, target)
+    or (None, 0.0). It is ``path_exit`` from the open of ``tv_path`` (which
+    never reads the close: the open stands in for it)."""
+    path = tv_path(o, h, l, o, ticked)
+    return path_exit(side, path, 0, o, stop, target, 1 if path[1] == h else 2)
 
 
 def tv_path(o, h, l, c, ticked=False) -> tuple:
@@ -3051,10 +3051,15 @@ def path_segment(path, level) -> int:
     return 2
 
 
-def path_exit(side, path, seg, start, stop, target):
+def path_exit(side, path, seg, start, stop, target, high=None):
     """The first bracket level a position on ``side`` reaches along ``path`` from ``start`` on segment ``seg``
-    (design 0036, §3.4): a level already passed at ``start`` fills there (the stop checked first, as
-    ``tv_exit_fill`` checks a gap), a level reached later fills at the level. From the open (segment 0) it is
+    (design 0036, §3.4): a level already passed at ``start`` fills there (the stop checked first, as a gap through
+    a level fills at the open); else the points after ``start`` in the path's order, each extreme against its own
+    level (a long's stop against the low, its target against the high; a short's the other way round) and the
+    close against the level the last leg moves toward (the stop after the high, for a long), filling at the level.
+    ``high`` is the index of the bar's high in ``path`` (1 or 2; by default the larger extreme). On any bar this is
+    the walk along the path; testing each extreme against its own level also keeps ``tv_exit_fill``'s rule for a
+    bar whose high is below its low. From the open (segment 0) the close never decides, and it is
     ``tv_exit_fill``. Returns (price, reason) or (None, 0.0)."""
     has_s, has_t = not (_isnan(stop) or math.isinf(stop)), not (_isnan(target) or math.isinf(target))
     if side > 0:
@@ -3067,19 +3072,16 @@ def path_exit(side, path, seg, start, stop, target):
             return start, STOP
         if has_t and start <= target:
             return start, TARGET
-    a = start
-    for b in path[seg + 1:]:
-        if b < a:  # a fall: a long's stop, a short's target
-            if side > 0 and has_s and b <= stop:
-                return stop, STOP
-            if side < 0 and has_t and b <= target:
+    if high is None:
+        high = 1 if path[1] >= path[2] else 2
+    for k in range(seg + 1, 4):
+        b = path[k]
+        # the target's extreme (a long's high, a short's low); the close is reached moving away from the last one
+        if ((k == high) if k < 3 else (high != 2)) == (side > 0):
+            if has_t and ((b >= target) if side > 0 else (b <= target)):
                 return target, TARGET
-        elif b > a:  # a rise: a long's target, a short's stop
-            if side > 0 and has_t and b >= target:
-                return target, TARGET
-            if side < 0 and has_s and b >= stop:
-                return stop, STOP
-        a = b
+        elif has_s and ((b <= stop) if side > 0 else (b >= stop)):
+            return stop, STOP
     return None, 0.0
 
 
@@ -4052,6 +4054,7 @@ class Broker:
         Returns the position held across the bar (0 when the exit filled at the open)."""
         side = 1.0 if self.qty > 0.0 else -1.0
         ticked = bool(self.tick)
+        hi = 1 if path[1] == h else 2  # where the bar's high is on the path
         stop, is_liq = self.stop, False
         fill = None
         if self.margin:
@@ -4059,10 +4062,10 @@ class Broker:
             liq = self._liq_level(self.m_l, self.m_s)
             if not _isnan(liq):
                 f0, _ = tv_exit_fill(side, start, h, l, liq, NAN, ticked)
-                if f0 is not None and path_exit(side, path, seg, start, liq, NAN)[0] is None:
+                if f0 is not None and path_exit(side, path, seg, start, liq, NAN, hi)[0] is None:
                     fill, why = f0, LIQUIDATION  # only an extreme from before the fill reached it: 0022's rule wins
         if fill is None:
-            fill, why = path_exit(side, path, seg, start, stop, self.target)
+            fill, why = path_exit(side, path, seg, start, stop, self.target, hi)
             if fill is not None and why == STOP and is_liq:
                 why = LIQUIDATION
         if fill is None:

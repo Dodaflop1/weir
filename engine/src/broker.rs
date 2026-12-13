@@ -635,12 +635,13 @@ pub(crate) fn any_nan(prices: &[f64]) -> bool {
 }
 
 /// TradingView's broker emulator for one bar with an active stop and/or
-/// target: `path_exit` from the open of `tv_path` (the close is never reached
-/// with a level left to cross, so the open stands in for it). Mirrors
-/// `tv_exit_fill` in engine_py.py; returns (price, reason).
+/// target: `path_exit` from the open of `tv_path` (which never reads the
+/// close: the open stands in for it). Mirrors `tv_exit_fill` in engine_py.py;
+/// returns (price, reason).
 #[inline]
 fn tv_exit_fill(side: f64, o: f64, h: f64, l: f64, stop: f64, target: f64, ticked: bool) -> Option<(f64, f64)> {
-    path_exit(side, &tv_path(o, h, l, o, ticked), 0, o, stop, target)
+    let path = tv_path(o, h, l, o, ticked);
+    path_exit(side, &path, 0, o, stop, target, if path[1] == h { 1 } else { 2 })
 }
 
 /// TradingView's intrabar path (design 0036, §3.4): open, the extreme nearer
@@ -664,9 +665,13 @@ fn path_segment(path: &[f64; 4], level: f64) -> usize {
 }
 
 /// The first bracket level a position on `side` reaches along `path` from `start` on segment `seg`: a level
-/// already passed at `start` fills there (the stop checked first), a level reached later at the level. Mirrors
-/// `path_exit`; from the open it is `tv_exit_fill`.
-fn path_exit(side: f64, path: &[f64; 4], seg: usize, start: f64, stop: f64, target: f64) -> Option<(f64, f64)> {
+/// already passed at `start` fills there (the stop checked first), else the points after `start` in the path's
+/// order, each extreme against its own level (a long's stop against the low, its target against the high) and
+/// the close against the level the last leg moves toward, filling at the level; `high` is the index of the bar's
+/// high in `path` (1 or 2). Mirrors `path_exit`; from the open it is `tv_exit_fill`, also on a bar whose high is
+/// below its low.
+fn path_exit(side: f64, path: &[f64; 4], seg: usize, start: f64, stop: f64, target: f64, high: usize)
+             -> Option<(f64, f64)> {
     let has_s = stop.is_finite();
     let has_t = target.is_finite();
     if side > 0.0 {
@@ -684,26 +689,15 @@ fn path_exit(side: f64, path: &[f64; 4], seg: usize, start: f64, stop: f64, targ
             return Some((start, TARGET));
         }
     }
-    let mut a = start;
-    for &b in &path[(seg + 1).min(4)..] {
-        if b < a {
-            // a fall: a long's stop, a short's target
-            if side > 0.0 && has_s && b <= stop {
-                return Some((stop, STOP));
-            }
-            if side < 0.0 && has_t && b <= target {
+    for (k, &b) in path.iter().enumerate().skip(seg + 1) {
+        // the target's extreme (a long's high, a short's low); the close is reached moving away from the last one
+        if (if k < 3 { k == high } else { high != 2 }) == (side > 0.0) {
+            if has_t && if side > 0.0 { b >= target } else { b <= target } {
                 return Some((target, TARGET));
             }
-        } else if b > a {
-            // a rise: a long's target, a short's stop
-            if side > 0.0 && has_t && b >= target {
-                return Some((target, TARGET));
-            }
-            if side < 0.0 && has_s && b >= stop {
-                return Some((stop, STOP));
-            }
+        } else if has_s && if side > 0.0 { b <= stop } else { b >= stop } {
+            return Some((stop, STOP));
         }
-        a = b;
     }
     None
 }
@@ -1068,6 +1062,7 @@ impl Broker {
                       u_open: f64, overflow: &mut Overflow, row: usize) -> f64 {
         let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
         let ticked = self.tick.is_some();
+        let hi = if path[1] == h { 1 } else { 2 }; // where the bar's high is on the path
         let (mut stop, mut is_liq) = (self.stop, false);
         let mut hit = None;
         if self.margin.is_some() {
@@ -1075,7 +1070,7 @@ impl Broker {
             let liq = self.liq_level();
             if !liq.is_nan() {
                 if let Some((f0, _)) = tv_exit_fill(side, start, h, l, liq, NAN, ticked) {
-                    if path_exit(side, path, seg, start, liq, NAN).is_none() {
+                    if path_exit(side, path, seg, start, liq, NAN, hi).is_none() {
                         // only an extreme from before the fill reached it: design 0022's rule wins
                         hit = Some((f0, LIQUIDATION));
                     }
@@ -1083,7 +1078,7 @@ impl Broker {
             }
         }
         if hit.is_none() {
-            hit = path_exit(side, path, seg, start, stop, self.target)
+            hit = path_exit(side, path, seg, start, stop, self.target, hi)
                 .map(|(fill, why)| (fill, if why == STOP && is_liq { LIQUIDATION } else { why }));
         }
         let Some((fill, why)) = hit else {
@@ -4162,6 +4157,77 @@ mod tests {
         let both = Blocks { capacity: Capacity::new(INF, 0.0, 0.0).ok(), ..blocks([1.0, 0.0, 0.0, 0.0, 0.0]) };
         let err = Broker::with_blocks(&[0; N_ARGS + 5], &rev, None, both).unwrap_err();
         assert!(err.contains("not supported with capacity"), "{err}");
+    }
+
+    /// `tv_exit_fill` as it was before design 0036's phase 2, frozen here as the oracle for `path_exit`.
+    fn old_tv_exit_fill(side: f64, o: f64, h: f64, l: f64, stop: f64, target: f64, ticked: bool)
+                        -> Option<(f64, f64)> {
+        let has_s = stop.is_finite();
+        let has_t = target.is_finite();
+        let (hit_s, hit_t);
+        if side > 0.0 {
+            if has_s && o <= stop {
+                return Some((o, STOP));
+            }
+            if has_t && o >= target {
+                return Some((o, TARGET));
+            }
+            hit_s = has_s && l <= stop;
+            hit_t = has_t && h >= target;
+        } else {
+            if has_s && o >= stop {
+                return Some((o, STOP));
+            }
+            if has_t && o <= target {
+                return Some((o, TARGET));
+            }
+            hit_s = has_s && h >= stop;
+            hit_t = has_t && l <= target;
+        }
+        if hit_s && hit_t {
+            let high_first = if ticked { ticks(h) - ticks(o) < ticks(o) - ticks(l) } else { (h - o) < (o - l) };
+            return Some(if (side > 0.0) == high_first { (target, TARGET) } else { (stop, STOP) });
+        }
+        if hit_s {
+            return Some((stop, STOP));
+        }
+        if hit_t {
+            return Some((target, TARGET));
+        }
+        None
+    }
+
+    /// `tv_exit_fill` (now `path_exit` from the open) gives exactly the old results on random bars, including a
+    /// high below the low, an open outside the bar, NaN, infinite and equal levels, and tick counts.
+    #[test]
+    fn tv_exit_fill_is_the_old_rule() {
+        fn pick(rng: &mut crate::panel_tests::Rng, ticked: bool) -> f64 {
+            let r = rng.next();
+            if ticked {
+                (90 + r % 21) as f64
+            } else {
+                [100.0, 99.5, 100.5, 90.0 + (r % 2000) as f64 / 100.0][(r >> 20) as usize % 4]
+            }
+        }
+        let mut rng = crate::panel_tests::Rng(0x9e37_79b9_7f4a_7c15);
+        let mut inverted = 0;
+        for _ in 0..500_000 {
+            let ticked = rng.next() % 3 == 0;
+            let (o, a, b) = (pick(&mut rng, ticked), pick(&mut rng, ticked), pick(&mut rng, ticked));
+            let flip = rng.next() % 10 < 3;
+            let (h, l) = if flip { (a, b) } else { (a.max(b), a.min(b)) };
+            inverted += usize::from(h < l);
+            let levels = [pick(&mut rng, ticked), pick(&mut rng, ticked), NAN, INF, -INF, o, h, l];
+            let stop = levels[rng.next() as usize % levels.len()];
+            let target = levels[rng.next() as usize % levels.len()];
+            let side = if rng.next() % 2 == 0 { 1.0 } else { -1.0 };
+            let (got, want) = (tv_exit_fill(side, o, h, l, stop, target, ticked),
+                               old_tv_exit_fill(side, o, h, l, stop, target, ticked));
+            assert_eq!(got, want, "{side} {o} {h} {l} {stop} {target} {ticked}");
+        }
+        assert!(inverted > 50_000, "{inverted}");
+        // the review's bar: a long, stop 98, target 100.5, on 99 / 96 / 100: held
+        assert_eq!(tv_exit_fill(1.0, 99.0, 96.0, 100.0, 98.0, 100.5, false), None);
     }
 
     #[test]
