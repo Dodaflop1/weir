@@ -1175,29 +1175,50 @@ fn gated(op: Op, g: usize, ops: &[Op], depth: usize, ln: usize) -> Res<Op> {
     Ok(Op::Gated(Box::new(Gated { gate: g, op, held: vec![NAN; n] })))
 }
 
-/// A `timetable <id> <calendar id> <bar µs> <n> <values...>` line (design 0039, §3.4): a cost timetable over one of
-/// the program's calendar tables, whose bucket "dates" index its `n` values.
-fn parse_timetable(ln: usize, line: &str, id: usize, tables: &[Table]) -> Res<Timetable> {
+/// A `timetable` section (design 0039, §3.4; `calendar::Timetable`): its header line, a `values` line, then
+/// `offset` and `part` lines, as many as the header says (each bounded before anything is read).
+fn parse_timetable(ln: usize, line: &str, lines: &mut Lines, id: usize) -> Res<Timetable> {
     let mut tok = line.split_whitespace().skip(1);
     let found = parse_usize(tok.next(), "timetable id", ln)?;
     if found != id {
         return Err(perr(ln, format!("expected `timetable {id}`, found `timetable {found}`: number them in order")));
     }
-    let cal = parse_usize(tok.next(), "calendar id", ln)?;
-    let table = tables.get(cal).ok_or_else(|| perr(ln, format!("timetable {id}: calendar table {cal} is not defined")))?;
-    let num = |t: Option<&str>, what: &str| -> Res<f64> {
-        t.ok_or_else(|| perr(ln, format!("missing {what}")))?.parse::<f64>().map_err(|_| perr(ln, format!("bad {what}")))
+    let (lo, hi, bar, n_values, n_offsets, n_parts) = Timetable::header(tok).map_err(|e| perr(ln, e))?;
+    let mut next_line = |what: &str| -> Res<(usize, Vec<&str>)> {
+        let (l, text) = lines.next().ok_or_else(|| perr(0, "IR ended inside a timetable"))?;
+        let toks: Vec<&str> = text.split_whitespace().collect();
+        if toks.first() != Some(&what) {
+            return Err(perr(l + 1, format!("expected a `{what}` line in timetable {id}")));
+        }
+        Ok((l + 1, toks))
     };
-    let bar = num(tok.next(), "timetable bar")?;
-    let n = parse_usize(tok.next(), "value count", ln)?;
-    if n > line.len() {
-        return Err(perr(ln, "timetable value count larger than the line"));
+    let num = |t: &str, l: usize| t.parse::<f64>().map_err(|_| perr(l, format!("bad number {t:?}")));
+    let (vl, vt) = next_line("values")?;
+    if vt.len() != n_values + 1 {
+        return Err(perr(vl, format!("timetable {id} has {n_values} values")));
     }
-    let values = (0..n).map(|_| num(tok.next(), "timetable value")).collect::<Res<Vec<f64>>>()?;
-    if tok.next().is_some() {
-        return Err(perr(ln, "unexpected tokens after the timetable's values"));
+    let values = vt[1..].iter().map(|t| num(t, vl)).collect::<Res<Vec<f64>>>()?;
+    let mut offsets = Vec::new();
+    for _ in 0..n_offsets {
+        let (l, t) = next_line("offset")?;
+        let whole = |x: &str| x.parse::<i64>().ok().filter(|v| v.unsigned_abs() < 1 << 53).map(|v| v as f64)
+            .ok_or_else(|| perr(l, format!("bad whole number {x:?}")));
+        match t[..] {
+            [_, a, b] => offsets.push((whole(a)?, whole(b)?)),
+            _ => return Err(perr(l, "expected `offset <from> <µs>`")),
+        }
     }
-    Timetable::new(table.clone(), values, bar).map_err(|e| perr(ln, format!("timetable {id}: {e}")))
+    let mut parts = Vec::new();
+    for _ in 0..n_parts {
+        let (l, t) = next_line("part")?;
+        let whole = |x: &str| x.parse::<i64>().ok().filter(|v| (0..=1 << 53).contains(v)).map(|v| v as f64)
+            .ok_or_else(|| perr(l, format!("bad whole number {x:?}")));
+        match t[..] {
+            [_, a, b, k] => parts.push((whole(a)?, whole(b)?, parse_usize(Some(k), "window index", l)?)),
+            _ => return Err(perr(l, "expected `part <start> <end> <index>`")),
+        }
+    }
+    Timetable::new(lo, hi, bar, values, offsets, parts).map_err(|e| perr(ln, format!("timetable {id}: {e}")))
 }
 
 /// The table after a `calendar <id> <shapes> <entries>` line (design 0018, §5.2).
@@ -1791,7 +1812,7 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
             return Err(perr(tl + 1, format!("`timetable` needs IR {} or later (this file is IR {version})",
                                             broker::COST_SERIES_VERSION)));
         }
-        timetables.push(parse_timetable(tl + 1, l, timetables.len(), &tables)?);
+        timetables.push(parse_timetable(tl + 1, l, lines, timetables.len())?);
         next = lines.next();
     }
     // IR 17: the event inputs, each with its event program (design 0023, §5.2)
@@ -1871,6 +1892,15 @@ pub(crate) struct TfCheck {
     pub input: usize,
     pub bar: f64,
     pub tables: Vec<Table>,
+    /// The ranges of the cost timetables read at this input (design 0039, §3.4): `[lo, hi)`.
+    pub spans: Vec<(f64, f64)>,
+}
+
+impl TfCheck {
+    /// Every range a row's timestamp must be in: each calendar table's, then each timetable's.
+    pub(crate) fn ranges(&self) -> impl Iterator<Item = (f64, f64)> + '_ {
+        self.tables.iter().map(|t| (t.lo, t.hi)).chain(self.spans.iter().copied())
+    }
 }
 
 fn tf_checks(ops: &[Op]) -> Vec<TfCheck> {
@@ -1882,13 +1912,13 @@ fn tf_checks(ops: &[Op]) -> Vec<TfCheck> {
                 let i = match out.iter().position(|c| c.input == *input) {
                     Some(i) => i,
                     None => {
-                        out.push(TfCheck { input: *input, bar: 0.0, tables: Vec::new() });
+                        out.push(TfCheck { input: *input, bar: 0.0, tables: Vec::new(), spans: Vec::new() });
                         out.len() - 1
                     }
                 };
-                for tab in b.timetable_tables() {
-                    if !out[i].tables.iter().any(|x| x.same(tab)) {
-                        out[i].tables.push(tab.clone());
+                for span in b.timetable_ranges() {
+                    if !out[i].spans.contains(&span) {
+                        out[i].spans.push(span);
                     }
                 }
             }
@@ -1901,7 +1931,7 @@ fn tf_checks(ops: &[Op]) -> Vec<TfCheck> {
             let i = match out.iter().position(|c| c.input == input) {
                 Some(i) => i,
                 None => {
-                    out.push(TfCheck { input, bar: 0.0, tables: Vec::new() });
+                    out.push(TfCheck { input, bar: 0.0, tables: Vec::new(), spans: Vec::new() });
                     out.len() - 1
                 }
             };

@@ -2508,10 +2508,10 @@ def tf_tables(ir) -> list:
                 continue
             for k, tid in kinds:
                 if k == SERIES_TIMETABLE:
-                    key = (int(t.params[0]), get_timetable(tid).table.id)
+                    key = (int(t.params[0]), ("timetable", int(tid)))
                     if key not in seen:
                         seen.add(key)
-                        out.append((key[0], get_table(key[1])))
+                        out.append((key[0], get_timetable(tid)))  # it has a table's range interface
     return out
 
 
@@ -2970,9 +2970,7 @@ def series_kinds(params) -> tuple:
 
 def series_arg_count(params) -> int:
     """The series block's args: one per series field, and `t` with a timetable."""
-    at = FIRST_BLOCK_PARAM + sum(n for bit, n in BLOCK_PARAMS.items() if broker_flags(params) & bit
-                                 and bit != FLAG_COST_SERIES) + 2
-    kinds = [float(params[at + 2 * j]) for j in range(4)]
+    kinds = [k for k, _ in series_kinds(params)]
     return sum(k in (1.0, 2.0) for k in kinds) + (1 if SERIES_TIMETABLE in kinds else 0)
 
 
@@ -3115,32 +3113,6 @@ def series_adverse(adv, off, ser, fsum, r, tick, imp=0.0, checked=float) -> floa
 def series_price(v, tick) -> float:
     """A tick-count series value as a price, ``(v * p) / q`` (a fractional count too; §3.2's ``price(v)``)."""
     return (v * tick[0]) / tick[1]
-
-
-class _TimeCursor:
-    """A forward cursor over a timetable's table (design 0039, §3.4): the value of the bucket holding ``t``; at
-    or past the table's end, the last bucket's (rows outside the range are refused before the broker runs)."""
-
-    __slots__ = ("tt", "cur", "last")
-
-    def __init__(self, tt):
-        self.tt, self.cur, self.last = tt, None, None
-
-    def value(self, t) -> float:
-        tab = self.tt.table
-        if self.cur is None:
-            self.cur = tab.locate(t)
-        else:
-            self.cur = tab.advance(self.cur, t)
-        if self.cur is None:  # past the end
-            if self.last is None:
-                k = tab.last_year
-                while not len(tab.piece(k)[0]):
-                    k -= 1
-                self.last = self.tt.values[int(tab.piece(k)[2][-1])]
-            self.cur = None
-            return self.last
-        return self.tt.values[int(tab.bucket(self.cur)[2])]
 
 
 def broker_costs(params) -> dict:
@@ -3313,7 +3285,7 @@ class Broker:
                     tt = get_timetable(tid)
                     if any(not (0.0 <= v < math.inf) or (j >= 2 and v >= 100.0) for v in tt.values):
                         raise ValueError(f"broker: timetable {tid}'s values out of range for field {j}")
-                    self.tables[j] = (tt, _TimeCursor(tt), _TimeCursor(tt))
+                    self.tables[j] = tt
             self.t_arg = arg if SERIES_TIMETABLE in self.kinds else -1
             if self.max_age and not any(k in (1.0, 2.0) for k in self.kinds):
                 raise ValueError("broker: max_age without a cost series")
@@ -3535,8 +3507,8 @@ class Broker:
             if k == 0.0:
                 continue
             if k == SERIES_TIMETABLE:
-                tt, cur, cur_end = self.tables[j]
-                v = cur_end.value(t + (tt.bar_us - 1.0)) if t_end and tt.bar_us else cur.value(t)
+                tt = self.tables[j]
+                v = tt.at(t + (tt.bar_us - 1.0)) if t_end and tt.bar_us else tt.at(t)
             else:
                 v = self.latched[j]
                 if k == 2.0:

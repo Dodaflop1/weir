@@ -413,16 +413,12 @@ class IR:
         for spec in self.events:
             if spec.decl.session and spec.decl.table.id not in tables:
                 tables[spec.decl.table.id] = len(tables)
-        timetables = self.timetables
-        for tt in timetables:  # design 0039, §3.4: a timetable's table, numbered with the others
-            if tt.table.id not in tables:
-                tables[tt.table.id] = len(tables)
         if tables:
             from .calendars import get_table
             for gid, local in tables.items():
                 lines += get_table(gid).encoding().lines(local)
-        for k, tt in enumerate(timetables):
-            lines += tt.lines(k, tables[tt.table.id])
+        for k, tt in enumerate(self.timetables):  # design 0039, §3.4: after the calendar tables
+            lines += tt.lines(k)
             tables[("timetable", tt.id)] = k
         times = sum(ty.is_time for _, ty in self.inputs)
         for k, spec in enumerate(self.events):

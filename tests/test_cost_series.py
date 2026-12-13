@@ -912,14 +912,15 @@ def matrix_of(b):
 
 
 # --- walk-forward (D11) -------------------------------------------------------------------------
-MONDAYS = by_time([("00:00", "01:00", 0.3, "Mon")], 0.05, tz="UTC")
+def mondays():
+    return by_time([("00:00", "01:00", 0.3, "Mon")], 0.05, tz="UTC")
 
 
 def series_hold(side=1.0, n=1.0, kind="series", capital=10_000.0):
     """``sweep_factories.hold_factory`` (off a grid) with its slippage as a series equal to its constant 0.05
     (``kind="series"``), or as a timetable that charges 0.3 on Mondays' first hour (``"timetable"``)."""
     def rules(open: Price, high: Price, low: Price, close: Price) -> Orders:
-        slip = (close - close) + 0.05 if kind == "series" else MONDAYS
+        slip = (close - close) + 0.05 if kind == "series" else mondays()
         return Orders(entry=weir.where(close > 0.0, side, 0.0),
                       costs=Costs(slippage=slip, half_spread=0.02, **SF.HAND_COSTS))
     return Strategy(rules, "hold", size=units(n), capital=capital)
@@ -1042,6 +1043,35 @@ class Checks(unittest.TestCase):
         big = by_time([("09:00", "10:00", 150.0)], 0.0, tz="UTC")
         self.assert_code("W0246", compile_error(None, decorator=Costs(half_spread_pct=big)), "below 100")
         self.assertIsNone(compile_error(None, decorator=Costs(half_spread=big)))
+
+    def test_a_timetables_size_doesnt_grow_with_days_or_weekdays(self):
+        """§14: offsets and one week of windows, whatever the range and the weekday filters."""
+        fx = by_time([(f"{h:02d}:00", f"{h:02d}:59", 0.0001 * h, "Mon-Fri") for h in range(24)], 0.00005,
+                     calendar="FX")
+        one = by_time([("09:30", "10:00", 0.03, "Mon-Fri")], 0.01, tz="America/New_York")
+        self.assertLess(len(fx.lines(0)), 400)
+        self.assertLess(len(one.lines(0)), 300)
+        many = [(f"{m // 60:02d}:{m % 60:02d}", f"{(m + 5) // 60:02d}:{(m + 5) % 60:02d}", 0.01) for m in
+                range(0, 5 * 256, 5)]
+        self.assertEqual(len(by_time(many, 0.0, tz="UTC").week), 7 * 256)  # a part per window and day
+        with self.assertRaises(WeirError) as e:
+            by_time(many + [("23:00", "23:30", 0.01)], 0.0, tz="UTC")
+        self.assertIn("at most 256 windows", str(e.exception))
+
+    def test_a_range_outside_1970_to_2100_is_refused(self):
+        for start, end in (("1950-01-01", "2000-01-01"), ("2000-01-01", "2101-01-01")):
+            with self.assertRaises(WeirError) as e:
+                by_time([("01:30", "02:30", 1.0)], 0.0, calendar=weir.Calendar("America/New_York", start=start,
+                                                                               end=end))
+            self.assertEqual(e.exception.codes, ["W0246"])
+            self.assertIn("within 1970-01-01 to 2100-12-31", str(e.exception))
+
+    def test_repr_is_by_time(self):
+        tt = by_time([("09:30", "10:00:30", 0.03, "Mon-Fri"), ("22:00", "24:00", 0.5)], -0.0, tz="UTC", bar="5min")
+        self.assertEqual(eval(repr(tt), {"by_time": by_time}), tt)
+        self.assertIn("'24:00'", repr(tt))
+        self.assertIn("tz='UTC'", repr(tt))
+        self.assertEqual(repr(tt.default), "0.0")
 
     def test_w0247_on_a_portfolio(self):
         tt = by_time([("09:00", "10:00", 1.0)], 0.0, tz="UTC")
@@ -1179,8 +1209,17 @@ def all_failures(n_single=14) -> dict:
     """What every check finds, on the Python engine: the reference on fresh runs, the hand cases, the equalities
     and walk-forward."""
     from weir import calendars
-    calendars.clear_cache()
+    # timetables are built afresh (a planted bug in the zone's offsets reaches them), in a registry of their own
+    timetable.cache_clear()
     calendars._OFFSETS.clear()
+    with mock.patch.object(calendars, "_TIMETABLES", []), mock.patch.object(calendars, "_TIMETABLE_IDS", {}):
+        out = _failures(n_single)
+    timetable.cache_clear()
+    calendars._OFFSETS.clear()
+    return {k: v for k, v in out.items() if v}
+
+
+def _failures(n_single) -> dict:
     out = {"reference": [], "hand": [], "walk": []}
     for seed in range(n_single):
         sp = draw(seed)
@@ -1200,9 +1239,7 @@ def all_failures(n_single=14) -> dict:
                     getattr(case, name)()
             except Exception as e:
                 out[key].append(f"{name}: {str(e)[:160]}")
-    calendars.clear_cache()
-    calendars._OFFSETS.clear()
-    return {k: v for k, v in out.items() if v}
+    return out
 
 
 B = engine_py.Broker

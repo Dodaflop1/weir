@@ -527,9 +527,11 @@ impl Gen<'_> {
                 if self.tables.is_empty() {
                     // one hour a day (from midnight UTC) at the timetable's second value, else its first, for
                     // 100,000 days from 1970
-                    self.tables.push("calendar 0 2 1\nshape 1 0 3600000000\nshape 1 0 82800000000\n\
-                                      group 100000 86400000000 0 2\nrun 1 0 0 1 0 0\nrun 1 3600000000 0 0 0 1\n\
-                                      timetable 0 0 0 2 0.01 0.05".to_string());
+                    let mut tt = "timetable 0 0 8640000000000000 0 2 1 7\nvalues 0.01 0.05\noffset 0 0".to_string();
+                    for d in 0..7u64 {
+                        tt.push_str(&format!("\npart {} {} 1", d * 86_400_000_000, d * 86_400_000_000 + 3_600_000_000));
+                    }
+                    self.tables.push(tt);
                 }
             }
         }

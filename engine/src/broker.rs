@@ -43,7 +43,7 @@
 //! sum is rounded on its own, as in Python.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
 
-use crate::calendar::{Cursor, Timetable};
+use crate::calendar::Timetable;
 use crate::cs::{planted, Bug};
 use crate::kernels::{Overflow, TickScale, NAN, MAX_TICKS};
 use crate::snapshot::{Reader, SnapshotError, Writer};
@@ -581,13 +581,11 @@ pub struct Broker {
     off: f64,
     /// Design 0039: either cost bit (each fill's adverse move is an output; impact joins the round-up).
     costbits: bool,
-    /// Design 0039, phase 2: cost series. Per field (slippage, half spread, their percents): its kind, its
-    /// timetable and two forward cursors (the bar's start, a market-on-close's end); the value latched at the last
-    /// close with prices, whether one was ever valid, and the closes with prices since (saved for series fields);
+    /// Design 0039, phase 2: cost series. Per field (slippage, half spread, their percents): its kind and its
+    /// timetable; the value latched at the last close with prices, whether one was ever valid, and the closes
+    /// with prices since (saved for series fields);
     /// per step the values the bar's fills read (`v_bar`), a market-on-close's (`v_close`) and the current fill's.
     series: Option<CostSeries>,
-    cursors: [Option<Cursor>; 4],
-    cursors_end: [Option<Cursor>; 4],
     latched: [f64; 4],
     seen: [bool; 4],
     ages: [f64; 4],
@@ -901,8 +899,6 @@ impl Broker {
             off,
             costbits,
             series: cost_series,
-            cursors: [None; 4],
-            cursors_end: [None; 4],
             latched: [NAN; 4],
             seen: [false; 4],
             ages: [0.0; 4],
@@ -1781,9 +1777,9 @@ impl Broker {
         }
     }
 
-    /// The tables of its cost timetables.
-    pub(crate) fn timetable_tables(&self) -> impl Iterator<Item = &crate::calendar::Table> {
-        self.series.iter().flat_map(|cs| cs.tables.iter().flatten().map(|tt| &tt.table))
+    /// The ranges of its cost timetables, `[lo, hi)`.
+    pub(crate) fn timetable_ranges(&self) -> impl Iterator<Item = (f64, f64)> + '_ {
+        self.series.iter().flat_map(|cs| cs.tables.iter().flatten().map(|tt| (tt.lo, tt.hi)))
     }
 
     /// Whether field `j` (slippage, half spread, their percents) is given as a series (not a constant or a
@@ -1836,8 +1832,6 @@ impl Broker {
             r.check(ok && (0.0..9_007_199_254_740_992.0).contains(&a) && a.fract() == 0.0,
                     "a broker's cost latch out of range")?;
         }
-        self.cursors = [None; 4];
-        self.cursors_end = [None; 4];
         Ok(())
     }
 
@@ -2159,7 +2153,7 @@ impl Broker {
     /// (S, H, fs, fh) for this bar's fills (§3.3, §3.4): a series field's value latched at the last close (a
     /// price, a tick count converted, or a percent as a fraction), a timetable's at the bar's start `t` (with
     /// `at_end`, at its last instant, for a market-on-close with `bar=`), 0 for a constant field.
-    fn field_values(&mut self, t: f64, at_end: bool, now: [f64; 4]) -> [f64; 4] {
+    fn field_values(&self, t: f64, at_end: bool, now: [f64; 4]) -> [f64; 4] {
         let mut out = [0.0; 4];
         let Some(cs) = &self.series else { return out };
         for j in 0..4 {
@@ -2172,11 +2166,10 @@ impl Broker {
                     None => NAN,
                 },
                 KIND_TIMETABLE => match &cs.tables[j] {
-                    Some(tt) if at_end && tt.bar != 0.0 => tt.value(&mut self.cursors_end[j], t + (tt.bar - 1.0)),
+                    Some(tt) if at_end && tt.bar != 0.0 => tt.value(t + (tt.bar - 1.0)),
                     // a planted bug (design 0039, §8): every fill priced at its bar's end
-                    Some(tt) if planted(Bug::TimetableAtBarEnd) && tt.bar != 0.0 =>
-                        tt.value(&mut self.cursors[j], t + (tt.bar - 1.0)),
-                    Some(tt) => tt.value(&mut self.cursors[j], t),
+                    Some(tt) if planted(Bug::TimetableAtBarEnd) && tt.bar != 0.0 => tt.value(t + (tt.bar - 1.0)),
+                    Some(tt) => tt.value(t),
                     None => NAN,
                 },
                 _ => continue,

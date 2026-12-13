@@ -529,81 +529,148 @@ impl Table {
     }
 }
 
-/// A cost timetable (design 0039, §3.4): a table covering the calendar's range with no gap, whose bucket "dates"
-/// index `values` (0 the default, k the k-th window), and the bar length a market-on-close is priced at the end of
-/// (0: at the bar's start, as every other fill). As the IR carries it, after the calendar tables:
+/// One week in µs: a timetable's local time of week is taken modulo this.
+const WEEK_US: f64 = 604_800_000_000.0;
+/// µs from 1970-01-01 (a Thursday) back to its week's Monday 00:00.
+const EPOCH_WEEKDAY_US: f64 = 259_200_000_000.0;
+/// The most values, offset changes and parts of the week a timetable may have (the parser's bounds).
+pub(crate) const MAX_TIMETABLE_VALUES: usize = 257;
+pub(crate) const MAX_TIMETABLE_OFFSETS: usize = 4096;
+pub(crate) const MAX_TIMETABLE_PARTS: usize = 7 * 2 * 256;
+
+/// A cost timetable (design 0039, §3.4), as the IR carries it after the calendar tables:
 ///
 /// ```text
-/// timetable <id> <calendar id> <bar µs> <n> <value 0> ... <value n-1>
+/// timetable <id> <lo> <hi> <bar> <n values> <n offsets> <n parts>
+/// values <default> <window 1> ...
+/// offset <from µs> <offset µs>        (the zone's UTC offset from each change on; the first at `lo`)
+/// part <start> <end> <index>          (a window's part of one local week, µs since Monday 00:00)
 /// ```
+///
+/// An instant `t` reads `local = t + offset(t)`, its place in the week `w = (local + 3 days) % 1 week` (a week
+/// added to a negative remainder) and the part holding `w`: that window's value, else the default. Both lookups
+/// are binary searches over data read at load: no allocation and no time zone on the tick path. A row outside
+/// `[lo, hi)` is refused before anything runs. `bar` (µs, 0 for none) prices a market-on-close at its bar's end.
 #[derive(Clone, Debug)]
 pub(crate) struct Timetable {
-    pub table: Table,
     pub values: Arc<[f64]>,
     pub bar: f64,
-    /// The last bucket's value: an instant at or past the table's end reads it (rows there are refused first).
-    last: f64,
+    pub lo: f64,
+    pub hi: f64,
+    /// (from, offset), sorted, the first at `lo`.
+    offsets: Arc<[(f64, f64)]>,
+    /// (start, end, index), sorted and non-overlapping, within one week.
+    parts: Arc<[(f64, f64, usize)]>,
 }
 
-impl Table {
-    /// The smallest and largest bucket date (over every run and repetition: the extremes are at the corners).
-    pub(crate) fn date_range(&self) -> (i64, i64) {
-        let (mut lo, mut hi) = (i64::MAX, i64::MIN);
-        for g in self.groups.iter() {
-            for run in &self.runs[g.first..g.first + g.n] {
-                for k in [0, run.n - 1] {
-                    for r in [0, g.count - 1] {
-                        let d = run.date + k * run.dstep + r * g.dperiod;
-                        lo = lo.min(d);
-                        hi = hi.max(d);
-                    }
-                }
-            }
-        }
-        (lo, hi)
-    }
-
-    /// The date of the last bucket.
-    fn last_date(&self) -> i64 {
-        match self.groups.last() {
-            Some(g) => {
-                let run = &self.runs[g.first + g.n - 1];
-                run.date + (run.n - 1) * run.dstep + (g.count - 1) * g.dperiod
-            }
-            None => 0,
-        }
-    }
+/// A whole number of µs within 2^53, from a token.
+fn whole_us(tok: Option<&str>, what: &str) -> Result<f64, String> {
+    Ok(int(tok, what)? as f64)
 }
 
 impl Timetable {
-    /// A timetable over `table`, checked: at least a default and one window, every value finite and at least 0,
-    /// `bar` a whole number of µs from 0 to 2^53, and every bucket date an index into `values`.
-    pub(crate) fn new(table: Table, values: Vec<f64>, bar: f64) -> Result<Timetable, String> {
-        if values.len() < 2 {
-            return Err("a timetable has a default and at least one window's value".into());
+    /// The header's tokens (after `timetable <id>`): `(lo, hi, bar, values, offsets, parts)`, checked.
+    pub(crate) fn header<'a>(mut tok: impl Iterator<Item = &'a str>) -> Result<(f64, f64, f64, usize, usize, usize), String> {
+        let lo = whole_us(tok.next(), "timetable start")?;
+        let hi = whole_us(tok.next(), "timetable end")?;
+        let bar = whole_us(tok.next(), "timetable bar")?;
+        let n_values = count(tok.next(), "value count", 2)? as usize;
+        let n_offsets = count(tok.next(), "offset count", 1)? as usize;
+        let n_parts = count(tok.next(), "part count", 0)? as usize;
+        if tok.next().is_some() {
+            return Err("unexpected tokens after the timetable's counts".into());
         }
+        if lo >= hi || bar < 0.0 {
+            return Err(format!("a timetable's range [{lo}, {hi}) is empty, or its bar {bar} is negative"));
+        }
+        if n_values > MAX_TIMETABLE_VALUES || n_offsets > MAX_TIMETABLE_OFFSETS || n_parts > MAX_TIMETABLE_PARTS {
+            return Err(format!("a timetable has at most {MAX_TIMETABLE_VALUES} values, {MAX_TIMETABLE_OFFSETS} \
+                                offsets and {MAX_TIMETABLE_PARTS} parts"));
+        }
+        Ok((lo, hi, bar, n_values, n_offsets, n_parts))
+    }
+
+    /// A timetable from its parsed lines, checked: every value finite and at least 0; offsets sorted, the first
+    /// at `lo`, each before `hi`, each offset whole and under two days; parts sorted, non-overlapping, inside
+    /// one week, each naming a window (index 1 to `values - 1`).
+    pub(crate) fn new(lo: f64, hi: f64, bar: f64, values: Vec<f64>, offsets: Vec<(f64, f64)>,
+                      parts: Vec<(f64, f64, usize)>) -> Result<Timetable, String> {
         if !values.iter().all(|v| *v >= 0.0 && v.is_finite()) {
             return Err("a timetable's values are finite and at least 0".into());
         }
-        if !(bar >= 0.0 && bar < LIMIT as f64 && bar.fract() == 0.0) {
-            return Err(format!("a timetable's bar {bar} is a whole number of µs from 0 to 2^53"));
+        if offsets.first().map(|o| o.0) != Some(lo) {
+            return Err("a timetable's first offset starts at its range's start".into());
         }
-        let (lo, hi) = table.date_range();
-        if lo < 0 || hi >= values.len() as i64 {
-            return Err(format!("a timetable's buckets index values {lo} to {hi}, beyond its {} values", values.len()));
+        let mut prev = f64::NEG_INFINITY;
+        for &(from, off) in &offsets {
+            if from <= prev || from >= hi || off.abs() >= 2.0 * 86_400_000_000.0 {
+                return Err(format!("a timetable's offset at {from} is out of order, past its range, or too large"));
+            }
+            prev = from;
         }
-        let last = values.get(table.last_date() as usize).copied().unwrap_or(f64::NAN);
-        Ok(Timetable { table, values: values.into(), bar, last })
+        let mut end = 0.0;
+        for &(a, b, idx) in &parts {
+            if a < end || b <= a || b > WEEK_US || idx == 0 || idx >= values.len() {
+                return Err(format!("a timetable's part [{a}, {b}) of window {idx} is out of order, outside the \
+                                    week, or names no window"));
+            }
+            end = b;
+        }
+        Ok(Timetable { values: values.into(), bar, lo, hi, offsets: offsets.into(), parts: parts.into() })
     }
 
-    /// The value at `t`: the bucket holding it (the cursor moves forward only; `None` until the first lookup).
+    /// The value at `t`.
     #[inline]
-    pub(crate) fn value(&self, cursor: &mut Option<Cursor>, t: f64) -> f64 {
-        let c = cursor.get_or_insert_with(|| self.table.locate(t));
-        if !self.table.seek(c, t) {
-            *cursor = None; // past the end: the next lookup starts afresh
-            return self.last;
+    pub(crate) fn value(&self, t: f64) -> f64 {
+        let j = self.offsets.partition_point(|o| o.0 <= t).saturating_sub(1);
+        let off = self.offsets.get(j).map_or(0.0, |o| o.1);
+        let r = ((t + off) + EPOCH_WEEKDAY_US) % WEEK_US;
+        let w = if r < 0.0 { r + WEEK_US } else { r };
+        let k = self.parts.partition_point(|p| p.0 <= w);
+        match k.checked_sub(1).and_then(|k| self.parts.get(k)) {
+            Some(&(_, b, idx)) if w < b => self.values.get(idx).copied().unwrap_or(f64::NAN),
+            _ => self.values.first().copied().unwrap_or(f64::NAN),
         }
-        self.values.get(self.table.at(c).date as usize).copied().unwrap_or(self.last)
+    }
+}
+
+#[cfg(test)]
+mod timetable_tests {
+    use super::Timetable;
+
+    const DAY: f64 = 86_400_000_000.0;
+
+    fn table(offsets: Vec<(f64, f64)>, parts: Vec<(f64, f64, usize)>) -> Result<Timetable, String> {
+        Timetable::new(0.0, 1e15, 0.0, vec![0.01, 0.5, 0.7], offsets, parts)
+    }
+
+    #[test]
+    fn a_timetable_reads_local_time_of_week() {
+        // UTC-5 until 1e12, UTC-4 after; window 1 Mondays 09:30-10:00 local, window 2 Sunday 23:00 to Monday 01:00
+        let tt = table(vec![(0.0, -5.0 * 3.6e9), (1e12, -4.0 * 3.6e9)],
+                       vec![(0.0, 3.6e9, 2), (9.5 * 3.6e9, 10.0 * 3.6e9, 1), (6.0 * DAY + 23.0 * 3.6e9, 7.0 * DAY, 2)])
+            .unwrap();
+        // 1970-01-05 (a Monday) 14:30 UTC is 09:30 local; 1970-01-05 05:30 UTC is 00:30 local (window 2)
+        assert_eq!(tt.value(4.0 * DAY + 14.5 * 3.6e9), 0.5);
+        assert_eq!(tt.value(4.0 * DAY + 15.0 * 3.6e9), 0.01);
+        assert_eq!(tt.value(4.0 * DAY + 5.5 * 3.6e9), 0.7);
+        assert_eq!(tt.value(4.0 * DAY + 4.5 * 3.6e9), 0.7); // Sunday 23:30 local
+        assert_eq!(tt.value(-1.0), 0.01);                    // before the epoch: Wednesday 19:00 local, no window
+    }
+
+    #[test]
+    fn a_timetable_checks_its_lines() {
+        let ok = vec![(0.0, 0.0)];
+        assert!(table(ok.clone(), vec![(0.0, 10.0, 1)]).is_ok());
+        assert!(table(vec![(1.0, 0.0)], vec![]).is_err());                       // the first offset at lo
+        assert!(table(vec![(0.0, 0.0), (0.0, 1.0)], vec![]).is_err());           // offsets in order
+        assert!(table(vec![(0.0, 2.0 * DAY)], vec![]).is_err());                 // under two days
+        assert!(table(ok.clone(), vec![(5.0, 10.0, 1), (9.0, 20.0, 2)]).is_err()); // parts overlap
+        assert!(table(ok.clone(), vec![(0.0, 10.0, 3)]).is_err());               // no window 3
+        assert!(table(ok.clone(), vec![(0.0, 10.0, 0)]).is_err());               // 0 is the default
+        assert!(table(ok, vec![(0.0, 8.0 * DAY, 1)]).is_err());                  // inside the week
+        assert!(Timetable::new(0.0, 1e15, 0.0, vec![0.01, -1.0], vec![(0.0, 0.0)], vec![]).is_err());
+        assert!(Timetable::header("0 0 0 2 1 0".split_whitespace()).is_err());   // an empty range
+        assert!(Timetable::header("0 10 0 2 1 99999".split_whitespace()).is_err()); // too many parts
     }
 }
