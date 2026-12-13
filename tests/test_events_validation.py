@@ -226,6 +226,67 @@ class ResEvents(unittest.TestCase):
         self.assertTrue(pd.isna(a["visible_on"].iloc[-1]))                   # the last close: after the last row
 
 
+class Midnights(unittest.TestCase):
+    """LUC-134 (the owner's decision): a `known_at` whose times are all at midnight is refused, unless the
+    declaration says they really are midnights, `real_midnights=True`."""
+
+    def setUp(self):
+        self.bars = pd.DataFrame({"x": np.zeros(72)},
+                                 index=pd.date_range("2024-01-01", periods=72, freq="1h", tz="UTC", name="t"))
+        self.ev = pd.DataFrame({"known_at": pd.to_datetime(["2024-01-02", "2024-01-03"]), "a": [1.0, 2.0]})
+
+    def sig(self, **kw):
+        @signal
+        def s(t: Time, x: Ratio, ev: Events(a=Ratio, bar="1h", **kw)) -> Ratio:
+            return ev.a
+        return s
+
+    def test_refused_with_a_message_naming_both_ways_out(self):
+        with self.assertRaises(ValueError) as cm:
+            self.sig().backtest(self.bars, ev=self.ev)
+        msg = str(cm.exception)
+        self.assertIn("`known_at` of `ev`: every one of its 2 times is at midnight", msg)
+        self.assertIn('`Events(..., dates="end", tz="America/New_York")`', msg)
+        self.assertIn("`Events(..., real_midnights=True)`", msg)
+        with self.assertRaises(ValueError):                                 # warmup validates the same way
+            self.sig().live().warmup(self.bars.iloc[:5], ev=self.ev)
+        aware = self.ev.assign(known_at=self.ev["known_at"].dt.tz_localize("America/New_York"))
+        with self.assertRaisesRegex(ValueError, "at midnight"):             # local midnights, any zone
+            self.sig().backtest(self.bars, ev=aware)
+
+    def test_real_midnights_keeps_the_old_behaviour_without_a_warning(self):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            got = self.sig(real_midnights=True).backtest(self.bars, ev=self.ev)
+        self.assertEqual([c for c in caught if "W0918" in str(c.message)], [])
+        want = self.sig().backtest(self.bars, ev=self.ev.assign(known_at=self.ev["known_at"] + pd.Timedelta(1, "us")))
+        self.assertEqual(int(got.notna().sum()), 72 - 23)                    # visible on the 23:00 bar of Jan 1
+        self.assertTrue(np.array_equal(got.to_numpy()[:23], want.to_numpy()[:23], equal_nan=True))
+
+    def test_what_is_not_refused(self):
+        s = self.sig()
+        one = self.ev.iloc[:1]                                              # one midnight is as likely a real time
+        self.assertEqual(int(s.backtest(self.bars, ev=one).notna().sum()), 72 - 23)
+        mixed = pd.DataFrame({"known_at": pd.to_datetime(["2024-01-02 00:00", "2024-01-03 08:00"]), "a": [1.0, 2.0]})
+        s.backtest(self.bars, ev=mixed)
+        dates = self.sig(dates="end", tz="UTC")                             # dates declared: read as the day's end
+        self.assertEqual(int(dates.backtest(self.bars, ev=self.ev).notna().sum()), 72 - 47)
+        live = s.live()                                                     # an event log is never refused
+        live.warmup(self.bars.iloc[:30], ev=self.ev.iloc[:1].assign(known_at=self.ev["known_at"].iloc[:1]))
+        live.event("ev", known_at=pd.Timestamp("2024-01-03", tz="UTC"), a=2.0)
+        for t in self.bars.index[30:50]:
+            live.update(t=t, x=0.0)
+        self.assertEqual(len(live.event_log["ev"]), 2)
+        s.backtest(live.log, ev=live.event_log["ev"])
+
+    def test_the_declaration_is_checked(self):
+        from weir import WeirError
+        for bad in ({"real_midnights": "yes"}, {"real_midnights": True, "dates": "end", "tz": "UTC"}):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(WeirError, "W0222"):
+                    self.sig(**bad)
+
+
 class FundingFromEvents(unittest.TestCase):
     """0023 §9 phase 4: the financing input of 0022, charged from `new_sum`."""
 

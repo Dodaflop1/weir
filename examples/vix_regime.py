@@ -29,7 +29,8 @@ news the index's next session continues. So the leaks have something to find:
 - **dates left as pandas midnights**: 00:00 on D is before D's close, so day
   D's value shows on day D's row, as with the 16:00 stamp (on a half day,
   which closes at 13:00, the 16:00 stamp happens to be late enough, and the
-  midnight isn't). Weir flags the midnights (W0918);
+  midnight isn't). Weir refuses a column of midnights unless you declare
+  `real_midnights=True`, which the example does only to measure the leak;
 - **close-to-close returns with `signal.shift(1)`**, the usual pandas
   backtest: day D's VIX decides the return from D's 16:00 close to D+1's, so
   it trades at a close 15 minutes before the number existed;
@@ -55,14 +56,13 @@ index or an ETF (`date,open,high,low,close`). The real path uses
 import argparse
 import os
 import sys
-import warnings
 
 import numpy as np
 import pandas as pd
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 
-from weir import (Calendar, Costs, Events, Orders, Price, Time, WeirWarning, lag, percent_of_equity,  # noqa: E402
+from weir import (Calendar, Costs, Events, Orders, Price, Time, lag, percent_of_equity,  # noqa: E402
                   strategy, where)
 from weir.calendars import restamp_daily  # noqa: E402
 
@@ -173,29 +173,25 @@ def main(argv=None) -> dict:
         "midnight": pd.DataFrame({"known_at": local, "vix": vix["vix"].to_numpy()}),
     }
     by_dates, by_time = make(calendar, dates="end", tz=NY), make(calendar)
-    out, notes = {}, {}
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        res = {"dates": by_dates.backtest(sessions, vol=tables["dates"])}
-        for key in ("16:15", "16:00"):
-            res[key] = by_time.backtest(sessions, vol=tables[key])
-        n_before = len(caught)
-        try:
-            res["midnight"] = by_time.backtest(sessions, vol=tables["midnight"])
-        except ValueError as e:                              # if midnights are ever refused, say so
-            notes["midnight"] = str(e).split(":")[0]
-        w0918 = [str(c.message) for c in caught[n_before:]
-                 if issubclass(c.category, WeirWarning) and "W0918" in str(c.message)]
+    forced = make(calendar, real_midnights=True)            # the opt-out, to measure what midnights would leak
+    out = {}
+    res = {"dates": by_dates.backtest(sessions, vol=tables["dates"])}
+    for key in ("16:15", "16:00"):
+        res[key] = by_time.backtest(sessions, vol=tables[key])
+    try:
+        by_time.backtest(sessions, vol=tables["midnight"])
+        refused = None
+    except ValueError as e:                                  # dates left as midnights are refused (LUC-134)
+        refused = str(e)
+    res["midnight"] = forced.backtest(sessions, vol=tables["midnight"])
     names = {"dates": 'Weir, dates="end", tz="America/New_York"', "16:15": "Weir, stamped 16:15 New York",
-             "16:00": "Weir, stamped 16:00 (a wrong stamp)", "midnight": "Weir, dates as pandas midnights",
+             "16:00": "Weir, stamped 16:00 (a wrong stamp)",
+             "midnight": "Weir, midnights forced (real_midnights=True)",
              "shift": "pandas, close to close with signal.shift(1)",
              "same_day": "pandas, the same day's VIX from its open"}
     print(f"{label}: {len(sessions):,} sessions, {len(vix):,} closes")
     print(f"  {'join':44s} {'Sharpe (95% CI)':>24s} {'return':>8s}")
     for key in ("dates", "16:15", "16:00", "midnight"):
-        if key in notes:
-            print(f"  {names[key]:44s} refused: {notes[key]}")
-            continue
         s = res[key].stats(periods=252, freq="B")
         out[key] = s
         print(f"  {names[key]:44s} {s['sharpe']:+6.2f} ({s['sharpe_lo']:+.2f} to {s['sharpe_hi']:+.2f}) "
@@ -206,8 +202,8 @@ def main(argv=None) -> dict:
               f"{s['return_pct']:+7.0f}%")
     same = res["dates"].bars.equals(res["16:15"].bars)
     print(f"  dates=\"end\" and 16:15 stamps give the same bars: {same}")
-    if w0918:
-        print(f"  dates as pandas midnights: {w0918[0].split(':')[0]}, {w0918[0].split(': ', 2)[2][:70]}...")
+    if refused:
+        print(f"  dates left as pandas midnights are refused: {refused.split(': ', 1)[1][:76]}...")
 
     ev = res["dates"].events["vol"]
     ev = ev.assign(day=pd.to_datetime(vix["date"]).to_numpy()[ev["row"].to_numpy()])

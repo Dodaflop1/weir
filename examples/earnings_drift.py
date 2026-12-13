@@ -26,8 +26,8 @@ Two naive joins, built in pandas as people build them:
 
 The script also builds Weir's join in pandas with the same rule (each report
 on the first row whose 16:00 close is at or after its time) and checks that it
-is the same column, bit for bit, and shows Weir's W0918 warning on the
-midnight table.
+is the same column, bit for bit, and shows Weir refusing the table when its
+dates are left as pandas midnights.
 
 The market is synthetic (weekdays, no holidays), so the calendar is a plain
 `Calendar` with New York's regular hours; real NYSE data would use
@@ -47,7 +47,7 @@ import pandas as pd
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 
-from weir import (Bool, Calendar, Events, Orders, Price, Ratio, Time, WeirWarning, bars_since, percent_of_equity,  # noqa: E402
+from weir import (Bool, Calendar, Events, Orders, Price, Ratio, Time, bars_since, percent_of_equity,  # noqa: E402
                   signal, strategy, where)
 
 N, SESSIONS_N, HOLD, SEED = 100, 2520, 40, 3
@@ -185,12 +185,12 @@ def main() -> dict:
         print(f"  a report {what} ({e['known']:%a %Y-%m-%d %H:%M}) is visible on the {e['on']:%a %Y-%m-%d} row "
               f"and fills at the next session's open")
 
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
+    try:
         surprise.backtest(bars, eps=table.assign(known_at=pd.to_datetime(reports["date"])))
-    w = [str(c.message) for c in caught if issubclass(c.category, WeirWarning) and "W0918" in str(c.message)]
-    print(f"  the same table with its dates as pandas midnights: {w[0].split(':')[0] if w else 'no warning'}"
-          f" ({w[0].split(': ', 1)[1][:60] if w else ''}...)")
+        refused = "not refused"
+    except ValueError as e:
+        refused = "refused (" + str(e).split(": ", 1)[1][:60] + "...)"
+    print(f"  the same table with its dates as pandas midnights: {refused}")
     return out
 
 

@@ -69,13 +69,17 @@ class Events:
       (W0223). Values from a restated table are ``Restated`` (W0220).
     * ``dates``, ``tz``: ``dates="end", tz="America/New_York"`` reads a
       ``known_at`` of dates as the end of that local day.
+    * ``real_midnights``: ``True`` says a ``known_at`` whose times are all at
+      midnight holds real times, published at midnight. Without it such a
+      column is refused: it is usually dates read as 00:00 (LUC-134).
     * ``t``: the name of the signal's ``Time`` input, when it has several."""
 
     _is_event_decl = True
 
     def __init__(self, *, bar=None, calendar=None, delay="0s", scope="instrument", period=False, revision=False,
-                 vintage=None, dates=None, tz=None, t=None, **fields):
+                 vintage=None, dates=None, tz=None, t=None, real_midnights=False, **fields):
         self.bar, self.calendar, self.delay, self.scope = bar, calendar, delay, scope
+        self.real_midnights = real_midnights
         self.period, self.revision, self.vintage, self.dates, self.tz, self.t = (period, revision, vintage, dates,
                                                                                  tz, t)
         self.fields = fields
@@ -89,10 +93,11 @@ class EventDecl:
     """A validated declaration, as the IR and the engine read it."""
 
     __slots__ = ("name", "fields", "bar", "table", "calendar", "delay", "scope", "period", "revision", "vintage",
-                 "dates", "tz", "t_input", "loc")
+                 "dates", "tz", "t_input", "loc", "real_midnights")
 
     def __init__(self, name, fields, bar, table, calendar, delay, scope, period, revision, vintage, dates, tz,
-                 t_input, loc):
+                 t_input, loc, real_midnights=False):
+        self.real_midnights = real_midnights
         self.name, self.fields, self.bar, self.table, self.calendar = name, fields, bar, table, calendar
         self.delay, self.scope, self.period, self.revision, self.vintage = delay, scope, period, revision, vintage
         self.dates, self.tz, self.t_input, self.loc = dates, tz, t_input, loc
@@ -219,6 +224,15 @@ def resolve(name: str, decl: Events, inputs: list, loc) -> EventDecl | None:
                f"`tz=` of `{name}`: {check_timezone(decl.tz)}", loc, "tz=",
                ['the end of a day depends on where: e.g. `tz="America/New_York"`'])
             ok = False
+    if not isinstance(decl.real_midnights, bool):
+        _w("W0222", f"`real_midnights=` of `{name}` must be True or False, found {decl.real_midnights!r}", loc,
+           "real_midnights=", ["`real_midnights=True` says times all at midnight really were published then"])
+        ok = False
+    elif decl.real_midnights and decl.dates is not None:
+        _w("W0222", f"`{name}` declares both `dates=\"end\"` and `real_midnights=True`", loc, "real_midnights=",
+           ["`dates=\"end\"` reads midnights as dates (the end of that day); `real_midnights=True` reads them as "
+            "times: choose one"])
+        ok = False
     times = [(i, n) for i, (n, ty) in enumerate(inputs) if ty is not None and ty.is_time]
     t_input = None
     if decl.t is not None:
@@ -243,7 +257,7 @@ def resolve(name: str, decl: Events, inputs: list, loc) -> EventDecl | None:
     if not ok:
         return None
     return EventDecl(name, tuple(fields), bar, table, decl.calendar, delay, decl.scope, bool(decl.period),
-                     bool(decl.revision), decl.vintage, decl.dates, decl.tz, t_input, loc)
+                     bool(decl.revision), decl.vintage, decl.dates, decl.tz, t_input, loc, decl.real_midnights)
 
 
 def _zero(d) -> bool:
@@ -572,7 +586,7 @@ def _dates_end(values, tz, name) -> np.ndarray:
 
 def _known_at(cols, index, decl, name, log=False):
     """``known_at`` as µs. An event log's (``log``) are times already resolved: ``dates=`` isn't applied again and
-    midnights don't warn."""
+    midnights aren't refused."""
     from . import frames
     from .clock import to_us
     if "known_at" in cols:
@@ -598,11 +612,13 @@ def _known_at(cols, index, decl, name, log=False):
                 import pandas as pd
                 s = pd.Series(raw).reset_index(drop=True)
                 local = s.dt.tz_localize(None).to_numpy().astype("datetime64[us]").astype(np.int64).astype(float)
-            if np.all(np.fmod(local, 86_400_000_000.0) == 0.0):
-                _warn(f"W0918: `known_at` of `{name}`: every one of its {len(us)} times is at midnight, which "
-                      "usually means dates read as 00:00: a report after the close would be visible all day before "
-                      "it came out. If they are dates, declare `dates=\"end\", tz=...`; if they really are times "
-                      "at midnight, ignore this")
+            if np.all(np.fmod(local, 86_400_000_000.0) == 0.0) and not decl.real_midnights:
+                raise ValueError(
+                    f"`known_at` of `{name}`: every one of its {len(us)} times is at midnight, which usually means "
+                    "dates read as 00:00, and a report published after that day's close would be visible all day "
+                    "before it came out (design 0023, D2). If they are dates, declare what a date means: "
+                    f"`Events(..., dates=\"end\", tz=\"America/New_York\")`. If they really were published at "
+                    "midnight, say so: `Events(..., real_midnights=True)`")
         return us
     return to_us(frames.as_float64(raw, "known_at") if arr.dtype.kind in "biuf" else raw, f"known_at` of `{name}")
 

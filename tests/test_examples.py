@@ -210,7 +210,7 @@ class Examples(unittest.TestCase):
         self.assertIn("equals the pandas join on each row's 16:00 close, bit for bit: True", res.stdout)
         self.assertRegex(res.stdout, r"after the close \((\w{3}) [\d-]+ 16:05\) is visible on the \w{3} [\d-]+ row")
         self.assertRegex(res.stdout, r"before the open \(\w{3} ([\d-]+) 08:00\) is visible on the \w{3} \1 row")
-        self.assertIn("pandas midnights: W0918", res.stdout)
+        self.assertIn("the same table with its dates as pandas midnights: refused (every one of its", res.stdout)
 
     def test_vix_regime(self):
         res = run([os.path.join(EXAMPLES, "vix_regime.py")], self.tmp)
@@ -220,6 +220,9 @@ class Examples(unittest.TestCase):
         self.assertEqual(right, sr["Weir, stamped 16:15 New York"])
         self.assertIn('dates="end" and 16:15 stamps give the same bars: True', res.stdout)
         self.assertGreater(sr["Weir, stamped 16:00 (a wrong stamp)"], right + 0.2, res.stdout)
+        self.assertEqual(sr["Weir, midnights forced (real_midnights=True)"], sr["Weir, stamped 16:00 (a wrong stamp)"])
+        self.assertIn("dates left as pandas midnights are refused: every one of its 2520 times is at midnight",
+                      res.stdout)
         self.assertGreater(sr["pandas, the same day's VIX from its open"], 3.0, res.stdout)
         self.assertGreater(sr["pandas, close to close with signal.shift(1)"], right + 0.2, res.stdout)
         self.assertIn("the VIX of Wed 2015-01-14 is visible on the Thu 2015-01-15 row (it ends 16:00); a trade on it "
