@@ -23,7 +23,12 @@ Python engine, on design 0023's event input.
   panels and for a strategy; snapshots taken with actions pending restore and
   continue bit for bit.
 - `weir.actions`: `events`, W0911, `unadjust` against the bull-flag study's
-  `Splits.factor`, `from_factor`, `session_dates`.
+  `Splits.factor`, `from_factor`.
+- The review's fixes: W0217 for a position held across a split or roll and
+  W0218 for a dividend that can't be applied (backtest == live), a dividend's
+  share basis on a split's row, actions effective before the data and announced
+  later absorbed, event-form tables validated (with W0911) as live pushes are,
+  equal dividends on one date both paid, and `unadjust`'s dividend round trips.
 - Planted bugs, each caught.
 """
 
@@ -193,29 +198,31 @@ def run(sig, df, acts, engine=None) -> np.ndarray:
 
 # --- the oracle: §4.2's factors from the table, with no engine code -----------------------------------------------
 def oracle(t, acts) -> tuple:
-    """``(Q, R, D)`` on every row of one lane (row starts ``t``): an action is due on the first row with ``t >=
-    effective`` and ``t >= known_at`` (visible from the row's start: the `actions` input's `bar` is 0); due on the
-    first row, it is absorbed; on a later row q and roll multiply in and the cash adds, folded in order of
-    ``effective``, then ``known_at``, then the table's order."""
+    """``(Q, R, D, S)`` on every row of one lane (row starts ``t``): an action is due on the first row with ``t >=
+    effective`` and ``t >= known_at`` (visible from the row's start: the `actions` input's `bar` is 0); effective at
+    or before the first row's start, it is absorbed, whenever it is due; otherwise q and roll multiply in, the cash
+    adds and the row's step S multiplies by q / roll, folded in order of ``effective``, then ``known_at``, then the
+    table's order."""
     tb = table(acts)
     eff = np.asarray(tb["effective"], dtype=np.float64)
     known = np.asarray(tb["known_at"], dtype=np.float64)
     due = np.searchsorted(t, np.maximum(eff, known), side="left")
     order = sorted(range(len(tb)), key=lambda i: (due[i], eff[i], known[i], i))
-    Q, R, Dc = np.ones(len(t)), np.ones(len(t)), np.zeros(len(t))
+    Q, R, Dc, S = np.ones(len(t)), np.ones(len(t)), np.zeros(len(t)), np.ones(len(t))
     q = r = 1.0
     j = 0
     for row in range(len(t)):
-        d = 0.0
+        d, s = 0.0, 1.0
         while j < len(order) and due[order[j]] <= row:
             i = order[j]
-            if row > 0:
+            if eff[i] > t[0]:
                 q *= float(tb["split"].iloc[i])
                 d += float(tb["cash"].iloc[i])
                 r *= float(tb["roll"].iloc[i])
+                s = s * float(tb["split"].iloc[i]) / float(tb["roll"].iloc[i])
             j += 1
-        Q[row], R[row], Dc[row] = q, r, d
-    return Q, R, Dc
+        Q[row], R[row], Dc[row], S[row] = q, r, d, s
+    return Q, R, Dc, S
 
 
 def kernel_mismatches(n) -> list:
@@ -252,10 +259,13 @@ def lowering_mismatches(n) -> list:
         df = bars(t, rng)
         acts = random_actions(t, rng, n=int(rng.integers(2, 9)))
         out = run(f, df, acts)
-        Q, R, Dc = oracle(t, acts)
+        Q, R, Dc, S = oracle(t, acts)
         c, v = df["close"].to_numpy(), df["volume"].to_numpy()
         a = c * Q / R
-        mc = np.cumprod(np.where(Dc == 0.0, 1.0, 1.0 - Dc / lag_(c, 1)))
+        with np.errstate(all="ignore"):
+            fd = 1.0 - Dc / (lag_(c, 1) / S)  # D per share trading on the row: the previous close in its shares
+        fd = np.where(np.isnan(fd), 1.0, fd)
+        mc = np.cumprod(np.where((fd > 0.0) & (fd < np.inf), fd, 1.0))
         dv = c * Q / R / mc
         av = v / Q
         want = np.column_stack([a / lag_(a, 1), av / lag_(av, 1), dv / lag_(dv, 1), lag_(a, 2) / Q * R])
@@ -281,7 +291,8 @@ class Compatibility(unittest.TestCase):
                    for k, d in now.items()}
         # the new codes' explanations are the only new entries
         self.assertEqual(sorted(set(now) - set(before)),
-                         ["explain_W0214", "explain_W0215", "explain_W0216", "explain_W0911"])
+                         ["explain_W0214", "explain_W0215", "explain_W0216", "explain_W0217", "explain_W0218",
+                          "explain_W0911"])
         self.assertEqual(sorted(set(before) - set(now)), [])
         changed = [k for k in before if now[k] != before[k]]
         self.assertEqual(changed, [])
@@ -511,7 +522,7 @@ class W0215(unittest.TestCase):
                     kw = {"bar": "1D"}
                 d = compile_error(self, lambda: self.strat(orders, **kw), "W0215",
                                   message=f"{what} is an `adjusted", help="as_traded(x)")
-                self.assertIn("price that traded", d.message)
+                self.assertIn("that traded", d.message)
 
     def test_risk_sizing_needs_a_traded_stop(self):
         def build():
@@ -565,14 +576,14 @@ class W0215(unittest.TestCase):
             @signal
             def f(t: Time, close: Price) -> Price:
                 return ema(adjusted(close), 20)
-        compile_error(self, single, "W0215", message="a signal can't return an `adjusted price`",
+        compile_error(self, single, "W0215", message="a signal's output is an `adjusted price`",
                       help="as_traded(x)")
 
         def declared():
             @signal
             def f(close: AdjustedPrice) -> AdjustedPrice:
                 return close
-        compile_error(self, declared, "W0215", message="a signal can't return an `adjusted price (as supplied)`")
+        compile_error(self, declared, "W0215", message="a signal's output is an `adjusted price (as supplied)`")
 
         def mismatched():  # W0215 comes before W0403
             @signal
@@ -1099,10 +1110,11 @@ class Live(unittest.TestCase):
         """Planted bug: the adjust kernel's pending actions not saved."""
         def save(self, w):
             w.u8(engine_py.TAG_ADJUST)
-            w.bool(self.started)
+            w.f64(self.first)
             w.f64(self.q)
             w.f64(self.r)
             w.f64(self.d)
+            w.f64(self.s)
             w.u64(0)
         caught = 0
         for seed in range(N_RANDOM):
@@ -1233,10 +1245,10 @@ class PlantedBugs(unittest.TestCase):
             self.assertNotEqual(kernel_mismatches(N_RANDOM), [])
 
     def test_the_anchor_dropped(self):
-        """Actions due on the first row applied instead of absorbed: the oracle."""
+        """Actions effective before the first row applied instead of absorbed: the oracle."""
         def init(self, real=engine_py.AdjustState.__init__):
             real(self)
-            self.started = True
+            self.first = -math.inf
         with mock.patch.object(engine_py.AdjustState, "__init__", init):
             self.assertNotEqual(kernel_mismatches(N_RANDOM), [])
 
@@ -1244,16 +1256,18 @@ class PlantedBugs(unittest.TestCase):
         """Due actions folded in the order taken instead of by effective time: the oracle, on rows where two
         actions with different effective times fall due together."""
         def settle(self, t):
+            if self.first != self.first:
+                self.first = t
             due = [a for a in self.pending if a[0] <= t]
             self.pending = [a for a in self.pending if not a[0] <= t]
-            self.d = 0.0
-            if not self.started:
-                self.started = True
-                return
+            self.d, self.s = 0.0, 1.0
             for a in due:
+                if a[0] <= self.first:
+                    continue
                 self.q *= a[1]
                 self.d += a[2]
                 self.r *= a[3]
+                self.s = self.s * a[1] / a[3]
         decl = Routing.sig().event_inputs[0][1]
         t = T0 + np.array([0, 1, 2, 5, 6]) * D
 
@@ -1275,7 +1289,7 @@ class PlantedBugs(unittest.TestCase):
         def m_cash(ctx, loc):
             if "m_cash" not in ctx["cache"]:
                 close = ctx["close"]
-                d = wexpr._adjust_read(ctx, wexpr.CASH, Price, loc)
+                d = wexpr._adjust_read(ctx, wev.CASH, Price, loc)
                 one = wexpr.Expr("const", (), (1.0,), Ratio, loc)
                 none = wexpr.Expr("eq", (d, wexpr.Expr("const", (), (0.0,), Price, loc)), (), Bool, loc)
                 step = wexpr.Expr("sub", (one, wexpr.Expr("div", (d, close), (), Ratio, loc)), (), Ratio, loc)
@@ -1302,6 +1316,16 @@ class PlantedBugs(unittest.TestCase):
 
 
 # =====================================================================================================================
+def session_dates(stamps, tz="America/New_York", cutoff="16:00"):
+    """The local date a vendor's split stamp takes effect on: its date in ``tz``, or the next day for a stamp at or
+    after ``cutoff`` (Yahoo stamps a split at the open, 13:30 or 14:30 UTC; a stamp at midnight UTC is 19:00 or
+    20:00 in New York the evening before, and means the next day), as ``datetime.date`` objects for
+    ``events(..., tz=tz)``."""
+    h, m = (int(x) for x in cutoff.split(":"))
+    shift = pd.Timedelta(hours=24 - h, minutes=-m)
+    return list((pd.to_datetime(pd.Series(list(stamps)), utc=True).dt.tz_convert(tz) + shift).dt.date)
+
+
 class Actions(unittest.TestCase):
     def test_events(self):
         acts = pd.DataFrame({"instrument": ["SXTC", "SOS", "SOS", "AAPL", "SOS"],
@@ -1310,14 +1334,14 @@ class Actions(unittest.TestCase):
                              "value": [0.01, 0.05, 0.05, 0.26, 0.05],
                              "announced": [None, None, None, "2026-10-30", None]})
         ev = wa.events(acts, tz="America/New_York")
-        self.assertEqual(len(ev), 4)  # the exact duplicate is dropped; SOS's two splits on consecutive days stay
+        self.assertEqual(len(ev), 5)  # each row is one action, a repeated one too
         ny_midnight = pd.Timestamp("2026-10-26", tz="America/New_York").value / 1000
         self.assertEqual(ev["effective"].iloc[0], ny_midnight)
         self.assertEqual(ev["known_at"].iloc[0], ny_midnight)
         end_of_day = pd.Timestamp("2026-10-31", tz="America/New_York").value / 1000
         self.assertEqual(ev["known_at"].iloc[3], end_of_day)
-        self.assertEqual(list(ev["split"]), [0.01, 0.05, 0.05, 1.0])
-        self.assertEqual(list(ev["cash"]), [0.0, 0.0, 0.0, 0.26])
+        self.assertEqual(list(ev["split"]), [0.01, 0.05, 0.05, 1.0, 0.05])
+        self.assertEqual(list(ev["cash"]), [0.0, 0.0, 0.0, 0.26, 0.0])
         with self.assertRaises(ValueError):  # dates need a time zone
             wa.events(acts)
         with self.assertRaises(ValueError):
@@ -1367,7 +1391,7 @@ class Actions(unittest.TestCase):
                                         "2026-11-20 14:30:00+00:00", "2026-11-03 21:00:00+00:00"],
                                "ratio": ["1:100", "1:20", "1:20", "3:1"]})
         sp = study.Splits(splits)
-        days = wa.session_dates(splits["date"])
+        days = session_dates(splits["date"])
         acts = pd.DataFrame({"instrument": splits["symbol"], "effective": days, "kind": "split",
                              "value": [n / d for n, d in (r.split(":") for r in splits["ratio"]) for n, d in
                                        [(float(n), float(d))]]})
@@ -1394,6 +1418,322 @@ class Actions(unittest.TestCase):
         self.assertAlmostEqual(float(div["value"].iloc[0]), 1.0)  # D = 10 x (1 - 0.9 / 1.0)
         with self.assertRaises(ValueError):
             wa.from_factor(f, kind="dividend")
+
+
+# =====================================================================================================================
+def caught(code, fn):
+    """``(fn()'s result, the messages of the warnings with ``code`` it gave)``."""
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always", WeirWarning)
+        warnings.filterwarnings("ignore", category=RuntimeWarning)
+        out = fn()
+    return out, [str(x.message) for x in w if str(x.message).startswith(code)]
+
+
+def flat_bars(t, px) -> pd.DataFrame:
+    px = np.asarray(px, dtype=np.float64)
+    return pd.DataFrame({"open": px, "high": px, "low": px, "close": px}, index=pd.DatetimeIndex([ts(u) for u in t]))
+
+
+def feed_live(live, df, ev):
+    """Push each action of the event table ``ev`` before the first row that sees it, then feed ``df``'s rows."""
+    t = us_of(df.index)
+    known = np.asarray(ev["known_at"], dtype=np.float64)
+    slot = np.searchsorted(t, known, side="left")
+    order = np.argsort(known, kind="stable")  # pushed in order of `known_at`
+    for r in range(len(t)):
+        for j in order[slot[order] == r]:
+            live.event("actions", known_at=int(known[j]), effective=ts(ev["effective"].iloc[j]),
+                       split=float(ev["split"].iloc[j]), cash=float(ev["cash"].iloc[j]),
+                       roll=float(ev["roll"].iloc[j]))
+        live.update(t=df.index[r], **{c: float(df[c].iloc[r]) for c in df.columns})
+
+
+class HeldAcrossASplit(unittest.TestCase):
+    """W0217: until the broker handles splits (design 0020, phase 3), a split or roll taking effect on an open
+    position warns, the same in a backtest and live."""
+
+    @staticmethod
+    def strat():
+        @strategy(size=units(100), capital=10_000.0)
+        def s(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
+            return Orders(entry=1.0, stop=as_traded(lag(adjusted(close), 1)) * 0.9)
+        return s
+
+    def case(self, kind="split", value=2.0, px=(10, 10, 10, 10, 5, 5, 5, 5)):
+        t = T0 + np.arange(len(px)) * D + 14.5 * H
+        acts = pd.DataFrame({"effective": [ts(t[4])], "kind": [kind], "value": [value]})
+        return flat_bars(t, px), table(acts)
+
+    def test_the_repro_warns_in_a_backtest_and_live(self):
+        """The stop computed in the old shares fills at the new price (P&L -500): the backtest warns once, live
+        warns on the split's row."""
+        s = self.strat()
+        df, ev = self.case()
+        res, got = caught("W0217", lambda: s.backtest(df, actions=ev))
+        self.assertEqual(len(got), 1, got)
+        self.assertIn("row 4", got[0])
+        self.assertIn("phase 3", got[0])
+        self.assertEqual(float(res.trades["pnl"].iloc[0]), -500.0)  # what the warning is about
+        _, live = caught("W0217", lambda: feed_live(s.live(clock=lambda: 1e18), df, ev))
+        self.assertEqual(len(live), 1, live)
+        self.assertIn(str(ts(us_of(df.index)[4]).date()), live[0])
+
+    def test_rolls_warn_dividends_and_flat_positions_do_not(self):
+        s = self.strat()
+        df, ev = self.case("roll", 1.1, px=(10, 10, 10, 10, 11, 11, 11, 11))
+        self.assertEqual(len(caught("W0217", lambda: s.backtest(df, actions=ev))[1]), 1)
+        df, ev = self.case("dividend", 0.5, px=(10, 10, 10, 10, 9.5, 9.5, 9.5, 9.5))
+        self.assertEqual(caught("W0217", lambda: s.backtest(df, actions=ev))[1], [])
+
+        @strategy(size=units(100), capital=10_000.0)
+        def later(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
+            a = adjusted(close)
+            return Orders(entry=where(a > lag(a, 1) * 2.0, 1.0, 0.0))  # never: flat across the split
+        df, ev = self.case()
+        self.assertEqual(caught("W0217", lambda: later.backtest(df, actions=ev))[1], [])
+        self.assertEqual(caught("W0217", lambda: feed_live(later.live(clock=lambda: 1e18), df, ev))[1], [])
+
+    def test_backtest_and_live_agree_on_random_strategies(self):
+        """The rows W0217 names live are the ones the backtest counts, on random data and actions."""
+        @strategy(size=weir.percent_of_equity(50), capital=10_000.0)
+        def s(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
+            a = adjusted(close)
+            return Orders(entry=where(a > ema(a, 3), 1.0, 0.0), exit=a < ema(a, 6))
+        seen = 0
+        for seed in range(10):
+            rng = np.random.default_rng(12_000 + seed)
+            t = rows(40, rng)
+            df = bars(t, rng)
+            df["open"] = df["close"].shift(1).fillna(df["close"])
+            ev = table(random_actions(t, rng, n=6))
+            _, back = caught("W0217", lambda: s.backtest(df, actions=ev))
+            _, live = caught("W0217", lambda: feed_live(s.live(clock=lambda: 1e18), df, ev))
+            n = int(back[0].split(" splits or rolls")[0].rsplit(" ", 1)[1]) if back and "splits or rolls" in back[0] \
+                else len(back)
+            self.assertEqual(n, len(live), seed)
+            seen += n
+        self.assertGreater(seen, 0)
+
+    def test_a_panel_strategy(self):
+        s = self.strat()
+        df, ev = self.case()
+        long = pd.concat([df.assign(instrument=n) for n in ("A", "B")]).set_index("instrument", append=True)
+        acts = pd.DataFrame({"instrument": ["B"], "effective": [ts(us_of(df.index)[4])], "kind": ["split"],
+                             "value": [2.0]})
+        sl = strategy(size=units(100), capital=10_000.0, sleeves=2)(s.fn)
+        _, got = caught("W0217", lambda: sl.backtest(long, actions=acts))
+        self.assertEqual(len(got), 1, got)
+
+
+class BadDividend(unittest.TestCase):
+    """W0218: a dividend at or above the previous close can't be applied; it is left out, warned, and damages only
+    its own row, the same in a backtest and live."""
+
+    @staticmethod
+    def sig():
+        @signal
+        def f(t: Time, close: Price) -> {"r": Ratio, "lvl": Price}:
+            a = adjusted(close, dividends=True)
+            return {"r": a / lag(a, 1), "lvl": as_traded(rolling_mean(a, 3))}
+        return f
+
+    def test_left_out_and_warned(self):
+        rng = np.random.default_rng(5)
+        t = rows(30, rng)
+        df = bars(t, rng)[["close"]]
+        c = df["close"].to_numpy()
+        good = pd.DataFrame({"effective": [ts(t[5]), ts(t[20])], "kind": "dividend", "value": [0.3, 0.2]})
+        bad = pd.concat([good, pd.DataFrame({"effective": [ts(t[12])], "kind": ["dividend"],
+                                             "value": [c[11] * 1.5]})], ignore_index=True)
+        f = self.sig()
+        want = run(f, df, good)
+        got, w = caught("W0218", lambda: f.backtest(df, actions=bad).to_numpy(dtype=np.float64))
+        self.assertEqual(len(w), 1, w)
+        self.assertIn("row 12", w[0])
+        self.assertTrue(np.isfinite(got[13:]).all())  # not poisoned
+        self.assertTrue(same(got, want))  # the dividend is left out: exactly the run without it
+        live = f.live(clock=lambda: 1e18)
+        _, lw = caught("W0218", lambda: feed_live(live, df, table(bad)))
+        self.assertEqual(len(lw), 1, lw)
+        equal = pd.DataFrame({"effective": [ts(t[12])], "kind": ["dividend"], "value": [c[11]]})  # D = close: 0
+        self.assertEqual(len(caught("W0218", lambda: f.backtest(df, actions=equal))[1]), 1)
+        self.assertEqual(caught("W0218", lambda: f.backtest(df, actions=good))[1], [])
+
+    def test_the_check_is_the_programs_factor(self):
+        """Random dividends, some too large: the rows W0218 counts are exactly those whose factor the program
+        leaves out (a run without them equals the run with them), and live names the same number."""
+        f = self.sig()
+        for seed in range(10):
+            rng = np.random.default_rng(13_000 + seed)
+            t = rows(30, rng)
+            df = bars(t, rng)[["close"]]
+            c = df["close"].to_numpy()
+            rows_ = np.sort(rng.choice(np.arange(2, 30), size=5, replace=False))
+            vals = [c[r - 1] * float(rng.choice([0.01, 1.0, 1.4])) for r in rows_]
+            acts = pd.DataFrame({"effective": [ts(t[r]) for r in rows_], "kind": "dividend", "value": vals})
+            got, w = caught("W0218", lambda: f.backtest(df, actions=acts).to_numpy(dtype=np.float64))
+            too_big = np.array([v >= c[r - 1] for r, v in zip(rows_, vals)])
+            self.assertEqual(bool(w), bool(too_big.any()), seed)
+            self.assertTrue(same(got, run(f, df, acts[~too_big])), seed)
+            _, lw = caught("W0218", lambda: feed_live(f.live(clock=lambda: 1e18), df, table(acts)))
+            self.assertEqual(len(lw), int(too_big.sum()), seed)
+
+
+class SameRowSplitAndDividend(unittest.TestCase):
+    """A dividend's cash is per share trading on its row: with a split on the same row, the factor reads the
+    previous close in the new shares, `1 - D / (previous close / q)`."""
+
+    def test_hand_case(self):
+        t = T0 + np.arange(6) * D + 14.5 * H
+        df = pd.DataFrame({"close": [10.0, 10.0, 10.0, 4.0, 4.0, 4.0]}, index=pd.DatetimeIndex([ts(u) for u in t]))
+        acts = pd.DataFrame({"effective": [ts(t[3])] * 2, "kind": ["split", "dividend"], "value": [2.0, 1.0]})
+
+        @signal
+        def f(t: Time, close: Price) -> Ratio:
+            a = adjusted(close, dividends=True)
+            return a / lag(a, 1)
+        out = run(f, df, acts)
+        # 10 in old shares is 5 in new; 1 paid, 4 left: no gain and no loss
+        self.assertAlmostEqual(out[3], 1.0, delta=1e-15)
+        old_basis = 4.0 * 2.0 / (1.0 - 1.0 / 10.0) / 10.0  # D against the old shares' close: a fake 11% loss
+        self.assertNotAlmostEqual(out[3], old_basis, delta=1e-3)
+
+
+class AbsorbedBeforeTheData(unittest.TestCase):
+    """An action effective before the data starts is absorbed even when it is announced after the first row."""
+
+    def test_the_repro(self):
+        t = T0 + np.arange(8) * D + 14.5 * H
+        df = pd.DataFrame({"close": np.full(8, 10.0)}, index=pd.DatetimeIndex([ts(u) for u in t]))
+        acts = pd.DataFrame({"effective": [ts(t[0] - 30 * D)], "kind": ["split"], "value": [2.0],
+                             "announced": [ts(t[3])]})
+
+        @signal
+        def f(t: Time, close: Price) -> Ratio:
+            a = adjusted(close)
+            return a / lag(a, 1) - 1.0
+        out = run(f, df, acts)
+        self.assertTrue(same(out, [NAN] + [0.0] * 7), out)
+        with quiet():
+            got, logs, _ = drive(f, df, table(acts), np.random.default_rng(0))
+        self.assertTrue(same(got[:, 0], out))
+        self.assertTrue(same(got[:, 0], replay(f, logs)[:]))
+
+
+class EventFormTables(unittest.TestCase):
+    """A table already in the event input's form passes the checks a live push passes, through one validator, and
+    warns W0911 for a late announcement."""
+
+    @staticmethod
+    def sig():
+        @signal
+        def f(t: Time, close: Price) -> Ratio:
+            a = adjusted(close)
+            return a / lag(a, 1)
+        return f
+
+    def test_the_same_checks_as_live(self):
+        t = T0 + np.arange(5) * D + 14.5 * H
+        df = pd.DataFrame({"close": np.full(5, 10.0)}, index=pd.DatetimeIndex([ts(u) for u in t]))
+        ev = table(pd.DataFrame({"effective": [ts(t[2])], "kind": ["split"], "value": [2.0]}))
+        f = self.sig()
+        for field, value in (("split", 0.0), ("split", NAN), ("roll", -1.0), ("cash", -0.5), ("cash", math.inf),
+                             ("effective", NAN)):
+            with self.subTest(field=field, value=value):
+                with self.assertRaises(ValueError) as cm:
+                    with quiet():
+                        f.backtest(df, actions=ev.assign(**{field: [value]}))
+                self.assertIn(f"`{field}`", str(cm.exception))
+                live = f.live(clock=lambda: 1e18)
+                fields = {"effective": ts(t[2]), "split": 2.0, "cash": 0.0, "roll": 1.0}
+                fields[field] = NAN if field == "effective" else value
+                with self.assertRaises(ValueError) as lc:
+                    with quiet():
+                        live.event("actions", known_at=int(t[2]), **fields)
+                self.assertIn(f"`{field}`", str(lc.exception))
+        # cash 0 is no dividend: accepted by both
+        run(f, df, ev.assign(cash=[0.0]))
+        f.live(clock=lambda: 1e18).event("actions", known_at=int(t[2]), effective=ts(t[2]), split=2.0, cash=0.0)
+
+    def test_w0911(self):
+        t = T0 + np.arange(5) * D + 14.5 * H
+        df = pd.DataFrame({"close": np.full(5, 10.0)}, index=pd.DatetimeIndex([ts(u) for u in t]))
+        ev = table(pd.DataFrame({"effective": [ts(t[2])], "kind": ["split"], "value": [2.0]}))
+        late = ev.assign(known_at=[int(t[3])])
+        _, w = caught("W0911", lambda: self.sig().backtest(df, actions=late))
+        self.assertEqual(len(w), 1, w)
+        self.assertEqual(caught("W0911", lambda: self.sig().backtest(df, actions=ev))[1], [])
+        self.assertIs(wa.events(ev), ev)
+
+    def test_equal_dividends_on_one_date_are_both_paid(self):
+        t = T0 + np.arange(5) * D + 14.5 * H
+        acts = pd.DataFrame({"effective": [ts(t[2])] * 2, "kind": "dividend", "value": [0.5, 0.5]})
+        self.assertEqual(list(table(acts)["cash"]), [0.5, 0.5])
+        df = pd.DataFrame({"close": [10.0, 10.0, 9.0, 9.0, 9.0]}, index=pd.DatetimeIndex([ts(u) for u in t]))
+
+        @signal
+        def f(t: Time, close: Price) -> Ratio:
+            a = adjusted(close, dividends=True)
+            return a / lag(a, 1)
+        self.assertAlmostEqual(run(f, df, acts)[2], 1.0, delta=1e-15)  # 10 - 0.5 - 0.5 = 9
+
+
+class UnadjustDividends(unittest.TestCase):
+    """`unadjust` undoes dividends exactly, alone and with a split or roll on the same date."""
+
+    @staticmethod
+    def vendor(raw, t, acts):
+        """Adjust raw closes as a vendor would, as of the end: each action multiplies the rows before it by its
+        factor, ``(roll / q) * (1 - D / (previous raw close / step))`` with step q / roll, the convention of
+        `adjusted(close, dividends=True)`."""
+        ev = table(acts)
+        k = np.ones(len(raw))
+        eff = np.asarray(ev["effective"], dtype=np.float64)
+        for e in sorted(set(eff.tolist())):
+            g = ev[eff == e]
+            q, roll, d = float(np.prod(g["split"])), float(np.prod(g["roll"])), float(np.sum(g["cash"]))
+            before = t < e
+            p = int(np.flatnonzero(before)[-1])
+            step = q / roll
+            k[before] *= (1.0 / q) * roll * (1.0 - d / (raw[p] / step))
+        return raw * k
+
+    def test_the_repro(self):
+        t = T0 + np.arange(5) * D + 14.5 * H
+        idx = pd.DatetimeIndex([ts(u) for u in t])
+        adj = np.array([100.0, 101.0, 102.0, 99.0, 98.0])
+        adj[:3] *= 1.0 - 2.0 / 102.0
+        acts = pd.DataFrame({"effective": [ts(t[3])], "kind": ["dividend"], "value": [2.0]})
+        raw = wa.unadjust(pd.DataFrame({"close": adj}, index=idx), acts, as_of=ts(t[-1]))["close"].to_numpy()
+        np.testing.assert_allclose(raw, [100.0, 101.0, 102.0, 99.0, 98.0], rtol=1e-14)
+
+    def test_round_trips(self):
+        """Random raw closes and actions (several on one date, a split with a dividend among them): vendor-adjust,
+        unadjust, and get the raw closes back; the vendor series' returns are `adjusted(close, dividends=True)`'s."""
+        @signal
+        def f(t: Time, close: Price) -> Ratio:
+            a = adjusted(close, dividends=True)
+            return a / lag(a, 1)
+        same_day = 0
+        for seed in range(30):
+            rng = np.random.default_rng(14_000 + seed)
+            t = rows(40, rng)
+            raw = 20.0 * np.exp(np.cumsum(rng.normal(0, 0.03, len(t))))
+            when = rng.choice(t[1:], size=6)
+            kinds = rng.choice(["split", "dividend", "dividend", "roll"], size=6)
+            vals = [float(rng.choice(SPLITS)) if k == "split" else float(rng.uniform(0.95, 1.05)) if k == "roll"
+                    else float(rng.uniform(0.05, 0.5)) for k in kinds]
+            acts = pd.DataFrame({"effective": [ts(u) for u in when], "kind": kinds, "value": vals})
+            same_day += any(len(set(kinds[when == u])) > 1 for u in set(when.tolist()))
+            adj = self.vendor(raw, t, acts)
+            idx = pd.DatetimeIndex([ts(u) for u in t])
+            back = wa.unadjust(pd.DataFrame({"close": adj}, index=idx), acts, as_of=ts(t[-1]))["close"].to_numpy()
+            np.testing.assert_allclose(back, raw, rtol=1e-12, err_msg=str(seed))
+            # Weir's own adjustment (each action applied on its row, all known in advance) gives the same returns
+            ours = run(f, pd.DataFrame({"close": raw}, index=idx), acts.assign(announced=ts(t[0] - D)))
+            np.testing.assert_allclose(ours[1:], adj[1:] / adj[:-1], rtol=1e-12, err_msg=str(seed))
+        self.assertGreater(same_day, 0)
 
 
 if __name__ == "__main__":

@@ -119,6 +119,7 @@ class Portfolio(Signal):
     """A compiled portfolio. ``.backtest(panel)`` returns a ``PortfolioResult``."""
 
     _decorator = "@portfolio"  # how W0220 names the opt-in
+    _HELD = "units"  # design 0020: W0217
     _fills_bars = True  # design 0028: W0930-W0933 on the open and close it fills on (and high, low if read)
     DELIST_INPUT = "_delist"
     TIME_INPUT = "_t"
@@ -345,6 +346,7 @@ class Portfolio(Signal):
         layout = self._prepare_single(data, cols)
         out = self._run(layout, eng)
         self._data_warnings(layout)
+        self._adjust_warnings(layout, out)
         T = out.shape[1]
         index = layout.index
         times = index if index is not None and not isinstance(index, frames.Native) else pd.RangeIndex(T)

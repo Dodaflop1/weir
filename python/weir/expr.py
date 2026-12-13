@@ -800,7 +800,7 @@ def _adj_level(ty: Type, value, op, loc) -> Diagnostic:
     return Diagnostic("W0214", f"`{ty.name}` {verb} the fixed level `{lit}`: an adjusted level is not a price that "
                       "traded", loc, "its scale depends on where the data starts",
                       [f"compare the price that traded: `close {_SYMBOL.get(op, '>')} {lit}`",
-                       "or turn the adjusted value into today's shares first: `as_traded(x)`, which needs no "
+                       "or turn the adjusted value into the shares trading on that row first: `as_traded(x)`, which needs no "
                        "fixed scale", "0, NaN and ±inf are allowed: they mean the same at every scale"])
 
 
@@ -816,7 +816,7 @@ def _adj_clash(a: Type, b: Type, op, loc) -> bool:
         raw = b if a.adjusted else a
         why = f"the `{raw.name}` traded, the other side is adjusted"
         hint = ("compare like with like: both raw (`close`), both adjusted (`adjusted(close)`), or the adjusted side "
-                "in today's shares (`as_traded(x)`)")
+                "in the shares trading on that row (`as_traded(x)`)")
     vendor = a.vendor or b.vendor
     head = "lookahead bias: " if vendor else ""
     what = "compare" if op in _COMPARE else "choose between" if op == "where" else f"use `{sym}` on"
@@ -916,7 +916,7 @@ def retick(x, tick, rounding=None) -> Expr:
     if x is None:
         return _poison(loc)
     if x.ty.adjusted:
-        report(_adj_broker("`retick`", x.ty, loc, "an adjusted price is on no grid"))
+        report(adjusted_misplaced("`retick`", x.ty, loc, "an adjusted price is on no grid"))
         return _poison(loc)
     if x.ty != Price and x.ty.tick is None:
         report(Diagnostic("W0208", "`retick` needs a price series", loc, f"this is {x.ty.name}",
@@ -1364,9 +1364,8 @@ def _where(cond, a, b, loc) -> Expr:
     if a.ty.tick is not None and b.ty.tick is not None and a.ty != b.ty:
         report(_tick_mismatch(a.ty, b.ty, loc, "choose between"))
         return _poison(loc)
-    if a.ty != b.ty and (a.ty == Price or b.ty == Price):
-        a, b = _as_float(a), _as_float(b)
-    if a.ty != b.ty and (a.ty.tick is not None or b.ty.tick is not None) and (a.ty.adjusted or b.ty.adjusted):
+    if a.ty != b.ty and (a.ty == Price or b.ty == Price or (
+            (a.ty.tick is not None or b.ty.tick is not None) and (a.ty.adjusted or b.ty.adjusted))):
         a, b = _as_float(a), _as_float(b)
     if _adj_clash(a.ty, b.ty, "where", loc):
         return _poison(loc)
@@ -2863,15 +2862,22 @@ def will_delist(x=None) -> Expr:
 # factors are `ev` reads of that input (kind ``ADJUST``, events.py); the compiler adds the input only if a call
 # used them, so a program without `adjusted()` compiles exactly as before (D10).
 _ADJUST: list[dict] = []
-ADJUST_KIND = 6          # the `ev` read kind of the adjust kernel (design 0020, §6.1)
-SPLIT, ROLL, CASH = 0, 1, 2  # its channels: prod q (shares per old share), prod roll, the cash due on the row
 
 
-def _adj_broker(what: str, ty: Type, loc, why: str | None = None) -> Diagnostic:
-    """W0215: an adjusted quantity where a price that traded is needed (design 0020, D3, §5)."""
-    return Diagnostic("W0215", f"{what} is an `{ty.name}`, but it needs a price that traded", loc,
-                      why or "adjusted", ["`as_traded(x)` is that level in the shares trading now",
-                                          "or use a ratio, which has no scale, e.g. `from_entry(-0.02)`"])
+def adjusted_misplaced(what: str, ty: Type, loc, why: str | None = None) -> Diagnostic:
+    """W0215, the one builder: an adjusted quantity (``ty``) where a price that traded is needed (design 0020, D3,
+    §5): an order level, a strategy input, ``retick``, a signal's output."""
+    if ty.vendor:
+        hints = ["load raw prices and an actions table (`weir.actions.unadjust` turns the vendor's bars back): Weir "
+                 "then derives the adjustment, and the broker trades what traded",
+                 "adjust inside the signal where a ratio is wanted: `adjusted(close)`"]
+    else:
+        hints = ["`as_traded(x)` turns it back into a price in the shares trading on that bar",
+                 "or use a ratio, which has no scale: `adjusted(close) / lag(adjusted(close), 1)`, or "
+                 "`from_entry(-0.02)` for an order level"]
+    noun = "volume" if ty.unadjusted() == Volume else "price"
+    return Diagnostic("W0215", f"{what} is an `{ty.name}`, but it needs a {noun} that traded", loc,
+                      why or "adjusted", hints)
 
 
 def _adj_misuse(message, loc, label, hints) -> Expr:
@@ -2880,23 +2886,41 @@ def _adj_misuse(message, loc, label, hints) -> Expr:
 
 
 def _adjust_read(ctx, channel, ty, loc) -> Expr:
+    """A read of the adjust kernel's ``channel`` (``events.ADJUST_CHANNELS``)."""
+    from .events import ADJUST
     key = ("read", channel)
     if key not in ctx["cache"]:
-        ctx["cache"][key] = Expr("ev", (), (float(ctx["k"]), float(ADJUST_KIND), -1.0, float(channel), 0.0), ty, loc)
+        ctx["cache"][key] = Expr("ev", (), (float(ctx["k"]), float(ADJUST), -1.0, float(channel), 0.0), ty, loc)
     return ctx["cache"][key]
 
 
+def dividend_factor(d, prev, step):
+    """A dividend's factor on its row (design 0020, §4.3), elementwise on floats or numpy arrays: ``1 - D / (prev /
+    step)``, with ``D`` the cash per share due on the row, ``prev`` the previous raw close and ``step`` the row's
+    split and roll step (q / roll, 1 when none). ``D`` is per share trading on the row, so a split taking effect on
+    the same row first puts the previous close in the new shares (``prev / step``). The compiled program
+    (``_m_cash``) and the runtime check (W0218) compute it with these operations in this order, so they agree to
+    the bit; it is applied only where it is finite and positive."""
+    return 1.0 - d / (prev / step)
+
+
 def _m_cash(ctx, loc) -> Expr:
-    """``M_cash(t)``: the product of ``1 - D / previous close`` over the rows since the lane's first (§4.3), with
-    ``D`` the cash per share due on the row; 1 on a row with none."""
+    """``M_cash(t)``: the product of the dividends' factors (``dividend_factor``) over the rows since the lane's
+    first (§4.3); 1 on a row with none. A factor that isn't finite and positive (a dividend at or above the
+    previous close, or no previous close) is left out, so it damages that row's return only, never the rows
+    after it; the backtest and live warn W0218 for it."""
     if "m_cash" not in ctx["cache"]:
+        from .events import CASH, STEP
         close = _as_float(ctx["close"], loc)
         d = _adjust_read(ctx, CASH, Price, loc)
         prev = Expr("lag", (Expr("ffill", (close,), (), Price, loc),), (1.0,), Price, loc)
-        none = Expr("eq", (d, Expr("const", (), (0.0,), Price, loc)), (), Bool, loc)
+        basis = Expr("div", (prev, _adjust_read(ctx, STEP, Ratio, loc)), (), Price, loc)
         one = Expr("const", (), (1.0,), Ratio, loc)
-        step = Expr("sub", (one, Expr("div", (d, prev), (), Ratio, loc)), (), Ratio, loc)
-        ctx["cache"]["m_cash"] = Expr("cumprod", (Expr("where", (none, one, step), (), Ratio, loc),), (), Ratio, loc)
+        f = Expr("sub", (one, Expr("div", (d, basis), (), Ratio, loc)), (), Ratio, loc)
+        f = Expr("where", (Expr("isnan", (f,), (), Bool, loc), one, f), (), Ratio, loc)  # no previous close
+        ok = Expr("and", (Expr("gt", (f, Expr("const", (), (0.0,), Ratio, loc)), (), Bool, loc),
+                          Expr("lt", (f, Expr("const", (), (math.inf,), Ratio, loc)), (), Bool, loc)), (), Bool, loc)
+        ctx["cache"]["m_cash"] = Expr("cumprod", (Expr("where", (ok, f, one), (), Ratio, loc),), (), Ratio, loc)
     return ctx["cache"]["m_cash"]
 
 
@@ -2918,7 +2942,8 @@ def adjusted(x, dividends: bool = False) -> Expr:
     Causal: a factor applies from the first row at or after its effective time on which it is known (design
     0023's rule). Its type is ``adjusted price`` (or ``adjusted volume``): ratios and returns of it are ordinary
     ratios, the same whatever date the data was adjusted to, and anything that would read its level as a price
-    is refused (W0214, W0215). ``as_traded(x)`` turns it back into a level in the shares trading now.
+    is refused (W0214, W0215). ``as_traded(x)`` turns it back into a price in the shares trading on that
+    bar.
 
     The program gains an event input, ``actions``: ``backtest(..., actions=table)`` (``weir.actions``) and
     ``live.event("actions", instrument, known_at=..., effective=..., split=...)`` feed it."""
@@ -2945,6 +2970,7 @@ def adjusted(x, dividends: bool = False) -> Expr:
         return _adj_misuse("`adjusted(..., dividends=True)` needs the signal's raw `close: Price` input", loc,
                            "no close", ["a dividend's factor is `1 - D / previous close`, from the instrument's "
                                         "own raw close: add an input `close: Price`"])
+    from .events import ROLL, SPLIT
     x = _as_float(x, loc)
     q = _adjust_read(ctx, SPLIT, Ratio, loc)
     if base == Volume:  # volume / prod q: `adjusted volume`, volume / adj_split
@@ -2958,7 +2984,7 @@ def adjusted(x, dividends: bool = False) -> Expr:
 
 
 def as_traded(x) -> Expr:
-    """An adjusted value as a level in the shares trading now (design 0020): ``x`` multiplied by ``M(t)`` raised
+    """An adjusted value as a price in the shares trading on that row (design 0020): ``x`` multiplied by ``M(t)`` raised
     to the exponents it carries, so ``as_traded(ema(adjusted(close), 20))`` is the 20-row EMA across splits as a
     chart drawn on that row shows it. Causal, since ``M(t)`` is known at the row, and accepted wherever a price
     that traded is (a stop, a fixed level). ``as_traded(adjusted(close))`` is ``close`` up to one rounding: use
@@ -2978,6 +3004,7 @@ def as_traded(x) -> Expr:
         return _adj_misuse(f"`as_traded` of `{x.ty.name}`: nothing to convert", loc, "not adjusted",
                            ["`as_traded(x)` takes a value derived with `adjusted()`; a raw price already is in the "
                             "shares that trade"])
+    from .events import ROLL, SPLIT
     exps = x.ty.adj()
     out = x
     factors = ((exps.get("adj_split", 0), lambda: _adjust_read(ctx, SPLIT, Ratio, loc), True),

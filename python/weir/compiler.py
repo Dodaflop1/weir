@@ -17,13 +17,14 @@ import inspect
 import math
 import sys
 import textwrap
+import warnings
 from dataclasses import dataclass, field
 from functools import cached_property
 
 import numpy as np
 
 from . import checks, clock, engine_py, events, frames, panel, ticks
-from .diagnostics import Diagnostic, Loc, WeirError
+from .diagnostics import Diagnostic, Loc, WeirError, WeirWarning
 from .live import EventsMixin
 from .expr import (_TA_USES, _TIME_INPUTS, _TRACES, CALENDAR_FIELDS, CO_KINDS, INTERPOLATIONS, OPERATORS_0040,
                    RANK_METHODS, ROLLING_0019, TIMEZONES, Expr, _as_float, _poison, _public_name, _tick_mismatch,
@@ -328,8 +329,8 @@ class IR:
     @cached_property
     def adjusted(self) -> bool:
         """Whether the program reads the adjust kernel (design 0020, phase 1: the Python engine only)."""
-        from .expr import ADJUST_KIND
-        return any(n.op == "ev" and int(n.params[1]) == ADJUST_KIND for n in self.nodes)
+        from .events import ADJUST
+        return any(n.op == "ev" and int(n.params[1]) == ADJUST for n in self.nodes)
 
     def provisional_text(self) -> str:
         """The text a program with adjusted prices is fingerprinted by in snapshots (design 0020, phase 1): its
@@ -864,11 +865,9 @@ def _engine(engine: str | None, ir: IR | None = None):
 
 def _adjusted_output(name, v, loc) -> Diagnostic:
     """W0215: a signal returning an adjusted value (design 0020, §5)."""
-    what = "a signal" if name is None else f"output `{name}`"
-    return Diagnostic("W0215", f"{what} can't return an `{v.ty.name}`: its level depends on where the data starts",
-                      v.loc or loc, "adjusted",
-                      ["return a ratio (`adjusted(close) / lag(adjusted(close), 1)`), or `as_traded(x)`, the level in "
-                       "the shares trading now"])
+    from .expr import adjusted_misplaced
+    return adjusted_misplaced("a signal's output" if name is None else f"output `{name}`", v.ty, v.loc or loc,
+                              "its level depends on where the data starts")
 
 
 def _adjusted_return(name, ty, loc) -> Diagnostic:
@@ -1340,7 +1339,9 @@ class Signal:
         eng = _engine(engine, self.ir)
         self._program(eng)  # the program first, as before: an engine that rejects it says so before the data is read
         layout = self._prepare_single(data, cols)
-        return self._shape(self._run(layout, eng), layout.index)
+        out = self._run(layout, eng)
+        self._adjust_warnings(layout, out)
+        return self._shape(out, layout.index)
 
     # --- event inputs (design 0023): tables passed by name, never columns ---------------------------------------
     def _bar_cols(self, cols) -> dict:
@@ -1497,6 +1498,59 @@ class Signal:
                           "labels", WeirWarning, stacklevel=warn_level + 1)
         return ("lanes", [table.subset(np.flatnonzero(lanes == j)) for j in range(len(g.lanes))])
 
+    # --- design 0020, phase 1: the runtime checks of a program that adjusts (W0217, W0218) ------------------------
+    _HELD = None  # the output holding a position, for W0217: a strategy's "position", a portfolio's "units"
+
+    def _adjust_close(self):
+        """``(index, tick)`` of the raw `close` input a dividend's factor reads (the one `adjusted()` takes), or
+        None."""
+        for i, (n, ty) in enumerate(self.inputs):
+            if n == "close" and ty is not None and (ty == Price or ty.tick is not None):
+                return i, ty.tick
+        return None
+
+    def _close_prices(self, counts, tick):
+        return counts if tick is None else ticks.prices(np.asarray(counts, dtype=np.float64), tick)
+
+    def _adjust_warnings(self, layout: "Layout", out) -> None:
+        """W0218 (a dividend that can't be applied) and, for a program that holds positions, W0217 (a split or roll
+        on a held position), each once per backtest with the count and the first row, from the adjust kernel's
+        channels on each lane (``engine_py.adjust_lanes``) and the run's outputs: what live warns on each row."""
+        if not self.ir.adjusted or layout.events is None:
+            return
+        from . import actions
+        n = len(layout.arrays[0]) if layout.arrays else 0
+        if layout.kind is None:
+            present, label = [np.arange(n)], np.arange(n)
+            out_of = np.arange(n)
+        else:
+            t, lane, cells = layout.engine
+            present = engine_py.lane_cells(lane, layout.g.shape[1])
+            label = np.arange(n) if cells is None else np.asarray(cells)  # each engine cell's row in the frame given
+            out_of = label             # `out` is in the frame's row order
+        cols = [[np.asarray(c)[p] for c in layout.arrays] for p in present]
+        lanes = engine_py.adjust_lanes(self.ir, layout.events, cols)
+        close = self._adjust_close()
+        held = None if self._HELD is None else list(self.output_names).index(self._HELD)
+        bad_rows, across_rows = [], []
+        for p, c, (_, _, cash, step) in zip(present, cols, lanes):
+            ccol = None if close is None else self._close_prices(c[close[0]], close[1])
+            hcol = None if held is None else np.asarray(out[held])[out_of[p]]
+            bad, across = actions.lane_checks(cash, step, ccol, hcol)
+            bad_rows += label[p][bad].tolist()
+            across_rows += label[p][across].tolist()
+        stack = engine_py._user_stacklevel()
+        if bad_rows:
+            k = len(bad_rows)
+            what = (f"{k} dividends (the first on row {min(bad_rows)}) were" if k > 1
+                    else f"the dividend on row {bad_rows[0]} was")
+            warnings.warn(actions.dividend_warning(self.name, what), WeirWarning, stacklevel=stack)
+        if across_rows:
+            k = len(across_rows)
+            what = (f"{k} splits or rolls (the first on row {min(across_rows)})" if k > 1
+                    else f"a split or roll (on row {across_rows[0]})")
+            warnings.warn(actions.split_warning(self.name, what), WeirWarning, stacklevel=stack)
+
     def _run(self, layout: "Layout", eng, outputs=None) -> np.ndarray:
         """``backtest``'s second step: the engine's raw outputs, (k, T) for one
         instrument, (k, R) for a panel (each long row's, in the long rows'
@@ -1539,6 +1593,7 @@ class Signal:
         layout = self._prepare_panel(kind, data, cols, warn_level=5)
         out = self._run(layout, eng)  # (k, R): in the long rows' order
         self._data_warnings(layout)
+        self._adjust_warnings(layout, out)
         return out, layout
 
     def _panel_warnings(self, g, stacklevel: int = 4) -> None:
@@ -1774,7 +1829,7 @@ class Signal:
             if n.op == "input":
                 rhs = f"input {input_name(int(n.params[0]))}"
             elif n.op == "ev":  # design 0023: a bar-clock read of an event input
-                from .events import AT_OPEN, KIND_NAMES
+                from .events import ADJUST_CHANNELS, AT_OPEN, KIND_NAMES
                 k, kind, node, w, mode = n.params
                 head = f"ev[{event_names[int(k)] if int(k) < len(event_names) else int(k)}"
                 head += ".at_open]" if int(mode) == AT_OPEN else "]"
@@ -1786,7 +1841,7 @@ class Signal:
                 elif name == "count":
                     rhs = f"{head}.count({'' if w == 0.0 else num(w) + 'us'})"
                 elif name == "adjust":  # design 0020: the adjust kernel's channel
-                    rhs = f"{head}.adjust({('split', 'roll', 'cash')[int(w)]})"
+                    rhs = f"{head}.adjust({ADJUST_CHANNELS[int(w)]})"
                 else:
                     rhs = f"{head}.{name}"
             elif n.op == "evper":
@@ -1896,6 +1951,10 @@ class LiveSignal(EventsMixin):
         self._ticks = [(i, ty.tick) for i, (_, ty) in enumerate(signal.inputs) if ty.tick is not None]
         self._row = 0
         self._events = None
+        self._watch = None
+        if signal.ir.adjusted:  # design 0020: the runtime checks, on each row (W0217, W0218)
+            from .actions import Watch
+            self._watch = Watch()
         if signal.event_inputs:  # design 0023, phase 2: events between updates, and a log that replays them
             from .live import LiveEvents
             self._events = LiveEvents(signal, clock)
@@ -1931,6 +1990,9 @@ class LiveSignal(EventsMixin):
             out = self._stream.update(values)
         else:
             out = dict(zip(outs, self._stream.update_all(values)))
+        if self._watch is not None:
+            held = self.signal._HELD
+            self._watch_row(self._stream.adjust_state(), values, math.nan if held is None else out[held])
         self._row += 1
         if self._events is not None:
             for n, v in zip(self._names, logged):
@@ -1938,6 +2000,27 @@ class LiveSignal(EventsMixin):
             self._sync()
             self._contract(now)
         return out
+
+    def _watch_row(self, state, values, held) -> None:
+        """Design 0020: W0218 for a dividend on this row that can't be applied, W0217 for a split or roll on a
+        held position, as a backtest's checks find them (``actions.Watch``); one warning per row."""
+        from . import actions
+        from .live import _iso_us
+        sig = self.signal
+        close = sig._adjust_close()
+        c = math.nan if close is None else float(sig._close_prices(np.array([values[close[0]]], dtype=np.float64),
+                                                              close[1])[0])
+        bad, across = self._watch.row(state, c, held)
+        if not (bad or across):
+            return
+        t = [values[i] for i in self._times]
+        at = f"the row at {_iso_us(float(t[0]))}" if t else f"row {self._row}"
+        if bad:
+            warnings.warn(actions.dividend_warning(sig.name, f"the dividend on {at} was"), WeirWarning,
+                          stacklevel=engine_py._user_stacklevel())
+        if across:
+            warnings.warn(actions.split_warning(sig.name, f"a split or roll (on {at})"), WeirWarning,
+                          stacklevel=engine_py._user_stacklevel())
 
     # --- event inputs (design 0023, phase 2) -------------------------------------------
     def event(self, name, /, *, known_at, period=None, revision=None, **fields) -> None:
@@ -2002,6 +2085,12 @@ class LiveSignal(EventsMixin):
         # the engine checks the timestamps continue from the last tick
         out = (self._stream.feed(arrays) if tables is None
                else self._stream.feed(arrays, [("global", tb) for tb in tables]))
+        if self._watch is not None:  # design 0020: each row fed, as `update` checks it
+            from types import SimpleNamespace
+            held = self.signal._HELD
+            h = None if held is None else out[list(self.signal.output_names).index(held)]
+            for r, (d, step) in enumerate(self._stream.adjust_fed):
+                self._watch_row(SimpleNamespace(d=d, s=step), [c[r] for c in arrays], math.nan if h is None else h[r])
         self._row += out.shape[1]
         if tables is not None:
             for (n, ty), arr in zip(self.signal.inputs, arrays):

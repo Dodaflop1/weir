@@ -32,7 +32,12 @@ from .units import ANNOTATION_TYPES, Bool, Duration, Ratio, Time, Type
 
 # The kinds of an `ev` read node (§5.2): its params are (input, kind, event-program node, n, mode).
 HELD, AGE, COUNT, ARRIVED, NEWCOUNT, NEWSUM = 0, 1, 2, 3, 4, 5
-ADJUST = 6  # design 0020: the adjust kernel; `n` is its channel (0 prod q, 1 prod roll, 2 the cash due on the row)
+ADJUST = 6  # design 0020: the adjust kernel; `n` is its channel, an index into ADJUST_CHANNELS
+# The adjust kernel's channels, in order (design 0020, §4.2): the product of the splits' q (new shares per old) so
+# far, the product of the rolls' ratios (new / old) so far, the cash per share due on the row, and the row's step:
+# q / roll of the splits and rolls due on the row (1 when none), the factor a raw price jumps by is 1 / step.
+ADJUST_CHANNELS = ("split", "roll", "cash", "step")
+SPLIT, ROLL, CASH, STEP = range(len(ADJUST_CHANNELS))
 KIND_NAMES = ("held", "age", "count", "arrived", "new_count", "new_sum", "adjust")
 PLAIN, AT_OPEN = 0, 1  # visibility: `end(t) >= e`, or `t >= e` (`at_open`)
 SESSION = "session"

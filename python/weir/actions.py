@@ -36,13 +36,8 @@ import numpy as np
 from .diagnostics import WeirWarning
 
 KINDS = ("split", "dividend", "roll")
-FIELDS = ("effective", "split", "cash", "roll")  # the event input's fields, in order (§4.2)
-_DEFAULT = {"split": 1.0, "cash": 0.0, "roll": 1.0}
-
-
-def _pd():
-    import pandas as pd
-    return pd
+# the event input's fields an action doesn't set (a split's cash, a dividend's split, ...): no change
+DEFAULTS = {"split": 1.0, "cash": 0.0, "roll": 1.0}
 
 
 def _columns(table) -> dict:
@@ -59,7 +54,8 @@ def _columns(table) -> dict:
 
 
 def is_event_table(table) -> bool:
-    """Whether ``table`` is already in the event input's form (``events()``'s output, or a live event log)."""
+    """Whether ``table`` is already in the event input's form (``events()``'s output, or a live event log): it has
+    ``known_at`` and ``effective`` and no ``kind``."""
     try:
         cols = _columns(table)
     except TypeError:
@@ -85,9 +81,10 @@ def _instants(values, tz, what, at) -> np.ndarray:
     that local day (an action's effective date: pre-market bars on the ex-date trade in new shares), ``at="end"``
     as its end (an announcement date, as design 0023 D2 reads a date). Naive times are UTC, or local times in
     ``tz`` when it is given."""
+    import pandas as pd
+
     from . import calendars as cals
     from .clock import dates_to_us, to_us
-    pd = _pd()
     s = pd.Series(values.to_numpy() if hasattr(values, "to_numpy") else list(values), dtype=object)
     missing = s.isna().to_numpy() | s.map(lambda v: isinstance(v, str) and not v.strip()).to_numpy()
     out = np.full(len(s), np.nan)
@@ -117,6 +114,36 @@ def _instants(values, tz, what, at) -> np.ndarray:
     return out
 
 
+def validate(effective, split, cash, roll, where) -> None:
+    """The checks every action passes, in a backtest's table and in a live push alike (design 0020, §4.2):
+    ``effective`` is a time (µs, not NaN), ``split`` and ``roll`` are finite and positive, and ``cash`` is finite
+    and at least 0 (0 is no dividend: a split's or a roll's cash). Arrays (or floats) of one length; ``where(i)``
+    names action ``i`` in the error. Raises ``ValueError`` at the first action that fails, before anything
+    changes."""
+    effective, split, cash, roll = (np.atleast_1d(np.asarray(v, dtype=np.float64)) for v in (effective, split, cash,
+                                                                                             roll))
+    bad = np.flatnonzero(np.isnan(effective))
+    if len(bad):
+        raise ValueError(f"{where(int(bad[0]))} needs `effective`, the time it takes effect")
+    for f, v in (("split", split), ("roll", roll)):
+        bad = np.flatnonzero(~(np.isfinite(v) & (v > 0.0)))
+        if len(bad):
+            raise ValueError(f"`{f}` of {where(int(bad[0]))} must be finite and positive, not {float(v[bad[0]])!r}")
+    bad = np.flatnonzero(~(np.isfinite(cash) & (cash >= 0.0)))
+    if len(bad):
+        raise ValueError(f"`cash` of {where(int(bad[0]))} must be finite and at least 0, not {float(cash[bad[0]])!r}")
+
+
+def late_warning(what: str) -> str:
+    """W0911's message, for ``what`` ("an action of `actions` was", "3 actions (the first at row 2) were")."""
+    return (f"W0911: {what} announced after taking effect: an action is applied on the first row at or after its "
+            "announcement, as live trading could have applied it, not at its effective time")
+
+
+def _table_row(i: int) -> str:
+    return f"the action at row {i}"
+
+
 def events(table, *, tz: str | None = None):
     """The actions table as the ``actions`` event input (design 0020, §4.2): a pandas DataFrame with
     ``instrument`` (if the table has one), ``known_at`` (integer µs), ``effective`` (µs), ``split``, ``cash`` and
@@ -124,21 +151,29 @@ def events(table, *, tz: str | None = None):
 
     ``effective`` is a timestamp, or a date that means the start of that day in ``tz``; ``announced`` (optional)
     a timestamp, or a date that means the end of that day (design 0023, D2). ``known_at`` is ``announced``, or
-    ``effective`` when there is none. Rows must be finite and positive; exact duplicates are dropped. An action
-    announced after its effective time warns W0911: it applies late, when it was known. A table already in this
-    form (or a live event log) is returned as it is."""
-    pd = _pd()
+    ``effective`` when there is none. Every ``value`` is finite and positive. Each row is one action: two equal
+    dividends on one date are both paid, and a row given twice applies twice. An action announced after its
+    effective time warns W0911: it applies late, when it was known.
+
+    A table already in the event input's form (or a live event log) is returned as it is, after the same checks
+    (``validate``, with the defaults of ``DEFAULTS`` for a field it leaves out) and the same W0911."""
+    import pandas as pd
     if is_event_table(table):
+        cols = _columns(table)
+        known = _instants(pd.Series(_values(cols["known_at"])), tz, "known_at", "end")
+        effective = _instants(pd.Series(_values(cols["effective"])), tz, "effective", "start")
+        n = len(effective)
+        fields = [np.asarray(_values(cols[f]), dtype=np.float64) if f in cols else np.full(n, DEFAULTS[f])
+                  for f in ("split", "cash", "roll")]
+        validate(effective, *fields, _table_row)
+        _warn_late(known, effective)
         return table
     cols = _columns(table)
     for need in ("effective", "kind", "value"):
         if need not in cols:
             raise KeyError(f"an actions table needs columns `effective`, `kind` and `value` (and optionally "
                            f"`instrument`, `announced`); missing `{need}`; columns: {sorted(map(str, cols))}")
-    frame = pd.DataFrame({c: (cols[c].to_numpy() if hasattr(cols[c], "to_numpy") else list(cols[c]))
-                          for c in cols})
-    keys = [c for c in ("instrument", "effective", "kind", "value", "announced") if c in frame]
-    frame = frame.loc[~frame[keys].astype(str).duplicated()].reset_index(drop=True)
+    frame = pd.DataFrame({c: _values(cols[c]) for c in cols})
     kinds = frame["kind"].astype(str).tolist()
     bad = [k for k in kinds if k not in KINDS]
     if bad:
@@ -150,49 +185,43 @@ def events(table, *, tz: str | None = None):
     wrong = np.flatnonzero(~np.isfinite(value) | (value <= 0.0))
     if len(wrong):
         i = int(wrong[0])
-        raise ValueError(f"action at row {i} has value {frame['value'].iloc[i]!r}: every value is finite and positive "
+        raise ValueError(f"{_table_row(i)} has value {frame['value'].iloc[i]!r}: every value is finite and positive "
                          "(a split's new shares per old, a dividend's cash per share, a roll's new / old)")
     effective = _instants(frame["effective"], tz, "effective", "start")
-    if np.isnan(effective).any():
-        raise ValueError(f"action at row {int(np.argmax(np.isnan(effective)))} has no `effective` time")
     known = effective.copy()
     if "announced" in frame:
         announced = _instants(frame["announced"], tz, "announced", "end")
         known = np.where(np.isnan(announced), effective, announced)
-    late = np.flatnonzero(known > effective)
-    if len(late):
-        warnings.warn(f"W0911: {len(late)} action(s) announced after they took effect (first at row {int(late[0])}): "
-                      "each is applied on the first row at or after its announcement, as live trading could have "
-                      "applied it, not at its effective time", WeirWarning, stacklevel=_stacklevel())
     out = {}
     if "instrument" in frame:
         out["instrument"] = frame["instrument"].to_numpy(dtype=object)
     out["known_at"] = known.astype(np.int64)
     out["effective"] = effective
     for field, kind in (("split", "split"), ("cash", "dividend"), ("roll", "roll")):
-        out[field] = np.where(np.array(kinds) == kind, value, _DEFAULT[field])
+        out[field] = np.where(np.array(kinds) == kind, value, DEFAULTS[field])
+    validate(effective, out["split"], out["cash"], out["roll"], _table_row)
+    _warn_late(known, effective)
     return pd.DataFrame(out)
 
 
-def _stacklevel() -> int:
-    from .engine_py import _user_stacklevel
-    return _user_stacklevel()
+def _values(col):
+    return col.to_numpy() if hasattr(col, "to_numpy") else list(col)
 
 
-def session_dates(stamps, tz: str = "America/New_York", cutoff: str = "16:00"):
-    """The local date a vendor's split stamp takes effect on: its date in ``tz``, or the next day for a stamp at
-    or after ``cutoff`` (Yahoo stamps a split at the open, 13:30 or 14:30 UTC; a stamp at midnight UTC is 19:00 or
-    20:00 in New York the evening before, and means the next day). The bull-flag study's rule (``Splits``), as
-    ``datetime.date`` objects for ``events(..., tz=tz)``."""
-    pd = _pd()
-    h, m = (int(x) for x in cutoff.split(":"))
-    shift = pd.Timedelta(hours=24 - h, minutes=-m)
-    return list((pd.to_datetime(pd.Series(list(stamps)), utc=True).dt.tz_convert(tz) + shift).dt.date)
+def _warn_late(known, effective) -> None:
+    """W0911, once per table: the actions whose ``known_at`` is after ``effective``."""
+    late = np.flatnonzero(np.asarray(known, dtype=np.float64) > np.asarray(effective, dtype=np.float64))
+    if len(late):
+        n = len(late)
+        what = f"{n} actions (the first at row {int(late[0])}) were" if n > 1 else f"{_table_row(int(late[0]))} was"
+        from .engine_py import _user_stacklevel
+        warnings.warn(late_warning(what), WeirWarning, stacklevel=_user_stacklevel())
 
 
 def _long(bars):
-    """``(frame, single)``: a long frame indexed by (time, instrument), and whether it was one instrument."""
-    pd = _pd()
+    """``(frame, single)``: a long frame or Series indexed by (time, instrument), and whether it was one
+    instrument."""
+    import pandas as pd
     if isinstance(bars.index, pd.MultiIndex):
         return bars, False
     out = bars.copy()
@@ -201,8 +230,9 @@ def _long(bars):
 
 
 def _times_us(index) -> np.ndarray:
+    import pandas as pd
+
     from .clock import to_us
-    pd = _pd()
     idx = pd.DatetimeIndex(index)
     if idx.tz is None:
         idx = idx.tz_localize("UTC")
@@ -215,30 +245,34 @@ def unadjust(bars, actions, as_of, *, prices=("open", "high", "low", "close"), v
     ``bars``: a pandas DataFrame indexed by time (one instrument) or by (time, instrument), adjusted as of
     ``as_of`` (the date the vendor's data was fetched). ``actions``: the actions table (``events``' input; ``tz``
     reads its dates). Only actions effective at or before ``as_of`` are undone, each on the rows before its
-    effective time: a split divides the prices by its ``q`` (1/100 before a 1-for-100 reverse split, as the
-    vendor multiplied them by 100), a roll multiplies them by its ratio, and a dividend divides them by ``1 - D /
-    previous raw close``. ``volumes`` names volume columns the vendor adjusted too (Yahoo's intraday volumes are
-    not), which are multiplied back by the splits' ``q``. Returns a copy."""
-    pd = _pd()
+    effective time, latest first. The prices are multiplied by a split's ``q`` (by 1/100 before a 1-for-100
+    reverse split, where the vendor multiplied them by 100), divided by a roll's ratio, and divided by a
+    dividend's factor ``1 - D / previous close``, with the previous close the raw one in the shares trading after
+    the date's splits and rolls (as ``adjusted(close, dividends=True)`` computes it), so a split and a dividend on
+    one date come back exactly. ``volumes`` names volume columns the vendor adjusted too (Yahoo's intraday volumes
+    are not), which are divided by the splits' ``q``. Returns a copy."""
+    import pandas as pd
+
+    from .expr import dividend_factor
     ev = events(actions, tz=tz)
     long, single = _long(bars)
     out = long.copy()
-    cutoff = float(_instants(pd.Series([as_of]), tz, "as_of", "end" if _is_dates([as_of]) else "start")[0])
+    cutoff = float(_instants(pd.Series([as_of]), tz, "as_of", "end")[0])
     ev = ev[np.asarray(ev["effective"], dtype=np.float64) <= cutoff]
     inst_level = long.index.get_level_values(1)
+    close_all = out["close"].to_numpy(dtype=np.float64) if "close" in out else None
     for inst in pd.unique(inst_level):
-        mask = np.asarray(inst_level == inst)
-        rows = np.flatnonzero(mask)
+        rows = np.flatnonzero(np.asarray(inst_level == inst))
         t = _times_us(long.index.get_level_values(0)[rows])
         order = np.argsort(t, kind="stable")
         rows, t = rows[order], t[order]
         mine = ev if single or "instrument" not in ev else ev[ev["instrument"].to_numpy() == inst]
         if not len(mine):
             continue
-        k_price = np.ones(len(rows))
+        k_price = np.ones(len(rows))  # what the vendor multiplied each row's prices by, for the actions done so far
         k_vol = np.ones(len(rows))
         eff = np.asarray(mine["effective"], dtype=np.float64)
-        close = out["close"].to_numpy(dtype=np.float64)[rows] if "close" in out else None
+        close = None if close_all is None else close_all[rows]
         for e in sorted(set(eff.tolist()), reverse=True):
             g = mine[eff == e]
             q = float(np.prod(np.asarray(g["split"], dtype=np.float64)))
@@ -251,9 +285,16 @@ def unadjust(bars, actions, as_of, *, prices=("open", "high", "low", "close"), v
             if d != 0.0:
                 if close is None:
                     raise ValueError("a dividend needs the bars' `close` column: its factor is 1 - D / previous close")
-                p = int(np.flatnonzero(before)[-1])
-                raw_prev = close[p] / k_price[p]
-                factor *= 1.0 - d / raw_prev
+                seen = np.flatnonzero(before & np.isfinite(close))
+                if not len(seen):
+                    raise ValueError(f"a dividend of {inst!r} effective at {pd.Timestamp(int(e), unit='us', tz='UTC')} "
+                                     "has no close before it: its factor is 1 - D / previous close")
+                p = int(seen[-1])
+                # the vendor's close there is raw / step - D (the dividend's factor times the split's, on the raw
+                # close), once the later actions' factors are taken out: so the raw close is step x (that + D)
+                step = q / roll
+                raw_prev = step * (close[p] / k_price[p] + d)
+                factor *= dividend_factor(d, raw_prev, step)
             k_price[before] *= factor
             k_vol[before] *= 1.0 / q
         for c in prices:
@@ -279,19 +320,14 @@ def from_factor(factor, kind: str = "split", *, close=None, rtol: float = 1e-9):
     inverse, and for ``"dividend"`` the cash per share, which needs the raw ``close`` (a Series like ``factor``).
     Only ratios are used, so the date the factor is anchored to doesn't matter. Changes within ``rtol`` are
     rounding, not actions. Returns the actions table (``events``' input)."""
-    pd = _pd()
+    import pandas as pd
     if kind not in KINDS:
         raise ValueError(f"unknown action kind {kind!r}: one of {list(KINDS)}")
     if kind == "dividend" and close is None:
         raise ValueError("from_factor(kind=\"dividend\") needs `close=`, the raw close: D = previous close x "
                          "(1 - previous factor / factor)")
-    f = factor if isinstance(factor.index, pd.MultiIndex) else pd.Series(
-        factor.to_numpy(), index=pd.MultiIndex.from_arrays([factor.index, np.zeros(len(factor), dtype=object)]))
-    c = None
-    if close is not None:
-        c = close if isinstance(close.index, pd.MultiIndex) else pd.Series(
-            close.to_numpy(), index=pd.MultiIndex.from_arrays([close.index, np.zeros(len(close), dtype=object)]))
-    single = not isinstance(factor.index, pd.MultiIndex)
+    f, single = _long(factor)
+    c = None if close is None else _long(close)[0]
     rows = []
     for inst in pd.unique(f.index.get_level_values(1)):
         s = f.xs(inst, level=1).sort_index()
@@ -303,9 +339,85 @@ def from_factor(factor, kind: str = "split", *, close=None, rtol: float = 1e-9):
             r = v[i] / v[i - 1]
             if abs(r - 1.0) <= rtol:
                 continue
-            value = r if kind == "split" else 1.0 / r if kind == "roll" else cc[i - 1] * (1.0 - v[i - 1] / v[i])
+            if kind == "split":
+                value = r
+            elif kind == "roll":
+                value = 1.0 / r
+            else:
+                value = cc[i - 1] * (1.0 - v[i - 1] / v[i])
             if not (math.isfinite(value) and value > 0.0):
                 raise ValueError(f"the factor of {inst!r} changes at {s.index[i]} to a {kind} of {value!r}")
             rows.append((inst, s.index[i], kind, value))
     out = pd.DataFrame(rows, columns=["instrument", "effective", "kind", "value"])
     return out.drop(columns="instrument") if single else out
+
+
+# --- runtime checks of an adjusting program (design 0020, phase 1): the same in a backtest and live ---------------
+def bad_dividends(cash, step, prev) -> np.ndarray:
+    """Where a dividend can't be applied (W0218): cash ``D`` due on the row whose factor (``expr.dividend_factor``,
+    on the previous raw close ``prev`` and the row's ``step``) isn't finite and positive: ``D`` at or above the
+    previous close in the row's shares, or no previous close. ``adjusted(..., dividends=True)`` leaves it out."""
+    from .expr import dividend_factor
+    cash, step, prev = (np.atleast_1d(np.asarray(v, dtype=np.float64)) for v in (cash, step, prev))
+    with np.errstate(all="ignore"):
+        f = dividend_factor(cash, prev, step)
+    return (cash != 0.0) & ~((f > 0.0) & (f < np.inf))
+
+
+def held_across(step, held) -> np.ndarray:
+    """Where a split or roll takes effect on a position (W0217): the row's step (q / roll) isn't 1 and the position
+    held into the row (``held``: the previous row's, NaN or 0 when flat) isn't flat."""
+    step, held = (np.atleast_1d(np.asarray(v, dtype=np.float64)) for v in (step, held))
+    return (step != 1.0) & (held != 0.0) & ~np.isnan(held)
+
+
+def dividend_warning(name: str, what: str) -> str:
+    """W0218's message, for ``what`` ("3 dividends (the first on row 12) were", "a dividend of `X` was")."""
+    return (f"W0218: `{name}`: {what} at or above the previous close, or had no previous close: its factor "
+            "1 - D / previous close isn't positive, so `adjusted(..., dividends=True)` leaves it out (the return "
+            "over its row is off, the rows after it are not); check the actions table")
+
+
+def split_warning(name: str, what: str) -> str:
+    """W0217's message, for ``what`` ("2 splits or rolls (the first on row 40)", "a split or roll of `X`")."""
+    return (f"W0217: `{name}` held a position across {what}: the broker doesn't adjust a position, its levels or "
+            "its orders for a split or roll yet (design 0020's phase 3), so from that bar its P&L, stop and target "
+            "are wrong; flatten before the action takes effect, or leave the instrument out")
+
+
+class Watch:
+    """The runtime checks of one lane, live (W0217 and W0218): the previous raw close (carried over missing
+    values, as the program's ``ffill``) and the position held into the next row. ``row`` takes the adjust kernel
+    after a row and returns ``(bad dividend, held across)``, the batch checks' values on that row."""
+
+    __slots__ = ("prev", "held")
+
+    def __init__(self):
+        self.prev, self.held = math.nan, math.nan
+
+    def row(self, state, close, held=math.nan) -> tuple:
+        bad = bool(bad_dividends(state.d, state.s, self.prev)[0])
+        across = bool(held_across(state.s, self.held)[0])
+        if close == close:
+            self.prev = close
+        self.held = held
+        return bad, across
+
+
+def lane_checks(cash, step, close, held) -> tuple:
+    """The batch checks of one lane (W0218 and W0217): ``(bad dividend rows, held-across rows)`` as boolean arrays,
+    from the adjust kernel's ``cash`` and ``step`` channels, the raw close (None if the program has none) and the
+    position after each row (None for a program that holds none)."""
+    n = len(step)
+    bad = np.zeros(n, dtype=bool)
+    if close is not None:
+        c = np.asarray(close, dtype=np.float64)
+        valid = np.where(~np.isnan(c), np.arange(n), -1)
+        last = np.maximum.accumulate(valid) if n else valid
+        filled = np.where(last >= 0, c[np.maximum(last, 0)], np.nan)
+        prev = np.concatenate(([np.nan], filled[:-1])) if n else filled
+        bad = bad_dividends(cash, step, prev) if n else bad
+    across = np.zeros(n, dtype=bool)
+    if held is not None and n:
+        across = held_across(step, np.concatenate(([np.nan], np.asarray(held, dtype=np.float64)[:-1])))
+    return bad, across

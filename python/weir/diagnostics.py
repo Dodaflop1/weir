@@ -335,8 +335,9 @@ This error is when it meets something with another scale:
 - a `cs_*` operator across instruments: each instrument has its own `M`.
 
 Fix: compare the price that traded (`close > 5`), turn the adjusted value
-into today's shares first (`as_traded(ema(adjusted(close), 20)) > 5`), or use a
-ratio (`cs_rank(adjusted(close) / lag(adjusted(close), 252))`). For a vendor's
+into the shares trading on that row first
+(`as_traded(ema(adjusted(close), 20)) > 5`), or use a ratio
+(`cs_rank(adjusted(close) / lag(adjusted(close), 252))`). For a vendor's
 series, load raw prices and an actions table (`weir.actions.unadjust`).""",
     "W0215": """An adjusted quantity where a price that traded is needed (design 0020).
 
@@ -354,14 +355,15 @@ at an adjusted level fills at a price that never traded. Refused:
   volume;
 - `retick` and a ticked annotation (`AdjustedPrice(tick=0.01)`): an adjusted
   price is on no grid;
-- a signal's return value: its level depends on where the data starts;
+- a signal's output (each output of a signal with several): its level depends
+  on where the data starts;
 - `as_traded(x)` of a vendor's series (`AdjustedPrice` as supplied): Weir
   doesn't know its factors; give raw prices and `actions=` instead.
 
 Allowed: ratios built from adjusted values, which have no scale, anywhere a
 ratio is taken: `from_entry(r)`, `trail(from_entry(r))`, `entry=`.
 
-Fix: `as_traded(x)` is the level in the shares trading now (a 20-day EMA
+Fix: `as_traded(x)` is the level in the shares trading on that row (a 20-day EMA
 across a split, as a chart drawn that day shows it), causal because the factor
 is known at the row; or set the level relative to the fill, `from_entry(-0.02)`.""",
     "W0216": """`adjusted()`, `as_traded()` or the `actions` input used in a way design 0020 doesn't define.
@@ -825,8 +827,35 @@ after its `effective` time. Weir applies it on the first row at or after both
 could have, late: rows between the effective time and the announcement keep the
 old factor. That is what live trading would also have computed. The warning
 counts such actions: on a vendor's table they often mean a correction or a
-wrongly entered date. A live push after its row was processed is design
-0023's W0917, not this warning."""
+wrongly entered date. `weir.actions.events()`, `backtest(..., actions=)` (a
+table in the event input's form too) and `live.event("actions", ...)` check it.
+A live push after its row was processed is design 0023's W0917, not this
+warning."""
+
+EXPLANATIONS["W0217"] = """Runtime warning: a position held across a split or roll.
+
+Design 0020's phase 1 adjusts prices in the signal, not in the broker: the
+broker learns about splits and rolls in phase 3. Until then, when a split or a
+roll (a factor other than 1) takes effect on a bar where a strategy or a
+portfolio holds a position, the broker keeps the old share count, its stop,
+target and resting orders at the old shares' levels, and the bar's prices in
+the new shares: a 2-for-1 split shows a fake 50% loss, and a stop computed the
+bar before fills at once. The backtest warns once with the count and the first
+row; live warns on each bar it happens, so the two name the same bars. Flatten
+before the action takes effect, or leave the instrument out of the run. (Code
+from design 0020's W0214-W0219.)"""
+
+EXPLANATIONS["W0218"] = """Runtime warning: a dividend that can't be applied.
+
+`adjusted(close, dividends=True)` divides by the product of each dividend's
+factor `1 - D / previous close`, with `D` the cash per share trading on the
+dividend's row and the previous close in those shares (after a split on the same
+row). A dividend at or above the previous close, or with no previous close,
+has no positive factor: it is left out, and warned. Only the return over that
+row is off (by the dividend); the rows after it are as they would be without
+it, never infinite or NaN. Usually the table has the wrong value, units or
+instrument. The backtest warns once with the count and the first row; live
+warns on each row it happens. (Code from design 0020's W0214-W0219.)"""
 
 
 EXPLANATIONS["W0940"] = """Runtime warning: the benchmark doesn't cover the whole strategy.

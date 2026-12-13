@@ -44,19 +44,13 @@ def _pandas():
 
 
 def _check_action(values, known, label) -> None:
-    """A live action (design 0020): its effective time, finite positive values, and W0911 when it was announced
-    after it took effect. Raises before anything changes."""
+    """A live action (design 0020): ``weir.actions.validate``'s checks, as a backtest's table passes them, and W0911
+    when it was announced after it took effect. Raises before anything changes."""
+    from . import actions
     effective, split, cash, roll = values
-    if math.isnan(effective):
-        raise ValueError(f"an action of `{label}` needs `effective`, the time it takes effect")
-    for f, v in (("split", split), ("roll", roll)):
-        if not (math.isfinite(v) and v > 0.0):
-            raise ValueError(f"`{f}` of an action of `{label}` must be finite and positive, not {v!r}")
-    if not (math.isfinite(cash) and cash >= 0.0):
-        raise ValueError(f"`cash` of an action of `{label}` must be finite and at least 0, not {cash!r}")
+    actions.validate(effective, split, cash, roll, lambda _: f"an action of `{label}`")
     if known > effective:
-        warnings.warn(f"W0911: an action of `{label}` was announced after it took effect: it is applied on the first "
-                      "row at or after its announcement, not at its effective time", _warning(), stacklevel=5)
+        warnings.warn(actions.late_warning(f"an action of `{label}` was"), _warning(), stacklevel=5)
 
 
 def _us(value, name: str) -> float:
@@ -170,7 +164,8 @@ class LiveEvents:
         decl = self.decls[k]
         declared = [f for f, _ in decl.fields]
         if decl.actions:  # design 0020: a split, a dividend or a roll; the other fields keep their defaults
-            fields = {"split": 1.0, "cash": 0.0, "roll": 1.0, **fields}
+            from .actions import DEFAULTS
+            fields = {**DEFAULTS, **fields}
         unknown = [f for f in fields if f not in declared]
         if unknown:
             raise TypeError(f"event input `{name}` has no field {unknown[0]!r}; its fields: {declared}")
@@ -497,6 +492,7 @@ class LivePanel(EventsMixin):
         self._log_cache = None
         self._events = LiveEvents(signal, clock) if signal.event_inputs else None
         self._listed: list = []  # instruments with events queued before they reported: the stream's listings
+        self._watch = {} if signal.ir.adjusted else None  # design 0020: each instrument's runtime checks
         if hasattr(stream, "reserve_lanes"):
             stream.reserve_lanes(len(names))
 
@@ -662,7 +658,31 @@ class LivePanel(EventsMixin):
         self._record(t, present, parsed)
         if self._events is not None:
             self._sync()
+        if self._watch is not None:
+            self._watch_rows(t_us, present, cols, out, lane_of)
         return {inst: out[lane_of[inst]] for inst in present}
+
+    def _watch_rows(self, t_us, present, cols, out, lane_of) -> None:
+        """Design 0020: W0218 and W0217 for each instrument of this cross-section, as ``LiveSignal`` checks a row
+        (``actions.Watch``) and a backtest finds them."""
+        from . import actions
+        from .actions import Watch
+        from .engine_py import _user_stacklevel
+        sig = self.signal
+        close = sig._adjust_close()
+        held = None if sig._HELD is None else list(sig.output_names).index(sig._HELD)
+        for j, inst in enumerate(present):
+            lane = lane_of[inst]
+            c = NAN if close is None else float(sig._close_prices(cols[close[0]][j:j + 1], close[1])[0])
+            h = NAN if held is None else float(out[lane][held])
+            bad, across = self._watch.setdefault(inst, Watch()).row(self._stream.adjust_state(lane), c, h)
+            at = f"`{inst}`'s row at {_iso_us(t_us)}"
+            if bad:
+                warnings.warn(actions.dividend_warning(sig.name, f"the dividend on {at} was"), _warning(),
+                              stacklevel=_user_stacklevel())
+            if across:
+                warnings.warn(actions.split_warning(sig.name, f"a split or roll (on {at})"), _warning(),
+                              stacklevel=_user_stacklevel())
 
     # --- event inputs (design 0023, phase 2) ---------------------------------------
     def event(self, name, instrument=None, /, *, known_at, period=None, revision=None, **fields) -> None:

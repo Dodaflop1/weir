@@ -34,7 +34,7 @@ from . import checks, engine_py, frames, panel
 from .relative import Tables, extend
 from .compiler import _STATE, MULTI_OUT, LiveSignal, Signal, _ast_loc, _engine
 from .diagnostics import Diagnostic, WeirError
-from .expr import Expr, report
+from .expr import Expr, adjusted_misplaced, report
 from .ticks import MAX_TICKS
 from .units import Bool, Category, Notional, Price, Ratio, Time, Volume, decimal_fraction, tick_text
 
@@ -705,17 +705,6 @@ def _diag(msg, loc, label, hints):
     return Diagnostic("W0405", msg, loc, label, hints)
 
 
-def _adjusted_arg(what, ty, loc, why=None) -> Diagnostic:
-    """W0215: an adjusted quantity where the broker needs a price or volume that traded (design 0020, §5)."""
-    hints = ["`as_traded(x)` is that level in the shares trading now",
-             "or set the level relative to the fill: `from_entry(-0.02)`"]
-    if ty.vendor:
-        hints = ["load raw prices and an actions table (`weir.actions.unadjust`): the broker trades what traded",
-                 "adjust inside the strategy where a ratio is wanted: `adjusted(close)`"]
-    return Diagnostic("W0215", f"{what} is an `{ty.name}`, but the broker needs a price that traded", loc,
-                      why or "adjusted", hints)
-
-
 def _adverse_cost(costs, tick, loc, off_grid=False):
     """``(adv, A_s, A_h)``: param 5's constant adverse move (``slippage + half_spread``, whole ticks on a grid),
     and the off-grid slippage and half spread a tick grid rounds with the percent costs (design 0039, D9; 0
@@ -867,6 +856,7 @@ def _cost_series(costs, price, loc, t, scale=1.0) -> dict | None:
 
 
 class Strategy(Signal):
+    _HELD = "position"  # design 0020: W0217
     """A compiled strategy. ``.backtest(...)`` returns a ``Result``; ``.live()``
     gives per-bar intents and expected fills."""
 
@@ -1037,8 +1027,8 @@ class Strategy(Signal):
                 return None
             volume = args[names.index("volume")]
             if volume.ty.adjusted:
-                report(_adjusted_arg("input `volume`", volume.ty, self._input_loc("volume"),
-                                     "capacity caps fills by the shares that traded (design 0021)"))
+                report(adjusted_misplaced("input `volume`", volume.ty, self._input_loc("volume"),
+                                          "capacity caps fills by the shares that traded (design 0021)"))
                 return None
             if volume.ty != Volume:
                 report(_diag(f"input `volume` must be a `Volume`, not `{volume.ty.name}`", self._input_loc("volume"),
@@ -1047,8 +1037,8 @@ class Strategy(Signal):
         price = ohlc[0].ty
         for n, a in zip(OHLC, ohlc):
             if a.ty.adjusted:
-                report(_adjusted_arg(f"input `{n}`", a.ty, self._input_loc(n),
-                                     "the broker fills at the prices that traded"))
+                report(adjusted_misplaced(f"input `{n}`", a.ty, self._input_loc(n),
+                                          "the broker fills at the prices that traded"))
                 return None
             if a.ty != Price and a.ty.tick is None:
                 report(_diag(f"input `{n}` must be a `Price`, not `{a.ty.name}`", self._input_loc(n),
@@ -1117,7 +1107,7 @@ class Strategy(Signal):
         if v.ty.is_error:
             return None
         if v.ty.adjusted and v.ty.unadjusted() == ty:  # design 0020, D3: the broker trades what traded
-            report(_adjusted_arg(f"`{what}`", v.ty, v.loc or self._input_loc(self._arg_names.get(id(v)))))
+            report(adjusted_misplaced(f"`{what}`", v.ty, v.loc or self._input_loc(self._arg_names.get(id(v)))))
             return None
         ok = v.ty == ty or (ty == Ratio and v.ty == Bool and what == "entry")
         if not ok:
@@ -1505,6 +1495,7 @@ class Strategy(Signal):
         eng = _engine(engine, self.ir)
         out = self._run(layout, eng)
         self._data_warnings(layout)
+        self._adjust_warnings(layout, out)
         bars = self._shape(out, layout.index, native=False)
         kept = kept_prices(self, dict(zip([n for n, _ in self.inputs], layout.arrays)), layout, eng)
         res = Result(bars, self, prices=kept)
