@@ -349,6 +349,40 @@ class Saved(unittest.TestCase):
         self.assertGreater(len(res[0].trades), 0)
 
 
+    def test_with_percent_costs(self):
+        """An event strategy with percent costs (design 0039) saves as IR 21, with its event lines; Rust runs the
+        saved file and gives the same bars, trades and adverse moves as the Python engine."""
+        from weir import Costs, Orders, Price, units
+        from weir.orders import Strategy
+
+        def rules(t: Time, open: Price, high: Price, low: Price, close: Price,
+                  ev: Events(v=Ratio, bar="1h")) -> Orders:
+            return Orders(entry=ev.v > 0.0, exit=ev.v < 0.0)
+        s21 = Strategy(rules, "pct21", size=units(1), costs=Costs(slippage=0.01, slippage_pct=0.1,
+                                                                   half_spread_pct=0.05))
+        text = s21.saved_ir()
+        self.assertTrue(text.startswith("weir-ir 21\n"), text[:12])
+        self.assertIn("\nevent 0 ev scope instrument", text)
+        self.assertIn("\nevprog 0 ", text)
+        self.assertEqual(s21.program_text(), text)
+        n = 60
+        t = T0 + H * np.arange(n)
+        ev = pd.DataFrame({"known_at": T0 + H * np.arange(0, n, 4) + 7.0,
+                           "v": np.sin(np.arange(0, n, 4, dtype=float) * 0.7)})
+        rng = np.random.default_rng(21)
+        c = 100.0 + np.cumsum(rng.normal(0, 1, n))
+        bars = pd.DataFrame({"t": t, "open": c, "high": c + 1.5, "low": c - 1.5, "close": c + 0.2})
+        engines = ["python", "rust"] if RUST else ["python"]
+        res = [quiet(s21.backtest, bars, ev=ev, engine=e) for e in engines]
+        self.assertIn("entry_adverse", res[0].bars.columns)
+        self.assertTrue(all(same(r.bars.to_numpy(dtype=np.float64), res[0].bars.to_numpy(dtype=np.float64))
+                            for r in res))
+        self.assertTrue(all(r.trades.equals(res[0].trades) for r in res))
+        self.assertGreater(len(res[0].trades), 0)
+        if RUST:  # engine="rust" above ran the saved file itself (it loads `program_text()`, the saved text)
+            from weir import engine_rust
+            self.assertEqual(s21._program(engine_rust).fingerprint, fingerprint(text))
+
     @needs_rust
     def test_a_saved_file_runs_in_rust_as_the_signal_does(self):
         from weir import engine_rust
