@@ -119,7 +119,7 @@ def build(sp, *, name=None, costs=None):
     if sp.get("mseries") is not None:  # a maintenance margin series (design 0022), with capacity
         def rules_m(open: P, high: P, low: P, close: P, volume: Volume, sig: Ratio, lvl: Price, flag: Ratio,
                     mm: Ratio) -> Orders:
-            return orders(sig, lvl, flag, mm)
+            return orders(sig, lvl, flag, lag(mm, 1) if sp.get("mexpr") else mm)
         fn = rules_m
     size = {"units": units(50), "percent": percent_of_equity(sp.get("pct", 150)), "risk": risk(200.0)}[sp["size"]]
     return Strategy(fn, name or f"p{sp['seed']}", size=size, costs=costs or costs_of(sp), capital=sp["capital"],
@@ -149,8 +149,17 @@ def single_data(sp, T=300):
     df = pd.DataFrame({"open": o, "high": h, "low": lo, "close": c},
                       index=pd.date_range("2024-01-01", periods=T, freq="1h")).assign(**columns(rng, T, h, lo, sp))
     if sp.get("mseries") is not None:
-        df["mm"] = sp["mseries"]
+        df["mm"] = margin_series(sp, T, 0)
     return df if sp["block"] in ("capacity", "both") else df.drop(columns="volume")
+
+
+def margin_series(sp, T, j):
+    """``sp["mseries"]``: one maintenance margin for every bar, or a tuple drawn from bar by bar (NaN: the
+    constant; above the initial margin: out of range, the constant too)."""
+    m = sp["mseries"]
+    if not isinstance(m, tuple):
+        return np.full(T, float(m))
+    return np.random.default_rng(70_000 + 31 * sp["seed"] + j).choice(np.array(m, dtype=float), T)
 
 
 def panel_data(sp):
@@ -163,13 +172,15 @@ def panel_data(sp):
         b = T if rng.random() < 0.5 else int(rng.integers(a + 10, T + 1))
         o, h, lo, c = _prices(rng, b - a, tick=sp["tick"])
         df = pd.DataFrame({"open": o, "high": h, "low": lo, "close": c}).assign(**columns(rng, b - a, h, lo, sp))
+        if sp.get("mseries") is not None:
+            df["mm"] = margin_series(sp, b - a, j)
         keep = rng.random(b - a) >= 0.08
         keep[0] = True
         df = df[keep]
         df.index = pd.MultiIndex.from_arrays([times[a:b][keep], [f"X{j}"] * int(keep.sum())], names=["t", "inst"])
         parts.append(df)
     out = pd.concat(parts).sort_index(level=0, kind="stable")
-    return out if sp["block"] == "capacity" else out.drop(columns="volume")
+    return out if sp["block"] in ("capacity", "both") else out.drop(columns="volume")
 
 
 @functools.lru_cache(maxsize=None)
@@ -589,10 +600,9 @@ class CostsBreakdown(unittest.TestCase):
         for sp, _, df, _ in single_corpus():
             if sp["block"] != "capacity":
                 continue
-            charged, found, rested = broker_and_costs_impacts(without_percents(sp), df)
+            charged, found = broker_and_costs_impacts(without_percents(sp), df)
             with self.subTest(seed=sp["seed"]):
                 self.assertEqual(found, charged)
-                self.assertEqual(rested, 0)
             checked, fills = checked + 1, fills + len(charged)
         self.assertGreater(checked, 5)
         self.assertGreater(fills, 500)
@@ -604,46 +614,96 @@ class CostsBreakdown(unittest.TestCase):
         for seed in range(900, 930):
             sp = dict(draw(seed), block="both", size="percent", stop=None, pct=320, maintenance=0.29)
             df = single_data(sp)
-            charged, found, rested = broker_and_costs_impacts(without_percents(sp), df)
+            charged, found = broker_and_costs_impacts(without_percents(sp), df)
             with self.subTest(seed=seed):
                 self.assertEqual(found, charged)
-                self.assertEqual(rested, 0)
             res = quiet(without_percents(sp).backtest, df, engine="python")
             liquidations += int((res.bars["exit_reason"] == engine_py.LIQUIDATION).sum())
         self.assertGreater(liquidations, 20)
 
     def test_impact_with_a_margin_series(self):
-        """A maintenance margin series, on and off a grid, with entries and liquidations on the same bar: the
-        level rebuilt from the rate the bars give (``maintenance / notional`` at the last close), or, when they
-        don't give it (a position opened on the bar), the rest of the bar's impact; never an error, every bar's
-        impacts summing to its ``impact``, on both engines. A constant ``maintenance_margin=`` is exact."""
-        same, grids, rested = 0, set(), 0
+        """A maintenance margin series that changes bar by bar (NaN and out-of-range values among it), given as an
+        input or as an expression of one, on and off a grid, with entries and liquidations on the same bar: every
+        liquidation level rebuilt at the rates the broker read, every fill's impact the Python broker's own, bit
+        for bit, and the same from the Rust engine's bars. A constant ``maintenance_margin=`` too."""
+        same, grids = 0, set()
+        series = (0.29, 0.02, 0.1, math.nan, 0.5)
         for seed in range(900, 940):
-            sp = dict(draw(seed), block="both", size="percent", stop=None, pct=320, maintenance=0.02, mseries=0.29)
-            df = single_data(sp)
-            s = without_percents(sp)
-            charged, found, r = broker_and_costs_impacts(s, df)
-            rested += r
-            with self.subTest(seed=seed):
-                np.testing.assert_allclose(found, charged, rtol=1e-9, atol=1e-9)
-                for engine in ("python", "rust"):
-                    res = quiet(s.backtest, df, engine=engine)
-                    got = res.costs()["impact"].sum()
-                    self.assertAlmostEqual(got, float(np.nansum(res.bars["impact"])), delta=1e-9 * max(1.0, got))
-            b = quiet(s.backtest, df, engine="python").bars
-            k = int(((b["exit_reason"] == engine_py.LIQUIDATION) & b["entry_price"].notna()).sum())
-            same += k
-            if k:
-                grids.add(sp["tick"])
+            for mexpr in (False, True):
+                sp = dict(draw(seed), block="both", size="percent", stop=None, pct=320, maintenance=0.02,
+                          mseries=series, mexpr=mexpr)
+                df = single_data(sp)
+                s = without_percents(sp)
+                charged, found = broker_and_costs_impacts(s, df)
+                with self.subTest(seed=seed, mexpr=mexpr):
+                    self.assertEqual(found, charged)
+                    want = quiet(s.backtest, df, engine="python").costs(exact=True)
+                    pd.testing.assert_frame_equal(quiet(s.backtest, df, engine="rust").costs(exact=True), want)
+                    if mexpr and seed < 905:  # a live warmup keeps them too
+                        pd.testing.assert_frame_equal(quiet(s.live(engine="python").warmup, df).costs(exact=True),
+                                                      want)
+                b = quiet(s.backtest, df, engine="python").bars
+                k = int(((b["exit_reason"] == engine_py.LIQUIDATION) & b["entry_price"].notna()).sum())
+                same += k
+                if k:
+                    grids.add(sp["tick"])
         self.assertGreater(same, 100)
-        self.assertGreater(rested, 0)
-        self.assertTrue({1.0, 0.25} <= grids)
-        for seed in range(900, 920):  # the series held constant in the strategy: every rate is known
+        self.assertTrue({1.0, 0.25, None} <= grids)
+        for seed in range(900, 920):  # a constant given to Orders
             sp = dict(draw(seed), block="both", size="percent", stop=None, pct=320, maintenance=0.02, mconst=0.29)
-            charged, found, r = broker_and_costs_impacts(without_percents(sp), single_data(sp))
+            charged, found = broker_and_costs_impacts(without_percents(sp), single_data(sp))
             with self.subTest(constant=seed):
                 self.assertEqual(found, charged)
-                self.assertEqual(r, 0)
+
+    def test_a_margin_series_on_panels(self):
+        """A panel with a maintenance margin series: each instrument's liquidations at the rates its own broker
+        read, the impacts the Python broker's own, from both engines and a live panel's warmup."""
+        same = 0
+        for seed in range(700, 712):
+            for mexpr in (False, True):
+                sp0 = dict(draw(seed), block="both", size="percent", stop=None, pct=320, maintenance=0.02,
+                           mseries=(0.29, 0.02, 0.1, math.nan), mexpr=mexpr)
+                df = panel_data(sp0)
+                n = df.index.get_level_values(1).nunique()
+                sp = dict(sp0, sleeves=n, capital=10_000.0 * n)
+                s = without_percents(sp)
+                charged, found = broker_and_costs_impacts(s, df)
+                with self.subTest(seed=seed, mexpr=mexpr):
+                    self.assertEqual(sorted(found), sorted(charged))
+                    want = quiet(s.backtest, df, engine="python").costs(exact=True)
+                    pd.testing.assert_frame_equal(quiet(s.backtest, df, engine="rust").costs(exact=True), want)
+                    if seed < 703:  # a live panel's warmup (no delisting at its last rows): its own bars' impact
+                        live = s.live(universe=sorted(set(df.index.get_level_values(1))), engine="python")
+                        res = quiet(live.warmup, df)
+                        got = float(sum(res.costs(exact=True)["impact"]))
+                        self.assertAlmostEqual(got, float(np.nansum(res.bars["impact"])), delta=1e-9 * max(1.0, got))
+                b = quiet(s.backtest, df, engine="python").bars
+                same += int(((b["exit_reason"] == engine_py.LIQUIDATION) & b["entry_price"].notna()).sum())
+        self.assertGreater(same, 10)
+
+    def test_a_wrong_impact_is_refused(self):
+        """A reconstruction whose impact is off (the broker's rule changed after the backtest) raises rather than
+        giving any fill the rest of its bar, with constant rates and under a margin series alike: off a grid by
+        1e-7 of each fill's impact; on a grid, where impact is charged in whole ticks, by half of it."""
+        from weir import orders
+        impact = engine_py.Broker._impact
+        series = dict(block="both", size="percent", stop=None, pct=320, maintenance=0.02,
+                      mseries=(0.29, 0.02, math.nan))
+        for seed, extra, by in ((11, dict(block="capacity"), 1e-7), (909, series, 1e-7),
+                                (3, dict(block="capacity"), 0.5), (901, series, 0.5)):
+            sp = dict(draw(seed), **extra)
+            self.assertEqual(sp["tick"] is None, by < 0.1)
+            s = without_percents(sp)
+            res = quiet(s.backtest, single_data(sp), engine="python")
+            self.assertGreater(float(np.nansum(res.bars["impact"])), 0.0)
+
+            def off(self, *a, by=by):
+                return impact(self, *a) * (1.0 + by)
+
+            with mock.patch.object(engine_py.Broker, "_impact", off), self.subTest(seed=seed):
+                with self.assertRaisesRegex(ValueError, "bug in Weir"):
+                    res.costs()
+        self.assertFalse(hasattr(orders._Impacts, "rested"))
 
     def test_impact_totals_on_panels(self):
         """Panels: each instrument's impact in res.costs() sums to its bars' impact."""
@@ -716,9 +776,9 @@ def without_percents(sp):
 
 def broker_and_costs_impacts(s, df):
     """(the Python broker's own impact money of each fill, in time order; the same as ``res.costs()`` finds it,
-    in its fills' order; how many fills it had to give the rest of a bar's impact)."""
+    in its fills' order)."""
     from weir import orders
-    charged, found, seen = [], [], set()
+    charged, found = [], []
     money, bar = engine_py.Broker._impact_money, orders._Impacts.bar
 
     def record(self, q, imp):
@@ -727,7 +787,6 @@ def broker_and_costs_impacts(s, df):
         return m
 
     def watch(self, t, fills):
-        seen.add(self)
         out = bar(self, t, fills)
         found.extend(out)
         return out
@@ -736,7 +795,7 @@ def broker_and_costs_impacts(s, df):
         res = quiet(s.backtest, df, engine="python")
     with mock.patch.object(orders._Impacts, "bar", watch):
         res.costs()
-    return charged, found, sum(x.rested for x in seen)
+    return charged, found
 
 
 class NegativePrices(unittest.TestCase):
