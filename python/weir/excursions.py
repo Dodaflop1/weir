@@ -1,0 +1,356 @@
+"""Trade excursions (LUC-118): for each closed trade, the worst price it reached against the position (the
+maximum adverse excursion, MAE) and the best in its favour (the maximum favourable excursion, MFE).
+
+They are results only, computed from the broker's columns, the trade table and the bars the broker read: nothing
+here changes a fill, the IR or a fingerprint. The definition is design 0036, §3.5's best and worst since the fill:
+
+- on the fill bar, the extremes of the intrabar polyline open -> E1 -> E2 -> close (§3.4, ``engine_py.tv_path``)
+  from the fill point on (``engine_py.path_best`` from the segment ``path_segment`` finds, as the broker's
+  ``best_price`` is taken): a fill at the open sees the whole bar, a limit or stop filled inside the bar only the
+  path after its level;
+- on later bars, the bar's high and low;
+- a bar without prices moves nothing;
+- for a short, best and worst swap (its MFE is the lowest price, its MAE the highest).
+
+A trade ends at its last exit fill, so its exit bar counts only the path up to that fill (``_held_until``):
+nothing for an exit at the open (a market exit, a reversal, a carried rest), the path up to the level for a stop, a
+target or a liquidation (the open itself on a gap), the whole path for a market-on-close. While the trade is open
+at a close, the running best and worst are exactly §3.5's.
+
+The fill points are the fills' prices before costs, as the broker found them (``orders._raw_price``, from the
+levels in force at the last close; a liquidation after an earlier fill on its bar from the level rebuilt as
+``orders._Impacts`` rebuilds it), so the excursions are prices before costs and their percents are of the fill
+price before costs. 0022 liquidates on the fill bar against both of its extremes, so a liquidation there can fire
+on an extreme from before the fill (design 0036, §3.4's last paragraph): the trade then held the path after the
+fill and lost at the liquidation's level, which ends its path. R is the distance from the entry price to the stop
+the trade had when it filled, priced from the fill (D9): with ``frozen=True`` the level the broker froze, else
+the stop read at the last close before the fill. Everything is computed in the broker's units (tick
+counts on a grid, so the path's tie rule compares whole ticks) and given back as prices.
+"""
+
+import math
+
+import numpy as np
+
+from . import engine_py
+from .engine_py import path_best, path_segment, tv_path  # the broker's own intrabar path (design 0036, §3.4-§3.5)
+
+def _plain(xs) -> str:
+    """Prices as plain numbers, for messages."""
+    return "(" + ", ".join(repr(float(x)) for x in xs) + ")"
+
+
+def _held_until(points, level, past=False) -> tuple:
+    """The points of a path held up to an exit at ``level``, that point included: the first point alone when the
+    exit is there (at the open, or a gap through a level), else up to the first segment that reaches ``level``.
+    ``past``: the exit may lie off the points (a liquidation on its fill bar, which design 0022 checks against
+    both of the bar's extremes, so it can fire on one from before the fill: design 0036, §3.4's last paragraph);
+    then every point, and the exit price last."""
+    if level == points[0]:
+        return tuple(points[:1])
+    for k in range(len(points) - 1):
+        a, b = points[k], points[k + 1]
+        if (a <= level <= b) if a <= b else (b <= level <= a):
+            return tuple(points[:k + 1]) + (level,)
+    if past:
+        return tuple(points) + (level,)
+    raise ValueError(f"excursions: the path {_plain(points)} never reaches the exit at {float(level)!r}; this is a "
+                     "bug in Weir")
+
+
+LEVELS = ("stop", "target", "entry_limit", "entry_stop", "liq_price")  # ``_raw_price``'s ``lv``, in its order
+COLUMNS = ("fill_price", "mae", "mfe", "mae_pct", "mfe_pct", "stop_distance", "mae_r", "mfe_r", "mae_bar",
+           "mfe_bar")
+KEYS = ("instrument", "entry_bar", "entry_time", "exit_bar", "exit_time", "side", "entry_price", "pnl")
+ARGS = ("entry", "exit", "stop", "target", "limit", "stop_level")  # the broker's order args ``table`` reads
+
+
+def table(b, inputs, strategy, trades):
+    """The excursions of one instrument's closed trades, a row per row of ``trades`` (its trade table), with the
+    same index: the trade's columns in ``KEYS`` it has, then ``COLUMNS``.
+
+    ``b``: the instrument's bars, column -> array in time order. ``inputs``: what the broker read of the data,
+    aligned with ``b`` (``orders._excursion_inputs``): ``ohlc``, the open, high, low and close in its units (tick
+    counts on a grid); its order args by name (``ARGS``: the entry, the exit, the stop, the target, the entry's
+    limit and stop levels), which give each trade's stop and target at its fill; and ``margin``, with a margin
+    series its args ``(initial, maintenance)``, which a liquidation's rebuilt level reads (None: constants or no
+    margin). Refuses data that clearly isn't the result's: a bar it traded that has no prices here, a position's
+    mark at a close that isn't the result's equity, or a fill outside its bar's low and high (other differences
+    can't be seen)."""
+    from . import orders
+
+    params = next(n for n in strategy.ir.nodes if n.op == "broker").params
+    tick = engine_py.broker_costs(params)["tick"]
+    o, h, l, c = (np.asarray(x, dtype=float) for x in inputs["ohlc"])
+    n = len(o)
+    col = (lambda k: np.asarray(b[k], dtype=float) if k in b else np.full(n, math.nan))  # noqa: E731
+    walk = [col(k) for k in orders._TRADE_COLUMNS + orders._EXIT_QTY_COLUMNS]
+    closed, _ = orders.walk_trades(*walk)
+    got = [(tr["entry_bar"], tr["fills"][-1][0]) for tr in closed]
+    want = list(zip(trades["entry_bar"].to_numpy().tolist(), trades["exit_bar"].to_numpy().tolist()))
+    if got != want:
+        raise ValueError("excursions: the bars' fills don't make the result's trades; this is a bug in Weir")
+    events = orders.fill_events(walk[0], walk[1], walk[3], walk[5], walk[8], walk[9])
+    walker = _Walker(params, tick, col, (o, h, l, c), inputs, events, strategy)
+    walker.check_marks()
+    rows = [walker.trade(tr) for tr in closed]
+    entry = trades["entry_price"].to_numpy(dtype=float)
+    side = trades["side"].to_numpy(dtype=float)
+    fill, mae, mfe, stop = (np.array([r[k] for r in rows], dtype=float) for k in range(4))
+    distance = np.abs(entry - stop)
+    distance[~(distance > 0.0)] = math.nan  # no stop at the fill, or none away from it
+    scale = np.abs(fill)
+    scale[scale == 0.0] = math.nan
+    out = trades[[k for k in KEYS if k in trades.columns]].copy()
+    out["fill_price"], out["mae"], out["mfe"] = fill, mae, mfe
+    out["mae_pct"] = 100.0 * (side * (mae - fill)) / scale
+    out["mfe_pct"] = 100.0 * (side * (mfe - fill)) / scale
+    out["stop_distance"] = distance
+    out["mae_r"] = (side * (mae - entry)) / distance
+    out["mfe_r"] = (side * (mfe - entry)) / distance
+    out["mae_bar"] = np.array([r[4] for r in rows], dtype=np.int64)
+    out["mfe_bar"] = np.array([r[5] for r in rows], dtype=np.int64)
+    return out
+
+
+class _Walker:
+    """Walks one instrument's trades over its bars (``table``)."""
+
+    def __init__(self, params, tick, col, ohlc, inputs, events, strategy):
+        from . import orders
+
+        self.tick, self.ticked = tick, bool(tick)
+        self.col = col
+        self.o, self.h, self.l, self.c = ohlc
+        self.args = {k: np.asarray(inputs[k], dtype=float) for k in ARGS}
+        self.events = events
+        self.lv = [col(k) for k in LEVELS]
+        self.qty, self.exit_qty, self.exit2_qty = col("entry_qty"), col("exit_qty"), col("exit2_qty")
+        self.entry_px, self.exit_px, self.exit2_px = col("entry_price"), col("exit_price"), col("exit2_price")
+        self.params, self.margin = params, inputs["margin"]
+        self.constants = orders._margin_constants(strategy.ir)
+        self.stepped = ~np.isnan(np.vstack(ohlc)).any(axis=0)
+        self.br = engine_py.Broker(params, overflow=engine_py._Overflow())  # its level and mark arithmetic
+        self.resting = self.br.entry_type != 0.0 or self.br.stop_type != 0.0
+
+    def units(self, x):
+        """A price from the bars, in the broker's units (``_Impacts.units``)."""
+        if not self.ticked or x != x:
+            return x
+        from fractions import Fraction
+        return float(round(Fraction(x) / Fraction(*self.tick)))
+
+    def price(self, x):
+        return engine_py.ticks_to_price(x, *self.tick) if self.ticked else x
+
+    def levels(self, t):
+        """The levels in force at bar ``t``'s open, in the broker's units: those of the last close."""
+        return [math.nan] * len(LEVELS) if t == 0 else [self.units(v[t - 1]) for v in self.lv]
+
+    def path(self, t):
+        return tv_path(self.o[t], self.h[t], self.l[t], self.c[t], self.ticked)
+
+    def check_marks(self) -> None:
+        """The data is the result's: every bar the broker stepped has prices here, and every position's mark at a
+        close, ``cash + money_move(position, close)`` in the broker's arithmetic, is the result's equity."""
+        eq, pos, cash, avg = (self.col(k) for k in ("equity", "position", "cash", "avg_price"))
+        missing = np.flatnonzero(~self.stepped & ~np.isnan(eq))
+        if len(missing):
+            raise ValueError(f"the data doesn't match the result: bar {int(missing[0])} has no prices here, but the "
+                             "result traded it")
+        w = pos * self.br.pv
+        if self.ticked:
+            p, q = self.tick
+            mark = cash + (w * ((self.c - np.round(avg * q / p)) * p)) / q
+        else:
+            mark = cash + w * (self.c - avg)
+        bad = np.flatnonzero((pos != 0.0) & self.stepped & ~np.isnan(eq) & (mark != eq))
+        if len(bad):
+            t = int(bad[0])
+            raise ValueError(f"the data doesn't match the result: bar {t}'s close {float(self.price(self.c[t]))!r} "
+                             f"marks its position at {float(mark[t])!r}, and the result's equity is {float(eq[t])!r}")
+
+    def check_fill(self, t, raw) -> None:
+        if not self.l[t] <= raw <= self.h[t]:
+            lo, hi = (float(self.price(x)) for x in (self.l[t], self.h[t]))
+            raise ValueError(f"the data doesn't match the result: fill at {float(self.price(raw))!r} outside bar "
+                             f"{t}'s low-high ({lo!r}-{hi!r})")
+
+    def trade(self, tr) -> tuple:
+        """(the fill price before costs, MAE, MFE, the stop at the decision, the bar of the MAE, of the MFE),
+        prices (NaN for no stop)."""
+        from . import orders
+
+        e, last = tr["entry_bar"], tr["fills"][-1]
+        x, slot, why = last[0], last[5], last[2]
+        side = 1.0 if self.qty[e] > 0.0 else -1.0
+        fill = raw = orders._raw_price(1, math.nan, side, self.o[e], self.c[e], self.levels(e))
+        self.check_fill(e, raw)
+        path = self.path(e)
+        seg = path_segment(path, raw)  # 0 for a fill at the open: the whole bar
+        if x == e:  # an exit on the fill bar: the path from the fill, up to the exit
+            path, seg = self._until((raw,) + path[seg + 1:], x, slot, why, side), 0
+        # each part's (highest, its bar, lowest, its bar), in time order: the fill bar, the bars between, the exit bar
+        parts = [(path_best(1.0, path, seg, raw), e, path_best(-1.0, path, seg, raw), e)]
+        stepped = np.flatnonzero(self.stepped[e + 1:x]) + (e + 1)
+        if len(stepped):
+            hs, ls = self.h[stepped], self.l[stepped]
+            i, j = int(np.argmax(hs)), int(np.argmin(ls))  # the first bar of each extreme
+            parts.append((hs[i], int(stepped[i]), ls[j], int(stepped[j])))
+        if x > e:
+            held = self._until(self.path(x), x, slot, why, side)
+            parts.append((path_best(1.0, held, 0, held[0]), x, path_best(-1.0, held, 0, held[0]), x))
+        hi, hi_bar, lo, lo_bar = parts[0]
+        for p_hi, p_hi_bar, p_lo, p_lo_bar in parts[1:]:  # a later part counts only where it goes strictly beyond
+            if p_hi > hi:
+                hi, hi_bar = p_hi, p_hi_bar
+            if p_lo < lo:
+                lo, lo_bar = p_lo, p_lo_bar
+        stop = self._decision_stop(e, side, fill)
+        fill, stop = self.price(fill), self.price(stop)
+        if side > 0.0:
+            return fill, self.price(lo), self.price(hi), stop, lo_bar, hi_bar
+        return fill, self.price(hi), self.price(lo), stop, hi_bar, lo_bar
+
+    def _until(self, points, t, slot, why, side):
+        """The part of bar ``t``'s path ``points`` (from its open, or from the fill on the fill bar) the trade
+        held, up to its last exit fill (``slot``, reason ``why``)."""
+        from . import orders
+
+        if why == engine_py.CLOSE:
+            return points
+        if why in (engine_py.EXIT, engine_py.REVERSE, engine_py.REST):
+            return points[:1]
+        lv = self.levels(t)
+        earlier = self._earlier_fills(t, slot)
+        if why == engine_py.LIQUIDATION and earlier:
+            lv[4] = self._rebuilt_liq(t, earlier)
+        elif why in (engine_py.STOP, engine_py.TARGET) and earlier:
+            # design 0036, D6: a bracket on its entry's bar acts at the levels decided with the entry, priced from
+            # the fill, which no column holds (the last close's are the previous trade's or none)
+            lv[0], lv[1] = self._entry_levels(t, side, points[0])
+        raw = orders._raw_price(slot, why, -side, points[0], self.c[t], lv)
+        if raw != raw:
+            raise ValueError(f"excursions: no level for the exit on bar {t}; this is a bug in Weir")
+        self.check_fill(t, raw)
+        # a liquidation after the bar's entry may have fired on an extreme from before the fill (0022's rule)
+        return _held_until(points, raw, past=why == engine_py.LIQUIDATION and bool(earlier))
+
+    def _entry_levels(self, e, side, raw) -> tuple:
+        """The stop and target a position filled at bar ``e`` (``raw`` before costs) starts with, as the broker
+        places them at the fill (``Broker._open``): from the values read at its decision close, the stop through
+        ``Broker._entry_stop`` (a trail's level behind the fill point), the target priced from the fill."""
+        j = self._decision_bar(e, side)
+        if j is None:
+            return math.nan, math.nan
+        br, fill = self.br, self.units(self.entry_px[e])
+        return (br._entry_stop(self.args["stop"][j], side, fill, raw),
+                br._level(br.target_mode, self.args["target"][j], side, fill, br._target_up(side)))
+
+    def _decision_stop(self, e, side, raw) -> float:
+        """The stop the broker applies to the trade that filled at bar ``e`` (``raw`` before costs), as known at its
+        fill, priced from the fill (design 0036, D9's R; ``Broker._entry_stop``: a trail's level behind the fill
+        point, NaN while it waits for its activation level), in the broker's units; NaN without one. With
+        ``frozen=True`` or ``exits_on_fill_bar=True`` it is the value the broker keeps with the order: the stop read
+        at the close that placed a resting entry (``_place_rest``), or at the last close with prices before a market
+        entry. Otherwise the stop read at the last close with prices before the fill, whenever the order was
+        placed (a level set at the fill bar's own close is never R, D9)."""
+        br = self.br
+        j = self._decision_bar(e, side) if br.frozen != 0.0 or br.fill_bar else self._last_close(e)
+        if j is None:
+            return math.nan
+        return br._entry_stop(self.args["stop"][j], side, self.units(self.entry_px[e]), raw)
+
+    def _last_close(self, e):
+        """The last close with prices before bar ``e`` (None if none)."""
+        stepped = np.flatnonzero(self.stepped[:e])
+        return int(stepped[-1]) if len(stepped) else None
+
+    def _decision_bar(self, e, side):
+        """The close that decided the entry filled at bar ``e`` (None if none is found): a market entry fills at
+        the open after the last close with prices; a resting one was placed at the last close with prices before
+        the fill that read an entry on its side and placed it: its levels were valid (a stop level finite, a limit
+        not NaN), it wasn't refused (a stop-limit's limit on the wrong side, W0955; a short that can't be borrowed,
+        0022 D9), and no capacity rest was in progress (0021 D5), so the order it left rests at that close."""
+        stepped = np.flatnonzero(self.stepped[:e])
+        if not len(stepped):
+            return None
+        if not self.resting:
+            return int(stepped[-1])  # a market entry: the last close before its fill
+        a = self.args
+        nxt, pos, nxt_exit = self.col("next_entry"), self.col("position"), self.col("next_exit")
+        refused = np.nan_to_num(self.col("stop_limit_refused")) + np.nan_to_num(self.col("borrow_refused"))
+        for j in stepped[::-1]:
+            if not (a["entry"][j] > 0.0 if side > 0.0 else a["entry"][j] < 0.0) or nxt[j] != side or refused[j]:
+                continue
+            if self.br.stop_type != 0.0 and not abs(a["stop_level"][j]) < math.inf:
+                continue
+            if self.br.entry_type != 0.0 and a["limit"][j] != a["limit"][j]:
+                continue
+            exiting = self.br.capacity and pos[j] != 0.0 and nxt_exit[j] != 0.0 and not (
+                a["exit"][j] == a["exit"][j] and a["exit"][j] != 0.0)
+            if not exiting:
+                return int(j)
+        return None
+
+    def _earlier_fills(self, t, slot) -> list:
+        """The fills of bar ``t`` before the one in ``slot``, in time order, as ``(slot, units, price)``; exits due
+        that filled nothing are left out."""
+        out = []
+        for u, s in self.events:
+            if u != t:
+                continue
+            if s == slot:
+                break
+            if s == 1:
+                out.append((1, self.qty[t], self.entry_px[t]))
+            else:
+                px, q = (self.exit_px[t], self.exit_qty[t]) if s == 0 else (self.exit2_px[t], self.exit2_qty[t])
+                if px == px:
+                    out.append((s, q, px))
+        return out
+
+    def _rebuilt_liq(self, t, earlier) -> float:
+        """The liquidation level after bar ``t``'s earlier fills, as ``_Impacts.bar`` rebuilds it: the position,
+        average and cash of the last close, the earlier fills replayed, at the margin rates read at the last close
+        with prices (before the first, the constants)."""
+        from . import orders
+
+        br = engine_py.Broker(self.params, overflow=engine_py._Overflow())
+        scratch = [0.0] * len(engine_py.broker_output_names(self.params))
+        if self.constants is not None:
+            br._rates(*self.constants, scratch)
+        else:
+            j = np.flatnonzero(self.stepped[:t])
+            if len(j):
+                br._rates(self.margin[0][j[-1]], self.margin[1][j[-1]], scratch)
+        p = t - 1
+        if p >= 0:
+            br.qty, br.avg, br.cash = self.col("position")[p], self.units(self.col("avg_price")[p]), self.col("cash")[p]
+        else:
+            br.qty, br.avg, br.cash = 0.0, math.nan, 0.0
+        for s, q, px in earlier:
+            if s != 1 and q != q:  # an exit without a quantity closes the whole position
+                q = -br.qty
+            orders._replay_fill(br, s, q, self.units(px))
+        return br._liq_level(br.m_l, br.m_s)
+
+
+def summary(excursions):
+    """Medians of an excursion table (``table``) for all its trades, the winners (``pnl > 0``) and the losers
+    (``pnl < 0``): one row each, with the number of trades and the median MAE and MFE as a percent of the fill
+    price and in R (NaN medians where no trade has a stop distance)."""
+    import pandas as pd
+
+    pnl = excursions["pnl"].to_numpy(dtype=float)
+    groups = {"all": np.ones(len(pnl), dtype=bool), "winners": pnl > 0.0, "losers": pnl < 0.0}
+    rows = {}
+    for name, keep in groups.items():
+        part = excursions[keep]
+        row = {"trades": int(keep.sum())}
+        for k in ("mae_pct", "mfe_pct", "mae_r", "mfe_r"):
+            v = part[k].to_numpy(dtype=float)
+            v = v[~np.isnan(v)]
+            row[f"median_{k}"] = float(np.median(v)) if len(v) else math.nan
+        rows[name] = row
+    return pd.DataFrame.from_dict(rows, orient="index")

@@ -1699,6 +1699,18 @@ def _raw_price(slot, reason, side, o, c, lv) -> float:
     return o if hit is not None else level
 
 
+def _replay_fill(br, slot, q, fill) -> None:
+    """Replays one fill of ``q`` units at ``fill`` (after costs, in the broker's units) on a scratch broker's
+    position, average and cash, as the broker made it: an entry (``slot`` 1) opens the position, an exit adds its
+    (negative for a long) quantity. What a liquidation level rebuilt after the bar's earlier fills reads."""
+    if slot == 1:
+        br.cash = br.cash - br._comm(q, fill)
+        br.qty, br.avg = q, fill
+    else:
+        br.cash = br.cash + (br._money_move(-q, fill) - br._comm(q, fill))
+        br.qty = 0.0 if q == -br.qty else br.qty + q
+
+
 def _at_open(slot, reason, raw, o) -> bool:
     """Whether a fill reads the open reference volume (0021, D1): a market entry, an exit at the open (a plain
     exit, a reversal's close leg, a carried rest), or a level filled at the open on a gap; never a
@@ -1806,15 +1818,10 @@ class _Impacts:
                 raise ValueError(f"res.costs(): fill {k} on bar {t} (price {px!r}) doesn't follow the broker's "
                                  "impact rules; this is a bug in Weir")
             out.append(money)
-            fill = px if self.tick is None else self.units(px)
-            if slot == 1:  # replay the fill on the broker's state: the next liquidation level reads it
-                br.cash = br.cash - br._comm(q, fill)
-                br.qty, br.avg = q, fill
-                if raw != o:
-                    start = raw
-            else:
-                br.cash = br.cash + (br._money_move(-q, fill) - br._comm(q, fill))
-                br.qty = 0.0 if q == -br.qty else br.qty + q
+            # replay the fill on the broker's state: the next liquidation level reads it
+            _replay_fill(br, slot, q, px if self.tick is None else self.units(px))
+            if slot == 1 and raw != o:
+                start = raw
         if total != b["impact"][t]:
             raise ValueError(f"res.costs(): the impacts of bar {t}'s fills sum to {total!r}, not the broker's "
                              f"{b['impact'][t]!r}; this is a bug in Weir")
@@ -2167,6 +2174,33 @@ def _quietly(fn, *args):
         return fn(*args)
 
 
+def _excursion_inputs(strategy, layout, bars) -> dict:
+    """What ``excursions.table`` reads of the data a result ran on, made again from ``layout``, in its rows' order:
+    the open, high, low and close the broker read (``ohlc``, in its units), its order args (``excursions.ARGS``:
+    the entry, the exit, the stop, the entry's limit and stop levels; NaN for one the broker hasn't), and with a
+    margin series its margin args (``margin``, else None). Refuses data whose rows aren't the result's ``bars``'."""
+    from . import excursions
+    ir = strategy.ir
+    blocks = _broker_blocks(ir)
+    series = engine_py.FLAG_MARGIN in blocks and _margin_constants(ir) is None
+    positions = [0, 1, 2, 3, 4, 5, 6, 7, 8]  # open, high, low, close, entry, exit, stop, target, limit (``step``)
+    if engine_py.FLAG_ENTRY_ORDERS in blocks:
+        positions.append(blocks[engine_py.FLAG_ENTRY_ORDERS][1])  # the entry's stop level (design 0036)
+    if series:
+        a = blocks[engine_py.FLAG_MARGIN][1]
+        positions += [a, a + 1]
+    cols, _ = _broker_arg_values(ir, layout, tuple(positions))
+    index = layout.index if layout.long is None else layout.long.index
+    if cols.shape[1] != len(bars):
+        raise ValueError(f"excursions need the data the backtest ran on: this data has {cols.shape[1]} rows, the "
+                         f"result {len(bars)}")
+    if index is not None and not index.equals(bars.index):
+        raise ValueError("excursions need the data the backtest ran on: this data's index isn't the result's")
+    out = dict(zip(excursions.ARGS[:5], cols[4:9]), ohlc=cols[:4], margin=(cols[-2], cols[-1]) if series else None)
+    out["stop_level"] = cols[9] if engine_py.FLAG_ENTRY_ORDERS in blocks else np.full(cols.shape[1], math.nan)
+    return out
+
+
 def _broker_blocks(ir) -> dict:
     return engine_py.broker_blocks(next(n for n in ir.nodes if n.op == "broker").params)
 
@@ -2188,10 +2222,21 @@ def _margin_values(ir, layout, engine=None) -> tuple:
     on ``layout``, in its rows' order (a panel's long rows). A constant or an input is read as it is; anything
     else runs the part of the program it reads (``_sub_ir``) on ``engine``, the engine the run used (the module,
     or None for Python), so its values are the ones the broker read."""
-    from . import panel
     br = next(n for n in ir.nodes if n.op == "broker")
     a = engine_py.broker_blocks(br.params)[engine_py.FLAG_MARGIN][1]
-    want = [br.args[j] for j in (0, 1, 2, 3)] + [br.args[a], br.args[a + 1]]
+    cols, sub = _broker_arg_values(ir, layout, (0, 1, 2, 3, a, a + 1), engine)
+    stepped = np.all(~np.isnan(cols[:4]), axis=0)
+    return (cols[4].copy(), cols[5].copy(), stepped), sub
+
+
+def _broker_arg_values(ir, layout, positions, engine=None) -> tuple:
+    """(the broker's args at ``positions`` (indices into its arg list), one row each, every bar's, in ``layout``'s
+    rows' order (a panel's long rows); the sub-program that computed them, or None). A constant or an input is
+    read as it is; anything else runs the part of the program it reads (``_sub_ir``) on ``engine`` (the module, or
+    None for Python). Args 0 to 3 are the open, high, low and close the broker read, in its units."""
+    from . import panel
+    br = next(n for n in ir.nodes if n.op == "broker")
+    want = [br.args[j] for j in positions]
     cells = None if layout.kind is None else layout.engine[2]
     n = len(layout.arrays[0])
     values, run = {}, []
@@ -2215,9 +2260,7 @@ def _margin_values(ir, layout, engine=None) -> tuple:
             T, N = layout.g.shape
             out = program.batch_panel_long(layout.arrays, t, lane, N, T, None, **ev)
         values.update(zip(run, np.asarray(out, dtype=float)))
-    cols = panel.from_engine(np.vstack([values[i] for i in want]), cells)
-    stepped = np.all(~np.isnan(cols[:4]), axis=0)
-    return (cols[4].copy(), cols[5].copy(), stepped), sub
+    return panel.from_engine(np.vstack([values[i] for i in want]), cells), sub
 
 
 def _sub_ir(ir, outputs):
@@ -2503,6 +2546,44 @@ class Result(Tables):
         fee isn't among them: ``res.margin`` reports it."""
         return cost_table(self.bars, self.strategy, self._prices, exact)
 
+    def excursions(self, data=None, **cols):
+        """How far each closed trade went against the position and in its favour (LUC-118): a row per row of
+        ``trades``, with the same index, giving the trade (``entry_bar``, ``exit_bar``, their times when the bars
+        have them, ``side``, ``entry_price``, ``pnl``), then:
+
+        - ``fill_price``: the entry's fill price before costs (the open, or the level a limit or stop filled at);
+        - ``mae`` and ``mfe``: the worst and best prices the trade reached while it was open (prices before
+          costs, as the bars traded them);
+        - ``mae_pct`` and ``mfe_pct``: the moves from ``fill_price`` to them, as a percent of it, positive in the
+          trade's favour, so ``mae_pct`` is at most 0;
+        - ``stop_distance``: the trade's initial risk per unit, the distance from ``entry_price`` to the stop it
+          had when it filled, priced from the fill (design 0036, D9's R): with ``frozen=True`` the level the broker
+          froze, else the stop read at the last close before the fill; a stop that later trails or moves doesn't
+          change it. NaN without a stop then; ``mae_r`` and ``mfe_r``: the moves from
+          ``entry_price`` in multiples of it (``mae_r`` at most 0);
+        - ``mae_bar`` and ``mfe_bar``: the bars each was first reached on.
+
+        The prices are design 0036, §3.5's worst and best since the fill: on the fill bar, the extremes of the
+        intrabar path (open, the extreme nearer the open, the other, close) from the fill on; on later bars, the
+        high and low; on the exit bar, the path up to the exit (nothing after an exit at the open, the path up to
+        the level for a stop, target or liquidation, the whole bar for a market-on-close; a liquidation on the fill
+        bar that fired on an extreme from before the fill adds its level). A short's worst is its highest price.
+        ``data`` (and ``**cols``) is the data the backtest ran on, since a result keeps no highs or lows. Data that
+        clearly doesn't match the result (its closes don't mark the positions at the result's equity, a bar it
+        traded has no prices, or a fill falls outside its bar) is refused; other differences, such as a held bar
+        made wider with the same close, can't be caught."""
+        from . import excursions
+        layout = _quietly(self.strategy._prepare_single, data, cols)
+        inputs = _excursion_inputs(self.strategy, layout, self.bars)
+        b = {k: self.bars[k].to_numpy() for k in self.bars.columns}
+        return excursions.table(b, inputs, self.strategy, self.trades)
+
+    def excursion_summary(self, data=None, **cols):
+        """The medians of ``excursions()`` for all trades, the winners and the losers (``weir.excursions.summary``):
+        how far winners typically went against the trade, and losers in its favour."""
+        from . import excursions
+        return excursions.summary(self.excursions(data, **cols))
+
     @property
     def margin(self) -> dict | None:
         """Design 0022's counts and financing totals for a strategy with margin or financing
@@ -2632,6 +2713,32 @@ class PanelResult(Tables):
         frames = [self.instrument(n).costs(exact).assign(instrument=n) for n in self.instruments]
         out = pd.concat(frames, ignore_index=True)
         return out[["instrument"] + [c for c in out.columns if c != "instrument"]]
+
+    def excursions(self, data=None, **cols):
+        """``Result.excursions()`` for every instrument's closed trades, a row per row of ``trades`` (with its
+        ``instrument``), from the panel the backtest ran on (``data``)."""
+        import pandas as pd
+        from . import excursions
+        s = self.strategy
+        kind = panel.kind(data, s._bar_cols(cols))
+        if kind is None:
+            raise TypeError(f"`{s.name}`: a panel result's excursions need the panel the backtest ran on")
+        layout = _quietly(s._prepare_panel, kind, data, cols)
+        inputs = _excursion_inputs(s, layout, self.bars)
+        names = self.trades["instrument"].to_numpy()
+        frames = []
+        for name in self.instruments:
+            rows = self._rows[name]
+            b = {k: self.bars[k].to_numpy()[rows] for k in self.bars.columns if k not in ACCOUNT_OUTPUTS}
+            lane = {k: None if v is None else (tuple(x[rows] for x in v) if k == "margin" else v[..., rows])
+                    for k, v in inputs.items()}
+            frames.append(excursions.table(b, lane, s, self.trades[names == name]))
+        return pd.concat(frames).sort_index()  # every instrument's rows, back in the trade table's order
+
+    def excursion_summary(self, data=None, **cols):
+        """``Result.excursion_summary()`` over every instrument's trades."""
+        from . import excursions
+        return excursions.summary(self.excursions(data, **cols))
 
     @property
     def capacity(self) -> dict | None:
