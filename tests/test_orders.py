@@ -875,6 +875,12 @@ class RustBroker(unittest.TestCase):
 
 
 # --- replay: live intents through an independent matcher --------------------------------
+def tv_polyline(o, h, l, c):
+    """TradingView's path inside a bar, written from its rules with no code of the broker's: O -> H -> L -> C
+    when the open is strictly nearer the high, else O -> L -> H -> C (pass tick counts to compare in ticks)."""
+    return [o, h, l, c] if (h - o) < (o - l) else [o, l, h, c]
+
+
 def naive_replay(df, steps, adv):
     """Execute each bar's live intents on the next bar, written straight from
     TradingView's rules and sharing no code with the broker. The price path
@@ -908,7 +914,7 @@ def naive_replay(df, steps, adv):
     for t in range(len(o)):
         if np.isnan([o[t], h[t], l[t], c[t]]).any():
             continue  # no trading on a bar without prices; orders stay working
-        path = [o[t], h[t], l[t], c[t]] if (h[t] - o[t]) < (o[t] - l[t]) else [o[t], l[t], h[t], c[t]]
+        path = tv_polyline(o[t], h[t], l[t], c[t])
         market = [x for x in working if x["type"] == "market"]
         if market and market[0]["reason"] == "entry":
             if side:
