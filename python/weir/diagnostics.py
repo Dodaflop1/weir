@@ -376,7 +376,13 @@ limit)`), since a market entry fills at the next open and never rests; and a
 `stop_limit(stop, limit)` whose levels and entry side are constants must have
 its limit on the right side of its stop (at or above it for a buy, at or
 below it for a sell). With series, a stop-limit on the wrong side is caught
-bar by bar instead (W0955).""",
+bar by bar instead (W0955).
+
+Phase 2's options are checked the same way: `exits_on_fill_bar=` is `True`
+or `False`; a `trail(distance)` given as a constant (or `from_entry(r)` with
+a constant `r`) has a distance of at least 0; `Breakeven(moves=)` is
+`"stop"` or `"target"`, and `moves="target"` (today's `breakeven=level`,
+which pins the target) takes no offset.""",
     "W0301": """Invalid window or lag.
 
 Windows and lags must be constants known at compile time: a whole number of
@@ -442,6 +448,11 @@ would close the position and open the other side intrabar, which needs a fill
 rule for the bracket and the limit in one bar (design 0016, §3.4), and a
 reversing stop would put the old position's bracket and the new entry on one
 intrabar path (design 0036, D1). Use a market entry to reverse.
+`stop=trail(distance)` is a trailing stop (design 0036, D7); `trail()` is
+never a target, and `risk()` sizing can't use a trail with `activate=`,
+which has no stop until it activates. `exits_on_fill_bar=True` with
+`"reverse"` is refused with `capacity=` (a reversal, a capped stop of the new
+position and a market-on-close for its rest would be three exits in a bar).
 
 `when_in_position="reverse"` works with `exit_on_close=` and with sleeves (a
 delisting is a market-on-close exit): a bar can then reverse at the open and

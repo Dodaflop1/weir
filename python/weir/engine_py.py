@@ -2835,6 +2835,18 @@ def make_multi(node, overflow=None):
 # `entry_bars_left` (the bars a resting entry may still fill on, NaN without
 # `expire`) and `stop_limit_refused` (W0955: a stop-limit with its limit on the
 # wrong side of its stop, placed nothing on this bar).
+#
+# A broker with trade management (design 0036, phase 2) sets bit 9 of the flag
+# word, the management bit. Its block's params are `exits_on_fill_bar` (0 or
+# 1), the trail flag (1: the `stop` arg is a trailing distance, in the form the
+# stop mode gives: 1 a float price, 2 `from_entry(r)`, a fraction of the fill
+# price, 3 in ticks), the activation level's mode (0 none, else as a bracket's),
+# the breakeven-moves-the-stop flag (1: the break-even trigger floors the stop
+# instead of pinning the target) and the breakeven offset's mode (0 none: the
+# floor is the entry price itself, else as a bracket's); its args the
+# activation level and the offset; its outputs `best_price` (the most
+# favourable price since the fill, NaN while flat) and `stop_floor` (the
+# breakeven floor once triggered, else NaN).
 BROKER_OUTPUTS = ("position", "avg_price", "cash", "equity", "entry_price", "exit_price", "exit_reason",
                   "trade_pnl", "next_entry", "next_exit", "stop", "target", "entry_qty", "entry_limit", "on_close",
                   "exit2_price", "exit2_reason", "exit2_pnl", "entry_req", "exit_qty", "exit2_qty", "impact",
@@ -2847,17 +2859,24 @@ REVERSING_LIMIT = ("a reversing limit entry is not supported: use when_in_positi
                    "(design 0016, §3.4)")
 REVERSING_STOP = ("a reversing stop entry is not supported: use when_in_position=\"ignore\", or a market entry "
                   "(design 0036, D1)")
+FILL_BAR_REVERSE_CAPACITY = ("fill-bar brackets with \"reverse\" are not supported with capacity: a reversal, a capped "
+                             "stop on the new position and a market-on-close would be three exits in one bar (design "
+                             "0036, D6)")
 # The broker flag word (design 0022, §5.1): param 17 when present. Bit 0 is capacity (design 0021), bit 2 margin
 # and bit 3 financing (design 0022); bits 1 and 4 belong to design 0020, 5 and 6 are reserved for design 0026;
 # bit 7 is the entry orders of design 0036 (stop and stop-limit entries, expiry, cancel); bit 8 the percent costs
-# of design 0039 (`slippage_pct`, `half_spread_pct`).
+# of design 0039 (`slippage_pct`, `half_spread_pct`); bit 9 design 0036's trade management (phase 2).
 FLAG_WORD, FLAG_CAPACITY, FLAG_MARGIN, FLAG_FINANCING, FLAG_ENTRY_ORDERS, FLAG_PERCENT_COSTS = 17, 1, 4, 8, 128, 256
-FLAG_KNOWN = FLAG_CAPACITY | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS | FLAG_PERCENT_COSTS
-FLAG_RESERVED = ~((1 << 9) - 1)  # bits 9 and up must be 0 (bits 1, 4, 5 and 6 belong to designs 0020 and 0026)
+FLAG_MANAGEMENT = 512  # bit 9: design 0036's trade management (fill-bar brackets, `trail()`, `Breakeven(moves="stop")`)
+FLAG_KNOWN = FLAG_CAPACITY | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS | FLAG_PERCENT_COSTS | FLAG_MANAGEMENT
+FLAG_RESERVED = ~((1 << 10) - 1)  # bits 10 and up must be 0 (bits 1, 4, 5 and 6 belong to designs 0020 and 0026)
+FLAG_ORDER = (FLAG_CAPACITY, FLAG_MARGIN, FLAG_FINANCING, FLAG_ENTRY_ORDERS, FLAG_PERCENT_COSTS, FLAG_MANAGEMENT)
 CAPACITY_PARAMS = 21             # 15 + the tick pair + the flag word + 3
 # design 0022 (§5.1): each set bit's params, args and outputs follow in bit order
-BLOCK_PARAMS = {FLAG_CAPACITY: 3, FLAG_MARGIN: 6, FLAG_FINANCING: 5, FLAG_ENTRY_ORDERS: 2, FLAG_PERCENT_COSTS: 4}
-BLOCK_ARGS = {FLAG_CAPACITY: 3, FLAG_MARGIN: 2, FLAG_FINANCING: 3, FLAG_ENTRY_ORDERS: 2, FLAG_PERCENT_COSTS: 0}
+BLOCK_PARAMS = {FLAG_CAPACITY: 3, FLAG_MARGIN: 6, FLAG_FINANCING: 5, FLAG_ENTRY_ORDERS: 2, FLAG_PERCENT_COSTS: 4,
+                FLAG_MANAGEMENT: 5}
+BLOCK_ARGS = {FLAG_CAPACITY: 3, FLAG_MARGIN: 2, FLAG_FINANCING: 3, FLAG_ENTRY_ORDERS: 2, FLAG_PERCENT_COSTS: 0,
+              FLAG_MANAGEMENT: 2}
 CAPACITY_OUTPUT_NAMES = BROKER_OUTPUTS[18:22]
 # margin (bit 2): the level for the next bar, the requirement at the close, and per-bar counts: an entry cut by
 # initial margin (W0914), a margin series value clamped (W0916), the deficit forgiven (deficit="forgive")
@@ -2874,6 +2893,9 @@ MAX_EXPIRE = 1 << 16  # design 0036, D3: 1 <= expire <= 2^16
 # fill's impact per unit (a price, before a tick grid's round-up). Only brokers with the bit have these columns.
 ADVERSE_OUTPUT_NAMES = ("entry_adverse", "exit_adverse", "exit2_adverse")
 IMPACT_OUTPUT_NAMES = ("entry_impact", "exit_impact", "exit2_impact")
+# trade management (bit 9, design 0036 phase 2): the most favourable price since the fill (the trail's anchor,
+# §3.5) and the breakeven floor (D8). Only brokers with the bit have these columns.
+MANAGEMENT_OUTPUT_NAMES = ("best_price", "stop_floor")
 FIRST_BLOCK_PARAM = 18
 YEAR_US_BROKER = 365.25 * 86_400_000_000.0  # design 0015's YEAR, shared by design 0022's accruals
 MIN_INITIAL = 1e-6                          # design 0022, §3.1: the smallest initial rate a series may give
@@ -2913,11 +2935,25 @@ def broker_percent_costs(params) -> bool:
     return bool(broker_flags(params) & FLAG_PERCENT_COSTS)
 
 
+def broker_management(params) -> bool:
+    """Whether a broker has trade management: fill-bar brackets, a trailing stop or a breakeven that moves the
+    stop (design 0036, phase 2: flag bit 9)."""
+    return bool(broker_flags(params) & FLAG_MANAGEMENT)
+
+
+def broker_fill_bar(params) -> bool:
+    """Whether a broker's brackets act on their entry's fill bar (design 0036, D6: the management block's first
+    param)."""
+    if not broker_management(params):
+        return False
+    return float(params[broker_blocks(params)[FLAG_MANAGEMENT][0]]) == 1.0
+
+
 def broker_blocks(params) -> dict:
     """{bit: (first param, first arg)} for each set bit of the flag word, in bit order (design 0022, §5.1)."""
     flags = broker_flags(params)
     out, p, a = {}, FIRST_BLOCK_PARAM, 11
-    for bit in (FLAG_CAPACITY, FLAG_MARGIN, FLAG_FINANCING, FLAG_ENTRY_ORDERS, FLAG_PERCENT_COSTS):
+    for bit in FLAG_ORDER:
         if flags & bit:
             out[bit] = (p, a)
             p, a = p + BLOCK_PARAMS[bit], a + BLOCK_ARGS[bit]
@@ -2937,10 +2973,12 @@ def broker_two_exits(params) -> bool:
     in), or a capacity broker (design 0021, §3.5: a carried rest and a
     market-on-close are two exits even without reversals), or a reversing
     broker with margin (design 0022, D14: a reversal at the open and a
-    liquidation of the new position intrabar)."""
+    liquidation of the new position intrabar), or a reversing broker whose
+    brackets act on the fill bar (design 0036, D6: a reversal at the open and
+    a stop or target of the new position intrabar)."""
     reverse = float(params[0]) == 1.0
     return ((reverse and float(params[14]) != 0.0) or broker_capacity(params)
-            or (reverse and broker_margin(params)))
+            or (reverse and broker_margin(params)) or (reverse and broker_fill_bar(params)))
 
 
 def broker_output_names(params) -> tuple:
@@ -2958,12 +2996,15 @@ def broker_output_names(params) -> tuple:
         names += ADVERSE_OUTPUT_NAMES[:3 if broker_two_exits(params) else 2]
         if broker_capacity(params):  # a capacity broker always has two exit slots
             names += IMPACT_OUTPUT_NAMES
+    if broker_management(params):
+        names += MANAGEMENT_OUTPUT_NAMES
     return names
 
 
 def broker_outputs(params) -> int:
     """The broker's output count: 15 or 18 (two exit slots), plus 4 with capacity, 5 with margin, 4 with
-    financing, 3 with entry orders, and one per slot (2 or 3) with percent costs, 3 more with capacity too."""
+    financing, 3 with entry orders, one per slot (2 or 3) with percent costs (3 more with capacity too), and 2
+    with trade management."""
     if not broker_flags(params):
         return TWO_EXIT_OUTPUTS if broker_two_exits(params) else ONE_EXIT_OUTPUTS
     return len(broker_output_names(params))
@@ -2972,13 +3013,15 @@ def broker_outputs(params) -> int:
 def after_entry_mask(reasons):
     """``after_entry`` on an array of exit reasons."""
     import numpy as np
-    return np.isin(np.asarray(reasons, dtype=float), (CLOSE, LIQUIDATION))
+    return np.isin(np.asarray(reasons, dtype=float), (CLOSE, LIQUIDATION, STOP, TARGET))
 
 
 def after_entry(reason) -> bool:
     """Whether an exit in slot 1 comes after the bar's entry (design 0022, §3.2): a market-on-close, which fills
-    at the close, or a liquidation, which (in a bar with an entry) is always of the new position."""
-    return reason == CLOSE or reason == LIQUIDATION
+    at the close, a liquidation, which (in a bar with an entry) is always of the new position, or a stop or a
+    target, which in a bar with an entry can only be a fill-bar bracket (design 0036, D6: without it brackets
+    never act on an entry's bar, and a reversal puts `reverse` in slot 1)."""
+    return reason == CLOSE or reason == LIQUIDATION or reason == STOP or reason == TARGET
 
 
 def tv_exit_fill(side, o, h, l, stop, target, ticked=False):
@@ -3009,6 +3052,62 @@ def tv_exit_fill(side, o, h, l, stop, target, ticked=False):
     if hit_t:
         return target, TARGET
     return None, 0.0
+
+
+def tv_path(o, h, l, c, ticked=False) -> tuple:
+    """TradingView's intrabar path (design 0036, §3.4): open -> the extreme nearer the open -> the other extreme ->
+    close, with the high first only when it is strictly nearer (``tv_exit_fill``'s tie rule; in ticks on a grid)."""
+    high_first = (int(h) - int(o) < int(o) - int(l)) if ticked else (h - o) < (o - l)
+    return (o, h, l, c) if high_first else (o, l, h, c)
+
+
+def path_segment(path, level) -> int:
+    """The first segment of ``path`` (``k``: from point ``k`` to ``k + 1``) that reaches ``level``: where an entry
+    filled inside the bar at ``level`` filled (§3.4). A level the path never reaches is on the last segment."""
+    for k in range(3):
+        a, b = path[k], path[k + 1]
+        if (a <= level <= b) if a <= b else (b <= level <= a):
+            return k
+    return 2
+
+
+def path_exit(side, path, seg, start, stop, target):
+    """The first bracket level a position on ``side`` reaches along ``path`` from ``start`` on segment ``seg``
+    (design 0036, §3.4): a level already passed at ``start`` fills there (the stop checked first, as
+    ``tv_exit_fill`` checks a gap), a level reached later fills at the level. From the open (segment 0) it is
+    ``tv_exit_fill``. Returns (price, reason) or (None, 0.0)."""
+    has_s, has_t = not (_isnan(stop) or math.isinf(stop)), not (_isnan(target) or math.isinf(target))
+    if side > 0:
+        if has_s and start <= stop:
+            return start, STOP
+        if has_t and start >= target:
+            return start, TARGET
+    else:
+        if has_s and start >= stop:
+            return start, STOP
+        if has_t and start <= target:
+            return start, TARGET
+    a = start
+    for b in path[seg + 1:]:
+        if b < a:  # a fall: a long's stop, a short's target
+            if side > 0 and has_s and b <= stop:
+                return stop, STOP
+            if side < 0 and has_t and b <= target:
+                return target, TARGET
+        elif b > a:  # a rise: a long's target, a short's stop
+            if side > 0 and has_t and b >= target:
+                return target, TARGET
+            if side < 0 and has_s and b >= stop:
+                return stop, STOP
+        a = b
+    return None, 0.0
+
+
+def path_best(side, path, seg, start):
+    """The most favourable price of ``path`` from ``start`` on segment ``seg`` on (§3.5): the highest for a long,
+    the lowest for a short."""
+    pts = (start,) + tuple(path[seg + 1:])
+    return max(pts) if side > 0 else min(pts)
 
 
 def cost_ticks(x, tick) -> float:
@@ -3103,6 +3202,20 @@ class Broker:
     included, is an output, and with capacity each slot's impact per unit
     (a price, before the round-up), so ``res.costs()`` needs only the bars.
 
+    Trade management (design 0036, phase 2, flag bit 9). With
+    ``exits_on_fill_bar`` (D6) the brackets act from the entry's fill on, along
+    TradingView's intrabar path (``tv_path``: open, the extreme nearer the
+    open, the other extreme, close), at the levels decided with the entry and
+    priced from the fill, as ``frozen`` places them; an entry at the open
+    checks the whole bar, one filled inside it only the path after its fill.
+    A trailing stop (D7) is the best price since the fill (``path_best`` on
+    the fill bar, the bar's extreme after it) less the distance, recomputed at
+    each close and never loosened; with an activation level it starts at the
+    first close whose bar traded beyond that level. ``Breakeven(moves="stop")``
+    (D8): once a bar trades beyond the trigger in the trade's favour (on the
+    fill bar, the path after the fill), the stop is floored at the entry
+    price plus the offset for the rest of the trade.
+
     The arithmetic order (``gross = (qty * pv) * (px - avg)``, ``pnl = gross -
     commission``) is part of the specification: the Rust kernel mirrors it."""
 
@@ -3116,6 +3229,7 @@ class Broker:
                              "(financing, design 0022), 7 (entry orders, design 0036) and 8 (percent costs, design "
                              "0039) are supported")
         self.capacity = bool(flags & FLAG_CAPACITY)
+        self.management = bool(flags & FLAG_MANAGEMENT)
         self.margin = bool(flags & FLAG_MARGIN)
         self.financing = bool(flags & FLAG_FINANCING)
         self.entry_orders = bool(flags & FLAG_ENTRY_ORDERS)
@@ -3171,6 +3285,22 @@ class Broker:
                 raise ValueError(f"broker: invalid off-grid costs {a_s}, {a_h} (finite, at least 0, and only on a "
                                  "tick grid)")
             self.fsum, self.off = fs + fh, a_s + a_h
+        # design 0036, phase 2: fill-bar brackets, the trail (the `stop` arg is then a distance) and its activation
+        # level's mode, a breakeven that moves the stop and its offset's mode
+        self.fill_bar = self.trail = self.be_stop = False
+        self.act_mode = self.off_mode = 0.0
+        if self.management:
+            at = self.blocks[FLAG_MANAGEMENT][0]
+            fb, tr, self.act_mode, bs, self.off_mode = (float(x) for x in params[at:at + 5])
+            modes = (0.0, 1.0, 2.0, 3.0) if self.tick else (0.0, 1.0, 2.0)
+            if (fb not in (0.0, 1.0) or tr not in (0.0, 1.0) or bs not in (0.0, 1.0)
+                    or self.act_mode not in modes or self.off_mode not in modes
+                    or (tr == 1.0 and self.stop_mode == 0.0) or (self.act_mode != 0.0 and tr == 0.0)
+                    or (bs == 1.0 and self.be_mode == 0.0) or (self.off_mode != 0.0 and bs == 0.0)):
+                raise ValueError(f"broker: invalid trade management block {params[at:at + 5]}")
+            self.fill_bar, self.trail, self.be_stop = fb == 1.0, tr == 1.0, bs == 1.0
+            if self.fill_bar and self.capacity and self.policy != 0.0:
+                raise ValueError(FILL_BAR_REVERSE_CAPACITY)
         self.fin = 0.0           # the open trade's financing so far (design 0022, D12)
         self.t_prev = NAN        # the last stepped bar's time
         self.g_skip = 0.0        # funding per unit on bars skipped since (a NaN price), charged on the next
@@ -3212,6 +3342,13 @@ class Broker:
         self.stop = NAN          # active levels
         self.target = NAN
         self.pinned = False      # the break-even trigger fired: the target stays at the entry price
+        # design 0036, phase 2: the most favourable price since the fill, whether the trail is on (it waits for its
+        # activation level), the trail's distance decided with the entry (read when `frozen`), the breakeven floor
+        self.best = NAN
+        self.trail_on = False
+        self.trail_d = NAN
+        self.floor = NAN
+        self.o_best = names.index("best_price") if self.management else -1
 
     def _price(self, px):
         return ticks_to_price(px, *self.tick) if self.tick else px
@@ -3231,6 +3368,53 @@ class Broker:
         if mode == 2.0:
             return self._round_level(self._price(px) * (1.0 + side * v), up)
         return NAN
+
+    # --- design 0036, phase 2: the trail's and the breakeven floor's levels ---------------
+    def _trail_level(self, best, d, side, ref):
+        """A trailing stop ``d`` behind ``best`` (D7), on the grid the way a stop rounds: ``d`` a float price
+        (stop mode 1), ``from_entry``'s fraction of ``ref``, the fill price or average (mode 2), or whole ticks
+        (mode 3). A distance that is NaN, negative or infinite gives no level (NaN)."""
+        if not (d >= 0.0 and d < math.inf) or _isnan(best):
+            return NAN
+        m, up = self.stop_mode, self._stop_up(side)
+        if m == 3.0:
+            return self.overflow.checked(int(best) - int(side * d))
+        dist = d if m == 1.0 else self._price(ref) * d
+        return self._round_level(self._price(best) - side * dist, up)
+
+    def _entry_stop(self, v, side, px):
+        """The stop a position filled at ``px`` starts with, from the decision's value ``v``: a trail's level from
+        ``px`` (none while it waits for its activation level), else the bracket's."""
+        if self.trail:
+            return self._trail_level(px, v, side, px) if self.act_mode == 0.0 else NAN
+        return self._level(self.stop_mode, v, side, px, self._stop_up(side))
+
+    def _floor_level(self, off, side):
+        """The breakeven floor (D8): the entry price, plus ``off`` in the trade's favour (a float price, a
+        fraction of the average, or whole ticks), on the grid the way a stop rounds; NaN for a NaN offset."""
+        m = self.off_mode
+        if m == 0.0:
+            return self.avg
+        if m == 3.0:
+            return NAN if not abs(off) < math.inf else self.overflow.checked(int(self.avg) + int(side * off))
+        if m == 2.0:
+            return self._level(2.0, off, side, self.avg, self._stop_up(side))
+        return self._round_level(self._price(self.avg) + side * off, self._stop_up(side))
+
+    def _tighter(self, side, a, b):
+        """The tighter of two stop levels for a position on ``side`` (the higher for a long); a NaN is no level."""
+        if _isnan(a):
+            return b
+        if _isnan(b):
+            return a
+        return max(a, b) if side > 0.0 else min(a, b)
+
+    def _trailed(self, side, d):
+        """The stop after this close's ratchet (D7): the trail's level from ``best`` with distance ``d``, never
+        looser than the stop in force; the stop unchanged while the trail waits for its activation level."""
+        if not self.trail_on:
+            return self.stop
+        return self._tighter(side, self.stop, self._trail_level(self.best, d, side, self.avg))
 
     # Which way each level rounds, for a position or entry on `side`: the way
     # price must move to reach it. A long's stop (a sell stop), break-even
@@ -3523,8 +3707,7 @@ class Broker:
         a = self._adverse(raw)
         px = self._fill_price(raw, side * a)
         valid = not (self.tick and _isnan(px))
-        stop = (self._level(self.stop_mode, self.pend_stop, side, px, self._stop_up(side))
-                if valid and self.size_mode == 3.0 else NAN)
+        stop = self._entry_stop(self.pend_stop, side, px) if valid and self.size_mode == 3.0 else NAN
         q = self._size(side, px, stop) if valid else NAN
         return px, valid, stop, q, a
 
@@ -3553,10 +3736,18 @@ class Broker:
             self.cash = self.cash - comm
             self.qty, self.avg, self.entry_comm = q, fill, comm
             self.pinned = False
-            if self.frozen != 0.0:
-                # brackets from_entry are relative to the fill price, impact included (D10)
-                self.stop = (stop if self.size_mode == 3.0 and fill == px
-                             else self._level(self.stop_mode, self.pend_stop, side, fill, self._stop_up(side)))
+            if self.management:  # design 0036, phase 2: the trade's own state starts at its fill
+                self.best, self.floor, self.trail_d = NAN, NAN, self.pend_stop
+                self.trail_on = self.trail and self.act_mode == 0.0
+            if self.frozen != 0.0 or self.fill_bar:
+                # brackets from_entry are relative to the fill price, impact included (D10); with fill-bar brackets
+                # (design 0036, D6) they act from the fill on at these levels, re-read at the close unless frozen
+                if self.trail:  # a trail from the fill (D7): on the fill bar's path only, and only once on
+                    self.stop = (self._trail_level(fill, self.pend_stop, side, fill)
+                                 if self.fill_bar and self.trail_on else NAN)
+                else:
+                    self.stop = (stop if self.size_mode == 3.0 and fill == px
+                                 else self._level(self.stop_mode, self.pend_stop, side, fill, self._stop_up(side)))
                 self.target = self._level(self.target_mode, self.pend_target, side, fill, self._target_up(side))
             out[4], out[12] = fill, q
             if self.pct:
@@ -3631,6 +3822,9 @@ class Broker:
             self.qty = left
         self.stop = self.target = NAN
         self.pinned = False
+        self.trail_on, self.floor = False, NAN
+        if left == 0.0:
+            self.best = NAN
         return True
 
     def step(self, args) -> list:
@@ -3652,6 +3846,8 @@ class Broker:
             out += [NAN] * (3 if self.two_exits else 2)  # entry_adverse, exit_adverse (, exit2_adverse)
             if self.capacity:
                 out += [NAN] * 3  # entry_impact, exit_impact, exit2_impact
+        if self.management:
+            out += [self.best, self.floor]  # best_price, stop_floor
         self.exits = 0
         if _isnan(o) or _isnan(h) or _isnan(l) or _isnan(c):
             out[9] = 1.0 if self.pend_exit else 0.0
@@ -3678,11 +3874,16 @@ class Broker:
         # 1. the open, then intrabar
         brackets = False
         start = o  # design 0022: where the path after the fills starts (a limit filled inside the bar: there)
+        # design 0036, phase 2: the bar's intrabar path, and the segment of it where this bar's entry filled (-1: no
+        # entry filled on this bar)
+        path = tv_path(o, h, l, c, bool(self.tick)) if self.management else ()
+        seg = -1
         if self.pend != 0.0 and not self._rests():
             side = self.pend
             closed = self.qty == 0.0 or self._close(o, REVERSE, out, *self._w(w_open))
             if closed and self.qty == 0.0:
                 self._open(side, o, out, *self._w(w_open))
+                seg = 0
             else:
                 if closed and self.capacity:  # the close leg filled in part: the new entry is cancelled (D6)
                     px, valid, _, r, _ = self._request(side, o)
@@ -3696,6 +3897,7 @@ class Broker:
             w = w_open if raw == o else w_bar  # at the open on a gap (the open reference), else the bar's volume
             if not _isnan(raw):
                 self._open(side, raw, out, *self._w(w))
+                seg = 0 if raw == o or not self.management else path_segment(path, raw)
                 if raw == o:  # filled at the open; a limit filled inside the bar holds nothing across it (D10)
                     u_open = self.qty
                 else:
@@ -3720,7 +3922,10 @@ class Broker:
                 else:
                     # a gap through the level fills at the open; a level crossed inside the bar, at the level
                     self._close(fill, why, out, *self._w(w_open if fill == o else w_bar))
-        if self.margin and not brackets and self.qty != 0.0:
+        if self.fill_bar and seg >= 0 and self.qty != 0.0:
+            # design 0036, D6: the brackets act on the rest of the fill bar's path, from the fill on
+            u_open = self._fill_bar_exits(path, seg, start, o, h, l, out, w_open, w_bar, u_open)
+        elif self.margin and not brackets and self.qty != 0.0:
             # design 0022 (D4): the level is active on every bar, including the one the position filled on
             side = 1.0 if self.qty > 0.0 else -1.0
             liq, _ = self._with_level(side, NAN)
@@ -3750,8 +3955,21 @@ class Broker:
                 self.exiting = True
                 self.stop = self.target = NAN
                 self.pinned = False
+                self.trail_on, self.floor = False, NAN
             elif self.qty == 0.0:
                 self.exiting = False
+        # design 0036, phase 2: the best price since the fill (on the fill bar, the path after the fill), and the
+        # trail's activation by this bar
+        bar_best = NAN
+        if self.management and self.qty != 0.0:
+            side = 1.0 if self.qty > 0.0 else -1.0
+            bar_best = path_best(side, path, seg, start) if seg >= 0 else (h if side > 0.0 else l)
+            self.best = self._tighter(side, self.best, bar_best)  # the more favourable of the two
+            if self.trail and not self.trail_on and not self.exiting:
+                act = self._level(self.act_mode, args[self.blocks[FLAG_MANAGEMENT][1]], side, self.avg,
+                                  self._target_up(side))
+                if (bar_best > act) if side > 0.0 else (bar_best < act):  # False for a NaN level
+                    self.trail_on = True
         if self.exiting:
             self.pend_exit = True
         elif self.qty != 0.0 and self.frozen == 0.0:
@@ -3759,15 +3977,30 @@ class Broker:
             s_on, t_on = self.stop_mode != 0.0, self.target_mode != 0.0
             any_nan = (s_on and _isnan(stop_in)) or (t_on and _isnan(target_in))
             if (s_on or t_on) and not any_nan:  # levels are replaced together
-                stop = self._level(self.stop_mode, stop_in, side, self.avg, self._stop_up(side))
+                if self.trail:  # the ratchet (D7): a trail level that is NaN keeps the stop, and blocks nothing
+                    stop = self._trailed(side, stop_in)
+                else:
+                    stop = self._level(self.stop_mode, stop_in, side, self.avg, self._stop_up(side))
                 target = (self._level(self.target_mode, target_in, side, self.avg, self._target_up(side))
                           if not self.pinned else self.target)
-                if not self.tick or not ((s_on and _isnan(stop)) or (t_on and not self.pinned and _isnan(target))):
+                if not self.tick or not ((s_on and not self.trail and _isnan(stop))
+                                         or (t_on and not self.pinned and _isnan(target))):
                     if s_on:
                         self.stop = stop
                     if t_on and not self.pinned:
                         self.target = target
-        if self.qty != 0.0 and self.be_mode != 0.0 and not self.pinned and not self.exiting:
+        elif self.qty != 0.0 and self.trail:  # a frozen trail: the distance decided with the entry
+            self.stop = self._trailed(1.0 if self.qty > 0.0 else -1.0, self.trail_d)
+        if self.be_stop and self.qty != 0.0 and not self.exiting:
+            # design 0036, D8: once a bar trades beyond the trigger in the trade's favour (on the fill bar, the path
+            # after the fill), the stop is floored at the entry price plus the offset, for the rest of the trade
+            side = 1.0 if self.qty > 0.0 else -1.0
+            if _isnan(self.floor):
+                trigger = self._level(self.be_mode, be_in, side, self.avg, self._target_up(side))
+                if (bar_best > trigger) if side > 0.0 else (bar_best < trigger):  # False for a NaN trigger
+                    self.floor = self._floor_level(args[self.blocks[FLAG_MANAGEMENT][1] + 1], side)
+            self.stop = self._tighter(side, self.stop, self.floor)
+        if self.qty != 0.0 and self.be_mode != 0.0 and not self.be_stop and not self.pinned and not self.exiting:
             side = 1.0 if self.qty > 0.0 else -1.0
             # reached by a fall for a long
             trigger = self._level(self.be_mode, be_in, side, self.avg, self._stop_up(side))
@@ -3822,7 +4055,40 @@ class Broker:
             out[o_f], out[o_f + 1], out[o_f + 2] = self.cum_funding, self.cum_borrow, self.cum_carry
         if self.entry_orders:
             out[self.o_entry_stop], out[self.o_entry_stop + 1] = self.pend_trigger, self._bars_left()
+        if self.management:
+            out[self.o_best], out[self.o_best + 1] = self.best, self.floor
         return out
+
+    def _fill_bar_exits(self, path, seg, start, o, h, l, out, w_open, w_bar, u_open):
+        """Design 0036, D6 (§3.4): the brackets of the position just filled, on the path after its fill (from
+        ``start`` on segment ``seg``). With margin, the liquidation level keeps design 0022's rule (from the fill,
+        both extremes count): where that rule liquidates but the path never reaches the level after the fill,
+        the liquidation wins; otherwise the earlier level on the path does, a stop at the level winning a tie.
+        Returns the position held across the bar (0 when the exit filled at the open)."""
+        side = 1.0 if self.qty > 0.0 else -1.0
+        ticked = bool(self.tick)
+        stop, is_liq = self.stop, False
+        fill = None
+        if self.margin:
+            stop, is_liq = self._with_level(side, self.stop)
+            liq = self._liq_level(self.m_l, self.m_s)
+            if not _isnan(liq):
+                f0, _ = tv_exit_fill(side, start, h, l, liq, NAN, ticked)
+                if f0 is not None and path_exit(side, path, seg, start, liq, NAN)[0] is None:
+                    fill, why = f0, LIQUIDATION  # only an extreme from before the fill reached it: 0022's rule wins
+        if fill is None:
+            fill, why = path_exit(side, path, seg, start, stop, self.target)
+            if fill is not None and why == STOP and is_liq:
+                why = LIQUIDATION
+        if fill is None:
+            return u_open
+        at_open = start == o and fill == o
+        w = w_open if at_open else w_bar
+        if why == LIQUIDATION:
+            self._liquidate(fill, out, w)
+        else:
+            self._close(fill, why, out, *self._w(w))
+        return 0.0 if at_open else u_open
 
     # --- design 0036, phase 1: stop and stop-limit entries, expiry and cancel ----------
     def _rests(self) -> bool:
@@ -3911,6 +4177,11 @@ class Broker:
             w.bool(self.exiting)
         for name in self._extra_state():
             w.f64(getattr(self, name))
+        if self.management:  # design 0036, phase 2: the best price, the trail flag, its decided distance, the floor
+            w.f64(self.best)
+            w.bool(self.trail_on)
+            w.f64(self.trail_d)
+            w.f64(self.floor)
 
     def load(self, r) -> None:
         for name in self._STATE:
@@ -3926,14 +4197,20 @@ class Broker:
             r.check(0.0 <= self.age <= self.expire and self.age == math.floor(self.age),
                     "a broker's resting entry age out of range")
             r.check(self.stop_type != 0.0 or _isnan(self.pend_trigger), "a stop level on a broker without stops")
+        if self.management:
+            # design 0036, phase 2: the trail is on only for a broker with a trail (as Rust checks)
+            self.best = r.f64()
+            self.trail_on = r.bool()
+            self.trail_d, self.floor = r.f64(), r.f64()
+            r.check(self.trail or not self.trail_on, "a trail on a broker without one")
 
     _MARGIN_STATE = ("i_l", "i_s", "m_l", "m_s")  # the rates read at the last close
     _FINANCING_STATE = ("fin", "t_prev", "g_skip", "cum_funding", "cum_borrow", "cum_carry")
     _ENTRY_ORDER_STATE = ("pend_trigger", "age")  # design 0036: the resting stop level and the entry's age
 
     def _extra_state(self) -> tuple:
-        """Designs 0022's and 0036's state, after design 0021's, in bit order: only for brokers with those
-        blocks."""
+        """Designs 0022's and 0036's float state, after design 0021's, in bit order: only for brokers with those
+        blocks (design 0039's percent costs keep none; design 0036 phase 2's, with its flag, is saved after)."""
         return ((self._MARGIN_STATE if self.margin else ()) + (self._FINANCING_STATE if self.financing else ())
                 + (self._ENTRY_ORDER_STATE if self.entry_orders else ()))
 
