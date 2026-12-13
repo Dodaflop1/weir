@@ -10,7 +10,7 @@ fields from the zones and the session calendar they carry.
   bars from 07:00 to 20:00 on weekdays, across both of 2024's DST changes and
   two half days. Its rules read every calendar field: ``weekday``, ``hour``,
   ``minute_of_day``, ``day_of_month``, ``month``, ``year`` and ``minute`` in
-  New York, ``hour`` in London, ``session_open`` (``time_of_day`` and
+  New York, ``session_open`` (``time_of_day`` and
   ``local_date``), a fixed ``session_close`` and ``session_close(...,
   calendar=)`` with early closes (``session_end``, ``to_session_end``).
 - ``v24_calendar_fields_panel`` (``.panel-golden``): sleeves on three
@@ -38,7 +38,7 @@ from weir.orders import Strategy, delist_flags  # noqa: E402
 from entry_orders_golden_program import _prices  # noqa: E402
 from margin_golden_program import HEADER, _hex  # noqa: E402
 
-NY, LONDON, SYDNEY, LORD_HOWE = "America/New_York", "Europe/London", "Australia/Sydney", "Australia/Lord_Howe"
+NY, SYDNEY, LORD_HOWE = "America/New_York", "Australia/Sydney", "Australia/Lord_Howe"
 HALF_DAYS = {"2024-07-03", "2024-11-29"}
 NY_CAL = Calendar.session(NY, "09:30", "16:00", early_closes={d: "13:00" for d in HALF_DAYS},
                           start="2024-01-01", end="2025-12-31")
@@ -51,7 +51,7 @@ def strategy() -> Strategy:
         dom, mon, yr = weir.day_of_month(t, NY), weir.month(t, NY), weir.year(t, NY)
         up = close > lag(close, 2)
         long_ = session_open(t, "09:30", NY) & (wd != 2.0) & (mon >= 3.0) & (yr == 2024.0) & up
-        short = (weir.hour(t, LONDON) == 15.0) & ~up & (weir.minute(t, NY) == 0.0)
+        short = (h == 10.0) & ~up & (weir.minute(t, NY) == 0.0)
         return Orders(entry=where(long_, 1.0, where(short, -1.0, 0.0)),
                       exit=((mod >= 900.0) & (dom > 5.0)) | (h < 8.0),
                       exit_on_close=session_close(t, bar="1h", calendar=NY_CAL)
@@ -149,7 +149,7 @@ def write(golden_dir):  # pragma: no cover - run once, by hand
     prog = engine_py.PyProgram(s.ir, s.program_text)
     path = os.path.join(golden_dir, "v24_calendar_fields")
     with open(path + ".weir-ir", "w") as f:
-        f.write("# LUC-119's calendar fields (IR 24): every field in New York and London, session_open and both "
+        f.write("# LUC-119's calendar fields (IR 24): every field in New York, session_open and both "
                 "session_close forms with early closes, across both of 2024's DST changes\n")
         f.write(s.saved_ir())
     out = np.asarray(prog.batch(full))

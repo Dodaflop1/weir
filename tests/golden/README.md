@@ -294,9 +294,10 @@ which the engine computes the fields. The Python engine wrote their bits with
 the fields computed by `clock.calendar_field` and fed in as columns; the rows
 hold only the user's inputs. `v24_calendar_fields` is one instrument on hourly
 New York bars, 07:00 to 20:00 on weekdays, across both of 2024's DST changes
-and two half days, whose rules read every field (New York's, and London's
-hour), `session_open` and both forms of `session_close`, early closes
-included. `v24_calendar_fields_panel` is a `.panel-golden`: sleeves on three
+and two half days, whose rules read every field in New York, `session_open`
+and both forms of `session_close`, early closes included (one zone, so the
+robustness tests' byte-by-byte corruption stays quick; the panel file has
+two). `v24_calendar_fields_panel` is a `.panel-golden`: sleeves on three
 instruments around the clock across Sydney's and Lord Howe's April and
 October 2024 changes, with a late listing, a delisting and gaps.
 `v24_future` became `v25_future`.

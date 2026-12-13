@@ -357,21 +357,26 @@ class PortfolioParity(_Saved):
 
     def test_random_portfolios(self):
         from test_portfolio import random_panel, random_portfolio
+        from weir.clock import calendar_field
         from weir.orders import delist_flags
-        checked = 0
+        checked = derived_seen = 0
         for seed in range(12):
             pf = random_portfolio(seed)
             df = random_panel(seed)
-            if pf.ir.derived or df.empty:
-                continue  # `weekday(t)` is a calendar field, which can't be saved (W0501)
+            if df.empty:
+                continue
             long = panel.from_long(df, {})
             g = panel.grid(long)
             long.src[pf.DELIST_INPUT] = delist_flags(g)
             arrays = [long.us if ty.is_time else np.asarray(long.src[name], dtype=float) for name, ty in pf.inputs]
+            # the saved file computes `weekday(t)` and the like itself (IR 24, LUC-119); the programs here are fed them
+            fields = [calendar_field(f, key, arrays[src]) for f, key, src in pf.ir.derived]
             grids = [panel.lay_out(g, a) for a in arrays]
+            fed = grids + [panel.lay_out(g, a) for a in fields]
             path = self.save(pf)
             with open(path, encoding="utf-8") as f:
-                self.assertTrue(f.read().startswith("weir-ir 9\n"))
+                self.assertTrue(f.read().startswith(f"weir-ir {CALENDAR_IR_VERSION if pf.ir.derived else 9}\n"))
+            derived_seen += bool(pf.ir.derived)
             k = len(pf.ir.outputs)
             live = run_panel(path, k, g.presence, grids)
             batch = run_panel(path, k, g.presence, grids, "--backtest")
@@ -380,12 +385,13 @@ class PortfolioParity(_Saved):
                 warnings.simplefilter("ignore")
                 bars = pf.backtest(df).bars.to_numpy().T  # (k, long rows), on the default engine
                 for engine in [None] + ([weir.engine_rust] if HAS_RUST else []):
-                    ref = pf._program(engine).batch_panel(grids, g.presence, g.rows)
+                    ref = pf._program(engine).batch_panel(fed, g.presence, g.rows)
                     with self.subTest(seed=seed, engine=getattr(engine, "__name__", "python")):
                         self.assertTrue(same(live, ref))
             self.assertTrue(same(live[:, g.t, g.lane], bars))
             checked += 1
         self.assertGreaterEqual(checked, 5)
+        self.assertGreaterEqual(derived_seen, 1)
 
 
 def describe(path) -> list[str]:

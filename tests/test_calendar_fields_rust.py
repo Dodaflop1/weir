@@ -446,6 +446,17 @@ class HandWritten(unittest.TestCase):
         offsets = [ln for ln in text.splitlines() if ln.startswith("offset ")]
         self.refused(text.replace(offsets[1] + "\n", "", 1), "expected `offset")
         self.refused(text.replace("label 0 wd", "label 0 h"), "once per output and name")
+        # a second section for one zone (Tokyo's offsets under London's name) would keep the fingerprint
+        zone = [ln for ln in text.splitlines() if ln.startswith("zone 0 ")][0]
+        tokyo = zone.replace("zone 0", "zone 1").rsplit(" ", 1)[0] + " 1\noffset " + zone.split()[3] + " 32400000000"
+        self.refused(text.replace(derived[0], tokyo + "\n" + derived[0].replace("zone 0", "zone 1")), "repeats zone")
+        from test_sessions import ny_calendar
+        close = C.calendar_close_signal(ny_calendar()).saved_ir()
+        lines = close.splitlines()
+        i, j = lines.index(next(ln for ln in lines if ln.startswith("sessions 0 "))), lines.index(
+            next(ln for ln in lines if ln.startswith("derived ")))
+        again = [ln.replace("sessions 0 ", "sessions 1 ").replace("calendar 0 ", "calendar 1 ") for ln in lines[i:j]]
+        self.refused("\n".join(lines[:j] + again + lines[j:]) + "\n", "repeats calendar")
 
     def test_outputs_keep_their_names(self):
         er = _er()

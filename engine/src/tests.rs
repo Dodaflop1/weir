@@ -457,6 +457,31 @@ fn ir24_computes_calendar_fields() {
     // a field that doesn't match its input's name, and a pre-24 file with the lines
     assert!(Program::from_ir(&CALENDAR.replace("derived 2 hour", "derived 2 minute")).is_err());
     assert!(Program::from_ir(&CALENDAR.replace("weir-ir 24", "weir-ir 23")).is_err());
+    // a second section for one zone, even with other offsets, is refused at its line
+    let twice = CALENDAR.replace("derived 2 hour 1 zone 0", "zone 1 Test/Zone 0 100000000000000 1\noffset 0 32400000000\n\
+                                                          derived 2 hour 1 zone 1");
+    match Program::from_ir(&twice) {
+        Err(LoadError::Parse { line: 11, message }) => assert!(message.contains("repeats zone"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn ir24_labels_are_checked_without_calendar_fields() {
+    let plain = "weir-ir 24\ninput 0 x Ratio\noutput 0 out0 Ratio\noutput 1 out1 Ratio\nlabel 0 a\n\
+                 inputs 1\nnodes 2\ninput 0 1 0.0\nneg 1 0 0\noutputs 2 0 1\n";
+    let p = Program::from_ir(plain).unwrap();
+    assert_eq!((p.outputs()[0].name(), p.outputs()[1].name()), ("a", "out1"));
+    for (bad, line, what) in [("label 0 a\nlabel 7 zzz", 6, "isn't declared"), ("label 0 out1", 5, "another output"),
+                              ("label 0 a\nlabel 0 b", 6, "once per output")] {
+        match Program::from_ir(&plain.replace("label 0 a", bad)) {
+            Err(LoadError::Parse { line: l, message }) => {
+                assert_eq!(l, line, "{bad}: {message}");
+                assert!(message.contains(what), "{bad}: {message}");
+            }
+            other => panic!("{bad}: {other:?}"),
+        }
+    }
 }
 
 #[test]

@@ -58,7 +58,8 @@ extern "C" {
 #define WEIR_TICK_LANE_COUNT 7           /* a panel call gave fewer lanes than the stream has */
 #define WEIR_TICK_LANE_TIME_WENT_BACK 8  /* a lane's timestamp is older than its previous one */
 #define WEIR_TICK_LANE_TIME_IS_NAN 9     /* a present lane's timestamp is NaN */
-#define WEIR_TICK_CALENDAR_RANGE 10      /* a timestamp outside a timeframe's calendar table (design 0018) */
+#define WEIR_TICK_CALENDAR_RANGE 10      /* a timestamp outside a timeframe's calendar table (design 0018), a cost
+                                            timetable's range (0039), or a calendar field's zone or sessions (IR 24) */
 #define WEIR_TICK_TOO_CLOSE 11           /* a timestamp closer to the previous one than a timeframe's bar */
 /* Design 0023's event inputs. WeirTickError's fields for each kind follow it. */
 #define WEIR_TICK_EVENT_QUEUE_FULL 12    /* an event input's queue is full: input; expected = its capacity */
@@ -227,7 +228,8 @@ const char *weir_last_error(void);
  * weir_program_outputs; nothing else differs. `ir` is a
  * NUL-terminated UTF-8 string. Returns a new program, which the caller frees
  * with weir_program_free, or NULL: then weir_last_error() says why (a parse
- * error with its line, an unsupported IR version, a calendar field). */
+ * error with its line, an unsupported IR version, a calendar field's
+ * `derived` line in a file older than IR 24). */
 WeirProgram *weir_program_from_ir(const char *ir);
 
 /* Read and load an IR file. `path` is a NUL-terminated UTF-8 path. Returns a

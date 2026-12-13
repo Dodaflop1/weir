@@ -735,6 +735,23 @@ impl Field {
         })
     }
 
+    /// The field's name, as Python's `CALENDAR_FIELDS` spells it and `parse` reads it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Field::Year => "year",
+            Field::Month => "month",
+            Field::DayOfMonth => "day_of_month",
+            Field::Weekday => "weekday",
+            Field::Hour => "hour",
+            Field::Minute => "minute",
+            Field::MinuteOfDay => "minute_of_day",
+            Field::LocalDate => "local_date",
+            Field::TimeOfDay => "time_of_day",
+            Field::SessionEnd => "session_end",
+            Field::ToSessionEnd => "to_session_end",
+        }
+    }
+
     /// Whether the field reads a session calendar (`session_close(..., calendar=)`) rather than a zone.
     pub(crate) fn sessions(self) -> bool {
         matches!(self, Field::SessionEnd | Field::ToSessionEnd)
@@ -837,6 +854,16 @@ mod zone_tests {
     use super::{civil_from_days, CalField, Field, Source, Zone};
 
     const DAY: f64 = 86_400_000_000.0;
+
+    #[test]
+    fn field_names_round_trip() {
+        let all = [Field::Year, Field::Month, Field::DayOfMonth, Field::Weekday, Field::Hour, Field::Minute,
+                   Field::MinuteOfDay, Field::LocalDate, Field::TimeOfDay, Field::SessionEnd, Field::ToSessionEnd];
+        for f in all {
+            assert_eq!(Field::parse(f.name()), Some(f));
+        }
+        assert_eq!(Field::parse("Hour"), None);
+    }
 
     #[test]
     fn civil_dates() {

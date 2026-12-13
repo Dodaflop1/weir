@@ -488,7 +488,7 @@ pub(crate) struct Decls {
     pub inputs: Vec<InputDecl>,
     pub outputs: Vec<OutputDecl>,
     /// IR 24's `label <j> <name>` lines: output j's name, where the `output` line names it `out<j>`.
-    pub labels: Vec<(usize, String)>,
+    pub labels: Vec<(usize, usize, String)>,
     /// IR 24's calendar fields, in input order: the hidden input columns the engine computes.
     pub derived: Vec<Derived>,
 }
@@ -1750,10 +1750,10 @@ fn parse_decls<'a, I: Iterator<Item = (usize, &'a str)> + 'a>(lines: &mut std::i
                 // `label <j> <name>`: output j's name, when its `output` line names it `out<j>` (IR 24)
                 let j = parse_usize(tok.next(), "output index", ln)?;
                 let name = token(tok.next(), "output name", ln)?;
-                if tok.next().is_some() || d.labels.iter().any(|(k, n)| *k == j || n == name) {
+                if tok.next().is_some() || d.labels.iter().any(|(_, k, n)| *k == j || n == name) {
                     return Err(perr(ln, "expected `label <j> <name>`, once per output and name").into());
                 }
-                d.labels.push((j, name.to_string()));
+                d.labels.push((ln, j, name.to_string()));
             }
             "zone" => {
                 // `zone <id> <name> <lo> <hi> <n>`, then n `offset <from> <us>` lines (IR 24)
@@ -1763,6 +1763,9 @@ fn parse_decls<'a, I: Iterator<Item = (usize, &'a str)> + 'a>(lines: &mut std::i
                                                 zones.len())).into());
                 }
                 let (name, lo, hi, n) = calendar::Zone::header(tok).map_err(|e| perr(ln, format!("zone {id}: {e}")))?;
+                if zones.iter().any(|z| z.name == name) {
+                    return Err(perr(ln, format!("zone {id} repeats zone `{name}`: one section per zone")).into());
+                }
                 lines.next();
                 let mut offsets = Vec::with_capacity(n);
                 for _ in 0..n {
@@ -1786,6 +1789,10 @@ fn parse_decls<'a, I: Iterator<Item = (usize, &'a str)> + 'a>(lines: &mut std::i
                 if id != sessions.len() || tok.next().is_some() {
                     return Err(perr(ln, format!("expected `sessions {} <key>`: number them in order",
                                                 sessions.len())).into());
+                }
+                if sessions.iter().any(|(k, _)| k == key) {
+                    return Err(perr(ln, format!("sessions {id} repeats calendar `{key}`: one section per calendar"))
+                        .into());
                 }
                 lines.next();
                 let (cl, l) = lines.next().ok_or_else(|| perr(0, "IR ended after a `sessions` line"))?;
@@ -1837,6 +1844,7 @@ fn parse_decls<'a, I: Iterator<Item = (usize, &'a str)> + 'a>(lines: &mut std::i
 /// column is. The columns leave the program's inputs: each main-program `input` node reading one becomes a `Cal`
 /// node, the event reads after them move down, and the rows' timestamps are checked against each table's range.
 fn apply_derived(d: &mut Decls, ir: &mut Ir) -> Res<()> {
+    apply_labels(d)?;
     if d.derived.is_empty() {
         return Ok(());
     }
@@ -1852,21 +1860,11 @@ fn apply_derived(d: &mut Decls, ir: &mut Ir) -> Res<()> {
         let src = d.inputs.get(dv.cal.src).filter(|i| dv.cal.src < n_user && i.time)
             .ok_or_else(|| perr(ln, format!("`derived` reads input {}, which isn't a declared `time` input before \
                                              the calendar fields", dv.cal.src)))?;
-        let field = format!("{:?}", dv.cal.field);
-        let snake: String = field.chars().enumerate().flat_map(|(i, c)| {
-            let lower = c.to_ascii_lowercase();
-            if c.is_ascii_uppercase() && i > 0 { vec!['_', lower] } else { vec![lower] }
-        }).collect();
-        let want = format!("{snake}({},_{})", src.name, dv.key);
+        let want = format!("{}({},_{})", dv.cal.field.name(), src.name, dv.key);
         let decl = &d.inputs[dv.input];
         if decl.name != want || decl.unit != "Ratio" || decl.time || decl.tick.is_some() {
             return Err(perr(ln, format!("input {} is `{} {}`, but its `derived` line makes it `{want} Ratio`",
                                         dv.input, decl.name, decl.unit)));
-        }
-    }
-    for (j, _) in &d.labels {
-        if *j >= d.outputs.len() || d.outputs[*j].name != format!("out{j}") {
-            return Err(perr(0, format!("`label {j}` names an output that isn't declared as `out{j}`")));
         }
     }
     for op in ir.ops.iter_mut() {
@@ -1880,14 +1878,23 @@ fn apply_derived(d: &mut Decls, ir: &mut Ir) -> Res<()> {
     }
     ir.n_inputs = n_user;
     d.inputs.truncate(n_user);
-    for (j, name) in std::mem::take(&mut d.labels) {
+    ir.tf = tf_checks(&ir.ops);
+    Ok(())
+}
+
+/// IR 24's `label <j> <name>` lines (each output once, each name once, checked by the parser): output j, declared
+/// `out<j>`, takes the name. A label for an output that doesn't exist or isn't named `out<j>`, or a name that
+/// another output already has, is refused at its own line.
+fn apply_labels(d: &mut Decls) -> Res<()> {
+    for (ln, j, name) in std::mem::take(&mut d.labels) {
+        if j >= d.outputs.len() || d.outputs[j].name != format!("out{j}") {
+            return Err(perr(ln, format!("`label {j}` names an output that isn't declared as `out{j}`")));
+        }
+        if d.outputs.iter().any(|o| o.name == name) {
+            return Err(perr(ln, format!("`label {j} {name}`: another output is named `{name}`")));
+        }
         d.outputs[j].name = name;
     }
-    let names: std::collections::HashSet<&str> = d.outputs.iter().map(|o| o.name.as_str()).collect();
-    if names.len() != d.outputs.len() {
-        return Err(perr(0, "two outputs have one name once labelled"));
-    }
-    ir.tf = tf_checks(&ir.ops);
     Ok(())
 }
 

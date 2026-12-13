@@ -314,8 +314,6 @@ class IR:
     # Calendar fields (#3), fed to the engines as extra input columns after the
     # signal's own: [(field, tz, index of the timestamp input)]
     derived: list = field(default_factory=list)
-    # Source location of each calendar field in `derived`, for errors (e.g. `save`)
-    derived_locs: list = field(default_factory=list)
     # Source location of the first `cs_*` op, if any
     cs_loc: Loc | None = None
     # Source location of the first timeframe accessor, if any (design 0018)
@@ -401,10 +399,10 @@ class IR:
         elif self.account:
             lines = [f"weir-ir {ACCOUNT_IR_VERSION}", *self.declarations()]
         elif self.derived_identity:
-            # calendar fields (which can't be saved): declare the inputs, so that each field's identity (field,
-            # time zone or calendar, as its input's name) is in the text and the fingerprint. Without it, programs
-            # differing only in which field they read, or its `tz=` or `calendar=`, were one program to snapshots
-            # and sweeps (LUC-115)
+            # calendar fields: declare the inputs, so that each field's identity (field, time zone or calendar, as
+            # its input's name) is in the text and the fingerprint. Without it, programs differing only in which
+            # field they read, or its `tz=` or `calendar=`, were one program to snapshots and sweeps (LUC-115).
+            # `save()` writes IR 24 with these same lines (LUC-119), so the saved file's fingerprint is this text's
             lines = [f"weir-ir {SAVED_IR_VERSION}", *self.declarations()]
         else:
             return self.legacy_text()
@@ -638,7 +636,6 @@ class _Lowerer:
         self.cse: dict[tuple, int] = {}
         self.n_inputs = n_inputs
         self.derived = derived if derived is not None else []
-        self.derived_locs: list = []
         self.cs_loc = None
         self.tf_loc = None
         self.rolling_loc = None
@@ -721,7 +718,6 @@ class _Lowerer:
                 key = (fld, tz, int(e.args[0].params[0]))
                 if key not in self.derived:
                     self.derived.append(key)
-                    self.derived_locs.append(e.loc)
                 memo[id(e)] = self.intern("input", (), (float(self.n_inputs + self.derived.index(key)),), Ratio)
             elif e.op == "scan":
                 memo[id(e)] = self.scan(e, args, params, None if e.gate is None else memo[id(e.gate)])
@@ -801,7 +797,7 @@ def lower(outputs, n_inputs: int, events=None) -> IR:
     roots = list(outputs) if isinstance(outputs, (list, tuple)) else [outputs]
     lw = _Lowerer(n_inputs, events=list(events) if events else None)
     outs = lw.run(roots)
-    ir = IR([], lw.nodes, outs, lw.derived, lw.derived_locs, lw.cs_loc, lw.tf_loc, lw.rolling_loc)
+    ir = IR([], lw.nodes, outs, lw.derived, lw.cs_loc, lw.tf_loc, lw.rolling_loc)
     if events:
         ir.events = [EventSpec(d, tuple(lw.subs[k].nodes) if k in lw.subs else ()) for k, d in enumerate(events)]
     return ir
@@ -1319,11 +1315,11 @@ class Signal:
         placeholder header, which the fingerprint skips, so those snapshots
         restore in both engines. The exception, for all three designs: a
         program that also uses a calendar field (``hour(t, tz)``,
-        ``session_open``, ...) can't be saved, so its fingerprint is now that
-        of ``ir.to_text()`` and both engines refuse its phase-1 snapshots
-        (``WrongProgramError``). So does a capacity strategy with
-        ``open_from="fill_bar"``, which can't be saved either (design 0021,
-        D1)."""
+        ``session_open``, ...) is fingerprinted by ``ir.to_text()`` (its
+        IR 24 file has that fingerprint too, LUC-119), so both engines refuse
+        its phase-1 snapshots (``WrongProgramError``), whose fingerprint was
+        that of the saved lines. So does a capacity strategy with
+        ``open_from="fill_bar"``, which can't be saved (design 0021, D1)."""
         if self.ir.adjusted:
             return self.ir.provisional_text()
         if self.ir.derived:
