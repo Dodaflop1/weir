@@ -791,6 +791,24 @@ fn portfolio_orders_are_the_order_outputs_until_a_bust() {
         }
     }
     assert!(checked > 500, "{checked} orders checked");
+    // a NaN order: lane A's close is 0 at a rebalance with weight 0 (0 / 0), as in `tests/zero_close.rs`;
+    // the order is written as the `order` output is, one NaN (LUC-137)
+    let p = long_short();
+    let k = p.outputs().len();
+    let mut st = p.panel_stream();
+    let mut nans = 0;
+    for values in [[10.0, 10.0, 0.5, 1.0, 0.0, 10.0, 10.0, 0.5, 1.0, 0.0],
+                   [10.0, 0.0, 0.0, 1.0, 0.0, 10.0, 10.0, 0.5, 1.0, 0.0]] {
+        let mut out = vec![0.0; 2 * k];
+        st.update(&values, &[true, true], &mut out).unwrap();
+        let mut orders = [0.0; 2];
+        assert!(st.portfolio_orders(&mut orders).unwrap());
+        for l in 0..2 {
+            assert_eq!(orders[l].to_bits(), out[l * k + 4].to_bits(), "lane {l}");
+            nans += usize::from(orders[l].is_nan());
+        }
+    }
+    assert_eq!(nans, 1, "lane A's order at the zero close is NaN");
 }
 
 #[test]

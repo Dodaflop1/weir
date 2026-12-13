@@ -128,9 +128,9 @@ static double from_bits(uint64_t b) {
     return x;
 }
 
-/* the same value, NaN matching any NaN */
+/* the same bits, NaNs included: every output NaN is the same NaN (LUC-137) */
 static int same(double a, double b) {
-    return (isnan(a) && isnan(b)) || bits(a) == bits(b);
+    return bits(a) == bits(b);
 }
 
 static int contains(const char *haystack, const char *needle) {

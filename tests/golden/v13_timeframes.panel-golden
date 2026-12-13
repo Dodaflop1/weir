@@ -2,7 +2,7 @@
 # Five instruments on 30-minute bars, 25 November to 3 December 2024: UTC days and New York sessions (Thanksgiving, the 13:00 half day), lanes listing mid-day and mid-session, a lane missing a day's and a session's closing row, a lane with no row on a whole day, NaN values; momentum ranked among `fresh`.
 # Never regenerate it: a change to these bits is a change to what saved programs compute.
 # `lanes N rows T`, then one line per present cell, by row then lane:
-# `row lane: each input's f64 bits -> each output's f64 bits` (16 hex digits). Any NaN matches any NaN.
+# `row lane: each input's f64 bits -> each output's f64 bits` (16 hex digits). Outputs match bit for bit, NaNs included.
 lanes 5 rows 384
 0 3: 43189ec5a7ae0000 40592147ae147ae1 -> 0000000000000000 0000000000000000 7ff8000000000000 7ff8000000000000 7ff8000000000000 7ff8000000000000 7ff8000000000000 0000000000000000 7ff8000000000000 7ff8000000000000 7ff8000000000000 7ff8000000000000
 1 1: 43189ec754d54800 40590a3d70a3d70a -> 0000000000000000 0000000000000000 7ff8000000000000 7ff8000000000000 7ff8000000000000 7ff8000000000000 7ff8000000000000 0000000000000000 7ff8000000000000 7ff8000000000000 7ff8000000000000 7ff8000000000000

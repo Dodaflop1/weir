@@ -11,7 +11,7 @@ use crate::cs::cs_one;
 use crate::cs::{planted, Bug};
 use crate::ir::{args_of, one_lane, Gated, Ir, Op};
 use crate::portfolio::{self, portfolio_row};
-use crate::kernels::{binary, gate_open, select, unary, BinOp, Overflow, UnOp, NAN};
+use crate::kernels::{binary, gate_open, output, select, unary, BinOp, Overflow, UnOp, NAN};
 
 /// Ticks per block, chosen by measurement (`bench/results.md`): blocks of
 /// 256 to 16,384 ticks all run within noise of each other, and much smaller
@@ -102,9 +102,12 @@ pub(crate) fn run_blocked(ir: &Ir, inputs: &[&[f64]], t: usize, out: &mut [f64],
         }
         for (j, &o) in ir.outputs.iter().enumerate() {
             let dst = &mut out[j * t + start..j * t + end];
-            match &ir.ops[o] {
-                Op::Input(c) => dst.copy_from_slice(&inputs[*c][start..end]),
-                _ => dst.copy_from_slice(&bufs[slot[o]][..len]),
+            let src = match &ir.ops[o] {
+                Op::Input(c) => &inputs[*c][start..end],
+                _ => &bufs[slot[o]][..len],
+            };
+            for (d, &x) in dst.iter_mut().zip(src) {
+                *d = output(x); // every NaN as one NaN (LUC-137)
             }
         }
         start = end;

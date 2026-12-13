@@ -56,7 +56,8 @@ from weir import (Bool, Calendar, Ratio, Time, WeirWarning, calendars, cs_count,
 from weir.compiler import Signal  # noqa: E402
 
 import test_calendars  # noqa: E402
-from test_timeframes import HOW, SPEC_US, SPECS, T0, bar_name, random_data, same  # noqa: E402
+from test_guarantees import same  # noqa: E402
+from test_timeframes import HOW, SPEC_US, SPECS, T0, bar_name, random_data  # noqa: E402
 
 HAS_RUST = weir.engine() == "rust"
 ENGINES = ["python", "rust"] if HAS_RUST else ["python"]

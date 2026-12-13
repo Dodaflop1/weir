@@ -24,7 +24,8 @@ import weir  # noqa: E402
 from weir import (Bool, Price, Ratio, Time, hours, lag, lead, local_date, session_close, session_open,  # noqa: E402
                   signal, weekday, where)
 from weir.clock import calendar_field  # noqa: E402
-from test_time import EPOCH, ZONES, codes, irregular_times, same, transitions  # noqa: E402
+from test_guarantees import same  # noqa: E402
+from test_time import EPOCH, ZONES, codes, irregular_times, transitions  # noqa: E402
 
 try:
     import exchange_calendars as xcals

@@ -8,7 +8,8 @@ truncates them to check loading never panics.
 - `NAME.weir-ir` with `NAME.golden`: the program must load, and both the
   backtest and the tick-by-tick schedule must reproduce every row of
   `NAME.golden`. A row is each input's `f64` bits, `->`, each output's `f64`
-  bits (16 hex digits); any NaN matches any NaN. The expected bits were
+  bits (16 hex digits). Outputs match bit for bit, NaNs included: every
+  output NaN is `7ff8000000000000` (LUC-137). The expected bits were
   written by Weir's Python reference engine, and the Rust engine agreed.
 - `NAME.weir-ir` with `NAME.panel-golden`: a panel program (design 0004)
   and a panel of data, `lanes N rows T` and then one line per present cell,

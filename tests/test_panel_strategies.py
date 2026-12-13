@@ -36,7 +36,8 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 import weir  # noqa: E402
 from test_guarantees import TRANSCENDENTAL  # noqa: E402
-from test_orders import program_strategy, random_strategy, same  # noqa: E402
+from test_guarantees import same  # noqa: E402
+from test_orders import program_strategy, random_strategy  # noqa: E402
 from weir import (Costs, Orders, Price, Ratio, WeirError, WeirWarning, engine_py, from_entry, lag,  # noqa: E402
                   orders, panel, percent_of_equity, strategy, units, where)
 from weir.expr import Expr  # noqa: E402

@@ -2,7 +2,7 @@
 # Never regenerate it: a change to these bits is a change to what saved programs compute.
 # Ticked prices (tick 0.25), fed as tick counts: ranks read counts.
 # `lanes N rows T`, then one line per present cell, by row then lane:
-# `row lane: each input's f64 bits -> each output's f64 bits` (16 hex digits). Any NaN matches any NaN.
+# `row lane: each input's f64 bits -> each output's f64 bits` (16 hex digits). Outputs match bit for bit, NaNs included.
 lanes 8 rows 40
 0 0: 407a200000000000 -> 7ff8000000000000 4008000000000000 3ff0000000000000 4008aaaaaaaaaaa0 7ff8000000000000
 0 1: 4079c00000000000 -> 7ff8000000000000 4000000000000000 3ff0000000000000 3ff9555555555540 7ff8000000000000

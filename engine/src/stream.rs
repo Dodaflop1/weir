@@ -12,7 +12,7 @@ use crate::broker::{self, Broker};
 use crate::cs::{cs_one, planted, Bug};
 use crate::ir::{one_lane, Gated, Ir, Op, Scan};
 use crate::portfolio::{self, portfolio_row};
-use crate::kernels::{binary, gate_open, select, unary, Overflow, NAN};
+use crate::kernels::{binary, gate_open, output, select, unary, Overflow, NAN};
 
 /// One tick of the row schedule over `ops`, shared by `Stream` and scan bodies.
 #[inline]
@@ -128,8 +128,9 @@ impl Rows {
         crate::ir::reserve_time_windows(&mut self.ops, n);
     }
 
+    /// Node `node`'s value as an output: every NaN as one NaN (`kernels::output`, LUC-137).
     #[inline]
-    pub fn value(&self, node: usize) -> f64 {
-        self.vals[node]
+    pub fn output(&self, node: usize) -> f64 {
+        output(self.vals[node])
     }
 }

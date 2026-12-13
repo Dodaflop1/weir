@@ -7,11 +7,15 @@ phase 1 of design 0023 (``saved_ir``, ``ir.to_text``, the program's
 fingerprint, the engines' outputs, a strategy's trade list and live snapshot),
 so the same code runs on the old and the new version.
 ``tests/fixtures/events_compat.json`` holds the result on main before LUC-112
-(``6d83745``), generated once, never regenerated:
+(``6d83745``), generated once (and once more by LUC-137, below):
 
     git worktree add /tmp/before 6d83745   # main before LUC-112
     cp tests/events_compat.py /tmp/before/tests/
     cd /tmp/before && python scripts/build_engine.py && python tests/events_compat.py > events_compat.json
+
+LUC-137 recorded it again on ``6d83745`` with ``timeframes_compat._sha`` writing every NaN as the positive
+quiet NaN, as outputs now are (CHANGELOG, "Every NaN a signal outputs is the same NaN"): only
+``signal_signal1``'s two output digests changed, its output being ``-x`` of a NaN.
 
 The cases:
 

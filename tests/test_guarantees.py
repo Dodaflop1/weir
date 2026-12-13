@@ -244,20 +244,36 @@ def live_mat(sig, rows) -> np.ndarray:
     return np.array(vals, dtype=np.float64).reshape(len(rows), k).T
 
 
-def random_data(seed: int, size=None):
+# NaNs of both signs, some with a payload (``signed=True``): every output NaN
+# must be the same NaN in every engine and schedule (LUC-137), so this file's
+# own tests feed NaNs that can be told apart. The default leaves the data as
+# the compatibility digests (``rolling_compat``, ``operators_compat``) recorded it.
+NAN_BITS = np.array([0x7FF8000000000000, 0xFFF8000000000000, 0x7FF8000000000001, 0xFFF80000DEADBEEF],
+                    dtype=np.uint64).view(np.float64)
+
+
+def signed_nans(rng, col):
+    """Replace each NaN in ``col`` with one of ``NAN_BITS``, at random."""
+    where = np.isnan(col)
+    col[where] = rng.choice(NAN_BITS, int(where.sum()))
+
+
+def random_data(seed: int, size=None, signed=False):
     rng = np.random.default_rng(seed)
     T = int(rng.choice([0, 1, 3, 17, 60, 150, 240, 400, 600])) if size is None else size
     cols = []
     for _ in range(3):
         c = rng.normal(0, 1, T) * rng.choice([1e-3, 1.0, 1e4])
         c[rng.random(T) < 0.03] = np.nan
+        if signed:
+            signed_nans(rng, c)
         if T and rng.random() < 0.3:
             c[rng.integers(0, T)] = rng.choice([np.inf, -np.inf, 0.0])
         cols.append(c)
     return cols
 
 
-def random_tick_data(seed, tick, size=None):
+def random_tick_data(seed, tick, size=None, signed=False):
     rng = np.random.default_rng(seed)
     if size is None:
         size = int(rng.choice([0, 1, 3, 17, 60, 150]))
@@ -266,16 +282,18 @@ def random_tick_data(seed, tick, size=None):
     for _ in range(3):
         values = np.array([float(int(n) * tick) for n in rng.integers(-bound, bound, size)], dtype=np.float64)
         values[rng.random(size) < 0.1] = np.nan
+        if signed:
+            signed_nans(rng, values)
         cols.append(values)
     return cols
 
 
 def program_cases(offset=0):
     for seed in range(N_PROGRAMS):
-        yield seed, random_signal(seed), random_data(seed + offset)
+        yield seed, random_signal(seed), random_data(seed + offset, signed=True)
     for seed in range(max(1, N_PROGRAMS // 3)):
         sig = random_ticked_signal(seed)
-        yield seed, sig, random_tick_data(seed + offset, sig.inputs[0][1].tick)
+        yield seed, sig, random_tick_data(seed + offset, sig.inputs[0][1].tick, signed=True)
 
 
 def history(sig, cols, engine):
@@ -286,12 +304,9 @@ def history(sig, cols, engine):
 
 
 def same(a, b) -> bool:
-    """Bitwise equality, treating every NaN as equal."""
-    a, b = np.asarray(a), np.asarray(b)
-    if a.shape != b.shape:
-        return False
-    both_nan = np.isnan(a) & np.isnan(b)
-    return bool(np.all(both_nan | (a.view(np.int64) == b.view(np.int64))))
+    """Bitwise equality, NaNs included: a NaN's sign and payload must match too (LUC-137)."""
+    a, b = np.ascontiguousarray(a, dtype=np.float64), np.ascontiguousarray(b, dtype=np.float64)
+    return a.shape == b.shape and bool(np.all(a.view(np.int64) == b.view(np.int64)))
 
 
 class Guarantees(unittest.TestCase):
@@ -318,10 +333,10 @@ class Guarantees(unittest.TestCase):
         from one block to the next exactly as it does from one tick to the next."""
         n = max(1, N_PROGRAMS // 6)
         for T in (ENGINE_BLOCK - 1, ENGINE_BLOCK, ENGINE_BLOCK + 1, 2 * ENGINE_BLOCK + 3):
-            cases = [(random_signal(s), random_data(s + 40_000, T)) for s in range(n)]
+            cases = [(random_signal(s), random_data(s + 40_000, T, signed=True)) for s in range(n)]
             for s in range(max(1, n // 3)):
                 sig = random_ticked_signal(s)
-                cases.append((sig, random_tick_data(s + 40_000, sig.inputs[0][1].tick, T)))
+                cases.append((sig, random_tick_data(s + 40_000, sig.inputs[0][1].tick, T, signed=True)))
             for sig, cols in cases:
                 a, b, c = cols
                 hist = history(sig, cols, "rust")
@@ -341,7 +356,7 @@ class Guarantees(unittest.TestCase):
                 rng = np.random.default_rng(seed)
                 future = [rng.normal(0, 50, T - k) for _ in cols]
             else:
-                future = random_tick_data(seed + 30_000, tick, T - k)
+                future = random_tick_data(seed + 30_000, tick, T - k, signed=True)
             changed = [np.concatenate([col[:k], tail]) for col, tail in zip(cols, future)]
             for engine in self._engines():
                 before = history(sig, cols, engine)

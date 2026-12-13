@@ -290,7 +290,11 @@ fn columns(n: usize, t: usize, seed: u64, ticked: bool) -> Vec<Vec<f64>> {
                         return clock;
                     }
                     match r % 100 {
-                        0..=3 => f64::NAN,
+                        // NaNs of both signs, some with a payload: every output NaN must still be one NaN (LUC-137)
+                        0 => f64::NAN,
+                        1 => -f64::NAN,
+                        2 => f64::from_bits(0x7ff8_0000_0000_0001),
+                        3 => f64::from_bits(0xfff8_0000_dead_beef),
                         4 if !ticked => f64::INFINITY,
                         5 if ticked => (1i64 << 52) as f64,
                         _ if ticked => ((r >> 40) % 2001) as f64 - 1000.0,
@@ -300,13 +304,6 @@ fn columns(n: usize, t: usize, seed: u64, ticked: bool) -> Vec<Vec<f64>> {
                 .collect()
         })
         .collect()
-}
-
-/// The bits, with every NaN the same: as in `tests/test_guarantees.py`, NaN
-/// payloads and signs are not part of the guarantee (x86 makes `inf - inf` a
-/// negative NaN, and the two schedules may pass on either operand's NaN).
-fn bits_nan_eq(v: &[f64]) -> Vec<u64> {
-    v.iter().map(|x| if x.is_nan() { f64::NAN.to_bits() } else { x.to_bits() }).collect()
 }
 
 /// Feed the rows one by one to a fresh stream.
@@ -341,7 +338,7 @@ fn backtest_blocks_carry_state_bit_for_bit() {
             let (live, live_over) = streamed(&p, &cols, t);
             let mut out = vec![0.0; p.outputs().len() * t];
             let over = p.backtest(&refs, &mut out).unwrap();
-            assert_eq!(bits_nan_eq(&out), bits_nan_eq(&live), "t = {t}");
+            assert_eq!(bits(&out), bits(&live), "t = {t}");
             assert_eq!(over.count, live_over, "t = {t}");
             if ticked {
                 assert!(over.count > 0, "the ticked data should overflow");
@@ -350,7 +347,7 @@ fn backtest_blocks_carry_state_bit_for_bit() {
             let whole = run_blocked(&p.inner.ir, &refs, t, &mut out, t);
             for block in [1, 2, 3, 7, 64, BLOCK + 1] {
                 let o = run_blocked(&p.inner.ir, &refs, t, &mut out, block);
-                assert_eq!(bits_nan_eq(&out), bits_nan_eq(&live), "t = {t}, block = {block}");
+                assert_eq!(bits(&out), bits(&live), "t = {t}, block = {block}");
                 assert_eq!(o, whole, "t = {t}, block = {block}");
             }
         }
@@ -472,4 +469,33 @@ fn derived_lines_need_python() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// LUC-137: `a + b` where `a` and `b` are NaNs of opposite signs. Which one an
+/// addition returns is the hardware's (and the compiler's: the column
+/// schedule's vectorised loop may swap the operands), so every output NaN is
+/// written as the positive quiet NaN, in both schedules, whatever the
+/// operands' signs and payloads.
+#[test]
+fn every_output_nan_is_one_nan_in_both_schedules() {
+    // `{a + b, -(a + b), a * b, a}` over `(a, b)`
+    const IR: &str = "weir-ir 4\ninputs 2\nnodes 5\ninput 0 1 0.0\ninput 0 1 1.0\nadd 2 0 1 0\nneg 1 2 0\n\
+                      mul 2 0 1 0\noutputs 4 2 3 4 0\n";
+    let p = Program::from_ir(IR).unwrap();
+    let nans = [f64::NAN, -f64::NAN, f64::from_bits(0x7ff8_0000_0000_0001), f64::from_bits(0xfff4_0000_0000_0001)];
+    let t = 4096; // several blocks, long enough for the vectorised loops
+    let a: Vec<f64> = (0..t).map(|i| if i % 5 == 4 { i as f64 } else { nans[i % 4] }).collect();
+    let b: Vec<f64> = (0..t).map(|i| if i % 7 == 6 { 1.0 } else { nans[(i + 1) % 4] }).collect();
+    let mut out = vec![0.0; 4 * t];
+    p.backtest(&[&a, &b], &mut out).unwrap();
+    let (live, _) = streamed(&p, &[a.clone(), b.clone()], t);
+    assert_eq!(bits(&out), bits(&live));
+    let mut fed = vec![0.0; 4 * t];
+    p.stream().warmup_into(&[&a, &b], &mut fed).unwrap();
+    assert_eq!(bits(&out), bits(&fed));
+    for (i, &x) in out.iter().enumerate() {
+        assert!(!x.is_nan() || x.to_bits() == crate::OUTPUT_NAN, "output {i}: {:#x}", x.to_bits());
+    }
+    assert!(out.iter().filter(|x| x.is_nan()).count() > t, "most outputs should be NaN");
+    assert!(out.iter().any(|x| !x.is_nan()), "some outputs should be numbers");
 }

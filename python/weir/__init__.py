@@ -22,7 +22,7 @@ from .live import load_state
 from .sweep import SweepResult, sweep
 from .snapshot import (CorruptSnapshotError, SnapshotError, TruncatedSnapshotError, UnsupportedVersionError,
                        WrongKindError, WrongProgramError)
-from .expr import (Expr, as_float, bars_since, bfill, clip, cummax, cummin, cumsum, diff, ema, exp, expanding_mean,
+from .expr import (Expr, adjusted, as_float, as_traded, bars_since, bfill, clip, cummax, cummin, cumsum, diff, ema, exp, expanding_mean,
                    expanding_std, ffill, fillna, isnan, lag, lead, log, log_return, maximum, minimum, pct_change,
                    retick, rolling_count, rolling_max, rolling_mean, rolling_min, rolling_std, rolling_sum, rolling_var,
                    rolling_vwap, scan, sign, sqrt, vwap, where, zscore)
@@ -43,8 +43,9 @@ from .ticks import round_to_tick
 from .calendars import Calendar, TimeTable, by_time
 from .events import Events
 from .timeframes import Timeframe, timeframe
-from .units import Bool, Category, Duration, Notional, Price, Ratio, Time, Volume
+from .units import AdjustedPrice, AdjustedVolume, Bool, Category, Duration, Notional, Price, Ratio, Time, Volume
 from . import ta  # noqa: E402  (a submodule: `from weir import ta`, then `ta.rsi(...)`)
+from . import actions  # noqa: E402  (design 0020: `weir.actions.events`, `unadjust`, `from_factor`)
 
 __version__ = "0.7.0"
 
@@ -56,11 +57,11 @@ def engine() -> str:
 
 
 __all__ = [
-    "research", "margin", "ta", "signal", "Signal", "LiveSignal", "IR", "load_state",
+    "research", "margin", "ta", "actions", "signal", "Signal", "LiveSignal", "IR", "load_state",
     "SnapshotError", "WrongProgramError", "WrongKindError", "UnsupportedVersionError", "CorruptSnapshotError",
     "TruncatedSnapshotError", "WeirError", "WeirWarning", "EngineWarning", "explain_error", "engine", "Expr",
-    "Price", "Volume", "Notional", "Ratio", "Bool", "Category",
-    "as_float", "retick", "round_to_tick",
+    "Price", "Volume", "Notional", "Ratio", "Bool", "Category", "AdjustedPrice", "AdjustedVolume",
+    "adjusted", "as_traded", "as_float", "retick", "round_to_tick",
     "lag", "lead", "diff", "pct_change", "log_return",
     "rolling_sum", "rolling_mean", "rolling_var", "rolling_std", "rolling_min", "rolling_max", "zscore",
     "rolling_count", "bars_since", "highest", "lowest", "bars_since_highest", "bars_since_lowest", "crossover",

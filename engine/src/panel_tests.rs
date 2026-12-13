@@ -29,8 +29,9 @@ pub(crate) fn golden_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("tests").join("golden")
 }
 
+/// Bitwise equality, NaNs included: every output NaN is the same NaN (LUC-137).
 pub(crate) fn same(a: f64, b: f64) -> bool {
-    (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits()
+    a.to_bits() == b.to_bits()
 }
 
 /// A panel: `cols[c][l * rows + r]`, `presence[l * rows + r]`.

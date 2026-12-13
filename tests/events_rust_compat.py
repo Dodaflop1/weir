@@ -5,8 +5,8 @@ Phase 3 lets the Rust engine read IR 17 (event inputs) and gives programs with a
 event input that text. Every other program must keep its exact IR version, text,
 fingerprint, outputs, trades and snapshots (0023 §5.2, 0006 D2), and every
 program with an event input must keep its outputs (NaN sign aside in Rust's
-backtest, for the two programs named in the test); its fingerprint and live
-snapshot change once, by design (below).
+backtest, for two programs, until LUC-137 wrote every output NaN as one NaN);
+its fingerprint and live snapshot change once, by design (below).
 
 ``digests()`` uses only what existed before phase 3 (``saved_ir``,
 ``ir.to_text``, ``program_text``, the engines' backtests, a strategy's trades
@@ -27,6 +27,10 @@ event programs' entries changed: ``out`` and ``out_python`` of the five whose
 Linux output holds a negative NaN (``events_5``, ``events_19``, ``events_30``,
 ``events_59``, ``events_panel_5``) and five ``snapshot_python`` digests; the
 814 other programs' entries are the same bits.
+
+LUC-137 recorded it again on ``6f0dc81`` with ``timeframes_compat._sha`` writing every NaN as the positive
+quiet NaN, as outputs now are (CHANGELOG, "Every NaN a signal outputs is the same NaN"): only
+``compat_signal_signal1``'s two output digests changed, its output being ``-x`` of a NaN.
 
 The cases:
 
@@ -49,8 +53,8 @@ input now names its saved text in snapshots (``program_text()`` is
 ``saved_ir()``, as for every other program), where phase 2, never released,
 named phase 2's ``events_text()`` (removed in phase 3). So the 76 ``events_*``
 programs' ``fingerprint`` and ``snapshot_python`` digests change; apart from
-the NaN signs of two programs' Rust outputs (``Compatibility.NAN_SIGN``),
-nothing else does.
+the NaN signs of two programs' Rust outputs (``events_48`` and ``events_59``,
+which LUC-137 made the same as Python's), nothing else does.
 ``tests/fixtures/events_rust_compat_phase3.json`` holds their new values,
 recorded with this branch (``python tests/events_rust_compat.py`` and those two
 fields of the 76 entries kept); ``test_events_rust.Compatibility`` checks every

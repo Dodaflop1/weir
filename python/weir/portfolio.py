@@ -123,6 +123,13 @@ class Portfolio(Signal):
     DELIST_INPUT = "_delist"
     TIME_INPUT = "_t"
 
+    @property
+    def _EXPOSED(self) -> tuple:
+        """Design 0020, W0217: the units held, and the order waiting for the next open, sized at the close in the
+        shares before a split or roll that takes effect on that bar (with ``fills="close"`` the order fills at
+        its own close, so nothing waits)."""
+        return ("units",) if self.fills == "close" else ("units", "order")
+
     def __init__(self, fn, name=None, *, capital=100_000.0, costs=None, fills="tradingview", long_only=True,
                  max_gross=1.0, cash_buffer=0.01, borrow_pct=0.0, min_notional=0.0, cost_basis="solve",
                  absent="hold", annotation_locals=None, restated=None):
@@ -345,6 +352,7 @@ class Portfolio(Signal):
         layout = self._prepare_single(data, cols)
         out = self._run(layout, eng)
         self._data_warnings(layout)
+        self._adjust_warnings(layout, out)
         T = out.shape[1]
         index = layout.index
         times = index if index is not None and not isinstance(index, frames.Native) else pd.RangeIndex(T)

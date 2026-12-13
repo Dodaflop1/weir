@@ -24,6 +24,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 import weir  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_guarantees import same  # noqa: E402
 from weir import (Bool, Price, Ratio, Time, Volume, WeirError, ema, engine_py, lag, minutes, rolling_max,  # noqa: E402
                   rolling_mean, rolling_min, rolling_std, rolling_sum, rolling_var, rolling_vwap, scan, seconds,
                   signal, where, zscore)
@@ -32,11 +34,6 @@ from weir.compiler import Signal  # noqa: E402
 ENGINES = ["python", "rust"] if weir.engine() == "rust" else ["python"]
 MIN = 60_000_000.0  # one minute in us
 OPS = ["sum", "mean", "var", "std", "min", "max"]
-
-
-def same(a, b) -> bool:
-    a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
-    return a.shape == b.shape and bool(np.all((np.isnan(a) & np.isnan(b)) | (a.view(np.int64) == b.view(np.int64))))
 
 
 def codes(fn) -> list:
