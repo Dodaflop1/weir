@@ -22,6 +22,9 @@ import sys
 import tempfile
 import unittest
 
+import numpy as np
+import pandas as pd
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 EXAMPLES = os.path.join(ROOT, "examples")
@@ -82,7 +85,8 @@ class Examples(unittest.TestCase):
     def test_every_example_is_tested(self):
         scripts = {f for f in os.listdir(EXAMPLES) if f.endswith(".py")} - HELPERS
         tested = {"quickstart.py", "demo.py", "mistakes.py", "cross_sectional.py", "save_and_run.py",
-                  "panel_momentum.py", "daily_filter.py", "daily_portfolio.py"}
+                  "panel_momentum.py", "daily_filter.py", "daily_portfolio.py", "funding_filter.py",
+                  "earnings_drift.py", "vix_regime.py"}
         self.assertEqual(scripts, tested, "add a test for each new example")
 
     def test_quickstart(self):
@@ -148,6 +152,97 @@ class Examples(unittest.TestCase):
         ref = run([os.path.join(EXAMPLES, "daily_portfolio.py")], self.tmp, WEIR_ENGINE="python")
         self.check(ref, "daily_portfolio.py (WEIR_ENGINE=python)")
         self.assertEqual(ref.stdout, res.stdout)
+
+    # design 0023, phase 4 (§7): each validation shows the naive join beside Weir's, with the numbers
+    @staticmethod
+    def sharpes(stdout):
+        """{label: Sharpe} from an example's table rows ("  label   +1.23 (+0.1 to +2.3) ...")."""
+        return {m.group(1).strip(): float(m.group(2))
+                for m in re.finditer(r"^  (\S.*?)\s+([+-]\d+\.\d\d) \([+-]", stdout, re.M)}
+
+    def test_funding_filter(self):
+        res = run([os.path.join(EXAMPLES, "funding_filter.py")], self.tmp)
+        self.check(res, "funding_filter.py")
+        sr = self.sharpes(res.stdout)
+        self.assertGreater(sr["naive: labelled by the period it covers"],
+                           sr["Weir: visible from its known_at"] + 1.0, res.stdout)
+        self.assertIn("equals weir.margin.funding_per_bar on every bar: True", res.stdout)
+        self.assertRegex(res.stdout, r"known \S+ 08:00:00\.000: visible on the 07:00 bar, decided at its end, 08:00")
+        self.assertRegex(res.stdout, r"known \S+ \d\d:00:00\.0\d\d: visible on the (\d\d):00 bar, decided at its end")
+
+    def test_funding_filter_reads_binance_files(self):
+        """--data reads Binance's monthly archive format (written here from the synthetic data, no network) and
+        gives the synthetic run's numbers."""
+        import importlib.util
+        import zipfile
+        spec = importlib.util.spec_from_file_location("funding_filter_example", os.path.join(EXAMPLES, "funding_filter.py"))
+        ex = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ex)
+        bars, st = ex.synthetic()
+        ms = lambda idx: (idx.as_unit("us").asi8 // 1000)  # noqa: E731
+        data = os.path.join(self.tmp, "um")
+        os.makedirs(data)
+        for month, b in bars.groupby(bars.index.strftime("%Y-%m")):
+            k = b.reset_index(drop=True).assign(open_time=ms(b.index))[["open_time", "open", "high", "low", "close"]]
+            for kind, frame in (("1h", k), ("markPrice-1h", None)):
+                if frame is None:
+                    s = st[st["known_at"].dt.strftime("%Y-%m") == month]
+                    frame = pd.DataFrame({"open_time": ms(pd.DatetimeIndex(s["known_at"]).floor("h")), "open": s["mark"]})
+                with zipfile.ZipFile(os.path.join(data, f"BTCUSDT-{kind}-{month}.zip"), "w") as z:
+                    z.writestr("x.csv", frame.to_csv(index=False))
+            s = st[st["known_at"].dt.strftime("%Y-%m") == month]
+            f = pd.DataFrame({"calc_time": ms(pd.DatetimeIndex(s["known_at"])), "funding_interval_hours": 8,
+                              "last_funding_rate": s["rate"]})
+            with zipfile.ZipFile(os.path.join(data, f"BTCUSDT-fundingRate-{month}.zip"), "w") as z:
+                z.writestr("x.csv", f.to_csv(index=False))
+        real = run([os.path.join(EXAMPLES, "funding_filter.py"), "--data", data], self.tmp)
+        self.check(real, "funding_filter.py --data")
+        synth = run([os.path.join(EXAMPLES, "funding_filter.py")], self.tmp)
+        self.assertEqual(real.stdout.replace("BTCUSDT", "synthetic perpetual"), synth.stdout)
+
+    def test_earnings_drift(self):
+        res = run([os.path.join(EXAMPLES, "earnings_drift.py")], self.tmp)
+        self.check(res, "earnings_drift.py")
+        sr = self.sharpes(res.stdout)
+        weir = sr["Weir: visible from its known_at"]
+        self.assertGreater(sr["naive: joined on the period's end"], weir + 0.5, res.stdout)
+        self.assertGreater(sr["naive: a date read as 00:00"], weir, res.stdout)
+        self.assertIn("equals the pandas join on each row's 16:00 close, bit for bit: True", res.stdout)
+        self.assertRegex(res.stdout, r"after the close \((\w{3}) [\d-]+ 16:05\) is visible on the \w{3} [\d-]+ row")
+        self.assertRegex(res.stdout, r"before the open \(\w{3} ([\d-]+) 08:00\) is visible on the \w{3} \1 row")
+        self.assertIn("pandas midnights: W0918", res.stdout)
+
+    def test_vix_regime(self):
+        res = run([os.path.join(EXAMPLES, "vix_regime.py")], self.tmp)
+        self.check(res, "vix_regime.py")
+        sr = self.sharpes(res.stdout)
+        right = sr['Weir, dates="end", tz="America/New_York"']
+        self.assertEqual(right, sr["Weir, stamped 16:15 New York"])
+        self.assertIn('dates="end" and 16:15 stamps give the same bars: True', res.stdout)
+        self.assertGreater(sr["Weir, stamped 16:00 (a wrong stamp)"], right + 0.2, res.stdout)
+        self.assertGreater(sr["pandas, the same day's VIX from its open"], 3.0, res.stdout)
+        self.assertIn("the VIX of Wed 2015-01-14 is visible on the Thu 2015-01-15 row (it ends 16:00); a trade on it "
+                      "fills at the open of Fri 2015-01-16", res.stdout)
+        self.assertIn("the VIX of Fri 2015-01-09 is visible on the Mon 2015-01-12 row (it ends 16:00); a trade on it "
+                      "fills at the open of Tue 2015-01-13", res.stdout)
+
+    def test_vix_regime_reads_a_cboe_file(self):
+        try:
+            import exchange_calendars as xc
+        except ImportError:
+            self.skipTest("--csv uses calendar=\"XNYS\", which needs exchange_calendars")
+        days = xc.get_calendar("XNYS").sessions_in_range("2023-11-01", "2023-12-29")  # Thanksgiving, a half day
+        rng = np.random.default_rng(0)
+        c = 400.0 * np.exp(np.cumsum(0.01 * rng.standard_normal(len(days))))
+        pd.DataFrame({"Date": days.strftime("%Y-%m-%d"), "Open": c, "High": c * 1.01, "Low": c * 0.99,
+                      "Close": c * 1.001}).to_csv(os.path.join(self.tmp, "spy.csv"), index=False)
+        v = (20.0 * np.exp(np.cumsum(0.05 * rng.standard_normal(len(days))))).round(2)
+        pd.DataFrame({"DATE": days.strftime("%m/%d/%Y"), "OPEN": v, "HIGH": v, "LOW": v, "CLOSE": v}).to_csv(
+            os.path.join(self.tmp, "VIX_History.csv"), index=False)
+        res = run([os.path.join(EXAMPLES, "vix_regime.py"), "--csv", "VIX_History.csv", "--bars", "spy.csv"], self.tmp)
+        self.check(res, "vix_regime.py --csv")
+        self.assertIn(f"Cboe VIX: {len(days)} sessions", res.stdout)
+        self.assertIn('dates="end" and 16:15 stamps give the same bars: True', res.stdout)
 
     def test_save_and_run(self):
         res = run([os.path.join(EXAMPLES, "save_and_run.py")], self.tmp)
