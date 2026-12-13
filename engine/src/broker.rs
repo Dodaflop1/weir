@@ -1790,7 +1790,7 @@ impl Broker {
     /// timetable).
     #[inline]
     fn is_series(&self, j: usize) -> bool {
-        self.series.as_ref().is_some_and(|cs| cs.kinds[j] == KIND_SERIES || cs.kinds[j] == KIND_TICKS)
+        self.series.as_ref().map_or(false, |cs| cs.kinds[j] == KIND_SERIES || cs.kinds[j] == KIND_TICKS)
     }
 
     pub(crate) fn load(&mut self, r: &mut Reader) -> Result<(), SnapshotError> {
@@ -1833,7 +1833,7 @@ impl Broker {
             self.seen[j] = r.bool()?;
             let (v, a) = (self.latched[j], self.ages[j]);
             let ok = if self.seen[j] { v >= 0.0 && v.is_finite() && (j < 2 || v < 100.0) } else { v.is_nan() && a == 0.0 };
-            r.check(ok && a >= 0.0 && a < 9_007_199_254_740_992.0 && a.fract() == 0.0,
+            r.check(ok && (0.0..9_007_199_254_740_992.0).contains(&a) && a.fract() == 0.0,
                     "a broker's cost latch out of range")?;
         }
         self.cursors = [None; 4];
@@ -2191,12 +2191,11 @@ impl Broker {
     /// value nothing moves (warm-up).
     fn latch(&mut self, v: [f64; 4]) {
         let mut held = 0.0;
-        for j in 0..4 {
+        for (j, &x) in v.iter().enumerate() {
             if !self.is_series(j) {
                 continue;
             }
-            let x = v[j];
-            let valid = x >= 0.0 && x < f64::INFINITY && (j < 2 || x < 100.0);
+            let valid = (0.0..f64::INFINITY).contains(&x) && (j < 2 || x < 100.0);
             // a planted bug (design 0039, §8): an invalid value latched as 0
             let (valid, x) = if planted(Bug::InvalidLatchedAsZero) && !valid { (true, 0.0) } else { (valid, x) };
             if valid {
@@ -3861,6 +3860,133 @@ mod tests {
         for bug in [Bug::PercentAfterCosts, Bug::CostRoundedDown, Bug::CostRoundedApart] {
             crate::panel_tests::assert_caught(bug, percent_goldens_mismatch);
         }
+    }
+
+    // ------------------------------------------------ design 0039, phase 2: cost series
+
+    /// A broker with a cost-series block: `kinds` per field (slippage, half spread, their percents; 1 a series),
+    /// the scale and `max_age`, and the constant percents `fs`, `fh` (a percent block when either is set).
+    fn sbroker(kinds: [f64; 4], scale: f64, max_age: f64, fs: f64, fh: f64) -> Broker {
+        let mut p = [scale, max_age, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0];
+        for (j, k) in kinds.iter().enumerate() {
+            p[2 + 2 * j] = *k;
+        }
+        let n = kinds.iter().filter(|k| **k == 1.0).count();
+        let blocks = Blocks { percent_costs: if fs != 0.0 || fh != 0.0 { PercentCosts::new(&[fs, fh, 0.0, 0.0]).ok() }
+                                             else { None },
+                              cost_series: Some(CostSeries::new(&p, &[]).unwrap()), ..Blocks::default() };
+        let mut one = pparams(0.01);
+        one[0] = 0.0; // the "ignore" policy
+        Broker::with_blocks(&vec![0; N_ARGS + n], &one, None, blocks).unwrap()
+    }
+
+    /// One bar: OHLC, the entry, an absolute stop, then the series values (in field order).
+    fn sbar(b: &mut Broker, px: f64, entry: f64, stop: f64, series: &[f64]) -> [f64; N_OUT] {
+        let mut row = vec![px, px, px, px, entry, 0.0, stop, NAN, NAN, 0.0, NAN];
+        row.extend_from_slice(series);
+        b.step(&row);
+        b.out
+    }
+
+    /// §3.3: a series read at a close prices the next bar's fills; invalid values are held (warm-up isn't);
+    /// warm-up and `max_age` refuse entries; the scale multiplies the series only.
+    fn series_hand_mismatch() -> Option<String> {
+        let check = |what: &str, got: f64, want: f64| (got != want).then(|| format!("{what}: {got} != {want}"));
+        // a slippage series: 0.02 at bar 0's close prices bar 1's entry; bar 1's own 0.5 waits for its close
+        let mut b = sbroker([1.0, 0.0, 0.0, 0.0], 1.0, 0.0, 0.0, 0.0);
+        sbar(&mut b, 10.0, 1.0, NAN, &[0.02]);
+        let out = sbar(&mut b, 10.0, 0.0, NAN, &[0.5]);
+        if let Some(m) = check("entry", out[4], 10.0 + (0.01 + 0.02))
+            .or_else(|| check("adverse", out[O_ADVERSE], 0.01 + 0.02))
+            .or_else(|| check("value", out[O_COSTS], 0.02)) {
+            return Some(m);
+        }
+        // warm-up: NaN, NaN refuse two entries and are not held; then NaN, -1, inf are held at 0.03
+        let mut b = sbroker([1.0, 0.0, 0.0, 0.0], 1.0, 0.0, 0.0, 0.0);
+        let (mut held, mut unseen) = (Vec::new(), Vec::new());
+        for v in [NAN, NAN, 0.03, NAN, -1.0, INF, 0.05] {
+            let out = sbar(&mut b, 10.0, if unseen.len() < 2 { 1.0 } else { 0.0 }, NAN, &[v]);
+            held.push(out[O_COST_COUNTS]);
+            unseen.push(out[O_COST_COUNTS + 1]);
+        }
+        if held != [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0] || unseen[..2] != [1.0, 1.0] {
+            return Some(format!("held {held:?}, unseen {unseen:?}"));
+        }
+        // max_age = 1: an entry decided with a value two closes old is refused; the stop still fills at it
+        let mut b = sbroker([1.0, 0.0, 0.0, 0.0], 1.0, 1.0, 0.0, 0.0);
+        sbar(&mut b, 10.0, 0.0, NAN, &[0.02]);
+        sbar(&mut b, 10.0, 0.0, NAN, &[NAN]);
+        let out = sbar(&mut b, 10.0, 1.0, NAN, &[NAN]);
+        if let Some(m) = check("stale", out[O_COST_COUNTS + 2], 1.0).or_else(|| check("pend", out[8], 0.0)) {
+            return Some(m);
+        }
+        let mut b = sbroker([1.0, 0.0, 0.0, 0.0], 1.0, 1.0, 0.0, 0.0);
+        sbar(&mut b, 10.0, 1.0, 9.0, &[0.02]);
+        sbar(&mut b, 10.0, 0.0, 9.0, &[NAN]);
+        sbar(&mut b, 10.0, 0.0, 9.0, &[NAN]);
+        let out = sbar(&mut b, 8.0, 0.0, 9.0, &[NAN]);
+        if let Some(m) = check("stop", out[5], 8.0 - (0.01 + 0.02)) {
+            return Some(m);
+        }
+        // the scale doubles the series (slippage and slippage percent), never the constant half-spread percent
+        let mut b = sbroker([1.0, 0.0, 1.0, 0.0], 2.0, 0.0, 0.0, 0.001);
+        sbar(&mut b, 100.0, 1.0, NAN, &[0.02, 0.1]);
+        let out = sbar(&mut b, 100.0, 0.0, NAN, &[0.02, 0.1]);
+        let want = (0.01 + 2.0 * (0.02 + 0.0)) + 100.0 * (0.001 + 2.0 * (0.1 / 100.0 + 0.0));
+        check("scaled", out[O_ADVERSE], want)
+    }
+
+    fn series_goldens_mismatch() -> Option<String> {
+        golden_mismatch("v23_cost_series")
+            .or_else(|| golden_split_mismatch("v23_cost_series", 7))
+            .or_else(crate::panel_tests::check_goldens)
+    }
+
+    #[test]
+    fn cost_series_hand_cases() {
+        assert_eq!(series_hand_mismatch(), None);
+    }
+
+    #[test]
+    fn the_cost_series_goldens_hold() {
+        assert_eq!(series_goldens_mismatch(), None);
+    }
+
+    #[test]
+    fn planted_cost_series_bugs_are_caught() {
+        for bug in [Bug::SeriesReadAtFillBar, Bug::InvalidLatchedAsZero, Bug::WarmupCountedAsHeld,
+                    Bug::ScaleOnConstants] {
+            crate::panel_tests::assert_caught(bug, series_hand_mismatch);
+        }
+        for bug in [Bug::SeriesReadAtFillBar, Bug::InvalidLatchedAsZero, Bug::TimetableAtBarEnd,
+                    Bug::CostLatchNotSaved] {
+            crate::panel_tests::assert_caught(bug, series_goldens_mismatch);
+        }
+    }
+
+    #[test]
+    fn cost_series_check_their_params() {
+        let ok = [1.0, 0.0, 1.0, -1.0, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0];
+        assert!(CostSeries::new(&ok, &[]).is_ok());
+        for (k, v) in [(0, -1.0), (0, INF), (1, 0.5), (1, -1.0), (2, 4.0), (2, 3.0), (3, 0.0), (6, 2.0)] {
+            let mut bad = ok;
+            bad[k] = v;
+            assert!(CostSeries::new(&bad, &[]).is_err(), "{k} {v}");
+        }
+        let none = [1.0, 0.0, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0];
+        assert!(CostSeries::new(&none, &[]).unwrap_err().contains("no series"));
+        let aged = [1.0, 3.0, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0, 3.0, 0.0];
+        assert!(CostSeries::new(&aged, &[]).is_err()); // timetable 0 is not defined (and max_age has no series)
+        // a series in ticks needs a grid
+        let ticks = Blocks { cost_series: CostSeries::new(&[1.0, 0.0, 2.0, -1.0, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0], &[])
+                                 .ok(), ..Blocks::default() };
+        assert!(Broker::with_blocks(&[0; N_ARGS + 1], &pparams(0.0), None, ticks.clone()).is_err());
+        assert!(Broker::with_blocks(&[0; N_ARGS + 1], &pparams(0.0), TickScale::new(1, 4), ticks).is_ok());
+        // the args follow the kinds; the version is IR 23
+        let b = sbroker([1.0, 1.0, 0.0, 1.0], 1.0, 0.0, 0.0, 0.0);
+        assert_eq!((b.args().len(), b.n_out()), (N_ARGS + 3, 15 + 2 + 3 + 3));
+        assert!(b.check_version(21).unwrap_err().contains("needs IR 23"));
+        assert!(b.check_version(23).is_ok());
     }
 
     #[test]
