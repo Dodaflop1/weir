@@ -451,7 +451,8 @@ impl Stream {
     }
 
     /// Room for `n` queued events of input `input` (64 until then): pushes beyond it are
-    /// [`TickError::EventQueueFull`]. Call it at start-up; it allocates.
+    /// [`TickError::EventQueueFull`]. It also reserves room for the revisions of `n` periods (an input declared
+    /// with revisions keeps the highest revision pushed for each period). Call it at start-up; it allocates.
     pub fn reserve_events(&mut self, input: usize, n: usize) -> Result<(), TickError> {
         input_of(&self.program, input)?;
         if let Some(ev) = &mut self.events {

@@ -634,14 +634,15 @@ impl Source {
             cursors: [cursor(0), cursor(1)],
             h: f64::NEG_INFINITY,
             last_known: f64::NEG_INFINITY,
-            revisions: Vec::new(),
+            revisions: Vec::with_capacity(if decl.revision { capacity } else { 0 }),
             taken: Vec::with_capacity(capacity),
             taken_vals: Vec::with_capacity(capacity * width),
             inputs: vec![NAN; nf + 2],
         }
     }
 
-    /// Room for `n` queued events (and as many taken by one row, and waiting for `at_open`). Allocates.
+    /// Room for `n` queued events (and as many taken by one row, and waiting for `at_open`), and for the revisions
+    /// of `n` periods. Allocates.
     pub fn reserve(&mut self, n: usize) {
         let n = n.max(self.queue.len());
         self.capacity = n;
@@ -652,6 +653,7 @@ impl Source {
         self.ovals.reserve((2 * n * w).saturating_sub(self.ovals.len()));
         self.taken.reserve(n.saturating_sub(self.taken.len()));
         self.taken_vals.reserve((n * w).saturating_sub(self.taken_vals.len()));
+        self.revisions.reserve(n.saturating_sub(self.revisions.len()));
     }
 
     /// Room for `n` times in every count window (and points in the event program's time windows). Allocates.
