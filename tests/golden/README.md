@@ -246,8 +246,9 @@ flag word set (ten params: the scale, `max_age`, and each of slippage, half
 spread and their percents' kind and timetable; one arg per series field, then
 `t` with a timetable), with the per-slot adverse columns, the value each field
 gives the bar's fills and three counts as outputs, and each series field's
-latch in snapshots. A timetable is a `calendar` table whose bucket "dates"
-index its values, followed by a `timetable` line. One program and data each
+latch in snapshots. A timetable is a `timetable` section after the calendar
+tables: its values, the zone's UTC offset changes over its range, and its
+windows as parts of a local week. One program and data each
 (`tests/cost_series_golden_program.py`, which `tests/test_cost_series.py`
 checks still describes these files and holds the cases below).
 `v23_cost_series` is one instrument on a quarter grid, 15-minute bars across

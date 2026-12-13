@@ -653,7 +653,9 @@ cost by local time of day: `windows` is a list of `("HH:MM", "HH:MM", value)`
 or `("HH:MM", "HH:MM", value, "Mon-Fri")`, in the calendar's zone (or `tz=`),
 `[start, end)`, an end before the start crossing midnight. Windows may not
 overlap, every value and the default are finite and at least 0 (a percent
-field's below 100), and exactly one of `tz=` and `calendar=` is given."""
+field's below 100), and exactly one of `tz=` and `calendar=` is given. A
+timetable has at most 256 windows, and its calendar's range must lie within
+1970-01-01 to 2100-12-31 (`tz=` alone uses 1970 to 2099)."""
 
 EXPLANATIONS["W0249"] = """Costs given in the wrong place.
 
