@@ -1329,8 +1329,7 @@ class _SwitchCost:
         orders = np.where(trade, np.where((x_old != 0.0) & (x_new != 0.0) & (np.sign(x_old) != np.sign(x_new)),
                                           spec["reversal_orders"], 1), 0)
         if any(s_[0].spec.get("series") is not None for s_ in side.values()):
-            money = np.where(trade, self._legs(k, boundary, side, x_old, x_new, px, lanes, orders * spec["order"]),
-                             0.0)
+            money = np.where(trade, self._legs(k, boundary, side, x_old, x_new, px, lanes), 0.0)
         else:
             adv = _switch_adverse(spec, px) if spec["fsum"] else spec["adv"]
             fill = px + sgn * adv
@@ -1343,13 +1342,14 @@ class _SwitchCost:
 
 
     @staticmethod
-    def _legs(k, boundary, side, x_old, x_new, px, lanes, fees):
+    def _legs(k, boundary, side, x_old, x_new, px, lanes):
         """Design 0039, D11 with cost series: a switch as two legs per instrument, each priced by the pick that
         trades it. The part of the old pick's position that is closed pays the old pick's costs (its series
-        latched at the boundary close, held through a gap or warm-up as D4 holds them; its timetables), the part
-        of the new pick's that is opened the new pick's: commission at the leg's fill price, plus its adverse
-        move on every unit. Where both legs cost the same per unit they are one trade, priced as a switch without
-        series is. ``fees``: the per-order charges, added where that switch adds them."""
+        latched at the boundary close, held through a gap or warm-up as D4 holds them; its timetables, commission
+        and point value), the part of the new pick's that is opened the new pick's: commission at the leg's fill
+        price, plus its adverse move on every unit, plus one order (a reversal is two: a close and an open; cost
+        series aren't on portfolios, W0247). Per instrument, where both legs cost the same per unit they are one
+        trade, priced as a switch without series is."""
         same = (x_old != 0.0) & (x_new != 0.0) & (np.sign(x_old) == np.sign(x_new))
         legs = []
         for name, x, sgn in (("old", np.where(same, np.maximum(np.abs(x_old) - np.abs(x_new), 0.0), np.abs(x_old)),
@@ -1357,7 +1357,7 @@ class _SwitchCost:
                              ("new", np.where(same, np.maximum(np.abs(x_new) - np.abs(x_old), 0.0), np.abs(x_new)),
                               np.sign(x_new))):
             if name not in side or not (x > 0.0).any():
-                legs.append((np.zeros(lanes), sgn, np.zeros(lanes), 1.0, 0.0, 0.0))
+                legs.append((np.zeros(lanes), sgn, np.zeros(lanes), 1.0, 0.0, 0.0, 0.0))
                 continue
             h = side[name][0]
             spec = h.spec
@@ -1370,16 +1370,18 @@ class _SwitchCost:
             if np.isnan(adv[x > 0.0]).any():
                 raise ValueError(f"window {k}: the {name} pick's cost series has no valid value before {boundary}, "
                                  "so its side of the switch can't be priced (design 0039, D4)")
-            legs.append((x, sgn, adv, spec["pv"], spec["rate"], spec["unit"]))
+            legs.append((x, sgn, adv, spec["pv"], spec["rate"], spec["unit"], spec["order"]))
 
         def price(x, sgn, adv, pv, rate, unit, fee=0.0):
             q = x / pv
             return np.where(x > 0.0, q * pv * (px + sgn * adv) * rate + q * unit + fee + q * pv * adv, fee)
 
-        (xo, so, ao, *po), (xn, sn, an, *pn) = legs
+        (xo, so, ao, *po, fo), (xn, sn, an, *pn, fn) = legs
+        fees = np.where(xo > 0.0, fo, 0.0) + np.where(xn > 0.0, fn, 0.0)
         one = (xo == 0.0) | (xn == 0.0) | ((ao == an) & (tuple(po) == tuple(pn)))
-        merged = price(xo + xn, np.where(xn > 0.0, sn, so), np.where(xn > 0.0, an, ao), *(pn if (xn > 0.0).any()
-                                                                                          else po), fees)
+        new = xn > 0.0  # per instrument, the merged trade is priced by the pick that trades it (the new, if both)
+        merged = price(xo + xn, np.where(new, sn, so), np.where(new, an, ao),
+                       *(np.where(new, n_, o_) for o_, n_ in zip(po, pn)), fees)
         return np.where(one, merged, price(xo, so, ao, *po) + price(xn, sn, an, *pn) + fees)
 
 

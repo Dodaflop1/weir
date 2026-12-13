@@ -1026,6 +1026,77 @@ class WalkForward(unittest.TestCase):
                 prev = pick
             self.assertGreaterEqual(charged, 3)
 
+    def test_each_instrument_of_a_panel_switch_pays_its_own_picks_costs(self):
+        """On a panel, each instrument's legs are priced by the pick that trades them, whole: its adverse move,
+        commission rate, per-unit and per-order fees. Instruments held by one pick only, by both on one side at
+        different sizes, and reversed; switches to and from cash."""
+        settings = [
+            {"hold": {0: 1.0, 2: 1.0}, "n": 2.0, "level": 0.05, "costs": {"commission_pct": 0.1}},
+            {"hold": {1: -1.0, 2: -1.0}, "n": 1.0, "level": 0.3,
+             "costs": {"commission_pct": 0.5, "commission_per_unit": 0.03, "commission_per_order": 2.0}},
+            {"hold": {2: 1.0}, "n": 3.0, "level": 0.2,
+             "costs": {"commission_pct": 0.25, "commission_per_unit": 0.01, "commission_per_order": 1.0}},
+        ]
+        plan = [0, 1, 0, 2, 0, None, 1, 2]
+        panel = SF.marks_panel({"X0": {}, "X1": {}, "X2": {}})
+        panel["ix"] = panel.index.get_level_values(1).str[1:].astype(float)
+        names = ["X0", "X1", "X2"]
+        times = panel.index.get_level_values(0).unique()
+
+        def make(hold, n, level, costs):
+            def rules(open: Price, high: Price, low: Price, close: Price, ix: Ratio) -> Orders:
+                side = 0.0
+                for j, sd in hold.items():
+                    side = weir.where(ix == float(j), sd, side)
+                return Orders(entry=side, costs=Costs(slippage=(close - close) + level, half_spread=0.02, **costs))
+            return Strategy(rules, "legs", size=units(n), capital=100_000.0, sleeves=3)
+
+        for engine in ENGINES:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", WeirWarning)
+                sw = weir.sweep(make, panel, settings=settings, workers=1, periods=365, freq="D", engine=engine)
+                wf = sw.walk_forward(train=5, test=5, select=_Picks(plan, 5, 5))
+            self.assertFalse(wf["returns"].isna().any())
+            prev, charged, both = None, 0, 0
+            for k, row in wf["windows"].iterrows():
+                pick = None if pd.isna(row["pick"]) else int(row["pick"])
+                if k and pick != prev:
+                    b = times.get_loc(row["test_start"]) - 1
+                    tb = times[b]
+
+                    def pos(i):
+                        bars = sw.result(i).bars
+                        return np.array([bars.loc[(tb, nm), "position"] for nm in names])
+
+                    eq = lambda i: float(sw.result(i).equity.loc[tb])  # noqa: E731
+                    acct = eq(prev) if prev is not None else eq(pick)
+                    x_old = pos(prev) if prev is not None else np.zeros(3)
+                    x_new = pos(pick) * (acct / eq(pick)) if pick is not None else np.zeros(3)
+                    want = Fraction(0)
+                    for j, nm in enumerate(names):
+                        o, nw = x_old[j], x_new[j]
+                        same_side = o and nw and (o > 0) == (nw > 0)
+                        close_q = max(abs(o) - abs(nw), 0.0) if same_side else abs(o)
+                        open_q = max(abs(nw) - abs(o), 0.0) if same_side else abs(nw)
+                        px = Fraction(float(panel.loc[(tb, nm), "close"]))
+                        both += bool(close_q and open_q)
+                        for q, sgn, i in ((close_q, -np.sign(o), prev), (open_q, np.sign(nw), pick)):
+                            if not q:
+                                continue
+                            c = {"commission_pct": 0.0, "commission_per_unit": 0.0, "commission_per_order": 0.0,
+                                 **settings[i]["costs"]}
+                            a = Fraction(0.02) + Fraction(settings[i]["level"])
+                            q = Fraction(float(q))
+                            want += q * (px + int(sgn) * a) * Fraction(c["commission_pct"] / 100.0) \
+                                + q * Fraction(c["commission_per_unit"]) + q * a + Fraction(c["commission_per_order"])
+                    got = float(want / Fraction(acct))
+                    self.assertAlmostEqual(row["switch_cost"], got, delta=1e-15 + 1e-11 * got,
+                                           msg=f"{engine} window {k}")
+                    charged += 1
+                prev = pick
+            self.assertGreaterEqual(charged, 6)
+            self.assertGreater(both, 0)  # a reversal priced as two legs
+
     def test_a_timetable_prices_the_switch_at_the_next_bars_start(self):
         settings = [{**s, "kind": "timetable"} for s in self.SETTINGS]
         data = SF.hand_data()
