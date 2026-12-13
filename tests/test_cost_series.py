@@ -1203,6 +1203,62 @@ class Checks(unittest.TestCase):
             self.assertIn(code, EXPLANATIONS)
 
 
+class WithEvents(unittest.TestCase):
+    def test_an_event_strategy_with_cost_series_and_a_timetable(self):
+        """IR 23 wins over the event rule (IR 17): an event strategy whose costs are a series and a timetable saves
+        as IR 23 with its event lines and its timetable; Rust runs the saved file and gives the Python engine's
+        bars and trades, and a live run's snapshot restores on either engine and continues bit for bit."""
+        from weir import Time
+        from weir.events import Events
+        from weir.snapshot import fingerprint
+
+        def rules(t: Time, open: Price, high: Price, low: Price, close: Price,
+                  ev: Events(v=Ratio, bar="1h")) -> Orders:
+            return Orders(entry=ev.v > 0.0, exit=ev.v < 0.0,
+                          costs=Costs(slippage=lag(high - low, 1) * 0.01,
+                                      half_spread=by_time([("08:00", "12:00", 0.2)], 0.05, tz="UTC"),
+                                      max_age=3))
+        s = Strategy(rules, "ev23", size=units(1))
+        text = s.saved_ir()
+        self.assertTrue(text.startswith(f"weir-ir {COST_SERIES_IR_VERSION}\n"), text[:12])
+        for line in ("\nevent 0 ev scope instrument", "\nevprog 0 ", "\ntimetable "):
+            self.assertIn(line, text)
+        self.assertEqual(s.program_text(), text)
+        n, h = 80, 3_600_000_000.0
+        t0 = 1_704_067_200_000_000.0  # 2024-01-01 00:00 UTC
+        t = t0 + h * np.arange(n)
+        ev = pd.DataFrame({"known_at": t0 + h * np.arange(0, n, 4) + 7.0,
+                           "v": np.sin(np.arange(0, n, 4, dtype=float) * 0.7)})
+        rng = np.random.default_rng(23)
+        c = 100.0 + np.cumsum(rng.normal(0, 1, n))
+        spread = np.where(np.arange(n) % 9 == 4, np.nan, 1.5)  # a gap now and then: the latch holds
+        bars = pd.DataFrame({"t": t, "open": c, "high": c + spread, "low": c - 1.5, "close": c + 0.2})
+        res = [quiet(s.backtest, bars, ev=ev, engine=e) for e in ENGINES]
+        r0 = res[0]
+        self.assertGreater(len(r0.trades), 0)
+        self.assertGreater(r0.bars["cost_held"].sum(), 0)
+        self.assertGreater((r0.bars["cost_half_spread"] == 0.2).sum(), 0)
+        for r in res[1:]:
+            self.assertTrue(same(r.bars.to_numpy(dtype=np.float64), r0.bars.to_numpy(dtype=np.float64)))
+            self.assertTrue(r.trades.equals(r0.trades))
+        if len(ENGINES) > 1:  # engine="rust" ran the saved file itself
+            from weir import engine_rust
+            self.assertEqual(s._program(engine_rust).fingerprint, fingerprint(text))
+        want = matrix(r0)
+        for k in (17, 41, 63):
+            first = ev[ev["known_at"] <= t[k]]  # the events up to bar k - 1's end (`t` is a bar's start)
+            for a in ENGINES:
+                live = s.live(engine=a)
+                quiet(live.warmup, bars.iloc[:k], ev=first)
+                snap = live.state_bytes()
+                for b in ENGINES:
+                    again = load_state(s, snap, engine=b)
+                    self.assertEqual(again.state_bytes(), snap, (k, a, b))
+                    got = quiet(again.warmup, bars.iloc[k:], ev=ev[ev["known_at"] > t[k]])
+                    with self.subTest(k=k, saved_on=a, restored_on=b):
+                        self.assertTrue(same(matrix(got), want[k:]))
+
+
 class Compatibility(unittest.TestCase):
     def test_programs_without_cost_series_are_unchanged(self):
         """Every digest recorded on main before LUC-139 (``cost_series_compat.py``): IR versions, texts,
