@@ -712,10 +712,9 @@ def _percent_costs(costs, loc, decorator="@strategy") -> tuple | None:
     return values[0] / 100.0, values[1] / 100.0
 
 
-MAX_AGE_LIMIT = 1 << 32  # design 0039, D4: max_age is a whole number of bars from 1 to 2^32
-# the kind of a field in the series block (design 0039, phase 2): 0 a constant (not in the block), 1 a series in
-# price units (or a percent), 2 a series in tick counts (a ticked Price on the strategy's grid), 3 a timetable
-SERIES_PRICE, SERIES_TICKS, SERIES_TIMETABLE = 1.0, 2.0, 3.0
+# the kind of a field in the series block (design 0039, phase 2; ``engine_py.SERIES_KINDS``): 1 a series in price
+# units (or a percent), 2 a series in tick counts (a ticked Price on the strategy's grid)
+SERIES_PRICE, SERIES_TICKS = 1.0, 2.0
 
 
 def _has_timetable(costs) -> bool:
@@ -735,7 +734,7 @@ def _cost_series(costs, price, loc, t, scale=1.0) -> dict | None:
 
     max_age = costs.max_age
     if max_age is not None and (isinstance(max_age, bool) or not isinstance(max_age, (int, np.integer))
-                                or not 1 <= max_age <= MAX_AGE_LIMIT):
+                                or not 1 <= max_age <= engine_py.MAX_AGE_LIMIT):
         return bad("W0245", f"`Costs(max_age={max_age!r})` must be a whole number of bars from 1 to 2^32", [
             "max_age=n refuses new entries while a cost series' latched value is more than n bars old (design "
             "0039, D4)"])
@@ -754,7 +753,7 @@ def _cost_series(costs, price, loc, t, scale=1.0) -> dict | None:
             if top:
                 return bad("W0246", f"timetable `{name}` has the value {top[0]!r}: a percent must be below 100", [
                     "a percent field's timetable is in percent: 0.1 means 0.1% (design 0039, D1)"])
-            params += [SERIES_TIMETABLE, float(v.id)]
+            params += [engine_py.SERIES_TIMETABLE, float(v.id)]
             any_table = True
         else:
             if v.ty.is_error:
@@ -1967,7 +1966,7 @@ def cost_table(b, strategy, prices=None, exact=False, times=None):
             r = np.abs(np.array([engine_py.ticks_to_price(x, p_, q_) for x in ticks_raw]))
     else:
         r = np.zeros(len(t))
-    sv = _series_parts(params, b, t, reason, slot, strategy, times)  # (S, H, fs, fh) per fill, scaled
+    sv = _series_parts(params, b, t, reason, slot, times)  # (S, H, fs, fh) per fill, scaled
     n_tr = len(entries)
     exits = ~is_entry
     last_exit = np.full(n_tr, -1, dtype=np.int64)
@@ -2032,7 +2031,7 @@ def cost_table(b, strategy, prices=None, exact=False, times=None):
     return out
 
 
-def _series_parts(params, b, t, reason, slot, strategy, times):
+def _series_parts(params, b, t, reason, slot, times):
     """Design 0039, phase 2: each fill's scaled series and timetable values ``(S, H, fs, fh)`` (prices, then
     fractions; 0 for a constant field), from its bar's ``cost_*`` columns; a market-on-close priced at the bar's end
     by a timetable with ``bar=`` from the timetable at ``times``. None without cost series."""

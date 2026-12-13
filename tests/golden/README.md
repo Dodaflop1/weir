@@ -212,6 +212,30 @@ lanes delisting and gaps. The planted bugs of design 0039 in
 split by snapshots every seven rows) or by that file's hand cases.
 `v21_future` became `v22_future`.
 
+`v23_cost_series` and `v23_cost_series_panel` are design 0039's cost series
+(phase 2, IR 23; IR 22 is reserved for another design): bit 10 of the broker
+flag word set (ten params: the scale, `max_age`, and each of slippage, half
+spread and their percents' kind and timetable; one arg per series field, then
+`t` with a timetable), with the per-slot adverse columns, the value each field
+gives the bar's fills and three counts as outputs, and each series field's
+latch in snapshots. A timetable is a `calendar` table whose bucket "dates"
+index its values, followed by a `timetable` line. One program and data each
+(`tests/cost_series_golden_program.py`, which `tests/test_cost_series.py`
+checks still describes these files and holds the cases below).
+`v23_cost_series` is one instrument on a quarter grid, 15-minute bars across
+New York's spring DST change: stop-and-reverse with a market-on-close argument,
+capacity with impact, a New York timetable on slippage whose windows end inside
+a bar (with `bar=`, a market-on-close reads the bar's end), a ticked half-spread
+series with invalid runs, a percent series with `max_age=3`, and bars without
+prices. `v23_cost_series_panel` is a `.panel-golden`: sleeves on four
+instruments off a grid, a slippage series per instrument with a warm-up, a
+London timetable crossing midnight on weekdays on the half-spread percent, a
+resting limit entry and margin with liquidations; it isn't run on the random
+panels the other panel goldens are, whose rows fall outside its calendar's
+2000-2040. The planted bugs of design 0039's phase 2 in `engine/src/broker.rs`
+must be caught by them (`v23_cost_series` is also split by snapshots every
+seven rows) or by that file's hand cases. `v22_future` became `v24_future`.
+
 `snapshots/rolling_phase1.weir-state` was written by the Python engine of
 design 0019's phase 1 (main before LUC-103, when only Python ran these ops)
 after 230 rows of `v14_rolling`'s data; `rolling_phase1.ticks` holds the rows

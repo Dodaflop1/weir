@@ -1123,6 +1123,57 @@ class Compatibility(unittest.TestCase):
         self.assertEqual(shadow.fingerprint(), "8ba095ba62282b60")
 
 
+class Goldens(unittest.TestCase):
+    """``tests/golden/v23_cost_series*`` (IR 23) were written once from ``cost_series_golden_program`` by the
+    Python engine: its programs and data still match them. (``cargo test`` checks that Rust reproduces them, split
+    by snapshots too, and that Rust's planted bugs are caught by them.)"""
+
+    def lines(self, name):
+        with open(os.path.join(HERE, "golden", name), encoding="utf-8") as f:
+            return [ln for ln in f if not ln.startswith("#")]
+
+    def strip(self, text):
+        return [ln for ln in text.splitlines() if not ln.startswith(("#", "writer "))]
+
+    def test_one_instrument(self):
+        import cost_series_golden_program as g
+        from test_margin_rust import _unhex
+        s, cols = g.columns()
+        with open(os.path.join(HERE, "golden", "v23_cost_series.weir-ir"), encoding="utf-8") as f:
+            self.assertEqual(self.strip(f.read()), self.strip(s.saved_ir()))
+        out = np.asarray(quiet(s._program(None).batch, cols))
+        golden = self.lines("v23_cost_series.golden")
+        self.assertEqual(len(golden), g.ROWS)
+        for i, line in enumerate(golden):
+            ins, outs = line.split("->")
+            self.assertTrue(same(np.array([_unhex(v) for v in ins.split()]), np.array([c[i] for c in cols])), i)
+            self.assertTrue(same(np.array([_unhex(v) for v in outs.split()]), out[:, i]), i)
+        b = quiet(s.backtest, g.frame(), engine="python").bars
+        self.assertGreaterEqual(int((b["cost_held"] > 0).sum()), 40)
+        self.assertGreaterEqual(int(b["cost_stale"].sum()), 3)
+        self.assertGreaterEqual(int(b["exit2_adverse"].notna().sum()), 5)
+        self.assertGreaterEqual(int((b["exit_reason"] == engine_py.CLOSE).sum()), 5)
+
+    def test_panel(self):
+        import cost_series_golden_program as g
+        from test_margin_rust import _unhex
+        s, grids, presence = g.panel_columns()
+        with open(os.path.join(HERE, "golden", "v23_cost_series_panel.weir-ir"), encoding="utf-8") as f:
+            self.assertEqual(self.strip(f.read()), self.strip(s.saved_ir()))
+        cube = np.asarray(quiet(s._program(None).batch_panel, grids, presence))
+        golden = self.lines("v23_cost_series_panel.panel-golden")
+        self.assertEqual(golden[0].split(), ["lanes", str(g.LANES), "rows", str(presence.shape[0])])
+        self.assertEqual(len(golden) - 1, int(presence.sum()))
+        for line in golden[1:]:
+            head, rest = line.split(":", 1)
+            r, lane = (int(x) for x in head.split())
+            outs = rest.split("->")[1]
+            self.assertTrue(same(np.array([_unhex(v) for v in outs.split()]), cube[:, r, lane]), (r, lane))
+        res = quiet(s.backtest, g.panel_frame(), engine="python")
+        self.assertGreaterEqual(int((res.bars["exit_reason"] == engine_py.LIQUIDATION).sum()), 10)
+        self.assertGreaterEqual(int(res.bars["cost_unseen"].sum()), 5)
+
+
 # --- planted bugs ---------------------------------------------------------------------------------
 def all_failures(n_single=14) -> dict:
     """What every check finds, on the Python engine: the reference on fresh runs, the hand cases, the equalities
