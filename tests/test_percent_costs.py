@@ -984,6 +984,53 @@ class Checks(unittest.TestCase):
         plain = build(sp, costs=Costs())
         self.assertFalse(plain.saved_ir().startswith(f"weir-ir {PERCENT_COSTS_IR_VERSION}\n"))
 
+    def test_with_design_0040s_operators(self):
+        """A strategy with an operator of design 0040 (IR 20) and percent costs is IR 21, saved and as text; Rust
+        loads the saved file and runs it as Python does. Operators alone stay IR 20; the version order is percent
+        costs, then operators, then entry orders."""
+        import tempfile
+        from weir.compiler import OPERATORS_IR_VERSION
+
+        def make(costs, entry_type=None):
+            @weir.strategy(name="ops", size=units(10), costs=costs, capital=100_000.0)
+            def ops(open: Price(tick=0.25), high: Price(tick=0.25), low: Price(tick=0.25),
+                    close: Price(tick=0.25)) -> Orders:
+                up = weir.valuewhen(close > open, close) > weir.rolling_mean(close, 5)
+                kw = ({"when_in_position": "reverse"} if entry_type is None
+                      else {"entry_type": entry_type(close), "expire": 3})
+                return Orders(entry=where(up & (weir.floor(close) % 2.0 == 0.0), 1.0, -1.0), **kw)
+            return ops
+
+        both = make(Costs(slippage_pct=0.05, half_spread_ticks=1))
+        self.assertTrue(both.ir.operators_0040 and both.ir.percent_costs)
+        self.assertTrue(both.saved_ir().startswith(f"weir-ir {PERCENT_COSTS_IR_VERSION}\n"))
+        self.assertTrue(both.ir.to_text().startswith(f"weir-ir {PERCENT_COSTS_IR_VERSION}\n"))
+        self.assertTrue(make(Costs(slippage_pct=0.05), stop).saved_ir().startswith("weir-ir 21\n"))
+        ops = make(Costs(half_spread_ticks=1))
+        self.assertEqual(OPERATORS_IR_VERSION, 20)
+        self.assertTrue(ops.saved_ir().startswith("weir-ir 20\n"))
+        self.assertTrue(make(Costs(half_spread_ticks=1), stop).saved_ir().startswith("weir-ir 20\n"))
+
+        @weir.signal
+        def only(x: Price):
+            return round(x % 3.0)
+        self.assertTrue(only.saved_ir().startswith("weir-ir 20\n"))
+        sp = dict(draw(4), tick=0.25)
+        df = single_data(sp)[["open", "high", "low", "close"]]
+        res = quiet(both.backtest, df, engine="python")
+        self.assertGreater(int(res.bars["entry_price"].notna().sum()), 10)
+        if len(ENGINES) < 2:
+            return
+        from weir import engine_rust
+        self.assertTrue(same(matrix(quiet(both.backtest, df, engine="rust")), matrix(res)))
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "both.weir-ir")
+            both.save(path)
+            with open(path, encoding="utf-8") as f:
+                prog = engine_rust.RustProgram(both.ir, f.read())
+        layout = both._prepare_single(df, {})
+        self.assertTrue(same(prog.batch(layout.arrays), both._run(layout, None)))  # None: the Python engine
+
     def test_only_percent_strategies_have_their_columns(self):
         """A strategy without percents has the columns it had before design 0039; one with them gains the adverse
         columns (two or three) and, with capacity, the impact columns."""

@@ -18,6 +18,22 @@ What changed in each release of Weir (`weir-signals` on PyPI and crates.io), wri
   The strategy is compared at the benchmark's own prints, never with a later value. Days that only one side trades (weekends, holidays) are merged into the next common day rather than filled forward. Warnings W0940 to W0944 say when part of the strategy isn't covered, when periods were merged, when the benchmark is stamped at midnight, or when a `Returns` series has no start. Without `benchmark=`, `stats()` returns exactly what it did before.
 - **Stop and stop-limit entries, expiry and cancel** ([design 0036](docs/design/0036-order-layer-v2.md), phase 1). `Orders(entry_type=stop(price))` places a buy stop for a long entry (a sell stop for a short): it fills at the open if the bar opens past the level, as a broker does, else at the level when the price reaches it. `stop_limit(stop, limit)` won't pay more than `limit`; a bar that opens past the limit turns it into a resting limit there. `Orders(expire=n)` lets a resting entry fill on the next `n` bars with prices only, and `Orders(cancel=...)` cancels it at a close. Both engines give the same results bit for bit, live included, and a strategy that uses them saves as IR 19 (every other strategy keeps its version and results). Live intents gain `"stop"` and `"stop_limit"` orders and `expires_after`. New checks: W0232 (an order option out of range) at compile time, W0955 (a stop-limit with its limit on the wrong side of its stop) at run time. [The bull flag with the video's buy-stop](case-studies/order-layer-v2/) is the validation; its run on real data is still to come.
 - **Event inputs in live trading** ([design 0023](docs/design/0023-events.md) phase 2): event() inputs now run live with the same results as the backtest, including late events and restarts from a snapshot.
+- **Everyday operators** ([design 0040](docs/design/0040-everyday-operators.md)):
+  - `crossover(a, b)` and `crossunder(a, b)`, TradingView's rule: above now, at or below on the bar before;
+  - `highest(x, n)` and `lowest(x, n)`, TradingView's names for `rolling_max` and `rolling_min`, and `bars_since_highest(x, n)` and `bars_since_lowest(x, n)`, how many bars ago the window's high or low was (0 on this bar, the most recent on a tie);
+  - `valuewhen(cond, x, occurrence=0)`, the value `x` had the last time `cond` was true, or the time before;
+  - `%`, `floor`, `ceil` and `round` (builtin `round(x, 2)`, `math.floor(x)`, `x.round(2)`), with Python's and pandas' rules: `-5 % 3` is 1, and halves round to even;
+  - `cumprod`, to compound returns: `cumprod(1 + r)`;
+  - `rolling_skew(x, n)` and `rolling_kurt(x, n)` (`x.rolling(n).skew()`, `.kurt()`), pandas' formulas, within 1e-12 of exact arithmetic (absolute below 1, relative above), even on near-flat windows and prices far from zero;
+  - `either(a, b, ...)` and `both(a, b, ...)`, an "or" that is true as soon as one condition is, and an "and" that is false as soon as one is. Unlike `|` and `&`, a condition still warming up can't hide another that already holds.
+
+  They run on both engines, in backtests and live, with the same results bit for bit. A signal that uses `%`, rounding, `cumprod`, skew, kurtosis, bars since the high or low, or `valuewhen` saves as IR 20; the other operators are built from existing ones and change nothing in a saved program.
+
+### Changed
+
+- **`ewm` with a positional argument is refused** ([design 0040](docs/design/0040-everyday-operators.md), D13). `x.ewm(10)` means `com=10` in pandas, but Weir read it as `span=10`, a different average. Write `ewm(span=10)` for Weir's old meaning; pandas' `com=10` is `span=21`. This changes source code only: a signal that wrote `ewm(10)` compiled before and is now refused until it names `span=`. Keyword use is unchanged, and programs already saved run as before.
+- **`ewm(ignore_na=...)`** now compiles when it says what Weir computes, and is refused otherwise. `ewm(span=)` is pandas' `ignore_na=True`: a NaN bar is stepped over as if it weren't there. `ewm(halflife=, times=)` is pandas' default, `ignore_na=False`. Before, any `ignore_na=` was refused.
+- **A window, span or count of 10^9 or more is refused when the signal compiles** (W0301): every count is now 1 to 999,999,999, the Rust engine's bound. Before, such a program compiled, then failed to load in Rust (and ran out of memory in Python).
 
 ## 0.7.0 (December 2026)
 

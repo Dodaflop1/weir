@@ -1,6 +1,7 @@
 //! Design 0019's kernels: rolling order statistics (`rord`, `trord`),
 //! co-moments and regression (`rco`, `trco`), the mean absolute deviation
-//! (`rmdev`) and fixed-weight sums (`rwsum`).
+//! (`rmdev`) and fixed-weight sums (`rwsum`); and design 0040's skew and
+//! kurtosis (`rmom`, `RollMoment`), which shares the mean deviation's ring.
 //!
 //! These mirror `RollOrder`, `TimeOrder`, `_CoMoments`, `RollCo`, `TimeCo`,
 //! `RollMeanDev` and `RollWeighted` in `python/weir/engine_py.py` operation
@@ -36,6 +37,8 @@ pub(crate) const TAG_RMDEV: u8 = 14;
 pub(crate) const TAG_RWSUM: u8 = 15;
 pub(crate) const TAG_TRORD: u8 = 34;
 pub(crate) const TAG_TRCO: u8 = 35;
+/// Design 0040's skew and kurtosis (`rmom`), which shares the mean deviation's ring.
+pub(crate) const TAG_RMOM: u8 = 17;
 
 /// `rord` kinds: 0 is the median.
 pub(crate) const ORDER_QUANTILE: u8 = 1;
@@ -1099,6 +1102,94 @@ impl RollMeanDev {
             d.add((v - m).abs());
         }
         d.value() / n as f64
+    }
+
+    pub(crate) fn save(&self, w: &mut Writer) {
+        self.r.save(w);
+    }
+
+    pub(crate) fn load(&mut self, r: &mut Reader) -> Loaded {
+        self.r.load(r)
+    }
+}
+
+/// Sample skewness or excess kurtosis, pandas' bias-corrected formulas from
+/// central moments (design 0040, §3.9): compensated passes over the ring,
+/// oldest first, as `RollMeanDev`: the mean, the largest deviation (which
+/// scales them all), the mean's rounding (subtracted from every deviation),
+/// then the moments, clamped to the statistic's exact bounds. O(n). NaN on a
+/// window of identical values.
+#[derive(Clone, Debug)]
+pub struct RollMoment {
+    r: Ring,
+    kurt: bool,
+}
+
+impl RollMoment {
+    pub(crate) fn new(n: usize, kurt: bool) -> Self {
+        RollMoment { r: Ring::new(n), kurt }
+    }
+
+    #[inline(always)]
+    pub fn step(&mut self, x: f64) -> f64 {
+        if !self.r.push(x) {
+            return NAN;
+        }
+        let Ring { n, buf, head, .. } = &self.r;
+        let (n, head, buf) = (*n, *head, buf.written()); // full: every slot written
+        let first = buf[head];
+        if buf.iter().all(|&v| v == first) {
+            return NAN;
+        }
+        let oldest_first = buf[head..].iter().chain(&buf[..head]);
+        let mut s = Neumaier::default();
+        for &v in oldest_first.clone() {
+            s.add(v);
+        }
+        let m = s.value() / n as f64;
+        // the largest |x - m|: deviations are scaled by it, so d⁴ can't overflow nor d² underflow
+        let mut top = 0.0;
+        for &v in oldest_first.clone() {
+            let a = (v - m).abs();
+            if a > top {
+                top = a;
+            }
+        }
+        if top == 0.0 {
+            return NAN;
+        }
+        // the mean's own rounding: Σ(x - m) isn't 0, and on a near-flat window it is the spread
+        let mut r = Neumaier::default();
+        for &v in oldest_first.clone() {
+            r.add((v - m) / top);
+        }
+        let e = r.value() / n as f64;
+        let (mut s2, mut s3, mut s4) = (Neumaier::default(), Neumaier::default(), Neumaier::default());
+        for &v in oldest_first {
+            let d = (v - m) / top - e;
+            let d2 = d * d;
+            s2.add(d2);
+            s3.add(d2 * d);
+            s4.add(d2 * d2);
+        }
+        let k = n as f64; // s2 > 0: one |d| is about 1, the largest scaled deviation
+        let m2 = s2.value() / k;
+        let (g, lo, hi) = if self.kurt {
+            let m4 = s4.value() / k;
+            let g = ((k * k - 1.0) * m4 / (m2 * m2) - 3.0 * (k - 1.0) * (k - 1.0)) / ((k - 2.0) * (k - 3.0));
+            (g, -2.0 * (k - 1.0) / (k - 3.0), k)
+        } else {
+            let g = (k * (k - 1.0)).sqrt() / (k - 2.0) * (s3.value() / k) / (m2 * m2.sqrt());
+            (g, -k.sqrt(), k.sqrt())
+        };
+        // the bounds, both reached (a two-point window), can be passed by rounding: clamp to them
+        if g > hi {
+            hi
+        } else if g < lo {
+            lo
+        } else {
+            g
+        }
     }
 
     pub(crate) fn save(&self, w: &mut Writer) {

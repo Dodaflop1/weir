@@ -4,12 +4,13 @@
 use crate::broker::{self, Broker};
 use crate::calendar::{self, Table};
 use crate::cs::{Cs, CsOp};
-use crate::kernels::{BarsSince, BinOp, CumExt, CumSum, Ema, ExpStats, FFill, Fixed, IntRollSum, Lag, Overflow,
-                     Retick, RollCount, RollExt, RollSum, RollVar, Stateful, Tf, TickScale, TimeEma, TimeExt, TimeSum,
-                     TimeVar, Timed, UnOp, NAN, TF_COUNT, TF_DATE, TF_FRESH};
+use crate::kernels::{BarsSince, BinOp, CumExt, CumProd, CumSum, Ema, ExpStats, FFill, Fixed, IntRollSum, Lag,
+                     Overflow, Retick, RollArgExt, RollCount, RollExt, RollSum, RollVar, Stateful, Tf, TickScale,
+                     TimeEma, TimeExt, TimeSum, TimeVar, Timed, UnOp, ValueWhen, MAX_OCCURRENCE, NAN, TAG_VALUEWHEN,
+                     TF_COUNT, TF_DATE, TF_FRESH};
 use crate::kernels::{binary, select, unary};
 use crate::portfolio::{self, Portfolio};
-use crate::rolling::{Co, Order, RollCo, RollMeanDev, RollOrder, RollWeighted, TimeCo, TimeOrder};
+use crate::rolling::{Co, Order, RollCo, RollMeanDev, RollMoment, RollOrder, RollWeighted, TimeCo, TimeOrder};
 use crate::snapshot::{Reader, SnapshotError, Writer};
 use crate::stream::run_row;
 
@@ -44,15 +45,16 @@ use crate::stream::run_row;
 /// `broker::ENTRY_ORDERS_VERSION`; like every feature, they need a file of at
 /// least that version): bit 7 of the flag word, two more params
 /// (the stop type and `expire`), two more args (the stop level and `cancel`)
-/// and three more outputs. IR 20 is reserved for another design. IR 21 adds
-/// brokers with percent costs (design 0039, phase 1,
-/// `broker::PERCENT_COSTS_VERSION`): bit 8 of the flag word, four more params
-/// (the slippage and half-spread fractions, the off-grid constant slippage
-/// and half spread) and one more output per slot.
+/// and three more outputs. IR 20 adds design 0040's everyday operators
+/// (`OPERATORS_VERSION`): `mod`, `floor`, `ceil`, `round`, `cumprod`, `rmom`,
+/// `rargext` and `valuewhen`. IR 21 adds brokers with percent costs (design
+/// 0039, phase 1, `broker::PERCENT_COSTS_VERSION`): bit 8 of the flag word,
+/// four more params (the slippage and half-spread fractions, the off-grid
+/// constant slippage and half spread) and one more output per slot.
 pub(crate) const MIN_VERSION: u32 = 1;
 pub(crate) const MAX_VERSION: u32 = 21;
 /// Versions between `MIN_VERSION` and `MAX_VERSION` this engine doesn't read: numbers other designs hold.
-pub(crate) const RESERVED_VERSIONS: [u32; 3] = [17, 18, 20];
+pub(crate) const RESERVED_VERSIONS: [u32; 2] = [17, 18];
 
 /// The most inputs a program may have (far above what any signal declares).
 pub(crate) const MAX_INPUTS: usize = 1 << 16;
@@ -84,6 +86,15 @@ pub(crate) const ROLLING_VERSION: u32 = 14;
 
 /// Design 0019's ops (IR 14).
 const ROLLING_OPS: [&str; 6] = ["rord", "trord", "rco", "trco", "rmdev", "rwsum"];
+
+/// The first version with design 0040's everyday operators.
+pub(crate) const OPERATORS_VERSION: u32 = 20;
+
+/// Design 0040's ops (IR 20).
+const OPERATORS_OPS: [&str; 8] = ["mod", "floor", "ceil", "round", "cumprod", "rmom", "rargext", "valuewhen"];
+
+/// The most `round` decimals, either way: `10^15` is exact (design 0040, §3.7).
+const MAX_DECIMALS: f64 = 15.0;
 
 /// A parse error: the 1-based line it is on (0 when it is about the whole
 /// text) and a message. `unsupported` names a well-formed feature this engine
@@ -133,6 +144,8 @@ pub(crate) enum Op {
     /// Co-moments and regression (design 0019): `y`, `x` (a constant NaN
     /// without `x=`), and the timestamp of a time window.
     Co(Box<Co>, usize, usize, Option<usize>),
+    /// `valuewhen` (design 0040): the condition, then the value it captures.
+    When(Box<ValueWhen>, usize, usize),
     /// A stateful node on a higher timeframe (design 0018, D7): it steps only
     /// on the rows where its gate is true, and holds its outputs in between.
     Gated(Box<Gated>),
@@ -218,7 +231,7 @@ fn pure_body(ops: &[Op], k: usize) -> Option<Vec<Ins>> {
             Op::Bin(b, x, y) => Ins::Bin(b, d, x, y),
             Op::Where(c, x, y) => Ins::Where(d, c, x, y),
             Op::St(..) | Op::Fixed(..) | Op::Tw(..) | Op::Scan(_) | Op::Slot(_) | Op::Broker(_) | Op::Cs(_)
-            | Op::Portfolio(_) | Op::Tf(..) | Op::Gated(_) | Op::Co(..) => {
+            | Op::Portfolio(_) | Op::Tf(..) | Op::Gated(_) | Op::Co(..) | Op::When(..) => {
                 return None
             }
         });
@@ -351,6 +364,7 @@ fn tag(op: &Op) -> u8 {
         Op::Portfolio(_) => 43,
         Op::Tf(..) => Tf::TAG,
         Op::Co(k, ..) => k.tag(),
+        Op::When(..) => TAG_VALUEWHEN,
         Op::Gated(g) => tag(&g.op),
         Op::Input(_) | Op::Const(_) | Op::Un(..) | Op::Bin(..) | Op::Where(..) | Op::Slot(_) | Op::Cs(_) => 0,
     }
@@ -380,6 +394,7 @@ fn save_op(op: &Op, w: &mut Writer) {
         Op::Portfolio(p) => p.save(w),
         Op::Tf(k, ..) => k.save(w),
         Op::Co(k, ..) => k.save(w),
+        Op::When(k, ..) => k.save(w),
         Op::Gated(g) => {
             save_op(&g.op, w);
             w.f64s(&g.held);
@@ -409,6 +424,7 @@ fn load_op(op: &mut Op, r: &mut Reader) -> Result<(), SnapshotError> {
         Op::Portfolio(p) => p.load(r)?,
         Op::Tf(k, ..) => k.load(r)?,
         Op::Co(k, ..) => k.load(r)?,
+        Op::When(k, ..) => k.load(r)?,
         Op::Gated(g) => {
             load_op(&mut g.op, r)?;
             r.f64s_into(&mut g.held)?;
@@ -590,6 +606,8 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
                     make_tf(&args, &params, &ops, tables, depth, version, ln)?
                 } else if ROLLING_OPS.contains(&head) {
                     make_rolling(head, &args, &params, version, ln)?
+                } else if OPERATORS_OPS.contains(&head) {
+                    make_operator(head, &args, &params, version, ln)?
                 } else {
                     match head {
                         "scan" => {
@@ -793,6 +811,72 @@ fn make_rolling(op: &str, a: &[usize], p: &[f64], version: u32, ln: usize) -> Re
     })
 }
 
+/// One of design 0040's ops (§5.2): IR 20.
+///
+/// - `mod <x> <y>`, `floor <x>`, `ceil <x>`: no params.
+/// - `round <x>`: `decimals`, a whole number from -15 to 15.
+/// - `cumprod <x>`: no params.
+/// - `rmom <x>`: `n` (at least 3 for skew, 4 for kurtosis), `kind` (0 skew, 1 kurtosis).
+/// - `rargext <x>`: `n`, `is_max` (0 or 1).
+/// - `valuewhen <cond> <x>`: `occurrence`, a whole number from 0 to `MAX_OCCURRENCE`.
+fn make_operator(op: &str, a: &[usize], p: &[f64], version: u32, ln: usize) -> Res<Op> {
+    if version < OPERATORS_VERSION {
+        return Err(perr(ln, format!("`{op}` needs IR {OPERATORS_VERSION} or later (this file is IR {version})")));
+    }
+    let (nargs, nparams) = match op {
+        "mod" => (2, 0),
+        "floor" | "ceil" | "cumprod" => (1, 0),
+        "round" => (1, 1),
+        "rmom" | "rargext" => (1, 2),
+        _ => (2, 1),
+    };
+    if a.len() != nargs {
+        return Err(perr(ln, format!("`{op}` takes {nargs} args, got {}", a.len())));
+    }
+    if p.len() != nparams {
+        return Err(perr(ln, format!("`{op}` takes {nparams} params, got {}", p.len())));
+    }
+    let flag = |v: f64, what: &str| -> Res<bool> {
+        if v == 0.0 || v == 1.0 {
+            Ok(v == 1.0)
+        } else {
+            Err(perr(ln, format!("`{op}`: invalid {what} {v} (0 or 1)")))
+        }
+    };
+    Ok(match op {
+        "mod" => Op::Bin(BinOp::Mod, a[0], a[1]),
+        "floor" => Op::Un(UnOp::Floor, a[0]),
+        "ceil" => Op::Un(UnOp::Ceil, a[0]),
+        "round" => {
+            let d = p[0];
+            if !(d.fract() == 0.0 && d.abs() <= MAX_DECIMALS) {
+                return Err(perr(ln, format!("`round`: invalid decimals {d} (a whole number from -15 to 15)")));
+            }
+            // 10^|d| by exact multiplications (every power of ten up to 10^22 is a double)
+            let scale = (0..d.abs() as u32).fold(1.0, |f, _| f * 10.0);
+            Op::Un(UnOp::Round(scale, d >= 0.0), a[0])
+        }
+        "cumprod" => Op::St(Stateful::CumProd(CumProd::default()), a[0]),
+        "rmom" => {
+            let kurt = flag(p[1], "kind")?;
+            let n = window(p, ln)?;
+            if n < 3 + usize::from(kurt) {
+                return Err(perr(ln, format!("`rmom` needs a window of at least {}", 3 + usize::from(kurt))));
+            }
+            Op::St(Stateful::RollMoment(RollMoment::new(n, kurt)), a[0])
+        }
+        "rargext" => Op::St(Stateful::RollArgExt(RollArgExt::new(window(p, ln)?, flag(p[1], "is_max")?)), a[0]),
+        _ => {
+            let k = p[0];
+            if !(k >= 0.0 && k.fract() == 0.0 && k <= MAX_OCCURRENCE as f64) {
+                return Err(perr(ln, format!("`valuewhen`: invalid occurrence {k} (a whole number from 0 to \
+                                             {MAX_OCCURRENCE})")));
+            }
+            Op::When(Box::new(ValueWhen::new(k as usize + 1)), a[0], a[1])
+        }
+    })
+}
+
 /// `op` gated by node `g` (`on <g>`, design 0018, D7): a stateful node, and a
 /// completed `tf ... closed` node defined before it.
 fn gated(op: Op, g: usize, ops: &[Op], depth: usize, ln: usize) -> Res<Op> {
@@ -804,7 +888,7 @@ fn gated(op: Op, g: usize, ops: &[Op], depth: usize, ln: usize) -> Res<Op> {
         Some(_) => return Err(perr(ln, format!("gate %{g} is not a completed `tf ... closed` node"))),
         None => return Err(perr(ln, format!("gate %{g} is not defined before the node"))),
     }
-    if !matches!(op, Op::St(..) | Op::Fixed(..) | Op::Tw(..) | Op::Scan(_) | Op::Co(..)) {
+    if !matches!(op, Op::St(..) | Op::Fixed(..) | Op::Tw(..) | Op::Scan(_) | Op::Co(..) | Op::When(..)) {
         return Err(perr(ln, "only a stateful node can have a gate (`on`)"));
     }
     let n = op.n_outputs();
@@ -1451,7 +1535,7 @@ pub(crate) fn args_of(op: &Op) -> Vec<usize> {
         Op::Broker(b) => b.args().to_vec(),
         Op::Cs(c) => c.args.to_vec(),
         Op::Portfolio(p) => p.args.to_vec(),
-        Op::Tf(_, x, t) => vec![*x, *t],
+        Op::Tf(_, x, t) | Op::When(_, x, t) => vec![*x, *t],
         Op::Co(_, y, x, t) => std::iter::once(*y).chain(std::iter::once(*x)).chain(*t).collect(),
         Op::Gated(g) => {
             let mut a = args_of(&g.op);

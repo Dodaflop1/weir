@@ -180,6 +180,16 @@ split by snapshots every seven rows). IR 17 and 18 are reserved for other
 designs: `v17_reserved` pins their refusal, and `v17_future` became
 `v20_future`.
 
+`v20_operators` is design 0040's everyday operators: IR 20, with every op
+that has a kernel of its own (`mod`, `floor`, `ceil`, `round`, `cumprod`,
+`rmom`, `rargext`, `valuewhen`), the sugar that builds older ops
+(`crossover`, `crossunder`, `either`, `both`, `highest`), skew, `valuewhen`
+and bars since the high on a one-minute timeframe, and a cross-sectional rank,
+so it runs on one instrument (`.golden`, 400 rows) and on three lanes
+(`.panel-golden`, the third listing late). One program and data
+(`tests/operators_golden_program.py`, which `tests/test_operators.py` checks
+still describes these files). `v20_future` became `v21_future`.
+
 `v21_percent_costs` and `v21_percent_costs_panel` are design 0039's percent
 costs (phase 1): IR 21, whose `broker` line carries the flag word with bit 8
 set (four params: the slippage and half-spread fractions, then the off-grid
@@ -199,9 +209,8 @@ off a grid, a resting limit entry, slippage plus a percent, and margin with
 liquidations (a percent of the liquidation level), with a lane listing late,
 lanes delisting and gaps. The planted bugs of design 0039 in
 `engine/src/broker.rs` must be caught by them (`v21_percent_costs` is also
-split by snapshots every seven rows) or by that file's hand cases. IR 20 is
-reserved for another design, refused like 17 and 18, and `v20_future` became
-`v22_future`.
+split by snapshots every seven rows) or by that file's hand cases.
+`v21_future` became `v22_future`.
 
 `snapshots/rolling_phase1.weir-state` was written by the Python engine of
 design 0019's phase 1 (main before LUC-103, when only Python ran these ops)

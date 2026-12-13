@@ -174,10 +174,11 @@ pub(crate) fn eval_node<'a>(op: &mut Op, col: &dyn Fn(usize) -> &'a [f64], mine:
                             match u {
                                 $(UnOp::$var => for (o, &x) in v.iter_mut().zip(xs) { *o = unary(UnOp::$var, x) },)*
                                 UnOp::Pow(k) => for (o, &x) in v.iter_mut().zip(xs) { *o = unary(UnOp::Pow(k), x) },
+                                UnOp::Round(f, up) => for (o, &x) in v.iter_mut().zip(xs) { *o = unary(UnOp::Round(f, up), x) },
                             }
                         };
                     }
-                    map1!(Neg, Abs, Sign, Log, Exp, Sqrt, Not, IsNan);
+                    map1!(Neg, Abs, Sign, Log, Exp, Sqrt, Not, IsNan, Floor, Ceil);
                 }
                 Op::Bin(bo, a, b2) => {
                     let (bo, xs, ys) = (*bo, col(*a), col(*b2));
@@ -188,7 +189,7 @@ pub(crate) fn eval_node<'a>(op: &mut Op, col: &dyn Fn(usize) -> &'a [f64], mine:
                             }
                         };
                     }
-                    map2!(Add, Sub, Mul, Div, Min2, Max2, Gt, Ge, Lt, Le, Eq, Ne, And, Or);
+                    map2!(Add, Sub, Mul, Div, Min2, Max2, Gt, Ge, Lt, Le, Eq, Ne, And, Or, Mod);
                 }
                 Op::Where(c, a, b2) => {
                     let (cs, xs, ys) = (col(*c), col(*a), col(*b2));
@@ -206,6 +207,11 @@ pub(crate) fn eval_node<'a>(op: &mut Op, col: &dyn Fn(usize) -> &'a [f64], mine:
                 }
                 Op::Tw(k, a, ts) => k.run(col(*a), col(*ts), v),
                 Op::Co(k, y, x, ts) => k.run(col(*y), col(*x), ts.map_or(&[][..], col), v),
+                Op::When(k, c, x) => {
+                    for ((o, &c), &x) in v.iter_mut().zip(col(*c)).zip(col(*x)) {
+                        *o = k.step(c, x);
+                    }
+                }
                 Op::Tf(k, x, ts) => {
                     for ((o, &x), &t) in v.iter_mut().zip(col(*x)).zip(col(*ts)) {
                         *o = k.step(x, t);

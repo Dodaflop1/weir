@@ -25,8 +25,9 @@ import numpy as np
 from . import checks, clock, engine_py, events, frames, panel, ticks
 from .diagnostics import Diagnostic, Loc, WeirError
 from .live import EventsMixin
-from .expr import (_TA_USES, _TIME_INPUTS, _TRACES, CALENDAR_FIELDS, CO_KINDS, INTERPOLATIONS, RANK_METHODS, ROLLING_0019,
-                   TIMEZONES, Expr, _as_float, _poison, _tick_mismatch, _tick_size_error, report)
+from .expr import (_TA_USES, _TIME_INPUTS, _TRACES, CALENDAR_FIELDS, CO_KINDS, INTERPOLATIONS, OPERATORS_0040,
+                   RANK_METHODS, ROLLING_0019, TIMEZONES, Expr, _as_float, _poison, _public_name, _tick_mismatch,
+                   _tick_size_error, report)
 from .units import ANNOTATION_TYPES, Ratio, Type, tick_text
 
 IR_VERSION = 6  # 6: panel programs (cs_* ops, `lanes 1`); 5: fixed point; other programs still use v4
@@ -94,14 +95,21 @@ MARGIN_IR_VERSION = 16
 # with declaration lines, by `save()` and by `to_text()` alike, whatever else
 # it has; every other program keeps its version and its text.
 ENTRY_ORDERS_IR_VERSION = 19
+# IR 20 is IR 19 plus design 0040's everyday operators: the remainder (`mod`),
+# `floor`, `ceil`, `round`, `cumprod`, skew and kurtosis (`rmom`), bars since
+# the window's high or low (`rargext`) and `valuewhen`. A program with one is
+# written as IR 20, with declaration lines, by `save()` and by `to_text()`
+# alike, whatever else it has; every other program keeps its version and its
+# text (the sugar of design 0040, such as `crossover` and `either`, adds no op).
+OPERATORS_IR_VERSION = 20
 # IR 21 adds brokers with percent costs (design 0039, phase 1): bit 8 of the
 # `broker` line's flag word, four params (the slippage and half-spread
 # fractions, the off-grid constant slippage and half spread on a tick grid), no
 # arg, and one output per slot (`entry_adverse`, `exit_adverse`, and
-# `exit2_adverse` on a broker with two exit slots). IR 20 is reserved for
-# another design. A program with such a broker is written as IR 21, with
-# declaration lines, by `save()` and by `to_text()` alike, whatever else it
-# has; every other program keeps its version and its text.
+# `exit2_adverse` on a broker with two exit slots). A program with such a
+# broker is written as IR 21, with declaration lines, by `save()` and by
+# `to_text()` alike, whatever else it has (design 0040's operators included);
+# every other program keeps its version and its text.
 PERCENT_COSTS_IR_VERSION = 21
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 # Design 0023, phase 1: event inputs run on the Python engine only, in backtests.
@@ -139,10 +147,15 @@ ARITY = {
     # design 0023: a bar-clock read of an event input, params (input, kind, event-program node, n, mode); and,
     # in an event program, the per-period state (x, period), params (n, first 0 / latest 1)
     "ev": 0, "evper": 2,
+    # design 0040 (IR 20; see `expr.OPERATORS_0040`): the remainder, rounding (params: decimals), the running
+    # product, skew and kurtosis (params: n, kind), bars since the window's high or low (params: n, is_max), and
+    # `valuewhen` (cond, x; params: occurrence)
+    "mod": 2, "floor": 1, "ceil": 1, "round": 1, "cumprod": 1, "rmom": 1, "rargext": 1, "valuewhen": 2,
 }
 CS_OPS = {op for op in ARITY if op.startswith("cs_")}
 STATELESS = {"neg", "abs", "sign", "log", "exp", "sqrt", "not", "isnan", "pow", "add", "sub", "mul", "div",
-             "min2", "max2", "gt", "ge", "lt", "le", "eq", "ne", "and", "or", "where"}
+             "min2", "max2", "gt", "ge", "lt", "le", "eq", "ne", "and", "or", "where",
+             "mod", "floor", "ceil", "round"}
 # floats of live state each stateful op keeps
 _STATE = {"lag": lambda p: p[0], "rsum": lambda p: p[0] + 6, "rmean": lambda p: p[0] + 6,
           "rvar": lambda p: p[0] + 8, "rstd": lambda p: p[0] + 8, "rmin": lambda p: 2 * p[0] + 3,
@@ -160,7 +173,10 @@ _STATE = {"lag": lambda p: p[0], "rsum": lambda p: p[0] + 6, "rmean": lambda p: 
           "rord": lambda p: 2 * p[1] + 3, "rco": lambda p: 2 * p[1] + 13, "rmdev": lambda p: p[0] + 2,
           "rwsum": lambda p: 2 * p[0] + 2, "trord": lambda p: 1, "trco": lambda p: 11,
           # design 0023: a ring of n + 1 periods, each (period, first, latest), and its length
-          "evper": lambda p: 3 * (p[0] + 1) + 1}
+          "evper": lambda p: 3 * (p[0] + 1) + 1,
+          # design 0040: the product and its flag; a ring, as `rmdev`; a deque, as `rmax`; a ring of captures
+          "cumprod": lambda p: 2, "rmom": lambda p: p[0] + 2, "rargext": lambda p: 2 * p[0] + 3,
+          "valuewhen": lambda p: p[0] + 3}
 TIME_WINDOWS = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax", "trord", "trco"}
 # the portfolio broker (design 0015): a cross-lane node with per-lane outputs and one shared account; IR 9
 PORTFOLIO_OP = "portfolio"
@@ -297,14 +313,17 @@ class IR:
         with an operator of design 0019 (``rolling_median``, ``rolling_corr``,
         ...) is IR 14, one with a capacity broker (design 0021) IR 15, one
         with margin or financing (design 0022) IR 16, one with stop entries,
-        expiry or cancel (design 0036) IR 19, and one with percent costs
-        (design 0039) IR 21, each with declaration lines, whatever else it
-        has. A program with an event input (design 0023) has no text until
+        expiry or cancel (design 0036) IR 19, one with an operator of design
+        0040 (``%``, ``round``, ``valuewhen``, ...) IR 20, and one with percent
+        costs (design 0039) IR 21, each with declaration lines, whatever else
+        it has. A program with an event input (design 0023) has no text until
         phase 3 (a ``ValueError``)."""
         if self.events:
             raise ValueError(EVENTS_NOT_YET)
         if self.percent_costs:
             lines = [f"weir-ir {PERCENT_COSTS_IR_VERSION}", *self.declarations()]
+        elif self.operators_0040:
+            lines = [f"weir-ir {OPERATORS_IR_VERSION}", *self.declarations()]
         elif self.entry_orders:
             lines = [f"weir-ir {ENTRY_ORDERS_IR_VERSION}", *self.declarations()]
         elif self.margin:
@@ -459,6 +478,13 @@ class IR:
         """Whether the program uses an operator of design 0019 (rolling order statistics, co-moments and
         regression, `rolling_meandev`, `rolling_weighted`; IR 14)."""
         return any(n.op in ROLLING_0019 for n in self.walk())
+
+    @cached_property
+    def operators_0040(self) -> bool:
+        """Whether the program uses an operator of design 0040 that has a kernel of its own (`%`, `floor`, `ceil`,
+        `round`, `cumprod`, `rolling_skew`, `rolling_kurt`, `bars_since_highest`, `bars_since_lowest`,
+        `valuewhen`; IR 20)."""
+        return any(n.op in OPERATORS_0040 for n in self.walk())
 
     @cached_property
     def capacity(self) -> bool:
@@ -1423,11 +1449,13 @@ class Signal:
         ``fresh``), and a program with an operator of design 0019
         (``rolling_median``, ``rolling_corr``, ...) IR 14, a strategy with
         ``capacity=`` (design 0021) IR 15, one with margin or financing
-        (design 0022) IR 16, one with stop entries, expiry or cancel
-        (design 0036) IR 19 and one with percent costs (design 0039) IR 21,
-        whatever else they have; every other program is IR 7."""
+        (design 0022) IR 16, one with stop entries, expiry or cancel (design
+        0036) IR 19, one with an operator of design 0040 (``%``, ``round``,
+        ``valuewhen``, ...) IR 20 and one with percent costs (design 0039)
+        IR 21, whatever else they have; every other program is IR 7."""
         self._check_saveable()
         version = (PERCENT_COSTS_IR_VERSION if self.ir.percent_costs
+                   else OPERATORS_IR_VERSION if self.ir.operators_0040
                    else ENTRY_ORDERS_IR_VERSION if self.ir.entry_orders
                    else MARGIN_IR_VERSION if self.ir.margin
                    else CAPACITY_IR_VERSION if self.ir.capacity
@@ -1527,7 +1555,8 @@ class Signal:
         else:
             out.append("  return " + ", ".join(f"{n}=%{i}" for n, i in zip(self.output_names, self.ir.outputs)))
         floats = self.ir.state_floats
-        windowed = sorted({_explain_name(n) for n in self.ir.walk() if n.op in ("rord", "trord", "rmdev", "rwsum")})
+        windowed = sorted({_public_name(n) for n in self.ir.walk()
+                           if n.op in ("rord", "trord", "rmdev", "rwsum", "rmom")})
         work = "O(1) amortised work per tick" if self.ir.time_windows else "O(1) work per tick"
         if windowed:  # design 0019: a memmove of the sorted window, or a pass over the ring
             work = f"O(1) amortised work per tick, O(n) for {', '.join(f'`{w}`' for w in windowed)}"
@@ -1587,12 +1616,12 @@ class Signal:
                 kind, label = KINDS[int(n.params[0])], clock_label(n.params)
                 head = f"so_far[{label}]" if n.params[1] == SO_FAR else f"tf[{label}]"
                 rhs = f"{head}.{kind}(%{n.args[0]})" if kind in VALUE_KINDS else f"{head}.{kind}"
-            elif n.op in ROLLING_0019:
+            elif n.op in ROLLING_0019 or n.op in ("rmom", "rargext"):
                 clock = ""
                 if n.gate is not None:
                     from .timeframes import clock_label
                     clock = f"[{clock_label(nodes[n.gate].params)}]"
-                rhs = _explain_0019(n, num, clock)
+                rhs = _explain_windowed(n, num, clock)
             else:
                 args = ", ".join(f"%{a}" for a in n.args)
                 ps = ", ".join(num(p) for p in n.params)
@@ -1625,16 +1654,12 @@ class Signal:
         return f"<weir signal {self.name}({ins}) -> {self._ret_name()}, {len(self.ir.nodes)} nodes>"
 
 
-def _explain_name(n) -> str:
-    """The public name of a node of design 0019."""
-    if n.op in ("rord", "trord"):
-        return ("rolling_median", "rolling_quantile", "rolling_rank")[int(n.params[0])]
-    return {"rmdev": "rolling_meandev", "rwsum": "rolling_weighted"}.get(n.op, n.op)
-
-
-def _explain_0019(n, num, clock) -> str:
-    """``explain()``'s line for an operator of design 0019, e.g. ``rolling_quantile(%3, 20, 0.9, linear)``."""
+def _explain_windowed(n, num, clock) -> str:
+    """``explain()``'s line for a windowed operator of design 0019 or 0040, e.g.
+    ``rolling_quantile(%3, 20, 0.9, linear)`` or ``rolling_skew(%3, 20)``."""
     p = n.params
+    if n.op in ("rmom", "rargext"):
+        return f"{_public_name(n)}{clock}(%{n.args[0]}, {num(p[0])})"
     if n.op in ("rord", "trord"):
         kind = int(p[0])
         window = num(p[1]) if n.op == "rord" else f"{num(p[1])}us, t=%{n.args[1]}"

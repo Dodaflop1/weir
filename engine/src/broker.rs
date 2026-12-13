@@ -123,7 +123,7 @@ pub(crate) const ENTRY_ORDERS_VERSION: u32 = 19;
 
 /// The first IR version with percent costs (design 0039, phase 1): bit 8 of the
 /// broker flag word, and the newest this engine reads (`ir::MAX_VERSION`, which
-/// a test holds equal). IR 20 is reserved for another design.
+/// a test holds equal).
 pub(crate) const PERCENT_COSTS_VERSION: u32 = 21;
 
 /// Bit 0 of the broker flag word (design 0022, §5.1): capacity (design 0021).

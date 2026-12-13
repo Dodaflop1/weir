@@ -91,10 +91,10 @@ fn golden_programs_reproduce_their_bits() {
     versions.sort_unstable();
     versions.dedup();
     let (min, max) = Program::supported_ir_versions();
-    // every version this engine reads has a golden file that runs (IR 17, 18 and 20 are reserved for designs
-    // it doesn't have yet; `v17_reserved` pins their refusal)
+    // every version this engine reads has a golden file that runs (IR 17 and 18 are reserved for designs it
+    // doesn't have yet; `v17_reserved` pins their refusal)
     assert!(!Program::reads_ir_version(17) && !Program::reads_ir_version(18) && Program::reads_ir_version(19));
-    assert!(!Program::reads_ir_version(20) && Program::reads_ir_version(21));
+    assert!(Program::reads_ir_version(20) && Program::reads_ir_version(21));
     for v in (min..=max).filter(|&v| Program::reads_ir_version(v)) {
         assert!(versions.contains(&v), "no golden file runs IR {v}");
     }
@@ -231,7 +231,7 @@ fn refused_golden_files_give_their_error() {
     let reserved = Program::load(golden_dir().join("v17_reserved.weir-ir")).unwrap_err();
     assert_eq!(
         reserved.to_string(),
-        "unsupported IR version 17: this engine reads IR 1 to 21 except 17, 18 and 20, which are reserved for \
-         designs this engine doesn't have yet; the file was written by weir-signals 17.0.0"
+        "unsupported IR version 17: this engine reads IR 1 to 21 except 17 and 18, which are reserved for designs \
+         this engine doesn't have yet; the file was written by weir-signals 17.0.0"
     );
 }

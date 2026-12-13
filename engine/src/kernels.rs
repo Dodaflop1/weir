@@ -16,7 +16,8 @@ use std::collections::VecDeque;
 
 use crate::calendar::{Cursor, Table};
 use crate::cs::{planted, Bug};
-use crate::rolling::{RollMeanDev, RollOrder, RollWeighted, TimeOrder, TAG_RMDEV, TAG_RORD, TAG_RWSUM, TAG_TRORD};
+use crate::rolling::{RollMeanDev, RollMoment, RollOrder, RollWeighted, TimeOrder, TAG_RMDEV, TAG_RMOM, TAG_RORD,
+                     TAG_RWSUM, TAG_TRORD};
 use crate::snapshot::{Reader, SnapshotError, Writer};
 
 pub(crate) type Loaded = Result<(), SnapshotError>;
@@ -74,6 +75,12 @@ pub enum UnOp {
     Not,
     IsNan,
     Pow(f64),
+    // design 0040 (IR 20)
+    Floor,
+    Ceil,
+    /// numpy's `around` (§3.7): `(scale, true)` is `rint(x · scale) / scale`
+    /// (decimals ≥ 0), `(scale, false)` is `rint(x / scale) · scale`.
+    Round(f64, bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,6 +99,8 @@ pub enum BinOp {
     Ne,
     And,
     Or,
+    /// Python's float remainder, with the divisor's sign (design 0040, §3.6).
+    Mod,
 }
 
 #[inline(always)]
@@ -101,6 +110,18 @@ fn b(v: bool) -> f64 {
     } else {
         0.0
     }
+}
+
+/// Round half to even, as C's `rint` (`f64::round_ties_even` is newer than
+/// this crate's MSRV). `round` takes a tie away from zero; when that lands on
+/// an odd number, `2x - r` is the even neighbour, exactly (`r - x` is exactly
+/// ±0.5, and both are whole or half numbers below 2^53). The sign of a zero
+/// result is `x`'s, as `rint` gives it.
+#[inline(always)]
+fn rint(x: f64) -> f64 {
+    let r = x.round();
+    let y = if (r - x).abs() == 0.5 && r % 2.0 != 0.0 { 2.0 * x - r } else { r };
+    y.copysign(x)
 }
 
 #[inline(always)]
@@ -145,6 +166,10 @@ pub fn unary(op: UnOp, x: f64) -> f64 {
         }
         UnOp::IsNan => b(x.is_nan()),
         UnOp::Pow(k) => x.powf(k),
+        UnOp::Floor => x.floor(),
+        UnOp::Ceil => x.ceil(),
+        UnOp::Round(scale, true) => rint(x * scale) / scale,
+        UnOp::Round(scale, false) => rint(x / scale) * scale,
     }
 }
 
@@ -190,6 +215,19 @@ pub fn binary(op: BinOp, x: f64, y: f64) -> f64 {
         BinOp::Ne => if any_nan { NAN } else { b(x != y) },
         BinOp::And => if any_nan { NAN } else { b(x != 0.0 && y != 0.0) },
         BinOp::Or => if any_nan { NAN } else { b(x != 0.0 || y != 0.0) },
+        BinOp::Mod => {
+            if any_nan || y == 0.0 || x.is_infinite() {
+                return NAN;
+            }
+            let r = x % y; // C's `fmod`: exact
+            if r == 0.0 {
+                0.0f64.copysign(y)
+            } else if (y < 0.0) != (r < 0.0) {
+                r + y
+            } else {
+                r
+            }
+        }
     }
 }
 
@@ -1971,6 +2009,136 @@ impl RollCount {
     }
 }
 
+/// Design 0040's snapshot tags (`rmom`'s, 17, is `rolling::TAG_RMOM`).
+pub(crate) const TAG_CUMPROD: u8 = 16;
+pub(crate) const TAG_RARGEXT: u8 = 18;
+pub(crate) const TAG_VALUEWHEN: u8 = 19;
+
+/// The running product (design 0040, §3.8): a NaN gives NaN and leaves the
+/// product alone; the first value starts it.
+#[derive(Clone, Debug)]
+pub struct CumProd {
+    p: f64,
+    has: bool,
+}
+
+impl Default for CumProd {
+    fn default() -> Self {
+        CumProd { p: NAN, has: false }
+    }
+}
+
+impl CumProd {
+    #[inline(always)]
+    pub fn step(&mut self, x: f64) -> f64 {
+        if x.is_nan() {
+            return NAN;
+        }
+        self.p = if self.has { self.p * x } else { x };
+        self.has = true;
+        self.p
+    }
+
+    fn save(&self, w: &mut Writer) {
+        w.f64(self.p);
+        w.bool(self.has);
+    }
+
+    fn load(&mut self, r: &mut Reader) -> Loaded {
+        self.p = r.f64()?;
+        self.has = r.bool()?;
+        Ok(())
+    }
+}
+
+/// Ticks since the window's maximum (or minimum), design 0040 §3.4:
+/// `RollExt`'s deque holds it at its front, at its most recent tick. The same
+/// state, snapshot layout and window rule as `RollExt`.
+#[derive(Clone, Debug)]
+pub struct RollArgExt {
+    ext: RollExt,
+}
+
+impl RollArgExt {
+    pub fn new(n: usize, is_max: bool) -> Self {
+        RollArgExt { ext: RollExt::new(n, is_max) }
+    }
+    #[inline(always)]
+    pub fn step(&mut self, x: f64) -> f64 {
+        if self.ext.step(x).is_nan() {
+            return NAN;
+        }
+        // `step` counted this tick: it is tick `t - 1`
+        self.ext.dq.front().map_or(NAN, |&(i, _)| (self.ext.t - 1 - i) as f64)
+    }
+
+    fn save(&self, w: &mut Writer) {
+        self.ext.save(w);
+    }
+
+    fn load(&mut self, r: &mut Reader) -> Loaded {
+        self.ext.load(r)
+    }
+}
+
+/// `valuewhen` (design 0040, §3.5): `x` on the tick `cond` was true for the
+/// `k`-th most recent time (0: the latest), from a ring of the last `k + 1`
+/// captures. A NaN `cond` gives NaN and captures nothing. A ring that isn't
+/// full reads as NaN. The ring fills on captures, which may come at any tick,
+/// so it is reserved whole when the program loads (at most `MAX_OCCURRENCE + 1`
+/// values, 512 KiB) and never allocates on a tick.
+#[derive(Clone, Debug)]
+pub struct ValueWhen {
+    buf: Vec<f64>,
+    head: usize,
+    count: usize,
+}
+
+/// The largest `valuewhen` occurrence a program may ask for (design 0040, §3.5).
+pub const MAX_OCCURRENCE: usize = 65_535;
+
+impl ValueWhen {
+    /// A ring of `size = k + 1` captures, every slot NaN.
+    pub fn new(size: usize) -> Self {
+        ValueWhen { buf: vec![NAN; size], head: 0, count: 0 }
+    }
+    #[inline(always)]
+    pub fn step(&mut self, c: f64, x: f64) -> f64 {
+        if c.is_nan() {
+            return NAN;
+        }
+        let size = self.buf.len();
+        if c != 0.0 {
+            self.buf[self.head] = x;
+            self.head = if self.head + 1 < size { self.head + 1 } else { 0 };
+            if self.count < size {
+                self.count += 1;
+            }
+        }
+        // full: `head` is the oldest capture, the `k`-th most recent
+        if self.count == size {
+            self.buf[self.head]
+        } else {
+            NAN
+        }
+    }
+
+    pub(crate) fn save(&self, w: &mut Writer) {
+        w.f64s(&self.buf);
+        w.usize(self.head);
+        w.usize(self.count);
+    }
+
+    pub(crate) fn load(&mut self, r: &mut Reader) -> Loaded {
+        r.f64s_into(&mut self.buf)?;
+        self.head = r.usize()?;
+        self.count = r.usize()?;
+        let size = self.buf.len();
+        r.check(self.head < size && (self.count == size || self.head == self.count),
+                "a valuewhen ring's counters out of range")
+    }
+}
+
 /// All stateful kernels behind one enum (static dispatch, no allocation per tick).
 #[derive(Clone, Debug)]
 pub enum Stateful {
@@ -1989,6 +2157,10 @@ pub enum Stateful {
     RollOrder(RollOrder),
     RollMeanDev(RollMeanDev),
     RollWeighted(RollWeighted),
+    // design 0040
+    CumProd(CumProd),
+    RollMoment(RollMoment),
+    RollArgExt(RollArgExt),
 }
 
 macro_rules! dispatch {
@@ -2008,6 +2180,9 @@ macro_rules! dispatch {
             Stateful::RollOrder($k) => $body,
             Stateful::RollMeanDev($k) => $body,
             Stateful::RollWeighted($k) => $body,
+            Stateful::CumProd($k) => $body,
+            Stateful::RollMoment($k) => $body,
+            Stateful::RollArgExt($k) => $body,
         }
     };
 }
@@ -2036,6 +2211,9 @@ impl Stateful {
             Stateful::RollOrder(_) => TAG_RORD,
             Stateful::RollMeanDev(_) => TAG_RMDEV,
             Stateful::RollWeighted(_) => TAG_RWSUM,
+            Stateful::CumProd(_) => TAG_CUMPROD,
+            Stateful::RollMoment(_) => TAG_RMOM,
+            Stateful::RollArgExt(_) => TAG_RARGEXT,
         }
     }
 
