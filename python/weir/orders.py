@@ -212,8 +212,10 @@ class Orders:
     funding
         The perpetual funding per unit held on each bar (a ``Price``):
         ``fillna(new_sum(rate * mark), 0)`` over the bar's settlements, rates
-        as fractions, positive when longs pay (``weir.margin.funding_per_bar``
-        builds it from a venue's events). A NaN is 0. Needs ``bar=``.
+        as fractions, positive when longs pay: from an event input,
+        ``fillna(funding.new_sum(funding.rate * funding.mark), 0.0)`` (design
+        0023), or the column ``weir.margin.funding_per_bar`` builds from a
+        venue's events, which gives the same bits. A NaN is 0. Needs ``bar=``.
     costs
         A ``Costs`` whose fields may be series (design 0039, D3), such as
         ``Costs(half_spread=spread / 2, slippage=0.2 * rolling_mean(high -
@@ -1339,6 +1341,7 @@ class Strategy(Signal):
         bars = self._shape(out, layout.index, native=False)
         kept = kept_prices(self, dict(zip([n for n, _ in self.inputs], layout.arrays)), layout, eng)
         res = Result(bars, self, prices=kept)
+        res._events_later = self._event_rows_later(layout)
         self._broker_warnings(res)
         self._fill_warnings(bars, layout)
         return res
@@ -1402,6 +1405,7 @@ class Strategy(Signal):
         import pandas as pd
         bars = pd.DataFrame(self._pad(res).T, columns=self.bar_columns, index=long.index, copy=False)
         out = PanelResult(bars, self, long, g, prices=long_prices(self, long, layout, _engine(engine, self.ir)))
+        out._events_later = self._event_rows_later(layout)
         self._broker_warnings(out, 5)
         self._fill_warnings(bars, layout)
         return out

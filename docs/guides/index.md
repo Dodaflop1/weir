@@ -5,6 +5,7 @@
 
 installation
 timestamps
+events
 scan
 many-instruments
 strategies

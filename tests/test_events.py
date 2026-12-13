@@ -456,7 +456,7 @@ class HandCases(unittest.TestCase):
                 # row i ends at t[i]; visible once its end reaches the local midnight
                 self.assertTrue(same(out, np.where(t >= end, 7.0, NAN)))
 
-    def test_a_date_without_dates_is_refused_and_midnights_warn(self):
+    def test_a_date_without_dates_is_refused_and_so_are_midnights(self):
         dates = pd.DataFrame({"known_at": [pd.Timestamp("2024-01-02").date()], "rate": [1.0]})
         with self.assertRaisesRegex(ValueError, "holds dates, not times"):
             plain.backtest(t=hourly(3), x=np.zeros(3), ev=dates)
@@ -464,7 +464,7 @@ class HandCases(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "holds dates, not times"):
             plain.backtest(t=hourly(3), x=np.zeros(3), ev=days64)
         midnights = pd.DataFrame({"known_at": pd.to_datetime(["2024-01-02", "2024-01-03"]), "rate": [1.0, 2.0]})
-        with self.assertWarnsRegex(WeirWarning, "W0918"):
+        with self.assertRaisesRegex(ValueError, "every one of its 2 times is at midnight"):  # LUC-134
             plain.backtest(t=hourly(3), x=np.zeros(3), ev=midnights)
 
     def test_a_revision_of_the_previous_quarter_after_the_new_one_is_out(self):

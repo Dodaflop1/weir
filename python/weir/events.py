@@ -69,13 +69,17 @@ class Events:
       (W0223). Values from a restated table are ``Restated`` (W0220).
     * ``dates``, ``tz``: ``dates="end", tz="America/New_York"`` reads a
       ``known_at`` of dates as the end of that local day.
+    * ``real_midnights``: ``True`` says a ``known_at`` whose times are all at
+      midnight holds real times, published at midnight. Without it such a
+      column is refused: it is usually dates read as 00:00 (LUC-134).
     * ``t``: the name of the signal's ``Time`` input, when it has several."""
 
     _is_event_decl = True
 
     def __init__(self, *, bar=None, calendar=None, delay="0s", scope="instrument", period=False, revision=False,
-                 vintage=None, dates=None, tz=None, t=None, **fields):
+                 vintage=None, dates=None, tz=None, t=None, real_midnights=False, **fields):
         self.bar, self.calendar, self.delay, self.scope = bar, calendar, delay, scope
+        self.real_midnights = real_midnights
         self.period, self.revision, self.vintage, self.dates, self.tz, self.t = (period, revision, vintage, dates,
                                                                                  tz, t)
         self.fields = fields
@@ -89,10 +93,11 @@ class EventDecl:
     """A validated declaration, as the IR and the engine read it."""
 
     __slots__ = ("name", "fields", "bar", "table", "calendar", "delay", "scope", "period", "revision", "vintage",
-                 "dates", "tz", "t_input", "loc")
+                 "dates", "tz", "t_input", "loc", "real_midnights")
 
     def __init__(self, name, fields, bar, table, calendar, delay, scope, period, revision, vintage, dates, tz,
-                 t_input, loc):
+                 t_input, loc, real_midnights=False):
+        self.real_midnights = real_midnights
         self.name, self.fields, self.bar, self.table, self.calendar = name, fields, bar, table, calendar
         self.delay, self.scope, self.period, self.revision, self.vintage = delay, scope, period, revision, vintage
         self.dates, self.tz, self.t_input, self.loc = dates, tz, t_input, loc
@@ -219,6 +224,16 @@ def resolve(name: str, decl: Events, inputs: list, loc) -> EventDecl | None:
                f"`tz=` of `{name}`: {check_timezone(decl.tz)}", loc, "tz=",
                ['the end of a day depends on where: e.g. `tz="America/New_York"`'])
             ok = False
+    real_midnights = bool(decl.real_midnights) if isinstance(decl.real_midnights, np.bool_) else decl.real_midnights
+    if not isinstance(real_midnights, bool):
+        _w("W0222", f"`real_midnights=` of `{name}` must be True or False, found {decl.real_midnights!r}", loc,
+           "real_midnights=", ["`real_midnights=True` says times all at midnight really were published then"])
+        ok = False
+    elif real_midnights and decl.dates is not None:
+        _w("W0222", f"`{name}` declares both `dates=\"end\"` and `real_midnights=True`", loc, "real_midnights=",
+           ["`dates=\"end\"` reads midnights as dates (the end of that day); `real_midnights=True` reads them as "
+            "times: choose one"])
+        ok = False
     times = [(i, n) for i, (n, ty) in enumerate(inputs) if ty is not None and ty.is_time]
     t_input = None
     if decl.t is not None:
@@ -243,7 +258,7 @@ def resolve(name: str, decl: Events, inputs: list, loc) -> EventDecl | None:
     if not ok:
         return None
     return EventDecl(name, tuple(fields), bar, table, decl.calendar, delay, decl.scope, bool(decl.period),
-                     bool(decl.revision), decl.vintage, decl.dates, decl.tz, t_input, loc)
+                     bool(decl.revision), decl.vintage, decl.dates, decl.tz, t_input, loc, real_midnights)
 
 
 def _zero(d) -> bool:
@@ -570,12 +585,53 @@ def _dates_end(values, tz, name) -> np.ndarray:
     return dates_to_us(days, tz, at="end")
 
 
+def _source_zone(col):
+    """The time zone of a Polars or Arrow timestamp column, read before ``frames.time_values`` turns it into naive
+    UTC; None for anything else."""
+    from . import frames
+    # frames' private helpers on purpose: they are internal to the package, and this is the same detection
+    # `frames.time_values` uses, so the zone is read from exactly the columns it converts
+    lib = frames._lib(col) if frames._is_column(col) else None
+    if lib == frames.POLARS:
+        return getattr(col.dtype, "time_zone", None)
+    if lib == frames.ARROW:
+        return getattr(getattr(col, "type", None), "tz", None)
+    return None
+
+
+def _wall_clock_us(raw, us, zone):
+    """Each time's local wall-clock time, as µs, for the midnight check (LUC-134): a pandas tz-aware column in its
+    zone, a Polars or Arrow column in ``zone`` (its own, read from the source), each aware value of an object
+    column in its own zone (zones may differ), and naive times as UTC."""
+    import pandas as pd
+
+    def wall(stamps):
+        return stamps.tz_localize(None).to_numpy().astype("datetime64[us]").astype(np.int64).astype(float)
+    if zone is not None:
+        return wall(pd.DatetimeIndex(pd.to_datetime(np.asarray(us, dtype=np.int64), unit="us", utc=True))
+                    .tz_convert(zone))
+    if _aware(raw):
+        return wall(pd.DatetimeIndex(pd.Series(raw).reset_index(drop=True)))
+    arr = np.asarray(raw)
+    if arr.dtype == object:
+        out = np.empty(len(arr))
+        for i, v in enumerate(arr):
+            ts = pd.Timestamp(v)
+            if ts.tz is not None:
+                ts = ts.tz_localize(None)
+            out[i] = float(ts.as_unit("us").value // 1000)   # `.value` is always nanoseconds
+        return out
+    return np.asarray(us, dtype=np.float64)
+
+
 def _known_at(cols, index, decl, name, log=False):
     """``known_at`` as µs. An event log's (``log``) are times already resolved: ``dates=`` isn't applied again and
-    midnights don't warn."""
+    midnights aren't refused."""
     from . import frames
     from .clock import to_us
+    zone = None
     if "known_at" in cols:
+        zone = _source_zone(cols["known_at"])
         raw = frames.time_values(cols["known_at"])
     elif index is not None and getattr(index, "name", None) == "known_at":
         raw = index
@@ -592,17 +648,15 @@ def _known_at(cols, index, decl, name, log=False):
     arr = np.asarray(raw)
     if arr.dtype.kind == "M" or _aware(raw) or arr.dtype == object:
         us = to_us(_index(raw), f"known_at` of `{name}")
-        if len(us) >= 2 and not log:
-            local = us
-            if _aware(raw):
-                import pandas as pd
-                s = pd.Series(raw).reset_index(drop=True)
-                local = s.dt.tz_localize(None).to_numpy().astype("datetime64[us]").astype(np.int64).astype(float)
+        if len(us) >= 2 and not log and not decl.real_midnights:
+            local = _wall_clock_us(raw, us, zone)
             if np.all(np.fmod(local, 86_400_000_000.0) == 0.0):
-                _warn(f"W0918: `known_at` of `{name}`: every one of its {len(us)} times is at midnight, which "
-                      "usually means dates read as 00:00: a report after the close would be visible all day before "
-                      "it came out. If they are dates, declare `dates=\"end\", tz=...`; if they really are times "
-                      "at midnight, ignore this")
+                raise ValueError(
+                    f"`known_at` of `{name}`: every one of its {len(us)} times is at midnight, which usually means "
+                    "dates read as 00:00, and a report published after that day's close would be visible all day "
+                    "before it came out (design 0023, D2). If they are dates, declare what a date means: "
+                    f"`Events(..., dates=\"end\", tz=\"America/New_York\")`. If they really were published at "
+                    "midnight, say so: `Events(..., real_midnights=True)`")
         return us
     return to_us(frames.as_float64(raw, "known_at") if arr.dtype.kind in "biuf" else raw, f"known_at` of `{name}")
 
@@ -789,6 +843,85 @@ def horizons(decl: EventDecl, us, name, labels=None) -> np.ndarray:
                              f"`{decl.name}`'s bar ({decl.bar:.0f} us): `bar=` declares the rows' length, and a "
                              "longer one would make events visible early (design 0023, §3.1)")
     return us + decl.bar
+
+
+# --- where each event became visible (§4: `res.events`, built in phase 4) ------------------------------------
+def _times(us) -> "object":
+    import pandas as pd
+    us = np.asarray(us, dtype=np.float64)
+    out = np.full(len(us), np.datetime64("NaT"), dtype="datetime64[us]")
+    ok = ~np.isnan(us)
+    out[ok] = us[ok].astype(np.int64).astype("datetime64[us]")
+    return pd.DatetimeIndex(out).tz_localize("UTC")
+
+
+def _rows_of(decl, table, t, name) -> tuple:
+    """For each event of ``table`` (one lane's, in event order), the position of the first of the lane's rows ``t``
+    whose end reaches it (``end(t) >= e``, D3) and of the first whose start does (``t >= e``, ``at_open``); ``len(t)``
+    where none does. Also the rows' ends."""
+    t = np.asarray(t, dtype=np.float64)
+    ends = horizons(decl, t, name)
+    return np.searchsorted(ends, table.e, side="left"), np.searchsorted(t, table.e, side="left"), ends
+
+
+def visibility(decl, table, t, *, lanes=None, lane=None, labels=None):
+    """``res.events[name]``: one row per event, in event order (``e``, then sequence), saying on which row it
+    became visible. ``t``: the rows' start times (µs). One instrument passes its table and its rows' times. A
+    panel passes ``lane`` (each row's lane, the rows in time order within each lane) and ``labels`` (each lane's
+    instrument), and either ``lanes`` (a per-instrument input: one table per lane) or ``table`` (a global input,
+    which every lane reads): each lane's rows are its own, so on a panel there is one row per event and instrument.
+
+    Columns: ``row`` (the event's row in the table passed), ``instrument`` (on a panel), ``known_at`` (as given, a
+    date already read with ``dates="end"``), ``effective_at`` (``known_at + delay``), ``visible_on`` (the start of
+    the first row whose end reaches ``effective_at``: its values see the event, and an order decided there fills at
+    the next open), ``row_end`` (that row's end) and ``at_open_on`` (the first row that starts at or after
+    ``effective_at``: what ``at_open`` reads, and ``exit_on_close`` may). NaT where no row does: the event came
+    after the last row. A single instrument's frame also has ``bar``, the position of ``visible_on`` in the data
+    (-1 for none)."""
+    import pandas as pd
+    name = f"t` of event input `{decl.name}"
+    t = np.asarray(t, dtype=np.float64)
+    panel = lane is not None
+    if not panel:
+        parts = [(table, t, None, 0)]
+    else:
+        lane = np.asarray(lane)
+        parts = [(table if lanes is None else lanes[j], t[lane == j], labels[j], j) for j in range(len(labels))]
+
+    def pick(values, idx):
+        v = np.append(np.asarray(values, dtype=np.float64), np.nan)
+        return v[np.minimum(idx, len(values))]
+
+    cols = {k: [] for k in ("row", "instrument", "lane", "known_at", "e", "on", "end", "open", "bar")}
+    for tb, tj, inst, j in parts:
+        if not len(tb) or not len(tj):
+            continue
+        r, o, ends = _rows_of(decl, tb, tj, name)
+        cols["row"].append(tb.rows)
+        cols["instrument"].append(np.full(len(tb), inst, dtype=object))
+        cols["lane"].append(np.full(len(tb), j, dtype=np.int64))
+        cols["known_at"].append(tb.known_at)
+        cols["e"].append(tb.e)
+        cols["on"].append(pick(tj, r))
+        cols["end"].append(pick(ends, r))
+        cols["open"].append(pick(tj, o))
+        cols["bar"].append(np.where(r < len(tj), r, -1))
+    cat = {k: np.concatenate(v) if v else np.array([], dtype=np.int64 if k in ("row", "lane", "bar") else float)
+           for k, v in cols.items()}
+    if not panel and not len(cat["row"]):  # one instrument with no rows: its events, never visible
+        cat.update(row=table.rows, known_at=table.known_at, e=table.e, on=np.full(len(table), np.nan),
+                   end=np.full(len(table), np.nan), open=np.full(len(table), np.nan),
+                   bar=np.full(len(table), -1, dtype=np.int64))
+    order = np.lexsort((cat["lane"], cat["row"], cat["e"])) if panel else np.arange(len(cat["e"]))
+    frame = {"row": cat["row"].astype(np.int64)[order]}
+    if panel:
+        frame["instrument"] = cat["instrument"][order]
+    frame.update({"known_at": _times(cat["known_at"][order]), "effective_at": _times(cat["e"][order]),
+                  "visible_on": _times(cat["on"][order]), "row_end": _times(cat["end"][order]),
+                  "at_open_on": _times(cat["open"][order])})
+    if not panel:
+        frame["bar"] = cat["bar"].astype(np.int64)[order]
+    return pd.DataFrame(frame)
 
 
 def check_bars(decls, timeframe_bars, loc_of) -> None:

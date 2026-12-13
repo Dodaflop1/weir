@@ -327,6 +327,7 @@ class Portfolio(Signal):
             out = PortfolioResult(bars, self, g.t, g.lane, list(g.lanes), long.level0)
         else:
             out, layout = self._backtest_one(data, cols, engine)
+        out._events_later = self._event_rows_later(layout)
         out._warn()
         checks.warn(checks.portfolio_fills(out.bars, layout.cache.get("checks")))  # W0934 (design 0028, D6)
         return out
