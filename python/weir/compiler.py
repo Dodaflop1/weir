@@ -1212,6 +1212,39 @@ class Signal:
             tables.append(events.prepare(decl, cols.pop(name), single=single))
         return cols, tables
 
+    def _event_rows(self, layout) -> dict:
+        """``res.events`` (design 0023, §4): for each event input, the row on which each event became visible."""
+        if layout.events is None:
+            return {}
+        out = {}
+        for (name, decl), (how, tb) in zip(self.event_inputs, layout.events):
+            t = layout.arrays[decl.t_input]
+            if layout.kind is None:
+                out[name] = events.visibility(decl, tb, t)
+            else:
+                lanes = None if how == "global" else tb
+                out[name] = events.visibility(decl, tb if how == "global" else None, t, lanes=lanes,
+                                              lane=layout.engine[1], labels=list(layout.g.lanes))
+        return out
+
+    def _event_rows_later(self, layout):
+        """``res.events``, computed when first read, so nothing in it can fail a backtest. The result keeps what
+        it needs: the event tables, the rows' times, and on a panel each row's lane and the grid."""
+        if layout.events is None:
+            return None
+        times = {decl.t_input for _, decl in self.event_inputs}
+        keep = Layout(layout.kind, [a if i in times else None for i, a in enumerate(layout.arrays)], None, None,
+                      layout.g, engine=layout.engine, events=layout.events)
+        return lambda: self._event_rows(keep)
+
+    def event_rows(self, data=None, **cols) -> dict:
+        """For each event input, the row on which each event became visible, as ``res.events`` gives it for a
+        strategy or a portfolio (design 0023, §4): a signal's backtest returns its outputs alone. Takes the same
+        arguments as ``backtest``; see ``weir.events.visibility`` for the columns."""
+        if not self.event_inputs:
+            return {}
+        return self._event_rows(self._prepare(data, cols))
+
     # --- backtest = prepare + run (design 0017, §5.3): a sweep prepares once and runs many programs --------
     def _prepare(self, data=None, cols=None) -> "Layout":
         """``backtest``'s first step: the data laid out for the engine, for this

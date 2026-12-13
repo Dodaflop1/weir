@@ -2432,7 +2432,7 @@ def bind_reads(rows, sources) -> None:
 
 
 def decl_input_name(decl) -> str:
-    return f"t` (event input `{decl.name}`"
+    return f"t` of event input `{decl.name}"
 
 
 def _event_reads(ir, events, lane_cols, labels) -> list:

@@ -900,14 +900,17 @@ EXPLANATIONS["W0918"] = """Runtime warning: an event table that looks wrong.
 Weir can't know whether a vendor's `known_at` is honest (design 0023, §3.6),
 but it warns about the usual shapes of a wrong one:
 
-- every `known_at` at midnight: usually dates read as 00:00, which makes a
-  report after the close visible all day before it came out. Declare
-  `dates="end", tz="America/New_York"` (a date is then the end of that local
-  day), or build the real times in pandas.
 - `known_at` before `period`: known before the period it describes ended,
   usually a vendor error or swapped columns.
 - events for an instrument with no rows in the panel: they are never visible;
-  check the labels."""
+  check the labels.
+
+A `known_at` whose times (two or more) are all at midnight was a W0918
+warning until LUC-134; it is now refused with a `ValueError`. It usually means
+dates read as 00:00, which makes a report after the close visible all day
+before it came out. Declare `dates="end", tz="America/New_York"` (a date is
+then the end of that local day), build the real times in pandas, or, for data
+really published at midnight, `Events(..., real_midnights=True)`."""
 
 
 EXPLANATIONS["W0920"] = """Compile-time warning: a `weir.ta` definition found wrong.
