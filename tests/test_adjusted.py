@@ -295,7 +295,8 @@ class Compatibility(unittest.TestCase):
                           "explain_W0911"])
         self.assertEqual(sorted(set(before) - set(now)), [])
         changed = [k for k in before if now[k] != before[k]]
-        self.assertEqual(changed, [])
+        # phase 2 (LUC-142) rewords W0501's explanation: adjusted prices save since then
+        self.assertEqual(changed, ["explain_W0501"])
 
     def test_a_program_without_adjusted_has_no_actions_input(self):
         @signal
