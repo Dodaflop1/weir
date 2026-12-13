@@ -224,11 +224,12 @@ def resolve(name: str, decl: Events, inputs: list, loc) -> EventDecl | None:
                f"`tz=` of `{name}`: {check_timezone(decl.tz)}", loc, "tz=",
                ['the end of a day depends on where: e.g. `tz="America/New_York"`'])
             ok = False
-    if not isinstance(decl.real_midnights, bool):
+    real_midnights = bool(decl.real_midnights) if isinstance(decl.real_midnights, np.bool_) else decl.real_midnights
+    if not isinstance(real_midnights, bool):
         _w("W0222", f"`real_midnights=` of `{name}` must be True or False, found {decl.real_midnights!r}", loc,
            "real_midnights=", ["`real_midnights=True` says times all at midnight really were published then"])
         ok = False
-    elif decl.real_midnights and decl.dates is not None:
+    elif real_midnights and decl.dates is not None:
         _w("W0222", f"`{name}` declares both `dates=\"end\"` and `real_midnights=True`", loc, "real_midnights=",
            ["`dates=\"end\"` reads midnights as dates (the end of that day); `real_midnights=True` reads them as "
             "times: choose one"])
@@ -257,7 +258,7 @@ def resolve(name: str, decl: Events, inputs: list, loc) -> EventDecl | None:
     if not ok:
         return None
     return EventDecl(name, tuple(fields), bar, table, decl.calendar, delay, decl.scope, bool(decl.period),
-                     bool(decl.revision), decl.vintage, decl.dates, decl.tz, t_input, loc, decl.real_midnights)
+                     bool(decl.revision), decl.vintage, decl.dates, decl.tz, t_input, loc, real_midnights)
 
 
 def _zero(d) -> bool:
@@ -584,12 +585,53 @@ def _dates_end(values, tz, name) -> np.ndarray:
     return dates_to_us(days, tz, at="end")
 
 
+def _source_zone(col):
+    """The time zone of a Polars or Arrow timestamp column, read before ``frames.time_values`` turns it into naive
+    UTC; None for anything else."""
+    from . import frames
+    # frames' private helpers on purpose: they are internal to the package, and this is the same detection
+    # `frames.time_values` uses, so the zone is read from exactly the columns it converts
+    lib = frames._lib(col) if frames._is_column(col) else None
+    if lib == frames.POLARS:
+        return getattr(col.dtype, "time_zone", None)
+    if lib == frames.ARROW:
+        return getattr(getattr(col, "type", None), "tz", None)
+    return None
+
+
+def _wall_clock_us(raw, us, zone):
+    """Each time's local wall-clock time, as µs, for the midnight check (LUC-134): a pandas tz-aware column in its
+    zone, a Polars or Arrow column in ``zone`` (its own, read from the source), each aware value of an object
+    column in its own zone (zones may differ), and naive times as UTC."""
+    import pandas as pd
+
+    def wall(stamps):
+        return stamps.tz_localize(None).to_numpy().astype("datetime64[us]").astype(np.int64).astype(float)
+    if zone is not None:
+        return wall(pd.DatetimeIndex(pd.to_datetime(np.asarray(us, dtype=np.int64), unit="us", utc=True))
+                    .tz_convert(zone))
+    if _aware(raw):
+        return wall(pd.DatetimeIndex(pd.Series(raw).reset_index(drop=True)))
+    arr = np.asarray(raw)
+    if arr.dtype == object:
+        out = np.empty(len(arr))
+        for i, v in enumerate(arr):
+            ts = pd.Timestamp(v)
+            if ts.tz is not None:
+                ts = ts.tz_localize(None)
+            out[i] = float(ts.as_unit("us").value // 1000)   # `.value` is always nanoseconds
+        return out
+    return np.asarray(us, dtype=np.float64)
+
+
 def _known_at(cols, index, decl, name, log=False):
     """``known_at`` as µs. An event log's (``log``) are times already resolved: ``dates=`` isn't applied again and
     midnights aren't refused."""
     from . import frames
     from .clock import to_us
+    zone = None
     if "known_at" in cols:
+        zone = _source_zone(cols["known_at"])
         raw = frames.time_values(cols["known_at"])
     elif index is not None and getattr(index, "name", None) == "known_at":
         raw = index
@@ -606,13 +648,9 @@ def _known_at(cols, index, decl, name, log=False):
     arr = np.asarray(raw)
     if arr.dtype.kind == "M" or _aware(raw) or arr.dtype == object:
         us = to_us(_index(raw), f"known_at` of `{name}")
-        if len(us) >= 2 and not log:
-            local = us
-            if _aware(raw):
-                import pandas as pd
-                s = pd.Series(raw).reset_index(drop=True)
-                local = s.dt.tz_localize(None).to_numpy().astype("datetime64[us]").astype(np.int64).astype(float)
-            if np.all(np.fmod(local, 86_400_000_000.0) == 0.0) and not decl.real_midnights:
+        if len(us) >= 2 and not log and not decl.real_midnights:
+            local = _wall_clock_us(raw, us, zone)
+            if np.all(np.fmod(local, 86_400_000_000.0) == 0.0):
                 raise ValueError(
                     f"`known_at` of `{name}`: every one of its {len(us)} times is at midnight, which usually means "
                     "dates read as 00:00, and a report published after that day's close would be visible all day "

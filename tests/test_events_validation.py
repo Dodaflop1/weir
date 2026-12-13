@@ -20,6 +20,7 @@ equals, bit for bit, the same strategy charged with the column
 
 import os
 import sys
+import datetime as _dt
 import unittest
 import warnings
 
@@ -259,9 +260,13 @@ class Midnights(unittest.TestCase):
             warnings.simplefilter("always")
             got = self.sig(real_midnights=True).backtest(self.bars, ev=self.ev)
         self.assertEqual([c for c in caught if "W0918" in str(c.message)], [])
-        want = self.sig().backtest(self.bars, ev=self.ev.assign(known_at=self.ev["known_at"] + pd.Timedelta(1, "us")))
+        # the plain rule on the same times 1 µs earlier (no longer all midnights): visible on the same bars
+        want = self.sig().backtest(self.bars, ev=self.ev.assign(known_at=self.ev["known_at"] - pd.Timedelta(1, "us")))
         self.assertEqual(int(got.notna().sum()), 72 - 23)                    # visible on the 23:00 bar of Jan 1
-        self.assertTrue(np.array_equal(got.to_numpy()[:23], want.to_numpy()[:23], equal_nan=True))
+        self.assertEqual(got.iloc[23], 1.0)
+        self.assertEqual(got.iloc[47], 2.0)
+        self.assertTrue(np.array_equal(got.to_numpy(), want.to_numpy(), equal_nan=True))
+        self.sig(real_midnights=np.True_).backtest(self.bars, ev=self.ev)   # a numpy bool is a bool
 
     def test_what_is_not_refused(self):
         s = self.sig()
@@ -272,12 +277,67 @@ class Midnights(unittest.TestCase):
         dates = self.sig(dates="end", tz="UTC")                             # dates declared: read as the day's end
         self.assertEqual(int(dates.backtest(self.bars, ev=self.ev).notna().sum()), 72 - 47)
         live = s.live()                                                     # an event log is never refused
-        live.warmup(self.bars.iloc[:30], ev=self.ev.iloc[:1].assign(known_at=self.ev["known_at"].iloc[:1]))
+        live.warmup(self.bars.iloc[:30], ev=self.ev.iloc[:1])
         live.event("ev", known_at=pd.Timestamp("2024-01-03", tz="UTC"), a=2.0)
         for t in self.bars.index[30:50]:
             live.update(t=t, x=0.0)
         self.assertEqual(len(live.event_log["ev"]), 2)
         s.backtest(live.log, ev=live.event_log["ev"])
+
+    def test_each_time_is_checked_at_its_own_local_midnight(self):
+        """Aware times in any form: the check reads each time's wall clock in its own zone (the source column's
+        zone for Polars and Arrow, each value's for object columns), both ways."""
+        ny = [pd.Timestamp("2024-01-02", tz="America/New_York"), pd.Timestamp("2024-01-03", tz="America/New_York")]
+        tokyo_9am = [pd.Timestamp("2024-01-02", tz="UTC"), pd.Timestamp("2024-01-03", tz="UTC")]   # 09:00 in Tokyo
+        refused = {"pandas NY": pd.DataFrame({"known_at": ny, "a": [1.0, 2.0]}),
+                   "object NY": pd.DataFrame({"known_at": pd.Series(ny, dtype=object), "a": [1.0, 2.0]}),
+                   "list NY": {"known_at": ny, "a": [1.0, 2.0]},
+                   "NY and London": {"known_at": [ny[0], pd.Timestamp("2024-01-03", tz="Europe/London")],
+                                     "a": [1.0, 2.0]}}
+        accepted = {"object 09:00": pd.DataFrame({"known_at": np.array([pd.Timestamp("2024-01-02 09:00"),
+                                                                       pd.Timestamp("2024-01-03 09:00")], dtype=object),
+                                                  "a": [1.0, 2.0]}),
+                    "datetimes 12:00": {"known_at": [_dt.datetime(2024, 1, 2, 12), _dt.datetime(2024, 1, 3, 12)],
+                                        "a": [1.0, 2.0]},
+                    "list 18:00": {"known_at": [pd.Timestamp("2024-01-02 18:00"), pd.Timestamp("2024-01-03 18:00")],
+                                   "a": [1.0, 2.0]},
+                    "aware NY 12:00": {"known_at": [pd.Timestamp("2024-01-02 12:00", tz="America/New_York"),
+                                                    pd.Timestamp("2024-01-03 12:00", tz="America/New_York")],
+                                       "a": [1.0, 2.0]},
+                    "naive midnight and aware NY 09:00": {
+                        "known_at": [pd.Timestamp("2024-01-02"), pd.Timestamp("2024-01-03 09:00", tz="America/New_York")],
+                        "a": [1.0, 2.0]},
+                    "pandas Tokyo": pd.DataFrame({"known_at": pd.DatetimeIndex(tokyo_9am).tz_convert("Asia/Tokyo"),
+                                                  "a": [1.0, 2.0]}),
+                    "object, one not midnight": {"known_at": [ny[0], pd.Timestamp("2024-01-03 08:00",
+                                                                                   tz="Europe/London")],
+                                                 "a": [1.0, 2.0]}}
+        try:
+            import polars as pl
+            import pyarrow as pa
+        except ImportError:
+            pl = pa = None
+        if pl is not None:
+            naive = pl.DataFrame({"known_at": [pd.Timestamp("2024-01-02").to_pydatetime(),
+                                               pd.Timestamp("2024-01-03").to_pydatetime()], "a": [1.0, 2.0]})
+            refused["Polars NY"] = naive.with_columns(pl.col("known_at").dt.replace_time_zone("America/New_York"))
+            utc = naive.with_columns(pl.col("known_at").dt.replace_time_zone("UTC"))
+            refused["Polars UTC"] = utc
+            accepted["Polars Tokyo"] = utc.with_columns(pl.col("known_at").dt.convert_time_zone("Asia/Tokyo"))
+            refused["Arrow NY"] = pa.table({"known_at": pa.array(ny, pa.timestamp("us", "America/New_York")),
+                                            "a": [1.0, 2.0]})
+            accepted["Arrow Tokyo"] = pa.table({"known_at": pa.array(tokyo_9am, pa.timestamp("us", "Asia/Tokyo")),
+                                                "a": [1.0, 2.0]})
+        for label, table in refused.items():
+            with self.subTest(label):
+                with self.assertRaisesRegex(ValueError, "every one of its 2 times is at midnight"):
+                    self.sig().backtest(self.bars, ev=table)
+                self.sig(real_midnights=True).backtest(self.bars, ev=table)
+        for label, table in accepted.items():
+            with self.subTest(label):
+                self.sig().backtest(self.bars, ev=table)
+        if pl is None:
+            self.skipTest("Polars and pyarrow aren't installed: their cases weren't run")
 
     def test_the_declaration_is_checked(self):
         from weir import WeirError
