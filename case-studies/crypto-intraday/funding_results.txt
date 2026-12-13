@@ -1,0 +1,26 @@
+Funding filter on Binance USD-M perpetuals, 2023-01-01 to 2025-12-31 (design 0023, §7.1)
+long from the next open while the last settled rate >= 0.01%; 0.04% per side; funding at the mark
+Sharpe from daily returns (365 a year), with its 95% interval
+
+BTCUSDT: 26,304 hourly bars, 3,288 settlements, 32% stamped after the second
+  join                                                Sharpe (95% CI)    return  in market  entries
+  buy and hold, paying funding                +1.20 (+0.07 to +2.34)     +333%      100%        1
+  Weir: visible from its known_at             +0.08 (-1.06 to +1.21)       -8%       41%      187
+  Weir, at_open: known when the bar opened    +0.05 (-1.09 to +1.18)      -11%       41%      187
+  naive: labelled by the period it covers     +1.15 (+0.02 to +2.28)     +168%       41%      187
+  the funding charged from the event input equals weir.margin.funding_per_bar on every bar: True
+  where settlements became visible (res.events['funding']):
+    known 2023-01-01 00:00:00.000: visible on the 00:00 bar, decided at its end, 01:00, filled at that open; at_open from the 00:00 bar
+    known 2023-01-01 08:00:00.008: visible on the 08:00 bar, decided at its end, 09:00, filled at that open; at_open from the 09:00 bar
+
+ETHUSDT: 26,304 hourly bars, 3,288 settlements, 32% stamped after the second
+  join                                                Sharpe (95% CI)    return  in market  entries
+  buy and hold, paying funding                +0.65 (-0.48 to +1.78)      +87%      100%        1
+  Weir: visible from its known_at             +0.30 (-0.83 to +1.43)      +14%       42%      197
+  Weir, at_open: known when the bar opened    +0.38 (-0.76 to +1.51)      +24%       42%      197
+  naive: labelled by the period it covers     +2.31 (+1.17 to +3.44)    +1352%       42%      197
+  the funding charged from the event input equals weir.margin.funding_per_bar on every bar: True
+  where settlements became visible (res.events['funding']):
+    known 2023-01-01 00:00:00.000: visible on the 00:00 bar, decided at its end, 01:00, filled at that open; at_open from the 00:00 bar
+    known 2023-01-01 08:00:00.008: visible on the 08:00 bar, decided at its end, 09:00, filled at that open; at_open from the 09:00 bar
+
