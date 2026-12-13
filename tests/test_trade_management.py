@@ -814,6 +814,29 @@ class Checks(unittest.TestCase):
             with self.assertRaisesRegex(Exception, "needs IR 22"):
                 engine_rust.RustProgram(s.ir, text.replace("weir-ir 22\n", "weir-ir 21\n"))
 
+    def test_with_event_inputs(self):
+        """An event strategy (design 0023) with trade management saves as IR 22, with its event lines, and runs on
+        both engines alike."""
+        from weir import Events, Time
+
+        def rules(t: Time, open: Price, high: Price, low: Price, close: Price,
+                  ev: Events(v=Ratio, bar="1h")) -> Orders:
+            return Orders(entry=ev.v > 0.0, stop=trail(from_entry(0.01)), breakeven=Breakeven(from_entry(0.005)),
+                          exits_on_fill_bar=True)
+        s = Strategy(rules, "ev22", size=units(1))
+        text = s.saved_ir()
+        self.assertTrue(text.startswith("weir-ir 22\n"), text[:12])
+        self.assertIn("\nevent 0 ev scope instrument", text)
+        n, t0, hour = 60, 1_704_067_200_000_000.0, 3_600_000_000.0
+        t = t0 + hour * np.arange(n)
+        ev = pd.DataFrame({"known_at": t0 + hour * np.arange(0, n, 4) + 7.0,
+                           "v": np.sin(np.arange(0, n, 4, dtype=float) * 0.7)})
+        c = 100.0 + np.cumsum(np.random.default_rng(22).normal(0, 1, n))
+        bars = pd.DataFrame({"t": t, "open": c, "high": c + 1.5, "low": c - 1.5, "close": c + 0.2})
+        res = [quiet(s.backtest, bars, ev=ev, engine=e) for e in ENGINES]
+        self.assertTrue(all(same(r.bars.to_numpy(dtype=float), res[0].bars.to_numpy(dtype=float)) for r in res))
+        self.assertGreater(len(res[0].trades), 0)
+
     def test_only_brokers_with_the_bit_have_its_columns(self):
         _, r = hand([flat(100, 1.0)], stop=from_entry(-0.01), exits_on_fill_bar=True)
         self.assertEqual(list(r.bars.columns[len(engine_py.BROKER_OUTPUTS):][:2]), ["best_price", "stop_floor"])
