@@ -152,8 +152,8 @@ def trail(distance, activate=None) -> Trail:
     Its level is the best price since the fill (the highest for a long, the
     lowest for a short) less ``distance`` (plus, for a short), recomputed at
     each close and never loosened; it acts from the next bar (on the fill
-    bar's path too with ``exits_on_fill_bar=True``, from the fill price less
-    the distance). ``distance`` is a price series or ``from_entry(r)``, a
+    bar's path too with ``exits_on_fill_bar=True``, from the price it filled
+    at on the bar, before costs, less the distance). ``distance`` is a price series or ``from_entry(r)``, a
     fraction ``r`` of the fill price; re-read at each close, or the one read
     with the entry when ``frozen=True``. A distance that is NaN or negative on
     a bar leaves the stop where it is. With ``activate=`` (a price, or
@@ -1685,13 +1685,14 @@ def _raw_price(slot, reason, side, o, c, lv) -> float:
         return c
     if reason in (engine_py.EXIT, engine_py.REVERSE, engine_py.REST):
         return o
-    long = side < 0.0  # an exit sells a long
     level = {engine_py.STOP: stop, engine_py.TARGET: target, engine_py.LIQUIDATION: liq}.get(reason, math.nan)
     if level != level:
         return math.nan
-    against = reason != engine_py.TARGET  # a stop or a liquidation is reached by a move against the position
-    gap = (o <= level if long else o >= level) if against else (o >= level if long else o <= level)
-    return o if gap else level
+    # a stop or a liquidation is reached by a move against the position (an exit sells a long): already passed at
+    # `o` (a gap) it fills there, the broker's own rule (`path_exit` on a path that stays at `o`), else at the level
+    against = reason != engine_py.TARGET
+    hit, _ = engine_py.path_exit(-side, (o,) * 4, 0, o, level if against else math.nan, math.nan if against else level)
+    return o if hit is not None else level
 
 
 def _at_open(slot, reason, raw, o) -> bool:

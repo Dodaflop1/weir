@@ -432,7 +432,7 @@ impl PercentCosts {
 /// (D6), the trail flag (D7: the `stop` arg is then a distance, in the form the
 /// stop mode gives), the activation level's mode, breakeven-moves-the-stop (D8)
 /// and the offset's mode (0: none, the floor is the entry price itself).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Management {
     fill_bar: bool,
     trail: bool,
@@ -535,13 +535,9 @@ pub struct Broker {
     percent: bool,
     fsum: f64,
     off: f64,
-    /// Design 0036, phase 2: trade management, and its block's params.
+    /// Design 0036, phase 2: trade management, and its block's params (all off without it).
     management: bool,
-    fill_bar: bool,
-    trail: bool,
-    act_mode: f64,
-    be_stop: bool,
-    off_mode: f64,
+    mgmt: Management,
     // state
     cash: f64,
     qty: f64,
@@ -639,50 +635,17 @@ pub(crate) fn any_nan(prices: &[f64]) -> bool {
 }
 
 /// TradingView's broker emulator for one bar with an active stop and/or
-/// target. Mirrors `tv_exit_fill` in engine_py.py; returns (price, reason).
+/// target: `path_exit` from the open of `tv_path` (the close is never reached
+/// with a level left to cross, so the open stands in for it). Mirrors
+/// `tv_exit_fill` in engine_py.py; returns (price, reason).
+#[inline]
 fn tv_exit_fill(side: f64, o: f64, h: f64, l: f64, stop: f64, target: f64, ticked: bool) -> Option<(f64, f64)> {
-    let has_s = stop.is_finite();
-    let has_t = target.is_finite();
-    let (hit_s, hit_t);
-    if side > 0.0 {
-        if has_s && o <= stop {
-            return Some((o, STOP));
-        }
-        if has_t && o >= target {
-            return Some((o, TARGET));
-        }
-        hit_s = has_s && l <= stop;
-        hit_t = has_t && h >= target;
-    } else {
-        if has_s && o >= stop {
-            return Some((o, STOP));
-        }
-        if has_t && o <= target {
-            return Some((o, TARGET));
-        }
-        hit_s = has_s && h >= stop;
-        hit_t = has_t && l <= target;
-    }
-    if hit_s && hit_t {
-        let high_first = if ticked {
-            ticks(h) - ticks(o) < ticks(o) - ticks(l)
-        } else {
-            (h - o) < (o - l)
-        };
-        return Some(if (side > 0.0) == high_first { (target, TARGET) } else { (stop, STOP) });
-    }
-    if hit_s {
-        return Some((stop, STOP));
-    }
-    if hit_t {
-        return Some((target, TARGET));
-    }
-    None
+    path_exit(side, &tv_path(o, h, l, o, ticked), 0, o, stop, target)
 }
 
 /// TradingView's intrabar path (design 0036, §3.4): open, the extreme nearer
 /// the open, the other extreme, close, with the high first only when strictly
-/// nearer (`tv_exit_fill`'s tie rule). Mirrors `tv_path` in engine_py.py.
+/// nearer (in ticks on a grid). Mirrors `tv_path` in engine_py.py.
 fn tv_path(o: f64, h: f64, l: f64, c: f64, ticked: bool) -> [f64; 4] {
     let high_first = if ticked { ticks(h) - ticks(o) < ticks(o) - ticks(l) } else { (h - o) < (o - l) };
     if high_first != planted(Bug::NearExtremeWrongWay) { [o, h, l, c] } else { [o, l, h, c] }
@@ -920,11 +883,7 @@ impl Broker {
             fsum,
             off,
             management: management.is_some(),
-            fill_bar,
-            trail: management.map_or(false, |m| m.trail),
-            act_mode: management.map_or(0.0, |m| m.act_mode),
-            be_stop: management.map_or(false, |m| m.be_stop),
-            off_mode: management.map_or(0.0, |m| m.off_mode),
+            mgmt: management.unwrap_or_default(),
             cash: p[4],
             qty: 0.0,
             avg: NAN,
@@ -1061,11 +1020,13 @@ impl Broker {
         self.round_level(self.price(best) - side * dist, stop_up(side), overflow, row)
     }
 
-    /// The stop a position filled at `px` starts with, from the decision's value `v`: a trail's level from `px`
-    /// (none while it waits for its activation level), else the bracket's. Mirrors `Broker._entry_stop`.
-    fn entry_stop(&self, v: f64, side: f64, px: f64, overflow: &mut Overflow, row: usize) -> f64 {
-        if self.trail {
-            if self.act_mode == 0.0 { self.trail_level(px, v, side, px, overflow, row) } else { NAN }
+    /// The stop a position filled at `px` (`raw` before costs) starts with, from the decision's value `v`: a
+    /// trail's level behind `raw`, the fill point where its best price starts (none while it waits for its
+    /// activation level), else the bracket's, priced from `px`. Mirrors `Broker._entry_stop`.
+    #[allow(clippy::too_many_arguments)]
+    fn entry_stop(&self, v: f64, side: f64, px: f64, raw: f64, overflow: &mut Overflow, row: usize) -> f64 {
+        if self.mgmt.trail {
+            if self.mgmt.act_mode == 0.0 { self.trail_level(raw, v, side, px, overflow, row) } else { NAN }
         } else {
             self.level(self.stop_mode, v, side, px, stop_up(side), overflow, row)
         }
@@ -1074,7 +1035,7 @@ impl Broker {
     /// The breakeven floor (D8): the entry price, plus `off` in the trade's favour (a float price, a fraction of
     /// the average, or whole ticks), on the grid the way a stop rounds. Mirrors `Broker._floor_level`.
     fn floor_level(&self, off: f64, side: f64, overflow: &mut Overflow, row: usize) -> f64 {
-        let m = self.off_mode;
+        let m = self.mgmt.off_mode;
         if m == 0.0 {
             self.avg
         } else if m == 3.0 {
@@ -1583,7 +1544,7 @@ impl Broker {
         let px = self.fill_price(raw, side * adverse, overflow, row);
         let valid = self.tick.is_none() || !px.is_nan();
         let stop = if valid && self.size_mode == 3.0 {
-            self.entry_stop(self.pend_stop, side, px, overflow, row)
+            self.entry_stop(self.pend_stop, side, px, raw, overflow, row)
         } else {
             NAN
         };
@@ -1647,15 +1608,15 @@ impl Broker {
                 self.best = NAN;
                 self.floor = NAN;
                 self.trail_d = self.pend_stop;
-                self.trail_on = self.trail && self.act_mode == 0.0;
+                self.trail_on = self.mgmt.trail && self.mgmt.act_mode == 0.0;
             }
-            if self.frozen != 0.0 || self.fill_bar {
+            if self.frozen != 0.0 || self.mgmt.fill_bar {
                 // brackets from_entry are relative to the fill price, impact included (D10); with fill-bar brackets
                 // (design 0036, D6) they act from the fill on at these levels, re-read at the close unless frozen
-                self.stop = if self.trail {
-                    // a trail from the fill (D7): on the fill bar's path only, and only once on
-                    if self.fill_bar && self.trail_on {
-                        self.trail_level(fill, self.pend_stop, side, fill, overflow, row)
+                self.stop = if self.mgmt.trail {
+                    // a trail from the fill point (D7, §3.5): on the fill bar's path only, once on
+                    if self.mgmt.fill_bar && self.trail_on {
+                        self.trail_level(raw, self.pend_stop, side, fill, overflow, row)
                     } else {
                         NAN
                     }
@@ -1923,7 +1884,7 @@ impl Broker {
             self.trail_d = r.f64()?;
             self.floor = r.f64()?;
             // design 0036, phase 2: the trail is on only for a broker with a trail (as Python checks)
-            r.check(self.trail || !self.trail_on, "a trail on a broker without one")?;
+            r.check(self.mgmt.trail || !self.trail_on, "a trail on a broker without one")?;
         }
         Ok(())
     }
@@ -2073,7 +2034,7 @@ impl Broker {
         }
         let level_on = !(planted(Bug::LevelInactiveOnFillBar) && filled_at_open)
             && !planted(Bug::LiquidationOnClose);
-        if let (true, Some(k), true) = (self.fill_bar, seg, self.qty != 0.0) {
+        if let (true, Some(k), true) = (self.mgmt.fill_bar, seg, self.qty != 0.0) {
             // design 0036, D6: the brackets act on the rest of the fill bar's path, from the fill on
             let (k, from) = if planted(Bug::FillBarPathFromOpen) { (0, o) } else { (k, start) };
             u_open = self.fill_bar_exits(&path, k, from, h, l, w_open, w_bar, u_open, overflow, row);
@@ -2137,8 +2098,8 @@ impl Broker {
                 _ => if side > 0.0 { h } else { l },
             };
             self.best = tighter(side, self.best, bar_best); // the more favourable of the two
-            if self.trail && !self.trail_on && !self.exiting {
-                let act = self.level(self.act_mode, act_in, side, self.avg, target_up(side), overflow, row);
+            if self.mgmt.trail && !self.trail_on && !self.exiting {
+                let act = self.level(self.mgmt.act_mode, act_in, side, self.avg, target_up(side), overflow, row);
                 if if side > 0.0 { bar_best > act } else { bar_best < act } {
                     // false for a NaN level
                     self.trail_on = true;
@@ -2153,7 +2114,7 @@ impl Broker {
             let t_on = self.target_mode != 0.0;
             let any_nan = (s_on && stop_in.is_nan()) || (t_on && target_in.is_nan());
             if (s_on || t_on) && !any_nan {
-                let stop = if self.trail {
+                let stop = if self.mgmt.trail {
                     // the ratchet (D7): a trail level that is NaN keeps the stop, and blocks nothing
                     self.trailed(side, stop_in, overflow, row)
                 } else {
@@ -2164,7 +2125,7 @@ impl Broker {
                 } else {
                     self.target
                 };
-                let invalid = (s_on && !self.trail && stop.is_nan()) || (t_on && !self.pinned && target.is_nan());
+                let invalid = (s_on && !self.mgmt.trail && stop.is_nan()) || (t_on && !self.pinned && target.is_nan());
                 if self.tick.is_none() || !invalid {
                     if s_on {
                         self.stop = stop;
@@ -2174,12 +2135,12 @@ impl Broker {
                     }
                 }
             }
-        } else if self.qty != 0.0 && self.trail {
+        } else if self.qty != 0.0 && self.mgmt.trail {
             // a frozen trail: the distance decided with the entry
             let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
             self.stop = self.trailed(side, self.trail_d, overflow, row);
         }
-        if self.be_stop && self.qty != 0.0 && !self.exiting {
+        if self.mgmt.be_stop && self.qty != 0.0 && !self.exiting {
             // design 0036, D8: once a bar trades beyond the trigger in the trade's favour (on the fill bar, the path
             // after the fill), the stop is floored at the entry price plus the offset, for the rest of the trade
             let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
@@ -2196,7 +2157,7 @@ impl Broker {
                 self.stop = tighter(side, self.stop, self.floor);
             }
         }
-        if self.qty != 0.0 && self.be_mode != 0.0 && !self.be_stop && !self.pinned && !self.exiting {
+        if self.qty != 0.0 && self.be_mode != 0.0 && !self.mgmt.be_stop && !self.pinned && !self.exiting {
             let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
             // reached by a fall for a long
             let trigger = self.level(self.be_mode, be_in, side, self.avg, stop_up(side), overflow, row);
@@ -4117,8 +4078,24 @@ mod tests {
             .or_else(|| differs_bits("trail", o[10], 9.5))
     }
 
+    /// A fill-bar trail starts at the fill point, not at the fill price after costs: a buy at the open of 10 with
+    /// 0.05 of slippage and a trail of 0.1 trails at 10.02 - 0.1 from its fill bar's close, as without fill-bar
+    /// brackets.
+    fn trail_from_the_fill_point() -> Option<String> {
+        let mut p = mgparams(1.0, 0.0, 0.0, 0.0, 0.0);
+        p[5] = 0.05;
+        let mut out = [0.0; 2];
+        for (k, fill_bar) in [1.0, 0.0].into_iter().enumerate() {
+            let mut b = mgbroker(p, None, [fill_bar, 1.0, 0.0, 0.0, 0.0], false);
+            mgbar(&mut b, [10.0; 4], 1.0, 0.1, NAN, NAN, NAN, NAN, NAN, NAN);
+            out[k] = mgbar(&mut b, [10.0, 10.02, 9.97, 10.0], 0.0, 0.1, NAN, NAN, NAN, NAN, NAN, NAN)[10];
+        }
+        differs_bits("with fill-bar brackets", out[0], 10.02 - 0.1).or_else(|| differs_bits("without", out[1], 10.02 - 0.1))
+    }
+
     fn management_hand_mismatch() -> Option<String> {
         worked_bars().or_else(passed_at_the_fill)
+            .or_else(trail_from_the_fill_point)
             .or_else(trail_ratchets)
             .or_else(floor_holds)
             .or_else(best_after_the_fill)

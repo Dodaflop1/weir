@@ -258,7 +258,7 @@ def reference(sp, d):
                 stop_ = target = nan
                 if sp["frozen"] or sp["fill_bar"]:  # the levels decided with the entry, priced from the fill
                     if trailing:
-                        stop_ = trail_level(avg, v_stop, side) if sp["fill_bar"] and trail_on else nan
+                        stop_ = trail_level(raw, v_stop, side) if sp["fill_bar"] and trail_on else nan
                     elif sp["stop"] == "fixed":
                         stop_ = _grid(avg * (1.0 + side * v_stop), tick, side < 0)
                     if sp["target"]:
@@ -648,6 +648,23 @@ class Hand(unittest.TestCase):
         self.assertEqual((r.bars["exit_price"].iat[1], r.bars["exit_reason"].iat[1]), (99.0, STOP))
         _, r = hand([flat(100, 1.0, d=1.0), [100, 100.5, 98.5, 99, 0, nan, nan, 1.0]], stop=lambda lvl, d: trail(d))
         self.assertEqual(r.bars["position"].iat[1], 100.0)
+
+    def test_the_trail_is_anchored_at_the_fill_point_not_the_cost(self):
+        """§3.5 / D7: the trail reads the best price, which starts at the fill point on the bar's path, not at the
+        fill price after costs (a price no bar traded). A buy at the open of 10.00 with 0.05 of slippage and a trail
+        of 0.10: from its fill bar's close the stop is 10.02 - 0.10 = 9.92 with fill-bar brackets or without, and a
+        low of 9.93 two bars later doesn't stop it."""
+        rows = [flat(10.0, 1.0, d=0.10), [10.0, 10.02, 9.97, 10.0, 0, nan, nan, 0.10],
+                [10.0, 10.01, 9.96, 9.98, 0, nan, nan, 0.10], [9.98, 10.0, 9.93, 9.95, 0, nan, nan, 0.10]]
+        got = []
+        for fb in (True, False):
+            _, r = hand(rows, stop=lambda lvl, d: trail(d), exits_on_fill_bar=fb, costs=Costs(slippage=0.05))
+            got.append(r.bars)
+        for b in got:
+            self.assertEqual(b["best_price"].iat[1], 10.02)
+            self.assertAlmostEqual(b["stop"].iat[1], 9.92, places=12)
+            self.assertEqual(b["position"].iat[3], 100.0)
+        self.assertTrue(same(got[0]["stop"].to_numpy()[1:], got[1]["stop"].to_numpy()[1:]))
 
     def test_the_trail_waits_for_its_activation_level(self):
         """``trail(1, activate=101)``: no stop until a bar trades beyond 101; then 1 behind the best price."""

@@ -3028,35 +3028,15 @@ def tv_exit_fill(side, o, h, l, stop, target, ticked=False):
     """TradingView's broker emulator for one bar with an active stop and/or
     target: a gap through a level fills at the open; when the bar touches both,
     the path goes to the extreme nearer the open first. Returns (price, reason)
-    or (None, 0.0)."""
-    has_s, has_t = not (_isnan(stop) or math.isinf(stop)), not (_isnan(target) or math.isinf(target))
-    if side > 0:
-        if has_s and o <= stop:
-            return o, STOP
-        if has_t and o >= target:
-            return o, TARGET
-        hit_s, hit_t = has_s and l <= stop, has_t and h >= target
-    else:
-        if has_s and o >= stop:
-            return o, STOP
-        if has_t and o <= target:
-            return o, TARGET
-        hit_s, hit_t = has_s and h >= stop, has_t and l <= target
-    if hit_s and hit_t:
-        high_first = (int(h) - int(o) < int(o) - int(l)) if ticked else (h - o) < (o - l)
-        if side > 0:
-            return (target, TARGET) if high_first else (stop, STOP)
-        return (stop, STOP) if high_first else (target, TARGET)
-    if hit_s:
-        return stop, STOP
-    if hit_t:
-        return target, TARGET
-    return None, 0.0
+    or (None, 0.0). It is ``path_exit`` from the open of ``tv_path``; the close
+    is never reached with a level left to cross (a level past both extremes is
+    past the close too), so the open stands in for it."""
+    return path_exit(side, tv_path(o, h, l, o, ticked), 0, o, stop, target)
 
 
 def tv_path(o, h, l, c, ticked=False) -> tuple:
     """TradingView's intrabar path (design 0036, §3.4): open -> the extreme nearer the open -> the other extreme ->
-    close, with the high first only when it is strictly nearer (``tv_exit_fill``'s tie rule; in ticks on a grid)."""
+    close, with the high first only when it is strictly nearer (in ticks on a grid)."""
     high_first = (int(h) - int(o) < int(o) - int(l)) if ticked else (h - o) < (o - l)
     return (o, h, l, c) if high_first else (o, l, h, c)
 
@@ -3382,11 +3362,12 @@ class Broker:
         dist = d if m == 1.0 else self._price(ref) * d
         return self._round_level(self._price(best) - side * dist, up)
 
-    def _entry_stop(self, v, side, px):
-        """The stop a position filled at ``px`` starts with, from the decision's value ``v``: a trail's level from
-        ``px`` (none while it waits for its activation level), else the bracket's."""
+    def _entry_stop(self, v, side, px, raw):
+        """The stop a position filled at ``px`` (``raw`` before costs) starts with, from the decision's value ``v``:
+        a trail's level behind ``raw``, the fill point on the bar's path where its best price starts (none while it
+        waits for its activation level), else the bracket's, priced from ``px``."""
         if self.trail:
-            return self._trail_level(px, v, side, px) if self.act_mode == 0.0 else NAN
+            return self._trail_level(raw, v, side, px) if self.act_mode == 0.0 else NAN
         return self._level(self.stop_mode, v, side, px, self._stop_up(side))
 
     def _floor_level(self, off, side):
@@ -3711,7 +3692,7 @@ class Broker:
         a = self._adverse(raw)
         px = self._fill_price(raw, side * a)
         valid = not (self.tick and _isnan(px))
-        stop = self._entry_stop(self.pend_stop, side, px) if valid and self.size_mode == 3.0 else NAN
+        stop = self._entry_stop(self.pend_stop, side, px, raw) if valid and self.size_mode == 3.0 else NAN
         q = self._size(side, px, stop) if valid else NAN
         return px, valid, stop, q, a
 
@@ -3746,8 +3727,8 @@ class Broker:
             if self.frozen != 0.0 or self.fill_bar:
                 # brackets from_entry are relative to the fill price, impact included (D10); with fill-bar brackets
                 # (design 0036, D6) they act from the fill on at these levels, re-read at the close unless frozen
-                if self.trail:  # a trail from the fill (D7): on the fill bar's path only, and only once on
-                    self.stop = (self._trail_level(fill, self.pend_stop, side, fill)
+                if self.trail:  # a trail from the fill point (D7, §3.5): on the fill bar's path only, once on
+                    self.stop = (self._trail_level(raw, self.pend_stop, side, fill)
                                  if self.fill_bar and self.trail_on else NAN)
                 else:
                     self.stop = (stop if self.size_mode == 3.0 and fill == px
