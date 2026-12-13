@@ -177,7 +177,7 @@ static void load_errors(void) {
     CHECK(weir_program_load(path_of("no-such-file.weir-ir")) == NULL, "a missing file loaded");
     CHECK(contains(weir_last_error(), "cannot read"), "missing file");
     CHECK(weir_program_load(path_of("v23_future.weir-ir")) == NULL, "IR 23 loaded");
-    CHECK(contains(weir_last_error(), "unsupported IR version 22"), "future version");
+    CHECK(contains(weir_last_error(), "unsupported IR version 23"), "future version");
     CHECK(weir_program_load(path_of("v17_reserved.weir-ir")) == NULL, "IR 17 loaded");
     CHECK(contains(weir_last_error(), "unsupported IR version 17") && contains(weir_last_error(), "reserved"),
           "reserved version");

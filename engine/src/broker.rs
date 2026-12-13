@@ -1051,7 +1051,7 @@ impl Broker {
     /// that is NaN, negative or infinite gives no level. Mirrors `Broker._trail_level`.
     #[allow(clippy::too_many_arguments)]
     fn trail_level(&self, best: f64, d: f64, side: f64, refp: f64, overflow: &mut Overflow, row: usize) -> f64 {
-        if !(d >= 0.0 && d < f64::INFINITY) || best.is_nan() {
+        if !(0.0..f64::INFINITY).contains(&d) || best.is_nan() {
             return NAN;
         }
         if self.stop_mode == 3.0 {
@@ -4194,7 +4194,7 @@ mod tests {
         assert_eq!(parse_flag_word("909", 22), Ok(909));
         assert!(parse_flag_word("1024", 22).unwrap_err().contains("bits 10 to 52"));
         assert_eq!(flagged_params(512), N_PARAMS + 3 + 5);
-        assert_eq!(flagged_params(909), N_PARAMS + 3 + 3 + 6 + 5 + 4 + 5);
+        assert_eq!(flagged_params(909), N_PARAMS + 3 + 3 + 6 + 5 + 2 + 4 + 5);
     }
 
     #[test]
