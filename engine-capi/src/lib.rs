@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use std::ffi::{c_char, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use weir_signals::{PanelStream, Program, SnapshotError, Stream, TickError};
+use weir_signals::{EventRowReason, GlobalEventReason, PanelStream, Program, SnapshotError, Stream, TickError};
 
 /// The last failure on this thread, for `weir_last_error`. A rejected tick is
 /// kept as the `TickError` itself (numbers only), so rejecting a tick doesn't
@@ -66,7 +66,14 @@ pub struct WeirTickError {
     /// 1: input count, 2: output count, 3: column length, 4: a timestamp went
     /// backwards, 5: a timestamp is NaN, 6: a panel's presence mask has the
     /// wrong length, 7: a panel stream call gave fewer lanes than it has, 8:
-    /// a lane's timestamp went backwards, 9: a lane's timestamp is NaN.
+    /// a lane's timestamp went backwards, 9: a lane's timestamp is NaN, 10: a
+    /// timestamp outside a timeframe's calendar, 11: closer than a
+    /// timeframe's bar. Design 0023's event inputs: 12: a full event queue,
+    /// 13: `known_at` went back, 14: the wrong number of event values, 15: an
+    /// invalid `known_at`, 16: no such event input or the wrong lane, 17: a
+    /// revision going down, 18: a row its event input can't join, 19: a
+    /// cross-section a global event input can't step on, 20: a listing, 21:
+    /// the wrong number of event tables (see `weir.h` for each kind's fields).
     pub kind: u32,
     /// The input concerned (kinds 3 to 5, 8 to 11).
     pub input: usize,
@@ -111,6 +118,44 @@ impl WeirTickError {
                 (d.kind, d.input, d.lane, d.row, d.last, d.got) =
                     (11, *input, lane.map_or(-1, |l| l as i64), row(r), *last, *got)
             }
+            TickError::EventQueueFull { input, capacity } => (d.kind, d.input, d.expected) = (12, *input, *capacity),
+            TickError::EventTimeWentBack { input, last, got } => {
+                (d.kind, d.input, d.last, d.got) = (13, *input, *last, *got)
+            }
+            TickError::EventValues { input, expected, got } => {
+                (d.kind, d.input, d.expected, d.got_count) = (14, *input, *expected, *got)
+            }
+            TickError::EventTime { input, row: r, known_at } => {
+                (d.kind, d.input, d.row, d.got) = (15, *input, row(r), *known_at)
+            }
+            TickError::NoEventInput { input, inputs } => (d.kind, d.input, d.expected) = (16, *input, *inputs),
+            TickError::EventLane { input, lane, lanes } => {
+                (d.kind, d.input, d.lane, d.expected) = (16, *input, lane.map_or(-1, |l| l as i64), *lanes)
+            }
+            TickError::EventRevision { input, row: r, last, got, .. } => {
+                (d.kind, d.input, d.row, d.last, d.got) = (17, *input, row(r), *last, *got)
+            }
+            TickError::EventRow { event, input, lane, row: r, last, got, reason } => {
+                let why = match reason {
+                    EventRowReason::TooClose { .. } => 1,
+                    EventRowReason::CalendarRange { .. } => 2,
+                    EventRowReason::OutsideSession => 3,
+                    _ => 4,
+                };
+                (d.kind, d.input, d.lane, d.row, d.last, d.got, d.expected, d.got_count) =
+                    (18, *input, lane.map_or(-1, |l| l as i64), row(r), *last, *got, *event, why)
+            }
+            TickError::GlobalEventRows { event, reason } => {
+                let why = match reason {
+                    GlobalEventReason::EndsDiffer => 1,
+                    GlobalEventReason::StartsDiffer => 2,
+                    _ => 3,
+                };
+                (d.kind, d.expected, d.got_count) = (19, *event, why)
+            }
+            TickError::NoListing { listing, listings } => (d.kind, d.expected, d.got_count) = (20, *listing, *listings),
+            TickError::BadListing { lane, listing } => (d.kind, d.expected, d.lane) = (20, *listing, *lane as i64),
+            TickError::EventTables { expected, got } => (d.kind, d.expected, d.got_count) = (21, *expected, *got),
             _ => d.kind = u32::MAX,
         }
         d
@@ -1185,4 +1230,581 @@ pub unsafe extern "C" fn weir_panel_stream_restore(p: *const Program, bytes: *co
             std::ptr::null_mut()
         }
     }
+}
+
+// ---------------------------------------------------- event inputs (design 0023)
+
+/// One event input of a program (`weir_signals::EventInput`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WeirEventInfo {
+    /// Its fields.
+    pub fields: usize,
+    /// The values `weir_stream_push_event` takes: the fields, then the period and the revision if declared.
+    pub values: usize,
+    /// 1 for one table for every instrument of a panel (`scope="global"`), 0 for one per instrument.
+    pub global: i32,
+    /// 1 if its events carry a period, 0 if not.
+    pub period: i32,
+    /// 1 if they carry a revision, 0 if not.
+    pub revision: i32,
+    /// The rows' length in µs, or NaN for `bar="session"` (rows end at their session's close).
+    pub bar: f64,
+    /// The delay added to every `known_at`, in µs.
+    pub delay: f64,
+    /// The timestamp input whose rows its events join.
+    pub time_input: usize,
+}
+
+/// One event input's table for `weir_batch_events` and `weir_panel_batch_long_events` (`EventColumns`): `len`
+/// events; `fields` points to `n_fields` columns; `period` (when declared), `revision` (null skips the check)
+/// and `lane` (a per-instrument input on a panel only) are null or `len` values.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct WeirEventTable {
+    pub known_at: *const f64,
+    pub len: usize,
+    pub fields: *const *const f64,
+    pub n_fields: usize,
+    pub period: *const f64,
+    pub revision: *const f64,
+    pub lane: *const usize,
+}
+
+/// An event the last update took (`TakenEvent`), in the order applied.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WeirTakenEvent {
+    /// The effective time it was applied at.
+    pub e: f64,
+    /// Its sequence number.
+    pub seq: u64,
+    /// The `known_at` pushed.
+    pub known_at: f64,
+    /// 1 if this row made it late for `at_open` (pushed after the row's open, though known before it).
+    pub late_for_open: i32,
+}
+
+/// The number of event inputs, or 0 for a null handle.
+///
+/// # Safety
+/// `p` must be null or a live program handle from this library.
+#[no_mangle]
+pub unsafe extern "C" fn weir_program_event_inputs(p: *const Program) -> usize {
+    if p.is_null() { 0 } else { unsafe { (*p).event_inputs().len() } }
+}
+
+/// Write event input `k`'s name (NUL-terminated, cut to `len - 1` bytes) to `buf` and return its full length in
+/// bytes, as `weir_program_input_name`; 0 for no such input.
+///
+/// # Safety
+/// `p` null or a live program handle; `buf` null or valid for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn weir_program_event_input_name(p: *const Program, k: usize, buf: *mut c_char, len: usize) -> usize {
+    if p.is_null() {
+        return 0;
+    }
+    match unsafe { (*p).event_inputs().get(k) } {
+        Some(e) => {
+            write_err(buf, len, e.name());
+            e.name().len()
+        }
+        None => 0,
+    }
+}
+
+/// Fill `info` with event input `k`'s declaration. Returns 0, or 1 for a null pointer or no such input.
+///
+/// # Safety
+/// `p` null or a live program handle; `info` null or valid for writing.
+#[no_mangle]
+pub unsafe extern "C" fn weir_program_event_info(p: *const Program, k: usize, info: *mut WeirEventInfo) -> i32 {
+    if p.is_null() || info.is_null() {
+        return null_pointer();
+    }
+    let Some(e) = (unsafe { (*p).event_inputs().get(k) }) else {
+        set_last(Last::Static("no such event input"));
+        return 1;
+    };
+    let i = WeirEventInfo {
+        fields: e.fields().len(),
+        values: e.values(),
+        global: i32::from(e.is_global()),
+        period: i32::from(e.has_period()),
+        revision: i32::from(e.has_revision()),
+        bar: e.bar().unwrap_or(f64::NAN),
+        delay: e.delay(),
+        time_input: e.time_input(),
+    };
+    unsafe { info.write(i) };
+    0
+}
+
+/// The tables as `EventColumns`, or a message. The returned field slices borrow `fields`.
+///
+/// # Safety
+/// `tables` null or valid for `n` reads, each table's pointers null or valid for the sizes it gives.
+unsafe fn event_tables<'a>(tables: *const WeirEventTable, n: usize, fields: &'a mut Vec<Vec<&'a [f64]>>)
+                           -> Result<Vec<weir_signals::EventColumns<'a>>, String> {
+    if tables.is_null() && n > 0 {
+        return Err("null pointer".to_string());
+    }
+    let tables = unsafe { slice(tables, n) };
+    for t in tables {
+        if t.known_at.is_null() && t.len > 0 {
+            return Err("null pointer".to_string());
+        }
+        fields.push(unsafe { columns(t.fields, t.n_fields, t.len) }.ok_or("null column")?);
+    }
+    let opt = |p: *const f64, len: usize| if p.is_null() { None } else { Some(unsafe { slice(p, len) }) };
+    Ok(tables.iter().zip(fields.iter()).map(|(t, f)| weir_signals::EventColumns {
+        known_at: unsafe { slice(t.known_at, t.len) },
+        fields: f,
+        period: opt(t.period, t.len),
+        revision: opt(t.revision, t.len),
+        lane: if t.lane.is_null() { None } else { Some(unsafe { slice(t.lane, t.len) }) },
+    }).collect())
+}
+
+/// `weir_batch_with_overflow` for a program with event inputs: `tables` points to one table per event input, in
+/// order (`Program::backtest_events`). Returns 0, or 1 with a message in `err`, or 2 for a panic.
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
+#[no_mangle]
+pub unsafe extern "C" fn weir_batch_events(
+    p: *const Program,
+    cols: *const *const f64,
+    n_cols: usize,
+    len: usize,
+    tables: *const WeirEventTable,
+    n_tables: usize,
+    out: *mut f64,
+    err: *mut c_char,
+    err_len: usize,
+    overflow: *mut WeirOverflow,
+) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if p.is_null() || (out.is_null() && len > 0) {
+            return Err("null pointer".to_string());
+        }
+        let prog = unsafe { &*p };
+        let inputs = unsafe { columns(cols, n_cols, len) }.ok_or("null column")?;
+        let mut fields = Vec::new();
+        let events = unsafe { event_tables(tables, n_tables, &mut fields) }?;
+        let out = unsafe { slice_mut(out, len * prog.outputs().len()) };
+        prog.backtest_events(&inputs, &events, out).map_err(|e| e.to_string())
+    }));
+    match r {
+        Ok(Ok(report)) => {
+            if !overflow.is_null() {
+                let o = WeirOverflow { count: report.count, first_row: report.first_row.unwrap_or(0) };
+                unsafe { overflow.write(o) };
+            }
+            0
+        }
+        Ok(Err(e)) => {
+            write_err(err, err_len, &e);
+            set_last(Last::Message(e));
+            1
+        }
+        Err(_) => {
+            write_err(err, err_len, "panic during batch run");
+            set_last(Last::Static("panic during batch run"));
+            2
+        }
+    }
+}
+
+/// `weir_panel_batch_long` (or, with `outputs` non-null, `weir_panel_batch_long_outputs`) for a program with
+/// event inputs: `tables` points to one table per event input, in order; a per-instrument input's gives each
+/// event's lane (`Program::backtest_panel_long_events`). Returns 0, or 1 with a message in `err`, or 2 for a panic.
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_batch_long_events(
+    p: *const Program,
+    cols: *const *const f64,
+    n_cols: usize,
+    row: *const usize,
+    lane: *const usize,
+    cells: usize,
+    lanes: usize,
+    rows: usize,
+    tables: *const WeirEventTable,
+    n_tables: usize,
+    outputs: *const usize,
+    n_outputs: usize,
+    out: *mut f64,
+    err: *mut c_char,
+    err_len: usize,
+    overflow: *mut WeirPanelOverflow,
+) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if p.is_null() || ((row.is_null() || lane.is_null()) && cells > 0) {
+            return Err("null pointer".to_string());
+        }
+        let prog = unsafe { &*p };
+        let k = if outputs.is_null() { prog.outputs().len() } else { n_outputs };
+        let n_out = cells.checked_mul(k).ok_or("the output size overflows")?;
+        if out.is_null() && n_out > 0 {
+            return Err("null pointer".to_string());
+        }
+        let inputs = unsafe { columns(cols, n_cols, cells) }.ok_or("null column")?;
+        let mut fields = Vec::new();
+        let events = unsafe { event_tables(tables, n_tables, &mut fields) }?;
+        let (row, lane) = unsafe { (slice(row, cells), slice(lane, cells)) };
+        let out = unsafe { slice_mut(out, n_out) };
+        if outputs.is_null() {
+            prog.backtest_panel_long_events(&inputs, row, lane, lanes, rows, &events, out)
+        } else {
+            let select = unsafe { slice(outputs, n_outputs) };
+            prog.backtest_panel_long_events_outputs(&inputs, row, lane, lanes, rows, &events, select, out)
+        }
+        .map_err(|e| e.to_string())
+    }));
+    match r {
+        Ok(Ok(report)) => {
+            if !overflow.is_null() {
+                let (first_row, first_lane) = report.first.unwrap_or((0, 0));
+                unsafe { overflow.write(WeirPanelOverflow { count: report.count, first_row, first_lane }) };
+            }
+            0
+        }
+        Ok(Err(e)) => {
+            write_err(err, err_len, &e);
+            set_last(Last::Message(e));
+            1
+        }
+        Err(_) => {
+            write_err(err, err_len, "panic during panel batch run");
+            set_last(Last::Static("panic during panel batch run"));
+            2
+        }
+    }
+}
+
+/// Write a push's outcome to `seq` and `late` (each may be null).
+///
+/// # Safety
+/// `seq` and `late` null or valid for writing.
+unsafe fn pushed(p: weir_signals::EventPush, seq: *mut u64, late: *mut i32) {
+    if !seq.is_null() {
+        unsafe { seq.write(p.seq) };
+    }
+    if !late.is_null() {
+        unsafe { late.write(i32::from(p.late)) };
+    }
+}
+
+/// Push an event of event input `input` (`Stream::push_event_at`): `values` holds its fields, then its period
+/// and revision if declared (`WeirEventInfo.values` of them); `clock` is the live clock when it arrived (µs; NaN
+/// for none). Writes its sequence number to `seq` and 1 to `late` if it is late (each may be null). Returns 0, 1
+/// if rejected (nothing changed; see `weir_stream_last_error`), or 2 for a panic.
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
+#[no_mangle]
+pub unsafe extern "C" fn weir_stream_push_event(s: *mut CStream, input: usize, known_at: f64, values: *const f64,
+                                                n: usize, clock: f64, seq: *mut u64, late: *mut i32) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() || (values.is_null() && n > 0) {
+            return null_pointer();
+        }
+        let cs = unsafe { &mut *s };
+        let r = cs.stream.push_event_at(input, known_at, unsafe { slice(values, n) }, clock)
+            .map(|p| unsafe { pushed(p, seq, late) });
+        status(cs, r)
+    }));
+    r.unwrap_or_else(|_| panicked())
+}
+
+/// The push Weir's Python package makes (`Stream::push_event_raw`): `values` holds every value an event keeps
+/// (its fields, period, revision, the time the vendor gave and the clock, NaN where there is none);
+/// `check_revisions` 0 skips the revision check.
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
+#[no_mangle]
+pub unsafe extern "C" fn weir_stream_push_event_raw(s: *mut CStream, input: usize, known_at: f64, values: *const f64,
+                                                    n: usize, check_revisions: i32, seq: *mut u64,
+                                                    late: *mut i32) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() || (values.is_null() && n > 0) {
+            return null_pointer();
+        }
+        let cs = unsafe { &mut *s };
+        let r = cs.stream.push_event_raw(input, known_at, unsafe { slice(values, n) }, check_revisions != 0)
+            .map(|p| unsafe { pushed(p, seq, late) });
+        status(cs, r)
+    }));
+    r.unwrap_or_else(|_| panicked())
+}
+
+/// Room for `n` queued events of input `input` (`Stream::reserve_events`; 64 until then). Returns 0, or 1 for a
+/// null handle or no such input. Allocates.
+///
+/// # Safety
+/// `s` must be null or a live stream handle from this library.
+#[no_mangle]
+pub unsafe extern "C" fn weir_stream_reserve_events(s: *mut CStream, input: usize, n: usize) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() {
+            return null_pointer();
+        }
+        let cs = unsafe { &mut *s };
+        let r = cs.stream.reserve_events(input, n);
+        status(cs, r)
+    }));
+    r.unwrap_or_else(|_| panicked())
+}
+
+/// Copy taken events into `evs` (up to `cap` of them) and their values (`width` each: the fields, period,
+/// revision, the time the vendor gave and the clock) into `values` (up to `values_cap`); return how many there are.
+///
+/// # Safety
+/// `evs` null or valid for `cap` writes; `values` null or valid for `values_cap` writes.
+unsafe fn copy_taken<'a>(taken: impl Iterator<Item = weir_signals::TakenEvent<'a>>, evs: *mut WeirTakenEvent,
+                         cap: usize, values: *mut f64, values_cap: usize) -> usize {
+    let mut n = 0;
+    let mut at = 0;
+    for t in taken {
+        if n < cap && !evs.is_null() {
+            let ev = WeirTakenEvent { e: t.e, seq: t.seq, known_at: t.known_at, late_for_open: i32::from(t.late_for_open) };
+            unsafe { evs.add(n).write(ev) };
+        }
+        if !values.is_null() {
+            for &v in t.values {
+                if at < values_cap {
+                    unsafe { values.add(at).write(v) };
+                }
+                at += 1;
+            }
+        }
+        n += 1;
+    }
+    n
+}
+
+/// The events of input `input` the last update took, in the order applied (`Stream::taken_events`): copies up to
+/// `cap` of them into `evs` and their values into `values` (`fields + 4` each, up to `values_cap`), and returns
+/// how many there are. Call with `cap` 0 to count. 0 for a null handle or no such input.
+///
+/// # Safety
+/// `s` null or a live stream handle; `evs` null or valid for `cap` writes; `values` null or valid for `values_cap`.
+#[no_mangle]
+pub unsafe extern "C" fn weir_stream_events_taken(s: *const CStream, input: usize, evs: *mut WeirTakenEvent, cap: usize,
+                                                  values: *mut f64, values_cap: usize) -> usize {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() {
+            return 0;
+        }
+        unsafe { copy_taken((*s).stream.taken_events(input), evs, cap, values, values_cap) }
+    }));
+    r.unwrap_or(0)
+}
+
+/// The latest row end of the last update (`Stream::event_end`), or NaN.
+///
+/// # Safety
+/// `s` must be null or a live stream handle from this library.
+#[no_mangle]
+pub unsafe extern "C" fn weir_stream_event_end(s: *const CStream) -> f64 {
+    if s.is_null() { f64::NAN } else { unsafe { (*s).stream.event_end() } }
+}
+
+/// `lane` as an option: -1 (any negative) for none.
+fn lane_of(lane: i64) -> Option<usize> {
+    usize::try_from(lane).ok()
+}
+
+/// Record the outcome of a panel stream call, as `status`.
+fn panel_status(cs: &mut CPanelStream, r: Result<(), TickError>) -> i32 {
+    match r {
+        Ok(()) => {
+            cs.error = None;
+            0
+        }
+        Err(e) => {
+            set_last(Last::Tick(e.clone()));
+            cs.error = Some(e);
+            1
+        }
+    }
+}
+
+/// `weir_stream_push_event` on a panel (`PanelStream::push_event_at`): `lane` is the lane of a per-instrument
+/// input, -1 for a global one.
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_stream_push_event(s: *mut CPanelStream, input: usize, lane: i64, known_at: f64,
+                                                      values: *const f64, n: usize, clock: f64, seq: *mut u64,
+                                                      late: *mut i32) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() || (values.is_null() && n > 0) {
+            return null_pointer();
+        }
+        let cs = unsafe { &mut *s };
+        let r = cs.stream.push_event_at(input, lane_of(lane), known_at, unsafe { slice(values, n) }, clock)
+            .map(|p| unsafe { pushed(p, seq, late) });
+        panel_status(cs, r)
+    }));
+    r.unwrap_or_else(|_| panicked())
+}
+
+/// `weir_stream_push_event_raw` on a panel (`PanelStream::push_event_raw`).
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_stream_push_event_raw(s: *mut CPanelStream, input: usize, lane: i64, known_at: f64,
+                                                          values: *const f64, n: usize, check_revisions: i32,
+                                                          seq: *mut u64, late: *mut i32) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() || (values.is_null() && n > 0) {
+            return null_pointer();
+        }
+        let cs = unsafe { &mut *s };
+        let r = cs.stream.push_event_raw(input, lane_of(lane), known_at, unsafe { slice(values, n) }, check_revisions != 0)
+            .map(|p| unsafe { pushed(p, seq, late) });
+        panel_status(cs, r)
+    }));
+    r.unwrap_or_else(|_| panicked())
+}
+
+/// Push an event of a per-instrument input for an instrument with no lane yet: listing `listing`
+/// (`PanelStream::push_listing`; `listing` equal to `weir_panel_stream_listings` starts a new one). With `raw`
+/// nonzero, `values` holds every value an event keeps, as `weir_panel_stream_push_event_raw`, and
+/// `check_revisions` applies; otherwise the declared values, as `weir_panel_stream_push_event`.
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_stream_push_listing(s: *mut CPanelStream, listing: usize, input: usize,
+                                                        known_at: f64, values: *const f64, n: usize, raw: i32,
+                                                        check_revisions: i32, seq: *mut u64, late: *mut i32) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() || (values.is_null() && n > 0) {
+            return null_pointer();
+        }
+        let cs = unsafe { &mut *s };
+        let values = unsafe { slice(values, n) };
+        let r = if raw != 0 {
+            cs.stream.push_listing_raw(listing, input, known_at, values, check_revisions != 0)
+        } else {
+            cs.stream.push_listing(listing, input, known_at, values)
+        };
+        let r = r.map(|p| unsafe { pushed(p, seq, late) });
+        panel_status(cs, r)
+    }));
+    r.unwrap_or_else(|_| panicked())
+}
+
+/// Forget listing `listing`'s events (`PanelStream::drop_listing`). Returns 0, or 1 if there is no such listing.
+///
+/// # Safety
+/// `s` must be null or a live panel stream handle from this library.
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_stream_drop_listing(s: *mut CPanelStream, listing: usize) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() {
+            return null_pointer();
+        }
+        let cs = unsafe { &mut *s };
+        let r = cs.stream.drop_listing(listing);
+        panel_status(cs, r)
+    }));
+    r.unwrap_or_else(|_| panicked())
+}
+
+/// How many listings hold events, or 0 for a null handle.
+///
+/// # Safety
+/// `s` must be null or a live panel stream handle from this library.
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_stream_listings(s: *const CPanelStream) -> usize {
+    if s.is_null() { 0 } else { unsafe { (*s).stream.listings() } }
+}
+
+/// `weir_stream_update_panel` whose new lanes take listings (`PanelStream::update_listings`): new lane
+/// `listing_lanes[i]` takes listing `listing_ids[i]`, for `n_listings` pairs.
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_stream_update_listings(
+    s: *mut CPanelStream,
+    values: *const f64,
+    n_values: usize,
+    presence: *const u8,
+    lanes: usize,
+    listing_lanes: *const usize,
+    listing_ids: *const usize,
+    n_listings: usize,
+    out: *mut f64,
+    n_out: usize,
+) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() || (values.is_null() && n_values > 0) || (presence.is_null() && lanes > 0)
+            || (out.is_null() && n_out > 0) || ((listing_lanes.is_null() || listing_ids.is_null()) && n_listings > 0) {
+            return null_pointer();
+        }
+        let cs = unsafe { &mut *s };
+        cs.mask.clear();
+        cs.mask.extend(unsafe { slice(presence, lanes) }.iter().map(|&b| b != 0));
+        let pairs: Vec<(usize, usize)> = unsafe { slice(listing_lanes, n_listings) }.iter().copied()
+            .zip(unsafe { slice(listing_ids, n_listings) }.iter().copied()).collect();
+        let r = cs.stream.update_listings(unsafe { slice(values, n_values) }, &cs.mask, &pairs,
+                                          unsafe { slice_mut(out, n_out) });
+        panel_status(cs, r)
+    }));
+    r.unwrap_or_else(|_| panicked())
+}
+
+/// Room for `n` queued events of input `input` in every lane, listing and global source, and those added later
+/// (`PanelStream::reserve_events`). Returns 0, or 1 for a null handle or no such input. Allocates.
+///
+/// # Safety
+/// `s` must be null or a live panel stream handle from this library.
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_stream_reserve_events(s: *mut CPanelStream, input: usize, n: usize) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() {
+            return null_pointer();
+        }
+        let cs = unsafe { &mut *s };
+        let r = cs.stream.reserve_events(input, n);
+        panel_status(cs, r)
+    }));
+    r.unwrap_or_else(|_| panicked())
+}
+
+/// `weir_stream_events_taken` on a panel (`PanelStream::taken_events`): lane `lane`'s events of a per-instrument
+/// input, or a global input's (`lane` -1).
+///
+/// # Safety
+/// `s` null or a live panel stream handle; `evs` null or valid for `cap` writes; `values` null or valid for `values_cap`.
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_stream_events_taken(s: *const CPanelStream, input: usize, lane: i64,
+                                                        evs: *mut WeirTakenEvent, cap: usize, values: *mut f64,
+                                                        values_cap: usize) -> usize {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() {
+            return 0;
+        }
+        unsafe { copy_taken((*s).stream.taken_events(input, lane_of(lane)), evs, cap, values, values_cap) }
+    }));
+    r.unwrap_or(0)
+}
+
+/// The latest row end among the lanes of the last cross-section (`PanelStream::event_end`), or NaN.
+///
+/// # Safety
+/// `s` must be null or a live panel stream handle from this library.
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_stream_event_end(s: *const CPanelStream) -> f64 {
+    if s.is_null() { f64::NAN } else { unsafe { (*s).stream.event_end() } }
 }
