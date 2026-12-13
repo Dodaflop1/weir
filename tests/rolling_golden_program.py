@@ -152,7 +152,7 @@ def write(golden_dir):  # pragma: no cover - run once, by hand
         f.write("# Expected output of v14_rolling.weir-ir, written once by Weir's Python reference engine "
                 "(the Rust engine agreed).\n" + HEADER +
                 "# One row per tick: each input's f64 bits, `->`, each output's f64 bits (16 hex digits). "
-                "Any NaN matches any NaN.\n")
+                "Outputs match bit for bit, NaNs included.\n")
         for i in range(ROWS):
             f.write(" ".join(_hex(c[i]) for c in cols) + " -> " + " ".join(_hex(v) for v in out[:, i]) + "\n")
     pcols, presence = panel()
@@ -163,8 +163,8 @@ def write(golden_dir):  # pragma: no cover - run once, by hand
                 "engine (the Rust engine agreed).\n# Three instruments, each present on its own rows, the third "
                 "listing late.\n" + HEADER +
                 "# `lanes N rows T`, then one line per present cell, by row then lane:\n"
-                "# `row lane: each input's f64 bits -> each output's f64 bits` (16 hex digits). Any NaN matches "
-                "any NaN.\n")
+                "# `row lane: each input's f64 bits -> each output's f64 bits` (16 hex digits). Outputs match bit for bit, "
+                "NaNs included.\n")
         f.write(f"lanes {LANES} rows {PANEL_ROWS}\n")
         for r in range(PANEL_ROWS):
             for lane in range(LANES):

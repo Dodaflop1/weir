@@ -19,6 +19,8 @@ from weir import (Bool, Costs, Orders, Price, Ratio, Time, WeirError, contracts,
                   limit, notional, percent_of_equity, risk, rolling_max, rolling_min, session_close, strategy, units,
                   weekday, where)
 import weir  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_guarantees import same  # noqa: E402
 from weir.orders import Strategy  # noqa: E402
 
 ENGINES = ["python", "rust"] if weir.engine() == "rust" else ["python"]
@@ -45,11 +47,6 @@ def assert_plain_stats(test, stats):
         else:
             test.assertIs(type(value), float, key)
     test.assertNotIn("np.", repr(stats))
-
-
-def same(a, b) -> bool:
-    a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
-    return a.shape == b.shape and bool(np.all((np.isnan(a) & np.isnan(b)) | (a.view(np.int64) == b.view(np.int64))))
 
 
 def ohlc(T=20_000, seed=0, nan_rate=0.0, tick=None):

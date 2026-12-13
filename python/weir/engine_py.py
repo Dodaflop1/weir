@@ -29,8 +29,9 @@ from .ticks import MAX_TICKS, level_to_ticks, price_to_ticks, ticks_to_price, wa
 NAN = float("nan")
 
 # The one NaN every output is written as (LUC-137): the positive quiet NaN,
-# ``kernels::OUTPUT_NAN`` in the Rust engine. Spelled by its bits, as
-# ``float("nan")``'s are the platform's.
+# ``kernels::OUTPUT_NAN`` in the Rust engine. ``float("nan")`` and ``np.nan``
+# have these bits on every platform Weir supports (CPython 3.11+ takes C99's
+# ``NAN``); spelling it by its bits keeps the definition from depending on it.
 OUTPUT_NAN = struct.unpack("<d", struct.pack("<Q", 0x7FF8000000000000))[0]
 
 
@@ -6202,7 +6203,7 @@ class PyPanelStream:
         if self.events is not None:
             self._done(present)
         self.ticks += 1  # live, the overflow row stays 0, as in Rust's row schedule
-        out = np.full((N, len(self.ir.outputs)), OUTPUT_NAN)
+        out = np.full((N, len(self.ir.outputs)), NAN)
         for j in present:
             out[j] = [lanes[j].vals[o] for o in self.ir.outputs]
         return _outputs(out)

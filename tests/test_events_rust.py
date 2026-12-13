@@ -5,7 +5,7 @@
 `test_events_live.py` (whose backtests and live runs now go through Rust, and
 whose planted bugs stay in the Python reference engine):
 
-- Rust == Python, bit for bit (any NaN matching any NaN), on
+- Rust == Python, bit for bit, NaNs included, on
   `test_events.random_program`'s random programs and random event tables, on
   one instrument and on panels with per-instrument and global inputs;
 - live on both engines alike: the same outputs, the same event logs and the
@@ -51,7 +51,8 @@ from weir import events as wev  # noqa: E402
 from weir.events import Events  # noqa: E402
 from weir.snapshot import fingerprint  # noqa: E402
 
-from test_events import H, T0, panel_program, random_case, random_events, random_panel, same  # noqa: E402
+from test_guarantees import same  # noqa: E402
+from test_events import H, T0, panel_program, random_case, random_events, random_panel  # noqa: E402
 
 RUST = weir.engine() == "rust"
 N = int(os.environ.get("WEIR_EVENTS_N", "150"))
@@ -523,6 +524,7 @@ class Compatibility(unittest.TestCase):
             self.assertTrue(np.array_equal(a.view(np.int64), b.view(np.int64)), name)
             nan = a[np.isnan(a)]
             self.assertTrue(np.all(nan.view(np.uint64) == 0x7FF8000000000000), name)
+
 
 if __name__ == "__main__":
     unittest.main()

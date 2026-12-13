@@ -28,12 +28,9 @@ Linux output holds a negative NaN (``events_5``, ``events_19``, ``events_30``,
 ``events_59``, ``events_panel_5``) and five ``snapshot_python`` digests; the
 814 other programs' entries are the same bits.
 
-LUC-137 recorded it again on ``6f0dc81`` this way once (this file copied there, with ``timeframes_compat.py``, whose ``_sha`` ``events_compat`` uses),
-when every output NaN became the positive quiet NaN: ``_sha`` now writes every
-NaN that way before hashing, a no-op on this version, so the same code still
-runs on both. Against the first recording exactly one entry changed, ``compat_signal_signal1``'s
-``out_python`` and ``out_rust``: its output is ``-x`` of a NaN, which both
-engines gave as the negative NaN; every other entry is the same bits.
+LUC-137 recorded it again on ``6f0dc81`` with ``timeframes_compat._sha`` writing every NaN as the positive
+quiet NaN, as outputs now are (CHANGELOG, "Every NaN a signal outputs is the same NaN"): only
+``compat_signal_signal1``'s two output digests changed, its output being ``-x`` of a NaN.
 
 The cases:
 

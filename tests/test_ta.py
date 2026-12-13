@@ -35,6 +35,7 @@ import ta_fixture  # noqa: E402
 import ta_golden_programs as goldens  # noqa: E402
 import ta_pine_reference as pine  # noqa: E402
 import weir  # noqa: E402
+from test_guarantees import same  # noqa: E402
 from weir import Bool, Price, Ratio, Time, WeirError, WeirWarning, signal, ta, timeframe  # noqa: E402
 
 try:
@@ -62,13 +63,6 @@ def close_enough(got, ref, rtol=RTOL, atol=0.0):
         inf_same = both & np.isinf(ref) & (got == ref)
     bad = (nan_got != nan_ref) | (both & ~inf_same & (diff > np.maximum(rtol * np.abs(ref), atol)))
     return np.flatnonzero(bad)
-
-
-def same_bits(a, b) -> bool:
-    a, b = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
-    if a.shape != b.shape:
-        return False
-    return bool(np.all((np.isnan(a) & np.isnan(b)) | (a.view(np.int64) == b.view(np.int64))))
 
 
 def random_series(seed, T=300):
@@ -395,7 +389,7 @@ class Guarantees(unittest.TestCase):
             py, rs = ta_columns.weir_columns(d, "python"), ta_columns.weir_columns(d, "rust")
             for name in ta_columns.NAMES:
                 with self.subTest(series=label, column=name):
-                    self.assertTrue(same_bits(py[name], rs[name]))
+                    self.assertTrue(same(py[name], rs[name]))
 
     def test_backtest_equals_live(self):
         sig = ta_columns.ALL or ta_columns._build()
@@ -410,8 +404,8 @@ class Guarantees(unittest.TestCase):
                 warm = sig.live(engine=engine).warmup(**{n: d[n] for n, _ in sig.inputs}).to_numpy().T
                 with self.subTest(series=label, engine=engine):
                     self.assertEqual(len(names), hist.shape[0])
-                    self.assertTrue(same_bits(hist, ticks))
-                    self.assertTrue(same_bits(hist, warm))
+                    self.assertTrue(same(hist, ticks))
+                    self.assertTrue(same(hist, warm))
 
     def test_no_lookahead(self):
         """Future noise: replacing every bar after k changes no output up to k (prefix equality)."""
@@ -425,7 +419,7 @@ class Guarantees(unittest.TestCase):
                     before = sig.backtest(**d, engine=engine).to_numpy()
                     after = sig.backtest(**noisy, engine=engine).to_numpy()
                     with self.subTest(seed=seed, k=k, engine=engine):
-                        self.assertTrue(same_bits(before[:k + 1], after[:k + 1]))
+                        self.assertTrue(same(before[:k + 1], after[:k + 1]))
 
     def test_library_adds_no_ops(self):
         """D13: an indicator expands into ordinary nodes. It saves as IR 7, or IR 14 when it uses an
@@ -517,7 +511,7 @@ class Api(unittest.TestCase):
                                                                                                     14).adx,
                     "stoch": ta.stoch(close, high, low, 14), "pnr": ta.percentile_nearest_rank(close, 10, 19)}
         args = {k: d[k] for k in ("high", "low", "close")}
-        self.assertTrue(same_bits(named.backtest(**args).to_numpy(), positional.backtest(**args).to_numpy()))
+        self.assertTrue(same(named.backtest(**args).to_numpy(), positional.backtest(**args).to_numpy()))
 
     def test_tr_defaults_to_pines_bare_ta_tr(self):
         d = random_series(5)
@@ -526,7 +520,7 @@ class Api(unittest.TestCase):
         def s(high: Price, low: Price, close: Price):
             return {"bare": ta.tr(high, low, close), "false": ta.tr(high, low, close, False)}
         out = s.backtest(**{k: d[k] for k in ("high", "low", "close")})
-        self.assertTrue(same_bits(out["bare"], out["false"]))
+        self.assertTrue(same(out["bare"], out["false"]))
         self.assertTrue(np.isnan(out["bare"].iloc[0]))
 
     def test_bool_input_is_w0302(self):
@@ -564,7 +558,7 @@ class Api(unittest.TestCase):
         self.assertTrue(all(m.startswith("W0920") and 'convention="tradingview-2"' in m for m in msgs))
         self.assertTrue(all(w.filename == __file__ for w in caught if issubclass(w.category, WeirWarning)))
         c = random_series(1)["close"]
-        self.assertTrue(same_bits(before.backtest(close=c), after.backtest(close=c)))
+        self.assertTrue(same(before.backtest(close=c), after.backtest(close=c)))
         self.assertIn("W0920", weir.explain_error("W0920"))
 
     def test_nothing_is_superseded_yet(self):
@@ -581,7 +575,7 @@ class Api(unittest.TestCase):
             k, d = ta.stoch_kd(close, high, low)
             return {"upper": upper, "same": bands.upper, "hist": hist, "adx": adx, "d": d}
         r = s.backtest(**{k: v for k, v in random_series(2).items() if k in ("high", "low", "close")})
-        self.assertTrue(same_bits(r["upper"], r["same"]))
+        self.assertTrue(same(r["upper"], r["same"]))
         self.assertEqual(s.output_type["upper"], Price)
         self.assertEqual(s.output_type["adx"], Ratio)
 

@@ -14,12 +14,9 @@ LUC-72 (generated once, and once more by LUC-137, below):
     git checkout 237db86   # main before LUC-72
     python scripts/build_engine.py && python tests/timeframes_compat.py > tests/fixtures/timeframes_compat.json
 
-LUC-137 recorded it again on ``237db86`` this way once (this file copied there),
-when every output NaN became the positive quiet NaN: ``_sha`` now writes every
-NaN that way before hashing, a no-op on this version, so the same code still
-runs on both. Against the first recording exactly one entry changed, ``signal1``'s
-``out_python`` and ``out_rust``: its output is ``-x`` of a NaN, which both
-engines gave as the negative NaN; every other entry is the same bits.
+LUC-137 recorded it again on ``237db86`` with ``timeframes_compat._sha`` writing every NaN as the positive
+quiet NaN, as outputs now are (CHANGELOG, "Every NaN a signal outputs is the same NaN"): only
+``signal1``'s two output digests changed, its output being ``-x`` of a NaN.
 
 It covers the random signals of ``test_guarantees`` (plain, with time windows
 on a timestamp input, ticked) and every strategy of ``two_exits_compat``.
@@ -49,8 +46,8 @@ N_SIGNALS = 120
 
 def _sha(x) -> str:
     """A text's digest, or an array's with every NaN made the positive quiet NaN first, as ``operators_compat``'s
-    (LUC-137): which NaN an operation returns is the platform's and the compiler's, and Weir's outputs now write
-    every NaN as that one, so on this version the step changes nothing."""
+    (LUC-137): which NaN an operation returns is the platform's and the compiler's. Outputs now write every NaN as
+    that one, so the step changes nothing here; on the commits the fixtures were recorded on, it does (``signal1``)."""
     if isinstance(x, str):
         return hashlib.sha256(x.encode()).hexdigest()
     a = np.asarray(x, dtype=np.float64)

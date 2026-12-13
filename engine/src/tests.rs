@@ -460,7 +460,7 @@ fn every_output_nan_is_one_nan_in_both_schedules() {
     p.stream().warmup_into(&[&a, &b], &mut fed).unwrap();
     assert_eq!(bits(&out), bits(&fed));
     for (i, &x) in out.iter().enumerate() {
-        assert!(!x.is_nan() || x.to_bits() == 0x7ff8_0000_0000_0000, "output {i}: {:#x}", x.to_bits());
+        assert!(!x.is_nan() || x.to_bits() == crate::OUTPUT_NAN, "output {i}: {:#x}", x.to_bits());
     }
     assert!(out.iter().filter(|x| x.is_nan()).count() > t, "most outputs should be NaN");
     assert!(out.iter().any(|x| !x.is_nan()), "some outputs should be numbers");

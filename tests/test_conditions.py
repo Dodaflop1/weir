@@ -11,17 +11,13 @@ import pandas as pd
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 
 import weir  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_guarantees import same  # noqa: E402
 from weir import Bool, Price, Ratio, WeirError, bars_since, lag, rolling_count, rolling_mean  # noqa: E402
 from weir.compiler import Signal  # noqa: E402
 
 ENGINES = ["python", "rust"] if weir.engine() == "rust" else ["python"]
 NAN = np.nan
-
-
-def same(a, b) -> bool:
-    """Bit for bit, NaNs included: every output NaN is the same NaN (LUC-137)."""
-    a, b = np.ascontiguousarray(a, dtype=np.float64), np.ascontiguousarray(b, dtype=np.float64)
-    return a.shape == b.shape and bool(np.all(a.view(np.int64) == b.view(np.int64)))
 
 
 # --- pandas references ----------------------------------------------------------

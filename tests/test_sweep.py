@@ -34,7 +34,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 import sweep_factories as F  # noqa: E402
 import weir  # noqa: E402
-from test_orders import same  # noqa: E402
+from test_guarantees import same  # noqa: E402
 from weir import WeirWarning  # noqa: E402
 from weir.research import integers, random_settings, uniform  # noqa: E402
 

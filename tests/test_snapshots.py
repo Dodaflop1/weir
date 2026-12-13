@@ -8,11 +8,11 @@ both engines, in the snapshot format of the Rust engine (``docs/rust.md``).
   feature, reversing strategies with two exit slots (design 0016), panel
   signals and panel strategies with listings and delistings, reversing ones
   included)
-  at random split points, both engines' snapshots are byte-identical, and
+  at random split points, both engines' snapshots are byte-same, and
   each engine restores the other's and continues as its own uninterrupted run.
 - **Split point**, on both engines: run all n ticks, or run k, save, restore
   and run the rest: outputs (and a strategy's trades) and the final snapshot
-  are bit-identical. Portfolios (design 0015) are checked on the panel row
+  are bit-same. Portfolios (design 0015) are checked on the panel row
   schedule and on one instrument here; live portfolios (0015's phase 4, with
   their intents) in ``tests/test_portfolio_live.py``.
 - **Across processes:** a Python snapshot restored by ``weir-run --restore``
@@ -51,7 +51,7 @@ from weir.diagnostics import WeirWarning  # noqa: E402
 from weir.orders import Strategy, trades_from_bars  # noqa: E402
 
 from test_guarantees import (N_PROGRAMS, TRANSCENDENTAL, mat, random_data, random_signal,  # noqa: E402
-                             random_tick_data, random_ticked_signal)
+                             random_tick_data, random_ticked_signal, same)
 from test_live_panel import first_universe, panel_rows, signal_cases, strategy_cases, vectors  # noqa: E402
 from test_orders import ohlc, random_strategy  # noqa: E402
 from test_portfolio import random_panel, random_portfolio, run_captured  # noqa: E402
@@ -69,12 +69,6 @@ def quiet(fn, *args, **kwargs):
         warnings.simplefilter("ignore", WeirWarning)
         warnings.filterwarnings("ignore", category=RuntimeWarning)
         return fn(*args, **kwargs)
-
-
-def identical(a, b) -> bool:
-    """Bit for bit, NaN payloads included (one engine, one state: nothing may differ)."""
-    a, b = np.ascontiguousarray(a, dtype=np.float64), np.ascontiguousarray(b, dtype=np.float64)
-    return a.shape == b.shape and bool(np.all(a.view(np.int64) == b.view(np.int64)))
 
 
 def transcendental(sig) -> bool:
@@ -134,7 +128,7 @@ def split_mismatch(sig, data, k, engine, cont) -> str | None:
     if c.state_bytes() != saved:
         return "the restored stream's snapshot differs from the one it came from"
     out_c = run_ticks(sig, c, data, k, T)
-    if not identical(out_a[:, k:], out_c):
+    if not same(out_a[:, k:], out_c):
         return f"outputs after the split differ (k={k})"
     if isinstance(sig, Strategy):
         names = list(sig.output_names)
@@ -223,7 +217,7 @@ def panel_split_mismatch(s, df, k, engine, cont) -> str | None:
         return "the restored panel's snapshot differs from the one it came from"
     out_c = panel_feed(s, c, sections, k, len(sections))
     for want, got in zip(out_a[k:], out_c):
-        if list(want) != list(got) or not identical(np.array(list(want.values()), dtype=float),
+        if list(want) != list(got) or not same(np.array(list(want.values()), dtype=float),
                                                     np.array(list(got.values()), dtype=float)):
             return f"outputs after the split differ (k={k})"
     if a.state_bytes() != c.state_bytes():
@@ -311,7 +305,7 @@ def portfolio_mismatch(pairs, n=N) -> str | None:
                 if c.snapshot() != saved:
                     return f"portfolio {seed} k={k} ({engine} -> {cont}): the restored snapshot differs"
                 for t, (v, p) in enumerate(rows[k:], start=k):
-                    if not identical(out_a[t], c.update(v, p)):
+                    if not same(out_a[t], c.update(v, p)):
                         return f"portfolio {seed} k={k} ({engine} -> {cont}): row {t} differs"
                 if c.snapshot() != a.snapshot():
                     return f"portfolio {seed} k={k} ({engine} -> {cont}): final snapshots differ"
@@ -448,7 +442,7 @@ class SplitPoint(unittest.TestCase):
                 if src not in saved:
                     continue
                 c = prog.restore(saved[src])
-                self.assertTrue(identical(out_a[k:], [c.update_all(r) for r in rows[k:]]))
+                self.assertTrue(same(out_a[k:], [c.update_all(r) for r in rows[k:]]))
                 self.assertEqual(a.snapshot(), c.snapshot())
         if len(saved) == 2:
             self.assertEqual(saved["python"], saved["rust"])
@@ -466,8 +460,8 @@ class SplitPoint(unittest.TestCase):
         self.assertIsNone(nan_payload_mismatch(held, x))
 
 
-def nan_payload_mismatch(sig, x, held=3) -> str | None:
-    """``sig`` is a lag of ``held`` ticks of ``x`` (and more). Every output NaN
+def nan_payload_mismatch(sig, x) -> str | None:
+    """``sig`` is a lag of 3 ticks of ``x`` (and more). Every output NaN
     is the same NaN (LUC-137), so the outputs alone can't show a lost payload:
     while the lag holds a NaN, the snapshot must hold its bits, and so must the
     snapshot of a stream restored from it."""
@@ -478,7 +472,7 @@ def nan_payload_mismatch(sig, x, held=3) -> str | None:
             b = sig.live(engine=engine)
             for v in x[:k]:
                 b.update(v)
-            nans = {struct.pack("<d", v) for v in x[max(0, k - held):k] if v != v}
+            nans = {struct.pack("<d", v) for v in x[max(0, k - 3):k] if v != v}  # what the lag holds
             saved = b.state_bytes()
             if not all(n in saved for n in nans):
                 return f"{engine}, k={k}: the snapshot lost a NaN payload or a sign"
@@ -489,7 +483,7 @@ def nan_payload_mismatch(sig, x, held=3) -> str | None:
                 rest = np.array([c.update(v) for v in x[k:]])
                 raw = sig.live(engine=cont)
                 ref = np.array([raw.update(v) for v in x])[k:]
-                if not identical(rest, ref) or not identical(rest, whole[k:]):
+                if not same(rest, ref) or not same(rest, whole[k:]):
                     return f"{engine} -> {cont}, k={k}: the restored stream's outputs differ"
     return None
 
@@ -529,7 +523,7 @@ class AcrossProcesses(unittest.TestCase):
                         want = run_ticks(sig, whole, cols, 0, T)[:, k:]
                         got = np.array([[int(h, 16) for h in r] for r in rows], dtype=np.uint64)
                         got = got.view(np.float64).reshape(T - k, -1).T if T > k else np.empty((want.shape[0], 0))
-                        self.assertTrue(identical(want, got))
+                        self.assertTrue(same(want, got))
                         # the reverse: Rust's final snapshot restores here, and is the bytes Python's run ends with
                         with open(out, "rb") as f:
                             rust_final = f.read()
@@ -585,7 +579,7 @@ class AcrossProcesses(unittest.TestCase):
             self.assertEqual(live.state_bytes(), state)
             restored = weir.load_state(sig, state, engine=engine)
             got = np.array([list(restored.update(*row).values()) for row in cols[k:]])
-            self.assertTrue(identical(got, expected))
+            self.assertTrue(same(got, expected))
 
 
 # --- the golden snapshot ------------------------------------------------------------
@@ -836,7 +830,7 @@ class Api(unittest.TestCase):
         for w, g in zip(want[k:], got):
             g = vectors(s, g)
             self.assertEqual(list(w), list(g))
-            self.assertTrue(identical(np.array(list(w.values()), dtype=float), np.array(list(g.values()), dtype=float)))
+            self.assertTrue(same(np.array(list(w.values()), dtype=float), np.array(list(g.values()), dtype=float)))
 
 
 # --- planted bugs ----------------------------------------------------------------------

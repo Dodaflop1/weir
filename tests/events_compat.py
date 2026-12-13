@@ -13,12 +13,9 @@ so the same code runs on the old and the new version.
     cp tests/events_compat.py /tmp/before/tests/
     cd /tmp/before && python scripts/build_engine.py && python tests/events_compat.py > events_compat.json
 
-LUC-137 recorded it again on ``6d83745`` this way once (this file copied there, with ``timeframes_compat.py``, whose ``_sha`` it uses),
-when every output NaN became the positive quiet NaN: ``_sha`` now writes every
-NaN that way before hashing, a no-op on this version, so the same code still
-runs on both. Against the first recording exactly one entry changed, ``signal_signal1``'s
-``out_python`` and ``out_rust``: its output is ``-x`` of a NaN, which both
-engines gave as the negative NaN; every other entry is the same bits.
+LUC-137 recorded it again on ``6d83745`` with ``timeframes_compat._sha`` writing every NaN as the positive
+quiet NaN, as outputs now are (CHANGELOG, "Every NaN a signal outputs is the same NaN"): only
+``signal_signal1``'s two output digests changed, its output being ``-x`` of a NaN.
 
 The cases:
 

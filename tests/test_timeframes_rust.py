@@ -37,7 +37,8 @@ from weir import Calendar, Ratio, Time, WeirWarning, calendars, rolling_mean, si
 from weir import snapshot as _snap  # noqa: E402
 
 from test_calendars import calendar_cases, describe, random_desc  # noqa: E402
-from test_timeframes import random_cases, same  # noqa: E402
+from test_guarantees import same  # noqa: E402
+from test_timeframes import random_cases  # noqa: E402
 
 HAS_RUST = weir.engine() == "rust"
 try:

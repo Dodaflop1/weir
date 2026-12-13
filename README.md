@@ -297,7 +297,7 @@ live state: 87 floats (696 bytes), O(1) work per tick
 - `crossover` and `crossunder` combine their two comparisons the same way: NaN only while the answer could be true (the first bar, if `a > b` there), where Pine gives false.
 - `valuewhen(cond, x)` is NaN until `cond` has been true once (`occurrence + 1` times), NaN if `x` was NaN on that bar (never an older value), and NaN on a tick where `cond` is NaN, which records nothing.
 - `highest`, `lowest`, `bars_since_highest`, `bars_since_lowest`, `rolling_skew` and `rolling_kurt` follow the window rule; Pine's `ta.highest` and `ta.lowest` may skip `na` values instead. `cumprod` is NaN on a NaN tick and carries on past it, as pandas' is.
-- Every NaN a signal outputs is the same NaN, `np.nan`'s bits, in backtests and live, on both engines and on every platform. Which NaN an operation returns when both operands are NaN is left to the hardware and the compiler, so outputs never depend on it. Snapshots still store the state's NaNs bit for bit.
+- Every NaN a signal outputs has the same bits (`0x7FF8000000000000`, the usual `np.nan`), in backtests and live, on both engines and on every platform. Processors and compilers differ in which NaN a calculation gives (its sign, for instance), so Weir writes them all the same way: a NaN never makes raw output bytes, binary files or their hashes differ between engines or platforms. Snapshots keep the NaNs held in a signal's state exactly as they are.
 
 ## Where Weir sits
 

@@ -42,6 +42,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "python"))
 sys.path.insert(0, HERE)
 
 import weir  # noqa: E402
+from test_guarantees import same  # noqa: E402
 from weir import (Bool, Category, Duration, Orders, Price, Ratio, Time, WeirError, WeirWarning, cs_rank,  # noqa: E402
                   diff, ema, engine_py, ffill, fillna, hours, lag, rolling_max, rolling_mean, rolling_std, scan,
                   signal, strategy, timeframe, where)
@@ -64,12 +65,6 @@ def python_engine(case: unittest.TestCase) -> None:
     patcher = mock.patch.object(compiler, "_engine", lambda engine=None, ir=None: None)
     patcher.start()
     case.addCleanup(patcher.stop)
-
-
-def same(a, b) -> bool:
-    """Bit for bit, NaNs included: every output NaN is the same NaN (LUC-137)."""
-    a, b = np.ascontiguousarray(a, dtype=np.float64), np.ascontiguousarray(b, dtype=np.float64)
-    return a.shape == b.shape and bool(np.all(a.view(np.int64) == b.view(np.int64)))
 
 
 def codes(fn, **kw) -> list:

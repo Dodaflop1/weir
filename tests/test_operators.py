@@ -40,9 +40,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import weir  # noqa: E402
+from test_guarantees import same  # noqa: E402
 from weir import Bool, Price, Ratio, Time, WeirError, signal  # noqa: E402
 from weir.compiler import Signal  # noqa: E402
 from weir.diagnostics import WeirWarning  # noqa: E402
+from weir.engine_py import _outputs  # noqa: E402
 
 ENGINE = "python"  # the engine the oracles, hand cases and guarantees run on; Rust in the `...Rust` subclasses
 N_PROGRAMS = int(os.environ.get("WEIR_PROPTEST_N", "300"))
@@ -53,17 +55,6 @@ NEW_OPS = ("mod", "floor", "ceil", "round", "cumprod", "rmom", "rargext", "value
 
 
 # --- helpers ------------------------------------------------------------------------
-def bits_equal(a, b) -> bool:
-    """Bit for bit, NaNs included: every output NaN is the same NaN (LUC-137)."""
-    a, b = np.ascontiguousarray(a, dtype=np.float64), np.ascontiguousarray(b, dtype=np.float64)
-    return a.shape == b.shape and bool(np.all(a.view(np.int64) == b.view(np.int64)))
-
-
-def as_output(a) -> np.ndarray:
-    """``a`` as Weir writes an output: every NaN as ``np.nan`` (LUC-137). pandas' NaNs are the platform's."""
-    a = np.array(a, dtype=np.float64)
-    a[np.isnan(a)] = np.nan
-    return a
 
 
 def check(ok, message="") -> None:
@@ -189,35 +180,35 @@ class Oracles(unittest.TestCase):
     def test_remainder_equals_numpy(self):
         with np.errstate(all="ignore"):
             want = np.where((self.b == 0) | np.isinf(self.a), np.nan, np.remainder(self.a, self.b))
-        self.assertTrue(bits_equal(run(lambda a, b: a % b, a=self.a, b=self.b), want))
+        self.assertTrue(same(run(lambda a, b: a % b, a=self.a, b=self.b), want))
         with np.errstate(all="ignore"):
-            self.assertTrue(bits_equal(run(lambda a: 5.0 % a, a=self.b),
+            self.assertTrue(same(run(lambda a: 5.0 % a, a=self.b),
                                        np.where(self.b == 0, np.nan, np.remainder(5.0, self.b))))
-        self.assertTrue(bits_equal(run(lambda a: a % -0.75, a=self.a),
+        self.assertTrue(same(run(lambda a: a % -0.75, a=self.a),
                                    np.where(np.isinf(self.a), np.nan, np.remainder(self.a, -0.75))))
 
     def test_remainder_equals_python(self):
         rng = random.Random(0)
         for _ in range(300):
             x, y = rng.uniform(-50, 50), rng.choice([rng.uniform(-9, 9), 1.0, -1.0, 0.1, -0.1])
-            self.assertTrue(bits_equal(run(lambda a, b: a % b, a=[x], b=[y]), [x % y]), (x, y))
+            self.assertTrue(same(run(lambda a, b: a % b, a=[x], b=[y]), [x % y]), (x, y))
 
     def test_rounding_equals_numpy(self):
         halves = np.arange(-20, 21) / 4  # every quarter: halves and exact values
         x = np.concatenate([self.a, halves, halves / 100])
-        self.assertTrue(bits_equal(run(lambda a: weir.floor(a), a=x), np.floor(x)))
-        self.assertTrue(bits_equal(run(lambda a: math.ceil(a), a=x), np.ceil(x)))
+        self.assertTrue(same(run(lambda a: weir.floor(a), a=x), np.floor(x)))
+        self.assertTrue(same(run(lambda a: math.ceil(a), a=x), np.ceil(x)))
         for d in (-3, -1, 0, 1, 2, 5, 15):
             with np.errstate(all="ignore"):
                 want = np.round(x, d)
-            self.assertTrue(bits_equal(run(lambda a, d=d: round(a, d), a=x), want), d)
-            self.assertTrue(bits_equal(run(lambda a, d=d: a.round(d), a=x), pd.Series(x).round(d)), d)
+            self.assertTrue(same(run(lambda a, d=d: round(a, d), a=x), want), d)
+            self.assertTrue(same(run(lambda a, d=d: a.round(d), a=x), pd.Series(x).round(d)), d)
 
     def test_cumprod_equals_pandas(self):
         r = 1.0 + np.where(np.random.default_rng(1).random(400) < 0.1, np.nan, self.a[:400] / 100)
-        self.assertTrue(bits_equal(run(lambda a: weir.cumprod(a), a=r), as_output(pd.Series(r).cumprod())))
+        self.assertTrue(same(run(lambda a: weir.cumprod(a), a=r), _outputs(pd.Series(r).cumprod().to_numpy(copy=True))))
         x = np.array([NAN, 2.0, NAN, -3.0, 0.5, np.inf, 0.0, 4.0])
-        self.assertTrue(bits_equal(run(lambda a: weir.cumprod(a), a=x), as_output(pd.Series(x).cumprod())))
+        self.assertTrue(same(run(lambda a: weir.cumprod(a), a=x), _outputs(pd.Series(x).cumprod().to_numpy(copy=True))))
 
     def test_skew_and_kurtosis_equal_pandas(self):
         for seed, scale, offset in ((0, 1.0, 0.0), (1, 3.0, 100.0), (2, 0.01, 1e4)):
@@ -294,11 +285,11 @@ class Oracles(unittest.TestCase):
 
     def test_crossovers_equal_their_definition(self):
         a, b = grid(3, 300), grid(4, 300)
-        self.assertTrue(bits_equal(run(lambda a, b: as_num(weir.crossover(a, b)), a=a, b=b),
+        self.assertTrue(same(run(lambda a, b: as_num(weir.crossover(a, b)), a=a, b=b),
                                    np.nan_to_num(cross_reference(a, b), nan=-1.0)))
-        self.assertTrue(bits_equal(run(lambda a, b: as_num(weir.crossunder(a, b)), a=a, b=b),
+        self.assertTrue(same(run(lambda a, b: as_num(weir.crossunder(a, b)), a=a, b=b),
                                    np.nan_to_num(cross_reference(a, b, over=False), nan=-1.0)))
-        self.assertTrue(bits_equal(run(lambda a: as_num(weir.crossover(a, 1.0)), a=a),
+        self.assertTrue(same(run(lambda a: as_num(weir.crossover(a, 1.0)), a=a),
                                    np.nan_to_num(cross_reference(a, np.ones_like(a)), nan=-1.0)))
 
     def test_kleene_logic_equals_its_definition(self):
@@ -310,29 +301,29 @@ class Oracles(unittest.TestCase):
         ca, cb, cc = (np.array([cmp(lambda u, v: u > v, v, 0.0) for v in x]) for x in (a, b, c))
         got = run(lambda a, b, c: as_num(weir.either(*conds(a, b, c))), a=a, b=b, c=c)
         want = [kleene_or(kleene_or(u, v), w) for u, v, w in zip(ca, cb, cc)]
-        self.assertTrue(bits_equal(got, np.nan_to_num(want, nan=-1.0)))
+        self.assertTrue(same(got, np.nan_to_num(want, nan=-1.0)))
         got = run(lambda a, b, c: as_num(weir.both(*conds(a, b, c))), a=a, b=b, c=c)
         want = [kleene_and(kleene_and(u, v), w) for u, v, w in zip(ca, cb, cc)]
-        self.assertTrue(bits_equal(got, np.nan_to_num(want, nan=-1.0)))
+        self.assertTrue(same(got, np.nan_to_num(want, nan=-1.0)))
 
     def test_valuewhen_equals_its_definition(self):
         a, b = grid(8, 300), grid(9, 300)
         c = np.array([cmp(lambda u, v: u > v, v, 1.0) for v in b])
         for k in (0, 1, 3):
-            self.assertTrue(bits_equal(run(lambda a, b, k=k: weir.valuewhen(b > 1.0, a, k), a=a, b=b),
+            self.assertTrue(same(run(lambda a, b, k=k: weir.valuewhen(b > 1.0, a, k), a=a, b=b),
                                        valuewhen_reference(c, a, k)), k)
 
     def test_bars_since_extremes_equal_brute_force(self):
         x = grid(10, 300)
         for n in (1, 2, 5, 13):
             for is_max, f in ((True, weir.bars_since_highest), (False, weir.bars_since_lowest)):
-                self.assertTrue(bits_equal(run(lambda a, f=f, n=n: f(a, n), a=x),
+                self.assertTrue(same(run(lambda a, f=f, n=n: f(a, n), a=x),
                                            bars_since_extreme_reference(x, n, is_max)), (n, is_max))
 
     def test_highest_and_lowest_are_rolling_max_and_min(self):
         x = grid(11, 200)
-        self.assertTrue(bits_equal(run(lambda a: weir.highest(a, 7), a=x), pd.Series(x).rolling(7).max()))
-        self.assertTrue(bits_equal(run(lambda a: weir.lowest(a, 7), a=x), pd.Series(x).rolling(7).min()))
+        self.assertTrue(same(run(lambda a: weir.highest(a, 7), a=x), pd.Series(x).rolling(7).max()))
+        self.assertTrue(same(run(lambda a: weir.lowest(a, 7), a=x), pd.Series(x).rolling(7).min()))
 
 
 class HandCases(unittest.TestCase):
@@ -358,30 +349,30 @@ class HandCases(unittest.TestCase):
     def test_valuewhen(self):
         c = [0.0, 1.0, NAN, 0.0, 1.0, 1.0, 0.0]
         x = [10.0, 11.0, 12.0, 13.0, NAN, 15.0, 16.0]
-        self.assertTrue(bits_equal(run(lambda c, x: weir.valuewhen(c > 0.5, x), c=c, x=x),
+        self.assertTrue(same(run(lambda c, x: weir.valuewhen(c > 0.5, x), c=c, x=x),
                                    [NAN, 11, NAN, 11, NAN, 15, 15]))
-        self.assertTrue(bits_equal(run(lambda c, x: weir.valuewhen(c > 0.5, x, 1), c=c, x=x),
+        self.assertTrue(same(run(lambda c, x: weir.valuewhen(c > 0.5, x, 1), c=c, x=x),
                                    [NAN, NAN, NAN, NAN, 11, NAN, NAN]))
-        self.assertTrue(bits_equal(run(lambda c, x: weir.valuewhen(c > 0.5, x, 2), c=c, x=x),
+        self.assertTrue(same(run(lambda c, x: weir.valuewhen(c > 0.5, x, 2), c=c, x=x),
                                    [NAN, NAN, NAN, NAN, NAN, 11, 11]))
 
     def test_remainders_of_negative_numbers(self):
         got = run(lambda a, b: a % b, a=[-5.0, 5.0, -5.0, 5.0, 5.5, -0.0, 3.0, np.inf],
                   b=[3.0, -3.0, -3.0, 0.0, 2.0, 3.0, -3.0, 2.0])
-        self.assertTrue(bits_equal(got, [1.0, -1.0, -2.0, NAN, 1.5, 0.0, -0.0, NAN]))
+        self.assertTrue(same(got, [1.0, -1.0, -2.0, NAN, 1.5, 0.0, -0.0, NAN]))
 
     def test_rounding_halves(self):
         x = [0.5, 1.5, 2.5, -0.5, -2.5, 0.125, 2.675, -0.4]
-        self.assertTrue(bits_equal(run(lambda a: round(a), a=x), [0.0, 2.0, 2.0, -0.0, -2.0, 0.0, 3.0, -0.0]))
-        self.assertTrue(bits_equal(run(lambda a: round(a, 2), a=x)[5:7], [0.12, 2.68]))
-        self.assertTrue(bits_equal(run(lambda a: round(a, -1), a=[15.0, 25.0, -15.0]), [20.0, 20.0, -20.0]))
-        self.assertTrue(bits_equal(run(lambda a: weir.floor(a), a=[-0.5, -0.0, 0.5]), [-1.0, -0.0, 0.0]))
-        self.assertTrue(bits_equal(run(lambda a: weir.ceil(a), a=[-0.5, -0.0, 0.5]), [-0.0, -0.0, 1.0]))
+        self.assertTrue(same(run(lambda a: round(a), a=x), [0.0, 2.0, 2.0, -0.0, -2.0, 0.0, 3.0, -0.0]))
+        self.assertTrue(same(run(lambda a: round(a, 2), a=x)[5:7], [0.12, 2.68]))
+        self.assertTrue(same(run(lambda a: round(a, -1), a=[15.0, 25.0, -15.0]), [20.0, 20.0, -20.0]))
+        self.assertTrue(same(run(lambda a: weir.floor(a), a=[-0.5, -0.0, 0.5]), [-1.0, -0.0, 0.0]))
+        self.assertTrue(same(run(lambda a: weir.ceil(a), a=[-0.5, -0.0, 0.5]), [-0.0, -0.0, 1.0]))
 
     def test_bars_since_ties_go_to_the_most_recent(self):
         x = [3.0, 1.0, 3.0, 2.0, 2.0, 1.0]
-        self.assertTrue(bits_equal(run(lambda a: weir.bars_since_highest(a, 4), a=x), [NAN, NAN, NAN, 1, 2, 3]))
-        self.assertTrue(bits_equal(run(lambda a: weir.bars_since_lowest(a, 4), a=x), [NAN, NAN, NAN, 2, 3, 0]))
+        self.assertTrue(same(run(lambda a: weir.bars_since_highest(a, 4), a=x), [NAN, NAN, NAN, 1, 2, 3]))
+        self.assertTrue(same(run(lambda a: weir.bars_since_lowest(a, 4), a=x), [NAN, NAN, NAN, 2, 3, 0]))
 
     def test_skew_by_hand(self):
         # [1, 2, 3, 10]: mean 4, deviations -3 -2 -1 6; m2 = 12.5, m3 = 45; G1 = sqrt(12)/2 * 45 / 12.5^1.5
@@ -390,7 +381,7 @@ class HandCases(unittest.TestCase):
         self.assertAlmostEqual(got, pd.Series([1.0, 2.0, 3.0, 10.0]).skew(), places=12)
 
     def test_cumprod(self):
-        self.assertTrue(bits_equal(run(lambda a: weir.cumprod(1.0 + a), a=[NAN, 0.1, NAN, -0.5, 1.0]),
+        self.assertTrue(same(run(lambda a: weir.cumprod(1.0 + a), a=[NAN, 0.1, NAN, -0.5, 1.0]),
                                    [NAN, 1.1, NAN, 0.55, 1.1]))
 
 
@@ -486,9 +477,9 @@ def check_batch_equals_live(n=N_PROGRAMS // 3):
         k = len(sig.ir.outputs)
         ticks = np.array([list(r.values()) if isinstance(r, dict) else [r] for r in rows],
                          dtype=np.float64).reshape(len(rows), k).T
-        check(bits_equal(hist, ticks), f"{sig.name}: backtest != live\n{sig.explain()}")
+        check(same(hist, ticks), f"{sig.name}: backtest != live\n{sig.explain()}")
         fed = mat(sig, quiet(sig.live(engine=ENGINE).warmup, **cols))
-        check(bits_equal(hist, fed), f"{sig.name}: backtest != warmup")
+        check(same(hist, fed), f"{sig.name}: backtest != warmup")
 
 
 def check_no_lookahead(n=N_PROGRAMS // 3):
@@ -503,9 +494,9 @@ def check_no_lookahead(n=N_PROGRAMS // 3):
                    "b": np.concatenate([cols["b"][:k], rng.normal(0, 50, T - k)]), "t": cols["t"]}
         before = mat(sig, quiet(sig.backtest, cols, engine=ENGINE))
         after = mat(sig, quiet(sig.backtest, changed, engine=ENGINE))
-        check(bits_equal(before[:, :k], after[:, :k]), f"{sig.name}: future data changed a past output")
+        check(same(before[:, :k], after[:, :k]), f"{sig.name}: future data changed a past output")
         prefix = mat(sig, quiet(sig.backtest, {c: v[:k] for c, v in cols.items()}, engine=ENGINE))
-        check(bits_equal(before[:, :k], prefix), f"{sig.name}: a prefix's outputs differ")
+        check(same(before[:, :k], prefix), f"{sig.name}: a prefix's outputs differ")
 
 
 def split_mismatch(sig, cols, k) -> str | None:
@@ -522,7 +513,7 @@ def split_mismatch(sig, cols, k) -> str | None:
         return "the restored stream's snapshot differs from the one it came from"
     if k < T:
         out_c = mat(sig, quiet(c.warmup, **{n: v[k:] for n, v in cols.items()}))
-        if not bits_equal(out_a[:, k:], out_c):
+        if not same(out_a[:, k:], out_c):
             return f"outputs after the split differ (k={k})"
     if T and a.state_bytes() != c.state_bytes():
         return f"final snapshots differ (k={k})"
@@ -582,14 +573,14 @@ class Guarantees(unittest.TestCase):
         got = res["skew"].to_numpy()[at_close]
         want = daily.rolling(5).skew().to_numpy()
         self.assertTrue(np.allclose(got, want, equal_nan=True, rtol=1e-9, atol=1e-12), f"{got[:8]} {want[:8]}")
-        self.assertTrue(bits_equal(res["cp"].to_numpy()[at_close], (daily / 100.0).cumprod()))
-        self.assertTrue(bits_equal(res["hb"].to_numpy()[at_close],
+        self.assertTrue(same(res["cp"].to_numpy()[at_close], (daily / 100.0).cumprod()))
+        self.assertTrue(same(res["hb"].to_numpy()[at_close],
                                    bars_since_extreme_reference(daily.to_numpy(), 4)))
         d = daily.to_numpy()
-        self.assertTrue(bits_equal(res["vw"].to_numpy()[at_close], valuewhen_reference((d > 100.0) * 1.0, d, 1)))
+        self.assertTrue(same(res["vw"].to_numpy()[at_close], valuewhen_reference((d > 100.0) * 1.0, d, 1)))
         live = s.live()
         rows = [live.update(c, t) for c, t in zip(close, us)]
-        self.assertTrue(bits_equal(pd.DataFrame(rows).to_numpy(), res.to_numpy()))
+        self.assertTrue(same(pd.DataFrame(rows).to_numpy(), res.to_numpy()))
 
     def test_panels_keep_state_per_lane(self):
         rng = np.random.default_rng(3)
@@ -611,7 +602,7 @@ class Guarantees(unittest.TestCase):
             for inst in ("A", "B", "C"):
                 one = df.xs(inst, level="inst")
                 alone = s.backtest({"a": one["a"].to_numpy(), "b": one["b"].to_numpy()}, engine=engine)
-                self.assertTrue(bits_equal(panel.xs(inst, level="inst").to_numpy(), alone.to_numpy()), inst)
+                self.assertTrue(same(panel.xs(inst, level="inst").to_numpy(), alone.to_numpy()), inst)
 
 
 class FrontEnd(unittest.TestCase):
@@ -655,9 +646,9 @@ class FrontEnd(unittest.TestCase):
         q = np.round(rng.uniform(0.25, 4, 80) * 4) / 4
         for engine in ("python", "rust") if rust_built() else ("python",):
             res = s.backtest(p=p, q=q, engine=engine)
-            self.assertTrue(bits_equal(res["m"], np.remainder(p, q)), engine)
-            self.assertTrue(bits_equal(res["m1"], np.remainder(p, 1.5)), engine)
-            self.assertTrue(bits_equal(res["f"], np.floor(p)), engine)
+            self.assertTrue(same(res["m"], np.remainder(p, q)), engine)
+            self.assertTrue(same(res["m1"], np.remainder(p, 1.5)), engine)
+            self.assertTrue(same(res["f"], np.floor(p)), engine)
 
         def off_grid(p: P):
             return p % 0.3
@@ -802,14 +793,14 @@ class Engines(unittest.TestCase):
         x, y = np.round(rng.normal(100, 1, 60) * 4) / 4, np.round(rng.normal(100, 1, 60) * 4) / 4
         py = s.backtest(x=x, y=y, engine="python")
         for engine in (None, "auto", "rust"):
-            self.assertTrue(bits_equal(s.backtest(x=x, y=y, engine=engine).to_numpy(), py.to_numpy()))
+            self.assertTrue(same(s.backtest(x=x, y=y, engine=engine).to_numpy(), py.to_numpy()))
         self.assertIn("engine_rust", {k.rsplit(".", 1)[-1] for k in s._programs})
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "s.weir-ir")
             s.save(path)
             with open(path, encoding="utf-8") as f:
                 prog = engine_rust.RustProgram(s.ir, f.read())
-        self.assertTrue(bits_equal(prog.batch([x, y]), mat(s, py)))
+        self.assertTrue(same(prog.batch([x, y]), mat(s, py)))
 
     def test_the_largest_occurrence_runs_on_both_engines(self):
         """`valuewhen`'s occurrence is 0 to 65,535 in the front end and in both engines (the ring is reserved at
@@ -851,7 +842,7 @@ class Engines(unittest.TestCase):
         self.assertGreater(len(py.trades), 0)
         if rust_built():
             rs = s.backtest(df, engine="rust")
-            self.assertTrue(bits_equal(py.bars.to_numpy(dtype=np.float64), rs.bars.to_numpy(dtype=np.float64)))
+            self.assertTrue(same(py.bars.to_numpy(dtype=np.float64), rs.bars.to_numpy(dtype=np.float64)))
         self.assertTrue(s.saved_ir().startswith("weir-ir 20\n"))
 
 
@@ -860,10 +851,10 @@ def check_rust_equals_python(n=N_PROGRAMS):
         sig, cols = random_program(seed), random_columns(seed)
         py = mat(sig, quiet(sig.backtest, cols, engine="python"))
         rs = mat(sig, quiet(sig.backtest, cols, engine="rust"))
-        check(bits_equal(py, rs), f"{sig.name}: Rust != Python\n{sig.explain()}")
+        check(same(py, rs), f"{sig.name}: Rust != Python\n{sig.explain()}")
         if seed % 4 == 0 and len(cols["a"]):
             live = mat(sig, quiet(sig.live(engine="rust").warmup, **cols))
-            check(bits_equal(py, live), f"{sig.name}: Rust live != Python backtest")
+            check(same(py, live), f"{sig.name}: Rust live != Python backtest")
 
 
 def check_snapshots_across_engines(n=N_PROGRAMS // 4):
@@ -884,7 +875,7 @@ def check_snapshots_across_engines(n=N_PROGRAMS // 4):
                 check(other.state_bytes() == data, f"{sig.name}: {src} -> {dst} at {k}: the bytes differ")
                 if k < T:
                     rest = mat(sig, quiet(other.warmup, **{c: v[k:] for c, v in cols.items()}))
-                    check(bits_equal(out[:, k:], rest), f"{sig.name}: {src} -> {dst} at {k}: outputs differ")
+                    check(same(out[:, k:], rest), f"{sig.name}: {src} -> {dst} at {k}: outputs differ")
                 check(other.state_bytes() == full.state_bytes(), f"{sig.name}: {src} -> {dst} at {k}: final bytes")
 
 
@@ -968,8 +959,8 @@ class Goldens(unittest.TestCase):
         self.assertEqual(len(golden), g.ROWS)
         for i, line in enumerate(golden):
             ins, outs = line.split("->")
-            self.assertTrue(bits_equal([self.unhex(v) for v in ins.split()], [c[i] for c in cols]), i)
-            self.assertTrue(bits_equal([self.unhex(v) for v in outs.split()], out[:, i]), i)
+            self.assertTrue(same([self.unhex(v) for v in ins.split()], [c[i] for c in cols]), i)
+            self.assertTrue(same([self.unhex(v) for v in outs.split()], out[:, i]), i)
 
     def test_panel(self):
         import operators_golden_program as g
@@ -984,8 +975,8 @@ class Goldens(unittest.TestCase):
             at, rest = line.split(":")
             r, lane = map(int, at.split())
             ins, outs = rest.split("->")
-            self.assertTrue(bits_equal([self.unhex(x) for x in ins.split()], [c[r, lane] for c in grids]))
-            self.assertTrue(bits_equal([self.unhex(x) for x in outs.split()], cube[:, r, lane]))
+            self.assertTrue(same([self.unhex(x) for x in ins.split()], [c[r, lane] for c in grids]))
+            self.assertTrue(same([self.unhex(x) for x in outs.split()], cube[:, r, lane]))
 
 
 class Compatibility(unittest.TestCase):

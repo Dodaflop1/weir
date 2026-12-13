@@ -32,6 +32,8 @@ os.environ["NO_COLOR"] = "1"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 
 import weir  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_guarantees import same  # noqa: E402
 from weir import (Bool, Orders, Price, Ratio, Time, WeirError, WeirWarning, bars_since, cummax, ema, engine_py,  # noqa: E402
                   lag, rolling_max, rolling_mean, rolling_std, scan, signal, strategy, timeframe, where, zscore)
 from weir import compiler, engine_rust  # noqa: E402
@@ -56,11 +58,6 @@ T0 = 1_704_067_200_000_000.0  # 2024-01-01 00:00 UTC, a Monday
 SPEC_US = {"1h": (H, 0.0), "4h": (4 * H, 0.0), "1D": (D, 0.0), "1W": (W, 4 * D)}
 HOW = ["first", "last", "max", "min", "sum", "count"]
 N_RANDOM = int(os.environ.get("WEIR_TF_N", "60"))
-
-
-def same(a, b) -> bool:
-    a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
-    return a.shape == b.shape and bool(np.all((np.isnan(a) & np.isnan(b)) | (a.view(np.int64) == b.view(np.int64))))
 
 
 def close_enough(a, b, rtol=1e-12) -> bool:

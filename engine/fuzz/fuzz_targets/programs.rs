@@ -104,7 +104,7 @@ impl Bytes<'_> {
     }
 }
 
-/// Bits equal, NaN equal to any NaN.
+/// Bits equal, NaNs included: every output NaN is the same NaN (LUC-137).
 pub fn same(a: f64, b: f64) -> bool {
-    a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+    a.to_bits() == b.to_bits()
 }

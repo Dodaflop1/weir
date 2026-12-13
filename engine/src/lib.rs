@@ -162,6 +162,9 @@ mod stream;
 pub use event_api::{EventColumns, EventField, EventInput, EventPush, EventRowReason, GlobalEventReason, TakenEvent};
 pub use events::DEFAULT_EVENT_CAPACITY;
 pub use snapshot::SnapshotError;
+/// The bits every output NaN is written as (LUC-137): for the tests, not part of the API.
+#[doc(hidden)]
+pub use kernels::OUTPUT_NAN;
 
 use std::fmt;
 use std::path::Path;

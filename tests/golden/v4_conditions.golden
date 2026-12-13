@@ -1,7 +1,7 @@
 # Expected output of v4_conditions.weir-ir, written once by Weir's Python reference engine.
 # Never regenerate it: a change to these bits is a change to what saved programs compute.
 # One row per tick: each input's f64 bits, `->`, each output's f64 bits (16 hex digits).
-# Any NaN matches any NaN.
+# Outputs match bit for bit, NaNs included.
 405892f3c166e491 -> 7ff8000000000000 7ff8000000000000
 405891ebe9c9d249 -> 7ff8000000000000 7ff8000000000000
 4058594d2ad2f12d -> 7ff8000000000000 7ff8000000000000

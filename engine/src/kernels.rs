@@ -63,8 +63,8 @@ pub(crate) fn load_time_pairs(dq: &mut VecDeque<(f64, f64)>, r: &mut Reader) -> 
 pub const NAN: f64 = f64::NAN;
 
 /// The bits of the one NaN every output is written as: the positive quiet
-/// NaN, `f64::NAN`'s and numpy's `np.nan`'s bits.
-pub(crate) const OUTPUT_NAN: u64 = 0x7ff8_0000_0000_0000;
+/// NaN, numpy's `np.nan`'s bits. (Re-exported, hidden, for the tests.)
+pub const OUTPUT_NAN: u64 = 0x7ff8_0000_0000_0000;
 
 /// `x` as an output is written (LUC-137): every NaN as [`OUTPUT_NAN`], every
 /// other value as its own bits. Which NaN an operation returns isn't
