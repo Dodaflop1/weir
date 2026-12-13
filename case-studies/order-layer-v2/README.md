@@ -1,4 +1,4 @@
-# Case study: the bull flag with the video's buy-stop (design 0036, phase 1)
+# Case study: the bull flag with the video's buy-stop (design 0036, phases 1 and 2)
 
 Ross Cameron's bull flag enters with a **buy-stop at the previous candle's high**: the order fills the moment the price trades through that high, inside the breakout candle. When the [bull-flag study](../bull-flag/) was run, Weir couldn't place that order, so the study buys at the next candle's open instead. It measured what that costs: a median **0.21 R per trade on 1-minute bars and 0.08 R on 5-minute bars**, with a mean of about zero (some breakouts fall back, and the next open is then cheaper).
 
@@ -14,7 +14,7 @@ The bull-flag study is **read, never changed**: its files are hashed by the live
 - **Same stop, target, sizing, costs and stock filter**, read at the decision candle: the stop is the flag's low, the target the high of the day so far (the study's target for a breakout on the next candle), both fixed at the fill. $10,000 per stock-day, 100% of the sleeve per trade, each stock-day closed at its last bar.
 - **What the buy-stop can't do.** The study skips a setup when the breakout candle *closed* at or above the target or at or below the stop, and checks the stock filter at that close. A buy-stop is placed before that close exists, so these checks are made on the decision candle instead. The two runs therefore take overlapping but different trades: the report lists the trades only one of them takes.
 - **A touch fills.** A buy stop fills when the high reaches its level (§3.2 of the design); the study's breakout needs a high strictly above the previous high. A breakout candle whose high equals the previous high fills the buy-stop and is no setup in the study.
-- **Stops act from the bar after the fill**, as in the study. Letting them act on the fill bar (the README's "breakout candle that reverses through the flag's low") is phase 2 of the design, with its own rerun.
+- **Stops act from the bar after the fill**, as in the study. Phase 2 of the design adds a second run with `exits_on_fill_bar=True`: the flag's low and the target then act on the breakout candle itself, from the moment the buy-stop fills (the study's README: "a breakout candle that reverses through the flag's low"). TradingView acts on the fill bar in the same way.
 
 ## What the report checks
 
@@ -23,7 +23,7 @@ On **the trades both runs take** (the same stock-day, the buy-stop filling on th
 1. the buy-stop's fill equals the price the study already computes for the video's order, `max(breakout candle's open, previous candle's high)` (with no costs), and
 2. the next-open entry less the buy-stop's fill, in R of the study's trade, reproduces the study's median gap (0.21 R on 1-minute bars, 0.08 R on 5-minute bars) on those trades.
 
-Then the trades only one run takes, with their R, and the headline table: trades, win rate, average R, P&L and the Sharpe ratio with no costs, 1 cent a share and 0.2% per side, for each timeframe and variant, the study's next-open run beside the buy-stop run.
+Then the trades only one run takes, with their R; then, with stops on the fill bar, how many trades exit differently (and how many of those on their breakout candle), their R before and after, and the run's statistics; and the headline table: trades, win rate, average R, P&L and the Sharpe ratio with no costs, 1 cent a share and 0.2% per side, for each timeframe and variant, the study's next-open run beside the buy-stop run.
 
 ## Running it
 
