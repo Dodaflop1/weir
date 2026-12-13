@@ -82,8 +82,16 @@
 //! reaches a level (at the open on a gap through it), and `expire=` and
 //! `cancel=` end a resting entry. Bit 7 of the flag word; the broker reads the
 //! stop level and `cancel` as inputs, and appends 3 outputs (`entry_stop`,
-//! `entry_bars_left`, `stop_limit_refused`). IR 17 and 18 are reserved for
-//! designs this engine doesn't have yet, and refused.
+//! `entry_bars_left`, `stop_limit_refused`). IR 18 is reserved for a design
+//! this engine doesn't have yet (adjusted prices), and refused.
+//!
+//! **Event inputs** (IR 17, design 0023): tables of events, each with the
+//! time it became known, joined to the rows causally: an event becomes
+//! visible on the first row whose end reaches `known_at + delay`. A program
+//! declares them ([`Program::event_inputs`]); a backtest takes their tables
+//! ([`Program::backtest_events`]), and a live stream takes each event as it
+//! arrives ([`Stream::push_event`]) and applies it at the next row that
+//! reaches it.
 //!
 //! **Restarts** (design 0006, D7): [`Stream::snapshot`] saves a stream's
 //! exact state as bytes and [`Stream::restore`] brings it back, continuing
@@ -375,14 +383,14 @@ impl Program {
     }
 
     /// The lowest and highest IR versions this engine reads: `(min, max)`. Not every version between them:
-    /// IR 17 and 18 are reserved for designs this engine doesn't have yet, and refused
+    /// IR 18 is reserved for a design this engine doesn't have yet, and refused
     /// ([`Program::reads_ir_version`] says which are read).
     pub fn supported_ir_versions() -> (u32, u32) {
         (ir::MIN_VERSION, ir::MAX_VERSION)
     }
 
     /// Whether this engine reads files of IR `version`: one from [`Program::supported_ir_versions`]'s range that
-    /// isn't reserved for a design this engine doesn't have yet (IR 17 and 18).
+    /// isn't reserved for a design this engine doesn't have yet (IR 18).
     pub fn reads_ir_version(version: u32) -> bool {
         (ir::MIN_VERSION..=ir::MAX_VERSION).contains(&version) && !ir::RESERVED_VERSIONS.contains(&version)
     }
@@ -1514,9 +1522,11 @@ impl fmt::Display for LoadError {
                 write!(f, "unsupported IR version {found}: this engine reads IR {min} to {max}")?;
                 let reserved = (*min..=*max).contains(found) && ir::RESERVED_VERSIONS.contains(found);
                 if reserved {
-                    // a number another design holds (IR 17, 18): no released engine reads it yet
-                    write!(f, " except {}, which are reserved for designs this engine doesn't have yet",
-                           ir::RESERVED_VERSIONS.map(|v| v.to_string()).join(" and "))?;
+                    // a number another design holds (IR 18): no released engine reads it yet
+                    let one = ir::RESERVED_VERSIONS.len() == 1;
+                    write!(f, " except {}, which {} reserved for {} this engine doesn't have yet",
+                           ir::RESERVED_VERSIONS.map(|v| v.to_string()).join(" and "),
+                           if one { "is" } else { "are" }, if one { "a design" } else { "designs" })?;
                 }
                 if let Some(w) = writer {
                     write!(f, "; the file was written by {w}")?;

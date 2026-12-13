@@ -178,8 +178,8 @@ static void load_errors(void) {
     CHECK(contains(weir_last_error(), "cannot read"), "missing file");
     CHECK(weir_program_load(path_of("v21_future.weir-ir")) == NULL, "IR 21 loaded");
     CHECK(contains(weir_last_error(), "unsupported IR version 21"), "future version");
-    CHECK(weir_program_load(path_of("v17_reserved.weir-ir")) == NULL, "IR 17 loaded");
-    CHECK(contains(weir_last_error(), "unsupported IR version 17") && contains(weir_last_error(), "reserved"),
+    CHECK(weir_program_load(path_of("v18_reserved.weir-ir")) == NULL, "IR 18 loaded");
+    CHECK(contains(weir_last_error(), "unsupported IR version 18") && contains(weir_last_error(), "reserved"),
           "reserved version");
     CHECK(weir_program_load(path_of("v7_derived.weir-ir")) == NULL, "a calendar field loaded");
     CHECK(contains(weir_last_error(), "calendar field"), "derived line");
