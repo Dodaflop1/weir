@@ -203,8 +203,10 @@ class Orders:
     funding
         The perpetual funding per unit held on each bar (a ``Price``):
         ``fillna(new_sum(rate * mark), 0)`` over the bar's settlements, rates
-        as fractions, positive when longs pay (``weir.margin.funding_per_bar``
-        builds it from a venue's events). A NaN is 0. Needs ``bar=``.
+        as fractions, positive when longs pay: from an event input,
+        ``fillna(funding.new_sum(funding.rate * funding.mark), 0.0)`` (design
+        0023), or the column ``weir.margin.funding_per_bar`` builds from a
+        venue's events, which gives the same bits. A NaN is 0. Needs ``bar=``.
 
     With ticked prices (``Price(tick=...)``), a float level goes on the grid
     when it is placed, as TradingView's broker does: a level reached by a rise

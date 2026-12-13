@@ -197,6 +197,30 @@ At the published settings the factories are the study's own programs, text for t
 - **The settings are highly correlated:** N_eff is 46 of 390 for UT Bot and 6 of 70 for ATR Trend.
 - **This is one search per strategy, on one panel.** The statistics count the settings of each sweep, not the other studies' searches (design 0017 §10).
 
+## Funding rates: the naive join (design 0023)
+
+A perpetual future's funding rate is the clearest case of data with two times. Binance settles it every eight hours (00:00, 08:00 and 16:00 UTC), and the rate is the average premium of the perpetual over the eight hours *before* the settlement. The common pandas mistake labels each settlement with the start of the interval it covers, the way a resampled table is labelled: the 08:00 rate lands on the 00:00 bar, and at 00:00 a strategy "knows" whether the next eight hours will rally. [`funding.py`](funding.py) measures what that is worth, as design 0023's validation (§7.1).
+
+**The rule:** long the BTCUSDT or ETHUSDT perpetual from the next hourly open while the last settled funding rate is at or above the 0.01% base rate, flat otherwise, 0.04% per side. Each settlement's funding is charged on the position held across it, at its mark price, by the broker (`Orders(funding=fillna(funding.new_sum(funding.rate * funding.mark), 0.0))`). The data is Binance's public USD-M archive for 2023–2025: 26,304 hourly bars and 3,288 settlements per symbol, with the mark from the 1-hour mark-price klines.
+
+| Symbol | Join | Sharpe (95% CI) | Return |
+|---|---|---|---:|
+| BTC | buy and hold, paying funding | +1.20 (+0.07 to +2.34) | +333% |
+| BTC | **Weir: each rate from its settlement** | **+0.08** (−1.06 to +1.21) | −8% |
+| BTC | Weir, `at_open` (one bar later) | +0.05 (−1.09 to +1.18) | −11% |
+| BTC | **naive: labelled by the period it covers** | **+1.15** (+0.02 to +2.28) | +168% |
+| ETH | buy and hold, paying funding | +0.65 (−0.48 to +1.78) | +87% |
+| ETH | **Weir: each rate from its settlement** | **+0.30** (−0.83 to +1.43) | +14% |
+| ETH | Weir, `at_open` | +0.38 (−0.76 to +1.51) | +24% |
+| ETH | **naive: labelled by the period it covers** | **+2.31** (+1.17 to +3.44) | +1,352% |
+
+- **Correctly timed, the filter is worth nothing.** It is in the market about 41% of the time with about 190 entries, and loses to holding on both coins. Joined on the period, ETH's interval excludes zero and BTC's almost does: the naive join turns a useless filter into a strategy that looks good.
+- **The numbers match design 0023's prototype,** which estimated them outside Weir in return space (BTC +0.08, +0.05 and +1.09; ETH +0.31, +0.39 and +2.20). The small differences come from the broker: it charges each settlement at its mark price and compounds.
+- **About a third of Binance's settlement times are a few milliseconds after the hour** (08:00:00.008). Weir uses them as published: such a settlement is seen by the 08:00–09:00 bar, one bar after a settlement at exactly 08:00, and `res.events["funding"]` shows the bar for each one. That is why `at_open`, which waits for the next bar's open, differs only slightly.
+- **The funding charged from the event input equals `weir.margin.funding_per_bar`** on every bar of both symbols, bit for bit: the check design 0022 set for the switch to events.
+
+The full output is in [funding_results.txt](funding_results.txt). Binance licenses the archive under CC BY-NC-SA 4.0 and its terms don't allow hosting the files, so they aren't in the repository: `python funding.py fetch` downloads them (216 files, about 5 MB) and `python funding.py` reruns the study in a few seconds. [`examples/funding_filter.py`](../../examples/funding_filter.py) is the same study on synthetic data, which runs with no download.
+
 ## Survivorship
 
 - **208 coins were ever members, and 36 of them were later delisted.** All 36 are in the panel, with their bars up to their last trade, and any position still open there is closed at the last close.
@@ -245,6 +269,8 @@ python ../crypto-momentum/fetch_data.py         # the daily panel for the rankin
 python fetch_data.py                            # membership and 2,649 monthly 15m files (350 MB), about 8 minutes
 python study.py                                 # about 35 minutes (most of it the two 300-run controls); writes results.txt
 python sweeps.py                                # the parameter sweeps, about 25 minutes; writes sweep_results.txt
+python funding.py fetch                         # the funding study's perpetual files (216, about 5 MB)
+python funding.py                               # a few seconds; writes funding_results.txt
 ```
 
 The sweeps need about 12 GB: UT Bot's runs on 4 worker processes of about 3 GB each (the data is shared between them), ATR Trend's on 2 of about 4.6 GB (each setting has its own columns, so its own layout).

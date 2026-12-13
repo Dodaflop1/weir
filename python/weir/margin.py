@@ -9,8 +9,14 @@ A broker with financing charges each bar ``units × funding`` at the close,
 ``units`` being the position after the bar's open fills. ``funding`` is the
 funding per unit held: ``fillna(new_sum(rate * mark), 0)``, the sum over the
 settlements that become visible on the bar of their rate times their mark.
-Until design 0023's event inputs are built (IR 17), this helper computes that
-column with 0023's rules, so the two give the same bits:
+
+With design 0023's event inputs, a strategy computes it from the settlements
+themselves, ``funding: Events(rate=Ratio, mark=Price, bar=...)`` and
+``Orders(funding=fillna(funding.new_sum(funding.rate * funding.mark), 0.0))``,
+which also works live (0023, §8.1). This helper computes the same column in
+pandas, with 0023's rules, so the two give the same bits (tested on one
+instrument and on sleeves): it stays as their check, and as the way to give
+funding to a strategy that runs on the Rust engine until event inputs do:
 
 - a settlement at ``known_at`` is visible on the first row whose end reaches it,
   ``t + bar >= known_at`` (a settlement exactly on a bar's end belongs to that
