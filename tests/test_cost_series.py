@@ -942,11 +942,13 @@ def mondays():
     return by_time([("00:00", "01:00", 0.3, "Mon")], 0.05, tz="UTC")
 
 
-def series_hold(side=1.0, n=1.0, kind="series", capital=10_000.0):
+def series_hold(side=1.0, n=1.0, kind="series", capital=10_000.0, warm=0, level=0.05):
     """``sweep_factories.hold_factory`` (off a grid) with its slippage as a series equal to its constant 0.05
-    (``kind="series"``), or as a timetable that charges 0.3 on Mondays' first hour (``"timetable"``)."""
+    (``kind="series"``, or ``level``; NaN on its first ``warm`` bars), or as a timetable that charges 0.3 on Mondays' first
+    hour (``"timetable"``)."""
     def rules(open: Price, high: Price, low: Price, close: Price) -> Orders:
-        slip = (close - close) + 0.05 if kind == "series" else mondays()
+        slip = (close - close) + level if kind == "series" else mondays()
+        slip = lag(slip, warm) if warm else slip
         return Orders(entry=weir.where(close > 0.0, side, 0.0),
                       costs=Costs(slippage=slip, half_spread=0.02, **SF.HAND_COSTS))
     return Strategy(rules, "hold", size=units(n), capital=capital)
@@ -978,6 +980,51 @@ class WalkForward(unittest.TestCase):
             pd.testing.assert_series_equal(a["returns"], b["returns"], check_exact=True)
             pd.testing.assert_series_equal(a["windows"]["switch_cost"], b["windows"]["switch_cost"],
                                            check_exact=True)
+
+    def test_each_side_of_a_switch_pays_its_own_picks_costs(self):
+        """A switch closes the old pick's position at the old pick's costs and opens the new one's at the new
+        pick's: a new pick whose series is still warming up (NaN) can't make the switch cost NaN (D4)."""
+        self.check_legs([{"side": 1.0, "n": 2.0, "warm": 0}, {"side": -1.0, "n": 1.0, "warm": 25}],
+                        [0, 1, 1, 0, 1, 0])
+        self.check_legs([{"side": 1.0, "n": 2.0, "level": 0.05}, {"side": -1.0, "n": 1.0, "level": 0.3},
+                         {"side": 1.0, "n": 3.0, "level": 0.3}], [0, 1, 2, 0, 1, None, 2])
+
+    def check_legs(self, settings, plan):
+        data = SF.hand_data()
+        close = data["close"].to_numpy()
+        c = SF.HAND_COSTS
+        for engine in ENGINES:
+            sw, wf = walk(series_hold, settings, plan, engine)
+            self.assertFalse(wf["returns"].isna().any())
+            prev, charged = None, 0
+            for k, row in wf["windows"].iterrows():
+                pick = None if pd.isna(row["pick"]) else int(row["pick"])
+                if k and pick != prev:
+                    b = data.index.get_loc(row["test_start"]) - 1
+                    pos = lambda i: sw.result(i).bars["position"].to_numpy()[b]  # noqa: E731
+                    eq = lambda i: sw.result(i).equity.to_numpy()[b]  # noqa: E731
+                    acct = eq(prev) if prev is not None else eq(pick)
+                    x_old = pos(prev) if prev is not None else 0.0
+                    x_new = pos(pick) * acct / eq(pick) if pick is not None else 0.0
+                    same_side = x_old and x_new and (x_old > 0) == (x_new > 0)
+                    close_q = max(abs(x_old) - abs(x_new), 0.0) if same_side else abs(x_old)
+                    open_q = max(abs(x_new) - abs(x_old), 0.0) if same_side else abs(x_new)
+                    want = Fraction(0)
+                    for q, sgn, i in ((close_q, -np.sign(x_old), prev), (open_q, np.sign(x_new), pick)):
+                        if q:
+                            a = Fraction(0.02) + Fraction(settings[i].get("level", 0.05))
+                            q = Fraction(q)
+                            fill = Fraction(close[b]) + int(sgn) * a
+                            want += q * fill * Fraction(c["commission_pct"] / 100.0) \
+                                + q * Fraction(c["commission_per_unit"]) + q * a
+                    if x_new != x_old:
+                        want += (2 if x_old and x_new and not same_side else 1) * Fraction(c["commission_per_order"])
+                    self.assertAlmostEqual(row["switch_cost"], float(want / Fraction(acct)),
+                                           delta=1e-15 + 1e-11 * float(want / Fraction(acct)),
+                                           msg=f"{engine} window {k}")
+                    charged += 1
+                prev = pick
+            self.assertGreaterEqual(charged, 3)
 
     def test_a_timetable_prices_the_switch_at_the_next_bars_start(self):
         settings = [{**s, "kind": "timetable"} for s in self.SETTINGS]
