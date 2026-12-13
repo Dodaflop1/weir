@@ -1,6 +1,6 @@
 # a version newer than this engine reads
-weir-ir 21
-writer weir-signals 21.0.0
+weir-ir 22
+writer weir-signals 22.0.0
 signal later
 inputs 0
 nodes 1
