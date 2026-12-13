@@ -126,8 +126,16 @@ PERCENT_COSTS_IR_VERSION = 21
 # mode), two args (the activation level, the offset) and two outputs
 # (`best_price`, `stop_floor`). A program with such a broker is written as IR
 # 22, with declaration lines, by `save()` and by `to_text()` alike, whatever
-# else it has; every other program keeps its version and its text.
+# else it has (unless it has cost series, IR 23); every other program keeps its
+# version and its text.
 MANAGEMENT_IR_VERSION = 22
+# IR 23 adds brokers with cost series (design 0039, phase 2): bit 10 of the flag word, ten params (the scale,
+# max_age, and each of slippage, half spread and their percents' kind and timetable), one arg per series field and
+# `t` with a timetable, and outputs (the value each field gives the bar's fills, and three counts). A timetable is
+# a `timetable <id> <lo> <hi> <bar> <nvalues> <noffsets> <nparts>` section after the calendar tables: its values,
+# the zone's UTC offset changes and its windows as parts of a local week. Such a program is IR 23 by `save()` and
+# `to_text()` alike, whatever else it has; every other program keeps its version and its text.
+COST_SERIES_IR_VERSION = 23
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -254,6 +262,10 @@ def _emit(nodes, lines: list, indent: str, tables=None) -> None:
         params = n.params
         if n.op == "tf" and params[5] >= 0.0:  # the process's table id -> the file's (design 0018, §5.2)
             params = params[:5] + (float(tables[int(params[5])]),)
+        if n.op == "broker" and engine_py.broker_cost_series(params):  # a timetable's id -> the file's (0039)
+            at = engine_py.broker_blocks(params)[engine_py.FLAG_COST_SERIES][0] + 3
+            params = tuple(float(tables[("timetable", int(x))]) if (i - at) % 2 == 0 and at <= i < at + 8
+                           and x >= 0.0 else x for i, x in enumerate(params))
         parts = [n.op, str(len(n.args)), *map(str, n.args), str(len(params)), *map(repr, params)]
         if n.gate is not None:
             parts += ["on", str(n.gate)]
@@ -343,13 +355,16 @@ class IR:
         expiry or cancel (design 0036) IR 19, one with an operator of design
         0040 (``%``, ``round``, ``valuewhen``, ...) IR 20, one with percent
         costs (design 0039) IR 21, one with trade management (design 0036,
-        phase 2) IR 22, and one with an event input (design 0023) IR 17
-        (unless it has a feature of IR 19 to 22), each with declaration lines,
+        phase 2) IR 22, one with costs as series or timetables (design 0039,
+        phase 2) IR 23, and one with an event input (design 0023) IR 17
+        (unless it has a feature of IR 19 to 23), each with declaration lines,
         whatever else it has."""
         if self.adjusted:
             raise ValueError("this program uses adjusted prices (design 0020), which only the Python engine runs "
                              "in phase 1: it has no IR text until phase 2 (IR 18)")
-        if self.management:
+        if self.cost_series:
+            lines = [f"weir-ir {COST_SERIES_IR_VERSION}", *self.declarations()]
+        elif self.management:
             lines = [f"weir-ir {MANAGEMENT_IR_VERSION}", *self.declarations()]
         elif self.percent_costs:
             lines = [f"weir-ir {PERCENT_COSTS_IR_VERSION}", *self.declarations()]
@@ -430,6 +445,9 @@ class IR:
             from .calendars import get_table
             for gid, local in tables.items():
                 lines += get_table(gid).encoding().lines(local)
+        for k, tt in enumerate(self.timetables):  # design 0039, §3.4: after the calendar tables
+            lines += tt.lines(k)
+            tables[("timetable", tt.id)] = k
         times = sum(ty.is_time for _, ty in self.inputs)
         for k, spec in enumerate(self.events):
             lines += _event_lines(k, spec, tables, times)
@@ -529,6 +547,23 @@ class IR:
     def entry_orders(self) -> bool:
         """Whether the program has a broker with stop entries, expiry or cancel (design 0036; IR 19)."""
         return any(n.op == "broker" and engine_py.broker_entry_orders(n.params) for n in self.walk())
+
+    @cached_property
+    def cost_series(self) -> bool:
+        """Whether the program has a broker with costs as series or timetables (design 0039, phase 2; IR 23)."""
+        return any(n.op == "broker" and engine_py.broker_cost_series(n.params) for n in self.walk())
+
+    @cached_property
+    def timetables(self) -> list:
+        """The cost timetables its brokers read (design 0039, §3.4), in order of first use."""
+        from .calendars import get_timetable
+        out = []
+        for n in self.walk():
+            if n.op == "broker" and engine_py.broker_cost_series(n.params):
+                for k, tid in engine_py.series_kinds(n.params):
+                    if k == engine_py.SERIES_TIMETABLE and get_timetable(tid) not in out:
+                        out.append(get_timetable(tid))
+        return out
 
     @cached_property
     def percent_costs(self) -> bool:
@@ -1603,11 +1638,13 @@ class Signal:
         (design 0022) IR 16, one with an event input (design 0023) IR 17, one
         with stop entries, expiry or cancel (design 0036) IR 19, one with an
         operator of design 0040 (``%``, ``round``, ``valuewhen``, ...) IR 20,
-        one with percent costs (design 0039) IR 21 and one with trade
-        management (design 0036, phase 2) IR 22, whatever else they have;
+        one with percent costs (design 0039) IR 21, one with trade management
+        (design 0036, phase 2) IR 22 and one with costs as series or
+        timetables (design 0039, phase 2) IR 23, whatever else they have;
         every other program is IR 7."""
         self._check_saveable()
-        version = (MANAGEMENT_IR_VERSION if self.ir.management
+        version = (COST_SERIES_IR_VERSION if self.ir.cost_series
+                   else MANAGEMENT_IR_VERSION if self.ir.management
                    else PERCENT_COSTS_IR_VERSION if self.ir.percent_costs
                    else OPERATORS_IR_VERSION if self.ir.operators_0040
                    else ENTRY_ORDERS_IR_VERSION if self.ir.entry_orders

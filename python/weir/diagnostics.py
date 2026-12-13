@@ -703,15 +703,21 @@ market-on-close), per unit and per fill, added to the absolute `slippage`
 and `half_spread`: 0.1 means 0.1%, and 1 basis point is 0.01. Each must be a
 finite number at least 0 and below 100. Today's fields (`slippage`,
 `half_spread`, their `_ticks`) are not judged by this code: a negative
-`slippage` is accepted and keeps meaning what it means."""
+`slippage` is accepted and keeps meaning what it means.
+
+With costs over time (design 0039, phase 2) it also refuses a series of the
+wrong unit (an absolute field takes a `Price` series on the strategy's
+prices, a percent field a `Ratio` in percent), a series or timetable given
+together with the same field's `_ticks`, and a `max_age` that isn't a whole
+number of bars from 1 to 2^32, or is given without a cost series."""
 
 EXPLANATIONS["W0247"] = """A cost combination not supported yet.
 
-A `@portfolio` refuses `slippage_pct=` and `half_spread_pct=` until its
-broker gets percent costs (design 0039, D11, phase 4): its cost solve prices
-every rebalance at once, and a cost that depends on the fill's price needs its
-own proof that the solve still converges. Give the portfolio's slippage and
-half spread as amounts for now."""
+A `@portfolio` refuses `slippage_pct=` and `half_spread_pct=`, costs as
+series or timetables and `max_age=` until its broker gets them (design 0039,
+D11, phase 4): its cost solve prices every rebalance at once, and a cost that
+depends on the fill's price needs its own proof that the solve still
+converges. Give the portfolio's slippage and half spread as amounts for now."""
 
 EXPLANATIONS["W0248"] = """Warning: a percent cost that looks like a fraction.
 
@@ -720,6 +726,60 @@ EXPLANATIONS["W0248"] = """Warning: a percent cost that looks like a fraction.
 tenth of a basis point) is more likely a fraction typed into a percent field
 (`0.0005` meant as 5 basis points, which is `0.05`). The strategy compiles
 and charges what was written; check the unit."""
+
+EXPLANATIONS["W0246"] = """An invalid cost timetable.
+
+`by_time(windows, default, tz=, calendar=, bar=)` (design 0039, D5) prices a
+cost by local time of day: `windows` is a list of `("HH:MM", "HH:MM", value)`
+or `("HH:MM", "HH:MM", value, "Mon-Fri")`, in the calendar's zone (or `tz=`),
+`[start, end)`, an end before the start crossing midnight. Windows may not
+overlap, every value and the default are finite and at least 0 (a percent
+field's below 100), and exactly one of `tz=` and `calendar=` is given. A
+timetable has at most 256 windows, and its calendar's range must lie within
+1970-01-01 to 2100-12-31 (`tz=` alone uses 1970 to 2099)."""
+
+EXPLANATIONS["W0249"] = """Costs given in the wrong place.
+
+A cost series exists only inside a strategy's rules, so a `Costs` holding one
+is returned as `Orders(costs=Costs(...))` (design 0039, D3). That `Costs`
+replaces the strategy's `costs=` whole, so the two can't both be given: put
+every cost (commission included) in `Orders(costs=)`."""
+
+EXPLANATIONS["W0970"] = """Runtime warning: invalid cost series values were held.
+
+A cost series value that is NaN, negative, infinite, or (for a percent field)
+100 or more, is invalid (design 0039, D4). The broker keeps the last valid
+value and counts the bar: the warning gives the number of bars held, the first
+one and the longest run. A missing cost is never treated as zero. Values
+before a series' first valid one are warm-up, not held (W0971)."""
+
+EXPLANATIONS["W0971"] = """Runtime warning: entries refused while a cost series had no value yet.
+
+No entry is placed until every cost series has had a valid value (design
+0039, D4): a `rolling_*` cost is NaN for its first bars. Exits always fill."""
+
+EXPLANATIONS["W0972"] = """Runtime warning: entries refused by `max_age`.
+
+`Costs(max_age=n)` opens no new trade while any cost series' latched value is
+more than `n` bars old (design 0039, D4), for a feed that may stop updating:
+a new entry is refused, and a resting entry placed earlier doesn't fill. It
+keeps resting (its `expire=` still counts) and can fill once the cost is
+fresh again. The warning counts the bars. Exits still fill, at the held
+value."""
+
+EXPLANATIONS["W0973"] = """Runtime warning: a cost timetable never matched a row.
+
+A timetable (design 0039, D5) prices each fill by its bar's start. No row's
+start fell in any window, so every fill paid the default: usually daily bars
+stamped at midnight, or bars stamped at their close. Stamp each bar at its
+start (design 0018, §3.6)."""
+
+EXPLANATIONS["W0974"] = """Runtime warning: a percent cost series that looks like a fraction.
+
+Every valid value of a `slippage_pct` or `half_spread_pct` series was
+positive and below 0.001 percent (a tenth of a basis point): more likely a
+fraction given as a percent. The fields are in percent: 0.1 means 0.1%, and 1
+basis point is 0.01 (design 0039, D1)."""
 
 EXPLANATIONS["W0909"] = """Runtime warning: base bars straddle a timeframe's bucket boundary.
 

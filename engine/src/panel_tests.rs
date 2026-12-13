@@ -73,6 +73,9 @@ pub(crate) fn read_golden(name: &str) -> (Program, Panel, Cells) {
 const GOLDENS: [&str; 12] = ["v7_panel_cs", "v7_panel_ticked", "v8_panel_strategy", "v9_portfolio", "v10_panel_reverse",
                              "v9_portfolio_lots", "v11_portfolio_ticks", "v15_capacity_panel", "v16_margin_panel",
                              "v19_entry_orders_panel", "v21_percent_costs_panel", "v22_trade_management_panel"];
+/// Panel goldens whose timetables cover only their own dates (design 0039, phase 2): checked by `check_goldens`,
+/// but not run on the random panels the others are (whose rows would fall outside those timetables).
+const DATED_GOLDENS: [&str; 1] = ["v23_cost_series_panel"];
 
 /// The batch schedule: (k, lanes, rows) outputs.
 pub(crate) fn batch(p: &Program, d: &Panel) -> Vec<f64> {
@@ -183,7 +186,7 @@ fn golden_mismatch(name: &str, d: &Panel, cells: &[(usize, usize, Vec<f64>)], go
 /// Every golden panel through both schedules, and the batch schedule on
 /// both layouts: the first mismatch, if any.
 pub(crate) fn check_goldens() -> Option<String> {
-    for name in GOLDENS {
+    for name in GOLDENS.iter().chain(&DATED_GOLDENS) {
         let (p, d, cells) = read_golden(name);
         if let Some(m) = golden_mismatch(name, &d, &cells, &batch(&p, &d)) {
             return Some(format!("backtest: {m}"));

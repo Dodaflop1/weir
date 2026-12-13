@@ -771,11 +771,11 @@ impl Program {
             }
         }
         for c in &inner.ir.tf {
-            for tab in &c.tables {
+            for (lo, hi) in c.ranges() {
                 for (row, &got) in columns[c.input].iter().enumerate() {
-                    if !tab.contains(got) {
+                    if !(lo <= got && got < hi) {
                         return Err(TickError::CalendarRange { input: c.input, lane: None, row: Some(row), got,
-                                                              lo: tab.lo, hi: tab.hi });
+                                                              lo, hi });
                     }
                 }
             }
@@ -809,12 +809,12 @@ impl Program {
         }
         // the range: the earliest row outside it, in time order (the lowest lane on a tie), as Python reports it
         for c in &inner.ir.tf {
-            for tab in &c.tables {
+            for (lo, hi) in c.ranges() {
                 let mut first: Option<(usize, usize, f64)> = None;
                 for lane in 0..lanes {
                     for (row, i) in lane_rows(lane) {
                         let got = columns[c.input][i];
-                        if !tab.contains(got) {
+                        if !(lo <= got && got < hi) {
                             let earlier = match first {
                                 Some((r, l, _)) => (row, lane) < (r, l),
                                 None => true,
@@ -828,7 +828,7 @@ impl Program {
                 }
                 if let Some((row, lane, got)) = first {
                     return Err(TickError::CalendarRange { input: c.input, lane: Some(lane), row: Some(row), got,
-                                                          lo: tab.lo, hi: tab.hi });
+                                                          lo, hi });
                 }
             }
         }
@@ -849,10 +849,10 @@ impl Program {
             }
         }
         for c in &inner.ir.tf {
-            for tab in &c.tables {
+            for (lo, hi) in c.ranges() {
                 let got = values[c.input];
-                if !tab.contains(got) {
-                    return Err(TickError::CalendarRange { input: c.input, lane, row: None, got, lo: tab.lo, hi: tab.hi });
+                if !(lo <= got && got < hi) {
+                    return Err(TickError::CalendarRange { input: c.input, lane, row: None, got, lo, hi });
                 }
             }
         }
@@ -1535,10 +1535,14 @@ impl fmt::Display for LoadError {
                 write!(f, "unsupported IR version {found}: this engine reads IR {min} to {max}")?;
                 let reserved = (*min..=*max).contains(found) && ir::RESERVED_VERSIONS.contains(found);
                 if reserved {
-                    // a number another design holds (IR 18): no released engine reads it yet
-                    let one = ir::RESERVED_VERSIONS.len() == 1;
-                    write!(f, " except {}, which {} reserved for {} this engine doesn't have yet",
-                           ir::RESERVED_VERSIONS.map(|v| v.to_string()).join(" and "),
+                    // numbers other designs hold (IR 18): no released engine reads them yet
+                    let v = ir::RESERVED_VERSIONS.map(|v| v.to_string());
+                    let listed = match v.split_last() {
+                        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+                        _ => v.join(""),
+                    };
+                    let one = v.len() == 1;
+                    write!(f, " except {listed}, which {} reserved for {} this engine doesn't have yet",
                            if one { "is" } else { "are" }, if one { "a design" } else { "designs" })?;
                 }
                 if let Some(w) = writer {

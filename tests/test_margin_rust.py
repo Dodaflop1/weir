@@ -304,10 +304,11 @@ class FlagWord(unittest.TestCase):
                             ("76", "bit 6, delay (design 0026), isn't in any IR"),
                             ("140", "bit 7, entry orders (design 0036), needs IR 19"),
                             ("268", "bit 8, percent costs (design 0039), needs IR 21"),
-                            ("524", "bit 9, trade management (design 0036), needs IR 22")):
+                            ("524", "bit 9, trade management (design 0036), needs IR 22"),
+                            ("1036", "bit 10, cost series (design 0039), needs IR 23")):
             with self.subTest(word=word):
                 self.assertIn(needs, self.refused(self.edited(17, word)))
-        self.assertIn("reserved bits (0x400)", self.refused(self.edited(17, "1036")))
+        self.assertIn("reserved bits (0x800)", self.refused(self.edited(17, "2060")))
 
     def test_counts_follow_the_word(self):
         # the word says margin and financing (11 more params): margin alone would need 6, so the line is wrong

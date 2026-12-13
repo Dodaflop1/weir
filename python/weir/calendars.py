@@ -979,6 +979,10 @@ def _concat(chunks):
 def range_error(name, row, t, table: Table) -> ValueError:
     lo, hi = table.bounds()
     where = "this update" if row is None else f"row {row}"
+    if table.kind == "timetable":
+        return ValueError(f"timestamp `{name}`: {where} ({_iso(t)}) is outside the {table.label} that prices this "
+                          f"strategy's costs, which covers {_iso(lo)} to {_iso(hi)}: give `by_time` a calendar whose "
+                          "range covers the data (`Calendar(..., start=, end=)`) (design 0039, D5)")
     return ValueError(f"timestamp `{name}`: {where} ({_iso(t)}) is outside the calendar of timeframe "
                       f"{table.label}, which covers {_iso(lo)} to {_iso(hi)}: a row there can't be put in a "
                       "bucket. Use a calendar whose range covers the data (`Calendar(..., start=, end=)`, or "
@@ -1194,4 +1198,277 @@ def table(spec, calendar="24/7", *, tz="UTC", hours="regular") -> Table:
     return resolve(calendar, tz).table(spec, hours=hours)
 
 
-__all__ = ["Calendar", "CalendarError", "Table", "table", "fx", "continuous", "resolve", "restamp_daily"]
+# --- design 0039, D5: costs by time of day -------------------------------------------
+# A timetable is two small tables, independent of how many days its calendar's range holds: the zone's UTC offset
+# from each change on (the offsets in force over the range), and its windows as one week of local time (each
+# window's weekdays laid out from Monday 00:00, a window crossing midnight running into the next day). An instant
+# `t` (µs) reads `local = t + offset(t)` (the offset by a binary search), its place in the week
+# `w = fmod(local + 3 days, 1 week)` (plus a week when negative; 1970-01-01 was a Thursday), and the interval of the
+# week holding `w` (another binary search): that window's value, else the default. Both engines do exactly these
+# float operations, so they agree bit for bit, and stay timezone-free: zones and DST are resolved here, once. An
+# instant's local time is a function of the instant, so a window that doesn't exist on a DST day (the skipped
+# hour) shrinks to the instants that do, and a repeated hour is in the window its local time names on both passes.
+WEEK_US = 7 * DAY_US
+EPOCH_WEEKDAY_US = 3 * DAY_US         # local naive µs + this is µs since a Monday 00:00
+TIMETABLE_FIRST = _dt.date(1970, 1, 1)
+TIMETABLE_LAST = _dt.date(2100, 12, 31)
+MAX_WINDOWS = 256                     # a timetable's windows (W0246 beyond): its week has at most 7 * 2 * 256 parts
+_OFFSETS: dict = {}                   # zone name -> (segment starts, offsets), µs, for 1969-2101
+_TIMETABLES: list = []
+_TIMETABLE_IDS: dict = {}
+
+
+def _zone_offsets(tz: str):
+    """``(a, o)``: the zone's UTC offset ``o[j]`` (µs) holds from ``a[j]`` to ``a[j + 1]`` (``a[0]`` is far in the
+    past), over 1969 to 2101: each change found day by day and placed to the second by bisection."""
+    got = _OFFSETS.get(tz)
+    if got is not None:
+        return got
+    z = zone(tz)
+    off = lambda u: int(_offset(u, z) // _US)  # noqa: E731
+    u = _us(_dt.datetime(1969, 1, 1, tzinfo=UTC))
+    end = _us(_dt.datetime(2102, 1, 1, tzinfo=UTC))
+    a, o = [-(1 << 62)], [off(u)]
+    while u < end:
+        nxt = u + DAY_US
+        if off(nxt) != o[-1]:
+            lo, hi = u // 1_000_000, nxt // 1_000_000  # seconds: changes fall on whole seconds
+            while hi - lo > 1:
+                mid = (lo + hi) // 2
+                if off(mid * 1_000_000) == o[-1]:
+                    lo = mid
+                else:
+                    hi = mid
+            a.append(hi * 1_000_000)
+            o.append(off(hi * 1_000_000))
+        u = nxt
+    got = _OFFSETS[tz] = (np.array(a, dtype=np.int64), np.array(o, dtype=np.int64))
+    return got
+
+
+def week_position(local):
+    """A local naive time (µs since the epoch, a float or an array) as µs since its week's Monday 00:00: ``fmod``,
+    exact, then a week added to a negative remainder (Rust's ``Timetable::week_position`` does the same)."""
+    r = np.fmod(np.asarray(local, dtype=np.float64) + float(EPOCH_WEEKDAY_US), float(WEEK_US))
+    return np.where(r < 0.0, r + float(WEEK_US), r)
+
+
+def _window_spec(w, i) -> tuple:
+    if not isinstance(w, (tuple, list)) or len(w) not in (3, 4):
+        raise CalendarError(f"window {i}: expected (start, end, value) or (start, end, value, weekdays), found {w!r}")
+    s, e = _tod(w[0], f"window {i} start"), _tod(w[1], f"window {i} end")
+    value = _cost_value(w[2], f"window {i}'s value")
+    wd = tuple(sorted(set(_weekdays(w[3])))) if len(w) == 4 else tuple(range(7))
+    if not wd:
+        raise CalendarError(f"window {i} has no weekday")
+    if s == e or s == _dt.timedelta(hours=24):
+        raise CalendarError(f"window {i} ({w[0]} to {w[1]}) is empty or starts at 24:00")
+    s_us, e_us = s // _US, e // _US
+    if e_us < s_us:
+        e_us += DAY_US                               # it crosses midnight
+    return s_us, e_us, wd, value
+
+
+def _cost_value(v, what) -> float:
+    if isinstance(v, bool) or not isinstance(v, (int, float, np.integer, np.floating)) or not 0.0 <= v < float("inf"):
+        raise CalendarError(f"{what} {v!r} must be a finite number at least 0 (a cost)")
+    return float(v) + 0.0                            # -0.0 is 0.0: equal inputs, equal text
+
+
+def _week_parts(specs) -> list:
+    """The windows as sorted, non-overlapping parts of one week: ``(start, end, index)`` in µs since Monday 00:00,
+    a part reaching past the week's end wrapping to its start; None if two windows overlap."""
+    parts = []
+    for idx, (s, e, wd, _) in enumerate(specs, start=1):
+        for d in wd:
+            a, b = d * DAY_US + s, d * DAY_US + e
+            if b <= WEEK_US:
+                parts.append((a, b, idx))
+            else:                                    # Sunday's crossing window runs into Monday
+                parts += [(a, WEEK_US, idx), (0, b - WEEK_US, idx)]
+    parts.sort()
+    for (a0, b0, _), (a1, _, _) in zip(parts, parts[1:]):
+        if a1 < b0:
+            return None
+    merged = []
+    for a, b, idx in parts:                          # one window's parts that touch (day after day) are one
+        if merged and merged[-1][2] == idx and merged[-1][1] == a:
+            merged[-1] = (merged[-1][0], b, idx)
+        else:
+            merged.append((a, b, idx))
+    return merged
+
+
+class TimeTable:
+    """A cost by time of day (design 0039, D5), from :func:`by_time`: a value for each window of local time, the
+    default between them. ``offsets`` are the zone's UTC offset changes over the calendar's range ``[lo, hi)``
+    (the first at ``lo``), ``week`` the windows as parts of one local week, both whole µs; ``values`` the default,
+    then each window's. Equal inputs are one timetable (equality, hashing, the same id, text and fingerprint). It
+    also serves as the range a backtest checks its timestamps against (``bounds``, ``contains``, ``check``)."""
+
+    __slots__ = ("windows", "default", "calendar", "tz", "bar_us", "values", "week", "offsets", "lo", "hi", "id",
+                 "key", "kind", "label", "_starts", "_part_starts")
+
+    def __init__(self, specs, default, calendar: Calendar, bar_us: int, tz=None):
+        self.windows = tuple(specs)                       # ((start µs, end µs, weekdays, value), ...)
+        self.default, self.calendar, self.tz, self.bar_us = default, calendar, tz, bar_us
+        self.values = (default,) + tuple(w[3] for w in specs)
+        self.week = tuple(_week_parts(specs))
+        z = zone(calendar.tz)
+        zero = _dt.timedelta(0)
+        self.lo = instant(calendar.start, zero, z)
+        self.hi = instant(calendar.end + _ONE_DAY, zero, z)
+        a, o = _zone_offsets(calendar.tz)
+        j = int(np.searchsorted(a, self.lo, side="right")) - 1
+        k = int(np.searchsorted(a, self.hi, side="left"))
+        self.offsets = ((self.lo, int(o[j])),) + tuple((int(a[i]), int(o[i])) for i in range(j + 1, k))
+        self._starts = [float(a) for a, _ in self.offsets]    # for `at`'s binary searches
+        self._part_starts = [float(p[0]) for p in self.week]
+        self.kind, self.label = "timetable", f"timetable on {calendar.name}"
+        self.key = ("timetable", calendar.key, tuple((s, e, wd) for s, e, wd, _ in specs), self.values, bar_us, tz)
+        i = _TIMETABLE_IDS.get(self.key)
+        if i is None:
+            i = _TIMETABLE_IDS[self.key] = len(_TIMETABLES)
+            _TIMETABLES.append(self)
+        self.id = i
+
+    def __eq__(self, other):
+        return isinstance(other, TimeTable) and other.key == self.key
+
+    def __hash__(self):
+        return hash(self.key)
+
+    def __repr__(self):
+        ws = []
+        for s, e, wd, v in self.windows:
+            end = _hhmm(e % DAY_US) if e != DAY_US else "24:00"
+            ws.append(f"({_hhmm(s)!r}, {end!r}, {v!r}"
+                      + ("" if len(wd) == 7 else ", " + repr(",".join(WEEKDAYS[d] for d in wd))) + ")")
+        where = f"tz={self.tz!r}" if self.tz is not None else f"calendar={self.calendar.name!r}"
+        bar = f", bar={self.bar_us}" if self.bar_us else ""
+        return f"by_time([{', '.join(ws)}], default={self.default!r}, {where}{bar})"
+
+    def lines(self, local_id: int) -> list:
+        """The IR lines (design 0039, §3.4): ``timetable <id> <lo> <hi> <bar> <values> <offsets> <parts>``, then
+        ``values ...``, one ``offset <from> <µs>`` line per offset change and one ``part <start> <end> <index>``
+        line per part of the week."""
+        out = [" ".join(map(str, ("timetable", local_id, self.lo, self.hi, self.bar_us, len(self.values),
+                                  len(self.offsets), len(self.week)))),
+               " ".join(["values", *map(repr, self.values)])]
+        out += [f"offset {a} {o}" for a, o in self.offsets]
+        out += [f"part {a} {b} {idx}" for a, b, idx in self.week]
+        return out
+
+    # -- the range a row's timestamp must be in (design 0018, D10) ---------------------
+    def bounds(self):
+        return float(self.lo), float(self.hi)
+
+    def contains(self, t: float) -> bool:
+        return self.lo <= t < self.hi
+
+    def check(self, us, name: str, labels=None) -> None:
+        """Raise ``ValueError`` naming the first timestamp outside ``[lo, hi)``."""
+        us = np.asarray(us, dtype=np.float64)
+        bad = np.flatnonzero((us < self.lo) | (us >= self.hi))
+        if len(bad):
+            j = int(bad[0])
+            raise range_error(name, j if labels is None else int(labels[j]), us[j], self)
+
+    # -- lookup --------------------------------------------------------------------------
+    def index(self, us) -> np.ndarray:
+        """Each instant's window index (0: the default), by the engines' arithmetic."""
+        us = np.asarray(us, dtype=np.float64)
+        starts = np.array([a for a, _ in self.offsets], dtype=np.float64)
+        offs = np.array([o for _, o in self.offsets], dtype=np.float64)
+        j = np.maximum(np.searchsorted(starts, us, side="right") - 1, 0)
+        w = week_position(us + offs[j])
+        if not self.week:
+            return np.zeros(us.shape, np.int64)
+        a = np.array([p[0] for p in self.week], dtype=np.float64)
+        b = np.array([p[1] for p in self.week], dtype=np.float64)
+        idx = np.array([p[2] for p in self.week], dtype=np.int64)
+        k = np.searchsorted(a, w, side="right") - 1
+        inside = (k >= 0) & (w < b[np.maximum(k, 0)])
+        return np.where(inside, idx[np.maximum(k, 0)], 0)
+
+    def value(self, us) -> np.ndarray:
+        """The value at each instant (µs): the window's that contains it, else the default."""
+        return np.asarray(self.values, dtype=np.float64)[self.index(us)]
+
+    def at(self, t: float) -> float:
+        """The value at one instant, as the brokers look it up (``index``'s arithmetic, without numpy)."""
+        import bisect
+        import math
+        j = max(bisect.bisect_right(self._starts, t) - 1, 0)
+        r = math.fmod((t + self.offsets[j][1]) + float(EPOCH_WEEKDAY_US), float(WEEK_US))
+        w = r + float(WEEK_US) if r < 0.0 else r
+        k = bisect.bisect_right(self._part_starts, w) - 1
+        if k >= 0 and w < self.week[k][1]:
+            return self.values[self.week[k][2]]
+        return self.default
+
+
+
+def _hhmm(us: int) -> str:
+    sec = int(us) // 1_000_000
+    h, m, s = sec // 3600, sec // 60 % 60, sec % 60
+    return f"{h:02d}:{m:02d}" + (f":{s:02d}" if s else "")
+
+
+def get_timetable(i: int) -> TimeTable:
+    """The timetable a broker names by its id (design 0039, §3.4)."""
+    return _TIMETABLES[int(i)]
+
+
+def by_time(windows, default, *, tz=None, calendar=None, bar=None) -> TimeTable:
+    """A cost by time of day (design 0039, D5), for any of ``Costs``' ``slippage``, ``half_spread``,
+    ``slippage_pct`` and ``half_spread_pct``, in that field's units.
+
+    ``windows`` is a list of ``(start, end, value)``, or ``(start, end, value, weekdays)``, with ``"HH:MM"``
+    local times: ``[start, end)``, ``end`` before ``start`` crossing midnight, ``weekdays`` such as
+    ``"Mon-Fri"`` (judged by the local date of the window's start). Windows may not overlap; at most 256.
+    ``default`` is the value outside every window. Give one of ``tz`` (a zone, for a 24/7 market: the range
+    1970-2099) or ``calendar`` (``"FX"``, an exchange code or a ``Calendar``, whose zone and range it uses; the
+    range must be within 1970-2100). The calendar's sessions and holidays don't matter: only its zone and range.
+
+    Every fill is priced at its bar's start, which is known before the bar opens; with ``bar=`` (the bar's
+    length, ``"5min"``), a market-on-close is priced at the bar's last instant instead. A window that doesn't
+    exist on a DST day shrinks to the instants that do, and a repeated hour belongs to the window its local
+    time names, on both passes. Invalid input is W0246."""
+    from .diagnostics import Diagnostic, WeirError, caller_loc
+    try:
+        if (tz is None) == (calendar is None):
+            raise CalendarError("give one of `tz=` (a 24/7 market) or `calendar=`")
+        cal = continuous(tz) if tz is not None else resolve(calendar)
+        if cal.start < TIMETABLE_FIRST or cal.end > TIMETABLE_LAST:
+            raise CalendarError(f"calendar {cal.name!r} covers {cal.start} to {cal.end}: a timetable's range must "
+                                f"be within {TIMETABLE_FIRST} to {TIMETABLE_LAST}",
+                                ["give a `Calendar(..., start=, end=)` within that range"])
+        if isinstance(windows, (str, bytes)) or not hasattr(windows, "__iter__"):
+            raise CalendarError(f"windows must be a list of (start, end, value), found {windows!r}")
+        specs = [_window_spec(w, i) for i, w in enumerate(windows)]
+        if not specs:
+            raise CalendarError("a timetable needs at least one window (a constant is just a number)")
+        if len(specs) > MAX_WINDOWS:
+            raise CalendarError(f"a timetable has at most {MAX_WINDOWS} windows, found {len(specs)}")
+        default = _cost_value(default, "default")
+        specs = sorted(specs, key=lambda w: (w[0], w[1], w[2]))
+        if _week_parts(specs) is None:
+            raise CalendarError("two windows overlap")
+        bar_us = 0
+        if bar is not None:
+            from .orders import _duration_us
+            try:
+                bar_us = _duration_us(bar, "bar")
+            except ValueError as e:
+                raise CalendarError(str(e)) from None
+    except CalendarError as e:
+        raise WeirError([Diagnostic("W0246", f"invalid timetable: {e}", caller_loc(), "by_time",
+                                    list(getattr(e, "hints", ())) or
+                                    ["by_time([(\"09:30\", \"09:45\", 0.03)], default=0.01, calendar=\"XNYS\") "
+                                     "(design 0039, D5)"])]) from None
+    return TimeTable(specs, default, cal, bar_us, tz)
+
+
+__all__ = ["Calendar", "CalendarError", "Table", "table", "fx", "continuous", "resolve", "restamp_daily",
+           "TimeTable", "by_time"]

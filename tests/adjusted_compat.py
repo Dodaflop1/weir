@@ -7,9 +7,10 @@ version, text, fingerprint, outputs, trades and snapshots on both engines
 (0020 D10, 0006 D2), and its compile errors their messages. ``digests()`` uses
 only what existed before phase 1, so the same code runs on the old and the new
 version. ``tests/fixtures/adjusted_compat.json`` holds the result on main
-before LUC-141 (``f8c1507``), generated once, never regenerated:
+before LUC-141, regenerated only when main itself changes an entry
+(last on ``471cfc4``, whose cost series reworded W0245 and W0247):
 
-    git worktree add /tmp/before f8c1507   # main before LUC-141
+    git worktree add /tmp/before 471cfc4   # main before LUC-141
     cp tests/adjusted_compat.py /tmp/before/tests/
     cd /tmp/before && python scripts/build_engine.py && python tests/adjusted_compat.py > adjusted_compat.json
 

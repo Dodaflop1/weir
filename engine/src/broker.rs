@@ -38,6 +38,13 @@
 //! more args (the activation level and the offset), two more outputs
 //! (`best_price`, `stop_floor`) and four more state values (the best price,
 //! the trail flag, the trail's decided distance, the floor).
+//! A broker with cost series (bit 10, design 0039 phase 2, IR 23) reads
+//! slippage, half spread and their percents as series latched at each close
+//! (§3.3 there) or as timetables looked up at each fill's bar start (§3.4):
+//! ten more params (the scale, `max_age`, and each field's kind and
+//! timetable), one arg per series field and `t` with a timetable, the values
+//! each field gives the bar's fills and three counts as outputs, and each
+//! series field's latch as state.
 //!
 //! On the tick path (design 0006, §4.2): no `unwrap`, `expect`, `panic!` or
 //! `unreachable!` (denied below); indexing is in range by construction (the
@@ -45,6 +52,7 @@
 //! sum is rounded on its own, as in Python.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
 
+use crate::calendar::Timetable;
 use crate::cs::{planted, Bug};
 use crate::kernels::{Overflow, TickScale, NAN, MAX_TICKS};
 use crate::snapshot::{Reader, SnapshotError, Writer};
@@ -52,10 +60,11 @@ use crate::snapshot::{Reader, SnapshotError, Writer};
 /// The width of `Broker::out`, every output a broker can have at its fixed
 /// position: 0016's 18, capacity's 4 (`O_CAPACITY`), margin's 5 (`O_MARGIN`),
 /// financing's 4 (`O_FINANCING`), entry orders' 3 (`O_ENTRY_ORDERS`), percent
-/// costs' 3 (`O_ADVERSE`) and, with capacity too, 3 more (`O_IMPACT`), and trade
-/// management's 2 (`O_MANAGEMENT`). `Broker::outputs` gives the broker's own
-/// `n_out` of them in the file's order.
-pub const N_OUT: usize = 42;
+/// costs' 3 (`O_ADVERSE`) and, with capacity too, 3 more (`O_IMPACT`), trade
+/// management's 2 (`O_MANAGEMENT`), then cost series' 4 values (`O_COSTS`) and
+/// 3 counts (`O_COST_COUNTS`). `Broker::outputs` gives the broker's own `n_out`
+/// of them in the file's order.
+pub const N_OUT: usize = 49;
 /// The outputs of a capacity broker (design 0021) without margin or financing.
 #[cfg(test)]
 pub const N_OUT_CAPACITY: usize = 22;
@@ -71,7 +80,7 @@ pub const N_ARGS_CAPACITY: usize = 14;
 /// The most args a broker can have (every block of design 0022's flag word
 /// that this engine runs): also the width of the row `step_with_overflow`
 /// reads, in the file's order.
-pub const N_ARGS_MAX: usize = N_ARGS + 3 + 2 + 3 + 2 + 2;
+pub const N_ARGS_MAX: usize = N_ARGS + 3 + 2 + 3 + 2 + 2 + 5;
 pub const N_PARAMS: usize = 15;
 /// The params of a capacity broker (design 0021, D13): the 15, the tick pair
 /// (`0 0` off a grid), the flag word, then max participation, `k` and the open
@@ -100,6 +109,10 @@ const O_ADVERSE: usize = 34;
 const O_IMPACT: usize = 37;
 /// Trade management's (design 0036, phase 2): `best_price`, `stop_floor`.
 const O_MANAGEMENT: usize = 40;
+/// Cost series' (design 0039, phase 2): the value each of slippage, half spread and their percents gives the bar's
+/// fills (the broker's own fields only), then `cost_held`, `cost_unseen`, `cost_stale`.
+const O_COSTS: usize = 42;
+const O_COST_COUNTS: usize = 46;
 
 // The fixed positions of each block's args in the row `step` reads after `Broker::arg_pos` placed them.
 const A_CAPACITY: usize = N_ARGS;
@@ -107,6 +120,8 @@ const A_MARGIN: usize = A_CAPACITY + 3;
 const A_FINANCING: usize = A_MARGIN + 2;
 const A_ENTRY_ORDERS: usize = A_FINANCING + 3;
 const A_MANAGEMENT: usize = A_ENTRY_ORDERS + 2;
+/// Cost series: each series field's series at `A_SERIES + field`, then `t` (`A_SERIES + 4`).
+const A_SERIES: usize = A_MANAGEMENT + 2;
 
 // exit_reason codes
 const STOP: f64 = 1.0;
@@ -140,9 +155,11 @@ pub(crate) const ENTRY_ORDERS_VERSION: u32 = 19;
 pub(crate) const PERCENT_COSTS_VERSION: u32 = 21;
 
 /// The first IR version with trade management (design 0036, phase 2): bit 9 of
-/// the broker flag word, and the newest this engine reads (`ir::MAX_VERSION`,
-/// which a test holds equal).
+/// the broker flag word.
 pub(crate) const MANAGEMENT_VERSION: u32 = 22;
+/// The first IR version with cost series (design 0039, phase 2): bit 10 of the broker flag word, and the newest
+/// this engine reads (`ir::MAX_VERSION`, which a test holds equal).
+pub(crate) const COST_SERIES_VERSION: u32 = 23;
 
 /// Bit 0 of the broker flag word (design 0022, §5.1): capacity (design 0021).
 pub(crate) const FLAG_CAPACITY: u64 = 1;
@@ -156,9 +173,11 @@ pub(crate) const FLAG_ENTRY_ORDERS: u64 = 128;
 pub(crate) const FLAG_PERCENT_COSTS: u64 = 256;
 /// Bit 9: trade management (design 0036, phase 2): fill-bar brackets, `trail()`, `Breakeven(moves="stop")`.
 pub(crate) const FLAG_MANAGEMENT: u64 = 512;
+/// Bit 10: cost series (design 0039, phase 2): costs as series or timetables, and `max_age`.
+pub(crate) const FLAG_COST_SERIES: u64 = 1024;
 /// The bits this engine runs.
-const FLAG_RUN: u64 =
-    FLAG_CAPACITY | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS | FLAG_PERCENT_COSTS | FLAG_MANAGEMENT;
+const FLAG_RUN: u64 = FLAG_CAPACITY | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS | FLAG_PERCENT_COSTS
+    | FLAG_MANAGEMENT | FLAG_COST_SERIES;
 
 /// The params each block this engine runs adds, in bit order (design 0022, §5.1).
 pub(crate) const CAPACITY_PARAMS: usize = 3;
@@ -167,12 +186,13 @@ pub(crate) const FINANCING_PARAMS: usize = 5;
 pub(crate) const ENTRY_ORDERS_PARAMS: usize = 2;
 pub(crate) const PERCENT_COSTS_PARAMS: usize = 4;
 pub(crate) const MANAGEMENT_PARAMS: usize = 5;
+pub(crate) const COST_SERIES_PARAMS: usize = 10;
 
 /// The bits of the broker flag word that designs have claimed (design 0022,
 /// §5.1; design 0026 claims bits 5 and 6, design 0036 bits 7 and 9, design
-/// 0039 bit 8), each with its block's name and the first IR version that has
-/// it (`None`: not yet assigned). Bits 10 to 52 are reserved and must be 0.
-pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 10] = [
+/// 0039 bits 8 and 10), each with its block's name and the first IR version
+/// that has it (`None`: not yet assigned). Bits 11 to 52 are reserved and must be 0.
+pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 11] = [
     (0, "capacity (design 0021)", Some(CAPACITY_VERSION)),
     (1, "split adjustment (design 0020)", Some(18)),
     (2, "margin (design 0022)", Some(MARGIN_VERSION)),
@@ -183,6 +203,7 @@ pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 10] = [
     (7, "entry orders (design 0036)", Some(ENTRY_ORDERS_VERSION)),
     (8, "percent costs (design 0039)", Some(PERCENT_COSTS_VERSION)),
     (9, "trade management (design 0036)", Some(MANAGEMENT_VERSION)),
+    (10, "cost series (design 0039)", Some(COST_SERIES_VERSION)),
 ];
 
 /// A flag word is a whole number below 2^53 (design 0022, §5.1).
@@ -218,7 +239,7 @@ pub(crate) fn parse_flag_word(token: &str, version: u32) -> Result<u64, String> 
         }
     }
     if rest != 0 {
-        return Err(format!("`broker`: flag word {word} sets reserved bits ({rest:#x}): bits 10 to 52 must be 0"));
+        return Err(format!("`broker`: flag word {word} sets reserved bits ({rest:#x}): bits 11 to 52 must be 0"));
     }
     Ok(word)
 }
@@ -229,7 +250,8 @@ pub(crate) fn flagged_params(flags: u64) -> usize {
     let mut n = N_PARAMS + 3;
     for (bit, count) in [(FLAG_CAPACITY, CAPACITY_PARAMS), (FLAG_MARGIN, MARGIN_PARAMS),
                          (FLAG_FINANCING, FINANCING_PARAMS), (FLAG_ENTRY_ORDERS, ENTRY_ORDERS_PARAMS),
-                         (FLAG_PERCENT_COSTS, PERCENT_COSTS_PARAMS), (FLAG_MANAGEMENT, MANAGEMENT_PARAMS)] {
+                         (FLAG_PERCENT_COSTS, PERCENT_COSTS_PARAMS), (FLAG_MANAGEMENT, MANAGEMENT_PARAMS),
+                         (FLAG_COST_SERIES, COST_SERIES_PARAMS)] {
         if flags & bit != 0 {
             n += count;
         }
@@ -460,8 +482,80 @@ impl Management {
     }
 }
 
+/// The kind of a field in the cost-series block (design 0039, phase 2): a constant (not in the block), a series
+/// in price units (or a percent), a series in tick counts, or a timetable.
+const KIND_SERIES: f64 = 1.0;
+const KIND_TICKS: f64 = 2.0;
+const KIND_TIMETABLE: f64 = 3.0;
+/// `max_age` is 0 (none) or a whole number of bars up to 2^32.
+const MAX_AGE_LIMIT: f64 = 4_294_967_296.0;
+
+/// A broker's cost-series block (design 0039, phase 2): the scale of its series and timetables (0026's stresses),
+/// `max_age` (0: none), and for slippage, half spread, slippage percent and half-spread percent, each one's kind
+/// and timetable.
+#[derive(Clone, Debug)]
+pub(crate) struct CostSeries {
+    scale: f64,
+    max_age: f64,
+    kinds: [f64; 4],
+    tables: [Option<Timetable>; 4],
+}
+
+impl CostSeries {
+    /// The ten params as written, checked as `engine_py.Broker` checks them, with the program's timetables (a
+    /// timetable field names one by its id; its values must suit the field: a percent below 100).
+    pub(crate) fn new(p: &[f64], timetables: &[Timetable]) -> Result<CostSeries, String> {
+        if p.len() != COST_SERIES_PARAMS {
+            return Err(format!("`broker`: the cost-series block has {COST_SERIES_PARAMS} params"));
+        }
+        let (scale, max_age) = (p[0], p[1]);
+        if !(scale >= 0.0 && scale.is_finite()) {
+            return Err(format!("`broker`: invalid cost scale {scale} (finite, at least 0)"));
+        }
+        if !(max_age == 0.0 || ((1.0..=MAX_AGE_LIMIT).contains(&max_age) && max_age.fract() == 0.0)) {
+            return Err(format!("`broker`: invalid max_age {max_age} (0 for none, else a whole number from 1 to 2^32)"));
+        }
+        let mut kinds = [0.0; 4];
+        let mut tables: [Option<Timetable>; 4] = [None, None, None, None];
+        for j in 0..4 {
+            let (k, id) = (p[2 + 2 * j], p[3 + 2 * j]);
+            let ok = match k {
+                KIND_TIMETABLE => id >= 0.0 && id.fract() == 0.0,
+                0.0 | KIND_SERIES => id == -1.0,
+                KIND_TICKS => id == -1.0 && j < 2,
+                _ => false,
+            };
+            if !ok {
+                return Err(format!("`broker`: invalid cost series kind {k} (timetable {id}) for field {j}"));
+            }
+            if k == KIND_TIMETABLE {
+                let tt = timetables.get(id as usize)
+                    .ok_or_else(|| format!("`broker`: timetable {id} is not defined"))?;
+                if j >= 2 && tt.values.iter().any(|v| *v >= 100.0) {
+                    return Err(format!("`broker`: timetable {id} has a percent of 100 or more"));
+                }
+                tables[j] = Some(tt.clone());
+            }
+            kinds[j] = k;
+        }
+        let series = kinds.iter().any(|k| *k == KIND_SERIES || *k == KIND_TICKS);
+        if max_age != 0.0 && !series {
+            return Err("`broker`: max_age without a cost series".into());
+        }
+        if kinds.iter().all(|k| *k == 0.0) {
+            return Err("`broker`: a cost-series block with no series or timetable".into());
+        }
+        Ok(CostSeries { scale, max_age, kinds, tables })
+    }
+
+    /// Whether a field is a timetable (so the broker reads `t`).
+    pub(crate) fn timetabled(&self) -> bool {
+        self.kinds.contains(&KIND_TIMETABLE)
+    }
+}
+
 /// The optional blocks of a broker (design 0022's flag word): each `None` when its bit is clear.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Blocks {
     pub capacity: Option<Capacity>,
     pub margin: Option<Margin>,
@@ -469,6 +563,7 @@ pub(crate) struct Blocks {
     pub entry_orders: Option<EntryOrders>,
     pub percent_costs: Option<PercentCosts>,
     pub management: Option<Management>,
+    pub cost_series: Option<CostSeries>,
 }
 
 /// Design 0021's §3.1 YEAR: borrow, carry accrue per year of 365.25 days (in µs).
@@ -506,6 +601,8 @@ pub struct Broker {
     two_exits: bool,
     /// Exits filled in the current step (0, 1 or 2): picks the slot (§3.1).
     exits: u8,
+    /// A market-on-close argument is given (param 14).
+    moc: bool,
     // params (see engine_py.py)
     policy: f64,
     size_mode: f64,
@@ -538,6 +635,19 @@ pub struct Broker {
     /// Design 0036, phase 2: trade management, and its block's params (all off without it).
     management: bool,
     mgmt: Management,
+    /// Design 0039: either cost bit (each fill's adverse move is an output; impact joins the round-up).
+    costbits: bool,
+    /// Design 0039, phase 2: cost series. Per field (slippage, half spread, their percents): its kind and its
+    /// timetable; the value latched at the last close with prices, whether one was ever valid, and the closes
+    /// with prices since (saved for series fields);
+    /// per step the values the bar's fills read (`v_bar`), a market-on-close's (`v_close`) and the current fill's.
+    series: Option<CostSeries>,
+    latched: [f64; 4],
+    seen: [bool; 4],
+    ages: [f64; 4],
+    v_bar: [f64; 4],
+    v_close: [f64; 4],
+    v_fill: [f64; 4],
     // state
     cash: f64,
     qty: f64,
@@ -747,7 +857,10 @@ impl Broker {
     /// margin and 3 with financing, in that order.
     pub(crate) fn with_blocks(args: &[usize], p: &[f64], tick: Option<TickScale>, blocks: Blocks)
                               -> Result<Broker, String> {
-        let Blocks { capacity, margin, financing, entry_orders, percent_costs, management } = blocks;
+        let no_blocks = blocks.capacity.is_none() && blocks.margin.is_none() && blocks.financing.is_none()
+            && blocks.entry_orders.is_none() && blocks.percent_costs.is_none() && blocks.management.is_none()
+            && blocks.cost_series.is_none();
+        let Blocks { capacity, margin, financing, entry_orders, percent_costs, management, cost_series } = blocks;
         let mut arg_pos = [0u8; N_ARGS_MAX];
         let mut n_args = 0;
         for (on, first, count) in [(true, 0, N_ARGS), (capacity.is_some(), A_CAPACITY, 3), (margin.is_some(), A_MARGIN, 2),
@@ -760,8 +873,24 @@ impl Broker {
                 }
             }
         }
+        if let Some(cs) = &cost_series {
+            // one arg per series field, then `t` with a timetable
+            for (j, k) in cs.kinds.iter().enumerate() {
+                if *k == KIND_SERIES || *k == KIND_TICKS {
+                    arg_pos[n_args] = (A_SERIES + j) as u8;
+                    n_args += 1;
+                }
+            }
+            if cs.timetabled() {
+                arg_pos[n_args] = (A_SERIES + 4) as u8;
+                n_args += 1;
+            }
+            if cs.kinds.contains(&KIND_TICKS) && tick.is_none() {
+                return Err("`broker`: a cost series in ticks needs a tick grid".into());
+            }
+        }
         if args.len() != n_args || p.len() != N_PARAMS {
-            return Err(if blocks == Blocks::default() {
+            return Err(if no_blocks {
                 format!("`broker` takes {N_ARGS} args and {N_PARAMS} params")
             } else if margin.is_none() && financing.is_none() {
                 format!("a capacity `broker` takes {N_ARGS_CAPACITY} args and {N_PARAMS_CAPACITY} params")
@@ -798,6 +927,7 @@ impl Broker {
             return Err("`broker`: costs must be whole ticks within ±2^53".into());
         }
         let (fsum, off) = percent_costs.map_or((0.0, 0.0), |c| (c.fs + c.fh, c.a_s + c.a_h));
+        let costbits = percent_costs.is_some() || cost_series.is_some();
         if tick.is_none() && percent_costs.map_or(false, |c| c.a_s != 0.0 || c.a_h != 0.0) {
             return Err("`broker`: off-grid constant costs need a tick grid".into());
         }
@@ -829,14 +959,26 @@ impl Broker {
         for (on, first, count) in [(true, 0, if two_exits { N_OUT_TWO_EXITS } else { N_OUT_ONE_EXIT }),
                                    (capacity.is_some(), O_CAPACITY, 4), (margin.is_some(), O_MARGIN, 5),
                                    (financing.is_some(), O_FINANCING, 4), (entry_orders.is_some(), O_ENTRY_ORDERS, 3),
-                                   (percent_costs.is_some(), O_ADVERSE, if two_exits { 3 } else { 2 }),
-                                   (percent_costs.is_some() && capacity.is_some(), O_IMPACT, 3),
+                                   (costbits, O_ADVERSE, if two_exits { 3 } else { 2 }),
+                                   (costbits && capacity.is_some(), O_IMPACT, 3),
                                    (management.is_some(), O_MANAGEMENT, 2)] {
             if on {
                 for k in 0..count {
                     out_pos[n_out] = (first + k) as u8;
                     n_out += 1;
                 }
+            }
+        }
+        if let Some(cs) = &cost_series {
+            for (j, k) in cs.kinds.iter().enumerate() {
+                if *k != 0.0 {
+                    out_pos[n_out] = (O_COSTS + j) as u8;
+                    n_out += 1;
+                }
+            }
+            for k in 0..3 {
+                out_pos[n_out] = (O_COST_COUNTS + k) as u8;
+                n_out += 1;
             }
         }
         let in_place = out_pos[..n_out].iter().enumerate().all(|(j, &k)| usize::from(k) == j);
@@ -855,6 +997,7 @@ impl Broker {
             in_place,
             two_exits,
             exits: 0,
+            moc: moc == 1.0,
             policy,
             size_mode: mode(p[1], 3.0, "size mode")?,
             size_value: p[2],
@@ -878,6 +1021,14 @@ impl Broker {
             off,
             management: management.is_some(),
             mgmt: management.unwrap_or_default(),
+            costbits,
+            series: cost_series,
+            latched: [NAN; 4],
+            seen: [false; 4],
+            ages: [0.0; 4],
+            v_bar: [0.0; 4],
+            v_close: [0.0; 4],
+            v_fill: [0.0; 4],
             cash: p[4],
             qty: 0.0,
             avg: NAN,
@@ -944,6 +1095,10 @@ impl Broker {
         if self.management && version < MANAGEMENT_VERSION {
             return Err(format!("`broker`: a broker with trade management (design 0036, phase 2) needs IR \
                                 {MANAGEMENT_VERSION} or later (this file is IR {version})"));
+        }
+        if self.series.is_some() && version < COST_SERIES_VERSION {
+            return Err(format!("`broker`: a broker with cost series (design 0039) needs IR {COST_SERIES_VERSION} or \
+                                later (this file is IR {version})"));
         }
         if self.percent && version < PERCENT_COSTS_VERSION {
             return Err(format!("`broker`: a broker with percent costs (design 0039) needs IR \
@@ -1109,9 +1264,20 @@ impl Broker {
     /// ±2^53 (NaN beyond).
     #[inline]
     fn adverse(&self, raw: f64, imp: f64, overflow: &mut Overflow, row: usize) -> f64 {
-        if !self.percent {
+        if !self.costbits {
             return self.adv;
         }
+        // design 0039, phase 2: `k * (S + H)` and `(fs_c + fh_c) + k * (fs_s + fh_s)` (§3.2); 0 and `fsum` without
+        // cost series, which are then left out so a program without them keeps its bits
+        let (ser, fsum) = match &self.series {
+            Some(cs) => {
+                let [s, h, fs, fh] = self.v_fill;
+                let k = if planted(Bug::ScaleOnConstants) { 1.0 } else { cs.scale };
+                let fsum = if planted(Bug::ScaleOnConstants) { cs.scale * self.fsum + (fs + fh) } else { self.fsum + k * (fs + fh) };
+                (Some(k * (s + h)), fsum)
+            }
+            None => (None, self.fsum),
+        };
         // the price a percent is of: |price(raw)| (planted bugs: the signed price, the price after the constant)
         let of = |r: f64| {
             if planted(Bug::PercentOfSignedPrice) {
@@ -1123,9 +1289,15 @@ impl Broker {
             }
         };
         match &self.tick {
-            None => self.adv + of(raw) * self.fsum,
+            None => match ser {
+                Some(ser) => (self.adv + ser) + of(raw) * fsum,
+                None => self.adv + of(raw) * fsum,
+            },
             Some(tick) => {
-                let x = self.off + of(self.price(raw)) * self.fsum;
+                let x = match ser {
+                    Some(ser) => (self.off + ser) + of(self.price(raw)) * fsum,
+                    None => self.off + of(self.price(raw)) * fsum,
+                };
                 let x = x + imp;
                 let n = if x > 0.0 {
                     if planted(Bug::CostRoundedDown) {
@@ -1247,11 +1419,11 @@ impl Broker {
         let part = if planted(Bug::NanImpactWithoutVolume) && (w.is_nan() || w <= 0.0) { NAN } else { part };
         // with percent costs, of |price(raw)| as a percent is (design 0039, D2), so it is always a cost (§3.7);
         // 0021's signed price otherwise, as before
-        let price = if self.percent { self.price(raw).abs() } else { self.price(raw) };
+        let price = if self.costbits { self.price(raw).abs() } else { self.price(raw) };
         let impact = price * (cap.k * part.sqrt());
         match &self.tick {
             // with percent costs, a tick grid rounds the impact with them, once (design 0039, D9)
-            Some(_) if self.percent && !planted(Bug::CostRoundedApart) => impact,
+            Some(_) if self.costbits && !planted(Bug::CostRoundedApart) => impact,
             Some(tick) if planted(Bug::ImpactNearestTick) => tick.price_to_ticks(impact, overflow, row),
             Some(tick) => tick.level_to_ticks(impact, true, overflow, row),
             None => impact,
@@ -1267,13 +1439,13 @@ impl Broker {
             if imp.is_nan() {
                 return (NAN, NAN);
             }
-            let off = if self.percent && !planted(Bug::CostRoundedApart) {
+            let off = if self.costbits && !planted(Bug::CostRoundedApart) {
                 let a = self.adverse(raw, imp, overflow, row);
                 if a.is_nan() {
                     return (NAN, NAN);
                 }
                 ticks(a)
-            } else if self.percent {
+            } else if self.costbits {
                 ticks(self.adverse(raw, 0.0, overflow, row)) + ticks(imp)
             } else {
                 ticks(self.adv) + ticks(imp)
@@ -1291,7 +1463,7 @@ impl Broker {
     fn impact_money(&self, q: f64, imp: f64) -> f64 {
         let weight = q.abs() * self.pv;
         match &self.tick {
-            Some(tick) if !self.percent => tick.money_move(weight, ticks(imp)),
+            Some(tick) if !self.costbits => tick.money_move(weight, ticks(imp)),
             _ => weight * imp,
         }
     }
@@ -1624,7 +1796,7 @@ impl Broker {
             }
             self.out[4] = fill;
             self.out[12] = q;
-            if self.percent {
+            if self.costbits {
                 self.out[O_ADVERSE] = adverse;
                 self.out[O_IMPACT] = imp;
             }
@@ -1687,7 +1859,7 @@ impl Broker {
     /// 15 the second). The impact columns exist only with capacity, and only they are read there.
     #[inline]
     fn adverse_out(&mut self, slot: usize, adverse: f64, imp: f64) {
-        if self.percent {
+        if self.costbits {
             let k = if slot == 5 { 1 } else { 2 };
             self.out[O_ADVERSE + k] = adverse;
             self.out[O_IMPACT + k] = imp;
@@ -1840,6 +2012,34 @@ impl Broker {
             w.f64(self.trail_d);
             w.f64(self.floor);
         }
+        for j in 0..4 {
+            if self.is_series(j) && !planted(Bug::CostLatchNotSaved) {
+                // design 0039, §3.3: each series field's latch
+                w.f64(self.latched[j]);
+                w.f64(self.ages[j]);
+                w.bool(self.seen[j]);
+            }
+        }
+    }
+
+    /// The node a cost timetable is looked up at (its `t` arg), if the broker has a timetable.
+    pub(crate) fn timetable_clock(&self) -> Option<usize> {
+        match &self.series {
+            Some(cs) if cs.timetabled() => self.args().last().copied(),
+            _ => None,
+        }
+    }
+
+    /// The ranges of its cost timetables, `[lo, hi)`.
+    pub(crate) fn timetable_ranges(&self) -> impl Iterator<Item = (f64, f64)> + '_ {
+        self.series.iter().flat_map(|cs| cs.tables.iter().flatten().map(|tt| (tt.lo, tt.hi)))
+    }
+
+    /// Whether field `j` (slippage, half spread, their percents) is given as a series (not a constant or a
+    /// timetable).
+    #[inline]
+    fn is_series(&self, j: usize) -> bool {
+        self.series.as_ref().map_or(false, |cs| cs.kinds[j] == KIND_SERIES || cs.kinds[j] == KIND_TICKS)
     }
 
     pub(crate) fn load(&mut self, r: &mut Reader) -> Result<(), SnapshotError> {
@@ -1881,6 +2081,18 @@ impl Broker {
             // design 0036, phase 2: the trail is on only for a broker with a trail (as Python checks)
             r.check(self.mgmt.trail || !self.trail_on, "a trail on a broker without one")?;
         }
+        for j in 0..4 {
+            if !self.is_series(j) || planted(Bug::CostLatchNotSaved) {
+                continue;
+            }
+            self.latched[j] = r.f64()?;
+            self.ages[j] = r.f64()?;
+            self.seen[j] = r.bool()?;
+            let (v, a) = (self.latched[j], self.ages[j]);
+            let ok = if self.seen[j] { v >= 0.0 && v.is_finite() && (j < 2 || v < 100.0) } else { v.is_nan() && a == 0.0 };
+            r.check(ok && (0.0..9_007_199_254_740_992.0).contains(&a) && a.fract() == 0.0,
+                    "a broker's cost latch out of range")?;
+        }
         Ok(())
     }
 
@@ -1911,7 +2123,8 @@ impl Broker {
     /// One bar, its args at their fixed positions (`A_*`).
     fn step_fixed(&mut self, a: &[f64; N_ARGS_MAX], overflow: &mut Overflow, row: usize) {
         let [o, h, l, c, entry, exit, stop_in, target_in, limit_in, on_close, be_in, open_ref, volume, delisting,
-             i_series, m_series, t, borrow_in, funding_in, trigger_in, cancel_in, act_in, off_in] = *a;
+             i_series, m_series, t, borrow_in, funding_in, trigger_in, cancel_in, act_in, off_in, s0, s1, s2, s3,
+             t_cost] = *a;
         let liq = if self.margin.is_some() { self.liq_level() } else { NAN };
         #[rustfmt::skip]
         let out = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target,
@@ -1924,9 +2137,20 @@ impl Broker {
                    // design 0039: entry_adverse, exit_adverse, exit2_adverse, then entry_impact, exit_impact, exit2_impact
                    NAN, NAN, NAN, NAN, NAN, NAN,
                    // design 0036, phase 2: best_price, stop_floor
-                   self.best, self.floor];
+                   self.best, self.floor,
+                   // design 0039, phase 2: the values the bar's fills read, then cost_held, cost_unseen, cost_stale
+                   NAN, NAN, NAN, NAN, 0.0, 0.0, 0.0];
         self.out = out;
         self.exits = 0;
+        if self.series.is_some() {
+            let now = [s0, s1, s2, s3];
+            self.v_bar = self.field_values(t_cost, false, now);
+            self.v_close = if self.moc { self.field_values(t_cost, true, now) } else { self.v_bar };
+            self.v_fill = self.v_bar;
+            for j in 0..4 {
+                self.out[O_COSTS + j] = if j >= 2 { self.v_bar[j] * 100.0 } else { self.v_bar[j] };
+            }
+        }
         if any_nan(&[o, h, l, c]) {
             self.out[9] = if self.pend_exit { 1.0 } else { 0.0 };
             if planted(Bug::ExpiryOnNanBars) && self.expire != 0.0 && self.rests() && self.age + 1.0 < self.expire {
@@ -1983,6 +2207,10 @@ impl Broker {
                 self.pend = 0.0;
             }
             u_open = self.qty;
+        } else if self.pend != 0.0 && self.qty == 0.0 && self.stale() && !planted(Bug::StaleRestFills) {
+            // design 0039, D4: while a cost is older than max_age a resting entry is a new trade that can't open:
+            // it keeps resting (its age still counts at the close), and the bar is counted (W0972)
+            self.out[O_COST_COUNTS + 2] = 1.0;
         } else if self.pend != 0.0 && self.qty == 0.0 {
             // a resting entry (a limit, a stop or a stop-limit): at the open on a gap (the open reference), else at
             // its level (the bar's volume)
@@ -2059,7 +2287,9 @@ impl Broker {
         // 2. the close: a delisting close is forced (D7)
         let moc = !on_close.is_nan() && on_close != 0.0;
         if moc && self.qty != 0.0 && !(planted(Bug::CloseSkippedAfterReversal) && self.exits == 1) {
+            self.v_fill = self.v_close;
             self.close(c, CLOSE, w_bar, delist, overflow, row);
+            self.v_fill = self.v_bar;
         }
 
         // design 0022, §3.2 step 4: financing, charged at the close
@@ -2175,6 +2405,10 @@ impl Broker {
                 self.drop_rest();
             }
         }
+        if self.series.is_some() {
+            // design 0039, §3.3: after every fill of the bar, before this close's requests
+            self.latch([s0, s1, s2, s3]);
+        }
         let resting_type = self.entry_type != 0.0 || self.stop_type != 0.0;
         let unborrowable = self.financing.is_some() && borrow_in.is_nan();
         if !entry.is_nan() && entry != 0.0 && !self.exiting {
@@ -2186,6 +2420,9 @@ impl Broker {
                 // design 0022 (D9): a NaN borrow rate at the decision close means the instrument can't be
                 // borrowed: the short entry is refused (a reversal too: the long is kept), and counted
                 self.out[O_REFUSED] = 1.0;
+            } else if self.series.is_some() && (resting_type || held == 0.0 || (self.policy == 1.0 && held != side))
+                && self.cost_refused() {
+                // design 0039, D4: no entry without a valid cost, nor with one older than max_age
             } else if resting_type {
                 // a limit, stop or stop-limit rests even while in a position, and fills once flat
                 self.place_rest(side, limit_in, trigger_in, stop_in, target_in, overflow, row);
@@ -2237,6 +2474,81 @@ impl Broker {
             self.out[O_MANAGEMENT] = self.best;
             self.out[O_MANAGEMENT + 1] = self.floor;
         }
+    }
+
+    // ------------------------------------------------ design 0039, phase 2: costs as series and timetables
+    /// (S, H, fs, fh) for this bar's fills (§3.3, §3.4): a series field's value latched at the last close (a
+    /// price, a tick count converted, or a percent as a fraction), a timetable's at the bar's start `t` (with
+    /// `at_end`, at its last instant, for a market-on-close with `bar=`), 0 for a constant field.
+    fn field_values(&self, t: f64, at_end: bool, now: [f64; 4]) -> [f64; 4] {
+        let mut out = [0.0; 4];
+        let Some(cs) = &self.series else { return out };
+        for j in 0..4 {
+            // a planted bug (design 0039, §8): the fill bar's own value, known only at its close
+            let latched = if planted(Bug::SeriesReadAtFillBar) { now[j] } else { self.latched[j] };
+            let v = match cs.kinds[j] {
+                KIND_SERIES => latched,
+                KIND_TICKS => match &self.tick {
+                    Some(tick) => tick.count_to_price(latched),
+                    None => NAN,
+                },
+                KIND_TIMETABLE => match &cs.tables[j] {
+                    Some(tt) if at_end && tt.bar != 0.0 => tt.value(t + (tt.bar - 1.0)),
+                    // a planted bug (design 0039, §8): every fill priced at its bar's end
+                    Some(tt) if planted(Bug::TimetableAtBarEnd) && tt.bar != 0.0 => tt.value(t + (tt.bar - 1.0)),
+                    Some(tt) => tt.value(t),
+                    None => NAN,
+                },
+                _ => continue,
+            };
+            out[j] = if j >= 2 { v / 100.0 } else { v };
+        }
+        out
+    }
+
+    /// At each close with prices, after the bar's fills (§3.3): each series field latches a valid value (finite,
+    /// at least 0, a percent below 100); an invalid one keeps the last valid value and ages it; before any valid
+    /// value nothing moves (warm-up).
+    fn latch(&mut self, v: [f64; 4]) {
+        let mut held = 0.0;
+        for (j, &x) in v.iter().enumerate() {
+            if !self.is_series(j) {
+                continue;
+            }
+            let valid = (0.0..f64::INFINITY).contains(&x) && (j < 2 || x < 100.0);
+            // a planted bug (design 0039, §8): an invalid value latched as 0
+            let (valid, x) = if planted(Bug::InvalidLatchedAsZero) && !valid { (true, 0.0) } else { (valid, x) };
+            if valid {
+                self.latched[j] = x;
+                self.seen[j] = true;
+                self.ages[j] = 0.0;
+            } else if self.seen[j] || planted(Bug::WarmupCountedAsHeld) {
+                self.ages[j] += 1.0;
+                held += 1.0;
+            }
+        }
+        self.out[O_COST_COUNTS] = held;
+    }
+
+    /// Whether this close's entry is refused (D4): a series field has had no valid value yet (W0971), or a
+    /// latched value is older than `max_age` (W0972); counted.
+    fn cost_refused(&mut self) -> bool {
+        if (0..4).any(|j| self.is_series(j) && !self.seen[j]) {
+            self.out[O_COST_COUNTS + 1] = 1.0;
+            return true;
+        }
+        if self.stale() {
+            self.out[O_COST_COUNTS + 2] = 1.0;
+            return true;
+        }
+        false
+    }
+
+    /// Whether a series field's latched value is older than `max_age` (D4); false without cost series.
+    #[inline]
+    fn stale(&self) -> bool {
+        let max_age = self.series.as_ref().map_or(0.0, |cs| cs.max_age);
+        max_age != 0.0 && (0..4).any(|j| self.is_series(j) && self.ages[j] > max_age)
     }
 
     // ------------------------------------------------ design 0036, phase 1: stop entries, expiry and cancel
@@ -2908,7 +3220,9 @@ mod tests {
         assert!(err("257", 19).contains("bit 8, percent costs (design 0039), needs IR 21 or later (this file is IR 19)"));
         assert!(err("513", 21)
             .contains("bit 9, trade management (design 0036), needs IR 22 or later (this file is IR 21)"));
-        assert!(err("1025", 22).contains("reserved bits (0x400)"));
+        assert!(err("1025", 22)
+            .contains("bit 10, cost series (design 0039), needs IR 23 or later (this file is IR 22)"));
+        assert!(err("2049", 23).contains("reserved bits (0x800)"));
         assert!(err(&format!("{}", (1u64 << 52) + 1), 15).contains("reserved"));
         for bad in ["0", "-1", "0.5", "9007199254740992", "1e300", "inf", "nan", "", "one"] {
             assert!(err(bad, 15).contains("flag word"), "{bad}");
@@ -3393,8 +3707,11 @@ mod tests {
                               financing: f.map(|f| Financing::new(&f).unwrap()),
                               entry_orders: EntryOrders::new(&[1.0, 3.0]).ok(),
                               percent_costs: PercentCosts::new(&[0.001, 0.0, 0.0, 0.0]).ok(),
-                              management: Management::new(&[1.0, 0.0, 0.0, 0.0, 0.0]).ok() };
-        let all = Broker::with_blocks(&[0; N_ARGS_MAX], &p, None, blocks).unwrap();
+                              management: Management::new(&[1.0, 0.0, 0.0, 0.0, 0.0]).ok(),
+                              // every field a series: all but the timetable clock's arg
+                              cost_series: CostSeries::new(&[1.0, 0.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0],
+                                                           &[]).ok() };
+        let all = Broker::with_blocks(&[0; N_ARGS_MAX - 1], &p, None, blocks).unwrap();
         assert_eq!((all.n_out(), all.in_place), (N_OUT, true));
     }
 
@@ -3436,7 +3753,8 @@ mod tests {
         assert!(err("140", 16).contains("bit 7, entry orders (design 0036), needs IR 19"));
         assert!(err("268", 16).contains("bit 8, percent costs (design 0039), needs IR 21"));
         assert!(err("524", 16).contains("bit 9, trade management (design 0036), needs IR 22"));
-        assert!(err("1036", 16).contains("reserved bits (0x400)"));
+        assert!(err("1036", 16).contains("bit 10, cost series (design 0039), needs IR 23"));
+        assert!(err("2060", 16).contains("reserved bits (0x800)"));
         assert_eq!(flagged_params(1), N_PARAMS_CAPACITY);
         assert_eq!((flagged_params(4), flagged_params(8), flagged_params(13)), (24, 23, 32));
     }
@@ -3894,6 +4212,151 @@ mod tests {
         }
     }
 
+    // ------------------------------------------------ design 0039, phase 2: cost series
+
+    /// A broker with a cost-series block: `kinds` per field (slippage, half spread, their percents; 1 a series),
+    /// the scale and `max_age`, and the constant percents `fs`, `fh` (a percent block when either is set).
+    fn sbroker(kinds: [f64; 4], scale: f64, max_age: f64, fs: f64, fh: f64) -> Broker {
+        let mut p = [scale, max_age, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0];
+        for (j, k) in kinds.iter().enumerate() {
+            p[2 + 2 * j] = *k;
+        }
+        let n = kinds.iter().filter(|k| **k == 1.0).count();
+        let blocks = Blocks { percent_costs: if fs != 0.0 || fh != 0.0 { PercentCosts::new(&[fs, fh, 0.0, 0.0]).ok() }
+                                             else { None },
+                              cost_series: Some(CostSeries::new(&p, &[]).unwrap()), ..Blocks::default() };
+        let mut one = pparams(0.01);
+        one[0] = 0.0; // the "ignore" policy
+        Broker::with_blocks(&vec![0; N_ARGS + n], &one, None, blocks).unwrap()
+    }
+
+    /// One bar: OHLC, the entry, an absolute stop, then the series values (in field order).
+    fn sbar(b: &mut Broker, px: f64, entry: f64, stop: f64, series: &[f64]) -> [f64; N_OUT] {
+        let mut row = vec![px, px, px, px, entry, 0.0, stop, NAN, NAN, 0.0, NAN];
+        row.extend_from_slice(series);
+        b.step(&row);
+        b.out
+    }
+
+    /// §3.3: a series read at a close prices the next bar's fills; invalid values are held (warm-up isn't);
+    /// warm-up and `max_age` refuse entries; the scale multiplies the series only.
+    fn series_hand_mismatch() -> Option<String> {
+        let check = |what: &str, got: f64, want: f64| (got != want).then(|| format!("{what}: {got} != {want}"));
+        // a slippage series: 0.02 at bar 0's close prices bar 1's entry; bar 1's own 0.5 waits for its close
+        let mut b = sbroker([1.0, 0.0, 0.0, 0.0], 1.0, 0.0, 0.0, 0.0);
+        sbar(&mut b, 10.0, 1.0, NAN, &[0.02]);
+        let out = sbar(&mut b, 10.0, 0.0, NAN, &[0.5]);
+        if let Some(m) = check("entry", out[4], 10.0 + (0.01 + 0.02))
+            .or_else(|| check("adverse", out[O_ADVERSE], 0.01 + 0.02))
+            .or_else(|| check("value", out[O_COSTS], 0.02)) {
+            return Some(m);
+        }
+        // warm-up: NaN, NaN refuse two entries and are not held; then NaN, -1, inf are held at 0.03
+        let mut b = sbroker([1.0, 0.0, 0.0, 0.0], 1.0, 0.0, 0.0, 0.0);
+        let (mut held, mut unseen) = (Vec::new(), Vec::new());
+        for v in [NAN, NAN, 0.03, NAN, -1.0, INF, 0.05] {
+            let out = sbar(&mut b, 10.0, if unseen.len() < 2 { 1.0 } else { 0.0 }, NAN, &[v]);
+            held.push(out[O_COST_COUNTS]);
+            unseen.push(out[O_COST_COUNTS + 1]);
+        }
+        if held != [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0] || unseen[..2] != [1.0, 1.0] {
+            return Some(format!("held {held:?}, unseen {unseen:?}"));
+        }
+        // max_age = 1: an entry decided with a value two closes old is refused; the stop still fills at it
+        let mut b = sbroker([1.0, 0.0, 0.0, 0.0], 1.0, 1.0, 0.0, 0.0);
+        sbar(&mut b, 10.0, 0.0, NAN, &[0.02]);
+        sbar(&mut b, 10.0, 0.0, NAN, &[NAN]);
+        let out = sbar(&mut b, 10.0, 1.0, NAN, &[NAN]);
+        if let Some(m) = check("stale", out[O_COST_COUNTS + 2], 1.0).or_else(|| check("pend", out[8], 0.0)) {
+            return Some(m);
+        }
+        let mut b = sbroker([1.0, 0.0, 0.0, 0.0], 1.0, 1.0, 0.0, 0.0);
+        sbar(&mut b, 10.0, 1.0, 9.0, &[0.02]);
+        sbar(&mut b, 10.0, 0.0, 9.0, &[NAN]);
+        sbar(&mut b, 10.0, 0.0, 9.0, &[NAN]);
+        let out = sbar(&mut b, 8.0, 0.0, 9.0, &[NAN]);
+        if let Some(m) = check("stop", out[5], 8.0 - (0.01 + 0.02)) {
+            return Some(m);
+        }
+        // max_age = 1 and a resting limit at 9: placed while fresh, held back on the two stale bars (counted),
+        // filled on the first bar after a fresh value, at that value
+        let blocks = Blocks { cost_series: CostSeries::new(&[1.0, 1.0, 0.0, -1.0, 1.0, -1.0, 0.0, -1.0, 0.0, -1.0], &[])
+                                  .ok(), ..Blocks::default() };
+        let mut p = pparams(0.0);
+        p[0] = 0.0;
+        p[12] = 1.0; // a limit entry
+        let mut b = Broker::with_blocks(&[0; N_ARGS + 1], &p, None, blocks).unwrap();
+        let (mut stale, mut filled) = (Vec::new(), Vec::new());
+        for (i, (low, h)) in [(10.0, 0.01), (9.5, NAN), (9.5, NAN), (8.0, NAN), (8.0, 0.02), (8.0, 0.02), (8.0, 0.02)]
+            .into_iter().enumerate() {
+            b.step(&[10.0, 10.0, low, 10.0, if i == 0 { 1.0 } else { 0.0 }, 0.0, NAN, NAN, 9.0, 0.0, NAN, h]);
+            stale.push(b.out[O_COST_COUNTS + 2]);
+            filled.push(b.out[4]);
+        }
+        if stale != [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0] || filled[5] != 9.0 + 0.02 || filled[..5].iter().any(|f| !f.is_nan()) {
+            return Some(format!("a stale resting entry: stale {stale:?}, fills {filled:?}"));
+        }
+        // the scale doubles the series (slippage and slippage percent), never the constant half-spread percent
+        let mut b = sbroker([1.0, 0.0, 1.0, 0.0], 2.0, 0.0, 0.0, 0.001);
+        sbar(&mut b, 100.0, 1.0, NAN, &[0.02, 0.1]);
+        let out = sbar(&mut b, 100.0, 0.0, NAN, &[0.02, 0.1]);
+        let want = (0.01 + 2.0 * (0.02 + 0.0)) + 100.0 * (0.001 + 2.0 * (0.1 / 100.0 + 0.0));
+        check("scaled", out[O_ADVERSE], want)
+    }
+
+    fn series_goldens_mismatch() -> Option<String> {
+        golden_mismatch("v23_cost_series")
+            .or_else(|| golden_split_mismatch("v23_cost_series", 7))
+            .or_else(crate::panel_tests::check_goldens)
+    }
+
+    #[test]
+    fn cost_series_hand_cases() {
+        assert_eq!(series_hand_mismatch(), None);
+    }
+
+    #[test]
+    fn the_cost_series_goldens_hold() {
+        assert_eq!(series_goldens_mismatch(), None);
+    }
+
+    #[test]
+    fn planted_cost_series_bugs_are_caught() {
+        for bug in [Bug::SeriesReadAtFillBar, Bug::InvalidLatchedAsZero, Bug::WarmupCountedAsHeld,
+                    Bug::ScaleOnConstants, Bug::StaleRestFills] {
+            crate::panel_tests::assert_caught(bug, series_hand_mismatch);
+        }
+        for bug in [Bug::SeriesReadAtFillBar, Bug::InvalidLatchedAsZero, Bug::TimetableAtBarEnd,
+                    Bug::CostLatchNotSaved] {
+            crate::panel_tests::assert_caught(bug, series_goldens_mismatch);
+        }
+    }
+
+    #[test]
+    fn cost_series_check_their_params() {
+        let ok = [1.0, 0.0, 1.0, -1.0, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0];
+        assert!(CostSeries::new(&ok, &[]).is_ok());
+        for (k, v) in [(0, -1.0), (0, INF), (1, 0.5), (1, -1.0), (2, 4.0), (2, 3.0), (3, 0.0), (6, 2.0)] {
+            let mut bad = ok;
+            bad[k] = v;
+            assert!(CostSeries::new(&bad, &[]).is_err(), "{k} {v}");
+        }
+        let none = [1.0, 0.0, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0];
+        assert!(CostSeries::new(&none, &[]).unwrap_err().contains("no series"));
+        let aged = [1.0, 3.0, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0, 3.0, 0.0];
+        assert!(CostSeries::new(&aged, &[]).is_err()); // timetable 0 is not defined (and max_age has no series)
+        // a series in ticks needs a grid
+        let ticks = Blocks { cost_series: CostSeries::new(&[1.0, 0.0, 2.0, -1.0, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0], &[])
+                                 .ok(), ..Blocks::default() };
+        assert!(Broker::with_blocks(&[0; N_ARGS + 1], &pparams(0.0), None, ticks.clone()).is_err());
+        assert!(Broker::with_blocks(&[0; N_ARGS + 1], &pparams(0.0), TickScale::new(1, 4), ticks).is_ok());
+        // the args follow the kinds; the version is IR 23
+        let b = sbroker([1.0, 1.0, 0.0, 1.0], 1.0, 0.0, 0.0, 0.0);
+        assert_eq!((b.args().len(), b.n_out()), (N_ARGS + 3, 15 + 2 + 3 + 3));
+        assert!(b.check_version(21).unwrap_err().contains("needs IR 23"));
+        assert!(b.check_version(23).is_ok());
+    }
+
     #[test]
     fn percent_costs_lay_out_their_params_and_outputs() {
         // no args; one output per slot, after every other block's
@@ -3922,7 +4385,7 @@ mod tests {
         }
         assert!(PercentCosts::new(&[0.0; 3]).is_err());
         let off_grid = Blocks { percent_costs: PercentCosts::new(&[0.0, 0.0, 0.1, 0.0]).ok(), ..Blocks::default() };
-        assert!(Broker::with_blocks(&[0; N_ARGS], &one, None, off_grid).is_err());
+        assert!(Broker::with_blocks(&[0; N_ARGS], &one, None, off_grid.clone()).is_err());
         assert!(Broker::with_blocks(&[0; N_ARGS], &one, TickScale::new(1, 4), off_grid).is_ok());
         assert!(b.check_version(19).unwrap_err().contains("needs IR 21"));
         assert!(b.check_version(21).is_ok());
@@ -3934,8 +4397,22 @@ mod tests {
         assert_eq!(parse_flag_word("397", 21), Ok(397));
         assert!(parse_flag_word("256", 19).unwrap_err().contains("needs IR 21"));
         assert!(parse_flag_word("512", 21).unwrap_err().contains("needs IR 22"));
-        assert!(parse_flag_word("1024", 21).unwrap_err().contains("bits 10 to 52"));
+        assert!(parse_flag_word("1024", 22).unwrap_err().contains("needs IR 23"));
+        assert!(parse_flag_word("2048", 23).unwrap_err().contains("bits 11 to 52"));
         assert_eq!(flagged_params(256), N_PARAMS + 3 + 4);
+    }
+
+    #[test]
+    fn the_flag_word_at_ir_23() {
+        assert_eq!(crate::ir::MAX_VERSION, COST_SERIES_VERSION);
+        assert_eq!(parse_flag_word("1024", 23), Ok(1024));
+        assert_eq!(parse_flag_word("1280", 23), Ok(1280));
+        assert!(parse_flag_word("1024", 21).unwrap_err().contains("needs IR 23"));
+        assert_eq!(parse_flag_word("1536", 23), Ok(1536)); // with trade management (bit 9)
+        assert!(parse_flag_word("2048", 23).unwrap_err().contains("bits 11 to 52"));
+        assert_eq!(flagged_params(1024), N_PARAMS + 3 + 10);
+        assert_eq!(flagged_params(1280), N_PARAMS + 3 + 4 + 10);
+        assert_eq!(flagged_params(1536), N_PARAMS + 3 + 5 + 10);
     }
 
     #[test]
@@ -4232,10 +4709,10 @@ mod tests {
 
     #[test]
     fn the_flag_word_at_ir_22() {
-        assert_eq!(crate::ir::MAX_VERSION, MANAGEMENT_VERSION);
+        assert_eq!((MANAGEMENT_VERSION, crate::ir::MAX_VERSION), (22, COST_SERIES_VERSION));
         assert_eq!(parse_flag_word("512", 22), Ok(512));
         assert_eq!(parse_flag_word("909", 22), Ok(909));
-        assert!(parse_flag_word("1024", 22).unwrap_err().contains("bits 10 to 52"));
+        assert!(parse_flag_word("1024", 22).unwrap_err().contains("needs IR 23"));
         assert_eq!(flagged_params(512), N_PARAMS + 3 + 5);
         assert_eq!(flagged_params(909), N_PARAMS + 3 + 3 + 6 + 5 + 2 + 4 + 5);
     }
