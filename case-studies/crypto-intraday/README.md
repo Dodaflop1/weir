@@ -215,7 +215,7 @@ A perpetual future's funding rate is the clearest case of data with two times. B
 | ETH | **naive: labelled by the period it covers** | **+2.31** (+1.17 to +3.44) | +1,352% |
 
 - **Correctly timed, the filter is worth nothing.** It is in the market about 41% of the time with about 190 entries, and loses to holding on both coins. Joined on the period, ETH's interval excludes zero and BTC's almost does: the naive join turns a useless filter into a strategy that looks good.
-- **The numbers match design 0023's prototype,** which estimated them outside Weir in return space (BTC +0.08, +0.05 and +1.09; ETH +0.31, +0.39 and +2.20). The small differences come from the broker: it charges each settlement at its mark price and compounds.
+- **The numbers match design 0023's prototype,** which estimated them outside Weir in return space (BTC +0.08, +0.05 and +1.09; ETH +0.31, +0.39 and +2.20; data: Binance Vision, CC BY-NC-SA 4.0). The small differences come from the broker: it charges each settlement at its mark price and compounds.
 - **About a third of Binance's settlement times are a few milliseconds after the hour** (08:00:00.008). Weir uses them as published: such a settlement is seen by the 08:00–09:00 bar, one bar after a settlement at exactly 08:00, and `res.events["funding"]` shows the bar for each one. That is why `at_open`, which waits for the next bar's open, differs only slightly.
 - **The funding charged from the event input equals `weir.margin.funding_per_bar`** on every bar of both symbols, bit for bit: the check design 0022 set for the switch to events.
 

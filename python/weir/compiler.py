@@ -1216,8 +1216,8 @@ class Signal:
         return out
 
     def _event_rows_later(self, layout):
-        """``res.events``, computed when first read: only what it needs is kept, and nothing in it can fail a
-        backtest."""
+        """``res.events``, computed when first read, so nothing in it can fail a backtest. The result keeps what
+        it needs: the event tables, the rows' times, and on a panel each row's lane and the grid."""
         if layout.events is None:
             return None
         times = {decl.t_input for _, decl in self.event_inputs}

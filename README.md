@@ -536,17 +536,17 @@ res.events["funding"]                                    # the bar on which each
 - **Counting in events, not bars.** `lag(funding.rate, 3)` is the rate three payments ago, however many bars that spans. You can also read `age` (time since the last event), `count`, `arrived`, `new_sum` (the total of the events that arrived on this bar), and for revised reports `first`, `latest` and `period_ago`.
 - **`res.events`** lists every event with the bar on which it became visible (`signal.event_rows(...)` for a signal). Check it first when a backtest looks too good.
 - **Funding** for a perpetual is charged straight from the payments, as above, with exactly the result of `weir.margin.funding_per_bar`.
-- It runs on the Python engine, for one instrument or many, in backtests and live. The Rust engine comes with phase 3.
+- It runs on the Python engine, for one instrument or many, in backtests and live. The fast Rust engine doesn't run event inputs yet, and parameter sweeps don't take them yet.
 
 ### Dates, time stamps and the common traps
 
 Weir enforces the timing once the time stamps and the declaration are right. It can't tell whether a stamp is honest, so these are yours to get right:
 
-- **A date is not a time.** `pd.to_datetime("2024-10-24")` is midnight, so a report published after that day's close is seen all day before it came out. Keep dates as dates and declare what they mean: `Events(..., dates="end", tz="America/New_York")` reads a date as the end of that day in New York. A column of dates without it is refused; a column whose times are all at midnight is flagged (W0918), since Weir can't tell a date from a real midnight.
+- **A date is not a time.** `pd.to_datetime("2024-10-24")` is midnight, so a report published after that day's close is seen all day before it came out. Keep dates as dates and declare what they mean: `Events(..., dates="end", tz="America/New_York")` reads a date as the end of that day in New York. A column of dates without it is refused; a column of several times, all at midnight, is flagged (W0918), since Weir can't tell a date from a real midnight.
 - **A 16:00 stamp on a value published at 16:15.** The VIX and index options close at 16:15 New York time, after stocks. Stamped 16:00, the value leaks into the 16:00 bar. Stamp the real time, or use `dates="end"`.
 - **Daily stock bars end at the close, not at midnight.** Declare `bar="session", calendar="XNYS"` (holidays and half days need `pip install weir-signals[calendars]`), and stamp each day's bar at its open with `weir.calendars.restamp_daily(bars, "XNYS")`. A report at 16:05 on day D is then seen on day D+1's bar and fills at the open of D+2, as it would live.
 - **Restated figures.** A vendor's "latest" table holds revised figures stamped with the first report's date. Say which kind of table you have: `vintage="pit"` (each revision is a later row) or `vintage="restated"`, whose values can't reach an order (W0220) unless you opt in with `restated="allow"`, which marks every result as not point in time.
-- Vendors' times are used as given, never rounded, and `bar=` must be the bars' real length (closer bars are refused).
+- Vendors' times are used as given, never rounded. `bar=` must be the bars' real length: bars closer together than `bar=` are refused, but a `bar=` shorter than the real spacing can't be detected, so getting it right is yours.
 
 ### Live
 
@@ -560,7 +560,7 @@ step = live.update(t=bar_t, open=..., high=..., low=..., close=...)  # sees it i
 - Call `update` once the bar has ended; if the clock says it came early, Weir warns (W0919).
 - An event that arrives too late for its bar is applied at the next bar and reported (W0917), never dropped. For a strategy that reads `at_open`, an event pushed after its bar opened is late too.
 - `backtest(live.log, funding=live.event_log["funding"])` reproduces the live run exactly, and snapshots keep events still waiting.
-- A live panel refuses instruments whose bars start at different times when the strategy reads `at_open` of a `scope="global"` input; a backtest allows them.
+- With a `scope="global"` input, the instruments in one live update must end their bars at the same time, and also start them at the same time if the strategy reads `at_open`; otherwise that update is refused. A backtest has no such rule.
 
 ### Signals from option markets: the VIX
 
