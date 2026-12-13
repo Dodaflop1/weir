@@ -25,7 +25,12 @@ A program main refuses to save records the refusal's codes under ``saved``
 (``refused W0501``). Data are integer random walks over 1024 and timestamps
 whole microseconds, so the digests are the same bits on every machine;
 snapshot digests make NaNs canonical, and programs with ``log`` / ``exp`` /
-``pow`` record only their texts.
+``pow`` record only their texts. Output digests write every NaN as the
+positive quiet NaN before hashing (``_bars``), as LUC-137's engines do since
+``d4d67f8``, which reached main while LUC-119 was built: the fixture was
+recorded again on ``471cfc4`` with that digest, the same code. Against the
+first recording, only ``time3``'s two output digests changed (its output holds
+a negative NaN on main before LUC-137).
 """
 
 import json
@@ -200,6 +205,12 @@ def _outputs(s, res) -> np.ndarray:
     return np.asarray(res, dtype=float)
 
 
+def _bars(x) -> str:
+    """``_sha`` of outputs, every NaN written as the positive quiet NaN (LUC-137's output rule)."""
+    a = np.asarray(x, dtype=np.float64)
+    return _sha(np.where(np.isnan(a), np.nan, a))
+
+
 def digests() -> dict:
     engines = ["python", "rust"] if weir.engine() == "rust" else ["python"]
     out = {}
@@ -223,7 +234,7 @@ def digests() -> dict:
             single = "inst" not in (df.index.names or [])
             for engine in engines:
                 res = s.backtest(df, engine=engine)
-                d[f"bars_{engine}"] = _sha(_outputs(s, res))
+                d[f"bars_{engine}"] = _bars(_outputs(s, res))
                 if hasattr(res, "trades"):
                     d[f"trades_{engine}"] = _trades(res.trades)
                 if single and len(df) > 1:

@@ -6758,8 +6758,8 @@
   "version": null
  },
  "time3": {
-  "bars_python": "4c1816d5c558a713271627599c7b48e31e39a5405700e9d13f67fb2f770343bc",
-  "bars_rust": "4c1816d5c558a713271627599c7b48e31e39a5405700e9d13f67fb2f770343bc",
+  "bars_python": "c82f6b7deefeb2ff0714b9bebd007f47d145b4b75af86d9c042e3aab83cfd1c0",
+  "bars_rust": "c82f6b7deefeb2ff0714b9bebd007f47d145b4b75af86d9c042e3aab83cfd1c0",
   "fingerprint": "530418d193af5f59",
   "saved": "refused W0501",
   "snapshot_python": "63b3ec749473563f14d0fbdcd8991ea3dd4357d4ada735c567b6fd58cc2b5434",
