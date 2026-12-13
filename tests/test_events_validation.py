@@ -66,7 +66,7 @@ def brute(t, bar, e):
     """(visible row, at_open row) for each effective time ``e``: -1 for none."""
     vis = [next((i for i, ti in enumerate(t) if ti + bar >= x), -1) for x in e]
     opn = [next((i for i, ti in enumerate(t) if ti >= x), -1) for x in e]
-    return np.array(vis), np.array(opn)
+    return np.array(vis, dtype=np.int64), np.array(opn, dtype=np.int64)
 
 
 def per_row(index_times, rows_times):
@@ -118,28 +118,20 @@ class ResEvents(unittest.TestCase):
                 out = quiet(sig.backtest, df, ev=ev)
                 with self.subTest(seed=seed, scope=scope):
                     if scope == "global":
-                        self.assertNotIn("instrument", vis)
-                        self.assertEqual(len(vis), len(ev))
-                        # every instrument present at a row sees the events on that timestamp (its first row
-                        # at or after it, for one absent then): compare instrument by instrument
-                        for inst in names:
-                            rows = df.xs(inst, level=1).index
-                            if not len(rows):
-                                continue
-                            first = np.searchsorted(us(rows), us(vis["visible_on"].dropna()), side="left")
-                            want = np.bincount(first[first < len(rows)], minlength=len(rows)).astype(float)
-                            got = out.xs(inst, level=1)["new"].to_numpy()
-                            # events before an instrument's first row are all visible on it (D7)
-                            self.assertTrue(np.array_equal(got, want), inst)
+                        # one row per event and instrument with rows: each sees it on its own rows (D7)
+                        present = [n for n in names if (df.index.get_level_values(1) == n).any()]
+                        self.assertEqual(len(vis), len(ev) * len(present))
+                        self.assertEqual(sorted(vis["row"]), sorted(list(range(len(ev))) * len(present)))
                     else:
                         self.assertEqual(sorted(vis["row"]), sorted(np.flatnonzero(ev["instrument"] != "ZZ")))
-                        for inst in names:
-                            mine = vis[vis["instrument"] == inst]
-                            got = out.xs(inst, level=1)
-                            idx = got.index
-                            self.assertTrue(np.array_equal(got["new"].to_numpy(), per_row(idx, mine["visible_on"])))
-                            self.assertTrue(np.array_equal(got["new_open"].to_numpy(),
-                                                           per_row(idx, mine["at_open_on"])))
+                    for inst in names:
+                        if not (df.index.get_level_values(1) == inst).any():
+                            continue
+                        mine = vis[vis["instrument"] == inst]
+                        got = out.xs(inst, level=1)
+                        self.assertTrue(np.array_equal(got["new"].to_numpy(), per_row(got.index, mine["visible_on"])))
+                        self.assertTrue(np.array_equal(got["new_open"].to_numpy(),
+                                                       per_row(got.index, mine["at_open_on"])))
 
     def test_strategies_and_portfolios_give_the_same_frame(self):
         rng = np.random.default_rng(5)
@@ -172,6 +164,39 @@ class ResEvents(unittest.TestCase):
             return Orders(entry=where(close > 0.0, 1.0, 0.0))
         self.assertEqual(quiet(plain.backtest, bars).events, {})
         self.assertEqual(plain.event_rows(bars), {})
+
+    def test_a_global_input_on_instruments_whose_bars_start_at_different_times(self):
+        """A on the hour, B on the half hour, `bar="1h"`: a backtest allows it, and `res.events` must not break it.
+        Each instrument sees a global event on its own rows."""
+        t0 = pd.Timestamp("2024-01-01", tz="UTC")
+        a = pd.DataFrame({"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0},
+                         index=pd.date_range(t0, periods=24, freq="1h", name="t"))
+        b = a.copy()
+        b.index = a.index + pd.Timedelta(minutes=30)
+        long = pd.concat({"A": a, "B": b}, names=["inst"]).swaplevel().sort_index()
+        ev = pd.DataFrame({"known_at": [t0 + pd.Timedelta(hours=2, minutes=10)], "a": [1.0]})
+
+        @strategy(size=percent_of_equity(40), sleeves=2)
+        def s(t: Time, open: Price, high: Price, low: Price, close: Price,
+              ev: Events(a=Ratio, bar="1h", scope="global")) -> Orders:
+            return Orders(entry=where(ev.a > 0.0, 1.0, 0.0), exit=ev.a < 0.0)
+
+        @portfolio
+        def p(t: Time, open: Price, close: Price, ev: Events(a=Ratio, bar="1h", scope="global")) -> Weights:
+            return Weights(where(ev.a > 0.0, 0.4, 0.0))
+
+        sig = counts_signal("1h", scope="global")
+        # A's 01:00 bar ends at 02:00, before 02:10, so A sees it on its 02:00 bar; B's 01:30 bar ends at 02:30
+        want = pd.DataFrame({"instrument": ["A", "B"],
+                             "visible_on": [t0 + pd.Timedelta(hours=2), t0 + pd.Timedelta(hours=1, minutes=30)]})
+        for res in (quiet(s.backtest, long, ev=ev), quiet(p.backtest, long[["open", "close"]], ev=ev)):
+            got = res.events["ev"]
+            self.assertEqual(list(got["instrument"]), ["A", "B"])
+            self.assertEqual(list(got["visible_on"]), list(want["visible_on"]))
+        out = quiet(sig.backtest, long.assign(x=1.0), ev=ev)
+        for inst, at in zip(want["instrument"], want["visible_on"]):
+            new = out.xs(inst, level=1)["new"]
+            self.assertEqual(list(new[new > 0].index), [at])
 
     def test_a_vix_close_acts_two_sessions_later(self):
         """0041's lag: day D's close, read with dates="end" (or stamped 16:15), is visible on the next session's

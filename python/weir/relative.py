@@ -89,7 +89,10 @@ class Tables:
         the next open) and ``at_open_on`` (what ``at_open`` and ``exit_on_close`` read), with ``known_at``,
         ``effective_at`` and ``row`` (its row in the table passed). Empty without event inputs. See
         ``weir.events.visibility``."""
-        return getattr(self, "_events", None) or {}
+        if not hasattr(self, "_events"):
+            later = getattr(self, "_events_later", None)
+            self._events = later() if later is not None else {}
+        return self._events
 
     def by_year(self, benchmark=None, periods=252, freq="B"):
         """One row per calendar year (in the equity's time zone), cut at the bars' own timestamps:

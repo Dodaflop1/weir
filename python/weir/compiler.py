@@ -1209,12 +1209,21 @@ class Signal:
             t = layout.arrays[decl.t_input]
             if layout.kind is None:
                 out[name] = events.visibility(decl, tb, t)
-            elif how == "global":
-                out[name] = events.visibility(decl, tb, t, lane=layout.engine[1])
             else:
-                out[name] = events.visibility(decl, None, t, lanes=tb, lane=layout.engine[1],
-                                              labels=list(layout.g.lanes))
+                lanes = None if how == "global" else tb
+                out[name] = events.visibility(decl, tb if how == "global" else None, t, lanes=lanes,
+                                              lane=layout.engine[1], labels=list(layout.g.lanes))
         return out
+
+    def _event_rows_later(self, layout):
+        """``res.events``, computed when first read: only what it needs is kept, and nothing in it can fail a
+        backtest."""
+        if layout.events is None:
+            return None
+        times = {decl.t_input for _, decl in self.event_inputs}
+        keep = Layout(layout.kind, [a if i in times else None for i, a in enumerate(layout.arrays)], None, None,
+                      layout.g, engine=layout.engine, events=layout.events)
+        return lambda: self._event_rows(keep)
 
     def event_rows(self, data=None, **cols) -> dict:
         """For each event input, the row on which each event became visible, as ``res.events`` gives it for a
