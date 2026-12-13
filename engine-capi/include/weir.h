@@ -124,7 +124,7 @@ const char *weir_last_error(void);
 /* ---------------------------------------------------------------- programs */
 
 /* Load a program from IR text: the contents of a file saved by Python's
- * signal.save() (IR 7 to 19), or signal.ir.to_text() (IR 1 to 6). A
+ * signal.save() (IR 7 to 20), or signal.ir.to_text() (IR 1 to 6). A
  * strategy's broker has 15 outputs per bar, or 18 when it can exit twice in
  * one bar (IR 10, design 0016: a reversal at the open, then a market-on-close
  * at the close; the second exit is outputs 15 to 17, exit2_price,

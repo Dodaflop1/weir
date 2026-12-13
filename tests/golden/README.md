@@ -180,6 +180,16 @@ split by snapshots every seven rows). IR 17 and 18 are reserved for other
 designs: `v17_reserved` pins their refusal, and `v17_future` became
 `v20_future`.
 
+`v20_operators` is design 0040's everyday operators: IR 20, with every op
+that has a kernel of its own (`mod`, `floor`, `ceil`, `round`, `cumprod`,
+`rmom`, `rargext`, `valuewhen`), the sugar that builds older ops
+(`crossover`, `crossunder`, `either`, `both`, `highest`), skew, `valuewhen`
+and bars since the high on a one-minute timeframe, and a cross-sectional rank,
+so it runs on one instrument (`.golden`, 400 rows) and on three lanes
+(`.panel-golden`, the third listing late). One program and data
+(`tests/operators_golden_program.py`, which `tests/test_operators.py` checks
+still describes these files). `v20_future` became `v21_future`.
+
 `snapshots/rolling_phase1.weir-state` was written by the Python engine of
 design 0019's phase 1 (main before LUC-103, when only Python ran these ops)
 after 230 rows of `v14_rolling`'s data; `rolling_phase1.ticks` holds the rows

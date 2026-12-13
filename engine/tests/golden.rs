@@ -221,16 +221,16 @@ fn refused_golden_files_give_their_error() {
         };
         assert_eq!(got, want.join(" "), "{name}: {err}");
     }
-    let future = Program::load(golden_dir().join("v20_future.weir-ir")).unwrap_err();
+    let future = Program::load(golden_dir().join("v21_future.weir-ir")).unwrap_err();
     assert_eq!(
         future.to_string(),
-        "unsupported IR version 20: this engine reads IR 1 to 19; the file was written by weir-signals 20.0.0; \
+        "unsupported IR version 21: this engine reads IR 1 to 20; the file was written by weir-signals 21.0.0; \
          upgrade weir-signals"
     );
     let reserved = Program::load(golden_dir().join("v17_reserved.weir-ir")).unwrap_err();
     assert_eq!(
         reserved.to_string(),
-        "unsupported IR version 17: this engine reads IR 1 to 19 except 17 and 18, which are reserved for designs \
+        "unsupported IR version 17: this engine reads IR 1 to 20 except 17 and 18, which are reserved for designs \
          this engine doesn't have yet; the file was written by weir-signals 17.0.0"
     );
 }

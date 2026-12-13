@@ -19,7 +19,10 @@
 //!   steps (LUC-107), for every count-window kernel, and never after them,
 //!   in a clone, or in a stream restored from a snapshot taken during or
 //!   after them. Loading a program with windows of 999,999,999 ticks reserves
-//!   kilobytes, not gigabytes.
+//!   kilobytes, not gigabytes. `valuewhen` (design 0040) fills its ring on
+//!   the ticks its condition is true, which may come at any time, so its ring
+//!   (at most 65,536 values) is reserved whole at load: it never allocates on
+//!   a tick, however sparse its condition.
 //! - Snapshots: `snapshot_len` and `snapshot_into` a big-enough buffer
 //!   allocate nothing (`restore` may), for streams and panels.
 //! - A live portfolio (design 0015, D13) that trades, on the golden panels
@@ -684,6 +687,23 @@ fn long_count_window_allocates_only_while_it_warms_up(n: usize) {
     }
 }
 
+/// `valuewhen` with an occurrence past `EAGER_POINTS` and a condition true on
+/// one tick in a hundred: its ring fills only after 500,100 ticks, and no tick
+/// allocates, before or after (the ring is reserved at load).
+#[test]
+fn a_sparse_valuewhen_never_allocates() {
+    let text = "weir-ir 20\nwriter weir-tests 0\nsignal sparse\ninput 0 x Ratio\ninput 1 c Ratio\n\
+                output 0 y0 Ratio\ninputs 2\nnodes 3\ninput 0 1 0.0\ninput 0 1 1.0\nvaluewhen 2 1 0 1 5000.0\n\
+                outputs 1 2\n";
+    let program = Program::from_ir(text).unwrap();
+    let mut stream = program.stream();
+    let rows: Vec<f64> = (0..520_000).flat_map(|i| [i as f64, if i % 100 == 0 { 1.0 } else { 0.0 }]).collect();
+    assert_eq!(feed(&mut stream, &rows), 0, "a sparse valuewhen allocated on a tick");
+    let mut out = [0.0];
+    stream.update_into(&[1.0, 0.0], &mut out).unwrap();
+    assert_eq!(out[0], 19_900.0); // the capture 5,000 back of 5,200: tick 100 * (5,200 - 1 - 5,000)
+}
+
 #[test]
 fn loading_a_huge_window_reserves_no_gigabytes() {
     // the largest window a file may declare, for every count-window kernel
@@ -695,15 +715,15 @@ fn loading_a_huge_window_reserves_no_gigabytes() {
         for i in 0..1000 {
             let x = f64::from(i % 17) - 8.0;
             stream.update(&[x, 0.5 * x])?;
-            panel.update(&[x, 0.5 * x, -x, 1.0], &[true, true], &mut [0.0; 32])?;
+            panel.update(&[x, 0.5 * x, -x, 1.0], &[true, true], &mut [0.0; 40])?;
         }
-        let mut out = vec![0.0; 16 * 100];
+        let mut out = vec![0.0; 20 * 100];
         let cols = [vec![1.0; 100], vec![2.0; 100]];
         program.backtest(&[&cols[0], &cols[1]], &mut out)?;
         Ok::<(), Box<dyn std::error::Error>>(())
     });
     res.unwrap();
-    // 16 kernels at 4,096 points a ring (two for `rco`, and `rord`'s sorted
+    // 20 nodes, 19 kernels at 4,096 points a ring (two for `rco`, and `rord`'s sorted
     // window), in a program, a stream, two lanes and a backtest: a few MB, not
     // the 8 to 16 GB a window each reserved before (LUC-107)
     assert!(loaded < 64 << 20, "{loaded} bytes to load and run a program with 999,999,999-tick windows");

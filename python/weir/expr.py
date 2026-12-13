@@ -16,6 +16,9 @@ import linecache
 import math
 import numbers
 import re
+from fractions import Fraction
+
+import numpy as np
 
 from .diagnostics import Diagnostic, Loc, WeirError, caller_loc
 from .ticks import MAX_TICKS, NEAREST_TIES_UP, ticks_to_price
@@ -107,6 +110,29 @@ class Expr:
 
     def __pow__(self, k):
         return _pow(self, k, caller_loc())
+
+    # --- remainder and rounding (design 0040) ------------------------------
+    def __mod__(self, o):
+        return _binary("mod", self, o, caller_loc())
+
+    def __rmod__(self, o):
+        return _binary("mod", o, self, caller_loc())
+
+    def __floor__(self):
+        return _rounding("floor", self, caller_loc())
+
+    def __ceil__(self):
+        return _rounding("ceil", self, caller_loc())
+
+    def __round__(self, ndigits=None):
+        return _round(self, 0 if ndigits is None else ndigits, caller_loc())
+
+    def round(self, decimals=0):
+        """pandas' ``Series.round``: halves to the even neighbour, as builtin ``round(x, decimals)``.
+
+        numpy's method, ``rint(x * 10**d) / 10**d``: so ``round(2.675, 2)`` is 2.68, and a value so large that
+        ``x * 10**d`` overflows rounds to infinity (``round(1e300, 15)`` is ``inf``), as in numpy and pandas."""
+        return _round(self, decimals, caller_loc())
 
     # --- comparisons ------------------------------------------------------
     def __gt__(self, o):
@@ -213,8 +239,8 @@ class Expr:
     def rolling(self, window, center: bool = False, min_periods=None, t=None):
         return Rolling(self, window, center, caller_loc(), t, min_periods)
 
-    def ewm(self, span=None, adjust=None, halflife=None, times=None, **kw):
-        return _Ewm(self, span, halflife, times, caller_loc(), adjust, kw)
+    def ewm(self, *args, span=None, adjust=None, halflife=None, times=None, **kw):
+        return _Ewm(self, span, halflife, times, caller_loc(), adjust, kw, args)
 
     # full-sample reductions: always lookahead inside a signal
     def mean(self):
@@ -312,10 +338,16 @@ class Rolling:
     def corr(self, other):
         return _co("rolling_corr", CO_CORR, other, self.x, self.window, caller_loc() or self.loc, self.t)
 
+    # design 0040
+    def skew(self):
+        return _moment(MOMENT_SKEW, self.x, self.window, caller_loc() or self.loc, self.t)
+
+    def kurt(self):
+        return _moment(MOMENT_KURT, self.x, self.window, caller_loc() or self.loc, self.t)
+
 
 def _is_count(v) -> bool:
     """A number (Python's or numpy's), not a bool."""
-    import numpy as np
     return isinstance(v, numbers.Real) and not isinstance(v, (bool, np.bool_))
 
 
@@ -342,13 +374,40 @@ class _Ewm:
     ``x.ewm(halflife=h, times=t).mean()`` is ``ema(x, halflife=h, t=t)``
     (pandas ``adjust=True``). Neither has a warm-up, so ``min_periods`` may be
     0 (pandas' default) or 1. Any other setting is refused, never ignored
-    (LUC-115)."""
+    (LUC-115).
 
-    def __init__(self, x, span, halflife, times, loc, adjust=None, kw=None):
+    **NaN.** ``ewm(span=n)`` steps over a NaN as if the tick weren't there:
+    pandas' ``ignore_na=True``, not its default. Its output on a NaN tick is
+    NaN, where pandas repeats the previous average. ``ewm(halflife=, times=)``
+    decays over the time a NaN tick spans and repeats the average on it:
+    pandas' default ``ignore_na=False``. Writing the ``ignore_na`` each one
+    computes compiles to the same program; the other is refused.
+
+    **A positional argument is refused** (LUC-127): ``x.ewm(10)`` is ``com=10``
+    in pandas, but Weir read it as ``span=10``, so ``span=`` must be written."""
+
+    def __init__(self, x, span, halflife, times, loc, adjust=None, kw=None, args=()):
         self.x, self.span, self.halflife, self.times, self.loc = x, span, halflife, times, loc
         kw = dict(kw or {})
+        self.refused = bool(args)
+        if args:
+            report(Diagnostic("W0301", f"`ewm({', '.join(_short(a) for a in args)})`: a positional argument is ambiguous",
+                              loc, "positional argument", _positional_ewm_hints(args[0])))
         if "min_periods" in kw and _is_count(kw["min_periods"]) and kw["min_periods"] in (0, 1):
             del kw["min_periods"]
+        if "ignore_na" in kw:
+            timed = halflife is not None
+            if isinstance(kw["ignore_na"], (bool, np.bool_)) and bool(kw["ignore_na"]) != timed:
+                del kw["ignore_na"]  # restates what Weir computes
+            else:
+                report(Diagnostic("W0301", f"`ewm(ignore_na={kw.pop('ignore_na')!r})` is not supported with "
+                                  + ("`halflife=`" if timed else "`span=`"), loc, "ignore_na",
+                                  ["Weir's `ewm(halflife=, times=)` is pandas' default `ignore_na=False`: the "
+                                   "weights decay over the time a NaN tick spans; drop `ignore_na`, or write "
+                                   "`ignore_na=False`" if timed else
+                                   "Weir's `ewm(span=)` is pandas' `ignore_na=True`: a NaN tick is stepped over, "
+                                   "as if it weren't there (its own output is NaN); drop `ignore_na`, or write "
+                                   "`ignore_na=True`"]))
         if kw:
             names = ", ".join(f"`{k}=`" for k in kw)
             hint = ("write the span: `alpha = 2 / (span + 1)`, so `span = 2 / alpha - 1`; `com = (span - 1) / 2`"
@@ -367,7 +426,58 @@ class _Ewm:
                                    "`ema(x, span)`); drop `adjust`, or write `adjust=False`"]))
 
     def mean(self):
+        if self.refused:
+            return _poison(self.loc)
         return ema(self.x, self.span, halflife=self.halflife, t=self.times)
+
+
+# The engines' bound on a count (a window, a span, `cs_top`'s n): below 10^9 (`window` in engine/src/ir.rs).
+MAX_WINDOW = 10 ** 9
+WINDOW_RULE = "a whole number from 1 to 999,999,999"
+
+
+def _short(v) -> str:
+    """``repr(v)``, or the size of a whole number or a fraction with too many digits to quote in a message."""
+    text = repr(v)
+    if len(text) <= 24:
+        return text
+    if isinstance(v, numbers.Integral) or (isinstance(v, Fraction) and v.denominator == 1):
+        return f"<a {len(str(abs(int(v))))}-digit number>"
+    if isinstance(v, Fraction):
+        return f"<a fraction of {len(str(abs(v.numerator)))} and {len(str(v.denominator))} digits>"
+    return text
+
+
+def _whole_value(v) -> int | None:
+    """The whole number a non-integer type stands for (``1e9``, ``Fraction(10**400, 1)``), else None."""
+    if isinstance(v, numbers.Rational):
+        return int(v) if v.denominator == 1 else None
+    if _is_number(v) and math.isfinite(float(v)) and float(v).is_integer():
+        return int(float(v))
+    return None
+
+
+def _positional_ewm_hints(v) -> list:
+    """W0301's help for ``ewm(v)``: both readings of ``v``, in the value written, in exact arithmetic (LUC-127).
+    A span must also be a valid window (``WINDOW_RULE``)."""
+    w = _short(v)
+    head = (f"in pandas, `ewm({w})` means `com={w}`; Weir used to read it as `span={w}`, a different average, "
+            "so it is refused rather than silently giving one of them")
+    rule = f"Weir's span is {WINDOW_RULE}"
+    try:  # bools aren't counts; NaN and infinities raise
+        c = None if not _is_count(v) else Fraction(v) if isinstance(v, numbers.Rational) else Fraction(float(v))
+    except (ValueError, OverflowError, TypeError):
+        c = None
+    if c is None or c < 0:
+        return [head, f"{rule}; pandas' `com=c` (at least 0) is `span = 2·c + 1`"]
+    old = (f"write the keyword: `ewm(span={c})` for Weir's old meaning" if c.denominator == 1 and 1 <= c < MAX_WINDOW
+           else rule)
+    span = 2 * c + 1
+    if span.denominator == 1 and span < MAX_WINDOW:
+        new = f"pandas' `com={w}` is `ewm(span={span})` (`span = 2·com + 1`)"
+    else:
+        new = f"pandas' `com={w}` would be `span = 2·com + 1`, which isn't a valid span"
+    return [head, f"{old}; {new}"]
 
 
 # ---------------------------------------------------------------------------
@@ -382,7 +492,7 @@ _ON: list = []
 STATEFUL = {"lag", "rsum", "rmean", "rvar", "rstd", "rmin", "rmax", "ema", "cumsum", "cummax", "cummin",
             "expmean", "expstd", "ffill", "barssince", "rcount", "icumsum", "irsum",
             "trsum", "trmean", "trvar", "trstd", "trmin", "trmax", "tema", "scan",
-            "rord", "trord", "rco", "trco", "rmdev", "rwsum"}
+            "rord", "trord", "rco", "trco", "rmdev", "rwsum", "cumprod", "rmom", "rargext", "valuewhen"}
 # Time windows: the timestamp is the last arg ((x, t), or (y, x, t) for `trco`).
 _TIMED = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax", "tema", "trord", "trco"}
 # Ops that always run on the base rows, whatever clocks their inputs read.
@@ -395,7 +505,8 @@ _PUBLIC = {"lag": "lag", "rsum": "rolling_sum", "rmean": "rolling_mean", "rvar":
            "trsum": "rolling_sum", "trmean": "rolling_mean", "trvar": "rolling_var", "trstd": "rolling_std",
            "trmin": "rolling_min", "trmax": "rolling_max", "tema": "ema", "scan": "scan",
            "rord": "rolling_quantile", "trord": "rolling_quantile", "rco": "rolling_regression",
-           "trco": "rolling_regression", "rmdev": "rolling_meandev", "rwsum": "rolling_weighted"}
+           "trco": "rolling_regression", "rmdev": "rolling_meandev", "rwsum": "rolling_weighted",
+           "cumprod": "cumprod", "valuewhen": "valuewhen"}
 
 
 def _public_name(e) -> str:
@@ -405,6 +516,10 @@ def _public_name(e) -> str:
     if e.op in ("rco", "trco"):
         kind = int(e.params[0])
         return "rolling_cov" if kind == 0 else "rolling_corr" if kind == 1 else "rolling_regression"
+    if e.op == "rmom":
+        return ("rolling_skew", "rolling_kurt")[int(e.params[1])]
+    if e.op == "rargext":
+        return "bars_since_highest" if e.params[1] else "bars_since_lowest"
     return _PUBLIC.get(e.op, e.op)
 
 
@@ -548,9 +663,12 @@ def _takes_on(fn):
 # Internal helpers
 # ---------------------------------------------------------------------------
 _ADDITIVE = {"add", "sub"}
+# Binary ops whose sides share a unit, which the result keeps; `mod` of two tick counts on one grid is exact
+# (design 0040, §3.6), so a ticked remainder stays on the grid without an integer op of its own.
+_SAME_UNIT = {"min2", "max2", "mod"}
 _COMPARE = {"gt", "ge", "lt", "le", "eq", "ne"}
 _SYMBOL = {"add": "+", "sub": "-", "mul": "*", "div": "/", "gt": ">", "ge": ">=", "lt": "<", "le": "<=",
-           "eq": "==", "ne": "!=", "min2": "minimum", "max2": "maximum", "and": "&", "or": "|"}
+           "eq": "==", "ne": "!=", "min2": "minimum", "max2": "maximum", "and": "&", "or": "|", "mod": "%"}
 
 
 def _unary_bool_not(x: Expr, loc) -> Expr:
@@ -801,7 +919,7 @@ def _binary(op: str, a, b, loc) -> Expr:
         literal = b if isinstance(a, Expr) else a
         if isinstance(literal, numbers.Integral) and not isinstance(literal, bool):
             multiplier = int(literal)
-    a, b = _lift_pair(a, b, loc, literal_adopts_unit=op in _ADDITIVE or is_cmp or op in ("min2", "max2"))
+    a, b = _lift_pair(a, b, loc, literal_adopts_unit=op in _ADDITIVE or is_cmp or op in _SAME_UNIT)
     if a is None or b is None or a.ty.is_error or b.ty.is_error:
         return _poison(loc)
     sym = _SYMBOL.get(op, op)
@@ -817,9 +935,10 @@ def _binary(op: str, a, b, loc) -> Expr:
         a, b, tick_op = _tick_operands(op, a, b, multiplier, loc)
         if tick_op is not None:
             return tick_op
-    if op in _ADDITIVE or op in ("min2", "max2"):
+    if op in _ADDITIVE or op in _SAME_UNIT:
         if a.ty != b.ty:
-            verb = {"add": "add", "sub": "subtract", "min2": "take the minimum of", "max2": "take the maximum of"}[op]
+            verb = {"add": "add", "sub": "subtract", "min2": "take the minimum of", "max2": "take the maximum of",
+                    "mod": "take the remainder of"}[op]
             report(Diagnostic("W0201", f"cannot {verb} `{a.ty.name}` and `{b.ty.name}`", loc,
                               f"left is {a.ty.name}, right is {b.ty.name}", _unit_hint(a.ty, b.ty)))
             return _poison(loc)
@@ -835,11 +954,11 @@ def _binary(op: str, a, b, loc) -> Expr:
 
 
 def _tick_operands(op, a, b, multiplier, loc):
-    same_unit = op in _ADDITIVE or op in _COMPARE or op in ("min2", "max2")
+    same_unit = op in _ADDITIVE or op in _COMPARE or op in _SAME_UNIT
     ta, tb = a.ty, b.ty
     if ta.tick is not None and tb.tick is not None and ta != tb:
-        action = {"add": "add", "sub": "subtract", "min2": "take the minimum of",
-                  "max2": "take the maximum of", "mul": "multiply", "div": "divide"}.get(op, "compare")
+        action = {"add": "add", "sub": "subtract", "min2": "take the minimum of", "max2": "take the maximum of",
+                  "mod": "take the remainder of", "mul": "multiply", "div": "divide"}.get(op, "compare")
         report(_tick_mismatch(ta, tb, loc, action))
         return a, b, _poison(loc)
     if same_unit and ta == tb:
@@ -936,19 +1055,24 @@ def _window(n, fname: str, loc, minimum: int = 1, what: str = "window") -> int |
                           f"variable {what}",
                           ["windows are fixed at compile time so live state has a fixed size"]))
         return None
-    if isinstance(n, bool) or not isinstance(n, numbers.Integral):
-        if _is_number(n) and float(n).is_integer():
-            hint = [f"write `{int(n)}` instead of `{n!r}`"]
-        else:
-            hint = [f"{what}s count ticks, so they must be whole numbers"]
-        report(Diagnostic("W0301", f"`{fname}` {what} must be a whole number, found `{n!r}`", loc,
-                          f"{what} = {n!r}", hint))
+    counts = "instruments" if fname.startswith("cs_") else "ticks"
+    whole = None if isinstance(n, bool) or not _is_number(n) else _whole_value(n)
+    too_large = (n if isinstance(n, numbers.Integral) and not isinstance(n, bool) else whole or 0) >= MAX_WINDOW
+    if not too_large and (isinstance(n, bool) or not isinstance(n, numbers.Integral)):
+        hint = [f"write `{whole}` instead of `{_short(n)}`" if whole is not None else
+                f"the {what} counts {counts}, so it must be a whole number"]
+        report(Diagnostic("W0301", f"`{fname}` {what} must be a whole number, found `{_short(n)}`", loc,
+                          f"{what} = {_short(n)}", hint))
+        return None
+    if too_large:  # the engines' bound: the Rust parser refuses it, the Python engine can't hold it
+        report(Diagnostic("W0301", f"`{fname}` {what} is too large: {_short(n)}", loc, f"{what} = {_short(n)}",
+                          [f"a {what} counts {counts}: {WINDOW_RULE}"]))
         return None
     n = int(n)
     if n < minimum:
         extra = " (sample std/var need at least 2 points)" if minimum == 2 else ""
-        report(Diagnostic("W0301", f"`{fname}` {what} must be at least {minimum}{extra}, found {n}", loc,
-                          f"{what} = {n}", [f"use a {what} of {minimum} or more"]))
+        report(Diagnostic("W0301", f"`{fname}` {what} must be at least {minimum}{extra}, found {_short(n)}", loc,
+                          f"{what} = {_short(n)}", [f"use a {what} of {minimum} or more"]))
         return None
     return n
 
@@ -989,7 +1113,6 @@ def _duration_us(w, fname: str, loc, what: str = "window") -> float | None:
     elif isinstance(w, _dt.timedelta):
         us = w / _dt.timedelta(microseconds=1)
     elif type(w).__name__ == "timedelta64":   # numpy's, e.g. np.timedelta64(5, "m")
-        import numpy as np
         us = float(w / np.timedelta64(1, "us")) if not np.isnat(w) else math.nan
     elif not isinstance(w, Expr):
         report(Diagnostic("W0301", f"`{fname}` {what} must be a duration, found {w!r}", loc, f"{what} = {w!r}",
@@ -1109,9 +1232,9 @@ def _lag(x, k, loc, fname) -> Expr:
     return Expr("lag", (x,), (k,), x.ty, loc)
 
 
-def _rolling(op, x, n, loc, t=None) -> Expr:
-    fname = {"rsum": "rolling_sum", "rmean": "rolling_mean", "rvar": "rolling_var", "rstd": "rolling_std",
-             "rmin": "rolling_min", "rmax": "rolling_max"}[op]
+def _rolling(op, x, n, loc, t=None, fname=None) -> Expr:
+    fname = fname or {"rsum": "rolling_sum", "rmean": "rolling_mean", "rvar": "rolling_var", "rstd": "rolling_std",
+                      "rmin": "rolling_min", "rmax": "rolling_max"}[op]
     x = _need_series(x, fname, loc)
     if _is_duration(n):  # a time window: (t - w, t], like pandas' rolling("5min")
         w = _duration_us(n, fname, loc)
@@ -1257,7 +1380,8 @@ def _need_condition(cond, fname, loc) -> Expr | None:
         return None
     if not isinstance(cond, Expr) or not cond.ty.is_bool:
         what = cond.ty.name if isinstance(cond, Expr) else ("a number" if _is_number(cond) else type(cond).__name__)
-        example = "close > open, 20" if fname == "rolling_count" else "close > open"
+        example = {"rolling_count": "close > open, 20", "either": "close > open, rsi < 30",
+                   "both": "close > open, rsi < 30", "valuewhen": "close > open, close"}.get(fname, "close > open")
         report(Diagnostic("W0302", f"`{fname}` needs a condition (bool), found {what}", loc,
                           f"this is {what}", [f"compare first, e.g. `{fname}({example})`"]))
         return None
@@ -1300,6 +1424,96 @@ def rolling_count(cond, n) -> Expr:
 
 
 @_takes_on
+def highest(x, n, t=None) -> Expr:
+    """Pine's name for ``rolling_max``: the same node and the same results, a time window included.
+
+    It is NaN while a NaN is inside the window, as every Weir window is; Pine's
+    ``ta.highest`` may skip ``na`` values instead."""
+    return _rolling("rmax", x, n, caller_loc(), t, "highest")
+
+
+@_takes_on
+def lowest(x, n, t=None) -> Expr:
+    """Pine's name for ``rolling_min``: the same node and the same results (see ``highest``)."""
+    return _rolling("rmin", x, n, caller_loc(), t, "lowest")
+
+
+def _bool_const(v: float, loc) -> Expr:
+    return Expr("const", (), (v,), Bool, loc)
+
+
+def _either2(a: Expr, b: Expr, loc) -> Expr:
+    """Kleene's or: true if either is true, false if both are false, else NaN (design 0040, §3.1)."""
+    true = _bool_const(1.0, loc)
+    return _where(Expr("isnan", (a,), (), Bool, loc), _where(b, true, _bool_const(math.nan, loc), loc),
+                  _where(a, true, b, loc), loc)
+
+
+def _both2(a: Expr, b: Expr, loc) -> Expr:
+    """Kleene's and: false if either is false, true if both are true, else NaN (design 0040, §3.1)."""
+    false = _bool_const(0.0, loc)
+    return _where(Expr("isnan", (a,), (), Bool, loc), _where(b, _bool_const(math.nan, loc), false, loc),
+                  _where(a, b, false, loc), loc)
+
+
+def _kleene(combine, fname: str, conds: tuple, loc) -> Expr:
+    if len(conds) < 2:
+        report(Diagnostic("W0302", f"`{fname}` needs two or more conditions, found {len(conds)}", loc,
+                          f"{len(conds)} condition{'' if len(conds) == 1 else 's'}",
+                          [f"e.g. `{fname}(close > open, rsi < 30)`"]))
+        return _poison(loc)
+    checked = [_need_condition(c, fname, loc) for c in conds]
+    if any(c is None for c in checked):
+        return _poison(loc)
+    return functools.reduce(lambda a, b: combine(a, b, loc), checked)
+
+
+def either(*conds) -> Expr:
+    """True if any condition is true, false if all are false, NaN otherwise (Kleene's logic).
+
+    Unlike ``a | b``, which is NaN whenever a side is NaN, ``either(a, b)`` is true as
+    soon as one side is true, so a condition still warming up can't hide another
+    that already holds. pandas' nullable booleans follow the same rule."""
+    return _kleene(_either2, "either", conds, caller_loc())
+
+
+def both(*conds) -> Expr:
+    """False if any condition is false, true if all are true, NaN otherwise (Kleene's logic).
+
+    Unlike ``a & b``, which is NaN whenever a side is NaN, ``both(a, b)`` is false as
+    soon as one side is false."""
+    return _kleene(_both2, "both", conds, caller_loc())
+
+
+def _cross(now: str, before: str, a, b, fname: str, loc) -> Expr:
+    crossed = _binary(now, a, b, loc)
+    if crossed.ty.is_error:
+        return crossed
+    prev = [_lag(v, 1, loc, fname) if isinstance(v, Expr) else v for v in (a, b)]
+    was = _binary(before, prev[0], prev[1], loc)
+    return was if was.ty.is_error else _both2(crossed, was, loc)
+
+
+@_takes_on
+def crossover(a, b) -> Expr:
+    """True on the bar where ``a`` goes above ``b``: ``a > b`` now and ``a <= b`` on the previous bar (Pine's rule).
+
+    Equality on this bar is never a cross; a touch followed by a move above is.
+    The two parts combine as ``both``: NaN only while the answer could be true
+    (Pine gives false there), false as soon as either part is false. ``b`` may
+    be a number."""
+    return _cross("gt", "le", a, b, "crossover", caller_loc())
+
+
+@_takes_on
+def crossunder(a, b) -> Expr:
+    """True on the bar where ``a`` goes below ``b``: ``a < b`` now and ``a >= b`` on the previous bar.
+
+    The mirror of ``crossover``, with the same NaN rule."""
+    return _cross("lt", "ge", a, b, "crossunder", caller_loc())
+
+
+@_takes_on
 def zscore(x, n, t=None) -> Expr:
     """``(x - rolling_mean(x, n)) / rolling_std(x, n)``, a dimensionless ratio. ``n`` may be a time window."""
     loc = caller_loc()
@@ -1311,7 +1525,7 @@ def zscore(x, n, t=None) -> Expr:
 def ema(x, span=None, *, halflife=None, t=None) -> Expr:
     """Exponential moving average.
 
-    * ``ema(x, span)``: ``alpha = 2 / (span + 1)`` per tick (pandas ``ewm(span, adjust=False)``).
+    * ``ema(x, span)``: ``alpha = 2 / (span + 1)`` per tick (pandas ``ewm(span=span, adjust=False)``).
     * ``ema(x, halflife="30s")``: weights halve every 30 seconds of elapsed time,
       exactly pandas' ``ewm(halflife="30s", times=t).mean()``. NaN values are skipped
       (the average carries on), as in pandas. Reads the signal's ``Time`` input, or ``t=``.
@@ -1798,6 +2012,156 @@ def rolling_weighted(x, weights) -> Expr:
         return _poison(loc)
     x = _as_float(x, loc)
     return Expr("rwsum", (x,), (float(len(ws)), *(float(w) for w in ws)), x.ty, loc)
+
+
+# ---------------------------------------------------------------------------
+# Design 0040: everyday operators that need kernels of their own (IR 20)
+# ---------------------------------------------------------------------------
+OPERATORS_0040 = frozenset({"mod", "floor", "ceil", "round", "cumprod", "rmom", "rargext", "valuewhen"})
+MOMENT_SKEW, MOMENT_KURT = 0, 1
+MAX_DECIMALS = 15  # 10**15 is exact, so `round` scales without rounding (design 0040, §3.7)
+MAX_OCCURRENCE = 65_535  # `valuewhen`'s ring is reserved whole at load: 512 KiB at most (§3.5)
+
+
+def _rounding(op, x, loc, params=()) -> Expr:
+    """``floor``, ``ceil`` or ``round`` of ``x``, in ``x``'s unit (a plain ``Price`` for a ticked one)."""
+    x = _numeric_input(x, op, loc)
+    if x is None:
+        return _poison(loc)
+    if x.ty.has_time:
+        report(Diagnostic("W0205", f"`{op}` cannot take a duration", loc, "a duration is held in microseconds",
+                          [f"divide by a unit first, e.g. `{op}((t - lag(t, 1)) / seconds(1))` for whole seconds"]))
+        return _poison(loc)
+    x = _as_float(x, loc)
+    return Expr(op, (x,), params, x.ty, loc)
+
+
+def _round(x, decimals, loc) -> Expr:
+    if isinstance(decimals, bool) or not isinstance(decimals, numbers.Integral) \
+            or not -MAX_DECIMALS <= decimals <= MAX_DECIMALS:
+        report(Diagnostic("W0301", f"`round` decimals must be a whole number from -{MAX_DECIMALS} to {MAX_DECIMALS}, "
+                          f"found `{decimals!r}`", loc, f"decimals = {decimals!r}",
+                          ["e.g. `round(x, 2)` for cents, `round(x, -2)` for hundreds"]))
+        return _poison(loc)
+    return _rounding("round", x, loc, (float(decimals),))
+
+
+def floor(x) -> Expr:
+    """The largest whole number at or below ``x``, in ``x``'s unit; ``math.floor(x)`` too.
+
+    A ticked price becomes a plain price first; to snap onto another tick grid use ``retick``."""
+    return _rounding("floor", x, caller_loc())
+
+
+def ceil(x) -> Expr:
+    """The smallest whole number at or above ``x``, in ``x``'s unit; ``math.ceil(x)`` too (see ``floor``)."""
+    return _rounding("ceil", x, caller_loc())
+
+
+@_takes_on
+def cumprod(x) -> Expr:
+    """The running product of a ratio, e.g. ``cumprod(1 + r)`` compounds returns (pandas' ``cumprod``).
+
+    A NaN gives NaN on its tick and the product carries on past it; NaN before the first value."""
+    loc = caller_loc()
+    x = _numeric_input(x, "cumprod", loc)
+    if x is None:
+        return _poison(loc)
+    if not x.ty.is_ratio:
+        report(Diagnostic("W0203", f"`cumprod` needs a dimensionless ratio, found `{x.ty.name}`", loc,
+                          f"input is {x.ty.name}",
+                          ["compound returns with `cumprod(1 + r)`, or a price's growth with "
+                           "`cumprod(close / lag(close, 1))`"]))
+        return _poison(loc)
+    return Expr("cumprod", (x,), (), Ratio, loc)
+
+
+def _moment(kind, x, n, loc, t=None) -> Expr:
+    fname = ("rolling_skew", "rolling_kurt")[kind]
+    if t is not None:
+        report(Diagnostic("W0207", f"`t=` only applies to time windows, and `{fname}` counts ticks", loc,
+                          "`t=` given", ["drop `t=`"]))
+        return _poison(loc)
+    if not _counts_ticks(n, fname, loc):
+        return _poison(loc)
+    x = _numeric_input(x, fname, loc)
+    n = _window(n, fname, loc, minimum=3 + kind)
+    if x is None or n is None:
+        return _poison(loc)
+    return Expr("rmom", (_as_float(x, loc),), (float(n), float(kind)), Ratio, loc)
+
+
+@_takes_on
+def rolling_skew(x, n) -> Expr:
+    """Sample skewness over the last ``n`` ticks, bias-corrected as pandas' ``rolling(n).skew()`` (``n >= 3``).
+
+    A ratio whatever the unit of ``x``. NaN until ``n`` ticks have been seen, while
+    a NaN is inside the window, and on a window of identical values (pandas gives
+    0 there). Within 1e-12 of exact arithmetic (absolute below 1, relative above),
+    near-flat windows and extreme scales included, and never past its bound, ``|skew| <= sqrt(n)``. O(n)
+    per tick: compensated passes over the window, as ``rolling_meandev``."""
+    return _moment(MOMENT_SKEW, x, n, caller_loc())
+
+
+@_takes_on
+def rolling_kurt(x, n) -> Expr:
+    """Excess kurtosis over the last ``n`` ticks, bias-corrected as pandas' ``rolling(n).kurt()`` (``n >= 4``).
+
+    The same rules as ``rolling_skew``; a window of identical values is NaN (pandas gives -3), and the result
+    stays within its bounds, ``-2(n-1)/(n-3) <= kurt <= n``."""
+    return _moment(MOMENT_KURT, x, n, caller_loc())
+
+
+def _arg_extreme(is_max, x, n, loc) -> Expr:
+    fname = "bars_since_highest" if is_max else "bars_since_lowest"
+    if not _counts_ticks(n, fname, loc):
+        return _poison(loc)
+    x = _numeric_input(x, fname, loc)
+    n = _window(n, fname, loc)
+    if x is None or n is None:
+        return _poison(loc)
+    return Expr("rargext", (x,), (float(n), 1.0 if is_max else 0.0), Ratio, loc)
+
+
+@_takes_on
+def bars_since_highest(x, n) -> Expr:
+    """Ticks since the highest ``x`` of the last ``n`` ticks: 0 if it is this tick, at most ``n - 1``.
+
+    When the highest value occurs more than once, the most recent counts. The
+    window rule of ``rolling_max``: NaN until ``n`` ticks have been seen and while
+    a NaN is inside the window. Pine's ``ta.highestbars`` counts the same way but
+    negative, and may differ on ties and on ``na``."""
+    return _arg_extreme(True, x, n, caller_loc())
+
+
+@_takes_on
+def bars_since_lowest(x, n) -> Expr:
+    """Ticks since the lowest ``x`` of the last ``n`` ticks (see ``bars_since_highest``)."""
+    return _arg_extreme(False, x, n, caller_loc())
+
+
+@_takes_on
+def valuewhen(cond, x, occurrence=0) -> Expr:
+    """The value ``x`` had the last time ``cond`` was true (``occurrence=0``), the time before (1), and so on.
+
+    Pine's ``ta.valuewhen``. This tick counts if ``cond`` is true on it. NaN until
+    ``cond`` has been true ``occurrence + 1`` times; NaN if ``x`` was NaN on that
+    tick (never an older value); NaN on a tick where ``cond`` is NaN, which records
+    nothing. ``x`` keeps its type: a ticked price, a condition or a timestamp."""
+    loc = caller_loc()
+    cond = _need_condition(cond, "valuewhen", loc)
+    k = occurrence
+    if isinstance(k, Expr) or isinstance(k, bool) or not isinstance(k, numbers.Integral) \
+            or not 0 <= k <= MAX_OCCURRENCE:
+        report(Diagnostic("W0301", f"`valuewhen` occurrence must be a whole number from 0 to {MAX_OCCURRENCE}, found "
+                          f"`{'a series' if isinstance(k, Expr) else repr(k)}`", loc, "occurrence",
+                          ["0 is the latest time `cond` was true, 1 the time before, and so on; it is fixed when the "
+                           "signal compiles, so live state has a fixed size"]))
+        k = None
+    x = _need_series(x, "valuewhen", loc, allow_time=True)
+    if cond is None or k is None or x is None:
+        return _poison(loc)
+    return Expr("valuewhen", (cond, x), (float(int(k)),), x.ty, loc)
 
 
 # ---------------------------------------------------------------------------
