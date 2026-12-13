@@ -24,6 +24,7 @@ import numpy as np
 
 from . import clock
 from . import snapshot as _snap
+from .events import ADJUST
 from .ticks import MAX_TICKS, level_to_ticks, price_to_ticks, ticks_to_price, warn_overflow
 
 NAN = float("nan")
@@ -2035,20 +2036,114 @@ def _new_sum(col, lo, hi) -> float:
     return acc.value() if any_ else NAN
 
 
+class AdjustState:
+    """The adjust kernel of one lane (design 0020, §4.2 and §6.1): the actions visible but not yet effective, and
+    the factors so far. An action (its fields: ``effective``, ``split`` q, ``cash`` D, ``roll``) is taken when it
+    becomes visible (design 0023's rule) and is due on the first row starting at or after its ``effective`` time:
+    on that row q and roll multiply into their products and into the row's step (q / roll), and the cash amounts
+    are summed into the row's D. The due actions are folded in order of ``effective``, then in the order taken
+    (``e``, sequence), with ``*``, ``/`` and ``+`` only. Every factor starts at 1 on the lane's first row (its
+    start ``first``): an action effective at or before it is absorbed, whenever it becomes visible, so ``M`` is
+    anchored at the first row (§4.3) and the data's first row is already in the shares of every action before it.
+    The column and row schedules both step this class, so their bits agree.
+
+    ``prev`` and ``exposed`` are the live checks' memory (``actions.watch``, W0217 and W0218): the last raw close
+    seen and whether a position or an order was held into the next row. Only a live stream's checks write them; a
+    snapshot keeps them, so the checks continue after a restore as the backtest's do."""
+
+    __slots__ = ("first", "q", "r", "d", "s", "pending", "prev", "exposed")
+
+    def __init__(self):
+        self.first, self.q, self.r, self.d, self.s, self.pending = NAN, 1.0, 1.0, 0.0, 1.0, []
+        self.prev, self.exposed = NAN, 0.0
+
+    def take(self, fields) -> None:
+        self.pending.append([float(fields[0]), float(fields[1]), float(fields[2]), float(fields[3])])
+
+    def settle(self, t) -> None:
+        """The row starting at ``t``: apply what is due."""
+        if _isnan(self.first):
+            self.first = t
+        due = [a for a in self.pending if a[0] <= t]
+        if due:
+            self.pending = [a for a in self.pending if not a[0] <= t]
+            due.sort(key=lambda a: a[0])  # stable: the order taken breaks ties
+        self.d, self.s = 0.0, 1.0
+        for a in due:
+            if a[0] <= self.first:  # effective before the data starts: its first row already trades after it
+                continue
+            self.q *= a[1]
+            self.d += a[2]
+            self.r *= a[3]
+            self.s = self.s * a[1] / a[3]
+
+    def read(self, channel) -> float:
+        return (self.q, self.r, self.d, self.s)[int(channel)]
+
+    def save(self, w) -> None:
+        w.u8(TAG_ADJUST)
+        w.u8(ADJUST_STATE_VERSION)
+        w.f64(self.first)
+        w.f64(self.q)
+        w.f64(self.r)
+        w.f64(self.d)
+        w.f64(self.s)
+        w.u64(len(self.pending))
+        for a in self.pending:
+            for v in a:
+                w.f64(v)
+        w.f64(self.prev)
+        w.f64(self.exposed)
+
+    def load(self, r) -> None:
+        r.check(r.u8() == TAG_ADJUST, "the adjust kernel's state differs from the program's")
+        version = r.u8()
+        if version != ADJUST_STATE_VERSION:
+            raise _snap.WrongProgramError(0, 0, note=(
+                f"the snapshot's adjust kernel state is format {version}, from an earlier build of design 0020's "
+                f"phase 1; this build reads format {ADJUST_STATE_VERSION}: take a new snapshot (phase 1 isn't "
+                "released, so its snapshots don't carry over between builds)"))
+        self.first = r.f64()
+        self.q, self.r, self.d, self.s = r.f64(), r.f64(), r.f64(), r.f64()
+        self.pending = [[r.f64() for _ in range(4)] for _ in range(r.len(32))]
+        r.check(all(not _isnan(a[0]) for a in self.pending), "a pending action without an effective time")
+        self.prev, self.exposed = r.f64(), r.f64()
+
+
 class EventReads:
     """The column schedule's reads of one event input on one lane (design 0023, §3.3): ``e`` the events'
     effective times (sorted), ``node_cols`` the event program's node columns over those events, ``t`` and ``h``
     the lane's row starts and ends. Row ``r`` sees the events ``[0, vis[r])``: ``e <= h[r]`` (plain) or
-    ``e <= t[r]`` (``at_open``)."""
+    ``e <= t[r]`` (``at_open``). ``fields`` are the events' inputs (each field, then ``e``, then ``period``),
+    which the adjust kernel reads (design 0020)."""
 
-    def __init__(self, e, node_cols, t, h):
-        self.e, self.node_cols = e, node_cols
+    def __init__(self, e, node_cols, t, h, fields=None):
+        self.e, self.node_cols, self.fields = e, node_cols, fields
         self.bound = (np.asarray(h, dtype=np.float64), np.asarray(t, dtype=np.float64))
         self.vis = [np.searchsorted(e, b, side="right") for b in self.bound]
+        self._adjust = None
+
+    def _adjust_columns(self) -> tuple:
+        """The adjust kernel's channels on every row (``AdjustState``, stepped as the row schedule does)."""
+        if self._adjust is None:
+            st, f = AdjustState(), self.fields
+            out = ([], [], [], [])
+            prev = 0
+            for v, t in zip(self.vis[0].tolist(), self.bound[1].tolist()):
+                for i in range(prev, v):
+                    st.take((f[0][i], f[1][i], f[2][i], f[3][i]))
+                prev = v
+                st.settle(t)
+                for c in range(4):
+                    out[c].append(st.read(c))
+            self._adjust = out
+        return self._adjust
 
     def column(self, params) -> list:
         _k, kind, node, n, mode = params
         kind, node, mode = int(kind), int(node), int(mode)
+        if kind == ADJUST:  # the adjust kernel (design 0020): channel n
+            return list(self._adjust_columns()[int(n)])
         vis = self.vis[mode].tolist()
         prev = [0] + vis[:-1]
         e = self.e
@@ -2123,7 +2218,8 @@ class EventCursor:
     one cursor read by every lane (``shared``), which keeps the arrivals since the first event for lanes that list
     later (D7). Its reads agree with ``EventReads`` bit for bit."""
 
-    def __init__(self, nodes, overflow, sums, windows, shared=False):
+    def __init__(self, nodes, overflow, sums, windows, adjust=False, shared=False):
+        self.adjust = AdjustState() if adjust else None  # design 0020: the adjust kernel reads this cursor's events
         self.rows = _Rows(nodes, overflow)
         self.last_e, self.count, self.h = NAN, 0, NAN
         self.sum_nodes = sorted(sums)
@@ -2139,6 +2235,8 @@ class EventCursor:
     def take(self, e, inputs) -> None:
         """Step 2 of §3.3 for one event: its program inputs are its fields, then ``e``, then ``period``."""
         vals = self.rows.run(inputs)
+        if self.adjust is not None:
+            self.adjust.take(inputs)
         for a in self.lanes:
             a.add(vals, self.sum_nodes)
         if self.start is not None:
@@ -2156,6 +2254,8 @@ class EventCursor:
                 dq.popleft()
 
     def read(self, lane, kind, node, n) -> float:
+        if kind == ADJUST:
+            return self.adjust.read(n)
         if kind == 0:
             return self.rows.vals[node] if self.count else NAN
         if kind == 1:
@@ -2184,6 +2284,8 @@ class EventCursor:
             w.f64s(dq)
         for a in ([self.start] if self.start is not None else []) + self.lanes:
             a.save(w)
+        if self.adjust is not None:
+            self.adjust.save(w)
 
     def load(self, r) -> None:
         """Load what ``save`` wrote into a fresh cursor with as many lanes."""
@@ -2200,6 +2302,8 @@ class EventCursor:
             self.windows[w] = dq
         for a in ([self.start] if self.start is not None else []) + self.lanes:
             a.load(r, self.count)
+        if self.adjust is not None:
+            self.adjust.load(r)
 
 
 def check_event(known_at, values, width, delay, last_known, revisions=None) -> None:
@@ -2297,6 +2401,8 @@ class EventSource:
                 self.opened.append(ev)
         if plain is not None:
             plain.expire(h)
+            if plain.adjust is not None:
+                plain.adjust.settle(t)
         if opening is not None:
             i = 0
             while i < len(self.opened) and self.opened[i][0] <= t:
@@ -2470,22 +2576,34 @@ def _event_reads(ir, events, lane_cols, labels) -> list:
                     shared = node_cols
             t = np.asarray(cols[decl.t_input], dtype=np.float64)
             h = _lane_horizons(decl, t, labels[lane])
-            out[lane][k] = EventReads(table.e, node_cols, t, h)
+            out[lane][k] = EventReads(table.e, node_cols, t, h, table.columns)
     return out
 
 
+def adjust_lanes(ir, events, lane_cols) -> list:
+    """Design 0020: each lane's adjust kernel channels on every row (``AdjustState``, as the program's reads see
+    them), for the runtime checks a backtest makes after the run (W0217, W0218). ``events`` and ``lane_cols`` as
+    ``_event_reads`` takes them."""
+    k = next(k for k, spec in enumerate(ir.events) if spec.decl.actions)
+    reads = _event_reads(ir, events, lane_cols, [None] * len(lane_cols))
+    return [[np.asarray(c, dtype=np.float64) for c in lane[k]._adjust_columns()] for lane in reads]
+
+
 def event_read_needs(ir) -> dict:
-    """``{(k, mode): (newsum nodes, count windows)}``: which cursors a row schedule needs, and what they keep."""
+    """``{(k, mode): (newsum nodes, count windows, adjust)}``: which cursors a row schedule needs, and what they keep
+    (``adjust``: whether the adjust kernel of design 0020 reads it)."""
     need: dict = {}
     for n in ir.nodes:
         if n.op == "ev":
             k, kind, node, w, mode = int(n.params[0]), int(n.params[1]), int(n.params[2]), n.params[3], int(
                 n.params[4])
-            sums, windows = need.setdefault((k, mode), (set(), set()))
+            sums, windows, adjust = need.setdefault((k, mode), (set(), set(), False))
             if kind == 5:
                 sums.add(node)
             if kind == 2 and w != 0.0:
                 windows.add(w)
+            if kind == ADJUST:  # design 0020: the adjust kernel
+                need[(k, mode)] = (sums, windows, True)
     return need
 
 
@@ -5171,6 +5289,10 @@ def cs_row(op, params, x, by, among, present) -> list:
 TAG_SCAN, TAG_BROKER, TAG_ACCOUNT, TAG_PORTFOLIO, TAG_TF = 40, 41, 42, 43, 44
 TAG_EVENTS = 45  # an event input's live state (design 0023, D11): not a node, it follows the nodes
 TAG_PERIODS = 46  # `evper`: the per-period ring of `first`, `latest` and `period_ago` (design 0023, §3.5)
+TAG_ADJUST = 47  # the adjust kernel's state, after its event cursor's (design 0020, §6.4)
+# its format, the byte after the tag: 2 since review added the step channel, the first row's start and the live
+# checks' memory (the first build wrote a bool there, 0 or 1, so its snapshots are refused by name)
+ADJUST_STATE_VERSION = 2
 _TAGS = {
     "lag": 1, "rsum": 2, "rmean": 2, "rvar": 3, "rstd": 3, "rmin": 4, "rmax": 4, "ema": 5, "cumsum": 6,
     "cummax": 7, "cummin": 7, "expmean": 8, "expstd": 8, "ffill": 9, "barssince": 10, "rcount": 11,
@@ -5676,6 +5798,10 @@ class PyStream:
         """The latest row end of the last update (the live contract, W0919)."""
         return self.events.end
 
+    def adjust_state(self):
+        """Design 0020: the adjust kernel after the last update (the live checks, W0217 and W0218)."""
+        return _adjust_of(self.sources)
+
     def _accept(self, inputs) -> list:
         for (i, name), last in zip(self._times, self._last):
             got = float(inputs[i])
@@ -5776,11 +5902,15 @@ class PyStream:
         ends = self._feed_ends(columns, events)
         out = np.empty((len(self.ir.outputs), T))
         pos = [0] * len(ends)
+        adjust = self.adjust_state() if self.events is not None else None
+        self.adjust_fed = np.empty((T, 2)) if adjust is not None else None  # design 0020: each row's (D, step)
         for t in range(T):
             for k, (_, h) in enumerate(ends):
                 pos[k] = self._push_table(k, events[k][1], pos[k], h[t])
             vals = self._run([c[t] for c in columns], [(float(tt[t]), float(h[t])) for tt, h in ends])
             out[:, t] = [vals[o] for o in self.ir.outputs]
+            if adjust is not None:
+                self.adjust_fed[t] = (adjust.d, adjust.s)
         for k in range(len(ends)):
             self._push_table(k, events[k][1], pos[k], math.inf)
         if T:
@@ -5825,6 +5955,15 @@ class _Lane:
 
     def __init__(self, kernels, vals, last, sources):
         self.kernels, self.vals, self.last, self.sources = kernels, vals, last, sources
+
+
+def _adjust_of(sources):
+    """The adjust kernel among one lane's event sources (design 0020)."""
+    for src in sources:
+        cur = None if src is None else src.cursors[0]
+        if cur is not None and cur.adjust is not None:
+            return cur.adjust
+    return None
 
 
 class PyPanelStream:
@@ -5967,6 +6106,10 @@ class PyPanelStream:
     @property
     def event_end(self) -> float:
         return self.events.end
+
+    def adjust_state(self, lane):
+        """Design 0020: lane ``lane``'s adjust kernel after the last update (the live checks, W0217 and W0218)."""
+        return _adjust_of(self._lanes[lane].sources)
 
     def _ends(self, rows, present) -> list:
         """``{lane: [(t, end(t)) per event input]}`` for the present lanes, checked (before anything changes). A

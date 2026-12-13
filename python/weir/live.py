@@ -43,6 +43,16 @@ def _pandas():
     return pd
 
 
+def _check_action(values, known, label) -> None:
+    """A live action (design 0020): ``weir.actions.validate``'s checks, as a backtest's table passes them, and W0911
+    when it was announced after it took effect. Raises before anything changes."""
+    from . import actions
+    effective, split, cash, roll = values
+    actions.validate(effective, split, cash, roll, lambda _: f"an action of `{label}`")
+    if known > effective:
+        warnings.warn(actions.late_warning(f"an action of `{label}` was"), _warning(), stacklevel=5)
+
+
 def _us(value, name: str) -> float:
     """A timestamp as float microseconds, converted the way a backtest converts
     the timestamp level of a long frame (so the two agree to the bit)."""
@@ -153,6 +163,9 @@ class LiveEvents:
         k = self.input(name)
         decl = self.decls[k]
         declared = [f for f, _ in decl.fields]
+        if decl.actions:  # design 0020: a split, a dividend or a roll; the other fields keep their defaults
+            from .actions import DEFAULTS
+            fields = {**DEFAULTS, **fields}
         unknown = [f for f in fields if f not in declared]
         if unknown:
             raise TypeError(f"event input `{name}` has no field {unknown[0]!r}; its fields: {declared}")
@@ -169,6 +182,8 @@ class LiveEvents:
         if not math.isnan(p) and known < p:
             warnings.warn(f"W0918: an event of `{label}` was known before its period ended (`known_at` < `period`): "
                           "usually a vendor error, or `period` and `known_at` swapped", _warning(), stacklevel=4)
+        if decl.actions:
+            _check_action(values, known, label)
         return k, known, values + [p, rev, known, now]
 
     @staticmethod
@@ -477,6 +492,7 @@ class LivePanel(EventsMixin):
         self._log_cache = None
         self._events = LiveEvents(signal, clock) if signal.event_inputs else None
         self._listed: list = []  # instruments with events queued before they reported: the stream's listings
+        self._watch = signal.ir.adjusted  # design 0020: the runtime checks of each instrument (W0217, W0218)
         if hasattr(stream, "reserve_lanes"):
             stream.reserve_lanes(len(names))
 
@@ -642,7 +658,32 @@ class LivePanel(EventsMixin):
         self._record(t, present, parsed)
         if self._events is not None:
             self._sync()
+        if self._watch:
+            self._watch_rows(t_us, present, cols, out, lane_of)
         return {inst: out[lane_of[inst]] for inst in present}
+
+    def _watch_rows(self, t_us, present, cols, out, lane_of) -> None:
+        """Design 0020: W0218 and W0217 for each instrument of this cross-section, as ``LiveSignal`` checks a row
+        (``actions.watch``, its memory in the lane's adjust kernel, which snapshots keep) and a backtest finds
+        them."""
+        from . import actions
+        from .engine_py import _user_stacklevel
+        sig = self.signal
+        close = sig._adjust_close()
+        exposed = sig._exposed_outputs()
+        for j, inst in enumerate(present):
+            lane = lane_of[inst]
+            c = None if close is None else float(sig._close_prices(cols[close[0]][j:j + 1], close[1])[0])
+            e = float(sig._exposure([out[lane][k] for k in exposed])[0]) if exposed else NAN
+            st = self._stream.adjust_state(lane)
+            bad, across = actions.watch(st, st.d, st.s, c, e)
+            at = f"`{inst}`'s row at {_iso_us(t_us)}"
+            if bad:
+                warnings.warn(actions.dividend_warning(sig.name, f"the dividend on {at} was"), _warning(),
+                              stacklevel=_user_stacklevel())
+            if across:
+                warnings.warn(actions.split_warning(sig.name, f"a split or roll (on {at})"), _warning(),
+                              stacklevel=_user_stacklevel())
 
     # --- event inputs (design 0023, phase 2) ---------------------------------------
     def event(self, name, instrument=None, /, *, known_at, period=None, revision=None, **fields) -> None:
