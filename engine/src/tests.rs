@@ -161,15 +161,9 @@ fn load_errors() {
         }
         other => panic!("{other:?}"),
     }
-    // IR 18 belongs to a design this engine doesn't have (adjusted prices); IR 17 is event inputs (design 0023)
-    match Program::from_ir("weir-ir 18\ninputs 0\n") {
-        Err(e @ LoadError::UnsupportedVersion { .. }) => assert_eq!(
-            e.to_string(),
-            "unsupported IR version 18: this engine reads IR 1 to 23 except 18, which is reserved for a design \
-             this engine doesn't have yet"
-        ),
-        other => panic!("{other:?}"),
-    }
+    // IR 18 is adjusted prices (design 0020, phase 2): no version in the range is reserved any more
+    assert!(Program::reads_ir_version(18));
+    assert!(Program::from_ir("weir-ir 18\nsignal one\noutput 0 value Ratio\ninputs 0\nnodes 1\nconst 0 1 1.0\noutput 0\n").is_ok());
     assert!(Program::reads_ir_version(17));
     match Program::from_ir(&WINDOWS.replace("ema 1 0 1 3.0", "ema 1 7 1 3.0")) {
         Err(e @ LoadError::Parse { line: 7, .. }) => assert!(e.to_string().starts_with("line 7: argument %7")),

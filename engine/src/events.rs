@@ -863,8 +863,10 @@ impl Source {
         let w = self.width;
         // the queue holds its late events, then on-time ones in order of `e`: the row takes a prefix
         let taken = self.queue.iter().take_while(|m| m.e.is_nan() || m.e <= h).count();
-        let later = (0..taken).filter(|i| !(self.qvals.get(i * w).copied().unwrap_or(NAN) <= t)).count();
-        Some((adj.pending.iter().filter(|a| !(a[0] <= t)).count() + later, adj.capacity))
+        // not yet effective: `!(e <= t)`, NaN included as in Python
+        let later = |e: f64| e > t || e.is_nan();
+        let queued = (0..taken).filter(|i| later(self.qvals.get(i * w).copied().unwrap_or(NAN))).count();
+        Some((adj.pending.iter().filter(|a| later(a[0])).count() + queued, adj.capacity))
     }
 
     /// Room for `n` times in every count window (and points in the event program's time windows). Allocates.

@@ -18,6 +18,13 @@
  * weir_batch_events and through a stream with every event pushed (restored
  * part way through from a snapshot), each event-push error kind, and a panel
  * with a global input and a listing.
+ * Adjusted prices (design 0020, IR 18): the golden v18_adjusted through
+ * weir_batch_events_actions and through a stream with each action pushed
+ * before the first row that can see it (restored part way through), the
+ * adjust kernel's state and the live checks' memory across a snapshot, the
+ * capacity (WEIR_TICK_ACTIONS_FULL, changing nothing, until reserved) and an
+ * action with an invalid field (WEIR_TICK_ACTION_VALUE), on a stream and on a
+ * panel.
  * Exits 0 on success; prints the first failure and exits 1 otherwise.
  */
 #include <math.h>
@@ -93,6 +100,14 @@ ABI(weir_panel_stream_update_listings, int (*)(WeirPanelStream *, const double *
 ABI(weir_panel_stream_reserve_events, int (*)(WeirPanelStream *, size_t, size_t));
 ABI(weir_panel_stream_events_taken, size_t (*)(const WeirPanelStream *, size_t, int64_t, WeirTakenEvent *, size_t, double *, size_t));
 ABI(weir_panel_stream_event_end, double (*)(const WeirPanelStream *));
+ABI(weir_batch_events_actions, int (*)(const WeirProgram *, const double *const *, size_t, size_t, const WeirEventTable *, size_t, size_t, double *, char *, size_t, WeirOverflow *));
+ABI(weir_panel_batch_long_events_actions, int (*)(const WeirProgram *, const double *const *, size_t, const size_t *, const size_t *, size_t, size_t, size_t, const WeirEventTable *, size_t, const size_t *, size_t, size_t, double *, char *, size_t, WeirPanelOverflow *));
+ABI(weir_stream_reserve_actions, int (*)(WeirStream *, size_t));
+ABI(weir_stream_adjust_state, int (*)(const WeirStream *, double *, size_t));
+ABI(weir_stream_set_adjust_memo, int (*)(WeirStream *, double, double));
+ABI(weir_panel_stream_reserve_actions, int (*)(WeirPanelStream *, size_t));
+ABI(weir_panel_stream_adjust_state, int (*)(const WeirPanelStream *, size_t, double *, size_t));
+ABI(weir_panel_stream_set_adjust_memo, int (*)(WeirPanelStream *, size_t, double, double));
 
 static int failures = 0;
 
@@ -201,9 +216,8 @@ static void load_errors(void) {
     CHECK(contains(weir_last_error(), "cannot read"), "missing file");
     CHECK(weir_program_load(path_of("v24_future.weir-ir")) == NULL, "IR 24 loaded");
     CHECK(contains(weir_last_error(), "unsupported IR version 24"), "future version");
-    CHECK(weir_program_load(path_of("v18_reserved.weir-ir")) == NULL, "IR 18 loaded");
-    CHECK(contains(weir_last_error(), "unsupported IR version 18") && contains(weir_last_error(), "reserved"),
-          "reserved version");
+    CHECK(weir_program_load(path_of("v17_adjust_too_early.weir-ir")) == NULL, "adjusted prices in IR 17 loaded");
+    CHECK(contains(weir_last_error(), "line"), "adjusted prices need IR 18");
     CHECK(weir_program_load(path_of("v7_derived.weir-ir")) == NULL, "a calendar field loaded");
     CHECK(contains(weir_last_error(), "calendar field"), "derived line");
     CHECK(weir_program_from_ir("weir-ir 7\ninputs 1\n") == NULL, "a truncated file loaded");
@@ -770,6 +784,141 @@ static void events(void) {
     weir_program_free(pp);
 }
 
+/* Adjusted prices (design 0020, IR 18): the golden v18_adjusted, the kernel's state, its capacity and the checks
+ * on an action's fields. */
+static void adjusted(void) {
+    WeirProgram *p = weir_program_load(path_of("v18_adjusted.weir-ir"));
+    WeirStream *s, *c;
+    WeirPanelStream *ps;
+    WeirEventTable table;
+    WeirTickError te;
+    double fcols[4][MAX_EVENTS], st[8], row[5], out[16], *batch;
+    const double *fields[4], *cols[5];
+    char err[256];
+    size_t rows, r, j, e, next = 0, n_out, len, after_len;
+    uint8_t *snap, *after;
+
+    CHECK(p != NULL, "the IR 18 golden didn't load: %s", weir_last_error());
+    if (!p) {
+        return;
+    }
+    CHECK(weir_program_ir_version(p) == 18, "IR %u", weir_program_ir_version(p));
+    n_out = weir_program_outputs(p);
+    rows = read_golden("v18_adjusted.golden", 5, n_out);
+    read_events("v18_adjusted.events");
+    for (j = 0; j < 5; j++) {
+        cols[j] = g_in[j];
+    }
+    for (e = 0; e < ev_n[0]; e++) {
+        for (j = 0; j < 4; j++) {
+            fcols[j][e] = ev_vals[0][e][j];
+        }
+    }
+    for (j = 0; j < 4; j++) {
+        fields[j] = fcols[j];
+    }
+    memset(&table, 0, sizeof table);
+    table.known_at = ev_known[0];
+    table.len = ev_n[0];
+    table.fields = fields;
+    table.n_fields = 4;
+    batch = malloc(sizeof(double) * rows * n_out);
+    CHECK(weir_batch_events_actions(p, cols, 5, rows, &table, 1, 8, batch, err, sizeof err, NULL) == WEIR_OK,
+          "%s", err);
+    for (r = 0; r < rows; r++) {
+        for (j = 0; j < n_out; j++) {
+            CHECK(same(batch[j * rows + r], g_out[j][r]), "backtest output %zu at row %zu", j, r);
+        }
+    }
+    CHECK(weir_batch_events_actions(p, cols, 5, rows, &table, 1, 1, batch, err, sizeof err, NULL) == WEIR_REJECTED
+          && contains(err, "reserve_actions"), "a capacity of 1: %s", err);
+    free(batch);
+
+    /* live: each action pushed before the first row that can see it; a snapshot part way, with the memory */
+    s = weir_stream_new(p);
+    CHECK(weir_stream_adjust_state(s, st, 8) == 1 && st[1] == 1.0 && isnan(st[0]), "a fresh kernel");
+    for (r = 0; r < rows; r++) {
+        for (j = 0; j < 5; j++) {
+            row[j] = g_in[j][r];
+        }
+        while (next < ev_n[0] && ev_known[0][next] <= row[0]) {
+            CHECK(weir_stream_push_event(s, 0, ev_known[0][next], ev_vals[0][next], 4, NAN, NULL, NULL) == WEIR_OK,
+                  "push %zu: %s", next, weir_last_error());
+            next++;
+        }
+        if (r == rows / 2) {
+            CHECK(weir_stream_set_adjust_memo(s, 12.5, 1.0) == 1, "set the memory");
+            snap = take_snapshot(s, &len);
+            c = weir_stream_restore(p, snap, len, NULL);
+            CHECK(c != NULL, "the adjusted stream didn't restore: %s", weir_last_error());
+            weir_stream_free(s);
+            s = c;
+            free(snap);
+            CHECK(weir_stream_adjust_state(s, st, 8) == 1 && st[5] == 12.5 && st[6] == 1.0, "the memory restored");
+        }
+        CHECK(weir_stream_update_into(s, row, 5, out, n_out) == WEIR_OK, "row %zu: %s", r, weir_last_error());
+        for (j = 0; j < n_out; j++) {
+            CHECK(same(out[j], g_out[j][r]), "live output %zu at row %zu", j, r);
+        }
+    }
+    CHECK(weir_stream_adjust_state(s, st, 8) == 1 && st[0] == g_in[0][0], "the first row's start");
+    weir_stream_free(s);
+
+    /* the capacity: nine actions not yet effective; refused, unchanged, then reserved */
+    s = weir_stream_new(p);
+    for (e = 0; e < 9; e++) {
+        double v[4] = {2e15 + 1e12 * (double)(e + 1), 2.0, 0.0, 1.0};
+        CHECK(weir_stream_push_event(s, 0, 1.9e15, v, 4, NAN, NULL, NULL) == WEIR_OK, "push %zu", e);
+    }
+    row[0] = 1.9e15;
+    row[1] = row[2] = row[3] = 10.0;
+    row[4] = 1000.0;
+    snap = take_snapshot(s, &len);
+    CHECK(weir_stream_update_into(s, row, 5, out, n_out) == WEIR_REJECTED, "nine pending actions");
+    check_tick_error(s, WEIR_TICK_ACTIONS_FULL, "reserve_actions");
+    memset(&te, 0, sizeof te);
+    CHECK(weir_stream_last_error(s, &te, NULL, 0) == 1 && te.expected == 8 && te.input == 0 && te.row == -1,
+          "capacity %zu", te.expected);
+    after = take_snapshot(s, &after_len);
+    CHECK(after_len == len && memcmp(after, snap, len) == 0, "a refused update changed the stream");
+    free(after);
+    free(snap);
+    CHECK(weir_stream_reserve_actions(s, 9) == WEIR_OK, "reserve nine");
+    CHECK(weir_stream_update_into(s, row, 5, out, n_out) == WEIR_OK, "%s", weir_last_error());
+    CHECK(weir_stream_adjust_state(s, st, 8) == 1 && st[7] == 9.0, "nine pending");
+    {
+        double bad[4] = {2.1e15, 0.0, 0.0, 1.0};
+        CHECK(weir_stream_push_event(s, 0, 1.95e15, bad, 4, NAN, NULL, NULL) == WEIR_REJECTED, "a split of 0");
+        check_tick_error(s, WEIR_TICK_ACTION_VALUE, "`split` must be finite and positive");
+        memset(&te, 0, sizeof te);
+        CHECK(weir_stream_last_error(s, &te, NULL, 0) == 1 && te.expected == 1 && te.got == 0.0, "field 1");
+    }
+    weir_stream_free(s);
+
+    /* a panel: its lanes' kernels, reserved for lanes added later too */
+    ps = weir_panel_stream_new(p);
+    {
+        double cs[10] = {1.9e15, 10.0, 10.0, 10.0, 1e3, 1.9e15, 10.0, 10.0, 10.0, 1e3}, pout[32];
+        uint8_t present[2] = {1, 1};
+        CHECK(weir_panel_stream_reserve_actions(ps, 16) == WEIR_OK, "panel reserve");
+        for (e = 0; e < 12; e++) {
+            double v[4] = {2e15 + 1e12 * (double)(e + 1), 2.0, 0.0, 1.0};
+            CHECK(weir_panel_stream_push_listing(ps, 0, 0, 1.8e15, v, 4, 0, 1, NULL, NULL) == WEIR_OK, "listing %zu", e);
+        }
+        {
+            size_t lane1 = 1, id0 = 0;
+            CHECK(weir_panel_stream_update_listings(ps, cs, 10, present, 2, &lane1, &id0, 1, pout, 2 * n_out) == WEIR_OK,
+                  "%s", weir_last_error());
+        }
+        CHECK(weir_panel_stream_adjust_state(ps, 1, st, 8) == 1 && st[7] == 12.0, "lane 1: twelve pending");
+        CHECK(weir_panel_stream_adjust_state(ps, 0, st, 8) == 1 && st[7] == 0.0, "lane 0: none");
+        CHECK(weir_panel_stream_adjust_state(ps, 2, st, 8) == 0, "no lane 2");
+        CHECK(weir_panel_stream_set_adjust_memo(ps, 1, 10.0, 0.0) == 1, "lane 1's memory");
+    }
+    weir_panel_stream_free(ps);
+    weir_program_free(p);
+}
+
 int main(int argc, char **argv) {
     WeirProgram *p;
     WeirStream *s, *w;
@@ -965,6 +1114,7 @@ int main(int argc, char **argv) {
     snapshots();
     capacity();
     events();
+    adjusted();
     /* NULL handles are tolerated */
     weir_program_free(NULL);
     weir_stream_free(NULL);
