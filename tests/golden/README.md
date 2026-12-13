@@ -212,6 +212,27 @@ lanes delisting and gaps. The planted bugs of design 0039 in
 split by snapshots every seven rows) or by that file's hand cases.
 `v21_future` became `v22_future`.
 
+`v22_trade_management` and `v22_trade_management_panel` are design 0036's
+trade management (phase 2): IR 22, whose `broker` line carries the flag word
+with bit 9 set (five params: fill-bar brackets, the trail flag, the
+activation level's mode, breakeven-moves-the-stop, the offset's mode; two
+args, the activation level and the offset), with two outputs (`best_price`,
+`stop_floor`) after the broker's others. One program and data each
+(`tests/trade_management_golden_program.py`, which
+`tests/test_trade_management.py` checks still describes these files).
+`v22_trade_management` is one instrument on a quarter grid: stop-limits good
+for two bars (some gapped past their cap and filled later as limits), fill-bar
+brackets (stops filled after an intrabar fill, and stops already passed at the
+fill), a stop and a target re-read at each close, a breakeven that moves the
+stop with an offset, and bars without prices. `v22_trade_management_panel` is
+a `.panel-golden`: sleeves on five instruments off a grid, stop-and-reverse
+with fill-bar brackets (two exit slots), a trailing stop re-read at each close
+with an activation level, margin with liquidations on fill bars, a lane
+listing late, lanes delisting and gaps. The planted bugs of design 0036's
+phase 2 in `engine/src/broker.rs` must be caught by them
+(`v22_trade_management` is also split by snapshots every seven rows) and by
+that file's hand cases. `v22_future` became `v23_future`.
+
 `snapshots/rolling_phase1.weir-state` was written by the Python engine of
 design 0019's phase 1 (main before LUC-103, when only Python ran these ops)
 after 230 rows of `v14_rolling`'s data; `rolling_phase1.ticks` holds the rows

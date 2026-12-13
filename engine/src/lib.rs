@@ -85,6 +85,14 @@
 //! `entry_bars_left`, `stop_limit_refused`). IR 17 and 18 are reserved for
 //! designs this engine doesn't have yet, and refused.
 //!
+//! **Trade management** (IR 22, design 0036 phase 2): a strategy with
+//! `exits_on_fill_bar=True` lets its stop and target act on the entry's bar,
+//! along TradingView's intrabar path; `stop=trail(...)` trails the best price
+//! since the fill, never loosening; `Breakeven(trigger, moves="stop")` floors
+//! the stop at the entry price once the trade has gone far enough. Bit 9 of
+//! the flag word; the broker reads the activation level and the offset as
+//! inputs, and appends 2 outputs (`best_price`, `stop_floor`).
+//!
 //! **Restarts** (design 0006, D7): [`Stream::snapshot`] saves a stream's
 //! exact state as bytes and [`Stream::restore`] brings it back, continuing
 //! bit for bit as if it had never stopped, so a live process needn't replay
