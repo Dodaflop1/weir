@@ -585,7 +585,7 @@ impl Rows {
                 _ => None,
             }).collect(),
             scratch: Scratch::default(),
-            nan_row: vec![NAN; ir.n_inputs],
+            nan_row: vec![NAN; ir.width()],
             reserved: 0,
             overflow: Overflow::default(),
         }

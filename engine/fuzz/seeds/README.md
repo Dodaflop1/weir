@@ -27,3 +27,10 @@ kernel over the largest window a file may declare, 999,999,999 ticks (the
 same program as `long_windows` in `engine/tests/common/mod.rs`). Loading it
 reserved 8 to 16 GB a kernel and aborted under `-rss_limit_mb=2048`
 (LUC-107); now its windows grow only as they fill.
+
+`from_ir/events_v17` and `from_ir/events_v17_panel` are whole programs too
+(IR 17, design 0023): `tests/golden/v17_events.weir-ir` (two event inputs, one
+with periods, revisions and a delay, a ticked field, every accessor, `evper`)
+and `tests/golden/v17_events_panel.weir-ir` (a per-instrument input and a
+global one), for the parser's `event`, `field`, `evprog`, `ev` and `evper`
+paths.

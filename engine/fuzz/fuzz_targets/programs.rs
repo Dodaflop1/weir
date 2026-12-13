@@ -44,6 +44,17 @@ pub fn tick_time(b: &mut Bytes, program: &Program, last: f64) -> f64 {
     }
 }
 
+/// The IR 17 goldens (design 0023): event inputs on one instrument, and on a panel with a global input.
+const EVENT_TEXTS: [&str; 2] = golden!["v17_events", "v17_events_panel"];
+
+/// The programs with event inputs (the `events` and `restore` targets).
+pub fn event_programs() -> &'static [Program] {
+    static PROGRAMS: std::sync::OnceLock<Vec<Program>> = std::sync::OnceLock::new();
+    PROGRAMS.get_or_init(|| {
+        EVENT_TEXTS.iter().map(|t| Program::from_ir(t).expect("a golden program loads")).collect()
+    })
+}
+
 pub fn programs() -> &'static [Program] {
     static PROGRAMS: std::sync::OnceLock<Vec<Program>> = std::sync::OnceLock::new();
     PROGRAMS.get_or_init(|| {

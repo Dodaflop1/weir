@@ -431,9 +431,9 @@ class Format(_Saved):
 
     def test_engine_reads_the_saved_version(self):
         out = subprocess.run([weir_run_path(), "--version"], capture_output=True, text=True, check=True).stdout
-        # IR 20 adds design 0040's operators, IR 21 percent costs and IR 23 cost series (0039); 17, 18 and 22
-        # are reserved for designs this engine doesn't have yet
-        self.assertIn(f"reads IR 1 to {COST_SERIES_IR_VERSION} except 17, 18 and 22", out)
+        # IR 20 adds design 0040's operators, IR 21 percent costs and IR 23 cost series (0039); 18 and 22 are
+        # reserved for designs this engine doesn't have yet (IR 17 is design 0023's event inputs)
+        self.assertIn(f"reads IR 1 to {COST_SERIES_IR_VERSION} except 18 and 22\n", out)
         self.assertEqual(PERCENT_COSTS_IR_VERSION, 21)
         self.assertEqual(OPERATORS_IR_VERSION, 20)
 

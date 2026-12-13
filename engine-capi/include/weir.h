@@ -60,6 +60,29 @@ extern "C" {
 #define WEIR_TICK_LANE_TIME_IS_NAN 9     /* a present lane's timestamp is NaN */
 #define WEIR_TICK_CALENDAR_RANGE 10      /* a timestamp outside a timeframe's calendar table (design 0018) */
 #define WEIR_TICK_TOO_CLOSE 11           /* a timestamp closer to the previous one than a timeframe's bar */
+/* Design 0023's event inputs. WeirTickError's fields for each kind follow it. */
+#define WEIR_TICK_EVENT_QUEUE_FULL 12    /* an event input's queue is full: input; expected = its capacity */
+#define WEIR_TICK_EVENT_TIME_WENT_BACK 13 /* known_at before the last one pushed: input, last, got */
+#define WEIR_TICK_EVENT_VALUES 14        /* the wrong number of event values or field columns: input, expected,
+                                            got_count */
+#define WEIR_TICK_EVENT_TIME 15          /* known_at NaN, not whole microseconds or beyond 2^53: input, row
+                                            (a table's, or -1), got = known_at */
+#define WEIR_TICK_EVENT_INPUT 16         /* no such event input (input; expected = the program's), or the wrong
+                                            lane for it (input, lane or -1; expected = the panel's lanes) */
+#define WEIR_TICK_EVENT_REVISION 17      /* a revision going down within a period: input, row, last, got */
+#define WEIR_TICK_EVENT_ROW 18           /* a row its event input can't join: input = its timestamp input, lane,
+                                            row, last, got; expected = the event input; got_count = why: 1 closer
+                                            than its bar, 2 outside its session calendar's range, 3 outside every
+                                            session, 4 in the same session as the previous row */
+#define WEIR_TICK_GLOBAL_EVENT_ROWS 19   /* a cross-section a global event input can't step on: expected = the
+                                            event input; got_count = why: 1 its lanes' rows end at different
+                                            times, 2 they start at different times (it reads at_open), 3 the rows
+                                            don't end after the previous cross-section's */
+#define WEIR_TICK_LISTING 20             /* no such listing (expected = it, got_count = the listings), or a
+                                            listing given to a lane that isn't new or twice (expected = it, lane) */
+#define WEIR_TICK_EVENT_TABLES 21        /* a backtest with the wrong number of event tables: expected, got_count */
+#define WEIR_TICK_EVENT_PERIOD 22        /* an event's period is NaN, for an input that declares one: input, row (a
+                                            table's, or -1 for a push) */
 #define WEIR_TICK_OTHER 0xFFFFFFFFu      /* a kind added after this header */
 
 /* WeirSnapshotError.kind: why a snapshot was refused (Rust's SnapshotError). */
@@ -94,13 +117,19 @@ typedef struct WeirPanelOverflow {
 /* The details of a rejected stream call. */
 typedef struct WeirTickError {
     uint32_t kind;      /* a WEIR_TICK_* value */
-    size_t input;       /* the input concerned (kinds 3, 4, 5, 8, 9, 10, 11) */
-    int64_t row;        /* the row of history, or -1 for a single tick (kinds 4, 5, 8, 9, 10, 11) */
-    size_t expected;    /* the expected count (kinds 1, 2, 3, 6; kind 7: the stream's lanes) */
-    size_t got_count;   /* the count given (kinds 1, 2, 3, 6, 7) */
-    double last;        /* the previous timestamp (kinds 4, 8, 11) */
-    double got;         /* the rejected timestamp (kinds 4, 8, 10, 11) */
-    int64_t lane;       /* the lane (kinds 8, 9; 10 and 11 in a panel), or -1 */
+    size_t input;       /* the input concerned (kinds 3, 4, 5, 8, 9, 10, 11); the event input (12 to 17, 22); the
+                           timestamp input (18) */
+    int64_t row;        /* the row of history, or -1 for a single tick (kinds 4, 5, 8, 9, 10, 11); the table's row,
+                           or -1 for a push (15, 17, 22); the row of history, or -1 (18) */
+    size_t expected;    /* the expected count (kinds 1, 2, 3, 6; kind 7: the stream's lanes); the queue's capacity
+                           (12); the values it takes (14); the program's event inputs, or the panel's lanes (16);
+                           the event input (18, 19); the listing (20); the event inputs (21) */
+    size_t got_count;   /* the count given (kinds 1, 2, 3, 6, 7, 14, 21); why (18, 19); the listings (20) */
+    double last;        /* the previous timestamp (kinds 4, 8, 11, 18); the last known_at pushed (13); the highest
+                           revision so far (17) */
+    double got;         /* the rejected timestamp (kinds 4, 8, 10, 11, 18); the rejected known_at (13, 15); the
+                           rejected revision (17) */
+    int64_t lane;       /* the lane (kinds 8, 9; 10, 11 and 18 in a panel; 16 and 20), or -1 */
 } WeirTickError;
 
 /* The details of a refused snapshot (weir_stream_restore, weir_panel_stream_restore). */
@@ -114,6 +143,43 @@ typedef struct WeirSnapshotError {
     size_t got;         /* TRUNCATED, BUFFER_TOO_SMALL: the bytes given */
 } WeirSnapshotError;
 
+/* Design 0023: one event input of a program (weir_program_event_info). */
+typedef struct WeirEventInfo {
+    size_t fields;      /* its fields */
+    size_t values;      /* the values weir_stream_push_event takes: the fields, then the period and the revision
+                           if declared */
+    int global;         /* 1: one table for every instrument of a panel; 0: one per instrument */
+    int period;         /* 1 if its events carry the end of the period they describe */
+    int revision;       /* 1 if they carry a revision number */
+    double bar;         /* the rows' length in microseconds, or NaN for bar="session" (rows end at their
+                           session's close) */
+    double delay;       /* added to every known_at, in microseconds */
+    size_t time_input;  /* the timestamp input whose rows its events join */
+} WeirEventInfo;
+
+/* One event input's table for weir_batch_events and weir_panel_batch_long_events: `len` events, in any order of
+ * time (sorted by known_at + delay; the table's order breaks ties). `fields` points to `n_fields` columns.
+ * `period` (when declared), `revision` (NULL skips its check: outputs don't depend on it) and `lane` (a
+ * per-instrument input on a panel only, else NULL) are NULL or `len` values. */
+typedef struct WeirEventTable {
+    const double *known_at;
+    size_t len;
+    const double *const *fields;
+    size_t n_fields;
+    const double *period;
+    const double *revision;
+    const size_t *lane;
+} WeirEventTable;
+
+/* An event the last update took, in the order applied (weir_stream_events_taken). */
+typedef struct WeirTakenEvent {
+    double e;           /* the effective time it was applied at: known_at + delay, or the row's end if late */
+    uint64_t seq;       /* its sequence number */
+    double known_at;    /* the known_at pushed */
+    int late_for_open;  /* 1 if this row made it late for at_open: pushed after the row's open (by the clock
+                           given to the push), though known before it */
+} WeirTakenEvent;
+
 /* ----------------------------------------------------------------- errors */
 
 /* The last failure on the calling thread, as text: "" if there was none.
@@ -124,7 +190,7 @@ const char *weir_last_error(void);
 /* ---------------------------------------------------------------- programs */
 
 /* Load a program from IR text: the contents of a file saved by Python's
- * signal.save() (IR 7 to 23), or signal.ir.to_text() (IR 1 to 6). A
+ * signal.save() (IR 7 to 23; IR 17 for event inputs, design 0023), or signal.ir.to_text() (IR 1 to 6). A
  * strategy's broker has 15 outputs per bar, or 18 when it can exit twice in
  * one bar (IR 10, design 0016: a reversal at the open, then a market-on-close
  * at the close; the second exit is outputs 15 to 17, exit2_price,
@@ -360,6 +426,85 @@ WeirStream *weir_stream_restore(const WeirProgram *p, const uint8_t *bytes, size
 int weir_panel_stream_snapshot(const WeirPanelStream *s, uint8_t *buf, size_t cap, size_t *len);
 WeirPanelStream *weir_panel_stream_restore(const WeirProgram *p, const uint8_t *bytes, size_t len,
                                            WeirSnapshotError *err);
+
+/* ----------------------------------------------------- event inputs (design 0023)
+ *
+ * A program saved with event inputs (IR 17) reads tables of events, each with the time it became known
+ * (known_at, microseconds). An event becomes visible on the first row whose end reaches known_at + delay: the
+ * row's start plus the input's bar, or the close of the session containing it for bar="session". A live process
+ * pushes events between updates; an update takes the visible ones. */
+
+/* The number of event inputs, and event input `k`'s name (as weir_program_input_name) and declaration (0, or
+ * WEIR_REJECTED for no such input). */
+size_t weir_program_event_inputs(const WeirProgram *p);
+size_t weir_program_event_input_name(const WeirProgram *p, size_t k, char *buf, size_t len);
+int weir_program_event_info(const WeirProgram *p, size_t k, WeirEventInfo *info);
+
+/* weir_batch_with_overflow for a program with event inputs: `tables` points to one table per event input, in
+ * order. Returns WEIR_OK, or WEIR_REJECTED with a message in `err`. weir_batch rejects such a program. */
+int weir_batch_events(const WeirProgram *p, const double *const *cols, size_t n_cols, size_t len,
+                      const WeirEventTable *tables, size_t n_tables, double *out, char *err, size_t err_len,
+                      WeirOverflow *overflow);
+
+/* weir_panel_batch_long (or, with `outputs` non-NULL, weir_panel_batch_long_outputs) for a program with event
+ * inputs: a per-instrument input's table gives each event's lane; a global input's applies to every lane. */
+int weir_panel_batch_long_events(const WeirProgram *p, const double *const *cols, size_t n_cols, const size_t *row,
+                                 const size_t *lane, size_t cells, size_t lanes, size_t rows,
+                                 const WeirEventTable *tables, size_t n_tables, const size_t *outputs,
+                                 size_t n_outputs, double *out, char *err, size_t err_len,
+                                 WeirPanelOverflow *overflow);
+
+/* Push an event of event input `input`: `values` holds its fields, then its period and revision if declared
+ * (WeirEventInfo.values of them); `clock` is the live clock when it arrived, in microseconds (NaN for none: an
+ * event pushed after a row's open, though known before it, is then late for at_open). Writes its sequence number
+ * to *seq and 1 to *late if it is late (pushed after a row whose end it had reached: applied at the next row's
+ * end); either may be NULL. Rejected (nothing changed; weir_stream_last_error says why): no such input, the wrong
+ * number of values, an invalid known_at or one before the last pushed, a revision going down, a full queue.
+ * Doesn't allocate while the queue has room. */
+int weir_stream_push_event(WeirStream *s, size_t input, double known_at, const double *values, size_t n,
+                           double clock, uint64_t *seq, int *late);
+
+/* The push Weir's Python package makes: `values` holds every value an event keeps (fields + 4: its fields,
+ * period, revision, the time the vendor gave and the clock, NaN where there is none); check_revisions 0 skips
+ * the revision check. */
+int weir_stream_push_event_raw(WeirStream *s, size_t input, double known_at, const double *values, size_t n,
+                               int check_revisions, uint64_t *seq, int *late);
+
+/* Room for `n` queued events of input `input` (64 until then). Allocates. */
+int weir_stream_reserve_events(WeirStream *s, size_t input, size_t n);
+
+/* The events of input `input` the last update took, in the order applied: copies up to `cap` into `evs` and
+ * their values (fields + 4 each, as weir_stream_push_event_raw takes them) into `values` (up to `values_cap`),
+ * and returns how many there are; call with cap 0 to count. */
+size_t weir_stream_events_taken(const WeirStream *s, size_t input, WeirTakenEvent *evs, size_t cap, double *values,
+                                size_t values_cap);
+
+/* The latest row end of the last update (NaN before one): update(t) must be called once the row has ended. */
+double weir_stream_event_end(const WeirStream *s);
+
+/* The same on a panel stream. `lane` is a per-instrument input's lane, or -1 for a global input. An instrument
+ * with no lane yet pushes to a listing (listing == weir_panel_stream_listings starts a new one; with raw nonzero
+ * `values` are as weir_panel_stream_push_event_raw's); weir_panel_stream_update_listings gives new lane
+ * listing_lanes[i] the events of listing listing_ids[i], all visible on its first row, and removes those listings
+ * (the others move down). A cross-section is also rejected when a present lane's row can't join an event input,
+ * when a global input can't step on it (WEIR_TICK_GLOBAL_EVENT_ROWS), or for a listing given to a lane it doesn't
+ * add. */
+int weir_panel_stream_push_event(WeirPanelStream *s, size_t input, int64_t lane, double known_at,
+                                 const double *values, size_t n, double clock, uint64_t *seq, int *late);
+int weir_panel_stream_push_event_raw(WeirPanelStream *s, size_t input, int64_t lane, double known_at,
+                                     const double *values, size_t n, int check_revisions, uint64_t *seq, int *late);
+int weir_panel_stream_push_listing(WeirPanelStream *s, size_t listing, size_t input, double known_at,
+                                   const double *values, size_t n, int raw, int check_revisions, uint64_t *seq,
+                                   int *late);
+int weir_panel_stream_drop_listing(WeirPanelStream *s, size_t listing);
+size_t weir_panel_stream_listings(const WeirPanelStream *s);
+int weir_panel_stream_update_listings(WeirPanelStream *s, const double *values, size_t n_values,
+                                      const uint8_t *presence, size_t lanes, const size_t *listing_lanes,
+                                      const size_t *listing_ids, size_t n_listings, double *out, size_t n_out);
+int weir_panel_stream_reserve_events(WeirPanelStream *s, size_t input, size_t n);
+size_t weir_panel_stream_events_taken(const WeirPanelStream *s, size_t input, int64_t lane, WeirTakenEvent *evs,
+                                      size_t cap, double *values, size_t values_cap);
+double weir_panel_stream_event_end(const WeirPanelStream *s);
 
 #ifdef __cplusplus
 }

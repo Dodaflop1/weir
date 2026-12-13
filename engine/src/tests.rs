@@ -161,17 +161,18 @@ fn load_errors() {
         }
         other => panic!("{other:?}"),
     }
-    // IR 17, 18 and 22 belong to designs this engine doesn't have (event inputs, adjusted prices, another)
-    for v in [17, 18, 22] {
+    // IR 18 and 22 belong to designs this engine doesn't have (adjusted prices, another); IR 17 is event inputs
+    for v in [18, 22] {
         match Program::from_ir(&format!("weir-ir {v}\ninputs 0\n")) {
             Err(e @ LoadError::UnsupportedVersion { .. }) => assert_eq!(
                 e.to_string(),
-                format!("unsupported IR version {v}: this engine reads IR 1 to 23 except 17, 18 and 22, which are \
+                format!("unsupported IR version {v}: this engine reads IR 1 to 23 except 18 and 22, which are \
                          reserved for designs this engine doesn't have yet")
             ),
             other => panic!("{other:?}"),
         }
     }
+    assert!(Program::reads_ir_version(17));
     match Program::from_ir(&WINDOWS.replace("ema 1 0 1 3.0", "ema 1 7 1 3.0")) {
         Err(e @ LoadError::Parse { line: 7, .. }) => assert!(e.to_string().starts_with("line 7: argument %7")),
         other => panic!("{other:?}"),
