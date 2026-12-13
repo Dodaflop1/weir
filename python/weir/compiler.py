@@ -1304,7 +1304,7 @@ class Signal:
         a panel's are the only ones the engine stores (the long entry point's
         output selection), one instrument's are taken from the full run."""
         program = self._program(eng)
-        ev = {} if layout.events is None else {"events": layout.events}  # design 0023: the Python engine only
+        ev = {} if layout.events is None else {"events": layout.events}  # design 0023: each event input's table
         if layout.kind is None:
             out = program.batch(layout.arrays, **ev)
             return out if outputs is None else out[np.asarray(outputs, dtype=np.intp)]
