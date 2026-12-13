@@ -300,7 +300,8 @@ class FlagWord(unittest.TestCase):
                 self.assertIn(needs, self.refused(self.edited(17, word)))
 
     def test_reserved_bits_and_bad_words(self):
-        self.assertIn("reserved bits (0x200)", self.refused(self.edited(17, "513")))
+        self.assertIn("bit 9, trade management (design 0036), needs IR 22", self.refused(self.edited(17, "513")))
+        self.assertIn("reserved bits (0x400)", self.refused(self.edited(17, "1025")))
         self.assertIn("bit 8, percent costs (design 0039), needs IR 21", self.refused(self.edited(17, "257")))
         self.assertIn("reserved bits", self.refused(self.edited(17, str(1 + (1 << 52)))))
         for bad in ("0", "-1", "1.5", "9007199254740992", "inf", "nan", "x"):

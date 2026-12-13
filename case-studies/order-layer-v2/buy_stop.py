@@ -1,4 +1,4 @@
-"""The bull flag with the video's buy-stop entry (design 0036, phase 1, §9).
+"""The bull flag with the video's buy-stop entry (design 0036, phases 1 and 2, §9).
 
     python ../bull-flag/fetch_data.py   # once: the bull-flag study's Yahoo bars (git-ignored, about 75 minutes)
     python buy_stop.py                  # prints the report and writes results.txt
@@ -23,9 +23,11 @@ data, and reruns both timeframes' headline variants with the order the video use
   reproduce the study's median (0.21 R on 1-minute bars, 0.08 R on 5-minute bars). The trades only one run takes
   are listed apart, then the headline table with the buy-stop.
 
-Brackets act from the bar after the fill, as in the study (0014's rule): the run with stops on the fill bar is
-phase 2 of design 0036. The real-data run needs the study's data on the owner's machine; the tests run on
-synthetic candles (tests/test_order_layer_v2.py).
+Brackets act from the bar after the fill, as in the study (0014's rule). Phase 2 of design 0036 adds the same
+run with `exits_on_fill_bar=True`: the flag's low and the target then act on the breakout candle itself, from the
+fill on (the study's README: "a breakout candle that reverses through the flag's low"), and the report lists the
+trades whose exit that changes (TradingView acts on the fill bar too). The real-data run needs the study's data
+on the owner's machine; the tests run on synthetic candles (tests/test_order_layer_v2.py).
 """
 
 from __future__ import annotations
@@ -120,13 +122,14 @@ def _orders(t, open, high, low, close, volume, prev_close, base_vol, variant):
     return b, f, target, ready & f["ok"] & room
 
 
-def make_strategy(n: int, variant: str = "pattern", costs: str = "none"):
+def make_strategy(n: int, variant: str = "pattern", costs: str = "none", fill_bar: bool = False):
+    """The buy-stop strategy; with `fill_bar`, its stop and target act on the breakout candle too (phase 2, D6)."""
     @strategy(size=percent_of_equity(100), costs=FS.COSTS[costs], capital=FS.SLEEVE * n, sleeves=n)
     def bull_flag_buy_stop(t: Time, open: Price, high: Price, low: Price, close: Price, volume: Volume,
                            prev_close: Price, base_vol: Volume) -> Orders:
         b, f, target, place = _orders(t, open, high, low, close, volume, prev_close, base_vol, variant)
         return Orders(entry=where(place, 1.0, 0.0), entry_type=stop(high), expire=EXPIRE, stop=b["flag_low"],
-                      target=target, frozen=True)
+                      target=target, frozen=True, exits_on_fill_bar=fill_bar)
 
     return bull_flag_buy_stop
 
@@ -143,10 +146,10 @@ def make_scanner(variant: str = "pattern"):
     return bull_flag_buy_stop_scan
 
 
-def backtest(long: pd.DataFrame, variant: str, costs: str, engine: str = "auto"):
+def backtest(long: pd.DataFrame, variant: str, costs: str, engine: str = "auto", fill_bar: bool = False):
     """The buy-stop strategy over the study's stacked stock-days (each closed at its last bar, `_delist`)."""
     n = long.index.get_level_values("instrument").nunique()
-    strat = make_strategy(n, variant, costs)
+    strat = make_strategy(n, variant, costs, fill_bar)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         res = strat.backtest(long[INPUTS], engine=engine, **{strat.DELIST_INPUT: FS.delist_flags(long)})
@@ -207,6 +210,21 @@ def compare(next_open_tr: pd.DataFrame, buy_stop_tr: pd.DataFrame, long: pd.Data
             "only_buy_stop": only_in(buy_stop_tr, pairs, "buy_stop")}
 
 
+def fill_bar_changes(off: pd.DataFrame, on: pd.DataFrame) -> dict:
+    """What fill-bar brackets change (phase 2, §9): the trades both runs open on the same candle whose exit
+    differs (`changed`, with both exits and R, and whether the new exit is on the fill candle), and the trades only
+    one run takes (an earlier exit can free the sleeve for another buy-stop the same day)."""
+    keys = ["instrument", "entry_time"]
+    m = off.merge(on, on=keys, suffixes=("", "_fb"))
+    differs = (m["exit_time"] != m["exit_time_fb"]) | (m["exit_price"] != m["exit_price_fb"]) | \
+        (m["reason"] != m["reason_fb"])
+    changed = m[differs].assign(on_fill_bar=lambda d: d["exit_time_fb"] == d["entry_time"])
+    both = set(zip(m["instrument"], m["entry_time"]))
+    return {"changed": changed, "same": int((~differs).sum()),
+            "only_off": off[[k not in both for k in zip(off["instrument"], off["entry_time"])]],
+            "only_on": on[[k not in both for k in zip(on["instrument"], on["entry_time"])]]}
+
+
 # =============================================================================
 # Report
 # =============================================================================
@@ -228,7 +246,7 @@ def main() -> None:
     b5 = FS.load("5m")
     splits = FS.Splits.load(os.path.join(FS.DATA, "splits.csv"))
     ses = FS.Sessions(b5, splits)
-    say("THE BULL FLAG WITH THE VIDEO'S BUY-STOP (design 0036, phase 1), on the bull-flag study's data")
+    say("THE BULL FLAG WITH THE VIDEO'S BUY-STOP (design 0036, phases 1 and 2), on the bull-flag study's data")
     say(f"   a buy stop at the last flag candle's high, decided at its close, good for {EXPIRE} candle; stop, target, "
         "sizing, costs and stock filter as the study's, read at the decision candle")
     heads = []
@@ -267,6 +285,14 @@ def main() -> None:
                                        ("only the buy-stop", cmp["only_buy_stop"])):
                         rs = ", ".join(f"{r:+.1f}" for r in sorted(part["R"].dropna())) if len(part) else "none"
                         say(f"      trades {name}: {len(part)}; their R: {rs}")
+                    on = FS.summarize(backtest(long, variant, c, fill_bar=True), long, all_days, placed)
+                    fb = fill_bar_changes(mine["trades"], on["trades"])
+                    ch = fb["changed"]
+                    say(f"      with exits_on_fill_bar=True (TradingView's rule): {fb['same']} trades exit as "
+                        f"before, {len(ch)} differently ({int(ch['on_fill_bar'].sum())} on their breakout candle), "
+                        f"their R {ch['R'].sum():+.1f} before and {ch['R_fb'].sum():+.1f} after; trades only "
+                        f"without it {len(fb['only_off'])}, only with it {len(fb['only_on'])}; "
+                        f"{FS.fmt(on['stats'])}")
             heads.append(row)
     say(f"\nWeir runtime warnings: {'; '.join(sorted(backtest.warnings)) or 'none'}")
     say("\nHEADLINE (Sharpe, no costs / 1c per share / 0.2% per side): the study's next open, then the buy-stop")

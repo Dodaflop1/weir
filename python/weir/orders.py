@@ -46,7 +46,12 @@ BROKER_TYPES = (Volume, Price, Notional, Notional, Price, Price, Ratio, Notional
 # converted at the outputs like every price) and, with capacity, the impacts (already prices: `FLOAT_PRICES`)
 PERCENT_COLUMNS = engine_py.ADVERSE_OUTPUT_NAMES + engine_py.IMPACT_OUTPUT_NAMES
 FLOAT_PRICES = frozenset(engine_py.IMPACT_OUTPUT_NAMES)
-BROKER_TYPE = {**dict(zip(engine_py.BROKER_OUTPUTS, BROKER_TYPES)), **{n: Price for n in PERCENT_COLUMNS}}
+# design 0036 phase 2's columns, only on a broker with the management bit: the best price since the fill and the
+# breakeven floor (on a tick grid in ticks, converted at the outputs)
+MANAGEMENT_COLUMNS = engine_py.MANAGEMENT_OUTPUT_NAMES
+OWN_COLUMNS = frozenset(PERCENT_COLUMNS + MANAGEMENT_COLUMNS)  # columns only the brokers with their bit have
+BROKER_TYPE = {**dict(zip(engine_py.BROKER_OUTPUTS, BROKER_TYPES)),
+               **{n: Price for n in PERCENT_COLUMNS + MANAGEMENT_COLUMNS}}
 # 15 outputs, 18 for a broker with a second exit slot (design 0016, D3), 22 with capacity (design 0021, D13)
 MULTI_OUT["broker"] = engine_py.broker_outputs
 ONE_EXIT = engine_py.ONE_EXIT_OUTPUTS
@@ -67,7 +72,8 @@ ACCOUNT_OUTPUTS = {"account_equity": "equity", "account_cash": "cash"}
 # cash, qty, avg, entry commission, pending side/limit/exit/stop/target, stop, target, pinned
 _STATE["broker"] = lambda params: (12 + engine_py.broker_capacity(params)  # 0021: and `exiting`
                                    + 4 * engine_py.broker_margin(params) + 6 * engine_py.broker_financing(params)
-                                   + 2 * engine_py.broker_entry_orders(params))  # 0036: the stop level, the age
+                                   + 2 * engine_py.broker_entry_orders(params)  # 0036: the stop level, the age
+                                   + 4 * engine_py.broker_management(params))  # 0036 phase 2: best, trail, floor
 EXIT_REASONS = {1.0: "stop", 2.0: "target", 3.0: "exit", 4.0: "reverse", 5.0: "close", 6.0: "rest",
                 7.0: "liquidation"}
 OHLC = ("open", "high", "low", "close")
@@ -134,6 +140,54 @@ def stop_limit(stop, limit) -> StopLimit:
     return StopLimit(stop, limit)
 
 
+@dataclass(frozen=True)
+class Trail:
+    """A trailing stop (see ``trail``)."""
+    distance: object
+    activate: object = None
+
+
+def trail(distance, activate=None) -> Trail:
+    """``Orders(stop=trail(distance))``: a trailing stop (design 0036, D7).
+    Its level is the best price since the fill (the highest for a long, the
+    lowest for a short) less ``distance`` (plus, for a short), recomputed at
+    each close and never loosened; it acts from the next bar (on the fill
+    bar's path too with ``exits_on_fill_bar=True``, from the price it filled
+    at on the bar, before costs, less the distance). ``distance`` is a price series or ``from_entry(r)``, a
+    fraction ``r`` of the fill price; re-read at each close, or the one read
+    with the entry when ``frozen=True``. A distance that is NaN or negative on
+    a bar leaves the stop where it is. With ``activate=`` (a price, or
+    ``from_entry(r)`` relative to the fill, re-read at each close), the trail
+    starts at the first close whose bar traded beyond that level in the
+    trade's favour, and there is no stop until then. The level moves only at
+    closes: the stop doesn't ratchet inside a bar (TradingView's
+    ``trail_offset`` does; that order is not this one)."""
+    return Trail(distance, activate)
+
+
+class Breakeven:
+    """``Orders(breakeven=Breakeven(trigger, moves="stop", offset=0.0))``
+    (design 0036, D8): once a bar trades beyond ``trigger`` in the trade's
+    favour (the high above it for a long, the low below it for a short;
+    checked at each close from the fill bar on, on the fill bar only after the
+    fill), the stop is floored at the entry price, plus ``offset`` in the
+    trade's favour, for the rest of the trade: a looser stop from the rules
+    can't undo it, and with no ``stop=`` it becomes the stop. ``trigger`` and
+    ``offset`` are prices or ``from_entry(r)``; the trigger is re-read at each
+    close, the offset read when the trigger fires. The trade can still lose
+    its costs, or more on a gap through the floor.
+
+    ``moves="target"`` is today's ``breakeven=level``: an adverse trigger (the
+    low below it for a long) that moves the target to the entry price (TASC's
+    rule); it takes no offset."""
+
+    def __init__(self, trigger, moves="stop", offset=0.0):
+        self.trigger, self.moves, self.offset = trigger, moves, offset
+
+    def __repr__(self) -> str:
+        return f"Breakeven({self.trigger!r}, moves={self.moves!r}, offset={self.offset!r})"
+
+
 def from_entry(r) -> FromEntry:
     """A stop or target relative to the entry fill, signed by side: for a long,
     ``from_entry(-0.02)`` is 2% below the fill, ``from_entry(0.03)`` 3% above;
@@ -168,11 +222,22 @@ class Orders:
     stop, target
         Bracket levels: a price series, or ``from_entry(r)``. Re-read every bar
         while in a position (a NaN keeps the old levels), unless ``frozen``.
+        ``stop=trail(distance)`` is a trailing stop (design 0036, D7).
     when_in_position
         ``"ignore"``: entries are ignored while in a position. ``"reverse"``: an
         opposite entry closes the position and opens the new one at the same open.
     frozen
         Keep the stop and target read at the entry signal's bar for the whole trade.
+    exits_on_fill_bar
+        ``True``: the stop, the target and a ``Breakeven`` act from the
+        entry's fill on, on the bar it filled (design 0036, D6), along
+        TradingView's path inside the bar (open, the extreme nearer the open,
+        the other extreme, close): an entry at the open checks the whole bar,
+        one filled inside it only the path after its fill. The levels acting
+        on that bar are the ones decided with the entry, priced from the fill
+        (as ``frozen=True`` places them). Default ``False``: brackets act from
+        the next bar, as before. TradingView acts on the fill bar: a Pine port
+        should set this to ``True`` to match it.
     exit_on_close
         Bool: a market-on-close exit, filled at this bar's close. It must be
         known before the close, so it may read the clock (``session_close``,
@@ -186,7 +251,9 @@ class Orders:
         A trigger level (a price, or ``from_entry(r)``): once a bar trades
         beyond it (the low below it for a long, the high above it for a short;
         checked at each close from the fill bar on), the target moves to the
-        entry price for the rest of the trade.
+        entry price for the rest of the trade. ``Breakeven(trigger,
+        moves="stop")`` moves the stop instead, once the trade has gone far
+        enough in its favour (design 0036, D8).
     open_volume
         With ``capacity=`` (design 0021): the volume that caps fills at the
         next open, a ``Volume`` series read at this bar's close, like every
@@ -224,7 +291,8 @@ class Orders:
 
     def __init__(self, entry, *, exit=None, stop=None, target=None, when_in_position="ignore", frozen=False,
                  entry_type="market", exit_on_close=None, breakeven=None, open_volume=None, initial_margin=None,
-                 maintenance_margin=None, borrow=None, funding=None, expire=None, cancel=None):
+                 maintenance_margin=None, borrow=None, funding=None, expire=None, cancel=None,
+                 exits_on_fill_bar=False):
         self.entry, self.exit, self.stop, self.target = entry, exit, stop, target
         self.when_in_position, self.frozen = when_in_position, frozen
         self.entry_type, self.exit_on_close, self.breakeven = entry_type, exit_on_close, breakeven
@@ -232,13 +300,14 @@ class Orders:
         self.initial_margin, self.maintenance_margin = initial_margin, maintenance_margin
         self.borrow, self.funding = borrow, funding
         self.expire, self.cancel = expire, cancel
+        self.exits_on_fill_bar = exits_on_fill_bar
 
     def replace(self, **kw) -> "Orders":
         f = dict(exit=self.exit, stop=self.stop, target=self.target, when_in_position=self.when_in_position,
                  frozen=self.frozen, entry_type=self.entry_type, exit_on_close=self.exit_on_close,
                  breakeven=self.breakeven, open_volume=self.open_volume, initial_margin=self.initial_margin,
                  maintenance_margin=self.maintenance_margin, borrow=self.borrow, funding=self.funding,
-                 expire=self.expire, cancel=self.cancel)
+                 expire=self.expire, cancel=self.cancel, exits_on_fill_bar=self.exits_on_fill_bar)
         f.update(kw)
         return Orders(kw.get("entry", self.entry), **{k: v for k, v in f.items() if k != "entry"})
 
@@ -680,14 +749,17 @@ class Strategy(Signal):
         one without margin or financing has design 0022's as ``liq_price`` and
         ``maintenance`` NaN, every count and cumulative cost 0. Design 0039's
         per-slot columns (``PERCENT_COLUMNS``) follow the broker's others only
-        on a broker with percent costs: every other strategy's columns are
-        what they were before it."""
+        on a broker with percent costs, and design 0036's ``best_price`` and
+        ``stop_floor`` (``MANAGEMENT_COLUMNS``) only on a broker with trade
+        management: every other strategy's columns are what they were before
+        them."""
         return self._base_columns + list(self.output_names[self._broker_outputs:])
 
     @property
     def _base_columns(self) -> list:
-        """``bar_columns``' broker part: every broker's columns, then design 0039's this one has."""
-        return list(BROKER_OUTPUTS) + [n for n in self._broker_names if n in PERCENT_COLUMNS]
+        """``bar_columns``' broker part: every broker's columns, then design 0039's and design 0036 phase 2's
+        this one has."""
+        return list(BROKER_OUTPUTS) + [n for n in self._broker_names if n in OWN_COLUMNS]
 
     @property
     def _broker_names(self) -> tuple:
@@ -849,20 +921,26 @@ class Strategy(Signal):
             return None
         entry = self._series(o.entry, "entry", Ratio, 0.0)
         exit_ = self._series(o.exit, "exit", Bool, 0.0)
-        stop_mode, stop = self._level(o.stop, "stop", price)
+        management = self._management(o, price)
+        if management is None:
+            return None
+        (fill_bar, trailing, act_mode, be_stop, off_mode), (act, off) = management
+        stop_mode, stop = self._level(o.stop.distance if trailing else o.stop, "trail()" if trailing else "stop",
+                                      price)
         target_mode, target = self._level(o.target, "target", price)
-        be_mode, be = self._level(o.breakeven, "breakeven", price)
+        trigger = o.breakeven.trigger if isinstance(o.breakeven, Breakeven) else o.breakeven
+        be_mode, be = self._level(trigger, "breakeven", price)
         none = Expr("const", (), (math.nan,), Price, None)
-        entry_type, lim, stop_type, trigger = 0.0, none, 0.0, none
+        entry_type, lim, stop_type, level = 0.0, none, 0.0, none
         et = o.entry_type
         if isinstance(et, (Limit, StopLimit)):
             mode, lim = self._level(et.limit if isinstance(et, StopLimit) else et.price,
                                     "stop_limit()" if isinstance(et, StopLimit) else "limit()", price, relative=False)
             entry_type = 2.0 if mode == 3.0 else 1.0
         if isinstance(et, (Stop, StopLimit)):
-            mode, trigger = self._level(et.stop if isinstance(et, StopLimit) else et.price,
-                                        "stop_limit()" if isinstance(et, StopLimit) else "stop()", price,
-                                        relative=False)
+            mode, level = self._level(et.stop if isinstance(et, StopLimit) else et.price,
+                                      "stop_limit()" if isinstance(et, StopLimit) else "stop()", price,
+                                      relative=False)
             stop_type = 2.0 if mode == 3.0 else 1.0
         elif not isinstance(et, Limit) and not (isinstance(et, str) and et == "market"):
             report(_diag(f"unknown entry_type={et!r}", None, "entry type",
@@ -895,7 +973,7 @@ class Strategy(Signal):
                      "this bar's open, or earlier bars (`lag(x, 1)`)",
                      "to act on the close itself, use `exit=` (it fills at the next open)"]))
                 return None
-        if any(x is None for x in (entry, exit_, stop, target, be, lim, trigger, moc)):
+        if any(x is None for x in (entry, exit_, stop, target, be, lim, level, moc, act, off)):
             return None
         if policy != 0.0 and stop_type != 0.0:
             report(_diag("a reversing stop entry is not supported", None, "policy",
@@ -911,6 +989,17 @@ class Strategy(Signal):
             return None
         if self.size.mode == 3.0 and stop_mode == 0.0:
             report(_diag("risk() sizing needs a stop", None, "no stop", ["add `stop=` to the Orders"]))
+            return None
+        if self.size.mode == 3.0 and act_mode != 0.0:
+            report(_diag("risk() sizing needs a stop from the fill", None, "trail(activate=)",
+                         ["a trail with `activate=` has no stop until the price reaches that level, so there is no "
+                          "distance to size by: drop `activate=`, or size another way (design 0036, D7)"]))
+            return None
+        if fill_bar and policy != 0.0 and self.capacity is not None:
+            report(_diag("fill-bar brackets with \"reverse\" are not supported with capacity", None, "policy",
+                         ["a reversal at the open, a stop of the new position capped by volume, and a "
+                          "market-on-close for its rest would be three exits in one bar (design 0036, D6)",
+                          "use when_in_position=\"ignore\", or drop `capacity=` or `exits_on_fill_bar=`"]))
             return None
         if o.open_volume is not None and self.capacity is None:
             report(_diag("`open_volume=` needs `capacity=`", None, "open_volume",
@@ -945,18 +1034,22 @@ class Strategy(Signal):
             params += (price.tick.numerator, price.tick.denominator)
         expire, cancel = entry_orders
         entry_block = (stop_type, expire)
+        management_block = (fill_bar, trailing, act_mode, be_stop, off_mode)
         flags = ((engine_py.FLAG_CAPACITY if self.capacity is not None else 0)
                  | (engine_py.FLAG_MARGIN if self.margin is not None else 0)
                  | (engine_py.FLAG_FINANCING if self._financing_params is not None else 0)
                  | (engine_py.FLAG_ENTRY_ORDERS if stop_type != 0.0 or expire != 0.0 or cancel is not None else 0)
-                 | (engine_py.FLAG_PERCENT_COSTS if percent else 0))
+                 | (engine_py.FLAG_PERCENT_COSTS if percent else 0)
+                 | (engine_py.FLAG_MANAGEMENT if fill_bar or trailing or be_stop else 0))
         if flags:
             # design 0021 (D13) and 0022 (§5.1): the tick pair always (0 0 off a grid), the flag word, then each
             # set bit's params in bit order: capacity (max participation, k, the open reference), margin
             # (initial, maintenance, the short side's, the liquidation fee, the deficit rule), financing (borrow,
             # carry, funding, the settlement grid, the bar), entry orders (design 0036: the stop type, expire),
             # percent costs (design 0039: the slippage and half-spread fractions, then the off-grid constant
-            # slippage and half spread a tick grid rounds with them)
+            # slippage and half spread a tick grid rounds with them), trade management (design 0036 phase 2:
+            # fill-bar brackets, the trail flag, the activation level's mode, breakeven-moves-the-stop, the
+            # offset's mode)
             if price.tick is None:
                 params += (0, 0)
             params += (flags,)
@@ -964,12 +1057,15 @@ class Strategy(Signal):
                                (engine_py.FLAG_MARGIN, self._margin_params),
                                (engine_py.FLAG_FINANCING, self._financing_params),
                                (engine_py.FLAG_ENTRY_ORDERS, entry_block),
-                               (engine_py.FLAG_PERCENT_COSTS, percent)):
+                               (engine_py.FLAG_PERCENT_COSTS, percent),
+                               (engine_py.FLAG_MANAGEMENT, management_block)):
                 if flags & bit:
                     params += tuple(block)
         order_args = ()
         if flags & engine_py.FLAG_ENTRY_ORDERS:
-            order_args = (trigger, cancel if cancel is not None else Expr("const", (), (0.0,), Bool, None))
+            order_args = (level, cancel if cancel is not None else Expr("const", (), (0.0,), Bool, None))
+        if flags & engine_py.FLAG_MANAGEMENT:
+            order_args += (act, off)
         # "reverse" with a market-on-close argument: a second exit slot (design 0016, D3); each flag adds outputs
         names = engine_py.broker_output_names(params)
         types = tuple(price if BROKER_TYPE[n] == Price and n not in FLOAT_PRICES else BROKER_TYPE[n] for n in names)
@@ -988,6 +1084,55 @@ class Strategy(Signal):
             for name, src in ACCOUNT_OUTPUTS.items():
                 out[name] = Expr("cs_account", (out[src], *nan), (float(self.sleeves), self.sleeve), Notional, None)
         return out
+
+    def _management(self, o: Orders, price) -> tuple | None:
+        """Design 0036 phase 2's block: ((fill bar, trail, the activation level's mode, breakeven moves the stop,
+        the offset's mode), (the activation level, the offset)), each 0 and a NaN constant when unused; None
+        after a report (W0232)."""
+        nan = Expr("const", (), (math.nan,), Price, None)
+        fb = o.exits_on_fill_bar
+        if not isinstance(fb, (bool, np.bool_)):
+            report(Diagnostic("W0232", f"exits_on_fill_bar={fb!r} must be True or False", None, "exits_on_fill_bar",
+                              ["a constant: `True` lets the stop and target act on the bar the entry filled "
+                               "(design 0036, D6)"]))
+            return None
+        if isinstance(o.target, Trail):
+            report(_diag("`trail()` is a stop, not a target", None, "target",
+                         ["give it as `stop=trail(distance)` (design 0036, D7)"]))
+            return None
+        trailing = isinstance(o.stop, Trail)
+        act_mode, act = 0.0, nan
+        if trailing:
+            d = o.stop.distance
+            r = d.r if isinstance(d, FromEntry) else d
+            if isinstance(r, (int, float, np.integer, np.floating)) and not isinstance(r, bool) and not r >= 0.0:
+                report(Diagnostic("W0232", f"trail() has a negative distance ({r!r})", None, "trail",
+                                  ["the distance is how far behind the best price the stop trails: a price, or "
+                                   "`from_entry(r)` with `r` a fraction of the fill price, at least 0 (design "
+                                   "0036, D7)"]))
+                return None
+            if o.stop.activate is not None:
+                act_mode, act = self._level(o.stop.activate, "trail(activate=)", price)
+        be_stop, off_mode, off = False, 0.0, nan
+        b = o.breakeven
+        if isinstance(b, Breakeven):
+            if b.moves not in ("stop", "target"):
+                report(Diagnostic("W0232", f"Breakeven(moves={b.moves!r}) is not an option", None, "breakeven",
+                                  ['`moves="stop"` floors the stop at the entry price once the trigger trades; '
+                                   '`moves="target"` is `breakeven=level`, which moves the target (design 0036, '
+                                   "D8)"]))
+                return None
+            zero = b.offset is None or (isinstance(b.offset, (int, float)) and not isinstance(b.offset, bool)
+                                        and b.offset == 0.0)
+            if b.moves == "target" and not zero:
+                report(Diagnostic("W0232", "Breakeven(moves=\"target\") takes no offset", None, "breakeven",
+                                  ['it moves the target to the entry price itself (TASC\'s rule); an offset is for '
+                                   '`moves="stop"` (design 0036, D8)']))
+                return None
+            be_stop = b.moves == "stop"
+            if be_stop and not zero:
+                off_mode, off = self._level(b.offset, "Breakeven(offset=)", price)
+        return (float(bool(fb)), float(trailing), act_mode, float(be_stop), off_mode), (act, off)
 
     def _entry_order_args(self, o: Orders, et, resting: bool) -> tuple | None:
         """Design 0036's ``(expire, cancel)``: ``expire`` as a param (0 for none), ``cancel`` a Bool series or
@@ -1519,6 +1664,10 @@ def delist_flags(g) -> np.ndarray:
 
 
 # --- design 0039: what each trade paid in costs (``res.costs()``) -------------------
+FILL_BAR_COSTS = ("res.costs() can't split the impact of a stop or target that filled on its entry's bar "
+                  "(exits_on_fill_bar=True) for a strategy with capacity= and no percent costs: its price before "
+                  "costs is a level decided with the entry, which the bars don't hold. With percent costs "
+                  "(Costs(slippage_pct=...)) each fill's adverse move is in the bars and res.costs() works")
 COST_PARTS = ("commission", "slippage", "spread", "impact", "rounding")
 
 
@@ -1540,13 +1689,14 @@ def _raw_price(slot, reason, side, o, c, lv) -> float:
         return c
     if reason in (engine_py.EXIT, engine_py.REVERSE, engine_py.REST):
         return o
-    long = side < 0.0  # an exit sells a long
     level = {engine_py.STOP: stop, engine_py.TARGET: target, engine_py.LIQUIDATION: liq}.get(reason, math.nan)
     if level != level:
         return math.nan
-    against = reason != engine_py.TARGET  # a stop or a liquidation is reached by a move against the position
-    gap = (o <= level if long else o >= level) if against else (o >= level if long else o <= level)
-    return o if gap else level
+    # a stop or a liquidation is reached by a move against the position (an exit sells a long): already passed at
+    # `o` (a gap) it fills there, the broker's own rule (`path_exit` on a path that stays at `o`), else at the level
+    against = reason != engine_py.TARGET
+    hit, _ = engine_py.path_exit(-side, (o,) * 4, 0, o, level if against else math.nan, math.nan if against else level)
+    return o if hit is not None else level
 
 
 def _at_open(slot, reason, raw, o) -> bool:
@@ -1633,6 +1783,10 @@ class _Impacts:
         out, total, u = [], 0.0, 0.0
         start = o  # where the bar's path starts for a liquidation: after a resting entry filled inside it, there
         for k, (slot, reason, px, q, side) in enumerate(fills):
+            if slot != 1 and k and fills[k - 1][0] == 1 and reason in (engine_py.STOP, engine_py.TARGET):
+                # design 0036, D6: a fill-bar bracket fills at a level decided with the entry and priced from the
+                # fill, which no column holds
+                raise ValueError(FILL_BAR_COSTS)
             liq = reason == engine_py.LIQUIDATION and slot != 1
             if k and liq:  # the level after the bar's earlier fills
                 if self.by_series:
@@ -2676,8 +2830,14 @@ def unfilled(v: dict) -> list:
     for px, why, q in ((v["exit_price"], v["exit_reason"], v["exit_qty"]),
                        (v["exit2_price"], v["exit2_reason"], v["exit2_qty"])):
         if q == 0.0 and math.isnan(px):  # due, but nothing filled
-            # a market-on-close is the bar's last fill (in slot 1 too, after an entry): the position after the bar
-            held = v["position"] if why == engine_py.CLOSE else pos0
+            # a market-on-close is the bar's last fill (in slot 1 too, after an entry): the position after the bar;
+            # a fill-bar stop or target (design 0036, D6) comes right after the entry
+            if why == engine_py.CLOSE:
+                held = v["position"]
+            elif why in (engine_py.STOP, engine_py.TARGET) and got != 0.0:
+                held = pos0 + got
+            else:
+                held = pos0
             out.append({"kind": EXIT_REASONS.get(why, "?"), "requested": -held, "filled": 0.0, "cut": -held})
     return out
 

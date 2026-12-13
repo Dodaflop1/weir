@@ -1,0 +1,95 @@
+# design 0036's trade management (IR 22) with sleeves: stop-and-reverse with fill-bar brackets, a trailing stop with an activation level, margin, on five instruments with late listings, delistings and gaps
+weir-ir 22
+writer weir-signals 0.7.0
+signal v22_trade_management_panel
+input 0 open Price
+input 1 high Price
+input 2 low Price
+input 3 close Price
+input 4 sig Ratio
+input 5 _delist Bool
+output 0 position Volume
+output 1 avg_price Price
+output 2 cash Notional
+output 3 equity Notional
+output 4 entry_price Price
+output 5 exit_price Price
+output 6 exit_reason Ratio
+output 7 trade_pnl Notional
+output 8 next_entry Ratio
+output 9 next_exit Bool
+output 10 stop Price
+output 11 target Price
+output 12 entry_qty Volume
+output 13 entry_limit Price
+output 14 on_close Bool
+output 15 exit2_price Price
+output 16 exit2_reason Ratio
+output 17 exit2_pnl Notional
+output 18 liq_price Price
+output 19 maintenance Notional
+output 20 margin_capped Ratio
+output 21 margin_clamped Ratio
+output 22 forgiven Notional
+output 23 best_price Price
+output 24 stop_floor Price
+output 25 account_equity Notional
+output 26 account_cash Notional
+inputs 6
+lanes 1
+nodes 54
+input 0 1 0.0
+input 0 1 1.0
+input 0 1 2.0
+input 0 1 3.0
+input 0 1 4.0
+const 0 1 0.0
+sub 2 1 2 0
+const 0 1 0.5
+const 0 1 1.5
+mul 2 8 4 0
+mul 2 9 4 0
+add 2 7 10 0
+mul 2 6 11 0
+const 0 1 0.03
+const 0 1 nan
+input 0 1 5.0
+const 0 1 1.0
+lag 1 4 1 3.0
+gt 2 17 7 0
+where 3 15 16 18 0
+const 0 1 nan
+const 0 1 nan
+const 0 1 nan
+const 0 1 0.002
+const 0 1 nan
+broker 15 0 1 2 3 4 5 12 13 14 19 20 21 22 23 24 29 1.0 2.0 20.0 1.0 10000.0 0.01 0.0 0.01 0.0 1.0 2.0 0.0 0.0 0.0 1.0 0 0 516 0.04 0.035 nan nan 0.005 0.0 1.0 1.0 2.0 0.0 0.0
+slot 1 25 1 1.0
+slot 1 25 1 2.0
+slot 1 25 1 3.0
+slot 1 25 1 4.0
+slot 1 25 1 5.0
+slot 1 25 1 6.0
+slot 1 25 1 7.0
+slot 1 25 1 8.0
+slot 1 25 1 9.0
+slot 1 25 1 10.0
+slot 1 25 1 11.0
+slot 1 25 1 12.0
+slot 1 25 1 13.0
+slot 1 25 1 14.0
+slot 1 25 1 15.0
+slot 1 25 1 16.0
+slot 1 25 1 17.0
+slot 1 25 1 18.0
+slot 1 25 1 19.0
+slot 1 25 1 20.0
+slot 1 25 1 21.0
+slot 1 25 1 22.0
+slot 1 25 1 23.0
+slot 1 25 1 24.0
+const 0 1 nan
+const 0 1 nan
+cs_account 3 28 50 51 2 5.0 10000.0
+cs_account 3 27 50 51 2 5.0 10000.0
+outputs 27 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 52 53

@@ -190,7 +190,8 @@ const char *weir_last_error(void);
 /* ---------------------------------------------------------------- programs */
 
 /* Load a program from IR text: the contents of a file saved by Python's
- * signal.save() (IR 7 to 21; IR 17 for event inputs, design 0023), or signal.ir.to_text() (IR 1 to 6). A
+ * signal.save() (IR 7 to 22; IR 17 for event inputs, design 0023), or
+ * signal.ir.to_text() (IR 1 to 6). A
  * strategy's broker has 15 outputs per bar, or 18 when it can exit twice in
  * one bar (IR 10, design 0016: a reversal at the open, then a market-on-close
  * at the close; the second exit is outputs 15 to 17, exit2_price,
@@ -207,10 +208,14 @@ const char *weir_last_error(void);
  * entry_stop, entry_bars_left and stop_limit_refused after the blocks above;
  * the stop level and cancel are inputs like any other. With slippage_pct= or
  * half_spread_pct= (IR 21, design 0039) it appends entry_adverse and
- * exit_adverse, and exit2_adverse when it has two exit slots, after every
- * other block: each fill's adverse move per unit as charged, NaN when the
+ * exit_adverse, and exit2_adverse when it has two exit slots, after the
+ * blocks above: each fill's adverse move per unit as charged, NaN when the
  * slot is empty; with capacity= too, entry_impact, exit_impact and
  * exit2_impact, each fill's impact per unit before a tick grid's round-up.
+ * With exits_on_fill_bar=True, stop=trail(...) or a Breakeven that moves the
+ * stop (IR 22, design 0036 phase 2) it appends best_price and stop_floor after
+ * every other block (a reversing broker with fill-bar brackets has two exit
+ * slots); the activation level and the offset are inputs like any other.
  * Count a program's outputs with
  * weir_program_outputs; nothing else differs. `ir` is a
  * NUL-terminated UTF-8 string. Returns a new program, which the caller frees

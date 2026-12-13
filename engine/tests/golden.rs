@@ -166,7 +166,7 @@ fn golden_programs_reproduce_their_bits() {
     // every version this engine reads has a golden file that runs (IR 18 is reserved for a design it doesn't
     // have yet; `v18_reserved` pins its refusal)
     assert!(Program::reads_ir_version(17) && !Program::reads_ir_version(18) && Program::reads_ir_version(19));
-    assert!(Program::reads_ir_version(20) && Program::reads_ir_version(21));
+    assert!(Program::reads_ir_version(20) && Program::reads_ir_version(21) && Program::reads_ir_version(22));
     for v in (min..=max).filter(|&v| Program::reads_ir_version(v)) {
         assert!(versions.contains(&v), "no golden file runs IR {v}");
     }
@@ -344,16 +344,16 @@ fn refused_golden_files_give_their_error() {
         };
         assert_eq!(got, want.join(" "), "{name}: {err}");
     }
-    let future = Program::load(golden_dir().join("v22_future.weir-ir")).unwrap_err();
+    let future = Program::load(golden_dir().join("v23_future.weir-ir")).unwrap_err();
     assert_eq!(
         future.to_string(),
-        "unsupported IR version 22: this engine reads IR 1 to 21; the file was written by weir-signals 22.0.0; \
+        "unsupported IR version 23: this engine reads IR 1 to 22; the file was written by weir-signals 23.0.0; \
          upgrade weir-signals"
     );
     let reserved = Program::load(golden_dir().join("v18_reserved.weir-ir")).unwrap_err();
     assert_eq!(
         reserved.to_string(),
-        "unsupported IR version 18: this engine reads IR 1 to 21 except 18, which is reserved for a design this \
+        "unsupported IR version 18: this engine reads IR 1 to 22 except 18, which is reserved for a design this \
          engine doesn't have yet; the file was written by weir-signals 18.0.0"
     );
 }

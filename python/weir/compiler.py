@@ -120,6 +120,14 @@ EVENTS_IR_VERSION = 17
 # `to_text()` alike, whatever else it has (design 0040's operators included);
 # every other program keeps its version and its text.
 PERCENT_COSTS_IR_VERSION = 21
+# IR 22 adds brokers with trade management (design 0036, phase 2): bit 9 of
+# the `broker` line's flag word, five params (fill-bar brackets, the trail
+# flag, the activation level's mode, breakeven-moves-the-stop, the offset's
+# mode), two args (the activation level, the offset) and two outputs
+# (`best_price`, `stop_floor`). A program with such a broker is written as IR
+# 22, with declaration lines, by `save()` and by `to_text()` alike, whatever
+# else it has; every other program keeps its version and its text.
+MANAGEMENT_IR_VERSION = 22
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -321,10 +329,13 @@ class IR:
         with margin or financing (design 0022) IR 16, one with stop entries,
         expiry or cancel (design 0036) IR 19, one with an operator of design
         0040 (``%``, ``round``, ``valuewhen``, ...) IR 20, one with percent
-        costs (design 0039) IR 21, and one with an event input (design 0023)
-        IR 17 (unless it has a feature of IR 19, 20 or 21), each with
-        declaration lines, whatever else it has."""
-        if self.percent_costs:
+        costs (design 0039) IR 21, one with trade management (design 0036,
+        phase 2) IR 22, and one with an event input (design 0023) IR 17
+        (unless it has a feature of IR 19 to 22), each with declaration lines,
+        whatever else it has."""
+        if self.management:
+            lines = [f"weir-ir {MANAGEMENT_IR_VERSION}", *self.declarations()]
+        elif self.percent_costs:
             lines = [f"weir-ir {PERCENT_COSTS_IR_VERSION}", *self.declarations()]
         elif self.operators_0040:
             lines = [f"weir-ir {OPERATORS_IR_VERSION}", *self.declarations()]
@@ -507,6 +518,11 @@ class IR:
     def percent_costs(self) -> bool:
         """Whether the program has a broker with percent slippage or half spread (design 0039; IR 21)."""
         return any(n.op == "broker" and engine_py.broker_percent_costs(n.params) for n in self.walk())
+
+    @cached_property
+    def management(self) -> bool:
+        """Whether the program has a broker with trade management (design 0036, phase 2; IR 22)."""
+        return any(n.op == "broker" and engine_py.broker_management(n.params) for n in self.walk())
 
     @cached_property
     def two_exits(self) -> bool:
@@ -1479,11 +1495,13 @@ class Signal:
         ``capacity=`` (design 0021) IR 15, one with margin or financing
         (design 0022) IR 16, one with an event input (design 0023) IR 17, one
         with stop entries, expiry or cancel (design 0036) IR 19, one with an
-        operator of design 0040 (``%``, ``round``, ``valuewhen``, ...) IR 20
-        and one with percent costs (design 0039) IR 21, whatever else they
-        have; every other program is IR 7."""
+        operator of design 0040 (``%``, ``round``, ``valuewhen``, ...) IR 20,
+        one with percent costs (design 0039) IR 21 and one with trade
+        management (design 0036, phase 2) IR 22, whatever else they have;
+        every other program is IR 7."""
         self._check_saveable()
-        version = (PERCENT_COSTS_IR_VERSION if self.ir.percent_costs
+        version = (MANAGEMENT_IR_VERSION if self.ir.management
+                   else PERCENT_COSTS_IR_VERSION if self.ir.percent_costs
                    else OPERATORS_IR_VERSION if self.ir.operators_0040
                    else ENTRY_ORDERS_IR_VERSION if self.ir.entry_orders
                    else EVENTS_IR_VERSION if self.ir.events
