@@ -219,7 +219,7 @@ A perpetual future's funding rate is the clearest case of data with two times. B
 - **About a third of Binance's settlement times are a few milliseconds after the hour** (08:00:00.008). Weir uses them as published: such a settlement is seen by the 08:00–09:00 bar, one bar after a settlement at exactly 08:00, and `res.events["funding"]` shows the bar for each one. That is why `at_open`, which waits for the next bar's open, differs only slightly.
 - **The funding charged from the event input equals `weir.margin.funding_per_bar`** on every bar of both symbols, bit for bit: the check design 0022 set for the switch to events.
 
-The full output is in [funding_results.txt](funding_results.txt). Binance licenses the archive under CC BY-NC-SA 4.0 and its terms don't allow hosting the files, so they aren't in the repository: `python funding.py fetch` downloads them (216 files, about 5 MB) and `python funding.py` reruns the study in a few seconds. [`examples/funding_filter.py`](../../examples/funding_filter.py) is the same study on synthetic data, which runs with no download.
+Data: Binance Vision (data.binance.vision), CC BY-NC-SA 4.0. The table and [funding_results.txt](funding_results.txt), the full output, are derived from it, so they are under CC BY-NC-SA 4.0 too; the code is under the repository's licence. Binance's terms don't allow hosting the files, so they aren't in the repository: `python funding.py fetch` downloads them (216 files, about 5 MB) and `python funding.py` reruns the study in a few seconds. [`examples/funding_filter.py`](../../examples/funding_filter.py) is the same study on synthetic data, which runs with no download.
 
 ## Survivorship
 

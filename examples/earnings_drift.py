@@ -80,13 +80,6 @@ def surprise(t: Time, close: Price,
     return eps.first(eps.actual) - eps.first(eps.estimate)
 
 
-@signal
-def surprise_from_dates(t: Time, close: Price,
-                        eps: Events(actual=Ratio, estimate=Ratio, bar="session", calendar=SESSIONS, period=True,
-                                    vintage="pit")) -> Ratio:
-    return eps.first(eps.actual) - eps.first(eps.estimate)
-
-
 # --- the synthetic market ----------------------------------------------------------------------------------------
 def market(seed: int = SEED) -> tuple:
     """(bars: a long frame indexed by (t, instrument), stamped at 09:30 New York; reports: one row per report,
@@ -194,7 +187,7 @@ def main() -> dict:
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        surprise_from_dates.backtest(bars, eps=table.assign(known_at=pd.to_datetime(reports["date"])))
+        surprise.backtest(bars, eps=table.assign(known_at=pd.to_datetime(reports["date"])))
     w = [str(c.message) for c in caught if issubclass(c.category, WeirWarning) and "W0918" in str(c.message)]
     print(f"  the same table with its dates as pandas midnights: {w[0].split(':')[0] if w else 'no warning'}"
           f" ({w[0].split(': ', 1)[1][:60] if w else ''}...)")

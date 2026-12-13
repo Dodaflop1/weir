@@ -18,7 +18,9 @@ archive: 1-hour klines (``futures/um/monthly/klines``), funding rates
 (``futures/um/monthly/markPriceKlines``), whose opening price at a
 settlement's hour is the mark the funding is charged at. 216 files, about
 5 MB. Binance licenses the files under CC BY-NC-SA 4.0 and its terms don't
-allow hosting them, so they are git-ignored, never committed.
+allow hosting them, so they are git-ignored, never committed. The results file
+is derived from them, so it carries their licence and credit (a header line);
+this script is under the repository's licence.
 """
 
 from __future__ import annotations
@@ -36,6 +38,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..", "..")
 CACHE = os.path.join(HERE, "dl_binance_um")
 RESULTS = os.path.join(HERE, "funding_results.txt")
+# The results are derived from Binance's archive, so they carry its licence (its terms, §2.4 and §4.5); the code
+# stays under the repository's licence.
+CREDIT = ("Data: Binance Vision (data.binance.vision), CC BY-NC-SA 4.0. These results are derived from it and are "
+          "licensed under CC BY-NC-SA 4.0 too.")
 SYMBOLS = ["BTCUSDT", "ETHUSDT"]
 MONTHS = [f"{y}-{m:02d}" for y in (2023, 2024, 2025) for m in range(1, 13)]
 URLS = {
@@ -89,6 +95,8 @@ def fetch() -> None:
 def main() -> None:
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
+        print(CREDIT)
+        print()
         print("Funding filter on Binance USD-M perpetuals, 2023-01-01 to 2025-12-31 (design 0023, §7.1)")
         print("long from the next open while the last settled rate >= 0.01%; 0.04% per side; funding at the mark")
         print("Sharpe from daily returns (365 a year), with its 95% interval\n")

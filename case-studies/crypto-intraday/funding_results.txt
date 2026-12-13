@@ -1,3 +1,5 @@
+Data: Binance Vision (data.binance.vision), CC BY-NC-SA 4.0. These results are derived from it and are licensed under CC BY-NC-SA 4.0 too.
+
 Funding filter on Binance USD-M perpetuals, 2023-01-01 to 2025-12-31 (design 0023, §7.1)
 long from the next open while the last settled rate >= 0.01%; 0.04% per side; funding at the mark
 Sharpe from daily returns (365 a year), with its 95% interval

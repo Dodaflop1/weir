@@ -15,7 +15,8 @@ close per *date*. Weir reads it as an event input:
 Day D's 16:00 row ends before D's VIX exists, so the value first shows on day
 D+1's row (the next session's: Monday's for a Friday close). A strategy
 decides at D+1's close and fills at the open of the session after, D+2.
-Stamping the real publication time, 16:15, gives exactly the same rows.
+Stamping the real publication time, 16:15, gives the same trades here (a
+signal that reads `vol.age` or `vol.known_at` would see the difference).
 
 The rule here: long the index from the next open while the VIX closed below
 its previous close (`vol.vix < lag(vol.vix, 1)`, two VIX closes, on the
@@ -29,6 +30,9 @@ news the index's next session continues. So the leaks have something to find:
   D's value shows on day D's row, as with the 16:00 stamp (on a half day,
   which closes at 13:00, the 16:00 stamp happens to be late enough, and the
   midnight isn't). Weir flags the midnights (W0918);
+- **close-to-close returns with `signal.shift(1)`**, the usual pandas
+  backtest: day D's VIX decides the return from D's 16:00 close to D+1's, so
+  it trades at a close 15 minutes before the number existed;
 - **the same-day join in pandas**: day D's VIX decides day D's trade, from its
   open: the classic lookahead, which Weir can't express (an order fills at the
   next open, and a market-on-close exit can't read a value published during
@@ -115,18 +119,34 @@ def cboe(csv: str, bars_csv: str) -> tuple:
 
 
 # --- the joins -----------------------------------------------------------------------------------------------
-def same_day(bars: pd.DataFrame, vix: pd.DataFrame) -> dict:
-    """The pandas lookahead: day D's VIX decides day D's trade, from D's open to D's close."""
-    v = pd.Series(vix["vix"].to_numpy(), index=pd.DatetimeIndex(pd.to_datetime(vix["date"])))
-    v = v.reindex(bars.index.tz_localize(None) if bars.index.tz is not None else bars.index)
-    calmer = (v < v.shift(1)).to_numpy()
-    ret = np.where(calmer, bars["close"].to_numpy() / bars["open"].to_numpy() - 1.0 - 2 * COSTS.commission_pct / 100,
-                   0.0)
+def _sharpe(ret: np.ndarray) -> dict:
     r = pd.Series(ret)
     daily = float(r.mean() / r.std())
     sr, se = daily * np.sqrt(252), float(np.sqrt((1 + daily ** 2 / 2) / len(r) * 252))   # Lo's error, as stats()
     return {"sharpe": sr, "sharpe_lo": sr - 1.96 * se, "sharpe_hi": sr + 1.96 * se,
             "return_pct": float((np.prod(1 + ret) - 1) * 100)}
+
+
+def _calmer(bars: pd.DataFrame, vix: pd.DataFrame) -> np.ndarray:
+    """Day D's VIX close below day D-1's, on each date's row (a plain pandas join on the date)."""
+    v = pd.Series(vix["vix"].to_numpy(), index=pd.DatetimeIndex(pd.to_datetime(vix["date"])))
+    v = v.reindex(bars.index.tz_localize(None) if bars.index.tz is not None else bars.index)
+    return (v < v.shift(1)).to_numpy()
+
+
+def same_day(bars: pd.DataFrame, vix: pd.DataFrame) -> dict:
+    """The pandas lookahead: day D's VIX decides day D's trade, from D's open to D's close."""
+    cost = 2 * COSTS.commission_pct / 100
+    return _sharpe(np.where(_calmer(bars, vix), bars["close"].to_numpy() / bars["open"].to_numpy() - 1.0 - cost, 0.0))
+
+
+def close_to_close(bars: pd.DataFrame, vix: pd.DataFrame) -> dict:
+    """The usual pandas backtest: position = signal.shift(1), times close-to-close returns. Day D's VIX (16:15)
+    decides the return from D's 16:00 close to D+1's close. Costs on each change of position."""
+    pos = pd.Series(_calmer(bars, vix).astype(float)).shift(1).fillna(0.0).to_numpy()
+    ret = pd.Series(bars["close"].to_numpy()).pct_change().fillna(0.0).to_numpy()
+    turn = np.abs(np.diff(np.r_[0.0, pos]))
+    return _sharpe(pos * ret - turn * COSTS.commission_pct / 100)
 
 
 def main(argv=None) -> dict:
@@ -168,6 +188,7 @@ def main(argv=None) -> dict:
                  if issubclass(c.category, WeirWarning) and "W0918" in str(c.message)]
     names = {"dates": 'Weir, dates="end", tz="America/New_York"', "16:15": "Weir, stamped 16:15 New York",
              "16:00": "Weir, stamped 16:00 (a wrong stamp)", "midnight": "Weir, dates as pandas midnights",
+             "shift": "pandas, close to close with signal.shift(1)",
              "same_day": "pandas, the same day's VIX from its open"}
     print(f"{label}: {len(sessions):,} sessions, {len(vix):,} closes")
     print(f"  {'join':44s} {'Sharpe (95% CI)':>24s} {'return':>8s}")
@@ -179,9 +200,10 @@ def main(argv=None) -> dict:
         out[key] = s
         print(f"  {names[key]:44s} {s['sharpe']:+6.2f} ({s['sharpe_lo']:+.2f} to {s['sharpe_hi']:+.2f}) "
               f"{s['return_pct']:+7.0f}%")
-    out["same_day"] = s = same_day(bars, vix)
-    print(f"  {names['same_day']:44s} {s['sharpe']:+6.2f} ({s['sharpe_lo']:+.2f} to {s['sharpe_hi']:+.2f}) "
-          f"{s['return_pct']:+7.0f}%")
+    for key, fn in (("shift", close_to_close), ("same_day", same_day)):
+        out[key] = s = fn(bars, vix)
+        print(f"  {names[key]:44s} {s['sharpe']:+6.2f} ({s['sharpe_lo']:+.2f} to {s['sharpe_hi']:+.2f}) "
+              f"{s['return_pct']:+7.0f}%")
     same = res["dates"].bars.equals(res["16:15"].bars)
     print(f"  dates=\"end\" and 16:15 stamps give the same bars: {same}")
     if w0918:

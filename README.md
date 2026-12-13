@@ -512,9 +512,9 @@ def daily_trend(t: Time, close: Price) -> Bool:
 
 ## Event inputs: data published at a time
 
-Most data beyond price bars arrives as **events**: an earnings report, a perpetual future's funding rate, a closing volatility index, a macro release. Each has two times: the period it describes (the quarter to 30 September, the eight hours before a funding settlement) and the moment it became public (the press release at 16:05 on 24 October, the settlement at 08:00). The usual pandas join uses the wrong one. On Binance's BTC and ETH perpetuals for 2023–2025, a filter that holds the perpetual while the last funding rate is at or above 0.01% has a Sharpe of **+0.08** on BTC and **+0.30** on ETH when each rate is used from its settlement, and **+1.15** and **+2.31** when each rate is labelled by the start of the eight hours it covers, as a resampled table labels it ([the case study](case-studies/crypto-intraday/#funding-rates-the-naive-join-design-0023)).
+Much of the data beyond price bars arrives as **events**: an earnings report, a perpetual future's funding rate, the VIX's daily close. Each has two times: the period it describes (the third quarter; the eight hours before a funding payment) and the moment it became public (the press release at 16:05 on 24 October; the payment at 08:00). The usual pandas join uses the first, so the backtest trades on news before it existed. On Binance's BTC and ETH perpetuals for 2023–2025, a filter that holds the perpetual while the last funding rate is at or above 0.01% has a Sharpe of **+0.08** and **+0.30** when each rate is used from the moment it was paid, and **+1.15** and **+2.31** when each rate is labelled by the start of the eight hours it covers ([the case study](case-studies/crypto-intraday/#funding-rates-the-naive-join-design-0023); data: Binance Vision, CC BY-NC-SA 4.0).
 
-An event input is a table declared in the signature, and Weir joins it by the time each row became known:
+You declare an event input in the signature and pass its table, and Weir joins each row from the moment it became known:
 
 ```python
 from weir import Costs, Events, Orders, Price, Ratio, Time, fillna, percent_of_equity, strategy, where
@@ -522,92 +522,55 @@ from weir import Costs, Events, Orders, Price, Ratio, Time, fillna, percent_of_e
 @strategy(size=percent_of_equity(100), costs=Costs(commission_pct=0.04), bar="1h")
 def funding_filter(t: Time, open: Price, high: Price, low: Price, close: Price,
                    funding: Events(rate=Ratio, mark=Price, bar="1h")) -> Orders:
-    hot = funding.rate >= 0.0001                         # the last settled rate, from the moment it settled
+    hot = funding.rate >= 0.0001                         # the last rate paid, from the moment it was paid
     return Orders(entry=where(hot, 1.0, 0.0), exit=~hot,
-                  funding=fillna(funding.new_sum(funding.rate * funding.mark), 0.0))  # each settlement's charge
+                  funding=fillna(funding.new_sum(funding.rate * funding.mark), 0.0))  # what each payment costs
 
-res = funding_filter.backtest(bars, funding=settlements)  # settlements: known_at, rate, mark
-res.events["funding"]                                      # the bar on which each settlement became visible
+res = funding_filter.backtest(bars, funding=payments)   # payments: known_at, rate, mark
+res.events["funding"]                                    # the bar on which each payment became visible
 ```
 
-- **The table** has a `known_at` column (the moment each row became public) and one column per declared field. A panel's table also has an `instrument` column; a table that applies to every instrument (a macro release, a borrow rate) is declared `scope="global"` and has none. Reports that describe a period add `period=True` and a `period` column, and say what kind of table it is (`vintage=`, below). Pass it by name: `backtest(bars, funding=table)`. pandas, Polars and Arrow tables all work.
-- **When a bar sees an event.** A bar's timestamp is its start, and its values are computed at its end. A bar sees an event once its end has reached `known_at` (plus `delay=`, a publication or processing lag, default 0). An order decided on that bar fills at the next open, never before the event was public. A settlement at exactly 08:00 is seen by the 07:00–08:00 bar; one stamped 08:00:00.008 by the 08:00–09:00 bar. `funding.at_open` is stricter: the events known when the bar *opened*. A market-on-close exit may read only those (W0106), since an event published during the bar wasn't known at its open.
-- **There is no way to join on the period.** `period` is a value you can read, never a time Weir joins on. So the period join above can't be written.
-- **Event values have their own clock**, which ticks once per event. `funding.rate` read on a bar is the last visible event's value, held. `lag(funding.rate, 3)` is three settlements ago, and `rolling_mean(eps.actual, 4)` the mean of the last four reports, however many bars they span. Two events on one bar are two steps.
-- **What else you can read:** `age` (the time since the last event), `count()` and `count("90D")`, `arrived` (an event became visible on this bar), `new_count`, `new_sum(x)` (the sum over the events that became visible on this bar: what funding needs, three settlements on a daily bar), `known_at`, `period`, and for revised reports `first(x)`, `latest(x)` and `period_ago(x, n)`.
-- **`res.events`** (for a strategy or a portfolio; `signal.event_rows(bars, funding=table)` for a signal) lists every event with the bar it became visible on (`visible_on`, that bar's end `row_end`) and the bar `at_open` first sees it (`at_open_on`). It is the first thing to check when a backtest looks too good.
-- **Funding charged from the events.** A perpetual strategy's `Orders(funding=...)` takes `fillna(funding.new_sum(funding.rate * funding.mark), 0.0)`: each settlement's rate times its mark, charged on the position held across it ([design 0022](docs/design/0022-margin.md)). It is exactly the column `weir.margin.funding_per_bar` builds, which is kept as the check.
-- **Runs on the Python engine,** for one instrument or many, in backtests and live. The Rust engine and saved programs come with phase 3. Sweeps don't take event inputs yet.
+- **The table** needs `known_at`, the moment each row became public, and a column for each declared field. On many instruments it also needs `instrument`, unless it applies to all of them (`scope="global"`, for a macro release).
+- **When a bar sees an event.** A bar sees an event once the bar has ended at or after `known_at` (plus an optional `delay=`), and an order decided there fills at the next open. A payment at exactly 08:00 is seen by the 07:00–08:00 bar; one stamped 08:00:00.008 by the next bar. A market-on-close exit may only use events known when its bar opened (`funding.at_open`).
+- **There is no way to join on the period** a report covers: it is only a value you can read.
+- **Counting in events, not bars.** `lag(funding.rate, 3)` is the rate three payments ago, however many bars that spans. You can also read `age` (time since the last event), `count`, `arrived`, `new_sum` (the total of the events that arrived on this bar), and for revised reports `first`, `latest` and `period_ago`.
+- **`res.events`** lists every event with the bar on which it became visible (`signal.event_rows(...)` for a signal). Check it first when a backtest looks too good.
+- **Funding** for a perpetual is charged straight from the payments, as above, with exactly the result of `weir.margin.funding_per_bar`.
+- It runs on the Python engine, for one instrument or many, in backtests and live. The Rust engine comes with phase 3.
 
-### What a date or a time stamp means
-
-`known_at` is the moment the value became public, as a time: aware datetimes in any time zone, or naive ones read as UTC. Weir takes vendors' times as they are and never rounds them: about a third of Binance's funding times are a few milliseconds after the hour, so those settlements are seen one hourly bar later, which is what the vendor's time says.
-
-- **A date is not a time.** Many free files carry only a date. A column of dates is refused unless you say what a date means: `Events(..., dates="end", tz="America/New_York")` reads a date as the end of that day in New York, so the value is seen from the first bar that ends after midnight. If you know more (before the open, after the close), build the real times in pandas instead.
-- **Daily bars of a stock market** end at the close, not at midnight. A live process updates day D's bar at 16:00, so a report at 16:05 can't be in it. Declare `bar="session", calendar="XNYS"` (holidays and half days come from `pip install weir-signals[calendars]`), and stamp each daily bar at its session's open with `weir.calendars.restamp_daily(bars, "XNYS")`. A bar then ends at 16:00 (13:00 on a half day): the 16:05 report is seen on day D+1's bar and fills at the open of D+2, as live. `bar="1D"` is right for crypto, whose day ends at midnight UTC.
-- **`bar=`** must be the bars' real length. A longer one would make events visible early, so a backtest refuses bars closer together than `bar` (and two bars in one session with `bar="session"`), and live rejects them.
-
-### Common traps
+### Dates, time stamps and the common traps
 
 Weir enforces the timing once the time stamps and the declaration are right. It can't tell whether a stamp is honest, so these are yours to get right:
 
-| Trap | What goes wrong | What to do |
-|---|---|---|
-| **A date read as midnight** | `pd.to_datetime("2024-10-24")` is 00:00, so a report published after that day's close is seen all day before it came out. | Keep dates as dates and declare `dates="end", tz=...`. A column whose times are all at midnight is flagged (W0918): Weir can't tell a date in disguise from a real midnight. |
-| **A 16:00 stamp on a value published at 16:15** | Index options, the VIX and other volatility indexes print until 16:15 New York time, after stocks close at 16:00. Stamped 16:00, the value leaks into the 16:00 bar. | Stamp the real publication time (16:15), or use `dates="end"`. Weir can't know a stamp is 15 minutes early. |
-| **Restated figures** | A vendor's "latest" table holds final, revised figures stamped with the date of the first print, so the backtest trades on numbers that didn't exist yet. | Declare what the table is: `vintage="pit"` (point in time: each revision is a later row, read with `first` or `latest`) or `vintage="restated"`. A restated value reaching an order is an error (W0220) unless the strategy opts in with `restated="allow"`, which marks every result as not point in time and can't be saved. |
-| **A vendor's time that is too early** | A "first print" table that is really restated, or a time stamp from a later file. | Only the source can tell. W0918 also catches reports known before their period ended. |
+- **A date is not a time.** `pd.to_datetime("2024-10-24")` is midnight, so a report published after that day's close is seen all day before it came out. Keep dates as dates and declare what they mean: `Events(..., dates="end", tz="America/New_York")` reads a date as the end of that day in New York. A column of dates without it is refused; a column whose times are all at midnight is flagged (W0918), since Weir can't tell a date from a real midnight.
+- **A 16:00 stamp on a value published at 16:15.** The VIX and index options close at 16:15 New York time, after stocks. Stamped 16:00, the value leaks into the 16:00 bar. Stamp the real time, or use `dates="end"`.
+- **Daily stock bars end at the close, not at midnight.** Declare `bar="session", calendar="XNYS"` (holidays and half days need `pip install weir-signals[calendars]`), and stamp each day's bar at its open with `weir.calendars.restamp_daily(bars, "XNYS")`. A report at 16:05 on day D is then seen on day D+1's bar and fills at the open of D+2, as it would live.
+- **Restated figures.** A vendor's "latest" table holds revised figures stamped with the first report's date. Say which kind of table you have: `vintage="pit"` (each revision is a later row) or `vintage="restated"`, whose values can't reach an order (W0220) unless you opt in with `restated="allow"`, which marks every result as not point in time.
+- Vendors' times are used as given, never rounded, and `bar=` must be the bars' real length (closer bars are refused).
 
 ### Live
 
 ```python
 live = funding_filter.live()
-live.warmup(history, funding=past_settlements)                     # history, with its events
-live.event("funding", known_at=ts, rate=0.0001, mark=97_000.0)     # pushed as it arrives; no output
-step = live.update(t=bar_t, open=..., high=..., low=..., close=...)  # sees it if the bar has ended by ts
+live.warmup(history, funding=past_payments)                       # history, with its events
+live.event("funding", known_at=ts, rate=0.0001, mark=97_000.0)     # push each event as it arrives
+step = live.update(t=bar_t, open=..., high=..., low=..., close=...)  # sees it if the bar ends at or after ts
 ```
 
-- Push each event as it arrives, then call `update` once the bar has ended. The first `update` whose bar has ended at or after `known_at` sees it, as the backtest does.
-- An event that arrives after the bar that should have shown it is **late**: it is applied at the next bar, as if published at that bar's end, and reported (W0917, `live.late_events`). It is never dropped, and never applied in the past.
-- `live.event_log` records every event as applied, so `backtest(live.log, funding=live.event_log["funding"])` reproduces the live run bit for bit.
-- An `update` called before its bar has ended, by the live clock (`live(clock=...)`, the wall clock by default), warns once (W0919): the backtest assumes it comes after.
-- Snapshots keep the events waiting in the queue, so a restarted process continues exactly.
-
-### Warnings and errors
-
-- **W0917:** an event arrived late live and was applied at the next bar.
-- **W0918:** times that are all at midnight (probably dates), reports known before their period ended, or events for an instrument with no bars.
-- **W0919:** a live `update` came before its bar had ended.
-- **W0220:** a restated value reaches an output or an order; **W0221:** a restated program can't be saved; **W0222:** an invalid declaration (no `bar=`, a `bar` different from a timeframe's, no `Time` input); **W0223:** a table with `period=True` and no `vintage=`; **W0224:** an event-clock operation reads a price ("the price when?"); **W0225:** `first`, `latest` or `period_ago` on a table without periods.
-- A column of dates without `dates=`, a missing `known_at`, a revision that goes down within a period: a `ValueError` naming the row.
+- Call `update` once the bar has ended; if the clock says it came early, Weir warns (W0919).
+- An event that arrives too late for its bar is applied at the next bar and reported (W0917), never dropped. For a strategy that reads `at_open`, an event pushed after its bar opened is late too.
+- `backtest(live.log, funding=live.event_log["funding"])` reproduces the live run exactly, and snapshots keep events still waiting.
+- A live panel refuses instruments whose bars start at different times when the strategy reads `at_open` of a `scope="global"` input; a backtest allows them.
 
 ### Signals from option markets: the VIX
 
-The VIX and other numbers computed from option prices (30-day implied volatility, skew, the term structure) are event inputs like any other ([design 0041](docs/design/0041-options-scope.md)). Weir doesn't trade options; it can use these numbers as signals. Cboe's daily history gives one close per date, so declare it with `dates="end"` on session bars:
+Weir doesn't trade options, but numbers computed from them, such as the VIX, are event inputs like any other ([design 0041](docs/design/0041-options-scope.md)). Cboe's daily file gives one close per date:
 
 ```python
-from weir import Events, Orders, Price, Time, lag, percent_of_equity, strategy, where
-from weir.calendars import restamp_daily
-
-@strategy(size=percent_of_equity(95))
-def vol_falling(t: Time, open: Price, high: Price, low: Price, close: Price,
-                vol: Events(vix=Price, bar="session", calendar="XNYS",
-                            dates="end", tz="America/New_York")) -> Orders:
-    calmer = vol.vix < lag(vol.vix, 1)               # the last VIX close below the one before it
-    return Orders(entry=where(calmer, 1.0, 0.0), exit=~calmer)
-
-res = vol_falling.backtest(restamp_daily(spy, "XNYS"), vol=vix)   # vix: known_at (dates), vix
+vol: Events(vix=Price, bar="session", calendar="XNYS", dates="end", tz="America/New_York")
 ```
 
-- **The lag.** Day D's VIX closes at 16:15 and, read with `dates="end"`, is known at midnight after D. Day D's bar ends at 16:00, before that, so the value first appears on the next session's bar, D+1 (Monday's for a Friday close). The strategy decides at D+1's close and fills at the open of D+2. Stamping the real 16:15 time gives exactly the same bars.
-- **What leaks:** a 16:00 stamp shows day D's value on day D's bar, 15 minutes before it existed; so do dates left as pandas midnights; and the pandas habit of trading day D from its open on day D's VIX is a full day of lookahead, which Weir can't express. [`examples/vix_regime.py`](examples/vix_regime.py) shows each on synthetic data, and reads a Cboe file you download with `--csv` (Cboe's data isn't included).
-
-### The validation
-
-Two examples put the naive join beside Weir's, with the numbers ([design 0023](docs/design/0023-events.md), §7):
-
-- **Funding rates, real data:** the table at the top of this section, from Binance's public archive. [`examples/funding_filter.py`](examples/funding_filter.py) runs it on synthetic data, or on the archive's files with `--data`; [the case study](case-studies/crypto-intraday/#funding-rates-the-naive-join-design-0023) downloads them.
-- **Post-earnings drift, synthetic data** ([`examples/earnings_drift.py`](examples/earnings_drift.py)): 100 stocks over 2,520 sessions, reports before the open or after the close, a planted drift. Weir's join has a Sharpe of +3.64; joined on the period's end, +4.59; with dates read as midnight, +3.71. The drift is planted, so the correct Sharpe is high; the point is the gap.
+Day D's VIX closes at 16:15, after day D's bar ends at 16:00, so it first appears on the next session's bar (Monday's for a Friday close): a strategy decides at D+1's close and fills at the open of D+2. Stamping the real 16:15 time gives the same trades here. [`examples/vix_regime.py`](examples/vix_regime.py) shows what leaks with a 16:00 stamp, with dates left as midnight, and with pandas' close-to-close `shift(1)` and same-day backtests, and reads a Cboe file you download (`--csv`). [`examples/earnings_drift.py`](examples/earnings_drift.py) does the same for earnings on synthetic data: Sharpe +3.64 joined correctly, +4.59 joined on the quarter's end.
 
 ## Recursive state: `scan`
 
@@ -1008,11 +971,7 @@ Weir 0.7 is a working core, not a finished product. The priorities below come fr
 - [x] **Sweeps composed with the controls**, phase 3 of [design 0017](docs/design/0017-parameter-sweeps.md), released in 0.6.0: walk-forward switching costs from the picks' holdings, the best-vs-best random-entry control, and W0908 (see [Walk-forward and the random-entry control on a sweep](#walk-forward-and-the-random-entry-control-on-a-sweep)).
 - [x] **The TradingView case-study rerun**, phase 4 of [design 0017](docs/design/0017-parameter-sweeps.md#16-phase-4-as-built), released in 0.6.0: the five strategies swept over grids around their published settings (874 settings in all), with the overfitting statistics and walk-forward with switching costs; and the best-vs-best random-entry control, interpreted since the fix below (see [the case study](case-studies/tradingview-strategies/#parameter-sweeps-design-0017)).
 - [x] **A fair best-vs-best control**, released in 0.6.0 ([design 0017 §17](docs/design/0017-parameter-sweeps.md#17-amendment-the-controls-random-entries-luc-79-approved)): one circular shift per run, shared by every sampled setting, moves the settings' real entries, so the random settings are as alike as the real ones; on a true null the real best's mean percentile is about 50%, where phase 3's control gave 5.8% to 39.5% across the design's measurements.
-- [x] **Event inputs, phase 1**, released in 0.7.0 ([design 0023](docs/design/0023-events.md)): a table of dated events, such as funding rates or earnings reports, joins your bars only from the moment each event was published.
-  - You declare it in the signal, for example `funding: Events(rate=Ratio, bar="1h")`, and pass the table with `backtest(bars, funding=table)`. Each row of the table needs `known_at`, the time the event became public.
-  - A bar sees an event only once the bar has ended at or after `known_at` (plus an optional `delay=`). There is no way to join on the period a report covers. A column of plain dates is refused unless you say what a date means (`dates="end", tz=...`), and times that are all at midnight get a warning (W0918).
-  - Event values have their own clock: `lag(funding.rate, 3)` is three events ago. There are also `age`, `count`, `arrived`, `new_sum`, `at_open` (the events known when the bar opened: a market-on-close exit may read these, or values from earlier bars, but not an event that came out during the bar), and revisions (`first`, `latest`, `period_ago`). A table of restated figures is refused unless you opt in with `restated="allow"`, which marks the results.
-  - It runs on the Python engine, for one instrument or many. Sweeps don't take event inputs yet. The Rust engine and saved programs come in phase 3.
+- [x] **Event inputs, phase 1**, released in 0.7.0 ([design 0023](docs/design/0023-events.md)): tables of dated events, such as funding rates or earnings reports, joined to your bars only from the moment each was published, on the Python engine (see [Event inputs](#event-inputs-data-published-at-a-time)).
 - [x] **Margin, liquidation and financing, phases 1 and 2**, released in 0.7.0 ([design 0022](docs/design/0022-margin.md)): `margin=Margin(initial, maintenance, liquidation_fee_pct)` for strategies and sleeves (entries cut by initial margin, liquidation on the bar's extreme at the exact level), borrow fees, carry and perpetual funding (constant or per bar, `weir.margin.funding_per_bar`), `res.margin` and `step.margin`. It runs on both engines, bit for bit the same: a strategy with `margin=` or financing saves as IR 16 and `engine="auto"` runs it in Rust, with or without `capacity=`. Snapshots taken in phase 1 restore in both engines, except a snapshot of a strategy that also uses a calendar field (`hour(t, tz)`, `session_open`, ...), which both refuse with `WrongProgramError`. Portfolios get margin in phase 3.
 - [x] **Capacity and liquidity, phases 1 and 2**, released in 0.7.0 ([design 0021](docs/design/0021-capacity.md)): `capacity=Capacity(max_participation, impact=k)` caps each bar's fills by volume, cancels an entry's unfilled rest, carries an exit's rest to the next open, and charges square-root price impact; `res.capacity`, live `max_qty` and `step.unfilled`. It runs on both engines, bit for bit the same: a strategy with `capacity=` saves as IR 15 and `engine="auto"` runs it in Rust. Snapshots taken in phase 1 restore in both engines, except a snapshot of a strategy that also uses a calendar field (`hour(t, tz)`, `session_open`, ...), which both refuse with `WrongProgramError`.
 - [x] **Rolling order statistics, covariance and regression, phases 1 and 2**, released in 0.7.0 ([design 0019](docs/design/0019-indicators.md)): `rolling_median`, `rolling_quantile`, `rolling_rank`, `rolling_cov`, `rolling_corr`, `rolling_regression`, `rolling_meandev` and `rolling_weighted` on both engines, with live snapshots, bit for bit the same in each. A signal that uses them saves as IR 14 and `engine="auto"` runs it in Rust. Snapshots taken in phase 1 restore in both engines, except a snapshot of a signal that also uses a calendar field (`hour(t, tz)`, `session_open`, ...), which both refuse with `WrongProgramError`.
@@ -1020,12 +979,7 @@ Weir 0.7 is a working core, not a finished product. The priorities below come fr
 
 **On `main`, not yet released** (install from GitHub, see [Installation](#installation))
 - [x] **Everyday operators** ([design 0040](docs/design/0040-everyday-operators.md)): `crossover`, `crossunder`, `highest`, `lowest`, `bars_since_highest`, `bars_since_lowest`, `valuewhen`, `%`, `floor`, `ceil`, `round`, `cumprod`, `rolling_skew`, `rolling_kurt`, and `either` / `both`, an "or" and an "and" that a condition still warming up can't hide. Both engines, live and backtest, bit for bit. A signal that uses `%`, rounding, `cumprod`, skew, kurtosis, bars since the high or low, or `valuewhen` saves as IR 20; the others build existing operators and keep their version.
-- [x] **Event inputs live, phase 2** ([design 0023](docs/design/0023-events.md#13-phase-2-as-built)): the same signals, strategies and portfolios run live, with the same results as a backtest, bit for bit.
-  - Push each event as it arrives with `live.event("funding", known_at=..., rate=...)` (on a live panel, `live.event("funding", "BTCUSDT", known_at=..., rate=...)`). The first `update` whose bar has ended at or after `known_at` sees it.
-  - An event that arrives after the bar that should have shown it is late: it is applied at the next bar, as if it had been published at that bar's end, and reported (W0917, `live.late_events`). `live.event_log` records every event as it was applied, so `backtest(live.log, funding=live.event_log["funding"])` reproduces the live run exactly.
-  - Call `update` once the bar has ended: if the clock says it came early, Weir warns once (W0919). Snapshots keep the events waiting in the queue, so a restarted process continues exactly, and `warmup(history, funding=table)` feeds history with its events.
-  - The clock also decides lateness for a strategy or signal that reads `at_open`: an event pushed after its bar opened is late for it (W0917) and takes the bar's end as its time, so `age` reads differently from a backtest of the original table. Feed history with `warmup`, not with `live.event` and `update` on the wall clock, or give `live(clock=...)` a test clock that follows the bars.
-  - A live panel refuses a cross-section whose instruments start their bars at different times when the signal reads `at_open` of a `scope="global"` input; a backtest of the same data evaluates each instrument on its own.
+- [x] **Event inputs live, phase 2** ([design 0023](docs/design/0023-events.md#13-phase-2-as-built)): the same signals, strategies and portfolios run live, with the same results as a backtest, bit for bit, late events and restarts included (see [Live](#live)).
 - [x] **Event inputs, phase 4** ([design 0023](docs/design/0023-events.md)): the validation, with the naive join beside Weir's on Binance's funding rates (real data, [case study](case-studies/crypto-intraday/#funding-rates-the-naive-join-design-0023)) and on synthetic earnings; `res.events`, the bar on which each event became visible; perpetual funding charged from an event input with `new_sum`; and the guide to [event inputs](#event-inputs-data-published-at-a-time), with the VIX as a signal ([design 0041](docs/design/0041-options-scope.md)'s phase 0).
 - [x] **Stop and stop-limit entries, expiry and cancel**, phase 1 of [design 0036](docs/design/0036-order-layer-v2.md): `Orders(entry_type=stop(price))` and `stop_limit(stop, limit)`, which fill when the price reaches a level (at the open on a gap, as a broker does), `expire=n` and `cancel=`, on both engines, live and in saved programs (IR 19), bit for bit the same in each (see [Strategies](#strategies-orders-fills-and-costs)). The [bull flag with the video's buy-stop](case-studies/order-layer-v2/) checks it against the gap the bull-flag study measured; its real-data run is still to come.
 

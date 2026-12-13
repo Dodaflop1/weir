@@ -221,6 +221,7 @@ class Examples(unittest.TestCase):
         self.assertIn('dates="end" and 16:15 stamps give the same bars: True', res.stdout)
         self.assertGreater(sr["Weir, stamped 16:00 (a wrong stamp)"], right + 0.2, res.stdout)
         self.assertGreater(sr["pandas, the same day's VIX from its open"], 3.0, res.stdout)
+        self.assertGreater(sr["pandas, close to close with signal.shift(1)"], right + 0.2, res.stdout)
         self.assertIn("the VIX of Wed 2015-01-14 is visible on the Thu 2015-01-15 row (it ends 16:00); a trade on it "
                       "fills at the open of Fri 2015-01-16", res.stdout)
         self.assertIn("the VIX of Fri 2015-01-09 is visible on the Mon 2015-01-12 row (it ends 16:00); a trade on it "
