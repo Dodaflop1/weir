@@ -307,6 +307,8 @@ pub(crate) enum Bug {
     TimetableAtBarEnd,
     /// A series field's latch left out of snapshots.
     CostLatchNotSaved,
+    /// A resting entry filled while a cost was older than `max_age`.
+    StaleRestFills,
 }
 
 #[cfg(test)]

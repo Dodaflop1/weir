@@ -3539,10 +3539,15 @@ class Broker:
         if any(not self.seen[j] for j in series):
             out[self.o_held + 1] = 1.0
             return True
-        if self.max_age and any(self.ages[j] > self.max_age for j in series):
+        if self._stale():
             out[self.o_held + 2] = 1.0
             return True
         return False
+
+    def _stale(self) -> bool:
+        """Whether a series field's latched value is older than ``max_age`` (D4)."""
+        return bool(self.max_age) and any(self.ages[j] > self.max_age for j, k in enumerate(self.kinds)
+                                          if k in (1.0, 2.0))
 
     def _w(self, W, forced=False):
         """The extra arguments of ``_open`` / ``_close`` for a capacity broker (the reference volume, forced);
@@ -3877,6 +3882,10 @@ class Broker:
                         out[18] = r
                 self.pend = 0.0
             u_open = self.qty
+        elif self.pend != 0.0 and self.qty == 0.0 and self.series and self._stale():
+            # design 0039, D4: while a cost is older than max_age a resting entry is a new trade that can't open:
+            # it keeps resting (its age still counts at the close), and the bar is counted (W0972)
+            out[self.o_held + 2] = 1.0
         elif self.pend != 0.0 and self.qty == 0.0:  # a resting entry: a limit, a stop or a stop-limit
             side = self.pend
             raw = self._rest_fill(o, h, l)

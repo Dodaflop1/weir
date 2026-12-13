@@ -677,9 +677,12 @@ No entry is placed until every cost series has had a valid value (design
 
 EXPLANATIONS["W0972"] = """Runtime warning: entries refused by `max_age`.
 
-`Costs(max_age=n)` refuses new entries while any cost series' latched value is
-more than `n` bars old (design 0039, D4), for a feed that may stop updating.
-Exits still fill, at the held value."""
+`Costs(max_age=n)` opens no new trade while any cost series' latched value is
+more than `n` bars old (design 0039, D4), for a feed that may stop updating:
+a new entry is refused, and a resting entry placed earlier doesn't fill. It
+keeps resting (its `expire=` still counts) and can fill once the cost is
+fresh again. The warning counts the bars. Exits still fill, at the held
+value."""
 
 EXPLANATIONS["W0973"] = """Runtime warning: a cost timetable never matched a row.
 

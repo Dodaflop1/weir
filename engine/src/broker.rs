@@ -1939,6 +1939,10 @@ impl Broker {
                 self.pend = 0.0;
             }
             u_open = self.qty;
+        } else if self.pend != 0.0 && self.qty == 0.0 && self.stale() && !planted(Bug::StaleRestFills) {
+            // design 0039, D4: while a cost is older than max_age a resting entry is a new trade that can't open:
+            // it keeps resting (its age still counts at the close), and the bar is counted (W0972)
+            self.out[O_COST_COUNTS + 2] = 1.0;
         } else if self.pend != 0.0 && self.qty == 0.0 {
             // a resting entry (a limit, a stop or a stop-limit): at the open on a gap (the open reference), else at
             // its level (the bar's volume)
@@ -2206,16 +2210,22 @@ impl Broker {
     /// Whether this close's entry is refused (D4): a series field has had no valid value yet (W0971), or a
     /// latched value is older than `max_age` (W0972); counted.
     fn cost_refused(&mut self) -> bool {
-        let max_age = self.series.as_ref().map_or(0.0, |cs| cs.max_age);
         if (0..4).any(|j| self.is_series(j) && !self.seen[j]) {
             self.out[O_COST_COUNTS + 1] = 1.0;
             return true;
         }
-        if max_age != 0.0 && (0..4).any(|j| self.is_series(j) && self.ages[j] > max_age) {
+        if self.stale() {
             self.out[O_COST_COUNTS + 2] = 1.0;
             return true;
         }
         false
+    }
+
+    /// Whether a series field's latched value is older than `max_age` (D4); false without cost series.
+    #[inline]
+    fn stale(&self) -> bool {
+        let max_age = self.series.as_ref().map_or(0.0, |cs| cs.max_age);
+        max_age != 0.0 && (0..4).any(|j| self.is_series(j) && self.ages[j] > max_age)
     }
 
     // ------------------------------------------------ design 0036, phase 1: stop entries, expiry and cancel
@@ -3921,6 +3931,24 @@ mod tests {
         if let Some(m) = check("stop", out[5], 8.0 - (0.01 + 0.02)) {
             return Some(m);
         }
+        // max_age = 1 and a resting limit at 9: placed while fresh, held back on the two stale bars (counted),
+        // filled on the first bar after a fresh value, at that value
+        let blocks = Blocks { cost_series: CostSeries::new(&[1.0, 1.0, 0.0, -1.0, 1.0, -1.0, 0.0, -1.0, 0.0, -1.0], &[])
+                                  .ok(), ..Blocks::default() };
+        let mut p = pparams(0.0);
+        p[0] = 0.0;
+        p[12] = 1.0; // a limit entry
+        let mut b = Broker::with_blocks(&[0; N_ARGS + 1], &p, None, blocks).unwrap();
+        let (mut stale, mut filled) = (Vec::new(), Vec::new());
+        for (i, (low, h)) in [(10.0, 0.01), (9.5, NAN), (9.5, NAN), (8.0, NAN), (8.0, 0.02), (8.0, 0.02), (8.0, 0.02)]
+            .into_iter().enumerate() {
+            b.step(&[10.0, 10.0, low, 10.0, if i == 0 { 1.0 } else { 0.0 }, 0.0, NAN, NAN, 9.0, 0.0, NAN, h]);
+            stale.push(b.out[O_COST_COUNTS + 2]);
+            filled.push(b.out[4]);
+        }
+        if stale != [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0] || filled[5] != 9.0 + 0.02 || filled[..5].iter().any(|f| !f.is_nan()) {
+            return Some(format!("a stale resting entry: stale {stale:?}, fills {filled:?}"));
+        }
         // the scale doubles the series (slippage and slippage percent), never the constant half-spread percent
         let mut b = sbroker([1.0, 0.0, 1.0, 0.0], 2.0, 0.0, 0.0, 0.001);
         sbar(&mut b, 100.0, 1.0, NAN, &[0.02, 0.1]);
@@ -3948,7 +3976,7 @@ mod tests {
     #[test]
     fn planted_cost_series_bugs_are_caught() {
         for bug in [Bug::SeriesReadAtFillBar, Bug::InvalidLatchedAsZero, Bug::WarmupCountedAsHeld,
-                    Bug::ScaleOnConstants] {
+                    Bug::ScaleOnConstants, Bug::StaleRestFills] {
             crate::panel_tests::assert_caught(bug, series_hand_mismatch);
         }
         for bug in [Bug::SeriesReadAtFillBar, Bug::InvalidLatchedAsZero, Bug::TimetableAtBarEnd,

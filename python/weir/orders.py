@@ -2576,12 +2576,14 @@ def _warn_cost_series(strategy, res, stacklevel=3) -> None:
         say(f"W0970: `{strategy.name}`'s cost series held an invalid value (NaN, negative, infinite, or a percent of "
             f"100 or more) at its last valid one on {n_held} bar(s), the first at {first}{where}, the longest run "
             f"{max(h[2] for h in held)} bar(s): fills there paid the last valid cost (design 0039, D4)")
-    for col, code, why in (("cost_unseen", "W0971", "a cost series had no valid value yet (warm-up)"),
-                           ("cost_stale", "W0972", "a cost series' value was older than max_age")):
-        n = int(sum((b[col].to_numpy(dtype=float) != 0.0).sum() for b in parts))
-        if n:
-            say(f"{code}: `{strategy.name}` refused {n} entr{'y' if n == 1 else 'ies'} because {why}; exits always "
-                "fill (design 0039, D4)")
+    n = int(sum((b["cost_unseen"].to_numpy(dtype=float) != 0.0).sum() for b in parts))
+    if n:
+        say(f"W0971: `{strategy.name}` refused {n} entr{'y' if n == 1 else 'ies'} because a cost series had no "
+            "valid value yet (warm-up); exits always fill (design 0039, D4)")
+    n = int(sum((b["cost_stale"].to_numpy(dtype=float) != 0.0).sum() for b in parts))
+    if n:
+        say(f"W0972: on {n} bar(s) of `{strategy.name}`, a new entry was refused or a resting one held back because "
+            "a cost series' value was older than max_age; exits always fill (design 0039, D4)")
     times = res._times_us()
     for j, (kind, tid) in enumerate(kinds):
         name = engine_py.COST_SERIES_FIELDS[j]

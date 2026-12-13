@@ -394,12 +394,14 @@ def reference_failures(sp, bars, d, times_us) -> tuple:
     count("unseen", bars["cost_unseen"].to_numpy().sum())
     count("stale", bars["cost_stale"].to_numpy().sum())
     refused = np.flatnonzero((bars["cost_unseen"].to_numpy() != 0.0) | (bars["cost_stale"].to_numpy() != 0.0))
-    for t in refused:  # a refusal only where the state after that close says so
-        seen, age = ref.after[t]
-        stale = sp["max_age"] is not None and age > sp["max_age"]
-        if seen and not stale:
+    stale_after = [sp["max_age"] is not None and age > sp["max_age"] for _, age in ref.after]
+    for t in refused:  # a refusal where the state after that close says so, or a resting entry held back
+        prev = np.flatnonzero(ref.stepped[:t])
+        held_back = len(prev) and stale_after[prev[-1]] and ref.stepped[t]
+        if ref.after[t][0] and not stale_after[t] and not held_back:
             out.append(f"an entry refused at row {t} with every series valid and fresh")
             return out, ev
+        count("held_back", bool(held_back) and not stale_after[t])
     for t, slot, px, a, _ in fills_of(bars):
         side = fill_side(bars, t, slot)
         raw = px - side * a
@@ -419,12 +421,12 @@ def reference_failures(sp, bars, d, times_us) -> tuple:
         if not (abs(raw - o[t]) <= tol or abs(raw - c[t]) <= tol or lo[t] - tol <= raw <= h[t] + tol):
             out.append(f"row {t} slot {slot}: raw {raw!r} outside the bar")
             return out, ev
-        if slot == 1 and sp["entry"] == "market":
+        if slot == 1:
             prev = np.flatnonzero(ref.stepped[:t])
-            if len(prev):
+            if len(prev):  # a market entry decided at the close before, or a resting one filling on this bar
                 seen, age = ref.after[prev[-1]]
                 if not seen or (sp["max_age"] is not None and age > sp["max_age"]):
-                    out.append(f"row {t}: an entry decided at row {prev[-1]} without a valid, fresh cost")
+                    out.append(f"row {t}: an entry filled with the cost of row {prev[-1]}, not valid or not fresh")
                     return out, ev
         vals = ref.end_vals[t] if moc else ref.fill_vals[t]
         series_part = any(sp["kinds"][j] != "constant" and ref.prices(vals)[j] != 0.0 for j in range(4))
@@ -505,7 +507,7 @@ class Corpus(unittest.TestCase):
         """§8: each rule fires often."""
         _, ev = corpus_failures()
         for k, least in (("series_part", 4000), ("timetable_window", 600), ("timetable_default", 2000),
-                         ("held", 300), ("unseen", 25), ("stale", 15), ("moc_end", 60), ("slot3", 25),
+                         ("held", 300), ("unseen", 25), ("stale", 15), ("held_back", 5), ("moc_end", 60), ("slot3", 25),
                          ("rounded", 2000), ("percent_series", 3000), ("ticked", 100), ("moved", 200)):
             with self.subTest(event=k):
                 self.assertGreaterEqual(ev.get(k, 0), least, ev)
@@ -675,7 +677,7 @@ NAN = math.nan
 
 
 def hand(rows, costs, *, tick=None, policy="ignore", stop_=None, moc=None, entry_type=None, start="2024-01-02",
-         freq="1h", cs=None, decorator=None, size=None, scale=1.0):
+         freq="1h", cs=None, decorator=None, size=None, scale=1.0, expire=None):
     """A strategy over hand-written bars (o, h, l, c, sig) whose ``Orders(costs=)`` is ``costs(cs)`` (``cs``: a
     cost column, a Price), and its Python result, after checking Rust agrees bit for bit."""
     P = Price if tick is None else Price(tick=tick)
@@ -688,6 +690,8 @@ def hand(rows, costs, *, tick=None, policy="ignore", stop_=None, moc=None, entry
             kw["exit_on_close"] = lag(mc, 1) > 0.0
         if entry_type is not None:
             kw["entry_type"] = limit(lv)
+        if expire is not None:
+            kw["expire"] = expire
         return Orders(entry=sig, when_in_position=policy, costs=costs(cs) if costs is not None else None, **kw)
 
     s = Strategy(rules, "hand", size=size or units(10), capital=100_000.0, costs=decorator, _cost_scale=scale)
@@ -756,6 +760,28 @@ class Hand(unittest.TestCase):
         rows = [flat(10.0, 1.0), flat(10.0), flat(10.0), (10.0, 10.0, 9.0, 9.5, 0.0)]
         _, b, _ = hand(rows, stopped, cs=[0.01, NAN, NAN, NAN], stop_=from_entry(-0.05))
         self.assertEqual(b["exit_price"][3], 10.01 * 0.95 - 0.01)  # the stop fills, at the held value
+
+    def test_a_resting_entry_waits_while_its_cost_is_stale(self):
+        """D4 and the owner's §12 Q3: no new trade while a cost is older than max_age, a resting entry included.
+        Placed while fresh, it rests through the stale bars (counted, W0972) and fills once the cost is fresh."""
+        rows = [(10.0, 10.0, 10.0, 10.0, 1.0, 9.0)] + [(10.0, 10.0, 9.5, 10.0, 0.0, 9.0)] * 2 \
+            + [(10.0, 10.0, 8.0, 10.0, 0.0, 9.0)] * 4
+        cs = [0.01, NAN, NAN, NAN, 0.02, 0.02, 0.02]
+        _, b, _ = hand(rows, lambda cs: Costs(half_spread=cs, max_age=1), cs=cs, entry_type="limit")
+        # ages after each close 0, 1, 2, 3, 0: bars 1 and 2 don't reach the limit, bars 3 and 4 would but the cost
+        # is stale (held back, counted), bar 5 fills at the fresh value latched at close 4
+        self.assertEqual(list(b["cost_stale"]), [0, 0, 0, 1, 1, 0, 0])
+        self.assertEqual(list(b["entry_price"].notna()), [False] * 5 + [True, False])
+        self.assertEqual(b["entry_price"][5], 9.0 + 0.02)
+
+    def test_a_resting_entry_held_back_still_expires(self):
+        rows = [(10.0, 10.0, 10.0, 10.0, 1.0, 9.0)] + [(10.0, 10.0, 9.5, 10.0, 0.0, 9.0)] * 2 \
+            + [(10.0, 10.0, 8.0, 10.0, 0.0, 9.0)] * 4
+        cs = [0.01, NAN, NAN, NAN, 0.02, 0.02, 0.02]
+        _, b, _ = hand(rows, lambda cs: Costs(half_spread=cs, max_age=1), cs=cs, entry_type="limit", expire=3)
+        # it may fill on bars 1 to 3: 1 and 2 don't reach it, 3 holds it back (stale), then it expires
+        self.assertTrue(b["entry_price"].isna().all())
+        self.assertEqual(b["cost_stale"][3], 1.0)
 
     def test_a_resting_limit_pays_the_value_latched_before_its_fill(self):
         rows = [(10.0, 10.0, 10.0, 10.0, 1.0, 9.0)] + [(10.0, 10.0, 9.5, 10.0, 0.0, 9.0)] * 9 \
@@ -1105,7 +1131,7 @@ class Checks(unittest.TestCase):
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
             res.strategy._broker_warnings(res)
-        self.assertTrue(any("W0972: `hand` refused" in str(x.message) for x in w))
+        self.assertTrue(any("W0972: on 1 bar(s) of `hand`" in str(x.message) for x in w))
 
     def test_rows_outside_the_timetable(self):
         cal = weir.Calendar("UTC", start="2024-01-01", end="2024-01-31")
@@ -1292,6 +1318,9 @@ class PlantedBugs(unittest.TestCase):
                 if k in (1.0, 2.0) and not self.seen[j]:
                     out[self.o_held] += 1.0
         self.caught(mock.patch.object(B, "_latch", latch), {"reference", "hand"})
+
+    def test_a_resting_entry_filled_while_stale(self):
+        self.caught(mock.patch.object(B, "_stale", lambda self: False), {"hand", "reference"})
 
     def test_a_tick_count_series_read_as_a_price(self):
         with mock.patch.object(engine_py, "series_price", lambda v, tick: v):
