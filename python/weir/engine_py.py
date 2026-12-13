@@ -4233,6 +4233,8 @@ class Broker:
             out += [0.0, 0.0, 0.0]  # cost_held, cost_unseen, cost_stale
         if self.acct:  # design 0037: the evaluation's outputs
             self._acct_scratch()
+            if (_isnan(o) or _isnan(h) or _isnan(l) or _isnan(c)) and not _isnan(args[self.a_arg]):
+                self.last_t = args[self.a_arg]  # a row without prices: the next bar's entries are decided from it
             out += self._account_outputs(NAN)
         self.exits = 0
         if _isnan(o) or _isnan(h) or _isnan(l) or _isnan(c):
@@ -4652,7 +4654,7 @@ class Broker:
         self.trades = self.tdays = 0.0
         self.best_day = -math.inf
         self.day_closed = self.filled_today = self.force_pend = self.passed_once = False
-        self.a_cursor, self.cursor_t = None, NAN
+        self.a_cursor, self.cursor_t, self.last_t = None, NAN, NAN
         self.a_blocked = False
         self._acct_scratch()
 
@@ -4771,18 +4773,18 @@ class Broker:
             self._breach(rule)
 
     def _entry_blocked(self) -> bool:
-        """§3.2 step 5 (D6): whether no entry can fill on the next bar, decided at this close from what it knows:
-        the evaluation not running (before its start, failed, or passed with ``on_pass="stop"``), or, unless this
-        bar closed the day (the next row then starts a new one), the day paused, today's entries at
-        ``max_trades_per_day``, or the next bar, which starts at this bar's end at the earliest, ending after the
-        day's flat-by instant. A function of the state at the close, so the next step reads it again before its
-        day roll (``a_blocked``)."""
+        """§3.2 step 5 (D6): whether no entry can fill on the next bar, decided at the last row (``last_t``: this
+        close, or a later row without prices) from what it knows: the evaluation not running (before its start,
+        failed, or passed with ``on_pass="stop"``), or, unless that row's bar reaches the day's end (the next row
+        then starts a new day), the day paused, today's entries at ``max_trades_per_day``, or the next bar, which
+        starts at that row's end at the earliest, ending after the day's flat-by instant. A function of the
+        state, so the next step reads it again before its day roll (``a_blocked``)."""
         if not self._armed():
             return True
-        if self.day_closed:
+        if self.day_closed or self.last_t + self.a_bar >= self.day_end:
             return False
         return (self.ev_state == S_PAUSED or (self.max_trades != 0.0 and self.trades >= self.max_trades)
-                or self.cursor_t + 2.0 * self.a_bar > self.flat_at)
+                or self.last_t + 2.0 * self.a_bar > self.flat_at)
 
     def _placing(self, resting) -> bool:
         """§3.2 step 5: whether this close's entry request is placed: always without account rules. With them,
@@ -4904,6 +4906,7 @@ class Broker:
         if _isnan(t):
             return
         self.a_blocked = self._entry_blocked()
+        self.last_t = t
         if self.ev_state == S_WAIT:
             if not t >= self.a_start:
                 return
@@ -5137,7 +5140,7 @@ class Broker:
         return 0.0, False
 
     _ACCOUNT_STATE = ("ev_state", "ev_day", "day_end", "day_start", "day_cash", "a_S", "peak", "trades", "tdays",
-                      "best_day", "last_eq", "flat_at", "cursor_t")
+                      "best_day", "last_eq", "flat_at", "cursor_t", "last_t")
     _ACCOUNT_FLAGS = ("day_closed", "filled_today", "force_pend", "passed_once")
 
     def _save_account(self, w) -> None:

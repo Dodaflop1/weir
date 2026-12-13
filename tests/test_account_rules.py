@@ -552,6 +552,19 @@ class MoreHand(unittest.TestCase):
         self.assertEqual((b["exit_reason"].iat[2], b["exit_price"].iat[2], b["position"].iat[2]),
                          (ACCOUNT, M - 1049, 0.0))
 
+    def test_24_a_row_without_prices_decides_from_its_own_time(self):
+        """CME, flat_by="15:10", hourly bars from 12:00 CT, a signal at the 13:00 close (the 14:00 bar ends by
+        15:10: listed), no prices on the 14:00 row: the next bar (15:00) would end after 15:10, so that row lists
+        no entry and says ``entries`` False, and the 15:00 bar refuses the waiting entry (W0959)."""
+        rules = AccountRules(calendar=CME, flat_by="15:10")
+        rows = [bar(18000), bar(18000, sig=1), [nan, nan, nan, nan, 0.0, 0.0, nan], bar(18000)]
+        s, df, r = hand(rows, rules, times=chicago("2024-03-05", 12, 4))
+        _, steps = quiet(live_steps, s, df)
+        self.assertEqual([any(it["reason"] == "entry" for it in st.intents) for st in steps],
+                         [False, True, False, False])
+        self.assertEqual([st.evaluation["entries"] for st in steps], [True, True, False, True])
+        self.assertEqual((r.bars["rule_refused"].iat[3], r.bars["entry_price"].isna().all()), (1.0, True))
+
 class Checks(unittest.TestCase):
     """§4's compile-time checks (W0236-W0239), the combinations phase 1 refuses, and the routing."""
 
@@ -864,7 +877,7 @@ def reference(sp, df):
     st = {"cash": cap, "q": D(0), "avg": None, "stop": None, "pend": 0, "pend_exit": False, "state": 0, "day": 0,
           "day_i": None, "day_start": None, "day_cash": None, "S": None, "peak": None, "trades": 0, "tdays": 0,
           "filled": False, "closed": False, "best": None, "last_eq": None, "flat_at": math.inf, "force": False,
-          "passed": False}
+          "passed": False, "last_t": None, "blocked": False}
     out = {k: [] for k in ("position", "cash", "equity", "exit_price", "exit_reason", "entry_price", "eval_state",
                            "eval_day", "daily_floor", "dd_threshold", "rule_level", "eval_event", "rule_refused",
                            "rule_cut", "rule_ambiguous", "flat_gap", "eval_low", "rule_fill")}
@@ -999,8 +1012,17 @@ def reference(sp, df):
         bar["entry"] = px
         filled()
 
+    def blocked_after(t):
+        """Whether no entry can fill on the bar after the row at ``t`` (a close, or a row without prices)."""
+        if not armed():
+            return True
+        if st["closed"] or t + bar_us >= sess_end[st["day_i"]]:
+            return False
+        return st["state"] == PAUSED or bool(max_t and st["trades"] >= max_t) or t + 2 * bar_us > st["flat_at"]
+
     def refuse(t):
-        ok = st["state"] == ACTIVE and not (t + bar_us > st["flat_at"]) and not (max_t and st["trades"] >= max_t)
+        ok = (not st["blocked"] and st["state"] == ACTIVE and not (t + bar_us > st["flat_at"])
+              and not (max_t and st["trades"] >= max_t))
         if not ok and armed():
             bar["refused"] = 1
         return not ok
@@ -1093,9 +1115,12 @@ def reference(sp, df):
         bar.update(event=0, refused=0, cut=0, amb=0, gap=0, low=Decimal("Infinity"), fill=None, exits=[],
                    entry=None)
         stepped = not any(math.isnan(x) for x in (o, h, l, c))
+        if not stepped and st["state"] != 0:
+            st["last_t"] = t  # the next bar's entries are decided from this row's own time
         if stepped:
             o, h, l, c = D(o), D(h), D(l), D(c)
             path_hi[0] = h
+            st["blocked"] = st["state"] != 0 and blocked_after(st["last_t"])
             # 0. the start or a new day, then a forced flatten at the open
             j = next(k for k, e in enumerate(sess_end) if e > t)
             if st["state"] == 0:
@@ -1183,6 +1208,7 @@ def reference(sp, df):
             if st["state"] != 0 and not st["closed"] and t + bar_us >= sess_end[st["day_i"]]:
                 close_day(eq)
             st["last_eq"] = eq
+            st["last_t"] = t
             # 4. orders for the next bar
             if st["q"] != 0 and sp["stop"] and not math.isnan(df["lvl"].iat[i]):
                 st["stop"] = grid(D(df["lvl"].iat[i]), st["q"] < 0)
@@ -1194,8 +1220,7 @@ def reference(sp, df):
                     # decided at this close: unless this bar closed the day, no entry while paused, at the trade
                     # limit, or when the next bar (from this bar's end) would end after the flat-by instant; a
                     # refused reversal still exits
-                    if not st["closed"] and (st["state"] == PAUSED or (max_t and st["trades"] >= max_t)
-                                             or t + 2 * bar_us > st["flat_at"]):
+                    if blocked_after(t):
                         bar["refused"] = 1
                         if held != 0:
                             st["pend_exit"] = True
