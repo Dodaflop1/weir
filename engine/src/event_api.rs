@@ -362,7 +362,7 @@ impl StreamEvents {
     }
 }
 
-fn input_of<'a>(program: &'a Program, input: usize) -> Result<&'a EventDecl, TickError> {
+fn input_of(program: &Program, input: usize) -> Result<&EventDecl, TickError> {
     let events = &program.inner.ir.events;
     events.get(input).ok_or(TickError::NoEventInput { input, inputs: events.len() })
 }

@@ -68,6 +68,9 @@ fn single_matches(split: usize) -> bool {
     ok
 }
 
+/// A present cell of a panel golden: its lane, inputs and outputs.
+type Cell = (usize, Vec<f64>, Vec<f64>);
+
 /// `v17_events_panel` live, as `engine/tests/golden.rs` runs it (instruments' events in listings until their
 /// lanes appear): whether every present cell matches the golden file.
 fn panel_matches() -> bool {
@@ -77,7 +80,7 @@ fn panel_matches() -> bool {
     let head: Vec<usize> = lines.next().unwrap().split_whitespace().skip(1).step_by(2).map(|v| v.parse().unwrap())
         .collect();
     let (n, t) = (head[0], head[1]);
-    let mut cells: Vec<Vec<(usize, Vec<f64>, Vec<f64>)>> = vec![Vec::new(); t];
+    let mut cells: Vec<Vec<Cell>> = vec![Vec::new(); t];
     for l in lines {
         let (at, rest) = l.split_once(':').unwrap();
         let at: Vec<usize> = at.split_whitespace().map(|v| v.parse().unwrap()).collect();

@@ -800,19 +800,19 @@ fn events_do_not_allocate() {
         let mut row = |r: usize, rng: &mut Rng, stream: &mut Stream, panel: &mut PanelStream,
                        out: &mut [f64], panel_out: &mut [f64]| -> Result<(), TickError> {
             let t = 1.7e15 + H * r as f64;
-            for e in 0..n_ev {
+            for (e, last) in known.iter_mut().enumerate() {
                 for _ in 0..rng.below(4) {
                     // a quarter of the events late (known before the last row's end), the rest within this row
                     let at = if rng.below(4) == 0 { t - H * 0.5 } else { t + H * (rng.below(5) as f64) / 4.0 };
-                    known[e] = known[e].max(at.floor());
+                    *last = last.max(at.floor());
                     let m = event_values(rng, program, e, pushed, t, &mut ev_buf);
                     let v = &ev_buf[..m];
-                    stream.push_event(e, known[e], v)?;
+                    stream.push_event(e, *last, v)?;
                     if program.event_inputs()[e].is_global() {
-                        panel.push_event(e, None, known[e], v)?;
+                        panel.push_event(e, None, *last, v)?;
                     } else {
                         for lane in 0..lanes {
-                            panel.push_event(e, Some(lane), known[e], v)?;
+                            panel.push_event(e, Some(lane), *last, v)?;
                         }
                     }
                     pushed += 1;
