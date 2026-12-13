@@ -19,6 +19,8 @@ os.environ["NO_COLOR"] = "1"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 
 import weir  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_guarantees import same  # noqa: E402
 from weir import (Bool, Duration, Orders, Price, Ratio, Time, WeirError, day_of_month, ema, hour, hours,  # noqa: E402
                   lag, local_date, minute, minute_of_day, minutes, month, rolling_mean, seconds, signal, strategy,
                   units, weekday, where, year)
@@ -31,11 +33,6 @@ ZONES = ["UTC", "America/New_York", "America/Chicago", "America/Los_Angeles", "A
          "Asia/Tokyo", "Asia/Shanghai", "Australia/Sydney", "Australia/Lord_Howe", "Australia/Adelaide",
          "Pacific/Auckland", "Pacific/Chatham", "Africa/Cairo", "Asia/Tehran"]
 EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
-
-
-def same(a, b) -> bool:
-    a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
-    return a.shape == b.shape and bool(np.all((np.isnan(a) & np.isnan(b)) | (a.view(np.int64) == b.view(np.int64))))
 
 
 def codes(fn) -> list:

@@ -46,6 +46,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "case-studies", "crypto-momentum"))
 import crypto_momentum_oracle as oracle  # noqa: E402
 import study as st  # noqa: E402
 import weir  # noqa: E402
+from test_guarantees import same  # noqa: E402
 from test_crypto_momentum import synth  # noqa: E402
 from test_panel_strategies import ohlc_panel  # noqa: E402
 from weir import (Bool, Costs, Orders, Price, Ratio, Time, WeirError, WeirWarning, Weights,  # noqa: E402
@@ -71,11 +72,6 @@ def caught_codes(fn, *args, **kwargs):
         warnings.simplefilter("always")
         out = fn(*args, **kwargs)
     return out, [str(x.message)[:5] for x in w if issubclass(x.category, WeirWarning)]
-
-
-def same(a, b) -> bool:
-    a, b = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
-    return a.shape == b.shape and bool(np.all((a == b) | (np.isnan(a) & np.isnan(b))))
 
 
 # =============================================================================

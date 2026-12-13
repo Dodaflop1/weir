@@ -41,9 +41,9 @@ fn parse_hex(s: &str) -> f64 {
     f64::from_bits(u64::from_str_radix(s, 16).unwrap_or_else(|_| panic!("bad hex {s:?}")))
 }
 
-/// Bitwise equality, any NaN matching any NaN.
+/// Bitwise equality, NaNs included: every output NaN is the same NaN (LUC-137).
 fn same(a: f64, b: f64) -> bool {
-    (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits()
+    a.to_bits() == b.to_bits()
 }
 
 /// The tables of `NAME.events`: per event input, its rows in the table's order as `(lane, values)`, `values`

@@ -112,7 +112,7 @@ def write(golden_dir):  # pragma: no cover - run once, by hand
             "session's closing row, a lane with no row on a whole day, NaN values; momentum ranked among `fresh`.\n"
             "# Never regenerate it: a change to these bits is a change to what saved programs compute.\n"
             "# `lanes N rows T`, then one line per present cell, by row then lane:\n"
-            "# `row lane: each input's f64 bits -> each output's f64 bits` (16 hex digits). Any NaN matches any NaN.\n")
+            "# `row lane: each input's f64 bits -> each output's f64 bits` (16 hex digits). Outputs match bit for bit, NaNs included.\n")
     with open(path + ".panel-golden", "w") as f:
         f.write(head)
         f.write(f"lanes {LANES} rows {ROWS}\n")

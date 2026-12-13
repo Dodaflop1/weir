@@ -21,7 +21,8 @@ sys.path.insert(0, HERE)
 import weir  # noqa: E402
 from weir import (Orders, Price, Ratio, Time, ema, hour, hours, lag, local_date, rolling_mean,  # noqa: E402
                   session_close, session_open, signal, strategy, units, weekday, where)
-from test_time import irregular_times, same  # noqa: E402
+from test_guarantees import same  # noqa: E402
+from test_time import irregular_times  # noqa: E402
 
 try:
     import polars as pl

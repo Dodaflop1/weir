@@ -1,7 +1,7 @@
 # Expected output of v7_fixed_point.weir-ir, written once by Weir's Python reference engine.
 # Never regenerate it: a change to these bits is a change to what saved programs compute.
 # One row per tick: each input's f64 bits, `->`, each output's f64 bits (16 hex digits).
-# Any NaN matches any NaN.
+# Outputs match bit for bit, NaNs included.
 40c3878000000000 40c3888000000000 -> 3f947ae147ae147b 4059000000000000 7ff8000000000000 4059000000000000
 40c38c8000000000 40c3928000000000 -> 3fbeb851eb851eb8 405909999999999a 7ff8000000000000 4059066666666666
 40c37d8000000000 40c3820000000000 -> 3fb70a3d70a3d70a 4058f570a3d70a3d 3fdd70a3d70a3d71 4058f33333333333

@@ -218,7 +218,7 @@ def write(golden_dir):  # pragma: no cover - run once, by hand
         f.write("# Expected output of v17_events.weir-ir, written once by Weir's Python reference engine "
                 "(the Rust engine agreed), with the event tables in v17_events.events.\n" + HEADER +
                 "# One row per tick: each input's f64 bits, `->`, each output's f64 bits (16 hex digits). "
-                "Any NaN matches any NaN.\n")
+                "Outputs match bit for bit, NaNs included.\n")
         for i in range(len(t)):
             f.write(f"{_hex(t[i])} {_hex(x[i])} -> " + " ".join(_hex(v) for v in out[:, i]) + "\n")
     fund_engine = fund.assign(mark=fund["mark"] * 4.0)  # the ticked mark as the engine takes it: quarter ticks
@@ -243,8 +243,8 @@ def write(golden_dir):  # pragma: no cover - run once, by hand
                 "instruments with gaps, the third delisting early, the fourth listing late with four past "
                 "reports.\n" + HEADER +
                 "# `lanes N rows T`, then one line per present cell, by row then lane:\n"
-                "# `row lane: each input's f64 bits -> each output's f64 bits` (16 hex digits). Any NaN matches "
-                "any NaN.\n")
+                "# `row lane: each input's f64 bits -> each output's f64 bits` (16 hex digits). Outputs match bit for bit, "
+                "NaNs included.\n")
         f.write(f"lanes {len(NAMES)} rows {len(grid)}\n")
         cells = []
         for (ts, name), xv, outs in zip(df.index, df["x"], res.to_numpy(dtype=np.float64)):

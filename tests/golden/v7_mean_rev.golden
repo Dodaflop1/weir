@@ -1,7 +1,7 @@
 # Expected output of v7_mean_rev.weir-ir, written once by Weir's Python reference engine.
 # Never regenerate it: a change to these bits is a change to what saved programs compute.
 # One row per tick: each input's f64 bits, `->`, each output's f64 bits (16 hex digits).
-# Any NaN matches any NaN.
+# Outputs match bit for bit, NaNs included.
 4058e6fa1e074cb3 4318289061aa2d00 -> 7ff8000000000000
 405937c4fe902042 431828906ff84900 -> 7ff8000000000000
 4058c14bc485a782 4318289071297600 -> 7ff8000000000000

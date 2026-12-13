@@ -11,7 +11,8 @@ from fractions import Fraction
 import numpy as np
 import pandas as pd
 
-from test_orders import ENGINES, naive_replay, ohlc, ref, same, st
+from test_guarantees import same
+from test_orders import ENGINES, naive_replay, ohlc, ref, st
 from weir import (Bool, Costs, Orders, Price, Ratio, WeirError, contracts, diff, ema, from_entry,
                   limit, risk, strategy, where)
 from weir.ticks import level_to_ticks

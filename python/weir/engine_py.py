@@ -17,6 +17,7 @@ from __future__ import annotations
 import bisect
 import math
 import operator
+import struct
 from collections import deque
 
 import numpy as np
@@ -27,9 +28,26 @@ from .ticks import MAX_TICKS, level_to_ticks, price_to_ticks, ticks_to_price, wa
 
 NAN = float("nan")
 
+# The one NaN every output is written as (LUC-137): the positive quiet NaN,
+# ``kernels::OUTPUT_NAN`` in the Rust engine. ``float("nan")`` and ``np.nan``
+# have these bits on every platform Weir supports (CPython 3.11+ takes C99's
+# ``NAN``); spelling it by its bits keeps the definition from depending on it.
+OUTPUT_NAN = struct.unpack("<d", struct.pack("<Q", 0x7FF8000000000000))[0]
+
 
 def _isnan(x: float) -> bool:
     return x != x
+
+
+def _output(x: float) -> float:
+    """A value as an output is written: every NaN as ``OUTPUT_NAN`` (``output`` in kernels.rs says why)."""
+    return OUTPUT_NAN if x != x else x
+
+
+def _outputs(a: np.ndarray) -> np.ndarray:
+    """``_output`` over an array, in place."""
+    a[np.isnan(a)] = OUTPUT_NAN
+    return a
 
 
 # --- stateless scalar ops (IEEE semantics, never raise) ---------------------
@@ -5384,7 +5402,7 @@ class PyProgram:
             pos = np.cumsum(presence, axis=0) - 1  # position of each present cell within its lane
             row_lanes = [[(int(j), int(pos[t, j])) for j in np.flatnonzero(presence[t])] for t in range(T)]
         outs = self._run(lane_cols, [len(p) for p in present], labels, overflow, row_lanes)
-        out = np.full((len(self.ir.outputs), T, N), NAN)
+        out = np.full((len(self.ir.outputs), T, N), OUTPUT_NAN)
         for lane, p in enumerate(present):
             out[:, p, lane] = outs[lane]
         if overflow is not None:
@@ -5416,7 +5434,7 @@ class PyProgram:
         labels = [[int(r) for r in label[p]] for p in present]
         row_lanes = row_cells(t, lane, present, T) if self.ir.lanes else None
         outs = self._run(lane_cols, [len(p) for p in present], labels, overflow, row_lanes, events)
-        out = np.full((len(self.ir.outputs) if sel is None else len(sel), R), NAN)
+        out = np.full((len(self.ir.outputs) if sel is None else len(sel), R), OUTPUT_NAN)
         for j, p in enumerate(present):
             out[:, p] = outs[j] if sel is None else outs[j][sel]
         if overflow is not None:
@@ -5451,7 +5469,7 @@ class PyProgram:
                 continue
             for lane in range(N):
                 self._column(i, node, cols[lane], lane_cols[lane], Ts[lane], overflow, labels[lane])
-        return [np.array([c[o] for o in ir.outputs], dtype=np.float64).reshape(len(ir.outputs), T)
+        return [_outputs(np.array([c[o] for o in ir.outputs], dtype=np.float64).reshape(len(ir.outputs), T))
                 for c, T in zip(cols, Ts)]
 
     def _cs_column(self, i, node, cols, Ts, row_lanes) -> None:
@@ -5730,11 +5748,11 @@ class PyStream:
 
     def update(self, inputs) -> float:
         """One tick; the first output (the only one for most signals)."""
-        return self._run(inputs, self._accept(inputs))[self.ir.outputs[0]]
+        return _output(self._run(inputs, self._accept(inputs))[self.ir.outputs[0]])
 
     def update_all(self, inputs) -> list:
         vals = self._run(inputs, self._accept(inputs))
-        return [vals[o] for o in self.ir.outputs]
+        return [_output(vals[o]) for o in self.ir.outputs]
 
     def feed(self, columns: list[np.ndarray], events=None) -> np.ndarray:
         """Ticks through the row schedule; returns (n_outputs, T). The timestamps
@@ -5767,7 +5785,7 @@ class PyStream:
             self._push_table(k, events[k][1], pos[k], math.inf)
         if T:
             self._last = [float(columns[i][-1]) for i, _ in self._times]
-        return out
+        return _outputs(out)
 
     def _feed_ends(self, columns, events) -> list:
         """Each event input's row starts and ends over a history, after every check (none changes anything)."""
@@ -6188,4 +6206,4 @@ class PyPanelStream:
         out = np.full((N, len(self.ir.outputs)), NAN)
         for j in present:
             out[j] = [lanes[j].vals[o] for o in self.ir.outputs]
-        return out
+        return _outputs(out)

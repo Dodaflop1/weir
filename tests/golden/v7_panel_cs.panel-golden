@@ -2,7 +2,7 @@
 # Never regenerate it: a change to these bits is a change to what saved programs compute.
 # 8 instruments listing, delisting and missing bars; ties, NaNs, groups, a filter, an order-sensitive sum.
 # `lanes N rows T`, then one line per present cell, by row then lane:
-# `row lane: each input's f64 bits -> each output's f64 bits` (16 hex digits). Any NaN matches any NaN.
+# `row lane: each input's f64 bits -> each output's f64 bits` (16 hex digits). Outputs match bit for bit, NaNs included.
 lanes 8 rows 40
 0 0: bfe0000000000000 4000000000000000 3ff0000000000000 43184c8b57e75800 -> 3ff0000000000000 3fe5555555555555 bfd0000000000000 0000000000000000 3fcbee9056fb9c36 3ff0000000000000 c000000000000000 3ff0000000000000 3ff0000000000000 7ff8000000000000 7ff8000000000000 3fc5555555555554
 0 1: 8000000000000000 4000000000000000 7ff8000000000000 43184c8b57e75800 -> 7ff8000000000000 3ff0000000000000 bfd0000000000000 7ff8000000000000 3febee9056fb9c38 7ff8000000000000 c000000000000000 3ff0000000000000 3ff0000000000000 7ff8000000000000 7ff8000000000000 3fe5555555555555
