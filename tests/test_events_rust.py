@@ -240,14 +240,13 @@ def hand_signal(scope="instrument"):
 
 class Saved(unittest.TestCase):
     def test_snapshots_name_the_saved_text(self):
-        """IR 17's lines are §5.2's (phase 2's `events_text()` under the header); snapshots name the saved text's
+        """IR 17's lines are §5.2's; snapshots name the saved text's
         fingerprint, as every saved program's do, so they move between Python and a Rust process running the saved
         file."""
         for seed in range(30):
             sig = random_case(seed)[0]
             text = sig.ir.to_text()
             self.assertTrue(text.startswith("weir-ir 17\n"), seed)
-            self.assertEqual(text.split("\n", 1)[1], sig.ir.events_text().split("\n", 1)[1])
             self.assertTrue(sig.saved_ir().startswith("weir-ir 17\n"))
             self.assertEqual(sig.program_text(), sig.saved_ir())
             self.assertEqual(sig._program(None).fingerprint, fingerprint(sig.saved_ir()))
@@ -263,9 +262,8 @@ class Saved(unittest.TestCase):
             for engine in ("python", "rust"):
                 live = s.live(engine=engine, clock=lambda: 4e9) if scope == "instrument" else \
                     s.live(universe=["A", "B"], engine=engine, clock=lambda: 4e9)
-                args = ()  # one instrument, or a global input on the panel
                 for i in range(3):
-                    live.event("ev", *args, known_at=int(T0 + i * H + 10), v=float(i))
+                    live.event("ev", known_at=int(T0 + i * H + 10), v=float(i))
                 rows = {"A": {"x": 1.0}, "B": {"x": 2.0}}
                 if scope == "instrument":
                     live.update(t=T0, x=1.0)
@@ -351,10 +349,6 @@ class Saved(unittest.TestCase):
         self.assertGreater(len(res[0].trades), 0)
 
 
-def where_(c):
-    from weir import where
-    return where(c, 1.0, 0.0)
-
     @needs_rust
     def test_a_saved_file_runs_in_rust_as_the_signal_does(self):
         from weir import engine_rust
@@ -379,6 +373,11 @@ def where_(c):
                 for e in (["python", "rust"] if RUST else ["python"])]
         self.assertTrue(all(same(o, outs[0]) for o in outs))
         self.assertEqual(outs[0][0], 0.0)  # the event 1 us after `u`'s row starts is visible at its end
+
+
+def where_(c):
+    from weir import where
+    return where(c, 1.0, 0.0)
 
 
 class Goldens(unittest.TestCase):

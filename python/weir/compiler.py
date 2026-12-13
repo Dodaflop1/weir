@@ -416,14 +416,6 @@ class IR:
         return lines + [f"output {j} {n} {_unit_token(self.nodes[o].ty)}"
                         for j, (n, o) in enumerate(zip(names, self.outputs))]
 
-    def events_text(self) -> str:
-        """Design 0023, phase 2 (unreleased): the text a snapshot of a program with an event input was
-        fingerprinted by before phase 3 gave such programs IR 17, §5.2's lines under a placeholder header. Since
-        phase 3 such a program's snapshots name the fingerprint of its saved text (``program_text()``, as for every
-        other program), so a snapshot moves between Python and a Rust process running the saved file; phase 2's
-        snapshots, which no release wrote, are refused (``WrongProgramError``)."""
-        return "\n".join(["weir-ir 0", *self.declarations(), *self.node_lines()]) + "\n"
-
     @cached_property
     def account(self) -> bool:
         """Whether the program has a panel strategy's account total (IR 8)."""

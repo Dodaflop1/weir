@@ -1183,7 +1183,6 @@ class Routing(unittest.TestCase):
         from weir.snapshot import fingerprint
         self.assertEqual(plain.program_text(), plain.saved_ir())
         self.assertEqual(fingerprint(plain.program_text()), fingerprint(plain.saved_ir()))
-        self.assertNotEqual(fingerprint(plain.program_text()), fingerprint(plain.ir.events_text()))
         plain.live()
         plain.live(universe=["A"])
 

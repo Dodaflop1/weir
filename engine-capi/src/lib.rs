@@ -76,17 +76,28 @@ pub struct WeirTickError {
     /// the wrong number of event tables, 22: a NaN period (see `weir.h` for
     /// each kind's fields).
     pub kind: u32,
-    /// The input concerned (kinds 3 to 5, 8 to 11).
+    /// The input concerned (kinds 3 to 5, 8 to 11); the event input (12 to
+    /// 17, 22); the timestamp input (18).
     pub input: usize,
-    /// The row of history, or -1 for a single tick (kinds 4, 5, 8 to 11).
+    /// The row of history, or -1 for a single tick (kinds 4, 5, 8 to 11);
+    /// the table's row, or -1 for a push (15, 17, 22); the row of history,
+    /// or -1 (18).
     pub row: i64,
-    /// The expected count and the count given (kinds 1 to 3).
+    /// The expected count (kinds 1 to 3, 6; kind 7: the stream's lanes); the
+    /// queue's capacity (12); the values it takes (14); the program's event
+    /// inputs, or the panel's lanes (16); the event input (18, 19); the
+    /// listing (20); the event inputs (21).
     pub expected: usize,
+    /// The count given (kinds 1 to 3, 6, 7, 14, 21); why (18, 19); the
+    /// listings (20).
     pub got_count: usize,
-    /// The previous timestamp and the rejected one (kinds 4, 8 and 11; kind 10: the rejected one).
+    /// The previous timestamp (kinds 4, 8, 11, 18); the last `known_at`
+    /// pushed (13); the highest revision so far (17).
     pub last: f64,
+    /// The rejected timestamp (kinds 4, 8, 10, 11, 18); the rejected
+    /// `known_at` (13, 15); the rejected revision (17).
     pub got: f64,
-    /// The lane concerned (kinds 8 and 9; 10 and 11 in a panel), or -1.
+    /// The lane (kinds 8, 9; 10, 11 and 18 in a panel; 16 and 20), or -1.
     pub lane: i64,
 }
 

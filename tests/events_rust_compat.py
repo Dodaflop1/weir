@@ -4,8 +4,9 @@
 Phase 3 lets the Rust engine read IR 17 (event inputs) and gives programs with an
 event input that text. Every other program must keep its exact IR version, text,
 fingerprint, outputs, trades and snapshots (0023 §5.2, 0006 D2), and every
-program with an event input must keep its fingerprint (phase 2's
-``events_text``, which its snapshots name), its outputs and its live snapshots.
+program with an event input must keep its outputs (NaN sign aside in Rust's
+backtest, for the two programs named in the test); its fingerprint and live
+snapshot change once, by design (below).
 
 ``digests()`` uses only what existed before phase 3 (``saved_ir``,
 ``ir.to_text``, ``program_text``, the engines' backtests, a strategy's trades
@@ -37,8 +38,10 @@ The cases:
 Phase 3 changed one thing in those digests by design: a program with an event
 input now names its saved text in snapshots (``program_text()`` is
 ``saved_ir()``, as for every other program), where phase 2, never released,
-named ``events_text()``. So the 76 ``events_*`` programs' ``fingerprint`` and
-``snapshot_python`` digests change, and nothing else does.
+named phase 2's ``events_text()`` (removed in phase 3). So the 76 ``events_*``
+programs' ``fingerprint`` and ``snapshot_python`` digests change; apart from
+the NaN signs of two programs' Rust outputs (``Compatibility.NAN_SIGN``),
+nothing else does.
 ``tests/fixtures/events_rust_compat_phase3.json`` holds their new values,
 recorded with this branch (``python tests/events_rust_compat.py`` and those two
 fields of the 76 entries kept); ``test_events_rust.Compatibility`` checks every
