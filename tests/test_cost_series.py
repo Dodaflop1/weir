@@ -1330,6 +1330,81 @@ class WithEvents(unittest.TestCase):
                         self.assertTrue(same(matrix(got), want[k:]))
 
 
+class WithTradeManagement(unittest.TestCase):
+    def test_trails_and_fill_bar_brackets_with_cost_series_and_a_timetable(self):
+        """Design 0036 phase 2's block (bit 9) and this one (bit 10) on one broker: a trailing stop, fill-bar
+        brackets and a breakeven that moves the stop, with a slippage series, a half-spread timetable and capacity.
+        It saves as IR 23 with both bits; Rust runs the saved file and gives the Python engine's bars and trades;
+        live snapshots restore on either engine and continue bit for bit; and `res.costs()` adds up, fill-bar
+        exits included (the cost bit puts each fill's adverse move and impact in the bars, so #162's refusal for
+        capacity without a cost bit doesn't apply)."""
+        from weir import Breakeven, Volume, trail
+        from weir.snapshot import fingerprint
+
+        def make(fill_bar, trailing):
+            def rules(open: Price, high: Price, low: Price, close: Price, volume: Volume, sig: Ratio) -> Orders:
+                stp = trail(from_entry(0.0015), activate=from_entry(0.0005)) if trailing else from_entry(-0.0015)
+                return Orders(entry=sig, stop=stp, target=from_entry(0.003), exits_on_fill_bar=fill_bar,
+                              breakeven=Breakeven(from_entry(0.001), offset=from_entry(0.0002)),
+                              costs=Costs(slippage=lag(high - low, 1) * 0.05, commission_pct=0.02,
+                                          half_spread=by_time([("13:00", "15:00", 0.08, "Mon-Fri")], 0.01, tz="UTC"),
+                                          max_age=4))
+            return Strategy(rules, "managed", size=units(10), capital=1e6, capacity=Capacity(0.2, impact=0.01))
+
+        n, h = 300, 3_600_000_000.0
+        t0 = 1_704_067_200_000_000.0  # 2024-01-01 00:00 UTC, a Monday
+        rng = np.random.default_rng(36)
+        c = 100.0 * np.exp(np.cumsum(rng.normal(0, 0.003, n)))
+        o = np.r_[c[0], c[:-1]] * (1.0 + rng.normal(0, 0.001, n))
+        hi = np.maximum(o, c) * (1.0 + np.abs(rng.normal(0, 0.003, n)))
+        lo = np.minimum(o, c) * (1.0 - np.abs(rng.normal(0, 0.003, n)))
+        hi[rng.random(n) < 0.04] = np.nan  # gaps in the series' input: the latch holds, and ages
+        sig = np.where(rng.random(n) < 0.25, rng.choice([-1.0, 1.0], n), 0.0)
+        bars = pd.DataFrame({"open": o, "high": hi, "low": lo, "close": c, "volume": rng.uniform(5e3, 5e4, n),
+                             "sig": sig}, index=pd.to_datetime(t0 + h * np.arange(n), unit="us", utc=True))
+        bars.loc[bars["high"].isna(), "high"] = np.maximum(bars["open"], bars["close"])  # prices stay complete
+        bars["high"] = np.where(rng.random(n) < 0.04, np.nan, bars["high"])
+        for fill_bar, trailing in ((True, True), (True, False), (False, True)):
+            s = make(fill_bar, trailing)
+            text = s.saved_ir()
+            self.assertTrue(text.startswith(f"weir-ir {COST_SERIES_IR_VERSION}\n"), text[:12])
+            self.assertIn("\ntimetable ", text)
+            node = next(nd for nd in s.ir.nodes if nd.op == "broker")
+            flags = engine_py.broker_flags(node.params)
+            self.assertEqual(flags & (engine_py.FLAG_MANAGEMENT | engine_py.FLAG_COST_SERIES),
+                             engine_py.FLAG_MANAGEMENT | engine_py.FLAG_COST_SERIES)
+            res = [quiet(s.backtest, bars, engine=e) for e in ENGINES]
+            r0 = res[0]
+            tr = r0.trades
+            self.assertGreater(len(tr), 5)
+            self.assertGreater(r0.bars["cost_held"].sum(), 0)
+            self.assertGreater((r0.bars["cost_half_spread"] == 0.08).sum(), 0)
+            if fill_bar:
+                self.assertGreater(int((tr["exit_bar"] == tr["entry_bar"]).sum()), 0, "no exit on a fill bar")
+            if trailing:
+                self.assertTrue(np.isfinite(r0.bars["best_price"].to_numpy()).any())
+            for r in res[1:]:
+                self.assertTrue(same(r.bars.to_numpy(dtype=np.float64), r0.bars.to_numpy(dtype=np.float64)))
+                self.assertTrue(r.trades.equals(r0.trades))
+            if len(ENGINES) > 1:
+                from weir import engine_rust
+                self.assertEqual(s._program(engine_rust).fingerprint, fingerprint(text))
+            self.assertEqual(costs_failures(r0), [])
+            want = matrix(r0)
+            for k in (37, 151, 262):
+                for a in ENGINES:
+                    live = s.live(engine=a)
+                    quiet(live.warmup, bars.iloc[:k])
+                    snap = live.state_bytes()
+                    for b in ENGINES:
+                        again = load_state(s, snap, engine=b)
+                        self.assertEqual(again.state_bytes(), snap, (k, a, b))
+                        got = quiet(again.warmup, bars.iloc[k:])
+                        with self.subTest(fill_bar=fill_bar, trailing=trailing, k=k, saved_on=a, restored_on=b):
+                            self.assertTrue(same(matrix(got), want[k:]))
+                            self.assertEqual(costs_failures(got), [])
+
+
 class Compatibility(unittest.TestCase):
     def test_programs_without_cost_series_are_unchanged(self):
         """Every digest recorded on main before LUC-139 (``cost_series_compat.py``): IR versions, texts,
