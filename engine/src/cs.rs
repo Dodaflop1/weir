@@ -278,6 +278,11 @@ pub(crate) enum Bug {
     ExpiryOnNanBars,
     /// Expiry one bar early.
     ExpiryOffByOne,
+    // event inputs (design 0023, §6)
+    /// A global event input's events stepped once per present lane instead of once (D7: one shared state).
+    GlobalSteppedPerLane,
+    /// An event input's queue left out of a snapshot (and its restore reads none).
+    EventQueueNotSaved,
     // percent costs (design 0039, §8)
     /// A percent taken of the signed price (a negative price pays the trader).
     PercentOfSignedPrice,

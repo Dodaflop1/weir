@@ -32,6 +32,12 @@
 //!   exception), and snapshots and a restored stream allocate nothing; a
 //!   long/short book that busts and liquidates, `PanelStream::portfolio_orders`
 //!   included, allocates nothing either.
+//! - Event inputs (design 0023, D11), on the golden programs `v17_events`
+//!   and `v17_events_panel`: with the queues and windows reserved, 10,000
+//!   rows with events of every kind pushed between them (ties, bursts, late
+//!   events, revisions, a global input and per-instrument ones), the events
+//!   taken read back, and snapshots, allocate nothing; a push to a full queue
+//!   is rejected without allocating or changing anything.
 
 // Not in the published crate, so not bound by its `rust-version` (Cargo.toml).
 #![allow(clippy::incompatible_msrv)]
@@ -122,6 +128,12 @@ fn programs() -> Vec<(String, Program)> {
     v
 }
 
+/// The programs whose lanes can each have their own timestamps: not one with a global event input, whose lanes
+/// share one state and so one clock (design 0023, D7; its own test is `events_do_not_allocate`).
+fn panel_programs() -> Vec<(String, Program)> {
+    programs().into_iter().filter(|(_, p)| !p.event_inputs().iter().any(|e| e.is_global())).collect()
+}
+
 fn bits(v: &[f64]) -> Vec<u64> {
     v.iter().map(|x| x.to_bits()).collect()
 }
@@ -174,7 +186,7 @@ fn panel_rows(rng: &mut Rng, program: &Program, lanes: usize, rows: usize) -> (V
 #[test]
 fn panel_cross_sections_do_not_allocate() {
     let mut rng = Rng::new(2);
-    for (name, program) in programs() {
+    for (name, program) in panel_programs() {
         let (n, k) = (program.inputs().len(), program.outputs().len());
         let lanes = 1 + rng.below(6);
         let rows = WARMUP + TICKS / 4;
@@ -264,7 +276,7 @@ fn rejected_ticks_do_not_allocate_or_change_state() {
 #[test]
 fn rejected_cross_sections_do_not_allocate_or_change_state() {
     let mut rng = Rng::new(4);
-    for (name, program) in programs().into_iter().step_by(3) {
+    for (name, program) in panel_programs().into_iter().step_by(3) {
         let (n, k) = (program.inputs().len(), program.outputs().len());
         let time = program.inputs().iter().position(|s| s.is_time());
         let lanes = 2 + rng.below(4);
@@ -729,4 +741,129 @@ fn loading_a_huge_window_reserves_no_gigabytes() {
     // window), in a program, a stream, two lanes and a backtest: a few MB, not
     // the 8 to 16 GB a window each reserved before (LUC-107)
     assert!(loaded < 64 << 20, "{loaded} bytes to load and run a program with 999,999,999-tick windows");
+}
+
+/// One event's values for input `e` of `program` into `v` (its fields, then period and revision when declared):
+/// awkward numbers, a period that moves on every few events and a revision that rises within it. Returns how many.
+fn event_values(rng: &mut Rng, program: &Program, e: usize, i: usize, t: f64, v: &mut [f64]) -> usize {
+    let input = &program.event_inputs()[e];
+    let nf = input.fields().len();
+    for x in v.iter_mut().take(nf) {
+        *x = rng.value();
+    }
+    let mut n = nf;
+    if input.has_period() {
+        v[n] = t - 1e9 * (i / 3) as f64;
+        n += 1;
+    }
+    if input.has_revision() {
+        v[n] = (i % 3) as f64;
+        n += 1;
+    }
+    n
+}
+
+#[test]
+fn events_do_not_allocate() {
+    const H: f64 = 3_600_000_000.0;
+    let mut rng = Rng::new(23);
+    let golden: Vec<(String, Program)> = golden_files().into_iter()
+        .filter_map(|(name, bytes)| Program::from_bytes(&bytes).ok().map(|p| (name, p)))
+        .filter(|(_, p)| !p.event_inputs().is_empty())
+        .collect();
+    assert_eq!(golden.len(), 2);
+    for (name, program) in &golden {
+        let (n, k, n_ev) = (program.inputs().len(), program.outputs().len(), program.event_inputs().len());
+        let t_in = program.event_inputs()[0].time_input();
+        let rows = WARMUP + TICKS;
+        let lanes = 3;
+        let mut panel = program.panel_stream();
+        let mut stream = program.stream();
+        for e in 0..n_ev {
+            stream.reserve_events(e, 4 * rows).unwrap();
+            panel.reserve_events(e, 4 * rows).unwrap();
+        }
+        stream.reserve_time_windows(4 * rows);
+        panel.reserve_time_windows(4 * rows);
+        panel.reserve_lanes(lanes);
+        for _ in 0..lanes {
+            panel.add_lane();
+        }
+        let mut out = vec![0.0; k];
+        let mut panel_out = vec![0.0; lanes * k];
+        let mut values = vec![0.0; n];
+        let mut panel_values = vec![0.0; lanes * n];
+        let presence = vec![true; lanes];
+        let mut known = vec![0.0f64; n_ev];
+        let mut pushed = 0usize;
+        let mut ev_buf = vec![0.0f64; 16];
+        // one row: up to three events per input (ties, exactly on the row's end, late ones), pushed to the stream,
+        // to each lane of the panel and to its global inputs, then the update and the events it took
+        let mut row = |r: usize, rng: &mut Rng, stream: &mut Stream, panel: &mut PanelStream,
+                       out: &mut [f64], panel_out: &mut [f64]| -> Result<(), TickError> {
+            let t = 1.7e15 + H * r as f64;
+            for (e, last) in known.iter_mut().enumerate() {
+                for _ in 0..rng.below(4) {
+                    // a quarter of the events late (known before the last row's end), the rest within this row
+                    let at = if rng.below(4) == 0 { t - H * 0.5 } else { t + H * (rng.below(5) as f64) / 4.0 };
+                    *last = last.max(at.floor());
+                    let m = event_values(rng, program, e, pushed, t, &mut ev_buf);
+                    let v = &ev_buf[..m];
+                    stream.push_event(e, *last, v)?;
+                    if program.event_inputs()[e].is_global() {
+                        panel.push_event(e, None, *last, v)?;
+                    } else {
+                        for lane in 0..lanes {
+                            panel.push_event(e, Some(lane), *last, v)?;
+                        }
+                    }
+                    pushed += 1;
+                }
+            }
+            for (i, x) in values.iter_mut().enumerate() {
+                *x = if i == t_in { t } else { rng.value() };
+            }
+            for lane in 0..lanes {
+                panel_values[lane * n..(lane + 1) * n].copy_from_slice(&values);
+            }
+            stream.update_into(&values, out)?;
+            panel.update(&panel_values, &presence, panel_out)?;
+            for e in 0..n_ev {
+                for ev in stream.taken_events(e) {
+                    assert!(ev.e.is_finite() && !ev.values.is_empty());
+                }
+                let _ = panel.taken_events(e, if program.event_inputs()[e].is_global() { None } else { Some(0) }).count();
+            }
+            Ok(())
+        };
+        for r in 0..WARMUP {
+            row(r, &mut rng, &mut stream, &mut panel, &mut out, &mut panel_out).unwrap();
+        }
+        let mut buf = vec![0u8; 4 * stream.snapshot_len() + 4 * panel.snapshot_len() + (1 << 20)];
+        let (res, allocs) = allocations(|| {
+            for r in WARMUP..rows {
+                row(r, &mut rng, &mut stream, &mut panel, &mut out, &mut panel_out)?;
+            }
+            stream.snapshot_len();
+            stream.snapshot_into(&mut buf).map_err(|_| TickError::OutputCount { expected: 0, got: 0 })?;
+            panel.snapshot_into(&mut buf).map_err(|_| TickError::OutputCount { expected: 0, got: 0 })?;
+            Ok::<(), TickError>(())
+        });
+        res.unwrap();
+        assert_eq!(allocs, 0, "{allocs} allocations in {TICKS} rows with events of {name}");
+
+        // a full queue: rejected without allocating or changing anything
+        let mut small = program.stream();
+        small.reserve_events(0, 2).unwrap();
+        let mut v = vec![0.0f64; 16];
+        let m = event_values(&mut rng, program, 0, 0, 0.0, &mut v);
+        v.truncate(m);
+        small.push_event(0, 1.0, &v).unwrap();
+        small.push_event(0, 2.0, &v).unwrap();
+        let before = small.snapshot();
+        let (rejected, allocs) = allocations(|| small.push_event(0, 3.0, &v));
+        assert_eq!(rejected, Err(TickError::EventQueueFull { input: 0, capacity: 2 }), "{name}");
+        assert_eq!(allocs, 0, "{name}: a rejected push allocated");
+        assert_eq!(small.snapshot(), before, "{name}: a rejected push changed the state");
+    }
 }

@@ -212,6 +212,11 @@ pub(crate) fn eval_node<'a>(op: &mut Op, col: &dyn Fn(usize) -> &'a [f64], mine:
                         *o = k.step(c, x);
                     }
                 }
+                Op::Per(k, x, p) => {
+                    for ((o, &x), &p) in v.iter_mut().zip(col(*x)).zip(col(*p)) {
+                        *o = k.step(x, p);
+                    }
+                }
                 Op::Tf(k, x, ts) => {
                     for ((o, &x), &t) in v.iter_mut().zip(col(*x)).zip(col(*ts)) {
                         *o = k.step(x, t);
