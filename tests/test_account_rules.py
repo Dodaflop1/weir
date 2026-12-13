@@ -111,7 +111,8 @@ class Hand(unittest.TestCase):
 
     def test_1_daily_loss_intrabar(self):
         """A long of 10 at 18,000 with day_start 50,000 and DailyLoss(1,000): ``A = 17,950``; a low of 17,940
-        flattens there (P&L -1,000) and pauses the day; the next entry is refused; the next day trades again."""
+        flattens there (P&L -1,000) and pauses the day; the next entry is refused; one decided at the close of the
+        day's last bar (23:00 UTC) fills at the next day's first open."""
         rows = [bar(18000, sig=1), bar(18000, 18010, 17990, 18000), bar(18000, 18000, 17940, 17960, sig=1),
                 bar(17960, sig=1), bar(17960, sig=1), bar(17960)]
         _, _, r = hand(rows, utc(daily_loss=DailyLoss(1000)))   # 20:00 .. 01:00 UTC: day 2 from 00:00
@@ -121,9 +122,9 @@ class Hand(unittest.TestCase):
                          (17950.0, ACCOUNT, -1000.0))
         self.assertEqual(list(b["eval_state"])[:6], [ACTIVE, ACTIVE, PAUSED, PAUSED, ACTIVE, ACTIVE])
         self.assertEqual(list(b["eval_day"]), [1, 1, 1, 1, 2, 2])
-        self.assertEqual((b["rule_refused"].iat[2], b["rule_refused"].iat[3]), (1.0, 1.0))
+        self.assertEqual((b["rule_refused"].iat[2], b["rule_refused"].iat[3]), (1.0, 0.0))
         self.assertEqual(b["eval_event"].iat[2], E.EV_DAILY)
-        self.assertEqual(b["entry_price"].iat[5], 17960.0)  # decided at 00:00 (day 2), filled at 01:00
+        self.assertEqual(b["entry_price"].iat[4], 17960.0)  # decided at day 1's last close, filled at 00:00 (day 2)
         self.assertEqual(b["daily_floor"].iat[4], 49000.0 - 1000.0)
         self.assertEqual(r.evaluation.verdict, "open")
         # with -400 already realized that day: A = 18,000 + (49,000 - 49,600) / 20 = 17,970
@@ -221,7 +222,8 @@ class Hand(unittest.TestCase):
 
     def test_6_flat_by(self):
         """1h bars, before_close("50min"): 15:10 Chicago. The 14:00 bar ends at 15:00 and the next would end at
-        16:00, so the position is flattened at its close (flat_time); an entry decided at that close is refused.
+        16:00, so the position is flattened at its close (flat_time); an entry decided at that close is refused
+        there (the next bar would end after 15:10), and the live intents leave it out.
         On the 12:15 half day: flat by 11:25, so at the close of the 10:00 bar. A gap that skips the 14:00 bar:
         flattened at the next row's open (W0962)."""
         rules = AccountRules(calendar=CME, flat_by=before_close("50min"))
@@ -230,7 +232,7 @@ class Hand(unittest.TestCase):
         _, _, r = hand(rows, rules, times=times)
         b = r.bars
         self.assertEqual((b["exit_reason"].iat[2], b["exit_price"].iat[2], b["position"].iat[2]), (FLAT, 18005.0, 0.0))
-        self.assertEqual((b["rule_refused"].iat[3], b["position"].iat[3]), (1.0, 0.0))
+        self.assertEqual((b["rule_refused"].iat[2], b["rule_refused"].iat[3], b["position"].iat[3]), (1.0, 0.0, 0.0))
         self.assertEqual(r.trades["reason"].tolist(), ["flat_time"])
         # the half day: 2024-07-03 closes at 12:15
         times = chicago("2024-07-03", 9, 3)
@@ -247,20 +249,20 @@ class Hand(unittest.TestCase):
         self.assertTrue(any("W0962" in str(x.message) for x in w))
 
     def test_7_contracts_and_trades(self):
-        """max_contracts=5 and a request for 7: cut to 5 (W0960). max_trades_per_day=3: the 4th entry is refused;
-        a reversal at the limit closes and doesn't reopen."""
+        """max_contracts=5 and a request for 7: cut to 5 (W0960). max_trades_per_day=3: the 4th entry is refused
+        at the close that decides it; a reversal at the limit becomes a market exit and doesn't reopen."""
         _, _, r = hand([bar(18000, sig=1), bar(18000)], utc(max_contracts=5), size=contracts(7, point_value=2.0))
         self.assertEqual((r.bars["entry_qty"].iat[1], r.bars["rule_cut"].iat[1]), (5.0, 1.0))
         rows = [bar(18000, sig=1), bar(18000, ex=1), bar(18000, sig=1), bar(18000, ex=1), bar(18000, sig=1),
                 bar(18000, ex=1), bar(18000, sig=1), bar(18000)]
         _, _, r = hand(rows, utc(max_trades_per_day=3), t0="2024-01-02 00:00")
         self.assertEqual(int(r.bars["entry_price"].notna().sum()), 3)
-        self.assertEqual(r.bars["rule_refused"].iat[7], 1.0)
+        self.assertEqual((r.bars["rule_refused"].iat[6], r.bars["rule_refused"].iat[7]), (1.0, 0.0))
         rows = [bar(18000, sig=1), bar(18000, sig=-1), bar(18000, sig=1), bar(18000, sig=-1), bar(18000)]
         _, _, r = hand(rows, utc(max_trades_per_day=3), policy="reverse", t0="2024-01-02 00:00")
         b = r.bars
         self.assertEqual(int(b["entry_price"].notna().sum()), 3)  # each reversal's new leg is one trade
-        self.assertEqual((b["exit_reason"].iat[4], b["position"].iat[4], b["rule_refused"].iat[4]), (REVERSE, 0.0, 1.0))
+        self.assertEqual((b["rule_refused"].iat[3], b["exit_reason"].iat[4], b["position"].iat[4]), (1.0, E.EXIT, 0.0))
 
     def test_8_pass(self):
         """Target 3,000 with min_days=2: day 1 closes flat at 53,100, not passed (one trading day); day 2 closes
@@ -440,7 +442,8 @@ class MoreHand(unittest.TestCase):
                       steps[1].intents)
         view = dict(steps[1].evaluation)
         self.assertTrue(math.isnan(view.pop("dd_threshold")))  # no drawdown rule
-        self.assertEqual(view, {"state": "active", "day": 1, "day_pnl": 0.0, "daily_floor": 49000.0, "level": 17950.0})
+        self.assertEqual(view, {"state": "active", "day": 1, "day_pnl": 0.0, "daily_floor": 49000.0, "level": 17950.0,
+                                "entries": True, "flat_at": None, "trades_left": None})
         self.assertEqual([f["kind"] for f in steps[2].expected_fills], ["account"])
         self.assertEqual(steps[2].evaluation["state"], "paused")
         rules = AccountRules(calendar=CME, flat_by=before_close("50min"))
@@ -466,6 +469,88 @@ class MoreHand(unittest.TestCase):
         x = r.excursions(df)
         self.assertEqual((x["mae"].iat[0], x["mfe"].iat[0], x["mae_bar"].iat[0]), (17925.0, 18010.0, 2))
 
+
+    def test_20_live_entries_follow_the_close_decision(self):
+        """The review's case (CME, flat_by="15:10", max_trades_per_day=1, a signal at every hourly close, one exit at
+        the 11:00 open): from the 11:00 close no entry intent is listed and the backtest refuses there, at the close
+        that decides it; the 15:00 bar closes the day, so its entry is listed and fills at the next session's
+        first open. ``Step.evaluation`` gives the flat-by instant and the entries left."""
+        rules = AccountRules(calendar=CME, flat_by="15:10", max_trades_per_day=1)
+        times = pd.DatetimeIndex(list(chicago("2024-03-05", 8, 8)) + list(chicago("2024-03-05", 17, 1)))
+        rows = [bar(18000, sig=1) for _ in range(9)]
+        rows[2][5] = 1.0                      # an exit decided at the 10:00 close, filled at the 11:00 open
+        s, df, r = hand(rows, rules, times=times)
+        b = r.bars
+        _, steps = quiet(live_steps, s, df)
+        entries = [any(it["reason"] == "entry" for it in st.intents) for st in steps]
+        self.assertEqual(entries, [True, False, False, False, False, False, False, True, False])
+        self.assertEqual(list(b["rule_refused"]), [0, 0, 0, 1, 1, 1, 1, 0, 0])
+        self.assertEqual(b["entry_price"].notna().tolist(), [False, True] + [False] * 6 + [True])
+        flat_at = pd.Timestamp("2024-03-05 15:10", tz=CHI).tz_convert("UTC")
+        self.assertEqual((steps[3].evaluation["entries"], steps[3].evaluation["flat_at"],
+                          steps[3].evaluation["trades_left"]), (False, flat_at, 0))
+        self.assertEqual((steps[0].evaluation["entries"], steps[0].evaluation["trades_left"]), (True, 1))
+
+    def test_21_live_entry_intents_against_backtest_fills(self):
+        """On the corpus, a market entry intent at a close fills at the next bar, and every entry fill had one, except
+        where the close couldn't know: a bar without prices (the entry waits), a next row later than one bar on
+        (the fill-time backstop: W0959), or a breach at the next open (a reversal's closing leg)."""
+        failures = []
+        for sp, s, df, res in corpus()[:40]:
+            _, steps = quiet(live_steps, s, df)
+            b, t = res.bars, df.index.as_unit("us").asi8
+            for j in range(1, len(df)):
+                intent = any(it["reason"] == "entry" and it["type"] == "market" for it in steps[j - 1].intents)
+                filled = not math.isnan(b["entry_price"].iat[j])
+                if intent == filled:
+                    continue
+                explained = intent and (math.isnan(b["equity"].iat[j]) or t[j] - t[j - 1] != 3_600_000_000
+                                        or b["eval_event"].iat[j] != 0)
+                if not explained:
+                    failures.append(f"seed {sp['seed']} bar {j}: entry intent {intent}, fill {filled}")
+                    break
+        self.assertEqual(failures, [])
+
+    def test_22_an_intrabar_limit_fill_on_an_ambiguous_bar(self):
+        """MaxDrawdown(1,000, intraday, no lock), a buy limit at 18,000 filled on a bar O 18,150 H 18,200 L 18,000
+        C 18,100. The bar's path (high first) fills at the low and only reaches the close: no breach. The other
+        order fills at the same price, then the high raises the peak to 54,000 (threshold 53,000, level 18,150),
+        and the close at 18,100 passes it: ``rule_ambiguous`` 2, and ``path="worst"`` fails there, at 18,150."""
+        from weir import limit
+
+        def fn(open: Price, high: Price, low: Price, close: Price, sig: Ratio, ex: Bool, lvl: Price) -> Orders:
+            return Orders(entry=sig, exit=ex, entry_type=limit(lvl))
+
+        rows = [bar(18100, sig=1, lvl=18000), bar(18150, 18200, 18000, 18100), bar(18100)]
+        df = pd.DataFrame(rows, columns=COLUMNS, index=pd.date_range("2024-01-02 18:00", periods=3, freq="1h",
+                                                                     tz="UTC"), dtype=float)
+        df["ex"] = df["ex"] != 0.0
+        got = {}
+        for path in ("tradingview", "worst"):
+            rules = utc(max_drawdown=MaxDrawdown(1000, trail="intraday", lock_at=None), path=path)
+            s = Strategy(fn, f"lim_{path}", size=MNQ, capital=50_000.0, bar="1h", account_rules=rules)
+            got[path] = res = quiet(s.backtest, df)
+            self.assertEqual((res.bars["entry_price"].iat[1], res.bars["rule_ambiguous"].iat[1]), (18000.0, 2.0))
+        tv, worst = got["tradingview"].bars, got["worst"].bars
+        self.assertEqual((tv["position"].iat[1], tv["eval_state"].iat[1]), (10.0, ACTIVE))
+        self.assertEqual((worst["exit_reason"].iat[1], worst["exit_price"].iat[1], worst["eval_state"].iat[1]),
+                         (ACCOUNT, 18150.0, FAILED))
+        x = got["worst"].excursions(df)       # the trade's path is the order the broker took: low, high, level
+        self.assertEqual((x["mae"].iat[0], x["mfe"].iat[0]), (18000.0, 18200.0))
+
+    def test_23_an_account_flatten_that_cannot_fill(self):
+        """A short at 2^53 - 1,001 on a 1.0 grid (one unit, pv 1, a tick of slippage) and DailyLoss(1,001): the
+        level is 2^53, where the flatten's price after slippage overflows the grid. The breach is recorded all the
+        same (paused), and the flatten fills at the next open."""
+        M = float(2 ** 53)
+        rows = [bar(M - 1000, sig=-1), bar(M - 1000, M, M - 1100, M - 1050), bar(M - 1050), bar(M - 1060)]
+        _, _, r = hand(rows, utc(daily_loss=DailyLoss(1001)), tick=1.0, size=contracts(1, point_value=1.0),
+                       costs=Costs(slippage_ticks=1))
+        b = r.bars
+        self.assertEqual((b["position"].iat[1], b["eval_state"].iat[1], b["eval_event"].iat[1]), (-1.0, PAUSED,
+                                                                                                   E.EV_DAILY))
+        self.assertEqual((b["exit_reason"].iat[2], b["exit_price"].iat[2], b["position"].iat[2]),
+                         (ACCOUNT, M - 1049, 0.0))
 
 class Checks(unittest.TestCase):
     """§4's compile-time checks (W0236-W0239), the combinations phase 1 refuses, and the routing."""
@@ -496,7 +581,6 @@ class Checks(unittest.TestCase):
             (utc(flat_by="noon"), {}, "W0237"),
             (utc(target=100, on_pass="later"), {}, "W0237"),
             (utc(target=100), {"sleeves": 2}, "W0238"),
-            (utc(target=100, scope="sleeve"), {}, "W0238"),
             (utc(target=100), {"bar": None}, "W0239"),
             (AccountRules(calendar=SESSION_CALENDARS["ny"], flat_by=before_close("10min")), {"bar": "1D"}, "W0239"),
         ]
@@ -1106,11 +1190,17 @@ def reference(sp, df):
             if sig != 0:
                 side = 1 if sig > 0 else -1
                 held = 0 if st["q"] == 0 else (1 if st["q"] > 0 else -1)
-                if held == 0 or (sp["policy"] == "reverse" and held != side):
-                    if st["state"] == ACTIVE:
-                        st["pend"] = side
-                    elif st["state"] == PAUSED:
+                if (held == 0 or (sp["policy"] == "reverse" and held != side)) and armed():
+                    # decided at this close: unless this bar closed the day, no entry while paused, at the trade
+                    # limit, or when the next bar (from this bar's end) would end after the flat-by instant; a
+                    # refused reversal still exits
+                    if not st["closed"] and (st["state"] == PAUSED or (max_t and st["trades"] >= max_t)
+                                             or t + 2 * bar_us > st["flat_at"]):
                         bar["refused"] = 1
+                        if held != 0:
+                            st["pend_exit"] = True
+                    else:
+                        st["pend"] = side
             if not st["pend"] and st["q"] != 0 and df["ex"].iat[i]:
                 st["pend_exit"] = True
         started = st["state"] != 0
@@ -1618,7 +1708,8 @@ def all_failures() -> dict:
 B = engine_py.Broker
 _orig = {n: getattr(B, n) for n in ("_account_event", "_a_level", "_day_of", "_account_roll", "_breach", "_new_day",
                                     "_close_check", "_T", "_close_day", "_flat_close", "_open", "_post_fill",
-                                    "_ambiguity", "_account_bar", "_drop_rest", "_reached")}
+                                    "_ambiguity", "_account_bar", "_drop_rest", "_reached", "_other_walk",
+                                    "_entry_blocked")}
 
 
 class PlantedBugs(unittest.TestCase):
@@ -1772,6 +1863,19 @@ class PlantedBugs(unittest.TestCase):
             amb, other = _orig["_ambiguity"](self, reached, reached_other)
             return (1.0 if amb == 2.0 else amb), other
         self.caught(mock.patch.object(B, "_ambiguity", ambiguity))
+
+    def test_entries_refused_only_at_the_fill(self):
+        """The review's finding: the trade limit and the flat window enforced only at the fill, so the live intents
+        list entries the backtest refuses."""
+        def blocked(self):
+            return not self._armed() or (self.ev_state == PAUSED and not self.day_closed)
+        self.caught(mock.patch.object(B, "_entry_blocked", blocked))
+
+    def test_ambiguity_skipped_after_an_intrabar_fill(self):
+        """The review's finding: the other order judged only for a position held from the open."""
+        def other_walk(bar, walk):
+            return _orig["_other_walk"](bar, walk) if walk.start == bar.o else None
+        self.caught(mock.patch.object(B, "_other_walk", staticmethod(other_walk)), by=("hand",))
 
     def test_the_flat_by_flatten_on_the_bar_containing_the_instant(self):
         def flat_close(self, c, t, out):

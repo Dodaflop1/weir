@@ -30,8 +30,8 @@ import numpy as np
 
 from . import engine_py
 from .diagnostics import Diagnostic
+from .engine_py import EV_DAILY, EV_DRAWDOWN, EV_PASS, FLAT_TIME
 
-EV = engine_py
 TRAILS = {"none": 0.0, "eod": 1.0, "intraday": 2.0}
 PATHS = {"tradingview": 0.0, "worst": 1.0}
 
@@ -100,12 +100,12 @@ class AccountRules:
 
     def __init__(self, calendar=None, *, tz="UTC", daily_loss=None, max_drawdown=None, max_contracts=None,
                  max_trades_per_day=None, flat_by=None, target=None, min_days=0, max_day_share=None,
-                 on_pass="stop", path="tradingview", start=None, scope=None):
+                 on_pass="stop", path="tradingview", start=None):
         self.calendar, self.tz = calendar, tz
         self.daily_loss, self.max_drawdown = daily_loss, max_drawdown
         self.max_contracts, self.max_trades_per_day, self.flat_by = max_contracts, max_trades_per_day, flat_by
         self.target, self.min_days, self.max_day_share = target, min_days, max_day_share
-        self.on_pass, self.path, self.start, self.scope = on_pass, path, start, scope
+        self.on_pass, self.path, self.start = on_pass, path, start
 
     def __repr__(self) -> str:
         fields = [f"calendar={self.calendar!r}"]
@@ -178,11 +178,11 @@ def compile_rules(rules, capital, bar, sleeves) -> tuple:
     if not isinstance(rules, AccountRules):
         return None, [_w("W0237", f"account_rules must be an AccountRules(...), not {type(rules).__name__}",
                          "account_rules", ["from weir.account_rules import AccountRules (design 0037, §4)"])]
-    if sleeves is not None or rules.scope is not None:
+    if sleeves is not None:
         return None, [_w("W0238", "account rules apply to one strategy on one instrument in this version",
-                         "sleeves", ["each sleeve as its own evaluation (`scope=\"sleeve\"`) is phase 3 of design "
-                                     "0037, and one evaluation across instruments a later phase (D8): drop "
-                                     "`sleeves=` and run one instrument"])]
+                         "sleeves", ["each sleeve as its own evaluation is phase 3 of design 0037, and one evaluation "
+                                     "across instruments a later phase (D8): drop `sleeves=` and run one "
+                                     "instrument"])]
     if rules.calendar is None:
         out.append(_w("W0236", "account rules need `calendar=`: what a trading day is", "calendar",
                       ["a firm resets its daily numbers at the exchange's session roll: for CME futures, "
@@ -331,19 +331,9 @@ def compile_rules(rules, capital, bar, sleeves) -> tuple:
 def _inside_some_session(table, sample, tod_us) -> bool:
     """Whether the local time of day ``tod_us`` (in the calendar's zone) falls inside one of the ``sample``
     sessions."""
-    import datetime as dt
-
-    from .calendars import instant, local, zone
+    from .calendars import next_local_time, zone
     z = zone(table.calendar.tz)
-    tod = dt.timedelta(microseconds=int(tod_us))
-    for s, e in sample:
-        day = local(int(s), z).date()
-        x = instant(day, tod, z)
-        if x < s:
-            x = instant(day + dt.timedelta(days=1), tod, z)
-        if x < e:
-            return True
-    return False
+    return any(next_local_time(s, tod_us, z) < e for s, e in sample)
 
 
 # --- the report (D9) ------------------------------------------------------------------------
@@ -378,21 +368,21 @@ class EvaluationReport:
         self.verdict = "open"
         ev = b["eval_event"]
         fails = p["daily_fails"] == 1.0
-        decisive = (ev == EV.EV_DRAWDOWN) | (ev == EV.EV_PASS) | ((ev == EV.EV_DAILY) & fails)
+        decisive = (ev == EV_DRAWDOWN) | (ev == EV_PASS) | ((ev == EV_DAILY) & fails)
         hit = np.flatnonzero(decisive)
         if len(hit):
             i = int(hit[0])
-            self.verdict = "passed" if ev[i] == EV.EV_PASS else "failed"
+            self.verdict = "passed" if ev[i] == EV_PASS else "failed"
             self.day = int(b["eval_day"][i])
             self.date = self._trading_date(i)
             self.rule = self._rule_name(ev[i])
             self.bar = bars.index[i]
             self._i = i
-            if ev[i] == EV.EV_PASS:
+            if ev[i] == EV_PASS:
                 self.equity, self.threshold = float(bars["cash"].iat[i]), None
             else:
                 self.equity = float(b["eval_low"][i])
-                self.threshold = float(b["dd_threshold" if ev[i] == EV.EV_DRAWDOWN else "daily_floor"][i])
+                self.threshold = float(b["dd_threshold" if ev[i] == EV_DRAWDOWN else "daily_floor"][i])
 
     def _trading_date(self, i):
         """The trading date of bar ``i``'s day (the calendar table's label), as a ``datetime.date``; None without
@@ -416,9 +406,9 @@ class EvaluationReport:
         return idx.as_unit("us").asi8.astype(float)
 
     def _rule_name(self, code) -> str:
-        if code == EV.EV_PASS:
+        if code == EV_PASS:
             return "profit target"
-        if code == EV.EV_DAILY:
+        if code == EV_DAILY:
             return "daily loss"
         trail = self._p["trail"]
         return {0.0: "maximum drawdown", 1.0: "trailing drawdown", 2.0: "intraday trailing drawdown"}[trail]
@@ -444,8 +434,8 @@ class EvaluationReport:
                 "dd_threshold": float(b["dd_threshold"][i1]),
                 "state": engine_py.ACCOUNT_STATES[float(b["eval_state"][i1])],
                 "refused": int(np.sum(b["rule_refused"][at] != 0)), "cut": int(np.sum(b["rule_cut"][at] != 0)),
-                "flat_time": int(np.sum((b["exit_reason"][at] == EV.FLAT_TIME)
-                                        | (b["exit2_reason"][at] == EV.FLAT_TIME))),
+                "flat_time": int(np.sum((b["exit_reason"][at] == FLAT_TIME)
+                                        | (b["exit2_reason"][at] == FLAT_TIME))),
                 "ambiguous": int(np.sum(b["rule_ambiguous"][at] != 0)),
                 "missed": int(np.sum(b["rule_ambiguous"][at] == 2)),
             })
@@ -471,35 +461,38 @@ class EvaluationReport:
 
 # --- runtime warnings (§4), once per backtest -------------------------------------------------
 def _first(index, hits):
+    """The first hit's label in the bars' index, or its row number for a default (range) index."""
+    import pandas as pd
     i = int(hits[0])
-    return index[i] if index is not None and type(index).__name__ != "RangeIndex" else i
+    return i if isinstance(index, pd.RangeIndex) else index[i]
 
 
-def warn(strategy, bars, stacklevel=4) -> None:
-    """W0958-W0963 for one backtest of a strategy with account rules, each with the count and the first bar."""
+def warn(res, stacklevel=4) -> None:
+    """W0958-W0963 for one backtest ``res`` of a strategy with account rules, each with the count and the first
+    bar."""
     import warnings
 
     from .diagnostics import WeirWarning
-    name, index = strategy.name, bars.index
+    bars, report = res.bars, res.evaluation
+    name, index = res.strategy.name, bars.index
 
     def say(code, text):
         warnings.warn(f"{code}: `{name}` {text}", WeirWarning, stacklevel=stacklevel + 1)
 
-    report = EvaluationReport(bars, strategy, strategy._account_params)
     if report.verdict == "failed":
         say("W0958", f"failed its evaluation: {report} (design 0037, D5)")
-    for code, col, what in (("W0959", "rule_refused", "entr{} refused by the account rules (paused, failed or "
-                                                      "passed, in the flat-by window, or past max_trades_per_day; "
-                                                      "design 0037, D6)"),
-                            ("W0960", "rule_cut", "entr{} cut to max_contracts (design 0037, D6)"),
-                            ("W0962", "flat_gap", "position{} flattened at the open by the flat-by rule because the "
-                                                  "data had no bar ending at the flat-by time before it (design "
-                                                  "0037, D6)")):
+    for code, col, one, many, why in (
+            ("W0959", "rule_refused", "entry", "entries", "refused by the account rules (paused by the daily loss "
+                                                          "limit, in the flat-by window, or past max_trades_per_day; "
+                                                          "design 0037, D6)"),
+            ("W0960", "rule_cut", "entry", "entries", "cut to max_contracts (design 0037, D6)"),
+            ("W0962", "flat_gap", "position", "positions", "flattened at the open by the flat-by rule because the "
+                                                           "data had no bar ending at the flat-by time before it "
+                                                           "(design 0037, D6)")):
         hits = np.flatnonzero(bars[col].to_numpy(dtype=float) != 0.0)
         if len(hits):
             n = len(hits)
-            plural = ("y" if n == 1 else "ies") if "entr" in what[:5] else ("" if n == 1 else "s")
-            say(code, f"had {n} bar(s) with {what.format(plural)}; the first at {_first(index, hits)}")
+            say(code, f"had {n} bar(s) with {one if n == 1 else many} {why}; the first at {_first(index, hits)}")
     amb = bars["rule_ambiguous"].to_numpy(dtype=float)
     hits = np.flatnonzero(amb != 0.0)
     if len(hits):

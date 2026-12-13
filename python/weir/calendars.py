@@ -125,6 +125,18 @@ def instant(day: _dt.date, tod: _dt.timedelta, z) -> int:
     return hi
 
 
+def next_local_time(start, tod_us, z) -> int:
+    """The first instant (µs) at or after ``start`` (µs) at which the wall clock in ``z`` reads the time of day
+    ``tod_us`` (µs since midnight): on ``start``'s local date, else on the next one (``instant``'s rules for a
+    time that occurs twice or not at all). Design 0037's ``flat_by="HH:MM"`` in a session from ``start``."""
+    day = local(int(start), z).date()
+    tod = _dt.timedelta(microseconds=int(tod_us))
+    x = instant(day, tod, z)
+    if x < start:
+        x = instant(day + _dt.timedelta(days=1), tod, z)
+    return x
+
+
 def days(d: _dt.date) -> int:
     """Days since 1970-01-01."""
     return (d - EPOCH_DATE).days

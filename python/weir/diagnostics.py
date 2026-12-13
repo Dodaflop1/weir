@@ -1040,7 +1040,7 @@ values design 0037's §4 lists. A rule set needs at least one rule."""
 EXPLANATIONS["W0238"] = """Account rules on several instruments.
 
 Phase 1 of design 0037 evaluates one strategy on one instrument. Each sleeve
-as its own evaluation (`scope="sleeve"`) is its phase 3; one evaluation
+as its own evaluation is its phase 3; one evaluation
 account across instruments needs the instruments to share one account inside
 a bar, a later phase (D8). Drop `sleeves=` and run one instrument."""
 
@@ -1065,9 +1065,12 @@ EXPLANATIONS["W0959"] = """Runtime warning: entries refused by the account rules
 An entry was refused while the day was paused by the daily loss limit, in
 the flat-by window (from the bar that would end after the flat-by time to
 the next session), or once the day's entries reached `max_trades_per_day`
-(design 0037, D6). A resting entry that would have filled stays resting.
-Once the evaluation has failed, or passed with `on_pass="stop"`, entries are
-not counted. `rule_refused` marks the bars."""
+(design 0037, D6). A market entry is refused at the close that decides it,
+so live trading never sends it; an entry decided at the close of the day's
+last bar is not refused, since the next bar starts a new day. A resting
+entry is refused when it would have filled, and stays resting. Once the
+evaluation has failed, or passed with `on_pass="stop"`, entries are not
+counted. `rule_refused` marks the bars."""
 
 EXPLANATIONS["W0960"] = """Runtime warning: entries cut by `max_contracts`.
 
@@ -1080,7 +1083,9 @@ EXPLANATIONS["W0961"] = """Runtime warning: bars the data can't order.
 
 A bar gives its high and low but not which came first. Weir takes the one
 nearer the open first, as TradingView does (design 0037, §3.4). On these bars
-the other order would change whether an account rule is reached:
+the other order would change whether an account rule is reached, for a
+position held from the open or bought inside the bar by a limit or stop
+entry (which fills at the same price in either order):
 `rule_ambiguous` is 1 where Weir's path reaches a rule and the other order
 doesn't, and 2 where Weir's path misses a breach the other order reaches:
 there Weir says "survived" and the firm may say "failed". The warning counts

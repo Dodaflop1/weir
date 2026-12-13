@@ -52,15 +52,20 @@ FLOAT_PRICES = frozenset(engine_py.IMPACT_OUTPUT_NAMES + engine_py.COST_VALUE_NA
 # design 0036 phase 2's columns, only on a broker with the management bit: the best price since the fill and the
 # breakeven floor (on a tick grid in ticks, converted at the outputs)
 MANAGEMENT_COLUMNS = engine_py.MANAGEMENT_OUTPUT_NAMES
-# design 0037's columns, only on a broker with account rules (``engine_py.ACCOUNT_OUTPUT_NAMES``): codes and counts,
-# money, and two prices (the account level and the flatten's price before costs, converted at the outputs)
+# design 0037's columns, only on a broker with account rules (``engine_py.ACCOUNT_OUTPUT_NAMES``): codes, counts and a
+# time (Ratio), money (Notional), and two prices (the account level and the flatten's price before costs, converted
+# at the outputs)
+ACCOUNT_TYPES = {"eval_state": Ratio, "eval_day": Ratio, "day_pnl": Notional, "daily_floor": Notional,
+                 "dd_threshold": Notional, "rule_level": Price, "rule_refused": Ratio, "rule_cut": Ratio,
+                 "rule_ambiguous": Ratio, "flat_gap": Ratio, "eval_event": Ratio, "eval_low": Notional,
+                 "rule_fill": Price, "entry_blocked": Ratio, "flat_at": Ratio, "trades_left": Ratio}
+assert tuple(ACCOUNT_TYPES) == engine_py.ACCOUNT_OUTPUT_NAMES
 ACCOUNT_COLUMNS = engine_py.ACCOUNT_OUTPUT_NAMES
-ACCOUNT_TYPES = (Ratio, Ratio, Notional, Notional, Notional, Price, Ratio, Ratio, Ratio, Ratio, Ratio, Notional, Price)
 OWN_COLUMNS = frozenset(COST_COLUMNS + MANAGEMENT_COLUMNS + ACCOUNT_COLUMNS)  # only the brokers with their bit
 BROKER_TYPE = {**dict(zip(engine_py.BROKER_OUTPUTS, BROKER_TYPES)),
                **{n: Price for n in PERCENT_COLUMNS + MANAGEMENT_COLUMNS},
                **dict(zip(SERIES_COLUMNS, (Price, Price, Ratio, Ratio, Ratio, Ratio, Ratio))),
-               **dict(zip(ACCOUNT_COLUMNS, ACCOUNT_TYPES))}
+               **ACCOUNT_TYPES}
 # 15 outputs, 18 for a broker with a second exit slot (design 0016, D3), 22 with capacity (design 0021, D13)
 MULTI_OUT["broker"] = engine_py.broker_outputs
 ONE_EXIT = engine_py.ONE_EXIT_OUTPUTS
@@ -83,7 +88,8 @@ _STATE["broker"] = lambda params: (12 + engine_py.broker_capacity(params)  # 002
                                    + 4 * engine_py.broker_margin(params) + 6 * engine_py.broker_financing(params)
                                    + 2 * engine_py.broker_entry_orders(params)  # 0036: the stop level, the age
                                    + 4 * engine_py.broker_management(params)  # 0036 phase 2: best, trail, floor
-                                   + 17 * engine_py.broker_account(params))  # 0037: the evaluation's state
+                                   + (len(engine_py.Broker._ACCOUNT_STATE) + len(engine_py.Broker._ACCOUNT_FLAGS))
+                                   * engine_py.broker_account(params))  # 0037: the evaluation's state
 EXIT_REASONS = {1.0: "stop", 2.0: "target", 3.0: "exit", 4.0: "reverse", 5.0: "close", 6.0: "rest",
                 7.0: "liquidation", 8.0: "account", 9.0: "flat_time"}
 OHLC = ("open", "high", "low", "close")
@@ -1247,9 +1253,7 @@ class Strategy(Signal):
         account = None
         if self.account_rules is not None:  # design 0037: the account block (§5.1)
             if self.capacity is not None:
-                report(_diag("account rules with `capacity=` are not supported yet", None, "capacity",
-                             ["phase 1 of design 0037 runs account rules without capacity: a capped exit would leave "
-                              "a rest on the account level's path; drop `capacity=`"]))
+                report(_diag(engine_py.ACCOUNT_CAPACITY, None, "capacity", [engine_py.ACCOUNT_CAPACITY_WHY]))
                 return None
             from .account_rules import compile_rules
             account, diags = compile_rules(self.account_rules, self.sleeve, self.bar, self.sleeves)
@@ -1544,7 +1548,7 @@ class Strategy(Signal):
             _warn_bar_spacing(self, res._times_us(), stacklevel)
         if self._account_params is not None:
             from .account_rules import warn
-            warn(self, res.bars, stacklevel)
+            warn(res, stacklevel)
 
     def _read(self, data, cols):
         if self.sleeves and self.DELIST_INPUT not in cols and not _has_column(data, self.DELIST_INPUT):
@@ -3175,12 +3179,18 @@ class Step:
     "margin ratio" a venue shows; NaN when flat); else None. A liquidation
     is an expected fill of kind ``"liquidation"``. With ``account_rules=``
     (design 0037, D12), ``evaluation`` is ``{state, day, day_pnl,
-    daily_floor, dd_threshold, level}`` at this close (the state's name, the
-    day number, the day's P&L, the two thresholds in force, and the account
-    level for the next bar); else None. An account rule's flatten is an
-    expected fill of kind ``"account"``, the flat-by flatten of kind
-    ``"flat_time"``, and a breach at the close an intent to flatten at the
-    next open with reason ``"account"``."""
+    daily_floor, dd_threshold, level, entries, flat_at, trades_left}`` at
+    this close (the state's name, the day number, the day's P&L, the two
+    thresholds in force, the account level for the next bar, whether an
+    entry can fill on the next bar, today's flat-by instant as a UTC
+    timestamp, and today's entries left; None for a rule not set); else
+    None. ``entries`` is decided at this close for a next bar that starts
+    when this one ends: while it is False the intents list no entry. On a
+    later next bar in the same day, an entry fills only if that bar ends by
+    ``flat_at``. An account rule's flatten is an expected fill of kind
+    ``"account"``, the flat-by flatten of kind ``"flat_time"``, and a breach
+    at the close an intent to flatten at the next open with reason
+    ``"account"``."""
     values: dict
     intents: list
     expected_fills: list
@@ -3209,7 +3219,9 @@ def intents(v: dict, cap=None) -> list:
     ``limit``: the limit); with ``expire=`` it carries ``expires_after``, the
     bars it may still fill on. An entry the model cancels or lets expire is
     simply no longer listed: the runner cancels what the model no longer
-    wants."""
+    wants. With account rules (design 0037), no entry is listed while the
+    rules block entries on the next bar (``entry_blocked``): a resting entry
+    stays in the model and is listed again once entries are allowed."""
     side = int(v["next_entry"])
     extra = {}
     if cap is not None:
@@ -3217,6 +3229,8 @@ def intents(v: dict, cap=None) -> list:
         extra = {"max_qty": (math.inf if w == math.inf else cap * w) if w > 0.0 else 0.0}
     level = {} if cap is None else {"participation": cap}
     lim, trig = v["entry_limit"], v["entry_stop"]
+    if v.get("entry_blocked", 0.0) != 0.0:
+        side = 0  # design 0037: no entry can fill on the next bar (a resting one stays in the model, unlisted)
     if side and math.isnan(lim) and math.isnan(trig):
         return [{"type": "market", "side": side, "reason": "entry", **extra}]
     out = []
@@ -3347,9 +3361,12 @@ def margin_view(v: dict) -> dict:
 
 def evaluation_view(v: dict) -> dict:
     """``Step.evaluation`` (design 0037, D12) from one bar's columns."""
+    import pandas as pd
+    flat_at = None if math.isnan(v["flat_at"]) else pd.Timestamp(int(v["flat_at"]), unit="us", tz="UTC")
+    left = None if math.isnan(v["trades_left"]) else int(v["trades_left"])
     return {"state": engine_py.ACCOUNT_STATES.get(v["eval_state"], "?"), "day": int(v["eval_day"]),
             "day_pnl": v["day_pnl"], "daily_floor": v["daily_floor"], "dd_threshold": v["dd_threshold"],
-            "level": v["rule_level"]}
+            "level": v["rule_level"], "entries": v["entry_blocked"] == 0.0, "flat_at": flat_at, "trades_left": left}
 
 
 def _step(strategy, v: dict) -> "Step":

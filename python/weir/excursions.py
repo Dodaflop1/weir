@@ -132,7 +132,7 @@ class _Walker:
         self.stepped = ~np.isnan(np.vstack(ohlc)).any(axis=0)
         self.br = engine_py.Broker(params, overflow=engine_py._Overflow())  # its level and mark arithmetic
         self.resting = self.br.entry_type != 0.0 or self.br.stop_type != 0.0
-        self.worst = getattr(self.br, "acct", False) and self.br.worst
+        self.worst = self.br.acct and self.br.worst
 
     def units(self, x):
         """A price from the bars, in the broker's units (``_Impacts.units``)."""
