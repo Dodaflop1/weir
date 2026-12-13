@@ -89,9 +89,8 @@ MARGIN_IR_VERSION = 16
 # IR 19 adds brokers with entry orders (design 0036, phase 1): bit 7
 # of the `broker` line's flag word, two params (the stop type, `expire`), two
 # args (the stop level, `cancel`) and three outputs (`entry_stop`,
-# `entry_bars_left`, `stop_limit_refused`). IR 17 and 18 are reserved for
-# other designs (event inputs, design 0023; adjusted prices, design 0020) and
-# no engine reads them yet. A program with such a broker is written as IR 19,
+# `entry_bars_left`, `stop_limit_refused`). IR 18 is reserved for adjusted
+# prices (design 0020) and no engine reads it yet. A program with such a broker is written as IR 19,
 # with declaration lines, by `save()` and by `to_text()` alike, whatever else
 # it has; every other program keeps its version and its text.
 ENTRY_ORDERS_IR_VERSION = 19
@@ -102,11 +101,26 @@ ENTRY_ORDERS_IR_VERSION = 19
 # alike, whatever else it has; every other program keeps its version and its
 # text (the sugar of design 0040, such as `crossover` and `either`, adds no op).
 OPERATORS_IR_VERSION = 20
+# IR 17 is IR 16 plus event inputs (design 0023, phase 3): `event`, `field` and
+# `evprog` lines before `nodes` (each event input's declaration and its event
+# program, the nodes run once per event) and the `ev` read in the main program
+# (`evper` in an event program). A program with an event input is written as
+# IR 17, with declaration lines, by `save()` and by `to_text()` alike, unless
+# it has a feature of a later version (IR 19, 20, 21); every other program keeps its
+# version and its text. A program with an event input names its saved text in
+# snapshots (`program_text()`), as every saved program does.
+EVENTS_IR_VERSION = 17
+
+# IR 21 adds brokers with percent costs (design 0039, phase 1): bit 8 of the
+# `broker` line's flag word, four params (the slippage and half-spread
+# fractions, the off-grid constant slippage and half spread on a tick grid), no
+# arg, and one output per slot (`entry_adverse`, `exit_adverse`, and
+# `exit2_adverse` on a broker with two exit slots). A program with such a
+# broker is written as IR 21, with declaration lines, by `save()` and by
+# `to_text()` alike, whatever else it has (design 0040's operators included);
+# every other program keeps its version and its text.
+PERCENT_COSTS_IR_VERSION = 21
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
-# Design 0023, phase 1: event inputs run on the Python engine only, in backtests.
-EVENTS_NOT_YET = ("a signal with an event input (design 0023) runs on the Python engine only (backtests and live) "
-                  "until phase 3 of design 0023, which adds the Rust engine and the IR (IR 17); until then it has "
-                  "no IR text, can't be saved, and runs with engine=\"python\" or \"auto\"")
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
 # nodes, one per extra state variable; see `Body` and `IR.to_text`. Other ops
@@ -243,12 +257,13 @@ def _emit(nodes, lines: list, indent: str, tables=None) -> None:
             lines.append(indent + "}")
 
 
-def _event_lines(k, spec, tables) -> list:
-    """An event input's declaration and its event program (design 0023, §5.2)."""
+def _event_lines(k, spec, tables, times=1) -> list:
+    """An event input's declaration and its event program (design 0023, §5.2). A signal with several ``Time``
+    inputs names the one the input joins (``t <input>``); with one, it is implied (phase 2's lines)."""
     d = spec.decl
     bar = f"session calendar {tables[d.table.id]}" if d.session else repr(float(d.bar))
     lines = [f"event {k} {d.name} scope {d.scope} bar {bar} delay {float(d.delay)!r} period {int(d.period)} "
-             f"revision {int(d.revision)} fields {len(d.fields)}"]
+             f"revision {int(d.revision)} fields {len(d.fields)}" + (f" t {d.t_input}" if times > 1 else "")]
     for j, (name, ty) in enumerate(d.fields):
         line = f"field {k} {j} {name} {_unit_token(ty)}"
         if ty.is_time:
@@ -304,16 +319,19 @@ class IR:
         with an operator of design 0019 (``rolling_median``, ``rolling_corr``,
         ...) is IR 14, one with a capacity broker (design 0021) IR 15, one
         with margin or financing (design 0022) IR 16, one with stop entries,
-        expiry or cancel (design 0036) IR 19, and one with an operator of
-        design 0040 (``%``, ``round``, ``valuewhen``, ...) IR 20, each with
-        declaration lines, whatever else it has. A program with an event input
-        (design 0023) has no text until phase 3 (a ``ValueError``)."""
-        if self.events:
-            raise ValueError(EVENTS_NOT_YET)
-        if self.operators_0040:
+        expiry or cancel (design 0036) IR 19, one with an operator of design
+        0040 (``%``, ``round``, ``valuewhen``, ...) IR 20, one with percent
+        costs (design 0039) IR 21, and one with an event input (design 0023)
+        IR 17 (unless it has a feature of IR 19, 20 or 21), each with
+        declaration lines, whatever else it has."""
+        if self.percent_costs:
+            lines = [f"weir-ir {PERCENT_COSTS_IR_VERSION}", *self.declarations()]
+        elif self.operators_0040:
             lines = [f"weir-ir {OPERATORS_IR_VERSION}", *self.declarations()]
         elif self.entry_orders:
             lines = [f"weir-ir {ENTRY_ORDERS_IR_VERSION}", *self.declarations()]
+        elif self.events:
+            lines = [f"weir-ir {EVENTS_IR_VERSION}", *self.declarations()]
         elif self.margin:
             lines = [f"weir-ir {MARGIN_IR_VERSION}", *self.declarations()]
         elif self.capacity:
@@ -369,7 +387,7 @@ class IR:
         first use, and a `tf` node names its table by that number. A program
         with an event input (design 0023) has §5.2's ``event``, ``field`` and
         ``evprog`` lines before ``nodes`` (a session bar names its table
-        after ``calendar``), which only ``events_text`` writes until phase 3."""
+        after ``calendar``)."""
         lines = [f"inputs {len(self.inputs)}"]
         if self.lanes:
             lines.append("lanes 1")
@@ -385,8 +403,9 @@ class IR:
             from .calendars import get_table
             for gid, local in tables.items():
                 lines += get_table(gid).encoding().lines(local)
+        times = sum(ty.is_time for _, ty in self.inputs)
         for k, spec in enumerate(self.events):
-            lines += _event_lines(k, spec, tables)
+            lines += _event_lines(k, spec, tables, times)
         lines.append(f"nodes {len(self.nodes)}")
         _emit(self.nodes, lines, "", tables)
         if len(self.outputs) == 1:
@@ -409,12 +428,6 @@ class IR:
         names = names or [f"out{j}" for j in range(len(self.outputs))]
         return lines + [f"output {j} {n} {_unit_token(self.nodes[o].ty)}"
                         for j, (n, o) in enumerate(zip(names, self.outputs))]
-
-    def events_text(self) -> str:
-        """Design 0023, phase 2: the text a snapshot of a program with an event input is fingerprinted by, until
-        phase 3 gives such programs IR 17. It is §5.2's lines under a placeholder header, which the fingerprint
-        skips, so if IR 17 writes these lines its snapshots keep the fingerprint."""
-        return "\n".join(["weir-ir 0", *self.declarations(), *self.node_lines()]) + "\n"
 
     @cached_property
     def account(self) -> bool:
@@ -489,6 +502,11 @@ class IR:
     def entry_orders(self) -> bool:
         """Whether the program has a broker with stop entries, expiry or cancel (design 0036; IR 19)."""
         return any(n.op == "broker" and engine_py.broker_entry_orders(n.params) for n in self.walk())
+
+    @cached_property
+    def percent_costs(self) -> bool:
+        """Whether the program has a broker with percent slippage or half spread (design 0039; IR 21)."""
+        return any(n.op == "broker" and engine_py.broker_percent_costs(n.params) for n in self.walk())
 
     @cached_property
     def two_exits(self) -> bool:
@@ -760,11 +778,7 @@ def _engine(engine: str | None, ir: IR | None = None):
     """The engine module for ``engine`` (None: Rust if built, else Python). Every program runs on both
     engines: timeframes since design 0018's phase 3, brokers with two exit slots since design 0016's phase 2,
     the rolling operators of design 0019, capacity brokers (design 0021) and margin and financing (design 0022)
-    since their phase 2."""
-    if ir is not None and ir.events:  # design 0023, phase 1: the Python engine only (W0503's pattern)
-        if engine == "rust":
-            raise RuntimeError(f"the Rust engine doesn't run this signal yet: {EVENTS_NOT_YET}")
-        return None
+    since their phase 2, and event inputs (design 0023) since its phase 3."""
     if engine in (None, "auto", "rust"):
         from . import engine_rust
         # engine="rust" without the library raises below; it doesn't warn first
@@ -1150,8 +1164,6 @@ class Signal:
         (``WrongProgramError``). So does a capacity strategy with
         ``open_from="fill_bar"``, which can't be saved either (design 0021,
         D1)."""
-        if self.ir.events:  # design 0023, phase 2: no IR text until phase 3, but snapshots need a fingerprint
-            return self.ir.events_text()
         try:
             return self.saved_ir()
         except WeirError:
@@ -1335,7 +1347,7 @@ class Signal:
         a panel's are the only ones the engine stores (the long entry point's
         output selection), one instrument's are taken from the full run."""
         program = self._program(eng)
-        ev = {} if layout.events is None else {"events": layout.events}  # design 0023: the Python engine only
+        ev = {} if layout.events is None else {"events": layout.events}  # design 0023: each event input's table
         if layout.kind is None:
             out = program.batch(layout.arrays, **ev)
             return out if outputs is None else out[np.asarray(outputs, dtype=np.intp)]
@@ -1465,13 +1477,16 @@ class Signal:
         ``fresh``), and a program with an operator of design 0019
         (``rolling_median``, ``rolling_corr``, ...) IR 14, a strategy with
         ``capacity=`` (design 0021) IR 15, one with margin or financing
-        (design 0022) IR 16, one with stop entries, expiry or cancel (design
-        0036) IR 19 and one with an operator of design 0040 (``%``, ``round``,
-        ``valuewhen``, ...) IR 20, whatever else they have; every other program
-        is IR 7."""
+        (design 0022) IR 16, one with an event input (design 0023) IR 17, one
+        with stop entries, expiry or cancel (design 0036) IR 19, one with an
+        operator of design 0040 (``%``, ``round``, ``valuewhen``, ...) IR 20
+        and one with percent costs (design 0039) IR 21, whatever else they
+        have; every other program is IR 7."""
         self._check_saveable()
-        version = (OPERATORS_IR_VERSION if self.ir.operators_0040
+        version = (PERCENT_COSTS_IR_VERSION if self.ir.percent_costs
+                   else OPERATORS_IR_VERSION if self.ir.operators_0040
                    else ENTRY_ORDERS_IR_VERSION if self.ir.entry_orders
+                   else EVENTS_IR_VERSION if self.ir.events
                    else MARGIN_IR_VERSION if self.ir.margin
                    else CAPACITY_IR_VERSION if self.ir.capacity
                    else ROLLING_IR_VERSION if self.ir.rolling_0019
@@ -1517,10 +1532,6 @@ class Signal:
                 ["restated values are final figures stamped with the first print's time; live never sees them, so "
                  "a saved program would trade on numbers that don't exist yet",
                  "save the signal built on a point-in-time table (`vintage=\"pit\"`)"])])
-        if self.ir.events:
-            raise WeirError([Diagnostic(
-                "W0501", f"`{self.name}` can't be saved yet: it has an event input (design 0023)", None,
-                "Python engine only", [EVENTS_NOT_YET, "run it from Python: `backtest` works as usual"])])
         if any(n.op == "broker" and engine_py.broker_capacity(n.params) and float(n.params[20]) == 1.0
                for n in self.ir.walk()):
             # design 0021, D1: a saved file runs live from Rust and C, where nothing could refuse it
@@ -1786,7 +1797,7 @@ class LiveSignal(EventsMixin):
         an event input takes each input's table by name, as ``backtest`` does: each
         event is pushed just before the first row whose end reaches it, the rest
         after the last row."""
-        out, index = self._feed(data, cols)
+        out, index, _ = self._feed(data, cols)
         return out[0] if self.signal.output_names is None else self.signal._shape(out, index)
 
     @property
@@ -1826,7 +1837,7 @@ class LiveSignal(EventsMixin):
             for (n, ty), arr in zip(self.signal.inputs, arrays):
                 self._log[n] += ticks.prices(arr, ty.tick).tolist() if ty.tick is not None else list(map(float, arr))
             self._sync()
-        return out, index
+        return out, index, arrays
 
 
 def signal(fn=None, *, name: str | None = None):

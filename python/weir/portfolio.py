@@ -40,7 +40,7 @@ from . import checks, engine_py, frames, orders, panel
 from .compiler import _STATE, MULTI_OUT, PORTFOLIO_OP, Signal, _ast_loc, _engine
 from .diagnostics import Diagnostic, WeirError, WeirWarning
 from .expr import Expr, report
-from .orders import Costs, _adverse_cost, delist_flags
+from .orders import Costs, _adverse_cost, _percent_costs, delist_flags
 from .relative import Tables, extend
 from .units import Bool, Notional, Price, Ratio, Time, Volume
 
@@ -193,9 +193,13 @@ class Portfolio(Signal):
                              "different price types", ["give open and close the same price annotation"]))
                 return None
         # on a tick grid, slippage and half spread are whole ticks (design 0015, D8; 0002 §4.3)
-        adv = _adverse_cost(self.costs, price.tick, self._input_loc("open"))
-        if adv is None:
+        loc = self._input_loc("open")
+        if _percent_costs(self.costs, loc, self._decorator) is None:  # design 0039, D11: W0247 until phase 4
             return None
+        costs = _adverse_cost(self.costs, price.tick, loc)
+        if costs is None:
+            return None
+        adv = costs[0]
         t = by_name.get(self._time_name) if self._time_name in by_name else (
             hidden[1] if self._time_name == self.TIME_INPUT else None)
         out = self.fn(*args)

@@ -343,7 +343,8 @@ class SwitchCosts(unittest.TestCase):
         no_slip = run(F.hold_factory, F.hand_data(), settings=[{"side": 1.0, "n": 2.0}, {"side": -1.0}],
                       workers=1, periods=365, freq="D")
         with mock.patch.object(S, "_cost_spec", lambda prog: {"pv": 1.0, "adv": 0.0, "rate": 0.0, "unit": 0.0,
-                                                             "order": 0.0, "tick": None, "reversal_orders": 2}):
+                                                             "order": 0.0, "tick": None, "reversal_orders": 2,
+                                                             "fsum": 0.0}):
             zero = no_slip.walk_forward(train=5, test=5, select=ForcedPicks([0, 1, 0, 1], 5, 5))
         base = no_slip.walk_forward(train=5, test=5, select=ForcedPicks([0, 1, 0, 1], 5, 5), switch_cost=None)
         pd.testing.assert_series_equal(zero["returns"], base["returns"], check_exact=True)

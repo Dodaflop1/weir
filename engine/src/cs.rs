@@ -278,6 +278,22 @@ pub(crate) enum Bug {
     ExpiryOnNanBars,
     /// Expiry one bar early.
     ExpiryOffByOne,
+    // event inputs (design 0023, §6)
+    /// A global event input's events stepped once per present lane instead of once (D7: one shared state).
+    GlobalSteppedPerLane,
+    /// An event input's queue left out of a snapshot (and its restore reads none).
+    EventQueueNotSaved,
+    // percent costs (design 0039, §8)
+    /// A percent taken of the signed price (a negative price pays the trader).
+    PercentOfSignedPrice,
+    /// A percent taken of the price after the constant costs, not the raw price.
+    PercentAfterCosts,
+    /// A fill's float cost rounded down to whole ticks.
+    CostRoundedDown,
+    /// A fill's float cost rounded up to whole ticks without 0002's snap.
+    CostSnapSkipped,
+    /// The impact rounded up on its own, apart from the percent costs (two round-ups per fill).
+    CostRoundedApart,
 }
 
 #[cfg(test)]

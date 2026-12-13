@@ -483,10 +483,9 @@ trades after the open. That lookahead is for backtests that measure it;
 nothing could. Save the strategy with the default `open_from="decision"`.
 
 A program with an event input (design 0023, `Events(...)` in its signature)
-can't be saved yet either: event inputs run on the Python engine only, in
-backtests and live (phases 1 and 2). The Rust engine and the saved form (IR 17)
-come with phase 3. Run it from Python with `backtest` or `live()`. `weir.sweep`
-doesn't take event inputs yet, and refuses them with this code too."""
+couldn't be saved in phases 1 and 2, when event inputs ran on the Python
+engine only; since phase 3 it saves as IR 17 and runs on both engines.
+`weir.sweep` doesn't take event inputs yet, and refuses them with this code."""
 
 EXPLANATIONS["W0503"] = """No longer raised: signals with a timeframe save like any other.
 
@@ -613,6 +612,33 @@ spacing). A row's timestamp is its bar's start; check it, and `bar=`. A
 slice that spans no close (one morning) doesn't warn, and live updates
 don't either."""
 
+
+EXPLANATIONS["W0245"] = """A percent cost out of range.
+
+`Costs(slippage_pct=, half_spread_pct=)` (design 0039, D1) are percents of
+each fill's price before costs (D2: the open of a market fill or of a gap
+through a level, the stop or limit level inside the bar, the close of a
+market-on-close), per unit and per fill, added to the absolute `slippage`
+and `half_spread`: 0.1 means 0.1%, and 1 basis point is 0.01. Each must be a
+finite number at least 0 and below 100. Today's fields (`slippage`,
+`half_spread`, their `_ticks`) are not judged by this code: a negative
+`slippage` is accepted and keeps meaning what it means."""
+
+EXPLANATIONS["W0247"] = """A cost combination not supported yet.
+
+A `@portfolio` refuses `slippage_pct=` and `half_spread_pct=` until its
+broker gets percent costs (design 0039, D11, phase 4): its cost solve prices
+every rebalance at once, and a cost that depends on the fill's price needs its
+own proof that the solve still converges. Give the portfolio's slippage and
+half spread as amounts for now."""
+
+EXPLANATIONS["W0248"] = """Warning: a percent cost that looks like a fraction.
+
+`slippage_pct` and `half_spread_pct` are in percent (design 0039, D1):
+`slippage_pct=0.1` is 0.1% of the price. A positive value below 0.001 (a
+tenth of a basis point) is more likely a fraction typed into a percent field
+(`0.0005` meant as 5 basis points, which is `0.05`). The strategy compiles
+and charges what was written; check the unit."""
 
 EXPLANATIONS["W0909"] = """Runtime warning: base bars straddle a timeframe's bucket boundary.
 

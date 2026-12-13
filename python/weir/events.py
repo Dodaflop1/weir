@@ -14,9 +14,9 @@ outputs are computed. ``eps.at_open`` has the same accessors with ``t >= e``
 
 Phase 1 (LUC-112): backtests on the Python engine, single instruments and
 panels, per-instrument and global tables. Phase 2 (LUC-123): live, with
-``live.event(...)``, late events and the event log (``weir.live``). ``engine=
-"auto"`` runs event programs in Python; ``engine="rust"`` and ``save()``
-refuse them until phase 3.
+``live.event(...)``, late events and the event log (``weir.live``). Phase 3
+(LUC-135): the Rust engine and the IR (IR 17): ``engine="auto"`` runs event
+programs on Rust, and ``save()`` writes them.
 """
 
 from __future__ import annotations

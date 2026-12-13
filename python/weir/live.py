@@ -887,6 +887,17 @@ class PanelStep:
         return {inst: s.on_close for inst, s in self.steps.items()}
 
 
+def _replay_feed(signal, data, events):
+    """For ``_Seed.replay`` of a live panel's warmup: a copy of the columns of its long frame the stream reads (with
+    its index, which names each row's time and instrument) and of its event tables, and a function feeding them to
+    a live panel as the warmup did."""
+    import copy
+    names = {n for n, _ in signal.inputs}
+    frame = data[[c for c in data.columns if c in names]].copy(deep=True)
+    tables = copy.deepcopy(dict(events))
+    return lambda live: live._feed(frame, tables)
+
+
 class LivePanelStrategy(LivePanel):
     """A strategy with sleeves running live on many instruments (design 0004,
     D6/D7): one broker and sleeve per instrument, the account summed.
@@ -939,11 +950,15 @@ class LivePanelStrategy(LivePanel):
         carry the ``_delist`` column where instruments delist (a live panel's
         ``log`` does)."""
         from . import panel
-        from .orders import PanelResult
+        from .orders import PanelResult, _keeps_prices, _quietly, _Seed, _stream_engine, long_prices
+        s = self.signal
+        seed = _Seed.of(s, self._stream, self._lane, self._universe) if _keeps_prices(s) else None  # its start
         res, long = self._feed(data, events)
         pd = _pandas()
-        bars = pd.DataFrame(self.signal._pad(res).T, columns=self.signal.bar_columns, index=long.index, copy=False)
-        return PanelResult(bars, self.signal, long, panel.grid(long))
+        bars = pd.DataFrame(s._pad(res).T, columns=s.bar_columns, index=long.index, copy=False)
+        prices = long_prices(s, long, lambda: _quietly(s._prepare_panel, panel.LONG, data, dict(events)),
+                             _stream_engine(self._stream), seed, lambda: _replay_feed(s, data, events))
+        return PanelResult(bars, s, long, panel.grid(long), prices=prices)
 
     def __repr__(self) -> str:
         return (f"<weir live panel strategy {self.signal.name}: {len(self._universe)} instruments in the universe, "

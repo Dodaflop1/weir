@@ -1294,10 +1294,10 @@ class PlantedBugs(unittest.TestCase):
 
     def test_sizing_with_impact_included(self):
         def request(self, side, raw, orig=engine_py.Broker._request):
-            px, valid, stop, q = orig(self, side, raw)
+            px, valid, stop, q, a = orig(self, side, raw)
             if self.capacity and valid and self.size_mode in (1.0, 2.0) and not math.isnan(q):
                 q = side * (abs(q) * (1.0 - self.k))  # a size smaller by the impact it expects
-            return px, valid, stop, q
+            return px, valid, stop, q, a
         self.caught(mock.patch.object(engine_py.Broker, "_request", request), {"hand"})
 
 

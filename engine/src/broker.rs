@@ -22,6 +22,13 @@
 //! type and `expire`), two more args (the stop level and `cancel`), three more
 //! outputs and two more state values (the resting stop level and the age).
 //!
+//! A broker with percent costs (bit 8, design 0039 phase 1, IR 21) adds a
+//! percent of each fill's raw price to its adverse move (`Broker::adverse`,
+//! §3.2 there), rounded up once per fill on a tick grid: four more params (the
+//! slippage and half-spread fractions, the off-grid constant slippage and half
+//! spread), no arg, one more output per slot (the adverse move as charged) and
+//! no state.
+//!
 //! On the tick path (design 0006, §4.2): no `unwrap`, `expect`, `panic!` or
 //! `unreachable!` (denied below); indexing is in range by construction (the
 //! parser's checks, noted where it matters). No `mul_add`: every product and
@@ -34,9 +41,10 @@ use crate::snapshot::{Reader, SnapshotError, Writer};
 
 /// The width of `Broker::out`, every output a broker can have at its fixed
 /// position: 0016's 18, capacity's 4 (`O_CAPACITY`), margin's 5 (`O_MARGIN`),
-/// financing's 4 (`O_FINANCING`) and entry orders' 3 (`O_ENTRY_ORDERS`).
+/// financing's 4 (`O_FINANCING`), entry orders' 3 (`O_ENTRY_ORDERS`) and percent
+/// costs' 3 (`O_ADVERSE`) and, with capacity too, 3 more (`O_IMPACT`).
 /// `Broker::outputs` gives the broker's own `n_out` of them in the file's order.
-pub const N_OUT: usize = 34;
+pub const N_OUT: usize = 40;
 /// The outputs of a capacity broker (design 0021) without margin or financing.
 #[cfg(test)]
 pub const N_OUT_CAPACITY: usize = 22;
@@ -74,6 +82,11 @@ const O_FINANCING: usize = 27;
 const O_REFUSED: usize = O_FINANCING + 3;
 /// Entry orders' (design 0036): `entry_stop`, `entry_bars_left`, `stop_limit_refused`.
 const O_ENTRY_ORDERS: usize = 31;
+/// Percent costs' (design 0039): `entry_adverse`, `exit_adverse`, `exit2_adverse` (the last with two exit slots).
+const O_ADVERSE: usize = 34;
+/// With capacity too: `entry_impact`, `exit_impact`, `exit2_impact`, each fill's impact per unit (a price, before
+/// a tick grid's round-up).
+const O_IMPACT: usize = 37;
 
 // The fixed positions of each block's args in the row `step` reads after `Broker::arg_pos` placed them.
 const A_CAPACITY: usize = N_ARGS;
@@ -105,8 +118,13 @@ pub(crate) const CAPACITY_VERSION: u32 = 15;
 pub(crate) const MARGIN_VERSION: u32 = 16;
 
 /// The first IR version with entry orders (design 0036, phase 1): bit 7 of the
-/// broker flag word. IR 17 and 18 are reserved for other designs.
+/// broker flag word. IR 17 is event inputs (design 0023); IR 18 is reserved for adjusted prices (design 0020).
 pub(crate) const ENTRY_ORDERS_VERSION: u32 = 19;
+
+/// The first IR version with percent costs (design 0039, phase 1): bit 8 of the
+/// broker flag word, and the newest this engine reads (`ir::MAX_VERSION`, which
+/// a test holds equal).
+pub(crate) const PERCENT_COSTS_VERSION: u32 = 21;
 
 /// Bit 0 of the broker flag word (design 0022, §5.1): capacity (design 0021).
 pub(crate) const FLAG_CAPACITY: u64 = 1;
@@ -116,20 +134,23 @@ pub(crate) const FLAG_MARGIN: u64 = 4;
 pub(crate) const FLAG_FINANCING: u64 = 8;
 /// Bit 7: entry orders (design 0036): stop and stop-limit entries, expiry and cancel.
 pub(crate) const FLAG_ENTRY_ORDERS: u64 = 128;
+/// Bit 8: percent costs (design 0039): `slippage_pct` and `half_spread_pct`.
+pub(crate) const FLAG_PERCENT_COSTS: u64 = 256;
 /// The bits this engine runs.
-const FLAG_RUN: u64 = FLAG_CAPACITY | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS;
+const FLAG_RUN: u64 = FLAG_CAPACITY | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS | FLAG_PERCENT_COSTS;
 
 /// The params each block this engine runs adds, in bit order (design 0022, §5.1).
 pub(crate) const CAPACITY_PARAMS: usize = 3;
 pub(crate) const MARGIN_PARAMS: usize = 6;
 pub(crate) const FINANCING_PARAMS: usize = 5;
 pub(crate) const ENTRY_ORDERS_PARAMS: usize = 2;
+pub(crate) const PERCENT_COSTS_PARAMS: usize = 4;
 
 /// The bits of the broker flag word that designs have claimed (design 0022,
-/// §5.1; design 0026 claims bits 5 and 6, design 0036 bit 7), each with its
-/// block's name and the first IR version that has it (`None`: not yet
-/// assigned). Bits 8 to 52 are reserved and must be 0.
-pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 8] = [
+/// §5.1; design 0026 claims bits 5 and 6, design 0036 bit 7, design 0039 bit
+/// 8), each with its block's name and the first IR version that has it
+/// (`None`: not yet assigned). Bits 9 to 52 are reserved and must be 0.
+pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 9] = [
     (0, "capacity (design 0021)", Some(CAPACITY_VERSION)),
     (1, "split adjustment (design 0020)", Some(18)),
     (2, "margin (design 0022)", Some(MARGIN_VERSION)),
@@ -138,6 +159,7 @@ pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 8] = [
     (5, "worst fill (design 0026)", None),
     (6, "delay (design 0026)", None),
     (7, "entry orders (design 0036)", Some(ENTRY_ORDERS_VERSION)),
+    (8, "percent costs (design 0039)", Some(PERCENT_COSTS_VERSION)),
 ];
 
 /// A flag word is a whole number below 2^53 (design 0022, §5.1).
@@ -173,7 +195,7 @@ pub(crate) fn parse_flag_word(token: &str, version: u32) -> Result<u64, String> 
         }
     }
     if rest != 0 {
-        return Err(format!("`broker`: flag word {word} sets reserved bits ({rest:#x}): bits 8 to 52 must be 0"));
+        return Err(format!("`broker`: flag word {word} sets reserved bits ({rest:#x}): bits 9 to 52 must be 0"));
     }
     Ok(word)
 }
@@ -183,7 +205,8 @@ pub(crate) fn parse_flag_word(token: &str, version: u32) -> Result<u64, String> 
 pub(crate) fn flagged_params(flags: u64) -> usize {
     let mut n = N_PARAMS + 3;
     for (bit, count) in [(FLAG_CAPACITY, CAPACITY_PARAMS), (FLAG_MARGIN, MARGIN_PARAMS),
-                         (FLAG_FINANCING, FINANCING_PARAMS), (FLAG_ENTRY_ORDERS, ENTRY_ORDERS_PARAMS)] {
+                         (FLAG_FINANCING, FINANCING_PARAMS), (FLAG_ENTRY_ORDERS, ENTRY_ORDERS_PARAMS),
+                         (FLAG_PERCENT_COSTS, PERCENT_COSTS_PARAMS)] {
         if flags & bit != 0 {
             n += count;
         }
@@ -352,6 +375,36 @@ impl EntryOrders {
     }
 }
 
+/// A broker's percent-costs block (design 0039, phase 1): the constant
+/// `slippage_pct` and `half_spread_pct` as fractions, and on a tick grid the
+/// off-grid constant slippage and half spread (prices) that a fill's cost
+/// rounds with (D9).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PercentCosts {
+    fs: f64,
+    fh: f64,
+    a_s: f64,
+    a_h: f64,
+}
+
+impl PercentCosts {
+    /// The four params as written, checked as `engine_py.Broker` checks them: fractions at least 0 and below 1,
+    /// the off-grid amounts finite and at least 0 (and 0 off a grid, which the broker checks).
+    pub(crate) fn new(p: &[f64]) -> Result<PercentCosts, String> {
+        let [fs, fh, a_s, a_h] = match p {
+            [a, b, c, d] => [*a, *b, *c, *d],
+            _ => return Err(format!("`broker`: the percent-costs block has {PERCENT_COSTS_PARAMS} params")),
+        };
+        if !((0.0..1.0).contains(&fs) && (0.0..1.0).contains(&fh)) {
+            return Err(format!("`broker`: invalid percent costs {fs}, {fh} (fractions at least 0 and below 1)"));
+        }
+        if !(a_s >= 0.0 && a_s.is_finite() && a_h >= 0.0 && a_h.is_finite()) {
+            return Err(format!("`broker`: invalid off-grid costs {a_s}, {a_h} (finite, at least 0)"));
+        }
+        Ok(PercentCosts { fs, fh, a_s, a_h })
+    }
+}
+
 /// The optional blocks of a broker (design 0022's flag word): each `None` when its bit is clear.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Blocks {
@@ -359,6 +412,7 @@ pub(crate) struct Blocks {
     pub margin: Option<Margin>,
     pub financing: Option<Financing>,
     pub entry_orders: Option<EntryOrders>,
+    pub percent_costs: Option<PercentCosts>,
 }
 
 /// Design 0021's §3.1 YEAR: borrow, carry accrue per year of 365.25 days (in µs).
@@ -420,6 +474,11 @@ pub struct Broker {
     /// Design 0036: the stop type (0 none, 1 absolute, 2 in ticks) and `expire` (0: none).
     stop_type: f64,
     expire: f64,
+    /// Design 0039: percent costs. `fsum` is the fractions' sum (§3.2), `off` the off-grid constants'
+    /// (`A_s + A_h`, on a tick grid only).
+    percent: bool,
+    fsum: f64,
+    off: f64,
     // state
     cash: f64,
     qty: f64,
@@ -552,12 +611,14 @@ fn tv_exit_fill(side: f64, o: f64, h: f64, l: f64, stop: f64, target: f64, ticke
 }
 
 /// What `Broker::request` gives: the entry's price before impact, whether it
-/// is valid, the stop a `risk()` size reads, and the requested quantity.
+/// is valid, the stop a `risk()` size reads, the requested quantity, and the
+/// adverse move per unit it was priced with.
 struct Request {
     px: f64,
     valid: bool,
     stop: f64,
     q: f64,
+    adverse: f64,
 }
 
 impl Broker {
@@ -582,7 +643,7 @@ impl Broker {
     /// margin and 3 with financing, in that order.
     pub(crate) fn with_blocks(args: &[usize], p: &[f64], tick: Option<TickScale>, blocks: Blocks)
                               -> Result<Broker, String> {
-        let Blocks { capacity, margin, financing, entry_orders } = blocks;
+        let Blocks { capacity, margin, financing, entry_orders, percent_costs } = blocks;
         let mut arg_pos = [0u8; N_ARGS_MAX];
         let mut n_args = 0;
         for (on, first, count) in [(true, 0, N_ARGS), (capacity.is_some(), A_CAPACITY, 3), (margin.is_some(), A_MARGIN, 2),
@@ -631,6 +692,10 @@ impl Broker {
         if tick.is_some() && !(p[5].abs() <= MAX_TICKS as f64 && p[5].fract() == 0.0) {
             return Err("`broker`: costs must be whole ticks within ±2^53".into());
         }
+        let (fsum, off) = percent_costs.map_or((0.0, 0.0), |c| (c.fs + c.fh, c.a_s + c.a_h));
+        if tick.is_none() && percent_costs.map_or(false, |c| c.a_s != 0.0 || c.a_h != 0.0) {
+            return Err("`broker`: off-grid constant costs need a tick grid".into());
+        }
         let mut all = [0usize; N_ARGS_MAX];
         all[..n_args].copy_from_slice(args);
         // design 0021, §3.5: a carried rest and a market-on-close are two exits even without reversals; design
@@ -640,7 +705,9 @@ impl Broker {
         let mut n_out = 0;
         for (on, first, count) in [(true, 0, if two_exits { N_OUT_TWO_EXITS } else { N_OUT_ONE_EXIT }),
                                    (capacity.is_some(), O_CAPACITY, 4), (margin.is_some(), O_MARGIN, 5),
-                                   (financing.is_some(), O_FINANCING, 4), (entry_orders.is_some(), O_ENTRY_ORDERS, 3)] {
+                                   (financing.is_some(), O_FINANCING, 4), (entry_orders.is_some(), O_ENTRY_ORDERS, 3),
+                                   (percent_costs.is_some(), O_ADVERSE, if two_exits { 3 } else { 2 }),
+                                   (percent_costs.is_some() && capacity.is_some(), O_IMPACT, 3)] {
             if on {
                 for k in 0..count {
                     out_pos[n_out] = (first + k) as u8;
@@ -682,6 +749,9 @@ impl Broker {
             entry_orders: entry_orders.is_some(),
             stop_type,
             expire,
+            percent: percent_costs.is_some(),
+            fsum,
+            off,
             cash: p[4],
             qty: 0.0,
             avg: NAN,
@@ -741,6 +811,10 @@ impl Broker {
     /// (the flag word's parser refuses them earlier, and this keeps a broker
     /// built otherwise honest).
     pub(crate) fn check_version(&self, version: u32) -> Result<(), String> {
+        if self.percent && version < PERCENT_COSTS_VERSION {
+            return Err(format!("`broker`: a broker with percent costs (design 0039) needs IR \
+                                {PERCENT_COSTS_VERSION} or later (this file is IR {version})"));
+        }
         if self.entry_orders && version < ENTRY_ORDERS_VERSION {
             return Err(format!("`broker`: a broker with entry orders (design 0036) needs IR \
                                 {ENTRY_ORDERS_VERSION} or later (this file is IR {version})"));
@@ -791,7 +865,55 @@ impl Broker {
 
     #[inline]
     fn fill_price(&self, raw: f64, offset: f64, overflow: &mut Overflow, row: usize) -> f64 {
+        if self.tick.is_some() && offset.is_nan() {
+            return NAN; // a cost beyond ±2^53 ticks (design 0039, already counted): no fill
+        }
         fill_price(raw, offset, self.tick.is_some(), overflow, row)
+    }
+
+    /// Design 0039, §3.2: the adverse move per unit of a fill at `raw` (its price before costs, D2). `adv`
+    /// without percent costs (impact is then added apart). With them, off a grid `adv + |raw| * fsum`; on a
+    /// grid the float part `(A_s + A_h) + |price(raw)| * fsum`, plus 0021's impact before rounding (`imp`),
+    /// rounded up once to whole ticks after 0002's snap and added to `adv`'s whole ticks, checked against
+    /// ±2^53 (NaN beyond).
+    #[inline]
+    fn adverse(&self, raw: f64, imp: f64, overflow: &mut Overflow, row: usize) -> f64 {
+        if !self.percent {
+            return self.adv;
+        }
+        // the price a percent is of: |price(raw)| (planted bugs: the signed price, the price after the constant)
+        let of = |r: f64| {
+            if planted(Bug::PercentOfSignedPrice) {
+                r
+            } else if planted(Bug::PercentAfterCosts) {
+                (r + self.adv).abs()
+            } else {
+                r.abs()
+            }
+        };
+        match &self.tick {
+            None => self.adv + of(raw) * self.fsum,
+            Some(tick) => {
+                let x = self.off + of(self.price(raw)) * self.fsum;
+                let x = x + imp;
+                let n = if x > 0.0 {
+                    if planted(Bug::CostRoundedDown) {
+                        tick.level_to_ticks(x, false, overflow, row)
+                    } else if planted(Bug::CostSnapSkipped) {
+                        let n = tick.level_ticks_raw(x, true);
+                        if tick.ticks_to_price(ticks(n)) < x { n + 1.0 } else { n }
+                    } else {
+                        tick.level_to_ticks(x, true, overflow, row)
+                    }
+                } else {
+                    0.0 // a NaN or a sum at or below 0 rounds to no tick
+                };
+                if n.is_nan() {
+                    return NAN;
+                }
+                overflow.checked(ticks(self.adv) + ticks(n), row)
+            }
+        }
     }
 
     #[inline]
@@ -892,35 +1014,54 @@ impl Broker {
         // a forced fill on a volume so small that u / W overflows: D3's floor, as with no volume
         let part = if part.is_finite() { part } else { 1.0 };
         let part = if planted(Bug::NanImpactWithoutVolume) && (w.is_nan() || w <= 0.0) { NAN } else { part };
-        let impact = self.price(raw) * (cap.k * part.sqrt());
+        // with percent costs, of |price(raw)| as a percent is (design 0039, D2), so it is always a cost (§3.7);
+        // 0021's signed price otherwise, as before
+        let price = if self.percent { self.price(raw).abs() } else { self.price(raw) };
+        let impact = price * (cap.k * part.sqrt());
         match &self.tick {
+            // with percent costs, a tick grid rounds the impact with them, once (design 0039, D9)
+            Some(_) if self.percent && !planted(Bug::CostRoundedApart) => impact,
             Some(tick) if planted(Bug::ImpactNearestTick) => tick.price_to_ticks(impact, overflow, row),
             Some(tick) => tick.level_to_ticks(impact, true, overflow, row),
             None => impact,
         }
     }
 
-    /// `raw + side * (adv + impact)`; on a tick grid in whole ticks, checked against ±2^53.
+    /// (the fill, its adverse move per unit): `raw + side * (adv + impact)`; on a tick grid in whole ticks,
+    /// checked against ±2^53. With percent costs, `adv` is the fill's own adverse move (§3.2), and on a tick
+    /// grid the impact rounds up with its float part.
     #[inline]
-    fn impact_price(&self, raw: f64, side: f64, imp: f64, overflow: &mut Overflow, row: usize) -> f64 {
+    fn impact_price(&self, raw: f64, side: f64, imp: f64, overflow: &mut Overflow, row: usize) -> (f64, f64) {
         if self.tick.is_some() {
             if imp.is_nan() {
-                return NAN;
+                return (NAN, NAN);
             }
-            let off = ticks(self.adv) + ticks(imp);
-            overflow.checked(ticks(raw) + if side > 0.0 { off } else { -off }, row)
+            let off = if self.percent && !planted(Bug::CostRoundedApart) {
+                let a = self.adverse(raw, imp, overflow, row);
+                if a.is_nan() {
+                    return (NAN, NAN);
+                }
+                ticks(a)
+            } else if self.percent {
+                ticks(self.adverse(raw, 0.0, overflow, row)) + ticks(imp)
+            } else {
+                ticks(self.adv) + ticks(imp)
+            };
+            (overflow.checked(ticks(raw) + if side > 0.0 { off } else { -off }, row), off as f64)
         } else {
-            raw + side * (self.adv + imp)
+            let off = self.adverse(raw, 0.0, overflow, row) + imp;
+            (raw + side * off, off)
         }
     }
 
-    /// The money `|q|` units paid in impact (`money_move`'s formula on a tick grid).
+    /// The money `|q|` units paid in impact (`money_move`'s formula on a tick grid; with percent costs the
+    /// impact before the grid's round-up, a price).
     #[inline]
     fn impact_money(&self, q: f64, imp: f64) -> f64 {
         let weight = q.abs() * self.pv;
         match &self.tick {
-            Some(tick) => tick.money_move(weight, ticks(imp)),
-            None => weight * imp,
+            Some(tick) if !self.percent => tick.money_move(weight, ticks(imp)),
+            _ => weight * imp,
         }
     }
 
@@ -1163,7 +1304,8 @@ impl Broker {
     /// the stop a `risk()` size reads, and the requested quantity (D10: sized
     /// from the price without impact).
     fn request(&self, side: f64, raw: f64, overflow: &mut Overflow, row: usize) -> Request {
-        let px = self.fill_price(raw, side * self.adv, overflow, row);
+        let adverse = self.adverse(raw, 0.0, overflow, row);
+        let px = self.fill_price(raw, side * adverse, overflow, row);
         let valid = self.tick.is_none() || !px.is_nan();
         let stop = if valid && self.size_mode == 3.0 {
             self.level(self.stop_mode, self.pend_stop, side, px, stop_up(side), overflow, row)
@@ -1177,7 +1319,7 @@ impl Broker {
                 q = side * (q.abs() * (1.0 - cap.k)); // a size smaller by the impact it expects
             }
         }
-        Request { px, valid, stop, q }
+        Request { px, valid, stop, q, adverse }
     }
 
     /// Fill the pending entry at `raw` (before costs). A capacity broker fills
@@ -1185,13 +1327,13 @@ impl Broker {
     /// the entry is first cut to what the equity `e` supports (§3.3).
     #[allow(clippy::too_many_arguments)]
     fn open(&mut self, side: f64, raw: f64, w: f64, e: f64, overflow: &mut Overflow, row: usize) {
-        let Request { px, valid, stop, mut q } = self.request(side, raw, overflow, row);
+        let Request { px, valid, stop, mut q, mut adverse } = self.request(side, raw, overflow, row);
         if self.margin.is_some() && valid && !q.is_nan() {
             // design 0022, §3.3: after the size, before the volume cap, at the price before impact
             let at = match &self.capacity {
                 Some(cap) if planted(Bug::CutAfterImpact) => {
                     let imp = self.impact(cap, raw, w, self.u + q.abs(), overflow, row);
-                    self.impact_price(raw, side, imp, overflow, row)
+                    self.impact_price(raw, side, imp, overflow, row).0
                 }
                 _ => px,
             };
@@ -1201,14 +1343,14 @@ impl Broker {
         if capacity.is_some() && valid {
             self.out[O_CAPACITY] = q;
         }
-        let mut fill = px;
+        let (mut fill, mut imp) = (px, NAN);
         if let Some(cap) = &capacity {
             if !q.is_nan() && q != 0.0 {
                 q = self.capped(cap, q, w);
                 if q != 0.0 {
                     let u = self.u + q.abs();
-                    let imp = self.impact(cap, raw, w, u, overflow, row);
-                    fill = self.impact_price(raw, side, imp, overflow, row);
+                    imp = self.impact(cap, raw, w, u, overflow, row);
+                    (fill, adverse) = self.impact_price(raw, side, imp, overflow, row);
                     if self.tick.is_some() && fill.is_nan() {
                         q = 0.0;
                     } else {
@@ -1236,6 +1378,10 @@ impl Broker {
             }
             self.out[4] = fill;
             self.out[12] = q;
+            if self.percent {
+                self.out[O_ADVERSE] = adverse;
+                self.out[O_IMPACT] = imp;
+            }
             if capacity.is_some() && planted(Bug::EntryRestCarried) && self.out[O_CAPACITY].abs() > q.abs() {
                 self.pend = side;
                 self.pend_limit = NAN;
@@ -1272,21 +1418,34 @@ impl Broker {
     fn close_whole(&mut self, px: f64, reason: f64, overflow: &mut Overflow, row: usize) -> bool {
         let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
         let raw = px;
-        let px = self.fill_price(raw, -side * self.adv, overflow, row);
+        let adverse = self.adverse(raw, 0.0, overflow, row);
+        let px = self.fill_price(raw, -side * adverse, overflow, row);
         if self.tick.is_some() && px.is_nan() {
             return false;
         }
         let gross = self.money_move(self.qty, px);
         let pnl = if planted(Bug::ReversalChargedNewEntry) && reason == REVERSE {
             // the new entry's commission, as if it filled first
-            let new_px = self.fill_price(raw, self.pend * self.adv, overflow, row);
+            let new_px = self.fill_price(raw, self.pend * adverse, overflow, row);
             gross - self.comm(self.size(self.pend, new_px, NAN), new_px)
         } else {
             gross - self.comm(self.qty, px)
         };
         let q = -self.qty;
-        self.settle(px, reason, q, pnl, true, true);
+        let slot = self.settle(px, reason, q, pnl, true, true);
+        self.adverse_out(slot, adverse, NAN);
         true
+    }
+
+    /// Design 0039: an exit slot's adverse move per unit as charged, and its impact per unit (slot 5 the first,
+    /// 15 the second). The impact columns exist only with capacity, and only they are read there.
+    #[inline]
+    fn adverse_out(&mut self, slot: usize, adverse: f64, imp: f64) {
+        if self.percent {
+            let k = if slot == 5 { 1 } else { 2 };
+            self.out[O_ADVERSE + k] = adverse;
+            self.out[O_IMPACT + k] = imp;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1313,7 +1472,7 @@ impl Broker {
         }
         let u = self.u + q.abs();
         let imp = self.impact(cap, px, w, u, overflow, row);
-        let px = self.impact_price(px, -side, imp, overflow, row);
+        let (px, adverse) = self.impact_price(px, -side, imp, overflow, row);
         if self.tick.is_some() && px.is_nan() {
             return false;
         }
@@ -1332,6 +1491,7 @@ impl Broker {
             self.entry_comm = 0.0;
         }
         self.out[if slot == 5 { 19 } else { 20 }] = q;
+        self.adverse_out(slot, adverse, imp);
         if left != 0.0 {
             self.qty = left;
         }
@@ -1497,7 +1657,9 @@ impl Broker {
                    liq, NAN, 0.0, 0.0, 0.0,
                    self.cum_funding, self.cum_borrow, self.cum_carry, 0.0,
                    // design 0036: entry_stop, entry_bars_left, stop_limit_refused
-                   self.pend_trigger, self.bars_left(), 0.0];
+                   self.pend_trigger, self.bars_left(), 0.0,
+                   // design 0039: entry_adverse, exit_adverse, exit2_adverse, then entry_impact, exit_impact, exit2_impact
+                   NAN, NAN, NAN, NAN, NAN, NAN];
         self.out = out;
         self.exits = 0;
         if any_nan(&[o, h, l, c]) {
@@ -2402,7 +2564,8 @@ mod tests {
         assert!(err("32", 15).contains("bit 5, worst fill (design 0026), isn't in any IR version"));
         assert!(err("64", 15).contains("bit 6, delay (design 0026), isn't in any IR version"));
         assert!(err("129", 15).contains("bit 7, entry orders (design 0036), needs IR 19 or later (this file is IR 15)"));
-        assert!(err("257", 19).contains("reserved bits (0x100)"));
+        assert!(err("257", 19).contains("bit 8, percent costs (design 0039), needs IR 21 or later (this file is IR 19)"));
+        assert!(err("513", 21).contains("reserved bits (0x200)"));
         assert!(err(&format!("{}", (1u64 << 52) + 1), 15).contains("reserved"));
         for bad in ["0", "-1", "0.5", "9007199254740992", "1e300", "inf", "nan", "", "one"] {
             assert!(err(bad, 15).contains("flag word"), "{bad}");
@@ -2480,7 +2643,8 @@ mod tests {
     /// and / or financing (`f`: borrow, carry, funding, interval, bar), and `p`'s 15 params.
     fn mbroker(p: [f64; N_PARAMS], tick: Option<TickScale>, m: Option<[f64; 6]>, f: Option<[f64; 5]>) -> Broker {
         let blocks = Blocks { capacity: None, margin: m.map(|m| Margin::new(&m).unwrap()),
-                              financing: f.map(|f| Financing::new(&f).unwrap()), entry_orders: None };
+                              financing: f.map(|f| Financing::new(&f).unwrap()), entry_orders: None,
+                              percent_costs: None };
         let n = N_ARGS + if m.is_some() { 2 } else { 0 } + if f.is_some() { 3 } else { 0 };
         Broker::with_blocks(&vec![0; n], &p, tick, blocks).unwrap()
     }
@@ -2881,10 +3045,11 @@ mod tests {
         assert!(packed[15..20].iter().zip(&o[O_MARGIN..O_MARGIN + 5]).all(|(a, b)| crate::panel_tests::same(*a, *b)));
         assert_eq!(&packed[20..], &o[O_FINANCING..O_FINANCING + 4]);
         assert_eq!(packed[23], 1.0, "a NaN borrow rate refuses the short");
-        // capacity, margin, financing and entry orders: every output, in bit order (no packing)
+        // capacity, margin, financing, entry orders and percent costs: every output, in bit order (no packing)
         let blocks = Blocks { capacity: Capacity::new(INF, 0.0, 0.0).ok(), margin: m.map(|m| Margin::new(&m).unwrap()),
                               financing: f.map(|f| Financing::new(&f).unwrap()),
-                              entry_orders: EntryOrders::new(&[1.0, 3.0]).ok() };
+                              entry_orders: EntryOrders::new(&[1.0, 3.0]).ok(),
+                              percent_costs: PercentCosts::new(&[0.001, 0.0, 0.0, 0.0]).ok() };
         let all = Broker::with_blocks(&[0; N_ARGS_MAX], &p, None, blocks).unwrap();
         assert_eq!((all.n_out(), all.in_place), (N_OUT, true));
     }
@@ -2925,7 +3090,8 @@ mod tests {
         assert!(err("32", 16).contains("bit 5, worst fill (design 0026), isn't in any IR version"));
         assert!(err("64", 16).contains("bit 6, delay (design 0026), isn't in any IR version"));
         assert!(err("140", 16).contains("bit 7, entry orders (design 0036), needs IR 19"));
-        assert!(err("268", 16).contains("reserved bits (0x100)"));
+        assert!(err("268", 16).contains("bit 8, percent costs (design 0039), needs IR 21"));
+        assert!(err("524", 16).contains("reserved bits (0x200)"));
         assert_eq!(flagged_params(1), N_PARAMS_CAPACITY);
         assert_eq!((flagged_params(4), flagged_params(8), flagged_params(13)), (24, 23, 32));
     }
@@ -3240,5 +3406,206 @@ mod tests {
         b.save(&mut w);
         let n = w.written();
         assert!(ebroker(p, None, 0.0, 4.0).load(&mut Reader::body(&bytes[..n])).is_err());
+    }
+
+    // ---------------------------------------------------------- percent costs (design 0039, phase 1)
+
+    /// A broker with percent costs (`c`: the slippage and half-spread fractions, the off-grid constant slippage
+    /// and half spread) and `p`'s 15 params; with design 0021's capacity (no cap, impact `k`) when `k` is given.
+    fn pbroker(p: [f64; N_PARAMS], tick: Option<TickScale>, c: [f64; 4], k: Option<f64>) -> Broker {
+        let blocks = Blocks { capacity: k.map(|k| Capacity::new(INF, k, 0.0).unwrap()),
+                              percent_costs: Some(PercentCosts::new(&c).unwrap()), ..Blocks::default() };
+        Broker::with_blocks(&vec![0; if k.is_some() { N_ARGS_CAPACITY } else { N_ARGS }], &p, tick, blocks).unwrap()
+    }
+
+    /// One bar: OHLC (prices, or ticks on a grid), the entry, an absolute stop and the market-on-close flag; with
+    /// capacity, the open reference and the bar's volume (1 each).
+    fn pbar(b: &mut Broker, ohlc: [f64; 4], entry: f64, stop: f64, moc: f64) -> [f64; N_OUT] {
+        let [o, h, l, c] = ohlc;
+        let mut row = vec![o, h, l, c, entry, 0.0, stop, NAN, NAN, moc, NAN];
+        if b.capacity.is_some() {
+            row.extend([1.0, 1.0, 0.0]);
+        }
+        b.step(&row);
+        b.out
+    }
+
+    /// 10 units, constant slippage `adv` (ticks on a grid), an absolute stop (mode 1), the "reverse" policy.
+    fn pparams(adv: f64) -> [f64; N_PARAMS] {
+        [1.0, 0.0, 10.0, 1.0, 100_000.0, adv, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    }
+
+    const OAD: usize = O_ADVERSE;
+
+    /// §3.2 off a grid: `adv + |raw| * (fs + fh)`, of the open on a market fill and a gap through a stop, of the
+    /// level inside the bar, of the close on a market-on-close; a negative price pays a cost too.
+    fn percent_off_grid() -> Option<String> {
+        let (adv, fs, fh) = (0.01, 0.001, 0.0005);
+        let a = |raw: f64| adv + raw.abs() * (fs + fh);
+        let mut b = pbroker(pparams(adv), None, [fs, fh, 0.0, 0.0], None);
+        pbar(&mut b, [100.0; 4], 1.0, 95.0, 0.0);
+        let o = pbar(&mut b, [101.0, 102.0, 100.5, 101.5], 0.0, 95.0, 0.0);
+        let m = differs_bits("buy at the open", o[4], 101.0 + a(101.0))
+            .or_else(|| differs_bits("its adverse move", o[OAD], a(101.0)));
+        if m.is_some() {
+            return m;
+        }
+        let o = pbar(&mut b, [100.0, 100.5, 94.0, 96.0], 0.0, 95.0, 0.0); // the stop inside the bar
+        let m = differs_bits("stop at the level", o[5], 95.0 - a(95.0))
+            .or_else(|| differs_bits("exit adverse", o[OAD + 1], a(95.0)));
+        if m.is_some() {
+            return m;
+        }
+        let mut b = pbroker(pparams(adv), None, [fs, fh, 0.0, 0.0], None);
+        pbar(&mut b, [100.0; 4], -1.0, 110.0, 0.0);
+        pbar(&mut b, [100.0; 4], 0.0, 110.0, 0.0);
+        let o = pbar(&mut b, [120.0, 121.0, 119.0, 120.0], 0.0, 110.0, 0.0); // a gap through a short's stop
+        let m = differs_bits("gap: of the open", o[5], 120.0 + a(120.0));
+        if m.is_some() {
+            return m;
+        }
+        let mut b = pbroker(pparams(adv), None, [fs, fh, 0.0, 0.0], None);
+        pbar(&mut b, [-10.0; 4], 1.0, NAN, 0.0);
+        let o = pbar(&mut b, [-10.0, -9.0, -11.0, -9.5], 0.0, NAN, 1.0); // WTI, April 2020: |raw|
+        differs_bits("a negative open", o[4], -10.0 + a(-10.0))
+            .or_else(|| differs_bits("a market-on-close of the close", o[5], -9.5 - a(-9.5)))
+            .or_else(|| differs_bits("its slot", o[OAD + 1], a(-9.5)))
+    }
+
+    /// D9 on a grid: everything off the grid summed and rounded up once, after the snap; whole ticks added apart.
+    fn percent_on_grid() -> Option<String> {
+        let quarter = TickScale::new(1, 4);
+        // 0.1 (an off-grid half spread) + 400 * 0.0005 = 0.3: two ticks, plus one whole tick of slippage
+        let mut b = pbroker(pparams(1.0), quarter, [0.0005, 0.0, 0.0, 0.1], None);
+        pbar(&mut b, [1600.0; 4], 1.0, NAN, 0.0);
+        let o = pbar(&mut b, [1600.0; 4], 0.0, NAN, 0.0);
+        let m = differs_bits("one round-up", o[4], 1603.0).or_else(|| differs_bits("its slot", o[OAD], 3.0));
+        if m.is_some() {
+            return m;
+        }
+        // a few ulps over a tick (300 * 0.0001 = 0.030000000000000002) snaps to that tick, not one more
+        let cent = TickScale::new(1, 100);
+        let mut b = pbroker(pparams(0.0), cent, [0.0001, 0.0, 0.0, 0.0], None);
+        pbar(&mut b, [30_000.0; 4], 1.0, NAN, 0.0);
+        let o = pbar(&mut b, [30_000.0; 4], 0.0, NAN, 0.0);
+        let m = differs_bits("snapped", o[4], 30_003.0);
+        if m.is_some() {
+            return m;
+        }
+        // a half-tick spread on a one-tick market costs a tick, and so does half a tick of slippage with it
+        for c in [[0.0, 0.0, 0.0, 0.125], [0.0, 0.0, 0.125, 0.125], [1e-9, 0.0, 0.0, 0.0]] {
+            let mut b = pbroker(pparams(0.0), quarter, c, None);
+            pbar(&mut b, [400.0; 4], -1.0, NAN, 0.0);
+            let o = pbar(&mut b, [400.0; 4], 0.0, NAN, 0.0);
+            let m = differs_bits("a tick", o[4], 399.0);
+            if m.is_some() {
+                return m.map(|m| format!("{c:?}: {m}"));
+            }
+        }
+        None
+    }
+
+    /// 0021's impact joins the one round-up under percent costs: 0.1 of half spread and 0.1 of impact are one
+    /// tick together, two when rounded apart.
+    fn percent_with_impact() -> Option<String> {
+        let quarter = TickScale::new(1, 4);
+        // impact = price(raw) * k * sqrt(u / W) = 100 * 0.001 * sqrt(10 / 1) ≈ 0.316, + 0.1 = 0.416: two ticks
+        let mut b = pbroker(pparams(0.0), quarter, [0.0, 0.0, 0.0, 0.1], Some(0.001));
+        pbar(&mut b, [400.0; 4], 1.0, NAN, 0.0);
+        let o = pbar(&mut b, [400.0; 4], 0.0, NAN, 0.0);
+        let imp = 100.0 * (0.001 * 10.0f64.sqrt());
+        differs_bits("joint round-up", o[4], 402.0)
+            .or_else(|| differs_bits("the impact before rounding", o[21], 10.0 * imp))
+    }
+
+    fn percent_hand_mismatch() -> Option<String> {
+        percent_off_grid().or_else(percent_on_grid).or_else(percent_with_impact)
+    }
+
+    fn percent_goldens_mismatch() -> Option<String> {
+        golden_mismatch("v21_percent_costs")
+            .or_else(|| golden_split_mismatch("v21_percent_costs", 7))
+            .or_else(crate::panel_tests::check_goldens)
+    }
+
+    #[test]
+    fn percent_cost_hand_cases() {
+        assert_eq!(percent_hand_mismatch(), None);
+    }
+
+    #[test]
+    fn the_percent_cost_goldens_hold() {
+        assert_eq!(percent_goldens_mismatch(), None);
+    }
+
+    #[test]
+    fn planted_percent_cost_bugs_are_caught() {
+        for bug in [Bug::PercentOfSignedPrice, Bug::PercentAfterCosts, Bug::CostRoundedDown, Bug::CostSnapSkipped,
+                    Bug::CostRoundedApart] {
+            crate::panel_tests::assert_caught(bug, percent_hand_mismatch);
+        }
+        for bug in [Bug::PercentAfterCosts, Bug::CostRoundedDown, Bug::CostRoundedApart] {
+            crate::panel_tests::assert_caught(bug, percent_goldens_mismatch);
+        }
+    }
+
+    #[test]
+    fn percent_costs_lay_out_their_params_and_outputs() {
+        // no args; one output per slot, after every other block's
+        let b = pbroker(pparams(0.0), None, [0.001, 0.0, 0.0, 0.0], None);
+        assert_eq!((b.n_out(), b.args().len()), (18 + 3, N_ARGS));
+        let mut one = pparams(0.0);
+        one[0] = 0.0;
+        let b = pbroker(one, None, [0.001, 0.0, 0.0, 0.0], None);
+        assert_eq!(b.n_out(), 15 + 2);
+        let blocks = Blocks { entry_orders: EntryOrders::new(&[0.0, 0.0]).ok(),
+                              percent_costs: PercentCosts::new(&[0.001, 0.0, 0.0, 0.0]).ok(), ..Blocks::default() };
+        let mut b = Broker::with_blocks(&[0; N_ARGS + 2], &one, None, blocks).unwrap();
+        let mut a = [NAN; N_ARGS_MAX];
+        a[..4].copy_from_slice(&[10.0; 4]);
+        a[4] = 1.0;
+        b.step_with_overflow(&a, &mut Overflow::default(), 0);
+        let mut a2 = a;
+        a2[4] = 0.0;
+        b.step_with_overflow(&a2, &mut Overflow::default(), 1);
+        assert_eq!(b.outputs().len(), 15 + 3 + 2);
+        assert_eq!(b.outputs()[18], 10.0 * 0.001, "entry_adverse after entry orders' three");
+        // the params are checked
+        for bad in [[1.0, 0.0, 0.0, 0.0], [-0.1, 0.0, 0.0, 0.0], [0.0, NAN, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0],
+                    [0.0, 0.0, 0.0, INF]] {
+            assert!(PercentCosts::new(&bad).is_err(), "{bad:?}");
+        }
+        assert!(PercentCosts::new(&[0.0; 3]).is_err());
+        let off_grid = Blocks { percent_costs: PercentCosts::new(&[0.0, 0.0, 0.1, 0.0]).ok(), ..Blocks::default() };
+        assert!(Broker::with_blocks(&[0; N_ARGS], &one, None, off_grid).is_err());
+        assert!(Broker::with_blocks(&[0; N_ARGS], &one, TickScale::new(1, 4), off_grid).is_ok());
+        assert!(b.check_version(19).unwrap_err().contains("needs IR 21"));
+        assert!(b.check_version(21).is_ok());
+    }
+
+    #[test]
+    fn the_flag_word_at_ir_21() {
+        assert_eq!(crate::ir::MAX_VERSION, PERCENT_COSTS_VERSION);
+        assert_eq!(parse_flag_word("256", 21), Ok(256));
+        assert_eq!(parse_flag_word("397", 21), Ok(397));
+        assert!(parse_flag_word("256", 19).unwrap_err().contains("needs IR 21"));
+        assert!(parse_flag_word("512", 21).unwrap_err().contains("bits 9 to 52"));
+        assert_eq!(flagged_params(256), N_PARAMS + 3 + 4);
+    }
+
+    #[test]
+    fn a_cost_beyond_the_grid_fills_nothing() {
+        // `adv` plus the percent's ticks beyond 2^53: no fill, counted
+        let max = MAX_TICKS as f64;
+        let mut b = pbroker(pparams(max), TickScale::new(1, 1), [0.5, 0.0, 0.0, 0.0], None);
+        let mut overflow = Overflow::default();
+        let mut a = [NAN; N_ARGS_MAX];
+        a[..4].copy_from_slice(&[10.0; 4]);
+        a[4] = 1.0;
+        b.step_with_overflow(&a, &mut overflow, 0);
+        a[4] = 0.0;
+        b.step_with_overflow(&a, &mut overflow, 1);
+        assert!(b.out[4].is_nan() && b.qty == 0.0);
+        assert!(overflow.count >= 1);
     }
 }

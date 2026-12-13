@@ -73,7 +73,11 @@ fn main() -> ExitCode {
         ["--version"] => {
             let (min, max) = Program::supported_ir_versions();
             let skipped: Vec<String> = (min..=max).filter(|&v| !Program::reads_ir_version(v)).map(|v| v.to_string()).collect();
-            let except = if skipped.is_empty() { String::new() } else { format!(" except {}", skipped.join(" and ")) };
+            let except = match skipped.split_last() {
+                None => String::new(),
+                Some((last, [])) => format!(" except {last}"),
+                Some((last, rest)) => format!(" except {} and {last}", rest.join(", ")),
+            };
             println!("weir-run (weir-signals {}): reads IR {min} to {max}{except}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }

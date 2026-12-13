@@ -14,6 +14,10 @@
  * (weir_panel_batch_long_outputs): random selections on random long panels
  * of a panel strategy with sleeves and of a cs program give the full run's
  * bits, column for column.
+ * Event inputs (design 0023, IR 17): the golden v17_events through
+ * weir_batch_events and through a stream with every event pushed (restored
+ * part way through from a snapshot), each event-push error kind, and a panel
+ * with a global input and a listing.
  * Exits 0 on success; prints the first failure and exits 1 otherwise.
  */
 #include <math.h>
@@ -70,6 +74,25 @@ ABI(weir_stream_snapshot, int (*)(const WeirStream *, uint8_t *, size_t, size_t 
 ABI(weir_stream_restore, WeirStream * (*)(const WeirProgram *, const uint8_t *, size_t, WeirSnapshotError *));
 ABI(weir_panel_stream_snapshot, int (*)(const WeirPanelStream *, uint8_t *, size_t, size_t *));
 ABI(weir_panel_stream_restore, WeirPanelStream * (*)(const WeirProgram *, const uint8_t *, size_t, WeirSnapshotError *));
+ABI(weir_program_event_inputs, size_t (*)(const WeirProgram *));
+ABI(weir_program_event_input_name, size_t (*)(const WeirProgram *, size_t, char *, size_t));
+ABI(weir_program_event_info, int (*)(const WeirProgram *, size_t, WeirEventInfo *));
+ABI(weir_batch_events, int (*)(const WeirProgram *, const double *const *, size_t, size_t, const WeirEventTable *, size_t, double *, char *, size_t, WeirOverflow *));
+ABI(weir_panel_batch_long_events, int (*)(const WeirProgram *, const double *const *, size_t, const size_t *, const size_t *, size_t, size_t, size_t, const WeirEventTable *, size_t, const size_t *, size_t, double *, char *, size_t, WeirPanelOverflow *));
+ABI(weir_stream_push_event, int (*)(WeirStream *, size_t, double, const double *, size_t, double, uint64_t *, int *));
+ABI(weir_stream_push_event_raw, int (*)(WeirStream *, size_t, double, const double *, size_t, int, uint64_t *, int *));
+ABI(weir_stream_reserve_events, int (*)(WeirStream *, size_t, size_t));
+ABI(weir_stream_events_taken, size_t (*)(const WeirStream *, size_t, WeirTakenEvent *, size_t, double *, size_t));
+ABI(weir_stream_event_end, double (*)(const WeirStream *));
+ABI(weir_panel_stream_push_event, int (*)(WeirPanelStream *, size_t, int64_t, double, const double *, size_t, double, uint64_t *, int *));
+ABI(weir_panel_stream_push_event_raw, int (*)(WeirPanelStream *, size_t, int64_t, double, const double *, size_t, int, uint64_t *, int *));
+ABI(weir_panel_stream_push_listing, int (*)(WeirPanelStream *, size_t, size_t, double, const double *, size_t, int, int, uint64_t *, int *));
+ABI(weir_panel_stream_drop_listing, int (*)(WeirPanelStream *, size_t));
+ABI(weir_panel_stream_listings, size_t (*)(const WeirPanelStream *));
+ABI(weir_panel_stream_update_listings, int (*)(WeirPanelStream *, const double *, size_t, const uint8_t *, size_t, const size_t *, const size_t *, size_t, double *, size_t));
+ABI(weir_panel_stream_reserve_events, int (*)(WeirPanelStream *, size_t, size_t));
+ABI(weir_panel_stream_events_taken, size_t (*)(const WeirPanelStream *, size_t, int64_t, WeirTakenEvent *, size_t, double *, size_t));
+ABI(weir_panel_stream_event_end, double (*)(const WeirPanelStream *));
 
 static int failures = 0;
 
@@ -176,10 +199,10 @@ static void load_errors(void) {
     char buf[64];
     CHECK(weir_program_load(path_of("no-such-file.weir-ir")) == NULL, "a missing file loaded");
     CHECK(contains(weir_last_error(), "cannot read"), "missing file");
-    CHECK(weir_program_load(path_of("v21_future.weir-ir")) == NULL, "IR 21 loaded");
-    CHECK(contains(weir_last_error(), "unsupported IR version 21"), "future version");
-    CHECK(weir_program_load(path_of("v17_reserved.weir-ir")) == NULL, "IR 17 loaded");
-    CHECK(contains(weir_last_error(), "unsupported IR version 17") && contains(weir_last_error(), "reserved"),
+    CHECK(weir_program_load(path_of("v22_future.weir-ir")) == NULL, "IR 22 loaded");
+    CHECK(contains(weir_last_error(), "unsupported IR version 22"), "future version");
+    CHECK(weir_program_load(path_of("v18_reserved.weir-ir")) == NULL, "IR 18 loaded");
+    CHECK(contains(weir_last_error(), "unsupported IR version 18") && contains(weir_last_error(), "reserved"),
           "reserved version");
     CHECK(weir_program_load(path_of("v7_derived.weir-ir")) == NULL, "a calendar field loaded");
     CHECK(contains(weir_last_error(), "calendar field"), "derived line");
@@ -523,6 +546,230 @@ static void selections(const char *name) {
     weir_program_free(p);
 }
 
+/* ------------------------------------------------------- event inputs (design 0023) */
+
+#define MAX_EVENTS 256
+
+/* The tables of a .events file: per input (at most 2), each event's known_at and values (fields, then period
+ * and revision when declared), in the table's order. */
+static double ev_known[2][MAX_EVENTS], ev_vals[2][MAX_EVENTS][8];
+static size_t ev_n[2], ev_width[2];
+
+static void read_events(const char *name) {
+    FILE *f = fopen(path_of(name), "r");
+    char line[4096];
+    ev_n[0] = ev_n[1] = 0;
+    if (!f) {
+        fprintf(stderr, "cannot open %s\n", path_of(name));
+        exit(1);
+    }
+    while (fgets(line, sizeof line, f)) {
+        char *p, *end;
+        size_t k, n = 0;
+        if (line[0] == '#' || line[0] == '\n') {
+            continue;
+        }
+        k = (size_t)strtoul(line, &end, 10);
+        p = strchr(end, ':');
+        if (!p || k > 1 || ev_n[k] >= MAX_EVENTS) {
+            continue;
+        }
+        p++;
+        ev_known[k][ev_n[k]] = from_bits(strtoull(p, &end, 16));
+        p = end;
+        while (n < 8) {
+            uint64_t b = strtoull(p, &end, 16);
+            if (end == p) {
+                break;
+            }
+            ev_vals[k][ev_n[k]][n++] = from_bits(b);
+            p = end;
+        }
+        ev_width[k] = n;
+        ev_n[k]++;
+    }
+    fclose(f);
+}
+
+static void events(void) {
+    WeirProgram *p = weir_program_load(path_of("v17_events.weir-ir"));
+    WeirProgram *pp = weir_program_load(path_of("v17_events_panel.weir-ir"));
+    WeirStream *s, *c;
+    WeirPanelStream *ps;
+    WeirEventInfo info;
+    WeirEventTable tables[2];
+    WeirTakenEvent taken[64];
+    WeirOverflow ov;
+    double cols_t[2][8][MAX_EVENTS], period[2][MAX_EVENTS], vals[64 * 8], row[2], out[32], *batch;
+    const double *fields[2][8], *cols[2];
+    char name[64], err[256];
+    size_t rows, r, j, k, e, n_out, len, applied = 0;
+    uint64_t seq;
+    int late;
+    uint8_t *snap;
+
+    CHECK(p != NULL && pp != NULL, "the IR 17 goldens didn't load: %s", weir_last_error());
+    if (!p || !pp) {
+        return;
+    }
+    CHECK(weir_program_ir_version(p) == 17, "IR %u", weir_program_ir_version(p));
+    CHECK(weir_program_event_inputs(p) == 2 && weir_program_event_inputs(NULL) == 0, "two event inputs");
+    CHECK(weir_program_event_input_name(p, 0, name, sizeof name) == 3 && strcmp(name, "eps") == 0, "%s", name);
+    CHECK(weir_program_event_input_name(p, 2, name, sizeof name) == 0, "no event input 2");
+    CHECK(weir_program_event_info(p, 0, &info) == WEIR_OK && info.fields == 2 && info.values == 4 && info.period == 1
+          && info.revision == 1 && info.global == 0 && info.bar == 3600e6 && info.delay == 300e6 && info.time_input == 0,
+          "eps: %zu fields, %zu values", info.fields, info.values);
+    CHECK(weir_program_event_info(p, 1, &info) == WEIR_OK && info.values == 2 && info.period == 0, "fund");
+    CHECK(weir_program_event_info(p, 5, &info) == WEIR_REJECTED, "no event input 5");
+    n_out = weir_program_outputs(p);
+    rows = read_golden("v17_events.golden", 2, n_out);
+    read_events("v17_events.events");
+    cols[0] = g_in[0];
+    cols[1] = g_in[1];
+    batch = malloc(sizeof(double) * rows * n_out);
+
+    /* a backtest takes the tables; weir_batch refuses the program */
+    CHECK(weir_batch(p, cols, 2, rows, batch, err, sizeof err) == WEIR_REJECTED && contains(err, "event tables"),
+          "weir_batch ran a program with event inputs: %s", err);
+    for (k = 0; k < 2; k++) {
+        size_t nf = k == 0 ? 2 : 2;
+        for (e = 0; e < ev_n[k]; e++) {
+            for (j = 0; j < nf; j++) {
+                cols_t[k][j][e] = ev_vals[k][e][j];
+            }
+            period[k][e] = k == 0 ? ev_vals[k][e][2] : 0.0;
+        }
+        for (j = 0; j < nf; j++) {
+            fields[k][j] = cols_t[k][j];
+        }
+        tables[k].known_at = ev_known[k];
+        tables[k].len = ev_n[k];
+        tables[k].fields = fields[k];
+        tables[k].n_fields = nf;
+        tables[k].period = k == 0 ? period[k] : NULL;
+        tables[k].revision = NULL;
+        tables[k].lane = NULL;
+    }
+    CHECK(weir_batch_events(p, cols, 2, rows, tables, 2, batch, err, sizeof err, &ov) == WEIR_OK, "%s", err);
+    for (r = 0; r < rows; r++) {
+        for (j = 0; j < n_out; j++) {
+            CHECK(same(batch[j * rows + r], g_out[j][r]), "backtest output %zu at row %zu", j, r);
+        }
+    }
+    CHECK(weir_batch_events(p, cols, 2, rows, tables, 1, batch, err, sizeof err, NULL) == WEIR_REJECTED,
+          "one table for two inputs");
+
+    /* live: every event pushed before the first row, applied as rows reach them; a snapshot half way */
+    s = weir_stream_new(p);
+    for (k = 0; k < 2; k++) {
+        CHECK(weir_stream_reserve_events(s, k, ev_n[k]) == WEIR_OK, "reserve");
+        for (e = 0; e < ev_n[k]; e++) {
+            CHECK(weir_stream_push_event(s, k, ev_known[k][e], ev_vals[k][e], ev_width[k], NAN, &seq, &late) == WEIR_OK
+                  && seq == e && late == 0, "push %zu of input %zu: %s", e, k, weir_last_error());
+        }
+    }
+    for (r = 0; r < rows; r++) {
+        row[0] = g_in[0][r];
+        row[1] = g_in[1][r];
+        if (r == rows / 2) {
+            snap = take_snapshot(s, &len);
+            c = weir_stream_restore(p, snap, len, NULL);
+            CHECK(c != NULL, "the event stream didn't restore: %s", weir_last_error());
+            weir_stream_free(s);
+            s = c;
+            free(snap);
+        }
+        CHECK(weir_stream_update_into(s, row, 2, out, n_out) == WEIR_OK, "row %zu: %s", r, weir_last_error());
+        for (j = 0; j < n_out; j++) {
+            CHECK(same(out[j], g_out[j][r]), "live output %zu at row %zu", j, r);
+        }
+        CHECK(weir_stream_event_end(s) == row[0] + 3600e6, "event end");
+        for (k = 0; k < 2; k++) {
+            size_t n = weir_stream_events_taken(s, k, taken, 64, vals, sizeof vals / sizeof vals[0]);
+            CHECK(n <= 64, "taken");
+            for (e = 0; e < n && e < 64; e++) {
+                CHECK(taken[e].e <= row[0] + 3600e6 && taken[e].late_for_open == 0, "a taken event's time");
+            }
+            applied += n;
+        }
+    }
+    CHECK(applied > 0 && applied <= ev_n[0] + ev_n[1], "%zu events applied", applied);
+
+    /* each push error kind; nothing changes (the snapshot's bytes) */
+    snap = take_snapshot(s, &len);
+    CHECK(weir_stream_push_event(s, 9, 0.0, row, 1, NAN, NULL, NULL) == WEIR_REJECTED, "no input 9");
+    check_tick_error(s, WEIR_TICK_EVENT_INPUT, "no event input 9");
+    CHECK(weir_stream_push_event(s, 1, 2e15, row, 1, NAN, NULL, NULL) == WEIR_REJECTED, "one value for two");
+    check_tick_error(s, WEIR_TICK_EVENT_VALUES, "takes 2 values");
+    CHECK(weir_stream_push_event(s, 1, 0.5, row, 2, NAN, NULL, NULL) == WEIR_REJECTED, "half a microsecond");
+    check_tick_error(s, WEIR_TICK_EVENT_TIME, "whole microseconds");
+    CHECK(weir_stream_push_event(s, 1, 1.0, row, 2, NAN, NULL, NULL) == WEIR_REJECTED, "known_at went back");
+    check_tick_error(s, WEIR_TICK_EVENT_TIME_WENT_BACK, "went back");
+    {
+        double nan_period[4] = {1.0, 1.0, NAN, 0.0};
+        WeirTickError te;
+        uint8_t *after;
+        size_t after_len;
+        CHECK(weir_stream_push_event(s, 0, 2e15, nan_period, 4, NAN, NULL, NULL) == WEIR_REJECTED, "a NaN period");
+        check_tick_error(s, WEIR_TICK_EVENT_PERIOD, "needs its `period`");
+        after = take_snapshot(s, &after_len);
+        CHECK(after_len == len && memcmp(after, snap, len) == 0, "a rejected push changed the stream");
+        free(after);
+        free(snap);
+        /* a full queue: kind 12 with the capacity, the bytes unchanged, no sequence number used */
+        c = weir_stream_new(p);
+        CHECK(weir_stream_reserve_events(c, 1, 1) == WEIR_OK, "reserve one");
+        CHECK(weir_stream_push_event(c, 1, 1.0, row, 2, NAN, &seq, NULL) == WEIR_OK && seq == 0, "the first push");
+        snap = take_snapshot(c, &len);
+        CHECK(weir_stream_push_event(c, 1, 2.0, row, 2, NAN, NULL, NULL) == WEIR_REJECTED, "a full queue");
+        check_tick_error(c, WEIR_TICK_EVENT_QUEUE_FULL, "queue is full");
+        memset(&te, 0, sizeof te);
+        CHECK(weir_stream_last_error(c, &te, NULL, 0) == 1 && te.expected == 1 && te.input == 1, "capacity %zu",
+              te.expected);
+        after = take_snapshot(c, &after_len);
+        CHECK(after_len == len && memcmp(after, snap, len) == 0, "a rejected push to a full queue changed the stream");
+        free(after);
+        free(snap);
+        CHECK(weir_stream_reserve_events(c, 1, 2) == WEIR_OK, "reserve two");
+        CHECK(weir_stream_push_event(c, 1, 2.0, row, 2, NAN, &seq, NULL) == WEIR_OK && seq == 1,
+              "the rejected push used a sequence number: %llu", (unsigned long long)seq);
+        weir_stream_free(c);
+    }
+    weir_stream_free(s);
+    free(batch);
+
+    /* a panel: a global event, an instrument's events before it lists, rows that can't share a global state */
+    ps = weir_panel_stream_new(pp);
+    {
+        double v2[2] = {1.0, 0.5}, v1[1] = {3.0}, cs[4], pout[2 * 7];
+        size_t lanes0 = 0, ids0 = 0;
+        uint8_t present[2] = {1, 1};
+        CHECK(weir_panel_stream_push_event(ps, 1, -1, 1.7e15, v1, 1, NAN, &seq, &late) == WEIR_OK, "global push");
+        CHECK(weir_panel_stream_push_event(ps, 0, 0, 1.7e15, v2, 2, NAN, NULL, NULL) == WEIR_REJECTED, "no lane 0 yet");
+        CHECK(weir_panel_stream_push_listing(ps, 0, 0, 1.7e15, v2, 2, 0, 1, &seq, &late) == WEIR_OK, "a listing");
+        CHECK(weir_panel_stream_listings(ps) == 1, "one listing");
+        cs[0] = 1.7e15 + 3600e6; cs[1] = 0.0; cs[2] = cs[0] + 1.0; cs[3] = 0.0;
+        CHECK(weir_panel_stream_update_listings(ps, cs, 4, present, 2, &lanes0, &ids0, 1, pout, 14) == WEIR_REJECTED,
+              "two lanes ending at different times on a global input");
+        check_panel_error(ps, WEIR_TICK_GLOBAL_EVENT_ROWS, -1, "end their rows at the same time");
+        cs[2] = cs[0];
+        CHECK(weir_panel_stream_update_listings(ps, cs, 4, present, 2, &lanes0, &ids0, 1, pout, 14) == WEIR_OK,
+              "%s", weir_last_error());
+        CHECK(weir_panel_stream_listings(ps) == 0 && weir_panel_stream_lanes(ps) == 2, "the listing is lane 0's");
+        CHECK(weir_panel_stream_events_taken(ps, 0, 0, taken, 64, NULL, 0) == 1, "lane 0 took its event");
+        CHECK(weir_panel_stream_events_taken(ps, 0, 1, taken, 64, NULL, 0) == 0, "lane 1 took none");
+        CHECK(weir_panel_stream_events_taken(ps, 1, -1, taken, 64, NULL, 0) == 1, "the global event");
+        CHECK(pout[3] == 3.0 && pout[7 + 3] == 3.0, "both lanes read the global event");
+        CHECK(weir_panel_stream_reserve_events(ps, 0, 8) == WEIR_OK && weir_panel_stream_drop_listing(ps, 0) == WEIR_REJECTED,
+              "no listing to drop");
+        CHECK(weir_panel_stream_snapshot(ps, NULL, 0, &len) == WEIR_OK && len > 0, "panel snapshot");
+        CHECK(weir_panel_stream_event_end(ps) == cs[0] + 3600e6, "panel event end");
+    }
+    weir_panel_stream_free(ps);
+    weir_program_free(p);
+    weir_program_free(pp);
+}
+
 int main(int argc, char **argv) {
     WeirProgram *p;
     WeirStream *s, *w;
@@ -717,6 +964,7 @@ int main(int argc, char **argv) {
     selections("v7_panel_cs.weir-ir");
     snapshots();
     capacity();
+    events();
     /* NULL handles are tolerated */
     weir_program_free(NULL);
     weir_stream_free(NULL);

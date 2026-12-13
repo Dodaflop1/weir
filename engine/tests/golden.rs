@@ -11,13 +11,17 @@
 //! schedules (`Program::backtest_panel` and `PanelStream::update`, which
 //! adds each lane when it first appears).
 //! `NAME.weir-ir` with `NAME.error` must be refused with that error.
+//! A program with event inputs (design 0023, IR 17) has its tables in
+//! `NAME.events`: the backtests take them (`Program::backtest_events`,
+//! `Program::backtest_panel_long_events`), and the streams have them pushed
+//! before the first row, an instrument with no lane yet to a listing.
 // Not in the published crate, so not bound by its `rust-version` (Cargo.toml).
 #![allow(clippy::incompatible_msrv)]
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use weir_signals::{LoadError, Program};
+use weir_signals::{EventColumns, LoadError, Program};
 
 fn golden_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("tests").join("golden")
@@ -40,6 +44,62 @@ fn parse_hex(s: &str) -> f64 {
 /// Bitwise equality, any NaN matching any NaN.
 fn same(a: f64, b: f64) -> bool {
     (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits()
+}
+
+/// The tables of `NAME.events`: per event input, its rows in the table's order as `(lane, values)`, `values`
+/// being `known_at`, each field, then the period and revision when declared.
+type Tables = Vec<Vec<(Option<usize>, Vec<f64>)>>;
+
+fn read_events(path: &Path, program: &Program) -> Tables {
+    let mut tables: Tables = vec![Vec::new(); program.event_inputs().len()];
+    if tables.is_empty() {
+        return tables;
+    }
+    let text = fs::read_to_string(path.with_extension("events")).unwrap();
+    for line in text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+        let (at, vals) = line.split_once(':').expect("`input lane:` on every line");
+        let at: Vec<&str> = at.split_whitespace().collect();
+        let lane = if at[1] == "-" { None } else { Some(at[1].parse().unwrap()) };
+        tables[at[0].parse::<usize>().unwrap()].push((lane, vals.split_whitespace().map(parse_hex).collect()));
+    }
+    tables
+}
+
+/// The tables as columns: `known_at`, the fields, the period, the revision and the lanes, per input.
+struct Columns {
+    known_at: Vec<f64>,
+    fields: Vec<Vec<f64>>,
+    period: Option<Vec<f64>>,
+    revision: Option<Vec<f64>>,
+    lane: Option<Vec<usize>>,
+}
+
+fn columns_of(program: &Program, tables: &Tables) -> Vec<Columns> {
+    program.event_inputs().iter().zip(tables).map(|(e, rows)| {
+        let nf = e.fields().len();
+        let col = |j: usize| rows.iter().map(|(_, v)| v[j]).collect::<Vec<f64>>();
+        Columns {
+            known_at: col(0),
+            fields: (0..nf).map(|j| col(1 + j)).collect(),
+            period: e.has_period().then(|| col(1 + nf)),
+            revision: e.has_revision().then(|| col(2 + nf)),
+            lane: rows.first().and_then(|r| r.0).map(|_| rows.iter().map(|r| r.0.unwrap()).collect()),
+        }
+    }).collect()
+}
+
+fn event_refs(cols: &[Columns]) -> (Vec<Vec<&[f64]>>, Vec<&Columns>) {
+    (cols.iter().map(|c| c.fields.iter().map(Vec::as_slice).collect()).collect(), cols.iter().collect())
+}
+
+/// Push every event to a stream before its first row: an event's values are its fields, then period, revision.
+fn push_all(stream: &mut weir_signals::Stream, tables: &Tables) {
+    for (k, rows) in tables.iter().enumerate() {
+        stream.reserve_events(k, rows.len()).unwrap();
+        for (_, v) in rows {
+            stream.push_event(k, v[0], &v[1..]).unwrap();
+        }
+    }
 }
 
 /// (input columns, expected rows of outputs)
@@ -76,8 +136,20 @@ fn golden_programs_reproduce_their_bits() {
         let refs: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
 
         let mut batch = vec![0.0; t * k];
-        program.backtest(&refs, &mut batch).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let tables = read_events(&golden, &program);
+        if tables.is_empty() {
+            program.backtest(&refs, &mut batch).unwrap_or_else(|e| panic!("{name}: {e}"));
+        } else {
+            let cols = columns_of(&program, &tables);
+            let (fields, cols) = event_refs(&cols);
+            let ev: Vec<EventColumns> = cols.iter().zip(&fields).map(|(c, f)| EventColumns {
+                known_at: &c.known_at, fields: f, period: c.period.as_deref(), revision: c.revision.as_deref(),
+                lane: None,
+            }).collect();
+            program.backtest_events(&refs, &ev, &mut batch).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
         let mut stream = program.stream();
+        push_all(&mut stream, &tables);
         let mut out = vec![0.0; k];
         for (i, row) in rows.iter().enumerate() {
             let ins: Vec<f64> = cols.iter().map(|c| c[i]).collect();
@@ -91,9 +163,10 @@ fn golden_programs_reproduce_their_bits() {
     versions.sort_unstable();
     versions.dedup();
     let (min, max) = Program::supported_ir_versions();
-    // every version this engine reads has a golden file that runs (IR 17 and 18 are reserved for designs it
-    // doesn't have yet; `v17_reserved` pins their refusal)
-    assert!(!Program::reads_ir_version(17) && !Program::reads_ir_version(18) && Program::reads_ir_version(19));
+    // every version this engine reads has a golden file that runs (IR 18 is reserved for a design it doesn't
+    // have yet; `v18_reserved` pins its refusal)
+    assert!(Program::reads_ir_version(17) && !Program::reads_ir_version(18) && Program::reads_ir_version(19));
+    assert!(Program::reads_ir_version(20) && Program::reads_ir_version(21));
     for v in (min..=max).filter(|&v| Program::reads_ir_version(v)) {
         assert!(versions.contains(&v), "no golden file runs IR {v}");
     }
@@ -141,12 +214,36 @@ fn panel_golden_programs_reproduce_their_bits() {
     for golden in files {
         let name = golden.file_stem().unwrap().to_string_lossy().into_owned();
         let program = Program::load(golden.with_extension("weir-ir")).unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert!(program.is_panel(), "{name}");
+        let tables = read_events(&golden, &program);
+        // any program runs on a panel; one with event inputs (design 0023) needn't compare instruments
+        assert!(program.is_panel() || !tables.is_empty(), "{name}");
         let g = read_panel_golden(&golden);
         let (n, t, k) = (g.lanes, g.rows, program.outputs().len());
         let refs: Vec<&[f64]> = g.cols.iter().map(Vec::as_slice).collect();
         let mut batch = vec![0.0; k * n * t];
-        program.backtest_panel(&refs, &g.presence, n, t, &mut batch).unwrap_or_else(|e| panic!("{name}: {e}"));
+        if tables.is_empty() {
+            program.backtest_panel(&refs, &g.presence, n, t, &mut batch).unwrap_or_else(|e| panic!("{name}: {e}"));
+        } else {
+            // the long layout: the present cells, by row then lane
+            let (row, lane): (Vec<usize>, Vec<usize>) = g.cells.iter().map(|c| (c.0, c.1)).unzip();
+            let long: Vec<Vec<f64>> = g.cols.iter().map(|c| g.cells.iter().map(|&(r, l, _)| c[l * t + r]).collect())
+                .collect();
+            let long_refs: Vec<&[f64]> = long.iter().map(Vec::as_slice).collect();
+            let cols = columns_of(&program, &tables);
+            let (fields, cols) = event_refs(&cols);
+            let ev: Vec<EventColumns> = cols.iter().zip(&fields).map(|(c, f)| EventColumns {
+                known_at: &c.known_at, fields: f, period: c.period.as_deref(), revision: c.revision.as_deref(),
+                lane: c.lane.as_deref(),
+            }).collect();
+            let mut out = vec![0.0; k * row.len()];
+            program.backtest_panel_long_events(&long_refs, &row, &lane, n, t, &ev, &mut out)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            for (i, &(r, l, _)) in g.cells.iter().enumerate() {
+                for j in 0..k {
+                    batch[(j * n + l) * t + r] = out[j * row.len() + i];
+                }
+            }
+        }
         for (r, l, want) in &g.cells {
             for (j, &w) in want.iter().enumerate() {
                 let got = batch[(j * n + l) * t + r];
@@ -155,16 +252,42 @@ fn panel_golden_programs_reproduce_their_bits() {
         }
         // live: one cross-section per row; a lane is added when it first appears
         let mut stream = program.panel_stream();
+        // every event pushed before the first row: a global input's to the panel, an instrument's to a listing
+        // (numbered in order of first push) until its lane appears
+        let mut listing_of: Vec<Option<usize>> = vec![None; n];
+        let mut listed: Vec<usize> = Vec::new(); // the lane of each listing, in order
+        for (kk, rows) in tables.iter().enumerate() {
+            stream.reserve_events(kk, rows.len().max(1)).unwrap();
+            for (l, v) in rows {
+                match l {
+                    None => {
+                        stream.push_event(kk, None, v[0], &v[1..]).unwrap();
+                    }
+                    Some(l) => {
+                        let j = *listing_of[*l].get_or_insert_with(|| {
+                            listed.push(*l);
+                            listed.len() - 1
+                        });
+                        stream.push_listing(j, kk, v[0], &v[1..]).unwrap();
+                    }
+                }
+            }
+        }
         let mut lanes = 0;
         let n_in = program.inputs().len();
         for r in 0..t {
+            let before = lanes;
             if let Some(l) = (0..n).rev().find(|&l| g.presence[l * t + r]) {
                 lanes = lanes.max(l + 1);
             }
             let values: Vec<f64> = (0..lanes).flat_map(|l| g.cols.iter().map(move |c| c[l * t + r])).collect();
             let presence: Vec<bool> = (0..lanes).map(|l| g.presence[l * t + r]).collect();
             let mut out = vec![0.0; lanes * k];
-            stream.update(&values, &presence, &mut out).unwrap_or_else(|e| panic!("{name} row {r}: {e}"));
+            let given: Vec<(usize, usize)> = (before..lanes)
+                .filter_map(|l| listed.iter().position(|&x| x == l).map(|j| (l, j))).collect();
+            stream.update_listings(&values, &presence, &given, &mut out)
+                .unwrap_or_else(|e| panic!("{name} row {r}: {e}"));
+            listed.retain(|l| !given.iter().any(|g| g.0 == *l));
             assert_eq!(values.len(), lanes * n_in);
             for (rr, l, want) in g.cells.iter().filter(|c| c.0 == r) {
                 for (j, &w) in want.iter().enumerate() {
@@ -221,16 +344,16 @@ fn refused_golden_files_give_their_error() {
         };
         assert_eq!(got, want.join(" "), "{name}: {err}");
     }
-    let future = Program::load(golden_dir().join("v21_future.weir-ir")).unwrap_err();
+    let future = Program::load(golden_dir().join("v22_future.weir-ir")).unwrap_err();
     assert_eq!(
         future.to_string(),
-        "unsupported IR version 21: this engine reads IR 1 to 20; the file was written by weir-signals 21.0.0; \
+        "unsupported IR version 22: this engine reads IR 1 to 21; the file was written by weir-signals 22.0.0; \
          upgrade weir-signals"
     );
-    let reserved = Program::load(golden_dir().join("v17_reserved.weir-ir")).unwrap_err();
+    let reserved = Program::load(golden_dir().join("v18_reserved.weir-ir")).unwrap_err();
     assert_eq!(
         reserved.to_string(),
-        "unsupported IR version 17: this engine reads IR 1 to 20 except 17 and 18, which are reserved for designs \
-         this engine doesn't have yet; the file was written by weir-signals 17.0.0"
+        "unsupported IR version 18: this engine reads IR 1 to 21 except 18, which is reserved for a design this \
+         engine doesn't have yet; the file was written by weir-signals 18.0.0"
     );
 }
