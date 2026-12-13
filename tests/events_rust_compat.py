@@ -33,6 +33,16 @@ The cases:
   Python engine before phase 3, Rust after) and of the Python engine, and the
   Python engine's live snapshot after half the rows with the rest of the events
   pushed.
+
+Phase 3 changed one thing in those digests by design: a program with an event
+input now names its saved text in snapshots (``program_text()`` is
+``saved_ir()``, as for every other program), where phase 2, never released,
+named ``events_text()``. So the 76 ``events_*`` programs' ``fingerprint`` and
+``snapshot_python`` digests change, and nothing else does.
+``tests/fixtures/events_rust_compat_phase3.json`` holds their new values,
+recorded with this branch (``python tests/events_rust_compat.py`` and those two
+fields of the 76 entries kept); ``test_events_rust.Compatibility`` checks every
+other digest against the file recorded on main, and these against it.
 """
 
 import hashlib

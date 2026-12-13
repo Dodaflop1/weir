@@ -1169,9 +1169,8 @@ def _sweep_factory(n):
 # --- routing (W0503's pattern) ------------------------------------------------------------------------------------
 class Routing(unittest.TestCase):
     def test_both_engines_since_phase_3(self):
-        """Phase 3: `engine="auto"` runs event programs on Rust, `save()` writes IR 17, and `to_text()` writes the
-        lines phase 2's `events_text()` fingerprinted, so the fingerprint is unchanged (test_events_rust.py covers
-        the engines)."""
+        """Phase 3: `engine="auto"` runs event programs on Rust, `save()` writes IR 17, and snapshots name the saved
+        text's fingerprint, as every saved program's do (test_events_rust.py covers the engines)."""
         ev = pd.DataFrame({"known_at": [T0], "rate": [1.0]})
         auto = plain.backtest(t=hourly(2), x=np.zeros(2), ev=ev)
         py = plain.backtest(t=hourly(2), x=np.zeros(2), ev=ev, engine="python")
@@ -1182,7 +1181,9 @@ class Routing(unittest.TestCase):
         self.assertTrue(plain.saved_ir().startswith("weir-ir 17\n"))
         self.assertTrue(plain.ir.to_text().startswith("weir-ir 17\n"))
         from weir.snapshot import fingerprint
-        self.assertEqual(fingerprint(plain.program_text()), fingerprint(plain.ir.events_text()))
+        self.assertEqual(plain.program_text(), plain.saved_ir())
+        self.assertEqual(fingerprint(plain.program_text()), fingerprint(plain.saved_ir()))
+        self.assertNotEqual(fingerprint(plain.program_text()), fingerprint(plain.ir.events_text()))
         plain.live()
         plain.live(universe=["A"])
 

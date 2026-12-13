@@ -107,8 +107,8 @@ OPERATORS_IR_VERSION = 20
 # (`evper` in an event program). A program with an event input is written as
 # IR 17, with declaration lines, by `save()` and by `to_text()` alike, unless
 # it has a feature of a later version (IR 19, 20); every other program keeps its
-# version and its text. The lines are those phase 2's `events_text()` wrote, so
-# phase 2's snapshots keep their fingerprint.
+# version and its text. A program with an event input names its saved text in
+# snapshots (`program_text()`), as every saved program does.
 EVENTS_IR_VERSION = 17
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
@@ -417,9 +417,11 @@ class IR:
                         for j, (n, o) in enumerate(zip(names, self.outputs))]
 
     def events_text(self) -> str:
-        """Design 0023, phase 2: the text a snapshot of a program with an event input was fingerprinted by before
-        phase 3 gave such programs IR 17: §5.2's lines under a placeholder header, which the fingerprint skips.
-        ``to_text()`` writes the same lines under its own header, so phase 2's snapshots keep their fingerprint."""
+        """Design 0023, phase 2 (unreleased): the text a snapshot of a program with an event input was
+        fingerprinted by before phase 3 gave such programs IR 17, §5.2's lines under a placeholder header. Since
+        phase 3 such a program's snapshots name the fingerprint of its saved text (``program_text()``, as for every
+        other program), so a snapshot moves between Python and a Rust process running the saved file; phase 2's
+        snapshots, which no release wrote, are refused (``WrongProgramError``)."""
         return "\n".join(["weir-ir 0", *self.declarations(), *self.node_lines()]) + "\n"
 
     @cached_property
@@ -1152,8 +1154,6 @@ class Signal:
         (``WrongProgramError``). So does a capacity strategy with
         ``open_from="fill_bar"``, which can't be saved either (design 0021,
         D1)."""
-        if self.ir.events:  # design 0023: phase 2's fingerprint (`events_text`), which `to_text()` keeps
-            return self.ir.to_text()
         try:
             return self.saved_ir()
         except WeirError:

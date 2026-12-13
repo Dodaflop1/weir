@@ -11,9 +11,10 @@ whose planted bugs stay in the Python reference engine):
 - live on both engines alike: the same outputs, the same event logs and the
   same snapshot bytes, with late events, restarts and listings, and each
   engine restoring the other's snapshots;
-- the saved form: IR 17, the lines phase 2's `events_text()` fingerprinted
-  (so its snapshots restore), a `t <input>` for a signal with several `Time`
-  inputs, and a saved file running in Rust as the signal does;
+- the saved form: IR 17 (or 19, 20 with their features), snapshots naming
+  the saved text's fingerprint so that they move both ways between Python
+  and a Rust process running the saved file, a `t <input>` for a signal with
+  several `Time` inputs, and a saved file running in Rust as the signal does;
 - the golden files `tests/golden/v17_events*`, written once from
   `events_golden_program.py` by the Python engine: still described by it, and
   reproduced by both engines;
@@ -230,15 +231,129 @@ class Errors(unittest.TestCase):
         self.assertIn("closer than", self.messages(lambda live: live.update(t=T0 + H - 1, x=0.0)))
 
 
+def hand_signal(scope="instrument"):
+    @signal
+    def s(t: Time, x: Ratio, ev: Events(v=Ratio, bar="1h", scope=scope)) -> {"v": Ratio, "lag": Ratio, "n": Ratio}:
+        return {"v": ev.v + x, "lag": lag(ev.v, 1), "n": ev.new_count}
+    return s
+
+
 class Saved(unittest.TestCase):
-    def test_ir_17_keeps_phase_2s_fingerprint(self):
+    def test_snapshots_name_the_saved_text(self):
+        """IR 17's lines are §5.2's (phase 2's `events_text()` under the header); snapshots name the saved text's
+        fingerprint, as every saved program's do, so they move between Python and a Rust process running the saved
+        file."""
         for seed in range(30):
             sig = random_case(seed)[0]
             text = sig.ir.to_text()
             self.assertTrue(text.startswith("weir-ir 17\n"), seed)
             self.assertEqual(text.split("\n", 1)[1], sig.ir.events_text().split("\n", 1)[1])
-            self.assertEqual(fingerprint(sig.program_text()), fingerprint(sig.ir.events_text()))
             self.assertTrue(sig.saved_ir().startswith("weir-ir 17\n"))
+            self.assertEqual(sig.program_text(), sig.saved_ir())
+            self.assertEqual(sig._program(None).fingerprint, fingerprint(sig.saved_ir()))
+
+    @needs_rust
+    def test_python_snapshots_continue_in_a_rust_process_on_the_saved_file(self):
+        """Warm up in Python (either engine), continue in Rust on `Program::load` of the saved file: one instrument
+        and a panel, with events pending at the snapshot."""
+        from weir import engine_rust
+        for scope in ("instrument", "global"):
+            s = hand_signal(scope)
+            rust = engine_rust.RustProgram(s.ir, s.saved_ir())  # what a Rust process loads
+            for engine in ("python", "rust"):
+                live = s.live(engine=engine, clock=lambda: 4e9) if scope == "instrument" else \
+                    s.live(universe=["A", "B"], engine=engine, clock=lambda: 4e9)
+                args = ()  # one instrument, or a global input on the panel
+                for i in range(3):
+                    live.event("ev", *args, known_at=int(T0 + i * H + 10), v=float(i))
+                rows = {"A": {"x": 1.0}, "B": {"x": 2.0}}
+                if scope == "instrument":
+                    live.update(t=T0, x=1.0)
+                else:
+                    live.update(t=T0, rows=rows)
+                snap = live.state_bytes()
+                if scope == "instrument":
+                    stream = rust.restore(snap)
+                    self.assertEqual(stream.snapshot(), snap)
+                    got = stream.update_all([T0 + H, 1.0])
+                    want = list(live.update(t=T0 + H, x=1.0).values())
+                else:
+                    stream = rust.restore_panel(snap)
+                    self.assertEqual(stream.snapshot(), snap)
+                    got = stream.update(np.array([[T0 + H, 1.0], [T0 + H, 2.0]]), np.array([True, True]))[0]
+                    want = list(live.update(t=T0 + H, rows=rows)["A"].values())
+                self.assertTrue(same(got, want), (scope, engine))
+
+    @needs_rust
+    def test_a_rust_process_snapshot_restores_through_load_state(self):
+        """A Rust process running the saved file snapshots; `load_state` restores it on both engines."""
+        from weir import engine_rust
+        for scope in ("instrument", "global"):
+            s = hand_signal(scope)
+            rust = engine_rust.RustProgram(s.ir, s.saved_ir())
+            nan = float("nan")
+            if scope == "instrument":
+                stream = rust.stream()
+                for i in range(3):
+                    stream.push_event(0, T0 + i * H + 10, [float(i), nan, nan, T0 + i * H + 10, nan])
+                stream.update_all([T0, 1.0])
+            else:
+                stream = rust.panel_stream()
+                for i in range(3):
+                    stream.push_event(0, None, T0 + i * H + 10, [float(i), nan, nan, T0 + i * H + 10, nan])
+                stream.update(np.array([[T0, 1.0], [T0, 2.0]]), np.array([True, True]))
+            snap = stream.snapshot()
+            if scope == "instrument":
+                want = stream.update_all([T0 + H, 1.0])
+            else:
+                want = list(stream.update(np.array([[T0 + H, 1.0], [T0 + H, 2.0]]), np.array([True, True]))[0])
+            for engine in ("python", "rust"):
+                if scope == "instrument":
+                    live = load_state(s, snap, engine=engine, clock=lambda: 4e9)
+                    got = list(live.update(t=T0 + H, x=1.0).values())
+                else:
+                    live = load_state(s, snap, universe=["A", "B"], instruments=["A", "B"], engine=engine,
+                                      clock=lambda: 4e9)
+                    got = list(live.update(t=T0 + H, rows={"A": {"x": 1.0}, "B": {"x": 2.0}})["A"].values())
+                self.assertTrue(same(got, want), (scope, engine))
+
+    def test_with_a_feature_of_a_later_version(self):
+        """An event program with an operator of IR 20 or a stop entry (IR 19) saves at that version, with its event
+        lines, and runs on both engines alike."""
+        from weir import Orders, Price, stop, units
+        from weir.orders import Strategy
+        @signal
+        def op20(t: Time, x: Ratio, ev: Events(v=Ratio, bar="1h")) -> Ratio:
+            return round(ev.v * 3.0, 1) + x
+
+        def rules(t: Time, open: Price, high: Price, low: Price, close: Price,
+                  ev: Events(v=Ratio, bar="1h")) -> Orders:
+            return Orders(entry=where_(ev.v > 0.0), entry_type=stop(high), expire=2, exit=ev.v < 0.0)
+        stop19 = Strategy(rules, "stop19", size=units(1))
+        n = 40
+        t = T0 + H * np.arange(n)
+        ev = pd.DataFrame({"known_at": T0 + H * np.arange(0, n, 3) + 7.0,
+                           "v": np.sin(np.arange(0, n, 3, dtype=float))})
+        rng = np.random.default_rng(5)
+        c = 100.0 + np.cumsum(rng.normal(0, 1, n))
+        bars = pd.DataFrame({"t": t, "open": c, "high": c + 1.5, "low": c - 1.5, "close": c + 0.2})
+        for sig, version in ((op20, 20), (stop19, 19)):
+            text = sig.saved_ir()
+            self.assertTrue(text.startswith(f"weir-ir {version}\n"), text[:12])
+            self.assertIn("\nevent 0 ev scope instrument", text)
+            self.assertIn("\nevprog 0 ", text)
+        engines = ["python", "rust"] if RUST else ["python"]
+        outs = [mat(quiet(op20.backtest, t=t, x=np.zeros(n), ev=ev, engine=e)) for e in engines]
+        self.assertTrue(all(same(o, outs[0]) for o in outs))
+        res = [quiet(stop19.backtest, bars, ev=ev, engine=e) for e in engines]
+        self.assertTrue(all(same(r.bars.to_numpy(dtype=np.float64), res[0].bars.to_numpy(dtype=np.float64))
+                            for r in res))
+        self.assertGreater(len(res[0].trades), 0)
+
+
+def where_(c):
+    from weir import where
+    return where(c, 1.0, 0.0)
 
     @needs_rust
     def test_a_saved_file_runs_in_rust_as_the_signal_does(self):
@@ -327,37 +442,52 @@ class Goldens(unittest.TestCase):
 
 
 class Compatibility(unittest.TestCase):
-    """Every digest recorded on main before LUC-135 (``events_rust_compat.py``): the IR versions, texts,
-    fingerprints, outputs, trades and snapshots of programs without event inputs, and the fingerprints, Python
-    outputs and Python snapshots of programs with one, are unchanged.
+    """Every digest recorded on main before LUC-135 (``events_rust_compat.py``, ``events_rust_compat.json``): the IR
+    versions, texts, fingerprints, outputs, trades and snapshots of the 814 programs without event inputs are
+    unchanged, as are the 76 event programs' Python outputs.
 
-    One allowance, for a program with an event input only: its default engine is Rust since phase 3, whose column
-    schedule may give a NaN another sign bit where both operands of an addition are NaN (IEEE 754 leaves which NaN
-    to the hardware, and the compiler's vectorised loop may take the other operand). Such an ``out`` digest may
-    differ from the one recorded with the Python engine, provided the Python engine's own (``out_python``) is
-    unchanged and the two engines agree as numbers, NaN matching NaN."""
+    Two changes, both pinned. The 76 event programs' snapshots now name their saved text's fingerprint (phase 2,
+    never released, named ``events_text()``'s): their ``fingerprint`` and ``snapshot_python`` digests are those of
+    ``events_rust_compat_phase3.json``, and differ from main's. And the default engine of an event program is Rust
+    since phase 3, whose column schedule may give a NaN the other sign bit where both operands of an addition are
+    NaN (IEEE 754 leaves which NaN to the hardware, and the compiler's vectorised loop may take the other operand):
+    the ``out`` digest of exactly ``NAN_SIGN`` changes, and those programs' Rust outputs equal Python's as numbers,
+    NaN matching NaN. No other ``out`` digest changes."""
+
+    NAN_SIGN = {"events_48", "events_59"}
 
     def test_every_digest_is_unchanged(self):
         import events_rust_compat as c
         with open(os.path.join(HERE, "fixtures", "events_rust_compat.json"), encoding="utf-8") as f:
             fixture = json.load(f)
+        with open(os.path.join(HERE, "fixtures", "events_rust_compat_phase3.json"), encoding="utf-8") as f:
+            phase3 = json.load(f)
         now = c.digests()
         self.assertEqual(set(now), set(fixture))
+        events = {name for name in fixture if name.startswith("events")}
+        self.assertEqual(len(events), 76)
+        self.assertEqual(set(phase3), events)
         cases = {name: (sig, t, x, ev) for name, sig, t, x, ev in c._event_cases()}
-        panels = {name: (sig, df, ev) for name, sig, df, ev in c._event_panel_cases()}
         for name in sorted(fixture):
             want, got = dict(fixture[name]), dict(now[name])
-            if name.startswith("events") and want.get("out") != got.get("out"):
+            if name not in events:
+                self.assertEqual(got, want, name)
+                continue
+            for field in ("fingerprint", "snapshot_python"):
+                self.assertEqual(got.pop(field, None), phase3[name].get(field), (name, field))
+                if field in phase3[name]:
+                    self.assertNotEqual(phase3[name][field], want[field], (name, field))
+                want.pop(field, None)
+            if name in self.NAN_SIGN and RUST:  # without Rust the default engine is Python, unchanged
+                self.assertNotEqual(got["out"], want["out"], name)
                 self.assertEqual(got["out_python"], want["out"], name)
-                if name in cases:
-                    sig, t, x, ev = cases[name]
-                    a = quiet(sig.backtest, t=t, x=x, ev=ev, engine="python")
-                    b = quiet(sig.backtest, t=t, x=x, ev=ev, engine="rust")
-                else:
-                    sig, df, ev = panels[name]
-                    a, b = quiet(sig.backtest, df, ev=ev, engine="python"), quiet(sig.backtest, df, ev=ev,
-                                                                                  engine="rust")
-                self.assertTrue(same(mat(a), mat(b)), name)
+                sig, t, x, ev = cases[name]
+                a = mat(quiet(sig.backtest, t=t, x=x, ev=ev, engine="python"))
+                b = mat(quiet(sig.backtest, t=t, x=x, ev=ev, engine="rust"))
+                self.assertTrue(same(a, b), name)
+                self.assertFalse(np.array_equal(a.view(np.int64), b.view(np.int64)), name)
+                self.assertTrue(np.array_equal(np.isnan(a), np.isnan(b)) and
+                                np.array_equal(a[~np.isnan(a)].view(np.int64), b[~np.isnan(b)].view(np.int64)), name)
                 want.pop("out")
                 got.pop("out")
             self.assertEqual(got, want, name)

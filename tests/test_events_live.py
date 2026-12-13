@@ -589,8 +589,7 @@ class HandCases(unittest.TestCase):
         self.assertFalse(hasattr(live, "_log"))
 
     def test_snapshots_restore_in_both_engines(self):
-        """Phase 3: a snapshot taken by either engine restores in both (phase 2's included: the fingerprint is
-        `events_text()`'s), and the restored objects continue alike."""
+        """Phase 3: a snapshot taken by either engine restores in both, and the restored objects continue alike."""
         engines = ["python", "rust"] if weir.engine() == "rust" else ["python"]
         for a in engines:
             live = reviewer.live(engine=a, clock=lambda: LATER)
