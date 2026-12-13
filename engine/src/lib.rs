@@ -1866,12 +1866,12 @@ pub enum TickError {
         /// The panel's lanes.
         lanes: usize,
     },
-    /// An event table's `period` is NaN.
+    /// An event's `period` is NaN, for an input that declares one.
     EventPeriod {
         /// The event input.
         event: usize,
-        /// The row.
-        row: usize,
+        /// For a table, the row; `None` for a push.
+        row: Option<usize>,
     },
 }
 
@@ -2068,8 +2068,11 @@ impl fmt::Display for TickError {
                                {lanes} lanes")
                 }
             }
-            TickError::EventPeriod { event, row } => {
+            TickError::EventPeriod { event, row: Some(row) } => {
                 write!(f, "event input {event}'s table: `period` is NaN at row {row}")
+            }
+            TickError::EventPeriod { event, row: None } => {
+                write!(f, "an event of event input {event} needs its `period`, the end of the period it describes")
             }
         }
     }

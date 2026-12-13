@@ -228,6 +228,7 @@ fn row_error(ev: usize, input: usize, lane: Option<usize>, row: Option<usize>, l
 fn push_error(input: usize, e: PushError) -> TickError {
     match e {
         PushError::FieldCount { expected, got } => TickError::EventValues { input, expected, got },
+        PushError::Period => TickError::EventPeriod { event: input, row: None },
         PushError::Time { known_at } => TickError::EventTime { input, row: None, known_at },
         PushError::WentBack { last, got } => TickError::EventTimeWentBack { input, last, got },
         PushError::Revision { period, last, got } => TickError::EventRevision { input, row: None, period, last, got },
@@ -1018,7 +1019,7 @@ fn lane_tables(ir: &Ir, k: usize, cols: &EventColumns, lanes: usize, panel: bool
         }
         if let Some(p) = cols.period {
             if p[row].is_nan() {
-                return Err(TickError::EventPeriod { event: k, row });
+                return Err(TickError::EventPeriod { event: k, row: Some(row) });
             }
         }
     }

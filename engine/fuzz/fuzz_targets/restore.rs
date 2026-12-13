@@ -10,6 +10,10 @@
 //! - edited: a real snapshot of the program after ticks the fuzzer chooses,
 //!   with bytes the fuzzer chooses written into it, resealed. This keeps the
 //!   fuzzer near valid state, where a missing check would hide.
+//!
+//! The programs include the IR 17 goldens (design 0023), whose snapshots
+//! hold event queues, cursors and listings: their edited snapshots are taken
+//! after hourly rows with events pushed between them.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -17,7 +21,7 @@ use weir_signals::{PanelStream, Program, Stream};
 
 #[allow(dead_code)] // the other targets use the rest
 mod programs;
-use programs::{programs, tick_time, Bytes};
+use programs::{event_programs, programs, tick_time, Bytes};
 
 /// FNV-1a 64: the snapshot's checksum (docs/rust.md, "Snapshots").
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -65,11 +69,26 @@ fn exercise(program: &Program, bytes: &[u8], panel: bool, b: &mut Bytes) {
     }
 }
 
+/// Push up to three events around `t` (some late, some ahead) through `push(input, lane, known_at, values)`.
+fn push_some(b: &mut Bytes, program: &Program, t: f64, mut push: impl FnMut(usize, usize, f64, &[f64])) {
+    for _ in 0..b.u8() % 4 {
+        let e = b.u8() as usize % program.event_inputs().len();
+        let input = &program.event_inputs()[e];
+        let at = (t + 3.6e9 * (f64::from(b.u8() % 8) - 2.0) / 2.0).floor();
+        let mut v: Vec<f64> = (0..input.values()).map(|_| f64::from(b.u8()) / 8.0).collect();
+        if input.has_period() {
+            v[input.fields().len()] = t - 3.6e9 * f64::from(b.u8() % 4) * 24.0;
+        }
+        push(e, b.u8() as usize % 3, at, &v);
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
     let mut b = Bytes(data);
-    let all = programs();
     let control = b.u8();
+    let all = if control & 0x80 != 0 { event_programs() } else { programs() };
     let program = &all[b.u8() as usize % all.len()];
+    let events = !program.event_inputs().is_empty();
     let panel = control & 1 == 1;
     match (control >> 1) % 3 {
         0 => {
@@ -91,7 +110,18 @@ fuzz_target!(|data: &[u8]| {
                 let mut out = vec![0.0; lanes * k];
                 let mut last = 0.0;
                 for _ in 0..ticks {
-                    let t = tick_time(&mut b, program, last);
+                    let t = if events { 1.7e15 + 3.6e9 * f64::from(1 + b.u8() % 40) } else { tick_time(&mut b, program, last) };
+                    if events {
+                        push_some(&mut b, program, t, |e, lane, at, v| {
+                            let _ = if program.event_inputs()[e].is_global() {
+                                s.push_event(e, None, at, v)
+                            } else if lane < s.lanes() {
+                                s.push_event(e, Some(lane), at, v)
+                            } else {
+                                s.push_listing(0, e, at, v)
+                            };
+                        });
+                    }
                     let values: Vec<f64> =
                         (0..lanes * n).map(|i| if program.inputs()[i % n].is_time() { t } else { b.f64() }).collect();
                     if s.update(&values, &vec![true; lanes], &mut out).is_ok() {
@@ -105,7 +135,12 @@ fuzz_target!(|data: &[u8]| {
                 let mut last = 0.0;
                 for _ in 0..ticks {
                     // timestamps that move on, so a timeframe's state is mid-bucket now and then
-                    let t = tick_time(&mut b, program, last);
+                    let t = if events { last.max(1.7e15) + 3.6e9 * f64::from(1 + b.u8() % 2) } else { tick_time(&mut b, program, last) };
+                    if events {
+                        push_some(&mut b, program, t, |e, _, at, v| {
+                            let _ = s.push_event(e, at, v);
+                        });
+                    }
                     let row: Vec<f64> =
                         program.inputs().iter().map(|s| if s.is_time() { t } else { b.f64() }).collect();
                     if s.update_into(&row, &mut out).is_ok() {

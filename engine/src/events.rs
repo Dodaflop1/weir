@@ -559,6 +559,7 @@ impl Cursor {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum PushError {
     FieldCount { expected: usize, got: usize },
+    Period,
     Time { known_at: f64 },
     WentBack { last: f64, got: f64 },
     Revision { period: f64, last: f64, got: f64 },
@@ -599,6 +600,7 @@ pub struct Taken {
 #[derive(Clone, Debug)]
 pub(crate) struct Source {
     delay: f64,
+    period: bool,
     nf: usize,
     width: usize,
     capacity: usize,
@@ -624,6 +626,7 @@ impl Source {
         let cursor = |m: usize| decl.needs[m].as_ref().map(|need| Cursor::new(&decl.ops, need, shared));
         Source {
             delay: decl.delay,
+            period: decl.period,
             nf,
             width,
             capacity,
@@ -663,12 +666,16 @@ impl Source {
         }
     }
 
-    /// Reject a push before anything changes (§5.3's order): the field count, then `known_at` (whole µs below
-    /// 2^53 with the delay, and not before the last one pushed), then, if `revisions`, a revision lower than one
-    /// already pushed for the same period (D6), then the queue's room.
+    /// Reject a push before anything changes (§5.3's order): the field count (and a NaN period when the input
+    /// declares one, D8), then `known_at` (whole µs below 2^53 with the delay, and not before the last one
+    /// pushed), then, if `revisions`, a revision lower than one already pushed for the same period (D6), then the
+    /// queue's room.
     pub fn check(&self, known_at: f64, values: &[f64], revisions: bool) -> Result<(), PushError> {
         if values.len() != self.width {
             return Err(PushError::FieldCount { expected: self.width, got: values.len() });
+        }
+        if self.period && values[self.nf].is_nan() {
+            return Err(PushError::Period);
         }
         if !known_at.is_finite() || (known_at + self.delay).abs() >= LIMIT || known_at != known_at.floor() {
             return Err(PushError::Time { known_at });
