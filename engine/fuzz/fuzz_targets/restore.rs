@@ -132,7 +132,7 @@ fuzz_target!(|data: &[u8]| {
             } else {
                 let mut s = program.stream();
                 let mut out = vec![0.0; k];
-                let mut last = 0.0;
+                let mut last: f64 = 0.0;
                 for _ in 0..ticks {
                     // timestamps that move on, so a timeframe's state is mid-bucket now and then
                     let t = if events { last.max(1.7e15) + 3.6e9 * f64::from(1 + b.u8() % 2) } else { tick_time(&mut b, program, last) };

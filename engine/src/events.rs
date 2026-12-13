@@ -24,6 +24,7 @@
 use std::collections::VecDeque;
 
 use crate::calendar::Table;
+use crate::cs::{planted, Bug};
 use crate::ir::{load_ops, reserve_time_windows, save_ops, Op};
 use crate::kernels::{Loaded, Neumaier, Overflow, NAN};
 use crate::snapshot::{Reader, SnapshotError, Writer};
@@ -793,6 +794,16 @@ impl Source {
         self.h = h;
     }
 
+    /// A planted bug's step (§6): the plain cursor takes the last row's events once more.
+    pub fn retake(&mut self, overflow: &mut Overflow) {
+        let (nf, w) = (self.nf, self.width);
+        if let Some(c) = &mut self.cursors[0] {
+            for ev in &self.taken {
+                Self::take(c, &mut self.inputs, nf, ev.e, &self.taken_vals[ev.at..ev.at + w], overflow);
+            }
+        }
+    }
+
     #[inline]
     pub fn read(&self, mode: usize, lane: usize, kind: u8, node: usize, n: f64) -> f64 {
         match self.cursors.get(mode) {
@@ -874,7 +885,12 @@ impl Source {
         w.u8(TAG_EVENTS);
         w.f64(self.h);
         w.f64(self.last_known);
-        self.save_events(w, &self.queue, &self.qvals);
+        if planted(Bug::EventQueueNotSaved) {
+            // a planted bug (§6): the pending events are lost on a restart
+            self.save_events(w, &VecDeque::new(), &VecDeque::new());
+        } else {
+            self.save_events(w, &self.queue, &self.qvals);
+        }
         self.save_events(w, &self.opened, &self.ovals);
         w.usize(self.revisions.len());
         for &(p, rev) in &self.revisions {

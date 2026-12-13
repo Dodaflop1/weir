@@ -2090,3 +2090,5 @@ mod portfolio_tests;
 mod tf_tests;
 #[cfg(test)]
 mod rolling_tests;
+#[cfg(test)]
+mod events_tests;

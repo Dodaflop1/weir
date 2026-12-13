@@ -9,6 +9,7 @@ use crate::ir::Ir;
 use crate::kernels::{Overflow, NAN};
 use crate::snapshot::{Reader, SnapshotError, Writer};
 use crate::stream::run_row;
+use crate::cs::{planted, Bug};
 use crate::{batch, panel, Overflows, PanelOverflows, PanelStream, Program, Stream, TickError};
 
 // ------------------------------------------------------------ declarations
@@ -879,6 +880,12 @@ impl PanelStream {
                 (Some(src), Some(l)) => {
                     let (t, h) = ev.ends[l * n_ev + k];
                     src.advance(t, h, &mut self.rows.overflow);
+                    if planted(Bug::GlobalSteppedPerLane) {
+                        // a planted bug (§6): the shared events stepped again for every other present lane
+                        for _ in presence.iter().filter(|&&p| p).skip(1) {
+                            src.retake(&mut self.rows.overflow);
+                        }
+                    }
                 }
                 (Some(src), None) => src.clear_taken(),
                 _ => {}
