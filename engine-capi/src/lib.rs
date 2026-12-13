@@ -73,7 +73,8 @@ pub struct WeirTickError {
     /// invalid `known_at`, 16: no such event input or the wrong lane, 17: a
     /// revision going down, 18: a row its event input can't join, 19: a
     /// cross-section a global event input can't step on, 20: a listing, 21:
-    /// the wrong number of event tables (see `weir.h` for each kind's fields).
+    /// the wrong number of event tables, 22: a NaN period (see `weir.h` for
+    /// each kind's fields).
     pub kind: u32,
     /// The input concerned (kinds 3 to 5, 8 to 11).
     pub input: usize,
@@ -156,6 +157,7 @@ impl WeirTickError {
             TickError::NoListing { listing, listings } => (d.kind, d.expected, d.got_count) = (20, *listing, *listings),
             TickError::BadListing { lane, listing } => (d.kind, d.expected, d.lane) = (20, *listing, *lane as i64),
             TickError::EventTables { expected, got } => (d.kind, d.expected, d.got_count) = (21, *expected, *got),
+            TickError::EventPeriod { event, row: r } => (d.kind, d.input, d.row) = (22, *event, row(r)),
             _ => d.kind = u32::MAX,
         }
         d

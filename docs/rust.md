@@ -105,7 +105,8 @@ An event input is a table of events, each with the time it became known (`known_
 use weir_signals::{EventColumns, Program};
 
 let program = Program::load("funding_filter.weir-ir")?;
-let funding = program.event_input("funding").unwrap();        // EventInput: fields, bar, delay, scope
+let funding = program.event_input("funding").unwrap();        // its index: Option<usize>
+let spec = &program.event_inputs()[funding];                  // EventInput: fields, bar, delay, scope
 // a backtest: one table per event input, in `program.event_inputs()` order
 let (known_at, rate) = (vec![/* µs */], vec![/* rates */]);
 let table = EventColumns { known_at: &known_at, fields: &[&rate], period: None, revision: None, lane: None };

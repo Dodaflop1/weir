@@ -695,7 +695,8 @@ static void events(void) {
     }
     CHECK(applied > 0 && applied <= ev_n[0] + ev_n[1], "%zu events applied", applied);
 
-    /* each push error kind; nothing changes */
+    /* each push error kind; nothing changes (the snapshot's bytes) */
+    snap = take_snapshot(s, &len);
     CHECK(weir_stream_push_event(s, 9, 0.0, row, 1, NAN, NULL, NULL) == WEIR_REJECTED, "no input 9");
     check_tick_error(s, WEIR_TICK_EVENT_INPUT, "no event input 9");
     CHECK(weir_stream_push_event(s, 1, 2e15, row, 1, NAN, NULL, NULL) == WEIR_REJECTED, "one value for two");
@@ -704,12 +705,36 @@ static void events(void) {
     check_tick_error(s, WEIR_TICK_EVENT_TIME, "whole microseconds");
     CHECK(weir_stream_push_event(s, 1, 1.0, row, 2, NAN, NULL, NULL) == WEIR_REJECTED, "known_at went back");
     check_tick_error(s, WEIR_TICK_EVENT_TIME_WENT_BACK, "went back");
-    c = weir_stream_new(p);
-    CHECK(weir_stream_reserve_events(c, 1, 1) == WEIR_OK, "reserve one");
-    CHECK(weir_stream_push_event(c, 1, 1.0, row, 2, NAN, NULL, NULL) == WEIR_OK, "the first push");
-    CHECK(weir_stream_push_event(c, 1, 2.0, row, 2, NAN, NULL, NULL) == WEIR_REJECTED, "a full queue");
-    check_tick_error(c, WEIR_TICK_EVENT_QUEUE_FULL, "queue is full");
-    weir_stream_free(c);
+    {
+        double nan_period[4] = {1.0, 1.0, NAN, 0.0};
+        WeirTickError te;
+        uint8_t *after;
+        size_t after_len;
+        CHECK(weir_stream_push_event(s, 0, 2e15, nan_period, 4, NAN, NULL, NULL) == WEIR_REJECTED, "a NaN period");
+        check_tick_error(s, WEIR_TICK_EVENT_PERIOD, "needs its `period`");
+        after = take_snapshot(s, &after_len);
+        CHECK(after_len == len && memcmp(after, snap, len) == 0, "a rejected push changed the stream");
+        free(after);
+        free(snap);
+        /* a full queue: kind 12 with the capacity, the bytes unchanged, no sequence number used */
+        c = weir_stream_new(p);
+        CHECK(weir_stream_reserve_events(c, 1, 1) == WEIR_OK, "reserve one");
+        CHECK(weir_stream_push_event(c, 1, 1.0, row, 2, NAN, &seq, NULL) == WEIR_OK && seq == 0, "the first push");
+        snap = take_snapshot(c, &len);
+        CHECK(weir_stream_push_event(c, 1, 2.0, row, 2, NAN, NULL, NULL) == WEIR_REJECTED, "a full queue");
+        check_tick_error(c, WEIR_TICK_EVENT_QUEUE_FULL, "queue is full");
+        memset(&te, 0, sizeof te);
+        CHECK(weir_stream_last_error(c, &te, NULL, 0) == 1 && te.expected == 1 && te.input == 1, "capacity %zu",
+              te.expected);
+        after = take_snapshot(c, &after_len);
+        CHECK(after_len == len && memcmp(after, snap, len) == 0, "a rejected push to a full queue changed the stream");
+        free(after);
+        free(snap);
+        CHECK(weir_stream_reserve_events(c, 1, 2) == WEIR_OK, "reserve two");
+        CHECK(weir_stream_push_event(c, 1, 2.0, row, 2, NAN, &seq, NULL) == WEIR_OK && seq == 1,
+              "the rejected push used a sequence number: %llu", (unsigned long long)seq);
+        weir_stream_free(c);
+    }
     weir_stream_free(s);
     free(batch);
 

@@ -48,7 +48,7 @@ _TIME_WENT_BACK, _TIME_IS_NAN = 4, 5
 _CALENDAR_RANGE, _TOO_CLOSE = 10, 11  # design 0018: a timeframe's calendar range and `bar=` spacing
 # design 0023: event inputs (`WEIR_TICK_EVENT_*` in weir.h)
 _EVENT_QUEUE_FULL, _EVENT_TIME_WENT_BACK, _EVENT_VALUES, _EVENT_TIME, _EVENT_INPUT = 12, 13, 14, 15, 16
-_EVENT_REVISION, _EVENT_ROW, _GLOBAL_EVENT_ROWS, _LISTING = 17, 18, 19, 20
+_EVENT_REVISION, _EVENT_ROW, _GLOBAL_EVENT_ROWS, _LISTING, _EVENT_PERIOD = 17, 18, 19, 20, 22
 
 
 class _EventTable(ctypes.Structure):
@@ -328,6 +328,8 @@ def _event_error(ir, detail, msg, panel=False):
             return ValueError(f"engine rejected the cross-section: listing {detail.expected} for lane {detail.lane}, "
                               "which isn't new, or a listing given to two lanes")
         return ValueError(f"no listing {detail.expected}: there are {detail.got_count}")
+    if k == _EVENT_PERIOD:
+        return ValueError(f"an event of `{name}` needs `period`, the end of the period it describes")
     if k == _EVENT_QUEUE_FULL:
         return ValueError(f"event input `{name}`'s queue is full: {msg}")
     return None
@@ -569,7 +571,8 @@ class _Events:
             if detail is None or detail.kind != _EVENT_QUEUE_FULL:
                 return None
             self.capacity[k] *= 2
-            reserve(k, self.capacity[k])
+            if reserve(k, self.capacity[k]) != 0:  # no such input: never, after a push to it was checked
+                return None
         if late.value:
             self.late.append((k, lane, int(seq.value), float(known_at), float("nan")))
         return int(seq.value), bool(late.value)

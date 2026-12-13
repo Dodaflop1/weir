@@ -1120,7 +1120,7 @@ fn lane_reads(ir: &Ir, n: usize, t: &dyn Fn(usize, usize) -> f64, rows: &dyn Fn(
 impl Program {
     /// [`Program::backtest`] for a program with event inputs (design 0023): `events` holds one table per event
     /// input ([`Program::event_inputs`]), in order. Gives the same bits as a fresh [`Stream`] fed the rows with
-    /// each event pushed before the first row whose end reaches it.
+    /// each event pushed before the first row whose end reaches it, NaN signs aside (see [`Program::backtest`]).
     ///
     /// The timestamps of an input's rows (its [`EventInput::time_input`]) must not be closer than its `bar`, or,
     /// with `bar="session"`, start inside their session, one row per session ([`TickError::EventRow`]).

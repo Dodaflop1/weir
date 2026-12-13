@@ -432,7 +432,11 @@ impl Program {
     /// A program with no inputs runs for `out.len() / outputs().len()` ticks.
     ///
     /// Gives the same bits as feeding the rows one by one to a fresh
-    /// [`Stream`]. Timestamp inputs must not go backwards.
+    /// [`Stream`], except that a NaN may come out with the other sign bit (or
+    /// payload): where both operands of an operation are NaN, IEEE 754 leaves
+    /// which one propagates to the hardware, and the vectorised loops here
+    /// may take the other operand. Every NaN is still NaN, and every number
+    /// is the same bits. Timestamp inputs must not go backwards.
     ///
     /// ```
     /// use weir_signals::Program;
@@ -492,7 +496,8 @@ impl Program {
     ///   lane is absent.
     ///
     /// Gives the same bits as feeding the rows one by one to a fresh
-    /// [`PanelStream`]. Each lane's timestamps must not go backwards.
+    /// [`PanelStream`], NaN signs aside (see [`Program::backtest`]). Each
+    /// lane's timestamps must not go backwards.
     ///
     /// ```
     /// use weir_signals::Program;
