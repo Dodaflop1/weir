@@ -43,7 +43,8 @@ sys.path.insert(0, HERE)
 
 import weir  # noqa: E402
 from test_live_panel import FakeClock, arrivals  # noqa: E402
-from test_portfolio import hand_panel, hand_portfolio, random_panel, random_portfolio, same  # noqa: E402
+from test_guarantees import same  # noqa: E402
+from test_portfolio import hand_panel, hand_portfolio, random_panel, random_portfolio  # noqa: E402
 from weir import WeirWarning, engine_py  # noqa: E402
 from weir.engine_py import FILL_REASONS, PORTFOLIO_ACCOUNT_OUTPUTS, PORTFOLIO_LANE_OUTPUTS  # noqa: E402
 from weir.live import Intent, LivePortfolio  # noqa: E402
@@ -65,13 +66,6 @@ def quiet(fn, *args, **kwargs):
 
 def bits(x) -> int:
     return int(np.float64(x).view(np.uint64))
-
-
-def same_bits(a, b) -> bool:
-    """Bit for bit, but any NaN equals any NaN (as the goldens compare)."""
-    if isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b):
-        return True
-    return bits(a) == bits(b)
 
 
 # --- cases ---------------------------------------------------------------------------
@@ -191,18 +185,18 @@ def step_mismatch(steps, res) -> str | None:
             return f"{t}: instruments {list(s.values)} != {list(values)}"
         for inst, v in values.items():
             for k, x in v.items():
-                if not same_bits(s.values[inst][k], x):
+                if not same(s.values[inst][k], x):
                     return f"{t} {inst}: {k} {s.values[inst][k]!r} != {x!r}"
         for k in PORTFOLIO_ACCOUNT_OUTPUTS:
-            if not same_bits(s.account[k], account[k]):
+            if not same(s.account[k], account[k]):
                 return f"{t}: account {k} {s.account[k]!r} != {account[k]!r}"
         got = {inst: (i.qty, i.weight, i.reason) for inst, i in s.intents.items()}
-        if list(got) != list(intents) or any(not all(same_bits(a, b) if isinstance(a, float) else a == b
+        if list(got) != list(intents) or any(not all(same(a, b) if isinstance(a, float) else a == b
                                                      for a, b in zip(got[i], intents[i])) for i in intents):
             return f"{t}: intents {got} != {intents}"
         for name, a, b in (("expected fills", s.expected_fills, fills), ("delist closes", s.delist_closes, delists)):
             g = {inst: (f.qty, f.price, f.cost, f.reason) for inst, f in a.items()}
-            if list(g) != list(b) or any(not all(same_bits(x, y) if isinstance(x, float) else x == y
+            if list(g) != list(b) or any(not all(same(x, y) if isinstance(x, float) else x == y
                                                  for x, y in zip(g[i], b[i])) for i in b):
                 return f"{t}: {name} {g} != {b}"
         if s.missed != missed:
@@ -361,8 +355,8 @@ class RustEqualsPython(unittest.TestCase):
                     a, b = steps["python"], steps["rust"]
                     self.assertEqual(list(a.values), list(b.values))
                     for inst in a.values:
-                        self.assertTrue(all(same_bits(a.values[inst][k], b.values[inst][k]) for k in a.values[inst]))
-                    self.assertTrue(all(same_bits(a.account[k], b.account[k]) for k in a.account))
+                        self.assertTrue(all(same(a.values[inst][k], b.values[inst][k]) for k in a.values[inst]))
+                    self.assertTrue(all(same(a.account[k], b.account[k]) for k in a.account))
                     self.assertEqual({i: (bits(x.qty), x.reason) for i, x in a.intents.items()},
                                      {i: (bits(x.qty), x.reason) for i, x in b.intents.items()})
                     self.assertEqual(a.missed, b.missed)

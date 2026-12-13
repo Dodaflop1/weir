@@ -32,7 +32,13 @@ from .units import ANNOTATION_TYPES, Bool, Duration, Ratio, Time, Type
 
 # The kinds of an `ev` read node (§5.2): its params are (input, kind, event-program node, n, mode).
 HELD, AGE, COUNT, ARRIVED, NEWCOUNT, NEWSUM = 0, 1, 2, 3, 4, 5
-KIND_NAMES = ("held", "age", "count", "arrived", "new_count", "new_sum")
+ADJUST = 6  # design 0020: the adjust kernel; `n` is its channel, an index into ADJUST_CHANNELS
+# The adjust kernel's channels, in order (design 0020, §4.2): the product of the splits' q (new shares per old) so
+# far, the product of the rolls' ratios (new / old) so far, the cash per share due on the row, and the row's step:
+# q / roll of the splits and rolls due on the row (1 when none), the factor a raw price jumps by is 1 / step.
+ADJUST_CHANNELS = ("split", "roll", "cash", "step")
+SPLIT, ROLL, CASH, STEP = range(len(ADJUST_CHANNELS))
+KIND_NAMES = ("held", "age", "count", "arrived", "new_count", "new_sum", "adjust")
 PLAIN, AT_OPEN = 0, 1  # visibility: `end(t) >= e`, or `t >= e` (`at_open`)
 SESSION = "session"
 SCOPES = ("instrument", "global")
@@ -93,11 +99,12 @@ class EventDecl:
     """A validated declaration, as the IR and the engine read it."""
 
     __slots__ = ("name", "fields", "bar", "table", "calendar", "delay", "scope", "period", "revision", "vintage",
-                 "dates", "tz", "t_input", "loc", "real_midnights")
+                 "dates", "tz", "t_input", "loc", "real_midnights", "actions")
 
     def __init__(self, name, fields, bar, table, calendar, delay, scope, period, revision, vintage, dates, tz,
-                 t_input, loc, real_midnights=False):
+                 t_input, loc, real_midnights=False, actions=False):
         self.real_midnights = real_midnights
+        self.actions = actions  # design 0020: the `actions` input the compiler adds for `adjusted()`
         self.name, self.fields, self.bar, self.table, self.calendar = name, fields, bar, table, calendar
         self.delay, self.scope, self.period, self.revision, self.vintage = delay, scope, period, revision, vintage
         self.dates, self.tz, self.t_input, self.loc = dates, tz, t_input, loc
@@ -111,6 +118,8 @@ class EventDecl:
         return self.table is not None
 
     def bar_label(self) -> str:
+        if self.actions:
+            return "0: visible from the first row starting at or after known_at"
         if self.session:
             return f"session {self.table.calendar.name}"
         from .timeframes import period_label

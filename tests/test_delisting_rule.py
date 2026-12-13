@@ -40,7 +40,8 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 import weir  # noqa: E402
 from test_live_panel import feed  # noqa: E402
-from test_orders import program_strategy, random_strategy, same  # noqa: E402
+from test_guarantees import same  # noqa: E402
+from test_orders import program_strategy, random_strategy  # noqa: E402
 from test_panel_strategies import ohlc_panel, rust_live, transcendental  # noqa: E402
 from test_portfolio import random_panel, row_schedule_mismatch, run_captured  # noqa: E402
 from weir import (Costs, Orders, Price, Ratio, Time, WeirError, WeirWarning, Weights, cs_rank, isnan, lag,  # noqa: E402

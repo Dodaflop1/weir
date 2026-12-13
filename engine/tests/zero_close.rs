@@ -70,8 +70,12 @@ fn zero_close_run() -> (Vec<u64>, u64, u64, u64) {
 #[test]
 fn a_zero_close_without_lots_keeps_phase_2s_results() {
     let (bits, batch_overflows, live_overflows, hash) = zero_close_run();
+    // Lane A's order at the zero close is NaN: main gave x86's `0 / 0`, the
+    // negative NaN (`0xfff8000000000000`); since LUC-137 every output NaN is
+    // the positive quiet NaN, on every platform. The state keeps its own NaN:
+    // the snapshot's hash below is main's.
     let want: [u64; 18] = [
-        0x4049000000000000, 0xfff8000000000000, 0, 0x4049000000000000, 0xc039000000000000, 0, // order
+        0x4049000000000000, 0x7ff8000000000000, 0, 0x4049000000000000, 0xc039000000000000, 0, // order
         0, 0x4049000000000000, 0x4049000000000000, 0, 0x4049000000000000, 0x4039000000000000, // units
         0x408f400000000000, 0x407f400000000000, 0x408f400000000000, 0x408f400000000000, 0x407f400000000000,
         0x408f400000000000, // equity

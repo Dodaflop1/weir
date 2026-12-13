@@ -9,10 +9,14 @@ same code runs on the old and the new version. The data are integer random
 walks over 1024, the same bits on every machine, and a program with ``log`` /
 ``exp`` / ``pow`` (each platform's libm) records only its texts.
 ``tests/fixtures/timeframes_compat.json`` holds the result on main before
-LUC-72 (generated once, never regenerated):
+LUC-72 (generated once, and once more by LUC-137, below):
 
     git checkout 237db86   # main before LUC-72
     python scripts/build_engine.py && python tests/timeframes_compat.py > tests/fixtures/timeframes_compat.json
+
+LUC-137 recorded it again on ``237db86`` with ``timeframes_compat._sha`` writing every NaN as the positive
+quiet NaN, as outputs now are (CHANGELOG, "Every NaN a signal outputs is the same NaN"): only
+``signal1``'s two output digests changed, its output being ``-x`` of a NaN.
 
 It covers the random signals of ``test_guarantees`` (plain, with time windows
 on a timestamp input, ticked) and every strategy of ``two_exits_compat``.
@@ -41,9 +45,14 @@ N_SIGNALS = 120
 
 
 def _sha(x) -> str:
+    """A text's digest, or an array's with every NaN made the positive quiet NaN first, as ``operators_compat``'s
+    (LUC-137): which NaN an operation returns is the platform's and the compiler's. Outputs now write every NaN as
+    that one, so the step changes nothing here; on the commits the fixtures were recorded on, it does (``signal1``)."""
     if isinstance(x, str):
         return hashlib.sha256(x.encode()).hexdigest()
-    return hashlib.sha256(np.ascontiguousarray(np.asarray(x, dtype=np.float64)).tobytes()).hexdigest()
+    a = np.asarray(x, dtype=np.float64)
+    a = np.where(np.isnan(a), np.nan, a)
+    return hashlib.sha256(np.ascontiguousarray(a).tobytes()).hexdigest()
 
 
 def _cols(seed, T=300):

@@ -7,6 +7,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::cs::{plant, Bug};
+use crate::panel_tests::same;
 use crate::{EventColumns, PanelStream, Program, Stream, TickError};
 
 const H: f64 = 3_600_000_000.0;
@@ -19,10 +20,6 @@ fn golden(name: &str) -> String {
 
 fn hex(s: &str) -> f64 {
     f64::from_bits(u64::from_str_radix(s, 16).unwrap())
-}
-
-fn same(a: f64, b: f64) -> bool {
-    (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits()
 }
 
 /// A `.events` file: per input, `(lane, values)` in the table's order (`values`: `known_at`, then the rest).

@@ -53,6 +53,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import weir  # noqa: E402
+from test_guarantees import same  # noqa: E402
 from weir import Duration, Price, Ratio, Time, WeirError, engine_py, signal  # noqa: E402
 from weir import snapshot as snap  # noqa: E402
 from weir.compiler import Signal  # noqa: E402
@@ -69,10 +70,6 @@ SEC = 1_000_000
 
 
 # --- helpers ------------------------------------------------------------------------
-def bits_equal(a, b) -> bool:
-    """Bit for bit, every NaN equal."""
-    a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
-    return a.shape == b.shape and bool(np.all((np.isnan(a) & np.isnan(b)) | (a.view(np.int64) == b.view(np.int64))))
 
 
 def zeros_equal(a, b) -> bool:
@@ -234,11 +231,11 @@ def check_against_pandas(got, want, x, n, t=None, label=""):
             check(zeros_equal(g, w), f"{label} {key}: {first_difference(g, w)}")
             continue
         unfused, fused = linear_reference(x, n, QS[int(key[1:key.index("_")])], t)
-        check(bits_equal(g, unfused), f"{label} {key} (unfused reference): {first_difference(g, unfused, bits_equal)}")
+        check(same(g, unfused), f"{label} {key} (unfused reference): {first_difference(g, unfused, same)}")
         w = np.asarray(w, dtype=np.float64)
-        same = (np.isnan(g) & np.isnan(w)) | (g == w)
+        equal = (np.isnan(g) & np.isnan(w)) | (g == w)
         fma = w == fused
-        check(bool(np.all(same | fma)), f"{label} {key}: pandas is neither Weir's value nor the fused one: "
+        check(bool(np.all(equal | fma)), f"{label} {key}: pandas is neither Weir's value nor the fused one: "
                                          f"{first_difference(g, w)}")
 
 
@@ -282,7 +279,7 @@ def check_zero_signs(seed=0, T=400):
         got = backtest(sig, x, np.zeros(T))
         for key, (mode, q) in cases.items():
             want = brute_force_orders(x, n, q, E_MODES.index(mode))
-            check(bits_equal(got[key], want), f"n={n} {key}: {first_difference(got[key], want, bits_equal)}")
+            check(same(got[key], want), f"n={n} {key}: {first_difference(got[key], want, same)}")
 
 
 def nearest_rank_index(q, k) -> int:
@@ -579,9 +576,9 @@ def check_batch_equals_live(n=N_PROGRAMS // 3):
         k = len(sig.ir.outputs)
         ticks = np.array([list(r.values()) if isinstance(r, dict) else [r] for r in rows],
                          dtype=np.float64).reshape(len(rows), k).T
-        check(bits_equal(hist, ticks), f"{sig.name}: backtest != live\n{sig.explain()}")
+        check(same(hist, ticks), f"{sig.name}: backtest != live\n{sig.explain()}")
         fed = mat(sig, quiet(sig.live(engine=ENGINE).warmup, **cols))
-        check(bits_equal(hist, fed), f"{sig.name}: backtest != warmup")
+        check(same(hist, fed), f"{sig.name}: backtest != warmup")
 
 
 def check_no_lookahead(n=N_PROGRAMS // 3):
@@ -596,9 +593,9 @@ def check_no_lookahead(n=N_PROGRAMS // 3):
                    "b": np.concatenate([cols["b"][:k], rng.normal(0, 50, T - k)]), "t": cols["t"]}
         before = mat(sig, quiet(sig.backtest, cols, engine=ENGINE))
         after = mat(sig, quiet(sig.backtest, changed, engine=ENGINE))
-        check(bits_equal(before[:, :k], after[:, :k]), f"{sig.name}: future data changed a past output")
+        check(same(before[:, :k], after[:, :k]), f"{sig.name}: future data changed a past output")
         prefix = mat(sig, quiet(sig.backtest, {c: v[:k] for c, v in cols.items()}, engine=ENGINE))
-        check(bits_equal(before[:, :k], prefix), f"{sig.name}: a prefix's outputs differ")
+        check(same(before[:, :k], prefix), f"{sig.name}: a prefix's outputs differ")
 
 
 def split_mismatch(sig, cols, k) -> str | None:
@@ -615,7 +612,7 @@ def split_mismatch(sig, cols, k) -> str | None:
         return "the restored stream's snapshot differs from the one it came from"
     if k < T:
         out_c = mat(sig, quiet(c.warmup, **{n: v[k:] for n, v in cols.items()}))
-        if not bits_equal(out_a[:, k:], out_c):
+        if not same(out_a[:, k:], out_c):
             return f"outputs after the split differ (k={k})"
     if T and a.state_bytes() != c.state_bytes():
         return f"final snapshots differ (k={k})"
@@ -676,14 +673,14 @@ class Oracles(unittest.TestCase):
         x = grid_data(4, 300)
         s = pl.Series(x).fill_nan(None)
         got = backtest(order_signal(5, False), x, np.zeros(300))
-        same = lambda key, v: self.assertTrue(zeros_equal(got[key], v.fill_null(np.nan).to_numpy()), key)  # noqa: E731
-        same("median", s.rolling_median(5, min_samples=5))
+        agrees = lambda key, v: self.assertTrue(zeros_equal(got[key], v.fill_null(np.nan).to_numpy()), key)  # noqa: E731
+        agrees("median", s.rolling_median(5, min_samples=5))
         for j, q in enumerate(QS):
             for mode in ("linear", "lower", "higher", "midpoint"):
-                same(f"q{j}_{mode}", s.rolling_quantile(q, interpolation=mode, window_size=5, min_samples=5))
+                agrees(f"q{j}_{mode}", s.rolling_quantile(q, interpolation=mode, window_size=5, min_samples=5))
         if hasattr(s, "rolling_rank"):
             for method in ("average", "min", "max"):
-                same(f"rank_{method}_True_False", s.rolling_rank(5, method=method, min_samples=5))
+                agrees(f"rank_{method}_True_False", s.rolling_rank(5, method=method, min_samples=5))
 
     def test_a_selected_zero_follows_total_order(self):
         check_zero_signs()
@@ -721,7 +718,7 @@ class HandCases(unittest.TestCase):
         return backtest(sig, x, y, None if t is None else np.asarray(t, dtype=np.float64))["out"]
 
     def assertSeries(self, got, want):
-        self.assertTrue(bits_equal(got, want), f"{list(got)} != {want}")
+        self.assertTrue(same(got, want), f"{list(got)} != {want}")
 
     def assertNear(self, got, want, tol=4e-16):
         """NaN exactly where ``want`` is; elsewhere within ``tol`` relative (Welford's updates round)."""
@@ -782,7 +779,7 @@ class HandCases(unittest.TestCase):
                             (lambda a, b: weir.rolling_corr(a, b, 10), NAN),
                             (lambda a, b: weir.rolling_cov(a, b, 10), 0.0)):
             got = self.run1(build, x, y)
-            self.assertTrue(bits_equal(got[22:], [want] * 12), list(got[20:]))
+            self.assertTrue(same(got[22:], [want] * 12), list(got[20:]))
         # a time window: x holds at 5 from the fourth tick; the 4s window holds only 5s from t = 7s
         t = [T0 + s * SEC for s in range(12)]
         xs = [1.0, 2.0, 4.0] + [5.0] * 9
@@ -894,7 +891,7 @@ class Guarantees(unittest.TestCase):
             one = df.xs(inst, level="inst")
             alone = s.backtest({"a": one["a"].to_numpy(), "b": one["b"].to_numpy(),
                                 "t": one.index.to_numpy().astype("datetime64[us]").astype(np.int64).astype(float)})
-            self.assertTrue(bits_equal(panel.xs(inst, level="inst").to_numpy(), alone.to_numpy()), inst)
+            self.assertTrue(same(panel.xs(inst, level="inst").to_numpy(), alone.to_numpy()), inst)
 
     def test_on_a_timeframe(self):
         """`rolling_median(day.last(close), 5)` is a median of 5 completed days' closes; `on=` too."""
@@ -916,7 +913,7 @@ class Guarantees(unittest.TestCase):
         self.assertTrue(zeros_equal(res["on"].to_numpy()[95::96], daily.rolling(3).rank().to_numpy()))
         live = s.live()
         rows = [live.update(c, t) for c, t in zip(close, us)]
-        self.assertTrue(bits_equal(pd.DataFrame(rows).to_numpy(), res.to_numpy()))
+        self.assertTrue(same(pd.DataFrame(rows).to_numpy(), res.to_numpy()))
 
 
 class FrontEnd(unittest.TestCase):
@@ -1108,7 +1105,7 @@ class Engines(unittest.TestCase):
             self.assertTrue(zeros_equal(res["med"], pd.Series(x).rolling(3).median()))
             live = s.live(engine=engine)
             rows = pd.DataFrame([live.update(a, b) for a, b in zip(x, y)])
-            self.assertTrue(bits_equal(rows.to_numpy(), res.to_numpy()))
+            self.assertTrue(same(rows.to_numpy(), res.to_numpy()))
         self.assertEqual({k.rsplit(".", 1)[-1] for k in s._programs}, {"engine_rust", "python"})
 
     def test_save_writes_ir_14(self):
@@ -1132,7 +1129,7 @@ class Engines(unittest.TestCase):
             s.save(path)
             with open(path, encoding="utf-8") as f:
                 prog = engine_rust.RustProgram(s.ir, f.read())
-        self.assertTrue(bits_equal(prog.batch([x, y]), mat(s, s.backtest(x=x, y=y, engine="python"))))
+        self.assertTrue(same(prog.batch([x, y]), mat(s, s.backtest(x=x, y=y, engine="python"))))
 
     def test_timeframes_and_rolling_ops_are_ir_14(self):
         """IR 14 is the highest version a program needs: one with a timeframe (IR 12, or 13 with `fresh`) and an
@@ -1176,7 +1173,7 @@ class Engines(unittest.TestCase):
         df = pd.DataFrame({"open": c, "high": c + 1, "low": c - 1, "close": c})
         py, rs = s.backtest(df, engine="python"), s.backtest(df, engine="rust")
         self.assertGreater(len(py.trades), 0)
-        self.assertTrue(bits_equal(py.bars.to_numpy(dtype=np.float64), rs.bars.to_numpy(dtype=np.float64)))
+        self.assertTrue(same(py.bars.to_numpy(dtype=np.float64), rs.bars.to_numpy(dtype=np.float64)))
         self.assertTrue(s.saved_ir().startswith("weir-ir 14\n"))
 
     def test_sweeps_over_a_window(self):
@@ -1210,10 +1207,10 @@ def check_rust_equals_python(n=N_PROGRAMS):
         sig, cols = random_program(seed), random_columns(seed)
         py = mat(sig, quiet(sig.backtest, cols, engine="python"))
         rs = mat(sig, quiet(sig.backtest, cols, engine="rust"))
-        check(bits_equal(py, rs), f"{sig.name}: Rust != Python\n{sig.explain()}")
+        check(same(py, rs), f"{sig.name}: Rust != Python\n{sig.explain()}")
         if seed % 4 == 0 and len(cols["a"]):
             live = mat(sig, quiet(sig.live(engine="rust").warmup, **cols))
-            check(bits_equal(py, live), f"{sig.name}: Rust live != Python backtest")
+            check(same(py, live), f"{sig.name}: Rust live != Python backtest")
 
 
 def random_panel_frame(seed) -> pd.DataFrame:
@@ -1244,13 +1241,13 @@ def check_panels_rust_equals_python(n=N_PROGRAMS // 4):
                           .astype(np.float64))
         py = quiet(sig.backtest, frame, engine="python")
         rs = quiet(sig.backtest, frame, engine="rust")
-        check(bits_equal(np.asarray(py, dtype=np.float64), np.asarray(rs, dtype=np.float64)),
+        check(same(np.asarray(py, dtype=np.float64), np.asarray(rs, dtype=np.float64)),
               f"{sig.name}: panel Rust != Python")
         inst = frame.index.get_level_values(1)[0]
         one = frame.xs(inst, level=1)
         alone = quiet(sig.backtest, {c: one[c].to_numpy() for c in ("a", "b", "t")}, engine="rust")
         mine = np.asarray(rs, dtype=np.float64)[np.asarray(frame.index.get_level_values(1) == inst)]
-        check(bits_equal(mine.reshape(len(one), -1), mat(sig, alone).T), f"{sig.name}: lane {inst} != alone")
+        check(same(mine.reshape(len(one), -1), mat(sig, alone).T), f"{sig.name}: lane {inst} != alone")
         checked += 1
     check(checked > n // 2, f"only {checked} panels checked")
 
@@ -1274,7 +1271,7 @@ def check_snapshots_across_engines(n=N_PROGRAMS // 4):
                 check(other.state_bytes() == data, f"{sig.name}: {src} -> {dst} at {k}: the bytes differ")
                 if k < T:
                     rest = mat(sig, quiet(other.warmup, **{c: v[k:] for c, v in cols.items()}))
-                    check(bits_equal(out[:, k:], rest), f"{sig.name}: {src} -> {dst} at {k}: outputs differ")
+                    check(same(out[:, k:], rest), f"{sig.name}: {src} -> {dst} at {k}: outputs differ")
                 check(other.state_bytes() == full.state_bytes(), f"{sig.name}: {src} -> {dst} at {k}: final bytes")
 
 
@@ -1309,13 +1306,13 @@ class RustEqualsPython(unittest.TestCase):
                     "q": weir.rolling_quantile(close, "6h", 0.9, t=t, on=day)}
         cols = {"close": close, "t": us}
         py = mat(s, s.backtest(cols, engine="python"))
-        self.assertTrue(bits_equal(py, mat(s, s.backtest(cols, engine="rust"))))
-        self.assertTrue(bits_equal(py, mat(s, s.live(engine="rust").warmup(**cols))))
+        self.assertTrue(same(py, mat(s, s.backtest(cols, engine="rust"))))
+        self.assertTrue(same(py, mat(s, s.live(engine="rust").warmup(**cols))))
         for k in (100, 500, 1001):
             a = s.live(engine="python")
             a.warmup(close=close[:k], t=us[:k])
             b = weir.load_state(s, a.state_bytes(), engine="rust")
-            self.assertTrue(bits_equal(py[:, k:], mat(s, b.warmup(close=close[k:], t=us[k:]))), k)
+            self.assertTrue(same(py[:, k:], mat(s, b.warmup(close=close[k:], t=us[k:]))), k)
 
 
 @unittest.skipUnless(rust_built(), "the Rust engine is not built")
@@ -1423,7 +1420,7 @@ class PhaseOneSnapshot(unittest.TestCase):
             live = weir.load_state(g.v14_rolling, data, engine=engine)
             for i, (ins, want) in enumerate(rows):
                 got = np.array(list(quiet(live.update, *ins).values()))
-                self.assertTrue(bits_equal(got, want), f"{engine}: tick {i} after the snapshot")
+                self.assertTrue(same(got, want), f"{engine}: tick {i} after the snapshot")
 
     def test_the_golden_files_describe_the_program(self):
         """`v14_rolling.*` were written once from `rolling_golden_program`; its program and data still match."""
@@ -1440,8 +1437,8 @@ class PhaseOneSnapshot(unittest.TestCase):
         out = mat(g.v14_rolling, quiet(g.v14_rolling.backtest, dict(zip("tabpq", cols)), engine="python"))
         for i, line in enumerate(golden):
             ins, outs = line.split("->")
-            self.assertTrue(bits_equal([_unhex(v) for v in ins.split()], [c[i] for c in cols]), i)
-            self.assertTrue(bits_equal([_unhex(v) for v in outs.split()], out[:, i]), i)
+            self.assertTrue(same([_unhex(v) for v in ins.split()], [c[i] for c in cols]), i)
+            self.assertTrue(same([_unhex(v) for v in outs.split()], out[:, i]), i)
 
 
 def _unhex(v: str) -> float:
@@ -1491,7 +1488,7 @@ def check_counter_shift(start=2 ** 40, T=600):
         check(late.row == start, "the counter wasn't restored")
         a = [fresh.step(v, NAN) for v in y]
         b = [late.step(v, NAN) for v in y]
-        check(bits_equal(a, b), f"kind {kind}: the outputs depend on the counter's offset")
+        check(same(a, b), f"kind {kind}: the outputs depend on the counter's offset")
 
 
 def check_constant_by_sliding(seed=0):
@@ -1736,7 +1733,7 @@ def check_snapshot_splits_regression():
         b.warmup(y=y[:k])
         c = weir.load_state(s, b.state_bytes(), engine="python")
         out_c = mat(s, c.warmup(y=y[k:]))
-        check(bits_equal(out_a[:, k:], out_c), f"outputs after the split differ (k={k})")
+        check(same(out_a[:, k:], out_c), f"outputs after the split differ (k={k})")
 
 
 if __name__ == "__main__":

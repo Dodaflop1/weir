@@ -1,7 +1,7 @@
 # Expected output of v1_windows.weir-ir, written once by Weir's Python reference engine.
 # Never regenerate it: a change to these bits is a change to what saved programs compute.
 # One row per tick: each input's f64 bits, `->`, each output's f64 bits (16 hex digits).
-# Any NaN matches any NaN.
+# Outputs match bit for bit, NaNs included.
 40592e3f0f59bfbe 7ff8000000000000 -> 7ff8000000000000
 40593bee7dff5361 405b744f912df7c5 -> 7ff8000000000000
 40596648ca405342 405d78f7be2952e6 -> 7ff8000000000000

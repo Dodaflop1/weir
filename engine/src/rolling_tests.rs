@@ -243,6 +243,7 @@ fn check_brute_force() -> Option<String> {
             for i in n - 1..xs.len() {
                 let want = brute(&xs[i + 1 - n..=i], kind, q, interp, xs[i]);
                 let want = if kind == 2 && xs[i].is_nan() { f64::NAN } else { want };
+                let want = crate::kernels::output(want); // written as outputs are: every NaN as one NaN (LUC-137)
                 if !same(got[i], want) {
                     return Some(format!("n {n} kind {kind} q {q} interp {interp} at {i}: {} != {want}", got[i]));
                 }

@@ -162,6 +162,9 @@ mod stream;
 pub use event_api::{EventColumns, EventField, EventInput, EventPush, EventRowReason, GlobalEventReason, TakenEvent};
 pub use events::DEFAULT_EVENT_CAPACITY;
 pub use snapshot::SnapshotError;
+/// The bits every output NaN is written as (LUC-137): for the tests, not part of the API.
+#[doc(hidden)]
+pub use kernels::OUTPUT_NAN;
 
 use std::fmt;
 use std::path::Path;
@@ -440,11 +443,10 @@ impl Program {
     /// A program with no inputs runs for `out.len() / outputs().len()` ticks.
     ///
     /// Gives the same bits as feeding the rows one by one to a fresh
-    /// [`Stream`], except that a NaN may come out with the other sign bit (or
-    /// payload): where both operands of an operation are NaN, IEEE 754 leaves
-    /// which one propagates to the hardware, and the vectorised loops here
-    /// may take the other operand. Every NaN is still NaN, and every number
-    /// is the same bits. Timestamp inputs must not go backwards.
+    /// [`Stream`], NaNs included: every output NaN is written as the positive
+    /// quiet NaN (`f64::NAN`'s bits), whatever NaN the computation gave, in
+    /// every schedule and on every platform. Timestamp inputs must not go
+    /// backwards.
     ///
     /// ```
     /// use weir_signals::Program;
@@ -504,7 +506,7 @@ impl Program {
     ///   lane is absent.
     ///
     /// Gives the same bits as feeding the rows one by one to a fresh
-    /// [`PanelStream`], NaN signs aside (see [`Program::backtest`]). Each
+    /// [`PanelStream`], NaNs included (see [`Program::backtest`]). Each
     /// lane's timestamps must not go backwards.
     ///
     /// ```
@@ -929,7 +931,7 @@ impl Stream {
     pub fn update(&mut self, inputs: &[f64]) -> Result<f64, TickError> {
         self.accept(inputs)?;
         self.tick_row(inputs);
-        Ok(self.rows.value(self.first))
+        Ok(self.rows.output(self.first))
     }
 
     /// One accepted row; a program with event inputs first takes the visible events (design 0023, §3.3).
@@ -953,7 +955,7 @@ impl Stream {
         self.accept(inputs)?;
         self.tick_row(inputs);
         for (o, &i) in out.iter_mut().zip(&self.program.inner.ir.outputs) {
-            *o = self.rows.value(i);
+            *o = self.rows.output(i);
         }
         Ok(())
     }
@@ -987,7 +989,7 @@ impl Stream {
         let outputs = self.program.inner.ir.outputs.clone();
         self.feed(columns, t, |rows, i| {
             for (j, &node) in outputs.iter().enumerate() {
-                out[j * t + i] = rows.value(node);
+                out[j * t + i] = rows.output(node);
             }
         });
         Ok(())
@@ -1322,7 +1324,7 @@ impl PanelStream {
         let inner = &self.program.inner;
         for (lane, &p) in presence.iter().enumerate() {
             for (j, &node) in inner.ir.outputs.iter().enumerate() {
-                out[lane * k + j] = if p { self.rows.value(lane, node) } else { f64::NAN };
+                out[lane * k + j] = if p { self.rows.output(lane, node) } else { f64::NAN };
             }
         }
         Ok(())

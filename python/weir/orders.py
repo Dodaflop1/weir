@@ -34,7 +34,7 @@ from . import checks, engine_py, frames, panel
 from .relative import Tables, extend
 from .compiler import _STATE, MULTI_OUT, LiveSignal, Signal, _ast_loc, _engine
 from .diagnostics import Diagnostic, WeirError
-from .expr import Expr, report
+from .expr import Expr, adjusted_misplaced, report
 from .ticks import MAX_TICKS
 from .units import Bool, Category, Notional, Price, Ratio, Time, Volume, decimal_fraction, tick_text
 
@@ -871,6 +871,10 @@ class Strategy(Signal):
     """A compiled strategy. ``.backtest(...)`` returns a ``Result``; ``.live()``
     gives per-bar intents and expected fills."""
 
+    # design 0020, W0217: a position, and an entry waiting for the next bar (market or resting), sized and priced
+    # in the shares before a split or roll that takes effect on that bar
+    _EXPOSED = ("position", "next_entry")
+
     _decorator = "@strategy"  # how W0220 names the opt-in
     ENTRY_INPUT = "_entry"
     DELIST_INPUT = "_delist"
@@ -1039,12 +1043,20 @@ class Strategy(Signal):
                               "`quote_volume / close`"]))
                 return None
             volume = args[names.index("volume")]
+            if volume.ty.adjusted:
+                report(adjusted_misplaced("input `volume`", volume.ty, self._input_loc("volume"),
+                                          "capacity caps fills by the shares that traded (design 0021)"))
+                return None
             if volume.ty != Volume:
                 report(_diag(f"input `volume` must be a `Volume`, not `{volume.ty.name}`", self._input_loc("volume"),
                              "wrong unit", ["annotate it `volume: Volume`, in the instrument's units"]))
                 return None
         price = ohlc[0].ty
         for n, a in zip(OHLC, ohlc):
+            if a.ty.adjusted:
+                report(adjusted_misplaced(f"input `{n}`", a.ty, self._input_loc(n),
+                                          "the broker fills at the prices that traded"))
+                return None
             if a.ty != Price and a.ty.tick is None:
                 report(_diag(f"input `{n}` must be a `Price`, not `{a.ty.name}`", self._input_loc(n),
                              "wrong unit", []))
@@ -1110,6 +1122,9 @@ class Strategy(Signal):
             report(_diag(f"`{what}` must be a series or a number, not `{type(v).__name__}`", None, what, []))
             return None
         if v.ty.is_error:
+            return None
+        if v.ty.adjusted and v.ty.unadjusted() == ty:  # design 0020, D3: the broker trades what traded
+            report(adjusted_misplaced(f"`{what}`", v.ty, v.loc or self._input_loc(self._arg_names.get(id(v)))))
             return None
         ok = v.ty == ty or (ty == Ratio and v.ty == Bool and what == "entry")
         if not ok:
@@ -1514,6 +1529,7 @@ class Strategy(Signal):
         eng = _engine(engine, self.ir)
         out = self._run(layout, eng)
         self._data_warnings(layout)
+        self._adjust_warnings(layout, out)
         bars = self._shape(out, layout.index, native=False)
         kept = kept_prices(self, dict(zip([n for n, _ in self.inputs], layout.arrays)), layout, eng)
         res = Result(bars, self, prices=kept)

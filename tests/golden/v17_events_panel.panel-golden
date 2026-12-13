@@ -2,7 +2,7 @@
 # Four instruments with gaps, the third delisting early, the fourth listing late with four past reports.
 # Never regenerate it: a change to these bits is a change to what saved programs compute.
 # `lanes N rows T`, then one line per present cell, by row then lane:
-# `row lane: each input's f64 bits -> each output's f64 bits` (16 hex digits). Any NaN matches any NaN.
+# `row lane: each input's f64 bits -> each output's f64 bits` (16 hex digits). Outputs match bit for bit, NaNs included.
 lanes 4 rows 58
 0 0: 4318375c40848000 bffc000000000000 -> bff4400000000000 3ff5000000000000 4010000000000000 4009eb851eb851ec 4018851eb851eb86 3ff0000000000000 3ff0000000000000
 0 1: 4318375c40848000 bfe8000000000000 -> 3fe6800000000000 7ff8000000000000 3ff0000000000000 4009eb851eb851ec 4018851eb851eb86 3ff0000000000000 4008000000000000
