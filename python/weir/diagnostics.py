@@ -1012,3 +1012,89 @@ class EngineWarning(RuntimeWarning):
 
 def explain_error(code: str) -> str:
     return EXPLANATIONS.get(code.upper(), f"no explanation for {code}")
+
+
+# design 0037 (account rules): compile time W0236-W0239, runtime W0958-W0963
+EXPLANATIONS["W0236"] = """Account rules without a calendar.
+
+`AccountRules(calendar=...)` says what a trading day is (design 0037, D1): a
+firm resets its daily loss limit and its trade count at the exchange's
+session roll, not at midnight. For CME futures that is 17:00 Chicago time,
+so Sunday evening already belongs to Monday: `calendar="CMES"` (with
+`weir-signals[calendars]`) or `Calendar.session("America/Chicago", "17:00",
+"16:00")`. For crypto, `calendar="24/7"` with `tz=` (days from midnight to
+midnight in that zone). There is no default: a UTC default would be wrong for
+every futures account. A calendar that can't be built is reported here too."""
+
+EXPLANATIONS["W0237"] = """An account rule out of range, or a rule set with no rule.
+
+Amounts (`DailyLoss`, `MaxDrawdown`, `target`, `max_contracts`) are positive
+numbers in the account's currency. A daily loss limit at or above the
+drawdown never acts first; a `lock_at` below the starting balance less the
+drawdown can't be reached; `max_trades_per_day` and `min_days` are whole
+numbers; `max_day_share` is a fraction above 0 and at most 1; `flat_by` is
+`"HH:MM"` in the calendar's zone, inside its sessions, or
+`before_close(duration)`; `trail`, `basis`, `on_pass` and `path` take the
+values design 0037's §4 lists. A rule set needs at least one rule."""
+
+EXPLANATIONS["W0238"] = """Account rules on several instruments.
+
+Phase 1 of design 0037 evaluates one strategy on one instrument. Each sleeve
+as its own evaluation (`scope="sleeve"`) is its phase 3; one evaluation
+account across instruments needs the instruments to share one account inside
+a bar, a later phase (D8). Drop `sleeves=` and run one instrument."""
+
+EXPLANATIONS["W0239"] = """Account rules and the bar's length.
+
+A day closes on the first bar whose end reaches the session's end, and the
+flat-by rule flattens at the close of the last bar that ends by the flat-by
+time (design 0037, D1 and D6): both need the bar's length, so a strategy with
+account rules needs `bar=` (`bar="1h"`). With `flat_by=`, the bars must also
+be shorter than the calendar's shortest session."""
+
+EXPLANATIONS["W0958"] = """Runtime warning: the evaluation failed.
+
+A drawdown (or a daily loss with `fails=True`) reached its threshold, so the
+account was flattened and stopped for good (design 0037, D5). The warning
+gives the verdict line of `res.evaluation`: the day, its trading date, the
+rule and the bar. It is a warning so that a sweep over many settings can't
+miss a failure."""
+
+EXPLANATIONS["W0959"] = """Runtime warning: entries refused by the account rules.
+
+An entry was refused while the day was paused by the daily loss limit, in
+the flat-by window (from the bar that would end after the flat-by time to
+the next session), or once the day's entries reached `max_trades_per_day`
+(design 0037, D6). A resting entry that would have filled stays resting.
+Once the evaluation has failed, or passed with `on_pass="stop"`, entries are
+not counted. `rule_refused` marks the bars."""
+
+EXPLANATIONS["W0960"] = """Runtime warning: entries cut by `max_contracts`.
+
+An entry larger than `max_contracts` (in the strategy's own units, whatever
+the sizing rule) was cut to it, toward zero, before margin's cut (design
+0037, D6 and D7). It is never refused outright. `rule_cut` marks the
+bars."""
+
+EXPLANATIONS["W0961"] = """Runtime warning: bars the data can't order.
+
+A bar gives its high and low but not which came first. Weir takes the one
+nearer the open first, as TradingView does (design 0037, §3.4). On these bars
+the other order would change whether an account rule is reached:
+`rule_ambiguous` is 1 where Weir's path reaches a rule and the other order
+doesn't, and 2 where Weir's path misses a breach the other order reaches:
+there Weir says "survived" and the firm may say "failed". The warning counts
+both, and the second kind apart. `AccountRules(path="worst")` takes, on each
+bar, the order that reaches a rule if either does."""
+
+EXPLANATIONS["W0962"] = """Runtime warning: a position flattened late by the flat-by rule.
+
+The data had no bar ending at the flat-by time before this one (a gap), so
+the position was still open on a bar that ends after it, and was flattened
+at that bar's open (`flat_time`, design 0037, D6). `flat_gap` marks the
+bars."""
+
+EXPLANATIONS["W0963"] = """Runtime warning: the evaluation is still open.
+
+The data ended before any rule decided the evaluation: no failure, and no
+pass (design 0037, D10). `res.evaluation` says how far it got."""

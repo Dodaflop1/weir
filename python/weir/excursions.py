@@ -132,6 +132,7 @@ class _Walker:
         self.stepped = ~np.isnan(np.vstack(ohlc)).any(axis=0)
         self.br = engine_py.Broker(params, overflow=engine_py._Overflow())  # its level and mark arithmetic
         self.resting = self.br.entry_type != 0.0 or self.br.stop_type != 0.0
+        self.worst = getattr(self.br, "acct", False) and self.br.worst
 
     def units(self, x):
         """A price from the bars, in the broker's units (``_Impacts.units``)."""
@@ -148,7 +149,12 @@ class _Walker:
         return [math.nan] * len(LEVELS) if t == 0 else [self.units(v[t - 1]) for v in self.lv]
 
     def path(self, t):
-        return tv_path(self.o[t], self.h[t], self.l[t], self.c[t], self.ticked)
+        """Bar ``t``'s intrabar path; with account rules' ``path="worst"``, the other order on a bar where it took
+        it (design 0037, §3.4: ``rule_ambiguous`` 2)."""
+        p = tv_path(self.o[t], self.h[t], self.l[t], self.c[t], self.ticked)
+        if self.worst and self.col("rule_ambiguous")[t] == 2.0:
+            p = (p[0], p[2], p[1], p[3])
+        return p
 
     def check_marks(self) -> None:
         """The data is the result's: every bar the broker stepped has prices here, and every position's mark at a
@@ -221,6 +227,10 @@ class _Walker:
             return points
         if why in (engine_py.EXIT, engine_py.REVERSE, engine_py.REST):
             return points[:1]
+        if why == engine_py.FLAT_TIME:  # design 0037: at the close, or at the open after a gap
+            return points[:1] if self.col("flat_gap")[t] != 0.0 else points
+        if why == engine_py.ACCOUNT_EXIT:
+            return self._account_until(points, t, side)
         lv = self.levels(t)
         earlier = self._earlier_fills(t, slot)
         if why == engine_py.LIQUIDATION and earlier:
@@ -235,6 +245,24 @@ class _Walker:
         self.check_fill(t, raw)
         # a liquidation after the bar's entry may have fired on an extreme from before the fill (0022's rule)
         return _held_until(points, raw, past=why == engine_py.LIQUIDATION and bool(earlier))
+
+    def _account_until(self, points, t, side):
+        """An account rule's flatten (design 0037) at its price before costs (``rule_fill``): at the path's start,
+        else on the first segment that moves against the position through it, or at a segment's start (a level
+        an intraday trail raised past it)."""
+        raw = self.units(self.col("rule_fill")[t])
+        self.check_fill(t, raw)
+        if raw == points[0]:
+            return tuple(points[:1])
+        for k in range(len(points) - 1):
+            a, b = points[k], points[k + 1]
+            if (b < a) if side > 0.0 else (b > a):
+                if raw == a:
+                    return tuple(points[:k + 1])
+                if (b <= raw <= a) if side > 0.0 else (a <= raw <= b):
+                    return tuple(points[:k + 1]) + (raw,)
+        raise ValueError(f"excursions: the path {_plain(points)} never reaches the account flatten at {float(raw)!r}; "
+                         "this is a bug in Weir")
 
     def _entry_levels(self, e, side, raw) -> tuple:
         """The stop and target a position filled at bar ``e`` (``raw`` before costs) starts with, as the broker

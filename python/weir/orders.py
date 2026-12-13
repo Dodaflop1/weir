@@ -52,10 +52,15 @@ FLOAT_PRICES = frozenset(engine_py.IMPACT_OUTPUT_NAMES + engine_py.COST_VALUE_NA
 # design 0036 phase 2's columns, only on a broker with the management bit: the best price since the fill and the
 # breakeven floor (on a tick grid in ticks, converted at the outputs)
 MANAGEMENT_COLUMNS = engine_py.MANAGEMENT_OUTPUT_NAMES
-OWN_COLUMNS = frozenset(COST_COLUMNS + MANAGEMENT_COLUMNS)  # columns only the brokers with their bit have
+# design 0037's columns, only on a broker with account rules (``engine_py.ACCOUNT_OUTPUT_NAMES``): codes and counts,
+# money, and two prices (the account level and the flatten's price before costs, converted at the outputs)
+ACCOUNT_COLUMNS = engine_py.ACCOUNT_OUTPUT_NAMES
+ACCOUNT_TYPES = (Ratio, Ratio, Notional, Notional, Notional, Price, Ratio, Ratio, Ratio, Ratio, Ratio, Notional, Price)
+OWN_COLUMNS = frozenset(COST_COLUMNS + MANAGEMENT_COLUMNS + ACCOUNT_COLUMNS)  # only the brokers with their bit
 BROKER_TYPE = {**dict(zip(engine_py.BROKER_OUTPUTS, BROKER_TYPES)),
                **{n: Price for n in PERCENT_COLUMNS + MANAGEMENT_COLUMNS},
-               **dict(zip(SERIES_COLUMNS, (Price, Price, Ratio, Ratio, Ratio, Ratio, Ratio)))}
+               **dict(zip(SERIES_COLUMNS, (Price, Price, Ratio, Ratio, Ratio, Ratio, Ratio))),
+               **dict(zip(ACCOUNT_COLUMNS, ACCOUNT_TYPES))}
 # 15 outputs, 18 for a broker with a second exit slot (design 0016, D3), 22 with capacity (design 0021, D13)
 MULTI_OUT["broker"] = engine_py.broker_outputs
 ONE_EXIT = engine_py.ONE_EXIT_OUTPUTS
@@ -77,9 +82,10 @@ ACCOUNT_OUTPUTS = {"account_equity": "equity", "account_cash": "cash"}
 _STATE["broker"] = lambda params: (12 + engine_py.broker_capacity(params)  # 0021: and `exiting`
                                    + 4 * engine_py.broker_margin(params) + 6 * engine_py.broker_financing(params)
                                    + 2 * engine_py.broker_entry_orders(params)  # 0036: the stop level, the age
-                                   + 4 * engine_py.broker_management(params))  # 0036 phase 2: best, trail, floor
+                                   + 4 * engine_py.broker_management(params)  # 0036 phase 2: best, trail, floor
+                                   + 17 * engine_py.broker_account(params))  # 0037: the evaluation's state
 EXIT_REASONS = {1.0: "stop", 2.0: "target", 3.0: "exit", 4.0: "reverse", 5.0: "close", 6.0: "rest",
-                7.0: "liquidation"}
+                7.0: "liquidation", 8.0: "account", 9.0: "flat_time"}
 OHLC = ("open", "high", "low", "close")
 
 
@@ -866,8 +872,8 @@ class Strategy(Signal):
 
     def __init__(self, fn, name=None, *, fills="tradingview", size=None, costs=None, capital=10_000.0,
                  sleeves=None, capacity=None, margin=None, borrow_pct=None, cash_pct=None, funding_pct=None,
-                 funding_every=None, bar=None, annotation_locals=None, restated=None, _entries_from_data=False,
-                 _resolved_signature=None, _cost_scale=1.0):
+                 funding_every=None, bar=None, account_rules=None, annotation_locals=None, restated=None,
+                 _entries_from_data=False, _resolved_signature=None, _cost_scale=1.0):
         if capacity is not None and not isinstance(capacity, Capacity):
             raise TypeError(f"capacity must be a Capacity(...) or None, not {type(capacity).__name__}")
         self.capacity = capacity
@@ -883,6 +889,8 @@ class Strategy(Signal):
         self._funding_used = funding_pct is not None  # constant funding, or (once traced) an Orders(funding=) series
         self._time_name = None
         self._no_clock = False  # set when `bar=` was given but nothing reads the clock (see below)
+        self.account_rules = account_rules  # design 0037: compiled into the broker's account block by `_broker`
+        self._account_params = None
         self._entries_from_data = _entries_from_data
         self._resolved_signature = _resolved_signature
         if sleeves is not None:
@@ -913,7 +921,7 @@ class Strategy(Signal):
             self._costs_clock = True
             super().__init__(fn, name, annotation_locals=annotation_locals, restated=restated)
         if self.bar is not None and self._financing_params is None and self._time_name == self.TIME_INPUT \
-                and not _has_timetable(self.costs_used):
+                and not _has_timetable(self.costs_used) and self.account_rules is None:
             # `bar=` alone, and the rules return no `funding=`: nothing is charged, so the program is today's
             # (no hidden clock, no financing block): compile it again without the clock
             self._no_clock, self._time_name = True, None
@@ -1236,6 +1244,20 @@ class Strategy(Signal):
             # rule says, NaN included (LUC-64)
             moc = delist if not moc_given else delisting_wins(delist, moc)
             moc_given = True
+        account = None
+        if self.account_rules is not None:  # design 0037: the account block (§5.1)
+            if self.capacity is not None:
+                report(_diag("account rules with `capacity=` are not supported yet", None, "capacity",
+                             ["phase 1 of design 0037 runs account rules without capacity: a capped exit would leave "
+                              "a rest on the account level's path; drop `capacity=`"]))
+                return None
+            from .account_rules import compile_rules
+            account, diags = compile_rules(self.account_rules, self.sleeve, self.bar, self.sleeves)
+            for d in diags:
+                report(d)
+            if account is None:
+                return None
+            self._account_params = account
         c, s = self.costs_used, self.size
         params = (policy, s.mode, s.value, s.point_value, self.sleeve, adv,
                   c.commission_pct / 100.0, c.commission_per_unit, c.commission_per_order,
@@ -1252,7 +1274,8 @@ class Strategy(Signal):
                  | (engine_py.FLAG_ENTRY_ORDERS if stop_type != 0.0 or expire != 0.0 or cancel is not None else 0)
                  | (engine_py.FLAG_PERCENT_COSTS if percent else 0)
                  | (engine_py.FLAG_MANAGEMENT if fill_bar or trailing or be_stop else 0)
-                 | (engine_py.FLAG_COST_SERIES if series else 0))
+                 | (engine_py.FLAG_COST_SERIES if series else 0)
+                 | (engine_py.FLAG_ACCOUNT if account is not None else 0))
         if flags:
             # design 0021 (D13) and 0022 (§5.1): the tick pair always (0 0 off a grid), the flag word, then each
             # set bit's params in bit order: capacity (max participation, k, the open reference), margin
@@ -1262,7 +1285,7 @@ class Strategy(Signal):
             # slippage and half spread a tick grid rounds with them), trade management (design 0036 phase 2:
             # fill-bar brackets, the trail flag, the activation level's mode, breakeven-moves-the-stop, the
             # offset's mode), cost series (design 0039, phase 2: the scale, max_age, then each of slippage, half
-            # spread and their percents' kind and timetable)
+            # spread and their percents' kind and timetable), account rules (design 0037: `engine_py.ACCOUNT_PARAMS`)
             if price.tick is None:
                 params += (0, 0)
             params += (flags,)
@@ -1272,7 +1295,8 @@ class Strategy(Signal):
                                (engine_py.FLAG_ENTRY_ORDERS, entry_block),
                                (engine_py.FLAG_PERCENT_COSTS, percent),
                                (engine_py.FLAG_MANAGEMENT, management_block),
-                               (engine_py.FLAG_COST_SERIES, series["params"] if series else ())):
+                               (engine_py.FLAG_COST_SERIES, series["params"] if series else ()),
+                               (engine_py.FLAG_ACCOUNT, account)):
                 if flags & bit:
                     params += tuple(block)
         order_args = ()
@@ -1282,6 +1306,8 @@ class Strategy(Signal):
             order_args += (act, off)
         if series:
             order_args += series["args"]
+        if flags & engine_py.FLAG_ACCOUNT:
+            order_args += (t,)  # the bar's own time: the day roll and the flat-by rule read it
         # "reverse" with a market-on-close argument: a second exit slot (design 0016, D3); each flag adds outputs
         names = engine_py.broker_output_names(params)
         types = tuple(price if BROKER_TYPE[n] == Price and n not in FLOAT_PRICES else BROKER_TYPE[n] for n in names)
@@ -1436,7 +1462,7 @@ class Strategy(Signal):
         if self.sleeves:
             inputs = inputs + [(self.DELIST_INPUT, Bool)]
         if self._financing_params is not None or (self.bar is not None and not self._no_clock) or \
-                self._costs_clock or _has_timetable(self.costs):
+                self._costs_clock or _has_timetable(self.costs) or self.account_rules is not None:
             # design 0022: the broker accrues on the clock: the strategy's own Time input, else a hidden one
             # (the frame's DatetimeIndex, the panel's timestamps, the live panel's `t`). With `bar=` alone, the
             # clock is provisional: `__init__` drops it if the rules return no `funding=`
@@ -1455,8 +1481,9 @@ class Strategy(Signal):
         return Strategy(self.fn, f"{self.name}_entries", fills=self.fills, size=self.size, costs=self.costs,
                         capital=self.capital, sleeves=self.sleeves, capacity=self.capacity, margin=self.margin,
                         borrow_pct=self.borrow_pct, cash_pct=self.cash_pct, funding_pct=self.funding_pct,
-                        funding_every=self.funding_every, bar=self.bar, restated=self._restated_arg,
-                        _entries_from_data=True, _resolved_signature=self._resolved_signature)
+                        funding_every=self.funding_every, bar=self.bar, account_rules=self.account_rules,
+                        restated=self._restated_arg, _entries_from_data=True,
+                        _resolved_signature=self._resolved_signature)
 
     def _trace(self, args, ret_ty, where):
         out, diags = super()._trace(args, ret_ty, where)
@@ -1515,6 +1542,9 @@ class Strategy(Signal):
         if self.margin is not None or self._financing_params is not None:
             _warn_margin(self, res.margin, stacklevel)
             _warn_bar_spacing(self, res._times_us(), stacklevel)
+        if self._account_params is not None:
+            from .account_rules import warn
+            warn(self, res.bars, stacklevel)
 
     def _read(self, data, cols):
         if self.sleeves and self.DELIST_INPUT not in cols and not _has_column(data, self.DELIST_INPUT):
@@ -1588,7 +1618,7 @@ class Strategy(Signal):
 
 def strategy(fn=None, *, name=None, fills="tradingview", size=None, costs=None, capital=10_000.0, sleeves=None,
              capacity=None, margin=None, borrow_pct=None, cash_pct=None, funding_pct=None, funding_every=None,
-             bar=None, restated=None):
+             bar=None, account_rules=None, restated=None):
     """Compile a function returning ``Orders`` into a strategy.
 
     ``size``: ``units(n)`` (default 1), ``contracts(n, point_value=)``,
@@ -1618,6 +1648,13 @@ def strategy(fn=None, *, name=None, fills="tradingview", size=None, costs=None, 
     needed by any funding). Without margin or financing (the default) the
     account can go below zero and holding costs nothing, as before.
 
+    ``account_rules``: an ``AccountRules`` (design 0037, ``weir.account_rules``):
+    a prop firm's evaluation rules (a daily loss limit, a trailing drawdown,
+    contract and trade limits, a flat-by time, a profit target), enforced by
+    the broker on the bar's path; ``res.evaluation`` gives the verdict. Needs
+    ``bar=``; one instrument, no sleeves; the Python engine only until the
+    design's phase 2.
+
     ``restated="allow"``: rules may read a ``vintage="restated"`` event
     table (design 0023, D6), for research only: the result is marked
     (``Result.restated``, ``stats()``), and ``save()`` refuses it (W0221)."""
@@ -1628,7 +1665,7 @@ def strategy(fn=None, *, name=None, fills="tradingview", size=None, costs=None, 
             return Strategy(f, name, fills=fills, size=size, costs=costs, capital=capital, sleeves=sleeves,
                             capacity=capacity, margin=margin, borrow_pct=borrow_pct, cash_pct=cash_pct,
                             funding_pct=funding_pct, funding_every=funding_every, bar=bar,
-                            annotation_locals=annotation_locals, restated=restated)
+                            account_rules=account_rules, annotation_locals=annotation_locals, restated=restated)
         except WeirError as e:
             raise e.with_traceback(None) from None
 
@@ -2916,6 +2953,17 @@ class Result(Tables):
             self._margin = margin_summary([self.bars], times)
         return self._margin
 
+    @property
+    def evaluation(self):
+        """Design 0037's report for a strategy with account rules (``weir.account_rules.EvaluationReport``): the
+        verdict, its day, date, rule and bar, and ``days``, one row per trading day; None without account rules."""
+        if self.strategy._account_params is None:
+            return None
+        if not hasattr(self, "_evaluation"):
+            from .account_rules import EvaluationReport
+            self._evaluation = EvaluationReport(self.bars, self.strategy, self.strategy._account_params)
+        return self._evaluation
+
     def _times_us(self) -> list:
         import pandas as pd
         index = self.bars.index
@@ -3125,13 +3173,21 @@ class Step:
     level, ratio}``: the equity and the requirement at this close, the
     liquidation level for the next bar, and ``equity / maintenance`` (the
     "margin ratio" a venue shows; NaN when flat); else None. A liquidation
-    is an expected fill of kind ``"liquidation"``."""
+    is an expected fill of kind ``"liquidation"``. With ``account_rules=``
+    (design 0037, D12), ``evaluation`` is ``{state, day, day_pnl,
+    daily_floor, dd_threshold, level}`` at this close (the state's name, the
+    day number, the day's P&L, the two thresholds in force, and the account
+    level for the next bar); else None. An account rule's flatten is an
+    expected fill of kind ``"account"``, the flat-by flatten of kind
+    ``"flat_time"``, and a breach at the close an intent to flatten at the
+    next open with reason ``"account"``."""
     values: dict
     intents: list
     expected_fills: list
     on_close: list
     unfilled: list = field(default_factory=list)
     margin: dict | None = None
+    evaluation: dict | None = None
 
     def __getitem__(self, k):
         return self.values[k]
@@ -3174,7 +3230,11 @@ def intents(v: dict, cap=None) -> list:
         if not math.isnan(v["entry_bars_left"]):
             order["expires_after"] = int(v["entry_bars_left"])
         out.append({**order, "reason": "entry", **level})
-    if v["next_exit"] == 1.0:
+    flatten = v["position"] != 0.0 and v.get("eval_event", 0.0) in (engine_py.EV_DAILY, engine_py.EV_DRAWDOWN)
+    if flatten:  # design 0037: a breach at this close (financing) flattens at the next open, before anything else
+        out.append({"type": "market", "side": -1 if v["position"] > 0 else 1, "qty": abs(v["position"]),
+                    "reason": "account"})
+    elif v["next_exit"] == 1.0:
         more = {} if cap is None else {"qty": abs(v["position"]), **extra}
         out.append({"type": "market", "side": -1 if v["position"] > 0 else 1, "reason": "exit", **more})
     elif v["position"] != 0.0:
@@ -3183,12 +3243,21 @@ def intents(v: dict, cap=None) -> list:
             if not math.isnan(v[kind]):
                 out.append({"type": "stop" if kind == "stop" else "limit", "side": close_side, "price": v[kind],
                             "qty": abs(v["position"]), "reason": kind, **level})
+        if not math.isnan(v.get("rule_level", math.nan)):  # design 0037: the account level, an always-active stop
+            out.append({"type": "stop", "side": close_side, "price": v["rule_level"], "qty": abs(v["position"]),
+                        "reason": "account"})
     return out
 
 
 def on_close(v: dict) -> list:
-    """The market-on-close order for this bar's close: flatten any position."""
-    return [{"type": "market_on_close", "reason": "close"}] if v["on_close"] == 1.0 else []
+    """The market-on-close order for this bar's close: flatten any position. With account rules (design 0037,
+    D6), the flat-by flatten at this close (decided from the clock: the next bar would end after the flat-by
+    time) is one too, with reason ``"flat_time"``."""
+    out = [{"type": "market_on_close", "reason": "close"}] if v["on_close"] == 1.0 else []
+    flat = v.get("exit_reason") == engine_py.FLAT_TIME or v.get("exit2_reason") == engine_py.FLAT_TIME
+    if flat and v.get("flat_gap") == 0.0:  # not the flatten at the open after a gap (W0962)
+        out.append({"type": "market_on_close", "reason": "flat_time"})
+    return out
 
 
 def fills(v: dict, capacity=False, adverse=False) -> list:
@@ -3276,10 +3345,19 @@ def margin_view(v: dict) -> dict:
     return {"equity": v["equity"], "maintenance": req, "level": v["liq_price"], "ratio": ratio}
 
 
+def evaluation_view(v: dict) -> dict:
+    """``Step.evaluation`` (design 0037, D12) from one bar's columns."""
+    return {"state": engine_py.ACCOUNT_STATES.get(v["eval_state"], "?"), "day": int(v["eval_day"]),
+            "day_pnl": v["day_pnl"], "daily_floor": v["daily_floor"], "dd_threshold": v["dd_threshold"],
+            "level": v["rule_level"]}
+
+
 def _step(strategy, v: dict) -> "Step":
     """A ``Step`` from one bar's padded columns."""
     m = margin_view(v) if strategy.margin is not None else None
     adverse = strategy.ir.percent_costs or strategy.ir.cost_series
+    if strategy._account_params is not None:
+        return Step(v, intents(v), fills(v, adverse=adverse), on_close(v), margin=m, evaluation=evaluation_view(v))
     if strategy.capacity is None:
         return Step(v, intents(v), fills(v, adverse=adverse), on_close(v), margin=m)
     cap = strategy._capacity_params[0]
