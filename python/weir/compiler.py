@@ -106,10 +106,20 @@ OPERATORS_IR_VERSION = 20
 # program, the nodes run once per event) and the `ev` read in the main program
 # (`evper` in an event program). A program with an event input is written as
 # IR 17, with declaration lines, by `save()` and by `to_text()` alike, unless
-# it has a feature of a later version (IR 19, 20); every other program keeps its
+# it has a feature of a later version (IR 19, 20, 21); every other program keeps its
 # version and its text. A program with an event input names its saved text in
 # snapshots (`program_text()`), as every saved program does.
 EVENTS_IR_VERSION = 17
+
+# IR 21 adds brokers with percent costs (design 0039, phase 1): bit 8 of the
+# `broker` line's flag word, four params (the slippage and half-spread
+# fractions, the off-grid constant slippage and half spread on a tick grid), no
+# arg, and one output per slot (`entry_adverse`, `exit_adverse`, and
+# `exit2_adverse` on a broker with two exit slots). A program with such a
+# broker is written as IR 21, with declaration lines, by `save()` and by
+# `to_text()` alike, whatever else it has (design 0040's operators included);
+# every other program keeps its version and its text.
+PERCENT_COSTS_IR_VERSION = 21
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -309,11 +319,14 @@ class IR:
         with an operator of design 0019 (``rolling_median``, ``rolling_corr``,
         ...) is IR 14, one with a capacity broker (design 0021) IR 15, one
         with margin or financing (design 0022) IR 16, one with stop entries,
-        expiry or cancel (design 0036) IR 19, and one with an operator of
-        design 0040 (``%``, ``round``, ``valuewhen``, ...) IR 20, and one with
-        an event input (design 0023) IR 17 (unless it has a feature of IR 19
-        or 20), each with declaration lines, whatever else it has."""
-        if self.operators_0040:
+        expiry or cancel (design 0036) IR 19, one with an operator of design
+        0040 (``%``, ``round``, ``valuewhen``, ...) IR 20, one with percent
+        costs (design 0039) IR 21, and one with an event input (design 0023)
+        IR 17 (unless it has a feature of IR 19, 20 or 21), each with
+        declaration lines, whatever else it has."""
+        if self.percent_costs:
+            lines = [f"weir-ir {PERCENT_COSTS_IR_VERSION}", *self.declarations()]
+        elif self.operators_0040:
             lines = [f"weir-ir {OPERATORS_IR_VERSION}", *self.declarations()]
         elif self.entry_orders:
             lines = [f"weir-ir {ENTRY_ORDERS_IR_VERSION}", *self.declarations()]
@@ -489,6 +502,11 @@ class IR:
     def entry_orders(self) -> bool:
         """Whether the program has a broker with stop entries, expiry or cancel (design 0036; IR 19)."""
         return any(n.op == "broker" and engine_py.broker_entry_orders(n.params) for n in self.walk())
+
+    @cached_property
+    def percent_costs(self) -> bool:
+        """Whether the program has a broker with percent slippage or half spread (design 0039; IR 21)."""
+        return any(n.op == "broker" and engine_py.broker_percent_costs(n.params) for n in self.walk())
 
     @cached_property
     def two_exits(self) -> bool:
@@ -1427,11 +1445,13 @@ class Signal:
         (``rolling_median``, ``rolling_corr``, ...) IR 14, a strategy with
         ``capacity=`` (design 0021) IR 15, one with margin or financing
         (design 0022) IR 16, one with an event input (design 0023) IR 17, one
-        with stop entries, expiry or cancel (design 0036) IR 19 and one with an
-        operator of design 0040 (``%``, ``round``, ``valuewhen``, ...) IR 20,
-        whatever else they have; every other program is IR 7."""
+        with stop entries, expiry or cancel (design 0036) IR 19, one with an
+        operator of design 0040 (``%``, ``round``, ``valuewhen``, ...) IR 20
+        and one with percent costs (design 0039) IR 21, whatever else they
+        have; every other program is IR 7."""
         self._check_saveable()
-        version = (OPERATORS_IR_VERSION if self.ir.operators_0040
+        version = (PERCENT_COSTS_IR_VERSION if self.ir.percent_costs
+                   else OPERATORS_IR_VERSION if self.ir.operators_0040
                    else ENTRY_ORDERS_IR_VERSION if self.ir.entry_orders
                    else EVENTS_IR_VERSION if self.ir.events
                    else MARGIN_IR_VERSION if self.ir.margin
@@ -1744,7 +1764,7 @@ class LiveSignal(EventsMixin):
         an event input takes each input's table by name, as ``backtest`` does: each
         event is pushed just before the first row whose end reaches it, the rest
         after the last row."""
-        out, index = self._feed(data, cols)
+        out, index, _ = self._feed(data, cols)
         return out[0] if self.signal.output_names is None else self.signal._shape(out, index)
 
     @property
@@ -1784,7 +1804,7 @@ class LiveSignal(EventsMixin):
             for (n, ty), arr in zip(self.signal.inputs, arrays):
                 self._log[n] += ticks.prices(arr, ty.tick).tolist() if ty.tick is not None else list(map(float, arr))
             self._sync()
-        return out, index
+        return out, index, arrays
 
 
 def signal(fn=None, *, name: str | None = None):

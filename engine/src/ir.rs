@@ -41,21 +41,22 @@ use crate::stream::run_row;
 /// set, three more params and args, and 22 outputs. IR 16 is IR 15 plus
 /// margin and financing brokers (design 0022, `broker::MARGIN_VERSION`): bits
 /// 2 and 3 of the flag word, each with its params, args and outputs. IR 17
-/// and 18 are reserved for other designs (event inputs, design 0023; adjusted
-/// prices, design 0020) and refused as unsupported versions (`RESERVED_VERSIONS`).
-/// IR 19 adds brokers with entry orders (design 0036, phase 1,
+/// adds event inputs (design 0023, phase 3, `EVENTS_VERSION`): `event`,
+/// `field` and `evprog` lines before `nodes`, the `ev` read in the main
+/// program and `evper` in event programs. IR 18 is reserved for adjusted
+/// prices (design 0020) and refused as an unsupported version
+/// (`RESERVED_VERSIONS`). IR 19 adds brokers with entry orders (design 0036, phase 1,
 /// `broker::ENTRY_ORDERS_VERSION`; like every feature, they need a file of at
 /// least that version): bit 7 of the flag word, two more params
 /// (the stop type and `expire`), two more args (the stop level and `cancel`)
 /// and three more outputs. IR 20 adds design 0040's everyday operators
 /// (`OPERATORS_VERSION`): `mod`, `floor`, `ceil`, `round`, `cumprod`, `rmom`,
-/// `rargext` and `valuewhen`. IR 17 adds event inputs (design 0023, phase 3,
-/// `EVENTS_VERSION`): `event`, `field` and `evprog` lines before `nodes`, the
-/// `ev` read in the main program and `evper` in event programs. IR 18 is
-/// reserved for adjusted prices (design 0020) and refused as an unsupported
-/// version (`RESERVED_VERSIONS`).
+/// `rargext` and `valuewhen`. IR 21 adds brokers with percent costs (design
+/// 0039, phase 1, `broker::PERCENT_COSTS_VERSION`): bit 8 of the flag word,
+/// four more params (the slippage and half-spread fractions, the off-grid
+/// constant slippage and half spread) and one more output per slot.
 pub(crate) const MIN_VERSION: u32 = 1;
-pub(crate) const MAX_VERSION: u32 = 20;
+pub(crate) const MAX_VERSION: u32 = 21;
 /// Versions between `MIN_VERSION` and `MAX_VERSION` this engine doesn't read: numbers other designs hold.
 pub(crate) const RESERVED_VERSIONS: [u32; 1] = [18];
 
@@ -1285,9 +1286,11 @@ fn tick_scale(op: &str, p: &str, q: &str, ln: usize) -> Res<TickScale> {
 /// fee, the deficit rule) and 2 more args (the initial and maintenance
 /// series); and bit 3, financing (IR 16): 5 more params (borrow, carry,
 /// funding, the funding interval and the bar length) and 3 more args (`t`, the
-/// borrow and funding series); and bit 7, entry orders (design 0036, IR 19): 2
+/// borrow and funding series); bit 7, entry orders (design 0036, IR 19): 2
 /// more params (the stop type and `expire`) and 2 more args (the stop level
-/// and `cancel`). Any other bit is refused: one this file's IR can't have
+/// and `cancel`); and bit 8, percent costs (design 0039, IR 21): 4 more params
+/// (the slippage and half-spread fractions, the off-grid constant slippage and
+/// half spread) and no arg. Any other bit is refused: one this file's IR can't have
 /// says which IR it needs, a reserved one is refused as such.
 fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize) -> Res<Op> {
     let flags = broker::parse_flag_word(tokens[broker::N_PARAMS + 2], version).map_err(|e| perr(ln, e))?;
@@ -1318,8 +1321,13 @@ fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize)
         rest = more;
     }
     if flags & broker::FLAG_ENTRY_ORDERS != 0 {
-        let (mine, _) = rest.split_at(broker::ENTRY_ORDERS_PARAMS);
+        let (mine, more) = rest.split_at(broker::ENTRY_ORDERS_PARAMS);
         blocks.entry_orders = Some(broker::EntryOrders::new(mine).map_err(|e| perr(ln, e))?);
+        rest = more;
+    }
+    if flags & broker::FLAG_PERCENT_COSTS != 0 {
+        let (mine, _) = rest.split_at(broker::PERCENT_COSTS_PARAMS);
+        blocks.percent_costs = Some(broker::PercentCosts::new(mine).map_err(|e| perr(ln, e))?);
     }
     let b = Broker::with_blocks(args, &params, scale, blocks).map_err(|e| perr(ln, e))?;
     b.check_version(version).map_err(|e| perr(ln, e))?;
