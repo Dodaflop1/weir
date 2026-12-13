@@ -1571,13 +1571,13 @@ class _Impacts:
         self.broker = br = engine_py.Broker(params, overflow=engine_py._Overflow())
         self.b, self.o, self.c, self.tick = b, prices.open, prices.close, tick
         self.seed = prices.seed.row() if prices.seed is not None else None
-        self.stale = prices.stale
+        self.kept = prices
         self.scratch = [0.0] * len(engine_py.broker_output_names(params))
-        self.series = None
+        self.series, self.by_series = None, False
         if br.margin and margin is not None:
             br._rates(*margin, self.scratch)  # the rates every close reads
         elif br.margin:  # a series: the rates read at each bar's last stepped close
-            self.series = prices.initial, prices.maintenance
+            self.by_series = True  # its (initial, maintenance) are read when a rebuilt level first needs them
             stepped = np.asarray(prices.stepped, dtype=bool)
             self.last = np.maximum.accumulate(np.where(stepped, np.arange(len(stepped)), -1))
 
@@ -1591,12 +1591,16 @@ class _Impacts:
                 br.i_l, br.m_l, br.i_s, br.m_s = self.seed["rates"]
             else:
                 br.i_l, br.m_l, br.i_s, br.m_s = br.c_i, br.c_m, br.c_is, br.c_ms
-        elif self.stale:
-            raise ValueError(
-                "res.costs() can't rebuild a liquidation on this warmup: its margin series is computed with state "
-                "(a window or a lag) that a live warmup continuing an earlier one, or one after load_state, doesn't "
-                "have here; take res.costs() from a backtest of the whole history, or from the first warmup")
         else:
+            if self.series is None:
+                if self.kept.stale and self.kept.replay is None:
+                    raise ValueError(
+                        "res.costs() can't rebuild a liquidation after an earlier fill on its bar here: the margin "
+                        "series uses an operator with memory and exp, log or pow, on a live warmup that continues "
+                        "another or follows load_state, on the Rust engine; its values come from replaying the "
+                        "warmup on the Python engine, whose libm may differ from Rust's by an ulp. Take res.costs() "
+                        "from a backtest of the whole history, or from a warmup on the Python engine")
+                self.series = self.kept.margin_args()
             br._rates(self.series[0][j], self.series[1][j], self.scratch)
 
     def units(self, x):
@@ -1627,7 +1631,7 @@ class _Impacts:
         for k, (slot, reason, px, q, side) in enumerate(fills):
             liq = reason == engine_py.LIQUIDATION and slot != 1
             if k and liq:  # the level after the bar's earlier fills
-                if self.series is not None:
+                if self.by_series:
                     self._rates(t)
                 lv[4] = br._liq_level(br.m_l, br.m_s)
             u = u + abs(q)
@@ -1803,21 +1807,39 @@ class _Kept:
     broker's margin args as it read them (initial, maintenance) and whether it stepped each bar; and for a live
     warmup, the live state it started from (``_Seed``). One instrument's rows, or a panel's long rows."""
 
-    __slots__ = ("open", "close", "initial", "maintenance", "stepped", "seed", "stale")
+    __slots__ = ("open", "close", "initial", "maintenance", "stepped", "seed", "stale", "replay", "_replayed")
 
-    def __init__(self, open_, close, margin=None, seed=None, stale=False):
+    def __init__(self, open_, close, margin=None, seed=None, stale=False, replay=None):
         self.open, self.close = open_, close
         self.initial, self.maintenance, self.stepped = margin if margin is not None else (None, None, None)
         self.seed = seed
-        self.stale = stale  # a margin series that carries state, computed fresh on a warmup that isn't
+        # a margin series computed with an operator with memory, on a warmup that continues another: the args
+        # computed from this warmup's rows alone aren't the live broker's; ``replay`` gives the live ones
+        self.stale = stale
+        self.replay, self._replayed = replay, None
+
+    def margin_args(self) -> tuple:
+        """(initial, maintenance) as the live broker read them: the replayed ones on a stale warmup (computed
+        once, when first needed)."""
+        if not self.stale:
+            return self.initial, self.maintenance
+        if self._replayed is None:
+            self._replayed = self.replay()
+        return self._replayed
 
     def take(self, rows, name=None) -> "_Kept":
         """One instrument's part of a panel's: its rows, and its lane's state."""
         cut = (lambda x: None if x is None else x[rows])
+        replay = None if self.replay is None else (lambda: self._lane_args(name))
         out = _Kept(cut(self.open), cut(self.close), None, None if self.seed is None else self.seed.lane(name),
-                    self.stale)
+                    self.stale, replay)
         out.initial, out.maintenance, out.stepped = cut(self.initial), cut(self.maintenance), cut(self.stepped)
         return out
+
+    def _lane_args(self, name) -> tuple:
+        if self._replayed is None:
+            self._replayed = self.replay()  # a panel's: instrument -> (initial, maintenance), in its time order
+        return self._replayed[name]
 
 
 class _Seed:
@@ -1825,22 +1847,70 @@ class _Seed:
     read only when ``res.costs()`` needs it, on the Python engine (``row``). ``lanes``: a live panel's lane per
     instrument; ``name``: this instrument's (None for one instrument)."""
 
-    def __init__(self, strategy, data, lanes=None, name=None):
+    def __init__(self, strategy, data, lanes=None, name=None, universe=None, rust=False):
         self.strategy, self.data, self.lanes, self.name = strategy, data, lanes, name
+        self.universe, self.rust = universe, rust  # a live panel's universe; whether the live stream is Rust's
         self._row = None
 
     @staticmethod
-    def of(strategy, stream, lanes=None):
+    def of(strategy, stream, lanes=None, universe=None):
         """The state ``stream`` holds now, or None while it holds nothing (no tick yet)."""
         from . import snapshot
         data = stream.snapshot()
-        return _Seed(strategy, data, dict(lanes) if lanes is not None else None) \
-            if snapshot.header_of(data)["ticks"] else None
+        if not snapshot.header_of(data)["ticks"]:
+            return None
+        return _Seed(strategy, data, dict(lanes) if lanes is not None else None, None,
+                     list(universe) if universe is not None else None, _stream_engine(stream) is not None)
 
     def lane(self, name):
         if self.lanes is None or name not in self.lanes:
             return None  # an instrument the warmup listed: a fresh lane
-        return _Seed(self.strategy, self.data, self.lanes, name)
+        return _Seed(self.strategy, self.data, self.lanes, name, self.universe, self.rust)
+
+    def replay(self, feed):
+        """The broker's margin args (initial, maintenance) on each row a warmup fed, as the live stream computed
+        them: the program restored from this state on the Python engine, ``feed(live)`` feeding it the warmup's
+        rows the way the warmup did. One instrument: two arrays; a panel: instrument -> (initial, maintenance),
+        each in the instrument's time order."""
+        s = self.strategy
+        br = next(n for n in s.ir.nodes if n.op == "broker")
+        a = engine_py.broker_blocks(br.params)[engine_py.FLAG_MARGIN][1]
+        ia, im = br.args[a], br.args[a + 1]
+        program = s._program(None)
+        if self.lanes is None:
+            live = s.live(engine="python")
+            live._stream = stream = program.restore(self.data)
+            live._row = int(stream.ticks)
+            got, run = [], stream._run
+
+            def step(inputs, ends):
+                vals = run(inputs, ends)
+                got.append((vals[ia], vals[im]))
+                return vals
+            stream._run = step
+            feed(live)
+            out = np.array(got, dtype=float).reshape(-1, 2)
+            return out[:, 0].copy(), out[:, 1].copy()
+        order = sorted(self.lanes, key=self.lanes.get)
+        live = s.live(universe=list(dict.fromkeys([*self.universe, *order])), engine="python")
+        live._stream = stream = program.restore_panel(self.data)
+        live._restored(order, None)
+        got, update = {}, stream.update
+
+        def cross_section(values, presence, listings=None):
+            out = update(values, presence, listings)
+            for j, here in enumerate(presence):
+                if here:
+                    v = stream._lanes[j].vals
+                    got.setdefault(j, []).append((v[ia], v[im]))
+            return out
+        stream.update = cross_section
+        feed(live)
+        out = {}
+        for j, inst in enumerate(live._lanes):
+            x = np.array(got.get(j, []), dtype=float).reshape(-1, 2)
+            out[inst] = (x[:, 0].copy(), x[:, 1].copy())
+        return out
 
     def row(self) -> dict:
         """The broker's state at the last close before the warmup, as ``_Impacts`` reads a bar before the first:
@@ -1870,18 +1940,26 @@ class _Seed:
         return self._row
 
 
-def kept_prices(strategy, columns, layout=None, engine=None, seed=None):
+def kept_prices(strategy, columns, layout=None, engine=None, seed=None, feed=None):
     """What ``res.costs()`` keeps of a backtest's or warmup's inputs (``_Kept``), for a capacity strategy without
     percent costs; None for any other. ``columns``: name -> values, in the broker's units; with a margin series,
     its args come from ``layout`` (the ``Layout`` the program ran on, or a function that makes it), computed on
-    ``engine`` (``_margin_values``); ``seed``: a warmup's starting state."""
+    ``engine`` (``_margin_values``); ``seed``: a warmup's starting state, and ``feed(live)`` feeds a live object
+    the warmup's rows, for ``_Seed.replay``."""
     if not _keeps_prices(strategy):
         return None
     o, c = (np.array(columns[k], dtype=float) for k in ("open", "close"))
     if _margin_constants(strategy.ir) is not None or engine_py.FLAG_MARGIN not in _broker_blocks(strategy.ir):
         return _Kept(o, c, seed=seed)
-    margin, stateful = _margin_values(strategy.ir, layout() if callable(layout) else layout, engine)
-    return _Kept(o, c, margin, seed, stale=seed is not None and stateful)
+    margin, sub = _margin_values(strategy.ir, layout() if callable(layout) else layout, engine)
+    stateful = sub is not None and any(n.gate is not None or hasattr(getattr(fn, "__self__", fn), "save")
+                                       for n, fn in zip(sub.nodes, engine_py._Rows(sub.nodes).fns) if fn is not None)
+    if seed is None or not stateful:
+        return _Kept(o, c, margin, seed)
+    # the live state's memory is what the args read: replay the warmup from it, unless the live stream was Rust's
+    # and the args use exp, log or pow, whose libm results the Python engine may not reproduce bit for bit
+    libm = seed.rust and any(n.op in ("exp", "log", "pow") for n in sub.nodes)
+    return _Kept(o, c, margin, seed, stale=True, replay=None if libm or feed is None else (lambda: seed.replay(feed)))
 
 
 def _stream_engine(stream):
@@ -1895,7 +1973,7 @@ def _keeps_prices(strategy) -> bool:
     return engine_py.broker_capacity(params) and not engine_py.broker_percent_costs(params)
 
 
-def long_prices(strategy, long, layout=None, engine=None, seed=None):
+def long_prices(strategy, long, layout=None, engine=None, seed=None, feed=None):
     """``kept_prices`` from a panel's long frame (its rows' order), ticked inputs as tick counts."""
     from . import ticks
     if not _keeps_prices(strategy):
@@ -1905,7 +1983,7 @@ def long_prices(strategy, long, layout=None, engine=None, seed=None):
     for k in ("open", "close"):
         a = np.asarray(long.src[k], dtype=float)
         cols[k] = ticks.tick_counts(a, types[k].tick, k) if types[k].tick is not None else a
-    return kept_prices(strategy, cols, layout, engine, seed)
+    return kept_prices(strategy, cols, layout, engine, seed, feed)
 
 
 def _quietly(fn, *args):
@@ -1933,7 +2011,7 @@ def _margin_constants(ir):
 
 def _margin_values(ir, layout, engine=None) -> tuple:
     """((the broker's initial and maintenance margin args, each bar's; True where it stepped the bar, all of
-    its open, high, low and close given), whether computing them carries state), as the program computed them
+    its open, high, low and close given), the sub-program that computed them, or None), as the program computed them
     on ``layout``, in its rows' order (a panel's long rows). A constant or an input is read as it is; anything
     else runs the part of the program it reads (``_sub_ir``) on ``engine``, the engine the run used (the module,
     or None for Python), so its values are the ones the broker read."""
@@ -1952,11 +2030,9 @@ def _margin_values(ir, layout, engine=None) -> tuple:
             values[i] = np.asarray(layout.arrays[int(node.params[0])], dtype=float)
         elif i not in run:
             run.append(i)
-    stateful = False
+    sub = None
     if run:
         sub = _sub_ir(ir, run)
-        stateful = any(n.gate is not None or hasattr(getattr(fn, "__self__", fn), "save")  # a kernel with state
-                       for n, fn in zip(sub.nodes, engine_py._Rows(sub.nodes).fns) if fn is not None)
         ev = {} if layout.events is None else {"events": layout.events}
         program = engine.RustProgram(sub, sub.to_text()) if engine and not ev else engine_py.PyProgram(sub)
         if layout.kind is None:
@@ -1968,7 +2044,7 @@ def _margin_values(ir, layout, engine=None) -> tuple:
         values.update(zip(run, np.asarray(out, dtype=float)))
     cols = panel.from_engine(np.vstack([values[i] for i in want]), cells)
     stepped = np.all(~np.isnan(cols[:4]), axis=0)
-    return (cols[4].copy(), cols[5].copy(), stepped), stateful
+    return (cols[4].copy(), cols[5].copy(), stepped), sub
 
 
 def _sub_ir(ir, outputs):
@@ -2633,5 +2709,6 @@ class LiveStrategy(LiveSignal):
         seed = _Seed.of(s, self._stream) if _keeps_prices(s) else None  # the state this warmup starts from
         out, index, arrays = self._feed(data, cols)
         prices = kept_prices(s, dict(zip([n for n, _ in s.inputs], arrays)),
-                             lambda: _quietly(s._prepare_single, data, cols), _stream_engine(self._stream), seed)
+                             lambda: _quietly(s._prepare_single, data, cols), _stream_engine(self._stream), seed,
+                             lambda live: live._feed(data, cols))
         return Result(s._shape(out, index, native=False), s, prices=prices)

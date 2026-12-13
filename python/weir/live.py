@@ -941,12 +941,12 @@ class LivePanelStrategy(LivePanel):
         from . import panel
         from .orders import PanelResult, _keeps_prices, _quietly, _Seed, _stream_engine, long_prices
         s = self.signal
-        seed = _Seed.of(s, self._stream, self._lane) if _keeps_prices(s) else None  # the state it starts from
+        seed = _Seed.of(s, self._stream, self._lane, self._universe) if _keeps_prices(s) else None  # its start
         res, long = self._feed(data, events)
         pd = _pandas()
         bars = pd.DataFrame(s._pad(res).T, columns=s.bar_columns, index=long.index, copy=False)
         prices = long_prices(s, long, lambda: _quietly(s._prepare_panel, panel.LONG, data, dict(events)),
-                             _stream_engine(self._stream), seed)
+                             _stream_engine(self._stream), seed, lambda live: live._feed(data, events))
         return PanelResult(bars, s, long, panel.grid(long), prices=prices)
 
     def __repr__(self) -> str:

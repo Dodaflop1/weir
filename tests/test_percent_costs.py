@@ -119,7 +119,7 @@ def build(sp, *, name=None, costs=None):
     if sp.get("mseries") is not None:  # a maintenance margin series (design 0022), with capacity
         def rules_m(open: P, high: P, low: P, close: P, volume: Volume, sig: Ratio, lvl: Price, flag: Ratio,
                     mm: Ratio) -> Orders:
-            return orders(sig, lvl, flag, lag(mm, 1) if sp.get("mexpr") else mm)
+            return orders(sig, lvl, flag, margin_expr(sp.get("mexpr"), mm))
         fn = rules_m
     size = {"units": units(50), "percent": percent_of_equity(sp.get("pct", 150)), "risk": risk(200.0)}[sp["size"]]
     return Strategy(fn, name or f"p{sp['seed']}", size=size, costs=costs or costs_of(sp), capital=sp["capital"],
@@ -151,6 +151,22 @@ def single_data(sp, T=300):
     if sp.get("mseries") is not None:
         df["mm"] = margin_series(sp, T, 0)
     return df if sp["block"] in ("capacity", "both") else df.drop(columns="volume")
+
+
+def margin_expr(kind, mm):
+    """``sp["mexpr"]``: the maintenance margin series as given (None), or computed with an operator with memory
+    (True or "lag": the bar before's; "ema"; "window": a rolling maximum), or through exp and log ("exp")."""
+    if not kind:
+        return mm
+    if kind is True or kind == "lag":
+        return lag(mm, 1)
+    if kind == "ema":
+        return mm.ewm(span=4).mean()
+    if kind == "window":
+        return mm.rolling(3).max()
+    if kind == "exp":
+        return weir.exp(weir.log(mm.ewm(span=4).mean()))
+    raise ValueError(kind)
 
 
 def margin_series(sp, T, j):
@@ -781,26 +797,93 @@ class CostsBreakdown(unittest.TestCase):
                                 compared += 1
         self.assertGreater(compared, 100)
 
-    def test_a_stateful_margin_series_on_a_continued_warmup(self):
-        """A margin series with state (``lag(mm, 1)``) on a warmup that continues another can't be rebuilt: its
-        state isn't the live one's. res.costs() says so, by name, when a liquidation needs it; the first warmup
-        and a backtest are exact."""
-        raised = 0
+    def test_a_margin_series_with_memory_on_a_continued_warmup(self):
+        """A margin series computed with an operator with memory (a lag, an ema, a rolling window), on warmups
+        that continue each other or follow load_state, single and panel, on both engines: the args are replayed
+        from the live state, so every trade entered within a warmup has a backtest's costs (a live panel fed the
+        whole history's, for a panel)."""
+        compared, replayed = 0, 0
+        from weir import orders
+        replay = orders._Seed.replay
+
+        def counted(self, feed):
+            nonlocal replayed
+            replayed += 1
+            return replay(self, feed)
+        with mock.patch.object(orders._Seed, "replay", counted):
+            for mexpr in ("lag", "ema", "window"):
+                for seed in range(900, 912):
+                    sp = dict(draw(seed), block="both", size="percent", stop=None, pct=320, maintenance=0.02,
+                              mseries=(0.29, 0.02, 0.1, math.nan), mexpr=mexpr)
+                    df = single_data(sp)
+                    s = without_percents(sp)
+                    full = quiet(s.backtest, df, engine="python").costs(exact=True)
+                    for engine in ENGINES:
+                        for restart in (False, True):
+                            live = s.live(engine=engine)
+                            quiet(live.warmup, df.iloc[:150])
+                            if restart:
+                                live = weir.load_state(s, live.state_bytes(), engine=engine)
+                            got = quiet(live.warmup, df.iloc[150:]).costs(exact=True)
+                            for _, row in got.iterrows():
+                                want = full[full["entry_bar"] == row["entry_bar"] + 150].iloc[0]
+                                with self.subTest(mexpr=mexpr, seed=seed, engine=engine, restart=restart):
+                                    for p in COST_PARTS + ("total",):
+                                        self.assertEqual(row[p], want[p], p)
+                                compared += 1
+                for seed in range(700, 704):
+                    sp0 = dict(draw(seed), block="both", size="percent", stop=None, pct=320, maintenance=0.02,
+                               mseries=(0.29, 0.02, 0.1, math.nan), mexpr=mexpr)
+                    df = panel_data(sp0)
+                    names = sorted(set(df.index.get_level_values(1)))
+                    s = without_percents(dict(sp0, sleeves=len(names), capital=10_000.0 * len(names)))
+                    whole = quiet(s.live(universe=names, engine="python").warmup, df)
+                    times = df.index.get_level_values(0)
+                    cut = times.unique()[len(times.unique()) // 2]
+                    for engine in ENGINES:
+                        for restart in (False, True):
+                            live = s.live(universe=names, engine=engine)
+                            quiet(live.warmup, df[times < cut])
+                            if restart:
+                                live = weir.load_state(s, live.state_bytes(), universe=names,
+                                                       instruments=live.instruments, engine=engine)
+                            res = quiet(live.warmup, df[times >= cut])
+                            c = res.costs(exact=True)
+                            for _, row in c[~c["open"]].iterrows():
+                                mine, ref = res[row["instrument"]].bars.index, whole[row["instrument"]].bars.index
+                                w = whole[row["instrument"]].costs(exact=True)
+                                want = w[ref[w["entry_bar"]] == mine[row["entry_bar"]]]
+                                with self.subTest(mexpr=mexpr, panel=seed, engine=engine, restart=restart):
+                                    for p in COST_PARTS + ("total",):
+                                        self.assertEqual(row[p], want[p].iloc[0], p)
+                                compared += 1
+        self.assertGreater(compared, 300)
+        self.assertGreater(replayed, 20)
+
+    def test_exp_and_log_in_a_continued_rust_warmup(self):
+        """A margin series with memory through exp and log, on a Rust warmup that continues another: the Python
+        engine's replay can't be guaranteed to match Rust's libm, so a liquidation after an earlier fill on its bar
+        is refused, by name; on the Python engine it is rebuilt."""
+        if len(ENGINES) < 2:
+            self.skipTest("the Rust engine isn't built")
+        refused = 0
         for seed in range(900, 930):
             sp = dict(draw(seed), block="both", size="percent", stop=None, pct=320, maintenance=0.02,
-                      mseries=(0.29, 0.02, 0.1, math.nan), mexpr=True)
+                      mseries=(0.29, 0.02, 0.1), mexpr="exp")
             df = single_data(sp)
             s = without_percents(sp)
-            live = s.live(engine="python")
-            quiet(live.warmup, df.iloc[:150]).costs()
-            res = quiet(live.warmup, df.iloc[150:])
-            try:
-                res.costs()
-            except ValueError as e:
-                self.assertIn("margin series is computed with state", str(e))
-                self.assertNotIn("bug in Weir", str(e))
-                raised += 1
-        self.assertGreater(raised, 0)
+            for engine in ENGINES:
+                live = s.live(engine=engine)
+                quiet(live.warmup, df.iloc[:150])
+                res = quiet(live.warmup, df.iloc[150:])
+                try:
+                    res.costs()
+                except ValueError as e:
+                    self.assertEqual(engine, "rust")
+                    self.assertIn("an operator with memory and exp, log or pow", str(e))
+                    self.assertIn("a liquidation after an earlier fill on its bar", str(e))
+                    refused += 1
+        self.assertGreater(refused, 0)
 
     def test_impact_totals_on_panels(self):
         """Panels: each instrument's impact in res.costs() sums to its bars' impact."""

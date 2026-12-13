@@ -786,7 +786,8 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
                                | Kind::PanelRolling | Kind::PanelCapacity | Kind::PanelMargin | Kind::PanelEntryOrders
                                | Kind::PanelOperators | Kind::PanelPercentCosts);
     let rolling = matches!(kind, Kind::Rolling | Kind::PanelRolling);
-    let operators = matches!(kind, Kind::Operators | Kind::PanelOperators);
+    // percent costs with design 0040's operators now and then: both in one IR 21 program
+    let operators = matches!(kind, Kind::Operators | Kind::PanelOperators) || percent;
     let tf = matches!(kind, Kind::Timeframe | Kind::PanelTimeframe);
     let n_values = if strategy { 4 } else { 1 + rng.below(3) };
     let mut g = Gen { rng, lines: Vec::new(), n: 0, time_node: n_values, panel, two_exits: false, ticked: false, tf,
