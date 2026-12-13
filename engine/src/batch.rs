@@ -90,7 +90,11 @@ pub(crate) fn run_blocked(ir: &Ir, inputs: &[&[f64]], t: usize, out: &mut [f64],
                     }
                 };
                 let mut outs: Vec<&mut [f64]> = mine.iter_mut().map(|o| &mut o[..len]).collect();
-                eval_node(&mut ops[i], &col, &mut outs, len, &mut overflow, start);
+                match &ops[i] {
+                    // a calendar field (LUC-119) reads its timestamp input in place
+                    Op::Cal(c) => c.fill(&inputs[c.src][start..end], &mut outs[0][..]),
+                    _ => eval_node(&mut ops[i], &col, &mut outs, len, &mut overflow, start),
+                }
             }
             for (j, o) in mine.into_iter().enumerate() {
                 bufs[slot[i + j]] = o;
@@ -163,7 +167,8 @@ pub(crate) fn eval_node<'a>(op: &mut Op, col: &dyn Fn(usize) -> &'a [f64], mine:
         op => {
             let v = &mut mine[0][..len];
             match op {
-                Op::Input(_) | Op::Slot(_) | Op::Scan(_) | Op::Broker(_) | Op::Portfolio(_) | Op::Gated(_) => {
+                Op::Input(_) | Op::Slot(_) | Op::Scan(_) | Op::Broker(_) | Op::Portfolio(_) | Op::Gated(_)
+                | Op::Cal(_) => {
                     unreachable!()
                 }
                 Op::Const(c) => v.fill(*c),

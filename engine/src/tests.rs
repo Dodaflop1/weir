@@ -156,8 +156,8 @@ fn program_metadata() {
 #[test]
 fn load_errors() {
     match Program::from_ir("weir-ir 99\ninputs 0\n") {
-        Err(e @ LoadError::UnsupportedVersion { found: 99, min: 1, max: 23, writer: None }) => {
-            assert_eq!(e.to_string(), "unsupported IR version 99: this engine reads IR 1 to 23; upgrade weir-signals")
+        Err(e @ LoadError::UnsupportedVersion { found: 99, min: 1, max: 24, writer: None }) => {
+            assert_eq!(e.to_string(), "unsupported IR version 99: this engine reads IR 1 to 24; upgrade weir-signals")
         }
         other => panic!("{other:?}"),
     }
@@ -165,7 +165,7 @@ fn load_errors() {
     match Program::from_ir("weir-ir 18\ninputs 0\n") {
         Err(e @ LoadError::UnsupportedVersion { .. }) => assert_eq!(
             e.to_string(),
-            "unsupported IR version 18: this engine reads IR 1 to 23 except 18, which is reserved for a design \
+            "unsupported IR version 18: this engine reads IR 1 to 24 except 18, which is reserved for a design \
              this engine doesn't have yet"
         ),
         other => panic!("{other:?}"),
@@ -426,6 +426,40 @@ fn ir7_declaration_errors() {
         assert_eq!(l, line, "{bad}: {message}");
         assert!(message.contains(needle), "{message}");
     }
+}
+
+/// IR 24 (LUC-119): `x * hour(t, Test/Zone)`, the field's column declared as input 2 and computed from a zone at
+/// UTC-5 until 1e12 µs, UTC-4 after.
+const CALENDAR: &str = "weir-ir 24\nsignal s\ninput 0 x Ratio\ninput 1 t Time time\n\
+                        input 2 hour(t,_Test/Zone) Ratio\noutput 0 out0 Ratio\nlabel 0 scaled\n\
+                        zone 0 Test/Zone 0 100000000000000 2\noffset 0 -18000000000\n\
+                        offset 1000000000000 -14400000000\nderived 2 hour 1 zone 0\n\
+                        inputs 3\nnodes 3\ninput 0 1 0.0\ninput 0 1 2.0\nmul 2 0 1 0\noutput 2\n";
+
+#[test]
+fn ir24_computes_calendar_fields() {
+    let p = Program::from_ir(CALENDAR).unwrap();
+    assert_eq!(p.ir_version(), 24);
+    assert_eq!(p.inputs().len(), 2); // the field is computed, not fed
+    assert_eq!(p.output_index("scaled"), Some(0));
+    // the fingerprint is the in-process text's, where the field is an input Python feeds
+    let in_process = "weir-ir 7\ninput 0 x Ratio\ninput 1 t Time time\ninput 2 hour(t,_Test/Zone) Ratio\n\
+                      output 0 out0 Ratio\ninputs 3\nnodes 3\ninput 0 1 0.0\ninput 0 1 2.0\nmul 2 0 1 0\noutput 2\n";
+    let fed = Program::from_ir(in_process).unwrap();
+    assert_eq!(p.fingerprint(), fed.fingerprint());
+    // 1970-01-01 14:00 UTC is 09:00 local (UTC-5); 1e12 µs + 14h is 1970-01-13 03:46 UTC, 23:46 local (UTC-4)
+    let t = [14.0 * 3.6e9, 1e12 + 14.0 * 3.6e9];
+    let mut out = [0.0; 2];
+    p.backtest(&[&[2.0, 3.0], &t], &mut out).unwrap();
+    assert_eq!(out, [18.0, 69.0]);
+    let mut s = p.stream();
+    assert_eq!(s.update(&[2.0, t[0]]), Ok(18.0));
+    assert!(matches!(s.update(&[2.0, 1e14]), Err(TickError::CalendarRange { input: 1, lo, hi, .. })
+                     if lo == 0.0 && hi == 1e14));
+    assert_eq!(fed.inputs().len(), 3);
+    // a field that doesn't match its input's name, and a pre-24 file with the lines
+    assert!(Program::from_ir(&CALENDAR.replace("derived 2 hour", "derived 2 minute")).is_err());
+    assert!(Program::from_ir(&CALENDAR.replace("weir-ir 24", "weir-ir 23")).is_err());
 }
 
 #[test]

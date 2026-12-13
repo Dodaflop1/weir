@@ -267,9 +267,14 @@ impl Program {
     /// IR 8 for a panel strategy, IR 9 for a portfolio, IR 10 for a broker
     /// with two exit slots, IR 11 for a portfolio on a tick grid, IR 12 for a
     /// program with a higher timeframe, IR 13 for one that reads `fresh`, IR
-    /// 14 for one with a rolling operator of design 0019), or
-    /// the text of `signal.ir.to_text()`
-    /// (IR 1–6).
+    /// 14 for one with a rolling operator of design 0019, IR 24 for one with
+    /// calendar fields such as `hour(t, tz)` or `session_close`), or the text
+    /// of `signal.ir.to_text()` (IR 1–6).
+    ///
+    /// A calendar field (IR 24) is computed here from the timestamp input it
+    /// reads, with the zone's UTC offsets or the session calendar the file
+    /// carries over 1970 to 2099: it isn't among [`Program::inputs`], and a
+    /// row outside that range is a [`TickError::CalendarRange`].
     ///
     /// IR 7 names every input and output and declares which inputs are
     /// timestamps. IR 1–6 has none of that: its inputs are called `x0`, `x1`,
@@ -1508,10 +1513,11 @@ pub enum LoadError {
         op: String,
     },
     /// The program needs something only Weir's Python package computes: a
-    /// calendar field such as `hour(t, tz)` (a `derived` line). Python
-    /// computes calendar fields with its time-zone database (design 0003,
-    /// D3), so `signal.save()` refuses such signals; a file with a `derived`
-    /// line was written by hand or by a newer Weir.
+    /// calendar field such as `hour(t, tz)` given by a `derived` line in a
+    /// file older than IR 24. Since IR 24 (LUC-119) `signal.save()` writes
+    /// each field with its zone's offsets or its session calendar, and this
+    /// engine computes it; a pre-24 file with a `derived` line was written by
+    /// hand.
     NeedsPython {
         /// The 1-based line of the `derived` line.
         line: usize,
@@ -1712,7 +1718,10 @@ pub enum TickError {
     },
     /// A timestamp outside the range of a timeframe's calendar table
     /// (design 0018, §3.7): a row there can't be put in a bucket. A program
-    /// saved with a calendar whose range covers the data runs it.
+    /// saved with a calendar whose range covers the data runs it. A cost
+    /// timetable's range (design 0039) and a calendar field's zone (1970 to
+    /// 2099 in its local time) or session calendar (LUC-119) are checked the
+    /// same way.
     CalendarRange {
         /// The timestamp input.
         input: usize,
@@ -1960,8 +1969,9 @@ impl fmt::Display for TickError {
                 if let Some(row) = row {
                     write!(f, " at row {row}")?;
                 }
-                write!(f, " ({got:.0} us) is outside the calendar table of a timeframe, which covers {lo:.0} to \
-                           {hi:.0} us: save the program with a calendar whose range covers the data")
+                write!(f, " ({got:.0} us) is outside the calendar table of a timeframe, a cost timetable, or a \
+                           calendar field's zone or sessions, which covers {lo:.0} to {hi:.0} us: save the program \
+                           with a calendar whose range covers the data")
             }
             TickError::TooClose { input, lane, row, last, got, bar } => {
                 write!(f, "timestamp input {input}")?;

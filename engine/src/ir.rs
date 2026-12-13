@@ -2,7 +2,7 @@
 //! `lib.rs` wraps the result in `Program`.
 
 use crate::broker::{self, Broker};
-use crate::calendar::{self, Table, Timetable};
+use crate::calendar::{self, CalField, Table, Timetable};
 use crate::cs::{Cs, CsOp};
 use crate::events::{Bar, EvRead, EventDecl, FieldDecl, Need, Periods, AGE, ARRIVED, COUNT, HELD, LIMIT,
                     MAX_PERIODS_AGO, NEW_COUNT, NEW_SUM, TAG_PERIODS};
@@ -65,7 +65,11 @@ use crate::stream::run_row;
 /// one arg per series field and `t` with a timetable, and `timetable` sections
 /// after the calendar tables (`parse_timetable`).
 pub(crate) const MIN_VERSION: u32 = 1;
-pub(crate) const MAX_VERSION: u32 = 23;
+pub(crate) const MAX_VERSION: u32 = 24;
+
+/// The first version whose saved files carry calendar fields (LUC-119): `derived`, `zone` and `sessions`
+/// declaration lines, and `label` lines naming the outputs.
+pub(crate) const CALENDAR_VERSION: u32 = 24;
 /// Versions between `MIN_VERSION` and `MAX_VERSION` this engine doesn't read: numbers other designs hold.
 pub(crate) const RESERVED_VERSIONS: [u32; 1] = [18];
 
@@ -75,7 +79,7 @@ pub(crate) const EVENTS_VERSION: u32 = 17;
 /// The most inputs a program may have (far above what any signal declares).
 pub(crate) const MAX_INPUTS: usize = 1 << 16;
 
-/// The first version with declaration lines (`input`, `output`, `signal`, `writer`, `derived`).
+/// The first version with declaration lines (`input`, `output`, `signal`, `writer`).
 pub(crate) const DECLS_VERSION: u32 = 7;
 
 /// The cross-sectional ops of IR 6 (design 0004).
@@ -167,6 +171,9 @@ pub(crate) enum Op {
     /// A stateful node on a higher timeframe (design 0018, D7): it steps only
     /// on the rows where its gate is true, and holds its outputs in between.
     Gated(Box<Gated>),
+    /// A calendar field of a timestamp input (LUC-119): a saved file's hidden input column, computed in the
+    /// engine from its zone's offsets or its session table. Main program only; it reads its input in place.
+    Cal(Box<CalField>),
 }
 
 /// A gated node: `op` steps on the rows where node `gate` (a completed `tf
@@ -249,7 +256,7 @@ fn pure_body(ops: &[Op], k: usize) -> Option<Vec<Ins>> {
             Op::Bin(b, x, y) => Ins::Bin(b, d, x, y),
             Op::Where(c, x, y) => Ins::Where(d, c, x, y),
             Op::St(..) | Op::Fixed(..) | Op::Tw(..) | Op::Scan(_) | Op::Slot(_) | Op::Broker(_) | Op::Cs(_)
-            | Op::Portfolio(_) | Op::Tf(..) | Op::Gated(_) | Op::Co(..) | Op::When(..) | Op::Per(..) => {
+            | Op::Portfolio(_) | Op::Tf(..) | Op::Gated(_) | Op::Co(..) | Op::When(..) | Op::Per(..) | Op::Cal(_) => {
                 return None
             }
         });
@@ -386,6 +393,7 @@ fn tag(op: &Op) -> u8 {
         Op::Per(..) => TAG_PERIODS,
         Op::Gated(g) => tag(&g.op),
         Op::Input(_) | Op::Const(_) | Op::Un(..) | Op::Bin(..) | Op::Where(..) | Op::Slot(_) | Op::Cs(_) => 0,
+        Op::Cal(_) => 0, // stateless: a program reading the column as an input restores into it (LUC-119)
     }
 }
 
@@ -479,6 +487,20 @@ pub(crate) struct Decls {
     pub signal: Option<String>,
     pub inputs: Vec<InputDecl>,
     pub outputs: Vec<OutputDecl>,
+    /// IR 24's `label <j> <name>` lines: output j's name, where the `output` line names it `out<j>`.
+    pub labels: Vec<(usize, String)>,
+    /// IR 24's calendar fields, in input order: the hidden input columns the engine computes.
+    pub derived: Vec<Derived>,
+}
+
+/// One `derived <input> <field> <src> zone|sessions <id>` line of IR 24, its table resolved.
+#[derive(Clone, Debug)]
+pub(crate) struct Derived {
+    pub line: usize,
+    pub input: usize,
+    pub cal: CalField,
+    /// The zone's name or the session calendar's key, as the input's name spells it.
+    pub key: String,
 }
 
 /// A parsed, validated program.
@@ -1554,11 +1576,12 @@ pub(crate) fn parse(text: &str) -> Result<Ir, ParseOutcome> {
     }
     let fingerprint = fingerprint(&lines[1..]);
     let mut rest = lines[1..].iter().copied().peekable();
-    let decls = if version >= DECLS_VERSION { Some(parse_decls(&mut rest)?) } else { None };
+    let mut decls = if version >= DECLS_VERSION { Some(parse_decls(&mut rest, version)?) } else { None };
     let mut ir = parse_body(&mut rest, version).map_err(ParseOutcome::Parse)?;
-    if let Some(d) = &decls {
+    if let Some(d) = &mut decls {
         check_decls(d, &ir, &lines).map_err(ParseOutcome::Parse)?;
         event_times(d, &mut ir, &lines).map_err(ParseOutcome::Parse)?;
+        apply_derived(d, &mut ir).map_err(ParseOutcome::Parse)?;
     }
     ir.decls = decls;
     ir.fingerprint = fingerprint;
@@ -1581,8 +1604,12 @@ fn writer_of(lines: &[(usize, &str)]) -> Option<String> {
 
 /// FNV-1a 64 over every line but `writer` and `signal` (the caller drops the
 /// header, blank lines and comments), with whitespace normalised: tokens
-/// joined by one space, lines ended by `\n`.
+/// joined by one space, lines ended by `\n`. Before the `inputs` line only
+/// `input` and `output` lines count: IR 24's `label`, `zone`, `sessions` and
+/// `derived` lines (LUC-119) are how this engine computes what the `input`
+/// lines name, so a saved file has the fingerprint of the program Python runs.
 fn fingerprint(lines: &[(usize, &str)]) -> u64 {
+    let mut decls = true;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut eat = |bytes: &[u8]| {
         for &b in bytes {
@@ -1592,7 +1619,8 @@ fn fingerprint(lines: &[(usize, &str)]) -> u64 {
     };
     for (_, l) in lines {
         let mut tok = l.split_whitespace().peekable();
-        if matches!(tok.peek(), Some(&("writer" | "signal"))) {
+        decls = decls && !matches!(tok.peek(), Some(&"inputs"));
+        if matches!(tok.peek(), Some(&("writer" | "signal"))) || (decls && !matches!(tok.peek(), Some(&("input" | "output")))) {
             continue;
         }
         let mut first = true;
@@ -1644,9 +1672,10 @@ fn decl_tick(s: &str, ln: usize) -> Res<(u64, u64)> {
 }
 
 /// IR 7's declaration lines, up to (not including) the `inputs` line.
-fn parse_decls<'a, I: Iterator<Item = (usize, &'a str)>>(lines: &mut std::iter::Peekable<I>)
-                                                          -> Result<Decls, ParseOutcome> {
+fn parse_decls<'a, I: Iterator<Item = (usize, &'a str)> + 'a>(lines: &mut std::iter::Peekable<I>, version: u32)
+                                                               -> Result<Decls, ParseOutcome> {
     let mut d = Decls::default();
+    let (mut zones, mut sessions): (Vec<calendar::Zone>, Vec<(String, Table)>) = (Vec::new(), Vec::new());
     while let Some(&(ln, line)) = lines.peek() {
         let ln = ln + 1;
         let mut tok = line.split_whitespace();
@@ -1706,12 +1735,93 @@ fn parse_decls<'a, I: Iterator<Item = (usize, &'a str)>>(lines: &mut std::iter::
                 }
                 d.outputs.push(OutputDecl { name: name.to_string(), unit: unit.to_string() });
             }
-            "derived" => {
-                // `derived <field> <tz> <input>`: a calendar field, computed in Python (D3)
+            "derived" if version < CALENDAR_VERSION => {
+                // before IR 24, `derived <field> <tz> <input>`: a calendar field only Python computed (0003 D3)
                 let field = token(tok.next(), "calendar field", ln)?;
                 token(tok.next(), "time zone", ln)?;
                 parse_usize(tok.next(), "input index", ln)?;
                 return Err(ParseOutcome::NeedsPython(ln, field.to_string()));
+            }
+            "label" | "zone" | "sessions" | "derived" if version < CALENDAR_VERSION => {
+                return Err(perr(ln, format!("`{head}` needs IR {CALENDAR_VERSION} or later (this file is IR \
+                                             {version})")).into());
+            }
+            "label" => {
+                // `label <j> <name>`: output j's name, when its `output` line names it `out<j>` (IR 24)
+                let j = parse_usize(tok.next(), "output index", ln)?;
+                let name = token(tok.next(), "output name", ln)?;
+                if tok.next().is_some() || d.labels.iter().any(|(k, n)| *k == j || n == name) {
+                    return Err(perr(ln, "expected `label <j> <name>`, once per output and name").into());
+                }
+                d.labels.push((j, name.to_string()));
+            }
+            "zone" => {
+                // `zone <id> <name> <lo> <hi> <n>`, then n `offset <from> <us>` lines (IR 24)
+                let id = parse_usize(tok.next(), "zone id", ln)?;
+                if id != zones.len() {
+                    return Err(perr(ln, format!("expected `zone {}`, found `zone {id}`: number them in order",
+                                                zones.len())).into());
+                }
+                let (name, lo, hi, n) = calendar::Zone::header(tok).map_err(|e| perr(ln, format!("zone {id}: {e}")))?;
+                lines.next();
+                let mut offsets = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let (ol, l) = lines.next().ok_or_else(|| perr(0, "IR ended inside a zone"))?;
+                    let mut t = l.split_whitespace();
+                    let (head, from, off) = (t.next(), t.next(), t.next());
+                    let num = |v: Option<&str>| v.and_then(|v| v.parse::<i64>().ok())
+                        .filter(|v| v.unsigned_abs() < 1 << 53).map(|v| v as f64);
+                    match (head, num(from), num(off), t.next()) {
+                        (Some("offset"), Some(a), Some(o), None) => offsets.push((a, o)),
+                        _ => return Err(perr(ol + 1, "expected `offset <from µs> <offset µs>`").into()),
+                    }
+                }
+                zones.push(calendar::Zone::new(name, lo, hi, offsets).map_err(|e| perr(ln, format!("zone {id}: {e}")))?);
+                continue;
+            }
+            "sessions" => {
+                // `sessions <id> <key>`, then that calendar's `"1D"` table as a `calendar <id> ...` section (IR 24)
+                let id = parse_usize(tok.next(), "sessions id", ln)?;
+                let key = token(tok.next(), "calendar key", ln)?;
+                if id != sessions.len() || tok.next().is_some() {
+                    return Err(perr(ln, format!("expected `sessions {} <key>`: number them in order",
+                                                sessions.len())).into());
+                }
+                lines.next();
+                let (cl, l) = lines.next().ok_or_else(|| perr(0, "IR ended after a `sessions` line"))?;
+                if l.split_whitespace().next() != Some("calendar") {
+                    return Err(perr(cl + 1, "expected the session calendar's `calendar` section").into());
+                }
+                let table = parse_calendar(cl + 1, l, lines, id)?;
+                sessions.push((key.to_string(), table));
+                continue;
+            }
+            "derived" => {
+                // `derived <input> <field> <src> zone|sessions <id>`: input column <input> is the calendar field
+                // of timestamp input <src> (IR 24)
+                let input = parse_usize(tok.next(), "input index", ln)?;
+                let name = token(tok.next(), "calendar field", ln)?;
+                let field = calendar::Field::parse(name)
+                    .ok_or_else(|| perr(ln, format!("unknown calendar field `{name}`")))?;
+                let src = parse_usize(tok.next(), "timestamp input", ln)?;
+                let kind = tok.next();
+                let id = parse_usize(tok.next(), "table id", ln)?;
+                let (source, key) = match kind {
+                    Some("zone") if !field.sessions() => {
+                        let z = zones.get(id).ok_or_else(|| perr(ln, format!("zone {id} is not declared")))?;
+                        (calendar::Source::Zone(z.clone()), z.name.clone())
+                    }
+                    Some("sessions") if field.sessions() => {
+                        let (k, t) = sessions.get(id).ok_or_else(|| perr(ln, format!("sessions {id} is not declared")))?;
+                        (calendar::Source::Sessions(t.clone()), k.clone())
+                    }
+                    _ => return Err(perr(ln, format!("`{name}` reads {}", if field.sessions() {
+                        "a session calendar: `sessions <id>`" } else { "a zone: `zone <id>`" })).into()),
+                };
+                if tok.next().is_some() {
+                    return Err(perr(ln, "expected `derived <input> <field> <src> zone|sessions <id>`").into());
+                }
+                d.derived.push(Derived { line: ln, input, cal: CalField { field, src, source }, key });
             }
             other => return Err(perr(ln, format!("unexpected `{other}` before `inputs` \
                                                   (expected `writer`, `signal`, `input` or `output`)")).into()),
@@ -1719,6 +1829,66 @@ fn parse_decls<'a, I: Iterator<Item = (usize, &'a str)>>(lines: &mut std::iter::
         lines.next();
     }
     Ok(d)
+}
+
+/// IR 24's calendar fields (LUC-119): each `derived` line names one of the last declared inputs, in order, as
+/// the field of a declared timestamp input; the input's name is the field's identity as Python writes it
+/// (`weekday(t,_America/New_York)`), so the fingerprint, which covers the `input` lines, covers which field each
+/// column is. The columns leave the program's inputs: each main-program `input` node reading one becomes a `Cal`
+/// node, the event reads after them move down, and the rows' timestamps are checked against each table's range.
+fn apply_derived(d: &mut Decls, ir: &mut Ir) -> Res<()> {
+    if d.derived.is_empty() {
+        return Ok(());
+    }
+    let n_derived = d.derived.len();
+    let n_user = d.inputs.len().checked_sub(n_derived)
+        .ok_or_else(|| perr(d.derived[0].line, "more `derived` lines than inputs"))?;
+    for (k, dv) in d.derived.iter().enumerate() {
+        let ln = dv.line;
+        if dv.input != n_user + k {
+            return Err(perr(ln, format!("`derived` names input {}, expected {}: the calendar fields are the last \
+                                         inputs, in order", dv.input, n_user + k)));
+        }
+        let src = d.inputs.get(dv.cal.src).filter(|i| dv.cal.src < n_user && i.time)
+            .ok_or_else(|| perr(ln, format!("`derived` reads input {}, which isn't a declared `time` input before \
+                                             the calendar fields", dv.cal.src)))?;
+        let field = format!("{:?}", dv.cal.field);
+        let snake: String = field.chars().enumerate().flat_map(|(i, c)| {
+            let lower = c.to_ascii_lowercase();
+            if c.is_ascii_uppercase() && i > 0 { vec!['_', lower] } else { vec![lower] }
+        }).collect();
+        let want = format!("{snake}({},_{})", src.name, dv.key);
+        let decl = &d.inputs[dv.input];
+        if decl.name != want || decl.unit != "Ratio" || decl.time || decl.tick.is_some() {
+            return Err(perr(ln, format!("input {} is `{} {}`, but its `derived` line makes it `{want} Ratio`",
+                                        dv.input, decl.name, decl.unit)));
+        }
+    }
+    for (j, _) in &d.labels {
+        if *j >= d.outputs.len() || d.outputs[*j].name != format!("out{j}") {
+            return Err(perr(0, format!("`label {j}` names an output that isn't declared as `out{j}`")));
+        }
+    }
+    for op in ir.ops.iter_mut() {
+        if let Op::Input(c) = *op {
+            if (n_user..n_user + n_derived).contains(&c) {
+                *op = Op::Cal(Box::new(d.derived[c - n_user].cal.clone()));
+            } else if c >= n_user + n_derived {
+                *op = Op::Input(c - n_derived); // an event read (design 0023): read j is column n_inputs + j
+            }
+        }
+    }
+    ir.n_inputs = n_user;
+    d.inputs.truncate(n_user);
+    for (j, name) in std::mem::take(&mut d.labels) {
+        d.outputs[j].name = name;
+    }
+    let names: std::collections::HashSet<&str> = d.outputs.iter().map(|o| o.name.as_str()).collect();
+    if names.len() != d.outputs.len() {
+        return Err(perr(0, "two outputs have one name once labelled"));
+    }
+    ir.tf = tf_checks(&ir.ops);
+    Ok(())
 }
 
 /// IR 7 declares every input and every output.
@@ -1905,7 +2075,8 @@ pub(crate) struct TfCheck {
     pub input: usize,
     pub bar: f64,
     pub tables: Vec<Table>,
-    /// The ranges of the cost timetables read at this input (design 0039, §3.4): `[lo, hi)`.
+    /// The ranges of the cost timetables (design 0039, §3.4) and the calendar fields' zones and session tables
+    /// (LUC-119) read at this input: `[lo, hi)`.
     pub spans: Vec<(f64, f64)>,
 }
 
@@ -1919,6 +2090,20 @@ impl TfCheck {
 fn tf_checks(ops: &[Op]) -> Vec<TfCheck> {
     let mut out: Vec<TfCheck> = Vec::new();
     for op in ops {
+        if let Op::Cal(c) = op {
+            // a calendar field's zone or session table (LUC-119), checked like a timetable's range
+            let i = match out.iter().position(|x| x.input == c.src) {
+                Some(i) => i,
+                None => {
+                    out.push(TfCheck { input: c.src, bar: 0.0, tables: Vec::new(), spans: Vec::new() });
+                    out.len() - 1
+                }
+            };
+            let span = c.range();
+            if !out[i].spans.contains(&span) {
+                out[i].spans.push(span);
+            }
+        }
         if let Op::Broker(b) = op {
             // design 0039, §3.4: a cost timetable's range, checked like a timeframe's calendar table
             if let Some(Op::Input(input)) = b.timetable_clock().and_then(|t| ops.get(t)) {
@@ -1963,7 +2148,7 @@ fn tf_checks(ops: &[Op]) -> Vec<TfCheck> {
 
 pub(crate) fn args_of(op: &Op) -> Vec<usize> {
     match op {
-        Op::Input(_) | Op::Const(_) => vec![],
+        Op::Input(_) | Op::Const(_) | Op::Cal(_) => vec![],
         Op::Un(_, a) | Op::St(_, a) | Op::Slot(a) => vec![*a],
         Op::Fixed(_, a, b) => std::iter::once(*a).chain(*b).collect(),
         Op::Bin(_, a, b) | Op::Tw(_, a, b) => vec![*a, *b],
