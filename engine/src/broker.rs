@@ -4709,7 +4709,7 @@ mod tests {
 
     #[test]
     fn the_flag_word_at_ir_22() {
-        assert!(MANAGEMENT_VERSION < crate::ir::MAX_VERSION);
+        assert_eq!((MANAGEMENT_VERSION, crate::ir::MAX_VERSION), (22, COST_SERIES_VERSION));
         assert_eq!(parse_flag_word("512", 22), Ok(512));
         assert_eq!(parse_flag_word("909", 22), Ok(909));
         assert!(parse_flag_word("1024", 22).unwrap_err().contains("needs IR 23"));
