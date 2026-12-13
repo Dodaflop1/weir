@@ -2027,12 +2027,17 @@ class AdjustState:
     (``e``, sequence), with ``*``, ``/`` and ``+`` only. Every factor starts at 1 on the lane's first row (its
     start ``first``): an action effective at or before it is absorbed, whenever it becomes visible, so ``M`` is
     anchored at the first row (§4.3) and the data's first row is already in the shares of every action before it.
-    The column and row schedules both step this class, so their bits agree."""
+    The column and row schedules both step this class, so their bits agree.
 
-    __slots__ = ("first", "q", "r", "d", "s", "pending")
+    ``prev`` and ``exposed`` are the live checks' memory (``actions.watch``, W0217 and W0218): the last raw close
+    seen and whether a position or an order was held into the next row. Only a live stream's checks write them; a
+    snapshot keeps them, so the checks continue after a restore as the backtest's do."""
+
+    __slots__ = ("first", "q", "r", "d", "s", "pending", "prev", "exposed")
 
     def __init__(self):
         self.first, self.q, self.r, self.d, self.s, self.pending = NAN, 1.0, 1.0, 0.0, 1.0, []
+        self.prev, self.exposed = NAN, 0.0
 
     def take(self, fields) -> None:
         self.pending.append([float(fields[0]), float(fields[1]), float(fields[2]), float(fields[3])])
@@ -2059,6 +2064,7 @@ class AdjustState:
 
     def save(self, w) -> None:
         w.u8(TAG_ADJUST)
+        w.u8(ADJUST_STATE_VERSION)
         w.f64(self.first)
         w.f64(self.q)
         w.f64(self.r)
@@ -2068,13 +2074,22 @@ class AdjustState:
         for a in self.pending:
             for v in a:
                 w.f64(v)
+        w.f64(self.prev)
+        w.f64(self.exposed)
 
     def load(self, r) -> None:
         r.check(r.u8() == TAG_ADJUST, "the adjust kernel's state differs from the program's")
+        version = r.u8()
+        if version != ADJUST_STATE_VERSION:
+            raise _snap.WrongProgramError(0, 0, note=(
+                f"the snapshot's adjust kernel state is format {version}, from an earlier build of design 0020's "
+                f"phase 1; this build reads format {ADJUST_STATE_VERSION}: take a new snapshot (phase 1 isn't "
+                "released, so its snapshots don't carry over between builds)"))
         self.first = r.f64()
         self.q, self.r, self.d, self.s = r.f64(), r.f64(), r.f64(), r.f64()
         self.pending = [[r.f64() for _ in range(4)] for _ in range(r.len(32))]
         r.check(all(not _isnan(a[0]) for a in self.pending), "a pending action without an effective time")
+        self.prev, self.exposed = r.f64(), r.f64()
 
 
 class EventReads:
@@ -5257,6 +5272,9 @@ TAG_SCAN, TAG_BROKER, TAG_ACCOUNT, TAG_PORTFOLIO, TAG_TF = 40, 41, 42, 43, 44
 TAG_EVENTS = 45  # an event input's live state (design 0023, D11): not a node, it follows the nodes
 TAG_PERIODS = 46  # `evper`: the per-period ring of `first`, `latest` and `period_ago` (design 0023, §3.5)
 TAG_ADJUST = 47  # the adjust kernel's state, after its event cursor's (design 0020, §6.4)
+# its format, the byte after the tag: 2 since review added the step channel, the first row's start and the live
+# checks' memory (the first build wrote a bool there, 0 or 1, so its snapshots are refused by name)
+ADJUST_STATE_VERSION = 2
 _TAGS = {
     "lag": 1, "rsum": 2, "rmean": 2, "rvar": 3, "rstd": 3, "rmin": 4, "rmax": 4, "ema": 5, "cumsum": 6,
     "cummax": 7, "cummin": 7, "expmean": 8, "expstd": 8, "ffill": 9, "barssince": 10, "rcount": 11,

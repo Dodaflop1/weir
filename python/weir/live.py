@@ -492,7 +492,7 @@ class LivePanel(EventsMixin):
         self._log_cache = None
         self._events = LiveEvents(signal, clock) if signal.event_inputs else None
         self._listed: list = []  # instruments with events queued before they reported: the stream's listings
-        self._watch = {} if signal.ir.adjusted else None  # design 0020: each instrument's runtime checks
+        self._watch = signal.ir.adjusted  # design 0020: the runtime checks of each instrument (W0217, W0218)
         if hasattr(stream, "reserve_lanes"):
             stream.reserve_lanes(len(names))
 
@@ -658,24 +658,25 @@ class LivePanel(EventsMixin):
         self._record(t, present, parsed)
         if self._events is not None:
             self._sync()
-        if self._watch is not None:
+        if self._watch:
             self._watch_rows(t_us, present, cols, out, lane_of)
         return {inst: out[lane_of[inst]] for inst in present}
 
     def _watch_rows(self, t_us, present, cols, out, lane_of) -> None:
         """Design 0020: W0218 and W0217 for each instrument of this cross-section, as ``LiveSignal`` checks a row
-        (``actions.Watch``) and a backtest finds them."""
+        (``actions.watch``, its memory in the lane's adjust kernel, which snapshots keep) and a backtest finds
+        them."""
         from . import actions
-        from .actions import Watch
         from .engine_py import _user_stacklevel
         sig = self.signal
         close = sig._adjust_close()
-        held = None if sig._HELD is None else list(sig.output_names).index(sig._HELD)
+        exposed = sig._exposed_outputs()
         for j, inst in enumerate(present):
             lane = lane_of[inst]
-            c = NAN if close is None else float(sig._close_prices(cols[close[0]][j:j + 1], close[1])[0])
-            h = NAN if held is None else float(out[lane][held])
-            bad, across = self._watch.setdefault(inst, Watch()).row(self._stream.adjust_state(lane), c, h)
+            c = None if close is None else float(sig._close_prices(cols[close[0]][j:j + 1], close[1])[0])
+            e = float(sig._exposure([out[lane][k] for k in exposed])[0]) if exposed else NAN
+            st = self._stream.adjust_state(lane)
+            bad, across = actions.watch(st, st.d, st.s, c, e)
             at = f"`{inst}`'s row at {_iso_us(t_us)}"
             if bad:
                 warnings.warn(actions.dividend_warning(sig.name, f"the dividend on {at} was"), _warning(),

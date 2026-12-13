@@ -1499,11 +1499,25 @@ class Signal:
         return ("lanes", [table.subset(np.flatnonzero(lanes == j)) for j in range(len(g.lanes))])
 
     # --- design 0020, phase 1: the runtime checks of a program that adjusts (W0217, W0218) ------------------------
-    _HELD = None  # the output holding a position, for W0217: a strategy's "position", a portfolio's "units"
+    _EXPOSED: tuple = ()  # W0217: the outputs that, non-zero at a row's end, hold the program into the next row
+
+    def _exposed_outputs(self) -> list:
+        """The indices of the outputs W0217 reads (``_EXPOSED``): a position, and an order waiting for the next
+        bar."""
+        return [list(self.output_names).index(n) for n in self._EXPOSED]
+
+    @staticmethod
+    def _exposure(values) -> np.ndarray:
+        """1 where any of ``values`` (the exposed outputs, arrays or floats) is non-zero and not NaN, else 0."""
+        vals = [np.atleast_1d(np.asarray(v, dtype=np.float64)) for v in values]
+        return np.any([(v != 0.0) & ~np.isnan(v) for v in vals], axis=0).astype(np.float64)
 
     def _adjust_close(self):
         """``(index, tick)`` of the raw `close` input a dividend's factor reads (the one `adjusted()` takes), or
-        None."""
+        None when the program applies no dividends (W0218 doesn't apply)."""
+        from .events import ADJUST, CASH
+        if not any(n.op == "ev" and int(n.params[1]) == ADJUST and int(n.params[3]) == CASH for n in self.ir.nodes):
+            return None
         for i, (n, ty) in enumerate(self.inputs):
             if n == "close" and ty is not None and (ty == Price or ty.tick is not None):
                 return i, ty.tick
@@ -1513,8 +1527,8 @@ class Signal:
         return counts if tick is None else ticks.prices(np.asarray(counts, dtype=np.float64), tick)
 
     def _adjust_warnings(self, layout: "Layout", out) -> None:
-        """W0218 (a dividend that can't be applied) and, for a program that holds positions, W0217 (a split or roll
-        on a held position), each once per backtest with the count and the first row, from the adjust kernel's
+        """W0218 (a dividend that can't be applied, for a program that applies dividends) and, for a program that
+        holds positions, W0217 (a split or roll on a held position or a waiting order), each once per backtest with the count and the first row, from the adjust kernel's
         channels on each lane (``engine_py.adjust_lanes``) and the run's outputs: what live warns on each row."""
         if not self.ir.adjusted or layout.events is None:
             return
@@ -1531,11 +1545,11 @@ class Signal:
         cols = [[np.asarray(c)[p] for c in layout.arrays] for p in present]
         lanes = engine_py.adjust_lanes(self.ir, layout.events, cols)
         close = self._adjust_close()
-        held = None if self._HELD is None else list(self.output_names).index(self._HELD)
+        exposed = self._exposed_outputs()
         bad_rows, across_rows = [], []
         for p, c, (_, _, cash, step) in zip(present, cols, lanes):
             ccol = None if close is None else self._close_prices(c[close[0]], close[1])
-            hcol = None if held is None else np.asarray(out[held])[out_of[p]]
+            hcol = self._exposure([np.asarray(out[j])[out_of[p]] for j in exposed]) if exposed else None
             bad, across = actions.lane_checks(cash, step, ccol, hcol)
             bad_rows += label[p][bad].tolist()
             across_rows += label[p][across].tolist()
@@ -1951,10 +1965,7 @@ class LiveSignal(EventsMixin):
         self._ticks = [(i, ty.tick) for i, (_, ty) in enumerate(signal.inputs) if ty.tick is not None]
         self._row = 0
         self._events = None
-        self._watch = None
-        if signal.ir.adjusted:  # design 0020: the runtime checks, on each row (W0217, W0218)
-            from .actions import Watch
-            self._watch = Watch()
+        self._watch = signal.ir.adjusted  # design 0020: the runtime checks, on each row (W0217, W0218)
         if signal.event_inputs:  # design 0023, phase 2: events between updates, and a log that replays them
             from .live import LiveEvents
             self._events = LiveEvents(signal, clock)
@@ -1990,9 +2001,10 @@ class LiveSignal(EventsMixin):
             out = self._stream.update(values)
         else:
             out = dict(zip(outs, self._stream.update_all(values)))
-        if self._watch is not None:
-            held = self.signal._HELD
-            self._watch_row(self._stream.adjust_state(), values, math.nan if held is None else out[held])
+        if self._watch:
+            st = self._stream.adjust_state()
+            self._watch_row(st, st.d, st.s, values, [out[self.signal.output_names[j]]
+                                                     for j in self.signal._exposed_outputs()])
         self._row += 1
         if self._events is not None:
             for n, v in zip(self._names, logged):
@@ -2001,16 +2013,18 @@ class LiveSignal(EventsMixin):
             self._contract(now)
         return out
 
-    def _watch_row(self, state, values, held) -> None:
+    def _watch_row(self, state, cash, step, values, exposed) -> None:
         """Design 0020: W0218 for a dividend on this row that can't be applied, W0217 for a split or roll on a
-        held position, as a backtest's checks find them (``actions.Watch``); one warning per row."""
+        held position or a waiting order, as a backtest's checks find them (``actions.watch``, its memory in the
+        lane's adjust kernel ``state``, which snapshots keep); one warning per row."""
         from . import actions
         from .live import _iso_us
         sig = self.signal
         close = sig._adjust_close()
-        c = math.nan if close is None else float(sig._close_prices(np.array([values[close[0]]], dtype=np.float64),
-                                                              close[1])[0])
-        bad, across = self._watch.row(state, c, held)
+        c = None if close is None else float(sig._close_prices(np.array([values[close[0]]], dtype=np.float64),
+                                                                   close[1])[0])
+        e = float(sig._exposure(exposed)[0]) if exposed else math.nan
+        bad, across = actions.watch(state, cash, step, c, e)
         if not (bad or across):
             return
         t = [values[i] for i in self._times]
@@ -2085,12 +2099,10 @@ class LiveSignal(EventsMixin):
         # the engine checks the timestamps continue from the last tick
         out = (self._stream.feed(arrays) if tables is None
                else self._stream.feed(arrays, [("global", tb) for tb in tables]))
-        if self._watch is not None:  # design 0020: each row fed, as `update` checks it
-            from types import SimpleNamespace
-            held = self.signal._HELD
-            h = None if held is None else out[list(self.signal.output_names).index(held)]
+        if self._watch:  # design 0020: each row fed, as `update` checks it
+            st, exposed = self._stream.adjust_state(), self.signal._exposed_outputs()
             for r, (d, step) in enumerate(self._stream.adjust_fed):
-                self._watch_row(SimpleNamespace(d=d, s=step), [c[r] for c in arrays], math.nan if h is None else h[r])
+                self._watch_row(st, d, step, [c[r] for c in arrays], [out[j][r] for j in exposed])
         self._row += out.shape[1]
         if tables is not None:
             for (n, ty), arr in zip(self.signal.inputs, arrays):

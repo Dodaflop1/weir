@@ -832,18 +832,26 @@ table in the event input's form too) and `live.event("actions", ...)` check it.
 A live push after its row was processed is design 0023's W0917, not this
 warning."""
 
-EXPLANATIONS["W0217"] = """Runtime warning: a position held across a split or roll.
+EXPLANATIONS["W0217"] = """Runtime warning: a position or a waiting order held across a split or roll.
 
 Design 0020's phase 1 adjusts prices in the signal, not in the broker: the
-broker learns about splits and rolls in phase 3. Until then, when a split or a
-roll (a factor other than 1) takes effect on a bar where a strategy or a
-portfolio holds a position, the broker keeps the old share count, its stop,
-target and resting orders at the old shares' levels, and the bar's prices in
-the new shares: a 2-for-1 split shows a fake 50% loss, and a stop computed the
-bar before fills at once. The backtest warns once with the count and the first
-row; live warns on each bar it happens, so the two name the same bars. Flatten
-before the action takes effect, or leave the instrument out of the run. (Code
-from design 0020's W0214-W0219.)"""
+broker learns about splits and rolls in phase 3. Until then, a split or a roll
+(a factor other than 1) taking effect on a bar finds the broker in the old
+shares. It warns when, at the end of the bar before, the program
+- held a position (a strategy's `position`, a portfolio's `units`): the
+  broker keeps the old share count and its stop and target at the old levels
+  against the new shares' prices, so a 2-for-1 split shows a fake 50% loss,
+  and a stop computed the bar before fills at once;
+- or had an order waiting for the bar: a strategy's entry (`next_entry`: a
+  market entry at the open, or a resting limit, stop or stop-limit entry,
+  placed and priced in the old shares), or a portfolio's rebalance order
+  (`order`, sized at the close; with `fills="close"` nothing waits).
+A split and a roll that cancel exactly on one bar don't move the price and
+don't warn. The backtest warns once with the count and the first row; live
+warns on each bar it happens, and a restored live object keeps the check's
+memory, so the two name the same bars. Flatten and cancel before the action
+takes effect, or leave the instrument out of the run. (Code from design 0020's
+W0214-W0219.)"""
 
 EXPLANATIONS["W0218"] = """Runtime warning: a dividend that can't be applied.
 

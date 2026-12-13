@@ -856,9 +856,12 @@ def _cost_series(costs, price, loc, t, scale=1.0) -> dict | None:
 
 
 class Strategy(Signal):
-    _HELD = "position"  # design 0020: W0217
     """A compiled strategy. ``.backtest(...)`` returns a ``Result``; ``.live()``
     gives per-bar intents and expected fills."""
+
+    # design 0020, W0217: a position, and an entry waiting for the next bar (market or resting), sized and priced
+    # in the shares before a split or roll that takes effect on that bar
+    _EXPOSED = ("position", "next_entry")
 
     _decorator = "@strategy"  # how W0220 names the opt-in
     ENTRY_INPUT = "_entry"

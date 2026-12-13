@@ -156,15 +156,19 @@ def events(table, *, tz: str | None = None):
     effective time warns W0911: it applies late, when it was known.
 
     A table already in the event input's form (or a live event log) is returned as it is, after the same checks
-    (``validate``, with the defaults of ``DEFAULTS`` for a field it leaves out) and the same W0911."""
+    (``validate``) and the same W0911; it must have every field (``KeyError`` otherwise)."""
     import pandas as pd
     if is_event_table(table):
         cols = _columns(table)
+        missing = [f for f in ("split", "cash", "roll") if f not in cols]
+        if missing:
+            raise KeyError(f"an actions table in the event input's form needs columns `known_at`, `effective`, "
+                           f"`split`, `cash` and `roll` (and `instrument` on a panel); missing `{missing[0]}`. A "
+                           "table with `kind` and `value` columns instead is converted, with the other fields at "
+                           f"their defaults {DEFAULTS}")
         known = _instants(pd.Series(_values(cols["known_at"])), tz, "known_at", "end")
         effective = _instants(pd.Series(_values(cols["effective"])), tz, "effective", "start")
-        n = len(effective)
-        fields = [np.asarray(_values(cols[f]), dtype=np.float64) if f in cols else np.full(n, DEFAULTS[f])
-                  for f in ("split", "cash", "roll")]
+        fields = [np.asarray(_values(cols[f]), dtype=np.float64) for f in ("split", "cash", "roll")]
         validate(effective, *fields, _table_row)
         _warn_late(known, effective)
         return table
@@ -365,8 +369,9 @@ def bad_dividends(cash, step, prev) -> np.ndarray:
 
 
 def held_across(step, held) -> np.ndarray:
-    """Where a split or roll takes effect on a position (W0217): the row's step (q / roll) isn't 1 and the position
-    held into the row (``held``: the previous row's, NaN or 0 when flat) isn't flat."""
+    """Where a split or roll takes effect on a position or a waiting order (W0217): the row's step (q / roll)
+    isn't 1 and the exposure held into the row (``held``: the previous row's, NaN or 0 when there is none) isn't
+    0."""
     step, held = (np.atleast_1d(np.asarray(v, dtype=np.float64)) for v in (step, held))
     return (step != 1.0) & (held != 0.0) & ~np.isnan(held)
 
@@ -380,34 +385,32 @@ def dividend_warning(name: str, what: str) -> str:
 
 def split_warning(name: str, what: str) -> str:
     """W0217's message, for ``what`` ("2 splits or rolls (the first on row 40)", "a split or roll of `X`")."""
-    return (f"W0217: `{name}` held a position across {what}: the broker doesn't adjust a position, its levels or "
-            "its orders for a split or roll yet (design 0020's phase 3), so from that bar its P&L, stop and target "
-            "are wrong; flatten before the action takes effect, or leave the instrument out")
+    return (f"W0217: `{name}` held a position, or had an order waiting, across {what}: the broker doesn't adjust "
+            "a position, its stop and target or a waiting order for a split or roll yet (design 0020's phase 3), "
+            "so from that bar its P&L and levels are wrong, and an order sized or priced before it fills in the "
+            "wrong shares; flatten and cancel before the action takes effect, or leave the instrument out")
 
 
-class Watch:
-    """The runtime checks of one lane, live (W0217 and W0218): the previous raw close (carried over missing
-    values, as the program's ``ffill``) and the position held into the next row. ``row`` takes the adjust kernel
-    after a row and returns ``(bad dividend, held across)``, the batch checks' values on that row."""
-
-    __slots__ = ("prev", "held")
-
-    def __init__(self):
-        self.prev, self.held = math.nan, math.nan
-
-    def row(self, state, close, held=math.nan) -> tuple:
-        bad = bool(bad_dividends(state.d, state.s, self.prev)[0])
-        across = bool(held_across(state.s, self.held)[0])
-        if close == close:
-            self.prev = close
-        self.held = held
-        return bad, across
+def watch(memo, cash, step, close, exposed) -> tuple:
+    """One row of the live checks of one lane (W0218 and W0217): ``(bad dividend, exposed across)`` from the
+    adjust kernel's ``cash`` and ``step`` on the row, the row's raw close (None when the program applies no
+    dividends, so W0218 doesn't apply) and
+    whether the program is exposed after the row (a position or an order waiting; NaN if it holds none), the batch
+    checks' values on that row. ``memo`` keeps the last raw close seen (carried over missing values, as the
+    program's ``ffill``) and the exposure held into the row: the lane's ``AdjustState``, so a snapshot keeps it."""
+    bad = close is not None and bool(bad_dividends(cash, step, memo.prev)[0])
+    across = bool(held_across(step, memo.exposed)[0])
+    if close is not None and close == close:
+        memo.prev = close
+    memo.exposed = exposed
+    return bad, across
 
 
 def lane_checks(cash, step, close, held) -> tuple:
-    """The batch checks of one lane (W0218 and W0217): ``(bad dividend rows, held-across rows)`` as boolean arrays,
-    from the adjust kernel's ``cash`` and ``step`` channels, the raw close (None if the program has none) and the
-    position after each row (None for a program that holds none)."""
+    """The batch checks of one lane (W0218 and W0217): ``(bad dividend rows, exposed-across rows)`` as boolean
+    arrays, from the adjust kernel's ``cash`` and ``step`` channels, the raw close (None when the program applies
+    no dividends) and the exposure after each row (a position or an order waiting, non-zero; None for a program
+    that holds none)."""
     n = len(step)
     bad = np.zeros(n, dtype=bool)
     if close is not None:

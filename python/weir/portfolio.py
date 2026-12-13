@@ -119,10 +119,16 @@ class Portfolio(Signal):
     """A compiled portfolio. ``.backtest(panel)`` returns a ``PortfolioResult``."""
 
     _decorator = "@portfolio"  # how W0220 names the opt-in
-    _HELD = "units"  # design 0020: W0217
     _fills_bars = True  # design 0028: W0930-W0933 on the open and close it fills on (and high, low if read)
     DELIST_INPUT = "_delist"
     TIME_INPUT = "_t"
+
+    @property
+    def _EXPOSED(self) -> tuple:
+        """Design 0020, W0217: the units held, and the order waiting for the next open, sized at the close in the
+        shares before a split or roll that takes effect on that bar (with ``fills="close"`` the order fills at
+        its own close, so nothing waits)."""
+        return ("units",) if self.fills == "close" else ("units", "order")
 
     def __init__(self, fn, name=None, *, capital=100_000.0, costs=None, fills="tradingview", long_only=True,
                  max_gross=1.0, cash_buffer=0.01, borrow_pct=0.0, min_notional=0.0, cost_basis="solve",

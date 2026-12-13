@@ -1110,12 +1110,15 @@ class Live(unittest.TestCase):
         """Planted bug: the adjust kernel's pending actions not saved."""
         def save(self, w):
             w.u8(engine_py.TAG_ADJUST)
+            w.u8(engine_py.ADJUST_STATE_VERSION)
             w.f64(self.first)
             w.f64(self.q)
             w.f64(self.r)
             w.f64(self.d)
             w.f64(self.s)
             w.u64(0)
+            w.f64(self.prev)
+            w.f64(self.exposed)
         caught = 0
         for seed in range(N_RANDOM):
             rng, df, ev, sig = self.case(seed)
@@ -1526,6 +1529,175 @@ class HeldAcrossASplit(unittest.TestCase):
         self.assertEqual(len(got), 1, got)
 
 
+    def test_an_order_waiting_across_the_action(self):
+        """An entry decided before the split's bar and filled on it (a market entry at its open, or a resting limit)
+        is sized and priced in the old shares: W0217, in a backtest and live, though nothing was held."""
+        t = T0 + np.arange(8) * D + 14.5 * H
+
+        @strategy(size=units(100), capital=10_000.0)
+        def once(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
+            a = adjusted(close)
+            return Orders(entry=where(a < lag(a, 1), 1.0, 0.0))  # decided at bar 3's close, filled at bar 4's open
+
+        @strategy(size=units(100), capital=10_000.0)
+        def resting(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
+            a = adjusted(close)
+            return Orders(entry=where(a < lag(a, 1), 1.0, 0.0), entry_type=limit(close * 0.5))
+        px = [10, 10, 10, 9.9, 5, 5, 5, 5]
+        df = flat_bars(t, px)
+        ev = table(pd.DataFrame({"effective": [ts(t[4])], "kind": ["split"], "value": [2.0]}))
+        for s in (once, resting):
+            with self.subTest(strategy=s.name):
+                res, got = caught("W0217", lambda: s.backtest(df, actions=ev))
+                self.assertEqual(float(res.bars["position"].iloc[3]), 0.0)  # flat into the split's bar
+                self.assertEqual(len(got), 1, got)
+                self.assertIn("order waiting", got[0])
+                _, live = caught("W0217", lambda: feed_live(s.live(clock=lambda: 1e18), df, ev))
+                self.assertEqual(len(live), 1, live)
+        none = table(pd.DataFrame({"effective": [ts(t[6])], "kind": ["split"], "value": [2.0]}))
+        self.assertEqual(len(caught("W0217", lambda: once.backtest(flat_bars(t, [10] * 8), actions=none))[1]), 0)
+
+    def test_a_portfolio_order_waiting_across_the_action(self):
+        @weir.portfolio(capital=10_000.0)
+        def p(t: Time, open: Price, close: Price) -> weir.Weights:
+            a = adjusted(close)
+            return weir.Weights(where(a < lag(a, 1), 0.5, 0.0))
+        t = T0 + np.arange(8) * D + 14.5 * H
+        px = np.array([10, 10, 10, 9.9, 5, 5, 5, 5.0])
+        long = pd.DataFrame({"open": px, "close": px}, index=pd.MultiIndex.from_arrays(
+            [pd.DatetimeIndex([ts(u) for u in t]), ["A"] * 8], names=["t", "instrument"]))
+        acts = pd.DataFrame({"instrument": ["A"], "effective": [ts(t[4])], "kind": ["split"], "value": [2.0]})
+        res, got = caught("W0217", lambda: p.backtest(long, actions=acts))
+        self.assertEqual(len(got), 1, got)
+
+
+class SnapshotsKeepTheChecks(unittest.TestCase):
+    """The live checks' memory (the previous close, the exposure held into the next row) is in the snapshot, so a
+    restored live object warns as the backtest does."""
+
+    @staticmethod
+    def restored(sig, df, ev, k):
+        """Live over ``df`` with a restart from a snapshot before row ``k``; the W0217 and W0218 messages."""
+        t = us_of(df.index)
+        known = np.asarray(ev["known_at"], dtype=np.float64)
+        order = np.argsort(known, kind="stable")
+        slot = np.searchsorted(t, known, side="left")
+        live = sig.live(clock=lambda: 1e18)
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always", WeirWarning)
+            warnings.filterwarnings("ignore", category=RuntimeWarning)
+            for r in range(len(t)):
+                if r == k:
+                    live = load_state(sig, live.state_bytes(), clock=lambda: 1e18)
+                for j in order[slot[order] == r]:
+                    live.event("actions", known_at=int(known[j]), effective=ts(ev["effective"].iloc[j]),
+                               split=float(ev["split"].iloc[j]), cash=float(ev["cash"].iloc[j]),
+                               roll=float(ev["roll"].iloc[j]))
+                live.update(t=df.index[r], **{c: float(df[c].iloc[r]) for c in df.columns})
+        return [str(x.message)[:5] for x in w if str(x.message)[:5] in ("W0217", "W0218")]
+
+    def test_a_dividend_on_the_first_row_after_a_restore(self):
+        t = T0 + np.arange(8) * D + 14.5 * H
+        df = pd.DataFrame({"close": np.full(8, 10.0)}, index=pd.DatetimeIndex([ts(u) for u in t]))
+        ev = table(pd.DataFrame({"effective": [ts(t[4])], "kind": ["dividend"], "value": [0.5]}))
+        f = BadDividend.sig()
+        self.assertEqual(caught("W0218", lambda: f.backtest(df, actions=ev))[1], [])
+        self.assertEqual(self.restored(f, df, ev, 4), [])
+        bad = table(pd.DataFrame({"effective": [ts(t[4])], "kind": ["dividend"], "value": [12.0]}))
+        self.assertEqual(self.restored(f, df, bad, 4), ["W0218"])
+
+    def test_a_split_on_the_first_row_after_a_restore(self):
+        s = HeldAcrossASplit.strat()
+        df, ev = HeldAcrossASplit().case()
+        self.assertEqual(len(caught("W0217", lambda: s.backtest(df, actions=ev))[1]), 1)
+        self.assertEqual(self.restored(s, df, ev, 4), ["W0217"])
+
+    def test_random_restarts_warn_as_the_backtest(self):
+        @strategy(size=weir.percent_of_equity(50), capital=10_000.0)
+        def s(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
+            a = adjusted(close, dividends=True)
+            return Orders(entry=where(a > ema(a, 3), 1.0, 0.0), exit=a < ema(a, 6))
+        for seed in range(10):
+            rng = np.random.default_rng(15_000 + seed)
+            t = rows(30, rng)
+            df = bars(t, rng)
+            df["open"] = df["close"].shift(1).fillna(df["close"])
+            acts = random_actions(t, rng, n=6)
+            acts.loc[acts["kind"] == "dividend", "value"] *= float(rng.choice([1.0, 100.0]))  # some too large
+            ev = table(acts)
+            _, back = caught("W02", lambda: s.backtest(df, actions=ev))
+            want = {c: sum(int(m.split(" splits or rolls")[0].rsplit(" ", 1)[1]) if "splits or rolls" in m
+                           else int(m.split(" dividends")[0].rsplit(" ", 1)[1]) if " dividends (" in m else 1
+                           for m in back if m.startswith(c)) for c in ("W0217", "W0218")}
+            got = self.restored(s, df, ev, int(rng.integers(1, len(t))))
+            self.assertEqual({c: got.count(c) for c in want}, want, seed)
+
+    def test_a_panel_restart(self):
+        s = strategy(size=units(100), capital=10_000.0, sleeves=2)(HeldAcrossASplit.strat().fn)
+        df, _ = HeldAcrossASplit().case()
+        t = us_of(df.index)
+        live = s.live(universe=["A", "B"], clock=lambda: 1e18)
+        live.event("actions", "B", known_at=int(t[4]), effective=ts(t[4]), split=2.0)
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always", WeirWarning)
+            for r in range(len(t)):
+                if r == 4:
+                    live = load_state(s, live.state_bytes(), universe=["A", "B"], instruments=live.instruments,
+                                      t=df.index[3], clock=lambda: 1e18)
+                row = {c: float(df[c].iloc[r]) for c in df.columns}
+                live.update(df.index[r], {"A": row, "B": row})
+        got = [str(x.message) for x in w if str(x.message).startswith("W0217")]
+        self.assertEqual(len(got), 1, got)
+        self.assertIn("`B`", got[0])
+
+    def test_a_snapshot_of_the_first_format_is_refused_by_name(self):
+        from weir.snapshot import WrongProgramError
+        f = BadDividend.sig()
+        live = f.live(clock=lambda: 1e18)
+        live.update(t=ts(T0), close=10.0)
+
+        def save(self, w):  # the first build: a bool after the tag, no version
+            w.u8(engine_py.TAG_ADJUST)
+            w.bool(True)
+            w.f64(self.q)
+            w.f64(self.r)
+            w.f64(self.d)
+            w.u64(0)
+        with mock.patch.object(engine_py.AdjustState, "save", save):
+            snap = live.state_bytes()
+        with self.assertRaises(WrongProgramError) as cm:
+            load_state(f, snap, clock=lambda: 1e18)
+        self.assertIn("format 1", str(cm.exception))
+
+
+class OnlyProgramsThatApplyDividends(unittest.TestCase):
+    """W0218 is about `adjusted(..., dividends=True)`: a program that never applies dividends doesn't warn."""
+
+    def test_plain_adjusted_prices_and_volumes(self):
+        t = T0 + np.arange(6) * D + 14.5 * H
+        df = pd.DataFrame({"close": np.full(6, 10.0), "volume": np.full(6, 1e4)},
+                          index=pd.DatetimeIndex([ts(u) for u in t]))
+        ev = table(pd.DataFrame({"effective": [ts(t[3])], "kind": ["dividend"], "value": [50.0]}))
+
+        @signal
+        def price(t: Time, close: Price) -> Ratio:
+            a = adjusted(close)
+            return a / lag(a, 1)
+
+        @signal
+        def volume(t: Time, close: Price, volume: Volume) -> Ratio:
+            v = adjusted(volume)
+            return v / lag(v, 1)
+        for f in (price, volume):
+            with self.subTest(signal=f.name):
+                self.assertEqual(caught("W0218", lambda: f.backtest(df[[n for n, _ in f.inputs if n != "t"]],
+                                                                     actions=ev))[1], [])
+                live = f.live(clock=lambda: 1e18)
+                self.assertEqual(caught("W0218", lambda: feed_live(live, df[[n for n, _ in f.inputs if n != "t"]],
+                                                                     ev))[1], [])
+        self.assertEqual(len(caught("W0218", lambda: BadDividend.sig().backtest(df[["close"]], actions=ev))[1]), 1)
+
+
 class BadDividend(unittest.TestCase):
     """W0218: a dividend at or above the previous close can't be applied; it is left out, warned, and damages only
     its own row, the same in a backtest and live."""
@@ -1655,6 +1827,19 @@ class EventFormTables(unittest.TestCase):
         # cash 0 is no dividend: accepted by both
         run(f, df, ev.assign(cash=[0.0]))
         f.live(clock=lambda: 1e18).event("actions", known_at=int(t[2]), effective=ts(t[2]), split=2.0, cash=0.0)
+
+    def test_a_missing_field_is_refused_by_events_and_backtest_alike(self):
+        t = T0 + np.arange(5) * D + 14.5 * H
+        df = pd.DataFrame({"close": np.full(5, 10.0)}, index=pd.DatetimeIndex([ts(u) for u in t]))
+        ev = table(pd.DataFrame({"effective": [ts(t[2])], "kind": ["split"], "value": [2.0]}))
+        for field in ("split", "cash", "roll"):
+            with self.subTest(field=field):
+                with self.assertRaises(KeyError) as a:
+                    wa.events(ev.drop(columns=field))
+                with self.assertRaises(KeyError) as b:
+                    self.sig().backtest(df, actions=ev.drop(columns=field))
+                self.assertIn(f"missing `{field}`", str(a.exception))
+                self.assertEqual(str(a.exception), str(b.exception))
 
     def test_w0911(self):
         t = T0 + np.arange(5) * D + 14.5 * H

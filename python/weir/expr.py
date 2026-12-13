@@ -2926,7 +2926,7 @@ def _m_cash(ctx, loc) -> Expr:
 
 def _adjust_ctx(fname, loc):
     if not _ADJUST:
-        report(Diagnostic("W0216", f"`{fname}` is only available inside a signal or strategy", loc, fname, []))
+        report(Diagnostic("W0216", f"`{fname}` is only available inside a signal, strategy or portfolio", loc, fname, []))
         return None
     ctx = _ADJUST[-1]
     ctx["uses"].append(loc)
