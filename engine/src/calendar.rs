@@ -528,3 +528,82 @@ impl Table {
         }
     }
 }
+
+/// A cost timetable (design 0039, §3.4): a table covering the calendar's range with no gap, whose bucket "dates"
+/// index `values` (0 the default, k the k-th window), and the bar length a market-on-close is priced at the end of
+/// (0: at the bar's start, as every other fill). As the IR carries it, after the calendar tables:
+///
+/// ```text
+/// timetable <id> <calendar id> <bar µs> <n> <value 0> ... <value n-1>
+/// ```
+#[derive(Clone, Debug)]
+pub(crate) struct Timetable {
+    pub table: Table,
+    pub values: Arc<[f64]>,
+    pub bar: f64,
+    /// The last bucket's value: an instant at or past the table's end reads it (rows there are refused first).
+    last: f64,
+}
+
+impl Table {
+    /// The smallest and largest bucket date (over every run and repetition: the extremes are at the corners).
+    pub(crate) fn date_range(&self) -> (i64, i64) {
+        let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+        for g in self.groups.iter() {
+            for run in &self.runs[g.first..g.first + g.n] {
+                for k in [0, run.n - 1] {
+                    for r in [0, g.count - 1] {
+                        let d = run.date + k * run.dstep + r * g.dperiod;
+                        lo = lo.min(d);
+                        hi = hi.max(d);
+                    }
+                }
+            }
+        }
+        (lo, hi)
+    }
+
+    /// The date of the last bucket.
+    fn last_date(&self) -> i64 {
+        match self.groups.last() {
+            Some(g) => {
+                let run = &self.runs[g.first + g.n - 1];
+                run.date + (run.n - 1) * run.dstep + (g.count - 1) * g.dperiod
+            }
+            None => 0,
+        }
+    }
+}
+
+impl Timetable {
+    /// A timetable over `table`, checked: at least a default and one window, every value finite and at least 0,
+    /// `bar` a whole number of µs from 0 to 2^53, and every bucket date an index into `values`.
+    pub(crate) fn new(table: Table, values: Vec<f64>, bar: f64) -> Result<Timetable, String> {
+        if values.len() < 2 {
+            return Err("a timetable has a default and at least one window's value".into());
+        }
+        if !values.iter().all(|v| *v >= 0.0 && v.is_finite()) {
+            return Err("a timetable's values are finite and at least 0".into());
+        }
+        if !(bar >= 0.0 && bar < LIMIT as f64 && bar.fract() == 0.0) {
+            return Err(format!("a timetable's bar {bar} is a whole number of µs from 0 to 2^53"));
+        }
+        let (lo, hi) = table.date_range();
+        if lo < 0 || hi >= values.len() as i64 {
+            return Err(format!("a timetable's buckets index values {lo} to {hi}, beyond its {} values", values.len()));
+        }
+        let last = values.get(table.last_date() as usize).copied().unwrap_or(f64::NAN);
+        Ok(Timetable { table, values: values.into(), bar, last })
+    }
+
+    /// The value at `t`: the bucket holding it (the cursor moves forward only; `None` until the first lookup).
+    #[inline]
+    pub(crate) fn value(&self, cursor: &mut Option<Cursor>, t: f64) -> f64 {
+        let c = cursor.get_or_insert_with(|| self.table.locate(t));
+        if !self.table.seek(c, t) {
+            *cursor = None; // past the end: the next lookup starts afresh
+            return self.last;
+        }
+        self.values.get(self.table.at(c).date as usize).copied().unwrap_or(self.last)
+    }
+}

@@ -2,7 +2,7 @@
 //! `lib.rs` wraps the result in `Program`.
 
 use crate::broker::{self, Broker};
-use crate::calendar::{self, Table};
+use crate::calendar::{self, Table, Timetable};
 use crate::cs::{Cs, CsOp};
 use crate::kernels::{BarsSince, BinOp, CumExt, CumProd, CumSum, Ema, ExpStats, FFill, Fixed, IntRollSum, Lag,
                      Overflow, Retick, RollArgExt, RollCount, RollExt, RollSum, RollVar, Stateful, Tf, TickScale,
@@ -50,11 +50,15 @@ use crate::stream::run_row;
 /// `rargext` and `valuewhen`. IR 21 adds brokers with percent costs (design
 /// 0039, phase 1, `broker::PERCENT_COSTS_VERSION`): bit 8 of the flag word,
 /// four more params (the slippage and half-spread fractions, the off-grid
-/// constant slippage and half spread) and one more output per slot.
+/// constant slippage and half spread) and one more output per slot. IR 22
+/// is another design's. IR 23 adds brokers with cost series (design 0039,
+/// phase 2, `broker::COST_SERIES_VERSION`): bit 10 of the flag word, ten more
+/// params, one arg per series field and `t` with a timetable, and `timetable`
+/// lines after the calendar tables (`parse_timetable`).
 pub(crate) const MIN_VERSION: u32 = 1;
-pub(crate) const MAX_VERSION: u32 = 21;
+pub(crate) const MAX_VERSION: u32 = 23;
 /// Versions between `MIN_VERSION` and `MAX_VERSION` this engine doesn't read: numbers other designs hold.
-pub(crate) const RESERVED_VERSIONS: [u32; 2] = [17, 18];
+pub(crate) const RESERVED_VERSIONS: [u32; 3] = [17, 18, 22];
 
 /// The most inputs a program may have (far above what any signal declares).
 pub(crate) const MAX_INPUTS: usize = 1 << 16;
@@ -508,8 +512,9 @@ fn parse_usize(tok: Option<&str>, what: &str, ln: usize) -> Res<usize> {
 /// Parse node lines until `end` ("output"/"outputs" at top level, "yield" in
 /// a scan body). Returns the ops and the indices listed on the end line.
 /// `tables` are the program's calendar tables (IR 12), which `tf` nodes name.
-fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, version: u32, tables: &[Table])
-             -> Res<(Vec<Op>, Vec<usize>)> {
+#[allow(clippy::too_many_arguments)]
+fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, version: u32, tables: &[Table],
+             timetables: &[Timetable]) -> Res<(Vec<Op>, Vec<usize>)> {
     if depth > MAX_DEPTH {
         return Err(perr(0, format!("scan bodies nested more than {MAX_DEPTH} deep")));
     }
@@ -588,7 +593,7 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
             } else if head == "broker" && np > broker::N_PARAMS + 2 {
                 // design 0022's flag word after the tick pair: its bits fix every other count of the line
                 let tokens = tokens.collect::<Res<Vec<_>>>()?;
-                make_flagged_broker(&args, &tokens, version, ln)?
+                make_flagged_broker(&args, &tokens, version, ln, timetables)?
             } else {
                 let params: Vec<f64> = tokens.map(|p| p?.parse().map_err(|_| perr(ln, "bad param")))
                     .collect::<Res<_>>()?;
@@ -620,7 +625,7 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
                                 _ => return Err(perr(ln, "`scan` must be followed by `{`")),
                             }
                             let n_body = k + args.len();
-                            let (body, yields) = parse_ops(lines, n_body, "yield", depth + 1, version, tables)?;
+                            let (body, yields) = parse_ops(lines, n_body, "yield", depth + 1, version, tables, timetables)?;
                             if yields.len() != k {
                                 return Err(perr(ln, format!("scan has {k} state variables but its body yields {}",
                                                             yields.len())));
@@ -895,6 +900,31 @@ fn gated(op: Op, g: usize, ops: &[Op], depth: usize, ln: usize) -> Res<Op> {
     Ok(Op::Gated(Box::new(Gated { gate: g, op, held: vec![NAN; n] })))
 }
 
+/// A `timetable <id> <calendar id> <bar µs> <n> <values...>` line (design 0039, §3.4): a cost timetable over one of
+/// the program's calendar tables, whose bucket "dates" index its `n` values.
+fn parse_timetable(ln: usize, line: &str, id: usize, tables: &[Table]) -> Res<Timetable> {
+    let mut tok = line.split_whitespace().skip(1);
+    let found = parse_usize(tok.next(), "timetable id", ln)?;
+    if found != id {
+        return Err(perr(ln, format!("expected `timetable {id}`, found `timetable {found}`: number them in order")));
+    }
+    let cal = parse_usize(tok.next(), "calendar id", ln)?;
+    let table = tables.get(cal).ok_or_else(|| perr(ln, format!("timetable {id}: calendar table {cal} is not defined")))?;
+    let num = |t: Option<&str>, what: &str| -> Res<f64> {
+        t.ok_or_else(|| perr(ln, format!("missing {what}")))?.parse::<f64>().map_err(|_| perr(ln, format!("bad {what}")))
+    };
+    let bar = num(tok.next(), "timetable bar")?;
+    let n = parse_usize(tok.next(), "value count", ln)?;
+    if n > line.len() {
+        return Err(perr(ln, "timetable value count larger than the line"));
+    }
+    let values = (0..n).map(|_| num(tok.next(), "timetable value")).collect::<Res<Vec<f64>>>()?;
+    if tok.next().is_some() {
+        return Err(perr(ln, "unexpected tokens after the timetable's values"));
+    }
+    Timetable::new(table.clone(), values, bar).map_err(|e| perr(ln, format!("timetable {id}: {e}")))
+}
+
 /// The table after a `calendar <id> <shapes> <entries>` line (design 0018, §5.2).
 fn parse_calendar(ln: usize, line: &str, lines: &mut Lines, id: usize) -> Res<Table> {
     let mut tok = line.split_whitespace().skip(1);
@@ -1013,11 +1043,15 @@ fn tick_scale(op: &str, p: &str, q: &str, ln: usize) -> Res<TickScale> {
 /// funding, the funding interval and the bar length) and 3 more args (`t`, the
 /// borrow and funding series); bit 7, entry orders (design 0036, IR 19): 2
 /// more params (the stop type and `expire`) and 2 more args (the stop level
-/// and `cancel`); and bit 8, percent costs (design 0039, IR 21): 4 more params
+/// and `cancel`); bit 8, percent costs (design 0039, IR 21): 4 more params
 /// (the slippage and half-spread fractions, the off-grid constant slippage and
-/// half spread) and no arg. Any other bit is refused: one this file's IR can't have
+/// half spread) and no arg; and bit 10, cost series (design 0039 phase 2, IR
+/// 23): 10 more params (the scale, `max_age`, each field's kind and timetable,
+/// which names one of `timetables`) and one arg per series field, then `t`
+/// with a timetable. Any other bit is refused: one this file's IR can't have
 /// says which IR it needs, a reserved one is refused as such.
-fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize) -> Res<Op> {
+fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize, timetables: &[Timetable])
+                       -> Res<Op> {
     let flags = broker::parse_flag_word(tokens[broker::N_PARAMS + 2], version).map_err(|e| perr(ln, e))?;
     let want = broker::flagged_params(flags);
     if tokens.len() != want {
@@ -1051,8 +1085,13 @@ fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize)
         rest = more;
     }
     if flags & broker::FLAG_PERCENT_COSTS != 0 {
-        let (mine, _) = rest.split_at(broker::PERCENT_COSTS_PARAMS);
+        let (mine, more) = rest.split_at(broker::PERCENT_COSTS_PARAMS);
         blocks.percent_costs = Some(broker::PercentCosts::new(mine).map_err(|e| perr(ln, e))?);
+        rest = more;
+    }
+    if flags & broker::FLAG_COST_SERIES != 0 {
+        let (mine, _) = rest.split_at(broker::COST_SERIES_PARAMS);
+        blocks.cost_series = Some(broker::CostSeries::new(mine, timetables).map_err(|e| perr(ln, e))?);
     }
     let b = Broker::with_blocks(args, &params, scale, blocks).map_err(|e| perr(ln, e))?;
     b.check_version(version).map_err(|e| perr(ln, e))?;
@@ -1440,12 +1479,25 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
         tables.push(parse_calendar(cl + 1, l, lines, tables.len())?);
         next = lines.next();
     }
+    // IR 23: the cost timetables (design 0039, §3.4)
+    let mut timetables: Vec<Timetable> = Vec::new();
+    while let Some((tl, l)) = next {
+        if l.split_whitespace().next() != Some("timetable") {
+            break;
+        }
+        if version < broker::COST_SERIES_VERSION {
+            return Err(perr(tl + 1, format!("`timetable` needs IR {} or later (this file is IR {version})",
+                                            broker::COST_SERIES_VERSION)));
+        }
+        timetables.push(parse_timetable(tl + 1, l, timetables.len(), &tables)?);
+        next = lines.next();
+    }
     match next {
         Some((_, l)) if l.split_whitespace().next() == Some("nodes") => {}
         Some((nl, _)) => return Err(perr(nl + 1, "IR has no `nodes` line")),
         None => return Err(perr(0, "IR has no `nodes` line")),
     }
-    let (ops, outputs) = parse_ops(lines, n_inputs, "output", 0, version, &tables)?;
+    let (ops, outputs) = parse_ops(lines, n_inputs, "output", 0, version, &tables, &timetables)?;
     if let Some((ln, l)) = lines.next() {
         return Err(perr(ln + 1, format!("unexpected line after the output line: {:?}", l.trim())));
     }
@@ -1458,6 +1510,12 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
     for op in &ops {
         if let Op::Broker(b) = op {
             b.check_version(version).map_err(|e| perr(0, e))?;
+            if let Some(t) = b.timetable_clock() {
+                // design 0039, §3.4: a timetable is looked up at a timestamp input, whose range is checked first
+                if !matches!(ops.get(t), Some(Op::Input(_))) {
+                    return Err(perr(0, "`broker`: a cost timetable's clock must be a timestamp input"));
+                }
+            }
         }
     }
     if ops.iter().any(|op| matches!(op, Op::Portfolio(_))) {
@@ -1499,6 +1557,23 @@ pub(crate) struct TfCheck {
 fn tf_checks(ops: &[Op]) -> Vec<TfCheck> {
     let mut out: Vec<TfCheck> = Vec::new();
     for op in ops {
+        if let Op::Broker(b) = op {
+            // design 0039, §3.4: a cost timetable's range, checked like a timeframe's calendar table
+            if let Some(Op::Input(input)) = b.timetable_clock().and_then(|t| ops.get(t)) {
+                let i = match out.iter().position(|c| c.input == *input) {
+                    Some(i) => i,
+                    None => {
+                        out.push(TfCheck { input: *input, bar: 0.0, tables: Vec::new() });
+                        out.len() - 1
+                    }
+                };
+                for tab in b.timetable_tables() {
+                    if !out[i].tables.iter().any(|x| x.same(tab)) {
+                        out[i].tables.push(tab.clone());
+                    }
+                }
+            }
+        }
         if let Op::Tf(k, _, t) = op {
             let input = match ops[*t] {
                 Op::Input(c) => c,

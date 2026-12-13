@@ -289,6 +289,19 @@ pub(crate) enum Bug {
     CostSnapSkipped,
     /// The impact rounded up on its own, apart from the percent costs (two round-ups per fill).
     CostRoundedApart,
+    // cost series (design 0039 phase 2, §8)
+    /// A cost series read at the fill bar's own close (lookahead) instead of the value latched at the close before.
+    SeriesReadAtFillBar,
+    /// An invalid series value latched as 0.
+    InvalidLatchedAsZero,
+    /// Warm-up bars before a series' first valid value counted as held.
+    WarmupCountedAsHeld,
+    /// The cost scale applied to the constant percents instead of the series.
+    ScaleOnConstants,
+    /// A timetable read at the bar's end for every fill.
+    TimetableAtBarEnd,
+    /// A series field's latch left out of snapshots.
+    CostLatchNotSaved,
 }
 
 #[cfg(test)]

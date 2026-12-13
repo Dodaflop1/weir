@@ -1394,9 +1394,11 @@ impl fmt::Display for LoadError {
                 write!(f, "unsupported IR version {found}: this engine reads IR {min} to {max}")?;
                 let reserved = (*min..=*max).contains(found) && ir::RESERVED_VERSIONS.contains(found);
                 if reserved {
-                    // a number another design holds (IR 17, 18): no released engine reads it yet
-                    write!(f, " except {}, which are reserved for designs this engine doesn't have yet",
-                           ir::RESERVED_VERSIONS.map(|v| v.to_string()).join(" and "))?;
+                    // a number another design holds (IR 17, 18, 22): no released engine reads it yet
+                    let v = ir::RESERVED_VERSIONS.map(|v| v.to_string());
+                    let (last, rest) = v.split_last().map_or(("", &[][..]), |(l, r)| (l.as_str(), r));
+                    write!(f, " except {} and {last}, which are reserved for designs this engine doesn't have yet",
+                           rest.join(", "))?;
                 }
                 if let Some(w) = writer {
                     write!(f, "; the file was written by {w}")?;
