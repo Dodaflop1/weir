@@ -49,6 +49,46 @@ _CALENDAR_RANGE, _TOO_CLOSE = 10, 11  # design 0018: a timeframe's calendar rang
 # design 0023: event inputs (`WEIR_TICK_EVENT_*` in weir.h)
 _EVENT_QUEUE_FULL, _EVENT_TIME_WENT_BACK, _EVENT_VALUES, _EVENT_TIME, _EVENT_INPUT = 12, 13, 14, 15, 16
 _EVENT_REVISION, _EVENT_ROW, _GLOBAL_EVENT_ROWS, _LISTING, _EVENT_PERIOD = 17, 18, 19, 20, 22
+_ACTIONS_FULL, _ACTION_VALUE = 23, 24  # design 0020 (`WEIR_TICK_ACTIONS_FULL`, `WEIR_TICK_ACTION_VALUE`)
+
+
+class _AdjustState:
+    """A Rust stream's adjust kernel as the live checks read it (design 0020; ``engine_py.AdjustState``'s fields):
+    ``d`` and ``s`` from the last update, ``prev`` and ``exposed`` the checks' memory, written back into the engine
+    so that snapshots keep it."""
+
+    __slots__ = ("_get", "_set")
+
+    def __init__(self, get, set_memo):
+        self._get, self._set = get, set_memo
+
+    def _state(self):
+        buf = (ctypes.c_double * 8)()
+        self._get(buf, 8)
+        return list(buf)
+
+    first = property(lambda self: self._state()[0])
+    q = property(lambda self: self._state()[1])
+    r = property(lambda self: self._state()[2])
+    d = property(lambda self: self._state()[3])
+    s = property(lambda self: self._state()[4])
+    pending_count = property(lambda self: int(self._state()[7]))
+
+    @property
+    def prev(self):
+        return self._state()[5]
+
+    @prev.setter
+    def prev(self, v):
+        self._set(float(v), self._state()[6])
+
+    @property
+    def exposed(self):
+        return self._state()[6]
+
+    @exposed.setter
+    def exposed(self, v):
+        self._set(self._state()[5], float(v))
 
 
 class _EventTable(ctypes.Structure):
@@ -228,6 +268,18 @@ def _declare_events(lib) -> None:
                                ctypes.POINTER(_Overflow)], i32),
         "weir_panel_batch_long_events": ([v, ctypes.POINTER(_dptr), sz, sp, sp, sz, sz, sz, tp, sz, sp, sz, _dptr,
                                           ctypes.c_char_p, sz, ctypes.POINTER(_PanelOverflow)], i32),
+        # design 0020: adjusted prices (the capacity, the adjust kernel's state and the live checks' memory)
+        "weir_batch_events_actions": ([v, ctypes.POINTER(_dptr), sz, sz, tp, sz, sz, _dptr, ctypes.c_char_p, sz,
+                                       ctypes.POINTER(_Overflow)], i32),
+        "weir_panel_batch_long_events_actions": ([v, ctypes.POINTER(_dptr), sz, sp, sp, sz, sz, sz, tp, sz, sp, sz,
+                                                  sz, _dptr, ctypes.c_char_p, sz, ctypes.POINTER(_PanelOverflow)],
+                                                 i32),
+        "weir_stream_reserve_actions": ([v, sz], i32),
+        "weir_stream_adjust_state": ([v, _dptr, sz], i32),
+        "weir_stream_set_adjust_memo": ([v, d, d], i32),
+        "weir_panel_stream_reserve_actions": ([v, sz], i32),
+        "weir_panel_stream_adjust_state": ([v, sz, _dptr, sz], i32),
+        "weir_panel_stream_set_adjust_memo": ([v, sz, d, d], i32),
         "weir_stream_push_event_raw": ([v, sz, d, _dptr, sz, i32, u64p, ip], i32),
         "weir_stream_reserve_events": ([v, sz, sz], i32),
         "weir_stream_events_taken": ([v, sz, ep, sz, _dptr, sz], sz),
@@ -332,6 +384,10 @@ def _event_error(ir, detail, msg, panel=False):
         return ValueError(f"an event of `{name}` needs `period`, the end of the period it describes")
     if k == _EVENT_QUEUE_FULL:
         return ValueError(f"event input `{name}`'s queue is full: {msg}")
+    if k == _ACTIONS_FULL:  # design 0020, §6.1: the Python engine's exception
+        err = _tf().ActionsFull(detail.input, None if detail.lane < 0 else detail.lane,
+                                None if detail.row < 0 else detail.row, detail.expected)
+        return ValueError(f"engine rejected the cross-section: {err}") if panel else err
     return None
 
 
@@ -411,9 +467,10 @@ class RustProgram:
             self._lib.weir_program_free(h)
             self._h = None
 
-    def batch(self, columns, events=None) -> np.ndarray:
+    def batch(self, columns, events=None, actions=None) -> np.ndarray:
         """Column schedule; returns (n_outputs, T). ``events`` (design 0023): per event input,
-        ``("global", EventTable)``, as ``PyProgram.batch``."""
+        ``("global", EventTable)``, as ``PyProgram.batch``; ``actions`` the adjust kernel's capacity (design
+        0020, 8 by default)."""
         _tf().tf_checks(self.ir, columns)  # a timeframe's checks, with the Python engine's messages
         cols, ptrs = _col_ptrs(columns)
         T = len(cols[0]) if cols else 0
@@ -426,8 +483,9 @@ class RustProgram:
                 _tf()._lane_horizons(spec.decl, np.asarray(cols[spec.decl.t_input], dtype=np.float64))
             tables, keep = _event_tables(self.ir, events)
             overflow = _Overflow()
-            rc = self._lib.weir_batch_events(self._h, ptrs, len(cols), T, tables, len(events),
-                                             out.ctypes.data_as(_dptr), err, len(err), ctypes.byref(overflow))
+            cap = _tf().DEFAULT_ACTION_CAPACITY if actions is None else int(actions)
+            rc = self._lib.weir_batch_events_actions(self._h, ptrs, len(cols), T, tables, len(events), cap,
+                                                     out.ctypes.data_as(_dptr), err, len(err), ctypes.byref(overflow))
             del keep
             if rc != 0:
                 raise RuntimeError(f"engine error: {err.value.decode()}")
@@ -470,7 +528,7 @@ class RustProgram:
         return out.transpose(0, 2, 1)
 
     def batch_panel_long(self, columns, t, lane, lanes: int, rows: int, cells=None, outputs=None,
-                         events=None) -> np.ndarray:
+                         events=None, actions=None) -> np.ndarray:
         """Column schedule over a panel given as its present cells (LUC-57), as
         ``PyProgram.batch_panel_long``: ``columns`` (R,) each, one per input,
         ``t`` / ``lane`` (R,) each cell's grid row and lane, timestamp-major
@@ -502,10 +560,12 @@ class RustProgram:
                     _tf()._lane_horizons(spec.decl, tcol[p], [int(r) for r in label[p]])
             tables, keep = _event_tables(self.ir, events)
             selp = None if sel is None else _usize(sel)
-            rc = self._lib.weir_panel_batch_long_events(
+            cap = _tf().DEFAULT_ACTION_CAPACITY if actions is None else int(actions)
+            rc = self._lib.weir_panel_batch_long_events_actions(
                 self._h, ptrs, len(cols), row_ix.ctypes.data_as(sp), lane_ix.ctypes.data_as(sp), R, lanes, rows,
                 tables, len(events), None if selp is None else selp.ctypes.data_as(sp),
-                0 if selp is None else len(selp), out.ctypes.data_as(_dptr), err, len(err), ctypes.byref(overflow))
+                0 if selp is None else len(selp), cap, out.ctypes.data_as(_dptr), err, len(err),
+                ctypes.byref(overflow))
             del keep
         elif sel is None:
             rc = self._lib.weir_panel_batch_long(self._h, ptrs, len(cols), row_ix.ctypes.data_as(sp),
@@ -645,6 +705,17 @@ class RustStream:
     def event_end(self) -> float:
         return self._lib.weir_stream_event_end(self._h)
 
+    def adjust_state(self):
+        """Design 0020: the adjust kernel after the last update (``PyStream.adjust_state``), or None."""
+        if not self._lib.weir_stream_adjust_state(self._h, None, 0):
+            return None
+        return _AdjustState(lambda buf, n: self._lib.weir_stream_adjust_state(self._h, buf, n),
+                            lambda prev, exposed: self._lib.weir_stream_set_adjust_memo(self._h, prev, exposed))
+
+    def reserve_actions(self, n) -> None:
+        """Design 0020, §6.1: room for ``n`` pending actions (``Stream::reserve_actions``)."""
+        self._lib.weir_stream_reserve_actions(self._h, int(n))
+
     def _taken(self) -> None:
         if self.events is None:
             return
@@ -737,11 +808,16 @@ class RustStream:
         saved = self.snapshot()  # a rejected history changes nothing: restore on any error
         out = np.empty((self._n_out, T))
         pos = [0] * len(ends)
+        adjust = self.adjust_state()
+        self.adjust_fed = np.empty((T, 2)) if adjust is not None else None  # design 0020: each row's (D, step)
         try:
             for t in range(T):
                 for k, h in enumerate(ends):
                     pos[k] = self._push_table(k, events[k][1], pos[k], h[t])
                 out[:, t] = self.update_all([c[t] for c in cols])
+                if adjust is not None:
+                    st = adjust._state()
+                    self.adjust_fed[t] = (st[3], st[4])
             for k in range(len(ends)):
                 self._push_table(k, events[k][1], pos[k], np.inf)
         except BaseException:
@@ -839,6 +915,18 @@ class RustPanelStream:
     @property
     def event_end(self) -> float:
         return self._lib.weir_panel_stream_event_end(self._h)
+
+    def adjust_state(self, lane):
+        """Design 0020: lane ``lane``'s adjust kernel after the last update (``PyPanelStream.adjust_state``)."""
+        lib, h = self._lib, self._h
+        if not lib.weir_panel_stream_adjust_state(h, lane, None, 0):
+            return None
+        return _AdjustState(lambda buf, n: lib.weir_panel_stream_adjust_state(h, lane, buf, n),
+                            lambda prev, exposed: lib.weir_panel_stream_set_adjust_memo(h, lane, prev, exposed))
+
+    def reserve_actions(self, n) -> None:
+        """Design 0020, §6.1: room for ``n`` pending actions in every lane (``PanelStream::reserve_actions``)."""
+        self._lib.weir_panel_stream_reserve_actions(self._h, int(n))
 
     def _taken(self, presence) -> None:
         lib, h = self._lib, self._h

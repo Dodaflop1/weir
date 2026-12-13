@@ -49,6 +49,18 @@ pub(crate) const COUNT: u8 = 2;
 pub(crate) const ARRIVED: u8 = 3;
 pub(crate) const NEW_COUNT: u8 = 4;
 pub(crate) const NEW_SUM: u8 = 5;
+/// The `adjust` read (design 0020, IR 18): a channel of the adjust kernel of the `actions` input, in the order of
+/// `ADJUST_CHANNELS` (Python's `events.ADJUST`).
+pub(crate) const ADJUST: u8 = 6;
+/// The adjust kernel's channels: the product of the splits `q`, of the rolls, the cash due on the row, and the row's
+/// step (`q / roll` of the splits and rolls due on it).
+pub(crate) const ADJUST_CHANNELS: usize = 4;
+/// The snapshot tag of the adjust kernel's state, after its cursor's (design 0020, §6.4).
+pub(crate) const TAG_ADJUST: u8 = 47;
+/// The format byte after `TAG_ADJUST` (Python's `ADJUST_STATE_VERSION`).
+pub(crate) const ADJUST_STATE_VERSION: u8 = 2;
+/// The pending actions a lane may hold before any `reserve_actions` (design 0020, §6.1).
+pub const DEFAULT_ACTION_CAPACITY: usize = 8;
 
 // ------------------------------------------------------------ the period ring
 
@@ -133,11 +145,153 @@ pub(crate) struct FieldDecl {
 }
 
 /// What a visibility (plain or `at_open`) of an input keeps, for the reads the program makes: the event-program
-/// nodes it sums over (`new_sum`, in node order) and its count windows (in µs, ascending).
+/// nodes it sums over (`new_sum`, in node order), its count windows (in µs, ascending), and whether the adjust
+/// kernel reads it (design 0020: the plain visibility of the `actions` input).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Need {
     pub sums: Vec<usize>,
     pub windows: Vec<f64>,
+    pub adjust: bool,
+}
+
+// ------------------------------------------------------------ the adjust kernel (design 0020)
+
+/// The adjust kernel of one lane (design 0020, §4.2 and §6.1; `AdjustState` in Python, operation for operation):
+/// the actions visible but not yet effective, and the factors so far. An action (`effective`, split `q`, cash `D`,
+/// `roll`) is taken when it becomes visible and is due on the first row starting at or after its `effective` time:
+/// on that row `q` and `roll` multiply into their products and into the row's step (`q / roll`), and the cash
+/// amounts are summed into the row's `D`. Due actions are folded in order of `effective`, then in the order taken,
+/// with `*`, `/` and `+` only. Every factor starts at 1 on the lane's first row (its start `first`): an action
+/// effective at or before it is absorbed, whenever it becomes visible.
+///
+/// `prev` and `exposed` are the memory of the live checks Weir's Python package makes (W0217, W0218): the last raw
+/// close seen and the exposure held into the next row. The engine only keeps them, in snapshots.
+///
+/// The pending list holds at most `capacity` actions after a row (`Stream::reserve_actions`): a row that would
+/// leave more is refused before anything changes (`TickError::ActionsFull`), and a backtest refuses its table at the
+/// same row. It is reserved for `capacity` plus the actions one row can take, so it never allocates.
+#[derive(Clone, Debug)]
+pub(crate) struct Adjust {
+    pub first: f64,
+    pub q: f64,
+    pub r: f64,
+    pub d: f64,
+    pub s: f64,
+    pending: Vec<[f64; 4]>,
+    pub prev: f64,
+    pub exposed: f64,
+    pub capacity: usize,
+}
+
+impl Adjust {
+    pub(crate) fn new(capacity: usize, takes: usize) -> Self {
+        Adjust { first: NAN, q: 1.0, r: 1.0, d: 0.0, s: 1.0, pending: Vec::with_capacity(capacity + takes), prev: NAN,
+                 exposed: 0.0, capacity }
+    }
+
+    /// Room for `capacity` pending actions, and `takes` more taken by one row before it settles. Allocates.
+    pub(crate) fn reserve(&mut self, capacity: usize, takes: usize) {
+        self.capacity = capacity;
+        let want = capacity.max(self.pending.len()) + takes;
+        self.pending.reserve(want.saturating_sub(self.pending.len()));
+    }
+
+    /// An action visible from this row: the event's fields `effective`, `split`, `cash`, `roll`.
+    #[inline]
+    pub(crate) fn take(&mut self, fields: &[f64]) {
+        if let [e, q, d, roll, ..] = *fields {
+            self.pending.push([e, q, d, roll]);
+        }
+    }
+
+    /// The row starting at `t`: apply what is due.
+    #[inline]
+    pub(crate) fn settle(&mut self, t: f64) {
+        if self.first.is_nan() {
+            self.first = t;
+        }
+        self.d = 0.0;
+        self.s = 1.0;
+        // a planted bug: every visible action due at once, whatever its effective time
+        let t = if planted(Bug::ActionAppliedWhenVisible) { f64::INFINITY } else { t };
+        loop {
+            // the due action with the earliest `effective`, the first taken among equal ones (Python's stable sort)
+            let mut best: Option<usize> = None;
+            for (i, a) in self.pending.iter().enumerate() {
+                if a[0] <= t && best.map_or(true, |b| a[0] < self.pending[b][0]) {
+                    best = Some(i);
+                }
+            }
+            let a = match best {
+                Some(i) => self.pending.remove(i),
+                None => break,
+            };
+            if a[0] <= self.first {
+                continue; // effective before the data starts: its first row already trades after it
+            }
+            self.q *= a[1];
+            self.d += a[2];
+            self.r *= a[3];
+            self.s = self.s * a[1] / a[3];
+        }
+    }
+
+    /// The pending actions.
+    pub(crate) fn pending(&self) -> usize {
+        self.pending.len()
+    }
+
+    #[inline]
+    pub(crate) fn read(&self, channel: f64) -> f64 {
+        match channel as usize {
+            0 => self.q,
+            1 => self.r,
+            2 => self.d,
+            3 => self.s,
+            _ => NAN,
+        }
+    }
+
+    pub(crate) fn save(&self, w: &mut Writer) {
+        w.u8(TAG_ADJUST);
+        w.u8(ADJUST_STATE_VERSION);
+        for v in [self.first, self.q, self.r, self.d, self.s] {
+            w.f64(v);
+        }
+        if planted(Bug::PendingActionsNotSaved) {
+            w.usize(0); // a planted bug: the pending actions are lost on a restart
+        } else {
+            w.usize(self.pending.len());
+            for a in &self.pending {
+                for &v in a {
+                    w.f64(v);
+                }
+            }
+        }
+        w.f64(self.prev);
+        w.f64(self.exposed);
+    }
+
+    pub(crate) fn load(&mut self, r: &mut Reader) -> Loaded {
+        let tag = r.u8()?;
+        r.check(tag == TAG_ADJUST, "the adjust kernel's state differs from the program's")?;
+        let format = r.u8()?;
+        r.check(format == ADJUST_STATE_VERSION, "the adjust kernel's state is of another format")?;
+        self.first = r.f64()?;
+        self.q = r.f64()?;
+        self.r = r.f64()?;
+        self.d = r.f64()?;
+        self.s = r.f64()?;
+        let n = r.len(32)?;
+        self.pending.clear();
+        for _ in 0..n {
+            self.pending.push([r.f64()?, r.f64()?, r.f64()?, r.f64()?]);
+        }
+        r.check(self.pending.iter().all(|a| !a[0].is_nan()), "a pending action without an effective time")?;
+        self.prev = r.f64()?;
+        self.exposed = r.f64()?;
+        Ok(())
+    }
 }
 
 /// One event input: its `event` line, its `field` lines and its event program (`evprog`).
@@ -259,6 +413,11 @@ pub(crate) struct ReadCursor {
 impl ReadCursor {
     pub fn new(windows: usize) -> Self {
         ReadCursor { vis: 0, prev: 0, lo: vec![0; windows] }
+    }
+
+    /// The events this row made visible: `[prev, vis)` in the table's order.
+    pub fn new_events(&self) -> std::ops::Range<usize> {
+        self.prev..self.vis
     }
 
     /// Move to the row whose bound (`end(t)`, or `t` for `at_open`) is `bound`: bounds never decrease.
@@ -398,10 +557,12 @@ struct Cursor {
     windows: Vec<(f64, VecDeque<f64>)>,
     start: Option<Arrivals>,
     lanes: Vec<Arrivals>,
+    /// The adjust kernel reading this cursor's events (design 0020).
+    adjust: Option<Adjust>,
 }
 
 impl Cursor {
-    fn new(ops: &[Op], need: &Need, shared: bool) -> Self {
+    fn new(ops: &[Op], need: &Need, shared: bool, takes: usize) -> Self {
         let n = need.sums.len();
         Cursor {
             ops: ops.to_vec(),
@@ -413,6 +574,7 @@ impl Cursor {
             windows: need.windows.iter().map(|&w| (w, VecDeque::new())).collect(),
             start: shared.then(|| Arrivals::new(n)),
             lanes: if shared { Vec::new() } else { vec![Arrivals::new(n)] },
+            adjust: need.adjust.then(|| Adjust::new(DEFAULT_ACTION_CAPACITY, takes)),
         }
     }
 
@@ -427,6 +589,9 @@ impl Cursor {
     #[inline]
     fn take(&mut self, e: f64, inputs: &[f64], overflow: &mut Overflow) {
         run_row(&mut self.ops, &mut self.vals, inputs, overflow, 0);
+        if let Some(adj) = &mut self.adjust {
+            adj.take(inputs);
+        }
         for a in &mut self.lanes {
             a.add(&self.vals, &self.sum_nodes);
         }
@@ -454,6 +619,7 @@ impl Cursor {
     #[inline]
     fn read(&self, lane: usize, kind: u8, node: usize, n: f64) -> f64 {
         match kind {
+            ADJUST => self.adjust.as_ref().map_or(NAN, |a| a.read(n)),
             HELD => {
                 if self.count > 0 {
                     self.vals.get(node).copied().unwrap_or(NAN)
@@ -529,6 +695,9 @@ impl Cursor {
         for a in self.start.iter().chain(&self.lanes) {
             a.save(w);
         }
+        if let Some(adj) = &self.adjust {
+            adj.save(w);
+        }
     }
 
     /// Load what `save` wrote into a fresh cursor with as many lanes.
@@ -551,6 +720,9 @@ impl Cursor {
         }
         for a in self.start.iter_mut().chain(&mut self.lanes) {
             a.load(r, count)?;
+        }
+        if let Some(adj) = &mut self.adjust {
+            adj.load(r)?;
         }
         Ok(())
     }
@@ -624,7 +796,7 @@ pub(crate) struct Source {
 impl Source {
     pub fn new(decl: &EventDecl, shared: bool, capacity: usize) -> Self {
         let (nf, width) = (decl.fields.len(), decl.width());
-        let cursor = |m: usize| decl.needs[m].as_ref().map(|need| Cursor::new(&decl.ops, need, shared));
+        let cursor = |m: usize| decl.needs[m].as_ref().map(|need| Cursor::new(&decl.ops, need, shared, capacity));
         Source {
             delay: decl.delay,
             period: decl.period,
@@ -658,6 +830,41 @@ impl Source {
         self.taken.reserve(n.saturating_sub(self.taken.len()));
         self.taken_vals.reserve((n * w).saturating_sub(self.taken_vals.len()));
         self.revisions.reserve(n.saturating_sub(self.revisions.len()));
+        if let Some(Some(c)) = self.cursors.first_mut() {
+            if let Some(adj) = &mut c.adjust {
+                let cap = adj.capacity;
+                adj.reserve(cap, n);
+            }
+        }
+    }
+
+    /// The adjust kernel this source's events feed (design 0020), if any.
+    pub fn adjust(&self) -> Option<&Adjust> {
+        self.cursors[0].as_ref().and_then(|c| c.adjust.as_ref())
+    }
+
+    /// The adjust kernel, to write the live checks' memory into.
+    pub fn adjust_mut(&mut self) -> Option<&mut Adjust> {
+        self.cursors[0].as_mut().and_then(|c| c.adjust.as_mut())
+    }
+
+    /// Room for `n` pending actions in the adjust kernel (design 0020). Allocates.
+    pub fn reserve_actions(&mut self, n: usize) {
+        let takes = self.capacity;
+        if let Some(adj) = self.adjust_mut() {
+            adj.reserve(n, takes);
+        }
+    }
+
+    /// The adjust kernel's pending actions after a row starting at `t` and ending at `h`, if it took its events
+    /// (nothing changes): `Some((pending, capacity))` for a source the adjust kernel reads.
+    pub fn actions_after(&self, t: f64, h: f64) -> Option<(usize, usize)> {
+        let adj = self.adjust()?;
+        let w = self.width;
+        // the queue holds its late events, then on-time ones in order of `e`: the row takes a prefix
+        let taken = self.queue.iter().take_while(|m| m.e.is_nan() || m.e <= h).count();
+        let later = (0..taken).filter(|i| !(self.qvals.get(i * w).copied().unwrap_or(NAN) <= t)).count();
+        Some((adj.pending.iter().filter(|a| !(a[0] <= t)).count() + later, adj.capacity))
     }
 
     /// Room for `n` times in every count window (and points in the event program's time windows). Allocates.
@@ -771,6 +978,9 @@ impl Source {
         }
         if let Some(c) = plain {
             c.expire(h);
+            if let Some(adj) = &mut c.adjust {
+                adj.settle(t);
+            }
         }
         if let Some(c) = open {
             while let Some(&m) = self.opened.front() {

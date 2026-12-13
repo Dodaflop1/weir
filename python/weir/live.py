@@ -349,6 +349,17 @@ class EventsMixin:
         """The late events (``LateEvent``), in the order reported (W0917)."""
         return list(self._need_events().late)
 
+    def reserve_actions(self, n: int) -> None:
+        """A signal with adjusted prices (design 0020, §6.1): room for ``n`` actions announced but not yet
+        effective per instrument, 8 until then. An ``update`` that would leave more is refused (a ``ValueError``)
+        and changes nothing; ``backtest(..., reserve_actions=n)`` refuses the same row. Call it at start-up: a
+        restored live object starts again at 8."""
+        if not self.signal.ir.adjusted:
+            raise TypeError(f"`{self.signal.name}` doesn't adjust prices: it has no actions to reserve room for")
+        if isinstance(n, bool) or not isinstance(n, (int, np.integer)) or n < 1:
+            raise ValueError(f"`reserve_actions` takes a whole number of actions, at least 1, not {n!r}")
+        self._stream.reserve_actions(int(n))
+
 
 def _iso_us(us) -> str:
     try:

@@ -83,6 +83,13 @@ extern "C" {
 #define WEIR_TICK_EVENT_TABLES 21        /* a backtest with the wrong number of event tables: expected, got_count */
 #define WEIR_TICK_EVENT_PERIOD 22        /* an event's period is NaN, for an input that declares one: input, row (a
                                             table's, or -1 for a push) */
+/* Design 0020's adjusted prices. */
+#define WEIR_TICK_ACTIONS_FULL 23        /* a row would leave more actions announced but not yet effective than the
+                                            adjust kernel holds: input = the actions input, lane or -1, row (a
+                                            backtest's, or -1); expected = the capacity (weir_*_reserve_actions) */
+#define WEIR_TICK_ACTION_VALUE 24        /* an action with an invalid field: input, row (a table's, or -1 for a
+                                            push); expected = the field (0 effective, 1 split, 2 cash, 3 roll),
+                                            got = the value */
 #define WEIR_TICK_OTHER 0xFFFFFFFFu      /* a kind added after this header */
 
 /* WeirSnapshotError.kind: why a snapshot was refused (Rust's SnapshotError). */
@@ -451,6 +458,11 @@ int weir_program_event_info(const WeirProgram *p, size_t k, WeirEventInfo *info)
 int weir_batch_events(const WeirProgram *p, const double *const *cols, size_t n_cols, size_t len,
                       const WeirEventTable *tables, size_t n_tables, double *out, char *err, size_t err_len,
                       WeirOverflow *overflow);
+/* weir_batch_events with room for `actions` pending actions in a program with adjusted prices (design 0020;
+ * weir_batch_events allows 8, as a fresh stream does). */
+int weir_batch_events_actions(const WeirProgram *p, const double *const *cols, size_t n_cols, size_t len,
+                              const WeirEventTable *tables, size_t n_tables, size_t actions, double *out, char *err,
+                              size_t err_len, WeirOverflow *overflow);
 
 /* weir_panel_batch_long (or, with `outputs` non-NULL, weir_panel_batch_long_outputs) for a program with event
  * inputs: a per-instrument input's table gives each event's lane; a global input's applies to every lane. */
@@ -459,6 +471,12 @@ int weir_panel_batch_long_events(const WeirProgram *p, const double *const *cols
                                  const WeirEventTable *tables, size_t n_tables, const size_t *outputs,
                                  size_t n_outputs, double *out, char *err, size_t err_len,
                                  WeirPanelOverflow *overflow);
+/* weir_panel_batch_long_events with room for `actions` pending actions per lane (design 0020). */
+int weir_panel_batch_long_events_actions(const WeirProgram *p, const double *const *cols, size_t n_cols,
+                                         const size_t *row, const size_t *lane, size_t cells, size_t lanes,
+                                         size_t rows, const WeirEventTable *tables, size_t n_tables,
+                                         const size_t *outputs, size_t n_outputs, size_t actions, double *out,
+                                         char *err, size_t err_len, WeirPanelOverflow *overflow);
 
 /* Push an event of event input `input`: `values` holds its fields, then its period and revision if declared
  * (WeirEventInfo.values of them); `clock` is the live clock when it arrived, in microseconds (NaN for none: an
@@ -478,6 +496,18 @@ int weir_stream_push_event_raw(WeirStream *s, size_t input, double known_at, con
 
 /* Room for `n` queued events of input `input` (64 until then). Allocates. */
 int weir_stream_reserve_events(WeirStream *s, size_t input, size_t n);
+
+/* Adjusted prices (design 0020): a program that adjusts reads the event input `actions` (fields effective,
+ * split, cash, roll), pushed with weir_stream_push_event. Its adjust kernel holds up to 8 actions announced but
+ * not yet effective per lane; weir_stream_reserve_actions reserves `n` (allocates; call at start-up), and an
+ * update that would leave more is WEIR_TICK_ACTIONS_FULL, changing nothing. weir_stream_adjust_state writes
+ * [first row's start, product of the splits, product of the rolls, the row's cash, the row's step, the live
+ * checks' last close, their exposure, pending actions] (up to `len` values) and returns 1 if the program adjusts,
+ * else 0; weir_stream_set_adjust_memo writes the live checks' memory, which snapshots keep (Weir's Python package
+ * makes these two calls). */
+int weir_stream_reserve_actions(WeirStream *s, size_t n);
+int weir_stream_adjust_state(const WeirStream *s, double *out, size_t len);
+int weir_stream_set_adjust_memo(WeirStream *s, double prev, double exposed);
 
 /* The events of input `input` the last update took, in the order applied: copies up to `cap` into `evs` and
  * their values (fields + 4 each, as weir_stream_push_event_raw takes them) into `values` (up to `values_cap`),
@@ -508,6 +538,9 @@ int weir_panel_stream_update_listings(WeirPanelStream *s, const double *values, 
                                       const uint8_t *presence, size_t lanes, const size_t *listing_lanes,
                                       const size_t *listing_ids, size_t n_listings, double *out, size_t n_out);
 int weir_panel_stream_reserve_events(WeirPanelStream *s, size_t input, size_t n);
+int weir_panel_stream_reserve_actions(WeirPanelStream *s, size_t n);
+int weir_panel_stream_adjust_state(const WeirPanelStream *s, size_t lane, double *out, size_t len);
+int weir_panel_stream_set_adjust_memo(WeirPanelStream *s, size_t lane, double prev, double exposed);
 size_t weir_panel_stream_events_taken(const WeirPanelStream *s, size_t input, int64_t lane, WeirTakenEvent *evs,
                                       size_t cap, double *values, size_t values_cap);
 double weir_panel_stream_event_end(const WeirPanelStream *s);

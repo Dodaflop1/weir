@@ -169,6 +169,13 @@ impl WeirTickError {
             TickError::BadListing { lane, listing } => (d.kind, d.expected, d.lane) = (20, *listing, *lane as i64),
             TickError::EventTables { expected, got } => (d.kind, d.expected, d.got_count) = (21, *expected, *got),
             TickError::EventPeriod { event, row: r } => (d.kind, d.input, d.row) = (22, *event, row(r)),
+            TickError::ActionsFull { event, lane, row: r, capacity } => {
+                (d.kind, d.input, d.lane, d.row, d.expected) =
+                    (23, *event, lane.map_or(-1, |l| l as i64), row(r), *capacity)
+            }
+            TickError::ActionValue { input, row: r, field, value } => {
+                (d.kind, d.input, d.row, d.expected, d.got) = (24, *input, row(r), *field, *value)
+            }
             _ => d.kind = u32::MAX,
         }
         d
@@ -1397,6 +1404,29 @@ pub unsafe extern "C" fn weir_batch_events(
     err_len: usize,
     overflow: *mut WeirOverflow,
 ) -> i32 {
+    unsafe { weir_batch_events_actions(p, cols, n_cols, len, tables, n_tables, 8, out, err, err_len, overflow) }
+}
+
+/// `weir_batch_events` with room for `actions` pending actions in a program with adjusted prices (design 0020,
+/// `Program::backtest_events_with_actions`; `weir_batch_events` allows 8).
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn weir_batch_events_actions(
+    p: *const Program,
+    cols: *const *const f64,
+    n_cols: usize,
+    len: usize,
+    tables: *const WeirEventTable,
+    n_tables: usize,
+    actions: usize,
+    out: *mut f64,
+    err: *mut c_char,
+    err_len: usize,
+    overflow: *mut WeirOverflow,
+) -> i32 {
     let r = catch_unwind(AssertUnwindSafe(|| {
         if p.is_null() || (out.is_null() && len > 0) {
             return Err("null pointer".to_string());
@@ -1406,7 +1436,7 @@ pub unsafe extern "C" fn weir_batch_events(
         let mut fields = Vec::new();
         let events = unsafe { event_tables(tables, n_tables, &mut fields) }?;
         let out = unsafe { slice_mut(out, len * prog.outputs().len()) };
-        prog.backtest_events(&inputs, &events, out).map_err(|e| e.to_string())
+        prog.backtest_events_with_actions(&inputs, &events, actions, out).map_err(|e| e.to_string())
     }));
     match r {
         Ok(Ok(report)) => {
@@ -1454,6 +1484,38 @@ pub unsafe extern "C" fn weir_panel_batch_long_events(
     err_len: usize,
     overflow: *mut WeirPanelOverflow,
 ) -> i32 {
+    unsafe {
+        weir_panel_batch_long_events_actions(p, cols, n_cols, row, lane, cells, lanes, rows, tables, n_tables, outputs,
+                                             n_outputs, 8, out, err, err_len, overflow)
+    }
+}
+
+/// `weir_panel_batch_long_events` with room for `actions` pending actions per lane in a program with adjusted
+/// prices (design 0020, `Program::backtest_panel_long_events_with_actions`).
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn weir_panel_batch_long_events_actions(
+    p: *const Program,
+    cols: *const *const f64,
+    n_cols: usize,
+    row: *const usize,
+    lane: *const usize,
+    cells: usize,
+    lanes: usize,
+    rows: usize,
+    tables: *const WeirEventTable,
+    n_tables: usize,
+    outputs: *const usize,
+    n_outputs: usize,
+    actions: usize,
+    out: *mut f64,
+    err: *mut c_char,
+    err_len: usize,
+    overflow: *mut WeirPanelOverflow,
+) -> i32 {
     let r = catch_unwind(AssertUnwindSafe(|| {
         if p.is_null() || ((row.is_null() || lane.is_null()) && cells > 0) {
             return Err("null pointer".to_string());
@@ -1469,13 +1531,9 @@ pub unsafe extern "C" fn weir_panel_batch_long_events(
         let events = unsafe { event_tables(tables, n_tables, &mut fields) }?;
         let (row, lane) = unsafe { (slice(row, cells), slice(lane, cells)) };
         let out = unsafe { slice_mut(out, n_out) };
-        if outputs.is_null() {
-            prog.backtest_panel_long_events(&inputs, row, lane, lanes, rows, &events, out)
-        } else {
-            let select = unsafe { slice(outputs, n_outputs) };
-            prog.backtest_panel_long_events_outputs(&inputs, row, lane, lanes, rows, &events, select, out)
-        }
-        .map_err(|e| e.to_string())
+        let select = if outputs.is_null() { None } else { Some(unsafe { slice(outputs, n_outputs) }) };
+        prog.backtest_panel_long_events_with_actions(&inputs, row, lane, lanes, rows, &events, select, actions, out)
+            .map_err(|e| e.to_string())
     }));
     match r {
         Ok(Ok(report)) => {
@@ -1571,6 +1629,70 @@ pub unsafe extern "C" fn weir_stream_reserve_events(s: *mut CStream, input: usiz
         status(cs, r)
     }));
     r.unwrap_or_else(|_| panicked())
+}
+
+/// Room for `n` pending actions in a program with adjusted prices (design 0020, `Stream::reserve_actions`; 8 until
+/// then). Returns 0, or 1 for a null handle. Allocates.
+///
+/// # Safety
+/// `s` must be null or a live stream handle from this library.
+#[no_mangle]
+pub unsafe extern "C" fn weir_stream_reserve_actions(s: *mut CStream, n: usize) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() {
+            return null_pointer();
+        }
+        unsafe { &mut *s }.stream.reserve_actions(n);
+        0
+    }));
+    r.unwrap_or_else(|_| panicked())
+}
+
+/// The adjust kernel after the last update (design 0020, `Stream::adjust_state`): writes `[first row's start,
+/// product of the splits, product of the rolls, the row's cash, the row's step, the live checks' last close, their
+/// exposure, pending actions]` into `out` (up to `len` values). Returns 1 if the program adjusts, 0 if it doesn't (or
+/// for a null handle). Weir's Python package reads it for its live checks (W0217, W0218).
+///
+/// # Safety
+/// `s` must be null or a live stream handle from this library; `out` null or valid for `len` writes.
+#[no_mangle]
+pub unsafe extern "C" fn weir_stream_adjust_state(s: *const CStream, out: *mut f64, len: usize) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() {
+            return 0;
+        }
+        write_adjust(unsafe { &*s }.stream.adjust_state(), out, len)
+    }));
+    r.unwrap_or(0)
+}
+
+/// Write the live checks' memory (the last raw close, the exposure held into the next row) into the adjust kernel
+/// (design 0020, `Stream::set_adjust_memo`), which snapshots keep. Returns 1 if the program adjusts, else 0.
+///
+/// # Safety
+/// `s` must be null or a live stream handle from this library.
+#[no_mangle]
+pub unsafe extern "C" fn weir_stream_set_adjust_memo(s: *mut CStream, prev: f64, exposed: f64) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() {
+            return 0;
+        }
+        i32::from(unsafe { &mut *s }.stream.set_adjust_memo(prev, exposed))
+    }));
+    r.unwrap_or(0)
+}
+
+fn write_adjust(state: Option<[f64; 8]>, out: *mut f64, len: usize) -> i32 {
+    match state {
+        Some(v) => {
+            if !out.is_null() {
+                let dst = unsafe { slice_mut(out, len.min(v.len())) };
+                dst.copy_from_slice(&v[..dst.len()]);
+            }
+            1
+        }
+        None => 0,
+    }
 }
 
 /// Copy taken events into `evs` (up to `cap` of them) and their values (`width` each: the fields, period,
@@ -1793,6 +1915,55 @@ pub unsafe extern "C" fn weir_panel_stream_reserve_events(s: *mut CPanelStream, 
         panel_status(cs, r)
     }));
     r.unwrap_or_else(|_| panicked())
+}
+
+/// Room for `n` pending actions in every lane's adjust kernel, and in lanes and listings added later (design 0020,
+/// `PanelStream::reserve_actions`). Returns 0, or 1 for a null handle. Allocates.
+///
+/// # Safety
+/// `s` must be null or a live panel stream handle from this library.
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_stream_reserve_actions(s: *mut CPanelStream, n: usize) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() {
+            return null_pointer();
+        }
+        unsafe { &mut *s }.stream.reserve_actions(n);
+        0
+    }));
+    r.unwrap_or_else(|_| panicked())
+}
+
+/// `weir_stream_adjust_state` for lane `lane` of a panel (`PanelStream::adjust_state`).
+///
+/// # Safety
+/// `s` must be null or a live panel stream handle from this library; `out` null or valid for `len` writes.
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_stream_adjust_state(s: *const CPanelStream, lane: usize, out: *mut f64,
+                                                        len: usize) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() {
+            return 0;
+        }
+        write_adjust(unsafe { &*s }.stream.adjust_state(lane), out, len)
+    }));
+    r.unwrap_or(0)
+}
+
+/// `weir_stream_set_adjust_memo` for lane `lane` of a panel (`PanelStream::set_adjust_memo`).
+///
+/// # Safety
+/// `s` must be null or a live panel stream handle from this library.
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_stream_set_adjust_memo(s: *mut CPanelStream, lane: usize, prev: f64,
+                                                           exposed: f64) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() {
+            return 0;
+        }
+        i32::from(unsafe { &mut *s }.stream.set_adjust_memo(lane, prev, exposed))
+    }));
+    r.unwrap_or(0)
 }
 
 /// `weir_stream_events_taken` on a panel (`PanelStream::taken_events`): lane `lane`'s events of a per-instrument

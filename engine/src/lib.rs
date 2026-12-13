@@ -1153,6 +1153,7 @@ impl Stream {
                     *l = row[input];
                 }
             }
+            ev.check_actions(&inner.ir, &inner.time_inputs, columns, &self.last_time, t)?;
         }
         Ok(t)
     }
@@ -1804,6 +1805,34 @@ pub enum TickError {
         /// The queue's capacity.
         capacity: usize,
     },
+    /// The adjust kernel of a program with adjusted prices (design 0020, §6.1) would hold more actions announced
+    /// but not yet effective than its capacity after this row: 8 per lane unless reserved
+    /// ([`Stream::reserve_actions`], [`PanelStream::reserve_actions`], or a backtest's
+    /// [`Program::backtest_events_with_actions`]). Live, the update is refused and nothing changes; a backtest
+    /// refuses the same row before running.
+    ActionsFull {
+        /// The `actions` event input.
+        event: usize,
+        /// The lane, for a panel.
+        lane: Option<usize>,
+        /// For a backtest, the row (a panel's grid row); `None` for a single tick.
+        row: Option<usize>,
+        /// The capacity.
+        capacity: usize,
+    },
+    /// An action pushed to, or in the table of, the `actions` input of a program with adjusted prices has an
+    /// invalid field (design 0020): `effective` must be finite, `split` and `roll` finite and positive, `cash`
+    /// finite and at least 0.
+    ActionValue {
+        /// The `actions` event input.
+        input: usize,
+        /// For a table, the row; `None` for a push.
+        row: Option<usize>,
+        /// The field: 0 `effective`, 1 `split`, 2 `cash`, 3 `roll`.
+        field: usize,
+        /// The value given.
+        value: f64,
+    },
     /// A panel push for the wrong lane: a per-instrument input needs one of the lanes (an instrument with no
     /// lane yet takes [`PanelStream::push_listing`]), a global input none.
     EventLane {
@@ -2007,6 +2036,30 @@ impl fmt::Display for TickError {
                 "event input {input}'s queue is full ({capacity} events not yet visible): reserve more with \
                  `reserve_events`"
             ),
+            TickError::ActionsFull { event, lane, row, capacity } => {
+                write!(f, "event input {event} (actions)")?;
+                if let Some(lane) = lane {
+                    write!(f, ", lane {lane}")?;
+                }
+                if let Some(row) = row {
+                    write!(f, ", row {row}")?;
+                }
+                write!(f, ": more than {capacity} actions announced and not yet effective; reserve more with \
+                           `reserve_actions`")
+            }
+            TickError::ActionValue { input, row, field, value } => {
+                let (name, rule) = match field {
+                    0 => ("effective", "a finite time"),
+                    1 => ("split", "finite and positive"),
+                    2 => ("cash", "finite and at least 0"),
+                    _ => ("roll", "finite and positive"),
+                };
+                write!(f, "event input {input} (actions)")?;
+                if let Some(row) = row {
+                    write!(f, " at row {row}")?;
+                }
+                write!(f, ": `{name}` must be {rule}, not {value}")
+            }
             TickError::EventLane { input, lane: Some(lane), lanes } => write!(
                 f,
                 "event input {input} can't take an event for lane {lane}: it is global (push it without a lane), \

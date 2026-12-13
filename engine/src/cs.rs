@@ -283,6 +283,11 @@ pub(crate) enum Bug {
     GlobalSteppedPerLane,
     /// An event input's queue left out of a snapshot (and its restore reads none).
     EventQueueNotSaved,
+    // adjusted prices (design 0020, phase 2)
+    /// The adjust kernel's pending actions left out of a snapshot (and its restore reads none).
+    PendingActionsNotSaved,
+    /// The batch's adjust kernel applies an action as soon as it is visible, not at its effective time.
+    ActionAppliedWhenVisible,
     // percent costs (design 0039, §8)
     /// A percent taken of the signed price (a negative price pays the trader).
     PercentOfSignedPrice,

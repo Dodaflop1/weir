@@ -4,7 +4,8 @@
 use crate::broker::{self, Broker};
 use crate::calendar::{self, Table, Timetable};
 use crate::cs::{Cs, CsOp};
-use crate::events::{Bar, EvRead, EventDecl, FieldDecl, Need, Periods, AGE, ARRIVED, COUNT, HELD, LIMIT,
+use crate::events::{Bar, EvRead, EventDecl, FieldDecl, Need, Periods, ADJUST, ADJUST_CHANNELS, AGE, ARRIVED, COUNT,
+                    HELD, LIMIT,
                     MAX_PERIODS_AGO, NEW_COUNT, NEW_SUM, TAG_PERIODS};
 use crate::kernels::{BarsSince, BinOp, CumExt, CumProd, CumSum, Ema, ExpStats, FFill, Fixed, IntRollSum, Lag,
                      Overflow, Retick, RollArgExt, RollCount, RollExt, RollSum, RollVar, Stateful, Tf, TickScale,
@@ -43,9 +44,10 @@ use crate::stream::run_row;
 /// 2 and 3 of the flag word, each with its params, args and outputs. IR 17
 /// adds event inputs (design 0023, phase 3, `EVENTS_VERSION`): `event`,
 /// `field` and `evprog` lines before `nodes`, the `ev` read in the main
-/// program and `evper` in event programs. IR 18 is reserved for adjusted
-/// prices (design 0020) and refused as an unsupported version
-/// (`RESERVED_VERSIONS`). IR 19 adds brokers with entry orders (design 0036, phase 1,
+/// program and `evper` in event programs. IR 18 adds adjusted prices (design
+/// 0020, phase 2, `ADJUSTED_VERSION`): the `adjust` op, a read of the adjust
+/// kernel of the `actions` event input, whose `event` line has `bar 0.0`
+/// (`make_adjust`, `check_adjust`). IR 19 adds brokers with entry orders (design 0036, phase 1,
 /// `broker::ENTRY_ORDERS_VERSION`; like every feature, they need a file of at
 /// least that version): bit 7 of the flag word, two more params
 /// (the stop type and `expire`), two more args (the stop level and `cancel`)
@@ -66,8 +68,12 @@ use crate::stream::run_row;
 /// after the calendar tables (`parse_timetable`).
 pub(crate) const MIN_VERSION: u32 = 1;
 pub(crate) const MAX_VERSION: u32 = 23;
-/// Versions between `MIN_VERSION` and `MAX_VERSION` this engine doesn't read: numbers other designs hold.
-pub(crate) const RESERVED_VERSIONS: [u32; 1] = [18];
+/// Versions between `MIN_VERSION` and `MAX_VERSION` this engine doesn't read: numbers other designs hold (none
+/// since design 0020's phase 2 took IR 18).
+pub(crate) const RESERVED_VERSIONS: [u32; 0] = [];
+
+/// The first version with adjusted prices: `adjust` and the `actions` input (design 0020, phase 2).
+pub(crate) const ADJUSTED_VERSION: u32 = 18;
 
 /// The first version with event inputs (design 0023, phase 3).
 pub(crate) const EVENTS_VERSION: u32 = 17;
@@ -633,6 +639,23 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
             ops.push(Op::Input(n_inputs + reads.len() - 1));
             continue;
         }
+        if head == "adjust" {
+            // design 0020: a read of the adjust kernel, which becomes an input column as an `ev` read does
+            let params = (0..np).map(|_| tok.next().ok_or_else(|| perr(ln, "missing param"))?.parse::<f64>()
+                .map_err(|_| perr(ln, "bad param"))).collect::<Res<Vec<f64>>>()?;
+            if tok.next().is_some() {
+                return Err(perr(ln, "unexpected tokens after an `adjust` line's params"));
+            }
+            let reads = match (&mut scope.reads, depth) {
+                (Some(reads), 0) => reads,
+                _ => return Err(perr(ln, "`adjust` outside the main program: the adjust kernel is read by the \
+                                          main program only")),
+            };
+            let rd = make_adjust(&args, &params, scope.evlens, version, ln)?;
+            reads.push(rd);
+            ops.push(Op::Input(n_inputs + reads.len() - 1));
+            continue;
+        }
         let op = {
             let tokens = (0..np).map(|_| tok.next().ok_or_else(|| perr(ln, "missing param")));
             if matches!(head, "iadd" | "isub" | "imul" | "icumsum" | "irsum" | "t2p" | "p2t") {
@@ -857,6 +880,58 @@ fn make_ev(a: &[usize], p: &[f64], evlens: &[usize], version: u32, ln: usize) ->
     Ok(EvRead { input, kind, node, n, mode: mode as usize })
 }
 
+/// An `adjust` read (design 0020, §6.1): no args; params `(input, channel)`: the `actions` event input whose
+/// adjust kernel it reads, and the channel, 0 the product of the splits, 1 of the rolls, 2 the cash due on the row,
+/// 3 the row's step. The input's shape is checked once the program is read (`check_adjust`).
+fn make_adjust(a: &[usize], p: &[f64], evlens: &[usize], version: u32, ln: usize) -> Res<EvRead> {
+    if version < ADJUSTED_VERSION {
+        return Err(perr(ln, format!("`adjust` needs IR {ADJUSTED_VERSION} or later (this file is IR {version})")));
+    }
+    if !a.is_empty() || p.len() != 2 {
+        return Err(perr(ln, "`adjust` takes no args and 2 params (input, channel)"));
+    }
+    let (k, channel) = (p[0], p[1]);
+    if !(whole_us(k, 0.0) && (k as usize) < evlens.len()) {
+        return Err(perr(ln, format!("`adjust`: event input {k} is not declared")));
+    }
+    if !(whole_us(channel, 0.0) && channel < ADJUST_CHANNELS as f64) {
+        return Err(perr(ln, format!("`adjust`: unknown channel {channel} (0 to {})", ADJUST_CHANNELS - 1)));
+    }
+    Ok(EvRead { input: k as usize, kind: ADJUST, node: usize::MAX, n: channel, mode: 0 })
+}
+
+/// The fields of the `actions` input (design 0020, §4.2): name, unit, whether it is a time.
+const ACTION_FIELDS: [(&str, &str, bool); 4] =
+    [("effective", "Time", true), ("split", "Ratio", false), ("cash", "Price", false), ("roll", "Ratio", false)];
+
+/// Whether an event input is the `actions` input the compiler adds for adjusted prices (design 0020): named
+/// `actions`, per instrument, `bar 0.0` (visible from the first row starting at or after `known_at`), no delay,
+/// period or revision, the four fields of §4.2 and an empty event program.
+pub(crate) fn is_actions(d: &EventDecl) -> bool {
+    d.name == "actions" && !d.global && matches!(d.bar, Bar::Fixed(b) if b == 0.0) && d.delay == 0.0 && !d.period
+        && !d.revision && d.ops.is_empty() && d.fields.len() == ACTION_FIELDS.len()
+        && d.fields.iter().zip(ACTION_FIELDS).all(|(f, (n, u, t))| f.name == n && f.unit == u && f.time == t
+                                                   && f.tick.is_none())
+}
+
+/// Every `adjust` read names an `actions` input, and only such an input has `bar 0.0` (design 0020).
+fn check_adjust(events: &[EventDecl], reads: &[EvRead]) -> Res<()> {
+    for rd in reads.iter().filter(|rd| rd.kind == ADJUST) {
+        if !is_actions(&events[rd.input]) {
+            return Err(perr(0, format!("`adjust` reads event input {}, which isn't an `actions` input (`event <k> \
+                                        actions scope instrument bar 0.0 delay 0.0 period 0 revision 0 fields 4`, \
+                                        fields effective, split, cash and roll, and no event program)", rd.input)));
+        }
+    }
+    for (k, d) in events.iter().enumerate() {
+        if matches!(d.bar, Bar::Fixed(b) if b == 0.0) && !is_actions(d) {
+            return Err(perr(0, format!("event input {k} has `bar 0.0`, which only the `actions` input of adjusted \
+                                        prices may have (IR {ADJUSTED_VERSION})")));
+        }
+    }
+    Ok(())
+}
+
 /// `evper` (design 0023, §3.5), in an event program: args `(x, period)`; params `(n, which)`: the period `n`
 /// before the newest (0 to 10,000), its first print (`which` 0) or its latest revision (1).
 fn make_evper(a: &[usize], p: &[f64], ln: usize) -> Res<Op> {
@@ -911,7 +986,9 @@ fn parse_event(ln: usize, line: &str, lines: &mut Lines, k: usize, version: u32,
         }
         t => {
             let b = number(t)?;
-            if !whole_us(b, 1.0) {
+            // design 0020: the `actions` input has `bar 0.0` (IR 18; `check_adjust` checks its shape)
+            let zero = b == 0.0 && version >= ADJUSTED_VERSION && name == "actions";
+            if !(whole_us(b, 1.0) || zero) {
                 return Err(perr(ln, format!("invalid bar {b} (whole microseconds, at least 1)")));
             }
             Bar::Fixed(b)
@@ -1007,6 +1084,7 @@ fn event_needs(events: &mut [EventDecl], reads: &[EvRead]) {
             need.sums.push(rd.node);
             need.sums.sort_unstable();
         }
+        need.adjust |= rd.kind == ADJUST;
         if rd.kind == COUNT && rd.n != 0.0 && !need.windows.contains(&rd.n) {
             need.windows.push(rd.n);
             need.windows.sort_by(f64::total_cmp);
@@ -1849,6 +1927,7 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
     let mut reads = Vec::new();
     let mut scope = Scope { reads: Some(&mut reads), evlens: &evlens, event: false, limit: None };
     let (ops, outputs) = parse_ops(lines, n_inputs, "output", 0, version, &tables, &timetables, &mut scope)?;
+    check_adjust(&events, &reads)?;
     event_needs(&mut events, &reads);
     if let Some((ln, l)) = lines.next() {
         return Err(perr(ln + 1, format!("unexpected line after the output line: {:?}", l.trim())));
