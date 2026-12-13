@@ -82,8 +82,10 @@
 //! reaches a level (at the open on a gap through it), and `expire=` and
 //! `cancel=` end a resting entry. Bit 7 of the flag word; the broker reads the
 //! stop level and `cancel` as inputs, and appends 3 outputs (`entry_stop`,
-//! `entry_bars_left`, `stop_limit_refused`). IR 18 is reserved for a design
-//! this engine doesn't have yet (adjusted prices), and refused.
+//! `entry_bars_left`, `stop_limit_refused`). IR 18 is adjusted prices
+//! (design 0020): the `adjust` op reads the adjust kernel of the `actions`
+//! event input, which folds splits, dividends and rolls into each
+//! instrument's factors (`Stream::reserve_actions`).
 //!
 //! **Event inputs** (IR 17, design 0023): tables of events, each with the
 //! time it became known, joined to the rows causally: an event becomes
@@ -393,15 +395,15 @@ impl Program {
         self.inner.ir.version
     }
 
-    /// The lowest and highest IR versions this engine reads: `(min, max)`. Not every version between them:
-    /// IR 18 is reserved for a design this engine doesn't have yet, and refused
-    /// ([`Program::reads_ir_version`] says which are read).
+    /// The lowest and highest IR versions this engine reads: `(min, max)`. A version between them that a
+    /// design holds before this engine has it would be refused (none is now: IR 18, adjusted prices, was the
+    /// last); [`Program::reads_ir_version`] says which are read.
     pub fn supported_ir_versions() -> (u32, u32) {
         (ir::MIN_VERSION, ir::MAX_VERSION)
     }
 
     /// Whether this engine reads files of IR `version`: one from [`Program::supported_ir_versions`]'s range that
-    /// isn't reserved for a design this engine doesn't have yet (IR 18).
+    /// isn't reserved for a design this engine doesn't have yet (none is, since IR 18 became adjusted prices).
     pub fn reads_ir_version(version: u32) -> bool {
         (ir::MIN_VERSION..=ir::MAX_VERSION).contains(&version) && !ir::RESERVED_VERSIONS.contains(&version)
     }
@@ -1538,7 +1540,7 @@ impl fmt::Display for LoadError {
                 write!(f, "unsupported IR version {found}: this engine reads IR {min} to {max}")?;
                 let reserved = (*min..=*max).contains(found) && ir::RESERVED_VERSIONS.contains(found);
                 if reserved {
-                    // numbers other designs hold (IR 18): no released engine reads them yet
+                    // numbers other designs hold (none since IR 18): no released engine reads them yet
                     let v = ir::RESERVED_VERSIONS.map(|v| v.to_string());
                     let listed = match v.split_last() {
                         Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),

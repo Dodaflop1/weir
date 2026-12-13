@@ -90,8 +90,8 @@ MARGIN_IR_VERSION = 16
 # IR 19 adds brokers with entry orders (design 0036, phase 1): bit 7
 # of the `broker` line's flag word, two params (the stop type, `expire`), two
 # args (the stop level, `cancel`) and three outputs (`entry_stop`,
-# `entry_bars_left`, `stop_limit_refused`). IR 18 is reserved for adjusted
-# prices (design 0020) and no engine reads it yet. A program with such a broker is written as IR 19,
+# `entry_bars_left`, `stop_limit_refused`). IR 18 is adjusted prices (design
+# 0020, phase 2, below). A program with such a broker is written as IR 19,
 # with declaration lines, by `save()` and by `to_text()` alike, whatever else
 # it has; every other program keeps its version and its text.
 ENTRY_ORDERS_IR_VERSION = 19
@@ -338,7 +338,7 @@ class IR:
 
     @cached_property
     def adjusted(self) -> bool:
-        """Whether the program reads the adjust kernel (design 0020, phase 1: the Python engine only)."""
+        """Whether the program reads the adjust kernel (design 0020): an IR 18 feature (phase 2)."""
         from .events import ADJUST
         return any(n.op == "ev" and int(n.params[1]) == ADJUST for n in self.nodes)
 
