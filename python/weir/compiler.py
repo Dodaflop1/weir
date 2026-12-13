@@ -120,12 +120,21 @@ EVENTS_IR_VERSION = 17
 # `to_text()` alike, whatever else it has (design 0040's operators included);
 # every other program keeps its version and its text.
 PERCENT_COSTS_IR_VERSION = 21
+# IR 22 adds brokers with trade management (design 0036, phase 2): bit 9 of
+# the `broker` line's flag word, five params (fill-bar brackets, the trail
+# flag, the activation level's mode, breakeven-moves-the-stop, the offset's
+# mode), two args (the activation level, the offset) and two outputs
+# (`best_price`, `stop_floor`). A program with such a broker is written as IR
+# 22, with declaration lines, by `save()` and by `to_text()` alike, whatever
+# else it has (unless it has cost series, IR 23); every other program keeps its
+# version and its text.
+MANAGEMENT_IR_VERSION = 22
 # IR 23 adds brokers with cost series (design 0039, phase 2): bit 10 of the flag word, ten params (the scale,
 # max_age, and each of slippage, half spread and their percents' kind and timetable), one arg per series field and
 # `t` with a timetable, and outputs (the value each field gives the bar's fills, and three counts). A timetable is
-# a `calendar` table whose bucket "dates" index its values, and a `timetable <id> <table> <bar> <n> <values>` line
-# after the calendar tables. Such a program is IR 23 by `save()` and `to_text()` alike, whatever else it has;
-# every other program keeps its version and its text. IR 22 is another design's.
+# a `timetable <id> <lo> <hi> <bar> <nvalues> <noffsets> <nparts>` section after the calendar tables: its values,
+# the zone's UTC offset changes and its windows as parts of a local week. Such a program is IR 23 by `save()` and
+# `to_text()` alike, whatever else it has; every other program keeps its version and its text.
 COST_SERIES_IR_VERSION = 23
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
@@ -332,12 +341,15 @@ class IR:
         with margin or financing (design 0022) IR 16, one with stop entries,
         expiry or cancel (design 0036) IR 19, one with an operator of design
         0040 (``%``, ``round``, ``valuewhen``, ...) IR 20, one with percent
-        costs (design 0039) IR 21, one with costs as series or timetables
-        (design 0039, phase 2) IR 23, and one with an event input (design
-        0023) IR 17 (unless it has a feature of IR 19, 20, 21 or 23), each
-        with declaration lines, whatever else it has."""
+        costs (design 0039) IR 21, one with trade management (design 0036,
+        phase 2) IR 22, one with costs as series or timetables (design 0039,
+        phase 2) IR 23, and one with an event input (design 0023) IR 17
+        (unless it has a feature of IR 19 to 23), each with declaration lines,
+        whatever else it has."""
         if self.cost_series:
             lines = [f"weir-ir {COST_SERIES_IR_VERSION}", *self.declarations()]
+        elif self.management:
+            lines = [f"weir-ir {MANAGEMENT_IR_VERSION}", *self.declarations()]
         elif self.percent_costs:
             lines = [f"weir-ir {PERCENT_COSTS_IR_VERSION}", *self.declarations()]
         elif self.operators_0040:
@@ -541,6 +553,11 @@ class IR:
     def percent_costs(self) -> bool:
         """Whether the program has a broker with percent slippage or half spread (design 0039; IR 21)."""
         return any(n.op == "broker" and engine_py.broker_percent_costs(n.params) for n in self.walk())
+
+    @cached_property
+    def management(self) -> bool:
+        """Whether the program has a broker with trade management (design 0036, phase 2; IR 22)."""
+        return any(n.op == "broker" and engine_py.broker_management(n.params) for n in self.walk())
 
     @cached_property
     def two_exits(self) -> bool:
@@ -1514,11 +1531,13 @@ class Signal:
         (design 0022) IR 16, one with an event input (design 0023) IR 17, one
         with stop entries, expiry or cancel (design 0036) IR 19, one with an
         operator of design 0040 (``%``, ``round``, ``valuewhen``, ...) IR 20,
-        one with percent costs (design 0039) IR 21 and one with costs as
-        series or timetables (design 0039, phase 2) IR 23, whatever else they
-        have; every other program is IR 7."""
+        one with percent costs (design 0039) IR 21, one with trade management
+        (design 0036, phase 2) IR 22 and one with costs as series or
+        timetables (design 0039, phase 2) IR 23, whatever else they have;
+        every other program is IR 7."""
         self._check_saveable()
         version = (COST_SERIES_IR_VERSION if self.ir.cost_series
+                   else MANAGEMENT_IR_VERSION if self.ir.management
                    else PERCENT_COSTS_IR_VERSION if self.ir.percent_costs
                    else OPERATORS_IR_VERSION if self.ir.operators_0040
                    else ENTRY_ORDERS_IR_VERSION if self.ir.entry_orders

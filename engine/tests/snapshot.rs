@@ -134,7 +134,7 @@ fn streams_mismatch(count: usize, seed: u64) -> Option<String> {
 #[test]
 fn the_programs_include_two_exit_brokers() {
     // IR 10 is IR 9 plus brokers with two exit slots: the generator writes it only for them
-    let n = programs(240, 42).iter().filter(|(_, p)| p.ir_version() == 10).count();
+    let n = programs(280, 42).iter().filter(|(_, p)| p.ir_version() == 10).count();
     assert!(n >= 15, "only {n} programs with a broker with two exit slots");
 }
 

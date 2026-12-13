@@ -294,6 +294,17 @@ pub(crate) enum Bug {
     CostSnapSkipped,
     /// The impact rounded up on its own, apart from the percent costs (two round-ups per fill).
     CostRoundedApart,
+    // trade management (design 0036 phase 2, §8)
+    /// Fill-bar brackets checked from the open for an entry filled inside the bar.
+    FillBarPathFromOpen,
+    /// The intrabar path to the extreme farther from the open first.
+    NearExtremeWrongWay,
+    /// A trailing stop that loosens when the best price less the distance falls.
+    TrailLoosens,
+    /// The breakeven floor applied only on the close it triggers, lost on later stop updates.
+    FloorLostOnUpdate,
+    /// The best price on the fill bar counting the bar's extreme from before the fill.
+    BestBeforeFill,
     // cost series (design 0039 phase 2, §8)
     /// A cost series read at the fill bar's own close (lookahead) instead of the value latched at the close before.
     SeriesReadAtFillBar,

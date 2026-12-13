@@ -4,8 +4,8 @@
 //! timeframes on calendar tables with gated nodes and `fresh` on a panel, and
 //! design 0019's rolling ops on count and time windows and a timeframe,
 //! design 0021's capacity brokers, design 0022's margin and financing
-//! brokers, design 0036's entry orders and design 0039's percent costs and cost
-//! series, on one instrument and with sleeves).
+//! brokers, design 0036's entry orders and trade management and design 0039's
+//! percent costs and cost series, on one instrument and with sleeves).
 
 use weir_signals::Program;
 
@@ -21,7 +21,8 @@ const TEXTS: [&str; 35] = golden![
     "v10_reverse_on_close", "v10_panel_reverse", "v9_portfolio_lots", "v11_portfolio_ticks", "v12_utc", "v12_dst",
     "v12_xnys", "v12_cmes", "v12_xhkg", "v13_timeframes", "v14_rolling", "v15_capacity", "v15_capacity_panel",
     "v16_margin", "v16_margin_panel", "v19_entry_orders", "v19_entry_orders_panel", "v21_percent_costs",
-    "v21_percent_costs_panel", "v23_cost_series", "v23_cost_series_panel",
+    "v21_percent_costs_panel", "v22_trade_management", "v22_trade_management_panel", "v23_cost_series",
+    "v23_cost_series_panel",
 ];
 
 /// Where a program with timeframes (IR 12 to 14) starts its timestamps: inside
@@ -32,7 +33,7 @@ const TF_T0: f64 = 1.717e15;
 /// with timeframes steps of 15 minutes to 2 hours (whole bars, or too close,
 /// or past the table now and then), so that most ticks are accepted.
 pub fn tick_time(b: &mut Bytes, program: &Program, last: f64) -> f64 {
-    // IR 15's to 21's goldens have no timeframes; IR 23's timetables cover 2000 to 2040, around `TF_T0` too
+    // IR 15's to 22's goldens have no timeframes; IR 23's timetables cover 2000 to 2040, around `TF_T0` too
     if program.ir_version() < 12 || (15..23).contains(&program.ir_version()) {
         return b.time(last);
     }

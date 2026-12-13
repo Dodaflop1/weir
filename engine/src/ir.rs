@@ -55,14 +55,19 @@ use crate::stream::run_row;
 /// 0039, phase 1, `broker::PERCENT_COSTS_VERSION`): bit 8 of the flag word,
 /// four more params (the slippage and half-spread fractions, the off-grid
 /// constant slippage and half spread) and one more output per slot. IR 22
-/// is another design's. IR 23 adds brokers with cost series (design 0039,
-/// phase 2, `broker::COST_SERIES_VERSION`): bit 10 of the flag word, ten more
-/// params, one arg per series field and `t` with a timetable, and `timetable`
-/// lines after the calendar tables (`parse_timetable`).
+/// adds brokers with trade management (design 0036, phase 2,
+/// `broker::MANAGEMENT_VERSION`): bit 9 of the flag word, five more params
+/// (fill-bar brackets, the trail flag, the activation level's mode,
+/// breakeven-moves-the-stop, the offset's mode), two more args (the activation
+/// level and the offset) and two more outputs (`best_price`, `stop_floor`).
+/// IR 23 adds brokers with cost series (design 0039, phase 2,
+/// `broker::COST_SERIES_VERSION`): bit 10 of the flag word, ten more params,
+/// one arg per series field and `t` with a timetable, and `timetable` sections
+/// after the calendar tables (`parse_timetable`).
 pub(crate) const MIN_VERSION: u32 = 1;
 pub(crate) const MAX_VERSION: u32 = 23;
 /// Versions between `MIN_VERSION` and `MAX_VERSION` this engine doesn't read: numbers other designs hold.
-pub(crate) const RESERVED_VERSIONS: [u32; 2] = [18, 22];
+pub(crate) const RESERVED_VERSIONS: [u32; 1] = [18];
 
 /// The first version with event inputs (design 0023, phase 3).
 pub(crate) const EVENTS_VERSION: u32 = 17;
@@ -1341,10 +1346,13 @@ fn tick_scale(op: &str, p: &str, q: &str, ln: usize) -> Res<TickScale> {
 /// more params (the stop type and `expire`) and 2 more args (the stop level
 /// and `cancel`); bit 8, percent costs (design 0039, IR 21): 4 more params
 /// (the slippage and half-spread fractions, the off-grid constant slippage and
-/// half spread) and no arg; and bit 10, cost series (design 0039 phase 2, IR
-/// 23): 10 more params (the scale, `max_age`, each field's kind and timetable,
-/// which names one of `timetables`) and one arg per series field, then `t`
-/// with a timetable. Any other bit is refused: one this file's IR can't have
+/// half spread) and no arg; bit 9, trade management (design 0036 phase 2,
+/// IR 22): 5 more params (fill-bar brackets, the trail flag, the activation
+/// level's mode, breakeven-moves-the-stop, the offset's mode) and 2 more args
+/// (the activation level and the offset); and bit 10, cost series (design 0039
+/// phase 2, IR 23): 10 more params (the scale, `max_age`, each field's kind and
+/// timetable, which names one of `timetables`) and one arg per series field,
+/// then `t` with a timetable. Any other bit is refused: one this file's IR can't have
 /// says which IR it needs, a reserved one is refused as such.
 fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize, timetables: &[Timetable])
                        -> Res<Op> {
@@ -1383,6 +1391,11 @@ fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize,
     if flags & broker::FLAG_PERCENT_COSTS != 0 {
         let (mine, more) = rest.split_at(broker::PERCENT_COSTS_PARAMS);
         blocks.percent_costs = Some(broker::PercentCosts::new(mine).map_err(|e| perr(ln, e))?);
+        rest = more;
+    }
+    if flags & broker::FLAG_MANAGEMENT != 0 {
+        let (mine, more) = rest.split_at(broker::MANAGEMENT_PARAMS);
+        blocks.management = Some(broker::Management::new(mine).map_err(|e| perr(ln, e))?);
         rest = more;
     }
     if flags & broker::FLAG_COST_SERIES != 0 {

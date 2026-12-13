@@ -1,11 +1,12 @@
-"""Design 0036's validation (§9, phase 1): the bull flag with the video's buy-stop
+"""Design 0036's validation (§9, phases 1 and 2): the bull flag with the video's buy-stop
 (case-studies/order-layer-v2/buy_stop.py), on synthetic candles.
 
 No download is needed. The bull-flag study is read, never changed. The tests check that the flag read one
 candle earlier is exactly the study's pattern without its breakout candle (every variant), that the buy-stop
 fills on the breakout candle at the price the study computes for the video's order, that the comparison pairs
 the two runs' trades and reproduces the study's gap trade by trade, that an untriggered buy-stop expires after
-one candle, and that the two engines agree.
+one candle, that fill-bar brackets stop a breakout candle that reverses through the flag's low on that
+candle, and that the two engines agree.
 """
 
 import os
@@ -122,11 +123,35 @@ class BuyStop(unittest.TestCase):
         self.assertEqual(b["entry_bars_left"].iat[i], 1.0)
         self.assertTrue(np.isnan(b["entry_stop"].iat[i + 1]))                   # it filled, or lapsed in turn
 
+    def test_a_breakout_candle_that_reverses_through_the_flags_low(self):
+        """Phase 2 (§9): a breakout candle whose high comes first, then falls through the flag's low. Its stop acts
+        from the next candle without fill-bar brackets, so the trade survives it; with them (TradingView's rule)
+        the trade is stopped at the flag's low on the breakout candle itself, and only that trade changes."""
+        long = self.long.copy()
+        name = "AAA 2026-03-18"
+        before = BS.backtest(long, "pattern", "none").bars.xs(name, level="instrument")
+        i = int(np.flatnonzero(before["entry_price"].notna())[0])
+        rows = np.flatnonzero(long.index.get_level_values("instrument") == name)
+        prev_high, flag_low = long["high"].iloc[rows[i - 1]], before["stop"].iat[i]
+        o = prev_high * 0.999
+        for col, v in (("open", o), ("high", prev_high * 1.001), ("low", flag_low * 0.99), ("close", flag_low * 0.995)):
+            long.iloc[rows[i], long.columns.get_loc(col)] = v
+        off = st.trade_table(BS.backtest(long, "pattern", "none"), long)
+        on = st.trade_table(BS.backtest(long, "pattern", "none", fill_bar=True), long)
+        fb = BS.fill_bar_changes(off, on)
+        self.assertEqual(len(fb["changed"]), 1)
+        t = fb["changed"].iloc[0]
+        self.assertEqual((t["instrument"], bool(t["on_fill_bar"]), t["reason_fb"]), (name, True, "stop"))
+        self.assertEqual(t["exit_price_fb"], flag_low)
+        self.assertNotEqual(t["exit_time"], t["entry_time"])  # without them it outlived its breakout candle
+        self.assertEqual(fb["same"], len(off) - 1)
+
     def test_python_and_rust_agree(self):
         for variant in st.VARIANTS:
-            a = BS.backtest(self.long, variant, "0.2%", engine="python")
-            b = BS.backtest(self.long, variant, "0.2%", engine="rust")
-            self.assertTrue(st.same_bits(a, b), variant)
+            for fill_bar in (False, True):
+                a = BS.backtest(self.long, variant, "0.2%", engine="python", fill_bar=fill_bar)
+                b = BS.backtest(self.long, variant, "0.2%", engine="rust", fill_bar=fill_bar)
+                self.assertTrue(st.same_bits(a, b), (variant, fill_bar))
 
     def test_it_reads_the_bull_flag_study_in_place(self):
         """The study is loaded from case-studies/bull-flag/, not copied: its rules are the pre-registered ones."""

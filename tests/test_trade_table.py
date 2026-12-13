@@ -20,8 +20,11 @@ from weir.orders import EXIT_REASONS, trades_from_bars  # noqa: E402
 
 def reference_trades_from_bars(bars) -> tuple:
     """The loop ``trades_from_bars`` used to be, kept as the reference, with design
-    0016's second exit slot walked last on each bar (§3.3: slot 1 unless it is a
-    market-on-close, the entry, slot 1 if it is one, slot 2)."""
+    0016's second exit slot walked last on each bar (§3.3: slot 1 unless it comes
+    after the entry, the entry, slot 1 if it does, slot 2). Slot 1 comes after
+    the bar's entry when it is a market-on-close, a liquidation (design 0022) or
+    a stop or target (design 0036, D6: a fill-bar bracket; a reversal puts
+    `reverse` in slot 1)."""
     rows, cur = [], None
     entry_px, exit_px = bars["entry_price"].to_numpy(), bars["exit_price"].to_numpy()
     qty, reason, pnl = bars["entry_qty"].to_numpy(), bars["exit_reason"].to_numpy(), bars["trade_pnl"].to_numpy()
@@ -35,7 +38,7 @@ def reference_trades_from_bars(bars) -> tuple:
         rows.append(cur)
 
     for t in np.flatnonzero(~(np.isnan(entry_px) & np.isnan(exit_px)) | ~np.isnan(exit2_px)).tolist():
-        on_close = reason[t] == engine_py.CLOSE
+        on_close = reason[t] in (engine_py.CLOSE, engine_py.LIQUIDATION, engine_py.STOP, engine_py.TARGET)
         if not math.isnan(exit_px[t]) and cur is not None and not (on_close and not math.isnan(entry_px[t])):
             close(t)
             cur = None
@@ -70,7 +73,8 @@ KINDS = [
     (False, True, engine_py.CLOSE, None),          # market-on-close exit of an earlier trade
     (True, False, engine_py.CLOSE, None),          # on-close flag without an exit price
     (False, True, math.nan, None),                 # an exit without a reason code
-    (True, True, engine_py.STOP, None),            # entry with an exit at the open (not market-on-close)
+    (True, True, engine_py.STOP, None),            # entry, then a fill-bar stop (design 0036, D6)
+    (True, True, engine_py.EXIT, None),            # an exit before the entry (not a broker's: it stresses the order)
     # design 0016: a second exit slot (the broker only makes the first; the rest stress the ordering)
     (True, True, engine_py.REVERSE, engine_py.CLOSE),  # reverse at the open, market-on-close of the new position
     (True, True, engine_py.CLOSE, engine_py.CLOSE),    # a round trip, then a second exit with no trade left
