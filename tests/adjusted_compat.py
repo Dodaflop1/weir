@@ -8,7 +8,9 @@ version, text, fingerprint, outputs, trades and snapshots on both engines
 only what existed before phase 1, so the same code runs on the old and the new
 version. ``tests/fixtures/adjusted_compat.json`` holds the result on main
 before LUC-141, regenerated only when main itself changes an entry
-(last on ``471cfc4``, whose cost series reworded W0245 and W0247):
+(on ``471cfc4``, whose cost series reworded W0245 and W0247, and on
+``c6e67e5``, where LUC-137's single output NaN changed
+``events_compat_signal_signal1``'s outputs on both engines alike):
 
     git worktree add /tmp/before 471cfc4   # main before LUC-141
     cp tests/adjusted_compat.py /tmp/before/tests/
