@@ -1121,3 +1121,147 @@ class Compatibility(unittest.TestCase):
         sys.path.insert(0, os.path.join(HERE, "..", "case-studies", "bull-flag"))
         import shadow
         self.assertEqual(shadow.fingerprint(), "8ba095ba62282b60")
+
+
+# --- planted bugs ---------------------------------------------------------------------------------
+def all_failures(n_single=14) -> dict:
+    """What every check finds, on the Python engine: the reference on fresh runs, the hand cases, the equalities
+    and walk-forward."""
+    from weir import calendars
+    calendars.clear_cache()
+    calendars._OFFSETS.clear()
+    out = {"reference": [], "hand": [], "walk": []}
+    for seed in range(n_single):
+        sp = draw(seed)
+        s, df = build(sp), single_data(sp)
+        try:
+            res = quiet(s.backtest, df, engine="python")
+            out["reference"] += reference_failures(sp, res.bars, {k: df[k].to_numpy() for k in df.columns},
+                                                   times_of(df))[0][:1]
+        except Exception as e:  # a broken broker can break the readers: a catch too
+            out["reference"].append(f"{type(e).__name__}: {e}")
+    for cls, key in ((Hand, "hand"), (Equalities, "hand"), (WalkForward, "walk")):
+        case = cls()
+        case.failureException = AssertionError
+        for name in [n for n in dir(cls) if n.startswith("test_")]:
+            try:
+                with mock.patch("test_cost_series.ENGINES", ["python"]):
+                    getattr(case, name)()
+            except Exception as e:
+                out[key].append(f"{name}: {str(e)[:160]}")
+    calendars.clear_cache()
+    calendars._OFFSETS.clear()
+    return {k: v for k, v in out.items() if v}
+
+
+B = engine_py.Broker
+_orig = {n: getattr(B, n) for n in ("_field_values", "_latch", "_adverse", "step")}
+
+
+class PlantedBugs(unittest.TestCase):
+    def test_the_checks_pass_without_a_bug(self):
+        self.assertEqual(all_failures(), {})
+
+    def caught(self, patch, by):
+        with patch:
+            found = all_failures()
+        self.assertTrue(found, "the bug went unnoticed")
+        self.assertTrue(set(by) & set(found), f"caught only by {sorted(found)}")
+
+    def test_the_series_read_at_the_fill_bar(self):
+        def field_values(self, args, t_end=False):  # this bar's own value: known only at its close
+            out = list(_orig["_field_values"](self, args, t_end))
+            for j, k in enumerate(self.kinds):
+                if k in (1.0, 2.0):
+                    v = args[self.s_arg[j]]
+                    v = engine_py.series_price(v, self.tick) if k == 2.0 else v
+                    out[j] = v / 100.0 if j >= 2 else v
+            return tuple(out)
+        self.caught(mock.patch.object(B, "_field_values", field_values), {"reference", "hand"})
+
+    def test_the_latch_moved_on_a_bar_without_prices(self):
+        def step(self, args):
+            out = _orig["step"](self, args)
+            if self.series and any(_isnan(args[i]) for i in range(4)):
+                self._latch(args, [0.0] * 64)
+            return out
+        _isnan = math.isnan
+        self.caught(mock.patch.object(B, "step", step), {"reference", "hand"})
+
+    def test_an_invalid_value_latched_as_zero(self):
+        def latch(self, args, out):
+            fixed = list(args)
+            for j, k in enumerate(self.kinds):
+                if k in (1.0, 2.0) and not (0.0 <= args[self.s_arg[j]] < math.inf):
+                    fixed[self.s_arg[j]] = 0.0
+            _orig["_latch"](self, fixed, out)
+        self.caught(mock.patch.object(B, "_latch", latch), {"reference", "hand"})
+
+    def test_warm_up_counted_as_held(self):
+        def latch(self, args, out):
+            _orig["_latch"](self, args, out)
+            for j, k in enumerate(self.kinds):
+                if k in (1.0, 2.0) and not self.seen[j]:
+                    out[self.o_held] += 1.0
+        self.caught(mock.patch.object(B, "_latch", latch), {"reference", "hand"})
+
+    def test_a_tick_count_series_read_as_a_price(self):
+        with mock.patch.object(engine_py, "series_price", lambda v, tick: v):
+            found = all_failures(n_single=40)
+        self.assertIn("hand", found)
+
+    def test_the_scale_applied_to_a_constant(self):
+        def adverse(self, raw, imp=0.0):
+            if not self.series:
+                return _orig["_adverse"](self, raw, imp)
+            keep = self.fsum
+            self.fsum = self.fsum * self.k_scale
+            try:
+                return _orig["_adverse"](self, raw, imp)
+            finally:
+                self.fsum = keep
+        self.caught(mock.patch.object(B, "_adverse", adverse), {"hand"})
+
+    def test_the_scale_missing_from_series(self):
+        def adverse(self, raw, imp=0.0):
+            keep = self.k_scale
+            self.k_scale = 1.0
+            try:
+                return _orig["_adverse"](self, raw, imp)
+            finally:
+                self.k_scale = keep
+        self.caught(mock.patch.object(B, "_adverse", adverse), {"hand", "reference"})
+
+    def test_timetables_looked_up_in_utc(self):
+        from weir import calendars
+        real = calendars._zone_offsets
+
+        def utc(tz):
+            a, o = real(tz)
+            return a[:1], np.zeros(1, dtype=np.int64)
+        self.caught(mock.patch.object(calendars, "_zone_offsets", utc), {"reference", "hand"})
+
+    def test_dst_off_by_an_hour(self):
+        from weir import calendars
+        real = calendars._zone_offsets
+
+        def standard(tz):  # every instant at the zone's offset in January: no daylight saving
+            a, o = real(tz)
+            jan = o[np.searchsorted(a, 1_704_067_200_000_000, side="right") - 1]
+            return a[:1], np.array([jan], dtype=np.int64)
+        self.caught(mock.patch.object(calendars, "_zone_offsets", standard), {"reference", "hand"})
+
+    def test_the_bars_end_for_an_ordinary_fill(self):
+        def field_values(self, args, t_end=False):
+            return _orig["_field_values"](self, args, True)
+        self.caught(mock.patch.object(B, "_field_values", field_values), {"reference", "hand"})
+
+    def test_the_switch_priced_with_todays_constant(self):
+        real = sys.modules["weir.sweep"]._switch_adverse
+        with mock.patch("weir.sweep._switch_adverse", lambda spec, px, cv=None: real(spec, px)):
+            found = all_failures(n_single=0)
+        self.assertIn("walk", found)
+
+
+if __name__ == "__main__":
+    unittest.main()
