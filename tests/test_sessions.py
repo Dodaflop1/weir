@@ -323,10 +323,8 @@ class CalendarClose(unittest.TestCase):
         def lagged_t(t: Time):
             return where(session_close(lag(t, 1), bar="1h", calendar=cal), 1.0, 0.0)
 
-        with self.assertRaises(weir.WeirError) as e:
-            calendar_close(cal).save(os.devnull)
-        self.assertIn("W0501", str(e.exception))
-        self.assertIn("session_close", str(e.exception))
+        # since LUC-119 it saves (IR 24), the calendar's session table in the file
+        self.assertIn("\nsessions 0 ", calendar_close(cal).saved_ir())
         with self.assertRaises(ValueError):   # outside the calendar's range (2023-06 to 2025)
             calendar_close(cal).backtest(t=pd.DatetimeIndex([pd.Timestamp("2026-03-02 10:30", tz=NY)]))
 

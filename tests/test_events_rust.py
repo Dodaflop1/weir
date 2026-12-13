@@ -495,6 +495,7 @@ class Compatibility(unittest.TestCase):
     NAN_SIGN = {"events_48", "events_59"}
 
     def test_every_digest_is_unchanged(self):
+        import calendar_fields_compat
         import events_rust_compat as c
         with open(os.path.join(HERE, "fixtures", "events_rust_compat.json"), encoding="utf-8") as f:
             fixture = json.load(f)
@@ -507,6 +508,10 @@ class Compatibility(unittest.TestCase):
         self.assertEqual(set(phase3), events)
         for name in sorted(fixture):
             want, got = dict(fixture[name]), dict(now[name])
+            for key in ("saved", "version"):  # LUC-119: a strategy with calendar fields saves as IR 24
+                if key in got and calendar_fields_compat.newly_saved(self, name, key, want.get(key), got):
+                    got.pop(key)
+                    want.pop(key, None)
             if name not in events:
                 self.assertEqual(got, want, name)
                 continue

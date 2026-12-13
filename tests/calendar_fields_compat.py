@@ -167,6 +167,30 @@ def cases():
     return out
 
 
+_CALENDAR_STRATEGIES = None
+
+
+def newly_saved(test, name, key, want, now) -> bool:
+    """For the earlier compatibility fixtures: True, after checking it, where an entry shows LUC-119's one intended
+    change. ``margin_compat``'s ``timed*`` strategies read ``weekday`` and ``hour``; main refused to save them
+    (``saved`` and ``version`` null), and they now save as IR 24 (``now``, the entry today). Every other key of
+    theirs, and every key of every other case, must be as recorded."""
+    global _CALENDAR_STRATEGIES
+    if key not in ("saved", "version") or want is not None:
+        return False
+    if _CALENDAR_STRATEGIES is None:
+        import margin_compat
+        _CALENDAR_STRATEGIES = {n for n, s, _ in margin_compat.cases() if s.ir.derived}
+    if name.rsplit("_", 1)[-1] not in _CALENDAR_STRATEGIES:
+        return False
+    from weir.compiler import CALENDAR_IR_VERSION
+    if key == "version":
+        test.assertEqual(now.get(key), f"weir-ir {CALENDAR_IR_VERSION}")
+    else:
+        test.assertIsNotNone(now.get(key))
+    return True
+
+
 def _outputs(s, res) -> np.ndarray:
     names = getattr(s, "output_names", None)
     if names is not None and hasattr(res, "bars"):
