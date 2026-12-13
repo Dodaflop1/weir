@@ -12,12 +12,21 @@ snapshot change once, by design (below).
 ``ir.to_text``, ``program_text``, the engines' backtests, a strategy's trades
 and live snapshot, the Python engine's event streams), so the same code runs on
 the old and the new version. ``tests/fixtures/events_rust_compat.json`` holds
-the result on main before LUC-135 (``6f0dc81``), generated once, never
-regenerated:
+the result on main before LUC-135 (``6f0dc81``):
 
     git worktree add /tmp/before 6f0dc81   # main before LUC-135
     cp tests/events_rust_compat.py /tmp/before/tests/
     cd /tmp/before && python scripts/build_engine.py && python tests/events_rust_compat.py > events_rust_compat.json
+
+It was recorded again on ``6f0dc81`` this way once, when CI's macOS and
+Windows jobs showed that an event program's NaN signs are the platform's
+(``_event_snapshot`` says how): the event programs' output and snapshot
+digests now write every NaN as the positive quiet NaN, as
+``capacity_compat`` does for snapshots. Against the first recording only
+event programs' entries changed: ``out`` and ``out_python`` of the five whose
+Linux output holds a negative NaN (``events_5``, ``events_19``, ``events_30``,
+``events_59``, ``events_panel_5``) and five ``snapshot_python`` digests; the
+814 other programs' entries are the same bits.
 
 The cases:
 
@@ -50,6 +59,7 @@ other digest against the file recorded on main, and these against it.
 
 import hashlib
 import json
+import math
 import os
 import sys
 import warnings
@@ -77,8 +87,14 @@ def _sha(a) -> str:
 
 
 def _canonical(data: bytes) -> str:
-    """A snapshot's digest with its checksum left out (NaN signs are the platform's, as ``capacity_compat``)."""
+    """A snapshot's digest with its checksum left out."""
     return _sha(bytes(data[:-8]))
+
+
+def _out(a) -> str:
+    """An event program's outputs, every NaN as the positive quiet NaN (``_event_snapshot`` says why)."""
+    a = np.asarray(a, dtype=np.float64)
+    return _sha(np.where(np.isnan(a), np.nan, a))
 
 
 def _event_cases():
@@ -105,13 +121,31 @@ def _event_panel_cases():
 
 
 def _event_snapshot(sig, t, x, ev) -> str:
-    """The Python engine's live state after the first half of the rows, every event pushed."""
+    """The Python engine's live state after the first half of the rows, every event pushed, written with every NaN
+    as the positive quiet NaN (as ``capacity_compat.canonical_state``).
+
+    A NaN's sign bit is the platform's, and Weir never reads it. An invalid operation gives the default NaN,
+    negative on x86 and positive on arm64: ``events_30``'s state holds it (``rstd``'s running sums and its event
+    clock's window), and CI's macOS arm64 job got exactly the digest that writing its NaNs positive gives on x86.
+    And which operand's NaN an addition of two NaNs returns depends on the code: ``events_48``'s Python output on
+    Windows (numpy's own build) has four NaNs of the other sign from Linux's, exactly Rust's column schedule's on
+    Linux. Event programs show both often, because their event-clock values are NaN until the first event. So
+    an event program's output and snapshot digests make every NaN positive; every other bit is compared."""
     prog = sig._program(None)
     table = wev.prepare(sig.event_inputs[0][1], ev, single=True)
     s = prog.stream()
     half = len(t) // 2
     s.feed([np.asarray(t[:half], dtype=np.float64), np.asarray(x[:half], dtype=np.float64)], [("global", table)])
-    return _canonical(s.snapshot())
+    orig = _snap.Writer.f64
+
+    def f64(self, v):
+        return orig(self, math.nan if v != v else v)
+
+    _snap.Writer.f64 = f64
+    try:
+        return _canonical(s.snapshot())
+    finally:
+        _snap.Writer.f64 = orig
 
 
 def digests() -> dict:
@@ -131,14 +165,14 @@ def digests() -> dict:
         warnings.filterwarnings("ignore", category=RuntimeWarning)
         for name, sig, t, x, ev in _event_cases():
             d = {"fingerprint": f"{_snap.fingerprint(sig.program_text()):016x}",
-                 "out": _sha(np.asarray(sig.backtest(t=t, x=x, ev=ev), dtype=np.float64)),
-                 "out_python": _sha(np.asarray(sig.backtest(t=t, x=x, ev=ev, engine="python"), dtype=np.float64)),
+                 "out": _out(sig.backtest(t=t, x=x, ev=ev)),
+                 "out_python": _out(sig.backtest(t=t, x=x, ev=ev, engine="python")),
                  "snapshot_python": _event_snapshot(sig, t, x, ev)}
             out[name] = d
         for name, sig, df, ev in _event_panel_cases():
             out[name] = {"fingerprint": f"{_snap.fingerprint(sig.program_text()):016x}",
-                         "out": _sha(np.asarray(sig.backtest(df, ev=ev), dtype=np.float64)),
-                         "out_python": _sha(np.asarray(sig.backtest(df, ev=ev, engine="python"), dtype=np.float64))}
+                         "out": _out(sig.backtest(df, ev=ev)),
+                         "out_python": _out(sig.backtest(df, ev=ev, engine="python"))}
     return out
 
 

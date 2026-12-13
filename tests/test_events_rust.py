@@ -31,6 +31,7 @@ and fuzz pushes against updates (`engine/fuzz/fuzz_targets/events.rs`)."""
 import contextlib
 import json
 import os
+import platform
 import sys
 import unittest
 import warnings
@@ -479,13 +480,17 @@ class Compatibility(unittest.TestCase):
     versions, texts, fingerprints, outputs, trades and snapshots of the 814 programs without event inputs are
     unchanged, as are the 76 event programs' Python outputs.
 
-    Two changes, both pinned. The 76 event programs' snapshots now name their saved text's fingerprint (phase 2,
-    never released, named ``events_text()``'s): their ``fingerprint`` and ``snapshot_python`` digests are those of
-    ``events_rust_compat_phase3.json``, and differ from main's. And the default engine of an event program is Rust
-    since phase 3, whose column schedule may give a NaN the other sign bit where both operands of an addition are
-    NaN (IEEE 754 leaves which NaN to the hardware, and the compiler's vectorised loop may take the other operand):
-    the ``out`` digest of exactly ``NAN_SIGN`` changes, and those programs' Rust outputs equal Python's as numbers,
-    NaN matching NaN. No other ``out`` digest changes."""
+    One change, pinned: the 76 event programs' snapshots now name their saved text's fingerprint (phase 2, never
+    released, named ``events_text()``'s), so their ``fingerprint`` and ``snapshot_python`` digests are those of
+    ``events_rust_compat_phase3.json``, and differ from main's. An event program's output and snapshot digests
+    write every NaN as the positive quiet NaN, since its sign is the platform's (``events_rust_compat
+    ._event_snapshot``); every other bit is compared, on every platform. The default engine of an event program is
+    Rust since phase 3, so its ``out`` digest is now Rust's, unchanged.
+
+    ``test_nan_signs_on_linux_x86_64`` pins the NaN signs where they were measured: Rust's column schedule may give
+    a NaN the other sign bit where both operands of an addition are NaN (IEEE 754 leaves which NaN to the hardware,
+    and the compiler's vectorised loop may take the other operand), and of the 60 random event programs exactly
+    ``NAN_SIGN`` do so on Linux x86_64, CI's and the fixture's platform."""
 
     NAN_SIGN = {"events_48", "events_59"}
 
@@ -500,7 +505,6 @@ class Compatibility(unittest.TestCase):
         events = {name for name in fixture if name.startswith("events")}
         self.assertEqual(len(events), 76)
         self.assertEqual(set(phase3), events)
-        cases = {name: (sig, t, x, ev) for name, sig, t, x, ev in c._event_cases()}
         for name in sorted(fixture):
             want, got = dict(fixture[name]), dict(now[name])
             if name not in events:
@@ -511,19 +515,20 @@ class Compatibility(unittest.TestCase):
                 if field in phase3[name]:
                     self.assertNotEqual(phase3[name][field], want[field], (name, field))
                 want.pop(field, None)
-            if name in self.NAN_SIGN and RUST:  # without Rust the default engine is Python, unchanged
-                self.assertNotEqual(got["out"], want["out"], name)
-                self.assertEqual(got["out_python"], want["out"], name)
-                sig, t, x, ev = cases[name]
-                a = mat(quiet(sig.backtest, t=t, x=x, ev=ev, engine="python"))
-                b = mat(quiet(sig.backtest, t=t, x=x, ev=ev, engine="rust"))
-                self.assertTrue(same(a, b), name)
-                self.assertFalse(np.array_equal(a.view(np.int64), b.view(np.int64)), name)
-                self.assertTrue(np.array_equal(np.isnan(a), np.isnan(b)) and
-                                np.array_equal(a[~np.isnan(a)].view(np.int64), b[~np.isnan(b)].view(np.int64)), name)
-                want.pop("out")
-                got.pop("out")
             self.assertEqual(got, want, name)
+
+    @unittest.skipUnless(RUST and sys.platform.startswith("linux") and platform.machine() == "x86_64",
+                         "the NaN signs were measured on Linux x86_64; elsewhere numpy's and the hardware's choice of "
+                         "NaN differ (test_every_digest_is_unchanged compares every other bit everywhere)")
+    def test_nan_signs_on_linux_x86_64(self):
+        import events_rust_compat as c
+        for name, sig, t, x, ev in c._event_cases():
+            a = mat(quiet(sig.backtest, t=t, x=x, ev=ev, engine="python"))
+            b = mat(quiet(sig.backtest, t=t, x=x, ev=ev, engine="rust"))
+            nan = np.isnan(a)
+            self.assertTrue(np.array_equal(nan, np.isnan(b)), name)
+            self.assertTrue(np.array_equal(a[~nan].view(np.int64), b[~nan].view(np.int64)), name)
+            self.assertEqual(not np.array_equal(a.view(np.int64), b.view(np.int64)), name in self.NAN_SIGN, name)
 
 
 if __name__ == "__main__":
