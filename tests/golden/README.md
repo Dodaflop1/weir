@@ -179,8 +179,33 @@ lane listing late, lanes delisting and gaps. The planted bugs of design 0036
 in `engine/src/broker.rs` must be caught by them (`v19_entry_orders` is also
 split by snapshots every seven rows). IR 17 and 18 were reserved for other
 designs: `v17_reserved` pinned their refusal, and `v17_future` became
-`v20_future`. Since design 0023's phase 3 reads IR 17, IR 18 alone is
-reserved, and `v18_reserved` pins its refusal.
+`v20_future`. Since design 0023's phase 3 reads IR 17, IR 18 alone was
+reserved, and `v18_reserved` pinned its refusal until design 0020's phase 2
+took IR 18 (`v18_adjusted` below); no version in the range is reserved now.
+
+`v18_adjusted` and `v18_adjusted_panel` are design 0020's adjusted prices
+(phase 2): IR 18, whose `adjust` op reads a channel of the adjust kernel of
+the `actions` event input (`bar 0.0`; fields `effective`, `split`, `cash`,
+`roll`). One program and data (`tests/adjusted_golden_program.py`, which
+`tests/test_adjusted_rust.py` checks still describes these files). The
+actions are in `v18_adjusted.events` and `v18_adjusted_panel.events`, in the
+event form, one line per action in the order of `known_at`: `0 lane:` (`-`
+for none), then `known_at`, `effective`, `split`, `cash` and `roll`, as f64
+bits. `v18_adjusted` is one instrument (`.golden`): returns of adjusted
+closes, an adjusted volume ratio and range, and levels put back in traded
+prices with `as_traded` (a rolling low, a rolling high, a variance), over
+splits from 1-for-200 to 10-for-1, rolls and dividends, two actions on one
+row, a split and a dividend on one row, actions effective on a row's start,
+between rows and in a gap, one effective before the first row and announced
+after it (absorbed), one after the last row, and announcements before, at
+and after the effective time. `v18_adjusted_panel` is a `.panel-golden`: the
+same program on four instruments, one listing late with two actions
+announced before its first row (pushed to a listing until its lane appears),
+one delisting early, and each instrument's own actions, some due on rows
+where it is absent. `engine/src/adjust_tests.rs` plants design 0020's Rust
+bugs (the pending actions left out of a snapshot, an action applied when it
+becomes visible) and requires them to catch them. `v17_adjust_too_early` is
+the same program as IR 17, refused (`Parse`).
 
 `v20_operators` is design 0040's everyday operators: IR 20, with every op
 that has a kernel of its own (`mod`, `floor`, `ceil`, `round`, `cumprod`,

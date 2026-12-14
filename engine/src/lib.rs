@@ -82,8 +82,10 @@
 //! reaches a level (at the open on a gap through it), and `expire=` and
 //! `cancel=` end a resting entry. Bit 7 of the flag word; the broker reads the
 //! stop level and `cancel` as inputs, and appends 3 outputs (`entry_stop`,
-//! `entry_bars_left`, `stop_limit_refused`). IR 18 is reserved for a design
-//! this engine doesn't have yet (adjusted prices), and refused.
+//! `entry_bars_left`, `stop_limit_refused`). IR 18 is adjusted prices
+//! (design 0020): the `adjust` op reads the adjust kernel of the `actions`
+//! event input, which folds splits, dividends and rolls into each
+//! instrument's factors (`Stream::reserve_actions`).
 //!
 //! **Event inputs** (IR 17, design 0023): tables of events, each with the
 //! time it became known, joined to the rows causally: an event becomes
@@ -398,15 +400,15 @@ impl Program {
         self.inner.ir.version
     }
 
-    /// The lowest and highest IR versions this engine reads: `(min, max)`. Not every version between them:
-    /// IR 18 is reserved for a design this engine doesn't have yet, and refused
-    /// ([`Program::reads_ir_version`] says which are read).
+    /// The lowest and highest IR versions this engine reads: `(min, max)`. A version between them that a
+    /// design holds before this engine has it would be refused (none is now: IR 18, adjusted prices, was the
+    /// last); [`Program::reads_ir_version`] says which are read.
     pub fn supported_ir_versions() -> (u32, u32) {
         (ir::MIN_VERSION, ir::MAX_VERSION)
     }
 
     /// Whether this engine reads files of IR `version`: one from [`Program::supported_ir_versions`]'s range that
-    /// isn't reserved for a design this engine doesn't have yet (IR 18).
+    /// isn't reserved for a design this engine doesn't have yet (none is, since IR 18 became adjusted prices).
     pub fn reads_ir_version(version: u32) -> bool {
         (ir::MIN_VERSION..=ir::MAX_VERSION).contains(&version) && !ir::RESERVED_VERSIONS.contains(&version)
     }
@@ -1158,6 +1160,7 @@ impl Stream {
                     *l = row[input];
                 }
             }
+            ev.check_actions(&inner.ir, &inner.time_inputs, columns, &self.last_time, t)?;
         }
         Ok(t)
     }
@@ -1541,18 +1544,6 @@ impl fmt::Display for LoadError {
             LoadError::Io(e) => write!(f, "cannot read the IR file: {e}"),
             LoadError::UnsupportedVersion { found, min, max, writer } => {
                 write!(f, "unsupported IR version {found}: this engine reads IR {min} to {max}")?;
-                let reserved = (*min..=*max).contains(found) && ir::RESERVED_VERSIONS.contains(found);
-                if reserved {
-                    // numbers other designs hold (IR 18): no released engine reads them yet
-                    let v = ir::RESERVED_VERSIONS.map(|v| v.to_string());
-                    let listed = match v.split_last() {
-                        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
-                        _ => v.join(""),
-                    };
-                    let one = v.len() == 1;
-                    write!(f, " except {listed}, which {} reserved for {} this engine doesn't have yet",
-                           if one { "is" } else { "are" }, if one { "a design" } else { "designs" })?;
-                }
                 if let Some(w) = writer {
                     write!(f, "; the file was written by {w}")?;
                 }
@@ -1813,6 +1804,40 @@ pub enum TickError {
         /// The queue's capacity.
         capacity: usize,
     },
+    /// The adjust kernel of a program with adjusted prices (design 0020, §6.1) would hold more actions announced
+    /// but not yet effective than its capacity after this row: 8 per lane unless reserved
+    /// ([`Stream::reserve_actions`], [`PanelStream::reserve_actions`], or a backtest's
+    /// [`Program::backtest_events_with_actions`]). Live, the update is refused and nothing changes; a backtest
+    /// refuses the same row before running.
+    ActionsFull {
+        /// The `actions` event input.
+        event: usize,
+        /// The lane, for a panel.
+        lane: Option<usize>,
+        /// For a backtest, the row (a panel's grid row); `None` for a single tick.
+        row: Option<usize>,
+        /// The capacity.
+        capacity: usize,
+    },
+    /// A capacity of 0 given to `reserve_actions` or `backtest_events_with_actions` (design 0020, §6.1): the adjust
+    /// kernel holds at least one pending action. Nothing changes.
+    ActionCapacity {
+        /// The capacity given.
+        capacity: usize,
+    },
+    /// An action pushed to, or in the table of, the `actions` input of a program with adjusted prices has an
+    /// invalid field (design 0020): `effective` must be whole microseconds of at most 2^53 in magnitude, `split`
+    /// and `roll` finite and positive, `cash` finite and at least 0.
+    ActionValue {
+        /// The `actions` event input.
+        input: usize,
+        /// For a table, the row; `None` for a push.
+        row: Option<usize>,
+        /// The field: 0 `effective`, 1 `split`, 2 `cash`, 3 `roll`.
+        field: usize,
+        /// The value given.
+        value: f64,
+    },
     /// A panel push for the wrong lane: a per-instrument input needs one of the lanes (an instrument with no
     /// lane yet takes [`PanelStream::push_listing`]), a global input none.
     EventLane {
@@ -2017,6 +2042,33 @@ impl fmt::Display for TickError {
                 "event input {input}'s queue is full ({capacity} events not yet visible): reserve more with \
                  `reserve_events`"
             ),
+            TickError::ActionsFull { event, lane, row, capacity } => {
+                write!(f, "event input {event} (actions)")?;
+                if let Some(lane) = lane {
+                    write!(f, ", lane {lane}")?;
+                }
+                if let Some(row) = row {
+                    write!(f, ", row {row}")?;
+                }
+                write!(f, ": more than {capacity} actions announced and not yet effective; reserve more with \
+                           `reserve_actions`")
+            }
+            TickError::ActionCapacity { capacity } => {
+                write!(f, "`reserve_actions` takes a whole number of actions, at least 1, not {capacity}")
+            }
+            TickError::ActionValue { input, row, field, value } => {
+                let (name, rule) = match field {
+                    0 => ("effective", "whole microseconds of at most 2^53"),
+                    1 => ("split", "finite and positive"),
+                    2 => ("cash", "finite and at least 0"),
+                    _ => ("roll", "finite and positive"),
+                };
+                write!(f, "event input {input} (actions)")?;
+                if let Some(row) = row {
+                    write!(f, " at row {row}")?;
+                }
+                write!(f, ": `{name}` must be {rule}, not {value}")
+            }
             TickError::EventLane { input, lane: Some(lane), lanes } => write!(
                 f,
                 "event input {input} can't take an event for lane {lane}: it is global (push it without a lane), \
@@ -2121,3 +2173,5 @@ mod tf_tests;
 mod rolling_tests;
 #[cfg(test)]
 mod events_tests;
+#[cfg(test)]
+mod adjust_tests;

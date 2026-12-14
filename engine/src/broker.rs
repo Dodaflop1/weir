@@ -147,7 +147,9 @@ pub(crate) const CAPACITY_VERSION: u32 = 15;
 pub(crate) const MARGIN_VERSION: u32 = 16;
 
 /// The first IR version with entry orders (design 0036, phase 1): bit 7 of the
-/// broker flag word. IR 17 is event inputs (design 0023); IR 18 is reserved for adjusted prices (design 0020).
+/// broker flag word. IR 17 is event inputs (design 0023); IR 18 is adjusted
+/// prices in the signal (design 0020, phase 2), whose broker bits 1 and 4
+/// (phase 3) no IR version runs yet.
 pub(crate) const ENTRY_ORDERS_VERSION: u32 = 19;
 
 /// The first IR version with percent costs (design 0039, phase 1): bit 8 of the

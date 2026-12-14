@@ -90,8 +90,8 @@ MARGIN_IR_VERSION = 16
 # IR 19 adds brokers with entry orders (design 0036, phase 1): bit 7
 # of the `broker` line's flag word, two params (the stop type, `expire`), two
 # args (the stop level, `cancel`) and three outputs (`entry_stop`,
-# `entry_bars_left`, `stop_limit_refused`). IR 18 is reserved for adjusted
-# prices (design 0020) and no engine reads it yet. A program with such a broker is written as IR 19,
+# `entry_bars_left`, `stop_limit_refused`). IR 18 is adjusted prices (design
+# 0020, phase 2, below). A program with such a broker is written as IR 19,
 # with declaration lines, by `save()` and by `to_text()` alike, whatever else
 # it has; every other program keeps its version and its text.
 ENTRY_ORDERS_IR_VERSION = 19
@@ -102,6 +102,12 @@ ENTRY_ORDERS_IR_VERSION = 19
 # alike, whatever else it has; every other program keeps its version and its
 # text (the sugar of design 0040, such as `crossover` and `either`, adds no op).
 OPERATORS_IR_VERSION = 20
+# IR 18 is IR 17 plus adjusted prices (design 0020, phase 2): the `adjust <input> <channel>` op, a read of the
+# adjust kernel of the `actions` event input (channel 0 the product of the splits, 1 of the rolls, 2 the cash due on
+# the row, 3 the row's step), and that input's declaration with `bar 0.0`. A program that adjusts is written as IR
+# 18, with declaration lines, by `save()` and by `to_text()` alike, unless it has a feature of a later version (IR 19
+# to 23); every other program keeps its version and its text.
+ADJUSTED_IR_VERSION = 18
 # IR 17 is IR 16 plus event inputs (design 0023, phase 3): `event`, `field` and
 # `evprog` lines before `nodes` (each event input's declaration and its event
 # program, the nodes run once per event) and the `ev` read in the main program
@@ -276,7 +282,11 @@ def _emit(nodes, lines: list, indent: str, tables=None) -> None:
             at = engine_py.broker_blocks(params)[engine_py.FLAG_COST_SERIES][0] + 3
             params = tuple(float(tables[("timetable", int(x))]) if (i - at) % 2 == 0 and at <= i < at + 8
                            and x >= 0.0 else x for i, x in enumerate(params))
-        parts = [n.op, str(len(n.args)), *map(str, n.args), str(len(params)), *map(repr, params)]
+        if n.op == "ev" and int(params[1]) == events.ADJUST:
+            # design 0020, IR 18: a read of the adjust kernel is its own op, `adjust <input> <channel>`
+            parts = ["adjust", "0", "2", repr(params[0]), repr(params[3])]
+        else:
+            parts = [n.op, str(len(n.args)), *map(str, n.args), str(len(params)), *map(repr, params)]
         if n.gate is not None:
             parts += ["on", str(n.gate)]
         lines.append(indent + " ".join(parts))
@@ -335,16 +345,9 @@ class IR:
 
     @cached_property
     def adjusted(self) -> bool:
-        """Whether the program reads the adjust kernel (design 0020, phase 1: the Python engine only)."""
+        """Whether the program reads the adjust kernel (design 0020): an IR 18 feature (phase 2)."""
         from .events import ADJUST
         return any(n.op == "ev" and int(n.params[1]) == ADJUST for n in self.nodes)
-
-    def provisional_text(self) -> str:
-        """The text a program with adjusted prices is fingerprinted by in snapshots (design 0020, phase 1): its
-        declarations and node lines under a placeholder header, which the fingerprint skips. Not loadable:
-        IR 18 (the adjust kernel in Rust) is the design's phase 2."""
-        lines = ["weir-ir provisional-0020", *self.declarations()]
-        return "\n".join(lines + self.node_lines()) + "\n"
 
     def to_text(self) -> str:
         """Serialised form read by the Rust engine. One node per line:
@@ -364,12 +367,9 @@ class IR:
         0040 (``%``, ``round``, ``valuewhen``, ...) IR 20, one with percent
         costs (design 0039) IR 21, one with trade management (design 0036,
         phase 2) IR 22, one with costs as series or timetables (design 0039,
-        phase 2) IR 23, and one with an event input (design 0023) IR 17
-        (unless it has a feature of IR 19 to 23), each with declaration lines,
-        whatever else it has."""
-        if self.adjusted:
-            raise ValueError("this program uses adjusted prices (design 0020), which only the Python engine runs "
-                             "in phase 1: it has no IR text until phase 2 (IR 18)")
+        phase 2) IR 23, one with adjusted prices (design 0020) IR 18 and one
+        with an event input (design 0023) IR 17 (each unless it has a feature
+        of IR 19 to 23), each with declaration lines, whatever else it has."""
         if self.cost_series:
             lines = [f"weir-ir {COST_SERIES_IR_VERSION}", *self.declarations()]
         elif self.management:
@@ -380,6 +380,8 @@ class IR:
             lines = [f"weir-ir {OPERATORS_IR_VERSION}", *self.declarations()]
         elif self.entry_orders:
             lines = [f"weir-ir {ENTRY_ORDERS_IR_VERSION}", *self.declarations()]
+        elif self.adjusted:
+            lines = [f"weir-ir {ADJUSTED_IR_VERSION}", *self.declarations()]
         elif self.events:
             lines = [f"weir-ir {EVENTS_IR_VERSION}", *self.declarations()]
         elif self.margin:
@@ -851,12 +853,8 @@ def _engine(engine: str | None, ir: IR | None = None):
     """The engine module for ``engine`` (None: Rust if built, else Python). Every program runs on both
     engines: timeframes since design 0018's phase 3, brokers with two exit slots since design 0016's phase 2,
     the rolling operators of design 0019, capacity brokers (design 0021) and margin and financing (design 0022)
-    since their phase 2, and event inputs (design 0023) since its phase 3."""
-    if ir is not None and ir.adjusted:  # design 0020, phase 1: the adjust kernel is the Python engine's
-        if engine == "rust":
-            raise RuntimeError("this program uses adjusted prices (design 0020), which the Rust engine doesn't run "
-                               "yet (the design's phase 2): use engine=\"python\" or the default")
-        return None
+    since their phase 2, event inputs (design 0023) since its phase 3, and adjusted prices (design 0020)
+    since its phase 2."""
     if engine in (None, "auto", "rust"):
         from . import engine_rust
         # engine="rust" without the library raises below; it doesn't warn first
@@ -1319,9 +1317,10 @@ class Signal:
         IR 24 file has that fingerprint too, LUC-119), so both engines refuse
         its phase-1 snapshots (``WrongProgramError``), whose fingerprint was
         that of the saved lines. So does a capacity strategy with
-        ``open_from="fill_bar"``, which can't be saved (design 0021, D1)."""
-        if self.ir.adjusted:
-            return self.ir.provisional_text()
+        ``open_from="fill_bar"``, which can't be saved (design 0021, D1). A
+        program with adjusted prices (design 0020) is IR 18 since phase 2;
+        phase 1's snapshots named a placeholder text that read the adjust
+        kernel as an ``ev`` kind, so both engines refuse them."""
         if self.ir.derived:
             return self.ir.to_text()
         try:
@@ -1358,13 +1357,17 @@ class Signal:
         """``cols`` without the event inputs' tables (which are frames, not a wide panel's inputs)."""
         if not self.event_inputs or not cols:
             return cols
-        return {k: v for k, v in cols.items() if k not in dict(self.event_inputs)}
+        skip = set(dict(self.event_inputs)) | ({"reserve_actions"} if self.ir.adjusted else set())
+        return {k: v for k, v in cols.items() if k not in skip}
 
     def _split_events(self, cols, single: bool):
-        """(``cols`` without the event tables, each event input's table validated and sorted)."""
+        """(``cols`` without the event tables, each event input's table validated and sorted). A signal that
+        adjusts prices also takes ``reserve_actions=`` (design 0020, §6.1), which ``_actions`` reads."""
         if not self.event_inputs:
             return cols, None
         cols = dict(cols)
+        if self.ir.adjusted:
+            cols.pop("reserve_actions", None)
         tables = []
         for name, decl in self.event_inputs:
             if name not in cols and decl.actions:
@@ -1425,10 +1428,22 @@ class Signal:
             return self._prepare_panel(kind, data, cols)
         return self._prepare_single(data, cols)
 
+    def _actions(self, cols):
+        """Design 0020, §6.1: the adjust kernel's capacity a backtest runs with, ``reserve_actions=`` (8 if not
+        given), as a live object's ``reserve_actions(n)`` sets it."""
+        n = cols.get("reserve_actions") if self.ir.adjusted else None
+        if n is None:
+            return None
+        if isinstance(n, bool) or not isinstance(n, (int, np.integer)) or n < 1:
+            raise ValueError(f"`reserve_actions` takes a whole number of actions, at least 1, not {n!r}")
+        return int(n)
+
     def _prepare_single(self, data, cols) -> "Layout":
+        actions = self._actions(cols)
         cols, tables = self._split_events(cols, single=True)
         arrays, index, src = self._read(data, cols)
         layout = Layout(None, arrays, index, events=None if tables is None else [("global", tb) for tb in tables])
+        layout.cache["actions"] = actions
         if self._fills_bars:
             clock_name = checks.bar_clock([n for n, ty in self.inputs if ty.is_time], self._time_name, src, index)
             us = arrays[[n for n, _ in self.inputs].index(clock_name)] if clock_name is not None else None
@@ -1437,6 +1452,7 @@ class Signal:
 
     def _prepare_panel(self, kind, data, cols, warn_level: int = 4) -> "Layout":
         """A panel's layout; ``warn_level`` is the stack level W0901 / W0902 are reported at."""
+        actions = self._actions(cols)
         cols, tables = self._split_events(cols, single=False)
         long = panel.from_long(data, cols) if kind == panel.LONG else panel.from_wide(data, cols)
         g = panel.grid(long)
@@ -1471,6 +1487,7 @@ class Signal:
         if tables is not None:
             layout.events = [self._lane_events(decl, tb, g, warn_level)
                              for (_, decl), tb in zip(self.event_inputs, tables)]
+        layout.cache["actions"] = actions
         return layout
 
     # --- data checks (design 0028): a program that fills on bars checks them once per layout ------------------
@@ -1543,17 +1560,7 @@ class Signal:
         if not self.ir.adjusted or layout.events is None:
             return
         from . import actions
-        n = len(layout.arrays[0]) if layout.arrays else 0
-        if layout.kind is None:
-            present, label = [np.arange(n)], np.arange(n)
-            out_of = np.arange(n)
-        else:
-            t, lane, cells = layout.engine
-            present = engine_py.lane_cells(lane, layout.g.shape[1])
-            label = np.arange(n) if cells is None else np.asarray(cells)  # each engine cell's row in the frame given
-            out_of = label             # `out` is in the frame's row order
-        cols = [[np.asarray(c)[p] for c in layout.arrays] for p in present]
-        lanes = engine_py.adjust_lanes(self.ir, layout.events, cols)
+        present, label, out_of, cols, lanes = self._adjust_lanes(layout)
         close = self._adjust_close()
         exposed = self._exposed_outputs()
         bad_rows, across_rows = [], []
@@ -1575,6 +1582,71 @@ class Signal:
                     else f"a split or roll (on row {across_rows[0]})")
             warnings.warn(actions.split_warning(self.name, what), WeirWarning, stacklevel=stack)
 
+    def _adjust_lanes(self, layout: "Layout", rust: bool = False) -> tuple:
+        """Design 0020: each lane's adjust kernel channels (``engine_py.adjust_lanes``), with what the checks need
+        to name rows: ``(present, label, out_of, cols, lanes)``, kept in ``layout.cache``. A row that leaves more
+        pending actions than the capacity (``layout.cache["actions"]``, 8 by default) raises here, naming the
+        instrument and the row, before either engine runs: live refuses that update the same way. With ``rust``,
+        the Rust engine computes the channels (``_rust_channels``); only a refused run steps the Python kernel, to
+        name the same row in the same words."""
+        if "adjust" in layout.cache:
+            return layout.cache["adjust"]
+        n = len(layout.arrays[0]) if layout.arrays else 0
+        if layout.kind is None:
+            present, label = [np.arange(n)], np.arange(n)
+            out_of = np.arange(n)
+        else:
+            t, lane, cells = layout.engine
+            present = engine_py.lane_cells(lane, layout.g.shape[1])
+            label = np.arange(n) if cells is None else np.asarray(cells)  # each engine cell's row in the frame given
+            out_of = label             # `out` is in the frame's row order
+        cols = [[np.asarray(c)[p] for c in layout.arrays] for p in present]
+        lanes = self._rust_channels(layout, present) if rust else None
+        try:
+            if lanes is None:  # the Python engine, or a Rust run refused: the same pass, for the same message
+                lanes = engine_py.adjust_lanes(self.ir, layout.events, cols, layout.cache.get("actions"))
+        except engine_py.ActionsFull as e:
+            j = 0 if e.lane is None else e.lane
+            who = "" if layout.kind is None else f"`{layout.g.lanes[j]}`'s "
+            raise ValueError(f"`{self.name}`: on {who}row {int(label[present[j][e.row]])}, more than {e.capacity} "
+                             "actions are announced and not yet effective: the adjust kernel holds "
+                             f"{e.capacity} per instrument, live as in a backtest (design 0020); pass "
+                             "`reserve_actions=` for more") from None
+        layout.cache["adjust"] = (present, label, out_of, cols, lanes)
+        return layout.cache["adjust"]
+
+    def _rust_channels(self, layout: "Layout", present):
+        """Design 0020: each lane's adjust kernel channels from the Rust engine, ``[None, None, cash, step]`` per
+        lane (what the checks read), from a backtest of a program of two `adjust` reads over the `actions` input
+        and the time input it joins; None if the Rust engine refuses it (a row over the capacity)."""
+        from . import engine_rust
+        from .events import ADJUST, CASH, STEP
+        k = next(i for i, spec in enumerate(self.ir.events) if spec.decl.actions)
+        prog = self.__dict__.get("_channels_program")
+        if prog is None:
+            import copy
+            spec = self.ir.events[k]
+            decl = copy.copy(spec.decl)
+            decl.t_input = 0
+            nodes = [Node("ev", (), (0.0, float(ADJUST), -1.0, float(c), 0.0), ty)
+                     for c, ty in ((CASH, Price), (STEP, Ratio))]
+            mini = IR([self.ir.inputs[spec.decl.t_input]], nodes, [0, 1], events=[EventSpec(decl, spec.nodes)])
+            prog = self.__dict__["_channels_program"] = engine_rust.RustProgram(mini)
+        tcol = [layout.arrays[self.ir.events[k].decl.t_input]]
+        ev = {"events": [layout.events[k]], "actions": layout.cache.get("actions")}
+        try:
+            if layout.kind is None:
+                out = prog.batch(tcol, **ev)
+            else:
+                t, lane, cells = layout.engine
+                T, N = layout.g.shape
+                out = prog.batch_panel_long(tcol, t, lane, N, T, cells, **ev)
+        except RuntimeError as e:
+            if "reserve_actions" in str(e):
+                return None
+            raise
+        return [[None, None, out[0][p], out[1][p]] for p in present]
+
     def _run(self, layout: "Layout", eng, outputs=None) -> np.ndarray:
         """``backtest``'s second step: the engine's raw outputs, (k, T) for one
         instrument, (k, R) for a panel (each long row's, in the long rows'
@@ -1584,6 +1656,9 @@ class Signal:
         output selection), one instrument's are taken from the full run."""
         program = self._program(eng)
         ev = {} if layout.events is None else {"events": layout.events}  # design 0023: each event input's table
+        if self.ir.adjusted and layout.events is not None:  # design 0020: the capacity, checked before running
+            self._adjust_lanes(layout, rust=eng is not None and eng.__name__.endswith("engine_rust"))
+            ev["actions"] = layout.cache.get("actions")
         if layout.kind is None:
             out = program.batch(layout.arrays, **ev)
             return out if outputs is None else out[np.asarray(outputs, dtype=np.intp)]
@@ -1733,6 +1808,7 @@ class Signal:
                    else PERCENT_COSTS_IR_VERSION if self.ir.percent_costs
                    else OPERATORS_IR_VERSION if self.ir.operators_0040
                    else ENTRY_ORDERS_IR_VERSION if self.ir.entry_orders
+                   else ADJUSTED_IR_VERSION if self.ir.adjusted
                    else EVENTS_IR_VERSION if self.ir.events
                    else MARGIN_IR_VERSION if self.ir.margin
                    else CAPACITY_IR_VERSION if self.ir.capacity
@@ -1798,12 +1874,6 @@ class Signal:
             f.write(text)
 
     def _check_saveable(self) -> None:
-        if self.ir.adjusted:
-            raise WeirError([Diagnostic(
-                "W0501", f"`{self.name}` can't be saved: it uses adjusted prices", None, "adjusted",
-                ["design 0020's phase 1 runs `adjusted()` and `as_traded()` in the Python engine only; the Rust "
-                 "engine and the saved format (IR 18) are its phase 2",
-                 "run this signal from Python, or save one built on raw prices"])])
         if self.ir.restated:  # design 0023, D6: live never sees restated values
             raise WeirError([Diagnostic(
                 "W0221", f"`{self.name}` can't be saved: its results come from a `vintage=\"restated\"` event "

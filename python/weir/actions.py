@@ -116,7 +116,7 @@ def _instants(values, tz, what, at) -> np.ndarray:
 
 def validate(effective, split, cash, roll, where) -> None:
     """The checks every action passes, in a backtest's table and in a live push alike (design 0020, §4.2):
-    ``effective`` is a time (µs, not NaN), ``split`` and ``roll`` are finite and positive, and ``cash`` is finite
+    ``effective`` is a time (whole µs within 2^53, as the Rust engine takes it), ``split`` and ``roll`` are finite and positive, and ``cash`` is finite
     and at least 0 (0 is no dividend: a split's or a roll's cash). Arrays (or floats) of one length; ``where(i)``
     names action ``i`` in the error. Raises ``ValueError`` at the first action that fails, before anything
     changes."""
@@ -125,6 +125,12 @@ def validate(effective, split, cash, roll, where) -> None:
     bad = np.flatnonzero(np.isnan(effective))
     if len(bad):
         raise ValueError(f"{where(int(bad[0]))} needs `effective`, the time it takes effect")
+    from .clock import MAX_US
+    # whole microseconds within 2^53, however given (a datetime is converted unchecked): what the Rust engine takes
+    bad = np.flatnonzero(~(np.isfinite(effective) & (effective == np.floor(effective)) & (np.abs(effective) <= MAX_US)))
+    if len(bad):
+        raise ValueError(f"`effective` of {where(int(bad[0]))} must be whole microseconds of at most 2^53 since the "
+                         f"epoch (about the year 2255), not {float(effective[bad[0]])!r}")
     for f, v in (("split", split), ("roll", roll)):
         bad = np.flatnonzero(~(np.isfinite(v) & (v > 0.0)))
         if len(bad):
