@@ -35,6 +35,15 @@ sys.path.insert(0, os.path.join(HERE, "..", "python"))
 from weir import Price, Time, Volume, adjusted, as_traded, lag, rolling_max, rolling_min, rolling_var, signal  # noqa: E402
 from weir import actions as wa  # noqa: E402
 
+
+def uniform(rng, lo, hi) -> float:
+    """``rng.uniform(lo, hi)``, bit for bit as numpy gives it on x86-64 (``lo + (hi - lo) * u``, two roundings), on
+    every platform: numpy's arm64 build may fuse the multiply and add (one rounding), which changed the last bit of
+    some actions on macOS and so the outputs the cross-platform fixtures record. Draws one double, as ``uniform``
+    does."""
+    return float(lo) + (float(hi) - float(lo)) * float(rng.random())
+
+
 D = 86_400_000_000.0
 H = 3_600_000_000.0
 T0 = 1_704_067_200_000_000.0 + 14.5 * H  # 2024-01-01 14:30 UTC
@@ -122,11 +131,11 @@ def panel():
     rows = []
     for _ in range(26):
         name = str(rng.choice(NAMES))
-        eff = T0 + float(np.floor(rng.uniform(-3, T + 3))) * D + float(rng.choice([0.0, 6 * H, -D / 2]))
+        eff = T0 + float(np.floor(uniform(rng, -3, T + 3))) * D + float(rng.choice([0.0, 6 * H, -D / 2]))
         kind = str(rng.choice(kinds))
-        value = (float(rng.choice(splits)) if kind == "split" else float(rng.uniform(0.01, 0.3)) if kind == "dividend"
-                 else float(rng.uniform(0.95, 1.05)))
-        ann = eff - float(np.floor(rng.uniform(0, 6))) * D if rng.random() < 0.8 else eff + 5 * H
+        value = (float(rng.choice(splits)) if kind == "split" else uniform(rng, 0.01, 0.3) if kind == "dividend"
+                 else uniform(rng, 0.95, 1.05))
+        ann = eff - float(np.floor(uniform(rng, 0, 6))) * D if rng.random() < 0.8 else eff + 5 * H
         rows.append((name, eff, kind, value, ann))
     # L3 lists at row T // 3 with two actions announced before its first row
     rows.append(("L3", T0 + (T // 3 + 4) * D, "split", 2.0, T0 + 3 * D))

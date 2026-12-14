@@ -101,6 +101,14 @@ def bars(t, rng, scale=1.0) -> pd.DataFrame:
                         index=pd.DatetimeIndex([ts(u) for u in t], name="t"))
 
 
+def uniform(rng, lo, hi) -> float:
+    """``rng.uniform(lo, hi)``, bit for bit as numpy gives it on x86-64 (``lo + (hi - lo) * u``, two roundings), on
+    every platform: numpy's arm64 build may fuse the multiply and add (one rounding), which changed the last bit of
+    some actions on macOS and so the outputs the cross-platform fixtures record. Draws one double, as ``uniform``
+    does."""
+    return float(lo) + (float(hi) - float(lo)) * float(rng.random())
+
+
 SPLITS = [1 / 200, 0.01, 0.05, 0.1, 0.5, 2.0, 3.0, 10.0]
 
 
@@ -118,13 +126,13 @@ def random_actions(t, rng, n=None, scale=1.0, instruments=None) -> pd.DataFrame:
         elif u < 0.4 and out:
             eff = out[-1][1]  # two actions taking effect together
         else:
-            eff = float(np.floor(rng.uniform(lo, hi)))
+            eff = float(np.floor(uniform(rng, lo, hi)))
         kind = rng.choice(["split", "split", "dividend", "roll"])
-        value = (float(rng.choice(SPLITS)) if kind == "split" else float(rng.uniform(0.01, 0.4)) * scale
-                 if kind == "dividend" else float(rng.uniform(0.95, 1.05)))
+        value = (float(rng.choice(SPLITS)) if kind == "split" else uniform(rng, 0.01, 0.4) * scale
+                 if kind == "dividend" else uniform(rng, 0.95, 1.05))
         v = rng.random()
-        ann = None if v < 0.45 else eff - float(np.floor(rng.uniform(0, 10 * D))) if v < 0.8 else \
-            eff + float(np.floor(rng.uniform(H, 3 * D)))
+        ann = None if v < 0.45 else eff - float(np.floor(uniform(rng, 0, 10 * D))) if v < 0.8 else \
+            eff + float(np.floor(uniform(rng, H, 3 * D)))
         inst = None if instruments is None else str(rng.choice(instruments))
         out.append((inst, eff, kind, value, ann))
     df = pd.DataFrame(out, columns=["instrument", "effective", "kind", "value", "announced"])
