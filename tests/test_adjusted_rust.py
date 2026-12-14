@@ -434,6 +434,18 @@ class Capacity(unittest.TestCase):
                 msgs.append(str(cm.exception))
             self.assertEqual(msgs[0], msgs[1])
 
+    def test_an_effective_time_beyond_2_53_is_refused_alike(self):
+        """A datetime after 2255 converts to more than 2^53 µs: both engines refuse its push with one message."""
+        msgs = []
+        for engine in self.engines():
+            live = self.s.live(engine=engine, clock=lambda: 1e18)
+            with self.assertRaises(ValueError) as cm:
+                live.event("actions", known_at=int(self.t[0]), effective=pd.Timestamp("2256-01-01", tz="UTC"),
+                           split=2.0, cash=0.0, roll=1.0)
+            msgs.append(str(cm.exception))
+            live.update(t=ts(self.t[0]), close=10.0)  # nothing queued
+        self.assertTrue(all(m == msgs[0] for m in msgs) and "at most 2^53" in msgs[0], msgs)
+
     def test_a_panel_names_the_instrument(self):
         a = self.acts.assign(instrument="B")
         frames = []

@@ -49,7 +49,7 @@ _CALENDAR_RANGE, _TOO_CLOSE = 10, 11  # design 0018: a timeframe's calendar rang
 # design 0023: event inputs (`WEIR_TICK_EVENT_*` in weir.h)
 _EVENT_QUEUE_FULL, _EVENT_TIME_WENT_BACK, _EVENT_VALUES, _EVENT_TIME, _EVENT_INPUT = 12, 13, 14, 15, 16
 _EVENT_REVISION, _EVENT_ROW, _GLOBAL_EVENT_ROWS, _LISTING, _EVENT_PERIOD = 17, 18, 19, 20, 22
-_ACTIONS_FULL = 23  # design 0020 (`WEIR_TICK_ACTIONS_FULL`); an invalid action (24) can't reach Rust from Python
+_ACTIONS_FULL = 23  # design 0020 (`WEIR_TICK_ACTIONS_FULL`); `actions.validate` refuses an invalid action (24) first
 
 
 class _AdjustState:
