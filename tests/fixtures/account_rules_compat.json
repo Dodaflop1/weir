@@ -479,13 +479,13 @@
   "bars_python": "c49db602e69b6ff1eb960e14c4742dd3595e40f9bcb8b5be0a944ce8646d2caf",
   "bars_rust": "c49db602e69b6ff1eb960e14c4742dd3595e40f9bcb8b5be0a944ce8646d2caf",
   "fingerprint": "88526352f3d74d76",
-  "saved": null,
+  "saved": "ed8160cc542d3d6cad6905c127098dd1d83ff2dafdd463cdbe34b594d7ed83d3",
   "snapshot_python": "e1a07dd678aa7578b048ca72f1f0aed73f1c3f88ba06fccf6bc7cacbdeb02304",
   "snapshot_rust": "e1a07dd678aa7578b048ca72f1f0aed73f1c3f88ba06fccf6bc7cacbdeb02304",
   "text": "02133cfdc737659c580f0e35f3f608af983d35a8dde401d056f46da8386b9456",
   "trades_python": "c9dbdcd43868ce9f95c1f84feea1c48119a3edb7ba498ed6f43ee715557452a8",
   "trades_rust": "c9dbdcd43868ce9f95c1f84feea1c48119a3edb7ba498ed6f43ee715557452a8",
-  "version": null
+  "version": "weir-ir 24"
  },
  "calendar2": {
   "bars_python": "06e07516e806f9c1e947b788984ea08ef5b288c60f7ffe74965c6fc47afb105a",
@@ -527,13 +527,13 @@
   "bars_python": "14ff779b998ab3da3fb659ea3c38b5ff80acd8b5a3879c109a3357903df83c67",
   "bars_rust": "14ff779b998ab3da3fb659ea3c38b5ff80acd8b5a3879c109a3357903df83c67",
   "fingerprint": "88526352f3d74d76",
-  "saved": null,
+  "saved": "57d40d32aaff07bc00670054356da24431897fa76c2a455ea4b4da75fea975a4",
   "snapshot_python": "c1f62a12bd68868e3568d58b6569af52efd9ebab0d8a5e00cc06e6ae37d272f2",
   "snapshot_rust": "c1f62a12bd68868e3568d58b6569af52efd9ebab0d8a5e00cc06e6ae37d272f2",
   "text": "02133cfdc737659c580f0e35f3f608af983d35a8dde401d056f46da8386b9456",
   "trades_python": "f15607d34baee7062aba879530731512538d6159116b4dd5a60a904539c97b9b",
   "trades_rust": "f15607d34baee7062aba879530731512538d6159116b4dd5a60a904539c97b9b",
-  "version": null
+  "version": "weir-ir 24"
  },
  "calendar6": {
   "bars_python": "086a9d8785c58ebd3a95d9e4bc5e4661df6786a9286a9229ed7d5c28f1af6720",
@@ -7665,49 +7665,49 @@
   "bars_python": "6266ce4de882339da776b97a907370e7570d6fd06c3a9edefd17c118685d049f",
   "bars_rust": "6266ce4de882339da776b97a907370e7570d6fd06c3a9edefd17c118685d049f",
   "fingerprint": "d566c016b5b6c9dd",
-  "saved": null,
+  "saved": "8d4061b38ea9a8d1f4220f5bf361ab06ed6d37ac4947b7f4fd9e1ee92062be2a",
   "snapshot_python": "9750d75c10f7d5aa71cb59a17a648871ec32939cf6cf8ed55878eb68c3539938",
   "snapshot_rust": "9750d75c10f7d5aa71cb59a17a648871ec32939cf6cf8ed55878eb68c3539938",
   "text": "d420066f42cb3386ee2c9746c81c53263088c6652c424863a00c66c130394eef",
   "trades_python": "80c31af1c6c0ca8e014a6ce1a355a221d57ecbfab90b24e41c52261f9fcc8e01",
   "trades_rust": "80c31af1c6c0ca8e014a6ce1a355a221d57ecbfab90b24e41c52261f9fcc8e01",
-  "version": null
+  "version": "weir-ir 24"
  },
  "timed1": {
   "bars_python": "434a26756e8f0146816ba540c0744b04a2e8e9b7d094c9b61738f4315020b599",
   "bars_rust": "434a26756e8f0146816ba540c0744b04a2e8e9b7d094c9b61738f4315020b599",
   "fingerprint": "5f3a37e4695ab22c",
-  "saved": null,
+  "saved": "9fdbaad94198d06e4c22509409eb3e08a0f09df4e92712fbb961a10eac6c9f5b",
   "snapshot_python": "10923473acf92f8b6d19c8e7714f3c1245ba4503335e34b8abaad7959a985a31",
   "snapshot_rust": "10923473acf92f8b6d19c8e7714f3c1245ba4503335e34b8abaad7959a985a31",
   "text": "e9f78adc929bfb26c4ff3bc59e9c904abc9c7488ea82f1dbf96846372f121148",
   "trades_python": "a48304b8fce65a7696f71f501607698753bf2e2679aee192d9ec6ad969f8ffc4",
   "trades_rust": "a48304b8fce65a7696f71f501607698753bf2e2679aee192d9ec6ad969f8ffc4",
-  "version": null
+  "version": "weir-ir 24"
  },
  "timed2": {
   "bars_python": "b58537d4e6397a605521e578fd83b6f9e73cd7023f391a15c72275de52a711d4",
   "bars_rust": "b58537d4e6397a605521e578fd83b6f9e73cd7023f391a15c72275de52a711d4",
   "fingerprint": "e9564b49c30696e7",
-  "saved": null,
+  "saved": "58b1c0736f3b6cabeeefa9ad8c8285778ca8eb54d04bae4b05b702e1537ad9f4",
   "snapshot_python": "25496db12d1452e94368ba949d3ee3949126cf19c9fc998cebeedc4c39615f29",
   "snapshot_rust": "25496db12d1452e94368ba949d3ee3949126cf19c9fc998cebeedc4c39615f29",
   "text": "2c551bc6ae7f9d7aec176ed7847b43c4e01ca6e78b37096cbcdf14b97152ff0d",
   "trades_python": "522a48a8a39b620a05e3e4d0a3a27fa78981a85cee54dfad0a130c98cc2dd47f",
   "trades_rust": "522a48a8a39b620a05e3e4d0a3a27fa78981a85cee54dfad0a130c98cc2dd47f",
-  "version": null
+  "version": "weir-ir 24"
  },
  "timed3": {
   "bars_python": "9ff42cc6c6220ae112f3297b6094589a0b71437db9358d78945d7e91de06666c",
   "bars_rust": "9ff42cc6c6220ae112f3297b6094589a0b71437db9358d78945d7e91de06666c",
   "fingerprint": "33fbfb6cb420067c",
-  "saved": null,
+  "saved": "c104ba5a7ed4e3b6c9fd91c6423d5ca1ed77709124c87df1a8e84e06521295b2",
   "snapshot_python": "a40a5ae13ba652941701ecc1c712c70b7f1c4f341ddbecafcf3e1b3c2ae463b8",
   "snapshot_rust": "a40a5ae13ba652941701ecc1c712c70b7f1c4f341ddbecafcf3e1b3c2ae463b8",
   "text": "35e14e772be791cc0d1469623cffefe1e1778e9429539147897c8a269d9bc095",
   "trades_python": "d088cf7802765adca3086ca3825bb251fc7efdf2a3bbd8065d48d125ef64e970",
   "trades_rust": "d088cf7802765adca3086ca3825bb251fc7efdf2a3bbd8065d48d125ef64e970",
-  "version": null
+  "version": "weir-ir 24"
  },
  "volume0": {
   "bars_python": "1aa669ff4aca343d9377765fcb19395ad8faa411afe7edb053132934e0cb0fd8",

@@ -565,6 +565,7 @@ class MoreHand(unittest.TestCase):
         self.assertEqual([st.evaluation["entries"] for st in steps], [True, True, False, True])
         self.assertEqual((r.bars["rule_refused"].iat[3], r.bars["entry_price"].isna().all()), (1.0, True))
 
+
 class Checks(unittest.TestCase):
     """§4's compile-time checks (W0236-W0239), the combinations phase 1 refuses, and the routing."""
 

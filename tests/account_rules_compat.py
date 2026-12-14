@@ -13,6 +13,12 @@ main before LUC-140, generated once, never regenerated:
     cp tests/account_rules_compat.py /tmp/before/tests/
     cd /tmp/before && python scripts/build_engine.py && python tests/account_rules_compat.py > account_rules_compat.json
 
+One refresh since, from main itself: #167 (LUC-119) saves programs with
+calendar fields as IR 24, so the ``version`` and ``saved`` digests of
+``calendar1``, ``calendar5`` and ``timed0`` to ``timed3`` were taken from
+main at 8e61f83 (where this module's digests equal the branch's on every
+program); every other digest is the original.
+
 The strategies are ``trade_management_compat``'s and ``cost_series_compat``'s
 (0016's random strategies, resting limits, sleeves on panels, two exit slots,
 market-on-close rules, capacity, margin, financing, every cost form, stop and
