@@ -17,7 +17,12 @@ Snapshots of adjusting programs are left out: phase 1's name the fingerprint
 of a placeholder text, which IR 18 replaces (design 0020, §11).
 
 ``tests/fixtures/adjusted_rust_compat.json`` holds the result on main before
-LUC-142 (``c6e67e5``), regenerated only from main itself::
+LUC-142 (``c6e67e5``), regenerated only from main itself. It was recorded
+again there once, when the first recording's data (``test_adjusted.bars``,
+drawn with ``np.exp``) and programs (``logret``, a ``log``) turned out to
+depend on the platform's libm: Windows gave other bits than Linux for the
+same seeds, so the adjusting programs' digests failed there. The data and
+programs below use only integer draws, ``*``, ``/`` and rounding::
 
     git worktree add /tmp/before c6e67e5
     cp tests/adjusted_rust_compat.py /tmp/before/tests/
@@ -58,8 +63,63 @@ def _warned(w) -> str:
     return _sha("\n".join(str(x.message) for x in w if "W0217" in str(x.message) or "W0218" in str(x.message)))
 
 
+# --- data and programs whose bits don't depend on the platform ------------------------------------------------------
+# The digests are compared across platforms, so nothing here may go through libm: `test_adjusted.bars` draws prices
+# with `np.exp` (and normals, whose tails numpy draws with `log`), whose last bit differs between Windows and
+# Linux, and its menu's `logret` takes a `log` in the engines. These prices take whole-numbered steps on a 1/64 grid
+# (integer draws, `*` and rounding only), and the programs leave `logret` out.
+def bars(t, rng, scale=1.0):
+    n = len(t)
+    steps = rng.integers(-60, 61, n).astype(np.float64) / 1024.0  # up to about 6% a row, exact
+    close = np.empty(n)
+    c = 20.0 * scale
+    for i in range(n):
+        c = max(np.round(c * (1.0 + steps[i]) * 64.0) / 64.0, 1.0 / 64.0)
+        close[i] = c
+    high = np.round(close * (1.0 + rng.integers(0, 21, n) / 1024.0) * 64.0) / 64.0
+    low = np.round(close * (1.0 - rng.integers(0, 21, n) / 1024.0) * 64.0) / 64.0
+    volume = rng.integers(1_000, 100_000, n).astype(np.float64)
+    from test_adjusted import ts
+    return pd.DataFrame({"close": close, "high": high, "low": low, "volume": volume},
+                        index=pd.DatetimeIndex([ts(u) for u in t], name="t"))
+
+
+def program(seed):
+    """``test_adjusted.program`` without `logret` (a `log`)."""
+    from weir import Price, Time, Volume, adjusted, signal
+    from test_adjusted import MENU, menu
+    rng = np.random.default_rng(seed)
+    n = int(rng.integers(2, 6))
+    names = [k for k in MENU if k != "logret"]
+    pick = sorted(rng.choice(names, size=int(rng.integers(2, 5)), replace=False).tolist())
+
+    def body(t: Time, close: Price, high: Price, low: Price, volume: Volume) -> dict:
+        m = menu(close, high, low, volume, adjusted(close), n)
+        return {k: m[k][0] for k in pick}
+
+    body.__name__ = f"adj{seed}"
+    return signal(body)
+
+
+def panel(seed, n_inst=3):
+    """``test_adjusted.panel`` on these prices."""
+    from test_adjusted import random_actions, rows, us_of
+    rng = np.random.default_rng(seed)
+    names = [f"S{i}" for i in range(n_inst)]
+    frames = []
+    for name in names:
+        t = rows(int(rng.integers(15, 40)), rng, gap_p=0.3)
+        df = bars(t, rng)
+        df.index = pd.MultiIndex.from_arrays([df.index, [name] * len(df)], names=["t", "instrument"])
+        frames.append(df)
+    long = pd.concat(frames).sort_index()
+    t_all = np.unique(us_of(long.index.get_level_values(0)))
+    acts = random_actions(t_all, rng, n=int(rng.integers(2, 10)), instruments=names)
+    return long, names, acts
+
+
 def _signal_digests() -> dict:
-    from test_adjusted import bars, drive, program, random_actions, rows, table
+    from test_adjusted import drive, random_actions, rows, table
     out = {}
     for seed in range(N_SIGNALS):
         rng = np.random.default_rng(30_000 + seed)
@@ -76,7 +136,6 @@ def _signal_digests() -> dict:
 
 
 def _panel_digests() -> dict:
-    from test_adjusted import panel, program
     out = {}
     for seed in range(N_PANELS):
         long, _, acts = panel(31_000 + seed)
@@ -87,7 +146,7 @@ def _panel_digests() -> dict:
 
 def _strategy_digests() -> dict:
     from weir import Orders, Price, Time, adjusted, as_traded, ema, rolling_min, strategy, where
-    from test_adjusted import bars, random_actions, rows, table, ts, us_of
+    from test_adjusted import random_actions, rows, table, ts, us_of
 
     @strategy(size=weir.percent_of_equity(50), capital=10_000.0)
     def s(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:

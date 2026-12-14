@@ -1,187 +1,187 @@
 {
- "adj_panel_0": "c3736b15699c0ef5",
- "adj_panel_1": "ea34ab5b8b09fdfd",
- "adj_panel_2": "a1cec1a9a018ec10",
- "adj_panel_3": "52b8378f0f331e14",
- "adj_panel_4": "ceefc56ee3e9e49d",
- "adj_panel_5": "541c0b888bdbcab9",
- "adj_panel_6": "26d27a1420633df4",
- "adj_panel_7": "13e0e02b3d667c4f",
+ "adj_panel_0": "252b6a61f836179d",
+ "adj_panel_1": "d55d886ad95b6d4b",
+ "adj_panel_2": "ce39475b9e959ed6",
+ "adj_panel_3": "4687c922acfde68d",
+ "adj_panel_4": "6b4172a9cb51acb7",
+ "adj_panel_5": "0b9f694fed43360a",
+ "adj_panel_6": "03d88cc6dd3e38b8",
+ "adj_panel_7": "195b2408bccd6759",
  "adj_signal_0": {
-  "backtest": "d2dca9c48052b2b8",
-  "late": "fe45ee753c161c89",
-  "live": "d2dca9c48052b2b8"
+  "backtest": "4783719bf1475be3",
+  "late": "23a22b9fa3527aba",
+  "live": "4783719bf1475be3"
  },
  "adj_signal_1": {
-  "backtest": "bf88de0a6d59558d",
-  "late": "5dcaff159613366c",
-  "live": "bf88de0a6d59558d"
+  "backtest": "cefe6e0dea5db1b2",
+  "late": "cefe6e0dea5db1b2",
+  "live": "cefe6e0dea5db1b2"
  },
  "adj_signal_10": {
-  "backtest": "1d974cb6ab5270a5",
-  "late": "1d974cb6ab5270a5",
-  "live": "1d974cb6ab5270a5"
+  "backtest": "dc71f01266d35227",
+  "late": "6aec98afc3909c57",
+  "live": "dc71f01266d35227"
  },
  "adj_signal_11": {
-  "backtest": "754c5dd1d282629e",
-  "late": "3aaf74ccdbf242e7",
-  "live": "754c5dd1d282629e"
+  "backtest": "57a2c103a5dbcd8e",
+  "late": "5ea4935a28488286",
+  "live": "57a2c103a5dbcd8e"
  },
  "adj_signal_12": {
-  "backtest": "51d2ad496c467226",
-  "late": "071014f89a755947",
-  "live": "51d2ad496c467226"
+  "backtest": "c67a53a6e874f201",
+  "late": "c67a53a6e874f201",
+  "live": "c67a53a6e874f201"
  },
  "adj_signal_13": {
-  "backtest": "b8f44fc30c1764f8",
-  "late": "3d9dd78744de1a02",
-  "live": "b8f44fc30c1764f8"
+  "backtest": "a0bfe7a0bf9705bb",
+  "late": "152c5b2ccf0e199a",
+  "live": "a0bfe7a0bf9705bb"
  },
  "adj_signal_14": {
-  "backtest": "2ea4a411b3354e07",
-  "late": "2ea4a411b3354e07",
-  "live": "2ea4a411b3354e07"
+  "backtest": "1831876f93f0bf21",
+  "late": "1831876f93f0bf21",
+  "live": "1831876f93f0bf21"
  },
  "adj_signal_15": {
-  "backtest": "d1b93b59de5f53b7",
-  "late": "52760ec61e9d34f8",
-  "live": "d1b93b59de5f53b7"
+  "backtest": "107b61fcd1e6844f",
+  "late": "107b61fcd1e6844f",
+  "live": "107b61fcd1e6844f"
  },
  "adj_signal_16": {
-  "backtest": "9da0a5cb6524c1ad",
-  "late": "00882a1d4ccd183c",
-  "live": "9da0a5cb6524c1ad"
+  "backtest": "22ecf73e5a277da6",
+  "late": "22ecf73e5a277da6",
+  "live": "22ecf73e5a277da6"
  },
  "adj_signal_17": {
-  "backtest": "ae571a201cc73b52",
-  "late": "4150d95aa9abf14c",
-  "live": "ae571a201cc73b52"
+  "backtest": "ee9a59e0b5339f7b",
+  "late": "0c72c01fe4dd33b1",
+  "live": "ee9a59e0b5339f7b"
  },
  "adj_signal_18": {
-  "backtest": "c247234b3d1f408e",
-  "late": "82e1cf43c3ae387c",
-  "live": "c247234b3d1f408e"
+  "backtest": "11cbd5f3b8a2f8ad",
+  "late": "2956fee56ce4c058",
+  "live": "11cbd5f3b8a2f8ad"
  },
  "adj_signal_19": {
-  "backtest": "3802a5295bfd328e",
-  "late": "5c90a2d0943d3d3c",
-  "live": "3802a5295bfd328e"
+  "backtest": "d1567203c6cc54a0",
+  "late": "d1567203c6cc54a0",
+  "live": "d1567203c6cc54a0"
  },
  "adj_signal_2": {
-  "backtest": "5e673010caa6ce51",
-  "late": "5e673010caa6ce51",
-  "live": "5e673010caa6ce51"
+  "backtest": "75a27df9560c9f37",
+  "late": "9fbf2f90e1311668",
+  "live": "75a27df9560c9f37"
  },
  "adj_signal_20": {
-  "backtest": "04e7cc4b9538f69c",
-  "late": "0f6cfda8f67450c4",
-  "live": "04e7cc4b9538f69c"
+  "backtest": "5f3b9f6f41b4c7c4",
+  "late": "abbe8f86feddfb11",
+  "live": "5f3b9f6f41b4c7c4"
  },
  "adj_signal_21": {
-  "backtest": "eac675a8465b4395",
-  "late": "eac675a8465b4395",
-  "live": "eac675a8465b4395"
+  "backtest": "5438255b01212083",
+  "late": "5438255b01212083",
+  "live": "5438255b01212083"
  },
  "adj_signal_22": {
-  "backtest": "538e724252485462",
-  "late": "815b567de3aa2fee",
-  "live": "538e724252485462"
+  "backtest": "931b89ad91461a0d",
+  "late": "931b89ad91461a0d",
+  "live": "931b89ad91461a0d"
  },
  "adj_signal_23": {
-  "backtest": "4d56dbe09d650514",
-  "late": "562a4180c7c02596",
-  "live": "4d56dbe09d650514"
+  "backtest": "0d2ed72ace133945",
+  "late": "0d2ed72ace133945",
+  "live": "0d2ed72ace133945"
  },
  "adj_signal_3": {
-  "backtest": "a9c53b6139f6497b",
-  "late": "1c483f8dc698b73c",
-  "live": "a9c53b6139f6497b"
+  "backtest": "c8bc578d0a3d8385",
+  "late": "c8bc578d0a3d8385",
+  "live": "c8bc578d0a3d8385"
  },
  "adj_signal_4": {
-  "backtest": "f159f99627ffc47f",
-  "late": "a550441ce00f5e5a",
-  "live": "f159f99627ffc47f"
+  "backtest": "d65d783487a24197",
+  "late": "be08dd9c27e6224f",
+  "live": "d65d783487a24197"
  },
  "adj_signal_5": {
-  "backtest": "4527ac63d98b829a",
-  "late": "e7b8db97de38592a",
-  "live": "4527ac63d98b829a"
+  "backtest": "f0dfe6e9b29acffd",
+  "late": "f0dfe6e9b29acffd",
+  "live": "f0dfe6e9b29acffd"
  },
  "adj_signal_6": {
-  "backtest": "618f84f213ab7893",
-  "late": "92a8acb8be873881",
-  "live": "618f84f213ab7893"
+  "backtest": "7e63c3b7e7b32d4c",
+  "late": "bfefd128b746f04b",
+  "live": "7e63c3b7e7b32d4c"
  },
  "adj_signal_7": {
-  "backtest": "87f439ed2838ce3f",
-  "late": "87f439ed2838ce3f",
-  "live": "87f439ed2838ce3f"
+  "backtest": "f5d728b7266a945c",
+  "late": "8146bc42e063bcaa",
+  "live": "f5d728b7266a945c"
  },
  "adj_signal_8": {
-  "backtest": "425b7211720793e2",
-  "late": "425b7211720793e2",
-  "live": "425b7211720793e2"
+  "backtest": "c64391e05336ddbb",
+  "late": "c64391e05336ddbb",
+  "live": "c64391e05336ddbb"
  },
  "adj_signal_9": {
-  "backtest": "661ced88a6aef9d1",
-  "late": "cc1fd45b4778f32c",
-  "live": "661ced88a6aef9d1"
+  "backtest": "bcffd6da15ec73e7",
+  "late": "dfbe94f2d0ef82e5",
+  "live": "bcffd6da15ec73e7"
  },
  "adj_strategy_0": {
-  "bars": "dee7871833305611",
-  "live": "dee7871833305611",
-  "live_warned": "e3b0c44298fc1c14",
-  "trades": "c74e637b4df0cb92",
-  "warned": "e3b0c44298fc1c14"
+  "bars": "754590c82d34f219",
+  "live": "754590c82d34f219",
+  "live_warned": "02a14454b2393ad0",
+  "trades": "00580c612f018baf",
+  "warned": "088c80ac1433ee55"
  },
  "adj_strategy_1": {
-  "bars": "dd88fe3e9aaca9f1",
-  "live": "dd88fe3e9aaca9f1",
-  "live_warned": "fd61afb3495a9548",
-  "trades": "2ec17edb26288d04",
-  "warned": "f15bb201fcdf1f18"
+  "bars": "1f4a0f67f4f5aad1",
+  "live": "1f4a0f67f4f5aad1",
+  "live_warned": "d7d2f5d3178d3de7",
+  "trades": "c33e47cb16c6afe6",
+  "warned": "b368f115971883c5"
  },
  "adj_strategy_2": {
-  "bars": "994f5d20080a09bb",
-  "live": "994f5d20080a09bb",
-  "live_warned": "a3f05e061402455a",
-  "trades": "b3e1cc4508cd910a",
-  "warned": "8a1df484c9c57209"
+  "bars": "1f256eafeb0444b0",
+  "live": "1f256eafeb0444b0",
+  "live_warned": "ac914dac28e95b47",
+  "trades": "4069057b2b792ec7",
+  "warned": "f569ef508ccdb73b"
  },
  "adj_strategy_3": {
-  "bars": "dabdd4a086a821b8",
-  "live": "dabdd4a086a821b8",
-  "live_warned": "ac58eb695cb2c2d2",
-  "trades": "5694594a8f9f17db",
-  "warned": "a8435e949e6410d3"
+  "bars": "cd6499fcd919874c",
+  "live": "cd6499fcd919874c",
+  "live_warned": "0d6d9e96606da346",
+  "trades": "4e4a4021cc86baf9",
+  "warned": "6a190a430c40baf4"
  },
  "adj_strategy_4": {
-  "bars": "70e43695760bf20d",
-  "live": "70e43695760bf20d",
-  "live_warned": "a8b484fff08e03f7",
-  "trades": "1f2baa14b6daaddf",
-  "warned": "ae57bb707f2e1148"
+  "bars": "08f17ce62a0d0c18",
+  "live": "08f17ce62a0d0c18",
+  "live_warned": "097b4698fa6e0d92",
+  "trades": "794dcd4906e193bf",
+  "warned": "19eae6ecc4b69414"
  },
  "adj_strategy_5": {
-  "bars": "3c93186563c6e73c",
-  "live": "3c93186563c6e73c",
-  "live_warned": "417b73ed919276ea",
-  "trades": "aa006f83ba292703",
-  "warned": "ea8b3bbd766a034e"
+  "bars": "e270e45b40b819c4",
+  "live": "e270e45b40b819c4",
+  "live_warned": "d3f628905a304a55",
+  "trades": "407b366cea7898b0",
+  "warned": "02532922c7c73af3"
  },
  "adj_strategy_6": {
-  "bars": "0e7ab56fb4cb9c48",
-  "live": "0e7ab56fb4cb9c48",
-  "live_warned": "3f6b4b9d68633eff",
-  "trades": "a7a4f0441895f65e",
-  "warned": "5e4d4358bc6b5c80"
+  "bars": "0439ba9ebae21161",
+  "live": "0439ba9ebae21161",
+  "live_warned": "ea191b2089f39c82",
+  "trades": "ef4a3d101c2971f3",
+  "warned": "859fc9b95c684b36"
  },
  "adj_strategy_7": {
-  "bars": "28d14f9d1c24f119",
-  "live": "28d14f9d1c24f119",
-  "live_warned": "cd3fa3328050b714",
-  "trades": "f8424914011bb211",
-  "warned": "8038bd813615d83e"
+  "bars": "cccf947ae2c4ae7b",
+  "live": "cccf947ae2c4ae7b",
+  "live_warned": "23071ab8708ead9f",
+  "trades": "135640ec7810187a",
+  "warned": "772463fd9311832f"
  },
  "p1_error_1": [
   [
