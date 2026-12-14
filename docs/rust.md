@@ -138,17 +138,17 @@ A program built with `adjusted()` or `as_traded()` ([design 0020](design/0020-ad
 ```rust
 let actions = program.event_input("actions").unwrap();
 let mut stream = program.stream();
-stream.reserve_actions(32);                                         // 8 pending actions until then
+stream.reserve_actions(32)?;                                        // 8 pending actions until then
 // a 2-for-1 split effective on 2026-10-26, announced on the 20th
 stream.push_event(actions, announced_us, &[effective_us, 2.0, 0.0, 1.0])?;
 stream.update_into(&row, &mut outs)?;
 ```
 
 - **Pending actions.** An instrument's adjust kernel holds the actions it has taken but that aren't effective yet: 8 until `Stream::reserve_actions(n)` (`PanelStream::reserve_actions(n)` for every lane, including lanes and listings added later). An update that would leave more after its row is refused before anything changes (`TickError::ActionsFull`, with the lane on a panel); `Program::backtest_events` refuses the same row with the same capacity (`TickError::ActionsFull` with the row), and `Program::backtest_events_with_actions(inputs, events, n, out)` (`backtest_panel_long_events_with_actions` on a panel) gives a backtest the room a stream reserved. `warmup` checks its history the same way. An action announced on its own effective row never takes a slot. A restored stream holds 8 again: reserve after restoring.
-- **An action's fields** are checked when pushed and in a backtest's table: `effective` finite, `split` and `roll` finite and positive, `cash` finite and at least 0 (`TickError::ActionValue`, naming the field, and the row for a table).
+- **An action's fields** are checked when pushed and in a backtest's table: `effective` whole microseconds of at most 2^53 in magnitude (as Python requires of a time), `split` and `roll` finite and positive, `cash` finite and at least 0 (`TickError::ActionValue`, naming the field, and the row for a table).
 - **Snapshots** carry each kernel's state (tag 47, after its event input's): its first row's start, the products, the last row's cash and step, the pending actions, and the memory of the live checks Weir's Python package makes (W0217, W0218). Snapshots move between the engines both ways.
 - **Allocation.** With the queue and the kernel reserved, `push_event` and `update` allocate nothing (`engine/tests/no_alloc.rs` checks 10,000 rows of actions).
-- **C.** `weir_stream_reserve_actions`, `weir_panel_stream_reserve_actions`, `weir_batch_events_actions` and `weir_panel_batch_long_events_actions`; `WEIR_TICK_ACTIONS_FULL` and `WEIR_TICK_ACTION_VALUE`. `weir_stream_adjust_state` and `weir_stream_set_adjust_memo` (and their panel forms) are the calls Weir's Python package makes for its live checks.
+- **C.** `weir_stream_reserve_actions`, `weir_panel_stream_reserve_actions`, `weir_batch_events_actions` and `weir_panel_batch_long_events_actions`; `WEIR_TICK_ACTIONS_FULL`, `WEIR_TICK_ACTION_VALUE` and `WEIR_TICK_ACTION_CAPACITY` (a capacity of 0, which `reserve_actions` and the backtests refuse, as Python does: `TickError::ActionCapacity`). `weir_stream_adjust_state` and `weir_stream_set_adjust_memo` (and their panel forms) are the calls Weir's Python package makes for its live checks.
 
 ## Guarantees on the tick path
 

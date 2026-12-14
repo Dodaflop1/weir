@@ -237,12 +237,12 @@ fn push_error(input: usize, e: PushError) -> TickError {
     }
 }
 
-/// An action's fields are valid (design 0020, `weir.actions.validate`): `effective` finite, `split` and `roll`
-/// finite and positive, `cash` finite and at least 0.
+/// An action's fields are valid (design 0020, `weir.actions.validate` and Python's time fields): `effective` whole
+/// microseconds of at most 2^53 in magnitude, `split` and `roll` finite and positive, `cash` finite and at least 0.
 fn check_action(input: usize, row: Option<usize>, fields: &mut dyn Iterator<Item = f64>) -> Result<(), TickError> {
     for (field, v) in fields.take(4).enumerate() {
         let ok = v.is_finite() && match field {
-            0 => true,
+            0 => v == v.floor() && v.abs() <= LIMIT,
             2 => v >= 0.0,
             _ => v > 0.0,
         };
@@ -414,6 +414,14 @@ impl StreamEvents {
     }
 }
 
+/// Design 0020, §6.1: an adjust kernel holds at least one pending action (`reserve_actions`).
+fn action_capacity(n: usize) -> Result<(), TickError> {
+    if n == 0 {
+        return Err(TickError::ActionCapacity { capacity: n });
+    }
+    Ok(())
+}
+
 /// Design 0020, §6.1: the row starting at `t` and ending at `h` leaves no more pending actions than the source's
 /// adjust kernel holds (nothing changes).
 fn actions_fit(src: &Source, event: usize, lane: Option<usize>, t: f64, h: f64) -> Result<(), TickError> {
@@ -558,12 +566,14 @@ impl Stream {
     /// changes ([`TickError::ActionsFull`]), and a backtest with the same capacity
     /// ([`Program::backtest_events_with_actions`]) refuses the same row. Call it at start-up; it allocates.
     /// Nothing for a program that doesn't adjust.
-    pub fn reserve_actions(&mut self, n: usize) {
+    pub fn reserve_actions(&mut self, n: usize) -> Result<(), TickError> {
+        action_capacity(n)?;
         if let Some(ev) = &mut self.events {
             for src in &mut ev.sources {
                 src.reserve_actions(n);
             }
         }
+        Ok(())
     }
 
     /// The adjust kernel after the last update (design 0020): `[first row's start, product of the splits, product
@@ -900,7 +910,8 @@ impl PanelStream {
 
     /// Room for `n` pending actions in every lane's adjust kernel, and in those of lanes and listings added later
     /// ([`Stream::reserve_actions`]). Allocates.
-    pub fn reserve_actions(&mut self, n: usize) {
+    pub fn reserve_actions(&mut self, n: usize) -> Result<(), TickError> {
+        action_capacity(n)?;
         if let Some(ev) = &mut self.events {
             ev.actions = n;
             for sources in ev.lanes.iter_mut().chain(&mut ev.listings) {
@@ -909,6 +920,7 @@ impl PanelStream {
                 }
             }
         }
+        Ok(())
     }
 
     /// Lane `lane`'s adjust kernel after the last cross-section ([`Stream::adjust_state`]).
@@ -1318,6 +1330,7 @@ impl Program {
     /// would leave more is [`TickError::ActionsFull`], as it is live.
     pub fn backtest_events_with_actions(&self, inputs: &[&[f64]], events: &[EventColumns], actions: usize,
                                         out: &mut [f64]) -> Result<Overflows, TickError> {
+        action_capacity(actions)?;
         let ir = &self.inner.ir;
         let t = self.rows_of(inputs, out.len())?;
         crate::check_columns(&self.inner.time_inputs, inputs, &[])?;
@@ -1369,6 +1382,7 @@ impl Program {
                                                    lanes: usize, rows: usize, events: &[EventColumns],
                                                    outputs: Option<&[usize]>, actions: usize, out: &mut [f64])
                                                    -> Result<PanelOverflows, TickError> {
+        action_capacity(actions)?;
         self.panel_long_events(inputs, row, lane, lanes, rows, events, outputs, actions, out)
     }
 

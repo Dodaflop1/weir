@@ -21,6 +21,7 @@
 //! with `revision=True`).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
 
+use std::cmp::Ordering;
 use std::collections::VecDeque;
 
 use crate::calendar::Table;
@@ -177,7 +178,9 @@ pub(crate) struct Adjust {
     pub r: f64,
     pub d: f64,
     pub s: f64,
-    pending: Vec<[f64; 4]>,
+    /// Each with its sequence number in the order taken (not state: a restore numbers them in order).
+    pending: Vec<([f64; 4], u64)>,
+    seq: u64,
     pub prev: f64,
     pub exposed: f64,
     pub capacity: usize,
@@ -185,7 +188,7 @@ pub(crate) struct Adjust {
 
 impl Adjust {
     pub(crate) fn new(capacity: usize, takes: usize) -> Self {
-        Adjust { first: NAN, q: 1.0, r: 1.0, d: 0.0, s: 1.0, pending: Vec::with_capacity(capacity + takes), prev: NAN,
+        Adjust { first: NAN, q: 1.0, r: 1.0, d: 0.0, s: 1.0, pending: Vec::with_capacity(capacity + takes), seq: 0, prev: NAN,
                  exposed: 0.0, capacity }
     }
 
@@ -200,7 +203,8 @@ impl Adjust {
     #[inline]
     pub(crate) fn take(&mut self, fields: &[f64]) {
         if let [e, q, d, roll, ..] = *fields {
-            self.pending.push([e, q, d, roll]);
+            self.pending.push(([e, q, d, roll], self.seq));
+            self.seq += 1;
         }
     }
 
@@ -214,19 +218,21 @@ impl Adjust {
         self.s = 1.0;
         // a planted bug: every visible action due at once, whatever its effective time
         let t = if planted(Bug::ActionAppliedWhenVisible) { f64::INFINITY } else { t };
-        loop {
-            // the due action with the earliest `effective`, the first taken among equal ones (Python's stable sort)
-            let mut best: Option<usize> = None;
-            for (i, a) in self.pending.iter().enumerate() {
-                if a[0] <= t && best.map_or(true, |b| a[0] < self.pending[b][0]) {
-                    best = Some(i);
-                }
-            }
-            let a = match best {
-                Some(i) => self.pending.remove(i),
-                None => break,
-            };
-            if a[0] <= self.first {
+        // the due actions first, by `effective`, then in the order taken (Python's stable sort); the others keep
+        // their order. An in-place sort by unique keys: O(n log n), no allocation, and only on a row with one due
+        let due = self.pending.iter().filter(|(a, _)| a[0] <= t).count();
+        if due == 0 {
+            return;
+        }
+        self.pending.sort_unstable_by(|(a, i), (b, j)| {
+            let (da, db) = (a[0] <= t, b[0] <= t);
+            db.cmp(&da).then_with(|| if da { a[0].partial_cmp(&b[0]).unwrap_or(Ordering::Equal) } else {
+                Ordering::Equal
+            }).then(i.cmp(j))
+        });
+        let first = self.first;
+        for (a, _) in self.pending.drain(..due) {
+            if a[0] <= first {
                 continue; // effective before the data starts: its first row already trades after it
             }
             self.q *= a[1];
@@ -262,7 +268,7 @@ impl Adjust {
             w.usize(0); // a planted bug: the pending actions are lost on a restart
         } else {
             w.usize(self.pending.len());
-            for a in &self.pending {
+            for (a, _) in &self.pending {
                 for &v in a {
                     w.f64(v);
                 }
@@ -284,10 +290,11 @@ impl Adjust {
         self.s = r.f64()?;
         let n = r.len(32)?;
         self.pending.clear();
-        for _ in 0..n {
-            self.pending.push([r.f64()?, r.f64()?, r.f64()?, r.f64()?]);
+        for i in 0..n {
+            self.pending.push(([r.f64()?, r.f64()?, r.f64()?, r.f64()?], i as u64));
         }
-        r.check(self.pending.iter().all(|a| !a[0].is_nan()), "a pending action without an effective time")?;
+        self.seq = n as u64;
+        r.check(self.pending.iter().all(|(a, _)| !a[0].is_nan()), "a pending action without an effective time")?;
         self.prev = r.f64()?;
         self.exposed = r.f64()?;
         Ok(())
@@ -866,7 +873,7 @@ impl Source {
         // not yet effective: `!(e <= t)`, NaN included as in Python
         let later = |e: f64| e > t || e.is_nan();
         let queued = (0..taken).filter(|i| later(self.qvals.get(i * w).copied().unwrap_or(NAN))).count();
-        Some((adj.pending.iter().filter(|a| later(a[0])).count() + queued, adj.capacity))
+        Some((adj.pending.iter().filter(|(a, _)| later(a[0])).count() + queued, adj.capacity))
     }
 
     /// Room for `n` times in every count window (and points in the event program's time windows). Allocates.

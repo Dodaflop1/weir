@@ -49,7 +49,7 @@ _CALENDAR_RANGE, _TOO_CLOSE = 10, 11  # design 0018: a timeframe's calendar rang
 # design 0023: event inputs (`WEIR_TICK_EVENT_*` in weir.h)
 _EVENT_QUEUE_FULL, _EVENT_TIME_WENT_BACK, _EVENT_VALUES, _EVENT_TIME, _EVENT_INPUT = 12, 13, 14, 15, 16
 _EVENT_REVISION, _EVENT_ROW, _GLOBAL_EVENT_ROWS, _LISTING, _EVENT_PERIOD = 17, 18, 19, 20, 22
-_ACTIONS_FULL, _ACTION_VALUE = 23, 24  # design 0020 (`WEIR_TICK_ACTIONS_FULL`, `WEIR_TICK_ACTION_VALUE`)
+_ACTIONS_FULL = 23  # design 0020 (`WEIR_TICK_ACTIONS_FULL`); an invalid action (24) can't reach Rust from Python
 
 
 class _AdjustState:
@@ -67,9 +67,6 @@ class _AdjustState:
         self._get(buf, 8)
         return list(buf)
 
-    first = property(lambda self: self._state()[0])
-    q = property(lambda self: self._state()[1])
-    r = property(lambda self: self._state()[2])
     d = property(lambda self: self._state()[3])
     s = property(lambda self: self._state()[4])
     pending_count = property(lambda self: int(self._state()[7]))
@@ -713,8 +710,9 @@ class RustStream:
                             lambda prev, exposed: self._lib.weir_stream_set_adjust_memo(self._h, prev, exposed))
 
     def reserve_actions(self, n) -> None:
-        """Design 0020, §6.1: room for ``n`` pending actions (``Stream::reserve_actions``)."""
-        self._lib.weir_stream_reserve_actions(self._h, int(n))
+        """Design 0020, §6.1: room for ``n`` pending actions (``Stream::reserve_actions``; at least 1)."""
+        if self._lib.weir_stream_reserve_actions(self._h, int(n)) != 0:
+            raise ValueError(f"`reserve_actions` takes a whole number of actions, at least 1, not {n!r}")
 
     def _taken(self) -> None:
         if self.events is None:
@@ -926,7 +924,8 @@ class RustPanelStream:
 
     def reserve_actions(self, n) -> None:
         """Design 0020, §6.1: room for ``n`` pending actions in every lane (``PanelStream::reserve_actions``)."""
-        self._lib.weir_panel_stream_reserve_actions(self._h, int(n))
+        if self._lib.weir_panel_stream_reserve_actions(self._h, int(n)) != 0:
+            raise ValueError(f"`reserve_actions` takes a whole number of actions, at least 1, not {n!r}")
 
     def _taken(self, presence) -> None:
         lib, h = self._lib, self._h

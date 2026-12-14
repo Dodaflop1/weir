@@ -396,6 +396,44 @@ class Capacity(unittest.TestCase):
         with self.assertRaises(ValueError):
             run(self.s, self.df, self.acts, "python", reserve_actions=0)
 
+    @unittest.skipUnless(RUST, "the Rust engine isn't built")
+    def test_a_rust_backtest_runs_no_python_kernel(self):
+        """The Rust engine computes the channels the checks read and refuses the capacity itself; the Python kernel
+        steps only to word a refusal, which is then the Python engine's, word for word."""
+        from unittest import mock
+        from weir import engine_py
+        real = engine_py.adjust_lanes
+        calls = []
+
+        def counted(*a, **k):
+            calls.append(1)
+            return real(*a, **k)
+        s = strat()
+        rng = np.random.default_rng(5)
+        t = rows(60, rng)
+        df = ohlc(t, rng)
+        acts = random_actions(t, rng, n=6, scale=40.0)
+        with mock.patch.object(engine_py, "adjust_lanes", counted):
+            with warnings.catch_warnings(record=True) as w:
+                warnings.simplefilter("always", WeirWarning)
+                warnings.filterwarnings("ignore", category=RuntimeWarning)
+                res = s.backtest(df, actions=acts, engine="rust")
+            self.assertEqual(calls, [])
+            with warnings.catch_warnings(record=True) as w2:
+                warnings.simplefilter("always", WeirWarning)
+                warnings.filterwarnings("ignore", category=RuntimeWarning)
+                want = s.backtest(df, actions=acts, engine="python")
+            self.assertEqual(warned(w, "W0217") + warned(w, "W0218"), warned(w2, "W0217") + warned(w2, "W0218"))
+            self.assertTrue(same(res.bars[list(s.output_names)].to_numpy(dtype=np.float64),
+                                 want.bars[list(s.output_names)].to_numpy(dtype=np.float64)))
+            calls.clear()
+            msgs = []
+            for engine in ("rust", "python"):
+                with self.assertRaises(ValueError) as cm:
+                    run(self.s, self.df, self.acts, engine)
+                msgs.append(str(cm.exception))
+            self.assertEqual(msgs[0], msgs[1])
+
     def test_a_panel_names_the_instrument(self):
         a = self.acts.assign(instrument="B")
         frames = []
@@ -424,6 +462,11 @@ class Capacity(unittest.TestCase):
                 live.update(t=ts(self.t[2]), close=10.0)
             self.assertIn("more than 8 actions", str(cm.exception))
             self.assertEqual(live.state_bytes(), before, engine)
+            for bad in (0, -1, 2.5, True):
+                with self.assertRaises(ValueError):
+                    live.reserve_actions(bad)
+                with self.assertRaises(ValueError):
+                    live._stream.reserve_actions(0)  # the engine's own refusal, as Rust's and C's
             live.reserve_actions(10)
             live.update(t=ts(self.t[2]), close=10.0)
         with self.assertRaises(TypeError):

@@ -2120,6 +2120,12 @@ class AdjustState:
 DEFAULT_ACTION_CAPACITY = 8  # design 0020, §6.1: pending actions per lane before `reserve_actions`
 
 
+def _action_capacity(n) -> None:
+    """Design 0020, §6.1: an adjust kernel holds at least one pending action (Rust's ``TickError::ActionCapacity``)."""
+    if isinstance(n, bool) or not isinstance(n, (int, np.integer)) or n < 1:
+        raise ValueError(f"`reserve_actions` takes a whole number of actions, at least 1, not {n!r}")
+
+
 class ActionsFull(ValueError):
     """Design 0020, §6.1: a row would leave more actions announced but not yet effective than the adjust kernel
     holds (``Rust's TickError::ActionsFull``). ``row`` is a backtest's row on the lane (None live)."""
@@ -5889,7 +5895,8 @@ class PyStream:
 
     def reserve_actions(self, n) -> None:
         """Design 0020, §6.1: room for ``n`` pending actions (8 until then); an update that would leave more is
-        refused before anything changes (``ActionsFull``)."""
+        refused before anything changes (``ActionsFull``). At least 1, as in Rust."""
+        _action_capacity(n)
         if self.events is not None:
             self.events.actions = int(n)
             for src in self.sources:
@@ -6188,6 +6195,7 @@ class PyPanelStream:
     def reserve_actions(self, n) -> None:
         """Design 0020, §6.1: room for ``n`` pending actions in every lane's adjust kernel, and in lanes and listings
         added later."""
+        _action_capacity(n)
         if self.events is None:
             return
         self.events.actions = int(n)

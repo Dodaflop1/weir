@@ -1538,18 +1538,6 @@ impl fmt::Display for LoadError {
             LoadError::Io(e) => write!(f, "cannot read the IR file: {e}"),
             LoadError::UnsupportedVersion { found, min, max, writer } => {
                 write!(f, "unsupported IR version {found}: this engine reads IR {min} to {max}")?;
-                let reserved = (*min..=*max).contains(found) && ir::RESERVED_VERSIONS.contains(found);
-                if reserved {
-                    // numbers other designs hold (none since IR 18): no released engine reads them yet
-                    let v = ir::RESERVED_VERSIONS.map(|v| v.to_string());
-                    let listed = match v.split_last() {
-                        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
-                        _ => v.join(""),
-                    };
-                    let one = v.len() == 1;
-                    write!(f, " except {listed}, which {} reserved for {} this engine doesn't have yet",
-                           if one { "is" } else { "are" }, if one { "a design" } else { "designs" })?;
-                }
                 if let Some(w) = writer {
                     write!(f, "; the file was written by {w}")?;
                 }
@@ -1822,9 +1810,15 @@ pub enum TickError {
         /// The capacity.
         capacity: usize,
     },
+    /// A capacity of 0 given to `reserve_actions` or `backtest_events_with_actions` (design 0020, §6.1): the adjust
+    /// kernel holds at least one pending action. Nothing changes.
+    ActionCapacity {
+        /// The capacity given.
+        capacity: usize,
+    },
     /// An action pushed to, or in the table of, the `actions` input of a program with adjusted prices has an
-    /// invalid field (design 0020): `effective` must be finite, `split` and `roll` finite and positive, `cash`
-    /// finite and at least 0.
+    /// invalid field (design 0020): `effective` must be whole microseconds of at most 2^53 in magnitude, `split`
+    /// and `roll` finite and positive, `cash` finite and at least 0.
     ActionValue {
         /// The `actions` event input.
         input: usize,
@@ -2049,9 +2043,12 @@ impl fmt::Display for TickError {
                 write!(f, ": more than {capacity} actions announced and not yet effective; reserve more with \
                            `reserve_actions`")
             }
+            TickError::ActionCapacity { capacity } => {
+                write!(f, "`reserve_actions` takes a whole number of actions, at least 1, not {capacity}")
+            }
             TickError::ActionValue { input, row, field, value } => {
                 let (name, rule) = match field {
-                    0 => ("effective", "a finite time"),
+                    0 => ("effective", "whole microseconds of at most 2^53"),
                     1 => ("split", "finite and positive"),
                     2 => ("cash", "finite and at least 0"),
                     _ => ("roll", "finite and positive"),

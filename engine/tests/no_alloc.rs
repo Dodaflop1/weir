@@ -901,8 +901,8 @@ fn adjusted_prices_do_not_allocate() {
         let mut stream = program.stream();
         stream.reserve_events(actions, 4 * rows).unwrap();
         panel.reserve_events(actions, 4 * rows).unwrap();
-        stream.reserve_actions(64);
-        panel.reserve_actions(64);
+        stream.reserve_actions(64).unwrap();
+        panel.reserve_actions(64).unwrap();
         stream.reserve_time_windows(4 * rows);
         panel.reserve_time_windows(4 * rows);
         panel.reserve_lanes(lanes);
@@ -961,7 +961,7 @@ fn adjusted_prices_do_not_allocate() {
 
         // a row over the capacity: rejected without allocating or changing anything
         let mut small = program.stream();
-        small.reserve_actions(2);
+        small.reserve_actions(2).unwrap();
         for i in 0..3 {
             small.push_event(actions, 1.6e15, &[1.6e15 + 1e12 * (i + 1) as f64, 2.0, 0.0, 1.0]).unwrap();
         }

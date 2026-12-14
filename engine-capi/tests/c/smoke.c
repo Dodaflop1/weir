@@ -883,6 +883,8 @@ static void adjusted(void) {
     CHECK(after_len == len && memcmp(after, snap, len) == 0, "a refused update changed the stream");
     free(after);
     free(snap);
+    CHECK(weir_stream_reserve_actions(s, 0) == WEIR_REJECTED, "a capacity of 0");
+    check_tick_error(s, WEIR_TICK_ACTION_CAPACITY, "at least 1");
     CHECK(weir_stream_reserve_actions(s, 9) == WEIR_OK, "reserve nine");
     CHECK(weir_stream_update_into(s, row, 5, out, n_out) == WEIR_OK, "%s", weir_last_error());
     CHECK(weir_stream_adjust_state(s, st, 8) == 1 && st[7] == 9.0, "nine pending");

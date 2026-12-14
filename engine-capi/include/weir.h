@@ -90,6 +90,7 @@ extern "C" {
 #define WEIR_TICK_ACTION_VALUE 24        /* an action with an invalid field: input, row (a table's, or -1 for a
                                             push); expected = the field (0 effective, 1 split, 2 cash, 3 roll),
                                             got = the value */
+#define WEIR_TICK_ACTION_CAPACITY 25     /* reserve_actions (or a backtest) given 0 actions: got_count = 0 */
 #define WEIR_TICK_OTHER 0xFFFFFFFFu      /* a kind added after this header */
 
 /* WeirSnapshotError.kind: why a snapshot was refused (Rust's SnapshotError). */
@@ -125,18 +126,20 @@ typedef struct WeirPanelOverflow {
 typedef struct WeirTickError {
     uint32_t kind;      /* a WEIR_TICK_* value */
     size_t input;       /* the input concerned (kinds 3, 4, 5, 8, 9, 10, 11); the event input (12 to 17, 22); the
-                           timestamp input (18) */
+                           timestamp input (18); the actions input (23, 24) */
     int64_t row;        /* the row of history, or -1 for a single tick (kinds 4, 5, 8, 9, 10, 11); the table's row,
-                           or -1 for a push (15, 17, 22); the row of history, or -1 (18) */
+                           or -1 for a push (15, 17, 22, 24); the row of history, or -1 (18); a backtest's
+                           row, or -1 live (23) */
     size_t expected;    /* the expected count (kinds 1, 2, 3, 6; kind 7: the stream's lanes); the queue's capacity
                            (12); the values it takes (14); the program's event inputs, or the panel's lanes (16);
-                           the event input (18, 19); the listing (20); the event inputs (21) */
-    size_t got_count;   /* the count given (kinds 1, 2, 3, 6, 7, 14, 21); why (18, 19); the listings (20) */
+                           the event input (18, 19); the listing (20); the event inputs (21); the adjust
+                           kernel's capacity (23); the field, 0 effective, 1 split, 2 cash, 3 roll (24) */
+    size_t got_count;   /* the count given (kinds 1, 2, 3, 6, 7, 14, 21, 25); why (18, 19); the listings (20) */
     double last;        /* the previous timestamp (kinds 4, 8, 11, 18); the last known_at pushed (13); the highest
                            revision so far (17) */
     double got;         /* the rejected timestamp (kinds 4, 8, 10, 11, 18); the rejected known_at (13, 15); the
-                           rejected revision (17) */
-    int64_t lane;       /* the lane (kinds 8, 9; 10, 11 and 18 in a panel; 16 and 20), or -1 */
+                           rejected revision (17); the rejected field's value (24) */
+    int64_t lane;       /* the lane (kinds 8, 9; 10, 11, 18 and 23 in a panel; 16 and 20), or -1 */
 } WeirTickError;
 
 /* The details of a refused snapshot (weir_stream_restore, weir_panel_stream_restore). */

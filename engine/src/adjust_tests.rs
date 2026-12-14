@@ -154,7 +154,8 @@ fn the_capacity_is_eight_unless_reserved_live_and_in_a_backtest() {
     assert_eq!(s.update_into(&[T0], &mut out),
                Err(TickError::ActionsFull { event: 0, lane: None, row: None, capacity: 8 }));
     assert_eq!(s.snapshot(), before, "a refused update changed the stream");
-    s.reserve_actions(9);
+    assert_eq!(s.reserve_actions(0), Err(TickError::ActionCapacity { capacity: 0 }));
+    s.reserve_actions(9).unwrap();
     s.update_into(&[T0], &mut out).unwrap();
     assert_eq!(s.adjust_state().unwrap()[7], 9.0);
     // the backtest refuses the same row, unless given the same room
@@ -168,6 +169,8 @@ fn the_capacity_is_eight_unless_reserved_live_and_in_a_backtest() {
     assert_eq!(p.backtest_events(&[&t], &ev, &mut batch),
                Err(TickError::ActionsFull { event: 0, lane: None, row: Some(0), capacity: 8 }));
     p.backtest_events_with_actions(&[&t], &ev, 9, &mut batch).unwrap();
+    assert_eq!(p.backtest_events_with_actions(&[&t], &ev, 0, &mut batch),
+               Err(TickError::ActionCapacity { capacity: 0 }));
     // `warmup` checks its history the same way, and changes nothing when it refuses
     let mut w = p.stream();
     for a in nine() {
@@ -197,7 +200,7 @@ fn a_panel_reserves_every_lane_and_lanes_added_later() {
     let at = T0 + D;
     assert_eq!(s.update(&[at, at], &[true, true], &mut out),
                Err(TickError::ActionsFull { event: 0, lane: Some(1), row: None, capacity: 8 }));
-    s.reserve_actions(9);
+    s.reserve_actions(9).unwrap();
     s.update(&[at, at], &[true, true], &mut out).unwrap();
     for a in nine() {
         s.push_listing(0, 0, a[0] + 2.0, &a[1..]).unwrap();
@@ -216,7 +219,7 @@ fn an_action_with_an_invalid_field_is_refused() {
         v[field] = value;
         v
     };
-    for (field, value) in [(0, f64::NAN), (0, f64::INFINITY), (1, 0.0), (1, -2.0), (1, f64::NAN), (2, -0.5),
+    for (field, value) in [(0, f64::NAN), (0, f64::INFINITY), (0, T0 + 0.5), (0, 1e16), (1, 0.0), (1, -2.0), (1, f64::NAN), (2, -0.5),
                            (2, f64::INFINITY), (3, 0.0)] {
         let before = s.snapshot();
         let got = s.push_event(0, T0, &bad(field, value));

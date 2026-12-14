@@ -77,27 +77,29 @@ pub struct WeirTickError {
     /// each kind's fields).
     pub kind: u32,
     /// The input concerned (kinds 3 to 5, 8 to 11); the event input (12 to
-    /// 17, 22); the timestamp input (18).
+    /// 17, 22); the timestamp input (18); the actions input (23, 24).
     pub input: usize,
     /// The row of history, or -1 for a single tick (kinds 4, 5, 8 to 11);
-    /// the table's row, or -1 for a push (15, 17, 22); the row of history,
-    /// or -1 (18).
+    /// the table's row, or -1 for a push (15, 17, 22, 24); the row of
+    /// history, or -1 (18); a backtest's row, or -1 live (23).
     pub row: i64,
     /// The expected count (kinds 1 to 3, 6; kind 7: the stream's lanes); the
     /// queue's capacity (12); the values it takes (14); the program's event
     /// inputs, or the panel's lanes (16); the event input (18, 19); the
-    /// listing (20); the event inputs (21).
+    /// listing (20); the event inputs (21); the adjust kernel's capacity
+    /// (23); the field, 0 effective, 1 split, 2 cash, 3 roll (24).
     pub expected: usize,
-    /// The count given (kinds 1 to 3, 6, 7, 14, 21); why (18, 19); the
+    /// The count given (kinds 1 to 3, 6, 7, 14, 21, 25); why (18, 19); the
     /// listings (20).
     pub got_count: usize,
     /// The previous timestamp (kinds 4, 8, 11, 18); the last `known_at`
     /// pushed (13); the highest revision so far (17).
     pub last: f64,
     /// The rejected timestamp (kinds 4, 8, 10, 11, 18); the rejected
-    /// `known_at` (13, 15); the rejected revision (17).
+    /// `known_at` (13, 15); the rejected revision (17); the rejected field's
+    /// value (24).
     pub got: f64,
-    /// The lane (kinds 8, 9; 10, 11 and 18 in a panel; 16 and 20), or -1.
+    /// The lane (kinds 8, 9; 10, 11, 18 and 23 in a panel; 16 and 20), or -1.
     pub lane: i64,
 }
 
@@ -173,6 +175,7 @@ impl WeirTickError {
                 (d.kind, d.input, d.lane, d.row, d.expected) =
                     (23, *event, lane.map_or(-1, |l| l as i64), row(r), *capacity)
             }
+            TickError::ActionCapacity { capacity } => (d.kind, d.got_count) = (25, *capacity),
             TickError::ActionValue { input, row: r, field, value } => {
                 (d.kind, d.input, d.row, d.expected, d.got) = (24, *input, row(r), *field, *value)
             }
@@ -1632,7 +1635,7 @@ pub unsafe extern "C" fn weir_stream_reserve_events(s: *mut CStream, input: usiz
 }
 
 /// Room for `n` pending actions in a program with adjusted prices (design 0020, `Stream::reserve_actions`; 8 until
-/// then). Returns 0, or 1 for a null handle. Allocates.
+/// then). Returns 0, or 1 for a null handle or `n` 0 (`WEIR_TICK_ACTION_CAPACITY`). Allocates.
 ///
 /// # Safety
 /// `s` must be null or a live stream handle from this library.
@@ -1642,8 +1645,9 @@ pub unsafe extern "C" fn weir_stream_reserve_actions(s: *mut CStream, n: usize) 
         if s.is_null() {
             return null_pointer();
         }
-        unsafe { &mut *s }.stream.reserve_actions(n);
-        0
+        let cs = unsafe { &mut *s };
+        let r = cs.stream.reserve_actions(n);
+        status(cs, r)
     }));
     r.unwrap_or_else(|_| panicked())
 }
@@ -1918,7 +1922,7 @@ pub unsafe extern "C" fn weir_panel_stream_reserve_events(s: *mut CPanelStream, 
 }
 
 /// Room for `n` pending actions in every lane's adjust kernel, and in lanes and listings added later (design 0020,
-/// `PanelStream::reserve_actions`). Returns 0, or 1 for a null handle. Allocates.
+/// `PanelStream::reserve_actions`). Returns 0, or 1 for a null handle or `n` 0. Allocates.
 ///
 /// # Safety
 /// `s` must be null or a live panel stream handle from this library.
@@ -1928,8 +1932,9 @@ pub unsafe extern "C" fn weir_panel_stream_reserve_actions(s: *mut CPanelStream,
         if s.is_null() {
             return null_pointer();
         }
-        unsafe { &mut *s }.stream.reserve_actions(n);
-        0
+        let cs = unsafe { &mut *s };
+        let r = cs.stream.reserve_actions(n);
+        panel_status(cs, r)
     }));
     r.unwrap_or_else(|_| panicked())
 }

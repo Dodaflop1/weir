@@ -1571,11 +1571,13 @@ class Signal:
                     else f"a split or roll (on row {across_rows[0]})")
             warnings.warn(actions.split_warning(self.name, what), WeirWarning, stacklevel=stack)
 
-    def _adjust_lanes(self, layout: "Layout") -> tuple:
+    def _adjust_lanes(self, layout: "Layout", rust: bool = False) -> tuple:
         """Design 0020: each lane's adjust kernel channels (``engine_py.adjust_lanes``), with what the checks need
         to name rows: ``(present, label, out_of, cols, lanes)``, kept in ``layout.cache``. A row that leaves more
         pending actions than the capacity (``layout.cache["actions"]``, 8 by default) raises here, naming the
-        instrument and the row, before either engine runs: live refuses that update the same way."""
+        instrument and the row, before either engine runs: live refuses that update the same way. With ``rust``,
+        the Rust engine computes the channels (``_rust_channels``); only a refused run steps the Python kernel, to
+        name the same row in the same words."""
         if "adjust" in layout.cache:
             return layout.cache["adjust"]
         n = len(layout.arrays[0]) if layout.arrays else 0
@@ -1588,8 +1590,10 @@ class Signal:
             label = np.arange(n) if cells is None else np.asarray(cells)  # each engine cell's row in the frame given
             out_of = label             # `out` is in the frame's row order
         cols = [[np.asarray(c)[p] for c in layout.arrays] for p in present]
+        lanes = self._rust_channels(layout, present) if rust else None
         try:
-            lanes = engine_py.adjust_lanes(self.ir, layout.events, cols, layout.cache.get("actions"))
+            if lanes is None:  # the Python engine, or a Rust run refused: the same pass, for the same message
+                lanes = engine_py.adjust_lanes(self.ir, layout.events, cols, layout.cache.get("actions"))
         except engine_py.ActionsFull as e:
             j = 0 if e.lane is None else e.lane
             who = "" if layout.kind is None else f"`{layout.g.lanes[j]}`'s "
@@ -1599,6 +1603,38 @@ class Signal:
                              "`reserve_actions=` for more") from None
         layout.cache["adjust"] = (present, label, out_of, cols, lanes)
         return layout.cache["adjust"]
+
+    def _rust_channels(self, layout: "Layout", present):
+        """Design 0020: each lane's adjust kernel channels from the Rust engine, ``[None, None, cash, step]`` per
+        lane (what the checks read), from a backtest of a program of two `adjust` reads over the `actions` input
+        and the time input it joins; None if the Rust engine refuses it (a row over the capacity)."""
+        from . import engine_rust
+        from .events import ADJUST, CASH, STEP
+        k = next(i for i, spec in enumerate(self.ir.events) if spec.decl.actions)
+        prog = self.__dict__.get("_channels_program")
+        if prog is None:
+            import copy
+            spec = self.ir.events[k]
+            decl = copy.copy(spec.decl)
+            decl.t_input = 0
+            nodes = [Node("ev", (), (0.0, float(ADJUST), -1.0, float(c), 0.0), ty)
+                     for c, ty in ((CASH, Price), (STEP, Ratio))]
+            mini = IR([self.ir.inputs[spec.decl.t_input]], nodes, [0, 1], events=[EventSpec(decl, spec.nodes)])
+            prog = self.__dict__["_channels_program"] = engine_rust.RustProgram(mini)
+        tcol = [layout.arrays[self.ir.events[k].decl.t_input]]
+        ev = {"events": [layout.events[k]], "actions": layout.cache.get("actions")}
+        try:
+            if layout.kind is None:
+                out = prog.batch(tcol, **ev)
+            else:
+                t, lane, cells = layout.engine
+                T, N = layout.g.shape
+                out = prog.batch_panel_long(tcol, t, lane, N, T, cells, **ev)
+        except RuntimeError as e:
+            if "reserve_actions" in str(e):
+                return None
+            raise
+        return [[None, None, out[0][p], out[1][p]] for p in present]
 
     def _run(self, layout: "Layout", eng, outputs=None) -> np.ndarray:
         """``backtest``'s second step: the engine's raw outputs, (k, T) for one
@@ -1610,7 +1646,7 @@ class Signal:
         program = self._program(eng)
         ev = {} if layout.events is None else {"events": layout.events}  # design 0023: each event input's table
         if self.ir.adjusted and layout.events is not None:  # design 0020: the capacity, checked before running
-            self._adjust_lanes(layout)
+            self._adjust_lanes(layout, rust=eng is not None and eng.__name__.endswith("engine_rust"))
             ev["actions"] = layout.cache.get("actions")
         if layout.kind is None:
             out = program.batch(layout.arrays, **ev)
