@@ -547,23 +547,26 @@ NaN; `funding=` (a `Price`: the funding per unit held on the bar) needs
 }
 
 
-EXPLANATIONS["W0501"] = """A signal with calendar fields can't be saved for the Rust engine.
+EXPLANATIONS["W0501"] = """A program that can't be saved for the Rust engine, or that a sweep can't take.
 
 `signal.save(path)` writes a file that Rust's `weir_signals::Program::load`
-runs with no Python in the process. Calendar fields (`hour(t, tz)`,
-`weekday`, `local_date`, `session_open`, `session_close`, ...) are computed in
-Python with its time-zone database (design 0003, D3), and the Rust engine
-doesn't compute them yet: a Rust process computing them on its own could
-silently disagree, e.g. with an older tz database (design 0006, D3).
+runs with no Python in the process. A strategy with
+`Capacity(open_from="fill_bar")` (design 0021, D1) can't be saved: it caps
+fills at the open by the fill bar's own volume, which trades after the open.
+That lookahead is for backtests that measure it; `live()` refuses it, and a
+saved file would run live from Rust or C, where nothing could. Save the
+strategy with the default `open_from="decision"`. A program with adjusted
+prices (design 0020, phase 1) can't be saved either: only the Python engine
+runs `adjusted()` and `as_traded()` so far.
 
-Compute the field before the signal and pass it in as an ordinary input
-(`is_open: Bool`, `hour_of_day: Ratio`), or run the signal from Python.
-
-A strategy with `Capacity(open_from="fill_bar")` (design 0021, D1) can't be
-saved either: it caps fills at the open by the fill bar's own volume, which
-trades after the open. That lookahead is for backtests that measure it;
-`live()` refuses it, and a saved file would run live from Rust or C, where
-nothing could. Save the strategy with the default `open_from="decision"`.
+Until IR 24 this code also refused calendar fields (`hour(t, tz)`,
+`weekday`, `local_date`, `session_open`, `session_close`, ...). Since LUC-119
+(design 0003, §8) they save: Python still resolves time zones, and the file
+carries each zone's UTC offsets over 1970 to 2099 and each
+`session_close(..., calendar=)` calendar's sessions, from which the Rust
+engine computes the fields bit for bit as Python does. A row outside that
+range is refused in Rust (`TickError::CalendarRange`); the Python engine has
+no such limit.
 
 A program with an event input (design 0023, `Events(...)` in its signature)
 couldn't be saved in phases 1 and 2, when event inputs ran on the Python

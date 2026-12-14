@@ -971,7 +971,7 @@ let mut stream = program.stream();
 let z: f64 = stream.update(&[101.5])?;               // one tick: the same bits as `backtest` and `live` in Python
 ```
 
-The type, unit and lookahead checks stay in one place, the Python compiler; Rust only runs the result. Timestamp inputs are declared in the file, so a tick whose time goes backwards is a `TickError`, not a wrong value. `save()` refuses signals with calendar fields (`hour(t, tz)`, `session_open`, ..., error W0501), which are computed in Python. Panel signals with `cs_*` operators save like any other; Rust runs them over many instruments with `Program::backtest_panel` and `PanelStream`. To try a saved file without writing Rust, the `weir-run` example binary runs it on a file of columns:
+The type, unit and lookahead checks stay in one place, the Python compiler; Rust only runs the result. Timestamp inputs are declared in the file, so a tick whose time goes backwards is a `TickError`, not a wrong value. Signals with calendar fields (`hour(t, tz)`, `session_open`, ...) save too: the file carries each time zone's UTC offsets for 1970 to 2099 (and a calendar's sessions over that calendar's own range), and Rust computes the fields from them, bit for bit as Python does within those dates. Panel signals with `cs_*` operators save like any other; Rust runs them over many instruments with `Program::backtest_panel` and `PanelStream`. To try a saved file without writing Rust, the `weir-run` example binary runs it on a file of columns:
 
 ```bash
 cargo run --release --example weir-run -- --describe mean_rev.weir-ir   # inputs, outputs, fingerprint

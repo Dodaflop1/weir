@@ -137,6 +137,15 @@ MANAGEMENT_IR_VERSION = 22
 # the zone's UTC offset changes and its windows as parts of a local week. Such a program is IR 23 by `save()` and
 # `to_text()` alike, whatever else it has; every other program keeps its version and its text.
 COST_SERIES_IR_VERSION = 23
+# IR 24 (LUC-119) is a saved file with calendar fields (`hour(t, tz)`, `session_open`, `session_close`, ...). Its
+# declaration lines are the in-process text's (every input, the fields' hidden columns included, and the outputs
+# as `out<j>`), then `label <j> <name>` lines with the outputs' names, a `zone` section per time zone (its UTC
+# offsets over 1970-2099), a `sessions` section per `session_close(..., calendar=)` calendar (its "1D" table) and a
+# `derived <input> <field> <src> zone|sessions <id>` line per hidden column, which the Rust engine computes. The
+# fingerprint covers only `input` and `output` lines before `inputs`, so the file has the fingerprint of the
+# program Python runs (design 0003, §8). Only `save()` writes IR 24: `to_text()` and every other program are as
+# before.
+CALENDAR_IR_VERSION = 24
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -305,8 +314,6 @@ class IR:
     # Calendar fields (#3), fed to the engines as extra input columns after the
     # signal's own: [(field, tz, index of the timestamp input)]
     derived: list = field(default_factory=list)
-    # Source location of each calendar field in `derived`, for errors (e.g. `save`)
-    derived_locs: list = field(default_factory=list)
     # Source location of the first `cs_*` op, if any
     cs_loc: Loc | None = None
     # Source location of the first timeframe accessor, if any (design 0018)
@@ -392,10 +399,10 @@ class IR:
         elif self.account:
             lines = [f"weir-ir {ACCOUNT_IR_VERSION}", *self.declarations()]
         elif self.derived_identity:
-            # calendar fields (which can't be saved): declare the inputs, so that each field's identity (field,
-            # time zone or calendar, as its input's name) is in the text and the fingerprint. Without it, programs
-            # differing only in which field they read, or its `tz=` or `calendar=`, were one program to snapshots
-            # and sweeps (LUC-115)
+            # calendar fields: declare the inputs, so that each field's identity (field, time zone or calendar, as
+            # its input's name) is in the text and the fingerprint. Without it, programs differing only in which
+            # field they read, or its `tz=` or `calendar=`, were one program to snapshots and sweeps (LUC-115).
+            # `save()` writes IR 24 with these same lines (LUC-119), so the saved file's fingerprint is this text's
             lines = [f"weir-ir {SAVED_IR_VERSION}", *self.declarations()]
         else:
             return self.legacy_text()
@@ -629,7 +636,6 @@ class _Lowerer:
         self.cse: dict[tuple, int] = {}
         self.n_inputs = n_inputs
         self.derived = derived if derived is not None else []
-        self.derived_locs: list = []
         self.cs_loc = None
         self.tf_loc = None
         self.rolling_loc = None
@@ -712,7 +718,6 @@ class _Lowerer:
                 key = (fld, tz, int(e.args[0].params[0]))
                 if key not in self.derived:
                     self.derived.append(key)
-                    self.derived_locs.append(e.loc)
                 memo[id(e)] = self.intern("input", (), (float(self.n_inputs + self.derived.index(key)),), Ratio)
             elif e.op == "scan":
                 memo[id(e)] = self.scan(e, args, params, None if e.gate is None else memo[id(e.gate)])
@@ -792,7 +797,7 @@ def lower(outputs, n_inputs: int, events=None) -> IR:
     roots = list(outputs) if isinstance(outputs, (list, tuple)) else [outputs]
     lw = _Lowerer(n_inputs, events=list(events) if events else None)
     outs = lw.run(roots)
-    ir = IR([], lw.nodes, outs, lw.derived, lw.derived_locs, lw.cs_loc, lw.tf_loc, lw.rolling_loc)
+    ir = IR([], lw.nodes, outs, lw.derived, lw.cs_loc, lw.tf_loc, lw.rolling_loc)
     if events:
         ir.events = [EventSpec(d, tuple(lw.subs[k].nodes) if k in lw.subs else ()) for k, d in enumerate(events)]
     return ir
@@ -1298,7 +1303,10 @@ class Signal:
         """The program as both engines load it: :meth:`saved_ir` (what
         ``save`` writes, so a snapshot's fingerprint is the one
         ``Program::load`` gives the saved file in Rust), or, for a program
-        that can't be saved (calendar fields, portfolios), the engine's IR text.
+        that can't be saved, the engine's IR text. A program with calendar
+        fields runs on the engine's IR text too: Python computes the fields
+        and feeds them in as input columns, as it always has, and its saved
+        IR 24 file has the same fingerprint (LUC-119).
 
         A program with an operator of design 0019 is IR 14, one with a
         capacity broker (design 0021) IR 15, and one with margin or financing
@@ -1307,13 +1315,15 @@ class Signal:
         placeholder header, which the fingerprint skips, so those snapshots
         restore in both engines. The exception, for all three designs: a
         program that also uses a calendar field (``hour(t, tz)``,
-        ``session_open``, ...) can't be saved, so its fingerprint is now that
-        of ``ir.to_text()`` and both engines refuse its phase-1 snapshots
-        (``WrongProgramError``). So does a capacity strategy with
-        ``open_from="fill_bar"``, which can't be saved either (design 0021,
-        D1)."""
+        ``session_open``, ...) is fingerprinted by ``ir.to_text()`` (its
+        IR 24 file has that fingerprint too, LUC-119), so both engines refuse
+        its phase-1 snapshots (``WrongProgramError``), whose fingerprint was
+        that of the saved lines. So does a capacity strategy with
+        ``open_from="fill_bar"``, which can't be saved (design 0021, D1)."""
         if self.ir.adjusted:
             return self.ir.provisional_text()
+        if self.ir.derived:
+            return self.ir.to_text()
         try:
             return self.saved_ir()
         except WeirError:
@@ -1692,9 +1702,9 @@ class Signal:
         each output. Rust loads it with ``weir_signals::Program::load`` or
         ``Program::from_ir``, and the ``weir-run`` example binary runs it.
 
-        Raises :class:`WeirError` for what the Rust engine can't run yet:
-        calendar fields such as ``hour(t, tz)`` or ``session_open`` (W0501;
-        design 0006, D3). Cross-sectional (panel) programs save like any
+        Raises :class:`WeirError` (W0501) for a strategy with
+        ``Capacity(open_from="fill_bar")``, a lookahead only a backtest may
+        measure (design 0021, D1). Cross-sectional (panel) programs save like any
         other; their node lines include IR 6's ``lanes 1``, and Rust runs them
         with ``Program::backtest_panel`` and ``PanelStream``. A panel
         strategy's account total is IR 8, a portfolio (design 0015) IR 9 and
@@ -1710,8 +1720,14 @@ class Signal:
         one with percent costs (design 0039) IR 21, one with trade management
         (design 0036, phase 2) IR 22 and one with costs as series or
         timetables (design 0039, phase 2) IR 23, whatever else they have;
-        every other program is IR 7."""
+        every other program is IR 7. A program with calendar fields is IR 24
+        (LUC-119, :data:`CALENDAR_IR_VERSION`): the file carries each time
+        zone's UTC offsets and each session calendar over 1970-2099, the Rust
+        engine computes the fields from them, and the file's fingerprint is
+        the program's here."""
         self._check_saveable()
+        if self.ir.derived:
+            return self._calendar_saved_text()
         version = (COST_SERIES_IR_VERSION if self.ir.cost_series
                    else MANAGEMENT_IR_VERSION if self.ir.management
                    else PERCENT_COSTS_IR_VERSION if self.ir.percent_costs
@@ -1746,6 +1762,32 @@ class Signal:
         lines += [f"output {j} {name} {_unit_token(ty)}" for j, (name, ty) in enumerate(outputs)]
         return "\n".join(lines + self.ir.node_lines()) + "\n"
 
+    def _calendar_saved_text(self) -> str:
+        """IR 24's saved form of a program with calendar fields (LUC-119): ``to_text()``'s declaration and node
+        lines, with the lines the Rust engine needs to compute the fields (``label``, ``zone``, ``sessions``,
+        ``derived``) among the declarations, where the fingerprint doesn't read them."""
+        from . import __version__
+        from . import calendars as cals
+        lines = [f"weir-ir {CALENDAR_IR_VERSION}", f"writer weir-signals {__version__}",
+                 f"signal {'_'.join(self.name.split()) or 'signal'}", *self.ir.declarations()]
+        names = ["value"] if self.output_names is None else list(self.output_type)
+        lines += [f"label {j} {name}" for j, name in enumerate(names) if name != f"out{j}"]
+        sessions = ("session_end", "to_session_end")
+        zones, tables = [], []
+        for fld, key, _ in self.ir.derived:
+            seen = tables if fld in sessions else zones
+            if key not in seen:
+                seen.append(key)
+        for i, tz in enumerate(zones):
+            lines += cals.zone_lines(tz, i)
+        for i, key in enumerate(tables):
+            lines += cals.session_lines(key, i)
+        first = len(self.ir.inputs) - len(self.ir.derived)
+        for k, (fld, key, src) in enumerate(self.ir.derived):
+            kind, idx = ("sessions", tables.index(key)) if fld in sessions else ("zone", zones.index(key))
+            lines.append(f"derived {first + k} {fld} {src} {kind} {idx}")
+        return "\n".join(lines + self.ir.node_lines()) + "\n"
+
     def save(self, path) -> None:
         """Save the compiled program to ``path`` (conventionally ``name.weir-ir``)
         for the Rust engine: ``weir_signals::Program::load(path)`` runs it with no
@@ -1778,25 +1820,6 @@ class Signal:
                 ["`open_from=\"fill_bar\"` caps fills at the open by the fill bar's own volume, traded after the "
                  "open: a lookahead that only a backtest may measure (design 0021, D1), so it is never saved",
                  "save the strategy with the default `open_from=\"decision\"`"])])
-        diags, seen = [], set()
-        for (fld, tz, src), loc in zip(self.ir.derived, self.ir.derived_locs or [None] * len(self.ir.derived)):
-            # `session_open` / `session_close` read two fields (time of day and local date): name them once
-            session = fld == "time_of_day" or (fld == "local_date" and loc is not None and any(
-                f == "time_of_day" and l == loc for (f, _, _), l in zip(self.ir.derived, self.ir.derived_locs)))
-            what = ("`session_open` / `session_close`" if session or fld in ("session_end", "to_session_end")
-                    else f"`{fld}({self.inputs[src][0]}, {tz!r})`")
-            if what in seen:
-                continue
-            seen.add(what)
-            diags.append(Diagnostic(
-                "W0501", f"`{self.name}` can't be saved: it uses the calendar field {what}", loc,
-                "calendar field",
-                ["calendar fields are computed in Python with its time-zone database, and the Rust engine "
-                 "doesn't compute them yet (design 0006, D3)",
-                 "compute the field before the signal and pass it in as an input (e.g. `is_open: Bool`), "
-                 "or run this signal from Python"]))
-        if diags:
-            raise WeirError(diags)
 
     def explain(self) -> str:
         """Human-readable IR with units and the live state footprint."""
