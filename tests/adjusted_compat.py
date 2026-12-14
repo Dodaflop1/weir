@@ -13,8 +13,18 @@ before LUC-141, regenerated only when main itself changes an entry
 ``events_compat_signal_signal1``'s outputs on both engines alike):
 
     git worktree add /tmp/before 471cfc4   # main before LUC-141
-    cp tests/adjusted_compat.py /tmp/before/tests/
+    cp tests/adjusted_compat.py tests/timeframes_compat.py /tmp/before/tests/
     cd /tmp/before && python scripts/build_engine.py && python tests/adjusted_compat.py > adjusted_compat.json
+
+LUC-143 recorded it again on ``471cfc4`` this way (with ``timeframes_compat.py``
+copied there too), when LUC-137 (``d4d67f8``), merged next to LUC-141, had made
+every output NaN the positive quiet NaN: the array digests come from
+``timeframes_compat``'s ``_sha``, which since LUC-137 writes every NaN that way
+before hashing, a no-op on that version, so the same code runs on both.
+Against the previous recording exactly one entry changed,
+``events_compat_signal_signal1``'s ``out_python`` and ``out_rust``: its output
+is ``-x`` of a NaN, which both engines gave as the negative NaN (LUC-137 found
+the same in ``events_compat``); every other entry is the same bits.
 
 The cases:
 
