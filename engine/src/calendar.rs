@@ -634,6 +634,279 @@ impl Timetable {
     }
 }
 
+/// The most offset changes a zone table may have (the parser's bound): New York over 1970–2099 has 262.
+pub(crate) const MAX_ZONE_OFFSETS: usize = 4096;
+/// One day in µs.
+const DAY_US: i64 = 86_400_000_000;
+
+/// A time zone's UTC offsets over a range (LUC-119, design 0003 §8), as a saved file's declaration lines carry
+/// them for its calendar fields:
+///
+/// ```text
+/// zone <id> <name> <lo> <hi> <n offsets>
+/// offset <from µs> <offset µs>        (the zone's UTC offset from each change on; the first at `lo`)
+/// ```
+///
+/// Python writes them with `zoneinfo`, as it writes a timetable's (design 0039, §3.4), so the engine needs no
+/// time-zone database. A row outside `[lo, hi)` is refused before anything runs.
+#[derive(Clone, Debug)]
+pub(crate) struct Zone {
+    pub name: String,
+    pub lo: f64,
+    pub hi: f64,
+    /// (from, offset), sorted, the first at `lo`.
+    offsets: Arc<[(f64, f64)]>,
+}
+
+impl Zone {
+    /// The header's tokens (after `zone <id>`): `(name, lo, hi, offsets)`, checked.
+    pub(crate) fn header<'a>(mut tok: impl Iterator<Item = &'a str>) -> Result<(String, f64, f64, usize), String> {
+        let name = tok.next().filter(|n| !n.chars().any(char::is_control)).ok_or("missing zone name")?;
+        let lo = whole_us(tok.next(), "zone start")?;
+        let hi = whole_us(tok.next(), "zone end")?;
+        let n = count(tok.next(), "offset count", 1)? as usize;
+        if tok.next().is_some() {
+            return Err("unexpected tokens after the zone's offset count".into());
+        }
+        if lo >= hi {
+            return Err(format!("a zone's range [{lo}, {hi}) is empty"));
+        }
+        if n > MAX_ZONE_OFFSETS {
+            return Err(format!("a zone has at most {MAX_ZONE_OFFSETS} offsets"));
+        }
+        Ok((name.to_string(), lo, hi, n))
+    }
+
+    /// A zone from its parsed lines, checked as a timetable's offsets are: sorted, the first at `lo`, each
+    /// before `hi`, each whole and under two days.
+    pub(crate) fn new(name: String, lo: f64, hi: f64, offsets: Vec<(f64, f64)>) -> Result<Zone, String> {
+        if offsets.first().map(|o| o.0) != Some(lo) {
+            return Err("a zone's first offset starts at its range's start".into());
+        }
+        let mut prev = f64::NEG_INFINITY;
+        for &(from, off) in &offsets {
+            if from <= prev || from >= hi || off.abs() >= 2.0 * DAY_US as f64 {
+                return Err(format!("a zone's offset at {from} is out of order, past its range, or too large"));
+            }
+            prev = from;
+        }
+        Ok(Zone { name, lo, hi, offsets: offsets.into() })
+    }
+
+    /// The UTC offset in force at `t`, in µs (the first one before the range).
+    #[inline]
+    fn offset(&self, t: f64) -> i64 {
+        let j = self.offsets.partition_point(|o| o.0 <= t).saturating_sub(1);
+        self.offsets.get(j).map_or(0.0, |o| o.1) as i64
+    }
+}
+
+/// A calendar field (Python's `CALENDAR_FIELDS`, computed by `weir.clock.calendar_field`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Field {
+    Year,
+    Month,
+    DayOfMonth,
+    Weekday,
+    Hour,
+    Minute,
+    MinuteOfDay,
+    LocalDate,
+    TimeOfDay,
+    SessionEnd,
+    ToSessionEnd,
+}
+
+impl Field {
+    pub(crate) fn parse(s: &str) -> Option<Field> {
+        Some(match s {
+            "year" => Field::Year,
+            "month" => Field::Month,
+            "day_of_month" => Field::DayOfMonth,
+            "weekday" => Field::Weekday,
+            "hour" => Field::Hour,
+            "minute" => Field::Minute,
+            "minute_of_day" => Field::MinuteOfDay,
+            "local_date" => Field::LocalDate,
+            "time_of_day" => Field::TimeOfDay,
+            "session_end" => Field::SessionEnd,
+            "to_session_end" => Field::ToSessionEnd,
+            _ => return None,
+        })
+    }
+
+    /// The field's name, as Python's `CALENDAR_FIELDS` spells it and `parse` reads it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Field::Year => "year",
+            Field::Month => "month",
+            Field::DayOfMonth => "day_of_month",
+            Field::Weekday => "weekday",
+            Field::Hour => "hour",
+            Field::Minute => "minute",
+            Field::MinuteOfDay => "minute_of_day",
+            Field::LocalDate => "local_date",
+            Field::TimeOfDay => "time_of_day",
+            Field::SessionEnd => "session_end",
+            Field::ToSessionEnd => "to_session_end",
+        }
+    }
+
+    /// Whether the field reads a session calendar (`session_close(..., calendar=)`) rather than a zone.
+    pub(crate) fn sessions(self) -> bool {
+        matches!(self, Field::SessionEnd | Field::ToSessionEnd)
+    }
+}
+
+/// Where a calendar field's values come from: a zone's offsets, or a session calendar's `"1D"` table.
+#[derive(Clone, Debug)]
+pub(crate) enum Source {
+    Zone(Zone),
+    Sessions(Table),
+}
+
+/// A calendar field of a timestamp input: in the main program, the node that a saved file's `derived` line
+/// turns its hidden input column into. Stateless: a function of the row's timestamp alone, the same in both
+/// schedules, so it keeps backtest == live, and it reads nothing after the row (no lookahead).
+#[derive(Clone, Debug)]
+pub(crate) struct CalField {
+    pub field: Field,
+    /// The timestamp input it reads.
+    pub src: usize,
+    pub source: Source,
+}
+
+/// Days since 1970-01-01 as a proleptic Gregorian `(year, month, day)` (Howard Hinnant's `civil_from_days`),
+/// exact in whole numbers.
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+impl CalField {
+    /// The range a row's timestamp must be in: the zone's, or the session table's.
+    pub(crate) fn range(&self) -> (f64, f64) {
+        match &self.source {
+            Source::Zone(z) => (z.lo, z.hi),
+            Source::Sessions(t) => (t.lo, t.hi),
+        }
+    }
+
+    /// The field at timestamp `t` (µs), as Python's `calendar_field` computes it: the instant truncated to a
+    /// whole µs, plus the zone's offset, is the local wall clock, from which every field is whole-number
+    /// arithmetic. `session_end` is the end of the session table's bucket holding `t` inside one of its parts
+    /// (NaN between sessions), `to_session_end` that end minus `t`.
+    #[inline]
+    pub(crate) fn value(&self, t: f64) -> f64 {
+        if t.is_nan() {
+            return f64::NAN;
+        }
+        match &self.source {
+            Source::Sessions(tab) => {
+                let mut c = tab.locate(t);
+                let end = if tab.seek(&mut c, t) {
+                    let at = tab.at(&c);
+                    if at.part_start <= t { at.end } else { f64::NAN }
+                } else {
+                    f64::NAN
+                };
+                if self.field == Field::ToSessionEnd { end - t } else { end }
+            }
+            Source::Zone(z) => {
+                let local = t as i64 + z.offset(t); // `as` truncates toward zero, as numpy's astype(int64)
+                let days = local.div_euclid(DAY_US);
+                let tod = local.rem_euclid(DAY_US);
+                let v = match self.field {
+                    Field::Year => civil_from_days(days).0,
+                    Field::Month => civil_from_days(days).1,
+                    Field::DayOfMonth => civil_from_days(days).2,
+                    Field::Weekday => (days + 3).rem_euclid(7), // 1970-01-01 was a Thursday; Monday is 0
+                    Field::Hour => tod / 3_600_000_000,
+                    Field::Minute => tod / 60_000_000 % 60,
+                    Field::MinuteOfDay => tod / 60_000_000,
+                    Field::LocalDate => days,
+                    Field::TimeOfDay => tod,
+                    Field::SessionEnd | Field::ToSessionEnd => return f64::NAN, // checked by the parser
+                };
+                v as f64
+            }
+        }
+    }
+
+    /// The field over a column of timestamps.
+    pub(crate) fn fill(&self, t: &[f64], out: &mut [f64]) {
+        for (o, &x) in out.iter_mut().zip(t) {
+            *o = self.value(x);
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod zone_tests {
+    use super::{civil_from_days, CalField, Field, Source, Zone};
+
+    const DAY: f64 = 86_400_000_000.0;
+
+    #[test]
+    fn field_names_round_trip() {
+        let all = [Field::Year, Field::Month, Field::DayOfMonth, Field::Weekday, Field::Hour, Field::Minute,
+                   Field::MinuteOfDay, Field::LocalDate, Field::TimeOfDay, Field::SessionEnd, Field::ToSessionEnd];
+        for f in all {
+            assert_eq!(Field::parse(f.name()), Some(f));
+        }
+        assert_eq!(Field::parse("Hour"), None);
+    }
+
+    #[test]
+    fn civil_dates() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(-1), (1969, 12, 31));
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+        assert_eq!(civil_from_days(47_481), (2099, 12, 31));
+    }
+
+    #[test]
+    fn fields_read_the_local_wall_clock() {
+        // UTC-5 until 1e12, UTC-4 after
+        let z = Zone::new("Test/Zone".into(), 0.0, 1e15, vec![(0.0, -5.0 * 3.6e9), (1e12, -4.0 * 3.6e9)]).unwrap();
+        let f = |field| CalField { field, src: 0, source: Source::Zone(z.clone()) };
+        // 1970-01-05 (a Monday) 14:30 UTC is 09:30 local
+        let t = 4.0 * DAY + 14.5 * 3.6e9;
+        assert_eq!(f(Field::Weekday).value(t), 0.0);
+        assert_eq!(f(Field::Hour).value(t), 9.0);
+        assert_eq!(f(Field::Minute).value(t), 30.0);
+        assert_eq!(f(Field::MinuteOfDay).value(t), 570.0);
+        assert_eq!(f(Field::TimeOfDay).value(t + 1.0), 9.5 * 3.6e9 + 1.0);
+        assert_eq!(f(Field::LocalDate).value(t), 4.0);
+        assert_eq!(f(Field::Year).value(t), 1970.0);
+        assert_eq!(f(Field::DayOfMonth).value(t), 5.0);
+        // 1970-01-05 03:00 UTC is still Sunday 22:00 local
+        assert_eq!(f(Field::Weekday).value(4.0 * DAY + 3.0 * 3.6e9), 6.0);
+        assert_eq!(f(Field::LocalDate).value(4.0 * DAY + 3.0 * 3.6e9), 3.0);
+        assert!(f(Field::Hour).value(f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn a_zone_checks_its_lines() {
+        assert!(Zone::new("Z".into(), 0.0, 10.0, vec![(1.0, 0.0)]).is_err());              // the first at lo
+        assert!(Zone::new("Z".into(), 0.0, 10.0, vec![(0.0, 0.0), (0.0, 1.0)]).is_err());  // in order
+        assert!(Zone::new("Z".into(), 0.0, 10.0, vec![(0.0, 0.0), (10.0, 1.0)]).is_err()); // before hi
+        assert!(Zone::new("Z".into(), 0.0, 10.0, vec![(0.0, 2.0 * DAY)]).is_err());        // under two days
+        assert!(Zone::header("Z 5 5 1".split_whitespace()).is_err());                      // an empty range
+        assert!(Zone::header("Z 0 5 0".split_whitespace()).is_err());                      // one offset at least
+        assert!(Zone::header("Z 0 5 99999".split_whitespace()).is_err());                  // too many
+        assert!(Zone::header("Z 0 5 1".split_whitespace()).is_ok());
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod timetable_tests {

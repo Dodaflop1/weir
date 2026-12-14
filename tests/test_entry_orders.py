@@ -734,6 +734,7 @@ class Compatibility(unittest.TestCase):
     def test_programs_without_entry_orders_are_unchanged(self):
         """Every digest recorded on main before LUC-131 (``entry_orders_compat.py``): IR versions, texts,
         fingerprints, outputs, trades and snapshots of programs without stop entries, expiry or cancel."""
+        import calendar_fields_compat
         import entry_orders_compat
         with open(os.path.join(HERE, "fixtures", "entry_orders_compat.json")) as f:
             fixture = json.load(f)
@@ -744,6 +745,8 @@ class Compatibility(unittest.TestCase):
                 if key.endswith("_rust") and weir.engine() != "rust":
                     continue
                 with self.subTest(case=name, key=key):
+                    if calendar_fields_compat.newly_saved(self, name, key, value, now[name]):
+                        continue  # LUC-119: a strategy with calendar fields saves as IR 24
                     self.assertEqual(now[name].get(key), value)
 
 

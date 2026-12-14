@@ -1246,6 +1246,30 @@ def _zone_offsets(tz: str):
     return got
 
 
+def zone_lines(tz: str, local_id: int) -> list:
+    """A calendar field's zone as a saved file carries it (LUC-119): ``zone <id> <name> <lo> <hi> <n>`` and one
+    ``offset <from> <µs>`` line per change of the zone's UTC offset over ``[lo, hi)``, the first at ``lo``. The
+    range is a ``"24/7"`` calendar's in that zone, 1970-01-01 to 2099-12-31 local time, as a ``tz=`` timetable's
+    (design 0039, D5); the offsets are the timetables' own (``_zone_offsets``, from ``zoneinfo``), so the Rust
+    engine computes each field from them with no time-zone database and agrees with :func:`clock.calendar_field`
+    bit for bit inside the range."""
+    z = zone(tz)
+    zero = _dt.timedelta(0)
+    lo, hi = instant(DEFAULT_START, zero, z), instant(DEFAULT_END + _ONE_DAY, zero, z)
+    a, o = _zone_offsets(tz)
+    j = int(np.searchsorted(a, lo, side="right")) - 1
+    k = int(np.searchsorted(a, hi, side="left"))
+    offsets = [(lo, int(o[j]))] + [(int(a[i]), int(o[i])) for i in range(j + 1, k)]
+    return [f"zone {local_id} {tz} {lo} {hi} {len(offsets)}"] + [f"offset {f} {u}" for f, u in offsets]
+
+
+def session_lines(key: str, local_id: int) -> list:
+    """``session_close(..., calendar=)``'s session table as a saved file carries it (LUC-119): ``sessions <id>
+    <key>``, then the calendar's ``"1D"`` table as a ``calendar <id> ...`` section (design 0018, §5.2), over its
+    whole stated range."""
+    return [f"sessions {local_id} {key}"] + session_table(key).encoding().lines(local_id)
+
+
 def week_position(local):
     """A local naive time (µs since the epoch, a float or an array) as µs since its week's Monday 00:00: ``fmod``,
     exact, then a week added to a negative remainder (Rust's ``Timetable::week_position`` does the same)."""

@@ -79,6 +79,12 @@ class Compatibility(unittest.TestCase):
             before = json.load(f)
         now = json.loads(json.dumps(adjusted_rust_compat.digests(), default=lambda v: None if v != v else v))
         self.assertEqual(sorted(set(now) ^ set(before)), [])
+        import calendar_fields_compat
+        for k, d in before.items():  # LUC-119, merged since: a strategy with calendar fields saves as IR 24
+            if k.startswith("p1_") and isinstance(d, dict):
+                for f in ("saved", "version"):
+                    if f in now[k] and calendar_fields_compat.newly_saved(self, k, f, d.get(f), now[k]):
+                        now[k][f] = d.get(f)
         # the one explanation phase 2 rewords: W0501 no longer refuses adjusted prices
         changed = [k for k in before if now[k] != before[k]]
         self.assertEqual(changed, ["p1_explain_W0501"])

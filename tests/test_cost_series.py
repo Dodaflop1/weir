@@ -1409,6 +1409,7 @@ class Compatibility(unittest.TestCase):
     def test_programs_without_cost_series_are_unchanged(self):
         """Every digest recorded on main before LUC-139 (``cost_series_compat.py``): IR versions, texts,
         fingerprints, outputs, trades, snapshots and walk-forward switch costs, percent costs included."""
+        import calendar_fields_compat
         import cost_series_compat
         with open(os.path.join(HERE, "fixtures", "cost_series_compat.json")) as f:
             fixture = json.load(f)
@@ -1419,6 +1420,8 @@ class Compatibility(unittest.TestCase):
                 if key.endswith("_rust") and weir.engine() != "rust":
                     continue
                 with self.subTest(case=name, key=key):
+                    if calendar_fields_compat.newly_saved(self, name, key, value, now[name]):
+                        continue  # LUC-119: a strategy with calendar fields saves as IR 24
                     self.assertEqual(now[name].get(key), value)
 
     def test_the_shadow_runs_fingerprint(self):

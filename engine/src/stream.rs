@@ -38,6 +38,7 @@ pub(crate) fn run_range(ops: &mut [Op], vals: &mut [f64], inputs: &[f64], overfl
 fn step_op(op: &mut Op, i: usize, vals: &mut [f64], inputs: &[f64], overflow: &mut Overflow, row: usize) -> f64 {
     match op {
         Op::Input(c) => inputs[*c],
+        Op::Cal(c) => c.value(inputs[c.src]),
         Op::Const(c) => *c,
         Op::Un(u, a) => unary(*u, vals[*a]),
         Op::Bin(b, x, y) => binary(*b, vals[*x], vals[*y]),

@@ -159,8 +159,8 @@ pub(crate) const PERCENT_COSTS_VERSION: u32 = 21;
 /// The first IR version with trade management (design 0036, phase 2): bit 9 of
 /// the broker flag word.
 pub(crate) const MANAGEMENT_VERSION: u32 = 22;
-/// The first IR version with cost series (design 0039, phase 2): bit 10 of the broker flag word, and the newest
-/// this engine reads (`ir::MAX_VERSION`, which a test holds equal).
+/// The first IR version with cost series (design 0039, phase 2): bit 10 of the broker flag word. IR 24 (calendar
+/// fields, LUC-119) adds no bit, so the newest version this engine reads (`ir::MAX_VERSION`) is one above it.
 pub(crate) const COST_SERIES_VERSION: u32 = 23;
 
 /// Bit 0 of the broker flag word (design 0022, §5.1): capacity (design 0021).
@@ -4406,7 +4406,8 @@ mod tests {
 
     #[test]
     fn the_flag_word_at_ir_23() {
-        assert_eq!(crate::ir::MAX_VERSION, COST_SERIES_VERSION);
+        assert_eq!(crate::ir::MAX_VERSION, COST_SERIES_VERSION + 1); // IR 24: calendar fields, no broker bit
+        assert!(parse_flag_word("2048", 24).unwrap_err().contains("bits 11 to 52"));
         assert_eq!(parse_flag_word("1024", 23), Ok(1024));
         assert_eq!(parse_flag_word("1280", 23), Ok(1280));
         assert!(parse_flag_word("1024", 21).unwrap_err().contains("needs IR 23"));
@@ -4711,7 +4712,7 @@ mod tests {
 
     #[test]
     fn the_flag_word_at_ir_22() {
-        assert_eq!((MANAGEMENT_VERSION, crate::ir::MAX_VERSION), (22, COST_SERIES_VERSION));
+        assert_eq!((MANAGEMENT_VERSION, COST_SERIES_VERSION), (22, 23));
         assert_eq!(parse_flag_word("512", 22), Ok(512));
         assert_eq!(parse_flag_word("909", 22), Ok(909));
         assert!(parse_flag_word("1024", 22).unwrap_err().contains("needs IR 23"));

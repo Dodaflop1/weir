@@ -14,6 +14,8 @@
  * (weir_panel_batch_long_outputs): random selections on random long panels
  * of a panel strategy with sleeves and of a cs program give the full run's
  * bits, column for column.
+ * Calendar fields (IR 24): the golden v24_calendar_fields through a stream
+ * restored from a snapshot part way through, and a tick past a zone refused.
  * Event inputs (design 0023, IR 17): the golden v17_events through
  * weir_batch_events and through a stream with every event pushed (restored
  * part way through from a snapshot), each event-push error kind, and a panel
@@ -214,8 +216,8 @@ static void load_errors(void) {
     char buf[64];
     CHECK(weir_program_load(path_of("no-such-file.weir-ir")) == NULL, "a missing file loaded");
     CHECK(contains(weir_last_error(), "cannot read"), "missing file");
-    CHECK(weir_program_load(path_of("v24_future.weir-ir")) == NULL, "IR 24 loaded");
-    CHECK(contains(weir_last_error(), "unsupported IR version 24"), "future version");
+    CHECK(weir_program_load(path_of("v25_future.weir-ir")) == NULL, "IR 25 loaded");
+    CHECK(contains(weir_last_error(), "unsupported IR version 25"), "future version");
     CHECK(weir_program_load(path_of("v17_adjust_too_early.weir-ir")) == NULL, "adjusted prices in IR 17 loaded");
     CHECK(contains(weir_last_error(), "line"), "adjusted prices need IR 18");
     CHECK(weir_program_load(path_of("v7_derived.weir-ir")) == NULL, "a calendar field loaded");
@@ -297,6 +299,67 @@ static void capacity(void) {
                   (unsigned long long)bits(out[j]), (unsigned long long)bits(g_out[j][r]));
         }
     }
+    weir_stream_free(s);
+    weir_program_free(p);
+}
+
+/* Calendar fields (IR 24, LUC-119): the engine computes them from the zones
+ * and the session calendar the file carries. They aren't inputs; a stream
+ * restored from a snapshot half way gives the golden bits; outputs keep their
+ * names; a tick past a zone's range is refused. */
+static void calendar_fields(void) {
+    WeirProgram *p = weir_program_load(path_of("v24_calendar_fields.weir-ir"));
+    WeirStream *s, *c;
+    size_t n_in, n_out, rows, r, j, len;
+    uint8_t *snap;
+    char name[64];
+    double row[MAX_COLS], out[MAX_COLS];
+
+    CHECK(p != NULL, "v24_calendar_fields: %s", weir_last_error());
+    if (!p) {
+        return;
+    }
+    n_in = weir_program_inputs(p);
+    n_out = weir_program_outputs(p);
+    CHECK(n_in == 5 && n_out == 15, "v24_calendar_fields: %zu inputs, %zu outputs", n_in, n_out);
+    CHECK(weir_program_ir_version(p) == 24, "v24_calendar_fields: IR %u", weir_program_ir_version(p));
+    CHECK(weir_program_output_name(p, 0, name, sizeof name) == 8 && strcmp(name, "position") == 0,
+          "v24_calendar_fields: output 0 is %s", name);
+    CHECK(weir_program_input_is_time(p, 0) == 1, "v24_calendar_fields: t is a timestamp");
+    if (n_in != 5 || n_out != 15) {
+        weir_program_free(p);
+        return;
+    }
+    rows = read_golden("v24_calendar_fields.golden", n_in, n_out);
+    CHECK(rows >= 300, "v24_calendar_fields: only %zu golden rows", rows);
+    s = weir_stream_new(p);
+    c = NULL;
+    for (r = 0; r < rows; r++) {
+        if (r == rows / 2) {
+            snap = take_snapshot(s, &len);
+            CHECK(snap != NULL, "v24_calendar_fields: a snapshot");
+            if (snap) {
+                c = weir_stream_restore(p, snap, len, NULL);
+                CHECK(c != NULL, "v24_calendar_fields: restore: %s", weir_last_error());
+                free(snap);
+            }
+            if (c) {
+                weir_stream_free(s);
+                s = c;
+            }
+        }
+        for (j = 0; j < n_in; j++) {
+            row[j] = g_in[j][r];
+        }
+        CHECK(weir_stream_update_into(s, row, n_in, out, n_out) == WEIR_OK, "v24_calendar_fields: tick %zu", r);
+        for (j = 0; j < n_out; j++) {
+            CHECK(same(out[j], g_out[j][r]), "v24_calendar_fields: output %zu at tick %zu: %016llx, golden %016llx",
+                  j, r, (unsigned long long)bits(out[j]), (unsigned long long)bits(g_out[j][r]));
+        }
+    }
+    row[0] = 4.2e15; /* 2103: past the zones' 1970 to 2099 */
+    CHECK(weir_stream_update_into(s, row, n_in, out, n_out) == WEIR_REJECTED, "v24_calendar_fields: past the zone");
+    check_tick_error(s, WEIR_TICK_CALENDAR_RANGE, "calendar field's zone");
     weir_stream_free(s);
     weir_program_free(p);
 }
@@ -1115,6 +1178,7 @@ int main(int argc, char **argv) {
     selections("v7_panel_cs.weir-ir");
     snapshots();
     capacity();
+    calendar_fields();
     events();
     adjusted();
     /* NULL handles are tolerated */

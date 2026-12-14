@@ -32,8 +32,8 @@ sys.path.insert(0, os.path.join(ROOT, "python"))
 import weir  # noqa: E402
 from weir import (Bool, Category, Orders, Price, Ratio, Time, WeirError, cs_demean, cs_rank, cs_zscore,  # noqa: E402
                   ema, hour, lag, minutes, panel, rolling_mean, rolling_std, session_open, signal, strategy, units)
-from weir.compiler import (ACCOUNT_IR_VERSION, COST_SERIES_IR_VERSION, CS_OPS, MANAGEMENT_IR_VERSION,  # noqa: E402
-                           OPERATORS_IR_VERSION, PERCENT_COSTS_IR_VERSION, SAVED_IR_VERSION)
+from weir.compiler import (ACCOUNT_IR_VERSION, CALENDAR_IR_VERSION, COST_SERIES_IR_VERSION, CS_OPS,  # noqa: E402
+                           MANAGEMENT_IR_VERSION, OPERATORS_IR_VERSION, PERCENT_COSTS_IR_VERSION, SAVED_IR_VERSION)
 from weir.orders import Strategy, delist_flags  # noqa: E402
 
 from test_guarantees import (N_PROGRAMS, TRANSCENDENTAL, gen_num, random_data, random_signal,  # noqa: E402
@@ -167,8 +167,10 @@ class Parity(_Saved):
                 f.write(sig.ir.to_text())
         else:
             path = self.save(sig)
-        live = run(path, arrays)
-        batch = run(path, arrays, "--backtest")
+        # a saved file computes its calendar fields (IR 24): it takes the user's inputs alone
+        user = arrays if ir_text else arrays[:len(arrays) - len(sig.ir.derived)]
+        live = run(path, user)
+        batch = run(path, user, "--backtest")
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="fixed-point overflow:", category=RuntimeWarning)
             engines = [None] + ([weir.engine_rust] if HAS_RUST else [])
@@ -191,6 +193,20 @@ class Parity(_Saved):
                 self.assertTrue(same(live, ref), f"\n{sig.explain()}")
                 n += 1
         return n
+
+    def test_random_time_signals(self):
+        """LUC-119: random programs whose leaves include calendar fields in several zones, saved as IR 24 and run
+        by weir-run from the file alone, on irregular timestamps across DST changes, weekends and duplicates."""
+        from test_time import irregular_times, random_time_signal
+        checked = 0
+        for seed in range(24):
+            sig = random_time_signal(seed)
+            T = [1, 7, 150, 400][seed % 4]
+            x = np.random.default_rng(seed).normal(0, 1, T)
+            x[np.random.default_rng(seed + 1).random(T) < 0.05] = np.nan
+            self.assertEqual(sig.saved_ir().split("\n", 1)[0], f"weir-ir {CALENDAR_IR_VERSION}")
+            checked += self.check(sig, {"t": irregular_times(T, seed), "x": x})
+        self.assertGreater(checked, 40)
 
     def test_random_signals(self):
         checked = 0
@@ -341,21 +357,26 @@ class PortfolioParity(_Saved):
 
     def test_random_portfolios(self):
         from test_portfolio import random_panel, random_portfolio
+        from weir.clock import calendar_field
         from weir.orders import delist_flags
-        checked = 0
+        checked = derived_seen = 0
         for seed in range(12):
             pf = random_portfolio(seed)
             df = random_panel(seed)
-            if pf.ir.derived or df.empty:
-                continue  # `weekday(t)` is a calendar field, which can't be saved (W0501)
+            if df.empty:
+                continue
             long = panel.from_long(df, {})
             g = panel.grid(long)
             long.src[pf.DELIST_INPUT] = delist_flags(g)
             arrays = [long.us if ty.is_time else np.asarray(long.src[name], dtype=float) for name, ty in pf.inputs]
+            # the saved file computes `weekday(t)` and the like itself (IR 24, LUC-119); the programs here are fed them
+            fields = [calendar_field(f, key, arrays[src]) for f, key, src in pf.ir.derived]
             grids = [panel.lay_out(g, a) for a in arrays]
+            fed = grids + [panel.lay_out(g, a) for a in fields]
             path = self.save(pf)
             with open(path, encoding="utf-8") as f:
-                self.assertTrue(f.read().startswith("weir-ir 9\n"))
+                self.assertTrue(f.read().startswith(f"weir-ir {CALENDAR_IR_VERSION if pf.ir.derived else 9}\n"))
+            derived_seen += bool(pf.ir.derived)
             k = len(pf.ir.outputs)
             live = run_panel(path, k, g.presence, grids)
             batch = run_panel(path, k, g.presence, grids, "--backtest")
@@ -364,12 +385,13 @@ class PortfolioParity(_Saved):
                 warnings.simplefilter("ignore")
                 bars = pf.backtest(df).bars.to_numpy().T  # (k, long rows), on the default engine
                 for engine in [None] + ([weir.engine_rust] if HAS_RUST else []):
-                    ref = pf._program(engine).batch_panel(grids, g.presence, g.rows)
+                    ref = pf._program(engine).batch_panel(fed, g.presence, g.rows)
                     with self.subTest(seed=seed, engine=getattr(engine, "__name__", "python")):
                         self.assertTrue(same(live, ref))
             self.assertTrue(same(live[:, g.t, g.lane], bars))
             checked += 1
         self.assertGreaterEqual(checked, 5)
+        self.assertGreaterEqual(derived_seen, 1)
 
 
 def describe(path) -> list[str]:
@@ -431,10 +453,11 @@ class Format(_Saved):
 
     def test_engine_reads_the_saved_version(self):
         out = subprocess.run([weir_run_path(), "--version"], capture_output=True, text=True, check=True).stdout
-        # IR 20 adds design 0040's operators, IR 21 percent costs (0039), IR 22 trade management (0036, phase 2)
-        # and IR 23 cost series (0039, phase 2); IR 17 is design 0023's event inputs and IR 18 design 0020's
-        # adjusted prices (phase 2), so every version in the range is read
-        self.assertIn(f"reads IR 1 to {COST_SERIES_IR_VERSION}\n", out)
+        # IR 20 adds design 0040's operators, IR 21 percent costs (0039), IR 22 trade management (0036, phase 2),
+        # IR 23 cost series (0039, phase 2) and IR 24 calendar fields (LUC-119); IR 17 is design 0023's event
+        # inputs and IR 18 design 0020's adjusted prices (phase 2), so every version in the range is read
+        self.assertIn(f"reads IR 1 to {CALENDAR_IR_VERSION}\n", out)
+        self.assertEqual(COST_SERIES_IR_VERSION, 23)
         self.assertEqual(PERCENT_COSTS_IR_VERSION, 21)
         self.assertEqual(OPERATORS_IR_VERSION, 20)
 
@@ -479,22 +502,22 @@ class Refusals(unittest.TestCase):
             self.assertFalse(os.path.exists(path))  # nothing half-written
         return cm.exception
 
-    def test_calendar_fields_are_refused_by_name(self):
+    def test_calendar_fields_save(self):
+        """LUC-119: calendar fields save as IR 24 (W0501 no longer names them), with the program's fingerprint."""
         @signal
         def by_hour(t: Time, x: Ratio) -> Ratio:
             return x * hour(t, "America/New_York")
-
-        err = self.refused(by_hour, "W0501")
-        self.assertIn("calendar field `hour(t, 'America/New_York')`", str(err))
-        loc = err.diagnostics[0].loc
-        self.assertEqual(os.path.basename(loc.filename), "test_saved.py")
 
         @signal
         def opening(t: Time, x: Ratio) -> Bool:
             return session_open(t, "09:30", "America/New_York") & (x > 0.0)
 
-        self.assertIn("`session_open` / `session_close`", str(self.refused(opening, "W0501")))
-        self.assertIn("calendar fields", weir.explain_error("W0501"))
+        for sig in (by_hour, opening):
+            text = sig.saved_ir()
+            self.assertEqual(text.split("\n", 1)[0], f"weir-ir {CALENDAR_IR_VERSION}")
+            self.assertIn("zone 0 America/New_York ", text)
+            self.assertEqual(weir.snapshot.fingerprint(text), sig._program(None).fingerprint)
+        self.assertNotIn("calendar field", weir.explain_error("W0501").split("\n\n")[0])
         self.assertIn("No longer raised", weir.explain_error("W0502"))
 
     def test_panel_programs_save(self):
