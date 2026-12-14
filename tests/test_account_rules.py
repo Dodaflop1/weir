@@ -491,26 +491,6 @@ class MoreHand(unittest.TestCase):
                           steps[3].evaluation["trades_left"]), (False, flat_at, 0))
         self.assertEqual((steps[0].evaluation["entries"], steps[0].evaluation["trades_left"]), (True, 1))
 
-    def test_21_live_entry_intents_against_backtest_fills(self):
-        """On the corpus, a market entry intent at a close fills at the next bar, and every entry fill had one, except
-        where the close couldn't know: a bar without prices (the entry waits), a next row later than one bar on
-        (the fill-time backstop: W0959), or a breach at the next open (a reversal's closing leg)."""
-        failures = []
-        for sp, s, df, res in corpus()[:40]:
-            _, steps = quiet(live_steps, s, df)
-            b, t = res.bars, df.index.as_unit("us").asi8
-            for j in range(1, len(df)):
-                intent = any(it["reason"] == "entry" and it["type"] == "market" for it in steps[j - 1].intents)
-                filled = not math.isnan(b["entry_price"].iat[j])
-                if intent == filled:
-                    continue
-                explained = intent and (math.isnan(b["equity"].iat[j]) or t[j] - t[j - 1] != 3_600_000_000
-                                        or b["eval_event"].iat[j] != 0)
-                if not explained:
-                    failures.append(f"seed {sp['seed']} bar {j}: entry intent {intent}, fill {filled}")
-                    break
-        self.assertEqual(failures, [])
-
     def test_22_an_intrabar_limit_fill_on_an_ambiguous_bar(self):
         """MaxDrawdown(1,000, intraday, no lock), a buy limit at 18,000 filled on a bar O 18,150 H 18,200 L 18,000
         C 18,100. The bar's path (high first) fills at the low and only reaches the close: no breach. The other
@@ -651,6 +631,11 @@ class Compatibility(unittest.TestCase):
         with open(os.path.join(HERE, "fixtures", "account_rules_compat.json")) as f:
             before = json.load(f)
         now = account_rules_compat.digests()
+        # fresh_compat's calendar draws depend on whether exchange_calendars is installed: the fixture holds both
+        # sets (signal_cal_xc*, signal_cal_noxc*), and the environment's is compared
+        import test_calendars
+        other = "signal_cal_noxc" if test_calendars.xc is not None else "signal_cal_xc"
+        before = {k: v for k, v in before.items() if not k.startswith(other)}
         self.assertEqual(sorted(now), sorted(before))
         for name in before:
             with self.subTest(name=name):
@@ -1519,6 +1504,27 @@ class Guarantees(unittest.TestCase):
             _, steps = quiet(live_steps, s, df)
             with self.subTest(seed=sp["seed"]):
                 self.assertTrue(same(steps_matrix(s, steps), matrix(res)))
+
+    def test_live_entry_intents_against_backtest_fills(self):
+        """(Not a hand case: the planted bugs re-run those, and this reads ``corpus()``'s cached results.) On the
+        corpus, a market entry intent at a close fills at the next bar, and every entry fill had one, except
+        where the close couldn't know: a bar without prices (the entry waits), a next row later than one bar on
+        (the fill-time backstop: W0959), or a breach at the next open (a reversal's closing leg)."""
+        failures = []
+        for sp, s, df, res in corpus()[:40]:
+            _, steps = quiet(live_steps, s, df)
+            b, t = res.bars, df.index.as_unit("us").asi8
+            for j in range(1, len(df)):
+                intent = any(it["reason"] == "entry" and it["type"] == "market" for it in steps[j - 1].intents)
+                filled = not math.isnan(b["entry_price"].iat[j])
+                if intent == filled:
+                    continue
+                explained = intent and (math.isnan(b["equity"].iat[j]) or t[j] - t[j - 1] != 3_600_000_000
+                                        or b["eval_event"].iat[j] != 0)
+                if not explained:
+                    failures.append(f"seed {sp['seed']} bar {j}: entry intent {intent}, fill {filled}")
+                    break
+        self.assertEqual(failures, [])
 
     def test_backtest_of_the_live_log(self):
         """A strategy with an event input (a news blackout) and account rules: ``backtest(live.log,
