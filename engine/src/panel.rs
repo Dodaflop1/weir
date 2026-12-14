@@ -279,6 +279,12 @@ fn execute(ir: &Ir, layout: &Layout, compact: &[Vec<f64>], n: usize, t: usize)
     for i in 0..ir.ops.len() {
         match &ir.ops[i] {
             Op::Input(_) | Op::Slot(_) => continue,
+            Op::Cal(c) => {
+                // a calendar field (LUC-119): its timestamp input's gathered column, cell by cell
+                let mut mine = std::mem::take(&mut bufs[slot[i]]);
+                c.fill(&compact[c.src], &mut mine);
+                bufs[slot[i]] = mine;
+            }
             Op::Cs(c) => {
                 let mut mine = std::mem::take(&mut bufs[slot[i]]);
                 {

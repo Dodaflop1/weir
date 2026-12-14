@@ -295,7 +295,14 @@ class Compatibility(unittest.TestCase):
                          sorted(["explain_W0214", "explain_W0215", "explain_W0216", "explain_W0217", "explain_W0218",
                                  "explain_W0911"] + account))
         self.assertEqual(sorted(set(before) - set(now)), [])
-        changed = [k for k in before if now[k] != before[k]]
+        import calendar_fields_compat
+        for k, d in before.items():  # LUC-119: a strategy with calendar fields saves as IR 24
+            if isinstance(d, dict):
+                for f in ("saved", "version"):
+                    if f in now[k] and calendar_fields_compat.newly_saved(self, k, f, d.get(f), now[k]):
+                        now[k][f] = d.get(f)
+        changed = [k for k in before if now[k] != before[k]
+                   and k != "explain_W0501"]  # LUC-119: W0501 no longer names calendar fields
         self.assertEqual(changed, [])
 
     def test_a_program_without_adjusted_has_no_actions_input(self):

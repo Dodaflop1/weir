@@ -1287,6 +1287,7 @@ class Compatibility(unittest.TestCase):
     def test_programs_without_percent_costs_are_unchanged(self):
         """Every digest recorded on main before LUC-133 (``percent_costs_compat.py``): IR versions, texts,
         fingerprints, outputs, trades, snapshots and walk-forward switch costs."""
+        import calendar_fields_compat
         import percent_costs_compat
         with open(os.path.join(HERE, "fixtures", "percent_costs_compat.json")) as f:
             fixture = json.load(f)
@@ -1297,6 +1298,8 @@ class Compatibility(unittest.TestCase):
                 if key.endswith("_rust") and weir.engine() != "rust":
                     continue
                 with self.subTest(case=name, key=key):
+                    if calendar_fields_compat.newly_saved(self, name, key, value, now[name]):
+                        continue  # LUC-119: a strategy with calendar fields saves as IR 24
                     self.assertEqual(now[name].get(key), value)
 
 

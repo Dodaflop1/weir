@@ -113,12 +113,17 @@ def fingerprint(text: str) -> int:
     over every line after the header but ``writer`` and ``signal`` lines,
     blank lines and ``#`` comments, with tokens joined by one space and each
     line ended by ``\\n``. Saving the same signal again, from any Weir, gives
-    the same fingerprint."""
+    the same fingerprint. Before the ``inputs`` line only ``input`` and
+    ``output`` lines count: IR 24's ``label``, ``zone``, ``sessions`` and
+    ``derived`` lines (LUC-119) don't, so a saved file with calendar fields
+    has the fingerprint of the program Python runs."""
     lines = [ln for ln in text.split("\n") if ln.lstrip() and not ln.lstrip().startswith("#")]
     h = _FNV_OFFSET
+    decls = True
     for ln in lines[1:]:
         tok = ln.split()
-        if tok[0] in ("writer", "signal"):
+        decls = decls and tok[0] != "inputs"
+        if tok[0] in ("writer", "signal") or (decls and tok[0] not in ("input", "output")):
             continue
         h = fnv1a((" ".join(tok) + "\n").encode("utf-8"), h)
     return h

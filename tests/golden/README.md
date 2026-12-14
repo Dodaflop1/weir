@@ -287,6 +287,21 @@ panels the other panel goldens are, whose rows fall outside its calendar's
 must be caught by them (`v23_cost_series` is also split by snapshots every
 seven rows) or by that file's hand cases. `v23_future` became `v24_future`.
 
+`v24_calendar_fields` and `v24_calendar_fields_panel` are programs with
+calendar fields (LUC-119, design 0003 §8): IR 24, whose files carry each time
+zone's UTC offsets over 1970-2099 and each session calendar's table, from
+which the engine computes the fields. The Python engine wrote their bits with
+the fields computed by `clock.calendar_field` and fed in as columns; the rows
+hold only the user's inputs. `v24_calendar_fields` is one instrument on hourly
+New York bars, 07:00 to 20:00 on weekdays, across both of 2024's DST changes
+and two half days, whose rules read every field in New York, `session_open`
+and both forms of `session_close`, early closes included (one zone, so the
+robustness tests' byte-by-byte corruption stays quick; the panel file has
+two). `v24_calendar_fields_panel` is a `.panel-golden`: sleeves on three
+instruments around the clock across Sydney's and Lord Howe's April and
+October 2024 changes, with a late listing, a delisting and gaps.
+`v24_future` became `v25_future`.
+
 `snapshots/rolling_phase1.weir-state` was written by the Python engine of
 design 0019's phase 1 (main before LUC-103, when only Python ran these ops)
 after 230 rows of `v14_rolling`'s data; `rolling_phase1.ticks` holds the rows
