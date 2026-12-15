@@ -78,7 +78,10 @@ class Compatibility(unittest.TestCase):
         with open(os.path.join(HERE, "fixtures", "adjusted_rust_compat.json")) as f:
             before = json.load(f)
         now = json.loads(json.dumps(adjusted_rust_compat.digests(), default=lambda v: None if v != v else v))
-        self.assertEqual(sorted(set(now) ^ set(before)), [])
+        # design 0037's account rules (LUC-140), merged since, add their codes' explanations
+        account = {f"p1_explain_W0{c}" for c in (236, 237, 238, 239, 958, 959, 960, 961, 962, 963)}
+        self.assertEqual(sorted(set(now) ^ set(before)), sorted(account))
+        now = {k: v for k, v in now.items() if k not in account}
         import calendar_fields_compat
         for k, d in before.items():  # LUC-119, merged since: a strategy with calendar fields saves as IR 24
             if k.startswith("p1_") and isinstance(d, dict):

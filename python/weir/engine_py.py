@@ -18,7 +18,7 @@ import bisect
 import math
 import operator
 import struct
-from collections import deque
+from collections import deque, namedtuple
 
 import numpy as np
 
@@ -2707,7 +2707,8 @@ def tf_tables(ir) -> list:
             kinds = series_kinds(n.params)
             if SERIES_TIMETABLE not in [k for k, _ in kinds]:
                 continue
-            t = ir.nodes[n.args[broker_blocks(n.params)[FLAG_COST_SERIES][1] + series_arg_count(n.params) - 1]]
+            last = broker_blocks(n.params)[FLAG_COST_SERIES][1] + series_arg_count(k for k, _ in kinds) - 1
+            t = ir.nodes[n.args[last]]
             if t.op != "input":
                 continue
             for k, tid in kinds:
@@ -3080,6 +3081,7 @@ BROKER_OUTPUTS = ("position", "avg_price", "cash", "equity", "entry_price", "exi
                   "stop_limit_refused")
 ONE_EXIT_OUTPUTS, TWO_EXIT_OUTPUTS, CAPACITY_OUTPUTS = 15, 18, 22
 STOP, TARGET, EXIT, REVERSE, CLOSE, REST, LIQUIDATION = 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0  # exit_reason codes
+ACCOUNT_EXIT, FLAT_TIME = 8.0, 9.0  # design 0037: an account rule's forced flatten, and the flat-by flatten
 REVERSING_LIMIT = ("a reversing limit entry is not supported: use when_in_position=\"ignore\", or a market entry "
                    "(design 0016, §3.4)")
 REVERSING_STOP = ("a reversing stop entry is not supported: use when_in_position=\"ignore\", or a market entry "
@@ -3095,17 +3097,18 @@ FILL_BAR_REVERSE_CAPACITY = ("fill-bar brackets with \"reverse\" are not support
 FLAG_WORD, FLAG_CAPACITY, FLAG_MARGIN, FLAG_FINANCING, FLAG_ENTRY_ORDERS, FLAG_PERCENT_COSTS = 17, 1, 4, 8, 128, 256
 FLAG_MANAGEMENT = 512  # bit 9: design 0036's trade management (fill-bar brackets, `trail()`, `Breakeven(moves="stop")`)
 FLAG_COST_SERIES = 1024
+FLAG_ACCOUNT = 2048  # bit 11: design 0037's account rules
 FLAG_KNOWN = (FLAG_CAPACITY | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS | FLAG_PERCENT_COSTS | FLAG_MANAGEMENT
-              | FLAG_COST_SERIES)
-FLAG_RESERVED = ~((1 << 11) - 1)  # bits 11 and up must be 0 (bits 1, 4, 5 and 6 belong to designs 0020 and 0026)
+              | FLAG_COST_SERIES | FLAG_ACCOUNT)
+FLAG_RESERVED = ~((1 << 12) - 1)  # bits 12 and up must be 0 (bits 1, 4, 5 and 6 belong to designs 0020 and 0026)
 FLAG_ORDER = (FLAG_CAPACITY, FLAG_MARGIN, FLAG_FINANCING, FLAG_ENTRY_ORDERS, FLAG_PERCENT_COSTS, FLAG_MANAGEMENT,
-              FLAG_COST_SERIES)
+              FLAG_COST_SERIES, FLAG_ACCOUNT)
 CAPACITY_PARAMS = 21             # 15 + the tick pair + the flag word + 3
 # design 0022 (§5.1): each set bit's params, args and outputs follow in bit order
 BLOCK_PARAMS = {FLAG_CAPACITY: 3, FLAG_MARGIN: 6, FLAG_FINANCING: 5, FLAG_ENTRY_ORDERS: 2, FLAG_PERCENT_COSTS: 4,
-                FLAG_MANAGEMENT: 5, FLAG_COST_SERIES: 10}
+                FLAG_MANAGEMENT: 5, FLAG_COST_SERIES: 10, FLAG_ACCOUNT: 18}
 BLOCK_ARGS = {FLAG_CAPACITY: 3, FLAG_MARGIN: 2, FLAG_FINANCING: 3, FLAG_ENTRY_ORDERS: 2, FLAG_PERCENT_COSTS: 0,
-              FLAG_MANAGEMENT: 2}
+              FLAG_MANAGEMENT: 2, FLAG_ACCOUNT: 1}
 CAPACITY_OUTPUT_NAMES = BROKER_OUTPUTS[18:22]
 # margin (bit 2): the level for the next bar, the requirement at the close, and per-bar counts: an entry cut by
 # initial margin (W0914), a margin series value clamped (W0916), the deficit forgiven (deficit="forgive")
@@ -3139,6 +3142,30 @@ COST_COUNT_NAMES = ("cost_held", "cost_unseen", "cost_stale")
 SERIES_KINDS = (0.0, 1.0, 2.0, 3.0)
 SERIES_TIMETABLE = 3.0
 MAX_AGE_LIMIT = float(1 << 32)
+# account rules (bit 11, design 0037 phase 1, §5.1): the evaluation's state (ACCOUNT_STATES) and day number, the
+# day's P&L at the close, the daily floor `F` and the drawdown threshold `T` in force at the close, the account
+# level `A` for the next bar (the nearer of `A(F)` and `A(T)`, like `liq_price`), this bar's counts (an entry
+# refused, an entry cut by `max_contracts`, an ambiguous bar: 1 reached on the bar's path only, 2 missed on it
+# only, a position flattened at the open by the flat-by rule after a gap: W0962), the bar's decisive event
+# (ACCOUNT_EVENTS), the lowest equity marked on the bar, and the price before costs of the bar's `account` or
+# `flat_time` flatten, then what an executor needs to follow the entries (§3.2 step 5): whether no entry can fill on
+# the next bar (decided at this close; the live intents leave entries out then), today's flat-by instant (µs, UTC)
+# and today's entries left under `max_trades_per_day`. Only brokers with the bit have these columns.
+ACCOUNT_OUTPUT_NAMES = ("eval_state", "eval_day", "day_pnl", "daily_floor", "dd_threshold", "rule_level",
+                        "rule_refused", "rule_cut", "rule_ambiguous", "flat_gap", "eval_event", "eval_low", "rule_fill",
+                        "entry_blocked", "flat_at", "trades_left")
+S_WAIT, S_ACTIVE, S_PAUSED, S_FAILED, S_PASSED = 0.0, 1.0, 2.0, 3.0, 4.0
+ACCOUNT_STATES = {S_WAIT: "not started", S_ACTIVE: "active", S_PAUSED: "paused", S_FAILED: "failed",
+                  S_PASSED: "passed"}
+EV_DAILY, EV_DRAWDOWN, EV_PASS = 1.0, 2.0, 3.0
+ACCOUNT_EVENTS = {EV_DAILY: "daily loss", EV_DRAWDOWN: "drawdown", EV_PASS: "profit target"}
+ACCOUNT_CAPACITY = "account rules with `capacity=` are not supported yet"
+ACCOUNT_CAPACITY_WHY = ("phase 1 of design 0037 runs account rules without capacity: a capped exit would leave a rest "
+                        "on the account level's path; drop `capacity=`")
+_AcctBar = namedtuple("_AcctBar", "o h l out w_open w_bar")  # one bar, as the account rules' walk reads it
+_Walk = namedtuple("_Walk", "path seg start")  # the bar's path, and the position's start on it (segment, price)
+ACCOUNT_PARAMS = ("start", "table", "flat_kind", "flat_value", "daily", "basis", "daily_fails", "dd", "trail", "lock",
+                  "path", "target", "min_days", "max_share", "max_trades", "max_contracts", "on_pass", "bar")
 FIRST_BLOCK_PARAM = 18
 YEAR_US_BROKER = 365.25 * 86_400_000_000.0  # design 0015's YEAR, shared by design 0022's accruals
 MIN_INITIAL = 1e-6                          # design 0022, §3.1: the smallest initial rate a series may give
@@ -3184,6 +3211,11 @@ def broker_management(params) -> bool:
     return bool(broker_flags(params) & FLAG_MANAGEMENT)
 
 
+def broker_account(params) -> bool:
+    """Whether a broker has account rules (design 0037, phase 1: flag bit 11)."""
+    return bool(broker_flags(params) & FLAG_ACCOUNT)
+
+
 def broker_fill_bar(params) -> bool:
     """Whether a broker's brackets act on their entry's fill bar (design 0036, D6: the management block's first
     param)."""
@@ -3206,9 +3238,10 @@ def series_kinds(params) -> tuple:
     return tuple((float(params[at + 2 * j]), float(params[at + 2 * j + 1])) for j in range(4))
 
 
-def series_arg_count(params) -> int:
-    """The series block's args: one per series field, and `t` with a timetable."""
-    kinds = [k for k, _ in series_kinds(params)]
+def series_arg_count(kinds) -> int:
+    """The series block's args from its fields' kinds (``series_kinds``' first items): one per series field, and
+    `t` with a timetable."""
+    kinds = list(kinds)
     return sum(k in (1.0, 2.0) for k in kinds) + (1 if SERIES_TIMETABLE in kinds else 0)
 
 
@@ -3219,7 +3252,10 @@ def broker_blocks(params) -> dict:
     for bit in FLAG_ORDER:
         if flags & bit:
             out[bit] = (p, a)
-            if bit != FLAG_COST_SERIES:
+            if bit == FLAG_COST_SERIES:  # design 0039: its args are counted from its own params' kinds
+                n_args = series_arg_count(float(params[p + 2 + 2 * j]) for j in range(4))
+                p, a = p + BLOCK_PARAMS[bit], a + n_args
+            else:
                 p, a = p + BLOCK_PARAMS[bit], a + BLOCK_ARGS[bit]
     return out
 
@@ -3239,10 +3275,13 @@ def broker_two_exits(params) -> bool:
     broker with margin (design 0022, D14: a reversal at the open and a
     liquidation of the new position intrabar), or a reversing broker whose
     brackets act on the fill bar (design 0036, D6: a reversal at the open and
-    a stop or target of the new position intrabar)."""
+    a stop or target of the new position intrabar), or a reversing broker
+    with account rules (design 0037, D13: a reversal at the open, then an
+    `account` or `flat_time` flatten of the new position)."""
     reverse = float(params[0]) == 1.0
     return ((reverse and float(params[14]) != 0.0) or broker_capacity(params)
-            or (reverse and broker_margin(params)) or (reverse and broker_fill_bar(params)))
+            or (reverse and broker_margin(params)) or (reverse and broker_fill_bar(params))
+            or (reverse and broker_account(params)))
 
 
 def broker_output_names(params) -> tuple:
@@ -3265,13 +3304,15 @@ def broker_output_names(params) -> tuple:
     if broker_cost_series(params):
         names += tuple(n for n, (k, _) in zip(COST_VALUE_NAMES, series_kinds(params)) if k != 0.0)
         names += COST_COUNT_NAMES
+    if broker_account(params):
+        names += ACCOUNT_OUTPUT_NAMES
     return names
 
 
 def broker_outputs(params) -> int:
     """The broker's output count: 15 or 18 (two exit slots), plus 4 with capacity, 5 with margin, 4 with
     financing, 3 with entry orders, one per slot (2 or 3) with a cost bit (3 more with capacity too), 2 with trade
-    management, then with cost series one per field it gives and 3 counts."""
+    management, then with cost series one per field it gives and 3 counts, and 16 with account rules."""
     if not broker_flags(params):
         return TWO_EXIT_OUTPUTS if broker_two_exits(params) else ONE_EXIT_OUTPUTS
     return len(broker_output_names(params))
@@ -3280,15 +3321,18 @@ def broker_outputs(params) -> int:
 def after_entry_mask(reasons):
     """``after_entry`` on an array of exit reasons."""
     import numpy as np
-    return np.isin(np.asarray(reasons, dtype=float), (CLOSE, LIQUIDATION, STOP, TARGET))
+    return np.isin(np.asarray(reasons, dtype=float), (CLOSE, LIQUIDATION, STOP, TARGET, ACCOUNT_EXIT, FLAT_TIME))
 
 
 def after_entry(reason) -> bool:
     """Whether an exit in slot 1 comes after the bar's entry (design 0022, §3.2): a market-on-close, which fills
     at the close, a liquidation, which (in a bar with an entry) is always of the new position, or a stop or a
     target, which in a bar with an entry can only be a fill-bar bracket (design 0036, D6: without it brackets
-    never act on an entry's bar, and a reversal puts `reverse` in slot 1)."""
-    return reason == CLOSE or reason == LIQUIDATION or reason == STOP or reason == TARGET
+    never act on an entry's bar, and a reversal puts `reverse` in slot 1), or an `account` or `flat_time` flatten
+    (design 0037: in a bar with an entry, only of the new position; a forced flatten at the open refuses the bar's
+    entry, and a reversal puts `reverse` in slot 1)."""
+    return (reason == CLOSE or reason == LIQUIDATION or reason == STOP or reason == TARGET or reason == ACCOUNT_EXIT
+            or reason == FLAT_TIME)
 
 
 def tv_exit_fill(side, o, h, l, stop, target, ticked=False):
@@ -3328,28 +3372,41 @@ def path_exit(side, path, seg, start, stop, target, high=None):
     the walk along the path; testing each extreme against its own level also keeps ``tv_exit_fill``'s rule for a
     bar whose high is below its low. From the open (segment 0) the close never decides, and it is
     ``tv_exit_fill``. Returns (price, reason) or (None, 0.0)."""
+    fill, why, _ = path_exit_at(side, path, seg, start, stop, target, high)
+    return fill, why
+
+
+def path_exit_at(side, path, seg, start, stop, target, high=None):
+    """``path_exit`` with the point of ``path`` where the exit happens: (price, reason, k), ``k`` 0 at ``start``
+    (a level already passed there) or the point after it that reaches the level; (None, 0.0, None) for none."""
     has_s, has_t = not (_isnan(stop) or math.isinf(stop)), not (_isnan(target) or math.isinf(target))
     if side > 0:
         if has_s and start <= stop:
-            return start, STOP
+            return start, STOP, 0
         if has_t and start >= target:
-            return start, TARGET
+            return start, TARGET, 0
     else:
         if has_s and start >= stop:
-            return start, STOP
+            return start, STOP, 0
         if has_t and start <= target:
-            return start, TARGET
+            return start, TARGET, 0
     if high is None:
         high = 1 if path[1] >= path[2] else 2
     for k in range(seg + 1, 4):
         b = path[k]
-        # the target's extreme (a long's high, a short's low); the close is reached moving away from the last one
-        if ((k == high) if k < 3 else (high != 2)) == (side > 0):
+        if path_favourable(k, high, side):
             if has_t and ((b >= target) if side > 0 else (b <= target)):
-                return target, TARGET
+                return target, TARGET, k
         elif has_s and ((b <= stop) if side > 0 else (b >= stop)):
-            return stop, STOP
-    return None, 0.0
+            return stop, STOP, k
+    return None, 0.0, None
+
+
+def path_favourable(k, high, side) -> bool:
+    """Whether point ``k`` (1 to 3) of a path whose high is point ``high`` (1 or 2) is a favourable point for a
+    position on ``side``: the target's extreme (a long's high, a short's low), or the close when the last leg
+    moves away from the other extreme (in the position's favour)."""
+    return ((k == high) if k < 3 else (high != 2)) == (side > 0)
 
 
 def path_best(side, path, seg, start):
@@ -3492,8 +3549,9 @@ class Broker:
         flags = broker_flags(params)
         if flags & FLAG_RESERVED or flags & ~FLAG_KNOWN:
             raise ValueError(f"broker flag word {flags}: only bits 0 (capacity, design 0021), 2 (margin) and 3 "
-                             "(financing, design 0022), 7 (entry orders, design 0036) and 8 (percent costs, design "
-                             "0039) are supported")
+                             "(financing, design 0022), 7 (entry orders, design 0036), 8 (percent costs, design "
+                             "0039), 9 (trade management, design 0036), 10 (cost series, design 0039) and 11 "
+                             "(account rules, design 0037) are supported")
         self.capacity = bool(flags & FLAG_CAPACITY)
         self.management = bool(flags & FLAG_MANAGEMENT)
         self.margin = bool(flags & FLAG_MARGIN)
@@ -3659,6 +3717,12 @@ class Broker:
         self.trail_d = NAN
         self.floor = NAN
         self.o_best = names.index("best_price") if self.management else -1
+        # design 0037, phase 1: account rules (§5.1), and the bar's path, which they need on every bar
+        self.acct = bool(flags & FLAG_ACCOUNT)
+        self.o_acct = names.index("eval_state") if self.acct else -1
+        if self.acct:
+            at, self.a_arg = self.blocks[FLAG_ACCOUNT]
+            self._init_account([float(x) for x in params[at:at + BLOCK_PARAMS[FLAG_ACCOUNT]]], float(capital))
 
     def _price(self, px):
         return ticks_to_price(px, *self.tick) if self.tick else px
@@ -4088,6 +4152,8 @@ class Broker:
         """Fill the pending entry at ``raw`` (before costs). A capacity broker
         fills what the budget of ``W`` allows and cancels the rest (D4)."""
         px, valid, stop, q, adverse = self._request(side, raw)
+        if self.acct and valid:  # design 0037, D7: the contract limit, then margin, then capacity
+            q = self._contract_cut(q)
         if self.margin and valid and not _isnan(q):
             q = self._margin_cut(q, px, out)  # design 0022, §3.3: after the size, before the volume cap
         if self.capacity and valid:
@@ -4109,6 +4175,9 @@ class Broker:
             self.cash = self.cash - comm
             self.qty, self.avg, self.entry_comm = q, fill, comm
             self.pinned = False
+            if self.acct:  # design 0037, D6: an entry fill counts toward the day's trades and trading days
+                self.trades = self.trades + 1.0
+                self._filled()
             if self.management:  # design 0036, phase 2: the trade's own state starts at its fill
                 self.best, self.floor, self.trail_d = NAN, NAN, self.pend_stop
                 self.trail_on = self.trail and self.act_mode == 0.0
@@ -4184,6 +4253,8 @@ class Broker:
             self.cash = 0.0
         if self.capacity:
             out[19 if slot == 5 else 20] = q
+        if self.acct:
+            self._filled()
         if self.costbits:
             out[self.o_adverse + (1 if slot == 5 else 2)] = adverse
         if self.o_impact >= 0:
@@ -4228,6 +4299,11 @@ class Broker:
                 if k != 0.0:
                     out.append(self.v_bar[j] * 100.0 if j >= 2 else self.v_bar[j])
             out += [0.0, 0.0, 0.0]  # cost_held, cost_unseen, cost_stale
+        if self.acct:  # design 0037: the evaluation's outputs
+            self._acct_scratch()
+            if (_isnan(o) or _isnan(h) or _isnan(l) or _isnan(c)) and not _isnan(args[self.a_arg]):
+                self.last_t = args[self.a_arg]  # a row without prices: the next bar's entries are decided from it
+            out += self._account_outputs(NAN)
         self.exits = 0
         if _isnan(o) or _isnan(h) or _isnan(l) or _isnan(c):
             out[9] = 1.0 if self.pend_exit else 0.0
@@ -4250,18 +4326,29 @@ class Broker:
             self.u, self.due = 0.0, False
         self.closed_slot, self.liquidated = -1, False
         u_open = self.qty  # design 0022 (D10): the position after the open's fills
+        t_acct = NAN
+        if self.acct:  # design 0037, §3.2 step 0: the evaluation's start or a new day, then a forced flatten
+            t_acct = args[self.a_arg]
+            self._account_roll(t_acct)
+            if self._forced_open(o, t_acct, out):
+                u_open = 0.0
 
         # 1. the open, then intrabar
         brackets = False
         start = o  # design 0022: where the path after the fills starts (a limit filled inside the bar: there)
         # design 0036, phase 2: the bar's intrabar path, and the segment of it where this bar's entry filled (-1: no
         # entry filled on this bar)
-        path = tv_path(o, h, l, c, bool(self.tick)) if self.management else ()
+        path = tv_path(o, h, l, c, bool(self.tick)) if self.management or self.acct else ()
         seg = -1
         if self.pend != 0.0 and not self._rests():
             side = self.pend
+            held = self.qty != 0.0
             closed = self.qty == 0.0 or self._close(o, REVERSE, out, *self._w(w_open))
-            if closed and self.qty == 0.0:
+            if self.acct and held and closed:  # design 0037: a breach on the closing leg cancels the new leg (D5)
+                self._post_fill(o)
+            if self.acct and closed and self.qty == 0.0 and (self.pend == 0.0 or self._refuse_entry(t_acct)):
+                self.pend = 0.0
+            elif closed and self.qty == 0.0:
                 self._open(side, o, out, *self._w(w_open))
                 seg = 0
             else:
@@ -4278,17 +4365,24 @@ class Broker:
         elif self.pend != 0.0 and self.qty == 0.0:  # a resting entry: a limit, a stop or a stop-limit
             side = self.pend
             raw = self._rest_fill(o, h, l)
+            if self.acct and not _isnan(raw) and self._refuse_entry(t_acct):
+                raw = NAN  # design 0037: it stays resting, and fills only once entries are allowed again
             w = w_open if raw == o else w_bar  # at the open on a gap (the open reference), else the bar's volume
             if not _isnan(raw):
                 self._open(side, raw, out, *self._w(w))
-                seg = 0 if raw == o or not self.management else path_segment(path, raw)
+                seg = 0 if raw == o or not (self.management or self.acct) else path_segment(path, raw)
                 if raw == o:  # filled at the open; a limit filled inside the bar holds nothing across it (D10)
                     u_open = self.qty
                 else:
                     start = raw  # its position exists from the limit on: the level's path starts there
         elif self.pend_exit and self.qty != 0.0:
-            self._close(o, REST if resting else EXIT, out, *self._w(w_open))
+            if self._close(o, REST if resting else EXIT, out, *self._w(w_open)) and self.acct:
+                self._post_fill(o)
             u_open = self.qty
+        elif self.qty != 0.0 and self.acct:  # design 0037: the brackets with the account level on the path
+            brackets = True
+            u_open, _ = self._account_bar(_AcctBar(o, h, l, out, w_open, w_bar), _Walk(path, 0, o), u_open, True,
+                                          False)
         elif self.qty != 0.0:  # brackets: never on the bar the entry filled (the branches above)
             brackets = True
             side = 1.0 if self.qty > 0.0 else -1.0
@@ -4306,7 +4400,15 @@ class Broker:
                 else:
                     # a gap through the level fills at the open; a level crossed inside the bar, at the level
                     self._close(fill, why, out, *self._w(w_open if fill == o else w_bar))
-        if self.fill_bar and seg >= 0 and self.qty != 0.0:
+        if self.acct:
+            if not brackets and self.qty != 0.0:  # D2: the account level acts on the fill bar too
+                # with `path="worst"` the walk may take the other order: the rest of the bar (the best price since
+                # the fill) follows it
+                u_open, walk = self._account_bar(_AcctBar(o, h, l, out, w_open, w_bar), _Walk(path, max(seg, 0), start),
+                                                 u_open, False, self.fill_bar and seg >= 0)
+                if seg >= 0:
+                    path, seg = walk.path, walk.seg
+        elif self.fill_bar and seg >= 0 and self.qty != 0.0:
             # design 0036, D6: the brackets act on the rest of the fill bar's path, from the fill on
             u_open = self._fill_bar_exits(path, seg, start, o, h, l, out, w_open, w_bar, u_open)
         elif self.margin and not brackets and self.qty != 0.0:
@@ -4326,13 +4428,28 @@ class Broker:
         moc = not _isnan(on_close) and on_close != 0.0
         if moc and self.qty != 0.0:
             self.v_fill = self.v_close
-            self._close(c, CLOSE, out, *self._w(w_bar, delist))  # a delisting close is forced (D7)
+            closed = self._close(c, CLOSE, out, *self._w(w_bar, delist))  # a delisting close is forced (D7)
             self.v_fill = self.v_bar
+            if closed and self.acct:
+                self._post_fill(c)
+        if self.acct:  # design 0037, §3.2 step 3: the flat-by flatten at this close, at the close's costs
+            if self.series:
+                self.v_fill = self.v_close if self.moc else self._field_values(args, True)
+            self._flat_close(c, t_acct, out)
+            if self.series:
+                self.v_fill = self.v_bar
 
         # design 0022, §3.2 step 4: financing, charged at the close
         if self.financing:
             fa = self.blocks[FLAG_FINANCING][1]
             self._financing(args[fa], u_open, c, args[fa + 1], args[fa + 2], out)
+        if self.acct:  # design 0037, §3.2 steps 3 and 4: equity at the close, then the day's close
+            equity_c = self._equity_at(c)
+            self._close_check(equity_c)
+            if (self._started() and not self.day_closed and not _isnan(t_acct)
+                    and t_acct + self.a_bar >= self.day_end):
+                self._close_day(equity_c)
+            self.last_eq = equity_c
 
         # 3. the rest (design 0021, D5): an exit due on this bar, or a rest that was pending, that left a
         # position carries it to the next open, with the brackets off and no new entry until flat
@@ -4418,9 +4535,15 @@ class Broker:
                     and self._cost_refused(out):
                 pass  # design 0039, D4: no entry without a valid cost, nor with one older than max_age
             elif resting_type:  # a limit, stop or stop-limit rests even while in a position, and fills once flat
-                self._place_rest(side, limit_in, args, out, stop_in, target_in)
+                if self._placing(True):
+                    self._place_rest(side, limit_in, args, out, stop_in, target_in)
             elif held == 0.0 or (self.policy == 1.0 and held != side):
-                self.pend, self.pend_stop, self.pend_target = side, stop_in, target_in
+                if self._placing(False):
+                    self.pend, self.pend_stop, self.pend_target = side, stop_in, target_in
+                elif held != 0.0 and self._armed():
+                    # design 0037: a reversal whose new leg the account rules refuse still closes the position, as a
+                    # market exit at the next open (the trade limit: a pause or the flat window has flattened it)
+                    self.pend_exit = True
         if (self.financing and self.pend < 0.0 and self._rests()
                 and _isnan(args[self.blocks[FLAG_FINANCING][1] + 1])):
             # a short limit resting from an earlier bar can't fill while the instrument isn't borrowable (D9): the
@@ -4448,6 +4571,8 @@ class Broker:
             out[self.o_entry_stop], out[self.o_entry_stop + 1] = self.pend_trigger, self._bars_left()
         if self.management:
             out[self.o_best], out[self.o_best + 1] = self.best, self.floor
+        if self.acct:
+            out[self.o_acct:self.o_acct + len(ACCOUNT_OUTPUT_NAMES)] = self._account_outputs(equity)
         return out
 
     def _fill_bar_exits(self, path, seg, start, o, h, l, out, w_open, w_bar, u_open):
@@ -4456,6 +4581,19 @@ class Broker:
         both extremes count): where that rule liquidates but the path never reaches the level after the fill,
         the liquidation wins; otherwise the earlier level on the path does, a stop at the level winning a tie.
         Returns the position held across the bar (0 when the exit filled at the open)."""
+        fill, why = self._fill_bar_decide(path, seg, start, h, l)
+        if fill is None:
+            return u_open
+        at_open = start == o and fill == o
+        w = w_open if at_open else w_bar
+        if why == LIQUIDATION:
+            self._liquidate(fill, out, w)
+        else:
+            self._close(fill, why, out, *self._w(w))
+        return 0.0 if at_open else u_open
+
+    def _fill_bar_decide(self, path, seg, start, h, l):
+        """``_fill_bar_exits``' choice, ``(fill, reason)`` or ``(None, 0.0)``, without filling it."""
         side = 1.0 if self.qty > 0.0 else -1.0
         ticked = bool(self.tick)
         hi = 1 if path[1] == h else 2  # where the bar's high is on the path
@@ -4472,15 +4610,7 @@ class Broker:
             fill, why = path_exit(side, path, seg, start, stop, self.target, hi)
             if fill is not None and why == STOP and is_liq:
                 why = LIQUIDATION
-        if fill is None:
-            return u_open
-        at_open = start == o and fill == o
-        w = w_open if at_open else w_bar
-        if why == LIQUIDATION:
-            self._liquidate(fill, out, w)
-        else:
-            self._close(fill, why, out, *self._w(w))
-        return 0.0 if at_open else u_open
+        return fill, why
 
     # --- design 0036, phase 1: stop and stop-limit entries, expiry and cancel ----------
     def _rests(self) -> bool:
@@ -4556,6 +4686,550 @@ class Broker:
         self.liquidated = True
         self.pend_exit = False
 
+    # --- design 0037, phase 1: account rules (§3) --------------------------------------------
+    def _init_account(self, p, capital):
+        """The account block's params (``ACCOUNT_PARAMS``), checked, and the evaluation's state before its start."""
+        (self.a_start, tid, self.flat_kind, self.flat_value, self.daily, basis, dfails, self.dd, trail, self.lock,
+         path, self.a_target, self.min_days, self.max_share, self.max_trades, self.max_contracts, on_pass,
+         self.a_bar) = p
+
+        def amount(x):
+            return _isnan(x) or (0.0 < x < math.inf)
+
+        def whole(x, lo=0.0):
+            return lo <= x < MAX_TICKS and x == math.floor(x)
+
+        ok = ((self.a_start == -math.inf or abs(self.a_start) < math.inf) and whole(tid)
+              and self.flat_kind in (0.0, 1.0, 2.0) and 0.0 <= self.flat_value < math.inf
+              and (self.flat_kind != 1.0 or self.flat_value < DAY_US) and amount(self.daily) and basis in (0.0, 1.0)
+              and dfails in (0.0, 1.0) and amount(self.dd) and trail in (0.0, 1.0, 2.0) and path in (0.0, 1.0)
+              and amount(self.a_target) and whole(self.min_days)
+              and (_isnan(self.max_share) or 0.0 < self.max_share <= 1.0) and whole(self.max_trades)
+              and self.max_contracts > 0.0 and on_pass in (0.0, 1.0) and whole(self.a_bar, 1.0)
+              and (self.lock == math.inf or (abs(self.lock) < math.inf
+                                             and (_isnan(self.dd) or self.lock >= capital - self.dd))))
+        if not ok:
+            raise ValueError(f"broker: invalid account rules block {p}")
+        if self.capacity:
+            raise ValueError(f"{ACCOUNT_CAPACITY} ({ACCOUNT_CAPACITY_WHY})")
+        from .calendars import get_table, zone
+        self.a_table = get_table(int(tid))
+        self.a_zone = zone(self.a_table.calendar.tz)
+        self.realized, self.daily_fails, self.a_trail = basis == 1.0, dfails == 1.0, trail
+        self.worst, self.cont = path == 1.0, on_pass == 1.0
+        self.ev_state, self.ev_day = S_WAIT, 0.0
+        self.day_end = self.day_start = self.day_cash = self.a_S = self.peak = self.last_eq = self.flat_at = NAN
+        self.trades = self.tdays = 0.0
+        self.best_day = -math.inf
+        self.day_closed = self.filled_today = self.force_pend = self.passed_once = False
+        self.a_cursor, self.cursor_t, self.last_t = None, NAN, NAN
+        self.a_blocked = False
+        self._acct_scratch()
+
+    def _acct_scratch(self):
+        """This bar's counts and marks (outputs, reset at each step)."""
+        self.a_refused = self.a_cut = self.a_amb = self.a_gap = self.a_event = 0.0
+        self.a_low, self.a_fill = math.inf, NAN
+
+    def _started(self) -> bool:
+        return self.ev_state != S_WAIT
+
+    def _trading(self) -> bool:
+        """Whether entries may be placed and filled: active (after a pass with ``on_pass="continue"`` too)."""
+        return self.ev_state == S_ACTIVE
+
+    def _armed(self) -> bool:
+        """Whether the rules watch the account: from the start until a failure or a pass that stops it."""
+        return self.ev_state == S_ACTIVE or self.ev_state == S_PAUSED
+
+    def _equity_at(self, px) -> float:
+        return self.cash + (self._money_move(self.qty, px) if self.qty != 0.0 else 0.0)
+
+    def _T(self, peak=None) -> float:
+        """The drawdown threshold (D4): ``S - D`` for ``trail="none"``, else ``min(peak - D, lock)``."""
+        if _isnan(self.dd):
+            return NAN
+        if self.a_trail == 0.0:
+            return self.a_S - self.dd
+        return min((self.peak if peak is None else peak) - self.dd, self.lock)
+
+    def _F(self, shown=False) -> float:
+        """The daily floor (D3): the day's starting equity less the limit, NaN without a daily rule. With
+        ``basis="realized"`` the floor is on the cash (the cash at the day's roll less the limit) and has no level
+        on the path: NaN, unless ``shown`` (the ``daily_floor`` output)."""
+        if _isnan(self.daily) or (self.realized and not shown):
+            return NAN
+        return (self.day_cash if self.realized else self.day_start) - self.daily
+
+    def _a_level(self, H) -> float:
+        """§3.3: the price at which equity meets ``H`` with the position, average and cash now, ``avg + (H - cash) /
+        (u * pv)``; on a tick grid rounded against the trader (up for a long, down for a short), a level beyond
+        the grid always reached on the side the position fears and never on the other; NaN: no level."""
+        if self.qty == 0.0 or _isnan(H):
+            return NAN
+        level = self._price(self.avg) + (H - self.cash) / (self.qty * self.pv)
+        if not (level > -math.inf and level < math.inf):
+            return NAN
+        if not self.tick:
+            return level
+        up = self.qty > 0.0
+        n = level_to_ticks(level, self.tick[0], self.tick[1], up)
+        if _isnan(n):
+            return NAN
+        if n > MAX_TICKS:
+            return float(MAX_TICKS) if up else NAN
+        if n < -MAX_TICKS:
+            return NAN if up else -float(MAX_TICKS)
+        return n
+
+    def _a_nearer(self, T):
+        """(the account level, its rule): the nearer of ``A(F)`` and ``A(T)``, the drawdown at a tie (§3.3)."""
+        a_f, a_t = self._a_level(self._F()), self._a_level(T)
+        if _isnan(a_f):
+            return a_t, EV_DRAWDOWN
+        if _isnan(a_t):
+            return a_f, EV_DAILY
+        if (a_f > a_t) if self.qty > 0.0 else (a_f < a_t):
+            return a_f, EV_DAILY
+        return a_t, EV_DRAWDOWN
+
+    def _reached(self, equity, exit_fill=False) -> float:
+        """The rule ``equity`` reaches (``EV_DRAWDOWN`` first), 0 for none; with ``basis="realized"`` the daily rule
+        is checked on the cash at exit fills only, and never again on a day it has paused."""
+        if not _isnan(self.dd) and equity <= self._T():
+            return EV_DRAWDOWN
+        if not _isnan(self.daily) and self.ev_state != S_PAUSED:  # a paused day's limit has already acted
+            if self.realized:
+                if exit_fill and self.cash - self.day_cash <= -self.daily:
+                    return EV_DAILY
+            elif equity <= self._F():
+                return EV_DAILY
+        return 0.0
+
+    def _event(self, code) -> None:
+        """Records the bar's decisive event: a failure over a pass over a daily pause."""
+        def rank(c):
+            if c == EV_DRAWDOWN or (c == EV_DAILY and self.daily_fails):
+                return 3
+            return 2 if c == EV_PASS else (1 if c == EV_DAILY else 0)
+        if rank(code) > rank(self.a_event):
+            self.a_event = code
+
+    def _breach(self, rule) -> None:
+        """D5: a drawdown (or a daily loss with ``fails=True``) fails the evaluation for good, a daily loss pauses
+        it for the rest of the day; resting and pending entries are cancelled, and a pending exit dropped (the
+        caller flattens)."""
+        self._event(rule)
+        if rule == EV_DRAWDOWN or self.daily_fails:
+            self.ev_state = S_FAILED
+        elif self.ev_state != S_FAILED:
+            self.ev_state = S_PAUSED
+        self._drop_rest()
+        self.pend_exit = False
+
+    def _post_fill(self, raw, exit_fill=True) -> None:
+        """§3.2 step 2: after an exit fill, the equity (marked at the fill's price before costs) is checked against
+        the thresholds; a breach is recorded (the account is flat after an exit)."""
+        if not self._armed():
+            return
+        equity = self._equity_at(raw)
+        self.a_low = min(self.a_low, equity)
+        if self.a_trail == 2.0:
+            self.peak = max(self.peak, equity)
+        rule = self._reached(equity, exit_fill)
+        if rule:
+            self._breach(rule)
+
+    def _entry_blocked(self) -> bool:
+        """§3.2 step 5 (D6): whether no entry can fill on the next bar, decided at the last row (``last_t``: this
+        close, or a later row without prices) from what it knows: the evaluation not running (before its start,
+        failed, or passed with ``on_pass="stop"``), or, unless that row's bar reaches the day's end (the next row
+        then starts a new day), the day paused, today's entries at ``max_trades_per_day``, or the next bar, which
+        starts at that row's end at the earliest, ending after the day's flat-by instant. A function of the
+        state, so the next step reads it again before its day roll (``a_blocked``)."""
+        if not self._armed():
+            return True
+        if self.day_closed or self.last_t + self.a_bar >= self.day_end:
+            return False
+        return (self.ev_state == S_PAUSED or (self.max_trades != 0.0 and self.trades >= self.max_trades)
+                or self.last_t + 2.0 * self.a_bar > self.flat_at)
+
+    def _placing(self, resting) -> bool:
+        """§3.2 step 5: whether this close's entry request is placed: always without account rules. With them,
+        nothing is placed before the start or once the evaluation is over (failed, or passed with
+        ``on_pass="stop"``), and nothing is counted. A market entry is refused while ``_entry_blocked``, so the
+        live intents never show an entry the next bar would refuse; a resting entry while the day is paused (a
+        pause cancels resting entries), unless this bar closed the day: in the flat window or at the trade limit
+        it rests, and fills only once entries are allowed again. A refusal is counted (W0959)."""
+        if not self.acct:
+            return True
+        if not self._armed():
+            return False
+        refused = (self.ev_state == S_PAUSED and not self.day_closed) if resting else self._entry_blocked()
+        if refused:
+            self.a_refused = 1.0
+        return not refused
+
+    def _account_outputs(self, equity) -> list:
+        """The account block's outputs (``ACCOUNT_OUTPUT_NAMES``) with the state now and the bar's ``equity`` at the
+        close (NaN on a bar without prices)."""
+        started = self._started()
+        level = NAN
+        if self._armed() and self.qty != 0.0:
+            level, _ = self._a_nearer(self._T())
+        pnl = equity - self.day_start if started else NAN
+        low = min(self.a_low, equity) if started and not _isnan(equity) else NAN
+        flat_at = self.flat_at if started and self.flat_kind != 0.0 else NAN
+        left = max(self.max_trades - self.trades, 0.0) if started and self.max_trades != 0.0 else NAN
+        return [self.ev_state, self.ev_day, pnl, self._F(True) if started else NAN, self._T() if started else NAN,
+                level, self.a_refused, self.a_cut, self.a_amb, self.a_gap, self.a_event, low, self.a_fill,
+                1.0 if self._entry_blocked() else 0.0, flat_at, left]
+
+    def _contract_cut(self, q):
+        """D6: an entry larger than ``max_contracts`` is cut to it, toward zero, and counted (W0960)."""
+        if abs(q) > self.max_contracts:
+            self.a_cut = 1.0
+            return math.copysign(self.max_contracts, q)
+        return q
+
+    def _filled(self) -> None:
+        """A fill makes today a trading day (``min_days``)."""
+        if self._started() and not self.filled_today:
+            self.filled_today = True
+            self.tdays = self.tdays + 1.0
+
+    def _refuse_entry(self, t) -> bool:
+        """§3.2 step 1: an entry fill on the bar at ``t`` is refused (and counted, W0959) when the last close blocked
+        entries (``_entry_blocked``: a resting entry placed earlier, which stays resting), and, as the backstop of
+        that decision, when what the close couldn't know refuses it: the account no longer trades (a breach on
+        a reversal's closing leg at this open), this bar ends after today's flat-by instant (a row later than the
+        close expected, or the first row of a day already in its flat window), or today's entries are at
+        ``max_trades_per_day``."""
+        if (not self.a_blocked and self._trading() and not (t + self.a_bar > self.flat_at)
+                and not (self.max_trades != 0.0 and self.trades >= self.max_trades)):
+            return False
+        if self._armed():  # once the evaluation is over, nothing is counted (as at step 5)
+            self.a_refused = 1.0
+        return True
+
+    def _day_of(self, t):
+        """The row's day: the session of the calendar table holding ``t``, or the next one for a row between
+        sessions (a break, a holiday): ``(start, end)``."""
+        tab = self.a_table
+        if not tab.contains(t):
+            from .calendars import range_error
+            raise range_error("t", None, t, tab)
+        cur = tab.locate(t) if self.a_cursor is None else tab.advance(self.a_cursor, t)
+        self.a_cursor, self.cursor_t = cur, t
+        start, end, _, _ = tab.bucket(cur)
+        return start, end
+
+    def _flat_instant(self, start, end) -> float:
+        """The day's flat-by instant (D6): ``before_close(d)``, the session's end less ``d``; ``"HH:MM"``, the first
+        instant of the session at that local time in the calendar's zone, at most the session's end; +inf
+        without ``flat_by``."""
+        if self.flat_kind == 0.0:
+            return math.inf
+        if self.flat_kind == 2.0:
+            return end - self.flat_value
+        from .calendars import next_local_time
+        return float(min(float(next_local_time(start, self.flat_value, self.a_zone)), end))
+
+    def _new_day(self, start, end, equity) -> None:
+        """§3.2 step 0: a new day starts from ``equity``, the equity at the last stepped close."""
+        self.day_end, self.day_start, self.day_cash = end, equity, self.cash
+        self.trades = 0.0
+        if self.ev_state == S_PAUSED:
+            self.ev_state = S_ACTIVE
+        self.ev_day = self.ev_day + 1.0
+        self.filled_today = self.day_closed = False
+        self.flat_at = self._flat_instant(start, end)
+
+    def _close_day(self, equity) -> None:
+        """§3.2 step 4 on the day's closing equity: the end-of-day peak, the best day, and the pass conditions (a
+        paused account passes too, and with ``on_pass="continue"`` stays paused for the rest of the day)."""
+        pnl = equity - self.day_start
+        self.best_day = max(self.best_day, pnl)
+        if self.a_trail == 1.0:
+            self.peak = max(self.peak, equity)
+        self.day_closed = True
+        if _isnan(self.a_target) or not self._armed() or self.qty != 0.0:
+            return
+        profit = self.cash - self.a_S
+        if not (profit >= self.a_target and self.tdays >= self.min_days):
+            return
+        if not _isnan(self.max_share) and not self.best_day <= self.max_share * profit:
+            return
+        if not self.passed_once:
+            self.passed_once = True
+            self._event(EV_PASS)
+        if not self.cont:
+            self.ev_state = S_PASSED
+            self._drop_rest()
+            self.pend_exit = False
+
+    def _account_roll(self, t) -> None:
+        """§3.2 step 0 on a stepped row: the evaluation's start, or a new day (closing a day its own row didn't).
+        First, the last close's decision on entries for this bar (``_entry_blocked``), from the state it left."""
+        if _isnan(t):
+            return
+        self.a_blocked = self._entry_blocked()
+        self.last_t = t
+        if self.ev_state == S_WAIT:
+            if not t >= self.a_start:
+                return
+            start, end = self._day_of(t)
+            self.a_S = self.cash
+            self.ev_state = S_ACTIVE
+            self.peak = self.a_S
+            self._new_day(start, end, self.a_S)
+            return
+        start, end = self._day_of(t)
+        if end != self.day_end:
+            if not self.day_closed:
+                self._close_day(self.last_eq)
+            self._new_day(start, end, self.last_eq)
+
+    def _forced_open(self, o, t, out) -> bool:
+        """§3.2 step 0 / D6: a forced flatten at the open, before any entry: a breach pending from the last close or
+        from a flatten that couldn't fill (``account``), else a position on a bar that ends after today's flat-by
+        instant (``flat_time``, W0962). Returns whether one filled; an ``account`` flatten whose ticked price
+        overflows is tried again at the next open."""
+        if self.qty == 0.0 or _isnan(t):
+            self.force_pend = False
+            return False
+        if self.force_pend:
+            reason = ACCOUNT_EXIT
+        elif t + self.a_bar > self.flat_at:
+            reason, self.a_gap = FLAT_TIME, 1.0
+        else:
+            return False
+        self.force_pend = False
+        if not self._close(o, reason, out):
+            self.force_pend = reason == ACCOUNT_EXIT
+            return False
+        self.a_fill = o
+        self.pend_exit = False
+        self._post_fill(o)
+        return True
+
+    def _flat_close(self, c, t, out) -> None:
+        """§3.2 step 3: the position is flattened at this close if the next bar would end after the flat-by instant
+        (``flat_time``, forced)."""
+        if self.qty == 0.0 or _isnan(t) or not (t + 2.0 * self.a_bar > self.flat_at):
+            return
+        if self._close(c, FLAT_TIME, out):
+            self.a_fill = c
+            self.pend_exit = False
+            self._post_fill(c)
+
+    def _close_check(self, equity) -> None:
+        """§3.2 step 3: equity at the close (after financing) against the thresholds; a breach with a position open
+        is flattened at the next open (forced)."""
+        if not self._armed():
+            return
+        if self.a_trail == 2.0:
+            self.peak = max(self.peak, equity)
+        rule = self._reached(equity)
+        if rule:
+            self._breach(rule)
+            self.force_pend = self.qty != 0.0
+
+    # the intrabar walk: the bar's path with the account level among the exits (§3.3, §3.4, D7). A walk is
+    # (path, seg, start): the bar's path, and the position's start on it (the open on segment 0, or an intrabar
+    # fill's price on the segment where it filled)
+    @staticmethod
+    def _passed(side, x, level) -> bool:
+        """Whether price ``x`` is at or beyond the adverse ``level`` (False for no level)."""
+        return (x <= level) if side > 0.0 else (x >= level)
+
+    def _account_event(self, side, walk, hi):
+        """The account level's first reach on the walk: ``(fill, k, rule, level, updates)`` with ``k`` the point (0
+        at the start), or ``(None, None, 0.0, NaN, updates)``; ``updates`` the equities at the favourable points
+        passed before it (an intraday trail's peak). Unlike a bracket's, the level moves along the path: on each
+        segment it is the threshold in force before the segment's favourable end (§3.4), and a level an intraday
+        trail raised at or beyond a segment's start fills there."""
+        path, seg, start = walk
+        peak = self.peak
+        updates = []
+        level, rule = self._a_nearer(self._T(peak))
+        if self._passed(side, start, level):
+            return start, 0, rule, level, updates
+        for k in range(seg + 1, 4):
+            x = path[k]
+            if path_favourable(k, hi, side):
+                if self.a_trail == 2.0:
+                    e = self._equity_at(x)
+                    updates.append((k, e))
+                    if e > peak:
+                        peak = e
+                        level, rule = self._a_nearer(self._T(peak))
+                continue
+            a = start if k == seg + 1 else path[k - 1]
+            if self._passed(side, a, level):
+                return a, k, rule, level, updates
+            if self._passed(side, x, level):
+                return level, k, rule, level, updates
+        return None, None, 0.0, NAN, updates
+
+    def _base_exit(self, side, bar, walk, hi, brackets, fill_bar):
+        """The bar's exit by the broker's own rules, without the account level: ``(fill, reason, level, k)`` or
+        ``(None, 0.0, NaN, None)``, ``level`` the stop, target or liquidation level that filled and ``k`` the point
+        of the walk's path where it happens (0 at the start). ``brackets``: a position held from before, its
+        stop and target from the open (``tv_exit_fill`` on the path's order), with design 0022's level;
+        ``fill_bar``: an entry's fill-bar brackets (design 0036, D6); else design 0022's level alone, from the
+        start against both extremes. 0022's level reached only by an extreme from before an intrabar fill (its
+        rule: both extremes count) acts at the fill point, ``k`` 0 (§13)."""
+        path, seg, start = walk
+        if brackets:
+            stop, is_liq = self.stop, False
+            if self.margin:
+                stop, is_liq = self._with_level(side, self.stop)
+            fill, why, k = path_exit_at(side, (bar.o, path[1], path[2], bar.o), 0, bar.o, stop, self.target, hi)
+            if fill is not None and why == STOP and is_liq:
+                why = LIQUIDATION
+            return fill, why, (self.target if why == TARGET else stop), k
+        if fill_bar:
+            fill, why = self._fill_bar_decide(path, seg, start, bar.h, bar.l)
+            if why == TARGET:
+                level = self.target
+            elif why == LIQUIDATION:
+                level = self._liq_level(self.m_l, self.m_s)
+            else:
+                level = self._with_level(side, self.stop)[0] if self.margin else self.stop
+        elif self.margin:
+            level, _ = self._with_level(side, NAN)
+            fill, _ = tv_exit_fill(side, start, bar.h, bar.l, level, NAN, bool(self.tick))
+            why = LIQUIDATION if fill is not None else 0.0
+        else:
+            return None, 0.0, NAN, None
+        if fill is None:
+            return None, 0.0, NAN, None
+        if fill == start:
+            return fill, why, level, 0
+        _, _, k = path_exit_at(side, path, seg, start, NAN if why == TARGET else level,
+                               level if why == TARGET else NAN, hi)
+        return fill, why, level, (0 if k is None else k)
+
+    def _account_decide(self, side, bar, walk, brackets, fill_bar):
+        """One walk's decision: ``(account, fill, reason or rule, k, reached, updates)``. The first of the broker's
+        exit and the account level along the path fills; at one point a stop wins a tie, the account level beats
+        the liquidation level (D7); at one point (the open included: a gap passes the nearer level first) the
+        nearer level wins. ``reached``: the account level is reached no later than the exit (§3.4's "a rule is
+        reached")."""
+        hi = 1 if walk.path[1] == bar.h else 2
+        fill, why, b_level, bk = self._base_exit(side, bar, walk, hi, brackets, fill_bar)
+        if self._armed():
+            a_fill, ak, rule, level, updates = self._account_event(side, walk, hi)
+        else:
+            a_fill, ak, rule, level, updates = None, None, 0.0, NAN, []
+        if ak is None:
+            return False, fill, why, bk, False, updates
+        if bk is None or ak < bk:
+            account = True
+        elif bk < ak:
+            account = False
+        elif why == LIQUIDATION:
+            account = (level >= b_level) if side > 0.0 else (level <= b_level)
+        elif why == STOP:
+            account = (level > b_level) if side > 0.0 else (level < b_level)
+        else:
+            account = False
+        reached = account or (ak == bk and (ak == 0 or level == b_level))
+        if account:
+            return True, a_fill, rule, ak, True, updates
+        return False, fill, why, bk, reached, updates
+
+    def _account_bar(self, bar, walk, u_open, brackets, fill_bar):
+        """The rest of the bar for the position held on it (from the walk's start), with the account level on the
+        path (§3.2 step 2): ambiguity against the other order of the high and low (§3.4, W0961) and
+        ``path="worst"``, for a position held from the open or filled inside the bar by a resting entry (whose
+        price depends on the open, high and low only, so it fills at the same price in either order), then the
+        marks (the lowest equity, an intraday trail's peak), the first exit and the check after it. Returns the
+        position held across the bar (0 when the exit filled at the open) and the walk taken."""
+        side = 1.0 if self.qty > 0.0 else -1.0
+        path, seg, start = walk
+        decision = self._account_decide(side, bar, walk, brackets, fill_bar)
+        alt = self._other_walk(bar, walk) if self._armed() else None
+        if alt is not None:
+            other = self._account_decide(side, bar, alt, brackets, fill_bar)
+            self.a_amb, use_other = self._ambiguity(decision[4], other[4])
+            if use_other:
+                decision, walk = other, alt
+                path, seg = alt.path, alt.seg
+        account, fill, why, k, _, updates = decision
+        if self._armed():
+            self.a_low = min(self.a_low, self._equity_at(start))
+            for j in range(seg + 1, 4 if k is None else k):
+                self.a_low = min(self.a_low, self._equity_at(path[j]))
+            if self.a_trail == 2.0:
+                for j, e in updates:
+                    if k is None or j < k:
+                        self.peak = max(self.peak, e)
+        if fill is None:
+            return u_open, walk
+        at_open = start == bar.o and fill == bar.o
+        w = bar.w_open if at_open else bar.w_bar
+        if account:
+            filled = self._close(fill, ACCOUNT_EXIT, bar.out, *self._w(w, True))
+            if filled:
+                self.a_fill = fill
+                self._post_fill(fill)
+            self._breach(why)
+            if not filled:  # its ticked price overflows: the breach stands, and the flatten is tried at the next open
+                self.force_pend = True
+                return u_open, walk
+        else:
+            if why == LIQUIDATION:
+                self._liquidate(fill, bar.out, w)
+            else:
+                self._close(fill, why, bar.out, *self._w(w))
+            self._post_fill(fill)
+        return (0.0 if at_open else u_open), walk
+
+    @staticmethod
+    def _other_walk(bar, walk):
+        """The walk on the other order of the bar's high and low (§3.4), from the same start: the open, or an
+        intrabar fill's price on the segment of the other path where it is reached; None on a bar whose high is
+        its low."""
+        path, seg, start = walk
+        if path[1] == path[2]:
+            return None
+        alt = (path[0], path[2], path[1], path[3])
+        return _Walk(alt, seg if start == bar.o else path_segment(alt, start), start)
+
+    def _ambiguity(self, reached, reached_other):
+        """§3.4: (the bar's ``rule_ambiguous``, whether to take the other order): 1 when the bar's path reaches a rule
+        and the other order doesn't, 2 the other way round, where ``path="worst"`` takes the other order."""
+        if reached and not reached_other:
+            return 1.0, False
+        if reached_other and not reached:
+            return 2.0, self.worst
+        return 0.0, False
+
+    _ACCOUNT_STATE = ("ev_state", "ev_day", "day_end", "day_start", "day_cash", "a_S", "peak", "trades", "tdays",
+                      "best_day", "last_eq", "flat_at", "cursor_t", "last_t")
+    _ACCOUNT_FLAGS = ("day_closed", "filled_today", "force_pend", "passed_once")
+
+    def _save_account(self, w) -> None:
+        for name in self._ACCOUNT_STATE:
+            w.f64(getattr(self, name))
+        for name in self._ACCOUNT_FLAGS:
+            w.bool(getattr(self, name))
+
+    def _load_account(self, r) -> None:
+        for name in self._ACCOUNT_STATE:
+            setattr(self, name, r.f64())
+        for name in self._ACCOUNT_FLAGS:
+            setattr(self, name, r.bool())
+        r.check(self.ev_state in ACCOUNT_STATES, "an account rules state out of range")
+        r.check(self.ev_day >= 0.0 and self.ev_day == math.floor(self.ev_day), "an account rules day out of range")
+        if _isnan(self.cursor_t):
+            self.a_cursor = None
+        else:
+            r.check(self.a_table.contains(self.cursor_t), "an account rules cursor outside its calendar table")
+            self.a_cursor = self.a_table.locate(self.cursor_t)
+
     _STATE = ("cash", "qty", "avg", "entry_comm", "pend", "pend_limit", "pend_stop", "pend_target", "stop", "target")
 
     def save(self, w) -> None:
@@ -4578,6 +5252,8 @@ class Broker:
             w.f64(self.latched[j])
             w.f64(self.ages[j])
             w.bool(self.seen[j])
+        if self.acct:  # design 0037: the evaluation's state, after design 0039's latches
+            self._save_account(w)
 
     def _series_fields(self) -> list:
         return [j for j, k in enumerate(self.kinds) if k in (1.0, 2.0)]
@@ -4607,6 +5283,8 @@ class Broker:
             v, a = self.latched[j], self.ages[j]
             ok = (0.0 <= v < math.inf and (j < 2 or v < 100.0)) if self.seen[j] else (_isnan(v) and a == 0.0)
             r.check(ok and 0.0 <= a < 2.0 ** 53 and a == math.floor(a), "a broker's cost latch out of range")
+        if self.acct:
+            self._load_account(r)
 
     _MARGIN_STATE = ("i_l", "i_s", "m_l", "m_s")  # the rates read at the last close
     _FINANCING_STATE = ("fin", "t_prev", "g_skip", "cum_funding", "cum_borrow", "cum_carry")

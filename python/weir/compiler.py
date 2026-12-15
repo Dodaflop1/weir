@@ -152,6 +152,11 @@ COST_SERIES_IR_VERSION = 23
 # program Python runs (design 0003, §8). Only `save()` writes IR 24: `to_text()` and every other program are as
 # before.
 CALENDAR_IR_VERSION = 24
+# Design 0037, phase 1: a broker with account rules (bit 11 of the flag word) runs on the Python engine only, and
+# has no IR text yet; its phase 2 adds the Rust broker and the next free IR version.
+ACCOUNT_RULES_NOT_YET = ("a strategy with `account_rules=` (design 0037) runs on the Python engine only until phase 2 "
+                         "of design 0037, which adds the Rust broker and its IR; until then it has no IR text, can't "
+                         "be saved, and runs from Python (engine=\"python\" or \"auto\")")
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -282,6 +287,9 @@ def _emit(nodes, lines: list, indent: str, tables=None) -> None:
             at = engine_py.broker_blocks(params)[engine_py.FLAG_COST_SERIES][0] + 3
             params = tuple(float(tables[("timetable", int(x))]) if (i - at) % 2 == 0 and at <= i < at + 8
                            and x >= 0.0 else x for i, x in enumerate(params))
+        if n.op == "broker" and engine_py.broker_account(params):  # design 0037: its calendar table, likewise
+            at = engine_py.broker_blocks(params)[engine_py.FLAG_ACCOUNT][0] + 1
+            params = params[:at] + (float(tables[int(params[at])]),) + params[at + 1:]
         if n.op == "ev" and int(params[1]) == events.ADJUST:
             # design 0020, IR 18: a read of the adjust kernel is its own op, `adjust <input> <channel>`
             parts = ["adjust", "0", "2", repr(params[0]), repr(params[3])]
@@ -369,7 +377,11 @@ class IR:
         phase 2) IR 22, one with costs as series or timetables (design 0039,
         phase 2) IR 23, one with adjusted prices (design 0020) IR 18 and one
         with an event input (design 0023) IR 17 (each unless it has a feature
-        of IR 19 to 23), each with declaration lines, whatever else it has."""
+        of IR 19 to 23), each with declaration lines, whatever else it has.
+        A strategy with account rules (design 0037, phase 1) has no text
+        yet."""
+        if self.account_rules:
+            raise ValueError(ACCOUNT_RULES_NOT_YET)
         if self.cost_series:
             lines = [f"weir-ir {COST_SERIES_IR_VERSION}", *self.declarations()]
         elif self.management:
@@ -451,6 +463,11 @@ class IR:
         for spec in self.events:
             if spec.decl.session and spec.decl.table.id not in tables:
                 tables[spec.decl.table.id] = len(tables)
+        for n in self.nodes:  # design 0037: a broker's account rules read a calendar table too
+            if n.op == "broker" and engine_py.broker_account(n.params):
+                gid = int(n.params[engine_py.broker_blocks(n.params)[engine_py.FLAG_ACCOUNT][0] + 1])
+                if gid not in tables:
+                    tables[gid] = len(tables)
         if tables:
             from .calendars import get_table
             for gid, local in tables.items():
@@ -584,6 +601,12 @@ class IR:
     def management(self) -> bool:
         """Whether the program has a broker with trade management (design 0036, phase 2; IR 22)."""
         return any(n.op == "broker" and engine_py.broker_management(n.params) for n in self.walk())
+
+    @cached_property
+    def account_rules(self) -> bool:
+        """Whether the program has a broker with account rules (design 0037): only the Python engine runs it until
+        that design's phase 2, which adds the Rust broker and its IR."""
+        return any(n.op == "broker" and engine_py.broker_account(n.params) for n in self.walk())
 
     @cached_property
     def two_exits(self) -> bool:
@@ -855,6 +878,10 @@ def _engine(engine: str | None, ir: IR | None = None):
     the rolling operators of design 0019, capacity brokers (design 0021) and margin and financing (design 0022)
     since their phase 2, event inputs (design 0023) since its phase 3, and adjusted prices (design 0020)
     since its phase 2."""
+    if ir is not None and ir.account_rules:  # design 0037, phase 1: the Python engine only
+        if engine == "rust":
+            raise RuntimeError(f"the Rust engine doesn't run this strategy yet: {ACCOUNT_RULES_NOT_YET}")
+        return None
     if engine in (None, "auto", "rust"):
         from . import engine_rust
         # engine="rust" without the library raises below; it doesn't warn first
@@ -1320,7 +1347,13 @@ class Signal:
         ``open_from="fill_bar"``, which can't be saved (design 0021, D1). A
         program with adjusted prices (design 0020) is IR 18 since phase 2;
         phase 1's snapshots named a placeholder text that read the adjust
-        kernel as an ``ev`` kind, so both engines refuse them."""
+        kernel as an ``ev`` kind, so both engines refuse them.
+
+        A strategy with account rules (design 0037, phase 1) can't be saved
+        yet: its fingerprint is that of the saved form's lines under a
+        placeholder header, as design 0022's phase 1 did."""
+        if self.ir.account_rules:
+            return self._saved_text("unreleased")
         if self.ir.derived:
             return self.ir.to_text()
         try:
@@ -1874,6 +1907,11 @@ class Signal:
             f.write(text)
 
     def _check_saveable(self) -> None:
+        if self.ir.account_rules:
+            raise WeirError([Diagnostic(
+                "W0501", f"`{self.name}` can't be saved yet: it has account rules (design 0037)", None,
+                "Python engine only",
+                [ACCOUNT_RULES_NOT_YET, "run it from Python: `backtest` and `live` work as usual"])])
         if self.ir.restated:  # design 0023, D6: live never sees restated values
             raise WeirError([Diagnostic(
                 "W0221", f"`{self.name}` can't be saved: its results come from a `vintage=\"restated\"` event "
