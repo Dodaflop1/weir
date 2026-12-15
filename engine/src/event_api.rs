@@ -3,8 +3,8 @@
 //! backtests that take event tables. The kernels are in `events.rs`.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
 
-use crate::events::{row_end, Bar, EvRead, EventDecl, PushError, ReadCursor, Reads, RowError, Source, Taken,
-                    DEFAULT_EVENT_CAPACITY, HELD, LIMIT, NEW_SUM};
+use crate::events::{row_end, Adjust, Bar, EvRead, EventDecl, PushError, ReadCursor, Reads, RowError, Source, Taken,
+                    ADJUST, DEFAULT_ACTION_CAPACITY, DEFAULT_EVENT_CAPACITY, HELD, LIMIT, NEW_SUM};
 use crate::ir::Ir;
 use crate::kernels::{Overflow, NAN};
 use crate::snapshot::{Reader, SnapshotError, Writer};
@@ -237,6 +237,22 @@ fn push_error(input: usize, e: PushError) -> TickError {
     }
 }
 
+/// An action's fields are valid (design 0020, `weir.actions.validate` and Python's time fields): `effective` whole
+/// microseconds of at most 2^53 in magnitude, `split` and `roll` finite and positive, `cash` finite and at least 0.
+fn check_action(input: usize, row: Option<usize>, fields: &mut dyn Iterator<Item = f64>) -> Result<(), TickError> {
+    for (field, v) in fields.take(4).enumerate() {
+        let ok = v.is_finite() && match field {
+            0 => v == v.floor() && v.abs() <= LIMIT,
+            2 => v >= 0.0,
+            _ => v > 0.0,
+        };
+        if !ok {
+            return Err(TickError::ActionValue { input, row, field, value: v });
+        }
+    }
+    Ok(())
+}
+
 /// The full values of a push: the fields, then the period and revision (NaN when not declared), the time the
 /// vendor gave (`known_at`) and the clock when pushed.
 fn full_values(d: &EventDecl, input: usize, known_at: f64, values: &[f64], clock: f64, out: &mut [f64])
@@ -313,7 +329,11 @@ impl StreamEvents {
     /// The event part of `Stream::accept`: the row's ends, checked, before anything changes.
     pub(crate) fn accept(&mut self, ir: &Ir, time_inputs: &[usize], inputs: &[f64], last: &[f64])
                          -> Result<(), TickError> {
-        row_ends(ir, time_inputs, inputs, last, None, None, &mut self.ends)
+        row_ends(ir, time_inputs, inputs, last, None, None, &mut self.ends)?;
+        for (k, (src, &(t, h))) in self.sources.iter().zip(&self.ends).enumerate() {
+            actions_fit(src, k, None, t, h)?;
+        }
+        Ok(())
     }
 
     /// The checks of row `row` of a history, whose previous timestamps are `last`.
@@ -321,6 +341,38 @@ impl StreamEvents {
                             -> Result<(), TickError> {
         let mut ends = self.ends.clone(); // history only (`warmup`): may allocate
         row_ends(ir, time_inputs, values, last, None, Some(row), &mut ends)
+    }
+
+    /// Design 0020, §6.1: a history's rows (`t` of them, from the stream's last timestamps `last`) leave no lane's
+    /// adjust kernel with more pending actions than it holds, as `update` would refuse them; the sources are
+    /// stepped on a copy (history only: allocates), so nothing changes.
+    pub(crate) fn check_actions(&self, ir: &Ir, time_inputs: &[usize], columns: &[&[f64]], last: &[f64], t: usize)
+                                -> Result<(), TickError> {
+        if !self.sources.iter().any(|s| s.adjust().is_some()) {
+            return Ok(());
+        }
+        let mut sim = self.clone();
+        let mut last = last.to_vec();
+        let mut row = vec![0.0f64; columns.len()];
+        let mut overflow = Overflow::default();
+        for i in 0..t {
+            for (r, c) in row.iter_mut().zip(columns) {
+                *r = c[i];
+            }
+            sim.accept(ir, time_inputs, &row, &last).map_err(|e| match e {
+                TickError::ActionsFull { event, lane, capacity, .. } => {
+                    TickError::ActionsFull { event, lane, row: Some(i), capacity }
+                }
+                e => e,
+            })?;
+            for (src, &(t, h)) in sim.sources.iter_mut().zip(&sim.ends) {
+                src.advance(t, h, &mut overflow);
+            }
+            for (l, &input) in last.iter_mut().zip(time_inputs) {
+                *l = row[input];
+            }
+        }
+        Ok(())
     }
 
     /// One accepted row: each source takes its visible events, the row's nodes run on the inputs widened with
@@ -362,6 +414,23 @@ impl StreamEvents {
     }
 }
 
+/// Design 0020, §6.1: an adjust kernel holds at least one pending action (`reserve_actions`).
+fn action_capacity(n: usize) -> Result<(), TickError> {
+    if n == 0 {
+        return Err(TickError::ActionCapacity { capacity: n });
+    }
+    Ok(())
+}
+
+/// Design 0020, §6.1: the row starting at `t` and ending at `h` leaves no more pending actions than the source's
+/// adjust kernel holds (nothing changes).
+fn actions_fit(src: &Source, event: usize, lane: Option<usize>, t: f64, h: f64) -> Result<(), TickError> {
+    match src.actions_after(t, h) {
+        Some((n, capacity)) if n > capacity => Err(TickError::ActionsFull { event, lane, row: None, capacity }),
+        _ => Ok(()),
+    }
+}
+
 fn input_of(program: &Program, input: usize) -> Result<&EventDecl, TickError> {
     let events = &program.inner.ir.events;
     events.get(input).ok_or(TickError::NoEventInput { input, inputs: events.len() })
@@ -370,6 +439,9 @@ fn input_of(program: &Program, input: usize) -> Result<&EventDecl, TickError> {
 /// Push a checked event: the input's next sequence number, and whether it is late.
 fn push_to(src: &mut Source, next_seq: &mut u64, input: usize, known_at: f64, values: &[f64], revisions: bool)
            -> Result<EventPush, TickError> {
+    if src.adjust().is_some() && values.len() >= 4 {
+        check_action(input, None, &mut values.iter().copied())?; // design 0020: an action's fields
+    }
     src.check(known_at, values, revisions).map_err(|e| push_error(input, e))?;
     let seq = *next_seq;
     let late = src.push(seq, known_at, values);
@@ -488,6 +560,52 @@ impl Stream {
             }
         }
     }
+
+    /// Room for `n` pending actions in a program with adjusted prices (design 0020, §6.1): actions announced
+    /// (visible) but not yet effective, 8 until then. An update that would leave more is refused before anything
+    /// changes ([`TickError::ActionsFull`]), and a backtest with the same capacity
+    /// ([`Program::backtest_events_with_actions`]) refuses the same row. Call it at start-up; it allocates.
+    /// Nothing for a program that doesn't adjust.
+    pub fn reserve_actions(&mut self, n: usize) -> Result<(), TickError> {
+        action_capacity(n)?;
+        if let Some(ev) = &mut self.events {
+            for src in &mut ev.sources {
+                src.reserve_actions(n);
+            }
+        }
+        Ok(())
+    }
+
+    /// The adjust kernel after the last update (design 0020): `[first row's start, product of the splits, product
+    /// of the rolls, the row's cash, the row's step, the live checks' last close, their exposure, pending actions]`;
+    /// `None` for a program that doesn't adjust. What Weir's Python package reads for its live checks.
+    #[doc(hidden)]
+    pub fn adjust_state(&self) -> Option<[f64; 8]> {
+        self.events.as_ref()?.sources.iter().find_map(Source::adjust).map(adjust_view)
+    }
+
+    /// Write the live checks' memory into the adjust kernel (design 0020): the last raw close seen and the exposure
+    /// held into the next row, which snapshots keep. Returns whether the program adjusts.
+    #[doc(hidden)]
+    pub fn set_adjust_memo(&mut self, prev: f64, exposed: f64) -> bool {
+        let adj = self.events.as_mut().and_then(|ev| ev.sources.iter_mut().find_map(Source::adjust_mut));
+        set_memo(adj, prev, exposed)
+    }
+}
+
+fn adjust_view(a: &Adjust) -> [f64; 8] {
+    [a.first, a.q, a.r, a.d, a.s, a.prev, a.exposed, a.pending() as f64]
+}
+
+fn set_memo(adj: Option<&mut Adjust>, prev: f64, exposed: f64) -> bool {
+    match adj {
+        Some(a) => {
+            a.prev = prev;
+            a.exposed = exposed;
+            true
+        }
+        None => false,
+    }
 }
 
 // ------------------------------------------------------------ panels, live
@@ -503,6 +621,8 @@ pub(crate) struct PanelEvents {
     next_seq: Vec<u64>,
     capacity: Vec<usize>,
     windows: usize,
+    /// The pending actions each lane's adjust kernel may hold (design 0020).
+    actions: usize,
     ext: Vec<f64>,
     ends: Vec<(f64, f64)>,
     end: f64,
@@ -521,6 +641,7 @@ impl PanelEvents {
             next_seq: vec![0; ir.events.len()],
             capacity: vec![DEFAULT_EVENT_CAPACITY; ir.events.len()],
             windows: 0,
+            actions: DEFAULT_ACTION_CAPACITY,
             ext: Vec::new(),
             ends: Vec::new(),
             end: NAN,
@@ -535,6 +656,9 @@ impl PanelEvents {
                 let mut s = Source::new(d, false, self.capacity[k]);
                 if self.windows > 0 {
                     s.reserve_windows(self.windows);
+                }
+                if self.actions != DEFAULT_ACTION_CAPACITY {
+                    s.reserve_actions(self.actions);
                 }
                 s
             })
@@ -784,6 +908,35 @@ impl PanelStream {
         }
     }
 
+    /// Room for `n` pending actions in every lane's adjust kernel, and in those of lanes and listings added later
+    /// ([`Stream::reserve_actions`]). Allocates.
+    pub fn reserve_actions(&mut self, n: usize) -> Result<(), TickError> {
+        action_capacity(n)?;
+        if let Some(ev) = &mut self.events {
+            ev.actions = n;
+            for sources in ev.lanes.iter_mut().chain(&mut ev.listings) {
+                for src in sources.iter_mut().flatten() {
+                    src.reserve_actions(n);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Lane `lane`'s adjust kernel after the last cross-section ([`Stream::adjust_state`]).
+    #[doc(hidden)]
+    pub fn adjust_state(&self, lane: usize) -> Option<[f64; 8]> {
+        self.events.as_ref()?.lanes.get(lane)?.iter().flatten().find_map(Source::adjust).map(adjust_view)
+    }
+
+    /// Write the live checks' memory into lane `lane`'s adjust kernel ([`Stream::set_adjust_memo`]).
+    #[doc(hidden)]
+    pub fn set_adjust_memo(&mut self, lane: usize, prev: f64, exposed: f64) -> bool {
+        let adj = self.events.as_mut().and_then(|ev| ev.lanes.get_mut(lane))
+            .and_then(|s| s.iter_mut().flatten().find_map(Source::adjust_mut));
+        set_memo(adj, prev, exposed)
+    }
+
     /// The events the last cross-section took for input `input`: lane `lane`'s for a per-instrument input, the
     /// shared ones for a global input (`lane` `None`).
     pub fn taken_events(&self, input: usize, lane: Option<usize>) -> impl Iterator<Item = TakenEvent<'_>> + '_ {
@@ -853,6 +1006,20 @@ impl PanelStream {
             let twice = listings[..i].iter().any(|&(l, j)| l == lane || j == listing);
             if twice || lane < lanes || lane >= presence.len() || listing >= ev.listings.len() {
                 return Err(TickError::BadListing { lane, listing });
+            }
+        }
+        // design 0020, §6.1: each present lane's adjust kernel (a new lane's is its listing's, or fresh and empty)
+        for (lane, _) in presence.iter().enumerate().filter(|(_, &p)| p) {
+            let sources = if lane < lanes {
+                Some(&ev.lanes[lane])
+            } else {
+                listings.iter().find(|&&(l, _)| l == lane).and_then(|&(_, j)| ev.listings.get(j))
+            };
+            for (k, src) in sources.into_iter().flatten().enumerate() {
+                if let Some(src) = src {
+                    let (t, h) = ev.ends[lane * n_ev + k];
+                    actions_fit(src, k, Some(lane), t, h)?;
+                }
             }
         }
         Ok(())
@@ -959,6 +1126,8 @@ impl PanelStream {
 struct LaneTable {
     e: Vec<f64>,
     cols: Vec<Vec<f64>>,
+    /// For the `actions` input (design 0020), each event's fields `effective`, `split`, `cash`, `roll`.
+    acts: Vec<[f64; 4]>,
 }
 
 /// The nodes of input `k`'s event program that its reads need columns of (`held`, `new_sum`), and each node's
@@ -1050,11 +1219,18 @@ fn lane_tables(ir: &Ir, k: usize, cols: &EventColumns, lanes: usize, panel: bool
             }
         }
     }
+    let adjusts = d.needs[0].as_ref().map_or(false, |n| n.adjust);
+    if adjusts {
+        for row in 0..n {
+            check_action(k, Some(row), &mut cols.fields.iter().map(|f| f[row]))?;
+        }
+    }
     let e: Vec<f64> = cols.known_at.iter().map(|&x| x + d.delay).collect();
     order = (0..n).collect();
     order.sort_by(|&a, &b| e[a].total_cmp(&e[b]));
     let n_lanes = if per_lane { lanes } else { 1 };
-    let mut out: Vec<LaneTable> = (0..n_lanes).map(|_| LaneTable { e: Vec::new(), cols: vec![Vec::new(); nodes.len()] })
+    let mut out: Vec<LaneTable> = (0..n_lanes)
+        .map(|_| LaneTable { e: Vec::new(), cols: vec![Vec::new(); nodes.len()], acts: Vec::new() })
         .collect();
     let mut ops: Vec<Vec<crate::ir::Op>> = (0..n_lanes).map(|_| d.ops.clone()).collect();
     let mut vals: Vec<Vec<f64>> = (0..n_lanes).map(|_| vec![NAN; d.ops.len()]).collect();
@@ -1073,6 +1249,9 @@ fn lane_tables(ir: &Ir, k: usize, cols: &EventColumns, lanes: usize, panel: bool
         for (c, &node) in t.cols.iter_mut().zip(nodes) {
             c.push(vals[l][node]);
         }
+        if adjusts {
+            t.acts.push([inputs[0], inputs[1], inputs[2], inputs[3]]);
+        }
     }
     Ok(out)
 }
@@ -1081,9 +1260,13 @@ fn lane_tables(ir: &Ir, k: usize, cols: &EventColumns, lanes: usize, panel: bool
 /// labels row r for errors, and `out[j][at(r)]` gets read j at row r. `tables[k]` is input k's table for this lane.
 #[allow(clippy::too_many_arguments)]
 fn lane_reads(ir: &Ir, n: usize, t: &dyn Fn(usize, usize) -> f64, rows: &dyn Fn(usize) -> usize, lane: Option<usize>,
-              tables: &[&LaneTable], node_cols: &[Vec<usize>], out: &mut [Vec<f64>], at: &dyn Fn(usize) -> usize)
-              -> Result<(), TickError> {
+              tables: &[&LaneTable], node_cols: &[Vec<usize>], out: &mut [Vec<f64>], at: &dyn Fn(usize) -> usize,
+              actions: usize) -> Result<(), TickError> {
     let n_ev = ir.events.len();
+    // design 0020: the adjust kernel of each input it reads, stepped as a stream steps it (`EventReads` in Python)
+    let mut adjust: Vec<Option<Adjust>> = ir.events.iter()
+        .map(|d| d.needs[0].as_ref().filter(|n| n.adjust).map(|_| Adjust::new(actions, 0)))
+        .collect();
     let mut cursors: Vec<[ReadCursor; 2]> = ir.events.iter()
         .map(|d| {
             let w = |m: usize| d.needs[m].as_ref().map_or(0, |n| n.windows.len());
@@ -1106,9 +1289,22 @@ fn lane_reads(ir: &Ir, n: usize, t: &dyn Fn(usize, usize) -> f64, rows: &dyn Fn(
             prev[k] = tr;
             cursors[k][0].advance(&tables[k].e, h[k], windows[k][0]);
             cursors[k][1].advance(&tables[k].e, tr, windows[k][1]);
+            if let Some(adj) = &mut adjust[k] {
+                for i in cursors[k][0].new_events() {
+                    adj.take(&tables[k].acts[i]);
+                }
+                adj.settle(tr);
+                if adj.pending() > actions {
+                    return Err(TickError::ActionsFull { event: k, lane, row: Some(rows(r)), capacity: actions });
+                }
+            }
         }
         for (j, rd) in ir.reads.iter().enumerate() {
             let k = rd.input;
+            if rd.kind == ADJUST {
+                out[j][at(r)] = adjust[k].as_ref().map_or(NAN, |a| a.read(rd.n));
+                continue;
+            }
             let reads = Reads { e: &tables[k].e, cols: &tables[k].cols, node_col: &node_cols[k] };
             let bound = if rd.mode == 0 { h[k] } else { prev[k] };
             out[j][at(r)] = reads.read(&cursors[k][rd.mode], rd, bound, windows[k][rd.mode]);
@@ -1126,6 +1322,15 @@ impl Program {
     /// with `bar="session"`, start inside their session, one row per session ([`TickError::EventRow`]).
     pub fn backtest_events(&self, inputs: &[&[f64]], events: &[EventColumns], out: &mut [f64])
                            -> Result<Overflows, TickError> {
+        self.backtest_events_with_actions(inputs, events, DEFAULT_ACTION_CAPACITY, out)
+    }
+
+    /// [`Program::backtest_events`] for a program with adjusted prices (design 0020) whose lanes may hold up to
+    /// `actions` pending actions ([`Stream::reserve_actions`]; [`Program::backtest_events`] allows 8): a row that
+    /// would leave more is [`TickError::ActionsFull`], as it is live.
+    pub fn backtest_events_with_actions(&self, inputs: &[&[f64]], events: &[EventColumns], actions: usize,
+                                        out: &mut [f64]) -> Result<Overflows, TickError> {
+        action_capacity(actions)?;
         let ir = &self.inner.ir;
         let t = self.rows_of(inputs, out.len())?;
         crate::check_columns(&self.inner.time_inputs, inputs, &[])?;
@@ -1144,7 +1349,7 @@ impl Program {
         if !ir.events.is_empty() {
             let mine: Vec<&LaneTable> = tables.iter().filter_map(|t| t.first()).collect();
             let tcol = |k: usize, r: usize| inputs[ir.events[k].t_input][r];
-            lane_reads(ir, t, &tcol, &|r| r, None, &mine, &node_cols, &mut ev_cols, &|r| r)?;
+            lane_reads(ir, t, &tcol, &|r| r, None, &mine, &node_cols, &mut ev_cols, &|r| r, actions)?;
         }
         let mut widened: Vec<&[f64]> = inputs.to_vec();
         widened.extend(ev_cols.iter().map(|c| &c[..]));
@@ -1158,7 +1363,7 @@ impl Program {
     pub fn backtest_panel_long_events(&self, inputs: &[&[f64]], row: &[usize], lane: &[usize], lanes: usize,
                                       rows: usize, events: &[EventColumns], out: &mut [f64])
                                       -> Result<PanelOverflows, TickError> {
-        self.panel_long_events(inputs, row, lane, lanes, rows, events, None, out)
+        self.panel_long_events(inputs, row, lane, lanes, rows, events, None, DEFAULT_ACTION_CAPACITY, out)
     }
 
     /// [`Program::backtest_panel_long_events`] storing only the outputs listed in `outputs`
@@ -1167,12 +1372,23 @@ impl Program {
     pub fn backtest_panel_long_events_outputs(&self, inputs: &[&[f64]], row: &[usize], lane: &[usize], lanes: usize,
                                               rows: usize, events: &[EventColumns], outputs: &[usize],
                                               out: &mut [f64]) -> Result<PanelOverflows, TickError> {
-        self.panel_long_events(inputs, row, lane, lanes, rows, events, Some(outputs), out)
+        self.panel_long_events(inputs, row, lane, lanes, rows, events, Some(outputs), DEFAULT_ACTION_CAPACITY, out)
+    }
+
+    /// [`Program::backtest_panel_long_events_outputs`] with room for `actions` pending actions per lane
+    /// ([`Program::backtest_events_with_actions`]); `outputs` `None` stores every output.
+    #[allow(clippy::too_many_arguments)]
+    pub fn backtest_panel_long_events_with_actions(&self, inputs: &[&[f64]], row: &[usize], lane: &[usize],
+                                                   lanes: usize, rows: usize, events: &[EventColumns],
+                                                   outputs: Option<&[usize]>, actions: usize, out: &mut [f64])
+                                                   -> Result<PanelOverflows, TickError> {
+        action_capacity(actions)?;
+        self.panel_long_events(inputs, row, lane, lanes, rows, events, outputs, actions, out)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn panel_long_events(&self, inputs: &[&[f64]], row: &[usize], lane: &[usize], lanes: usize, rows: usize,
-                         events: &[EventColumns], select: Option<&[usize]>, out: &mut [f64])
+                         events: &[EventColumns], select: Option<&[usize]>, actions: usize, out: &mut [f64])
                          -> Result<PanelOverflows, TickError> {
         let ir = &self.inner.ir;
         self.check_panel_long(inputs, row, lane, lanes, rows, select, out.len())?;
@@ -1199,7 +1415,7 @@ impl Program {
                     .map(|tb| if tb.len() == 1 { &tb[0] } else { &tb[l] })
                     .collect();
                 lane_reads(ir, cells_l.len(), &tcol, &|r| row[cells_l[r]], Some(l), &mine, &node_cols, &mut ev_cols,
-                           &|r| cells_l[r])?;
+                           &|r| cells_l[r], actions)?;
             }
         }
         let mut widened: Vec<&[f64]> = inputs.to_vec();

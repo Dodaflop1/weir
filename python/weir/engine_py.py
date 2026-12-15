@@ -2051,11 +2051,18 @@ class AdjustState:
     seen and whether a position or an order was held into the next row. Only a live stream's checks write them; a
     snapshot keeps them, so the checks continue after a restore as the backtest's do."""
 
-    __slots__ = ("first", "q", "r", "d", "s", "pending", "prev", "exposed")
+    __slots__ = ("first", "q", "r", "d", "s", "pending", "prev", "exposed", "capacity")
 
-    def __init__(self):
+    def __init__(self, capacity=None):
         self.first, self.q, self.r, self.d, self.s, self.pending = NAN, 1.0, 1.0, 0.0, 1.0, []
         self.prev, self.exposed = NAN, 0.0
+        # design 0020, §6.1: the pending actions it may hold after a row (`reserve_actions`; not state, as in Rust)
+        self.capacity = DEFAULT_ACTION_CAPACITY if capacity is None else int(capacity)
+
+    def after(self, t, more=()) -> int:
+        """The actions pending after a row starting at ``t`` that also takes ``more`` (their ``effective`` times):
+        those not yet effective. Nothing changes."""
+        return sum(1 for a in self.pending if not a[0] <= t) + sum(1 for e in more if not e <= t)
 
     def take(self, fields) -> None:
         self.pending.append([float(fields[0]), float(fields[1]), float(fields[2]), float(fields[3])])
@@ -2110,6 +2117,27 @@ class AdjustState:
         self.prev, self.exposed = r.f64(), r.f64()
 
 
+DEFAULT_ACTION_CAPACITY = 8  # design 0020, §6.1: pending actions per lane before `reserve_actions`
+
+
+def _action_capacity(n) -> None:
+    """Design 0020, §6.1: an adjust kernel holds at least one pending action (Rust's ``TickError::ActionCapacity``)."""
+    if isinstance(n, bool) or not isinstance(n, (int, np.integer)) or n < 1:
+        raise ValueError(f"`reserve_actions` takes a whole number of actions, at least 1, not {n!r}")
+
+
+class ActionsFull(ValueError):
+    """Design 0020, §6.1: a row would leave more actions announced but not yet effective than the adjust kernel
+    holds (``Rust's TickError::ActionsFull``). ``row`` is a backtest's row on the lane (None live)."""
+
+    def __init__(self, event, lane, row, capacity):
+        self.event, self.lane, self.row, self.capacity = event, lane, row, capacity
+        where = "".join([f" in lane {lane}" if lane is not None else "", f" on row {row}" if row is not None else ""])
+        super().__init__(f"the adjust kernel (design 0020) would hold more than {capacity} actions announced but not "
+                         f"yet effective{where}: the update is refused and nothing changed; reserve more with "
+                         "`reserve_actions(n)` at start-up")
+
+
 class EventReads:
     """The column schedule's reads of one event input on one lane (design 0023, §3.3): ``e`` the events'
     effective times (sorted), ``node_cols`` the event program's node columns over those events, ``t`` and ``h``
@@ -2117,23 +2145,28 @@ class EventReads:
     ``e <= t[r]`` (``at_open``). ``fields`` are the events' inputs (each field, then ``e``, then ``period``),
     which the adjust kernel reads (design 0020)."""
 
-    def __init__(self, e, node_cols, t, h, fields=None):
+    def __init__(self, e, node_cols, t, h, fields=None, capacity=None, event=0):
         self.e, self.node_cols, self.fields = e, node_cols, fields
         self.bound = (np.asarray(h, dtype=np.float64), np.asarray(t, dtype=np.float64))
         self.vis = [np.searchsorted(e, b, side="right") for b in self.bound]
         self._adjust = None
+        self.capacity, self.event = capacity, event
 
     def _adjust_columns(self) -> tuple:
-        """The adjust kernel's channels on every row (``AdjustState``, stepped as the row schedule does)."""
+        """The adjust kernel's channels on every row (``AdjustState``, stepped as the row schedule does). A row
+        that leaves more pending actions than the capacity raises ``ActionsFull`` (its ``row`` the lane's row), as
+        live refuses that update."""
         if self._adjust is None:
-            st, f = AdjustState(), self.fields
+            st, f = AdjustState(self.capacity), self.fields
             out = ([], [], [], [])
             prev = 0
-            for v, t in zip(self.vis[0].tolist(), self.bound[1].tolist()):
+            for r, (v, t) in enumerate(zip(self.vis[0].tolist(), self.bound[1].tolist())):
                 for i in range(prev, v):
                     st.take((f[0][i], f[1][i], f[2][i], f[3][i]))
                 prev = v
                 st.settle(t)
+                if len(st.pending) > st.capacity:
+                    raise ActionsFull(self.event, None, r, st.capacity)
                 for c in range(4):
                     out[c].append(st.read(c))
             self._adjust = out
@@ -2372,6 +2405,30 @@ class EventSource:
             if c is not None:
                 c.add_lane()
 
+    @property
+    def adjust(self):
+        """The adjust kernel this source's events feed (design 0020), or None."""
+        return None if self.cursors[0] is None else self.cursors[0].adjust
+
+    def actions_after(self, t, h):
+        """Design 0020, §6.1: ``(pending, capacity)`` of the adjust kernel after a row starting at ``t`` and ending
+        at ``h``, had it taken its events (nothing changes); None for a source no adjust kernel reads."""
+        st = self.adjust
+        if st is None:
+            return None
+        more = []
+        for ev in self.queue:  # the late events, then on-time ones in order of `e`: the row takes a prefix
+            if not (_isnan(ev[0]) or ev[0] <= h):
+                break
+            more.append(ev[3][0])
+        return st.after(t, more), st.capacity
+
+    def check_actions(self, k, lane, t, h) -> None:
+        """Raise ``ActionsFull`` if the row would leave the adjust kernel over its capacity."""
+        got = self.actions_after(t, h)
+        if got is not None and got[0] > got[1]:
+            raise ActionsFull(k, lane, None, got[1])
+
     def _inputs(self, ev) -> list:
         v = ev[3]
         return v[:self.n_fields] + [ev[0], v[self.n_fields]]
@@ -2507,6 +2564,7 @@ class EventInputs:
         self.needs = event_read_needs(ir)
         self.overflow = overflow
         self.next_seq = [0] * len(ir.events)
+        self.actions = DEFAULT_ACTION_CAPACITY  # design 0020: each new source's adjust kernel's capacity
         self.global_ = [panel and spec.decl.scope == "global" for spec in ir.events]
         self.shared = [self.source(k, shared=True) if g else None for k, g in enumerate(self.global_)]
         self.taken: list = []
@@ -2514,7 +2572,10 @@ class EventInputs:
         self.end = NAN  # the latest row end of the last update: the live contract's check (W0919)
 
     def source(self, k, shared=False) -> EventSource:
-        return EventSource(k, self.specs[k], self.needs, self.overflow, shared)
+        src = EventSource(k, self.specs[k], self.needs, self.overflow, shared)
+        if src.adjust is not None:
+            src.adjust.capacity = self.actions
+        return src
 
     def push(self, src, k, known_at, values, lane=None, revisions=True) -> tuple:
         """Check, then queue an event with the next sequence number: ``(seq, late)``. ``revisions`` False skips the
@@ -2559,7 +2620,7 @@ def decl_input_name(decl) -> str:
     return f"t` of event input `{decl.name}"
 
 
-def _event_reads(ir, events, lane_cols, labels) -> list:
+def _event_reads(ir, events, lane_cols, labels, actions=None) -> list:
     """For each lane, its ``EventReads`` per event input (column schedule). A global table's event program runs
     once, shared by every lane (D7)."""
     out = [[None] * len(ir.events) for _ in lane_cols]
@@ -2576,17 +2637,24 @@ def _event_reads(ir, events, lane_cols, labels) -> list:
                     shared = node_cols
             t = np.asarray(cols[decl.t_input], dtype=np.float64)
             h = _lane_horizons(decl, t, labels[lane])
-            out[lane][k] = EventReads(table.e, node_cols, t, h, table.columns)
+            out[lane][k] = EventReads(table.e, node_cols, t, h, table.columns, actions, k)
     return out
 
 
-def adjust_lanes(ir, events, lane_cols) -> list:
+def adjust_lanes(ir, events, lane_cols, actions=None) -> list:
     """Design 0020: each lane's adjust kernel channels on every row (``AdjustState``, as the program's reads see
-    them), for the runtime checks a backtest makes after the run (W0217, W0218). ``events`` and ``lane_cols`` as
-    ``_event_reads`` takes them."""
+    them), for the runtime checks a backtest makes after the run (W0217, W0218) and its capacity check before it
+    (``ActionsFull``, with the lane's index and its row there). ``events`` and ``lane_cols`` as ``_event_reads``
+    takes them; ``actions`` the capacity (8 by default)."""
     k = next(k for k, spec in enumerate(ir.events) if spec.decl.actions)
-    reads = _event_reads(ir, events, lane_cols, [None] * len(lane_cols))
-    return [[np.asarray(c, dtype=np.float64) for c in lane[k]._adjust_columns()] for lane in reads]
+    reads = _event_reads(ir, events, lane_cols, [None] * len(lane_cols), actions)
+    out = []
+    for j, lane in enumerate(reads):
+        try:
+            out.append([np.asarray(c, dtype=np.float64) for c in lane[k]._adjust_columns()])
+        except ActionsFull as e:
+            raise ActionsFull(e.event, j, e.row, e.capacity) from None
+    return out
 
 
 def event_read_needs(ir) -> dict:
@@ -6162,16 +6230,17 @@ class PyProgram:
             self._fingerprint = _snap.fingerprint(self.text if self.text is not None else self.ir.to_text())
         return self._fingerprint
 
-    def batch(self, columns: list[np.ndarray], events=None) -> np.ndarray:
+    def batch(self, columns: list[np.ndarray], events=None, actions=None) -> np.ndarray:
         """Column schedule: run each node over its full input column. A
         program with ``cs_*`` ops sees one instrument, always present.
-        ``events``: per event input (design 0023), ``("global", EventTable)``."""
+        ``events``: per event input (design 0023), ``("global", EventTable)``;
+        ``actions``: the adjust kernel's capacity (design 0020, 8 by default)."""
         overflow = _Overflow() if self.ir.counts_overflow else None
         T = len(columns[0]) if columns else 0
         tf_checks(self.ir, columns)
         cols = [[float(v) for v in c] for c in columns]
         row_lanes = [[(0, t)] for t in range(T)] if self.ir.lanes else None
-        out = self._run([cols], [T], [None], overflow, row_lanes, events)[0]
+        out = self._run([cols], [T], [None], overflow, row_lanes, events, actions)[0]
         if overflow is not None:
             warn_overflow(overflow.count, overflow.first, self.ir.lots)
         return out
@@ -6210,7 +6279,7 @@ class PyProgram:
         return out
 
     def batch_panel_long(self, columns: list[np.ndarray], t, lane, lanes: int, rows: int, cells=None,
-                         outputs=None, events=None):
+                         outputs=None, events=None, actions=None):
         """Column schedule over a panel given as its present cells (LUC-57):
         ``columns`` (R,) each, one per input, ``t`` / ``lane`` (R,) each
         cell's grid row and lane, timestamp-major (``t`` never decreases);
@@ -6233,7 +6302,7 @@ class PyProgram:
         label = np.arange(R) if cells is None else np.asarray(cells)
         labels = [[int(r) for r in label[p]] for p in present]
         row_lanes = row_cells(t, lane, present, T) if self.ir.lanes else None
-        outs = self._run(lane_cols, [len(p) for p in present], labels, overflow, row_lanes, events)
+        outs = self._run(lane_cols, [len(p) for p in present], labels, overflow, row_lanes, events, actions)
         out = np.full((len(self.ir.outputs) if sel is None else len(sel), R), OUTPUT_NAN)
         for j, p in enumerate(present):
             out[:, p] = outs[j] if sel is None else outs[j][sel]
@@ -6241,7 +6310,7 @@ class PyProgram:
             warn_overflow(overflow.count, overflow.first, self.ir.lots)
         return out
 
-    def _run(self, lane_cols, Ts, labels, overflow, row_lanes, events=None) -> list:
+    def _run(self, lane_cols, Ts, labels, overflow, row_lanes, events=None, actions=None) -> list:
         """The column schedule proper, node by node over every lane.
         ``lane_cols[l]`` are lane l's input columns (its present rows only),
         ``Ts[l]`` their length, ``labels[l]`` maps a position to the row
@@ -6255,7 +6324,7 @@ class PyProgram:
         if ir.events:  # design 0023: each lane's reads of each event input, before the nodes run
             if events is None:
                 raise ValueError("this program has event inputs: pass their tables")
-            reads = _event_reads(ir, events, lane_cols, labels)
+            reads = _event_reads(ir, events, lane_cols, labels, actions)
         for i, node in enumerate(ir.nodes):
             if node.op == "ev":
                 for lane in range(N):
@@ -6497,8 +6566,20 @@ class PyStream:
                 from .calendars import range_error
                 raise range_error(name, None, float(inputs[i]), tab)
         ends = self._ends(inputs)
+        for k, (src, (t, h)) in enumerate(zip(getattr(self, "sources", ()), ends)):  # design 0020, §6.1
+            src.check_actions(k, None, t, h)
         self._last = [float(inputs[i]) for i, _ in self._times]
         return ends
+
+    def reserve_actions(self, n) -> None:
+        """Design 0020, §6.1: room for ``n`` pending actions (8 until then); an update that would leave more is
+        refused before anything changes (``ActionsFull``). At least 1, as in Rust."""
+        _action_capacity(n)
+        if self.events is not None:
+            self.events.actions = int(n)
+            for src in self.sources:
+                if src.adjust is not None:
+                    src.adjust.capacity = int(n)
 
     @property
     def overflowed(self):
@@ -6789,6 +6870,18 @@ class PyPanelStream:
         """Design 0020: lane ``lane``'s adjust kernel after the last update (the live checks, W0217 and W0218)."""
         return _adjust_of(self._lanes[lane].sources)
 
+    def reserve_actions(self, n) -> None:
+        """Design 0020, §6.1: room for ``n`` pending actions in every lane's adjust kernel, and in lanes and listings
+        added later."""
+        _action_capacity(n)
+        if self.events is None:
+            return
+        self.events.actions = int(n)
+        for sources in [lane.sources for lane in self._lanes] + list(self._listings):
+            for src in sources:
+                if src is not None and src.adjust is not None:
+                    src.adjust.capacity = int(n)
+
     def _ends(self, rows, present) -> list:
         """``{lane: [(t, end(t)) per event input]}`` for the present lanes, checked (before anything changes). A
         global input is one state for every lane: the lanes of a cross-section must end their rows together (and
@@ -6971,6 +7064,19 @@ class PyPanelStream:
                     from .calendars import range_error
                     raise ValueError(f"engine rejected the cross-section: {range_error(name, None, rows[j][i], tab)}")
         ends = self._ends(rows, present)
+        if self.events is not None:  # design 0020, §6.1: each present lane's adjust kernel (a new lane's listing's)
+            for j in present:
+                if j < len(self._lanes):
+                    sources = self._lanes[j].sources
+                else:
+                    li = (listings or {}).get(j)
+                    sources = self._listings[li] if li is not None and 0 <= li < len(self._listings) else ()
+                for k, src in enumerate(sources):
+                    if src is not None:
+                        try:
+                            src.check_actions(k, j, *ends[j][k])
+                        except ActionsFull as e:
+                            raise ValueError(f"engine rejected the cross-section: {e}") from None
         self._add_lanes(N, self._list(N, listings) if self.events is not None else ())
         for j in sorted((listings or {}).values(), reverse=True):
             del self._listings[j]

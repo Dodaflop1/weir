@@ -38,6 +38,12 @@
 //!   events, revisions, a global input and per-instrument ones), the events
 //!   taken read back, and snapshots, allocate nothing; a push to a full queue
 //!   is rejected without allocating or changing anything.
+//! - Adjusted prices (design 0020, phase 2), on the golden programs
+//!   `v18_adjusted` and `v18_adjusted_panel`: with the queues and the adjust
+//!   kernels reserved, 10,000 rows with splits, rolls and dividends pushed
+//!   between them (on time, late, due on their own row and hours later), and
+//!   snapshots, allocate nothing; a row over the kernel's capacity is rejected
+//!   without allocating or changing anything.
 
 // Not in the published crate, so not bound by its `rust-version` (Cargo.toml).
 #![allow(clippy::incompatible_msrv)]
@@ -777,7 +783,7 @@ fn events_do_not_allocate() {
     let mut rng = Rng::new(23);
     let golden: Vec<(String, Program)> = golden_files().into_iter()
         .filter_map(|(name, bytes)| Program::from_bytes(&bytes).ok().map(|p| (name, p)))
-        .filter(|(_, p)| !p.event_inputs().is_empty())
+        .filter(|(_, p)| !p.event_inputs().is_empty() && p.event_input("actions").is_none())
         .collect();
     assert_eq!(golden.len(), 2);
     for (name, program) in &golden {
@@ -873,5 +879,99 @@ fn events_do_not_allocate() {
         assert_eq!(rejected, Err(TickError::EventQueueFull { input: 0, capacity: 2 }), "{name}");
         assert_eq!(allocs, 0, "{name}: a rejected push allocated");
         assert_eq!(small.snapshot(), before, "{name}: a rejected push changed the state");
+    }
+}
+
+#[test]
+fn adjusted_prices_do_not_allocate() {
+    const H: f64 = 3_600_000_000.0;
+    let mut rng = Rng::new(20);
+    let golden: Vec<(String, Program)> = golden_files().into_iter()
+        .filter_map(|(name, bytes)| Program::from_bytes(&bytes).ok().map(|p| (name, p)))
+        .filter(|(_, p)| p.event_input("actions").is_some())
+        .collect();
+    assert_eq!(golden.len(), 2);
+    for (name, program) in &golden {
+        let (n, k) = (program.inputs().len(), program.outputs().len());
+        let actions = program.event_input("actions").unwrap();
+        let t_in = program.event_inputs()[actions].time_input();
+        let rows = WARMUP + TICKS;
+        let lanes = 3;
+        let mut panel = program.panel_stream();
+        let mut stream = program.stream();
+        stream.reserve_events(actions, 4 * rows).unwrap();
+        panel.reserve_events(actions, 4 * rows).unwrap();
+        stream.reserve_actions(64).unwrap();
+        panel.reserve_actions(64).unwrap();
+        stream.reserve_time_windows(4 * rows);
+        panel.reserve_time_windows(4 * rows);
+        panel.reserve_lanes(lanes);
+        for _ in 0..lanes {
+            panel.add_lane();
+        }
+        let mut out = vec![0.0; k];
+        let mut panel_out = vec![0.0; lanes * k];
+        let mut values = vec![0.0; n];
+        let mut panel_values = vec![0.0; lanes * n];
+        let presence = vec![true; lanes];
+        let mut known = f64::NEG_INFINITY;
+        // one row: up to two actions (late ones, ones due on their own row, ones due up to a day later), pushed
+        // to the stream and to each lane of the panel, then the update
+        let mut row = |r: usize, rng: &mut Rng, stream: &mut Stream, panel: &mut PanelStream,
+                       out: &mut [f64], panel_out: &mut [f64]| -> Result<(), TickError> {
+            let t = 1.7e15 + H * r as f64;
+            for _ in 0..rng.below(3) {
+                let at = if rng.below(4) == 0 { t - H * 0.5 } else { t + H * (rng.below(5) as f64) / 4.0 };
+                known = known.max(at.floor());
+                let effective = known + H * rng.below(24) as f64;
+                let split = [0.5, 1.0, 2.0][rng.below(3)];
+                let cash = [0.0, 0.01][rng.below(2)];
+                let roll = [0.99, 1.0, 1.01][rng.below(3)];
+                let v = [effective, split, cash, roll];
+                stream.push_event(actions, known, &v)?;
+                for lane in 0..lanes {
+                    panel.push_event(actions, Some(lane), known, &v)?;
+                }
+            }
+            for (i, x) in values.iter_mut().enumerate() {
+                *x = if i == t_in { t } else { rng.value() };
+            }
+            for lane in 0..lanes {
+                panel_values[lane * n..(lane + 1) * n].copy_from_slice(&values);
+            }
+            stream.update_into(&values, out)?;
+            panel.update(&panel_values, &presence, panel_out)?;
+            assert!(stream.adjust_state().is_some_and(|a| a[7] <= 64.0));
+            Ok(())
+        };
+        for r in 0..WARMUP {
+            row(r, &mut rng, &mut stream, &mut panel, &mut out, &mut panel_out).unwrap();
+        }
+        let mut buf = vec![0u8; 4 * stream.snapshot_len() + 4 * panel.snapshot_len() + (1 << 20)];
+        let (res, allocs) = allocations(|| {
+            for r in WARMUP..rows {
+                row(r, &mut rng, &mut stream, &mut panel, &mut out, &mut panel_out)?;
+            }
+            stream.snapshot_into(&mut buf).map_err(|_| TickError::OutputCount { expected: 0, got: 0 })?;
+            panel.snapshot_into(&mut buf).map_err(|_| TickError::OutputCount { expected: 0, got: 0 })?;
+            Ok::<(), TickError>(())
+        });
+        res.unwrap();
+        assert_eq!(allocs, 0, "{allocs} allocations in {TICKS} rows with actions of {name}");
+
+        // a row over the capacity: rejected without allocating or changing anything
+        let mut small = program.stream();
+        small.reserve_actions(2).unwrap();
+        for i in 0..3 {
+            small.push_event(actions, 1.6e15, &[1.6e15 + 1e12 * (i + 1) as f64, 2.0, 0.0, 1.0]).unwrap();
+        }
+        for (i, x) in values.iter_mut().enumerate() {
+            *x = if i == t_in { 1.6e15 } else { 1.0 };
+        }
+        let before = small.snapshot();
+        let (rejected, allocs) = allocations(|| small.update_into(&values, &mut out));
+        assert_eq!(rejected, Err(TickError::ActionsFull { event: actions, lane: None, row: None, capacity: 2 }));
+        assert_eq!(allocs, 0, "{name}: a rejected update allocated");
+        assert_eq!(small.snapshot(), before, "{name}: a rejected update changed the state");
     }
 }

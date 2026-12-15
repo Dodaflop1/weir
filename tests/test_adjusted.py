@@ -101,6 +101,14 @@ def bars(t, rng, scale=1.0) -> pd.DataFrame:
                         index=pd.DatetimeIndex([ts(u) for u in t], name="t"))
 
 
+def uniform(rng, lo, hi) -> float:
+    """``rng.uniform(lo, hi)``, bit for bit as numpy gives it on x86-64 (``lo + (hi - lo) * u``, two roundings), on
+    every platform: numpy's arm64 build may fuse the multiply and add (one rounding), which changed the last bit of
+    some actions on macOS and so the outputs the cross-platform fixtures record. Draws one double, as ``uniform``
+    does."""
+    return float(lo) + (float(hi) - float(lo)) * float(rng.random())
+
+
 SPLITS = [1 / 200, 0.01, 0.05, 0.1, 0.5, 2.0, 3.0, 10.0]
 
 
@@ -118,13 +126,13 @@ def random_actions(t, rng, n=None, scale=1.0, instruments=None) -> pd.DataFrame:
         elif u < 0.4 and out:
             eff = out[-1][1]  # two actions taking effect together
         else:
-            eff = float(np.floor(rng.uniform(lo, hi)))
+            eff = float(np.floor(uniform(rng, lo, hi)))
         kind = rng.choice(["split", "split", "dividend", "roll"])
-        value = (float(rng.choice(SPLITS)) if kind == "split" else float(rng.uniform(0.01, 0.4)) * scale
-                 if kind == "dividend" else float(rng.uniform(0.95, 1.05)))
+        value = (float(rng.choice(SPLITS)) if kind == "split" else uniform(rng, 0.01, 0.4) * scale
+                 if kind == "dividend" else uniform(rng, 0.95, 1.05))
         v = rng.random()
-        ann = None if v < 0.45 else eff - float(np.floor(rng.uniform(0, 10 * D))) if v < 0.8 else \
-            eff + float(np.floor(rng.uniform(H, 3 * D)))
+        ann = None if v < 0.45 else eff - float(np.floor(uniform(rng, 0, 10 * D))) if v < 0.8 else \
+            eff + float(np.floor(uniform(rng, H, 3 * D)))
         inst = None if instruments is None else str(rng.choice(instruments))
         out.append((inst, eff, kind, value, ann))
     df = pd.DataFrame(out, columns=["instrument", "effective", "kind", "value", "announced"])
@@ -302,7 +310,7 @@ class Compatibility(unittest.TestCase):
                     if f in now[k] and calendar_fields_compat.newly_saved(self, k, f, d.get(f), now[k]):
                         now[k][f] = d.get(f)
         changed = [k for k in before if now[k] != before[k]
-                   and k != "explain_W0501"]  # LUC-119: W0501 no longer names calendar fields
+                   and k != "explain_W0501"]  # LUC-119 and LUC-142 reword W0501's explanation
         self.assertEqual(changed, [])
 
     def test_a_program_without_adjusted_has_no_actions_input(self):
@@ -767,21 +775,19 @@ class Routing(unittest.TestCase):
             return a / lag(a, 1)
         return mom
 
-    def test_python_only_in_phase_1(self):
+    def test_both_engines_and_ir_18_since_phase_2(self):
+        """Phase 1 ran adjusting programs on the Python engine only; phase 2 (LUC-142) runs them on both, saves
+        them as IR 18, and reads the kernel through the `adjust` op (tests/test_adjusted_rust.py has the rest)."""
         s = self.sig()
         rng = np.random.default_rng(1)
-        df = bars(rows(30, rng), rng)
-        a = run(s, df, random_actions(rows(30, rng), rng, 3))
-        b = run(s, df, random_actions(rows(30, rng), rng, 3), engine="python")
-        self.assertEqual(a.shape, b.shape)
-        with self.assertRaises(RuntimeError):
-            s.backtest(df, actions=pd.DataFrame(columns=["effective", "kind", "value"]), engine="rust")
-        with self.assertRaises(WeirError) as cm:
-            s.saved_ir()
-        self.assertEqual(cm.exception.codes, ["W0501"])
-        with self.assertRaises(ValueError):
-            s.ir.to_text()
-        self.assertTrue(s.program_text().startswith("weir-ir provisional-0020\n"))
+        t = rows(30, rng)
+        df = bars(t, rng)
+        acts = random_actions(t, rng, 3)
+        self.assertTrue(same(run(s, df, acts, engine="rust"), run(s, df, acts, engine="python")))
+        self.assertTrue(s.saved_ir().startswith("weir-ir 18\n"))
+        self.assertTrue(s.ir.to_text().startswith("weir-ir 18\n"))
+        self.assertIn("\nadjust 0 2 0.0 0.0\n", s.saved_ir())
+        self.assertEqual(s.program_text(), s.saved_ir())
         self.assertIn("ev[actions].adjust(split)", s.explain())
 
     def test_actions_are_required(self):
@@ -1023,7 +1029,7 @@ class PlantedSplit(unittest.TestCase):
 
 
 # =====================================================================================================================
-def drive(sig, df, ev, rng, late_p=0.0, split_at=None):
+def drive(sig, df, ev, rng, late_p=0.0, split_at=None, engine="python"):
     """Run ``sig`` live over the single-instrument frame ``df``, pushing each action of the event table ``ev`` before
     the first row that can see it, or with probability ``late_p`` one or two rows later (late, W0917); restarting
     from a snapshot before row ``split_at`` if given. Returns (outputs (T, k), [(log, event log)], pending at the
@@ -1035,7 +1041,7 @@ def drive(sig, df, ev, rng, late_p=0.0, split_at=None):
     late = rng.random(len(slot)) < late_p
     slot[late] += rng.integers(1, 3, int(late.sum()))
     slot = np.maximum.accumulate(np.minimum(slot, len(t))) if len(slot) else slot
-    live = sig.live(clock=lambda: 1e10)
+    live = sig.live(clock=lambda: 1e10, engine=engine)  # phase 1's reference; LUC-142's tests drive Rust too
     logs, outs, i, pending = [], [], 0, None
     names = sig.output_names
     for r in range(len(t) + 1):
@@ -1043,7 +1049,7 @@ def drive(sig, df, ev, rng, late_p=0.0, split_at=None):
             snap = live.state_bytes()
             pending = _pending(live)
             logs.append((live.log, live.event_log["actions"]))
-            live = load_state(sig, snap, clock=lambda: 1e10)
+            live = load_state(sig, snap, clock=lambda: 1e10, engine=engine)
         while i < len(order) and slot[i] <= r:
             j = int(order[i])
             live.event("actions", known_at=int(known[j]), effective=ts(ev["effective"].iloc[j]),
@@ -1060,7 +1066,10 @@ def drive(sig, df, ev, rng, late_p=0.0, split_at=None):
 
 def _pending(live) -> int:
     """How many actions the stream holds that no row has applied yet: queued, or visible but not yet effective."""
-    return sum(len(src.queue) + len(src.cursors[0].adjust.pending) for src in live._stream.sources)
+    st = live._stream
+    if hasattr(st, "sources"):
+        return sum(len(src.queue) + len(src.cursors[0].adjust.pending) for src in st.sources)
+    return st.adjust_state().pending_count  # the Rust engine: visible and not yet effective (the queue's isn't read)
 
 
 def replay(sig, logs) -> np.ndarray:
@@ -1257,8 +1266,8 @@ class PlantedBugs(unittest.TestCase):
 
     def test_the_anchor_dropped(self):
         """Actions effective before the first row applied instead of absorbed: the oracle."""
-        def init(self, real=engine_py.AdjustState.__init__):
-            real(self)
+        def init(self, capacity=None, real=engine_py.AdjustState.__init__):
+            real(self, capacity)
             self.first = -math.inf
         with mock.patch.object(engine_py.AdjustState, "__init__", init):
             self.assertNotEqual(kernel_mismatches(N_RANDOM), [])
@@ -1661,7 +1670,7 @@ class SnapshotsKeepTheChecks(unittest.TestCase):
     def test_a_snapshot_of_the_first_format_is_refused_by_name(self):
         from weir.snapshot import WrongProgramError
         f = BadDividend.sig()
-        live = f.live(clock=lambda: 1e18)
+        live = f.live(clock=lambda: 1e18, engine="python")  # the Python engine's own refusal (Rust's: LUC-142's tests)
         live.update(t=ts(T0), close=10.0)
 
         def save(self, w):  # the first build: a bool after the tag, no version
@@ -1674,7 +1683,7 @@ class SnapshotsKeepTheChecks(unittest.TestCase):
         with mock.patch.object(engine_py.AdjustState, "save", save):
             snap = live.state_bytes()
         with self.assertRaises(WrongProgramError) as cm:
-            load_state(f, snap, clock=lambda: 1e18)
+            load_state(f, snap, clock=lambda: 1e18, engine="python")
         self.assertIn("format 1", str(cm.exception))
 
 

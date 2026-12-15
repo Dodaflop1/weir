@@ -571,7 +571,12 @@ no such limit.
 A program with an event input (design 0023, `Events(...)` in its signature)
 couldn't be saved in phases 1 and 2, when event inputs ran on the Python
 engine only; since phase 3 it saves as IR 17 and runs on both engines.
-`weir.sweep` doesn't take event inputs yet, and refuses them with this code."""
+`weir.sweep` doesn't take event inputs yet, and refuses them with this code.
+
+A program with adjusted prices (`adjusted()`, `as_traded()`, design 0020)
+couldn't be saved in that design's phase 1, when they ran on the Python
+engine only; since phase 2 it saves as IR 18 or later and runs on both engines.
+`weir.sweep` refuses it, as it refuses every program with an event input."""
 
 EXPLANATIONS["W0503"] = """No longer raised: signals with a timeframe save like any other.
 
