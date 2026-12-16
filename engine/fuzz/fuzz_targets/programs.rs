@@ -4,25 +4,27 @@
 //! timeframes on calendar tables with gated nodes and `fresh` on a panel, and
 //! design 0019's rolling ops on count and time windows and a timeframe,
 //! design 0021's capacity brokers, design 0022's margin and financing
-//! brokers, design 0036's entry orders and trade management and design 0039's
-//! percent costs and cost series, on one instrument and with sleeves).
+//! brokers, design 0036's entry orders and trade management, design 0039's
+//! percent costs and cost series, on one instrument and with sleeves, and
+//! LUC-119's calendar fields).
 
 use weir_signals::Program;
 
 macro_rules! golden {
     ($($name:literal),* $(,)?) => {
-        [$(include_str!(concat!("../../../tests/golden/", $name, ".weir-ir"))),*]
+        &[$(include_str!(concat!("../../../tests/golden/", $name, ".weir-ir"))),*]
     };
 }
 
-const TEXTS: [&str; 35] = golden![
+// a slice, so the list can't disagree with a count (LUC-144)
+const TEXTS: &[&str] = golden![
     "v1_windows", "v2_scan", "v3_time_windows", "v4_conditions", "v5_fixed_point", "v6_panel", "v7_fixed_point",
     "v7_mean_rev", "v7_scan", "v7_strategy", "v7_panel_cs", "v7_panel_ticked", "v8_panel_strategy", "v9_portfolio",
     "v10_reverse_on_close", "v10_panel_reverse", "v9_portfolio_lots", "v11_portfolio_ticks", "v12_utc", "v12_dst",
     "v12_xnys", "v12_cmes", "v12_xhkg", "v13_timeframes", "v14_rolling", "v15_capacity", "v15_capacity_panel",
     "v16_margin", "v16_margin_panel", "v19_entry_orders", "v19_entry_orders_panel", "v21_percent_costs",
     "v21_percent_costs_panel", "v22_trade_management", "v22_trade_management_panel", "v23_cost_series",
-    "v23_cost_series_panel",
+    "v23_cost_series_panel", "v24_calendar_fields",
 ];
 
 /// Where a program with timeframes (IR 12 to 14) starts its timestamps: inside
@@ -33,7 +35,8 @@ const TF_T0: f64 = 1.717e15;
 /// with timeframes steps of 15 minutes to 2 hours (whole bars, or too close,
 /// or past the table now and then), so that most ticks are accepted.
 pub fn tick_time(b: &mut Bytes, program: &Program, last: f64) -> f64 {
-    // IR 15's to 22's goldens have no timeframes; IR 23's timetables cover 2000 to 2040, around `TF_T0` too
+    // IR 15's to 22's goldens have no timeframes; IR 23's timetables cover 2000 to 2040 and IR 24's
+    // calendar table all of 2024, around `TF_T0` too
     if program.ir_version() < 12 || (15..23).contains(&program.ir_version()) {
         return b.time(last);
     }
@@ -45,8 +48,9 @@ pub fn tick_time(b: &mut Bytes, program: &Program, last: f64) -> f64 {
     }
 }
 
-/// The IR 17 goldens (design 0023): event inputs on one instrument, and on a panel with a global input.
-const EVENT_TEXTS: [&str; 2] = golden!["v17_events", "v17_events_panel"];
+/// The IR 17 goldens (design 0023): event inputs on one instrument, and on a panel with a global input;
+/// and the IR 18 goldens (design 0020): adjusted prices from corporate actions, alone and on a panel.
+const EVENT_TEXTS: &[&str] = golden!["v17_events", "v17_events_panel", "v18_adjusted", "v18_adjusted_panel"];
 
 /// The programs with event inputs (the `events` and `restore` targets).
 pub fn event_programs() -> &'static [Program] {
