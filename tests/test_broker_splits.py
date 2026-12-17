@@ -607,6 +607,86 @@ class LiveWarmupsAndRestores(unittest.TestCase):
                         got.append(step["B"][col] if prog is pf else step["B"].values[col])
                     self.assertEqual(got, target, (prog.name, pushed, a, b))
 
+    def test_chunked_warmups_apply_each_split_once(self):
+        # review 2: the table fed again with each chunk; a chunk boundary before the split (bar 6) and after it
+        s, df, idx, acts = LiveDerivation.case()
+        want = s.backtest(df, actions=acts).bars["position"].tolist()
+        for engine in ENGINES:
+            for cut in (3, 8):
+                live = s.live(engine=engine)
+                got = live.warmup(df.iloc[:cut], actions=acts).bars["position"].tolist()
+                got += live.warmup(df.iloc[cut:], actions=acts).bars["position"].tolist()
+                self.assertEqual(got, want, (engine, cut))
+        # a table that gives a split twice applies it twice, in a backtest and in a chunked warmup
+        twice = pd.concat([acts, acts], ignore_index=True)
+        want2 = s.backtest(df, actions=twice).bars["position"].tolist()
+        self.assertEqual(want2[6], 400.0)
+        live = s.live()
+        got = live.warmup(df.iloc[:3], actions=twice).bars["position"].tolist()
+        got += live.warmup(df.iloc[3:], actions=twice).bars["position"].tolist()
+        self.assertEqual(got, want2)
+
+    def test_chunked_panel_and_portfolio_warmups(self):
+        s, df, idx, acts = LiveDerivation.case()
+        sl = weir.strategy(size=weir.units(100), splits=True, sleeves=2)(s.fn)
+        long = pd.concat([df.assign(instrument=n) for n in ("A", "B")]).set_index("instrument", append=True)
+        long = long.sort_index()
+        acts_b = acts.assign(instrument="B")
+
+        @weir.portfolio(capital=10_000.0, cash_buffer=0.0, splits=True)
+        def pf(open: Price, close: Price) -> weir.Weights:
+            return weir.Weights(0.5)
+        times = long.index.get_level_values(0)
+        for prog, data, col in ((sl, long, "position"), (pf, long[["open", "close"]], "units")):
+            want = prog.backtest(data, actions=acts_b).bars[col].to_numpy()
+            for engine in ENGINES:
+                for cut in (3, 8):
+                    live = prog.live(universe=["A", "B"], engine=engine)
+                    a = live.warmup(data[times < idx[cut]], actions=acts_b).bars[col].to_numpy()
+                    b = live.warmup(data[times >= idx[cut]], actions=acts_b).bars[col].to_numpy()
+                    self.assertTrue(same(np.r_[a, b], want), (prog.name, engine, cut))
+
+    def test_a_split_pushed_again_is_ignored(self):
+        # review 2: after a warmup whose table has it, and again after a restore: W0219, applied once
+        s, df, idx, acts = LiveDerivation.case()
+        want = s.backtest(df, actions=acts).bars["position"].tolist()
+        for engine in ENGINES:
+            live = s.live(engine=engine)
+            got = live.warmup(df.iloc[:5], actions=acts).bars["position"].tolist()
+            with warnings.catch_warnings(record=True) as w:
+                warnings.simplefilter("always", WeirWarning)
+                got += self.feed(live, df, idx, range(5, 12), events=[(5, 6, 2.0)])
+            self.assertEqual(got, want, engine)
+            self.assertEqual(sum("W0219" in str(x.message) for x in w), 1)
+            for a in ENGINES:
+                live = s.live(engine=a)
+                got = self.feed(live, df, idx, range(0, 4), events=[(2, 6, 2.0)])
+                live = weir.load_state(s, live.state_bytes(), engine=engine)
+                with warnings.catch_warnings(record=True) as w:
+                    warnings.simplefilter("always", WeirWarning)
+                    got += self.feed(live, df, idx, range(4, 12), events=[(4, 6, 2.0)])
+                self.assertEqual(got, want, (a, engine))
+                self.assertEqual(sum("W0219" in str(x.message) for x in w), 1)
+                # and once applied: pushed again after its bar, it is ignored too (not split late)
+                with warnings.catch_warnings(record=True) as w:
+                    warnings.simplefilter("always", WeirWarning)
+                    live.event("actions", known_at=idx[11], effective=idx[6], split=2.0)
+                self.assertEqual(sum("W0219" in str(x.message) for x in w), 1)
+        self.assertIn("W0219", weir.diagnostics.EXPLANATIONS)
+
+    def test_a_malformed_memo_is_a_corrupt_snapshot(self):
+        from weir.live import LiveSplits
+        from weir.snapshot import CorruptSnapshotError
+
+        class Holder:
+            def __init__(self, memo):
+                self.split_memo = memo
+        for memo in (b'{"n":1e999,"pending":[],"applied":[],"prev":[]}', b"[" * 100_000 + b"]" * 100_000,
+                     b"\xff\xfe", b'{"n":0}', b'{"n":0,"pending":[[null,1e999,0,2]],"applied":[],"prev":[]}',
+                     b'{"n":0,"pending":[["A",1,0]],"applied":[],"prev":[]}', b"null"):
+            with self.assertRaises(CorruptSnapshotError, msg=memo[:40]):
+                LiveSplits(Holder(memo))
+
     def test_the_log_of_a_strategy_that_does_not_adjust(self):
         s, df, idx, acts = LiveDerivation.case()
         live = s.live()

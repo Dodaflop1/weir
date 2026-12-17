@@ -395,6 +395,7 @@ class LiveSplits:
 
     def __init__(self, stream=None):
         self.pending: dict = {}  # instrument (None for one) -> [(effective µs, push order, q)]
+        self.applied: dict = {}  # instrument -> [(effective µs, q)]: split (or absorbed) on a row already processed
         self.prev: dict = {}     # instrument -> the time of its last row
         self._n = 0
         self._stream = stream
@@ -409,20 +410,48 @@ class LiveSplits:
         import json
         state = {"n": self._n,
                  "pending": [[k, e, s, q] for k, acts in self.pending.items() for e, s, q in acts],
+                 "applied": [[k, e, q] for k, acts in self.applied.items() for e, q in acts],
                  "prev": [[k, t] for k, t in self.prev.items()]}
         self._stream.split_memo = json.dumps(state, separators=(",", ":")).encode()
 
     def _load(self, memo: bytes) -> None:
+        """The memo of a restored stream; any memo that isn't one ``_dump`` wrote is a ``CorruptSnapshotError``."""
         import json
         from .snapshot import CorruptSnapshotError
         try:
             state = json.loads(memo.decode())
-            self._n = int(state["n"])
-            for k, e, s, q in state["pending"]:
-                self.pending.setdefault(k, []).append((float(e), int(s), float(q)))
-            self.prev = {k: float(t) for k, t in state["prev"]}
-        except (ValueError, KeyError, TypeError, UnicodeDecodeError) as err:
-            raise CorruptSnapshotError(0, f"the splits memo isn't readable ({err})") from None
+            n = int(state["n"])
+            pending, applied = {}, {}
+            for k, e, sq, q in state["pending"]:
+                pending.setdefault(_key(k), []).append((_finite(e), int(sq), _finite(q)))
+            for k, e, q in state["applied"]:
+                applied.setdefault(_key(k), []).append((_finite(e), _finite(q)))
+            prev = {_key(k): _finite(t) for k, t in state["prev"]}
+        except Exception as err:  # noqa: BLE001 - every malformed memo (overflow, recursion, types) is corrupt
+            raise CorruptSnapshotError(0, f"the splits memo isn't readable ({type(err).__name__}: {err})") from None
+        self._n, self.pending, self.applied, self.prev = n, pending, applied, prev
+
+    def duplicate(self, instrument, effective, split, label) -> bool:
+        """Whether an action pushed now repeats a split already pending or already applied (the same instrument,
+        effective time and q): warned W0219, and ignored, so a split pushed twice (again after a restore, or after
+        a warmup whose table had it) never applies twice. Values that don't parse are left to the push's checks."""
+        try:
+            stamp = _pandas().Timestamp(effective) if isinstance(effective, str) else effective
+            eff = _event_value(stamp, _time_type(), label, "effective")
+            q = _number(split, label, "split")
+        except (TypeError, ValueError):
+            return False
+        if q == 1.0:
+            return False
+        held = [(e, v) for e, _, v in self.pending.get(instrument, ())] + list(self.applied.get(instrument, ()))
+        if (eff, q) not in held:
+            return False
+        what = "is pending" if (eff, q) in [(e, v) for e, _, v in self.pending.get(instrument, ())] else \
+            "was applied"
+        warnings.warn(f"W0219: a split of {q:g} for `{label}` effective at {_iso_us(eff)} {what} already: this push "
+                      "repeats it and is ignored (a split is applied once; push an action only once, also after a "
+                      "restore or a warmup with its table)", _warning(), stacklevel=4)
+        return True
 
     def push(self, instrument, known_at, effective, split, cash, roll, label, checked=False) -> None:
         """One action. ``checked``: the engine's event input has already parsed and checked it."""
@@ -445,12 +474,23 @@ class LiveSplits:
         self._n += 1
         self._dump()
 
-    def seed(self, instrument, effective, split, after) -> None:
-        """Actions of a warmup's table not yet applied: those effective after ``after`` (the instrument's last row
-        fed), kept as if pushed, in the table's order."""
+    def seed(self, instrument, effective, split) -> None:
+        """The actions of a warmup's table not yet applied: those effective after the instrument's last row (all
+        before its first), kept as if pushed, in the table's order. A table fed again (a warmup in chunks) adds
+        none twice: each (effective, q) is kept as many times as the table has it, counting those already pending,
+        so a row the table really gives twice still applies twice, as in a backtest."""
+        after = self.prev.get(instrument, -math.inf)
+        have: dict = {}
+        for e, _, q in self.pending.get(instrument, ()):
+            have[(e, q)] = have.get((e, q), 0) + 1
+        seen: dict = {}
         for e, q in zip(effective, split):
-            if e > after and q != 1.0:
-                self.pending.setdefault(instrument, []).append((float(e), self._n, float(q)))
+            e, q = float(e), float(q)
+            if e <= after or q == 1.0:
+                continue
+            seen[(e, q)] = seen.get((e, q), 0) + 1
+            if seen[(e, q)] > have.get((e, q), 0):
+                self.pending.setdefault(instrument, []).append((e, self._n, q))
                 self._n += 1
         self._dump()
 
@@ -467,11 +507,28 @@ class LiveSplits:
         return q
 
     def commit(self, instrument, t_us) -> None:
-        """The row at ``t_us`` was accepted: drop what is now effective."""
+        """The row at ``t_us`` was accepted: what is now effective is applied (or absorbed, on the first row)."""
         self.prev[instrument] = t_us
         if instrument in self.pending:
-            self.pending[instrument] = [a for a in self.pending[instrument] if a[0] > t_us]
+            done = [a for a in self.pending[instrument] if a[0] <= t_us]
+            if done:
+                self.applied.setdefault(instrument, []).extend((e, q) for e, _, q in done)
+                self.pending[instrument] = [a for a in self.pending[instrument] if a[0] > t_us]
         self._dump()
+
+
+def _key(k):
+    """An instrument as the memo names it: a name, or None for one instrument (JSON keeps both)."""
+    if k is not None and not isinstance(k, (str, int)):
+        raise TypeError(f"an instrument {k!r}")
+    return k
+
+
+def _finite(v) -> float:
+    x = float(v)
+    if not math.isfinite(x):
+        raise ValueError(f"a value {v!r} that isn't finite")
+    return x
 
 
 def _time_type():
@@ -1084,7 +1141,7 @@ class SplitsMixin:
             sp = self._live_splits()
             for inst in ([None] if insts is None else _pandas().unique(insts)):
                 mine = np.ones(len(eff), dtype=bool) if insts is None else insts == inst
-                sp.seed(inst, eff[mine], q[mine], -math.inf)
+                sp.seed(inst, eff[mine], q[mine])
         return super()._feed(data, events)
 
     def event(self, name, instrument=None, /, *, known_at, period=None, revision=None, **fields) -> None:
@@ -1094,6 +1151,8 @@ class SplitsMixin:
         if name == "actions" and self.signal.splits:
             label = f"actions` of `{instrument}"
             adjusted = self.signal.ir.adjusted
+            if self._live_splits().duplicate(instrument, fields.get("effective"), fields.get("split", 1.0), label):
+                return  # W0219: not pushed to the event input either, so `event_log` replays what live did
             if adjusted:
                 super().event(name, instrument, known_at=known_at, period=period, revision=revision, **fields)
             from .actions import DEFAULTS

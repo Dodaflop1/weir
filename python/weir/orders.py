@@ -3687,6 +3687,8 @@ class LiveStrategy(LiveSignal):
         if name != "actions" or not self.signal.splits:
             return super().event(name, known_at=known_at, period=period, revision=revision, **fields)
         adjusted = self.signal.ir.adjusted
+        if live_splits(self).duplicate(None, fields.get("effective"), fields.get("split", 1.0), "actions"):
+            return  # W0219: not pushed to the event input either, so `event_log` replays what live did
         if adjusted:
             super().event(name, known_at=known_at, period=period, revision=revision, **fields)
         from .actions import DEFAULTS
@@ -3718,8 +3720,7 @@ class LiveStrategy(LiveSignal):
         t = _bar_times_us(s, data, cols)
         ev = _quiet_events(table)
         sp = live_splits(self)
-        sp.seed(None, np.asarray(ev["effective"], dtype=np.float64), np.asarray(ev["split"], dtype=np.float64),
-                -math.inf)
+        sp.seed(None, np.asarray(ev["effective"], dtype=np.float64), np.asarray(ev["split"], dtype=np.float64))
         q = np.ones(len(t))
         for i, ti in enumerate(t):
             q[i] = sp.peek(None, float(ti))

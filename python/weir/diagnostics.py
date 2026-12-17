@@ -878,6 +878,21 @@ instrument. The backtest warns once with the count and the first row; live
 warns on each row it happens. (Code from design 0020's W0214-W0219.)"""
 
 
+EXPLANATIONS["W0219"] = """Runtime warning: a split pushed live that is already pending or applied.
+
+A strategy or portfolio whose broker rescales across splits (design 0020's
+phase 3) derives each bar's `_split` live from the actions pushed with
+`live.event("actions", ...)` when an update leaves it out. A push that
+repeats a split it already holds (the same instrument, effective time and
+q), pending or already applied, would split the position twice: it is
+ignored, and this warns. It happens when an action is pushed again after
+`load_state` (a snapshot keeps the actions pushed before it), or after a
+`warmup(..., actions=table)` whose table had it. Push each action once. A
+backtest's table is not affected: a row it gives twice applies twice, as
+before, and so does a warmup with that table. (Code from design 0020's
+W0214-W0219.)"""
+
+
 EXPLANATIONS["W0940"] = """Runtime warning: the benchmark doesn't cover the whole strategy.
 
 `stats(benchmark=)`, `by_year(benchmark=)` and `by_month(benchmark=)` compare
