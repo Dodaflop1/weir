@@ -1230,3 +1230,87 @@ EXPLANATIONS["W0963"] = """Runtime warning: the evaluation is still open.
 
 The data ended before any rule decided the evaluation: no failure, and no
 pass (design 0037, D10). `res.evaluation` says how far it got."""
+
+
+# design 0038 (futures chains and rolls), phase 1: compile time W0240-W0241, runtime W0964-W0966, W0968, W0969
+EXPLANATIONS["W0240"] = """A raw futures price carried across rows.
+
+A futures program (`futures=weir.futures.Futures(...)`, design 0038) reads the
+bars of the contract it holds, and that contract changes at each roll: NQ's
+next contract trades about 1% higher. On one row the raw `open`, `high`,
+`low`, `close` and `volume` are real prices of one contract, so `close >
+20000`, `close - open` and `close + (close - stop) * 1.5` are fine. A value
+carried to a later row by `lag`, `diff`, a rolling or EMA indicator,
+`cumsum`, `ffill`, `valuewhen`, a `scan`'s state, a timeframe accessor
+(`day.last(close)`) or a `weir.ta` function (`ta.atr(high, low, close)`
+compares a high with the previous close) can be the old contract's after a
+roll: `stop = lag(low, 5)` would put a stop at a price of the contract no
+longer held.
+
+Carry the adjusted price instead, which has no jump at a roll, and convert at
+the end: `as_traded(lag(adjusted(low), 5))` is the same level when no roll
+happened in the window, and that level in today's contract when one did.
+What one row makes of its own prices can be carried: a comparison (`lag(close
+< open, 5)`), a ratio (`(close - open) / open`) or a range (`high - low`),
+which a roll changes by at most its factor, with no jump. For volume, use the
+input `chain_volume`, the held and next contracts' volume together. Programs
+without `futures=` are never checked."""
+
+EXPLANATIONS["W0241"] = """A point value or tick that disagrees with the contract spec.
+
+A futures program takes its point value and tick from the spec it trades
+(design 0038, D6): `Futures(NQ)` is $20 a point on a 0.25 grid, `Futures(MNQ)`
+$2 a point on the same grid. A `contracts(n, point_value=...)` or a
+`Price(tick=...)` annotation that says otherwise would multiply every P&L by
+the wrong number, or round prices to a grid the contract doesn't trade on.
+Leave them out: `contracts(n)` and `Price` take the spec's, so
+`with_futures(Futures(MNQ, ...))` runs the same rules on the other contract."""
+
+EXPLANATIONS["W0964"] = """Runtime warning: a roll forced by the backstop.
+
+Every roll rule has a backstop (design 0038, §3.3): if the rule hasn't fired
+by the end of the session `exit_before` sessions (default 1) before the one
+holding the contract's deadline (its last trade, or its first notice day),
+the roll is decided at the last bar ending by then, and filled at the next
+open. A volume or open-interest rule whose next contract never overtook the
+held one rolls this way. When the held or the next contract has no positive
+close at the backstop, the roll has no factor (a ratio of closes is
+undefined): the adjusted series is NaN from its fill on, and the warning says
+so."""
+
+EXPLANATIONS["W0965"] = """Runtime warning: open interest read from a column without publication times.
+
+Exchanges publish a trading date's open interest the next morning, so a
+vendor's column stamped with the trade date isn't known at that date's close
+(design 0038, D2). `Roll.open_interest` reads each per-row value as known at
+`published` (08:30 in the calendar's zone by default) on the next trading
+date, so it rolls a session later than a naive read would. Give `Chain(...,
+open_interest=table)` with `contract`, `known_at` and `open_interest` to use
+real publication times."""
+
+EXPLANATIONS["W0966"] = """Runtime warning: a roll decision deferred.
+
+A roll's factor is the next contract's close over the held one's at the
+decision bar (design 0038, §3.4), so the decision needs a positive close of
+both. On a bar where either is missing or not positive, the decision waits
+for the next bar that has both; the warning counts the bars waited. At the
+backstop it no longer waits (W0964)."""
+
+EXPLANATIONS["W0968"] = """Warning: a stitched series moves unusually near a known expiry or roll date.
+
+`weir.futures.check_continuous(series, spec)` looks at a series you say is
+stitched front-month futures data (such as Yahoo's `NQ=F`) for returns near
+the spec's known expiries and roll dates that are large next to the series'
+typical returns (design 0038, §5.2). A jump there is usually the price gap
+between two contracts, which nobody could trade, and a backtest on the series
+books it as a gain or a loss. It is a heuristic, and nothing calls it
+automatically: load each contract's bars as a `weir.futures.Chain` instead."""
+
+EXPLANATIONS["W0969"] = """Runtime warning: a roll's fill carried.
+
+A roll decided at a bar's close fills at the first later bar where both the
+held and the next contract have an open (design 0038, §3.2). On the bars in
+between, the old contract is still the one held: its bars are the program's
+inputs, and the roll stays pending. If the wait reaches the old contract's
+deadline, the position is closed there and the chain moves on to the next
+contract."""

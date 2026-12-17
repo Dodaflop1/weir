@@ -48,7 +48,7 @@ class Expr:
     """A symbolic time series. Build these with operators and weir functions."""
 
     __slots__ = ("op", "args", "params", "ty", "loc", "scan", "out_types", "clocks", "dev", "gate", "in_step",
-                 "restated")
+                 "restated", "level")
     __array_priority__ = 1000  # make numpy scalars defer to our operators
     __hash__ = object.__hash__
 
@@ -70,6 +70,9 @@ class Expr:
         # node inside a scan step that reads the state (it steps with its scan).
         # `restated` marks a value computed from a `vintage="restated"` event table (design 0023, D6).
         _infer_clock(self)
+        # `level` (design 0038, §3.5): in a futures program, the raw input a value is a contract-level price of
+        # (`"low"`), or None. Only a futures program's raw inputs are marked, so nothing else changes.
+        _infer_level(self)
 
     def __repr__(self) -> str:
         return f"<weir series {self.op} : {self.ty.name}>"
@@ -625,6 +628,76 @@ def _infer_clock(e: Expr) -> None:
         e.args = (*args[:-1], step.node("start", loc=e.loc))  # windows on a timeframe span its bars' labels
     e.clocks = frozenset((step,))
     e.dev = False
+
+
+# --- design 0038, §3.5: the contract-level mark of a futures program's raw prices (W0240) ----------------------
+# While > 0, a stateful op on a marked value isn't refused: the compiler's own lowering (a dividend's previous close,
+# `_m_cash`) carries the raw close across rows for a reason the user didn't write.
+_LEVEL_EXEMPT = [0]
+
+
+def _infer_level(e: Expr) -> None:
+    """Set ``e.level``: the raw input whose contract-level price ``e`` still is, or None (design 0038, §3.5).
+
+    Kept by what still gives a level (a level plus or minus anything, times or divided by a number, an average,
+    ``minimum``/``maximum``/``where`` of levels); dropped by a comparison (a `Bool`), a difference of two levels
+    (a range in points), a ratio (a result with no unit), an adjusted value (`adjusted()`). A stateful op on a
+    marked value carries it across rows: W0240, and the result is unmarked, so one mistake reports once."""
+    e.level = None
+    marked = [a for a in e.args if getattr(a, "level", None) is not None]
+    if not marked:
+        return
+    op = e.op
+    if op in STATEFUL or (op == "tf" and getattr(e.args[0], "level", None) is not None):
+        if not _LEVEL_EXEMPT[0]:
+            _report_once(_contract_level(e, marked[0].level))
+        return
+    ty = e.ty
+    if ty.kind != "num" or ty.adjusted or ty.is_ratio and op == "div":
+        return
+    if op in ("sub", "isub") and len(marked) == 2:  # a range in points (`isub`: on a tick grid)
+        return
+    e.level = marked[0].level
+
+
+def _source_text(loc) -> str | None:
+    """The source of a one-line call at ``loc`` (Python 3.11+ gives its columns), or None."""
+    if loc is None or loc.col is None or loc.end_col is None or loc.end_lineno not in (None, loc.lineno):
+        return None
+    import linecache
+    line = linecache.getline(loc.filename, loc.lineno)
+    text = line[loc.col:loc.end_col].strip() if line else ""
+    return text or None
+
+
+_CALL = re.compile(r"^([\w.]+)\(\s*(open|high|low|close|volume)\s*(,.*)?\)$", re.S)
+
+
+def _contract_level(e: Expr, inp: str) -> Diagnostic:
+    """W0240: a raw futures price carried across rows by ``e`` (design 0038, §3.5)."""
+    name = "timeframe accessor" if e.op == "tf" else _public_name(e)
+    text = _source_text(e.loc)
+    call = text or f"{name}({inp}, ...)"
+    k = e.params[0] if e.op == "lag" and e.params else None
+    if k is not None and float(k) == int(k) and int(k) > 0:
+        what = f"the {inp} {int(k)} bar{'s' if int(k) > 1 else ''} ago is the old contract's"
+    else:
+        what = f"it mixes the old contract's `{inp}` with the new contract's"
+    m = _CALL.match(text or "")
+    if inp == "volume":
+        hints = ["use `chain_volume` (an input `chain_volume: Volume`): the held and the next contracts' volume "
+                 "together, which has no jump at a roll",
+                 "or carry a ratio of volumes from one row, which has no contract's scale"]
+    else:
+        fix = (f"as_traded({m.group(1)}(adjusted({m.group(2)}){m.group(3) or ''}))" if m
+               else f"as_traded(lag(adjusted({inp}), 5))")
+        hints = [f"carry the adjusted price and convert at the end: `{fix}`",
+                 "this is the same level when no roll happened in the window, and that level in today's contract "
+                 "when one did",
+                 "or carry what one row makes of its own prices: a comparison (`close < open`), a ratio "
+                 "(`(close - open) / open`) or a range (`high - low`)"]
+    return Diagnostic("W0240", f"`{call}` mixes contracts: after a roll, {what}", e.loc,
+                      "a raw futures price carried across rows", hints)
 
 
 def _on_clock(on, loc):
@@ -2910,18 +2983,28 @@ def _m_cash(ctx, loc) -> Expr:
     previous close, or no previous close) is left out, so it damages that row's return only, never the rows
     after it; the backtest and live warn W0218 for it."""
     if "m_cash" not in ctx["cache"]:
-        from .events import CASH, STEP
-        close = _as_float(ctx["close"], loc)
-        d = _adjust_read(ctx, CASH, Price, loc)
-        prev = Expr("lag", (Expr("ffill", (close,), (), Price, loc),), (1.0,), Price, loc)
-        basis = Expr("div", (prev, _adjust_read(ctx, STEP, Ratio, loc)), (), Price, loc)
-        one = Expr("const", (), (1.0,), Ratio, loc)
-        f = Expr("sub", (one, Expr("div", (d, basis), (), Ratio, loc)), (), Ratio, loc)
-        f = Expr("where", (Expr("isnan", (f,), (), Bool, loc), one, f), (), Ratio, loc)  # no previous close
-        ok = Expr("and", (Expr("gt", (f, Expr("const", (), (0.0,), Ratio, loc)), (), Bool, loc),
-                          Expr("lt", (f, Expr("const", (), (math.inf,), Ratio, loc)), (), Bool, loc)), (), Bool, loc)
-        ctx["cache"]["m_cash"] = Expr("cumprod", (Expr("where", (ok, f, one), (), Ratio, loc),), (), Ratio, loc)
+        _LEVEL_EXEMPT[0] += 1
+        try:
+            ctx["cache"]["m_cash"] = _m_cash_node(ctx, loc)
+        finally:
+            _LEVEL_EXEMPT[0] -= 1
     return ctx["cache"]["m_cash"]
+
+
+def _m_cash_node(ctx, loc) -> Expr:
+    """``_m_cash``'s nodes; the previous raw close is carried across rows here by the lowering itself (W0240's
+    exemption)."""
+    from .events import CASH, STEP
+    close = _as_float(ctx["close"], loc)
+    d = _adjust_read(ctx, CASH, Price, loc)
+    prev = Expr("lag", (Expr("ffill", (close,), (), Price, loc),), (1.0,), Price, loc)
+    basis = Expr("div", (prev, _adjust_read(ctx, STEP, Ratio, loc)), (), Price, loc)
+    one = Expr("const", (), (1.0,), Ratio, loc)
+    f = Expr("sub", (one, Expr("div", (d, basis), (), Ratio, loc)), (), Ratio, loc)
+    f = Expr("where", (Expr("isnan", (f,), (), Bool, loc), one, f), (), Ratio, loc)  # no previous close
+    ok = Expr("and", (Expr("gt", (f, Expr("const", (), (0.0,), Ratio, loc)), (), Bool, loc),
+                      Expr("lt", (f, Expr("const", (), (math.inf,), Ratio, loc)), (), Bool, loc)), (), Bool, loc)
+    return Expr("cumprod", (Expr("where", (ok, f, one), (), Ratio, loc),), (), Ratio, loc)
 
 
 def _adjust_ctx(fname, loc):

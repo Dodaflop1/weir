@@ -125,6 +125,16 @@ def _events_refused(prog):
                         "run the settings one by one: `make(**setting).backtest(data, name=table)`"])])
 
 
+def _futures_refused(prog):
+    """W0501: a sweep of a futures program (design 0038) isn't supported yet: its chain stage runs in the
+    program's own ``backtest(chain)``."""
+    from .diagnostics import Diagnostic, WeirError
+    return WeirError([Diagnostic(
+        "W0501", f"`weir.sweep` doesn't take futures programs yet: `{prog.name}` trades a futures chain", None,
+        "futures=", ["design 0038's phase 1 runs a futures chain in a program's own `backtest(chain)`",
+                     "run the settings one by one: `make(**setting).backtest(chain)`"])])
+
+
 def _kind(prog) -> str:
     return "portfolio" if isinstance(prog, Portfolio) else "strategy" if isinstance(prog, Strategy) else "signal"
 
@@ -808,6 +818,8 @@ def sweep(make, data=None, *, grid=None, settings=None, reference=None, score=No
                 continue
             if built[0].event_inputs:  # the sweep's own limits, not this setting's: raised, never recorded
                 raise _events_refused(built[0])
+            if getattr(built[0], "futures", None) is not None:
+                raise _futures_refused(built[0])
             try:
                 k = _kind(built[0])
                 if kind is not None and k != kind:
