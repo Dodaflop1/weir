@@ -59,6 +59,7 @@ MONTH_CODES = "FGHJKMNQUVXZ"
 # the range `listing` covers by default: the same fixed range as 0018's exchange calendars (0018 §13)
 LISTING_START = (2000, 1)
 LISTING_END = (2035, 12)
+DAY_US = 86_400_000_000
 # the program's raw inputs that change contract at a roll (W0240's contract-level mark, §3.5)
 RAW = ("open", "high", "low", "close", "volume")
 PRICES = ("open", "high", "low", "close")
@@ -520,6 +521,8 @@ class ChainStage:
     def __init__(self, futures: Futures, contracts, last_trade, first_notice, *, has_bars=None):
         from . import calendars as cals
         self.f, self.rule, self.bar = futures, futures.roll, futures.bar_us
+        self.daily = futures.bar_us >= DAY_US  # a daily bar ends at its session's close, not 24 hours on
+        self.last_t = None
         self.cal = futures.resolved_calendar()
         self.zone = cals.zone(self.cal.tz)
         self.sessions = _Sessions(self.cal)
@@ -610,9 +613,29 @@ class ChainStage:
         return float(cals.instant(nxt, _dt.timedelta(microseconds=self.rule.published_us), self.zone))
 
     # -- one row -----------------------------------------------------------------------------------------------------
+    def end(self, t: float, ahead: int = 0) -> float:
+        """The end of the bar ``ahead`` bars after the one starting at ``t``: ``t + (ahead + 1) · bar``, or for
+        daily bars the close of the session ``ahead`` sessions after the one holding ``t`` (a CME session is 23
+        hours long, and the week has a gap, so a daily bar doesn't end 24 hours after it starts)."""
+        if self.daily:
+            self.sessions.first_closing_after(t + (ahead + 7) * DAY_US)  # loads the sessions after it
+            i = self.sessions.first_closing_after(t)
+            return float(self.sessions.closes[i + ahead])
+        return t + (ahead + 1) * self.bar
+
+    def check_spacing(self, prev: float, t: float, what: str) -> None:
+        """Rows closer than ``bar`` (two in one session, for daily bars) would make the rules and the actions'
+        ``known_at`` read a bar's end too late, a lookahead: refused, as design 0023 refuses them for event
+        inputs."""
+        if t > prev and (self.sessions.first_closing_after(prev) == self.sessions.first_closing_after(t)
+                         if self.daily else t - prev < self.bar):
+            gap = "in the same session" if self.daily else f"{(t - prev) / 60e6:g} minutes apart"
+            raise ValueError(f"{what}: bars at {_iso(prev)} and {_iso(t)} are {gap}, closer than the chain's "
+                             f"bar={self.f.bar!r}: `bar=` must be the bars' length, or the roll rules would read a "
+                             "bar's end, and what is known then, too late (design 0038, §3.3)")
+
     def update(self, t: float, bars: dict):
         t = float(t)
-        bar = self.bar
         if self.held < 0:
             self.held = self._initial(t)
             self.row += 1
@@ -622,6 +645,9 @@ class ChainStage:
         hb, nb = bars.get(h), (bars.get(n) if n is not None else None)
         if hb is None and nb is None:
             return None
+        if self.last_t is not None:
+            self.check_spacing(self.last_t, t, "chain rows")
+        self.last_t = t
         self.row += 1
         nan = math.nan
         roll, old_open = 1.0, nan
@@ -631,6 +657,9 @@ class ChainStage:
             no = nb[0] if nb is not None else nan
             if (not self.expired and math.isfinite(ho) and math.isfinite(no)) or (self.expired and math.isfinite(no)):
                 p = self.pending
+                if not p["known_at"] <= t:  # the roll must be known when it takes effect
+                    raise ValueError(f"a roll decided at {_iso(p['t'])} is known at {_iso(p['known_at'])}, after "
+                                     f"its fill bar at {_iso(t)}: the chain's bars are closer than bar={self.f.bar!r}")
                 old_open = ho if not self.expired else nan
                 roll = p["r"]
                 p.update(fill_row=self.row, fill_t=t, effective=t)
@@ -659,7 +688,7 @@ class ChainStage:
         if self.pending is None and n is not None:
             fired = self._rule(t, h, n, hb, nb)
             self.wanted = self.wanted or fired
-            backstop = t + 2.0 * bar > self.cutoff(h)
+            backstop = self.end(t, 1) > self.cutoff(h)   # the next bar would end after the cutoff
             if self.wanted or backstop:
                 self._check_next(n, t)
                 nc = nb[3] if nb is not None else nan
@@ -674,7 +703,7 @@ class ChainStage:
                     self.first_deferred = self.row if self.first_deferred is None else self.first_deferred
         # 3. a position that can't be rolled in time is closed at the next open (§3.3, `_expire`)
         if (self.pending is not None or n is None) and not self.expire_next and not self.expired \
-                and t + 3.0 * bar > self.deadline[h]:
+                and self.end(t, 2) > self.deadline[h]:
             self.expire_next = True
         return {"t": t, "open": o, "high": hi, "low": lo, "close": c, "volume": v, "chain_volume": chain_volume,
                 "_roll": roll, "_roll_old_open": old_open, "_contract": float(h), "_margin_close": margin_close,
@@ -684,13 +713,13 @@ class ChainStage:
         """The contract held at the first row: the first of the table whose backstop cutoff is after the row's
         end."""
         for k in range(len(self.names)):
-            if self.deadline[k] > t and self.cutoff(k) > t + self.bar:
+            if self.deadline[k] > t and self.cutoff(k) > self.end(t):
                 return k
         raise ValueError(f"no contract of the table can be held at {_iso(t)}: every one's roll cutoff has passed")
 
     def _decide(self, t, r, forced, reason) -> None:
         self.pending = {"from": self.held, "to": self.held + 1, "r": r, "row": self.row, "t": t,
-                        "known_at": t + self.bar, "forced": forced, "reason": reason, "carried": 0}
+                        "known_at": self.end(t), "forced": forced, "reason": reason, "carried": 0}
         self.wanted = False
         if forced:
             self.forced += 1
@@ -700,7 +729,7 @@ class ChainStage:
         """Whether the rule fires at this row's close (before the positive-close check)."""
         rule = self.rule
         if rule.kind == "before_expiry":
-            return t + self.bar >= self.roll_instant(h)
+            return self.end(t) >= self.roll_instant(h)
         fired = False
         s = self.sessions.first_closing_after(t)
         if self.acc is not None and self.acc[0] != s:
@@ -711,7 +740,7 @@ class ChainStage:
         nv = nb[4] if nb is not None else math.nan
         _, sh, sn, partial = self.acc
         self.acc = (s, sh + (0.0 if math.isnan(hv) else hv), sn + (0.0 if math.isnan(nv) else nv), partial)
-        if t + self.bar >= self.sessions.closes[s]:
+        if self.end(t) >= self.sessions.closes[s]:
             fired = self._session_done(t) or fired
         return fired
 
@@ -776,6 +805,10 @@ def run(futures: Futures, chain: Chain, *, check: bool = True) -> StageRun:
         check_grid(chain, futures.spec)
     stage = ChainStage(futures, chain.contracts, chain.last_trade, chain.first_notice,
                        has_bars=chain.with_bars if check else None)
+    for k in chain.with_bars:  # each contract's own bars at least `bar` apart (one per session for daily bars)
+        tk = chain.t[chain.k == k]
+        for a, b in zip(tk[:-1], tk[1:]):
+            stage.check_spacing(float(a), float(b), f"chain bars of {chain.contracts[k]}")
     oi = None
     if futures.roll.kind == "open_interest":
         if chain.oi_events is not None:
@@ -794,7 +827,7 @@ def run(futures: Futures, chain: Chain, *, check: bool = True) -> StageRun:
     for i in range(len(chain)):
         t = float(chain.times[i])
         if oi is not None:
-            while j < len(order) and oi[0][order[j]] <= t + futures.bar_us:
+            while j < len(order) and oi[0][order[j]] <= stage.end(t):
                 q = order[j]
                 stage.open_interest(oi[0][q], int(oi[1][q]), oi[2][q])
                 j += 1

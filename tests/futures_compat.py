@@ -27,6 +27,14 @@ design 0038 phase 1, generated once, never regenerated except from main itself::
     cp tests/futures_compat.py /tmp/before/tests/
     cd /tmp/before && python scripts/build_engine.py && python tests/futures_compat.py > futures_compat.json
 
+The first recording had ``exchange_calendars`` installed, so it held
+``fresh_compat``'s draws with the package (``ar_signal_cal_xc*``) and none of
+those without it (``ar_signal_cal_noxc*``). The second set was then recorded on
+the same main (``112b31b``) with the package hidden (``sys.modules
+["exchange_calendars"] = None`` before running this file), and added; every
+other digest of that run equalled the first. The test compares the set its
+environment produces, as ``test_account_rules`` does.
+
 The data are integer random walks on a 0.25 grid (``bars``), so the digests
 are the same bits on every machine.
 """

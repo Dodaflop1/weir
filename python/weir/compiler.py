@@ -1069,10 +1069,11 @@ class Signal:
         levels (W0240 refuses carrying them across rows)."""
         if self.futures is None:
             return
+        from .expr import _mark_raw
         from .futures import RAW
         for (name, ty), c in zip(inputs, columns):
             if name in RAW and ty is not None and ty.kind == "num" and not ty.adjusted:
-                c.level = name
+                _mark_raw(c, name)
 
     def _trace(self, args: list[Expr], ret_ty, where):
         diags: list[Diagnostic] = []

@@ -385,6 +385,91 @@ class DefaultRule(unittest.TestCase):
         self.assertEqual(r.rolls.iloc[0]["decided_row"], 0)
 
 
+class BarLength(unittest.TestCase):
+    """``bar=`` must be the bars' length: rows closer than it would make the rules read a bar's end, and what is known
+    then, too late (review of phase 1). Refused, as design 0023 refuses event inputs' rows closer than their bar."""
+
+    def fifteen(self, oi=False):
+        chain, tb = z26_chain(bar="15min", start="2026-12-07 00:00", end="2026-12-11 16:00")
+        if not oi:
+            return chain, tb
+        times = grid("2026-12-07 00:00", "2026-12-11 16:00", wf._bar_us("15min"))
+        df = make_bars(times, ["NQZ26", "NQH27"], np.random.default_rng(1), last=last_of(tb))
+        return wf.Chain(df.assign(open_interest=np.where(df["contract"] == "NQZ26", 100.0, 150.0)), tb), tb
+
+    def test_fifteen_minute_bars_declared_hourly(self):
+        for rule in (wf.Roll.open_interest(), wf.Roll.before_expiry(), wf.Roll.volume()):
+            with self.subTest(rule=rule):
+                chain, _ = self.fifteen(oi=True)
+                with self.assertRaisesRegex(ValueError, r"chain bars of NQZ26: bars at .* are 15 minutes apart, "
+                                                        r"closer than the chain's bar='1h'"):
+                    wf.run(nq(rule), chain)
+
+    def test_fifteen_minute_bars_declared_daily(self):
+        chain, _ = self.fifteen(oi=True)
+        with self.assertRaisesRegex(ValueError, "are in the same session, closer than the chain's bar='1D'"):
+            wf.run(nq(wf.Roll.open_interest(), bar="1D"), chain)
+
+    def test_contracts_on_offset_grids(self):
+        """Each contract's bars an hour apart, but on grids 30 minutes apart: the program's rows are 30 minutes
+        apart."""
+        tb = table()
+        times = grid("2026-12-07 00:00", "2026-12-09 00:00", US_H)
+        df = make_bars(times, ["NQZ26", "NQH27"], np.random.default_rng(3), last=last_of(tb))
+        h = df["contract"] == "NQH27"
+        df.loc[h, "t"] = df.loc[h, "t"] + pd.Timedelta(minutes=30)
+        with self.assertRaisesRegex(ValueError, "chain rows: bars at .* are 30 minutes apart"):
+            wf.run(nq(), wf.Chain(df, tb))
+
+    def test_every_roll_is_known_by_its_fill(self):
+        for seed in range(12):
+            for bar in ("1h", "15min", "1D"):
+                with self.subTest(seed=seed, bar=bar):
+                    chain, _, _ = random_chain(700 + seed, bar=bar, missing=0.05)
+                    r = quiet(wf.run, nq(bar=bar), chain)
+                    self.assertTrue((r.actions["known_at"].to_numpy() <= r.actions["effective"].to_numpy()).all())
+                    if len(r.rolls):
+                        fills = t_us(r.rolls["filled"])
+                        decided = t_us(r.rolls["decided"])
+                        self.assertTrue((decided < fills).all())
+
+
+class DailyBars(unittest.TestCase):
+    """A daily bar ends at its session's close (16:00 Chicago), not 24 hours after it opens (17:00 the day before):
+    the backstop and the expiry read the session's close (review of phase 1)."""
+
+    def test_the_backstop(self):
+        """The volume rule never fires: §3.3's cutoff is Thursday 17 December 16:00, the close of Thursday's daily
+        bar, so the roll is decided on Thursday's bar (17:00 Wednesday to 16:00 Thursday) and filled at Friday's
+        open (17:00 Thursday)."""
+        tb = table()
+        times = grid("2026-11-20 00:00", "2026-12-21 00:00", wf._bar_us("1D"))
+        df = make_bars(times, ["NQZ26", "NQH27"], np.random.default_rng(8), last=last_of(tb))
+        df["volume"] = np.where(df["contract"] == "NQZ26", 1000.0, 10.0)
+        r = wf.run(nq(wf.Roll.volume(), bar="1D"), wf.Chain(df, tb))
+        self.assertEqual(decision(r), ("2026-12-16 17:00", "2026-12-17 17:00"))
+        self.assertEqual(int(r.actions["known_at"][0]), us("2026-12-17 16:00"))   # Thursday's bar's close
+
+    def test_the_expiry(self):
+        """Z26 alone: the deadline is Friday 08:30. Thursday's bar ends at 16:00 Thursday, before it, and Friday's
+        at 16:00 Friday, after it, so the position is closed at the open of Thursday's bar (17:00 Wednesday), the
+        last bar that can trade: decided at Wednesday's close."""
+        tb = table("2026-09", "2026-12")
+        times = grid("2026-12-01 00:00", "2026-12-17 16:00", wf._bar_us("1D"))
+        chain = wf.Chain(make_bars(times, ["NQZ26"], np.random.default_rng(9), last=last_of(tb)), tb)
+        r = wf.run(nq(bar="1D"), chain)
+        exp = r.frame.index[r.frame["_expire"] == 1.0]
+        self.assertEqual([chi(t_us(x)) for x in exp], ["2026-12-16 17:00"])
+
+    def test_across_a_dst_change(self):
+        """Daily bars 23 or 25 hours apart around a DST change are one per session: accepted."""
+        tb = table("2027-03", "2027-12")
+        times = grid("2027-03-01 00:00", "2027-03-31 00:00", wf._bar_us("1D"))
+        self.assertTrue(len(set(np.diff(times) // US_H)) > 1)
+        chain = wf.Chain(make_bars(times, ["NQH27", "NQM27"], np.random.default_rng(4), last=last_of(tb)), tb)
+        self.assertEqual(decision(wf.run(nq(bar="1D"), chain)), ("2027-03-10 17:00", "2027-03-11 17:00"))
+
+
 class VolumeRule(unittest.TestCase):
     def chain(self, ahead):
         """Z26 and H27 from Monday 30 November; on each session in ``ahead`` H27 trades more than Z26."""
@@ -894,7 +979,12 @@ class W0240(unittest.TestCase):
                            ("plus a range", lambda o, h, l, c: lag(c + (h - l) * 2, 1) / c),
                            ("minimum", lambda o, h, l, c: rolling_mean(weir.minimum(o, c), 3) / c),
                            ("where", lambda o, h, l, c: lag(where(c > o, c, o), 2) / c),
-                           ("divided by a number", lambda o, h, l, c: ema(c / 4, 3) / c)):
+                           ("divided by a number", lambda o, h, l, c: ema(c / 4, 3) / c),
+                           ("2 x close - open", lambda o, h, l, c: lag(2 * c - o, 1) / c),
+                           ("a pivot", lambda o, h, l, c: lag(2 * ((h + l + c) / 3) - l, 1) / c),
+                           ("a float pivot", lambda o, h, l, c: lag(2.0 * ((h + l + c) / 3.0) - l, 1) / c),
+                           ("negated", lambda o, h, l, c: lag(-(c - 2 * o), 1) / c),
+                           ("level times a series", lambda o, h, l, c: lag(c * (h - l) / o, 1) / c)):
             with self.subTest(name):
                 def fn(open: Price, high: Price, low: Price, close: Price) -> Ratio:
                     return body(open, high, low, close)
@@ -950,7 +1040,9 @@ class W0240(unittest.TestCase):
                     "d": lag(close < open, 5), "e": rolling_sum(where(close > open, 1.0, 0.0), 5), "f": lag((close - open) / open, 1),
                     "g": rolling_mean(high - low, 14), "h": rolling_mean(chain_volume, 5),
                     "i": lag(volume / chain_volume, 2), "j": ema(adjusted(close), 5) / adjusted(close),
-                    "k": lag(close / open, 3), "m": stop}
+                    "k": lag(close / open, 3), "m": stop,
+                    "n": lag((high + low) / 2 - close, 1), "o": rolling_mean(2 * close - open - close, 3),
+                    "p": lag(-(high - low), 1), "q2": lag(where(close > open, close - low, open - low), 1)}
         self.assertEqual(fine.ir.futures.spec.root, "NQ")
 
         @strategy(futures=nq(), size=contracts(1), costs=Costs(commission_per_unit=2.5, slippage_ticks=1))
