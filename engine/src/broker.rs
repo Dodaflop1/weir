@@ -72,6 +72,9 @@ pub const N_OUT_CAPACITY: usize = 22;
 pub const N_OUT_TWO_EXITS: usize = 18;
 /// The outputs of a broker that can't exit twice in a bar.
 pub const N_OUT_ONE_EXIT: usize = 15;
+/// The outputs `split_tests` reads (design 0020, phase 3): the 15 of every broker.
+#[cfg(test)]
+pub(crate) const O_SPLIT_TEST_OUTPUTS: usize = N_OUT_ONE_EXIT;
 /// The args of a broker without an optional block.
 pub const N_ARGS: usize = 11;
 /// The args of a capacity broker: the 11, then the open reference volume, the

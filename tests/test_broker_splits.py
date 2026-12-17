@@ -1,0 +1,259 @@
+"""Design 0020, phase 3: the broker across splits (§6.3, §7).
+
+A split of ``q`` new shares per old, given on its bar as ``_split``, rescales
+the broker before anything else on the row: the quantity times ``q``, every
+price-valued field divided by it (levels on a tick grid back on it by
+direction), cash and equity unchanged.
+"""
+
+import math
+import os
+import sys
+import unittest
+import warnings
+
+import numpy as np
+import pandas as pd
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "python"))
+sys.path.insert(0, HERE)
+
+import weir  # noqa: E402
+from weir import Bool, Orders, Price, Ratio, WeirWarning, engine_py  # noqa: E402
+from weir.orders import Strategy, from_entry, limit  # noqa: E402
+
+ENGINES = ["python", "rust"] if weir.engine() == "rust" else ["python"]
+
+
+def same(a, b) -> bool:
+    a, b = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
+    return a.shape == b.shape and bool(np.all((a == b) | (np.isnan(a) & np.isnan(b))))
+
+
+def frame(o, h=None, l=None, c=None, **cols):
+    """Bars from lists (high/low/close default to the open)."""
+    o = np.asarray(o, dtype=float)
+    h = o if h is None else np.asarray(h, dtype=float)
+    l = o if l is None else np.asarray(l, dtype=float)
+    c = o if c is None else np.asarray(c, dtype=float)
+    return pd.DataFrame({"open": o, "high": h, "low": l, "close": c,
+                         **{k: np.asarray(v, dtype=float) for k, v in cols.items()}})
+
+
+def run(s, df):
+    """The backtest on every engine, checked equal bit for bit; the Python one's result."""
+    out = []
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", WeirWarning)
+        for e in ENGINES:
+            out.append(s.backtest(df, engine=e))
+    cols = list(s.output_names)
+    for r in out[1:]:
+        assert same(r.bars[cols].to_numpy(), out[0].bars[cols].to_numpy()), "Rust != Python"
+        assert same(r.trades.select_dtypes("number").to_numpy(), out[0].trades.select_dtypes("number").to_numpy())
+    return out[0]
+
+
+def brackets(size=1000, frozen=True, tick=None, **kw):
+    """A strategy whose entry, stop, target and limit are data columns ``go``, ``sl``, ``tp``, ``lim``."""
+    P = Price(tick=tick) if tick else Price
+
+    def rules(open: P, high: P, low: P, close: P, go: Ratio, sl: P, tp: P) -> Orders:
+        return Orders(entry=go, stop=sl, target=tp, frozen=frozen)
+
+    return Strategy(rules, "brackets", size=weir.units(size), splits=True, **kw)
+
+
+class HandCases(unittest.TestCase):
+    """The design's hand cases (§6.3, §7), each on both engines."""
+
+    def test_the_two_for_one_of_section_1(self):
+        # long 1,000 at $10 with a stop at $9.50; a 2-for-1 opens at $5.02: 2,000 shares worth $10,040
+        nan = math.nan
+        df = frame([10, 10, 10, 5.02, 5.1], go=[1, 0, 0, 0, 0], sl=[9.5, nan, nan, nan, nan],
+                   tp=[nan] * 5, _split=[1, 1, 1, 2, 1])
+        r = run(brackets(), df)
+        b = r.bars
+        self.assertEqual(b["position"].tolist(), [0, 1000, 1000, 2000, 2000])
+        self.assertEqual(b["avg_price"].iloc[3], 5.0)
+        self.assertEqual(b["stop"].iloc[3], 4.75)
+        self.assertEqual(b["cash"].iloc[3], 10_000.0)
+        self.assertAlmostEqual(b["equity"].iloc[3], 10_040.0, places=9)
+        self.assertTrue(np.isnan(b["exit_price"]).all(), "no fake stop-out at the split")
+
+    def test_without_the_bit_the_split_is_a_fake_loss(self):
+        # the same data on today's broker: the open at $5.02 gaps through the $9.50 stop
+        nan = math.nan
+        df = frame([10, 10, 10, 5.02, 5.1], go=[1, 0, 0, 0, 0], sl=[9.5, nan, nan, nan, nan], tp=[nan] * 5)
+
+        def rules(open: Price, high: Price, low: Price, close: Price, go: Ratio, sl: Price, tp: Price) -> Orders:
+            return Orders(entry=go, stop=sl, target=tp, frozen=True)
+        r = Strategy(rules, "old", size=weir.units(1000)).backtest(df)
+        self.assertAlmostEqual(r.trades["pnl"].iloc[0], -4_980.0, places=6)
+
+    def test_a_split_on_the_entry_bar(self):
+        # the entry decided before the split fills at its open in the new shares; its frozen stop is rescaled
+        nan = math.nan
+        df = frame([10, 10, 5, 5.1, 4.0], go=[0, 1, 0, 0, 0], sl=[nan, 9.0, nan, nan, nan], tp=[nan] * 5,
+                   _split=[1, 1, 2, 1, 1])
+        r = run(brackets(), df)
+        b = r.bars
+        self.assertEqual(b["entry_price"].iloc[2], 5.0)
+        self.assertEqual(b["position"].iloc[2], 1000.0)  # units(1000): a count, in the shares now trading
+        self.assertEqual(b["stop"].iloc[2], 4.5)
+        self.assertEqual(r.trades["exit_price"].iloc[0], 4.0)  # the gap through 4.5 fills at the open
+        self.assertEqual(r.trades["split_ratio"].iloc[0], 1.0)  # the split came before the entry's fill
+
+    def test_a_split_on_the_exit_bar(self):
+        # a market exit pending across the split fills twice the shares at the new open; P&L from cash
+        def rules(open: Price, high: Price, low: Price, close: Price, go: Ratio, out: Bool) -> Orders:
+            return Orders(entry=go, exit=out)
+        s = Strategy(rules, "exit", size=weir.units(100), splits=True)
+        df = frame([10, 10, 12, 6.5], go=[1, 0, 0, 0], out=[0, 0, 1, 0], _split=[1, 1, 1, 2])
+        r = run(s, df)
+        t = r.trades.iloc[0]
+        self.assertEqual((t["qty"], t["entry_price"], t["exit_price"], t["split_ratio"]), (100, 10.0, 6.5, 2.0))
+        self.assertAlmostEqual(t["pnl"], 200 * 6.5 - 100 * 10.0, places=9)
+        self.assertAlmostEqual(r.bars["equity"].iloc[-1], 10_000.0 + 300.0, places=9)
+
+    def test_a_stop_hit_on_the_split_bar(self):
+        # the rescaled stop (4.75) is reached inside the split bar: it fills there, not at a fake gap
+        nan = math.nan
+        df = frame([10, 10, 5.0], h=[10, 10, 5.1], l=[10, 10, 4.6], c=[10, 10, 4.8], go=[1, 0, 0],
+                   sl=[9.5, nan, nan], tp=[nan] * 3, _split=[1, 1, 2])
+        r = run(brackets(), df)
+        t = r.trades.iloc[0]
+        self.assertEqual((t["exit_price"], t["reason"], t["split_ratio"]), (4.75, "stop", 2.0))
+        self.assertAlmostEqual(t["pnl"], 2000 * 4.75 - 1000 * 10.0, places=9)
+
+    def test_a_reverse_split_with_ticked_levels_on_both_sides(self):
+        # a 2-for-1 halves 9.51 to 4.755, between two ticks: a long's stop rounds down, its target up; a short's
+        # stop up, its target down (0002 D7, the way price must move to reach each level)
+        nan = math.nan
+        for side, stop, target, want in ((1, 9.51, 12.03, (4.75, 6.02)), (-1, 12.03, 9.51, (6.02, 4.75))):
+            df = frame([10, 10, 10, 10], go=[side, 0, 0, 0], sl=[stop, nan, nan, nan], tp=[target, nan, nan, nan],
+                       _split=[1, 1, 1, 2])
+            df.loc[3, ["open", "high", "low", "close"]] = 5.0
+            r = run(brackets(tick=0.01), df)
+            self.assertEqual((r.bars["stop"].iloc[3], r.bars["target"].iloc[3]), want, side)
+        # and a reverse split (1-for-4): q = 0.25 multiplies levels by 4, back on the grid exactly
+        df = frame([2, 2, 2, 8], go=[1, 0, 0, 0], sl=[1.51, nan, nan, nan], tp=[2.37, nan, nan, nan],
+                   _split=[1, 1, 1, 0.25])
+        r = run(brackets(tick=0.01), df)
+        self.assertEqual((r.bars["position"].iloc[3], r.bars["stop"].iloc[3], r.bars["target"].iloc[3]),
+                         (250.0, 6.04, 9.48))
+
+    def test_a_split_while_a_limit_rests(self):
+        # a buy limit at 9 rests from bar 0; a 2-for-1 at bar 2 moves it to 4.5, where the bar's low fills it
+        def rules(open: Price, high: Price, low: Price, close: Price, go: Ratio, lim: Price) -> Orders:
+            return Orders(entry=go, entry_type=limit(lim))
+        s = Strategy(rules, "lim", size=weir.units(10), splits=True)
+        df = frame([10, 10, 5, 5], h=[10, 10, 5, 5], l=[9.5, 9.5, 4.5, 4.9], go=[1, 0, 0, 0],
+                   lim=[9.0, math.nan, math.nan, math.nan], _split=[1, 1, 2, 1])
+        r = run(s, df)
+        self.assertEqual(r.bars["entry_price"].iloc[2], 4.5)
+
+    def test_a_from_entry_stop_keeps_its_ratio(self):
+        # mode 2 holds a ratio: a 2% stop stays 2% of the fill price in the new shares
+        def rules(open: Price, high: Price, low: Price, close: Price, go: Ratio) -> Orders:
+            return Orders(entry=go, stop=from_entry(-0.02), frozen=True)
+        s = Strategy(rules, "fe", size=weir.units(10), splits=True)
+        df = frame([10, 10, 5, 5], go=[1, 0, 0, 0], _split=[1, 1, 2, 1])
+        r = run(s, df)
+        self.assertEqual(r.bars["stop"].iloc[1], 9.8)
+        self.assertEqual(r.bars["stop"].iloc[2], 4.9)  # the active level halves; the pending ratio was not touched
+        df = frame([10, 5, 5, 5], go=[1, 0, 0, 0], _split=[1, 2, 1, 1])  # the split on the entry's fill bar
+        r = run(s, df)
+        self.assertEqual(r.bars["stop"].iloc[1], 4.9)
+
+    def test_a_bar_without_prices_still_splits(self):
+        nan = math.nan
+        df = frame([10, 10, nan, 5], go=[1, 0, 0, 0], sl=[nan] * 4, tp=[nan] * 4, _split=[1, 1, 2, 1])
+        r = run(brackets(size=10), df)
+        self.assertEqual(r.bars["position"].tolist(), [0, 10, 20, 20])
+
+    def test_q_of_one_changes_nothing(self):
+        # with `_split` all 1 the bit changes no bit of the run (the same broker without it)
+        rng = np.random.default_rng(5)
+        c = np.round(10 + np.cumsum(rng.integers(-8, 9, 60)) / 16.0, 4)
+        go = np.where(rng.random(60) < 0.2, rng.choice([-1.0, 1.0], 60), 0.0)
+        df = frame(c, h=c + 0.25, l=c - 0.25, c=c, go=go, sl=c - 0.5, tp=c + 0.5)
+        with_bit = run(brackets(frozen=False), df.assign(_split=1.0))
+
+        def rules(open: Price, high: Price, low: Price, close: Price, go: Ratio, sl: Price, tp: Price) -> Orders:
+            return Orders(entry=go, stop=sl, target=tp)
+        without = Strategy(rules, "plain", size=weir.units(1000)).backtest(df)
+        cols = list(engine_py.BROKER_OUTPUTS[:15])
+        self.assertTrue(same(with_bit.bars[cols].to_numpy(), without.bars[cols].to_numpy()))
+
+
+# --- the field list (§6.3, §7): a new state field must say what a split does to it -------------------------------
+# Every attribute a broker holds after construction, by what a split does to it. A field added to the broker
+# without a line here fails `test_every_field_is_listed`: the author must decide whether it is price-valued.
+RESCALED = {
+    "qty": "times q", "avg": "divided by q", "stop": "a level", "target": "a level",
+    "pend_stop": "modes 1 and 3", "pend_target": "modes 1 and 3", "pend_limit": "a level",
+    "pend_trigger": "a level (design 0036)", "best": "a price (design 0036)", "floor": "a level (design 0036)",
+    "trail_d": "a distance in modes 1 and 3 (design 0036)", "latched": "per-unit costs (design 0039)",
+    "g_skip": "funding per unit (design 0022)", "ref_q": "the open reference's pending factor (design 0021)",
+}
+UNCHANGED = {
+    # money and counts: a split changes the share count and the price, not the value
+    "cash", "entry_comm", "fin", "cum_funding", "cum_borrow", "cum_carry", "age", "exits", "u", "due", "closed_slot",
+    "liquidated", "t_prev", "seen", "ages",
+    # flags and sides
+    "pend", "pend_exit", "pinned", "exiting", "trail_on",
+    # ratios (margin rates) and params
+    "i_l", "i_s", "m_l", "m_s", "c_i", "c_m", "c_is", "c_ms", "own_is", "own_ms", "liq_fee", "forgive",
+    "policy", "size_mode", "size_value", "pv", "adv", "c_rate", "c_unit", "c_order", "stop_mode", "target_mode",
+    "frozen", "entry_type", "be_mode", "moc", "capacity", "management", "margin", "financing", "entry_orders", "pct",
+    "series", "costbits", "split", "blocks", "tick", "cap", "k", "open_from", "q_arg", "b_rate", "k_rate", "f_rate",
+    "f_every", "bar_us", "stop_type", "expire", "fsum", "off", "fill_bar", "trail", "be_stop", "act_mode",
+    "off_mode", "kinds", "k_scale", "max_age", "tables", "s_arg", "t_arg", "overflow", "n_out", "two_exits",
+    "o_liq", "o_maint", "o_capped", "o_clamped", "o_forgiven", "o_funding", "o_entry_stop", "o_adverse", "o_impact",
+    "o_cost", "o_held", "o_best", "acct", "o_acct",
+    # per step: the values each bar's fills read, rewritten before they are read
+    "v_bar", "v_close", "v_fill",
+    # design 0037's account rules (bit 11): money, times, counts and flags; its levels are recomputed each bar
+    "a_arg", "a_start", "flat_kind", "flat_value", "daily", "dd", "lock", "a_target", "min_days", "max_share",
+    "max_trades", "max_contracts", "a_bar", "a_table", "a_zone", "realized", "daily_fails", "a_trail", "worst",
+    "cont", "ev_state", "ev_day", "day_end", "day_start", "day_cash", "a_S", "peak", "last_eq", "flat_at", "trades",
+    "tdays", "best_day", "day_closed", "filled_today", "force_pend", "passed_once", "a_cursor", "cursor_t",
+    "last_t", "a_blocked", "a_refused", "a_cut", "a_amb", "a_gap", "a_event", "a_low", "a_fill",
+}
+
+
+def broker_fields() -> set:
+    """Every attribute of the brokers of design 0037's compatibility strategies (every block but splits and account
+    rules), of an account-rules broker and of this module's splitting one, after construction."""
+    import account_rules_compat
+    from test_account_rules import bar, hand, utc
+    from weir.account_rules import DailyLoss
+    progs = [s for _, s, _ in account_rules_compat.cases()]
+    progs.append(hand([bar(100.0)] * 3, utc(daily_loss=DailyLoss(1000)), margin=weir.Margin(0.5, 0.25, liquidation_fee_pct=0.0), stop=True)[0])
+
+    def capped(open: Price, high: Price, low: Price, close: Price, volume: weir.Volume, go: Ratio) -> Orders:
+        return Orders(entry=go)
+    progs.append(Strategy(capped, "capped", capacity=weir.Capacity(max_participation=0.1), splits=True))
+    fields = set()
+    for s in progs:
+        for n in s.ir.walk():
+            if n.op == "broker":
+                fields |= set(vars(engine_py.Broker(n.params, engine_py._Overflow())))
+    return fields
+
+
+class FieldList(unittest.TestCase):
+    def test_every_field_is_listed(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", WeirWarning)
+            fields = broker_fields()
+        self.assertEqual(sorted(fields - set(RESCALED) - UNCHANGED), [],
+                         "a broker field with no decision about splits: add it to RESCALED (and to "
+                         "Broker._split, in both engines) or UNCHANGED")
+        self.assertEqual(set(RESCALED) & UNCHANGED, set())
+
+
+if __name__ == "__main__":
+    unittest.main()
