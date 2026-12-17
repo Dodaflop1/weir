@@ -1437,7 +1437,8 @@ fn tick_scale(op: &str, p: &str, q: &str, ln: usize) -> Res<TickScale> {
 /// from its bits, never from the line's length. This engine runs bit 0,
 /// capacity (design 0021, IR 15): 3 more params (max participation, `k`, the
 /// open reference) and 3 more args (the open reference volume, `volume`, the
-/// delisting flag); bit 2, margin (design 0022, IR 16): 6 more params
+/// delisting flag); bit 1, splits (design 0020 phase 3, IR 18): no params
+/// and 1 more arg (the bar's `_split`); bit 2, margin (design 0022, IR 16): 6 more params
 /// (`initial`, `maintenance`, their short counterparts or NaN, the liquidation
 /// fee, the deficit rule) and 2 more args (the initial and maintenance
 /// series); and bit 3, financing (IR 16): 5 more params (borrow, carry,
@@ -1473,6 +1474,7 @@ fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize,
         blocks.capacity = Some(broker::Capacity::new(mine[0], mine[1], mine[2]).map_err(|e| perr(ln, e))?);
         rest = more;
     }
+    blocks.split = flags & broker::FLAG_SPLIT != 0; // design 0020, phase 3: no params, one arg (`_split`)
     if flags & broker::FLAG_MARGIN != 0 {
         let (mine, more) = rest.split_at(broker::MARGIN_PARAMS);
         blocks.margin = Some(broker::Margin::new(mine).map_err(|e| perr(ln, e))?);

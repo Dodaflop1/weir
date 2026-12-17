@@ -1010,7 +1010,8 @@ class LivePanelStrategy(LivePanel):
         bars = pd.DataFrame(s._pad(res).T, columns=s.bar_columns, index=long.index, copy=False)
         prices = long_prices(s, long, lambda: _quietly(s._prepare_panel, panel.LONG, data, dict(events)),
                              _stream_engine(self._stream), seed, lambda: _replay_feed(s, data, events))
-        return PanelResult(bars, s, long, panel.grid(long), prices=prices)
+        return PanelResult(bars, s, long, panel.grid(long), prices=prices,
+                           split=long.src.get(s.SPLIT_INPUT) if s.splits else None)
 
     def __repr__(self) -> str:
         return (f"<weir live panel strategy {self.signal.name}: {len(self._universe)} instruments in the universe, "

@@ -375,7 +375,8 @@ class IR:
         0040 (``%``, ``round``, ``valuewhen``, ...) IR 20, one with percent
         costs (design 0039) IR 21, one with trade management (design 0036,
         phase 2) IR 22, one with costs as series or timetables (design 0039,
-        phase 2) IR 23, one with adjusted prices (design 0020) IR 18 and one
+        phase 2) IR 23, one with adjusted prices (design 0020) or a broker
+        across splits (its phase 3) IR 18 and one
         with an event input (design 0023) IR 17 (each unless it has a feature
         of IR 19 to 23), each with declaration lines, whatever else it has.
         A strategy with account rules (design 0037, phase 1) has no text
@@ -392,7 +393,7 @@ class IR:
             lines = [f"weir-ir {OPERATORS_IR_VERSION}", *self.declarations()]
         elif self.entry_orders:
             lines = [f"weir-ir {ENTRY_ORDERS_IR_VERSION}", *self.declarations()]
-        elif self.adjusted:
+        elif self.adjusted or self.splits:
             lines = [f"weir-ir {ADJUSTED_IR_VERSION}", *self.declarations()]
         elif self.events:
             lines = [f"weir-ir {EVENTS_IR_VERSION}", *self.declarations()]
@@ -569,6 +570,11 @@ class IR:
         """Whether the program has a broker with margin or financing (design 0022; IR 16)."""
         return any(n.op == "broker" and (engine_py.broker_margin(n.params) or engine_py.broker_financing(n.params))
                    for n in self.walk())
+
+    @cached_property
+    def splits(self) -> bool:
+        """Whether the program has a broker that rescales across splits (design 0020, phase 3: flag bit 1; IR 18)."""
+        return any(n.op == "broker" and engine_py.broker_split(n.params) for n in self.walk())
 
     @cached_property
     def entry_orders(self) -> bool:
@@ -1841,7 +1847,7 @@ class Signal:
                    else PERCENT_COSTS_IR_VERSION if self.ir.percent_costs
                    else OPERATORS_IR_VERSION if self.ir.operators_0040
                    else ENTRY_ORDERS_IR_VERSION if self.ir.entry_orders
-                   else ADJUSTED_IR_VERSION if self.ir.adjusted
+                   else ADJUSTED_IR_VERSION if self.ir.adjusted or self.ir.splits
                    else EVENTS_IR_VERSION if self.ir.events
                    else MARGIN_IR_VERSION if self.ir.margin
                    else CAPACITY_IR_VERSION if self.ir.capacity

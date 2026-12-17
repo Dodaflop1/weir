@@ -3098,17 +3098,19 @@ FLAG_WORD, FLAG_CAPACITY, FLAG_MARGIN, FLAG_FINANCING, FLAG_ENTRY_ORDERS, FLAG_P
 FLAG_MANAGEMENT = 512  # bit 9: design 0036's trade management (fill-bar brackets, `trail()`, `Breakeven(moves="stop")`)
 FLAG_COST_SERIES = 1024
 FLAG_ACCOUNT = 2048  # bit 11: design 0037's account rules
-FLAG_KNOWN = (FLAG_CAPACITY | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS | FLAG_PERCENT_COSTS | FLAG_MANAGEMENT
-              | FLAG_COST_SERIES | FLAG_ACCOUNT)
-FLAG_RESERVED = ~((1 << 12) - 1)  # bits 12 and up must be 0 (bits 1, 4, 5 and 6 belong to designs 0020 and 0026)
-FLAG_ORDER = (FLAG_CAPACITY, FLAG_MARGIN, FLAG_FINANCING, FLAG_ENTRY_ORDERS, FLAG_PERCENT_COSTS, FLAG_MANAGEMENT,
-              FLAG_COST_SERIES, FLAG_ACCOUNT)
+FLAG_SPLIT = 2  # bit 1: design 0020's splits (phase 3): one arg, the bar's `_split` (q new shares per old, else 1)
+SPLIT_VERSION = 18  # the first IR with bit 1 (design 0020, §6.1 and §6.3)
+FLAG_KNOWN = (FLAG_CAPACITY | FLAG_SPLIT | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS | FLAG_PERCENT_COSTS
+              | FLAG_MANAGEMENT | FLAG_COST_SERIES | FLAG_ACCOUNT)
+FLAG_RESERVED = ~((1 << 12) - 1)  # bits 12 and up must be 0 (bit 4 belongs to design 0020, 5 and 6 to 0026)
+FLAG_ORDER = (FLAG_CAPACITY, FLAG_SPLIT, FLAG_MARGIN, FLAG_FINANCING, FLAG_ENTRY_ORDERS, FLAG_PERCENT_COSTS,
+              FLAG_MANAGEMENT, FLAG_COST_SERIES, FLAG_ACCOUNT)
 CAPACITY_PARAMS = 21             # 15 + the tick pair + the flag word + 3
 # design 0022 (§5.1): each set bit's params, args and outputs follow in bit order
-BLOCK_PARAMS = {FLAG_CAPACITY: 3, FLAG_MARGIN: 6, FLAG_FINANCING: 5, FLAG_ENTRY_ORDERS: 2, FLAG_PERCENT_COSTS: 4,
-                FLAG_MANAGEMENT: 5, FLAG_COST_SERIES: 10, FLAG_ACCOUNT: 18}
-BLOCK_ARGS = {FLAG_CAPACITY: 3, FLAG_MARGIN: 2, FLAG_FINANCING: 3, FLAG_ENTRY_ORDERS: 2, FLAG_PERCENT_COSTS: 0,
-              FLAG_MANAGEMENT: 2, FLAG_ACCOUNT: 1}
+BLOCK_PARAMS = {FLAG_CAPACITY: 3, FLAG_SPLIT: 0, FLAG_MARGIN: 6, FLAG_FINANCING: 5, FLAG_ENTRY_ORDERS: 2,
+                FLAG_PERCENT_COSTS: 4, FLAG_MANAGEMENT: 5, FLAG_COST_SERIES: 10, FLAG_ACCOUNT: 18}
+BLOCK_ARGS = {FLAG_CAPACITY: 3, FLAG_SPLIT: 1, FLAG_MARGIN: 2, FLAG_FINANCING: 3, FLAG_ENTRY_ORDERS: 2,
+              FLAG_PERCENT_COSTS: 0, FLAG_MANAGEMENT: 2, FLAG_ACCOUNT: 1}
 CAPACITY_OUTPUT_NAMES = BROKER_OUTPUTS[18:22]
 # margin (bit 2): the level for the next bar, the requirement at the close, and per-bar counts: an entry cut by
 # initial margin (W0914), a margin series value clamped (W0916), the deficit forgiven (deficit="forgive")
@@ -3183,6 +3185,17 @@ def broker_flags(params) -> int:
 def broker_capacity(params) -> bool:
     """Whether a broker with these params caps its fills by volume (design 0021: flag bit 0)."""
     return bool(broker_flags(params) & FLAG_CAPACITY)
+
+
+def broker_split(params) -> bool:
+    """Whether a broker rescales its position and levels on a split bar (design 0020, phase 3: flag bit 1)."""
+    return bool(broker_flags(params) & FLAG_SPLIT)
+
+
+def split_ratio(q) -> float:
+    """The split a bar's ``_split`` arg gives the broker: ``q`` when finite and above 0, else 1 (no split). A NaN
+    is a bar with no split; the Python front end refuses every other bad value before a run (design 0020, §6.3)."""
+    return q if 0.0 < q < math.inf else 1.0
 
 
 def broker_margin(params) -> bool:
@@ -3548,11 +3561,13 @@ class Broker:
          self.moc) = params[:15]
         flags = broker_flags(params)
         if flags & FLAG_RESERVED or flags & ~FLAG_KNOWN:
-            raise ValueError(f"broker flag word {flags}: only bits 0 (capacity, design 0021), 2 (margin) and 3 "
-                             "(financing, design 0022), 7 (entry orders, design 0036), 8 (percent costs, design "
-                             "0039), 9 (trade management, design 0036), 10 (cost series, design 0039) and 11 "
-                             "(account rules, design 0037) are supported")
+            raise ValueError(f"broker flag word {flags}: only bits 0 (capacity, design 0021), 1 (splits, design "
+                             "0020), 2 (margin) and 3 (financing, design 0022), 7 (entry orders, design 0036), 8 "
+                             "(percent costs, design 0039), 9 (trade management, design 0036), 10 (cost series, "
+                             "design 0039) and 11 (account rules, design 0037) are supported")
         self.capacity = bool(flags & FLAG_CAPACITY)
+        # design 0020, phase 3: the bar's split, read before anything else on the row (§6.3)
+        self.split = bool(flags & FLAG_SPLIT)
         self.management = bool(flags & FLAG_MANAGEMENT)
         self.margin = bool(flags & FLAG_MARGIN)
         self.financing = bool(flags & FLAG_FINANCING)
@@ -3572,6 +3587,10 @@ class Broker:
         if self.capacity:
             at = self.blocks[FLAG_CAPACITY][0]
             self.cap, self.k, self.open_from = (float(x) for x in params[at:at + 3])
+        self.q_arg = self.blocks[FLAG_SPLIT][1] if self.split else -1
+        # design 0020: the product of the splits since the last bar the broker stepped, which latched the open
+        # reference volume a fill at the next open reads (design 0021, D2): that volume is in the shares before them
+        self.ref_q = 1.0
         # design 0022: the margin block (initial, maintenance, initial and maintenance for shorts with NaN as
         # "the same as long", the liquidation fee as a fraction of notional, the deficit rule) and the financing
         # block (borrow and carry per year, funding per settlement, the settlement grid and the bar length, in µs)
@@ -3726,6 +3745,56 @@ class Broker:
 
     def _price(self, px):
         return ticks_to_price(px, *self.tick) if self.tick else px
+
+    # --- design 0020, phase 3: a split (§6.3) ------------------------------------------
+    def _split_level(self, x, q, up):
+        """A level held as a price (a tick count on a grid) in the shares after a split of ``q``: ``x / q``, and on a
+        grid back on it by direction (``up`` for a level reached by a rise), with 0002 D7's snap."""
+        if _isnan(x) or not self.tick:
+            return x / q
+        return self._round_level(self._price(x) / q, up)
+
+    def _split_arg(self, v, mode, q, up):
+        """A pending stop or target (the rules' raw argument, ``level()`` turns it into a price at the fill) after a
+        split: an absolute price (mode 1) divided by ``q``, a tick count (mode 3) divided and re-rounded by
+        direction, a ``from_entry`` ratio (mode 2) unchanged."""
+        if mode == 1.0:
+            return v / q
+        if mode == 3.0:
+            return self._split_level(v, q, up)
+        return v
+
+    def _split(self, q):
+        """The bar's split, ``q`` new shares per old (not 1), before anything else on the row (design 0020, §6.3):
+        the quantity is multiplied by ``q`` and every price-valued field divided by it. Cash, the entry's commission
+        and so equity don't change. Levels on a tick grid go back on it by direction (0002 D7); the average price
+        is not a level, so it stays exact (a fraction of a tick on a grid)."""
+        self.qty = self.qty * q
+        side = 1.0 if self.qty > 0.0 else -1.0  # read only while in a position
+        if self.qty != 0.0:
+            self.avg = self.avg / q
+            self.stop = self._split_level(self.stop, q, self._stop_up(side))
+            self.target = self._split_level(self.target, q, self._target_up(side))
+            # design 0036, phase 2: the best price since the fill (it sets a trailing stop: rounded as the stop) and
+            # the breakeven floor (a stop level); a trail's distance is a price (mode 1) or ticks (mode 3)
+            self.best = self._split_level(self.best, q, self._stop_up(side))
+            self.floor = self._split_level(self.floor, q, self._stop_up(side))
+            if self.trail:
+                self.trail_d = self._split_arg(self.trail_d, self.stop_mode, q, True)
+        # the pending entry's levels: its side, else the position's
+        ps = self.pend if self.pend != 0.0 else (side if self.qty != 0.0 else 1.0)
+        self.pend_stop = self._split_arg(self.pend_stop, self.stop_mode, q, True if self.trail else self._stop_up(ps))
+        self.pend_target = self._split_arg(self.pend_target, self.target_mode, q, self._target_up(ps))
+        self.pend_limit = self._split_level(self.pend_limit, q, self._stop_up(ps))      # a buy limit: by a fall
+        self.pend_trigger = self._split_level(self.pend_trigger, q, self._target_up(ps))  # a buy stop: by a rise
+        if self.series:  # design 0039: a latched slippage or half spread is per unit (a price, or ticks rounded up)
+            for j in range(2):
+                if self.kinds[j] == 1.0:
+                    self.latched[j] = self.latched[j] / q
+                elif self.kinds[j] == 2.0:
+                    self.latched[j] = self._split_level(self.latched[j], q, True)
+        self.g_skip = self.g_skip / q  # design 0022: funding per unit, carried from skipped bars
+        self.ref_q = self.ref_q * q
 
     def _round_level(self, px, up):
         """A float level to ticks: ``up`` for a level reached by a rise (a buy
@@ -4273,6 +4342,10 @@ class Broker:
 
     def step(self, args) -> list:
         o, h, l, c, entry, exit_, stop_in, target_in, limit_in, on_close, be_in = args[:11]
+        if self.split:  # design 0020, §6.3: before anything else on the row, a bar with NaN prices included
+            q = split_ratio(args[self.q_arg])
+            if q != 1.0:
+                self._split(q)
         out = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target,
                NAN, self.pend_limit, 0.0]
         if self.two_exits:
@@ -4321,9 +4394,11 @@ class Broker:
         resting = self.exiting
         if self.capacity:
             w_bar = args[12]
-            w_open = w_bar if self.open_from == 1.0 else args[11]
+            # the open reference latched at the decision close is in the shares before any split since (design 0020)
+            w_open = w_bar if self.open_from == 1.0 else (args[11] * self.ref_q if self.ref_q != 1.0 else args[11])
             delist = not _isnan(args[13]) and args[13] != 0.0
             self.u, self.due = 0.0, False
+        self.ref_q = 1.0  # this bar latches the next open's reference, in the shares now trading
         self.closed_slot, self.liquidated = -1, False
         u_open = self.qty  # design 0022 (D10): the position after the open's fills
         t_acct = NAN
@@ -5267,6 +5342,7 @@ class Broker:
             self.exiting = r.bool()
         for name in self._extra_state():
             setattr(self, name, r.f64())
+        r.check(0.0 < self.ref_q < math.inf, "a broker's split factor out of range")  # design 0020 (1 when unsaved)
         if self.entry_orders:
             # design 0036: no state a stream can be in otherwise (Rust's `Broker::load` checks the same)
             r.check(0.0 <= self.age <= self.expire and self.age == math.floor(self.age),
@@ -5291,9 +5367,11 @@ class Broker:
     _ENTRY_ORDER_STATE = ("pend_trigger", "age")  # design 0036: the resting stop level and the entry's age
 
     def _extra_state(self) -> tuple:
-        """Designs 0022's and 0036's float state, after design 0021's, in bit order: only for brokers with those
-        blocks (design 0039's percent costs keep none; design 0036 phase 2's, with its flag, is saved after)."""
-        return ((self._MARGIN_STATE if self.margin else ()) + (self._FINANCING_STATE if self.financing else ())
+        """Designs 0020's, 0022's and 0036's float state, after design 0021's, in bit order: only for brokers with
+        those blocks (design 0020's splits keep the open reference's pending factor only with capacity; design
+        0039's percent costs keep none; design 0036 phase 2's, with its flag, is saved after)."""
+        return ((("ref_q",) if self.split and self.capacity else ())
+                + (self._MARGIN_STATE if self.margin else ()) + (self._FINANCING_STATE if self.financing else ())
                 + (self._ENTRY_ORDER_STATE if self.entry_orders else ()))
 
 

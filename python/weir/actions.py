@@ -20,6 +20,9 @@ The table has one row per action::
   needs no time zone.
 - ``unadjust(bars, actions, as_of=...)`` turns a vendor's adjusted bars back
   into the prices that traded, outside the signal.
+- ``split_column(bars, actions)`` derives the broker's ``_split`` column (q on
+  the bar where a split takes effect, 1 elsewhere): a strategy or portfolio
+  whose broker splits (design 0020, phase 3) reads it.
 - ``from_factor(factor, kind=...)`` turns a per-bar cumulative factor column
   (CRSP's ``cfacpr``, Yahoo's ``adjclose / close``) into actions. Only its
   ratios are used, so it doesn't matter what date it is anchored to.
@@ -320,6 +323,53 @@ def unadjust(bars, actions, as_of, *, prices=("open", "high", "low", "close"), v
     if single:
         out.index = bars.index
     return out
+
+
+def split_rows(t, effective, split) -> np.ndarray:
+    """The broker's split on each of one lane's present rows (design 0020, §4.2 and D7): the product of the ``q``
+    of the actions due on the row, those with ``effective`` after the lane's previous present row and at or before
+    this one, announced or not; 1 on a row with none. An action on a missing bar is folded into the lane's next
+    present row. Actions effective at or before the lane's first row are absorbed (its first row already trades in
+    the shares after them, as the adjust kernel's anchor), and those after its last row never apply. Several on one
+    row multiply in order of ``effective``, then in the table's order, with ``*`` only.
+
+    ``t`` (the rows' times, increasing), ``effective`` and ``split`` are float arrays in µs and ratios."""
+    t = np.asarray(t, dtype=np.float64)
+    effective = np.asarray(effective, dtype=np.float64)
+    split = np.asarray(split, dtype=np.float64)
+    out = np.ones(len(t))
+    if not len(t):
+        return out
+    at = np.searchsorted(t, effective, side="left")  # the first present row with t >= effective
+    for j in np.argsort(effective, kind="stable"):
+        i = int(at[j])
+        if 0 < i < len(t) and split[j] != 1.0:
+            out[i] = out[i] * split[j]
+    return out
+
+
+def split_column(bars, actions, *, tz: str | None = None):
+    """The broker's ``_split`` column derived from the actions table (design 0020, §4.2 and D7): a pandas Series
+    aligned with ``bars`` (a frame indexed by time, or by (time, instrument)), ``q`` (new shares per old) on the
+    bar where a split takes effect and 1.0 elsewhere, on each instrument's own rows (``split_rows``: an action on a
+    missing bar is folded into the instrument's next present row). ``backtest(..., actions=)`` derives it this way
+    for a strategy or portfolio whose broker splits; a ``_split`` column in the data wins over it."""
+    import pandas as pd
+    ev = events(actions, tz=tz)
+    long, single = _long(bars)
+    out = np.ones(len(long))
+    inst_level = long.index.get_level_values(1)
+    t_all = _times_us(long.index.get_level_values(0))
+    eff_all = np.asarray(ev["effective"], dtype=np.float64)
+    q_all = np.asarray(ev["split"], dtype=np.float64)
+    for inst in pd.unique(inst_level):
+        rows = np.flatnonzero(np.asarray(inst_level == inst))
+        order = np.argsort(t_all[rows], kind="stable")
+        rows = rows[order]
+        mine = (np.ones(len(ev), dtype=bool) if single or "instrument" not in ev
+                else ev["instrument"].to_numpy() == inst)
+        out[rows] = split_rows(t_all[rows], eff_all[mine], q_all[mine])
+    return pd.Series(out, index=bars.index, name="_split")
 
 
 def from_factor(factor, kind: str = "split", *, close=None, rtol: float = 1e-9):
