@@ -19,7 +19,12 @@ broker doesn't set the bit must not change: its IR version, saved text,
   outputs and a live snapshot.
 
 ``tests/fixtures/broker_splits_compat.json`` holds the result on main before
-phase 3 (``112b31b``), generated there and never regenerated::
+phase 3 (``112b31b``), generated there and never regenerated. ``fresh_compat``'s
+calendar draws depend on whether ``exchange_calendars`` is installed, so the
+fixture holds both sets: ``acct_signal_cal_xc*`` recorded with it, and
+``acct_signal_cal_noxc*`` recorded on the same commit with it hidden (as the
+installed-wheel job runs, without it; every other digest was the same); the
+test compares its environment's set::
 
     git worktree add /tmp/before 112b31b
     cp tests/broker_splits_compat.py /tmp/before/tests/

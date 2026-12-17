@@ -84,6 +84,11 @@ class Compatibility(unittest.TestCase):
         with open(os.path.join(HERE, "fixtures", "broker_splits_compat.json")) as f:
             before = json.load(f)
         now = json.loads(json.dumps(broker_splits_compat.digests(), default=lambda v: None if v != v else v))
+        # fresh_compat's calendar draws depend on whether exchange_calendars is installed (the installed-wheel job
+        # has none): the fixture holds both sets, each recorded on main, and the environment's is compared
+        import test_calendars
+        other = "acct_signal_cal_noxc" if test_calendars.xc is not None else "acct_signal_cal_xc"
+        before = {k: v for k, v in before.items() if not k.startswith(other)}
         self.assertEqual(sorted(set(now) - set(before)), sorted(self.NEW))
         self.assertEqual(sorted(set(before) - set(now)), [])
         for k, d in before.items():
@@ -1026,6 +1031,9 @@ PF_UNCHANGED = {
 PF_RUST_UNCHANGED = {"args", "n_args", "comm", "w", "c", "px", "q", "q_comm", "idx", "lot", "ov_lane"}
 
 
+RUST_SRC = os.path.join(HERE, "..", "engine", "src", "broker.rs")
+
+
 def rust_fields(path, name) -> list:
     """The fields of ``struct name`` in ``engine/src/<path>``, parsed from the source."""
     import re
@@ -1056,6 +1064,7 @@ class FieldList(unittest.TestCase):
                          "Portfolio._split, in both engines) or PF_UNCHANGED")
         self.assertEqual(sorted(set(PF_RESCALED) - fields), [], "stale names in PF_RESCALED")
 
+    @unittest.skipUnless(os.path.exists(RUST_SRC), "the engine's Rust source is not here (an installed wheel's run)")
     def test_every_rust_field_is_listed(self):
         """The Rust structs, parsed from their source: every field is classified, and every rescaled one exists."""
         broker = set(rust_fields("broker.rs", "Broker"))
