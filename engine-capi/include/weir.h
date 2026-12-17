@@ -59,7 +59,8 @@ extern "C" {
 #define WEIR_TICK_LANE_TIME_WENT_BACK 8  /* a lane's timestamp is older than its previous one */
 #define WEIR_TICK_LANE_TIME_IS_NAN 9     /* a present lane's timestamp is NaN */
 #define WEIR_TICK_CALENDAR_RANGE 10      /* a timestamp outside a timeframe's calendar table (design 0018), a cost
-                                            timetable's range (0039), or a calendar field's zone or sessions (IR 24) */
+                                            timetable's range (0039), a calendar field's zone or sessions (IR 24),
+                                            or the calendar table of a broker's account rules (0037, IR 25) */
 #define WEIR_TICK_TOO_CLOSE 11           /* a timestamp closer to the previous one than a timeframe's bar */
 /* Design 0023's event inputs. WeirTickError's fields for each kind follow it. */
 #define WEIR_TICK_EVENT_QUEUE_FULL 12    /* an event input's queue is full: input; expected = its capacity */
@@ -201,7 +202,7 @@ const char *weir_last_error(void);
 /* ---------------------------------------------------------------- programs */
 
 /* Load a program from IR text: the contents of a file saved by Python's
- * signal.save() (IR 7 to 23; IR 17 for event inputs, design 0023), or
+ * signal.save() (IR 7 to 25; IR 17 for event inputs, design 0023), or
  * signal.ir.to_text() (IR 1 to 6). A
  * strategy's broker has 15 outputs per bar, or 18 when it can exit twice in
  * one bar (IR 10, design 0016: a reversal at the open, then a market-on-close
@@ -234,6 +235,15 @@ const char *weir_last_error(void);
  * cost_half_spread_pct, only the ones given so), then cost_held,
  * cost_unseen and cost_stale; each cost series and the clock its
  * timetables are read at are inputs like any other.
+ * With account_rules= (IR 25, design 0037 phase 2) it appends, after every
+ * other block, eval_state (0 not started, 1 active, 2 paused, 3 failed, 4
+ * passed), eval_day, day_pnl, daily_floor, dd_threshold, rule_level,
+ * rule_refused, rule_cut, rule_ambiguous, flat_gap, eval_event, eval_low,
+ * rule_fill, entry_blocked, flat_at and trades_left; exit reason 8 is
+ * `account` (a rule's forced flatten) and 9 `flat_time` (the flat-by
+ * flatten); a reversing broker with account rules has two exit slots; the
+ * bar's time is an input like any other, and a row outside the calendar
+ * table the rules read is refused (WEIR_TICK_CALENDAR_RANGE).
  * Count a program's outputs with
  * weir_program_outputs; nothing else differs. `ir` is a
  * NUL-terminated UTF-8 string. Returns a new program, which the caller frees

@@ -348,6 +348,30 @@ instruments around the clock across Sydney's and Lord Howe's April and
 October 2024 changes, with a late listing, a delisting and gaps.
 `v24_future` became `v25_future`.
 
+`v25_account_rules`, `v25_account_eod`, `v25_account_worst` and
+`v25_account_cases` are design 0037's account rules (phase 2): IR 25, bit 11
+of the broker flag word, the rules' calendar table in a `calendar` section and,
+for `flat_by="HH:MM"`, its `flatby` table. `tests/account_rules_golden_program.py`
+holds their programs and data and wrote them once with the Python engine (the
+Rust engine agreed); `tests/test_account_rules_rust.py` checks that the files
+still describe them and that every rule fires in them. `v25_account_rules` is
+stop-and-reverse on a quarter grid on a CME-like calendar (a holiday, an early
+close at 12:15, days whose last row is missing), a daily loss, an intraday
+trailing drawdown locked at the start, `flat_by="14:45"`, the trade and
+contract limits before margin, borrow and a target that continues.
+`v25_account_eod` is resting limit entries on New York's 24/7 days across the
+spring DST change, a realized daily loss, an end-of-day trail, `before_close`,
+`start=` and a target that stops (its 31 outputs fit the C smoke test).
+`v25_account_worst` is stop entries with fill-bar brackets on wide bars under
+`path="worst"`, a tight daily loss and an intraday trail (ambiguous bars of
+both kinds). `v25_account_cases` stages, on UTC days, an intraday peak past the
+lock, a target met with a position open, a reversal's closing leg breaching
+at a gap, and a borrow breach at a day's last close flattened after the roll.
+Every planted bug of `engine/src/broker/account.rs` (§8.3) must be caught by
+them; each is also split by snapshots every seven rows. Their calendars cover
+2024 and 2025, where the robustness tests' rows run. `v25_future` became
+`v26_future`.
+
 `snapshots/rolling_phase1.weir-state` was written by the Python engine of
 design 0019's phase 1 (main before LUC-103, when only Python ran these ops)
 after 230 rows of `v14_rolling`'s data; `rolling_phase1.ticks` holds the rows

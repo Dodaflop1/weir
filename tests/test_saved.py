@@ -32,8 +32,9 @@ sys.path.insert(0, os.path.join(ROOT, "python"))
 import weir  # noqa: E402
 from weir import (Bool, Category, Orders, Price, Ratio, Time, WeirError, cs_demean, cs_rank, cs_zscore,  # noqa: E402
                   ema, hour, lag, minutes, panel, rolling_mean, rolling_std, session_open, signal, strategy, units)
-from weir.compiler import (ACCOUNT_IR_VERSION, CALENDAR_IR_VERSION, COST_SERIES_IR_VERSION, CS_OPS,  # noqa: E402
-                           MANAGEMENT_IR_VERSION, OPERATORS_IR_VERSION, PERCENT_COSTS_IR_VERSION, SAVED_IR_VERSION)
+from weir.compiler import (ACCOUNT_IR_VERSION, ACCOUNT_RULES_IR_VERSION, CALENDAR_IR_VERSION,  # noqa: E402
+                           COST_SERIES_IR_VERSION, CS_OPS, MANAGEMENT_IR_VERSION, OPERATORS_IR_VERSION,
+                           PERCENT_COSTS_IR_VERSION, SAVED_IR_VERSION)
 from weir.orders import Strategy, delist_flags  # noqa: E402
 
 from test_guarantees import (N_PROGRAMS, TRANSCENDENTAL, gen_num, random_data, random_signal,  # noqa: E402
@@ -454,9 +455,11 @@ class Format(_Saved):
     def test_engine_reads_the_saved_version(self):
         out = subprocess.run([weir_run_path(), "--version"], capture_output=True, text=True, check=True).stdout
         # IR 20 adds design 0040's operators, IR 21 percent costs (0039), IR 22 trade management (0036, phase 2),
-        # IR 23 cost series (0039, phase 2) and IR 24 calendar fields (LUC-119); IR 17 is design 0023's event
-        # inputs and IR 18 design 0020's adjusted prices (phase 2), so every version in the range is read
-        self.assertIn(f"reads IR 1 to {CALENDAR_IR_VERSION}\n", out)
+        # IR 23 cost series (0039, phase 2), IR 24 calendar fields (LUC-119) and IR 25 account rules (0037, phase 2);
+        # IR 17 is design 0023's event inputs and IR 18 design 0020's adjusted prices (phase 2), so every version in
+        # the range is read
+        self.assertIn(f"reads IR 1 to {ACCOUNT_RULES_IR_VERSION}\n", out)
+        self.assertEqual(CALENDAR_IR_VERSION, 24)
         self.assertEqual(COST_SERIES_IR_VERSION, 23)
         self.assertEqual(PERCENT_COSTS_IR_VERSION, 21)
         self.assertEqual(OPERATORS_IR_VERSION, 20)

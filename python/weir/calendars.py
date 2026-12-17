@@ -44,6 +44,7 @@ range, which :meth:`Table.arrays` returns.
 from __future__ import annotations
 
 import datetime as _dt
+import math
 import re
 
 import numpy as np
@@ -135,6 +136,40 @@ def next_local_time(start, tod_us, z) -> int:
     if x < start:
         x = instant(day + _dt.timedelta(days=1), tod, z)
     return x
+
+
+_FLAT_ENTRIES: dict = {}
+
+
+def flat_entries(table: "Table", tod_us) -> list:
+    """Design 0037, D13: the flat-by instants of ``flat_by="HH:MM"`` (``tod_us``, µs since midnight in the
+    calendar's zone) on a ``"1D"`` table, as the IR's ``flatby`` section carries them: ``[(from, before), ...]``, the
+    session ``[start, end)`` flattening at ``end - before`` with the entry of the last ``from`` at most ``start``.
+    ``before`` is ``end - min(next_local_time(start, tod), end)``, the broker's own instant, so ``end - before`` is
+    that instant to the bit (whole µs below 2^53); an entry is written where it changes. Cached per table and time."""
+    key = (table.id, float(tod_us))
+    out = _FLAT_ENTRIES.get(key)
+    if out is None:
+        z = zone(table.calendar.tz)
+        out, last = [], None
+        for k in range(table.first_year, table.last_year + 1):
+            starts, ends, _ = table.piece(k)
+            for a, b in zip(starts.tolist(), ends.tolist()):
+                flat = float(min(float(next_local_time(a, tod_us, z)), b))
+                before = int(b - flat)
+                if before != last:
+                    out.append((int(a), before))
+                    last = before
+        _FLAT_ENTRIES[key] = out
+    return out
+
+
+def flat_lines(table: "Table", tod_us, calendar_id: int, local_id: int) -> list:
+    """The IR lines of a flat-by table (design 0037, D13): ``flatby <id> <calendar id> <time of day µs> <n>``, then
+    one ``from <session start µs> <before µs>`` line per entry of :func:`flat_entries`."""
+    entries = flat_entries(table, tod_us)
+    return ([f"flatby {local_id} {calendar_id} {int(tod_us)} {len(entries)}"]
+            + [f"from {a} {b}" for a, b in entries])
 
 
 def days(d: _dt.date) -> int:
@@ -988,9 +1023,44 @@ def _concat(chunks):
     return [np.concatenate([c[j] for c in chunks]) for j in range(3)]
 
 
+class AccountRange:
+    """The range a broker's account rules read their calendar table over (design 0037, D1): a row at or after the
+    evaluation's ``start`` outside it has no trading day, and is refused before anything runs, as for a timeframe
+    (``range_error``'s message names the rules). A row before ``start`` looks up no day (warm-up rows may lie
+    outside the calendar), so it isn't checked, on either engine."""
+
+    kind = "account"
+
+    def __init__(self, table: Table, start: float = -math.inf):
+        self.table = table
+        self.start = float(start)
+        self.label = table.label
+
+    def bounds(self):
+        return self.table.bounds()
+
+    def contains(self, t: float) -> bool:
+        return t < self.start or self.table.contains(t)
+
+    def check(self, us, name: str, labels=None) -> None:
+        us = np.asarray(us, dtype=np.float64)
+        if not len(us):
+            return
+        lo, hi = self.bounds()
+        bad = np.flatnonzero(~(us < self.start) & ((us < lo) | (us >= hi)))
+        if len(bad):
+            j = int(bad[0])
+            raise range_error(name, j if labels is None else int(labels[j]), us[j], self)
+
+
 def range_error(name, row, t, table: Table) -> ValueError:
     lo, hi = table.bounds()
     where = "this update" if row is None else f"row {row}"
+    if table.kind == "account":
+        return ValueError(f"timestamp `{name}`: {where} ({_iso(t)}) is outside the calendar {table.label} that the "
+                          f"account rules read, which covers {_iso(lo)} to {_iso(hi)}: a row there has no trading "
+                          "day. Use a calendar whose range covers the data (`Calendar(..., start=, end=)`, or "
+                          "`Calendar.exchange(code, start=, end=)`) (design 0037, D1)")
     if table.kind == "timetable":
         return ValueError(f"timestamp `{name}`: {where} ({_iso(t)}) is outside the {table.label} that prices this "
                           f"strategy's costs, which covers {_iso(lo)} to {_iso(hi)}: give `by_time` a calendar whose "

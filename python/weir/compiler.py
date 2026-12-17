@@ -152,11 +152,13 @@ COST_SERIES_IR_VERSION = 23
 # program Python runs (design 0003, §8). Only `save()` writes IR 24: `to_text()` and every other program are as
 # before.
 CALENDAR_IR_VERSION = 24
-# Design 0037, phase 1: a broker with account rules (bit 11 of the flag word) runs on the Python engine only, and
-# has no IR text yet; its phase 2 adds the Rust broker and the next free IR version.
-ACCOUNT_RULES_NOT_YET = ("a strategy with `account_rules=` (design 0037) runs on the Python engine only until phase 2 "
-                         "of design 0037, which adds the Rust broker and its IR; until then it has no IR text, can't "
-                         "be saved, and runs from Python (engine=\"python\" or \"auto\")")
+# IR 25 adds brokers with account rules (design 0037, phase 2): bit 11 of the flag word, eighteen params (the
+# calendar table they name among them), one arg (the bar's time), sixteen outputs, and for `flat_by="HH:MM"` a
+# `flatby <id> <calendar id> <time of day µs> <n>` section after the timetables: one `from <session start µs>
+# <before µs>` line per change of the session's end less its flat-by instant (D13: the engines do no time-zone
+# arithmetic). Such a program is IR 25 by `save()` and `to_text()` alike, whatever else it has; every other program
+# keeps its version and its text.
+ACCOUNT_RULES_IR_VERSION = 25
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -382,11 +384,11 @@ class IR:
         across splits (its phase 3) IR 18 and one
         with an event input (design 0023) IR 17 (each unless it has a feature
         of IR 19 to 23), each with declaration lines, whatever else it has.
-        A strategy with account rules (design 0037, phase 1) has no text
-        yet."""
+        A strategy with account rules (design 0037, phase 2) is IR 25,
+        whatever else it has."""
         if self.account_rules:
-            raise ValueError(ACCOUNT_RULES_NOT_YET)
-        if self.cost_series:
+            lines = [f"weir-ir {ACCOUNT_RULES_IR_VERSION}", *self.declarations()]
+        elif self.cost_series:
             lines = [f"weir-ir {COST_SERIES_IR_VERSION}", *self.declarations()]
         elif self.management:
             lines = [f"weir-ir {MANAGEMENT_IR_VERSION}", *self.declarations()]
@@ -479,6 +481,18 @@ class IR:
         for k, tt in enumerate(self.timetables):  # design 0039, §3.4: after the calendar tables
             lines += tt.lines(k)
             tables[("timetable", tt.id)] = k
+        flats = []  # design 0037, D13: the flat-by tables of `flat_by="HH:MM"`, after the timetables
+        for n in self.nodes:
+            if n.op == "broker" and engine_py.broker_account(n.params):
+                at = engine_py.broker_blocks(n.params)[engine_py.FLAG_ACCOUNT][0]
+                if float(n.params[at + 2]) == 1.0:
+                    key = (int(n.params[at + 1]), float(n.params[at + 3]))
+                    if key not in flats:
+                        flats.append(key)
+        if flats:
+            from .calendars import flat_lines, get_table
+            for k, (gid, tod) in enumerate(flats):
+                lines += flat_lines(get_table(gid), tod, tables[gid], k)
         times = sum(ty.is_time for _, ty in self.inputs)
         for k, spec in enumerate(self.events):
             lines += _event_lines(k, spec, tables, times)
@@ -615,8 +629,7 @@ class IR:
 
     @cached_property
     def account_rules(self) -> bool:
-        """Whether the program has a broker with account rules (design 0037): only the Python engine runs it until
-        that design's phase 2, which adds the Rust broker and its IR."""
+        """Whether the program has a broker with account rules (design 0037; IR 25 since its phase 2)."""
         return any(n.op == "broker" and engine_py.broker_account(n.params) for n in self.walk())
 
     @cached_property
@@ -887,16 +900,13 @@ def _engine(engine: str | None, ir: IR | None = None):
     """The engine module for ``engine`` (None: Rust if built, else Python). Every program runs on both
     engines: timeframes since design 0018's phase 3, brokers with two exit slots since design 0016's phase 2,
     the rolling operators of design 0019, capacity brokers (design 0021) and margin and financing (design 0022)
-    since their phase 2, event inputs (design 0023) since its phase 3, and adjusted prices (design 0020)
-    since its phase 2."""
+    since their phase 2, event inputs (design 0023) since its phase 3, adjusted prices (design 0020) since
+    its phase 2, and account rules (design 0037) since its phase 2; futures chains (design 0038, phase 1) run
+    on Python only."""
     if ir is not None and ir.futures is not None:  # design 0038, phase 1: the Python engine only
         if engine == "rust":
             from .futures import NOT_YET
             raise RuntimeError(f"the Rust engine doesn't run futures chains yet: {NOT_YET}")
-        return None
-    if ir is not None and ir.account_rules:  # design 0037, phase 1: the Python engine only
-        if engine == "rust":
-            raise RuntimeError(f"the Rust engine doesn't run this strategy yet: {ACCOUNT_RULES_NOT_YET}")
         return None
     if engine in (None, "auto", "rust"):
         from . import engine_rust
@@ -1429,11 +1439,11 @@ class Signal:
         phase 1's snapshots named a placeholder text that read the adjust
         kernel as an ``ev`` kind, so both engines refuse them.
 
-        A strategy with account rules (design 0037, phase 1) can't be saved
-        yet: its fingerprint is that of the saved form's lines under a
-        placeholder header, as design 0022's phase 1 did."""
-        if self.ir.account_rules:
-            return self._saved_text("unreleased")
+        A strategy with account rules (design 0037) is IR 25 since phase 2.
+        In phase 1 its fingerprint was that of the saved form's lines under a
+        placeholder header, which the fingerprint skips; phase 2 adds a
+        ``flatby`` section for ``flat_by="HH:MM"``, so only those strategies'
+        phase-1 snapshots name another program, and both engines refuse them."""
         if self.ir.derived:
             return self.ir.to_text()
         try:
@@ -1940,8 +1950,9 @@ class Signal:
         operator of design 0040 (``%``, ``round``, ``valuewhen``, ...) IR 20,
         one with percent costs (design 0039) IR 21, one with trade management
         (design 0036, phase 2) IR 22 and one with costs as series or
-        timetables (design 0039, phase 2) IR 23, whatever else they have;
-        every other program is IR 7. A program with calendar fields is IR 24
+        timetables (design 0039, phase 2) IR 23, and one with account rules
+        (design 0037, phase 2) IR 25, whatever else they have; every other
+        program is IR 7. A program with calendar fields is IR 24
         (LUC-119, :data:`CALENDAR_IR_VERSION`): the file carries each time
         zone's UTC offsets and each session calendar over 1970-2099, the Rust
         engine computes the fields from them, and the file's fingerprint is
@@ -1949,7 +1960,8 @@ class Signal:
         self._check_saveable()
         if self.ir.derived:
             return self._calendar_saved_text()
-        version = (COST_SERIES_IR_VERSION if self.ir.cost_series
+        version = (ACCOUNT_RULES_IR_VERSION if self.ir.account_rules
+                   else COST_SERIES_IR_VERSION if self.ir.cost_series
                    else MANAGEMENT_IR_VERSION if self.ir.management
                    else PERCENT_COSTS_IR_VERSION if self.ir.percent_costs
                    else OPERATORS_IR_VERSION if self.ir.operators_0040
@@ -1990,7 +2002,8 @@ class Signal:
         ``derived``) among the declarations, where the fingerprint doesn't read them."""
         from . import __version__
         from . import calendars as cals
-        lines = [f"weir-ir {CALENDAR_IR_VERSION}", f"writer weir-signals {__version__}",
+        version = ACCOUNT_RULES_IR_VERSION if self.ir.account_rules else CALENDAR_IR_VERSION  # design 0037: IR 25
+        lines = [f"weir-ir {version}", f"writer weir-signals {__version__}",
                  f"signal {'_'.join(self.name.split()) or 'signal'}", *self.ir.declarations()]
         names = ["value"] if self.output_names is None else list(self.output_type)
         lines += [f"label {j} {name}" for j, name in enumerate(names) if name != f"out{j}"]
@@ -2025,11 +2038,6 @@ class Signal:
             raise WeirError([Diagnostic(
                 "W0501", f"`{self.name}` can't be saved yet: it trades a futures chain (design 0038)", None,
                 "Python engine only", [NOT_YET, "run it from Python: `backtest(chain)` works as usual"])])
-        if self.ir.account_rules:
-            raise WeirError([Diagnostic(
-                "W0501", f"`{self.name}` can't be saved yet: it has account rules (design 0037)", None,
-                "Python engine only",
-                [ACCOUNT_RULES_NOT_YET, "run it from Python: `backtest` and `live` work as usual"])])
         if self.ir.restated:  # design 0023, D6: live never sees restated values
             raise WeirError([Diagnostic(
                 "W0221", f"`{self.name}` can't be saved: its results come from a `vintage=\"restated\"` event "

@@ -1,5 +1,10 @@
 """Design 0037, phase 1: account rules for prop-firm evaluations in the Python reference engine.
 
+Since phase 2 (``tests/test_account_rules_rust.py``) ``engine="auto"`` runs these strategies in Rust, so the hand
+cases, the corpus and the guarantees below run on the Rust engine where it is built; the planted bugs patch the
+Python broker, so they run with the Rust engine turned off (``python_only``), and phase 2's tests run the hand cases
+and the corpus on the Python engine too.
+
 - Compatibility: programs without ``account_rules=`` keep their IR version,
   text, fingerprint, outputs, trades and snapshots on both engines
   (``account_rules_compat.py``, a fixture written on main before LUC-140).
@@ -592,22 +597,16 @@ class Checks(unittest.TestCase):
             Strategy(fn, "c", bar="1h", capacity=Capacity(0.1), account_rules=utc(target=100))
         self.assertIn("W0405", cm.exception.codes)
 
-    def test_python_only_until_phase_2(self):
-        """engine="auto" runs the strategy on Python; engine="rust", ``save()`` (W0501) and ``to_text()`` refuse it;
-        the fingerprint is the saved lines' under a placeholder header, with the calendar table renumbered (two
-        processes give the same)."""
+    def test_saved_as_ir_25_since_phase_2(self):
+        """Phase 1 ran these strategies on Python only (no IR text, W0501 on ``save()``). Since phase 2 they are
+        IR 25 (``tests/test_account_rules_rust.py`` checks the Rust engine): ``save()`` and ``to_text()`` write
+        them, the calendar table renumbered (two processes give the same)."""
         s, df, r = hand([bar(18000, sig=1), bar(18000)], utc(target=100))
         self.assertTrue(same(matrix(quiet(s.backtest, df, engine="python")), matrix(r)))
-        if weir.engine() == "rust":
-            with self.assertRaises(RuntimeError):
-                s.backtest(df, engine="rust")
-        with self.assertRaises(WeirError) as cm:
-            s.saved_ir()
-        self.assertEqual(cm.exception.codes, ["W0501"])
-        with self.assertRaises(ValueError):
-            s.ir.to_text()
+        self.assertTrue(s.ir.to_text().startswith("weir-ir 25\n"))
         text = s.program_text()
-        self.assertTrue(text.startswith("weir-ir unreleased\n"))
+        self.assertEqual(text, s.saved_ir())
+        self.assertTrue(text.startswith("weir-ir 25\n"))
         self.assertIn("calendar 0 ", text)
         broker = next(ln for ln in text.splitlines() if ln.startswith("broker "))
         self.assertEqual(float(broker.split()[-17]), 0.0)   # the account block's table: the file's number 0
@@ -1709,9 +1708,19 @@ class Wide(unittest.TestCase):
 N_BUG = 40
 
 
+def python_only():
+    """The Rust engine turned off: ``engine="auto"`` runs on Python (the planted bugs patch the Python broker)."""
+    return mock.patch("weir.engine_rust.available", lambda: False)
+
+
 def all_failures() -> dict:
     """What the checks find, by check: the reference and the invariants on the corpus's first runs (rebuilt), and
     the hand cases (Python)."""
+    with python_only():
+        return _all_failures()
+
+
+def _all_failures() -> dict:
     out = {"reference": [], "invariants": [], "replay": [], "hand": []}
     seeds = list(range(N_BUG)) + list(range(AMBIGUOUS_SEEDS, AMBIGUOUS_SEEDS + 10))
     for seed in seeds:

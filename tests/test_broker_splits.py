@@ -1018,7 +1018,10 @@ def broker_fields() -> set:
 
 
 # The Rust broker's fields that Python's doesn't have under the same name (layout, packing, its block structs).
-RUST_UNCHANGED = {"args", "n_args", "arg_pos", "out", "packed", "out_pos", "in_place", "comm", "percent", "mgmt"}
+RUST_UNCHANGED = {"args", "n_args", "arg_pos", "out", "packed", "out_pos", "in_place", "comm", "percent", "mgmt",
+                  # design 0037: the evaluation's state (Python's `ev_state` to `a_fill`, above): money, times,
+                  # counts and flags; its levels are recomputed each bar
+                  "ev"}
 
 # The portfolio broker (design 0015): its lanes' units and pending orders, and their marks, by what a split does.
 PF_RESCALED = {"units": "times q, rounded toward zero to the lot (cash in lieu)",

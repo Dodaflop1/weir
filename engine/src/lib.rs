@@ -782,9 +782,9 @@ impl Program {
             }
         }
         for c in &inner.ir.tf {
-            for (lo, hi) in c.ranges() {
+            for (lo, hi, from) in c.ranges() {
                 for (row, &got) in columns[c.input].iter().enumerate() {
-                    if !(lo <= got && got < hi) {
+                    if (got >= from || got.is_nan()) && !(lo <= got && got < hi) {
                         return Err(TickError::CalendarRange { input: c.input, lane: None, row: Some(row), got,
                                                               lo, hi });
                     }
@@ -820,12 +820,12 @@ impl Program {
         }
         // the range: the earliest row outside it, in time order (the lowest lane on a tie), as Python reports it
         for c in &inner.ir.tf {
-            for (lo, hi) in c.ranges() {
+            for (lo, hi, from) in c.ranges() {
                 let mut first: Option<(usize, usize, f64)> = None;
                 for lane in 0..lanes {
                     for (row, i) in lane_rows(lane) {
                         let got = columns[c.input][i];
-                        if !(lo <= got && got < hi) {
+                        if (got >= from || got.is_nan()) && !(lo <= got && got < hi) {
                             let earlier = match first {
                                 Some((r, l, _)) => (row, lane) < (r, l),
                                 None => true,
@@ -860,9 +860,9 @@ impl Program {
             }
         }
         for c in &inner.ir.tf {
-            for (lo, hi) in c.ranges() {
+            for (lo, hi, from) in c.ranges() {
                 let got = values[c.input];
-                if !(lo <= got && got < hi) {
+                if (got >= from || got.is_nan()) && !(lo <= got && got < hi) {
                     return Err(TickError::CalendarRange { input: c.input, lane, row: None, got, lo, hi });
                 }
             }
@@ -1760,9 +1760,9 @@ pub enum TickError {
     /// A timestamp outside the range of a timeframe's calendar table
     /// (design 0018, §3.7): a row there can't be put in a bucket. A program
     /// saved with a calendar whose range covers the data runs it. A cost
-    /// timetable's range (design 0039) and a calendar field's zone (1970 to
-    /// 2099 in its local time) or session calendar (LUC-119) are checked the
-    /// same way.
+    /// timetable's range (design 0039), a calendar field's zone (1970 to
+    /// 2099 in its local time) or session calendar (LUC-119), and the calendar
+    /// table of a broker's account rules (design 0037) are checked the same way.
     CalendarRange {
         /// The timestamp input.
         input: usize,
@@ -2044,9 +2044,9 @@ impl fmt::Display for TickError {
                 if let Some(row) = row {
                     write!(f, " at row {row}")?;
                 }
-                write!(f, " ({got:.0} us) is outside the calendar table of a timeframe, a cost timetable, or a \
-                           calendar field's zone or sessions, which covers {lo:.0} to {hi:.0} us: save the program \
-                           with a calendar whose range covers the data")
+                write!(f, " ({got:.0} us) is outside the calendar table of a timeframe, a cost timetable, a \
+                           calendar field's zone or sessions, or account rules, which covers {lo:.0} to {hi:.0} us: \
+                           save the program with a calendar whose range covers the data")
             }
             TickError::TooClose { input, lane, row, last, got, bar } => {
                 write!(f, "timestamp input {input}")?;
