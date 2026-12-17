@@ -1015,7 +1015,48 @@ def _replay_feed(signal, data, events):
     return lambda live: live._feed(frame, tables)
 
 
-class LivePanelStrategy(LivePanel):
+class SplitsMixin:
+    """Design 0020, phase 3: a live panel strategy's or portfolio's ``_split`` per instrument, derived from the
+    actions pushed (``LiveSplits``) when a row leaves it out."""
+
+    # --- design 0020, phase 3: each instrument's `_split`, derived when a row leaves it out ----------------------
+    def _row(self, inst, row, t_us) -> tuple:
+        from .orders import SPLIT_INPUT
+        if self.signal.splits and hasattr(row, "keys") and SPLIT_INPUT not in row:
+            row = {**row, SPLIT_INPUT: self._live_splits().peek(inst, t_us)}
+        return super()._row(inst, row, t_us)
+
+    def _live_splits(self) -> "LiveSplits":
+        if getattr(self, "_splits", None) is None:
+            self._splits = LiveSplits()
+        return self._splits
+
+    def event(self, name, instrument=None, /, *, known_at, period=None, revision=None, **fields) -> None:
+        """``LivePanel.event``; for a strategy or portfolio whose broker splits (design 0020), an ``"actions"`` push is also kept
+        to derive each instrument's ``_split`` (``LiveSplits``), and is accepted even when the strategy doesn't
+        adjust prices (then only ``_split`` reads it)."""
+        if name == "actions" and self.signal.splits:
+            label = f"actions` of `{instrument}"
+            adjusted = self.signal.ir.adjusted
+            if adjusted:
+                super().event(name, instrument, known_at=known_at, period=period, revision=revision, **fields)
+            from .actions import DEFAULTS
+            f = {**DEFAULTS, **fields}
+            unknown = [k for k in f if k not in ("effective", "split", "cash", "roll")]
+            if unknown or "effective" not in f:
+                raise TypeError(f"an action has the fields `effective`, `split`, `cash` and `roll`, not {sorted(f)}")
+            self._live_splits().push(instrument, known_at, f["effective"], f["split"], f["cash"], f["roll"], label,
+                                     checked=adjusted)
+            return
+        super().event(name, instrument, known_at=known_at, period=period, revision=revision, **fields)
+
+    def _commit_splits(self, rows) -> None:
+        if self.signal.splits:  # the rows' `_split` are committed with them
+            for inst in rows:
+                self._live_splits().commit(inst, self._last_us)
+
+
+class LivePanelStrategy(SplitsMixin, LivePanel):
     """A strategy with sleeves running live on many instruments (design 0004,
     D6/D7): one broker and sleeve per instrument, the account summed.
 
@@ -1040,37 +1081,6 @@ class LivePanelStrategy(LivePanel):
         from .orders import Strategy
         return 0.0 if name == Strategy.DELIST_INPUT else None
 
-    # --- design 0020, phase 3: each instrument's `_split`, derived when a row leaves it out ----------------------
-    def _row(self, inst, row, t_us) -> tuple:
-        from .orders import SPLIT_INPUT
-        if self.signal.splits and hasattr(row, "keys") and SPLIT_INPUT not in row:
-            row = {**row, SPLIT_INPUT: self._live_splits().peek(inst, t_us)}
-        return super()._row(inst, row, t_us)
-
-    def _live_splits(self) -> "LiveSplits":
-        if getattr(self, "_splits", None) is None:
-            self._splits = LiveSplits()
-        return self._splits
-
-    def event(self, name, instrument=None, /, *, known_at, period=None, revision=None, **fields) -> None:
-        """``LivePanel.event``; for a strategy whose broker splits (design 0020), an ``"actions"`` push is also kept
-        to derive each instrument's ``_split`` (``LiveSplits``), and is accepted even when the strategy doesn't
-        adjust prices (then only ``_split`` reads it)."""
-        if name == "actions" and self.signal.splits:
-            label = f"actions` of `{instrument}"
-            adjusted = self.signal.ir.adjusted
-            if adjusted:
-                super().event(name, instrument, known_at=known_at, period=period, revision=revision, **fields)
-            from .actions import DEFAULTS
-            f = {**DEFAULTS, **fields}
-            unknown = [k for k in f if k not in ("effective", "split", "cash", "roll")]
-            if unknown or "effective" not in f:
-                raise TypeError(f"an action has the fields `effective`, `split`, `cash` and `roll`, not {sorted(f)}")
-            self._live_splits().push(instrument, known_at, f["effective"], f["split"], f["cash"], f["roll"], label,
-                                     checked=adjusted)
-            return
-        super().event(name, instrument, known_at=known_at, period=period, revision=revision, **fields)
-
     def update(self, t, rows: dict) -> PanelStep:
         """One cross-section of finished bars; returns a :class:`PanelStep`."""
         from .orders import _step
@@ -1086,9 +1096,7 @@ class LivePanelStrategy(LivePanel):
     def _update(self, t, rows: dict) -> dict:
         from .orders import Strategy
         out = super()._update(t, rows)
-        if self.signal.splits:  # design 0020: the rows' `_split` are committed with them
-            for inst in rows:
-                self._live_splits().commit(inst, self._last_us)
+        self._commit_splits(rows)  # design 0020
         delist = Strategy.DELIST_INPUT
         for inst, row in rows.items():
             if delist in row and _number(row[delist], inst, delist) and inst in self._universe:
@@ -1185,7 +1193,7 @@ class PortfolioStep:
         return self.account["stopped"] == 1.0
 
 
-class LivePortfolio(LivePanel):
+class LivePortfolio(SplitsMixin, LivePanel):
     """A portfolio running live (design 0015, D13): one account, one shared
     cash, target weights per instrument.
 
@@ -1212,6 +1220,7 @@ class LivePortfolio(LivePanel):
     def _update(self, t, rows: dict) -> dict:
         from .portfolio import Portfolio
         out = super()._update(t, rows)
+        self._commit_splits(rows)  # design 0020
         delist = Portfolio.DELIST_INPUT
         for inst, row in rows.items():
             if delist in row and _number(row[delist], inst, delist) and inst in self._universe:

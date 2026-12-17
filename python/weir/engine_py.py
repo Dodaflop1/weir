@@ -25,7 +25,8 @@ import numpy as np
 from . import clock
 from . import snapshot as _snap
 from .events import ADJUST
-from .ticks import MAX_TICKS, count_to_price, level_to_ticks, price_to_ticks, ticks_to_price, warn_overflow
+from .ticks import (MAX_TICKS, NEAREST_TIES_UP, count_to_price, level_to_ticks, price_to_ticks, ticks_to_price,
+                    warn_overflow)
 
 NAN = float("nan")
 
@@ -5545,6 +5546,14 @@ class Portfolio:
         (capital, fills, self.adv, self.c_rate, self.c_unit, self.c_order, long_only, self.max_gross,
          self.buffer, self.borrow_rate, self.min_notional, cost_basis, absent) = params[:13]
         self.tick = tuple(int(v) for v in params[13:15])  # (p, q) on a tick grid (phase 3), else ()
+        if self.tick == (0, 0):  # a flag word's line writes the pair off a grid too (design 0020)
+            self.tick = ()
+        flags = portfolio_flags(params)
+        if flags & ~FLAG_SPLIT:
+            raise ValueError(f"portfolio flag word {flags}: only bit 1 (splits, design 0020) is supported")
+        if len(params) not in ((13, 15) if not flags else (16,)):
+            raise ValueError(f"a portfolio has 13 params, 15 on a tick grid, or 16 with a flag word, not {len(params)}")
+        self.split = bool(flags & FLAG_SPLIT)  # design 0020, phase 3: a per-lane arg, the bar's `_split`
         self.overflow = overflow if overflow is not None else _Overflow()
         # The batch schedule labels an overflow with the long row of the lane it happens in
         # (`row_of(j)`); the row schedule leaves the row alone, as Rust's does.
@@ -5623,8 +5632,8 @@ class Portfolio:
 
     # --- pieces --------------------------------------------------------------------
     def _p(self, x) -> float:
-        """A raw price (a tick count on a tick grid) as a price."""
-        return ticks_to_price(x, *self.tick) if self.tick else x
+        """A raw price (a tick count on a tick grid; a mark after a split, a fraction of one) as a price."""
+        return count_to_price(x, *self.tick) if self.tick else x
 
     def _money(self, u, x) -> float:
         """The notional of ``u`` units at raw price ``x``: ``u * x``, or on a
@@ -5635,6 +5644,8 @@ class Portfolio:
         if _isnan(x):
             return NAN
         p, q = self.tick
+        if _fractional(x):  # design 0020: a mark after a split, a fraction of a tick
+            return (u * (x * p)) / q
         return (u * (int(x) * p)) / q
 
     def _comm_at(self, q, px) -> float:
@@ -5752,12 +5763,38 @@ class Portfolio:
                     self._fill(j, qj, self._px[j], cj, reason, out, 5)
 
     def _price(self, j, present, o, c) -> float:
-        """The raw price lane ``j`` trades at on this row, or NaN if it can't trade."""
+        """The raw price lane ``j`` trades at on this row, or NaN if it can't trade. A mark after a split is a
+        fraction of a tick on a grid (design 0020): a fill there is at its nearest tick."""
         if present[j] and not _isnan(o[j]) and not _isnan(c[j]):
             return c[j] if self.at_close else o[j]
         if self.last_close and not _isnan(self.mark[j]):
+            if self.tick and _fractional(self.mark[j]):
+                return self.overflow.checked(price_to_ticks(self._p(self.mark[j]), *self.tick, NEAREST_TIES_UP))
             return self.mark[j]
         return NAN
+
+    def _split(self, j, q, o, lot) -> None:
+        """Lane ``j``'s split of ``q`` new shares per old, before anything else on the row (design 0020, §6.3):
+        its units and its pending order times ``q``, its mark divided by ``q``. With a lot (``Weights(lot=)``)
+        the units and the order are rounded toward zero to whole lots, and the units' remainder is paid in cash at
+        the row's raw open (cash in lieu; at the mark when the lane has no open), without costs."""
+        u = self.units[j] * q
+        self.mark[j] = self.mark[j] / q
+        held = u
+        if not (_isnan(lot) or lot == 0.0):
+            r = lot_units(u, lot)
+            if not _isnan(r):
+                held = r
+        if held != u:
+            px = o if not _isnan(o) else self.mark[j]
+            self.cash = self.cash + self._money(u - held, px)
+        self.units[j] = held
+        if self.pending[j] != 0.0:
+            d = self.pending[j] * q
+            if not (_isnan(lot) or lot == 0.0):
+                r = lot_units(d, lot)
+                d = d if _isnan(r) else r
+            self.pending[j] = d
 
     def _liquidate(self, present, o, c, out) -> None:
         q, comm = self._q, self._comm
@@ -5773,12 +5810,21 @@ class Portfolio:
             self.liquidating = False
 
     # --- the row ---------------------------------------------------------------------
-    def row(self, present, o, c, w, reb, dl, lot, t, out) -> None:
+    def row(self, present, o, c, w, reb, dl, lot, t, *more) -> None:
         """One row over the lanes: ``present`` and the args are per-lane lists
         (only present lanes' values are read; ``lot`` NaN or 0 is fractional
-        units); ``out[j]`` is lane j's output
-        list (``PORTFOLIO_OUTPUTS``), written for present lanes only."""
+        units), then with flag bit 1 the split (design 0020); the last of
+        ``more``, ``out[j]``, is lane j's output list (``PORTFOLIO_OUTPUTS``),
+        written for present lanes only."""
+        out = more[-1]
         n = self.n
+        if self.split:  # design 0020, §6.3: each present lane's split, before anything else on the row
+            sp = more[0]
+            for j in range(n):
+                if present[j]:
+                    q = split_ratio(sp[j])
+                    if q != 1.0:
+                        self._split(j, q, o[j], lot[j])
         nl = len(PORTFOLIO_LANE_OUTPUTS)
         for j in range(n):
             if present[j]:
@@ -5981,8 +6027,7 @@ class PortfolioOne:
         self.out = [[NAN] * len(PORTFOLIO_OUTPUTS)]
 
     def step(self, args) -> list:
-        o, c, w, reb, dl, lot, t = args
-        self.k.row([True], [o], [c], [w], [reb], [dl], [lot], [t], self.out)
+        self.k.row([True], *([a] for a in args), self.out)
         return list(self.out[0])
 
 

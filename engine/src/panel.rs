@@ -298,7 +298,7 @@ fn execute(ir: &Ir, layout: &Layout, compact: &[Vec<f64>], n: usize, t: usize)
                 let mut mine = take_outputs(&ir.ops[i], i, &slot, &mut bufs);
                 {
                     let col = |j: usize| column(ir, j, compact, &bufs, &slot);
-                    let args: Vec<&[f64]> = p.args.iter().map(|&a| col(a)).collect();
+                    let args: Vec<&[f64]> = p.args().iter().map(|&a| col(a)).collect();
                     let mut state = (**p).clone(); // fresh state for this run
                     state.add_lanes(n);
                     run_portfolio(&mut state, &args, &mut mine, layout, t, &mut overflow);
@@ -347,7 +347,7 @@ fn run_portfolio(state: &mut Portfolio, args: &[&[f64]], mine: &mut [Vec<f64>], 
                  panel_overflow: &mut PanelOverflow) {
     const B: usize = PORTFOLIO_BLOCK_ROWS;
     let (steps, off) = (&layout.steps[..], &layout.off[..]);
-    let (n, n_args, n_out) = (state.lanes(), portfolio::N_ARGS, portfolio::N_OUT);
+    let (n, n_args, n_out) = (state.lanes(), state.args().len(), portfolio::N_OUT);
     let mut cursor: Vec<usize> = off[..n].to_vec();
     // a block's cells, lane-major: cell (l, rr) at l * B + rr; arg a at (a * n + l) * B + rr, output m likewise
     let mut pos = vec![ABSENT; n * B];
@@ -556,7 +556,7 @@ struct LivePortfolio {
 impl LivePortfolio {
     fn resize(&mut self, n: usize) {
         self.state.add_lanes(n);
-        self.args.resize(portfolio::N_ARGS * n, NAN);
+        self.args.resize(self.state.args().len() * n, NAN);
         self.out.resize(portfolio::N_OUT * n, NAN);
     }
 }
@@ -642,7 +642,7 @@ impl Rows {
         for (_, c) in &mut self.cross {
             if let Cross::Portfolio(p) = c {
                 p.state.reserve(n);
-                p.args.reserve(portfolio::N_ARGS * more);
+                p.args.reserve(p.state.args().len() * more);
                 p.out.reserve(portfolio::N_OUT * more);
             }
         }
@@ -681,7 +681,7 @@ impl Rows {
                 Some((_, Cross::Portfolio(p))) => {
                     let n = self.lanes.len(); // the portfolio has as many lanes (`add_lane`)
                     for (l, lane) in self.lanes.iter().enumerate() {
-                        for (a, &src) in p.state.args.iter().enumerate() {
+                        for (a, &src) in p.state.args().iter().enumerate() {
                             p.args[a * n + l] = if presence[l] { lane.vals[src] } else { NAN };
                         }
                     }

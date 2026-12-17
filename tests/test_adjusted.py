@@ -1602,7 +1602,9 @@ class HeldAcrossASplit(unittest.TestCase):
         long = pd.DataFrame({"open": px, "close": px}, index=pd.MultiIndex.from_arrays(
             [pd.DatetimeIndex([ts(u) for u in t]), ["A"] * 8], names=["t", "instrument"]))
         acts = pd.DataFrame({"instrument": ["A"], "effective": [ts(t[4])], "kind": ["split"], "value": [2.0]})
-        res, got = caught("W0217", lambda: p.backtest(long, actions=acts))
+        self.assertTrue(p.splits)  # phase 3: a portfolio that adjusts rescales across splits; a roll still warns
+        self.assertEqual(caught("W0217", lambda: p.backtest(long, actions=acts))[1], [])
+        res, got = caught("W0217", lambda: p.backtest(long, actions=acts.assign(kind="roll", value=0.5)))
         self.assertEqual(len(got), 1, got)
 
 

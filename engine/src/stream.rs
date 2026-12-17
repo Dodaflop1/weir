@@ -85,8 +85,8 @@ fn step_op(op: &mut Op, i: usize, vals: &mut [f64], inputs: &[f64], overflow: &m
         }
         Op::Portfolio(p) => {
             // one instrument: a lane of one, always present (`one_lane` gave it its lane)
-            let mut args = [0.0f64; portfolio::N_ARGS];
-            for (r, &c) in args.iter_mut().zip(&p.args) {
+            let mut args = [0.0f64; portfolio::N_ARGS_MAX];
+            for (r, &c) in args.iter_mut().zip(p.args()) {
                 *r = vals[c];
             }
             let mut out = [NAN; portfolio::N_OUT];

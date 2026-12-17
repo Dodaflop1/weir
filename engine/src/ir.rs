@@ -695,6 +695,24 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
                 let scale = tick_scale("portfolio", tick[0], tick[1], ln)?;
                 let p = Portfolio::with_ticks(&args, &params, Some(scale)).map_err(|e| perr(ln, e))?;
                 Op::Portfolio(Box::new(p))
+            } else if head == "portfolio" && np == portfolio::N_PARAMS + 3 {
+                // design 0020, phase 3: design 0022's flag word on the portfolio line, after the tick pair (`0 0` off
+                // a grid); bit 1 (splits, IR 18) is the only one a portfolio takes, with no params and one more arg
+                if depth > 0 {
+                    return Err(perr(ln, "`portfolio` inside a scan body: a scan steps per lane"));
+                }
+                let tokens = tokens.collect::<Res<Vec<_>>>()?;
+                let (params, rest) = tokens.split_at(portfolio::N_PARAMS);
+                let params = params.iter().map(|p| p.parse().map_err(|_| perr(ln, "bad param")))
+                    .collect::<Res<Vec<f64>>>()?;
+                let scale = if rest[..2] == ["0", "0"] { None } else { Some(tick_scale("portfolio", rest[0], rest[1], ln)?) };
+                let flags = broker::parse_flag_word(rest[2], version).map_err(|e| perr(ln, e.replace("`broker`", "`portfolio`")))?;
+                if flags != broker::FLAG_SPLIT {
+                    return Err(perr(ln, format!("`portfolio`: flag word {flags}: a portfolio takes only bit 1 (splits, \
+                                                 design 0020)")));
+                }
+                let p = Portfolio::with_flags(&args, &params, scale, true).map_err(|e| perr(ln, e))?;
+                Op::Portfolio(Box::new(p))
             } else if head == "broker" && np == broker::N_PARAMS + 2 {
                 // a broker on the tick grid: the usual params, then the tick's numerator and denominator
                 let tokens = tokens.collect::<Res<Vec<_>>>()?;
@@ -2135,6 +2153,10 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
         if lanes_line.is_none() {
             return Err(perr(0, "a program with `portfolio` needs a `lanes 1` line after `inputs`"));
         }
+        if version < broker::SPLIT_VERSION && ops.iter().any(|op| matches!(op, Op::Portfolio(p) if p.splits())) {
+            return Err(perr(0, format!("a `portfolio` with splits (design 0020) needs IR {} or later (this file is IR \
+                                        {version})", broker::SPLIT_VERSION)));
+        }
         if version < TICKED_PORTFOLIO_VERSION && ops.iter().any(|op| matches!(op, Op::Portfolio(p) if p.ticked())) {
             return Err(perr(0, format!("a `portfolio` on a tick grid needs IR {TICKED_PORTFOLIO_VERSION} or later \
                                         (this file is IR {version})")));
@@ -2244,7 +2266,7 @@ pub(crate) fn args_of(op: &Op) -> Vec<usize> {
         Op::Scan(s) => s.caps.clone(),
         Op::Broker(b) => b.args().to_vec(),
         Op::Cs(c) => c.args.to_vec(),
-        Op::Portfolio(p) => p.args.to_vec(),
+        Op::Portfolio(p) => p.args().to_vec(),
         Op::Tf(_, x, t) | Op::When(_, x, t) | Op::Per(_, x, t) => vec![*x, *t],
         Op::Co(_, y, x, t) => std::iter::once(*y).chain(std::iter::once(*x)).chain(*t).collect(),
         Op::Gated(g) => {

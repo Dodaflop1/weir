@@ -65,6 +65,31 @@ def brackets(size=1000, frozen=True, tick=None, **kw):
     return Strategy(rules, "brackets", size=weir.units(size), splits=True, **kw)
 
 
+class Compatibility(unittest.TestCase):
+    # The digests that change on purpose (design 0020, phase 3): phase 2's adjusting strategies now rescale across
+    # splits (flag bit 1), so their bars and live outputs change where they held a position across one, their trades
+    # gain `split_ratio`, W0217 no longer warns for their splits (only rolls), and its explanation says so.
+    CHANGED = {**{f"p2_adj_strategy_{i}": {"bars", "live", "trades", "warned", "live_warned"} for i in range(8)},
+               "p2_p1_explain_W0217": None}
+
+    def test_programs_without_the_bit_are_unchanged(self):
+        """Every digest recorded on main before phase 3 (``broker_splits_compat.py``): IR versions, saved texts,
+        fingerprints, both engines' outputs, trades and snapshots of programs whose broker doesn't split."""
+        import json
+        import broker_splits_compat
+        with open(os.path.join(HERE, "fixtures", "broker_splits_compat.json")) as f:
+            before = json.load(f)
+        now = json.loads(json.dumps(broker_splits_compat.digests(), default=lambda v: None if v != v else v))
+        self.assertEqual(sorted(set(now) ^ set(before)), [])
+        for k, d in before.items():
+            if now[k] == d:
+                continue
+            self.assertIn(k, self.CHANGED, k)
+            fields = self.CHANGED[k]
+            if fields is not None:
+                self.assertLessEqual({f for f in d if d[f] != now[k].get(f)}, fields, k)
+
+
 class HandCases(unittest.TestCase):
     """The design's hand cases (§6.3, §7), each on both engines."""
 
@@ -321,6 +346,106 @@ class Invariance(unittest.TestCase):
                 rows = [list(live.update(**{n: float(df[n].iloc[i]) for n, _ in s.inputs}).values.values())
                         for i in range(len(df))]
                 self.assertTrue(same(np.asarray(rows)[:, :back.shape[1]], back), (seed, engine))
+
+
+# --- the portfolio broker (design 0015) across splits ---------------------------------------------------------------
+def pf_panel(seed, ticked=False):
+    """Two to four instruments on a daily panel, prices on a 1/64 grid from integer steps, a lot column."""
+    rng = np.random.default_rng(seed)
+    times = pd.date_range("2026-01-05", periods=int(rng.integers(20, 50)), freq="1D", tz="UTC")
+    rows = []
+    for j in range(int(rng.integers(2, 5))):
+        c = float(rng.integers(20, 120))
+        lot = float(rng.choice([0.0, 1.0, 5.0]))
+        for t in times:
+            c = max(np.round(c * (1.0 + int(rng.integers(-40, 41)) / 1024.0) * 64.0) / 64.0, 1.0)
+            if rng.random() < 0.08 and t != times[-1]:  # missing bars, never the last (no delisting)
+                continue
+            o = max(np.round(c * (1.0 + int(rng.integers(-6, 7)) / 1024.0) * 64.0) / 64.0, 1.0)
+            rows.append((t, f"I{j}", o, c, float(rng.integers(-50, 51)) / 64.0, lot))
+    df = pd.DataFrame(rows, columns=["t", "instrument", "open", "close", "x", "lot"]).set_index(["t", "instrument"])
+    if ticked:
+        df = weir.round_to_tick(df, {"open": 0.01, "close": 0.01})
+    return df.sort_index(), rng
+
+
+def pf_split(df, rng, n=2, qs=(2.0, 0.5, 4.0, 0.25)):
+    """``df`` with ``n`` splits planted on random instruments' rows: prices from there divided by ``q``."""
+    df = df.copy()
+    df["_split"] = 1.0
+    insts = df.index.get_level_values(1)
+    for _ in range(n):
+        name = rng.choice(sorted(set(insts)))
+        rows = np.flatnonzero(insts == name)
+        k = int(rows[int(rng.integers(1, len(rows)))])
+        q = float(rng.choice(qs))
+        after = np.zeros(len(df), dtype=bool)
+        after[rows[rows >= k]] = True
+        for col in ("open", "close"):
+            df.loc[after, col] = df.loc[after, col] / q
+        df.iloc[k, df.columns.get_loc("_split")] *= q
+    return df
+
+
+def random_pf(seed, lots=False, tick=None):
+    rng = np.random.default_rng(seed)
+    P = Price(tick=tick) if tick else Price
+    kw = dict(capital=float(rng.choice([10_000.0, 100_000.0])), cash_buffer=0.0, long_only=bool(seed % 3 != 0),
+              max_gross=float(rng.choice([1.0, 1.5])),
+              costs=weir.Costs(commission_pct=float(rng.choice([0.0, 0.1])),
+                               commission_per_order=float(rng.choice([0.0, 1.0]))))
+
+    def pf(open: P, close: P, x: Ratio, lot: weir.Volume) -> weir.Weights:
+        return weir.Weights(weir.cs_rank(x, pct=True) - 0.4, lot=lot if lots else None)
+    return weir.portfolio(name=f"pf{seed}", splits=True, **kw)(pf)
+
+
+class Portfolios(unittest.TestCase):
+    def test_a_planted_split_leaves_value_unchanged(self):
+        # without lots, a power-of-two split scales every lane exactly: the account is the same bits
+        for seed in range(20):
+            df, rng = pf_panel(700 + seed)
+            df["lot"] = 0.0
+            pf = random_pf(seed)
+            base = pf.backtest(df.assign(_split=1.0))
+            split = pf.backtest(pf_split(df, rng))
+            self.assertTrue(same(base.bars["equity"], split.bars["equity"]), seed)
+            self.assertTrue(same(base.bars["cash"], split.bars["cash"]), seed)
+
+    def test_rust_equals_python_and_live(self):
+        # lots (cash in lieu), tick grids (fractional marks), any q, both engines, and live through the panel
+        for seed in range(16):
+            ticked = seed % 2 == 1
+            df, rng = pf_panel(800 + seed, ticked)
+            df = pf_split(df, rng, n=3, qs=(2.0, 3.0, 0.25, 1.0 / 3.0, 10.0))
+            if ticked:
+                df = weir.round_to_tick(df, {"open": 0.01, "close": 0.01})
+            pf = random_pf(seed, lots=seed % 3 != 2, tick=0.01 if ticked else None)
+            out = [pf.backtest(df, engine=e).bars.to_numpy(dtype=np.float64) for e in ENGINES]
+            for o in out[1:]:
+                self.assertTrue(same(o, out[0]), seed)
+            universe = sorted(set(df.index.get_level_values(1)))
+            for e in ENGINES:
+                live = pf.live(universe=universe, engine=e)
+                res = live.warmup(df)
+                self.assertTrue(same(res.bars.to_numpy(dtype=np.float64), out[0]), (seed, e))
+
+    def test_cash_in_lieu(self):
+        # 500 units on a lot of 1, a 1-for-3 reverse split: 166 units, the 2/3 of a unit paid at the open
+        times = pd.date_range("2026-10-20", periods=5, freq="1D", tz="UTC")
+        px = [10.0, 10.0, 10.0, 30.6, 30.6]
+        df = pd.DataFrame({"open": px, "close": px, "x": 0.0, "lot": 1.0, "_split": [1, 1, 1, 1 / 3, 1]},
+                          index=pd.MultiIndex.from_arrays([times, ["A"] * 5], names=["t", "instrument"]))
+
+        @weir.portfolio(capital=10_000.0, cash_buffer=0.0, splits=True)
+        def half(open: Price, close: Price, x: Ratio, lot: weir.Volume) -> weir.Weights:
+            return weir.Weights(0.5, rebalance=x != 0.0, lot=lot)
+        df.iloc[0, df.columns.get_loc("x")] = 1.0
+        for e in ENGINES:
+            b = half.backtest(df, engine=e).bars
+            self.assertEqual(b["units"].tolist()[1:4], [500.0, 500.0, 166.0])
+            self.assertEqual(b["cash"].iloc[3], 5_000.0 + (500.0 / 3 - 166.0) * 30.6)
+            self.assertEqual(b["equity"].iloc[3], b["cash"].iloc[3] + 166.0 * 30.6)
 
 
 # --- the field list (§6.3, §7): a new state field must say what a split does to it -------------------------------
