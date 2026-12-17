@@ -443,6 +443,31 @@ fn save_op(op: &Op, w: &mut Writer) {
 }
 
 /// Load what `save_ops` wrote into `ops`, a fresh copy of the same program's nodes.
+/// Whether a program's broker or portfolio rescales across splits (design 0020, phase 3: flag bit 1); its streams'
+/// snapshots then end with the splits memo (`TAG_SPLITS`).
+pub(crate) fn splits(ops: &[Op]) -> bool {
+    ops.iter().any(|op| matches!(op, Op::Broker(b) if b.splits()) || matches!(op, Op::Portfolio(p) if p.splits()))
+}
+
+/// The tag of a splits memo in a snapshot (design 0020, phase 3): what a live process derives a bar's `_split` from
+/// (Weir's Python package writes it, as opaque bytes), after everything else.
+pub(crate) const TAG_SPLITS: u8 = 48;
+
+/// Write a program's splits memo (`splits`): its tag, length and bytes.
+pub(crate) fn save_splits_memo(memo: &[u8], w: &mut Writer) {
+    w.u8(TAG_SPLITS);
+    w.usize(memo.len());
+    w.bytes(memo);
+}
+
+/// Read a splits memo written by `save_splits_memo`.
+pub(crate) fn load_splits_memo(r: &mut Reader) -> Result<Vec<u8>, SnapshotError> {
+    let tag = r.u8()?;
+    r.check(tag == TAG_SPLITS, "a splits memo's tag is missing")?;
+    let n = r.len(1)?;
+    Ok(r.bytes(n)?.to_vec())
+}
+
 pub(crate) fn load_ops(ops: &mut [Op], r: &mut Reader) -> Result<(), SnapshotError> {
     for op in ops {
         let found = r.u8()?;
@@ -707,6 +732,24 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
                     .collect::<Res<Vec<f64>>>()?;
                 let scale = tick_scale("portfolio", tick[0], tick[1], ln)?;
                 let p = Portfolio::with_ticks(&args, &params, Some(scale)).map_err(|e| perr(ln, e))?;
+                Op::Portfolio(Box::new(p))
+            } else if head == "portfolio" && np == portfolio::N_PARAMS + 3 {
+                // design 0020, phase 3: design 0022's flag word on the portfolio line, after the tick pair (`0 0` off
+                // a grid); bit 1 (splits, IR 18) is the only one a portfolio takes, with no params and one more arg
+                if depth > 0 {
+                    return Err(perr(ln, "`portfolio` inside a scan body: a scan steps per lane"));
+                }
+                let tokens = tokens.collect::<Res<Vec<_>>>()?;
+                let (params, rest) = tokens.split_at(portfolio::N_PARAMS);
+                let params = params.iter().map(|p| p.parse().map_err(|_| perr(ln, "bad param")))
+                    .collect::<Res<Vec<f64>>>()?;
+                let scale = if rest[..2] == ["0", "0"] { None } else { Some(tick_scale("portfolio", rest[0], rest[1], ln)?) };
+                let flags = broker::parse_flag_word(rest[2], version).map_err(|e| perr(ln, e.replace("`broker`", "`portfolio`")))?;
+                if flags != broker::FLAG_SPLIT {
+                    return Err(perr(ln, format!("`portfolio`: flag word {flags}: a portfolio takes only bit 1 (splits, \
+                                                 design 0020)")));
+                }
+                let p = Portfolio::with_flags(&args, &params, scale, true).map_err(|e| perr(ln, e))?;
                 Op::Portfolio(Box::new(p))
             } else if head == "broker" && np == broker::N_PARAMS + 2 {
                 // a broker on the tick grid: the usual params, then the tick's numerator and denominator
@@ -1474,7 +1517,8 @@ fn tick_scale(op: &str, p: &str, q: &str, ln: usize) -> Res<TickScale> {
 /// from its bits, never from the line's length. This engine runs bit 0,
 /// capacity (design 0021, IR 15): 3 more params (max participation, `k`, the
 /// open reference) and 3 more args (the open reference volume, `volume`, the
-/// delisting flag); bit 2, margin (design 0022, IR 16): 6 more params
+/// delisting flag); bit 1, splits (design 0020 phase 3, IR 18): no params
+/// and 1 more arg (the bar's `_split`); bit 2, margin (design 0022, IR 16): 6 more params
 /// (`initial`, `maintenance`, their short counterparts or NaN, the liquidation
 /// fee, the deficit rule) and 2 more args (the initial and maintenance
 /// series); and bit 3, financing (IR 16): 5 more params (borrow, carry,
@@ -1512,6 +1556,7 @@ fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize,
         blocks.capacity = Some(broker::Capacity::new(mine[0], mine[1], mine[2]).map_err(|e| perr(ln, e))?);
         rest = more;
     }
+    blocks.split = flags & broker::FLAG_SPLIT != 0; // design 0020, phase 3: no params, one arg (`_split`)
     if flags & broker::FLAG_MARGIN != 0 {
         let (mine, more) = rest.split_at(broker::MARGIN_PARAMS);
         blocks.margin = Some(broker::Margin::new(mine).map_err(|e| perr(ln, e))?);
@@ -2197,6 +2242,10 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
         if lanes_line.is_none() {
             return Err(perr(0, "a program with `portfolio` needs a `lanes 1` line after `inputs`"));
         }
+        if version < broker::SPLIT_VERSION && ops.iter().any(|op| matches!(op, Op::Portfolio(p) if p.splits())) {
+            return Err(perr(0, format!("a `portfolio` with splits (design 0020) needs IR {} or later (this file is IR \
+                                        {version})", broker::SPLIT_VERSION)));
+        }
         if version < TICKED_PORTFOLIO_VERSION && ops.iter().any(|op| matches!(op, Op::Portfolio(p) if p.ticked())) {
             return Err(perr(0, format!("a `portfolio` on a tick grid needs IR {TICKED_PORTFOLIO_VERSION} or later \
                                         (this file is IR {version})")));
@@ -2319,7 +2368,7 @@ pub(crate) fn args_of(op: &Op) -> Vec<usize> {
         Op::Scan(s) => s.caps.clone(),
         Op::Broker(b) => b.args().to_vec(),
         Op::Cs(c) => c.args.to_vec(),
-        Op::Portfolio(p) => p.args.to_vec(),
+        Op::Portfolio(p) => p.args().to_vec(),
         Op::Tf(_, x, t) | Op::When(_, x, t) | Op::Per(_, x, t) => vec![*x, *t],
         Op::Co(_, y, x, t) => std::iter::once(*y).chain(std::iter::once(*x)).chain(*t).collect(),
         Op::Gated(g) => {

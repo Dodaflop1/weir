@@ -25,7 +25,8 @@ import numpy as np
 from . import clock
 from . import snapshot as _snap
 from .events import ADJUST
-from .ticks import MAX_TICKS, level_to_ticks, price_to_ticks, ticks_to_price, warn_overflow
+from .ticks import (MAX_TICKS, NEAREST_TIES_UP, count_to_price, level_to_ticks, price_to_ticks, ticks_to_price,
+                    warn_overflow)
 
 NAN = float("nan")
 
@@ -3019,7 +3020,7 @@ def _node_fn(op, params, overflow=None):
     if op == "icumsum":
         return IntSum(overflow).step
     if op == "t2p":
-        return lambda x: ticks_to_price(x, *params)
+        return lambda x: count_to_price(x, *params)
     if op == "p2t":
         return lambda x: overflow.checked(price_to_ticks(x, *params))
     return make_stateful(op, params).step
@@ -3109,17 +3110,19 @@ FLAG_WORD, FLAG_CAPACITY, FLAG_MARGIN, FLAG_FINANCING, FLAG_ENTRY_ORDERS, FLAG_P
 FLAG_MANAGEMENT = 512  # bit 9: design 0036's trade management (fill-bar brackets, `trail()`, `Breakeven(moves="stop")`)
 FLAG_COST_SERIES = 1024
 FLAG_ACCOUNT = 2048  # bit 11: design 0037's account rules
-FLAG_KNOWN = (FLAG_CAPACITY | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS | FLAG_PERCENT_COSTS | FLAG_MANAGEMENT
-              | FLAG_COST_SERIES | FLAG_ACCOUNT)
-FLAG_RESERVED = ~((1 << 12) - 1)  # bits 12 and up must be 0 (bits 1, 4, 5 and 6 belong to designs 0020 and 0026)
-FLAG_ORDER = (FLAG_CAPACITY, FLAG_MARGIN, FLAG_FINANCING, FLAG_ENTRY_ORDERS, FLAG_PERCENT_COSTS, FLAG_MANAGEMENT,
-              FLAG_COST_SERIES, FLAG_ACCOUNT)
+FLAG_SPLIT = 2  # bit 1: design 0020's splits (phase 3): one arg, the bar's `_split` (q new shares per old, else 1)
+SPLIT_VERSION = 18  # the first IR with bit 1 (design 0020, §6.1 and §6.3)
+FLAG_KNOWN = (FLAG_CAPACITY | FLAG_SPLIT | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS | FLAG_PERCENT_COSTS
+              | FLAG_MANAGEMENT | FLAG_COST_SERIES | FLAG_ACCOUNT)
+FLAG_RESERVED = ~((1 << 12) - 1)  # bits 12 and up must be 0 (bit 4 belongs to design 0020, 5 and 6 to 0026)
+FLAG_ORDER = (FLAG_CAPACITY, FLAG_SPLIT, FLAG_MARGIN, FLAG_FINANCING, FLAG_ENTRY_ORDERS, FLAG_PERCENT_COSTS,
+              FLAG_MANAGEMENT, FLAG_COST_SERIES, FLAG_ACCOUNT)
 CAPACITY_PARAMS = 21             # 15 + the tick pair + the flag word + 3
 # design 0022 (§5.1): each set bit's params, args and outputs follow in bit order
-BLOCK_PARAMS = {FLAG_CAPACITY: 3, FLAG_MARGIN: 6, FLAG_FINANCING: 5, FLAG_ENTRY_ORDERS: 2, FLAG_PERCENT_COSTS: 4,
-                FLAG_MANAGEMENT: 5, FLAG_COST_SERIES: 10, FLAG_ACCOUNT: 18}
-BLOCK_ARGS = {FLAG_CAPACITY: 3, FLAG_MARGIN: 2, FLAG_FINANCING: 3, FLAG_ENTRY_ORDERS: 2, FLAG_PERCENT_COSTS: 0,
-              FLAG_MANAGEMENT: 2, FLAG_ACCOUNT: 1}
+BLOCK_PARAMS = {FLAG_CAPACITY: 3, FLAG_SPLIT: 0, FLAG_MARGIN: 6, FLAG_FINANCING: 5, FLAG_ENTRY_ORDERS: 2,
+                FLAG_PERCENT_COSTS: 4, FLAG_MANAGEMENT: 5, FLAG_COST_SERIES: 10, FLAG_ACCOUNT: 18}
+BLOCK_ARGS = {FLAG_CAPACITY: 3, FLAG_SPLIT: 1, FLAG_MARGIN: 2, FLAG_FINANCING: 3, FLAG_ENTRY_ORDERS: 2,
+              FLAG_PERCENT_COSTS: 0, FLAG_MANAGEMENT: 2, FLAG_ACCOUNT: 1}
 CAPACITY_OUTPUT_NAMES = BROKER_OUTPUTS[18:22]
 # margin (bit 2): the level for the next bar, the requirement at the close, and per-bar counts: an entry cut by
 # initial margin (W0914), a margin series value clamped (W0916), the deficit forgiven (deficit="forgive")
@@ -3194,6 +3197,22 @@ def broker_flags(params) -> int:
 def broker_capacity(params) -> bool:
     """Whether a broker with these params caps its fills by volume (design 0021: flag bit 0)."""
     return bool(broker_flags(params) & FLAG_CAPACITY)
+
+
+def _fractional(x) -> bool:
+    """A finite value that isn't a whole number: on a tick grid, a count that is no tick (design 0020)."""
+    return abs(x) < math.inf and x != math.floor(x)
+
+
+def broker_split(params) -> bool:
+    """Whether a broker rescales its position and levels on a split bar (design 0020, phase 3: flag bit 1)."""
+    return bool(broker_flags(params) & FLAG_SPLIT)
+
+
+def split_ratio(q) -> float:
+    """The split a bar's ``_split`` arg gives the broker: ``q`` when finite and above 0, else 1 (no split). A NaN
+    is a bar with no split; the Python front end refuses every other bad value before a run (design 0020, §6.3)."""
+    return q if 0.0 < q < math.inf else 1.0
 
 
 def broker_margin(params) -> bool:
@@ -3559,11 +3578,13 @@ class Broker:
          self.moc) = params[:15]
         flags = broker_flags(params)
         if flags & FLAG_RESERVED or flags & ~FLAG_KNOWN:
-            raise ValueError(f"broker flag word {flags}: only bits 0 (capacity, design 0021), 2 (margin) and 3 "
-                             "(financing, design 0022), 7 (entry orders, design 0036), 8 (percent costs, design "
-                             "0039), 9 (trade management, design 0036), 10 (cost series, design 0039) and 11 "
-                             "(account rules, design 0037) are supported")
+            raise ValueError(f"broker flag word {flags}: only bits 0 (capacity, design 0021), 1 (splits, design "
+                             "0020), 2 (margin) and 3 (financing, design 0022), 7 (entry orders, design 0036), 8 "
+                             "(percent costs, design 0039), 9 (trade management, design 0036), 10 (cost series, "
+                             "design 0039) and 11 (account rules, design 0037) are supported")
         self.capacity = bool(flags & FLAG_CAPACITY)
+        # design 0020, phase 3: the bar's split, read before anything else on the row (§6.3)
+        self.split = bool(flags & FLAG_SPLIT)
         self.management = bool(flags & FLAG_MANAGEMENT)
         self.margin = bool(flags & FLAG_MARGIN)
         self.financing = bool(flags & FLAG_FINANCING)
@@ -3583,6 +3604,10 @@ class Broker:
         if self.capacity:
             at = self.blocks[FLAG_CAPACITY][0]
             self.cap, self.k, self.open_from = (float(x) for x in params[at:at + 3])
+        self.q_arg = self.blocks[FLAG_SPLIT][1] if self.split else -1
+        # design 0020: the product of the splits since the last bar the broker stepped, which latched the open
+        # reference volume a fill at the next open reads (design 0021, D2): that volume is in the shares before them
+        self.ref_q = 1.0
         # design 0022: the margin block (initial, maintenance, initial and maintenance for shorts with NaN as
         # "the same as long", the liquidation fee as a fraction of notional, the deficit rule) and the financing
         # block (borrow and carry per year, funding per settlement, the settlement grid and the bar length, in µs)
@@ -3736,7 +3761,64 @@ class Broker:
             self._init_account([float(x) for x in params[at:at + BLOCK_PARAMS[FLAG_ACCOUNT]]], float(capital))
 
     def _price(self, px):
-        return ticks_to_price(px, *self.tick) if self.tick else px
+        return count_to_price(px, *self.tick) if self.tick else px
+
+    def _avg_level(self, up):
+        """The average price as a level (a breakeven floor, a target pinned at the entry): itself, but on a tick grid
+        after a split, where it is a fraction of a tick (design 0020), back on the grid by direction."""
+        if self.tick and _fractional(self.avg):
+            return self._round_level(self._price(self.avg), up)
+        return self.avg
+
+    # --- design 0020, phase 3: a split (§6.3) ------------------------------------------
+    def _split_level(self, x, q, up):
+        """A level held as a price (a tick count on a grid) in the shares after a split of ``q``: ``x / q``, and on a
+        grid back on it by direction (``up`` for a level reached by a rise), with 0002 D7's snap."""
+        if _isnan(x) or not self.tick:
+            return x / q
+        return self._round_level(self._price(x) / q, up)
+
+    def _split_arg(self, v, mode, q, up):
+        """A pending stop or target (the rules' raw argument, ``level()`` turns it into a price at the fill) after a
+        split: an absolute price (mode 1) divided by ``q``, a tick count (mode 3) divided and re-rounded by
+        direction, a ``from_entry`` ratio (mode 2) unchanged."""
+        if mode == 1.0:
+            return v / q
+        if mode == 3.0:
+            return self._split_level(v, q, up)
+        return v
+
+    def _split(self, q):
+        """The bar's split, ``q`` new shares per old (not 1), before anything else on the row (design 0020, §6.3):
+        the quantity is multiplied by ``q`` and every price-valued field divided by it. Cash, the entry's commission
+        and so equity don't change. Levels on a tick grid go back on it by direction (0002 D7); the average price
+        is not a level, so it stays exact (a fraction of a tick on a grid)."""
+        self.qty = self.qty * q
+        side = 1.0 if self.qty > 0.0 else -1.0  # read only while in a position
+        if self.qty != 0.0:
+            self.avg = self.avg / q
+            self.stop = self._split_level(self.stop, q, self._stop_up(side))
+            self.target = self._split_level(self.target, q, self._target_up(side))
+            # design 0036, phase 2: the best price since the fill (it sets a trailing stop: rounded as the stop) and
+            # the breakeven floor (a stop level); a trail's distance is a price (mode 1) or ticks (mode 3)
+            self.best = self._split_level(self.best, q, self._stop_up(side))
+            self.floor = self._split_level(self.floor, q, self._stop_up(side))
+            if self.trail:
+                self.trail_d = self._split_arg(self.trail_d, self.stop_mode, q, True)
+        # the pending entry's levels: its side, else the position's
+        ps = self.pend if self.pend != 0.0 else (side if self.qty != 0.0 else 1.0)
+        self.pend_stop = self._split_arg(self.pend_stop, self.stop_mode, q, True if self.trail else self._stop_up(ps))
+        self.pend_target = self._split_arg(self.pend_target, self.target_mode, q, self._target_up(ps))
+        self.pend_limit = self._split_level(self.pend_limit, q, self._stop_up(ps))      # a buy limit: by a fall
+        self.pend_trigger = self._split_level(self.pend_trigger, q, self._target_up(ps))  # a buy stop: by a rise
+        if self.series:  # design 0039: a latched slippage or half spread is per unit (a price, or ticks rounded up)
+            for j in range(2):
+                if self.kinds[j] == 1.0:
+                    self.latched[j] = self.latched[j] / q
+                elif self.kinds[j] == 2.0:
+                    self.latched[j] = self._split_level(self.latched[j], q, True)
+        self.g_skip = self.g_skip / q  # design 0022: funding per unit, carried from skipped bars
+        self.ref_q = self.ref_q * q
 
     def _round_level(self, px, up):
         """A float level to ticks: ``up`` for a level reached by a rise (a buy
@@ -3780,9 +3862,10 @@ class Broker:
         fraction of the average, or whole ticks), on the grid the way a stop rounds; NaN for a NaN offset."""
         m = self.off_mode
         if m == 0.0:
-            return self.avg
+            return self._avg_level(self._stop_up(side))
         if m == 3.0:
-            return NAN if not abs(off) < math.inf else self.overflow.checked(int(self.avg) + int(side * off))
+            return (NAN if not abs(off) < math.inf
+                    else self.overflow.checked(int(self._avg_level(self._stop_up(side))) + int(side * off)))
         if m == 2.0:
             return self._level(2.0, off, side, self.avg, self._stop_up(side))
         return self._round_level(self._price(self.avg) + side * off, self._stop_up(side))
@@ -3829,8 +3912,10 @@ class Broker:
         weight = q * self.pv
         if not self.tick:
             return weight * (px - self.avg)
-        delta = int(px) - int(self.avg)
         p, denom = self.tick
+        if _fractional(self.avg):  # design 0020: a fractional average after a split
+            return (weight * ((px - self.avg) * p)) / denom
+        delta = int(px) - int(self.avg)
         # p and denom are at most 2^53 (W0210): round the integer product once, as the Rust broker does
         return (weight * (delta * p)) / denom
 
@@ -4284,6 +4369,10 @@ class Broker:
 
     def step(self, args) -> list:
         o, h, l, c, entry, exit_, stop_in, target_in, limit_in, on_close, be_in = args[:11]
+        if self.split:  # design 0020, §6.3: before anything else on the row, a bar with NaN prices included
+            q = split_ratio(args[self.q_arg])
+            if q != 1.0:
+                self._split(q)
         out = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target,
                NAN, self.pend_limit, 0.0]
         if self.two_exits:
@@ -4332,9 +4421,11 @@ class Broker:
         resting = self.exiting
         if self.capacity:
             w_bar = args[12]
-            w_open = w_bar if self.open_from == 1.0 else args[11]
+            # the open reference latched at the decision close is in the shares before any split since (design 0020)
+            w_open = w_bar if self.open_from == 1.0 else (args[11] * self.ref_q if self.ref_q != 1.0 else args[11])
             delist = not _isnan(args[13]) and args[13] != 0.0
             self.u, self.due = 0.0, False
+        self.ref_q = 1.0  # this bar latches the next open's reference, in the shares now trading
         self.closed_slot, self.liquidated = -1, False
         u_open = self.qty  # design 0022 (D10): the position after the open's fills
         t_acct = NAN
@@ -4519,7 +4610,7 @@ class Broker:
             # reached by a fall for a long
             trigger = self._level(self.be_mode, be_in, side, self.avg, self._stop_up(side))
             if (l < trigger) if side > 0.0 else (h > trigger):  # False for a NaN trigger
-                self.target, self.pinned = self.avg, True
+                self.target, self.pinned = self._avg_level(self._target_up(side)), True
         if self.entry_orders:
             # design 0036, §3.3: a resting entry placed at an earlier close ages by one at each close with prices,
             # and is cancelled when its age reaches `expire`; then `cancel` cancels it, before this close's request
@@ -5278,6 +5369,7 @@ class Broker:
             self.exiting = r.bool()
         for name in self._extra_state():
             setattr(self, name, r.f64())
+        r.check(0.0 < self.ref_q < math.inf, "a broker's split factor out of range")  # design 0020 (1 when unsaved)
         if self.entry_orders:
             # design 0036: no state a stream can be in otherwise (Rust's `Broker::load` checks the same)
             r.check(0.0 <= self.age <= self.expire and self.age == math.floor(self.age),
@@ -5302,9 +5394,11 @@ class Broker:
     _ENTRY_ORDER_STATE = ("pend_trigger", "age")  # design 0036: the resting stop level and the entry's age
 
     def _extra_state(self) -> tuple:
-        """Designs 0022's and 0036's float state, after design 0021's, in bit order: only for brokers with those
-        blocks (design 0039's percent costs keep none; design 0036 phase 2's, with its flag, is saved after)."""
-        return ((self._MARGIN_STATE if self.margin else ()) + (self._FINANCING_STATE if self.financing else ())
+        """Designs 0020's, 0022's and 0036's float state, after design 0021's, in bit order: only for brokers with
+        those blocks (design 0020's splits keep the open reference's pending factor only with capacity; design
+        0039's percent costs keep none; design 0036 phase 2's, with its flag, is saved after)."""
+        return ((("ref_q",) if self.split and self.capacity else ())
+                + (self._MARGIN_STATE if self.margin else ()) + (self._FINANCING_STATE if self.financing else ())
                 + (self._ENTRY_ORDER_STATE if self.entry_orders else ()))
 
 
@@ -5322,6 +5416,17 @@ class Broker:
 # number of ticks, and `mark`, `fill_price` and `delist_price` are tick counts
 # (the program converts them at its outputs, as for the broker).
 PORTFOLIO = "portfolio"
+PORTFOLIO_FLAG_WORD = 15  # design 0020, phase 3: after the 13 params and the tick pair (0 0 off a grid)
+
+
+def portfolio_flags(params) -> int:
+    """A portfolio's flag word (design 0020, phase 3: design 0022's bits on the `portfolio` line), 0 without one."""
+    return int(params[PORTFOLIO_FLAG_WORD]) if len(params) > PORTFOLIO_FLAG_WORD else 0
+
+
+def portfolio_split(params) -> bool:
+    """Whether a portfolio rescales its lanes across splits (flag bit 1: a per-lane arg, the bar's `_split`)."""
+    return bool(portfolio_flags(params) & FLAG_SPLIT)
 PORTFOLIO_LANE_OUTPUTS = ("units", "mark", "weight", "target", "order", "fill_qty", "fill_price", "fill_cost",
                           "fill_reason", "delist_qty", "delist_price", "delist_cost", "missed")
 PORTFOLIO_ACCOUNT_OUTPUTS = ("equity", "cash", "gross", "net", "turnover", "costs", "borrow", "rebalanced",
@@ -5452,6 +5557,14 @@ class Portfolio:
         (capital, fills, self.adv, self.c_rate, self.c_unit, self.c_order, long_only, self.max_gross,
          self.buffer, self.borrow_rate, self.min_notional, cost_basis, absent) = params[:13]
         self.tick = tuple(int(v) for v in params[13:15])  # (p, q) on a tick grid (phase 3), else ()
+        if self.tick == (0, 0):  # a flag word's line writes the pair off a grid too (design 0020)
+            self.tick = ()
+        flags = portfolio_flags(params)
+        if flags & ~FLAG_SPLIT:
+            raise ValueError(f"portfolio flag word {flags}: only bit 1 (splits, design 0020) is supported")
+        if len(params) not in ((13, 15) if not flags else (16,)):
+            raise ValueError(f"a portfolio has 13 params, 15 on a tick grid, or 16 with a flag word, not {len(params)}")
+        self.split = bool(flags & FLAG_SPLIT)  # design 0020, phase 3: a per-lane arg, the bar's `_split`
         self.overflow = overflow if overflow is not None else _Overflow()
         # The batch schedule labels an overflow with the long row of the lane it happens in
         # (`row_of(j)`); the row schedule leaves the row alone, as Rust's does.
@@ -5530,8 +5643,8 @@ class Portfolio:
 
     # --- pieces --------------------------------------------------------------------
     def _p(self, x) -> float:
-        """A raw price (a tick count on a tick grid) as a price."""
-        return ticks_to_price(x, *self.tick) if self.tick else x
+        """A raw price (a tick count on a tick grid; a mark after a split, a fraction of one) as a price."""
+        return count_to_price(x, *self.tick) if self.tick else x
 
     def _money(self, u, x) -> float:
         """The notional of ``u`` units at raw price ``x``: ``u * x``, or on a
@@ -5542,6 +5655,8 @@ class Portfolio:
         if _isnan(x):
             return NAN
         p, q = self.tick
+        if _fractional(x):  # design 0020: a mark after a split, a fraction of a tick
+            return (u * (x * p)) / q
         return (u * (int(x) * p)) / q
 
     def _comm_at(self, q, px) -> float:
@@ -5659,12 +5774,38 @@ class Portfolio:
                     self._fill(j, qj, self._px[j], cj, reason, out, 5)
 
     def _price(self, j, present, o, c) -> float:
-        """The raw price lane ``j`` trades at on this row, or NaN if it can't trade."""
+        """The raw price lane ``j`` trades at on this row, or NaN if it can't trade. A mark after a split is a
+        fraction of a tick on a grid (design 0020): a fill there is at its nearest tick."""
         if present[j] and not _isnan(o[j]) and not _isnan(c[j]):
             return c[j] if self.at_close else o[j]
         if self.last_close and not _isnan(self.mark[j]):
+            if self.tick and _fractional(self.mark[j]):
+                return self.overflow.checked(price_to_ticks(self._p(self.mark[j]), *self.tick, NEAREST_TIES_UP))
             return self.mark[j]
         return NAN
+
+    def _split(self, j, q, o, lot) -> None:
+        """Lane ``j``'s split of ``q`` new shares per old, before anything else on the row (design 0020, §6.3):
+        its units and its pending order times ``q``, its mark divided by ``q``. With a lot (``Weights(lot=)``)
+        the units and the order are rounded toward zero to whole lots, and the units' remainder is paid in cash at
+        the row's raw open (cash in lieu; at the mark when the lane has no open), without costs."""
+        u = self.units[j] * q
+        self.mark[j] = self.mark[j] / q
+        held = u
+        if not (_isnan(lot) or lot == 0.0):
+            r = lot_units(u, lot)
+            if not _isnan(r):
+                held = r
+        if held != u:
+            px = o if not _isnan(o) else self.mark[j]
+            self.cash = self.cash + self._money(u - held, px)
+        self.units[j] = held
+        if self.pending[j] != 0.0:
+            d = self.pending[j] * q
+            if not (_isnan(lot) or lot == 0.0):
+                r = lot_units(d, lot)
+                d = d if _isnan(r) else r
+            self.pending[j] = d
 
     def _liquidate(self, present, o, c, out) -> None:
         q, comm = self._q, self._comm
@@ -5680,12 +5821,21 @@ class Portfolio:
             self.liquidating = False
 
     # --- the row ---------------------------------------------------------------------
-    def row(self, present, o, c, w, reb, dl, lot, t, out) -> None:
+    def row(self, present, o, c, w, reb, dl, lot, t, *more) -> None:
         """One row over the lanes: ``present`` and the args are per-lane lists
         (only present lanes' values are read; ``lot`` NaN or 0 is fractional
-        units); ``out[j]`` is lane j's output
-        list (``PORTFOLIO_OUTPUTS``), written for present lanes only."""
+        units), then with flag bit 1 the split (design 0020); the last of
+        ``more``, ``out[j]``, is lane j's output list (``PORTFOLIO_OUTPUTS``),
+        written for present lanes only."""
+        out = more[-1]
         n = self.n
+        if self.split:  # design 0020, §6.3: each present lane's split, before anything else on the row
+            sp = more[0]
+            for j in range(n):
+                if present[j]:
+                    q = split_ratio(sp[j])
+                    if q != 1.0:
+                        self._split(j, q, o[j], lot[j])
         nl = len(PORTFOLIO_LANE_OUTPUTS)
         for j in range(n):
             if present[j]:
@@ -5888,8 +6038,7 @@ class PortfolioOne:
         self.out = [[NAN] * len(PORTFOLIO_OUTPUTS)]
 
     def step(self, args) -> list:
-        o, c, w, reb, dl, lot, t = args
-        self.k.row([True], [o], [c], [w], [reb], [dl], [lot], [t], self.out)
+        self.k.row([True], *([a] for a in args), self.out)
         return list(self.out[0])
 
 
@@ -6047,6 +6196,19 @@ TAG_SCAN, TAG_BROKER, TAG_ACCOUNT, TAG_PORTFOLIO, TAG_TF = 40, 41, 42, 43, 44
 TAG_EVENTS = 45  # an event input's live state (design 0023, D11): not a node, it follows the nodes
 TAG_PERIODS = 46  # `evper`: the per-period ring of `first`, `latest` and `period_ago` (design 0023, §3.5)
 TAG_ADJUST = 47  # the adjust kernel's state, after its event cursor's (design 0020, §6.4)
+TAG_SPLITS = 48  # the splits memo of a program whose broker splits (design 0020, phase 3), after the event inputs
+
+
+def _save_splits_memo(memo, w) -> None:
+    """Rust's ``ir::save_splits_memo``: the tag, the length, the bytes."""
+    w.u8(TAG_SPLITS)
+    w.u64(len(memo))
+    w.bytes(memo)
+
+
+def _load_splits_memo(r) -> bytes:
+    r.check(r.u8() == TAG_SPLITS, "a splits memo's tag is missing")
+    return r.bytes(r.len(1))
 # its format, the byte after the tag: 2 since review added the step channel, the first row's start and the live
 # checks' memory (the first build wrote a bool there, 0 or 1, so its snapshots are refused by name)
 ADJUST_STATE_VERSION = 2
@@ -6520,6 +6682,7 @@ class PyStream:
         self._spacing = [(k, bar) for k, (i, _) in enumerate(self._times) for j, bar in tf_spacing(ir) if j == i]
         self._ranges = [(k, tab) for k, (i, _) in enumerate(self._times) for j, tab in tf_tables(ir) if j == i]
         self.ticks = 0
+        self.split_memo = b""  # design 0020, phase 3: what live derives `_split` from, kept in snapshots
         self.events = EventInputs(ir, self.rows_overflow) if ir.events else None
         if self.events is not None:
             self.sources = [self.events.source(k) for k in range(len(ir.events))]
@@ -6622,6 +6785,8 @@ class PyStream:
             self.events.save_seqs(w)
             for src in self.sources:
                 src.save(w)
+        if self.ir.splits:  # design 0020, phase 3: the splits memo, last (Rust's `save_splits_memo`)
+            _save_splits_memo(self.split_memo, w)
         return w.seal()
 
     @classmethod
@@ -6639,6 +6804,8 @@ class PyStream:
             s.events.load_seqs(r)
             for src in s.sources:
                 src.load(r)
+        if program.ir.splits:
+            s.split_memo = _load_splits_memo(r)
         r.finish()
         return s
 
@@ -6673,14 +6840,14 @@ class PyStream:
         out = np.empty((len(self.ir.outputs), T))
         pos = [0] * len(ends)
         adjust = self.adjust_state() if self.events is not None else None
-        self.adjust_fed = np.empty((T, 2)) if adjust is not None else None  # design 0020: each row's (D, step)
+        self.adjust_fed = np.empty((T, 3)) if adjust is not None else None  # design 0020: each row's (D, step, R)
         for t in range(T):
             for k, (_, h) in enumerate(ends):
                 pos[k] = self._push_table(k, events[k][1], pos[k], h[t])
             vals = self._run([c[t] for c in columns], [(float(tt[t]), float(h[t])) for tt, h in ends])
             out[:, t] = [vals[o] for o in self.ir.outputs]
             if adjust is not None:
-                self.adjust_fed[t] = (adjust.d, adjust.s)
+                self.adjust_fed[t] = (adjust.d, adjust.s, adjust.r)
         for k in range(len(ends)):
             self._push_table(k, events[k][1], pos[k], math.inf)
         if T:
@@ -6753,6 +6920,7 @@ class PyPanelStream:
         self.overflow = _Overflow()  # as PyStream's
         self._kov = self.overflow if ir.counts_overflow else None  # what the kernels count into
         self.ticks = 0
+        self.split_memo = b""  # design 0020, phase 3: what live derives `_split` from, kept in snapshots
         self._times = [(i, name) for i, (name, ty) in enumerate(ir.inputs) if ty.is_time]
         self._spacing = [(k, bar) for k, (i, _) in enumerate(self._times) for j, bar in tf_spacing(ir) if j == i]
         self._ranges = [(k, tab) for k, (i, _) in enumerate(self._times) for j, tab in tf_tables(ir) if j == i]
@@ -6995,6 +7163,8 @@ class PyPanelStream:
             for src in self.events.shared:
                 if src is not None:
                     src.save(w)
+        if self.ir.splits:  # design 0020, phase 3: the splits memo, before the portfolios
+            _save_splits_memo(self.split_memo, w)
         for i in sorted(self._portfolios):  # the portfolios last: `portfolio.snapshot_state` reads them there
             self._portfolios[i].save(w)
         return w.seal()
@@ -7039,6 +7209,8 @@ class PyPanelStream:
             for src in ev.shared:
                 if src is not None:
                     src.load(r)
+        if program.ir.splits:
+            s.split_memo = _load_splits_memo(r)
         for i in sorted(s._portfolios):
             s._portfolios[i].load(r, lanes)
         r.finish()

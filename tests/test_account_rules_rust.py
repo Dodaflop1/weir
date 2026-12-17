@@ -55,7 +55,14 @@ class Compatibility(unittest.TestCase):
         with open(os.path.join(HERE, "fixtures", "account_rules_rust_compat.json")) as f:
             before = json.load(f)
         now = json.loads(json.dumps(compat.digests(), default=lambda v: None if v != v else v))
-        self.assertEqual(sorted(set(now) ^ set(before)), [])
+        # design 0020's phase 3 (#171), merged since, adds W0219's explanation (a split pushed twice)
+        new = {"explain_W0219"}
+        self.assertEqual(sorted(set(now) ^ set(before)), sorted(new))
+        now = {k: v for k, v in now.items() if k not in new}
+        # and rewords W0217's (its warning now covers rolls only: the broker rescales across splits)
+        changed = sorted(k for k in before if now[k] != before[k])
+        self.assertEqual(changed, ["explain_W0217"])
+        before = {k: v for k, v in before.items() if k not in changed}
         for k, d in before.items():
             with self.subTest(k=k):
                 self.assertEqual(now[k], d)

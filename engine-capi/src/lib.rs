@@ -1971,6 +1971,82 @@ pub unsafe extern "C" fn weir_panel_stream_set_adjust_memo(s: *mut CPanelStream,
     r.unwrap_or(0)
 }
 
+/// Copy up to `cap` bytes of a stream's splits memo (design 0020 phase 3, `Stream::split_memo`) into `out`, and
+/// return its length (call with `cap` 0 to size it). Weir's Python package keeps what it derives a bar's `_split`
+/// from in it, so snapshots carry it; 0 for a null handle.
+///
+/// # Safety
+/// `s` must be null or a live stream handle from this library; `out` null or valid for `cap` writes.
+#[no_mangle]
+pub unsafe extern "C" fn weir_stream_split_memo(s: *const CStream, out: *mut u8, cap: usize) -> usize {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() {
+            return 0;
+        }
+        copy_memo(unsafe { &*s }.stream.split_memo(), out, cap)
+    }));
+    r.unwrap_or(0)
+}
+
+/// Replace a stream's splits memo with `len` bytes from `memo` (`Stream::set_split_memo`). Allocates. Returns 0, or
+/// -1 for a null handle (or a null `memo` with `len` above 0).
+///
+/// # Safety
+/// `s` must be null or a live stream handle from this library; `memo` null or valid for `len` reads.
+#[no_mangle]
+pub unsafe extern "C" fn weir_stream_set_split_memo(s: *mut CStream, memo: *const u8, len: usize) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() || (memo.is_null() && len > 0) {
+            return -1;
+        }
+        let bytes = if len == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(memo, len) } };
+        unsafe { &mut *s }.stream.set_split_memo(bytes);
+        0
+    }));
+    r.unwrap_or(-1)
+}
+
+/// `weir_stream_split_memo` on a panel (`PanelStream::split_memo`).
+///
+/// # Safety
+/// `s` must be null or a live panel stream handle from this library; `out` null or valid for `cap` writes.
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_stream_split_memo(s: *const CPanelStream, out: *mut u8, cap: usize) -> usize {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() {
+            return 0;
+        }
+        copy_memo(unsafe { &*s }.stream.split_memo(), out, cap)
+    }));
+    r.unwrap_or(0)
+}
+
+/// `weir_stream_set_split_memo` on a panel (`PanelStream::set_split_memo`).
+///
+/// # Safety
+/// `s` must be null or a live panel stream handle from this library; `memo` null or valid for `len` reads.
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_stream_set_split_memo(s: *mut CPanelStream, memo: *const u8, len: usize) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() || (memo.is_null() && len > 0) {
+            return -1;
+        }
+        let bytes = if len == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(memo, len) } };
+        unsafe { &mut *s }.stream.set_split_memo(bytes);
+        0
+    }));
+    r.unwrap_or(-1)
+}
+
+fn copy_memo(memo: &[u8], out: *mut u8, cap: usize) -> usize {
+    if !out.is_null() {
+        let n = memo.len().min(cap);
+        // SAFETY: the caller gave `cap` writable bytes at `out`
+        unsafe { std::ptr::copy_nonoverlapping(memo.as_ptr(), out, n) };
+    }
+    memo.len()
+}
+
 /// `weir_stream_events_taken` on a panel (`PanelStream::taken_events`): lane `lane`'s events of a per-instrument
 /// input, or a global input's (`lane` -1).
 ///

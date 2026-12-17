@@ -374,6 +374,19 @@ pub(crate) enum Bug {
     AccountStopAtLevelNotRecorded,
     /// A paused day's daily limit checked again at each close.
     AccountPausedLimitFiresAgain,
+    // splits in the broker (design 0020 phase 3, §7)
+    /// A split divides the quantity instead of multiplying it.
+    SplitDividesQuantity,
+    /// A split leaves the active stop and target in the old shares.
+    SplitKeepsLevels,
+    /// A split leaves the pending stop, target, limit and stop entry in the old shares.
+    SplitKeepsPending,
+    /// A split divides a `from_entry` pending stop (a ratio: a 2% stop becomes 1%).
+    SplitDividesRatios,
+    /// A split applied after the bar (its open's fills read the old shares).
+    SplitAfterTheOpen,
+    /// A split's ticked levels re-rounded to the nearest tick instead of by direction.
+    SplitRoundsNearest,
 }
 
 #[cfg(test)]

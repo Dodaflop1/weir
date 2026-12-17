@@ -384,6 +384,158 @@ def _event_value(v, ty, label, field_name) -> float:
     return x
 
 
+class LiveSplits:
+    """Design 0020, phase 3: the actions pushed to a live strategy or portfolio whose broker splits, kept to derive
+    the bar's ``_split`` when an update leaves it out (D7): the product of the ``q`` of the actions pushed so far,
+    announced or not, effective after the instrument's previous row and at or before this one, in order of
+    ``effective`` then of the pushes, as ``weir.actions.split_rows`` derives a backtest's column. An instrument's
+    first row absorbs what is effective at or before it. Its state is the stream's splits memo (``stream``'s
+    ``split_memo``, written on every change), so snapshots keep it and a restored live object goes on deriving from
+    the actions pushed before the snapshot, in either engine."""
+
+    def __init__(self, stream=None):
+        self.pending: dict = {}  # instrument (None for one) -> [(effective µs, push order, q)]
+        self.applied: dict = {}  # instrument -> [(effective µs, q)]: split (or absorbed) on a row already processed
+        self.prev: dict = {}     # instrument -> the time of its last row
+        self._n = 0
+        self._stream = stream
+        memo = stream.split_memo if stream is not None else b""
+        if memo:
+            self._load(memo)
+
+    # --- the memo: JSON, instruments by name (null for one), times in µs, every float exact ------------------------
+    def _dump(self) -> None:
+        if self._stream is None:
+            return
+        import json
+        state = {"n": self._n,
+                 "pending": [[k, e, s, q] for k, acts in self.pending.items() for e, s, q in acts],
+                 "applied": [[k, e, q] for k, acts in self.applied.items() for e, q in acts],
+                 "prev": [[k, t] for k, t in self.prev.items()]}
+        self._stream.split_memo = json.dumps(state, separators=(",", ":")).encode()
+
+    def _load(self, memo: bytes) -> None:
+        """The memo of a restored stream; any memo that isn't one ``_dump`` wrote is a ``CorruptSnapshotError``."""
+        import json
+        from .snapshot import CorruptSnapshotError
+        try:
+            state = json.loads(memo.decode())
+            n = int(state["n"])
+            pending, applied = {}, {}
+            for k, e, sq, q in state["pending"]:
+                pending.setdefault(_key(k), []).append((_finite(e), int(sq), _finite(q)))
+            for k, e, q in state["applied"]:
+                applied.setdefault(_key(k), []).append((_finite(e), _finite(q)))
+            prev = {_key(k): _finite(t) for k, t in state["prev"]}
+        except Exception as err:  # noqa: BLE001 - every malformed memo (overflow, recursion, types) is corrupt
+            raise CorruptSnapshotError(0, f"the splits memo isn't readable ({type(err).__name__}: {err})") from None
+        self._n, self.pending, self.applied, self.prev = n, pending, applied, prev
+
+    def duplicate(self, instrument, effective, split, label) -> bool:
+        """Whether an action pushed now repeats a split already pending or already applied (the same instrument,
+        effective time and q): warned W0219, and ignored, so a split pushed twice (again after a restore, or after
+        a warmup whose table had it) never applies twice. Values that don't parse are left to the push's checks."""
+        try:
+            stamp = _pandas().Timestamp(effective) if isinstance(effective, str) else effective
+            eff = _event_value(stamp, _time_type(), label, "effective")
+            q = _number(split, label, "split")
+        except (TypeError, ValueError):
+            return False
+        if q == 1.0:
+            return False
+        held = [(e, v) for e, _, v in self.pending.get(instrument, ())] + list(self.applied.get(instrument, ()))
+        if (eff, q) not in held:
+            return False
+        what = "is pending" if (eff, q) in [(e, v) for e, _, v in self.pending.get(instrument, ())] else \
+            "was applied"
+        warnings.warn(f"W0219: a split of {q:g} for `{label}` effective at {_iso_us(eff)} {what} already: this push "
+                      "repeats it and is ignored (a split is applied once; push an action only once, also after a "
+                      "restore or a warmup with its table)", _warning(), stacklevel=4)
+        return True
+
+    def push(self, instrument, known_at, effective, split, cash, roll, label, checked=False) -> None:
+        """One action. ``checked``: the engine's event input has already parsed and checked it."""
+        stamp = lambda v: _pandas().Timestamp(v)  # noqa: E731
+        eff = _event_value(stamp(effective) if isinstance(effective, str) else effective, _time_type(), label,
+                           "effective")
+        if not checked:
+            q, d, r = (_number(v, label, f) for v, f in ((split, "split"), (cash, "cash"), (roll, "roll")))
+            known = _us(stamp(known_at) if isinstance(known_at, str) else known_at, f"known_at` of `{label}")
+            _check_action([eff, q, d, r], known, label)
+        q = _number(split, label, "split")
+        if q == 1.0:
+            return
+        prev = self.prev.get(instrument)
+        if prev is not None and eff <= prev:
+            warnings.warn(f"W0917: a split of `{label}` effective at {_iso_us(eff)} was pushed after that row was "
+                          "processed: the broker splits on the next row, and `live.log`'s `_split` says so (pass "
+                          "`_split=` on the split's own update to split on its bar)", _warning(), stacklevel=4)
+        self.pending.setdefault(instrument, []).append((eff, self._n, q))
+        self._n += 1
+        self._dump()
+
+    def seed(self, instrument, effective, split) -> None:
+        """The actions of a warmup's table not yet applied: those effective after the instrument's last row (all
+        before its first), kept as if pushed, in the table's order. A table fed again (a warmup in chunks) adds
+        none twice: each (effective, q) is kept as many times as the table has it, counting those already pending,
+        so a row the table really gives twice still applies twice, as in a backtest."""
+        after = self.prev.get(instrument, -math.inf)
+        have: dict = {}
+        for e, _, q in self.pending.get(instrument, ()):
+            have[(e, q)] = have.get((e, q), 0) + 1
+        seen: dict = {}
+        for e, q in zip(effective, split):
+            e, q = float(e), float(q)
+            if e <= after or q == 1.0:
+                continue
+            seen[(e, q)] = seen.get((e, q), 0) + 1
+            if seen[(e, q)] > have.get((e, q), 0):
+                self.pending.setdefault(instrument, []).append((e, self._n, q))
+                self._n += 1
+        self._dump()
+
+    def peek(self, instrument, t_us) -> float:
+        """The ``_split`` of ``instrument``'s row at ``t_us``, without committing it: every split pushed and not yet
+        applied that is effective by then (one pushed after its own row, late, on the next row); none on the
+        instrument's first row, which absorbs them."""
+        if self.prev.get(instrument) is None:
+            return 1.0
+        q = 1.0
+        for eff, _, v in sorted(self.pending.get(instrument, ())):
+            if eff <= t_us:
+                q = q * v
+        return q
+
+    def commit(self, instrument, t_us) -> None:
+        """The row at ``t_us`` was accepted: what is now effective is applied (or absorbed, on the first row)."""
+        self.prev[instrument] = t_us
+        if instrument in self.pending:
+            done = [a for a in self.pending[instrument] if a[0] <= t_us]
+            if done:
+                self.applied.setdefault(instrument, []).extend((e, q) for e, _, q in done)
+                self.pending[instrument] = [a for a in self.pending[instrument] if a[0] > t_us]
+        self._dump()
+
+
+def _key(k):
+    """An instrument as the memo names it: a name, or None for one instrument (JSON keeps both)."""
+    if k is not None and not isinstance(k, (str, int)):
+        raise TypeError(f"an instrument {k!r}")
+    return k
+
+
+def _finite(v) -> float:
+    x = float(v)
+    if not math.isfinite(x):
+        raise ValueError(f"a value {v!r} that isn't finite")
+    return x
+
+
+def _time_type():
+    from .units import Time
+    return Time
+
+
 class _EventFeed:
     """A live panel's warmup with event tables (design 0023): each event pushed just before the first
     cross-section whose rows end at or after it, so none is late, exactly as a backtest's cursor sees it."""
@@ -654,12 +806,17 @@ class LivePanel(EventsMixin):
         if len(idx):
             values[idx] = np.column_stack(cols) if cols else np.zeros((len(idx), 0))
             presence[idx] = True
+        # design 0020, phase 3: each lane's product of the rolls before the row (a broker that splits warns W0217 for
+        # rolls alone); a new lane's is 1
+        r_before = ({inst: self._stream.adjust_state(self._lane[inst]).r for inst in present if inst in self._lane}
+                    if self._watch and self.signal.ir.splits else {})
         if self._events is None:
             out = self._stream.update(values, presence)  # rejects a cross-section before changing anything
         else:  # an instrument's events from before its first row become its new lane's
             listings = {lane_of[inst]: self._listed.index(inst) for inst in new if inst in self._listed}
             out = self._stream.update(values, presence, listings)
             self._listed = [inst for inst in self._listed if inst not in set(new)]
+        self._r_before = r_before
         # accepted: commit the lanes, the clock and the log
         for inst in order[len(self._lanes):]:
             self._lane[inst] = len(self._lanes)
@@ -687,7 +844,10 @@ class LivePanel(EventsMixin):
             c = None if close is None else float(sig._close_prices(cols[close[0]][j:j + 1], close[1])[0])
             e = float(sig._exposure([out[lane][k] for k in exposed])[0]) if exposed else NAN
             st = self._stream.adjust_state(lane)
-            bad, across = actions.watch(st, st.d, st.s, c, e)
+            step = st.s
+            if sig.ir.splits:  # design 0020, phase 3: the broker splits on its bar; only a roll is left (W0217)
+                step = float(actions.roll_steps(self._r_before.get(inst, 1.0), st.r)[0])
+            bad, across = actions.watch(st, st.d, step, c, e)
             at = f"`{inst}`'s row at {_iso_us(t_us)}"
             if bad:
                 warnings.warn(actions.dividend_warning(sig.name, f"the dividend on {at} was"), _warning(),
@@ -950,7 +1110,68 @@ def _replay_feed(signal, data, events):
     return lambda live: live._feed(frame, tables)
 
 
-class LivePanelStrategy(LivePanel):
+class SplitsMixin:
+    """Design 0020, phase 3: a live panel strategy's or portfolio's ``_split`` per instrument, derived from the
+    actions pushed (``LiveSplits``) when a row leaves it out."""
+
+    # --- design 0020, phase 3: each instrument's `_split`, derived when a row leaves it out ----------------------
+    def _row(self, inst, row, t_us) -> tuple:
+        from .orders import SPLIT_INPUT
+        if self.signal.splits and hasattr(row, "keys") and SPLIT_INPUT not in row:
+            row = {**row, SPLIT_INPUT: self._live_splits().peek(inst, t_us)}
+        return super()._row(inst, row, t_us)
+
+    def _live_splits(self) -> "LiveSplits":
+        if getattr(self, "_splits", None) is None:
+            self._splits = LiveSplits(self._stream)  # a restored stream's memo, if any
+        return self._splits
+
+    def _feed(self, data, events=None):
+        """``LivePanel._feed``; with splits and an actions table but no ``_split`` column, the table's actions are
+        kept first (``LiveSplits.seed``), so each row's ``_split`` is the backtest's (``weir.actions.split_rows``),
+        and the ones after the last row stay pending; a strategy that doesn't adjust takes the table only for it."""
+        from .orders import SPLIT_INPUT, _quiet_events
+        events = dict(events or {})
+        if self.signal.splits and "actions" in events and SPLIT_INPUT not in getattr(data, "columns", ()):
+            table = events["actions"] if self.signal.ir.adjusted else events.pop("actions")
+            ev = _quiet_events(table)
+            eff = np.asarray(ev["effective"], dtype=np.float64)
+            q = np.asarray(ev["split"], dtype=np.float64)
+            insts = ev["instrument"].to_numpy() if "instrument" in ev else None
+            sp = self._live_splits()
+            for inst in ([None] if insts is None else _pandas().unique(insts)):
+                mine = np.ones(len(eff), dtype=bool) if insts is None else insts == inst
+                sp.seed(inst, eff[mine], q[mine])
+        return super()._feed(data, events)
+
+    def event(self, name, instrument=None, /, *, known_at, period=None, revision=None, **fields) -> None:
+        """``LivePanel.event``; for a strategy or portfolio whose broker splits (design 0020), an ``"actions"`` push is also kept
+        to derive each instrument's ``_split`` (``LiveSplits``), and is accepted even when the strategy doesn't
+        adjust prices (then only ``_split`` reads it)."""
+        if name == "actions" and self.signal.splits:
+            label = f"actions` of `{instrument}"
+            adjusted = self.signal.ir.adjusted
+            if self._live_splits().duplicate(instrument, fields.get("effective"), fields.get("split", 1.0), label):
+                return  # W0219: not pushed to the event input either, so `event_log` replays what live did
+            if adjusted:
+                super().event(name, instrument, known_at=known_at, period=period, revision=revision, **fields)
+            from .actions import DEFAULTS
+            f = {**DEFAULTS, **fields}
+            unknown = [k for k in f if k not in ("effective", "split", "cash", "roll")]
+            if unknown or "effective" not in f:
+                raise TypeError(f"an action has the fields `effective`, `split`, `cash` and `roll`, not {sorted(f)}")
+            self._live_splits().push(instrument, known_at, f["effective"], f["split"], f["cash"], f["roll"], label,
+                                     checked=adjusted)
+            return
+        super().event(name, instrument, known_at=known_at, period=period, revision=revision, **fields)
+
+    def _commit_splits(self, rows) -> None:
+        if self.signal.splits:  # the rows' `_split` are committed with them
+            for inst in rows:
+                self._live_splits().commit(inst, self._last_us)
+
+
+class LivePanelStrategy(SplitsMixin, LivePanel):
     """A strategy with sleeves running live on many instruments (design 0004,
     D6/D7): one broker and sleeve per instrument, the account summed.
 
@@ -990,6 +1211,7 @@ class LivePanelStrategy(LivePanel):
     def _update(self, t, rows: dict) -> dict:
         from .orders import Strategy
         out = super()._update(t, rows)
+        self._commit_splits(rows)  # design 0020
         delist = Strategy.DELIST_INPUT
         for inst, row in rows.items():
             if delist in row and _number(row[delist], inst, delist) and inst in self._universe:
@@ -1010,7 +1232,8 @@ class LivePanelStrategy(LivePanel):
         bars = pd.DataFrame(s._pad(res).T, columns=s.bar_columns, index=long.index, copy=False)
         prices = long_prices(s, long, lambda: _quietly(s._prepare_panel, panel.LONG, data, dict(events)),
                              _stream_engine(self._stream), seed, lambda: _replay_feed(s, data, events))
-        return PanelResult(bars, s, long, panel.grid(long), prices=prices)
+        return PanelResult(bars, s, long, panel.grid(long), prices=prices,
+                           split=long.src.get(s.SPLIT_INPUT) if s.splits else None)
 
     def __repr__(self) -> str:
         return (f"<weir live panel strategy {self.signal.name}: {len(self._universe)} instruments in the universe, "
@@ -1085,7 +1308,7 @@ class PortfolioStep:
         return self.account["stopped"] == 1.0
 
 
-class LivePortfolio(LivePanel):
+class LivePortfolio(SplitsMixin, LivePanel):
     """A portfolio running live (design 0015, D13): one account, one shared
     cash, target weights per instrument.
 
@@ -1112,6 +1335,7 @@ class LivePortfolio(LivePanel):
     def _update(self, t, rows: dict) -> dict:
         from .portfolio import Portfolio
         out = super()._update(t, rows)
+        self._commit_splits(rows)  # design 0020
         delist = Portfolio.DELIST_INPUT
         for inst, row in rows.items():
             if delist in row and _number(row[delist], inst, delist) and inst in self._universe:

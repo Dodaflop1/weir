@@ -327,6 +327,12 @@ pub struct TickScale {
     q: i64,
 }
 
+/// A finite value that isn't a whole number: on a tick grid, a count that is no tick (design 0020, phase 3).
+#[inline]
+pub(crate) fn fractional(x: f64) -> bool {
+    x.is_finite() && x.fract() != 0.0
+}
+
 impl TickScale {
     /// `None` unless `0 < p, q <= 2^53`.
     pub(crate) fn new(p: i64, q: i64) -> Option<Self> {
@@ -427,6 +433,13 @@ impl TickScale {
     /// `i128` (no overflow for any input bits) and the product fits in 117 bits.
     pub(crate) fn money_move(&self, weight: f64, delta: i128) -> f64 {
         (weight * (delta * i128::from(self.p)) as f64) / self.q as f64
+    }
+
+    /// `money_move` from a fractional tick difference (design 0020: an average price after a split is a fraction
+    /// of a tick), in floats: `(weight * (delta * p)) / q` (`engine_py.Broker._money_move`).
+    #[inline]
+    pub(crate) fn money_move_frac(&self, weight: f64, delta: f64) -> f64 {
+        (weight * (delta * self.p as f64)) / self.q as f64
     }
 }
 
@@ -632,6 +645,8 @@ impl Fixed {
                 *total += ticks();
                 overflow.checked(*total, row)
             }
+            // design 0020: a fractional count (a broker's average price after a split) is no tick: in floats
+            Self::TickToPrice(scale) if fractional(x) => scale.count_to_price(x),
             Self::TickToPrice(scale) => scale.ticks_to_price(i128::from(x as i64)),
             Self::PriceToTick(scale) if x.is_finite() => scale.price_to_ticks(x, overflow, row),
             Self::PriceToTick(_) => overflow.record(row),
