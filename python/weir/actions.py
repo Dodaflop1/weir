@@ -20,6 +20,9 @@ The table has one row per action::
   needs no time zone.
 - ``unadjust(bars, actions, as_of=...)`` turns a vendor's adjusted bars back
   into the prices that traded, outside the signal.
+- ``split_column(bars, actions)`` derives the broker's ``_split`` column (q on
+  the bar where a split takes effect, 1 elsewhere): a strategy or portfolio
+  whose broker splits (design 0020, phase 3) reads it.
 - ``from_factor(factor, kind=...)`` turns a per-bar cumulative factor column
   (CRSP's ``cfacpr``, Yahoo's ``adjclose / close``) into actions. Only its
   ratios are used, so it doesn't matter what date it is anchored to.
@@ -322,6 +325,53 @@ def unadjust(bars, actions, as_of, *, prices=("open", "high", "low", "close"), v
     return out
 
 
+def split_rows(t, effective, split) -> np.ndarray:
+    """The broker's split on each of one lane's present rows (design 0020, §4.2 and D7): the product of the ``q``
+    of the actions due on the row, those with ``effective`` after the lane's previous present row and at or before
+    this one, announced or not; 1 on a row with none. An action on a missing bar is folded into the lane's next
+    present row. Actions effective at or before the lane's first row are absorbed (its first row already trades in
+    the shares after them, as the adjust kernel's anchor), and those after its last row never apply. Several on one
+    row multiply in order of ``effective``, then in the table's order, with ``*`` only.
+
+    ``t`` (the rows' times, increasing), ``effective`` and ``split`` are float arrays in µs and ratios."""
+    t = np.asarray(t, dtype=np.float64)
+    effective = np.asarray(effective, dtype=np.float64)
+    split = np.asarray(split, dtype=np.float64)
+    out = np.ones(len(t))
+    if not len(t):
+        return out
+    at = np.searchsorted(t, effective, side="left")  # the first present row with t >= effective
+    for j in np.argsort(effective, kind="stable"):
+        i = int(at[j])
+        if 0 < i < len(t) and split[j] != 1.0:
+            out[i] = out[i] * split[j]
+    return out
+
+
+def split_column(bars, actions, *, tz: str | None = None):
+    """The broker's ``_split`` column derived from the actions table (design 0020, §4.2 and D7): a pandas Series
+    aligned with ``bars`` (a frame indexed by time, or by (time, instrument)), ``q`` (new shares per old) on the
+    bar where a split takes effect and 1.0 elsewhere, on each instrument's own rows (``split_rows``: an action on a
+    missing bar is folded into the instrument's next present row). ``backtest(..., actions=)`` derives it this way
+    for a strategy or portfolio whose broker splits; a ``_split`` column in the data wins over it."""
+    import pandas as pd
+    ev = events(actions, tz=tz)
+    long, single = _long(bars)
+    out = np.ones(len(long))
+    inst_level = long.index.get_level_values(1)
+    t_all = _times_us(long.index.get_level_values(0))
+    eff_all = np.asarray(ev["effective"], dtype=np.float64)
+    q_all = np.asarray(ev["split"], dtype=np.float64)
+    for inst in pd.unique(inst_level):
+        rows = np.flatnonzero(np.asarray(inst_level == inst))
+        order = np.argsort(t_all[rows], kind="stable")
+        rows = rows[order]
+        mine = (np.ones(len(ev), dtype=bool) if single or "instrument" not in ev
+                else ev["instrument"].to_numpy() == inst)
+        out[rows] = split_rows(t_all[rows], eff_all[mine], q_all[mine])
+    return pd.Series(out, index=bars.index, name="_split")
+
+
 def from_factor(factor, kind: str = "split", *, close=None, rtol: float = 1e-9):
     """Actions from a per-bar cumulative factor column (design 0020, D4): ``factor`` is the vendor's adjusted
     price over the raw one (Yahoo's ``adjclose / close``, CRSP's ``cfacpr`` inverted), a pandas Series indexed by
@@ -374,6 +424,21 @@ def bad_dividends(cash, step, prev) -> np.ndarray:
     return (cash != 0.0) & ~((f > 0.0) & (f < np.inf))
 
 
+def roll_steps(r_before, r_after) -> np.ndarray:
+    """The step a broker that splits (design 0020, phase 3: flag bit 1) is still exposed to on a row: the rolls'
+    alone, ``R`` before the row over ``R`` after it (1 when the product of the rolls didn't move). The broker
+    rescales across a split on its bar (``_split``), so only a roll leaves a position in the old units (W0217)."""
+    r0, r1 = (np.atleast_1d(np.asarray(v, dtype=np.float64)) for v in (r_before, r_after))
+    with np.errstate(all="ignore"):
+        return np.where(r0 == r1, 1.0, r0 / r1)
+
+
+def lane_roll_steps(r) -> np.ndarray:
+    """``roll_steps`` over one lane's rows: ``R`` before the lane's first row is 1."""
+    r = np.asarray(r, dtype=np.float64)
+    return roll_steps(np.r_[1.0, r[:-1]], r)
+
+
 def held_across(step, held) -> np.ndarray:
     """Where a split or roll takes effect on a position or a waiting order (W0217): the row's step (q / roll)
     isn't 1 and the exposure held into the row (``held``: the previous row's, NaN or 0 when there is none) isn't
@@ -391,10 +456,10 @@ def dividend_warning(name: str, what: str) -> str:
 
 def split_warning(name: str, what: str) -> str:
     """W0217's message, for ``what`` ("2 splits or rolls (the first on row 40)", "a split or roll of `X`")."""
-    return (f"W0217: `{name}` held a position, or had an order waiting, across {what}: the broker doesn't adjust "
-            "a position, its stop and target or a waiting order for a split or roll yet (design 0020's phase 3), "
-            "so from that bar its P&L and levels are wrong, and an order sized or priced before it fills in the "
-            "wrong shares; flatten and cancel before the action takes effect, or leave the instrument out")
+    return (f"W0217: `{name}` held a position, or had an order waiting, across {what}: the broker rescales "
+            "across a split on its bar (design 0020), but not across a roll, so from that bar its P&L and levels "
+            "are in the old contract's units, and an order sized or priced before it fills in them; flatten and "
+            "cancel before the roll takes effect, or leave the instrument out")
 
 
 def watch(memo, cash, step, close, exposed) -> tuple:

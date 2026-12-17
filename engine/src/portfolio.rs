@@ -42,9 +42,9 @@
 //! the callers size the argument and output slices with.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
 
-use crate::broker::{any_nan, fill_price, Commission};
+use crate::broker::{any_nan, fill_price, split_ratio, Commission};
 use crate::cs::{planted, Bug};
-use crate::kernels::{gcd, Neumaier, Overflow, TickScale, MAX_TICKS, NAN};
+use crate::kernels::{fractional, gcd, Neumaier, Overflow, TickScale, MAX_TICKS, NAN};
 use crate::snapshot::{Reader, SnapshotError, Writer};
 
 /// Per-lane outputs: `units`, `mark`, `weight`, `target`, `order`,
@@ -59,6 +59,8 @@ pub const N_ACCOUNT_OUT: usize = 12;
 pub const N_OUT: usize = N_LANE_OUT + N_ACCOUNT_OUT;
 /// Args per lane: `open`, `close`, `weight`, `rebalance`, `delist`, `lot`, `t`.
 pub const N_ARGS: usize = 7;
+/// With flag bit 1 (design 0020, phase 3), one more: the bar's `_split`.
+pub const N_ARGS_MAX: usize = N_ARGS + 1;
 /// Params: capital, fill model, adverse move, the commission's rate, per
 /// unit and per order, long only, max gross, cash buffer, borrow rate,
 /// minimum notional, cost basis, absent lanes. On a tick grid (IR 11), the
@@ -73,6 +75,8 @@ const REBALANCE: usize = 3;
 const DELIST: usize = 4;
 const LOT: usize = 5;
 const TIME: usize = 6;
+/// Design 0020, phase 3: the bar's split, with flag bit 1.
+const SPLIT: usize = 7;
 
 // output slots of a fill: the rebalance / liquidation fill, and the delisting close
 const FILL: usize = 5;
@@ -149,8 +153,11 @@ pub(crate) fn lot_units(u: f64, lot: f64) -> f64 {
 /// The portfolio node: its parameters, per-lane state and the account.
 #[derive(Clone, Debug)]
 pub(crate) struct Portfolio {
-    /// Node indices of the args, in order (`N_ARGS`).
-    pub args: [usize; N_ARGS],
+    /// Node indices of the args, in order (`N_ARGS`, then `_split` with flag bit 1); `args()` gives them.
+    args: [usize; N_ARGS_MAX],
+    n_args: usize,
+    /// Design 0020, phase 3: each lane's split (`_split`) rescales it first (§6.3).
+    split: bool,
     // params
     at_close: bool,
     adv: f64,
@@ -217,10 +224,19 @@ impl Portfolio {
 
     /// `new` with open and close on the tick grid `tick` (IR 11), or none.
     pub(crate) fn with_ticks(args: &[usize], p: &[f64], tick: Option<TickScale>) -> Result<Portfolio, String> {
-        let (Ok(args), [capital, fills, adv, rate, unit, order, long_only, max_gross, buffer, borrow, min_notional,
-                        cost_basis, absent]) = (<[usize; N_ARGS]>::try_from(args), p) else {
-            return Err(format!("`portfolio` takes {N_ARGS} args and {N_PARAMS} params"));
+        Portfolio::with_flags(args, p, tick, false)
+    }
+
+    /// `with_ticks`, with flag bit 1 (`split`, design 0020 phase 3): one more arg, the bar's `_split`.
+    pub(crate) fn with_flags(args: &[usize], p: &[f64], tick: Option<TickScale>, split: bool)
+                             -> Result<Portfolio, String> {
+        let n_args = if split { N_ARGS_MAX } else { N_ARGS };
+        let ([capital, fills, adv, rate, unit, order, long_only, max_gross, buffer, borrow, min_notional,
+              cost_basis, absent], true) = (p, args.len() == n_args) else {
+            return Err(format!("`portfolio` takes {n_args} args and {N_PARAMS} params"));
         };
+        let mut all = [0usize; N_ARGS_MAX];
+        all[..n_args].copy_from_slice(args);
         if let Some(bad) = p.iter().find(|v| !v.is_finite()) {
             return Err(format!("`portfolio`: every parameter must be finite, not {bad}"));
         }
@@ -235,7 +251,9 @@ impl Portfolio {
         }
         let long_only = flag(*long_only, "long-only flag")?;
         Ok(Portfolio {
-            args,
+            args: all,
+            n_args,
+            split,
             at_close: flag(*fills, "fill model")?,
             adv: *adv,
             comm: Commission { rate: *rate, unit: *unit, order: *order },
@@ -278,6 +296,50 @@ impl Portfolio {
     #[inline]
     pub(crate) fn ticked(&self) -> bool {
         self.tick.is_some()
+    }
+
+    /// Whether it rescales across splits (flag bit 1, IR 18).
+    #[inline]
+    pub(crate) fn splits(&self) -> bool {
+        self.split
+    }
+
+    /// The node indices it reads, in order: `N_ARGS`, then `_split` with flag bit 1.
+    #[inline]
+    pub(crate) fn args(&self) -> &[usize] {
+        &self.args[..self.n_args.min(N_ARGS_MAX)]
+    }
+
+    /// Lane `j`'s split of `q` new shares per old, before anything else on the row (design 0020, §6.3; mirrors
+    /// `engine_py.Portfolio._split`): its units and pending order times `q`, its mark divided by `q`; with a lot
+    /// both rounded toward zero to whole lots, the units' remainder paid in cash at the raw open `o` (at the mark
+    /// without one), without costs.
+    fn split_lane(&mut self, j: usize, q: f64, o: f64, lot: f64) {
+        let u = self.units[j] * q;
+        self.mark[j] /= q;
+        let lots = !(lot.is_nan() || lot == 0.0);
+        let mut held = u;
+        if lots {
+            let r = lot_units(u, lot);
+            if !r.is_nan() {
+                held = r;
+            }
+        }
+        if held != u {
+            let px = if o.is_nan() { self.mark[j] } else { o };
+            self.cash += self.money(u - held, px);
+        }
+        self.units[j] = held;
+        if self.pending[j] != 0.0 {
+            let mut d = self.pending[j] * q;
+            if lots {
+                let r = lot_units(d, lot);
+                if !r.is_nan() {
+                    d = r;
+                }
+            }
+            self.pending[j] = d;
+        }
     }
 
     /// The lane of the first overflow since the last call, if any (and clears it).
@@ -406,6 +468,7 @@ impl Portfolio {
     #[inline]
     fn price_of(&self, x: f64) -> f64 {
         match &self.tick {
+            Some(t) if fractional(x) => t.count_to_price(x), // design 0020: a mark after a split
             Some(t) if !x.is_nan() => t.ticks_to_price(i128::from(x as i64)),
             Some(_) => NAN,
             None => x,
@@ -417,6 +480,7 @@ impl Portfolio {
     #[inline]
     fn money(&self, u: f64, x: f64) -> f64 {
         match &self.tick {
+            Some(t) if fractional(x) => t.money_move_frac(u, x), // design 0020: a mark after a split
             Some(t) if !x.is_nan() => t.money_move(u, i128::from(x as i64)),
             Some(_) => NAN,
             None => u * x,
@@ -592,6 +656,13 @@ impl Portfolio {
             return if self.at_close { c } else { o };
         }
         if (self.last_close || planted(Bug::AbsentTradesAtMark)) && !self.mark[j].is_nan() {
+            if let Some(t) = &self.tick {
+                if fractional(self.mark[j]) {
+                    // design 0020: a mark after a split is no tick; a fill there is at its nearest
+                    let mut ov = Overflow::default();
+                    return t.price_to_ticks(self.price_of(self.mark[j]), &mut ov, 0);
+                }
+            }
             return self.mark[j];
         }
         NAN
@@ -813,6 +884,15 @@ pub(crate) fn portfolio_row(state: &mut Portfolio, present: &[bool], args: &[f64
                             overflow: &mut Overflow, row: usize) {
     let s = state;
     let n = s.n;
+    if s.split {
+        // design 0020, §6.3: each present lane's split, before anything else on the row
+        for j in 0..n {
+            let q = split_ratio(args[SPLIT * n + j]);
+            if present[j] && q != 1.0 {
+                s.split_lane(j, q, args[OPEN * n + j], args[LOT * n + j]);
+            }
+        }
+    }
     for j in 0..n {
         if present[j] {
             let oj = &mut out[j * N_OUT..j * N_OUT + N_LANE_OUT];

@@ -441,6 +441,7 @@ impl Program {
             first: self.inner.ir.outputs[0],
             program: self.clone(),
             events: event_api::StreamEvents::new(&self.inner.ir),
+            split_memo: Vec::new(),
         }
     }
 
@@ -758,6 +759,7 @@ impl Program {
             ticks: 0,
             program: self.clone(),
             events: event_api::PanelEvents::new(&self.inner.ir),
+            split_memo: Vec::new(),
         }
     }
 
@@ -926,6 +928,9 @@ pub struct Stream {
     first: usize,
     /// The event inputs' state (design 0023); `None` for a program without one.
     events: Option<Box<event_api::StreamEvents>>,
+    /// Design 0020, phase 3: what a live process derives a bar's `_split` from (opaque bytes Weir's Python package
+    /// writes), kept in snapshots of a program whose broker splits.
+    split_memo: Vec<u8>,
 }
 
 #[deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
@@ -1031,6 +1036,20 @@ impl Stream {
         &self.program
     }
 
+    /// The splits memo (design 0020, phase 3): opaque bytes a live process keeps in this stream's snapshots, for a
+    /// program whose broker or portfolio splits. What Weir's Python package derives `_split` from live.
+    #[doc(hidden)]
+    pub fn split_memo(&self) -> &[u8] {
+        &self.split_memo
+    }
+
+    /// Replace the splits memo. Allocates; never on the tick path.
+    #[doc(hidden)]
+    pub fn set_split_memo(&mut self, memo: &[u8]) {
+        self.split_memo.clear();
+        self.split_memo.extend_from_slice(memo);
+    }
+
     /// The stream's exact state as bytes: a snapshot (design 0006, D7).
     /// [`Stream::restore`] turns it back into a stream that continues bit
     /// for bit as this one would, so a live process can restart without
@@ -1093,6 +1112,9 @@ impl Stream {
         }
         ir::load_ops(&mut stream.rows.ops, &mut r)?;
         stream.restore_events(&mut r)?;
+        if ir::splits(&inner.ir.ops) {
+            stream.split_memo = ir::load_splits_memo(&mut r)?;
+        }
         r.finish()?;
         Ok(stream)
     }
@@ -1108,6 +1130,9 @@ impl Stream {
         }
         ir::save_ops(&self.rows.ops, &mut w);
         self.snapshot_events(&mut w);
+        if ir::splits(&inner.ir.ops) {
+            ir::save_splits_memo(&self.split_memo, &mut w);
+        }
         w.seal()
     }
 
@@ -1220,6 +1245,8 @@ pub struct PanelStream {
     ticks: u64,
     /// The event inputs' state (design 0023); `None` for a program without one.
     events: Option<Box<event_api::PanelEvents>>,
+    /// Design 0020, phase 3: as `Stream`'s.
+    split_memo: Vec<u8>,
 }
 
 #[deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
@@ -1439,6 +1466,10 @@ impl PanelStream {
             panel.restore_lane_events(lane, &mut r)?;
         }
         panel.restore_events(&mut r)?;
+        if ir::splits(&inner.ir.ops) {
+            // before the portfolios, which `portfolio.snapshot_state` reads at the end
+            panel.split_memo = ir::load_splits_memo(&mut r)?;
+        }
         panel.rows.load_cross(&mut r)?;
         r.finish()?;
         Ok(panel)
@@ -1458,6 +1489,9 @@ impl PanelStream {
             self.snapshot_lane_events(lane, &mut w);
         }
         self.snapshot_events(&mut w);
+        if ir::splits(&inner.ir.ops) {
+            ir::save_splits_memo(&self.split_memo, &mut w); // before the portfolios (`portfolio.snapshot_state`)
+        }
         self.rows.save_cross(&mut w);
         w.seal()
     }
@@ -1465,6 +1499,20 @@ impl PanelStream {
     /// The number of lanes (instruments) so far.
     pub fn lanes(&self) -> usize {
         self.rows.lanes()
+    }
+
+    /// The splits memo (design 0020, phase 3): opaque bytes a live process keeps in this stream's snapshots, for a
+    /// program whose broker or portfolio splits. What Weir's Python package derives `_split` from live.
+    #[doc(hidden)]
+    pub fn split_memo(&self) -> &[u8] {
+        &self.split_memo
+    }
+
+    /// Replace the splits memo. Allocates; never on the tick path.
+    #[doc(hidden)]
+    pub fn set_split_memo(&mut self, memo: &[u8]) {
+        self.split_memo.clear();
+        self.split_memo.extend_from_slice(memo);
     }
 
     /// The number of cross-sections this stream has accepted.
@@ -2175,3 +2223,5 @@ mod rolling_tests;
 mod events_tests;
 #[cfg(test)]
 mod adjust_tests;
+#[cfg(test)]
+mod split_tests;

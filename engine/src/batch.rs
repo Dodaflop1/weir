@@ -154,8 +154,8 @@ pub(crate) fn eval_node<'a>(op: &mut Op, col: &dyn Fn(usize) -> &'a [f64], mine:
         }
         Op::Portfolio(p) => {
             // one instrument: a lane of one, always present, row by row through `portfolio_row`
-            let args: Vec<&[f64]> = p.args.iter().map(|&c| col(c)).collect();
-            let mut row = [0.0f64; portfolio::N_ARGS];
+            let args: Vec<&[f64]> = p.args().iter().map(|&c| col(c)).collect();
+            let mut row = [0.0f64; portfolio::N_ARGS_MAX];
             let mut out = [NAN; portfolio::N_OUT];
             for r in 0..len {
                 for (x, c) in row.iter_mut().zip(&args) {

@@ -54,7 +54,7 @@
 
 use crate::calendar::Timetable;
 use crate::cs::{planted, Bug};
-use crate::kernels::{Overflow, TickScale, NAN, MAX_TICKS};
+use crate::kernels::{fractional, Overflow, TickScale, NAN, MAX_TICKS};
 use crate::snapshot::{Reader, SnapshotError, Writer};
 
 /// The width of `Broker::out`, every output a broker can have at its fixed
@@ -72,6 +72,9 @@ pub const N_OUT_CAPACITY: usize = 22;
 pub const N_OUT_TWO_EXITS: usize = 18;
 /// The outputs of a broker that can't exit twice in a bar.
 pub const N_OUT_ONE_EXIT: usize = 15;
+/// The outputs `split_tests` reads (design 0020, phase 3): the 15 of every broker.
+#[cfg(test)]
+pub(crate) const O_SPLIT_TEST_OUTPUTS: usize = N_OUT_ONE_EXIT;
 /// The args of a broker without an optional block.
 pub const N_ARGS: usize = 11;
 /// The args of a capacity broker: the 11, then the open reference volume, the
@@ -80,7 +83,7 @@ pub const N_ARGS_CAPACITY: usize = 14;
 /// The most args a broker can have (every block of design 0022's flag word
 /// that this engine runs): also the width of the row `step_with_overflow`
 /// reads, in the file's order.
-pub const N_ARGS_MAX: usize = N_ARGS + 3 + 2 + 3 + 2 + 2 + 5;
+pub const N_ARGS_MAX: usize = N_ARGS + 3 + 1 + 2 + 3 + 2 + 2 + 5;
 pub const N_PARAMS: usize = 15;
 /// The params of a capacity broker (design 0021, D13): the 15, the tick pair
 /// (`0 0` off a grid), the flag word, then max participation, `k` and the open
@@ -122,6 +125,9 @@ const A_ENTRY_ORDERS: usize = A_FINANCING + 3;
 const A_MANAGEMENT: usize = A_ENTRY_ORDERS + 2;
 /// Cost series: each series field's series at `A_SERIES + field`, then `t` (`A_SERIES + 4`).
 const A_SERIES: usize = A_MANAGEMENT + 2;
+/// Splits (design 0020, phase 3): the bar's `_split`, after every other block's (its file position is after
+/// capacity's, in bit order; `arg_pos` places it here).
+const A_SPLIT: usize = A_SERIES + 5;
 
 // exit_reason codes
 const STOP: f64 = 1.0;
@@ -148,9 +154,14 @@ pub(crate) const MARGIN_VERSION: u32 = 16;
 
 /// The first IR version with entry orders (design 0036, phase 1): bit 7 of the
 /// broker flag word. IR 17 is event inputs (design 0023); IR 18 is adjusted
-/// prices in the signal (design 0020, phase 2), whose broker bits 1 and 4
-/// (phase 3) no IR version runs yet.
+/// prices (design 0020): the signal's in phase 2, the broker's bit 1 (splits)
+/// in phase 3 (`SPLIT_VERSION`); bit 4 (cash dividends, phase 4) no engine
+/// runs yet.
 pub(crate) const ENTRY_ORDERS_VERSION: u32 = 19;
+
+/// The first IR version with splits in the broker (design 0020, phase 3): bit 1 of the broker flag word, which
+/// design 0022 gave IR 18's slot.
+pub(crate) const SPLIT_VERSION: u32 = 18;
 
 /// The first IR version with percent costs (design 0039, phase 1): bit 8 of the
 /// broker flag word.
@@ -165,6 +176,8 @@ pub(crate) const COST_SERIES_VERSION: u32 = 23;
 
 /// Bit 0 of the broker flag word (design 0022, §5.1): capacity (design 0021).
 pub(crate) const FLAG_CAPACITY: u64 = 1;
+/// Bit 1: splits (design 0020, phase 3): one arg, the bar's `_split`, and no params.
+pub(crate) const FLAG_SPLIT: u64 = 2;
 /// Bit 2: margin (design 0022).
 pub(crate) const FLAG_MARGIN: u64 = 4;
 /// Bit 3: financing (design 0022).
@@ -178,8 +191,8 @@ pub(crate) const FLAG_MANAGEMENT: u64 = 512;
 /// Bit 10: cost series (design 0039, phase 2): costs as series or timetables, and `max_age`.
 pub(crate) const FLAG_COST_SERIES: u64 = 1024;
 /// The bits this engine runs.
-const FLAG_RUN: u64 = FLAG_CAPACITY | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS | FLAG_PERCENT_COSTS
-    | FLAG_MANAGEMENT | FLAG_COST_SERIES;
+const FLAG_RUN: u64 = FLAG_CAPACITY | FLAG_SPLIT | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS
+    | FLAG_PERCENT_COSTS | FLAG_MANAGEMENT | FLAG_COST_SERIES;
 
 /// The params each block this engine runs adds, in bit order (design 0022, §5.1).
 pub(crate) const CAPACITY_PARAMS: usize = 3;
@@ -196,7 +209,7 @@ pub(crate) const COST_SERIES_PARAMS: usize = 10;
 /// that has it (`None`: not yet assigned). Bits 11 to 52 are reserved and must be 0.
 pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 11] = [
     (0, "capacity (design 0021)", Some(CAPACITY_VERSION)),
-    (1, "split adjustment (design 0020)", Some(18)),
+    (1, "split adjustment (design 0020)", Some(SPLIT_VERSION)),
     (2, "margin (design 0022)", Some(MARGIN_VERSION)),
     (3, "financing (design 0022)", Some(MARGIN_VERSION)),
     (4, "cash dividends (design 0020)", Some(18)),
@@ -560,12 +573,21 @@ impl CostSeries {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Blocks {
     pub capacity: Option<Capacity>,
+    /// Design 0020, phase 3: bit 1, splits (no params).
+    pub split: bool,
     pub margin: Option<Margin>,
     pub financing: Option<Financing>,
     pub entry_orders: Option<EntryOrders>,
     pub percent_costs: Option<PercentCosts>,
     pub management: Option<Management>,
     pub cost_series: Option<CostSeries>,
+}
+
+/// The split a bar's `_split` arg gives the broker: `q` when finite and above 0, else 1 (no split). A NaN is a bar
+/// with no split; Python refuses every other bad value before a run (design 0020, §6.3).
+#[inline]
+pub(crate) fn split_ratio(q: f64) -> f64 {
+    if q > 0.0 && q < f64::INFINITY { q } else { 1.0 }
 }
 
 /// Design 0021's §3.1 YEAR: borrow, carry accrue per year of 365.25 days (in µs).
@@ -620,6 +642,11 @@ pub struct Broker {
     tick: Option<TickScale>,
     /// Design 0021: the volume cap and impact; 22 outputs.
     capacity: Option<Capacity>,
+    /// Design 0020, phase 3: the bar's split (`_split`) rescales the position and its levels first (§6.3).
+    split: bool,
+    /// Design 0020: the product of the splits since the last bar the broker stepped, which latched the open
+    /// reference volume (design 0021, D2) in the shares before them (saved only with capacity).
+    ref_q: f64,
     /// Design 0022: margin and liquidation.
     margin: Option<Margin>,
     /// Design 0022: funding, borrow and carry.
@@ -859,13 +886,15 @@ impl Broker {
     /// margin and 3 with financing, in that order.
     pub(crate) fn with_blocks(args: &[usize], p: &[f64], tick: Option<TickScale>, blocks: Blocks)
                               -> Result<Broker, String> {
-        let no_blocks = blocks.capacity.is_none() && blocks.margin.is_none() && blocks.financing.is_none()
-            && blocks.entry_orders.is_none() && blocks.percent_costs.is_none() && blocks.management.is_none()
-            && blocks.cost_series.is_none();
-        let Blocks { capacity, margin, financing, entry_orders, percent_costs, management, cost_series } = blocks;
+        let no_blocks = blocks.capacity.is_none() && !blocks.split && blocks.margin.is_none()
+            && blocks.financing.is_none() && blocks.entry_orders.is_none() && blocks.percent_costs.is_none()
+            && blocks.management.is_none() && blocks.cost_series.is_none();
+        let Blocks { capacity, split, margin, financing, entry_orders, percent_costs, management, cost_series } =
+            blocks;
         let mut arg_pos = [0u8; N_ARGS_MAX];
         let mut n_args = 0;
-        for (on, first, count) in [(true, 0, N_ARGS), (capacity.is_some(), A_CAPACITY, 3), (margin.is_some(), A_MARGIN, 2),
+        for (on, first, count) in [(true, 0, N_ARGS), (capacity.is_some(), A_CAPACITY, 3), (split, A_SPLIT, 1),
+                                   (margin.is_some(), A_MARGIN, 2),
                                    (financing.is_some(), A_FINANCING, 3), (entry_orders.is_some(), A_ENTRY_ORDERS, 2),
                                    (management.is_some(), A_MANAGEMENT, 2)] {
             if on {
@@ -894,7 +923,7 @@ impl Broker {
         if args.len() != n_args || p.len() != N_PARAMS {
             return Err(if no_blocks {
                 format!("`broker` takes {N_ARGS} args and {N_PARAMS} params")
-            } else if margin.is_none() && financing.is_none() {
+            } else if margin.is_none() && financing.is_none() && !split {
                 format!("a capacity `broker` takes {N_ARGS_CAPACITY} args and {N_PARAMS_CAPACITY} params")
             } else {
                 format!("this `broker` takes {n_args} args and {N_PARAMS} params before its tick pair")
@@ -1013,6 +1042,8 @@ impl Broker {
             be_mode: mode(p[13], level_mode, "break-even mode")?,
             tick,
             capacity,
+            split,
+            ref_q: 1.0,
             margin,
             financing,
             entry_orders: entry_orders.is_some(),
@@ -1067,6 +1098,12 @@ impl Broker {
         })
     }
 
+    /// Whether it rescales across splits (flag bit 1, design 0020 phase 3).
+    #[inline]
+    pub(crate) fn splits(&self) -> bool {
+        self.split
+    }
+
     /// The node indices it reads, in the file's order: 11, then each set bit's.
     #[inline]
     pub(crate) fn args(&self) -> &[usize] {
@@ -1094,6 +1131,10 @@ impl Broker {
     /// (the flag word's parser refuses them earlier, and this keeps a broker
     /// built otherwise honest).
     pub(crate) fn check_version(&self, version: u32) -> Result<(), String> {
+        if self.split && version < SPLIT_VERSION {
+            return Err(format!("`broker`: a broker with splits (design 0020) needs IR {SPLIT_VERSION} or later \
+                                (this file is IR {version})"));
+        }
         if self.management && version < MANAGEMENT_VERSION {
             return Err(format!("`broker`: a broker with trade management (design 0036, phase 2) needs IR \
                                 {MANAGEMENT_VERSION} or later (this file is IR {version})"));
@@ -1125,9 +1166,87 @@ impl Broker {
         Ok(())
     }
 
+    // --- design 0020, phase 3: a split (§6.3) ------------------------------------------
+
+    /// A level held as a price (a tick count on a grid) in the shares after a split of `q`: `x / q`, and on a grid
+    /// back on it by direction (`up` for a level reached by a rise), with 0002 D7's snap.
+    fn split_level(&self, x: f64, q: f64, up: bool, overflow: &mut Overflow, row: usize) -> f64 {
+        if x.is_nan() || self.tick.is_none() {
+            return x / q;
+        }
+        if planted(Bug::SplitRoundsNearest) {
+            return self.tick.as_ref().map_or(x / q, |t| t.price_to_ticks(self.price(x) / q, overflow, row));
+        }
+        self.round_level(self.price(x) / q, up, overflow, row)
+    }
+
+    /// A pending stop or target (the rules' raw argument) after a split: an absolute price (mode 1) divided by
+    /// `q`, a tick count (mode 3) divided and re-rounded by direction, a `from_entry` ratio (mode 2) unchanged.
+    #[allow(clippy::too_many_arguments)]
+    fn split_arg(&self, v: f64, mode: f64, q: f64, up: bool, overflow: &mut Overflow, row: usize) -> f64 {
+        if mode == 1.0 {
+            v / q
+        } else if mode == 3.0 {
+            self.split_level(v, q, up, overflow, row)
+        } else {
+            v
+        }
+    }
+
+    /// The bar's split, `q` new shares per old (not 1), before anything else on the row (design 0020, §6.3): the
+    /// quantity is multiplied by `q` and every price-valued field divided by it; cash, the entry's commission and
+    /// so equity don't change (`engine_py.Broker._split`, operation for operation).
+    fn split(&mut self, q: f64, overflow: &mut Overflow, row: usize) {
+        self.qty = if planted(Bug::SplitDividesQuantity) { self.qty / q } else { self.qty * q };
+        let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
+        let levels = !planted(Bug::SplitKeepsLevels);
+        if self.qty != 0.0 {
+            self.avg /= q;
+            if levels {
+                self.stop = self.split_level(self.stop, q, stop_up(side), overflow, row);
+                self.target = self.split_level(self.target, q, target_up(side), overflow, row);
+            }
+            self.best = self.split_level(self.best, q, stop_up(side), overflow, row);
+            self.floor = self.split_level(self.floor, q, stop_up(side), overflow, row);
+            if self.mgmt.trail {
+                self.trail_d = self.split_arg(self.trail_d, self.stop_mode, q, true, overflow, row);
+            }
+        }
+        let ps = if self.pend != 0.0 { self.pend } else if self.qty != 0.0 { side } else { 1.0 };
+        if !planted(Bug::SplitKeepsPending) {
+            let up = if self.mgmt.trail { true } else { stop_up(ps) };
+            let stop_mode = if planted(Bug::SplitDividesRatios) && self.stop_mode == 2.0 { 1.0 } else { self.stop_mode };
+            self.pend_stop = self.split_arg(self.pend_stop, stop_mode, q, up, overflow, row);
+            self.pend_target = self.split_arg(self.pend_target, self.target_mode, q, target_up(ps), overflow, row);
+            self.pend_limit = self.split_level(self.pend_limit, q, stop_up(ps), overflow, row);
+            self.pend_trigger = self.split_level(self.pend_trigger, q, target_up(ps), overflow, row);
+        }
+        for j in 0..2 {
+            // design 0039: a latched slippage or half spread is per unit (a price, or ticks rounded up)
+            let kind = self.series.as_ref().map_or(0.0, |cs| cs.kinds[j]);
+            if kind == KIND_SERIES {
+                self.latched[j] /= q;
+            } else if kind == KIND_TICKS {
+                self.latched[j] = self.split_level(self.latched[j], q, true, overflow, row);
+            }
+        }
+        self.g_skip /= q; // design 0022: funding per unit, carried from skipped bars
+        self.ref_q *= q;
+    }
+
+    /// The average price as a level (a breakeven floor, a target pinned at the entry): itself, but on a tick grid
+    /// after a split, where it is a fraction of a tick (design 0020), back on the grid by direction.
+    fn avg_level(&self, up: bool, overflow: &mut Overflow, row: usize) -> f64 {
+        if self.tick.is_some() && fractional(self.avg) {
+            return self.round_level(self.price(self.avg), up, overflow, row);
+        }
+        self.avg
+    }
+
     #[inline]
     fn price(&self, px: f64) -> f64 {
         match &self.tick {
+            Some(tick) if fractional(px) => tick.count_to_price(px), // design 0020: an average after a split
             Some(tick) if !px.is_nan() => tick.ticks_to_price(ticks(px)),
             _ => px,
         }
@@ -1188,9 +1307,14 @@ impl Broker {
     fn floor_level(&self, off: f64, side: f64, overflow: &mut Overflow, row: usize) -> f64 {
         let m = self.mgmt.off_mode;
         if m == 0.0 {
-            self.avg
+            self.avg_level(stop_up(side), overflow, row)
         } else if m == 3.0 {
-            if off.abs() < f64::INFINITY { overflow.checked(ticks(self.avg) + ticks(side * off), row) } else { NAN }
+            if off.abs() < f64::INFINITY {
+                let base = self.avg_level(stop_up(side), overflow, row);
+                overflow.checked(ticks(base) + ticks(side * off), row)
+            } else {
+                NAN
+            }
         } else if m == 2.0 {
             self.level(2.0, off, side, self.avg, stop_up(side), overflow, row)
         } else {
@@ -1325,6 +1449,8 @@ impl Broker {
     fn money_move(&self, q: f64, px: f64) -> f64 {
         let weight = q * self.pv;
         match &self.tick {
+            // design 0020: a fractional average after a split
+            Some(tick) if fractional(self.avg) => tick.money_move_frac(weight, px - self.avg),
             Some(tick) => tick.money_move(weight, ticks(px) - ticks(self.avg)),
             None => weight * (px - self.avg),
         }
@@ -1991,6 +2117,9 @@ impl Broker {
         if self.capacity.is_some() {
             w.bool(self.exiting);
         }
+        if self.split && self.capacity.is_some() {
+            w.f64(self.ref_q); // design 0020: the open reference's pending split factor
+        }
         if planted(Bug::MarginStateNotSaved) {
             return;
         }
@@ -2053,6 +2182,10 @@ impl Broker {
         self.pinned = r.bool()?;
         if self.capacity.is_some() {
             self.exiting = r.bool()?;
+        }
+        if self.split && self.capacity.is_some() {
+            self.ref_q = r.f64()?;
+            r.check(self.ref_q > 0.0 && self.ref_q.is_finite(), "a broker's split factor out of range")?;
         }
         if planted(Bug::MarginStateNotSaved) {
             return Ok(());
@@ -2124,9 +2257,22 @@ impl Broker {
 
     /// One bar, its args at their fixed positions (`A_*`).
     fn step_fixed(&mut self, a: &[f64; N_ARGS_MAX], overflow: &mut Overflow, row: usize) {
+        let q = if self.split { split_ratio(a[A_SPLIT]) } else { 1.0 };
+        if q != 1.0 && !planted(Bug::SplitAfterTheOpen) {
+            // design 0020, §6.3: before anything else on the row, a bar with NaN prices included
+            self.split(q, overflow, row);
+        }
+        self.step_bar(a, overflow, row);
+        if q != 1.0 && planted(Bug::SplitAfterTheOpen) {
+            self.split(q, overflow, row);
+        }
+    }
+
+    /// One bar after its split (`step_fixed`).
+    fn step_bar(&mut self, a: &[f64; N_ARGS_MAX], overflow: &mut Overflow, row: usize) {
         let [o, h, l, c, entry, exit, stop_in, target_in, limit_in, on_close, be_in, open_ref, volume, delisting,
              i_series, m_series, t, borrow_in, funding_in, trigger_in, cancel_in, act_in, off_in, s0, s1, s2, s3,
-             t_cost] = *a;
+             t_cost, _] = *a;
         let liq = if self.margin.is_some() { self.liq_level() } else { NAN };
         #[rustfmt::skip]
         let out = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target,
@@ -2172,11 +2318,19 @@ impl Broker {
         let resting = self.exiting;
         if let Some(cap) = &self.capacity {
             w_bar = volume;
-            w_open = if cap.fill_bar || planted(Bug::OpenFillsReadTheBar) { w_bar } else { open_ref };
+            // the open reference latched at the decision close is in the shares before any split since (design 0020)
+            w_open = if cap.fill_bar || planted(Bug::OpenFillsReadTheBar) {
+                w_bar
+            } else if self.ref_q != 1.0 {
+                open_ref * self.ref_q
+            } else {
+                open_ref
+            };
             delist = !delisting.is_nan() && delisting != 0.0;
             self.u = 0.0;
             self.due = false;
         }
+        self.ref_q = 1.0; // this bar latches the next open's reference, in the shares now trading
         self.closed_slot = None;
         self.liquidated = false;
         let mut u_open = self.qty; // design 0022 (D10): the position after the open's fills
@@ -2390,7 +2544,7 @@ impl Broker {
             let trigger = self.level(self.be_mode, be_in, side, self.avg, stop_up(side), overflow, row);
             if if side > 0.0 { l < trigger } else { h > trigger } {
                 // false for a NaN trigger
-                self.target = self.avg;
+                self.target = self.avg_level(target_up(side), overflow, row);
                 self.pinned = true;
             }
         }
@@ -3703,9 +3857,10 @@ mod tests {
         assert!(packed[15..20].iter().zip(&o[O_MARGIN..O_MARGIN + 5]).all(|(a, b)| crate::panel_tests::same(*a, *b)));
         assert_eq!(&packed[20..], &o[O_FINANCING..O_FINANCING + 4]);
         assert_eq!(packed[23], 1.0, "a NaN borrow rate refuses the short");
-        // capacity, margin, financing, entry orders, percent costs and trade management: every output, in bit
+        // capacity, splits, margin, financing, entry orders, percent costs and trade management: every output, in bit
         // order (no packing)
-        let blocks = Blocks { capacity: Capacity::new(INF, 0.0, 0.0).ok(), margin: m.map(|m| Margin::new(&m).unwrap()),
+        let blocks = Blocks { capacity: Capacity::new(INF, 0.0, 0.0).ok(), split: true,
+                              margin: m.map(|m| Margin::new(&m).unwrap()),
                               financing: f.map(|f| Financing::new(&f).unwrap()),
                               entry_orders: EntryOrders::new(&[1.0, 3.0]).ok(),
                               percent_costs: PercentCosts::new(&[0.001, 0.0, 0.0, 0.0]).ok(),
