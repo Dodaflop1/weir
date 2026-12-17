@@ -378,7 +378,8 @@ class IR:
         0040 (``%``, ``round``, ``valuewhen``, ...) IR 20, one with percent
         costs (design 0039) IR 21, one with trade management (design 0036,
         phase 2) IR 22, one with costs as series or timetables (design 0039,
-        phase 2) IR 23, one with adjusted prices (design 0020) IR 18 and one
+        phase 2) IR 23, one with adjusted prices (design 0020) or a broker
+        across splits (its phase 3) IR 18 and one
         with an event input (design 0023) IR 17 (each unless it has a feature
         of IR 19 to 23), each with declaration lines, whatever else it has.
         A strategy with account rules (design 0037, phase 1) has no text
@@ -395,7 +396,7 @@ class IR:
             lines = [f"weir-ir {OPERATORS_IR_VERSION}", *self.declarations()]
         elif self.entry_orders:
             lines = [f"weir-ir {ENTRY_ORDERS_IR_VERSION}", *self.declarations()]
-        elif self.adjusted:
+        elif self.adjusted or self.splits:
             lines = [f"weir-ir {ADJUSTED_IR_VERSION}", *self.declarations()]
         elif self.events:
             lines = [f"weir-ir {EVENTS_IR_VERSION}", *self.declarations()]
@@ -572,6 +573,13 @@ class IR:
         """Whether the program has a broker with margin or financing (design 0022; IR 16)."""
         return any(n.op == "broker" and (engine_py.broker_margin(n.params) or engine_py.broker_financing(n.params))
                    for n in self.walk())
+
+    @cached_property
+    def splits(self) -> bool:
+        """Whether the program has a broker or portfolio that rescales across splits (design 0020, phase 3: flag
+        bit 1; IR 18)."""
+        return any((n.op == "broker" and engine_py.broker_split(n.params))
+                   or (n.op == "portfolio" and engine_py.portfolio_split(n.params)) for n in self.walk())
 
     @cached_property
     def entry_orders(self) -> bool:
@@ -1699,7 +1707,9 @@ class Signal:
         close = self._adjust_close()
         exposed = self._exposed_outputs()
         bad_rows, across_rows = [], []
-        for p, c, (_, _, cash, step) in zip(present, cols, lanes):
+        for p, c, (_, roll, cash, step) in zip(present, cols, lanes):
+            if self.ir.splits:  # design 0020, phase 3: the broker splits on its bar; only a roll is left (W0217)
+                step = actions.lane_roll_steps(roll)
             ccol = None if close is None else self._close_prices(c[close[0]], close[1])
             hcol = self._exposure([np.asarray(out[j])[out_of[p]] for j in exposed]) if exposed else None
             bad, across = actions.lane_checks(cash, step, ccol, hcol)
@@ -1751,11 +1761,11 @@ class Signal:
         return layout.cache["adjust"]
 
     def _rust_channels(self, layout: "Layout", present):
-        """Design 0020: each lane's adjust kernel channels from the Rust engine, ``[None, None, cash, step]`` per
-        lane (what the checks read), from a backtest of a program of two `adjust` reads over the `actions` input
+        """Design 0020: each lane's adjust kernel channels from the Rust engine, ``[None, roll, cash, step]`` per
+        lane (what the checks read), from a backtest of a program of three `adjust` reads over the `actions` input
         and the time input it joins; None if the Rust engine refuses it (a row over the capacity)."""
         from . import engine_rust
-        from .events import ADJUST, CASH, STEP
+        from .events import ADJUST, CASH, ROLL, STEP
         k = next(i for i, spec in enumerate(self.ir.events) if spec.decl.actions)
         prog = self.__dict__.get("_channels_program")
         if prog is None:
@@ -1764,8 +1774,8 @@ class Signal:
             decl = copy.copy(spec.decl)
             decl.t_input = 0
             nodes = [Node("ev", (), (0.0, float(ADJUST), -1.0, float(c), 0.0), ty)
-                     for c, ty in ((CASH, Price), (STEP, Ratio))]
-            mini = IR([self.ir.inputs[spec.decl.t_input]], nodes, [0, 1], events=[EventSpec(decl, spec.nodes)])
+                     for c, ty in ((CASH, Price), (STEP, Ratio), (ROLL, Ratio))]
+            mini = IR([self.ir.inputs[spec.decl.t_input]], nodes, [0, 1, 2], events=[EventSpec(decl, spec.nodes)])
             prog = self.__dict__["_channels_program"] = engine_rust.RustProgram(mini)
         tcol = [layout.arrays[self.ir.events[k].decl.t_input]]
         ev = {"events": [layout.events[k]], "actions": layout.cache.get("actions")}
@@ -1780,7 +1790,7 @@ class Signal:
             if "reserve_actions" in str(e):
                 return None
             raise
-        return [[None, None, out[0][p], out[1][p]] for p in present]
+        return [[None, out[2][p], out[0][p], out[1][p]] for p in present]
 
     def _run(self, layout: "Layout", eng, outputs=None) -> np.ndarray:
         """``backtest``'s second step: the engine's raw outputs, (k, T) for one
@@ -1944,7 +1954,7 @@ class Signal:
                    else PERCENT_COSTS_IR_VERSION if self.ir.percent_costs
                    else OPERATORS_IR_VERSION if self.ir.operators_0040
                    else ENTRY_ORDERS_IR_VERSION if self.ir.entry_orders
-                   else ADJUSTED_IR_VERSION if self.ir.adjusted
+                   else ADJUSTED_IR_VERSION if self.ir.adjusted or self.ir.splits
                    else EVENTS_IR_VERSION if self.ir.events
                    else MARGIN_IR_VERSION if self.ir.margin
                    else CAPACITY_IR_VERSION if self.ir.capacity
@@ -2208,6 +2218,7 @@ class LiveSignal(EventsMixin):
         if signal.event_inputs:  # design 0023, phase 2: events between updates, and a log that replays them
             from .live import LiveEvents
             self._events = LiveEvents(signal, clock)
+        if signal.event_inputs or signal.ir.splits:  # design 0020, phase 3: the `_split` each row used, replayable
             self._log = {n: [] for n in self._names}
 
     def update(self, *values, **named):
@@ -2236,18 +2247,21 @@ class LiveSignal(EventsMixin):
         now = self._events.now() if self._events is not None else None
         # The engine rejects a timestamp older than the last one before any kernel runs (#3).
         outs = self.signal.output_names
+        r0 = self._stream.adjust_state().r if self._watch and self.signal.ir.splits else None
         if outs is None:
             out = self._stream.update(values)
         else:
             out = dict(zip(outs, self._stream.update_all(values)))
         if self._watch:
             st = self._stream.adjust_state()
-            self._watch_row(st, st.d, st.s, values, [out[self.signal.output_names[j]]
+            step = st.s if r0 is None else float(_actions().roll_steps(r0, st.r)[0])  # design 0020, phase 3
+            self._watch_row(st, st.d, step, values, [out[self.signal.output_names[j]]
                                                      for j in self.signal._exposed_outputs()])
         self._row += 1
-        if self._events is not None:
+        if hasattr(self, "_log"):  # a program with an event input, or one whose broker splits
             for n, v in zip(self._names, logged):
                 self._log[n].append(float(v))
+        if self._events is not None:
             self._sync()
             self._contract(now)
         return out
@@ -2290,11 +2304,13 @@ class LiveSignal(EventsMixin):
 
     @property
     def log(self):
-        """A signal with an event input: every tick fed so far, as a pandas DataFrame with a column per input
-        (a timestamp in microseconds, a ticked price as given); ``signal.backtest(live.log, **live.event_log)``
-        reproduces every output bit for bit. It grows with every tick: the replay needs all of it."""
+        """A signal with an event input, or a strategy whose broker splits (design 0020, phase 3, with the ``_split``
+        each row used): every tick fed so far, as a pandas DataFrame with a column per input (a timestamp in
+        microseconds, a ticked price as given); ``signal.backtest(live.log, **live.event_log)`` reproduces every
+        output bit for bit. It grows with every tick: the replay needs all of it."""
         import pandas as pd
-        self._need_events()
+        if not hasattr(self, "_log"):
+            self._need_events()
         return pd.DataFrame({n: np.array(v, dtype=np.float64) for n, v in self._log.items()})
 
     def warmup(self, data=None, **cols):
@@ -2335,19 +2351,28 @@ class LiveSignal(EventsMixin):
         if self._events is not None:
             cols, tables = self.signal._split_events(cols, single=True)
         arrays, index = self.signal._columns(data, cols)
+        r0 = self._stream.adjust_state().r if self._watch and self.signal.ir.splits else None
         # the engine checks the timestamps continue from the last tick
         out = (self._stream.feed(arrays) if tables is None
                else self._stream.feed(arrays, [("global", tb) for tb in tables]))
         if self._watch:  # design 0020: each row fed, as `update` checks it
             st, exposed = self._stream.adjust_state(), self.signal._exposed_outputs()
-            for r, (d, step) in enumerate(self._stream.adjust_fed):
+            for r, (d, step, roll) in enumerate(self._stream.adjust_fed):
+                if r0 is not None:  # design 0020, phase 3: a broker that splits is exposed to the rolls alone
+                    step, r0 = float(_actions().roll_steps(r0, roll)[0]), roll
                 self._watch_row(st, d, step, [c[r] for c in arrays], [out[j][r] for j in exposed])
         self._row += out.shape[1]
-        if tables is not None:
+        if hasattr(self, "_log"):
             for (n, ty), arr in zip(self.signal.inputs, arrays):
                 self._log[n] += ticks.prices(arr, ty.tick).tolist() if ty.tick is not None else list(map(float, arr))
+        if tables is not None:
             self._sync()
         return out, index, arrays
+
+
+def _actions():
+    from . import actions
+    return actions
 
 
 def signal(fn=None, *, name: str | None = None, futures=None):

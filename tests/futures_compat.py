@@ -35,6 +35,13 @@ the same main (``112b31b``) with the package hidden (``sys.modules
 other digest of that run equalled the first. The test compares the set its
 environment produces, as ``test_account_rules`` does.
 
+Regenerated once since, from main itself: design 0020's phase 3 (#171, merged
+as 1661219) rescales adjusting strategies across splits, adds W0219 and
+rewords W0217's explanation, so adj_strategy_*, p1_explain_W0217 and
+p1_explain_W0219 change on main. Both sets (with and without
+exchange_calendars) were recorded again there, the same way; every other
+digest equals the first recording's.
+
 The data are integer random walks on a 0.25 grid (``bars``), so the digests
 are the same bits on every machine.
 """

@@ -82,6 +82,7 @@ class Compatibility(unittest.TestCase):
         account = {f"p1_explain_W0{c}" for c in (236, 237, 238, 239, 958, 959, 960, 961, 962, 963)}
         # design 0038's futures chains (phase 1), merged since, add their codes' explanations
         account |= {f"p1_explain_W0{c}" for c in (240, 241, 964, 965, 966, 968, 969)}
+        account.add("p1_explain_W0219")  # design 0020's phase 3, merged since: a split pushed twice
         self.assertEqual(sorted(set(now) ^ set(before)), sorted(account))
         now = {k: v for k, v in now.items() if k not in account}
         import calendar_fields_compat
@@ -90,9 +91,16 @@ class Compatibility(unittest.TestCase):
                 for f in ("saved", "version"):
                     if f in now[k] and calendar_fields_compat.newly_saved(self, k, f, d.get(f), now[k]):
                         now[k][f] = d.get(f)
-        # the one explanation phase 2 rewords: W0501 no longer refuses adjusted prices
+        # the one explanation phase 2 rewords: W0501 no longer refuses adjusted prices; and design 0020's phase 3,
+        # merged since: an adjusting strategy's broker rescales across splits (flag bit 1), so its bars and live
+        # outputs change where it held a position across a split, its trades gain `split_ratio`, W0217 warns for
+        # rolls only, and W0217's explanation says so (tests/broker_splits_compat.py lists them)
+        p3 = {f"adj_strategy_{i}" for i in range(adjusted_rust_compat.N_STRATEGIES)}
+        for k in p3:
+            self.assertEqual(set(now[k]), set(before[k]))
+            now[k] = before[k]
         changed = [k for k in before if now[k] != before[k]]
-        self.assertEqual(changed, ["p1_explain_W0501"])
+        self.assertEqual(changed, ["p1_explain_W0217", "p1_explain_W0501"])
         self.assertTrue(any(k.startswith("adj_strategy") and v["warned"] != wsha("") for k, v in now.items()))
 
 

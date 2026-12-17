@@ -303,7 +303,7 @@ class Compatibility(unittest.TestCase):
         account += [f"explain_W0{c}" for c in (240, 241, 964, 965, 966, 968, 969)]
         self.assertEqual(sorted(set(now) - set(before)),
                          sorted(["explain_W0214", "explain_W0215", "explain_W0216", "explain_W0217", "explain_W0218",
-                                 "explain_W0911"] + account))
+                                 "explain_W0219", "explain_W0911"] + account))  # W0219: phase 3
         self.assertEqual(sorted(set(before) - set(now)), [])
         import calendar_fields_compat
         for k, d in before.items():  # LUC-119: a strategy with calendar fields saves as IR 24
@@ -1163,6 +1163,7 @@ class Live(unittest.TestCase):
             ev = table(random_actions(t, rng, n=5))
             with quiet():
                 res = s.backtest(df, actions=ev)
+                split_q = weir.actions.split_column(df, ev)
                 live = s.live(clock=lambda: 1e10)
                 known = np.asarray(ev["known_at"], dtype=np.float64)
                 order = np.argsort(known, kind="stable")
@@ -1177,8 +1178,10 @@ class Live(unittest.TestCase):
                                    roll=float(ev["roll"].iloc[j]))
                         i += 1
                     row = df.iloc[r]
+                    # design 0020, phase 3: the broker splits on the split's own bar, as the exchange does; the
+                    # caller passes it (a late announcement is pushed after that bar)
                     live.update(t=df.index[r], open=row["open"], high=row["high"], low=row["low"],
-                                close=row["close"])
+                                close=row["close"], _split=float(split_q.iloc[r]))
                 back = s.backtest(live.log, actions=live.event_log["actions"])
             self.assertTrue(same(res.bars[list(s.output_names)].to_numpy(),
                                  back.bars[list(s.output_names)].to_numpy()), seed)
@@ -1472,8 +1475,9 @@ def feed_live(live, df, ev):
 
 
 class HeldAcrossASplit(unittest.TestCase):
-    """W0217: until the broker handles splits (design 0020, phase 3), a split or roll taking effect on an open
-    position warns, the same in a backtest and live."""
+    """W0217: a roll, or a split the broker doesn't rescale across, taking effect on an open position warns, the
+    same in a backtest and live. Since design 0020's phase 3 a strategy that adjusts prices rescales across splits
+    (flag bit 1), so only rolls warn for it."""
 
     @staticmethod
     def strat():
@@ -1487,16 +1491,25 @@ class HeldAcrossASplit(unittest.TestCase):
         acts = pd.DataFrame({"effective": [ts(t[4])], "kind": [kind], "value": [value]})
         return flat_bars(t, px), table(acts)
 
-    def test_the_repro_warns_in_a_backtest_and_live(self):
-        """The stop computed in the old shares fills at the new price (P&L -500): the backtest warns once, live
-        warns on the split's row."""
+    def test_the_repro_no_longer_loses_or_warns(self):
+        """Phase 1's repro (a stop computed in the old shares filled at the new price, P&L -500, W0217): since
+        phase 3 the broker holds 200 shares at $5 with the stop at $4.50 across the split, and nothing warns."""
         s = self.strat()
         df, ev = self.case()
         res, got = caught("W0217", lambda: s.backtest(df, actions=ev))
+        self.assertEqual(got, [])
+        self.assertEqual(len(res.trades), 0)
+        self.assertEqual(res.bars["position"].tolist()[3:5], [100.0, 200.0])
+        self.assertEqual(float(res.bars["stop"].iloc[4]), 4.5)
+        _, live = caught("W0217", lambda: feed_live(s.live(clock=lambda: 1e18), df, ev))
+        self.assertEqual(live, [])
+
+    def test_the_repro_warns_for_a_roll(self):
+        s = self.strat()
+        df, ev = self.case("roll", 1.1, px=(10, 10, 10, 10, 11, 11, 11, 11))
+        _, got = caught("W0217", lambda: s.backtest(df, actions=ev))
         self.assertEqual(len(got), 1, got)
         self.assertIn("row 4", got[0])
-        self.assertIn("phase 3", got[0])
-        self.assertEqual(float(res.trades["pnl"].iloc[0]), -500.0)  # what the warning is about
         _, live = caught("W0217", lambda: feed_live(s.live(clock=lambda: 1e18), df, ev))
         self.assertEqual(len(live), 1, live)
         self.assertIn(str(ts(us_of(df.index)[4]).date()), live[0])
@@ -1545,12 +1558,15 @@ class HeldAcrossASplit(unittest.TestCase):
                              "value": [2.0]})
         sl = strategy(size=units(100), capital=10_000.0, sleeves=2)(s.fn)
         _, got = caught("W0217", lambda: sl.backtest(long, actions=acts))
+        self.assertEqual(got, [])  # phase 3: the broker rescales across the split
+        _, got = caught("W0217", lambda: sl.backtest(long, actions=acts.assign(kind="roll", value=1.1)))
         self.assertEqual(len(got), 1, got)
 
 
     def test_an_order_waiting_across_the_action(self):
-        """An entry decided before the split's bar and filled on it (a market entry at its open, or a resting limit)
-        is sized and priced in the old shares: W0217, in a backtest and live, though nothing was held."""
+        """An entry decided before a roll's bar and filled on it (a market entry at its open, or a resting limit)
+        is sized and priced in the old units: W0217, in a backtest and live, though nothing was held. A split there
+        doesn't warn: the broker rescales a resting limit, and a market entry fills in the shares trading."""
         t = T0 + np.arange(8) * D + 14.5 * H
 
         @strategy(size=units(100), capital=10_000.0)
@@ -1564,8 +1580,10 @@ class HeldAcrossASplit(unittest.TestCase):
             return Orders(entry=where(a < lag(a, 1), 1.0, 0.0), entry_type=limit(close * 0.5))
         px = [10, 10, 10, 9.9, 5, 5, 5, 5]
         df = flat_bars(t, px)
-        ev = table(pd.DataFrame({"effective": [ts(t[4])], "kind": ["split"], "value": [2.0]}))
+        split = table(pd.DataFrame({"effective": [ts(t[4])], "kind": ["split"], "value": [2.0]}))
+        ev = table(pd.DataFrame({"effective": [ts(t[4])], "kind": ["roll"], "value": [0.5]}))
         for s in (once, resting):
+            self.assertEqual(caught("W0217", lambda: s.backtest(df, actions=split))[1], [])
             with self.subTest(strategy=s.name):
                 res, got = caught("W0217", lambda: s.backtest(df, actions=ev))
                 self.assertEqual(float(res.bars["position"].iloc[3]), 0.0)  # flat into the split's bar
@@ -1586,7 +1604,9 @@ class HeldAcrossASplit(unittest.TestCase):
         long = pd.DataFrame({"open": px, "close": px}, index=pd.MultiIndex.from_arrays(
             [pd.DatetimeIndex([ts(u) for u in t]), ["A"] * 8], names=["t", "instrument"]))
         acts = pd.DataFrame({"instrument": ["A"], "effective": [ts(t[4])], "kind": ["split"], "value": [2.0]})
-        res, got = caught("W0217", lambda: p.backtest(long, actions=acts))
+        self.assertTrue(p.splits)  # phase 3: a portfolio that adjusts rescales across splits; a roll still warns
+        self.assertEqual(caught("W0217", lambda: p.backtest(long, actions=acts))[1], [])
+        res, got = caught("W0217", lambda: p.backtest(long, actions=acts.assign(kind="roll", value=0.5)))
         self.assertEqual(len(got), 1, got)
 
 
@@ -1625,9 +1645,9 @@ class SnapshotsKeepTheChecks(unittest.TestCase):
         bad = table(pd.DataFrame({"effective": [ts(t[4])], "kind": ["dividend"], "value": [12.0]}))
         self.assertEqual(self.restored(f, df, bad, 4), ["W0218"])
 
-    def test_a_split_on_the_first_row_after_a_restore(self):
+    def test_a_roll_on_the_first_row_after_a_restore(self):
         s = HeldAcrossASplit.strat()
-        df, ev = HeldAcrossASplit().case()
+        df, ev = HeldAcrossASplit().case("roll", 1.1, px=(10, 10, 10, 10, 11, 11, 11, 11))
         self.assertEqual(len(caught("W0217", lambda: s.backtest(df, actions=ev))[1]), 1)
         self.assertEqual(self.restored(s, df, ev, 4), ["W0217"])
 
@@ -1656,7 +1676,7 @@ class SnapshotsKeepTheChecks(unittest.TestCase):
         df, _ = HeldAcrossASplit().case()
         t = us_of(df.index)
         live = s.live(universe=["A", "B"], clock=lambda: 1e18)
-        live.event("actions", "B", known_at=int(t[4]), effective=ts(t[4]), split=2.0)
+        live.event("actions", "B", known_at=int(t[4]), effective=ts(t[4]), roll=1.1)
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always", WeirWarning)
             for r in range(len(t)):

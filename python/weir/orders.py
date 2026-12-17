@@ -908,11 +908,13 @@ class Strategy(Signal):
     ENTRY_INPUT = "_entry"
     DELIST_INPUT = "_delist"
     TIME_INPUT = "_t"
+    SPLIT_INPUT = "_split"  # design 0020, phase 3: the bar's split, q new shares per old (1 when none)
+    _split_table = None
 
     def __init__(self, fn, name=None, *, fills="tradingview", size=None, costs=None, capital=10_000.0,
                  sleeves=None, capacity=None, margin=None, borrow_pct=None, cash_pct=None, funding_pct=None,
                  funding_every=None, bar=None, account_rules=None, annotation_locals=None, restated=None,
-                 futures=None, _entries_from_data=False, _resolved_signature=None, _cost_scale=1.0):
+                 futures=None, splits=False, _entries_from_data=False, _resolved_signature=None, _cost_scale=1.0):
         if capacity is not None and not isinstance(capacity, Capacity):
             raise TypeError(f"capacity must be a Capacity(...) or None, not {type(capacity).__name__}")
         self.capacity = capacity
@@ -932,6 +934,9 @@ class Strategy(Signal):
         self._account_params = None
         self._entries_from_data = _entries_from_data
         self._resolved_signature = _resolved_signature
+        if not isinstance(splits, (bool, np.bool_)):
+            raise TypeError(f"splits must be True or False, not {splits!r}")
+        self.splits = bool(splits)  # design 0020, phase 3: the broker reads `_split` (flag bit 1)
         if sleeves is not None:
             if isinstance(sleeves, bool) or not isinstance(sleeves, (int, np.integer)) or not 1 <= sleeves < 10**9:
                 raise ValueError(f"sleeves must be a whole number of at least 1, not {sleeves!r}")
@@ -956,6 +961,11 @@ class Strategy(Signal):
         self.capital = float(capital)
         self._restated_arg = restated
         super().__init__(fn, name, annotation_locals=annotation_locals, restated=restated, futures=futures)
+        if self.ir.adjusted and not self.splits:
+            # design 0020, phase 3 (D10): a strategy that adjusts prices always gets `actions=`, so its broker
+            # rescales across the splits in them (flag bit 1)
+            self.splits = True
+            super().__init__(fn, name, annotation_locals=annotation_locals, restated=restated, futures=futures)
         if self._time_name is None and _has_timetable(self.costs_used) and not self._costs_clock:
             # a timetable is looked up at each bar's start (design 0039, D5): the broker needs the clock
             self._costs_clock = True
@@ -1045,7 +1055,9 @@ class Strategy(Signal):
         return self.capital / self.sleeves if self.sleeves else self.capital
 
     def _run_fn(self, args):
-        given = delist = t = None
+        given = delist = t = split = None
+        if self.splits:
+            args, split = args[:-1], args[-1]
         if self._time_name == self.TIME_INPUT:
             args, t = args[:-1], args[-1]
         if self.sleeves:
@@ -1138,7 +1150,7 @@ class Strategy(Signal):
             adv, a_s, a_h = costs
         # the percent block: the constant percents, and on a grid the off-grid constants, under any cost bit (§13)
         pblock = (*(percent or (0.0, 0.0)), a_s, a_h) if (percent or a_s or a_h) else ()
-        return self._broker(ohlc, out, price, adv, pblock, delist, volume, t, series)
+        return self._broker(ohlc, out, price, adv, pblock, delist, volume, t, series, split)
 
     def _series(self, v, what, ty, default):
         """An order field as a series of the expected unit (numbers become constants)."""
@@ -1183,7 +1195,8 @@ class Strategy(Signal):
             return 1.0, None
         return 1.0, self._series(v, what, Price, math.nan)
 
-    def _broker(self, ohlc, o: Orders, price, adv, percent=(), delist=None, volume=None, t=None, series=None):
+    def _broker(self, ohlc, o: Orders, price, adv, percent=(), delist=None, volume=None, t=None, series=None,
+                split=None):
         policy = {"ignore": 0.0, "reverse": 1.0}.get(o.when_in_position)
         if policy is None:
             report(_diag(f"unknown when_in_position={o.when_in_position!r}", None, "policy",
@@ -1318,6 +1331,7 @@ class Strategy(Signal):
         entry_block = (stop_type, expire)
         management_block = (fill_bar, trailing, act_mode, be_stop, off_mode)
         flags = ((engine_py.FLAG_CAPACITY if self.capacity is not None else 0)
+                 | (engine_py.FLAG_SPLIT if split is not None else 0)
                  | (engine_py.FLAG_MARGIN if self.margin is not None else 0)
                  | (engine_py.FLAG_FINANCING if self._financing_params is not None else 0)
                  | (engine_py.FLAG_ENTRY_ORDERS if stop_type != 0.0 or expire != 0.0 or cancel is not None else 0)
@@ -1339,6 +1353,7 @@ class Strategy(Signal):
                 params += (0, 0)
             params += (flags,)
             for bit, block in ((engine_py.FLAG_CAPACITY, self._capacity_params),
+                               (engine_py.FLAG_SPLIT, ()),
                                (engine_py.FLAG_MARGIN, self._margin_params),
                                (engine_py.FLAG_FINANCING, self._financing_params),
                                (engine_py.FLAG_ENTRY_ORDERS, entry_block),
@@ -1360,8 +1375,9 @@ class Strategy(Signal):
         # "reverse" with a market-on-close argument: a second exit slot (design 0016, D3); each flag adds outputs
         names = engine_py.broker_output_names(params)
         types = tuple(price if BROKER_TYPE[n] == Price and n not in FLOAT_PRICES else BROKER_TYPE[n] for n in names)
-        node = Expr("broker", (*ohlc, entry, exit_, stop, target, lim, moc, be, *cap_args, *margin_args, *fin_args,
-                               *order_args), params, types[0], None)
+        split_args = (split,) if split is not None else ()  # design 0020: bit 1's arg, after capacity's
+        node = Expr("broker", (*ohlc, entry, exit_, stop, target, lim, moc, be, *cap_args, *split_args, *margin_args,
+                               *fin_args, *order_args), params, types[0], None)
         node.out_types = types
         outs = [node] + [Expr("slot", (node,), (float(j),), ty, None) for j, ty in enumerate(types) if j]
         out = dict(zip(names, outs))
@@ -1521,6 +1537,8 @@ class Strategy(Signal):
             else:
                 inputs = inputs + [(self.TIME_INPUT, Time)]
                 self._time_name = self.TIME_INPUT
+        if self.splits:
+            inputs = inputs + [(self.SPLIT_INPUT, Ratio)]  # last: `_run_fn` takes it first
         return inputs, None, diags, where  # the return annotation is `Orders`
 
     def with_entries(self) -> "Strategy":
@@ -1531,7 +1549,7 @@ class Strategy(Signal):
                         capital=self.capital, sleeves=self.sleeves, capacity=self.capacity, margin=self.margin,
                         borrow_pct=self.borrow_pct, cash_pct=self.cash_pct, funding_pct=self.funding_pct,
                         funding_every=self.funding_every, bar=self.bar, account_rules=self.account_rules,
-                        restated=self._restated_arg, futures=self.futures, _entries_from_data=True,
+                        restated=self._restated_arg, futures=self.futures, splits=self.splits, _entries_from_data=True,
                         _resolved_signature=self._resolved_signature)
 
     def with_futures(self, futures) -> "Strategy":
@@ -1574,8 +1592,9 @@ class Strategy(Signal):
         self._data_warnings(layout)
         self._adjust_warnings(layout, out)
         bars = self._shape(out, layout.index, native=False)
-        kept = kept_prices(self, dict(zip([n for n, _ in self.inputs], layout.arrays)), layout, eng)
-        res = Result(bars, self, prices=kept)
+        by_name = dict(zip([n for n, _ in self.inputs], layout.arrays))
+        kept = kept_prices(self, by_name, layout, eng)
+        res = Result(bars, self, prices=kept, split=by_name.get(self.SPLIT_INPUT))
         res._events_later = self._event_rows_later(layout)
         self._broker_warnings(res)
         self._fill_warnings(bars, layout)
@@ -1625,10 +1644,31 @@ class Strategy(Signal):
 
     def _panel_defaults(self, long, g) -> None:
         """The delisting flags, unless given: an instrument whose last row comes
-        before the panel's last timestamp delists on that row."""
+        before the panel's last timestamp delists on that row. With splits, each
+        instrument's ``_split`` from ``actions=`` (design 0020), unless given."""
+        split_defaults(self, long, g)
         if not self.sleeves or self.DELIST_INPUT in long.src:
             return
         long.src[self.DELIST_INPUT] = delist_flags(g)
+
+    # --- design 0020, phase 3: the broker's `_split` -------------------------------------------------------------
+    def _bar_cols(self, cols) -> dict:
+        return super()._bar_cols(split_bar_cols(self, cols))
+
+    def _prepare_single(self, data, cols):
+        cols = split_single(self, data, cols)
+        layout = super()._prepare_single(data, cols)
+        check_split(self, layout)
+        return layout
+
+    def _prepare_panel(self, kind, data, cols, warn_level: int = 4):
+        cols = split_panel(self, data, cols)
+        try:
+            layout = super()._prepare_panel(kind, data, cols, warn_level)
+        finally:
+            self._split_table = None
+        check_split(self, layout)
+        return layout
 
     def _backtest_strategy_panel(self, kind, data, cols, engine) -> "PanelResult":
         if not self.sleeves:
@@ -1642,7 +1682,8 @@ class Strategy(Signal):
                              f"each instrument needs a sleeve of its own: use `sleeves={len(g.lanes)}` or more")
         import pandas as pd
         bars = pd.DataFrame(self._pad(res).T, columns=self.bar_columns, index=long.index, copy=False)
-        out = PanelResult(bars, self, long, g, prices=long_prices(self, long, layout, _engine(engine, self.ir)))
+        out = PanelResult(bars, self, long, g, prices=long_prices(self, long, layout, _engine(engine, self.ir)),
+                          split=long.src.get(self.SPLIT_INPUT) if self.splits else None)
         out._events_later = self._event_rows_later(layout)
         self._broker_warnings(out, 5)
         self._fill_warnings(bars, layout)
@@ -1682,7 +1723,7 @@ class Strategy(Signal):
 
 def strategy(fn=None, *, name=None, fills="tradingview", size=None, costs=None, capital=10_000.0, sleeves=None,
              capacity=None, margin=None, borrow_pct=None, cash_pct=None, funding_pct=None, funding_every=None,
-             bar=None, account_rules=None, restated=None, futures=None):
+             bar=None, account_rules=None, restated=None, futures=None, splits=False):
     """Compile a function returning ``Orders`` into a strategy.
 
     ``size``: ``units(n)`` (default 1), ``contracts(n, point_value=)``,
@@ -1723,6 +1764,17 @@ def strategy(fn=None, *, name=None, fills="tradingview", size=None, costs=None, 
     table (design 0023, D6), for research only: the result is marked
     (``Result.restated``, ``stats()``), and ``save()`` refuses it (W0221).
 
+    ``splits=True`` (design 0020, phase 3): the broker rescales across
+    splits. On a bar where a split of ``q`` new shares per old takes effect
+    the position becomes ``q`` times as many shares and its average price,
+    stop, target and resting levels are divided by ``q``; cash and equity
+    don't change. The bar's ``q`` is the input ``_split`` (1 elsewhere): a
+    backtest derives it from ``actions=`` (``weir.actions.split_column``)
+    unless the data has the column, and live takes it on ``update`` or
+    derives it from the actions pushed with ``live.event("actions", ...)``.
+    A strategy that uses ``adjusted()`` always has it. Trades get a
+    ``split_ratio`` column.
+
     ``futures``: a ``weir.futures.Futures`` (design 0038): the strategy runs
     on a futures chain (``backtest(chain)``), with the spec's point value in
     every size and the spec's tick on its prices. Until the design's phase 2
@@ -1736,7 +1788,7 @@ def strategy(fn=None, *, name=None, fills="tradingview", size=None, costs=None, 
                             capacity=capacity, margin=margin, borrow_pct=borrow_pct, cash_pct=cash_pct,
                             funding_pct=funding_pct, funding_every=funding_every, bar=bar,
                             account_rules=account_rules, annotation_locals=annotation_locals, restated=restated,
-                            futures=futures)
+                            futures=futures, splits=splits)
         except WeirError as e:
             raise e.with_traceback(None) from None
 
@@ -1744,11 +1796,15 @@ def strategy(fn=None, *, name=None, fills="tradingview", size=None, costs=None, 
 
 
 # --- results ----------------------------------------------------------------------
-def trades_from_bars(bars, capacity=False) -> tuple:
+def trades_from_bars(bars, capacity=False, split=None) -> tuple:
     """(trades, open_trade), derived from the broker's per-bar columns. A trade still
     open at the end is left out (``Result.open_trade`` has it). With ``capacity``
     (design 0021, §3.3) an exit closes a trade only when the position after it
-    is 0, and the table has an ``exit_fills`` column."""
+    is 0, and the table has an ``exit_fills`` column. With ``split``, each bar's
+    split (a broker with design 0020's flag bit 1), the table has a
+    ``split_ratio`` column: the product of the splits a trade was held across,
+    those after its entry bar up to its exit bar (a split applies before the
+    bar's fills), so ``qty * split_ratio`` is the quantity it exited."""
     import pandas as pd
 
     index = bars.index
@@ -1758,8 +1814,14 @@ def trades_from_bars(bars, capacity=False) -> tuple:
     cols = [bars[c].to_numpy() if c in bars else np.full(n, _EMPTY_EXIT2.get(c, math.nan)) for c in _TRADE_COLUMNS]
     if capacity:
         exit_qty = [bars[c].to_numpy() if c in bars else np.full(n, math.nan) for c in _EXIT_QTY_COLUMNS]
-        return _capacity_trade_table(*cols, *exit_qty, at)
-    return _trade_table(*cols, at)
+        return _capacity_trade_table(*cols, *exit_qty, at, split=split)
+    return _trade_table(*cols, at, split=split)
+
+
+def held_ratio(split, e, x) -> float:
+    """The product of the splits after bar ``e`` up to bar ``x`` (design 0020): the shares one share entered on
+    ``e`` became by ``x``, multiplied in time order."""
+    return math.prod(float(v) for v in split[e + 1:x + 1]) if x > e else 1.0
 
 
 _TRADE_COLUMNS = ("entry_price", "exit_price", "entry_qty", "exit_reason", "trade_pnl",
@@ -1789,7 +1851,8 @@ def fill_events(entry_px, exit_px, reason, exit2_px, exit_qty=None, exit2_qty=No
     return out
 
 
-def walk_trades(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2, exit_qty, exit2_qty, group=None):
+def walk_trades(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2, exit_qty, exit2_qty, group=None,
+                split=None):
     """Design 0021's trade walk (§3.3), over ``fill_events``: an entry opens a
     trade; an exit adds its fill to the open trade, and closes it when the
     position after it is 0 (the entry quantity plus the exit quantities, in
@@ -1801,16 +1864,22 @@ def walk_trades(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2, ex
     A trade's exit price is its exit fills' quantity-weighted average,
     ``sum(|q| * px) / sum(|q|)`` summed in time order (one fill: its own
     price); its reason is its first exit's, even one that was due and filled
-    nothing (so ``rest`` never names a trade); its P&L the sum of its fills'."""
+    nothing (so ``rest`` never names a trade); its P&L the sum of its fills'.
+    With ``split`` (design 0020), the quantity left is in the shares of each
+    fill: the splits since the trade's last event multiply it first, and their
+    product is the trade's ``ratio``."""
     closed, cur = [], None
     for t, slot in fill_events(entry_px, exit_px, reason, exit2_px, exit_qty, exit2_qty):
         if cur is not None and group is not None and group[t] != group[cur["entry_bar"]]:
             cur = None
         if slot == 1:
-            cur = {"entry_bar": t, "left": qty[t], "fills": [], "first": None}
+            cur = {"entry_bar": t, "left": qty[t], "fills": [], "first": None, "at": t, "ratio": 1.0}
             continue
         if cur is None:
             continue
+        if split is not None and t > cur["at"]:
+            r = held_ratio(split, cur["at"], t)
+            cur["left"], cur["ratio"], cur["at"] = cur["left"] * r, cur["ratio"] * r, t
         px, why, p, q = ((exit_px[t], reason[t], pnl[t], exit_qty[t]) if slot == 0
                          else (exit2_px[t], reason2[t], pnl2[t], exit2_qty[t]))
         if cur["first"] is None:
@@ -1841,17 +1910,18 @@ def _summary(trade, qty):
     e = trade["entry_bar"]
     return {"entry_bar": e, "exit_bar": fills[-1][0], "side": 1 if qty[e] > 0 else -1, "qty": abs(qty[e]),
             "exit_price": price, "reason": EXIT_REASONS.get(trade.get("first") or fills[0][2], "?"),
-            "pnl": fills[0][3] if len(fills) == 1 else pnl, "exit_fills": len(fills)}
+            "pnl": fills[0][3] if len(fills) == 1 else pnl, "exit_fills": len(fills), "ratio": trade["ratio"]}
 
 
 def _capacity_trade_table(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2, exit_qty, exit2_qty,
-                          at=None) -> tuple:
+                          at=None, split=None) -> tuple:
     """``_trade_table`` for a capacity broker (design 0021, §3.3), with ``exit_fills``."""
     import pandas as pd
 
     cols = [np.asarray(x, dtype=float) for x in (entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2,
                                                   exit_qty, exit2_qty)]
-    closed, cur = walk_trades(*cols)
+    split = None if split is None else np.asarray(split, dtype=float)
+    closed, cur = walk_trades(*cols, split=split)
     q = cols[2]
     rows = [_summary(tr, q) for tr in closed]
     e = np.array([r["entry_bar"] for r in rows], dtype=np.int64)
@@ -1863,6 +1933,8 @@ def _capacity_trade_table(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2
         "reason": np.array([r["reason"] for r in rows], dtype=object),
         "pnl": np.array([r["pnl"] for r in rows], dtype=float),
         "exit_fills": np.array([r["exit_fills"] for r in rows], dtype=np.int64)})
+    if split is not None:
+        df["split_ratio"] = np.array([r["ratio"] for r in rows], dtype=float)
     if at is not None and len(df):
         df.insert(1, "entry_time", at(e))
         df.insert(3, "exit_time", at(x))
@@ -1871,10 +1943,13 @@ def _capacity_trade_table(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2
         t = cur["entry_bar"]
         open_trade = {"entry_bar": int(t), "side": 1 if q[t] > 0 else -1, "qty": abs(q[t]),
                       "entry_price": cols[0][t], "remaining": abs(cur["left"]), "exit_fills": len(cur["fills"])}
+        if split is not None:  # the splits it has been held across so far, and what is left in today's shares
+            r = held_ratio(split, cur["at"], len(split) - 1)
+            open_trade["split_ratio"], open_trade["remaining"] = cur["ratio"] * r, abs(cur["left"] * r)
     return df, open_trade
 
 
-def _trade_table(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2, at=None) -> tuple:
+def _trade_table(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2, at=None, split=None) -> tuple:
     """``trades_from_bars`` on the columns themselves; ``at(positions)`` gives the
     times of bar positions (None: no time columns).
 
@@ -1912,6 +1987,8 @@ def _trade_table(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2, a
     if len(entries) and entries[-1] == len(slot) - 1:
         t = int(bar[-1])
         open_trade = {"entry_bar": t, "side": 1 if qty[t] > 0 else -1, "qty": abs(qty[t]), "entry_price": entry_px[t]}
+        if split is not None:
+            open_trade["split_ratio"] = held_ratio(np.asarray(split, dtype=float), t, len(split) - 1)
 
     codes = np.where(second, np.asarray(reason2, dtype=float)[x], np.asarray(reason, dtype=float)[x])
     names = np.full(len(x), "?", dtype=object)
@@ -1923,6 +2000,9 @@ def _trade_table(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2, a
         "side": np.where(q > 0, 1, -1).astype(np.int64), "qty": np.abs(q),
         "entry_price": entry_px[e], "exit_price": np.where(second, exit2_px[x], exit_px[x]), "reason": names,
         "pnl": np.where(second, np.asarray(pnl2, dtype=float)[x], np.asarray(pnl, dtype=float)[x])})
+    if split is not None:
+        sp = np.asarray(split, dtype=float)
+        df["split_ratio"] = np.array([held_ratio(sp, int(a), int(b)) for a, b in zip(e, x)], dtype=float)
     if at is not None and len(df):
         df.insert(1, "entry_time", at(e))
         df.insert(3, "exit_time", at(x))
@@ -1977,6 +2057,164 @@ def delisting_wins(delist: Expr, rule: Expr) -> Expr:
     which is NaN wherever the rule is, a delisting bar included (LUC-64). Built
     from existing ops (``where``, a constant), so no IR version changes."""
     return Expr("where", (delist, Expr("const", (), (1.0,), Bool, None), rule), (), Bool, None)
+
+
+# --- design 0020, phase 3: the `_split` input of a broker or portfolio that splits ---------------------------------
+SPLIT_INPUT = "_split"
+class MissingActionsError(ValueError):
+    """A strategy or portfolio whose broker splits (design 0020) has no ``_split`` to read: neither the column nor
+    ``actions=`` to derive it from (live: neither ``_split=`` nor the bar's time)."""
+
+
+SPLIT_NEEDED = ("pass `actions=`, the table of splits (`weir.actions`; an empty table if there are none), or a "
+                "`_split` column: q new shares per old on the bar where a split takes effect, 1 elsewhere")
+
+
+def _splitting(prog) -> bool:
+    return bool(getattr(prog, "splits", False))
+
+
+def split_bar_cols(prog, cols) -> dict:
+    """``cols`` without the actions table of a program that splits but doesn't adjust (it isn't an input there:
+    only ``_split`` is derived from it)."""
+    if not cols or not _splitting(prog) or prog.ir.adjusted or "actions" not in cols:
+        return cols
+    return {k: v for k, v in cols.items() if k != "actions"}
+
+
+def _split_given(data, cols) -> bool:
+    return SPLIT_INPUT in cols or _has_column(data, SPLIT_INPUT)
+
+
+def _quiet_events(table):
+    """``weir.actions.events(table)`` without its W0911 (the backtest warns once, where the table becomes the
+    event input; a program that splits without adjusting warns here, once)."""
+    import warnings
+    from . import actions
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", Warning)
+        return actions.events(table)
+
+
+def split_single(prog, data, cols) -> dict:
+    """One instrument's ``cols`` with ``_split`` (design 0020, §4.2 and D7): the data's column if it has one,
+    else derived from ``actions=`` on the bars' times (a DatetimeIndex, or a ``Time`` input); the actions table
+    leaves ``cols`` unless the program adjusts (then it is also its event input)."""
+    if not _splitting(prog):
+        return cols
+    table = cols.get("actions")
+    if table is not None and not prog.ir.adjusted:
+        from . import actions
+        actions.events(table)  # the checks and W0911, once
+    out = split_bar_cols(prog, cols)
+    if _split_given(data, cols):
+        return out
+    if table is None:
+        raise MissingActionsError(f"`{prog.name}` rescales across splits (design 0020): {SPLIT_NEEDED}")
+    from . import actions
+    ev = _quiet_events(table)
+    t = _bar_times_us(prog, data, cols)
+    q = actions.split_rows(t, np.asarray(ev["effective"], dtype=np.float64),
+                           np.asarray(ev["split"], dtype=np.float64))
+    return {**out, SPLIT_INPUT: q}
+
+
+def _bar_times_us(prog, data, cols, required=True):
+    """The bars' times in µs, for deriving ``_split``: the frame's DatetimeIndex, else a ``Time`` input (None when
+    there is neither and not ``required``)."""
+    import pandas as pd
+    from . import clock
+    index = getattr(data, "index", None)
+    if isinstance(index, pd.DatetimeIndex):
+        from .actions import _times_us
+        return _times_us(index)
+    for n, ty in prog.inputs:
+        if ty is not None and ty.is_time and not n.startswith("_"):
+            col = cols[n] if n in cols else (data[n] if _has_column(data, n) else None)
+            if col is not None:
+                return np.asarray(clock.to_us(frames.time_values(col), n), dtype=np.float64)
+    if not required:
+        return None
+    raise ValueError(f"`{prog.name}` derives `_split` from `actions=` on the bars' times: pass a frame indexed by "
+                     "time (a DatetimeIndex) or with a `Time` input, or give the `_split` column")
+
+
+def split_panel(prog, data, cols) -> dict:
+    """``split_single`` for a panel: the actions table is kept for ``split_defaults``, which derives each
+    instrument's ``_split`` on its own rows once the panel is laid out."""
+    prog._split_table = None
+    if not _splitting(prog):
+        return cols
+    table = cols.get("actions")
+    if table is not None and not prog.ir.adjusted:
+        from . import actions
+        actions.events(table)
+    out = split_bar_cols(prog, cols)
+    if _split_given(data, cols):
+        return out
+    if table is None:
+        raise MissingActionsError(f"`{prog.name}` rescales across splits (design 0020): {SPLIT_NEEDED}")
+    prog._split_table = table
+    return out
+
+
+def split_defaults(prog, long, g) -> None:
+    """Each instrument's ``_split`` on its own rows (``weir.actions.split_rows``: an action on a missing bar is
+    folded into its next present row), from the table ``split_panel`` kept; nothing when the panel has the
+    column."""
+    table = getattr(prog, "_split_table", None)
+    if table is None or SPLIT_INPUT in long.src:
+        return
+    from . import actions
+    ev = _quiet_events(table)
+    eff = np.asarray(ev["effective"], dtype=np.float64)
+    q = np.asarray(ev["split"], dtype=np.float64)
+    inst = ev["instrument"].to_numpy() if "instrument" in ev else None
+    out = np.ones(len(long.us))
+    for j, name in enumerate(g.lanes):
+        rows = g.lane_rows(j)
+        mine = np.ones(len(eff), dtype=bool) if inst is None else inst == name
+        out[rows] = actions.split_rows(np.asarray(long.us, dtype=np.float64)[rows], eff[mine], q[mine])
+    long.src[SPLIT_INPUT] = out
+
+
+def check_split(prog, layout) -> None:
+    """A ``_split`` column must be finite and above 0 on every row (design 0020): q new shares per old, 1 for
+    none."""
+    if not _splitting(prog):
+        return
+    names = [n for n, _ in prog.inputs]
+    if SPLIT_INPUT not in names:
+        return
+    q = np.asarray(layout.arrays[names.index(SPLIT_INPUT)], dtype=np.float64)
+    bad = np.flatnonzero(~(np.isfinite(q) & (q > 0.0)))
+    if len(bad):
+        raise ValueError(f"`_split` at row {int(bad[0])} is {float(q[bad[0]])}: a split is q new shares per old, "
+                         "finite and above 0, and 1 on a bar without one")
+
+
+def live_splits(live):
+    """A live object's ``weir.live.LiveSplits`` (design 0020, phase 3), made on first use."""
+    if getattr(live, "_splits", None) is None:
+        from .live import LiveSplits
+        live._splits = LiveSplits(live._stream)  # a restored stream's memo, if any
+    return live._splits
+
+
+def live_split_time(prog, named, required=True):
+    """The bar's time in µs from an update's named values (``t``, the hidden ``_t`` or a ``Time`` input), to derive
+    ``_split`` from pushed actions; with ``required``, a strategy without one must pass ``_split``."""
+    from .live import _us
+    for n, ty in prog.inputs:
+        if ty is not None and ty.is_time and n in named:
+            return _us(named[n], n)
+    if "t" in named:
+        return _us(named["t"], "t")
+    if required:
+        raise MissingActionsError(f"`{prog.name}` rescales across splits (design 0020): pass `_split=` (q on a split "
+                                  "bar, 1 elsewhere) to each update, or give it the bar's time (`t=`, or a `Time` "
+                                  "input) and push the actions with `live.event(\"actions\", ...)`")
+    return None
 
 
 def delist_flags(g) -> np.ndarray:
@@ -2941,13 +3179,20 @@ def _point_in_time(strategy, out: dict) -> dict:
 class Result(Tables):
     """A backtest: ``bars`` (every broker column per bar), ``equity``, ``trades``."""
 
-    def __init__(self, bars, strategy: Strategy, capital: float | None = None, prices=None):
+    def __init__(self, bars, strategy: Strategy, capital: float | None = None, prices=None, split=None):
         self.bars = bars
         self.strategy = strategy
+        # design 0020: each bar's split (`_split`), for a broker that rescales across them; the trades' split_ratio
+        self._split = None if split is None else np.asarray(split, dtype=float)
         self.capital = strategy.sleeve if capital is None else capital
         self._prices = prices  # what res.costs() needs of the inputs (``kept_prices``): None for most strategies
-        self.trades, self.open_trade = (trades_from_bars(bars, capacity=True) if strategy.capacity is not None
-                                        else trades_from_bars(bars))
+        # the calls as before design 0020's phase 3 when nothing splits (tests patch `trades_from_bars`)
+        if self._split is not None:
+            self.trades, self.open_trade = trades_from_bars(bars, capacity=strategy.capacity is not None,
+                                                            split=self._split)
+        else:
+            self.trades, self.open_trade = (trades_from_bars(bars, capacity=True) if strategy.capacity is not None
+                                            else trades_from_bars(bars))
 
     @property
     def equity(self):
@@ -3086,10 +3331,11 @@ class PanelResult(Tables):
     ``entry_bar`` / ``exit_bar`` count that instrument's own bars.
     ``open_trades``: the trades still open at the end, by instrument."""
 
-    def __init__(self, bars, strategy: Strategy, long, g, prices=None):
+    def __init__(self, bars, strategy: Strategy, long, g, prices=None, split=None):
         import pandas as pd
 
         self.strategy = strategy
+        self._split = None if split is None else np.asarray(split, dtype=float)  # per long row (design 0020)
         self._prices = prices  # ``kept_prices`` over the long rows, for res.costs()
         self.capital = strategy.capital
         self.sleeve = strategy.sleeve
@@ -3112,13 +3358,15 @@ class PanelResult(Tables):
         for name in self.instruments:
             rows = self._rows[name]
             trades, open_trade = table(*(c[rows] for c in columns),
-                                       lambda p, rows=rows: pd.Index(level0[rows[p]], name=times.name))
+                                       lambda p, rows=rows: pd.Index(level0[rows[p]], name=times.name),
+                                       split=None if self._split is None else self._split[rows])
             if len(trades):
                 frames.append(trades.assign(instrument=name))
             if open_trade is not None:
                 self.open_trades[name] = open_trade
         cols = ["instrument", "entry_bar", "entry_time", "exit_bar", "exit_time", "side", "qty", "entry_price",
-                "exit_price", "reason", "pnl"] + (["exit_fills"] if capacity else [])
+                "exit_price", "reason", "pnl"] + (["exit_fills"] if capacity else []) + (
+                    ["split_ratio"] if self._split is not None else [])
         if frames:
             trades = pd.concat(frames, ignore_index=True)
             lane = {n: j for j, n in enumerate(self.instruments)}
@@ -3139,7 +3387,8 @@ class PanelResult(Tables):
             bars = self.bars.iloc[rows].drop(columns=list(ACCOUNT_OUTPUTS))
             bars.index = pd.Index(self._times[rows], name=self.equity.index.name)
             prices = None if self._prices is None else self._prices.take(rows, name)
-            self._cache[name] = Result(bars, self.strategy, capital=self.sleeve, prices=prices)
+            split = None if self._split is None else self._split[rows]
+            self._cache[name] = Result(bars, self.strategy, capital=self.sleeve, prices=prices, split=split)
         return self._cache[name]
 
     def __getitem__(self, name) -> Result:
@@ -3464,19 +3713,79 @@ class LiveStrategy(LiveSignal):
                 and "t" in named and "t" not in [n for n, _ in self.signal.inputs]:  # an input of its own wins
             named = {**named, Strategy.TIME_INPUT: named["t"]}
             named.pop("t")
-        v = self.signal._pad_values(super().update(*values, **named))
+        t_split = None
+        if named and self.signal.splits and SPLIT_INPUT not in named:  # design 0020: derived from pushed actions
+            t_split = live_split_time(self.signal, named)
+            named = {**named, SPLIT_INPUT: live_splits(self).peek(None, t_split)}
+        out = super().update(*values, **named)
+        if self.signal.splits:
+            if t_split is None and named:
+                t_split = live_split_time(self.signal, named, required=False)
+            if t_split is not None:
+                live_splits(self).commit(None, t_split)
+        v = self.signal._pad_values(out)
         self.capped += int(v["margin_capped"] != 0.0)
         self.clamped += int(v["margin_clamped"] != 0.0)
         self.liquidations += int(v["exit_reason"] == engine_py.LIQUIDATION) + int(
             v["exit2_reason"] == engine_py.LIQUIDATION)
         return _step(self.signal, v)
 
+    def event(self, name, /, *, known_at, period=None, revision=None, **fields) -> None:
+        """``LiveSignal.event``; for a strategy whose broker splits (design 0020), an ``"actions"`` push is also kept
+        to derive ``_split`` when an update leaves it out (``weir.live.LiveSplits``), and is accepted even when the
+        strategy doesn't adjust prices (then only ``_split`` reads it)."""
+        if name != "actions" or not self.signal.splits:
+            return super().event(name, known_at=known_at, period=period, revision=revision, **fields)
+        adjusted = self.signal.ir.adjusted
+        if live_splits(self).duplicate(None, fields.get("effective"), fields.get("split", 1.0), "actions"):
+            return  # W0219: not pushed to the event input either, so `event_log` replays what live did
+        if adjusted:
+            super().event(name, known_at=known_at, period=period, revision=revision, **fields)
+        from .actions import DEFAULTS
+        f = {**DEFAULTS, **fields}
+        if set(f) - {"effective", "split", "cash", "roll"} or "effective" not in f:
+            raise TypeError(f"an action has the fields `effective`, `split`, `cash` and `roll`, not {sorted(f)}")
+        live_splits(self).push(None, known_at, f["effective"], f["split"], f["cash"], f["roll"], "actions",
+                               checked=adjusted)
+
+    def _warmup_splits(self, data, cols) -> dict:
+        """``cols`` for a warmup of a strategy whose broker splits (design 0020): the data's ``_split`` if it has one;
+        else each row's from the actions table, through this live object's ``LiveSplits`` (its pending actions
+        first, then the table's, as ``weir.actions.split_rows`` derives a backtest's: the first row absorbs, an
+        action on a missing bar folds into the next row), whose state then continues after the last row: the
+        table's later actions stay pending. A strategy that doesn't adjust takes the table only for this."""
+        s = self.signal
+        table = cols.get("actions")
+        out = split_bar_cols(s, cols)
+        if table is not None and not s.ir.adjusted:
+            from . import actions
+            actions.events(table)  # the checks and W0911, once
+        if _split_given(data, cols):
+            t = _bar_times_us(s, data, cols, required=False)
+            if t is not None and len(t):
+                live_splits(self).commit(None, float(t[-1]))
+            return out
+        if table is None:
+            raise MissingActionsError(f"`{s.name}` rescales across splits (design 0020): {SPLIT_NEEDED}")
+        t = _bar_times_us(s, data, cols)
+        ev = _quiet_events(table)
+        sp = live_splits(self)
+        sp.seed(None, np.asarray(ev["effective"], dtype=np.float64), np.asarray(ev["split"], dtype=np.float64))
+        q = np.ones(len(t))
+        for i, ti in enumerate(t):
+            q[i] = sp.peek(None, float(ti))
+            sp.commit(None, float(ti))
+        return {**out, SPLIT_INPUT: q}
+
     def warmup(self, data=None, **cols) -> Result:
         """Feed history bar by bar; returns the same ``Result`` a backtest would."""
         s = self.signal
+        if s.splits:  # design 0020: `_split` from `actions=`, as a backtest derives it, continuing this live object
+            cols = self._warmup_splits(data, cols)
         seed = _Seed.of(s, self._stream) if _keeps_prices(s) else None  # the state this warmup starts from
         out, index, arrays = self._feed(data, cols)
         prices = kept_prices(s, dict(zip([n for n, _ in s.inputs], arrays)),
                              lambda: _quietly(s._prepare_single, data, cols), _stream_engine(self._stream), seed,
                              lambda: _replay_feed(s, arrays, cols))
-        return Result(s._shape(out, index, native=False), s, prices=prices)
+        split = dict(zip([n for n, _ in s.inputs], arrays)).get(Strategy.SPLIT_INPUT)
+        return Result(s._shape(out, index, native=False), s, prices=prices, split=split)

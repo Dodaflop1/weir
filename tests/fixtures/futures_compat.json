@@ -130,58 +130,58 @@
  "adj_strategy_0": {
   "bars": "754590c82d34f219",
   "live": "754590c82d34f219",
-  "live_warned": "02a14454b2393ad0",
-  "trades": "00580c612f018baf",
-  "warned": "088c80ac1433ee55"
+  "live_warned": "3034cce6a5cba875",
+  "trades": "ab5f0249c9ce4610",
+  "warned": "1298de30679f2d21"
  },
  "adj_strategy_1": {
   "bars": "1f4a0f67f4f5aad1",
   "live": "1f4a0f67f4f5aad1",
-  "live_warned": "d7d2f5d3178d3de7",
-  "trades": "c33e47cb16c6afe6",
-  "warned": "b368f115971883c5"
+  "live_warned": "e3b0c44298fc1c14",
+  "trades": "04075e271611c45f",
+  "warned": "e3b0c44298fc1c14"
  },
  "adj_strategy_2": {
-  "bars": "1f256eafeb0444b0",
-  "live": "1f256eafeb0444b0",
-  "live_warned": "ac914dac28e95b47",
-  "trades": "4069057b2b792ec7",
-  "warned": "f569ef508ccdb73b"
+  "bars": "b1d106347a4a7d6f",
+  "live": "b1d106347a4a7d6f",
+  "live_warned": "e3b0c44298fc1c14",
+  "trades": "48f4d9fac9c08b64",
+  "warned": "e3b0c44298fc1c14"
  },
  "adj_strategy_3": {
-  "bars": "cd6499fcd919874c",
-  "live": "cd6499fcd919874c",
-  "live_warned": "0d6d9e96606da346",
-  "trades": "4e4a4021cc86baf9",
-  "warned": "6a190a430c40baf4"
+  "bars": "2ece6de8b890f877",
+  "live": "8af67a58d6667af2",
+  "live_warned": "e3b0c44298fc1c14",
+  "trades": "17e94ae4403e98f0",
+  "warned": "e3b0c44298fc1c14"
  },
  "adj_strategy_4": {
-  "bars": "08f17ce62a0d0c18",
-  "live": "08f17ce62a0d0c18",
-  "live_warned": "097b4698fa6e0d92",
-  "trades": "794dcd4906e193bf",
-  "warned": "19eae6ecc4b69414"
+  "bars": "c70673599d3d749a",
+  "live": "c70673599d3d749a",
+  "live_warned": "df437fd3fd9ff847",
+  "trades": "8c2830b5e086f079",
+  "warned": "bf4ca7299e0d5910"
  },
  "adj_strategy_5": {
   "bars": "e270e45b40b819c4",
   "live": "e270e45b40b819c4",
-  "live_warned": "d3f628905a304a55",
-  "trades": "407b366cea7898b0",
-  "warned": "02532922c7c73af3"
+  "live_warned": "e3b0c44298fc1c14",
+  "trades": "f7431bc1f8141235",
+  "warned": "e3b0c44298fc1c14"
  },
  "adj_strategy_6": {
-  "bars": "0439ba9ebae21161",
-  "live": "0439ba9ebae21161",
-  "live_warned": "ea191b2089f39c82",
-  "trades": "ef4a3d101c2971f3",
-  "warned": "859fc9b95c684b36"
+  "bars": "b906950031a66de1",
+  "live": "b906950031a66de1",
+  "live_warned": "ea9e24964949d4d1",
+  "trades": "73159501b658954c",
+  "warned": "517aa8f189c431bb"
  },
  "adj_strategy_7": {
-  "bars": "cccf947ae2c4ae7b",
-  "live": "cccf947ae2c4ae7b",
-  "live_warned": "23071ab8708ead9f",
-  "trades": "135640ec7810187a",
-  "warned": "772463fd9311832f"
+  "bars": "31da2726acd9a380",
+  "live": "8954de8e00c9d313",
+  "live_warned": "7454448ff3086c34",
+  "trades": "b988d6ba8a6d28bd",
+  "warned": "187c34d4c9b6e4e6"
  },
  "ar_bracket0": {
   "bars_python": "88e4c499b37a35bcfb95473e693d4b4daee13e5072885eb5c964d37e71c08b4d",
@@ -16446,8 +16446,9 @@
  "p1_explain_W0214": "3d57ae00a92eb3f9",
  "p1_explain_W0215": "dd286ecd9050d21c",
  "p1_explain_W0216": "f297ad76e2876e1d",
- "p1_explain_W0217": "050260a83d938bc9",
+ "p1_explain_W0217": "365830d2b92ad7a3",
  "p1_explain_W0218": "1b96a739f4c41919",
+ "p1_explain_W0219": "4cb9f1f1d2ded17e",
  "p1_explain_W0220": "18b4ee80151279d8",
  "p1_explain_W0221": "7b70f77c2f4a5fca",
  "p1_explain_W0222": "a8a267d2b918b668",

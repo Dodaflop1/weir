@@ -132,8 +132,11 @@ class Portfolio(Signal):
 
     def __init__(self, fn, name=None, *, capital=100_000.0, costs=None, fills="tradingview", long_only=True,
                  max_gross=1.0, cash_buffer=0.01, borrow_pct=0.0, min_notional=0.0, cost_basis="solve",
-                 absent="hold", annotation_locals=None, restated=None):
+                 absent="hold", annotation_locals=None, restated=None, splits=False):
         self.capital = _number("capital", capital, low=0.0, low_ok=False)
+        if not isinstance(splits, (bool, np.bool_)):
+            raise TypeError(f"splits must be True or False, not {splits!r}")
+        self.splits = bool(splits)  # design 0020, phase 3: each lane reads `_split` (flag bit 1)
         self.costs = costs if costs is not None else Costs()
         if not isinstance(self.costs, Costs):
             raise TypeError("costs must be a weir.Costs(...)")
@@ -152,6 +155,11 @@ class Portfolio(Signal):
         self._absent = _choice("absent", absent, ABSENT)
         self._time_name = None  # the Time input the borrow accrues on
         super().__init__(fn, name, annotation_locals=annotation_locals, restated=restated)
+        if self.ir.adjusted and not self.splits:
+            # design 0020, phase 3 (D10): a portfolio that adjusts prices always gets `actions=`, so it rescales its
+            # lanes across the splits in them (flag bit 1)
+            self.splits = True
+            super().__init__(fn, name, annotation_locals=annotation_locals, restated=restated)
 
     # --- compilation ------------------------------------------------------------------
     def _signature(self, annotation_locals=None):
@@ -164,6 +172,8 @@ class Portfolio(Signal):
             else:  # the borrow needs the clock: the panel's timestamps, or a frame's DatetimeIndex
                 inputs = inputs + [(self.TIME_INPUT, Time)]
                 self._time_name = self.TIME_INPUT
+        if self.splits:
+            inputs = inputs + [(self.SPLIT_INPUT, Ratio)]  # last: `_run_fn` takes it first
         self._where = where
         return inputs, None, diags, where  # the return annotation is `Weights`
 
@@ -177,6 +187,9 @@ class Portfolio(Signal):
 
     def _run_fn(self, args):
         names = list(inspect.signature(self.fn).parameters)
+        split = None
+        if self.splits:
+            args, split = args[:-1], args[-1]
         hidden = args[len(names):]
         args = args[:len(names)]
         delist = hidden[0]
@@ -220,7 +233,7 @@ class Portfolio(Signal):
             report(_diag(f"portfolio `{self.name}` must return `Weights(...)`, not `{type(out).__name__}`", None,
                          "not Weights", ["return Weights(w, rebalance=...), with `w` a ratio per instrument"]))
             return None
-        return self._node(by_name["open"], by_name["close"], out, delist, t, price, adv)
+        return self._node(by_name["open"], by_name["close"], out, delist, t, price, adv, split)
 
     def _series(self, v, what, ty, default):
         if v is None:
@@ -268,7 +281,7 @@ class Portfolio(Signal):
             return None
         return lot
 
-    def _node(self, open_, close, wts: Weights, delist, t, price=Price, adv=0.0):
+    def _node(self, open_, close, wts: Weights, delist, t, price=Price, adv=0.0, split=None):
         w = self._series(wts.w, "w", Ratio, math.nan)
         reb = self._series(wts.rebalance, "rebalance", Bool, 1.0)
         lot = self._lot(wts.lot)
@@ -289,8 +302,14 @@ class Portfolio(Signal):
                   self.cash_buffer, self.borrow_pct / 100.0, self.min_notional, self._cost_basis, self._absent)
         if price.tick is not None:  # IR 11: mark, fill_price and delist_price are tick counts, converted at the outputs
             params += (price.tick.numerator, price.tick.denominator)
+        extra = ()
+        if split is not None:  # design 0020, phase 3: the tick pair (0 0 off a grid), the flag word, then `_split`
+            if price.tick is None:
+                params += (0, 0)
+            params += (engine_py.FLAG_SPLIT,)
+            extra = (split,)
         types = tuple(price if ty == Price else ty for ty in TYPES)
-        node = Expr(PORTFOLIO_OP, (open_, close, w, reb, delist, lot, t), params, types[0], None)
+        node = Expr(PORTFOLIO_OP, (open_, close, w, reb, delist, lot, t, *extra), params, types[0], None)
         node.out_types = types
         outs = [node] + [Expr("slot", (node,), (float(j),), ty, None) for j, ty in enumerate(types) if j]
         return dict(zip(OUTPUTS, outs))
@@ -307,9 +326,33 @@ class Portfolio(Signal):
     # --- running -------------------------------------------------------------------------
     def _panel_defaults(self, long, g) -> None:
         """The delisting flags, unless given: an instrument whose last row comes
-        before the panel's last timestamp delists on that row (design 0004, §10)."""
+        before the panel's last timestamp delists on that row (design 0004, §10).
+        With splits, each instrument's ``_split`` from ``actions=`` (design 0020), unless given."""
+        orders.split_defaults(self, long, g)
         if self.DELIST_INPUT not in long.src:
             long.src[self.DELIST_INPUT] = delist_flags(g)
+
+    # --- design 0020, phase 3: each lane's `_split` (``orders.split_single`` and friends) -----------------------
+    SPLIT_INPUT = orders.SPLIT_INPUT
+    _split_table = None
+
+    def _bar_cols(self, cols) -> dict:
+        return super()._bar_cols(orders.split_bar_cols(self, cols))
+
+    def _prepare_single(self, data, cols):
+        cols = orders.split_single(self, data, cols)
+        layout = super()._prepare_single(data, cols)
+        orders.check_split(self, layout)
+        return layout
+
+    def _prepare_panel(self, kind, data, cols, warn_level: int = 4):
+        cols = orders.split_panel(self, data, cols)
+        try:
+            layout = super()._prepare_panel(kind, data, cols, warn_level)
+        finally:
+            self._split_table = None
+        orders.check_split(self, layout)
+        return layout
 
     def backtest(self, data=None, *, engine: str | None = None, **cols) -> "PortfolioResult":
         """Run over full history. ``data`` is a panel (a long frame indexed by
@@ -398,7 +441,7 @@ class Portfolio(Signal):
 
 def portfolio(fn=None, *, name=None, capital=100_000.0, costs=None, fills="tradingview", long_only=True,
               max_gross=1.0, cash_buffer=0.01, borrow_pct=0.0, min_notional=0.0, cost_basis="solve",
-              absent="hold", restated=None):
+              absent="hold", restated=None, splits=False):
     """Compile a function returning ``Weights`` into a portfolio (design 0015).
 
     ``capital``: starting cash. ``costs``: 0014's ``Costs`` (commission,
@@ -429,7 +472,15 @@ def portfolio(fn=None, *, name=None, capital=100_000.0, costs=None, fills="tradi
     ``Weights(lot=...)`` it is checked after the rounding to lots. Open and
     close may be on a tick grid (``Price(tick=...)``, both the same): fills are
     on the grid, ``Costs(slippage_ticks=, half_spread_ticks=)`` are whole
-    ticks, and money follows design 0002 §4.4."""
+    ticks, and money follows design 0002 §4.4.
+
+    ``splits=True`` (design 0020, phase 3): each instrument's units and its
+    waiting order are multiplied by ``q`` on the bar where a split of ``q``
+    new shares per old takes effect, and its last close divided by it; with
+    ``Weights(lot=)`` both are rounded toward zero to whole lots and the
+    remainder is paid in cash at the bar's open (cash in lieu). The bar's
+    ``q`` is the input ``_split``, read or derived as for ``@strategy``. A
+    portfolio that uses ``adjusted()`` always has it."""
     def build(f, annotation_locals=None):
         if annotation_locals is None:
             annotation_locals = sys._getframe(1).f_locals
@@ -437,7 +488,7 @@ def portfolio(fn=None, *, name=None, capital=100_000.0, costs=None, fills="tradi
             return Portfolio(f, name, capital=capital, costs=costs, fills=fills, long_only=long_only,
                              max_gross=max_gross, cash_buffer=cash_buffer, borrow_pct=borrow_pct,
                              min_notional=min_notional, cost_basis=cost_basis, absent=absent,
-                             annotation_locals=annotation_locals, restated=restated)
+                             annotation_locals=annotation_locals, restated=restated, splits=splits)
         except WeirError as e:
             raise e.with_traceback(None) from None
 

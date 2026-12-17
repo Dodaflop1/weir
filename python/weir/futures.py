@@ -905,6 +905,8 @@ def backtest(program, data, engine, cols):
     args = dict(cols)
     if program.ir.adjusted:
         args["actions"] = RollActions(r.actions)
+    if getattr(program, "splits", False):  # design 0020's split broker (bit 1): a chain has no splits, q = 1
+        args["_split"] = np.ones(len(frame))
     program._on_chain = True
     try:
         out = program.backtest(frame[keep], engine="python", **args)

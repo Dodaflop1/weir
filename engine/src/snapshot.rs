@@ -311,6 +311,11 @@ impl<'a> Reader<'a> {
         Ok(self.take(1)?[0])
     }
 
+    /// `n` raw bytes (a length read first with `len(1)`).
+    pub fn bytes(&mut self, n: usize) -> Res<&'a [u8]> {
+        self.take(n)
+    }
+
     pub fn bool(&mut self) -> Res<bool> {
         match self.u8()? {
             0 => Ok(false),
