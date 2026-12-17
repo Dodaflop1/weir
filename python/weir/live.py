@@ -384,6 +384,63 @@ def _event_value(v, ty, label, field_name) -> float:
     return x
 
 
+class LiveSplits:
+    """Design 0020, phase 3: the actions pushed to a live strategy or portfolio whose broker splits, kept to derive
+    the bar's ``_split`` when an update leaves it out (D7): the product of the ``q`` of the actions pushed so far,
+    announced or not, effective after the instrument's previous row and at or before this one, in order of
+    ``effective`` then of the pushes, as ``weir.actions.split_rows`` derives a backtest's column. An instrument's
+    first row absorbs what is effective at or before it. They are kept in Python: a live object restored from a
+    snapshot derives from the actions pushed after the restore (pass ``_split`` on ``update`` otherwise)."""
+
+    def __init__(self):
+        self.pending: dict = {}  # instrument (None for one) -> [(effective µs, push order, q)]
+        self.prev: dict = {}     # instrument -> the time of its last row
+        self._n = 0
+
+    def push(self, instrument, known_at, effective, split, cash, roll, label, checked=False) -> None:
+        """One action. ``checked``: the engine's event input has already parsed and checked it."""
+        stamp = lambda v: _pandas().Timestamp(v)  # noqa: E731
+        eff = _event_value(stamp(effective) if isinstance(effective, str) else effective, _time_type(), label,
+                           "effective")
+        if not checked:
+            q, d, r = (_number(v, label, f) for v, f in ((split, "split"), (cash, "cash"), (roll, "roll")))
+            known = _us(stamp(known_at) if isinstance(known_at, str) else known_at, f"known_at` of `{label}")
+            _check_action([eff, q, d, r], known, label)
+        q = _number(split, label, "split")
+        if q == 1.0:
+            return
+        prev = self.prev.get(instrument)
+        if prev is not None and eff <= prev:
+            warnings.warn(f"W0917: a split of `{label}` effective at {_iso_us(eff)} was pushed after that row was "
+                          "processed: the broker splits on the next row, and `live.log`'s `_split` says so (pass "
+                          "`_split=` on the split's own update to split on its bar)", _warning(), stacklevel=4)
+        self.pending.setdefault(instrument, []).append((eff, self._n, q))
+        self._n += 1
+
+    def peek(self, instrument, t_us) -> float:
+        """The ``_split`` of ``instrument``'s row at ``t_us``, without committing it: every split pushed and not yet
+        applied that is effective by then (one pushed after its own row, late, on the next row); none on the
+        instrument's first row, which absorbs them."""
+        if self.prev.get(instrument) is None:
+            return 1.0
+        q = 1.0
+        for eff, _, v in sorted(self.pending.get(instrument, ())):
+            if eff <= t_us:
+                q = q * v
+        return q
+
+    def commit(self, instrument, t_us) -> None:
+        """The row at ``t_us`` was accepted: drop what is now effective."""
+        self.prev[instrument] = t_us
+        if instrument in self.pending:
+            self.pending[instrument] = [a for a in self.pending[instrument] if a[0] > t_us]
+
+
+def _time_type():
+    from .units import Time
+    return Time
+
+
 class _EventFeed:
     """A live panel's warmup with event tables (design 0023): each event pushed just before the first
     cross-section whose rows end at or after it, so none is late, exactly as a backtest's cursor sees it."""
@@ -654,12 +711,17 @@ class LivePanel(EventsMixin):
         if len(idx):
             values[idx] = np.column_stack(cols) if cols else np.zeros((len(idx), 0))
             presence[idx] = True
+        # design 0020, phase 3: each lane's product of the rolls before the row (a broker that splits warns W0217 for
+        # rolls alone); a new lane's is 1
+        r_before = ({inst: self._stream.adjust_state(self._lane[inst]).r for inst in present if inst in self._lane}
+                    if self._watch and self.signal.ir.splits else {})
         if self._events is None:
             out = self._stream.update(values, presence)  # rejects a cross-section before changing anything
         else:  # an instrument's events from before its first row become its new lane's
             listings = {lane_of[inst]: self._listed.index(inst) for inst in new if inst in self._listed}
             out = self._stream.update(values, presence, listings)
             self._listed = [inst for inst in self._listed if inst not in set(new)]
+        self._r_before = r_before
         # accepted: commit the lanes, the clock and the log
         for inst in order[len(self._lanes):]:
             self._lane[inst] = len(self._lanes)
@@ -687,7 +749,10 @@ class LivePanel(EventsMixin):
             c = None if close is None else float(sig._close_prices(cols[close[0]][j:j + 1], close[1])[0])
             e = float(sig._exposure([out[lane][k] for k in exposed])[0]) if exposed else NAN
             st = self._stream.adjust_state(lane)
-            bad, across = actions.watch(st, st.d, st.s, c, e)
+            step = st.s
+            if sig.ir.splits:  # design 0020, phase 3: the broker splits on its bar; only a roll is left (W0217)
+                step = float(actions.roll_steps(self._r_before.get(inst, 1.0), st.r)[0])
+            bad, across = actions.watch(st, st.d, step, c, e)
             at = f"`{inst}`'s row at {_iso_us(t_us)}"
             if bad:
                 warnings.warn(actions.dividend_warning(sig.name, f"the dividend on {at} was"), _warning(),
@@ -975,6 +1040,37 @@ class LivePanelStrategy(LivePanel):
         from .orders import Strategy
         return 0.0 if name == Strategy.DELIST_INPUT else None
 
+    # --- design 0020, phase 3: each instrument's `_split`, derived when a row leaves it out ----------------------
+    def _row(self, inst, row, t_us) -> tuple:
+        from .orders import SPLIT_INPUT
+        if self.signal.splits and hasattr(row, "keys") and SPLIT_INPUT not in row:
+            row = {**row, SPLIT_INPUT: self._live_splits().peek(inst, t_us)}
+        return super()._row(inst, row, t_us)
+
+    def _live_splits(self) -> "LiveSplits":
+        if getattr(self, "_splits", None) is None:
+            self._splits = LiveSplits()
+        return self._splits
+
+    def event(self, name, instrument=None, /, *, known_at, period=None, revision=None, **fields) -> None:
+        """``LivePanel.event``; for a strategy whose broker splits (design 0020), an ``"actions"`` push is also kept
+        to derive each instrument's ``_split`` (``LiveSplits``), and is accepted even when the strategy doesn't
+        adjust prices (then only ``_split`` reads it)."""
+        if name == "actions" and self.signal.splits:
+            label = f"actions` of `{instrument}"
+            adjusted = self.signal.ir.adjusted
+            if adjusted:
+                super().event(name, instrument, known_at=known_at, period=period, revision=revision, **fields)
+            from .actions import DEFAULTS
+            f = {**DEFAULTS, **fields}
+            unknown = [k for k in f if k not in ("effective", "split", "cash", "roll")]
+            if unknown or "effective" not in f:
+                raise TypeError(f"an action has the fields `effective`, `split`, `cash` and `roll`, not {sorted(f)}")
+            self._live_splits().push(instrument, known_at, f["effective"], f["split"], f["cash"], f["roll"], label,
+                                     checked=adjusted)
+            return
+        super().event(name, instrument, known_at=known_at, period=period, revision=revision, **fields)
+
     def update(self, t, rows: dict) -> PanelStep:
         """One cross-section of finished bars; returns a :class:`PanelStep`."""
         from .orders import _step
@@ -990,6 +1086,9 @@ class LivePanelStrategy(LivePanel):
     def _update(self, t, rows: dict) -> dict:
         from .orders import Strategy
         out = super()._update(t, rows)
+        if self.signal.splits:  # design 0020: the rows' `_split` are committed with them
+            for inst in rows:
+                self._live_splits().commit(inst, self._last_us)
         delist = Strategy.DELIST_INPUT
         for inst, row in rows.items():
             if delist in row and _number(row[delist], inst, delist) and inst in self._universe:

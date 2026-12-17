@@ -75,6 +75,14 @@ def ticks_to_price(count, p: int, q: int) -> float:
         return math.copysign(math.inf, count)
 
 
+def count_to_price(count, p: int, q: int) -> float:
+    """A tick count as a price, as ``ticks_to_price``; a fractional count (design 0020: a broker's average price
+    after a split, which is not a level and stays exact) is ``(count * p) / q`` in floats."""
+    if math.isfinite(count) and count != math.floor(count):
+        return (count * p) / q
+    return ticks_to_price(count, p, q)
+
+
 def prices(counts, tick: Fraction) -> np.ndarray:
     """Tick counts back to prices: each the correctly rounded float of its grid point, which ``tick_counts``
     maps back to the same count (a live log records prices, design 0023)."""

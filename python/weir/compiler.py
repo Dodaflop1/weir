@@ -573,8 +573,10 @@ class IR:
 
     @cached_property
     def splits(self) -> bool:
-        """Whether the program has a broker that rescales across splits (design 0020, phase 3: flag bit 1; IR 18)."""
-        return any(n.op == "broker" and engine_py.broker_split(n.params) for n in self.walk())
+        """Whether the program has a broker or portfolio that rescales across splits (design 0020, phase 3: flag
+        bit 1; IR 18)."""
+        return any((n.op == "broker" and engine_py.broker_split(n.params))
+                   or (n.op == "portfolio" and engine_py.portfolio_split(n.params)) for n in self.walk())
 
     @cached_property
     def entry_orders(self) -> bool:
@@ -1603,7 +1605,9 @@ class Signal:
         close = self._adjust_close()
         exposed = self._exposed_outputs()
         bad_rows, across_rows = [], []
-        for p, c, (_, _, cash, step) in zip(present, cols, lanes):
+        for p, c, (_, roll, cash, step) in zip(present, cols, lanes):
+            if self.ir.splits:  # design 0020, phase 3: the broker splits on its bar; only a roll is left (W0217)
+                step = actions.lane_roll_steps(roll)
             ccol = None if close is None else self._close_prices(c[close[0]], close[1])
             hcol = self._exposure([np.asarray(out[j])[out_of[p]] for j in exposed]) if exposed else None
             bad, across = actions.lane_checks(cash, step, ccol, hcol)
@@ -1655,11 +1659,11 @@ class Signal:
         return layout.cache["adjust"]
 
     def _rust_channels(self, layout: "Layout", present):
-        """Design 0020: each lane's adjust kernel channels from the Rust engine, ``[None, None, cash, step]`` per
-        lane (what the checks read), from a backtest of a program of two `adjust` reads over the `actions` input
+        """Design 0020: each lane's adjust kernel channels from the Rust engine, ``[None, roll, cash, step]`` per
+        lane (what the checks read), from a backtest of a program of three `adjust` reads over the `actions` input
         and the time input it joins; None if the Rust engine refuses it (a row over the capacity)."""
         from . import engine_rust
-        from .events import ADJUST, CASH, STEP
+        from .events import ADJUST, CASH, ROLL, STEP
         k = next(i for i, spec in enumerate(self.ir.events) if spec.decl.actions)
         prog = self.__dict__.get("_channels_program")
         if prog is None:
@@ -1668,8 +1672,8 @@ class Signal:
             decl = copy.copy(spec.decl)
             decl.t_input = 0
             nodes = [Node("ev", (), (0.0, float(ADJUST), -1.0, float(c), 0.0), ty)
-                     for c, ty in ((CASH, Price), (STEP, Ratio))]
-            mini = IR([self.ir.inputs[spec.decl.t_input]], nodes, [0, 1], events=[EventSpec(decl, spec.nodes)])
+                     for c, ty in ((CASH, Price), (STEP, Ratio), (ROLL, Ratio))]
+            mini = IR([self.ir.inputs[spec.decl.t_input]], nodes, [0, 1, 2], events=[EventSpec(decl, spec.nodes)])
             prog = self.__dict__["_channels_program"] = engine_rust.RustProgram(mini)
         tcol = [layout.arrays[self.ir.events[k].decl.t_input]]
         ev = {"events": [layout.events[k]], "actions": layout.cache.get("actions")}
@@ -1684,7 +1688,7 @@ class Signal:
             if "reserve_actions" in str(e):
                 return None
             raise
-        return [[None, None, out[0][p], out[1][p]] for p in present]
+        return [[None, out[2][p], out[0][p], out[1][p]] for p in present]
 
     def _run(self, layout: "Layout", eng, outputs=None) -> np.ndarray:
         """``backtest``'s second step: the engine's raw outputs, (k, T) for one
@@ -2134,13 +2138,15 @@ class LiveSignal(EventsMixin):
         now = self._events.now() if self._events is not None else None
         # The engine rejects a timestamp older than the last one before any kernel runs (#3).
         outs = self.signal.output_names
+        r0 = self._stream.adjust_state().r if self._watch and self.signal.ir.splits else None
         if outs is None:
             out = self._stream.update(values)
         else:
             out = dict(zip(outs, self._stream.update_all(values)))
         if self._watch:
             st = self._stream.adjust_state()
-            self._watch_row(st, st.d, st.s, values, [out[self.signal.output_names[j]]
+            step = st.s if r0 is None else float(_actions().roll_steps(r0, st.r)[0])  # design 0020, phase 3
+            self._watch_row(st, st.d, step, values, [out[self.signal.output_names[j]]
                                                      for j in self.signal._exposed_outputs()])
         self._row += 1
         if self._events is not None:
@@ -2233,12 +2239,15 @@ class LiveSignal(EventsMixin):
         if self._events is not None:
             cols, tables = self.signal._split_events(cols, single=True)
         arrays, index = self.signal._columns(data, cols)
+        r0 = self._stream.adjust_state().r if self._watch and self.signal.ir.splits else None
         # the engine checks the timestamps continue from the last tick
         out = (self._stream.feed(arrays) if tables is None
                else self._stream.feed(arrays, [("global", tb) for tb in tables]))
         if self._watch:  # design 0020: each row fed, as `update` checks it
             st, exposed = self._stream.adjust_state(), self.signal._exposed_outputs()
-            for r, (d, step) in enumerate(self._stream.adjust_fed):
+            for r, (d, step, roll) in enumerate(self._stream.adjust_fed):
+                if r0 is not None:  # design 0020, phase 3: a broker that splits is exposed to the rolls alone
+                    step, r0 = float(_actions().roll_steps(r0, roll)[0]), roll
                 self._watch_row(st, d, step, [c[r] for c in arrays], [out[j][r] for j in exposed])
         self._row += out.shape[1]
         if tables is not None:
@@ -2246,6 +2255,11 @@ class LiveSignal(EventsMixin):
                 self._log[n] += ticks.prices(arr, ty.tick).tolist() if ty.tick is not None else list(map(float, arr))
             self._sync()
         return out, index, arrays
+
+
+def _actions():
+    from . import actions
+    return actions
 
 
 def signal(fn=None, *, name: str | None = None):

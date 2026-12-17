@@ -424,6 +424,21 @@ def bad_dividends(cash, step, prev) -> np.ndarray:
     return (cash != 0.0) & ~((f > 0.0) & (f < np.inf))
 
 
+def roll_steps(r_before, r_after) -> np.ndarray:
+    """The step a broker that splits (design 0020, phase 3: flag bit 1) is still exposed to on a row: the rolls'
+    alone, ``R`` before the row over ``R`` after it (1 when the product of the rolls didn't move). The broker
+    rescales across a split on its bar (``_split``), so only a roll leaves a position in the old units (W0217)."""
+    r0, r1 = (np.atleast_1d(np.asarray(v, dtype=np.float64)) for v in (r_before, r_after))
+    with np.errstate(all="ignore"):
+        return np.where(r0 == r1, 1.0, r0 / r1)
+
+
+def lane_roll_steps(r) -> np.ndarray:
+    """``roll_steps`` over one lane's rows: ``R`` before the lane's first row is 1."""
+    r = np.asarray(r, dtype=np.float64)
+    return roll_steps(np.r_[1.0, r[:-1]], r)
+
+
 def held_across(step, held) -> np.ndarray:
     """Where a split or roll takes effect on a position or a waiting order (W0217): the row's step (q / roll)
     isn't 1 and the exposure held into the row (``held``: the previous row's, NaN or 0 when there is none) isn't
@@ -441,10 +456,10 @@ def dividend_warning(name: str, what: str) -> str:
 
 def split_warning(name: str, what: str) -> str:
     """W0217's message, for ``what`` ("2 splits or rolls (the first on row 40)", "a split or roll of `X`")."""
-    return (f"W0217: `{name}` held a position, or had an order waiting, across {what}: the broker doesn't adjust "
-            "a position, its stop and target or a waiting order for a split or roll yet (design 0020's phase 3), "
-            "so from that bar its P&L and levels are wrong, and an order sized or priced before it fills in the "
-            "wrong shares; flatten and cancel before the action takes effect, or leave the instrument out")
+    return (f"W0217: `{name}` held a position, or had an order waiting, across {what}: the broker rescales "
+            "across a split on its bar (design 0020), but not across a roll, so from that bar its P&L and levels "
+            "are in the old contract's units, and an order sized or priced before it fills in them; flatten and "
+            "cancel before the roll takes effect, or leave the instrument out")
 
 
 def watch(memo, cash, step, close, exposed) -> tuple:

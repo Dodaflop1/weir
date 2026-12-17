@@ -144,6 +144,40 @@ class HandCases(unittest.TestCase):
         self.assertEqual((r.bars["position"].iloc[3], r.bars["stop"].iloc[3], r.bars["target"].iloc[3]),
                          (250.0, 6.04, 9.48))
 
+    def test_a_three_for_one_on_a_tick_grid(self):
+        # the average is no level: after a 3-for-1 it is a third of a cent off the grid, exact, and the P&L of the
+        # trade comes out of it as from cash; its stop goes back on the grid by direction
+        nan = math.nan
+        df = frame([10.01, 10.01, 3.34, 3.40], go=[1, 0, 0, 0], sl=[9.01, nan, nan, nan], tp=[nan] * 4,
+                   _split=[1, 1, 3, 1])
+        r = run(brackets(size=300, tick=0.01), df)
+        b = r.bars
+        self.assertEqual(b["position"].iloc[2], 900.0)
+        self.assertEqual(b["avg_price"].iloc[2], ((1001 / 3) * 1) / 100)  # 1001 ticks / 3, then to cents
+        self.assertEqual(b["stop"].iloc[2], 3.0)  # 9.01 / 3 = 3.00333..: a long's stop rounds down
+        self.assertAlmostEqual(b["equity"].iloc[2], 10_000.0 + 900 * 3.34 - 300 * 10.01, places=9)
+        self.assertEqual(b["cash"].iloc[2], 10_000.0)
+
+    def test_random_ticked_strategies_rust_equals_python(self):
+        # splits on a cent grid: levels re-rounded, fractional averages, both engines and live bit for bit
+        for seed in range(16):
+            s, df, rng = random_case(500 + seed, tick=0.01)
+            df = df.copy()
+            for col in ("open", "high", "low", "close", "sl", "tp", "lim"):
+                df[col] = np.round(df[col] * 100.0) / 100.0
+            df["_split"] = 1.0
+            for k in sorted(rng.choice(np.arange(2, len(df)), 2, replace=False)):
+                q = [2.0, 3.0, 0.25, 1.0 / 3.0][int(rng.integers(4))]
+                for col in ("open", "high", "low", "close", "sl", "tp", "lim"):
+                    df.loc[k:, col] = np.round(df.loc[k:, col] / q * 100.0) / 100.0
+                df.loc[k, "_split"] = df.loc[k, "_split"] * q
+            r = run(s, df)
+            for engine in ENGINES:
+                live = s.live(engine=engine)
+                rows = [live.update(**{n: float(df[n].iloc[i]) for n, _ in s.inputs}).values for i in range(len(df))]
+                got = np.array([[v[n] for n in s.output_names] for v in rows])
+                self.assertTrue(same(got, r.bars[list(s.output_names)].to_numpy()), (seed, engine))
+
     def test_a_split_while_a_limit_rests(self):
         # a buy limit at 9 rests from bar 0; a 2-for-1 at bar 2 moves it to 4.5, where the bar's low fills it
         def rules(open: Price, high: Price, low: Price, close: Price, go: Ratio, lim: Price) -> Orders:
@@ -194,7 +228,7 @@ def uniform(rng, lo, hi):
     return lo + (hi - lo) * rng.random()
 
 
-def random_case(seed):
+def random_case(seed, tick=None):
     """A strategy whose decisions come from data columns (so they are the same with and without a split) and whose
     levels and sizes scale with the price, and its bars on a 1/64 grid from integer steps."""
     rng = np.random.default_rng(seed)
@@ -221,8 +255,9 @@ def random_case(seed):
     costs = weir.Costs(commission_pct=float(rng.choice([0.0, 0.1])), commission_per_order=float(rng.choice([0, 1])))
     r_stop, r_tp = -float(rng.integers(1, 6)) / 64.0, float(rng.integers(1, 9)) / 64.0
 
-    def rules(open: Price, high: Price, low: Price, close: Price, go: Ratio, out: Bool, sl: Price, tp: Price,
-              lim: Price) -> Orders:
+    P = Price(tick=tick) if tick else Price
+
+    def rules(open: P, high: P, low: P, close: P, go: Ratio, out: Bool, sl: P, tp: P, lim: P) -> Orders:
         if kind == "abs":
             return Orders(entry=go, exit=out, stop=sl, target=tp, frozen=frozen, when_in_position=policy)
         if kind == "from_entry":

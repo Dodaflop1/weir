@@ -54,7 +54,7 @@
 
 use crate::calendar::Timetable;
 use crate::cs::{planted, Bug};
-use crate::kernels::{Overflow, TickScale, NAN, MAX_TICKS};
+use crate::kernels::{fractional, Overflow, TickScale, NAN, MAX_TICKS};
 use crate::snapshot::{Reader, SnapshotError, Writer};
 
 /// The width of `Broker::out`, every output a broker can have at its fixed
@@ -1228,9 +1228,19 @@ impl Broker {
         self.ref_q *= q;
     }
 
+    /// The average price as a level (a breakeven floor, a target pinned at the entry): itself, but on a tick grid
+    /// after a split, where it is a fraction of a tick (design 0020), back on the grid by direction.
+    fn avg_level(&self, up: bool, overflow: &mut Overflow, row: usize) -> f64 {
+        if self.tick.is_some() && fractional(self.avg) {
+            return self.round_level(self.price(self.avg), up, overflow, row);
+        }
+        self.avg
+    }
+
     #[inline]
     fn price(&self, px: f64) -> f64 {
         match &self.tick {
+            Some(tick) if fractional(px) => tick.count_to_price(px), // design 0020: an average after a split
             Some(tick) if !px.is_nan() => tick.ticks_to_price(ticks(px)),
             _ => px,
         }
@@ -1291,9 +1301,14 @@ impl Broker {
     fn floor_level(&self, off: f64, side: f64, overflow: &mut Overflow, row: usize) -> f64 {
         let m = self.mgmt.off_mode;
         if m == 0.0 {
-            self.avg
+            self.avg_level(stop_up(side), overflow, row)
         } else if m == 3.0 {
-            if off.abs() < f64::INFINITY { overflow.checked(ticks(self.avg) + ticks(side * off), row) } else { NAN }
+            if off.abs() < f64::INFINITY {
+                let base = self.avg_level(stop_up(side), overflow, row);
+                overflow.checked(ticks(base) + ticks(side * off), row)
+            } else {
+                NAN
+            }
         } else if m == 2.0 {
             self.level(2.0, off, side, self.avg, stop_up(side), overflow, row)
         } else {
@@ -1428,6 +1443,8 @@ impl Broker {
     fn money_move(&self, q: f64, px: f64) -> f64 {
         let weight = q * self.pv;
         match &self.tick {
+            // design 0020: a fractional average after a split
+            Some(tick) if fractional(self.avg) => tick.money_move_frac(weight, px - self.avg),
             Some(tick) => tick.money_move(weight, ticks(px) - ticks(self.avg)),
             None => weight * (px - self.avg),
         }
@@ -2521,7 +2538,7 @@ impl Broker {
             let trigger = self.level(self.be_mode, be_in, side, self.avg, stop_up(side), overflow, row);
             if if side > 0.0 { l < trigger } else { h > trigger } {
                 // false for a NaN trigger
-                self.target = self.avg;
+                self.target = self.avg_level(target_up(side), overflow, row);
                 self.pinned = true;
             }
         }

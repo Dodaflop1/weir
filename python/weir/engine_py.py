@@ -25,7 +25,7 @@ import numpy as np
 from . import clock
 from . import snapshot as _snap
 from .events import ADJUST
-from .ticks import MAX_TICKS, level_to_ticks, price_to_ticks, ticks_to_price, warn_overflow
+from .ticks import MAX_TICKS, count_to_price, level_to_ticks, price_to_ticks, ticks_to_price, warn_overflow
 
 NAN = float("nan")
 
@@ -3008,7 +3008,7 @@ def _node_fn(op, params, overflow=None):
     if op == "icumsum":
         return IntSum(overflow).step
     if op == "t2p":
-        return lambda x: ticks_to_price(x, *params)
+        return lambda x: count_to_price(x, *params)
     if op == "p2t":
         return lambda x: overflow.checked(price_to_ticks(x, *params))
     return make_stateful(op, params).step
@@ -3185,6 +3185,11 @@ def broker_flags(params) -> int:
 def broker_capacity(params) -> bool:
     """Whether a broker with these params caps its fills by volume (design 0021: flag bit 0)."""
     return bool(broker_flags(params) & FLAG_CAPACITY)
+
+
+def _fractional(x) -> bool:
+    """A finite value that isn't a whole number: on a tick grid, a count that is no tick (design 0020)."""
+    return abs(x) < math.inf and x != math.floor(x)
 
 
 def broker_split(params) -> bool:
@@ -3744,7 +3749,14 @@ class Broker:
             self._init_account([float(x) for x in params[at:at + BLOCK_PARAMS[FLAG_ACCOUNT]]], float(capital))
 
     def _price(self, px):
-        return ticks_to_price(px, *self.tick) if self.tick else px
+        return count_to_price(px, *self.tick) if self.tick else px
+
+    def _avg_level(self, up):
+        """The average price as a level (a breakeven floor, a target pinned at the entry): itself, but on a tick grid
+        after a split, where it is a fraction of a tick (design 0020), back on the grid by direction."""
+        if self.tick and _fractional(self.avg):
+            return self._round_level(self._price(self.avg), up)
+        return self.avg
 
     # --- design 0020, phase 3: a split (§6.3) ------------------------------------------
     def _split_level(self, x, q, up):
@@ -3838,9 +3850,10 @@ class Broker:
         fraction of the average, or whole ticks), on the grid the way a stop rounds; NaN for a NaN offset."""
         m = self.off_mode
         if m == 0.0:
-            return self.avg
+            return self._avg_level(self._stop_up(side))
         if m == 3.0:
-            return NAN if not abs(off) < math.inf else self.overflow.checked(int(self.avg) + int(side * off))
+            return (NAN if not abs(off) < math.inf
+                    else self.overflow.checked(int(self._avg_level(self._stop_up(side))) + int(side * off)))
         if m == 2.0:
             return self._level(2.0, off, side, self.avg, self._stop_up(side))
         return self._round_level(self._price(self.avg) + side * off, self._stop_up(side))
@@ -3887,8 +3900,10 @@ class Broker:
         weight = q * self.pv
         if not self.tick:
             return weight * (px - self.avg)
-        delta = int(px) - int(self.avg)
         p, denom = self.tick
+        if _fractional(self.avg):  # design 0020: a fractional average after a split
+            return (weight * ((px - self.avg) * p)) / denom
+        delta = int(px) - int(self.avg)
         # p and denom are at most 2^53 (W0210): round the integer product once, as the Rust broker does
         return (weight * (delta * p)) / denom
 
@@ -4583,7 +4598,7 @@ class Broker:
             # reached by a fall for a long
             trigger = self._level(self.be_mode, be_in, side, self.avg, self._stop_up(side))
             if (l < trigger) if side > 0.0 else (h > trigger):  # False for a NaN trigger
-                self.target, self.pinned = self.avg, True
+                self.target, self.pinned = self._avg_level(self._target_up(side)), True
         if self.entry_orders:
             # design 0036, §3.3: a resting entry placed at an earlier close ages by one at each close with prices,
             # and is cancelled when its age reaches `expire`; then `cancel` cancels it, before this close's request
@@ -5389,6 +5404,17 @@ class Broker:
 # number of ticks, and `mark`, `fill_price` and `delist_price` are tick counts
 # (the program converts them at its outputs, as for the broker).
 PORTFOLIO = "portfolio"
+PORTFOLIO_FLAG_WORD = 15  # design 0020, phase 3: after the 13 params and the tick pair (0 0 off a grid)
+
+
+def portfolio_flags(params) -> int:
+    """A portfolio's flag word (design 0020, phase 3: design 0022's bits on the `portfolio` line), 0 without one."""
+    return int(params[PORTFOLIO_FLAG_WORD]) if len(params) > PORTFOLIO_FLAG_WORD else 0
+
+
+def portfolio_split(params) -> bool:
+    """Whether a portfolio rescales its lanes across splits (flag bit 1: a per-lane arg, the bar's `_split`)."""
+    return bool(portfolio_flags(params) & FLAG_SPLIT)
 PORTFOLIO_LANE_OUTPUTS = ("units", "mark", "weight", "target", "order", "fill_qty", "fill_price", "fill_cost",
                           "fill_reason", "delist_qty", "delist_price", "delist_cost", "missed")
 PORTFOLIO_ACCOUNT_OUTPUTS = ("equity", "cash", "gross", "net", "turnover", "costs", "borrow", "rebalanced",
@@ -6740,14 +6766,14 @@ class PyStream:
         out = np.empty((len(self.ir.outputs), T))
         pos = [0] * len(ends)
         adjust = self.adjust_state() if self.events is not None else None
-        self.adjust_fed = np.empty((T, 2)) if adjust is not None else None  # design 0020: each row's (D, step)
+        self.adjust_fed = np.empty((T, 3)) if adjust is not None else None  # design 0020: each row's (D, step, R)
         for t in range(T):
             for k, (_, h) in enumerate(ends):
                 pos[k] = self._push_table(k, events[k][1], pos[k], h[t])
             vals = self._run([c[t] for c in columns], [(float(tt[t]), float(h[t])) for tt, h in ends])
             out[:, t] = [vals[o] for o in self.ir.outputs]
             if adjust is not None:
-                self.adjust_fed[t] = (adjust.d, adjust.s)
+                self.adjust_fed[t] = (adjust.d, adjust.s, adjust.r)
         for k in range(len(ends)):
             self._push_table(k, events[k][1], pos[k], math.inf)
         if T:
