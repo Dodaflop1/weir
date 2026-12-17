@@ -80,6 +80,7 @@ class Compatibility(unittest.TestCase):
         now = json.loads(json.dumps(adjusted_rust_compat.digests(), default=lambda v: None if v != v else v))
         # design 0037's account rules (LUC-140), merged since, add their codes' explanations
         account = {f"p1_explain_W0{c}" for c in (236, 237, 238, 239, 958, 959, 960, 961, 962, 963)}
+        account.add("p1_explain_W0219")  # design 0020's phase 3, merged since: a split pushed twice
         self.assertEqual(sorted(set(now) ^ set(before)), sorted(account))
         now = {k: v for k, v in now.items() if k not in account}
         import calendar_fields_compat

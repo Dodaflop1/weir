@@ -301,7 +301,7 @@ class Compatibility(unittest.TestCase):
         account = [f"explain_W0{c}" for c in (236, 237, 238, 239, 958, 959, 960, 961, 962, 963)]
         self.assertEqual(sorted(set(now) - set(before)),
                          sorted(["explain_W0214", "explain_W0215", "explain_W0216", "explain_W0217", "explain_W0218",
-                                 "explain_W0911"] + account))
+                                 "explain_W0219", "explain_W0911"] + account))  # W0219: phase 3
         self.assertEqual(sorted(set(before) - set(now)), [])
         import calendar_fields_compat
         for k, d in before.items():  # LUC-119: a strategy with calendar fields saves as IR 24

@@ -74,6 +74,7 @@ class Compatibility(unittest.TestCase):
     # gain `split_ratio`, W0217 no longer warns for their splits (only rolls), and its explanation says so.
     CHANGED = {**{f"p2_adj_strategy_{i}": {"bars", "live", "trades", "warned", "live_warned"} for i in range(8)},
                "p2_p1_explain_W0217": None}
+    NEW = {"p2_p1_explain_W0219"}  # the one new digest: W0219's explanation (a split pushed twice)
 
     def test_programs_without_the_bit_are_unchanged(self):
         """Every digest recorded on main before phase 3 (``broker_splits_compat.py``): IR versions, saved texts,
@@ -83,7 +84,8 @@ class Compatibility(unittest.TestCase):
         with open(os.path.join(HERE, "fixtures", "broker_splits_compat.json")) as f:
             before = json.load(f)
         now = json.loads(json.dumps(broker_splits_compat.digests(), default=lambda v: None if v != v else v))
-        self.assertEqual(sorted(set(now) ^ set(before)), [])
+        self.assertEqual(sorted(set(now) - set(before)), sorted(self.NEW))
+        self.assertEqual(sorted(set(before) - set(now)), [])
         for k, d in before.items():
             if now[k] == d:
                 continue
