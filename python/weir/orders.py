@@ -3128,8 +3128,13 @@ class Result(Tables):
         self._split = None if split is None else np.asarray(split, dtype=float)
         self.capital = strategy.sleeve if capital is None else capital
         self._prices = prices  # what res.costs() needs of the inputs (``kept_prices``): None for most strategies
-        self.trades, self.open_trade = trades_from_bars(bars, capacity=strategy.capacity is not None,
-                                                        split=self._split)
+        # the calls as before design 0020's phase 3 when nothing splits (tests patch `trades_from_bars`)
+        if self._split is not None:
+            self.trades, self.open_trade = trades_from_bars(bars, capacity=strategy.capacity is not None,
+                                                            split=self._split)
+        else:
+            self.trades, self.open_trade = (trades_from_bars(bars, capacity=True) if strategy.capacity is not None
+                                            else trades_from_bars(bars))
 
     @property
     def equity(self):
