@@ -354,7 +354,21 @@ Each phase is a PR that leaves main green. This design builds after 0020's phase
 
 ## 13. Phase 1 as built
 
-Phase 1 builds §10's item 1 (D1–D4, D6, D8, D11) in the Python engine: `weir.futures` (specs, `listing`, `Chain`, the three rules and the backstop, `ChainStage`), the stage's rolls into 0020's `adjust` kernel, W0240, W0241, W0964–W0966, W0968 and W0969. Nothing changed in Rust, the C API, the broker or the IR versions. What it had to decide, and what it found:
+Phase 1 builds §10's item 1 (D1–D4, D6, D8, D11) in the Python engine: `weir.futures` (specs, `listing`, `Chain`, the three rules and the backstop, `ChainStage`), the stage's rolls into 0020's `adjust` kernel, W0240, W0241, W0964–W0966, W0968 and W0969. Nothing changed in Rust, the C API, the broker or the IR versions.
+
+**Approved by the owner (17 December 2026).** The design left nine phase-1 decisions open. The owner approved all nine as recommended:
+
+1. A futures strategy backtests before phase 2, and W0217 warns when it holds a position or a waiting order across a roll.
+2. `Futures(..., bar=)` is required, and a strategy's own `bar=` must agree with it.
+3. The shipped specs default to `"CMES"`, and `calendar=` takes a `weir.Calendar` in its place.
+4. The first contract held is the first whose backstop cutoff is after the first bar's end.
+5. The spec sets the tick of the raw prices and the point value of every size, and a value that disagrees is W0241.
+6. A roll with no factor puts a NaN ratio into the `adjust` kernel.
+7. `live()`, `save()` and `engine="rust"` refuse a futures program, and each names the phase that adds it.
+8. `actions=` is refused next to a chain.
+9. CME's roll-date convention and open-interest publication time keep the design's defaults, flagged as unverified.
+
+The bullets below give each decision in detail, with what the build found.
 
 - **Compatibility first.** `tests/futures_compat.py` was written and run on main (`112b31b`) before any change. `tests/fixtures/futures_compat.json` holds 2,233 digests: `adjusted_rust_compat`'s (programs that don't adjust on both engines, their compile errors and the `weir explain` texts; adjusting programs' outputs, trades and W0217/W0218 warnings), `account_rules_compat`'s (0016's random strategies, every cost form, margin, financing, calendar strategies, `fresh_compat`'s signals), the TradingView case study's Momentum Sequence strategy in its float and fixed-point forms at NQ's and MNQ's point values on synthetic data, and `contracts(n)` with and without a point value. They are unchanged on both engines: IR versions, saved texts, `to_text()`, fingerprints, outputs, trades and snapshots. The only new entries are the seven new explanations. `weir.research` and `case-studies/bull-flag/` aren't edited.
 - **Declaring futures.** `@signal(futures=...)` and `@strategy(futures=...)` take `wf.Futures(spec, roll=Roll..., bar="1h", calendar=None)`. **`bar=` is on `Futures`, and required**: the rules and the backstop decide on the bar whose end reaches an instant, so the program needs the bar length, as 0037's account rules do. A strategy's own `bar=` must be the same. `with_futures(other)` recompiles the same rules on another spec.
