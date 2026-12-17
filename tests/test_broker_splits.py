@@ -348,6 +348,227 @@ class Invariance(unittest.TestCase):
                 self.assertTrue(same(np.asarray(rows)[:, :back.shape[1]], back), (seed, engine))
 
 
+# --- snapshots, causality and live's derived `_split` -------------------------------------------------------------
+class Snapshots(unittest.TestCase):
+    def test_a_restore_across_a_split_continues_bit_for_bit(self):
+        # a snapshot taken before or after a split, restored in either engine, continues as the uninterrupted run;
+        # a capacity broker's pending factor of the open reference is in it too
+        def capped(open: Price, high: Price, low: Price, close: Price, volume: weir.Volume, go: Ratio) -> Orders:
+            return Orders(entry=go, stop=from_entry(-0.03))
+        cap = Strategy(capped, "capped", size=weir.percent_of_equity(80), splits=True,
+                       capacity=weir.Capacity(max_participation=0.05))
+        for seed in range(12):
+            s, df, rng = random_case(300 + seed)
+            df = planted(df, int(rng.integers(3, len(df) - 3)), [2.0, 3.0, 0.25][seed % 3])
+            if seed % 3 == 0:
+                s, df = cap, df.assign(volume=rng.integers(1_000, 20_000, len(df)).astype(float))
+            names = [n for n, _ in s.inputs]
+            rows = [{n: float(df[n].iloc[i]) for n in names} for i in range(len(df))]
+            want = s.backtest(df).bars[list(s.output_names)].to_numpy()
+            k = int(rng.integers(1, len(df) - 1))
+            for a, b in [(x, y) for x in ENGINES for y in ENGINES]:
+                live = s.live(engine=a)
+                got = [list(live.update(**r).values.values()) for r in rows[:k]]
+                live = weir.load_state(s, live.state_bytes(), engine=b)
+                got += [list(live.update(**r).values.values()) for r in rows[k:]]
+                got = np.asarray(got)[:, [s.bar_columns.index(n) for n in s.output_names]]
+                self.assertTrue(same(got, want), (seed, a, b, k))
+
+
+class Causality(unittest.TestCase):
+    def test_a_later_split_changes_nothing_before_it(self):
+        for seed in range(20):
+            s, df, rng = random_case(400 + seed)
+            k = int(rng.integers(3, len(df) - 3))
+            base = run(s, df.assign(_split=1.0)).bars[list(s.output_names)].to_numpy()
+            later = run(s, planted(df, k, [2.0, 3.0, 0.5][seed % 3])).bars[list(s.output_names)].to_numpy()
+            self.assertTrue(same(base[:k], later[:k]), seed)
+
+    def test_an_action_after_a_row_changes_nothing_up_to_it(self):
+        # derived from the actions table: adding a split effective after row k, announced at any time, even before
+        # k, leaves rows up to k unchanged (the broker reads `_split` on its own bar only)
+        @weir.strategy(size=weir.units(100), splits=True)
+        def s(open: Price, high: Price, low: Price, close: Price, go: Ratio) -> Orders:
+            return Orders(entry=go, stop=close * 0.9)
+        idx = pd.date_range("2026-01-05", periods=30, freq="1D", tz="UTC")
+        rng = np.random.default_rng(1)
+        c = np.round(20 + np.cumsum(rng.integers(-8, 9, 30)) / 16.0, 4)
+        df = pd.DataFrame({"open": c, "high": c + 0.25, "low": c - 0.25, "close": c,
+                           "go": (rng.random(30) < 0.3).astype(float)}, index=idx)
+        none = pd.DataFrame({"effective": [], "kind": [], "value": []})
+        base = s.backtest(df, actions=none).bars[list(s.output_names)].to_numpy()
+        for k in (5, 12, 20):
+            acts = pd.DataFrame({"effective": [idx[k + 1]], "kind": ["split"], "value": [2.0],
+                                 "announced": [idx[0]]})
+            got = s.backtest(df, actions=acts).bars[list(s.output_names)].to_numpy()
+            self.assertTrue(same(got[:k + 1], base[:k + 1]), k)
+            self.assertFalse(same(got, base), k)
+
+
+class LiveDerivation(unittest.TestCase):
+    """Live derives `_split` from the actions pushed when an update leaves it out (D7), and logs what it used."""
+
+    @staticmethod
+    def case(stop=True):
+        @weir.strategy(size=weir.units(100), splits=True)
+        def s(t: weir.Time, open: Price, high: Price, low: Price, close: Price, go: Ratio) -> Orders:
+            return Orders(entry=go, stop=close * 0.9 if stop else None)
+        idx = pd.date_range("2026-01-05", periods=12, freq="1D", tz="UTC")
+        c = np.array([10.0] * 6 + [5.0] * 6)
+        df = pd.DataFrame({"t": idx, "open": c, "high": c, "low": c, "close": c, "go": [1.0] + [0.0] * 11},
+                          index=idx)
+        acts = pd.DataFrame({"effective": [idx[6]], "kind": ["split"], "value": [2.0]})
+        return s, df, idx, acts
+
+    def test_pushed_before_its_bar(self):
+        s, df, idx, acts = self.case()
+        want = s.backtest(df, actions=acts).bars
+        for engine in ENGINES:
+            live = s.live(engine=engine)
+            out = []
+            for i in range(len(df)):
+                if i == 2:
+                    live.event("actions", known_at=idx[2], effective=idx[6], split=2.0)
+                r = df.iloc[i]
+                out.append(live.update(t=idx[i], open=r.open, high=r.high, low=r.low, close=r.close,
+                                       go=r.go).values["position"])
+            self.assertEqual(out, want["position"].tolist(), engine)
+            self.assertEqual(out[5:7], [100.0, 200.0])
+
+    def test_pushed_late_splits_on_the_next_row(self):
+        # pushed after its bar, the split comes a row late (W0917); without a stop, as the stop at $9 would fill at
+        # the split's $5 open in the old shares, which is what passing `_split` on its bar avoids
+        s, df, idx, acts = self.case(stop=False)
+        live = s.live()
+        out = []
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always", WeirWarning)
+            for i in range(len(df)):
+                if i == 8:
+                    live.event("actions", known_at=idx[8], effective=idx[6], split=2.0)
+                r = df.iloc[i]
+                out.append(live.update(t=idx[i], open=r.open, high=r.high, low=r.low, close=r.close,
+                                       go=r.go).values["position"])
+        self.assertEqual(out[7:10], [100.0, 200.0, 200.0])  # the next update after the push
+        self.assertTrue(any("W0917" in str(x.message) for x in w))
+
+    def test_a_panel_and_a_portfolio(self):
+        s, df, idx, acts = self.case()
+        sl = weir.strategy(size=weir.units(100), splits=True, sleeves=2)(s.fn)
+        long = pd.concat([df.assign(instrument=n) for n in ("A", "B")]).set_index("instrument", append=True)
+        long = long.sort_index()
+        acts_b = acts.assign(instrument="B")
+        want = sl.backtest(long, actions=acts_b).bars
+        live = sl.live(universe=["A", "B"])
+        live.event("actions", "B", known_at=idx[1], effective=idx[6], split=2.0)
+        for i in range(len(df)):
+            r = {c: float(df[c].iloc[i]) for c in ("open", "high", "low", "close", "go")}
+            live.update(idx[i], {"A": {**r, "t": idx[i]}, "B": {**r, "t": idx[i]}})
+        got = live.log
+        self.assertEqual(got["_split"].tolist().count(2.0), 1)
+        self.assertTrue(same(sl.backtest(got).bars[list(sl.output_names)].to_numpy(),
+                             want[list(sl.output_names)].to_numpy()))
+
+        @weir.portfolio(capital=10_000.0, cash_buffer=0.0, splits=True)
+        def pf(open: Price, close: Price) -> weir.Weights:
+            return weir.Weights(0.5)
+        pwant = pf.backtest(long[["open", "close"]], actions=acts_b).bars
+        plive = pf.live(universe=["A", "B"])
+        plive.event("actions", "B", known_at=idx[1], effective=idx[6], split=2.0)
+        for i in range(len(df)):
+            r = {"open": float(df["open"].iloc[i]), "close": float(df["close"].iloc[i])}
+            plive.update(idx[i], {"A": r, "B": r})
+        self.assertTrue(same(pf.backtest(plive.log).bars.to_numpy(dtype=float), pwant.to_numpy(dtype=float)))
+
+
+# --- the replay matcher (0014 §6) learns splits --------------------------------------------------------------------
+def naive_replay_splits(df, steps, adv, split):
+    """``test_orders.naive_replay`` with splits, written from §6.3 alone: on a split bar, before the bar, every
+    working order's price is divided by its ``q`` (the position's side doesn't change, and a trade's entry stays in
+    its own prices)."""
+    from test_orders import tv_polyline
+    o, h, l, c = (df[k].to_numpy() for k in ("open", "high", "low", "close"))
+    working, side, cur, trades = [], 0, None, []
+
+    def close(t, px, why):
+        nonlocal side, cur
+        trades.append((*cur, t, px - side * adv, why))
+        side, cur = 0, None
+
+    def reached(x, at):
+        sells_low = (x["type"] == "stop") == (x["side"] < 0)
+        return at <= x["price"] if sells_low else at >= x["price"]
+
+    def first_hit(path, orders):
+        hit = next(((path[0], x) for x in orders if reached(x, path[0])), None)
+        for a, b in zip(path, path[1:]):
+            if hit:
+                break
+            crossing = [(abs(x["price"] - a), x) for x in orders if min(a, b) <= x["price"] <= max(a, b) and reached(x, b)]
+            if crossing:
+                x = min(crossing, key=lambda d: d[0])[1]
+                hit = (x["price"], x)
+        return hit
+
+    for t in range(len(o)):
+        if split[t] != 1.0:
+            working = [{**x, "price": x["price"] / split[t]} if x["type"] != "market" else x for x in working]
+        if np.isnan([o[t], h[t], l[t], c[t]]).any():
+            continue
+        path = tv_polyline(o[t], h[t], l[t], c[t])
+        market = [x for x in working if x["type"] == "market"]
+        if market and market[0]["reason"] == "entry":
+            if side:
+                close(t, o[t], "reverse")
+            side = market[0]["side"]
+            cur = (t, side, o[t] + side * adv)
+        elif market:
+            close(t, o[t], "exit")
+        elif working and not side:
+            hit = first_hit(path, [x for x in working if x["reason"] == "entry"])
+            if hit:
+                side = hit[1]["side"]
+                cur = (t, side, hit[0] + side * adv)
+        elif working and side:
+            hit = first_hit(path, [x for x in working if x["reason"] != "entry"])
+            if hit:
+                close(t, hit[0], hit[1]["reason"])
+        if steps[t].on_close and side:
+            close(t, c[t], "close")
+        working = steps[t].intents
+    return trades
+
+
+class Replay(unittest.TestCase):
+    def test_live_intents_replay_the_backtest_trades_across_splits(self):
+        from test_orders import ohlc, random_strategy
+        n = held = 0
+        for seed in range(16):
+            s0 = random_strategy(seed)
+            if s0.size.mode == 3.0:  # risk sizing can refuse an entry (zero distance); not modelled there either
+                continue
+            s = Strategy(s0.fn, s0.name + "_splits", size=s0.size, costs=s0.costs, capital=s0.capital, splits=True)
+            df = ohlc(T=800, seed=900 + seed).iloc[:, :4].copy()
+            rng = np.random.default_rng(seed)
+            df["_split"] = 1.0
+            for k in sorted(rng.choice(np.arange(50, len(df)), 4, replace=False)):
+                q = float(rng.choice([2.0, 0.5, 4.0]))  # exact: the matcher divides as the broker does
+                df.iloc[k:, :4] = df.iloc[k:, :4] / q
+                df.iloc[k, 4] = q
+            for engine in ENGINES:
+                live = s.live(engine=engine)
+                steps = [live.update(**{c: float(df[c].iloc[i]) for c in df.columns}) for i in range(len(df))]
+                got = naive_replay_splits(df, steps, s.costs.slippage + s.costs.half_spread, df["_split"].to_numpy())
+                t = s.backtest(df, engine=engine).trades
+                want = list(zip(t.entry_bar, t.side, t.entry_price, t.exit_bar, t.exit_price, t.reason))
+                with self.subTest(seed=seed, engine=engine):
+                    self.assertEqual(got, want)
+                n += len(want)
+                held += int((t.split_ratio != 1.0).sum())
+        self.assertGreater(n, 100)
+        self.assertGreater(held, 10)
+
+
 # --- the portfolio broker (design 0015) across splits ---------------------------------------------------------------
 def pf_panel(seed, ticked=False):
     """Two to four instruments on a daily panel, prices on a 1/64 grid from integer steps, a lot column."""
