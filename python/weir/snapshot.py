@@ -162,6 +162,10 @@ class Writer:
         """A float as its bits: NaN payloads and ``-0.0`` survive."""
         self.out += _F64.pack(v)
 
+    def bytes(self, b: bytes) -> None:
+        """Raw bytes (design 0020's splits memo: its length is written first)."""
+        self.out += bytes(b)
+
     def f64s(self, values) -> None:
         """A buffer: its length, then its values."""
         self.u64(len(values))
@@ -239,6 +243,10 @@ class Reader:
 
     def f64(self) -> float:
         return _F64.unpack(self._take(8))[0]
+
+    def bytes(self, n: int) -> bytes:
+        """``n`` raw bytes (a length read first with ``len(1)``)."""
+        return bytes(self._take(n))
 
     def f64s(self, n: int) -> list:
         """A buffer written by ``Writer.f64s`` whose length the program gives

@@ -335,11 +335,16 @@ static void splits(void) {
     c = NULL;
     for (r = 0; r < rows; r++) {
         if (r == rows / 2) {
+            /* the splits memo (opaque bytes a live process keeps) travels with the snapshot */
+            CHECK(weir_stream_set_split_memo(s, (const uint8_t *)"{\"n\":0}", 7) == 0, "v18_splits: set the memo");
             snap = take_snapshot(s, &len);
             CHECK(snap != NULL, "v18_splits: a snapshot");
             if (snap) {
+                uint8_t memo[16];
                 c = weir_stream_restore(p, snap, len, NULL);
                 CHECK(c != NULL, "v18_splits: restore: %s", weir_last_error());
+                CHECK(c == NULL || (weir_stream_split_memo(c, memo, sizeof memo) == 7 && memcmp(memo, "{\"n\":0}", 7) == 0),
+                      "v18_splits: the restored memo");
                 free(snap);
             }
             if (c) {

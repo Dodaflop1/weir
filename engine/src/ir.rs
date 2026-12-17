@@ -438,6 +438,31 @@ fn save_op(op: &Op, w: &mut Writer) {
 }
 
 /// Load what `save_ops` wrote into `ops`, a fresh copy of the same program's nodes.
+/// Whether a program's broker or portfolio rescales across splits (design 0020, phase 3: flag bit 1); its streams'
+/// snapshots then end with the splits memo (`TAG_SPLITS`).
+pub(crate) fn splits(ops: &[Op]) -> bool {
+    ops.iter().any(|op| matches!(op, Op::Broker(b) if b.splits()) || matches!(op, Op::Portfolio(p) if p.splits()))
+}
+
+/// The tag of a splits memo in a snapshot (design 0020, phase 3): what a live process derives a bar's `_split` from
+/// (Weir's Python package writes it, as opaque bytes), after everything else.
+pub(crate) const TAG_SPLITS: u8 = 48;
+
+/// Write a program's splits memo (`splits`): its tag, length and bytes.
+pub(crate) fn save_splits_memo(memo: &[u8], w: &mut Writer) {
+    w.u8(TAG_SPLITS);
+    w.usize(memo.len());
+    w.bytes(memo);
+}
+
+/// Read a splits memo written by `save_splits_memo`.
+pub(crate) fn load_splits_memo(r: &mut Reader) -> Result<Vec<u8>, SnapshotError> {
+    let tag = r.u8()?;
+    r.check(tag == TAG_SPLITS, "a splits memo's tag is missing")?;
+    let n = r.len(1)?;
+    Ok(r.bytes(n)?.to_vec())
+}
+
 pub(crate) fn load_ops(ops: &mut [Op], r: &mut Reader) -> Result<(), SnapshotError> {
     for op in ops {
         let found = r.u8()?;

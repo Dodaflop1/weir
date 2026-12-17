@@ -2107,9 +2107,11 @@ class LiveSignal(EventsMixin):
         self._row = 0
         self._events = None
         self._watch = signal.ir.adjusted  # design 0020: the runtime checks, on each row (W0217, W0218)
+        self._log = None
         if signal.event_inputs:  # design 0023, phase 2: events between updates, and a log that replays them
             from .live import LiveEvents
             self._events = LiveEvents(signal, clock)
+        if signal.event_inputs or signal.ir.splits:  # design 0020, phase 3: the `_split` each row used, replayable
             self._log = {n: [] for n in self._names}
 
     def update(self, *values, **named):
@@ -2149,9 +2151,10 @@ class LiveSignal(EventsMixin):
             self._watch_row(st, st.d, step, values, [out[self.signal.output_names[j]]
                                                      for j in self.signal._exposed_outputs()])
         self._row += 1
-        if self._events is not None:
+        if self._log is not None:
             for n, v in zip(self._names, logged):
                 self._log[n].append(float(v))
+        if self._events is not None:
             self._sync()
             self._contract(now)
         return out
@@ -2194,11 +2197,13 @@ class LiveSignal(EventsMixin):
 
     @property
     def log(self):
-        """A signal with an event input: every tick fed so far, as a pandas DataFrame with a column per input
-        (a timestamp in microseconds, a ticked price as given); ``signal.backtest(live.log, **live.event_log)``
-        reproduces every output bit for bit. It grows with every tick: the replay needs all of it."""
+        """A signal with an event input, or a strategy whose broker splits (design 0020, phase 3, with the ``_split``
+        each row used): every tick fed so far, as a pandas DataFrame with a column per input (a timestamp in
+        microseconds, a ticked price as given); ``signal.backtest(live.log, **live.event_log)`` reproduces every
+        output bit for bit. It grows with every tick: the replay needs all of it."""
         import pandas as pd
-        self._need_events()
+        if self._log is None:
+            self._need_events()
         return pd.DataFrame({n: np.array(v, dtype=np.float64) for n, v in self._log.items()})
 
     def warmup(self, data=None, **cols):
@@ -2250,9 +2255,10 @@ class LiveSignal(EventsMixin):
                     step, r0 = float(_actions().roll_steps(r0, roll)[0]), roll
                 self._watch_row(st, d, step, [c[r] for c in arrays], [out[j][r] for j in exposed])
         self._row += out.shape[1]
-        if tables is not None:
+        if self._log is not None:
             for (n, ty), arr in zip(self.signal.inputs, arrays):
                 self._log[n] += ticks.prices(arr, ty.tick).tolist() if ty.tick is not None else list(map(float, arr))
+        if tables is not None:
             self._sync()
         return out, index, arrays
 

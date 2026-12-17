@@ -52,6 +52,16 @@ _EVENT_REVISION, _EVENT_ROW, _GLOBAL_EVENT_ROWS, _LISTING, _EVENT_PERIOD = 17, 1
 _ACTIONS_FULL = 23  # design 0020 (`WEIR_TICK_ACTIONS_FULL`); `actions.validate` refuses an invalid action (24) first
 
 
+def _read_memo(get) -> bytes:
+    """A stream's splits memo (design 0020): its length, then its bytes."""
+    n = get(None, 0)
+    if not n:
+        return b""
+    buf = ctypes.create_string_buffer(n)
+    get(buf, n)
+    return buf.raw[:n]
+
+
 class _AdjustState:
     """A Rust stream's adjust kernel as the live checks read it (design 0020; ``engine_py.AdjustState``'s fields):
     ``d`` and ``s`` from the last update, ``prev`` and ``exposed`` the checks' memory, written back into the engine
@@ -278,6 +288,11 @@ def _declare_events(lib) -> None:
         "weir_panel_stream_reserve_actions": ([v, sz], i32),
         "weir_panel_stream_adjust_state": ([v, sz, _dptr, sz], i32),
         "weir_panel_stream_set_adjust_memo": ([v, sz, d, d], i32),
+        # design 0020, phase 3: the splits memo snapshots keep
+        "weir_stream_split_memo": ([v, ctypes.c_char_p, sz], sz),
+        "weir_stream_set_split_memo": ([v, ctypes.c_char_p, sz], i32),
+        "weir_panel_stream_split_memo": ([v, ctypes.c_char_p, sz], sz),
+        "weir_panel_stream_set_split_memo": ([v, ctypes.c_char_p, sz], i32),
         "weir_stream_push_event_raw": ([v, sz, d, _dptr, sz, i32, u64p, ip], i32),
         "weir_stream_reserve_events": ([v, sz, sz], i32),
         "weir_stream_events_taken": ([v, sz, ep, sz, _dptr, sz], sz),
@@ -703,6 +718,15 @@ class RustStream:
     def event_end(self) -> float:
         return self._lib.weir_stream_event_end(self._h)
 
+    @property
+    def split_memo(self) -> bytes:
+        """Design 0020, phase 3: the splits memo snapshots keep (``PyStream.split_memo``)."""
+        return _read_memo(lambda buf, n: self._lib.weir_stream_split_memo(self._h, buf, n))
+
+    @split_memo.setter
+    def split_memo(self, memo: bytes) -> None:
+        self._lib.weir_stream_set_split_memo(self._h, memo, len(memo))
+
     def adjust_state(self):
         """Design 0020: the adjust kernel after the last update (``PyStream.adjust_state``), or None."""
         if not self._lib.weir_stream_adjust_state(self._h, None, 0):
@@ -914,6 +938,15 @@ class RustPanelStream:
     @property
     def event_end(self) -> float:
         return self._lib.weir_panel_stream_event_end(self._h)
+
+    @property
+    def split_memo(self) -> bytes:
+        """Design 0020, phase 3: the splits memo snapshots keep (``PyPanelStream.split_memo``)."""
+        return _read_memo(lambda buf, n: self._lib.weir_panel_stream_split_memo(self._h, buf, n))
+
+    @split_memo.setter
+    def split_memo(self, memo: bytes) -> None:
+        self._lib.weir_panel_stream_set_split_memo(self._h, memo, len(memo))
 
     def adjust_state(self, lane):
         """Design 0020: lane ``lane``'s adjust kernel after the last update (``PyPanelStream.adjust_state``)."""

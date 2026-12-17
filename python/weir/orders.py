@@ -2011,6 +2011,11 @@ def delisting_wins(delist: Expr, rule: Expr) -> Expr:
 
 # --- design 0020, phase 3: the `_split` input of a broker or portfolio that splits ---------------------------------
 SPLIT_INPUT = "_split"
+class MissingActionsError(ValueError):
+    """A strategy or portfolio whose broker splits (design 0020) has no ``_split`` to read: neither the column nor
+    ``actions=`` to derive it from (live: neither ``_split=`` nor the bar's time)."""
+
+
 SPLIT_NEEDED = ("pass `actions=`, the table of splits (`weir.actions`; an empty table if there are none), or a "
                 "`_split` column: q new shares per old on the bar where a split takes effect, 1 elsewhere")
 
@@ -2055,7 +2060,7 @@ def split_single(prog, data, cols) -> dict:
     if _split_given(data, cols):
         return out
     if table is None:
-        raise KeyError(f"`{prog.name}` rescales across splits (design 0020): {SPLIT_NEEDED}")
+        raise MissingActionsError(f"`{prog.name}` rescales across splits (design 0020): {SPLIT_NEEDED}")
     from . import actions
     ev = _quiet_events(table)
     t = _bar_times_us(prog, data, cols)
@@ -2064,8 +2069,9 @@ def split_single(prog, data, cols) -> dict:
     return {**out, SPLIT_INPUT: q}
 
 
-def _bar_times_us(prog, data, cols) -> np.ndarray:
-    """The bars' times in µs, for deriving ``_split``: the frame's DatetimeIndex, else a ``Time`` input."""
+def _bar_times_us(prog, data, cols, required=True):
+    """The bars' times in µs, for deriving ``_split``: the frame's DatetimeIndex, else a ``Time`` input (None when
+    there is neither and not ``required``)."""
     import pandas as pd
     from . import clock
     index = getattr(data, "index", None)
@@ -2077,6 +2083,8 @@ def _bar_times_us(prog, data, cols) -> np.ndarray:
             col = cols[n] if n in cols else (data[n] if _has_column(data, n) else None)
             if col is not None:
                 return np.asarray(clock.to_us(frames.time_values(col), n), dtype=np.float64)
+    if not required:
+        return None
     raise ValueError(f"`{prog.name}` derives `_split` from `actions=` on the bars' times: pass a frame indexed by "
                      "time (a DatetimeIndex) or with a `Time` input, or give the `_split` column")
 
@@ -2095,7 +2103,7 @@ def split_panel(prog, data, cols) -> dict:
     if _split_given(data, cols):
         return out
     if table is None:
-        raise KeyError(f"`{prog.name}` rescales across splits (design 0020): {SPLIT_NEEDED}")
+        raise MissingActionsError(f"`{prog.name}` rescales across splits (design 0020): {SPLIT_NEEDED}")
     prog._split_table = table
     return out
 
@@ -2131,15 +2139,15 @@ def check_split(prog, layout) -> None:
     q = np.asarray(layout.arrays[names.index(SPLIT_INPUT)], dtype=np.float64)
     bad = np.flatnonzero(~(np.isfinite(q) & (q > 0.0)))
     if len(bad):
-        raise ValueError(f"`_split` at row {int(bad[0])} is {q[bad[0]]!r}: a split is q new shares per old, finite "
-                         "and above 0, and 1 on a bar without one")
+        raise ValueError(f"`_split` at row {int(bad[0])} is {float(q[bad[0]])}: a split is q new shares per old, "
+                         "finite and above 0, and 1 on a bar without one")
 
 
 def live_splits(live):
     """A live object's ``weir.live.LiveSplits`` (design 0020, phase 3), made on first use."""
     if getattr(live, "_splits", None) is None:
         from .live import LiveSplits
-        live._splits = LiveSplits()
+        live._splits = LiveSplits(live._stream)  # a restored stream's memo, if any
     return live._splits
 
 
@@ -2153,9 +2161,9 @@ def live_split_time(prog, named, required=True):
     if "t" in named:
         return _us(named["t"], "t")
     if required:
-        raise KeyError(f"`{prog.name}` rescales across splits (design 0020): pass `_split=` (q on a split bar, 1 "
-                       "elsewhere) to each update, or give it the bar's time (`t=`, or a `Time` input) and push the "
-                       "actions with `live.event(\"actions\", ...)`")
+        raise MissingActionsError(f"`{prog.name}` rescales across splits (design 0020): pass `_split=` (q on a split "
+                                  "bar, 1 elsewhere) to each update, or give it the bar's time (`t=`, or a `Time` "
+                                  "input) and push the actions with `live.event(\"actions\", ...)`")
     return None
 
 
@@ -3688,11 +3696,41 @@ class LiveStrategy(LiveSignal):
         live_splits(self).push(None, known_at, f["effective"], f["split"], f["cash"], f["roll"], "actions",
                                checked=adjusted)
 
+    def _warmup_splits(self, data, cols) -> dict:
+        """``cols`` for a warmup of a strategy whose broker splits (design 0020): the data's ``_split`` if it has one;
+        else each row's from the actions table, through this live object's ``LiveSplits`` (its pending actions
+        first, then the table's, as ``weir.actions.split_rows`` derives a backtest's: the first row absorbs, an
+        action on a missing bar folds into the next row), whose state then continues after the last row: the
+        table's later actions stay pending. A strategy that doesn't adjust takes the table only for this."""
+        s = self.signal
+        table = cols.get("actions")
+        out = split_bar_cols(s, cols)
+        if table is not None and not s.ir.adjusted:
+            from . import actions
+            actions.events(table)  # the checks and W0911, once
+        if _split_given(data, cols):
+            t = _bar_times_us(s, data, cols, required=False)
+            if t is not None and len(t):
+                live_splits(self).commit(None, float(t[-1]))
+            return out
+        if table is None:
+            raise MissingActionsError(f"`{s.name}` rescales across splits (design 0020): {SPLIT_NEEDED}")
+        t = _bar_times_us(s, data, cols)
+        ev = _quiet_events(table)
+        sp = live_splits(self)
+        sp.seed(None, np.asarray(ev["effective"], dtype=np.float64), np.asarray(ev["split"], dtype=np.float64),
+                -math.inf)
+        q = np.ones(len(t))
+        for i, ti in enumerate(t):
+            q[i] = sp.peek(None, float(ti))
+            sp.commit(None, float(ti))
+        return {**out, SPLIT_INPUT: q}
+
     def warmup(self, data=None, **cols) -> Result:
         """Feed history bar by bar; returns the same ``Result`` a backtest would."""
         s = self.signal
-        if s.splits and not s.ir.adjusted:  # design 0020: `_split` from `actions=`, as a backtest derives it
-            cols = split_single(s, data, cols)
+        if s.splits:  # design 0020: `_split` from `actions=`, as a backtest derives it, continuing this live object
+            cols = self._warmup_splits(data, cols)
         seed = _Seed.of(s, self._stream) if _keeps_prices(s) else None  # the state this warmup starts from
         out, index, arrays = self._feed(data, cols)
         prices = kept_prices(s, dict(zip([n for n, _ in s.inputs], arrays)),

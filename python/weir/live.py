@@ -389,13 +389,40 @@ class LiveSplits:
     the bar's ``_split`` when an update leaves it out (D7): the product of the ``q`` of the actions pushed so far,
     announced or not, effective after the instrument's previous row and at or before this one, in order of
     ``effective`` then of the pushes, as ``weir.actions.split_rows`` derives a backtest's column. An instrument's
-    first row absorbs what is effective at or before it. They are kept in Python: a live object restored from a
-    snapshot derives from the actions pushed after the restore (pass ``_split`` on ``update`` otherwise)."""
+    first row absorbs what is effective at or before it. Its state is the stream's splits memo (``stream``'s
+    ``split_memo``, written on every change), so snapshots keep it and a restored live object goes on deriving from
+    the actions pushed before the snapshot, in either engine."""
 
-    def __init__(self):
+    def __init__(self, stream=None):
         self.pending: dict = {}  # instrument (None for one) -> [(effective µs, push order, q)]
         self.prev: dict = {}     # instrument -> the time of its last row
         self._n = 0
+        self._stream = stream
+        memo = stream.split_memo if stream is not None else b""
+        if memo:
+            self._load(memo)
+
+    # --- the memo: JSON, instruments by name (null for one), times in µs, every float exact ------------------------
+    def _dump(self) -> None:
+        if self._stream is None:
+            return
+        import json
+        state = {"n": self._n,
+                 "pending": [[k, e, s, q] for k, acts in self.pending.items() for e, s, q in acts],
+                 "prev": [[k, t] for k, t in self.prev.items()]}
+        self._stream.split_memo = json.dumps(state, separators=(",", ":")).encode()
+
+    def _load(self, memo: bytes) -> None:
+        import json
+        from .snapshot import CorruptSnapshotError
+        try:
+            state = json.loads(memo.decode())
+            self._n = int(state["n"])
+            for k, e, s, q in state["pending"]:
+                self.pending.setdefault(k, []).append((float(e), int(s), float(q)))
+            self.prev = {k: float(t) for k, t in state["prev"]}
+        except (ValueError, KeyError, TypeError, UnicodeDecodeError) as err:
+            raise CorruptSnapshotError(0, f"the splits memo isn't readable ({err})") from None
 
     def push(self, instrument, known_at, effective, split, cash, roll, label, checked=False) -> None:
         """One action. ``checked``: the engine's event input has already parsed and checked it."""
@@ -416,6 +443,16 @@ class LiveSplits:
                           "`_split=` on the split's own update to split on its bar)", _warning(), stacklevel=4)
         self.pending.setdefault(instrument, []).append((eff, self._n, q))
         self._n += 1
+        self._dump()
+
+    def seed(self, instrument, effective, split, after) -> None:
+        """Actions of a warmup's table not yet applied: those effective after ``after`` (the instrument's last row
+        fed), kept as if pushed, in the table's order."""
+        for e, q in zip(effective, split):
+            if e > after and q != 1.0:
+                self.pending.setdefault(instrument, []).append((float(e), self._n, float(q)))
+                self._n += 1
+        self._dump()
 
     def peek(self, instrument, t_us) -> float:
         """The ``_split`` of ``instrument``'s row at ``t_us``, without committing it: every split pushed and not yet
@@ -434,6 +471,7 @@ class LiveSplits:
         self.prev[instrument] = t_us
         if instrument in self.pending:
             self.pending[instrument] = [a for a in self.pending[instrument] if a[0] > t_us]
+        self._dump()
 
 
 def _time_type():
@@ -1028,8 +1066,26 @@ class SplitsMixin:
 
     def _live_splits(self) -> "LiveSplits":
         if getattr(self, "_splits", None) is None:
-            self._splits = LiveSplits()
+            self._splits = LiveSplits(self._stream)  # a restored stream's memo, if any
         return self._splits
+
+    def _feed(self, data, events=None):
+        """``LivePanel._feed``; with splits and an actions table but no ``_split`` column, the table's actions are
+        kept first (``LiveSplits.seed``), so each row's ``_split`` is the backtest's (``weir.actions.split_rows``),
+        and the ones after the last row stay pending; a strategy that doesn't adjust takes the table only for it."""
+        from .orders import SPLIT_INPUT, _quiet_events
+        events = dict(events or {})
+        if self.signal.splits and "actions" in events and SPLIT_INPUT not in getattr(data, "columns", ()):
+            table = events["actions"] if self.signal.ir.adjusted else events.pop("actions")
+            ev = _quiet_events(table)
+            eff = np.asarray(ev["effective"], dtype=np.float64)
+            q = np.asarray(ev["split"], dtype=np.float64)
+            insts = ev["instrument"].to_numpy() if "instrument" in ev else None
+            sp = self._live_splits()
+            for inst in ([None] if insts is None else _pandas().unique(insts)):
+                mine = np.ones(len(eff), dtype=bool) if insts is None else insts == inst
+                sp.seed(inst, eff[mine], q[mine], -math.inf)
+        return super()._feed(data, events)
 
     def event(self, name, instrument=None, /, *, known_at, period=None, revision=None, **fields) -> None:
         """``LivePanel.event``; for a strategy or portfolio whose broker splits (design 0020), an ``"actions"`` push is also kept

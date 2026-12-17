@@ -1098,6 +1098,12 @@ impl Broker {
         })
     }
 
+    /// Whether it rescales across splits (flag bit 1, design 0020 phase 3).
+    #[inline]
+    pub(crate) fn splits(&self) -> bool {
+        self.split
+    }
+
     /// The node indices it reads, in the file's order: 11, then each set bit's.
     #[inline]
     pub(crate) fn args(&self) -> &[usize] {

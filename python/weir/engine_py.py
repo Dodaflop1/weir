@@ -6185,6 +6185,19 @@ TAG_SCAN, TAG_BROKER, TAG_ACCOUNT, TAG_PORTFOLIO, TAG_TF = 40, 41, 42, 43, 44
 TAG_EVENTS = 45  # an event input's live state (design 0023, D11): not a node, it follows the nodes
 TAG_PERIODS = 46  # `evper`: the per-period ring of `first`, `latest` and `period_ago` (design 0023, §3.5)
 TAG_ADJUST = 47  # the adjust kernel's state, after its event cursor's (design 0020, §6.4)
+TAG_SPLITS = 48  # the splits memo of a program whose broker splits (design 0020, phase 3), after the event inputs
+
+
+def _save_splits_memo(memo, w) -> None:
+    """Rust's ``ir::save_splits_memo``: the tag, the length, the bytes."""
+    w.u8(TAG_SPLITS)
+    w.u64(len(memo))
+    w.bytes(memo)
+
+
+def _load_splits_memo(r) -> bytes:
+    r.check(r.u8() == TAG_SPLITS, "a splits memo's tag is missing")
+    return r.bytes(r.len(1))
 # its format, the byte after the tag: 2 since review added the step channel, the first row's start and the live
 # checks' memory (the first build wrote a bool there, 0 or 1, so its snapshots are refused by name)
 ADJUST_STATE_VERSION = 2
@@ -6658,6 +6671,7 @@ class PyStream:
         self._spacing = [(k, bar) for k, (i, _) in enumerate(self._times) for j, bar in tf_spacing(ir) if j == i]
         self._ranges = [(k, tab) for k, (i, _) in enumerate(self._times) for j, tab in tf_tables(ir) if j == i]
         self.ticks = 0
+        self.split_memo = b""  # design 0020, phase 3: what live derives `_split` from, kept in snapshots
         self.events = EventInputs(ir, self.rows_overflow) if ir.events else None
         if self.events is not None:
             self.sources = [self.events.source(k) for k in range(len(ir.events))]
@@ -6760,6 +6774,8 @@ class PyStream:
             self.events.save_seqs(w)
             for src in self.sources:
                 src.save(w)
+        if self.ir.splits:  # design 0020, phase 3: the splits memo, last (Rust's `save_splits_memo`)
+            _save_splits_memo(self.split_memo, w)
         return w.seal()
 
     @classmethod
@@ -6777,6 +6793,8 @@ class PyStream:
             s.events.load_seqs(r)
             for src in s.sources:
                 src.load(r)
+        if program.ir.splits:
+            s.split_memo = _load_splits_memo(r)
         r.finish()
         return s
 
@@ -6891,6 +6909,7 @@ class PyPanelStream:
         self.overflow = _Overflow()  # as PyStream's
         self._kov = self.overflow if ir.counts_overflow else None  # what the kernels count into
         self.ticks = 0
+        self.split_memo = b""  # design 0020, phase 3: what live derives `_split` from, kept in snapshots
         self._times = [(i, name) for i, (name, ty) in enumerate(ir.inputs) if ty.is_time]
         self._spacing = [(k, bar) for k, (i, _) in enumerate(self._times) for j, bar in tf_spacing(ir) if j == i]
         self._ranges = [(k, tab) for k, (i, _) in enumerate(self._times) for j, tab in tf_tables(ir) if j == i]
@@ -7133,6 +7152,8 @@ class PyPanelStream:
             for src in self.events.shared:
                 if src is not None:
                     src.save(w)
+        if self.ir.splits:  # design 0020, phase 3: the splits memo, before the portfolios
+            _save_splits_memo(self.split_memo, w)
         for i in sorted(self._portfolios):  # the portfolios last: `portfolio.snapshot_state` reads them there
             self._portfolios[i].save(w)
         return w.seal()
@@ -7177,6 +7198,8 @@ class PyPanelStream:
             for src in ev.shared:
                 if src is not None:
                     src.load(r)
+        if program.ir.splits:
+            s.split_memo = _load_splits_memo(r)
         for i in sorted(s._portfolios):
             s._portfolios[i].load(r, lanes)
         r.finish()

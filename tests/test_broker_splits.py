@@ -21,9 +21,12 @@ sys.path.insert(0, HERE)
 
 import weir  # noqa: E402
 from weir import Bool, Orders, Price, Ratio, WeirWarning, engine_py  # noqa: E402
-from weir.orders import Strategy, from_entry, limit  # noqa: E402
+from weir.orders import MissingActionsError, Strategy, from_entry, limit  # noqa: E402
 
-ENGINES = ["python", "rust"] if weir.engine() == "rust" else ["python"]
+RUST = weir.engine() == "rust"
+# Without the Rust engine every test runs on Python alone, and `RustParity` skips, saying so (as the other Rust
+# parity tests do): Rust == Python is checked only where the engine is built, which CI always does.
+ENGINES = ["python", "rust"] if RUST else ["python"]
 
 
 def same(a, b) -> bool:
@@ -88,6 +91,16 @@ class Compatibility(unittest.TestCase):
             fields = self.CHANGED[k]
             if fields is not None:
                 self.assertLessEqual({f for f in d if d[f] != now[k].get(f)}, fields, k)
+
+
+@unittest.skipUnless(RUST, "the Rust engine is not built: Rust == Python across splits is not checked")
+class RustParity(unittest.TestCase):
+    def test_both_engines_run_and_agree(self):
+        self.assertEqual(ENGINES, ["python", "rust"])
+        s, df, rng = random_case(1)
+        df = planted(df, 10, 3.0)
+        a, b = (s.backtest(df, engine=e).bars[list(s.output_names)].to_numpy() for e in ENGINES)
+        self.assertTrue(same(a, b))
 
 
 class HandCases(unittest.TestCase):
@@ -481,6 +494,137 @@ class LiveDerivation(unittest.TestCase):
         self.assertTrue(same(pf.backtest(plive.log).bars.to_numpy(dtype=float), pwant.to_numpy(dtype=float)))
 
 
+class LiveWarmupsAndRestores(unittest.TestCase):
+    """Review of #171: warmups with an actions table, live after a warmup, and restores before a split bar, each
+    against the backtest (the 2-for-1 on bar 6 of ``LiveDerivation.case``)."""
+
+    @staticmethod
+    def adjusting():
+        @weir.strategy(size=weir.units(100))
+        def s(t: weir.Time, open: Price, high: Price, low: Price, close: Price, go: Ratio) -> Orders:
+            return Orders(entry=go, stop=weir.as_traded(weir.lag(weir.adjusted(close), 1)) * 0.9)
+        return s
+
+    @staticmethod
+    def feed(live, df, idx, rows, events=()):
+        """Update ``live`` over ``rows`` of ``df``, pushing ``events`` (row, effective, split) just before."""
+        out = []
+        for i in rows:
+            for at, eff, q in events:
+                if at == i:
+                    live.event("actions", known_at=idx[at], effective=idx[eff], split=q)
+            r = df.iloc[i]
+            out.append(live.update(t=idx[i], open=r.open, high=r.high, low=r.low, close=r.close,
+                                   go=r.go).values["position"])
+        return out
+
+    def test_an_adjusting_strategy_warms_up_with_actions(self):
+        _, df, idx, acts = LiveDerivation.case()
+        s = self.adjusting()
+        want = s.backtest(df.drop(columns="t"), actions=acts).bars
+        for engine in ENGINES:
+            got = s.live(engine=engine).warmup(df.drop(columns="t"), actions=acts).bars
+            self.assertTrue(same(got[list(s.output_names)].to_numpy(), want[list(s.output_names)].to_numpy()))
+            self.assertEqual(got["position"].tolist()[5:7], [100.0, 200.0])
+
+    def test_live_after_a_warmup(self):
+        s, df, idx, acts = LiveDerivation.case()
+        want = s.backtest(df, actions=acts).bars["position"].tolist()
+        none = acts.iloc[:0]
+        for engine in ENGINES:
+            # case C: warmed up on bars 0-5 with no actions, the split pushed before bar 6
+            live = s.live(engine=engine)
+            got = live.warmup(df.iloc[:6], actions=none).bars["position"].tolist()
+            got += self.feed(live, df, idx, range(6, 12), events=[(6, 6, 2.0)])
+            self.assertEqual(got, want, engine)
+            # case A: warmed up on bars 0-4 with the table, whose split (bar 6) comes after them
+            live = s.live(engine=engine)
+            got = live.warmup(df.iloc[:5], actions=acts).bars["position"].tolist()
+            got += self.feed(live, df, idx, range(5, 12))
+            self.assertEqual(got, want, engine)
+            self.assertTrue(same(s.backtest(live.log).bars["position"], want))
+
+    def test_panels_and_portfolios_warm_up_with_actions(self):
+        _, df, idx, acts = LiveDerivation.case()
+        s = self.adjusting()
+        sl = weir.strategy(size=weir.units(100), sleeves=2)(s.fn)
+        long = pd.concat([df.assign(instrument=n) for n in ("A", "B")]).set_index("instrument", append=True)
+        long = long.sort_index()
+        acts_b = acts.assign(instrument="B")
+        want = sl.backtest(long, actions=acts_b).bars
+        for engine in ENGINES:
+            got = sl.live(universe=["A", "B"], engine=engine).warmup(long, actions=weir.actions.events(acts_b)).bars
+            self.assertTrue(same(got[list(sl.output_names)].to_numpy(), want[list(sl.output_names)].to_numpy()))
+            self.assertEqual(got.xs("B", level=1)["position"].tolist()[5:7], [100.0, 200.0])
+
+        @weir.portfolio(capital=10_000.0, cash_buffer=0.0, splits=True)
+        def pf(open: Price, close: Price) -> weir.Weights:
+            return weir.Weights(0.5)
+        p_long = long[["open", "close"]]
+        pwant = pf.backtest(p_long, actions=acts_b).bars
+        for engine in ENGINES:
+            pgot = pf.live(universe=["A", "B"], engine=engine).warmup(p_long, actions=acts_b).bars
+            self.assertTrue(same(pgot.to_numpy(dtype=float), pwant.to_numpy(dtype=float)), engine)
+
+    def test_a_restore_before_a_split_bar(self):
+        # the split announced before the snapshot (pending in it) or after; restored in either engine
+        s, df, idx, acts = LiveDerivation.case()
+        want = s.backtest(df, actions=acts).bars["position"].tolist()
+        for pushed in (2, 5):
+            for a, b in [(x, y) for x in ENGINES for y in ENGINES]:
+                live = s.live(engine=a)
+                got = self.feed(live, df, idx, range(0, 5), events=[(pushed, 6, 2.0)] if pushed < 5 else [])
+                live = weir.load_state(s, live.state_bytes(), engine=b)
+                got += self.feed(live, df, idx, range(5, 12), events=[(5, 6, 2.0)] if pushed == 5 else [])
+                self.assertEqual(got, want, (pushed, a, b))
+
+    def test_a_panel_and_a_portfolio_restore_before_a_split_bar(self):
+        s, df, idx, acts = LiveDerivation.case()
+        sl = weir.strategy(size=weir.units(100), splits=True, sleeves=2)(s.fn)
+        long = pd.concat([df.assign(instrument=n) for n in ("A", "B")]).set_index("instrument", append=True)
+        acts_b = acts.assign(instrument="B")
+        want = sl.backtest(long.sort_index(), actions=acts_b).bars
+
+        @weir.portfolio(capital=10_000.0, cash_buffer=0.0, splits=True)
+        def pf(open: Price, close: Price) -> weir.Weights:
+            return weir.Weights(0.5)
+        pwant = pf.backtest(long.sort_index()[["open", "close"]], actions=acts_b).bars
+        for prog, cols, col, wanted in ((sl, ["open", "high", "low", "close", "go", "t"], "position", want),
+                                        (pf, ["open", "close"], "units", pwant)):
+            target = wanted.xs("B", level=1)[col].tolist()
+            for pushed in (2, 5):
+                for a, b in [(x, y) for x in ENGINES for y in ENGINES]:
+                    live = prog.live(universe=["A", "B"], engine=a)
+                    got = []
+                    for i in range(12):
+                        if i == 5:
+                            live = weir.load_state(prog, live.state_bytes(), universe=["A", "B"],
+                                                   instruments=live.instruments, t=idx[4], engine=b)
+                        if i == pushed:
+                            live.event("actions", "B", known_at=idx[i], effective=idx[6], split=2.0)
+                        r = {c: (idx[i] if c == "t" else float(df[c].iloc[i])) for c in cols}
+                        step = live.update(idx[i], {"A": r, "B": r})
+                        got.append(step["B"][col] if prog is pf else step["B"].values[col])
+                    self.assertEqual(got, target, (prog.name, pushed, a, b))
+
+    def test_the_log_of_a_strategy_that_does_not_adjust(self):
+        s, df, idx, acts = LiveDerivation.case()
+        live = s.live()
+        self.feed(live, df, idx, range(12), events=[(1, 6, 2.0)])
+        log = live.log
+        self.assertEqual(log["_split"].tolist(), [1.0] * 6 + [2.0] + [1.0] * 5)
+        self.assertTrue(same(s.backtest(log).bars["position"], s.backtest(df, actions=acts).bars["position"]))
+
+    def test_clear_errors(self):
+        s, df, idx, acts = LiveDerivation.case()
+        with self.assertRaises(MissingActionsError) as cm:
+            s.backtest(df)
+        self.assertNotIn("'", str(cm.exception)[:1])
+        with self.assertRaises(ValueError) as cm:
+            s.backtest(df.assign(_split=0.0))
+        self.assertIn("is 0.0:", str(cm.exception))
+
+
 # --- the replay matcher (0014 §6) learns splits --------------------------------------------------------------------
 def naive_replay_splits(df, steps, adv, split):
     """``test_orders.naive_replay`` with splits, written from §6.3 alone: on a split bar, before the bar, every
@@ -784,8 +928,33 @@ def broker_fields() -> set:
     return fields
 
 
+# The Rust broker's fields that Python's doesn't have under the same name (layout, packing, its block structs).
+RUST_UNCHANGED = {"args", "n_args", "arg_pos", "out", "packed", "out_pos", "in_place", "comm", "percent", "mgmt"}
+
+# The portfolio broker (design 0015): its lanes' units and pending orders, and their marks, by what a split does.
+PF_RESCALED = {"units": "times q, rounded toward zero to the lot (cash in lieu)",
+               "pending": "times q, rounded toward zero to the lot", "mark": "divided by q"}
+PF_UNCHANGED = {
+    "cash", "costs", "borrowed", "pend_comm", "missed", "scaled", "clipped", "shortfalls", "stopped", "liquidating",
+    "last_t", "n", "adv", "at_close", "borrow_rate", "buffer", "c_order", "c_rate", "c_unit", "cash_account",
+    "last_close", "long_only", "max_gross", "min_notional", "pre_trade", "tick", "split", "overflow", "row_of",
+    # per-row scratch, rewritten before it is read
+    "_c", "_comm", "_idx", "_lot", "_px", "_q", "_w",
+}
+PF_RUST_UNCHANGED = {"args", "n_args", "comm", "w", "c", "px", "q", "q_comm", "idx", "lot", "ov_lane"}
+
+
+def rust_fields(path, name) -> list:
+    """The fields of ``struct name`` in ``engine/src/<path>``, parsed from the source."""
+    import re
+    with open(os.path.join(HERE, "..", "engine", "src", path), encoding="utf-8") as f:
+        src = f.read()
+    body = re.search(r"pub(?:\(crate\))? struct %s \{(.*?)\n\}" % name, src, re.S).group(1)
+    return re.findall(r"^\s+(?:pub(?:\(crate\))? )?(\w+):", body, re.M)
+
+
 class FieldList(unittest.TestCase):
-    def test_every_field_is_listed(self):
+    def test_every_broker_field_is_listed(self):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", WeirWarning)
             fields = broker_fields()
@@ -793,6 +962,28 @@ class FieldList(unittest.TestCase):
                          "a broker field with no decision about splits: add it to RESCALED (and to "
                          "Broker._split, in both engines) or UNCHANGED")
         self.assertEqual(set(RESCALED) & UNCHANGED, set())
+        self.assertEqual(sorted(set(RESCALED) - fields), [], "stale names in RESCALED")
+
+    def test_every_portfolio_field_is_listed(self):
+        pf = engine_py.Portfolio((1e5, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, engine_py.FLAG_SPLIT),
+                                 engine_py._Overflow())
+        pf.add_lanes(2)
+        fields = set(vars(pf))
+        self.assertEqual(sorted(fields - set(PF_RESCALED) - PF_UNCHANGED), [],
+                         "a portfolio field with no decision about splits: add it to PF_RESCALED (and to "
+                         "Portfolio._split, in both engines) or PF_UNCHANGED")
+        self.assertEqual(sorted(set(PF_RESCALED) - fields), [], "stale names in PF_RESCALED")
+
+    def test_every_rust_field_is_listed(self):
+        """The Rust structs, parsed from their source: every field is classified, and every rescaled one exists."""
+        broker = set(rust_fields("broker.rs", "Broker"))
+        self.assertEqual(sorted(broker - set(RESCALED) - UNCHANGED - RUST_UNCHANGED), [],
+                         "a Rust broker field with no decision about splits")
+        self.assertEqual(sorted(set(RESCALED) - broker), [], "a rescaled field the Rust broker doesn't have")
+        portfolio = set(rust_fields("portfolio.rs", "Portfolio"))
+        self.assertEqual(sorted(portfolio - set(PF_RESCALED) - PF_UNCHANGED - PF_RUST_UNCHANGED), [],
+                         "a Rust portfolio field with no decision about splits")
+        self.assertEqual(sorted(set(PF_RESCALED) - portfolio), [])
 
 
 if __name__ == "__main__":

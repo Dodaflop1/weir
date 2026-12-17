@@ -546,6 +546,15 @@ int weir_panel_stream_reserve_events(WeirPanelStream *s, size_t input, size_t n)
 int weir_panel_stream_reserve_actions(WeirPanelStream *s, size_t n);
 int weir_panel_stream_adjust_state(const WeirPanelStream *s, size_t lane, double *out, size_t len);
 int weir_panel_stream_set_adjust_memo(WeirPanelStream *s, size_t lane, double prev, double exposed);
+
+/* Splits in the broker (design 0020 phase 3, IR 18): `_split` is an input like any other. A stream of a program
+ * whose broker or portfolio splits also keeps a "splits memo" in its snapshots, opaque bytes Weir's Python package
+ * derives a bar's `_split` from live: weir_stream_split_memo copies up to `cap` bytes into `out` and returns its
+ * length (cap 0 to size it); weir_stream_set_split_memo replaces it (allocates; 0, or -1 for a null handle). */
+size_t weir_stream_split_memo(const WeirStream *s, uint8_t *out, size_t cap);
+int weir_stream_set_split_memo(WeirStream *s, const uint8_t *memo, size_t len);
+size_t weir_panel_stream_split_memo(const WeirPanelStream *s, uint8_t *out, size_t cap);
+int weir_panel_stream_set_split_memo(WeirPanelStream *s, const uint8_t *memo, size_t len);
 size_t weir_panel_stream_events_taken(const WeirPanelStream *s, size_t input, int64_t lane, WeirTakenEvent *evs,
                                       size_t cap, double *values, size_t values_cap);
 double weir_panel_stream_event_end(const WeirPanelStream *s);
