@@ -20,6 +20,8 @@
  * weir_batch_events and through a stream with every event pushed (restored
  * part way through from a snapshot), each event-push error kind, and a panel
  * with a global input and a listing.
+ * Splits in the broker (design 0020 phase 3, IR 18): the golden v18_splits
+ * through a stream, restored from a snapshot half way.
  * Adjusted prices (design 0020, IR 18): the golden v18_adjusted through
  * weir_batch_events_actions and through a stream with each action pushed
  * before the first row that can see it (restored part way through), the
@@ -296,6 +298,61 @@ static void capacity(void) {
         CHECK(weir_stream_update_into(s, row, n_in, out, n_out) == WEIR_OK, "v15_capacity: tick %zu", r);
         for (j = 0; j < n_out; j++) {
             CHECK(same(out[j], g_out[j][r]), "v15_capacity: output %zu at tick %zu: %016llx, golden %016llx", j, r,
+                  (unsigned long long)bits(out[j]), (unsigned long long)bits(g_out[j][r]));
+        }
+    }
+    weir_stream_free(s);
+    weir_program_free(p);
+}
+
+/* Design 0020's broker across splits (IR 18, flag bit 1) from C: nothing new
+ * in the ABI, `_split` is an input like any other. The golden program streams
+ * its outputs bit for bit, with a snapshot taken half way (a fraction of a
+ * cent in the average price, a split's pending factor of the open reference)
+ * restored and carried on. */
+static void splits(void) {
+    WeirProgram *p = weir_program_load(path_of("v18_splits.weir-ir"));
+    WeirStream *s, *c;
+    size_t n_in, n_out, rows, r, j, len;
+    uint8_t *snap;
+    double row[MAX_COLS], out[MAX_COLS];
+
+    CHECK(p != NULL, "v18_splits: %s", weir_last_error());
+    if (!p) {
+        return;
+    }
+    n_in = weir_program_inputs(p);
+    n_out = weir_program_outputs(p);
+    CHECK(n_in == 10 && n_out == 24, "v18_splits: %zu inputs, %zu outputs", n_in, n_out);
+    CHECK(weir_program_ir_version(p) == 18, "v18_splits: IR %u", weir_program_ir_version(p));
+    if (n_in != 10 || n_out != 24) {
+        weir_program_free(p);
+        return;
+    }
+    rows = read_golden("v18_splits.golden", n_in, n_out);
+    CHECK(rows >= 200, "v18_splits: only %zu golden rows", rows);
+    s = weir_stream_new(p);
+    c = NULL;
+    for (r = 0; r < rows; r++) {
+        if (r == rows / 2) {
+            snap = take_snapshot(s, &len);
+            CHECK(snap != NULL, "v18_splits: a snapshot");
+            if (snap) {
+                c = weir_stream_restore(p, snap, len, NULL);
+                CHECK(c != NULL, "v18_splits: restore: %s", weir_last_error());
+                free(snap);
+            }
+            if (c) {
+                weir_stream_free(s);
+                s = c;
+            }
+        }
+        for (j = 0; j < n_in; j++) {
+            row[j] = g_in[j][r];
+        }
+        CHECK(weir_stream_update_into(s, row, n_in, out, n_out) == WEIR_OK, "v18_splits: tick %zu", r);
+        for (j = 0; j < n_out; j++) {
+            CHECK(same(out[j], g_out[j][r]), "v18_splits: output %zu at tick %zu: %016llx, golden %016llx", j, r,
                   (unsigned long long)bits(out[j]), (unsigned long long)bits(g_out[j][r]));
         }
     }
@@ -1178,6 +1235,7 @@ int main(int argc, char **argv) {
     selections("v7_panel_cs.weir-ir");
     snapshots();
     capacity();
+    splits();
     calendar_fields();
     events();
     adjusted();

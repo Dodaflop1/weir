@@ -5,8 +5,9 @@
 //! design 0019's rolling ops on count and time windows and a timeframe,
 //! design 0021's capacity brokers, design 0022's margin and financing
 //! brokers, design 0036's entry orders and trade management, design 0039's
-//! percent costs and cost series, on one instrument and with sleeves, and
-//! LUC-119's calendar fields).
+//! percent costs and cost series, on one instrument and with sleeves,
+//! LUC-119's calendar fields, and design 0020's brokers and portfolio across
+//! splits).
 
 use weir_signals::Program;
 
@@ -24,7 +25,7 @@ const TEXTS: &[&str] = golden![
     "v12_xnys", "v12_cmes", "v12_xhkg", "v13_timeframes", "v14_rolling", "v15_capacity", "v15_capacity_panel",
     "v16_margin", "v16_margin_panel", "v19_entry_orders", "v19_entry_orders_panel", "v21_percent_costs",
     "v21_percent_costs_panel", "v22_trade_management", "v22_trade_management_panel", "v23_cost_series",
-    "v23_cost_series_panel", "v24_calendar_fields",
+    "v23_cost_series_panel", "v24_calendar_fields", "v18_splits", "v18_splits_panel", "v18_portfolio_splits",
 ];
 
 /// Where a program with timeframes (IR 12 to 14) starts its timestamps: inside

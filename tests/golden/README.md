@@ -207,6 +207,27 @@ bugs (the pending actions left out of a snapshot, an action applied when it
 becomes visible) and requires them to catch them. `v17_adjust_too_early` is
 the same program as IR 17, refused (`Parse`).
 
+`v18_splits`, `v18_splits_panel` and `v18_portfolio_splits` are design
+0020's broker and portfolio across splits (phase 3): IR 18, whose `broker`
+and `portfolio` lines set bit 1 of design 0022's flag word (one more arg per
+lane, the bar's `_split`: q new shares per old, 1 elsewhere; a `portfolio`
+line with a flag word writes the tick pair, `0 0` off a grid, before it).
+Programs and data in `tests/splits_golden_program.py`, which
+`tests/test_broker_splits.py` checks still describes these files; the data
+are integer draws. `v18_splits` (`.golden`) is one instrument on a cent grid,
+with capacity: frozen stops from the data, targets `from_entry`, resting
+limits and market-on-close exits across splits of 2-for-1, 1-for-4, 3-for-1,
+1-for-20, 10-for-1 and 1-for-3 (levels re-rounded by direction, averages a
+fraction of a cent, one split on a bar without prices). `v18_splits_panel`
+(`.panel-golden`) is the same rules with sleeves on four instruments, one
+listing late and one delisting. `v18_portfolio_splits` (`.golden`, lane `P0`
+alone, and `.panel-golden`, five instruments) is a long/short portfolio on a
+cent grid with lots of 1, 5 and 0.5 and fractional units, a minimum notional,
+and splits on held lanes and on lanes with an order waiting (rounded toward
+zero to lots, the remainder paid in cash at the open). The C smoke test streams
+`v18_splits` through a snapshot, and `engine/src/split_tests.rs` plants the
+broker's split bugs and requires `v18_splits` to catch them.
+
 `v20_operators` is design 0040's everyday operators: IR 20, with every op
 that has a kernel of its own (`mod`, `floor`, `ceil`, `round`, `cumprod`,
 `rmom`, `rargext`, `valuewhen`), the sugar that builds older ops

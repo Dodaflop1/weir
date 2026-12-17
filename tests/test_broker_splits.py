@@ -669,6 +669,65 @@ class Portfolios(unittest.TestCase):
             self.assertEqual(b["equity"].iloc[3], b["cash"].iloc[3] + 166.0 * 30.6)
 
 
+# --- the goldens -----------------------------------------------------------------------------------------------
+def _unhex(v) -> float:
+    return float(np.uint64(int(v, 16)).view(np.float64))
+
+
+class Goldens(unittest.TestCase):
+    """``tests/golden/v18_splits*`` and ``v18_portfolio_splits*`` were written once from ``splits_golden_program``
+    by the Python engine: its programs and data still match them, and they hold splits of every kind. (``cargo
+    test`` checks that Rust reproduces them; the C smoke test streams ``v18_splits`` through a snapshot.)"""
+
+    def lines(self, name):
+        with open(os.path.join(HERE, "golden", name), encoding="utf-8") as f:
+            return [ln for ln in f if not ln.startswith("#")]
+
+    def strip(self, text):
+        return [ln for ln in text.splitlines() if not ln.startswith(("#", "writer "))]
+
+    def check_one(self, name, prog, cols):
+        with open(os.path.join(HERE, "golden", name + ".weir-ir"), encoding="utf-8") as f:
+            self.assertEqual(self.strip(f.read()), self.strip(prog.saved_ir()))
+        out = np.asarray(prog._program(None).batch(cols))
+        golden = self.lines(name + ".golden")
+        self.assertEqual(len(golden), len(cols[0]))
+        for i, line in enumerate(golden):
+            ins, outs = line.split("->")
+            self.assertTrue(same(np.array([_unhex(v) for v in ins.split()]), np.array([c[i] for c in cols])), i)
+            self.assertTrue(same(np.array([_unhex(v) for v in outs.split()]), out[:, i]), i)
+
+    def check_panel(self, name, prog, grids, presence):
+        cube = np.asarray(prog._program(None).batch_panel(grids, presence))
+        golden = self.lines(name + ".panel-golden")
+        self.assertEqual(len(golden) - 1, int(presence.sum()))
+        for line in golden[1:]:
+            at, rest = line.split(":")
+            r, lane = map(int, at.split())
+            ins, outs = rest.split("->")
+            self.assertTrue(same(np.array([_unhex(x) for x in ins.split()]), np.array([c[r, lane] for c in grids])))
+            self.assertTrue(same(np.array([_unhex(x) for x in outs.split()]), cube[:, r, lane]))
+
+    def test_the_goldens(self):
+        import splits_golden_program as g
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            s, cols = g.columns()
+            self.assertEqual(s.ir.to_text().split("\n", 1)[0], "weir-ir 18")
+            self.check_one("v18_splits", s, cols)
+            split = cols[[n for n, _ in s.inputs].index("_split")]
+            self.assertEqual(sorted(set(split[split != 1.0].tolist())), sorted(g.SPLITS))
+            res = s.backtest(g.frame(), engine="python")
+            self.assertGreaterEqual(int((res.trades["split_ratio"] != 1.0).sum()), 2)  # trades held across splits
+            p = g.panel_strategy()
+            _, grids, presence = g.panel_columns(p, g.panel_frame())
+            self.check_panel("v18_splits_panel", p, grids, presence)
+            _, cols = g.portfolio_one()
+            self.check_one("v18_portfolio_splits", g.pf, cols)
+            _, grids, presence = g.panel_columns(g.pf, g.portfolio_frame())
+            self.check_panel("v18_portfolio_splits", g.pf, grids, presence)
+
+
 # --- the field list (§6.3, §7): a new state field must say what a split does to it -------------------------------
 # Every attribute a broker holds after construction, by what a split does to it. A field added to the broker
 # without a line here fails `test_every_field_is_listed`: the author must decide whether it is price-valued.

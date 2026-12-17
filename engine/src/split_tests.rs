@@ -1,9 +1,17 @@
 //! Design 0020, phase 3: the broker across splits (§6.3, §7). The hand case of §1 on the broker itself, then each
-//! planted bug of §7 caught by it (the Python suite checks the same runs bit for bit against the Python engine).
+//! planted bug of §7 caught by it and by the `v18_splits` golden (the Python suite checks the same runs bit for bit
+//! against the Python engine).
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::fs;
+use std::path::PathBuf;
 
 use crate::broker::{Blocks, Broker, N_PARAMS, O_SPLIT_TEST_OUTPUTS};
 use crate::cs::{plant, Bug};
 use crate::kernels::TickScale;
+use crate::panel_tests::same;
+use crate::Program;
 
 const NAN: f64 = f64::NAN;
 
@@ -90,5 +98,41 @@ fn pending_levels_are_rescaled_but_ratios_are_not() {
         let got = pending(mode, entry);
         plant(None);
         assert_ne!(got, good, "{bug:?} not caught (stop mode {mode}, entry type {entry})");
+    }
+}
+
+/// `v18_splits`'s backtest: whether it matches the golden file.
+fn golden_matches() -> bool {
+    let read = |name: &str| {
+        let p: PathBuf = [env!("CARGO_MANIFEST_DIR"), "..", "tests", "golden", name].iter().collect();
+        fs::read_to_string(p).unwrap()
+    };
+    let hex = |s: &str| f64::from_bits(u64::from_str_radix(s, 16).unwrap());
+    let p = Program::from_ir(&read("v18_splits.weir-ir")).unwrap();
+    let rows: Vec<(Vec<f64>, Vec<f64>)> = read("v18_splits.golden").lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .map(|l| {
+            let (i, o) = l.split_once("->").unwrap();
+            (i.split_whitespace().map(hex).collect(), o.split_whitespace().map(hex).collect())
+        })
+        .collect();
+    let n_in = rows[0].0.len();
+    let inputs: Vec<Vec<f64>> = (0..n_in).map(|j| rows.iter().map(|r| r.0[j]).collect()).collect();
+    let refs: Vec<&[f64]> = inputs.iter().map(Vec::as_slice).collect();
+    let (t, k) = (rows.len(), p.outputs().len());
+    let mut out = vec![0.0; t * k];
+    p.backtest(&refs, &mut out).unwrap();
+    rows.iter().enumerate().all(|(i, (_, want))| (0..k).all(|j| same(out[j * t + i], want[j])))
+}
+
+#[test]
+fn the_golden_catches_every_planted_split_bug() {
+    assert!(golden_matches());
+    for bug in [Bug::SplitDividesQuantity, Bug::SplitKeepsLevels, Bug::SplitKeepsPending, Bug::SplitAfterTheOpen,
+                Bug::SplitRoundsNearest] {
+        plant(Some(bug));
+        let ok = golden_matches();
+        plant(None);
+        assert!(!ok, "{bug:?} not caught by v18_splits");
     }
 }
