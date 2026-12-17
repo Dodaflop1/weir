@@ -3831,9 +3831,10 @@ mod tests {
         assert!(packed[15..20].iter().zip(&o[O_MARGIN..O_MARGIN + 5]).all(|(a, b)| crate::panel_tests::same(*a, *b)));
         assert_eq!(&packed[20..], &o[O_FINANCING..O_FINANCING + 4]);
         assert_eq!(packed[23], 1.0, "a NaN borrow rate refuses the short");
-        // capacity, margin, financing, entry orders, percent costs and trade management: every output, in bit
+        // capacity, splits, margin, financing, entry orders, percent costs and trade management: every output, in bit
         // order (no packing)
-        let blocks = Blocks { capacity: Capacity::new(INF, 0.0, 0.0).ok(), margin: m.map(|m| Margin::new(&m).unwrap()),
+        let blocks = Blocks { capacity: Capacity::new(INF, 0.0, 0.0).ok(), split: true,
+                              margin: m.map(|m| Margin::new(&m).unwrap()),
                               financing: f.map(|f| Financing::new(&f).unwrap()),
                               entry_orders: EntryOrders::new(&[1.0, 3.0]).ok(),
                               percent_costs: PercentCosts::new(&[0.001, 0.0, 0.0, 0.0]).ok(),
