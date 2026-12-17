@@ -782,9 +782,9 @@ impl Program {
             }
         }
         for c in &inner.ir.tf {
-            for (lo, hi) in c.ranges() {
+            for (lo, hi, from) in c.ranges() {
                 for (row, &got) in columns[c.input].iter().enumerate() {
-                    if !(lo <= got && got < hi) {
+                    if (got >= from || got.is_nan()) && !(lo <= got && got < hi) {
                         return Err(TickError::CalendarRange { input: c.input, lane: None, row: Some(row), got,
                                                               lo, hi });
                     }
@@ -820,12 +820,12 @@ impl Program {
         }
         // the range: the earliest row outside it, in time order (the lowest lane on a tie), as Python reports it
         for c in &inner.ir.tf {
-            for (lo, hi) in c.ranges() {
+            for (lo, hi, from) in c.ranges() {
                 let mut first: Option<(usize, usize, f64)> = None;
                 for lane in 0..lanes {
                     for (row, i) in lane_rows(lane) {
                         let got = columns[c.input][i];
-                        if !(lo <= got && got < hi) {
+                        if (got >= from || got.is_nan()) && !(lo <= got && got < hi) {
                             let earlier = match first {
                                 Some((r, l, _)) => (row, lane) < (r, l),
                                 None => true,
@@ -860,9 +860,9 @@ impl Program {
             }
         }
         for c in &inner.ir.tf {
-            for (lo, hi) in c.ranges() {
+            for (lo, hi, from) in c.ranges() {
                 let got = values[c.input];
-                if !(lo <= got && got < hi) {
+                if (got >= from || got.is_nan()) && !(lo <= got && got < hi) {
                     return Err(TickError::CalendarRange { input: c.input, lane, row: None, got, lo, hi });
                 }
             }

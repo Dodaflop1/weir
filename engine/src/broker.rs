@@ -2325,8 +2325,8 @@ impl Broker {
         self.acct.as_ref().and_then(|_| self.args().last().copied())
     }
 
-    /// The range of the account rules' calendar table, `[lo, hi)`.
-    pub(crate) fn account_range(&self) -> Option<(f64, f64)> {
+    /// The range of the account rules' calendar table and their start, `(lo, hi, start)`.
+    pub(crate) fn account_range(&self) -> Option<(f64, f64, f64)> {
         self.acct.as_ref().map(AccountRules::range)
     }
 

@@ -2275,14 +2275,17 @@ pub(crate) struct TfCheck {
     pub bar: f64,
     pub tables: Vec<Table>,
     /// The ranges of the cost timetables (design 0039, §3.4) and the calendar fields' zones and session tables
-    /// (LUC-119) read at this input: `[lo, hi)`.
-    pub spans: Vec<(f64, f64)>,
+    /// (LUC-119) and the account rules' calendar tables (design 0037) read at this input, as
+    /// `(lo, hi, from)`: a row at or after `from` (`-inf` but for account rules, design 0037: their `start=`) must
+    /// be in `[lo, hi)`.
+    pub spans: Vec<(f64, f64, f64)>,
 }
 
 impl TfCheck {
-    /// Every range a row's timestamp must be in: each calendar table's, then each timetable's.
-    pub(crate) fn ranges(&self) -> impl Iterator<Item = (f64, f64)> + '_ {
-        self.tables.iter().map(|t| (t.lo, t.hi)).chain(self.spans.iter().copied())
+    /// Every range a row's timestamp must be in, `(lo, hi, from)`: each calendar table's, then each span's. A row
+    /// before `from` is not checked (a NaN timestamp always is).
+    pub(crate) fn ranges(&self) -> impl Iterator<Item = (f64, f64, f64)> + '_ {
+        self.tables.iter().map(|t| (t.lo, t.hi, f64::NEG_INFINITY)).chain(self.spans.iter().copied())
     }
 }
 
@@ -2298,7 +2301,8 @@ fn tf_checks(ops: &[Op]) -> Vec<TfCheck> {
                     out.len() - 1
                 }
             };
-            let span = c.range();
+            let (lo, hi) = c.range();
+            let span = (lo, hi, f64::NEG_INFINITY);
             if !out[i].spans.contains(&span) {
                 out[i].spans.push(span);
             }
@@ -2313,13 +2317,15 @@ fn tf_checks(ops: &[Op]) -> Vec<TfCheck> {
                         out.len() - 1
                     }
                 };
-                for span in b.timetable_ranges() {
+                for (lo, hi) in b.timetable_ranges() {
+                    let span = (lo, hi, f64::NEG_INFINITY);
                     if !out[i].spans.contains(&span) {
                         out[i].spans.push(span);
                     }
                 }
             }
-            // design 0037: the account rules' calendar table, checked like a timeframe's
+            // design 0037: the account rules' calendar table, checked like a timeframe's from their start on (before
+            // it the rules read no day: warm-up rows may lie outside the calendar, as on the Python engine)
             if let (Some(Op::Input(input)), Some(span)) = (b.account_clock().and_then(|t| ops.get(t)), b.account_range()) {
                 let i = match out.iter().position(|c| c.input == *input) {
                     Some(i) => i,

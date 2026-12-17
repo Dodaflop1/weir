@@ -113,9 +113,10 @@ impl AccountRules {
                           max_share, max_trades, max_contracts, cont: on_pass == 1.0, bar })
     }
 
-    /// The calendar table's range, `[lo, hi)`: the program checks the clock against it before anything runs.
-    pub(crate) fn range(&self) -> (f64, f64) {
-        (self.table.lo, self.table.hi)
+    /// The calendar table's range `[lo, hi)` and the evaluation's start: the program checks every row at or after
+    /// the start against the range before anything runs (before it, the rules look up no day).
+    pub(crate) fn range(&self) -> (f64, f64, f64) {
+        (self.table.lo, self.table.hi, self.start)
     }
 }
 

@@ -21,6 +21,11 @@ platforms. ``tests/fixtures/account_rules_rust_compat.json`` holds the result on
     git worktree add /tmp/before 112b31b
     cp tests/account_rules_rust_compat.py /tmp/before/tests/
     cd /tmp/before && python scripts/build_engine.py && python tests/account_rules_rust_compat.py > account_rules_rust_compat.json
+
+The first recording ran without ``exchange_calendars``, so it held only ``fresh_compat``'s draws without it
+(``p1_signal_cal_noxc*``). The draws with it (``p1_signal_cal_xc*``) were then recorded on the same main
+(``112b31b``) with the package installed, every other digest the same bits; the test compares the set its
+environment produces, as phase 1's does.
 """
 
 import hashlib

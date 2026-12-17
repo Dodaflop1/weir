@@ -54,6 +54,11 @@ class Compatibility(unittest.TestCase):
         import account_rules_rust_compat as compat
         with open(os.path.join(HERE, "fixtures", "account_rules_rust_compat.json")) as f:
             before = json.load(f)
+        # fresh_compat's calendar draws depend on whether exchange_calendars is installed: the fixture holds both
+        # sets (p1_signal_cal_xc*, p1_signal_cal_noxc*), each recorded on main, and the environment's is compared
+        import test_calendars
+        other = "p1_signal_cal_noxc" if test_calendars.xc is not None else "p1_signal_cal_xc"
+        before = {k: v for k, v in before.items() if not k.startswith(other)}
         now = json.loads(json.dumps(compat.digests(), default=lambda v: None if v != v else v))
         # design 0020's phase 3 (#171), merged since, adds W0219's explanation (a split pushed twice)
         new = {"explain_W0219"}
@@ -311,6 +316,37 @@ class Goldens(unittest.TestCase):
 
 @unittest.skipUnless(RUST, "the Rust engine is not built")
 class Range(unittest.TestCase):
+    def test_warm_up_rows_before_the_calendar(self):
+        """Rows before ``start=`` look up no day, so they may lie before the calendar (phase 1's behaviour): both
+        engines run them, give the same bits in a backtest and live, and still refuse a row at or after the start
+        outside the calendar."""
+        import account_rules_golden_program as g
+        s, df = g.eod_strategy(), g.eod_frame()     # start="2024-03-06 12:00", a calendar over 2024 and 2025
+        warm = df.iloc[:60].copy()
+        warm.index = warm.index - pd.Timedelta(days=1_000)  # 2021
+        data = pd.concat([warm, df])
+        res = {e: quiet(s.backtest, data, engine=e) for e in ("python", "rust")}
+        self.assertTrue(same(matrix(res["python"]), matrix(res["rust"])))
+        self.assertEqual(str(res["python"].evaluation), str(res["rust"].evaluation))
+        self.assertTrue((res["rust"].bars["eval_state"].iloc[:60] == E.S_WAIT).all())
+        for engine in ("python", "rust"):
+            live = s.live(engine=engine)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", WeirWarning)
+                steps = [live.update(**r) for r in live_rows(s, data)]
+            got = np.array([[st.values[c] for c in s.bar_columns] for st in steps], dtype=float)
+            with self.subTest(engine=engine):
+                self.assertTrue(same(got, matrix(res["rust"])))
+        late = data.copy()
+        late.index = late.index.where(np.arange(len(late)) != len(late) - 1, late.index[-1] + pd.Timedelta(days=700))
+        msgs = []
+        for engine in ("python", "rust"):
+            with self.assertRaises(ValueError) as cm:
+                quiet(s.backtest, late, engine=engine)
+            msgs.append(str(cm.exception))
+        self.assertEqual(msgs[0], msgs[1])
+        self.assertIn("the account rules read", msgs[0])
+
     def test_a_row_outside_the_calendar(self):
         """The same ``ValueError`` from both engines, before anything runs, in a backtest and live."""
         import account_rules_golden_program as g

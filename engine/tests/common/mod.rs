@@ -562,13 +562,35 @@ impl Gen<'_> {
                 }
             }
         }
+        // account rules: `flat_by="HH:MM"` now and then, with a flat-by table of the calendar table
+        let mut flat_tod = None;
         if flags & 2048 != 0 {
-            // account rules: the clock, and a generated calendar table (the first, so it is table 0)
+            // the clock, and a generated calendar table (the first, so it is table 0)
             extra.push(self.time_node);
             if self.n_tables == 0 {
                 let text = self.table(0);
                 self.tables.push(text);
                 self.n_tables = 1;
+            }
+            // a second broker reuses the program's flat-by table (one per calendar and time)
+            let drawn = self.tables.iter().find_map(|t| t.strip_prefix("flatby 0 0 "))
+                .and_then(|t| t.split(' ').next()).and_then(|t| t.parse::<f64>().ok());
+            if drawn.is_some() {
+                flat_tod = drawn.filter(|_| self.rng.below(2) == 0);
+            } else if self.rng.below(3) == 0 {
+                // the table's start is its first run's first bucket; one entry (a constant `before`) or two
+                let lo = self.tables[0].lines().find_map(|l| l.strip_prefix("run ")).and_then(|r| r.split(' ').nth(1))
+                    .unwrap_or("0").to_string();
+                let tod = 9 * H + self.rng.below(4) as i64 * H / 2;
+                let before = *self.rng.pick(&[0, H / 2, 2 * H]);
+                let text = if self.rng.below(2) == 0 {
+                    format!("flatby 0 0 {tod} 1\nfrom {lo} {before}")
+                } else {
+                    let later = lo.parse::<i64>().unwrap_or(0) + 400 * DAY;
+                    format!("flatby 0 0 {tod} 2\nfrom {lo} {before}\nfrom {later} {}", before + H / 4)
+                };
+                self.tables.push(text);
+                flat_tod = Some(tod as f64);
             }
         }
         let ticked = self.rng.below(3) == 0;
@@ -651,8 +673,12 @@ impl Gen<'_> {
             let dd: f64 = *r.pick(&[f64::NAN, 20.0, 300.0, 2_000.0, 1e9]);
             let lock = if dd.is_nan() { *r.pick(&[f64::INFINITY, -5.0, 10_000.0]) }
                        else { *r.pick(&[f64::INFINITY, 10_000.0 - dd, 10_000.0, 10_300.0]) };
-            let flat_kind = r.below(2) * 2; // none, or before_close (flat_by="HH:MM" needs a flatby table)
-            let flat_value = if flat_kind == 2 { *r.pick(&[0.0, 60_000_000.0, 3_600_000_000.0, 1e12]) } else { 0.0 };
+            // none, before_close, or `flat_by="HH:MM"` when a flatby table was drawn
+            let (flat_kind, flat_value) = match flat_tod {
+                Some(tod) => (1, tod),
+                None if r.below(2) == 0 => (2, *r.pick(&[0.0, 60_000_000.0, 3_600_000_000.0, 1e12])),
+                None => (0, 0.0),
+            };
             let b: [f64; 18] = [
                 *r.pick(&[f64::NEG_INFINITY, f64::NEG_INFINITY, 1.7e15, -1e15]),
                 0.0,

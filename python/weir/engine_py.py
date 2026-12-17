@@ -2724,11 +2724,11 @@ def tf_tables(ir) -> list:
             t = ir.nodes[n.args[a]]
             if t.op != "input":
                 continue
-            key = (int(t.params[0]), ("account", int(n.params[at + 1])))
-            if key not in seen:
+            key = (int(t.params[0]), ("account", int(n.params[at + 1]), float(n.params[at])))
+            if key not in seen:  # checked from the evaluation's start on (before it no day is looked up)
                 from .calendars import AccountRange
                 seen.add(key)
-                out.append((key[0], AccountRange(get_table(int(n.params[at + 1])))))
+                out.append((key[0], AccountRange(get_table(int(n.params[at + 1])), float(n.params[at]))))
     return out
 
 

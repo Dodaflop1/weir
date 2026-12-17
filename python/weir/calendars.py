@@ -44,6 +44,7 @@ range, which :meth:`Table.arrays` returns.
 from __future__ import annotations
 
 import datetime as _dt
+import math
 import re
 
 import numpy as np
@@ -1023,28 +1024,30 @@ def _concat(chunks):
 
 
 class AccountRange:
-    """The range a broker's account rules read their calendar table over (design 0037, D1): a row outside it has
-    no trading day, and is refused before anything runs, as for a timeframe (``range_error``'s message names the
-    rules)."""
+    """The range a broker's account rules read their calendar table over (design 0037, D1): a row at or after the
+    evaluation's ``start`` outside it has no trading day, and is refused before anything runs, as for a timeframe
+    (``range_error``'s message names the rules). A row before ``start`` looks up no day (warm-up rows may lie
+    outside the calendar), so it isn't checked, on either engine."""
 
     kind = "account"
 
-    def __init__(self, table: Table):
+    def __init__(self, table: Table, start: float = -math.inf):
         self.table = table
+        self.start = float(start)
         self.label = table.label
 
     def bounds(self):
         return self.table.bounds()
 
     def contains(self, t: float) -> bool:
-        return self.table.contains(t)
+        return t < self.start or self.table.contains(t)
 
     def check(self, us, name: str, labels=None) -> None:
         us = np.asarray(us, dtype=np.float64)
         if not len(us):
             return
         lo, hi = self.bounds()
-        bad = np.flatnonzero((us < lo) | (us >= hi))
+        bad = np.flatnonzero(~(us < self.start) & ((us < lo) | (us >= hi)))
         if len(bad):
             j = int(bad[0])
             raise range_error(name, j if labels is None else int(labels[j]), us[j], self)
