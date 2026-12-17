@@ -188,6 +188,106 @@ class HandCases(unittest.TestCase):
         self.assertTrue(same(with_bit.bars[cols].to_numpy(), without.bars[cols].to_numpy()))
 
 
+# --- invariance (§7): a planted split leaves value unchanged ------------------------------------------------------
+def uniform(rng, lo, hi):
+    """``lo + (hi - lo) * rng.random()``: numpy's ``rng.uniform`` may fuse the multiply and add on arm64."""
+    return lo + (hi - lo) * rng.random()
+
+
+def random_case(seed):
+    """A strategy whose decisions come from data columns (so they are the same with and without a split) and whose
+    levels and sizes scale with the price, and its bars on a 1/64 grid from integer steps."""
+    rng = np.random.default_rng(seed)
+    n = int(rng.integers(30, 90))
+    steps = rng.integers(-40, 41, n) / 1024.0
+    c = np.empty(n)
+    px = float(rng.integers(20, 80))
+    for i in range(n):
+        px = max(np.round(px * (1.0 + steps[i]) * 64.0) / 64.0, 1.0)
+        c[i] = px
+    o = np.round(np.r_[c[:1], c[:-1]] * (1.0 + rng.integers(-6, 7, n) / 1024.0) * 64.0) / 64.0
+    h = np.maximum(o, c) + rng.integers(0, 33, n) / 64.0
+    l = np.minimum(o, c) - rng.integers(0, 33, n) / 64.0
+    go = np.where(rng.random(n) < 0.25, rng.choice([-1.0, 1.0], n), 0.0)
+    out = (rng.random(n) < 0.1).astype(float)
+    sl = c * (1.0 - rng.integers(1, 6, n) / 64.0)  # absolute levels for a long; a short's mirror below
+    tp = c * (1.0 + rng.integers(1, 9, n) / 64.0)
+    sl, tp = np.where(go < 0, tp, sl), np.where(go < 0, sl, tp)
+    lim = c * (1.0 - go * rng.integers(0, 3, n) / 64.0)
+    kind = ["abs", "from_entry", "limit", "none"][seed % 4]
+    frozen = bool(seed % 3 == 0)
+    policy = "reverse" if kind != "limit" and seed % 5 == 1 else "ignore"
+    size = [weir.percent_of_equity(50), weir.notional(2_000.0), weir.percent_of_equity(150)][seed % 3]
+    costs = weir.Costs(commission_pct=float(rng.choice([0.0, 0.1])), commission_per_order=float(rng.choice([0, 1])))
+    r_stop, r_tp = -float(rng.integers(1, 6)) / 64.0, float(rng.integers(1, 9)) / 64.0
+
+    def rules(open: Price, high: Price, low: Price, close: Price, go: Ratio, out: Bool, sl: Price, tp: Price,
+              lim: Price) -> Orders:
+        if kind == "abs":
+            return Orders(entry=go, exit=out, stop=sl, target=tp, frozen=frozen, when_in_position=policy)
+        if kind == "from_entry":
+            return Orders(entry=go, exit=out, stop=from_entry(r_stop), target=from_entry(r_tp), frozen=frozen,
+                          when_in_position=policy)
+        if kind == "limit":
+            return Orders(entry=go, exit=out, entry_type=limit(lim), stop=sl, frozen=frozen)
+        return Orders(entry=go, exit=out, when_in_position=policy)
+
+    s = Strategy(rules, f"inv{seed}", size=size, costs=costs, splits=True)
+    df = pd.DataFrame({"open": o, "high": h, "low": l, "close": c, "go": go, "out": out, "sl": sl, "tp": tp,
+                       "lim": lim})
+    return s, df, rng
+
+
+def planted(df, k, q):
+    """``df`` with a split of ``q`` at row ``k``: every price from ``k`` on divided by ``q``, and ``_split``."""
+    out = df.copy()
+    for col in ("open", "high", "low", "close", "sl", "tp", "lim"):
+        out.loc[k:, col] = out.loc[k:, col] / q
+    out["_split"] = 1.0
+    out.loc[k, "_split"] = q
+    return out
+
+
+class Invariance(unittest.TestCase):
+    def test_a_planted_split_leaves_value_unchanged(self):
+        # with q a power of two every price scales exactly, so the account is the same bits; other q within rounding
+        checked = 0
+        for seed in range(60):
+            s, df, rng = random_case(seed)
+            k = int(rng.integers(2, len(df) - 2))
+            q = [2.0, 0.5, 4.0, 0.25, 3.0, 1.0 / 3.0, 10.0, 0.05][seed % 8]
+            base = run(s, df.assign(_split=1.0))
+            split = run(s, planted(df, k, q))
+            a, b = base.bars, split.bars
+            exact = math.log2(q) == round(math.log2(q))
+            for col in ("cash", "equity"):
+                if exact:
+                    self.assertTrue(same(a[col], b[col]), (seed, col))
+                else:
+                    np.testing.assert_allclose(b[col], a[col], rtol=1e-9, atol=1e-7, err_msg=f"{seed} {col}")
+            pos = a["position"].to_numpy().copy()
+            pos[k:] *= q
+            np.testing.assert_allclose(b["position"], pos, rtol=1e-12, err_msg=str(seed))
+            self.assertEqual(len(a.trades if hasattr(a, "trades") else base.trades), len(split.trades), seed)
+            np.testing.assert_allclose(split.trades["pnl"], base.trades["pnl"], rtol=1e-9, atol=1e-7)
+            held = (split.trades["entry_bar"] < k) & (split.trades["exit_bar"] >= k)
+            self.assertTrue((split.trades["split_ratio"][held] == q).all())
+            self.assertTrue((split.trades["split_ratio"][~held] == 1.0).all())
+            checked += int(held.any())
+        self.assertGreater(checked, 10)  # enough trades held across their split
+
+    def test_batch_equals_live(self):
+        for seed in range(12):
+            s, df, rng = random_case(100 + seed)
+            df = planted(df, int(rng.integers(2, len(df) - 2)), [2.0, 3.0, 0.25][seed % 3])
+            for engine in ENGINES:
+                back = s.backtest(df, engine=engine).bars[list(s.output_names)].to_numpy()
+                live = s.live(engine=engine)
+                rows = [list(live.update(**{n: float(df[n].iloc[i]) for n, _ in s.inputs}).values.values())
+                        for i in range(len(df))]
+                self.assertTrue(same(np.asarray(rows)[:, :back.shape[1]], back), (seed, engine))
+
+
 # --- the field list (§6.3, §7): a new state field must say what a split does to it -------------------------------
 # Every attribute a broker holds after construction, by what a split does to it. A field added to the broker
 # without a line here fails `test_every_field_is_listed`: the author must decide whether it is price-valued.
