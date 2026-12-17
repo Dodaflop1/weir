@@ -660,14 +660,14 @@ def _infer_level(e: Expr) -> None:
     if ty.kind != "num" or ty.adjusted or ty.is_ratio and op == "div":
         return
     c = _level_coef(e)
-    if c is not None and abs(c) < 1e-9:  # a range in points (`isub`: on a tick grid)
+    if _is_range(c):  # a range in points (`isub`: on a tick grid)
         return
     e.level, e.coef = marked[0].level, c
 
 
 def _coef(a):
-    """``a``'s price coefficient: 0 when it isn't a raw price's level, None when unknown."""
-    return 0.0 if getattr(a, "level", None) is None else a.coef
+    """``a``'s price coefficients: {} when it isn't a raw price's level, None when unknown."""
+    return {} if getattr(a, "level", None) is None else a.coef
 
 
 def _number(a):
@@ -677,39 +677,75 @@ def _number(a):
     return float(a.params[0]) if a.op == "const" else None
 
 
+def _scaled(c: dict, k: float) -> dict:
+    return {f: v * k for f, v in c.items()}
+
+
+def _times(c: dict, factor, power: int) -> dict:
+    """``c`` with every term multiplied by the series ``factor`` raised to ``power`` (the terms' factor keys are
+    sorted ``(id, power)`` tuples, empty for a number)."""
+    out = {}
+    for f, v in c.items():
+        pw = dict(f)
+        pw[id(factor)] = pw.get(id(factor), 0) + power
+        key = tuple(sorted((i, p) for i, p in pw.items() if p))
+        out[key] = out.get(key, 0.0) + v
+    return out
+
+
+def _sum(ca: dict, cb: dict, sign: float) -> dict:
+    out = dict(ca)
+    for f, v in cb.items():
+        out[f] = out.get(f, 0.0) + sign * v
+    return out
+
+
+def _is_range(c) -> bool:
+    """A linear combination whose coefficients sum to zero, for every common factor: a range, not a level."""
+    return c is not None and all(abs(v) < 1e-9 for v in c.values())
+
+
 def _level_coef(e: Expr):
-    """The coefficient sum of a linear combination of raw prices (``_infer_level``), or None."""
+    """The coefficients of a linear combination of raw prices (``_infer_level``), or None (not one: a level).
+
+    A map from a common factor to the sum of the raw prices' coefficients that carry it: ``2 * close - open`` is
+    ``{1: 1}``, ``close * fx - open * fx`` (``fx`` a series) is ``{fx: 0}``, a range."""
     op, args = e.op, e.args
     if op in ("add", "iadd", "sub", "isub"):
         ca, cb = _coef(args[0]), _coef(args[1])
         if ca is None or cb is None:
             return None
-        return ca + cb if op in ("add", "iadd") else ca - cb
+        return _sum(ca, cb, 1.0 if op in ("add", "iadd") else -1.0)
     if op == "imul":
         c = _coef(args[0])
-        return None if c is None else c * float(e.params[0])
+        return None if c is None else _scaled(c, float(e.params[0]))
     if op in ("mul", "div"):
         x, y = args
         if op == "mul" and getattr(x, "level", None) is None:
             x, y = y, x
-        k = _number(y) if getattr(y, "level", None) is None else None
+        if getattr(x, "level", None) is None or getattr(y, "level", None) is not None:
+            return None  # a level over a level, or a product of two levels
         c = _coef(x)
-        if c is None or k is None or getattr(x, "level", None) is None:
+        if c is None:
             return None
-        return c * k if op == "mul" else (c / k if k else None)
+        k = _number(y)
+        if k is not None:
+            return _scaled(c, k) if op == "mul" else (_scaled(c, 1.0 / k) if k else None)
+        return _times(c, y, 1 if op == "mul" else -1)
     if op in ("neg", "t2p", "p2t"):
         c = _coef(args[0])
-        return None if c is None else (-c if op == "neg" else c)
+        return None if c is None else (_scaled(c, -1.0) if op == "neg" else c)
     if op in ("min2", "max2", "where"):
         vals = args[1:] if op == "where" else args
         cs = [_coef(v) for v in vals]
-        return cs[0] if all(getattr(v, "level", None) is not None for v in vals) and len(set(cs)) == 1 else None
+        same = all(getattr(v, "level", None) is not None for v in vals) and all(c == cs[0] for c in cs)
+        return cs[0] if same else None
     return None
 
 
 def _mark_raw(e: Expr, name: str) -> None:
     """Mark a futures program's raw input ``e`` (design 0038, §3.5): a level of coefficient 1."""
-    e.level, e.coef = name, 1.0
+    e.level, e.coef = name, {(): 1.0}
 
 
 def _source_text(loc) -> str | None:

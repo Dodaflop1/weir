@@ -627,12 +627,33 @@ class ChainStage:
         """Rows closer than ``bar`` (two in one session, for daily bars) would make the rules and the actions'
         ``known_at`` read a bar's end too late, a lookahead: refused, as design 0023 refuses them for event
         inputs."""
-        if t > prev and (self.sessions.first_closing_after(prev) == self.sessions.first_closing_after(t)
-                         if self.daily else t - prev < self.bar):
-            gap = "in the same session" if self.daily else f"{(t - prev) / 60e6:g} minutes apart"
-            raise ValueError(f"{what}: bars at {_iso(prev)} and {_iso(t)} are {gap}, closer than the chain's "
-                             f"bar={self.f.bar!r}: `bar=` must be the bars' length, or the roll rules would read a "
-                             "bar's end, and what is known then, too late (design 0038, §3.3)")
+        if self.daily:
+            self.check_daily(t, what)
+            if t > prev and self.sessions.first_closing_after(prev) == self.sessions.first_closing_after(t):
+                d = self.sessions.date_of(self.sessions.first_closing_after(t))
+                raise ValueError(f"{what}: the daily bars at {_iso(prev)} and {_iso(t)} are both in the session of "
+                                 f"trading date {d}, but bar={self.f.bar!r} declares one bar per session: a shorter "
+                                 "bar would make the roll rules read a bar's end, and what is known then, too late "
+                                 "(design 0038, §3.3)")
+        elif t > prev and t - prev < self.bar:
+            raise ValueError(f"{what}: bars at {_iso(prev)} and {_iso(t)} are {(t - prev) / 60e6:g} minutes apart, "
+                             f"closer than the chain's bar={self.f.bar!r}: `bar=` must be the bars' length, or the "
+                             "roll rules would read a bar's end, and what is known then, too late (design 0038, "
+                             "§3.3)")
+
+    def check_daily(self, t: float, what: str) -> None:
+        """A daily bar must start inside a session of the calendar (or at its open): one that starts between two
+        sessions, on a date the calendar has no session for (a vendor's bar on a day the calendar calls a
+        holiday), has no session to end with, and reading it as the next session's would put two bars in it."""
+        from . import calendars as cals
+        i = self.sessions.first_closing_after(t)
+        if t < self.sessions.opens[i]:
+            day = cals.local(int(t), self.zone)
+            raise ValueError(f"{what}: the daily bar at {_iso(t)} ({day:%Y-%m-%d %H:%M} in {self.cal.tz}) starts "
+                             f"between two sessions of the calendar {self.cal.name!r}: it has no session from the "
+                             f"close before it to the next open, {_iso(self.sessions.opens[i])} (trading date "
+                             f"{self.sessions.date_of(i)}). If the exchange traded that day, give `Futures(..., "
+                             "calendar=)` a calendar with that session; otherwise leave the bar out")
 
     def update(self, t: float, bars: dict):
         t = float(t)
@@ -647,6 +668,8 @@ class ChainStage:
             return None
         if self.last_t is not None:
             self.check_spacing(self.last_t, t, "chain rows")
+        elif self.daily:
+            self.check_daily(t, "chain rows")
         self.last_t = t
         self.row += 1
         nan = math.nan
@@ -807,6 +830,8 @@ def run(futures: Futures, chain: Chain, *, check: bool = True) -> StageRun:
                        has_bars=chain.with_bars if check else None)
     for k in chain.with_bars:  # each contract's own bars at least `bar` apart (one per session for daily bars)
         tk = chain.t[chain.k == k]
+        if stage.daily and len(tk):
+            stage.check_daily(float(tk[0]), f"chain bars of {chain.contracts[k]}")
         for a, b in zip(tk[:-1], tk[1:]):
             stage.check_spacing(float(a), float(b), f"chain bars of {chain.contracts[k]}")
     oi = None

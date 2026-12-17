@@ -136,6 +136,13 @@ def make_bars(times, names, rng, *, carry=1100, start_tick=80_000, step=20, volu
     return pd.DataFrame(rows, columns=["t", "contract", "open", "high", "low", "close", "volume"])
 
 
+def chain_df(chain):
+    """A chain's bars back in long format."""
+    return pd.DataFrame({"t": pd.to_datetime(chain.t.astype(np.int64), unit="us", utc=True),
+                         "contract": [chain.contracts[k] for k in chain.k],
+                         **{c: chain.values[c] for c in ("open", "high", "low", "close", "volume")}})
+
+
 def last_of(tb) -> dict:
     return dict(zip(tb["contract"], tb["last_trade"]))
 
@@ -407,7 +414,8 @@ class BarLength(unittest.TestCase):
 
     def test_fifteen_minute_bars_declared_daily(self):
         chain, _ = self.fifteen(oi=True)
-        with self.assertRaisesRegex(ValueError, "are in the same session, closer than the chain's bar='1D'"):
+        with self.assertRaisesRegex(ValueError, r"are both in the session of trading date 2026-12-0\d, but "
+                                                r"bar='1D' declares one bar per session"):
             wf.run(nq(wf.Roll.open_interest(), bar="1D"), chain)
 
     def test_contracts_on_offset_grids(self):
@@ -460,6 +468,25 @@ class DailyBars(unittest.TestCase):
         r = wf.run(nq(bar="1D"), chain)
         exp = r.frame.index[r.frame["_expire"] == 1.0]
         self.assertEqual([chi(t_us(x)) for x in exp], ["2026-12-16 17:00"])
+
+    def test_a_bar_on_a_date_the_calendar_has_no_session_for(self):
+        """A vendor's daily bar on Good Friday 2027 (26 March), a holiday of the calendar: it starts between two
+        sessions, so it is refused, naming the date and the fix (review of phase 1: it was read as Monday's session's
+        and refused as "in the same session" as Monday's bar, three days later)."""
+        tb = table("2027-03", "2027-12")
+        times = list(grid("2027-03-15 00:00", "2027-04-02 00:00", wf._bar_us("1D")))
+        good_friday = us("2027-03-25 17:00")
+        self.assertNotIn(good_friday, times)
+        times = np.array(sorted(times + [good_friday]), dtype=np.int64)
+        chain = wf.Chain(make_bars(times, ["NQH27", "NQM27"], np.random.default_rng(4), last=last_of(tb)), tb)
+        with self.assertRaisesRegex(ValueError, r"chain bars of NQM27: the daily bar at 2027-03-25 22:00:00\+00:00 "
+                                                r"\(2027-03-25 17:00 in America/Chicago\) starts between two "
+                                                r"sessions of the calendar 'CME'.*trading date 2027-03-29.*give "
+                                                r"`Futures\(..., calendar=\)` a calendar with that session"):
+            wf.run(nq(bar="1D"), chain)
+        traded = Calendar.session(CHI, "17:00", "16:00", start="2024-01-01", end="2029-12-31")   # no holiday
+        ok = wf.run(wf.Futures(wf.NQ, bar="1D", calendar=traded), wf.Chain(chain_df(chain), tb))
+        self.assertIn(pd.Timestamp(good_friday, unit="us", tz="UTC"), ok.frame.index)
 
     def test_across_a_dst_change(self):
         """Daily bars 23 or 25 hours apart around a DST change are one per session: accepted."""
@@ -984,7 +1011,9 @@ class W0240(unittest.TestCase):
                            ("a pivot", lambda o, h, l, c: lag(2 * ((h + l + c) / 3) - l, 1) / c),
                            ("a float pivot", lambda o, h, l, c: lag(2.0 * ((h + l + c) / 3.0) - l, 1) / c),
                            ("negated", lambda o, h, l, c: lag(-(c - 2 * o), 1) / c),
-                           ("level times a series", lambda o, h, l, c: lag(c * (h - l) / o, 1) / c)):
+                           ("level times a series", lambda o, h, l, c: lag(c * (h - l) / o, 1) / c),
+                           ("levels times different series",
+                            lambda o, h, l, c: lag(c * (h - l) - o * (c - l), 1) / (c * c))):
             with self.subTest(name):
                 def fn(open: Price, high: Price, low: Price, close: Price) -> Ratio:
                     return body(open, high, low, close)
@@ -1034,15 +1063,18 @@ class W0240(unittest.TestCase):
     def test_what_compiles(self):
         @signal(futures=nq())
         def fine(t: Time, open: Price, high: Price, low: Price, close: Price, volume: Volume,
-                 chain_volume: Volume) -> dict:
+                 chain_volume: Volume, fx: Ratio) -> dict:
             stop = as_traded(lag(adjusted(low), 5))
+            k = rolling_mean(volume / chain_volume, 5)   # a series common to two terms: still a range
             return {"a": close > 20000, "b": close - open, "c": (close + (close - stop) * 1.5) / close,
                     "d": lag(close < open, 5), "e": rolling_sum(where(close > open, 1.0, 0.0), 5), "f": lag((close - open) / open, 1),
                     "g": rolling_mean(high - low, 14), "h": rolling_mean(chain_volume, 5),
                     "i": lag(volume / chain_volume, 2), "j": ema(adjusted(close), 5) / adjusted(close),
                     "k": lag(close / open, 3), "m": stop,
                     "n": lag((high + low) / 2 - close, 1), "o": rolling_mean(2 * close - open - close, 3),
-                    "p": lag(-(high - low), 1), "q2": lag(where(close > open, close - low, open - low), 1)}
+                    "p": lag(-(high - low), 1), "q2": lag(where(close > open, close - low, open - low), 1),
+                    "r": ema(close * fx - open * fx, 10), "s": lag(high * k - low * k, 1),
+                    "u": rolling_mean((close - open) * fx / k, 3)}
         self.assertEqual(fine.ir.futures.spec.root, "NQ")
 
         @strategy(futures=nq(), size=contracts(1), costs=Costs(commission_per_unit=2.5, slippage_ticks=1))
