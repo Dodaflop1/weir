@@ -16,6 +16,9 @@
  * bits, column for column.
  * Calendar fields (IR 24): the golden v24_calendar_fields through a stream
  * restored from a snapshot part way through, and a tick past a zone refused.
+ * Account rules (design 0037, IR 25): the golden v25_account_eod through a
+ * stream restored from a snapshot mid-evaluation, its outputs named, and a
+ * tick past its calendar table refused.
  * Event inputs (design 0023, IR 17): the golden v17_events through
  * weir_batch_events and through a stream with every event pushed (restored
  * part way through from a snapshot), each event-push error kind, and a panel
@@ -216,8 +219,8 @@ static void load_errors(void) {
     char buf[64];
     CHECK(weir_program_load(path_of("no-such-file.weir-ir")) == NULL, "a missing file loaded");
     CHECK(contains(weir_last_error(), "cannot read"), "missing file");
-    CHECK(weir_program_load(path_of("v25_future.weir-ir")) == NULL, "IR 25 loaded");
-    CHECK(contains(weir_last_error(), "unsupported IR version 25"), "future version");
+    CHECK(weir_program_load(path_of("v26_future.weir-ir")) == NULL, "IR 26 loaded");
+    CHECK(contains(weir_last_error(), "unsupported IR version 26"), "future version");
     CHECK(weir_program_load(path_of("v17_adjust_too_early.weir-ir")) == NULL, "adjusted prices in IR 17 loaded");
     CHECK(contains(weir_last_error(), "line"), "adjusted prices need IR 18");
     CHECK(weir_program_load(path_of("v7_derived.weir-ir")) == NULL, "a calendar field loaded");
@@ -360,6 +363,67 @@ static void calendar_fields(void) {
     row[0] = 4.2e15; /* 2103: past the zones' 1970 to 2099 */
     CHECK(weir_stream_update_into(s, row, n_in, out, n_out) == WEIR_REJECTED, "v24_calendar_fields: past the zone");
     check_tick_error(s, WEIR_TICK_CALENDAR_RANGE, "calendar field's zone");
+    weir_stream_free(s);
+    weir_program_free(p);
+}
+
+/* Account rules (design 0037, IR 25): the evaluation's outputs follow the
+ * broker's; a stream restored from a snapshot mid-evaluation (a day open, the
+ * table's cursor and the trailing peak in the state) gives the golden bits; a
+ * tick past the calendar table the rules read is refused. */
+static void account_rules(void) {
+    WeirProgram *p = weir_program_load(path_of("v25_account_eod.weir-ir"));
+    WeirStream *s, *c;
+    size_t n_in, n_out, rows, r, j, len;
+    uint8_t *snap;
+    char name[64];
+    double row[MAX_COLS], out[MAX_COLS];
+
+    CHECK(p != NULL, "v25_account_eod: %s", weir_last_error());
+    if (!p) {
+        return;
+    }
+    n_in = weir_program_inputs(p);
+    n_out = weir_program_outputs(p);
+    CHECK(n_in == 9 && n_out == 31, "v25_account_eod: %zu inputs, %zu outputs", n_in, n_out);
+    CHECK(weir_program_ir_version(p) == 25, "v25_account_eod: IR %u", weir_program_ir_version(p));
+    CHECK(weir_program_output_name(p, 15, name, sizeof name) == 10 && strcmp(name, "eval_state") == 0,
+          "v25_account_eod: output 15 is %s", name);
+    CHECK(weir_program_input_is_time(p, 8) == 1, "v25_account_eod: _t is a timestamp");
+    if (n_in != 9 || n_out != 31) {
+        weir_program_free(p);
+        return;
+    }
+    rows = read_golden("v25_account_eod.golden", n_in, n_out);
+    CHECK(rows >= 300, "v25_account_eod: only %zu golden rows", rows);
+    s = weir_stream_new(p);
+    c = NULL;
+    for (r = 0; r < rows; r++) {
+        if (r == rows / 2) {
+            snap = take_snapshot(s, &len);
+            CHECK(snap != NULL, "v25_account_eod: a snapshot");
+            if (snap) {
+                c = weir_stream_restore(p, snap, len, NULL);
+                CHECK(c != NULL, "v25_account_eod: restore: %s", weir_last_error());
+                free(snap);
+            }
+            if (c) {
+                weir_stream_free(s);
+                s = c;
+            }
+        }
+        for (j = 0; j < n_in; j++) {
+            row[j] = g_in[j][r];
+        }
+        CHECK(weir_stream_update_into(s, row, n_in, out, n_out) == WEIR_OK, "v25_account_eod: tick %zu", r);
+        for (j = 0; j < n_out; j++) {
+            CHECK(same(out[j], g_out[j][r]), "v25_account_eod: output %zu at tick %zu: %016llx, golden %016llx",
+                  j, r, (unsigned long long)bits(out[j]), (unsigned long long)bits(g_out[j][r]));
+        }
+    }
+    row[8] = 1.77e15; /* 2026: past the calendar's 2024 and 2025 */
+    CHECK(weir_stream_update_into(s, row, n_in, out, n_out) == WEIR_REJECTED, "v25_account_eod: past the calendar");
+    check_tick_error(s, WEIR_TICK_CALENDAR_RANGE, "calendar");
     weir_stream_free(s);
     weir_program_free(p);
 }
@@ -1179,6 +1243,7 @@ int main(int argc, char **argv) {
     snapshots();
     capacity();
     calendar_fields();
+    account_rules();
     events();
     adjusted();
     /* NULL handles are tolerated */

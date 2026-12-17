@@ -137,6 +137,40 @@ def next_local_time(start, tod_us, z) -> int:
     return x
 
 
+_FLAT_ENTRIES: dict = {}
+
+
+def flat_entries(table: "Table", tod_us) -> list:
+    """Design 0037, D13: the flat-by instants of ``flat_by="HH:MM"`` (``tod_us``, µs since midnight in the
+    calendar's zone) on a ``"1D"`` table, as the IR's ``flatby`` section carries them: ``[(from, before), ...]``, the
+    session ``[start, end)`` flattening at ``end - before`` with the entry of the last ``from`` at most ``start``.
+    ``before`` is ``end - min(next_local_time(start, tod), end)``, the broker's own instant, so ``end - before`` is
+    that instant to the bit (whole µs below 2^53); an entry is written where it changes. Cached per table and time."""
+    key = (table.id, float(tod_us))
+    out = _FLAT_ENTRIES.get(key)
+    if out is None:
+        z = zone(table.calendar.tz)
+        out, last = [], None
+        for k in range(table.first_year, table.last_year + 1):
+            starts, ends, _ = table.piece(k)
+            for a, b in zip(starts.tolist(), ends.tolist()):
+                flat = float(min(float(next_local_time(a, tod_us, z)), b))
+                before = int(b - flat)
+                if before != last:
+                    out.append((int(a), before))
+                    last = before
+        _FLAT_ENTRIES[key] = out
+    return out
+
+
+def flat_lines(table: "Table", tod_us, calendar_id: int, local_id: int) -> list:
+    """The IR lines of a flat-by table (design 0037, D13): ``flatby <id> <calendar id> <time of day µs> <n>``, then
+    one ``from <session start µs> <before µs>`` line per entry of :func:`flat_entries`."""
+    entries = flat_entries(table, tod_us)
+    return ([f"flatby {local_id} {calendar_id} {int(tod_us)} {len(entries)}"]
+            + [f"from {a} {b}" for a, b in entries])
+
+
 def days(d: _dt.date) -> int:
     """Days since 1970-01-01."""
     return (d - EPOCH_DATE).days

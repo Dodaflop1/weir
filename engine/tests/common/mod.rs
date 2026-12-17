@@ -140,14 +140,20 @@ pub enum Kind {
     CostSeries,
     /// A panel strategy with a cost-series broker per lane and the account totals (IR 23).
     PanelCostSeries,
+    /// A strategy whose broker has account rules (IR 25, design 0037 phase 2): bit 11 of the flag word, a
+    /// generated calendar table read at the timeframe clock, every rule at the edges of its range (no rule, a
+    /// limit too small or too large to matter, `before_close`, `start=`), and margin, financing, entry orders,
+    /// percent costs and trade management now and then. Not on panels: sleeves with account rules are refused
+    /// (W0238, phase 3).
+    Account,
 }
 
-pub const KINDS: [Kind; 23] = [Kind::Signal, Kind::Strategy, Kind::Panel, Kind::PanelStrategy, Kind::Portfolio,
+pub const KINDS: [Kind; 24] = [Kind::Signal, Kind::Strategy, Kind::Panel, Kind::PanelStrategy, Kind::Portfolio,
                                Kind::Timeframe, Kind::PanelTimeframe, Kind::Rolling, Kind::PanelRolling,
                                Kind::Capacity, Kind::PanelCapacity, Kind::Margin, Kind::PanelMargin,
                                Kind::EntryOrders, Kind::PanelEntryOrders, Kind::Operators, Kind::PanelOperators,
                                Kind::PercentCosts, Kind::PanelPercentCosts, Kind::Management, Kind::PanelManagement,
-                               Kind::CostSeries, Kind::PanelCostSeries];
+                               Kind::CostSeries, Kind::PanelCostSeries, Kind::Account];
 
 /// Where `random_rows` starts an IR 12 golden (15 January 2024): inside every golden's calendar.
 const GOLDEN_TF_T0: f64 = 1.7052768e15;
@@ -201,6 +207,8 @@ struct Gen<'a> {
     management: bool,
     /// Brokers have cost series (IR 23, design 0039 phase 2).
     series: bool,
+    /// Brokers have account rules (IR 25, design 0037 phase 2).
+    account: bool,
 }
 
 impl Gen<'_> {
@@ -404,7 +412,7 @@ impl Gen<'_> {
     /// nodes, the tick pair always, the flag word and the cap, `k` and the
     /// open reference). Returns its first node and its output count.
     fn broker(&mut self, args: &[usize]) -> (usize, usize) {
-        if self.margin || self.entry_orders || self.percent || self.management || self.series {
+        if self.margin || self.entry_orders || self.percent || self.management || self.series || self.account {
             return self.margin_broker(args);
         }
         if self.capacity {
@@ -492,7 +500,10 @@ impl Gen<'_> {
     /// more slots (3 more with capacity too). With trade management (IR 22, design 0036 phase 2), bit 9 always
     /// and the others now and then, its activation level and offset from any nodes, and 2 more slots.
     fn margin_broker(&mut self, args: &[usize]) -> (usize, usize) {
-        let flags = if self.series {
+        let flags = if self.account {
+            // never with capacity (refused) or cost series (their timetable would come before the calendar table)
+            2048 | [0, 0, 4, 8, 12, 128, 256, 512, 640, 136][self.rng.below(10)]
+        } else if self.series {
             // now and then with trade management too (design 0036 phase 2's block before this one's)
             1024 | [0, 0, 256, 1, 4, 128, 257, 384, 512, 640, 516][self.rng.below(11)]
         } else if self.management {
@@ -549,6 +560,15 @@ impl Gen<'_> {
                     }
                     self.tables.push(tt);
                 }
+            }
+        }
+        if flags & 2048 != 0 {
+            // account rules: the clock, and a generated calendar table (the first, so it is table 0)
+            extra.push(self.time_node);
+            if self.n_tables == 0 {
+                let text = self.table(0);
+                self.tables.push(text);
+                self.n_tables = 1;
             }
         }
         let ticked = self.rng.below(3) == 0;
@@ -625,15 +645,46 @@ impl Gen<'_> {
             }
             block.extend(b.iter().map(|v| format!("{v:?}")));
         }
+        if flags & 2048 != 0 {
+            // design 0037's 18 params (`engine_py.ACCOUNT_PARAMS`), valid, at the edges of their ranges; the
+            // capital is 10,000
+            let dd: f64 = *r.pick(&[f64::NAN, 20.0, 300.0, 2_000.0, 1e9]);
+            let lock = if dd.is_nan() { *r.pick(&[f64::INFINITY, -5.0, 10_000.0]) }
+                       else { *r.pick(&[f64::INFINITY, 10_000.0 - dd, 10_000.0, 10_300.0]) };
+            let flat_kind = r.below(2) * 2; // none, or before_close (flat_by="HH:MM" needs a flatby table)
+            let flat_value = if flat_kind == 2 { *r.pick(&[0.0, 60_000_000.0, 3_600_000_000.0, 1e12]) } else { 0.0 };
+            let b: [f64; 18] = [
+                *r.pick(&[f64::NEG_INFINITY, f64::NEG_INFINITY, 1.7e15, -1e15]),
+                0.0,
+                flat_kind as f64,
+                flat_value,
+                *r.pick(&[f64::NAN, 5.0, 150.0, 1_000.0]),
+                r.below(2) as f64,
+                r.below(2) as f64,
+                dd,
+                r.below(3) as f64,
+                lock,
+                r.below(2) as f64,
+                *r.pick(&[f64::NAN, 50.0, 1_000.0, 1e12]),
+                *r.pick(&[0.0, 1.0, 3.0]),
+                *r.pick(&[f64::NAN, 0.5, 1.0, 1e-9]),
+                *r.pick(&[0.0, 1.0, 3.0]),
+                *r.pick(&[f64::INFINITY, 1.0, 0.5, 100.0]),
+                r.below(2) as f64,
+                *r.pick(&[TF_BAR, 1.0, 3_600_000_000.0]),
+            ];
+            block.extend(b.iter().map(|v| format!("{v:?}")));
+        }
         let two_exits = (policy == 1 && moc == 1) || flags & 1 != 0 || (policy == 1 && flags & 4 != 0)
-            || (policy == 1 && fill_bar == 1);
+            || (policy == 1 && fill_bar == 1) || (policy == 1 && flags & 2048 != 0);
         let costbits = flags & (256 | 1024) != 0;
         let n_out = if two_exits { 18 } else { 15 } + [(1, 4), (4, 5), (8, 4), (128, 3)].iter()
             .filter(|(bit, _)| flags & bit != 0).map(|(_, n)| n).sum::<usize>()
             + if costbits { if two_exits { 3 } else { 2 } } else { 0 }
             + if costbits && flags & 1 != 0 { 3 } else { 0 }
             + if flags & 512 != 0 { 2 } else { 0 }
-            + if flags & 1024 != 0 { kinds.iter().filter(|k| **k != 0).count() + 3 } else { 0 };
+            + if flags & 1024 != 0 { kinds.iter().filter(|k| **k != 0).count() + 3 } else { 0 }
+            + if flags & 2048 != 0 { 16 } else { 0 };
         let args_s: Vec<String> = args.iter().chain(&extra).map(usize::to_string).collect();
         let p_s: Vec<String> = p.iter().map(|v| format!("{v:?}")).collect();
         let tick = if ticked { "1 100" } else { "0 0" };
@@ -859,8 +910,9 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
     let percent = matches!(kind, Kind::PercentCosts | Kind::PanelPercentCosts);
     let management = matches!(kind, Kind::Management | Kind::PanelManagement);
     let series = matches!(kind, Kind::CostSeries | Kind::PanelCostSeries);
+    let account = kind == Kind::Account;
     let strategy = matches!(kind, Kind::Strategy | Kind::PanelStrategy | Kind::Portfolio) || capacity || margin
-        || entry_orders || percent || management || series;
+        || entry_orders || percent || management || series || account;
     let panel = matches!(kind, Kind::Panel | Kind::PanelStrategy | Kind::Portfolio | Kind::PanelTimeframe
                                | Kind::PanelRolling | Kind::PanelCapacity | Kind::PanelMargin | Kind::PanelEntryOrders
                                | Kind::PanelOperators | Kind::PanelPercentCosts | Kind::PanelManagement
@@ -869,10 +921,11 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
     // percent costs with design 0040's operators now and then: both in one IR 21 program
     let operators = matches!(kind, Kind::Operators | Kind::PanelOperators) || percent;
     let tf = matches!(kind, Kind::Timeframe | Kind::PanelTimeframe);
+    let clock = tf || account; // account rules read the generated calendar tables at the timeframe clock
     let n_values = if strategy { 4 } else { 1 + rng.below(3) };
     let mut g = Gen { rng, lines: Vec::new(), n: 0, time_node: n_values, panel, two_exits: false, ticked: false, tf,
                       fresh: false, tables: Vec::new(), n_tables: 0, node_line: Vec::new(), rolling, operators,
-                      capacity, margin, entry_orders, percent, management, series };
+                      capacity, margin, entry_orders, percent, management, series, account };
     for c in 0..=n_values {
         g.push(format!("input 0 1 {c}.0"));
     }
@@ -908,6 +961,7 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
         outs
     };
     let version = match kind {
+        Kind::Account => 25,
         Kind::Management | Kind::PanelManagement => 22,
         Kind::CostSeries | Kind::PanelCostSeries => 23,
         Kind::PercentCosts | Kind::PanelPercentCosts => 21,
@@ -929,7 +983,7 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
         let name = if strategy { ["open", "high", "low", "close"][c].to_string() } else { format!("x{c}") };
         text.push_str(&format!("input {c} {name} Price\n"));
     }
-    text.push_str(&format!("input {n_values} {} Time time\n", if tf { TF_CLOCK } else { "t" }));
+    text.push_str(&format!("input {n_values} {} Time time\n", if clock { TF_CLOCK } else { "t" }));
     for j in 0..outputs.len() {
         text.push_str(&format!("output {j} y{j} Ratio\n"));
     }

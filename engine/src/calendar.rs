@@ -701,6 +701,77 @@ impl Zone {
     }
 }
 
+/// The most entries a flat-by table may have (the parser's bound): one per session at most, and a calendar
+/// table's instants are below 2^53 µs, about 285 years of daily sessions.
+pub(crate) const MAX_FLAT_ENTRIES: usize = 1 << 17;
+
+/// Design 0037 (D13): the flat-by instants of `flat_by="HH:MM"` on one calendar table, as the IR carries them
+/// after the timetables, so that the engine does no time-zone arithmetic:
+///
+/// ```text
+/// flatby <id> <calendar id> <time of day µs> <n entries>
+/// from <session start µs> <before µs>     (n lines)
+/// ```
+///
+/// The session `[start, end)` of the calendar table flattens at `end - before`, with `before` the entry of the
+/// last line whose `from` is at most `start`: Python's `min(next_local_time(start, tod), end)`, written once per
+/// change (a half day, a DST change inside a session). Lines are sorted by `from`, the first at the calendar
+/// table's start, and no line repeats the one before it. A broker finds its table by the calendar and the time
+/// of day it names (its `table` and `flat_value` params).
+#[derive(Clone, Debug)]
+pub(crate) struct FlatBy {
+    pub calendar: usize,
+    pub tod: f64,
+    from: Arc<[f64]>,
+    before: Arc<[f64]>,
+}
+
+impl FlatBy {
+    /// The header's tokens (after `flatby <id>`): `(calendar id, time of day, entries)`, checked.
+    pub(crate) fn header<'a>(mut tok: impl Iterator<Item = &'a str>) -> Result<(usize, f64, usize), String> {
+        let calendar = count(tok.next(), "calendar id", 0)? as usize;
+        let tod = whole_us(tok.next(), "time of day")?;
+        let n = count(tok.next(), "entry count", 1)? as usize;
+        if tok.next().is_some() {
+            return Err("unexpected tokens after the flat-by table's entry count".into());
+        }
+        if !(0.0..DAY_US as f64).contains(&tod) {
+            return Err(format!("a flat-by time of day {tod} is outside [0, 1 day)"));
+        }
+        if n > MAX_FLAT_ENTRIES {
+            return Err(format!("a flat-by table has at most {MAX_FLAT_ENTRIES} entries"));
+        }
+        Ok((calendar, tod, n))
+    }
+
+    /// A flat-by table from its parsed lines on `table` (its calendar table), checked: `from` sorted, the first
+    /// at the table's start, each inside its range; each `before` whole, at least 0 and different from the one
+    /// before it.
+    pub(crate) fn new(calendar: usize, tod: f64, entries: Vec<(f64, f64)>, table: &Table) -> Result<FlatBy, String> {
+        if entries.first().map(|e| e.0) != Some(table.lo) {
+            return Err("a flat-by table's first entry is at its calendar table's start".into());
+        }
+        let (mut prev, mut last) = (f64::NEG_INFINITY, f64::NAN);
+        for &(from, before) in &entries {
+            if from <= prev || from >= table.hi || !(0.0..LIMIT as f64).contains(&before) || before == last {
+                return Err(format!("a flat-by table's entry at {from} is out of order, past its calendar, \
+                                    negative, or repeats the one before it"));
+            }
+            prev = from;
+            last = before;
+        }
+        let (from, before): (Vec<f64>, Vec<f64>) = entries.into_iter().unzip();
+        Ok(FlatBy { calendar, tod, from: from.into(), before: before.into() })
+    }
+
+    /// The flat-by instant of the session `[start, end)`.
+    #[inline]
+    pub(crate) fn instant(&self, start: f64, end: f64) -> f64 {
+        let j = self.from.partition_point(|f| *f <= start).saturating_sub(1);
+        end - self.before.get(j).copied().unwrap_or(0.0)
+    }
+}
+
 /// A calendar field (Python's `CALENDAR_FIELDS`, computed by `weir.clock.calendar_field`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Field {

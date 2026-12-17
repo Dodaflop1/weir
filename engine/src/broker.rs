@@ -46,11 +46,21 @@
 //! each field gives the bar's fills and three counts as outputs, and each
 //! series field's latch as state.
 //!
+//! A broker with account rules (bit 11, design 0037 phase 2, IR 25) plays a prop-firm evaluation's rules: the
+//! daily loss and trailing drawdown as a level on the bar's path, the flat-by time, the trade and contract
+//! limits, and the pass (`account`, a child module): eighteen more params (the calendar table and flat-by table
+//! they name among them), one more arg (the bar's time), sixteen more outputs and the evaluation's state.
+//!
 //! On the tick path (design 0006, §4.2): no `unwrap`, `expect`, `panic!` or
 //! `unreachable!` (denied below); indexing is in range by construction (the
 //! parser's checks, noted where it matters). No `mul_add`: every product and
 //! sum is rounded on its own, as in Python.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
+mod account;
+
+pub(crate) use account::{AccountRules, ACCOUNT_PARAMS};
+use account::{AcctBar, Evaluation, Walk, ACCOUNT_OUTPUTS};
 
 use crate::calendar::Timetable;
 use crate::cs::{planted, Bug};
@@ -62,9 +72,9 @@ use crate::snapshot::{Reader, SnapshotError, Writer};
 /// financing's 4 (`O_FINANCING`), entry orders' 3 (`O_ENTRY_ORDERS`), percent
 /// costs' 3 (`O_ADVERSE`) and, with capacity too, 3 more (`O_IMPACT`), trade
 /// management's 2 (`O_MANAGEMENT`), then cost series' 4 values (`O_COSTS`) and
-/// 3 counts (`O_COST_COUNTS`). `Broker::outputs` gives the broker's own `n_out`
-/// of them in the file's order.
-pub const N_OUT: usize = 49;
+/// 3 counts (`O_COST_COUNTS`), and account rules' 16 (`O_ACCOUNT`). `Broker::outputs`
+/// gives the broker's own `n_out` of them in the file's order.
+pub const N_OUT: usize = 65;
 /// The outputs of a capacity broker (design 0021) without margin or financing.
 #[cfg(test)]
 pub const N_OUT_CAPACITY: usize = 22;
@@ -80,7 +90,7 @@ pub const N_ARGS_CAPACITY: usize = 14;
 /// The most args a broker can have (every block of design 0022's flag word
 /// that this engine runs): also the width of the row `step_with_overflow`
 /// reads, in the file's order.
-pub const N_ARGS_MAX: usize = N_ARGS + 3 + 2 + 3 + 2 + 2 + 5;
+pub const N_ARGS_MAX: usize = N_ARGS + 3 + 2 + 3 + 2 + 2 + 5 + 1;
 pub const N_PARAMS: usize = 15;
 /// The params of a capacity broker (design 0021, D13): the 15, the tick pair
 /// (`0 0` off a grid), the flag word, then max participation, `k` and the open
@@ -113,6 +123,8 @@ const O_MANAGEMENT: usize = 40;
 /// fills (the broker's own fields only), then `cost_held`, `cost_unseen`, `cost_stale`.
 const O_COSTS: usize = 42;
 const O_COST_COUNTS: usize = 46;
+/// Account rules' (design 0037): `eval_state` to `trades_left` (`engine_py.ACCOUNT_OUTPUT_NAMES`).
+const O_ACCOUNT: usize = 49;
 
 // The fixed positions of each block's args in the row `step` reads after `Broker::arg_pos` placed them.
 const A_CAPACITY: usize = N_ARGS;
@@ -122,6 +134,8 @@ const A_ENTRY_ORDERS: usize = A_FINANCING + 3;
 const A_MANAGEMENT: usize = A_ENTRY_ORDERS + 2;
 /// Cost series: each series field's series at `A_SERIES + field`, then `t` (`A_SERIES + 4`).
 const A_SERIES: usize = A_MANAGEMENT + 2;
+/// Account rules: the bar's time (design 0037).
+const A_ACCOUNT: usize = A_SERIES + 5;
 
 // exit_reason codes
 const STOP: f64 = 1.0;
@@ -133,6 +147,12 @@ const CLOSE: f64 = 5.0;
 const REST: f64 = 6.0;
 /// A liquidation (design 0022, D6).
 const LIQUIDATION: f64 = 7.0;
+/// An account rule's forced flatten, and the flat-by flatten (design 0037, D5 and D6).
+const ACCOUNT_EXIT: f64 = 8.0;
+const FLAT_TIME: f64 = 9.0;
+/// Phase 1's refusal, kept (design 0037, §13).
+const CAPACITY_REFUSED: &str = "`broker`: account rules with capacity are not supported yet (a capped exit would \
+                                leave a rest on the account level's path)";
 
 /// The first IR version whose brokers may have two exit slots: the "reverse"
 /// policy with a market-on-close argument (design 0016, D7).
@@ -162,6 +182,9 @@ pub(crate) const MANAGEMENT_VERSION: u32 = 22;
 /// The first IR version with cost series (design 0039, phase 2): bit 10 of the broker flag word. IR 24 (calendar
 /// fields, LUC-119) adds no bit, so the newest version this engine reads (`ir::MAX_VERSION`) is one above it.
 pub(crate) const COST_SERIES_VERSION: u32 = 23;
+/// The first IR version with account rules (design 0037, phase 2): bit 11 of the broker flag word. IR 24 is
+/// calendar fields (LUC-119).
+pub(crate) const ACCOUNT_RULES_VERSION: u32 = 25;
 
 /// Bit 0 of the broker flag word (design 0022, §5.1): capacity (design 0021).
 pub(crate) const FLAG_CAPACITY: u64 = 1;
@@ -177,9 +200,11 @@ pub(crate) const FLAG_PERCENT_COSTS: u64 = 256;
 pub(crate) const FLAG_MANAGEMENT: u64 = 512;
 /// Bit 10: cost series (design 0039, phase 2): costs as series or timetables, and `max_age`.
 pub(crate) const FLAG_COST_SERIES: u64 = 1024;
+/// Bit 11: account rules (design 0037): daily loss, trailing drawdown, flat-by time, trade and contract limits.
+pub(crate) const FLAG_ACCOUNT: u64 = 2048;
 /// The bits this engine runs.
 const FLAG_RUN: u64 = FLAG_CAPACITY | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS | FLAG_PERCENT_COSTS
-    | FLAG_MANAGEMENT | FLAG_COST_SERIES;
+    | FLAG_MANAGEMENT | FLAG_COST_SERIES | FLAG_ACCOUNT;
 
 /// The params each block this engine runs adds, in bit order (design 0022, §5.1).
 pub(crate) const CAPACITY_PARAMS: usize = 3;
@@ -192,9 +217,10 @@ pub(crate) const COST_SERIES_PARAMS: usize = 10;
 
 /// The bits of the broker flag word that designs have claimed (design 0022,
 /// §5.1; design 0026 claims bits 5 and 6, design 0036 bits 7 and 9, design
-/// 0039 bits 8 and 10), each with its block's name and the first IR version
-/// that has it (`None`: not yet assigned). Bits 11 to 52 are reserved and must be 0.
-pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 11] = [
+/// 0039 bits 8 and 10, design 0037 bit 11), each with its block's name and the
+/// first IR version that has it (`None`: not yet assigned). Bits 12 to 52 are
+/// reserved and must be 0.
+pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 12] = [
     (0, "capacity (design 0021)", Some(CAPACITY_VERSION)),
     (1, "split adjustment (design 0020)", Some(18)),
     (2, "margin (design 0022)", Some(MARGIN_VERSION)),
@@ -206,6 +232,7 @@ pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 11] = [
     (8, "percent costs (design 0039)", Some(PERCENT_COSTS_VERSION)),
     (9, "trade management (design 0036)", Some(MANAGEMENT_VERSION)),
     (10, "cost series (design 0039)", Some(COST_SERIES_VERSION)),
+    (11, "account rules (design 0037)", Some(ACCOUNT_RULES_VERSION)),
 ];
 
 /// A flag word is a whole number below 2^53 (design 0022, §5.1).
@@ -241,7 +268,7 @@ pub(crate) fn parse_flag_word(token: &str, version: u32) -> Result<u64, String> 
         }
     }
     if rest != 0 {
-        return Err(format!("`broker`: flag word {word} sets reserved bits ({rest:#x}): bits 11 to 52 must be 0"));
+        return Err(format!("`broker`: flag word {word} sets reserved bits ({rest:#x}): bits 12 to 52 must be 0"));
     }
     Ok(word)
 }
@@ -253,7 +280,7 @@ pub(crate) fn flagged_params(flags: u64) -> usize {
     for (bit, count) in [(FLAG_CAPACITY, CAPACITY_PARAMS), (FLAG_MARGIN, MARGIN_PARAMS),
                          (FLAG_FINANCING, FINANCING_PARAMS), (FLAG_ENTRY_ORDERS, ENTRY_ORDERS_PARAMS),
                          (FLAG_PERCENT_COSTS, PERCENT_COSTS_PARAMS), (FLAG_MANAGEMENT, MANAGEMENT_PARAMS),
-                         (FLAG_COST_SERIES, COST_SERIES_PARAMS)] {
+                         (FLAG_COST_SERIES, COST_SERIES_PARAMS), (FLAG_ACCOUNT, ACCOUNT_PARAMS)] {
         if flags & bit != 0 {
             n += count;
         }
@@ -566,6 +593,7 @@ pub(crate) struct Blocks {
     pub percent_costs: Option<PercentCosts>,
     pub management: Option<Management>,
     pub cost_series: Option<CostSeries>,
+    pub account: Option<AccountRules>,
 }
 
 /// Design 0021's §3.1 YEAR: borrow, carry accrue per year of 365.25 days (in µs).
@@ -650,6 +678,9 @@ pub struct Broker {
     v_bar: [f64; 4],
     v_close: [f64; 4],
     v_fill: [f64; 4],
+    /// Design 0037: account rules, and the evaluation's state (saved only with them).
+    acct: Option<AccountRules>,
+    ev: Evaluation,
     // state
     cash: f64,
     qty: f64,
@@ -784,34 +815,48 @@ fn path_segment(path: &[f64; 4], level: f64) -> usize {
 /// below its low.
 fn path_exit(side: f64, path: &[f64; 4], seg: usize, start: f64, stop: f64, target: f64, high: usize)
              -> Option<(f64, f64)> {
+    path_exit_at(side, path, seg, start, stop, target, high).map(|(fill, why, _)| (fill, why))
+}
+
+/// `path_exit` with the point of `path` where the exit happens: 0 at `start` (a level already passed there), else
+/// the point after it that reaches the level. Mirrors `path_exit_at`.
+fn path_exit_at(side: f64, path: &[f64; 4], seg: usize, start: f64, stop: f64, target: f64, high: usize)
+                -> Option<(f64, f64, usize)> {
     let has_s = stop.is_finite();
     let has_t = target.is_finite();
     if side > 0.0 {
         if has_s && start <= stop {
-            return Some((start, STOP));
+            return Some((start, STOP, 0));
         }
         if has_t && start >= target {
-            return Some((start, TARGET));
+            return Some((start, TARGET, 0));
         }
     } else {
         if has_s && start >= stop {
-            return Some((start, STOP));
+            return Some((start, STOP, 0));
         }
         if has_t && start <= target {
-            return Some((start, TARGET));
+            return Some((start, TARGET, 0));
         }
     }
     for (k, &b) in path.iter().enumerate().skip(seg + 1) {
-        // the target's extreme (a long's high, a short's low); the close is reached moving away from the last one
-        if (if k < 3 { k == high } else { high != 2 }) == (side > 0.0) {
+        if path_favourable(k, high, side) {
             if has_t && if side > 0.0 { b >= target } else { b <= target } {
-                return Some((target, TARGET));
+                return Some((target, TARGET, k));
             }
         } else if has_s && if side > 0.0 { b <= stop } else { b >= stop } {
-            return Some((stop, STOP));
+            return Some((stop, STOP, k));
         }
     }
     None
+}
+
+/// Whether point `k` (1 to 3) of a path whose high is point `high` (1 or 2) is favourable for a position on
+/// `side`: the target's extreme (a long's high, a short's low), or the close when the last leg moves away from the
+/// other extreme. Mirrors `path_favourable`.
+#[inline]
+fn path_favourable(k: usize, high: usize, side: f64) -> bool {
+    (if k < 3 { k == high } else { high != 2 }) == (side > 0.0)
 }
 
 /// The most favourable price of `path` from `start` on segment `seg` on (§3.5): the highest for a long, the
@@ -861,8 +906,9 @@ impl Broker {
                               -> Result<Broker, String> {
         let no_blocks = blocks.capacity.is_none() && blocks.margin.is_none() && blocks.financing.is_none()
             && blocks.entry_orders.is_none() && blocks.percent_costs.is_none() && blocks.management.is_none()
-            && blocks.cost_series.is_none();
-        let Blocks { capacity, margin, financing, entry_orders, percent_costs, management, cost_series } = blocks;
+            && blocks.cost_series.is_none() && blocks.account.is_none();
+        let Blocks { capacity, margin, financing, entry_orders, percent_costs, management, cost_series, account } =
+            blocks;
         let mut arg_pos = [0u8; N_ARGS_MAX];
         let mut n_args = 0;
         for (on, first, count) in [(true, 0, N_ARGS), (capacity.is_some(), A_CAPACITY, 3), (margin.is_some(), A_MARGIN, 2),
@@ -889,6 +935,14 @@ impl Broker {
             }
             if cs.kinds.contains(&KIND_TICKS) && tick.is_none() {
                 return Err("`broker`: a cost series in ticks needs a tick grid".into());
+            }
+        }
+        if account.is_some() {
+            // design 0037: the bar's time, after every other block's args
+            arg_pos[n_args] = A_ACCOUNT as u8;
+            n_args += 1;
+            if capacity.is_some() {
+                return Err(CAPACITY_REFUSED.into());
             }
         }
         if args.len() != n_args || p.len() != N_PARAMS {
@@ -953,9 +1007,10 @@ impl Broker {
         all[..n_args].copy_from_slice(args);
         // design 0021, §3.5: a carried rest and a market-on-close are two exits even without reversals; design
         // 0022, D14: so are a reversal at the open and a liquidation of the new position intrabar; design 0036,
-        // D6: and a reversal at the open and a fill-bar stop or target of the new position
+        // D6: and a reversal at the open and a fill-bar stop or target of the new position; design 0037, D13: and a
+        // reversal at the open and an `account` or `flat_time` flatten of the new position
         let two_exits = (policy == 1.0 && moc == 1.0) || capacity.is_some() || (policy == 1.0 && margin.is_some())
-            || (policy == 1.0 && fill_bar);
+            || (policy == 1.0 && fill_bar) || (policy == 1.0 && account.is_some());
         let mut out_pos = [0u8; N_OUT];
         let mut n_out = 0;
         for (on, first, count) in [(true, 0, if two_exits { N_OUT_TWO_EXITS } else { N_OUT_ONE_EXIT }),
@@ -980,6 +1035,12 @@ impl Broker {
             }
             for k in 0..3 {
                 out_pos[n_out] = (O_COST_COUNTS + k) as u8;
+                n_out += 1;
+            }
+        }
+        if account.is_some() {
+            for k in 0..ACCOUNT_OUTPUTS {
+                out_pos[n_out] = (O_ACCOUNT + k) as u8;
                 n_out += 1;
             }
         }
@@ -1031,6 +1092,8 @@ impl Broker {
             v_bar: [0.0; 4],
             v_close: [0.0; 4],
             v_fill: [0.0; 4],
+            acct: account,
+            ev: Evaluation::default(),
             cash: p[4],
             qty: 0.0,
             avg: NAN,
@@ -1094,6 +1157,10 @@ impl Broker {
     /// (the flag word's parser refuses them earlier, and this keeps a broker
     /// built otherwise honest).
     pub(crate) fn check_version(&self, version: u32) -> Result<(), String> {
+        if self.acct.is_some() && version < ACCOUNT_RULES_VERSION {
+            return Err(format!("`broker`: a broker with account rules (design 0037) needs IR {ACCOUNT_RULES_VERSION} \
+                                or later (this file is IR {version})"));
+        }
         if self.management && version < MANAGEMENT_VERSION {
             return Err(format!("`broker`: a broker with trade management (design 0036, phase 2) needs IR \
                                 {MANAGEMENT_VERSION} or later (this file is IR {version})"));
@@ -1217,28 +1284,7 @@ impl Broker {
     #[allow(clippy::too_many_arguments)]
     fn fill_bar_exits(&mut self, path: &[f64; 4], seg: usize, start: f64, h: f64, l: f64, w_open: f64, w_bar: f64,
                       u_open: f64, overflow: &mut Overflow, row: usize) -> f64 {
-        let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
-        let ticked = self.tick.is_some();
-        let hi = if path[1] == h { 1 } else { 2 }; // where the bar's high is on the path
-        let (mut stop, mut is_liq) = (self.stop, false);
-        let mut hit = None;
-        if self.margin.is_some() {
-            (stop, is_liq) = self.with_level(side, self.stop);
-            let liq = self.liq_level();
-            if !liq.is_nan() {
-                if let Some((f0, _)) = tv_exit_fill(side, start, h, l, liq, NAN, ticked) {
-                    if path_exit(side, path, seg, start, liq, NAN, hi).is_none() {
-                        // only an extreme from before the fill reached it: design 0022's rule wins
-                        hit = Some((f0, LIQUIDATION));
-                    }
-                }
-            }
-        }
-        if hit.is_none() {
-            hit = path_exit(side, path, seg, start, stop, self.target, hi)
-                .map(|(fill, why)| (fill, if why == STOP && is_liq { LIQUIDATION } else { why }));
-        }
-        let Some((fill, why)) = hit else {
+        let Some((fill, why)) = self.fill_bar_decide(path, seg, start, h, l) else {
             return u_open;
         };
         let at_open = start == path[0] && fill == path[0];
@@ -1249,6 +1295,28 @@ impl Broker {
             self.close(fill, why, w, false, overflow, row);
         }
         if at_open { 0.0 } else { u_open }
+    }
+
+    /// `fill_bar_exits`' choice, `(fill, reason)`, without filling it. Mirrors `Broker._fill_bar_decide`.
+    fn fill_bar_decide(&self, path: &[f64; 4], seg: usize, start: f64, h: f64, l: f64) -> Option<(f64, f64)> {
+        let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
+        let ticked = self.tick.is_some();
+        let hi = if path[1] == h { 1 } else { 2 }; // where the bar's high is on the path
+        let (mut stop, mut is_liq) = (self.stop, false);
+        if self.margin.is_some() {
+            (stop, is_liq) = self.with_level(side, self.stop);
+            let liq = self.liq_level();
+            if !liq.is_nan() {
+                if let Some((f0, _)) = tv_exit_fill(side, start, h, l, liq, NAN, ticked) {
+                    if path_exit(side, path, seg, start, liq, NAN, hi).is_none() {
+                        // only an extreme from before the fill reached it: design 0022's rule wins
+                        return Some((f0, LIQUIDATION));
+                    }
+                }
+            }
+        }
+        path_exit(side, path, seg, start, stop, self.target, hi)
+            .map(|(fill, why)| (fill, if why == STOP && is_liq { LIQUIDATION } else { why }))
     }
 
     #[inline]
@@ -1733,6 +1801,10 @@ impl Broker {
     #[allow(clippy::too_many_arguments)]
     fn open(&mut self, side: f64, raw: f64, w: f64, e: f64, overflow: &mut Overflow, row: usize) {
         let Request { px, valid, stop, mut q, mut adverse } = self.request(side, raw, overflow, row);
+        if self.acct.is_some() && valid && !planted(Bug::AccountContractCutAfterMargin) {
+            // design 0037, D7: the contract limit, then margin, then capacity
+            q = self.contract_cut(q);
+        }
         if self.margin.is_some() && valid && !q.is_nan() {
             // design 0022, §3.3: after the size, before the volume cap, at the price before impact
             let at = match &self.capacity {
@@ -1743,6 +1815,9 @@ impl Broker {
                 _ => px,
             };
             q = self.margin_cut(q, at, e);
+            if self.acct.is_some() && planted(Bug::AccountContractCutAfterMargin) {
+                q = self.contract_cut(q);
+            }
         }
         let capacity = self.capacity;
         if capacity.is_some() && valid {
@@ -1772,6 +1847,10 @@ impl Broker {
             self.avg = fill;
             self.entry_comm = comm;
             self.pinned = false;
+            if self.acct.is_some() {
+                // design 0037, D6: an entry fill counts toward the day's trades and trading days
+                self.acct_entry_filled(self.exits > 0);
+            }
             if self.management {
                 // design 0036, phase 2: the trade's own state starts at its fill
                 self.best = NAN;
@@ -1954,6 +2033,9 @@ impl Broker {
             }
         }
         self.exits += 1;
+        if self.acct.is_some() {
+            self.acct_filled(); // design 0037: a fill makes today a trading day
+        }
         if closing {
             self.qty = 0.0;
             self.avg = NAN;
@@ -2021,6 +2103,10 @@ impl Broker {
                 w.f64(self.ages[j]);
                 w.bool(self.seen[j]);
             }
+        }
+        if self.acct.is_some() {
+            // design 0037: the evaluation's state, after design 0039's latches
+            self.save_account(w);
         }
     }
 
@@ -2095,7 +2181,20 @@ impl Broker {
             r.check(ok && (0.0..9_007_199_254_740_992.0).contains(&a) && a.fract() == 0.0,
                     "a broker's cost latch out of range")?;
         }
+        if self.acct.is_some() {
+            self.load_account(r)?;
+        }
         Ok(())
+    }
+
+    /// The node the account rules read the bar's time at (their `t` arg), if the broker has them (design 0037).
+    pub(crate) fn account_clock(&self) -> Option<usize> {
+        self.acct.as_ref().and_then(|_| self.args().last().copied())
+    }
+
+    /// The range of the account rules' calendar table, `[lo, hi)`.
+    pub(crate) fn account_range(&self) -> Option<(f64, f64)> {
+        self.acct.as_ref().map(AccountRules::range)
     }
 
     /// One bar without fixed-point overflow tracking (tests only): the args in
@@ -2126,7 +2225,7 @@ impl Broker {
     fn step_fixed(&mut self, a: &[f64; N_ARGS_MAX], overflow: &mut Overflow, row: usize) {
         let [o, h, l, c, entry, exit, stop_in, target_in, limit_in, on_close, be_in, open_ref, volume, delisting,
              i_series, m_series, t, borrow_in, funding_in, trigger_in, cancel_in, act_in, off_in, s0, s1, s2, s3,
-             t_cost] = *a;
+             t_cost, t_acct] = *a;
         let liq = if self.margin.is_some() { self.liq_level() } else { NAN };
         #[rustfmt::skip]
         let out = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target,
@@ -2141,7 +2240,9 @@ impl Broker {
                    // design 0036, phase 2: best_price, stop_floor
                    self.best, self.floor,
                    // design 0039, phase 2: the values the bar's fills read, then cost_held, cost_unseen, cost_stale
-                   NAN, NAN, NAN, NAN, 0.0, 0.0, 0.0];
+                   NAN, NAN, NAN, NAN, 0.0, 0.0, 0.0,
+                   // design 0037: the account rules' outputs (written below when the broker has them)
+                   NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN];
         self.out = out;
         self.exits = 0;
         if self.series.is_some() {
@@ -2152,6 +2253,15 @@ impl Broker {
             for j in 0..4 {
                 self.out[O_COSTS + j] = if j >= 2 { self.v_bar[j] * 100.0 } else { self.v_bar[j] };
             }
+        }
+        let acct = self.acct.is_some();
+        if acct {
+            // design 0037: the evaluation's outputs; a row without prices decides the next bar's entries from its time
+            self.acct_scratch();
+            if any_nan(&[o, h, l, c]) {
+                self.acct_unpriced(t_acct);
+            }
+            self.account_outputs(NAN);
         }
         if any_nan(&[o, h, l, c]) {
             self.out[9] = if self.pend_exit { 1.0 } else { 0.0 };
@@ -2181,19 +2291,34 @@ impl Broker {
         self.liquidated = false;
         let mut u_open = self.qty; // design 0022 (D10): the position after the open's fills
         let ticked = self.tick.is_some();
+        if acct {
+            // design 0037, §3.2 step 0: the evaluation's start or a new day, then a forced flatten
+            self.account_roll(t_acct);
+            if self.forced_open(o, t_acct, overflow, row) {
+                u_open = 0.0;
+            }
+        }
+        let bar = AcctBar { o, h, l, w_open, w_bar };
 
         // 1. the open, then intrabar
         let mut brackets = false;
         let mut start = o; // design 0022: where the path after the fills starts (a limit filled inside the bar)
         let mut filled_at_open = false; // (a planted bug: the level inactive on the fill bar)
         // design 0036, phase 2: the bar's intrabar path, and the segment of it where this bar's entry filled
-        let path = if self.management { tv_path(o, h, l, c, ticked) } else { [o, h, l, c] };
+        let mut path = if self.management || acct { tv_path(o, h, l, c, ticked) } else { [o, h, l, c] };
         let mut seg = None;
         if self.pend != 0.0 && !self.rests() {
             let side = self.pend;
             let before = self.cash;
+            let held = self.qty != 0.0;
             let closed = self.qty == 0.0 || self.close(o, REVERSE, w_open, false, overflow, row);
-            if closed && self.qty == 0.0 {
+            if acct && held && closed {
+                // design 0037: a breach on the closing leg cancels the new leg (D5)
+                self.post_fill(o);
+            }
+            if acct && closed && self.qty == 0.0 && (self.pend == 0.0 || self.refuse_entry(t_acct)) {
+                self.pend = 0.0;
+            } else if closed && self.qty == 0.0 {
                 let e = if planted(Bug::CutBeforeReversalClose) { before } else { self.cash };
                 self.open(side, o, w_open, e, overflow, row);
                 filled_at_open = true;
@@ -2217,13 +2342,16 @@ impl Broker {
             // a resting entry (a limit, a stop or a stop-limit): at the open on a gap (the open reference), else at
             // its level (the bar's volume)
             let side = self.pend;
-            let raw = self.rest_fill(o, h, l);
+            let mut raw = self.rest_fill(o, h, l);
+            if acct && !raw.is_nan() && self.refuse_entry(t_acct) {
+                raw = NAN; // design 0037: it stays resting, and fills only once entries are allowed again
+            }
             let w = if raw == o { w_open } else { w_bar };
             if !raw.is_nan() {
                 let e = self.cash;
                 self.open(side, raw, w, e, overflow, row);
                 filled_at_open = true;
-                seg = Some(if raw == o || !self.management { 0 } else { path_segment(&path, raw) });
+                seg = Some(if raw == o || !(self.management || acct) { 0 } else { path_segment(&path, raw) });
                 if raw == o {
                     // filled at the open; a limit filled inside the bar holds nothing across it (D10)
                     u_open = self.qty;
@@ -2232,8 +2360,14 @@ impl Broker {
                 }
             }
         } else if self.pend_exit && self.qty != 0.0 {
-            self.close(o, if resting { REST } else { EXIT }, w_open, false, overflow, row);
+            if self.close(o, if resting { REST } else { EXIT }, w_open, false, overflow, row) && acct {
+                self.post_fill(o);
+            }
             u_open = self.qty;
+        } else if self.qty != 0.0 && acct {
+            // design 0037: the brackets with the account level on the path
+            brackets = true;
+            (u_open, _) = self.account_bar(&bar, Walk { path, seg: 0, start: o }, u_open, true, false, overflow, row);
         } else if self.qty != 0.0 {
             // brackets: never on the bar the entry filled (the branches above)
             brackets = true;
@@ -2259,7 +2393,20 @@ impl Broker {
         }
         let level_on = !(planted(Bug::LevelInactiveOnFillBar) && filled_at_open)
             && !planted(Bug::LiquidationOnClose);
-        if let (true, Some(k), true) = (self.mgmt.fill_bar, seg, self.qty != 0.0) {
+        if acct {
+            if !brackets && self.qty != 0.0 {
+                // D2: the account level acts on the fill bar too; with `path="worst"` the walk may take the other
+                // order, and the rest of the bar (the best price since the fill) follows it
+                let walk = Walk { path, seg: seg.unwrap_or(0), start };
+                let fill_bar = self.mgmt.fill_bar && seg.is_some();
+                let (u, taken) = self.account_bar(&bar, walk, u_open, false, fill_bar, overflow, row);
+                u_open = u;
+                if seg.is_some() {
+                    path = taken.path;
+                    seg = Some(taken.seg);
+                }
+            }
+        } else if let (true, Some(k), true) = (self.mgmt.fill_bar, seg, self.qty != 0.0) {
             // design 0036, D6: the brackets act on the rest of the fill bar's path, from the fill on
             let (k, from) = if planted(Bug::FillBarPathFromOpen) { (0, o) } else { (k, start) };
             u_open = self.fill_bar_exits(&path, k, from, h, l, w_open, w_bar, u_open, overflow, row);
@@ -2290,13 +2437,30 @@ impl Broker {
         let moc = !on_close.is_nan() && on_close != 0.0;
         if moc && self.qty != 0.0 && !(planted(Bug::CloseSkippedAfterReversal) && self.exits == 1) {
             self.v_fill = self.v_close;
-            self.close(c, CLOSE, w_bar, delist, overflow, row);
+            let closed = self.close(c, CLOSE, w_bar, delist, overflow, row);
             self.v_fill = self.v_bar;
+            if closed && acct {
+                self.post_fill(c);
+            }
+        }
+        if acct {
+            // design 0037, §3.2 step 3: the flat-by flatten at this close, at the close's costs
+            if self.series.is_some() {
+                self.v_fill = if self.moc { self.v_close } else { self.field_values(t_cost, true, [s0, s1, s2, s3]) };
+            }
+            self.flat_close(c, t_acct, overflow, row);
+            if self.series.is_some() {
+                self.v_fill = self.v_bar;
+            }
         }
 
         // design 0022, §3.2 step 4: financing, charged at the close
         if let Some(f) = self.financing {
             self.financing(&f, t, u_open, c, borrow_in, funding_in);
+        }
+        if acct {
+            // design 0037, §3.2 steps 3 and 4: equity at the close, then the day's close
+            self.account_close(c, t_acct);
         }
 
         // 3. the rest (design 0021, D5): an exit due on this bar, or a rest that was pending, that left a position
@@ -2427,11 +2591,19 @@ impl Broker {
                 // design 0039, D4: no entry without a valid cost, nor with one older than max_age
             } else if resting_type {
                 // a limit, stop or stop-limit rests even while in a position, and fills once flat
-                self.place_rest(side, limit_in, trigger_in, stop_in, target_in, overflow, row);
+                if self.placing(true) {
+                    self.place_rest(side, limit_in, trigger_in, stop_in, target_in, overflow, row);
+                }
             } else if held == 0.0 || (self.policy == 1.0 && held != side) {
-                self.pend = side;
-                self.pend_stop = stop_in;
-                self.pend_target = target_in;
+                if self.placing(false) {
+                    self.pend = side;
+                    self.pend_stop = stop_in;
+                    self.pend_target = target_in;
+                } else if held != 0.0 && self.armed() {
+                    // design 0037: a reversal whose new leg the account rules refuse still closes the position, as
+                    // a market exit at the next open
+                    self.pend_exit = true;
+                }
             }
         }
         if unborrowable && self.pend < 0.0 && self.rests() && !planted(Bug::ShortLimitKeptWhenUnborrowable) {
@@ -2475,6 +2647,9 @@ impl Broker {
         if self.management {
             self.out[O_MANAGEMENT] = self.best;
             self.out[O_MANAGEMENT + 1] = self.floor;
+        }
+        if acct {
+            self.account_outputs(equity);
         }
     }
 
@@ -3224,7 +3399,9 @@ mod tests {
             .contains("bit 9, trade management (design 0036), needs IR 22 or later (this file is IR 21)"));
         assert!(err("1025", 22)
             .contains("bit 10, cost series (design 0039), needs IR 23 or later (this file is IR 22)"));
-        assert!(err("2049", 23).contains("reserved bits (0x800)"));
+        assert!(err("2049", 24)
+            .contains("bit 11, account rules (design 0037), needs IR 25 or later (this file is IR 24)"));
+        assert!(err("4097", 25).contains("reserved bits (0x1000)"));
         assert!(err(&format!("{}", (1u64 << 52) + 1), 15).contains("reserved"));
         for bad in ["0", "-1", "0.5", "9007199254740992", "1e300", "inf", "nan", "", "one"] {
             assert!(err(bad, 15).contains("flag word"), "{bad}");
@@ -3712,9 +3889,11 @@ mod tests {
                               management: Management::new(&[1.0, 0.0, 0.0, 0.0, 0.0]).ok(),
                               // every field a series: all but the timetable clock's arg
                               cost_series: CostSeries::new(&[1.0, 0.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0],
-                                                           &[]).ok() };
-        let all = Broker::with_blocks(&[0; N_ARGS_MAX - 1], &p, None, blocks).unwrap();
-        assert_eq!((all.n_out(), all.in_place), (N_OUT, true));
+                                                           &[]).ok(),
+                              // account rules refuse capacity (design 0037, §13): their outputs follow, tested apart
+                              account: None };
+        let all = Broker::with_blocks(&[0; N_ARGS_MAX - 2], &p, None, blocks).unwrap();
+        assert_eq!((all.n_out(), all.in_place), (N_OUT - ACCOUNT_OUTPUTS, true));
     }
 
     #[test]
@@ -3756,7 +3935,8 @@ mod tests {
         assert!(err("268", 16).contains("bit 8, percent costs (design 0039), needs IR 21"));
         assert!(err("524", 16).contains("bit 9, trade management (design 0036), needs IR 22"));
         assert!(err("1036", 16).contains("bit 10, cost series (design 0039), needs IR 23"));
-        assert!(err("2060", 16).contains("reserved bits (0x800)"));
+        assert!(err("2060", 16).contains("bit 11, account rules (design 0037), needs IR 25"));
+        assert!(err("4108", 16).contains("reserved bits (0x1000)"));
         assert_eq!(flagged_params(1), N_PARAMS_CAPACITY);
         assert_eq!((flagged_params(4), flagged_params(8), flagged_params(13)), (24, 23, 32));
     }
@@ -4400,19 +4580,24 @@ mod tests {
         assert!(parse_flag_word("256", 19).unwrap_err().contains("needs IR 21"));
         assert!(parse_flag_word("512", 21).unwrap_err().contains("needs IR 22"));
         assert!(parse_flag_word("1024", 22).unwrap_err().contains("needs IR 23"));
-        assert!(parse_flag_word("2048", 23).unwrap_err().contains("bits 11 to 52"));
+        assert!(parse_flag_word("2048", 23).unwrap_err().contains("needs IR 25"));
+        assert!(parse_flag_word("4096", 25).unwrap_err().contains("bits 12 to 52"));
         assert_eq!(flagged_params(256), N_PARAMS + 3 + 4);
     }
 
     #[test]
     fn the_flag_word_at_ir_23() {
-        assert_eq!(crate::ir::MAX_VERSION, COST_SERIES_VERSION + 1); // IR 24: calendar fields, no broker bit
-        assert!(parse_flag_word("2048", 24).unwrap_err().contains("bits 11 to 52"));
+        // IR 24: calendar fields, no broker bit; IR 25: account rules, bit 11
+        assert_eq!(crate::ir::MAX_VERSION, ACCOUNT_RULES_VERSION);
+        assert_eq!(ACCOUNT_RULES_VERSION, COST_SERIES_VERSION + 2);
+        assert!(parse_flag_word("2048", 24).unwrap_err().contains("needs IR 25"));
+        assert_eq!(parse_flag_word("2048", 25), Ok(2048));
+        assert_eq!(flagged_params(2048), N_PARAMS + 3 + ACCOUNT_PARAMS);
         assert_eq!(parse_flag_word("1024", 23), Ok(1024));
         assert_eq!(parse_flag_word("1280", 23), Ok(1280));
         assert!(parse_flag_word("1024", 21).unwrap_err().contains("needs IR 23"));
         assert_eq!(parse_flag_word("1536", 23), Ok(1536)); // with trade management (bit 9)
-        assert!(parse_flag_word("2048", 23).unwrap_err().contains("bits 11 to 52"));
+        assert!(parse_flag_word("2048", 23).unwrap_err().contains("needs IR 25"));
         assert_eq!(flagged_params(1024), N_PARAMS + 3 + 10);
         assert_eq!(flagged_params(1280), N_PARAMS + 3 + 4 + 10);
         assert_eq!(flagged_params(1536), N_PARAMS + 3 + 5 + 10);
@@ -4750,5 +4935,48 @@ mod tests {
         b.save(&mut w);
         let n = w.written();
         assert!(mgbroker(p, None, [0.0, 0.0, 0.0, 1.0, 0.0], false).load(&mut Reader::body(&bytes[..n])).is_err());
+    }
+
+    // ---------------------------------------------------------- account rules (design 0037)
+
+    /// The account-rules goldens (IR 25), written by the Python engine.
+    const ACCOUNT_GOLDENS: [&str; 4] = ["v25_account_rules", "v25_account_eod", "v25_account_worst", "v25_account_cases"];
+
+    /// Each account golden through both schedules, and split by snapshots every 7 rows.
+    fn account_goldens_mismatch() -> Option<String> {
+        ACCOUNT_GOLDENS.iter().find_map(|g| golden_mismatch(g).or_else(|| golden_split_mismatch(g, 7)))
+    }
+
+    #[test]
+    fn the_account_goldens_hold() {
+        assert_eq!(account_goldens_mismatch(), None);
+    }
+
+    /// §8.3's planted bugs that the Rust broker can hold, each caught by the goldens, then reverted.
+    #[test]
+    fn planted_account_bugs_are_caught() {
+        let bugs = [Bug::AccountCheckAtClose, Bug::AccountLevelInactiveOnFillBar, Bug::AccountLevelRoundedWithTrader,
+                    Bug::AccountDailyFloorAtMidnight, Bug::AccountLateDayClosedOnNextClose,
+                    Bug::AccountLevelAboveOpenDiscarded, Bug::AccountReversalLegAfterBreach,
+                    Bug::AccountForcedFlattenCancelledByRoll, Bug::AccountPeakBeforeAdverseSegment,
+                    Bug::AccountEodPeakIntraday, Bug::AccountLockIgnored, Bug::AccountThresholdFalls,
+                    Bug::AccountTargetWithPositionOpen, Bug::AccountPausedDayCarried, Bug::AccountRestKeptAfterPause,
+                    Bug::AccountWorstAvoidsRule, Bug::AccountMissedReportedAsReached,
+                    Bug::AccountEntriesRefusedOnlyAtFill, Bug::AccountAmbiguitySkippedAfterIntrabarFill,
+                    Bug::AccountFlatOnBarContainingInstant, Bug::AccountNewLegCountedTwice,
+                    Bug::AccountContractCutAfterMargin, Bug::AccountStopAtLevelNotRecorded,
+                    Bug::AccountPausedLimitFiresAgain];
+        assert_eq!(account_goldens_mismatch(), None);
+        let mut missed = Vec::new();
+        for bug in bugs {
+            crate::cs::plant(Some(bug));
+            let caught = account_goldens_mismatch();
+            crate::cs::plant(None);
+            if caught.is_none() {
+                missed.push(bug);
+            }
+        }
+        assert_eq!(missed, [], "planted bugs the account goldens miss");
+        assert_eq!(account_goldens_mismatch(), None);
     }
 }

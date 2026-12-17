@@ -325,6 +325,55 @@ pub(crate) enum Bug {
     CostLatchNotSaved,
     /// A resting entry filled while a cost was older than `max_age`.
     StaleRestFills,
+    // account rules (design 0037 phase 2, §8.3)
+    /// The account level never acts on the bar's path: the rules are checked at the close only.
+    AccountCheckAtClose,
+    /// The account level inactive on the bar the position filled on.
+    AccountLevelInactiveOnFillBar,
+    /// The account level rounded the trader's way on a tick grid.
+    AccountLevelRoundedWithTrader,
+    /// The day taken as the UTC calendar date, so the daily floor resets at midnight, not at the session roll.
+    AccountDailyFloorAtMidnight,
+    /// A day whose closing row is missing left unclosed (as if the next session's close closed it).
+    AccountLateDayClosedOnNextClose,
+    /// An account level above a long's open (below a short's) discarded on the path.
+    AccountLevelAboveOpenDiscarded,
+    /// A reversal's closing leg not checked, so its new leg opens after a breach.
+    AccountReversalLegAfterBreach,
+    /// A pending forced flatten cancelled by the day roll.
+    AccountForcedFlattenCancelledByRoll,
+    /// The intraday peak taken at the bar's best point before the adverse segment it should follow.
+    AccountPeakBeforeAdverseSegment,
+    /// The end-of-day peak raised at every close.
+    AccountEodPeakIntraday,
+    /// The trailing threshold's lock ignored.
+    AccountLockIgnored,
+    /// The end-of-day threshold allowed to fall (the peak set to each day's close).
+    AccountThresholdFalls,
+    /// The profit target counted on equity with a position open.
+    AccountTargetWithPositionOpen,
+    /// A paused day carried into the next session.
+    AccountPausedDayCarried,
+    /// Resting entries kept after a pause.
+    AccountRestKeptAfterPause,
+    /// `path="worst"` taking the order that avoids the rule.
+    AccountWorstAvoidsRule,
+    /// A bar whose path missed a breach the other order reaches reported as reached (kind 1, not 2).
+    AccountMissedReportedAsReached,
+    /// Entries refused only at the fill, not decided at the close (the flat window, the trade limit).
+    AccountEntriesRefusedOnlyAtFill,
+    /// The other order of the high and low judged only for a position held from the open.
+    AccountAmbiguitySkippedAfterIntrabarFill,
+    /// The flat-by flatten on the bar containing the flat-by instant instead of the bar before it.
+    AccountFlatOnBarContainingInstant,
+    /// A reversal's new leg counted as two trades.
+    AccountNewLegCountedTwice,
+    /// The contract cut applied after the margin cut.
+    AccountContractCutAfterMargin,
+    /// A breach by an exit fill at the account level (a stop) not recorded.
+    AccountStopAtLevelNotRecorded,
+    /// A paused day's daily limit checked again at each close.
+    AccountPausedLimitFiresAgain,
 }
 
 #[cfg(test)]
