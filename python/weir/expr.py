@@ -48,7 +48,7 @@ class Expr:
     """A symbolic time series. Build these with operators and weir functions."""
 
     __slots__ = ("op", "args", "params", "ty", "loc", "scan", "out_types", "clocks", "dev", "gate", "in_step",
-                 "restated")
+                 "restated", "level", "coef")
     __array_priority__ = 1000  # make numpy scalars defer to our operators
     __hash__ = object.__hash__
 
@@ -70,6 +70,9 @@ class Expr:
         # node inside a scan step that reads the state (it steps with its scan).
         # `restated` marks a value computed from a `vintage="restated"` event table (design 0023, D6).
         _infer_clock(self)
+        # `level` (design 0038, §3.5): in a futures program, the raw input a value is a contract-level price of
+        # (`"low"`), or None. Only a futures program's raw inputs are marked, so nothing else changes.
+        _infer_level(self)
 
     def __repr__(self) -> str:
         return f"<weir series {self.op} : {self.ty.name}>"
@@ -625,6 +628,164 @@ def _infer_clock(e: Expr) -> None:
         e.args = (*args[:-1], step.node("start", loc=e.loc))  # windows on a timeframe span its bars' labels
     e.clocks = frozenset((step,))
     e.dev = False
+
+
+# --- design 0038, §3.5: the contract-level mark of a futures program's raw prices (W0240) ----------------------
+# While > 0, a stateful op on a marked value isn't refused: the compiler's own lowering (a dividend's previous close,
+# `_m_cash`) carries the raw close across rows for a reason the user didn't write.
+_LEVEL_EXEMPT = [0]
+
+
+def _infer_level(e: Expr) -> None:
+    """Set ``e.level``: the raw input whose contract-level price ``e`` still is, or None (design 0038, §3.5), and
+    ``e.coef``: the sum of the raw prices' coefficients in it, when ``e`` is a linear combination of them (None when
+    it isn't, which still counts as a level).
+
+    A linear combination whose coefficients sum to non-zero is a level, which a roll moves by its factor:
+    ``close * 1.5``, ``(high + low) / 2``, ``2 * close - open``, a pivot ``2 * (high + low + close) / 3 - low``,
+    ``close + (close - stop) * 1.5``. One whose coefficients sum to zero is a range in points, which a roll changes
+    by at most its factor, with no jump: ``high - low``, ``close - open``. Also dropped: by a comparison (a `Bool`),
+    a ratio (a division with no unit left) and an adjusted value (`adjusted()`). A stateful op on a marked value
+    carries it across rows: W0240, and the result is unmarked, so one mistake reports once."""
+    e.level, e.coef = None, None
+    marked = [a for a in e.args if getattr(a, "level", None) is not None]
+    if not marked:
+        return
+    op, args = e.op, e.args
+    if op in STATEFUL or (op == "tf" and getattr(args[0], "level", None) is not None):
+        if not _LEVEL_EXEMPT[0]:
+            _report_once(_contract_level(e, marked[0].level))
+        return
+    ty = e.ty
+    if ty.kind != "num" or ty.adjusted or ty.is_ratio and op == "div":
+        return
+    c = _level_coef(e)
+    if _is_range(c):  # a range in points (`isub`: on a tick grid)
+        return
+    e.level, e.coef = marked[0].level, c
+
+
+def _coef(a):
+    """``a``'s price coefficients: {} when it isn't a raw price's level, None when unknown."""
+    return {} if getattr(a, "level", None) is None else a.coef
+
+
+def _number(a):
+    """The value of a constant (through `t2p`), or None."""
+    while a.op == "t2p":
+        a = a.args[0]
+    return float(a.params[0]) if a.op == "const" else None
+
+
+def _scaled(c: dict, k: float) -> dict:
+    return {f: v * k for f, v in c.items()}
+
+
+def _times(c: dict, factor, power: int) -> dict:
+    """``c`` with every term multiplied by the series ``factor`` raised to ``power`` (the terms' factor keys are
+    sorted ``(id, power)`` tuples, empty for a number)."""
+    out = {}
+    for f, v in c.items():
+        pw = dict(f)
+        pw[id(factor)] = pw.get(id(factor), 0) + power
+        key = tuple(sorted((i, p) for i, p in pw.items() if p))
+        out[key] = out.get(key, 0.0) + v
+    return out
+
+
+def _sum(ca: dict, cb: dict, sign: float) -> dict:
+    out = dict(ca)
+    for f, v in cb.items():
+        out[f] = out.get(f, 0.0) + sign * v
+    return out
+
+
+def _is_range(c) -> bool:
+    """A linear combination whose coefficients sum to zero, for every common factor: a range, not a level."""
+    return c is not None and all(abs(v) < 1e-9 for v in c.values())
+
+
+def _level_coef(e: Expr):
+    """The coefficients of a linear combination of raw prices (``_infer_level``), or None (not one: a level).
+
+    A map from a common factor to the sum of the raw prices' coefficients that carry it: ``2 * close - open`` is
+    ``{1: 1}``, ``close * fx - open * fx`` (``fx`` a series) is ``{fx: 0}``, a range."""
+    op, args = e.op, e.args
+    if op in ("add", "iadd", "sub", "isub"):
+        ca, cb = _coef(args[0]), _coef(args[1])
+        if ca is None or cb is None:
+            return None
+        return _sum(ca, cb, 1.0 if op in ("add", "iadd") else -1.0)
+    if op == "imul":
+        c = _coef(args[0])
+        return None if c is None else _scaled(c, float(e.params[0]))
+    if op in ("mul", "div"):
+        x, y = args
+        if op == "mul" and getattr(x, "level", None) is None:
+            x, y = y, x
+        if getattr(x, "level", None) is None or getattr(y, "level", None) is not None:
+            return None  # a level over a level, or a product of two levels
+        c = _coef(x)
+        if c is None:
+            return None
+        k = _number(y)
+        if k is not None:
+            return _scaled(c, k) if op == "mul" else (_scaled(c, 1.0 / k) if k else None)
+        return _times(c, y, 1 if op == "mul" else -1)
+    if op in ("neg", "t2p", "p2t"):
+        c = _coef(args[0])
+        return None if c is None else (_scaled(c, -1.0) if op == "neg" else c)
+    if op in ("min2", "max2", "where"):
+        vals = args[1:] if op == "where" else args
+        cs = [_coef(v) for v in vals]
+        same = all(getattr(v, "level", None) is not None for v in vals) and all(c == cs[0] for c in cs)
+        return cs[0] if same else None
+    return None
+
+
+def _mark_raw(e: Expr, name: str) -> None:
+    """Mark a futures program's raw input ``e`` (design 0038, §3.5): a level of coefficient 1."""
+    e.level, e.coef = name, {(): 1.0}
+
+
+def _source_text(loc) -> str | None:
+    """The source of a one-line call at ``loc`` (Python 3.11+ gives its columns), or None."""
+    if loc is None or loc.col is None or loc.end_col is None or loc.end_lineno not in (None, loc.lineno):
+        return None
+    import linecache
+    line = linecache.getline(loc.filename, loc.lineno)
+    text = line[loc.col:loc.end_col].strip() if line else ""
+    return text or None
+
+
+_CALL = re.compile(r"^([\w.]+)\(\s*(open|high|low|close|volume)\s*(,.*)?\)$", re.S)
+
+
+def _contract_level(e: Expr, inp: str) -> Diagnostic:
+    """W0240: a raw futures price carried across rows by ``e`` (design 0038, §3.5)."""
+    name = "timeframe accessor" if e.op == "tf" else _public_name(e)
+    text = _source_text(e.loc)
+    call = text or f"{name}({inp}, ...)"
+    k = e.params[0] if e.op == "lag" and e.params else None
+    if k is not None and float(k) == int(k) and int(k) > 0:
+        what = f"the {inp} {int(k)} bar{'s' if int(k) > 1 else ''} ago is the old contract's"
+    else:
+        what = f"it mixes the old contract's `{inp}` with the new contract's"
+    m = _CALL.match(text or "")
+    if inp == "volume":
+        hints = ["use `chain_volume` (an input `chain_volume: Volume`): the held and the next contracts' volume "
+                 "together, which has no jump at a roll",
+                 "or carry a ratio of volumes from one row, which has no contract's scale"]
+    else:
+        fix = (f"as_traded({m.group(1)}(adjusted({m.group(2)}){m.group(3) or ''}))" if m
+               else f"as_traded(lag(adjusted({inp}), 5))")
+        hints = [f"carry the adjusted price and convert at the end: `{fix}`",
+                 "this is the same level when no roll happened in the window, and that level in today's contract "
+                 "when one did",
+                 "or carry what one row makes of its own prices: a comparison (`close < open`), a ratio "
+                 "(`(close - open) / open`) or a range (`high - low`)"]
+    return Diagnostic("W0240", f"`{call}` mixes contracts: after a roll, {what}", e.loc,
+                      "a raw futures price carried across rows", hints)
 
 
 def _on_clock(on, loc):
@@ -2910,18 +3071,28 @@ def _m_cash(ctx, loc) -> Expr:
     previous close, or no previous close) is left out, so it damages that row's return only, never the rows
     after it; the backtest and live warn W0218 for it."""
     if "m_cash" not in ctx["cache"]:
-        from .events import CASH, STEP
-        close = _as_float(ctx["close"], loc)
-        d = _adjust_read(ctx, CASH, Price, loc)
-        prev = Expr("lag", (Expr("ffill", (close,), (), Price, loc),), (1.0,), Price, loc)
-        basis = Expr("div", (prev, _adjust_read(ctx, STEP, Ratio, loc)), (), Price, loc)
-        one = Expr("const", (), (1.0,), Ratio, loc)
-        f = Expr("sub", (one, Expr("div", (d, basis), (), Ratio, loc)), (), Ratio, loc)
-        f = Expr("where", (Expr("isnan", (f,), (), Bool, loc), one, f), (), Ratio, loc)  # no previous close
-        ok = Expr("and", (Expr("gt", (f, Expr("const", (), (0.0,), Ratio, loc)), (), Bool, loc),
-                          Expr("lt", (f, Expr("const", (), (math.inf,), Ratio, loc)), (), Bool, loc)), (), Bool, loc)
-        ctx["cache"]["m_cash"] = Expr("cumprod", (Expr("where", (ok, f, one), (), Ratio, loc),), (), Ratio, loc)
+        _LEVEL_EXEMPT[0] += 1
+        try:
+            ctx["cache"]["m_cash"] = _m_cash_node(ctx, loc)
+        finally:
+            _LEVEL_EXEMPT[0] -= 1
     return ctx["cache"]["m_cash"]
+
+
+def _m_cash_node(ctx, loc) -> Expr:
+    """``_m_cash``'s nodes; the previous raw close is carried across rows here by the lowering itself (W0240's
+    exemption)."""
+    from .events import CASH, STEP
+    close = _as_float(ctx["close"], loc)
+    d = _adjust_read(ctx, CASH, Price, loc)
+    prev = Expr("lag", (Expr("ffill", (close,), (), Price, loc),), (1.0,), Price, loc)
+    basis = Expr("div", (prev, _adjust_read(ctx, STEP, Ratio, loc)), (), Price, loc)
+    one = Expr("const", (), (1.0,), Ratio, loc)
+    f = Expr("sub", (one, Expr("div", (d, basis), (), Ratio, loc)), (), Ratio, loc)
+    f = Expr("where", (Expr("isnan", (f,), (), Bool, loc), one, f), (), Ratio, loc)  # no previous close
+    ok = Expr("and", (Expr("gt", (f, Expr("const", (), (0.0,), Ratio, loc)), (), Bool, loc),
+                      Expr("lt", (f, Expr("const", (), (math.inf,), Ratio, loc)), (), Bool, loc)), (), Bool, loc)
+    return Expr("cumprod", (Expr("where", (ok, f, one), (), Ratio, loc),), (), Ratio, loc)
 
 
 def _adjust_ctx(fname, loc):

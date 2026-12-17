@@ -345,6 +345,9 @@ class IR:
     # The event inputs (design 0023): an `EventSpec` per input, in declaration order; the main program reads
     # them through `ev` nodes
     events: list = field(default_factory=list)
+    # Design 0038, phase 1: the futures chain the program trades (a `weir.futures.Futures`), or None. Its chain
+    # stage runs before the program, on the Python engine only until phase 3 writes it into the IR.
+    futures: object = field(default=None, compare=False, repr=False)
 
     @property
     def output(self) -> int:
@@ -898,7 +901,13 @@ def _engine(engine: str | None, ir: IR | None = None):
     engines: timeframes since design 0018's phase 3, brokers with two exit slots since design 0016's phase 2,
     the rolling operators of design 0019, capacity brokers (design 0021) and margin and financing (design 0022)
     since their phase 2, event inputs (design 0023) since its phase 3, adjusted prices (design 0020) since
-    its phase 2, and account rules (design 0037) since its phase 2."""
+    its phase 2, and account rules (design 0037) since its phase 2; futures chains (design 0038, phase 1) run
+    on Python only."""
+    if ir is not None and ir.futures is not None:  # design 0038, phase 1: the Python engine only
+        if engine == "rust":
+            from .futures import NOT_YET
+            raise RuntimeError(f"the Rust engine doesn't run futures chains yet: {NOT_YET}")
+        return None
     if engine in (None, "auto", "rust"):
         from . import engine_rust
         # engine="rust" without the library raises below; it doesn't warn first
@@ -927,6 +936,19 @@ def _adjusted_return(name, ty, loc) -> Diagnostic:
 # design 0020: the event input a program that adjusts prices reads, and its fields (§4.2)
 ACTIONS = "actions"
 ACTION_FIELDS = (("effective", Time), ("split", Ratio), ("cash", Price), ("roll", Ratio))
+
+
+def _futures_arg(futures):
+    """``futures=`` (design 0038): a ``weir.futures.Futures``, or None."""
+    if futures is None:
+        return None
+    from .futures import Futures, Spec
+    if isinstance(futures, Spec):
+        raise TypeError(f"`futures=` takes `weir.futures.Futures({futures.root}, roll=..., bar=...)`, not the spec "
+                        "alone: the roll rule needs the bar length")
+    if not isinstance(futures, Futures):
+        raise TypeError(f"`futures=` takes a `weir.futures.Futures(...)`, not {type(futures).__name__}")
+    return futures
 
 
 def _return_mismatch(expected, actual, loc, message):
@@ -975,9 +997,12 @@ RESTATED = ("allow",)
 class Signal:
     """A compiled signal. Use ``.backtest(...)`` on history and ``.live()`` per tick."""
 
-    def __init__(self, fn, name=None, *, annotation_locals=None, restated=None):
+    def __init__(self, fn, name=None, *, annotation_locals=None, restated=None, futures=None):
         self.fn = fn
         self.name = name or fn.__name__
+        self.futures = _futures_arg(futures)  # design 0038: the chain the program trades, or None
+        self._annotation_locals = annotation_locals
+        self._on_chain = False  # set while a futures program runs on the chain stage's rows
         self.__doc__ = fn.__doc__
         self.__wrapped__ = fn
         if restated not in (None, *RESTATED):
@@ -1005,6 +1030,8 @@ class Signal:
         for pos, p in enumerate(params):
             ty = _resolve_annotation(anns.get(p.name))
             loc = _ast_loc(arg_nodes[p.name], start, indent, filename) if p.name in arg_nodes else None
+            if self.futures is not None and ty is not None:  # design 0038, D6: the spec's tick
+                ty = self._futures_tick(p.name, ty, loc, diags)
             if events.is_decl(anns.get(p.name)):  # an event input (design 0023): a table, not a column
                 event_params.append((pos, p.name, anns[p.name], loc))
                 continue
@@ -1022,6 +1049,49 @@ class Signal:
             if isinstance(ty, Type) and (err := _tick_size_error(ty, ret_loc, f"returns `{ty.name}`")) is not None:
                 diags.append(err)
         return inputs, ret, diags, _Where((fnode, start, indent, filename), event_params, len(params))
+
+    def _futures_tick(self, name, ty, loc, diags):
+        """Design 0038, D6: a futures program's raw prices are on the spec's tick grid. ``Price`` takes the spec's
+        tick; ``Price(tick=x)`` with another tick is W0241."""
+        from .futures import PRICES
+        spec = self.futures.spec
+        if name not in PRICES or ty.kind != "num" or ty.adjusted:
+            return ty
+        if ty == Price:
+            return Price(tick=spec.tick)
+        if ty.tick is not None and ty.tick != spec.tick:
+            from .units import tick_text
+            diags.append(Diagnostic(
+                "W0241", f"`{name}: {ty.name}` but the chain trades {spec.root}, tick {tick_text(spec.tick)}", loc,
+                "a tick the spec doesn't have",
+                [f"annotate `{name}: Price`: the contract spec sets the tick (design 0038, D6)"]))
+        return ty
+
+    def _futures_outputs(self, out, ret_ty):
+        """Design 0038, D6: a futures program's raw prices are on the spec's grid, which its author didn't write;
+        an output declared `Price` may be one of them, and is returned as a price (``as_float``)."""
+        if self.futures is None:
+            return out
+
+        def one(v, ty):
+            if isinstance(v, Expr) and ty == Price and v.ty.tick == self.futures.spec.tick:
+                from .expr import as_float
+                return as_float(v)
+            return v
+        if isinstance(out, dict) and isinstance(ret_ty, dict):
+            return {k: one(v, ret_ty.get(k)) for k, v in out.items()}
+        return one(out, ret_ty) if isinstance(ret_ty, Type) else out
+
+    def _mark_contract_levels(self, inputs, columns) -> None:
+        """Design 0038, §3.5: a futures program's raw `open`, `high`, `low`, `close` and `volume` are contract
+        levels (W0240 refuses carrying them across rows)."""
+        if self.futures is None:
+            return
+        from .expr import _mark_raw
+        from .futures import RAW
+        for (name, ty), c in zip(inputs, columns):
+            if name in RAW and ty is not None and ty.kind == "num" and not ty.adjusted:
+                _mark_raw(c, name)
 
     def _trace(self, args: list[Expr], ret_ty, where):
         diags: list[Diagnostic] = []
@@ -1044,6 +1114,7 @@ class Signal:
             rets = [n for n in ast.walk(fnode) if isinstance(n, ast.Return) and n.value is not None]
             if rets:
                 ret_loc = _ast_loc(rets[-1].value, start, indent, filename)
+        out = self._futures_outputs(out, ret_ty)
         if isinstance(out, dict):
             return self._check_outputs(out, ret_ty, ret_loc, diags)
         if not isinstance(out, Expr):
@@ -1125,6 +1196,7 @@ class Signal:
         if diags:
             raise WeirError(diags)
         columns = [Expr("input", (), (float(i),), ty, None) for i, (_, ty) in enumerate(inputs)]
+        self._mark_contract_levels(inputs, columns)
         decls = self._event_decls(where, inputs)
         args = columns
         if decls:  # the function's arguments in its own order: event inputs' handles at their positions
@@ -1156,6 +1228,7 @@ class Signal:
         else:
             ir, ty = lower(_as_float(out), len(inputs), decls), out.ty
         ir.inputs = inputs + [(f"{f}({inputs[src][0]}, {tz})", Ratio) for f, tz, src in ir.derived]
+        ir.futures = self.futures
         ir.ta = self._ta_uses
         ir._restated = any(v.restated for v in outs)
         if decls:
@@ -1392,6 +1465,8 @@ class Signal:
         value). Each instrument runs on its own rows with its own state, and
         the result is indexed by (timestamp, instrument)."""
         self._reject_universe(cols)
+        if (chain := self._chain_backtest(data, engine, cols)) is not None:
+            return chain[0]
         kind = panel.kind(data, self._bar_cols(cols))
         if kind is not None:
             return self._backtest_panel(kind, data, cols, engine)
@@ -1401,6 +1476,31 @@ class Signal:
         out = self._run(layout, eng)
         self._adjust_warnings(layout, out)
         return self._shape(out, layout.index)
+
+    def _chain_backtest(self, data, engine, cols):
+        """Design 0038: a futures program runs on a `weir.futures.Chain` (``(result,)``), and a chain needs a
+        futures program; None for every other backtest."""
+        from . import futures
+        if self._on_chain:
+            return None
+        if self.futures is not None:
+            return (futures.backtest(self, data, engine, cols),)
+        if isinstance(data, futures.Chain):
+            raise TypeError(f"`{self.name}` got a futures chain, but doesn't trade futures: declare it, e.g. "
+                            f"`{self._decorator}(futures=weir.futures.Futures(weir.futures.NQ, bar=\"1h\"))`")
+        return None
+
+    def _refuse_futures_live(self) -> None:
+        if self.futures is not None:
+            from .futures import NOT_YET
+            raise NotImplementedError(f"`{self.name}` trades a futures chain, which doesn't run live yet: {NOT_YET}")
+
+    def with_futures(self, futures):
+        """The same rules on another futures chain (design 0038, §5.1): ``momentum.with_futures(Futures(MNQ,
+        bar="1h"))`` recompiles with that spec, so every size and P&L uses its point value."""
+        return type(self)(self.fn, self.name, annotation_locals=self._annotation_locals,
+                          restated=self._restated_arg if hasattr(self, "_restated_arg") else
+                          ("allow" if self._restated_allowed else None), futures=futures)
 
     # --- event inputs (design 0023): tables passed by name, never columns ---------------------------------------
     def _bar_cols(self, cols) -> dict:
@@ -1428,7 +1528,10 @@ class Signal:
                                f"`{self.name}.backtest(data, {name}=table)`, with a `known_at` column and its "
                                f"fields {[n for n, _ in decl.fields]}")
             table = cols.pop(name)
-            if decl.actions:  # design 0020: the actions table, or the event input it becomes
+            from .futures import RollActions
+            if decl.actions and isinstance(table, RollActions):  # design 0038: a chain's rolls, checked by the stage
+                table = table.frame
+            elif decl.actions:  # design 0020: the actions table, or the event input it becomes
                 from . import actions
                 table = actions.events(table)
             tables.append(events.prepare(decl, table, single=single))
@@ -1607,8 +1710,8 @@ class Signal:
         """W0218 (a dividend that can't be applied, for a program that applies dividends) and, for a program that
         holds positions, W0217 (a split or roll on a held position or a waiting order), each once per backtest with the count and the first row, from the adjust kernel's
         channels on each lane (``engine_py.adjust_lanes``) and the run's outputs: what live warns on each row."""
-        if not self.ir.adjusted or layout.events is None:
-            return
+        if not self.ir.adjusted or layout.events is None or self._on_chain:
+            return  # design 0038: a futures chain warns for its rolls itself (`weir.futures`)
         from . import actions
         present, label, out_of, cols, lanes = self._adjust_lanes(layout)
         close = self._adjust_close()
@@ -1813,6 +1916,7 @@ class Signal:
         function returning the time now (seconds since the epoch, as
         ``time.time``, the default, or a datetime); an ``update(t)`` it says
         came before the row's end warns W0919, once."""
+        self._refuse_futures_live()
         program = self._program(_engine(engine, self.ir))
         if universe is not None:
             from .live import LivePanel
@@ -1929,6 +2033,11 @@ class Signal:
             f.write(text)
 
     def _check_saveable(self) -> None:
+        if self.futures is not None:
+            from .futures import NOT_YET
+            raise WeirError([Diagnostic(
+                "W0501", f"`{self.name}` can't be saved yet: it trades a futures chain (design 0038)", None,
+                "Python engine only", [NOT_YET, "run it from Python: `backtest(chain)` works as usual"])])
         if self.ir.restated:  # design 0023, D6: live never sees restated values
             raise WeirError([Diagnostic(
                 "W0221", f"`{self.name}` can't be saved: its results come from a `vintage=\"restated\"` event "
@@ -2274,18 +2383,22 @@ def _actions():
     return actions
 
 
-def signal(fn=None, *, name: str | None = None):
+def signal(fn=None, *, name: str | None = None, futures=None):
     """Compile a Python function into a Weir signal.
 
     Inputs must be annotated with units (``Price``, ``Volume``, ``Notional``,
     ``Ratio``, ``Bool``). The function runs once at decoration time to build
     and check the expression graph; it never sees data.
+
+    ``futures``: a ``weir.futures.Futures`` (design 0038): the signal runs on
+    a futures chain (``backtest(chain)``), whose stage gives the held
+    contract's bars and its rolls to ``adjusted()``.
     """
     def build(f, annotation_locals=None):
         if annotation_locals is None:
             annotation_locals = sys._getframe(1).f_locals
         try:
-            return Signal(f, name, annotation_locals=annotation_locals)
+            return Signal(f, name, annotation_locals=annotation_locals, futures=futures)
         except WeirError as e:
             # drop the compiler's internal frames: the report already points at user code
             raise e.with_traceback(None) from None

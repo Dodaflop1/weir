@@ -344,6 +344,34 @@ class Size:
     mode: float       # see engine_py.Broker
     value: float
     point_value: float = 1.0
+    # design 0038, D6: whether `contracts(n, point_value=)` named the point value; on a futures program one that
+    # isn't named is the spec's, and one that disagrees with it is W0241
+    named: bool = field(default=False, compare=False)
+
+
+def _futures_size(size: Size, futures, bar, name) -> Size:
+    """Design 0038, D6: on a futures strategy every size uses the spec's point value; a named one that disagrees
+    is W0241. The strategy's `bar=`, if given, must be the chain's."""
+    if futures is None:
+        return size
+    from .compiler import _futures_arg
+    futures = _futures_arg(futures)
+    spec = futures.spec
+    if size.named and size.point_value != spec.point_value:
+        raise WeirError([Diagnostic(
+            "W0241", f"`contracts({_num(size.value)}, point_value={size.point_value!r})` but the chain trades "
+                     f"{spec.root}, ${spec.point_value!r} a point", None, "a point value the spec doesn't have",
+            ["leave `point_value` out: the contract spec sets it (design 0038, D6)"])])
+    if bar is not None:
+        from .futures import _bar_us
+        if _bar_us(bar) != futures.bar_us:
+            raise ValueError(f"`{name}` has bar={bar!r}, but its futures chain has bar={futures.bar!r}: give one bar "
+                             "length")
+    return Size(size.mode, size.value, spec.point_value, named=size.named)
+
+
+def _num(v: float) -> str:
+    return str(int(v)) if float(v).is_integer() else repr(v)
 
 
 def units(n) -> Size:
@@ -351,9 +379,10 @@ def units(n) -> Size:
     return Size(0.0, float(n))
 
 
-def contracts(n, point_value=1.0) -> Size:
-    """A fixed number of futures contracts; P&L is ``qty * point_value * move``."""
-    return Size(0.0, float(n), float(point_value))
+def contracts(n, point_value=None) -> Size:
+    """A fixed number of futures contracts; P&L is ``qty * point_value * move``. ``point_value`` is 1 if not
+    given, or, on a strategy with ``futures=`` (design 0038), the contract spec's."""
+    return Size(0.0, float(n), 1.0 if point_value is None else float(point_value), named=point_value is not None)
 
 
 def notional(x) -> Size:
@@ -885,7 +914,7 @@ class Strategy(Signal):
     def __init__(self, fn, name=None, *, fills="tradingview", size=None, costs=None, capital=10_000.0,
                  sleeves=None, capacity=None, margin=None, borrow_pct=None, cash_pct=None, funding_pct=None,
                  funding_every=None, bar=None, account_rules=None, annotation_locals=None, restated=None,
-                 splits=False, _entries_from_data=False, _resolved_signature=None, _cost_scale=1.0):
+                 futures=None, splits=False, _entries_from_data=False, _resolved_signature=None, _cost_scale=1.0):
         if capacity is not None and not isinstance(capacity, Capacity):
             raise TypeError(f"capacity must be a Capacity(...) or None, not {type(capacity).__name__}")
         self.capacity = capacity
@@ -920,6 +949,7 @@ class Strategy(Signal):
         if not isinstance(self.size, Size):
             raise TypeError("size must be units(n), contracts(n, point_value=), notional(x), "
                             "percent_of_equity(p) or risk(amount)")
+        self.size = _futures_size(self.size, futures, bar, name or fn.__name__)
         self.costs = costs if costs is not None else Costs()
         if not isinstance(self.costs, Costs):
             raise TypeError(f"costs must be a Costs(...) or None, not {type(self.costs).__name__}")
@@ -930,22 +960,22 @@ class Strategy(Signal):
         self._costs_clock = False  # the rules' Orders(costs=) has a timetable: compiled again with a clock
         self.capital = float(capital)
         self._restated_arg = restated
-        super().__init__(fn, name, annotation_locals=annotation_locals, restated=restated)
+        super().__init__(fn, name, annotation_locals=annotation_locals, restated=restated, futures=futures)
         if self.ir.adjusted and not self.splits:
             # design 0020, phase 3 (D10): a strategy that adjusts prices always gets `actions=`, so its broker
             # rescales across the splits in them (flag bit 1)
             self.splits = True
-            super().__init__(fn, name, annotation_locals=annotation_locals, restated=restated)
+            super().__init__(fn, name, annotation_locals=annotation_locals, restated=restated, futures=futures)
         if self._time_name is None and _has_timetable(self.costs_used) and not self._costs_clock:
             # a timetable is looked up at each bar's start (design 0039, D5): the broker needs the clock
             self._costs_clock = True
-            super().__init__(fn, name, annotation_locals=annotation_locals, restated=restated)
+            super().__init__(fn, name, annotation_locals=annotation_locals, restated=restated, futures=futures)
         if self.bar is not None and self._financing_params is None and self._time_name == self.TIME_INPUT \
                 and not _has_timetable(self.costs_used) and self.account_rules is None:
             # `bar=` alone, and the rules return no `funding=`: nothing is charged, so the program is today's
             # (no hidden clock, no financing block): compile it again without the clock
             self._no_clock, self._time_name = True, None
-            super().__init__(fn, name, annotation_locals=annotation_locals, restated=restated)
+            super().__init__(fn, name, annotation_locals=annotation_locals, restated=restated, futures=futures)
 
     @property
     def bar_columns(self) -> list:
@@ -1519,8 +1549,19 @@ class Strategy(Signal):
                         capital=self.capital, sleeves=self.sleeves, capacity=self.capacity, margin=self.margin,
                         borrow_pct=self.borrow_pct, cash_pct=self.cash_pct, funding_pct=self.funding_pct,
                         funding_every=self.funding_every, bar=self.bar, account_rules=self.account_rules,
-                        restated=self._restated_arg, splits=self.splits, _entries_from_data=True,
+                        restated=self._restated_arg, futures=self.futures, splits=self.splits, _entries_from_data=True,
                         _resolved_signature=self._resolved_signature)
+
+    def with_futures(self, futures) -> "Strategy":
+        """The same rules on another futures chain (design 0038, §5.1): ``momentum.with_futures(Futures(MNQ,
+        bar="1h"))`` trades MNQ, with its point value in every size and P&L. A ``contracts(n)`` size keeps its
+        count; one that named a point value takes the new spec's."""
+        size = self.size if not self.size.named else Size(self.size.mode, self.size.value)
+        return Strategy(self.fn, self.name, fills=self.fills, size=size, costs=self.costs,
+                        capital=self.capital, sleeves=self.sleeves, capacity=self.capacity, margin=self.margin,
+                        borrow_pct=self.borrow_pct, cash_pct=self.cash_pct, funding_pct=self.funding_pct,
+                        funding_every=self.funding_every, bar=self.bar, account_rules=self.account_rules,
+                        annotation_locals=self._annotation_locals, restated=self._restated_arg, futures=futures)
 
     def _trace(self, args, ret_ty, where):
         out, diags = super()._trace(args, ret_ty, where)
@@ -1540,6 +1581,8 @@ class Strategy(Signal):
         ``sleeves=``. Each instrument trades its own sleeve with its own broker
         on its own bars, and the result is a ``PanelResult``."""
         self._reject_universe(cols)
+        if (chain := self._chain_backtest(data, engine, cols)) is not None:
+            return chain[0]
         kind = panel.kind(data, self._bar_cols(cols))
         if kind is not None:
             return self._backtest_strategy_panel(kind, data, cols, engine)
@@ -1658,6 +1701,7 @@ class Strategy(Signal):
         function returning the time now (seconds since the epoch, as
         ``time.time``, the default, or a datetime); an ``update(t)`` it says
         came before the row's end warns W0919, once."""
+        self._refuse_futures_live()
         if self.capacity is not None and self.capacity.open_from == "fill_bar":
             raise ValueError(f"`{self.name}` has Capacity(open_from=\"fill_bar\"), which caps fills at the open by "
                              "volume that trades after the open: a backtest-only lookahead no live process can trade "
@@ -1679,7 +1723,7 @@ class Strategy(Signal):
 
 def strategy(fn=None, *, name=None, fills="tradingview", size=None, costs=None, capital=10_000.0, sleeves=None,
              capacity=None, margin=None, borrow_pct=None, cash_pct=None, funding_pct=None, funding_every=None,
-             bar=None, account_rules=None, restated=None, splits=False):
+             bar=None, account_rules=None, restated=None, futures=None, splits=False):
     """Compile a function returning ``Orders`` into a strategy.
 
     ``size``: ``units(n)`` (default 1), ``contracts(n, point_value=)``,
@@ -1729,7 +1773,13 @@ def strategy(fn=None, *, name=None, fills="tradingview", size=None, costs=None, 
     unless the data has the column, and live takes it on ``update`` or
     derives it from the actions pushed with ``live.event("actions", ...)``.
     A strategy that uses ``adjusted()`` always has it. Trades get a
-    ``split_ratio`` column."""
+    ``split_ratio`` column.
+
+    ``futures``: a ``weir.futures.Futures`` (design 0038): the strategy runs
+    on a futures chain (``backtest(chain)``), with the spec's point value in
+    every size and the spec's tick on its prices. Until the design's phase 2
+    the broker doesn't roll a position: W0217 warns when one is held across
+    a roll."""
     def build(f, annotation_locals=None):
         if annotation_locals is None:
             annotation_locals = sys._getframe(1).f_locals
@@ -1738,7 +1788,7 @@ def strategy(fn=None, *, name=None, fills="tradingview", size=None, costs=None, 
                             capacity=capacity, margin=margin, borrow_pct=borrow_pct, cash_pct=cash_pct,
                             funding_pct=funding_pct, funding_every=funding_every, bar=bar,
                             account_rules=account_rules, annotation_locals=annotation_locals, restated=restated,
-                            splits=splits)
+                            futures=futures, splits=splits)
         except WeirError as e:
             raise e.with_traceback(None) from None
 
