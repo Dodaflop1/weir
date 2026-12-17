@@ -2107,7 +2107,6 @@ class LiveSignal(EventsMixin):
         self._row = 0
         self._events = None
         self._watch = signal.ir.adjusted  # design 0020: the runtime checks, on each row (W0217, W0218)
-        self._log = None
         if signal.event_inputs:  # design 0023, phase 2: events between updates, and a log that replays them
             from .live import LiveEvents
             self._events = LiveEvents(signal, clock)
@@ -2151,7 +2150,7 @@ class LiveSignal(EventsMixin):
             self._watch_row(st, st.d, step, values, [out[self.signal.output_names[j]]
                                                      for j in self.signal._exposed_outputs()])
         self._row += 1
-        if self._log is not None:
+        if hasattr(self, "_log"):  # a program with an event input, or one whose broker splits
             for n, v in zip(self._names, logged):
                 self._log[n].append(float(v))
         if self._events is not None:
@@ -2202,7 +2201,7 @@ class LiveSignal(EventsMixin):
         microseconds, a ticked price as given); ``signal.backtest(live.log, **live.event_log)`` reproduces every
         output bit for bit. It grows with every tick: the replay needs all of it."""
         import pandas as pd
-        if self._log is None:
+        if not hasattr(self, "_log"):
             self._need_events()
         return pd.DataFrame({n: np.array(v, dtype=np.float64) for n, v in self._log.items()})
 
@@ -2255,7 +2254,7 @@ class LiveSignal(EventsMixin):
                     step, r0 = float(_actions().roll_steps(r0, roll)[0]), roll
                 self._watch_row(st, d, step, [c[r] for c in arrays], [out[j][r] for j in exposed])
         self._row += out.shape[1]
-        if self._log is not None:
+        if hasattr(self, "_log"):
             for (n, ty), arr in zip(self.signal.inputs, arrays):
                 self._log[n] += ticks.prices(arr, ty.tick).tolist() if ty.tick is not None else list(map(float, arr))
         if tables is not None:
