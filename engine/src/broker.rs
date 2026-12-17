@@ -4939,8 +4939,9 @@ mod tests {
 
     // ---------------------------------------------------------- account rules (design 0037)
 
-    /// The account-rules goldens (IR 25), written by the Python engine.
-    const ACCOUNT_GOLDENS: [&str; 4] = ["v25_account_rules", "v25_account_eod", "v25_account_worst", "v25_account_cases"];
+    /// The account-rules goldens (IR 25), written by the Python engine (`tests/account_rules_golden_program.py`).
+    const ACCOUNT_GOLDENS: [&str; 4] =
+        ["v25_account_rules", "v25_account_eod", "v25_account_worst", "v25_account_cases"];
 
     /// Each account golden through both schedules, and split by snapshots every 7 rows.
     fn account_goldens_mismatch() -> Option<String> {

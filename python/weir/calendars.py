@@ -1022,9 +1022,42 @@ def _concat(chunks):
     return [np.concatenate([c[j] for c in chunks]) for j in range(3)]
 
 
+class AccountRange:
+    """The range a broker's account rules read their calendar table over (design 0037, D1): a row outside it has
+    no trading day, and is refused before anything runs, as for a timeframe (``range_error``'s message names the
+    rules)."""
+
+    kind = "account"
+
+    def __init__(self, table: Table):
+        self.table = table
+        self.label = table.label
+
+    def bounds(self):
+        return self.table.bounds()
+
+    def contains(self, t: float) -> bool:
+        return self.table.contains(t)
+
+    def check(self, us, name: str, labels=None) -> None:
+        us = np.asarray(us, dtype=np.float64)
+        if not len(us):
+            return
+        lo, hi = self.bounds()
+        bad = np.flatnonzero((us < lo) | (us >= hi))
+        if len(bad):
+            j = int(bad[0])
+            raise range_error(name, j if labels is None else int(labels[j]), us[j], self)
+
+
 def range_error(name, row, t, table: Table) -> ValueError:
     lo, hi = table.bounds()
     where = "this update" if row is None else f"row {row}"
+    if table.kind == "account":
+        return ValueError(f"timestamp `{name}`: {where} ({_iso(t)}) is outside the calendar {table.label} that the "
+                          f"account rules read, which covers {_iso(lo)} to {_iso(hi)}: a row there has no trading "
+                          "day. Use a calendar whose range covers the data (`Calendar(..., start=, end=)`, or "
+                          "`Calendar.exchange(code, start=, end=)`) (design 0037, D1)")
     if table.kind == "timetable":
         return ValueError(f"timestamp `{name}`: {where} ({_iso(t)}) is outside the {table.label} that prices this "
                           f"strategy's costs, which covers {_iso(lo)} to {_iso(hi)}: give `by_time` a calendar whose "

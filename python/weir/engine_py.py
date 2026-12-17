@@ -2694,7 +2694,8 @@ def tf_spacing(ir) -> list:
 
 def tf_tables(ir) -> list:
     """``[(input index, table)]``: the calendar tables the timeframes read, per
-    timestamp input. A row outside a table's range is an error (§3.7)."""
+    timestamp input, then the cost timetables' (design 0039) and the account
+    rules' (design 0037). A row outside a table's range is an error (§3.7)."""
     from .calendars import get_table, get_timetable
     out, seen = [], set()
     for n in ir.nodes:
@@ -2717,6 +2718,16 @@ def tf_tables(ir) -> list:
                     if key not in seen:
                         seen.add(key)
                         out.append((key[0], get_timetable(tid)))  # it has a table's range interface
+        if n.op == "broker" and broker_account(n.params):  # design 0037, D1: the account rules' calendar table
+            at, a = broker_blocks(n.params)[FLAG_ACCOUNT]
+            t = ir.nodes[n.args[a]]
+            if t.op != "input":
+                continue
+            key = (int(t.params[0]), ("account", int(n.params[at + 1])))
+            if key not in seen:
+                from .calendars import AccountRange
+                seen.add(key)
+                out.append((key[0], AccountRange(get_table(int(n.params[at + 1])))))
     return out
 
 
@@ -2815,7 +2826,7 @@ def tf_checks(ir, columns) -> None:
             check_spacing(columns[i], bar, ir.inputs[i][0])
         check_tf_range(ir, columns)
         warn_straddling(ir, columns)
-    elif ir.timetables:
+    elif ir.timetables or getattr(ir, "account_rules", False):  # design 0039's timetables, 0037's calendar
         check_tf_range(ir, columns)
 
 
@@ -2830,7 +2841,7 @@ def tf_panel_checks(ir, columns, presence, rows=None, present=None) -> None:
                 check_spacing(np.asarray(columns[i])[p, lane], bar, f"{ir.inputs[i][0]}` of lane `{lane}")
         check_tf_range(ir, columns, presence, rows)
         warn_straddling(ir, columns, presence, rows)
-    elif ir.timetables:
+    elif ir.timetables or getattr(ir, "account_rules", False):  # design 0039's timetables, 0037's calendar
         check_tf_range(ir, columns, presence, rows)
 
 
@@ -2848,7 +2859,7 @@ def tf_long_checks(ir, columns, t, lane, N, cells=None, present=None) -> None:
         long_rows = np.arange(len(t)) if cells is None else cells
         check_tf_range(ir, columns, cells=long_rows, key=key)
         warn_straddling(ir, columns, labels=long_rows, key=key)
-    elif ir.timetables:
+    elif ir.timetables or getattr(ir, "account_rules", False):  # design 0039's timetables, 0037's calendar
         t, lane = np.asarray(t, dtype=np.intp), np.asarray(lane, dtype=np.intp)
         long_rows = np.arange(len(t)) if cells is None else cells
         check_tf_range(ir, columns, cells=long_rows, key=t.astype(np.int64) * max(N, 1) + lane)
