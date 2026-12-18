@@ -64,6 +64,7 @@ class Compatibility(unittest.TestCase):
         new = {"explain_W0219"}
         # design 0038's phases 1 (#172) and 2, merged since, add their codes' explanations (futures chains and rolls)
         new |= {f"explain_W0{c}" for c in (240, 241, 242, 964, 965, 966, 967, 968, 969)}
+        new.add("explain_W0977")  # design 0030's phase 2, merged since: a score's interval assumes independence
         self.assertEqual(sorted(set(now) ^ set(before)), sorted(new))
         now = {k: v for k, v in now.items() if k not in new}
         # and rewords W0217's (its warning now covers rolls only: the broker rescales across splits)
