@@ -327,6 +327,30 @@ class ShortScores(unittest.TestCase):
         self.assertTrue(sw.table["sharpe_lo"].isna().all() and sw.table["sharpe_hi"].isna().all())
         self.assertTrue(sw.table["sharpe"].notna().all())
 
+    def test_skip_warns_on_its_own_length(self):
+        """With overlap="skip" the table's `periods` counts every H-th period; the
+        warning reads the score's own length, as the NaN rule does."""
+        df = F.a_panel(21, n=10, T=260)
+        close = df["close"].unstack(level=1)
+        fwd = close.shift(-5) / close - 1.0
+
+        def run(H):
+            with warnings.catch_warnings(record=True) as got:
+                warnings.simplefilter("always")
+                sw = weir.sweep(F.momentum_signal, df, grid={"n": [1, 2, 3]},
+                                score=ic_series(fwd, horizon=H, overlap="skip"), workers=1)
+            return sw, [str(w.message) for w in got if "W0977" in str(w.message)]
+
+        sw, msgs = run(20)  # about 99 periods >= 2H = 40, skipped to a handful
+        self.assertTrue((sw.returns.notna().sum() >= 40).all())
+        self.assertTrue((sw.table["periods"] < 40).all())
+        self.assertTrue(sw.table["sharpe_lo"].notna().all())
+        self.assertEqual(msgs, [])
+        sw, msgs = run(70)  # 120-122 periods, below 2H = 140: NaN, and warned
+        self.assertTrue(sw.table["sharpe_lo"].isna().all())
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("in 3 rows", msgs[0])
+
 
 # --------------------------------------------------------------- D12: calibration
 

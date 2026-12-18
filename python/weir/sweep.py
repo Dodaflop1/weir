@@ -905,8 +905,10 @@ def sweep(make, data=None, *, grid=None, settings=None, reference=None, score=No
                                 ref_row, results, errs, same_as, fps, assembly)
     if res.horizon is not None and res.horizon > 1 and res.overlap != "iid":
         from .overfitting import _short_score_warning
-        n = res.table["periods"]
-        short = int(((n < 2 * res.horizon) & res.table["error"].isna()).sum())
+        # the NaN rule's own n: each row's finite score periods (the table's `periods` counts those skipped to)
+        ok = res.table["error"].isna().to_numpy()
+        n = res.returns.notna().sum(axis=0).to_numpy() if len(res.returns.columns) == len(ok) else None
+        short = 0 if n is None else int(((n < 2 * res.horizon) & ok).sum())
         if short:
             warnings.warn(_short_score_warning(short, res.horizon, "the score"), WeirWarning, stacklevel=2)
     return res
