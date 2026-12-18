@@ -123,6 +123,7 @@ def col(res, name):
 # =====================================================================================================================
 class Compatibility(unittest.TestCase):
     NEW = {"p1_explain_W0242", "p1_explain_W0967"}
+    NEW.add("p1_explain_W0977")  # design 0030's phase 2, merged since: a score's interval assumes independence
     # this phase's wording: W0217 no longer concerns futures strategies, W0964 names a position held across a roll
     # with no factor, W0969 the expiry it can end in
     CHANGED = {"p1_explain_W0217", "p1_explain_W0964", "p1_explain_W0969"}
