@@ -8,6 +8,10 @@ The site shows files that live outside ``docs/`` without copying them:
   higher level, or to the heading named by ``:end-before:``. ``:heading-level:``
   says which level the first heading gets on the page (default 1, the title).
   A heading that is reworded or removed fails the build, naming the heading.
+* ``{file-section}`` does the same for another Markdown file of the repository,
+  named by ``:file:`` (relative to the repository): the tutorial's pages show
+  ``docs/getting-started.md`` by chapters (design 0035, phase 2). ``:to-end:``
+  runs a part to the end of the file.
 * MyST's ``{include}`` shows a whole file (a case study's README, CONTRIBUTING).
 
 Links in those files, and in the pages built in place under ``docs/``, are
@@ -43,7 +47,8 @@ HEADING = re.compile(r"^(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
 LINK = re.compile(r"(!?)(\[(?:[^\[\]]|\[[^\[\]]*\])*\])\(([^()\s]+)((?:\s+\"[^\"]*\")?)\)")
 IMG_SRC = re.compile(r'(<img\b[^>]*?\bsrc=")([^"]+)(")')
 SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
-DIRECTIVE = re.compile(r"^\s*(?:`{3,}|~{3,})\{(include|readme-section)\}[ \t]*(.*?)\s*$")
+DIRECTIVE = re.compile(r"^\s*(?:`{3,}|~{3,})\{(include|readme-section|file-section)\}[ \t]*(.*?)\s*$")
+SECTIONS = ("readme-section", "file-section")
 CODE_SPAN = re.compile(r"(`+)(.+?)(?<!`)\1(?!`)")
 OPTION = re.compile(r"^\s*:([\w-]+):\s*(.*?)\s*$")
 _SLUG_CLEAN = re.compile(r"[^\w一-鿿\- ]")
@@ -133,11 +138,12 @@ def headings(lines: list[str]) -> list[tuple[int, int, str]]:
 
 
 def readme_section(lines: list[str], heading: str, end_before: str | None = None,
-                   level: int = 1, name: str = README) -> tuple[int, list[str]]:
+                   level: int = 1, name: str = README, to_end: bool = False) -> tuple[int, list[str]]:
     """The part of a Markdown file from ``heading`` (exactly its text), with headings moved.
 
     The part ends before the next heading of the same or a higher level, or
-    before the heading ``end_before`` when given. The first heading is moved to
+    before the heading ``end_before`` when given, or at the end of the file
+    with ``to_end``. The first heading is moved to
     ``level`` and every heading in the part by the same amount. Returns the
     0-based index of the first line and the part's lines. Raises ``ValueError``,
     naming the heading, when the file (``name`` in messages) has no such
@@ -149,7 +155,11 @@ def readme_section(lines: list[str], heading: str, end_before: str | None = None
         raise ValueError(f"{name} has {len(starts)} headings {heading!r}, not 1")
     start, start_level = starts[0]
     after = [(i, lvl, text) for i, lvl, text in found if i > start]
-    if end_before is not None:
+    if end_before is not None and to_end:
+        raise ValueError(f"a part of {name} can't both end before {end_before!r} and run to the end")
+    if to_end:
+        end = len(lines)
+    elif end_before is not None:
         ends = [i for i, _, text in after if text == end_before]
         if not ends:
             raise ValueError(f"{name} has no heading {end_before!r} after {heading!r}")
@@ -166,8 +176,13 @@ def readme_section(lines: list[str], heading: str, end_before: str | None = None
     return start, part
 
 
+def section_file(name: str, options: dict[str, str]) -> str:
+    """The repository file a ``{readme-section}`` or ``{file-section}`` shows."""
+    return README if name == "readme-section" else options.get("file", "")
+
+
 def directives_in(site_dir: str) -> list[tuple[str, str, str, dict[str, str]]]:
-    """Each ``{include}`` and ``{readme-section}`` in the site's pages.
+    """Each ``{include}``, ``{readme-section}`` and ``{file-section}`` in the site's pages.
 
     (page path relative to ``site_dir``, directive name, argument, options).
     Only a directive that opens a fenced block counts: one shown as an example
@@ -200,9 +215,9 @@ def shown_files(site_dir: str) -> set[str]:
     """The repository files the site's pages show, as paths relative to the repository."""
     root = os.path.dirname(os.path.abspath(site_dir))
     shown = set()
-    for page, name, arg, _ in directives_in(site_dir):
-        if name == "readme-section":
-            shown.add(README)
+    for page, name, arg, options in directives_in(site_dir):
+        if name in SECTIONS:
+            shown.add(section_file(name, options))
         else:
             full = os.path.normpath(os.path.join(site_dir, posixpath.dirname(page), arg))
             shown.add(os.path.relpath(full, root).replace(os.sep, "/"))
@@ -315,29 +330,44 @@ def setup(app):
         required_arguments = 1
         final_argument_whitespace = True
         option_spec = {"end-before": directives.unchanged_required,
-                       "heading-level": directives.positive_int}
+                       "heading-level": directives.positive_int,
+                       "to-end": directives.flag}
+
+        def file(self) -> str:
+            return README
 
         def run(self):
-            readme = os.path.join(root, README)
-            self.env.note_dependency(readme)
-            with open(readme, encoding="utf-8") as f:
-                lines = f.read().split("\n")
+            path = self.file()
+            full = os.path.join(root, path)
+            self.env.note_dependency(full)
             try:
+                with open(full, encoding="utf-8") as f:
+                    lines = f.read().split("\n")
                 start, part = readme_section(lines, self.arguments[0], self.options.get("end-before"),
-                                             self.options.get("heading-level", 1))
-            except ValueError as e:
-                raise self.error(f"readme-section: {e}") from e
-            text = "\n".join(links().rewrite(part, README, start, heading_slugs(lines)))
+                                             self.options.get("heading-level", 1), name=path,
+                                             to_end="to-end" in self.options)
+            except (OSError, ValueError) as e:
+                raise self.error(f"{self.name}: {e}") from e
+            text = "\n".join(links().rewrite(part, path, start, heading_slugs(lines)))
             renderer = self.state._renderer  # MyST renders the part, as its {include} does
             source = renderer.document["source"]
             try:
-                renderer.document["source"] = readme
+                renderer.document["source"] = full
                 renderer.nested_render_text(text, start)
             finally:
                 renderer.document["source"] = source
             return []
 
+    class FileSection(ReadmeSection):
+        option_spec = dict(ReadmeSection.option_spec, file=directives.unchanged_required)
+
+        def file(self) -> str:
+            if "file" not in self.options:
+                raise self.error("file-section: needs :file:, the file's path in the repository")
+            return self.options["file"]
+
     app.connect("source-read", source_read)
     app.connect("include-read", include_read)
     app.add_directive("readme-section", ReadmeSection)
+    app.add_directive("file-section", FileSection)
     return {"parallel_read_safe": True, "parallel_write_safe": True}

@@ -862,8 +862,10 @@ portfolio that adjusts prices has the split bit, so a split doesn't warn, nor
 does one announced late (applied by the signal on a later row). The backtest warns once with the count and the first row; live
 warns on each bar it happens, and a restored live object keeps the check's
 memory, so the two name the same bars. Flatten and cancel before the action
-takes effect, or leave the instrument out of the run. (Code from design 0020's
-W0214-W0219.)"""
+takes effect, or leave the instrument out of the run. A futures strategy
+(design 0038) never warns: since that design's phase 2 its broker rolls the
+position and its orders into the next contract itself. (Code from design
+0020's W0214-W0219.)"""
 
 EXPLANATIONS["W0218"] = """Runtime warning: a dividend that can't be applied.
 
@@ -1289,7 +1291,8 @@ The data ended before any rule decided the evaluation: no failure, and no
 pass (design 0037, D10). `res.evaluation` says how far it got."""
 
 
-# design 0038 (futures chains and rolls), phase 1: compile time W0240-W0241, runtime W0964-W0966, W0968, W0969
+# design 0038 (futures chains and rolls), phase 1: compile time W0240-W0241, runtime W0964-W0966, W0968, W0969;
+# phase 2: W0242 (compile time) and W0967
 EXPLANATIONS["W0240"] = """A raw futures price carried across rows.
 
 A futures program (`futures=weir.futures.Futures(...)`, design 0038) reads the
@@ -1323,6 +1326,31 @@ the wrong number, or round prices to a grid the contract doesn't trade on.
 Leave them out: `contracts(n)` and `Price` take the spec's, so
 `with_futures(Futures(MNQ, ...))` runs the same rules on the other contract."""
 
+EXPLANATIONS["W0242"] = """`roll_fill="spread"` without `roll_costs=`.
+
+A futures strategy rolls its position at the next open after each roll
+decision (design 0038, D5). With `roll_fill="legs"`, the default, that is two
+fills, each paying the strategy's `costs` (commission per contract, slippage,
+half spread). `roll_fill="spread"` fills both legs at the bar's opens and
+charges one `roll_costs` for the pair, as a calendar-spread order does: CME
+quotes the spread as one instrument, usually tighter than two legs. Bar data
+doesn't carry the spread market's bid and ask, so Weir can't know that cost:
+give it, `roll_costs=Costs(commission_per_unit=..., slippage_ticks=...)`, or
+leave `roll_fill` out."""
+
+EXPLANATIONS["W0967"] = """Runtime warning: a futures position closed at expiry.
+
+A position can't be held into its contract's deadline (its last trade, or its
+first notice day). When the chain has no next contract to roll into, or a
+roll's fill is still waiting for an open of both contracts (W0969), the broker
+closes the position at the open of the last bar that ends by the deadline,
+with exit reason `expiry` (design 0038, §3.3). From that bar until the chain
+holds the next contract no entry fills: a market entry waiting for the open
+is dropped, and a resting one waits. Without a next contract the strategy
+can't enter again until a table with one is given. If the old contract has no
+bar there, the close is at its last close. Holding to the final settlement
+isn't modelled."""
+
 EXPLANATIONS["W0964"] = """Runtime warning: a roll forced by the backstop.
 
 Every roll rule has a backstop (design 0038, §3.3): if the rule hasn't fired
@@ -1333,7 +1361,10 @@ open. A volume or open-interest rule whose next contract never overtook the
 held one rolls this way. When the held or the next contract has no positive
 close at the backstop, the roll has no factor (a ratio of closes is
 undefined): the adjusted series is NaN from its fill on, and the warning says
-so."""
+so. A strategy holding a position across such a roll is rolled with a factor
+of 1: its average price, stop, target and waiting orders keep the old
+contract's values against the new contract's prices, and the warning says so
+too."""
 
 EXPLANATIONS["W0965"] = """Runtime warning: open interest read from a column without publication times.
 
@@ -1368,6 +1399,7 @@ EXPLANATIONS["W0969"] = """Runtime warning: a roll's fill carried.
 A roll decided at a bar's close fills at the first later bar where both the
 held and the next contract have an open (design 0038, §3.2). On the bars in
 between, the old contract is still the one held: its bars are the program's
-inputs, and the roll stays pending. If the wait reaches the old contract's
-deadline, the position is closed there and the chain moves on to the next
-contract."""
+inputs, the broker checks its stops and targets on them, and the roll stays
+pending; live, the roll's legs are listed again on each of these bars. If the
+wait reaches the old contract's deadline, the position is closed there
+(W0967, reason `expiry`) and the chain moves on to the next contract."""

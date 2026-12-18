@@ -62,14 +62,17 @@ The docs site (design 0035) is built with Sphinx from `docs/`, by the `docs` wor
 
 ```bash
 python -m pip install -r docs/requirements.txt -c docs/constraints.txt
-python -m sphinx -W --keep-going -b html docs docs/_build/html   # then open docs/_build/html/index.html
+python -m sphinx -W --keep-going -b dirhtml docs docs/_build/html   # then open docs/_build/html/index.html
 ```
 
 - **The README is shown, not copied.** A page such as `docs/guides/scan.md` holds a `{readme-section}` with a README heading, and shows the README from that heading to the next one at its level. Rewording or removing a README heading fails the build, naming the heading: change the page to match. `tests/test_docs.py` checks that every line of the README is on exactly one page.
 - **Case studies and this file are included whole** (`{include}`), from where they are.
 - **Links are written for GitHub**, relative to the file they're in. The build rewrites them (`docs/_ext/repo_links.py`): to the page that shows the file, to a page under `docs/`, or to the file on GitHub at the commit built. A link to a file that doesn't exist fails the build.
-- **Design docs in `docs/design/` are built in place** under Internals; a new one appears there by itself.
-- **Versions are pinned twice:** `docs/requirements.txt` names the three packages the site needs; `docs/constraints.txt` pins everything they install. To move a pin, change `requirements.txt`, install it in a fresh Python 3.13 venv, and replace the list in `constraints.txt` with that venv's `pip freeze`.
+- **The tutorial is `docs/getting-started.md`, shown by chapters.** Its five pages under `docs/tutorial/` each hold a `{file-section}` of the guide; the guide itself stays one file, so its links and its test don't change. `tests/test_docs.py` checks that every line of it is on exactly one page.
+- **The reference is generated** when the site is built (`docs/_ext/weir_reference.py`), and not committed: one entry per name in `weir.__all__`, one page per diagnostic code, and the command line's help. A new export must be added to a group in that file's `GROUPS`, and a new diagnostic code needs an example, `docs/reference/diagnostics/<code>.py`: a short program that raises exactly that code (or warns with it). The build fails without either. `python docs/_ext/weir_reference.py W0101` runs an example and prints its report.
+- **Every page's examples run**, on both engines, in the `docs` workflow's "Doc examples" job: each document's ```` ```python ```` blocks are joined into one script, and a ```` ```text ```` block right after one (in the same section) must appear in its output. A block that reads the reader's own data gets it from the document's setup in `PRELUDE` in `tests/test_docs.py`; a block that can't run goes in `SKIP` there, by a hash of its text, with the reason. To run them locally: `WEIR_DOC_EXAMPLES=1 python -m pytest tests/test_docs.py`.
+- **Design docs in `docs/design/` are built in place** under Internals; a new one appears there by itself. Their code blocks are proposals and don't run.
+- **Versions are pinned twice:** `docs/requirements.txt` names the packages the site needs (Sphinx, MyST and the theme, and numpy and pandas, because the reference is generated from the package); `docs/constraints.txt` pins everything they install. To move a pin, change `requirements.txt`, install it in a fresh Python 3.13 venv, and replace the list in `constraints.txt` with that venv's `pip freeze`.
 
 ## Releasing
 

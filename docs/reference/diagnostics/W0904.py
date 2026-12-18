@@ -1,0 +1,17 @@
+# Percentile ranks used as weights: across 5 stocks they add up to 3, far above `max_gross=1`.
+import numpy as np
+import pandas as pd
+
+from weir import Price, Weights, cs_rank, pct_change, portfolio
+
+
+@portfolio(capital=100_000)
+def momentum(open: Price, close: Price) -> Weights:
+    return Weights(cs_rank(pct_change(close, 5), pct=True))
+
+
+days = pd.date_range("2024-01-01", periods=30, freq="D", tz="UTC")
+index = pd.MultiIndex.from_product([days, list("ABCDE")], names=["time", "instrument"])
+rng = np.random.default_rng(0)
+close = 100 * np.exp(np.cumsum(rng.normal(0, 0.02, (30, 5)), axis=0)).ravel()
+momentum.backtest(pd.DataFrame({"open": close, "close": close}, index=index))
