@@ -15,3 +15,7 @@ engine/fuzz/coverage/
 # TradingView's export for weir.ta's tests: only its hash is committed (design 0019, §8)
 tests/fixtures/ta/tradingview_reference.csv
 docs/_build/
+# the generated reference (design 0035, §3.3): written by docs/_ext/weir_reference.py at each build
+docs/reference/operators.md
+docs/reference/command-line.md
+docs/reference/diagnostics/*.md

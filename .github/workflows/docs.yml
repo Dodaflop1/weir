@@ -1,9 +1,9 @@
 name: docs
 
 # The docs site (design 0035), built on every pull request and push to main.
-# Phase 1: build and test only. Nothing is published; the built site is an
-# artifact of the run. One Linux job with pinned packages (§7.1). Not a
-# required check.
+# Build and test only. Nothing is published; the built site is an artifact of
+# the run. Two Linux jobs (§7.1): the site, with pinned packages, and every
+# page's examples on both engines (phase 2, D6). Neither is a required check.
 on:
   push:
     branches: [main]
@@ -39,9 +39,33 @@ jobs:
         env:
           # links to repository files point at the commit built (a pull request's head, not its merge commit)
           WEIR_DOCS_REF: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: python -m sphinx -W --keep-going -b html docs docs/_build/html
+        run: python -m sphinx -W --keep-going -b dirhtml docs docs/_build/html
       - uses: actions/upload-artifact@v7
         with:
           name: docs-site
           path: docs/_build/html
           retention-days: 14
+
+  examples:
+    # Every document's python blocks, joined into one script per document, run on
+    # the Python engine and on the Rust engine, which must be the one loaded; and
+    # every diagnostic example produces its code on both (tests/test_docs.py).
+    name: Doc examples (both engines)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Python dependencies
+        # exchange_calendars: the examples that name an exchange's calendar run too
+        run: python -m pip install numpy pandas exchange_calendars "pytest>=8"
+      - name: Build the Rust engine
+        run: python scripts/build_engine.py
+      - name: Check the Rust engine is the one under test
+        run: python -c "import sys; sys.path.insert(0, 'python'); import weir; assert weir.engine() == 'rust', weir.engine()"
+      - name: Run every page's examples
+        env:
+          WEIR_DOC_EXAMPLES: "1"
+        run: python -m pytest tests/test_docs.py tests/test_examples.py -k "DocExample or DiagnosticExamples or getting_started or DocExampleLists or Reference" -p no:cacheprovider -ra -q -s

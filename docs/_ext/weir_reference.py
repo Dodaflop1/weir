@@ -1,0 +1,500 @@
+"""The generated reference (design 0035, §3.3 and D4).
+
+Three parts of the site are written from the code each time it is built, and
+are not committed, so they can't go stale:
+
+* **Diagnostics:** one page per code in ``weir.diagnostics.EXPLANATIONS``. The
+  page holds the explanation verbatim (the text ``weir explain`` prints) and an
+  example: the file ``docs/reference/diagnostics/<code>.py``, run as the site
+  is built, with the report it produced. An example must raise ``WeirError``
+  with exactly its code, or (a run-time or compile-time warning) warn with it;
+  anything else fails the build. A code whose explanation begins "No longer
+  raised" is retired and needs no example. A live code without an example
+  fails the build unless it is in ``NO_EXAMPLE`` with a reason.
+* **Operators:** one entry per name in ``weir.__all__``, in the groups of
+  ``GROUPS``: its signature (``inspect.signature``) and its docstring. An
+  export in no group, a name in two groups, or a group naming something that
+  isn't exported fails the build. Each entry has a permanent anchor, its name
+  (``/reference/operators/#ema``, D14).
+* **Command line:** the help of ``weir.__main__.build_parser()``.
+
+Run ``python docs/_ext/weir_reference.py W0101 [W0102 ...]`` to run examples
+and print their reports without building the site.
+
+Everything that writes text is a plain function, tested without Sphinx in
+``tests/test_docs.py``; ``setup()`` writes the pages when the build starts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import inspect
+import io
+import linecache
+import os
+import re
+import sys
+import warnings
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SITE = os.path.dirname(HERE)
+ROOT = os.path.dirname(SITE)
+EXAMPLES = os.path.join(SITE, "reference", "diagnostics")
+
+# The generated files, relative to the site's source directory. .gitignore lists them.
+OPERATORS_PAGE = "reference/operators.md"
+CLI_PAGE = "reference/command-line.md"
+DIAGNOSTICS_DIR = "reference/diagnostics"
+
+RETIRED = "No longer raised"
+
+# Live codes that have no example yet, each with the reason. Empty when every code has one.
+NO_EXAMPLE: dict[str, str] = {
+    "W0920": "no `weir.ta` definition has been found wrong yet, so no program can produce this warning; "
+             "the first entry in `weir.ta`'s table of superseded definitions brings its example.",
+}
+
+FAMILIES = [
+    ("W01", "Lookahead"),
+    ("W02", "Units, types and options"),
+    ("W03", "Operators and windows"),
+    ("W04", "Signal and strategy definitions"),
+    ("W05", "Saving and sweeping"),
+    ("W09", "Warnings"),
+]
+
+# The operator reference's groups, in page order: (title, intro, names). Every
+# name in weir.__all__ is in exactly one. A title's anchor must not be a name.
+GROUPS: list[tuple[str, str, list[str]]] = [
+    ("Defining signals", "The decorator, what it returns, and the program it compiles to.",
+     ["signal", "Signal", "LiveSignal", "IR", "Expr", "engine", "load_state"]),
+    ("Unit annotations", "The types a signal's inputs and output are annotated with.",
+     ["Price", "Volume", "Notional", "Ratio", "Bool", "Category", "AdjustedPrice", "AdjustedVolume", "Time",
+      "Duration"]),
+    ("Lags and changes", "", ["lag", "lead", "diff", "pct_change", "log_return"]),
+    ("Rolling windows", "Statistics over the last `n` rows, or over a time window `t`.",
+     ["rolling_sum", "rolling_mean", "rolling_var", "rolling_std", "rolling_min", "rolling_max", "zscore",
+      "rolling_count", "highest", "lowest", "bars_since_highest", "bars_since_lowest", "rolling_skew",
+      "rolling_kurt", "rolling_median", "rolling_quantile", "rolling_rank", "rolling_cov", "rolling_corr",
+      "rolling_regression", "Regression", "rolling_meandev", "rolling_weighted", "rolling_vwap"]),
+    ("Recursive and cumulative", "",
+     ["ema", "scan", "cumsum", "cumprod", "cummax", "cummin", "expanding_mean", "expanding_std", "vwap"]),
+    ("Conditions and events", "",
+     ["bars_since", "crossover", "crossunder", "either", "both", "valuewhen", "where"]),
+    ("Missing values", "", ["ffill", "bfill", "fillna", "isnan"]),
+    ("Element-wise math", "",
+     ["minimum", "maximum", "clip", "log", "exp", "sqrt", "sign", "floor", "ceil"]),
+    ("Prices, ticks and adjustments", "",
+     ["adjusted", "as_traded", "as_float", "retick", "round_to_tick"]),
+    ("Time and calendars", "",
+     ["microseconds", "milliseconds", "seconds", "minutes", "hours", "days", "year", "month", "day_of_month",
+      "weekday", "hour", "minute", "minute_of_day", "local_date", "session_open", "session_close", "Calendar",
+      "TimeTable", "by_time"]),
+    ("Higher timeframes", "", ["timeframe", "Timeframe"]),
+    ("Event tables", "", ["Events"]),
+    ("Cross-sections and survivorship", "Operators across the instruments of a panel.",
+     ["cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_sum", "cs_top", "cs_bottom", "has_next",
+      "is_last_bar", "will_delist"]),
+    ("Strategies and orders", "",
+     ["strategy", "Strategy", "Orders", "Costs", "Capacity", "Margin", "Result", "PanelResult", "from_entry",
+      "limit", "stop", "stop_limit", "trail", "Breakeven"]),
+    ("Position sizing", "", ["units", "contracts", "notional", "percent_of_equity", "risk"]),
+    ("Portfolios", "", ["portfolio", "Portfolio", "Weights", "PortfolioResult"]),
+    ("Research and data checks", "",
+     ["sweep", "SweepResult", "Returns", "check_data", "CheckReport", "research"]),
+    ("Errors and snapshots", "",
+     ["WeirError", "WeirWarning", "EngineWarning", "explain_error", "SnapshotError", "WrongProgramError",
+      "WrongKindError", "UnsupportedVersionError", "CorruptSnapshotError", "TruncatedSnapshotError"]),
+    ("Submodules", "Imported with the package: `from weir import ta`.", ["ta", "margin", "actions"]),
+]
+
+
+# ------------------------------------------------------------------ helpers
+
+def import_weir():
+    """``weir`` from this checkout (the site documents the code it is built from)."""
+    python = os.path.join(ROOT, "python")
+    if python not in sys.path:
+        sys.path.insert(0, python)
+    import weir
+    return weir
+
+
+def github_slug(title: str) -> str:
+    return re.sub(r"[^\w\- ]", "", title.lower().replace(" ", "-"))
+
+
+def own_doc(obj) -> str | None:
+    """The object's own docstring, cleaned; a class's inherited one doesn't count."""
+    doc = obj.__dict__.get("__doc__") if inspect.isclass(obj) else getattr(obj, "__doc__", None)
+    return inspect.cleandoc(doc) if isinstance(doc, str) and doc.strip() else None
+
+
+_ROLE = re.compile(r":[\w:]+:`~?([^`]+)`")
+_UNDERLINE = re.compile(r"^\s*([-=~^])\1{2,}\s*$")
+_CODE = re.compile(r"(`+)(.+?)(?<!`)\1(?!`)")
+
+
+def docstring_markdown(doc: str) -> str:
+    """A docstring (reStructuredText-flavoured) as Markdown that the site's strict build accepts.
+
+    ````x```` and ``:role:`x``` become code spans; a section title (a line
+    underlined with ``---``) becomes a bold line; a line starting with ``#``
+    and any ``<`` outside code are escaped. Indented lines stay indented, so
+    they show as code.
+    """
+    lines = doc.split("\n")
+    out: list[str] = []
+    for i, line in enumerate(lines):
+        if _UNDERLINE.match(line) and out and out[-1].strip():
+            out[-1] = f"**{out[-1].strip()}**"
+            continue
+        out.append(line)
+    text = "\n".join(out).replace("``", "`")
+    text = _ROLE.sub(r"`\1`", text)
+
+    def escape(chunk: str) -> str:
+        return chunk.replace("<", "&lt;").replace("*", r"\*").replace("|", r"\|")
+
+    escaped = []
+    for line in text.split("\n"):
+        if line.startswith("    ") or not line.strip():
+            escaped.append(line)
+            continue
+        pieces, pos = [], 0
+        for m in _CODE.finditer(line):
+            pieces += [escape(line[pos:m.start()]), m[0]]
+            pos = m.end()
+        pieces.append(escape(line[pos:]))
+        line = "".join(pieces)
+        line = re.sub(r"^(\s*)\\\* ", r"\1* ", line)   # a bullet stays a bullet
+        line = re.sub(r"\\\*\\\*(.+?)\\\*\\\*", r"**\1**", line)   # keep **bold** (section titles, emphasis)
+        if line.lstrip().startswith(("#", "+ ", "- ", "= ")) and not re.match(r"\s*- \S", line):
+            line = "\\" + line.lstrip()
+        escaped.append(line)
+    return "\n".join(escaped)
+
+
+def kind_of(obj) -> str:
+    if inspect.ismodule(obj):
+        return "module"
+    if inspect.isclass(obj):
+        return "exception" if issubclass(obj, BaseException) else "class"
+    return "function" if callable(obj) else type(obj).__name__
+
+
+class _Shown:
+    """An annotation shown as written: ``Price``, not ``'Price'`` (the package uses postponed annotations)."""
+
+    def __init__(self, text: str):
+        self.text = text
+
+    def __repr__(self) -> str:
+        return self.text
+
+
+def _plain(annotation):
+    return _Shown(annotation) if isinstance(annotation, str) else annotation
+
+
+def signature_of(name: str, obj) -> str | None:
+    """``name(params) -> ret`` as Python shows it, wrapped one parameter per line when long."""
+    if inspect.ismodule(obj):
+        return None
+    try:
+        sig = inspect.signature(obj)
+    except (TypeError, ValueError):
+        return None
+    sig = sig.replace(parameters=[p.replace(annotation=_plain(p.annotation)) for p in sig.parameters.values()],
+                      return_annotation=_plain(sig.return_annotation))
+    text = f"{name}{sig}"
+    if len(text) <= 88:
+        return text
+    params, star = [], False
+    for p in sig.parameters.values():
+        if p.kind is inspect.Parameter.KEYWORD_ONLY and not star:
+            star = True
+            if not any(q.kind is inspect.Parameter.VAR_POSITIONAL for q in sig.parameters.values()):
+                params.append("*")
+        params.append(str(p))
+    ret = "" if sig.return_annotation is inspect.Signature.empty else \
+        f" -> {inspect.formatannotation(sig.return_annotation)}"
+    return name + "(\n" + "".join(f"    {p},\n" for p in params) + ")" + ret
+
+
+# ------------------------------------------------------------------ operators
+
+def check_groups(exported: list[str], groups=GROUPS) -> None:
+    """Every export in exactly one group, every grouped name exported, no anchor taken twice."""
+    seen: dict[str, str] = {}
+    problems = []
+    for title, _, names in groups:
+        for n in names:
+            if n in seen:
+                problems.append(f"`{n}` is in two groups: {seen[n]!r} and {title!r}")
+            seen[n] = title
+    missing = [n for n in exported if n not in seen]
+    extra = [n for n in seen if n not in exported]
+    if missing:
+        problems.append("exported but in no group of docs/_ext/weir_reference.py's GROUPS: " + ", ".join(missing))
+    if extra:
+        problems.append("in GROUPS but not in weir.__all__: " + ", ".join(extra))
+    anchors = {github_slug(t) for t, _, _ in groups}
+    clash = sorted(anchors & set(exported))
+    if clash:
+        problems.append("a group's anchor is also a name's: " + ", ".join(clash))
+    if problems:
+        raise ValueError("the operator reference: " + "; ".join(problems))
+
+
+def operator_entry(name: str, obj) -> str:
+    kind = kind_of(obj)
+    out = [f'<span id="{name}"></span>', "", f"**`{name}`** · {kind}", ""]
+    sig = signature_of(name, obj)
+    if sig:
+        out += ["```python", sig, "```", ""]
+    doc = own_doc(obj)
+    if doc and kind == "module":
+        doc = doc.split("\n\n")[0]
+    out += [docstring_markdown(doc) if doc else "*Not documented yet.*", ""]
+    return "\n".join(out)
+
+
+def operators_page(weir) -> str:
+    exported = list(weir.__all__)
+    check_groups(exported)
+    out = ["# Operators", "",
+           f"Every name `weir` exports ({len(exported)}), grouped, with its signature and docstring. "
+           "Generated from the code when the site is built. An entry's address is permanent: "
+           "`operators/#ema`.", ""]
+    out += [f"- [{title}](#{github_slug(title)})" for title, _, _ in GROUPS] + [""]
+    for title, intro, names in GROUPS:
+        out += [f"## {title}", ""]
+        if intro:
+            out += [intro, ""]
+        for n in names:
+            out.append(operator_entry(n, getattr(weir, n)))
+    return "\n".join(out)
+
+
+# ------------------------------------------------------------------ command line
+
+def cli_page() -> str:
+    import_weir()
+    import argparse as _argparse
+    from weir import __main__ as cli
+
+    argv0 = sys.argv[0]
+    sys.argv[0] = "weir"
+    try:
+        parser = cli.build_parser()
+    finally:
+        sys.argv[0] = argv0
+
+    def help_of(p) -> str:
+        p.formatter_class = lambda prog: _argparse.HelpFormatter(prog, width=88)
+        return p.format_help().rstrip()
+
+    sub = next(a for a in parser._actions if isinstance(a, _argparse._SubParsersAction))
+    out = ["# Command line", "",
+           "`pip install weir-signals` installs the `weir` command (`python -m weir` is the same). "
+           "This page is its help text, generated from `weir/__main__.py` when the site is built.", "",
+           "```text", help_of(parser), "```", ""]
+    for name, p in sub.choices.items():
+        out += [f"## weir {name}", "", "```text", help_of(p), "```", ""]
+    out += ["`weir explain` prints the text of the [diagnostics](diagnostics/index.md) pages.", ""]
+    return "\n".join(out)
+
+
+# ------------------------------------------------------------------ diagnostics
+
+class ExampleError(Exception):
+    """An example that doesn't produce its code."""
+
+
+def run_example(path: str, code: str) -> tuple[str, str]:
+    """Run an example file; return ("error" | "warning", the report it produced).
+
+    The file runs in this process under its own name (``W0101.py``), so a
+    report's location line reads ``--> W0101.py:5:12``. Raises ``ExampleError``
+    unless it raises ``WeirError`` with exactly ``code``, or warns with
+    ``code``. Its printed output is discarded.
+    """
+    weir = import_weir()
+    from weir.diagnostics import WeirError, render_all
+
+    name = os.path.basename(path)
+    with open(path, encoding="utf-8") as f:
+        source = f.read()
+    linecache.cache[name] = (len(source), None, source.splitlines(True), name)
+    compiled = compile(source, name, "exec")
+    env = {"__name__": "__weir_example__", "__file__": name}
+    old_cwd = os.getcwd()
+    try:
+        os.chdir(os.path.dirname(os.path.abspath(path)))
+        with warnings.catch_warnings(record=True) as caught, contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            warnings.simplefilter("always")
+            try:
+                exec(compiled, env)
+            except WeirError as e:
+                if set(e.codes) != {code}:
+                    raise ExampleError(f"{name} raised {', '.join(e.codes)}, not {code}:\n{e}") from None
+                return "error", render_all(e.diagnostics, color=False).strip("\n")
+            except Exception as e:
+                raise ExampleError(f"{name} raised {type(e).__name__}, not WeirError {code}: {e}") from e
+    finally:
+        os.chdir(old_cwd)
+        linecache.cache.pop(name, None)
+    del weir
+    mine = [w for w in caught if code in str(w.message)]
+    if not mine:
+        got = sorted({m for w in caught for m in re.findall(r"W\d{4}", str(w.message))})
+        raise ExampleError(f"{name} ran without raising or warning {code}"
+                           + (f" (it warned {', '.join(got)})" if got else ""))
+    w = mine[0]
+    where = f"{name}:{w.lineno}: " if os.path.basename(str(w.filename)) == name else ""  # not a line inside weir
+    return "warning", f"{where}{w.category.__name__}: {w.message}"
+
+
+def example_path(code: str, examples_dir: str = EXAMPLES) -> str:
+    return os.path.join(examples_dir, f"{code}.py")
+
+
+def is_retired(explanation: str) -> bool:
+    return explanation.startswith(RETIRED)
+
+
+def family_of(code: str) -> str:
+    return next((name for prefix, name in FAMILIES if code.startswith(prefix)), "Other")
+
+
+def check_examples(explanations: dict, examples_dir: str = EXAMPLES, no_example: dict | None = None) -> None:
+    """Every live code has an example or a reason; every example and reason names a code."""
+    no_example = NO_EXAMPLE if no_example is None else no_example
+    files = {f[:-3] for f in os.listdir(examples_dir) if re.fullmatch(r"W\d{4}\.py", f)}
+    problems = []
+    for code, text in sorted(explanations.items()):
+        if is_retired(text):
+            continue
+        if code not in files and code not in no_example:
+            problems.append(f"{code} has no example: add docs/reference/diagnostics/{code}.py")
+        if code in files and code in no_example:
+            problems.append(f"{code} has an example and a NO_EXAMPLE reason: remove the reason")
+    for code in sorted((files | set(no_example)) - set(explanations)):
+        problems.append(f"{code} has an example or a reason but no explanation in weir.diagnostics")
+    if problems:
+        raise ValueError("the diagnostics reference: " + "; ".join(problems))
+
+
+def diagnostic_page(code: str, explanation: str, example: tuple[str, str, str] | None,
+                    no_example: str | None = None) -> str:
+    """One code's page. ``example`` is (source, kind, report)."""
+    title, _, body = explanation.partition("\n")
+    out = [f"# {code}: {title.strip()}", "",
+           f"*{family_of(code)}.* `weir explain {code}` prints the text below.", "",
+           explanation_markdown(explanation), ""]
+    if example is not None:
+        source, kind, report = example
+        out += ["## Example", "", "```python", source.rstrip("\n"), "```", "",
+                "fails to compile with:" if kind == "error" else "warns:", "",
+                "```text", report, "```", ""]
+    elif no_example:
+        out += ["## Example", "", f"None yet: {no_example}", ""]
+    return "\n".join(out)
+
+
+def diagnostics_index(explanations: dict) -> str:
+    out = ["# Diagnostics", "",
+           "Every code Weir reports, with the explanation `weir explain` prints and a small program that "
+           "produces it. Errors stop a signal compiling; warnings (`W09`, and a few others) are raised while "
+           "it runs. Generated from the code when the site is built; an address such as "
+           "`diagnostics/W0101/` is permanent.", ""]
+    for prefix, name in FAMILIES:
+        codes = [c for c in sorted(explanations) if c.startswith(prefix)]
+        if not codes:
+            continue
+        out += [f"## {prefix}xx: {name}", "", "| Code | |", "|---|---|"]
+        for c in codes:
+            first = explanations[c].split("\n")[0].strip().replace("|", r"\|")
+            out.append(f"| [{c}]({c}.md) | {first} |")
+        out.append("")
+    out += ["```{toctree}", ":hidden:", ""] + sorted(explanations) + ["```", ""]
+    return "\n".join(out)
+
+
+def explanation_markdown(text: str) -> str:
+    """An explanation's body (after its first line) for the page, unchanged but for blank lines at its ends."""
+    return text.partition("\n")[2].strip("\n")
+
+
+# ------------------------------------------------------------------ writing the pages
+
+def write_if_changed(path: str, text: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    try:
+        with open(path, encoding="utf-8") as f:
+            if f.read() == text:
+                return
+    except FileNotFoundError:
+        pass
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def generate(site_dir: str = SITE, examples_dir: str = EXAMPLES) -> list[str]:
+    """Write every generated page under ``site_dir``; return their paths relative to it."""
+    weir = import_weir()
+    from weir.diagnostics import EXPLANATIONS
+    os.environ.setdefault("NO_COLOR", "1")
+    check_examples(EXPLANATIONS, examples_dir)
+    written = {OPERATORS_PAGE: operators_page(weir), CLI_PAGE: cli_page(),
+               f"{DIAGNOSTICS_DIR}/index.md": diagnostics_index(EXPLANATIONS)}
+    for code, text in sorted(EXPLANATIONS.items()):
+        example = None
+        path = example_path(code, examples_dir)
+        if os.path.exists(path):
+            kind, report = run_example(path, code)
+            with open(path, encoding="utf-8") as f:
+                example = (f.read(), kind, report)
+        written[f"{DIAGNOSTICS_DIR}/{code}.md"] = diagnostic_page(code, text, example, NO_EXAMPLE.get(code))
+    keep = set(written)
+    gen_dir = os.path.join(site_dir, DIAGNOSTICS_DIR)
+    if os.path.isdir(gen_dir):  # a page whose code is gone
+        for f in os.listdir(gen_dir):
+            if f.endswith(".md") and f"{DIAGNOSTICS_DIR}/{f}" not in keep:
+                os.remove(os.path.join(gen_dir, f))
+    for rel, text in written.items():
+        write_if_changed(os.path.join(site_dir, rel), text)
+    return sorted(written)
+
+
+def setup(app):
+    def builder_inited(app):
+        generate(app.srcdir, os.path.join(app.srcdir, DIAGNOSTICS_DIR))
+
+    app.connect("builder-inited", builder_inited)
+    return {"parallel_read_safe": True, "parallel_write_safe": True}
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Run diagnostic examples and print their reports.")
+    parser.add_argument("codes", nargs="*", help="codes to run (default: every example)")
+    args = parser.parse_args(argv)
+    os.environ.setdefault("NO_COLOR", "1")
+    import_weir()
+    codes = args.codes or sorted(f[:-3] for f in os.listdir(EXAMPLES) if re.fullmatch(r"W\d{4}\.py", f))
+    failed = 0
+    for code in codes:
+        try:
+            kind, report = run_example(example_path(code), code)
+            print(f"== {code} ({kind})\n{report}\n")
+        except (ExampleError, FileNotFoundError) as e:
+            failed += 1
+            print(f"== {code} FAILED\n{e}\n")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
