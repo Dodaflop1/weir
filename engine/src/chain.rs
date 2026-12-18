@@ -34,11 +34,6 @@ pub(crate) const MAX_CONTRACTS: usize = 1 << 16;
 /// The stage's columns, in order: what [`Stage::update`] returns for a row that reaches the program.
 pub const STAGE_COLUMNS: [&str; 13] = ["t", "open", "high", "low", "close", "volume", "chain_volume", "_roll",
                                        "_roll_old_open", "_contract", "_margin_close", "_expire", "_roll_known"];
-pub(crate) const C_T: usize = 0;
-pub(crate) const C_ROLL: usize = 7;
-pub(crate) const C_OLD_OPEN: usize = 8;
-pub(crate) const C_CONTRACT: usize = 9;
-pub(crate) const C_KNOWN: usize = 12;
 
 /// The roll rule (design 0038, D2, §3.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,12 +79,9 @@ pub(crate) struct ChainSpec {
     pub kind: Kind,
     pub bar: f64,
     pub daily: bool,
-    /// The calendar table of the chain's sessions (a `"1D"` table) and its id in the file.
+    /// The calendar table of the chain's sessions (a `"1D"` table).
     pub table: Table,
-    pub calendar: usize,
     pub confirm: u64,
-    pub exit_before: u64,
-    pub published: f64,
     pub tick: (u64, u64),
     pub names: Arc<[Box<str>]>,
     pub last_trade: Arc<[f64]>,
@@ -150,8 +142,10 @@ impl ChainSpec {
             return Err("unexpected tokens after the chain's contract count".into());
         }
         let empty: Arc<[f64]> = Arc::from(Vec::new());
-        Ok((ChainSpec { kind, bar, daily: bar >= DAY_US, table, calendar, confirm, exit_before, published,
-                        tick: (p, q), names: Arc::from(Vec::new()), last_trade: empty.clone(),
+        // `exit_before` and `published` are in the file (and so the fingerprint) for what Python worked out from
+        // them: the cutoffs, and the open interest's publication times it gives with its values
+        let _ = (exit_before, published);
+        Ok((ChainSpec { kind, bar, daily: bar >= DAY_US, table, confirm, tick: (p, q), names: Arc::from(Vec::new()), last_trade: empty.clone(),
                         first_notice: empty.clone(), deadline: empty.clone(), cutoff: empty.clone(), instant: empty },
             n))
     }
@@ -159,7 +153,8 @@ impl ChainSpec {
     /// The `contract` lines: `contract <k> <name> <last_trade> <first_notice|nan> <cutoff|nan> <instant|nan>`, in
     /// order of `last_trade` (strictly increasing), names distinct.
     pub(crate) fn contracts<'a>(&mut self, lines: impl Iterator<Item = (usize, &'a str)>) -> Result<(), (usize, String)> {
-        let (mut names, mut last, mut first, mut cut, mut inst) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut names: Vec<Box<str>> = Vec::new();
+        let (mut last, mut first, mut cut, mut inst) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (k, (ln, line)) in lines.enumerate() {
             let mut tok = line.split_whitespace();
             let e = |m: String| (ln, m);
@@ -170,7 +165,7 @@ impl ChainSpec {
                 return Err((ln, format!("expected `contract {k}`: number the contracts in order")));
             }
             let name = tok.next().filter(|s| !s.chars().any(char::is_control)).ok_or((ln, "missing contract name".to_string()))?;
-            if names.iter().any(|n: &Box<str>| &**n == name) {
+            if names.iter().any(|n| &**n == name) {
                 return Err((ln, format!("contract {name} is listed twice")));
             }
             let lt = instant(tok.next(), "last_trade", false).map_err(e)?;
@@ -283,7 +278,7 @@ impl ChainSpec {
         if !scaled.is_finite() {
             return false;
         }
-        let count = scaled.round_ties_even();
+        let count = crate::kernels::rint(scaled);
         let ulp = |x: f64| {
             let a = x.abs();
             if a == 0.0 { f64::from_bits(1) } else { f64::from_bits(a.to_bits() + 1) - a }
@@ -293,9 +288,11 @@ impl ChainSpec {
     }
 }
 
-/// Why the stage refused a row (live: before anything changed; a backtest: naming the row).
+/// Why the stage refused a row (live: before anything changed; a backtest: naming the row). Each variant's fields
+/// are the contract (an index into `Program::contracts`), instants in µs, or counts, as its text says.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
+#[allow(missing_docs)]
 pub enum Refusal {
     /// A contract index not in the table.
     NotAContract { contract: usize },
@@ -388,22 +385,27 @@ impl fmt::Display for Refusal {
 /// A decided roll, waiting for its fill (§3.2), or the last one filled.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Roll {
-    /// The held contract's index, and the next one's.
+    /// The held contract's index.
     pub from: usize,
+    /// The next contract's index.
     pub to: usize,
     /// The factor `r` (NaN: no factor, §3.4).
     pub factor: f64,
-    /// The decision's row and bar start, and its end (when the roll is known).
+    /// The decision's row (rows that reached the program, from 0).
     pub decided_row: u64,
+    /// The decision bar's start, µs.
     pub decided: f64,
+    /// The decision bar's end, when the roll is known, µs.
     pub known_at: f64,
-    /// Forced by the backstop (W0964), and why it was decided.
+    /// Forced by the backstop (W0964).
     pub forced: bool,
+    /// Why it was decided.
     pub reason: RollReason,
     /// Bars the fill waited for an open of both contracts (W0969).
     pub carried: u64,
-    /// The fill's row and bar start (NaN and 0 while pending).
+    /// The fill's row (0 while pending).
     pub filled_row: u64,
+    /// The fill bar's start, µs (NaN while pending).
     pub filled: f64,
 }
 
@@ -541,7 +543,7 @@ impl Stage {
             let ho = hb.map_or(nan, |b| b[0]);
             let no = nb.map_or(nan, |b| b[0]);
             if (!s.expired && ho.is_finite() && no.is_finite()) || (s.expired && no.is_finite()) {
-                if !(p.known_at <= t) {
+                if p.known_at > t || p.known_at.is_nan() {
                     return Err(Refusal::KnownAfterFill { decided: p.decided, known_at: p.known_at, t });
                 }
                 old_open = if !s.expired { ho } else { nan };

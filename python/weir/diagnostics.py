@@ -1322,6 +1322,7 @@ pass (design 0037, D10). `res.evaluation` says how far it got."""
 
 
 # design 0038 (futures chains and rolls), phase 1: compile time W0240-W0241, runtime W0964-W0966, W0968, W0969;
+# phase 3: W0243 (a chain that disagrees with the program's contract table);
 # phase 2: W0242 (compile time) and W0967
 EXPLANATIONS["W0240"] = """A raw futures price carried across rows.
 
@@ -1367,6 +1368,19 @@ quotes the spread as one instrument, usually tighter than two legs. Bar data
 doesn't carry the spread market's bid and ask, so Weir can't know that cost:
 give it, `roll_costs=Costs(commission_per_unit=..., slippage_ticks=...)`, or
 leave `roll_fill` out."""
+
+EXPLANATIONS["W0243"] = """A futures chain whose contract table disagrees with the program's.
+
+A futures program decides its rolls, its backstop and its expiries from its
+own contract table (design 0038, D1), which is part of the program: its saved
+file, its fingerprint and its live state carry it. `backtest(chain)` runs on
+the chain's own table. A live program runs on the table `live(contracts=)`
+gave it, or the spec's listing from 2000 to 2035 on its calendar, and a saved
+file on the table `save(path, contracts=)` wrote. A chain fed to it
+(`live.warmup(chain)`) must agree with that table: every contract of the chain
+in it, with the same last trade and first notice. Otherwise the program would
+hold, roll and expire other contracts than the chain's table says. Give the
+program the chain's table, or build the chain on the program's."""
 
 EXPLANATIONS["W0967"] = """Runtime warning: a futures position closed at expiry.
 

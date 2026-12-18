@@ -309,7 +309,7 @@ class FlagWord(unittest.TestCase):
             with self.subTest(word=word):
                 self.assertIn(needs, self.refused(self.edited(17, word)))
         self.assertIn("bit 11, account rules (design 0037), needs IR 25", self.refused(self.edited(17, "2060")))
-        self.assertIn("reserved bits (0x1000)", self.refused(self.edited(17, "4108")))
+        self.assertIn("reserved bits (0x2000)", self.refused(self.edited(17, "8204")))
 
     def test_counts_follow_the_word(self):
         # the word says margin and financing (11 more params): margin alone would need 6, so the line is wrong

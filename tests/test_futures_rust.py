@@ -1,0 +1,343 @@
+"""Design 0038 phase 3: futures programs in the IR (IR 26) and on the Rust engine, live and in snapshots.
+
+- Compatibility: everything recorded on main before this phase (``futures_rust_compat.py``): programs without
+  ``futures=`` on both engines, futures signals, and futures strategies on the Python engine, whose bits the Rust
+  engine (now the default) must give too. The only new entries are this phase's explanations (W0243).
+- The IR: a futures program is IR 26 (``to_text()``, ``saved_ir()``), with a ``chain`` section on the program's own
+  contract table (``save(path, contracts=)`` gives another); the fingerprint covers the table and the rule.
+- Rust == Python, bit for bit, on random chains for every rule (the chain stage's columns, its roll schedule and
+  counts, the warnings, outputs, trades and roll legs), with costs, ``roll_costs``, spreads, margin per contract,
+  whole contracts, account rules and expiries.
+- batch == live == ``backtest(live.log)`` on both engines; a snapshot taken at random rows (between a roll's
+  decision and its fill among them) is the same bytes from either engine and restores on either.
+- ``weir.sweep`` takes a futures program on a chain; W0243; the Rust stage's refusals name the contract as
+  Python's do.
+- The golden files ``tests/golden/v26_futures_*`` still describe their programs.
+
+Inputs are exact across platforms: integer tick walks, ``lo + (hi - lo) * rng.random()``, no libm.
+"""
+
+import json
+import math
+import os
+import sys
+import unittest
+import warnings
+
+import numpy as np
+import pandas as pd
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "python"))
+sys.path.insert(0, HERE)
+
+import weir  # noqa: E402
+import weir.futures as wf  # noqa: E402
+from weir import (Costs, Margin, Orders, Price, Time, WeirError, WeirWarning, adjusted, contracts, ema,  # noqa: E402
+                  from_entry, signal, strategy, where, lag, Ratio)
+from weir import engine_rust  # noqa: E402
+from weir.account_rules import AccountRules, DailyLoss  # noqa: E402
+from weir.snapshot import fingerprint  # noqa: E402
+
+from futures_roll_compat import CME, RULES, chain  # noqa: E402
+from test_futures import nq, table, us  # noqa: E402
+from test_futures_roll import (DECIDE, FILL, chain_table, hand_case_rows, hand_chain, long_from_entry,  # noqa: E402
+                               random_chain, random_strategy)
+
+P = Price(tick=0.25)
+RUST = engine_rust.available()
+
+
+def quiet(fn, *a, **k):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", WeirWarning)
+        return fn(*a, **k)
+
+
+def caught(fn, *a, **k):
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always", WeirWarning)
+        out = fn(*a, **k)
+    return out, [str(x.message) for x in w if issubclass(x.category, WeirWarning)]
+
+
+def same(a, b) -> bool:
+    a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
+    return a.shape == b.shape and bool(np.all((a.view(np.uint64) == b.view(np.uint64)) | (np.isnan(a) & np.isnan(b))))
+
+
+def rows_of(ch):
+    for i in range(len(ch)):
+        a, b = ch.starts[i], ch.starts[i + 1]
+        yield float(ch.times[i]), {ch.contracts[int(ch.k[j])]: {c: float(ch.values[c][j]) for c in wf.RAW}
+                                   for j in range(a, b)}
+
+
+# =====================================================================================================================
+class Compatibility(unittest.TestCase):
+    NEW = {"p1_explain_W0243"}  # this phase's: a chain that disagrees with the program's contract table
+
+    def test_everything_recorded_before_this_phase_is_unchanged(self):
+        import futures_rust_compat
+        with open(os.path.join(HERE, "fixtures", "futures_rust_compat.json")) as f:
+            before = json.load(f)
+        now = json.loads(json.dumps(futures_rust_compat.digests(), default=lambda v: None if v != v else v))
+        import test_calendars
+        other = "ar_signal_cal_noxc" if test_calendars.xc is not None else "ar_signal_cal_xc"
+        before = {k: v for k, v in before.items() if not k.startswith(other)}
+        self.assertEqual(sorted(set(now) - set(before)), sorted(self.NEW))
+        self.assertEqual(sorted(set(before) - set(now)), [])
+        self.assertTrue(any(k.startswith("fs_") for k in before))
+        for name in before:
+            with self.subTest(name=name):
+                self.assertEqual(now[name], before[name])
+
+
+# =====================================================================================================================
+class TheIR(unittest.TestCase):
+    def test_a_futures_program_is_ir_26_with_its_chain(self):
+        s = long_from_entry()
+        text = s.ir.to_text()
+        self.assertTrue(text.startswith("weir-ir 26\n"))
+        self.assertTrue(s.saved_ir().startswith("weir-ir 26\n"))
+        lines = text.splitlines()
+        head = next(line for line in lines if line.startswith("chain "))
+        kind, bar, _, confirm, exit_before, published, p, q, n = map(int, head.split()[1:])
+        self.assertEqual((kind, bar, confirm, exit_before, published, p, q), (0, 3_600_000_000, 1, 1,
+                                                                             8 * 3_600_000_000 + 30 * 60_000_000, 1, 4))
+        contracts_ = [line.split() for line in lines if line.startswith("contract ")]
+        self.assertEqual(len(contracts_), n)
+        # the program's own table: the spec's listing over its calendar's range (the test calendar's 2024-2029)
+        self.assertEqual(contracts_[0][2], "NQH24")
+        stage = wf.ChainStage(s.futures, *wf.table_arrays(wf.program_table(s.futures)))
+        k = [c[2] for c in contracts_].index("NQZ26")
+        self.assertEqual(int(contracts_[k][5]), stage.cutoff(k))
+        self.assertEqual(int(contracts_[k][6]), stage.roll_instant(k))
+        self.assertEqual(int(contracts_[k][6]), us("2026-12-10 08:30"))  # §3.3: Z26's roll instant
+        # the broker's roll block: bit 12 of its flag word
+        tok = next(line for line in lines if line.startswith("broker ")).split()
+        params = tok[3 + int(tok[1]):]
+        self.assertTrue(int(float(params[17])) & 4096)
+
+    def test_the_table_is_part_of_the_program(self):
+        s = long_from_entry()
+        a = s.saved_ir()
+        b = s.saved_ir(contracts=table())
+        self.assertNotEqual(fingerprint(a), fingerprint(b))
+        self.assertEqual(s.saved_ir(contracts=table()), b)
+        other = long_from_entry(roll_costs=Costs(commission_per_unit=1.0))
+        self.assertNotEqual(fingerprint(other.saved_ir(contracts=table())), fingerprint(b))
+        with self.assertRaisesRegex(ValueError, "MNQ's"):
+            s.saved_ir(contracts=table(spec=wf.MNQ))
+
+    def test_programs_without_futures_keep_their_versions(self):
+        @signal
+        def plain(close: Price) -> Ratio:
+            return close / lag(close, 1)
+        self.assertTrue(plain.ir.to_text().startswith("weir-ir 4\n"))
+        self.assertTrue(plain.saved_ir().startswith("weir-ir 7\n"))
+
+
+# =====================================================================================================================
+@unittest.skipUnless(RUST, "the Rust engine isn't built")
+class RustEqualsPython(unittest.TestCase):
+    def assert_same_result(self, a, b):
+        self.assertTrue(same(a.bars.to_numpy(), b.bars.to_numpy()))
+        pd.testing.assert_frame_equal(a.trades, b.trades)
+        for r, s in ((a.futures, b.futures),):
+            self.assertTrue(same(r.frame.to_numpy(), s.frame.to_numpy()))
+            pd.testing.assert_frame_equal(r.rolls, s.rolls)
+            pd.testing.assert_frame_equal(r.actions, s.actions)
+            pd.testing.assert_frame_equal(r.fills, s.fills)
+            self.assertEqual((r.forced, r.deferred, r.carried, r.first_forced, r.first_deferred, r.first_carried,
+                              r.zero_size, r.expired),
+                             (s.forced, s.deferred, s.carried, s.first_forced, s.first_deferred, s.first_carried,
+                              s.zero_size, s.expired))
+
+    def test_random_strategies_on_random_chains(self):
+        variants = [{}, {"roll_costs": Costs(commission_per_unit=1.0, slippage_ticks=2), "roll_fill": "spread"},
+                    {"margin": Margin.per_contract(initial=20_000, maintenance=18_000), "capital": 200_000},
+                    {"account_rules": AccountRules(calendar=CME, daily_loss=DailyLoss(3_000)), "bar": "1h"}]
+        for seed in range(8):
+            with self.subTest(seed=seed):
+                ch = random_chain(200 + seed)
+                s = random_strategy(seed, **variants[seed % len(variants)])
+                (a, wa), (b, wb) = (caught(s.backtest, ch, engine=e) for e in ("python", "rust"))
+                self.assert_same_result(a, b)
+                self.assertEqual(wa, wb)
+
+    def test_every_rule_and_the_signals(self):
+        for name, rule in RULES.items():
+            ch = chain(71_000 + len(name), 900, oi=name == "oi")
+            fut = wf.Futures(wf.NQ, roll=rule, bar="1h", calendar=CME)
+
+            @signal(futures=fut)
+            def ret(t: Time, close: P) -> Ratio:
+                return adjusted(close) / lag(adjusted(close), 1)
+            with self.subTest(rule=name):
+                (a, wa), (b, wb) = (caught(ret.backtest, ch, engine=e) for e in ("python", "rust"))
+                self.assertTrue(same(a, b))
+                self.assertEqual(wa, wb)
+                ra, rb = wf.run(fut, ch), wf.run_rust(fut, ch, ret)
+                self.assertTrue(same(ra.frame.to_numpy(), rb.frame.to_numpy()))
+                pd.testing.assert_frame_equal(ra.rolls, rb.rolls)
+
+    def test_a_roll_with_no_factor_and_an_expiry(self):
+        rows = hand_case_rows()
+        rows[DECIDE] = {"NQZ26": (20800, 21000, 20800, 21000)}   # no next close: the roll waits (W0966)
+        ch = hand_chain(rows)
+        s = long_from_entry()
+        self.assert_same_result(*(quiet(s.backtest, ch, engine=e) for e in ("python", "rust")))
+        ch = random_chain(5, names_n=2)
+        s = random_strategy(5)
+        tb = wf.NQ.listing("2026-09", "2026-12", calendar=CME)
+        df = pd.DataFrame({"t": pd.to_datetime(ch.t.astype(np.int64), unit="us", utc=True),
+                           "contract": [ch.contracts[k] for k in ch.k], **{c: ch.values[c] for c in wf.RAW}})
+        short = wf.Chain(df[df["contract"].isin(list(tb["contract"]))].reset_index(drop=True), tb)
+        self.assert_same_result(*(quiet(s.backtest, short, engine=e) for e in ("python", "rust")))
+
+    def test_daily_bars(self):
+        ch = chain(81_000, 700, bar_us=23 * 3_600_000_000)
+        fut = wf.Futures(wf.NQ, roll=wf.Roll.before_expiry(), bar="1D", calendar=CME)
+
+        @strategy(futures=fut, size=contracts(1), capital=500_000, bar="1D")
+        def d(t: Time, open: P, high: P, low: P, close: P) -> Orders:
+            a = adjusted(close)
+            return Orders(entry=where(a > ema(a, 3), 1.0, -1.0), when_in_position="reverse")
+        self.assert_same_result(*(quiet(d.backtest, ch, engine=e) for e in ("python", "rust")))
+
+    def test_the_rust_stages_refusals_name_the_contract(self):
+        df = pd.DataFrame({"t": [pd.Timestamp("2026-12-07 15:00", tz="UTC")], "contract": ["NQH27"], "open": [1.0],
+                           "high": [1.0], "low": [1.0], "close": [1.0], "volume": [1.0]})
+        ch = wf.Chain(df, table())
+        with self.assertRaisesRegex(ValueError, "no bars of NQZ26"):
+            quiet(long_from_entry().backtest, ch, engine="rust")
+
+
+# =====================================================================================================================
+class LiveAndSnapshots(unittest.TestCase):
+    ENGINES = ("python", "rust") if RUST else ("python",)
+
+    def test_batch_live_replay_and_snapshots(self):
+        rng = np.random.default_rng(38)
+        for seed in range(4):
+            ch = random_chain(300 + seed)
+            kw = {} if seed % 2 == 0 else {"roll_costs": Costs(commission_per_unit=1.0, slippage_ticks=1),
+                                            "roll_fill": "spread"}
+            s = random_strategy(seed, **kw)
+            res = quiet(s.backtest, ch, engine="python")
+            cols = list(res.bars.columns)
+            rolls = res.futures.rolls
+            # the snapshot rows: random, and between a roll's decision and its fill
+            cuts = {int(rng.integers(5, len(ch) - 5))}
+            if len(rolls):
+                t0 = res.bars.index[int(rolls["decided_row"].iloc[0])]
+                cuts.add(int(np.searchsorted(ch.times, t0.value // 1000)) + 1)
+            states = {}
+            for eng in self.ENGINES:
+                with self.subTest(seed=seed, engine=eng):
+                    lv = s.live(contracts=chain_table(ch), engine=eng)
+                    steps, logs = [], []
+                    for i, (t, bars) in enumerate(rows_of(ch)):
+                        if i in cuts:
+                            logs.append(lv.log)   # a restored live object's log starts empty
+                            st = lv.state_bytes()
+                            states[(eng, i)] = st
+                            back = "rust" if eng == "python" and RUST else "python"
+                            lv = quiet(weir.load_state, s, st, engine=back, contracts=chain_table(ch))
+                        steps.append(quiet(lv.update, t, bars=bars))
+                    vals = pd.DataFrame([x.values for x in steps if x is not None])
+                    self.assertTrue(same(vals[cols].to_numpy(), res.bars[cols].to_numpy()))
+                    log = pd.concat(logs + [lv.log])
+                    log.attrs = dict(lv.log.attrs)
+                    rep = quiet(s.backtest, log, engine=eng)
+                    self.assertTrue(same(rep.bars[cols].to_numpy(), res.bars[cols].to_numpy()))
+            if RUST:
+                for i in cuts:
+                    self.assertEqual(states[("python", i)], states[("rust", i)])
+
+    def test_a_snapshot_between_decision_and_fill_keeps_the_roll_pending(self):
+        ch = hand_chain(hand_case_rows())
+        s = long_from_entry()
+        for eng in self.ENGINES:
+            lv = s.live(contracts=table(), engine=eng)
+            rows = list(rows_of(ch))
+            for t, bars in rows[:DECIDE + 1]:
+                quiet(lv.update, t, bars=bars)
+            self.assertEqual(lv.roll["from"], "NQZ26")
+            back = quiet(weir.load_state, s, lv.state_bytes(), engine=eng, contracts=table())
+            self.assertEqual(back.roll["to"], "NQH27")
+            step = quiet(back.update, rows[FILL][0], bars=rows[FILL][1])
+            self.assertEqual(step.values["roll_old_price"], 21000.0)
+            self.assertEqual(step.contract, "NQH27")
+
+    def test_another_table_is_another_program(self):
+        s = long_from_entry()
+        lv = s.live(contracts=table())
+        st = lv.state_bytes()
+        with self.assertRaises(weir.snapshot.WrongProgramError):
+            weir.load_state(s, st, contracts=table("2026-06", "2027-12"))
+
+    def test_signals_live_on_rust(self):
+        if not RUST:
+            self.skipTest("the Rust engine isn't built")
+
+        @signal(futures=nq())
+        def ret(t: Time, close: P) -> Ratio:
+            return adjusted(close) / lag(adjusted(close), 1)
+        ch = random_chain(17)
+        batch = quiet(ret.backtest, ch, engine="python")
+        lv = ret.live(contracts=chain_table(ch), engine="rust")
+        got = [quiet(lv.update, t, bars=b) for t, b in rows_of(ch)]
+        self.assertTrue(same([g for g in got if g is not None], batch))
+
+    def test_w0243(self):
+        lv = long_from_entry().live(contracts=table("2026-09", "2026-12"))
+        with self.assertRaises(WeirError) as cm:
+            lv.warmup(hand_chain(hand_case_rows()))
+        self.assertEqual(cm.exception.codes, ["W0243"])
+
+
+# =====================================================================================================================
+class Sweeps(unittest.TestCase):
+    def test_a_sweep_equals_each_setting_alone(self):
+        ch = random_chain(41)
+
+        def make(k):
+            @strategy(futures=nq(), size=contracts(1), capital=1_000_000, costs=Costs(commission_per_unit=2.5))
+            def sw(t: Time, open: P, high: P, low: P, close: P) -> Orders:
+                a = adjusted(close)
+                return Orders(entry=where(a > ema(a, k), 1.0, 0.0), exit=a < ema(a, 2 * k), stop=from_entry(-0.01))
+            return sw
+        res = quiet(weir.sweep, make, ch, grid={"k": [3, 6]}, workers=1)
+        for k, row in zip([3, 6], res.table.itertuples()):
+            alone = quiet(make(k).backtest, ch).stats()
+            self.assertEqual(row.sharpe, alone["sharpe"])
+            self.assertEqual(row.return_pct, alone["return_pct"])
+
+    def test_fragility_still_refuses(self):
+        with self.assertRaisesRegex(TypeError, "aren't defined on a chain"):
+            from weir.fragility import fragility
+            fragility(long_from_entry(), hand_chain(hand_case_rows()))
+
+
+# =====================================================================================================================
+class Goldens(unittest.TestCase):
+    def test_the_golden_files_describe_their_programs(self):
+        import futures_golden_program as g
+        ch = g.chain()
+        tb = pd.DataFrame({"contract": ch.contracts, "last_trade": ch.last_trade.astype(np.int64),
+                           "first_notice": ch.first_notice})
+        for name, make in g.GOLDENS.items():
+            with self.subTest(name=name):
+                with open(os.path.join(HERE, "golden", name + ".weir-ir"), encoding="utf-8") as f:
+                    text = f.read()
+                self.assertEqual(fingerprint(text), fingerprint(make().saved_ir(contracts=tb)))
+                res = quiet(make().backtest, ch, engine="python")
+                self.assertGreater(len(res.futures.rolls), 0)
+                self.assertGreater(int(res.futures.rolls["carried"].sum()), 0)
+                self.assertGreater(len(res.futures.fills), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

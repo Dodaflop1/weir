@@ -79,6 +79,7 @@ class Compatibility(unittest.TestCase):
     NEW |= {f"p2_p1_explain_W0{c}" for c in (240, 241, 242, 964, 965, 966, 967, 968, 969)}
     NEW.add("p2_p1_explain_W0977")  # design 0030's phase 2, merged since: a score's interval assumes independence
     NEW |= {"p2_p1_explain_W0923", "p2_p1_explain_W0924"}  # design 0026's fragility report (phase 1)
+    NEW.add("p2_p1_explain_W0243")  # design 0038's phase 3: a chain that disagrees with the program's table
 
     def test_programs_without_the_bit_are_unchanged(self):
         """Every digest recorded on main before phase 3 (``broker_splits_compat.py``): IR versions, saved texts,
@@ -1026,7 +1027,10 @@ def broker_fields() -> set:
 RUST_UNCHANGED = {"args", "n_args", "arg_pos", "out", "packed", "out_pos", "in_place", "comm", "percent", "mgmt",
                   # design 0037: the evaluation's state (Python's `ev_state` to `a_fill`, above): money, times,
                   # counts and flags; its levels are recomputed each bar
-                  "ev"}
+                  "ev",
+                  # design 0038, phase 3: the roll block (Python's `roll`, `rc_*`, `roll_cash` to `last_c`, above); a
+                  # chain has no splits
+                  "roll", "roll_cash", "rolls", "expired", "last_c", "fill_bar_roll"}
 
 # The portfolio broker (design 0015): its lanes' units and pending orders, and their marks, by what a split does.
 PF_RESCALED = {"units": "times q, rounded toward zero to the lot (cash in lieu)",

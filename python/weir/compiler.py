@@ -1808,6 +1808,8 @@ class Signal:
         and the time input it joins; None if the Rust engine refuses it (a row over the capacity)."""
         from . import engine_rust
         from .events import ADJUST, CASH, ROLL, STEP
+        if self.ir.futures is not None:  # design 0038: a chain's roll may have no factor, which only a chain takes
+            return None
         k = next(i for i, spec in enumerate(self.ir.events) if spec.decl.actions)
         prog = self.__dict__.get("_channels_program")
         if prog is None:

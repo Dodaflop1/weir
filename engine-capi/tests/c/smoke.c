@@ -109,6 +109,15 @@ ABI(weir_panel_stream_events_taken, size_t (*)(const WeirPanelStream *, size_t, 
 ABI(weir_panel_stream_event_end, double (*)(const WeirPanelStream *));
 ABI(weir_batch_events_actions, int (*)(const WeirProgram *, const double *const *, size_t, size_t, const WeirEventTable *, size_t, size_t, double *, char *, size_t, WeirOverflow *));
 ABI(weir_panel_batch_long_events_actions, int (*)(const WeirProgram *, const double *const *, size_t, const size_t *, const size_t *, size_t, size_t, size_t, const WeirEventTable *, size_t, const size_t *, size_t, size_t, double *, char *, size_t, WeirPanelOverflow *));
+ABI(weir_program_contracts, size_t (*)(const WeirProgram *));
+ABI(weir_program_contract_name, size_t (*)(const WeirProgram *, size_t, char *, size_t));
+ABI(weir_program_contract_dates, int (*)(const WeirProgram *, size_t, double *));
+ABI(weir_chain_run, int (*)(const WeirProgram *, const double *, const size_t *, const double *const *, size_t, const double *, const size_t *, const double *, size_t, double *, double *, double *, size_t *, size_t *, int *, WeirTickError *));
+ABI(weir_chain_backtest, int (*)(const WeirProgram *, const double *, const size_t *, const double *const *, size_t, const double *, const size_t *, const double *, size_t, double *, size_t *, WeirTickError *));
+ABI(weir_stream_update_chain, int (*)(WeirStream *, double, const size_t *, const double *, size_t, double *, size_t, int *));
+ABI(weir_stream_open_interest, int (*)(WeirStream *, size_t, double, double));
+ABI(weir_stream_reserve_chain, int (*)(WeirStream *, size_t, size_t));
+ABI(weir_stream_chain_state, int (*)(const WeirStream *, double *, double *, double *, double *));
 ABI(weir_stream_reserve_actions, int (*)(WeirStream *, size_t));
 ABI(weir_stream_adjust_state, int (*)(const WeirStream *, double *, size_t));
 ABI(weir_stream_set_adjust_memo, int (*)(WeirStream *, double, double));
@@ -221,8 +230,8 @@ static void load_errors(void) {
     char buf[64];
     CHECK(weir_program_load(path_of("no-such-file.weir-ir")) == NULL, "a missing file loaded");
     CHECK(contains(weir_last_error(), "cannot read"), "missing file");
-    CHECK(weir_program_load(path_of("v26_future.weir-ir")) == NULL, "IR 26 loaded");
-    CHECK(contains(weir_last_error(), "unsupported IR version 26"), "future version");
+    CHECK(weir_program_load(path_of("v27_future.weir-ir")) == NULL, "IR 27 loaded");
+    CHECK(contains(weir_last_error(), "unsupported IR version 27"), "future version");
     CHECK(weir_program_load(path_of("v17_adjust_too_early.weir-ir")) == NULL, "adjusted prices in IR 17 loaded");
     CHECK(contains(weir_last_error(), "line"), "adjusted prices need IR 18");
     CHECK(weir_program_load(path_of("v7_derived.weir-ir")) == NULL, "a calendar field loaded");
@@ -1110,6 +1119,140 @@ static void adjusted(void) {
     weir_program_free(p);
 }
 
+/* ------------------------------------------------ design 0038: a futures program on its chain */
+#define CH_BARS 512
+#define CH_OUT 40
+static double ch_t[CH_BARS], ch_v[5][CH_BARS], ch_stage[CH_BARS][13], ch_out[CH_BARS][CH_OUT];
+static size_t ch_k[CH_BARS];
+
+/* `v26_futures_legs.chain-golden`: the bars, then each row's stage columns and outputs. Returns the bars. */
+static size_t read_chain_golden(size_t n_out, size_t *rows) {
+    FILE *f = fopen(path_of("v26_futures_legs.chain-golden"), "r");
+    char line[8192];
+    size_t n = 0, r = 0, j;
+    *rows = 0;
+    if (!f) {
+        fprintf(stderr, "cannot open the chain golden file\n");
+        failures++;
+        return 0;
+    }
+    while (fgets(line, sizeof line, f)) {
+        char *p = line, *end;
+        if (strncmp(line, "bar ", 4) == 0 && n < CH_BARS) {
+            p += 4;
+            ch_t[n] = from_bits(strtoull(p, &end, 16));
+            p = end;
+            ch_k[n] = (size_t)strtoull(p, &end, 10);
+            p = end;
+            for (j = 0; j < 5; j++) {
+                ch_v[j][n] = from_bits(strtoull(p, &end, 16));
+                p = end;
+            }
+            n++;
+        } else if (strncmp(line, "row ", 4) == 0 && r < CH_BARS) {
+            p += 4;
+            for (j = 0; j < 13; j++) {
+                ch_stage[r][j] = from_bits(strtoull(p, &end, 16));
+                p = end;
+            }
+            p = strstr(p, "->");
+            p = p ? p + 2 : end;
+            for (j = 0; j < n_out && j < CH_OUT; j++) {
+                ch_out[r][j] = from_bits(strtoull(p, &end, 16));
+                p = end;
+            }
+            r++;
+        }
+    }
+    fclose(f);
+    *rows = r;
+    return n;
+}
+
+static void futures_chain(void) {
+    static double out[CH_OUT * CH_BARS], one[CH_OUT], cols[13 * CH_BARS], rolls[WEIR_ROLL_FIELDS * 8], counts[6];
+    static double st_row[13], pend[WEIR_ROLL_FIELDS], last[WEIR_ROLL_FIELDS], st_counts[4];
+    static double vals[5 * 8];
+    size_t ks[8];
+    char name[32];
+    double dates[2];
+    const double *ohlcv[5];
+    size_t n, rows, golden_rows, n_rolls, n_out, i, j, a, b, row = 0;
+    int pending, ran, mask;
+    WeirTickError detail;
+    WeirStream *s;
+    WeirProgram *p = weir_program_load(path_of("v26_futures_legs.weir-ir"));
+    CHECK(p != NULL, "v26_futures_legs.weir-ir didn't load: %s", weir_last_error());
+    if (!p) {
+        return;
+    }
+    CHECK(weir_program_ir_version(p) == 26, "IR %u", weir_program_ir_version(p));
+    CHECK(weir_program_contracts(p) == 2, "%zu contracts", weir_program_contracts(p));
+    CHECK(weir_program_contract_name(p, 1, name, sizeof name) == 5 && strcmp(name, "NQH27") == 0, "contract %s", name);
+    CHECK(weir_program_contract_name(p, 2, name, sizeof name) == SIZE_MAX, "no contract 2");
+    CHECK(weir_program_contract_dates(p, 0, dates) == 0 && dates[0] > 0.0 && isnan(dates[1]), "contract dates");
+    n_out = weir_program_outputs(p);
+    n = read_chain_golden(n_out, &golden_rows);
+    CHECK(n > 0 && golden_rows > 0 && n_out <= CH_OUT, "%zu bars, %zu rows, %zu outputs", n, golden_rows, n_out);
+    for (j = 0; j < 5; j++) {
+        ohlcv[j] = ch_v[j];
+    }
+    /* the stage alone */
+    CHECK(weir_chain_run(p, ch_t, ch_k, ohlcv, n, NULL, NULL, NULL, 0, cols, rolls, counts, &rows, &n_rolls, &pending,
+                         &detail) == WEIR_OK, "chain run: %s", weir_last_error());
+    CHECK(rows == golden_rows && n_rolls == 1 && pending == 0, "%zu rows, %zu rolls", rows, n_rolls);
+    for (i = 0; i < rows; i++) {
+        for (j = 0; j < 13; j++) {
+            CHECK(same(cols[j * rows + i], ch_stage[i][j]), "stage column %zu at row %zu", j, i);
+        }
+    }
+    CHECK(counts[2] == 1.0, "carried %g", counts[2]);
+    /* the program on it */
+    CHECK(weir_chain_backtest(p, ch_t, ch_k, ohlcv, n, NULL, NULL, NULL, 0, out, &rows, &detail) == WEIR_OK,
+          "chain backtest: %s", weir_last_error());
+    for (i = 0; i < rows; i++) {
+        for (j = 0; j < n_out; j++) {
+            CHECK(same(out[j * rows + i], ch_out[i][j]), "backtest output %zu at row %zu", j, i);
+        }
+    }
+    /* a bar of a contract the table doesn't have */
+    ch_k[0] = 7;
+    CHECK(weir_chain_run(p, ch_t, ch_k, ohlcv, n, NULL, NULL, NULL, 0, cols, rolls, counts, &rows, &n_rolls, &pending,
+                         &detail) == WEIR_REJECTED && detail.kind == WEIR_TICK_CHAIN && detail.got_count == 1
+          && detail.expected == 7, "a bad contract: %s", weir_last_error());
+    ch_k[0] = 0;
+    /* live */
+    s = weir_stream_new(p);
+    weir_program_free(p);
+    CHECK(weir_stream_reserve_chain(s, 8, 16) == WEIR_OK, "reserve the chain");
+    for (a = 0; a < n; a = b) {
+        size_t m = 0;
+        for (b = a; b < n && ch_t[b] == ch_t[a] && m < 8; b++, m++) {
+            ks[m] = ch_k[b];
+            for (j = 0; j < 5; j++) {
+                vals[5 * m + j] = ch_v[j][b];
+            }
+        }
+        CHECK(weir_stream_update_chain(s, ch_t[a], ks, vals, m, one, n_out, &ran) == WEIR_OK, "row at bar %zu", a);
+        if (ran) {
+            for (j = 0; j < n_out; j++) {
+                CHECK(same(one[j], ch_out[row][j]), "live output %zu at row %zu", j, row);
+            }
+            row++;
+        }
+    }
+    CHECK(row == golden_rows, "%zu live rows", row);
+    mask = weir_stream_chain_state(s, st_row, pend, last, st_counts);
+    CHECK(mask == 2 && same(st_row[0], ch_stage[golden_rows - 1][0]) && last[1] == 1.0 && st_counts[3] == 1.0,
+          "chain state %d", mask);
+    ks[0] = 0;
+    CHECK(weir_stream_update_chain(s, ch_t[n - 1], ks, vals, 1, one, n_out, &ran) == WEIR_REJECTED,
+          "a row that doesn't come after the last");
+    check_tick_error(s, WEIR_TICK_CHAIN, "doesn't come after the last one");
+    CHECK(weir_stream_open_interest(s, 9, 1.0, 1.0) == WEIR_REJECTED, "open interest of no contract");
+    weir_stream_free(s);
+}
+
 int main(int argc, char **argv) {
     WeirProgram *p;
     WeirStream *s, *w;
@@ -1129,6 +1272,7 @@ int main(int argc, char **argv) {
     CHECK(strcmp(weir_last_error(), "") == 0, "no failure yet, but: %s", weir_last_error());
 
     load_errors();
+    futures_chain();
 
     /* ------------------------------------------------ a program and its bits */
     p = weir_program_load(path_of("v7_mean_rev.weir-ir"));

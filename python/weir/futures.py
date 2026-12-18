@@ -64,8 +64,6 @@ DAY_US = 86_400_000_000
 RAW = ("open", "high", "low", "close", "volume")
 PRICES = ("open", "high", "low", "close")
 
-NOT_YET = ("design 0038's phases 1 and 2 build futures chains, the broker's rolls and live updates with contract "
-           "bars in the Python engine; saved programs, snapshots and the Rust engine are its phase 3")
 
 
 def _warn(message: str) -> None:
@@ -1009,7 +1007,11 @@ def run_rust(futures: Futures, chain: Chain, program) -> "StageRun":
     from . import engine_rust as er
     _, oi = _prepare(futures, chain, True)
     prog = engine_program(program, er, chain)
-    out = er.run_chain(prog, len(chain.contracts), chain.t, chain.k, [chain.values[c] for c in RAW], oi)
+    try:
+        out = er.run_chain(prog, len(chain.contracts), chain.t, chain.k, [chain.values[c] for c in RAW], oi)
+    except (ValueError, KeyError):
+        run(futures, chain)  # the Python stage refuses the same chain, naming the contract and row as it always has
+        raise
     cols = ["t", *RAW, "chain_volume", "_roll", "_roll_old_open", "_contract", "_margin_close", "_expire"]
     frame = pd.DataFrame({c: out["columns"][j] for j, c in enumerate(cols)})
     rolls = []
@@ -1226,6 +1228,35 @@ def program_on(program, frame, actions, cols, eng=None, table=None):
     finally:
         program._on_chain = False
         program._chain_table = None
+
+
+def sweep_layout(program, chain, cols, engine):
+    """``weir.sweep``'s layout of a futures program on ``chain`` (design 0038, phase 3): the chain stage's rows and
+    columns, laid out as :func:`program_on` passes them to the program, once per chain and rule."""
+    from .compiler import _engine
+    if not isinstance(chain, Chain):
+        raise TypeError(f"`{program.name}` trades futures (`futures=`): sweep it on a `weir.futures.Chain`, not "
+                        f"{type(chain).__name__}")
+    if "actions" in cols:
+        raise ValueError(f"`{program.name}` trades a futures chain, whose rolls are its only actions: leave "
+                         "`actions=` out (the chain stage computes them)")
+    eng = _engine(engine, program.ir)
+    r = run(program.futures, chain) if eng is None else run_rust(program.futures, chain, program)
+    inputs = [n for n, _ in program.inputs]
+    keep = [c for c in (*RAW, "chain_volume") if c in inputs]
+    args = dict(cols)
+    if program.ir.adjusted:
+        args["actions"] = RollActions(r.actions)
+    if getattr(program, "splits", False):
+        args["_split"] = np.ones(len(r.frame))
+    for c in STAGE_COLUMNS + ("_margin_close",):
+        if c in inputs:
+            args[c] = r.frame[c].to_numpy(dtype=np.float64)
+    program._on_chain = True
+    try:
+        return program._prepare(r.frame[keep], args)
+    finally:
+        program._on_chain = False
 
 
 def finish(program, res, r: StageRun) -> int:
@@ -1606,9 +1637,11 @@ class LiveChain:
         return Chain(df, self._table, open_interest=oi)
 
     def warmup(self, chain: "Chain"):
-        """Feed a ``Chain``'s rows one by one, as ``update`` does; returns the last row's output."""
+        """Feed a ``Chain``'s rows one by one, as ``update`` does; returns the last row's output. The chain's
+        contract table must agree with the one this live object runs on (W0243)."""
         if not isinstance(chain, Chain):
             raise TypeError(f"`warmup` takes a `weir.futures.Chain`, not {type(chain).__name__}")
+        check_table(self.program.name, self._table_arrays, chain)
         if chain.oi_events is not None:
             for known, k, v in zip(*chain.oi_events):
                 self.open_interest(chain.contracts[int(k)], known_at=float(known), value=float(v))
@@ -1722,6 +1755,30 @@ def _roll_dict(names, v, carried_only=False):
         return None
     return {"from": names[int(v[0])], "to": names[int(v[1])], "factor": v[2], "decided": _ts(v[4]),
             "carried": int(v[8]), "forced": bool(v[6]), "legs": []}
+
+
+def check_table(name, table, chain) -> None:
+    """W0243 (design 0038, phase 3): every contract of ``chain`` must be in the contract table ``table`` (``(names,
+    last_trade, first_notice)``) with the same last trade and first notice; a program runs on its table, so a chain
+    that disagrees with it would hold, roll and expire other contracts than the table says."""
+    from .diagnostics import Diagnostic, WeirError
+    names, last, first = table_arrays(table)
+    index = {n: i for i, n in enumerate(names)}
+    for k, c in enumerate(chain.contracts):
+        i = index.get(c)
+        if i is None:
+            why = f"{c} isn't in it"
+        elif last[i] != chain.last_trade[k] or not (first[i] == chain.first_notice[k]
+                                                    or (math.isnan(first[i]) and math.isnan(chain.first_notice[k]))):
+            why = (f"its {c} has last trade {_iso(last[i])} (first notice "
+                   f"{'none' if math.isnan(first[i]) else _iso(first[i])}), the chain's {_iso(chain.last_trade[k])} "
+                   f"({'none' if math.isnan(chain.first_notice[k]) else _iso(chain.first_notice[k])})")
+        else:
+            continue
+        raise WeirError([Diagnostic(
+            "W0243", f"`{name}` runs on a contract table the chain disagrees with: {why}", None, "contract table",
+            ["the program decides its rolls and expiries from its own table (design 0038, D1): give it the chain's, "
+             "`live(contracts=table)` or `save(path, contracts=table)`, or a chain made on the same table"])])
 
 
 def live_table(program, contracts):

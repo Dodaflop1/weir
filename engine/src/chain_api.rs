@@ -17,20 +17,30 @@ pub const DEFAULT_OPEN_INTEREST: usize = 64;
 /// bars together), `contract` an index into the program's contract table ([`Program::contracts`]).
 #[derive(Clone, Copy, Debug)]
 pub struct ChainBars<'a> {
+    /// Each bar's start, µs.
     pub t: &'a [f64],
+    /// Each bar's contract.
     pub contract: &'a [usize],
+    /// Each bar's open.
     pub open: &'a [f64],
+    /// Each bar's high.
     pub high: &'a [f64],
+    /// Each bar's low.
     pub low: &'a [f64],
+    /// Each bar's close.
     pub close: &'a [f64],
+    /// Each bar's volume.
     pub volume: &'a [f64],
 }
 
 /// Open-interest values with the instant each became known (`Roll.open_interest`), in any order.
 #[derive(Clone, Copy, Debug)]
 pub struct ChainOpenInterest<'a> {
+    /// When each value became known, µs.
     pub known_at: &'a [f64],
+    /// Each value's contract.
     pub contract: &'a [usize],
+    /// The open interest.
     pub value: &'a [f64],
 }
 
@@ -46,13 +56,17 @@ pub struct ChainRun {
     pub rolls: Vec<Roll>,
     /// A roll decided but not filled when the chain ends.
     pub pending: Option<Roll>,
-    /// Rolls forced by the backstop (W0964), bars a decision waited (W0966), bars a fill waited (W0969), and the
-    /// first row of each.
+    /// Rolls forced by the backstop (W0964).
     pub forced: u64,
+    /// Bars a decision waited for two positive closes (W0966).
     pub deferred: u64,
+    /// Bars a fill waited for an open of both contracts (W0969).
     pub carried: u64,
+    /// The first row a roll was forced on.
     pub first_forced: Option<u64>,
+    /// The first row a decision waited on.
     pub first_deferred: Option<u64>,
+    /// The first row a fill waited on.
     pub first_carried: Option<u64>,
 }
 
@@ -67,7 +81,7 @@ impl ChainRun {
 /// the grid first), NaN as NaN.
 #[inline]
 fn tick_count(v: f64, p: f64, q: f64) -> f64 {
-    ((v * q) / p).round_ties_even()
+    crate::kernels::rint((v * q) / p)
 }
 
 fn refuse(row: Option<usize>, t: f64, reason: Refusal) -> TickError {

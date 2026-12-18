@@ -486,9 +486,9 @@ def _check_strategy(strategy):
         raise TypeError("fragility() takes a @strategy (a signal has no trades to stress, design 0026 D16), not "
                         f"{type(strategy).__name__}")
     if getattr(strategy, "futures", None) is not None:
-        raise TypeError(f"fragility() doesn't take futures strategies yet: `{strategy.name}` trades a futures chain, "
-                        "and the report's rows run through weir.sweep, which doesn't take futures programs yet "
-                        "(design 0026, §12)")
+        raise TypeError(f"fragility() doesn't take futures strategies: `{strategy.name}` trades a futures chain, and "
+                        "the report's data stresses (shifted and resampled bars) aren't defined on a chain's contract "
+                        "bars (design 0026, §12; design 0038, phase 3)")
     if strategy.event_inputs:
         names = ", ".join(f"`{n}`" for n, _ in strategy.event_inputs)
         raise TypeError(f"fragility() doesn't take programs with event inputs yet: `{strategy.name}` reads {names}, "

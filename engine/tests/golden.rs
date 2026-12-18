@@ -345,10 +345,105 @@ fn refused_golden_files_give_their_error() {
         };
         assert_eq!(got, want.join(" "), "{name}: {err}");
     }
-    let future = Program::load(golden_dir().join("v26_future.weir-ir")).unwrap_err();
+    let future = Program::load(golden_dir().join("v27_future.weir-ir")).unwrap_err();
     assert_eq!(
         future.to_string(),
-        "unsupported IR version 26: this engine reads IR 1 to 25; the file was written by weir-signals 26.0.0; \
+        "unsupported IR version 27: this engine reads IR 1 to 26; the file was written by weir-signals 27.0.0; \
          upgrade weir-signals"
     );
+}
+
+
+/// A chain golden file (design 0038, phase 3): the contract bars, then each row that reaches the program, its stage
+/// columns and outputs.
+struct ChainGolden {
+    t: Vec<f64>,
+    k: Vec<usize>,
+    ohlcv: [Vec<f64>; 5],
+    stage: Vec<Vec<f64>>,
+    outs: Vec<Vec<f64>>,
+}
+
+fn read_chain_golden(path: &Path) -> ChainGolden {
+    let text = fs::read_to_string(path).unwrap();
+    let mut g = ChainGolden { t: Vec::new(), k: Vec::new(), ohlcv: Default::default(), stage: Vec::new(),
+                              outs: Vec::new() };
+    for line in text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+        if let Some(rest) = line.strip_prefix("bar ") {
+            let tok: Vec<&str> = rest.split_whitespace().collect();
+            g.t.push(parse_hex(tok[0]));
+            g.k.push(tok[1].parse().unwrap());
+            for (c, v) in g.ohlcv.iter_mut().zip(&tok[2..7]) {
+                c.push(parse_hex(v));
+            }
+        } else if let Some(rest) = line.strip_prefix("row ") {
+            let (st, outs) = rest.split_once("->").expect("a `->` on every row");
+            g.stage.push(st.split_whitespace().map(parse_hex).collect());
+            g.outs.push(outs.split_whitespace().map(parse_hex).collect());
+        } else {
+            panic!("bad line {line:?}");
+        }
+    }
+    g
+}
+
+#[test]
+fn chain_golden_files_reproduce_their_bits() {
+    let files = cases("chain-golden");
+    assert!(files.len() >= 2, "chain golden files missing: {files:?}");
+    for golden in files {
+        let name = golden.file_stem().unwrap().to_string_lossy().into_owned();
+        let program = Program::load(golden.with_extension("weir-ir")).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(program.ir_version(), 26, "{name}");
+        let g = read_chain_golden(&golden);
+        let bars = weir_signals::ChainBars { t: &g.t, contract: &g.k, open: &g.ohlcv[0], high: &g.ohlcv[1],
+                                             low: &g.ohlcv[2], close: &g.ohlcv[3], volume: &g.ohlcv[4] };
+        // the stage alone
+        let run = program.run_chain(&bars, None).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let rows = run.rows;
+        assert_eq!(rows, g.stage.len(), "{name}");
+        for (i, want) in g.stage.iter().enumerate() {
+            for (j, &w) in want.iter().enumerate() {
+                assert!(same(run.columns[j * rows + i], w), "{name}: stage column {j} at row {i}");
+            }
+        }
+        // the program on it, in the backtest schedule
+        let k = program.outputs().len();
+        let mut out = vec![0.0; k * g.t.len()];
+        let (run, _) = program.backtest_chain(&bars, None, &mut out).unwrap_or_else(|e| panic!("{name}: {e}"));
+        for (i, want) in g.outs.iter().enumerate() {
+            for (j, &w) in want.iter().enumerate() {
+                assert!(same(out[j * run.rows + i], w), "{name}: backtest output {j} at row {i}");
+            }
+        }
+        // live, one row of contract bars at a time, snapshotted and restored at every seventh row
+        let mut stream = program.stream();
+        let mut o = vec![0.0; k];
+        let (mut a, mut row) = (0, 0);
+        while a < g.t.len() {
+            let mut b = a;
+            let mut row_bars = Vec::new();
+            while b < g.t.len() && g.t[b] == g.t[a] {
+                row_bars.push((g.k[b], [g.ohlcv[0][b], g.ohlcv[1][b], g.ohlcv[2][b], g.ohlcv[3][b], g.ohlcv[4][b]]));
+                b += 1;
+            }
+            let ran = stream.update_chain(g.t[a], &row_bars, &mut o).unwrap_or_else(|e| panic!("{name}: {e}"));
+            if ran {
+                for (j, &w) in g.outs[row].iter().enumerate() {
+                    assert!(same(o[j], w), "{name}: live output {j} at row {row}");
+                }
+                let st = stream.chain_row().expect("a row");
+                for (j, &w) in g.stage[row].iter().enumerate() {
+                    assert!(same(st[j], w), "{name}: live stage column {j} at row {row}");
+                }
+                row += 1;
+                if row % 7 == 0 {
+                    stream = weir_signals::Stream::restore(&program, &stream.snapshot())
+                        .unwrap_or_else(|e| panic!("{name}: {e}"));
+                }
+            }
+            a = b;
+        }
+        assert_eq!(row, g.outs.len(), "{name}");
+    }
 }

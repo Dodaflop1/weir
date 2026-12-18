@@ -892,9 +892,9 @@ fn adjusted_prices_do_not_allocate() {
     let mut rng = Rng::new(20);
     let golden: Vec<(String, Program)> = golden_files().into_iter()
         .filter_map(|(name, bytes)| Program::from_bytes(&bytes).ok().map(|p| (name, p)))
-        .filter(|(_, p)| p.event_input("actions").is_some())
+        .filter(|(_, p)| p.event_input("actions").is_some() && p.contracts().is_none())
         .collect();
-    assert_eq!(golden.len(), 2);
+    assert_eq!(golden.len(), 2); // a futures chain's actions are its stage's: `chain_rows_do_not_allocate`
     for (name, program) in &golden {
         let (n, k) = (program.inputs().len(), program.outputs().len());
         let actions = program.event_input("actions").unwrap();
@@ -978,4 +978,47 @@ fn adjusted_prices_do_not_allocate() {
         assert_eq!(allocs, 0, "{name}: a rejected update allocated");
         assert_eq!(small.snapshot(), before, "{name}: a rejected update changed the state");
     }
+}
+
+/// Design 0038, phase 3: `Stream::update_chain` allocates nothing, on the golden chain's rows (a roll decided,
+/// carried a bar and filled, its action pushed into the adjust kernel), nor when it refuses a row, which changes
+/// nothing.
+#[test]
+fn chain_rows_do_not_allocate() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/golden");
+    let program = Program::load(dir.join("v26_futures_legs.weir-ir")).unwrap();
+    let text = std::fs::read_to_string(dir.join("v26_futures_legs.chain-golden")).unwrap();
+    let hex = |s: &str| f64::from_bits(u64::from_str_radix(s, 16).unwrap());
+    let mut bars: Vec<(f64, usize, [f64; 5])> = Vec::new();
+    for line in text.lines().filter_map(|l| l.strip_prefix("bar ")) {
+        let tok: Vec<&str> = line.split_whitespace().collect();
+        bars.push((hex(tok[0]), tok[1].parse().unwrap(),
+                   [hex(tok[2]), hex(tok[3]), hex(tok[4]), hex(tok[5]), hex(tok[6])]));
+    }
+    let mut rows: Vec<(f64, Vec<(usize, [f64; 5])>)> = Vec::new();
+    for (t, k, b) in bars {
+        match rows.last_mut() {
+            Some((lt, r)) if *lt == t => r.push((k, b)),
+            _ => rows.push((t, vec![(k, b)])),
+        }
+    }
+    let mut stream = program.stream();
+    stream.reserve_time_windows(rows.len());
+    let mut out = vec![0.0; program.outputs().len()];
+    let (warm, live) = rows.split_at(rows.len() / 4);
+    for (t, r) in warm {
+        stream.update_chain(*t, r, &mut out).unwrap();
+    }
+    let (res, allocs) = allocations(|| {
+        for (t, r) in live {
+            let ran = stream.update_chain(*t, r, &mut out)?;
+            // refused before anything changes: a row that doesn't come after this one, a contract not in the table
+            assert!(!ran || stream.update_chain(*t, r, &mut out).is_err());
+            assert!(stream.update_chain(*t + 1.0, &[(9, [1.0; 5])], &mut out).is_err());
+        }
+        Ok::<(), TickError>(())
+    });
+    res.unwrap();
+    assert_eq!(allocs, 0, "{allocs} allocations in {} chain rows", live.len());
+    assert!(stream.last_roll().is_some(), "the golden chain's roll filled in the rows checked");
 }

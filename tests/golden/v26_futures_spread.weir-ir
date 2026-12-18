@@ -1,0 +1,112 @@
+# design 0038, phase 3: v26_futures_spread (tests/futures_golden_program.py)
+weir-ir 26
+writer weir-signals 0.7.0
+signal v26_futures_spread
+input 0 t Time time
+input 1 open Price tick=1/4
+input 2 high Price tick=1/4
+input 3 low Price tick=1/4
+input 4 close Price tick=1/4
+input 5 _roll Ratio
+input 6 _roll_old_open Price tick=1/4
+input 7 _expire Ratio
+input 8 _margin_close Ratio
+output 0 position Volume
+output 1 avg_price Price
+output 2 cash Notional
+output 3 equity Notional
+output 4 entry_price Price
+output 5 exit_price Price
+output 6 exit_reason Ratio
+output 7 trade_pnl Notional
+output 8 next_entry Ratio
+output 9 next_exit Bool
+output 10 stop Price
+output 11 target Price
+output 12 entry_qty Volume
+output 13 entry_limit Price
+output 14 on_close Bool
+output 15 liq_price Price
+output 16 maintenance Notional
+output 17 margin_capped Ratio
+output 18 margin_clamped Ratio
+output 19 forgiven Notional
+output 20 roll_old_price Price
+output 21 roll_new_price Price
+output 22 roll_cost Notional
+output 23 zero_size Ratio
+inputs 9
+calendar 0 1 12
+shape 1 0 82800000000
+group 22 604800000000 7 1
+run 5 1780264800000000 86400000000 20605 1 0
+group 3 604800000000 7 1
+run 5 1793574000000000 86400000000 20759 1 0
+run 3 1795388400000000 86400000000 20780 1 0
+run 2 1795734000000000 259200000000 20784 3 0
+run 4 1796079600000000 86400000000 20788 1 0
+run 5 1796598000000000 86400000000 20794 1 0
+run 5 1797202800000000 86400000000 20801 1 0
+run 4 1797807600000000 86400000000 20808 1 0
+run 4 1798412400000000 86400000000 20815 1 0
+group 10 604800000000 7 1
+run 5 1799017200000000 86400000000 20822 1 0
+group 15 604800000000 7 1
+run 5 1805061600000000 86400000000 20892 1 0
+run 3 1814133600000000 86400000000 20997 1 0
+chain 0 3600000000 0 1 1 30600000000 1 4 2
+contract 0 NQZ26 1797604200000000 nan 1797544800000000 1796913000000000
+contract 1 NQH27 1805463000000000 nan 1805403600000000 1804775400000000
+nodes 51
+input 0 1 1.0
+input 0 1 2.0
+input 0 1 3.0
+input 0 1 4.0
+const 0 1 1.0
+const 0 1 0.0
+const 0 1 -0.01
+const 0 1 0.012
+const 0 1 nan
+const 0 1 nan
+const 0 1 3000.0
+input 0 1 8.0
+div 2 10 11 0
+const 0 1 2500.0
+div 2 13 11 0
+input 0 1 5.0
+input 0 1 6.0
+input 0 1 7.0
+broker 16 0 1 2 3 4 5 6 7 8 5 9 12 14 15 16 17 33 0.0 2.0 0.6 20.0 900000.0 1.0 0.0 2.5 0.0 2.0 2.0 0.0 0.0 0.0 0.0 1 4 4100 1.0 0.5 nan nan 0.0 0.0 1.0 2.0 0.0 1.0 0.0 0.0 0.0 1.0 1.0
+slot 1 18 1 1.0
+slot 1 18 1 2.0
+slot 1 18 1 3.0
+slot 1 18 1 4.0
+slot 1 18 1 5.0
+slot 1 18 1 6.0
+slot 1 18 1 7.0
+slot 1 18 1 8.0
+slot 1 18 1 9.0
+slot 1 18 1 10.0
+slot 1 18 1 11.0
+slot 1 18 1 12.0
+slot 1 18 1 13.0
+slot 1 18 1 14.0
+slot 1 18 1 15.0
+slot 1 18 1 16.0
+slot 1 18 1 17.0
+slot 1 18 1 18.0
+slot 1 18 1 19.0
+slot 1 18 1 20.0
+slot 1 18 1 21.0
+slot 1 18 1 22.0
+slot 1 18 1 23.0
+t2p 1 19 2 1 4
+t2p 1 22 2 1 4
+t2p 1 23 2 1 4
+t2p 1 28 2 1 4
+t2p 1 29 2 1 4
+t2p 1 31 2 1 4
+t2p 1 33 2 1 4
+t2p 1 38 2 1 4
+t2p 1 39 2 1 4
+outputs 24 18 42 20 21 43 44 24 25 26 27 45 46 30 47 32 48 34 35 36 37 49 50 40 41
