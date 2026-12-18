@@ -206,6 +206,20 @@ class Stressed(unittest.TestCase):
                     self.assertTrue(same(ra.equity, rb.equity))
                     self.assertFalse(same(ra.equity, quiet(base.backtest, self.df, engine=engine).equity))
 
+    def test_roll_costs(self):
+        """A futures strategy's roll_costs are scaled with its other costs (design 0026, section 12)."""
+        import weir.futures as wf
+
+        @strategy(futures=wf.Futures(wf.NQ, bar="1h"), size=contracts(1), costs=Costs(commission_per_unit=2.5),
+                  roll_costs=Costs(commission_per_unit=1.25, slippage_ticks=1), roll_fill="spread")
+        def fut(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
+            return Orders(entry=close > open)
+        s = fut._stressed(costs_x=2)
+        self.assertEqual(s.costs, Costs(commission_per_unit=5.0))
+        self.assertEqual(s.roll_costs, Costs(commission_per_unit=2.5, slippage_ticks=2))
+        self.assertEqual(s.roll_fill, "spread")
+        self.assertEqual(s.with_entries().roll_costs, s.roll_costs)
+
     def test_carried_through_with_entries(self):
         s = ema_cross()._stressed(costs_x=2)
         p = s.with_entries()
