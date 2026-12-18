@@ -77,6 +77,7 @@ class Compatibility(unittest.TestCase):
     NEW = {"p2_p1_explain_W0219"}  # the one new digest: W0219's explanation (a split pushed twice)
     # design 0038's futures chains (phase 1), merged since, add their codes' explanations
     NEW |= {f"p2_p1_explain_W0{c}" for c in (240, 241, 964, 965, 966, 968, 969)}
+    NEW.add("p2_p1_explain_W0977")  # design 0030's phase 2, merged since: a score's interval assumes independence
 
     def test_programs_without_the_bit_are_unchanged(self):
         """Every digest recorded on main before phase 3 (``broker_splits_compat.py``): IR versions, saved texts,

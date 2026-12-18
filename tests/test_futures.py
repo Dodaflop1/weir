@@ -197,6 +197,7 @@ class Compatibility(unittest.TestCase):
         other = "ar_signal_cal_noxc" if test_calendars.xc is not None else "ar_signal_cal_xc"
         before = {k: v for k, v in before.items() if not k.startswith(other)}
         new = {f"p1_explain_W0{c}" for c in (240, 241, 964, 965, 966, 968, 969)}
+        new.add("p1_explain_W0977")  # design 0030's phase 2: a score's interval assumes independent periods
         self.assertEqual(sorted(set(now) - set(before)), sorted(new))
         self.assertEqual(sorted(set(before) - set(now)), [])
         for name in before:
