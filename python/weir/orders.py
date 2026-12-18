@@ -61,11 +61,15 @@ ACCOUNT_TYPES = {"eval_state": Ratio, "eval_day": Ratio, "day_pnl": Notional, "d
                  "rule_fill": Price, "entry_blocked": Ratio, "flat_at": Ratio, "trades_left": Ratio}
 assert tuple(ACCOUNT_TYPES) == engine_py.ACCOUNT_OUTPUT_NAMES
 ACCOUNT_COLUMNS = engine_py.ACCOUNT_OUTPUT_NAMES
-OWN_COLUMNS = frozenset(COST_COLUMNS + MANAGEMENT_COLUMNS + ACCOUNT_COLUMNS)  # only the brokers with their bit
+# design 0038, phase 2's columns, only on a broker with the roll bit: a roll's two fills and its costs, and an entry
+# whose size rounded to 0 contracts
+ROLL_COLUMNS = engine_py.ROLL_OUTPUT_NAMES
+OWN_COLUMNS = frozenset(COST_COLUMNS + MANAGEMENT_COLUMNS + ACCOUNT_COLUMNS + ROLL_COLUMNS)  # only the brokers with their bit
 BROKER_TYPE = {**dict(zip(engine_py.BROKER_OUTPUTS, BROKER_TYPES)),
                **{n: Price for n in PERCENT_COLUMNS + MANAGEMENT_COLUMNS},
                **dict(zip(SERIES_COLUMNS, (Price, Price, Ratio, Ratio, Ratio, Ratio, Ratio))),
-               **ACCOUNT_TYPES}
+               **ACCOUNT_TYPES,
+               "roll_old_price": Price, "roll_new_price": Price, "roll_cost": Notional, "zero_size": Ratio}
 # 15 outputs, 18 for a broker with a second exit slot (design 0016, D3), 22 with capacity (design 0021, D13)
 MULTI_OUT["broker"] = engine_py.broker_outputs
 ONE_EXIT = engine_py.ONE_EXIT_OUTPUTS
@@ -91,7 +95,7 @@ _STATE["broker"] = lambda params: (12 + engine_py.broker_capacity(params)  # 002
                                    + (len(engine_py.Broker._ACCOUNT_STATE) + len(engine_py.Broker._ACCOUNT_FLAGS))
                                    * engine_py.broker_account(params))  # 0037: the evaluation's state
 EXIT_REASONS = {1.0: "stop", 2.0: "target", 3.0: "exit", 4.0: "reverse", 5.0: "close", 6.0: "rest",
-                7.0: "liquidation", 8.0: "account", 9.0: "flat_time"}
+                7.0: "liquidation", 8.0: "account", 9.0: "flat_time", 11.0: "expiry"}
 OHLC = ("open", "high", "low", "close")
 
 
@@ -349,6 +353,50 @@ class Size:
     named: bool = field(default=False, compare=False)
 
 
+def _whole_contract_limit(futures, rules, name) -> None:
+    """Design 0038, D7: futures trade whole contracts, so a futures strategy's ``max_contracts`` must be whole
+    (the broker also truncates its cut toward zero)."""
+    m = getattr(rules, "max_contracts", None) if futures is not None else None
+    if isinstance(m, (int, float, np.integer, np.floating)) and not isinstance(m, bool) and math.isfinite(m) \
+            and not float(m).is_integer():
+        raise ValueError(f"`{name}` trades whole futures contracts: `AccountRules(max_contracts={m!r})` isn't a whole "
+                         "number (design 0038, D7)")
+
+
+def _roll_options(futures, roll_costs, roll_fill, margin, name, capacity=None, financing=()) -> None:
+    """Design 0038, phase 2: ``roll_costs=``, ``roll_fill=`` and ``Margin.per_contract`` need ``futures=``; a
+    futures strategy has no capacity (a volume cap could fill one leg of a roll and not the other) and no
+    financing (futures have no borrow or funding, D7); ``roll_fill="spread"`` needs ``roll_costs`` (W0242)."""
+    if roll_fill not in ("legs", "spread"):
+        raise ValueError(f'roll_fill must be "legs" or "spread", not {roll_fill!r}')
+    if roll_costs is not None and not isinstance(roll_costs, Costs):
+        raise TypeError(f"roll_costs must be a Costs(...) or None, not {type(roll_costs).__name__}")
+    if futures is None:
+        given = [n for n, v in (("roll_costs=", roll_costs is not None), ('roll_fill="spread"', roll_fill != "legs"),
+                                ("Margin.per_contract", isinstance(margin, PerContractMargin))) if v]
+        if given:
+            raise ValueError(f"`{name}` has {given[0]}, which needs a futures chain: declare it with "
+                             "`futures=weir.futures.Futures(...)` (design 0038)")
+        return
+    if capacity is not None:
+        raise ValueError(f"`{name}` trades a futures chain, which doesn't take `capacity=`: the broker rolls a position "
+                         "as one indivisible pair of fills, and a volume cap could fill one leg and not the other "
+                         "(design 0038, D10)")
+    if financing:
+        raise ValueError(f"`{name}` trades a futures chain, which doesn't take `{financing[0]}=`: futures have no "
+                         "borrow, carry or funding (design 0038, D7); margin is `Margin.per_contract(...)`")
+    if roll_fill == "spread" and roll_costs is None:
+        raise WeirError([Diagnostic(
+            "W0242", '`roll_fill="spread"` without `roll_costs=`', None, "the spread's cost isn't known",
+            ['give `roll_costs=Costs(...)`: a calendar-spread order fills both legs at once at the spread market\'s '
+             "own bid and ask, which bar data doesn't carry, so Weir can't know its cost (design 0038, §4.4)",
+             'or leave `roll_fill` out: `"legs"` charges each leg the strategy\'s `costs`'])])
+    if roll_costs is not None and roll_costs._over_time():
+        raise ValueError(f"`{name}`: `roll_costs=` takes constant costs only (numbers, percents included), not a "
+                         "series or a timetable (design 0038, phase 2); without `roll_costs` the legs pay the "
+                         "strategy's own costs, series included")
+
+
 def _futures_size(size: Size, futures, bar, name) -> Size:
     """Design 0038, D6: on a futures strategy every size uses the spec's point value; a named one that disagrees
     is W0241. The strategy's `bar=`, if given, must be the chain's."""
@@ -367,6 +415,9 @@ def _futures_size(size: Size, futures, bar, name) -> Size:
         if _bar_us(bar) != futures.bar_us:
             raise ValueError(f"`{name}` has bar={bar!r}, but its futures chain has bar={futures.bar!r}: give one bar "
                              "length")
+    if size.mode == 0.0 and not float(size.value).is_integer():
+        raise ValueError(f"`{name}` trades {spec.root} contracts, which are whole: `contracts({_num(size.value)})` "
+                         "isn't a whole number (design 0038, D7)")
     return Size(size.mode, size.value, spec.point_value, named=size.named)
 
 
@@ -648,6 +699,42 @@ class Margin:
         return (i, m, math.nan if self.initial_short is None else i_s,
                 math.nan if self.maintenance_short is None else m_s, fee / 100.0, deficit)
 
+    @staticmethod
+    def per_contract(initial, maintenance, liquidation_fee_pct=0.0, deficit="owe") -> "PerContractMargin":
+        """Margin in dollars per contract, for a futures strategy (design 0038, D7): ``initial`` and
+        ``maintenance`` dollars per contract, both sides. It compiles to 0022's rates, ``dollars / (close ·
+        point_value)`` read at each decision close at the held contract's own close; at a roll's fill the broker
+        divides them by the roll's factor, so they give the stated dollars on the new contract. Fixed amounts only
+        for now."""
+        return PerContractMargin(initial, maintenance, liquidation_fee_pct, deficit=deficit)
+
+
+@dataclass(frozen=True)
+class PerContractMargin(Margin):
+    """``Margin.per_contract(...)``: ``initial`` and ``maintenance`` are dollars per contract (design 0038, D7).
+    Its constants are placeholders the broker never reads on a futures chain: the rates come from the series
+    ``dollars / (_margin_close · point_value)``, which every bar with prices has."""
+
+    def dollars(self) -> tuple:
+        bad = [n for n, v in (("initial", self.initial), ("maintenance", self.maintenance))
+               if isinstance(v, bool) or not isinstance(v, (int, float, np.integer, np.floating))]
+        if bad:
+            raise TypeError(f"`Margin.per_contract({bad[0]}=)` takes a number of dollars per contract (fixed amounts "
+                            f"only, design 0038 phase 2), not {type(getattr(self, bad[0])).__name__}")
+        i = _finite(self.initial, "initial", low=0.0, low_ok=False)
+        m = _finite(self.maintenance, "maintenance", low=0.0)
+        if m > i:
+            raise ValueError(f"maintenance (${m:,.2f}) must be at most initial (${i:,.2f}) per contract")
+        return i, m
+
+    def params(self) -> tuple:
+        self.dollars()
+        fee = _finite(self.liquidation_fee_pct, "liquidation_fee_pct", low=0.0)
+        deficit = {"owe": 0.0, "forgive": 1.0}.get(self.deficit)
+        if deficit is None:
+            raise ValueError(f'deficit must be "owe" or "forgive", not {self.deficit!r}')
+        return (1.0, 0.5, math.nan, math.nan, fee / 100.0, deficit)
+
 
 MAX_DURATION_US = 1 << 53  # design 0022 §5.2: the engines read durations as whole µs below 2^53
 
@@ -909,12 +996,22 @@ class Strategy(Signal):
     DELIST_INPUT = "_delist"
     TIME_INPUT = "_t"
     SPLIT_INPUT = "_split"  # design 0020, phase 3: the bar's split, q new shares per old (1 when none)
+    # design 0038, phase 2: the chain stage's outputs the broker's roll block reads (§3.2), and the close
+    # `Margin.per_contract` divides by
+    ROLL_INPUTS = ("_roll", "_roll_old_open", "_expire")
+    MARGIN_CLOSE = "_margin_close"
     _split_table = None
 
     def __init__(self, fn, name=None, *, fills="tradingview", size=None, costs=None, capital=10_000.0,
                  sleeves=None, capacity=None, margin=None, borrow_pct=None, cash_pct=None, funding_pct=None,
                  funding_every=None, bar=None, account_rules=None, annotation_locals=None, restated=None,
-                 futures=None, splits=False, _entries_from_data=False, _resolved_signature=None, _cost_scale=1.0):
+                 futures=None, splits=False, roll_costs=None, roll_fill="legs", _entries_from_data=False,
+                 _resolved_signature=None, _cost_scale=1.0):
+        _whole_contract_limit(futures, account_rules, name or fn.__name__)
+        _roll_options(futures, roll_costs, roll_fill, margin, name or fn.__name__, capacity,
+                      [n for n, v in (("borrow_pct", borrow_pct), ("cash_pct", cash_pct),
+                                      ("funding_pct", funding_pct)) if v is not None])
+        self.roll_costs, self.roll_fill = roll_costs, roll_fill
         if capacity is not None and not isinstance(capacity, Capacity):
             raise TypeError(f"capacity must be a Capacity(...) or None, not {type(capacity).__name__}")
         self.capacity = capacity
@@ -1056,6 +1153,11 @@ class Strategy(Signal):
 
     def _run_fn(self, args):
         given = delist = t = split = None
+        self._roll_args = self._margin_close = None
+        if self.futures is not None:
+            if isinstance(self.margin, PerContractMargin):
+                args, self._margin_close = args[:-1], args[-1]
+            args, self._roll_args = args[:-3], tuple(args[-3:])
         if self.splits:
             args, split = args[:-1], args[-1]
         if self._time_name == self.TIME_INPUT:
@@ -1320,6 +1422,11 @@ class Strategy(Signal):
             if account is None:
                 return None
             self._account_params = account
+        roll_block = ()
+        if self.futures is not None:  # design 0038, phase 2: the roll block (§6.2)
+            roll_block = self._roll_block(price)
+            if roll_block is None:
+                return None
         c, s = self.costs_used, self.size
         params = (policy, s.mode, s.value, s.point_value, self.sleeve, adv,
                   c.commission_pct / 100.0, c.commission_per_unit, c.commission_per_order,
@@ -1338,7 +1445,8 @@ class Strategy(Signal):
                  | (engine_py.FLAG_PERCENT_COSTS if percent else 0)
                  | (engine_py.FLAG_MANAGEMENT if fill_bar or trailing or be_stop else 0)
                  | (engine_py.FLAG_COST_SERIES if series else 0)
-                 | (engine_py.FLAG_ACCOUNT if account is not None else 0))
+                 | (engine_py.FLAG_ACCOUNT if account is not None else 0)
+                 | (engine_py.FLAG_ROLL if roll_block else 0))
         if flags:
             # design 0021 (D13) and 0022 (§5.1): the tick pair always (0 0 off a grid), the flag word, then each
             # set bit's params in bit order: capacity (max participation, k, the open reference), margin
@@ -1360,7 +1468,8 @@ class Strategy(Signal):
                                (engine_py.FLAG_PERCENT_COSTS, percent),
                                (engine_py.FLAG_MANAGEMENT, management_block),
                                (engine_py.FLAG_COST_SERIES, series["params"] if series else ()),
-                               (engine_py.FLAG_ACCOUNT, account)):
+                               (engine_py.FLAG_ACCOUNT, account),
+                               (engine_py.FLAG_ROLL, roll_block)):
                 if flags & bit:
                     params += tuple(block)
         order_args = ()
@@ -1372,6 +1481,8 @@ class Strategy(Signal):
             order_args += series["args"]
         if flags & engine_py.FLAG_ACCOUNT:
             order_args += (t,)  # the bar's own time: the day roll and the flat-by rule read it
+        if flags & engine_py.FLAG_ROLL:
+            order_args += self._roll_args  # design 0038: `_roll`, `_roll_old_open`, `_expire`
         # "reverse" with a market-on-close argument: a second exit slot (design 0016, D3); each flag adds outputs
         names = engine_py.broker_output_names(params)
         types = tuple(price if BROKER_TYPE[n] == Price and n not in FLOAT_PRICES else BROKER_TYPE[n] for n in names)
@@ -1391,6 +1502,27 @@ class Strategy(Signal):
             for name, src in ACCOUNT_OUTPUTS.items():
                 out[name] = Expr("cs_account", (out[src], *nan), (float(self.sleeves), self.sleeve), Notional, None)
         return out
+
+    def _roll_block(self, price) -> tuple | None:
+        """Design 0038 phase 2's roll block: whether `roll_costs` is given, its adverse move, commission rate, per
+        unit and per order, its percents summed and the off-grid constants, `roll_fill`, and whether the margin is
+        per contract (its rates are divided by the roll's factor at the fill). None after a report."""
+        mode = 1.0 if self.roll_fill == "spread" else 0.0
+        per = 1.0 if isinstance(self.margin, PerContractMargin) else 0.0
+        rc = self.roll_costs
+        if rc is None:
+            return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, mode, per)
+        loc = self._input_loc("open")
+        percent = _percent_costs(rc, loc)
+        if percent is None:
+            return None
+        costs = _adverse_cost(rc, price.tick, loc, off_grid=bool(percent))
+        if costs is None:
+            return None
+        adv, a_s, a_h = costs
+        fs, fh = percent or (0.0, 0.0)
+        return (1.0, adv, rc.commission_pct / 100.0, float(rc.commission_per_unit), float(rc.commission_per_order),
+                fs + fh, a_s + a_h, mode, per)
 
     def _management(self, o: Orders, price) -> tuple | None:
         """Design 0036 phase 2's block: ((fill bar, trail, the activation level's mode, breakeven moves the stop,
@@ -1502,6 +1634,19 @@ class Strategy(Signal):
             if self._financing_params is None:  # `bar=` and a funding series, and nothing else: funding alone
                 self._financing_params = (0.0, 0.0, 0.0, 0.0, float(_duration_us(self.bar, "bar")))
         margin_args = ()
+        if self.futures is not None and (o.funding is not None or o.borrow is not None):
+            report(_diag("a futures strategy has no borrow or funding", None, "funding" if o.funding is not None
+                         else "borrow", ["futures are margined, not financed (design 0038, D7): leave "
+                                         "`Orders(funding=)` and `Orders(borrow=)` out"]))
+            return None, None
+        if isinstance(self.margin, PerContractMargin):  # design 0038, D7: dollars per contract, as 0022's rates
+            if margin_given:
+                report(_diag("`Margin.per_contract` and `Orders(initial_margin=, maintenance_margin=)` both give the "
+                             "margin", None, "margin", ["give it once: dollars per contract in `Margin.per_contract`"]))
+                return None, None
+            i, m = self.margin.dollars()
+            pv = float(self.size.point_value)
+            return ((i / pv) / self._margin_close, (m / pv) / self._margin_close), ()
         if self.margin is not None:
             im = self._series(o.initial_margin, "initial_margin", Ratio, math.nan)
             mm = self._series(o.maintenance_margin, "maintenance_margin", Ratio, math.nan)
@@ -1538,7 +1683,12 @@ class Strategy(Signal):
                 inputs = inputs + [(self.TIME_INPUT, Time)]
                 self._time_name = self.TIME_INPUT
         if self.splits:
-            inputs = inputs + [(self.SPLIT_INPUT, Ratio)]  # last: `_run_fn` takes it first
+            inputs = inputs + [(self.SPLIT_INPUT, Ratio)]  # `_run_fn` takes the last ones first
+        if self.futures is not None:  # design 0038, phase 2: the roll block's args, after every other input
+            price = dict((n, ty) for n, ty in inputs).get("open") or Price
+            inputs = inputs + [("_roll", Ratio), ("_roll_old_open", price), ("_expire", Ratio)]
+            if isinstance(self.margin, PerContractMargin):
+                inputs = inputs + [(self.MARGIN_CLOSE, Ratio)]
         return inputs, None, diags, where  # the return annotation is `Orders`
 
     def with_entries(self) -> "Strategy":
@@ -1550,6 +1700,7 @@ class Strategy(Signal):
                         borrow_pct=self.borrow_pct, cash_pct=self.cash_pct, funding_pct=self.funding_pct,
                         funding_every=self.funding_every, bar=self.bar, account_rules=self.account_rules,
                         restated=self._restated_arg, futures=self.futures, splits=self.splits, _entries_from_data=True,
+                        roll_costs=self.roll_costs, roll_fill=self.roll_fill,
                         _resolved_signature=self._resolved_signature)
 
     def with_futures(self, futures) -> "Strategy":
@@ -1561,7 +1712,8 @@ class Strategy(Signal):
                         capital=self.capital, sleeves=self.sleeves, capacity=self.capacity, margin=self.margin,
                         borrow_pct=self.borrow_pct, cash_pct=self.cash_pct, funding_pct=self.funding_pct,
                         funding_every=self.funding_every, bar=self.bar, account_rules=self.account_rules,
-                        annotation_locals=self._annotation_locals, restated=self._restated_arg, futures=futures)
+                        annotation_locals=self._annotation_locals, restated=self._restated_arg, futures=futures,
+                        roll_costs=self.roll_costs, roll_fill=self.roll_fill)
 
     def _trace(self, args, ret_ty, where):
         out, diags = super()._trace(args, ret_ty, where)
@@ -1689,8 +1841,17 @@ class Strategy(Signal):
         self._fill_warnings(bars, layout)
         return out
 
-    def live(self, *, universe=None, engine: str | None = None, clock=None):
+    def _live_inner(self, clock):
+        """The Python engine's live strategy a futures chain feeds (``weir.futures.LiveChain``)."""
+        return LiveStrategy(self, self._program(None).stream(), clock)
+
+    def live(self, *, universe=None, engine: str | None = None, clock=None, contracts=None):
         """Per-bar intents and expected fills, one bar per ``update``.
+
+        A futures strategy (design 0038) runs live on contract bars:
+        ``live.update(t, bars={"NQZ26": {...}, "NQH27": {...}})``, with the
+        spec's contract table (``contracts=`` gives another); see
+        :class:`weir.futures.LiveChain`.
 
         With ``universe=[...]`` (a strategy with ``sleeves=``), a live panel:
         ``update(t, {instrument: bar})`` takes one cross-section of finished
@@ -1701,7 +1862,9 @@ class Strategy(Signal):
         function returning the time now (seconds since the epoch, as
         ``time.time``, the default, or a datetime); an ``update(t)`` it says
         came before the row's end warns W0919, once."""
-        self._refuse_futures_live()
+        if self.futures is not None:  # design 0038, phase 2: contract bars through the chain stage
+            from . import futures
+            return futures.live(self, engine, clock, contracts)
         if self.capacity is not None and self.capacity.open_from == "fill_bar":
             raise ValueError(f"`{self.name}` has Capacity(open_from=\"fill_bar\"), which caps fills at the open by "
                              "volume that trades after the open: a backtest-only lookahead no live process can trade "
@@ -1723,7 +1886,8 @@ class Strategy(Signal):
 
 def strategy(fn=None, *, name=None, fills="tradingview", size=None, costs=None, capital=10_000.0, sleeves=None,
              capacity=None, margin=None, borrow_pct=None, cash_pct=None, funding_pct=None, funding_every=None,
-             bar=None, account_rules=None, restated=None, futures=None, splits=False):
+             bar=None, account_rules=None, restated=None, futures=None, splits=False, roll_costs=None,
+             roll_fill="legs"):
     """Compile a function returning ``Orders`` into a strategy.
 
     ``size``: ``units(n)`` (default 1), ``contracts(n, point_value=)``,
@@ -1777,9 +1941,19 @@ def strategy(fn=None, *, name=None, fills="tradingview", size=None, costs=None, 
 
     ``futures``: a ``weir.futures.Futures`` (design 0038): the strategy runs
     on a futures chain (``backtest(chain)``), with the spec's point value in
-    every size and the spec's tick on its prices. Until the design's phase 2
-    the broker doesn't roll a position: W0217 warns when one is held across
-    a roll."""
+    every size and the spec's tick on its prices. The broker rolls a position
+    at the next open after each roll decision (D5): the old contract is sold
+    (bought, a short) at its open and the same count of the next one bought
+    (sold) at its open, each leg with the strategy's ``costs``, and every
+    price level moves with it (times the roll's factor, back on the tick
+    grid). Sizes are whole contracts, rounded toward zero (D7), and
+    ``Margin.per_contract`` gives margin in dollars per contract. A trade
+    spans its rolls: ``res.trades`` has ``rolls``, ``roll_costs``,
+    ``entry_contract`` and ``exit_contract``. ``roll_costs``: a ``Costs``
+    for the roll's legs in place of ``costs`` (constant fields only).
+    ``roll_fill="spread"`` fills both legs at the opens and charges one
+    ``roll_costs`` for the pair, as a calendar-spread order (W0242 without
+    ``roll_costs``)."""
     def build(f, annotation_locals=None):
         if annotation_locals is None:
             annotation_locals = sys._getframe(1).f_locals
@@ -1788,7 +1962,7 @@ def strategy(fn=None, *, name=None, fills="tradingview", size=None, costs=None, 
                             capacity=capacity, margin=margin, borrow_pct=borrow_pct, cash_pct=cash_pct,
                             funding_pct=funding_pct, funding_every=funding_every, bar=bar,
                             account_rules=account_rules, annotation_locals=annotation_locals, restated=restated,
-                            futures=futures, splits=splits)
+                            futures=futures, splits=splits, roll_costs=roll_costs, roll_fill=roll_fill)
         except WeirError as e:
             raise e.with_traceback(None) from None
 
@@ -3517,6 +3691,15 @@ class Step:
 
     def __getitem__(self, k):
         return self.values[k]
+
+
+@dataclass
+class FuturesStep(Step):
+    """A futures strategy's live bar (design 0038, phase 2): a ``Step`` whose intents and fills each name their
+    ``contract``, with ``roll`` (None, or the roll decided or waiting, with its legs) and ``contract``, the one held
+    on this bar."""
+    roll: dict | None = None
+    contract: str | None = None
 
 
 def intents(v: dict, cap=None) -> list:

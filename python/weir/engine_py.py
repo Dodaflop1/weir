@@ -3094,6 +3094,7 @@ BROKER_OUTPUTS = ("position", "avg_price", "cash", "equity", "entry_price", "exi
 ONE_EXIT_OUTPUTS, TWO_EXIT_OUTPUTS, CAPACITY_OUTPUTS = 15, 18, 22
 STOP, TARGET, EXIT, REVERSE, CLOSE, REST, LIQUIDATION = 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0  # exit_reason codes
 ACCOUNT_EXIT, FLAT_TIME = 8.0, 9.0  # design 0037: an account rule's forced flatten, and the flat-by flatten
+ROLL, EXPIRY = 10.0, 11.0  # design 0038: a roll's legs (the roll block's own columns, never an exit slot), and expiry
 REVERSING_LIMIT = ("a reversing limit entry is not supported: use when_in_position=\"ignore\", or a market entry "
                    "(design 0016, §3.4)")
 REVERSING_STOP = ("a reversing stop entry is not supported: use when_in_position=\"ignore\", or a market entry "
@@ -3112,17 +3113,24 @@ FLAG_COST_SERIES = 1024
 FLAG_ACCOUNT = 2048  # bit 11: design 0037's account rules
 FLAG_SPLIT = 2  # bit 1: design 0020's splits (phase 3): one arg, the bar's `_split` (q new shares per old, else 1)
 SPLIT_VERSION = 18  # the first IR with bit 1 (design 0020, §6.1 and §6.3)
+# bit 12: design 0038's roll block (phase 2, the Python engine only: phase 3 gives it an IR version and Rust). Its
+# params: whether `roll_costs` is given, then its adverse move (slippage + half spread: a price, whole ticks on a
+# grid), commission rate, per unit and per order, percent fractions summed and the off-grid constants a grid rounds
+# with them (design 0039), `roll_fill` (0 legs, 1 spread), and whether the margin rates are per contract (1: they
+# are divided by the roll's factor at its fill, so they keep the stated dollars on the new contract). Its args:
+# `_roll`, `_roll_old_open`, `_expire`.
+FLAG_ROLL = 4096
 FLAG_KNOWN = (FLAG_CAPACITY | FLAG_SPLIT | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS | FLAG_PERCENT_COSTS
-              | FLAG_MANAGEMENT | FLAG_COST_SERIES | FLAG_ACCOUNT)
-FLAG_RESERVED = ~((1 << 12) - 1)  # bits 12 and up must be 0 (bit 4 belongs to design 0020, 5 and 6 to 0026)
+              | FLAG_MANAGEMENT | FLAG_COST_SERIES | FLAG_ACCOUNT | FLAG_ROLL)
+FLAG_RESERVED = ~((1 << 13) - 1)  # bits 13 and up must be 0 (bit 4 belongs to design 0020, 5 and 6 to 0026)
 FLAG_ORDER = (FLAG_CAPACITY, FLAG_SPLIT, FLAG_MARGIN, FLAG_FINANCING, FLAG_ENTRY_ORDERS, FLAG_PERCENT_COSTS,
-              FLAG_MANAGEMENT, FLAG_COST_SERIES, FLAG_ACCOUNT)
+              FLAG_MANAGEMENT, FLAG_COST_SERIES, FLAG_ACCOUNT, FLAG_ROLL)
 CAPACITY_PARAMS = 21             # 15 + the tick pair + the flag word + 3
 # design 0022 (§5.1): each set bit's params, args and outputs follow in bit order
 BLOCK_PARAMS = {FLAG_CAPACITY: 3, FLAG_SPLIT: 0, FLAG_MARGIN: 6, FLAG_FINANCING: 5, FLAG_ENTRY_ORDERS: 2,
-                FLAG_PERCENT_COSTS: 4, FLAG_MANAGEMENT: 5, FLAG_COST_SERIES: 10, FLAG_ACCOUNT: 18}
+                FLAG_PERCENT_COSTS: 4, FLAG_MANAGEMENT: 5, FLAG_COST_SERIES: 10, FLAG_ACCOUNT: 18, FLAG_ROLL: 9}
 BLOCK_ARGS = {FLAG_CAPACITY: 3, FLAG_SPLIT: 1, FLAG_MARGIN: 2, FLAG_FINANCING: 3, FLAG_ENTRY_ORDERS: 2,
-              FLAG_PERCENT_COSTS: 0, FLAG_MANAGEMENT: 2, FLAG_ACCOUNT: 1}
+              FLAG_PERCENT_COSTS: 0, FLAG_MANAGEMENT: 2, FLAG_ACCOUNT: 1, FLAG_ROLL: 3}
 CAPACITY_OUTPUT_NAMES = BROKER_OUTPUTS[18:22]
 # margin (bit 2): the level for the next bar, the requirement at the close, and per-bar counts: an entry cut by
 # initial margin (W0914), a margin series value clamped (W0916), the deficit forgiven (deficit="forgive")
@@ -3168,6 +3176,9 @@ MAX_AGE_LIMIT = float(1 << 32)
 ACCOUNT_OUTPUT_NAMES = ("eval_state", "eval_day", "day_pnl", "daily_floor", "dd_threshold", "rule_level",
                         "rule_refused", "rule_cut", "rule_ambiguous", "flat_gap", "eval_event", "eval_low", "rule_fill",
                         "entry_blocked", "flat_at", "trades_left")
+# design 0038, phase 2 (bit 12): a roll's legs on its fill bar (the old contract's fill, the new one's, the roll's
+# costs in money: commissions and adverse moves), NaN and 0 elsewhere, and an entry whose size rounded to 0 contracts
+ROLL_OUTPUT_NAMES = ("roll_old_price", "roll_new_price", "roll_cost", "zero_size")
 S_WAIT, S_ACTIVE, S_PAUSED, S_FAILED, S_PASSED = 0.0, 1.0, 2.0, 3.0, 4.0
 ACCOUNT_STATES = {S_WAIT: "not started", S_ACTIVE: "active", S_PAUSED: "paused", S_FAILED: "failed",
                   S_PASSED: "passed"}
@@ -3244,6 +3255,11 @@ def broker_management(params) -> bool:
 def broker_account(params) -> bool:
     """Whether a broker has account rules (design 0037, phase 1: flag bit 11)."""
     return bool(broker_flags(params) & FLAG_ACCOUNT)
+
+
+def broker_roll(params) -> bool:
+    """Whether a broker trades futures rolls (design 0038, phase 2: flag bit 12)."""
+    return bool(broker_flags(params) & FLAG_ROLL)
 
 
 def broker_fill_bar(params) -> bool:
@@ -3336,6 +3352,8 @@ def broker_output_names(params) -> tuple:
         names += COST_COUNT_NAMES
     if broker_account(params):
         names += ACCOUNT_OUTPUT_NAMES
+    if broker_roll(params):
+        names += ROLL_OUTPUT_NAMES
     return names
 
 
@@ -3581,7 +3599,8 @@ class Broker:
             raise ValueError(f"broker flag word {flags}: only bits 0 (capacity, design 0021), 1 (splits, design "
                              "0020), 2 (margin) and 3 (financing, design 0022), 7 (entry orders, design 0036), 8 "
                              "(percent costs, design 0039), 9 (trade management, design 0036), 10 (cost series, "
-                             "design 0039) and 11 (account rules, design 0037) are supported")
+                             "design 0039), 11 (account rules, design 0037) and 12 (futures rolls, design 0038) are "
+                             "supported")
         self.capacity = bool(flags & FLAG_CAPACITY)
         # design 0020, phase 3: the bar's split, read before anything else on the row (§6.3)
         self.split = bool(flags & FLAG_SPLIT)
@@ -3759,6 +3778,31 @@ class Broker:
         if self.acct:
             at, self.a_arg = self.blocks[FLAG_ACCOUNT]
             self._init_account([float(x) for x in params[at:at + BLOCK_PARAMS[FLAG_ACCOUNT]]], float(capital))
+        # design 0038, phase 2: the roll block (§4.1): the roll's costs and fill mode, the args' first index
+        self.roll = bool(flags & FLAG_ROLL)
+        self.o_roll = names.index("roll_old_price") if self.roll else -1
+        self.roll_cash = 0.0     # the open trade's cash from its rolls: each roll's legs, adjustment and costs
+        self.rolls = 0.0         # the open trade's rolls so far
+        self.expired = False     # an `_expire` bar closed the contract: no entry fills until the next one is held
+        self.last_c = NAN        # the last stepped close (an expiry with no bar fills there, §3.3)
+        self._fill_bar_roll = False
+        self.rc_per_contract = False
+        if self.roll:
+            at, self.r_arg = self.blocks[FLAG_ROLL]
+            given, adv, rate, unit, order, fsum, off, mode, per_contract = (float(x) for x in params[at:at + 9])
+            if given not in (0.0, 1.0) or mode not in (0.0, 1.0) or (mode == 1.0 and given == 0.0) \
+                    or per_contract not in (0.0, 1.0) or (per_contract == 1.0 and not self.margin):
+                raise ValueError(f"broker: invalid roll block {params[at:at + 9]} (roll_fill=\"spread\" needs "
+                                 "roll_costs, W0242; per-contract margin needs margin)")
+            self.rc_per_contract = per_contract == 1.0
+            if not all(0.0 <= x < math.inf for x in (adv, rate, unit, order, off)) or not 0.0 <= fsum < 2.0 \
+                    or (not self.tick and off):
+                raise ValueError(f"broker: invalid roll costs {params[at:at + 8]}")
+            if self.capacity or self.financing:
+                raise ValueError("broker: a futures roll block with capacity or financing is not supported "
+                                 "(design 0038, phase 2)")
+            self.rc_given, self.rc_spread = given == 1.0, mode == 1.0
+            self.rc = (adv, rate, unit, order, fsum, off)
 
     def _price(self, px):
         return count_to_price(px, *self.tick) if self.tick else px
@@ -3819,6 +3863,207 @@ class Broker:
                     self.latched[j] = self._split_level(self.latched[j], q, True)
         self.g_skip = self.g_skip / q  # design 0022: funding per unit, carried from skipped bars
         self.ref_q = self.ref_q * q
+
+    # --- design 0038, phase 2: a futures roll (§4.1) ---------------------------------------
+    def _roll_level(self, x, r, up):
+        """A level held as a price (a tick count on a grid) in the new contract: ``x * r``, and on a grid back on
+        it by direction (``up`` for a level reached by a rise), with 0002 D7's snap."""
+        if _isnan(x) or not self.tick:
+            return x * r
+        return self._round_level(self._price(x) * r, up)
+
+    def _roll_arg(self, v, mode, r, up):
+        """A pending stop or target after a roll: an absolute price (mode 1) times ``r``, a tick count (mode 3)
+        rescaled and re-rounded by direction, a ``from_entry`` ratio (mode 2) unchanged."""
+        if mode == 1.0:
+            return v * r
+        if mode == 3.0:
+            return self._roll_level(v, r, up)
+        return v
+
+    def _rescale(self, r, held):
+        """§4.1 step 2: every price-valued field times ``r``, levels re-rounded by direction on a grid. With a
+        position rolled (``held``), its average (not re-rounded: a fraction of a tick on a grid, as after a
+        split), stop, target, best price and breakeven floor; a trail's distance is read as given (§9.1). Always,
+        the pending entry's levels held as prices: a stop-limit's limit takes its stop's rounding, so the
+        rounding can't put it on the wrong side of the stop."""
+        side = 1.0 if self.qty > 0.0 else -1.0
+        if held:
+            self.avg = self.avg * r
+            self.stop = self._roll_level(self.stop, r, self._stop_up(side))
+            self.target = self._roll_level(self.target, r, self._target_up(side))
+            self.best = self._roll_level(self.best, r, self._stop_up(side))
+            self.floor = self._roll_level(self.floor, r, self._stop_up(side))
+        ps = self.pend if self.pend != 0.0 else (side if self.qty != 0.0 else 1.0)
+        if not self.trail:
+            self.pend_stop = self._roll_arg(self.pend_stop, self.stop_mode, r, self._stop_up(ps))
+        self.pend_target = self._roll_arg(self.pend_target, self.target_mode, r, self._target_up(ps))
+        stop_limit = not _isnan(self.pend_trigger) and not _isnan(self.pend_limit)
+        self.pend_limit = self._roll_level(self.pend_limit, r,
+                                           self._target_up(ps) if stop_limit else self._stop_up(ps))
+        self.pend_trigger = self._roll_level(self.pend_trigger, r, self._target_up(ps))
+
+    def _rc_adverse(self, raw):
+        """The adverse move per unit of a roll leg at ``raw`` under ``roll_costs`` (in ticks on a grid)."""
+        adv, _, _, _, fsum, off = self.rc
+        checked = self.overflow.checked if self.tick else float
+        return percent_adverse(adv, off, fsum, abs(self._price(raw)), self.tick, 0.0, checked)
+
+    def _rc_comm(self, q, px):
+        _, rate, unit, order, _, _ = self.rc
+        a = abs(q)
+        return ((a * self.pv) * self._price(px)) * rate + a * unit + order
+
+    def _adv_money(self, q, a):
+        """The money ``|q|`` units pay for an adverse move of ``a`` per unit (ticks on a grid)."""
+        weight = abs(q) * self.pv
+        if not self.tick:
+            return weight * a
+        p, denom = self.tick
+        return (weight * (int(a) * p)) / denom
+
+    def _roll_legs(self, r, old_open, o, out) -> bool:
+        """§4.1 steps 1 to 3: the old contract closed at its open, the levels rescaled, the same count bought (sold)
+        at the new open. Cash gets each leg's P&L and costs, and ``u * pv * (avg * r - f)``, so equity at any
+        price is what the real fills make it (§4.2). Returns False (nothing traded) when a ticked fill overflows."""
+        side = 1.0 if self.qty > 0.0 else -1.0
+        q = self.qty
+        if self.rc_spread:  # §4.4: both legs at the opens, one `roll_costs` for the pair, on the new leg
+            a_old, a_new = 0.0, self._rc_adverse(o)
+        elif self.rc_given:
+            a_old, a_new = self._rc_adverse(old_open), self._rc_adverse(o)
+        else:
+            a_old, a_new = self._adverse(old_open), self._adverse(o)
+        f_old = self._fill_price(old_open, -side * a_old)
+        f_new = self._fill_price(o, side * a_new)
+        if self.tick and (_isnan(f_old) or _isnan(f_new)):
+            return False
+        if self.rc_spread:
+            c_old, c_new = 0.0, self._rc_comm(q, f_new)
+        elif self.rc_given:
+            c_old, c_new = self._rc_comm(q, f_old), self._rc_comm(q, f_new)
+        else:
+            c_old, c_new = self._comm(q, f_old), self._comm(q, f_new)
+        before = self.cash
+        self.cash = self.cash + (self._money_move(q, f_old) - c_old)   # the old leg's P&L, realised
+        self._rescale(r, True)
+        self.cash = self.cash - self._money_move(q, f_new)              # u * pv * (avg * r - f)
+        self.cash = self.cash - c_new
+        self.roll_cash = self.roll_cash + (self.cash - before)
+        self.rolls = self.rolls + 1.0
+        at = self.o_roll
+        out[at], out[at + 1] = f_old, f_new
+        out[at + 2] = (c_old + c_new) + (self._adv_money(q, a_old) + self._adv_money(q, a_new))
+        if self.acct:
+            self._filled()
+        return True
+
+    def _roll_open(self, r, old_open, o, out) -> None:
+        """§4.1 on a roll's fill bar, at the open: with a position, its stop, target and liquidation level checked
+        against the old contract's open (step 0: a gap fills there, and nothing is rolled); a pending exit or
+        reversal replaces the roll (the step's open closes the old contract at its open); else the two legs. The
+        pending entry's levels are rescaled either way (with no factor, ``r`` is taken as 1: §3.4)."""
+        r = 1.0 if _isnan(r) else r
+        if self.qty != 0.0 and _isnan(old_open) and not _isnan(self.last_c):
+            self._close(self.last_c, EXPIRY, out)  # nothing to roll from (the old contract is gone): its last close
+        roll = False
+        if self.qty != 0.0 and not _isnan(old_open):
+            replaced = self.pend_exit or (self.pend != 0.0 and not self._rests())
+            if not replaced:
+                side = 1.0 if self.qty > 0.0 else -1.0
+                stop, is_liq = self.stop, False
+                if self.margin:
+                    stop, is_liq = self._with_level(side, self.stop)
+                fill, why = tv_exit_fill(side, old_open, old_open, old_open, stop, self.target, bool(self.tick))
+                if fill is not None:  # step 0: the old contract gapped through a level
+                    if why == STOP and is_liq:
+                        self._liquidate(fill, out, NAN)
+                    else:
+                        self._close(fill, why, out)
+                    if self.acct:
+                        self._post_fill(fill)
+                else:
+                    roll = True
+        self._roll_rates(r)
+        if roll and self._roll_legs(r, old_open, o, out):
+            self.expired = False
+            if self.acct:  # D10: the roll is indivisible; its costs count, checked after both legs
+                self._roll_check(o, out)
+            return
+        self._rescale(r, False)
+        self.expired = False
+
+    def _roll_rates(self, r) -> None:
+        """Per-contract margin (D7, §4.3, as the owner decided on LUC-145): the rates read at the decision close
+        are the old contract's (``dollars / (close · pv)`` at its own close), which step 0 used; from here, the new
+        contract's open on, they are divided by ``r``, the ratio of the two decision closes, so they give the stated
+        dollars on the new contract until the next close reads its own."""
+        if self.margin and self.rc_per_contract and r != 1.0:
+            self.i_l, self.m_l = self.i_l / r, self.m_l / r
+            self.i_s, self.m_s = self.i_s / r, self.m_s / r
+
+    def _expire_open(self, o, out) -> None:
+        """§3.3 / W0967: a position closed at this open (reason ``expiry``), and no entry until the chain holds the
+        next contract: a market entry waiting for this open is dropped, a resting one stays."""
+        if self.qty != 0.0:
+            self.pend_exit = False
+            if self._close(o, EXPIRY, out) and self.acct:
+                self._post_fill(o)
+        self.expired = True
+        if self.pend != 0.0 and not self._rests():
+            self.pend = 0.0
+
+    def _roll_skipped(self, roll_r, old_open, o, expire, out) -> None:
+        """A row without full prices on a roll or expiry bar: the contract changes all the same. An expiry with no
+        bar of the old contract fills at its last close (§3.3); a roll whose new contract has an open but no
+        high, low or close trades its legs at the opens, or, when a pending exit or reversal replaces it, closes
+        the old contract at its open (a reversal opening at the new open); its account checks wait for the next
+        row with prices."""
+        if expire:
+            if self.qty != 0.0 and not _isnan(self.last_c):
+                self.pend_exit = False
+                self._close(self.last_c, EXPIRY, out)
+            self.expired = True
+            if self.pend != 0.0 and not self._rests():
+                self.pend = 0.0
+        elif self._fill_bar_roll:
+            if not _isnan(o):
+                acct, self.acct = self.acct, False
+                try:
+                    self._roll_open(roll_r, old_open, o, out)
+                    if self.qty != 0.0 and not _isnan(old_open) and (
+                            self.pend_exit or (self.pend != 0.0 and not self._rests())):
+                        # a pending exit or reversal replaced the roll (§4.1): the old contract closes at its open
+                        # here, as on a row with prices, and a reversal's new position opens at the new open; the
+                        # old contract has no later row to close on, so waiting for one would book the carry
+                        reverse = self.pend != 0.0 and not self._rests()
+                        self.pend_exit = False
+                        if self._close(old_open, REVERSE if reverse else EXIT, out) and reverse \
+                                and self.qty == 0.0 and not self.expired:
+                            self._open(self.pend, o, out)
+                finally:
+                    self.acct = acct
+            else:
+                self._rescale(1.0 if _isnan(roll_r) else roll_r, False)
+                self.expired = False
+        out[0], out[1], out[2] = self.qty, self.avg, self.cash
+        out[8], out[10], out[11], out[13] = self.pend, self.stop, self.target, self.pend_limit
+
+    def _roll_check(self, o, out) -> None:
+        """Design 0037 after a roll's two legs (0038 §9.2): equity at the new open against the thresholds; a breach
+        flattens the new leg at the same open."""
+        if not self._armed():
+            return
+        equity = self._equity_at(o)
+        self.a_low = min(self.a_low, equity)
+        if self.a_trail == 2.0:
+            self.peak = max(self.peak, equity)
+        rule = self._reached(equity, True)
+        if rule:
+            self._breach(rule)
+            if self._close(o, ACCOUNT_EXIT, out):
+                self.a_fill = o
+                self._post_fill(o)
 
     def _round_level(self, px, up):
         """A float level to ticks: ``up`` for a level reached by a rise (a buy
@@ -3924,6 +4169,12 @@ class Broker:
         return ((a * self.pv) * self._price(px)) * self.c_rate + a * self.c_unit + self.c_order
 
     def _size(self, side, px, stop):
+        q = self._size_units(side, px, stop)
+        if self.roll and not _isnan(q):  # design 0038, D7: whole contracts, rounded toward zero
+            q = float(math.trunc(q)) if abs(q) < math.inf else q
+        return q
+
+    def _size_units(self, side, px, stop):
         m = self.size_mode
         if m == 0.0:
             return side * self.size_value
@@ -4250,8 +4501,14 @@ class Broker:
         px, valid, stop, q, adverse = self._request(side, raw)
         if self.acct and valid:  # design 0037, D7: the contract limit, then margin, then capacity
             q = self._contract_cut(q)
+            if self.roll and not _isnan(q):  # design 0038, D7: the cut rounds toward zero, to whole contracts
+                q = float(math.trunc(q))
         if self.margin and valid and not _isnan(q):
             q = self._margin_cut(q, px, out)  # design 0022, §3.3: after the size, before the volume cap
+            if self.roll:  # design 0038, D7: the cut rounds toward zero, to whole contracts
+                q = float(math.trunc(q))
+        if self.roll and valid and q == 0.0:
+            out[self.o_roll + 3] = 1.0  # design 0038, D7: a size that rounds to 0 contracts places nothing
         if self.capacity and valid:
             out[18] = q
         fill = px
@@ -4270,6 +4527,7 @@ class Broker:
             comm = self._comm(q, fill)
             self.cash = self.cash - comm
             self.qty, self.avg, self.entry_comm = q, fill, comm
+            self.roll_cash, self.rolls = 0.0, 0.0
             self.pinned = False
             if self.acct:  # design 0037, D6: an entry fill counts toward the day's trades and trading days
                 self.trades = self.trades + 1.0
@@ -4340,6 +4598,9 @@ class Broker:
             if self.financing:
                 closing = closing - self.fin
                 self.fin = 0.0
+            if self.roll:  # design 0038, §4.2: the trade's P&L carries its rolls' legs and costs
+                closing = closing + self.roll_cash
+                self.roll_cash = 0.0
             self.closed_slot = slot
         out[slot], out[slot + 1], out[slot + 2] = px, reason, closing if left == 0.0 else pnl
         if reason == LIQUIDATION and self.forgive and self.cash < 0.0:
@@ -4404,8 +4665,21 @@ class Broker:
             if (_isnan(o) or _isnan(h) or _isnan(l) or _isnan(c)) and not _isnan(args[self.a_arg]):
                 self.last_t = args[self.a_arg]  # a row without prices: the next bar's entries are decided from it
             out += self._account_outputs(NAN)
+        roll_r, old_open, expire = 1.0, NAN, False
+        if self.roll:  # design 0038: the roll's legs, its costs, an entry rounded to 0 contracts
+            out += [NAN, NAN, 0.0, 0.0]
+            roll_r, old_open = args[self.r_arg], args[self.r_arg + 1]
+            expire = args[self.r_arg + 2] == 1.0
+            # a roll's fill bar: a factor other than 1, the old contract's open, or the next contract held after an
+            # expiry (`_expire` 2); a factor of exactly 1 (no carry) still trades both legs
+            if args[self.r_arg + 2] == 2.0 or not _isnan(old_open):
+                self._fill_bar_roll = True
+            else:
+                self._fill_bar_roll = roll_r != 1.0
         self.exits = 0
         if _isnan(o) or _isnan(h) or _isnan(l) or _isnan(c):
+            if self.roll:
+                self._roll_skipped(roll_r, old_open, o, expire, out)
             out[9] = 1.0 if self.pend_exit else 0.0
             if self.financing:  # a skipped bar charges nothing; its funding goes to the next stepped bar (§3.2)
                 funding_in = args[self.blocks[FLAG_FINANCING][1] + 2]
@@ -4429,11 +4703,23 @@ class Broker:
         self.closed_slot, self.liquidated = -1, False
         u_open = self.qty  # design 0022 (D10): the position after the open's fills
         t_acct = NAN
+        # design 0038, §4.1: on a roll's fill bar, a position still held is the old contract's, so what closes it at
+        # this open (a pending exit, a reversal's closing leg, an account rule's flatten) fills at the old open
+        rolling = self.roll and self._fill_bar_roll
+        o_close = old_open if rolling and self.qty != 0.0 and not _isnan(old_open) else o
         if self.acct:  # design 0037, §3.2 step 0: the evaluation's start or a new day, then a forced flatten
             t_acct = args[self.a_arg]
             self._account_roll(t_acct)
-            if self._forced_open(o, t_acct, out):
+            if self._forced_open(o_close, t_acct, out):
                 u_open = 0.0
+        if expire:  # design 0038, §3.3: the contract can't be rolled in time: closed at this open, entries stop
+            self._expire_open(o, out)
+            u_open = self.qty
+        elif rolling:
+            self._roll_open(roll_r, old_open, o, out)
+            u_open = self.qty
+        if self.roll:
+            self.last_c = c
 
         # 1. the open, then intrabar
         brackets = False
@@ -4442,12 +4728,14 @@ class Broker:
         # entry filled on this bar)
         path = tv_path(o, h, l, c, bool(self.tick)) if self.management or self.acct else ()
         seg = -1
+        if self.expired and self.pend != 0.0 and not self._rests():
+            self.pend = 0.0  # design 0038: no entry from an expiry until the next contract is held
         if self.pend != 0.0 and not self._rests():
             side = self.pend
             held = self.qty != 0.0
-            closed = self.qty == 0.0 or self._close(o, REVERSE, out, *self._w(w_open))
+            closed = self.qty == 0.0 or self._close(o_close, REVERSE, out, *self._w(w_open))
             if self.acct and held and closed:  # design 0037: a breach on the closing leg cancels the new leg (D5)
-                self._post_fill(o)
+                self._post_fill(o_close)
             if self.acct and closed and self.qty == 0.0 and (self.pend == 0.0 or self._refuse_entry(t_acct)):
                 self.pend = 0.0
             elif closed and self.qty == 0.0:
@@ -4467,6 +4755,8 @@ class Broker:
         elif self.pend != 0.0 and self.qty == 0.0:  # a resting entry: a limit, a stop or a stop-limit
             side = self.pend
             raw = self._rest_fill(o, h, l)
+            if self.expired:
+                raw = NAN  # design 0038: it rests, and fills only once the next contract is held
             if self.acct and not _isnan(raw) and self._refuse_entry(t_acct):
                 raw = NAN  # design 0037: it stays resting, and fills only once entries are allowed again
             w = w_open if raw == o else w_bar  # at the open on a gap (the open reference), else the bar's volume
@@ -4478,8 +4768,8 @@ class Broker:
                 else:
                     start = raw  # its position exists from the limit on: the level's path starts there
         elif self.pend_exit and self.qty != 0.0:
-            if self._close(o, REST if resting else EXIT, out, *self._w(w_open)) and self.acct:
-                self._post_fill(o)
+            if self._close(o_close, REST if resting else EXIT, out, *self._w(w_open)) and self.acct:
+                self._post_fill(o_close)
             u_open = self.qty
         elif self.qty != 0.0 and self.acct:  # design 0037: the brackets with the account level on the path
             brackets = True

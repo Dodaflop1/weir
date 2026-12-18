@@ -385,7 +385,11 @@ class IR:
         with an event input (design 0023) IR 17 (each unless it has a feature
         of IR 19 to 23), each with declaration lines, whatever else it has.
         A strategy with account rules (design 0037, phase 2) is IR 25,
-        whatever else it has."""
+        whatever else it has. A broker that rolls futures (design 0038,
+        phase 2) has no IR version yet: its text is phase 3's."""
+        if any(n.op == "broker" and engine_py.broker_roll(n.params) for n in self.walk()):
+            raise ValueError("a broker that rolls futures (design 0038) has no IR text yet: saved programs and the "
+                             "Rust engine are the design's phase 3")
         if self.account_rules:
             lines = [f"weir-ir {ACCOUNT_RULES_IR_VERSION}", *self.declarations()]
         elif self.cost_series:
@@ -1490,11 +1494,6 @@ class Signal:
                             f"`{self._decorator}(futures=weir.futures.Futures(weir.futures.NQ, bar=\"1h\"))`")
         return None
 
-    def _refuse_futures_live(self) -> None:
-        if self.futures is not None:
-            from .futures import NOT_YET
-            raise NotImplementedError(f"`{self.name}` trades a futures chain, which doesn't run live yet: {NOT_YET}")
-
     def with_futures(self, futures):
         """The same rules on another futures chain (design 0038, §5.1): ``momentum.with_futures(Futures(MNQ,
         bar="1h"))`` recompiles with that spec, so every size and P&L uses its point value."""
@@ -1898,8 +1897,17 @@ class Signal:
             res.attrs["restated"] = True
         return res
 
-    def live(self, *, universe=None, engine: str | None = None, clock=None):
+    def _live_inner(self, clock):
+        """The Python engine's live signal a futures chain feeds (``weir.futures.LiveChain``)."""
+        return LiveSignal(self, self._program(None).stream(), clock)
+
+    def live(self, *, universe=None, engine: str | None = None, clock=None, contracts=None):
         """A streaming instance: call ``.update(...)`` once per tick, O(1) work per call.
+
+        A futures program (design 0038) runs live on contract bars:
+        ``live.update(t, bars={"NQZ26": {...}, "NQH27": {...}})``, with the
+        spec's contract table (``contracts=`` gives another); see
+        :class:`weir.futures.LiveChain`.
 
         With ``universe=[...]``, a live panel on many instruments (design
         0004, D6): ``update(t, {instrument: row})`` takes one cross-section,
@@ -1916,7 +1924,11 @@ class Signal:
         function returning the time now (seconds since the epoch, as
         ``time.time``, the default, or a datetime); an ``update(t)`` it says
         came before the row's end warns W0919, once."""
-        self._refuse_futures_live()
+        if self.futures is not None:
+            if universe is not None:
+                raise ValueError(f"`{self.name}` trades one futures chain: a live panel isn't supported")
+            from . import futures
+            return futures.live(self, engine, clock, contracts)
         program = self._program(_engine(engine, self.ir))
         if universe is not None:
             from .live import LivePanel
