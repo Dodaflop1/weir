@@ -418,6 +418,23 @@ class DeflatedSharpeUnderOverlap(unittest.TestCase):
                 self.assertGreater(p1 / reps, 0.2)
 
 
+    @unittest.skipUnless(SLOW, "p_max against sweep length: WEIR_SLOW=1")
+    def test_no_edge_rate_by_length(self):
+        """p_max at block 3H, H = 20, on sweeps of 1,000, 2,000 and 5,000 periods:
+        how its rate moves with more data (design 0030 §14). Printed; each must stay
+        within three standard errors of the documented 8%."""
+        H, reps = 20, 400
+        for T in (1000, 2000, 5000):
+            rng = np.random.default_rng(40 + T)
+            hits = 0
+            for _ in range(reps):
+                R = no_edge_ics(rng, T, 30, H, windows=(5, 10, 20, 40, 60, 80, 100, 120, 160, 200), sources=1)
+                hits += deflated_sharpe(R, draws=1000, block=ov._overlap_block(H), seed=1)["p_max"] < 0.05
+            print(f"\n  H={H}, T={T}: p_max at block {ov._overlap_block(H)} {hits / reps:.1%}", end="")
+            with self.subTest(T=T):
+                self.assertLessEqual(hits / reps, tolerance(0.08, reps))
+
+
 # ------------------------------------------------------------------ the sweep and W0977
 
 

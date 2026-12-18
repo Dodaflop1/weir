@@ -214,8 +214,10 @@ def _overlap_ratio(x, horizon: int) -> tuple[float, str]:
 
 def _overlap_block(horizon) -> int:
     """The multiplier block for statistics on a score of this horizon: three
-    horizons (design 0030 §14: the smallest multiple of the horizon whose
-    max-statistic p-value held its rate on no-edge scores). 1 without one."""
+    horizons. 1 without one. On no-edge overlapping scores the max-statistic
+    p-value then reads about 8% (6–10%) at a nominal 5%; no longer block
+    does better, as fewer blocks leave the multiplier's null too narrow
+    (design 0030 §14)."""
     h = _check_horizon(horizon)
     return 1 if h is None or h == 1 else 3 * h
 
@@ -850,7 +852,8 @@ def ic_series(fwd, method: str = "spearman", *, horizon=None, overlap: str = "ha
     score's Sharpe ratio a Hansen–Hodrick interval, its walk-forward trains
     only on the periods known at each window's start, PBO leaves the
     periods next to its block boundaries out, and DSR's multiplier draws
-    come in blocks of three horizons. ``overlap``: ``"hansen_hodrick"`` (the
+    come in blocks of three horizons (where ``p_max`` reads about 8% at a
+    nominal 5%, not 5%: design 0030 §14). ``overlap``: ``"hansen_hodrick"`` (the
     default), ``"skip"`` (the sweep's row, Sharpe ratio and interval, from every
     ``horizon``-th period only) or ``"iid"`` (the interval as if the periods were independent, which
     warns W0977). Without a horizon a sweep warns W0977 and uses the

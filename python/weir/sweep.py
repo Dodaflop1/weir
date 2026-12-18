@@ -1791,7 +1791,10 @@ class SweepResult:
         """``weir.research.deflated_sharpe`` on the settings' returns (D7–D9).
         For a score with a horizon (design 0030 D12), ``block`` defaults to
         three horizons, so ``p_max``, ``n_eff`` and ``dsr_serial`` read the
-        overlap of its periods; ``dsr`` stays the published, i.i.d. one."""
+        overlap of its periods; ``dsr`` stays the published, i.i.d. one.
+        Under overlap ``p_max`` reads about 8% (6–10%) at a nominal 5% on
+        no-edge settings, against 40–60% at ``block=1``, and ``dsr_serial`` is
+        the conservative reading (design 0030 §14)."""
         from .overfitting import _overlap_block, deflated_sharpe
         if self.horizon is not None:
             kw.setdefault("block", _overlap_block(self.horizon))
