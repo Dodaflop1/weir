@@ -274,16 +274,65 @@ def _no_gaps(index, step) -> bool:
 
 
 # ----------------------------------------------------------------------------- the report
-class _Programs:
-    """``make`` for the sweeps: a stress name (and a run of the control) -> its program (and its entry column)."""
+def _importable(strategy):
+    """``(module, qualname)`` where ``strategy`` is defined at the top level of a module, else None."""
+    import sys
+    fn = strategy.fn
+    mod, qual = getattr(fn, "__module__", None), getattr(fn, "__qualname__", "")
+    if mod is None or "<locals>" in qual or mod not in sys.modules:
+        return None
+    obj = sys.modules[mod]
+    for part in qual.split("."):
+        obj = getattr(obj, part, None)
+    return (mod, qual) if obj is strategy else None
 
-    def __init__(self, programs, columns=None):
-        self.programs, self.columns = programs, columns
+
+class _Programs:
+    """``make`` for the sweeps: a stress name (and a run of the control) -> its program (and its entry column).
+
+    ``recipes``: stress name -> (the costs multiplier, whether it is the control's ``with_entries()`` probe).
+    Forked and threaded workers use the programs built here. A program can't be pickled (its function is
+    replaced by the strategy at its module's top level), so a spawned worker (the default on Windows and macOS)
+    gets the strategy's module and name and rebuilds each program from the recipe: ``_stressed(costs_x=k)``,
+    then ``with_entries()``, the same programs bit for bit (checked by their text)."""
+
+    def __init__(self, strategy, recipes, programs=None, columns=None):
+        self.strategy, self.recipes, self.columns = strategy, recipes, columns
+        self.programs = dict(programs or {})
+
+    def _program(self, stress):
+        prog = self.programs.get(stress)
+        if prog is None:
+            k, probe = self.recipes[stress]
+            prog = self.strategy if k == 1.0 else self.strategy._stressed(costs_x=k)
+            prog = prog.with_entries() if probe else prog
+            self.programs[stress] = prog
+        return prog
 
     def __call__(self, stress, run=None):
+        prog = self._program(stress)
         if run is None:
-            return self.programs[stress]
-        return self.programs[stress], {self.programs[stress].ENTRY_INPUT: self.columns[run]}
+            return prog
+        return prog, {prog.ENTRY_INPUT: self.columns[run]}
+
+    def __getstate__(self):
+        ref = _importable(self.strategy)
+        if ref is None:
+            raise TypeError(f"`{self.strategy.name}` isn't defined at the top level of a module, so worker processes "
+                            "started with spawn can't import it: define it at a module's top level, or run "
+                            "fragility() with workers=1 or workers=\"threads:n\"")
+        return {"ref": ref, "text": self.strategy.ir.to_text(), "recipes": self.recipes, "columns": self.columns}
+
+    def __setstate__(self, state):
+        import importlib
+        mod, qual = state["ref"]
+        obj = importlib.import_module(mod)
+        for part in qual.split("."):
+            obj = getattr(obj, part)
+        if obj.ir.to_text() != state["text"]:
+            raise RuntimeError(f"`{qual}` in module {mod!r} compiles to another program in this worker process than "
+                               "in the parent: was the module edited while the report ran?")
+        self.strategy, self.recipes, self.columns, self.programs = obj, state["recipes"], state["columns"], {}
 
 
 class FragilityReport:
@@ -454,8 +503,8 @@ def _data_inputs(strategy) -> list:
 def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 252, freq: str | None = "B",
               delay: int = 1, costs=(2, 3), worst_fill: bool = True, shifts=(1 / 3, 2 / 3), drop_best=(1, 3),
               max_participation: float | None = 0.10, impact: float = 0.0, combined: bool = True, control: int = 0,
-              seed: int = 0, start: int = 0, aggregate: dict | None = None, workers=None, engine: str | None = None,
-              **cols) -> FragilityReport:
+              seed: int = 0, start: int = 0, aggregate: dict | None = None, workers=None,
+              start_method: str | None = None, engine: str | None = None, **cols) -> FragilityReport:
     """Rerun ``strategy`` under small, realistic stresses and say which ones break it (design 0026).
 
     ``strategy``: a ``@strategy``, one instrument or a panel with sleeves (portfolios, signals, futures
@@ -484,7 +533,9 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
     ``control=R`` (default 0) runs ``weir.research.random_entry_control`` under the baseline and every stress
     that changes the program or drops trades, with the same ``R`` random entry columns (from ``seed``, after
     ``start``) for every row: the baseline row equals ``random_entry_control(strategy, data, runs=R, seed=,
-    start=)``. ``workers`` and ``engine`` go to ``weir.sweep``.
+    start=)``. ``workers``, ``start_method`` and ``engine`` go to ``weir.sweep``; under ``"spawn"`` (the
+    default on Windows and macOS) the strategy must be defined at a module's top level, since each worker imports
+    it and rebuilds the stressed programs.
 
     Warnings: W0923 (once, listing every stress not run or with no effect), W0924 (``shift_0`` doesn't
     reproduce ``data``'s backtest), one W0910 naming every ruined row, W0908 with ``control=`` on a setting
@@ -526,8 +577,10 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
         name = f"delay_{int(delay)}"
         order.append(name)
         status[name], notes[name] = STATUS_NOT_RUN, NEEDS_DELAY
+    mult = {"baseline": 1.0}
     for k in multipliers:
         name = costs_name(k)
+        mult[name] = k
         order.append(name)
         try:
             programs[name] = strategy._stressed(costs_x=k)
@@ -550,9 +603,9 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
         warnings.simplefilter("always")
         # the rows that change the program, as one sweep (design 0026, D11)
         names = [n for n in order if status[n] == STATUS_RAN]
-        make = _Programs(programs)
+        make = _Programs(strategy, {n: (mult[n], False) for n in names}, programs)
         sw = sweep(make, data, settings=[{"stress": n} for n in names], periods=periods, freq=freq,
-                   workers=workers, engine=engine, columns=cols, keep=0)
+                   workers=workers, start_method=start_method, engine=engine, columns=cols, keep=0)
         stats: dict = {}
         for i, n in enumerate(names):
             r = sw.table.iloc[i]
@@ -578,8 +631,9 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
                 if n not in rebuilt:
                     status[n], notes[n] = STATUS_NOT_RUN, why.get(n, why.get("*", "not run"))
                     continue
-                s1 = sweep(_Programs({"baseline": strategy}), rebuilt[n], settings=[{"stress": "baseline"}],
-                           periods=periods, freq=freq, workers=1, engine=engine, keep=0)
+                one = _Programs(strategy, {"baseline": (1.0, False)}, {"baseline": strategy})
+                s1 = sweep(one, rebuilt[n], settings=[{"stress": "baseline"}], periods=periods, freq=freq,
+                           workers=1, engine=engine, keep=0)
                 r = s1.table.iloc[0]
                 if isinstance(r["error"], str):
                     status[n], notes[n] = STATUS_NOT_RUN, r["error"]
@@ -624,9 +678,10 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
             stressed = [n for n in order if n.startswith("costs_x") and status[n] == STATUS_RAN]
             if stressed:
                 probes = {n: programs[n].with_entries() for n in stressed}
-                sc = sweep(_Programs(probes, columns), data,
+                sc = sweep(_Programs(strategy, {n: (mult[n], True) for n in stressed}, probes, columns), data,
                            settings=[{"stress": n, "run": j} for n in stressed for j in range(control)],
-                           periods=periods, freq=freq, workers=workers, engine=engine, columns=cols, keep=0)
+                           periods=periods, freq=freq, workers=workers, start_method=start_method, engine=engine,
+                           columns=cols, keep=0)
                 sh = sc.table["sharpe"].to_numpy(dtype=float)
                 for i, n in enumerate(stressed):
                     runs[n] = sh[i * control:(i + 1) * control]

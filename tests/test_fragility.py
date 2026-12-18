@@ -91,6 +91,12 @@ def ema_cross(costs=None, size=None, name="cross"):
     return s
 
 
+@strategy(name="cross", size=percent_of_equity(100), costs=Costs(commission_pct=0.02, slippage=0.005))
+def cross(open: Price, high: Price, low: Price, close: Price) -> Orders:
+    """ema_cross() at a module's top level: a worker started with spawn imports it."""
+    return Orders(entry=where(ema(close, 12) > ema(close, 48), 1.0, -1.0), when_in_position="reverse")
+
+
 def from_column(size=None, costs=None):
     """Entries and exits read from the data (hand cases)."""
     @strategy(size=size or units(1), costs=costs or Costs())
@@ -349,7 +355,8 @@ class DropBest(unittest.TestCase):
         e, st = fr.without_best(res, 0, 365, "D")
         self.assertTrue(same(e, res.equity))
         ref = res.stats(365, "D")
-        self.assertEqual({k: v for k, v in st.items() if k != "halves"}, {k: v for k, v in ref.items() if k != "halves"})
+        self.assertEqual({k: v for k, v in st.items() if k != "halves"},
+                         {k: v for k, v in ref.items() if k != "halves"})
 
     def test_compounding_is_multiplicative(self):
         """(The planted bug "subtracting the money under compounding" gives 100, 111, 123.1.)"""
@@ -688,14 +695,40 @@ class Machinery(unittest.TestCase):
             self.assertEqual(rep.program("costs_x2").costs, ema_cross().costs._scaled(2))
 
     def test_workers_and_engines(self):
+        """The same table with 1 and 2 workers (forked on Linux, spawned on Windows and macOS) and on both
+        engines."""
         kw = dict(base=self.m, periods=365, freq="D", control=6, seed=3)
-        one = quiet(fragility, ema_cross(), self.bars, workers=1, **kw).table
-        two = quiet(fragility, ema_cross(), self.bars, workers=2, **kw).table
+        one = quiet(fragility, cross, self.bars, workers=1, **kw).table
+        two = quiet(fragility, cross, self.bars, workers=2, **kw).table
         pd.testing.assert_frame_equal(one, two)
         if "rust" in ENGINES:
-            py = quiet(fragility, ema_cross(), self.bars, workers=1, engine="python", **kw).table
-            rs = quiet(fragility, ema_cross(), self.bars, workers=1, engine="rust", **kw).table
+            py = quiet(fragility, cross, self.bars, workers=1, engine="python", **kw).table
+            rs = quiet(fragility, cross, self.bars, workers=1, engine="rust", **kw).table
             pd.testing.assert_frame_equal(py, rs)
+
+    def test_spawned_workers(self):
+        """Under start_method="spawn" (forced here, the default on Windows and macOS) a top-level strategy runs:
+        each worker imports it and rebuilds the stressed programs and the control's probes, with the same table as
+        one worker. A strategy built inside a function can't be imported there, and the error says what to do."""
+        kw = dict(periods=365, freq="D", control=4, seed=5, drop_best=(1,))
+        one = quiet(fragility, cross, self.bars, workers=1, **kw).table
+        spawned = quiet(fragility, cross, self.bars, workers=2, start_method="spawn", **kw).table
+        pd.testing.assert_frame_equal(one, spawned)
+        with self.assertRaisesRegex(TypeError, "top level of a module"):
+            quiet(fragility, ema_cross(), self.bars, workers=2, start_method="spawn", **kw)
+        self.assertEqual(quiet(fragility, ema_cross(), self.bars, workers="threads:2", **kw).table.at[
+            "costs_x2", "sharpe"], one.at["costs_x2", "sharpe"])
+
+    def test_programs_pickle_as_a_recipe(self):
+        import pickle
+        p = fr._Programs(cross, {"baseline": (1.0, False), "costs_x3": (3.0, True)},
+                         columns=[np.zeros(len(self.bars))])
+        q = pickle.loads(pickle.dumps(p))
+        self.assertIs(q("baseline"), cross)
+        self.assertEqual(q("costs_x3").ir.to_text(), cross._stressed(costs_x=3).with_entries().ir.to_text())
+        self.assertEqual(list(q("costs_x3", 0)[1]), [cross.ENTRY_INPUT])
+        with self.assertRaisesRegex(TypeError, "top level of a module"):
+            pickle.dumps(fr._Programs(ema_cross(), {"baseline": (1.0, False)}))
 
     def test_baseline_control_is_random_entry_control(self):
         s = ema_cross()
