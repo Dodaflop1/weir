@@ -1849,8 +1849,11 @@ class SweepResult:
         boundary close, as a fraction of equity (§4.5). The picks are rerun
         alone to read their holdings, once each. A number or a function
         ``(k, old, new, boundary)`` is used as given, and None charges nothing,
-        as in ``weir.research.walk_forward``. A signal has no holdings: its
-        default is None, and ``"holdings"`` is refused.
+        as in ``weir.research.walk_forward``. A signal's outputs are scores,
+        not returns: its walk-forward runs with ``score=True`` and the
+        score's ``overlap``, so its ``stats`` are the table's row for the
+        spliced scores, never a compounded equity curve, and it charges no
+        switching cost (a score has no equity: anything but None is refused).
 
         The result says which was used: ``switch_cost_model`` is
         ``"holdings"``, ``"given"`` or ``"none"``. With holdings, ``windows``
@@ -1865,15 +1868,18 @@ class SweepResult:
         kw.setdefault("periods", self.periods)
         if self.horizon is not None:
             kw.setdefault("horizon", self.horizon)  # design 0030 D9: train only on the periods known at the start
+        if self.kind == "signal":  # scores, not returns (design 0030 §15): nothing to compound, no equity to charge
+            if switch_cost is not _DEFAULT and switch_cost is not None:
+                raise ValueError("switch_cost: a signal's outputs are scores, which have no equity to charge a "
+                                 "switching cost to; give None")
+            kw.setdefault("overlap", self.overlap)
+            return walk_forward(R, train=train, test=test, min_trades=min_trades, score=True, **kw)
         if switch_cost is _DEFAULT:
-            switch_cost = None if self.kind == "signal" else "holdings"  # a signal holds nothing
+            switch_cost = "holdings"
         if isinstance(switch_cost, str):
             if switch_cost != "holdings":
                 raise ValueError(f"switch_cost={switch_cost!r}: give \"holdings\", a fraction of equity, a function "
                                  f"(k, old, new, boundary) -> fraction, or None")
-            if self.kind == "signal":
-                raise ValueError("switch_cost=\"holdings\": a signal holds nothing; give its switching cost as a "
-                                 "fraction of equity or a function, or None")
             switch_cost = _SwitchCost(self)
             model = "holdings"
         else:
@@ -2061,6 +2067,8 @@ class SweepResult:
                 out["walk_forward_picks"] = wf["picks"]
                 out["walk_forward_switch_cost"] = wf["switch_cost_model"]
                 out["walk_forward_switch_costs"] = float(wf["windows"]["switch_cost"].sum())
+                if wf["kind"] == "score":
+                    out["walk_forward_score_mean"] = wf["stats"]["score_mean"]
             except ValueError as e:
                 notes.append(f"walk_forward: {e}")
         if control_runs:

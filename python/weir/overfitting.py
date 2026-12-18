@@ -603,7 +603,7 @@ def _is_duration(x) -> bool:
 
 def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe", min_trades: int = 0,
                  trades=None, switch_cost=None, first_test=None, reference=None, periods: int = 252,
-                 horizon=None) -> dict:
+                 horizon=None, score: bool = False, overlap: str = "hansen_hodrick") -> dict:
     """Walk-forward selection on a returns matrix (design 0017 D11).
 
     ``train`` and ``test`` are durations (``"365D"``, a ``Timedelta``; the
@@ -650,6 +650,22 @@ def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe"
     (Hansen–Hodrick, as a sweep's table). None, the default, purges
     nothing, as before.
 
+    ``score=True``: the matrix holds a score per period (an IC from
+    :func:`ic_series`, or a score function of your own), not returns. The
+    picks and ``windows`` are as above, but nothing is compounded: there is
+    no equity curve, and ``stats`` is the sweep table's row for the spliced
+    series (``sharpe``, the information ratio for an IC, its interval,
+    ``score_mean``, the mean out-of-sample score, and ``periods``). A pick's
+    NaN scores stay NaN in ``returns`` and are left out of ``stats``, as in
+    the table, and so do the periods NaN in every column, which the spliced
+    series keeps in place: its periods are the input's, by position, so a
+    horizon's lags and ``"skip"``'s stride read them as the table does. A
+    cash window scores 0, or NaN where no setting has a score. ``overlap`` (``"hansen_hodrick"``,
+    ``"skip"`` or ``"iid"``, as :func:`ic_series`) chooses the interval with a
+    ``horizon``. A switching cost is a fraction of equity, which a score
+    doesn't have, so ``switch_cost`` must be None. ``kind`` in the result is
+    ``"score"`` or ``"returns"`` (design 0030 §15).
+
     No lookahead: the selection for a window reads its training rows only,
     and window boundaries are set from the first period, never the last, so
     truncating the data leaves every earlier out-of-sample return unchanged.
@@ -662,9 +678,21 @@ def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe"
         raise ValueError(f"switch_cost={switch_cost!r}: a cost from holdings needs the settings' runs, so it is "
                          "SweepResult.walk_forward's; here give a fraction of equity, a function "
                          "(k, old, new, boundary) -> fraction, or None")
+    if overlap not in OVERLAPS:
+        raise ValueError(f"overlap= must be one of {', '.join(map(repr, OVERLAPS))}, not {overlap!r}")
+    if not score and overlap != "hansen_hodrick":
+        raise ValueError("overlap= is for scores: give score=True")
+    if score and switch_cost is not None:
+        raise ValueError("switch_cost: a switching cost is a fraction of equity, and a score has no equity; "
+                         "give switch_cost=None with score=True")
     R, labels, index, kept = _matrix(returns, mask=True)
     T, N = R.shape
     h = _check_horizon(horizon)
+    if score and overlap == "skip" and h is None:
+        raise ValueError("overlap=\"skip\" scores every horizon-th period: it needs horizon=")
+    # a score's own values on the input's whole timeline, NaN kept (R reads NaN as 0 and drops the periods NaN in
+    # every column): its out-of-sample series keeps every period by position, as the table does (design 0030 §15)
+    raw, full_index = _raw(returns) if score else (None, None)
     pos = np.flatnonzero(kept)  # each kept row's position among the input's periods: a horizon counts those
     if len(set(map(repr, labels))) != len(labels):
         raise ValueError("walk_forward needs unique column labels")
@@ -753,9 +781,14 @@ def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe"
             # the pick must exist by the end of the period before a, so t < a - horizon (in input periods)
             hi = a if h is None else max(lo, int(np.searchsorted(pos, pos[a] - h, "left")))
             pick, train_sr = choose(lo, hi)
-            r = R[a:b, pick].copy() if pick is not None else np.zeros(b - a)
+            if score:  # the test span on the input's timeline: the periods dropped inside it come back as NaN
+                fa, fb = int(pos[a]), (int(pos[b]) if b < T else int(pos[b - 1]) + 1)
+                r = (raw[fa:fb, pick].copy() if pick is not None
+                     else np.where(np.isnan(raw[fa:fb]).all(axis=1), np.nan, 0.0))  # cash: 0 where any scored
+            else:
+                r = R[a:b, pick].copy() if pick is not None else np.zeros(b - a)
             cost = 0.0
-            if k > 0 and pick != prev:
+            if k > 0 and pick != prev and not score:  # a score has no cost, and (1 + s) - 1 would round it
                 if callable(switch_cost):
                     cost = float(switch_cost(k, None if prev is None else labels[prev],
                                              None if pick is None else labels[pick], index[a]))
@@ -776,7 +809,7 @@ def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe"
             })
             if h is not None:
                 rows[-1]["purged_periods"] = a - max(lo, hi)
-            out_idx.append(index[a:b])
+            out_idx.append(full_index[fa:fb] if score else index[a:b])
             out_ret.append(r)
             prev, k = pick, k + 1
         s = e
@@ -784,15 +817,46 @@ def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe"
         raise ValueError("no test window: the first training window covers all the data")
     oos = pd.Series(np.concatenate(out_ret), index=out_idx[0].append(out_idx[1:]) if len(out_idx) > 1 else out_idx[0],
                     name="walk_forward")
-    equity = np.concatenate([[1.0], np.cumprod(1.0 + oos.to_numpy())])
     windows = pd.DataFrame(rows)
     picks = windows["pick"].dropna()
+    if score:
+        return {"returns": oos, "windows": windows, "stats": _score_wf_stats(oos, periods, h, overlap),
+                "picks": int(picks.map(repr).nunique()), "cash_windows": int(windows["pick"].isna().sum()),
+                "switch_cost_model": "none", "kind": "score"}
+    equity = np.concatenate([[1.0], np.cumprod(1.0 + oos.to_numpy())])
     st = _stats(pd.Series(equity), [], capital=1.0, periods=periods, freq=None)
     if h is not None and h > 1:
         _overlap_interval(st, pd.Series(equity).pct_change().dropna().to_numpy(), h, periods)
     return {"returns": oos, "windows": windows, "stats": st,
             "picks": int(picks.map(repr).nunique()), "cash_windows": int(windows["pick"].isna().sum()),
-            "switch_cost_model": "none" if switch_cost is None else "given"}
+            "switch_cost_model": "none" if switch_cost is None else "given", "kind": "returns"}
+
+
+def _raw(returns) -> tuple:
+    """(X, index): the input as a T x N float64 matrix with every period,
+    NaN kept (``_matrix`` reads NaN as 0 and drops the periods NaN in every
+    column), and its index."""
+    import pandas as pd
+
+    if isinstance(returns, pd.Series):
+        returns = returns.to_frame()
+    if isinstance(returns, pd.DataFrame):
+        return np.asarray(returns.to_numpy(dtype=np.float64), dtype=np.float64), returns.index
+    X = np.asarray(returns, dtype=np.float64)
+    X = X[:, None] if X.ndim == 1 else X
+    return X, pd.RangeIndex(X.shape[0])
+
+
+def _score_wf_stats(oos, periods: int, horizon, overlap: str) -> dict:
+    """Walk-forward's ``stats`` for a score (design 0030 §15): the sweep
+    table's row for the spliced series, never an equity curve. Below two
+    horizons of periods the interval is NaN, with W0977."""
+    from .sweep import _score_short, _score_stats
+
+    if horizon is not None and horizon > 1 and overlap != "iid" and _score_short(oos, horizon, overlap):
+        warnings.warn(_short_score_warning(1, horizon, "walk-forward's out-of-sample series"), _weir_warning(),
+                      stacklevel=3)
+    return _score_stats(oos, periods, horizon, overlap)
 
 
 def _overlap_interval(st: dict, r, horizon: int, periods: int) -> None:
