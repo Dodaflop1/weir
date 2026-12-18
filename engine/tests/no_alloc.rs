@@ -995,7 +995,8 @@ fn chain_rows_do_not_allocate() {
         bars.push((hex(tok[0]), tok[1].parse().unwrap(),
                    [hex(tok[2]), hex(tok[3]), hex(tok[4]), hex(tok[5]), hex(tok[6])]));
     }
-    let mut rows: Vec<(f64, Vec<(usize, [f64; 5])>)> = Vec::new();
+    type Row = (f64, Vec<(usize, [f64; 5])>);
+    let mut rows: Vec<Row> = Vec::new();
     for (t, k, b) in bars {
         match rows.last_mut() {
             Some((lt, r)) if *lt == t => r.push((k, b)),

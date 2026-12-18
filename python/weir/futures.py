@@ -776,11 +776,16 @@ class ChainStage:
             w.f64(float(o))
             w.f64(float(k))
 
+    @staticmethod
+    def _whole(v, lo, hi) -> bool:
+        """Rust's `chain::whole`: a whole number in ``[lo, hi)`` as a snapshot writes one (never ``-0.0``)."""
+        return v == math.floor(v) and lo <= v < hi and not (v == 0.0 and math.copysign(1.0, v) < 0)
+
     def _load_roll(self, r, filled):
         if not r.bool():
             return None
         f = r.f64()
-        r.check(f == math.floor(f) and 0 <= f and f + 1 < len(self.names), "a chain's roll out of range")
+        r.check(self._whole(f, 0, len(self.names) - 1), "a chain's roll out of range")
         p = {"from": int(f), "to": int(f) + 1, "r": r.f64(), "row": r.f64(), "t": r.f64(), "known_at": r.f64(),
              "forced": r.bool()}
         code = r.u8()
@@ -788,6 +793,8 @@ class ChainStage:
         p["reason"] = self._REASONS[code]
         p["carried"] = r.f64()
         fill_row, fill_t = r.f64(), r.f64()
+        r.check(all(self._whole(v, 0, 2.0 ** 53) for v in (p["row"], p["carried"], fill_row)),
+                "a chain's roll out of range")
         p["row"], p["carried"] = int(p["row"]), int(p["carried"])
         if filled:
             p.update(fill_row=int(fill_row), fill_t=fill_t, effective=fill_t)
@@ -795,19 +802,25 @@ class ChainStage:
 
     def load(self, r) -> None:
         held, row, last_t = r.f64(), r.f64(), r.f64()
-        r.check(held == math.floor(held) and -1 <= held < len(self.names), "a chain's held contract out of range")
+        r.check(self._whole(held, -1, len(self.names)), "a chain's held contract out of range")
+        r.check(self._whole(row, -1, 2.0 ** 53), "a chain's row out of range")
         self.held, self.row = int(held), int(row)
         self.last_t = None if math.isnan(last_t) else last_t
         self.wanted, self.expire_next, self.expired = r.bool(), r.bool(), r.bool()
-        self.count = int(r.f64())
+        count = r.f64()
+        r.check(self._whole(count, 0, 2.0 ** 53), "a chain's count out of range")
+        self.count = int(count)
         if r.bool():
             close, sh, sn, partial = r.f64(), r.f64(), r.f64(), r.bool()
             self.acc = (self.sessions.first_closing_at_or_after(close), sh, sn, partial)
         else:
             self.acc = None
-        self.forced, self.deferred, self.carried = (int(r.f64()) for _ in range(3))
-        self.first_forced, self.first_deferred, self.first_carried = (
-            None if v < 0 else int(v) for v in (r.f64(), r.f64(), r.f64()))
+        counts = [r.f64() for _ in range(3)]
+        r.check(all(self._whole(v, 0, 2.0 ** 53) for v in counts), "a chain's counter out of range")
+        self.forced, self.deferred, self.carried = (int(v) for v in counts)
+        firsts = [r.f64() for _ in range(3)]
+        r.check(all(self._whole(v, -1, 2.0 ** 53) for v in firsts), "a chain's row out of range")
+        self.first_forced, self.first_deferred, self.first_carried = (None if v < 0 else int(v) for v in firsts)
         self.pending = self._load_roll(r, False)
         last = self._load_roll(r, True)
         self.rolls = [] if last is None else [last]

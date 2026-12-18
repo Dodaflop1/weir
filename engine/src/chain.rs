@@ -741,13 +741,13 @@ impl Stage {
     pub(crate) fn load(&mut self, spec: &ChainSpec, r: &mut Reader) -> Result<(), SnapshotError> {
         let n = spec.len() as f64;
         let held = r.f64()?;
-        r.check(held == held.floor() && (-1.0..n).contains(&held), "a chain's held contract out of range")?;
+        r.check(canonical(held, -1.0, n), "a chain's held contract out of range")?;
         let row = r.f64()?;
-        r.check(row == row.floor() && (-1.0..9_007_199_254_740_992.0).contains(&row), "a chain's row out of range")?;
+        r.check(canonical(row, -1.0, LIMIT), "a chain's row out of range")?;
         let last_t = r.f64()?;
         let (wanted, expire_next, expired) = (r.bool()?, r.bool()?, r.bool()?);
         let count = r.f64()?;
-        r.check(count == count.floor() && (0.0..9_007_199_254_740_992.0).contains(&count), "a chain's count out of range")?;
+        r.check(canonical(count, 0.0, LIMIT), "a chain's count out of range")?;
         let acc = if r.bool()? {
             let (s, sh, sn, partial) = (r.f64()?, r.f64()?, r.f64()?, r.bool()?);
             Some(Acc { s, sh, sn, partial })
@@ -757,13 +757,13 @@ impl Stage {
         let mut counts = [0u64; 3];
         for c in &mut counts {
             let v = r.f64()?;
-            r.check(v == v.floor() && (0.0..9_007_199_254_740_992.0).contains(&v), "a chain's counter out of range")?;
+            r.check(canonical(v, 0.0, LIMIT), "a chain's counter out of range")?;
             *c = v as u64;
         }
         let mut firsts = [0i64; 3];
         for c in &mut firsts {
             let v = r.f64()?;
-            r.check(v == v.floor() && (-1.0..9_007_199_254_740_992.0).contains(&v), "a chain's row out of range")?;
+            r.check(canonical(v, -1.0, LIMIT), "a chain's row out of range")?;
             *c = v as i64;
         }
         let pending = load_roll(r, spec)?;
@@ -778,6 +778,15 @@ impl Stage {
                            filled_now: false };
         Ok(())
     }
+}
+
+/// Below 2^53.
+const LIMIT: f64 = 9_007_199_254_740_992.0;
+
+/// A whole number in `[lo, hi)` as a snapshot writes one: a restored stage writes it back byte for byte, so `-0.0`
+/// (which would come back as `0.0`) is refused with every other value it couldn't have written.
+fn canonical(v: f64, lo: f64, hi: f64) -> bool {
+    v == v.floor() && v >= lo && v < hi && !(v == 0.0 && v.is_sign_negative())
 }
 
 fn save_roll(w: &mut Writer, p: Option<Roll>) {
@@ -804,7 +813,7 @@ fn load_roll(r: &mut Reader, spec: &ChainSpec) -> Result<Option<Roll>, SnapshotE
         return Ok(None);
     }
     let from = r.f64()?;
-    r.check(from == from.floor() && from >= 0.0 && from + 1.0 < spec.len() as f64, "a chain's roll out of range")?;
+    r.check(canonical(from, 0.0, spec.len() as f64 - 1.0), "a chain's roll out of range")?;
     let factor = r.f64()?;
     let decided_row = r.f64()?;
     let (decided, known_at, forced) = (r.f64()?, r.f64()?, r.bool()?);
@@ -814,7 +823,7 @@ fn load_roll(r: &mut Reader, spec: &ChainSpec) -> Result<Option<Roll>, SnapshotE
     let filled_row = r.f64()?;
     let filled = r.f64()?;
     for v in [decided_row, carried, filled_row] {
-        r.check(v == v.floor() && (0.0..9_007_199_254_740_992.0).contains(&v), "a chain's roll out of range")?;
+        r.check(canonical(v, 0.0, LIMIT), "a chain's roll out of range")?;
     }
     let from = from as usize;
     Ok(Some(Roll { from, to: from + 1, factor, decided_row: decided_row as u64, decided, known_at, forced,

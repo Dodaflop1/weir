@@ -547,6 +547,7 @@ The bullets below give each part as built, with what the build found.
   - `weir.load_state(program, state, contracts=table)` restores a snapshot from either engine on either engine. A snapshot taken between a roll's decision and its fill restores with the roll pending.
   - The broker's roll fields (the open trade's roll cash and count, the last close, the expiry flag) follow its account state in both engines.
   - Another contract table makes another program, so its snapshots are refused (`WrongProgramError`).
+  - Both engines refuse a whole-number field the writer can't have written, such as `-0.0`. Found by the Rust snapshot fuzz test: such a field restored and saved again gave other bytes.
 - **Sweeps.** The W0501 refusal is gone. A sweep lays out a futures program's inputs from the chain stage's rows, once per chain and rule (`weir.futures.sweep_layout`). Each setting gives the statistics its own `backtest(chain)` gives. A futures program's adjusting `actions` input is the chain's, not an event input a sweep must refuse. `fragility()` still refuses futures strategies, saying why: its data stresses aren't defined on a chain's contract bars.
 - **W0243.** `LiveChain.warmup(chain)` checks every contract of the chain against the live object's table: in it, with the same last trade and first notice. It refuses a mismatch with W0243 and its own reference page.
 - **The C ABI.** It adds:
