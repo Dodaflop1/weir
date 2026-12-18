@@ -673,6 +673,7 @@ class ChainStage:
         self.row += 1
         nan = math.nan
         roll, old_open = 1.0, nan
+        after_expiry = False  # design 0038, phase 2: a fill after an expiry, flagged for the broker (`_expire` 2)
         # 1. the fill of a pending roll, at the first row where both contracts have an open (§3.2)
         if self.pending is not None:
             ho = hb[0] if hb is not None else nan
@@ -683,6 +684,7 @@ class ChainStage:
                     raise ValueError(f"a roll decided at {_iso(p['t'])} is known at {_iso(p['known_at'])}, after "
                                      f"its fill bar at {_iso(t)}: the chain's bars are closer than bar={self.f.bar!r}")
                 old_open = ho if not self.expired else nan
+                after_expiry = self.expired
                 roll = p["r"]
                 p.update(fill_row=self.row, fill_t=t, effective=t)
                 self.rolls.append(p)
@@ -702,7 +704,7 @@ class ChainStage:
         nv = nb[4] if nb is not None else nan
         chain_volume = nan if (math.isnan(v) and math.isnan(nv)) else (0.0 if math.isnan(v) else v) + \
             (0.0 if math.isnan(nv) else nv)
-        expire = 1.0 if self.expire_next else 0.0
+        expire = 1.0 if self.expire_next else (2.0 if after_expiry else 0.0)
         if self.expire_next:
             self.expire_next, self.expired = False, True
         margin_close = c
@@ -955,6 +957,15 @@ def backtest(program, data, engine, cols):
 
 
 STAGE_COLUMNS = ("_roll", "_roll_old_open", "_expire")
+
+
+def fill_rows(frame) -> np.ndarray:
+    """The rows where a roll fills: a factor other than 1, the old contract's open given, or (after an expiry) the
+    next contract held from this row. A factor of exactly 1 (no carry) is a roll all the same."""
+    r = frame["_roll"].to_numpy(dtype=np.float64)
+    oo = frame["_roll_old_open"].to_numpy(dtype=np.float64)
+    ex = frame["_expire"].to_numpy(dtype=np.float64)
+    return np.flatnonzero((r != 1.0) | ~np.isnan(oo) | (ex == 2.0))
 LOG_COLUMNS = ("_roll", "_roll_old_open", "_contract", "_margin_close", "_expire", "_roll_known")
 
 
@@ -998,10 +1009,8 @@ def finish(program, res, r: StageRun) -> int:
     cost = bars["roll_cost"].to_numpy(dtype=np.float64)
     pos = bars["position"].to_numpy(dtype=np.float64)
     contract = frame["_contract"].to_numpy(dtype=np.float64).astype(np.int64)
-    roll = frame["_roll"].to_numpy(dtype=np.float64)
     rolled = ~np.isnan(old)
-    fill_rows = np.flatnonzero(roll != 1.0)
-    prev = {int(i): int(contract[i - 1]) if i > 0 else int(contract[i]) for i in fill_rows}
+    prev = {int(i): int(contract[i - 1]) if i > 0 else int(contract[i]) for i in fill_rows(frame)}
     legs = []
     for i in np.flatnonzero(rolled):
         q = float(pos[i - 1]) if i > 0 else 0.0  # the position held into the bar: a roll keeps its count
@@ -1087,7 +1096,15 @@ class LiveChain:
         import pandas as pd
         self.program, self._inner = program, inner
         f = program.futures
-        table = contracts if contracts is not None else f.spec.listing(calendar=f.calendar)
+        if contracts is None:
+            try:
+                table = f.spec.listing(calendar=f.calendar)
+            except ValueError as e:
+                raise ValueError(f"`{program.name}` live: the spec's default contract table (2000 to 2035) can't be "
+                                 f"built on its calendar ({e}); pass `live(contracts=table)`, e.g. "
+                                 f"`{f.spec.root}.listing(start, end, calendar=...)`") from None
+        else:
+            table = contracts
         if isinstance(table, dict):
             table = pd.DataFrame(table)
         self._table = table
@@ -1341,7 +1358,7 @@ def replay(program, frame, cols):
     import pandas as pd
     from .clock import to_us
     t = np.asarray(to_us(frame.index, "log"), dtype=np.float64)
-    fill = np.flatnonzero(frame["_roll"].to_numpy(dtype=np.float64) != 1.0)
+    fill = fill_rows(frame)
     actions = pd.DataFrame({
         "known_at": frame["_roll_known"].to_numpy(dtype=np.float64)[fill].astype(np.int64),
         "effective": t[fill], "split": np.ones(len(fill)), "cash": np.zeros(len(fill)),
@@ -1403,5 +1420,8 @@ def check_continuous(series, spec: Spec, *, start=None, end=None, calendar=None,
     return found
 
 
+from .orders import Margin  # noqa: E402  (design 0038, D7: `weir.futures.Margin.per_contract(...)`)
+
 __all__ = ["Spec", "NQ", "MNQ", "ES", "MES", "cme_equity_index_expiry", "Roll", "Futures", "Chain", "ChainStage",
+           "LiveChain", "Margin",
            "StageRun", "run", "check_continuous"]

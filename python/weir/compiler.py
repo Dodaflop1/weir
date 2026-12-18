@@ -1899,7 +1899,7 @@ class Signal:
 
     def _live_inner(self, clock):
         """The Python engine's live signal a futures chain feeds (``weir.futures.LiveChain``)."""
-        return LiveSignal(self, self._program("python").stream(), clock)
+        return LiveSignal(self, self._program(None).stream(), clock)
 
     def live(self, *, universe=None, engine: str | None = None, clock=None, contracts=None):
         """A streaming instance: call ``.update(...)`` once per tick, O(1) work per call.

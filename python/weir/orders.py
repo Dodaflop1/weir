@@ -1829,7 +1829,7 @@ class Strategy(Signal):
 
     def _live_inner(self, clock):
         """The Python engine's live strategy a futures chain feeds (``weir.futures.LiveChain``)."""
-        return LiveStrategy(self, self._program("python").stream(), clock)
+        return LiveStrategy(self, self._program(None).stream(), clock)
 
     def live(self, *, universe=None, engine: str | None = None, clock=None, contracts=None):
         """Per-bar intents and expected fills, one bar per ``update``.

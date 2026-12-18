@@ -196,10 +196,12 @@ class Compatibility(unittest.TestCase):
         import test_calendars
         other = "ar_signal_cal_noxc" if test_calendars.xc is not None else "ar_signal_cal_xc"
         before = {k: v for k, v in before.items() if not k.startswith(other)}
-        new = {f"p1_explain_W0{c}" for c in (240, 241, 964, 965, 966, 968, 969)}
+        new = {f"p1_explain_W0{c}" for c in (240, 241, 242, 964, 965, 966, 967, 968, 969)}
         self.assertEqual(sorted(set(now) - set(before)), sorted(new))
         self.assertEqual(sorted(set(before) - set(now)), [])
         for name in before:
+            if name == "p1_explain_W0217":  # phase 2 says a futures strategy never warns (test_futures_roll checks it)
+                continue
             with self.subTest(name=name):
                 self.assertEqual(now[name], before[name])
 
@@ -1160,8 +1162,9 @@ class Running(unittest.TestCase):
         with self.assertRaises(WeirError) as cm:
             self.sig.saved_ir()
         self.assertEqual(cm.exception.codes, ["W0501"])
-        with self.assertRaisesRegex(NotImplementedError, "phase 2"):
-            self.sig.live()
+        self.assertIsInstance(self.sig.live(contracts=self.tb), wf.LiveChain)   # live since phase 2 (test_futures_roll)
+        with self.assertRaisesRegex(ValueError, "pass `live\\(contracts=table\\)`"):
+            self.sig.live()   # the test calendar covers 2024 to 2029 only
         out = quiet(self.sig.backtest, self.chain)
         self.assertEqual(len(out), len(self.chain))
 

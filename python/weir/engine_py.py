@@ -3783,6 +3783,7 @@ class Broker:
         self.rolls = 0.0         # the open trade's rolls so far
         self.expired = False     # an `_expire` bar closed the contract: no entry fills until the next one is held
         self.last_c = NAN        # the last stepped close (an expiry with no bar fills there, §3.3)
+        self._fill_bar_roll = False
         if self.roll:
             at, self.r_arg = self.blocks[FLAG_ROLL]
             given, adv, rate, unit, order, fsum, off, mode = (float(x) for x in params[at:at + 8])
@@ -4006,7 +4007,7 @@ class Broker:
             self.expired = True
             if self.pend != 0.0 and not self._rests():
                 self.pend = 0.0
-        elif roll_r != 1.0:
+        elif self._fill_bar_roll:
             if not _isnan(o):
                 acct, self.acct = self.acct, False
                 try:
@@ -4638,6 +4639,12 @@ class Broker:
             out += [NAN, NAN, 0.0, 0.0]
             roll_r, old_open = args[self.r_arg], args[self.r_arg + 1]
             expire = args[self.r_arg + 2] == 1.0
+            # a roll's fill bar: a factor other than 1, the old contract's open, or the next contract held after an
+            # expiry (`_expire` 2); a factor of exactly 1 (no carry) still trades both legs
+            if args[self.r_arg + 2] == 2.0 or not _isnan(old_open):
+                self._fill_bar_roll = True
+            else:
+                self._fill_bar_roll = roll_r != 1.0
         self.exits = 0
         if _isnan(o) or _isnan(h) or _isnan(l) or _isnan(c):
             if self.roll:
@@ -4667,7 +4674,7 @@ class Broker:
         t_acct = NAN
         # design 0038, §4.1: on a roll's fill bar, a position still held is the old contract's, so what closes it at
         # this open (a pending exit, a reversal's closing leg, an account rule's flatten) fills at the old open
-        rolling = self.roll and roll_r != 1.0
+        rolling = self.roll and self._fill_bar_roll
         o_close = old_open if rolling and self.qty != 0.0 and not _isnan(old_open) else o
         if self.acct:  # design 0037, §3.2 step 0: the evaluation's start or a new day, then a forced flatten
             t_acct = args[self.a_arg]
