@@ -536,14 +536,19 @@ The bullets below give each part as built, with what the build found.
 - **Live.**
   - On Rust, `LiveChain` feeds each row's contract bars to `Stream::update_chain`. The program's outputs then go through the same Python live object as on the Python engine, so steps, intents, legs and the log are built by the same code.
   - The live object keeps checking the contract, the last trade and the grid in Python before anything changes. On Rust, the stage checks spacing and order itself.
+  - A refused row changes nothing, on either engine: the Python stage is restored from a copy, as Rust's is, and each contract's last bar, the bars for `live.chain` and the row's own open interest are kept only once the row is accepted. That open interest is known on the next trading date, after the row's end, so queuing it afterwards changes nothing the row reads. Found in review: a refused row left them behind, so the next valid row was refused on Python but not on Rust.
+  - A row must come after the last row accepted, whether or not it reached the program. Found in review: a row with only a far contract's bar didn't count, so the next row could go back in time.
+  - The Rust stream's open-interest queue grows as Python's does: `LiveChain` reserves more before a push would pass it, and `warmup` reserves the chain's whole table first. Found in review: 2,452 values were refused on Rust.
   - A strategy's splits memo is written to the real stream. Found in the build: the first Rust snapshot lacked it.
 - **Snapshots.**
   - After the splits memo, a futures stream writes tag 49, then:
     - the stage's state (held contract, row, last row's start, the rule's flags and counts, the session accumulating, the pending and last rolls, each contract's open interest);
     - each contract's last bar;
     - the open interest not yet known;
+    - the last row accepted, whether or not it reached the program;
+    - a strategy's position after the last row that reached the program (its first output), which labels the next fill bar's roll legs and a reversal's exit;
     - the last row's stage columns.
-  - Python's `ChainStage.save` and `LiveChain.save_chain` write the same bytes, which tests check at random rows on random chains.
+  - Python's `ChainStage.save` and `LiveChain.save_chain` write the same bytes, which tests check at random rows on random chains. A restore followed by a snapshot gives back the same bytes on both engines, and a live object restored on every bar, alternating engines, gives every step of an uninterrupted run bit for bit. Found in review: the position and Python's stage columns weren't kept, so the roll legs had quantity 0 after a restore between a decision and its fill.
   - `weir.load_state(program, state, contracts=table)` restores a snapshot from either engine on either engine. A snapshot taken between a roll's decision and its fill restores with the roll pending.
   - The broker's roll fields (the open trade's roll cash and count, the last close, the expiry flag) follow its account state in both engines.
   - Another contract table makes another program, so its snapshots are refused (`WrongProgramError`).

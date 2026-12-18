@@ -329,6 +329,9 @@ impl Program {
             action: vec![f64::NAN; width],
             row: [f64::NAN; 13],
             ran: false,
+            last_row: f64::NAN,
+            broker: self.inner.ir.ops.iter().any(|op| matches!(op, crate::ir::Op::Broker(_))),
+            position: f64::NAN,
         }))
     }
 }
@@ -353,6 +356,13 @@ pub(crate) struct ChainLive {
     action: Vec<f64>,
     row: [f64; 13],
     ran: bool,
+    /// The last row accepted, whether or not it reached the program (NaN before the first): a row must come after it.
+    last_row: f64,
+    /// Whether the program is a strategy, whose first output is its position.
+    broker: bool,
+    /// A strategy's position after the last row that reached the program (NaN before it, or without a broker): what
+    /// a live runner labels the next fill bar's roll legs with, so a snapshot carries it.
+    position: f64,
 }
 
 impl ChainLive {
@@ -369,6 +379,8 @@ impl ChainLive {
             w.u64(k as u64);
             w.f64(v);
         }
+        w.f64(self.last_row);
+        w.f64(self.position);
     }
 
     pub(crate) fn load(&mut self, spec: &ChainSpec, r: &mut Reader) -> Result<(), SnapshotError> {
@@ -388,6 +400,9 @@ impl ChainLive {
         if self.queue.len() > self.capacity {
             self.capacity = self.queue.len();
         }
+        self.last_row = r.f64()?;
+        r.check(self.last_row.is_nan() || self.last_row.is_finite(), "a chain's last row out of range")?;
+        self.position = r.f64()?;
         Ok(())
     }
 }
@@ -471,9 +486,9 @@ impl Stream {
                 spec.check_spacing(live.last_bar[k], t).map_err(|e| refuse(None, t, e))?;
             }
         }
-        let last_t = live.stage.last_t();
-        if !last_t.is_nan() && t <= last_t {
-            return Err(refuse(None, t, Refusal::NotAfterLast { last: last_t, t }));
+        // after the last row accepted, whether or not it reached the program (the stage's `last_t` is only those)
+        if !live.last_row.is_nan() && t <= live.last_row {
+            return Err(refuse(None, t, Refusal::NotAfterLast { last: live.last_row, t }));
         }
         let Some(sources) = live.sources.as_ref() else {
             return Err(TickError::ChainInput { input: usize::MAX });
@@ -498,6 +513,7 @@ impl Stream {
                 for &(k, _) in bars {
                     live.last_bar[k] = t;
                 }
+                live.last_row = t;
                 live.ran = false;
                 return Ok(false);
             }
@@ -554,6 +570,10 @@ impl Stream {
             }
             l.row = row;
             l.ran = true;
+            l.last_row = t;
+            if l.broker {
+                l.position = out[0];
+            }
         }
         Ok(true)
     }
@@ -592,6 +612,13 @@ impl Stream {
     pub fn chain_counts(&self) -> Option<[u64; 3]> {
         let c = &self.chain.as_deref()?.stage.core;
         Some([c.forced, c.deferred, c.carried])
+    }
+
+    /// The live chain's bookkeeping: the last row accepted (NaN before the first), a strategy's position after the
+    /// last row that reached the program (NaN otherwise), the open-interest values waiting and the room for them.
+    pub fn chain_live_state(&self) -> Option<[f64; 4]> {
+        let l = self.chain.as_deref()?;
+        Some([l.last_row, l.position, l.queue.len() as f64, l.capacity as f64])
     }
 
     pub(crate) fn snapshot_chain(&self, w: &mut Writer) {

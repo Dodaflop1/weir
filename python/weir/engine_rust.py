@@ -833,14 +833,17 @@ class RustStream:
 
     def chain_state(self) -> dict:
         """The chain after the last row: ``row`` (the stage's 13 columns), ``pending`` and ``last`` rolls
-        (``ROLL_FIELDS`` values, or None), ``filled_now``, ``counts`` (forced, deferred, carried) and ``held``."""
+        (``ROLL_FIELDS`` values, or None), ``filled_now``, ``counts`` (forced, deferred, carried), ``held``,
+        ``last_row`` (the last row accepted), ``position`` (a strategy's, after the last row that reached the
+        program), ``queued`` (open-interest values waiting) and ``capacity`` (the room for them)."""
         row, pend, last, counts = (ctypes.c_double * 13)(), (ctypes.c_double * ROLL_FIELDS)(), \
-            (ctypes.c_double * ROLL_FIELDS)(), (ctypes.c_double * 4)()
+            (ctypes.c_double * ROLL_FIELDS)(), (ctypes.c_double * 8)()
         mask = self._lib.weir_stream_chain_state(self._h, row, pend, last, counts)
         if mask < 0:
             raise ValueError("the stream's program doesn't trade a futures chain")
         return {"row": list(row), "pending": list(pend) if mask & 1 else None, "last": list(last) if mask & 2 else None,
-                "filled_now": bool(mask & 4), "counts": list(counts[:3]), "held": counts[3]}
+                "filled_now": bool(mask & 4), "counts": list(counts[:3]), "held": counts[3],
+                "last_row": counts[4], "position": counts[5], "queued": int(counts[6]), "capacity": int(counts[7])}
 
     def update(self, values) -> float:
         buf = self._buf

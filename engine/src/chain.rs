@@ -31,7 +31,8 @@ use crate::snapshot::{Reader, SnapshotError, Writer};
 const DAY_US: f64 = 86_400_000_000.0;
 /// The most contracts a chain section may list (the parser's bound).
 pub(crate) const MAX_CONTRACTS: usize = 1 << 16;
-/// The stage's columns, in order: what [`Stage::update`] returns for a row that reaches the program.
+/// The chain stage's columns, in order: what `Program::run_chain` and `Stream::chain_row` give for each row that
+/// reaches the program.
 pub const STAGE_COLUMNS: [&str; 13] = ["t", "open", "high", "low", "close", "volume", "chain_volume", "_roll",
                                        "_roll_old_open", "_contract", "_margin_close", "_expire", "_roll_known"];
 
@@ -475,11 +476,6 @@ impl Stage {
     /// The pending roll, if one is decided and not yet filled.
     pub(crate) fn pending(&self) -> Option<Roll> {
         self.core.pending
-    }
-
-    /// The last row's bar start (NaN before the first).
-    pub(crate) fn last_t(&self) -> f64 {
-        self.core.last_t
     }
 
     /// The contract held (None before the first row).

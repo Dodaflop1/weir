@@ -620,8 +620,9 @@ int weir_stream_open_interest(WeirStream *s, size_t contract, double known_at, d
 /* Room for `bars` contract bars per row (4 until then, at most 64 here) and `open_interest` waiting values (64). */
 int weir_stream_reserve_chain(WeirStream *s, size_t bars, size_t open_interest);
 /* After the last row: the stage's 13 columns of the last row that reached the program, the pending roll, the last
- * roll filled, and counts (forced, deferred, carried, the contract held). Returns a mask: 1 pending, 2 a roll
- * filled, 4 on the last row; -1 without a chain. */
+ * roll filled, and 8 counts: forced, deferred, carried, the contract held, the last row accepted (µs), a strategy's
+ * position after the last row that reached the program, the open-interest values waiting and the room for them.
+ * Returns a mask: 1 pending, 2 a roll filled, 4 on the last row; -1 without a chain. */
 int weir_stream_chain_state(const WeirStream *s, double *row, double *pending_roll, double *last_roll,
                             double *counts);
 

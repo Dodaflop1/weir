@@ -1171,7 +1171,7 @@ static size_t read_chain_golden(size_t n_out, size_t *rows) {
 
 static void futures_chain(void) {
     static double out[CH_OUT * CH_BARS], one[CH_OUT], cols[13 * CH_BARS], rolls[WEIR_ROLL_FIELDS * 8], counts[6];
-    static double st_row[13], pend[WEIR_ROLL_FIELDS], last[WEIR_ROLL_FIELDS], st_counts[4];
+    static double st_row[13], pend[WEIR_ROLL_FIELDS], last[WEIR_ROLL_FIELDS], st_counts[8];
     static double vals[5 * 8];
     size_t ks[8];
     char name[32];
@@ -1243,8 +1243,8 @@ static void futures_chain(void) {
     }
     CHECK(row == golden_rows, "%zu live rows", row);
     mask = weir_stream_chain_state(s, st_row, pend, last, st_counts);
-    CHECK(mask == 2 && same(st_row[0], ch_stage[golden_rows - 1][0]) && last[1] == 1.0 && st_counts[3] == 1.0,
-          "chain state %d", mask);
+    CHECK(mask == 2 && same(st_row[0], ch_stage[golden_rows - 1][0]) && last[1] == 1.0 && st_counts[3] == 1.0
+          && st_counts[4] == ch_t[n - 1] && st_counts[6] == 0.0, "chain state %d", mask);
     ks[0] = 0;
     CHECK(weir_stream_update_chain(s, ch_t[n - 1], ks, vals, 1, one, n_out, &ran) == WEIR_REJECTED,
           "a row that doesn't come after the last");

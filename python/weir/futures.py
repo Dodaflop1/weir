@@ -776,6 +776,23 @@ class ChainStage:
             w.f64(float(o))
             w.f64(float(k))
 
+    _STATE = ("last_t", "held", "wanted", "expire_next", "expired", "count", "acc", "row", "forced", "deferred",
+              "carried", "first_forced", "first_deferred", "first_carried")
+
+    def backup(self):
+        """What a live row may change, for ``restore`` when the row is refused: a refused row leaves the stage as it
+        was (Rust's `ChainLive` keeps a copy of its core the same way)."""
+        return ({n: getattr(self, n) for n in self._STATE}, None if self.pending is None else dict(self.pending),
+                list(self.rolls), self.rolls[-1].copy() if self.rolls else None, self.oi.copy(), self.oi_known.copy())
+
+    def restore(self, b) -> None:
+        state, pending, rolls, last, oi, known = b
+        for n, v in state.items():
+            setattr(self, n, v)
+        self.pending, self.rolls, self.oi, self.oi_known = pending, rolls, oi, known
+        if last is not None:
+            rolls[-1] = last
+
     @staticmethod
     def _whole(v, lo, hi) -> bool:
         """Rust's `chain::whole`: a whole number in ``[lo, hi)`` as a snapshot writes one (never ``-0.0``)."""
@@ -1388,8 +1405,11 @@ class LiveChain:
         self.stage = ChainStage(f, names, last, first)  # on the Rust engine, only for its calendar's sessions
         self._rust = engine is not None
         self._n_rolls = 0
+        self._max_bars = max(4, min(64, len(names)))
         if self._rust:
-            inner._stream.reserve_chain(max(4, min(64, len(names))), 1024)
+            inner._stream.reserve_chain(self._max_bars, 1024)
+        self._last_row = None        # the last row accepted, whether or not it reached the program
+        self._stage_row = None       # the stage's columns of the last row that reached the program
         self._last_bar = {}          # contract index -> its last bar's start (each contract's own spacing)
         self._oi = []                # open interest not yet visible: (known_at, sequence, contract, value)
         self._oi_seq = 0
@@ -1415,10 +1435,20 @@ class LiveChain:
             raise KeyError(f"{contract!r} isn't in the contract table")
         known = scalar_us(known_at, "known_at")
         if self._rust:
+            self._room(1)
             self._inner._stream.open_interest(self._index[contract], known, float(value))
         else:
             self._queue_oi(known, self._index[contract], float(value))
         self._oi_log.append({"contract": contract, "known_at": known, "open_interest": float(value)})
+
+    def _room(self, extra) -> None:
+        """Room in the Rust stream's open-interest queue for ``extra`` more values: it grows as the Python engine's
+        does, so both take the same pushes (the Rust stream refuses one past its reserve)."""
+        stream = self._inner._stream
+        st = stream.chain_state()
+        need = st["queued"] + extra
+        if need > st["capacity"]:
+            stream.reserve_chain(self._max_bars, max(need, 2 * st["capacity"]))
 
     def _queue_oi(self, known, k, value) -> None:
         import bisect
@@ -1454,8 +1484,9 @@ class LiveChain:
                 self.stage.check_spacing(self._last_bar[k], t, f"bars of {name}")
             oi = b.get("open_interest")
             out[k] = (vals, None if oi is None else float(oi))
-        if self.stage.last_t is not None and t <= self.stage.last_t:
-            raise ValueError(f"row at {_iso(t)} doesn't come after the last one ({_iso(self.stage.last_t)})")
+        # after the last row accepted, whether or not it reached the program (the stage's `last_t` is only those)
+        if self._last_row is not None and t <= self._last_row:
+            raise ValueError(f"row at {_iso(t)} doesn't come after the last one ({_iso(self._last_row)})")
         return out
 
     def update(self, t, *, bars):
@@ -1465,18 +1496,22 @@ class LiveChain:
         if self._rust:
             return self._update_rust(t, parsed)
         st = self.stage
-        for k, (vals, oi) in sorted(parsed.items()):
-            self._last_bar[k] = t
-            self._bars.append({"t": t, "contract": self._names[k], **dict(zip(RAW, vals)),
-                               "open_interest": math.nan if oi is None else oi})
-            if oi is not None and self.program.futures.roll.kind == "open_interest" and math.isfinite(oi):
-                self._queue_oi(st.oi_known_at(t), k, oi)   # a per-row column: known the next trading morning (W0965)
-        end = st.end(t)
-        while self._oi and self._oi[0][0] <= end:
-            known, _, k, v = self._oi.pop(0)
-            st.open_interest(known, k, v)
-        fills_before = len(st.rolls)
-        out = st.update(t, {k: vals for k, (vals, _) in parsed.items()})
+        backup = st.backup()
+        try:  # a refused row changes nothing: the stage is restored, and the rest is kept only once it's accepted
+            end = st.end(t)
+            visible = 0
+            for known, _, k, v in self._oi:
+                if known > end:
+                    break
+                st.open_interest(known, k, v)
+                visible += 1
+            fills_before = len(st.rolls)
+            out = st.update(t, {k: vals for k, (vals, _) in parsed.items()})
+        except BaseException:
+            st.restore(backup)
+            raise
+        del self._oi[:visible]
+        self._accept(t, parsed)
         if out is None:
             self.roll = self._roll_view(carried_only=True)
             return None
@@ -1484,6 +1519,7 @@ class LiveChain:
         if filled is not None and self._actions is not None:
             self._push_action(filled)
         out["_roll_known"] = filled["known_at"] if filled is not None else math.nan
+        self._stage_row = [float(out[c]) for c in STAGE_OUTPUTS]
         named = {}
         for n in self._inputs:
             if n in self._times:
@@ -1505,14 +1541,8 @@ class LiveChain:
         """One row on the Rust engine: the stage is `Stream::update_chain`'s, then the program's outputs go through
         the same Python live object as on the Python engine."""
         stream = self._inner._stream
-        for k, (vals, oi) in sorted(parsed.items()):
-            if oi is not None and self.program.futures.roll.kind == "open_interest" and math.isfinite(oi):
-                stream.open_interest(k, self.stage.oi_known_at(t), oi)  # a per-row column (W0965)
-        ran, outs = stream.update_chain(t, [(k, vals) for k, (vals, _) in sorted(parsed.items())])
-        for k, (vals, oi) in sorted(parsed.items()):
-            self._last_bar[k] = t
-            self._bars.append({"t": t, "contract": self._names[k], **dict(zip(RAW, vals)),
-                               "open_interest": math.nan if oi is None else oi})
+        ran, outs = stream.update_chain(t, [(k, vals) for k, (vals, _) in sorted(parsed.items())])  # or nothing
+        self._accept(t, parsed)
         st = stream.chain_state()
         self.roll = _roll_dict(self._names, st["pending"], carried_only=not ran)
         if not ran:
@@ -1539,6 +1569,24 @@ class LiveChain:
         if self._strategy:
             return self._step(res, out, filled)
         return res
+
+    def _accept(self, t, parsed) -> None:
+        """A row the stage accepted: each contract's last bar, the bars for ``chain``, and the row's own open
+        interest, queued only now so that a refused row leaves none behind. It's known at ``published`` on the next
+        trading date (W0965), after the row's end, so the row itself never reads it."""
+        per_row = self.program.futures.roll.kind == "open_interest"
+        for k, (vals, oi) in sorted(parsed.items()):
+            self._last_bar[k] = t
+            self._bars.append({"t": t, "contract": self._names[k], **dict(zip(RAW, vals)),
+                               "open_interest": math.nan if oi is None else oi})
+            if oi is not None and per_row and math.isfinite(oi):
+                known = self.stage.oi_known_at(t)
+                if self._rust:
+                    self._room(1)
+                    self._inner._stream.open_interest(k, known, oi)
+                else:
+                    self._queue_oi(known, k, oi)
+        self._last_row = t
 
     def _replay(self, outs, named):
         """The Python live object's update with the outputs the Rust stream already gave for this row."""
@@ -1656,6 +1704,8 @@ class LiveChain:
             raise TypeError(f"`warmup` takes a `weir.futures.Chain`, not {type(chain).__name__}")
         check_table(self.program.name, self._table_arrays, chain)
         if chain.oi_events is not None:
+            if self._rust:
+                self._room(len(chain.oi_events[0]))
             for known, k, v in zip(*chain.oi_events):
                 self.open_interest(chain.contracts[int(k)], known_at=float(known), value=float(v))
         out = None
@@ -1705,9 +1755,10 @@ class LiveChain:
             w.u64(seq)
             w.u64(k)
             w.f64(v)
-        row = self._rows[-1] if self._rows else None
-        for c in STAGE_OUTPUTS:
-            w.f64(math.nan if row is None else float(row[c]))
+        w.f64(math.nan if self._last_row is None else float(self._last_row))
+        w.f64(math.nan if self._prev_position is None else float(self._prev_position))
+        for i in range(len(STAGE_OUTPUTS)):
+            w.f64(math.nan if self._stage_row is None else self._stage_row[i])
 
     def load_chain(self, r) -> None:
         from .engine_py import TAG_CHAIN
@@ -1726,14 +1777,21 @@ class LiveChain:
             known, seq, k, v = r.f64(), r.u64(), r.u64(), r.f64()
             r.check(k < len(self._names) and math.isfinite(known), "a chain's open interest out of range")
             self._oi.append((known, seq, int(k), v))
-        for _ in STAGE_OUTPUTS:
-            r.f64()
+        last_row = r.f64()
+        r.check(not math.isinf(last_row), "a chain's last row out of range")
+        self._last_row = None if math.isnan(last_row) else last_row
+        position = r.f64()
+        self._prev_position = None if math.isnan(position) else position
+        row = [r.f64() for _ in STAGE_OUTPUTS]
+        self._stage_row = None if all(math.isnan(v) for v in row) else row
 
     def _restored(self) -> None:
         """After a restore: the roll waiting, as ``roll`` gives it."""
         if self._rust:
             st = self._inner._stream.chain_state()
             self.roll = _roll_dict(self._names, st["pending"])
+            self._last_row = None if math.isnan(st["last_row"]) else st["last_row"]
+            self._prev_position = None if math.isnan(st["position"]) else st["position"]
         else:
             self.roll = self._roll_view()
 
@@ -1832,7 +1890,7 @@ def load_state(program, data, engine, clock, contracts):
     lv._inner._stream = stream
     lv._inner._row = int(stream.ticks)
     if eng is not None:
-        stream.reserve_chain(max(4, min(64, len(lv._names))), 1024)
+        stream.reserve_chain(lv._max_bars, 1024)
     lv._restored()
     return lv
 

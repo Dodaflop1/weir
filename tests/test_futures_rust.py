@@ -299,6 +299,161 @@ class LiveAndSnapshots(unittest.TestCase):
 
 
 # =====================================================================================================================
+def _bar(p, oi=None):
+    b = {"open": p, "high": p, "low": p, "close": p, "volume": 100.0}
+    if oi is not None:
+        b["open_interest"] = oi
+    return b
+
+
+def _exact(x):
+    """A value, list or dict with every float as its bits: -0.0 and 0.0 differ, NaN equals NaN."""
+    if isinstance(x, float):
+        return ("f", np.float64(x).view(np.uint64).item())
+    if isinstance(x, dict):
+        return tuple(sorted((k, _exact(v)) for k, v in x.items()))
+    if isinstance(x, (list, tuple)):
+        return tuple(_exact(v) for v in x)
+    return x
+
+
+def _step_key(step):
+    if step is None:
+        return None
+    return _exact((dict(step.values), list(step.intents), list(step.expected_fills), step.roll, step.contract))
+
+
+def _oi_strategy():
+    fut = wf.Futures(wf.NQ, roll=wf.Roll.open_interest(), bar="1h", calendar=CME)
+
+    @strategy(futures=fut, size=contracts(1), capital=1_000_000)
+    def s(t: Time, open: P, high: P, low: P, close: P) -> Orders:
+        a = adjusted(close)
+        return Orders(entry=where(a > ema(a, 3), 1.0, 0.0))
+    return s
+
+
+class LiveRows(unittest.TestCase):
+    """Review of design 0038 phase 3: a refused row changes nothing, rows come after the last one accepted, and a
+    snapshot carries everything a live object reads on the next row, on both engines."""
+    ENGINES = LiveAndSnapshots.ENGINES
+    H = 3_600_000_000
+
+    def test_a_refused_row_changes_nothing(self):
+        t0 = us("2026-12-01 10:00")
+        for name, s, oi in (("from_entry", long_from_entry(), None), ("open_interest", _oi_strategy(), 500.0)):
+            states = {}
+            for eng in self.ENGINES:
+                with self.subTest(name, engine=eng):
+                    lv = s.live(contracts=table(), engine=eng)
+                    quiet(lv.update, t0, bars={"NQZ26": _bar(21000.0, oi)})
+                    before = lv.state_bytes()
+                    # too close to the last row: refused by the stage, after the row's contract bar was read
+                    with self.assertRaises(ValueError):
+                        quiet(lv.update, t0 + self.H // 2, bars={"NQH27": _bar(21200.0, None if oi is None else 9e3)})
+                    self.assertEqual(lv.state_bytes(), before)
+                    self.assertEqual(len(lv.chain.t), 1)
+                    # so the next valid row, with a bar of that contract half a bar later, is accepted
+                    quiet(lv.update, t0 + self.H, bars={"NQZ26": _bar(21000.0, oi), "NQH27": _bar(21200.0, oi)})
+                    self.assertEqual(len(lv.chain.t), 3)
+                    states[eng] = lv.state_bytes()
+            if len(states) == 2:
+                self.assertEqual(states["python"], states["rust"])
+
+    def test_rows_come_after_the_last_one_accepted(self):
+        t0 = us("2026-12-01 10:00")
+        s = long_from_entry()
+        for eng in self.ENGINES:
+            with self.subTest(engine=eng):
+                lv = s.live(contracts=table(), engine=eng)
+                quiet(lv.update, t0, bars={"NQZ26": _bar(21000.0)})
+                # a far contract's bar only: the program doesn't see the row, but it's the last one accepted
+                self.assertIsNone(quiet(lv.update, t0 + 3 * self.H, bars={"NQM27": _bar(21300.0)}))
+                for live in (lv, quiet(weir.load_state, s, lv.state_bytes(), engine=eng, contracts=table())):
+                    with self.assertRaisesRegex(ValueError, "doesn't come after the last one"):
+                        quiet(live.update, t0 + 2 * self.H, bars={"NQZ26": _bar(21001.0)})
+                    with self.assertRaisesRegex(ValueError, "doesn't come after the last one"):
+                        quiet(live.update, t0 + 3 * self.H, bars={"NQZ26": _bar(21001.0)})
+                    quiet(live.update, t0 + 4 * self.H, bars={"NQZ26": _bar(21001.0)})
+                self.assertEqual(list(lv.chain.times), [t0, t0 + 3 * self.H, t0 + 4 * self.H])
+
+    def test_a_restore_on_every_bar(self):
+        """Restored on every bar, alternating engines: every step equal, bit for bit, to an uninterrupted run, the
+        roll legs' quantities and a reversal's contracts included (the position before the fill bar is in the
+        snapshot)."""
+        cases = [(hand_chain(hand_case_rows()), long_from_entry(), table())]
+        for seed in (0, 3, 5):
+            ch = random_chain(310 + seed)
+            cases.append((ch, random_strategy(seed), chain_table(ch)))
+        rolled = 0
+        for ch, s, tb in cases:
+            rows = list(rows_of(ch))
+            for first in self.ENGINES:
+                with self.subTest(s.name, engine=first):
+                    lv = s.live(contracts=tb, engine=first)
+                    steps = [quiet(lv.update, t, bars=b) for t, b in rows]
+                    want = [_step_key(x) for x in steps]
+                    rolled += sum(f["kind"] == "roll" and f["qty"] != 0.0
+                                  for x in steps if x is not None for f in x.expected_fills)
+                    lv = s.live(contracts=tb, engine=first)
+                    got = []
+                    for i, (t, b) in enumerate(rows):
+                        st = lv.state_bytes()
+                        eng = self.ENGINES[(i + self.ENGINES.index(first)) % len(self.ENGINES)]
+                        lv = quiet(weir.load_state, s, st, engine=eng, contracts=tb)
+                        self.assertEqual(lv.state_bytes(), st)
+                        got.append(_step_key(quiet(lv.update, t, bars=b)))
+                    for i, (a, b) in enumerate(zip(want, got)):
+                        self.assertEqual(a, b, f"row {i}")
+        self.assertGreater(rolled, 0)  # positions held into roll fills, whose legs' quantities the restore needs
+
+    def test_a_restore_gives_back_its_bytes(self):
+        ch = random_chain(301)
+        s, tb = random_strategy(1), chain_table(ch)
+        rows = list(rows_of(ch))
+        for eng in self.ENGINES:
+            lv = s.live(contracts=tb, engine=eng)
+            for t, b in rows[:50]:
+                quiet(lv.update, t, bars=b)
+            st = lv.state_bytes()
+            after = set()
+            for back in self.ENGINES:
+                with self.subTest(engine=eng, restored_on=back):
+                    again = quiet(weir.load_state, s, st, engine=back, contracts=tb)
+                    self.assertEqual(again.state_bytes(), st)
+                    quiet(again.update, *rows[50][:1], bars=rows[50][1])
+                    after.add(again.state_bytes())
+            self.assertEqual(len(after), 1)
+
+    def test_a_large_open_interest_table(self):
+        """More open-interest values waiting than the Rust stream reserves at first (1,024): both engines take them."""
+        s = _oi_strategy()
+        base = chain(5, 400)
+        df = pd.DataFrame({"t": pd.to_datetime(base.t.astype(np.int64), unit="us", utc=True),
+                           "contract": [base.contracts[k] for k in base.k], **{c: base.values[c] for c in wf.RAW}})
+        days = pd.date_range("2026-08-20", "2027-03-12", freq="6h", tz="UTC") + pd.Timedelta(hours=13, minutes=30)
+        oi = pd.DataFrame([(c, d, float(1000 + 10 * i + 500 * j)) for j, c in enumerate(base.contracts)
+                           for i, d in enumerate(days)], columns=["contract", "known_at", "open_interest"])
+        tb = pd.DataFrame({"contract": base.contracts, "last_trade": base.last_trade.astype(np.int64),
+                           "first_notice": base.first_notice})
+        ch = wf.Chain(df, tb, open_interest=oi)
+        self.assertGreater(len(oi), 2048)
+        batch = quiet(s.backtest, ch, engine="python").bars
+        states = {}
+        for eng in self.ENGINES:
+            with self.subTest(engine=eng):
+                lv = s.live(contracts=tb, engine=eng)
+                quiet(lv.warmup, ch)
+                self.assertEqual(len(lv.log), len(batch))
+                states[eng] = lv.state_bytes()
+                back = quiet(weir.load_state, s, states[eng], engine=eng, contracts=tb)
+                for k in range(1200):  # pushed one by one after the restore, past the reserve again
+                    back.open_interest(base.contracts[-1], known_at=us("2027-06-01 13:30") + k, value=float(k))
+        if len(states) == 2:
+            self.assertEqual(states["python"], states["rust"])
+
+
+# =====================================================================================================================
 class Sweeps(unittest.TestCase):
     def test_a_sweep_equals_each_setting_alone(self):
         ch = random_chain(41)

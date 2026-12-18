@@ -2372,8 +2372,10 @@ pub unsafe extern "C" fn weir_stream_reserve_chain(s: *mut CStream, bars: usize,
 
 /// A futures stream's chain after its last row: the stage's 13 columns for the last row that reached the program
 /// into `row` (NaN before the first), the pending roll into `pending_roll` and the last roll filled into
-/// `last_roll` (`WEIR_ROLL_FIELDS` values each), the counts (rolls forced, bars deferred, bars carried) and the
-/// contract held into `counts` (4 values; NaN before the first row). Returns a bit mask: 1 a pending roll, 2 a roll
+/// `last_roll` (`WEIR_ROLL_FIELDS` values each), and into `counts` (8 values): rolls forced, bars deferred, bars
+/// carried, the contract held (NaN before the first row), the last row accepted (µs, NaN before the first), a
+/// strategy's position after the last row that reached the program (NaN otherwise), the open-interest values
+/// waiting and the room for them (`weir_stream_reserve_chain`). Returns a bit mask: 1 a pending roll, 2 a roll
 /// filled, 4 filled on the last row; -1 for a stream without a chain or a null pointer.
 ///
 /// # Safety
@@ -2406,8 +2408,9 @@ pub unsafe extern "C" fn weir_stream_chain_state(s: *const CStream, row: *mut f6
             mask |= 2 | if now { 4 } else { 0 };
         }
         let held = st.held_contract().map_or(f64::NAN, |k| k as f64);
-        let cdst = unsafe { slice_mut(counts, 4) };
-        cdst.copy_from_slice(&[c[0] as f64, c[1] as f64, c[2] as f64, held]);
+        let l = st.chain_live_state().unwrap_or([f64::NAN; 4]);
+        let cdst = unsafe { slice_mut(counts, 8) };
+        cdst.copy_from_slice(&[c[0] as f64, c[1] as f64, c[2] as f64, held, l[0], l[1], l[2], l[3]]);
         mask
     }));
     r.unwrap_or(-1)
