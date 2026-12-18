@@ -54,6 +54,10 @@ What changed in each release of Weir (`weir-signals` on PyPI and crates.io), wri
 - **`ewm(ignore_na=...)`** now compiles when it says what Weir computes, and is refused otherwise. `ewm(span=)` is pandas' `ignore_na=True`: a NaN bar is stepped over as if it weren't there. `ewm(halflife=, times=)` is pandas' default, `ignore_na=False`. Before, any `ignore_na=` was refused.
 - **A window, span or count of 10^9 or more is refused when the signal compiles** (W0301): every count is now 1 to 999,999,999, the Rust engine's bound. Before, such a program compiled, then failed to load in Rust (and ran out of memory in Python).
 
+### Fixed
+
+- **Walk-forward on scores no longer compounds them** (LUC-149, [design 0030 §15](docs/design/0030-labels.md#15-walk-forward-on-scores-luc-149)). A signal sweep's `walk_forward` and `report` read the picks' out-of-sample ICs as the sweep's table does (`sharpe`, its interval and `score_mean`), not as returns of a compounded equity curve, so an IC of -1 no longer "ruins" it. `weir.research.walk_forward(..., score=True)` does the same for any score matrix. A signal sweep now refuses a switching cost. Returns-based walk-forward is unchanged, bit for bit.
+
 ## 0.7.0 (December 2026)
 
 Everything merged since 0.6.0, up to 11 December 2026.
