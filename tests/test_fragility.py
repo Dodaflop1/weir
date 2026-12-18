@@ -730,6 +730,71 @@ class Machinery(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "top level of a module"):
             pickle.dumps(fr._Programs(ema_cross(), {"baseline": (1.0, False)}))
 
+    def test_a_module_edited_mid_run(self):
+        """The worker checks the input names as well as the program's text: swapping two inputs' names (the rules
+        reading the other one) leaves the text the same, and must still be refused."""
+        import importlib
+        import pickle
+        import tempfile
+        src = ("from weir import Orders, Price, Ratio, strategy, where\n"
+               "@strategy\n"
+               "def s(open: Price, high: Price, low: Price, close: Price, {a}: Ratio, {b}: Ratio) -> Orders:\n"
+               "    return Orders(entry=where({a} > 0.0, 1.0, 0.0))\n")
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "fragility_edited_mod.py")
+            with open(path, "w") as f:
+                f.write(src.format(a="x", b="y"))
+            sys.path.insert(0, d)
+            try:
+                mod = importlib.import_module("fragility_edited_mod")
+                blob = pickle.dumps(fr._Programs(mod.s, {"baseline": (1.0, False)}))
+                with open(path, "w") as f:
+                    f.write(src.format(a="y", b="x"))
+                st = os.stat(path)  # the same size within the same second: move the time so no stale .pyc is read
+                os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 10_000_000_000))
+                del sys.modules["fragility_edited_mod"]
+                importlib.invalidate_caches()
+                edited = importlib.import_module("fragility_edited_mod")
+                self.assertEqual(edited.s.ir.to_text(), mod.s.ir.to_text())  # the text alone can't tell
+                with self.assertRaisesRegex(RuntimeError, "was the module edited"):
+                    pickle.loads(blob)
+            finally:
+                sys.path.remove(d)
+                sys.modules.pop("fragility_edited_mod", None)
+
+    def test_main_without_a_file(self):
+        """A strategy defined in `__main__` with no file (`python -c`, a notebook) is refused under spawn with the
+        clear error, not a worker that dies."""
+        code = ("import sys, warnings; sys.path.insert(0, {p!r}); warnings.simplefilter('ignore')\n"
+                "import numpy as np, pandas as pd\n"
+                "from weir import Orders, Price, ema, strategy, where\n"
+                "from weir.research import fragility\n"
+                "@strategy\n"
+                "def s(open: Price, high: Price, low: Price, close: Price) -> Orders:\n"
+                "    return Orders(entry=where(ema(close, 5) > ema(close, 20), 1.0, 0.0))\n"
+                "c = 100.0 + np.arange(300) % 17\n"
+                "df = pd.DataFrame({{'open': c, 'high': c + 1, 'low': c - 1, 'close': c}},\n"
+                "                  index=pd.date_range('2024-01-01', periods=300, freq='D'))\n"
+                "try:\n"
+                "    fragility(s, df, workers=2, start_method='spawn', drop_best=())\n"
+                "except TypeError as e:\n"
+                "    print('REFUSED', e)\n").format(p=os.path.join(HERE, "..", "python"))
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300)
+        self.assertIn("REFUSED", out.stdout, out.stderr[-2000:])
+        self.assertIn("`__main__` without a file", out.stdout)
+        self.assertIn("workers=1", out.stdout)
+
+    def test_a_shadowed_name(self):
+        import pickle
+        global cross
+        saved = cross
+        try:
+            cross = ema_cross()  # the module's name `cross` now holds another strategy
+            with self.assertRaisesRegex(TypeError, "now refers to a different object"):
+                pickle.dumps(fr._Programs(saved, {"baseline": (1.0, False)}))
+        finally:
+            cross = saved
+
     def test_baseline_control_is_random_entry_control(self):
         s = ema_cross()
         rep = quiet(fragility, s, self.bars, periods=365, freq="D", control=25, seed=7, start=10, workers=1)

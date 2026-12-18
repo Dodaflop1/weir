@@ -275,16 +275,28 @@ def _no_gaps(index, step) -> bool:
 
 # ----------------------------------------------------------------------------- the report
 def _importable(strategy):
-    """``(module, qualname)`` where ``strategy`` is defined at the top level of a module, else None."""
+    """(``(module, qualname)``, None) where a worker process can import ``strategy``, else (None, why not)."""
     import sys
     fn = strategy.fn
     mod, qual = getattr(fn, "__module__", None), getattr(fn, "__qualname__", "")
     if mod is None or "<locals>" in qual or mod not in sys.modules:
-        return None
-    obj = sys.modules[mod]
+        return None, f"`{strategy.name}` isn't defined at the top level of a module"
+    module = sys.modules[mod]
+    if mod == "__main__" and getattr(module, "__file__", None) is None:
+        return None, (f"`{strategy.name}` is defined in `__main__` without a file (a notebook, or `python -c`), "
+                      "which a worker process can't import")
+    obj = module
     for part in qual.split("."):
         obj = getattr(obj, part, None)
-    return (mod, qual) if obj is strategy else None
+    if obj is not strategy:
+        return None, f"the name `{mod}.{qual}` now refers to a different object than `{strategy.name}`"
+    return (mod, qual), None
+
+
+def _signature(strategy) -> tuple:
+    """What a worker checks the strategy it imports against: its program's text and its input names (two
+    programs can have the same text and read their inputs from columns of other names)."""
+    return strategy.ir.to_text(), [n for n, _ in strategy.inputs]
 
 
 class _Programs:
@@ -316,12 +328,12 @@ class _Programs:
         return prog, {prog.ENTRY_INPUT: self.columns[run]}
 
     def __getstate__(self):
-        ref = _importable(self.strategy)
+        ref, why = _importable(self.strategy)
         if ref is None:
-            raise TypeError(f"`{self.strategy.name}` isn't defined at the top level of a module, so worker processes "
-                            "started with spawn can't import it: define it at a module's top level, or run "
-                            "fragility() with workers=1 or workers=\"threads:n\"")
-        return {"ref": ref, "text": self.strategy.ir.to_text(), "recipes": self.recipes, "columns": self.columns}
+            raise TypeError(f"{why}, so worker processes started with spawn can't import it: define it at a "
+                            "module's top level, or run fragility() with workers=1 or workers=\"threads:n\"")
+        return {"ref": ref, "signature": _signature(self.strategy), "recipes": self.recipes,
+                "columns": self.columns}
 
     def __setstate__(self, state):
         import importlib
@@ -329,9 +341,10 @@ class _Programs:
         obj = importlib.import_module(mod)
         for part in qual.split("."):
             obj = getattr(obj, part)
-        if obj.ir.to_text() != state["text"]:
-            raise RuntimeError(f"`{qual}` in module {mod!r} compiles to another program in this worker process than "
-                               "in the parent: was the module edited while the report ran?")
+        if _signature(obj) != state["signature"]:
+            raise RuntimeError(f"`{qual}` in module {mod!r} compiles to another program (or reads other input "
+                               "columns) in this worker process than in the parent: was the module edited while "
+                               "the report ran?")
         self.strategy, self.recipes, self.columns, self.programs = obj, state["recipes"], state["columns"], {}
 
 
