@@ -196,11 +196,13 @@ class Compatibility(unittest.TestCase):
         import test_calendars
         other = "ar_signal_cal_noxc" if test_calendars.xc is not None else "ar_signal_cal_xc"
         before = {k: v for k, v in before.items() if not k.startswith(other)}
-        new = {f"p1_explain_W0{c}" for c in (240, 241, 964, 965, 966, 968, 969)}
+        new = {f"p1_explain_W0{c}" for c in (240, 241, 242, 964, 965, 966, 967, 968, 969)}
         new.add("p1_explain_W0977")  # design 0030's phase 2: a score's interval assumes independent periods
         self.assertEqual(sorted(set(now) - set(before)), sorted(new))
         self.assertEqual(sorted(set(before) - set(now)), [])
         for name in before:
+            if name == "p1_explain_W0217":  # phase 2 says a futures strategy never warns (test_futures_roll checks it)
+                continue
             with self.subTest(name=name):
                 self.assertEqual(now[name], before[name])
 
@@ -337,7 +339,9 @@ class DefaultRule(unittest.TestCase):
         tz, th = chain.t[chain.k == 1], chain.t[chain.k == 2]
         at = row["decided"].value // 1000
         self.assertEqual(row["factor"], ch[th == at][0] / cz[tz == at][0])
-        self.assertEqual(f["_margin_close"].iloc[d], ch[th == at][0])       # the next contract's close
+        # the held contract's own close (the owner's option A on design 0038 phase 2's review; it was the next
+        # contract's close, and the broker now divides per-contract rates by the factor at the fill)
+        self.assertEqual(f["_margin_close"].iloc[d], cz[tz == at][0])
         self.assertEqual(f["_contract"].iloc[d], 1.0)
         self.assertEqual(f["_contract"].iloc[d + 1], 2.0)
         self.assertEqual(f["_roll"].iloc[d + 1], row["factor"])
@@ -1161,8 +1165,9 @@ class Running(unittest.TestCase):
         with self.assertRaises(WeirError) as cm:
             self.sig.saved_ir()
         self.assertEqual(cm.exception.codes, ["W0501"])
-        with self.assertRaisesRegex(NotImplementedError, "phase 2"):
-            self.sig.live()
+        self.assertIsInstance(self.sig.live(contracts=self.tb), wf.LiveChain)   # live since phase 2 (test_futures_roll)
+        with self.assertRaisesRegex(ValueError, "pass `live\\(contracts=table\\)`"):
+            self.sig.live()   # the test calendar covers 2024 to 2029 only
         out = quiet(self.sig.backtest, self.chain)
         self.assertEqual(len(out), len(self.chain))
 
@@ -1186,20 +1191,22 @@ class Running(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "leave `actions=` out"):
             a.backtest(self.chain, actions=pd.DataFrame())
 
-    def test_a_strategy_holding_across_a_roll_warns_w0217(self):
+    def test_a_strategy_holding_across_a_roll_is_rolled_without_w0217(self):
+        """Phase 1 warned W0217 here; since phase 2 the broker rolls the position (design 0038, D5), so neither
+        the chain nor the adjust kernel warns."""
         @strategy(futures=nq(), size=contracts(1), capital=100_000)
         def hold(open: Price, high: Price, low: Price, close: Price) -> Orders:
             return Orders(entry=close > 0)
         res, w = caught(hold.backtest, self.chain)
         self.assertEqual(len(res.futures.rolls), 1)
-        self.assertEqual(sum(m.startswith("W0217: `hold` held a position") and "design 0038's phase 2" in m
-                             for m in w), 1)
+        self.assertEqual(len(res.futures.fills), 2)
+        self.assertFalse(any("W0217" in m for m in w))
 
         @strategy(futures=nq(), size=contracts(1), capital=100_000)
         def adj(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
             return Orders(entry=adjusted(close) > 0)
         _, w = caught(adj.backtest, self.chain)
-        self.assertEqual(sum("W0217" in m for m in w), 1)   # once: the chain's, not also the kernel's
+        self.assertFalse(any("W0217" in m for m in w))
 
     def test_mnq_against_nq(self):
         """The same rules and bars on NQ and MNQ: the same trades, one tenth of the P&L."""
@@ -1215,8 +1222,10 @@ class Running(unittest.TestCase):
         b = quiet(strategy(futures=nq(spec=wf.MNQ), size=contracts(1))(rules).backtest,
                   wf.Chain(mini, table(spec=wf.MNQ)))
         self.assertGreater(len(a.trades), 3)
-        pd.testing.assert_frame_equal(a.trades.drop(columns="pnl"), b.trades.drop(columns="pnl"))
+        names = ["pnl", "roll_costs", "entry_contract", "exit_contract"]
+        pd.testing.assert_frame_equal(a.trades.drop(columns=names), b.trades.drop(columns=names))
         np.testing.assert_allclose(b.trades["pnl"], a.trades["pnl"] / 10.0, rtol=1e-12)
+        self.assertEqual(list(b.trades["entry_contract"]), ["M" + c for c in a.trades["entry_contract"]])
 
 
 # =====================================================================================================================

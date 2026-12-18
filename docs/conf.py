@@ -1,6 +1,6 @@
 """Sphinx configuration for Weir's docs site (design 0035).
 
-Build with ``python -m sphinx -W --keep-going -b html docs docs/_build/html``
+Build with ``python -m sphinx -W --keep-going -b dirhtml docs docs/_build/html``
 after ``pip install -r docs/requirements.txt``. Warnings are errors.
 """
 
@@ -19,10 +19,11 @@ author = "Luca Bonnici"
 copyright = "Luca Bonnici"
 version = release
 
-extensions = ["myst_parser", "repo_links"]
+extensions = ["myst_parser", "repo_links", "weir_reference"]
 source_suffix = {".md": "markdown"}
 root_doc = "index"
-exclude_patterns = ["_build", "**/.*"]
+# The guide is one file, shown as the tutorial's five pages by {file-section}; it isn't a page itself.
+exclude_patterns = ["_build", "**/.*", "getting-started.md"]
 
 myst_enable_extensions = ["html_image"]
 # Anchors on every heading, spelled as GitHub spells them, so the links the

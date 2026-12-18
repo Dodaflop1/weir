@@ -51,19 +51,31 @@ def has_cargo() -> bool:
     return bool(shutil.which("cargo") or shutil.which("cargo", path=os.path.expanduser("~/.cargo/bin")))
 
 
+OPEN_FENCE = re.compile(r"^([ \t]*)(`{3,}|~{3,})(.*)$")
+
+
 def fenced_blocks(markdown: str):
-    """(language, first line number, code) for each fenced block, in order."""
-    blocks, lang, start, lines = [], None, 0, []
+    """(language, first line number, code) for each fenced block, in order.
+
+    A fence may be indented (a block inside a list item): the block's lines
+    lose that indent. A block closes at a fence of the same character, at
+    least as long, with nothing after it; anything inside, other fences
+    included, is the block's text.
+    """
+    blocks, fence, start, lines, indent = [], None, 0, [], ""
     for n, line in enumerate(markdown.splitlines(), 1):
-        if lang is None and line.startswith("```"):
-            lang, start, lines = line[3:].strip(), n + 1, []
-        elif lang is not None and line.strip() == "```":
+        if fence is None:
+            m = OPEN_FENCE.match(line)
+            if m and not (m[2][0] == "`" and "`" in m[3]):
+                indent, fence, start, lines = m[1], m[2], n + 1, []
+                lang = m[3].strip()
+        elif line.strip().startswith(fence[0] * len(fence)) and line.strip().strip(fence[0]) == "":
             blocks.append((lang, start, "\n".join(lines) + "\n"))
-            lang = None
-        elif lang is not None:
-            lines.append(line)
-    if lang is not None:
-        raise ValueError(f"unclosed ``` block starting at line {start - 1}")
+            fence = None
+        else:
+            lines.append(line[len(indent):] if line.startswith(indent) else line.lstrip())
+    if fence is not None:
+        raise ValueError(f"unclosed {fence} block starting at line {start - 1}")
     return blocks
 
 

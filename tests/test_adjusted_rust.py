@@ -80,8 +80,8 @@ class Compatibility(unittest.TestCase):
         now = json.loads(json.dumps(adjusted_rust_compat.digests(), default=lambda v: None if v != v else v))
         # design 0037's account rules (LUC-140), merged since, add their codes' explanations
         account = {f"p1_explain_W0{c}" for c in (236, 237, 238, 239, 958, 959, 960, 961, 962, 963)}
-        # design 0038's futures chains (phase 1), merged since, add their codes' explanations
-        account |= {f"p1_explain_W0{c}" for c in (240, 241, 964, 965, 966, 968, 969)}
+        # design 0038's futures chains and rolls (phases 1 and 2), merged since, add their codes' explanations
+        account |= {f"p1_explain_W0{c}" for c in (240, 241, 242, 964, 965, 966, 967, 968, 969)}
         account.add("p1_explain_W0977")  # design 0030's phase 2, merged since: a score's interval assumes independence
         account.add("p1_explain_W0219")  # design 0020's phase 3, merged since: a split pushed twice
         self.assertEqual(sorted(set(now) ^ set(before)), sorted(account))
