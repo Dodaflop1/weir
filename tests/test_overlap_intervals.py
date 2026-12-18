@@ -212,9 +212,12 @@ class ScoreStats(unittest.TestCase):
         self.assertEqual(new["sharpe"], old["sharpe"])
         self.assertEqual(new["score_mean"], old["score_mean"])
         q, _ = ov._overlap_ratio(x.to_numpy(), 10)
+        n = len(x)
+        q /= 1 - 19 / n  # the small-sample correction, 2H - 1 = 19
         sr = new["sharpe"] / math.sqrt(252)
-        se = math.sqrt((q + 0.5 * sr ** 2) / len(x)) * math.sqrt(252)
-        self.assertAlmostEqual(new["sharpe_hi"] - new["sharpe_lo"], 2 * 1.96 * se, places=12)
+        se = math.sqrt((q + 0.5 * sr ** 2) / n) * math.sqrt(252)
+        crit = ov._t_quantile(0.975, n / 10 - 1)
+        self.assertAlmostEqual(new["sharpe_hi"] - new["sharpe_lo"], 2 * crit * se, places=12)
         self.assertGreater(new["sharpe_hi"] - new["sharpe_lo"], 2.5 * (old["sharpe_hi"] - old["sharpe_lo"]))
 
     def test_skip_is_the_row_of_every_horizonth_period(self):
@@ -242,14 +245,57 @@ class ShortScores(unittest.TestCase):
                 row = sw_mod._score_stats(x, 252, H, "skip")
                 self.assertTrue(math.isnan(row["sharpe_lo"]) and math.isnan(row["sharpe_hi"]))
 
-    def test_one_period_above_the_horizon_has_an_interval(self):
+    def test_two_horizons_is_the_minimum(self):
         rng = np.random.default_rng(31)
         for H in (2, 5, 20):
-            x = pd.Series(rng.standard_normal(H + 1) * 0.01)
-            row = sw_mod._score_stats(x, 252, H)
             with self.subTest(H=H):
+                for n in (H + 1, 2 * H - 1):  # above the horizon, but the correction is undefined below 2H
+                    row = sw_mod._score_stats(pd.Series(rng.standard_normal(n) * 0.01), 252, H)
+                    self.assertTrue(math.isnan(row["sharpe_lo"]) and math.isnan(row["sharpe_hi"]))
+                row = sw_mod._score_stats(pd.Series(rng.standard_normal(2 * H) * 0.01), 252, H)
                 self.assertTrue(math.isfinite(row["sharpe_lo"]) and math.isfinite(row["sharpe_hi"]))
                 self.assertLess(row["sharpe_lo"], row["sharpe_hi"])
+
+    def test_t_quantiles_against_the_table(self):
+        # two-sided 95% critical values of Student's t (any statistics table)
+        table = {1: 12.7062, 2: 4.3027, 3: 3.1824, 4: 2.7764, 5: 2.5706, 10: 2.2281, 20: 2.0860, 30: 2.0423,
+                 60: 2.0003, 120: 1.9799}
+        for df, want in table.items():
+            with self.subTest(df=df):
+                self.assertAlmostEqual(ov._t_quantile(0.975, float(df)), want, places=4)
+        self.assertAlmostEqual(ov._t_quantile(0.975, 1e6), 1.959966, places=5)
+        self.assertAlmostEqual(ov._t_quantile(0.995, 10.0), 3.1693, places=4)
+        self.assertAlmostEqual(ov._t_quantile(0.75, 1.0), 1.0, places=10)  # Cauchy: tan(pi/4)
+        a, b = ov._t_quantile(0.975, 2.5), (ov._t_quantile(0.975, 2.0), ov._t_quantile(0.975, 3.0))
+        self.assertTrue(b[1] < a < b[0])  # fractional degrees of freedom sit between their neighbours
+        for bad in ((0.4, 5.0), (1.0, 5.0), (0.975, 0.0)):
+            with self.assertRaises(ValueError):
+                ov._t_quantile(*bad)
+
+    def test_calibration_by_length(self):
+        """No-edge scores with full overlap (moving sums of H independent draws) at
+        n = 2H, 3H, 5H, 10H and 20H: the corrected interval rejects 0-7% at each
+        (design 0030 §14: 6.6% at 5H is the highest), where the uncorrected one
+        reached 50% at 2H."""
+        reps = 4000 if SLOW else 600
+        for H in (5, 20):
+            rng = np.random.default_rng(50 + H)
+            for mult in (2, 3, 5, 10, 20):
+                n = mult * H
+                hits = plain = 0
+                for _ in range(reps):
+                    x = pd.Series(moving_sum(rng.standard_normal((n + H - 1, 1)), H)[H - 1:, 0])
+                    row = sw_mod._score_stats(x, 252, H)
+                    hits += not (row["sharpe_lo"] <= 0 <= row["sharpe_hi"])
+                    q, _ = ov._overlap_ratio(x.to_numpy(), H)  # the planted bug: no small-sample correction
+                    sr = row["sharpe"] / math.sqrt(252)
+                    plain += abs(sr) > 1.96 * math.sqrt((q + 0.5 * sr * sr) / n)
+                if SLOW:
+                    print(f"\n  H={H}, n={n}: corrected {hits / reps:.1%}, uncorrected {plain / reps:.1%}", end="")
+                with self.subTest(H=H, n=n):
+                    self.assertLessEqual(hits / reps, tolerance(0.07, reps))
+                    if mult <= 5:
+                        self.assertGreater(plain / reps, 0.12)
 
     def test_missing_periods_dont_count(self):
         x = pd.Series([0.1, np.nan, 0.2, np.nan, 0.05] + [np.nan] * 30)  # 3 finite periods, 35 in all

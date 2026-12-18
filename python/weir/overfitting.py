@@ -21,6 +21,7 @@ Conventions shared by every function:
 
 from __future__ import annotations
 
+import functools
 import itertools
 import math
 import warnings
@@ -210,6 +211,88 @@ def _overlap_ratio(x, horizon: int) -> tuple[float, str]:
         return hh / g0, "hansen_hodrick"
     nw = g0 + 2.0 * sum((1.0 - j / (horizon + 1)) * g[j - 1] for j in range(1, horizon + 1))
     return nw / g0, "newey_west"
+
+
+def _betacf(a: float, b: float, x: float) -> float:
+    """The continued fraction of the regularized incomplete beta function (modified Lentz)."""
+    tiny = 1e-300
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c, d = 1.0, 1.0 - qab * x / qap
+    d = 1.0 / (d if abs(d) > tiny else tiny)
+    h = d
+    for m in range(1, 1000):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        d = 1.0 / (d if abs(d) > tiny else tiny)
+        c = 1.0 + aa / c
+        c = c if abs(c) > tiny else tiny
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        d = 1.0 / (d if abs(d) > tiny else tiny)
+        c = 1.0 + aa / c
+        c = c if abs(c) > tiny else tiny
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < 1e-15:
+            break
+    return h
+
+
+def _betainc(a: float, b: float, x: float) -> float:
+    """The regularized incomplete beta function I_x(a, b)."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    lbt = math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log1p(-x)
+    if x < (a + 1.0) / (a + b + 2.0):
+        return math.exp(lbt) * _betacf(a, b, x) / a
+    return 1.0 - math.exp(lbt) * _betacf(b, a, 1.0 - x) / b
+
+
+@functools.lru_cache(maxsize=256)
+def _t_quantile(p: float, df: float) -> float:
+    """The Student-t quantile at ``p`` (> 0.5) with ``df`` > 0 degrees of
+    freedom, by bisection on the CDF (the incomplete beta function), to about
+    1e-12. Pure Python: Weir depends on no statistics library."""
+    if not 0.5 < p < 1.0 or not df > 0:
+        raise ValueError("_t_quantile needs 0.5 < p < 1 and df > 0")
+    tail = 1.0 - p  # P(T > t) = I_{df / (df + t^2)}(df / 2, 1 / 2) / 2
+
+    def upper(t):
+        return 0.5 * _betainc(df / 2.0, 0.5, df / (df + t * t))
+
+    lo, hi = 0.0, 1.0
+    while upper(hi) > tail:
+        hi *= 2.0
+    for _ in range(200):
+        mid = 0.5 * (lo + hi)
+        if upper(mid) > tail:
+            lo = mid
+        else:
+            hi = mid
+        if hi - lo <= 1e-12 * hi:
+            break
+    return 0.5 * (lo + hi)
+
+
+def _overlap_se(x, sr: float, horizon: int) -> tuple[float, float]:
+    """The Sharpe ratio's standard error and the critical value for a 95%
+    interval on a score of this horizon (design 0030 §14, item 5 as amended
+    by the owner): Lo's ``sqrt((q + sr²/2) / n)`` with the Hansen–Hodrick
+    ratio ``q`` divided by ``1 - (2H - 1) / n`` (demeaning biases the summed
+    autocovariances down by about that factor), and Student's t with
+    ``n / H - 1`` degrees of freedom. ``(nan, nan)`` below ``2H`` finite
+    periods, where the correction is undefined (the caller warns W0977)."""
+    x = np.asarray(x, dtype=np.float64)
+    n = int(np.isfinite(x).sum())
+    if n < 2 * horizon:
+        return math.nan, math.nan
+    q, _ = _overlap_ratio(x, horizon)
+    q /= 1.0 - (2 * horizon - 1) / n
+    return math.sqrt((q + 0.5 * sr ** 2) / n), _t_quantile(0.975, n / horizon - 1.0)
 
 
 def _overlap_block(horizon) -> int:
@@ -713,12 +796,11 @@ def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe"
 
 
 def _overlap_interval(st: dict, r, horizon: int, periods: int) -> None:
-    """``stats()``'s Sharpe interval, its first term scaled by the overlap's
-    long-run variance ratio (design 0030 D12): in place. NaN, with W0977,
-    when the series has no more periods than the horizon: its periods then
-    all overlap one another, and no interval can be estimated from them."""
+    """``stats()``'s Sharpe interval, as a sweep's row computes it for a
+    score of this horizon (``_overlap_se``): in place. NaN, with W0977, below
+    two horizons of periods, where no interval can be estimated."""
     r = r[np.isfinite(r)]
-    if len(r) <= horizon:
+    if len(r) < 2 * horizon:
         st["sharpe_lo"] = st["sharpe_hi"] = math.nan
         warnings.warn(_short_score_warning(1, horizon, "walk-forward's out-of-sample series"), _weir_warning(),
                       stacklevel=3)
@@ -726,9 +808,9 @@ def _overlap_interval(st: dict, r, horizon: int, periods: int) -> None:
     sr = st["sharpe"] / math.sqrt(periods)
     if not math.isfinite(sr):
         return
-    q, _ = _overlap_ratio(r, horizon)
-    se = math.sqrt((q + 0.5 * sr ** 2) / max(1, len(r))) * math.sqrt(periods)
-    st["sharpe_lo"], st["sharpe_hi"] = float(st["sharpe"] - 1.96 * se), float(st["sharpe"] + 1.96 * se)
+    se, crit = _overlap_se(r, sr, horizon)
+    se *= math.sqrt(periods)
+    st["sharpe_lo"], st["sharpe_hi"] = float(st["sharpe"] - crit * se), float(st["sharpe"] + crit * se)
 
 
 def _weir_warning():
@@ -738,9 +820,9 @@ def _weir_warning():
 
 def _short_score_warning(count: int, horizon: int, what: str) -> str:
     """W0977's text for scores too short for their horizon (design 0030 §14)."""
-    return (f"W0977: {what} has no more periods than its horizon ({horizon}){'' if count == 1 else f' in {count} rows'}"
-            ": every period overlaps every other, so no interval can be estimated, and its sharpe_lo and "
-            "sharpe_hi are NaN. Score over more periods than the horizon")
+    return (f"W0977: {what} has fewer than two horizons of periods ({2 * horizon})"
+            f"{'' if count == 1 else f' in {count} rows'}: its periods overlap too much for an interval to be "
+            "estimated, so its sharpe_lo and sharpe_hi are NaN. Score over at least twice the horizon")
 
 
 # ------------------------------------------------------- random search (D5)

@@ -907,16 +907,18 @@ The sweep doesn't know how far the score looks ahead. Tell it with
 (`weir.research.forward_returns(p, 20)` is 20), or `horizon=1` if the
 periods don't overlap. With a horizon, the interval is Hansen and Hodrick's
 (the autocovariances up to `horizon` - 1 lags; Newey and West's if that
-comes out negative), walk-forward trains only on the periods known at each
+comes out negative), corrected for the sample's length, with Student's t
+critical value, walk-forward trains only on the periods known at each
 window's start, PBO leaves out the periods next to its block boundaries, and
 `deflated_sharpe`'s multiplier draws come in blocks of three horizons.
 `overlap="skip"` instead computes the row from every `horizon`-th period.
 
 The warning also appears when the interval is forced to `overlap="iid"`
-with a horizon above 1, or with none, and when a score has no more periods
-than its horizon. Then every period overlaps every other, no interval can be
-estimated from them, and `sharpe_lo` and `sharpe_hi` are NaN (as is
-walk-forward's interval when its out-of-sample series is that short). A score function of your own can set
+with a horizon above 1, or with none, and when a score has fewer than two
+horizons of periods. Its periods then overlap too much for an interval to be
+estimated (at `horizon` or fewer, every period overlaps every other), so
+`sharpe_lo` and `sharpe_hi` are NaN, as is walk-forward's interval when its
+out-of-sample series is that short. A score function of your own can set
 `score.horizon = h` to say the same. (The design's working code was W0944;
 design 0025 uses that.)"""
 
