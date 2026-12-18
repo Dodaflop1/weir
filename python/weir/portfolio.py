@@ -214,13 +214,14 @@ class Portfolio(Signal):
                 return None
         # on a tick grid, slippage and half spread are whole ticks (design 0015, D8; 0002 §4.3)
         loc = self._input_loc("open")
+        costs_loc = lambda: self._arg_loc("costs")  # noqa: E731 (LUC-150: W0245 and W0247 at the `costs=` given)
         if self.costs._over_time() or self.costs.max_age is not None:  # design 0039, D11: W0247 until phase 4
             report(Diagnostic("W0247", "costs as series or timetables (and `max_age=`) aren't supported on a "
-                                       "`@portfolio` yet", loc, "costs",
+                                       "`@portfolio` yet", costs_loc(), "costs",
                               ["the portfolio broker gets them in a later phase (design 0039, D11); give its "
                                "slippage and half spread as numbers for now"]))
             return None
-        if _percent_costs(self.costs, loc, self._decorator) is None:  # design 0039, D11: W0247 until phase 4
+        if _percent_costs(self.costs, costs_loc, self._decorator) is None:  # design 0039, D11: W0247 until phase 4
             return None
         costs = _adverse_cost(self.costs, price.tick, loc)
         if costs is None:
