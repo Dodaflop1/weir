@@ -417,7 +417,7 @@ repos:
 | Several outputs | `return {"z": z, "entry": z < -2}`: `backtest` returns a DataFrame and `update` a dict; work shared between outputs is computed once. Annotate with `-> {"z": Ratio, "entry": Bool}` to have the units checked |
 | Portfolios | `@portfolio(capital=, costs=, fills=, long_only=, max_gross=, cash_buffer=, borrow_pct=, min_notional=)` returning `Weights(w, rebalance=, lot=)`; a `PortfolioResult`; `.live(universe=)` steps with `intents`, `expected_fills`, `delist_closes` (see [Portfolios](#portfolios-target-weights-and-shared-cash)) |
 | Strategies | `@strategy` returning `Orders(entry=, entry_type=limit(price) / stop(price) / stop_limit(stop, limit), expire=, cancel=, exit=, exit_on_close=, stop= (a level or `trail(distance, activate=)`), target=, breakeven= (a level or `Breakeven(trigger, offset=)`), exits_on_fill_bar=, when_in_position=, frozen=)`; sizing `units`, `contracts`, `notional`, `percent_of_equity`, `risk`; `Costs(commission_pct=, commission_per_unit=, commission_per_order=, slippage=, half_spread=, slippage_ticks=, half_spread_ticks=, slippage_pct=, half_spread_pct=, max_age=)`, costs by time of day (`by_time`) or from a column (`Orders(costs=)`); `res.costs()`; `res.excursions(data)`; `from_entry(r)`; `sleeves=n` for many instruments (see below); `account_rules=AccountRules(calendar=, tz=, daily_loss=DailyLoss(...), max_drawdown=MaxDrawdown(...), max_contracts=, max_trades_per_day=, flat_by=, target=, min_days=, max_day_share=, on_pass=, path=, start=)` from `weir.account_rules`, with `res.evaluation` (see [Prop-firm evaluation rules](#prop-firm-evaluation-rules)) |
-| Evaluation (may look ahead) | `weir.research.forward_returns`, `weir.research.information_coefficient`, `weir.research.stats`, `weir.research.random_entry_control` (does a strategy's timing beat random entries with the same exits and costs?); overfitting statistics on a returns matrix: `deflated_sharpe`, `effective_trials`, `pbo`, `walk_forward`, `random_settings`, `ic_series`; `weir.sweep` to run the search (see [Research](#research-is-the-best-setting-luck)) |
+| Evaluation (may look ahead) | `weir.research.forward_returns`, `weir.research.information_coefficient`, `weir.research.stats`, `weir.research.random_entry_control` (does a strategy's timing beat random entries with the same exits and costs?), `weir.research.fragility` (which small, realistic stresses break it?); overfitting statistics on a returns matrix: `deflated_sharpe`, `effective_trials`, `pbo`, `walk_forward`, `random_settings`, `ic_series`; `weir.sweep` to run the search (see [Research](#research-is-the-best-setting-luck)) |
 
 ### Input data: pandas, Polars, Arrow
 
@@ -986,6 +986,23 @@ c["percentile"], c["sharpe"], c["table_sharpe"], c["median"], c["p5"], c["p95"],
 - **W0908.** `weir.research.random_entry_control` on `sw.program(i)` warns that the setting was selected among N. The `reference=` setting doesn't warn.
 - `sw.report(train=, test=)` uses the holdings costs; `control_runs=` adds the control. See [design 0017 §15](docs/design/0017-parameter-sweeps.md#15-phase-3-as-built) and [§17.7](docs/design/0017-parameter-sweeps.md#177-as-built).
 
+### Is the result fragile? `weir.research.fragility`
+
+A backtest assumes the costs you typed, bars that start where the vendor started them, and every trade, the lucky one included. `fragility` reruns a strategy under small, realistic stresses and says which ones break it ([design 0026](docs/design/0026-fragility.md)):
+
+```python
+from weir.research import fragility
+
+rep = fragility(strategy, bars, base=minute_bars)   # base=: finer bars, for the shift rows
+print(rep)            # a verdict per stress: breaks, weakens or holds
+rep.breaks            # ["costs_x2", "shift_1/3", ...]
+```
+
+- **The stresses.** Costs ×2 and ×3 (every cost, from the strategy or from the rules, scaled as an option on the broker, so the rules stay the same); the bars rebuilt from `base=` with their start moved by a third and two thirds of a bar; and the equity rebuilt without the best 1 and 3 trades. A one-bar delay, the worst fill, a volume cap and a combined row are listed as "not run" until their phases.
+- **Verdicts.** A row *breaks* when its Sharpe reaches zero, and *weakens* when it stays positive but its 95% interval now includes zero. If the baseline's interval already includes zero, the report says that "holds" only means the point estimate stays positive.
+- **With `control=300`**, each row also ranks the stressed strategy against random entries under the same stress, with the same random draws for every row. A Sharpe that crosses zero but still beats the random runs means the costs eat a real edge; one that falls to the middle means the stress removed the edge itself.
+- **Warnings.** W0923 lists every stress that wasn't run, or had no effect (a strategy with no costs), and why; W0924 says when the bars rebuilt from `base=` don't reproduce `data`'s backtest. One `@strategy`, one instrument or a panel with sleeves; portfolios, signals, futures strategies and programs with event inputs are refused for now.
+
 ## Running a signal from Rust
 
 A production system written in Rust (or C, C++ or Java through the C ABI) can run a signal with no Python in the process. Compile and check it in Python, then save it:
@@ -1081,6 +1098,7 @@ Weir 0.7 is a working core, not a finished product. The priorities below come fr
 - [x] **Indicators, phase 3**, released in 0.7.0 ([design 0019](docs/design/0019-indicators.md)): `weir.ta`, TradingView's `ta.sma`, `ema`, `rma`, `wma`, `tr`, `atr`, `stdev`, `bb`, `kc`, `rsi`, `macd`, `stoch`, `stoch_kd`, `cci`, `dmi` and `percentile_nearest_rank`, written with Weir's own operators. Each is checked against a transcription of Pine's reference manual and, where the definitions agree, against TA-Lib. They are not yet checked against TradingView's own values: a Pine script that plots them is in the repository, and the tests compare its export when one is present. Golden files pin each definition and its default arguments; from the release that ships them, a definition found wrong keeps its output and warns W0920, and the corrected one gets a new `convention=` name.
 
 **On `main`, not yet released** (install from GitHub, see [Installation](#installation))
+- [x] **A fragility report**, phase 1 of [design 0026](docs/design/0026-fragility.md): `weir.research.fragility` reruns a strategy with costs ×2 and ×3, bar boundaries moved by a third and two thirds of a bar, and its best 1 and 3 trades dropped, and says which stresses break it, with the random-entry control under each stress.
 - [x] **Everyday operators** ([design 0040](docs/design/0040-everyday-operators.md)): `crossover`, `crossunder`, `highest`, `lowest`, `bars_since_highest`, `bars_since_lowest`, `valuewhen`, `%`, `floor`, `ceil`, `round`, `cumprod`, `rolling_skew`, `rolling_kurt`, and `either` / `both`, an "or" and an "and" that a condition still warming up can't hide. Both engines, live and backtest, bit for bit. A signal that uses `%`, rounding, `cumprod`, skew, kurtosis, bars since the high or low, or `valuewhen` saves as IR 20; the others build existing operators and keep their version.
 - [x] **Event inputs live, phase 2** ([design 0023](docs/design/0023-events.md#13-phase-2-as-built)): the same signals, strategies and portfolios run live, with the same results as a backtest, bit for bit, late events and restarts included (see [Live](#live)).
 - [x] **Event inputs in Rust, phase 3** ([design 0023](docs/design/0023-events.md#14-phase-3-as-built)): signals, strategies and portfolios with an event input run on the Rust engine, which `engine="auto"` now picks, with the same results as the Python engine in backtests and live, bit for bit.

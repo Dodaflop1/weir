@@ -414,6 +414,7 @@ SKIP = {
     ("README.md", "88bf9feac656"): "a sketch: the strategy's body is elided (`-> Orders: ...`)",
     ("README.md", "72d5d1e2d046"): "a sketch: reads the reader's `ut_bot` and data, and runs 2,000 backtests",
     ("README.md", "ca36f3c11784"): "continues the sweep above, which is skipped",
+    ("README.md", "058392d2b782"): "a sketch: reads the reader's `strategy`, `bars` and `minute_bars`",
 }
 
 # Blocks that need an optional package, left out (with a message) when it isn't installed.

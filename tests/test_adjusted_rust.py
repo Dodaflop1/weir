@@ -84,6 +84,7 @@ class Compatibility(unittest.TestCase):
         account |= {f"p1_explain_W0{c}" for c in (240, 241, 242, 964, 965, 966, 967, 968, 969)}
         account.add("p1_explain_W0977")  # design 0030's phase 2, merged since: a score's interval assumes independence
         account.add("p1_explain_W0219")  # design 0020's phase 3, merged since: a split pushed twice
+        account |= {"p1_explain_W0923", "p1_explain_W0924"}  # design 0026's fragility report (phase 1)
         self.assertEqual(sorted(set(now) ^ set(before)), sorted(account))
         now = {k: v for k, v in now.items() if k not in account}
         import calendar_fields_compat

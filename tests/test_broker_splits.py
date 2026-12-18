@@ -78,6 +78,7 @@ class Compatibility(unittest.TestCase):
     # design 0038's futures chains and rolls (phases 1 and 2), merged since, add their codes' explanations
     NEW |= {f"p2_p1_explain_W0{c}" for c in (240, 241, 242, 964, 965, 966, 967, 968, 969)}
     NEW.add("p2_p1_explain_W0977")  # design 0030's phase 2, merged since: a score's interval assumes independence
+    NEW |= {"p2_p1_explain_W0923", "p2_p1_explain_W0924"}  # design 0026's fragility report (phase 1)
 
     def test_programs_without_the_bit_are_unchanged(self):
         """Every digest recorded on main before phase 3 (``broker_splits_compat.py``): IR versions, saved texts,
