@@ -657,7 +657,10 @@ def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe"
     series (``sharpe``, the information ratio for an IC, its interval,
     ``score_mean``, the mean out-of-sample score, and ``periods``). A pick's
     NaN scores stay NaN in ``returns`` and are left out of ``stats``, as in
-    the table; a cash window scores 0. ``overlap`` (``"hansen_hodrick"``,
+    the table, and so do the periods NaN in every column, which the spliced
+    series keeps in place: its periods are the input's, by position, so a
+    horizon's lags and ``"skip"``'s stride read them as the table does. A
+    cash window scores 0, or NaN where no setting has a score. ``overlap`` (``"hansen_hodrick"``,
     ``"skip"`` or ``"iid"``, as :func:`ic_series`) chooses the interval with a
     ``horizon``. A switching cost is a fraction of equity, which a score
     doesn't have, so ``switch_cost`` must be None. ``kind`` in the result is
@@ -687,8 +690,9 @@ def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe"
     h = _check_horizon(horizon)
     if score and overlap == "skip" and h is None:
         raise ValueError("overlap=\"skip\" scores every horizon-th period: it needs horizon=")
-    # a score's own values, NaN kept (R reads NaN as 0): its out-of-sample series leaves them out, as the table does
-    raw = _raw(returns)[kept] if score else None
+    # a score's own values on the input's whole timeline, NaN kept (R reads NaN as 0 and drops the periods NaN in
+    # every column): its out-of-sample series keeps every period by position, as the table does (design 0030 §15)
+    raw, full_index = _raw(returns) if score else (None, None)
     pos = np.flatnonzero(kept)  # each kept row's position among the input's periods: a horizon counts those
     if len(set(map(repr, labels))) != len(labels):
         raise ValueError("walk_forward needs unique column labels")
@@ -777,9 +781,14 @@ def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe"
             # the pick must exist by the end of the period before a, so t < a - horizon (in input periods)
             hi = a if h is None else max(lo, int(np.searchsorted(pos, pos[a] - h, "left")))
             pick, train_sr = choose(lo, hi)
-            r = (R if raw is None else raw)[a:b, pick].copy() if pick is not None else np.zeros(b - a)
+            if score:  # the test span on the input's timeline: the periods dropped inside it come back as NaN
+                fa, fb = int(pos[a]), (int(pos[b]) if b < T else int(pos[b - 1]) + 1)
+                r = (raw[fa:fb, pick].copy() if pick is not None
+                     else np.where(np.isnan(raw[fa:fb]).all(axis=1), np.nan, 0.0))  # cash: 0 where any scored
+            else:
+                r = R[a:b, pick].copy() if pick is not None else np.zeros(b - a)
             cost = 0.0
-            if k > 0 and pick != prev:
+            if k > 0 and pick != prev and not score:  # a score has no cost, and (1 + s) - 1 would round it
                 if callable(switch_cost):
                     cost = float(switch_cost(k, None if prev is None else labels[prev],
                                              None if pick is None else labels[pick], index[a]))
@@ -800,7 +809,7 @@ def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe"
             })
             if h is not None:
                 rows[-1]["purged_periods"] = a - max(lo, hi)
-            out_idx.append(index[a:b])
+            out_idx.append(full_index[fa:fb] if score else index[a:b])
             out_ret.append(r)
             prev, k = pick, k + 1
         s = e
@@ -823,15 +832,19 @@ def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe"
             "switch_cost_model": "none" if switch_cost is None else "given", "kind": "returns"}
 
 
-def _raw(returns) -> np.ndarray:
-    """The input as a T x N float64 matrix, NaN kept (``_matrix`` reads NaN as 0)."""
+def _raw(returns) -> tuple:
+    """(X, index): the input as a T x N float64 matrix with every period,
+    NaN kept (``_matrix`` reads NaN as 0 and drops the periods NaN in every
+    column), and its index."""
     import pandas as pd
 
     if isinstance(returns, pd.Series):
         returns = returns.to_frame()
-    X = np.asarray(returns.to_numpy(dtype=np.float64) if isinstance(returns, pd.DataFrame) else returns,
-                   dtype=np.float64)
-    return X[:, None] if X.ndim == 1 else X
+    if isinstance(returns, pd.DataFrame):
+        return np.asarray(returns.to_numpy(dtype=np.float64), dtype=np.float64), returns.index
+    X = np.asarray(returns, dtype=np.float64)
+    X = X[:, None] if X.ndim == 1 else X
+    return X, pd.RangeIndex(X.shape[0])
 
 
 def _score_wf_stats(oos, periods: int, horizon, overlap: str) -> dict:

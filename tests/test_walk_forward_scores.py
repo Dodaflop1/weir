@@ -52,6 +52,21 @@ def spliced(m, wf):
     return pd.concat(parts)
 
 
+def positional(m, wf):
+    """The out-of-sample series by hand on the input's whole timeline: every
+    period between the first test window's start and the last one's end, by
+    position, the pick's value (NaN kept) or a cash window's 0, and NaN where
+    every setting is NaN."""
+    out = pd.Series(np.nan, index=m.index)
+    for _, w in wf["windows"].iterrows():
+        rows = m.loc[w["test_start"]:w["test_end"]]
+        if pd.notna(w["pick"]):
+            out.loc[rows.index] = rows[w["pick"]]
+        else:
+            out.loc[rows.index] = np.where(rows.isna().all(axis=1), np.nan, 0.0)
+    return out.loc[wf["windows"]["test_start"].iloc[0]:wf["windows"]["test_end"].iloc[-1]]
+
+
 def weir_warnings(fn, *args, **kw):
     with warnings.catch_warnings(record=True) as got:
         warnings.simplefilter("always")
@@ -125,6 +140,49 @@ class ScoresAreNotCompounded(unittest.TestCase):
         self.assertTrue(np.isnan(s["stats"]["sharpe_lo"]))
         self.assertEqual(len([x for x in w if x.startswith("W0977")]), 1)
 
+    def test_periods_nan_in_every_column_keep_their_place(self):
+        # review of #179: the matrix drops a period NaN in every setting, which closed the gap in the spliced
+        # series, so a horizon's lags and "skip"'s stride paired the wrong periods
+        m = ic_matrix(240)
+        gaps = [61, 62, 63, 101, 150, 151, 199]  # inside test windows, and one at a boundary's edge
+        m.iloc[gaps, :] = np.nan
+        for ov in ("hansen_hodrick", "skip"):
+            with self.subTest(overlap=ov):
+                s = walk_forward(m, train=40, test=20, score=True, horizon=5, overlap=ov)
+                exp = positional(m, s)
+                self.assertEqual(len(s["returns"]), len(exp))
+                np.testing.assert_array_equal(s["returns"].to_numpy(), exp.to_numpy())
+                self.assertTrue(s["returns"].index.equals(exp.index))
+                self.assertEqual(s["stats"], sw_mod._score_stats(exp, 252, 5, ov))
+                # the planted bug: the same series with the gaps closed reads differently
+                closed = sw_mod._score_stats(exp.drop(m.index[gaps], errors="ignore").reset_index(drop=True),
+                                             252, 5, ov)
+                self.assertNotEqual(s["stats"]["sharpe_lo"], closed["sharpe_lo"])
+        # the picks and windows don't depend on it
+        g = walk_forward(m, train=40, test=20, score=True, horizon=5)
+        r, _ = weir_warnings(walk_forward, m, train=40, test=20, horizon=5)
+        pd.testing.assert_frame_equal(g["windows"], r["windows"])
+
+    def test_a_cash_window_over_a_gap(self):
+        m = ic_matrix()
+        m.iloc[[45, 46], :] = np.nan
+        s = walk_forward(m, train=40, test=20, score=True, select=lambda rows: None if len(rows) < 60 else "a")
+        exp = positional(m, s)
+        np.testing.assert_array_equal(s["returns"].to_numpy(), exp.to_numpy())
+        self.assertTrue(np.isnan(s["returns"].loc[45]))
+        self.assertEqual(s["returns"].loc[44], 0.0)
+
+    def test_scores_pass_through_a_switch_exactly(self):
+        # review of #179: (1 - 0) * (1 + s) - 1 at a change of pick rounded a small score
+        t = np.arange(160)
+        a = np.where(t < 80, 3.0, -3.0) + ((t * 7) % 5 - 2)
+        b = np.where(t < 80, -3.0, 3.0) + ((t * 3) % 5 - 2)
+        m = pd.DataFrame({"a": a, "b": b}) * 1e-12
+        s = walk_forward(m, train=40, test=20, anchored=False, score=True)
+        self.assertGreater((s["windows"]["pick"] != s["windows"]["pick"].shift()).iloc[1:].sum(), 0)
+        np.testing.assert_array_equal(s["returns"].to_numpy(), positional(m, s).to_numpy())
+        self.assertTrue((s["windows"]["switch_cost"] == 0.0).all())
+
     def test_refused(self):
         m = ic_matrix()
         with self.assertRaisesRegex(ValueError, "no equity"):
@@ -160,6 +218,23 @@ class SignalSweep(unittest.TestCase):
         self.assertEqual(wf["stats"], ref["stats"])
         pd.testing.assert_series_equal(wf["returns"], ref["returns"])
         pd.testing.assert_frame_equal(wf["windows"], ref["windows"])
+
+    def test_a_gap_in_the_scores(self):
+        # review of #179: forward returns blanked on three timestamps make those ICs NaN for every setting
+        df = F.a_panel(21, n=10, T=260)
+        close = df["close"].unstack(level=1)
+        fwd = close.shift(-self.H) / close - 1.0
+        fwd.iloc[[150, 151, 170]] = np.nan
+        for ov in ("hansen_hodrick", "skip"):
+            with self.subTest(overlap=ov), warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                sw = weir.sweep(F.momentum_signal, df, grid={"n": [1, 2, 3, 5, 8]},
+                                score=ic_series(fwd, horizon=self.H, overlap=ov), workers=1)
+                wf = sw.walk_forward(train=100, test=40)
+                exp = positional(sw.returns, wf)
+                self.assertTrue(sw.returns.iloc[[150, 151, 170]].isna().all().all())
+                np.testing.assert_array_equal(wf["returns"].to_numpy(), exp.to_numpy())
+                self.assertEqual(wf["stats"], sw_mod._score_stats(exp, 252, self.H, ov))
 
     def test_the_score_overlap_is_used(self):
         wf = self.skip.walk_forward(train=100, test=40)
